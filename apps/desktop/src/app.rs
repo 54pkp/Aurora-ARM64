@@ -1904,7 +1904,8 @@ fn consume_critical_cancel(
 
 #[cfg(test)]
 mod popup_policy_tests {
-    use super::{PopupPolicy, Toast, ToastKind};
+    use super::{PopupPolicy, ReplayFeedbackKey, Toast, ToastKind, retire_login_notices};
+    use client::Event;
 
     #[test]
     fn download_popup_and_sound_follow_the_download_rule_not_feedback_or_other_sounds() {

@@ -3106,7 +3106,7 @@ mod tests {
         }
     }
 
-    fn w19_friend_visit(account: u64) -> (Visit, Owner) {
+    pub(super) fn w19_friend_visit(account: u64) -> (Visit, Owner) {
         let owner = Owner {
             account, language: "english", country: None, online: true,
             demo: false, store_allowed: true,
@@ -3336,7 +3336,7 @@ mod search_idle_count_tests {
 
     #[test]
     fn w44_search_five_tabs_clear_rapid_edit_and_back_keep_current_input_fenced() {
-        let (mut visit, who) = w19_friend_visit(42);
+        let (mut visit, who) = super::tests::w19_friend_visit(42);
         let session = (9, 11);
         visit.sync_session(session);
         visit.sync(who.clone(), "alpha", 1, 1, false);

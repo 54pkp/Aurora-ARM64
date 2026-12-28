@@ -4231,7 +4231,27 @@ fn w17_private_beta_batch_keeps_only_local_controls_and_one_parent_exit() {
 }
 
 fn qam_visible_configure_generation(ctx: &egui::Context, native: bool) -> Option<u64> {
-    native.then(|| ctx.data(|data| data.get_temp::<u64>(qam_configure_id(ctx)))).flatten()
+    if !native { return None; }
+    let id = qam_configure_id(ctx);
+    ctx.data(|data| data.get_temp::<u64>(id))
+}
+
+#[test]
+fn w50_m4_qam_configure_context_lock_preserves_native_generation() {
+    let ctx = egui::Context::default();
+    let other = egui::Context::default();
+    assert_eq!(qam_visible_configure_generation(&ctx, true), None);
+    publish_qam_configure_generation(&ctx, Some(55));
+    assert_eq!(qam_visible_configure_generation(&ctx, true), Some(55));
+    assert_eq!(qam_visible_configure_generation(&ctx, false), None);
+    assert_eq!(qam_visible_configure_generation(&other, true), None);
+    publish_qam_configure_generation(&ctx, Some(56));
+    assert_eq!(qam_visible_configure_generation(&ctx, true), Some(56));
+    publish_qam_configure_generation(&ctx, Some(0));
+    assert_eq!(qam_visible_configure_generation(&ctx, true), None);
+    publish_qam_configure_generation(&ctx, Some(57));
+    publish_qam_configure_generation(&ctx, None);
+    assert_eq!(qam_visible_configure_generation(&ctx, true), None);
 }
 
 /// A read-only copy of the producer's exact same-launch native HUD evidence.

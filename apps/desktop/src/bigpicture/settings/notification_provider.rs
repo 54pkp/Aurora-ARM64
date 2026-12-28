@@ -325,6 +325,13 @@ fn current_handle(ctx: &egui::Context) -> Option<Handle> {
     ctx.data(|data| data.get_temp::<Handle>(key))
 }
 
+// id() reads the current viewport under Context's lock. Resolve it before
+// borrowing data so the read, creation and retirement use one pure data lock.
+fn ensure_handle(ctx: &egui::Context) -> Handle {
+    let key = id(ctx);
+    ctx.data_mut(|data| data.get_temp_mut_or_default::<Handle>(key).clone())
+}
+
 fn register_retirement(ctx: &egui::Context) {
     let hook_id = egui::Id::new("w47-account-notification-retirement-hook");
     let registered = ctx.data_mut(|data| {
@@ -336,9 +343,10 @@ fn register_retirement(ctx: &egui::Context) {
             let ctx = ui.ctx();
             if ctx.will_discard() { return; }
             let Some(handle) = current_handle(ctx) else { return; };
+            let frame = ctx.cumulative_frame_nr();
+            let pass = ctx.cumulative_pass_nr();
             let drawn = handle.lock().ok().and_then(|guard| guard.as_ref().map(|view| {
-                view.lease.frame == ctx.cumulative_frame_nr()
-                    && view.lease.pass == ctx.cumulative_pass_nr()
+                view.lease.frame == frame && view.lease.pass == pass
             })).unwrap_or(false);
             if !drawn { retire(ctx); }
         }));
@@ -365,6 +373,7 @@ fn retry_row(lease: Lease) -> Row {
         if view.lease == lease && view.pending.is_none() && matches!(view.read(), PrefState::Unavailable(_)) {
             drop(guard.take());
             *guard = Some(View::new(lease, &f.app.client));
+            drop(guard);
             ctx.request_repaint();
         }
     }))
@@ -412,6 +421,7 @@ fn mask_row(
                     f.actions.push(Action::Toast(message.into()));
                 }
             }
+            drop(guard);
             ctx.request_repaint();
         }),
         None => act(|_, _, _| {}),
@@ -441,8 +451,7 @@ pub(super) fn append(rows: &mut Vec<Row>, bp: &BigPicture, f: &mut Frame, ctx: &
         return;
     }
     register_retirement(ctx);
-    let key = id(ctx);
-    let handle = ctx.data_mut(|data| data.get_temp_mut_or_default::<Handle>(key).clone());
+    let handle = ensure_handle(ctx);
     let Ok(mut guard) = handle.lock() else {
         rows.push(info(title, t!("Notifications unavailable")));
         return;
@@ -458,8 +467,7 @@ pub(super) fn append(rows: &mut Vec<Row>, bp: &BigPicture, f: &mut Frame, ctx: &
         f.actions.push(Action::Toast(receipt.into()));
     }
     // A watch receiver requires no blocking work from the paint thread.
-    // Repaint lets current settings pick up pushes and SET readbacks.
-    ctx.request_repaint_after(std::time::Duration::from_millis(250));
+    // Request the existing repaint after releasing the view's mutex.
     let state = view.read();
     let pending = view.pending.as_ref();
     let (current, snapshot) = match (&state, pending) {
@@ -474,10 +482,14 @@ pub(super) fn append(rows: &mut Vec<Row>, bp: &BigPicture, f: &mut Frame, ctx: &
         (PrefState::Unavailable(_), None) => {
             rows.push(info(title, view.notice.unwrap_or(t!("Could not read account notification preferences from Steam."))));
             rows.push(retry_row(lease));
+            drop(guard);
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
             return;
         }
         (_, None) => {
             rows.push(info(title, t!("Loading account notification preferences from Steam.")));
+            drop(guard);
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
             return;
         }
     };
@@ -494,6 +506,8 @@ pub(super) fn append(rows: &mut Vec<Row>, bp: &BigPicture, f: &mut Frame, ctx: &
     if group.is_none() {
         rows.push(info(t!("Steam notifications"), t!("Steam did not return editable preferences for this account.")));
     }
+    drop(guard);
+    ctx.request_repaint_after(std::time::Duration::from_millis(250));
 }
 
 #[cfg(test)]
@@ -634,16 +648,37 @@ mod tests {
                 pass: ctx.cumulative_pass_nr(),
             };
             register_retirement(ctx);
-            let view: Handle = Arc::new(Mutex::new(Some(View {
+            // Use production creation/read helpers, then seed only the
+            // isolated in-memory watch. End-pass retirement is the real hook.
+            let view = ensure_handle(ctx);
+            *view.lock().unwrap() = Some(View {
                 lease, receiver: Some(receiver), pending: None, notice: None,
-            })));
-            let key = id(ctx);
-            ctx.data_mut(|data| data.insert_temp(key, view));
+            });
+            assert!(Arc::ptr_eq(&view, &current_handle(ctx).unwrap()));
         });
         assert!(!sender.is_closed());
         let _ = ctx.run_ui(Default::default(), |_| {});
         assert!(sender.is_closed());
         assert!(current_handle(&ctx).is_none());
+    }
+
+    #[test]
+    fn w50_notification_context_handle_create_read_retire_in_real_egui_pass() {
+        let ctx = egui::Context::default();
+        let _ = ctx.run_ui(Default::default(), |ui| {
+            let ctx = ui.ctx();
+            assert!(current_handle(ctx).is_none());
+            let first = ensure_handle(ctx);
+            assert!(Arc::ptr_eq(&first, &current_handle(ctx).unwrap()));
+            assert!(Arc::ptr_eq(&first, &ensure_handle(ctx)));
+            retire(ctx);
+            assert!(current_handle(ctx).is_none());
+            let next = ensure_handle(ctx);
+            assert!(!Arc::ptr_eq(&first, &next));
+            assert!(Arc::ptr_eq(&next, &current_handle(ctx).unwrap()));
+            retire(ctx);
+            assert!(current_handle(ctx).is_none());
+        });
     }
 
     #[test]

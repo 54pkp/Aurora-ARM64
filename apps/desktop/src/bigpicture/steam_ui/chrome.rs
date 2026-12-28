@@ -1051,8 +1051,11 @@ fn publish_launcher_toast_header(ctx: &egui::Context, rect: Rect) {
 }
 
 pub(in crate::bigpicture) fn launcher_toast_header(ctx: &egui::Context) -> Option<Rect> {
+    // The scope key calls viewport_id(), which acquires the Context lock.
+    // Resolve both the viewport and pass before borrowing its data.
+    let key = launcher_toast_header_key(ctx);
     let pass = ctx.cumulative_pass_nr();
-    ctx.data(|data| data.get_temp::<LauncherToastHeader>(launcher_toast_header_key(ctx)))
+    ctx.data(|data| data.get_temp::<LauncherToastHeader>(key))
         .filter(|receipt| receipt.pass == pass)
         .map(|receipt| receipt.rect)
 }
@@ -4270,6 +4273,12 @@ mod tests {
         // Identical timestamps do not allow a present frame to inherit old paint.
         let raw = || egui::RawInput { screen_rect: Some(screen), time: Some(1.0), ..Default::default() };
         ctx.run_ui(raw(), |ui| {
+            assert_eq!(launcher_toast_header(ui.ctx()), None);
+            publish_launcher_toast_header(ui.ctx(), bar);
+            assert_eq!(launcher_toast_header(ui.ctx()), Some(bar.intersect(screen)));
+            // Real helper removal must take effect even within the same pass.
+            publish_launcher_toast_header(ui.ctx(), Rect::NOTHING);
+            assert_eq!(launcher_toast_header(ui.ctx()), None);
             publish_launcher_toast_header(ui.ctx(), bar);
             assert_eq!(launcher_toast_header(ui.ctx()), Some(bar.intersect(screen)));
         }).textures_delta.clear();

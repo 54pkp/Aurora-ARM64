@@ -1188,12 +1188,62 @@ fn storage_cards_key(ctx: &egui::Context) -> Id {
     Id::unique(("w48-storage-copy-paint", ctx.viewport_id()))
 }
 
+// Resolve the viewport before locking egui data; no Context re-entry while
+// reading, publishing, or retiring a frame's presentation-only cards.
+fn read_storage_cards(ctx: &egui::Context, current: StorageCardScope) -> Option<StorageCards> {
+    let key = storage_cards_key(ctx);
+    ctx.data(|data| data.get_temp::<(StorageCardScope,StorageCards)>(key))
+        .filter(|(scope,_)| *scope == current)
+        .map(|(_,cards)| cards)
+}
+
+fn store_storage_cards(ctx: &egui::Context, current: StorageCardScope, cards: StorageCards) {
+    let key = storage_cards_key(ctx);
+    ctx.data_mut(|data| data.insert_temp(key, (current, cards)));
+}
+
+fn clear_storage_cards(ctx: &egui::Context) {
+    let key = storage_cards_key(ctx);
+    ctx.data_mut(|data| data.remove::<(StorageCardScope,StorageCards)>(key));
+}
+
 pub(super) fn storage_copy_cards(bp: &BigPicture, f: &Frame, ctx: &egui::Context) -> StorageCards {
     let current = StorageCardScope::current(bp, f, ctx);
-    ctx.data(|data| data.get_temp::<(StorageCardScope,StorageCards)>(storage_cards_key(ctx)))
-        .filter(|(scope,_)| *scope == current && !f.app.demo && bp.is_steam_skin()
+    read_storage_cards(ctx, current)
+        .filter(|_| !f.app.demo && bp.is_steam_skin()
             && bp.page() == Page::Settings && bp.settings.section == STORAGE)
-        .map(|(_,cards)| cards).unwrap_or_default()
+        .unwrap_or_default()
+}
+
+#[test]
+fn w50_storage_cards_real_context_read_publish_clear_and_scope() {
+    let ctx = egui::Context::default();
+    let scope = StorageCardScope { viewport: ctx.viewport_id(), frame: ctx.cumulative_frame_nr(),
+        pass: ctx.cumulative_pass_nr(), visit: 1, owner: 7, login: 2, inventory: 3 };
+    let other_key = Id::unique(("w48-storage-copy-paint", egui::ViewportId::from_hash_of("w50-storage-other")));
+    assert_ne!(storage_cards_key(&ctx), other_key);
+    let cards: StorageCards = Default::default();
+    clear_storage_cards(&ctx);
+    assert!(read_storage_cards(&ctx, scope).is_none());
+    store_storage_cards(&ctx, scope, cards.clone());
+    assert!(std::sync::Arc::ptr_eq(&read_storage_cards(&ctx, scope).unwrap(), &cards));
+    for stale in [
+        StorageCardScope { frame: scope.frame + 1, ..scope },
+        StorageCardScope { pass: scope.pass + 1, ..scope },
+        StorageCardScope { visit: scope.visit + 1, ..scope },
+        StorageCardScope { owner: scope.owner + 1, ..scope },
+        StorageCardScope { login: scope.login + 1, ..scope },
+        StorageCardScope { inventory: scope.inventory + 1, ..scope },
+        StorageCardScope { viewport: egui::ViewportId::from_hash_of("w50-storage-other"), ..scope },
+    ] {
+        assert!(read_storage_cards(&ctx, stale).is_none());
+    }
+    let other = StorageCardScope { viewport: egui::ViewportId::from_hash_of("w50-storage-other"), ..scope };
+    ctx.data_mut(|data| data.insert_temp(other_key, (other, cards.clone())));
+    clear_storage_cards(&ctx);
+    assert!(read_storage_cards(&ctx, scope).is_none());
+    assert!(ctx.data(|data| data.get_temp::<(StorageCardScope,StorageCards)>(other_key))
+        .is_some_and(|(found, stored)| found == other && std::sync::Arc::ptr_eq(&stored, &cards)));
 }
 
 // Local usage was read for the most-recent local account (or first fallback),
@@ -1264,12 +1314,12 @@ fn publish_storage_copy_cards(bp: &BigPicture, f: &Frame, ctx: &egui::Context,
             cards.insert(copy.row_id(), card);
         }
     }
-    ctx.data_mut(|data| data.insert_temp(storage_cards_key(ctx),(current,std::sync::Arc::new(cards))));
+    store_storage_cards(ctx, current, std::sync::Arc::new(cards));
 }
 
 pub(super) fn storage_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
     // Scan transitions or a changed scope never re-use a prior rendered card.
-    ctx.data_mut(|d| d.remove::<(StorageCardScope,StorageCards)>(storage_cards_key(ctx)));
+    clear_storage_cards(ctx);
     if !bp.settings.storage_prefs_loaded {
         bp.settings.storage_prefs_loaded = true;
         if !f.app.demo {
@@ -1737,6 +1787,32 @@ fn storage_media_return_id(ctx: &egui::Context) -> Id {
     Id::unique(("w34-storage-media-return", ctx.viewport_id()))
 }
 
+fn store_storage_media_return(ctx: &egui::Context, saved: StorageMediaReturn) {
+    let key = storage_media_return_id(ctx);
+    ctx.data_mut(|data| data.insert_temp(key, saved));
+}
+
+#[test]
+fn w50_storage_media_return_real_context_store_uses_current_viewport() {
+    let ctx = egui::Context::default();
+    let id = storage_media_return_id(&ctx);
+    let other = Id::unique(("w34-storage-media-return", egui::ViewportId::from_hash_of("w50-media-other")));
+    let volume = test_volume_key("/fixture/volume", 7, Instant::now());
+    let saved = StorageMediaReturn { owner: 9, login: 3, steam_root: PathBuf::from("/fixture/steam"),
+        volume: volume.clone(), action: StorageMediaAction::RecordingSettings, detail: false, parent: None,
+        stack: vec![Page::Settings], tab: Tab::Home, opened_visit: 11, returned: None, pos: 4.0, target: 8.0 };
+    store_storage_media_return(&ctx, saved);
+    assert!(ctx.data(|data| data.get_temp::<StorageMediaReturn>(other)).is_none());
+    let found = ctx.data(|data| data.get_temp::<StorageMediaReturn>(id)).unwrap();
+    assert_eq!((found.owner, found.login, found.opened_visit), (9, 3, 11));
+    assert_eq!(found.volume, volume);
+    assert_eq!(found.action, StorageMediaAction::RecordingSettings);
+    assert!(found.returned.is_none());
+    assert_eq!((found.pos, found.target), (4.0, 8.0));
+    ctx.data_mut(|data| data.remove::<StorageMediaReturn>(id));
+    assert!(ctx.data(|data| data.get_temp::<StorageMediaReturn>(id)).is_none());
+}
+
 fn activate_storage_media(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context,
     selected: &storage_details::ReadOnlyLibrarySelection, action: StorageMediaAction, detail: bool) -> bool
 {
@@ -1784,7 +1860,7 @@ fn activate_storage_media(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Contex
     bp.settings.storage_detail_parent = None;
     let saved = StorageMediaReturn { owner, login, steam_root: f.app.local.steam_root.clone(), volume,
         action, detail, parent, stack, tab, opened_visit: bp.page_focus_epoch, returned: None, pos, target };
-    ctx.data_mut(|data| data.insert_temp(storage_media_return_id(ctx), saved));
+    store_storage_media_return(ctx, saved);
     ctx.request_repaint();
     true
 }

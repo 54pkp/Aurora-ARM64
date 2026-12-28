@@ -1487,7 +1487,7 @@ mod tests {
         let report = |playing_members| Event::FamilyRunningApps {
             steam_id: key.0, family_id: 12, apps: vec![model::FamilyRunningApp { app_id: key.1, playing_members }],
         };
-        let read = |state| Catalog::read(state, key).unwrap();
+        let read = |state: &State| Catalog::read(state, key).unwrap();
         assert_eq!(read(&state).occupancy_remedy(), None);
 
         let bound = model::FamilyPlayingMember { member: 11, owner: 8 };
@@ -1580,7 +1580,8 @@ mod tests {
         w47_copy_running(&mut state, key.1, vec![model::FamilyPlayingMember { member: 9, owner: 8 }]);
         let report = visible_copy_report(&state, key).expect("fresh connected sole-copy report");
         assert!(report.wait_for_sole_borrowed_copy);
-        assert!(report.repaint_after > Duration::ZERO && report.repaint_after <= Duration::from_secs(120));
+        let remaining = report.deadline.saturating_duration_since(Instant::now());
+        assert!(remaining > Duration::ZERO && remaining <= Duration::from_secs(120));
         assert!(visible_copy_report(&state, (9, key.1)).is_none());
         assert!(Catalog::read(&state, key).is_none(), "readout is not a preference grant");
         assert_eq!(family_launch_block(&state, key.1), Some(FamilyLaunchBlock::AllCopiesInUse));

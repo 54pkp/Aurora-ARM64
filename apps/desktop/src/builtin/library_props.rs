@@ -1823,6 +1823,7 @@ mod cloud_quota_tests {
     #[test]
     fn w48_properties_report_current_app_clock_and_notice() {
         use super::Library;
+        use i18n::t;
         let mut state=fixture(500);
         let mut r=report(100,80);
         r.finished=0;

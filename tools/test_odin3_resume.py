@@ -695,6 +695,7 @@ pub(crate) fn live_dock_session() -> bool { false }
     )
     accessibility_adapter = r"""
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 macro_rules! const_label {
     ($lang:expr, t!($key:literal)) => {
         i18n::fixed_label($lang, $key)

@@ -275,6 +275,18 @@ impl RecoveryPaint {
 fn recovery_paint_key(ctx:&egui::Context)->Id {
     Id::new(("bp-login-recovery-scope",ctx.viewport_id()))
 }
+
+// viewport_id accesses Context state itself. Resolve the viewport before
+// taking the data lock, including on ordinary no-input sign-in frames.
+fn clear_recovery_paint(ctx: &egui::Context) {
+    let marker = recovery_paint_key(ctx);
+    ctx.data_mut(|d| d.remove::<RecoveryPaint>(marker));
+}
+
+fn read_recovery_paint(ctx: &egui::Context) -> Option<RecoveryPaint> {
+    let marker = recovery_paint_key(ctx);
+    ctx.data(|d| d.get_temp(marker))
+}
 fn preferred_recovery_id(scope:RecoveryScope)->Id {
     (if scope.2 {err_offline_id()}else{err_retry_id()}).with(scope)
 }
@@ -523,7 +535,7 @@ fn show_inner(bp: &mut BigPicture, app: &mut SteamApp, ui: &mut Ui) {
         }
     });
     if leave_bp {
-        ctx.data_mut(|d|d.remove::<RecoveryPaint>(recovery_paint_key(&ctx)));
+        clear_recovery_paint(&ctx);
         bp.leave(&ctx);
         ctx.request_repaint();
         return;
@@ -534,7 +546,7 @@ fn show_inner(bp: &mut BigPicture, app: &mut SteamApp, ui: &mut Ui) {
     super::pin_modal::retire_session(bp);
     poll_sign_in_deadline(bp, app, &ctx);
     if app.login.cancelling {
-        ctx.data_mut(|d|d.remove::<RecoveryPaint>(recovery_paint_key(&ctx)));
+        clear_recovery_paint(&ctx);
         // Retire queued buttons with this page, not with the next account.
         let _ = bp.drain_pad_and_keys(&ctx, false);
         bp.focus.pause_frame();
@@ -720,7 +732,7 @@ fn show_inner(bp: &mut BigPicture, app: &mut SteamApp, ui: &mut Ui) {
     if !input_armed { presses.clear(); }
     // Under SteamGameMode (`SteamHeaderGroup::Hidden`), Exit Big Picture lives in `.BasicFooter` (`Start`).
     if steam_skin && !app.login.bp_osk_open && presses.iter().any(|(p, _)| *p == Press::Start) {
-        ctx.data_mut(|d|d.remove::<RecoveryPaint>(recovery_paint_key(&ctx)));
+        clear_recovery_paint(&ctx);
         nav_sound::play_with_policy(Cue::Back, nav_sounds);
         bp.leave(&ctx);
         ctx.request_repaint();
@@ -948,7 +960,7 @@ fn show_inner(bp: &mut BigPicture, app: &mut SteamApp, ui: &mut Ui) {
                 ctx.data_mut(|d|d.remove::<RecoveryPaint>(marker));
             }
         } else {
-            ctx.data_mut(|d| d.remove::<RecoveryPaint>(recovery_paint_key(&ctx)));
+            clear_recovery_paint(&ctx);
         }
         bp.focus.begin(ui, dir, press);
         bp.focus.moved |= row.is_some();
@@ -1903,7 +1915,7 @@ fn draw_connection_error(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> Opt
         .zip([ink.text,ink.dim,ink.faint,ink.text]) {
         paint::line_galley(&p,pos2(cx,layout.top+top),Align2::CENTER_TOP,label,galley,color);
     }
-    let armed = ui.ctx().data(|d|d.get_temp::<RecoveryPaint>(recovery_paint_key(ui.ctx())))
+    let armed = read_recovery_paint(ui.ctx())
         .is_some_and(|w|w.armed(scope,ui.ctx().cumulative_frame_nr()))
         && ui.ctx().current_pass_index()==0 && !ui.ctx().will_discard()
         && super::handoff::focused(ui.ctx()) && bp.focus.last_dir.is_none() && !bp.focus.moved;
@@ -2025,6 +2037,37 @@ fn w45_recovery_scope_retires_same_account_new_visit_and_entry_press() {
     let unavailable=(13,Some(7),false);
     assert!(!RecoveryPaint::observe(Some(second),unavailable,22).armed(unavailable,22));
     assert_eq!(preferred_recovery_id(unavailable),err_retry_id().with(unavailable));
+}
+
+#[cfg(test)]
+#[test]
+fn w50_recovery_paint_read_and_clear_do_not_reenter_context_lock() {
+    let ctx = egui::Context::default();
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let ctx = ui.ctx();
+        let scope = (12, Some(7), true);
+        let frame = ctx.cumulative_frame_nr();
+        let witness = RecoveryPaint::observe(None, scope, frame);
+        let marker = recovery_paint_key(ctx);
+        let other = Id::new(("bp-login-recovery-scope",
+            egui::ViewportId::from_hash_of("w50-other-login-viewport")));
+        assert_ne!(marker, other);
+        // Ordinary splash/form/saved drawing clears even when there was
+        // never a recovery card. That no-input path must not lock itself.
+        clear_recovery_paint(ctx);
+        assert_eq!(read_recovery_paint(ctx), None);
+        ctx.data_mut(|d| {
+            d.insert_temp(marker, witness);
+            d.insert_temp(other, witness);
+        });
+        assert_eq!(read_recovery_paint(ctx), Some(witness));
+        assert!(!read_recovery_paint(ctx).unwrap().armed(scope, frame));
+        assert!(read_recovery_paint(ctx).unwrap().armed(scope, frame + 1));
+        clear_recovery_paint(ctx);
+        assert_eq!(read_recovery_paint(ctx), None);
+        assert_eq!(ctx.data(|d| d.get_temp::<RecoveryPaint>(other)), Some(witness));
+    });
+    out.textures_delta.clear();
 }
 
 #[cfg(test)]
