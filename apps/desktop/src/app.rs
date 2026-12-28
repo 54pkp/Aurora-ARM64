@@ -233,6 +233,198 @@ fn replace_calibration_record(
     Ok(())
 }
 
+// eframe prefs flush asynchronously with no disk result. The Steam Play
+// settings use a separate, versioned local receipt before publishing a change.
+#[cfg(target_os = "linux")]
+const COMPATIBILITY_PREFS_FILE: &str = "compatibility-ui-v1.json";
+
+#[cfg(target_os = "linux")]
+fn compatibility_ordinary_profile() -> bool {
+    // Bind the already-supported ordinary scope without reading or changing
+    // a tool selection. Demo and private Play may not inherit this receipt.
+    client::store::preview_root().is_none()
+        && client::compat::LocalSelectionReadback::bind(
+            &client::compat::CompatWriteAction::SetGlobalDefault { tool: None },
+        ).is_ok()
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CompatibilityReceipt {
+    revision: u64,
+    global_revision: u64,
+    global: Option<String>,
+    show_all: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl CompatibilityReceipt {
+    fn valid(&self) -> bool {
+        self.revision > 0 && self.global_revision <= self.revision
+            && (self.global_revision != 0 || self.global.is_none())
+            && self.global.as_deref().is_none_or(|name| {
+                !name.is_empty() && name.len() <= 256 && name.trim() == name
+                    && !name.chars().any(char::is_control)
+            })
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct CompatibilityPreferences {
+    root: PathBuf,
+    confirmed: Option<CompatibilityReceipt>,
+    blocked: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl CompatibilityPreferences {
+    fn failure() -> std::io::Error {
+        std::io::Error::other("Compatibility preferences could not be verified")
+    }
+
+    fn read(root: &std::path::Path) -> std::io::Result<Option<CompatibilityReceipt>> {
+        use std::io::Read as _;
+        use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+        calibration_private_root(root)?;
+        let path = root.join(COMPATIBILITY_PREFS_FILE);
+        let file = match std::fs::OpenOptions::new()
+            .read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(&path)
+        {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        let opened = file.metadata()?;
+        if !calibration_file_meta(&opened) { return Err(Self::failure()); }
+        let mut bytes = Vec::new();
+        file.take(CALIBRATION_MAX_BYTES + 1).read_to_end(&mut bytes)?;
+        let current = std::fs::symlink_metadata(&path)?;
+        if !calibration_file_meta(&current) || bytes.len() as u64 != opened.len()
+            || (opened.dev(), opened.ino(), opened.len(), opened.mtime(), opened.mtime_nsec())
+                != (current.dev(), current.ino(), current.len(), current.mtime(), current.mtime_nsec())
+        {
+            return Err(Self::failure());
+        }
+        let out: CompatibilityReceipt = serde_json::from_slice(&bytes).map_err(|_| Self::failure())?;
+        if !out.valid() { return Err(Self::failure()); }
+        Ok(Some(out))
+    }
+
+    fn load(root: PathBuf, private: bool) -> Self {
+        if private { return Self { root, confirmed: None, blocked: true }; }
+        match Self::read(&root) {
+            Ok(confirmed) => Self { root, confirmed, blocked: false },
+            Err(_) => Self { root, confirmed: None, blocked: true },
+        }
+    }
+
+    fn replace(&self, expected: &Option<CompatibilityReceipt>, after: &CompatibilityReceipt,
+        permitted: impl Fn() -> bool) -> std::io::Result<()> {
+        use std::io::Write as _;
+        calibration_private_root(&self.root)?;
+        if !after.valid() || !permitted() || Self::read(&self.root)? != *expected {
+            return Err(Self::failure());
+        }
+        let mut tmp = tempfile::NamedTempFile::new_in(&self.root)?;
+        let bytes = serde_json::to_vec(after).map_err(|_| Self::failure())?;
+        tmp.write_all(&bytes)?;
+        tmp.as_file().sync_all()?;
+        if !permitted() || Self::read(&self.root)? != *expected { return Err(Self::failure()); }
+        tmp.persist(self.root.join(COMPATIBILITY_PREFS_FILE)).map_err(|err| err.error)?;
+        std::fs::File::open(&self.root)?.sync_all()?;
+        if Self::read(&self.root)?.as_ref() != Some(after) || !permitted() {
+            return Err(Self::failure());
+        }
+        Ok(())
+    }
+
+    fn commit(&mut self, global: Option<Option<String>>, show_all: Option<bool>,
+        permitted: impl Fn() -> bool) -> std::io::Result<u64> {
+        if self.blocked || !permitted() { return Err(Self::failure()); }
+        let before = self.confirmed.clone().unwrap_or_default();
+        let mut after = before.clone();
+        after.revision = before.revision.checked_add(1).filter(|value| *value < u64::MAX)
+            .ok_or_else(Self::failure)?;
+        if let Some(global) = global {
+            after.global = global;
+            after.global_revision = after.revision;
+        }
+        if let Some(show_all) = show_all { after.show_all = show_all; }
+        if let Err(err) = self.replace(&self.confirmed, &after, &permitted) {
+            match Self::read(&self.root) {
+                Ok(value) if value == self.confirmed => {}
+                Ok(value) if value.as_ref() == Some(&after) && permitted() => {
+                    // Only restore our own failed, verified revision; another
+                    // writer's newer record is never a rollback target.
+                    let mut rollback = before;
+                    rollback.revision = after.revision + 1;
+                    if self.replace(&value, &rollback, &permitted).is_ok() {
+                        self.confirmed = Some(rollback);
+                    } else { self.blocked = true; }
+                }
+                _ => self.blocked = true,
+            }
+            return Err(err);
+        }
+        self.confirmed = Some(after.clone());
+        Ok(after.global_revision)
+    }
+
+    fn show_all(&self) -> Option<bool> {
+        (!self.blocked).then(|| self.confirmed.as_ref().is_some_and(|entry| entry.show_all))
+    }
+
+    fn restore_global(&self, prefs: &mut Prefs) {
+        if let Some(entry) = self.confirmed.as_ref()
+            && entry.global_revision > prefs.compatibility_global_revision
+        {
+            prefs.proton_override = entry.global.clone();
+            prefs.compatibility_global_revision = entry.global_revision;
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn w41_compatibility_receipt_keeps_global_and_filter_independent() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut authority = CompatibilityPreferences::load(root.clone(), false);
+    assert_eq!(authority.show_all(), Some(false));
+    assert_eq!(CompatibilityPreferences::read(&root).unwrap(), None);
+    assert!(authority.commit(None, Some(true), || false).is_err());
+    assert_eq!(CompatibilityPreferences::read(&root).unwrap(), None);
+    let global = Some("proton_11-arm64".to_string());
+    let revision = authority.commit(Some(global.clone()), None, || true).unwrap();
+    assert_eq!(authority.commit(None, Some(true), || true).unwrap(), revision);
+    let reopened = CompatibilityPreferences::load(root.clone(), false);
+    assert_eq!(reopened.show_all(), Some(true));
+    let mut prefs = Prefs::default();
+    reopened.restore_global(&mut prefs);
+    assert_eq!(prefs.proton_override, global);
+    prefs.proton_override = None; // a later independent change already saved by eframe
+    reopened.restore_global(&mut prefs);
+    assert_eq!(prefs.proton_override, None);
+    assert!(authority.commit(None, Some(false), || true).is_ok());
+    assert_eq!(CompatibilityPreferences::load(root.clone(), false).show_all(), Some(false));
+    let before = CompatibilityPreferences::read(&root).unwrap();
+    let mut stale = CompatibilityPreferences::load(root.clone(), false);
+    let mut stages = std::cell::Cell::new(0);
+    assert!(authority.commit(None, Some(true), || {
+        let count = stages.get();
+        stages.set(count + 1);
+        count < 2 // refuse the exact second comparison after temporary staging
+    }).is_err());
+    assert_eq!(CompatibilityPreferences::read(&root).unwrap(), before);
+    assert!(authority.commit(None, Some(true), || true).is_ok());
+    assert!(stale.commit(Some(None), None, || true).is_err());
+    assert_eq!(CompatibilityPreferences::load(root.clone(), false).show_all(), Some(true));
+    assert_eq!(CompatibilityPreferences::load(root, true).show_all(), None);
+}
+
 struct CalibrationAuthority {
     root: PathBuf,
     confirmed: Option<CalibrationRecord>,
@@ -825,6 +1017,9 @@ pub struct Prefs {
     /// with, instead of Steam's pick. `None` follows Steam's choice.
     #[serde(default)]
     pub proton_override: Option<String>,
+    // Monotonic local sidecar receipt already represented by this eframe snapshot.
+    #[serde(default)]
+    compatibility_global_revision: u64,
     /// Linux: a Proton forced for single games (their Manage menu).
     #[serde(default)]
     pub proton_per_app: std::collections::BTreeMap<model::AppId, String>,
@@ -1036,6 +1231,7 @@ impl Default for Prefs {
             cap_fps: false,
             drm_host_ack: false,
             proton_override: None,
+            compatibility_global_revision: 0,
             proton_per_app: Default::default(),
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             odin_display_per_app: Default::default(),
@@ -3068,6 +3264,8 @@ pub struct SteamApp {
     boot_media_started: bool,
     pub registry: Registry,
     pub prefs: Prefs,
+    #[cfg(target_os = "linux")]
+    compatibility_preferences: CompatibilityPreferences,
     pub saved: Vec<SavedAccount>,
     saved_tx: mpsc::Sender<Vec<SavedAccount>>,
     saved_rx: mpsc::Receiver<Vec<SavedAccount>>,
@@ -3390,6 +3588,42 @@ mod qa_uri_ingress_tests {
 }
 
 impl SteamApp {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn compatibility_controls_writable(&self) -> bool {
+        !self.demo && !self.exiting && compatibility_ordinary_profile()
+            && self.compatibility_preferences.show_all().is_some()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn compatibility_show_all(&self) -> Option<bool> {
+        if !self.compatibility_controls_writable() { return None; }
+        self.compatibility_preferences.show_all()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn commit_compatibility_show_all(&mut self, expected: bool) -> std::io::Result<()> {
+        if self.compatibility_show_all() != Some(expected) { return Err(CompatibilityPreferences::failure()); }
+        self.compatibility_preferences.commit(None, Some(!expected), || compatibility_ordinary_profile())?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn commit_compatibility_default(&mut self, expected: &Option<String>, choice: Option<String>)
+        -> std::io::Result<()>
+    {
+        if !self.compatibility_controls_writable() || client::proton_override() != *expected {
+            return Err(CompatibilityPreferences::failure());
+        }
+        if choice == *expected { return Ok(()); }
+        let revision = self.compatibility_preferences.commit(Some(choice.clone()), None,
+            || compatibility_ordinary_profile() && client::proton_override() == *expected)?;
+        client::set_proton_override(choice.clone());
+        if client::proton_override() != choice { return Err(CompatibilityPreferences::failure()); }
+        self.prefs.proton_override = choice;
+        self.prefs.compatibility_global_revision = revision;
+        Ok(())
+    }
+
     pub fn new(cc: &eframe::CreationContext<'_>, link: Option<String>) -> Self {
         egui_extras::install_image_loaders(&cc.egui_ctx);
         // Subpixel text on Linux unless turned off (e.g. for a BGR or rotated
@@ -3403,6 +3637,12 @@ impl SteamApp {
         client::ipc::set_preferred_steam_ui_language(prefs.steam_ui_language.as_deref());
         let cfg_dir = client::store::config_dir();
         prefs.controller = load_controller_preferences(&cfg_dir, &prefs.controller);
+        #[cfg(target_os = "linux")]
+        let compatibility_preferences = {
+            let authority = CompatibilityPreferences::load(cfg_dir.clone(), !compatibility_ordinary_profile());
+            authority.restore_global(&mut prefs);
+            authority
+        };
         // Defer synchronous bundled-theme sync and directory scanning to a background
         // task scheduled after first paint so frame 1 stays inside the 150ms boot budget.
         let theme_manager = themes::ThemeManager::new(cfg_dir.join("themes"), cfg_dir.join("theme-data"));
@@ -3684,6 +3924,8 @@ impl SteamApp {
             local_rx,
             registry,
             prefs,
+            #[cfg(target_os = "linux")]
+            compatibility_preferences,
             saved,
             saved_tx,
             saved_rx,

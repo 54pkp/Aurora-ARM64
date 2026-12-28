@@ -3977,7 +3977,6 @@ struct SteamCompatScope {
 #[derive(Clone, Default)]
 struct SteamCompatVisit {
     scope: Option<SteamCompatScope>,
-    show_all: Option<bool>,
     generation: u64,
     writable: bool,
     held_pointer: bool,
@@ -3992,7 +3991,6 @@ impl SteamCompatVisit {
         let changed = self.scope != scope;
         if changed {
             self.scope = scope;
-            self.show_all = None;
             self.generation = self.generation.wrapping_add(1);
         }
         let writable = writable && self.scope.is_some();
@@ -4000,9 +3998,6 @@ impl SteamCompatVisit {
             self.held_pointer |= pointer_down || pointer_released;
         }
         self.writable = writable;
-        if writable && self.show_all.is_none() {
-            self.show_all = Some(false);
-        }
         let input_ready = writable && !changed && !self.held_pointer;
         if !pointer_down {
             self.held_pointer = false; // consume the stale release, not the next touch
@@ -5822,7 +5817,11 @@ fn paint_steam_play_compatibility_rows(
         }
         return (y + toggle_h + tail, out);
     }
-    let show_all = show_all.unwrap_or(false);
+    let show_all_label = if show_all.is_none() {
+        format!("{} · {}", show_all_label, t!("Not confirmed"))
+    } else {
+        show_all_label.to_string()
+    };
 
     if odin_body {
         y = paint_properties_subheading(ui, clip, left, y, width, &heading_label, card_sub_h, s);
@@ -5835,9 +5834,9 @@ fn paint_steam_play_compatibility_rows(
         }
         y += card_detail_h + card_gap;
         let toggle_rect = Rect::from_min_size(pos2(left, y), vec2(width, card_single_h));
-        if paint_properties_card_toggle(
+        if paint_properties_card_toggle_mode(
             ui, focus, all_key, toggle_rect, clip,
-            &show_all_label, None, show_all, s,
+            &show_all_label, None, show_all, show_all.is_some(), s,
         ) {
             out.toggled_show_all = true;
         }
@@ -5857,13 +5856,18 @@ fn paint_steam_play_compatibility_rows(
         }
         y += row_h;
         let all_rect = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
-        let all_hit = primitives::sp_row_toggle(
-            ui, focus, all_key, all_rect, clip,
-            &show_all_label, None, show_all, s,
-        );
-        record_qa_focus_label(all_key, all_rect, clip, all_hit.focused, &show_all_label);
-        if all_hit.activated {
-            out.toggled_show_all = true;
+        if let Some(show_all) = show_all {
+            let all_hit = primitives::sp_row_toggle(
+                ui, focus, all_key, all_rect, clip,
+                &show_all_label, None, show_all, s,
+            );
+            record_qa_focus_label(all_key, all_rect, clip, all_hit.focused, &show_all_label);
+            if all_hit.activated {
+                out.toggled_show_all = true;
+            }
+        } else {
+            paint_properties_card_toggle_mode(ui, focus, all_key, all_rect, clip,
+                &show_all_label, None, None, false, s);
         }
         y += row_h + 12.0 * s;
     }
@@ -6684,7 +6688,7 @@ fn draw_properties_inner(
     #[cfg(target_os = "linux")]
     let compat_visit_key = Id::unique(("w27-steam-compat-visit", ui.ctx().viewport_id()));
     #[cfg(target_os = "linux")]
-    let (mut compat_visit, compat_scope_changed, compat_input_ready) = {
+    let (compat_visit, compat_scope_changed, compat_input_ready) = {
         let mut visit = ui.ctx().data(|d| d.get_temp::<SteamCompatVisit>(compat_visit_key)).unwrap_or_default();
         let (down, released) = ui.ctx().input(|input| (input.pointer.any_down(), input.pointer.any_released()));
         let (changed, ready) = visit.update(compat_scope.clone(), compat_block.is_none(), down, released);
@@ -8234,7 +8238,9 @@ fn draw_properties_inner(
             let opener = Id::unique(("bp-manage-compat-tool", id));
             #[cfg(target_os = "linux")]
             {
-                let show_all = compat_visit.show_all;
+                // The filter belongs to the local preferences, not to this
+                // game's visit/sheet. An unknown scope never borrows its value.
+                let show_all = compat_scope.as_ref().and_then(|_| f.app.compatibility_show_all());
                 let summary = owned.as_ref().zip(compat_scope.as_ref()).map(|(app, scope)| {
                     cached_steam_compat_tool_summary(ui, bp, scope.owner, id, installed.as_ref(), app)
                 });
@@ -8272,8 +8278,11 @@ fn draw_properties_inner(
                     ui.ctx().request_repaint();
                 }
                 if outcome.toggled_show_all && compat_input_ready && let Some(show_all) = show_all {
-                    compat_visit.show_all = Some(!show_all);
-                    ui.ctx().data_mut(|d| d.insert_temp(compat_visit_key, compat_visit));
+                    if f.app.commit_compatibility_show_all(show_all).is_err() {
+                        f.actions.push(extensions::Action::Toast(
+                            t!("Could not save settings.").into(),
+                        ));
+                    }
                     ui.ctx().request_repaint();
                 }
             }
@@ -10905,27 +10914,21 @@ mod tests {
     }
 
     #[test]
-    fn w27_compatibility_reselect_consumes_old_release_and_never_inherits_expansion() {
+    fn w41_shared_compatibility_filter_does_not_let_a_new_visit_inherit_a_gesture() {
         let first = SteamCompatScope { owner: 7, epoch: 3, app: 42, visit: (1, 2), copy: None };
         let mut view = SteamCompatVisit::default();
         assert_eq!(view.update(Some(first.clone()), true, false, false), (true, false));
-        assert_eq!(view.show_all, Some(false));
-        view.show_all = Some(true);
         let original = view.generation;
         assert_eq!(view.update(Some(first.clone()), false, true, false), (false, false));
-        assert_eq!(view.show_all, Some(true), "busy keeps the same verified expansion");
         assert_eq!(view.update(Some(first.clone()), true, false, true), (false, false));
         assert_eq!(view.update(Some(first.clone()), true, false, false), (false, true));
         assert_eq!(view.generation, original);
         let reload = SteamCompatScope { epoch: 4, ..first.clone() };
         assert_eq!(view.update(Some(reload.clone()), false, false, false), (true, false));
         assert_ne!(view.generation, original, "a sheet from the old login is stale");
-        assert_eq!(view.show_all, None, "not an automatic Off or reused On");
         assert_eq!(view.update(Some(reload), true, false, false), (false, true));
-        assert_eq!(view.show_all, Some(false), "fresh readout defaults to its own collapsed choices");
         assert_eq!(view.update(None, false, true, false), (true, false));
         assert_eq!(view.update(Some(first), true, false, true), (true, false));
-        assert_eq!(view.show_all, Some(false));
     }
 
     #[test]
