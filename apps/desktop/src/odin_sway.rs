@@ -194,6 +194,27 @@ struct NativeHdrLab {
     g22_policy: Option<G22Policy>,
 }
 
+// Only identify our unreaped Aurora child to our already-verified private
+// production compositor. This is not a game grant: only the original
+// per-launch allow_tearing ticket can issue TEAR1 for one scoped native view.
+// Native HDR retains its separate, unchanged OWNER/BIND and headroom path.
+const MANAGED_TEARING: &str = "AURORA_ODIN_MANAGED_TEARING";
+
+fn offers_sdr_tear_owner(settings: Settings, legacy_hdr: Option<&OsStr>) -> bool {
+    settings.native_hdr.is_none() && legacy_hdr.is_none()
+        && !settings.headless && !settings.stock && !settings.single_attempt
+        && settings.lab.is_some() && settings.vulkan
+}
+
+// This opt-in belongs only to the private, supervised Sway process. Ignore
+// any inherited value and explicitly scrub it from the managed launcher.
+fn apply_managed_tearing_env(cmd: &mut Command, eligible_sway: bool) {
+    cmd.env_remove(MANAGED_TEARING);
+    if eligible_sway {
+        cmd.env(MANAGED_TEARING, "1");
+    }
+}
+
 // Check the requested CLI before plan::select can auto-enable a rotation lab.
 // No environment-only opt-in, and no invalid native request reaching a retry path.
 fn native_hdr_lab(
@@ -1035,6 +1056,9 @@ async fn run_drm_attempt(
     if settings.native_hdr.is_some() {
         cmd.arg("-V");
     }
+    let offer_sdr_tear_owner =
+        offers_sdr_tear_owner(settings, env::var_os("WLR_ODIN_DSI_HDR").as_deref());
+    apply_managed_tearing_env(&mut cmd, offer_sdr_tear_owner);
     apply_native_hdr_env(&mut cmd, settings.native_hdr, false);
     apply_headroom_env(&mut cmd, settings.headroom_target);
     apply_titleless_stacks(&mut cmd, settings);
@@ -1208,6 +1232,7 @@ async fn run_drm_attempt(
                 .env_remove("RADV_FORCE_VRS_CONFIG_FILE")
                 .env_remove("QT_IM_MODULE")
                 .env_remove("GTK_IM_MODULE");
+            apply_managed_tearing_env(&mut client, false);
             apply_native_hdr_env(&mut client, settings.native_hdr, true);
             apply_headroom_env(&mut client, None);
             apply_menu_controller(&mut client, settings.headless, env::var_os(MENU_CONTROLLER_ENV).as_deref());
@@ -1317,6 +1342,11 @@ async fn run_drm_attempt(
             }
             let end = tokio::select! {
                 _ = follow_headroom(hdr_owner.as_mut().zip(actuator.as_mut())), if monitor_headroom => unreachable!(),
+                // An optional OWNER exchange sleeps beside (never ahead of)
+                // startup/quit. Dropping this select closes its exact socket
+                // before any managed replacement can inherit the nomination.
+                _ = ipc::hold_sdr_tear_owner(&displays.ipc, pid, app_pid),
+                    if offer_sdr_tear_owner => unreachable!(),
                 _ = clear_after_uptime => unreachable!(),
                 // A managed request is acted upon only after this exact Child is
                 // reaped; it never changes the surrounding compositor ownership.
@@ -1674,6 +1704,39 @@ mod tests {
                 assert_eq!(native_hdr_lab(ordinary, off, None, on, app, Some(OsStr::new(raw))).unwrap(),
                     None);
             }
+        }
+    }
+
+    #[test]
+    fn w38_only_verified_private_managed_sdr_mode_offers_parent_identity() {
+        let ordinary = Settings::parse(&["--drm", "--lab-on", "--vulkan"]).unwrap();
+        assert!(offers_sdr_tear_owner(ordinary, None));
+        for legacy_hdr in ["", "0", "1"] {
+            assert!(!offers_sdr_tear_owner(ordinary, Some(OsStr::new(legacy_hdr))));
+        }
+        let mut cmd = Command::new("unused");
+        cmd.env(MANAGED_TEARING, "untrusted");
+        apply_managed_tearing_env(&mut cmd, true);
+        let entry = |cmd: &Command| cmd.as_std().get_envs()
+            .find(|(key, _)| *key == OsStr::new(MANAGED_TEARING))
+            .map(|(_, v)| v.map(OsStr::to_owned));
+        assert_eq!(entry(&cmd), Some(Some("1".into())));
+        apply_managed_tearing_env(&mut cmd, false);
+        assert_eq!(entry(&cmd), Some(None));
+        assert!(!cmd.as_std().get_envs().any(|(key, _)| key == OsStr::new(NATIVE_HDR)
+            || key == OsStr::new(HEADROOM_GATE) || key == OsStr::new("WLR_ODIN_DSI_HDR")));
+        // The normal supported plan selects lab + Vulkan; unselected/stock
+        // and diagnostics cannot enlarge the authority of another Sway.
+        for disabled in [
+            Settings { headless: true, ..ordinary },
+            Settings { native_hdr: Some(NativeHdrLab { selected_sdr_app: None,
+                g22_policy: None }), ..ordinary },
+            Settings { lab: None, ..ordinary },
+            Settings { stock: true, ..ordinary },
+            Settings { vulkan: false, ..ordinary },
+            Settings { single_attempt: true, ..ordinary },
+        ] {
+            assert!(!offers_sdr_tear_owner(disabled, None));
         }
     }
 
