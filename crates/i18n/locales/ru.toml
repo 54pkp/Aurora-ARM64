@@ -6807,3 +6807,8 @@
 "Steam chat assets are unavailable" = "Ресурсы чата Steam недоступны"
 "Steam chat assets not loaded" = "Ресурсы чата Steam не загружены"
 "Sticker preview only" = "Только предпросмотр стикеров"
+"{used} in use by other family members" = "Копий, занятых другими членами семьи: {used}"
+"Family copy use changed. Review the copies again." = "Данные об использовании семейных копий изменились. Проверьте их снова."
+"In use by another family member" = "Копия занята другим членом семьи"
+"Not in use by another family member" = "Другие члены семьи не используют эту копию"
+"Copy use not verified" = "Использование копии не подтверждено"

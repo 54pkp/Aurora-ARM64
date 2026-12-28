@@ -6680,3 +6680,8 @@
 "Steam chat assets are unavailable" = "Steam 聊天素材不可用"
 "Steam chat assets not loaded" = "Steam 聊天素材尚未加载"
 "Sticker preview only" = "仅预览贴纸"
+"{used} in use by other family members" = "其他家庭成员正在使用 {used} 份副本"
+"Family copy use changed. Review the copies again." = "家庭副本的占用情况已变更，请重新查看副本。"
+"In use by another family member" = "另一位家庭成员正在使用此副本"
+"Not in use by another family member" = "其他家庭成员未使用此副本"
+"Copy use not verified" = "未核实此副本的占用情况"
