@@ -88,6 +88,7 @@ fn pin_row_action(prefix: &str, key: &str, next: &str, purpose: crate::bigpictur
 }
 
 pub(super) fn family_readout_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
+    retire_personal_focus_on_render(bp);
     let now = FamilyReceiptStamp::now();
     if f.app.demo || bp.is_surface_pin_restricted(family_pin::RestrictedSurface::Settings) {
         bp.settings.family_readout.revoke();
@@ -157,9 +158,13 @@ fn retire_family_actions(event: &client::Event) {
     }
 }
 
+pub(super) fn personal_action_generation() -> u64 {
+    FAMILY_ACTION_LINK.with(std::cell::Cell::get)
+}
+
 // Online account actions must survive neither a relogin nor a reconnect with the same epoch.
 fn family_action_session(state: &client::State) -> Option<(model::SteamId, u64, u64)> {
-    let generation = FAMILY_ACTION_LINK.with(std::cell::Cell::get);
+    let generation = personal_action_generation();
     client::family::viewer(state)
         .filter(|_| state.online() && state.launch_epoch != 0 && generation != u64::MAX)
         .map(|owner| (owner, state.launch_epoch, generation))
@@ -304,6 +309,7 @@ fn family_change(change: FamilyChange, origin: SettingsOrigin, witness: PinWitne
 }
 
 pub(super) fn family_pin_rows(bp: &mut BigPicture, key_prefix: &str) -> Vec<Row> {
+    retire_personal_focus_on_render(bp);
     let now_secs = net_diag::current_unix_secs().unwrap_or(0);
     let restricted = bp.is_surface_pin_restricted(family_pin::RestrictedSurface::Settings)
         || bp.is_surface_pin_restricted(family_pin::RestrictedSurface::Store);
@@ -612,6 +618,37 @@ mod persistence_tests {
     }
 
     #[test]
+    fn w45_personal_account_transition_retires_old_review_and_focus_once() {
+        let mut bp=BigPicture::default();
+        bp.settings.section=ACCOUNT;
+        let old=Id::unique(("bp-set-row",ACCOUNT,"acct-signout"));
+        bp.focus.current=Some(old);
+        bp.settings.last_focus=Some(old);
+        bp.settings.last_row_index=Some(3);
+        bp.settings.root_row_ids=vec![old];
+        bp.settings.root_rendered=true;
+        bp.settings.confirm_until=10.0;
+        bp.settings.signout_guard=Some(ConfirmModal::open(DestructiveAction::SignOut));
+        let mut state=client::State::default();
+        state.phase=client::state::Phase::LoggedIn;
+        state.steam_id=7;state.account="synthetic".into();state.launch_epoch=4;
+        retire_personal_review(&mut bp.settings,&state,&client::Event::Link(client::Link::Reconnecting{attempt:1,retry_in:1}));
+        assert!(bp.settings.signout_guard.is_none());
+        assert_eq!(bp.settings.confirm_until,0.0);
+        assert!(bp.settings.root_rendered);
+        state.launch_epoch=5;
+        retire_personal_review(&mut bp.settings,&state,&client::Event::LaunchEpoch{owner:7,epoch:5});
+        assert!(!bp.settings.root_rendered);
+        assert!(bp.settings.last_focus.is_none());
+        retire_personal_focus_on_render(&mut bp);
+        assert_eq!(bp.focus.current,Some(nav_id(ACCOUNT)));
+        assert!(bp.settings.root_row_ids.is_empty());
+        bp.focus.current=Some(old);
+        retire_personal_focus_on_render(&mut bp);
+        assert_eq!(bp.focus.current,Some(old)); // not a recurring focus hijack
+    }
+
+    #[test]
     fn w39_security_stale_pin_policy_or_lock_snapshot_cannot_relax_or_open_new_review() {
         let mut ctrl = family_pin::PinLockController::unconfigured();
         ctrl.set_pin(&family_pin::PinCode::from_digits("1357").unwrap());
@@ -745,6 +782,45 @@ fn security_boundary_keeps_unrecognized_real_rows_and_never_activates_them() {
         if wake == "sec-pin-wake" && value == "fixture" && desktop == "sec-pin-desktop" && future == "future-warning"));
 }
 
+/// The identity transition event retires the previous personal root while
+/// retaining its old row IDs solely until the next paint can fence focus.
+/// Ordinary layout refreshes do not carry this invalidated-root witness.
+pub(super) fn retire_personal_focus_on_render(bp: &mut BigPicture) {
+    if matches!(bp.settings.section, ACCOUNT | SECURITY | FAMILY_READOUT)
+        && !bp.settings.root_rendered && !bp.settings.root_row_ids.is_empty()
+    {
+        let rail = nav_id(bp.settings.section);
+        bp.focus.take_press();
+        bp.focus.set_first_page_entry(false);
+        bp.focus.redirect_direction(rail);
+        bp.preferred=Some(rail);
+        bp.settings.last_focus=Some(rail);
+        bp.settings.last_row_index=None;
+        bp.settings.root_row_ids.clear();
+    }
+}
+
+fn retire_personal_review(state: &mut SettingsState, live: &client::State, event: &client::Event) {
+    use client::Event;
+    let identity_transition=matches!(event, Event::Connecting | Event::LoggedIn { .. }
+        | Event::LoggedOut { .. } | Event::ConnectionError { .. }
+        | Event::LoginFailed(_) | Event::LoginCancelled)
+        || matches!(event,Event::LaunchEpoch{owner,epoch} if live.steam_id==*owner && live.launch_epoch==*epoch);
+    if identity_transition || matches!(event,Event::Link(_)) {
+        state.confirm_until=0.0;
+        state.signout_guard=None;
+    }
+    if identity_transition && matches!(state.section,ACCOUNT|SECURITY|FAMILY_READOUT) {
+        state.last_focus=None;
+        state.last_row_index=None;
+        state.nav_paused=None;
+        state.rows_paused=None;
+        // Keep previous IDs only as a one-shot fence. The first actual
+        // personal projection clears them and restores its own rail.
+        state.root_rendered=false;
+    }
+}
+
 impl SettingsState {
     pub(in crate::bigpicture) fn observe_family_event(
         &mut self, state: &client::State, event: &client::Event, received: Option<FamilyReceiptStamp>,
@@ -752,6 +828,7 @@ impl SettingsState {
         // This existing Settings hook observes the same admitted event queue, after State.apply.
         super::cloud_readout::observe_after_apply(state, event);
         retire_family_actions(event);
+        retire_personal_review(self,state,event);
         self.family_readout.observe(state, event, received, FamilyReceiptStamp::now());
     }
 }

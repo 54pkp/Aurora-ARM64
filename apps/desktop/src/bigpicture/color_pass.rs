@@ -64,6 +64,16 @@ pub(crate) fn live_direct_scanout_active() -> bool {
     LIVE_DIRECT_SCANOUT_ACTIVE.load(Ordering::Acquire)
 }
 
+/// Read the shared Sway broker for the captured wake. An observation from a
+/// retired wake is not evidence of the current output, on either UI surface.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(crate) fn scoped_color_feedback_for_wake(
+    wake: u64,
+) -> Option<crate::odin_sway::feedback::LiveDisplayFeedback> {
+    let receipt = crate::odin_sway::feedback::live_display_feedback(wake);
+    (crate::odin_resume::recovery::global_wake_epoch() == wake).then_some(receipt)
+}
+
 /// Overrides compositor hardware-CTM support in tests.
 #[cfg(test)]
 pub(crate) fn set_live_compositor_supports_ctm(supported: bool) {
@@ -884,6 +894,29 @@ mod tint_guard {
     ) -> Option<u8> {
         (!live_hdr && !direct_scanout && alpha != 0 && max != 0).then_some(alpha.min(max))
     }
+    #[derive(Clone, Copy, Default)]
+    pub(super) struct ScopedOutput {
+        pub(super) managed: bool,
+        pub(super) hdr: Option<bool>,
+        pub(super) direct_scanout: Option<bool>,
+    }
+
+    pub(super) fn visible_alpha_for_output(
+        alpha: u8,
+        max: u8,
+        observation: Option<ScopedOutput>,
+        hdr_latched: bool,
+        direct_latched: bool,
+    ) -> Option<u8> {
+        let observation = observation?;
+        visible_alpha(
+            alpha,
+            max,
+            hdr_latched || (observation.managed && observation.hdr != Some(false)),
+            direct_latched || (observation.managed && observation.direct_scanout != Some(false)),
+        )
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -901,6 +934,38 @@ mod tint_guard {
     }
 }
 
+fn live_tier2_alpha(alpha: u8) -> Option<u8> {
+    // A clear latch is not a current readback. The plan can outlive an
+    // accepted Sway receipt by even one paint, without a new OUTPUT event
+    // publishing a veto. Re-read the same expiring broker as the QAM readout.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let (wake, observation) = {
+        let wake = crate::odin_resume::recovery::global_wake_epoch();
+        let observation = scoped_color_feedback_for_wake(wake).map(|sample| tint_guard::ScopedOutput {
+            managed: sample.managed,
+            hdr: sample.hdr,
+            direct_scanout: sample.direct_scanout,
+        });
+        (wake, observation)
+    };
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let observation = Some(tint_guard::ScopedOutput::default());
+
+    // Preserve the serialized event veto, even with a valid receipt on hand.
+    let safe_alpha = tint_guard::visible_alpha_for_output(
+        alpha,
+        MAX_TIER2_TINT_ALPHA,
+        observation,
+        live_output_hdr_active(),
+        live_direct_scanout_active(),
+    );
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if crate::odin_resume::recovery::global_wake_epoch() != wake {
+        return None;
+    }
+    safe_alpha
+}
+
 /// Paints the Tier 2 universal live viewport color tint on a strictly
 /// click-through `Order::Foreground` layer (`ctx.layer_painter`, zero pointer
 /// hit-testing or focus capture).
@@ -908,6 +973,14 @@ mod tint_guard {
 /// Does nothing for `Identity`, `BypassedForHdr`, `BypassedForDirectScanout`,
 /// `Tier1DrmCtm`, or zero alpha.
 pub fn paint_tier2_color_pass(ctx: &egui::Context, plan: &ColorPassPlan) {
+    paint_tier2_color_pass_checked(ctx, plan, live_tier2_alpha);
+}
+
+fn paint_tier2_color_pass_checked(
+    ctx: &egui::Context,
+    plan: &ColorPassPlan,
+    check_alpha: impl FnOnce(u8) -> Option<u8>,
+) {
     if let ColorPassPlan::Tier1DrmCtm { matrix_s31_32 } = *plan {
         // Tier 1 hardware CTM is applied by the compositor; Tier 2 overlay stays inactive.
         let _ = matrix_s31_32;
@@ -919,9 +992,6 @@ pub fn paint_tier2_color_pass(ctx: &egui::Context, plan: &ColorPassPlan) {
     let ColorPassPlan::Tier2ViewportOverlay { tint_rgba: [r, g, b, a], .. } = *plan else {
         return;
     };
-    let Some(safe_alpha)=tint_guard::visible_alpha(a,MAX_TIER2_TINT_ALPHA,
-        live_output_hdr_active(),live_direct_scanout_active()) else {return;};
-
     let screen = ctx.content_rect();
     if !rect_is_finite(screen) || screen.width() <= 0.0 || screen.height() <= 0.0 {
         return;
@@ -931,6 +1001,9 @@ pub fn paint_tier2_color_pass(ctx: &egui::Context, plan: &ColorPassPlan) {
         Order::Foreground,
         Id::unique(("bp-tier2-color-pass", ctx.viewport_id())),
     );
+    let Some(safe_alpha) = check_alpha(a) else {
+        return;
+    };
     let painter = ctx.layer_painter(layer_id);
     painter.rect_filled(
         screen,
@@ -1205,6 +1278,64 @@ mod tests {
             output.textures_delta.clear();
             assert!(output.shapes.is_empty(), "plan {plan:?} should emit zero shapes");
         }
+    }
+
+    #[test]
+    fn w45_color_paint_revalidates_managed_output_after_the_plan() {
+        use tint_guard::{ScopedOutput, visible_alpha_for_output};
+
+        let params = DisplayColorParams {
+            temperature_k: 4000,
+            night_mode_enabled: true,
+            night_mode_strength: 0.6,
+            ..Default::default()
+        };
+        let plan = evaluate_color_pipeline_for_scanout(&params, false, false, false);
+        let ColorPassPlan::Tier2ViewportOverlay { tint_rgba: [_, _, _, alpha], .. } = plan else {
+            panic!("expected SDR tint");
+        };
+        let sdr = ScopedOutput { managed: true, hdr: Some(false), direct_scanout: Some(false) };
+        let expired = ScopedOutput { managed: true, hdr: None, direct_scanout: None };
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_max(pos2(0.0, 0.0), pos2(800.0, 480.0));
+        for (output, hdr_latched, direct_latched, expected) in [
+            (Some(sdr), false, false, Some(alpha)),
+            (Some(expired), false, false, None),
+            (Some(ScopedOutput { direct_scanout: None, ..sdr }), false, false, None),
+            (Some(ScopedOutput { hdr: Some(true), ..sdr }), false, false, None),
+            (Some(ScopedOutput { direct_scanout: Some(true), ..sdr }), false, false, None),
+            (None, false, false, None), // wake changed between plan and paint
+            (Some(sdr), true, false, None), // native OUTPUT revoke still has veto
+            (Some(sdr), false, true, None),
+            (Some(sdr), false, false, Some(alpha)), // fresh same parameters resume once
+        ] {
+            let mut frame = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                |ui| paint_tier2_color_pass_checked(ui.ctx(), &plan, |a| {
+                    visible_alpha_for_output(a, MAX_TIER2_TINT_ALPHA, output, hdr_latched, direct_latched)
+                }),
+            );
+            frame.textures_delta.clear();
+            let fills: Vec<_> = frame.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::Shape::Rect(rect) if rect.fill != Color32::TRANSPARENT => {
+                    assert_eq!(rect.rect, screen);
+                    Some(rect.fill.a())
+                }
+                _ => None,
+            }).collect();
+            assert_eq!(fills, expected.into_iter().collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn w45_unmanaged_fixtures_keep_legacy_veto_and_alpha_cap() {
+        use tint_guard::{ScopedOutput, visible_alpha_for_output};
+
+        let fixture = Some(ScopedOutput::default());
+        assert_eq!(visible_alpha_for_output(255, MAX_TIER2_TINT_ALPHA, fixture, false, false), Some(MAX_TIER2_TINT_ALPHA));
+        assert_eq!(visible_alpha_for_output(255, MAX_TIER2_TINT_ALPHA, fixture, true, false), None);
+        assert_eq!(visible_alpha_for_output(255, MAX_TIER2_TINT_ALPHA, fixture, false, true), None);
+        assert_eq!(visible_alpha_for_output(0, MAX_TIER2_TINT_ALPHA, fixture, false, false), None);
     }
 
     #[test]
