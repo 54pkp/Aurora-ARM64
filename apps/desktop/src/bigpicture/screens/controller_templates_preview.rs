@@ -65,6 +65,7 @@ struct Active {
 pub(in crate::bigpicture) struct State {
     active: Option<Active>,
     closed_frame: Option<u64>,
+    closed_context: Option<Context>,
     return_to: Option<AppId>,
 }
 
@@ -187,6 +188,7 @@ fn update(bp: &mut BigPicture, intent: Intent) -> bool {
 pub(in crate::bigpicture) fn invalidate(bp: &mut BigPicture) -> bool {
     let Some(state) = bp.settings.controller_templates.active.take() else { return false };
     bp.settings.controller_templates.closed_frame = Some(state.context.cumulative_frame_nr());
+    bp.settings.controller_templates.closed_context = Some(state.context.clone());
     let game = state.origin.game;
     if bp.page() == Page::Controller(game) {
         set_scroll(bp, state.old_scroll);
@@ -198,7 +200,16 @@ pub(in crate::bigpicture) fn invalidate(bp: &mut BigPicture) -> bool {
 }
 
 pub(in crate::bigpicture) fn handle_direct_back(bp: &mut BigPicture) -> bool {
-    matches!(bp.page(), Page::Controller(_)) && owner_in_front(bp) && update(bp, Intent::Back)
+    if !matches!(bp.page(), Page::Controller(_)) || !owner_in_front(bp) { return false; }
+    let state = &bp.settings.controller_templates;
+    // Direct back can arrive in addition to the captured button in the same
+    // frame. Consume the duplicate before it leaves the returned list or page.
+    if state.active.as_ref().is_some_and(|active| active.phase_frame == active.context.cumulative_frame_nr())
+        || state.closed_context.as_ref().is_some_and(|ctx| state.closed_frame == Some(ctx.cumulative_frame_nr()))
+    {
+        return true;
+    }
+    update(bp, Intent::Back)
 }
 
 pub(in crate::bigpicture) fn capture(
@@ -505,8 +516,28 @@ mod tests {
         });
         assert_eq!(bp.focus.current, Some(opener_id(current.game)));
         assert_eq!(get_scroll(&mut bp), (29., 51.));
-        bp.back(2.0);
+        frame(&ctx, |_| bp.back(2.0)); // separate deliberate gesture/frame
         assert_eq!(bp.page(), Page::Game(current.game));
+    }
+
+    #[test]
+    fn w40_readonly_template_direct_back_cannot_cascade_same_frame() {
+        let ctx = Context::default();
+        let current = origin(54321);
+        let mut bp = virtual_controller(&ctx, current.game);
+        frame(&ctx, |ui| assert!(open_from_hit(&mut bp, ui, current.clone(), view(), true)));
+        frame(&ctx, |_| assert!(update(&mut bp, Intent::Preview(ControllerTemplateId::NintendoFaceLayout))));
+        frame(&ctx, |_| {
+            assert!(handle_direct_back(&mut bp));
+            assert!(handle_direct_back(&mut bp));
+            assert_eq!(bp.settings.controller_templates.active.as_ref().unwrap().screen, Screen::List);
+        });
+        frame(&ctx, |_| {
+            assert!(handle_direct_back(&mut bp));
+            assert!(handle_direct_back(&mut bp));
+            assert!(!is_open(&bp));
+            assert_eq!(bp.page(), Page::Controller(current.game));
+        });
     }
 
     #[test]
