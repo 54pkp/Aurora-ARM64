@@ -232,13 +232,101 @@ impl Check {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ApplyReview {
+    Changed,
+    Failed,
+    Saved,
+}
+
+fn apply_review(
+    draft: &Check, fresh: &Check, saved: &Option<String>, current: &Option<String>,
+    save: impl FnOnce() -> bool,
+) -> ApplyReview {
+    if !draft.unchanged(fresh, saved, current) {
+        ApplyReview::Changed
+    } else if save() {
+        ApplyReview::Saved
+    } else {
+        ApplyReview::Failed
+    }
+}
+
 #[derive(Clone)]
 struct Picker {
     visit: Id,
+    first_frame: u64,
+    seen_frame: u64,
+    review_opened: u64,
+    opener: Option<Id>,
+    review_scroll: f32,
     saved: Check,
     draft: Option<Check>,
     changed: bool,
+    save_failed: bool,
     emulation: DeviceEmulationPreset,
+}
+
+fn picker_continues(previous: Id, current: Id, seen: u64, frame: u64) -> bool {
+    previous == current && (seen..=seen.saturating_add(1)).contains(&frame)
+}
+
+fn picker_input_ready(pass: usize, first_frame: u64, frame: u64, returning: bool) -> bool {
+    pass == 0 && frame > first_frame && !returning
+}
+
+fn review_return_row(opener: Id, refresh: Id, registered: impl Fn(Id) -> bool) -> Option<Id> {
+    if registered(opener) {
+        Some(opener)
+    } else {
+        registered(refresh).then_some(refresh)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ReviewLayout {
+    card: Rect,
+    body: Rect,
+    cancel: Rect,
+    apply: Option<Rect>,
+}
+
+fn review_layout(view: Rect, s: f32, wanted: [f32; 2], text_h: f32, can_apply: bool) -> ReviewLayout {
+    use crate::bigpicture::steam_ui::modals::{confirm_card_width, zoo};
+
+    let inset = (16.0 * s).min(view.width().min(view.height()) * 0.04);
+    let room = view.shrink(inset);
+    let width = confirm_card_width(room, s).max(320.0 * s).min(room.width());
+    let pad = (24.0 * s).min(width * 0.08).min(room.height() * 0.08);
+    let inner_w = width - 2.0 * pad;
+    let gap = (12.0 * s).min(inner_w * 0.08).min(room.height() * 0.05);
+    let stack = can_apply && wanted[0] + gap + wanted[1] > inner_w;
+    let btn_h = (zoo::BUTTON_HEIGHT_CSS * s).max(paint::MIN_HIT_TARGET_PX)
+        .min(room.height() * 0.33);
+    let actions_h = if stack { 2.0 * btn_h + gap } else { btn_h };
+    let height = (2.0 * pad + text_h + gap + actions_h).min(room.height());
+    let card = Rect::from_center_size(room.center(), vec2(width, height));
+    let content = card.shrink(pad);
+    let action_top = content.bottom() - actions_h;
+    let body = Rect::from_min_max(
+        content.min, pos2(content.right(), (action_top - gap).max(content.top())),
+    );
+    let button = |x, y, w| Rect::from_min_size(pos2(x, y), vec2(w, btn_h));
+    let (cancel, apply) = if !can_apply {
+        (button(content.left(), action_top, inner_w), None)
+    } else if stack {
+        (
+            button(content.left(), action_top, inner_w),
+            Some(button(content.left(), action_top + btn_h + gap, inner_w)),
+        )
+    } else {
+        let w = (inner_w - gap) * 0.5;
+        (
+            button(content.left(), action_top, w),
+            Some(button(content.right() - w, action_top, w)),
+        )
+    };
+    ReviewLayout { card, body, cancel, apply }
 }
 
 fn clean(name: &str) -> String {
@@ -407,13 +495,14 @@ fn suppress_outer_ring_if_steam(bp: &mut BigPicture, steam_skin: bool, focused: 
     }
 }
 
-fn row(bp: &mut BigPicture, ui: &Ui, f: &Frame, y: &mut f32, key: Id, icon: &str, label: &str, status: &str) -> bool {
+fn row(bp: &mut BigPicture, ui: &Ui, f: &Frame, y: &mut f32, key: Id, icon: &str, label: &str, status: &str, ready: bool) -> bool {
     let h = (54.0 * f.s).max(44.0);
     let rect = Rect::from_min_size(pos2(f.view.left() + f.pad, *y), vec2((f.view.width() - 2.0 * f.pad).min(950.0 * f.s), h));
     *y += h + (8.0 * f.s).max(6.0);
+    let clip = ui.clip_rect().intersect(f.view);
     let hit = if f.is_steam_skin() {
         use crate::bigpicture::steam_ui::modals::zoo;
-        let hit = bp.focus.item(ui, key, rect, ui.clip_rect(), Place::Page);
+        let hit = bp.focus.item(ui, key, rect, clip, Place::Page);
         suppress_outer_ring_if_steam(bp, true, hit.focused);
         let p = ui.painter();
         let r = zoo::scale_radius(zoo::CARD_RADIUS_CSS, f.s);
@@ -437,7 +526,8 @@ fn row(bp: &mut BigPicture, ui: &Ui, f: &Frame, y: &mut f32, key: Id, icon: &str
         let status_w = if status.is_empty() {
             0.0
         } else {
-            let sw = paint::text_width(p, status, w::font_semibold(15.0 * f.s));
+            let status_cap = (rect.width() * 0.35).max(1.0);
+            let sw = paint::text_width(p, status, w::font_semibold(15.0 * f.s)).min(status_cap);
             paint::line(
                 p,
                 pos2(rect.right() - 16.0 * f.s, cy),
@@ -445,7 +535,7 @@ fn row(bp: &mut BigPicture, ui: &Ui, f: &Frame, y: &mut f32, key: Id, icon: &str
                 status,
                 w::font_semibold(15.0 * f.s),
                 sub_ink,
-                (rect.width() * 0.35).max(1.0),
+                status_cap,
             );
             sw + 24.0 * f.s
         };
@@ -468,12 +558,20 @@ fn row(bp: &mut BigPicture, ui: &Ui, f: &Frame, y: &mut f32, key: Id, icon: &str
     } else {
         compact_row(bp, ui, f, key, rect, icon, label, status)
     };
+    // A partial row is still registered so the host can reveal it before
+    // another A, but cannot start a review or edit a preference.
     hit.activated
+        && ready
+        && hit.response.is_some()
+        && rect.is_positive()
+        && clip.contains_rect(rect)
         && ui.is_enabled()
         && !bp.focus.moved
         && !bp.launch_dialog
         && bp.menu.is_none()
         && bp.quick_access.is_none()
+        && bp.game_gear_menu.is_none()
+        && !bp.osk_open()
         && super::super::handoff::focused(ui.ctx())
 }
 
@@ -527,9 +625,11 @@ fn source(bp: &BigPicture, f: &Frame, id: AppId, dir: &Path) -> Result<Source, I
 // Reopening the page, switching copies or changing the saved choice drops
 // any pending edit. A different tool under the old name also needs review.
 pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId, dir: &Path, y: &mut f32) -> bool {
-    let key = Id::unique("bp-runtime-picker");
-    if id == 0 || f.app.state.steam_id == 0 || f.app.state.phase != client::state::Phase::LoggedIn
-        || f.app.state.account == "demo" || f.app.state.launching == Some(id)
+    let key = Id::unique(("bp-runtime-picker", ui.ctx().viewport_id()));
+    let frame = ui.ctx().cumulative_frame_nr();
+    if id == 0 || f.app.state.steam_id == 0 || f.app.state.launch_epoch == 0
+        || f.app.state.phase != client::state::Phase::LoggedIn
+        || f.app.demo || f.app.exiting || f.app.state.account == "demo" || f.app.state.launching == Some(id)
     {
         bp.compat_cache = None;
         bp.odin_display_cache = None;
@@ -545,13 +645,15 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId, dir: &Pat
             && matches!(g.state, model::InstallState::Installed | model::InstallState::UpdateRequired)
     });
     let visit = key.with((
-        f.app.state.steam_id, id, dir, has_app, pending, install_ready, client::proton_override(), bp.page_since.to_bits(),
+        f.app.state.steam_id, f.app.state.launch_epoch, id, dir, bp.page_focus_epoch,
+        bp.page_since.to_bits(), has_app, pending, install_ready, client::proton_override(),
     ));
     let current = client::app_proton(id);
-    let mut picker = ui
-        .ctx()
-        .data(|d| d.get_temp::<Picker>(key))
-        .filter(|p| p.visit == visit && p.saved.choice == current && bp.compat_cache.as_ref().is_some_and(|c| c.0 == id))
+    let prior = ui.ctx().data(|d| d.get_temp::<Picker>(key))
+        .filter(|p| picker_continues(p.visit, visit, p.seen_frame, frame));
+    let opener = prior.as_ref().and_then(|p| p.opener);
+    let mut picker = prior
+        .filter(|p| p.saved.choice == current && bp.compat_cache.as_ref().is_some_and(|c| c.0 == id))
         .unwrap_or_else(|| {
             bp.odin_display_cache = None;
             let checked = source(bp, f, id, dir);
@@ -580,78 +682,122 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId, dir: &Pat
             }
             bp.compat_cache = Some((id, native, default, builds));
             let emulation = load_emulation_preset_at(&device_emulation::store_path(), id);
-            Picker { visit, saved, draft: None, changed: false, emulation }
+            Picker {
+                visit, first_frame: frame, seen_frame: frame, review_opened: frame,
+                opener, review_scroll: 0.0, saved, draft: None, changed: false,
+                save_failed: false, emulation,
+            }
         });
 
     let mut refresh = false;
     let editing = picker.draft.is_some();
+    let return_to = if editing { None } else { picker.opener.take() };
+    let input_ready = picker_input_ready(ui.ctx().current_pass_index(), picker.first_frame, frame, return_to.is_some());
     if let Some(draft) = &picker.draft {
         let cancel = visit.with("cancel");
+        let apply = visit.with("apply");
+        let can_apply = draft.can_apply();
+        if bp.focus.current != Some(cancel) && (!can_apply || bp.focus.current != Some(apply)) {
+            let _ = bp.focus.take_press();
+            bp.focus.redirect_direction(cancel);
+        }
         bp.preferred = Some(cancel);
+        let ready = input_ready && frame > picker.review_opened;
+        let save_error = t!("Launch options could not be saved; try again.");
         let cancel_activated;
         let mut apply_activated = false;
         if f.is_steam_skin() {
-            use crate::bigpicture::steam_ui::modals::{confirm_card_width, zoo};
+            use crate::bigpicture::steam_ui::modals::zoo;
             let s = f.s;
             let view = f.view.intersect(ui.clip_rect());
-            let card_w = confirm_card_width(f.view, s);
-            let pad = (24.0 * s).min(card_w * 0.08);
-            let inner_w = (card_w - 2.0 * pad).max(1.0);
-            let desc = description(draft);
-            let dep_note = dependency_notice(draft.issue, f.app.state.link);
-            let btn_h = (zoo::BUTTON_HEIGHT_CSS * s).max(paint::MIN_HIT_TARGET_PX);
-            let mut body_h = 38.0 * s + 12.0 * s;
-            if picker.changed { body_h += 38.0 * s; }
-            body_h += 54.0 * s;
-            if dep_note.is_some() { body_h += 44.0 * s; }
-            if draft.can_apply() { body_h += 44.0 * s; }
-            let card_h = (pad * 2.0 + body_h + 18.0 * s + btn_h).min((f.view.height() - 32.0 * s).max(200.0 * s));
-            let card = Rect::from_center_size(f.view.center(), vec2(card_w, card_h));
-            let chrome = zoo::paint_d01_modal_shell(ui, view, card, 1.0, s, ui.is_enabled());
-            let mut cy = card.top() + pad;
-            let cx = card.left() + pad;
-            zoo::paint_zoo_section_heading(ui.painter(), cx, &mut cy, inner_w, t!("Review launch preference"), true, s);
-            let draw_line = |cy: &mut f32, text: &str, color: Color32| {
-                *cy = paint::wrapped(ui.painter(), pos2(cx, *cy), text, w::font(17.0 * s), color, inner_w, 3).bottom() + 10.0 * s;
-            };
+            if !view.is_positive() {
+                bp.compat_cache = None;
+                bp.odin_display_cache = None;
+                ui.ctx().data_mut(|d| d.remove::<Picker>(key));
+                return false;
+            }
+            let labels = [t!("Cancel"), t!("Apply")];
+            let wanted = labels.map(|label| paint::pill_width(ui, true, label, s));
+            let measure = review_layout(view, s, wanted, 0.0, can_apply).body.width();
+            let mut lines = vec![(
+                t!("Review launch preference").to_owned(), w::font_bold(24.0 * s),
+                SpPalette::HIGH_EMPHASIS,
+            )];
             if picker.changed {
-                draw_line(&mut cy, t!("The launch options changed. Review them again before applying."), SpPalette::AMBER);
+                lines.push((
+                    t!("The launch options changed. Review them again before applying.").to_owned(),
+                    w::font(17.0 * s), SpPalette::AMBER,
+                ));
             }
-            draw_line(&mut cy, &desc, SpPalette::HIGH_EMPHASIS);
-            if let Some(text) = dep_note {
-                draw_line(&mut cy, text, SpPalette::AMBER);
+            if picker.save_failed {
+                lines.push((save_error.to_owned(), w::font(17.0 * s), SpPalette::AMBER));
             }
-            if draft.can_apply() {
-                draw_line(&mut cy, t!("Apply saves this choice for this game. Cancel keeps the previous setting."), SpPalette::GREYNEUTRAL_12);
+            lines.push((description(draft), w::font(17.0 * s), SpPalette::HIGH_EMPHASIS));
+            if let Some(text) = dependency_notice(draft.issue, f.app.state.link) {
+                lines.push((text.to_owned(), w::font(17.0 * s), SpPalette::AMBER));
             }
-            let gap = (zoo::MODAL_BUTTON_ROW_GAP_CSS * s).min(inner_w * 0.2);
-            let btn_y = (card.bottom() - pad - btn_h).max(cy + 8.0 * s);
-            let can_interact = ui.is_enabled() && !bp.focus.moved && !bp.launch_dialog
-                && bp.menu.is_none() && bp.quick_access.is_none() && super::super::handoff::focused(ui.ctx());
-            if draft.can_apply() {
-                let bw = ((inner_w - gap) * 0.5).max(1.0);
-                let cancel_r = Rect::from_min_size(pos2(cx, btn_y), vec2(bw, btn_h));
-                let apply_r = Rect::from_min_size(pos2(cx + bw + gap, btn_y), vec2(bw, btn_h));
-                cancel_activated = (zoo::zoo_focus_button(
-                    ui, &mut bp.focus, cancel, cancel_r, view, Some(icons::X), t!("Cancel"),
-                    zoo::ZooButtonState::Idle, false, true, s,
-                ).activated || chrome.dismissed_outside) && can_interact;
-                apply_activated = zoo::zoo_focus_button(
-                    ui, &mut bp.focus, visit.with("apply"), apply_r, view, Some(icons::CHECK), t!("Apply"),
+            if can_apply {
+                lines.push((
+                    t!("Apply saves this choice for this game. Cancel keeps the previous setting.").to_owned(),
+                    w::font(17.0 * s), SpPalette::GREYNEUTRAL_12,
+                ));
+            }
+            let rows: Vec<_> = lines.into_iter().map(|(text, font, ink)| {
+                let mut job = egui::text::LayoutJob::simple(text, font, ink, measure.max(1.0));
+                job.wrap.break_anywhere = true;
+                (ui.painter().layout_job(job), ink)
+            }).collect();
+            let gap = 8.0 * s;
+            let text_h = rows.iter().map(|(galley, _)| galley.size().y).sum::<f32>()
+                + gap * rows.len().saturating_sub(1) as f32;
+            let layout = review_layout(view, s, wanted, text_h, can_apply);
+            let can_interact = ready && ui.is_enabled() && !bp.focus.moved && !bp.launch_dialog
+                && bp.menu.is_none() && bp.quick_access.is_none() && bp.game_gear_menu.is_none()
+                && !bp.osk_open() && super::super::handoff::focused(ui.ctx());
+            let chrome = zoo::paint_d01_modal_shell(ui, view, layout.card, 1.0, s, can_interact);
+            if can_interact {
+                let wheel = if ui.rect_contains_pointer(layout.body) {
+                    ui.ctx().input_mut(|i| std::mem::take(&mut i.smooth_scroll_delta.y))
+                } else {
+                    0.0
+                };
+                picker.review_scroll += f.stick_scroll - wheel;
+            }
+            picker.review_scroll = picker.review_scroll.clamp(0.0, (text_h - layout.body.height()).max(0.0));
+            let painter = ui.painter().with_clip_rect(layout.body);
+            let mut cy = layout.body.top() - picker.review_scroll;
+            for (galley, ink) in rows {
+                let h = galley.size().y;
+                painter.galley(pos2(layout.body.left(), cy), galley, ink);
+                cy += h + gap;
+            }
+
+            let mut buttons = ui.new_child(egui::UiBuilder::new().max_rect(view));
+            if !can_interact {
+                buttons.disable();
+            }
+            let cancel_hit = zoo::zoo_focus_button(
+                &buttons, &mut bp.focus, cancel, layout.cancel, view, Some(icons::X), labels[0],
+                zoo::ZooButtonState::Idle, false, true, s,
+            );
+            cancel_activated = can_interact && (chrome.dismissed_outside
+                || (cancel_hit.activated && cancel_hit.response.is_some() && view.contains_rect(layout.cancel)));
+            if let Some(rect) = layout.apply {
+                let apply_hit = zoo::zoo_focus_button(
+                    &buttons, &mut bp.focus, apply, rect, view, Some(icons::CHECK), labels[1],
                     zoo::ZooButtonState::PrimaryBlue, false, true, s,
-                ).activated && can_interact;
-            } else {
-                let cancel_r = Rect::from_min_size(pos2(cx, btn_y), vec2(inner_w, btn_h));
-                cancel_activated = (zoo::zoo_focus_button(
-                    ui, &mut bp.focus, cancel, cancel_r, view, Some(icons::X), t!("Cancel"),
-                    zoo::ZooButtonState::Idle, false, true, s,
-                ).activated || chrome.dismissed_outside) && can_interact;
+                );
+                apply_activated = can_interact && apply_hit.activated && apply_hit.response.is_some()
+                    && view.contains_rect(rect);
             }
-            *y = card.bottom() + 16.0 * s;
+            *y = layout.card.bottom() + 16.0 * s;
         } else {
             heading(ui, f, y, t!("Review launch preference"));
             if picker.changed {
                 note(ui, f, y, t!("The launch options changed. Review them again before applying."));
+            }
+            if picker.save_failed {
+                note(ui, f, y, save_error);
             }
             note(ui, f, y, &description(draft));
             if let Some(text) = dependency_notice(draft.issue, f.app.state.link) {
@@ -660,32 +806,46 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId, dir: &Pat
             if draft.can_apply() {
                 note(ui, f, y, t!("Apply saves this choice for this game. Cancel keeps the previous setting."));
             }
-            cancel_activated = row(bp, ui, f, y, cancel, icons::X, t!("Cancel"), "");
-            if !cancel_activated && draft.can_apply() {
-                apply_activated = row(bp, ui, f, y, visit.with("apply"), icons::CHECK, t!("Apply"), "");
+            cancel_activated = row(bp, ui, f, y, cancel, icons::X, t!("Cancel"), "", ready);
+            if !cancel_activated && can_apply {
+                apply_activated = row(bp, ui, f, y, apply, icons::CHECK, t!("Apply"), "", ready);
             }
         }
         if cancel_activated {
             refresh = true;
         } else if apply_activated && draft.can_apply() {
             let fresh = Check::read(id, source(bp, f, id, dir), draft.choice.clone());
-            if draft.unchanged(&fresh, &picker.saved.choice, &client::app_proton(id)) {
-                let _ = client::runtime_config::set_compat_tool(id, draft.choice.clone());
-                refresh = true;
-            } else {
-                picker.changed = true;
-                picker.draft = Some(fresh);
-                bp.focus.current = Some(cancel);
-                ui.ctx().request_repaint();
+            match apply_review(draft, &fresh, &picker.saved.choice, &client::app_proton(id), || {
+                client::runtime_config::set_compat_tool(id, draft.choice.clone())
+                    .is_ok_and(|applied| applied.compat_tool == draft.choice)
+            }) {
+                ApplyReview::Saved => refresh = true,
+                ApplyReview::Failed => {
+                    picker.save_failed = true;
+                    picker.review_scroll = 0.0;
+                    ui.ctx().request_repaint();
+                }
+                ApplyReview::Changed => {
+                    picker.changed = true;
+                    picker.save_failed = false;
+                    picker.review_scroll = 0.0;
+                    picker.review_opened = frame;
+                    picker.draft = Some(fresh);
+                    bp.focus.redirect_direction(cancel);
+                    ui.ctx().request_repaint();
+                }
             }
         }
     } else {
         let (_, native, default, builds) = bp.compat_cache.as_ref().unwrap().clone();
+        if picker.save_failed {
+            note(ui, f, y, t!("Launch options could not be saved; try again."));
+        }
         if let Some(warning) = missing_compat_tool_warning(&picker.saved) {
             paint_missing_tool_banner(ui, f, y, &warning);
             let reset_id = visit.with("reset-to-automatic");
             bp.preferred = Some(reset_id);
-            if row(bp, ui, f, y, reset_id, icons::RESTORE, t!("Reset to Automatic"), "") {
+            if row(bp, ui, f, y, reset_id, icons::RESTORE, t!("Reset to Automatic"), "", input_ready) {
                 // The named tool may have reappeared, the pin changed, or the SD
                 // library disappeared since this panel opened. Never clear a stale view.
                 let current = client::app_proton(id);
@@ -693,9 +853,13 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId, dir: &Pat
                 if !picker.saved.reset_still_current(&fresh, &current) {
                     refresh = true;
                 } else if reset_to_automatic_with(&mut picker.saved, || {
-                    client::runtime_config::set_compat_tool(id, None).is_ok()
+                    client::runtime_config::set_compat_tool(id, None)
+                        .is_ok_and(|applied| applied.compat_tool.is_none())
                 }) {
                     refresh = true;
+                } else {
+                    picker.save_failed = true;
+                    ui.ctx().request_repaint();
                 }
             }
         }
@@ -738,17 +902,33 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId, dir: &Pat
                 (true, false) => icons::CHECK,
                 _ => icons::GEAR,
             };
-            if row(bp, ui, f, y, item, icon, &label, if selected { t!("Selected") } else { "" }) && !selected {
+            if row(bp, ui, f, y, item, icon, &label, if selected { t!("Selected") } else { "" }, input_ready)
+                && !selected {
                 let fresh = Check::read(id, source(bp, f, id, dir), choice.map(String::from));
                 picker.changed = fresh.source != picker.saved.source;
+                picker.save_failed = false;
+                picker.review_scroll = 0.0;
+                picker.review_opened = frame;
+                picker.opener = Some(item);
                 picker.draft = Some(fresh);
                 bp.focus.current = None;
                 ui.ctx().request_repaint();
                 break;
             }
         }
-        if picker.draft.is_none() && row(bp, ui, f, y, visit.with("refresh"), icons::REFRESH, t!("Refresh"), "") {
+        let refresh_id = visit.with("refresh");
+        if picker.draft.is_none() && row(bp, ui, f, y, refresh_id, icons::REFRESH, t!("Refresh"), "", input_ready) {
             refresh = true;
+        }
+        if let Some(opener) = return_to
+            && let Some(row) = review_return_row(opener, refresh_id, |row| bp.focus.exists(row))
+        {
+            // Close on the first list paint, after the actual opener (or the
+            // visible recovery action) has been registered. No stale A.
+            let _ = bp.focus.take_press();
+            bp.focus.redirect_direction(row);
+            bp.preferred = Some(row);
+            ui.ctx().request_repaint();
         }
         if picker.draft.is_none() && !refresh && has_app && !pending && !f.app.exiting
             && f.app.state.playing != Some(id) {
@@ -764,7 +944,7 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId, dir: &Pat
                 let item = visit.with(("device-emulation", preset));
                 let icon = if selected { icons::CHECK } else { icons::GEAR };
                 let status = if selected { t!("Selected") } else { "" };
-                if row(bp, ui, f, y, item, icon, device_preset_label(preset), status) && !selected {
+                if row(bp, ui, f, y, item, icon, device_preset_label(preset), status, input_ready) && !selected {
                     let store_path = device_emulation::store_path();
                     if save_emulation_preset_at(&store_path, id, preset).is_ok() {
                         device_emulation::load(device_emulation::load_policies_from_path(&store_path));
@@ -779,7 +959,7 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId, dir: &Pat
         && f.app.state.playing != Some(id) && picker.draft.is_none() {
         use crate::bigpicture::settings::game_input;
         if row(bp, ui, f, y, visit.with("virtual-controller"), icons::CONTROLLER,
-            t!("Virtual controller target"), &game_input::virtual_target_row_value(id)) {
+            t!("Virtual controller target"), &game_input::virtual_target_row_value(id), input_ready) {
             let before = game_input::per_game_virtual_target_override(id);
             if game_input::cycle_virtual_target_with_global(id, 1) == before {
                 note(ui, f, y, t!("Could not save controller settings."));
@@ -788,11 +968,14 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId, dir: &Pat
         }
     }
     if refresh {
+        picker.draft = None;
+        picker.save_failed = false;
         bp.compat_cache = None;
         bp.odin_display_cache = None;
         ui.ctx().request_repaint();
     }
     let show_display = !editing && !refresh && picker.draft.is_none() && picker.saved.source.is_some();
+    picker.seen_frame = frame;
     ui.ctx().data_mut(|d| d.insert_temp(key, picker));
     show_display
 }
@@ -800,6 +983,60 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId, dir: &Pat
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w37_runtime_review_keeps_cancel_and_apply_inside_small_scaled_view() {
+        let view = Rect::from_min_size(pos2(18.0, 36.0), vec2(644.0, 264.0));
+        for s in [1.0, 1.25, 1.42, 1.5] {
+            for wanted in [[70.0 * s, 74.0 * s], [290.0 * s, 320.0 * s]] {
+                for can_apply in [false, true] {
+                    let layout = review_layout(view, s, wanted, 1100.0 * s, can_apply);
+                    assert!(view.contains_rect(layout.card));
+                    assert!(layout.card.contains_rect(layout.body));
+                    assert!(layout.card.contains_rect(layout.cancel));
+                    assert!(layout.body.bottom() <= layout.cancel.top());
+                    if let Some(apply) = layout.apply {
+                        assert!(layout.card.contains_rect(apply));
+                        assert!(!layout.cancel.intersect(apply).is_positive());
+                    }
+                    assert_eq!(layout.apply.is_some(), can_apply);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w37_runtime_review_returns_only_to_registered_row_after_scope_check() {
+        let a = Id::unique(("picker", 17, 42, 4));
+        let relogin = Id::unique(("picker", 17, 42, 5));
+        let other_app = Id::unique(("picker", 17, 43, 4));
+        assert!(picker_continues(a, a, 9, 10));
+        assert!(!picker_continues(a, a, 9, 11));
+        assert!(!picker_continues(a, relogin, 9, 10));
+        assert!(!picker_continues(a, other_app, 9, 10));
+        assert!(!picker_input_ready(0, 9, 9, false));
+        assert!(!picker_input_ready(1, 9, 10, false));
+        assert!(!picker_input_ready(0, 9, 10, true));
+        assert!(picker_input_ready(0, 9, 10, false));
+        let opener = a.with("selection");
+        let refresh = a.with("refresh");
+        assert_eq!(review_return_row(opener, refresh, |_| true), Some(opener));
+        assert_eq!(review_return_row(opener, refresh, |r| r == refresh), Some(refresh));
+        assert_eq!(review_return_row(opener, refresh, |_| false), None);
+    }
+
+    #[test]
+    fn w37_runtime_apply_never_saves_a_stale_choice_or_closes_on_write_failure() {
+        let draft = Check { choice: Some("name".into()), tool: None, runtime: None,
+            linux: false, issue: None, source: None };
+        let stale = Check { issue: Some(Issue::Library), ..draft.clone() };
+        assert_eq!(apply_review(&draft, &stale, &None, &None, || panic!("stale: no write")),
+            ApplyReview::Changed);
+        assert_eq!(apply_review(&draft, &draft, &None, &draft.choice, || panic!("old pin: no write")),
+            ApplyReview::Changed);
+        assert_eq!(apply_review(&draft, &draft, &None, &None, || false), ApplyReview::Failed);
+        assert_eq!(apply_review(&draft, &draft, &None, &None, || true), ApplyReview::Saved);
+    }
 
     #[test]
     fn issue_text_covers_every_diagnostic() {
