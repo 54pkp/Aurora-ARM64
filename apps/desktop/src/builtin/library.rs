@@ -2563,6 +2563,9 @@ struct ShortcutPrefixChoice {
 #[derive(Default)]
 pub struct Library {
     pending_dlc: BTreeMap<u64,FrozenDlcReview>,
+    // Keep the legacy values separate from the current account's projection,
+    // so neither the old eframe snapshot nor a new account inherits the latter.
+    language_legacy: BTreeMap<AppId, String>,
     /// Declarative library layout tree from the active theme (empty = default Aurora library).
     layout: Option<SharedLibraryLayout>,
     /// This frame's downloads (paused?) and queue, for the right-click menu.
@@ -2891,6 +2894,7 @@ impl Extension for Library {
         let switched = matches!(event, client::Event::LoggedIn { steam_id, .. }
             if self.account.is_some_and(|owner| owner != *steam_id));
         if switched || matches!(event, client::Event::LoggedOut { .. } | client::Event::LoginFailed(_) | client::Event::ConnectionError { .. }) {
+            self.replace_game_language_projection(BTreeMap::new());
             self.reader = None;
             self.news_selection = None;
             self.cloud_hold = None;
@@ -3007,6 +3011,9 @@ impl Extension for Library {
                     self.plugin_selected = None;
                 }
                 self.account = Some(*steam_id);
+                #[cfg(not(test))]
+                self.restore_saved_game_languages(client::family::viewer(ctx.state)
+                    .filter(|owner| *owner == *steam_id && ctx.state.launch_epoch != 0));
                 #[cfg(all(target_os = "linux", target_arch = "aarch64", not(test)))]
                 if *steam_id != 0 && ctx.state.account != "demo" {
                     // Restore a trusted current cache after restart/relogin;
@@ -3365,9 +3372,15 @@ impl Extension for Library {
                 Err(err) => tracing::warn!(kind = ?err.kind(), "Could not save private game wrapper choices"),
             }
         }
+        let mut games = self.games.clone();
+        for (&app, legacy) in &self.language_legacy {
+            if let Some(settings) = games.get_mut(&app) {
+                settings.language.clone_from(legacy);
+            }
+        }
         let saved = Saved {
             tile: self.tile,
-            games: self.games.clone(),
+            games,
             favorites: self.favorites.clone(),
             hidden: self.hidden.clone(),
             custom: self.custom.clone(),
@@ -3423,6 +3436,9 @@ impl Extension for Library {
         let saved: Saved = serde_json::from_str(data).unwrap_or_default();
         self.tile = if saved.tile > 0.0 { saved.tile } else { 160.0 };
         self.games = saved.games;
+        self.language_legacy.clear();
+        #[cfg(not(test))]
+        self.restore_saved_game_languages(self.account);
         #[cfg(all(target_os = "linux", target_arch = "aarch64", not(test)))]
         { self.launch_options_book = LaunchOptionsBook::read(&client::store::config_dir()).ok(); }
         self.favorites = saved.favorites;
@@ -10173,6 +10189,25 @@ impl Library {
     }
 }
 
+#[test]
+fn w38_language_projection_keeps_other_fields_and_never_serializes_another_accounts_choice() {
+    let mut lib = Library::default();
+    lib.set_game_language(42, "english");
+    lib.set_game_branch(42, "stable".to_owned());
+    lib.replace_game_language_projection(BTreeMap::from([(42, "japanese".to_owned()), (43, "french".to_owned())]));
+    assert_eq!(lib.game_manage_snapshot(42).language, "japanese");
+    lib.project_game_language(42, "schinese".to_owned());
+    let old: Saved = serde_json::from_str(&lib.save().unwrap()).unwrap();
+    assert_eq!(old.games[&42].language, "english");
+    assert!(old.games[&43].language.is_empty());
+    lib.replace_game_language_projection(BTreeMap::from([(42, "".to_owned())]));
+    assert_eq!(lib.game_manage_snapshot(42).language, "");
+    assert_eq!(lib.game_manage_snapshot(42).branch, "stable");
+    assert!(lib.game_manage_snapshot(43).language.is_empty());
+    lib.replace_game_language_projection(BTreeMap::new());
+    assert_eq!(lib.game_manage_snapshot(42).language, "english");
+}
+
 impl crate::theme_renderer::LibraryHost for Library {
     fn is_detail_open(&self) -> bool {
         self.custom_selected.is_some()
@@ -13120,7 +13155,63 @@ impl Library {
         client::download::set_per_game_gameplay_throttle(id, client::download::gameplay_throttle_override_from_mode(mode));
     }
 
-    /// Only change Aurora's saved preference. Installing content is a separate action.
+    fn project_game_language(&mut self, id: AppId, chosen: String) {
+        let previous = self.games.get(&id).map(|settings| settings.language.clone()).unwrap_or_default();
+        self.language_legacy.entry(id).or_insert(previous);
+        self.set_game_language(id, &chosen);
+    }
+
+    fn replace_game_language_projection(&mut self, values: BTreeMap<AppId, String>) {
+        for (id, legacy) in std::mem::take(&mut self.language_legacy) {
+            if let Some(settings) = self.games.get_mut(&id) {
+                settings.language = legacy;
+            }
+        }
+        for (id, chosen) in values {
+            self.project_game_language(id, chosen);
+        }
+    }
+
+    #[cfg(not(test))]
+    fn restore_saved_game_languages(&mut self, owner: Option<SteamId>) {
+        let values = owner.and_then(|owner| match client::store::game_language_preferences(owner) {
+            Ok(choices) => Some(choices),
+            Err(error) => {
+                tracing::warn!(kind = ?error.kind(), "Game language preferences unavailable");
+                None
+            }
+        }).unwrap_or_default();
+        self.replace_game_language_projection(values);
+    }
+
+    /// Commit to Aurora's private language store before the existing download
+    /// consumers or the properties UI can see a new value. The caller still
+    /// owns the presented input scope and must not auto-request any content.
+    pub(crate) fn commit_game_language(
+        &mut self, state: &client::State, owner: SteamId, login: u64, id: AppId,
+        expected: &str, chosen: &str,
+    ) -> std::io::Result<Option<String>> {
+        use std::io::ErrorKind;
+        if self.account != Some(owner) || client::family::viewer(state) != Some(owner)
+            || login == 0 || state.launch_epoch != login || id == 0
+        {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        let app = state.apps.as_ref().and_then(|apps| apps.get(&id)).ok_or(ErrorKind::NotFound)?;
+        if !chosen.is_empty() && !client::game_language::choices(app).iter().any(|lang| lang == chosen) {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        if self.games.get(&id).map_or("", |settings| settings.language.as_str()) != expected {
+            return Err(ErrorKind::WouldBlock.into());
+        }
+        let durable = client::store::save_game_language_preference(owner, id, expected, chosen)?;
+        let Some(durable) = durable.filter(|actual| actual == chosen) else { return Ok(None) };
+        self.project_game_language(id, durable);
+        Ok(self.games.get(&id).map(|settings| settings.language.clone()))
+    }
+
+    /// Publish a verified choice (also used by existing in-memory test fixtures).
+    /// Installing content is a separate action.
     pub(crate) fn set_game_language(&mut self, id: AppId, language: &str) {
         if language.is_empty() || client::game_language::platform_key(language) {
             self.games.entry(id).or_default().language = language.to_owned();
