@@ -7270,36 +7270,50 @@ mod tests {
                         offset
                     }};
                 }
-                let move_picker = Id::unique(("bp-installed-move-picker", id));
-                let move_back = move_picker.with("back");
                 let move_id = Id::unique(("bp-manage-move", id, &move_dest));
-                reveal_fixture_row!(move_picker, "Move picker entry");
-                assert!(!bp.focus.exists(move_id), "destination must not precede its owner");
-                tick(&mut bp, true);
-                tick(&mut bp, false);
-                assert!(bp.focus.exists(move_back), "real Move picker opened");
-                assert!(!bp.focus.exists(move_picker), "parent cannot be a second action owner");
-                reveal_fixture_row!(move_id, "entire real Move row after reveal");
-                // Never confirm Move. Explicitly cancel the real picker and check its return.
-                reveal_fixture_row!(move_back, "Move picker cancel");
-                tick(&mut bp, true);
-                tick(&mut bp, false);
-                assert!(bp.focus.exists(move_picker));
-                assert_eq!(bp.focus.current, Some(move_picker));
-                assert!(!bp.focus.exists(move_id));
-                bp.scroller("page").pos = 0.0;
-                bp.scroller("page").target = 0.0;
-                let manage_picker = Id::unique(("bp-installed-manage-picker", id));
-                let manage_back = manage_picker.with("back");
                 let opener = Id::unique(("bp-manage-uninst", id));
                 let cancel = Id::unique(("bp-manage-uninst-cancel", id));
-                reveal_fixture_row!(manage_picker, "Manage picker entry");
-                assert!(!bp.focus.exists(opener), "uninstall must not precede its owner");
-                tick(&mut bp, true);
-                tick(&mut bp, false);
-                assert!(bp.focus.exists(manage_back), "real Manage picker opened");
-                assert!(!bp.focus.exists(move_id), "Move and Manage must not share an action owner");
+                // manage::page dispatches to two real renderers. Aurora retains
+                // flat rows; SteamGameMode alone owns the new scoped subpanels.
+                let steam = bp.is_steam_skin();
+                assert_eq!(steam, skin == ActiveSkin::SteamGameMode);
+                if steam {
+                    let move_picker = Id::unique(("bp-installed-move-picker", id));
+                    let move_back = move_picker.with("back");
+                    reveal_fixture_row!(move_picker, "Steam Move picker entry");
+                    assert!(!bp.focus.exists(move_id), "destination must not precede its owner");
+                    tick(&mut bp, true);
+                    tick(&mut bp, false);
+                    assert!(bp.focus.exists(move_back), "real Move picker opened");
+                    assert!(!bp.focus.exists(move_picker), "parent cannot be a second action owner");
+                    reveal_fixture_row!(move_id, "entire real Steam Move row after reveal");
+                    // Never confirm Move. Explicitly cancel the real picker and check its return.
+                    reveal_fixture_row!(move_back, "Move picker cancel");
+                    tick(&mut bp, true);
+                    tick(&mut bp, false);
+                    assert!(bp.focus.exists(move_picker));
+                    assert_eq!(bp.focus.current, Some(move_picker));
+                    assert!(!bp.focus.exists(move_id));
+                } else {
+                    // Original Aurora page regressions remain tested exactly.
+                    reveal_fixture_row!(move_id, "entire real Aurora Move row after reveal");
+                }
+                bp.scroller("page").pos = 0.0;
+                bp.scroller("page").target = 0.0;
+                if steam {
+                    let manage_picker = Id::unique(("bp-installed-manage-picker", id));
+                    let manage_back = manage_picker.with("back");
+                    reveal_fixture_row!(manage_picker, "Steam Manage picker entry");
+                    assert!(!bp.focus.exists(opener), "uninstall must not precede its owner");
+                    tick(&mut bp, true);
+                    tick(&mut bp, false);
+                    assert!(bp.focus.exists(manage_back), "real Manage picker opened");
+                    assert!(!bp.focus.exists(move_id), "Move and Manage must not share an action owner");
+                }
                 let offset = reveal_fixture_row!(opener, "entire uninstall row after reveal");
+                if !steam {
+                    assert!(bp.focus.exists(move_id), "Aurora still exposes the original move row");
+                }
                 tick(&mut bp, true);
                 assert!(bp.manage.confirm_uninstall);
                 let mut active = tick(&mut bp, false).1;
