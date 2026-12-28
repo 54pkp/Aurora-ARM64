@@ -744,6 +744,15 @@ pub(crate) fn begin_row_reveal_pass(ctx: &egui::Context, scroll_pos: f32, manual
     }));
 }
 
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn current_row_reveal_pass(ctx: &egui::Context) -> Option<RowRevealPass> {
+    // The helper's viewport_id() acquires the Context lock. Compute scope
+    // and pass before the data read, just as begin_row_reveal_pass does.
+    let key = row_reveal_key(ctx, "pass");
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data(|d| d.get_temp::<RowRevealPass>(key)).filter(|value| value.pass == pass)
+}
+
 /// Keep the stock first page intact. The real Aurora audio device controls
 /// continue in the same scroll body below its first viewport, not as a
 /// partially visible ninth stock row. Use the unscrolled fold so the mount
@@ -1438,9 +1447,7 @@ pub(crate) fn draw_scoped_quick_settings_sections(
     }
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    if let Some(pass) = ui.ctx().data(|d| {
-        d.get_temp::<RowRevealPass>(row_reveal_key(ui.ctx(), "pass"))
-    }).filter(|pass| pass.pass == ui.ctx().cumulative_pass_nr())
+    if let Some(pass) = current_row_reveal_pass(ui.ctx())
         && let Some((header, next)) = native_audio_continuation(
             span, viewport, layout.end, pass.scroll_pos, s,
         )
@@ -1537,6 +1544,27 @@ mod tests {
         assert!(take_quick_toggle_press(&ctx, key).is_none());
         assert_eq!(ctx.data(|data| data.get_temp::<u64>(key)), Some(9));
         assert_eq!(take_quick_toggle_press(&ctx, other_row).map(|press| press.frame), Some(8));
+    }
+
+    #[test]
+    fn w50_row_reveal_native_audio_read_uses_the_current_real_context_pass() {
+        let ctx = egui::Context::default();
+        let _ = ctx.run_ui(Default::default(), |ui| {
+            let ctx = ui.ctx();
+            assert!(current_row_reveal_pass(ctx).is_none());
+            begin_row_reveal_pass(ctx, 31.0, true);
+            let pass = current_row_reveal_pass(ctx).expect("current scoped paint receipt");
+            assert_eq!(pass.pass, ctx.cumulative_pass_nr());
+            assert_eq!(pass.scroll_pos, 31.0);
+            assert!(pass.manual && !pass.settled && pass.offer.is_none());
+            begin_row_reveal_pass(ctx, 92.0, false);
+            let next = current_row_reveal_pass(ctx).expect("current replacement");
+            assert_eq!(next.scroll_pos, 92.0);
+            assert!(!next.manual);
+        });
+        let _ = ctx.run_ui(Default::default(), |ui| {
+            assert!(current_row_reveal_pass(ui.ctx()).is_none(), "no prior-pass receipt");
+        });
     }
 
     struct RevealHarness {
