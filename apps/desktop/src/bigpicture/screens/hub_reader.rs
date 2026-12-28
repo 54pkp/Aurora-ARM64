@@ -2,6 +2,7 @@
 //! running game's visible Guides row. The host owns the return stack.
 use super::super::{input::Press, menu::RunningGuidesOrigin, nav_sound, osk};
 use super::{BigPicture, Frame, Page, Place};
+use super::community_news::{ReaderRowsPaint, reader_pointer_edges};
 use crate::builtin::hub::{self, HubTab, HubView, Io, ReaderChoice, ReaderUpdate, ReaderVisit, View};
 use client::{Command, hub::Request};
 use egui::{Id, Rect, Ui};
@@ -170,6 +171,9 @@ struct RunningEdges {
 
 struct Reader {
     visit: Visit,
+    owner: model::SteamId,
+    revision:u64,
+    actions:Option<ReaderRowsPaint>,
     view: HubView,
     keyboard: Option<osk::OskState>,
     keyboard_input: Option<(u64, osk::OskInput)>,
@@ -265,16 +269,18 @@ pub(in crate::bigpicture) fn route_input(
     }
     let Some(reader) = reader else {
         let back = cancel_edge(presses, false);
-        if back {
-            retain_after_back(presses, true);
-        }
+        retain_after_back(presses,back);
         return back;
     };
     let Ok(mut reader) = reader.lock() else {
-        return false;
+        let back=cancel_edge(presses,false);
+        retain_after_back(presses,back);
+        return back;
     };
     if reader.visit != visit {
-        return false;
+        let back=cancel_edge(presses,false);
+        retain_after_back(presses,back);
+        return back;
     }
     reader_input(bp, ctx, presses, &mut reader)
 }
@@ -338,17 +344,23 @@ fn reader_input(
         };
         reader.blocked_frame = Some(frame);
         reader.keyboard_input = None;
+        reader.revision=reader.revision.wrapping_add(1);
+        reader.actions=None;
+        reader.wait_pointer_up=true;
         retain_after_back(presses, !handled);
         ctx.request_repaint();
         return !handled;
     }
 
-    if presses
-        .iter()
-        .any(|&(p, _)| matches!(p, Press::A | Press::Move(_)))
-        || ctx.input(|i| i.pointer.any_pressed())
+    // A delayed result may arrive after Back. Do not discard its exact
+    // return anchor on an early A or pointer edge. An explicit new move may
+    // abandon the anchor only after a real interactive parent frame exists.
+    if reader.requested_focus.is_some()
+        && presses.iter().any(|&(p,_)|matches!(p,Press::Move(_)))
+        && reader.actions.as_ref().is_some_and(|paint|
+            paint.frame.checked_add(1)==Some(frame) && !paint.rows.is_empty())
     {
-        reader.requested_focus = None;
+        reader.requested_focus=None;
     }
     if reader.view.reader_is_editing()
         && reader.keyboard.is_none()
@@ -428,10 +440,11 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, arg: Option<
         ));
         return f.view.height();
     }
+    let Some((actual_owner,_))=owner else{return f.view.height();};
     let reader = ctx.data_mut(|d| {
         let prev = d.get_temp::<Arc<Mutex<Reader>>>(slot);
         if let Some(prev) = prev {
-            if prev.lock().is_ok_and(|r| r.visit == visit) {
+            if prev.lock().is_ok_and(|r| r.visit == visit && r.owner==actual_owner) {
                 return prev;
             }
         }
@@ -439,6 +452,9 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, arg: Option<
         view.open(visit.initial(), true);
         let next = Arc::new(Mutex::new(Reader {
             visit,
+            owner:actual_owner,
+            revision:0,
+            actions:None,
             view,
             keyboard: None,
             keyboard_input: None,
@@ -499,17 +515,36 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, arg: Option<
             }
         }
     }
-    let live = child.is_enabled()
+    let live = child.is_enabled() && child.is_visible()
         && running_visible
         && visit.active(bp)
+        && !f.app.exiting && bp.menu.is_none() && bp.quick_access.is_none()
         && super::super::handoff::focused(&ctx)
-        && ctx.current_pass_index() == 0
+        && !super::super::reader_frame_marked(&ctx,"covered")
+        && ctx.current_pass_index() == 0 && !ctx.will_discard()
         && reader.blocked_frame != Some(frame)
         && reader.painted_frame != Some(frame);
-    let body_input = live && reader.keyboard.is_none();
-    if !body_input {
-        child.disable();
-    }
+    let row_scope=Id::new((ROUTE,visit.token,visit.generation,actual_owner,bp.page_focus_epoch,
+        reader.revision,i18n::language().steam_name(),ctx.viewport_id(),
+        [area.min.x.to_bits(),area.min.y.to_bits(),area.max.x.to_bits(),area.max.y.to_bits(),
+            f.s.to_bits(),ctx.pixels_per_point().to_bits()]));
+    let prior=reader.actions.clone();
+    let mut painted=ReaderRowsPaint::new(row_scope,frame);
+    let (pointer_down,held,release)=reader_pointer_edges(&ctx);
+    let uninterrupted=prior.as_ref().is_some_and(|old|painted.follows(old));
+    if !live || !uninterrupted {reader.wait_pointer_up |= held||release;}
+    if reader.wait_pointer_up && !held && !release {reader.wait_pointer_up=false;}
+    // Remove stale projected releases before the underlying reader can
+    // process a direct pointer action. A real press on a currently witnessed
+    // row is separately checked below; scroll/physical editor paths survive.
+    let editing=reader.view.reader_is_editing();
+    let release_owned=prior.as_ref().is_some_and(|old|painted.follows(old)&&
+        (old.contact.is_some()||pointer_down.is_some_and(|p|old.rows.iter().any(|(_,r)|r.contains(p)))));
+    let body_input = live && reader.keyboard.is_none() && !reader.wait_pointer_up
+        && (!release || release_owned || (editing&&uninterrupted));
+    if !body_input {child.disable();}
+    let physical_search_key=body_input && editing && uninterrupted && ctx.input(|i|i.events.iter().any(|e|
+        matches!(e,egui::Event::Key{key:egui::Key::Enter|egui::Key::Escape,pressed:true,repeat:false,modifiers,..} if modifiers.is_none())));
     // Focus::item also handles pointers. Snapshot the single A edge before a
     // pointer on another tile can change the focused ID during layout.
     let mut confirm = if body_input && !bp.focus.moved && bp.focus.take_press() {
@@ -519,15 +554,20 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, arg: Option<
     };
     let desired = reader.requested_focus;
     let mut recovered = false;
+    let mut controller_admitted=false;
+    let mut pointer_admitted=0usize;
+    let mut invalid_pointer=false;
     let (commands, choice) = {
         let mut focus = |row_ui: &Ui, response: &egui::Response| {
             if !response.enabled() || !row_ui.is_enabled() {
                 return false;
             }
             let clip = row_ui.clip_rect().intersect(area).intersect(ctx.content_rect());
+            let fully_shown=reader_confirm_visible(response.rect,response.interact_rect,clip);
             if desired == Some(response.id) && !recovered {
                 restore_focus(bp, desired);
-                recovered = true;
+                if !fully_shown {response.scroll_to_me(Some(egui::Align::Center));}
+                recovered=fully_shown;
             }
             let hit = bp
                 .focus
@@ -535,11 +575,19 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, arg: Option<
             if hit.focused && bp.focus.moved && !clip.contains_rect(response.rect) {
                 response.scroll_to_me(Some(egui::Align::Center));
             }
+            let (stable,pointer)=if fully_shown {
+                painted.record(prior.as_ref(),response.id,response.rect,pointer_down,held,release)
+            } else {(false,false)};
+            if response.clicked() {
+                if desired.is_none() && pointer && !bp.focus.moved {pointer_admitted+=1;}
+                else {invalid_pointer=true;}
+            }
             if confirm != Some(response.id) {
                 return false;
             }
             confirm.take();
-            if reader_confirm_visible(response.rect, response.interact_rect, clip) {
+            if desired.is_none() && stable {
+                controller_admitted=true;
                 true
             } else {
                 // Reveal without navigating or replaying this A; only a new
@@ -557,9 +605,13 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, arg: Option<
             || !RunningGuidesOrigin::input_visible(bp, ui, f))
     {
         reader.view.retire_reader_commands(&commands);
+        if reader.painted_frame != Some(frame) || !visit.active(bp) {
+            reader.actions=None;
+        }
         return f.view.height();
     }
     reader.painted_frame = Some(frame);
+    reader.actions=Some(painted);
     if recovered {
         reader.requested_focus = None;
     }
@@ -607,8 +659,18 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, arg: Option<
         }
         out
     } else {
-        choice.map_or_else(ReaderUpdate::default, |choice| apply_choice(&mut reader.view, visit, choice))
+        // Io offers a pointer choice independently of the controller callback.
+        // Do not commit a stale or ambiguous click after a body reflow/return.
+        let admitted=controller_admitted || physical_search_key
+            || (pointer_admitted==1 && !invalid_pointer);
+        choice.filter(|_|admitted).map_or_else(ReaderUpdate::default,
+            |choice| apply_choice(&mut reader.view, visit, choice))
     };
+    if out.retire_requests || out.focus.is_some() || out.show_osk {
+        reader.revision=reader.revision.wrapping_add(1);
+        reader.actions=None;
+        reader.wait_pointer_up=held||release;
+    }
     if out.show_osk {
         reader.keyboard = Some(osk::OskState::game_draft());
         ctx.request_repaint();
