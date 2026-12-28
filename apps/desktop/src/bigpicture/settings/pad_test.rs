@@ -6,7 +6,7 @@ mod display;
 #[cfg(test)]
 mod tests;
 
-use super::{Act, BigPicture, CONTROLLER, ChoiceChange, Page, Row, current_controller_panel, choice, keyed_menu_step, menu_step, step_act};
+use super::{Act, BigPicture, CONTROLLER, ChoiceChange, Page, Row, current_controller_panel, choice, keyed_menu_step, menu_step};
 use crate::bigpicture::{Playback, input::Press};
 use super::pad_details::{addressable, controller_label, controller_test_row_key, is_sysfs};
 use super::controller_wizard::MotionFailure;
@@ -207,53 +207,98 @@ fn save_gyro_mapping(config: GyroConfig) {
     }
 }
 
-fn gyro_calibration_row(pad: &DetectedController, active_targets: Option<&[String]>) -> Row {
-    let gate = gyro_calibration_gate(pad, active_targets);
-    let label = t!("Gyro calibration");
-    if let Some(warning) = gyro_gate_warning(gate) {
-        return choice(
-            "ctrl-gyro-calibration",
-            label,
-            &warning,
-            t!("Unavailable (No Gyro)").to_owned(),
-            true,
-            true,
-            step_act(|_, _, _, _| {}),
-        );
+// Calibration of the virtual controller and configuring a native game-only
+// relative pointer are different capabilities. Off is always a safe rollback;
+// a non-motion virtual target can use As Mouse only with the independently
+// observed current native IMU source. This is never a sink/foreground grant.
+fn gyro_behavior_selectable(behavior: GyroBehavior, gate: GyroCalibrationGate, native_imu: bool) -> bool {
+    behavior == GyroBehavior::Off || gate == GyroCalibrationGate::Ready
+        || (behavior == GyroBehavior::AsMouse && native_imu
+            && matches!(gate, GyroCalibrationGate::NoTargetMotion { .. }))
+}
+
+fn gyro_behavior_options(current: GyroBehavior, gate: GyroCalibrationGate, native_imu: bool) -> Vec<GyroBehavior> {
+    GYRO_BEHAVIORS.into_iter().filter(|mode| *mode == current
+        || gyro_behavior_selectable(*mode, gate, native_imu)).collect()
+}
+
+fn gyro_mapping_note(behavior: GyroBehavior, gate: GyroCalibrationGate,
+    bias: Option<GyroBias>, save_failed: bool) -> String
+{
+    // Non-Off readback is loaded from or published only after a successful
+    // save. Off is deliberately published early for fail-safe cancellation,
+    // so a failed save is never represented as a persisted preference.
+    // Settings only exists outside running gameplay (rows_with_global_target).
+    // It cannot hold the compositor's current foreground/relative-sink lease.
+    let mut parts = Vec::new();
+    if save_failed {
+        parts.push(t!("Gyro mapping could not be saved.").to_owned());
+    } else if behavior.is_enabled() {
+        parts.push(t!("Gyro mapping saved; runtime output is not verified here.").to_owned());
     }
+    if behavior == GyroBehavior::AsMouse {
+        parts.push(t!("Mouse output is not available through the virtual gamepad.").to_owned());
+        parts.push(t!("Mouse mode requires an authorized native foreground game and relative pointer output.").to_owned());
+    }
+    // Calibration reports only the currently observed device/source bias;
+    // it must not replace the mapping/relative-route status or prove delivery.
+    if let Some(warning) = gyro_gate_warning(gate) {
+        parts.push(warning);
+    } else if let Some(bias) = bias.filter(|b| b.calibrated) {
+        parts.push(t!("Zero-drift calibrated ({x}, {y}, {z} deg/s)",
+            x = format!("{:+.2}", bias.offset_deg_s[0]),
+            y = format!("{:+.2}", bias.offset_deg_s[1]),
+            z = format!("{:+.2}", bias.offset_deg_s[2])));
+    } else {
+        parts.push(t!("Left/Right switches gyro mode; open input test to sample stationary zero-drift bias.").to_owned());
+    }
+    parts.join(" · ")
+}
 
-    let (idx, value, note) = {
-        let behavior = client::pads::gyro_config().behavior;
-        let idx = GYRO_BEHAVIORS.iter().position(|b| *b == behavior).unwrap_or(0);
-        let bias = gyro_calibration_snapshot(&pad.id).map(|(_, bias)| bias).unwrap_or_default();
-        let cal_status = if gyro_mapping_save_failed().load(std::sync::atomic::Ordering::Relaxed) {
-            t!("Gyro mapping could not be saved.").to_owned()
-        } else if bias.calibrated {
-            t!("Zero-drift calibrated ({x}, {y}, {z} deg/s)",
-                x = format!("{:+.2}", bias.offset_deg_s[0]),
-                y = format!("{:+.2}", bias.offset_deg_s[1]),
-                z = format!("{:+.2}", bias.offset_deg_s[2]))
-        } else if behavior == GyroBehavior::AsMouse {
-            t!("Mouse output is not available through the virtual gamepad.").to_owned()
-        } else {
-            t!("Left/Right switches gyro mode; open input test to sample stationary zero-drift bias.").to_owned()
-        };
-        (idx, gyro_behavior_label(behavior).to_owned(), cal_status)
-    };
-
+fn gyro_calibration_row(
+    cfg: GyroConfig, gate: GyroCalibrationGate, bias: Option<GyroBias>,
+    save_failed: bool, receipt: Option<GyroActivationReceipt>,
+) -> Row {
+    let native_imu = receipt.as_ref().is_some_and(|r| r.allows_now(GyroActivation::AlwaysOn));
+    let shown = gyro_behavior_options(cfg.behavior, gate, native_imu);
+    let idx = shown.iter().position(|b| *b == cfg.behavior).unwrap_or(0);
+    let entries = shown.iter().map(|b| {
+        let key = GYRO_BEHAVIORS.iter().position(|candidate| candidate == b).unwrap_or(0);
+        (format!("gyro-behavior-{key}"), gyro_behavior_label(*b).to_owned())
+    }).collect::<Vec<_>>();
+    let note = gyro_mapping_note(cfg.behavior, gate, bias, save_failed);
     choice(
         "ctrl-gyro-calibration",
-        label,
+        t!("Gyro calibration"),
         &note,
-        value,
+        gyro_behavior_label(cfg.behavior).to_owned(),
         idx == 0,
-        idx + 1 >= GYRO_BEHAVIORS.len(),
-        menu_step(GYRO_BEHAVIORS.iter().copied().map(gyro_behavior_label), Some(idx), |_, _, _, change| {
-            update_gyro_mapping(|config| {
-                let cur = GYRO_BEHAVIORS.iter().position(|b| *b == config.behavior).unwrap_or(0);
-                config.behavior = GYRO_BEHAVIORS[change.index(GYRO_BEHAVIORS.len(), cur)];
-            });
-            // Mapping choice does not override the independent motion-enable setting.
+        idx + 1 >= shown.len(),
+        keyed_menu_step(entries, Some(idx), move |_, _, ctx, change| {
+            let mut live = client::pads::gyro_config();
+            // No stale menu may reinterpret an index under another saved
+            // selection. Turning Off remains possible after source loss.
+            if live.behavior == cfg.behavior {
+                let next = match change {
+                    ChoiceChange::Pick(i) => shown.get(i).copied(),
+                    ChoiceChange::Step(_) => shown.get(change.index(shown.len(), idx)).copied(),
+                };
+                if let Some(next) = next {
+                    let fresh_native = receipt.as_ref().is_some_and(|r| r.allows_now(GyroActivation::AlwaysOn));
+                    let source_current = receipt.as_ref().is_none_or(|_| fresh_native);
+                    if gyro_behavior_selectable(next, gate, fresh_native)
+                        && (next == GyroBehavior::Off || source_current)
+                        && (next != live.behavior
+                            || gyro_mapping_save_failed().load(std::sync::atomic::Ordering::Relaxed))
+                    {
+                        live.behavior = next;
+                        save_gyro_mapping(live);
+                    }
+                }
+            }
+            // Saving preference cannot authorize or claim runtime output,
+            // nor override the independent motion-enable configuration.
+            ctx.request_repaint();
         }),
     )
 }
@@ -393,10 +438,9 @@ fn gyro_activation_note(cfg:GyroConfig,save_failed:bool,caps:GyroActivationCapab
     note
 }
 
-fn gyro_mapping_rows(pad:&DetectedController) -> Vec<Row> {
-    // Use the exact controller selected above, never a global/default SDL
-    // handle, model-key or the current state of a button/finger.
-    let receipt=client::pads::native_gyro_activation_receipt(pad);
+fn gyro_mapping_rows(receipt:Option<GyroActivationReceipt>) -> Vec<Row> {
+    // Use the same exact controller receipt selected above, never a global
+    // default SDL handle, model-key or current state of a button/finger.
     let caps=receipt.as_ref().map_or_else(GyroActivationCapabilities::default,|r|r.capabilities());
     gyro_mapping_rows_for_capabilities(
         client::pads::gyro_config(),
@@ -1768,9 +1812,20 @@ fn rows_with_global_target(
         .collect();
     if let Some(primary) = select_gyro_pad(&addressable_pads, configured_global) {
         let active_targets = active_target_metadata(&addressable_pads, configured_global);
-        out.push(gyro_calibration_row(primary, active_targets.as_deref()));
-        if gyro_calibration_gate(primary, active_targets.as_deref()) == GyroCalibrationGate::Ready {
-            out.extend(gyro_mapping_rows(primary));
+        let gate = gyro_calibration_gate(primary, active_targets.as_deref());
+        let receipt = client::pads::native_gyro_activation_receipt(primary);
+        let native_imu = receipt.as_ref().is_some_and(|r| r.allows_now(GyroActivation::AlwaysOn));
+        let bias = (gate == GyroCalibrationGate::Ready)
+            .then(|| gyro_calibration_snapshot(&primary.id)).flatten().map(|(_, bias)| bias);
+        let cfg = client::pads::gyro_config();
+        let failed = gyro_mapping_save_failed().load(std::sync::atomic::Ordering::Relaxed);
+        out.push(gyro_calibration_row(cfg, gate, bias, failed, receipt.clone()));
+        if gate == GyroCalibrationGate::Ready
+            || (native_imu && matches!(gate, GyroCalibrationGate::NoTargetMotion { .. }))
+        {
+            // Configuration and actual activation capability remain separately
+            // guarded, even when the native relative path is a candidate.
+            out.extend(gyro_mapping_rows(receipt));
         }
     }
     out
@@ -2721,6 +2776,47 @@ mod selection_tests {
             classify_motion_reason(&sysfs_xb, Some(&alt)),
             MotionReason::HardwareUnavailable
         );
+    }
+
+    #[test]
+    fn w50_gyro_mode_row_does_not_treat_calibration_as_runtime_output() {
+        let cfg = GyroConfig { behavior: GyroBehavior::AsMouse, ..Default::default() };
+        let calibrated = GyroBias { calibrated:true, offset_deg_s:[0.1,-0.2,0.3] };
+        let row = gyro_calibration_row(cfg,GyroCalibrationGate::Ready,Some(calibrated),false,None);
+        let Row::Choice { value,note,step,.. } = row else { panic!("gyro choice") };
+        assert_eq!(value,t!("As Mouse"));
+        assert!(note.contains(t!("Gyro mapping saved; runtime output is not verified here.")));
+        assert!(note.contains(t!("Mouse mode requires an authorized native foreground game and relative pointer output.")));
+        assert!(note.contains(t!("Mouse output is not available through the virtual gamepad.")));
+        assert!(note.contains("+0.10"));
+        assert!(step.menu.as_ref().unwrap().entries.iter().any(|(_,label)|label==t!("Off")));
+        let failed=gyro_mapping_note(cfg.behavior,GyroCalibrationGate::Ready,Some(calibrated),true);
+        assert!(failed.contains(t!("Gyro mapping could not be saved.")));
+        assert!(!failed.contains(t!("Gyro mapping saved; runtime output is not verified here.")));
+        assert!(failed.contains(t!("Mouse output is not available through the virtual gamepad.")));
+        assert!(failed.contains("+0.10"));
+    }
+
+    #[test]
+    fn w50_gyro_native_relative_config_does_not_relabel_virtual_target_or_grant_runtime() {
+        use GyroBehavior::*;
+        let gate=GyroCalibrationGate::NoTargetMotion {target:EmulatedDevice::Xbox360};
+        assert_eq!(gyro_behavior_options(Off,gate,false),[Off]);
+        assert_eq!(gyro_behavior_options(AsMouse,gate,false),[Off,AsMouse]);
+        assert_eq!(gyro_behavior_options(Off,gate,true),[Off,AsMouse]);
+        assert!(!gyro_behavior_selectable(AsMouse,gate,false));
+        assert!(gyro_behavior_selectable(AsMouse,gate,true));
+        assert!(!gyro_behavior_selectable(AsRightStick,gate,true));
+        assert!(gyro_behavior_selectable(Off,gate,false));
+        let cfg=GyroConfig{behavior:AsMouse,..Default::default()};
+        let row=gyro_calibration_row(cfg,gate,None,false,None);
+        let Row::Choice{value,note,step,..}=row else {panic!("saved mapping row")};
+        assert_eq!(value,t!("As Mouse"));
+        assert!(note.contains("xb360"));
+        assert!(note.contains(t!("Mouse output is not available through the virtual gamepad.")));
+        assert!(note.contains(t!("Gyro mapping saved; runtime output is not verified here.")));
+        assert_eq!(step.menu.as_ref().unwrap().entries.len(),2);
+        assert_eq!(gyro_behavior_options(AsMouse,GyroCalibrationGate::NoHardwareImu,false),[Off,AsMouse]);
     }
 
     #[test]
