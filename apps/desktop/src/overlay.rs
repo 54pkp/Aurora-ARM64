@@ -899,6 +899,268 @@ pub(crate) fn sync_managed_render(ctx: &egui::Context, intent: Option<HostedRend
         ctx.request_repaint_of(egui::ViewportId::ROOT);
     }
 }
+// The ROOT session owns the tearing command. Share only this small receipt cell
+// with the live drawer; do not put an egui Context inside its own data.
+type TearingSource = (u64, ManagedRenderScope, bool);
+#[derive(Default)]
+struct TearingHost {
+    source: Option<(Instant, TearingSource)>,
+    sample: Option<RenderLaneSample>,
+    // Keep one watermark for the authenticated live stream, across repeated
+    // polls, QAM remounts, and withdrawal/reselection of the same target.
+    last_receipt: Option<(TearingSource, RenderLaneSample)>,
+}
+type TearingFeed = std::sync::Arc<std::sync::Mutex<TearingHost>>;
+#[derive(Clone)]
+struct TearingDrawer(u64, TearingFeed, Option<(TearingSource, TearingView)>);
+
+fn tearing_feed(ctx: &egui::Context) -> TearingFeed {
+    ctx.data_mut(|d| {
+        let id = egui::Id::new("aurora.native-tearing.root.v1");
+        if let Some(feed) = d.get_temp::<TearingFeed>(id) { return feed; }
+        let feed = TearingFeed::default();
+        d.insert_temp(id, feed.clone());
+        feed
+    })
+}
+
+impl TearingHost {
+    fn select(&mut self, source: Option<TearingSource>, now: Instant) {
+        if self.live(now) != source { self.sample = None; }
+        self.source = source.map(|s| (now, s));
+    }
+
+    fn live(&self, now: Instant) -> Option<TearingSource> {
+        self.source.filter(|(at, _)| now.checked_duration_since(*at)
+            .is_some_and(|age| age < NATIVE_RENDER_FRESH)).map(|(_, s)| s)
+    }
+
+    fn record(&mut self, source: Option<TearingSource>, lane: Option<ManagedRenderLane>, now: Instant) {
+        // A late poll after capability/session withdrawal cannot repopulate it.
+        if self.live(now) != source || source.is_none() { self.sample = None; return; }
+        let Some((source, lane)) = source.zip(lane) else { self.sample = None; return; };
+        let fresh = RenderLaneSample { lane, observed_at: now };
+        if matches!(tearing_view_for(source.2, fresh, now), TearingView::EnableSent | TearingView::RestoreSent) {
+            if let Some((old_source, old)) = self.last_receipt
+                && old_source.0 == source.0 && old_source.1 == source.1
+                && (old.lane.connection_generation, old.lane.resource_generation)
+                    == (lane.connection_generation, lane.resource_generation)
+                && lane.sequence <= old.lane.sequence
+            {
+                // Duplicates can remain visible only without a break in
+                // authority and only until their original sample clock expires.
+                self.sample = (old_source == source && old.lane == lane
+                    && self.sample.is_some_and(|s| s.lane == lane)).then_some(old);
+                return;
+            }
+            self.last_receipt = Some((source, fresh));
+        }
+        self.sample = Some(fresh);
+    }
+}
+
+fn after_render_proof(
+    wanted: Option<TearingSource>, app: AppId, alive: bool, proven: Option<ManagedRenderScope>,
+) -> Option<TearingSource> {
+    wanted.filter(|(_, scope, _)| alive && scope.app_id == app && Some(*scope) == proven)
+}
+
+/// Called on the same foreground-owner tick as sync_managed_render (and None
+/// on its fence). A preference, a drawer selection, or a status row alone
+/// cannot acquire a connection, process identity or output generation.
+pub(crate) fn select_wayland_tearing(ctx: &egui::Context, wanted: Option<TearingSource>) {
+    let wanted = wanted.filter(|(login, scope, _)| proved_render_source(ctx, *login, *scope).is_some());
+    tearing_feed(ctx).lock().unwrap_or_else(|e| e.into_inner()).select(wanted, Instant::now());
+}
+
+pub(crate) fn bind_wayland_tearing_drawer(root: &egui::Context, panel: &egui::Context, visit: u64) {
+    let feed = tearing_feed(root);
+    let display = {
+        let host = feed.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        host.live(now).map(|s| (s, host.sample.map_or(TearingView::Unconfirmed, |sample| tearing_view_for(s.2, sample, now))))
+    };
+    let changed = panel.data_mut(|d| {
+        let id = egui::Id::new("aurora.native-tearing.drawer.v1");
+        if d.get_temp::<TearingDrawer>(id).is_some_and(|old| old.0 == visit
+            && std::sync::Arc::ptr_eq(&old.1, &feed) && old.2 == display) { return false; }
+        d.insert_temp(id, TearingDrawer(visit, feed, display));
+        true
+    });
+    if changed { panel.request_repaint(); }
+}
+
+pub(crate) fn unbind_wayland_tearing_drawer(panel: &egui::Context, visit: u64) {
+    let removed = panel.data_mut(|d| {
+        let id = egui::Id::new("aurora.native-tearing.drawer.v1");
+        if !d.get_temp::<TearingDrawer>(id).is_some_and(|bound| bound.0 == visit) { return false; }
+        d.remove::<TearingDrawer>(id);
+        true
+    });
+    if removed { panel.request_repaint(); }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum TearingView { Unconfirmed, Pending, Rejected, EnableSent, RestoreSent }
+
+/// Non-scanout QAM readback, independently bound to the current login, game
+/// and (for the native drawer) the current visit and effective profile value.
+pub(crate) fn wayland_tearing_view(ctx: &egui::Context, context: NativePerfContext, login: u64) -> TearingView {
+    let (visit, feed) = ctx.data(|d| {
+        d.get_temp::<TearingDrawer>(egui::Id::new("aurora.native-tearing.drawer.v1"))
+            .map(|TearingDrawer(visit, feed, _)| (Some(visit), Some(feed)))
+            .unwrap_or_else(|| (None, d.get_temp::<TearingFeed>(egui::Id::new("aurora.native-tearing.root.v1"))))
+    });
+    let Some(feed) = feed else { return TearingView::Unconfirmed };
+    let Some(profile) = native_perf_selection_for_login(ctx, context, Some(login), visit) else { return TearingView::Unconfirmed };
+    let host = feed.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    let Some((epoch, scope, desired)) = host.live(now) else { return TearingView::Unconfirmed };
+    if epoch != login || perf_owner(scope) != context || desired != profile.allow_tearing { return TearingView::Unconfirmed; }
+    let Some(sample) = host.sample else { return TearingView::Unconfirmed };
+    let state = tearing_view_for(desired, sample, now);
+    drop(host);
+    if state != TearingView::Unconfirmed {
+        ctx.request_repaint_after(NATIVE_RENDER_FRESH.saturating_sub(now.saturating_duration_since(sample.observed_at)));
+    }
+    state
+}
+
+fn tearing_view_for(desired: bool, sample: RenderLaneSample, now: Instant) -> TearingView {
+    use ManagedRenderPhase as P;
+    let lane = sample.lane;
+    if lane.connection_generation == 0 || lane.resource_generation == 0 || lane.request_id == 0
+        || lane.target != u32::from(desired)
+        || !now.checked_duration_since(sample.observed_at).is_some_and(|age| age < NATIVE_RENDER_FRESH) {
+        return TearingView::Unconfirmed;
+    }
+    use client::ingame::wire::RenderReply::TearingHintSent;
+    match (lane.phase, desired, lane.evidence) {
+        // The dedicated C30 setter authenticates the full ticket before
+        // exposing this reply. It proves a hint was SENT on its owned surface,
+        // never physical tearing, display timing, or a direct-scanout outcome.
+        (P::Observed, true, Some(TearingHintSent { submit_sequence, allow: true }))
+            if submit_sequence != 0 && submit_sequence == lane.sequence => TearingView::EnableSent,
+        (P::Released, false, Some(TearingHintSent { submit_sequence, allow: false }))
+            if submit_sequence != 0 && submit_sequence == lane.sequence => TearingView::RestoreSent,
+        (P::Requested | P::Armed, _, _) => TearingView::Pending,
+        (P::Rejected, _, _) => TearingView::Rejected,
+        _ => TearingView::Unconfirmed,
+    }
+}
+
+#[cfg(test)]
+mod w36_tearing_host_tests {
+    use super::*;
+
+    fn scope() -> ManagedRenderScope {
+        ManagedRenderScope { owner: 8, app_id: 9, playing_revision: 11,
+            output_generation: 12, peer_pid: 21, peer_start_ticks: 22 }
+    }
+
+    #[test]
+    fn selection_expiry_revoke_and_session_switch_clear_receipts_independently_of_drawer() {
+        let now = Instant::now();
+        let source = (3, scope(), true);
+        let mut h = TearingHost::default();
+        h.select(Some(source), now);
+        assert_eq!(h.live(now), Some(source));
+        assert_eq!(h.live(now + NATIVE_RENDER_FRESH), None);
+        let accepted = ManagedRenderLane { phase: ManagedRenderPhase::Armed, target: 1,
+            connection_generation: 7, request_id: 2, resource_generation: 4, ..Default::default() };
+        h.record(Some(source), Some(accepted), now);
+        assert_eq!(tearing_view_for(true, h.sample.unwrap(), now), TearingView::Pending);
+        let other = (3, ManagedRenderScope { output_generation: 13, ..scope() }, true);
+        h.select(Some(other), now);
+        assert!(h.sample.is_none());
+        h.record(Some(source), Some(accepted), now);
+        assert!(h.sample.is_none());
+        h.select(None, now);
+        h.record(Some(other), Some(accepted), now);
+        assert!(h.sample.is_none());
+    }
+
+    #[test]
+    fn reconnected_peer_output_or_a_dead_poll_cannot_acquire_tearing() {
+        let s = scope();
+        let want = Some((3, s, false));
+        assert_eq!(after_render_proof(want, s.app_id, true, Some(s)), want);
+        assert!(after_render_proof(want, s.app_id, false, Some(s)).is_none());
+        assert!(after_render_proof(want, s.app_id + 1, true, Some(s)).is_none());
+        assert!(after_render_proof(want, s.app_id, true, None).is_none());
+        for bad in [ManagedRenderScope { owner: 1, ..s }, ManagedRenderScope { playing_revision: 2, ..s },
+            ManagedRenderScope { output_generation: 3, ..s }, ManagedRenderScope { peer_pid: 5, ..s },
+            ManagedRenderScope { peer_start_ticks: 4, ..s }] {
+            assert!(after_render_proof(want, s.app_id, true, Some(bad)).is_none());
+        }
+    }
+
+    fn sent(allow: bool, seq: u64) -> ManagedRenderLane {
+        ManagedRenderLane { phase: if allow { ManagedRenderPhase::Observed } else { ManagedRenderPhase::Released },
+            connection_generation: 5, resource_generation: 9, request_id: if allow { 12 } else { 13 },
+            target: u32::from(allow), sequence: seq,
+            evidence: Some(client::ingame::wire::RenderReply::TearingHintSent { submit_sequence: seq, allow }) }
+    }
+
+    #[test]
+    fn only_signed_enable_or_restore_receipt_for_nonzero_same_submit_and_target_is_visible() {
+        let now = Instant::now();
+        let classify = |want, lane| tearing_view_for(want, RenderLaneSample { lane, observed_at: now }, now);
+        for (want, good) in [(true, TearingView::EnableSent), (false, TearingView::RestoreSent)] {
+            let lane = sent(want, 7);
+            assert_eq!(classify(want, lane), good);
+            for bad in [ManagedRenderLane { target: u32::from(!want), ..lane },
+                ManagedRenderLane { request_id: 0, ..lane }, ManagedRenderLane { connection_generation: 0, ..lane },
+                ManagedRenderLane { resource_generation: 0, ..lane }, ManagedRenderLane { sequence: 8, ..lane },
+                ManagedRenderLane { evidence: sent(!want, 7).evidence, ..lane },
+                ManagedRenderLane { phase: sent(!want, 7).phase, ..lane }, sent(want, 0)] {
+                assert_eq!(classify(want, bad), TearingView::Unconfirmed);
+            }
+            let unrelated = client::ingame::wire::RenderReply::Shaded {
+                submit_sequence: 7, image_index: 0, fragment_width: 1, fragment_height: 2, covered_draws: 2 };
+            assert_eq!(classify(want, ManagedRenderLane { evidence: Some(unrelated), ..lane }), TearingView::Unconfirmed);
+            assert_eq!(classify(want, ManagedRenderLane { phase: ManagedRenderPhase::Armed, ..lane }), TearingView::Pending);
+        }
+    }
+
+    #[test]
+    fn duplicate_does_not_refresh_and_rollback_needs_a_strictly_newer_submit_on_same_chain() {
+        let start = Instant::now();
+        let source = (1, scope(), true);
+        let restore = (1, scope(), false);
+        let mut h = TearingHost::default();
+        h.select(Some(source), start);
+        h.record(Some(source), Some(sent(true, 20)), start);
+        assert_eq!(tearing_view_for(true, h.sample.unwrap(), start), TearingView::EnableSent);
+        let later = start + NATIVE_RENDER_FRESH;
+        h.select(Some(source), later);
+        h.record(Some(source), Some(sent(true, 20)), later);
+        assert!(h.sample.is_none()); // no fresh proof after the lapsed source
+        h.select(Some(restore), later);
+        for old in [19, 20] {
+            h.record(Some(restore), Some(sent(false, old)), later);
+            assert!(h.sample.is_none());
+        }
+        h.record(Some(restore), Some(sent(false, 21)), later);
+        assert_eq!(tearing_view_for(false, h.sample.unwrap(), later), TearingView::RestoreSent);
+        let repeat = later + std::time::Duration::from_millis(1);
+        h.record(Some(restore), Some(sent(false, 21)), repeat);
+        assert_eq!(h.sample.unwrap().observed_at, later);
+    }
+
+    #[test]
+    fn saved_switch_and_observed_or_released_labels_without_submit_never_confirm_a_hint() {
+        let now = Instant::now();
+        for desired in [false, true] {
+            for phase in [ManagedRenderPhase::Observed, ManagedRenderPhase::Released] {
+                let lane = ManagedRenderLane { phase, connection_generation: 7, request_id: 2,
+                    resource_generation: 4, target: u32::from(desired), sequence: 3, evidence: None };
+                assert_eq!(tearing_view_for(desired, RenderLaneSample { lane, observed_at: now }, now), TearingView::Unconfirmed);
+            }
+        }
+    }
+}
+
 fn current_render_intent(ctx: &egui::Context) -> Option<HostedRenderIntent> {
     let (at, i) = ctx.data(|d| d.get_temp::<RenderIntentStamp>(render_input_id()))?;
     (at.elapsed() < NATIVE_RENDER_FRESH).then_some(i)
@@ -1814,6 +2076,7 @@ impl Overlay {
         self.confirm_stop = None;
         self.flush_notes();
         // GameStarted creates a fresh launch identity even if AppId is unchanged.
+        if let Some(old) = self.ingame.as_mut() { let _ = old.sync_wayland_tearing(None); }
         if self.game.is_some_and(|(id, _)| id == app_id) {
             if let Some(mut old) = self.ingame.take() {
                 release_overlay_focus(&old.ctx, true);
@@ -1987,6 +2250,8 @@ impl Overlay {
             let mut st = self.hypr_state.lock().unwrap_or_else(|e| e.into_inner());
             st.cancel_placement();
         }
+        select_wayland_tearing(ctx, None);
+        if let Some(old) = self.ingame.as_mut() { let _ = old.sync_wayland_tearing(None); }
         self.ingame = None;
         self.open = false;
         self.suspended = false;
@@ -2447,6 +2712,7 @@ impl Overlay {
     pub(crate) fn paint_managed_game_hud_layer(
         &mut self, key: ManagedGameHudKey, ctx: &egui::Context,
         rt: &tokio::runtime::Runtime, battery_percent: Option<f32>,
+        cached_temperatures: impl FnOnce(Instant, bool) -> (Option<f32>, Option<f32>),
     ) -> bool {
         use crate::bigpicture::{perf_hud_layout, quick_access::framegen_status};
         let Some(level) = self.managed_game_hud_layer(key) else { return false };
@@ -2459,6 +2725,8 @@ impl Overlay {
             self.standalone_sample.sample_for_output(scope, key.output_generation, rt, ctx)
         };
         let snapshot = perf_hud_snapshot_for_overlay(None, &Default::default(), battery_percent, false, measured);
+        let snapshot = with_visible_host_temperatures(snapshot,
+            level.is_visible() && title == Some(key.app_id), cached_temperatures);
         framegen_status::with_standalone_snapshot(ctx, || {
             perf_hud_layout::paint_perf_hud_for_managed_game(
                 ctx, level, &snapshot, perf_hud_layout::HudCorner::TopLeft, launch,
@@ -2511,14 +2779,16 @@ impl Overlay {
         self.managed_shortcut_hud.selection(key, Instant::now())
     }
     pub(crate) fn paint_managed_shortcut_hud_layer(&mut self, key: ManagedShortcutHudKey,
-        ctx: &egui::Context, battery_percent: Option<f32>) -> bool {
+        ctx: &egui::Context, battery_percent: Option<f32>,
+        cached_temperatures: impl FnOnce(Instant, bool) -> (Option<f32>, Option<f32>)) -> bool {
         use crate::bigpicture::{perf_hud_layout, quick_access::framegen_status};
         let Some(level) = self.managed_shortcut_hud_layer(key) else { return false; };
         // No per-game telemetry is inferred from this window or profile. The
-        // stock HUD keeps its honest unavailable fields, and the real battery
-        // value remains device-wide. No Steam sample or capture API is used.
+        // stock HUD keeps its honest unavailable fields; battery and cached
+        // host temperatures are device-wide. No Steam sample or capture API is used.
         let snapshot = perf_hud_snapshot_for_overlay(None, &Default::default(), battery_percent,
             false, Default::default());
+        let snapshot = with_visible_host_temperatures(snapshot, level.is_visible(), cached_temperatures);
         framegen_status::with_standalone_snapshot(ctx, || {
             perf_hud_layout::paint_perf_hud_current_locale(ctx, level, &snapshot, perf_hud_layout::HudCorner::TopLeft).is_some()
         })
@@ -3111,7 +3381,9 @@ fn poll_ingame(app: &mut SteamApp, ctx: &egui::Context) {
             // A replacement is not a final game stop. Discard old input/captures
             // rather than stamping buffered frames with the new connection.
             app.overlay.renderer_boundary();
+            select_wayland_tearing(ctx, None);
             if let Some(mut old) = app.overlay.ingame.take() {
+                let _ = old.sync_wayland_tearing(None);
                 old.set_open(false);
                 old.run(ctx, false, |_| {});
             }
@@ -3154,7 +3426,11 @@ fn poll_ingame(app: &mut SteamApp, ctx: &egui::Context) {
             && app.state.playing == Some(i.scope.app_id)
             && app.state.playing_revision == i.scope.playing_revision
     });
+    let tearing = tearing_feed(ctx);
+    let tearing_wanted = tearing.lock().unwrap_or_else(|e| e.into_inner()).live(Instant::now())
+        .filter(|(login, scope, _)| wanted.is_some_and(|(epoch, i)| epoch == *login && i.scope == *scope));
     let Some(s) = app.overlay.ingame.as_mut() else {
+        tearing.lock().unwrap_or_else(|e| e.into_inner()).record(None, None, Instant::now());
         app.overlay.present_history.clear();
         write_render_status(ctx, wanted, None);
         return;
@@ -3162,6 +3438,11 @@ fn poll_ingame(app: &mut SteamApp, ctx: &egui::Context) {
     let origin_app = s.conn.app_id;
     let res = s.poll();
     let feedback = s.sync_render(wanted.map(|(_, intent)| intent));
+    // C30 binds its tearing lane to the already-authenticated scope of this
+    // very sync_render tick. A still-cached intent cannot stand in for it.
+    let tearing_wanted = after_render_proof(tearing_wanted, origin_app, res.alive, feedback.as_ref().map(|(scope, _)| *scope));
+    let lane = s.sync_wayland_tearing(tearing_wanted.map(|(_, scope, desired)| (scope, desired)));
+    tearing.lock().unwrap_or_else(|e| e.into_inner()).record(tearing_wanted, lane, Instant::now());
     write_render_status(ctx, wanted, feedback);
     if wanted.is_some() && res.alive {
         ctx.request_repaint_after_for(
@@ -3288,6 +3569,7 @@ pub(crate) fn retire_game(app: &mut SteamApp, ctx: &egui::Context, id: AppId) {
 }
 
 fn drain_renderer(app: &mut SteamApp, ctx: &egui::Context, mut old: crate::ingame::Session) {
+    let _ = old.sync_wayland_tearing(None);
     let origin = old.conn.app_id;
     drain_captures(|| old.poll(), |res| deliver_capture(app, ctx, origin, res));
     old.set_open(false);
@@ -3295,6 +3577,7 @@ fn drain_renderer(app: &mut SteamApp, ctx: &egui::Context, mut old: crate::ingam
 }
 
 pub(crate) fn retire_ingame(app: &mut SteamApp, ctx: &egui::Context) {
+    select_wayland_tearing(ctx, None);
     if let Some(old) = app.overlay.ingame.take() {
         app.overlay.take_shot_requested = false;
         drain_renderer(app, ctx, old);
@@ -6416,6 +6699,40 @@ fn perf_hud_snapshot_for_overlay(
     }
 }
 
+// Read exactly the provider's current cache (never start a probe). Preserve
+// battery and other metrics; never retain one component from an earlier draw.
+fn with_visible_host_temperatures(
+    mut snapshot: crate::bigpicture::perf_hud_layout::PerfHudSnapshot, managed_visible: bool,
+    read: impl FnOnce(Instant, bool) -> (Option<f32>, Option<f32>),
+) -> crate::bigpicture::perf_hud_layout::PerfHudSnapshot {
+    let (cpu, gpu) = if managed_visible { read(Instant::now(), true) } else { (None, None) };
+    snapshot.cpu_temp_c = cpu.filter(|value| value.is_finite());
+    snapshot.gpu_temp_c = gpu.filter(|value| value.is_finite());
+    snapshot
+}
+
+#[cfg(test)]
+mod w36_hud_host_temperature_tests {
+    use super::*;
+
+    #[test]
+    fn inactive_skip_cache_and_missing_or_expired_sensor_does_not_reuse_a_previous_draw() {
+        let snapshot = perf_hud_snapshot_for_overlay(Some(60), &Default::default(),
+            Some(81.0), true, Default::default());
+        let warm = with_visible_host_temperatures(snapshot, true, |_, visible| {
+            assert!(visible); (Some(52.0), Some(48.0))
+        });
+        assert_eq!((warm.cpu_temp_c, warm.gpu_temp_c), (Some(52.0), Some(48.0)));
+        let partial = with_visible_host_temperatures(warm, true, |_, _| (None, Some(49.0)));
+        assert_eq!((partial.cpu_temp_c, partial.gpu_temp_c), (None, Some(49.0)));
+        let invalid = with_visible_host_temperatures(partial, true, |_, _| (Some(f32::NAN), None));
+        assert_eq!((invalid.cpu_temp_c, invalid.gpu_temp_c), (None, None));
+        let off = with_visible_host_temperatures(invalid, false, |_, _| panic!("inactive HUD must not read cache"));
+        assert_eq!((off.cpu_temp_c, off.gpu_temp_c), (None, None));
+        assert_eq!((off.battery_percent, off.native_fps), (Some(81.0), Some(60.0)));
+    }
+}
+
 fn standalone_scope(
     level: crate::bigpicture::perf_hud_layout::PerfOverlayLevel, visible: bool,
     playing: Option<(AppId, u64)>, rendered: Option<AppId>,
@@ -6467,6 +6784,8 @@ fn fps_hud(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, capture: Option<A
             true,
             measured,
         );
+        let snapshot = with_visible_host_temperatures(snapshot, level.is_visible(),
+            |now, visible| crate::bigpicture::system::SystemStatus::cached_host_temperatures(now, visible));
         crate::bigpicture::quick_access::framegen_status::with_standalone_snapshot(ctx, || {
             let _ = perf_hud_layout::paint_perf_hud_for_managed_game(
                 ctx, level, &snapshot, HudCorner::from_fps_corner(corner).unwrap_or(HudCorner::TopLeft),

@@ -136,7 +136,23 @@ impl Held {
 
     fn retire_pad(&mut self) {
         self.pad_generation = self.pad_generation.wrapping_add(1);
-        for key in PAD_KEYS { self.set(key, false); }
+        for (name, state) in KEYS.iter().zip(self.keys.iter_mut()) {
+            if PAD_KEYS.contains(name) {
+                // The retired lease owns neither an edge nor a call identity,
+                // even if a release was already observed before revocation.
+                state.epoch = state.epoch.wrapping_add(1);
+                state.down = false;
+                state.pad_call = None;
+            }
+        }
+    }
+
+    fn publish_pad(&mut self, generation:u64, call:PadCall, key:&str, down:bool) -> bool {
+        if self.pad_generation!=generation || !call.valid() || !PAD_KEYS.contains(&key) { return false; }
+        let Some(i)=KEYS.iter().position(|k|*k==key) else{return false};
+        let v = &mut self.keys[i]; let bound=down.then_some(call);
+        if v.down!=down || v.pad_call!=bound {v.epoch=v.epoch.wrapping_add(1);v.down=down;v.pad_call=bound;}
+        true
     }
 
     fn reset(&mut self) {
@@ -195,12 +211,7 @@ pub fn retire_pad() {
     HELD.lock().unwrap_or_else(|p| p.into_inner()).retire_pad();
 }
 pub fn publish_pad(generation:u64, call:PadCall, key:&str, down:bool) -> bool {
-    let mut h=HELD.lock().unwrap_or_else(|p| p.into_inner());
-    if h.pad_generation!=generation || !call.valid() || !PAD_KEYS.contains(&key) { return false; }
-    let Some(i)=KEYS.iter().position(|k|*k==key) else{return false};
-    let v = &mut h.keys[i]; let bound=down.then_some(call);
-    if v.down!=down || v.pad_call!=bound {v.epoch=v.epoch.wrapping_add(1);v.down=down;v.pad_call=bound;}
-    true
+    HELD.lock().unwrap_or_else(|p| p.into_inner()).publish_pad(generation, call, key, down)
 }
 
 pub fn is_down(key: &str) -> bool {
@@ -258,7 +269,7 @@ mod tests {
         h.retire_pad();
         assert_eq!(h.root_generation, current);
         assert_eq!(h.state("Mouse4"), root_state);
-        assert!(!h.state("PadR3").down);
+        assert!(!h.state("PadR3").down && h.state("PadR3").pad_call.is_none());
         h.reset();
         assert!(!h.state("PadR3").down && h.state("PadR3").pad_call.is_none());
     }
@@ -277,6 +288,36 @@ mod tests {
         }
         assert!(!root_assignable("mouse4"));
     }
+    #[test]
+    fn w36_pad_revoke_discards_held_identity_and_old_edges() {
+        let mut h = Held::new();
+        let call = PadCall { owner: 7, epoch: 8, generation: 9, target: PadTarget::Room {group: 1, room: 2} };
+        let root = h.replace_root_binding(h.root_generation, Some("Mouse4")).unwrap();
+        assert!(h.publish_root(root, "Mouse4", true));
+        let before = h.pad_generation;
+        assert!(h.publish_pad(before, call, "PadR3", true));
+        let old = h.state("PadR3");
+        let idle = h.state("PadL3");
+        h.retire_pad();
+        assert_eq!(h.state("PadR3"), KeyState { epoch: old.epoch.wrapping_add(1), ..UP });
+        assert_eq!(h.state("PadL3"), KeyState { epoch: idle.epoch.wrapping_add(1), ..UP });
+        assert!(!h.publish_pad(before, call, "PadR3", true));
+        assert!(!h.publish_pad(before, call, "PadR3", false));
+        assert!(h.state("Mouse4").down);
+        let now = h.pad_generation;
+        let new_call = PadCall { generation: 10, ..call };
+        assert!(h.publish_pad(now, new_call, "PadR3", false));
+        assert!(h.publish_pad(now, new_call, "PadR3", true));
+        let current = h.state("PadR3");
+        assert_eq!(current.pad_call, Some(new_call));
+        assert_ne!(current.epoch, old.epoch);
+        assert!(!h.publish_pad(before, call, "PadR3", false));
+        assert_eq!(h.state("PadR3"), current);
+        h.reset();
+        assert!(!h.state("Mouse4").down && !h.state("PadR3").down);
+        assert!(h.state("PadR3").pad_call.is_none());
+    }
+
     #[test]
     fn voice_ptt_held_is_edge_and_epoch_scoped() {
         let mut h = Held::new();

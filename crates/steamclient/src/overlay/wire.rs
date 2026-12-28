@@ -75,6 +75,8 @@ pub enum FromGame {
         chain: u64,
         half_rate: bool,
         pacing: bool,
+        /// True only for this live native surface's owned, reversible hint endpoint.
+        tearing: bool,
     },
     RenderReply(RenderTicket, RenderReply),
     Resize { width: u32, height: u32 },
@@ -162,6 +164,8 @@ pub enum RenderLane {
     FramePacing,
     /// Read-only observation, never a feature admission or setting.
     PresentIntervals,
+    /// Controls an owned native surface hint, not the compositor or monitor.
+    WaylandTearing,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RenderTicket {
@@ -184,6 +188,8 @@ pub enum RenderReply {
     /// not a physical scanout timestamp or a frame-pacing admission.
     PresentIntervals { last_sequence: u64, count: u8, intervals_us: [u32; PRESENT_CAP] },
     Admission(RenderLane, RenderAdmission),
+    /// The owned endpoint sent the requested hint (or restored it). No scanout claim.
+    TearingHintSent { submit_sequence: u64, allow: bool },
     Shaded {
         submit_sequence: u64,
         image_index: u32,
@@ -228,21 +234,22 @@ impl RenderLane {
         match r.u8()? {
             0 => Ok(Self::HalfRate),
             1 => Ok(Self::FramePacing),
-            _ => Err(bad()),
+            3 => Ok(Self::WaylandTearing), // 2 is the separate, read-only probe
+            _ => Err(io::Error::new(io::ErrorKind::InvalidData, "unknown render lane: request not accepted")),
         }
     }
 }
 pub fn supported_target(lane: RenderLane, n: u32) -> bool {
     match lane {
         RenderLane::PresentIntervals => n == 0,
-        RenderLane::HalfRate => n <= 1,
+        RenderLane::HalfRate | RenderLane::WaylandTearing => n <= 1,
         RenderLane::FramePacing => n == 0 || (24..=120).contains(&n),
     }
 }
 pub const PRESENT_CAP: usize = 32;
 pub const PRESENT_TTL_US: u32 = 1_500_000;
 const PROBE_V1: &[u8; 4] = b"ATP\x01";
-const VK_V1: &[u8; 4] = b"AVK\x01";
+const VK_V2: &[u8; 4] = b"AVK\x02";
 pub fn credential_socket(host_pid: u32, connection: u64) -> String {
     format!("aurora.managed.v1.{host_pid:08x}.{connection:016x}")
 }
@@ -363,12 +370,14 @@ impl FromGame {
                 chain,
                 half_rate,
                 pacing,
+                tearing,
             } => {
                 w.u8(RENDER_OFFER);
                 w.u64(*connection);
                 w.u64(*chain);
                 w.u8(*half_rate as u8);
                 w.u8(*pacing as u8);
+                w.u8(*tearing as u8);
             }
             FromGame::RenderReply(ticket, reply) => {
                 w.u8(RENDER_REPLY);
@@ -384,6 +393,11 @@ impl FromGame {
                         w.u8(0);
                         w.u8(lane as u8);
                         w.u8(status as u8);
+                    }
+                    RenderReply::TearingHintSent { submit_sequence, allow } => {
+                        w.u8(4);
+                        w.u64(submit_sequence);
+                        w.u8(allow as u8);
                     }
                     RenderReply::Shaded {
                         submit_sequence,
@@ -440,7 +454,7 @@ impl FromGame {
                 w.u32(*width);
                 w.u32(*height);
                 if matches!(self, FromGame::LayerHello { .. }) {
-                    w.0.extend_from_slice(VK_V1);
+                    w.0.extend_from_slice(VK_V2);
                 }
             }
             FromGame::Resize { width, height } => {
@@ -522,7 +536,7 @@ impl FromGame {
         Ok(match r.u8()? {
             HELLO => {
                 let (token, pid, width, height) = (r.str()?, r.u32()?, r.u32()?, r.u32()?);
-                if r.0 == VK_V1 {
+                if r.0 == VK_V2 {
                     FromGame::LayerHello {
                         token,
                         pid,
@@ -544,6 +558,7 @@ impl FromGame {
                     chain: r.nonzero()?,
                     half_rate: r.bool()?,
                     pacing: r.bool()?,
+                    tearing: r.bool()?,
                 };
                 r.end()?;
                 m
@@ -563,6 +578,7 @@ impl FromGame {
                         }
                         RenderReply::PresentIntervals { last_sequence, count, intervals_us }
                     }
+                    4 => RenderReply::TearingHintSent { submit_sequence: r.nonzero()?, allow: r.bool()? },
                     0 => RenderReply::Admission(
                         RenderLane::read(&mut r)?,
                         match r.u8()? {
@@ -927,7 +943,9 @@ mod tests {
         let mut body = new.encode();
         assert_eq!(body[..body.len() - 4], legacy.encode());
         assert_eq!(FromGame::decode(&body).unwrap(), new);
-        *body.last_mut().unwrap() = 2;
+        *body.last_mut().unwrap() = 1; // v1 cannot negotiate v2 request/reply layouts
+        assert_eq!(FromGame::decode(&body).unwrap(), legacy);
+        *body.last_mut().unwrap() = 3;
         assert_eq!(FromGame::decode(&body).unwrap(), legacy);
         assert_eq!(FromGame::Fps(50).encode(), [5, 50, 0, 0, 0]);
     }
@@ -945,6 +963,8 @@ mod tests {
             (RenderLane::HalfRate, 1),
             (RenderLane::FramePacing, 0),
             (RenderLane::FramePacing, 45),
+            (RenderLane::WaylandTearing, 0),
+            (RenderLane::WaylandTearing, 1),
         ] {
             let m = ToGame::RenderRequest {
                 ticket: t,
@@ -990,6 +1010,20 @@ mod tests {
             )
             .is_err()
         );
+        let hint = |seq, allow| FromGame::RenderReply(t, RenderReply::TearingHintSent { submit_sequence: seq, allow });
+        for allow in [false, true] {
+            let m = hint(17, allow);
+            assert_eq!(FromGame::decode(&m.encode()).unwrap(), m);
+        }
+        assert!(FromGame::decode(&hint(0, true).encode()).is_err());
+        let mut malformed = hint(17, true).encode();
+        *malformed.last_mut().unwrap() = 2;
+        assert!(FromGame::decode(&malformed).is_err());
+        let mut unknown = ToGame::RenderRequest {ticket:t,lane:RenderLane::WaylandTearing,target:1}.encode();
+        unknown[41] = 99;
+        assert!(ToGame::decode(&unknown).is_err());
+        let invalid = ToGame::RenderRequest {ticket:t,lane:RenderLane::WaylandTearing,target:2};
+        assert!(ToGame::decode(&invalid.encode()).is_err());
         let shaded = |count| {
             FromGame::RenderReply(
                 t,
