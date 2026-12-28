@@ -707,6 +707,155 @@ fn write_in_private_dir(dir: &Path, path: &Path, bytes: &[u8]) -> std::io::Resul
     Ok(())
 }
 
+// Separate from extensions' deferred eframe snapshot and from the login store.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GameLanguageBook {
+    owner: SteamId,
+    choices: BTreeMap<model::AppId, String>,
+}
+
+const GAME_LANGUAGE_MAX: usize = 256 * 1024;
+static GAME_LANGUAGE_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn game_language_file(base: &Path, owner: SteamId) -> std::io::Result<PathBuf> {
+    use std::io::ErrorKind;
+    if owner == 0 {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    match std::fs::symlink_metadata(base) {
+        Ok(meta) if !meta.is_dir() || meta.file_type().is_symlink() => {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    Ok(base.join(format!("game-languages-{owner}.json")))
+}
+
+fn read_game_language_file(path: &Path, owner: SteamId) -> std::io::Result<GameLanguageBook> {
+    use std::io::{ErrorKind, Read};
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
+    }
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            return Ok(GameLanguageBook { owner, choices: BTreeMap::new() });
+        }
+        Err(err) => return Err(err),
+    };
+    let meta = file.metadata()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 { // FILE_ATTRIBUTE_REPARSE_POINT
+            return Err(ErrorKind::InvalidData.into());
+        }
+    }
+    if !meta.is_file() || meta.file_type().is_symlink() {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    let mut bytes = Vec::new();
+    file.take(GAME_LANGUAGE_MAX as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > GAME_LANGUAGE_MAX {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    let book: GameLanguageBook = serde_json::from_slice(&bytes)
+        .map_err(|err| std::io::Error::new(ErrorKind::InvalidData, err))?;
+    if book.owner != owner || book.choices.iter().any(|(&id, value)| {
+        id == 0 || (!value.is_empty() && !crate::game_language::platform_key(value))
+    }) {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    Ok(book)
+}
+
+fn save_game_language_at(
+    base: &Path,
+    owner: SteamId,
+    app: model::AppId,
+    expected: &str,
+    chosen: &str,
+) -> std::io::Result<Option<String>> {
+    use std::io::{Error, ErrorKind};
+    if app == 0 || (!chosen.is_empty() && !crate::game_language::platform_key(chosen)) {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    let path = game_language_file(base, owner)?;
+    let mut book = read_game_language_file(&path, owner)?;
+    if book.choices.get(&app).is_some_and(|saved| saved != expected) {
+        return Err(Error::new(ErrorKind::WouldBlock, "game language changed; reopen properties"));
+    }
+    book.choices.insert(app, chosen.to_owned());
+    let bytes = serde_json::to_vec(&book)
+        .map_err(|err| Error::new(ErrorKind::InvalidData, err))?;
+    if bytes.len() > GAME_LANGUAGE_MAX {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    write_private(&path, &bytes)?;
+    // A replace without an exact readback is not a receipt and is never retried
+    // or undone blindly. The next authenticated load may reconcile the value.
+    Ok(read_game_language_file(&path, owner).ok()
+        .and_then(|mut live| live.choices.remove(&app))
+        .filter(|saved| saved == chosen))
+}
+
+/// Read only one account's local game-language overrides. Not a depot operation.
+pub fn game_language_preferences(owner: SteamId) -> std::io::Result<BTreeMap<model::AppId, String>> {
+    if qa_play_active() {
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    }
+    let path = game_language_file(&config_dir_for_read(), owner)?;
+    read_game_language_file(&path, owner).map(|book| book.choices)
+}
+
+/// Persist a presentation-checked value before publishing any live change.
+/// Private QA may not fall through to this production configuration route.
+pub fn save_game_language_preference(
+    owner: SteamId, app: model::AppId, expected: &str, chosen: &str,
+) -> std::io::Result<Option<String>> {
+    if qa_play_active() {
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    }
+    let _guard = GAME_LANGUAGE_WRITE.lock()
+        .map_err(|_| std::io::Error::other("game-language store unavailable"))?;
+    save_game_language_at(&config_dir_for_read(), owner, app, expected, chosen)
+}
+
+#[test]
+fn w38_language_durable_readback_is_per_owner_and_app_and_rejects_stale_or_failed_save() {
+    let root = tempfile::tempdir().unwrap();
+    let p = root.path();
+    assert_eq!(save_game_language_at(p, 7, 42, "", "japanese").unwrap().as_deref(), Some("japanese"));
+    assert_eq!(save_game_language_at(p, 7, 43, "", "french").unwrap().as_deref(), Some("french"));
+    assert_eq!(save_game_language_at(p, 8, 42, "", "schinese").unwrap().as_deref(), Some("schinese"));
+    let a = game_language_file(p, 7).unwrap();
+    let b = game_language_file(p, 8).unwrap();
+    let old = std::fs::read(&a).unwrap();
+    assert_eq!(save_game_language_at(p, 7, 42, "", "english").unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock);
+    assert!(save_game_language_at(p, 7, 42, "japanese", "../invalid").is_err());
+    assert_eq!(std::fs::read(&a).unwrap(), old);
+    assert_eq!(read_game_language_file(&b, 8).unwrap().choices[&42], "schinese");
+    assert!(read_game_language_file(&a, 8).is_err());
+    // A directory in place of the store fails without a fallback or publication.
+    std::fs::create_dir(game_language_file(p, 9).unwrap()).unwrap();
+    assert!(save_game_language_at(p, 9, 42, "", "english").is_err());
+    assert_eq!(save_game_language_at(p, 7, 42, "japanese", "").unwrap().as_deref(), Some(""));
+    assert_eq!(read_game_language_file(&a, 7).unwrap().choices[&43], "french");
+}
+
 /// Copy `src` to `dst` with mode 0600 on Unix inside 0700 parent directories.
 pub(crate) fn copy_private(src: &Path, dst: &Path) -> std::io::Result<()> {
     let dir = dst.parent().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing parent directory"))?;

@@ -20,6 +20,30 @@ pub(super) enum Outcome {
     Back,
     Edit(usize, R5Edit),
 }
+
+/// A focused confirmation and a touch click can reach different rows in one
+/// draw. Never let the last rendered command overwrite the first intent.
+pub(super) enum FrameChoice<T> {
+    Empty,
+    One(T),
+    Ambiguous,
+}
+
+impl<T> FrameChoice<T> {
+    pub(super) fn offer(&mut self, choice: T) {
+        *self = match self {
+            Self::Empty => Self::One(choice),
+            _ => Self::Ambiguous,
+        };
+    }
+
+    pub(super) fn unique(self) -> Option<T> {
+        match self {
+            Self::One(choice) => Some(choice),
+            _ => None,
+        }
+    }
+}
 fn action(i: usize, c: Command) -> Outcome {
     let edit = match c {
         Command::Press => R5Edit::Open(R5Page::Trigger),
@@ -37,7 +61,10 @@ fn action(i: usize, c: Command) -> Outcome {
 fn copy(c: Command, p: R5Program) -> (&'static str, &'static str) {
     match c {
         Command::Press => (r5_press_label(p.press), "›"),
-        Command::Main => (t!("Change command"), p.main.label()),
+        Command::Main => (
+            t!("Change command"),
+            super::preset_action_label(p.main.label()),
+        ),
         Command::RenameUnavailable => (
             t!("Rename command"),
             match t!("Unavailable|R5 command") {
@@ -51,7 +78,7 @@ fn copy(c: Command, p: R5Program) -> (&'static str, &'static str) {
         Command::RestoreSimple => (t!("Restore simple R5 mapping"), ""),
         Command::Sub => (
             t!("Add / edit subcommand"),
-            p.sub.label(),
+            super::preset_action_label(p.sub.label()),
         ),
         Command::Timing => (t!("Edit multi-binding timing"), "›"),
         Command::Cancel => (t!("Cancel"), ""),
@@ -96,14 +123,19 @@ pub(super) fn show(
         focus.by_pointer = false;
     }
 
-    let mut result = Outcome::Idle;
+    let mut result = FrameChoice::Empty;
+    let mut cancelled = false;
     for (i, c) in MENU.into_iter().enumerate() {
         let r = rect(sheet.row(i, u), view);
         let enabled = available(c);
         let focused = if enabled {
             let hit = focus.item(ui, row_id(i), r, clip.intersect(card), Place::Page);
             if ready && hit.activated {
-                result = action(i, c);
+                match action(i, c) {
+                    Outcome::Back => cancelled = true,
+                    Outcome::Idle => {}
+                    edit => result.offer(edit),
+                }
             }
             if hit.focused {
                 focus.hide_ring();
@@ -183,10 +215,10 @@ pub(super) fn show(
             dismissed = true;
         }
     }
-    if ready && (dismissed || ui.input(|i| i.key_pressed(egui::Key::Escape))) {
+    if ready && (cancelled || dismissed || ui.input(|i| i.key_pressed(egui::Key::Escape))) {
         Outcome::Back
     } else {
-        result
+        result.unique().unwrap_or(Outcome::Idle)
     }
 }
 
@@ -194,7 +226,7 @@ pub(super) fn show(
 pub(super) fn apply(
     picker: &mut super::Picker,
     page: R5Page,
-    mut program: R5Program,
+    program: R5Program,
     edit: R5Edit,
     write: impl FnOnce(Option<R5Program>) -> bool,
 ) {
@@ -203,9 +235,17 @@ pub(super) fn apply(
         picker.switch(super::View::R5(next));
         return;
     }
-    edit.apply(&mut program);
     let restore = matches!(edit, R5Edit::Restore);
-    let ok = write(if restore { None } else { Some(program) });
+    let ok = if restore {
+        write(None)
+    } else {
+        let mut next = program;
+        edit.apply(&mut next);
+        let next = next.bounded();
+        // Selecting an existing value is navigation, not an override. Writing
+        // Some(effective) for a legacy binding changes its persistence owner.
+        next == program || write(Some(next))
+    };
     picker.r5_save_failed = !ok;
     if ok && page != R5Page::Timing {
         picker.switch(if restore {
@@ -282,6 +322,82 @@ mod tests {
         assert!(matches!(action(2, MENU[2]), Outcome::Idle));
         assert!(matches!(action(7, MENU[7]), Outcome::Back));
     }
+    #[test]
+    fn w38_r5_compact_same_command_press_and_bounded_timing_never_write() {
+        let program = R5Program {
+            main: R5Button::B,
+            sub: R5Button::Unbound,
+            press: super::super::R5Press::Long,
+            main_delay_ms: R5Program::MAX_MS,
+            ..Default::default()
+        };
+        for (page, edit) in [
+            (R5Page::Main, R5Edit::Main(R5Button::B)),
+            (R5Page::Sub, R5Edit::Sub(R5Button::Unbound)),
+            (R5Page::Trigger, R5Edit::Press(program.press)),
+            (R5Page::Timing, R5Edit::MainDelay(50)),
+        ] {
+            let mut picker = super::super::Picker::default();
+            picker.switch(super::super::View::R5(page));
+            apply(&mut picker, page, program, edit, |_| panic!("no-op write"));
+            let target = if page == R5Page::Timing {
+                R5Page::Timing
+            } else {
+                R5Page::Menu
+            };
+            assert!(picker.view == super::super::View::R5(target));
+            assert!(!picker.r5_save_failed);
+        }
+    }
+
+    #[test]
+    fn w38_r5_cancel_never_writes_and_explicit_sub_preserves_primary_recipe() {
+        let mut picker = super::super::Picker::default();
+        picker.switch(super::super::View::R5(R5Page::Menu));
+        let program = R5Program {
+            main: R5Button::B,
+            press: super::super::R5Press::Long,
+            ..Default::default()
+        };
+        apply(
+            &mut picker,
+            R5Page::Menu,
+            program,
+            R5Edit::Open(R5Page::Sub),
+            |_| panic!("open write"),
+        );
+        assert!(picker.view == super::super::View::R5(R5Page::Sub));
+        assert!(picker.back());
+        assert!(picker.view == super::super::View::R5(R5Page::Menu));
+        picker.switch(super::super::View::R5(R5Page::Sub));
+        apply(
+            &mut picker,
+            R5Page::Sub,
+            program,
+            R5Edit::Sub(R5Button::X),
+            |next| {
+                assert_eq!(next, Some(R5Program { sub: R5Button::X, ..program }));
+                true
+            },
+        );
+        assert!(picker.view == super::super::View::R5(R5Page::Menu));
+    }
+
+    #[test]
+    fn w38_r5_two_independent_row_activations_cannot_choose_by_draw_order() {
+        let mut choice = FrameChoice::Empty;
+        choice.offer(R5Page::Main);
+        assert!(choice.unique() == Some(R5Page::Main));
+
+        for (first, second) in [(R5Page::Main, R5Page::Sub), (R5Page::Sub, R5Page::Main)] {
+            let mut choice = FrameChoice::Empty;
+            choice.offer(first);
+            choice.offer(second);
+            choice.offer(R5Page::Trigger);
+            assert!(choice.unique().is_none());
+        }
+    }
+
     #[test]
     fn w196_gap9_live_focus_skips_disabled_rows_and_entry_press_does_not_write() {
         let ctx = egui::Context::default();

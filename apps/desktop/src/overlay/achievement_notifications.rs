@@ -165,6 +165,18 @@ impl Notifications {
     }
 
     pub(super) fn set_private(&mut self, private: bool) {
+        // Pending notices survive a preference change, but their copy must not
+        // become readable again. Apply this also on exit from private mode to
+        // cover a notice queued since the previous frame. Dedupe still uses the
+        // admitted identity, not the redacted presentation copy.
+        if self.private || private {
+            for achievement in self.queue.iter_mut().chain(self.waiting.iter_mut().map(|(_, achievement)| achievement)) {
+                achievement.name.clear();
+                achievement.description.clear();
+                achievement.icon.clear();
+                achievement.global_percent = f32::NAN;
+            }
+        }
         self.private = private;
     }
 
@@ -283,6 +295,29 @@ impl Notifications {
         (!title.is_empty()).then_some(title)
     }
 
+    fn steam_achievement_kind(
+        &self, achievement: &Achievement,
+    ) -> crate::bigpicture::steam_skin_overlay::SteamToastKind {
+        use crate::bigpicture::steam_skin_overlay::SteamToastKind;
+        let title = self.displayed_title(achievement)
+            .unwrap_or_else(|| t!("Achievement unlocked").to_string());
+        let description = if self.private {
+            String::new()
+        } else {
+            clean_toast_text(&achievement.description, MAX_TOAST_BODY_CHARS)
+        };
+        // The Steam skin selects a distinctive rarity tag and art independently
+        // of the title/body. Private mode must not pass its identifying value.
+        let rare_percent = if !self.private && achievement.global_percent.is_finite()
+            && achievement.global_percent > 0.0
+        {
+            achievement.global_percent
+        } else {
+            f32::NAN
+        };
+        SteamToastKind::AchievementUnlock { title, description, rare_percent }
+    }
+
     #[cfg(test)]
     pub(super) fn show(
         &self, ctx: &egui::Context, theme: &Theme, corner: ToastCorner,
@@ -307,25 +342,8 @@ impl Notifications {
         let duration_ms = TOAST_DURATION.as_millis() as u32;
         let elapsed_ms = TOAST_DURATION.saturating_sub(remaining).as_millis() as u32;
         if crate::bigpicture::steam_skin_switch::is_steam_skin_ctx(ctx) {
-            let title = self
-                .displayed_title(achievement)
-                .unwrap_or_else(|| t!("Achievement unlocked").to_string());
-            let description = if self.private {
-                String::new()
-            } else {
-                clean_toast_text(&achievement.description, MAX_TOAST_BODY_CHARS)
-            };
-            let rare_percent = if achievement.global_percent.is_finite() && achievement.global_percent > 0.0 {
-                achievement.global_percent
-            } else {
-                f32::NAN
-            };
             let spec = crate::bigpicture::steam_skin_overlay::SteamToastSpec {
-                kind: crate::bigpicture::steam_skin_overlay::SteamToastKind::AchievementUnlock {
-                    title,
-                    description,
-                    rare_percent,
-                },
+                kind: self.steam_achievement_kind(achievement),
                 elapsed_ms,
                 duration_ms,
                 hide_preview: self.private,
@@ -666,6 +684,62 @@ mod tests {
         n.set_quiet(true);
         n.update(true, &ctx);
         assert!(!n.visible() && n.queue.is_empty() && n.expires.is_none());
+    }
+
+    #[test]
+    fn w38_private_achievement_keeps_delivery_but_never_restores_old_preview() {
+        use crate::bigpicture::steam_skin_overlay::SteamToastKind;
+        let mut notices = Notifications::default();
+        notices.start(440);
+        let (_, generation) = notices.session.unwrap();
+        let first = Achievement {
+            name: "Synthetic rare unlock".into(),
+            description: "Synthetic private description".into(),
+            icon: "synthetic-icon".into(),
+            global_percent: 1.25,
+            ..Default::default()
+        };
+        assert!(matches!(notices.steam_achievement_kind(&first),
+            SteamToastKind::AchievementUnlock { rare_percent, .. } if rare_percent == 1.25));
+        notices.enqueue(440, generation, &[(1, first.clone())]);
+        notices.set_private(true);
+        assert!(matches!(notices.steam_achievement_kind(&first),
+            SteamToastKind::AchievementUnlock { title, description, rare_percent }
+                if title == t!("Achievement unlocked") && description.is_empty() && rare_percent.is_nan()));
+        assert!(notices.queue[0].name.is_empty());
+
+        // An unlock arrives after the last rendered private frame and before
+        // the preference is turned off. Its generic notification still has a
+        // place, but raw preview details and distinctive rarity may not return.
+        let second = Achievement { name: "Another synthetic unlock".into(), ..first.clone() };
+        let third = Achievement { name: "Third synthetic unlock".into(), ..first.clone() };
+        let waiting = Achievement { name: "Deferred synthetic unlock".into(), ..first.clone() };
+        notices.enqueue(440, generation, &[(2, second.clone()), (3, third), (4, waiting.clone())]);
+        assert_eq!(notices.queue.len(), MAX_QUEUED_TOASTS);
+        let waiting_admitted_at = notices.waiting.front().unwrap().0;
+        notices.set_private(false);
+        assert_eq!(notices.queue.len(), MAX_QUEUED_TOASTS);
+        assert_eq!(notices.waiting.len(), 1);
+        for queued in notices.queue.iter().chain(notices.waiting.iter().map(|(_, achievement)| achievement)) {
+            assert!(queued.name.is_empty() && queued.icon.is_empty() && queued.description.is_empty());
+            assert!(matches!(notices.steam_achievement_kind(queued),
+                SteamToastKind::AchievementUnlock { title, description, rare_percent }
+                    if title == t!("Achievement unlocked") && description.is_empty() && rare_percent.is_nan()));
+        }
+
+        // Presentation redaction must neither replay the same event nor hide
+        // a genuine new event that arrives under the now-visible preference.
+        notices.enqueue(440, generation, &[(2, second), (4, waiting)]);
+        assert_eq!(notices.waiting.len(), 1);
+        notices.queue.pop_front();
+        notices.promote_waiting(waiting_admitted_at);
+        assert!(notices.waiting.is_empty());
+        assert!(notices.displayed_title(notices.queue.back().unwrap()).is_none());
+        notices.queue.pop_front();
+        let new = Achievement { name: "Public new unlock".into(), ..first };
+        notices.enqueue(440, generation, &[(5, new)]);
+        assert_eq!(notices.queue.len(), MAX_QUEUED_TOASTS);
+        assert_eq!(notices.displayed_title(notices.queue.back().unwrap()).as_deref(), Some("Public new unlock"));
     }
 
     #[test]

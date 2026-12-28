@@ -1068,7 +1068,7 @@ fn qam_tab_motion_low_power() -> bool {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum SteamRailTab {
+pub(super) enum SteamRailTab {
     Notifications,
     Friends,
     Settings,
@@ -1661,17 +1661,216 @@ impl std::fmt::Debug for QaTabReport {
     }
 }
 
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-#[derive(Default)]
-pub(super) struct ManagedHudProfile(perf_profile::Panel);
+// A live profile choice is bound to the title's actual running lifetime.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct ManagedHudSession {
+    owner: SteamId,
+    launch_epoch: u64,
+    login: u64,
+    app: AppId,
+    playing_revision: u64,
+    game_instance: u64,
+    wake: u64,
+}
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+impl ManagedHudSession {
+    pub(super) fn current(app: &super::SteamApp, playback: super::Playback) -> Option<Self> {
+        let state = &app.state;
+        let (login, game_instance) = app.qam_identity_epochs();
+        let id = state.playing.filter(|&id| id != 0 && playback == super::Playback::Steam(id))?;
+        if app.demo || app.exiting || app.login.cancelling || app.login.signing_in.is_some()
+            || client::store::preview_root().is_some()
+            || std::env::var("AURORA_ISOLATED_PROBE").as_deref() == Ok("1")
+            || !state.online() || state.phase != client::state::Phase::LoggedIn
+            || state.steam_id == 0 || state.launch_epoch == 0 || state.playing_revision == 0
+            || login == 0 || game_instance == 0
+        {
+            return None;
+        }
+        Some(Self { owner: state.steam_id, launch_epoch: state.launch_epoch, login, app: id,
+            playing_revision: state.playing_revision, game_instance, wake: current_wake_epoch() })
+    }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Default)]
+pub(super) struct ManagedHudProfile {
+    disk: perf_profile::Panel,
+    scope: Option<ManagedHudSession>,
+    last_edit: u64,
+    selected: Option<perf_profile::HudEdit>,
+    resolved: Option<(AppId, Option<crate::overlay::PerfOverlayLevel>)>,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 impl ManagedHudProfile {
+    pub(super) fn begin_pass(&mut self, scope: Option<ManagedHudSession>) {
+        self.resolved = None;
+        if self.scope != scope {
+            self.scope = scope;
+            // Never admit an earlier synchronous selection after retiring a view.
+            self.selected = None;
+        }
+    }
+
+    fn accept(&mut self, scope: ManagedHudSession, edit: perf_profile::HudEdit) {
+        if self.scope == Some(scope) && edit.sequence() > self.last_edit {
+            self.last_edit = edit.sequence();
+            self.selected = Some(edit);
+        }
+    }
+
+    fn edit_for(&self, scope: Option<ManagedHudSession>) -> Option<perf_profile::HudEdit> {
+        self.scope.filter(|&bound| Some(bound) == scope).and(self.selected.clone())
+    }
+
+    // Native QAM renders in its own BigPicture/egui instance. Transfer just
+    // the ephemeral preference witness, not the editor, saver state or focus.
+    pub(super) fn begin_sheet(&mut self, root: &Self, editor_current: bool) {
+        self.scope = if editor_current { root.scope } else { None };
+        self.last_edit = root.last_edit;
+        self.selected = if editor_current { root.selected.clone() } else { None };
+    }
+
+    pub(super) fn finish_sheet(&mut self, sheet: &mut Self) {
+        if let Some((scope, edit)) = sheet.scope.zip(sheet.selected.take()) {
+            self.accept(scope, edit);
+        }
+    }
+
     pub(super) fn level(
         &mut self, rt: &tokio::runtime::Runtime, ctx: &egui::Context, app_id: AppId,
     ) -> Option<crate::overlay::PerfOverlayLevel> {
-        self.0.managed_game_hud_level(rt, ctx, app_id)
+        if let Some((_, level)) = self.resolved.filter(|(resolved_app, _)| *resolved_app == app_id) {
+            return level;
+        }
+        let disk = self.disk.managed_game_hud_level(rt, ctx, app_id);
+        let level = if let Some(edit) = self.selected.as_ref().filter(|_| self.scope.is_some_and(|s| s.app == app_id)) {
+            let level = edit.level();
+            if let Some(store) = edit.verified_store(app_id) {
+                self.disk.install_verified_hud_store(store);
+                self.selected = None;
+            }
+            Some(level)
+        } else {
+            disk
+        };
+        // Admission and paint use the same selection in this ROOT logic pass,
+        // even if an unrelated async read completes between the two calls.
+        self.resolved = Some((app_id, level));
+        level
     }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct NativeQamWindowScope {
+    owner: SteamId,
+    login: u64,
+    launch_epoch: u64,
+    wake: u64,
+    viewport: egui::ViewportId,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl NativeQamWindowScope {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(super) fn current(ctx: &egui::Context, app: &super::SteamApp, active: bool) -> Option<Self> {
+        let (login, _) = app.qam_identity_epochs();
+        let state = &app.state;
+        (active && !app.demo && !app.exiting && !app.login.cancelling && app.login.signing_in.is_none()
+            && state.phase == client::state::Phase::LoggedIn && state.steam_id != 0
+            && state.launch_epoch != 0 && login != 0)
+            .then_some(Self { owner: state.steam_id, login, launch_epoch: state.launch_epoch,
+                wake: current_wake_epoch(), viewport: ctx.viewport_id() })
+    }
+
+    fn key(ctx: &egui::Context) -> Id {
+        Id::new("aurora.native-qam.last-tab").with(ctx.viewport_id())
+    }
+
+    pub(super) fn recall(ctx: &egui::Context, current: Option<Self>) -> Option<SteamRailTab> {
+        // The key is local to the ROOT window's egui context, not any warm
+        // native drawer context. A new window has no old tab memory.
+        let key = Self::key(ctx);
+        ctx.data_mut(|data| {
+            let last = data.get_temp::<(Self, SteamRailTab)>(key)?;
+            if current == Some(last.0) { Some(last.1) } else {
+                data.remove_temp::<(Self, SteamRailTab)>(key);
+                None
+            }
+        })
+    }
+
+    pub(super) fn remember(self, ctx: &egui::Context, tab: SteamRailTab) {
+        let key = Self::key(ctx);
+        ctx.data_mut(|data| data.insert_temp(key, (self, tab)));
+    }
+}
+
+#[test]
+fn w38_managed_hud_close_keeps_off_or_on_only_for_the_current_launch() {
+    use client::perf_profile::OverlayLevel;
+
+    let old = ManagedHudSession {
+        owner: 7, launch_epoch: 9, login: 2, app: 42, playing_revision: 5,
+        game_instance: 11, wake: 0,
+    };
+    let mut root = ManagedHudProfile::default();
+    root.begin_pass(Some(old));
+    let mut sheet = ManagedHudProfile::default();
+    sheet.begin_sheet(&root, true);
+    let on = perf_profile::fixture_hud_choice(OverlayLevel::Detailed);
+    sheet.accept(old, on.clone());
+    root.finish_sheet(&mut sheet);
+    root.begin_pass(Some(old)); // Drawer has gone; matching game still owns the choice.
+    assert!(root.edit_for(Some(old)).unwrap().level().is_visible());
+    let off = perf_profile::fixture_hud_choice(OverlayLevel::Off);
+    root.accept(old, off);
+    root.accept(old, on.clone()); // An earlier edit/receipt may not resurrect the HUD.
+    assert!(!root.edit_for(Some(old)).unwrap().level().is_visible());
+    root.begin_pass(None);
+    root.begin_pass(Some(old));
+    root.accept(old, on.clone());
+    assert!(root.edit_for(Some(old)).is_none()); // Retire/rebind never restores an old request.
+    sheet.begin_sheet(&root, false);
+    assert!(sheet.edit_for(Some(old)).is_none()); // Retired source.
+    for invalid in [
+        None,
+        Some(ManagedHudSession { owner: 8, ..old }),
+        Some(ManagedHudSession { login: 3, ..old }),
+        Some(ManagedHudSession { app: 43, ..old }),
+        Some(ManagedHudSession { playing_revision: 6, game_instance: 12, ..old }),
+        Some(ManagedHudSession { wake: 1, ..old }),
+    ] {
+        root.begin_pass(Some(old));
+        root.accept(old, perf_profile::fixture_hud_choice(OverlayLevel::Detailed));
+        root.begin_pass(invalid);
+        root.accept(old, on.clone());
+        assert!(root.edit_for(Some(old)).is_none());
+    }
+}
+
+#[test]
+fn w38_native_qam_remembers_only_the_rail_tab_in_the_current_root_window() {
+    let root = egui::Context::default();
+    let other_window = egui::Context::default();
+    let scope = NativeQamWindowScope {
+        owner: 7, login: 3, launch_epoch: 8, wake: 1, viewport: egui::ViewportId::ROOT,
+    };
+    scope.remember(&root, SteamRailTab::Help);
+    assert_eq!(NativeQamWindowScope::recall(&root, Some(scope)), Some(SteamRailTab::Help));
+    assert_eq!(NativeQamWindowScope::recall(&other_window, Some(scope)), None);
+    let mut fresh = QuickAccess::new(1.0, Section::System);
+    fresh.steam_mode = true;
+    fresh.restore_native_tab(SteamRailTab::Help);
+    assert_eq!(fresh.active_steam_tab(), SteamRailTab::Help);
+    assert!(fresh.pending_sound.is_none());
+    assert_eq!(fresh.help_state.scroll.pos, 0.0);
+    assert_eq!(NativeQamWindowScope::recall(&root, Some(NativeQamWindowScope { login: 4, ..scope })), None);
+    assert_eq!(NativeQamWindowScope::recall(&root, Some(scope)), None);
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2391,6 +2590,17 @@ impl QuickAccess {
             self.pending = PendingInput::default();
             self.stop.0 = None;
             self.pending_sound = Some(Cue::TabSwitch);
+        }
+    }
+
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    pub(super) fn restore_native_tab(&mut self, tab: SteamRailTab) {
+        // Call only on a newly opened drawer. Do not replay the previous
+        // visit's focus, submenu, scroll, queued input or tab-switch sound.
+        if self.steam_mode && self.steam_rail_tabs().contains(&tab) {
+            self.select_steam_tab(tab);
+            self.active_focus_mut().current = None;
+            self.pending_sound = None;
         }
     }
 
@@ -3684,6 +3894,11 @@ impl NativeQamPaint {
             .then_some((self.footer, self.control_scale))
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(super) fn visible_tab(self, ctx: &egui::Context, bp: &BigPicture) -> Option<SteamRailTab> {
+        self.can_publish(ctx, bp).then_some(self.scope.tab)
+    }
+
     pub(super) fn can_publish(self, ctx: &egui::Context, bp: &BigPicture) -> bool {
         self.readback && self.body.is_positive() && !ctx.will_discard()
             && bp.active && bp.surface == super::PictureSurface::Drawer
@@ -3794,6 +4009,10 @@ pub(super) fn show_with_native_paint(
     let now = f.now;
     let steam_skin = is_steam_skin(ui.ctx());
     drawer.steam_mode = steam_skin;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let hud_scope = (steam_skin && bp.active).then(|| ManagedHudSession::current(f.app, bp.playback)).flatten();
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    drawer.perf_profile.offer_hud_edit(bp.managed_game_hud_profile.edit_for(hud_scope));
     if !steam_skin {
         drawer.body_input_gate = QamBodyInputGate::default();
     }
@@ -4931,6 +5150,14 @@ pub(super) fn show_with_native_paint(
             && !f.app.exiting && bp.active && bp.library_filter_drawer.is_none()
             && bp.shortcut_picker.is_none(),
     );
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if let Some((scope, edit)) = hud_scope.zip(drawer.perf_profile.take_hud_edit())
+        && ManagedHudSession::current(f.app, bp.playback) == Some(scope)
+    {
+        // The sealed choice has no authority to grant foreground or publish
+        // Applied. The native logic independently rechecks both before use.
+        bp.managed_game_hud_profile.accept(scope, edit);
+    }
     if let Some(origin) = voice_origin {
         bp.qam_voice_return = Some(super::QamVoiceReturn { drawer, origin });
     } else {
@@ -5777,6 +6004,25 @@ impl QamPerfEditInput {
     }
 }
 
+#[derive(Clone, Copy)]
+struct QamPerfFpsPaint {
+    item: Id,
+    bar: Rect,
+    visible: Rect,
+    selected: u32,
+}
+
+impl QamPerfFpsPaint {
+    fn same_geometry(self, other: Self) -> bool {
+        self.item == other.item && self.bar == other.bar && self.visible == other.visible
+    }
+}
+
+enum QamPerfFpsInput {
+    Pointer(egui::Pos2),
+    Step(i32),
+}
+
 #[derive(Clone)]
 struct QamPerfEditFrame {
     number: u64,
@@ -5785,6 +6031,8 @@ struct QamPerfEditFrame {
     viewport: Rect,
     input: QamPerfEditInput,
     rows: Vec<(Id, Rect)>,
+    fps: Option<QamPerfFpsPaint>,
+    fps_keys_owned: bool,
 }
 
 #[derive(Clone, Default)]
@@ -5806,6 +6054,7 @@ fn begin_qam_perf_edits(ctx: &egui::Context, owner: Id, viewport: Rect, input: Q
         gate.reveal = None;
         gate.current = Some(QamPerfEditFrame {
             number, owner, profile: None, viewport, input, rows: Vec::new(),
+            fps: None, fps_keys_owned: false,
         });
     });
 }
@@ -5824,6 +6073,8 @@ fn qam_perf_edit_profile(
             // Do not certify rows painted under an earlier profile/view this frame.
             if frame.profile != profile {
                 frame.rows.clear();
+                frame.fps = None;
+                frame.fps_keys_owned = false;
                 frame.profile = profile;
             }
         }
@@ -5896,6 +6147,94 @@ fn qam_perf_row_edit(rows: &DrawerRows<'_>, step: Step, item: Id, rect: Rect, hi
         gate.used_frame = Some(number);
         if delta != 0 { delta } else { 2 }
     }))
+}
+
+// Bind the paired FPS rail to the same settled QAM frame as the regular
+// settings. Unlike a toggle, the editing surface is the visible rail band:
+// a candidate is accepted only when its *quantized* painted center is visible.
+fn qam_perf_fps_edit<T>(
+    rows: &DrawerRows<'_>, step: Step, mut paint: QamPerfFpsPaint, focused: bool,
+    resolve: impl FnOnce(QamPerfFpsInput) -> Option<(T, f32)>,
+) -> Option<(T, bool)> {
+    use egui::{Event, Key, PointerButton};
+    let ctx = rows.ui.ctx();
+    let discard = ctx.will_discard();
+    let (pointer_down, pointer_up, raw_release, horizontal_held, fresh_key, repeated_key) = rows.ui.input(|i| {
+        let horizontal = |key| matches!(key, Key::ArrowLeft | Key::ArrowRight | Key::A | Key::D);
+        let held = [Key::ArrowLeft, Key::ArrowRight, Key::A, Key::D].into_iter().any(|key| i.key_down(key));
+        let mut fresh = false;
+        let mut repeated = false;
+        let mut release = None;
+        for event in &i.raw.events {
+            match *event {
+                Event::Key { key, pressed: true, repeat, .. } if horizontal(key) => {
+                    fresh |= !repeat;
+                    repeated |= repeat;
+                }
+                Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, .. } => {
+                    release = Some(pos);
+                }
+                _ => {}
+            }
+        }
+        (i.pointer.primary_down(), i.pointer.primary_released(), release, held, fresh, repeated)
+    });
+    let (number, eligible, stable, touch, delta) = ctx.data_mut(|data| {
+        let gate = data.get_temp_mut_or_default::<QamPerfEditGate>(qam_perf_edit_key());
+        let frame = gate.current.as_mut()?;
+        paint.visible = paint.visible.intersect(frame.viewport);
+        let eligible = rows.active && rows.ui.is_enabled() && frame.input.eligible
+            && frame.profile.is_some() && paint.visible.is_finite() && paint.visible.is_positive()
+            && paint.bar.is_finite() && paint.bar.is_positive() && !discard;
+        let before = gate.previous.as_ref().filter(|before| eligible
+            && before.number.checked_add(1) == Some(frame.number)
+            && before.owner == frame.owner && before.profile == frame.profile
+            && before.viewport == frame.viewport
+            && before.fps.is_some_and(|old| old.same_geometry(paint)));
+        let stable = before.is_some();
+        let focus_matches = focused && frame.input.focus == Some(paint.item);
+        let delta = if focus_matches && !frame.input.a { step.for_item(paint.item, false) } else { 0 };
+        // Keep ordinary same-owner D-pad navigation/repeats. A raw keyboard
+        // repeat alone may not arm a new scope or a newly focused rail.
+        let owns_keys = before.is_some_and(|before| before.fps_keys_owned);
+        let step_allowed = stable && !pointer_down && !pointer_up
+            && (!repeated_key || fresh_key || owns_keys);
+        frame.fps = eligible.then_some(paint);
+        frame.fps_keys_owned = stable && focus_matches && horizontal_held
+            && (owns_keys || (fresh_key && delta != 0 && step_allowed));
+        let touch = frame.input.touch && !frame.input.a && delta == 0
+            && before.and_then(|before| before.fps).is_some_and(|old| old.selected == paint.selected);
+        Some((frame.number, eligible, stable, touch, if step_allowed { delta } else { 0 }))
+    })?;
+
+    let grab = paint.bar.expand2(vec2(12.0 * rows.s, 15.0 * rows.s)).intersect(paint.visible);
+    let over_rail = grab.is_positive() && rows.ui.rect_contains_pointer(grab);
+    if eligible && !stable && (focused || over_rail) {
+        ctx.request_repaint();
+    }
+    // One bounded capture per rail. Any owner/profile/geometry interruption
+    // makes touch false and removes it instead of storing inactive owners.
+    // A drag can end without an egui click: use the raw primary release.
+    let (released, _) = primitives::visible_selection_pointer(
+        rows.ui, paint.item.with("paired-fps-rail"), grab, paint.visible, stable && touch,
+        over_rail && pointer_up && raw_release.is_some(), over_rail && pointer_down,
+    );
+    let from_pointer = released;
+    let edit = if released {
+        QamPerfFpsInput::Pointer(raw_release?)
+    } else if delta != 0 {
+        QamPerfFpsInput::Step(delta.signum())
+    } else {
+        return None;
+    };
+    let (next, fraction) = resolve(edit)?;
+    if !visible_qam_tick(paint.bar, paint.visible, fraction) { return None; }
+    ctx.data_mut(|data| {
+        let gate = data.get_temp_mut_or_default::<QamPerfEditGate>(qam_perf_edit_key());
+        if gate.used_frame == Some(number) { return None; }
+        gate.used_frame = Some(number);
+        Some((next, from_pointer))
+    })
 }
 
 fn qa_value_step(rows: &DrawerRows<'_>, step: Step, item: Id, rect: Rect, hit: &Hit) -> i32 {

@@ -2,6 +2,8 @@
 //! Only an explicit confirmation requests content. Reading this page never installs it.
 use super::paint;
 use super::screens::{compact_row, heading, with_library};
+use super::settings::property_input::{PropertyCommit, commit_property_value};
+use super::steam_ui::game_menus::begin_complete_property_row;
 use super::steam_skin::SpPalette;
 use super::{BigPicture, Frame, Page};
 use client::game_language::{choices, in_game_only};
@@ -319,6 +321,53 @@ fn next_update(bp: &BigPicture, f: &Frame, id: AppId, language: &str, busy: bool
     Update::plan(app, game, language, &bp.manage, owner)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) struct PreferenceScope {
+    owner: model::SteamId,
+    login: u64,
+    app: AppId,
+}
+
+pub(super) fn preference_scope(f: &Frame<'_>, id: AppId) -> Option<PreferenceScope> {
+    let state = &f.app.state;
+    let owner = super::identity::viewer(state)?;
+    (!f.app.demo && state.launch_epoch != 0 && id != 0)
+        .then_some(PreferenceScope { owner, login: state.launch_epoch, app: id })
+}
+
+pub(super) fn save_preference(
+    f: &mut Frame<'_>, scope: PreferenceScope, displayed: &str, chosen: &str,
+) -> bool {
+    let expected = displayed.to_owned();
+    let result = if preference_scope(f, scope.app) != Some(scope) {
+        PropertyCommit::Stale
+    } else {
+        with_library(f.app, f.actions, |lib, cx| {
+            if lib.is_app_busy(cx, scope.app) || lib.launch_dialog_pending()
+                || cx.state.playing == Some(scope.app) || cx.state.launching == Some(scope.app)
+            {
+                return PropertyCommit::Stale;
+            }
+            let current = lib.game_manage_snapshot(scope.app).language;
+            commit_property_value(&expected, Some(current), chosen.to_owned(), |wanted| {
+                lib.commit_game_language(cx.state, scope.owner, scope.login, scope.app, &expected, wanted)
+            })
+        }).unwrap_or(PropertyCommit::Stale)
+    };
+    let notice = match result {
+        PropertyCommit::Verified => return true,
+        PropertyCommit::Unchanged => return false,
+        PropertyCommit::Stale => t!("The game or its installation has changed. Return to the game and try again."),
+        PropertyCommit::Failed(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+            t!("Could not confirm the write. Check the saved value before trying again.")
+        }
+        PropertyCommit::Failed(_) => t!("Could not save the preference; previous preference retained"),
+        PropertyCommit::Unverified => t!("Could not confirm the write. Check the saved value before trying again."),
+    };
+    f.actions.push(extensions::Action::Toast(notice.to_owned()));
+    false
+}
+
 // Retain one presentation stamp, never the labels or another game's rows.
 #[derive(Clone, Copy)]
 struct Shown {
@@ -377,8 +426,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id
 
     let s = f.s;
     let steam_skin = f.is_steam_skin();
-    let (current, busy) = with_library(f.app, f.actions, |lib, cx| {
-        (lib.game_manage_snapshot(id).language, lib.is_app_busy(cx, id))
+    let (saved, busy) = with_library(f.app, f.actions, |lib, cx| {
+        (lib.game_manage_snapshot(id).language, lib.is_app_busy(cx, id) || lib.launch_dialog_pending()
+            || cx.state.playing == Some(id) || cx.state.launching == Some(id))
     })
     .unwrap_or_else(|| (String::new(), true));
     let installed = bp.installation(f.app, id);
@@ -409,7 +459,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id
     let mut y = top + 20.0 * s;
     // Compare Steam keys even for older preferences/manifests stored as locale tags.
     // The empty follow-game choice is an intentional sentinel, not a UI locale.
-    let current = client::game_language::canonical_token(&current).unwrap_or(current);
+    let current = client::game_language::canonical_token(&saved).unwrap_or_else(|| saved.clone());
     let current_in_options = options.contains(&current);
     let update = next_update(bp, f, id, &current, busy);
     let visit = Id::unique(("language-list", f.app.state.steam_id, f.app.state.launch_epoch,
@@ -418,7 +468,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id
     let geometry = (left.to_bits(), width.to_bits(), s.to_bits(),
         clip.left().to_bits(), clip.top().to_bits(), clip.right().to_bits(), clip.bottom().to_bits());
     let target = update.as_ref().map(|u| (&u.language, &u.library, &u.branch, u.installed_build, u.target_build));
-    let rows = visit.with((&options, &current, has_owned, target, geometry));
+    let rows = visit.with((&options, &saved, has_owned, target, geometry));
     let (ready, initial_load) = readiness(bp, ui, visit, rows, options.is_empty());
     if initial_load
         && current_in_options
@@ -492,6 +542,12 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id
     }
     let language_owner=super::identity::viewer(&f.app.state).filter(|_| !f.app.demo);
     let installed = bp.manage.proven_language(owned, bp.installation(f.app,id), language_owner);
+    let preference = preference_scope(f, id).filter(|_| {
+        !busy && has_owned && bp.page() == Page::GameLanguage(id) && ui.is_enabled()
+            && super::handoff::focused(ui.ctx()) && bp.menu.is_none() && bp.quick_access.is_none()
+            && bp.game_gear_menu.is_none() && !bp.launch_dialog && !bp.osk_open()
+    });
+    let mut consumed = false;
     for code in std::iter::once("").chain(options.iter().map(String::as_str)) {
         let row = Id::unique(("game-language", id, code));
         let selected = current.eq_ignore_ascii_case(code);
@@ -522,11 +578,15 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id
             else { (54.0 * s).max(44.0) };
         let rect = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
         let icon = if selected { icons::CHECK } else { icons::GLOBE };
-        let already_focused = bp.focus.current == Some(row);
+        let gesture = begin_complete_property_row(ui, &mut bp.focus, row, rect, clip,
+            preference.map(|scope| rows.with((scope, code))));
         let hit = lang_row(bp, ui, f, row, rect, icon, title, status, selected);
-        let clicked = hit.response.as_ref().is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
-        if presented_apply(ready, rect, ui.clip_rect(), hit.activated, bp.focus.moved, already_focused, clicked) && !selected {
-            with_library(f.app, f.actions, |lib, _| lib.set_game_language(id, code));
+        if gesture.accept(ui, row, hit.activated) && ready && !selected && !consumed
+            && let Some(scope) = preference
+        {
+            consumed = true;
+            save_preference(f, scope, &saved, code);
+            ui.ctx().request_repaint();
         }
         y += row_h + (8.0 * s).max(6.0);
     }
