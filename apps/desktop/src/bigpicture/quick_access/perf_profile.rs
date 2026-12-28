@@ -2889,6 +2889,10 @@ impl Panel {
             }
         }
 
+        if steam_skin {
+            super::qam_perf_edit_profile(rows.ui.ctx(), self.store.active_scope(active_app),
+                self.steam_basic_view, self.diagnostics_open());
+        }
         let ProfileHeaderEdit {
             mut changed,
             mut scope_changed,
@@ -2937,6 +2941,8 @@ impl Panel {
 
         if steam_skin {
             self.draw_view_mode_toggle(rows);
+            super::qam_perf_edit_profile(rows.ui.ctx(), self.store.active_scope(active_app),
+                self.steam_basic_view, self.diagnostics_open());
         }
         let show_advanced = !steam_skin || !self.steam_basic_view;
         #[cfg(target_os = "linux")]
@@ -5274,51 +5280,75 @@ mod tests {
 
     #[test]
     fn w40a_scrolling_game_power_confirm_steps_and_save_are_scoped() {
+        use super::super::{QamPerfEditInput, begin_qam_perf_edits, end_qam_perf_edits, qam_perf_edit_profile};
         use super::super::super::{focus::{Focus, Place}, steam_skin_switch::ActiveSkin};
         let ctx = egui::Context::default();
         ui::install_fonts(&ctx);
         ctx.data_mut(|d| d.insert_temp(egui::Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
-        let screen = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 800.0));
+        let screen = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 420.0));
         let toggle = qa_id("perf-profile-per-game");
         let power = qa_id("perf-armada-profile");
-        let frame = |item, active, visible, confirm, delta, on| {
+        let none = (None, (0, false), None);
+        let frame = |item, active, bottom, confirm, delta, on, scope| {
             let theme = ui::Theme::daylight();
             let mut focus = Focus::default();
-            let mut result = (None, 0);
+            let mut result = none;
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 focus.current = Some(item);
                 focus.begin(ui, None, confirm);
+                let clip = egui::Rect::from_min_max(screen.min, pos2(screen.right(), bottom));
+                begin_qam_perf_edits(ui.ctx(), egui::Id::new(("w26-test-owner", 553420)), clip,
+                    QamPerfEditInput { eligible: active, focus: Some(item), a: confirm, touch: true });
+                qam_perf_edit_profile(ui.ctx(), scope, false, false);
                 let mut rows = DrawerRows {
-                    ui, theme: &theme, focus: &mut focus,
-                    clip: if visible { screen } else { egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1000.0, 48.0)) },
-                    span: egui::Rangef::new(40.0, 560.0), y: 150.0, s: 1.0,
+                    ui, theme: &theme, focus: &mut focus, clip,
+                    span: egui::Rangef::new(40.0, 560.0), y: 150.0, s: 1.5,
                     active, place: Place::Page, open_style: true,
                 };
                 let step = Step { item: Some(item), delta };
                 result.0 = qa_toggle(&mut rows, step, toggle, icons::TAG, "fixture", on);
-                result.1 = armada_power_choice(&mut rows, step, "fixture").0;
+                result.1 = armada_power_choice(&mut rows, step, "fixture");
+                result.2 = end_qam_perf_edits(ui.ctx()).map(|(id, _)| id);
             });
             out.textures_delta.clear(); // No renderer consumes this test frame.
             assert!(focus.was_steppable(toggle));
             result
         };
-        // A is deliberately delivered to Focus even while the enclosing drawer is inactive.
-        assert_eq!(frame(toggle, false, false, true, 0, false), (None, 0));
-        assert_eq!(frame(power, false, false, true, 0, false), (None, 0));
-        assert_eq!(frame(toggle, true, true, false, -1, true), (Some(false), 0));
-        assert_eq!(frame(toggle, true, true, false, 1, false), (Some(true), 0));
+        let global_scope = ProfileScope::Global;
+        // A is deliberately delivered to Focus even while the drawer is inactive.
+        assert_eq!(frame(toggle, false, 48.0, true, 0, false, global_scope), none);
+        assert_eq!(frame(power, false, 48.0, true, 0, false, global_scope), none);
+        assert_eq!(frame(toggle, true, 360.0, false, 0, false, global_scope), none);
+        assert_eq!(frame(toggle, true, 360.0, false, -1, true, global_scope),
+            (Some(false), (0, false), None));
+        assert_eq!(frame(toggle, true, 360.0, false, 1, false, global_scope),
+            (Some(true), (0, false), None));
 
         let game = Some(553420);
         let mut panel = Panel::default();
         let global = panel.store.global.clone();
-        let (on, other_delta) = frame(toggle, true, false, true, 0, false);
-        assert_eq!((on, other_delta), (Some(true), 0));
+        assert_eq!(frame(toggle, true, 48.0, true, 0, false, global_scope),
+            (None, (0, false), Some(toggle)), "hidden A: reveal only, zero writes");
+        assert_eq!(frame(toggle, true, 180.0, true, 0, false, global_scope),
+            (None, (0, false), Some(toggle)), "150% clipped row: reveal only");
+        assert_eq!(frame(toggle, true, 360.0, true, 0, false, global_scope), none,
+            "first fully visible paint is not a stable frame");
+        assert_eq!(frame(toggle, true, 360.0, false, 0, false, global_scope), none,
+            "swallowed A is not replayed");
+        assert_eq!(panel.store.active_scope(game), global_scope);
+        assert_eq!(panel.store.global, global);
+        let (on, other, reveal) = frame(toggle, true, 360.0, true, 0, false, global_scope);
+        assert_eq!((on, other, reveal), (Some(true), (0, false), None));
         assert!(edit_scope(&mut panel.store, game, game, ScopeEdit::PerGame(on.unwrap())).0);
-        assert_eq!(panel.store.active_scope(game), ProfileScope::PerGame(553420));
-        // Steam-skin confirm opens the preset preview (covered by w28 tests);
-        // a stepper delta still cycles and persists the per-game power preset.
-        let (other_toggle, delta) = frame(power, true, true, false, 1, true);
-        assert_eq!((other_toggle, delta), (None, 1));
+        let per_game = ProfileScope::PerGame(553420);
+        assert_eq!(panel.store.active_scope(game), per_game);
+        assert_eq!(frame(power, true, 360.0, false, 1, true, per_game), none,
+            "old scope cannot authorize the first step under PerGame");
+        // Steam-skin confirm opens the preset preview; it never supplies a write delta.
+        assert_eq!(frame(power, true, 360.0, true, 0, true, per_game),
+            (None, (0, true), None));
+        let (other_toggle, (delta, preview), reveal) = frame(power, true, 360.0, false, 1, true, per_game);
+        assert_eq!((other_toggle, delta, preview, reveal), (None, 1, false, None));
         let next = stepped(&ArmadaPowerProfile::ALL, ArmadaPowerProfile::Balanced, delta);
         assert_ne!(next, ArmadaPowerProfile::Balanced);
         assert!(store_armada_choice(&mut panel.store, game, next));

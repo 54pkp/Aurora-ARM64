@@ -1010,6 +1010,8 @@ pub struct Menu {
     dir: Option<Dir>,
     press: bool,
     stick: f32,
+    main_menu_stick_input: bool,
+    main_menu_selection: steam_ui::main_menu::MainMenuSelection,
     nav_sounds: bool,
 }
 
@@ -1066,6 +1068,8 @@ impl Menu {
             dir: None,
             press: false,
             stick: 0.0,
+            main_menu_stick_input: false,
+            main_menu_selection: steam_ui::main_menu::MainMenuSelection::default(),
             nav_sounds: true,
         }
     }
@@ -1153,6 +1157,8 @@ impl Menu {
         self.dir = None;
         self.press = false;
         self.stick = 0.0;
+        self.main_menu_stick_input = false;
+        self.main_menu_selection.clear();
     }
 
     fn prepare_steam_power_focus(&mut self, model: &steam_ui::modals::PowerModalModel, dir: Option<Dir>, press: bool) {
@@ -1602,6 +1608,7 @@ impl Menu {
         &mut self, ui: &mut Ui, screen: Rect, s: f32, extent: f32, now: f64,
         active: bool, is_ingame: bool, model: &steam_ui::main_menu::MainMenuModel,
         idle_grid: Option<steam_ui::main_menu::IdleLauncherGrid>,
+        scope: steam_ui::main_menu::MainMenuScope,
     ) -> Option<steam_ui::main_menu::MainMenuTarget> {
         ui.input(|i| self.keyboard(now, &i.raw.events));
         let (mut dir, mut press) = self.take_navigation(active);
@@ -1619,8 +1626,10 @@ impl Menu {
         }
         self.focus.begin_drawer(ui, dir, press, |_| false, true);
         let stick = std::mem::take(&mut self.stick) * 44.0 * s;
+        let stick_input = std::mem::take(&mut self.main_menu_stick_input);
         let (target, outside) = steam_ui::main_menu::draw(
-            &mut self.focus, &mut self.scroll, ui, screen, s, extent, stick, active, is_ingame,
+            &mut self.focus, &mut self.scroll, &mut self.main_menu_selection, scope,
+            ui, screen, s, extent, stick, stick_input, active, is_ingame,
             matches!(self.view, View::RunningGame(_)), model, idle_grid,
         );
         if active && outside && self.dismiss_outside(now) {
@@ -1706,7 +1715,10 @@ impl Menu {
                         self.press = true;
                     }
                 }
-                Press::Scroll(delta) => self.stick += f32::from(*delta),
+                Press::Scroll(delta) => {
+                    self.stick += f32::from(*delta);
+                    self.main_menu_stick_input |= *delta != 0;
+                }
                 Press::Guide if guide_exit && self.view == View::Main && !self.cancelled
                     && !presses.iter().any(|(key, _)| matches!(key, Press::B | Press::Start)) => {
                     super::nav_sound::play_with_policy(super::nav_sound::Cue::Back, policy);
@@ -2194,6 +2206,12 @@ pub(super) fn show_with_picture_scale(
                 is_ingame_drawer,
                 &model,
                 idle_grid,
+                steam_ui::main_menu::MainMenuScope {
+                    owner: f.app.state.steam_id,
+                    login: f.app.state.launch_epoch,
+                    playing_revision: f.app.state.playing_revision,
+                    page: bp.page_focus_epoch,
+                },
             )
                 .map(|target| map_main_menu_target(target, &f.app.state))
         } else {
@@ -4807,7 +4825,7 @@ mod power_tests {
             };
             let active = menu.closing.is_none();
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-                assert_eq!(menu.draw_steam_main(ui, drawer_screen, 1.0, extent, now, active, false, &model, None), None);
+                assert_eq!(menu.draw_steam_main(ui, drawer_screen, 1.0, extent, now, active, false, &model, None, Default::default()), None);
             });
             out.textures_delta.clear();
             assert!(!out.shapes.is_empty());
@@ -5645,6 +5663,133 @@ mod power_tests {
         assert!(!bp.pin_modal_open());
     }
 
+    // Exercise the native menu input → draw → target path; never execute the target.
+    fn w26_menu_frame(
+        ctx: &egui::Context, menu: &mut Menu, model: &steam_ui::main_menu::MainMenuModel,
+        scope: steam_ui::main_menu::MainMenuScope, screen: Rect, scale: f32, extent: f32,
+        presses: &[(Press, bool)], events: Vec<egui::Event>,
+    ) -> Option<steam_ui::main_menu::MainMenuTarget> {
+        let _ = menu.input(presses, 2.0);
+        let active = !std::mem::take(&mut menu.cancelled) && menu.closing.is_none();
+        let mut picked = None;
+        let _ = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(screen), events, ..Default::default()
+        }, |ui| {
+            picked = menu.draw_steam_main(ui, screen, scale, extent, 2.0, active, true, model, None, scope);
+        });
+        picked
+    }
+
+    fn w26_menu_model(running: Option<AppId>) -> steam_ui::main_menu::MainMenuModel {
+        use steam_ui::main_menu::{MainMenuModel, MainMenuRoute, MainMenuRunningGame};
+        MainMenuModel {
+            active_route: MainMenuRoute::Home,
+            running_game: running.map(|app_id| MainMenuRunningGame {
+                app_id, name: "Game".into(), icon_uri: None,
+                in_game: true, notes_available: false, recording_available: false, recording: None,
+                can_switch_windows: false,
+            }),
+            settings_update_pending: false,
+        }
+    }
+
+    #[test]
+    fn w26_menu_consumes_press_with_stick_even_when_deltas_cancel() {
+        use steam_ui::main_menu::MainMenuTarget;
+        let ctx = egui::Context::default();
+        let model = w26_menu_model(None);
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+        let mut menu = Menu::new(0.0);
+        menu.nav_sounds = false;
+        let mut frame = |presses: &[(Press, bool)]| {
+            w26_menu_frame(&ctx, &mut menu, &model, Default::default(), screen, 1.5, 1.0, presses, vec![])
+        };
+        assert_eq!(frame(&[]), None);
+        assert_eq!(frame(&[(Press::Scroll(1), false), (Press::A, false), (Press::Scroll(-1), false)]), None);
+        assert_eq!(frame(&[]), None, "the old A must not replay");
+        assert_eq!(frame(&[(Press::A, false)]), Some(MainMenuTarget::Tab(Tab::Home)));
+        assert_eq!(frame(&[(Press::Move(Dir::Down), false), (Press::A, false)]), None);
+        assert_eq!(frame(&[(Press::A, false)]), Some(MainMenuTarget::Tab(Tab::Library)));
+    }
+
+    #[test]
+    fn w26_menu_right_column_refuses_full_row_while_scrolling_or_changing_session() {
+        use steam_ui::main_menu::{MainMenuScope, MainMenuTarget};
+        let ctx = egui::Context::default();
+        let model = w26_menu_model(Some(440));
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 400.0));
+        let a = &[(Press::A, false)];
+        let scope = MainMenuScope { owner: 10, login: 20, page: 30, playing_revision: 40 };
+        let mut menu = Menu::new(0.0);
+        menu.nav_sounds = false;
+        menu.set_view(View::RunningGame(440));
+        let frame = |menu: &mut Menu, scope, presses: &[(Press, bool)]| {
+            w26_menu_frame(&ctx, menu, &model, scope, screen, 1.5, 1.0, presses, vec![])
+        };
+        assert_eq!(frame(&mut menu, scope, &[]), None);
+        assert_eq!(frame(&mut menu, scope, a), Some(MainMenuTarget::ResumeGame));
+        menu.scroll.target = 45.0;
+        assert_eq!(frame(&mut menu, scope, a), None, "smooth scrolling must block a still-visible row");
+        let next_scope = MainMenuScope { playing_revision: 41, ..scope };
+        menu.scroll.pos = 0.0;
+        menu.scroll.target = 0.0;
+        assert_eq!(frame(&mut menu, scope, &[]), None);
+        assert_eq!(frame(&mut menu, next_scope, a), None, "same AppID, replacement game launch");
+        assert_eq!(frame(&mut menu, next_scope, a), Some(MainMenuTarget::ResumeGame));
+        assert_eq!(frame(&mut menu, next_scope, &[(Press::B, false)]), None);
+        assert_eq!(menu.view, View::Main);
+        assert_eq!(menu.focus.current, Some(steam_ui::main_menu::running_game_item_id()));
+        assert_eq!(frame(&mut menu, next_scope, a), None, "right pane evidence cannot arm left");
+        assert_eq!(frame(&mut menu, next_scope, a), Some(MainMenuTarget::OpenRunningGame(440)));
+    }
+
+    #[test]
+    fn w26_menu_scroll_offscreen_a_only_reveals_without_replay() {
+        let ctx = egui::Context::default();
+        let model = w26_menu_model(None);
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 360.0));
+        let mut menu = Menu::new(0.0);
+        menu.nav_sounds = false;
+        menu.scroll.pos = 130.0;
+        menu.scroll.target = 130.0;
+        menu.focus.by_pointer = true;
+        assert_eq!(w26_menu_frame(&ctx, &mut menu, &model, Default::default(), screen, 1.5, 1.0,
+            &[(Press::A, false)], vec![]), None);
+        assert_eq!(menu.focus.current, Some(menu_id("home")));
+        assert!(menu.scroll.target < 130.0, "the focused Home row must be revealed");
+        assert!(!menu.focus.by_pointer);
+        assert_eq!(w26_menu_frame(&ctx, &mut menu, &model, Default::default(), screen, 1.5, 1.0,
+            &[], vec![]), None);
+    }
+
+    #[test]
+    fn w26_menu_drag_release_is_not_selection_but_a_new_same_row_tap_is() {
+        use steam_ui::main_menu::{MainMenuScope, MainMenuTarget};
+        let ctx = egui::Context::default();
+        let model = w26_menu_model(None);
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+        let mut menu = Menu::new(0.0);
+        menu.nav_sounds = false;
+        let mut scope = MainMenuScope { owner: 10, login: 20, page: 30, playing_revision: 0 };
+        let frame = |menu: &mut Menu, scope, presses: &[(Press, bool)], events| {
+            w26_menu_frame(&ctx, menu, &model, scope, screen, 1.0, 1.0, presses, events)
+        };
+        assert_eq!(frame(&mut menu, scope, &[], vec![]), None);
+        let pos = menu.focus.focused().unwrap().0.center();
+        let button = |pressed| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        };
+        assert_eq!(frame(&mut menu, scope, &[], vec![egui::Event::PointerMoved(pos), button(true)]), None);
+        assert_eq!(frame(&mut menu, scope, &[], vec![egui::Event::PointerMoved(pos + vec2(18.0, 0.0))]), None);
+        assert_eq!(frame(&mut menu, scope, &[(Press::A, false)], vec![button(false)]), None);
+        assert_eq!(frame(&mut menu, scope, &[], vec![]), None);
+        assert_eq!(frame(&mut menu, scope, &[], vec![button(true)]), None);
+        scope.login += 1;
+        assert_eq!(frame(&mut menu, scope, &[], vec![button(false)]), None, "old contact cannot cross login");
+        assert_eq!(frame(&mut menu, scope, &[], vec![button(true)]), None);
+        assert_eq!(frame(&mut menu, scope, &[], vec![button(false)]), Some(MainMenuTarget::Tab(Tab::Home)));
+    }
+
     #[test]
     fn steam_running_game_right_navigation_and_back_restore_each_focus() {
         use steam_ui::main_menu::{MainMenuModel, MainMenuRoute, MainMenuRunningGame, MainMenuTarget};
@@ -5668,7 +5813,7 @@ mod power_tests {
             let active = !std::mem::take(&mut menu.cancelled) && menu.closing.is_none();
             let mut selected = None;
             ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-                selected = menu.draw_steam_main(ui, screen, 1.0, 1.0, 2.0, active, true, &model, None);
+                selected = menu.draw_steam_main(ui, screen, 1.0, 1.0, 2.0, active, true, &model, None, Default::default());
             }).textures_delta.clear();
             selected
         };

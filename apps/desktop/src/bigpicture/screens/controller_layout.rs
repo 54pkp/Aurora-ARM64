@@ -23,7 +23,7 @@ use client::pads::action_layers::{
     ActionBinding, ActionLayer, ActionLayerEngine, ActionSet, ActivatorKind, R5Button, R5Press, R5Program,
 };
 use client::pads::emulation::FaceButtonLayout;
-use client::pads::{NativeBindingGroup,NativeSource,NativeTarget};
+use client::pads::{NativeBindingGroup,NativeSource,NativeTarget,NativeEndpoint,NativeAxisGroup,ScopedAxisTuning};
 use client::pads::templates::{self, ControllerTemplateId, GameControllerLayout};
 use client::{BindingChoice, LayoutDocument};
 use egui::{CornerRadius, Id, Rect, Ui, pos2, vec2};
@@ -248,6 +248,8 @@ struct GameControllerConfig {
     action_set_history: Vec<serde_json::Value>,
     #[serde(default,skip_serializing_if="Vec::is_empty")]
     native_bindings:Vec<NativeBindingGroup>,
+    #[serde(default,skip_serializing_if="Vec::is_empty")]
+    native_axes:Vec<NativeAxisGroup>,
     action_set_only: bool,
     extended_buttons_enabled: bool,
     gyro_behavior: GyroBehaviorMode,
@@ -266,6 +268,7 @@ impl Default for GameControllerConfig {
             action_set_scope: None,
             action_set_history: Vec::new(),
             native_bindings:Vec::new(),
+            native_axes:Vec::new(),
             action_set_only: false,
             extended_buttons_enabled: true,
             gyro_behavior: GyroBehaviorMode::Inherit,
@@ -338,6 +341,7 @@ struct ActionSetContext {
     document: LayoutDocument,
     digest: String,
     device: Option<CalDevice>,
+    endpoint: Option<NativeEndpoint>,
     sets: Vec<client::ActionSetSummary>,
     choice: BindingChoice,
     revision: u64,
@@ -361,6 +365,9 @@ fn selected_action_document(bp: &BigPicture, f: &Frame, scope: Visit, saved: &Bi
 
 impl ActionSetContext {
     fn read(bp: &BigPicture, f: &Frame, scope: Visit, saved: &BindingChoice) -> Option<Self> {
+        Self::read_for(bp,f,scope,saved,bp.settings.layout.native_endpoint.as_ref())
+    }
+    fn read_for(bp:&BigPicture,f:&Frame,scope:Visit,saved:&BindingChoice,selected:Option<&NativeEndpoint>)->Option<Self>{
         let account = model::account_id(scope.owner);
         if account == 0 || scope.game == 0 || client::app_binding(scope.game) != *saved { return None; }
         let revision = client::ActionSetSummary::selection_revision(scope.game);
@@ -371,20 +378,28 @@ impl ActionSetContext {
         let ui_login = f.app.qam_identity_epochs().0;
         let document = selected_action_document(bp, f, scope, saved)?;
         let (_, sets) = client::parse_vdf_summary(&document.write());
-        let snapshot = client::poll_controllers();
-        let mut devices = snapshot.controllers.iter().filter_map(CalDevice::from_pad);
-        let dev = devices.next();
-        let device = dev.filter(|_| devices.next().is_none() && snapshot.controllers.len() == 1);
+        let snapshot=client::poll_controllers();
+        let endpoint=selected_endpoint(&snapshot,selected);
+        let device=endpoint.as_ref().and_then(|e|{
+            let mut pads=snapshot.controllers.iter().filter(|p|p.id==e.id() && client::pads::native_edit_endpoint(p).as_ref()==Some(e));
+            let pad=pads.next()?;if pads.next().is_some(){return None;}CalDevice::from_pad(pad)
+        }).or_else(||{
+            if client::STANDALONE_ARM || selected.is_some(){return None;}
+            let [pad]=snapshot.controllers.as_slice() else{return None;};CalDevice::from_pad(pad)
+        });
         use sha2::{Digest, Sha256};
         let digest = format!("{:x}", Sha256::digest(document.write().as_bytes()));
         let mut binding_scope = serde_json::json!({
             "account": account, "game": scope.game, "choice": saved, "layout_sha256": &digest,
         });
-        if let Some(d) = &device {
-            binding_scope["device"] = serde_json::json!({
-                "id": d.id, "backend": d.backend, "vendor": d.vendor,
-                "product": d.product, "slot": d.slot, "transport": format!("{:?}", d.transport),
-            });
+        if let Some(endpoint)=endpoint.as_ref(){
+            if let Some(install)=install.as_ref()
+                && let Some(exact)=client::pads::scoped_native_editor_scope(scope.owner,actor_login,scope.game,saved,&digest,&install.path,endpoint){
+                binding_scope=exact;
+            }
+        }else if let Some(d)=&device {
+            binding_scope["device"]=serde_json::json!({"id":d.id,"backend":d.backend,"vendor":d.vendor,
+                 "product":d.product,"slot":d.slot,"transport":format!("{:?}", d.transport)});
         }
         if client::app_binding(scope.game) != *saved
             || client::ActionSetSummary::selection_revision(scope.game) != revision
@@ -392,7 +407,7 @@ impl ActionSetContext {
             || (if f.app.state.online() { f.app.state.launch_epoch } else { 0 }) != actor_login
             || f.app.qam_identity_epochs().0 != ui_login || f.app.state.steam_id != scope.owner
             || super::controller_view::selected_installation(bp, f, scope.game) != install { return None; }
-        Some(Self { document, digest, device, sets, choice: saved.clone(), revision, scope: binding_scope, install, root,
+        Some(Self { document, digest, device, endpoint, sets, choice: saved.clone(), revision, scope: binding_scope, install, root,
              preferences, actor_login, ui_login })
     }
     fn selectable(&self, index: usize) -> bool {
@@ -433,7 +448,7 @@ fn save_real_action_set(
     if f.app.state.steam_id != scope.owner || f.app.state.phase != client::state::Phase::LoggedIn
         || overview_busy(f, scope.game) { return false; }
     let Some(identity) = observed.identity(index) else { return false; };
-    let Some(current) = ActionSetContext::read(bp, f, scope, saved) else { return false; };
+    let Some(current) = ActionSetContext::read_for(bp, f, scope, saved,observed.endpoint.as_ref()) else { return false; };
     if current.document != observed.document || current.choice != observed.choice
         || current.revision != observed.revision || current.install != observed.install
         || current.root != observed.root || current.preferences != observed.preferences
@@ -495,7 +510,7 @@ fn read_controller_config_strict(path:&Path)->std::io::Result<GameControllerConf
     let raw=std::fs::read_to_string(path)?;
     let mut store:GameControllerConfigStore=serde_json::from_str(&raw).map_err(|_|bad())?;
     if store.schema_version!=CONTROLLER_CONFIG_SCHEMA_VERSION || store.games.contains_key(&0) {return Err(bad());}
-    if store.games.iter().any(|(app,cfg)|!NativeBindingGroup::validate(*app,&cfg.native_bindings)){return Err(bad());}
+    if store.games.iter().any(|(app,cfg)|!NativeBindingGroup::validate(*app,&cfg.native_bindings) || !NativeAxisGroup::validate(*app,&cfg.native_axes)){return Err(bad());}
     for cfg in store.games.values_mut() { cfg.radial_menu.normalized(); cfg.touch_menu.normalized(); }
     Ok(store)
 }
@@ -1473,24 +1488,16 @@ impl ReviewOrigin {
 }
 /// Capture a layout/roster snapshot once on opening, and verify it again on apply.
 fn native_ui_scope(bp:&BigPicture,f:&Frame,visit:Visit,saved:&BindingChoice,cfg:&GameControllerConfig,
-    roster:&[CalDevice])->Option<serde_json::Value>{
-    if !editable_key_source(saved) || roster.len()>1 || visit.game==0 || model::account_id(visit.owner)==0 ||
+    roster:&[CalDevice],endpoint:Option<&NativeEndpoint>)->Option<serde_json::Value>{
+    if !editable_key_source(saved) || visit.game==0 || model::account_id(visit.owner)==0 ||
         f.app.state.steam_id!=visit.owner || f.app.state.phase!=client::state::Phase::LoggedIn ||
         client::app_binding(visit.game)!=*saved {return None;}
-    if let Some(ctx)=ActionSetContext::read(bp,f,visit,saved) {
-        if ctx.device.as_ref()!=roster.first(){return None;}
-        if let Some(i)=ctx.selected(cfg){return ctx.identity(i);}
-        return Some(ctx.scope);
-    }
-    // No proven selected document: allow only a disconnected Auto draft.
-    // This key has no device and can never match a live SDL input.
-    if roster.is_empty() && *saved==BindingChoice::Auto {
-        use sha2::{Digest,Sha256};
-        let digest=format!("{:x}",Sha256::digest(LayoutDocument::automatic().write().as_bytes()));
-        return Some(serde_json::json!({"account":model::account_id(visit.owner),"game":visit.game,
-            "choice":saved,"layout_sha256":digest}));
-    }
-    None
+    let ctx=ActionSetContext::read_for(bp,f,visit,saved,endpoint)?;
+    let device=ctx.device.as_ref()?;
+    if roster.iter().filter(|d|*d==device).count()!=1 || ctx.scope.get("device").is_none(){return None;}
+    if client::STANDALONE_ARM && ctx.endpoint.is_none(){return None;}
+    if let Some(i)=ctx.selected(cfg){return ctx.identity(i);}
+    Some(ctx.scope)
 }
 fn native_card(tab:cfg_paint::ConfiguratorNavTab,idx:usize,gear:bool)->Option<(NativeSource,ReviewOrigin)> {
     use cfg_paint::ConfiguratorNavTab as Tab;
@@ -1531,11 +1538,12 @@ fn save_native_target(app:AppId,expected:&GameControllerConfig,identity:&serde_j
 /// Bounded display cache only: do not stat/parse the game's layout at render
 /// frequency. The chooser and its write always take a fresh independent snapshot.
 struct NativeViewCache {
-    visit:Visit,choice:BindingChoice,roster:Vec<CalDevice>,stamp:(u64,u64,u64,u64),
+    visit:Visit,choice:BindingChoice,roster:Vec<CalDevice>,endpoint:Option<NativeEndpoint>,stamp:(u64,u64,u64,u64),
     at:std::time::Instant,identity:Option<serde_json::Value>,
 }
 struct ConfigReview {
     native_scope:Option<serde_json::Value>,
+    endpoint:Option<NativeEndpoint>,
     native_epochs:(u64,u64,u64),
     kind:ReviewKind,origin:ReviewOrigin,scope:Visit,saved:BindingChoice,
     revision:u64, expected:GameControllerConfig, devices:Vec<CalDevice>,
@@ -1546,17 +1554,37 @@ fn device_roster()->Option<Vec<CalDevice>> {
     let snap=client::poll_controllers();
     snap.controllers.iter().map(CalDevice::from_pad).collect()
 }
+fn selectable_endpoints(snap:&client::DetectionSnapshot)->Vec<(NativeEndpoint,String)>{
+    let mut out:Vec<_>=snap.controllers.iter().filter_map(|p|{
+        let endpoint=client::pads::native_edit_endpoint(p)?;
+        let slot=p.slot.map(|s|format!(" · {}",s+1)).unwrap_or_default();
+        Some((endpoint,format!("{}{}",p.name,slot)))
+    }).collect();
+    // No ambiguous duplicate identity. Order is presentation, not authority.
+    let all=out.clone();out.retain(|(e,_)|all.iter().filter(|(other,_)|other.id()==e.id() || other.generation()==e.generation()).count()==1);
+    out
+}
+fn selected_endpoint(snap:&client::DetectionSnapshot,selected:Option<&NativeEndpoint>)->Option<NativeEndpoint>{
+    let endpoints=selectable_endpoints(snap);
+    if let Some(wanted)=selected{
+        return endpoints.into_iter().find(|(e,_)|e==wanted).map(|(e,_)|e);
+    }
+    // Only a genuine sole detected device can be selected implicitly. A
+    // removed explicit endpoint is never replaced by a same-model neighbour.
+    let [(only,_)]=endpoints.as_slice() else{return None;};
+    (snap.controllers.len()==1).then(||only.clone())
+}
 impl ConfigReview {
-    fn capture(kind:ReviewKind,origin:ReviewOrigin,scope:Visit,saved:&BindingChoice,bp:&BigPicture,f:&Frame)->Option<Self> {
+    fn capture(kind:ReviewKind,origin:ReviewOrigin,scope:Visit,saved:&BindingChoice,bp:&BigPicture,f:&Frame,endpoint:Option<&NativeEndpoint>)->Option<Self> {
         if overview_busy(f,scope.game){return None;}
         let revision=client::ActionSetSummary::selection_revision(scope.game);
         let devices=device_roster()?;
         let document=if matches!(kind,ReviewKind::ActionSet) { selected_action_document(bp, f, scope,saved) } else { client::binding_document(saved,&f.app.local.steam_root,model::account_id(scope.owner),scope.game) };
-        let sets=matches!(kind,ReviewKind::ActionSet).then(||ActionSetContext::read(bp, f, scope,saved)).flatten();
+        let sets=matches!(kind,ReviewKind::ActionSet).then(||ActionSetContext::read_for(bp, f, scope,saved,endpoint)).flatten();
         if client::app_binding(scope.game)!=*saved || client::ActionSetSummary::selection_revision(scope.game)!=revision {return None;}
         let expected=controller_config(scope.game);
-        let native_scope=if matches!(kind,ReviewKind::Native(..)) {Some(native_ui_scope(bp,f,scope,saved,&expected,&devices)?)}else{None};
-        Some(Self{kind,origin,scope,saved:saved.clone(),revision,expected,devices,document,sets,native_scope,
+        let native_scope=if matches!(kind,ReviewKind::Native(..)) {Some(native_ui_scope(bp,f,scope,saved,&expected,&devices,endpoint)?)}else{None};
+        Some(Self{kind,origin,scope,saved:saved.clone(),revision,expected,devices,document,sets,native_scope,endpoint:endpoint.cloned(),
             native_epochs:(f.app.state.launch_epoch,f.app.qam_identity_epochs().0,client::preferences_revision()),
             target:game_input::per_game_virtual_target_override(scope.game),face:game_input::virtual_face_layout(scope.game)})
     }
@@ -1622,7 +1650,7 @@ impl ConfigReview {
         if let ReviewKind::Native(source,_) = self.kind {
             let Some(identity)=self.native_scope.as_ref() else{return false;};
             if self.native_epochs!=(f.app.state.launch_epoch,f.app.qam_identity_epochs().0,client::preferences_revision()) ||
-                native_ui_scope(bp,f,scope,saved,&self.expected,&self.devices).as_ref()!=Some(identity){return false;}
+                native_ui_scope(bp,f,scope,saved,&self.expected,&self.devices,self.endpoint.as_ref()).as_ref()!=Some(identity){return false;}
             return save_native_target(scope.game,&self.expected,identity,source,index.checked_sub(1).and_then(|i|NativeTarget::CHOICES.get(i)).copied());
         }
         if self.kind==ReviewKind::ActionSet {
@@ -1814,18 +1842,26 @@ pub(in crate::bigpicture) struct Picker {
     summary_set: usize,
     config_review:Option<ConfigReview>,
     native_view_cache:Option<NativeViewCache>,
+    native_endpoint:Option<NativeEndpoint>,
     config_return:Option<ReviewOrigin>,
 }
 
 const FACE_KEYS: [client::Control; 4] = [client::Control::A, client::Control::B, client::Control::X, client::Control::Y];
 const DPAD_KEYS: [client::Control; 4] = [client::Control::Up, client::Control::Down, client::Control::Left, client::Control::Right];
 
-fn dpad_device_scope() -> Option<(String, &'static str, u16, u16, Option<usize>, Option<u32>)> {
-    let snapshot = client::poll_controllers();
-    let [detected] = snapshot.controllers.as_slice() else { return None; };
-    let d = CalDevice::from_pad(detected)?;
-    let generation = client::ActionSetSummary::input_action_device_generation(&d.id);
-    Some((d.id, d.backend, d.vendor, d.product, d.slot, generation))
+fn dpad_device_scope(selected:Option<&NativeEndpoint>) -> Option<(String, &'static str, u16, u16, Option<usize>, Option<u32>)> {
+    let snapshot=client::poll_controllers();
+    if let Some(endpoint)=selected_endpoint(&snapshot,selected){
+        let mut devices=snapshot.controllers.iter().filter(|p|p.id==endpoint.id() && client::pads::native_edit_endpoint(p).as_ref()==Some(&endpoint));
+        let d=CalDevice::from_pad(devices.next()?)?;if devices.next().is_some(){return None;}
+        // Slot reorder invalidates open review but never changes the target.
+        return Some((d.id,d.backend,d.vendor,d.product,d.slot,Some(endpoint.generation())));
+    }
+    if selected.is_some() || client::STANDALONE_ARM{return None;}
+    let [detected]=snapshot.controllers.as_slice()else{return None;};
+    let d=CalDevice::from_pad(detected)?;
+    let generation=client::ActionSetSummary::input_action_device_generation(&d.id);
+    Some((d.id,d.backend,d.vendor,d.product,d.slot,generation))
 }
 
 struct DpadRows {
@@ -1908,24 +1944,26 @@ fn key_source(root: &Path, scope: Visit, saved: &BindingChoice) -> Option<Layout
 impl Picker {
     fn native_paint_scope(&mut self,bp:&BigPicture,f:&Frame,visit:Visit,saved:&BindingChoice,cfg:&GameControllerConfig)->Option<serde_json::Value>{
         let roster=device_roster()?;
+        let endpoint=selected_endpoint(&client::poll_controllers(),self.native_endpoint.as_ref());
+        if client::STANDALONE_ARM && endpoint.is_none(){self.native_view_cache=None;return None;}
         let stamp=(client::ActionSetSummary::selection_revision(visit.game),client::preferences_revision(),
             f.app.state.launch_epoch,f.app.qam_identity_epochs().0);
         if let Some(c)=self.native_view_cache.as_ref() && c.visit==visit && c.choice==*saved &&
-            c.roster==roster && c.stamp==stamp && c.at.elapsed()<std::time::Duration::from_secs(1) {
+            c.roster==roster && c.endpoint==endpoint && c.stamp==stamp && c.at.elapsed()<std::time::Duration::from_secs(1) {
             return c.identity.clone();
         }
-        let identity=native_ui_scope(bp,f,visit,saved,cfg,&roster);
-        self.native_view_cache=Some(NativeViewCache{visit,choice:saved.clone(),roster,stamp,at:std::time::Instant::now(),identity:identity.clone()});
+        let identity=native_ui_scope(bp,f,visit,saved,cfg,&roster,self.native_endpoint.as_ref());
+        self.native_view_cache=Some(NativeViewCache{visit,choice:saved.clone(),roster,endpoint,stamp,at:std::time::Instant::now(),identity:identity.clone()});
         identity
     }
     fn open_config_review(&mut self,kind:ReviewKind,origin:ReviewOrigin,bp:&BigPicture,f:&Frame,scope:Visit,saved:&BindingChoice) {
         if self.view!=View::Browse{return;}
-        let Some(review)=ConfigReview::capture(kind,origin,scope,saved,bp,f) else {self.record_controller_save(false);return;};
+        let Some(review)=ConfigReview::capture(kind,origin,scope,saved,bp,f,self.native_endpoint.as_ref()) else {self.record_controller_save(false);return;};
         self.switch(View::ConfigChoice);
         self.config_review=Some(review);
     }
     fn open_key(&mut self, key: client::Control, gear: bool, saved: &BindingChoice, root: &Path, scope: Visit) {
-        self.key_device = if DPAD_KEYS.contains(&key) { dpad_device_scope() } else { None };
+        self.key_device = if DPAD_KEYS.contains(&key) { dpad_device_scope(self.native_endpoint.as_ref()) } else { None };
         self.key_base = key_source(root, scope, saved);
         self.key_draft = self.key_base.clone();
         self.key_failed = false;
@@ -3120,6 +3158,29 @@ fn draw_steam_configurator_editor(
     let row_key = |tag: &'static str, idx: usize| {
         Id::unique(("bp-steam-cfg-card", scope.owner, id, scope.opened, epoch, tab_idx, tag, idx))
     };
+    // Actual explicit connection choices only when needed, preserving the
+    // existing single-device official editor layout and all twenty source rows.
+    let snapshot=client::poll_controllers();
+    let endpoints=selectable_endpoints(&snapshot);
+    if snapshot.controllers.len()>1 || picker.native_endpoint.as_ref().is_some_and(|e|!endpoints.iter().any(|(v,_)|v==e)){
+        y=cfg_paint::paint_editor_section_heading(ui.painter(),&layout,y,t!("Select controller"));
+        for (endpoint,label) in endpoints {
+            let card=layout.card_rect(y,cfg_paint::EDITOR_CARD_H_CSS);
+            let target=Id::unique(("bp-w26-controller",scope.owner,id,scope.opened,epoch,endpoint.id(),endpoint.generation()));
+            let full=ui.clip_rect().contains_rect(card) && f.view.contains_rect(card);
+            let hit=bp.focus.item(ui,target,card,ui.clip_rect(),Place::Page);
+            if hit.focused{bp.focus.hide_ring();}
+            let label=if picker.native_endpoint.as_ref()==Some(&endpoint){format!("{}: {}",t!("Selected"),label)}else{label};
+            cfg_paint::paint_actionset_row_card(ui.painter(),card,cs,hit.focused,&label,
+                if hit.focused{State::Focused}else{State::Normal});
+            y+=card_h+card_gap;
+            if ready && !bp.focus.moved && hit.activated && full && ui.is_enabled()
+                && selected_endpoint(&client::poll_controllers(),Some(&endpoint)).as_ref()==Some(&endpoint){
+                picker.native_endpoint=Some(endpoint);picker.native_view_cache=None;
+                bp.focus.moved=true;ui.ctx().request_repaint();return (y-top).max(view.height());
+            }
+        }
+    }
 
     if let Some((key, gear)) = picker.key_return.take() {
         if let Some((tab, idx)) = key_card(key) {
@@ -3231,11 +3292,20 @@ fn draw_steam_configurator_editor(
         ready && hit.activated
     };
 
-    let native_identity=if !cfg.native_bindings.is_empty() && matches!(active_tab,Tab::Triggers|Tab::Joysticks|Tab::Trackpads) {
+    let native_identity=if matches!(active_tab,Tab::Triggers|Tab::Joysticks|Tab::Trackpads) {
         picker.native_paint_scope(bp,f,scope,saved,cfg)
     }else{None};
+    let endpoint_available=selected_endpoint(&snapshot,picker.native_endpoint.as_ref()).is_some();
     let native_row=|bp:&mut BigPicture,picker:&mut Picker,y:&mut f32,index:usize,ic:Icon,label:&str| {
         let Some((source,_))=native_card(active_tab,index,false) else{return false;};
+        if native_identity.is_none() && client::STANDALONE_ARM{
+            let card=layout.card_rect(*y,cfg_paint::EDITOR_CARD_H_CSS);
+            let reason=if !endpoint_available{
+                t!("Select controller")
+            }else{t!("Source layout unavailable")};
+            cfg_paint::paint_binding_row_card_icon(ui.painter(),card,cs,false,Some(ic),family,label,reason,false,State::Disabled,State::Disabled);
+            *y+=card_h+card_gap;return false;
+        }
         let value=native_saved_target(cfg,native_identity.as_ref(),source).map_or_else(
             ||source.inherited_label(),NativeTarget::label);
         let (primary,gear)=paint_binding_icon(bp,y,index,ic,label,value,false);
@@ -3492,7 +3562,7 @@ fn draw_steam_configurator_editor(
         }
         Tab::ActionSets => {
             y = cfg_paint::paint_editor_section_heading(ui.painter(), &layout, y, t!("Action Sets"));
-            let action_sets = ActionSetContext::read(bp, f, scope, saved);
+            let action_sets = ActionSetContext::read_for(bp, f, scope, saved,picker.native_endpoint.as_ref());
             if action_sets.as_ref().is_none_or(|ctx|ctx.sets.is_empty()) {
                 y = cfg_paint::paint_editor_section_heading(ui.painter(), &layout, y, if cfg.action_set_scope.is_some() { t!("Saved selection unavailable") } else { t!("Source layout unavailable") });
             }
@@ -4159,7 +4229,7 @@ fn saved_layout_readback(
                 scope.game, account, ctx.revision, &ctx.digest, generation,
             )?;
             let observed = client::poll_controllers();
-            if !matches!(observed.controllers.as_slice(), [pad] if CalDevice::from_pad(pad).as_ref() == Some(device))
+            if observed.controllers.iter().filter(|pad|CalDevice::from_pad(pad).as_ref()==Some(device)).count()!=1
                 || client::ActionSetSummary::input_action_device_generation(&device.id) != Some(generation)
             {
                 return None;
@@ -4180,6 +4250,49 @@ fn saved_layout_readback(
         return None;
     }
     Some(ControllerSavedLayout { current, source, document, runtime })
+}
+
+/// For the next scoped quick settings UI: capture only at explicit review,
+/// never as implicit write/readback on every paint. Keep the actual copy,
+/// login/visit, document, endpoint and whole expected saved record private.
+pub(super) struct ScopedAxisEdit {
+    visit:Visit,scope:serde_json::Value,endpoint:NativeEndpoint,
+    expected:GameControllerConfig,pub tuning:ScopedAxisTuning,
+}
+pub(super) fn scoped_axis_tuning_read(bp:&BigPicture,ui:&Ui,f:&Frame,id:AppId,
+    device:Option<&NativeEndpoint>)->Option<ScopedAxisEdit>{
+    if !overview_interactive(bp,ui,f,id) || overview_busy(f,id){return None;}
+    let visit=visit(bp,f,id)?;
+    let endpoint=selected_endpoint(&client::poll_controllers(),device.or(bp.settings.layout.native_endpoint.as_ref()))?;
+    let saved=client::app_binding(id);
+    let expected=controller_config(id);
+    if read_controller_config_strict(&controller_config_path()).ok()?.get(id)!=expected{return None;}
+    let roster=device_roster()?;
+    let scope=native_ui_scope(bp,f,visit,&saved,&expected,&roster,Some(&endpoint))?;
+    let tuning=NativeAxisGroup::desired(id,&expected.native_axes,&scope)?;
+    Some(ScopedAxisEdit{visit,scope,endpoint,expected,tuning})
+}
+pub(super) fn scoped_axis_tuning_compare_write(bp:&BigPicture,ui:&Ui,f:&Frame,id:AppId,
+    selected:Option<&NativeEndpoint>,ticket:&ScopedAxisEdit,next:ScopedAxisTuning)->bool{
+    // Re-read the caller's CURRENT endpoint selection, not the old ticket's
+    // selected device; a user selecting B while A's review is open revokes A.
+    let Some(current)=scoped_axis_tuning_read(bp,ui,f,id,selected)else{return false;};
+    if current.visit!=ticket.visit || current.scope!=ticket.scope || current.expected!=ticket.expected
+        || current.endpoint!=ticket.endpoint || current.tuning!=ticket.tuning || !next.valid(){return false;}
+    let mut store=controller_config_store().lock().unwrap_or_else(|e|e.into_inner());
+    if store.get(id)!=ticket.expected{return false;}
+    let mut cfg=ticket.expected.clone();
+    if !NativeAxisGroup::set(id,&mut cfg.native_axes,&ticket.scope,ticket.tuning,next){return false;}
+    if cfg==ticket.expected{return true;}
+    if !store.games.contains_key(&id){cfg.action_set_only=true;}
+    let mut candidate=store.clone();
+    if !candidate.set(id,cfg){return false;}
+    let path=controller_config_path();
+    if commit_controller_config_at(&path,&store,&candidate).is_err(){return false;}
+    if !NativeAxisGroup::readback(&path,id,&candidate.games[&id].native_axes){
+        let _=commit_controller_config_at(&path,&candidate,&store);return false;
+    }
+    *store=candidate;true
 }
 
 /// Target only the values this runtime accepts. Legacy stored values remain untouched
@@ -4952,7 +5065,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
             View::ActionSetHelp => {
                 heading(ui, f, &mut y, t!("Action Sets"));
                 note(ui, f, &mut y, t!("An action set groups bindings for a game context. Layers override a subset of those bindings."));
-                if let Some(ctx) = ActionSetContext::read(bp, f, scope, &saved) {
+                if let Some(ctx) = ActionSetContext::read_for(bp, f, scope, &saved,picker.native_endpoint.as_ref()) {
                     for set in ctx.sets {
                         note(ui, f, &mut y, &format!("{} ({})", summary_caption(&set.title), if set.is_layer { t!("Layer") } else { t!("Action Set") }));
                     }
@@ -4973,7 +5086,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                 heading(ui, f, &mut y, &format!("{} · {}", control.name(),
                     if gear { t!("Binding settings") } else { t!("Edit binding") }));
                 let dpad_index = DPAD_KEYS.iter().position(|&key| key == control);
-                if dpad_index.is_some() && picker.key_device != dpad_device_scope() {
+                if dpad_index.is_some() && (picker.key_device != dpad_device_scope(picker.native_endpoint.as_ref()) || (client::STANDALONE_ARM && picker.key_device.is_none())) {
                     picker.back();
                     ui.ctx().request_repaint();
                 }
@@ -5019,7 +5132,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                     let do_save = || {
                         let account = model::account_id(scope.owner);
                         if client::app_binding(id) != saved || key_source(&f.app.local.steam_root, scope, &saved) != picker.key_base
-                            || (dpad_index.is_some() && picker.key_device != dpad_device_scope()) {
+                            || (dpad_index.is_some() && (picker.key_device != dpad_device_scope(picker.native_endpoint.as_ref()) || (client::STANDALONE_ARM && picker.key_device.is_none()))) {
                             return None;
                         }
                         let mut draft = picker.key_draft.clone()?;
@@ -5237,7 +5350,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                     );
                 }
 
-                let action_sets = ActionSetContext::read(bp, f, scope, &saved);
+                let action_sets = ActionSetContext::read_for(bp, f, scope, &saved,picker.native_endpoint.as_ref());
                 if f.is_steam_skin() {
                     if ready && f.lt {
                         picker.open_config_review(ReviewKind::ActionSet,ReviewOrigin::Stage("steam-action-set-bar"),bp,f,scope,&saved);
@@ -5277,6 +5390,24 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                         picker.poll();
                         bp.settings.layout = picker;
                         return Some(height);
+                    }
+                    // Accessible fallback uses the same explicit endpoint proof.
+                    let snapshot=client::poll_controllers();
+                    let endpoints=selectable_endpoints(&snapshot);
+                    if snapshot.controllers.len()>1 || picker.native_endpoint.as_ref().is_some_and(|e|!endpoints.iter().any(|(v,_)|v==e)){
+                        note(ui,f,&mut y,t!("Select controller"));
+                        for (endpoint,label) in endpoints{
+                            let r=rect(y);
+                            let target=Id::unique(("bp-w26-controller-accessible",scope.owner,id,scope.opened,epoch,endpoint.id(),endpoint.generation()));
+                            let v=if picker.native_endpoint.as_ref()==Some(&endpoint){t!("Selected")}else{""};
+                            let hit=layout_action_row(bp,ui,f,target,r,icons::CONTROLLER,&label,v);
+                            y+=step;
+                            if ready && !bp.focus.moved && hit.activated && ui.clip_rect().contains_rect(r) && f.view.contains_rect(r)
+                                && selected_endpoint(&client::poll_controllers(),Some(&endpoint)).as_ref()==Some(&endpoint){
+                                picker.native_endpoint=Some(endpoint);picker.native_view_cache=None;bp.focus.moved=true;ui.ctx().request_repaint();
+                                bp.settings.layout=picker;return Some(y-top);
+                            }
+                        }
                     }
                     let section_rows: Vec<(&BindingRowSpec, SteamRowAction)> = spec
                         .binding_rows
@@ -6273,7 +6404,7 @@ mod tests {
             "unknown_fixture" { "opaque" "keep" }
         }"#).unwrap();
         let (_,sets) = client::parse_vdf_summary(&doc.write());
-        let ctx = ActionSetContext { document: doc.clone(), sets, choice: BindingChoice::Auto, revision: 1,
+        let ctx = ActionSetContext { document: doc.clone(), device:None, endpoint:None, sets, choice: BindingChoice::Auto, revision: 1,
             scope: serde_json::json!({"account":1,"game":2,"device":{"id":"one"},"layout_sha256":"fixture"}),
             install: None, root: PathBuf::new(), preferences: 0, actor_login: 1, ui_login: 1 };
         assert_eq!(ctx.sets[0].bindings[0].2, vec!["jump","roll"]);

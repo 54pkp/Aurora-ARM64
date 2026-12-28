@@ -534,6 +534,251 @@ impl HomeRailInput {
     }
 }
 
+
+// Home owns these activation boundaries, not Focus: other pages intentionally
+// allow confirmation while a target scrolls in. Keep the Home items in the focus
+// graph, but never turn a reveal, older contact or earlier paint into an action.
+#[derive(Clone, Copy, PartialEq)]
+enum HomeOpenTarget {
+    Recent(AppId),
+    LibraryTail,
+    RefreshActivity(SteamId, &'static str),
+    Activity(Option<SteamId>, SteamId),
+    Discovery,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct HomeOpenScope {
+    visit: u64,
+    account: Option<(SteamId, u64)>,
+    tab: HomeTab,
+    view: Rect,
+    scale: f32,
+    dpr: f32,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct HomePresented {
+    id: Id,
+    target: HomeOpenTarget,
+    rect: Rect,
+    clip: Rect,
+}
+
+#[derive(Clone, Copy)]
+struct HomePointerPress {
+    item: HomePresented,
+    origin: Pos2,
+    last_frame: u64,
+}
+
+#[derive(Clone, Default)]
+struct HomeOpenState {
+    scope: Option<HomeOpenScope>,
+    frame: Option<u64>,
+    previous: Vec<HomePresented>,
+    drawn: Vec<HomePresented>,
+    pointer: Option<HomePointerPress>,
+    active: bool,
+    manual: bool,
+    fresh_confirm: bool,
+    opened: bool,
+}
+
+impl HomeOpenState {
+    fn begin(&mut self, scope: HomeOpenScope, frame: u64, active: bool, manual: bool, fresh_confirm: bool) {
+        if !active || self.scope != Some(scope)
+            || self.frame.is_some_and(|last| frame != last && frame != last.wrapping_add(1))
+        {
+            *self = Self::default();
+        }
+        if self.frame != Some(frame) {
+            self.previous = std::mem::take(&mut self.drawn);
+            self.frame = Some(frame);
+            self.opened = false;
+        }
+        self.scope = Some(scope);
+        self.active = active;
+        self.manual = manual;
+        self.fresh_confirm = fresh_confirm;
+        if !active || manual {
+            self.pointer = None;
+        }
+    }
+
+    fn present(&mut self, item: HomePresented, still: bool) -> bool {
+        if !self.active || self.manual || !still {
+            return false;
+        }
+        if !self.drawn.contains(&item) {
+            self.drawn.push(item);
+        }
+        self.previous.contains(&item)
+    }
+}
+
+fn home_open_state_id(ui: &Ui) -> Id {
+    Id::unique(("steam-home-open-state", ui.ctx().viewport_id()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn begin_home_open_frame(
+    bp: &BigPicture, ui: &Ui, view: Rect, tab: HomeTab, account: Option<(SteamId, u64)>,
+    scale: f32, alternate_input: bool, fresh_confirm: bool,
+) {
+    let scope = HomeOpenScope {
+        visit: bp.page_focus_epoch, account, tab, view, scale, dpr: ui.ctx().pixels_per_point(),
+    };
+    let frame = ui.ctx().cumulative_frame_nr();
+    let active = home_art_interaction_allowed(bp, ui) && ui.is_visible()
+        && primitives::rect_is_finite(view) && view.is_positive();
+    let manual = alternate_input || ui.input(|i| i.smooth_scroll_delta != egui::Vec2::ZERO);
+    let state_id = home_open_state_id(ui);
+    ui.ctx().data_mut(|data| {
+        data.get_temp_mut_or_default::<HomeOpenState>(state_id)
+            .begin(scope, frame, active, manual, fresh_confirm);
+    });
+}
+
+struct HomeOpenHit {
+    hit: Hit,
+    open: bool,
+    reveal_x: bool,
+    native_tap: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn home_open_item(
+    bp: &mut BigPicture, ui: &Ui, id: Id, target: HomeOpenTarget, rect: Rect, clip: Rect,
+    local_motion: bool, contact_in_progress: bool, fence_pointer: bool, native_tap: bool,
+) -> HomeOpenHit {
+    let state_id = home_open_state_id(ui);
+    let frame = ui.ctx().cumulative_frame_nr();
+    let clip = clip.intersect(ui.clip_rect());
+    let visible = rect.intersect(clip);
+    let geometry = primitives::rect_is_finite(rect) && rect.is_positive()
+        && primitives::rect_is_finite(clip) && clip.is_positive();
+    // Exact edge reveals can differ by a few float ULPs after layout/clamping.
+    let full = geometry && clip.expand(0.005).contains_rect(rect);
+    let controller = bp.focus.controller_press_on(id);
+    let page_moving = {
+        let page = bp.scroller("page");
+        page.pos != page.target
+    };
+    let still = geometry && visible.is_positive() && !local_motion && !page_moving;
+    let item = HomePresented { id, target, rect, clip };
+    // A direction can still move focus via the existing host; never accept A
+    // on that same frame or let it skip the destination's settled presentation.
+    let (active, manual, fresh_confirm, stable) = ui.ctx().data_mut(|d| {
+        let state = d.get_temp_mut_or_default::<HomeOpenState>(state_id);
+        if state.frame != Some(frame) {
+            return (false, true, false, false);
+        }
+        (state.active, state.manual, state.fresh_confirm, state.present(item, still))
+    });
+    let direction = bp.focus.last_dir.is_some();
+    let pointer_busy = controller && ui.input(|i| i.pointer.primary_down()
+        || i.pointer.primary_released()
+        || i.events.iter().any(|event| matches!(event, egui::Event::Touch { .. })));
+    if controller {
+        bp.focus.take_press();
+    }
+    let pad = controller && fresh_confirm && active && !manual && !direction && !contact_in_progress && !pointer_busy;
+    let reveal = pad && geometry && !full;
+    let reveal_x = reveal && (rect.left() < clip.left() || rect.right() > clip.right());
+    if reveal && (rect.top() < clip.top() || rect.bottom() > clip.bottom()) {
+        let page = bp.scroller("page");
+        let top = rect.top() - clip.top() + page.pos;
+        // This frame is already laid out. Let the page's normal clamp/step reveal
+        // the target for a later frame, not for the consumed press.
+        page.reveal(top, top + rect.height(), clip.height(), 0.0);
+        ui.ctx().request_repaint();
+    }
+    let pointer_allowed = active && !manual && !direction && still && !fence_pointer;
+    if !pointer_allowed {
+        ui.ctx().data_mut(|d| {
+            let state = d.get_temp_mut_or_default::<HomeOpenState>(state_id);
+            if state.pointer.is_some_and(|press| press.item.id == id) {
+                state.pointer = None;
+            }
+        });
+    }
+    let mut hit = bp.focus.item(ui, id, rect, if pointer_allowed { clip } else { Rect::NOTHING }, Place::Page);
+    let genuine_touch = native_tap && active && !manual && !direction && still && stable;
+    let pointer = pointer_allowed && home_open_pointer(ui, state_id, item, visible, hit.response.as_ref());
+    let accept = (pad && full && still && stable) || pointer || genuine_touch;
+    let open = accept && ui.ctx().data_mut(|d| {
+        let state = d.get_temp_mut_or_default::<HomeOpenState>(state_id);
+        if state.opened {
+            return false;
+        }
+        state.opened = true;
+        state.pointer = None;
+        true
+    });
+    hit.activated = open;
+    HomeOpenHit { hit, open, reveal_x, native_tap: open && genuine_touch }
+}
+
+fn home_open_pointer(
+    ui: &Ui, state_id: Id, item: HomePresented, visible: Rect, response: Option<&egui::Response>,
+) -> bool {
+    let Some(response) = response else { return false };
+    let frame = ui.ctx().cumulative_frame_nr();
+    let (saved, scale) = ui.ctx().data_mut(|d| {
+        let state = d.get_temp_mut_or_default::<HomeOpenState>(state_id);
+        (state.pointer, state.scope.map_or(1.0, |scope| scope.scale))
+    });
+    let unchanged = saved.filter(|press| press.item == item
+        && (frame == press.last_frame || frame == press.last_frame.wrapping_add(1)));
+    let (released, origin) = ui.input(|i| {
+        let mut origin = unchanged.map(|press| press.origin);
+        let mut saw_release = false;
+        let mut invalid = false;
+        for event in &i.raw.events {
+            match event {
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, .. } => {
+                    invalid |= origin.is_some() || saw_release || !visible.contains(*pos);
+                    origin = Some(*pos);
+                }
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, .. } => {
+                    invalid |= saw_release || !visible.contains(*pos)
+                        || origin.is_none_or(|start| (*pos - start).length_sq() >= home_touch_slop(scale).powi(2));
+                    saw_release = true;
+                }
+                egui::Event::PointerMoved(pos) => {
+                    invalid |= origin.is_some_and(|start| !visible.contains(*pos)
+                        || (*pos - start).length_sq() >= home_touch_slop(scale).powi(2));
+                }
+                egui::Event::Touch { phase: egui::TouchPhase::Cancel, .. } => invalid = true,
+                _ => {}
+            }
+        }
+        let released = saw_release && i.pointer.primary_released();
+        let valid = !invalid && i.pointer.interact_pos().is_some_and(|pos| visible.contains(pos))
+            && (released || i.pointer.primary_down());
+        (released, origin.filter(|_| valid))
+    });
+    ui.ctx().data_mut(|d| {
+        let state = d.get_temp_mut_or_default::<HomeOpenState>(state_id);
+        let real = origin.is_some();
+        if released {
+            if unchanged.is_some() {
+                state.pointer = None;
+            }
+            real && response.clicked_by(egui::PointerButton::Primary)
+        } else if real && response.is_pointer_button_down_on() {
+            state.pointer = origin.map(|origin| HomePointerPress { item, origin, last_frame: frame });
+            false
+        } else {
+            if unchanged.is_some() {
+                state.pointer = None;
+            }
+            false
+        }
+    })
+}
+
 fn home_touch_slop(scale: f32) -> f32 {
     8.0 * scale.max(0.5)
 }
@@ -552,6 +797,8 @@ struct RecentsContact(egui::TouchDeviceId, egui::TouchId);
 struct RecentsTouchScope {
     viewport: egui::ViewportId,
     visit: u64,
+    account: Option<(SteamId, u64)>,
+    tab: HomeTab,
     scale: f32,
     css: f32,
     pixels_per_point: f32,
@@ -624,6 +871,13 @@ impl RecentsTouch {
         let mut result = RecentsTouchFrame { block_click: self.block_click, ..Default::default() };
         if !enabled || take_over || !now.is_finite() {
             return result;
+        }
+        if let Some(press) = &mut self.press
+            && press.card.is_some() && press.card != card_at(press.origin)
+        {
+            // A contact remains usable for scrolling, not for opening a card
+            // that moved, was clipped differently, or was rebound under it.
+            press.card = None;
         }
         let mut new_coast = false;
         let mut began = false;
@@ -1139,7 +1393,10 @@ pub(crate) fn draw(
     });
     sync_news_focus(bp, ui.ctx(), model, live.as_ref());
     let start = ui.is_enabled() && f.start;
-    let result = draw_inner_calibrated(
+    // The host already separates a fresh physical A/keyboard edge from
+    // synthesized footer clicks, held Enter, and combined navigation input.
+    let fresh_confirm = bp.recording_fresh_a;
+    let result = draw_inner_with_open_scope(
         bp,
         ui,
         HomeDrawInput {
@@ -1165,6 +1422,8 @@ pub(crate) fn draw(
         calibrated_css,
         &card_compat,
         f.x || f.y || f.lt || f.rt || f.stick_scroll != 0.0,
+        (!f.app.demo).then_some((f.app.state.steam_id, f.app.state.launch_epoch)),
+        fresh_confirm,
     );
     let retry = ui.ctx().data_mut(|d| {
         d.remove::<HomeNewsLive>(home_news_live_id());
@@ -1195,6 +1454,7 @@ fn draw_inner_with_art(
     draw_inner_calibrated(bp, ui, input, model, backdrop, news_unit, portrait_art, None, &[], false)
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn draw_inner_calibrated(
     bp: &mut BigPicture,
@@ -1208,10 +1468,31 @@ fn draw_inner_calibrated(
     card_compat: &[(bool, bool)],
     other_pad_input: bool,
 ) -> (f32, Option<HomeAction>) {
+    draw_inner_with_open_scope(bp, ui, input, model, backdrop, news_unit, portrait_art,
+        calibrated_css, card_compat, other_pad_input, None, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_inner_with_open_scope(
+    bp: &mut BigPicture,
+    ui: &mut Ui,
+    input: HomeDrawInput,
+    model: &HomeModel,
+    backdrop: HomeBackdropStyle,
+    news_unit: Option<f32>,
+    portrait_art: Option<gap15::PortraitArt<'_>>,
+    calibrated_css: Option<f32>,
+    card_compat: &[(bool, bool)],
+    other_pad_input: bool,
+    account: Option<(SteamId, u64)>,
+    fresh_confirm: bool,
+) -> (f32, Option<HomeAction>) {
     let s = primitives::sanitize_scale(input.scale);
     let view = input.view;
     let top = input.top;
     let layout_css = calibrated_css.unwrap_or_else(|| super::chrome::home_css_unit(s));
+    begin_home_open_frame(bp, ui, view, model.active_tab, account, s,
+        other_pad_input || input.lb || input.rb || input.start, fresh_confirm);
     bp.steam_home_navigation = HomeNavigation {
         first_focus: model.carousel.first().map(|c| c.focus_id)
             .or_else(|| model.installed_ready.then(empty_go_to_library_id)),
@@ -1303,13 +1584,29 @@ fn draw_inner_calibrated(
     };
 
     let rail = layout.strip_rect.intersect(view).intersect(clip);
+    // The fixed page viewport remains a valid vertical reveal target even when
+    // the entire (content-relative) strip has scrolled outside it.
+    let card_view = Rect::from_min_max(
+        pos2(layout.strip_rect.left().max(view.left()).max(clip.left()), view.top()),
+        pos2(layout.strip_rect.right().min(view.right()).min(clip.right()), view.bottom()),
+    );
     let focus_id_for = |card: &HomeCarouselCardLayout| if card.is_go_to_library {
         go_to_library_id()
     } else {
         model.carousel[card.index].focus_id
     };
+    let touch_id_for = |card: &HomeCarouselCardLayout| {
+        let key = if card.is_go_to_library {
+            focus_id_for(card)
+        } else {
+            focus_id_for(card).with(model.carousel[card.index].app_id)
+        };
+        let bounds = card.rect.intersect(rail);
+        key.with((bounds.left().to_bits(), bounds.top().to_bits(),
+            bounds.right().to_bits(), bounds.bottom().to_bits()))
+    };
     let card_at = |p| {
-        if rail.contains(p) { layout.cards.iter().find(|c| c.rect.contains(p)).map(focus_id_for) }
+        if rail.contains(p) { layout.cards.iter().find(|c| c.rect.contains(p)).map(touch_id_for) }
         else { None }
     };
     let tap_or_move_from_pad = other_pad_input || input.lb || input.rb || input.start
@@ -1324,10 +1621,11 @@ fn draw_inner_calibrated(
         |event| matches!(event, egui::Event::MouseWheel { delta, .. } if delta.x != 0.0),
     ));
     let scope = RecentsTouchScope {
-        viewport: ui.ctx().viewport_id(), visit: bp.page_focus_epoch, scale: s, css: layout_css,
+        viewport: ui.ctx().viewport_id(), visit: bp.page_focus_epoch, account,
+        tab: model.active_tab, scale: s, css: layout_css,
         pixels_per_point: ui.ctx().pixels_per_point(), extent,
     };
-    let enabled = ui.is_enabled() && super::super::handoff::focused(ui.ctx());
+    let enabled = home_art_interaction_allowed(bp, ui) && ui.is_visible();
     let frame = ui.ctx().cumulative_frame_nr();
     let touch = ui.ctx().data_mut(|data| {
         data.get_temp_mut_or_default::<RecentsTouch>(recents_touch_id()).observe(
@@ -1352,20 +1650,26 @@ fn draw_inner_calibrated(
         if card_layout.index == 0 {
             bp.preferred = Some(focus_id);
         }
-        // egui emits a fallback mouse click alongside the real Touch event.
-        // Leave the logical pad item registered while fencing that duplicate.
-        let tapped = touch.tap == Some(focus_id) && action.is_none();
-        if tapped {
+        // The raw same-card tap has its own gesture proof. Do not accept its
+        // concurrent egui fallback click, or the A pressed during that gesture.
+        let target = if card_layout.is_go_to_library { HomeOpenTarget::LibraryTail }
+            else { HomeOpenTarget::Recent(model.carousel[card_layout.index].app_id) };
+        let moving = {
+            let sc = bp.scroller("steam-home-carousel");
+            sc.pos != sc.target || touch.x != 0.0 || touch.y != 0.0 || touch.repaint
+        };
+        let checked = home_open_item(bp, ui, focus_id, target, card_layout.rect, card_view, moving,
+            touch.block_click, touch.block_click, touch.tap == Some(touch_id_for(card_layout)));
+        let mut hit = checked.hit;
+        if checked.native_tap && action.is_none() {
             bp.focus.current = Some(focus_id);
             bp.focus.by_pointer = false;
+            hit.focused = true;
             if let Some(policy) = ui.ctx().data(|d| d.get_temp::<super::super::nav_sound::PlaybackPolicy>(
                 Id::unique("aurora_nav_sound_policy"))) {
                 super::super::nav_sound::play_with_policy(super::super::nav_sound::Cue::Confirm, policy);
             }
         }
-        let hit_clip = if touch.block_click { Rect::NOTHING } else { clip };
-        let mut hit = bp.focus.item(ui, focus_id, card_layout.rect, hit_clip, Place::Page);
-        hit.activated |= tapped;
         #[cfg(test)]
         tests::capture_long_recents_hit(ui, input.now, focus_id, &hit);
         if !card_layout.is_go_to_library && let Some(response)=hit.response.as_ref() {
@@ -1375,7 +1679,11 @@ fn draw_inner_calibrated(
         // A viewport or UI-scale change can hide a still-selected card
         // without producing a D-pad move. Follow only the non-pointer focus
         // and leave a manual wheel scroll on this frame alone.
-        if hit.focused && (bp.focus.moved || (extent_changed && !bp.focus.by_pointer
+        if checked.reveal_x {
+            let start = card_layout.rect.left() - card_view.left() + carousel_scroll_x;
+            bp.scroller("steam-home-carousel").reveal(start, start + card_layout.rect.width(), card_view.width(), 0.0);
+            ui.ctx().request_repaint();
+        } else if hit.focused && (bp.focus.moved || (extent_changed && !bp.focus.by_pointer
             && wheel_x == 0.0 && touch.x == 0.0 && !touch.block_click)) {
             let start_x =
                 card_layout.rect.left() - (view.left() + layout.gutter) + carousel_scroll_x;
@@ -1387,7 +1695,7 @@ fn draw_inner_calibrated(
                 card_layout.rect.width() * 0.35 + layout.card_gap,
             );
         }
-        if hit.activated && action.is_none() {
+        if checked.open && action.is_none() {
             action = Some(if card_layout.is_go_to_library {
                 HomeAction::OpenLibrary
             } else {
@@ -2702,14 +3010,14 @@ fn draw_lower_tabs(
         ),
         HomeTab::Friends => draw_home_friends(
             bp, ui, content_left, panel_top, content_w, feed_clip, model,
-            cal_css, portrait_art, input.reduced_motion, s,
+            cal_css, portrait_art, input.reduced_motion, s, view,
         ),
         HomeTab::Recommended => {
             let entry = Rect::from_min_size(
                 pos2(content_left, panel_top),
                 vec2(content_w, 150.0 * panel_s),
             );
-            let open = paint_recommended_discovery_entry(bp, ui, entry, feed_clip, model, panel_s);
+            let open = paint_recommended_discovery_entry(bp, ui, entry, feed_clip.intersect(view), model, panel_s);
             let shelf_top = entry.bottom() + 20.0 * panel_s;
             let (height, shelf_action) = if let Some(css) = cal_css {
                 draw_recommended_panel_calibrated(
@@ -3994,6 +4302,7 @@ fn draw_whats_new_panel(
 fn draw_home_friends(
     bp: &mut BigPicture, ui: &Ui, left: f32, top: f32, width: f32, clip: Rect, model: &HomeModel,
     css: Option<f32>, portrait_art: Option<gap15::PortraitArt<'_>>, reduced_motion: bool, s: f32,
+    view: Rect,
 ) -> (f32, Option<HomeAction>) {
     let scale = css.unwrap_or(s);
     let (favorites_h, favorite_action) =
@@ -4012,6 +4321,7 @@ fn draw_home_friends(
     };
     let (activity_h, activity_action) = draw_home_friend_activity(
         bp, ui, left, live_top + live_h, width, clip, &model.friend_activity, model.friend_owner, scale,
+        clip.intersect(view),
     );
     (favorites_h + live_h + activity_h, favorite_action.or(live_action).or(activity_action))
 }
@@ -4076,7 +4386,7 @@ fn draw_home_friend_favorites(
 #[allow(clippy::too_many_arguments)]
 fn draw_home_friend_activity(
     bp: &mut BigPicture, ui: &Ui, left: f32, top: f32, width: f32, clip: Rect,
-    activity: &HomeFriendActivity, owner: Option<SteamId>, s: f32,
+    activity: &HomeFriendActivity, owner: Option<SteamId>, s: f32, hit_clip: Rect,
 ) -> (f32, Option<HomeAction>) {
     if matches!(activity, HomeFriendActivity::Inactive) {
         return (0.0, None);
@@ -4091,11 +4401,13 @@ fn draw_home_friend_activity(
         let language = i18n::language().steam_name();
         let button = Rect::from_min_size(pos2(left, y), vec2((174.0*s).min(width), 42.0*s));
         let id = Id::unique(("steam-home-refresh-activity", owner, language));
-        let hit = bp.focus.item(ui, id, button, clip, Place::Page);
+        let checked = home_open_item(bp, ui, id, HomeOpenTarget::RefreshActivity(owner, language),
+            button, hit_clip, false, false, false, false);
+        let hit = checked.hit;
         p.rect_filled(button, CornerRadius::ZERO, if hit.focused { SpPalette::GREYNEUTRAL_7 } else { SpPalette::GREYNEUTRAL_6 });
         p.text(button.center(), Align2::CENTER_CENTER, t!("Refresh"), w::font(15.0*s), Color32::WHITE);
         if hit.focused { bp.focus.ring_around(button, 0.0); }
-        if hit.activated && ui.is_enabled() { action = Some(HomeAction::RefreshFriendActivity(owner, language)); }
+        if checked.open { action = Some(HomeAction::RefreshFriendActivity(owner, language)); }
         y += button.height() + 8.0*s;
     }
     let note = match activity {
@@ -4112,8 +4424,10 @@ fn draw_home_friend_activity(
     let height = 62.0 * s;
     for row in rows {
         let rect = Rect::from_min_size(pos2(left,y), vec2(width,height));
-        let hit = bp.focus.item(ui, row.focus_id, rect, clip, Place::Page);
-        if hit.activated && action.is_none() {
+        let checked = home_open_item(bp, ui, row.focus_id, HomeOpenTarget::Activity(owner, row.author),
+            rect, hit_clip, false, false, false, false);
+        let hit = checked.hit;
+        if checked.open && action.is_none() {
             bp.focus.current = Some(row.focus_id);
             action = Some(HomeAction::OpenFriend(row.author));
         }
@@ -4535,7 +4849,9 @@ fn paint_recommended_discovery_entry(
     u: f32,
 ) -> bool {
     let clip = clip.intersect(ui.clip_rect());
-    let hit = bp.focus.item(ui, discovery_queue_entry_id(), rect, clip, Place::Page);
+    let checked = home_open_item(bp, ui, discovery_queue_entry_id(), HomeOpenTarget::Discovery,
+        rect, clip, false, false, false, false);
+    let hit = checked.hit;
     let title = t!("Your discovery queue");
     if let Some(response) = &hit.response {
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), title));
@@ -4603,7 +4919,7 @@ fn paint_recommended_discovery_entry(
             bp.focus.hide_ring();
         }
     }
-    ui.is_enabled() && hit.activated
+    checked.open
 }
 
 /// Official calibrated 1.42x SteamOS Recommended tab (`home.tab.recommended.default.layout.json`):
@@ -4842,6 +5158,208 @@ mod tests {
     use super::*;
     use egui::Shape;
 
+    // Existing one-pass art tests still sample only their requested output
+    // frame. Prime the actual layout's registration without invoking loaders.
+    fn prime_recents_confirm(
+        ctx: &egui::Context, bp: &mut BigPicture, screen: Rect, view: Rect, clip: Rect,
+        top: f32, scale: f32, model: &HomeModel, id: Id,
+    ) {
+        let pos = bp.scroller("steam-home-carousel").pos;
+        let layout = compute_home_carousel_layout(view, top, model.carousel.len(), pos, scale);
+        let i = model.carousel.iter().position(|card| card.focus_id == id).unwrap();
+        let card = &layout.cards[i];
+        let rect = Rect::from_min_max(
+            pos2(layout.strip_rect.left(), view.top()), pos2(layout.strip_rect.right(), view.bottom()),
+        );
+        let _ = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(screen), time: Some(0.5), ..Default::default()
+        }, |ui| {
+            ui.set_clip_rect(clip);
+            begin_home_open_frame(bp, ui, view, model.active_tab, None, scale, false, true);
+            bp.focus.current = Some(id);
+            bp.focus.begin(ui, None, false);
+            assert!(!home_open_item(bp, ui, id, HomeOpenTarget::Recent(model.carousel[i].app_id),
+                card.rect, rect, false, false, false, false).open);
+        });
+    }
+
+    #[test]
+    fn w26_home_recents_hidden_a_reveals_without_replaying_on_game_or_library_tail() {
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let mut model = sample_home_model(HomeTab::WhatsNew);
+        for i in 1..=8u32 {
+            let mut game = model.carousel[0].clone();
+            game.app_id = 4000 + i;
+            game.focus_id = Id::unique(("w26-recents-target", i));
+            model.carousel.push(game);
+        }
+        let layout = compute_home_carousel_layout(view, view.top(), model.carousel.len(), 0.0, 1.0);
+        let max_scroll = layout.content_width - layout.strip_rect.width();
+        assert!(max_scroll > layout.cards[0].rect.width());
+        for (id, start_x, expected) in [
+            (model.carousel[0].focus_id, max_scroll, HomeAction::OpenGame(model.carousel[0].app_id)),
+            (go_to_library_id(), 0.0, HomeAction::OpenLibrary),
+        ] {
+            let ctx = egui::Context::default();
+            paint::set_reduced_motion_ctx(&ctx, true);
+            let mut bp = BigPicture::default();
+            bp.focus.current = Some(id);
+            bp.scroller("steam-home-carousel").pos = start_x;
+            bp.scroller("steam-home-carousel").target = start_x;
+            let draw = |bp: &mut BigPicture, now, press| {
+                let mut action = None;
+                let _ = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(view), time: Some(now), ..Default::default()
+                }, |ui| {
+                    ui.set_clip_rect(view);
+                    bp.focus.begin(ui, None, press);
+                    (_, action) = draw_inner(bp, ui, HomeDrawInput {
+                        view, top: view.top(), scale: 1.0, now, lb: false, rb: false, start: false,
+                        glyph_family: GlyphFamily::Xbox, reduced_motion: true, odin_recents: false,
+                    }, &model);
+                    assert_eq!(bp.focus.current, Some(id));
+                });
+                action
+            };
+            assert_eq!(draw(&mut bp, 1.0, false), None);
+            assert_eq!(bp.scroller("steam-home-carousel").pos, start_x);
+            assert_eq!(draw(&mut bp, 1.1, true), None, "offscreen A only reveals");
+            assert_ne!(bp.scroller("steam-home-carousel").target, start_x);
+            assert_eq!(draw(&mut bp, 1.2, true), None, "first visible paint is not settled yet");
+            assert_eq!(draw(&mut bp, 1.3, false), None, "never replay the reveal press");
+            assert_eq!(draw(&mut bp, 1.4, true), Some(expected));
+            assert_eq!(draw(&mut bp, 1.5, false), None, "return at most one action");
+        }
+    }
+
+    #[test]
+    fn w26_home_vertical_offscreen_confirm_reveals_all_three_real_routes() {
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(720.0, 200.0));
+        let owner = 7;
+        let author = 17;
+        let lang = i18n::language().steam_name();
+        let refresh = Id::unique(("steam-home-refresh-activity", owner, lang));
+        let activity_id = Id::unique("w26-friend-activity");
+        let activity = HomeFriendActivity::Ready(vec![HomeFriendActivityRow {
+            focus_id: activity_id, author, date: "12 Sep".into(), name: "Fixture".into(),
+            text: "Fixture activity".into(),
+        }]);
+        let model = sample_home_model(HomeTab::Recommended);
+        for (id, expected) in [
+            (refresh, HomeAction::RefreshFriendActivity(owner, lang)),
+            (activity_id, HomeAction::OpenFriend(author)),
+            (discovery_queue_entry_id(), HomeAction::OpenDiscoveryQueue),
+        ] {
+            let ctx = egui::Context::default();
+            let mut bp = BigPicture::default();
+            bp.focus.current = Some(id);
+            let discovery = id == discovery_queue_entry_id();
+            let tab = if discovery { HomeTab::Recommended } else { HomeTab::Friends };
+            let draw = |bp: &mut BigPicture, now, press, fresh| {
+                let mut action = None;
+                let top = 270.0 - bp.scroller("page").pos;
+                let _ = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(view), time: Some(now), ..Default::default()
+                }, |ui| {
+                    ui.set_clip_rect(view);
+                    bp.focus.begin(ui, None, press);
+                    begin_home_open_frame(bp, ui, view, tab, Some((owner, 1)), 1.0, false, fresh);
+                    action = if discovery {
+                        let rect = Rect::from_min_size(pos2(20.0, top), vec2(620.0, 150.0));
+                        paint_recommended_discovery_entry(bp, ui, rect, view, &model, 1.0)
+                            .then_some(HomeAction::OpenDiscoveryQueue)
+                    } else {
+                        draw_home_friend_activity(bp, ui, 20.0, top, 620.0, view,
+                            &activity, Some(owner), 1.0, view).1
+                    };
+                    assert_eq!(bp.focus.current, Some(id));
+                });
+                action
+            };
+            assert_eq!(draw(&mut bp, 1.0, true, true), None, "untouched offscreen route");
+            let target = bp.scroller("page").target;
+            assert!(target > 0.0);
+            assert_eq!(draw(&mut bp, 1.05, true, true), None, "page still moving");
+            bp.scroller("page").pos = target;
+            assert_eq!(draw(&mut bp, 1.1, true, true), None, "not yet presented");
+            assert_eq!(draw(&mut bp, 1.2, true, false), None, "no repeat or synthetic A");
+            assert_eq!(draw(&mut bp, 1.3, false, true), None, "no delayed action");
+            assert_eq!(draw(&mut bp, 1.4, true, true), Some(expected));
+        }
+    }
+
+    #[test]
+    fn w26_home_discovery_pointer_rejects_swipe_and_old_release() {
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(640.0, 400.0));
+        let rect = Rect::from_min_size(pos2(20.0, 40.0), vec2(580.0, 150.0));
+        let p = rect.center();
+        let model = sample_home_model(HomeTab::Recommended);
+        let button = |pressed| egui::Event::PointerButton {
+            pos: p, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        };
+        let draw = |bp: &mut BigPicture, now, account, events| {
+            let mut open = false;
+            let _ = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), time: Some(now), events, ..Default::default()
+            }, |ui| {
+                ui.set_clip_rect(screen);
+                bp.focus.begin(ui, None, false);
+                begin_home_open_frame(bp, ui, screen, HomeTab::Recommended, Some((7, account)), 1.0, false, true);
+                open = paint_recommended_discovery_entry(bp, ui, rect, screen, &model, 1.0);
+            });
+            open
+        };
+        assert!(!draw(&mut bp, 1.0, 1, vec![egui::Event::PointerMoved(p)]));
+        assert!(!draw(&mut bp, 1.1, 1, vec![button(true)]));
+        assert!(!draw(&mut bp, 1.2, 1, vec![
+            egui::Event::PointerMoved(p + vec2(40.0, 0.0)), egui::Event::PointerMoved(p), button(false),
+        ]));
+        assert!(!draw(&mut bp, 1.3, 1, vec![button(true)]));
+        assert!(!draw(&mut bp, 1.4, 2, vec![button(false)]), "release from another login epoch");
+        assert!(!draw(&mut bp, 1.5, 2, vec![button(true)]));
+        assert!(draw(&mut bp, 1.6, 2, vec![button(false)]), "actual press/release on this item");
+        assert!(!draw(&mut bp, 1.7, 2, vec![]));
+    }
+
+    #[test]
+    fn w26_home_open_history_rejects_rebound_targets_visits_and_blocked_frames() {
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(640.0, 500.0));
+        let scope = HomeOpenScope {
+            visit: 1, account: Some((7, 5)), tab: HomeTab::WhatsNew, view, scale: 1.0, dpr: 1.0,
+        };
+        let rect = Rect::from_min_size(pos2(12.0, 20.0), vec2(120.0, 100.0));
+        let first = HomePresented { id: Id::unique("reused"), target: HomeOpenTarget::Recent(9), rect, clip: view };
+        let rebound = HomePresented { target: HomeOpenTarget::Recent(10), ..first };
+        let mut state = HomeOpenState::default();
+        state.begin(scope, 1, true, false, true);
+        assert!(!state.present(first, true));
+        state.begin(scope, 2, true, false, true);
+        assert!(!state.present(rebound, true));
+        state.begin(scope, 3, true, false, true);
+        assert!(state.present(rebound, true));
+        state.pointer = Some(HomePointerPress { item: rebound, origin: rect.center(), last_frame: 3 });
+        state.begin(HomeOpenScope { account: Some((7, 6)), ..scope }, 4, true, false, true);
+        assert!(state.pointer.is_none(), "same account after relogin cannot release an old press");
+        assert!(!state.present(rebound, true));
+        state.pointer = Some(HomePointerPress { item: rebound, origin: rect.center(), last_frame: 4 });
+        let other_visit = HomeOpenScope { visit: 2, ..scope };
+        state.begin(other_visit, 5, true, false, true);
+        assert!(state.pointer.is_none());
+        assert!(!state.present(rebound, true));
+        state.begin(other_visit, 6, false, false, false);
+        assert!(!state.present(rebound, true), "modal/overlay");
+        state.begin(other_visit, 7, true, true, true);
+        assert!(!state.present(rebound, true), "manual scroll");
+        state.begin(other_visit, 8, true, false, true);
+        assert!(!state.present(rebound, false), "still changing geometry");
+        state.begin(other_visit, 10, true, false, true);
+        assert!(!state.present(rebound, true), "skipped render frame");
+        state.begin(other_visit, 11, true, false, true);
+        assert!(state.present(rebound, true));
+    }
+
     fn recents_test_touch(device: u64, id: u64, phase: egui::TouchPhase, x: f32, y: f32)
         -> (RecentsContact, egui::TouchPhase, Pos2)
     {
@@ -4862,7 +5380,8 @@ mod tests {
             self.frame += 1;
             let rails = Rect::from_min_max(pos2(5.0, 5.0), pos2(100.0, 60.0));
             self.state.observe(
-                RecentsTouchScope { viewport: egui::ViewportId::ROOT, visit, scale,
+                RecentsTouchScope { viewport: egui::ViewportId::ROOT, visit, account: None,
+                    tab: HomeTab::WhatsNew, scale,
                     css: 1.0, pixels_per_point: 1.0,
                     extent: (rails.size(), 145.0) },
                 self.frame, time, enabled, pad, reduced, rails, events,
@@ -6582,6 +7101,7 @@ mod tests {
         for measured in [false, true] {
             let mut bp = BigPicture::default();
             let mut action = None;
+            prime_recents_confirm(&ctx, &mut bp, screen, view, view, view.top(), 1.5, &model, card.focus_id);
             let mut output = ctx.run_ui(
                 egui::RawInput { screen_rect: Some(screen), ..Default::default() },
                 |ui| {
@@ -6646,7 +7166,8 @@ mod tests {
             selected
         };
         assert_eq!(paint(1.0, false, true), None);
-        assert_eq!(paint(2.0, true, false), Some(HomeAction::OpenLibrary));
+        assert_eq!(paint(2.0, true, false), None);
+        assert_eq!(paint(3.0, true, false), Some(HomeAction::OpenLibrary));
         assert!((bp.scroller("steam-home-carousel").pos - max_scroll).abs() < 0.01);
         let on_screen = ctx.read_response(tail).expect("tail rebound into actual visible focus").rect;
         assert!(view.contains_rect(on_screen));
@@ -7638,6 +8159,7 @@ mod tests {
             ctx.add_texture_loader(loader.clone());
             let mut bp=BigPicture::default();
             let mut action=None;
+            prime_recents_confirm(&ctx, &mut bp, screen, view, screen, view.top() - scroll, 1.5, &model, game);
             let mut out=ctx.run_ui(
                 egui::RawInput { screen_rect:Some(screen), time:Some(1.0), ..Default::default() },
                 |ui| {
@@ -7831,6 +8353,7 @@ mod tests {
             let ctx = egui::Context::default();
             ctx.add_texture_loader(Arc::new(W24PortraitLoader::new(model.carousel[1].app_id, 1)));
             let mut action = None;
+            prime_recents_confirm(&ctx, &mut bp, screen, view, screen, view.top() - scroll, 1.5, &model, model.carousel[target].focus_id);
             let mut out = ctx.run_ui(
                 egui::RawInput { screen_rect: Some(screen), time: Some(1.0), ..Default::default() },
                 |ui| {
@@ -7916,6 +8439,7 @@ mod tests {
             ctx.add_texture_loader(Arc::new(W24PortraitLoader::new(model.carousel[1].app_id, 1)));
             let mut bp = BigPicture::default();
             let mut action = None;
+            prime_recents_confirm(&ctx, &mut bp, screen, view, screen, view.top() - scroll, 1.5, &model, model.carousel[0].focus_id);
             let mut out = ctx.run_ui(
                 egui::RawInput { screen_rect: Some(screen), time: Some(1.0), ..Default::default() },
                 |ui| {
@@ -8026,6 +8550,7 @@ mod tests {
             let mut bp = BigPicture::default();
             let ctx = egui::Context::default();
             let mut action = None;
+            prime_recents_confirm(&ctx, &mut bp, screen, view, screen, view.top() - scroll, 1.5, &model, target);
             let mut out = ctx.run_ui(
                 egui::RawInput { screen_rect: Some(screen), time: Some(1.0), ..Default::default() },
                 |ui| {
@@ -8193,6 +8718,7 @@ mod tests {
             model.carousel[0].installed = true;
             let game = model.carousel[0].focus_id;
             let mut action = None;
+            prime_recents_confirm(&ctx, &mut bp, screen, view, screen, view.top() - scroll, 1.5, &model, game);
             let mut out = ctx.run_ui(
                 egui::RawInput { screen_rect: Some(screen), time: Some(1.0), ..Default::default() },
                 |ui| {
@@ -8353,6 +8879,7 @@ mod tests {
         let card = &model.carousel[0];
         let expected = compute_home_carousel_layout(view, view.top(), model.carousel.len(), 0.0, 1.5);
         let mut action = None;
+        prime_recents_confirm(&ctx, &mut bp, screen, view, view, view.top(), 1.5, &model, card.focus_id);
         let mut output = ctx.run_ui(
             egui::RawInput { screen_rect: Some(screen), ..Default::default() },
             |ui| {
@@ -8756,6 +9283,9 @@ mod tests {
             ctx.data_mut(|d| d.insert_temp(home_news_live_id(), live.clone()));
             let mut bp=BigPicture::default();
             let mut action=None;
+            if id == first.focus_id {
+                prime_recents_confirm(&ctx, &mut bp, screen, view, view, view.top() - offset, 1.5, &model, id);
+            }
             let mut out=ctx.run_ui(egui::RawInput { screen_rect:Some(screen), ..Default::default() },|ui| {
                 ui.set_clip_rect(view);
                 bp.focus.current=Some(id);
@@ -9361,6 +9891,10 @@ mod tests {
             bp.focus.current,
             Some(model.carousel.last().unwrap().focus_id)
         );
+        // The horizontal target immediately after D-pad can still be moving.
+        for _ in 0..settle_count {
+            let _ = frame(&mut bp, changed, None, false);
+        }
         let (_, _, action) = frame(&mut bp, changed, None, true);
         assert_eq!(
             action,
@@ -9641,6 +10175,7 @@ mod tests {
                 egui::RawInput { screen_rect: Some(screen), events, ..Default::default() },
                 |ui| {
                     bp.focus.begin(ui, None, false);
+                    begin_home_open_frame(&bp, ui, screen, HomeTab::Recommended, None, 1.0, false, true);
                     open = paint_recommended_discovery_entry(&mut bp, ui, rect, clip, &model, 1.0);
                 },
             );
@@ -9814,7 +10349,9 @@ mod tests {
                         let (_, next) = if favorite {
                             draw_home_friend_favorites(bp, ui, 10.0, 10.0, 780.0, bounds, &favorites, 1.0)
                         } else {
-                            draw_home_friend_activity(bp, ui, 10.0, 10.0, 780.0, bounds, &activity, Some(author), 1.0)
+                            begin_home_open_frame(bp, ui, bounds, HomeTab::Friends, None, 1.0, false, true);
+                            draw_home_friend_activity(bp, ui, 10.0, 10.0, 780.0, bounds,
+                                &activity, Some(author), 1.0, bounds)
                         };
                         action = action.or(next);
                         bp.focus.end(&[], HomeTab::Friends.id());
