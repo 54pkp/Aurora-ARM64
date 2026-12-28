@@ -190,7 +190,8 @@ pub(super) struct CachedCopy {
 pub(super) struct GameLine {
     pub app_id: model::AppId,
     pub name: String,
-    pub bytes: u64,
+    // Presentation only: preserve recorded totals above the legacy u64 formatter.
+    pub bytes: u128,
 }
 
 pub(super) struct DetailView {
@@ -298,18 +299,21 @@ impl VolumeUsage {
         // The breakdown's unavailable fallback is all zero with no free-space
         // observation. Neither it nor the host's separate fallback free value
         // proves an empty folder or a full volume.
-        let Some(free) = b.free_space_bytes.filter(|_| b.library == entry.path) else {
+        if !entry_is_observed(entry) {
             return Self { omitted_copies, ..Self::default() };
-        };
+        }
         let occupied = [b.games_bytes, b.shader_cache_bytes, b.compat_prefixes_bytes, b.workshop_bytes];
-        let total = entry.mount_summary.total_bytes;
+        let capacity = observed_capacity(entry);
+        let free = capacity.map(|(free, _)| free);
         // The legacy host substitutes total_accounted_bytes when fs4 has no
         // total. Only a distinct total can attest the residual "Other".
-        let other = (total != b.total_accounted_bytes()).then_some(total)
-            .and_then(|total| total.checked_sub(free))
-            .and_then(|used| occupied.into_iter().try_fold(used, u64::checked_sub));
+        let other = capacity.and_then(|(free, total)| {
+            total.filter(|&total| total != b.total_accounted_bytes())
+                .and_then(|total| total.checked_sub(free))
+                .and_then(|used| occupied.into_iter().try_fold(used, u64::checked_sub))
+        });
         Self {
-            observed: [Some(occupied[0]), Some(occupied[1]), Some(occupied[2]), Some(occupied[3]), other, Some(free)],
+            observed: [Some(occupied[0]), Some(occupied[1]), Some(occupied[2]), Some(occupied[3]), other, free],
             omitted_copies,
         }
     }
@@ -388,15 +392,28 @@ pub(super) fn entry_is_observed(entry: &StorageEntry) -> bool {
         && entry.breakdown.free_space_bytes.is_some()
 }
 
+/// A missing total does not negate an independent free-space observation.
+/// A contradictory known total does: no fabricated denominator or progress.
+fn observed_capacity(entry: &StorageEntry) -> Option<(u64, Option<u64>)> {
+    if !entry_is_observed(entry) { return None; }
+    let free = entry.breakdown.free_space_bytes?;
+    let total = (entry.mount_summary.total_bytes > 0).then_some(entry.mount_summary.total_bytes);
+    if total.is_some_and(|total| free > total) { return None; }
+    Some((free, total))
+}
+
+pub(super) fn volume_capacity_caption(entry: &StorageEntry) -> Option<String> {
+    let (free, total) = observed_capacity(entry)?;
+    let free = ui::bytes(free);
+    let free = t!("{free} free", free = free);
+    Some(total.map_or_else(|| free.to_string(), |total| format!("{free} / {}", ui::bytes(total))))
+}
+
 pub(super) fn volume_caption(label: &str, entry: &StorageEntry) -> String {
     if !entry_is_observed(entry) {
         return format!("{label} · {}", t!("Drive unavailable"));
     }
-    let free = entry.breakdown.free_space_bytes.map(ui::bytes).unwrap_or_default();
-    let total = (entry.mount_summary.total_bytes > 0)
-        .then(|| ui::bytes(entry.mount_summary.total_bytes));
-    let free = t!("{free} free", free = free);
-    total.map_or_else(|| format!("{label} · {free}"), |total| format!("{label} · {free} / {total}"))
+    format!("{label} · {}", volume_capacity_caption(entry).unwrap_or_else(|| t!("Unknown").to_owned()))
 }
 
 const USAGE_COLORS: [egui::Color32; 6] = [
@@ -451,7 +468,9 @@ pub(super) fn append_observed_rows(
     }).collect::<Vec<_>>().join(" · ");
     out.push(Row::StorageBar {
         label: view.library, detail: description,
-        segments: volume_segments(usage.observed, entry.mount_summary.total_bytes),
+        segments: if observed_capacity(entry).is_some() {
+            volume_segments(usage.observed, entry.mount_summary.total_bytes)
+        } else { Vec::new() },
     });
 
     let key = sort_id(path).with(("root-order", selected.volume().map(|k| &k.mount)));
@@ -481,7 +500,7 @@ pub(super) fn append_observed_rows(
         };
         out.push(Row::Button {
             key: target.row_key(), icon: icons::DRIVES,
-            label: format!("{} · {}", game.name, ui::bytes(game.bytes)),
+            label: format!("{} · {}", game.name, storage_top_apps::recorded_bytes_label(game.bytes)),
             danger: false, checked: false,
             act: copy_row(&target),
         });
@@ -989,7 +1008,7 @@ fn draw_detail(
         }
         for source_index in ordered_games(&view.games, order) {
             let game = &view.games[source_index];
-            let field = layout(&game.name, &ui::bytes(game.bytes), None);
+            let field = layout(&game.name, &storage_top_apps::recorded_bytes_label(game.bytes), None);
             let rect = row(y, field.height(58.0, s));
             y = rect.bottom();
             let rect = project(rect);
@@ -1416,6 +1435,38 @@ mod tests {
             selected.resolve(Some(receipt), &[removable.clone(), removable.clone()], root),
             Err(Unavailable::DuplicateRoot)
         );
+    }
+
+    #[test]
+    fn w45_capacity_caption_does_not_show_contradictory_total_or_borrow_other_root() {
+        let root = PathBuf::from("/fixture/a/Steam");
+        let mut entry = StorageEntry {
+            path: root.clone(), free_bytes: Some(80), summary: Default::default(),
+            breakdown: local::storage_breakdown::LibraryStorageBreakdown {
+                library: root.clone(), games_bytes: 10, free_space_bytes: Some(80),
+                ..Default::default()
+            },
+            per_game: Default::default(), cached_copies: vec![], orphaned: Default::default(),
+            mount_summary: Default::default(), verified_removable_mount: None,
+        };
+        assert_eq!(observed_capacity(&entry), Some((80, None)));
+        assert_eq!(volume_capacity_caption(&entry), Some(t!("{free} free", free = ui::bytes(80)).to_string()));
+        entry.mount_summary.total_bytes = 79;
+        assert!(volume_capacity_caption(&entry).is_none());
+        assert_eq!(volume_caption("Steam", &entry), format!("Steam · {}", t!("Unknown")));
+        let observed = VolumeUsage::from_entry(&entry, 0);
+        assert_eq!(observed.observed[0], Some(10)); // independent measured item survives
+        assert_eq!((observed.observed[4], observed.observed[5]), (None, None));
+        entry.mount_summary.total_bytes = 80;
+        assert_eq!(observed_capacity(&entry), Some((80, Some(80))));
+        entry.breakdown.library = PathBuf::from("/fixture/b/Steam");
+        assert!(volume_capacity_caption(&entry).is_none());
+        assert_eq!(volume_caption("Steam", &entry), format!("Steam · {}", t!("Drive unavailable")));
+        entry.breakdown.library = root;
+        entry.breakdown.free_space_bytes = Some(0);
+        entry.free_bytes = Some(0);
+        assert_eq!(observed_capacity(&entry), Some((0, Some(80))));
+        assert!(volume_capacity_caption(&entry).unwrap().contains(&ui::bytes(0)));
     }
 
     #[test]
