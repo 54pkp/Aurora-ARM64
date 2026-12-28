@@ -5638,6 +5638,25 @@ impl QamPerfEditInput {
     }
 }
 
+#[derive(Clone, Copy)]
+struct QamPerfFpsPaint {
+    item: Id,
+    bar: Rect,
+    visible: Rect,
+    selected: u32,
+}
+
+impl QamPerfFpsPaint {
+    fn same_geometry(self, other: Self) -> bool {
+        self.item == other.item && self.bar == other.bar && self.visible == other.visible
+    }
+}
+
+enum QamPerfFpsInput {
+    Pointer(egui::Pos2),
+    Step(i32),
+}
+
 #[derive(Clone)]
 struct QamPerfEditFrame {
     number: u64,
@@ -5646,6 +5665,8 @@ struct QamPerfEditFrame {
     viewport: Rect,
     input: QamPerfEditInput,
     rows: Vec<(Id, Rect)>,
+    fps: Option<QamPerfFpsPaint>,
+    fps_keys_owned: bool,
 }
 
 #[derive(Clone, Default)]
@@ -5667,6 +5688,7 @@ fn begin_qam_perf_edits(ctx: &egui::Context, owner: Id, viewport: Rect, input: Q
         gate.reveal = None;
         gate.current = Some(QamPerfEditFrame {
             number, owner, profile: None, viewport, input, rows: Vec::new(),
+            fps: None, fps_keys_owned: false,
         });
     });
 }
@@ -5685,6 +5707,8 @@ fn qam_perf_edit_profile(
             // Do not certify rows painted under an earlier profile/view this frame.
             if frame.profile != profile {
                 frame.rows.clear();
+                frame.fps = None;
+                frame.fps_keys_owned = false;
                 frame.profile = profile;
             }
         }
@@ -5757,6 +5781,94 @@ fn qam_perf_row_edit(rows: &DrawerRows<'_>, step: Step, item: Id, rect: Rect, hi
         gate.used_frame = Some(number);
         if delta != 0 { delta } else { 2 }
     }))
+}
+
+// Bind the paired FPS rail to the same settled QAM frame as the regular
+// settings. Unlike a toggle, the editing surface is the visible rail band:
+// a candidate is accepted only when its *quantized* painted center is visible.
+fn qam_perf_fps_edit<T>(
+    rows: &DrawerRows<'_>, step: Step, mut paint: QamPerfFpsPaint, focused: bool,
+    resolve: impl FnOnce(QamPerfFpsInput) -> Option<(T, f32)>,
+) -> Option<(T, bool)> {
+    use egui::{Event, Key, PointerButton};
+    let ctx = rows.ui.ctx();
+    let discard = ctx.will_discard();
+    let (pointer_down, pointer_up, raw_release, horizontal_held, fresh_key, repeated_key) = rows.ui.input(|i| {
+        let horizontal = |key| matches!(key, Key::ArrowLeft | Key::ArrowRight | Key::A | Key::D);
+        let held = [Key::ArrowLeft, Key::ArrowRight, Key::A, Key::D].into_iter().any(|key| i.key_down(key));
+        let mut fresh = false;
+        let mut repeated = false;
+        let mut release = None;
+        for event in &i.raw.events {
+            match *event {
+                Event::Key { key, pressed: true, repeat, .. } if horizontal(key) => {
+                    fresh |= !repeat;
+                    repeated |= repeat;
+                }
+                Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, .. } => {
+                    release = Some(pos);
+                }
+                _ => {}
+            }
+        }
+        (i.pointer.primary_down(), i.pointer.primary_released(), release, held, fresh, repeated)
+    });
+    let (number, eligible, stable, touch, delta) = ctx.data_mut(|data| {
+        let gate = data.get_temp_mut_or_default::<QamPerfEditGate>(qam_perf_edit_key());
+        let frame = gate.current.as_mut()?;
+        paint.visible = paint.visible.intersect(frame.viewport);
+        let eligible = rows.active && rows.ui.is_enabled() && frame.input.eligible
+            && frame.profile.is_some() && paint.visible.is_finite() && paint.visible.is_positive()
+            && paint.bar.is_finite() && paint.bar.is_positive() && !discard;
+        let before = gate.previous.as_ref().filter(|before| eligible
+            && before.number.checked_add(1) == Some(frame.number)
+            && before.owner == frame.owner && before.profile == frame.profile
+            && before.viewport == frame.viewport
+            && before.fps.is_some_and(|old| old.same_geometry(paint)));
+        let stable = before.is_some();
+        let focus_matches = focused && frame.input.focus == Some(paint.item);
+        let delta = if focus_matches && !frame.input.a { step.for_item(paint.item, false) } else { 0 };
+        // Keep ordinary same-owner D-pad navigation/repeats. A raw keyboard
+        // repeat alone may not arm a new scope or a newly focused rail.
+        let owns_keys = before.is_some_and(|before| before.fps_keys_owned);
+        let step_allowed = stable && !pointer_down && !pointer_up
+            && (!repeated_key || fresh_key || owns_keys);
+        frame.fps = eligible.then_some(paint);
+        frame.fps_keys_owned = stable && focus_matches && horizontal_held
+            && (owns_keys || (fresh_key && delta != 0 && step_allowed));
+        let touch = frame.input.touch && !frame.input.a && delta == 0
+            && before.and_then(|before| before.fps).is_some_and(|old| old.selected == paint.selected);
+        Some((frame.number, eligible, stable, touch, if step_allowed { delta } else { 0 }))
+    })?;
+
+    let grab = paint.bar.expand2(vec2(12.0 * rows.s, 15.0 * rows.s)).intersect(paint.visible);
+    let over_rail = grab.is_positive() && rows.ui.rect_contains_pointer(grab);
+    if eligible && !stable && (focused || over_rail) {
+        ctx.request_repaint();
+    }
+    // One bounded capture per rail. Any owner/profile/geometry interruption
+    // makes touch false and removes it instead of storing inactive owners.
+    // A drag can end without an egui click: use the raw primary release.
+    let (released, _) = primitives::visible_selection_pointer(
+        rows.ui, paint.item.with("paired-fps-rail"), grab, paint.visible, stable && touch,
+        over_rail && pointer_up && raw_release.is_some(), over_rail && pointer_down,
+    );
+    let from_pointer = released;
+    let edit = if released {
+        QamPerfFpsInput::Pointer(raw_release?)
+    } else if delta != 0 {
+        QamPerfFpsInput::Step(delta.signum())
+    } else {
+        return None;
+    };
+    let (next, fraction) = resolve(edit)?;
+    if !visible_qam_tick(paint.bar, paint.visible, fraction) { return None; }
+    ctx.data_mut(|data| {
+        let gate = data.get_temp_mut_or_default::<QamPerfEditGate>(qam_perf_edit_key());
+        if gate.used_frame == Some(number) { return None; }
+        gate.used_frame = Some(number);
+        Some((next, from_pointer))
+    })
 }
 
 fn qa_value_step(rows: &DrawerRows<'_>, step: Step, item: Id, rect: Rect, hit: &Hit) -> i32 {
