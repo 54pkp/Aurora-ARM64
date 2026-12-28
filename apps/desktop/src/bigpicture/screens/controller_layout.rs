@@ -24,7 +24,7 @@ use client::pads::action_layers::{
     ActionBinding, ActionLayer, ActionLayerEngine, ActionSet, ActivatorKind, R5Button, R5Press, R5Program,
 };
 use client::pads::emulation::FaceButtonLayout;
-use client::pads::{NativeBindingGroup,NativeSource,NativeTarget,NativeEndpoint,NativeAxisGroup,ScopedAxisTuning,NativeDpadMode,ScopedGyroMode};
+use client::pads::{NativeBindingGroup,NativeMenuPage,NativeMenuBinding,NativeSource,NativeTarget,NativeEndpoint,NativeAxisGroup,ScopedAxisTuning,NativeDpadMode,ScopedGyroMode};
 use client::pads::templates::{self, ControllerTemplateId, GameControllerLayout, PersonalScope,
     PersonalDevice, PersonalOrigin, PersonalContent, PersonalTemplate};
 use client::{BindingChoice, LayoutDocument};
@@ -1639,7 +1639,60 @@ fn gap4_touch_change(store: &mut templates::GameControllerLayoutStore, id: AppId
 }
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-enum ReviewKind { Native(NativeSource,bool),Axis(AxisField),DpadMode,Target,Face,Trigger,Deadzone,Gyro,Paddle(usize),RadialCount,TouchCount,RadialSlot(usize),TouchSlot(usize),ActionSet }
+enum ReviewKind { Native(NativeSource,bool),Axis(AxisField),DpadMode,Target,Face,Trigger,Deadzone,Gyro,Paddle(usize),RadialCount,TouchCount,RadialSlot(usize),TouchSlot(usize),MenuSource(NativeMenuPage),ActionSet }
+
+impl ReviewKind {
+    fn menu(self)->Option<NativeMenuPage>{
+        match self {
+            Self::RadialCount|Self::RadialSlot(_)=>Some(NativeMenuPage::Radial),
+            Self::TouchCount|Self::TouchSlot(_)=>Some(NativeMenuPage::Touch),
+            Self::MenuSource(page)=>Some(page),_=>None
+        }
+    }
+}
+fn menu_source_label(s:NativeSource)->&'static str {
+    match s {NativeSource::LeftStickClick=>t!("Left Stick Click"),NativeSource::RightStickClick=>t!("Right Stick Click"),
+        NativeSource::LeftPadTouch=>t!("Left Trackpad Touch"),NativeSource::RightPadTouch=>t!("Right Trackpad Touch"),_=>t!("Unavailable")}
+}
+fn native_menu<'a>(cfg:&'a GameControllerConfig,scope:Option<&serde_json::Value>,page:NativeMenuPage)->Option<&'a NativeMenuBinding>{
+    let scope=scope?;
+    cfg.native_bindings.iter().find(|g|g.scope==*scope)?.menus.get(&page)
+}
+/// This is a render-only projection. Legacy action-name strings stay on disk
+/// for round trips but are not permission to produce a native button.
+fn project_native_menu_rows(cfg:&mut GameControllerConfig,scope:Option<&serde_json::Value>){
+    for page in [NativeMenuPage::Radial,NativeMenuPage::Touch]{
+        let menu=native_menu(cfg,scope,page);
+        let value=VirtualMenuConfig{enabled:menu.is_some(),slots:menu.map(|m|
+            m.targets.iter().map(|t|t.label().to_owned()).collect()).unwrap_or_else(||vec!["Unbound".into();4])};
+        match page{NativeMenuPage::Radial=>cfg.radial_menu=value,NativeMenuPage::Touch=>cfg.touch_menu=value}
+    }
+}
+fn menu_sources(page:NativeMenuPage,scope:Option<&serde_json::Value>)->Vec<NativeSource>{
+    let device=scope.and_then(|s|s.get("device"));
+    let paired=device.is_some_and(|d|d.get("vendor").and_then(|n|n.as_u64())==Some(0x28de) &&
+        matches!(d.get("product").and_then(|n|n.as_u64()),Some(0x1205|0x12f0)));
+    page.sources().iter().copied().filter(|s|paired || matches!(s,NativeSource::LeftStickClick|NativeSource::RightStickClick)).collect()
+}
+/// None = invalid choice; Some(None) = explicitly turn this page off.
+fn next_menu(kind:ReviewKind,old:Option<&NativeMenuBinding>,sources:&[NativeSource],index:usize)->Option<Option<NativeMenuBinding>>{
+    match kind{
+        ReviewKind::RadialCount|ReviewKind::TouchCount=>{
+            if index==0{return Some(None);}
+            if index>5{return None;}
+            let mut next=old.cloned().unwrap_or(NativeMenuBinding{source:None,targets:vec![]});
+            next.targets.resize(index+3,NativeTarget::Unbound);Some(Some(next))
+        }
+        ReviewKind::MenuSource(_)=>{
+            let mut next=old?.clone();
+            next.source=if index==0{None}else{Some(*sources.get(index-1)?)};Some(Some(next))
+        }
+        ReviewKind::RadialSlot(i)|ReviewKind::TouchSlot(i)=>{
+            let mut next=old?.clone();*next.targets.get_mut(i)?=*NativeTarget::CHOICES.get(index)?;Some(Some(next))
+        }
+        _=>None
+    }
+}
 
 impl AxisField {
     fn options(self,t:ScopedAxisTuning)->(Vec<String>,usize){
@@ -1747,10 +1800,13 @@ fn native_saved_target(cfg:&GameControllerConfig,identity:Option<&serde_json::Va
 }
 fn save_native_target(app:AppId,expected:&GameControllerConfig,identity:&serde_json::Value,source:NativeSource,
     target:Option<NativeTarget>)->bool{
+    save_native_edit(app,expected,|groups|NativeBindingGroup::set(app,groups,identity,source,target))
+}
+fn save_native_edit(app:AppId,expected:&GameControllerConfig,edit:impl FnOnce(&mut Vec<NativeBindingGroup>)->bool)->bool{
     let mut store=controller_config_store().lock().unwrap_or_else(|e|e.into_inner());
     if store.get(app)!=*expected {return false;}
     let mut cfg=expected.clone();
-    if !NativeBindingGroup::set(app,&mut cfg.native_bindings,identity,source,target){return false;}
+    if !edit(&mut cfg.native_bindings){return false;}
     if !store.games.contains_key(&app) {
         // The first row records no calibration, R5, gyro or action-set override.
         if cfg.native_bindings.is_empty(){return true;}
@@ -1855,7 +1911,7 @@ impl ConfigReview {
         let native_epochs=(f.app.state.launch_epoch,f.app.qam_identity_epochs().0,client::preferences_revision());
         let snapshot=client::poll_controllers();
         let devices=snapshot.controllers.iter().map(CalDevice::from_pad).collect::<Option<Vec<_>>>()?;
-        let route_review=matches!(kind,ReviewKind::Native(..)|ReviewKind::Target|ReviewKind::Face);
+        let route_review=kind.menu().is_some() || matches!(kind,ReviewKind::Native(..)|ReviewKind::Target|ReviewKind::Face);
         let resolved=if route_review {selected_endpoint(&snapshot,endpoint)}else{endpoint.cloned()};
         if route_review && endpoint.is_some() && resolved.as_ref()!=endpoint{return None;}
         let endpoint=resolved.as_ref();
@@ -1863,7 +1919,8 @@ impl ConfigReview {
         let sets=matches!(kind,ReviewKind::ActionSet).then(||ActionSetContext::read_for(bp, f, scope,saved,endpoint)).flatten();
         if client::app_binding(scope.game)!=*saved || client::ActionSetSummary::selection_revision(scope.game)!=revision {return None;}
         let expected=controller_config(scope.game);
-        let native_scope=if matches!(kind,ReviewKind::Native(..)|ReviewKind::DpadMode|ReviewKind::Axis(_)) {Some(native_ui_scope(bp,f,scope,saved,&expected,&devices,endpoint)?)}else{None};
+        let native_scope=if kind.menu().is_some() || matches!(kind,ReviewKind::Native(..)|ReviewKind::DpadMode|ReviewKind::Axis(_)) {Some(native_ui_scope(bp,f,scope,saved,&expected,&devices,endpoint)?)}else{None};
+        if kind.menu().is_some() && (endpoint.is_none() || native_scope.as_ref()?.get("scope_version")?.as_u64()!=Some(2)){return None;}
         let virtual_pref=if matches!(kind,ReviewKind::Target|ReviewKind::Face) {
             Some(game_input::virtual_review_snapshot(scope.game)?)
         }else{None};
@@ -1873,7 +1930,6 @@ impl ConfigReview {
     }
     fn options(&self)->(&'static str,Vec<String>,usize) {
         let c=&self.expected;
-        let pick=|values:&[String],old:&str|values.iter().position(|v|v==old).unwrap_or(usize::MAX);
         let labels_owned=|labels:&[&str]|labels.iter().map(|v|(*v).to_owned()).collect::<Vec<_>>();
         match self.kind {
             ReviewKind::Native(source,gear)=>{
@@ -1914,15 +1970,21 @@ impl ConfigReview {
                 (t!("Select binding"),PADDLE_ACTIONS.iter().map(|a|preset_action_label(a).into()).collect(),PADDLE_ACTIONS.iter().position(|a|*a==saved).unwrap_or(usize::MAX))
             }
             ReviewKind::RadialCount|ReviewKind::TouchCount=>{
-                let m=if self.kind==ReviewKind::RadialCount{&c.radial_menu}else{&c.touch_menu};
-                let vals=std::iter::once(t!("Off").to_owned()).chain((4..=8).map(|v|format!("{v}"))).collect();
-                (if self.kind==ReviewKind::RadialCount{t!("Radial menu")}else{t!("Touch menu")},vals,if m.enabled{m.slots.len().clamp(4,8)-3}else{0})
+                let page=self.kind.menu().expect("menu page");
+                let vals=std::iter::once(t!("Off").to_owned()).chain((4..=8).map(|v|v.to_string())).collect();
+                let count=native_menu(c,self.native_scope.as_ref(),page).map_or(0,|m|m.targets.len().saturating_sub(3));
+                (if page==NativeMenuPage::Radial{t!("Radial menu")}else{t!("Touch menu")},vals,count)
+            }
+            ReviewKind::MenuSource(page)=>{
+                let sources=menu_sources(page,self.native_scope.as_ref());
+                let labels=std::iter::once(t!("Unbound").to_owned()).chain(sources.iter().map(|&s|menu_source_label(s).to_owned())).collect();
+                let chosen=native_menu(c,self.native_scope.as_ref(),page).and_then(|m|m.source).and_then(|s|sources.iter().position(|v|*v==s));
+                (t!("Menu trigger"),labels,chosen.map_or(0,|i|i+1))
             }
             ReviewKind::RadialSlot(i)|ReviewKind::TouchSlot(i)=>{
-                let m=if matches!(self.kind,ReviewKind::RadialSlot(_)){&c.radial_menu}else{&c.touch_menu};
-                let vals=labels_owned(&VIRTUAL_MENU_ACTIONS);
-                let selected=m.slots.get(i).map(|v|pick(&vals,v)).unwrap_or(usize::MAX);
-                (t!("Select binding"),VIRTUAL_MENU_ACTIONS.iter().map(|a|preset_action_label(a).into()).collect(),selected)
+                let chosen=native_menu(c,self.native_scope.as_ref(),self.kind.menu().expect("menu page")).and_then(|m|m.targets.get(i));
+                (t!("Select binding"),NativeTarget::CHOICES.iter().map(|t|preset_action_label(t.label()).to_owned()).collect(),
+                    chosen.and_then(|t|NativeTarget::CHOICES.iter().position(|v|v==t)).unwrap_or(usize::MAX))
             }
             ReviewKind::ActionSet=>{
                 let eligible=self.action_indices();
@@ -1950,6 +2012,16 @@ impl ConfigReview {
             || (if matches!(self.kind,ReviewKind::ActionSet|ReviewKind::DpadMode|ReviewKind::Axis(_)) || (self.kind==ReviewKind::Gyro && client::STANDALONE_ARM) { selected_action_document(bp, f, scope,saved) } else { client::binding_document(saved,&f.app.local.steam_root,model::account_id(scope.owner),scope.game) })!=self.document
             || controller_config(scope.game)!=self.expected { return false; }
         let (_,options,_)=self.options(); if index>=options.len(){return false;}
+        if let Some(page)=self.kind.menu() {
+            let Some(identity)=self.native_scope.as_ref()else{return false;};
+            let actual=selected_endpoint(&client::poll_controllers(),selected);
+            if actual!=self.endpoint || actual.is_none() ||
+                self.native_epochs!=(f.app.state.launch_epoch,f.app.qam_identity_epochs().0,client::preferences_revision()) ||
+                native_ui_scope(bp,f,scope,saved,&self.expected,&self.devices,actual.as_ref()).as_ref()!=Some(identity){return false;}
+            let old=native_menu(&self.expected,Some(identity),page);
+            let Some(next)=next_menu(self.kind,old,&menu_sources(page,Some(identity)),index)else{return false;};
+            return save_native_edit(scope.game,&self.expected,|groups|NativeBindingGroup::set_menu(scope.game,groups,identity,page,next));
+        }
         if let ReviewKind::Native(source,_) = self.kind {
             let Some(identity)=self.native_scope.as_ref() else{return false;};
             if self.native_epochs!=(f.app.state.launch_epoch,f.app.qam_identity_epochs().0,client::preferences_revision()) ||
@@ -1996,15 +2068,6 @@ impl ConfigReview {
             ReviewKind::Deadzone=>cfg.stick_deadzone_pct=STICK_DEADZONES[index],
             ReviewKind::Gyro=>cfg.gyro_behavior=GyroBehaviorMode::CHOICES[index],
             ReviewKind::Paddle(slot)=>{if let Some(v)=[&mut cfg.back_paddles.l4,&mut cfg.back_paddles.r4,&mut cfg.back_paddles.l5,&mut cfg.back_paddles.r5].get_mut(slot){**v=PADDLE_ACTIONS[index].into();}},
-            ReviewKind::RadialCount|ReviewKind::TouchCount=>{
-                let m=if self.kind==ReviewKind::RadialCount{&mut cfg.radial_menu}else{&mut cfg.touch_menu};
-                m.enabled=index!=0;
-                if index!=0 {let count=index+3;m.slots.truncate(count);while m.slots.len()<count{m.slots.push(VIRTUAL_MENU_ACTIONS[m.slots.len()%VIRTUAL_MENU_ACTIONS.len()].into());}}
-            }
-            ReviewKind::RadialSlot(i)|ReviewKind::TouchSlot(i)=>{
-                let m=if matches!(self.kind,ReviewKind::RadialSlot(_)){&mut cfg.radial_menu}else{&mut cfg.touch_menu};
-                if let Some(v)=m.slots.get_mut(i){*v=VIRTUAL_MENU_ACTIONS[index].into();}
-            }
             _=>{},
         })
     }
@@ -3904,7 +3967,7 @@ fn draw_steam_configurator_editor(
         ready && hit.activated
     };
 
-    let native_identity=if matches!(active_tab,Tab::Triggers|Tab::Joysticks|Tab::Trackpads) {
+    let native_identity=if matches!(active_tab,Tab::Triggers|Tab::Joysticks|Tab::Trackpads|Tab::VirtualMenus) {
         picker.native_paint_scope(bp,ui,f,scope,saved,cfg)
     }else{None};
     let endpoint_available=selected_endpoint(&snapshot,picker.native_endpoint.as_ref()).is_some();
@@ -4227,6 +4290,10 @@ fn draw_steam_configurator_editor(
         }
         Tab::VirtualMenus => {
             y = cfg_paint::paint_editor_section_heading(ui.painter(), &layout, y, t!("Virtual Menus"));
+            if !native_identity.as_ref().is_some_and(|s|s.get("scope_version").and_then(|v|v.as_u64())==Some(2)){
+                cfg_paint::paint_editor_section_heading(ui.painter(),&layout,y,if endpoint_available{t!("Source layout unavailable")}else{t!("Select controller")});
+                return view.height();
+            }
             let radial_summary = cfg.radial_menu.summary();
             if paint_inline_btn(bp, &mut y, 0, t!("Radial menu"), &radial_summary) {
                 picker.preview_kind = VirtualMenuPreviewKind::Radial;
@@ -4238,6 +4305,15 @@ fn draw_steam_configurator_editor(
                 picker.preview_kind = VirtualMenuPreviewKind::Touch;
                 picker.open_config_review(ReviewKind::TouchCount,ReviewOrigin::Card(tab_idx,"act",1),bp,f,scope,saved);
                 ui.ctx().request_repaint();
+            }
+            for (page,idx,caption) in [(NativeMenuPage::Radial,2,t!("Radial menu")),(NativeMenuPage::Touch,3,t!("Touch menu"))]{
+                if let Some(m)=native_menu(cfg,native_identity.as_ref(),page){
+                    let caption=format!("{} · {}",caption,t!("Menu trigger"));
+                    if paint_inline_btn(bp,&mut y,idx,&caption,m.source.map_or(t!("Unbound"),menu_source_label)) && !bp.focus.moved {
+                        picker.open_config_review(ReviewKind::MenuSource(page),ReviewOrigin::Card(tab_idx,"act",idx),bp,f,scope,saved);
+                        ui.ctx().request_repaint();return view.height();
+                    }
+                }
             }
             for (idx, (_, act)) in row_actions
                 .iter()
@@ -5632,7 +5708,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                 paint::wrapped(ui.painter(),f.view.left_top()+vec2(f.pad,12.0*s),reason,
                     w::font(16.0*s),f.t.text_dim,(f.view.width()-2.0*f.pad).max(1.0),3);
             }
-            if review.kind==ReviewKind::Gyro && review.axis_ticket.is_some(){
+            if review.kind.menu().is_some() || (review.kind==ReviewKind::Gyro && review.axis_ticket.is_some()){
                 paint::wrapped(ui.painter(),f.view.left_top()+vec2(f.pad,12.0*s),
                     t!("Saved for this controller and game copy; output is not confirmed."),
                     w::font(16.0*s),f.t.text_dim,(f.view.width()-2.0*f.pad).max(1.0),3);
@@ -6377,7 +6453,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                 let active_face = game_input::virtual_face_layout(id);
                 let (tpl_store, tpl_status) = templates::load_store();
                 let active_tpl_layout = tpl_store.layout_for(id);
-                let cfg = controller_config(id);
+                let mut cfg = controller_config(id);
+                let menu_identity=picker.native_paint_scope(bp,ui,f,scope,&saved,&cfg);
+                project_native_menu_rows(&mut cfg,menu_identity.as_ref());
                 if matches!(tpl_status,templates::LayoutLoadStatus::Loaded | templates::LayoutLoadStatus::Missing)
                     && let Some(u)=controller_sheet_unit(bp,ui,f.view,s)
                     && let Some(pad)=gap4_touch_binding(&active_tpl_layout) {
@@ -6422,7 +6500,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                     // The preceding editor read already initialized its store.
                     // get(id) on the loaded records never manufactures defaults.
                     let cfg = controller_config_store().lock().unwrap_or_else(|e| e.into_inner())
-                        .games.get(&id).map(|cfg| super::controller_view::ViewConfig {
+                        .games.contains_key(&id).then(|| super::controller_view::ViewConfig {
                             radial_menu: super::controller_view::ViewMenu {
                                 enabled: cfg.radial_menu.enabled, slots: cfg.radial_menu.slots.clone(),
                             },
@@ -8758,6 +8836,40 @@ mod tests {
         assert_eq!(p.choose_tab, 3);
         assert_eq!(p.return_catalog, Some(BindingChoice::Community(41)));
         assert!(tx.send(Reply::Checked(true)).is_err());
+    }
+
+    #[test]
+    fn w35_menu_editor_explicit_trigger_target_save_and_legacy_labels_never_activate(){
+        use NativeMenuPage as P; use NativeSource as S; use NativeTarget as T;
+        let scope=serde_json::json!({"scope_version":2,"owner":76561197960265729u64,"login_epoch":9,"account":1,"game":42,"choice":BindingChoice::Auto,
+            "layout_sha256":"a".repeat(64),"copy_sha256":"b".repeat(64),"device":{"backend":"SDL3","id":"fixture","vendor":0x28de,"product":0x1205,"generation":8,"epoch":"fixture"}});
+        let mut store=GameControllerConfigStore::default();let mut cfg=store.get(42);
+        cfg.radial_menu.enabled=true;cfg.radial_menu.slots[0]="Quick Save".into();
+        let legacy=cfg.clone();let mut preview=cfg.clone();project_native_menu_rows(&mut preview,Some(&scope));
+        assert!(!preview.radial_menu.enabled);assert!(preview.radial_menu.slots.iter().all(|s|s=="Unbound"));
+        let sources=menu_sources(P::Radial,Some(&scope));let count=next_menu(ReviewKind::RadialCount,None,&sources,1).unwrap().unwrap();
+        let armed=next_menu(ReviewKind::MenuSource(P::Radial),Some(&count),&sources,1).unwrap().unwrap();
+        assert_eq!(armed.source,Some(S::LeftStickClick));
+        let index=T::CHOICES.iter().position(|v|*v==T::B).unwrap();
+        let page=next_menu(ReviewKind::RadialSlot(2),Some(&armed),&sources,index).unwrap().unwrap();
+        assert!(next_menu(ReviewKind::RadialSlot(4),Some(&page),&sources,index).is_none());
+        assert!(next_menu(ReviewKind::RadialSlot(2),Some(&page),&sources,usize::MAX).is_none());
+        assert!(NativeBindingGroup::set_menu(42,&mut cfg.native_bindings,&scope,P::Radial,Some(page.clone())));
+        assert!(store.set(42,cfg.clone()));
+        let tmp=tempfile::tempdir().unwrap();let path=tmp.path().join("menu.json");
+        save_controller_config_to_path(&path,&store).unwrap();
+        assert!(NativeBindingGroup::readback(&path,42,&cfg.native_bindings));
+        let reread=read_controller_config_strict(&path).unwrap().get(42);
+        assert_eq!(reread.radial_menu,legacy.radial_menu);
+        assert_eq!(native_menu(&reread,Some(&scope),P::Radial),Some(&page));
+        let mut view=reread.clone();project_native_menu_rows(&mut view,Some(&scope));assert_eq!(view.radial_menu.slots[2],"B");
+        let mut other=scope.clone();other["device"]["generation"]=9.into();
+        project_native_menu_rows(&mut view,Some(&other));assert!(!view.radial_menu.enabled);
+        // Strict save refuses a damaged typed target rather than rewriting the entire file.
+        let mut json:serde_json::Value=serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        json["games"]["42"]["native_bindings"][0]["menus"]["radial"]["targets"][0]="Quick Save".into();
+        let damaged=serde_json::to_vec(&json).unwrap();std::fs::write(&path,&damaged).unwrap();
+        assert!(commit_controller_config_at(&path,&store,&store).is_err());assert_eq!(std::fs::read(path).unwrap(),damaged);
     }
 
     #[test]

@@ -17,7 +17,7 @@ mod shm;
 
 pub use crate::input_config::active_game_app_id;
 pub use crate::input_config::paddle_binding_readback;
-pub use crate::input_config::{NativeBindingGroup,NativeSource,NativeTarget,native_binding_written,NativeAxisGroup,ScopedAxisTuning,NativeDpadMode,GyroBehaviorMode as ScopedGyroMode};
+pub use crate::input_config::{NativeBindingGroup,NativeMenuPage,NativeMenuBinding,NativeSource,NativeTarget,native_binding_written,NativeAxisGroup,ScopedAxisTuning,NativeDpadMode,GyroBehaviorMode as ScopedGyroMode};
 /// Exact single connection, supplied by the native SDL producer. A slot/name
 /// alone is not an address; a new hot-plug generation must be selected again.
 #[derive(Clone,Debug,PartialEq,Eq)]
@@ -2282,8 +2282,84 @@ fn w30_host_native_receipts_scoped_rebind_and_deferred_old_generation_are_exact(
     assert!(new.reconcile_after_write(reconnect_id,true,false,true,true,|_|panic!("new generation retained")));
 }
 
+/// One native menu session per actual pad. The trigger selects the page; the
+/// first valid position latches exactly one target until release. Never reuse
+/// a held input across publication, device generation, or a conflicting page.
+#[derive(Default)]
+struct NativeMenuGate {
+    lease:Option<((u64,u64,u64,u64),u32)>,
+    blocked:u32,
+    page:Option<NativeSource>,
+    selected:Option<NativeTarget>,
+}
+#[derive(Default)]
+struct MenuProjection {
+    reserved:u32, consumed:u16, stick:Option<usize>, input:NativeProjection,
+}
+impl NativeMenuGate {
+    fn slot(page:NativeMenuPage,source:NativeSource,count:usize,sticks:[i16;4],pads:[TouchpadFinger;2])->Option<usize>{
+        if !(4..=8).contains(&count){return None;}
+        let (x,y)=match source {
+            NativeSource::LeftStickClick|NativeSource::RightStickClick if page==NativeMenuPage::Radial=>{
+                let i=if source==NativeSource::LeftStickClick{0}else{2};
+                (f32::from(sticks[i])/32768.0,f32::from(sticks[i+1])/32768.0)
+            }
+            NativeSource::LeftPadTouch|NativeSource::RightPadTouch=>{
+                let p=pads[usize::from(source==NativeSource::RightPadTouch)];
+                if !p.down || !(0.0..=1.0).contains(&p.x) || !(0.0..=1.0).contains(&p.y){return None;}
+                if page==NativeMenuPage::Touch {
+                    let cols=count.div_ceil(2);let col=((p.x*cols as f32) as usize).min(cols-1);
+                    let idx=col+usize::from(p.y>=0.5)*cols;return (idx<count).then_some(idx);
+                }
+                (p.x*2.0-1.0,p.y*2.0-1.0)
+            }
+            _=>return None,
+        };
+        if x*x+y*y<0.25*0.25{return None;}
+        let sector=std::f32::consts::TAU/count as f32;
+        Some(((x.atan2(-y)/sector).round() as i32).rem_euclid(count as i32) as usize)
+    }
+    fn project(&mut self,route:Option<(((u64,u64,u64,u64),u32),&crate::input_config::NativeMenus)>,
+        raw:u32,sticks:[i16;4],pads:[TouchpadFinger;2])->MenuProjection{
+        let Some((lease,menus))=route else{*self=Self::default();return Default::default();};
+        let mut out=MenuProjection::default();let mut pressed=0;
+        for source in menus.values().filter_map(|m|m.source) {
+            out.reserved|=source.bit();
+            out.consumed|=match source{NativeSource::LeftStickClick=>0x0040,NativeSource::RightStickClick=>0x0080,_=>0};
+            pressed|=raw & source.bit();
+        }
+        if self.lease!=Some(lease){
+            *self=Self{lease:Some(lease),blocked:pressed,..Default::default()};
+        }
+        self.blocked&=pressed;
+        if pressed==0{self.page=None;self.selected=None;return out;}
+        if pressed.count_ones()!=1 || self.blocked!=0 || self.page.is_some_and(|s|s.bit()!=pressed){
+            self.blocked|=pressed;self.page=None;self.selected=None;return out;
+        }
+        let Some((&page,menu,source))=menus.iter().find_map(|(p,m)|{
+            m.source.filter(|s|s.bit()==pressed).map(|s|(p,m,s))
+        })else{return out;};
+        self.page=Some(source);
+        // Do not also project the same pad gesture through saved cardinal/click mappings.
+        match source{
+            NativeSource::LeftStickClick=>out.stick=Some(0),
+            NativeSource::RightStickClick=>out.stick=Some(1),
+            NativeSource::LeftPadTouch=>out.reserved|=0x3f << (NativeSource::LeftPadClick as u8),
+            NativeSource::RightPadTouch=>out.reserved|=0x3f << (NativeSource::RightPadClick as u8),
+            _=>{}
+        }
+        if self.selected.is_none(){self.selected=Self::slot(page,source,menu.targets.len(),sticks,pads).and_then(|i|menu.targets.get(i)).copied();}
+        match self.selected {
+            Some(NativeTarget::Lt)=>out.input.full_lt=true,Some(NativeTarget::Rt)=>out.input.full_rt=true,
+            Some(t)=>out.input.buttons=t.mask(),None=>{}
+        }
+        out
+    }
+}
+
 #[derive(Default)]
 struct NativeSourceGate {
+    menu:NativeMenuGate,
     lease: Option<(u64,u64,u64,u64)>,
     held_at_change:u32,
     previous:Option<crate::vpad::VirtualPadState>,
@@ -6765,13 +6841,20 @@ mod platform {
                         let raw=native_route.as_ref().map_or(0,|_|super::native_source_sample(physical_buttons,triggers,
                             [ergo.left_trigger.clamped(),ergo.right_trigger.clamped()].map(|t|(t.soft_pull_threshold,t.full_pull_threshold)),
                             pad_cal.trigger_threshold,native_pads,[None,None]));
-                        let native=o.native_source_gate.project(native_route.as_ref().map(|r|(r.generation,&r.entries)),raw);
+                        let menu_route=native_route.and_then(|r|native_endpoint.filter(|_|!r.menus.is_empty())
+                            .map(|e|((r.generation,e.generation()),&r.menus)));
+                        let menu=o.native_source_gate.menu.project(menu_route,raw,sticks,native_pads);
+                        let raw=raw & !menu.reserved;
+                        let mut native=o.native_source_gate.project(native_route.as_ref().map(|r|(r.generation,&r.entries)),raw);
+                        native.consumed_buttons|=menu.consumed;
                         let mut base=if native.consumed_buttons!=0 {
                             build_virtual_pad_state(physical_buttons & !native.consumed_buttons,paddles,sticks,triggers,&pad_cal,&ergo,
                                 game_cfg.as_ref(),paddle_mapping,None)
                         }else{physical_base};
                         base.rx=physical_base.rx;base.ry=physical_base.ry;
+                        match menu.stick {Some(0)=>{base.lx=0;base.ly=0;},Some(1)=>{base.rx=0;base.ry=0;},_=>{}}
                         native.apply(&mut base);
+                        menu.input.apply(&mut base);
                         let mut scope_guard = super::gyro_output_state()
                             .lock().unwrap_or_else(|e| e.into_inner());
                         let ready = sole_input && !flush_neutral && !super::inspection::active()
@@ -6828,7 +6911,7 @@ mod platform {
                         }
                         let new_r5_buttons=r5_mask & !vstate.buttons;
                         vstate.buttons|=r5_mask;
-                        let mut witness_base=physical_base; witness_base.buttons|=r5_mask;
+                        let mut witness_base=physical_base; witness_base.buttons|=r5_mask;menu.input.apply(&mut witness_base);
                         // Kernel write receipt is distinct from native game consumption.
                         let introduced = o.last_action_vpad_buttons
                             .filter(|_| !revoked && !flush_neutral && !super::inspection::active())
@@ -8117,6 +8200,43 @@ mod w25_native_sample_tests {
         }
         assert_eq!(native_source_sample(0,[0,0],triggers,0.1,[Default::default();2],[Some(true),None]),S::LeftStickTouch.bit());
         assert_eq!(native_source_sample(0,[3200,0],[(0.05,0.9);2],0.2,[Default::default();2],[None,None]),0);
+    }
+    #[test]
+    fn w35_menu_one_press_release_and_pages_rearm_after_every_route_boundary(){
+        use NativeMenuPage as P; use NativeSource as S; use NativeTarget as T;
+        let menus=std::collections::BTreeMap::from([
+            (P::Radial,NativeMenuBinding{source:Some(S::LeftStickClick),targets:vec![T::A,T::B,T::X,T::Y]}),
+            (P::Touch,NativeMenuBinding{source:Some(S::RightPadTouch),targets:vec![T::B,T::Rt,T::A,T::X,T::Y]})]);
+        let mut g=NativeMenuGate::default();let a=S::LeftStickClick.bit();let b=S::RightPadTouch.bit();
+        let l=((1u64,2u64,3u64,4u64),7u32);let d=((1,2,3,4),8);let game=((2,5,6,7),8);
+        let mut sample=|lease:Option<((u64,u64,u64,u64),u32)>,raw:u32,pos:[i16;4],x:f32,y:f32|{
+            let p=[TouchpadFinger::default(),TouchpadFinger{down:raw&b!=0,click:false,x,y}];
+            let m=g.project(lease.map(|l|(l,&menus)),raw,pos,p);
+            let mut state=crate::vpad::VirtualPadState::default();m.input.apply(&mut state);(state.buttons,state.rt)
+        };
+        let n=[0,-30000,0,0];let east=[30000,0,0,0];let zero=(0,0);
+        let mut prev=0;let mut downs=0;let mut ups=0;
+        for (raw,stick) in [(0,n),(a,n),(a,east),(a,east),(0,n),(0,n)] {
+            let (v,_)=sample(Some(l),raw,stick,0.5,0.1);
+            downs+=u32::from(prev==0 && v==T::A.mask());ups+=u32::from(prev==T::A.mask() && v==0);prev=v;
+        }
+        assert_eq!((downs,ups),(1,1));
+        assert_eq!(sample(Some(l),b,n,0.5,0.1),(0,255));
+        assert_eq!(sample(Some(l),a|b,n,0.5,0.1),zero); // ambiguous pages revoke
+        assert_eq!(sample(Some(l),a,n,0.0,0.0),zero);sample(Some(l),0,n,0.0,0.0);
+        assert_eq!(sample(Some(l),a,east,0.0,0.0),(T::B.mask(),0));
+        // Device generation, then app/launch, and an absent focus/overlay grant.
+        for lease in [d,game] {
+            assert_eq!(sample(Some(lease),a,east,0.0,0.0),zero);
+            sample(Some(lease),0,n,0.0,0.0);
+            assert_eq!(sample(Some(lease),a,n,0.0,0.0),(T::A.mask(),0));
+        }
+        assert_eq!(sample(None,a,n,0.0,0.0),zero);
+        assert_eq!(sample(Some(game),a,n,0.0,0.0),zero);sample(Some(game),0,n,0.0,0.0);
+        assert_eq!(sample(Some(game),b,n,1.0,1.0),zero); // empty last grid cell
+        assert_eq!(sample(Some(game),b,n,f32::NAN,0.0),zero);
+        assert_eq!(sample(Some(game),b,n,0.0,0.1),(T::B.mask(),0));
+        assert_eq!(sample(Some(game),0,n,0.0,0.0),zero);
     }
     #[test]
     fn simulated_virtual_pad_releases_on_loss_rearms_on_generation_and_preserves_other_sources(){
