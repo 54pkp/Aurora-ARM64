@@ -9,6 +9,7 @@ pub(super) struct DraftTextInput {
     frame: Option<u64>,
     inhibits_confirmation: bool,
     platform_preedit: bool,
+    ime_owns_backspace: bool,
 }
 
 impl DraftTextInput {
@@ -20,6 +21,7 @@ impl DraftTextInput {
         if !replay {
             self.frame = Some(frame);
             self.inhibits_confirmation = self.platform_preedit;
+            self.ime_owns_backspace = self.platform_preedit;
         }
         if !accept {
             self.platform_preedit = false;
@@ -30,12 +32,21 @@ impl DraftTextInput {
                 let committed = match event {
                     Event::Text(text) => text,
                     Event::Ime(ImeEvent::Commit(text)) => {
+                        self.ime_owns_backspace = true;
                         if !replay { self.platform_preedit = false; }
                         text
                     }
                     Event::Ime(ImeEvent::Preedit { text: preedit, .. }) => {
                         self.inhibits_confirmation = true;
+                        self.ime_owns_backspace = true;
                         if !replay { self.platform_preedit = accept && !preedit.is_empty(); }
+                        return false;
+                    }
+                    Event::Ime(ImeEvent::Disabled) => {
+                        // Ending a platform IME need not emit a commit or an
+                        // empty preedit. Retire it for the next frame, but
+                        // keep the current frame's edit/confirm fence.
+                        if !replay { self.platform_preedit = false; }
                         return false;
                     }
 
@@ -54,8 +65,14 @@ impl DraftTextInput {
                 }
                 false
             });
-            if self.inhibits_confirmation {
-                input.events.retain(|event| !matches!(event, Event::Key { key: Key::Enter, .. }));
+            // If the platform IME already handled Backspace, do not let the
+            // same key erase committed draft text or a separate OSK spelling.
+            if self.inhibits_confirmation || self.ime_owns_backspace {
+                input.events.retain(|event| match event {
+                    Event::Key { key: Key::Enter, .. } => !self.inhibits_confirmation,
+                    Event::Key { key: Key::Backspace, .. } => !self.ime_owns_backspace,
+                    _ => true,
+                });
             }
         });
         (text, self.inhibits_confirmation)
@@ -106,6 +123,62 @@ mod tests {
         }
         assert_eq!(run(&mut state, &ctx, vec![Event::Ime(ImeEvent::Commit("你🦀".into())), enter(), enter_up()], true),
             ("你🦀".into(), true, Vec::new()));
+        assert_eq!(run(&mut state, &ctx, vec![enter()], true), (String::new(), false, vec![enter()]));
+    }
+
+    fn backspace(pressed: bool, repeat: bool) -> Event {
+        Event::Key {
+            key: Key::Backspace,
+            physical_key: None,
+            pressed,
+            repeat,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn preedit(text: &str) -> Event {
+        Event::Ime(ImeEvent::Preedit { text: text.into(), active_range_chars: None })
+    }
+
+    #[test]
+    fn w40_ime_backspace_does_not_edit_the_committed_draft() {
+        let ctx = Context::default();
+        let mut state = DraftTextInput::default();
+        let down = backspace(true, false);
+        let up = backspace(false, false);
+        let repeat = backspace(true, true);
+        assert_eq!(run(&mut state, &ctx, vec![down.clone(), preedit("ni"), up.clone()], true),
+            (String::new(), true, Vec::new()));
+        assert_eq!(run(&mut state, &ctx, vec![repeat, up.clone()], true),
+            (String::new(), true, Vec::new()));
+        assert_eq!(run(&mut state, &ctx, vec![preedit(""), down.clone()], true),
+            (String::new(), true, Vec::new()));
+        assert_eq!(run(&mut state, &ctx, vec![down.clone(), up.clone()], true),
+            (String::new(), false, vec![down, up]));
+    }
+
+    #[test]
+    fn w40_ime_disabled_without_commit_releases_confirmation_next_frame() {
+        let ctx = Context::default();
+        let mut state = DraftTextInput::default();
+        assert_eq!(run(&mut state, &ctx, vec![preedit("shi")], true), (String::new(), true, Vec::new()));
+        let disabled = Event::Ime(ImeEvent::Disabled);
+        assert_eq!(run(&mut state, &ctx, vec![disabled, enter(), enter_up(), backspace(true, false)], true),
+            (String::new(), true, Vec::new()));
+        let fresh = vec![enter(), backspace(true, false)];
+        assert_eq!(run(&mut state, &ctx, fresh.clone(), true), (String::new(), false, fresh));
+    }
+
+    #[test]
+    fn w40_cancelled_ime_commit_is_never_the_next_draft() {
+        let ctx = Context::default();
+        let mut state = DraftTextInput::default();
+        let joined = "\u{1f469}\u{200d}\u{1f4bb}";
+        assert_eq!(run(&mut state, &ctx, vec![preedit("ni")], true), (String::new(), true, Vec::new()));
+        assert_eq!(run(&mut state, &ctx, vec![Event::Ime(ImeEvent::Commit("你".into())), enter()], false),
+            (String::new(), true, Vec::new()));
+        assert_eq!(run(&mut state, &ctx, vec![Event::Ime(ImeEvent::Commit(joined.into())), enter()], true),
+            (joined.into(), true, Vec::new()));
         assert_eq!(run(&mut state, &ctx, vec![enter()], true), (String::new(), false, vec![enter()]));
     }
 

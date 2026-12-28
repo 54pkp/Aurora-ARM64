@@ -452,6 +452,7 @@ pub(super) fn active_wifi_identity(raw: &str) -> Option<WifiLinkIdentity> {
     // post-read bracket must not authenticate a retired record from this read.
     let sample = select_nmcli_wifi(raw).ok()?;
     if sample.identity_changed
+        || sample.competing_transition
         || !nm_object_path(&sample.device_path, "/org/freedesktop/NetworkManager/Devices/")
         || !nm_object_path(
             &sample.activation_path,
@@ -729,6 +730,10 @@ struct NmcliWifiSample {
     device_path: String,
     activation_path: String,
     identity_changed: bool,
+    // A different Wi-Fi interface is changing state. Keep the old
+    // association available for generic diagnostics, not a scoped receipt
+    // paired with separately sampled status during this transition.
+    competing_transition: bool,
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -917,7 +922,10 @@ fn select_nmcli_wifi(raw: &str) -> Result<NmcliWifiSample, WifiLinkReadback> {
         // unique active interface. A wired device is filtered out above.
         return Err(WifiLinkReadback::Unknown);
     }
-    active.ok_or(if transitioning {
+    active.map(|mut sample| {
+        sample.competing_transition = transitioning;
+        sample
+    }).ok_or(if transitioning {
         WifiLinkReadback::Transition
     } else if disconnected && !unresolved {
         WifiLinkReadback::Offline
@@ -1522,6 +1530,48 @@ IP4.DNS[2]:8.8.8.8
         let retired = parse_nmcli_device_detail(&replaced).unwrap();
         assert!(retired.ip4_address.is_empty() && retired.gateway.is_empty());
         assert!(retired.dns.is_empty());
+    }
+
+    #[test]
+    fn w40_scoped_wifi_does_not_adopt_competing_transitional_or_non_wifi_routes() {
+        let wifi = concat!(
+            "GENERAL.DEVICE:wlan-test\nGENERAL.TYPE:wifi\nGENERAL.STATE:100\n",
+            "GENERAL.DBUS-PATH:/org/freedesktop/NetworkManager/Devices/6\n",
+            "GENERAL.CON-PATH:/org/freedesktop/NetworkManager/ActiveConnection/9\n",
+            "GENERAL.CONNECTION:Same name profile\n",
+            "IP6.DNS[1]:2001\\:db8\\:\\:53\n",
+        );
+        let non_wifi = concat!(
+            "GENERAL.DEVICE:eth-test\nGENERAL.TYPE:ethernet\nGENERAL.STATE:100\n",
+            "IP4.ADDRESS[1]:192.0.2.21/24\nIP4.GATEWAY:192.0.2.1\n",
+            "IP4.DNS[1]:192.0.2.53\n",
+            "GENERAL.DEVICE:tun-test\nGENERAL.TYPE:tun\nGENERAL.STATE:100\n",
+            "IP4.ADDRESS[1]:198.51.100.21/24\nIP4.GATEWAY:198.51.100.1\n",
+            "IP4.DNS[1]:198.51.100.53\n",
+        );
+        let current = format!("{non_wifi}{wifi}");
+        assert_eq!(active_wifi_identity(&current).unwrap().device, "wlan-test");
+        let routes = parse_nmcli_device_detail(&current).unwrap();
+        assert!(routes.ip4_address.is_empty() && routes.gateway.is_empty());
+        assert_eq!(routes.dns, ["2001:db8::53"]);
+
+        let entering = concat!(
+            "GENERAL.DEVICE:wlan-next\nGENERAL.TYPE:wifi\nGENERAL.STATE:70\n",
+            "GENERAL.CONNECTION:Same name profile\n",
+        );
+        let switching = format!("{current}{entering}");
+        assert!(active_wifi_identity(&switching).is_none());
+        assert_eq!(parse_nmcli_device_detail(&switching).unwrap().device, "wlan-test");
+
+        let settled = wifi
+            .replace("wlan-test", "wlan-next")
+            .replace("/Devices/6", "/Devices/7")
+            .replace("/ActiveConnection/9", "/ActiveConnection/10")
+            .replace("53\n", "54\n");
+        let disconnected = "GENERAL.DEVICE:wlan-test\nGENERAL.TYPE:wifi\nGENERAL.STATE:30\n";
+        let settled = format!("{current}{disconnected}{settled}");
+        assert_eq!(active_wifi_identity(&settled).unwrap().device, "wlan-next");
+        assert_eq!(parse_nmcli_device_detail(&settled).unwrap().dns, ["2001:db8::54"]);
     }
 
     #[test]

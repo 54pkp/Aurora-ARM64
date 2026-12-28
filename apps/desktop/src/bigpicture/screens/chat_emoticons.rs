@@ -617,7 +617,6 @@ fn favorite_id(scope: Id, item: &PickerItem) -> Id {
 fn tray_input_stamp(composition: Id, query: &str, editing: bool, available: &[PickerItem], search: bool) -> Id {
     composition.with((query, editing, available, search))
 }
-
 fn exact_cell(previous: Option<&TrayCursor>, frame: u64, draft: Id, id: Id, rect: Rect) -> bool {
     previous.is_some_and(|prev| prev.frame.checked_add(1) == Some(frame)
         && prev.draft == draft

@@ -1214,6 +1214,26 @@ mod tests {
     }
 
     #[test]
+    fn w39_installed_controls_keep_the_scoped_receipt_and_current_geometry_contract() {
+        // Installed Files is an include! expression in the host Properties
+        // page. Pin its real call sites: no test harness owns the verifier.
+        let source = include_str!("../../steam_ui/properties_installed.rs");
+        for guard in [
+            "launch_epoch: u64",
+            "let panel_scope_changed = old.as_ref().is_some_and(|v| v.copy != copy)",
+            "hit && fully_visible(target)",
+            "hit.activated && fully_visible(target)",
+            "fully_visible(move_target)",
+            "job.wrap.break_anywhere = true",
+            "properties_integrity_view(bp, f, g)",
+            "properties_integrity_permitted(bp, ui, intent.as_ref(), verify_id,",
+            "submit_properties_integrity(bp, f, g, request)",
+        ] {
+            assert!(source.contains(guard), "missing production guard: {guard}");
+        }
+    }
+
+    #[test]
     fn w36_verification_does_not_inherit_an_unpublished_queue_row() {
         let mut state = session();
         state.apply(&client::Event::Download(DownloadStatus {

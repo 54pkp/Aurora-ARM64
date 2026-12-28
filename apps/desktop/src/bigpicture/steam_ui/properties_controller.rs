@@ -1,5 +1,8 @@
 {
     use crate::bigpicture::settings::property_input::{self, PropertyInputPolicy};
+    use super::controller::controller_calibration_paint::controller_deep_bridge::{
+        property_connection_status, property_family_readout_policy,
+    };
 
     let policy_access = has_manage_snapshot && id != 0 && !f.app.demo
         && property_preference_epoch(properties_owner, f.app.state.steam_id, f.app.state.launch_epoch).is_some();
@@ -14,6 +17,13 @@
     let live = crate::bigpicture::controller_property_account(&f.app.state)
         .filter(|(owner, _)| properties_owner == Some(*owner) && !f.app.demo);
     let frame = ui.ctx().cumulative_frame_nr();
+    let current_inputs = !focus_rebased && !retired_dropdown && !controller_handoff
+        && !f.lb && !f.lt && !f.rb && !f.rt && !f.x && !f.y;
+    // A child navigation needs the same live parent that can issue its return
+    // ticket. An unscoped open would enter the child without an exact B target.
+    let configurator_available = policy_access && live.is_some() && preference_key.is_some();
+    let link_scope = preference_key.filter(|_| configurator_available && current_inputs
+        && !ui.ctx().will_discard());
     let mut restoring_outer = false;
     let mut configuration_activated = false;
     if odin_body {
@@ -29,9 +39,14 @@
         }
         y = help_rect.bottom();
         let config_label = t!("Controller settings");
+        let visible_config_label = if configurator_available {
+            config_label.to_owned()
+        } else {
+            format!("{config_label} · {}", t!("Not verified"))
+        };
         let link_font = w::font(14.0 * s);
         let link_wrap = (width - 12.0 * s).max(1.0);
-        let link_text = ui.painter().layout(config_label.to_owned(), link_font.clone(), body_ink, link_wrap);
+        let link_text = ui.painter().layout(visible_config_label.clone(), link_font.clone(), body_ink, link_wrap);
         let link_h = (30.0 * s).max(link_text.size().y + 10.0 * s);
         let link_w = (link_text.size().x + 12.0 * s).min(width);
         let config_rect = Rect::from_min_size(pos2(left, y), vec2(width, link_h));
@@ -40,25 +55,33 @@
         let link = Rect::from_min_size(config_rect.min, vec2(link_w, link_h));
         restoring_outer = bp.controller_property_link_geometry(live, id, origin, frame, link,
             clip.intersect(ui.clip_rect()));
-        let hit = bp.focus.item(ui, origin, link, clip, Place::Page);
-        record_qa_focus_label(origin, link, clip, hit.focused, config_label);
-        let link_clip = clip.intersect(link);
-        if link_clip.is_positive() {
-            let painter = ui.painter().with_clip_rect(link_clip);
-            let ink = if hit.focused { SpPalette::HIGH_EMPHASIS } else { body_ink };
-            let text = painter.layout(config_label.to_owned(), link_font, ink, link_wrap);
-            let text_top = link.center().y - text.size().y * 0.5;
-            let underline = (text_top + text.size().y + 2.0 * s).min(link.bottom() - s);
-            painter.galley(pos2(link.left(), text_top), text, ink);
-            painter.line_segment(
-                [pos2(link.left(), underline), pos2((link.right() - 12.0 * s).max(link.left()), underline)],
-                Stroke::new(s, ink),
-            );
-        }
-        if let Some(resp) = hit.response {
-            resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-        }
-        configuration_activated = hit.activated;
+        configuration_activated = guarded_complete_property_row(
+            ui, &mut bp.focus, origin, link, clip,
+            link_scope.filter(|_| !restoring_outer),
+            |ui, focus| {
+                let hit = focus.item(ui, origin, link, clip, Place::Page);
+                record_qa_focus_label(origin, link, clip, hit.focused, config_label);
+                let link_clip = clip.intersect(link).intersect(ui.clip_rect());
+                if link_clip.is_positive() {
+                    let painter = ui.painter().with_clip_rect(link_clip);
+                    let ink = if configurator_available && hit.focused { SpPalette::HIGH_EMPHASIS } else { body_ink };
+                    let text = painter.layout(visible_config_label.clone(), link_font.clone(), ink, link_wrap);
+                    let text_top = link.center().y - text.size().y * 0.5;
+                    let underline = (text_top + text.size().y + 2.0 * s).min(link.bottom() - s);
+                    painter.galley(pos2(link.left(), text_top), text, ink);
+                    if configurator_available {
+                        painter.line_segment(
+                            [pos2(link.left(), underline), pos2((link.right() - 12.0 * s).max(link.left()), underline)],
+                            Stroke::new(s, ink),
+                        );
+                    }
+                }
+                if configurator_available && let Some(resp) = hit.response {
+                    resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                }
+                hit.activated
+            },
+        );
         y = config_rect.bottom();
     } else {
         let hdr = Rect::from_min_size(pos2(left, y), vec2(width, 26.0 * s));
@@ -87,8 +110,7 @@
     } else {
         None
     };
-    let input_scope = preference_key.filter(|_| reason.is_none() && !focus_rebased
-        && !retired_dropdown && !controller_handoff && !f.lb && !f.lt && !f.rb && !f.rt && !f.x && !f.y)
+    let input_scope = preference_key.filter(|_| reason.is_none() && current_inputs && !restoring_outer)
         .map(|key| key.with(override_mode));
     let steam_input_act = guarded_complete_property_row(ui, &mut bp.focus, steam_input_id,
         r, clip, input_scope, |ui, focus| {
@@ -112,12 +134,18 @@
     }
 
     let globals = settings.as_ref().map(|v| &v.families);
-    let connections = if !f.app.demo && has_manage_snapshot {
+    let connections = if policy_access {
         let pads = bp.pads;
-        let (observed, _) = bp.settings.observe_controllers(pads, ui.ctx());
-        property_input::property_input_connections(Some(observed))
+        let (observed, settled) = bp.settings.observe_controllers(pads, ui.ctx());
+        // The ordinary sampler already schedules its reconnect burst. Once
+        // stable, a same-count device swap still needs a new render to reach
+        // that sampler's existing 3s stale check even with no user input.
+        if settled {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(3_100));
+        }
+        property_connection_status(Some((observed, settled)))
     } else {
-        property_input::property_input_connections(None)
+        property_connection_status(None)
     };
 
     // One status panel, separate configured policy and observed connection.
@@ -154,7 +182,7 @@
     let measured: Vec<_> = rows.into_iter()
         .zip(property_input::PROPERTY_INPUT_FAMILIES).zip(connections)
         .map(|((label, family), count)| {
-            let policy_label = policy.family_label(family, globals);
+            let policy_label = property_family_readout_policy(policy).family_label(family, globals);
             let connection = match count {
                 Some(0) => t!("Disconnected").to_string(),
                 Some(1) => t!("Connected").to_string(),
@@ -305,13 +333,18 @@
         y += row_h;
         restoring_outer = bp.controller_property_link_geometry(live, id, origin, frame, r,
             clip.intersect(ui.clip_rect()));
-        configuration_activated = primitives::sp_row_action(ui, &mut bp.focus, origin, r, clip,
-            t!("Controller settings"), None, None, false, s).activated;
+        configuration_activated = guarded_complete_property_row(
+            ui, &mut bp.focus, origin, r, clip, link_scope.filter(|_| !restoring_outer),
+            |ui, focus| primitives::sp_row_action(ui, focus, origin, r, clip, t!("Controller settings"),
+                (!configurator_available).then(|| t!("Not verified")), None, false, s).activated,
+        );
     }
     if restoring_outer {
         bp.preferred = Some(origin);
         bp.focus.take_press();
-    } else if configuration_activated && ui.is_enabled() && !ui.ctx().will_discard() {
-        bp.open_controller_from_properties(id, live.filter(|_| policy_access), origin, f.now);
+    } else if configuration_activated && ui.is_enabled() && !ui.ctx().will_discard()
+        && let Some(live) = live.filter(|_| link_scope.is_some())
+    {
+        bp.open_controller_from_properties(id, Some(live), origin, f.now);
     }
 }

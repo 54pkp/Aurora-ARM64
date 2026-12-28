@@ -3563,17 +3563,28 @@ pub(crate) fn retire_game(app: &mut SteamApp, ctx: &egui::Context, id: AppId) {
     if app.overlay.ingame.as_ref().is_some_and(|s| s.conn.app_id == id) {
         retire_ingame(app, ctx);
     }
-    let staged = app.overlay.next_renderer.take_if(|c| c.app_id == id);
-    for conn in staged.into_iter().chain(client::ingame::take_for(id)) {
-        let session = renderer_session(app, ctx, conn);
-        drain_renderer(app, ctx, session);
-    }
+    // take_for() includes closed connections from retired launch tokens as
+    // well as queued handshakes. Neither staged nor unadmitted peers has an
+    // original UI account/launch key. Do not manufacture one at retirement.
+    drop(app.overlay.next_renderer.take_if(|c| c.app_id == id));
+    drop(client::ingame::take_for(id));
 }
 
 fn drain_renderer(app: &mut SteamApp, ctx: &egui::Context, mut old: crate::ingame::Session) {
     let _ = old.sync_wayland_tearing(None);
-    let origin = old.conn.app_id;
-    drain_captures(|| old.poll(), |res| deliver_capture(app, ctx, origin, res));
+    // Only retire_ingame() calls this with the previously admitted renderer.
+    // Read the original key from its own context, never restamp on retirement.
+    // An admitted final completion may still reach finish_game_screenshots
+    // after the actor reports exit but before the old UI launch is cleared.
+    let key = screenshot_receipts::CaptureKey::bound_renderer(&old.ctx).filter(|key| {
+        key.game == old.conn.app_id
+            && (app.state.playing == Some(key.game)
+                || (app.state.playing.is_none() && app.state.launching.is_none()))
+            && key.is_current(model::account_id(app.state.steam_id), app.overlay.game)
+    });
+    if let Some(key) = key {
+        drain_captures(|| old.poll(), |res| deliver_capture_owned(app, ctx, key, res));
+    }
     old.set_open(false);
     old.run(ctx, false, |_| {});
 }
@@ -3636,12 +3647,31 @@ fn present_saved_screenshot(app: &mut SteamApp, now: f64, source: &str) {
 }
 
 fn deliver_capture(app: &mut SteamApp, ctx: &egui::Context, origin_app: AppId, res: crate::ingame::PollResult) {
-    // Also reached by drain_renderer after disconnect. A guest success,
-    // failure or RGB frame is not permission to publish or write in QA.
+    // Ordinary polls are admitted only through the current active renderer and
+    // actor's running game. The exit drain hands over an explicit old key.
     if !client::ingame::parent_screenshot_allowed() { return; }
-    if origin_app == 0 { return; } // A renderer is never the launcher screenshot source.
-    let account_id = model::account_id(app.state.steam_id);
-    let Some(key) = screenshot_receipts::CaptureKey::for_game(origin_app, account_id, app.overlay.game) else { return; };
+    let Some(session) = app.overlay.ingame.as_ref().filter(|s| s.conn.app_id == origin_app)
+        else { return; };
+    let Some(key) = screenshot_receipts::CaptureKey::for_admitted_renderer(
+        origin_app, model::account_id(app.state.steam_id), app.overlay.game,
+        app.state.phase == client::state::Phase::LoggedIn && !app.demo,
+        app.state.playing == Some(origin_app),
+    ).and_then(|candidate| candidate.bind_renderer(&session.ctx)) else { return; };
+    deliver_capture_owned(app, ctx, key, res);
+}
+
+fn deliver_capture_owned(
+    app: &mut SteamApp, ctx: &egui::Context, key: screenshot_receipts::CaptureKey,
+    res: crate::ingame::PollResult,
+) {
+    // A guest success, failure or RGB frame is not permission to publish or
+    // write in QA. Never reconstruct an old receipt's owner from current UI.
+    if !client::ingame::parent_screenshot_allowed() || app.demo
+        || app.state.phase != client::state::Phase::LoggedIn
+        || !key.is_current(model::account_id(app.state.steam_id), app.overlay.game)
+    { return; }
+    let origin_app = key.game;
+    let account_id = key.owner;
     if let Some(ok) = res.screenshot_saved {
         let now = ctx.input(|i| i.time);
         if ok {
