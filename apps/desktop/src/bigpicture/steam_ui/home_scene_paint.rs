@@ -1028,7 +1028,7 @@ mod tests {
     fn home_compact_portrait_keeps_the_two_live_corner_badges_apart() {
         let ctx = egui::Context::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(640.0, 480.0));
-        let frame = ctx.run_ui(
+        let mut frame = ctx.run_ui(
             egui::RawInput { screen_rect: Some(screen), ..Default::default() },
             |ui| {
                 let p = ui.painter().with_clip_rect(screen);
@@ -1051,6 +1051,8 @@ mod tests {
                 }
             },
         );
+        // This pure painter fixture has no backend to apply the font atlas update.
+        frame.textures_delta.clear();
         for label in ["1", "99"] {
             assert!(frame.shapes.iter().any(|s| matches!(&s.shape, Shape::Text(t)
                 if t.galley.job.text == label)));

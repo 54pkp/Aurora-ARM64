@@ -591,7 +591,7 @@ mod home_recents_paint_tests {
         let card = Rect::from_min_size(pos2(40.0, 20.0), vec2(120.0, 180.0));
         let partial = Rect::from_min_max(pos2(90.0, 0.0), screen.max);
         for title in ["An intentionally long game title", ""] {
-            let frame = ctx.run_ui(
+            let mut frame = ctx.run_ui(
                 egui::RawInput { screen_rect: Some(screen), ..Default::default() },
                 |ui| {
                     let painter = ui.painter().with_clip_rect(screen);
@@ -599,6 +599,9 @@ mod home_recents_paint_tests {
                     paint_home_capsule_placeholder(&painter.with_clip_rect(partial), card, title, 1.0);
                 },
             );
+            // This shape-only fixture has no renderer to apply atlas deltas.
+            // Retire each output explicitly while retaining all painted shapes.
+            frame.textures_delta.clear();
             let text: Vec<_> = frame.shapes.iter().filter_map(|clipped| {
                 if let egui::Shape::Text(text) = &clipped.shape {
                     Some((clipped.clip_rect, text))

@@ -2891,14 +2891,15 @@ fn m4_safe_console_status_host_keeps_read_only_focus_and_exact_values() {
 
 #[test]
 fn w32_framegen_readout_never_aliases_output_in_a_short_steam_drawer() {
-    use crate::bigpicture::focus::{Focus, Place};
+    use crate::bigpicture::focus::{Dir, Place};
     use crate::bigpicture::steam_skin_switch::ActiveSkin;
     use egui::{Id, Rangef, Rect, Shape};
 
-    fn has_value(shape: &Shape, text: &str) -> bool {
+    fn full_value(shape: &Shape, clip: Rect, text: &str) -> bool {
         match shape {
-            Shape::Text(shape) => shape.galley.job.text == text,
-            Shape::Vec(children) => children.iter().any(|child| has_value(child, text)),
+            Shape::Text(shape) => shape.galley.job.text == text && !shape.galley.elided
+                && clip.expand(0.01).contains_rect(shape.galley.rect.translate(shape.pos.to_vec2())),
+            Shape::Vec(children) => children.iter().any(|child| full_value(child, clip, text)),
             _ => false,
         }
     }
@@ -2913,31 +2914,84 @@ fn w32_framegen_readout_never_aliases_output_in_a_short_steam_drawer() {
         assert_eq!(full, i18n::tr_for_language(lang, "Frame generation observed in this launch"));
         for s in [1.0, 1.25, 1.42, 1.5] {
             let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
             ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
             let theme = ui::Theme::daylight();
-            let mut focus = Focus::default();
             let fg_id = qa_id("perf-fg-effective");
             let fps_id = qa_id("perf-output-fps");
-            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-                focus.current = Some(fg_id);
-                focus.begin(ui, None, true);
-                let mut rows = DrawerRows {
-                    ui, theme: &theme, focus: &mut focus, clip: screen,
-                    span: Rangef::new(390.0, 642.0), y: 44.0, s, active: true,
-                    place: Place::Page, open_style: true,
-                };
-                // The production hover handler receives full (unelided) value.
-                status_row(&mut rows, "perf-fg-effective", icons::SPARKLE, framegen_row_label(), full.as_ref(), false);
-                status_row(&mut rows, "perf-output-fps", icons::CHART_BAR, t!("Output FPS"), &output, false);
-                assert!(rows.y < screen.bottom());
-                assert_eq!(rows.focus.current, Some(fg_id));
-            });
-            out.textures_delta.clear();
-            assert!(focus.exists(fg_id) && focus.exists(fps_id));
-            let fg_rect = ctx.read_response(fg_id).unwrap().rect;
-            let fps_rect = ctx.read_response(fps_id).unwrap().rect;
-            assert!(fg_rect.bottom() <= fps_rect.top() && fps_rect.bottom() < screen.bottom());
-            assert!(out.shapes.iter().any(|s| has_value(&s.shape, "81.7")));
+            let mut section = super::SectionState::default();
+            section.focus.current = Some(fg_id);
+            let span = Rangef::new(390.0, 642.0);
+            let paint = |section: &mut super::SectionState, dir: Option<Dir>| {
+                let offset = section.scroll.pos;
+                let mut allocated = [Rect::NOTHING; 2];
+                let mut content_height = 0.0;
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    section.focus.begin_drawer(ui, dir, false, |_| false, false);
+                    let mut rows = DrawerRows {
+                        ui, theme: &theme, focus: &mut section.focus, clip: screen,
+                        span, y: 44.0 - offset, s, active: true,
+                        place: Place::Page, open_style: true,
+                    };
+                    // The real row allocator reserves the full measured
+                    // title/value, including the production inter-row gap.
+                    let fg_top = rows.y;
+                    status_row(&mut rows, "perf-fg-effective", icons::SPARKLE, framegen_row_label(), full.as_ref(), false);
+                    allocated[0] = Rect::from_min_max(egui::pos2(span.min, fg_top),
+                        egui::pos2(span.max, rows.y - 10.0 * s));
+                    let fps_top = rows.y;
+                    status_row(&mut rows, "perf-output-fps", icons::CHART_BAR, t!("Output FPS"), &output, false);
+                    allocated[1] = Rect::from_min_max(egui::pos2(span.min, fps_top),
+                        egui::pos2(span.max, rows.y - 10.0 * s));
+                    content_height = rows.y + offset + super::STEAM_QAM_BOTTOM_SPACE * s;
+                });
+                out.textures_delta.clear();
+                assert!(section.focus.exists(fg_id) && section.focus.exists(fps_id));
+                assert!(allocated[0].bottom() <= allocated[1].top());
+                assert!(allocated.iter().all(|r| r.is_positive() && r.height() <= screen.height()));
+                (out, allocated, content_height)
+            };
+            // W47 deliberately measures complete wrapped values and can make
+            // the short viewport scroll. A fixed total-height assertion from
+            // the old 66px clipped rows was no longer the real contract.
+            // Verify actual focused reveal, then actual full painted value
+            // at its settled scroll destination in both directions instead.
+            for (dir, selected, index, value) in [
+                (None, fg_id, 0, full.as_ref()),
+                (Some(Dir::Down), fps_id, 1, output.as_str()),
+                (Some(Dir::Up), fg_id, 0, full.as_ref()),
+            ] {
+                let (_, before, height) = paint(&mut section, dir);
+                assert_eq!(section.focus.current, Some(selected));
+                let unscrolled = before.map(|r| r.translate(vec2(0.0, section.scroll.pos)));
+                if unscrolled[1].bottom() + 10.0*s < screen.bottom() {
+                    // Keep the old whole-two-rows-in-view assertion whenever
+                    // their actual measured extent really fits.
+                    assert!(unscrolled.iter().all(|r| screen.contains_rect(*r)));
+                }
+                let focused = section.focus.focused().expect("logical focused readout");
+                assert_eq!(focused.1, Place::Page);
+                assert!(focused.0.min.distance(before[index].min) < 0.01
+                    && focused.0.max.distance(before[index].max) < 0.01);
+                section.reveal_steam_row(screen, height, s, false, None);
+                assert!(section.scroll.target >= 0.0
+                    && section.scroll.target <= (height - screen.height()).max(0.0) + 0.01);
+                section.scroll.pos = section.scroll.target; // settled target; no simulated write
+                let (out, after, _) = paint(&mut section, None);
+                assert_eq!(section.focus.current, Some(selected));
+                assert!(screen.expand(0.01).contains_rect(after[index]),
+                    "selected real row scrolls wholly into the short drawer (lang={lang:?}, scale={s})");
+                let actual = ctx.read_response(selected).expect("visible focused status response").rect;
+                assert!(actual.min.distance(after[index].min) < 0.01
+                    && actual.max.distance(after[index].max) < 0.01);
+                assert!(out.shapes.iter().any(|sh| full_value(
+                    &sh.shape, sh.clip_rect.intersect(after[index]), value)),
+                    "complete actual source value in its own row (lang={lang:?}, scale={s})");
+                let other = if index == 0 { output.as_str() } else { full.as_ref() };
+                assert!(!out.shapes.iter().any(|sh| full_value(
+                    &sh.shape, sh.clip_rect.intersect(after[index]), other)),
+                    "native frame generation status and output FPS never alias");
+            }
         }
     }
 }

@@ -36,13 +36,25 @@ mod steam_skin;
 
 use atlas::TexturePixels;
 
-// The shared motion tests exercise the desktop's real pacing state.
+// The shared calibration painter reads the client's actual pure PadCalibration
+// definition. Keep the standalone tool independent of device and session code.
+#[path = "../../../crates/steamclient/src/pads_calibration.rs"]
+mod desktop_pad_calibration;
+pub(crate) use desktop_pad_calibration::PadCalibration;
+extern crate self as client;
+
+// The shared motion tests exercise the desktop's real pacing state and levels,
+// without bringing in its platform HUD sampler or window/session dependencies.
 #[cfg(test)]
 #[path = "../../../apps/desktop/src/bigpicture/frame_pacer.rs"]
 pub(crate) mod desktop_frame_pacer;
 #[cfg(test)]
+#[path = "../../../apps/desktop/src/bigpicture/perf_hud_layout/level.rs"]
+pub(crate) mod desktop_perf_hud_level;
+#[cfg(test)]
 mod bigpicture {
     pub(crate) use crate::desktop_frame_pacer as frame_pacer;
+    pub(crate) use crate::desktop_perf_hud_level as perf_hud_layout;
 }
 
 #[path = "../../../apps/desktop/src/bigpicture/ui_motion.rs"]

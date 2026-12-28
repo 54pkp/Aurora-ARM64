@@ -369,7 +369,11 @@ pub(super) fn action_set_layout(
         first = end;
         y += row_h + gap;
     }
-    ActionSetLayout { cells, height: (y - gap).max(0.0) }
+    // Use the actual last laid-out rectangle. Reversing the floating-point
+    // row increment by subtracting the gap can round below its bottom and
+    // overlap the next section by a fraction of a pixel.
+    let height = cells.last().map_or(0.0, |cell| cell.bottom());
+    ActionSetLayout { cells, height }
 }
 
 pub(crate) fn paint_passive_layout_plate(p: &Painter, rect: Rect, s: f32) {
@@ -605,6 +609,7 @@ mod tests {
                 let h = (34.0_f32 * s).max(paint::MIN_HIT_TARGET_PX);
                 let l = action_set_layout(ui.painter(), &labels, 7.0, width, s, h);
                 assert_eq!(l.cells.len(), labels.len());
+                assert_eq!(l.height, l.cells.last().unwrap().bottom());
                 for (i, cell) in l.cells.iter().enumerate() {
                     assert!(cell.left() >= 7.0 && cell.right() <= 7.0 + width + 0.001);
                     assert!(cell.width() >= paint::MIN_HIT_TARGET_PX);

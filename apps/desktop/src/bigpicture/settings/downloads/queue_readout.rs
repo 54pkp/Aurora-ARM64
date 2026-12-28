@@ -1287,26 +1287,37 @@ mod tests {
         // The installed copy stores the current launch epoch as login_epoch.
         // Pin the actual typed state field and the receipt at its use site.
         let _: fn(&client::State) -> u64 = |state| state.launch_epoch;
-        let source = include_str!("../../steam_ui/properties_installed.rs");
+        // Source wiring witness complements the typed real-row fixture
+        // below. Normalize whitespace rather than requiring the old
+        // one-line closure; preserve every earlier authorization guard.
+        let normalize = |source: &str| source.split_whitespace().collect::<Vec<_>>().join(" ");
+        let source = normalize(include_str!("../../steam_ui/properties_installed.rs"));
         for guard in [
             "login_epoch: u64",
             "login_epoch: f.app.state.launch_epoch",
             "v.copy.login_epoch==copy.login_epoch",
-            "let panel_scope_changed = old.as_ref().is_some_and(|v| v.copy != copy)",
+            "let panel_scope_changed = old.as_ref().is_some_and(|v| v.copy != copy",
+            "v.presentation != panel_presentation",
+            "installed_move_list_changed(v.move_libraries.as_deref(), &move_libraries)",
+            "if panel_scope_changed {",
+            "bp.focus.take_press();",
+            "allow_scoped_panel && !retired && !panel_scope_changed && v.copy == copy",
             "hit && fully_visible(target)",
-            "hit.activated && fully_visible(target)",
+            "begin_complete_property_row(ui,focus,row,target,clip,move_action_scope(row))",
+            "let pressed = move_gesture.map_or(hit.activated, |witness| witness.accept(ui,row,hit.activated));",
+            "pressed && fully_visible(target)",
             "fully_visible(move_target)",
             "job.wrap.break_anywhere = true",
             "properties_integrity_view(bp, f, g)",
             "properties_integrity_permitted(bp, ui, intent.as_ref(), verify_id,",
             "submit_properties_integrity(bp, f, g, request)",
         ] {
-            assert!(source.contains(guard), "missing Installed Files guard: {guard}");
+            assert!(source.contains(&normalize(guard)), "missing Installed Files guard: {guard}");
         }
 
         // The include's real verification calls delegate to this shared
         // implementation; enforce matching copy, current geometry and ticket.
-        let verifier = include_str!("../../manage/install.rs");
+        let verifier = normalize(include_str!("../../manage/install.rs"));
         for guard in [
             "let (owner, epoch) = (f.app.state.steam_id, f.app.state.launch_epoch);",
             "copy.owner == owner && copy.epoch == epoch",
@@ -1317,8 +1328,72 @@ mod tests {
             "view.copy == *copy && view.can_start && view.ticket == *old",
             "view.copy == *copy && view.can_cancel && view.ticket.as_ref() == Some(ticket)",
         ] {
-            assert!(verifier.contains(guard), "missing verifier guard: {guard}");
+            assert!(verifier.contains(&normalize(guard)), "missing verifier guard: {guard}");
         }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn w50_installed_real_verify_receipt_requires_same_copy_and_full_current_geometry() {
+        use crate::bigpicture::{BigPicture, focus::Place, manage::install::{
+            properties_integrity_intent, properties_integrity_permitted, PropertiesIntegrityIntent,
+        }};
+        use crate::builtin::downloads::{IntegrityCopy, IntegrityView};
+        use egui::{Id, Pos2, Rect, pos2, vec2};
+        let volume = serde_json::from_value(serde_json::json!({
+            "root":"/synthetic-library","canonical":"/synthetic-library","boot":"fixture",
+            "mount":3,"unique_mount":3,"mount_point":"/synthetic-library",
+            "device":1,"root_inode":2,"apps_inode":3,"apps_device":1
+        })).unwrap();
+        let copy = IntegrityCopy { owner:7, epoch:11, app:42, library:"/synthetic-library".into(),
+            install_dir:"/synthetic-library/game".into(), updated:Some(1),
+            state:model::InstallState::Installed, volume };
+        let mut view = IntegrityView { copy:copy.clone(), title:"Synthetic".into(),
+            status:"Ready".into(), fraction:None, ticket:None, can_start:true, can_cancel:false,
+            has_job:false };
+        let first = properties_integrity_intent(&view, true, true).expect("actual typed Start");
+        assert_eq!(first, PropertiesIntegrityIntent::Start(copy, None));
+        assert!(properties_integrity_intent(&view, false, true).is_none());
+        view.copy.epoch += 1;
+        let changed = properties_integrity_intent(&view, true, true).unwrap();
+        assert_ne!(first, changed);
+        view.can_start=false;
+        view.can_cancel=true;
+        assert!(properties_integrity_intent(&view, true, true).is_none(), "no invented cancel ticket");
+
+        let ctx=egui::Context::default();
+        ctx.options_mut(|o|o.max_passes=1.try_into().unwrap());
+        let mut bp=BigPicture::default();
+        let screen=Rect::from_min_size(Pos2::ZERO,vec2(1000.0,700.0));
+        let rect=Rect::from_min_size(pos2(80.0,100.0),vec2(420.0,60.0));
+        let clipped=Rect::from_min_max(pos2(0.0,120.0),screen.max);
+        let row=Id::unique("w50-synthetic-installed-verify");
+        let mut frame=0u64;
+        let mut draw=|intent:&PropertiesIntegrityIntent, clip:Rect, press:bool| {
+            frame+=1;
+            let mut result=None;
+            let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),focused:true,
+                time:Some(frame as f64/60.0),..Default::default()},|ui|{
+                ui.set_clip_rect(screen);
+                bp.focus.current=Some(row);
+                bp.recording_fresh_a=press;
+                bp.focus.begin(ui,None,press);
+                let controller_before=bp.focus.controller_press_on(row);
+                let hit=bp.focus.item(ui,row,rect,clip,Place::Page);
+                result=Some(properties_integrity_permitted(&bp,ui,Some(intent),row,rect,clip,
+                    hit.activated,controller_before,true));
+            });
+            out.textures_delta.clear();
+            result.unwrap()
+        };
+        assert!(!draw(&first,screen,false));
+        assert!(draw(&first,screen,true), "real visible exact receipt accepts a fresh A");
+        assert!(!draw(&first,screen,false));
+        assert!(!draw(&changed,screen,true), "same row ID cannot inherit a different login receipt");
+        assert!(!draw(&changed,screen,false));
+        assert!(!draw(&changed,clipped,true), "actual partially clipped control cannot submit");
+        assert!(!draw(&changed,screen,false), "revealing is not confirmation");
+        assert!(draw(&changed,screen,true), "fresh independent edge after exact current geometry");
     }
 
     #[test]

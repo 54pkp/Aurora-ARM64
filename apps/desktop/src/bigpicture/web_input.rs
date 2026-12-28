@@ -1122,6 +1122,9 @@ mod tests {
         if osk.rendered_key_bounds().is_none() || osk.focus.focused().is_none() {
             step(fixture, &[]);
         }
+        // Let the freshly restored opener be witnessed by a registration
+        // pass with no held direction. The next A/Move is a real fresh edge.
+        step(fixture, &[]);
         let osk = read_osk(fixture);
         assert!(osk.rendered_key_bounds().is_some() && osk.focus.focused().is_some(),
             "neutral frame must register the current keyboard and focus");
@@ -1134,6 +1137,10 @@ mod tests {
             }
             let dir = osk.demo_direction(id).expect("reachable visible keyboard key");
             step(fixture, &[Press::Move(dir)]);
+            // One physical down/release per intended move; a repeat during
+            // opener reveal must never be mistaken for fresh navigation.
+            // This is still at most 32 real move attempts, not a larger retry.
+            step(fixture, &[]);
         }
         panic!("could not navigate to a keyboard key");
     }

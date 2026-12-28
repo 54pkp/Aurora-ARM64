@@ -2526,11 +2526,34 @@ mod tests {
             }).expect("visible calibration/deadzones status row");
             assert!(status_bounds.is_positive());
             assert!(view.intersect(status_clip).contains_rect(status_bounds));
-            assert!((status_clip.width() - 1136.0).abs() < 0.2);
-            assert!(out.shapes.iter().any(|shape| matches!(&shape.shape,
+            // The row separator above still proves the single 1.42x 800-CSS
+            // width. The real calibration painter now clips label and value
+            // to distinct 60/40 slots, not the old shared whole-row clip.
+            let s = 1.42;
+            let row_left = view.center().x - 1136.0 * 0.5;
+            let row_top = view.top() + (78.0 + 40.0 + 10.0 + 7.0 * 42.0) * s;
+            let row = Rect::from_min_size(pos2(row_left,row_top),vec2(1136.0,42.0*s));
+            let inner = row.shrink2(vec2(12.0*s,3.0*s));
+            let split = inner.left() + inner.width()*0.6;
+            let expected_name = Rect::from_min_max(inner.min,pos2(split-2.0*s,inner.bottom()));
+            let expected_value = Rect::from_min_max(pos2(split+2.0*s,inner.top()),inner.max);
+            let same_rect = |a: Rect,b: Rect| (a.left()-b.left()).abs()<0.2
+                && (a.right()-b.right()).abs()<0.2 && (a.top()-b.top()).abs()<0.2
+                && (a.bottom()-b.bottom()).abs()<0.2;
+            assert!(same_rect(status_clip, expected_name));
+            let (value_clip,value_bounds) = out.shapes.iter().find_map(|shape| match &shape.shape {
                 egui::Shape::Text(text) if text.galley.text() == t!("Unavailable")
-                    && !text.galley.elided && shape.clip_rect == status_clip
-                    && status_clip.contains_rect(text.galley.rect.translate(text.pos.to_vec2())))));
+                    && same_rect(shape.clip_rect, expected_value) => {
+                    assert!(!text.galley.elided);
+                    assert!(text.galley.num_vertices > 0);
+                    Some((shape.clip_rect,text.galley.rect.translate(text.pos.to_vec2())))
+                }
+                _=>None,
+            }).expect("unavailable value in the same exact readback row");
+            assert!(value_clip.contains_rect(value_bounds));
+            assert!(!status_clip.intersect(value_clip).is_positive());
+            assert!((value_clip.left()-status_clip.right()-4.0*s).abs()<0.2);
+            assert!(row.contains_rect(status_bounds) && row.contains_rect(value_bounds));
             for stale in ["+0.875", "-0.875", "+0.625", "-0.625"] {
                 assert!(!labels.contains(&stale), "stale scope must not expose {stale}");
             }

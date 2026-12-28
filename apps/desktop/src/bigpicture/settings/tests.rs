@@ -1232,7 +1232,7 @@ fn m5_bluetooth_overview_host_painter_drains_inherited_probe_without_inventing_o
     apply_bluetooth_transition_focus(&mut bp);
 
     let now = Instant::now();
-    let sample = BluetoothProbeSnapshot {
+    let mut sample = BluetoothProbeSnapshot {
         adapter: bluez_manager::BluetoothAdapterState { powered: true, ..Default::default() },
         available: true,
         devices: vec![bluez_manager::BluetoothDeviceInfo {
@@ -1241,6 +1241,16 @@ fn m5_bluetooth_overview_host_painter_drains_inherited_probe_without_inventing_o
         }],
         ..Default::default()
     };
+    // A cache publication by itself is not evidence that BlueZ actually
+    // sampled the devices. Exercise the W48 fail-closed lease first.
+    bp.settings.bt_cache = Some((now, sample.clone()));
+    let unpublished_sample = bluetooth_overview::project(bluetooth_overview_cache(&bp.settings, now), now);
+    assert_eq!((unpublished_sample.paired, unpublished_sample.nearby, unpublished_sample.unknown),
+        (None, None, None));
+
+    // Supply the original synthetic worker sample time, not the time the UI
+    // publishes or paints it. This remains a pure in-memory host fixture.
+    sample.sampled_at = Some(now);
     let (tx, rx) = std::sync::mpsc::channel();
     let captured_at = now + Duration::from_secs(1);
     tx.send(BluetoothProbeSnapshot { sampled_at: Some(captured_at), ..sample.clone() }).unwrap();
@@ -1277,7 +1287,12 @@ fn m5_bluetooth_overview_host_painter_drains_inherited_probe_without_inventing_o
     assert!(!output.shapes.iter().any(|shape| has_text(&shape.shape, "02:00:00:00:00:11")
         || has_text(&shape.shape, "Synthetic hidden Bluetooth identity")));
     output.textures_delta.clear();
-    assert_eq!(bp.settings.bt_cache.as_ref().unwrap().0, captured_at);
+    let (at, drained) = bp.settings.bt_cache.as_ref().unwrap();
+    assert_eq!(*at, captured_at);
+    assert_eq!(drained.sampled_at, Some(captured_at));
+    let stale = bluetooth_overview::project(
+        bluetooth_overview_cache(&bp.settings, now + Duration::from_secs(8)), now + Duration::from_secs(8));
+    assert_eq!((stale.paired, stale.nearby, stale.unknown), (None, None, None));
     assert!(bp.settings.bt_scan.is_none());
     assert!(bp.settings.bt_rx.is_none());
 

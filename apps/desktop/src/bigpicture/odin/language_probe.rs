@@ -194,6 +194,18 @@ mod tests {
         hit
     }
 
+    /// Opening/returning a page retires the old input geometry. If end()
+    /// chose the first row during the restore pass, that row must own a
+    /// subsequent real visible registration before the first fresh move.
+    fn open_visible(ctx: &Context, bp: &mut BigPicture, rows: &[Id], size: Vec2) {
+        assert!(frame(ctx, bp, rows, None, size).is_none());
+        assert_eq!(bp.focus.current, Some(rows[0]));
+        assert!(frame(ctx, bp, rows, None, size).is_none());
+        assert_eq!(bp.focus.current, Some(rows[0]));
+        let (rect, _) = bp.focus.focused().expect("restored row must be registered");
+        assert!(Rect::from_min_size(pos2(0., 0.), size).contains_rect(rect));
+    }
+
     fn manage() -> [Id; 5] {
         ["bp-manage-fav", "bp-manage-hidden", "bp-manage-overlay", "bp-launch-options", "bp-manage-language"]
             .map(|k| Id::unique((k, APP)))
@@ -206,7 +218,7 @@ mod tests {
         bp.open(Page::GameManage(APP), 1.);
         let mut trial = Trial::default();
         let size = vec2(1280., 720.);
-        frame(ctx, &mut bp, &manage(), None, size);
+        open_visible(ctx, &mut bp, &manage(), size);
         for label in ["lang-fav", "lang-hidden", "lang-overlay"] {
             assert_eq!(stage(bp.page(), bp.focus.current.unwrap(), Some("")), label);
             let key = button(&bp, Some(label), false, &mut trial);
@@ -301,7 +313,7 @@ mod tests {
         let mut lib = Library::default();
         let size = vec2(1280., 720.);
         let rows = ["", "english", "japanese", "schinese"].map(row);
-        frame(ctx, &mut bp, &rows, None, size);
+        open_visible(ctx, &mut bp, &rows, size);
         assert_eq!(stage(bp.page(), rows[0], None), "page");
         assert_eq!(stage(Page::GameManage(APP), link(), Some("japanese")), "page");
         assert_eq!(stage(Page::GameManage(APP + 1), link(), Some("")), "page");
@@ -349,7 +361,7 @@ mod tests {
             let mut bp = BigPicture::game_drawer();
             bp.open(Page::GameLanguage(APP), 1.);
             let mut trial = Trial::default();
-            frame(ctx, &mut bp, &rows, None, size);
+            open_visible(ctx, &mut bp, &rows, size);
             let mut lib = Library::default();
             for expected in rows.iter().skip(1) {
                 let id = bp.focus.current.unwrap();

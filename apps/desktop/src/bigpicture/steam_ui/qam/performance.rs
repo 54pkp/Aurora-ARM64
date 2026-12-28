@@ -435,16 +435,30 @@ impl DisabledToggleRow {
         let line_height = p.fonts_mut(|fonts| fonts.row_height(&label_font));
         let label = wrap_performance_field(p, label, label_font, label_ink, width);
         let reason = wrap_performance_field(p, reason, w::font_medium(12.0 * scale), palette.text_secondary, width);
-        // The leading glyph/switch are aligned with the first line, never
-        // centered on the total height of a wrapped explanation.
-        let padding = if stock { 3.0 } else { 8.0 } * scale;
-        let reason_gap = if stock { 2.0 } else { 4.0 } * scale;
-        let control_height = line_height.max(SpMetrics::TOGGLE_HEIGHT * scale);
-        let control_y = padding + control_height * 0.5;
-        let label_y = control_y - line_height * 0.5;
-        let reason_y = (label_y + label.size().y).max(padding + control_height) + reason_gap;
+        // The switch and the label are in disjoint columns. A short reason
+        // begins immediately under the measured label, not under the bottom
+        // of the independent switch lane. Preserve full wrapped text instead
+        // of reserving a second control-height block or eliding the reason.
+        let (label_y, control_y, reason_y, padding) = if stock {
+            let padding = scale;
+            let first_line = label.rows.first().map_or(line_height, |r| r.size.y);
+            let label_y = padding;
+            let control_y = (label_y + first_line * 0.5)
+                .max(padding + SpMetrics::TOGGLE_HEIGHT * scale * 0.5);
+            let reason_y = label_y + label.size().y + scale;
+            (label_y, control_y, reason_y, padding)
+        } else {
+            let padding = 8.0 * scale;
+            let control_height = line_height.max(SpMetrics::TOGGLE_HEIGHT * scale);
+            let control_y = padding + control_height * 0.5;
+            let label_y = control_y - line_height * 0.5;
+            let reason_y = (label_y + label.size().y).max(padding + control_height) + 4.0 * scale;
+            (label_y, control_y, reason_y, padding)
+        };
         let minimum = if stock { STOCK_PERFORMANCE_TOGGLE_PITCH } else { 48.0 };
-        let height = ((reason_y + reason.size().y + padding) / scale).ceil().max(minimum);
+        let bottom = (reason_y + reason.size().y)
+            .max(control_y + SpMetrics::TOGGLE_HEIGHT * scale * 0.5);
+        let height = ((bottom + padding) / scale).ceil().max(minimum);
         Self { scale, columns, label, reason, label_y, reason_y, control_y, height }
     }
 
@@ -619,28 +633,59 @@ fn performance_rail_insets(width: f32, s: f32) -> (f32, f32) {
     ((16.0 * s).min(width * 0.16), (13.0 * s).min(width * 0.16))
 }
 
-fn stacked_performance_header(
-    p: &Painter, available: f32, s: f32, title: &str, caption: &str,
-) -> Option<[std::sync::Arc<egui::Galley>; 2]> {
-    if caption.is_empty() || available <= 0.0 { return None; }
-    let font = w::font(16.0 * s);
-    if paint::text_width(p, title, font.clone()) + paint::text_width(p, caption, font.clone()) + 8.0 * s <= available {
-        return None;
-    }
-    Some([title, caption].map(|text|
-        wrap_performance_field(p, text, font.clone(), Color32::PLACEHOLDER, available)))
+/// The same measured galley geometry drives row allocation, painting,
+/// clipping, and the rail returned to the host's existing edit gate.
+struct PairedHeader {
+    title: std::sync::Arc<egui::Galley>,
+    value: std::sync::Arc<egui::Galley>,
+    stacked: bool,
+    title_y: f32,
+    value_y: f32,
+    bottom: f32,
+    rail_y: f32,
+    height: f32,
 }
 
-fn performance_header_extension(p: &Painter, s: f32, lines: &[std::sync::Arc<egui::Galley>; 2]) -> f32 {
-    let one = p.fonts_mut(|fonts| fonts.row_height(&w::font(16.0 * s)));
-    ((lines[0].size().y + lines[1].size().y + 5.0 * s - one) / s).ceil().max(0.0)
+fn measure_paired_header(p: &Painter, width: f32, s: f32, title: &str, caption: &str) -> PairedHeader {
+    let available = width.max(1.0);
+    let font = w::font(16.0 * s);
+    let line = p.fonts_mut(|fonts| fonts.row_height(&font));
+    let title_line = p.layout_no_wrap(title.to_owned(), font.clone(), Color32::PLACEHOLDER);
+    let value_line = p.layout_no_wrap(caption.to_owned(), font.clone(), Color32::PLACEHOLDER);
+    let stacked = title.contains('\n') || caption.contains('\n')
+        || title_line.size().x + value_line.size().x + 8.0 * s > available;
+    let normal_center = (10.0 * s).max(line * 0.5);
+    let top = normal_center - line * 0.5;
+    let (title, value, title_y, value_y) = if stacked {
+        let title = wrap_performance_field(p, title, font.clone(), Color32::PLACEHOLDER, available);
+        let value = wrap_performance_field(p, caption, font, Color32::PLACEHOLDER, available);
+        let value_y = top + title.size().y + 3.0 * s;
+        (title, value, top, value_y)
+    } else {
+        let title_y = (normal_center - title_line.size().y * 0.5).max(0.0);
+        let value_y = (normal_center - value_line.size().y * 0.5).max(0.0);
+        (title_line, value_line, title_y, value_y)
+    };
+    let ink_bottom = (title_y + title.size().y).max(value_y + value.size().y);
+    let nominal_bottom = normal_center + line * 0.5;
+    let extension = if stacked {
+        ((ink_bottom + 2.0 * s - nominal_bottom) / s).ceil().max(0.0) * s
+    } else { 0.0 };
+    // Use actual galley extent for the clip, including a small point of
+    // rounding room. No guess from nominal font row-height alone.
+    let bottom = ink_bottom.max(nominal_bottom) + 0.5 * s;
+    let radius = SpMetrics::SLIDER_HANDLE_DIAMETER * s * 0.5;
+    let rail_y = (normal_center + extension + 28.0 * s).max(bottom + s + radius);
+    let legend = p.fonts_mut(|fonts| fonts.row_height(&w::font_bold(10.0 * s)));
+    let height = (76.0 + extension / s)
+        .max(((rail_y + radius + legend + s) / s).ceil());
+    PairedHeader { title, value, stacked, title_y, value_y, bottom, rail_y, height }
 }
 
 pub(crate) fn paired_performance_row_height(p: &Painter, width: f32, s: f32, title: &str, caption: &str) -> f32 {
     let s = primitives::sanitize_scale(s);
     let (left, right) = performance_rail_insets(width, s);
-    76.0 + stacked_performance_header(p, width - left - right, s, title, caption)
-        .map_or(0.0, |lines| performance_header_extension(p, s, &lines))
+    measure_paired_header(p, width - left - right, s, title, caption).height
 }
 
 /// The QAM performance rail uses the same header, complete track face and
@@ -683,45 +728,36 @@ pub(crate) fn paint_performance_slider(
     } else {
         paint_stock_performance_surface(&p, rect, focused, s);
     }
-    let extra = if let Some([title, value]) = stacked_performance_header(&p, width, s, title, caption) {
-        let extension = performance_header_extension(&p, s, &[title.clone(), value.clone()]) * s;
-        let top = header_y - header_h * 0.5;
-        let header_clip = Rect::from_min_max(pos2(left, rect.top()), pos2(right, single_bottom + extension))
-            .intersect(visible);
-        if header_clip.is_positive() {
-            let header = p.with_clip_rect(header_clip);
-            let value_y = top + title.size().y + 3.0 * s;
-            header.galley(pos2(left, top), title, title_ink);
-            header.galley(pos2(left, value_y), value, title_ink);
-        }
-        extension
-    } else {
-        let aside = if caption.is_empty() { 0.0 }
-            else { (paint::text_width(&p, caption, font.clone()) + 8.0 * s).min(width) };
-        let title_clip = Rect::from_min_max(pos2(left, rect.top()), pos2(right - aside, single_bottom))
+    let radius = 0.5 * SpMetrics::SLIDER_HANDLE_DIAMETER * s;
+    let (header_bottom, rail_y) = if caption.is_empty() {
+        // Stock overlay/choice rail geometry remains the existing one-line
+        // contract; only the paired FPS/Hz header has a measured value.
+        let title_clip = Rect::from_min_max(pos2(left, rect.top()), pos2(right, single_bottom))
             .intersect(visible);
         if title_clip.is_positive() {
             paint::line(&p.with_clip_rect(title_clip), pos2(left, header_y), Align2::LEFT_CENTER,
-                title, font.clone(), title_ink, (width - aside).max(0.0));
+                title, font, title_ink, width.max(0.0));
         }
-        let caption_left = right - aside + 4.0 * s;
-        let caption_clip = Rect::from_min_max(pos2(caption_left, rect.top()), pos2(right, single_bottom))
+        (single_bottom, (header_y + 28.0 * s).max(single_bottom + s + radius))
+    } else {
+        let header = measure_paired_header(&p, width, s, title, caption);
+        let header_clip = Rect::from_min_max(pos2(left, rect.top()), pos2(right, rect.top() + header.bottom))
             .intersect(visible);
-        if !caption.is_empty() && caption_clip.is_positive() {
-            paint::line(&p.with_clip_rect(caption_clip), pos2(right, header_y), Align2::RIGHT_CENTER,
-                caption, font, title_ink, right - caption_left);
+        if header_clip.is_positive() {
+            let hp = p.with_clip_rect(header_clip);
+            paint::line_galley(&hp, pos2(left, rect.top() + header.title_y), Align2::LEFT_TOP,
+                title, header.title, title_ink);
+            let (value_x, align) = if header.stacked { (left, Align2::LEFT_TOP) } else { (right, Align2::RIGHT_TOP) };
+            paint::line_galley(&hp, pos2(value_x, rect.top() + header.value_y), align,
+                caption, header.value, title_ink);
         }
-        0.0
+        (rect.top() + header.bottom, rect.top() + header.rail_y)
     };
-    let header_bottom = single_bottom + extra;
-
-    let radius = 0.5 * SpMetrics::SLIDER_HANDLE_DIAMETER * s;
     if width <= 2.0 * radius {
         return Rect::NOTHING;
     }
     let track_height = SpMetrics::SLIDER_TRACK_HEIGHT * s;
     let rail_clip_top = header_bottom + s;
-    let rail_y = (header_y + extra + 28.0 * s).max(rail_clip_top + radius);
     if rail_y + radius > rect.bottom() {
         return Rect::NOTHING;
     }
@@ -1256,8 +1292,9 @@ mod tests {
                     assert!((rail.right() - (row.right() - right)).abs() < 0.001);
                     let value_visible = out.shapes.iter().any(|draw| match &draw.shape {
                         Shape::Text(t) if t.galley.text() == caption => {
-                            let bounds = Rect::from_min_size(t.pos, t.galley.size());
-                            draw.clip_rect.expand(0.01).contains_rect(bounds) && bounds.bottom() < rail.top()
+                            let bounds = t.galley.rect.translate(t.pos.to_vec2());
+                            !t.galley.elided && draw.clip_rect.expand(0.01).contains_rect(bounds)
+                                && bounds.bottom() < rail.top()
                         }
                         _ => false,
                     });
@@ -1334,6 +1371,8 @@ mod tests {
                 assert!(wide.height() <= 45.0);
                 assert!(compact.height() > wide.height());
                 assert!(wide.reason_y + wide.reason.size().y < wide.height() * scale);
+                assert!(!wide.label.elided && !wide.reason.elided && !compact.reason.elided);
+                assert!(wide.reason_y >= wide.label_y + wide.label.size().y);
                 let rect = Rect::from_min_size(pos2(30.0, 40.0), vec2(299.0 * scale, wide.height() * scale));
                 wide.paint(ui.painter(), rect, icons::CLOCK, None, 1.0);
             }
