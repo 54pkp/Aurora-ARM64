@@ -195,6 +195,14 @@ pub(crate) enum RadioRequest {
 }
 
 impl RadioRequest {
+    fn affects_wifi(self) -> bool {
+        matches!(self, Self::Wifi(_) | Self::Airplane(_))
+    }
+
+    fn affects_bluetooth(self) -> bool {
+        matches!(self, Self::Bluetooth(_) | Self::Airplane(_))
+    }
+
     fn disables_wifi(self) -> bool {
         matches!(self, Self::Wifi(false) | Self::Airplane(true))
     }
@@ -399,7 +407,10 @@ pub struct Controls {
     pub unavailable: bool,
     pub loading: bool,
     pub radios: Radios,
+    /// Aggregate write interlock, not a reason to hide the other radio's readback.
     pub pending_radio: bool,
+    pending_wifi_radio: bool,
+    pending_bluetooth_radio: bool,
     pub radio_error: RadioError,
     pub app_streams: Vec<AppAudioStream>,
     pub(in crate::bigpicture) app_stream_backend: Option<StreamBackend>,
@@ -475,6 +486,14 @@ impl Controls {
 
     pub(in crate::bigpicture) fn qam_mixer_receipt(&self) -> Option<&QamMixerReceipt> {
         self.qam_mixer_receipt.as_ref()
+    }
+
+    pub(crate) fn wifi_read_pending(&self) -> bool {
+        self.wifi_busy || self.pending_wifi_radio
+    }
+
+    pub(super) fn bluetooth_read_pending(&self) -> bool {
+        self.pending_bluetooth_radio
     }
 
     /// This is distinct from the legacy AP picker/detail cache. A current
@@ -1884,9 +1903,9 @@ impl State {
         let (old_health, old_radios) = self.network_readback(now);
         if let Some(next) = new_radio {
             let radios = report.radios.expect("observed radios");
-            let wifi_changed = matches!(job.radio, Some(RadioRequest::Wifi(_) | RadioRequest::Airplane(_)))
+            let wifi_changed = job.radio.is_some_and(RadioRequest::affects_wifi)
                 || radios.wifi != old_radios.wifi || radios.wifi != RadioState::On;
-            let bt_changed = matches!(job.radio, Some(RadioRequest::Bluetooth(_) | RadioRequest::Airplane(_)))
+            let bt_changed = job.radio.is_some_and(RadioRequest::affects_bluetooth)
                 || radios.bluetooth != old_radios.bluetooth || radios.bluetooth != RadioState::On;
             // A late read cannot revoke a newer health observation. Cutovers
             // otherwise permanently retire earlier link or device evidence.
@@ -2532,7 +2551,12 @@ impl State {
         state.qam_route_generation = self.qam_route_generation;
         state.qam_output_receipt = self.qam_output_receipt.clone();
         state.radios = radios;
-        state.pending_radio = self.active.radio.is_some() || self.queued.radio.is_some();
+        for request in [self.active.radio, self.queued.radio].into_iter().flatten() {
+            state.pending_wifi_radio |= request.affects_wifi();
+            state.pending_bluetooth_radio |= request.affects_bluetooth();
+        }
+        state.pending_radio = state.pending_wifi_radio || state.pending_bluetooth_radio;
+        state.wifi_busy = self.active.wifi.is_some() || self.queued.wifi.is_some();
         state.radio_error = self.report.radio_error;
         if let Some(a) = &self.report.audio {
             state.current = Some(a.current.clone());
@@ -2593,24 +2617,21 @@ impl State {
                 receipt.outcome = QamMixerOutcome::RejectedStale;
             }
         }
+        let wifi_associated =
+            !state.unavailable && !state.wifi_read_pending() && status.health.wifi == Wifi::Connected;
         if let Some(w) = &self.report.wifi {
             state.wifi_networks = w.networks.clone();
             state.wifi_scan_epoch = self.wifi_scan_epoch;
             state.wifi_scan_device_ready = w.scan_device.is_some();
             state.saved_wifi = w.saved.clone();
-            if status.health.wifi == Wifi::Connected && self.active.radio.is_none() && self.queued.radio.is_none()
-                && self.active.wifi.is_none() && self.queued.wifi.is_none()
-            {
+            if wifi_associated {
                 state.wifi_detail = w.detail.clone();
             } else {
                 for profile in &mut state.saved_wifi { profile.active = false; }
                 for access_point in &mut state.wifi_networks { access_point.in_use = false; }
             }
         }
-        state.wifi_busy = self.active.wifi.is_some() || self.queued.wifi.is_some();
-        if !state.unavailable && !state.wifi_busy && !state.pending_radio
-            && status.health.wifi == Wifi::Connected
-        {
+        if wifi_associated {
             state.wifi_network_details = self.report.wifi.as_ref()
                 .and_then(|snap| snap.scoped_details.as_ref())
                 .filter(|(_, at)| now.saturating_duration_since(*at) < WIFI_DETAIL_VALID)
@@ -4650,6 +4671,120 @@ mod w32_radio_observation_tests {
         };
         state.active = Job::default();
         state.merge_network(&job, &mut report, at);
+    }
+
+    #[test]
+    fn w34_radio_pending_and_audio_loading_keep_unrelated_readbacks() {
+        use super::super::net_diag::HttpProxyState;
+
+        let now = Instant::now();
+        let mut state = State::default();
+        let both_on = radios(RadioState::On, RadioState::On);
+        receive(&mut state, now, Some(both_on), Some(linked(75)), None);
+        let detail = WifiConnectionDetail {
+            ssid: "synthetic-ap".into(),
+            ..Default::default()
+        };
+        state.report.wifi = Some(WifiSnapshot {
+            detail: Some(detail.clone()),
+            scoped_details: Some((
+                WifiNetworkDetails { detail, proxy: HttpProxyState::Automatic },
+                now,
+            )),
+            saved: vec![SavedWifiNetwork {
+                name: "synthetic-ap".into(),
+                uuid: "fixture-only".into(),
+                active: true,
+            }],
+            ..Default::default()
+        });
+        state.queued.read_audio = true;
+        let audio_only = state.cached_at(now);
+        assert!(audio_only.controls.loading);
+        assert_eq!(audio_only.header_wifi_readback(), (Some(75), false));
+        assert_eq!(audio_only.header_bluetooth_readback(), (true, true));
+        assert!(audio_only.header_radio_notice().is_none());
+
+        state.queued.radio = Some(RadioRequest::Bluetooth(false));
+        let bt_pending = state.cached_at(now);
+        assert!(bt_pending.controls.pending_radio); // global writes remain interlocked
+        assert!(!bt_pending.controls.wifi_read_pending());
+        assert!(bt_pending.controls.bluetooth_read_pending());
+        assert_eq!(bt_pending.header_wifi_readback(), (Some(75), false));
+        assert!(bt_pending.controls.wifi_detail.is_some());
+        assert!(bt_pending.controls.wifi_network_details().is_some());
+        assert!(bt_pending.controls.saved_wifi[0].active);
+        assert_eq!(bt_pending.effective_bluetooth_power(), BluetoothPower::Unknown);
+        assert_eq!(bt_pending.header_bluetooth_readback(), (false, false));
+        assert!(!bt_pending.bluetooth_detail().contains("synthetic-pad"));
+
+        state.queued.radio = None;
+        state.active.radio = Some(RadioRequest::Wifi(false));
+        let wifi_pending = state.cached_at(now);
+        assert!(wifi_pending.controls.pending_radio);
+        assert!(wifi_pending.controls.wifi_read_pending());
+        assert!(!wifi_pending.controls.bluetooth_read_pending());
+        assert_eq!(wifi_pending.header_wifi_readback(), (None, false));
+        assert!(wifi_pending.controls.wifi_detail.is_none());
+        assert!(wifi_pending.controls.wifi_network_details().is_none());
+        assert!(!wifi_pending.controls.saved_wifi[0].active);
+        assert_eq!(wifi_pending.header_bluetooth_readback(), (true, true));
+        assert!(wifi_pending.bluetooth_detail().contains("synthetic-pad"));
+    }
+
+    #[test]
+    fn w34_radio_airplane_masks_both_but_wifi_connection_work_masks_only_wifi() {
+        let now = Instant::now();
+        let mut state = State::default();
+        receive(
+            &mut state, now, Some(radios(RadioState::On, RadioState::On)), Some(linked(75)), None,
+        );
+        state.active.wifi = Some(WifiRequest::DisconnectActive);
+        let wifi_busy = state.cached_at(now);
+        assert!(!wifi_busy.controls.pending_radio && wifi_busy.controls.wifi_read_pending());
+        assert_eq!(wifi_busy.header_wifi_readback(), (None, false));
+        assert_eq!(wifi_busy.header_bluetooth_readback(), (true, true));
+        state.active.wifi = None;
+
+        for enabled in [true, false] {
+            state.active.radio = Some(RadioRequest::Airplane(enabled));
+            let airplane = state.cached_at(now);
+            assert!(airplane.controls.pending_radio && airplane.controls.wifi_read_pending());
+            assert!(airplane.controls.bluetooth_read_pending());
+            assert_eq!(airplane.header_wifi_readback(), (None, false));
+            assert_eq!(airplane.header_bluetooth_readback(), (false, false));
+        }
+    }
+
+    #[test]
+    fn w34_radio_pending_completion_respects_cutover_and_observation_expiry() {
+        let start = Instant::now();
+        let mut state = State::default();
+        let both_on = radios(RadioState::On, RadioState::On);
+        receive(&mut state, start, Some(both_on), Some(linked(75)), None);
+        state.active.radio = Some(RadioRequest::Wifi(true));
+        assert_eq!(state.cached_at(start).header_wifi_readback(), (None, false));
+        assert_eq!(state.cached_at(start).header_bluetooth_readback(), (true, true));
+
+        let readback = start + Duration::from_secs(1);
+        receive(&mut state, readback, Some(both_on), None, Some(RadioRequest::Wifi(true)));
+        let without_association = state.cached_at(readback);
+        assert!(!without_association.controls.pending_radio);
+        assert_eq!(without_association.header_wifi_readback(), (None, false));
+        assert_eq!(without_association.header_bluetooth_readback(), (true, true));
+
+        let refreshed = readback + Duration::from_secs(1);
+        receive(&mut state, refreshed, None, Some(linked(42)), None);
+        assert_eq!(state.cached_at(refreshed).header_wifi_readback(), (Some(42), false));
+
+        let expired = refreshed + NETWORK_OBSERVATION_VALID;
+        state.queued.radio = Some(RadioRequest::Bluetooth(false));
+        assert_eq!(state.cached_at(expired).header_wifi_readback(), (None, false));
+        state.queued.radio = None; // No readback arrived: the old device cannot reappear.
+        let timed_out = state.cached_at(expired);
+        assert_eq!(timed_out.header_wifi_readback(), (None, false));
+        assert_eq!(timed_out.header_bluetooth_readback(), (false, false));
+        assert_eq!(timed_out.effective_bluetooth_power(), BluetoothPower::Unknown);
     }
 
     #[test]

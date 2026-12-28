@@ -328,8 +328,7 @@ impl SystemStatus {
             self.wifi_known_disconnected())
     }
     pub(crate) fn header_bluetooth_readback(&self)->(bool,bool) {
-        if self.controls.loading || self.controls.pending_radio { return (false,false); }
-        let powered=self.bluetooth_active();
+        let powered = self.bluetooth_active();
         (powered,powered && self.health.bluetooth.connected_count()!=0)
     }
 
@@ -337,17 +336,15 @@ impl SystemStatus {
     /// results are not proof of disconnected/disabled hardware.
     pub(crate) fn header_radio_notice(&self) -> Option<String> {
         use super::controls::RadioError;
-        if self.controls.loading {
-            Some(t!("Loading…").into())
-        } else if self.controls.wifi_busy {
+        if self.controls.wifi_read_pending() {
             Some(t!("Wi-Fi operation pending").into())
-        } else if self.controls.pending_radio {
+        } else if self.controls.bluetooth_read_pending() {
             Some(t!("Operation pending").into())
         } else if self.controls.radio_error!=RadioError::None {
             Some(format!("{} · {}",t!("Radio"),t!("Unavailable")))
-        } else if self.health.wifi==Wifi::Connecting {
+        } else if self.visible_wifi_link() == Wifi::Connecting {
             Some(format!("{} · {}",t!("Wi-Fi"),t!("Connecting…")))
-        } else if self.health.wifi==Wifi::Unknown {
+        } else if self.visible_wifi_link() == Wifi::Unknown {
             Some(format!("{} · {}",t!("Wi-Fi"),t!("Unknown")))
         } else if self.effective_bluetooth_power()==BluetoothPower::Unknown {
             Some(format!("{} · {}",t!("Bluetooth"),t!("Unknown")))
@@ -357,7 +354,7 @@ impl SystemStatus {
     pub(crate) fn wifi_detail(&self) -> String {
         // A cached association is not proof that the user's current change
         // succeeded. Suppress stale SSID and signal until a new sample arrives.
-        let pending = self.controls.wifi_busy || self.controls.pending_radio;
+        let pending = self.controls.wifi_read_pending();
         let label = if pending {
             t!("Wi-Fi operation pending").to_string()
         } else { match self.visible_wifi_link() {
@@ -380,6 +377,9 @@ impl SystemStatus {
         if self.controls.unavailable {
             return BluetoothPower::Unavailable;
         }
+        if self.controls.bluetooth_read_pending() {
+            return BluetoothPower::Unknown;
+        }
         match self.controls.radios.bluetooth {
             super::controls::RadioState::On => BluetoothPower::On,
             super::controls::RadioState::Off => BluetoothPower::Off,
@@ -389,7 +389,7 @@ impl SystemStatus {
     }
 
     pub(crate) fn bluetooth_detail(&self) -> String {
-        if self.controls.pending_radio || self.controls.loading {
+        if self.controls.bluetooth_read_pending() {
             return t!("Operation pending").into();
         }
         match self.effective_bluetooth_power() {
