@@ -170,6 +170,10 @@ impl KeypadCell {
         }
     }
 
+    fn is_recovery_action(self) -> bool {
+        matches!(self, Self::Backspace | Self::Cancel)
+    }
+
     fn focusable(self, mode: PinInputMode, entered: usize, cooldown: bool) -> bool {
         match self {
             Self::SwitchMode | Self::Cancel => true,
@@ -266,24 +270,80 @@ impl PinClearBatch {
     }
 }
 
+/// Rendering can observe expiry between two input batches. Cooldown itself is
+/// owned by the controller; this only requires a fresh presentation/gesture.
+#[derive(Default)]
+struct PinCooldownReentry {
+    saw_cooldown: bool,
+    awaiting_neutral: bool,
+    neutral_frame: Option<u64>,
+}
+
+impl PinCooldownReentry {
+    fn observe_cooldown(&mut self) {
+        self.saw_cooldown = true;
+        self.awaiting_neutral = true;
+        self.neutral_frame = None;
+    }
+
+    /// (may enter on the repainted layout, rotate host input generation).
+    fn present(&mut self, frame: u64, cooldown: bool, neutral: bool) -> (bool, bool) {
+        if cooldown {
+            self.observe_cooldown();
+            // Keep ordinary Back/mode/focus navigation; the controller and
+            // disabled presentation still reject all PIN entry.
+            return (true, false);
+        }
+        let rotate = std::mem::take(&mut self.saw_cooldown);
+        if self.awaiting_neutral && neutral {
+            self.awaiting_neutral = false;
+            self.neutral_frame = Some(frame);
+        }
+        (!self.awaiting_neutral && self.neutral_frame != Some(frame), rotate)
+    }
+}
+
+/// A verified roster identity for the *return target* only. An unavailable
+/// shared library must not make two different verified families look equal.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PinFamilyView {
+    family_id: Option<u64>,
+    role: model::FamilyRole,
+}
+
+impl PinFamilyView {
+    fn current(state: &client::State) -> Option<Self> {
+        let owner = client::family::viewer(state)?;
+        let status = state.family.as_ref()?.as_ref().ok()?;
+        (state.online() && client::family::status_matches_viewer(owner, status)).then(|| Self {
+            family_id: status.family.as_ref().map(|family| family.id),
+            role: status.role,
+        })
+    }
+}
+
 /// The covered launcher focus is safe to retain only in this exact visit.
 #[derive(Clone, Copy)]
 struct PinReturnOrigin {
     session: Option<PinSessionScope>,
+    family: Option<PinFamilyView>,
     visit: u64,
     viewport: egui::ViewportId,
     focus: Option<Id>,
 }
 
 impl PinReturnOrigin {
-    fn still_covers(self, current: Self) -> bool {
+    fn same_visit(self, current: Self) -> bool {
         self.session.is_some()
             && self.session == current.session
+            && self.family == current.family
             && self.visit == current.visit
             && self.viewport == egui::ViewportId::ROOT
             && self.viewport == current.viewport
-            && self.focus.is_some()
-            && self.focus == current.focus
+    }
+
+    fn still_covers(self, current: Self) -> bool {
+        self.same_visit(current) && self.focus.is_some() && self.focus == current.focus
     }
 }
 
@@ -298,6 +358,7 @@ pub(crate) struct PinLockModal {
     opened_frame: Option<u64>,
     pending_presses: Vec<(Press, bool)>,
     clear_batch: PinClearBatch,
+    cooldown_reentry: PinCooldownReentry,
     feedback: Option<PinFeedback>,
     /// Display-only monotonic clock. Never used for PIN verification or cooldown.
     error_started_at: Option<std::time::Instant>,
@@ -305,6 +366,9 @@ pub(crate) struct PinLockModal {
     persist_path: Option<std::path::PathBuf>,
     status_notice: Option<&'static str>,
     bound_owner: Option<model::SteamId>,
+    /// Local presentation identity, not an unlock grant. Offline epoch zero
+    /// remains usable, but a replacement login cannot reuse a shown draft.
+    presented_login: Option<(model::SteamId, u64)>,
     mandatory: Option<MandatoryPinChallenge>,
     mandatory_input_fenced: bool,
     mandatory_release_frame: Option<u64>,
@@ -351,6 +415,7 @@ impl PinLockModal {
             opened_frame: None,
             pending_presses: Vec::new(),
             clear_batch: PinClearBatch::default(),
+            cooldown_reentry: PinCooldownReentry::default(),
             feedback: None,
             error_started_at: None,
             persist_to_disk: !cfg!(test),
@@ -359,6 +424,7 @@ impl PinLockModal {
             opener: None,
             return_origin: None,
             bound_owner: None,
+            presented_login: None,
             mandatory: None,
             mandatory_input_fenced: false,
             mandatory_release_frame: None,
@@ -620,6 +686,22 @@ impl PinLockModal {
         self.wipe_draft();
         self.pending_presses.clear();
         if self.mandatory.is_some() { PinModalOutcome::Pending } else { PinModalOutcome::Cancelled }
+    }
+
+    fn back_batch(&mut self, frame: u64, primary_down: bool) -> PinModalOutcome {
+        let outcome = self.handle_back();
+        if outcome == PinModalOutcome::Pending {
+            // Mandatory Back clears only. Claim the frame and any already
+            // started touch so no other producer can refill this draft.
+            self.clear_batch.claim(frame, primary_down);
+        }
+        outcome
+    }
+
+    fn accepts_presented_login(&mut self, owner: Option<model::SteamId>, epoch: u64) -> bool {
+        let Some(owner) = owner.filter(|owner| *owner != 0) else { return false };
+        let current = (owner, epoch);
+        *self.presented_login.get_or_insert(current) == current
     }
 
     fn accepts_session(&mut self, owner: Option<model::SteamId>, ctrl: &mut PinLockController) -> bool {
@@ -1110,14 +1192,24 @@ impl PinLockModal {
                 self.retire_entry();
                 return self.show_inner(bp, ui, f, ctrl, now_secs, false);
             }
-        } else if self.mandatory.is_some() || !self.accepts_session(owner, ctrl) {
+        } else if self.mandatory.is_some() || !self.accepts_session(owner, ctrl)
+            || !self.accepts_presented_login(owner, f.app.state.launch_epoch)
+        {
             self.retire_entry();
+            self.opener = None;
+            self.feedback = None;
+            self.status_notice = None;
+            bp.retire_pin_input();
+            bp.pin_pending_toast = None;
             bp.focus.current = None;
             bp.focus.by_pointer = false;
             return PinModalOutcome::Cancelled;
         }
         let covered = PinReturnOrigin {
             session: PinSessionScope::new(owner, f.app.state.launch_epoch),
+            // Cloud roster receipts do not operate the device PIN. They can
+            // only invalidate a bookmark to the previous Family view.
+            family: PinFamilyView::current(&f.app.state),
             visit: bp.page_focus_epoch,
             viewport: ui.ctx().viewport_id(),
             focus: bp.focus.current,
@@ -1130,16 +1222,17 @@ impl PinLockModal {
         // branch uses a generic title, so deliver the failure via its toast queue.
         self.queue_disabled_notice(outcome, &mut bp.pin_pending_toast);
         let settings_origin = self.opener.is_some();
+        let current = PinReturnOrigin {
+            visit: bp.page_focus_epoch,
+            focus: bp.focus.current,
+            ..covered
+        };
         if let Some((section, row)) = self.return_row(outcome)
+            && self.return_origin.is_some_and(|origin| origin.same_visit(current))
             && bp.page() == super::Page::Settings && bp.settings.restore_pin_row(section, row) {
             bp.focus.current = Some(row);
             bp.focus.by_pointer = false;
         } else if outcome == PinModalOutcome::Cancelled {
-            let current = PinReturnOrigin {
-                visit: bp.page_focus_epoch,
-                focus: bp.focus.current,
-                ..covered
-            };
             if settings_origin || !self.return_origin.take().is_some_and(|saved| saved.still_covers(current)) {
                 // A vanished opener or a changed visit must not restore an old ID.
                 bp.focus.current = None;
@@ -1177,7 +1270,8 @@ impl PinLockModal {
         armed = current_armed;
         if released { ctx.request_repaint(); }
 
-        // Refresh cooldown countdown feedback and request 1 Hz repaint while cooling down.
+        // The controller remains the only authority for the countdown. Repaint
+        // it independently from the UI-only fresh-input boundary on expiry.
         let cooldown_secs = if matches!(self.purpose, PinModalPurpose::ConfigureNew) {
             0
         } else {
@@ -1189,10 +1283,23 @@ impl PinLockModal {
             });
             ctx.request_repaint_after(std::time::Duration::from_millis(500));
         } else if matches!(self.feedback, Some(PinFeedback::Cooldown { .. })) {
+            // A cooldown can start during dispatch and expire before the
+            // next paint (e.g. suspend). The old status is still a witness.
+            self.cooldown_reentry.observe_cooldown();
             self.feedback = None;
         }
 
-        self.keep_focus_visible(cooldown_secs > 0);
+        let (entry_ready, rotate_input) = self.cooldown_reentry.present(
+            frame_nr, cooldown_secs > 0, armed && neutral && self.pending_presses.is_empty(),
+        );
+        if rotate_input {
+            bp.retire_pin_input();
+        }
+        if rotate_input || self.cooldown_reentry.neutral_frame == Some(frame_nr) {
+            ctx.request_repaint();
+        }
+        let input_locked = cooldown_secs > 0 || !entry_ready;
+        self.keep_focus_visible(input_locked);
         let nav_policy = ctx
             .data(|d| d.get_temp::<nav_sound::PlaybackPolicy>(Id::unique("aurora_nav_sound_policy")))
             .unwrap_or(nav_sound::PlaybackPolicy {
@@ -1209,12 +1316,10 @@ impl PinLockModal {
         if armed && (mandatory_quick_cancel || pin_cancel_pressed(&presses, ctx.input(|i| i.key_pressed(egui::Key::Escape)))) {
             nav_sound::play_with_policy(Cue::Back, nav_policy);
             ctx.request_repaint();
-            let outcome = self.handle_back();
+            let outcome = self.back_batch(frame_nr, ctx.input(|i| i.pointer.primary_down()));
             if outcome == PinModalOutcome::Cancelled { return outcome; }
-            // Mandatory Back clears, but never returns before drawing the
-            // cover or allows another press/pointer/keyboard event in this batch.
-            self.clear_batch.claim(frame_nr, ctx.input(|i| i.pointer.primary_down()));
-            self.keep_focus_visible(cooldown_secs > 0);
+            // Mandatory Back clears but never removes the cover.
+            self.keep_focus_visible(input_locked);
             presses.clear();
             armed = false;
         }
@@ -1229,15 +1334,23 @@ impl PinLockModal {
         let footer_id = Id::new(("bp-pin-footer", opened_frame,
             std::mem::discriminant(&self.input_mode), self.pin_layout().1,
             ctx.viewport_id(), ctx.pixels_per_point().to_bits()));
-        let (clear_clicked, footer_cancel) = footer_targets.map_or((false, false), |(clear, cancel)| (
+        let (clear_clicked, footer_back) = footer_targets.map_or((false, false), |(clear, back)| (
             pin_footer_clicked(ui, clear, footer_id.with("clear"), pointer_armed),
-            self.mandatory.is_none()
-                && pin_footer_clicked(ui, cancel, footer_id.with("cancel"), pointer_armed),
+            pin_footer_clicked(ui, back, footer_id.with("back"), pointer_armed),
         ));
+        if footer_back {
+            nav_sound::play_with_policy(Cue::Back, nav_policy);
+            ctx.request_repaint();
+            let outcome = self.back_batch(frame_nr, primary_down);
+            if outcome == PinModalOutcome::Cancelled { return outcome; }
+            self.keep_focus_visible(input_locked);
+            presses.clear();
+            armed = false;
+        }
         let clear_requested = ctx.input(|i| pin_clear_requested(armed, clear_clicked, &i.events));
         // Drawing may report an otherwise reviewed layout even with pointer
         // dispatch disabled. It never grants affirmative input to a clear batch.
-        let pointer_armed = pointer_armed && !clear_requested;
+        let pointer_armed = armed && pointer_armed && !clear_requested;
         let steam = bp.is_steam_skin();
         let reduced_motion = paint::is_reduced_motion_ctx(&ctx) || f.app.prefs.bigpicture_instant_menus;
         let shake = self.error_animation(std::time::Instant::now(), reduced_motion);
@@ -1258,16 +1371,18 @@ impl PinLockModal {
         } else { 0.0 };
         let steam_view = if steam {
             use super::steam_ui::modals::{PinHostEntrance, PinModalViewSpec, draw_pin_modal};
-            let feedback = self.display_steam_feedback(
-                palette.destructive_accent, palette.accent_blue, palette.body_text,
-            );
+            let feedback = if entry_ready {
+                self.display_steam_feedback(palette.destructive_accent, palette.accent_blue, palette.body_text)
+            } else {
+                Some((t!("Release controls to continue.").to_owned(), palette.body_text))
+            };
             let spec = PinModalViewSpec {
                 purpose: self.purpose,
                 confirm_second_stage: matches!(&self.stage, ConfigureStage::ConfirmSecond { .. }),
                 input_mode: self.input_mode,
                 entered_len: self.digits.len(),
                 focused_cell: self.focus,
-                locked_out: cooldown_secs > 0,
+                locked_out: input_locked,
                 feedback: feedback.as_ref().map(|(text, color)| (text.as_str(), *color)),
                 error_shake_elapsed_secs: shake,
                 family: bp.active_glyph_family(bp.effective_pad_mode(f.app.prefs.bigpicture_hints)),
@@ -1276,10 +1391,10 @@ impl PinLockModal {
                 opened_frame, active: !bp.chat_input_blocked, allow_motion: !reduced_motion, feedback_scroll,
             }))
         } else { None };
-        if footer_cancel || steam_view.is_some_and(|(e, _)| e.dismissed_outside || e.clicked_cell == Some(KeypadCell::Cancel)) {
+        if steam_view.is_some_and(|(e, _)| e.dismissed_outside || e.clicked_cell == Some(KeypadCell::Cancel)) {
             nav_sound::play_with_policy(Cue::Back, nav_policy);
             ctx.request_repaint();
-            return self.handle_back();
+            return self.back_batch(frame_nr, primary_down);
         }
         let layout_reviewed = |modal: &Self| modal.pin_layout() == painted_layout
             && steam_view.as_ref().is_none_or(|(_, ready)| *ready);
@@ -1293,14 +1408,26 @@ impl PinLockModal {
         // All producers share the same claim: discard this already drained
         // controller queue and the raw keyboard batch rather than replaying
         // input onto the cleared draft or another stage on a repeated pass.
-        let armed = self.clear_batch.accepts_input(frame_nr, armed);
-        for (press, _) in presses.into_iter().filter(|_| armed) {
+        let mut armed = self.clear_batch.accepts_input(frame_nr, armed);
+        for (press, _) in presses {
+            if !armed { break; }
             // In Numeric mode A acts on the displayed focused cell, not a
             // different one reached earlier in this drained input batch.
             let focus_reviewed = steam_pin_focus_reviewed(steam, press, self.input_mode, painted_focus, self.focus);
-            let (outcome, cue) = self.apply_presented_press(
-                press, layout_reviewed(self) && focus_reviewed, ctrl, now_secs,
-            );
+            let reviewed = entry_ready && layout_reviewed(self) && focus_reviewed;
+            if reviewed && matches!((press, self.input_mode, self.focus),
+                (Press::A, PinInputMode::Numeric, KeypadCell::Cancel))
+            {
+                let outcome = self.back_batch(frame_nr, primary_down);
+                nav_sound::play_with_policy(Cue::Back, nav_policy);
+                ctx.request_repaint();
+                if outcome == PinModalOutcome::Cancelled { return outcome; }
+                // The displayed Cancel is Clear for a mandatory challenge;
+                // do not run the rest of the queue or raw keyboard/pointer.
+                armed = false;
+                break;
+            }
+            let (outcome, cue) = self.apply_presented_press(press, reviewed, ctrl, now_secs);
             if steam { ctx.request_repaint(); }
             if let Some(c) = cue {
                 nav_sound::play_with_policy(c, nav_policy);
@@ -1314,14 +1441,14 @@ impl PinLockModal {
         // Delete was handled before any routing. Continue to ignore key
         // repeat and preserve standalone Backspace even while unreviewed.
         if armed {
-            let reviewed = layout_reviewed(self);
+            let reviewed = entry_ready && layout_reviewed(self);
             let cues = ctx.input(|i| self.apply_keyboard_edits(&i.events, reviewed, ctrl, now_secs));
             for cue in cues {
                 nav_sound::play_with_policy(cue, nav_policy);
                 ctx.request_repaint();
             }
         }
-        self.keep_focus_visible(self.is_in_cooldown(ctrl, now_secs));
+        self.keep_focus_visible(!entry_ready || self.is_in_cooldown(ctrl, now_secs));
 
         ui.painter().rect_filled(footer, CornerRadius::ZERO, f.t.surface);
         if let Some((clear, cancel)) = footer_targets {
@@ -1340,8 +1467,12 @@ impl PinLockModal {
             // Hardware may already have switched the page. A pointer intent
             // from that previous layout must not affect the new one.
             let mut events = if self.pin_layout() == painted_layout { events } else { Default::default() };
-            if !pointer_active || self.focus != painted_focus {
+            if !pointer_active || self.focus != painted_focus || !entry_ready {
                 events.hovered_cell = None;
+            }
+            if !entry_ready {
+                events.clicked_quick_key = None;
+                events.clicked_cell = events.clicked_cell.filter(|cell| cell.is_recovery_action());
             }
             let (outcome, cue) = self.apply_steam_pin_pointer(events, armed, ctrl, now_secs);
             if let Some(cue) = cue {
@@ -1458,7 +1589,8 @@ impl PinLockModal {
         y = dots_y + dot_r + 12.0 * s;
 
         // Feedback line (wrong attempts remaining / cooldown countdown / confirm mismatch / saved notice).
-        let feedback_text = self.display_feedback(danger, accent, body_fg);
+        let feedback_text = if entry_ready { self.display_feedback(danger, accent, body_fg) }
+            else { Some((t!("Release controls to continue.").to_owned(), body_fg)) };
         if let Some((msg, col)) = feedback_text {
             paint::line(
                 &p,
@@ -1473,7 +1605,7 @@ impl PinLockModal {
         y += 28.0 * s;
 
         let cell_radius = CornerRadius::same(if steam { 6 } else { 10 });
-        let locked_out = cooldown_secs > 0;
+        let locked_out = input_locked;
         let mut clicked_cell: Option<KeypadCell> = None;
         let mut clicked_quick_key: Option<PinInputKey> = None;
 
@@ -1742,7 +1874,7 @@ impl PinLockModal {
             return PinModalOutcome::Pending;
         }
 
-        if let Some(cell) = clicked_cell {
+        if let Some(cell) = clicked_cell.filter(|cell| entry_ready || cell.is_recovery_action()) {
             let (outcome, cue) = self.activate_cell(cell, ctrl, now_secs);
             if let Some(c) = cue {
                 nav_sound::play_with_policy(c, nav_policy);
@@ -2691,6 +2823,7 @@ mod tests {
     fn w36_pin_return_focus_is_limited_to_same_signed_visit_and_existing_row() {
         let origin = PinReturnOrigin {
             session: PinSessionScope::new(Some(7), 2),
+            family: Some(PinFamilyView { family_id: Some(13), role: model::FamilyRole::Adult }),
             visit: 4,
             viewport: egui::ViewportId::ROOT,
             focus: Some(Id::new("synthetic-origin")),
@@ -2700,12 +2833,95 @@ mod tests {
             PinReturnOrigin { session: None, ..origin },
             PinReturnOrigin { session: PinSessionScope::new(Some(7), 3), ..origin },
             PinReturnOrigin { session: PinSessionScope::new(Some(8), 2), ..origin },
+            PinReturnOrigin {
+                family: Some(PinFamilyView { family_id: Some(14), role: model::FamilyRole::Child }),
+                ..origin
+            },
             PinReturnOrigin { visit: 5, ..origin },
             PinReturnOrigin { viewport: egui::ViewportId::from_hash_of("synthetic-secondary"), ..origin },
             PinReturnOrigin { focus: None, ..origin },
             PinReturnOrigin { focus: Some(Id::new("unrelated-row")), ..origin },
         ] {
             assert!(!origin.still_covers(other));
+        }
+    }
+
+    #[test]
+    fn w38_pin_display_rearms_only_after_expiry_and_a_neutral_frame() {
+        let mut gate = PinCooldownReentry::default();
+        assert_eq!(gate.present(10, false, true), (true, false));
+        assert_eq!(gate.present(11, true, false), (true, false));
+        // First expired frame may have a held touch or queued keys.
+        assert_eq!(gate.present(12, false, false), (false, true));
+        assert_eq!(gate.present(13, false, true), (false, false));
+        assert_eq!(gate.present(13, false, true), (false, false));
+        assert_eq!(gate.present(14, false, false), (true, false));
+        // No intermediate repaint if the controller cooled down in sleep.
+        gate.observe_cooldown();
+        assert_eq!(gate.present(90, false, true), (false, true));
+        assert_eq!(gate.present(91, false, false), (true, false));
+    }
+
+    #[test]
+    fn w38_pin_presentation_cannot_adopt_new_login_or_the_previous_family_bookmark() {
+        let mut old = PinLockModal::open(PinModalPurpose::Unlock, 0);
+        assert!(old.accepts_presented_login(Some(7), 3));
+        assert!(old.accepts_presented_login(Some(7), 3));
+        assert!(!old.accepts_presented_login(Some(7), 4));
+        assert!(!old.accepts_presented_login(Some(9), 3));
+        assert!(!old.accepts_presented_login(None, 3));
+        let mut fresh = PinLockModal::open(PinModalPurpose::Unlock, 0);
+        assert!(fresh.accepts_presented_login(Some(7), 4));
+        assert!(!fresh.accepts_presented_login(Some(7), 3));
+
+        let old = PinReturnOrigin {
+            session: PinSessionScope::new(Some(7), 4),
+            family: Some(PinFamilyView { family_id: Some(13), role: model::FamilyRole::Adult }),
+            visit: 8,
+            viewport: egui::ViewportId::ROOT,
+            focus: None,
+        };
+        let moved = PinReturnOrigin {
+            family: Some(PinFamilyView { family_id: Some(14), role: model::FamilyRole::Child }),
+            ..old
+        };
+        assert!(old.same_visit(old));
+        assert!(!old.same_visit(moved));
+        assert!(!old.same_visit(PinReturnOrigin { visit: 9, ..old }));
+        assert!(!old.same_visit(PinReturnOrigin {
+            family: Some(PinFamilyView { family_id: Some(13), role: model::FamilyRole::Child }),
+            ..old
+        }));
+    }
+
+    #[test]
+    fn w38_pin_footer_back_has_one_visible_hit_at_supported_scales() {
+        let screen = Rect::from_min_size(pos2(0., 0.), vec2(560., 380.));
+        for (scale, armed) in [(1.0, true), (1.25, true), (1.42, true), (1.5, true), (1.5, false)] {
+            let ctx = egui::Context::default();
+            let (_, footer) = clear_control_layout(screen, scale);
+            let (clear, back) = pin_footer_targets(footer, scale).unwrap();
+            let pos = back.center();
+            let button = |pressed| egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            };
+            let frame = |events| {
+                let mut hits = (false, false);
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), focused: true, events, ..Default::default()
+                }, |ui| {
+                    hits = (
+                        pin_footer_clicked(ui, clear, Id::new("fixture-clear"), armed),
+                        pin_footer_clicked(ui, back, Id::new("fixture-back"), armed),
+                    )
+                });
+                out.textures_delta.clear();
+                hits
+            };
+            assert_eq!(frame(vec![]), (false, false));
+            assert_eq!(frame(vec![egui::Event::PointerMoved(pos), button(true)]), (false, false));
+            assert_eq!(frame(vec![button(false)]), (false, armed));
+            assert_eq!(frame(vec![]), (false, false));
         }
     }
 
