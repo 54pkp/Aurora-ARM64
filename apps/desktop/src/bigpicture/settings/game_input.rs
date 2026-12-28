@@ -296,6 +296,48 @@ pub(in crate::bigpicture) fn virtual_target(app_id: model::AppId) -> EmulatedDev
         .resolved_target(app_id, system_default)
 }
 
+// The properties selector has a deliberately narrow single-line value well.
+// Keep its status short; the adjacent, independently wrapping description
+// carries the precise resolved target, scope, capabilities and write failure.
+fn format_target_property_readout(
+    override_target: Option<EmulatedDevice>, global_target: EmulatedDevice, save_failed: bool,
+) -> (&'static str, String) {
+    let target = override_target.unwrap_or(global_target);
+    let value = override_target.map(EmulatedDevice::label).unwrap_or_else(|| t!("Global settings"));
+    let mut detail = format!("{}\n{}", format_target_row_value(override_target, global_target),
+        target_capability_summary(target));
+    let hint = target_capability_hint(target);
+    if !detail.contains(hint) {
+        detail.push('\n');
+        detail.push_str(hint);
+    }
+    if save_failed {
+        detail = format!("{}\n{detail}", t!("Could not save the controller setting. The previous mapping is still active."));
+    }
+    (value, detail)
+}
+
+/// Both parts are derived from one snapshot of the effective controller policy.
+/// The shorter row never claims saving succeeded or hides the resolved target.
+pub(in crate::bigpicture) fn virtual_target_property_readout(app_id: model::AppId) -> (&'static str, String) {
+    let system_default = armada_default_target();
+    let guard = virtual_store().lock().unwrap_or_else(|e| e.into_inner());
+    let override_target = guard.per_game_target_override(app_id);
+    let global_target = guard.effective_global_target(system_default);
+    drop(guard);
+    format_target_property_readout(override_target, global_target, game_save_failed(app_id))
+}
+
+/// Use the ordinary properties description font and unrestricted wrapping.
+/// The caller reserves the measured height (not a fixed single-line row).
+pub(in crate::bigpicture) fn layout_target_property_detail(
+    painter: &egui::Painter, detail: String, scale: f32, width: f32,
+) -> std::sync::Arc<egui::Galley> {
+    use crate::bigpicture::steam_skin::{SpPalette, SpTypography};
+    painter.layout(detail, ui::widgets::font(SpTypography::FIELD_DESC * scale),
+        SpPalette::GREYNEUTRAL_12, width)
+}
+
 pub(in crate::bigpicture) fn virtual_target_row_value(app_id: model::AppId) -> String {
     let system_default = armada_default_target();
     let guard = virtual_store().lock().unwrap_or_else(|e| e.into_inner());
@@ -1191,6 +1233,7 @@ mod tests {
             return;
         }
         let mut categories = std::collections::BTreeSet::new();
+        let layout_ctx = egui::Context::default();
         for lang in i18n::Lang::ALL {
             i18n::set_language(lang);
             let category = t!("Controller");
@@ -1199,6 +1242,44 @@ mod tests {
                 let value = format!("{category}: {} ({})", target.label(), target.inputplumber_target_id());
                 assert_eq!(format_target_row_value(Some(target), EmulatedDevice::DeckUhid), value);
                 assert_eq!(format_target_row_value(None, target), t!("Follow global ({target})", target = value));
+                for (choice, global, short) in [
+                    (Some(target), EmulatedDevice::DeckUhid, target.label()),
+                    (None, target, t!("Global settings")),
+                ] {
+                    let (status, detail) = format_target_property_readout(choice, global, false);
+                    assert_eq!(status, short);
+                    assert!(!status.contains(target.inputplumber_target_id()));
+                    assert!(detail.contains(&format_target_row_value(choice, global)));
+                    assert!(detail.contains(&target_capability_summary(target)));
+                    assert!(detail.contains(target_capability_hint(target)));
+                    let failure = t!("Could not save the controller setting. The previous mapping is still active.");
+                    assert!(!detail.contains(failure));
+                    let (failed_status, failed_detail) = format_target_property_readout(choice, global, true);
+                    assert_eq!(failed_status, status);
+                    assert_eq!(failed_detail, format!("{failure}\n{detail}"));
+                    // Same measured, unlimited-wrap galley used by the actual
+                    // properties body; verify narrow and normal logical widths
+                    // and UI scale, including the failure's longer first line.
+                    let mut out = layout_ctx.run_ui(egui::RawInput::default(), |ui| {
+                        use crate::bigpicture::steam_skin::{SpPalette, SpTypography};
+                        for scale in [1.0, 1.25, 1.42, 1.5] {
+                            let value = ui.painter().layout_no_wrap(status.to_owned(),
+                                ui::widgets::font(SpTypography::FIELD_LABEL * scale), SpPalette::FIELD_LABEL);
+                            // 250 logical px well minus its label/glyph padding.
+                            assert!(value.size().x <= 202.0 * scale, "short status: {status}");
+                            let wide = layout_target_property_detail(ui.painter(), failed_detail.clone(), scale, 1007.0 * scale);
+                            let narrow = layout_target_property_detail(ui.painter(), failed_detail.clone(), scale, 200.0 * scale);
+                            for galley in [&wide, &narrow] {
+                                assert!(!galley.elided);
+                                assert_eq!(galley.text(), failed_detail.as_str());
+                                assert!(galley.rows.len() >= failed_detail.lines().count());
+                                assert!(galley.size().y.is_finite() && galley.size().y > 0.0);
+                            }
+                            assert!(narrow.size().y >= wide.size().y);
+                        }
+                    });
+                    out.textures_delta.clear();
+                }
             }
         }
     }

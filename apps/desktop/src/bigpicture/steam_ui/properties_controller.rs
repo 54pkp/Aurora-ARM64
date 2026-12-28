@@ -151,30 +151,42 @@
         use crate::bigpicture::settings::game_input;
         use client::pads::emulation::FaceButtonLayout;
         let busy = op_busy || running || launch_pending || f.app.state.launching == Some(id);
-        let target = game_input::virtual_target(id);
-        let target_value = game_input::virtual_target_row_value(id);
-        let gyro = game_input::target_capability_hint(target);
+        let (target_value, target_detail) = game_input::virtual_target_property_readout(id);
         let target_act = if busy {
             let h = if odin_body { card_detail_h } else { row_h };
             let r = Rect::from_min_size(pos2(left, y), vec2(width, h));
-            y += h + if odin_body { card_gap } else { 0.0 };
+            y += h;
             paint_locked_property(ui, &mut bp.focus, Id::unique(("properties-controller-target", id)),
                 r, clip, t!("Virtual controller target"), t!("Busy"), odin_body, s);
             false
         } else if odin_body {
-            let r = Rect::from_min_size(pos2(left, y), vec2(width, card_detail_h));
-            y += card_detail_h + card_gap;
+            let r = Rect::from_min_size(pos2(left, y), vec2(width, card_single_h));
+            y += card_single_h;
             paint_properties_card_dropdown(
                 ui, &mut bp.focus, Id::unique(("properties-controller-target", id)), r, clip,
-                t!("Virtual controller target"), Some(gyro), &target_value, s,
+                t!("Virtual controller target"), None, target_value, s,
             )
         } else {
             let r = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
             y += row_h;
             primitives::sp_row_action(ui, &mut bp.focus, Id::unique(("properties-controller-target", id)),
                 r, clip, t!("Virtual controller target"),
-                Some(gyro), Some(&target_value), false, s).activated
+                None, Some(target_value), false, s).activated
         };
+        // The target ID, capabilities and failure text are not an action or a
+        // narrow dropdown value. Measure every wrapped row, even when scrolled
+        // off-screen, so the next control and content height follow the text.
+        let detail_pad = (12.0 * s).min(width * 0.08);
+        let detail_w = (width - 2.0 * detail_pad).max(1.0);
+        let detail_ink = SpPalette::GREYNEUTRAL_12;
+        let detail_galley = game_input::layout_target_property_detail(ui.painter(), target_detail, s, detail_w);
+        let detail_rect = Rect::from_min_size(pos2(left + detail_pad, y + 4.0 * s),
+            vec2(detail_w, detail_galley.size().y));
+        let detail_clip = clip.intersect(detail_rect);
+        if detail_clip.is_positive() {
+            ui.painter().with_clip_rect(detail_clip).galley(detail_rect.min, detail_galley, detail_ink);
+        }
+        y = detail_rect.bottom() + if odin_body { card_gap } else { 6.0 * s };
         if target_act && !busy {
             let before = game_input::per_game_virtual_target_override(id);
             if game_input::cycle_virtual_target_with_global(id,1) == before {
