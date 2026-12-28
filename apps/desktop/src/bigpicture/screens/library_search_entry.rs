@@ -3569,7 +3569,11 @@ mod re5_search_geometry_tests {
             out.textures_delta.clear();
             let (paint, clip) = out.shapes.iter().find_map(|shape| {
                 if let egui::Shape::Text(text) = &shape.shape {
-                    (text.galley.job.text == title).then_some((text, shape.clip_rect))
+                    // Production deliberately trims decorative leading and
+                    // trailing whitespace, as the missing-art state test also
+                    // requires. Identify the exact normalized title, not a
+                    // nonexistent padded Galley.
+                    (text.galley.job.text == title.trim()).then_some((text, shape.clip_rect))
                 } else { None }
             }).expect("real missing header text");
             assert!(paint.galley.elided && paint.galley.rows.len() == 2);

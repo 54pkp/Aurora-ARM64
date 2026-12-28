@@ -145,47 +145,82 @@ fn level_rect_scaled(screen: Rect, toast_anchor: Align2, text_factor: f32) -> Op
 fn paint_level_text(p: &egui::Painter, area: Rect, cy: f32, label: &str, value: &str,
     font: FontId, color: egui::Color32, numeric: bool)
 {
-    if !area.is_positive() || !area.is_finite() { return; }
+    if !area.is_positive() || !area.is_finite() || !font.size.is_finite() || font.size <= 0.0 { return; }
     let gap = 5.0;
-    let full_value = p.layout_no_wrap(value.to_owned(), font.clone(), color);
-    let budget = area.width() * 0.56;
-    let mut value_font = font.clone();
-    if numeric && full_value.size().x > budget {
-        value_font.size = (font.size * budget / full_value.size().x).max(7.0).min(font.size);
-    }
-    let mut value_galley = p.layout_no_wrap(value.to_owned(), value_font.clone(), color);
-    // All current numeric readings have at most four characters. If an
-    // extremely small surface cannot fit even the minimum font, withhold
-    // it rather than paint a prefix or suffix with a different meaning.
-    if numeric && value_galley.size().x > budget {
-        value_galley = p.layout_no_wrap("--".to_owned(), value_font, color);
-    }
-    if !numeric && value_galley.size().x > budget {
+    // Layout at the actual painter/DPR: font hinting rounds glyphs to
+    // physical pixels, so a single proportional estimate is not a fit proof.
+    let ink_bounds = |g: &egui::Galley| {
+        if g.mesh_bounds.is_positive() { g.rect.union(g.mesh_bounds) } else { g.rect }
+    };
+    let fits = |g: &egui::Galley, width: f32| {
+        let r = ink_bounds(g);
+        r.width() <= width && r.height() <= area.height() && !g.elided
+    };
+    let preferred = area.width() * 0.56;
+    let mut budget = preferred;
+    let mut value_galley = p.layout_no_wrap(value.to_owned(), font.clone(), color);
+    if numeric {
+        let fit_numeric = |width: f32| {
+            let min_size = 7.0_f32.min(font.size);
+            let step = (1.0 / p.pixels_per_point().max(1.0)).max(0.25);
+            let mut size = font.size;
+            loop {
+                let mut f = font.clone();
+                f.size = size;
+                let galley = p.layout_no_wrap(value.to_owned(), f, color);
+                if fits(&galley, width) { return Some(galley); }
+                if size <= min_size { return None; }
+                let rect = ink_bounds(&galley);
+                let ratio = (width / rect.width().max(1.0))
+                    .min(area.height() / rect.height().max(1.0));
+                // Always progress even if the next hinted face has the same
+                // advance. Re-measure after every change, never paint a fake
+                // unavailable value for a known numeric reading.
+                size = (size * ratio).min(size - step).max(min_size);
+            }
+        };
+        if let Some(galley) = fit_numeric(preferred) {
+            value_galley = galley;
+        } else {
+            // On exceptionally narrow cards the truthful value takes
+            // precedence over the optional descriptive label.
+            budget = area.width();
+            let Some(galley) = fit_numeric(budget) else { return; };
+            value_galley = galley;
+        }
+    } else if ink_bounds(&value_galley).width() > budget {
         let mut job = egui::text::LayoutJob::simple(value.to_owned(), font.clone(), color, budget);
         job.wrap.max_rows = 1;
         job.wrap.break_anywhere = true;
         job.wrap.overflow_character = Some('…');
         value_galley = p.layout_job(job);
     }
-    let value_w = value_galley.size().x;
-    if value_w > budget || value_galley.size().y > area.height() { return; }
+    let value_bounds = ink_bounds(&value_galley);
+    let value_w = value_bounds.width();
+    if value_w > budget || value_bounds.height() > area.height() { return; }
     let split = area.right() - value_w;
     let label_budget = (split - area.left() - gap).max(0.0);
     let mut label_galley = p.layout_no_wrap(label.to_owned(), font.clone(), color);
-    if label_galley.size().x > label_budget {
+    if ink_bounds(&label_galley).width() > label_budget && label_budget > 0.0 {
         let mut job = egui::text::LayoutJob::simple(label.to_owned(), font, color, label_budget);
         job.wrap.max_rows = 1;
         job.wrap.break_anywhere = true;
         job.wrap.overflow_character = Some('…');
         label_galley = p.layout_job(job);
     }
+    let label_bounds = ink_bounds(&label_galley);
+    let pos = |left: f32, bounds: Rect| {
+        let half = bounds.height() * 0.5;
+        pos2(left, cy.max(area.top() + half).min(area.bottom() - half) - half)
+            - bounds.min.to_vec2()
+    };
     let p = p.with_clip_rect(area);
-    if label_galley.size().x <= label_budget && label_galley.size().y <= area.height() {
-        p.galley(pos2(area.left(), cy - label_galley.size().y * 0.5) - label_galley.rect.min.to_vec2(),
-            label_galley, color);
+    if label_budget > 0.0 && label_bounds.width() <= label_budget
+        && label_bounds.height() <= area.height()
+    {
+        p.galley(pos(area.left(), label_bounds), label_galley, color);
     }
-    p.galley(pos2(split, cy - value_galley.size().y * 0.5) - value_galley.rect.min.to_vec2(),
-        value_galley, color);
+    p.galley(pos(split, value_bounds), value_galley, color);
 }
 
 impl LevelHud {
@@ -525,6 +560,8 @@ mod tests {
                 assert!(clipped.clip_rect.expand(0.5).contains_rect(rect));
                 if text.galley.text() == "100%" {
                     assert!(!text.galley.elided);
+                    assert!(text.galley.num_vertices > 0);
+                    assert!(area.expand(0.5).contains_rect(text.visual_bounding_rect()));
                     found = true;
                 } else {
                     assert_ne!(text.galley.text(), "00%");
