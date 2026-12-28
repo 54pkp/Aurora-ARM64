@@ -8,36 +8,6 @@ use std::collections::BTreeMap;
 
 pub(crate) mod reader;
 
-/// Voice permission is independent of the legacy visual screen-reader hints.
-/// Store it inside the existing opaque JSON map so old struct literals and
-/// future sibling settings keep their exact persistence format.
-const READER_SETTINGS_KEY: &str = "screen_reader_settings";
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ReaderSettings {
-    pub(crate) enabled: bool,
-    pub(crate) volume: u8,
-    pub(crate) rate: u8,
-    pub(crate) pitch: u8,
-}
-
-impl Default for ReaderSettings {
-    fn default() -> Self {
-        Self { enabled: false, volume: 80, rate: 50, pitch: 50 }
-    }
-}
-
-impl ReaderSettings {
-    fn bounded(self) -> Self {
-        Self {
-            enabled: self.enabled,
-            volume: self.volume.min(100),
-            rate: self.rate.min(100),
-            pitch: self.pitch.min(100),
-        }
-    }
-}
-
 /// Resolves **fixed** labels requested for a specific language. Production UI
 /// calls use the normal `t!` lookup. The i18n crate only exposes the current
 /// language; compatibility accessors (some of them const) must not mutate it.
@@ -118,6 +88,36 @@ macro_rules! label_for {
 pub(crate) use label_for;
 
 // Shared, pure policy compiled from the same source by native and headless painters.
+/// Voice permission is independent of the legacy visual screen-reader hints.
+/// Store it inside the existing opaque JSON map so old struct literals and
+/// future sibling settings keep their exact persistence format.
+const READER_SETTINGS_KEY: &str = "screen_reader_settings";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ReaderSettings {
+    pub(crate) enabled: bool,
+    pub(crate) volume: u8,
+    pub(crate) rate: u8,
+    pub(crate) pitch: u8,
+}
+
+impl Default for ReaderSettings {
+    fn default() -> Self {
+        Self { enabled: false, volume: 80, rate: 50, pitch: 50 }
+    }
+}
+
+impl ReaderSettings {
+    fn bounded(self) -> Self {
+        Self {
+            enabled: self.enabled,
+            volume: self.volume.min(100),
+            rate: self.rate.min(100),
+            pitch: self.pitch.min(100),
+        }
+    }
+}
+
 #[path = "ui_text_scale.rs"]
 mod ui_text_scale;
 pub use self::ui_text_scale::{
