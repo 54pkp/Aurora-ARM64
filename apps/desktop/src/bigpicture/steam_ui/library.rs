@@ -1502,6 +1502,58 @@ pub(crate) fn compute_library_grid_metrics(viewport: Rect, scale: f32) -> Librar
     }
 }
 
+// Standard Auto uses the official six-column center pitch when it actually
+// fits. Fixed zoom, large text and other galleries retain their density rules.
+fn standard_auto_library_grid(
+    view: Rect,
+    scale: f32,
+    standard_auto: bool,
+    model: &LibraryModel,
+) -> Option<LibraryGridMetrics> {
+    if !standard_auto
+        || !matches!(model.active_tab, LibraryTab::Installed | LibraryTab::AllGames)
+        || model.loading_library
+        || model.games.is_empty()
+        || model.active_filter_count != 0
+        || model.ready_only
+        || model.search_open
+        || !model.search_query.is_empty()
+        || model.drilled_collection.is_some()
+        || !primitives::rect_is_finite(view)
+        || view.width() <= LIBRARY_REFERENCE_WIDTH
+        || !scale.is_finite()
+        || scale <= 0.0
+    {
+        return None;
+    }
+
+    use super::library_material_paint::{INSTALLED_RECENT_CONTENT_WIDTH, installed_recent_metrics};
+    let logical_width = view.width() / scale;
+    let reference = installed_recent_metrics(INSTALLED_RECENT_CONTENT_WIDTH)?;
+    let logical = installed_recent_metrics(logical_width)?;
+    let pitch = reference.width + reference.gap;
+    // The 1.42-DPR reference rounds the captured viewport and layout points
+    // independently. Allow up to two logical points at the fit boundary.
+    let fit = ((logical_width - 2.0 * logical.edge + reference.gap + 2.0) / pitch).floor();
+    if fit != 6.0 {
+        return None;
+    }
+    let measured = installed_recent_metrics(view.width())?;
+    if measured.height * super::super::ui_motion::CARD_SCALE_FOCUSED
+        > gallery_body_height(view, scale)
+    {
+        return None;
+    }
+    Some(LibraryGridMetrics {
+        gutter: measured.edge,
+        cols: 6,
+        gap: measured.gap,
+        row_gap: measured.row_gap,
+        card_w: measured.width,
+        card_h: measured.height,
+    })
+}
+
 fn library_page_gutter(width: f32, scale: f32) -> f32 {
     (width * SpMetrics::PAGE_GUTTER_VW).clamp(12.0 * scale, (width * 0.08).max(12.0 * scale))
 }
@@ -1544,8 +1596,14 @@ fn shelf_metrics_for_model(view: Rect, scale: f32, model: &LibraryModel) -> Libr
     m
 }
 
-fn shelf_grid_for_model(view: Rect, scale: f32, unit: f32, model: &LibraryModel) -> gap15::Gallery {
-    let m = shelf_metrics_for_model(view, scale, model);
+fn shelf_grid_for_model(
+    view: Rect,
+    scale: f32,
+    unit: f32,
+    model: &LibraryModel,
+    standard_auto_grid: Option<LibraryGridMetrics>,
+) -> gap15::Gallery {
+    let m = standard_auto_grid.unwrap_or_else(|| shelf_metrics_for_model(view, scale, model));
     let mut grid = gap15::shelf_grid(&m, unit, model.active_tab == LibraryTab::Soundtracks);
     grid.installed_recent_css = measured_recent_css(view, m.cols, model);
     grid
@@ -1690,6 +1748,7 @@ struct LibraryDrawInput<'a> {
     /// Present only for the verified, uncovered Odin launcher gallery. Its
     /// own accessibility choice is distinct from the Decky FPS ink flag.
     gallery_contrast: Option<bool>,
+    standard_auto_grid: Option<LibraryGridMetrics>,
     strip_unit: Option<f32>,
     shelf: Option<gap15::Reference<'a>>,
     game_art: Option<gap15::PortraitArt<'a>>,
@@ -2035,6 +2094,17 @@ pub(crate) fn draw(
     // views keep their normal backdrop; the shell never probes the hardware.
     let available = steam_layout && !other_overlay && !f.app.demo
         && !bp.settings.ensure_accessibility_loaded().high_contrast && !is_high_contrast_ctx(ui.ctx());
+    // Read the committed view mode, not the transient value of the zoom slider.
+    // Keep the grid choice stable while another UI layer covers the Library.
+    let standard_auto = steam_layout && !f.app.demo
+        && {
+            let access = bp.settings.ensure_accessibility_loaded();
+            !access.high_contrast && access.ui_text_scale_pct == 100
+        }
+        && bp.settings.cached_view_scale_preference(f.app.prefs.bigpicture_scale)
+            .is_some_and(|mode| mode.is_auto())
+        && !is_high_contrast_ctx(ui.ctx());
+    let standard_auto_grid = standard_auto_library_grid(f.view, f.s, standard_auto, model);
     let responsive = super::gap14::reference(f.view, ui.ctx().pixels_per_point(), f.s, available);
     // Prove the Library body belongs to this paint pass, not a game layer,
     // another modal, or a stale root. Its controls may be disabled under the sheet.
@@ -2063,9 +2133,10 @@ pub(crate) fn draw(
     // ordinary Recent layouts, but only when normal Odin responsive geometry
     // actually has six columns. Narrow/filtered/other views keep their path.
     let shelf = shelf_unit.filter(|_| album || gap15::candidate(model)
-        || (compute_library_grid_metrics(f.view, f.s).cols == 6 && r48_ordinary_recent_candidate(model)))
+        || (standard_auto_grid.map_or_else(|| compute_library_grid_metrics(f.view, f.s).cols, |m| m.cols) == 6
+            && r48_ordinary_recent_candidate(model)))
         .map(|u| gap15::Reference {
-        grid: shelf_grid_for_model(f.view, f.s, u, model),
+        grid: shelf_grid_for_model(f.view, f.s, u, model, standard_auto_grid),
         steam_root: &f.app.local.steam_root, runtime: f.app._rt.handle(),
         installed: {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -2127,6 +2198,7 @@ pub(crate) fn draw(
             glyph_family,
             reduced_motion,
             gallery_contrast,
+            standard_auto_grid,
             strip_unit,
             shelf,
             game_art: (!f.app.demo).then_some((
@@ -2270,7 +2342,9 @@ fn draw_inner(
     let measured = shelf.and_then(|g| g.installed_recent_css)
         .filter(|_| input.gallery_contrast == Some(false) && !high_contrast);
     let pinned_unit = input.strip_unit.or(shelf.map(|g| g.u));
-    let metrics = if let Some(g) = shelf {
+    let metrics = if let Some(grid) = input.standard_auto_grid {
+        grid
+    } else if let Some(g) = shelf {
         LibraryGridMetrics { gutter: g.edge, cols: compute_library_grid_metrics(view,s).cols, gap: g.gap, row_gap: g.row_gap,
             card_w: g.width, card_h: g.height }
     } else if model.active_tab == LibraryTab::NonSteam {
@@ -3631,8 +3705,12 @@ fn draw_capsule_grid(
     let card = |index: usize| {
         let (col, y) = shelves.map_or((index % cols, (index / cols) as f32 * row_h),
             |p| (p.cells()[index].col, p.cells()[index].y));
-        let x = measured.map_or(col as f32 * (card_size.x + gap),
-            |unit| gallery_paint::recent_column_offset(col, unit));
+        let offset = col as f32 * (card_size.x + gap);
+        let x = if input.standard_auto_grid.is_some() {
+            offset
+        } else {
+            measured.map_or(offset, |unit| gallery_paint::recent_column_offset(col, unit))
+        };
         Rect::from_min_size(pos2(left + x, top + y), card_size)
     };
     let tile = |index: usize| recent_tile_target(card(index), date_h, timestamp(index).is_some());
@@ -9507,6 +9585,7 @@ mod tests {
             glyph_family: GlyphFamily::Xbox,
             reduced_motion: true,
             gallery_contrast: None,
+            standard_auto_grid: None,
             strip_unit: None,
             shelf: None,
             game_art: None,
@@ -10484,6 +10563,123 @@ mod tests {
     }
 
     #[test]
+    fn w49_auto_cover_fit_is_scoped_to_an_ordinary_wide_gallery() {
+        let view = Rect::from_min_size(pos2(11.0, 72.0), vec2(1920.0, 936.0));
+        let near = |actual: f32, expected: f32| {
+            assert!((actual - expected).abs() < 1.0, "{actual} vs {expected}");
+        };
+        for tab in [LibraryTab::Installed, LibraryTab::AllGames] {
+            let model = sample_model(tab);
+            for scale in [1.38, 1.42] {
+                assert_eq!(compute_library_grid_metrics(view, scale).cols, 7);
+                let grid = standard_auto_library_grid(view, scale, true, &model).unwrap();
+                assert_eq!(grid.cols, 6);
+                near(grid.gutter, 65.0);
+                near(grid.card_w, 244.0);
+                near(grid.card_h, 366.0);
+                near(grid.gap, 65.5);
+                near(2.0 * grid.gutter + 6.0 * grid.card_w + 5.0 * grid.gap, view.width());
+                let fractional = Rect::from_min_size(view.min, view.size() / scale);
+                let logical = standard_auto_library_grid(fractional, 1.0, true, &model).unwrap();
+                assert_eq!(logical.cols, 6);
+                near(logical.card_w * scale, grid.card_w);
+            }
+        }
+        let mut model = sample_model(LibraryTab::Installed);
+        for scale in [1.0, 1.15, 1.30, 1.38, 1.42, 1.50] {
+            assert!(standard_auto_library_grid(view, scale, false, &model).is_none());
+        }
+        for (w, h, scale) in [(1280.0, 600.0, 1.0), (1920.0, 360.0, 1.38), (2800.0, 936.0, 1.42)] {
+            let outside_fit = Rect::from_min_size(view.min, vec2(w, h));
+            assert!(standard_auto_library_grid(outside_fit, scale, true, &model).is_none());
+        }
+        model.active_filter_count = 1;
+        assert!(standard_auto_library_grid(view, 1.38, true, &model).is_none());
+        model.active_filter_count = 0;
+        model.ready_only = true;
+        assert!(standard_auto_library_grid(view, 1.38, true, &model).is_none());
+        model.ready_only = false;
+        model.search_open = true;
+        assert!(standard_auto_library_grid(view, 1.38, true, &model).is_none());
+        model.search_open = false;
+        model.loading_library = true;
+        assert!(standard_auto_library_grid(view, 1.38, true, &model).is_none());
+        model.loading_library = false;
+        for tab in [LibraryTab::Favorites, LibraryTab::Collections, LibraryTab::Soundtracks] {
+            model.active_tab = tab;
+            assert!(standard_auto_library_grid(view, 1.38, true, &model).is_none());
+        }
+    }
+
+    #[test]
+    fn w49_auto_and_manual_library_paint_hits_and_prefetch_share_grid_stride() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let view = Rect::from_min_max(pos2(0.0, 56.0), pos2(1920.0, 1020.0));
+        let theme = Theme::default();
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        for (tab, scale, auto, recent, cols) in [
+            (LibraryTab::Installed, 1.38, true, true, 6),
+            (LibraryTab::AllGames, 1.42, true, true, 6),
+            (LibraryTab::AllGames, 1.38, true, false, 6),
+            (LibraryTab::AllGames, 1.15, false, false, 8),
+            (LibraryTab::AllGames, 1.50, false, false, 6),
+        ] {
+            let (mut model, _, _) = multirow_fixture(view);
+            model.active_tab = tab;
+            model.games.truncate(cols * 3);
+            if recent {
+                model.sort_mode = LibrarySortMode::Recent;
+            }
+            let auto_grid = standard_auto_library_grid(view, scale, auto, &model);
+            let metrics = auto_grid.unwrap_or_else(|| compute_library_grid_metrics(view, scale));
+            let u = super::super::gap14::reference(view, 1.0, scale, true).unwrap();
+            let shelf = (gap15::candidate(&model)
+                || (metrics.cols == 6 && r48_ordinary_recent_candidate(&model)))
+                .then(|| shelf_grid_for_model(view, scale, u, &model, auto_grid));
+            assert_eq!(metrics.cols, cols);
+            let stride = metrics.card_h + metrics.row_gap;
+            let plan = LibraryGridPlan::build(&model, metrics.cols, stride, shelf, recent, None, None);
+            assert_eq!(plan.row_range(0, 1), 0..cols);
+            assert_eq!(plan.row_range(1, 2), cols..2 * cols);
+            if let Some(rows) = &plan.shelves {
+                assert_eq!(rows.cells()[cols].col, 0);
+                assert_eq!(rows.page(Some(cols - 1), true, 1), Some(2 * cols - 1));
+            }
+
+            let ctx = egui::Context::default();
+            let mut bp = BigPicture::default();
+            let mut frame = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let mut page = ui.new_child(egui::UiBuilder::new().max_rect(view));
+                page.set_clip_rect(view);
+                bp.focus.begin(&page, None, false);
+                let mut input = base_draw_input(view, &theme);
+                input.scale = scale;
+                input.gallery_contrast = Some(false);
+                input.standard_auto_grid = auto_grid;
+                input.strip_unit = Some(u);
+                input.shelf = shelf.map(|grid| gap15::Reference {
+                    grid, steam_root: std::path::Path::new(""), runtime: rt.handle(), installed: &[],
+                });
+                assert_eq!(draw_inner(&mut bp, &mut page, input, &model).1, None);
+                let rect = |index: usize| ctx.read_response(model.games[index].focus_id).unwrap().interact_rect;
+                let first = rect(0);
+                let last = rect(cols - 1);
+                let next = rect(cols);
+                let close = |actual: f32, expected: f32| {
+                    assert!((actual - expected).abs() < 1.0, "{actual} vs {expected}");
+                };
+                close(first.left(), view.left() + metrics.gutter);
+                close(first.width(), metrics.card_w);
+                close(last.left() - first.left(), (cols - 1) as f32 * (metrics.card_w + metrics.gap));
+                close(last.top(), first.top());
+                close(next.left(), first.left());
+                close(next.top() - first.top(), stride);
+            });
+            frame.textures_delta.clear();
+        }
+    }
+
+    #[test]
     fn w52w_installed_recent_six_column_shelf_matches_dsh44_boxes() {
         let mut model = sample_model(LibraryTab::Installed);
         model.sort_mode = LibrarySortMode::Recent;
@@ -10502,7 +10698,7 @@ mod tests {
             for (col, x) in [46., 264., 482., 699.5, 917.5, 1135.5].into_iter().enumerate() {
                 near(m.gutter + col as f32 * (m.card_w + m.gap), x);
             }
-            let gallery = shelf_grid_for_model(view, scale, width / 1920., &model);
+            let gallery = shelf_grid_for_model(view, scale, width / 1920., &model, None);
             let tabs_bottom = view.top() + 98. * css;
             let first = gallery.top(tabs_bottom);
             let rows = gap15::ShelfRows::pack(gallery, m.cols, [gap15::Section::Recent; 7]);
@@ -10707,7 +10903,7 @@ mod tests {
             let tabs = model.counts.visible_tabs(model.active_tab);
             assert_eq!(tabs.len(), if remote_play == 0 { 7 } else { 8 });
             assert_eq!(shelf_metrics_for_model(view, 1.8, &model).cols, 6);
-            let grid = shelf_grid_for_model(view, 1.8, 1.0, &model);
+            let grid = shelf_grid_for_model(view, 1.8, 1.0, &model, None);
             assert_eq!(grid.installed_recent_css, Some(css));
 
             let mut bp = BigPicture::default();
@@ -10774,7 +10970,7 @@ mod tests {
         let mut model = sample_model(LibraryTab::Installed);
         let check_legacy = |model: &LibraryModel| {
             assert_eq!(shelf_metrics_for_model(view, 1.8, model), baseline);
-            assert_eq!(shelf_grid_for_model(view, 1.8, 1.0, model).top(186.), 281.);
+            assert_eq!(shelf_grid_for_model(view, 1.8, 1.0, model, None).top(186.), 281.);
         };
         check_legacy(&model); // Name sort.
         model.sort_mode = LibrarySortMode::Recent;
@@ -10788,7 +10984,7 @@ mod tests {
         let reflow = shelf_metrics(narrow, 1.0);
         assert_eq!(reflow.cols, 5);
         assert_eq!(shelf_metrics_for_model(narrow, 1.0, &model), reflow);
-        assert_eq!(shelf_grid_for_model(narrow, 1.0, 1.0, &model).top(186.), 281.);
+        assert_eq!(shelf_grid_for_model(narrow, 1.0, 1.0, &model, None).top(186.), 281.);
         for tab in [LibraryTab::Collections, LibraryTab::RemotePlay, LibraryTab::Soundtracks, LibraryTab::NonSteam] {
             model.active_tab = tab;
             check_legacy(&model);
@@ -10807,7 +11003,7 @@ mod tests {
             model.active_tab = tab;
             assert!(r48_ordinary_recent_candidate(&model));
             assert_eq!(shelf_metrics_for_model(view, 1.8, &model), installed);
-            let gallery = shelf_grid_for_model(view, 1.8, 1.0, &model);
+            let gallery = shelf_grid_for_model(view, 1.8, 1.0, &model, None);
             assert!(gallery.installed_recent_css.is_some());
             model.loading_library = true;
             assert!(!r48_ordinary_recent_candidate(&model));
