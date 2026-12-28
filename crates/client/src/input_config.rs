@@ -244,10 +244,13 @@ struct ActionProof {
     document: LayoutDocument,
     digest: String,
     sets: Vec<ActionSetSummary>,
+    steam_root: PathBuf,
+    install_dir: PathBuf,
 }
 // Inspection UI snapshot; never creates runtime launch proof.
 struct InspectedDocument {
     app: AppId, account: u32, revision: u64, choice: BindingChoice, document: LayoutDocument,
+    owner: u64, preferences: u64, steam_root: PathBuf, install_dir: PathBuf, digest: String,
 }
 static INSPECTED_DOCUMENT: OnceLock<Mutex<Option<InspectedDocument>>> = OnceLock::new();
 // Resolution is only a candidate. A real, current launch must bind it and
@@ -435,17 +438,25 @@ impl ActionSetSummary {
     pub fn selected_document(choice: &BindingChoice, steam_root: &Path, account: u32,
         app_id: AppId, install_dir: &Path) -> Option<LayoutDocument> {
         if account == 0 || app_id == 0 || app_binding(app_id) != *choice { return None; }
+        let revision = selection(app_id).0;
         if let Some(proof) = current_action_proof(app_id)
-            && proof.account == account && proof.choice == *choice {
+            && proof.account == account && proof.choice == *choice && proof.revision == revision
+            && proof.steam_root == steam_root && proof.install_dir == install_dir
+            && proof.digest == layout_sha256(&proof.document) {
             return Some(proof.document.clone());
         }
-        if let Some(doc) = binding_document(choice, steam_root, account, app_id) { return Some(doc); }
-        let revision = selection(app_id).0;
+        if let Some(doc) = binding_document(choice, steam_root, account, app_id) {
+            return (selection(app_id) == (revision, choice.clone())).then_some(doc);
+        }
         if let Some(cache) = INSPECTED_DOCUMENT.get() {
             let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(inspected) = guard.as_ref()
                 && inspected.app == app_id && inspected.account == account
                 && inspected.revision == revision && inspected.choice == *choice
+                && model::account_id(inspected.owner) == account
+                && inspected.preferences == crate::preferences_revision()
+                && inspected.steam_root == steam_root && inspected.install_dir == install_dir
+                && inspected.digest == layout_sha256(&inspected.document)
             {
                 return Some(inspected.document.clone());
             }
@@ -454,13 +465,22 @@ impl ActionSetSummary {
         if *choice != BindingChoice::Auto { return None; }
         // A discovered user-local file wins before any remote Workshop. Only
         // use a game file when no higher-priority user Workshop could win.
-        if let Some((text, _)) = player_config(steam_root, account, app_id) {
-            return LayoutDocument::parse(&text).ok();
-        }
-        if !player_workshop_choices(steam_root, account, app_id, true).is_empty() { return None; }
-        if install_dir.as_os_str().is_empty() { return None; }
-        let (text, _) = best_in(install_dir, 3)?;
-        LayoutDocument::parse(&text).ok()
+        // Cold reads do not inherit the launch resolver's permissive search.
+        // A capped, corrupt or unreadable source is not authoritative absence.
+        let local = cold_mapping(&player_config_dir(steam_root, account, app_id), 1);
+        let candidate = match local {
+            ColdRead::Present(doc) => Some(doc),
+            ColdRead::Incomplete => None,
+            ColdRead::Absent => match cold_workshop(steam_root, account, app_id) {
+                ColdRead::Present(_) | ColdRead::Incomplete => None,
+                ColdRead::Absent if !install_dir.as_os_str().is_empty() => match cold_mapping(install_dir, 3) {
+                    ColdRead::Present(doc) => Some(doc),
+                    ColdRead::Absent | ColdRead::Incomplete => None,
+                },
+                ColdRead::Absent => None,
+            },
+        };
+        (selection(app_id) == (revision, choice.clone())).then_some(candidate).flatten()
     }
 
 
@@ -869,6 +889,97 @@ fn all_in(dir: &Path, depth: u32) -> Vec<(usize, String, PathBuf)> {
     found
 }
 
+/// Complete bounded cold-source observation, never a lossy empty vector.
+#[derive(Debug, PartialEq, Eq)]
+enum ColdRead<T> { Present(T), Absent, Incomplete }
+const COLD_SOURCE_LIMIT: usize = 256;
+
+fn cold_directory(dir: &Path) -> Result<Option<std::fs::ReadDir>, ()> {
+    // A link or inaccessible ancestor is not evidence of a missing source.
+    for ancestor in dir.ancestors().skip(1).filter(|p|!p.as_os_str().is_empty()) {
+        match std::fs::symlink_metadata(ancestor) {
+            Ok(meta) if !meta.is_dir() || storage::is_link(&meta) => return Err(()),
+            Ok(_) => {},
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {},
+            Err(_) => return Err(()),
+        }
+    }
+    let meta = match std::fs::symlink_metadata(dir) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(()),
+    };
+    if !meta.is_dir() || storage::is_link(&meta) { return Err(()); }
+    std::fs::read_dir(dir).map(Some).map_err(|_| ())
+}
+
+fn cold_mapping(dir: &Path, depth: u32) -> ColdRead<LayoutDocument> {
+    fn walk(dir: &Path, depth: u32, left: &mut usize,
+        found: &mut Vec<(usize, PathBuf, LayoutDocument)>) -> Result<(), ()>
+    {
+        let Some(entries) = cold_directory(dir)? else { return Ok(()); };
+        for entry in entries {
+            let e = entry.map_err(|_| ())?;
+            if *left == 0 { return Err(()); }
+            *left -= 1;
+            let path = e.path();
+            let meta = std::fs::symlink_metadata(&path).map_err(|_| ())?;
+            if storage::is_link(&meta) { return Err(()); }
+            if meta.is_dir() && depth > 0 {
+                walk(&path, depth - 1, left, found)?;
+            } else if meta.is_file() && path.extension().is_some_and(|x| x.eq_ignore_ascii_case("vdf")) {
+                let text = storage::read_file(&path).map_err(|_| ())?;
+                let value = vdf::parse(&text).map_err(|_| ())?;
+                if value.obj("controller_mappings").is_some() {
+                    let doc = LayoutDocument::parse(&text).map_err(|_| ())?;
+                    found.push((rank(&text), path, doc));
+                } else if value.iter().any(|(key, _)| key == "controller_mappings") {
+                    return Err(());
+                }
+            }
+        }
+        Ok(())
+    }
+    let mut found = Vec::new();
+    let mut left = COLD_SOURCE_LIMIT;
+    if walk(dir, depth, &mut left, &mut found).is_err() { return ColdRead::Incomplete; }
+    found.sort_by(|a,b| a.0.cmp(&b.0).then_with(||a.1.cmp(&b.1)));
+    found.into_iter().next().map_or(ColdRead::Absent, |(_,_,doc)| ColdRead::Present(doc))
+}
+
+fn cold_workshop(steam_root: &Path, account: u32, app_id: AppId) -> ColdRead<Vec<u64>> {
+    let Some(dir) = player_config_dir(steam_root, account, app_id).parent().map(Path::to_path_buf) else {
+        return ColdRead::Incomplete;
+    };
+    let entries = match cold_directory(&dir) {
+        Ok(Some(entries)) => entries,
+        Ok(None) => return ColdRead::Absent,
+        Err(()) => return ColdRead::Incomplete,
+    };
+    let mut found = Vec::new();
+    let key = app_id.to_string();
+    for (index, entry) in entries.enumerate() {
+        if index >= COLD_SOURCE_LIMIT { return ColdRead::Incomplete; }
+        let Ok(entry) = entry else { return ColdRead::Incomplete; };
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n|n.to_str()).map(str::to_ascii_lowercase) else {
+            return ColdRead::Incomplete;
+        };
+        if !name.starts_with("configset_") || !name.ends_with(".vdf") { continue; }
+        let relevant = name.starts_with("configset_45e-")
+            || name.starts_with("configset_controller_generic") || name.starts_with("configset_controller_xbox");
+        if !relevant { continue; }
+        let Ok(raw) = storage::read_file(&path) else { return ColdRead::Incomplete; };
+        let Ok(root) = vdf::parse(&raw) else { return ColdRead::Incomplete; };
+        let Some(config) = root.obj("controller_config") else { return ColdRead::Incomplete; };
+        if let Some(app) = config.obj(&key) {
+            if let Some(id) = app.u64("workshop").filter(|id| *id != 0) { found.push(id); }
+            else if app.iter().any(|(k,_)| k == "workshop") { return ColdRead::Incomplete; }
+        } else if config.iter().any(|(k,_)| k == key.as_str()) { return ColdRead::Incomplete; }
+    }
+    if found.is_empty() { ColdRead::Absent } else { ColdRead::Present(found) }
+}
+
 /// The best Xbox-style mappings file under `dir`.
 fn best_in(dir: &Path, depth: u32) -> Option<(String, PathBuf)> {
     all_in(dir, depth).into_iter().next().map(|(_, t, p)| (t, p))
@@ -1079,6 +1190,7 @@ pub(crate) async fn resolve_layout(
         let proof = std::sync::Arc::new(ActionProof {
             app: app_id, account, revision: start.0, choice: choice.clone(),
             digest: layout_sha256(&document), document, sets,
+            steam_root: steam_root.to_path_buf(), install_dir: install_dir.to_path_buf(),
         });
         resolved._action_proof = Some(proof);
     }
@@ -1398,6 +1510,7 @@ fn populate(report: &mut InputConfigReport, resolved: ResolvedLayout) {
 pub async fn inspect(conn: &Connection, app_id: AppId, me: u64, steam_root: &Path, install_dir: &Path) -> InputConfigReport {
     let account = (me & 0xFFFF_FFFF) as u32;
     let start = selection(app_id);
+    let preferences = crate::preferences_revision();
     let mut report = inspect_local(steam_root, account, app_id, install_dir);
     let officials = official_list(conn, app_id).await;
     for (_, id, kind) in &officials {
@@ -1422,12 +1535,15 @@ pub async fn inspect(conn: &Connection, app_id: AppId, me: u64, steam_root: &Pat
         }
     }
     if account != 0 && app_id != 0 && selection(app_id) == start
+        && crate::preferences_revision() == preferences
         && report.active_choice == start.1
         && matches!(&report.active_choice, BindingChoice::Workshop(id) if Some(*id) == report.active_workshop_id)
         && let Some(document) = report.document.clone()
     {
         *INSPECTED_DOCUMENT.get_or_init(||Mutex::new(None)).lock().unwrap_or_else(|e|e.into_inner()) =
-            Some(InspectedDocument { app: app_id, account, revision: start.0, choice: start.1, document });
+            Some(InspectedDocument { app: app_id, account, revision: start.0, choice: start.1,
+                owner: me, preferences, steam_root: steam_root.to_path_buf(), install_dir: install_dir.to_path_buf(),
+                digest: layout_sha256(&document), document });
     }
     report
 }
@@ -1839,6 +1955,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn w17_cold_sources_distinguish_cap_corruption_and_known_absence() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let root = sandbox.path();
+        let absent = root.join("absent");
+        assert!(matches!(cold_mapping(&absent,1),ColdRead::Absent));
+        let mappings = root.join("mapping");
+        std::fs::create_dir(&mappings).unwrap();
+        let chosen = mappings.join("selected.vdf");
+        std::fs::write(&chosen, b"malformed {").unwrap();
+        assert!(matches!(cold_mapping(&mappings,1),ColdRead::Incomplete));
+        std::fs::write(&chosen,SAMPLE_VDF).unwrap();
+        assert!(matches!(cold_mapping(&mappings,1),ColdRead::Present(_)));
+        for index in 0..256 {
+            std::fs::write(mappings.join(format!("item-{index:03}.txt")),b"").unwrap();
+        }
+        assert!(matches!(cold_mapping(&mappings,1),ColdRead::Incomplete));
+    }
+
+    #[test]
+    fn w17_cold_workshop_never_treats_unknown_remote_or_corruption_as_absence() {
+        let sandbox=tempfile::tempdir().unwrap();
+        let root=sandbox.path();
+        let app_dir=player_config_dir(root,10,42);
+        std::fs::create_dir_all(&app_dir).unwrap();
+        assert!(matches!(cold_workshop(root,10,42),ColdRead::Absent));
+        let sets=app_dir.parent().unwrap().join("configset_45e-fixture.vdf");
+        std::fs::write(&sets,b"corrupt {").unwrap();
+        assert!(matches!(cold_workshop(root,10,42),ColdRead::Incomplete));
+        std::fs::write(&sets,r#""controller_config" { "42" { "workshop" "123" } }"#).unwrap();
+        assert_eq!(cold_workshop(root,10,42),ColdRead::Present(vec![123]));
+        assert_eq!(cold_workshop(root,10,43),ColdRead::Absent);
+        assert_eq!(cold_workshop(root,11,42),ColdRead::Absent);
+    }
+
+    #[test]
     fn w12_layout_digest_matches_existing_sha256() {
         assert_eq!(sha256_hex(b""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
         assert_eq!(sha256_hex(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
@@ -1851,6 +2002,7 @@ mod tests {
         let mut proof = ActionProof {
             app: 42, account: 10, revision: 2,
             choice: BindingChoice::Auto, digest: layout_sha256(&document), document, sets,
+            steam_root: PathBuf::new(), install_dir: PathBuf::new(),
         };
         let device = serde_json::json!({"id":"one","slot":0});
         let saved = independently_scoped_identity(&proof, &device, 0).unwrap();
@@ -1895,7 +2047,7 @@ mod tests {
         let document=LayoutDocument::parse(SAMPLE_VDF).unwrap();
         let (_,sets)=parse_vdf_summary(&document.write());
         let proof=Arc::new(ActionProof{app:42,account:10,revision:1,choice:BindingChoice::Auto,
-            digest:layout_sha256(&document),document,sets});
+            digest:layout_sha256(&document),document,sets,steam_root:PathBuf::new(),install_dir:PathBuf::new()});
         let weak=Arc::downgrade(&proof);
         let make_launch=|token:&str,instance:u64|Arc::new(StagedActionLaunch{
             key:ActionLaunchKey::new(76561197960265738,1,42,token,instance).unwrap(),

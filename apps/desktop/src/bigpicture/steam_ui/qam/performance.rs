@@ -181,18 +181,72 @@ pub(crate) fn draw_battery_hero(
     );
 }
 
+/// Keep the allocated layout row and its outer breathing space separate
+/// from the actual mode-switch face (reference: a 40-point button).
+pub(crate) const VIEW_MODE_ROW_HEIGHT: f32 = 48.0;
+const VIEW_MODE_FACE_HEIGHT: f32 = 40.0;
+
+/// The same rect is used for focus, pointer/touch clipping and painting.
+/// Offscreen faces remain navigable by the host, never by a larger hit row.
+pub(crate) fn view_mode_button_face(row: Rect, scale: f32) -> Option<Rect> {
+    if !primitives::rect_is_finite(row) || !row.is_positive() { return None; }
+    let s = primitives::sanitize_scale(scale);
+    let height = (VIEW_MODE_FACE_HEIGHT * s).min(row.height());
+    Some(Rect::from_center_size(row.center(), egui::vec2(row.width(), height)))
+}
+
 /// The mode switch owns no state; the host retains the stable focus item.
-pub(crate) fn draw_view_mode_button(ui: &Ui, rect: Rect, clip: Rect, scale: f32, focused: bool, label: &str) {
-    let visible = rect.intersect(clip).intersect(ui.clip_rect());
-    if !primitives::rect_is_finite(rect) || !visible.is_positive() { return; }
+/// The caller passes the actual face, not the allocated layout rectangle.
+pub(crate) fn draw_view_mode_button(ui: &Ui, face: Rect, clip: Rect, scale: f32, focused: bool, label: &str) {
+    let visible = face.intersect(clip).intersect(ui.clip_rect());
+    if !primitives::rect_is_finite(face) || !visible.is_positive() { return; }
     let s = primitives::sanitize_scale(scale);
     let p = ui.painter().with_clip_rect(visible);
     let palette = SteamSkinPalette::steam_deck_dark();
-    let face = rect.shrink2(egui::vec2(0.0, 5.0 * s));
     p.rect_filled(face, paint::radius(2.0 * s), if focused { palette.focus_fill } else { palette.value_pill_bg });
     let ink = if focused { egui::Color32::from_rgb(23, 27, 32) } else { SpPalette::HIGH_EMPHASIS };
     paint::line(&p, face.center(), Align2::CENTER_CENTER, label,
         w::font_medium(SpTypography::FIELD_LABEL * s), ink, (face.width() - 12.0 * s).max(1.0));
+}
+
+/// Reserve a right-side passive information badge before laying out the
+/// localized heading; never let its shape overlap title glyphs or the divider.
+fn performance_title_parts(rect: Rect, scale: f32) -> (Rect, Option<Rect>) {
+    let s = primitives::sanitize_scale(scale);
+    let badge_width = 22.0 * s;
+    let gap = 6.0 * s;
+    if rect.width() <= badge_width + gap + 1.0 || rect.height() < 18.0 * s {
+        return (rect, None);
+    }
+    let badge = Rect::from_min_max(pos2(rect.right() - badge_width, rect.top()), rect.right_bottom());
+    let title = Rect::from_min_max(rect.min, pos2(badge.left() - gap, rect.bottom()));
+    (title, Some(badge))
+}
+
+/// Performance settings' reference info graphic is decoration alongside the
+/// existing explanatory rows. It has no separate widget, ID, or action.
+pub(crate) fn draw_performance_settings_title(ui: &Ui, rect: Rect, clip: Rect, scale: f32, title: &str) {
+    let visible = rect.intersect(clip).intersect(ui.clip_rect());
+    if !primitives::rect_is_finite(rect) || !visible.is_positive() { return; }
+    let s = primitives::sanitize_scale(scale);
+    let p = ui.painter().with_clip_rect(visible);
+    let (title_rect, badge) = performance_title_parts(rect, s);
+    primitives::sp_section_header(&p, title_rect, title, s);
+    let hairline_y = (rect.bottom() - s).max(rect.top());
+    p.line_segment([pos2(rect.left(), hairline_y), pos2(rect.right(), hairline_y)],
+        egui::Stroke::new(s, SpPalette::FIELD_SEPARATOR));
+    if let Some(badge) = badge {
+        let center = badge.center();
+        let radius = 8.75 * s;
+        let dark = Color32::from_rgb(17, 23, 30);
+        let badge_clip = badge.intersect(visible);
+        if !badge_clip.is_positive() { return; }
+        let painter = p.with_clip_rect(badge_clip);
+        painter.circle_filled(center, radius, SpPalette::HIGH_EMPHASIS);
+        painter.circle_filled(center + egui::vec2(0.0, -4.0 * s), 1.35 * s, dark);
+        painter.line_segment([center + egui::vec2(0.0, -0.5 * s), center + egui::vec2(0.0, 4.5 * s)],
+            egui::Stroke::new(2.5 * s, dark));
+    }
 }
 
 /// Read-only row kinds, using existing resolved host values and stable host IDs.
@@ -396,6 +450,40 @@ mod tests {
     use egui::{Id, Pos2, Shape, vec2};
 
     use super::*;
+
+    #[test]
+    fn w17_mode_switch_face_excludes_layout_margins_at_all_scales() {
+        for s in [0.85_f32, 1.0, 1.5] {
+            let row = Rect::from_min_size(pos2(20., 100.), vec2(160., VIEW_MODE_ROW_HEIGHT * s));
+            let face = view_mode_button_face(row, s).unwrap();
+            assert!(face.center().distance(row.center()) < 0.001);
+            assert!((face.height() - 40.0 * s).abs() < 0.001);
+            assert_eq!(face.left(), row.left());
+            assert_eq!(face.right(), row.right());
+            assert!(!face.contains(pos2(row.center().x, row.top() + s)));
+            assert!(!face.contains(pos2(row.center().x, row.bottom() - s)));
+            let viewport = Rect::from_min_max(row.min, pos2(row.right(), face.center().y));
+            let visible = face.intersect(viewport);
+            assert!((visible.height() - 20.0 * s).abs() < 0.001);
+            assert!(!visible.contains(pos2(face.center().x, face.bottom() - s)));
+        }
+        assert!(view_mode_button_face(Rect::NOTHING, 1.0).is_none());
+    }
+
+    #[test]
+    fn w17_performance_heading_reserves_hint_without_overlap() {
+        for s in [0.85_f32, 1.0, 1.5] {
+            let rect = Rect::from_min_size(pos2(0., 0.), vec2(160., 26. * s));
+            let (title, badge) = performance_title_parts(rect, s);
+            let badge = badge.unwrap();
+            assert!(rect.contains_rect(title) && rect.contains_rect(badge));
+            assert!(!title.intersects(badge));
+            assert!((badge.left() - title.right() - 6. * s).abs() < 0.001);
+            assert!((badge.width() - 22. * s).abs() < 0.001);
+            let tiny = Rect::from_min_size(rect.min, vec2(12. * s, rect.height()));
+            assert_eq!(performance_title_parts(tiny, s), (tiny, None));
+        }
+    }
 
     #[test]
     fn preset_browser_only_dismisses_and_does_not_change_the_checked_preset() {

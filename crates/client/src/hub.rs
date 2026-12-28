@@ -52,6 +52,8 @@ pub enum Request {
     Thread { url: String, page: u32, language: String },
     /// A game's news posts.
     News { app_id: AppId, count: u32 },
+    /// Live production read. Legacy News is retained for old demo constructors.
+    ScopedNews(NewsTicket),
     /// Someone's achievements in a game (to compare with yours).
     Achievements { steam_id: SteamId, app_id: AppId, language: String },
     /// Rate an item or guide up or down.
@@ -84,6 +86,7 @@ pub enum Response {
     Topics { key: String, result: Result<TopicPage, String> },
     Thread { key: String, result: Result<Thread, String> },
     News { app_id: AppId, result: Result<Vec<News>, String> },
+    ScopedNews { ticket: NewsTicket, result: Result<Vec<News>, NewsFailure> },
     Achievements { steam_id: SteamId, app_id: AppId, language: String, result: Result<Vec<model::Achievement>, String> },
     Voted { file_id: u64, up: bool, result: Result<(), String> },
     Favorited { file_id: u64, add: bool, result: Result<(), String> },
@@ -409,6 +412,154 @@ pub struct News {
     pub external: bool,
 }
 
+/// News coverage distinguishes a three-post summary from a twenty-post list.
+pub const NEWS_SUMMARY: u32 = 3;
+pub const NEWS_LIST: u32 = 20;
+const NEWS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+fn news_serial() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Relaxed)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct NewsTicket {
+    pub owner: SteamId,
+    pub scope: u64,
+    pub app: AppId,
+    pub language: String,
+    pub attempt: u64,
+    pub count: u32,
+}
+impl NewsTicket {
+    fn key(&self) -> NewsKey { (self.owner, self.app, self.language.clone()) }
+    fn valid(&self) -> bool {
+        self.owner != 0 && self.scope != 0 && self.app != 0 && self.attempt != 0
+            && (1..=NEWS_LIST).contains(&self.count) && !self.language.is_empty()
+            && self.language.len() <= 48
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct NewsFailure {
+    pub message: String,
+    pub region: bool,
+    pub retry_after: Option<std::time::Duration>,
+}
+impl NewsFailure {
+    fn ordinary(message: &str) -> Self {
+        Self { message: message.into(), region: false, retry_after: None }
+    }
+    fn http(status: u16, retry: Option<&str>) -> Self {
+        match status {
+            451 => Self { message: "Steam reports that this content is restricted in your region (HTTP 451).".into(),
+                region: true, retry_after: None },
+            429 => {
+                let delay = retry.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(60).max(1);
+                Self { message: "Steam rate limited this news read (HTTP 429). Try again later.".into(),
+                    region: false, retry_after: Some(std::time::Duration::from_secs(delay)) }
+            }
+            n => Self { message: format!("News request failed (HTTP {n})."), region: false, retry_after: None },
+        }
+    }
+}
+type NewsKey = (SteamId, AppId, String);
+#[derive(Debug, Clone)]
+struct NewsAnswer {
+    ticket: NewsTicket,
+    result: Arc<Result<Vec<News>, String>>,
+    received: std::time::Instant,
+    region: bool,
+    retry_after: Option<std::time::Duration>,
+}
+#[derive(Debug, Default)]
+struct NewsSlot {
+    pending: Option<(NewsTicket, std::time::Instant)>,
+    answer: Option<NewsAnswer>,
+}
+impl NewsSlot {
+    fn expire(&mut self, now: std::time::Instant) {
+        if self.pending.as_ref().is_some_and(|(_, at)| now.saturating_duration_since(*at) >= NEWS_TIMEOUT) {
+            if let Some((ticket, _)) = self.pending.take() {
+                self.answer = Some(NewsAnswer::new(ticket, Err(NewsFailure::ordinary("News request timed out.")), now));
+            }
+        }
+    }
+}
+impl NewsAnswer {
+    fn new(ticket: NewsTicket, result: Result<Vec<News>, NewsFailure>, now: std::time::Instant) -> Self {
+        let (result, region, retry_after) = match result {
+            Ok(mut list) => { list.truncate(ticket.count as usize); (Ok(list), false, None) }
+            Err(err) => (Err(err.message), err.region, err.retry_after),
+        };
+        Self { ticket, result: Arc::new(result), received: now, region, retry_after }
+    }
+    fn retry_wait(&self, now: std::time::Instant) -> Option<std::time::Duration> {
+        self.retry_after.and_then(|delay| delay.checked_sub(now.saturating_duration_since(self.received)))
+            .filter(|v| !v.is_zero())
+    }
+}
+#[derive(Debug)]
+struct NewsBook {
+    scope: u64,
+    // This book is shared by the desktop/BP read-only State views. Only its
+    // session-scoped receipt state is mutable, and no lock spans network I/O.
+    slots: crate::read_cache::ReadCache<NewsKey, NewsSlot, 128>,
+}
+impl Default for NewsBook {
+    fn default() -> Self { Self { scope: news_serial(), slots: Default::default() } }
+}
+#[derive(Debug, Clone, Default)]
+pub struct NewsRead {
+    pub result: Option<Arc<Result<Vec<News>, String>>>,
+    pub wait: Option<std::time::Duration>,
+    pub retry_wait: Option<std::time::Duration>,
+    pub region: bool,
+}
+impl NewsRead {
+    pub fn can_retry(&self) -> bool { !self.region && self.retry_wait.is_none() && self.wait.is_none() }
+}
+impl NewsBook {
+    fn read(&mut self, key: &NewsKey, count: u32, now: std::time::Instant) -> NewsRead {
+        let Some(slot) = self.slots.get_mut(key) else { return NewsRead::default(); };
+        slot.expire(now);
+        let answer = slot.answer.as_ref();
+        NewsRead {
+            result: answer.filter(|a| a.ticket.count >= count || a.region || a.retry_wait(now).is_some())
+                .map(|a| Arc::clone(&a.result)),
+            wait: slot.pending.as_ref().filter(|(t,_)| t.count >= count)
+                .and_then(|(_,at)| NEWS_TIMEOUT.checked_sub(now.saturating_duration_since(*at)))
+                .filter(|v| !v.is_zero()),
+            retry_wait: answer.and_then(|a| a.retry_wait(now)),
+            region: answer.is_some_and(|a| a.region),
+        }
+    }
+    fn begin(&mut self, owner: SteamId, app: AppId, language: &str, count: u32,
+        retry: bool, now: std::time::Instant) -> Option<NewsTicket> {
+        let mut ticket = NewsTicket { owner, scope: self.scope, app, language: language.into(),
+            attempt: news_serial(), count };
+        if !ticket.valid() { return None; }
+        let key = ticket.key();
+        let slot = self.slots.get_or_default(key);
+        slot.expire(now);
+        if slot.answer.as_ref().is_some_and(|a| a.region || a.retry_wait(now).is_some()
+            || (!retry && a.ticket.count >= count)) { return None; }
+        if slot.pending.as_ref().is_some_and(|(t,_)| t.count >= count) { return None; }
+        // Upgrade a pending summary, never downgrade an already covered list.
+        if let Some(a) = slot.answer.as_ref() { ticket.count = ticket.count.max(a.ticket.count); }
+        slot.pending = Some((ticket.clone(), now));
+        Some(ticket)
+    }
+    fn complete(&mut self, ticket: &NewsTicket, result: &Result<Vec<News>, NewsFailure>, now: std::time::Instant) {
+        if ticket.scope != self.scope || !ticket.valid() { return; }
+        let Some(slot) = self.slots.get_mut(&ticket.key()) else { return; };
+        slot.expire(now);
+        if slot.pending.as_ref().is_none_or(|(sent,_)| sent != ticket) { return; }
+        slot.pending = None;
+        slot.answer = Some(NewsAnswer::new(ticket.clone(), result.clone(), now));
+    }
+}
+
 pub fn localized_user_files_key(steam_id: SteamId, kind: FileKind, filter: UserFilter, page: u32, language: &str) -> String {
     format!("{}/{}", user_files_key(steam_id, kind, filter, page), language)
 }
@@ -468,7 +619,9 @@ pub struct Cache {
     reader: crate::read_cache::ReadCache<ReaderTicket, Result<ReaderPage, String>, 48>,
     pub topics: crate::read_cache::ReadCache<String, Result<TopicPage, String>, 64>,
     pub threads: crate::read_cache::ReadCache<String, Result<Thread, String>, 64>,
+    /// Legacy demo news, never a live fallback.
     pub news: crate::read_cache::ReadCache<AppId, Result<Vec<News>, String>, 64>,
+    scoped_news: Arc<std::sync::Mutex<NewsBook>>,
     pub achievements: crate::read_cache::ReadCache<(SteamId, AppId), Result<Vec<model::Achievement>, String>, 32>,
     /// Favorites you changed this session.
     pub favorites: HashMap<u64, bool>,
@@ -498,6 +651,29 @@ impl Cache {
 
     pub fn home_activity(&self, owner: SteamId, language: &str) -> Option<&Result<crate::feed::Feed, String>> {
         self.home_activity.get(&(owner, language.to_owned()))
+    }
+
+    pub fn news_scope(&self) -> u64 {
+        self.scoped_news.lock().unwrap_or_else(|p| p.into_inner()).scope
+    }
+    /// The app-wide community event owner retires this book even for a same-account login.
+    pub fn retire_news(&self) {
+        *self.scoped_news.lock().unwrap_or_else(|p| p.into_inner()) = NewsBook::default();
+    }
+    pub fn news_read(&self, owner: SteamId, app: AppId, language: &str, count: u32, demo: bool) -> NewsRead {
+        if demo { return NewsRead { result: self.news.get(&app).cloned().map(Arc::new), ..Default::default() }; }
+        self.scoped_news.lock().unwrap_or_else(|p| p.into_inner())
+            .read(&(owner, app, language.to_owned()), count, std::time::Instant::now())
+    }
+    pub fn request_news(&self, owner: SteamId, app: AppId, language: &str, count: u32, retry: bool) -> Option<Request> {
+        self.scoped_news.lock().unwrap_or_else(|p| p.into_inner())
+            .begin(owner, app, language, count, retry, std::time::Instant::now()).map(Request::ScopedNews)
+    }
+    pub fn has_news(&self, owner: SteamId, language: &str, count: u32, demo: bool) -> bool {
+        if demo { return self.news.values().any(Result::is_ok); }
+        self.scoped_news.lock().unwrap_or_else(|p| p.into_inner()).slots.iter()
+            .any(|((who, _, lang), slot)| *who == owner && lang == language
+                && slot.answer.as_ref().is_some_and(|a| a.ticket.count >= count && a.result.is_ok()))
     }
 
     pub fn reader(&self, ticket: &ReaderTicket) -> Option<&Result<ReaderPage, String>> {
@@ -535,6 +711,10 @@ impl Cache {
             }
             Response::News { app_id, result } => {
                 self.news.insert(*app_id, result.clone());
+            }
+            Response::ScopedNews { ticket, result } => {
+                self.scoped_news.lock().unwrap_or_else(|p| p.into_inner())
+                    .complete(ticket, result, std::time::Instant::now());
             }
             Response::Achievements { steam_id, app_id, result, .. } => {
                 self.achievements.insert((*steam_id, *app_id), result.clone());
@@ -743,7 +923,19 @@ pub(crate) async fn handle(conn: Connection, me: SteamId, web: Result<Arc<Web>, 
             out(Response::Thread { key, result });
         }
         Request::News { app_id, count } => {
-            out(Response::News { app_id, result: news(app_id, count, &crate::detail_social::active_language()).await });
+            out(Response::News { app_id, result: news(app_id, count, &crate::detail_social::active_language()).await.map_err(|e| e.message) });
+        }
+        Request::ScopedNews(ticket) => {
+            let alive = || !conn.is_closed() && conn.steam_id() == me && ticket.owner == me && ticket.valid();
+            let result = if !alive() {
+                Err(NewsFailure::ordinary("The community news session changed."))
+            } else {
+                let result = tokio::time::timeout(std::time::Duration::from_secs(12),
+                    news(ticket.app, ticket.count, &ticket.language)).await
+                    .unwrap_or_else(|_| Err(NewsFailure::ordinary("News request timed out.")));
+                if alive() { result } else { Err(NewsFailure::ordinary("The community news session changed.")) }
+            };
+            out(Response::ScopedNews { ticket, result });
         }
         Request::Achievements { steam_id, app_id, language } => {
             let result = achievements(&conn, steam_id, app_id, &language).await;
@@ -1188,31 +1380,42 @@ fn parse_reader_comments(v: &serde_json::Value, start: u32) -> Result<model::Com
     Ok(model::Comments { items, total })
 }
 
-async fn news(app_id: AppId, count: u32, language: &str) -> Result<Vec<News>, String> {
-    let v: serde_json::Value = crate::http()
+async fn news(app_id: AppId, count: u32, language: &str) -> Result<Vec<News>, NewsFailure> {
+    let response = crate::http()
         .get("https://api.steampowered.com/ISteamNews/GetNewsForApp/v2/")
         .query(&[("appid", app_id.to_string()), ("count", count.to_string()), ("maxlength", "0".into()), ("format", "json".into()), ("l", language.to_owned())])
-        .send()
-        .await
-        .map_err(|e| e.to_string())?
-        .json()
-        .await
-        .map_err(|e| e.to_string())?;
-    let items = v.pointer("/appnews/newsitems").and_then(|n| n.as_array()).cloned().unwrap_or_default();
-    let s = |i: &serde_json::Value, k: &str| i.get(k).and_then(|x| x.as_str()).unwrap_or_default().to_string();
-    Ok(items
-        .iter()
-        .map(|i| News {
-            id: s(i, "gid"),
-            title: s(i, "title"),
-            url: s(i, "url"),
-            author: s(i, "author"),
-            contents: s(i, "contents").replace("{STEAM_CLAN_IMAGE}", "https://clan.akamai.steamstatic.com/images/"),
-            feed: s(i, "feedlabel"),
-            time: i.get("date").and_then(|d| d.as_u64()).unwrap_or(0),
+        .send().await.map_err(|_| NewsFailure::ordinary("Could not reach Steam news."))?;
+    if !response.status().is_success() {
+        return Err(NewsFailure::http(response.status().as_u16(),
+            response.headers().get("retry-after").and_then(|v| v.to_str().ok())));
+    }
+    let v: serde_json::Value = response.json().await
+        .map_err(|_| NewsFailure::ordinary("Steam returned invalid news JSON."))?;
+    parse_news(app_id, count, &v)
+}
+fn parse_news(app_id: AppId, count: u32, v: &serde_json::Value) -> Result<Vec<News>, NewsFailure> {
+    let bad = || NewsFailure::ordinary("Steam returned an invalid news list.");
+    let appnews = v.get("appnews").and_then(|x| x.as_object()).ok_or_else(bad)?;
+    if let Some(app) = appnews.get("appid") {
+        if app.as_u64().or_else(|| app.as_str()?.parse().ok()) != Some(u64::from(app_id)) { return Err(bad()); }
+    }
+    let items = appnews.get("newsitems").and_then(|n| n.as_array()).ok_or_else(bad)?;
+    let string = |i: &serde_json::Value, k: &str| i.get(k).and_then(|v| v.as_str()).unwrap_or_default().to_owned();
+    let mut list = Vec::new();
+    for i in items {
+        let id = i.get("gid").and_then(|v| v.as_str()).filter(|v| v.parse::<u64>().is_ok_and(|n| n != 0))
+            .ok_or_else(bad)?;
+        let title = i.get("title").and_then(|v| v.as_str()).ok_or_else(bad)?;
+        let contents = i.get("contents").and_then(|v| v.as_str()).ok_or_else(bad)?;
+        list.push(News {
+            id: id.to_owned(), title: title.to_owned(), url: string(i, "url"), author: string(i, "author"),
+            contents: contents.replace("{STEAM_CLAN_IMAGE}", "https://clan.akamai.steamstatic.com/images/"),
+            feed: string(i, "feedlabel"), time: i.get("date").and_then(|d| d.as_u64()).unwrap_or(0),
             external: i.get("is_external_url").and_then(|d| d.as_bool()).unwrap_or(false),
-        })
-        .collect())
+        });
+    }
+    list.truncate(count as usize);
+    Ok(list)
 }
 
 // ---------- HTML ----------
@@ -1891,4 +2094,106 @@ fn ui_w15_membership_negative_requires_complete_scope_page() {
     assert!(single_page_absence(Some(1), &[row.clone()]));
     assert!(!single_page_absence(Some(3), &[row.clone()]));
     assert!(!single_page_absence(Some(2), &[row.clone(), row]));
+}
+
+#[cfg(test)]
+mod w17_scoped_news_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+    fn news_rows(count: u32) -> Vec<News> {
+        (1..=count).map(|n| News { id: n.to_string(), title: format!("fixture {n}"), ..Default::default() }).collect()
+    }
+    #[test]
+    fn w17_scoped_news_summary_upgrade_and_out_of_order_receipts() {
+        let now = Instant::now();
+        let mut book = NewsBook::default();
+        let three = book.begin(11, 42, "english", NEWS_SUMMARY, false, now).unwrap();
+        assert!(book.begin(11, 42, "english", NEWS_SUMMARY, false, now).is_none());
+        let twenty = book.begin(11, 42, "english", NEWS_LIST, false, now).unwrap();
+        assert_ne!(three.attempt, twenty.attempt);
+        book.complete(&three, &Ok(news_rows(3)), now);
+        let read = book.read(&twenty.key(), NEWS_LIST, now);
+        assert!(read.result.is_none() && read.wait.is_some());
+        for invalid in [
+            NewsTicket { owner: 12, ..twenty.clone() },
+            NewsTicket { app: 43, ..twenty.clone() },
+            NewsTicket { count: 3, ..twenty.clone() },
+            NewsTicket { attempt: three.attempt, ..twenty.clone() },
+        ] {
+            book.complete(&invalid, &Ok(vec![]), now);
+            assert!(book.read(&twenty.key(), NEWS_LIST, now).wait.is_some());
+        }
+        book.complete(&twenty, &Ok(news_rows(20)), now);
+        let summary = book.read(&twenty.key(), NEWS_SUMMARY, now);
+        assert_eq!(summary.result.as_deref().unwrap().as_ref().unwrap().iter().take(3).count(), 3);
+        assert_eq!(book.read(&twenty.key(), NEWS_LIST, now).result.as_deref().unwrap().as_ref().unwrap().len(), 20);
+        book.complete(&three, &Ok(vec![]), now);
+        book.complete(&twenty, &Ok(vec![]), now); // terminal duplicate
+        assert_eq!(book.read(&twenty.key(), NEWS_LIST, now).result.as_deref().unwrap().as_ref().unwrap().len(), 20);
+        assert!(book.begin(11, 42, "english", NEWS_SUMMARY, false, now).is_none());
+    }
+
+    #[test]
+    fn w17_scoped_news_language_and_same_owner_retirement() {
+        let mut cache = Cache::default();
+        let Request::ScopedNews(en) = cache.request_news(11, 42, "english", NEWS_LIST, false).unwrap() else { panic!("scoped") };
+        let Request::ScopedNews(zh) = cache.request_news(11, 42, "schinese", NEWS_LIST, false).unwrap() else { panic!("scoped") };
+        cache.apply(&Response::ScopedNews { ticket: en.clone(), result: Ok(news_rows(20)) });
+        assert!(cache.news_read(11, 42, "schinese", NEWS_LIST, false).wait.is_some());
+        assert!(cache.news_read(12, 42, "english", NEWS_LIST, false).result.is_none());
+        cache.retire_news(); // same-account LoggedIn / reconnect boundary
+        let Request::ScopedNews(fresh) = cache.request_news(11, 42, "schinese", NEWS_LIST, false).unwrap() else { panic!("scoped") };
+        assert_ne!(fresh.scope, zh.scope);
+        cache.apply(&Response::ScopedNews { ticket: zh, result: Ok(news_rows(20)) });
+        cache.apply(&Response::News { app_id: 42, result: Ok(news_rows(20)) }); // legacy demo only
+        assert!(cache.news_read(11, 42, "schinese", NEWS_LIST, false).result.is_none());
+        assert!(cache.news_read(11, 42, "schinese", NEWS_LIST, false).wait.is_some());
+        assert!(cache.news_read(11, 42, "schinese", NEWS_LIST, true).result.is_some());
+        cache.apply(&Response::ScopedNews { ticket: fresh, result: Ok(vec![]) });
+        assert!(cache.news_read(11, 42, "schinese", NEWS_LIST, false).result.as_deref().unwrap().as_ref().unwrap().is_empty());
+    }
+
+    #[test]
+    fn w17_scoped_news_status_cooldown_timeout_and_retry_ticket() {
+        let start = Instant::now();
+        let mut book = NewsBook::default();
+        let t = book.begin(11, 42, "english", NEWS_SUMMARY, false, start).unwrap();
+        book.complete(&t, &Err(NewsFailure::http(429, Some("90"))), start);
+        assert_eq!(book.read(&t.key(), NEWS_LIST, start).retry_wait, Some(Duration::from_secs(90)));
+        assert!(book.begin(11, 42, "english", NEWS_LIST, true, start + Duration::from_secs(89)).is_none());
+        let later = start + Duration::from_secs(90);
+        let retry = book.begin(11, 42, "english", NEWS_LIST, true, later).unwrap();
+        let expired = later + NEWS_TIMEOUT;
+        let read = book.read(&retry.key(), NEWS_LIST, expired);
+        assert!(read.wait.is_none() && read.result.as_deref().unwrap().is_err());
+        let latest = book.begin(11, 42, "english", NEWS_LIST, true, expired).unwrap();
+        book.complete(&retry, &Ok(news_rows(20)), expired);
+        assert!(book.read(&latest.key(), NEWS_LIST, expired).wait.is_some());
+        book.complete(&latest, &Err(NewsFailure::http(451, None)), expired);
+        let denied = book.read(&latest.key(), NEWS_LIST, expired);
+        assert!(denied.region && !denied.can_retry());
+        assert!(book.begin(11, 42, "english", NEWS_LIST, true, expired + Duration::from_secs(3600)).is_none());
+        assert_eq!(NewsFailure::http(429, None).retry_after, Some(Duration::from_secs(60)));
+        assert!(!NewsFailure::http(503, None).region);
+    }
+
+    #[test]
+    fn w17_scoped_news_parser_rejects_malformed_distinguishes_legal_empty() {
+        for bad in [
+            serde_json::json!({}),
+            serde_json::json!({"appnews": {"newsitems": null}}),
+            serde_json::json!({"appnews": {"newsitems": {}}}),
+            serde_json::json!({"appnews": {"newsitems": [null]}}),
+            serde_json::json!({"appnews": {"newsitems": [{"gid":"bad","title":"x","contents":""}]}}),
+            serde_json::json!({"appnews": {"newsitems": [{"gid":"10","title":"x"}]}}),
+            serde_json::json!({"appnews": {"appid": 43, "newsitems": []}}),
+        ] { assert!(parse_news(42, NEWS_LIST, &bad).is_err(), "{bad}"); }
+        assert!(parse_news(42, NEWS_LIST, &serde_json::json!({"appnews": {"appid": 42, "newsitems": []}})).unwrap().is_empty());
+        let good = serde_json::json!({"appnews": {"appid": 42, "newsitems": [
+            {"gid":"12","title":"fixture","contents":"{STEAM_CLAN_IMAGE}/x","date":1}
+        ]}});
+        let list = parse_news(42, NEWS_LIST, &good).unwrap();
+        assert_eq!(list[0].id, "12");
+        assert!(list[0].contents.contains("clan.akamai.steamstatic.com"));
+    }
 }
