@@ -875,6 +875,12 @@ impl ListedDropdown {
         ctx.request_repaint();
     }
 
+    pub(super) fn retire_row(&mut self, section: usize, row: Id) {
+        if self.opened.as_ref().is_some_and(|(origin, _)| (origin.section, origin.row) == (section, row)) {
+            self.fresh = None;
+        }
+    }
+
     pub(super) fn close(&mut self, ctx: &egui::Context) -> Option<(usize, Id)> {
         let (origin, _) = self.opened.take()?;
         self.context = None;
@@ -1014,8 +1020,11 @@ pub(super) fn route_listed_setting_row(
     if !open && !bp.settings.listed_dropdown.is_open() {
         return;
     }
-    let Some(options) = step.menu.clone() else { return };
     let section = bp.settings.section;
+    let Some(options) = step.menu.clone() else {
+        bp.settings.listed_dropdown.retire_row(section, id);
+        return;
+    };
     let origin = ListedChoiceOrigin {
         section, row: id, title: title.to_owned(), value: value.to_owned(), options,
     };
@@ -2189,13 +2198,13 @@ pub(super) fn draw_choice(
     let listed_row = steam_skin && step.menu.is_some() && listed_dropdown_root(bp);
     let disabled_night_time = steam_launcher && section == DISPLAY && at_start && at_end
         && matches!(key.as_str(), "disp-night-from" | "disp-night-to");
-    let unavailable_mode = section==DISPLAY && matches!(key.as_str(),"disp-resolution" | "disp-dock-mode")
+    let unavailable_mode = section==DISPLAY && matches!(key.as_str(),"disp-resolution" | "disp-dock-mode" | "disp-refresh-rate")
         && at_start && at_end && step.menu.is_none();
     let note = note;
     let dropdown = position_row || theme_row || listed_row || unavailable_mode;
     let launcher_theme_row = theme_row && steam_launcher;
     let compact_refresh = settings_compact_display_refresh(
-        steam_launcher && section == DISPLAY, listed_row, &key,
+        steam_launcher && section == DISPLAY, listed_row || unavailable_mode, &key,
     );
     let label = if launcher_theme_row {
         t!("Current Keyboard Theme").to_owned()
@@ -2312,7 +2321,11 @@ pub(super) fn draw_choice(
         let activation = body_input.activate(child, id, &hit, r, Some(selector));
         let activated = activation != Activation::None;
         let was_open = settings_dropdown_open(bp);
-        if listed_row && !disabled_night_time {
+        if unavailable_mode && key == "disp-refresh-rate" {
+            // Pending/readback-invalid can arrive on a second pass of this same
+            // frame. Retire the exact old source before it can consume A/touch.
+            bp.settings.listed_dropdown.retire_row(section, id);
+        } else if listed_row && !disabled_night_time {
             // Keep refreshing the already-open picker on its existing
             // origin; the new geometry gate controls opening only.
             route_listed_setting_row(bp, child.ctx(), id, &label, &value, visible, activated, step);

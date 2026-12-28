@@ -358,7 +358,15 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
     let cal_status_text = refresh_calibration_subtitle(
         bp.settings.panel_cal_cache.as_ref().and_then(|(_, status)| status.as_ref()),
     );
-    let refresh_note = panel_refresh_note(cal_status_text, request, live_mode.as_deref());
+    let refresh_managed = panel_refresh_readback_managed();
+    let refresh_ready = panel_refresh_edit_ready(request, refresh_managed, live_mode.as_deref());
+    let mut refresh_note = panel_refresh_note(cal_status_text, request, live_mode.as_deref());
+    if !refresh_ready {
+        refresh_note.push_str("\n");
+        refresh_note.push_str(t!("Display update in progress; try again."));
+    }
+    let refresh_wake = current_wake_epoch();
+    let rates = [panel_refresh::OdinRefreshRate::Hz60, panel_refresh::OdinRefreshRate::Hz120];
     let mut out = vec![
         Row::ColorPreview {
             params: preview_params,
@@ -369,10 +377,24 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
             t!("Refresh rate"),
             &refresh_note,
             saved_rate.map(refresh_rate_label).unwrap_or_else(|| t!("Unknown").to_owned()),
-            request.is_some() || selected_rate == Some(0),
-            request.is_some() || selected_rate == Some(1),
-            menu_step([panel_refresh::OdinRefreshRate::Hz60, panel_refresh::OdinRefreshRate::Hz120].map(refresh_rate_label),
-                selected_rate, |bp, f, _, change| {
+            !refresh_ready || selected_rate == Some(0),
+            !refresh_ready || selected_rate == Some(1),
+            if !refresh_ready {
+                step_act(|_, _, _, _| {})
+            } else {
+                // A new wake/transaction invalidates an open review even if the
+                // visible saved value has returned to the same number.
+                keyed_menu_step(rates.iter().map(|&rate| (
+                    format!("panel-refresh:{rate:?}:{refresh_wake}:{readback_after:?}"),
+                    refresh_rate_label(rate).to_owned(),
+                )), selected_rate, move |bp, f, ctx, change| {
+                let (pending, latest_after) = panel_change_snapshot();
+                if current_wake_epoch() != refresh_wake || latest_after != readback_after
+                    || !panel_refresh_edit_ready(pending, panel_refresh_readback_managed(),
+                        panel_mode_readback(ctx, pending.is_none(), latest_after).as_deref()) {
+                    f.actions.push(Action::Toast(t!("Display update in progress; try again.").into()));
+                    return;
+                }
                 let cur = panel_refresh::PanelRefreshStore::global()
                     .lock()
                     .map(|s| s.baseline())
@@ -386,10 +408,12 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
                     panel_refresh::OdinRefreshRate::Hz120,
                 ];
                 let idx = rates.iter().position(|r| *r == cur).unwrap_or(1);
+                if selected_rate != Some(idx) { return; }
                 let next = rates[change.index(rates.len(), idx)];
                 if f.app.demo || next == cur { return; }
                 spawn_panel_refresh(f,next);
-            }),
+            })
+            },
         ),
         choice(
             "disp-color-preset",
@@ -1714,6 +1738,17 @@ fn panel_refresh_note(calibration: &str, request: Option<panel_refresh::OdinRefr
     }
 }
 
+fn panel_refresh_readback_managed() -> bool {
+    #[cfg(target_os = "linux")]
+    { dock_profile::live_dock_session() }
+    #[cfg(not(target_os = "linux"))]
+    { false }
+}
+
+fn panel_refresh_edit_ready(request: Option<panel_refresh::OdinRefreshRate>, managed: bool, live: Option<&str>) -> bool {
+    request.is_none() && (!managed || live.is_some())
+}
+
 fn panel_mode_readback(ctx: &egui::Context, no_request: bool, readback_after: Option<Instant>) -> Option<String> {
     #[cfg(target_os = "linux")]
     if no_request && dock_profile::live_dock_session() {
@@ -2581,6 +2616,18 @@ mod refresh_subtitle_tests {
                     if label == t!("HDR Color Guard") && value == expected)));
             }
         }
+    }
+
+    #[test]
+    fn w40_refresh_waits_for_actual_current_readback() {
+        let request = panel_refresh::OdinRefreshRate::Hz120;
+        assert!(!panel_refresh_edit_ready(Some(request), true, Some("60.000 Hz")));
+        assert!(!panel_refresh_edit_ready(Some(request), false, None));
+        assert!(!panel_refresh_edit_ready(None, true, None));
+        assert!(panel_refresh_edit_ready(None, true, Some("120.000 Hz")));
+        // Unmanaged previews can still edit the saved preference without a
+        // fictitious live mode; no hardware is involved.
+        assert!(panel_refresh_edit_ready(None, false, None));
     }
 
     #[test]

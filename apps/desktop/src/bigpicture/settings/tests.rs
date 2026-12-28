@@ -4246,6 +4246,47 @@ mod w195_gap4_settings {
     }
 
     #[test]
+    fn w40_refresh_pending_retires_same_pass_and_requires_new_gesture() {
+        let ctx=egui::Context::default();
+        let screen=Rect::from_min_size(egui::Pos2::ZERO,vec2(1920.0,1080.0));
+        let row=Id::unique(("bp-set-row",DISPLAY,"disp-refresh-rate"));
+        let mut sheet=ListedDropdown::default();
+        let drive=|sheet:&mut ListedDropdown,open:bool,down:bool,confirm:bool,pending:bool| {
+            let mut result=None;
+            let mut output=ctx.run_ui(egui::RawInput{focused:true,screen_rect:Some(screen),..Default::default()},|ui|{
+                let step=menu_step(["60 Hz","120 Hz"],Some(0),|_,_,_,_| panic!("no hardware in fixture"));
+                let origin=ListedChoiceOrigin{section:DISPLAY,row,title:"Refresh rate".into(),value:"60 Hz".into(),
+                    options:step.menu.clone().unwrap()};
+                if !pending || sheet.is_open() { sheet.route_row(&ctx,origin,step,open); }
+                // Simulate an invalidated row after it was already rendered in
+                // this pass. Old fresh StepAct must be retired without applying.
+                if pending {sheet.retire_row(DISPLAY,row);}
+                let input=SettingsDropdownFrame{dir:down.then_some(Dir::Down),confirm,..Default::default()};
+                result=sheet.draw(ui,screen,1.0,&input,None).map(|(_,id,pick)|{
+                    assert_eq!(id,row);
+                    pick.map(|(_,index)|index)
+                });
+            });
+            output.textures_delta.clear();
+            result
+        };
+        assert_eq!(drive(&mut sheet,true,false,true,true),None);
+        assert!(!sheet.is_open());
+        assert_eq!(drive(&mut sheet,true,false,true,false),None);
+        assert!(sheet.is_open());
+        drive(&mut sheet,false,false,false,false);
+        drive(&mut sheet,false,true,false,false);
+        assert_eq!(drive(&mut sheet,false,false,true,true),Some(None));
+        assert!(!sheet.is_open());
+        assert_eq!(drive(&mut sheet,false,false,true,false),None);
+        assert!(!sheet.is_open());
+        assert_eq!(drive(&mut sheet,true,false,true,false),None);
+        drive(&mut sheet,false,false,false,false);
+        drive(&mut sheet,false,true,false,false);
+        assert_eq!(drive(&mut sheet,false,false,true,false),Some(Some(1)));
+    }
+
+    #[test]
     fn w40_game_cap_more_is_navigation_only_and_cancel_keeps_original_index() {
         use crate::app::{DisplayResolutionPrefs,ResolutionPreset};
         use ResolutionPreset::*;
