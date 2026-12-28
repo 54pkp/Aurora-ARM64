@@ -1,0 +1,1061 @@
+diff --git a/protocols/meson.build b/protocols/meson.build
+--- a/protocols/meson.build
++++ b/protocols/meson.build
+@@ -10,6 +10,7 @@
+ 	'aurora-odin-menu-v1.xml',
+ 	'aurora-game-capture-v1.xml',
+ 	'aurora-game-input-v1.xml',
++	'aurora-game-scaling-v1.xml',
+ 	wl_protocol_dir / 'unstable/relative-pointer/relative-pointer-unstable-v1.xml',
+ 	wl_protocol_dir / 'stable/tablet/tablet-v2.xml',
+ 	wl_protocol_dir / 'stable/xdg-shell/xdg-shell.xml',
+diff --git a/sway/meson.build b/sway/meson.build
+--- a/sway/meson.build
++++ b/sway/meson.build
+@@ -10,6 +10,7 @@
+ 	'odin_menu.c',
+ 	'game_capture.c',
+ 	'game_input.c',
++	'game_scaling.c',
+ 	'realtime.c',
+ 	'scene_descriptor.c',
+ 	'server.c',
+diff --git a/sway/server.c b/sway/server.c
+--- a/sway/server.c
++++ b/sway/server.c
+@@ -64,6 +64,7 @@
+ #include "sway/odin_menu.h"
+ #include "sway/game_capture.h"
+ #include "sway/game_input.h"
++#include "sway/game_scaling.h"
+ #include "sway/input/cursor.h"
+ #include "sway/tree/root.h"
+ #include "sway/tree/workspace.h"
+@@ -147,7 +148,8 @@
+ 	const struct wlr_security_context_v1_state *security_context =
+ 		wlr_security_context_manager_v1_lookup_client(
+ 		server.security_context_manager_v1, (struct wl_client *)client);
+-	if (odin_menu_global(global) || odin_capture_global(global) || odin_game_input_global(global)) {
++	if (odin_menu_global(global) || odin_capture_global(global) || odin_game_input_global(global) ||
++			odin_scaling_global(global)) {
+ 		return !security_context && odin_menu_trusted(client);
+ 	}
+ 	if (is_privileged(global)) {
+@@ -542,6 +544,7 @@
+ 	odin_menu_init(server->wl_display);
+ 	odin_capture_init(server->wl_display);
+ 	odin_game_input_init(server->wl_display);
++	odin_scaling_init(server->wl_display);
+ 	if (!wlr_viewporter_create(server->wl_display)) {
+ 		sway_log(SWAY_ERROR, "Failed to create viewporter");
+ 		return false;
+diff --git a/sway/desktop/output.c b/sway/desktop/output.c
+--- a/sway/desktop/output.c
++++ b/sway/desktop/output.c
+@@ -23,6 +23,7 @@
+ #include "sway/config.h"
+ #include "sway/game_capture.h"
+ #include "sway/game_input.h"
++#include "sway/game_scaling.h"
+ #include "sway/desktop/transaction.h"
+ #include "sway/input/input-manager.h"
+ #include "sway/input/seat.h"
+@@ -277,6 +278,7 @@
+ 		return 0;
+ 	}
+ 
++	odin_scaling_prepare(output);
+ 	output_configure_scene(output, &root->root_scene->tree.node, 1.0f);
+ 
+ 	struct wlr_scene_output_state_options opts = {
+@@ -291,6 +293,7 @@
+ 	struct wlr_output_state pending;
+ 	wlr_output_state_init(&pending);
+ 	if (!wlr_scene_output_build_state(output->scene_output, &pending, &opts)) {
++		odin_scaling_commit(output, false);
+ 		wlr_output_state_finish(&pending);
+ 		return 0;
+ 	}
+@@ -306,12 +309,14 @@
+ 	}
+ 
+ 	if (!wlr_output_commit_state(output->wlr_output, &pending)) {
++		odin_scaling_commit(output, false);
+ 		sway_log(SWAY_ERROR, "Page-flip failed on output %s", output->wlr_output->name);
+ 	} else if (pending.committed & WLR_OUTPUT_STATE_BUFFER) {
+ 		// Sway and the private wlroots are pinned together. Only classify
+ 		// successful commits from this exact scene repaint.
+ 		odin_queue(&output->odin, output->wlr_output->commit_seq,
+ 			scene_output->WLR_PRIVATE.prev_scanout);
++		odin_scaling_commit(output, true);
+ 	}
+ 	wlr_output_state_finish(&pending);
+ 	return 0;
+@@ -319,6 +324,7 @@
+ 
+ static void handle_frame(struct wl_listener *listener, void *user_data) {
+ 	odin_game_input_revalidate();
++	odin_scaling_revalidate();
+ 	odin_capture_revalidate();
+ 	struct sway_output *output =
+ 		wl_container_of(listener, output, frame);
+diff --git a/sway/desktop/transaction.c b/sway/desktop/transaction.c
+--- a/sway/desktop/transaction.c
++++ b/sway/desktop/transaction.c
+@@ -6,6 +6,7 @@
+ #include "sway/config.h"
+ #include "sway/game_capture.h"
+ #include "sway/game_input.h"
++#include "sway/game_scaling.h"
+ #include "sway/scene_descriptor.h"
+ #include "sway/desktop/idle_inhibit_v1.h"
+ #include "sway/desktop/transaction.h"
+@@ -772,6 +773,7 @@
+ 	}
+ 	transaction_apply(server.queued_transaction);
+ 	arrange_root(root);
++	odin_scaling_revalidate();
+ 	cursor_rebase_all();
+ 	transaction_destroy(server.queued_transaction);
+ 	server.queued_transaction = NULL;
+diff --git a/sway/tree/view.c b/sway/tree/view.c
+--- a/sway/tree/view.c
++++ b/sway/tree/view.c
+@@ -21,6 +21,7 @@
+ #include "sway/criteria.h"
+ #include "sway/game_capture.h"
+ #include "sway/game_input.h"
++#include "sway/game_scaling.h"
+ #include "sway/commands.h"
+ #include "sway/desktop/transaction.h"
+ #include "sway/desktop/idle_inhibit_v1.h"
+@@ -816,6 +817,7 @@
+ 			  bool fullscreen, struct wlr_output *fullscreen_output,
+ 			  bool decoration) {
+ 	odin_game_input_revoke();
++	odin_scaling_revoke();
+ 	odin_capture_revoke_occluded();
+ 	if (!sway_assert(view->surface == NULL, "cannot map mapped view")) {
+ 		return;
+@@ -976,6 +978,7 @@
+ 
+ void view_unmap(struct sway_view *view) {
+ 	odin_game_input_revoke();
++	odin_scaling_revoke();
+ 	odin_capture_revoke_occluded();
+ 	wl_signal_emit_mutable(&view->events.unmap, view);
+ 
+diff --git a/sway/desktop/xdg_shell.c b/sway/desktop/xdg_shell.c
+--- a/sway/desktop/xdg_shell.c
++++ b/sway/desktop/xdg_shell.c
+@@ -9,6 +9,7 @@
+ #include "sway/decoration.h"
+ #include "sway/game_capture.h"
+ #include "sway/game_input.h"
++#include "sway/game_scaling.h"
+ #include "sway/scene_descriptor.h"
+ #include "sway/desktop/transaction.h"
+ #include "sway/input/cursor.h"
+@@ -27,6 +28,7 @@
+ 
+ static void popup_handle_new_popup(struct wl_listener *listener, void *data) {
+ 	odin_game_input_revoke();
++	odin_scaling_revoke();
+ 	odin_capture_revoke_occluded();
+ 	struct sway_xdg_popup *popup =
+ 		wl_container_of(listener, popup, new_popup);
+@@ -372,6 +374,7 @@
+ 
+ static void handle_new_popup(struct wl_listener *listener, void *data) {
+ 	odin_game_input_revoke();
++	odin_scaling_revoke();
+ 	odin_capture_revoke_occluded();
+ 	struct sway_xdg_shell_view *xdg_shell_view =
+ 		wl_container_of(listener, xdg_shell_view, new_popup);
+diff --git a/sway/lock.c b/sway/lock.c
+--- a/sway/lock.c
++++ b/sway/lock.c
+@@ -5,6 +5,7 @@
+ #include "sway/input/cursor.h"
+ #include "sway/game_capture.h"
+ #include "sway/game_input.h"
++#include "sway/game_scaling.h"
+ #include "sway/input/keyboard.h"
+ #include "sway/input/seat.h"
+ #include "sway/layers.h"
+@@ -259,6 +260,7 @@
+ 
+ static void handle_session_lock(struct wl_listener *listener, void *data) {
+ 	odin_game_input_revoke();
++	odin_scaling_revoke();
+ 	odin_capture_revoke_locked();
+ 	struct wlr_session_lock_v1 *lock = data;
+ 	struct wl_client *client = wl_resource_get_client(lock->resource);
+diff --git a/sway/desktop/layer_shell.c b/sway/desktop/layer_shell.c
+--- a/sway/desktop/layer_shell.c
++++ b/sway/desktop/layer_shell.c
+@@ -12,6 +12,7 @@
+ #include "sway/scene_descriptor.h"
+ #include "sway/game_capture.h"
+ #include "sway/game_input.h"
++#include "sway/game_scaling.h"
+ #include "sway/desktop/transaction.h"
+ #include "sway/input/cursor.h"
+ #include "sway/input/input-manager.h"
+@@ -287,6 +288,7 @@
+ 
+ static void handle_map(struct wl_listener *listener, void *data) {
+ 	odin_game_input_revoke();
++	odin_scaling_revalidate();
+ 	odin_capture_revoke_occluded();
+ 	struct sway_layer_surface *surface = wl_container_of(listener,
+ 			surface, map);
+diff --git a/sway/tree/output.c b/sway/tree/output.c
+--- a/sway/tree/output.c
++++ b/sway/tree/output.c
+@@ -7,6 +7,7 @@
+ #include "sway/ipc-server.h"
+ #include "sway/layers.h"
+ #include "sway/output.h"
++#include "sway/game_scaling.h"
+ #include "sway/tree/arrange.h"
+ #include "sway/tree/workspace.h"
+ #include "sway/server.h"
+@@ -148,6 +149,7 @@
+ }
+ 
+ void output_enable(struct sway_output *output) {
++	odin_scaling_revoke();
+ 	if (!sway_assert(!output->enabled, "output is already enabled")) {
+ 		return;
+ 	}
+@@ -277,6 +279,7 @@
+ }
+ 
+ void output_disable(struct sway_output *output) {
++	odin_scaling_revoke();
+ 	if (!sway_assert(output->enabled, "Expected an enabled output")) {
+ 		return;
+ 	}
+diff --git a/sway/input/cursor.c b/sway/input/cursor.c
+--- a/sway/input/cursor.c
++++ b/sway/input/cursor.c
+@@ -20,6 +20,7 @@
+ #include "util.h"
+ #include "sway/commands.h"
+ #include "sway/input/cursor.h"
++#include "sway/game_scaling.h"
+ #include "sway/odin_menu.h"
+ #include "sway/input/keyboard.h"
+ #include "sway/input/tablet.h"
+@@ -319,14 +320,25 @@
+ 			return;
+ 		}
+ 
++		double sdx = dx, sdy = dy;
++		odin_scaling_delta(surface, &sdx, &sdy, true);
+ 		double sx_confined, sy_confined;
+-		if (!wlr_region_confine(&cursor->confine, sx, sy, sx + dx, sy + dy,
+-				&sx_confined, &sy_confined)) {
++		pixman_region32_t bounded;
++		pixman_region32_init(&bounded);
++		pixman_region32_copy(&bounded, &cursor->confine);
++		struct wlr_box crop;
++		if (odin_scaling_crop(surface, &crop))
++			pixman_region32_intersect_rect(&bounded, &bounded, crop.x, crop.y, crop.width, crop.height);
++		bool confined = wlr_region_confine(&bounded, sx, sy, sx + sdx, sy + sdy,
++			&sx_confined, &sy_confined);
++		pixman_region32_fini(&bounded);
++		if (!confined) {
+ 			return;
+ 		}
+ 
+ 		dx = sx_confined - sx;
+ 		dy = sy_confined - sy;
++		odin_scaling_delta(surface, &dx, &dy, false);
+ 	}
+ 
+ 	wlr_cursor_move(cursor->cursor, device, dx, dy);
+@@ -858,7 +870,13 @@
+ 
+ static void check_constraint_region(struct sway_cursor *cursor) {
+ 	struct wlr_pointer_constraint_v1 *constraint = cursor->active_constraint;
+-	pixman_region32_t *region = &constraint->region;
++	pixman_region32_t bounded;
++	pixman_region32_init(&bounded);
++	pixman_region32_copy(&bounded, &constraint->region);
++	struct wlr_box crop;
++	if (odin_scaling_crop(constraint->surface, &crop))
++		pixman_region32_intersect_rect(&bounded, &bounded, crop.x, crop.y, crop.width, crop.height);
++	pixman_region32_t *region = &bounded;
+ 	struct sway_view *view = view_from_wlr_surface(constraint->surface);
+ 	if (cursor->active_confine_requires_warp && view) {
+ 		cursor->active_confine_requires_warp = false;
+@@ -867,6 +885,8 @@
+ 
+ 		double sx = cursor->cursor->x - con->pending.content_x + view->geometry.x;
+ 		double sy = cursor->cursor->y - con->pending.content_y + view->geometry.y;
++		odin_scaling_layout_to_surface(constraint->surface, cursor->cursor->x,
++			cursor->cursor->y, &sx, &sy);
+ 
+ 		if (!pixman_region32_contains_point(region,
+ 				floor(sx), floor(sy), NULL)) {
+@@ -876,9 +896,10 @@
+ 				double sx = (boxes[0].x1 + boxes[0].x2) / 2.;
+ 				double sy = (boxes[0].y1 + boxes[0].y2) / 2.;
+ 
+-				wlr_cursor_warp_closest(cursor->cursor, NULL,
+-					sx + con->pending.content_x - view->geometry.x,
+-					sy + con->pending.content_y - view->geometry.y);
++				double lx = sx + con->pending.content_x - view->geometry.x;
++				double ly = sy + con->pending.content_y - view->geometry.y;
++				odin_scaling_surface_to_layout(constraint->surface, sx, sy, &lx, &ly);
++				wlr_cursor_warp_closest(cursor->cursor, NULL, lx, ly);
+ 
+ 				cursor_rebase(cursor);
+ 			}
+@@ -887,10 +908,11 @@
+ 
+ 	// A locked pointer will result in an empty region, thus disallowing all movement
+ 	if (constraint->type == WLR_POINTER_CONSTRAINT_V1_CONFINED) {
+-		pixman_region32_copy(&cursor->confine, region);
++		pixman_region32_copy(&cursor->confine, &constraint->region);
+ 	} else {
+ 		pixman_region32_clear(&cursor->confine);
+ 	}
++	pixman_region32_fini(&bounded);
+ }
+ 
+ static void handle_constraint_commit(struct wl_listener *listener,
+@@ -1346,6 +1368,11 @@
+ 	if (constraint->current.cursor_hint.enabled) {
+ 		double sx = constraint->current.cursor_hint.x;
+ 		double sy = constraint->current.cursor_hint.y;
++		struct wlr_box crop;
++		if (odin_scaling_crop(constraint->surface, &crop)) {
++			sx = fmax(crop.x, fmin(sx, crop.x + crop.width - 0.001));
++			sy = fmax(crop.y, fmin(sy, crop.y + crop.height - 0.001));
++		}
+ 
+ 		struct sway_view *view = view_from_wlr_surface(constraint->surface);
+ 		if (!view) {
+@@ -1356,6 +1383,7 @@
+ 
+ 		double lx = sx + con->pending.content_x - view->geometry.x;
+ 		double ly = sy + con->pending.content_y - view->geometry.y;
++		odin_scaling_surface_to_layout(constraint->surface, sx, sy, &lx, &ly);
+ 
+ 		wlr_cursor_warp(cursor->cursor, NULL, lx, ly);
+ 
+diff --git a/sway/input/seatop_down.c b/sway/input/seatop_down.c
+--- a/sway/input/seatop_down.c
++++ b/sway/input/seatop_down.c
+@@ -3,6 +3,7 @@
+ #include <wlr/types/wlr_tablet_v2.h>
+ #include <wlr/types/wlr_touch.h>
+ #include "sway/input/cursor.h"
++#include "sway/game_scaling.h"
+ #include "sway/input/seat.h"
+ #include "sway/tree/view.h"
+ #include "sway/desktop/transaction.h"
+@@ -45,6 +46,7 @@
+ 	double moved_y = ly - point_event->ref_ly;
+ 	double sx = point_event->ref_con_lx + moved_x;
+ 	double sy = point_event->ref_con_ly + moved_y;
++	odin_scaling_layout_to_surface(e->surface, lx, ly, &sx, &sy);
+ 
+ 	wlr_seat_touch_notify_motion(seat->wlr_seat, event->time_msec,
+ 		event->touch_id, sx, sy);
+@@ -162,6 +164,8 @@
+ 		double moved_y = seat->cursor->cursor->y - e->ref_ly;
+ 		double sx = e->ref_con_lx + moved_x;
+ 		double sy = e->ref_con_ly + moved_y;
++		odin_scaling_layout_to_surface(e->surface, seat->cursor->cursor->x,
++			seat->cursor->cursor->y, &sx, &sy);
+ 		wlr_seat_pointer_notify_motion(seat->wlr_seat, time_msec, sx, sy);
+ 	}
+ }
+@@ -183,6 +187,8 @@
+ 		double moved_y = seat->cursor->cursor->y - e->ref_ly;
+ 		double sx = e->ref_con_lx + moved_x;
+ 		double sy = e->ref_con_ly + moved_y;
++		odin_scaling_layout_to_surface(e->surface, seat->cursor->cursor->x,
++			seat->cursor->cursor->y, &sx, &sy);
+ 		wlr_tablet_v2_tablet_tool_notify_motion(tool->tablet_v2_tool, sx, sy);
+ 	}
+ }
+diff --git a/sway/game_scaling.c b/sway/game_scaling.c
+new file mode 100644
+--- /dev/null
++++ b/sway/game_scaling.c
+@@ -0,0 +1,645 @@
++// Private independent native game scaling lease. No desktop/output mode mutation.
++#ifndef _GNU_SOURCE
++#define _GNU_SOURCE
++#endif
++#include <limits.h>
++#include <math.h>
++#include <poll.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/syscall.h>
++#include <unistd.h>
++#include <wayland-server-core.h>
++#include <wlr/types/wlr_compositor.h>
++#include <wlr/types/wlr_cursor.h>
++#include <wlr/types/wlr_scene.h>
++#include <wlr/types/wlr_security_context_v1.h>
++#include <wlr/types/wlr_seat.h>
++#include <wlr/types/wlr_xdg_shell.h>
++#include "aurora-game-scaling-v1-protocol.h"
++#include "sway/game_scaling.h"
++#include "sway/odin_menu.h"
++#include "sway/input/cursor.h"
++#include "sway/input/input-manager.h"
++#include "sway/input/seat.h"
++#include "sway/layers.h"
++#include "sway/output.h"
++#include "sway/server.h"
++#include "sway/tree/root.h"
++#include "sway/tree/workspace.h"
++
++#define INSTANCE_MAX 96
++#define APPLIED 0
++#define REJECTED 1
++#define UNAVAILABLE 1
++#define STALE 2
++#define GEOMETRY 3
++#define UNSUPPORTED 4
++#define BUSY 5
++#define SCOPE_LOST 6
++#define LIMIT 32768
++struct scaling {
++	struct wl_resource *resource;
++	struct sway_seat *seat;
++	struct sway_output *output;
++	struct sway_view *view;
++	struct wlr_surface *surface;
++	struct wlr_scene_buffer *buffer;
++	struct wl_listener surface_destroy, unmap, buffer_destroy, surface_commit,
++		output_destroy, output_commit, seat_destroy, kfocus, sampled, configure_change;
++	struct wl_event_source *timeout, *owner_watch, *game_watch;
++	wlr_scene_buffer_point_accepts_input_func_t native_input;
++	uint32_t app, epoch, generation, seq, mode, configure, last_commit;
++	pid_t owner, game;
++	int owner_fd, game_fd;
++	int sw, sh, tw, th, ox, oy, bw, bh, native_w, native_h;
++	float scale;
++	enum wl_output_transform transform, buffer_transform;
++	struct wlr_box src, dst;
++	struct wlr_fbox buffer_src;
++	bool modified, pending, sample, restoring;
++	char instance[INSTANCE_MAX + 1];
++};
++static struct scaling *active;
++static uint32_t epoch_counter, generation_counter;
++
++static pid_t peer(const struct wl_client *client) {
++	pid_t pid;
++	uid_t uid;
++	wl_client_get_credentials(client, &pid, &uid, NULL);
++	return uid == geteuid() && pid > 1 ? pid : 0;
++}
++static bool trusted(struct wl_client *client) {
++	return odin_menu_trusted(client) &&
++		!wlr_security_context_manager_v1_lookup_client(
++			server.security_context_manager_v1, client);
++}
++static int pin_pid(pid_t pid) {
++#ifdef SYS_pidfd_open
++	return syscall(SYS_pidfd_open, pid, 0);
++#else
++	(void)pid;
++	return -1;
++#endif
++}
++static bool live(int fd) {
++	struct pollfd p = { .fd = fd, .events = POLLIN };
++	return fd >= 0 && poll(&p, 1, 0) == 0;
++}
++static bool valid_instance(const char *instance) {
++	if (!instance) return false;
++	size_t size = strnlen(instance, INSTANCE_MAX + 1);
++	if (!size || size > INSTANCE_MAX) return false;
++	for (size_t i = 0; i < size; ++i) {
++		unsigned char c = instance[i];
++		if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
++				(c >= '0' && c <= '9') || c == '-' || c == '_' ||
++				c == ':' || c == '.')) return false;
++	}
++	return true;
++}
++// Native launcher-created cgroup v2 game scope, independent of capture,
++ // window names, menus and client-asserted process identity.
++static bool scope_matches(struct scaling *in) {
++	char path[64], expected[96], line[4097];
++	snprintf(path, sizeof(path), "/proc/%d/cgroup", (int)in->game);
++	snprintf(expected, sizeof(expected), "app-aurora-game%u-%d.scope",
++		in->app, (int)in->owner);
++	FILE *f = fopen(path, "re");
++	if (!f) return false;
++	bool valid = fgets(line, sizeof(line), f) && strchr(line, '\n') &&
++		fgetc(f) == EOF && !ferror(f) && !strncmp(line, "0::/", 4);
++	fclose(f);
++	if (!valid) return false;
++	char *save = NULL;
++	bool found = false;
++	for (char *p = strtok_r(line + 4, "/\n", &save); p;
++			p = strtok_r(NULL, "/\n", &save)) {
++		if (!strncmp(p, "app-aurora-game", strlen("app-aurora-game"))) {
++			if (found || strcmp(p, expected)) return false;
++			found = true;
++		} else if (!found && strstr(p, ".scope")) {
++			return false;
++		}
++	}
++	return found;
++}
++
++
++struct visible_views { struct scaling *in; unsigned game, owner, other; };
++static void count_view(struct sway_container *con, void *data) {
++	struct visible_views *v = data;
++	struct sway_view *view = con->view;
++	if (!view || !view->surface || !view->surface->mapped) return;
++	if (view == v->in->view && view->surface == v->in->surface) {
++		++v->game;
++	} else if (view->type == SWAY_VIEW_XDG_SHELL &&
++			view->pid == v->in->owner && !con->node.destroying &&
++			peer(wl_resource_get_client(view->surface->resource)) == view->pid &&
++			odin_menu_trusted(wl_resource_get_client(view->surface->resource)) &&
++			!view_is_visible(view) &&
++			con->pending.fullscreen_mode == FULLSCREEN_NONE &&
++			con->current.fullscreen_mode == FULLSCREEN_NONE) {
++		++v->owner;
++	} else {
++		++v->other;
++	}
++}
++static void count_surface(struct wlr_surface *surface, int sx, int sy, void *data) {
++	if (surface->mapped) ++*(unsigned *)data;
++	(void)sx; (void)sy;
++}
++struct found_buffer { struct wlr_surface *surface; struct wlr_scene_buffer *buffer; unsigned count; };
++static void find_buffer(struct wlr_scene_buffer *buffer, int sx, int sy, void *data) {
++	struct found_buffer *found = data;
++	struct wlr_scene_surface *scene = wlr_scene_surface_try_from_buffer(buffer);
++	if (scene && scene->surface == found->surface) {
++		found->buffer = buffer;
++		++found->count;
++	}
++	(void)sx; (void)sy;
++}
++static struct wlr_scene_buffer *root_buffer(struct scaling *in) {
++	if (!in->view || !in->view->content_tree || in->view->saved_surface_tree) return NULL;
++	struct found_buffer found = { .surface = in->surface };
++	wlr_scene_node_for_each_buffer(&in->view->content_tree->node, find_buffer, &found);
++	return found.count == 1 && found.buffer->buffer ? found.buffer : NULL;
++}
++static bool owner_layer(struct scaling *in, struct wlr_surface *surface) {
++	struct sway_layer_surface *layer;
++	wl_list_for_each(layer, &in->output->layer_surfaces, link) {
++		struct wlr_surface *s = layer->layer_surface->surface;
++		if (s == surface && s->mapped &&
++				peer(wl_resource_get_client(s->resource)) == in->owner &&
++				trusted(wl_resource_get_client(s->resource))) return true;
++	}
++	return false;
++}
++static bool eligible(struct scaling *in) {
++	if (!in || !trusted(wl_resource_get_client(in->resource)) ||
++			peer(wl_resource_get_client(in->resource)) != in->owner ||
++			!live(in->owner_fd) || !live(in->game_fd) || server.session_lock.lock ||
++			!server.input || wl_list_length(&server.input->seats) != 1 ||
++			!root->outputs || root->outputs->length != 1 ||
++			root->outputs->items[0] != in->output || !in->output ||
++			in->output->node.destroying || !in->output->enabled ||
++			!in->output->wlr_output || !in->output->wlr_output->enabled ||
++			root->fullscreen_global || !in->surface || !in->surface->mapped ||
++			!in->view || in->view->type != SWAY_VIEW_XDG_SHELL ||
++			in->view->surface != in->surface || in->view->pid != in->game ||
++			peer(wl_resource_get_client(in->surface->resource)) != in->game ||
++			!scope_matches(in)) return false;
++	struct sway_seat *seat = wl_container_of(server.input->seats.next, seat, link);
++	if (seat != in->seat) return false;
++	struct sway_workspace *ws = in->output->current.active_workspace;
++	struct sway_container *con = in->view->container;
++	if (!ws || ws->node.destroying || !con || con->node.destroying ||
++			ws->current.output != in->output || ws->output != in->output ||
++			con->current.workspace != ws || con->pending.workspace != ws ||
++			ws->fullscreen != con || ws->current.fullscreen != con ||
++			con->pending.fullscreen_mode != FULLSCREEN_WORKSPACE ||
++			con->current.fullscreen_mode != FULLSCREEN_WORKSPACE ||
++			output_get_active_workspace(in->output) != ws || !view_is_visible(in->view)) return false;
++	// Independent authorization: only the same authenticated launcher's own
++	// mapped layers may cover the game; no input/capture lease is consulted.
++	struct wlr_surface *focus = seat->wlr_seat->keyboard_state.focused_surface;
++	if (focus != in->surface && !owner_layer(in, focus)) return false;
++	struct sway_layer_surface *layer;
++	wl_list_for_each(layer, &in->output->layer_surfaces, link) {
++		struct wlr_surface *s = layer->layer_surface->surface;
++		if (s->mapped && !owner_layer(in, s)) return false;
++	}
++	struct visible_views views = { .in = in };
++	root_for_each_container(count_view, &views);
++	if (views.game != 1 || views.owner != 1 || views.other) return false;
++	unsigned count = 0;
++	struct wlr_xdg_surface *xdg = in->view->wlr_xdg_toplevel->base;
++	wlr_xdg_surface_for_each_surface(xdg, count_surface, &count);
++	return count == 1 && wlr_surface_has_buffer(in->surface) &&
++		xdg->configured && xdg->current.configure_serial != 0 &&
++		!xdg->configure_idle && wl_list_empty(&xdg->configure_list) &&
++		in->view->geometry.x == 0 && in->view->geometry.y == 0 &&
++		in->view->geometry.width == in->surface->current.width &&
++		in->view->geometry.height == in->surface->current.height &&
++		root_buffer(in) == in->buffer;
++}
++static bool geometry_same(struct scaling *in) {
++	struct wlr_output *out = in->output->wlr_output;
++	int w, h;
++	wlr_output_effective_resolution(out, &w, &h);
++	struct wlr_surface_state *s = &in->surface->current;
++	struct wlr_fbox source;
++	wlr_surface_get_buffer_source_box(in->surface, &source);
++	return source.x == in->buffer_src.x && source.y == in->buffer_src.y &&
++		source.width == in->buffer_src.width && source.height == in->buffer_src.height && w == in->tw && h == in->th && out->scale == in->scale &&
++		out->transform == in->transform && in->output->lx == in->ox &&
++		in->output->ly == in->oy && s->width == in->sw && s->height == in->sh &&
++		s->buffer_width == in->bw && s->buffer_height == in->bh &&
++		s->transform == in->buffer_transform &&
++		in->view->wlr_xdg_toplevel->base->current.configure_serial == in->configure;
++}
++static bool quiet(struct scaling *in) {
++	struct sway_seat *s = in->seat;
++	return odin_menu_default_op(s) && !s->cursor->pressed_button_count &&
++		!wlr_seat_touch_num_points(s->wlr_seat) &&
++		!wlr_seat_keyboard_has_grab(s->wlr_seat) &&
++		!wlr_seat_pointer_has_grab(s->wlr_seat);
++}
++static bool calculate(int sw, int sh, int tw, int th, uint32_t mode,
++		struct wlr_box *src, struct wlr_box *dst) {
++	if (sw <= 0 || sh <= 0 || tw <= 0 || th <= 0 ||
++			sw > LIMIT || sh > LIMIT || tw > LIMIT || th > LIMIT ||
++			mode < 1 || mode > 4) return false;
++	*src = (struct wlr_box){0, 0, sw, sh};
++	*dst = (struct wlr_box){0, 0, tw, th};
++	const bool width_limited = (int64_t)tw * sh <= (int64_t)th * sw;
++	switch (mode) {
++	case 1: {
++		int n = tw / sw < th / sh ? tw / sw : th / sh;
++		if (!n) return false;
++		dst->width = sw * n; dst->height = sh * n;
++		break;
++	}
++	case 2:
++		if (width_limited) dst->height = (int64_t)tw * sh / sw;
++		else dst->width = (int64_t)th * sw / sh;
++		break;
++	case 3: break;
++	case 4:
++		if (width_limited) src->width = (int64_t)tw * sh / th;
++		else src->height = (int64_t)th * sw / tw;
++		break;
++	}
++	if (src->width <= 0 || src->height <= 0 || dst->width <= 0 || dst->height <= 0) return false;
++	src->x = (sw - src->width) / 2; src->y = (sh - src->height) / 2;
++	dst->x = (tw - dst->width) / 2; dst->y = (th - dst->height) / 2;
++	return true;
++}
++static bool scaled(struct wlr_surface *s) {
++	return active && active->modified && active->surface == s;
++}
++bool odin_scaling_layout_to_surface(struct wlr_surface *s, double lx, double ly, double *sx, double *sy) {
++	if (!scaled(s)) return false;
++	struct scaling *in = active;
++	*sx = in->src.x + (lx - in->ox - in->dst.x) * in->src.width / in->dst.width;
++	*sy = in->src.y + (ly - in->oy - in->dst.y) * in->src.height / in->dst.height;
++	return true;
++}
++bool odin_scaling_surface_to_layout(struct wlr_surface *s, double sx, double sy, double *lx, double *ly) {
++	if (!scaled(s)) return false;
++	struct scaling *in = active;
++	*lx = in->ox + in->dst.x + (sx - in->src.x) * in->dst.width / in->src.width;
++	*ly = in->oy + in->dst.y + (sy - in->src.y) * in->dst.height / in->src.height;
++	return true;
++}
++bool odin_scaling_delta(struct wlr_surface *s, double *dx, double *dy, bool inverse) {
++	if (!scaled(s)) return false;
++	struct scaling *in = active;
++	*dx *= inverse ? (double)in->src.width / in->dst.width : (double)in->dst.width / in->src.width;
++	*dy *= inverse ? (double)in->src.height / in->dst.height : (double)in->dst.height / in->src.height;
++	return true;
++}
++bool odin_scaling_crop(struct wlr_surface *surface, struct wlr_box *box) {
++	if (!scaled(surface)) return false;
++	*box = active->src;
++	return true;
++}
++static bool accepts(struct wlr_scene_buffer *buffer, double *x, double *y) {
++	struct scaling *in = active;
++	if (!in || !in->modified || in->buffer != buffer ||
++			*x < 0 || *y < 0 || *x >= in->dst.width || *y >= in->dst.height) return false;
++	*x = in->src.x + *x * in->src.width / in->dst.width;
++	*y = in->src.y + *y * in->src.height / in->dst.height;
++	return wlr_surface_point_accepts_input(in->surface, *x, *y);
++}
++static void restore(struct scaling *in) {
++	if (!in->modified) return;
++	in->modified = false;
++	if (!in->buffer || !in->view || !in->view->surface || !in->view->container) return;
++	in->buffer->point_accepts_input = in->native_input;
++	// Force the real native clip path to reset source, destination, opacity
++	// region and buffer placement; the root's scene surface reconfigures
++	// itself from the current client buffer, not a saved pixel snapshot.
++	wlr_scene_subsurface_tree_set_clip(&in->view->content_tree->node, NULL);
++	view_center_and_clip_surface(in->view);
++	// Equal clip can bypass reconfigure; native logical dimensions are
++	// authoritative for the restored destination.
++	int w = in->surface->current.width, h = in->surface->current.height;
++	if (!in->view->using_csd) {
++		if (w > in->view->container->current.content_width) w = in->view->container->current.content_width;
++		if (h > in->view->container->current.content_height) h = in->view->container->current.content_height;
++	}
++	if (w > 0 && h > 0) {
++		wlr_scene_buffer_set_dest_size(in->buffer, w, h);
++		pixman_region32_t native_opaque;
++		pixman_region32_init(&native_opaque);
++		pixman_region32_intersect_rect(&native_opaque, &in->surface->opaque_region, 0, 0, w, h);
++		wlr_scene_buffer_set_opaque_region(in->buffer, &native_opaque);
++		pixman_region32_fini(&native_opaque);
++	}
++}
++static bool install(struct scaling *in) {
++	if (in->mode == 0) {
++		restore(in);
++		int lx, ly;
++		if (!wlr_scene_node_coords(&in->buffer->node, &lx, &ly)) return false;
++		in->src = (struct wlr_box){0, 0, in->buffer->dst_width, in->buffer->dst_height};
++		in->dst = (struct wlr_box){lx - in->ox, ly - in->oy, in->src.width, in->src.height};
++		return in->src.width > 0 && in->src.height > 0;
++	}
++	int px, py;
++	if (!in->buffer->node.parent ||
++			!wlr_scene_node_coords(&in->buffer->node.parent->node, &px, &py)) return false;
++	// wlroots' clip API transforms the surface-local crop through its buffer
++	// transform + viewport; use the same native operation, then scale only
++	// this unique game root (never output/global scale).
++	in->modified = true;
++	wlr_scene_subsurface_tree_set_clip(&in->view->content_tree->node, &in->src);
++	wlr_scene_buffer_set_dest_size(in->buffer, in->dst.width, in->dst.height);
++	wlr_scene_node_set_position(&in->buffer->node,
++		in->ox + in->dst.x - px, in->oy + in->dst.y - py);
++	// A scaled opaque region in source coordinates would falsely occlude.
++	pixman_region32_t empty;
++	pixman_region32_init(&empty);
++	wlr_scene_buffer_set_opaque_region(in->buffer, &empty);
++	pixman_region32_fini(&empty);
++	in->buffer->point_accepts_input = accepts;
++	return in->buffer->buffer && in->buffer->node.enabled;
++}
++static void close_pins(struct scaling *in) {
++	if (in->owner_fd >= 0) close(in->owner_fd);
++	if (in->game_fd >= 0) close(in->game_fd);
++	in->owner_fd = in->game_fd = -1;
++}
++static void rejected(struct wl_resource *resource, uint32_t epoch, uint32_t gen, uint32_t seq, uint32_t mode) {
++	aurora_game_scaling_v1_send_result(resource, epoch, gen, seq, mode,
++		REJECTED, 0,0,0,0, 0,0,0,0, 0);
++}
++static void scaling_revoke_lease(struct scaling *in, uint32_t reason, bool notify) {
++	if (!in || !in->epoch || in->restoring) return;
++	in->restoring = true;
++	uint32_t epoch = in->epoch;
++	if (in->pending && notify) rejected(in->resource, epoch, in->generation, in->seq, in->mode);
++	in->pending = false;
++	in->epoch = 0;
++	if (in->timeout) { wl_event_source_remove(in->timeout); in->timeout = NULL; }
++	wl_list_remove(&in->surface_destroy.link);
++	wl_list_remove(&in->unmap.link);
++	wl_list_remove(&in->surface_commit.link);
++	wl_list_remove(&in->buffer_destroy.link);
++	wl_list_remove(&in->output_destroy.link);
++	wl_list_remove(&in->output_commit.link);
++	wl_list_remove(&in->seat_destroy.link);
++	wl_list_remove(&in->kfocus.link);
++	wl_list_remove(&in->sampled.link);
++	wl_list_remove(&in->configure_change.link);
++	if (in->owner_watch) { wl_event_source_remove(in->owner_watch); in->owner_watch = NULL; }
++	if (in->game_watch) { wl_event_source_remove(in->game_watch); in->game_watch = NULL; }
++	restore(in);
++	if (active == in) active = NULL;
++	in->surface = NULL; in->view = NULL; in->buffer = NULL; in->output = NULL; in->seat = NULL;
++	close_pins(in);
++	in->restoring = false;
++	if (notify) aurora_game_scaling_v1_send_revoked(in->resource, epoch, reason);
++}
++void odin_scaling_revoke(void) { scaling_revoke_lease(active, SCOPE_LOST, true); }
++void odin_scaling_revalidate(void) {
++	if (active && active->epoch && !active->restoring &&
++			(!eligible(active) || !geometry_same(active))) odin_scaling_revoke();
++}
++static int process_lost(int fd, uint32_t mask, void *data) {
++	(void)fd; (void)mask;
++	scaling_revoke_lease(data, SCOPE_LOST, true);
++	return 0;
++}
++static int timeout(void *data) {
++	scaling_revoke_lease(data, UNAVAILABLE, true);
++	return 0;
++}
++#define LOST(name, member) \
++static void name(struct wl_listener *l, void *data) { \
++	struct scaling *in = wl_container_of(l, in, member); \
++	scaling_revoke_lease(in, SCOPE_LOST, true); (void)data; \
++}
++LOST(lost_unmap, unmap)
++LOST(lost_output, output_destroy)
++LOST(lost_seat, seat_destroy)
++LOST(lost_configure, configure_change)
++#undef LOST
++static void lost_buffer(struct wl_listener *l, void *data) {
++	struct scaling *in = wl_container_of(l, in, buffer_destroy);
++	in->buffer = NULL; // dying scene node must never be restored
++	scaling_revoke_lease(in, SCOPE_LOST, true); (void)data;
++}
++static void lost_surface(struct wl_listener *l, void *data) {
++	struct scaling *in = wl_container_of(l, in, surface_destroy);
++	in->buffer = NULL;
++	scaling_revoke_lease(in, SCOPE_LOST, true); (void)data;
++}
++static void focus_change(struct wl_listener *l, void *data) {
++	(void)l; (void)data;
++	odin_scaling_revalidate();
++}
++static void surface_commit(struct wl_listener *l, void *data) {
++	struct scaling *in = wl_container_of(l, in, surface_commit);
++	odin_scaling_revalidate();
++	// Native wlroots surface commit regenerates its own dst and clip. Apply
++	// this exact still-valid lease again after those earlier listeners.
++	if (active == in && in->epoch && in->mode && !install(in)) odin_scaling_revoke();
++	(void)data;
++}
++static void output_commit(struct wl_listener *l, void *data) {
++	(void)l; (void)data;
++	odin_scaling_revalidate();
++}
++static void sampled(struct wl_listener *l, void *data) {
++	struct scaling *in = wl_container_of(l, in, sampled);
++	struct wlr_scene_output_sample_event *event = data;
++	if (in == active && in->pending && event->output == in->output->scene_output)
++		in->sample = true;
++}
++void odin_scaling_prepare(struct sway_output *output) {
++	odin_scaling_revalidate();
++	if (active && active->output == output) {
++		active->sample = false;
++		if (!install(active)) odin_scaling_revoke();
++	}
++}
++void odin_scaling_commit(struct sway_output *output, bool committed) {
++	struct scaling *in = active;
++	if (!in || in->output != output || !in->pending) return;
++	if (!committed) { scaling_revoke_lease(in, UNAVAILABLE, true); return; }
++	if (!in->sample || !eligible(in) || !geometry_same(in)) return;
++	int lx, ly;
++	if (!wlr_scene_node_coords(&in->buffer->node, &lx, &ly) ||
++		lx != in->ox + in->dst.x || ly != in->oy + in->dst.y ||
++		in->buffer->dst_width != in->dst.width || in->buffer->dst_height != in->dst.height ||
++		!output->wlr_output->commit_seq || output->wlr_output->commit_seq <= in->last_commit) {
++		scaling_revoke_lease(in, GEOMETRY, true); return;
++	}
++	in->pending = false;
++	in->last_commit = output->wlr_output->commit_seq;
++	wl_event_source_timer_update(in->timeout, 0);
++	aurora_game_scaling_v1_send_result(in->resource, in->epoch, in->generation, in->seq,
++		in->mode, APPLIED, in->src.x,in->src.y,in->src.width,in->src.height,
++		in->dst.x,in->dst.y,in->dst.width,in->dst.height, in->last_commit);
++}
++static void ready(struct scaling *in) {
++	aurora_game_scaling_v1_send_ready(in->resource, in->epoch, in->generation,
++		in->app, (uint32_t)in->game, in->instance, in->sw, in->sh, in->tw, in->th);
++}
++static void observe(struct wl_client *client, struct wl_resource *resource,
++		uint32_t app, uint32_t game_pid, const char *instance) {
++	struct scaling *in = wl_resource_get_user_data(resource);
++	if (!trusted(client) || !app || game_pid <= 1 || game_pid > INT_MAX ||
++			!valid_instance(instance)) goto reject;
++	if (active && active != in) { aurora_game_scaling_v1_send_unavailable(resource, BUSY); return; }
++	if (in->epoch && in->app == app && in->game == (pid_t)game_pid &&
++			in->owner == peer(client) && !strcmp(in->instance, instance) &&
++			eligible(in) && geometry_same(in)) { ready(in); return; }
++	scaling_revoke_lease(in, SCOPE_LOST, true);
++	if (!server.input || wl_list_length(&server.input->seats) != 1 ||
++			!root->outputs || root->outputs->length != 1 ||
++			epoch_counter == UINT32_MAX || generation_counter == UINT32_MAX) goto reject;
++	in->owner = peer(client); in->game = (pid_t)game_pid; in->app = app;
++	if (!in->owner || in->owner == in->game) goto reject;
++	in->seat = wl_container_of(server.input->seats.next, in->seat, link);
++	in->output = root->outputs->items[0];
++	struct sway_workspace *ws = in->output->current.active_workspace;
++	if (!ws || !ws->current.fullscreen || !ws->current.fullscreen->view) goto reject;
++	in->view = ws->current.fullscreen->view;
++	in->surface = in->view->surface;
++	in->buffer = root_buffer(in);
++	if (!in->surface || !in->buffer) goto reject;
++	in->owner_fd = pin_pid(in->owner); in->game_fd = pin_pid(in->game);
++	if (!eligible(in)) goto reject;
++	struct wlr_output *output = in->output->wlr_output;
++	wlr_output_effective_resolution(output, &in->tw, &in->th);
++	in->sw = in->surface->current.width; in->sh = in->surface->current.height;
++	in->bw = in->surface->current.buffer_width; in->bh = in->surface->current.buffer_height;
++	in->buffer_transform = in->surface->current.transform;
++	in->transform = output->transform; in->scale = output->scale;
++	in->ox = in->output->lx; in->oy = in->output->ly;
++	in->configure = in->view->wlr_xdg_toplevel->base->current.configure_serial;
++	wlr_surface_get_buffer_source_box(in->surface, &in->buffer_src);
++	if (in->sw <= 0 || in->sh <= 0 || in->tw <= 0 || in->th <= 0 ||
++			in->sw > LIMIT || in->sh > LIMIT || in->tw > LIMIT || in->th > LIMIT) goto reject;
++	in->timeout = wl_event_loop_add_timer(wl_display_get_event_loop(server.wl_display), timeout, in);
++	if (!in->timeout) goto reject;
++	in->epoch = ++epoch_counter; in->generation = ++generation_counter;
++	in->seq = 0; in->mode = 0; in->last_commit = 0;
++	in->native_input = in->buffer->point_accepts_input;
++	memcpy(in->instance, instance, strlen(instance) + 1);
++	in->surface_destroy.notify = lost_surface; in->unmap.notify = lost_unmap;
++	in->buffer_destroy.notify = lost_buffer; in->surface_commit.notify = surface_commit;
++	in->output_destroy.notify = lost_output; in->output_commit.notify = output_commit;
++	in->seat_destroy.notify = lost_seat;
++	in->kfocus.notify = focus_change; in->sampled.notify = sampled;
++	in->configure_change.notify = lost_configure;
++	wl_signal_add(&in->view->wlr_xdg_toplevel->base->events.configure, &in->configure_change);
++	wl_signal_add(&in->surface->events.destroy, &in->surface_destroy);
++	wl_signal_add(&in->surface->events.unmap, &in->unmap);
++	wl_signal_add(&in->surface->events.commit, &in->surface_commit);
++	wl_signal_add(&in->buffer->node.events.destroy, &in->buffer_destroy);
++	wl_signal_add(&in->buffer->events.output_sample, &in->sampled);
++	wl_signal_add(&in->output->node.events.destroy, &in->output_destroy);
++	wl_signal_add(&in->output->wlr_output->events.commit, &in->output_commit);
++	wl_signal_add(&in->seat->wlr_seat->events.destroy, &in->seat_destroy);
++	wl_signal_add(&in->seat->wlr_seat->keyboard_state.events.focus_change, &in->kfocus);
++	active = in;
++	struct wl_event_loop *loop = wl_display_get_event_loop(server.wl_display);
++	in->owner_watch = wl_event_loop_add_fd(loop, in->owner_fd, WL_EVENT_READABLE, process_lost, in);
++	in->game_watch = wl_event_loop_add_fd(loop, in->game_fd, WL_EVENT_READABLE, process_lost, in);
++	if (!in->owner_watch || !in->game_watch || !live(in->owner_fd) || !live(in->game_fd)) goto reject;
++	ready(in);
++	return;
++reject:
++	scaling_revoke_lease(in, SCOPE_LOST, true); close_pins(in);
++	in->surface = NULL; in->buffer = NULL; in->view = NULL; in->output = NULL; in->seat = NULL;
++	aurora_game_scaling_v1_send_unavailable(resource, UNAVAILABLE);
++}
++static void apply(struct wl_client *client, struct wl_resource *resource,
++		uint32_t epoch, uint32_t generation, uint32_t seq, uint32_t mode) {
++	struct scaling *in = wl_resource_get_user_data(resource);
++	if (in != active || !epoch || epoch != in->epoch || generation != in->generation ||
++			!seq || in->seq == UINT32_MAX || seq != in->seq + 1 ||
++			!trusted(client) || peer(client) != in->owner) goto reject;
++	if (in->pending) { scaling_revoke_lease(in, BUSY, true); goto reject; }
++	in->seq = seq; // consume even refused valid attempts, never replay
++	if (!eligible(in) || !geometry_same(in)) { scaling_revoke_lease(in, SCOPE_LOST, true); goto reject; }
++	if (!quiet(in) || mode > 4) goto reject;
++	struct wlr_box src, dst;
++	if (mode && !calculate(in->sw, in->sh, in->tw, in->th, mode, &src, &dst)) goto reject;
++	// Integer refers to actual buffer pixels, not a misleading logical-only
++	// multiple. Mixed output/viewport pixel ratios are explicitly unavailable.
++	if (mode == 1) {
++		double w = in->buffer_src.width, h = in->buffer_src.height;
++		if (in->buffer_transform & 1) { double tmp = w; w = h; h = tmp; }
++		if (w != in->sw * (double)in->scale || h != in->sh * (double)in->scale) goto reject;
++	}
++	// A confined pointer cannot be invisibly displaced into a cropped-out
++	// region or black bar. Reject this apply rather than warp/deactivate it.
++	struct wlr_pointer_constraint_v1 *constraint = in->seat->cursor->active_constraint;
++	if (mode && constraint && constraint->surface == in->surface &&
++			constraint->type == WLR_POINTER_CONSTRAINT_V1_CONFINED) {
++		double x = in->seat->cursor->cursor->x - in->ox - dst.x;
++		double y = in->seat->cursor->cursor->y - in->oy - dst.y;
++		if (x < 0 || y < 0 || x >= dst.width || y >= dst.height ||
++			!pixman_region32_contains_point(&constraint->region,
++				(int)floor(src.x + x * src.width / dst.width),
++				(int)floor(src.y + y * src.height / dst.height), NULL)) goto reject;
++	}
++	in->mode = mode;
++	if (mode) { in->src = src; in->dst = dst; }
++	in->pending = true;
++	if (!install(in) || wl_event_source_timer_update(in->timeout, 2000) < 0) {
++		scaling_revoke_lease(in, GEOMETRY, true); return;
++	}
++	// Force a repaint even if the requested geometry is already equal.
++	wlr_output_schedule_frame(in->output->wlr_output);
++	wlr_damage_ring_add_whole(&in->output->scene_output->damage_ring);
++	
++	// Do not rebase a locked/confined pointer as a side effect of a resize.
++	if (!in->seat->cursor->active_constraint) cursor_rebase(in->seat->cursor);
++	return;
++reject:
++	rejected(resource, epoch, generation, seq, mode);
++}
++static void release(struct wl_client *client, struct wl_resource *resource, uint32_t epoch) {
++	struct scaling *in = wl_resource_get_user_data(resource);
++	if (epoch && in->epoch == epoch && peer(client) == in->owner) {
++		struct sway_seat *seat = in->seat;
++		scaling_revoke_lease(in, SCOPE_LOST, true);
++		if (!seat->cursor->active_constraint) cursor_rebase(seat->cursor);
++	}
++}
++static void destroy(struct wl_client *client, struct wl_resource *resource) {
++	(void)client; wl_resource_destroy(resource);
++}
++static const struct aurora_game_scaling_v1_interface implementation = {
++	.destroy = destroy, .observe = observe, .apply = apply, .release = release,
++};
++static void unbind(struct wl_resource *resource) {
++	struct scaling *in = wl_resource_get_user_data(resource);
++	scaling_revoke_lease(in, SCOPE_LOST, false); close_pins(in); free(in);
++}
++static void bind_scaling(struct wl_client *client, void *data, uint32_t version, uint32_t id) {
++	(void)data;
++	if (!trusted(client)) { wl_client_post_implementation_error(client, "unauthorized game scaling"); return; }
++	struct scaling *in = calloc(1, sizeof(*in));
++	if (!in) { wl_client_post_no_memory(client); return; }
++	in->owner_fd = in->game_fd = -1;
++	in->resource = wl_resource_create(client, &aurora_game_scaling_v1_interface, version, id);
++	if (!in->resource) { free(in); wl_client_post_no_memory(client); return; }
++	wl_resource_set_implementation(in->resource, &implementation, in, unbind);
++}
++bool odin_scaling_global(const struct wl_global *global) {
++	return wl_global_get_interface(global) == &aurora_game_scaling_v1_interface;
++}
++void odin_scaling_init(struct wl_display *display) {
++	// The same trusted executable identity is established by managed native
++	// Sway initialization. No menu/IMU/capture lease or opt-in is inherited.
++	wl_global_create(display, &aurora_game_scaling_v1_interface, 1, NULL, bind_scaling);
++}
+diff --git a/include/sway/game_scaling.h b/include/sway/game_scaling.h
+new file mode 100644
+--- /dev/null
++++ b/include/sway/game_scaling.h
+@@ -0,0 +1,20 @@
++#ifndef SWAY_GAME_SCALING_H
++#define SWAY_GAME_SCALING_H
++#include <stdbool.h>
++#include <stdint.h>
++struct wl_display;
++struct wl_global;
++struct sway_output;
++struct wlr_surface;
++struct wlr_box;
++bool odin_scaling_crop(struct wlr_surface *surface, struct wlr_box *box);
++bool odin_scaling_global(const struct wl_global *global);
++void odin_scaling_init(struct wl_display *display);
++void odin_scaling_revoke(void);
++void odin_scaling_revalidate(void);
++void odin_scaling_prepare(struct sway_output *output);
++void odin_scaling_commit(struct sway_output *output, bool committed);
++bool odin_scaling_layout_to_surface(struct wlr_surface *surface, double lx, double ly, double *sx, double *sy);
++bool odin_scaling_surface_to_layout(struct wlr_surface *surface, double sx, double sy, double *lx, double *ly);
++bool odin_scaling_delta(struct wlr_surface *surface, double *dx, double *dy, bool inverse);
++#endif

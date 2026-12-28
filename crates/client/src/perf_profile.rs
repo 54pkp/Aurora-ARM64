@@ -32,9 +32,11 @@ pub const fn clamp_sharpness(value: u8) -> u8 {
     if value > MAX_SHARPNESS { MAX_SHARPNESS } else { value }
 }
 
-/// `AURORA_PERF_*` keys owned by performance profile injection. Cleared on
-/// game commands whenever the active profile does not emit them so resetting
-/// or switching games never leaks stale profile markers.
+pub const SCALING_MODE_HINT: &str = "AURORA_PERF_SCALING_MODE";
+pub const HALF_RATE_HINT: &str = "AURORA_PERF_HALF_RATE_SHADING";
+
+/// `AURORA_PERF_*` keys owned by performance profile injection. Unset owned
+/// hints are removed; explicit user preferences are never treated as owned.
 pub const MANAGED_AURORA_PERF_KEYS: &[&str] = &[
     "AURORA_PERF_FPS_LIMIT",
     "AURORA_PERF_REFRESH_HZ",
@@ -42,8 +44,8 @@ pub const MANAGED_AURORA_PERF_KEYS: &[&str] = &[
     "AURORA_PERF_OVERLAY",
     "AURORA_PERF_SCALING",
     "AURORA_PERF_SCALING_FILTER",
-    "AURORA_PERF_SCALING_MODE",
-    "AURORA_PERF_HALF_RATE_SHADING",
+    SCALING_MODE_HINT,
+    HALF_RATE_HINT,
     "AURORA_PERF_SHARPNESS",
 ];
 
@@ -278,7 +280,7 @@ impl PowerProfilePreset {
     }
 }
 
-/// Gamescope scaling mode persisted in `perf_profiles.json` when configured.
+/// Scaling intent persisted in `perf_profiles.json`; only a managed renderer can confirm it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ScalingMode {
@@ -359,6 +361,47 @@ pub struct GameProfileEntry {
 pub enum ProfileScope {
     Global,
     PerGame(AppId),
+}
+
+/// Identity of the running game owning a native performance operation. The
+/// producer must validate its transport-specific surface/chain authorization.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct NativePerfContext {
+    pub owner: u64,
+    pub app: AppId,
+    pub playing_revision: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct NativePerfTicket {
+    pub context: NativePerfContext,
+    pub connection_generation: u64,
+    pub output_generation: u64,
+    pub resource_generation: u64,
+    pub request_id: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NativePerfPhase {
+    /// UI preference changed; its own provider has not accepted a request.
+    Selected,
+    Ready,
+    NextLaunch,
+    Pending,
+    Applied { sequence: u64 },
+    Partial { sequence: u64 },
+    Rejected,
+    TimedOut,
+    Unavailable,
+    Delegated,
+    Restored,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct NativePerfFeedback<T> {
+    pub ticket: NativePerfTicket,
+    pub desired: T,
+    pub phase: NativePerfPhase,
 }
 
 fn default_version() -> u32 {
@@ -470,6 +513,25 @@ impl ProfileStore {
             ProfileScope::PerGame(id) => self.per_game.get(&id).map_or(self.global, |entry| entry.profile),
             ProfileScope::Global => self.global,
         }
+    }
+
+    /// Launches inherit the same QAM scope. An explicit per-game QAM choice
+    /// (including Auto) supersedes older per-game display settings. Otherwise a
+    /// saved per-game display setting overrides the global scaling default.
+    /// Filter, sharpness and all other settings retain their prescribed scope.
+    pub fn launch_profile(
+        &self,
+        app_id: Option<AppId>,
+        per_game_display_scaling: Option<ScalingMode>,
+    ) -> PerformanceProfile {
+        let mut profile = self.active_profile(app_id);
+        if let Some(mode) = per_game_display_scaling
+            && app_id.is_some_and(|id| id != 0)
+            && self.active_scope(app_id) == ProfileScope::Global
+        {
+            profile.scaling_mode = mode;
+        }
+        profile
     }
 
     /// Enable or disable the per-game profile for `app_id`.
@@ -1217,6 +1279,11 @@ fn mangohud_explicitly_disabled(existing_env: &BTreeMap<String, String>) -> bool
     existing_env.get("MANGOHUD").is_some_and(|value| is_falsy(value.trim()))
 }
 
+fn mangohud_has_external_cap(config: &str) -> bool {
+    config.split(',').any(|token| token.split_once('=')
+        .is_some_and(|(key, _)| key.trim() == "fps_limit"))
+}
+
 fn merge_mangohud_config(existing: Option<&str>, overlay: OverlayLevel, fps_limit: FpsLimit) -> String {
     let mut tokens: Vec<String> = Vec::new();
     if let Some(raw) = existing {
@@ -1232,8 +1299,7 @@ fn merge_mangohud_config(existing: Option<&str>, overlay: OverlayLevel, fps_limi
                 _ => false,
             };
             let drop_display = display && (!selected || tokens.iter().any(|t| t == part));
-            let drop_fps = fps_limit.as_u32().is_some() && part.starts_with("fps_limit=");
-            if !drop_display && !drop_fps {
+            if !drop_display {
                 tokens.push(part.to_owned());
             }
         }
@@ -1265,7 +1331,9 @@ fn merge_mangohud_config(existing: Option<&str>, overlay: OverlayLevel, fps_limi
             }
         }
     }
-    if let Some(fps) = fps_limit.as_u32() {
+    if let Some(fps) = fps_limit.as_u32()
+        && !existing.is_some_and(mangohud_has_external_cap)
+    {
         tokens.push(format!("fps_limit={fps}"));
     }
     tokens.join(",")
@@ -1291,22 +1359,26 @@ fn build_runtime_env_with_framegen(
     // 1. FPS limit + Performance overlay via MangoHud (unless user explicitly forced MANGOHUD=0)
     //    and DXVK_FRAME_RATE for Proton/DXVK launches (unless user already set DXVK_FRAME_RATE).
     let needs_mangohud = profile.fps_limit.as_u32().is_some() || profile.overlay_level != OverlayLevel::Off;
+    let mangohud_disabled = mangohud_explicitly_disabled(existing_env);
+    let mangohud_config = existing_env.get("MANGOHUD_CONFIG").map(String::as_str);
+    let dxvk_reserved = existing_env.contains_key("DXVK_FRAME_RATE");
+    let mangohud_cap_reserved = !mangohud_disabled && mangohud_config.is_some_and(mangohud_has_external_cap);
     if let Some(fps) = profile.fps_limit.as_u32() {
         let fps_str = fps.to_string();
         overrides.insert("AURORA_PERF_FPS_LIMIT".to_owned(), fps_str.clone());
-        if !existing_env.contains_key("DXVK_FRAME_RATE") {
+        if !dxvk_reserved && !mangohud_cap_reserved {
             overrides.insert("DXVK_FRAME_RATE".to_owned(), fps_str);
         }
     }
     if let Some(overlay) = profile.overlay_level.as_env_value() {
         overrides.insert("AURORA_PERF_OVERLAY".to_owned(), overlay.to_owned());
     }
-    if needs_mangohud && !mangohud_explicitly_disabled(existing_env) {
+    if needs_mangohud && !mangohud_disabled {
         overrides.insert("MANGOHUD".to_owned(), "1".to_owned());
         let config = merge_mangohud_config(
-            existing_env.get("MANGOHUD_CONFIG").map(String::as_str),
+            mangohud_config,
             profile.overlay_level,
-            profile.fps_limit,
+            if dxvk_reserved { FpsLimit::Off } else { profile.fps_limit },
         );
         overrides.insert("MANGOHUD_CONFIG".to_owned(), config);
     }
@@ -1374,12 +1446,17 @@ fn build_runtime_env_with_framegen(
         }
     }
 
-    // 6. Persisted Gamescope scaling mode & half-rate shading hints (honest export, never touches NPU).
-    if let Some(mode) = profile.scaling_mode.as_env_value() {
-        overrides.insert("AURORA_PERF_SCALING_MODE".to_owned(), mode.to_owned());
-    }
-    if profile.half_rate_shading {
-        overrides.insert("AURORA_PERF_HALF_RATE_SHADING".to_owned(), "1".to_owned());
+    // Child-only intentions, deliberately not capabilities or application
+    // receipts. Existing frame generation keeps its own pacing/render path.
+    if !framegen_active {
+        if let Some(mode) = profile.scaling_mode.as_env_value()
+            && !existing_env.contains_key(SCALING_MODE_HINT)
+        {
+            overrides.insert(SCALING_MODE_HINT.to_owned(), mode.to_owned());
+        }
+        if profile.half_rate_shading && !existing_env.contains_key(HALF_RATE_HINT) {
+            overrides.insert(HALF_RATE_HINT.to_owned(), "1".to_owned());
+        }
     }
 
     // Defense-in-depth guard: never emit any protected Auto-HDR, plugin, or NPU power key.
@@ -1568,6 +1645,40 @@ fn effective_command_env(cmd: &Command, base_env: &BTreeMap<String, String>) -> 
     env
 }
 
+fn user_reserves_display_hint(
+    cmd: &Command,
+    inherited: &BTreeMap<String, String>,
+    key: &str,
+) -> bool {
+    if inherited.contains_key(key) || cmd.get_envs().any(|(name, _)| name == key) {
+        return true;
+    }
+    // Check actual env wrapper operands only (possibly inside the Odin scope).
+    // Game arguments after its executable are not environment assignments.
+    let mut args = cmd.get_args();
+    let mut program = cmd.get_program().to_string_lossy();
+    if token_basename(&program) == "systemd-run" {
+        if args.find(|a| *a == "--").is_none() { return false; }
+        let Some(child) = args.next() else { return false };
+        program = child.to_string_lossy();
+    }
+    if token_basename(&program) != "env" { return false; }
+    while let Some(arg) = args.next().and_then(OsStr::to_str) {
+        if matches!(arg, "-u" | "--unset") {
+            if args.next().and_then(OsStr::to_str) == Some(key) { return true; }
+        } else if arg.strip_prefix("--unset=") == Some(key) {
+            return true;
+        } else if arg.starts_with("--unset=") || matches!(arg, "--" | "-i" | "--ignore-environment") {
+            continue;
+        } else if let Some((name, _)) = arg.split_once('=') {
+            if name == key { return true; }
+        } else {
+            break;
+        }
+    }
+    false
+}
+
 /// Pure/testable application of `profile` onto a game `Command`, clearing stale
 /// `AURORA_PERF_*` markers when unset and wiring MangoHud preload/layer env
 /// when MangoHud is active and present on the system.
@@ -1589,6 +1700,15 @@ pub fn apply_profile_to_command_with(
     // Always clear any managed AURORA_PERF_* marker that is not active for this
     // launch so resetting/disabling a setting never leaves stale vars behind.
     for &key in MANAGED_AURORA_PERF_KEYS {
+        // Explicit launch assignments/removals (including an env wrapper) and
+        // user-inherited values win for these two advisory display settings.
+        // Inspect before injecting; the generic baseline scrubs stale Aurora
+        // markers, and the command is fresh for each launch.
+        if matches!(key, SCALING_MODE_HINT | HALF_RATE_HINT)
+            && user_reserves_display_hint(cmd, base_env, key)
+        {
+            continue;
+        }
         if let Some(val) = overrides.get(key) {
             cmd.env(key, val);
         } else {
@@ -1645,7 +1765,14 @@ pub fn apply_to_command(cmd: &mut Command, app_id: Option<AppId>) {
         PerformanceProfile::default()
     } else {
         let (store, _) = load_from_path(&default_profiles_path());
-        store.active_profile(app_id)
+        // The Odin display producer used to write a competing scaling marker
+        // that was then removed or overwritten by this final launch step.
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let display_scaling = app_id.filter(|&id| id != 0)
+            .and_then(crate::launch::odin_display::saved_scaling_for_managed_launch);
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let display_scaling = None;
+        store.launch_profile(app_id, display_scaling)
     };
     let base_env: BTreeMap<String, String> = std::env::vars().collect();
     let mh_libs = system_mangohud_preload_libs();
@@ -1791,7 +1918,7 @@ mod tests {
             refresh_target: RefreshTarget::Hz120,
             ..Default::default()
         };
-        let base = BTreeMap::from([("MANGOHUD_CONFIG".into(), "position=top-right,fps_limit=90".into())]);
+        let base = BTreeMap::from([("MANGOHUD_CONFIG".into(), "position=top-right".into())]);
         let mut cmd = Command::new("game");
         apply_profile_to_command_with(&mut cmd, &profile, &base, &[], None);
         let env = cmd_env_map(&cmd);
@@ -1821,6 +1948,78 @@ mod tests {
         assert_eq!(env.get("AURORA_PERF_FPS_LIMIT"), Some(&None));
         assert!(!env.contains_key("DXVK_FRAME_RATE"));
         assert!(!env.contains_key("MANGOHUD_CONFIG"));
+    }
+
+    #[test]
+    fn w18_native_preferences_round_trip_five_modes_and_keep_filter_and_sharpness() {
+        let mut store = ProfileStore::default();
+        store.global.scaling_mode = ScalingMode::Fill;
+        store.global.scaling_filter = ScalingFilter::Fsr;
+        store.global.sharpness = 3;
+        assert!(store.set_per_game_enabled(71, true));
+        for mode in ScalingMode::ALL.into_iter().chain(ScalingMode::ALL.into_iter().rev()) {
+            store.update_active(Some(71), |p| p.scaling_mode = mode);
+            let decoded: ProfileStore = serde_json::from_slice(&serde_json::to_vec(&store).unwrap()).unwrap();
+            let profile = decoded.launch_profile(Some(71), Some(ScalingMode::Stretch));
+            assert_eq!(profile.scaling_mode, mode);
+            assert_eq!(profile.scaling_filter, ScalingFilter::Fsr);
+            assert_eq!(profile.sharpness, 3);
+            let mut cmd = Command::new("not-run");
+            apply_profile_to_command_with(&mut cmd, &profile, &BTreeMap::new(), &[], None);
+            let child = cmd_env_map(&cmd);
+            assert_eq!(child[SCALING_MODE_HINT].as_deref(), mode.as_env_value());
+            assert_eq!(child["AURORA_PERF_SCALING_FILTER"].as_deref(), Some("fsr"));
+            assert_eq!(child["AURORA_PERF_SHARPNESS"].as_deref(), Some("3"));
+        }
+        assert!(store.set_per_game_enabled(71, false));
+        assert_eq!(store.launch_profile(Some(71), Some(ScalingMode::Stretch)).scaling_mode, ScalingMode::Stretch);
+        assert_eq!(store.launch_profile(Some(72), None).scaling_mode, ScalingMode::Fill);
+        assert_eq!(store.launch_profile(None, Some(ScalingMode::Fit)).scaling_mode, ScalingMode::Fill);
+        let baseline = RuntimeEnvBaseline::default();
+        for app in [None, Some(0)] {
+            assert!(transition_runtime_env(&store, app, &baseline).is_empty());
+        }
+    }
+
+    #[test]
+    fn w18_user_display_choices_and_external_frame_limiters_win_over_advisories() {
+        let profile = PerformanceProfile {
+            scaling_mode: ScalingMode::Fill,
+            half_rate_shading: true,
+            fps_limit: FpsLimit::Fps40,
+            ..Default::default()
+        };
+        let inherited = BTreeMap::from([
+            (SCALING_MODE_HINT.to_owned(), "fit".to_owned()),
+            ("MANGOHUD_CONFIG".to_owned(), "position=top-left,fps_limit=90".to_owned()),
+        ]);
+        let mut user = Command::new("not-run");
+        user.env_remove(HALF_RATE_HINT);
+        apply_profile_to_command_with(&mut user, &profile, &inherited, &[], None);
+        let env = cmd_env_map(&user);
+        assert!(!env.contains_key(SCALING_MODE_HINT));
+        assert_eq!(env[HALF_RATE_HINT], None);
+        assert_eq!(env["AURORA_PERF_FPS_LIMIT"].as_deref(), Some("40"));
+        assert!(!env.contains_key("DXVK_FRAME_RATE"));
+        assert_eq!(env["MANGOHUD_CONFIG"].as_deref(), Some("position=top-left,fps_limit=90,no_display"));
+
+        let mut wrapped = Command::new("systemd-run");
+        wrapped.args(["--scope", "--", "env", "-u", HALF_RATE_HINT, "not-run"]);
+        apply_profile_to_command_with(&mut wrapped, &profile, &BTreeMap::new(), &[], None);
+        assert!(!cmd_env_map(&wrapped).contains_key(HALF_RATE_HINT));
+        let mut game_arg = Command::new("not-run");
+        game_arg.arg("AURORA_PERF_SCALING_MODE=ordinary-game-argument");
+        apply_profile_to_command_with(&mut game_arg, &profile, &BTreeMap::new(), &[], None);
+        assert_eq!(cmd_env_map(&game_arg)[SCALING_MODE_HINT].as_deref(), Some("fill"));
+
+        let mut framegen = Command::new("lsfg-vk");
+        framegen.env("MANGOHUD", "0").env("DXVK_FRAME_RATE", "57");
+        apply_profile_to_command_with(&mut framegen, &profile, &BTreeMap::new(), &[], None);
+        let env = cmd_env_map(&framegen);
+        assert_eq!(env[SCALING_MODE_HINT], None);
+        assert_eq!(env[HALF_RATE_HINT], None);
+        assert_eq!(env["DXVK_FRAME_RATE"].as_deref(), Some("57"));
+        assert_eq!(env["MANGOHUD"].as_deref(), Some("0"));
     }
 
     #[test]

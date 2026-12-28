@@ -22,6 +22,21 @@ pub use launch::STANDALONE_ARM;
 pub use launch::armada_session;
 pub use launch::odin_sway_direct_resolution;
 pub use launch::device_emulation;
+pub use launch::managed_render_policy;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub use launch::observe_managed_render_launch;
+
+#[cfg(test)]
+#[test]
+fn w21_managed_render_exports_retain_exact_scope_contract() {
+    let policy: fn(u64, u64, model::AppId, u64, u32, u64) -> Option<(bool, bool)> =
+        crate::managed_render_policy;
+    // A zero-scope synthetic request can never select an active launch ticket.
+    assert_eq!(policy(0, 0, 0, 0, 0, 0), None);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let _: fn((u64, u64, Option<model::AppId>, u64), &crate::State, &crate::Event, bool, bool) =
+        crate::observe_managed_render_launch;
+}
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub use launch::{compatibility_build, odin_display, previous_shortcut_prefix};
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
