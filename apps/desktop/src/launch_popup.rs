@@ -318,6 +318,8 @@ impl LaunchProgress {
                 && !old.matches(scope.owner, scope.login_epoch, scope.app_id, scope.turn, p.instance)) {
                 return None; // a new launch turn cannot borrow an old popup instance
             }
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            { p.prefix_cleanup_scope = None; }
             self.scoped_popup = Some(ScopedPopup {
                 owner: scope.owner, epoch: scope.login_epoch, app: scope.app_id, turn: scope.turn, instance: p.instance,
             });
@@ -331,6 +333,11 @@ impl LaunchProgress {
         match outcome {
             client::LaunchOutcome::Failed(_) | client::LaunchOutcome::CloudFailed(_) => {
                 let text = scoped_failure_copy(outcome)?;
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                let text = if client::session::prefix_cleanup_unverified(scope) {
+                    p.prefix_cleanup_scope = Some(*scope);
+                    i18n::tr(client::session::prefix_cleanup_block_reason())
+                } else { text };
                 p.cancel_request = CancelRequest::Idle;
                 let message = if matches!(outcome, client::LaunchOutcome::CloudFailed(_)) {
                     p.retry_allowed = false;
@@ -544,6 +551,8 @@ pub struct LaunchPopup {
     cancel_unavailable: bool,
     retry_allowed: bool,
     retry_not_queued: bool,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    prefix_cleanup_scope: Option<client::LaunchScope>,
     preparation_detail: Option<String>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     cancel_arm: CancelArm,
@@ -787,6 +796,8 @@ impl LaunchPopup {
             cancel_unavailable: false,
             retry_allowed: true,
             retry_not_queued: false,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            prefix_cleanup_scope: None,
             preparation_detail: None,
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             cancel_arm: CancelArm::default(),
@@ -1238,6 +1249,17 @@ fn popup_allows_retry(popup: Option<&LaunchPopup>, app_id: AppId) -> bool {
     popup.is_some_and(|p| p.app_id == app_id && p.retry_allowed && matches!(p.stage, Stage::Failed { .. }))
 }
 
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn prefix_cleanup_popup_blocked(popup: Option<&LaunchPopup>, state: &client::State) -> bool {
+    popup.is_some_and(|p| {
+        p.prefix_cleanup_scope.as_ref().is_some_and(|scope|
+            scope.owner == state.steam_id && scope.login_epoch == state.launch_epoch
+                && scope.app_id == p.app_id && client::session::prefix_cleanup_unverified(scope))
+        || p.copy_origin.as_ref().is_some_and(|(ticket, _)| ticket.app_id() == p.app_id
+            && client::session::prefix_cleanup_blocks_ticket(ticket, state.steam_id, state.launch_epoch))
+    })
+}
+
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CopyAdmissionFailure { Unavailable, OtherDeviceBusy }
@@ -1302,6 +1324,7 @@ fn settle_selected_copy(progress: &mut LaunchProgress, slot: &mut Option<LaunchP
     if let Some(scope) = accepted {
         let policy = *policy;
         popup.copy_origin = Some((ticket.clone(), Some(scope)));
+        popup.prefix_cleanup_scope = None;
         popup.copy_pending = None;
         popup.stage = Stage::Launching;
         popup.since = now;
@@ -1365,7 +1388,8 @@ fn settle_copy_admission(app: &mut SteamApp, now: f64, applied: Option<client::L
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn exact_retry(app: &mut SteamApp, app_id: AppId, actions: &mut Vec<extensions::Action>) -> Option<(model::InstalledGame, local::odin_storage::LibraryId, client::LaunchArgs)> {
     if !retry_context_clear(app_id, app.state.playing, app.state.launching)
-        || !app.state.online() || !popup_allows_retry(app.launch_popup.as_ref(), app_id) { return None; }
+        || !app.state.online() || !popup_allows_retry(app.launch_popup.as_ref(), app_id)
+        || prefix_cleanup_popup_blocked(app.launch_popup.as_ref(), &app.state) { return None; }
     let popup = app.launch_popup.as_ref()?;
     if popup.copy_pending.is_some() { return None; }
     let (origin, _) = popup.copy_origin.as_ref()?;
@@ -1443,6 +1467,14 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
     let instance = app.launch_popup.as_ref().expect("checked failure popup").instance;
     let zh_cn = i18n::language() == i18n::Lang::SimplifiedChinese;
     let (mut headline, guidance) = format_launch_failure_for_stage(error, preformatted, zh_cn);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let prefix_blocked = prefix_cleanup_popup_blocked(app.launch_popup.as_ref(), &app.state);
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let prefix_blocked = false;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if prefix_blocked {
+        headline = i18n::tr(client::session::prefix_cleanup_block_reason()).to_owned();
+    }
     let not_queued = app.launch_popup.as_ref().is_some_and(|p| p.retry_not_queued);
     if not_queued {
         headline = format!("{headline}\n{}", t!("Request not queued"));
@@ -1452,7 +1484,7 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let family_block = crate::builtin::library::family_launch_block(&app.state, app_id);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let retryable = family_block.is_none() && exact_retry(app, app_id, &mut Vec::new()).is_some();
+    let retryable = !prefix_blocked && family_block.is_none() && exact_retry(app, app_id, &mut Vec::new()).is_some();
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let guidance = match (guidance, family_retry_copy(family_block)) {
         (Some(previous), Some(current)) => Some(format!("{previous}\n{current}")),
@@ -1464,8 +1496,8 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
     // its real Detail surface for the current family/copy choices. Only an
     // attempted but unsent retry displays Request not queued.
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let return_details = not_queued || family_block.is_some() || !retryable
-        && app.launch_popup.as_ref().is_some_and(|p| p.copy_origin.is_some());
+    let return_details = !prefix_blocked && (not_queued || family_block.is_some() || !retryable
+        && app.launch_popup.as_ref().is_some_and(|p| p.copy_origin.is_some()));
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let return_details = not_queued;
     let close_label = if return_details { t!("Game details") } else { t!("Close") };
@@ -1501,13 +1533,16 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
         let mut result = FailureButtons::default();
         ui.horizontal_wrapped(|ui| {
             for item in [FailureAction::Retry, FailureAction::Close] {
-                if item == FailureAction::Retry && !retryable { continue; }
+                if item == FailureAction::Retry && !retryable && !prefix_blocked { continue; }
+                let enabled = item != FailureAction::Retry || retryable;
                 let label = if item == FailureAction::Close { close_label } else { item.label() };
-                let selected = selected == item;
+                let selected = enabled && selected == item;
                 let response = match pal {
-                    Some(p) => steam_pill_button(ui, p, label, false, selected, true, s),
-                    None => popup_pill_button(ui, &t, label, false, selected, true, s),
+                    Some(p) => steam_pill_button(ui, p, label, false, selected, enabled, s),
+                    None => popup_pill_button(ui, &t, label, false, selected, enabled, s),
                 };
+                // Retain the disabled Retry shape, never an actual hit target.
+                if !enabled { continue; }
                 let visible = card.is_none_or(|card| {
                     card.contains_rect(response.rect) && screen.contains_rect(response.rect)
                         && ui.clip_rect().contains_rect(response.rect) && ui.is_visible() && ui.is_enabled()
@@ -1537,7 +1572,7 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
             let pal = SteamModalPalette::steam_deck();
             let css_s = chrome::steam_launcher_css_scale(screen, s, ctx.pixels_per_point());
             let layout = steam_failure_layout(
-                ctx, screen, card_w, css_s, s, retryable, close_label, &name, &headline, guidance.as_deref(), &pal,
+                ctx, screen, card_w, css_s, s, retryable || prefix_blocked, close_label, &name, &headline, guidance.as_deref(), &pal,
             );
             // A replacement popup, different localized copy or Retry
             // availability, owner, DPI, or measured card must earn its own
@@ -1547,7 +1582,7 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
             ];
             let identity = modal_id.with((
                 app.state.steam_id, &name, &headline, guidance.as_deref(), retryable,
-                (i18n::language().code(), t!("Retry"), close_label),
+                (i18n::language().code(), t!("Retry"), close_label, prefix_blocked),
                 rect_key(screen), rect_key(layout.card), s.to_bits(), css_s.to_bits(),
                 (layout.pad.to_bits(), layout.footer_h.to_bits(), layout.gap.to_bits()),
             ));
@@ -1654,7 +1689,8 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
             {
                 // Requery immediately before Retry: a newly trusted busy
                 // result is a hard block, not permission to select a lender.
-                if crate::builtin::library::family_launch_block(&app.state, app_id).is_some() {
+                if prefix_cleanup_popup_blocked(app.launch_popup.as_ref(), &app.state)
+                    || crate::builtin::library::family_launch_block(&app.state, app_id).is_some() {
                     if let Some(popup) = app.launch_popup.as_mut().filter(|p| p.instance == instance) {
                         popup.failure_focus = FailureFocus::default();
                     }
@@ -1664,6 +1700,9 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
                 let submission = exact_retry(app, app_id, &mut actions).and_then(|(game, volume, args)| {
                     let (origin, _) = app.launch_popup.as_ref()?.copy_origin.as_ref()?;
                     let ticket = origin.retry(app.state.steam_id, app.state.launch_epoch, &game, volume)?;
+                    if client::session::prefix_cleanup_blocks_ticket(&ticket, app.state.steam_id, app.state.launch_epoch) {
+                        return None;
+                    }
                     // The real bool is enqueue admission, not launch success.
                     let queued = app.client.try_launch_selected(ticket.clone(), args);
                     Some((ticket, queued))

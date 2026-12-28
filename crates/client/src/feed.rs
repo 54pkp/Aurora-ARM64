@@ -217,41 +217,125 @@ pub fn status_request(me: SteamId, session_id: &str, text: &str, app: model::App
     if text.is_empty() {
         return Err("The status is empty".into());
     }
-    if me == 0 {
+    if me == 0 || session_id.trim().is_empty() {
         return Err("Sign in to post a status".into());
     }
     let url = format!("{COMMUNITY}/profiles/{me}/ajaxpostuserstatus/");
     Ok((url, vec![("sessionid", session_id.to_string()), ("status_text", text.to_string()), ("appid", app.to_string())]))
 }
 
-/// Steam's answer to a posted status: `{"success":true,"blotter_html":…}`,
-/// or `{"success":false,"message":"…"}`.
-pub fn status_answer(body: &str) -> Result<(), String> {
-    let v: serde_json::Value = serde_json::from_str(body).map_err(|_| "Posting status updates is unavailable right now".to_string())?;
-    if v.get("success").and_then(|s| s.as_bool()) == Some(true) {
-        return Ok(());
-    }
-    let message = v.get("message").and_then(|m| m.as_str()).map(crate::hub::strip_tags).filter(|m| !m.is_empty());
-    Err(message.unwrap_or_else(|| "Posting status updates is unavailable right now".into()))
+/// Result of one explicit status submission, shared by CM and Web.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StatusPostReceipt {
+    Confirmed,
+    Rejected { reason: String },
+    Unknown { reason: String },
 }
 
-/// Post a status for your friends (public to them, under your name).
-pub async fn post_status(web: &Web, me: SteamId, text: &str, app: model::AppId) -> Result<(), String> {
-    let (url, form) = status_request(me, &web.session_id, text, app)?;
-    let r = web
-        .http
-        .post(&url)
-        .header("Referer", format!("{COMMUNITY}/profiles/{me}/home/"))
-        .form(&form)
-        .send()
-        .await
-        .map_err(|e| e.to_string())?;
-    let status = r.status();
-    let body = r.text().await.map_err(|e| e.to_string())?;
-    match status_answer(&body) {
-        Err(_) if !status.is_success() => Err(format!("Steam answered {status}")),
-        other => other,
+const STATUS_UNKNOWN: &str = "Steam did not confirm whether the status was posted. Check your activity before trying again.";
+const STATUS_SESSION: &str = "The posting session is no longer available. Sign in again.";
+
+impl StatusPostReceipt {
+    pub fn confirmed(&self) -> bool { matches!(self, Self::Confirmed) }
+    pub(crate) fn rejected(reason: impl Into<String>) -> Self { Self::Rejected { reason: reason.into() } }
+    pub(crate) fn unknown() -> Self { Self::Unknown { reason: STATUS_UNKNOWN.into() } }
+    pub(crate) fn session_changed() -> Self { Self::rejected(STATUS_SESSION) }
+
+    /// Existing event ABI remains intact until the actor/draft owns a
+    /// typed submission ticket. Unknown is NEVER converted into success.
+    pub fn into_legacy(self) -> Result<(), String> {
+        match self {
+            Self::Confirmed => Ok(()),
+            Self::Rejected { reason } | Self::Unknown { reason } => Err(reason),
+        }
     }
+}
+
+#[derive(serde::Deserialize)]
+struct WebStatusAnswer {
+    success: bool,
+    #[serde(default)]
+    message: Option<serde_json::Value>,
+}
+
+/// The exact POST endpoint and HTTP status are part of the receipt.
+/// A 503/redirect body with success:true cannot prove a write. A restart
+/// or malformed reply may happen after the side effect, so retain Unknown.
+pub fn status_http_receipt(status: u16, same_endpoint: bool, body: &str) -> StatusPostReceipt {
+    use StatusPostReceipt as R;
+    if !same_endpoint { return R::unknown(); }
+    if matches!(status, 401 | 403) { return R::session_changed(); }
+    let successful_http = (200..300).contains(&status);
+    let explicit_client_failure = (400..500).contains(&status) && !matches!(status, 408 | 425);
+    if !successful_http && !explicit_client_failure { return R::unknown(); }
+    let Ok(answer) = serde_json::from_str::<WebStatusAnswer>(body) else { return R::unknown(); };
+    if answer.success {
+        return if successful_http { R::Confirmed } else { R::unknown() };
+    }
+    let message = answer.message.as_ref().and_then(|m| m.as_str()).map(crate::hub::strip_tags)
+        .map(|m| m.chars().filter(|c| !c.is_control()).take(256).collect::<String>())
+        .filter(|m| !m.trim().is_empty());
+    R::rejected(message.unwrap_or_else(|| "Steam rejected the status update.".into()))
+}
+
+/// Compatibility body-only parser; production submission must additionally
+/// verify the actual HTTP status and response endpoint.
+pub fn status_answer(body: &str) -> Result<(), String> {
+    status_http_receipt(200, true, body).into_legacy()
+}
+
+type StatusForm = Vec<(&'static str, String)>;
+
+// Admit the exact owner and current authority before constructing a request
+// or invoking its only transport. Tests inject a fake sender, not a server.
+async fn one_web_status<A, S, F>(web_owner: SteamId, owner: SteamId, session_id: &str,
+    text: &str, app: model::AppId, authority: A, send: S) -> StatusPostReceipt
+where A: Fn() -> bool,
+    S: FnOnce(String, StatusForm) -> F,
+    F: std::future::Future<Output = StatusPostReceipt>,
+{
+    use StatusPostReceipt as R;
+    if owner == 0 || web_owner != owner || !authority() { return R::session_changed(); }
+    let (url, form) = match status_request(owner, session_id, text, app) {
+        Ok(post) => post,
+        Err(reason) => return R::rejected(reason),
+    };
+    if !authority() { return R::session_changed(); }
+    let receipt = send(url, form).await;
+    // Never publish an old session's success into a newly authorized view.
+    if !authority() { R::unknown() } else { receipt }
+}
+
+/// One Web attempt, with the current actual login's authority supplied by
+/// the calling actor. No re-send, no CM fallback on any return path.
+pub async fn post_status_receipt_with<A: Fn() -> bool>(
+    web: &Web, me: SteamId, text: &str, app: model::AppId, authority: A,
+) -> StatusPostReceipt {
+    one_web_status(web.me, me, &web.session_id, text, app, authority, |url, form| async move {
+        let Ok(response) = web.http.post(&url)
+            .header("Referer", format!("{COMMUNITY}/profiles/{me}/home/"))
+            .form(&form).send().await else { return StatusPostReceipt::unknown(); };
+        let status = response.status().as_u16();
+        let same_endpoint = response.url().as_str() == url;
+        if !same_endpoint { return StatusPostReceipt::unknown(); }
+        if matches!(status, 401 | 403) { return StatusPostReceipt::session_changed(); }
+        if !(200..500).contains(&status) || (300..400).contains(&status)
+            || matches!(status, 408 | 425) { return StatusPostReceipt::unknown(); }
+        let Ok(body) = response.text().await else { return StatusPostReceipt::unknown(); };
+        status_http_receipt(status, same_endpoint, &body)
+    }).await
+}
+
+/// Typed receipt for the existing Community feed owner. The W30 actor
+/// should call post_status_receipt_with using its revocable posting ticket.
+pub async fn post_status_receipt(web: &Web, me: SteamId, text: &str, app: model::AppId) -> StatusPostReceipt {
+    post_status_receipt_with(web, me, text, app, || true).await
+}
+
+/// Legacy Hub response remains binary-compatible, but only Confirmed
+/// returns Ok and permits the existing cache and UI refresh.
+pub async fn post_status(web: &Web, me: SteamId, text: &str, app: model::AppId) -> Result<(), String> {
+    post_status_receipt(web, me, text, app).await.into_legacy()
 }
 
 #[cfg(test)]
@@ -276,6 +360,73 @@ mod status_tests {
         assert_eq!(form[2], ("appid", "0".to_string()));
         assert!(status_request(76561197960265729, "s", "   ", 0).is_err());
         assert!(status_request(0, "s", "hi", 0).is_err());
+        assert!(status_request(7, " ", "hi", 0).is_err());
+    }
+
+    #[test]
+    fn w29_web_status_requires_same_endpoint_success_status_and_boolean_receipt() {
+        use StatusPostReceipt as R;
+        let yes = r#"{"success":true}"#;
+        let no = r#"{"success":false,"message":"Rejected fixture"}"#;
+        for status in [200, 201, 299] {
+            assert_eq!(status_http_receipt(status, true, yes), R::Confirmed);
+            assert_eq!(status_http_receipt(status, true, no), R::Rejected { reason: "Rejected fixture".into() });
+        }
+        for status in [300, 307, 408, 429, 500, 503] {
+            assert!(matches!(status_http_receipt(status, true, yes), R::Unknown { .. }));
+        }
+        assert!(matches!(status_http_receipt(403, true, yes), R::Rejected { .. }));
+        assert!(matches!(status_http_receipt(400, true, no), R::Rejected { .. }));
+        assert!(matches!(status_http_receipt(400, true, yes), R::Unknown { .. }));
+        assert!(matches!(status_http_receipt(503, true, no), R::Unknown { .. }));
+        assert!(matches!(status_http_receipt(200, false, yes), R::Unknown { .. }));
+        for malformed in ["<html>login</html>", "{}", r#"{"success":"true"}"#,
+            r#"{"success":1}"#, r#"{"success":true,"success":false}"#, r#"{"success":true"#]
+        {
+            assert!(matches!(status_http_receipt(200, true, malformed), R::Unknown { .. }));
+        }
+        assert!(status_http_receipt(503, true, yes).into_legacy().is_err());
+        assert!(status_http_receipt(200, true, no).into_legacy().is_err());
+        assert_eq!(status_http_receipt(200, true, yes).into_legacy(), Ok(()));
+    }
+
+    #[tokio::test]
+    async fn w29_web_status_wrong_owner_retired_ticket_and_lost_authority_send_zero() {
+        use StatusPostReceipt as R;
+        use std::{cell::Cell, future::ready};
+        let sends = Cell::new(0usize);
+        let current = Cell::new(true);
+        let fake = |_: String, _: StatusForm| {
+            sends.set(sends.get()+1);
+            ready(R::Confirmed)
+        };
+        let receipt = one_web_status(8, 7, "synthetic", "fixture", 42, || current.get(), &fake).await;
+        assert!(matches!(receipt, R::Rejected { .. }));
+        assert_eq!(sends.get(), 0);
+        current.set(false);
+        let receipt = one_web_status(7, 7, "synthetic", "fixture", 42, || current.get(), &fake).await;
+        assert!(matches!(receipt, R::Rejected { .. }));
+        assert_eq!(sends.get(), 0);
+        let checks = Cell::new(0usize);
+        let receipt = one_web_status(7, 7, "synthetic", "fixture", 42, || {
+            checks.set(checks.get()+1); checks.get() == 1
+        }, &fake).await;
+        assert!(matches!(receipt, R::Rejected { .. }));
+        assert_eq!(sends.get(), 0, "authority lost before actual dispatch");
+        current.set(true);
+        let receipt = one_web_status(7, 7, "", "fixture", 42, || current.get(), &fake).await;
+        assert!(matches!(receipt, R::Rejected { .. }));
+        assert_eq!(sends.get(), 0);
+        let receipt = one_web_status(7, 7, "synthetic", "fixture", 42, || current.get(), &fake).await;
+        assert_eq!(receipt, R::Confirmed);
+        assert_eq!(sends.get(), 1);
+        let receipt = one_web_status(7, 7, "synthetic", "fixture", 42, || current.get(), |_, _| {
+            sends.set(sends.get()+1); current.set(false); ready(R::Confirmed)
+        }).await;
+        assert!(matches!(receipt, R::Unknown { .. }));
+        let receipt = one_web_status(7, 7, "synthetic", "fixture", 42, || current.get(), &fake).await;
+        assert!(matches!(receipt, R::Rejected { .. }));
+        assert_eq!(sends.get(), 2, "no replay of retired in-flight post");
     }
 
     #[test]

@@ -314,6 +314,7 @@ pub struct OskState {
     launcher_motion_settled: bool,
     reveal_pending: bool,
     pub field_rect: Option<Rect>,
+    search_dock_frame: Option<SearchDockFrame>,
     /// Explicit game text-box rect to avoid (e.g. `ShowFloatingGamepadTextInput`);
     /// overrides `OskPositionMode` so the floating keyboard always docks opposite.
     pub avoid_rect: Option<Rect>,
@@ -387,6 +388,7 @@ impl Default for OskState {
             launcher_motion_settled: false,
             reveal_pending: false,
             field_rect: None,
+            search_dock_frame: None,
             avoid_rect: None,
             function_key: None,
             key_pop: None,
@@ -2238,6 +2240,21 @@ impl SteamOskGeometry {
         let field = state.avoid_rect.or_else(|| {
             (state.prefs.position == OskPositionMode::AutoAvoidFocus).then_some(state.field_rect).flatten()
         });
+        self.dock_top_avoiding(screen, preferred, field)
+    }
+
+    /// Launcher Search owns its original current header field. Ignore any
+    /// retired external draft avoid rect rather than letting it change dock.
+    fn search_dock_top(self, screen: Rect, state: &OskState, anchor: Rect) -> bool {
+        match state.prefs.position {
+            OskPositionMode::DockTop => true,
+            OskPositionMode::DockBottom => false,
+            OskPositionMode::AutoAvoidFocus => self.dock_top_avoiding(screen,
+                anchor.center().y >= screen.center().y, Some(anchor)),
+        }
+    }
+
+    fn dock_top_avoiding(self, screen: Rect, preferred: bool, field: Option<Rect>) -> bool {
         let Some(field) = field.filter(|r| r.is_finite() && r.is_positive()) else { return preferred };
         let overlap = |top| {
             let both = self.panel(screen, top).intersect(field).intersect(screen);
@@ -2455,6 +2472,81 @@ fn effective_steam_osk_scale(ctx: &egui::Context, screen: Rect, s: f32, state: &
         steam_osk_single_css_scale(screen, s, ctx.pixels_per_point())
     } else {
         s
+    }
+}
+
+/// Current-frame launcher Search geometry, not the previous painted reserve.
+/// The top bar is drawn before the keyboard. Reserve the real current dock's
+/// resting shell (the moving shell is always a clipped subset) and carry the
+/// exact dock decision to its painter so an adjusted field cannot flip Auto.
+#[derive(Clone, Copy, Debug)]
+struct SearchDockFrame {
+    frame: u64,
+    viewport: egui::ViewportId,
+    screen: Rect,
+    field: Option<Rect>,
+    top: bool,
+}
+
+fn search_field_outside_shell(screen: Rect, field: Rect, shell: Rect, top: bool) -> Option<Rect> {
+    let field = field.intersect(screen);
+    let shell = shell.intersect(screen);
+    if !screen.is_finite() || !field.is_finite() || !field.is_positive() || !shell.is_finite() {
+        return None;
+    }
+    if !field.intersect(shell).is_positive() { return Some(field); }
+    let clear = if top {
+        Rect::from_min_max(pos2(screen.left(), shell.bottom()), screen.max)
+    } else {
+        Rect::from_min_max(screen.min, pos2(screen.right(), shell.top()))
+    };
+    if !clear.is_positive() { return None; }
+    // Keep the same horizontal origin and width, moving the *one* input
+    // into the free band. Clamp only its height when the viewport is tiny.
+    let height = field.height().min(clear.height());
+    let y = if top { clear.top() } else { clear.bottom() - height };
+    let adjusted = Rect::from_min_size(pos2(field.left(), y), vec2(field.width(), height));
+    (adjusted.is_positive() && clear.contains_rect(adjusted)
+        && !adjusted.intersect(shell).is_positive()).then_some(adjusted)
+}
+
+impl OskState {
+    fn prepare_overlay_preferences(&mut self, ctx: &egui::Context) -> bool {
+        self.sync_prefs(ctx);
+        let steam_extra_pages = self.steam_extra_pages(ctx);
+        if !steam_extra_pages && self.steam_extra_page != SteamExtraPage::Keyboard {
+            self.set_steam_extra_page(SteamExtraPage::Keyboard);
+            self.focus.current = None;
+        }
+        steam_extra_pages
+    }
+
+    pub(super) fn prepare_search_field(&mut self, ctx: &egui::Context, screen: Rect,
+        host_scale: f32, anchor: Rect) -> Option<Rect> {
+        self.search_dock_frame = None;
+        if !is_steam_skin(ctx) || !screen.is_finite() || !screen.is_positive()
+            || !anchor.is_finite() || !anchor.is_positive() || self.cancel_owner
+        { return None; }
+        self.prepare_overlay_preferences(ctx);
+        // Auto chooses against the unshifted current Search field. The
+        // adjusted field is then the one real owner's rect; do not feed it
+        // back into the dock choice during this same frame.
+        self.field_rect = Some(anchor);
+        let metrics = SteamOskGeometry::measure(
+            effective_steam_osk_scale(ctx, screen, host_scale, self), self);
+        let top = metrics.search_dock_top(screen, self, anchor);
+        let field = search_field_outside_shell(screen, anchor, metrics.panel(screen, top), top);
+        self.field_rect = field;
+        self.search_dock_frame = Some(SearchDockFrame {
+            frame: ctx.cumulative_frame_nr(), viewport: ctx.viewport_id(), screen, field, top,
+        });
+        field
+    }
+
+    fn take_current_search_dock(&mut self, ctx: &egui::Context, screen: Rect) -> Option<bool> {
+        self.search_dock_frame.take().filter(|plan| !self.cancel_owner
+            && plan.frame == ctx.cumulative_frame_nr() && plan.viewport == ctx.viewport_id()
+            && plan.screen == screen && plan.field == self.field_rect).map(|plan| plan.top)
     }
 }
 
@@ -2703,13 +2795,7 @@ pub fn draw_overlay(
         }
         input.rt |= enter && !physical_draft;
     }
-    state.sync_prefs(ui.ctx());
-    let steam_extra_pages = state.steam_extra_pages(ui.ctx());
-    if !steam_extra_pages && state.steam_extra_page != SteamExtraPage::Keyboard {
-        state.set_steam_extra_page(SteamExtraPage::Keyboard);
-        // A preset/IME mode change is not a user return to the old rail.
-        state.focus.current = None;
-    }
+    let steam_extra_pages = state.prepare_overlay_preferences(ui.ctx());
     let steam_skin = is_steam_skin(ui.ctx());
     if steam_skin && (!screen.min.x.is_finite() || !screen.min.y.is_finite()
         || !screen.max.x.is_finite() || !screen.max.y.is_finite()
@@ -2726,7 +2812,8 @@ pub fn draw_overlay(
         s
     };
     let steam_metrics = steam_skin.then(|| SteamOskGeometry::measure(effective_s, state));
-    let dock_top_before_input = steam_metrics.map(|g| g.dock_top(screen, state));
+    let planned_search_dock = state.take_current_search_dock(ui.ctx(), screen);
+    let dock_top_before_input = steam_metrics.map(|g| planned_search_dock.unwrap_or_else(|| g.dock_top(screen, state)));
     let surface_clip = screen.intersect(ui.clip_rect());
     let reduced_motion = is_reduced_motion(ui.ctx(), state);
     if reduced_motion || !steam_skin || state.cancel_owner || !ui.is_enabled() || !ui.is_visible()
@@ -9791,6 +9878,70 @@ mod tests {
         state.cancel_preedit();
         let empty_again = sample(&mut state, 2.0);
         assert!(!empty_again.iter().any(|(s, _)| s == &expected || s == "fps" || s == &guide || s == t!("Pinyin · v = ü")));
+    }
+
+    #[test]
+    fn w29_search_field_uses_current_real_shell_in_top_bottom_auto_and_pinyin_scales() {
+        let screen = Rect::from_min_size(pos2(17.0, 9.0), vec2(1920.0, 1080.0));
+        let anchor = Rect::from_min_size(screen.min, vec2(1120.0, 58.0));
+        for scale_pct in [100, 125, 150] {
+            for position in [OskPositionMode::DockTop, OskPositionMode::DockBottom, OskPositionMode::AutoAvoidFocus] {
+                for composing in [false, true] {
+                    let ctx = m5_steam_context();
+                    let prefs = OskPreferences { position, scale_pct, enabled_languages: vec![
+                        OskInputLanguage::EnUsQwerty, OskInputLanguage::ZhCnPinyin,
+                    ], ..Default::default() };
+                    ctx.data_mut(|d| d.insert_temp(Id::unique(OSK_PREFS_CTX_KEY), prefs.clone()));
+                    let mut state = OskState::default();
+                    state.apply_preferences(prefs);
+                    state.prepare_overlay_preferences(&ctx);
+                    state.allow_pinyin(composing);
+                    // A foreign/stale underlying owner rectangle cannot change the live Search dock.
+                    state.avoid_rect = Some(Rect::from_min_size(pos2(20.0, 900.0), vec2(200.0, 45.0)));
+                    if composing { state.pinyin.push('n'); }
+                    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                        let field = state.prepare_search_field(ui.ctx(), screen, 1.42, anchor).expect("safe Search field");
+                        let plan = state.search_dock_frame.expect("current frame dock");
+                        let metrics = SteamOskGeometry::measure(
+                            effective_steam_osk_scale(ui.ctx(), screen, 1.42, &state), &state);
+                        assert_eq!(metrics.candidate_hit > 0.0, composing);
+                        let shell = metrics.panel(screen, plan.top);
+                        assert!(screen.contains_rect(field) && !field.intersect(shell).is_positive());
+                        assert_eq!(state.field_rect, Some(field));
+                        assert_eq!(plan.top, position == OskPositionMode::DockTop);
+                        if plan.top { assert_eq!(field.top(), shell.bottom()); }
+                        else { assert_eq!(field, anchor); }
+                        assert_eq!(state.take_current_search_dock(ui.ctx(), screen), Some(plan.top));
+                        assert_eq!(state.take_current_search_dock(ui.ctx(), screen), None);
+                    });
+                    out.textures_delta.clear();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w29_search_dock_stamp_retires_and_tiny_shell_never_overlaps() {
+        let ctx = m5_steam_context();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 600.0));
+        let anchor = Rect::from_min_size(screen.min, vec2(650.0, 40.0));
+        let mut state = OskState::default();
+        let prefs = OskPreferences { position: OskPositionMode::DockTop, ..Default::default() };
+        ctx.data_mut(|d| d.insert_temp(Id::unique(OSK_PREFS_CTX_KEY), prefs.clone()));
+        state.apply_preferences(prefs);
+        let mut first = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            assert!(state.prepare_search_field(ui.ctx(), screen, 1.0, anchor).is_some());
+        });
+        first.textures_delta.clear();
+        let mut next = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            assert_eq!(state.take_current_search_dock(ui.ctx(), screen), None);
+        });
+        next.textures_delta.clear();
+        assert_eq!(search_field_outside_shell(screen, anchor, screen, true), None);
+        let remainder = Rect::from_min_max(screen.min, pos2(screen.right(), screen.bottom()-10.0));
+        let field = search_field_outside_shell(screen, anchor, remainder, true).unwrap();
+        assert_eq!(field.height(), 10.0);
+        assert!(!field.intersect(remainder).is_positive());
     }
 
     #[test]
