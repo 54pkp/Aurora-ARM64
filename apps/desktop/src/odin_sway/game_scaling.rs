@@ -851,6 +851,14 @@ impl Wire {
                 };
                 if let (Some(observer), Some(q)) = (observer, request) {
                     if !self.shared.begin_resolution(observer, q.ticket) { return Err(invalid()); }
+                    // A managed configure can change the source backing buffer.
+                    // Fence only the same authenticated capture process before
+                    // the request can reach Sway; a new geometry needs a new
+                    // observation/grant. Ordinary presentation-only mode Apply
+                    // below never crops or retargets the raw game capture.
+                    recording_scope::fence_resolution_change(
+                        CandidateKey { owner:self.scope.owner,app:self.scope.app,launch:self.scope.launch },
+                        self.pid,self.birth);
                     proxy.send_request(WireRequest::SetLimit {
                         epoch: q.ticket.resource_generation, output_generation: q.ticket.output_generation,
                         seq: q.ticket.seq, width: q.limit.width, height: q.limit.height,

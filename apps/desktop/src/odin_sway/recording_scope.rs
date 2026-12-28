@@ -99,10 +99,97 @@ impl ManagedPeer {
     }
 }
 
+// These are Sway logical coordinates, not buffer pixels. Never use them to
+// index or crop the private captured texture. Bind the actual coordinate space
+// to the capture observation so equal physical modes cannot conceal a moved,
+// rescaled, rotated or reconfigured source.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ObservedRect {
+    x: i32, y: i32, width: u32, height: u32,
+}
+impl ObservedRect {
+    fn parse(value: &serde_json::Value) -> Option<Self> {
+        let r = Self {
+            x:i32::try_from(value["x"].as_i64()?).ok()?,
+            y:i32::try_from(value["y"].as_i64()?).ok()?,
+            width:u32::try_from(value["width"].as_u64()?).ok()?,
+            height:u32::try_from(value["height"].as_u64()?).ok()?,
+        };
+        // Signed layout origins may be negative; independently bound extent.
+        (r.width > 0 && r.height > 0
+            && i32::try_from(i64::from(r.x)+i64::from(r.width)).is_ok()
+            && i32::try_from(i64::from(r.y)+i64::from(r.height)).is_ok()).then_some(r)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct GeometryWitness {
+    output_id:u64,
+    output_rect:ObservedRect,
+    output_scale_bits:u64,
+    output_transform:String,
+    container_rect:ObservedRect,
+    window_rect:ObservedRect,
+    natural_geometry:ObservedRect,
+}
+impl GeometryWitness {
+    fn from_scene(tree:&serde_json::Value, outputs:&serde_json::Value,
+        scene:&focus::RecordingCandidate) -> Option<Self> {
+        use serde_json::Value;
+        let mut matches = outputs.as_array()?.iter()
+            .filter(|out| out["name"].as_str()==Some(scene.output.as_str()));
+        let output = matches.next()?;
+        if matches.next().is_some() || output["active"] != true || output["power"] != true {
+            return None;
+        }
+        let output_rect = ObservedRect::parse(&output["rect"])?;
+        let scale = output["scale"].as_f64()?;
+        if !scale.is_finite() || scale <= 0.0 { return None; }
+        let transform = output["transform"].as_str()?;
+        if !matches!(transform, "normal" | "90" | "180" | "270" | "flipped" | "flipped-90" | "flipped-180" | "flipped-270") {
+            return None;
+        }
+        fn walk<'a>(node:&'a Value, scene:&focus::RecordingCandidate,
+            output:Option<&'a Value>, located:&mut Vec<(&'a Value,&'a Value)>) {
+            let output = if node["type"]=="output" { Some(node) } else { output };
+            if node["id"].as_u64()==Some(scene.view.id)
+                && node["pid"].as_u64()==Some(u64::from(scene.view.pid))
+                && let Some(output)=output { located.push((output,node)); }
+            for name in ["nodes","floating_nodes"] {
+                for child in node[name].as_array().into_iter().flatten() { walk(child,scene,output,located); }
+            }
+        }
+        let mut located=Vec::new();
+        walk(tree,scene,None,&mut located);
+        let [(tree_output,node)] = located.as_slice() else { return None; };
+        if tree_output["name"].as_str()!=Some(scene.output.as_str())
+            || ObservedRect::parse(&tree_output["rect"])? != output_rect
+            || node["focused"] != true || node["visible"] != true { return None; }
+        let container_rect=ObservedRect::parse(&node["rect"])?;
+        if container_rect!=output_rect { return None; }
+        Some(Self {
+            output_id:tree_output["id"].as_u64().filter(|&id| id>0)?,
+            output_rect,output_scale_bits:scale.to_bits(),output_transform:transform.to_owned(),
+            container_rect,window_rect:ObservedRect::parse(&node["window_rect"])?,
+            natural_geometry:ObservedRect::parse(&node["geometry"])?,
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn synthetic() -> Self {
+        let rect=ObservedRect { x:0,y:0,width:640,height:480 };
+        Self { output_id:1,output_rect:rect.clone(),output_scale_bits:1.0f64.to_bits(),output_transform:"normal".into(),
+            container_rect:rect.clone(),window_rect:rect.clone(),natural_geometry:rect }
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct VerifiedCandidate {
     pub(super) scene: focus::RecordingCandidate,
     pub(super) playback_owner: GamePlaybackOwner,
+    // Other native controllers use this observer for process/cgroup admission,
+    // not capture-coordinate authorization. Do not change their lease contract.
+    pub(super) geometry: Option<GeometryWitness>,
 }
 
 fn playback_owner(scene: &focus::RecordingCandidate, launcher: ProcessStamp, app: u32) -> Option<GamePlaybackOwner> {
@@ -119,6 +206,14 @@ fn playback_owner(scene: &focus::RecordingCandidate, launcher: ProcessStamp, app
 }
 
 pub(super) async fn inspect(key: Key, peer: &ManagedPeer) -> Option<VerifiedCandidate> {
+    inspect_with_geometry(key,peer,false).await
+}
+
+pub(super) async fn inspect_capture(key: Key, peer: &ManagedPeer) -> Option<VerifiedCandidate> {
+    inspect_with_geometry(key,peer,true).await
+}
+
+async fn inspect_with_geometry(key: Key, peer: &ManagedPeer, capture:bool) -> Option<VerifiedCandidate> {
     if ManagedPeer::current().as_ref() != Some(peer) { return None; }
     timeout(Duration::from_millis(OBSERVE_MS), async {
         let mut socket = ipc::recording_candidate_connection(&peer.socket, peer.compositor.pid).await.ok()?;
@@ -126,7 +221,8 @@ pub(super) async fn inspect(key: Key, peer: &ManagedPeer) -> Option<VerifiedCand
             let scene = focus::recording_candidate(&tree, &outputs, &seats, peer.launcher.pid, key.app,
                 |pid| focus::process(pid, peer.launcher.pid))?;
             let playback_owner = playback_owner(&scene, peer.launcher, key.app)?;
-            Some(VerifiedCandidate { scene, playback_owner })
+            let geometry=if capture { Some(GeometryWitness::from_scene(&tree,&outputs,&scene)?) } else { None };
+            Some(VerifiedCandidate { scene, playback_owner, geometry })
         };
         let first = candidate(ipc::recording_candidate_snapshot(&mut socket).await.ok()?)?;
         let second = candidate(ipc::recording_candidate_snapshot(&mut socket).await.ok()?)?;
@@ -195,6 +291,19 @@ pub(crate) fn poll(owner: u64, app_id: u32, playing_revision: u64,
     None
 }
 
+// A real managed resolution configure may change the private source dimensions
+// before the next periodic IPC observation. Retire the same authenticated
+// capture lease before submitting it; never transfer approval to a new size.
+pub(super) fn fence_resolution_change(key:Key,pid:u32,birth:u64) {
+    let Ok(mut state)=observer().lock() else { return; };
+    if state.key!=Some(key) { return; }
+    if state.worker.as_ref().is_some_and(|worker|worker.cancel_for_resolution_change(pid,birth)) {
+        // Keep the canceled worker until poll observes a None; approval cannot
+        // skip this fence even if the owner/app/launch tuple is unchanged.
+        state.status=Availability::MissingExclusiveSceneEvidence;
+    }
+}
+
 pub(super) fn open(scope: &RecordingScope) -> io::Result<game_capture::GameFrames> {
     let state = observer().lock().map_err(|_| io::Error::other("recording unavailable"))?;
     state.worker.as_ref().ok_or_else(|| io::Error::other("recording unavailable"))?.open(scope)
@@ -242,7 +351,7 @@ mod tests {
         let node = json!({"id":42,"pid":20,"type":"con","shell":"xdg_shell","app_id":"steam_app_7",
             "fullscreen_mode":1,"visible":true,"focused":true,"rect":rect.clone(),
             "geometry":rect.clone(),"nodes":[],"floating_nodes":[]});
-        let tree = json!({"nodes":[{"type":"output","name":"DSI-1","nodes":[
+        let tree = json!({"nodes":[{"type":"output","name":"DSI-1","rect":rect.clone(),"nodes":[
             {"id":5,"type":"workspace","nodes":[node]}]}]});
         let outputs = json!([{"name":"DSI-1","active":true,"power":true,"rect":rect,
             "current_mode":{"width":1920,"height":1080}}]);
@@ -270,6 +379,42 @@ mod tests {
         assert!(focus::recording_candidate(&tree,&no_power,&seats,10,7,process).is_none());
         assert!(focus::recording_candidate(&tree,&outputs,&json!([{"focus":43}]),10,7,process).is_none());
     }
+    #[test]
+    fn w41_capture_geometry_tracks_absolute_output_and_relative_source_without_using_pixels() {
+        let (mut tree,mut outputs,seats)=fixture();
+        tree["nodes"][0]["id"]=json!(1);
+        let node=&mut tree["nodes"][0]["nodes"][0]["nodes"][0];
+        node["window_rect"]=json!({"x":0,"y":0,"width":1920,"height":1080});
+        outputs[0]["scale"]=json!(1.0); outputs[0]["transform"]=json!("normal");
+        let observe=|tree:&serde_json::Value,outputs:&serde_json::Value| {
+            let candidate=focus::recording_candidate(tree,outputs,&seats,10,7,
+                |pid|(pid==20).then(||focus::Process::test_game("user.slice/app-aurora-game7-10.scope",55)))?;
+            GeometryWitness::from_scene(tree,outputs,&candidate).map(|g|(candidate,g))
+        };
+        let (base,witness)=observe(&tree,&outputs).unwrap();
+        let mut scaled=outputs.clone(); scaled[0]["scale"]=json!(1.5);
+        let (same,changed)=observe(&tree,&scaled).unwrap();
+        assert_eq!(base,same); assert_ne!(witness,changed);
+        let mut rotated=outputs.clone();rotated[0]["transform"]=json!("90");
+        assert_ne!(witness,observe(&tree,&rotated).unwrap().1);
+        let mut moved_tree=tree.clone();let mut moved_output=outputs.clone();
+        moved_output[0]["rect"]["x"]=json!(-1920);
+        moved_tree["nodes"][0]["rect"]=moved_output[0]["rect"].clone();
+        moved_tree["nodes"][0]["nodes"][0]["nodes"][0]["rect"]=moved_output[0]["rect"].clone();
+        let (same,moved)=observe(&moved_tree,&moved_output).unwrap();
+        assert_eq!(base,same); assert_ne!(witness,moved);assert_eq!(moved.output_rect.x,-1920);
+        let mut resized=tree.clone();
+        resized["nodes"][0]["nodes"][0]["nodes"][0]["window_rect"]["width"]=json!(1280);
+        resized["nodes"][0]["nodes"][0]["nodes"][0]["geometry"]["width"]=json!(1280);
+        assert_ne!(witness,observe(&resized,&outputs).unwrap().1);
+        let mut foreign=tree.clone();foreign["nodes"][0]["id"]=json!(2);
+        assert_ne!(witness,observe(&foreign,&outputs).unwrap().1);
+        let mut incomplete=outputs.clone();incomplete[0]["scale"]=json!(null);
+        assert!(observe(&tree,&incomplete).is_none());
+        let mut inconsistent=tree.clone();inconsistent["nodes"][0]["rect"]["x"]=json!(2);
+        assert!(observe(&inconsistent,&outputs).is_none());
+    }
+
     #[test]
     fn w13_candidate_rejects_duplicate_id_and_retains_full_owned_cgroup() {
         let (mut tree, outputs, seats) = fixture();
