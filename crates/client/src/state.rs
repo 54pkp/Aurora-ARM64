@@ -1598,6 +1598,9 @@ impl State {
                     p.game_app_id = Some(*app_id);
                 }
             }
+            // The terminal marker carries evidence only. The immediately
+            // following ordinary stop still owns all lifecycle/Cloud cleanup.
+            Event::NativeLauncherExit { .. } => {}
             Event::GameStopped { app_id } => {
                 if self.launching == Some(*app_id) {
                     self.launching = None;
@@ -2495,6 +2498,37 @@ fn w127_typed_cancel_retires_only_its_transfer_and_failure_stays_failed() {
     state.apply(&Event::DownloadFinished { app_id: 1, result: Err(Failed("cancelled".into())) });
     assert_eq!(state.downloads[&1].phase, DownloadPhase::Failed);
     assert_eq!(state.downloads[&1].error.as_deref(), Some("cancelled"));
+}
+
+#[cfg(test)]
+#[test]
+fn w24_native_launcher_exit_marker_is_not_a_state_transition() {
+    let mut s = State::default();
+    s.phase = Phase::LoggedIn;
+    s.steam_id = 8;
+    s.launch_epoch = 3;
+    s.playing = Some(42);
+    s.playing_revision = 7;
+    s.game_lobby = Some(9);
+    s.game_connect = Some("fixture".into());
+    s.last_error = Some("fixture error".into());
+    let download_revision = s.download_consent_generation;
+    for reason in [crate::NativeLauncherReason::Code(137), crate::NativeLauncherReason::Signal(15)] {
+        s.apply(&Event::NativeLauncherExit { owner: 8, epoch: 3, app_id: 42, reason });
+        assert_eq!(s.phase, Phase::LoggedIn);
+        assert_eq!(s.steam_id, 8);
+        assert_eq!(s.launch_epoch, 3);
+        assert_eq!(s.playing, Some(42));
+        assert_eq!(s.playing_revision, 7);
+        assert_eq!(s.game_lobby, Some(9));
+        assert_eq!(s.game_connect.as_deref(), Some("fixture"));
+        assert_eq!(s.last_error.as_deref(), Some("fixture error"));
+        assert_eq!(s.download_consent_generation, download_revision);
+    }
+    s.apply(&Event::GameStopped { app_id: 42 });
+    assert_eq!(s.playing, None);
+    assert_eq!(s.playing_revision, 8);
+    assert!(s.game_lobby.is_none() && s.game_connect.is_none());
 }
 
 #[cfg(test)]

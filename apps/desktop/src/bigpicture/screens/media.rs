@@ -4738,6 +4738,11 @@ impl MediaRecordingAction {
     }
 }
 
+fn manual_recording_choices(ticket: u64) -> [(&'static str, MediaRecordingAction); 2] {
+    [(t!("Save"), MediaRecordingAction::SaveManual(ticket)),
+        (t!("Discard"), MediaRecordingAction::DiscardManual(ticket))]
+}
+
 struct MediaRecordingProjection {
     scope: recording::RecordingScope,
     login_epoch: u64,
@@ -4783,8 +4788,11 @@ fn media_recording_projection(app: &SteamApp, view_game: AppId) -> Option<MediaR
         add(t!("Saving").into(),None);
     } else if control.mode == RecordingMode::Manual {
         if let Some(ticket)=control.manual_ticket {
-            add(t!("Stop recording").into(),Some(MediaRecordingAction::SaveManual(ticket)));
-            add(t!("Discard recording").into(),Some(MediaRecordingAction::DiscardManual(ticket)));
+            // Already closed. Save/Discard are not a second Stop or a 30s
+            // replay; the original scoped ticket stays on each row.
+            for (label, action) in manual_recording_choices(ticket) {
+                add(label.into(), Some(action));
+            }
         } else {
             match control.state {
                 Some(RecordingState::Recording { .. }) if control.can_revoke =>
@@ -5865,6 +5873,21 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn w24_media_closed_manual_tail_labels_and_ticket_are_not_stop_or_replay() {
+        use super::{manual_recording_choices, MediaRecordingAction};
+        use crate::bigpicture::RecordingUiAction;
+        let [(save_label, save), (discard_label, discard)] = manual_recording_choices(42);
+        assert_eq!(save_label, t!("Save"));
+        assert_eq!(discard_label, t!("Discard"));
+        assert_ne!(save_label, t!("Stop recording"));
+        assert_ne!(save_label, t!("Save 30s clip"));
+        assert_eq!(save.root(), RecordingUiAction::SaveManual(42));
+        assert_eq!(discard.root(), RecordingUiAction::DiscardManual(42));
+        assert_eq!(MediaRecordingAction::Stop.root(), RecordingUiAction::Revoke);
+        assert_ne!(manual_recording_choices(43)[0].1, save);
+    }
+
     #[test]
     fn w112_media_d01_identity_and_keyboard_hold_never_carry_approval() {
         let card = Rect::from_min_size(pos2(100.0, 100.0), vec2(300.0, 300.0));

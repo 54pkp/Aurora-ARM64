@@ -21,6 +21,33 @@ fn steam_recording_parameter_visible(mode: crate::bigpicture::system::recording:
         && !(choice_key==Some("rec-buffer-min") && mode!=RecordingMode::Background)
 }
 
+// The three global cards are a preference, not a projection of the
+// currently running game's scoped permission/override.
+const GLOBAL_RECORDING_MODES: [crate::bigpicture::system::recording::RecordingMode; 3] = {
+    use crate::bigpicture::system::recording::RecordingMode::*;
+    [Off, Manual, Background]
+};
+
+fn global_recording_mode_index(mode: crate::bigpicture::system::recording::RecordingMode) -> usize {
+    GLOBAL_RECORDING_MODES.iter().position(|&item| item == mode).expect("all recording modes")
+}
+
+fn steam_recording_session_row(row: &Row) -> bool {
+    matches!(row, Row::Info { .. })
+        || matches!(row, Row::Button { key, .. } if key.starts_with("rec-consent-")
+            || key.starts_with("rec-manual-") || matches!(key.as_str(), "rec-sealed-save" | "rec-revoke"))
+}
+
+fn recording_manual_ticket(control: &crate::bigpicture::RecordingControlSnapshot) -> Option<u64> {
+    use crate::app::client_lifecycle::RecentRecordingState;
+    use crate::bigpicture::system::recording::RecordingMode;
+    if control.mode == RecordingMode::Manual && !control.reviewing && !control.awaiting_return
+        && !control.review_elsewhere && !matches!(&control.recent, Some(RecentRecordingState::Saving))
+        && !control.can_revoke {
+        control.manual_ticket
+    } else { None }
+}
+
 /// The leading groups follow official Odin 3 shots o-76/o-78..o-82.
 /// A divider has neither a Settings page nor a focus target.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -275,6 +302,57 @@ mod tests {
         assert!(steam_recording_parameter_visible(Manual,Some("rec-max-storage")));
         assert!(!steam_recording_parameter_visible(Manual,Some("rec-buffer-min")));
         assert!(steam_recording_parameter_visible(Manual,None));
+    }
+
+    #[test]
+    fn w24_recording_global_selection_ignores_game_override_and_keeps_session_rows() {
+        use crate::bigpicture::system::recording::RecordingMode::*;
+        for global in GLOBAL_RECORDING_MODES {
+            for effective in GLOBAL_RECORDING_MODES {
+                let selected = global_recording_mode_index(global);
+                assert_eq!(GLOBAL_RECORDING_MODES[selected], global);
+                if effective != global {
+                    assert_ne!(GLOBAL_RECORDING_MODES[selected], effective);
+                    assert_ne!(global_recording_mode_index(effective), selected);
+                }
+            }
+        }
+        let game = Row::Info { label: "Game".into(), value: "合成测试游戏 Synthetic lengthy game title".into() };
+        assert!(steam_recording_session_row(&game));
+        for key in ["rec-consent-approve", "rec-manual-save-42", "rec-manual-discard-42", "rec-sealed-save", "rec-revoke"] {
+            assert!(steam_recording_session_row(&button(key)), "{key}");
+        }
+        assert!(!steam_recording_session_row(&button("rec-help")));
+        assert!(!steam_recording_parameter_visible(Off, Some("rec-quality")));
+    }
+
+    #[test]
+    fn w24_recording_manual_ticket_distinguishes_closed_tail_from_live_and_stale() {
+        use crate::app::client_lifecycle::RecentRecordingState;
+        use crate::bigpicture::{RecordingControlSnapshot, system::recording::RecordingMode::*};
+        let mut control = RecordingControlSnapshot {
+            mode: Manual, state: None, reviewing: false, awaiting_return: false,
+            review_elsewhere: false, can_review: false, can_save: false, sealed_ticket: None,
+            manual_ticket: Some(42), savable_ms: None, recent: None, can_revoke: false,
+            elapsed: 0, app_id: Some(123),
+        };
+        assert_eq!(recording_manual_ticket(&control), Some(42));
+        control.can_revoke = true;
+        assert_eq!(recording_manual_ticket(&control), None);
+        control.can_revoke = false;
+        control.recent = Some(RecentRecordingState::Saving);
+        assert_eq!(recording_manual_ticket(&control), None);
+        control.recent = None;
+        control.reviewing = true;
+        assert_eq!(recording_manual_ticket(&control), None);
+        control.reviewing = false;
+        control.mode = Background;
+        assert_eq!(recording_manual_ticket(&control), None);
+        control.mode = Off;
+        assert_eq!(recording_manual_ticket(&control), None);
+        control.mode = Manual;
+        control.manual_ticket = None;
+        assert_eq!(recording_manual_ticket(&control), None);
     }
 
     #[test]
@@ -2190,18 +2268,21 @@ mod categories {
             use recording::{RecordingManager, RecordingMode};
             // Keep the Steam layout, but share the authorization-sensitive
             // mode/status/session rows with the classic settings surface.
-            let mut base = Self::scoped_recording_rows(f);
-            let status = base.iter().find_map(|row| match row {
-                Row::Info { value, .. } => Some(value.clone()),
-                _ => None,
-            }).unwrap_or_else(|| t!("No authorized game recording session").into());
-            let (mode, usage) = {
+            let (mut base, mode) = Self::scoped_recording_rows(f);
+            // Remove only the shared *status* row. Preserve the remaining
+            // game/override/review and actual session result readouts.
+            let status = if matches!(base.first(), Some(Row::Info { .. })) {
+                match base.remove(0) {
+                    Row::Info { value, .. } => value,
+                    _ => unreachable!(),
+                }
+            } else { t!("No authorized game recording session").into() };
+            let usage = {
                 let mut mgr = RecordingManager::global().lock().unwrap_or_else(|e|e.into_inner());
-                (mgr.config().mode, mgr.recording_usage_snapshot())
+                mgr.recording_usage_snapshot()
             };
             ctx.request_repaint_after(Duration::from_secs(1));
             // Status belongs below the mode cards; retain existing actual parameter effects.
-            base.retain(|r| !matches!(r,Row::Info { .. }));
             let mode_row = base.iter().position(|r| matches!(r,Row::Choice {key,..} if key=="rec-mode"));
             let mut out = Vec::new();
             let mut session_rows = Vec::new();
@@ -2210,13 +2291,11 @@ mod categories {
             // saved total quota and retained clips), not a second stale note.
             for row in base {
                 let key = match &row { Row::Choice { key, .. } => Some(key.as_str()), _ => None };
-                if !crate::bigpicture::steam_ui::settings_pages::steam_recording_parameter_visible(mode, key) {
-                    continue;
-                }
-                if matches!(&row, Row::Button { key, .. } if key.starts_with("rec-consent-")
-                    || matches!(key.as_str(), "rec-sealed-save" | "rec-revoke")) {
+                // Global parameter visibility cannot suppress scoped
+                // session readbacks/actions or the game's override source.
+                if super::steam_recording_session_row(&row) {
                     session_rows.push(row);
-                } else {
+                } else if super::steam_recording_parameter_visible(mode, key) {
                     out.push(row);
                 }
             }
@@ -2294,18 +2373,20 @@ mod categories {
                 SECURITY => family_pin_rows(bp, "sec-pin"),
                 KEYBOARD => notifications::keyboard_rows(bp, ctx),
                 GAME_RECORDING if steam_skin => Self::recording_steam_rows(bp, f, ctx),
-                GAME_RECORDING => Self::scoped_recording_rows(f),
+                GAME_RECORDING => Self::scoped_recording_rows(f).0,
                 _ => account::general_rows(bp, f, flags),
             }
         }
 
-        fn scoped_recording_rows(f: &Frame) -> Vec<Row> {
-            use crate::app::client_lifecycle::RecordingSurface;
-            use crate::bigpicture::{RecordingUiAction, recording_controls, request_recording_control};
+        fn scoped_recording_rows(f: &Frame) -> (Vec<Row>, recording::RecordingMode) {
+            use crate::app::client_lifecycle::{RecentRecordingState, RecordingSurface};
+            use crate::bigpicture::{GameRecordingPolicy, RecordingUiAction, game_recording_policy,
+                recording_controls, recording_identity, request_recording_control};
             use crate::bigpicture::system::recording::{RecordingManager, RecordingMode, RecordingState};
             let surface = RecordingSurface::Settings;
             let control = recording_controls(f.app, surface);
             let mode = control.mode;
+            let global_mode = RecordingManager::global().lock().unwrap_or_else(|e| e.into_inner()).config().mode;
             let mut rows = system::game_recording_rows();
             let status = if control.awaiting_return {
                 t!("Return to the game to start recording")
@@ -2325,12 +2406,15 @@ mod categories {
             if let Some(row) = rows.first_mut() {
                 *row = Row::Info { label: t!("Game Recording").into(), value: status.into() };
             }
-            let modes = [RecordingMode::Off, RecordingMode::Manual, RecordingMode::Background];
+            let modes = super::GLOBAL_RECORDING_MODES;
             for row in &mut rows {
-                if let Row::Choice { key, note, step, .. } = row && key == "rec-mode" {
+                if let Row::Choice { key, note, value, at_start, at_end, step, .. } = row && key == "rec-mode" {
                     *note = t!("Capture requires authorization for the current game. Clips stay on this device.").into();
-                    let selected = modes.iter().position(|m| *m == mode);
-                    *step = menu_step(modes.map(system::recording_mode_label), selected, move |_, f, _, change| {
+                    let selected = super::global_recording_mode_index(global_mode);
+                    *value = system::recording_mode_label(global_mode).into();
+                    *at_start = selected == 0;
+                    *at_end = selected + 1 == modes.len();
+                    *step = menu_step(modes.map(system::recording_mode_label), Some(selected), move |_, f, _, change| {
                         let result = {
                             let mut manager = RecordingManager::global().lock().unwrap_or_else(|e| e.into_inner());
                             let mut config = manager.config().clone();
@@ -2347,8 +2431,42 @@ mod categories {
                     });
                 }
             }
-            if control.reviewing && let Some(name) = control.app_id.and_then(|id| f.app.state.app_name(id)) {
+            // Display the current game's own preference separately from the
+            // global cards. Only the current signed-in, same-launch scope
+            // supplies a game name; never infer an override from old controls.
+            if let Some(launch @ (owner, app_id, _)) = recording_identity(f.app)
+                && f.app.recording_ui.matches_session(owner, f.app.state.launch_epoch, Some(launch))
+            {
+                if let Some(name) = f.app.state.app_name(app_id) {
+                    rows.push(Row::Info { label: t!("Game").into(), value: name.into() });
+                }
+                let value = match game_recording_policy(f.app, app_id) {
+                    Ok(policy) => {
+                        let source = match policy {
+                            GameRecordingPolicy::Inherit => t!("Default"),
+                            GameRecordingPolicy::Disabled => t!("Off"),
+                            GameRecordingPolicy::RequestBackground => t!("Background recording"),
+                        };
+                        format!("{source} → {}", system::recording_mode_label(mode))
+                    }
+                    Err(reason) => i18n::tr(reason).into(),
+                };
+                rows.push(Row::Info {
+                    label: format!("{} · {}", t!("Game"), t!("Recording mode")), value,
+                });
+            } else if control.reviewing && let Some(name) = control.app_id.and_then(|id| f.app.state.app_name(id)) {
+                // Preserve the authoritative review target name when supplied
+                // by the existing scoped control.
                 rows.push(Row::Info { label: t!("Game").into(), value: name.into() });
+            }
+            if let Some(recent) = &control.recent {
+                let value = match recent {
+                    RecentRecordingState::Saving => t!("Saving recording clip…").into(),
+                    RecentRecordingState::Saved { duration_ms } =>
+                        format!("{} ({:.1}s)", t!("Clip saved locally"), *duration_ms as f64 / 1000.0),
+                    RecentRecordingState::Failed => t!("Unable to save clip").into(),
+                };
+                rows.push(Row::Info { label: t!("Recording status").into(), value });
             }
             let mut add = |key: &str, label: &'static str, icon: &'static str, action| {
                 rows.push(Row::Button {
@@ -2365,16 +2483,26 @@ mod categories {
                 if control.reviewing {
                     add("rec-consent-approve", t!("Allow video recording for this game"), icons::CHECK, RecordingUiAction::Confirm);
                 }
-            } else if control.can_review {
-                add("rec-consent-review", t!("Start recording"), icons::CAMERA, RecordingUiAction::Review);
+            } else if let Some(ticket) = super::recording_manual_ticket(&control) {
+                // The actual closed tail has a distinct, one-use manual
+                // ticket. Preserve that ticket in focus identity and action,
+                // never use SaveRecent or generic Revoke for this tail.
+                add(&format!("rec-manual-save-{ticket}"), t!("Save"), icons::DOWNLOAD,
+                    RecordingUiAction::SaveManual(ticket));
+                add(&format!("rec-manual-discard-{ticket}"), t!("Discard"), icons::X,
+                    RecordingUiAction::DiscardManual(ticket));
+            } else if !matches!(&control.recent, Some(RecentRecordingState::Saving)) {
+                if control.can_review {
+                    add("rec-consent-review", t!("Start recording"), icons::CAMERA, RecordingUiAction::Review);
+                }
+                if control.can_save {
+                    add("rec-sealed-save", t!("Save 30s clip"), icons::DOWNLOAD, RecordingUiAction::SaveRecent);
+                }
+                if control.can_revoke {
+                    add("rec-revoke", t!("Stop recording"), icons::STOP, RecordingUiAction::Revoke);
+                }
             }
-            if control.can_save {
-                add("rec-sealed-save", t!("Save 30s clip"), icons::DOWNLOAD, RecordingUiAction::SaveRecent);
-            }
-            if control.can_revoke {
-                add("rec-revoke", t!("Stop recording"), icons::STOP, RecordingUiAction::Revoke);
-            }
-            rows
+            (rows, global_mode)
         }
 
         pub(in crate::bigpicture::settings) fn settings_rows_for_skin(bp: &BigPicture, mut rows: Vec<Row>, steam_skin: bool) -> Vec<Row> {

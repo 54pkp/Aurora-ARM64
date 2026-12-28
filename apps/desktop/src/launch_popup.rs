@@ -505,9 +505,12 @@ pub struct LaunchPopup {
     cancel_request: CancelRequest,
     cancel_unavailable: bool,
     retry_allowed: bool,
+    retry_not_queued: bool,
     preparation_detail: Option<String>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     cancel_arm: CancelArm,
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    progress_input: ProgressInput,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     copy_origin: Option<(client::LaunchCopyTicket, Option<client::LaunchScope>)>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -543,7 +546,155 @@ impl CancelArm {
     }
 }
 
+// Bind all progress actions (including Close) to a continuously owned
+// root presentation, not merely the current launch/cancel scope. The owner
+// epoch invalidates egui's retained widget press when a higher surface opens.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ProgressOwner {
+    account: model::SteamId,
+    login_epoch: u64,
+    app: AppId,
+    instance: u64,
+    turn: Option<u64>,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Default)]
+struct ProgressInput {
+    last: Option<(ProgressOwner, u64)>,
+    generation: u64,
+    pointer_down: bool,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ProgressEdges {
+    fresh: bool,
+    pointer_release: bool,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl ProgressInput {
+    fn revoke(&mut self) {
+        self.last = None;
+        self.pointer_down = false;
+    }
+
+    fn sync(&mut self, owner: Option<ProgressOwner>, frame: u64,
+        pressed: bool, released: bool, down: bool,
+    ) -> ProgressEdges {
+        let Some(owner) = owner else {
+            self.revoke();
+            return ProgressEdges::default();
+        };
+        if self.last == Some((owner, frame)) {
+            return ProgressEdges::default(); // repeated pass cannot replay an edge
+        }
+        let continuous = self.last.is_some_and(|(prev, last)|
+            prev == owner && last.checked_add(1) == Some(frame));
+        self.last = Some((owner, frame));
+        if !continuous {
+            self.generation = self.generation.wrapping_add(1);
+            self.pointer_down = false;
+            return ProgressEdges::default(); // opening/reopening pass eats old input
+        }
+        if pressed {
+            self.pointer_down = true;
+        }
+        let pointer_release = released && self.pointer_down;
+        if released || !down {
+            self.pointer_down = false;
+        }
+        ProgressEdges { fresh: true, pointer_release }
+    }
+
+    fn owns_frame(&self, owner: ProgressOwner, frame: u64) -> bool {
+        self.last == Some((owner, frame))
+    }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn owned_progress_action(edges: ProgressEdges, owner_still_current: bool,
+    keyed: Option<ProgressAction>, clicked: Option<ProgressAction>,
+) -> Option<ProgressAction> {
+    if !owner_still_current || !edges.fresh { return None; }
+    merge_progress_actions(keyed, clicked.filter(|_| edges.pointer_release))
+}
+
+fn merge_progress_actions(keyed: Option<ProgressAction>, clicked: Option<ProgressAction>) -> Option<ProgressAction> {
+    if keyed == Some(ProgressAction::Close) || clicked == Some(ProgressAction::Close) {
+        Some(ProgressAction::Close)
+    } else {
+        keyed.or(clicked)
+    }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn progress_context_eligible(pad_present: bool, final_owner: bool, higher_surface: bool,
+    context_valid: bool, focused: bool,
+) -> bool {
+    pad_present && final_owner && !higher_surface && context_valid && focused
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn native_launch_surface_owned(app: &SteamApp, ctx: &egui::Context) -> bool {
+    app.bigpicture.active && app.bigpicture.launch_modal_owns_input()
+        && !app.bigpicture.pin_modal_open() && !app.bigpicture.is_lock_screen_active()
+        && !app.bigpicture.cloud_conflict.is_open() && !app.overlay.is_visible()
+        && !app.exiting && app.state.phase == client::state::Phase::LoggedIn
+        && app.state.steam_id != 0 && app.state.launch_epoch != 0
+        && crate::bigpicture::handoff::focused(ctx) && !ctx.will_discard()
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn native_progress_owner(app: &SteamApp, ctx: &egui::Context, pad_present: bool) -> Option<ProgressOwner> {
+    let p = app.launch_popup.as_ref()?;
+    let valid = matches!(p.stage, Stage::Launching) && p.app_id != 0
+        && app.launch_progress.progress_modal_owner == Some(p.instance)
+        && app.state.playing.is_none() && app.state.launching.is_none_or(|id| id == p.app_id);
+    let higher = app.bigpicture.pin_modal_open() || app.bigpicture.is_lock_screen_active()
+        || app.bigpicture.cloud_conflict.is_open() || app.overlay.is_visible();
+    if !progress_context_eligible(pad_present, native_launch_surface_owned(app, ctx),
+        higher, valid, crate::bigpicture::handoff::focused(ctx)) {
+        return None;
+    }
+    let turn = app.state.launch_scope.filter(|s| s.owner == app.state.steam_id
+        && s.login_epoch == app.state.launch_epoch && s.app_id == p.app_id).map(|s| s.turn);
+    Some(ProgressOwner { account: app.state.steam_id, login_epoch: app.state.launch_epoch,
+        app: p.app_id, instance: p.instance, turn })
+}
+
 impl LaunchPopup {
+    fn progress_widget_generation(&self) -> u64 {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        { self.progress_input.generation }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        { 0 }
+    }
+
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    fn revoke_progress_input(&mut self) {
+        self.progress_input.revoke();
+        self.focus = PopupFocus::default();
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        { self.cancel_arm = CancelArm::default(); }
+    }
+
+    // A false enqueue has no accepted ticket nor a cause from the worker.
+    // Keep the original Failed card; do not rewrite its cause as family
+    // occupancy or convert it into progress. A separate deliberate detail
+    // action can show current copy availability through the normal UI.
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    fn note_retry_enqueue(&mut self, queued: bool) {
+        if matches!(self.stage, Stage::Failed { .. }) {
+            self.retry_not_queued = !queued;
+            if !queued {
+                self.failure_focus = FailureFocus::default();
+            }
+        }
+    }
+
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     fn native_cancel_scope(&self, progress: &LaunchProgress, state: &client::State) -> Option<client::LaunchScope> {
         let bound = progress.scoped_popup?;
@@ -579,9 +730,12 @@ impl LaunchPopup {
             cancel_request: CancelRequest::Idle,
             cancel_unavailable: false,
             retry_allowed: true,
+            retry_not_queued: false,
             preparation_detail: None,
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             cancel_arm: CancelArm::default(),
+            #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+            progress_input: ProgressInput::default(),
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             copy_origin: None,
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1072,7 +1226,8 @@ fn settle_selected_copy(progress: &mut LaunchProgress, slot: &mut Option<LaunchP
         popup.failure_focus = FailureFocus::default();
         popup.cancel_request = CancelRequest::Idle;
         popup.cancel_unavailable = false;
-        popup.cancel_arm = CancelArm::default();
+        popup.revoke_progress_input();
+        popup.retry_not_queued = false;
         popup.preparation_detail = None;
         // The exact new worker receipt is the only way a same-instance retry
         // can replace its old scoped turn. Nothing in the pre-State hook writes it.
@@ -1139,6 +1294,21 @@ fn retry_library_launch(app: &mut SteamApp, app_id: AppId, activate: bool, actio
     }).unwrap_or(false)
 }
 
+// C13 owns the negative-only current family query. Keep this distinct
+// from the stored failure headline; neither an absent report nor a false
+// enqueue is evidence that any family member occupies a copy.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn family_retry_copy(block: Option<crate::builtin::library::FamilyLaunchBlock>) -> Option<String> {
+    use crate::builtin::library::FamilyLaunchBlock;
+    let reason = match block? {
+        FamilyLaunchBlock::AllCopiesInUse => t!("All family copies in use"),
+        FamilyLaunchBlock::PreferredLenderBusy => t!("Preferred copy in use"),
+    };
+    // The real View copies action belongs to the focused Detail route,
+    // which verifies its current read-only scope. Never bypass that guard.
+    Some(format!("{reason}\n{} → {}", t!("Game details"), t!("View copies")))
+}
+
 /// In Big Picture the separate, always-on-top viewport cannot consume
 /// launcher pad events. Keep the error visible until explicitly dismissed.
 pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: bool) {
@@ -1150,6 +1320,13 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
         stage: Stage::Failed { message: error, preformatted },
         ..
     }) = &app.launch_popup else { return };
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if !native_launch_surface_owned(app, ctx) {
+        if let Some(popup) = app.launch_popup.as_mut() {
+            popup.failure_focus = FailureFocus::default();
+        }
+        return;
+    }
     let preformatted = *preformatted;
     if !client::STANDALONE_ARM && !preformatted && is_stale_or_cancelled_launch_error(error) {
         app.launch_popup = None;
@@ -1166,13 +1343,33 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
     let name = name.clone();
     let instance = app.launch_popup.as_ref().expect("checked failure popup").instance;
     let zh_cn = i18n::language() == i18n::Lang::SimplifiedChinese;
-    let (headline, guidance) = format_launch_failure_for_stage(error, preformatted, zh_cn);
+    let (mut headline, guidance) = format_launch_failure_for_stage(error, preformatted, zh_cn);
+    let not_queued = app.launch_popup.as_ref().is_some_and(|p| p.retry_not_queued);
+    if not_queued {
+        headline = format!("{headline}\n{}", t!("Request not queued"));
+    }
     let focused = crate::bigpicture::handoff::focused(ctx);
     let pad = app.bigpicture.take_launch_failure_pad();
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let retryable = exact_retry(app, app_id, &mut Vec::new()).is_some();
+    let family_block = crate::builtin::library::family_launch_block(&app.state, app_id);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let retryable = family_block.is_none() && exact_retry(app, app_id, &mut Vec::new()).is_some();
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let guidance = match (guidance, family_retry_copy(family_block)) {
+        (Some(previous), Some(current)) => Some(format!("{previous}\n{current}")),
+        (previous, current) => previous.or(current),
+    };
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let retryable = retry_library_launch(app, app_id, false, &mut Vec::new());
+    // The live provider may no longer offer the selected copy; return to
+    // its real Detail surface for the current family/copy choices. Only an
+    // attempted but unsent retry displays Request not queued.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let return_details = not_queued || family_block.is_some() || !retryable
+        && app.launch_popup.as_ref().is_some_and(|p| p.copy_origin.is_some());
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let return_details = not_queued;
+    let close_label = if return_details { t!("Game details") } else { t!("Close") };
     let (pointer_down, pointer_released) = ctx.input(|i| (i.pointer.any_down(), i.pointer.any_released()));
     let (direction, accept, back, key_fresh, key_down, key_released) = ctx.input_mut(|i| {
         let key_down = i.key_down(egui::Key::Enter) || i.key_down(egui::Key::Space);
@@ -1206,7 +1403,7 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
         ui.horizontal_wrapped(|ui| {
             for item in [FailureAction::Retry, FailureAction::Close] {
                 if item == FailureAction::Retry && !retryable { continue; }
-                let label = item.label();
+                let label = if item == FailureAction::Close { close_label } else { item.label() };
                 let selected = selected == item;
                 let response = match pal {
                     Some(p) => steam_pill_button(ui, p, label, false, selected, true, s),
@@ -1241,7 +1438,7 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
             let pal = SteamModalPalette::steam_deck();
             let css_s = chrome::steam_launcher_css_scale(screen, s, ctx.pixels_per_point());
             let layout = steam_failure_layout(
-                ctx, screen, card_w, css_s, s, retryable, &name, &headline, guidance.as_deref(), &pal,
+                ctx, screen, card_w, css_s, s, retryable, close_label, &name, &headline, guidance.as_deref(), &pal,
             );
             // A replacement popup, different localized copy or Retry
             // availability, owner, DPI, or measured card must earn its own
@@ -1251,7 +1448,7 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
             ];
             let identity = modal_id.with((
                 app.state.steam_id, &name, &headline, guidance.as_deref(), retryable,
-                (i18n::language().code(), t!("Retry"), t!("Close")),
+                (i18n::language().code(), t!("Retry"), close_label),
                 rect_key(screen), rect_key(layout.card), s.to_bits(), css_s.to_bits(),
                 (layout.pad.to_bits(), layout.footer_h.to_bits(), layout.gap.to_bits()),
             ));
@@ -1345,19 +1542,49 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
     }
     app.launch_popup.as_mut().expect("checked failure popup").failure_focus = failure;
     let Some(action) = action else { return };
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if !native_launch_surface_owned(app, ctx) || !app.launch_popup.as_ref()
+        .is_some_and(|p| p.instance == instance && p.app_id == app_id
+            && matches!(p.stage, Stage::Failed { .. })) {
+        return;
+    }
     match action {
         FailureAction::Retry => {
             let mut actions = Vec::new();
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            if let Some((game, volume, args)) = exact_retry(app, app_id, &mut actions) {
-                let ticket = app.launch_popup.as_ref().and_then(|popup| popup.copy_origin.as_ref())
-                    .and_then(|(origin, _)| origin.retry(app.state.steam_id, app.state.launch_epoch, &game, volume));
-                if let Some(ticket) = ticket && app.client.try_launch_selected(ticket.clone(), args) {
-                    if let Some(popup) = app.launch_popup.as_mut() {
-                        popup.copy_pending = Some((ticket, Some(policy)));
+            {
+                // Requery immediately before Retry: a newly trusted busy
+                // result is a hard block, not permission to select a lender.
+                if crate::builtin::library::family_launch_block(&app.state, app_id).is_some() {
+                    if let Some(popup) = app.launch_popup.as_mut().filter(|p| p.instance == instance) {
+                        popup.failure_focus = FailureFocus::default();
+                    }
+                    ctx.request_repaint();
+                    return;
+                }
+                let submission = exact_retry(app, app_id, &mut actions).and_then(|(game, volume, args)| {
+                    let (origin, _) = app.launch_popup.as_ref()?.copy_origin.as_ref()?;
+                    let ticket = origin.retry(app.state.steam_id, app.state.launch_epoch, &game, volume)?;
+                    // The real bool is enqueue admission, not launch success.
+                    let queued = app.client.try_launch_selected(ticket.clone(), args);
+                    Some((ticket, queued))
+                });
+                if let Some(popup) = app.launch_popup.as_mut().filter(|p|
+                    p.instance == instance && p.copy_pending.is_none()) {
+                    if let Some((ticket, queued)) = submission {
+                        popup.note_retry_enqueue(queued);
+                        if queued {
+                            popup.copy_pending = Some((ticket, Some(policy)));
+                        }
+                    } else {
+                        // A vanished/invalid candidate never produced an
+                        // enqueue result. Re-review the current detail rather
+                        // than attributing a fabricated transport/family error.
+                        popup.failure_focus = FailureFocus::default();
                     }
                 }
-                // Keep failed card, including on send/rejection/timeout.
+                // Keep failed card, including send rejection/timeout; only an
+                // exact applied actor receipt can establish a new launch turn.
             }
             #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
             if retry_library_launch(app, app_id, true, &mut actions) {
@@ -1366,7 +1593,13 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
                 app.apply_actions(ctx, actions);
             }
         }
-        FailureAction::Close => { app.launch_popup = None; nav_sound::play_with_policy(Cue::Back, policy); }
+        FailureAction::Close => {
+            app.launch_popup = None;
+            if return_details {
+                app.bigpicture.open(crate::bigpicture::Page::Game(app_id), ctx.input(|i| i.time));
+            }
+            nav_sound::play_with_policy(Cue::Back, policy);
+        }
     }
     ctx.request_repaint();
 }
@@ -1395,6 +1628,14 @@ pub(crate) fn show_progress(app: &mut SteamApp, ctx: &egui::Context, pad: Option
     }
     let Some(p) = &app.launch_popup else { return };
     if matches!(p.stage, Stage::Failed { .. }) {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            let p = app.launch_popup.as_mut().expect("failed popup checked");
+            p.revoke_progress_input();
+            if app.launch_progress.progress_modal_owner == Some(p.instance) {
+                app.launch_progress.progress_modal_owner = None;
+            }
+        }
         return; // show_failure owns dismissal.
     }
     let now = ctx.input(|i| i.time);
@@ -1411,6 +1652,41 @@ pub(crate) fn show_progress(app: &mut SteamApp, ctx: &egui::Context, pad: Option
         }
         ctx.request_repaint_after(std::time::Duration::from_secs_f64(until - now));
     }
+    // Run settlement and deadlines before checking presentation ownership:
+    // a higher modal may hide this progress but never delay its real receipt
+    // or Running's existing auto-retirement.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let owner = native_progress_owner(app, ctx, pad.is_some());
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let input_edges = {
+        let p = app.launch_popup.as_mut().expect("progress checked");
+        if owner.is_none() {
+            p.revoke_progress_input();
+            if app.launch_progress.progress_modal_owner == Some(p.instance) {
+                app.launch_progress.progress_modal_owner = None;
+            }
+            return; // neither the opaque stage nor its footer owns the screen
+        }
+        let (pressed, released, down) = ctx.input(|i| (
+            i.pointer.button_pressed(egui::PointerButton::Primary),
+            i.pointer.button_released(egui::PointerButton::Primary),
+            i.pointer.button_down(egui::PointerButton::Primary),
+        ));
+        let frame = ctx.cumulative_frame_nr();
+        let before = p.progress_input.generation;
+        let edges = p.progress_input.sync(owner, frame, pressed, released, down);
+        if p.progress_input.generation != before {
+            p.cancel_arm = CancelArm::default();
+            p.focus = PopupFocus::default();
+        }
+        // Press::A/B are native down edges. Keyboard repeats must not turn a
+        // previously held Escape/Enter into a fresh action after reopening.
+        ctx.input_mut(|i| i.events.retain(|event| !matches!(event,
+            egui::Event::Key { key: egui::Key::Escape | egui::Key::Enter | egui::Key::Space,
+                pressed: true, repeat: true, .. })));
+        edges
+    };
+    let Some(p) = app.launch_popup.as_ref() else { return };
     let app_id = p.app_id;
     let instance = p.instance;
     let preparation = app.launch_progress.for_app(app_id);
@@ -1464,7 +1740,14 @@ pub(crate) fn show_progress(app: &mut SteamApp, ctx: &egui::Context, pad: Option
         let cancel_original = p.cancel_arm.sync(cancel_scope.filter(|_| can_cancel && focused), frame);
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let cancel_original: Option<client::LaunchScope> = None;
-        let (moved, key_action) = if let Some(abort) = steam_abort {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let edge_ready = input_edges.fresh;
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let edge_ready = true;
+        let (moved, key_action) = if !edge_ready {
+            let _ = p.focus.sync(can_cancel, frame);
+            (false, None)
+        } else if let Some(abort) = steam_abort {
             let _ = p.focus.sync(can_cancel, frame);
             (false, handle_steam_launch_input(ctx, abort, focused, pad))
         } else {
@@ -1501,13 +1784,28 @@ pub(crate) fn show_progress(app: &mut SteamApp, ctx: &egui::Context, pad: Option
                 swap_face_ink,
             },
         );
-        let action = if key_action == Some(ProgressAction::Close) || click_action == Some(ProgressAction::Close) {
-            Some(ProgressAction::Close)
-        } else { key_action.or(click_action) }.filter(|action| {
-            *action != ProgressAction::Cancel || cancel_original.is_some()
-        });
-        (moved, action, cancel_original)
+        (moved, (key_action, click_action), cancel_original)
     };
+    let (key_action, click_action) = action;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let action = {
+        let owner_still_current = owner.is_some_and(|original|
+            native_progress_owner(app, ctx, pad.is_some()) == Some(original)
+                && app.launch_popup.as_ref().is_some_and(|p| p.progress_input.owns_frame(original, frame)));
+        if !owner_still_current {
+            if let Some(p) = app.launch_popup.as_mut().filter(|p| p.instance == instance) {
+                p.revoke_progress_input();
+                if app.launch_progress.progress_modal_owner == Some(p.instance) {
+                    app.launch_progress.progress_modal_owner = None;
+                }
+            }
+            return; // final owner must still authorize either Close or Cancel
+        }
+        owned_progress_action(input_edges, owner_still_current, key_action, click_action)
+    };
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let action = merge_progress_actions(key_action, click_action);
+    let action = action.filter(|action| *action != ProgressAction::Cancel || _cancel_original.is_some());
     if moved {
         nav_sound::play_with_policy(Cue::FocusMove, policy);
         ctx.request_repaint();
@@ -1707,7 +2005,7 @@ struct SteamFailureLayout {
 
 fn steam_failure_layout(
     ctx: &egui::Context, screen: egui::Rect, inner_width: f32,
-    css_s: f32, s: f32, retryable: bool, name: &str, headline: &str, guidance: Option<&str>,
+    css_s: f32, s: f32, retryable: bool, close_label: &str, name: &str, headline: &str, guidance: Option<&str>,
     pal: &SteamModalPalette,
 ) -> SteamFailureLayout {
     let pad = (24.0 * css_s).clamp(16.0, 36.0);
@@ -1734,7 +2032,7 @@ fn steam_failure_layout(
             .max(112.0 * s)
     };
     let spacing = ctx.global_style().spacing.item_spacing;
-    let two_rows = retryable && button_width(t!("Retry")) + spacing.x + button_width(t!("Close")) > inner;
+    let two_rows = retryable && button_width(t!("Retry")) + spacing.x + button_width(close_label) > inner;
     let button_h = (48.0 * s).max(48.0);
     let footer_h = button_h + if two_rows { button_h + spacing.y } else { 0.0 };
     let gap = 14.0 * s;
@@ -1972,7 +2270,7 @@ fn paint_steam_launch_stage(
     let mut animate_visible_spinner = false;
     let minimized = ctx.input(|i| i.viewport().minimized == Some(true));
     let eco = zoo::motion_low_power();
-    egui::Area::new(egui::Id::unique(("bp-launch-progress", popup.app_id)))
+    egui::Area::new(egui::Id::unique(("bp-launch-progress", popup.app_id, popup.instance, popup.progress_widget_generation())))
         .fixed_pos(screen.min)
         .default_size(screen.size())
         .order(egui::Order::Foreground)
@@ -2019,7 +2317,7 @@ fn paint_steam_launch_stage(
                                 .interact(
                                     hit,
                                     egui::Id::unique(("bp-launch-abort-footer", popup.app_id, popup.instance,
-                                        cancel_scope.map(client::LaunchScope::turn_key))),
+                                        popup.progress_widget_generation(), cancel_scope.map(client::LaunchScope::turn_key))),
                                     Sense::click(),
                                 )
                                 .clicked_by(Primary)
@@ -2105,7 +2403,7 @@ fn progress_card_scaled_with_abort(
     let ProgressPresentation { scale: s, reduced_motion, focused_action, .. } = presentation;
     let mut action = None;
     let width = (ctx.content_rect().width() - 64.0).clamp(1.0, 480.0 * s);
-    egui::Area::new(egui::Id::unique(("bp-launch-progress", popup.app_id)))
+    egui::Area::new(egui::Id::unique(("bp-launch-progress", popup.app_id, popup.instance, popup.progress_widget_generation())))
         .anchor(Align2::CENTER_TOP, vec2(0.0, (56.0 * s).min(64.0)))
         .order(egui::Order::Foreground)
         .default_size(vec2(width + 38.0, 128.0 * s))
@@ -2423,6 +2721,76 @@ mod tests {
         assert_eq!(arm.sync(None, 45), None);
         assert_eq!(arm.sync(Some(login), 46), None);
         assert_eq!(arm.sync(Some(login), 48), None);
+    }
+
+    #[test]
+    fn w24_progress_owner_rejects_late_higher_surface_and_unfocused_or_absent_pad() {
+        assert!(progress_context_eligible(true, true, false, true, true));
+        for (pad, owner, higher, valid, focused) in [
+            (false, true, false, true, true), (true, false, false, true, true),
+            (true, true, true, true, true), (true, true, false, false, true),
+            (true, true, false, true, false),
+        ] {
+            assert!(!progress_context_eligible(pad, owner, higher, valid, focused));
+        }
+        let mut p = LaunchPopup::new(42, "Synthetic".into(), 0.0);
+        let owner = ProgressOwner { account: 7, login_epoch: 11, app: p.app_id,
+            instance: p.instance, turn: Some(8) };
+        assert_eq!(p.progress_input.sync(Some(owner), 10, false, false, false), ProgressEdges::default());
+        assert!(p.progress_input.sync(Some(owner), 11, true, false, true).fresh);
+        let generation = p.progress_input.generation;
+        // Late PIN/cloud/focus owner loss after an otherwise valid frame.
+        p.revoke_progress_input();
+        assert!(!p.progress_input.owns_frame(owner, 11));
+        assert_eq!(p.progress_input.sync(Some(owner), 11, false, false, true), ProgressEdges::default());
+        assert_ne!(p.progress_input.generation, generation);
+        let stale = p.progress_input.sync(Some(owner), 12, false, true, false);
+        assert!(!stale.pointer_release);
+        for action in [ProgressAction::Close, ProgressAction::Cancel] {
+            assert_eq!(owned_progress_action(stale, true, None, Some(action)), None);
+            assert_eq!(owned_progress_action(stale, false, Some(action), Some(action)), None);
+        }
+        assert!(p.progress_input.sync(Some(owner), 13, true, false, true).fresh);
+        let new = p.progress_input.sync(Some(owner), 14, false, true, false);
+        assert!(new.fresh && new.pointer_release);
+        assert_eq!(owned_progress_action(new, true, None, Some(ProgressAction::Cancel)),
+            Some(ProgressAction::Cancel));
+        let duplicate = p.progress_input.sync(Some(owner), 14, false, true, false);
+        assert_eq!(duplicate, ProgressEdges::default());
+        assert_eq!(owned_progress_action(duplicate, true, Some(ProgressAction::Close), Some(ProgressAction::Cancel)), None);
+        assert_eq!(p.progress_input.sync(Some(owner), 16, false, true, false), ProgressEdges::default());
+        assert_eq!(p.progress_input.sync(Some(ProgressOwner { turn: Some(9), ..owner }), 17, false, true, false),
+            ProgressEdges::default());
+    }
+
+    #[test]
+    fn w24_current_family_block_is_separate_from_generic_retry_failure() {
+        use crate::builtin::library::FamilyLaunchBlock::*;
+        assert_eq!(family_retry_copy(None), None);
+        let all = family_retry_copy(Some(AllCopiesInUse)).unwrap();
+        assert!(all.contains(t!("All family copies in use")));
+        assert!(all.contains(t!("Game details")) && all.contains(t!("View copies")));
+        let preferred = family_retry_copy(Some(PreferredLenderBusy)).unwrap();
+        assert!(preferred.contains(t!("Preferred copy in use")));
+        assert!(preferred.contains(t!("View copies")));
+        assert_ne!(all, preferred);
+    }
+
+    #[test]
+    fn w24_retry_false_keeps_exact_failure_and_running_deadline() {
+        let mut p = LaunchPopup::new(42, "Synthetic".into(), 0.0);
+        p.stage = Stage::Failed { message: "Synthetic ordinary failure".into(), preformatted: true };
+        p.note_retry_enqueue(false);
+        assert!(p.retry_not_queued);
+        assert!(matches!(&p.stage, Stage::Failed { message, preformatted: true } if message == "Synthetic ordinary failure"));
+        assert_eq!(progress_deadline(&p, None, None), None);
+        assert_eq!(p.failure_focus.selected, FailureAction::Close);
+        p.note_retry_enqueue(true);
+        assert!(!p.retry_not_queued);
+        assert!(matches!(p.stage, Stage::Failed { .. })); // queueing alone isn't Started
+        p.stage = Stage::Running(9.0);
+        assert_eq!(progress_deadline(&p, None, Some(42)), Some(11.5));
+        assert_eq!(progress_deadline(&p, None, None), Some(0.0));
     }
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -2783,7 +3151,7 @@ mod tests {
                     assert!(out.viewport_output.contains_key(&egui::ViewportId::ROOT));
                     assert!(ctx.memory(|m| m.focused()).is_none());
                 }
-                let id = egui::Id::unique(("bp-launch-progress", popup.app_id));
+                let id = egui::Id::unique(("bp-launch-progress", popup.app_id, popup.instance, popup.progress_widget_generation()));
                 let card = ctx.memory(|m| m.area_rect(id)).unwrap();
                 assert!(card.is_positive() && screen.contains_rect(card), "{card:?}");
             }

@@ -1118,6 +1118,32 @@ fn installed_action(state: &client::State, game: &InstalledGame, available: impl
     }
 }
 
+/// Negative-only launch gate. `inspect` revalidates the current viewer, family
+/// catalogue/connection generation and per-app running report on every call.
+/// Never treat missing observations as occupied or authorize a substitute copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FamilyLaunchBlock {
+    AllCopiesInUse,
+    PreferredLenderBusy,
+}
+
+pub(crate) fn family_launch_block(state: &client::State, id: AppId) -> Option<FamilyLaunchBlock> {
+    use client::family::LenderConflict;
+    match client::family::inspect(state, id).conflict()? {
+        LenderConflict::AllCopiesInUse { .. } => Some(FamilyLaunchBlock::AllCopiesInUse),
+        LenderConflict::PreferredLenderBusy { .. } => Some(FamilyLaunchBlock::PreferredLenderBusy),
+    }
+}
+
+impl FamilyLaunchBlock {
+    fn notice(self) -> String {
+        match self {
+            Self::AllCopiesInUse => t!("All family copies in use").into(),
+            Self::PreferredLenderBusy => format!("{} · {}", t!("Preferred copy in use"), t!("View copies")),
+        }
+    }
+}
+
 pub(crate) fn setup_state(ctx: &Ctx, id: AppId, installed: bool) -> Setup {
     if let Some(d) = ctx.state.downloads.get(&id).filter(|d| !matches!(d.phase, model::DownloadPhase::Done | model::DownloadPhase::Failed)) {
         return Setup::Downloading(d.clone());
@@ -6976,6 +7002,13 @@ impl Library {
             .filter(|volume| selected.as_ref().is_none_or(|picked| picked == volume)) else {
             ctx.toast(t!("Game is unavailable")); return;
         };
+        // Recheck live family occupancy at the final selected-copy admission,
+        // after the unrelated installation/volume gates. Spare family copies
+        // cannot silently replace the selected/personal copy.
+        if let Some(block) = family_launch_block(ctx.state, id) {
+            ctx.toast(block.notice());
+            return;
+        }
         let Some(ticket) = client::LaunchCopyTicket::issue(ctx.state.steam_id, ctx.state.launch_epoch, game, volume) else {
             ctx.toast(t!("Game is unavailable")); return;
         };
@@ -7001,6 +7034,9 @@ impl Library {
             || self.action_for_copy(ctx, id, Some(game)) != MainAction::Play { return None; }
         let volume = local::odin_storage::scanned_library(&game.library).ok()?;
         if !original.retry_candidate(game, &volume) { return None; }
+        // A failed launch card is not a reservation. The same pure gate is
+        // checked on each eligibility probe and on the actual Retry press.
+        if family_launch_block(ctx.state, id).is_some() { return None; }
         Some((game.clone(), volume, self.launch_args_for(id)))
     }
 
@@ -7027,6 +7063,10 @@ impl Library {
             } else {
                 ctx.toast(t!("Game is unavailable"));
             }
+            return;
+        }
+        if let Some(block) = family_launch_block(ctx.state, id) {
+            ctx.toast(block.notice());
             return;
         }
         // ARM confirms the current route in the session. A cold synchronous
@@ -7123,11 +7163,17 @@ impl Library {
             });
         });
         if play {
-            if let Some(f) = &self.flags {
-                f.lock().unwrap().drm_host_ack = true;
+            // The notice may outlive the running-copy report. Recheck here
+            // without interfering with Cancel or recording a launch receipt.
+            if let Some(block) = family_launch_block(ctx.state, id) {
+                ctx.toast(block.notice());
+            } else {
+                if let Some(f) = &self.flags {
+                    f.lock().unwrap().drm_host_ack = true;
+                }
+                ctx.send(Command::Launch { app_id: id, install_dir, args });
+                ctx.act(extensions::Action::LibraryLaunchSent(id));
             }
-            ctx.send(Command::Launch { app_id: id, install_dir, args });
-            ctx.act(extensions::Action::LibraryLaunchSent(id));
         }
         if close {
             self.dialog = None;
@@ -11135,6 +11181,126 @@ fn uninstall_block_guards_all_active_operations() {
     assert!(uninstall_block(&state, false, 42).is_some());
     state.downloads.get_mut(&42).unwrap().phase = model::DownloadPhase::Done;
     assert!(uninstall_block(&state, false, 42).is_none());
+}
+
+#[cfg(test)]
+fn w24_family_test_state() -> client::State {
+    use model::{Family, FamilyMember, FamilyRole, FamilyStatus, SharedApp};
+    let mut state = client::State::default();
+    state.apply(&client::Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+    state.apply(&client::Event::InventoryAccess { owner: 7, key: std::sync::Arc::new(()) });
+    state.apply(&client::Event::Family { steam_id: 7, result: Ok(FamilyStatus {
+        role: FamilyRole::Adult,
+        family: Some(Family { id: 42, shared_available: true,
+            members: [7, 8, 9, 10].into_iter().map(|steam_id| FamilyMember {
+                steam_id, role: FamilyRole::Adult, ..Default::default()
+            }).collect(),
+            shared: vec![
+                SharedApp { app_id: 200, owners: vec![8], ..Default::default() },
+                SharedApp { app_id: 201, owners: vec![8, 9], ..Default::default() },
+                SharedApp { app_id: 202, owners: vec![7, 8], ..Default::default() },
+            ],
+            preferred: vec![(201, 8), (202, 8)],
+            ..Default::default()
+        }), ..Default::default()
+    }) });
+    state
+}
+
+#[cfg(test)]
+fn w24_family_report(state: &mut client::State, app_id: AppId, playing: &[(SteamId, SteamId)]) {
+    state.apply(&client::Event::FamilyRunningApps { steam_id: 7, family_id: 42,
+        apps: vec![model::FamilyRunningApp { app_id, playing_members: playing.iter()
+            .map(|&(member, owner)| model::FamilyPlayingMember { member, owner }).collect() }],
+    });
+}
+
+#[cfg(test)]
+#[test]
+fn w24_family_launch_gate_rechecks_sole_occupancy_and_generation() {
+    use FamilyLaunchBlock::*;
+    let mut state = w24_family_test_state();
+    w24_family_report(&mut state, 200, &[]);
+    assert_eq!(family_launch_block(&state, 200), None);
+    // The first failed launch did not reserve this copy; retry must see the later report.
+    w24_family_report(&mut state, 200, &[(10, 8)]);
+    assert_eq!(family_launch_block(&state, 200), Some(AllCopiesInUse));
+    assert_eq!(family_launch_block(&state, 999), None);
+    w24_family_report(&mut state, 200, &[]);
+    assert_eq!(family_launch_block(&state, 200), None);
+    w24_family_report(&mut state, 200, &[(10, 8)]);
+    assert_eq!(family_launch_block(&state, 200), Some(AllCopiesInUse));
+    // Stale generation cannot masquerade as live occupancy; ordinary games stay unaffected.
+    state.apply(&client::Event::InventoryAccess { owner: 7, key: std::sync::Arc::new(()) });
+    assert_eq!(family_launch_block(&state, 200), None);
+    assert_eq!(family_launch_block(&state, 999), None);
+    state.apply(&client::Event::LoggedIn { steam_id: 11, account: "other-fixture".into() });
+    assert_eq!(family_launch_block(&state, 200), None);
+}
+
+#[cfg(test)]
+#[test]
+fn w24_family_launch_gate_never_substitutes_busy_preferred_or_personal_copy() {
+    use FamilyLaunchBlock::*;
+    let mut state = w24_family_test_state();
+    w24_family_report(&mut state, 201, &[(10, 8)]);
+    assert_eq!(family_launch_block(&state, 201), Some(PreferredLenderBusy));
+    w24_family_report(&mut state, 201, &[(10, 8), (9, 9)]);
+    assert_eq!(family_launch_block(&state, 201), Some(AllCopiesInUse));
+    w24_family_report(&mut state, 201, &[(9, 9)]);
+    assert_eq!(family_launch_block(&state, 201), None);
+    w24_family_report(&mut state, 202, &[(10, 7)]);
+    assert_eq!(family_launch_block(&state, 202), Some(PreferredLenderBusy));
+    w24_family_report(&mut state, 202, &[(10, 8)]);
+    assert_eq!(family_launch_block(&state, 202), None);
+    state.apply(&client::Event::Link(client::Link::Offline));
+    assert_eq!(family_launch_block(&state, 202), None);
+}
+
+#[cfg(all(test, not(all(target_os = "linux", target_arch = "aarch64"))))]
+#[test]
+fn w24_family_launch_block_sends_no_launch_and_preserves_stop() {
+    let id = 200;
+    let game = InstalledGame { app_id: id, name: "Fixture".into(),
+        install_dir: "w24-family-no-game".into(), library: "w24-family-no-library".into(),
+        size_on_disk: 0, last_updated: None, last_update_bytes: None, last_played: None,
+        playtime_minutes: None, state: model::InstallState::Installed, };
+    let mut lib = Library::default();
+    let mut state = w24_family_test_state();
+    w24_family_report(&mut state, id, &[(10, 8)]);
+    let local = local::LocalState { games: vec![game], ..Default::default() };
+    let theme = Theme::default();
+    let mut registry = extensions::Registry::default();
+    let mut actions = Vec::new();
+    let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
+    let client = client::Client::from_sender(tx);
+    {
+        let mut ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+        lib.run_main_action(&mut ctx, id);
+    }
+    assert!(commands.try_recv().is_err());
+    assert!(matches!(actions.as_slice(), [extensions::Action::Toast(text)]
+        if *text == FamilyLaunchBlock::AllCopiesInUse.notice()));
+    actions.clear();
+    state.playing = Some(id);
+    {
+        let mut ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+        lib.run_main_action(&mut ctx, id);
+    }
+    assert!(matches!(commands.try_recv(), Ok(Command::StopGame { app_id }) if app_id == id));
+    assert!(commands.try_recv().is_err());
+    assert!(actions.is_empty());
+    // Released copy follows the unchanged ordinary launch path, not Stop or a replacement.
+    state.playing = None;
+    w24_family_report(&mut state, id, &[]);
+    {
+        let mut ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+        lib.run_main_action(&mut ctx, id);
+    }
+    assert!(matches!(commands.try_recv(), Ok(Command::Launch { app_id, install_dir, .. })
+        if app_id == id && install_dir == std::path::Path::new("w24-family-no-game")));
+    assert!(commands.try_recv().is_err());
+    assert!(matches!(actions.as_slice(), [extensions::Action::LibraryLaunchSent(x)] if *x == id));
 }
 
 #[cfg(test)]
