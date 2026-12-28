@@ -2817,10 +2817,20 @@ fn news_intent_id() -> Id { Id::unique("bp-news-card-intent") }
 fn detail_news_intent_id() -> Id { Id::unique("bp-detail-news-intent") }
 fn news_visit_id() -> Id { Id::unique("bp-news-visit") }
 
+fn record_news_intent(ctx: &egui::Context, source: Id, app: AppId, entries: Vec<(usize, String)>) {
+    // egui Context data_mut holds its write lock: collect all Context metadata first.
+    let intent = NewsIntent { frame: ctx.cumulative_frame_nr(), app, entries };
+    ctx.data_mut(|d| d.insert_temp(source, intent));
+}
+
 pub(super) fn record_home_news_intent(ctx: &egui::Context, app: AppId, index: usize, gid: &str) {
-    ctx.data_mut(|d| d.insert_temp(news_intent_id(), NewsIntent {
-        frame: ctx.cumulative_frame_nr(), app, entries: vec![(index, gid.to_owned())],
-    }));
+    record_news_intent(ctx, news_intent_id(), app, vec![(index, gid.to_owned())]);
+}
+
+fn record_detail_news_intent(ctx: &egui::Context, app: AppId, posts: &[(AppId, usize, store::events::GameEvent)]) {
+    let entries = posts.iter().take(8).filter(|(id, _, _)| *id == app)
+        .map(|(_, index, event)| (*index, event.gid.clone())).collect();
+    record_news_intent(ctx, detail_news_intent_id(), app, entries);
 }
 
 fn unique_news_gid(entries: &[(usize, String)], index: usize) -> Option<&str> {
@@ -2880,6 +2890,48 @@ fn news_intent_never_accepts_empty_or_ambiguous_ordinal() {
     assert_eq!(unique_news_gid(&[(0, "".into())], 0), None);
     assert_eq!(unique_news_gid(&[(0, "x".into()), (0, "y".into())], 0), None);
 }
+#[test]
+fn w14_home_detail_news_intent_context_lock_regression() {
+    let ctx = egui::Context::default();
+    ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+    let event = |gid: &str| store::events::GameEvent {
+        gid: gid.into(), title: String::new(), kind: store::events::EventKind::News, time: 1,
+        capsule: None, header: None, body: vec![], summary: String::new(), votes_up: 0, comments: 0,
+    };
+    let posts = vec![(11, 5, event("other")), (42, 7, event("detail")), (42, 8, event("second"))];
+    let mut previous = None;
+    for first in [true, false] {
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            let ctx = ui.ctx();
+            let frame = ctx.cumulative_frame_nr();
+            if first {
+                record_home_news_intent(ctx, 11, 5, "home");
+                record_detail_news_intent(ctx, 42, &posts);
+            } else {
+                assert_ne!(previous, Some(frame));
+                record_detail_news_intent(ctx, 42, &[]);
+            }
+            let home = ctx.data(|d| d.get_temp::<NewsIntent>(news_intent_id())).unwrap();
+            let detail = ctx.data(|d| d.get_temp::<NewsIntent>(detail_news_intent_id())).unwrap();
+            assert_eq!(home.app, 11);
+            assert_eq!(unique_news_gid(&home.entries, 5), Some("home"));
+            assert_eq!(detail.app, 42);
+            assert_eq!(detail.frame, frame);
+            if first {
+                assert_eq!(home.frame, frame);
+                assert_eq!(unique_news_gid(&detail.entries, 7), Some("detail"));
+                assert_eq!(unique_news_gid(&detail.entries, 8), Some("second"));
+                assert_eq!(unique_news_gid(&detail.entries, 5), None);
+                previous = Some(frame);
+            } else {
+                assert_eq!(Some(home.frame), previous);
+                assert_ne!(home.frame, frame);
+                assert!(detail.entries.is_empty());
+            }
+        }).textures_delta.clear();
+    }
+}
+
 /// Inline What's New article reader (scrolls with up/down or right stick).
 fn news_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId, index: usize) -> f32 {
     let s = f.s;
@@ -5554,11 +5606,7 @@ pub(crate) fn build_game_detail_model(
         Vec::new()
     };
 
-    ui.ctx().data_mut(|d| d.insert_temp(detail_news_intent_id(), NewsIntent {
-        frame: ui.ctx().cumulative_frame_nr(), app: id,
-        entries: news_posts.iter().take(8).filter(|(app, _, _)| *app == id)
-            .map(|(_, index, event)| (*index, event.gid.clone())).collect(),
-    }));
+    record_detail_news_intent(ui.ctx(), id, &news_posts);
     let mut activities: Vec<DetailActivityItem> = ach_activity_highlights;
     activities.extend(news_posts.into_iter().take(8).map(|(_, post_idx, e)| DetailActivityItem {
         title: e.title,

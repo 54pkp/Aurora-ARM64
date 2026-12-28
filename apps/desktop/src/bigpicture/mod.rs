@@ -10155,7 +10155,6 @@ mod qa_state {
     pub(super) fn record_render_readback(ctx: &egui::Context, text: u8,
         view: Option<super::system::display_ergonomics::ViewScalePreference>,
         picture: f32, page: f32) {
-        let key = egui::Id::unique("aurora-qa-root-render-readback");
         let Some(view) = view.filter(|_| ui_enabled(ctx) && !ctx.will_discard()
             && picture.is_finite() && picture > 0.0 && page.is_finite() && page > 0.0
             && ctx.pixels_per_point().is_finite() && ctx.pixels_per_point() > 0.0
@@ -10167,7 +10166,44 @@ mod qa_state {
             view_auto: view.is_auto(), view_manual_restore: view.manual_restore_value(),
             actual_picture_scale: picture, actual_page_scale: page,
             physical_page_scale: actual_physical, root_policy_validated: true };
-        ctx.data_mut(|d| d.insert_temp(key, (ctx.cumulative_pass_nr(), ctx.viewport_id(), sample)));
+        store_render_readback(ctx, sample);
+    }
+
+    fn store_render_readback(ctx: &egui::Context, sample: RenderReadback) {
+        let key = egui::Id::unique("aurora-qa-root-render-readback");
+        // Context metadata access must finish before the data store's write lock.
+        let receipt = (ctx.cumulative_pass_nr(), ctx.viewport_id(), sample);
+        ctx.data_mut(|d| d.insert_temp(key, receipt));
+    }
+
+    #[test]
+    fn w14_render_readback_context_lock_regression() {
+        // Exercise the real insertion path without enabling the QA target/writer.
+        let ctx = egui::Context::default();
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        let key = egui::Id::unique("aurora-qa-root-render-readback");
+        let sample = RenderReadback { text_scale_pct: 120, view_auto: true, view_manual_restore: 1.25,
+            actual_picture_scale: 1.5, actual_page_scale: 1.2,
+            physical_page_scale: 2.4, root_policy_validated: true };
+        for first in [true, false] {
+            ctx.run_ui(egui::RawInput::default(), |ui| {
+                let ctx = ui.ctx();
+                let pass = ctx.cumulative_pass_nr();
+                let viewport = ctx.viewport_id();
+                if first { store_render_readback(ctx, sample); }
+                let (stored_pass, stored_viewport, stored) =
+                    ctx.data(|d| d.get_temp::<(u64, egui::ViewportId, RenderReadback)>(key)).unwrap();
+                assert_eq!(stored_viewport, viewport);
+                assert_eq!(stored_pass == pass, first);
+                assert_eq!(stored.text_scale_pct, sample.text_scale_pct);
+                assert_eq!(stored.view_auto, sample.view_auto);
+                assert_eq!(stored.view_manual_restore, sample.view_manual_restore);
+                assert_eq!(stored.actual_picture_scale, sample.actual_picture_scale);
+                assert_eq!(stored.actual_page_scale, sample.actual_page_scale);
+                assert_eq!(stored.physical_page_scale, sample.physical_page_scale);
+                assert!(stored.root_policy_validated);
+            }).textures_delta.clear();
+        }
     }
 
     fn render_readback(ctx: &egui::Context) -> Option<RenderReadback> {
