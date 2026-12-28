@@ -4554,7 +4554,8 @@ fn pad_event_counts_as_user_activity(event: &PadEvent) -> bool {
     match event {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         PadEvent::Replay(_) => true,
-        PadEvent::Press(_) | PadEvent::OskHeldXPress | PadEvent::ForceQuitWitness(input::ForceQuitEvent::Prompt(_)) => true,
+        PadEvent::Press(_) | PadEvent::OskHeldXPress
+        | PadEvent::ForceQuitWitness(input::ForceQuitEvent::Prompt(_)) => true,
         PadEvent::ConfirmDown(true, _, _) => true,
         PadEvent::GuideChordSheet(true) => true,
         PadEvent::Touchpads(pads) => pads.iter().any(|t| t.down || t.click),

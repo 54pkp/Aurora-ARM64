@@ -1720,7 +1720,8 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
                 }
                 other => other,
             };
-            let is_press = matches!(e, PadEvent::Press(_) | PadEvent::OskHeldXPress | PadEvent::ForceQuitWitness(ForceQuitEvent::Prompt(_)));
+            let is_press = matches!(e, PadEvent::Press(_) | PadEvent::OskHeldXPress
+                | PadEvent::ForceQuitWitness(ForceQuitEvent::Prompt(_)));
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             let is_press = is_press || matches!(e, PadEvent::Replay(_));
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
