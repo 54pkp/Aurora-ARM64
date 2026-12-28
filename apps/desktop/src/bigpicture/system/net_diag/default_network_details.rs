@@ -147,13 +147,19 @@ pub(crate) fn project<'a>(
 /// Its worker already bracketed the route and non-secret mode with the same
 /// NetworkManager service, interface object and active connection. The UI still
 /// suppresses the entire receipt whenever its current link is busy or unknown.
+/// This receipt has no broadcast AP id, SSID or RSSI; the independently
+/// published health label cannot name these scoped route fields.
 pub(crate) fn project_scoped<'a>(
     link: Wifi,
     observed_ssid: Option<&'a str>,
     unsettled: bool,
     observed: Option<&'a WifiNetworkDetails>,
 ) -> RootWifiReadout<'a> {
-    project_readback(link, observed_ssid, unsettled,
+    // With a route receipt, keep the route usable as an anonymous Wi-Fi
+    // observation. Do not compare two copies of the health label to simulate
+    // an activation/AP match (also fails for two APs broadcasting one name).
+    let label = if observed.is_some() { None } else { observed_ssid };
+    project_readback(link, label, unsettled,
         observed.map(|sample| &sample.detail),
         Some(observed.map_or(HttpProxyState::Unknown, |sample| sample.proxy)))
 }
@@ -175,7 +181,13 @@ fn project_readback<'a>(
             (!ip.is_unspecified()).then_some(text)
         }).take(8).collect();
     RootWifiReadout {
-        link: if link == Wifi::Connected && unsettled { Wifi::Unknown } else { link },
+        // A BUSY or temporarily unavailable producer cannot affirm that an
+        // earlier disconnected sample still describes the current interface.
+        link: if unsettled && matches!(link, Wifi::Connected | Wifi::Disconnected) {
+            Wifi::Unknown
+        } else {
+            link
+        },
         ssid,
         ipv4: details.and_then(|data| ipv4(&data.ip4_address, true)),
         gateway: details.and_then(|data| ipv4(&data.gateway, false)),
@@ -293,11 +305,48 @@ mod tests {
     }
 
     #[test]
+    fn w38_unsettled_projection_does_not_publish_previous_disconnection_or_route() {
+        let receipt = WifiNetworkDetails {
+            detail: worker(),
+            proxy: HttpProxyState::Automatic,
+        };
+        for link in [Wifi::Connected, Wifi::Disconnected, Wifi::Unavailable] {
+            let projection = project_scoped(link, Some("Old broadcast"), true, Some(&receipt));
+            let expected = if link == Wifi::Unavailable { link } else { Wifi::Unknown };
+            assert_eq!(projection.link, expected);
+            assert_eq!((projection.ssid, projection.ipv4, projection.gateway), (None, None, None));
+            assert!(projection.dns.is_empty());
+            assert_eq!(projection.proxy_mode, Some(HttpProxyState::Unknown));
+        }
+        let projection = project_scoped(Wifi::Disconnected, None, false, Some(&receipt));
+        assert_eq!(projection.link, Wifi::Disconnected);
+        assert!(projection.dns.is_empty());
+    }
+
+    #[test]
+    fn w40_scoped_ipv6_resolver_remains_available_without_claiming_a_telemetry_ssid() {
+        let detail = parse_nmcli_device_detail(concat!(
+            "GENERAL.DEVICE:wlan-test\nGENERAL.TYPE:wifi\nGENERAL.STATE:100\n",
+            "GENERAL.CONNECTION:Profile alias\nIP6.DNS[1]:2001\\:db8\\:\\:53\n",
+        )).unwrap();
+        let receipt = WifiNetworkDetails { detail, proxy: HttpProxyState::Unknown };
+        for label in ["Previous hotspot", "Same broadcast name"] {
+            let readout = project_scoped(Wifi::Connected, Some(label), false, Some(&receipt));
+            assert_eq!(readout.ssid, None);
+            assert_eq!((readout.ipv4, readout.gateway), (None, None));
+            assert_eq!(readout.dns, ["2001:db8::53"]);
+            let text = readout.detail_value();
+            assert!(text.contains("2001:db8::53"));
+            assert!(!text.contains(label) && !text.contains("Profile alias"));
+        }
+    }
+
+    #[test]
     fn w11_network_scoped_projection_drops_busy_route_and_proxy() {
         let proven = WifiNetworkDetails { detail: worker(), proxy: HttpProxyState::Automatic };
         let readout = project_scoped(Wifi::Connected, Some("Broadcast"), false, Some(&proven));
         assert_eq!(readout.ipv4, Some("192.0.2.10/24"));
-        assert_eq!(readout.ssid, Some("Broadcast"));
+        assert_eq!(readout.ssid, None);
         assert_eq!(readout.proxy_mode, Some(HttpProxyState::Automatic));
         assert!(!readout.detail_value().contains("Meeting Room Profile"));
         for (link, busy) in [(Wifi::Connected, true), (Wifi::Disconnected, false)] {
@@ -307,6 +356,7 @@ mod tests {
             assert_eq!(retired.detail_value(), i18n::t!("Unknown"));
         }
         let missing = project_scoped(Wifi::Connected, Some("Broadcast"), false, None);
+        assert_eq!(missing.ssid, Some("Broadcast"));
         assert_eq!(missing.proxy_mode, Some(HttpProxyState::Unknown));
         assert_eq!(missing.ipv4, None);
     }
