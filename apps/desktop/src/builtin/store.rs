@@ -2820,6 +2820,181 @@ fn in_library_badge(ui: &Ui, t: &Theme, img: Rect) {
     ui.painter().galley(r.min + vec2(7.0, 4.0), galley, Color32::WHITE);
 }
 
+/// A measured character range in a native article galley, with the original
+/// explicitly supplied target (never the painted caption).
+pub(crate) struct ArticleLinkSpan {
+    pub start: usize,
+    pub end: usize,
+    pub target: store::html::ArticleLink,
+}
+
+pub(crate) fn article_link_job(
+    kind: store::html::ArticleTextKind, runs: &[store::html::ArticleRun],
+    width: f32, size: f32, heading_size: f32, color: Color32, accent: Color32,
+) -> (LayoutJob, Vec<ArticleLinkSpan>) {
+    use store::html::ArticleTextKind;
+    let mut job = LayoutJob::default();
+    job.wrap.max_width = width.max(1.0);
+    job.wrap.max_rows = usize::MAX;
+    job.wrap.break_anywhere = true;
+    job.wrap.overflow_character = None;
+    let font = |bold| {
+        if kind == ArticleTextKind::Heading { w::font_bold(heading_size) }
+        else if bold { w::font_semibold(size) } else { w::font(size) }
+    };
+    let mut cursor = 0usize;
+    let mut spans = Vec::new();
+    if kind == ArticleTextKind::Bullet {
+        job.append("•  ", 0.0, TextFormat { font_id: font(false), color, ..Default::default() });
+        cursor += 3;
+    }
+    let mut first = true;
+    for run in runs {
+        if run.text.is_empty() { continue; }
+        if !first {
+            job.append(" ", 0.0, TextFormat { font_id: font(false), color, ..Default::default() });
+            cursor += 1;
+        }
+        first = false;
+        let start = cursor;
+        cursor += run.text.chars().count();
+        let target = run.link.as_ref().filter(|target| article_review_url(target).is_some());
+        let ink = if target.is_some() { accent } else { color };
+        job.append(&run.text, 0.0, TextFormat {
+            font_id: font(run.bold), color: ink,
+            underline: if target.is_some() { egui::Stroke::new(1.0, accent) } else { egui::Stroke::NONE },
+            ..Default::default()
+        });
+        if let Some(target) = target {
+            spans.push(ArticleLinkSpan { start, end: cursor, target: target.clone() });
+        }
+    }
+    (job, spans)
+}
+
+/// Construct only actual line rectangles covered by this explicit span. A
+/// wrapped link never receives the whole paragraph's clickable bounding box.
+pub(crate) fn article_link_rects(
+    galley: &egui::Galley, at: egui::Pos2, span: &ArticleLinkSpan,
+) -> Vec<Rect> {
+    if span.start >= span.end { return Vec::new(); }
+    let start = galley.pos_from_cursor(egui::text::CCursor::new(span.start));
+    let end = galley.pos_from_cursor(egui::text::CCursor::new(span.end));
+    let row_for = |cursor: Rect| galley.rows.iter().position(|line| {
+        let r = line.rect();
+        r.top() <= cursor.center().y && cursor.center().y <= r.bottom()
+    });
+    let (Some(first), Some(last)) = (row_for(start), row_for(end)) else { return Vec::new(); };
+    galley.rows.iter().enumerate().filter_map(|(index, line)| {
+        if index < first || index > last { return None; }
+        let r = line.rect();
+        let left = if index == first { start.left().max(r.left()) } else { r.left() };
+        let right = if index == last { end.left().min(r.right()) } else { r.right() };
+        (right > left && r.height() > 0.0).then(|| {
+            Rect::from_min_max(egui::pos2(left, r.top()), egui::pos2(right, r.bottom())).translate(at.to_vec2())
+        })
+    }).collect()
+}
+
+/// The article follows the same explicit browser-confirmation and exact URL
+/// validation policy as received chat links. No HTTP request is issued here.
+pub(crate) fn article_review_url(target: &store::html::ArticleLink) -> Option<String> {
+    let raw = target.as_str();
+    ui::steam_text::validate_chat_url(raw).filter(|safe| safe == raw)
+}
+
+fn linked_article_desktop(
+    ui: &mut Ui, t: &Theme, kind: store::html::ArticleTextKind,
+    runs: &[store::html::ArticleRun], width: f32, ordinal: usize,
+) {
+    if kind == store::html::ArticleTextKind::Heading { ui.add_space(12.0); }
+    let (job, spans) = article_link_job(kind, runs, width, 14.0, 13.5, t.text_dim, t.accent);
+    let galley = ui.painter().layout_job(job);
+    let (r, _) = ui.allocate_exact_size(galley.size(), Sense::hover());
+    ui.painter().galley(r.min, galley.clone(), t.text_dim);
+    let clip = ui.clip_rect();
+    for (index, span) in spans.iter().enumerate() {
+        let Some(url) = article_review_url(&span.target) else { continue; };
+        for (line, rect) in article_link_rects(&galley, r.min, span).into_iter().enumerate() {
+            if !ui.is_enabled() || !ui.is_visible() || !clip.contains_rect(rect)
+                || ui.ctx().current_pass_index() != 0 || ui.ctx().will_discard()
+            { continue; }
+            let id = ui.id().with(("article-link", ordinal, index, line, &galley.job.text, &span.target));
+            let response = ui.interact(rect, id, Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+            let frame = ui.ctx().cumulative_frame_nr();
+            let review_id = id.with("review-frame");
+            let opened = ui.ctx().data_mut(|data| {
+                let prior = data.get_temp::<(u64, Option<u64>)>(review_id)
+                    .filter(|(last, _)| *last == frame || last.checked_add(1) == Some(frame))
+                    .and_then(|(_, opened)| opened);
+                let opened = if response.clicked() { Some(frame) } else { prior };
+                data.insert_temp(review_id, (frame, opened));
+                opened
+            });
+            let confirmed_frame = opened.is_some_and(|opened| opened < frame);
+            // The initial link activation only opens review. The popup shows
+            // the literal target; a second explicit action may copy/open it.
+            egui::Popup::from_toggle_button_response(&response)
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                .width(360.0)
+                .show(|ui| {
+                    ui.label(w::text_semibold(t!("Open in browser"), 14.0, t.text));
+                    ui.add(egui::Label::new(w::text(&url, 13.5, t.text_dim)).wrap());
+                    if ui.add_enabled(confirmed_frame, egui::Button::new(t!("Copy link"))).clicked() {
+                        ui.ctx().copy_text(url.clone());
+                        ui.ctx().data_mut(|data| data.remove::<(u64, Option<u64>)>(review_id));
+                        ui.close();
+                    }
+                    let blocked = crate::links::external_browser_blocked_in_session();
+                    if blocked { ui.label(t!("Not available in Aurora")); }
+                    if ui.add_enabled(confirmed_frame && !blocked, egui::Button::new(t!("Open in browser"))).clicked()
+                        && !crate::links::external_browser_blocked_in_session()
+                        && let Some(current) = article_review_url(&span.target)
+                    {
+                        crate::links::open_http(&current);
+                        ui.ctx().data_mut(|data| data.remove::<(u64, Option<u64>)>(review_id));
+                        ui.close();
+                    }
+                    if ui.button(t!("Cancel")).clicked() {
+                        ui.ctx().data_mut(|data| data.remove::<(u64, Option<u64>)>(review_id));
+                        ui.close();
+                    }
+                });
+        }
+    }
+    ui.add_space(4.0);
+}
+
+#[test]
+fn w41_linked_article_keeps_unicode_ranges_and_wraps_without_caption_url_inference() {
+    use store::html::{ArticleLink, ArticleRun, ArticleTextKind};
+    let long = "中文章节".repeat(65);
+    let target = ArticleLink::from_explicit("https://example.invalid/article").unwrap();
+    let runs = [
+        ArticleRun { text: "前文".into(), bold: false, link: None },
+        ArticleRun { text: long.clone(), bold: true, link: Some(target.clone()) },
+        ArticleRun { text: "后文 https://example.invalid/no-target".into(), bold: false, link: None },
+    ];
+    for scale in [1.0_f32, 1.25, 1.42, 1.5] {
+        let (job, spans) = article_link_job(ArticleTextKind::Bullet, &runs, 95.0 * scale,
+            21.0 * scale, 27.0 * scale, Color32::WHITE, Color32::LIGHT_BLUE);
+        assert_eq!(job.text, format!("•  前文 {long} 后文 https://example.invalid/no-target"));
+        assert_eq!(spans.len(), 1);
+        let span = &spans[0];
+        assert_eq!(span.target, target);
+        assert_eq!(job.text.chars().skip(span.start).take(span.end - span.start).collect::<String>(), long);
+        assert!(job.wrap.break_anywhere && job.wrap.max_rows == usize::MAX && job.wrap.overflow_character.is_none());
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::new("fixture")));
+            let galley = p.layout_job(job.clone());
+            let rects = article_link_rects(&galley, egui::Pos2::ZERO, span);
+            assert!(rects.len() > 1);
+            assert!(rects.iter().all(|r| r.is_positive() && r.right() <= galley.size().x + 1.0));
+        });
+    }
+}
+
 /// Lay out store HTML / Steam BBCode blocks.
 pub fn blocks(ui: &mut Ui, t: &Theme, blocks: &[Block], width: f32) {
     let job = |runs: &[(String, bool)], color: Color32| {
@@ -2832,7 +3007,7 @@ pub fn blocks(ui: &mut Ui, t: &Theme, blocks: &[Block], width: f32) {
         job.wrap.max_width = width;
         job
     };
-    for b in blocks {
+    for (ordinal, b) in blocks.iter().enumerate() {
         match b {
             Block::Heading(s) => {
                 ui.add_space(12.0);
@@ -2849,6 +3024,7 @@ pub fn blocks(ui: &mut Ui, t: &Theme, blocks: &[Block], width: f32) {
                     ui.add(egui::Label::new(job(runs, t.text_dim)).wrap());
                 });
             }
+            Block::Linked { kind, runs } => linked_article_desktop(ui, t, *kind, runs, width, ordinal),
             Block::Image(url) => {
                 ui.add_space(6.0);
                 let max_w = width.min(860.0);
