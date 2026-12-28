@@ -1,6 +1,6 @@
 {
     use crate::bigpicture::settings::property_input::PropertyInputPolicy;
-    use super::controller::controller_calibration_paint::controller_deep_bridge::{
+    use super::controller::property_readback::{
         property_connection_status, property_family_readout_policy,
     };
 
@@ -152,7 +152,7 @@
     // The existing overview cache remains the source for the mapped rows.
     // Only the new Steam row uses the passive producer witness; rereading the
     // overview cache cannot extend the life of a physical connection report.
-    use crate::bigpicture::steam_ui::controller::controller_calibration_paint::controller_deep_bridge::{
+    use crate::bigpicture::steam_ui::controller::property_readback::{
         PropertyControllerStatus, PropertySteamControllerSample, property_controller_status_rows,
     };
     use std::sync::{Arc, Mutex};

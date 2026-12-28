@@ -17,6 +17,196 @@ use super::controller_overview_paint::{self as overview_paint, overview_layout};
 use super::glyphs::{self, GlyphStyle, SteamGlyph};
 use super::primitives::{self, SpButtonKind};
 
+/// Steam Input property evidence is supplied by the desktop sampler, never by
+/// the shared calibration brush or the standalone headless renderer.
+pub(in crate::bigpicture) mod property_readback {
+    use crate::bigpicture::settings::property_input::{self, PropertyInputPolicy};
+    use std::time::{Duration, Instant};
+
+    /// A hotplug scan in flight cannot confirm either the old positive rows or a
+    /// new disconnection. The ordinary bounded scan provides the settle witness.
+    pub(in crate::bigpicture) fn property_connection_status(
+        sample: Option<(&client::DetectionSnapshot, bool)>,
+    ) -> [Option<usize>; 4] {
+        property_input::property_input_connections(
+            sample.and_then(|(snapshot, settled)| settled.then_some(snapshot)),
+        )
+    }
+
+    /// For the family readout only, distinguish the stored dropdown choice from
+    /// its actual source. Modes 0 and 1 both honor global families at launch.
+    /// Only the per-game Disable overrides those toggles outright.
+    pub(in crate::bigpicture) fn property_family_readout_policy(
+        policy: PropertyInputPolicy,
+    ) -> PropertyInputPolicy {
+        match policy {
+            PropertyInputPolicy::EnabledForGame => PropertyInputPolicy::Inherited,
+            other => other,
+        }
+    }
+
+    /// The extra row has no separate runtime family setting. Its connection
+    /// evidence must not inherit an enablement claim from Generic.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(in crate::bigpicture) enum PropertyControllerStatus {
+        Mapped(client::ControllerFamily),
+        SteamController,
+    }
+
+    pub(in crate::bigpicture) fn property_controller_status_rows()
+        -> [PropertyControllerStatus; property_input::PROPERTY_INPUT_STATUS_LEN]
+    {
+        std::array::from_fn(|index| {
+            property_input::PROPERTY_INPUT_FAMILIES.get(index).copied()
+                .map(PropertyControllerStatus::Mapped)
+                .unwrap_or(PropertyControllerStatus::SteamController)
+        })
+    }
+
+    /// Built only inside a producer callback, not when the UI rereads its
+    /// inspection cache. An absent or expired sample never means disconnected.
+    #[derive(Clone, Copy)]
+    pub(in crate::bigpicture) struct PropertySteamControllerSample {
+        observed_at: Instant,
+        count: Option<usize>,
+    }
+
+    impl PropertySteamControllerSample {
+        pub(in crate::bigpicture) fn from_producer(snapshot: &client::DetectionSnapshot, at: Instant) -> Self {
+            Self {
+                observed_at: at,
+                count: property_input::property_input_status_counts(Some(snapshot))
+                    [property_input::PROPERTY_INPUT_STEAM_INDEX],
+            }
+        }
+
+        pub(in crate::bigpicture) fn refresh_due(self, now: Instant) -> bool {
+            now.saturating_duration_since(self.observed_at) >= Duration::from_millis(250)
+        }
+
+        pub(in crate::bigpicture) fn count_at(self, now: Instant) -> Option<usize> {
+            let age = now.checked_duration_since(self.observed_at)?;
+            (age < Duration::from_millis(900)).then_some(self.count).flatten()
+        }
+    }
+
+    #[cfg(test)]
+    mod w42_steam_controller_status_tests {
+        use super::*;
+        use client::{ConnectionKind, ControllerFamily, DetectedController, DetectionSnapshot};
+
+        fn pad(id: &str, vendor_id: u16, product_id: u16) -> DetectedController {
+            DetectedController {
+                id: id.into(), name: "Steam Controller".into(), family: ControllerFamily::Generic,
+                vendor_id, product_id, connection: ConnectionKind::Unknown, slot: None,
+                battery_percent: None, backend: "SDL3", has_rumble: false,
+                has_gyro: false, live: Default::default(),
+            }
+        }
+
+        fn fixture(controllers: Vec<DetectedController>) -> DetectionSnapshot {
+            DetectionSnapshot { backend: "SDL3", controllers, note: None }
+        }
+
+        #[test]
+        fn w42_steam_controller_is_one_extra_read_only_family_not_generic_or_remote() {
+            use ControllerFamily::*;
+            use PropertyControllerStatus::*;
+            assert_eq!(property_controller_status_rows(),
+                [Mapped(Xbox), Mapped(PlayStation), Mapped(SwitchPro), Mapped(Generic), SteamController]);
+            let sample = fixture(vec![
+                pad("wired", 0x28de, 0x1102),
+                pad("wired", 0x28de, 0x1102),
+                pad("wireless", 0x28de, 0x1142),
+                pad("odin-deck-target", 0x28de, 0x12f0),
+                pad("stream-target", 0x28de, 0x11ff),
+                pad("same-name-other-vendor", 0x1234, 0x9999),
+            ]);
+            assert_eq!(property_input::property_input_status_counts(Some(&sample)),
+                [Some(0), Some(0), Some(0), Some(1), Some(2)]);
+        }
+
+        #[test]
+        fn w42_steam_controller_unknown_conflict_and_unavailable_provider_are_not_absence() {
+            let bad = fixture(vec![
+                pad("same", 0x28de, 0x1102),
+                pad("same", 0x1234, 0x5678),
+                pad("unverified-valve", 0x28de, 0x9999),
+                pad("missing-vid-pid", 0, 0),
+                pad("", 0x28de, 0x1142),
+            ]);
+            assert_eq!(property_input::property_input_status_counts(Some(&bad)),
+                [Some(0), Some(0), Some(0), None, None]);
+            assert_eq!(property_input::property_input_status_counts(None), [None; 5]);
+            let off = DetectionSnapshot { backend: "XInput", ..Default::default() };
+            let now = Instant::now();
+            assert_eq!(PropertySteamControllerSample::from_producer(&off, now).count_at(now), None);
+            let partial = DetectionSnapshot { note: Some("access limited".into()), ..fixture(Vec::new()) };
+            assert_eq!(PropertySteamControllerSample::from_producer(&partial, now).count_at(now), None);
+        }
+
+        #[test]
+        fn w42_steam_controller_producer_age_is_never_refreshed_by_readback() {
+            let now = Instant::now();
+            let live = PropertySteamControllerSample::from_producer(
+                &fixture(vec![pad("real", 0x28de, 0x1102)]), now);
+            assert_eq!(live.count_at(now), Some(1));
+            assert!(!live.refresh_due(now + Duration::from_millis(249)));
+            assert!(live.refresh_due(now + Duration::from_millis(250)));
+            assert_eq!(live.count_at(now + Duration::from_millis(899)), Some(1));
+            assert_eq!(live.count_at(now + Duration::from_millis(900)), None);
+            assert_eq!(live.count_at(now - Duration::from_millis(1)), None);
+            let empty = PropertySteamControllerSample::from_producer(&fixture(Vec::new()), now);
+            assert_eq!(empty.count_at(now), Some(0));
+            assert_eq!(empty.count_at(now + Duration::from_secs(2)), None);
+        }
+
+        #[test]
+        fn w39_c50_hotplug_never_projects_the_old_positive_or_unverified_empty() {
+            use client::{ConnectionKind, ControllerFamily, DetectedController, DetectionSnapshot};
+            let empty = DetectionSnapshot { backend: "fixture", ..Default::default() };
+            let one = DetectionSnapshot { controllers: vec![DetectedController {
+                id: "fixture-pad".into(), name: "Synthetic".into(), family: ControllerFamily::Xbox,
+                vendor_id: 0, product_id: 0, connection: ConnectionKind::Unknown, slot: None,
+                battery_percent: None, backend: "fixture", has_rumble: false, has_gyro: false,
+                live: Default::default(),
+            }], ..empty.clone() };
+            let failed = DetectionSnapshot { note: Some("fixture unavailable".into()), ..empty.clone() };
+            assert_eq!(property_connection_status(None), [None; 4]);
+            assert_eq!(property_connection_status(Some((&one, true))), [Some(1), Some(0), Some(0), Some(0)]);
+            assert_eq!(property_connection_status(Some((&one, false))), [None; 4]);
+            assert_eq!(property_connection_status(Some((&empty, false))), [None; 4]);
+            assert_eq!(property_connection_status(Some((&empty, true))), [Some(0); 4]);
+            assert_eq!(property_connection_status(Some((&failed, true))), [None; 4]);
+            assert_eq!(property_connection_status(Some((&one, true)))[0], Some(1));
+        }
+
+        #[test]
+        fn w39_c50_game_choice_does_not_fabricate_device_or_global_override_state() {
+            use client::{ControllerFamily as F, FamilyToggles};
+            let globals = FamilyToggles { xbox: false, playstation: true, switch_pro: false, generic: false };
+            for requested in [0, 1] {
+                let policy = PropertyInputPolicy::from_raw(Some(requested));
+                let projection = property_family_readout_policy(policy);
+                assert_eq!(projection, PropertyInputPolicy::Inherited);
+                assert_eq!(projection.family_enabled(F::Xbox, Some(&globals)), Some(false));
+                assert_eq!(projection.family_enabled(F::PlayStation, Some(&globals)), Some(true));
+                assert_eq!(projection.family_enabled(F::PlayStation, None), None);
+                assert_eq!(policy, if requested == 0 {
+                    PropertyInputPolicy::Inherited
+                } else {
+                    PropertyInputPolicy::EnabledForGame
+                });
+            }
+            let off = property_family_readout_policy(PropertyInputPolicy::from_raw(Some(2)));
+            assert_eq!(off, PropertyInputPolicy::DisabledForGame);
+            assert_eq!(off.family_enabled(F::PlayStation, Some(&globals)), Some(false));
+            let unknown = property_family_readout_policy(PropertyInputPolicy::Unknown);
+            assert_eq!(unknown.family_enabled(F::Xbox, Some(&globals)), None);
+        }
+    }
+}
+
 #[path = "controller_calibration_paint.rs"]
 pub(crate) mod controller_calibration_paint;
 use controller_calibration_paint::controller_deep_bridge::{
