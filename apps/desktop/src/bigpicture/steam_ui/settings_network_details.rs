@@ -3,7 +3,7 @@
 //! synchronizes; the original Internet root still owns its live controls.
 
 use std::{
-    net::{IpAddr, Ipv4Addr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
     sync::Arc,
 };
 
@@ -100,15 +100,21 @@ pub(super) struct CachedAddresses<'a> {
     pub dns: &'a [String],
 }
 
+#[derive(Clone, Copy, Default)]
+pub(super) struct CachedIpv6 {
+    pub address: Option<(Ipv6Addr, u8)>,
+    pub gateway: Option<Ipv6Addr>,
+}
+
 pub(super) struct CachedNetwork<'a> {
     pub link: Link,
     /// A renderer-ready label from the existing platform status snapshot.
     pub status_label: Option<&'a str>,
-    /// The sanitized active SSID from SystemStatus.health, not the
-    /// GENERAL.CONNECTION profile name field in WifiConnectionDetail.
+    /// A name allowed by the projection. None for an anonymous scoped route;
+    /// never substitute a GENERAL.CONNECTION profile label.
     pub observed_ssid: Option<&'a str>,
-    /// Unique in_use SSID in the same cached WifiSnapshot as addresses.
-    /// None on a missing/ambiguous cache; never substitute a saved profile.
+    /// If labelled, the name of the same independently scoped receipt.
+    /// None for an anonymous scoped route or a missing/ambiguous cache.
     pub cache_active_ssid: Option<&'a str>,
     /// Host sets true while Wi-Fi/radio is busy, loading or unavailable.
     pub cache_unsettled: bool,
@@ -153,6 +159,33 @@ fn readout(key: &'static str, label: &'static str, value: Option<&str>) -> Reado
     }
 }
 
+fn scoped_ssid<'a>(input: &CachedNetwork<'a>) -> Option<&'a str> {
+    input.observed_ssid
+        .filter(|_| input.link == Link::Connected && !input.cache_unsettled)
+        .filter(|value| !value.trim().is_empty() && !value.chars().any(char::is_control))
+}
+
+fn current_routes<'a, 'b>(input: &'a CachedNetwork<'b>) -> Option<&'a CachedAddresses<'b>> {
+    let ssid = scoped_ssid(input);
+    let anonymous = input.observed_ssid.is_none() && input.cache_active_ssid.is_none();
+    input.addresses.as_ref().filter(|_| {
+        input.link == Link::Connected && !input.cache_unsettled && input.address_receipt_current
+            && (anonymous || (ssid.is_some() && ssid == input.cache_active_ssid))
+    })
+}
+
+fn project_ipv6(input: &CachedNetwork<'_>, sample: CachedIpv6) -> [Readout; 2] {
+    let admitted = current_routes(input).is_some();
+    let usable = |ip: Ipv6Addr| !ip.is_unspecified() && !ip.is_multicast() && !ip.is_loopback();
+    let address = sample.address.filter(|&(ip, bits)| admitted && bits <= 128 && usable(ip))
+        .map(|(ip, bits)| format!("{ip}/{bits}"));
+    let gateway = sample.gateway.filter(|&ip| admitted && usable(ip)).map(|ip| ip.to_string());
+    [
+        readout("ipv6", "IPv6", address.as_deref()),
+        readout("gw6", "IPv6 GW", gateway.as_deref()),
+    ]
+}
+
 fn project(input: &CachedNetwork<'_>) -> [Readout; 6] {
     let status = match input.link {
         Link::Connected => t!("Connected"),
@@ -166,17 +199,24 @@ fn project(input: &CachedNetwork<'_>) -> [Readout; 6] {
         Link::Unavailable => t!("Adapter unavailable"),
         Link::Unknown => t!("Unknown"),
     };
-    let ssid = input
-        .observed_ssid
-        .filter(|_| input.link == Link::Connected)
-        .filter(|value| !value.trim().is_empty() && !value.chars().any(char::is_control));
-    // The cache lacks a lease timestamp. Do not present it as freshly probed,
-    // and do not attach old addresses to a different or uncertain link.
-    let routes = input
-        .addresses
-        .as_ref()
-        .filter(|_| input.address_receipt_current && !input.cache_unsettled
-            && ssid.is_some() && ssid == input.cache_active_ssid);
+    let ssid = scoped_ssid(input);
+    // An anonymous scoped group can still have valid routes, but cannot inherit
+    // a name or strength from another observation.
+    let anonymous = input.observed_ssid.is_none() && input.cache_active_ssid.is_none();
+    let routes = current_routes(input);
+    let label = input.status_label.and_then(known_text);
+    let label = if input.cache_unsettled {
+        // The upstream formatted string can include an old network name and
+        // strength. Only exact non-identifying, current transition labels survive.
+        label.filter(|value| [
+            t!("Wi-Fi operation pending"), t!("Connecting…"),
+            t!("Off"), t!("Adapter unavailable"),
+        ].contains(value)).unwrap_or_else(|| t!("Unknown"))
+    } else if anonymous && routes.is_some() {
+        status
+    } else {
+        label.unwrap_or(status)
+    };
     let dns_values: Vec<_> = routes
         .iter()
         .flat_map(|routes| routes.dns.iter())
@@ -189,7 +229,7 @@ fn project(input: &CachedNetwork<'_>) -> [Readout; 6] {
         .collect();
     let dns = (!dns_values.is_empty()).then(|| dns_values.join(", "));
     [
-        readout("status", t!("Wi-Fi status"), Some(input.status_label.and_then(known_text).unwrap_or(status))),
+        readout("status", t!("Wi-Fi status"), Some(label)),
         readout("ssid", "SSID", ssid),
         readout("ipv4", "IPv4", routes.and_then(|r| ipv4(r.ipv4, true))),
         readout("gw", "GW", routes.and_then(|r| ipv4(r.gateway, false))),
@@ -291,6 +331,22 @@ pub(super) fn draw(
     place: Place,
     snapshot: &CachedNetwork<'_>,
 ) -> BodyResult {
+    draw_with_ipv6(ui, focus, clip, span, start_y, scale, active, place, snapshot, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_with_ipv6(
+    ui: &Ui,
+    focus: &mut Focus,
+    clip: Rect,
+    span: Rangef,
+    start_y: f32,
+    scale: f32,
+    active: bool,
+    place: Place,
+    snapshot: &CachedNetwork<'_>,
+    ipv6: Option<CachedIpv6>,
+) -> BodyResult {
     let s = primitives::sanitize_scale(scale);
     let clip = clip.intersect(ui.clip_rect());
     let active = active && ui.is_enabled();
@@ -316,7 +372,11 @@ pub(super) fn draw(
     );
     let action = (active && back.activated).then_some(DetailsAction::Back);
     let mut y = first.bottom();
-    for readout in project(snapshot) {
+    let [status, ssid, ipv4, gateway, dns, clock] = project(snapshot);
+    let extended = ipv6.map(|sample| project_ipv6(snapshot, sample));
+    for readout in [status, ssid, ipv4, gateway].into_iter()
+        .chain(extended.into_iter().flatten()).chain([dns, clock])
+    {
         let layout = ReadoutLayout::new(&p, span, s, readout.label, &readout.value);
         let min_h = if matches!(readout.key, "dns" | "clock") { 76.0 } else { 60.0 };
         let rect = row(y, layout.row_height(min_h, s));
@@ -547,6 +607,34 @@ mod tests {
     }
 
     #[test]
+    fn w40_anonymous_scoped_route_does_not_inherit_hotspot_label_or_signal() {
+        let long = "2001:db8:ffff:abcf:1234:5678:9abc:def0";
+        let dns = vec![long.to_owned()];
+        let mut cached = fixture(&dns);
+        cached.observed_ssid = None;
+        cached.cache_active_ssid = None;
+        cached.status_label = Some("Connected · Previous Hotspot (84%)");
+        cached.addresses = Some(CachedAddresses { ipv4: "", gateway: "", dns: &dns });
+        let readout = project(&cached);
+        assert_eq!(readout[0].value, t!("Connected"));
+        assert_eq!(readout[1].value, t!("Unknown"));
+        assert_eq!(readout[2].value, t!("Unknown"));
+        assert_eq!(readout[3].value, t!("Unknown"));
+        assert_eq!(readout[4].value, long);
+
+        cached.observed_ssid = Some("Same name");
+        cached.cache_active_ssid = Some("Same name");
+        cached.address_receipt_current = false;
+        assert_eq!(project(&cached)[4].value, t!("Unknown"));
+        cached.address_receipt_current = true;
+        cached.cache_unsettled = true;
+        let during_transition = project(&cached);
+        assert!(during_transition[..5].iter().all(|field| field.value == t!("Unknown")));
+        cached.status_label = Some(t!("Wi-Fi operation pending"));
+        assert_eq!(project(&cached)[0].value, t!("Wi-Fi operation pending"));
+    }
+
+    #[test]
     fn w34_long_dns_uses_native_t_and_paints_to_the_end_of_its_focused_row() {
         let dns: Vec<_> = (1..=8).map(|i| format!("2001:db8:ffff:abcf:1234:5678:9abc:{i:04x}")).collect();
         let value = dns.join(", ");
@@ -570,6 +658,45 @@ mod tests {
         assert_eq!(project(&cached)[1].value, ssid);
         check_long_cached_readout(info_id("ssid"), "SSID", ssid, 3, |ui, focus, pane, span, origin, s| {
             let body = draw(ui, focus, pane, span, origin, s, true, Place::Page, &cached);
+            assert_eq!(body.action, None);
+            body.next_y
+        });
+    }
+
+    #[test]
+    fn w41_ipv6_is_independent_of_ipv4_but_never_outlives_the_group() {
+        let dns = Vec::new();
+        let mut input = fixture(&dns);
+        input.addresses = Some(CachedAddresses { ipv4: "", gateway: "", dns: &dns });
+        let ip = CachedIpv6 {
+            address: Some(("2001:db8:ffff:abcf:1234:5678:9abc:def0".parse().unwrap(), 128)),
+            gateway: Some("fe80::1".parse().unwrap()),
+        };
+        assert_eq!(project(&input)[2].value, t!("Unknown"));
+        assert_eq!(project_ipv6(&input, ip)[0].value, "2001:db8:ffff:abcf:1234:5678:9abc:def0/128");
+        assert_eq!(project_ipv6(&input, ip)[1].value, "fe80::1");
+
+        input.cache_active_ssid = Some("Other AP");
+        assert!(project_ipv6(&input, ip).iter().all(|entry| entry.value == t!("Unknown")));
+        input.cache_active_ssid = input.observed_ssid;
+        input.address_receipt_current = false;
+        assert!(project_ipv6(&input, ip).iter().all(|entry| entry.value == t!("Unknown")));
+        input.address_receipt_current = true;
+        input.cache_unsettled = true;
+        assert!(project_ipv6(&input, ip).iter().all(|entry| entry.value == t!("Unknown")));
+    }
+
+    #[test]
+    fn w41_full_ipv6_cidr_wraps_with_read_only_focus_and_a_scrollable_tail() {
+        let value = "2001:db8:ffff:abcf:1234:5678:9abc:def0/128";
+        let dns = Vec::new();
+        let input = fixture(&dns);
+        let ip = CachedIpv6 {
+            address: Some(("2001:db8:ffff:abcf:1234:5678:9abc:def0".parse().unwrap(), 128)),
+            gateway: None,
+        };
+        check_long_cached_readout(info_id("ipv6"), "IPv6", value, 2, |ui, focus, pane, span, origin, s| {
+            let body = draw_with_ipv6(ui, focus, pane, span, origin, s, true, Place::Page, &input, Some(ip));
             assert_eq!(body.action, None);
             body.next_y
         });
