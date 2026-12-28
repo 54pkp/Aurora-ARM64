@@ -2,10 +2,20 @@
 use super::host::*;
 use crate::app::{ScreenshotUiScope, ScreenshotUiView};
 
+#[path = "in_game/hotkeys.rs"]
+mod hotkeys;
+
+pub(super) fn hotkey_card_value(app: &crate::app::SteamApp, key: &str) -> Option<(String,bool)> {
+    hotkeys::card_value(app,key)
+}
+pub(super) fn hotkey_card_geometry(card: Rect,scale:f32)->Option<(Rect,Rect)> {
+    hotkeys::card_geometry(card,scale)
+}
+
 const KEY: &str = "ov-screenshot-include-ui";
 
 pub(super) fn screenshot_heading(label: &str, value: &str) -> bool {
-    label == t!("Screenshots") && value.is_empty()
+    value.is_empty() && (label == t!("Screenshots") || label == t!("Hotkeys"))
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -82,6 +92,7 @@ fn note(view: ScreenshotUiView, available: bool) -> String {
 pub(super) fn append_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context,
     rows: &mut Vec<Row>)
 {
+    hotkeys::append_rows(bp,f,ctx,rows);
     let current_owner = (!f.app.demo && !f.app.exiting)
         .then(|| ScreenshotUiScope::current(&f.app.state)).flatten();
     let current = f.app.prefs.screenshot_ui_view(current_owner);

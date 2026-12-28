@@ -131,12 +131,13 @@ pub(crate) struct Draft {
     pub(crate) frame: u64,
     pub(crate) conflict: bool,
     pub(crate) invalid: bool,
+    pad: Option<(u64,DraftEdge)>,
 }
 
 impl Draft {
     pub(crate) fn new(scope: EditScope, which: Which, initial: MenuChords, frame: u64) -> Self {
         let value = initial.get(which).cloned();
-        Self { scope, which, initial, value, frame, conflict: false, invalid: false }
+        Self { scope, which, initial, value, frame, conflict: false, invalid: false, pad: None }
     }
     pub(crate) fn update(&mut self, value: Option<Chord>) {
         self.conflict = self.initial.replaced(self.which, value.clone()).is_none();
@@ -173,6 +174,17 @@ pub(crate) fn retain_draft(ctx: &Context, expected: Option<EditScope>) -> bool {
     } else { true }
 }
 
+/// ROOT calls this only for a fresh real A/B from its current modal-owned pad
+/// queue, before retiring lower page actions. No pointer hint/synthetic edge.
+pub(crate) fn queue_draft_pad(ctx: &Context, edge: DraftEdge) {
+    let frame = ctx.cumulative_frame_nr();
+    if ctx.will_discard() || ctx.current_pass_index()!=0 { return; }
+    if let Some(mut current)=draft(ctx) && frame>current.frame {
+        current.pad = Some((frame,edge));
+        store_draft(ctx,Some(current));
+    }
+}
+
 pub(crate) fn take_draft_edge(ctx: &Context, draft: &mut Draft) -> DraftEdge {
     let frame = ctx.cumulative_frame_nr();
     if frame <= draft.frame || ctx.will_discard() || ctx.current_pass_index() != 0 { return DraftEdge::None; }
@@ -187,7 +199,10 @@ pub(crate) fn take_draft_edge(ctx: &Context, draft: &mut Draft) -> DraftEdge {
         Event::Text(_) | Event::Ime(_) => false,
         _ => true,
     }));
-    if edges.len() != 1 { return DraftEdge::None; }
+    let pad = draft.pad.take().filter(|(at,_)|*at==frame).map(|(_,e)|e);
+    if pad == Some(DraftEdge::Cancel) { return DraftEdge::Cancel; }
+    if edges.is_empty() { return pad.unwrap_or(DraftEdge::None); }
+    if edges.len() != 1 || pad.is_some() { return DraftEdge::None; }
     let (key, mods) = edges[0];
     if mods == Modifiers::NONE && key == Key::Escape { return DraftEdge::Cancel; }
     if mods == Modifiers::NONE && key == Key::Enter { return DraftEdge::Confirm; }
