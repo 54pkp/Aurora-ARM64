@@ -489,7 +489,10 @@ pub struct Thread {
     pub posts: Vec<Post>,
     pub total: u32,
     pub page_size: u32,
+    /// A lock indicator on the topic itself, independent of this viewer's permissions.
     pub locked: bool,
+    /// Readback for this viewer and page only. Never authorizes a write.
+    pub reply_permission: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -2241,6 +2244,62 @@ fn post(block: &str, author_class: &str, content_open: &str) -> Post {
     }
 }
 
+/// The page chrome around one complete div; partial markup supplies no evidence.
+fn forum_outside_div(body: &str, start: usize) -> Option<(&str, &str)> {
+    let content = inner(body, start)?;
+    let (_, inside) = body.get(start..)?.split_once('>')?;
+    Some((body.get(..start)?, inside.get(content.len()..)?.strip_prefix("</div>")?))
+}
+
+/// Do not scan the OP or reply bodies for metadata, even if they contain markup.
+fn forum_reply_permission(body: &str, op_start: usize) -> Option<bool> {
+    #[derive(serde::Deserialize)]
+    struct TopicConfig { permissions: Permissions }
+    #[derive(serde::Deserialize)]
+    struct Permissions { can_reply: serde_json::Value }
+    let (before_op, after_op) = forum_outside_div(body, op_start)?;
+    let (before_replies, after_replies) =
+        if let Some(attr) = after_op.find("class=\"commentthread_comments\"") {
+            forum_outside_div(after_op, after_op.get(..attr)?.rfind("<div")?)?
+        } else {
+            (after_op, "")
+        };
+    let mut calls = [before_op, before_replies, after_replies].into_iter()
+        .flat_map(|part| part.split("<script").skip(1)).filter_map(|rest| {
+        if !rest.as_bytes().first().is_some_and(|b| *b == b'>' || b.is_ascii_whitespace()) {
+            return None;
+        }
+        let (_, inside) = rest.split_once('>')?;
+        let (script, _) = inside.split_once("</script>")?;
+        script.trim().strip_prefix("InitializeForumTopic")
+    });
+    let call = calls.next()?;
+    if calls.next().is_some() { return None; }
+    let args = call.trim().strip_suffix(';').unwrap_or(call.trim()).trim_end();
+    let config = args.strip_prefix('(')?.strip_suffix(')')?;
+    let config: TopicConfig = serde_json::from_str(config).ok()?;
+    match config.permissions.can_reply {
+        serde_json::Value::Bool(b) => Some(b),
+        serde_json::Value::Number(n) => match n.as_u64() {
+            Some(0) => Some(false),
+            Some(1) => Some(true),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn forum_topic_has_lock(op: &str) -> bool {
+    // The marker is a class on the topic chrome, not a substring of the author's post.
+    let Some((header, footer)) = op.find("<div class=\"content\"")
+        .and_then(|start| forum_outside_div(op, start)) else { return false; };
+    [header, footer].into_iter().flat_map(|part| part.split('<').skip(1))
+        .filter_map(|tag| tag.split_once('>'))
+        .filter_map(|(tag, _)| tag.split_once(" class=\""))
+        .filter_map(|(_, classes)| classes.split_once('"'))
+        .any(|(classes, _)| classes.split_ascii_whitespace().any(|c| c == "forum_icon_Locked"))
+}
+
 pub fn parse_thread(body: &str) -> Result<Thread, String> {
     let Some(op_at) = body.find("class=\"forum_op ") else {
         if body.contains("is private") || body.contains("not available") {
@@ -2262,7 +2321,7 @@ pub fn parse_thread(body: &str) -> Result<Thread, String> {
         .unwrap_or_else(|| breadcrumb_name(crumb, true));
     let forum_url = extract_json_string_field(body, "forum_url").filter(|url| !url.trim().is_empty())
         .or_else(|| breadcrumb_forum_link(crumb).map(|(url, _)| url)).unwrap_or_default();
-    let can_reply = between(body, "\"can_reply\":", ",").map(|v| v.trim() == "1").unwrap_or(true);
+    let reply_permission = forum_reply_permission(body, op_start);
     let mut posts = Vec::new();
     if let Some(list) = body.find("class=\"commentthread_comments\"").map(|i| &body[i..]) {
         let mut rest = list;
@@ -2275,7 +2334,7 @@ pub fn parse_thread(body: &str) -> Result<Thread, String> {
             rest = &rest[at + 10..];
         }
     }
-    Ok(Thread { title, forum, forum_url, op, posts, total, page_size, locked: !can_reply || op_block.contains("forum_icon_Locked") })
+    Ok(Thread { title, forum, forum_url, op, posts, total, page_size, locked: forum_topic_has_lock(op_block), reply_permission })
 }
 
 #[cfg(test)]
@@ -2478,6 +2537,36 @@ mod tests {
     <div class="commentthread_comment_text" id="comment_content_2">Second</div>
   </div>
 </div>"#;
+
+    #[test]
+    fn w35_forum_reply_permission_is_not_topic_lock_or_write_authority() {
+        let permitted = parse_thread(THREAD).unwrap();
+        assert_eq!((permitted.locked, permitted.reply_permission), (false, Some(true)));
+        let denied = THREAD.replace(r#""can_reply":1,"can_post":1"#, r#""can_post":1, "can_reply": 0"#);
+        let denied = parse_thread(&denied).unwrap();
+        assert_eq!((denied.locked, denied.reply_permission), (false, Some(false)));
+        let closed = THREAD.replace("<div class=\"topic\"", "<i class=\"forum_icon_Locked\"></i><div class=\"topic\"");
+        let closed = parse_thread(&closed).unwrap();
+        assert_eq!((closed.locked, closed.reply_permission), (true, Some(true)));
+    }
+
+    #[test]
+    fn w35_forum_missing_or_ambiguous_page_permissions_stay_unknown() {
+        for field in [r#""unrelated":1"#, r#""can_reply":"1""#, r#""can_reply":2"#,
+            r#""can_reply":null"#, r#""can_reply":0,"can_reply":1"#] {
+            let body = THREAD.replace(r#""can_reply":1"#, field)
+                .replace("I have", r#"someone wrote "can_reply":1, forum_icon_Locked / I have"#);
+            let t = parse_thread(&body).unwrap();
+            assert_eq!((t.locked, t.reply_permission), (false, None));
+        }
+        let with_second = format!(r#"{THREAD}<script>InitializeForumTopic({{"permissions":{{"can_reply":false}}}});</script>"#);
+        assert_eq!(parse_thread(&with_second).unwrap().reply_permission, None);
+        let injected = r#"<script>InitializeForumTopic({"permissions":{"can_reply":1}});</script><i class="forum_icon_Locked"></i>"#;
+        let fake = THREAD.replace("InitializeForumTopic(", "OtherPage(")
+            .replace("I have", injected).replace("Second</div>", &format!("{injected}</div>"));
+        let t = parse_thread(&fake).unwrap();
+        assert_eq!((t.locked, t.reply_permission), (false, None));
+    }
 
     #[test]
     fn reads_threads() {
