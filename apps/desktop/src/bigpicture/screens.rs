@@ -24,6 +24,17 @@ pub(super) mod controller_layout;
 pub(super) mod controller_view;
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 pub(super) mod controller_templates_preview;
+
+// Summary captions come from the already verified local document.
+// Explicit unassignment and absent/unparsed bindings remain distinct.
+// The native editor and cross-platform read-only test view share this
+// pure implementation, not the ARM-only controller_layout module.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn summary_caption(s: &str) -> String {
+    s.chars().filter(|c| (*c == '\n' || !c.is_control())
+        && !matches!(*c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')).collect()
+}
+
 // The editor is ARM-only, but its built-in preview and pure tests share this
 // exhaustive label mapping on every platform that builds the preview.
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
