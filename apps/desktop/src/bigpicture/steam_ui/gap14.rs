@@ -8,7 +8,7 @@ use model::{AppId, art};
 use ui::{icons, widgets as w};
 
 use super::{
-    library::{LibraryAction, LibraryModel},
+    library::{LibraryAction, LibraryCardActivation, LibraryModel},
     primitives,
 };
 use crate::bigpicture::{BigPicture, focus::Place, paint, steam_skin::SpPalette};
@@ -150,6 +150,7 @@ pub(super) fn collections(
     top: f32,
     clip: Rect,
     model: &LibraryModel,
+    activation: &mut LibraryCardActivation,
     u: f32,
     s: f32,
 ) -> (f32, Option<LibraryAction>) {
@@ -169,7 +170,9 @@ pub(super) fn collections(
                 egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &card.name)
             });
         }
-        if hit.activated && action.is_none() {
+        if activation.accepts_owner(card.key.owner())
+            && activation.allow(bp, ui, id, rect, clip.intersect(view), &hit) && action.is_none()
+        {
             action = Some(LibraryAction::OpenCollection(
                 card.key.clone(),
                 card.name.clone(),

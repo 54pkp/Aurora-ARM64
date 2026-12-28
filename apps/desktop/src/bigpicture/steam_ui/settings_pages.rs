@@ -1052,6 +1052,9 @@ mod row_renderer {
             let calibrated = steam_skin && launcher_page_scale.is_some();
             let s = launcher_page_scale.or_else(|| display::recorded_settings_page_scale(ui.ctx())).unwrap_or(f.s);
             let section = bp.settings.section;
+            let alias_keyboard = if steam_skin && section == CONTROLLER && body_input.active {
+                controller::alias_keyboard_input(bp, f, ui.ctx())
+            } else { None };
             let pos = bp.scroller("rows").pos;
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area));
             let row_clip = area.intersect(ui.clip_rect());
@@ -1975,6 +1978,29 @@ mod row_renderer {
                         if next_step.is_some() { picked_step = next_step; }
                     }
                     Row::Button { key, icon, label, danger, checked, act } => {
+                        if steam_skin && section == CONTROLLER && key == controller::ALIAS_FIELD
+                            && let Some((text, editing, caret, selected_all)) = controller::alias_field_state(ui.ctx()) {
+                            let h = (52.0 * control_scale).max(paint::MIN_HIT_TARGET_PX);
+                            let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
+                            let (id, hit, _) = register_row(bp, &child, &mut rendered_rows, &mut first_row, &mut reveal,
+                                &key, r, t!("Controller alias"));
+                            let p = q.with_clip_rect(r.intersect(row_clip));
+                            let corner = paint::radius(2.0 * control_scale);
+                            let bg = if editing || hit.focused { SpPalette::HIGH_EMPHASIS } else { SpPalette::GREYNEUTRAL_6 };
+                            p.rect_filled(r, corner, bg);
+                            let mut theme = f.t.clone();
+                            theme.text = if editing || hit.focused { SpPalette::FOCUS_INK } else { SpPalette::HIGH_EMPHASIS };
+                            theme.text_faint = if editing || hit.focused { SpPalette::FOCUS_INK } else { SpPalette::GREYNEUTRAL_11 };
+                            let inset = (12.0 * control_scale).min(r.width() * 0.15);
+                            crate::bigpicture::osk::paint_single_line_field(&p, r.shrink2(vec2(inset, 4.0 * control_scale)),
+                                &text, t!("Controller alias"), field_label_font.clone(), &theme, f.now, editing, caret, selected_all);
+                            if alias_keyboard.is_none() {
+                                dispatch_body(&mut picked, f.actions, id, &hit, r, None,
+                                    !skin_overlay && child.is_enabled() && row_clip.contains_rect(r), None, act);
+                            }
+                            y = r.bottom() + row_gap;
+                            continue;
+                        }
                         if steam_skin && section == GAME_RECORDING && key.starts_with("rec-") {
                             let disabled = key.ends_with(".disabled");
                             let cta = if key.starts_with("rec-manage") {t!("Manage")}
@@ -2257,6 +2283,14 @@ mod row_renderer {
                             None, act);
                     }
                 }
+            }
+            if let Some(nav) = alias_keyboard {
+                // Local keyboard owns this frame. Never let its confirm or
+                // pointer release reach Save, Cancel, or another settings row.
+                controller::draw_alias_keyboard(bp, ui, f, nav);
+                picked = None;
+                picked_step = None;
+                volume_pick = None;
             }
             let height = y - row_top + if steam_skin { 60.0 * s } else { 0.0 };
             RenderedSettingsRows { height, first_row, reveal, rendered_rows, picked: volume_pick.or(picked), picked_step }

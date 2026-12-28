@@ -621,6 +621,32 @@ struct EditorFooterIme {
     event_frame: Option<u64>,
 }
 
+struct LaunchMenuHandoff {
+    ticket: crate::launch_popup::LaunchMenuTicket,
+    first_paint: Option<u64>,
+    last_input_frame: Option<u64>,
+    input: TopLevelInputFence,
+}
+impl LaunchMenuHandoff {
+    fn observe_edges(&mut self, frame: u64, transferring: bool, pointer: GestureEdges, keys: GestureEdges) -> TopLevelInputBlock {
+        let opening = transferring || *self.first_paint.get_or_insert(frame) == frame;
+        let replay = !transferring && self.last_input_frame.replace(frame) == Some(frame);
+        self.input.observe(frame, opening || replay, pointer, keys)
+    }
+
+    fn observe(&mut self, ctx: &egui::Context, transferring: bool) -> TopLevelInputBlock {
+        let frame = ctx.cumulative_frame_nr();
+        let (pointer, keys) = ctx.input(|i| {
+            let keys = [egui::Key::Enter, egui::Key::Space, egui::Key::Escape, egui::Key::Home, egui::Key::F2];
+            (GestureEdges { down: i.pointer.any_down(), pressed: i.pointer.any_pressed(), released: i.pointer.any_released() },
+             GestureEdges { down: keys.iter().any(|k| i.key_down(*k)),
+                pressed: keys.iter().any(|k| i.key_pressed(*k)),
+                released: keys.iter().any(|k| i.key_released(*k)) })
+        });
+        self.observe_edges(frame, transferring, pointer, keys)
+    }
+}
+
 #[derive(Default)]
 pub struct BigPicture {
     editor_footer_ime: EditorFooterIme,
@@ -661,6 +687,8 @@ pub struct BigPicture {
     top_level_motion: TopLevelMotion,
     top_level_input: TopLevelInputFence,
     menu: Option<menu::Menu>,
+    launch_menu_handoff: Option<LaunchMenuHandoff>,
+    retired_launch_menu_instance: Option<u64>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     odin: odin::GameMenu,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1674,6 +1702,130 @@ impl BigPicture {
         true
     }
 
+    fn launch_menu_has_cover(&self) -> bool {
+        self.pin_modal_open() || self.cloud_conflict.is_open() || self.activate_product.is_open()
+            || self.is_lock_screen_active() || self.osk_open() || self.shortcut_picker.is_some()
+            || self.guide_chord_sheet || self.game_gear_menu.is_some()
+            || self.library_filter_drawer.is_some() || self.force_quit.is_some()
+            || self.chat_input_blocked || self.in_game()
+    }
+
+    pub(crate) fn launch_menu_can_transfer(&self) -> bool {
+        self.active && self.is_steam_skin() && self.launch_modal_owns_input()
+            && self.launch_menu_handoff.is_none()
+            && self.menu.is_none() && self.quick_access.is_none()
+            && !self.launch_menu_has_cover()
+    }
+
+    /// Baseline the existing pad producer exactly as the mandatory PIN
+    /// boundary does. A Guide chord's eventual release, held A/B, and delayed
+    /// old-generation edges do not become native drawer input.
+    fn fence_launch_menu_input(&mut self, ctx: &egui::Context) {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            input::pad_focus_changed(ctx, false);
+            input::pad_focus_changed(ctx, handoff::focused(ctx));
+        }
+        let last_connected = self.pad.as_ref().and_then(|rx| rx.try_iter().filter_map(|event|
+            if let PadEvent::Connected(n) = event { Some(n) } else { None }).last());
+        if let Some(n) = last_connected { self.controllers_connected(n); }
+        self.queued.clear();
+        self.modal_keys.clear();
+        self.pointer_hint = None;
+        self.handoff_tap = None;
+        self.osk.cancel_confirm();
+        self.wheel = 0.0;
+        ctx.stop_dragging();
+        // Discard the transition's own confirm/back/open edges, not text.
+        ctx.input_mut(|i| i.events.retain(|event| !matches!(event,
+            egui::Event::Key { key: egui::Key::Enter | egui::Key::Space | egui::Key::Escape
+                | egui::Key::Home | egui::Key::F2, .. }
+            | egui::Event::PointerButton { .. } | egui::Event::Touch { .. })));
+        ctx.request_repaint();
+    }
+
+    pub(crate) fn begin_launch_menu(&mut self, ctx: &egui::Context,
+        ticket: crate::launch_popup::LaunchMenuTicket, target: crate::launch_popup::LaunchMenuTarget,
+    ) -> bool {
+        use crate::launch_popup::LaunchMenuTarget;
+        if !self.launch_menu_can_transfer() || !handoff::focused(ctx) || ctx.will_discard() { return false; }
+        let now = ctx.input(|i| i.time);
+        let mut bridge = LaunchMenuHandoff { ticket, first_paint: None, last_input_frame: None, input: TopLevelInputFence::default() };
+        let _ = bridge.observe(ctx, true);
+        self.fence_launch_menu_input(ctx);
+        self.launch_dialog = false;
+        self.sync_modal_focus_arbitration();
+        match target {
+            LaunchMenuTarget::Guide => self.open_menu(now),
+            LaunchMenuTarget::QuickAccess => self.open_quick_access(ctx, quick_access::Section::System, now),
+        }
+        self.launch_menu_handoff = Some(bridge);
+        ctx.request_repaint();
+        true
+    }
+
+    /// A native drawer—not the launch card—owns input until its normal
+    /// close animation completes. Never manufacture a popup on return.
+    /// If the exact ticket retired under it, drop its drawer and its edges.
+    pub(crate) fn reconcile_launch_menu(&mut self, ctx: &egui::Context,
+        current: Option<crate::launch_popup::LaunchMenuTicket>, popup_instance: Option<u64>, higher: bool,
+    ) -> bool {
+        if self.retired_launch_menu_instance != popup_instance {
+            self.retired_launch_menu_instance = None;
+        }
+        let retired = self.retired_launch_menu_instance.is_some();
+        let Some(bridge) = self.launch_menu_handoff.as_ref() else { return retired; };
+        let drawer = self.menu.is_some() || self.quick_access.is_some();
+        let same_ticket = current == Some(bridge.ticket);
+        let live = same_ticket && !higher
+            && self.active && self.is_steam_skin() && !self.launch_menu_has_cover()
+            && handoff::focused(ctx);
+        if live && drawer { return true; }
+        // A terminal event can precede GameStarted/retirement, leaving the
+        // old Launching struct allocated. Suppress only that old instance,
+        // never an unrelated new popup or a genuine Failed card.
+        if !same_ticket && popup_instance == Some(bridge.ticket.popup_instance()) {
+            self.retired_launch_menu_instance = popup_instance;
+        }
+        self.launch_menu_handoff = None;
+        if drawer {
+            self.menu = None;
+            self.quick_access = None;
+            if matches!(self.focus_arbitrator.active_layer(),
+                focus_arbitrator::ForegroundLayer::LeftSteamMenu | focus_arbitrator::ForegroundLayer::RightQam)
+            {
+                self.apply_focus_event(focus_arbitrator::FocusEvent::CloseTopOverlay);
+            }
+        }
+        self.fence_launch_menu_input(ctx);
+        self.retired_launch_menu_instance.is_some()
+    }
+
+    fn launch_menu_input_block(&mut self, ctx: &egui::Context) -> TopLevelInputBlock {
+        let Some(bridge) = self.launch_menu_handoff.as_mut() else { return TopLevelInputBlock::default(); };
+        let block = bridge.observe(ctx, false);
+        // Even after the first paint, a keyboard auto-repeat cannot become a
+        // new opener, confirmation or Back on this handed-off surface.
+        ctx.input_mut(|i| i.events.retain(|event| !matches!(event,
+            egui::Event::Key { key: egui::Key::Enter | egui::Key::Space | egui::Key::Escape
+                | egui::Key::Home | egui::Key::F2, repeat: true, .. })));
+        if block.blocks_activation() {
+            self.queued.clear();
+            self.modal_keys.clear();
+            self.pointer_hint = None;
+            self.handoff_tap = None;
+            ctx.stop_dragging();
+            ctx.input_mut(|i| i.events.retain(|event| !matches!(event,
+                egui::Event::Key { .. } | egui::Event::PointerButton { .. } | egui::Event::Touch { .. })));
+            if block.unsettled || ctx.input(|i| !i.pointer.any_down()
+                && ![egui::Key::Enter, egui::Key::Space, egui::Key::Escape, egui::Key::Home, egui::Key::F2]
+                    .iter().any(|k| i.key_down(*k))) {
+                ctx.request_repaint();
+            }
+        }
+        block
+    }
+
     // The error belongs to the root viewport. Never replay its dismissal
     // as Enter on the next page or let a second press reach the game tile.
     pub(crate) fn take_launch_failure(&mut self, focused: bool) -> bool {
@@ -1689,9 +1841,46 @@ impl BigPicture {
     // Consume preparation-card controls in this frame, never inject A into the
     // following page/game when preparation ends between two rendered frames.
     pub(crate) fn take_launch_progress_pad(&mut self) -> (i8, bool, bool) {
+        self.take_launch_progress_batch(false).0
+    }
+
+    pub(crate) fn take_launch_progress_controls(&mut self, ctx: &egui::Context, allow_menu: bool)
+        -> ((i8, bool, bool), Option<crate::launch_popup::LaunchMenuTarget>)
+    {
+        use crate::launch_popup::LaunchMenuTarget;
+        let (pad, target) = self.take_launch_progress_batch(allow_menu);
+        let mut key_target = None;
+        if allow_menu {
+            // Unmodified physical down edges only; never a held Home/F2.
+            ctx.input_mut(|i| i.events.retain(|event| {
+                if let egui::Event::Key { key: key @ (egui::Key::Home | egui::Key::F2), pressed, repeat, modifiers, .. } = event {
+                    if *pressed && !*repeat && *modifiers == egui::Modifiers::NONE && key_target.is_none() {
+                        key_target = Some(if *key == egui::Key::Home { LaunchMenuTarget::Guide } else { LaunchMenuTarget::QuickAccess });
+                    }
+                    false
+                } else { true }
+            }));
+        }
+        let target = target.or(key_target);
+        if target.is_some() {
+            // A/B and other navigation in the same opening batch belong to
+            // neither the new drawer nor the old Abort button.
+            ctx.input_mut(|i| i.events.retain(|event| !matches!(event,
+                egui::Event::Key { key: egui::Key::Enter | egui::Key::Space | egui::Key::Escape, .. })));
+            ((0, false, false), target)
+        } else { (pad, None) }
+    }
+
+    fn take_launch_progress_batch(&mut self, allow_menu: bool)
+        -> ((i8, bool, bool), Option<crate::launch_popup::LaunchMenuTarget>)
+    {
+        use crate::launch_popup::LaunchMenuTarget;
         let (mut direction, mut accept, mut close) = (0, false, false);
+        let mut target = None;
         for press in self.queued.drain(..) {
             match press {
+                Press::Guide if allow_menu && target.is_none() => target = Some(LaunchMenuTarget::Guide),
+                Press::QuickAccess if allow_menu && target.is_none() => target = Some(LaunchMenuTarget::QuickAccess),
                 Press::Move(Dir::Right | Dir::Down) => direction = 1,
                 Press::Move(Dir::Left | Dir::Up) => direction = -1,
                 Press::A => accept = true,
@@ -1704,7 +1893,9 @@ impl BigPicture {
         self.handoff_tap = None;
         self.osk.discard_presses();
         self.osk.set_confirm_down(false);
-        if close { (0, false, true) } else { (direction, accept, false) }
+        if target.is_some() { ((0, false, false), target) }
+        else if close { ((0, false, true), None) }
+        else { ((direction, accept, false), None) }
     }
 
     pub fn feed_input(&mut self, raw: &mut egui::RawInput) {
@@ -5479,6 +5670,7 @@ impl BigPicture {
         self.sync_pin_session_scope(system::family_pin::PinSessionScope::new(
             crate::offline_ui::session_owner(&app.state), app.state.launch_epoch), pin_modal::current_unix_secs());
         self.apply_pin_input_boundary(&ctx);
+        let launch_menu_input = self.launch_menu_input_block(&ctx);
         let _nav_frame = nav_sound::input_frame(&ctx);
         let now = ctx.input(|i| i.time);
         self.sync_voice_routes(&app.state, now);
@@ -5794,6 +5986,15 @@ impl BigPicture {
             ctx.request_repaint();
         }
         presses.retain(|(press, from_keys)| !top_input.blocks_press(*press, *from_keys, top_input_owner));
+        if launch_menu_input.blocks_activation() {
+            presses.clear();
+        } else if self.launch_menu_handoff.is_some()
+            && let Some(edge) = presses.iter().find(|(p, _)| matches!(p, Press::B | Press::Guide | Press::QuickAccess)).copied()
+        {
+            // A closing/switching drawer's entire batch is one edge.
+            presses.clear();
+            presses.push(edge);
+        }
         if settings::input_test(self, ui, &t, s, &presses, app.prefs.bigpicture_swap_ab) {
             return;
         }
@@ -6766,7 +6967,14 @@ impl BigPicture {
         let drawer_screen = Rect::from_min_max(screen.min, pos2(screen.right(), view.bottom().max(screen.top())));
         let modal_covers_drawers = self.pin_modal_open() || self.cloud_conflict.is_open() || self.launch_dialog || self.activate_product.is_open();
         if !modal_covers_drawers && self.menu.is_some() {
-            menu::show_with_picture_scale(self, ui, &mut f, drawer_screen, picture_scale);
+            if launch_menu_input.blocks_activation() {
+                ui.scope(|ui| {
+                    disable_top_level_ui(ui);
+                    menu::show_with_picture_scale(self, ui, &mut f, drawer_screen, picture_scale);
+                });
+            } else {
+                menu::show_with_picture_scale(self, ui, &mut f, drawer_screen, picture_scale);
+            }
         }
         if !modal_covers_drawers && self.quick_access.is_some() {
             // Once per process on the first native launcher QAM admission.
@@ -6791,7 +6999,14 @@ impl BigPicture {
                     native_qam, launcher_material, rail_right_px = ?Option::<f32>::None,
                     rail_source = "settings_renderer_only", eligibility_only = true, "tb0c_launcher_gates");
             }
-            quick_access::show(self, ui, &mut f, drawer_screen);
+            if launch_menu_input.blocks_activation() {
+                ui.scope(|ui| {
+                    disable_top_level_ui(ui);
+                    quick_access::show(self, ui, &mut f, drawer_screen);
+                });
+            } else {
+                quick_access::show(self, ui, &mut f, drawer_screen);
+            }
         }
         if !modal_covers_drawers && let Some(mut gear) = self.game_gear_menu.take() {
             let mut gear_model = screens::build_gear_menu_model(self, &mut f, gear.app_id);
@@ -8735,6 +8950,83 @@ mod guide_tests {
         assert_eq!(bp.take_launch_progress_pad(), (0, false, false));
         bp.queued.push(Press::B);
         assert_eq!(bp.take_launch_progress_pad(), (0, false, true));
+    }
+
+    #[test]
+    fn w26_launch_menu_opening_batch_is_exclusive() {
+        use crate::launch_popup::LaunchMenuTarget;
+        let mut bp = BigPicture::default();
+        for (opener, second, wanted) in [
+            (Press::Guide, Press::QuickAccess, LaunchMenuTarget::Guide),
+            (Press::QuickAccess, Press::Guide, LaunchMenuTarget::QuickAccess),
+        ] {
+            bp.queued.extend([Press::A, Press::B, opener, Press::Move(Dir::Down), opener, second]);
+            bp.modal_keys.push((egui::Key::Enter, egui::Modifiers::NONE));
+            bp.pointer_hint = Some(Press::A);
+            assert_eq!(bp.take_launch_progress_batch(true), ((0, false, false), Some(wanted)));
+            assert!(bp.modal_keys.is_empty());
+            assert!(bp.pointer_hint.is_none());
+            assert_eq!(bp.take_launch_progress_batch(true), ((0, false, false), None));
+            bp.queued.extend([opener, Press::B]);
+            assert_eq!(bp.take_launch_progress_batch(false), ((0, false, true), None));
+        }
+    }
+
+    #[test]
+    fn w26_launch_menu_retires_opening_hold_release_and_duplicate_frame() {
+        let mut bridge = LaunchMenuHandoff { ticket: crate::launch_popup::LaunchMenuTicket::fixture(),
+            first_paint: None, last_input_frame: None, input: TopLevelInputFence::default() };
+        let held = GestureEdges { down: true, pressed: true, released: false };
+        let still_held = GestureEdges { down: true, pressed: false, released: false };
+        let released = GestureEdges { down: false, pressed: false, released: true };
+        let clean = GestureEdges::default();
+        assert!(bridge.observe_edges(10, true, held, held).blocks_activation());
+        assert!(bridge.observe_edges(15, false, still_held, still_held).blocks_activation()); // first actual paint even after skipped frames
+        assert!(bridge.observe_edges(16, false, released, released).blocks_activation());
+        assert!(bridge.observe_edges(16, false, clean, clean).blocks_activation());
+        assert!(!bridge.observe_edges(17, false, clean, clean).blocks_activation());
+        assert!(bridge.observe_edges(17, false, clean, clean).blocks_activation()); // no replay on second egui pass
+        assert!(!bridge.observe_edges(18, false, held, clean).blocks_activation()); // fresh input now legal
+    }
+
+    #[test]
+    fn w26_launch_menu_opens_native_drawers_and_returns_only_current_ticket() {
+        use crate::launch_popup::{LaunchMenuTicket, LaunchMenuTarget};
+        let ctx = egui::Context::default();
+        let mut raw = egui::RawInput { focused: true, ..Default::default() };
+        raw.viewports.entry(egui::ViewportId::ROOT).or_default().focused = Some(true);
+        ctx.run(raw, |ctx| {
+            for target in [LaunchMenuTarget::Guide, LaunchMenuTarget::QuickAccess] {
+                let mut bp = BigPicture::default();
+                bp.active = true;
+                bp.launch_dialog = true;
+                bp.sync_modal_focus_arbitration();
+                let ticket = LaunchMenuTicket::fixture();
+                assert!(bp.begin_launch_menu(ctx, ticket, target));
+                assert_eq!(bp.menu.is_some(), target == LaunchMenuTarget::Guide);
+                assert_eq!(bp.quick_access.is_some(), target == LaunchMenuTarget::QuickAccess);
+                assert!(!bp.launch_dialog);
+                let instance = Some(ticket.popup_instance());
+                assert!(bp.reconcile_launch_menu(ctx, Some(ticket), instance, false));
+                // An asynchronous terminal can leave the old Launching
+                // struct allocated. Retire its drawer and never revive it.
+                assert!(bp.reconcile_launch_menu(ctx, None, instance, false));
+                assert!(bp.menu.is_none() && bp.quick_access.is_none());
+                assert!(bp.launch_menu_handoff.is_none());
+                assert!(bp.reconcile_launch_menu(ctx, None, instance, false));
+                // A genuinely different popup instance remains eligible.
+                assert!(!bp.reconcile_launch_menu(ctx, None, Some(ticket.popup_instance() + 1), false));
+
+                bp.launch_dialog = true;
+                bp.sync_modal_focus_arbitration();
+                assert!(bp.begin_launch_menu(ctx, ticket, LaunchMenuTarget::Guide));
+                bp.menu = None; // the real drawer's normal close animation retired it
+                bp.apply_focus_event(focus_arbitrator::FocusEvent::CloseTopOverlay);
+                assert!(!bp.reconcile_launch_menu(ctx, Some(ticket), instance, false));
+                assert!(bp.launch_menu_handoff.is_none());
+                assert!(bp.queued.is_empty());
+            }
+        }).textures_delta.clear();
     }
 
     #[test]
