@@ -1030,6 +1030,7 @@ mod prefix_cleanup_receipt_tests {
 pub(super) mod beta_access;
 pub(super) use cloud_policy::Inbox as CloudInbox;
 mod login_events;
+pub(super) mod notifications;
 mod cart_scope;
 pub use cart_scope::{Decision, TransactionKind};
 
@@ -2744,6 +2745,10 @@ impl Cmds {
                             self.remember_login = remember;
                             continue;
                         }
+                        Command::NotificationPreferences(request) => {
+                            request.reject();
+                            continue;
+                        }
                         Command::PeerContentSettings(request) => {
                             request.reject(crate::peer_content::PeerContentReason::SessionChanged);
                             continue;
@@ -3941,6 +3946,10 @@ pub(super) async fn run(rx: mpsc::UnboundedReceiver<Queued>, sink: Sink, cloud: 
             // including device requests. A logged-in offline session handles
             // explicit account-independent device enumeration below.
             Command::Voice(_) | Command::VoiceScoped(..) | Command::VoiceSessionScoped(..) | Command::VoiceRoomJoinScoped(_) => continue,
+            Command::NotificationPreferences(request) => {
+                request.reject();
+                continue;
+            }
             Command::PeerContentSettings(request) => {
                 request.reject(crate::peer_content::PeerContentReason::SessionChanged);
                 continue;
@@ -6079,6 +6088,7 @@ struct Online {
     cloud_choices: HashMap<AppId, (crate::CloudChoiceTicket, Option<crate::LaunchScope>)>,
     download_settings_seen: [u64; 2],
     peer_content_settings: crate::peer_content::Gate,
+    notification_preferences: notifications::Gate,
     cloud_runs: HashMap<AppId, crate::cloud::ownership::Run>,
     cloud_reviews: HashMap<AppId, crate::cloud::Review>,
     cloud_turn: u64,
@@ -8542,6 +8552,7 @@ async fn online(
         cloud_choices: HashMap::new(),
         download_settings_seen: [0; 2],
         peer_content_settings: Default::default(),
+        notification_preferences: Default::default(),
         cloud_runs: HashMap::new(),
         cloud_reviews: HashMap::new(),
         launch_epoch: next_launch_epoch(),
@@ -9243,6 +9254,10 @@ async fn online(
             result = st.peer_content_settings.next() => {
                 let live = st.live_social() && st.account != "demo";
                 st.peer_content_settings.complete(result, st.me, st.launch_epoch, st.generation, live);
+            }
+            result = st.notification_preferences.next() => {
+                let scope = st.notification_preferences_scope();
+                st.notification_preferences.complete(result, scope, &st.conn);
             }
             result = st.inbox.next() => st.inbox.finish(result, st.me, st.launch_epoch, sink),
             Some((ticket, permit, revision, result)) = quota_rx.recv() => {
@@ -10889,6 +10904,10 @@ async fn online(
                         };
                         sink(scope.receipt(result));
                     });
+                }
+                Some(Command::NotificationPreferences(request)) => {
+                    let scope = st.notification_preferences_scope();
+                    st.notification_preferences.submit(request, scope, &st.conn);
                 }
                 Some(Command::LoadNotifications) => st.load_notifications(),
                 Some(Command::MarkNotificationsRead { ticket, ids, read }) => {
@@ -12910,7 +12929,10 @@ impl Online {
             }
             emsg::SERVICE_METHOD => {
                 let name = p.header.target_job_name().to_string();
-                if name.starts_with("SteamNotificationClient.NotificationsReceived") {
+                if matches!(name.as_str(), "SteamNotificationClient.PreferencesUpdated#1" | "SteamNotificationClient.PreferencesUpdated") {
+                    let scope = self.notification_preferences_scope();
+                    self.notification_preferences.preferences_updated(&p, scope, &self.conn);
+                } else if name.starts_with("SteamNotificationClient.NotificationsReceived") {
                     let n: proto::webui::CSteamNotificationNotificationsReceivedNotification = p.body()?;
                     let items: Vec<model::Notification> = n.notifications.iter().map(crate::notify::convert).collect();
                     if !items.is_empty() {
@@ -13022,6 +13044,11 @@ impl Online {
             other => sink(Event::Unhandled { emsg: other, name: emsg::name(other) }),
         }
         Ok(None)
+    }
+
+    fn notification_preferences_scope(&self) -> Option<notifications::Scope> {
+        notifications::Scope::new(self.me, self.launch_epoch, self.generation,
+            self.live_social() && self.account != "demo")
     }
 
     fn live_social(&self) -> bool {
@@ -16259,6 +16286,7 @@ impl Online {
                 self.retire_cloud_choices(sink);
                 self.download_settings_seen = [0; 2];
                 self.peer_content_settings.retire();
+                self.notification_preferences.retire();
                 self.retire_manual_intent();
                 self.manual_catalog.retire();
                 self.apps_fresh=false;
@@ -16408,6 +16436,7 @@ impl Online {
         self.move_scope.bind(self.me, self.launch_epoch);
         self.download_settings_seen = [0; 2];
         self.peer_content_settings.retire();
+        self.notification_preferences.retire();
         self.cloud_review_origins.clear();
         sink(Event::LaunchEpoch { owner: self.me, epoch: self.launch_epoch });
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
