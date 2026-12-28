@@ -702,6 +702,12 @@ def main():
         system_dst.mkdir(parents=True)
         for name in ("armada_power.rs", "display_ergonomics.rs", "panel_refresh.rs"):
             shutil.copyfile(DESKTOP / "bigpicture" / "system" / name, system_dst / name)
+        armada_power_dst = system_dst / "armada_power"
+        armada_power_dst.mkdir()
+        shutil.copyfile(
+            DESKTOP / "bigpicture" / "system" / "armada_power" / "managed_limit.rs",
+            armada_power_dst / "managed_limit.rs",
+        )
         _write_resume_policy_fixture(DESKTOP / "bigpicture" / "system", system_dst)
         for stub_name, toml_text, lib_text in (
             ("i18n", STUB_I18N_TOML, STUB_I18N_LIB),

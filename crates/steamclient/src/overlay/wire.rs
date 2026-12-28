@@ -62,6 +62,21 @@ pub const MOD_ALT: u8 = 4;
 pub enum FromGame {
     /// First message: who we are and the back buffer's size.
     Hello { token: String, pid: u32, width: u32, height: u32 },
+    /// Same legacy HELLO prefix, followed by a versioned opt-in. An older host
+    /// ignores the suffix and receives only its original message family.
+    LayerHello {
+        token: String,
+        pid: u32,
+        width: u32,
+        height: u32,
+    },
+    RenderOffer {
+        connection: u64,
+        chain: u64,
+        half_rate: bool,
+        pacing: bool,
+    },
+    RenderReply(RenderTicket, RenderReply),
     Resize { width: u32, height: u32 },
     /// Shift+Tab (or the game) opened or closed the overlay.
     Opened(bool),
@@ -127,8 +142,109 @@ pub enum ToGame {
     Config { overlay_mods: u8, overlay_vk: u32, shot_mods: u8, shot_vk: u32 },
     /// Ask the game's hook to capture the next frame as a screenshot.
     TakeScreenshot,
+    /// Sent only to a verified native peer that explicitly negotiated this version.
+    RenderWelcome(u64),
+    /// Local transport-only proof; no token, account or other application data
+    /// ever crosses the abstract Unix credential socket.
+    RenderChallenge { host_pid: u32, connection: u64 },
+    RenderRequest {
+        ticket: RenderTicket,
+        lane: RenderLane,
+        target: u32,
+    },
 }
 
+/// Closed/versioned protocol. Capability, admission and real post-submit
+/// evidence are different messages, and FPS observation is never an ACK.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RenderLane {
+    HalfRate,
+    FramePacing,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RenderTicket {
+    pub connection_generation: u64,
+    pub launch_generation: u64,
+    pub output_generation: u64,
+    pub chain_generation: u64,
+    pub request_id: u64,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RenderAdmission {
+    Armed,
+    Rejected,
+    NextLaunchRequired,
+    Released,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RenderReply {
+    Admission(RenderLane, RenderAdmission),
+    Shaded {
+        submit_sequence: u64,
+        image_index: u32,
+        fragment_width: u32,
+        fragment_height: u32,
+        covered_draws: u32,
+    },
+    Paced {
+        present_sequence: u64,
+        target_fps: u32,
+        waited_ns: u64,
+        interval_ns: u64,
+        present_result: i32,
+        call_duration_ns: u64,
+        per_chain_result: Option<i32>,
+    },
+}
+impl RenderTicket {
+    fn write(self, w: &mut W) {
+        for v in [
+            self.connection_generation,
+            self.launch_generation,
+            self.output_generation,
+            self.chain_generation,
+            self.request_id,
+        ] {
+            w.u64(v);
+        }
+    }
+    fn read(r: &mut R<'_>) -> io::Result<Self> {
+        Ok(Self {
+            connection_generation: r.nonzero()?,
+            launch_generation: r.nonzero()?,
+            output_generation: r.nonzero()?,
+            chain_generation: r.nonzero()?,
+            request_id: r.nonzero()?,
+        })
+    }
+}
+impl RenderLane {
+    fn read(r: &mut R<'_>) -> io::Result<Self> {
+        match r.u8()? {
+            0 => Ok(Self::HalfRate),
+            1 => Ok(Self::FramePacing),
+            _ => Err(bad()),
+        }
+    }
+}
+pub fn supported_target(lane: RenderLane, n: u32) -> bool {
+    match lane {
+        RenderLane::HalfRate => n <= 1,
+        RenderLane::FramePacing => n == 0 || (24..=120).contains(&n),
+    }
+}
+const VK_V1: &[u8; 4] = b"AVK\x01";
+pub fn credential_socket(host_pid: u32, connection: u64) -> String {
+    format!("aurora.managed.v1.{host_pid:08x}.{connection:016x}")
+}
+const RENDER_CHALLENGE: u8 = 18;
+const RENDER_WELCOME: u8 = 14;
+const RENDER_OFFER: u8 = 15;
+const RENDER_REQUEST: u8 = 16;
+const RENDER_REPLY: u8 = 17;
+pub fn is_managed_to_game(kind: u8) -> bool {
+    matches!(kind, RENDER_REQUEST | RENDER_WELCOME | RENDER_CHALLENGE)
+}
 const HELLO: u8 = 1;
 const RESIZE: u8 = 2;
 const OPENED: u8 = 3;
@@ -191,6 +307,24 @@ impl<'a> R<'a> {
     fn u64(&mut self) -> io::Result<u64> {
         Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
     }
+    fn nonzero(&mut self) -> io::Result<u64> {
+        let n = self.u64()?;
+        if n == 0 { Err(bad()) } else { Ok(n) }
+    }
+    fn bool(&mut self) -> io::Result<bool> {
+        match self.u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(bad()),
+        }
+    }
+    fn end(&self) -> io::Result<()> {
+        if self.0.is_empty() {
+            Ok(())
+        } else {
+            Err(bad())
+        }
+    }
     fn f32(&mut self) -> io::Result<f32> {
         Ok(f32::from_le_bytes(self.take(4)?.try_into().unwrap()))
     }
@@ -215,12 +349,84 @@ impl FromGame {
     pub fn encode(&self) -> Vec<u8> {
         let mut w = W(Vec::new());
         match self {
-            FromGame::Hello { token, pid, width, height } => {
+            FromGame::RenderOffer {
+                connection,
+                chain,
+                half_rate,
+                pacing,
+            } => {
+                w.u8(RENDER_OFFER);
+                w.u64(*connection);
+                w.u64(*chain);
+                w.u8(*half_rate as u8);
+                w.u8(*pacing as u8);
+            }
+            FromGame::RenderReply(ticket, reply) => {
+                w.u8(RENDER_REPLY);
+                ticket.write(&mut w);
+                match *reply {
+                    RenderReply::Admission(lane, status) => {
+                        w.u8(0);
+                        w.u8(lane as u8);
+                        w.u8(status as u8);
+                    }
+                    RenderReply::Shaded {
+                        submit_sequence,
+                        image_index,
+                        fragment_width,
+                        fragment_height,
+                        covered_draws,
+                    } => {
+                        w.u8(1);
+                        w.u64(submit_sequence);
+                        w.u32(image_index);
+                        w.u32(fragment_width);
+                        w.u32(fragment_height);
+                        w.u32(covered_draws);
+                    }
+                    RenderReply::Paced {
+                        present_sequence,
+                        target_fps,
+                        waited_ns,
+                        interval_ns,
+                        present_result,
+                        call_duration_ns,
+                        per_chain_result,
+                    } => {
+                        w.u8(2);
+                        w.u64(present_sequence);
+                        w.u32(target_fps);
+                        w.u64(waited_ns);
+                        w.u64(interval_ns);
+                        w.u32(present_result as u32);
+                        w.u64(call_duration_ns);
+                        w.u8(per_chain_result.is_some() as u8);
+                        if let Some(r) = per_chain_result {
+                            w.u32(r as u32);
+                        }
+                    }
+                }
+            }
+            FromGame::Hello {
+                token,
+                pid,
+                width,
+                height,
+            }
+            | FromGame::LayerHello {
+                token,
+                pid,
+                width,
+                height,
+            } => {
                 w.u8(HELLO);
                 w.str(token);
                 w.u32(*pid);
                 w.u32(*width);
                 w.u32(*height);
+                if matches!(self, FromGame::LayerHello { .. }) {
+                    w.0.extend_from_slice(VK_V1);
+                }
             }
             FromGame::Resize { width, height } => {
                 w.u8(RESIZE);
@@ -299,7 +505,105 @@ impl FromGame {
     pub fn decode(b: &[u8]) -> io::Result<Self> {
         let mut r = R(b);
         Ok(match r.u8()? {
-            HELLO => FromGame::Hello { token: r.str()?, pid: r.u32()?, width: r.u32()?, height: r.u32()? },
+            HELLO => {
+                let (token, pid, width, height) = (r.str()?, r.u32()?, r.u32()?, r.u32()?);
+                if r.0 == VK_V1 {
+                    FromGame::LayerHello {
+                        token,
+                        pid,
+                        width,
+                        height,
+                    }
+                } else {
+                    FromGame::Hello {
+                        token,
+                        pid,
+                        width,
+                        height,
+                    }
+                }
+            }
+            RENDER_OFFER => {
+                let m = FromGame::RenderOffer {
+                    connection: r.nonzero()?,
+                    chain: r.nonzero()?,
+                    half_rate: r.bool()?,
+                    pacing: r.bool()?,
+                };
+                r.end()?;
+                m
+            }
+            RENDER_REPLY => {
+                let t = RenderTicket::read(&mut r)?;
+                let reply = match r.u8()? {
+                    0 => RenderReply::Admission(
+                        RenderLane::read(&mut r)?,
+                        match r.u8()? {
+                            0 => RenderAdmission::Armed,
+                            1 => RenderAdmission::Rejected,
+                            2 => RenderAdmission::NextLaunchRequired,
+                            3 => RenderAdmission::Released,
+                            _ => return Err(bad()),
+                        },
+                    ),
+                    1 => {
+                        let (
+                            submit_sequence,
+                            image_index,
+                            fragment_width,
+                            fragment_height,
+                            covered_draws,
+                        ) = (r.nonzero()?, r.u32()?, r.u32()?, r.u32()?, r.u32()?);
+                        if !matches!((fragment_width, fragment_height), (2, 1) | (1, 2))
+                            || covered_draws == 0
+                        {
+                            return Err(bad());
+                        }
+                        RenderReply::Shaded {
+                            submit_sequence,
+                            image_index,
+                            fragment_width,
+                            fragment_height,
+                            covered_draws,
+                        }
+                    }
+                    2 => {
+                        let (present_sequence, target_fps, waited_ns, interval_ns, present_result) = (
+                            r.nonzero()?,
+                            r.u32()?,
+                            r.nonzero()?,
+                            r.nonzero()?,
+                            r.u32()? as i32,
+                        );
+                        let call_duration_ns = r.u64()?;
+                        let per_chain_result = if r.bool()? {
+                            Some(r.u32()? as i32)
+                        } else {
+                            None
+                        };
+                        if !per_chain_result.is_none_or(|v| matches!(v, 0 | 1000001003))
+                            || !matches!(present_result, 0 | 1000001003)
+                            || target_fps == 0
+                            || !supported_target(RenderLane::FramePacing, target_fps)
+                        {
+                            return Err(bad());
+                        }
+                        RenderReply::Paced {
+                            present_sequence,
+                            target_fps,
+                            waited_ns,
+                            interval_ns,
+                            present_result,
+                            call_duration_ns,
+                            per_chain_result,
+                        }
+                    }
+                    _ => return Err(bad()),
+                };
+                r.end()?;
+                FromGame::RenderReply(t, reply)
+            }
+
             RESIZE => FromGame::Resize { width: r.u32()?, height: r.u32()? },
             OPENED => FromGame::Opened(r.u8()? != 0),
             INPUT => {
@@ -348,6 +652,9 @@ impl ToGame {
             ToGame::SetOpen(_) => 2,
             ToGame::Config { .. } => 11,
             ToGame::TakeScreenshot => 1,
+            ToGame::RenderChallenge { .. } => 13,
+            ToGame::RenderWelcome(_) => 9,
+            ToGame::RenderRequest { .. } => 46,
         };
         let mut w = W(Vec::with_capacity(capacity));
         match self {
@@ -398,6 +705,28 @@ impl ToGame {
                 w.u32(*overlay_vk);
                 w.u8(*shot_mods);
                 w.u32(*shot_vk);
+            }
+            ToGame::RenderChallenge {
+                host_pid,
+                connection,
+            } => {
+                w.u8(RENDER_CHALLENGE);
+                w.u32(*host_pid);
+                w.u64(*connection);
+            }
+            ToGame::RenderWelcome(c) => {
+                w.u8(RENDER_WELCOME);
+                w.u64(*c);
+            }
+            ToGame::RenderRequest {
+                ticket,
+                lane,
+                target,
+            } => {
+                w.u8(RENDER_REQUEST);
+                ticket.write(&mut w);
+                w.u8(*lane as u8);
+                w.u32(*target);
             }
             ToGame::TakeScreenshot => {
                 w.u8(TAKE_SCREENSHOT);
@@ -457,6 +786,37 @@ impl ToGame {
                 shot_mods: r.u8()?,
                 shot_vk: r.u32()?,
             },
+            RENDER_CHALLENGE => {
+                let host_pid = r.u32()?;
+                let connection = r.nonzero()?;
+                r.end()?;
+                if host_pid == 0 {
+                    return Err(bad());
+                }
+                ToGame::RenderChallenge {
+                    host_pid,
+                    connection,
+                }
+            }
+            RENDER_WELCOME => {
+                let c = r.nonzero()?;
+                r.end()?;
+                ToGame::RenderWelcome(c)
+            }
+            RENDER_REQUEST => {
+                let ticket = RenderTicket::read(&mut r)?;
+                let lane = RenderLane::read(&mut r)?;
+                let target = r.u32()?;
+                r.end()?;
+                if !supported_target(lane, target) {
+                    return Err(bad());
+                }
+                ToGame::RenderRequest {
+                    ticket,
+                    lane,
+                    target,
+                }
+            }
             TAKE_SCREENSHOT => ToGame::TakeScreenshot,
             _ => return Err(bad()),
         })
@@ -487,6 +847,154 @@ pub fn read_message(r: &mut impl Read) -> io::Result<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn versioned_layer_preserves_legacy_hello_and_never_upgrades_unknown_versions() {
+        use super::*;
+        let legacy = FromGame::Hello {
+            token: "fixture".into(),
+            pid: 17,
+            width: 32,
+            height: 32,
+        };
+        let new = FromGame::LayerHello {
+            token: "fixture".into(),
+            pid: 17,
+            width: 32,
+            height: 32,
+        };
+        let mut body = new.encode();
+        assert_eq!(body[..body.len() - 4], legacy.encode());
+        assert_eq!(FromGame::decode(&body).unwrap(), new);
+        *body.last_mut().unwrap() = 2;
+        assert_eq!(FromGame::decode(&body).unwrap(), legacy);
+        assert_eq!(FromGame::Fps(50).encode(), [5, 50, 0, 0, 0]);
+    }
+    #[test]
+    fn strict_native_protocol_refuses_unscoped_or_incomplete_proof() {
+        use super::*;
+        let t = RenderTicket {
+            connection_generation: 5,
+            launch_generation: 7,
+            output_generation: 11,
+            chain_generation: 13,
+            request_id: 17,
+        };
+        for (lane, target) in [
+            (RenderLane::HalfRate, 1),
+            (RenderLane::FramePacing, 0),
+            (RenderLane::FramePacing, 45),
+        ] {
+            let m = ToGame::RenderRequest {
+                ticket: t,
+                lane,
+                target,
+            };
+            assert_eq!(ToGame::decode(&m.encode()).unwrap(), m);
+            let mut trailing = m.encode();
+            trailing.push(0);
+            assert!(ToGame::decode(&trailing).is_err());
+        }
+        for t in [
+            RenderTicket { request_id: 0, ..t },
+            RenderTicket {
+                chain_generation: 0,
+                ..t
+            },
+            RenderTicket {
+                launch_generation: 0,
+                ..t
+            },
+        ] {
+            assert!(
+                ToGame::decode(
+                    &ToGame::RenderRequest {
+                        ticket: t,
+                        lane: RenderLane::HalfRate,
+                        target: 1
+                    }
+                    .encode()
+                )
+                .is_err()
+            );
+        }
+        assert!(
+            ToGame::decode(
+                &ToGame::RenderRequest {
+                    ticket: t,
+                    lane: RenderLane::FramePacing,
+                    target: 121
+                }
+                .encode()
+            )
+            .is_err()
+        );
+        let shaded = |count| {
+            FromGame::RenderReply(
+                t,
+                RenderReply::Shaded {
+                    submit_sequence: 1,
+                    image_index: 0,
+                    fragment_width: 2,
+                    fragment_height: 1,
+                    covered_draws: count,
+                },
+            )
+        };
+        let paced = |result, waited| {
+            FromGame::RenderReply(
+                t,
+                RenderReply::Paced {
+                    present_sequence: 2,
+                    target_fps: 30,
+                    waited_ns: waited,
+                    interval_ns: 33_333_333,
+                    present_result: result,
+                    call_duration_ns: 9,
+                    per_chain_result: None,
+                },
+            )
+        };
+        assert_eq!(FromGame::decode(&shaded(4).encode()).unwrap(), shaded(4));
+        assert_eq!(
+            FromGame::decode(&paced(0, 100).encode()).unwrap(),
+            paced(0, 100)
+        );
+        for m in [shaded(0), paced(-4, 100), paced(0, 0)] {
+            assert!(FromGame::decode(&m.encode()).is_err());
+        }
+        let bad_chain = FromGame::RenderReply(
+            t,
+            RenderReply::Paced {
+                present_sequence: 4,
+                target_fps: 45,
+                waited_ns: 1,
+                interval_ns: 22_222_222,
+                call_duration_ns: 10,
+                present_result: 0,
+                per_chain_result: Some(-4),
+            },
+        );
+        assert!(FromGame::decode(&bad_chain.encode()).is_err());
+        let challenge = ToGame::RenderChallenge {
+            host_pid: 17,
+            connection: 19,
+        };
+        assert_eq!(ToGame::decode(&challenge.encode()).unwrap(), challenge);
+        assert!(
+            ToGame::decode(
+                &ToGame::RenderChallenge {
+                    host_pid: 0,
+                    connection: 19
+                }
+                .encode()
+            )
+            .is_err()
+        );
+        let mut unknown = shaded(1).encode();
+        unknown.pop();
+        assert!(FromGame::decode(&unknown).is_err());
+    }
+
     #[test]
     fn overlay_address_under_proton() {
         assert_eq!(super::pipe_name(r"\\.\pipe\steaminrust-1-ab"), r"\\.\pipe\steaminrust-1-ab-overlay");

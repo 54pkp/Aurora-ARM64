@@ -908,59 +908,640 @@ impl GamePluginWrappers {
     }
 }
 
-/// One grant per observed state revision. All copies share a single consumption bit.
-/// The candidate is never persisted or trusted from user options; HUD equality still
-/// requires the actual observed GameStarted revision, not merely this projection.
+/// One grant per observed state revision. All copies share a claim state.
 #[derive(Clone, Debug)]
 pub(crate) struct LaunchGeneration {
+    owner: model::SteamId,
+    login: u64,
     app: AppId,
+    base_revision: u64,
     revision: u64,
-    available: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    claim: std::sync::Arc<std::sync::atomic::AtomicU8>,
 }
+
+const LAUNCH_AVAILABLE: u8 = 0;
+const LAUNCH_CLAIMED: u8 = 1;
+const LAUNCH_RETIRED: u8 = 2;
 
 impl PartialEq for LaunchGeneration {
     fn eq(&self, other: &Self) -> bool {
-        self.app == other.app && self.revision == other.revision && std::sync::Arc::ptr_eq(&self.available, &other.available)
+        std::sync::Arc::ptr_eq(&self.claim, &other.claim)
     }
 }
 impl Eq for LaunchGeneration {}
 
 #[derive(Default)]
 pub(crate) struct LaunchGenerations {
-    observed: Option<(model::SteamId, u64)>,
+    observed: Option<(model::SteamId, u64, u64)>,
     pending: Option<LaunchGeneration>,
 }
 
 impl LaunchGenerations {
     pub(crate) fn observe(&mut self, owner: model::SteamId, revision: u64) {
-        let scope = (owner != 0).then_some((owner, revision));
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let login = managed_render_launch::observed_login(owner, revision);
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let login = 0;
+        let scope = (owner != 0).then_some((owner, login, revision));
         if self.observed != scope {
-            if let Some(old) = self.pending.take() { old.available.store(false, std::sync::atomic::Ordering::Release); }
+            if let Some(old) = self.pending.take() {
+                old.claim.store(LAUNCH_RETIRED, std::sync::atomic::Ordering::Release);
+            }
             self.observed = scope;
         }
     }
 
     pub(crate) fn grant(&mut self, app: AppId) -> Option<LaunchGeneration> {
-        let (_, base) = self.observed?;
+        use std::sync::atomic::Ordering;
+        let (owner, login, base_revision) = self.observed?;
+        let revision = base_revision.checked_add(1)?;
         if app == 0 { return None; }
-        // A different requested app may replace an unused proposal, but never mint
-        // a second child for a revision already stamped at spawn.
-        if self.pending.as_ref().is_some_and(|g| g.app != app
-            && g.available.swap(false, std::sync::atomic::Ordering::AcqRel)) { self.pending = None; }
-        let grant = self.pending.get_or_insert_with(|| LaunchGeneration { app, revision: base.wrapping_add(1),
-            available: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)) });
-        (grant.app == app).then(|| grant.clone())
+        if self.pending.as_ref().is_some_and(|g| {
+            g.claim.load(Ordering::Acquire) == LAUNCH_RETIRED ||
+                g.app != app && g.claim.compare_exchange(
+                    LAUNCH_AVAILABLE, LAUNCH_RETIRED, Ordering::AcqRel, Ordering::Acquire,
+                ).is_ok()
+        }) {
+            self.pending = None;
+        }
+        let grant = self.pending.get_or_insert_with(|| LaunchGeneration {
+            owner, login, app, base_revision, revision,
+            claim: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(LAUNCH_AVAILABLE)),
+        });
+        let grant = (grant.app == app).then(|| grant.clone())?;
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        managed_render_launch::note_issued(&grant);
+        Some(grant)
     }
 }
 
-fn bind_launch_generation(cmd: &mut Command, app: AppId, grant: Option<&LaunchGeneration>) {
+fn bind_launch_generation<'a>(
+    cmd: &mut Command, app: AppId, grant: Option<&'a LaunchGeneration>,
+) -> Option<&'a LaunchGeneration> {
+    use std::sync::atomic::Ordering;
     const KEY: &str = "AURORA_LAUNCH_REVISION";
-    // Only the child command is modified, after user options/wrappers are assembled.
-    // Strip a stale inherited or explicit value even on paths without a trustworthy grant.
+    // The marker remains a child hint, never proof of authority.
     cmd.env_remove(KEY);
-    if let Some(grant) = grant.filter(|g| g.app == app && app != 0)
-        && grant.available.swap(false, std::sync::atomic::Ordering::AcqRel) {
-        cmd.env(KEY, grant.revision.to_string());
+    let grant = grant.filter(|g| g.app == app && app != 0)?;
+    grant.claim.compare_exchange(
+        LAUNCH_AVAILABLE, LAUNCH_CLAIMED, Ordering::AcqRel, Ordering::Acquire,
+    ).ok()?;
+    cmd.env(KEY, grant.revision.to_string());
+    Some(grant)
+}
+
+fn spawn_tracked_render_child(
+    cmd: &mut Command,
+    app: AppId,
+    grant: Option<&LaunchGeneration>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    origin: &managed_render_launch::CommandOrigin,
+) -> std::io::Result<Child> {
+    let claimed = bind_launch_generation(cmd, app, grant);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let policy = claimed.and_then(|_| {
+        odin_display::is_dedicated_wayland_session()
+            .then(|| origin.classify(cmd, |key| std::env::var_os(key))).flatten()
+    });
+    match cmd.spawn() {
+        Ok(child) => {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if let (Some(grant), Some(policy)) = (claimed, policy) {
+                managed_render_launch::record_spawn(grant, child.id(), policy);
+            }
+            Ok(child)
+        }
+        Err(e) => {
+            if let Some(grant) = claimed {
+                grant.claim.store(LAUNCH_RETIRED, std::sync::atomic::Ordering::Release);
+            }
+            Err(e)
+        }
+    }
+}
+
+/// Runtime eligibility for the compositor-authenticated foreground peer.
+/// The result is (no frame generation, no external frame limiter), not an
+/// execution receipt. Unknown or out-of-scope is always None.
+pub fn managed_render_policy(
+    owner: u64, login: u64, app: AppId, playing_revision: u64, peer_pid: u32, peer_start_ticks: u64,
+) -> Option<(bool, bool)> {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        managed_render_launch::policy(owner, login, app, playing_revision, peer_pid, peer_start_ticks)
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    {
+        let _ = (owner, login, app, playing_revision, peer_pid, peer_start_ticks);
+        None
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub fn observe_managed_render_launch(
+    before: (u64, u64, Option<AppId>, u64),
+    state: &crate::State,
+    event: &crate::Event,
+    confirmed_start: bool,
+    transport_resumed: bool,
+) {
+    managed_render_launch::observe(before, state, event, confirmed_start, transport_resumed);
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+mod managed_render_launch {
+    use super::{AppId, Command, LaunchGeneration, Path, is_env_name};
+    use std::ffi::{OsStr, OsString};
+
+    type Policy = (bool, bool);
+
+    // Only keep the structural boundary, not a copy of the game's arguments.
+    pub(super) struct CommandOrigin {
+        uses_proton: bool,
+        program: OsString,
+        arg_count: usize,
+    }
+
+    const POLICY_ENV: &[&str] = &[
+        "DISABLE_LSFG_SGSR", "DISABLE_LSFG_VK", "ENABLE_LSFG_VK", "ENABLE_LSFG",
+        "ENABLE_SGSR", "ENABLE_LSFG_SGSR", "LSFG_PROCESS", "LSFG_MULTIPLIER",
+        "DISABLE_VELA", "ENABLE_VELA", "VELA_ENABLED", "VELA_FRAMEGEN", "VELA_MODE",
+        "MANGOHUD", "MANGOHUD_CONFIG", "MANGOHUD_CONFIGFILE", "MANGOHUD_PRESETSFILE",
+        "DXVK_FRAME_RATE", "DXVK_CONFIG", "DXVK_CONFIG_FILE", "PROTON_USE_WINED3D",
+        "LD_PRELOAD", "VK_INSTANCE_LAYERS", "VK_LOADER_LAYERS_ENABLE",
+    ];
+
+    impl CommandOrigin {
+        pub(super) fn of(cmd: &Command, uses_proton: bool) -> Self {
+            Self { uses_proton, program: cmd.get_program().to_owned(), arg_count: cmd.get_args().len() }
+        }
+
+        pub(super) fn classify(
+            &self, cmd: &Command, inherited: impl Fn(&str) -> Option<OsString>,
+        ) -> Option<Policy> {
+            let mut env = std::collections::BTreeMap::<&str, OsString>::new();
+            for &key in POLICY_ENV {
+                let value = match cmd.get_envs().find(|(k, _)| *k == OsStr::new(key)) {
+                    Some((_, value)) => value.map(OsStr::to_owned),
+                    None => inherited(key),
+                };
+                if let Some(value) = value { env.insert(key, value); }
+            }
+            let mut argv = std::iter::once(cmd.get_program()).chain(cmd.get_args());
+            let outer = cmd.get_args().len().checked_sub(self.arg_count)?;
+            let words: Vec<_> = argv.by_ref().take(outer).map(OsStr::to_str).collect::<Option<_>>()?;
+            if argv.next()? != self.program.as_os_str() { return None; }
+            let mut words = words.as_slice();
+            let (mut lsfg_wrapper, mut vela_wrapper, mut hud_wrapper) = (false, false, false);
+            while let Some((&program, rest)) = words.split_first() {
+                words = rest;
+                match program {
+                    "/usr/bin/systemd-run" => {
+                        // The generated scope wrapper never mutates child env.
+                        let ["--user", "--scope", "--slice=app.slice", "--quiet", "--collect",
+                            "--expand-environment=no", unit, desc, "--", next @ ..] = words else { return None };
+                        if !unit.starts_with("--unit=app-aurora-game") || !unit.ends_with(".scope")
+                            || !desc.starts_with("--description=Aurora game ") { return None; }
+                        words = next;
+                    }
+                    "/usr/bin/bwrap" | "/bin/bwrap" => {
+                        // Only the built-in Linux guest steamclient shadow; an
+                        // arbitrary namespace wrapper may change the environment.
+                        let ["--dev-bind", "/", "/", "--ro-bind", src, dst, "--", next @ ..] = words else {
+                            return None;
+                        };
+                        if !src.ends_with("/steamclient.so") || !dst.ends_with("/sdk64/steamclient.so") {
+                            return None;
+                        }
+                        words = next;
+                    }
+                    "env" | "/usr/bin/env" | "/bin/env" => {
+                        while let Some((&arg, tail)) = words.split_first() {
+                            match arg {
+                                "--" => { words = tail; break; }
+                                "-i" | "--ignore-environment" | "-" => env.clear(),
+                                "-u" | "--unset" => {
+                                    let (&key, rest) = tail.split_first()?;
+                                    if !is_env_name(key) { return None; }
+                                    env.remove(key);
+                                    words = rest;
+                                    continue;
+                                }
+                                a if a.starts_with("--unset=") || a.starts_with("-u") => {
+                                    let key = a.strip_prefix("--unset=").or_else(|| a.strip_prefix("-u"))?;
+                                    if !is_env_name(key) { return None; }
+                                    env.remove(key);
+                                }
+                                a if a.starts_with('-') => return None,
+                                _ => break,
+                            }
+                            words = tail;
+                        }
+                        while let Some((&arg, rest)) = words.split_first() {
+                            let Some((name, value)) = arg.split_once('=') else { break };
+                            if !is_env_name(name) { return None; }
+                            if let Some(&key) = POLICY_ENV.iter().find(|&&key| key == name) {
+                                env.insert(key, OsString::from(value));
+                            }
+                            words = rest;
+                        }
+                    }
+                    "/usr/bin/armada-run" | "/usr/libexec/armada/armada-game-launch"
+                    | "/usr/bin/gamemoderun" | "/usr/bin/odin3-npu-run" | "/usr/bin/npu-run" => (),
+                    "/usr/bin/lsfg-vk" | "/bin/lsfg-vk" => lsfg_wrapper = true,
+                    "/usr/bin/vela" | "/usr/bin/vela-run" | "/usr/bin/vela-launch"
+                    | "/bin/vela" | "/bin/vela-run" | "/bin/vela-launch" => vela_wrapper = true,
+                    "/usr/bin/mangohud" | "/bin/mangohud" => {
+                        hud_wrapper = true;
+                        if let ["--dlsym", tail @ ..] = words { words = tail; }
+                    }
+                    _ => return None,
+                }
+            }
+            if env.values().any(|v| v.to_str().is_none()) { return None; }
+            let get = |key: &str| env.get(key).and_then(|v| v.to_str()).map(str::trim).unwrap_or("");
+            let switch = |key: &str| match get(key).to_ascii_lowercase().as_str() {
+                "" => Some(None),
+                "1" | "true" | "yes" | "on" => Some(Some(true)),
+                "0" | "false" | "no" | "off" => Some(Some(false)),
+                _ => None,
+            };
+            let flags = |keys: &[&str]| {
+                keys.iter().try_fold(false, |any,key| Some(switch(*key)? == Some(true) || any))
+            };
+            let layer = |needle: &str| {
+                ["LD_PRELOAD", "VK_INSTANCE_LAYERS", "VK_LOADER_LAYERS_ENABLE"].iter().any(|key| {
+                    get(key).split([':', ',', ';', ' ']).any(|v| {
+                        Path::new(v).file_name().and_then(OsStr::to_str)
+                            .is_some_and(|n| n.to_ascii_lowercase().contains(needle))
+                    })
+                })
+            };
+            let lsfg_disabled = [switch("DISABLE_LSFG_SGSR")?, switch("DISABLE_LSFG_VK")?];
+            let vela_disabled = switch("DISABLE_VELA")?;
+            let lsfg = lsfg_wrapper || layer("lsfg") || lsfg_disabled.contains(&Some(false))
+                || flags(&["ENABLE_LSFG", "ENABLE_LSFG_VK", "ENABLE_SGSR", "ENABLE_LSFG_SGSR"])?
+                || !get("LSFG_PROCESS").is_empty()
+                || match get("LSFG_MULTIPLIER") {
+                    "" => false,
+                    val => val.parse::<u32>().ok()? > 1,
+                };
+            let mode = get("VELA_MODE").to_ascii_lowercase();
+            let vela = vela_wrapper || layer("vela") || vela_disabled == Some(false)
+                || flags(&["ENABLE_VELA", "VELA_ENABLED", "VELA_FRAMEGEN"])?
+                || !matches!(mode.as_str(), "" | "0" | "false" | "off" | "none" | "disabled");
+            if (lsfg && lsfg_disabled.contains(&Some(true))) || (vela && vela_disabled == Some(true)) {
+                return None;
+            }
+            if lsfg || vela { return Some((false, false)); }
+
+            let hud_flag = switch("MANGOHUD")?;
+            let hud_forced = hud_wrapper || layer("mangohud");
+            if hud_flag == Some(false) && hud_forced { return None; }
+            let hud = hud_forced || hud_flag == Some(true);
+            let dxvk = self.uses_proton && switch("PROTON_USE_WINED3D")? != Some(true);
+            let dxvk_rate = match (dxvk, get("DXVK_FRAME_RATE")) {
+                (true, rate) if !rate.is_empty() => rate.parse::<u32>().ok()? > 0,
+                _ => false, // The native route cannot consume this DXVK hint.
+            };
+            if dxvk_rate { return Some((true, false)); }
+            if dxvk && (!get("DXVK_CONFIG_FILE").is_empty() || !get("DXVK_CONFIG").is_empty()) {
+                // Do not read a private config or infer it has no override.
+                return None;
+            }
+            if hud {
+                if !get("MANGOHUD_CONFIGFILE").is_empty() || !get("MANGOHUD_PRESETSFILE").is_empty() {
+                    return None;
+                }
+                let mut fps_limit = None;
+                for (key, value) in get("MANGOHUD_CONFIG").split(',').filter_map(|v| v.split_once('=')) {
+                    if key.trim() != "fps_limit" { continue; }
+                    if fps_limit.is_some() { return None; }
+                    fps_limit = Some(value.split('+').try_fold(false, |active, token| {
+                        Some(token.trim().parse::<u32>().ok()? > 0 || active)
+                    })?);
+                }
+                // No inline cap statement is not evidence about MangoHud's own config.
+                return Some((true, !fps_limit?));
+            }
+            Some((true, true))
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct View { owner: u64, login: u64, playing: Option<AppId>, revision: u64 }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) struct Process { pid: u32, birth: u64, parent: u32, uid: u32 }
+
+    // Read only pid, parent, birth and ownership, never cmdline/environ.
+    fn stat_identity(line: &str, pid: u32, uid: u32) -> Option<Process> {
+        let (header, tail) = line.rsplit_once(')')?;
+        let (stat_pid, _) = header.split_once('(')?;
+        if pid <= 1 || stat_pid.trim().parse::<u32>().ok()? != pid { return None; }
+        let mut fields = tail.split_whitespace();
+        if matches!(fields.next()?, "Z" | "X" | "x") { return None; }
+        let parent = fields.next()?.parse().ok()?;
+        let birth = fields.nth(17)?.parse().ok()?;
+        (birth != 0).then_some(Process { pid, parent, birth, uid })
+    }
+
+    fn in_lineage(root: Process, pid: u32, birth: u64, read: impl Fn(u32) -> Option<Process>) -> bool {
+        if pid <= 1 || birth == 0 { return false; }
+        let Some(mut node) = read(pid).filter(|p| p.birth == birth && p.uid == root.uid) else { return false; };
+        let mut visited = [None; 32];
+        for depth in 0..visited.len() {
+            visited[depth] = Some(node);
+            if node.pid == root.pid {
+                return node.birth == root.birth
+                    && visited[..=depth].iter().flatten().all(|p| read(p.pid) == Some(*p));
+            }
+            if node.parent <= 1 || node.parent == node.pid { return false; }
+            let Some(parent) = read(node.parent).filter(|p| p.uid == root.uid && p.birth <= node.birth) else { return false; };
+            node = parent;
+        }
+        false
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct Ticket { expected: View, base: u64, root: Process, policy: Policy }
+
+    struct Book {
+        view: Option<View>,
+        retired_session: Option<(u64, u64)>,
+        issued: Option<LaunchGeneration>,
+        pending: Option<Ticket>,
+        active: Option<Ticket>,
+    }
+
+    impl Book {
+        const fn new() -> Self {
+            Self { view: None, retired_session: None, issued: None, pending: None, active: None }
+        }
+        fn forget_grant(&mut self) {
+            if let Some(grant) = self.issued.take() {
+                grant.claim.store(super::LAUNCH_RETIRED, std::sync::atomic::Ordering::Release);
+            }
+        }
+        fn issue(&mut self, grant: &LaunchGeneration) {
+            let Some(view) = self.view else { return; };
+            if grant.login == 0 || view.owner != grant.owner || view.login != grant.login
+                || view.revision != grant.base_revision || self.pending.is_some()
+                || grant.claim.load(std::sync::atomic::Ordering::Acquire) == super::LAUNCH_RETIRED {
+                return;
+            }
+            if self.issued.as_ref() != Some(grant) {
+                self.forget_grant();
+                self.issued = Some(grant.clone());
+            }
+        }
+        fn register(&mut self, grant: &LaunchGeneration, root: Process, policy: Policy) {
+            let Some(view) = self.view else { return; };
+            if self.issued.as_ref() != Some(grant) || grant.login == 0
+                || view.owner != grant.owner || view.login != grant.login
+                || view.revision != grant.base_revision || self.pending.is_some() {
+                return;
+            }
+            self.pending = Some(Ticket {
+                expected: View { playing: Some(grant.app), revision: grant.revision, ..view },
+                base: grant.base_revision, root, policy,
+            });
+        }
+        fn advance(&mut self, before: View, after: Option<View>, started: Option<AppId>, cancelled: Option<AppId>, reset: bool) {
+            if reset && before.owner != 0 && before.login != 0 {
+                self.retired_session = Some((before.owner, before.login));
+            }
+            let after = after.filter(|v| self.retired_session != Some((v.owner, v.login)));
+            if reset || self.view != Some(before) {
+                self.pending = None;
+                self.active = None;
+                self.forget_grant();
+            }
+            if let Some(ticket) = self.pending {
+                if started == ticket.expected.playing && after == Some(ticket.expected) && before.revision == ticket.base {
+                    self.active = self.pending.take();
+                } else if after != Some(before) || cancelled == ticket.expected.playing
+                    || started.is_some() {
+                    self.pending = None;
+                }
+            }
+            if reset || after != Some(before) || started.is_some()
+                || self.issued.as_ref().is_some_and(|g| cancelled == Some(g.app)) {
+                self.forget_grant();
+            }
+            self.active = self.active.filter(|ticket| after == Some(ticket.expected));
+            self.view = after;
+        }
+        fn retire(&mut self, root: Process) {
+            let not_same = |t: &Ticket| (t.root.pid, t.root.birth) != (root.pid, root.birth);
+            if self.pending.is_some_and(|t| !not_same(&t)) {
+                self.pending = None;
+                self.forget_grant();
+            }
+            self.active = self.active.filter(not_same);
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn result(proton: bool, cmd: &Command, base: &Command) -> Option<Policy> {
+            CommandOrigin::of(base, proton).classify(cmd, |_| None)
+        }
+
+        #[test]
+        fn w19_render_launch_uses_route_and_final_wrapper_boundary() {
+            let mut base = Command::new("/fixture/game");
+            base.args(["vela", "ENABLE_LSFG=1"]).env("MANGOHUD", "0").env("DXVK_FRAME_RATE", "40");
+            assert_eq!(result(false, &base, &base), Some((true, true)));
+            assert_eq!(result(true, &base, &base), Some((true, false)));
+            base.env("PROTON_USE_WINED3D", "1");
+            assert_eq!(result(true, &base, &base), Some((true, true)));
+            let fake = |program| {
+                let mut cmd = Command::new(program);
+                cmd.arg(base.get_program()).args(base.get_args());
+                cmd
+            };
+            assert_eq!(result(false, &fake("/usr/bin/armada-run"), &base), Some((true, true)));
+            assert_eq!(result(false, &fake("/tmp/unverified-wrapper"), &base), None);
+            assert_eq!(result(false, &fake("/usr/bin/lsfg-vk"), &base), Some((false, false)));
+            let mut modal = fake("/usr/bin/mangohud");
+            modal.env("MANGOHUD_CONFIG", "fps_limit=45");
+            assert_eq!(result(false, &modal, &base), Some((true, false)));
+            modal.env("MANGOHUD", "0");
+            assert_eq!(result(false, &modal, &base), None);
+        }
+
+        #[test]
+        fn w19_render_launch_obeys_explicit_remove_and_inner_env() {
+            let mut base = Command::new("/fixture/game");
+            base.env_remove("ENABLE_VELA").env("MANGOHUD", "0");
+            let origin = CommandOrigin::of(&base, false);
+            let parent = |name: &str| (name == "ENABLE_VELA").then(|| OsString::from("1"));
+            assert_eq!(origin.classify(&base, parent), Some((true, true)));
+            let mut env = Command::new("/usr/bin/env");
+            env.args(["-u", "DISABLE_VELA", "--", "ENABLE_VELA=1", "/fixture/game"])
+                .env("DISABLE_VELA", "1");
+            assert_eq!(origin.classify(&env, |_| None), Some((false, false)));
+            let mut conflicting = Command::new("/usr/bin/env");
+            conflicting.args(["ENABLE_VELA=1", "DISABLE_VELA=1", "/fixture/game"]);
+            assert_eq!(origin.classify(&conflicting, |_| None), None);
+            let mut reset = Command::new("/usr/bin/env");
+            reset.args(["-i", "MANGOHUD=0", "/fixture/game"]);
+            assert_eq!(origin.classify(&reset, parent), Some((true, true)));
+        }
+
+        fn identity(pid: u32, parent: u32, birth: u64, uid: u32) -> Process {
+            Process { pid, parent, birth, uid }
+        }
+        fn view(owner: u64, login: u64, playing: Option<AppId>, revision: u64) -> View {
+            View { owner, login, playing, revision }
+        }
+        fn grant(v: View, app: AppId) -> LaunchGeneration {
+            LaunchGeneration { owner: v.owner, login: v.login, app, base_revision: v.revision,
+                revision: v.revision + 1, claim: Default::default() }
+        }
+
+        #[test]
+        fn w19_render_launch_rejects_wrong_scope_reconnect_and_stale_exit() {
+            let before = view(17, 30, None, 10);
+            let active = view(17, 30, Some(7), 11);
+            let old = identity(10, 2, 40, 12);
+            let child = identity(10, 2, 90, 12);
+            let mut b = Book::new();
+            b.advance(before, Some(before), None, None, false);
+            b.register(&grant(view(17, 29, None, 10), 7), old, (true, true));
+            assert!(b.pending.is_none());
+            let issued = grant(before, 7);
+            b.issue(&issued);
+            b.register(&grant(before, 7), child, (true, true));
+            assert!(b.pending.is_none()); // Same scope, different immutable claim.
+            b.register(&issued, child, (true, true));
+            assert!(b.active.is_none());
+            b.retire(old);
+            assert!(b.pending.is_some());
+            b.advance(before, Some(active), Some(7), None, false);
+            assert_eq!(b.active.unwrap().root, child);
+            b.advance(active, Some(active), None, None, true);
+            assert!(b.active.is_none());
+            b.advance(active, Some(active), Some(7), None, false);
+            assert!(b.view.is_none() && b.active.is_none());
+
+            let logged_again = view(17, 31, None, 12);
+            b.advance(active, Some(logged_again), None, None, false);
+            b.register(&grant(before, 7), old, (true, true));
+            assert!(b.pending.is_none());
+            let retry = grant(logged_again, 7);
+            b.issue(&retry);
+            b.register(&retry, child, (true, true));
+            assert!(b.pending.is_some());
+            b.advance(logged_again, Some(logged_again), None, Some(7), false);
+            assert!(b.pending.is_none() && b.active.is_none());
+            assert_eq!(retry.claim.load(std::sync::atomic::Ordering::Acquire), super::super::LAUNCH_RETIRED);
+        }
+
+        #[test]
+        fn w19_render_launch_requires_live_same_uid_birth_and_strict_lineage() {
+            let root = identity(10, 3, 7, 100);
+            let middle = identity(11, 10, 8, 100);
+            let peer = identity(12, 11, 9, 100);
+            let read = |pid| [root, middle, peer].into_iter().find(|p| p.pid == pid);
+            assert!(in_lineage(root, 10, 7, read));
+            assert!(in_lineage(root, 12, 9, read));
+            assert!(!in_lineage(root, 12, 10, read));
+            for other in [identity(12, 11, 9, 101), identity(12, 3, 9, 100), identity(12, 11, 6, 100)] {
+                assert!(!in_lineage(root, other.pid, other.birth, |id|
+                    [root, middle, other].into_iter().find(|p| p.pid == id)));
+            }
+            let replaced = identity(10, 3, 8, 100);
+            assert!(!in_lineage(root, 12, 9, |id| [replaced, middle, peer].into_iter().find(|p| p.pid == id)));
+            let stat = format!("12 (spaces ) and parens) S 11 {}9", "0 ".repeat(17));
+            assert_eq!(stat_identity(&stat, 12, 100), Some(peer));
+            assert!(stat_identity(&stat.replace(" S ", " Z "), 12, 100).is_none());
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    static BOOK: super::Mutex<Book> = super::Mutex::new(Book::new());
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn book() -> std::sync::MutexGuard<'static, Book> {
+        BOOK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn process(pid: u32) -> Option<Process> {
+        use std::os::unix::fs::MetadataExt;
+        if pid <= 1 { return None; }
+        let dir = format!("/proc/{pid}");
+        let uid = std::fs::metadata(&dir).ok()?.uid();
+        if uid != unsafe { libc::geteuid() } { return None; }
+        stat_identity(&std::fs::read_to_string(format!("{dir}/stat")).ok()?, pid, uid)
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(super) fn observed_login(owner: u64, revision: u64) -> u64 {
+        book().view.filter(|v| v.owner == owner && v.revision == revision).map_or(0, |v| v.login)
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(super) fn note_issued(grant: &LaunchGeneration) { book().issue(grant); }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(super) fn record_spawn(grant: &LaunchGeneration, child: u32, policy: Policy) {
+        let Some(root) = process(child) else { return; };
+        if grant.claim.load(std::sync::atomic::Ordering::Acquire) == super::LAUNCH_CLAIMED {
+            book().register(grant, root, policy);
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(super) fn tracked_root(app: AppId, pid: u32) -> Option<Process> {
+        let root = process(pid)?;
+        let b = book();
+        [b.pending, b.active].into_iter().flatten().any(|t| t.expected.playing == Some(app)
+            && t.root.pid == root.pid && t.root.birth == root.birth).then_some(root)
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(super) fn retire_root(root: Process) { book().retire(root); }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(super) fn observe(
+        (owner, login, playing, revision): (u64, u64, Option<AppId>, u64),
+        state: &crate::State, event: &crate::Event, confirmed_start: bool, transport_resumed: bool,
+    ) {
+        use crate::{Event, LaunchOutcome};
+        let before = View { owner, login, playing, revision };
+        let after = (state.steam_id != 0 && state.launch_epoch != 0 && state.phase == crate::state::Phase::LoggedIn
+            && !matches!(state.link, crate::Link::Reconnecting { .. })).then_some(View {
+            owner: state.steam_id, login: state.launch_epoch, playing: state.playing, revision: state.playing_revision,
+        });
+        let started = match event {
+            Event::GameStarted { app_id } if confirmed_start && !transport_resumed => Some(*app_id),
+            _ => None,
+        };
+        let cancelled = match event {
+            Event::LaunchCancelled { app_id } => Some(*app_id),
+            Event::LaunchScoped { scope, outcome: outcome @ (LaunchOutcome::Failed(_) | LaunchOutcome::Cancelled) }
+                if state.matches_applied_launch_outcome(scope, outcome) => Some(scope.app_id),
+            _ => None,
+        };
+        let reset = transport_resumed || matches!(event, Event::LoggedOut { .. } | Event::LoginFailed(_)
+            | Event::LoginCancelled | Event::ConnectionError { .. } | Event::Link(crate::Link::Reconnecting { .. }));
+        book().advance(before, after, started, cancelled, reset);
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(super) fn policy(owner: u64, login: u64, app: AppId, revision: u64, pid: u32, birth: u64) -> Option<Policy> {
+        let scope = View { owner, login, playing: Some(app), revision };
+        let ticket = book().active.filter(|t| t.expected == scope)?;
+        // Do not hold the state lock during proc reads. Verify the exact same
+        // ticket is still live before returning the classified policy.
+        if !in_lineage(ticket.root, pid, birth, process) { return None; }
+        let b = book();
+        (b.view == Some(scope) && b.active == Some(ticket)).then_some(ticket.policy)
     }
 }
 
@@ -1328,7 +1909,9 @@ pub fn spawn(
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     args.check_selected_copy(app.app_id, install_dir)?;
     #[allow(unused_mut)]
-    let mut cmd = command(app, install_dir, &opts, &connect, args.controller, &args.user)?;
+    let (mut cmd, _uses_proton) = command(app, install_dir, &opts, &connect, args.controller, &args.user)?;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let origin = managed_render_launch::CommandOrigin::of(&cmd, _uses_proton);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     {
         cmd.env_remove("AURORA_ODIN_SESSION");
@@ -1357,10 +1940,13 @@ pub fn spawn(
     args.check_selected_copy(app.app_id, install_dir)?;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     attach_armada_game_launch_pre_exec(&mut cmd, app.app_id, &opts.wrapper);
-    bind_launch_generation(&mut cmd, app.app_id, args.generation.as_ref());
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     wine_version::recheck(app.app_id, wine_pin.as_ref(), &cmd)?;
-    cmd.spawn().map_err(|e| {
+    spawn_tracked_render_child(
+        &mut cmd, app.app_id, args.generation.as_ref(),
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        &origin,
+    ).map_err(|e| {
         device_emulation::clear_after_exit(app.app_id);
         format!("could not start {}: {e}", app.name)
     })
@@ -1762,7 +2348,11 @@ pub fn spawn_with_steamclient(
         return Err("Private QA prefix initialization is incomplete; not launching the game.".into());
     }
     #[allow(unused_mut)]
-    let mut cmd = command(app, install_dir, &opts, &connect, args.controller, &args.user)?;
+    let (mut cmd, uses_proton) = command(app, install_dir, &opts, &connect, args.controller, &args.user)?;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let origin = managed_render_launch::CommandOrigin::of(&cmd, uses_proton);
+    #[cfg(windows)]
+    let _ = uses_proton;
     let id = app.app_id.to_string();
     let overlay_on = app_overlay_enabled(app.app_id);
     cmd.env(crate::ipc::protocol::ENV_IPC, ipc_env)
@@ -1795,7 +2385,7 @@ pub fn spawn_with_steamclient(
         let plan = linux::plan(app, install_dir)?;
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if private.is_some() { plan.verify_private_game_command(&cmd, app, install_dir)?; }
-        if plan.uses_proton() {
+        if uses_proton {
             let root = local::find_steam_root().ok_or(if STANDALONE_ARM {
                 odin_launch::ROOT
             } else {
@@ -1882,7 +2472,6 @@ pub fn spawn_with_steamclient(
     args.check_selected_copy(app.app_id, install_dir)?;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     attach_armada_game_launch_pre_exec(&mut cmd, app.app_id, &opts.wrapper);
-    bind_launch_generation(&mut cmd, app.app_id, args.generation.as_ref());
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     if let Some(root) = private.as_deref() {
         if odin_launch::private_play_root(app.app_id)?.as_deref() != Some(root) { return Err(odin_launch::PRIVATE_PLAY.into()); }
@@ -1896,7 +2485,11 @@ pub fn spawn_with_steamclient(
     }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     wine_version::recheck(app.app_id, wine_pin.as_ref(), &cmd)?;
-    cmd.spawn().map_err(|e| {
+    spawn_tracked_render_child(
+        &mut cmd, app.app_id, args.generation.as_ref(),
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        &origin,
+    ).map_err(|e| {
         device_emulation::clear_after_exit(app.app_id);
         format!("could not start {}: {e}", app.name)
     })
@@ -3086,7 +3679,7 @@ fn command(
     connect: &[String],
     _controller: u8,
     user_launch_options: &str,
-) -> Result<Command, String> {
+) -> Result<(Command, bool), String> {
     #[cfg(not(windows))]
     {
         if odin_launch::private_play_root(app.app_id)?.is_some() {
@@ -3101,7 +3694,7 @@ fn command(
             odin_display::apply(&mut cmd, app, install_dir, &plan, opts, _controller);
         }
         cmd.args(&opts.args).args(connect);
-        return Ok(cmd);
+        return Ok((cmd, plan.uses_proton()));
     }
     #[allow(unreachable_code)]
     let _ = user_launch_options;
@@ -3128,7 +3721,7 @@ fn command(
         .env("SteamAppId", &id)
         .env("SteamGameId", &id)
         .env("SteamOverlayGameId", &id);
-    Ok(cmd)
+    Ok((cmd, false))
 }
 
 fn normalize(p: &str) -> String {
@@ -3418,8 +4011,14 @@ pub(crate) fn wait_in_dir_cancellable(
 ) -> AppId {
     #[cfg(windows)]
     let job = win::JobGuard::attach(&child);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let render_child = managed_render_launch::tracked_root(app_id, child.id());
     let started = Instant::now();
     wait_all_inner(&mut child, started, stop);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if let Some(child) = render_child {
+        managed_render_launch::retire_root(child);
+    }
     #[cfg(windows)]
     {
         let initial_lifetime = started.elapsed();
@@ -4663,7 +5262,9 @@ fn spawn_for_host(
     // Guard the internal host-game entry too; it is not a private launcher.
     refuse_private_external_launch(crate::store::qa_play_active())?;
     let opts = UserOptions::parse(user_args);
-    let mut cmd = command(app, install_dir, &opts, connect, 0, user_args)?;
+    let (mut cmd, _uses_proton) = command(app, install_dir, &opts, connect, 0, user_args)?;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let origin = managed_render_launch::CommandOrigin::of(&cmd, _uses_proton);
     let id = app.app_id.to_string();
     cmd.env("SteamOverlayGameId", &id)
         .env("SteamClientLaunch", "1")
@@ -4681,8 +5282,11 @@ fn spawn_for_host(
     let _ = overlay;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     attach_armada_game_launch_pre_exec(&mut cmd, app.app_id, &opts.wrapper);
-    bind_launch_generation(&mut cmd, app.app_id, generation);
-    cmd.spawn().map_err(|e| {
+    spawn_tracked_render_child(
+        &mut cmd, app.app_id, generation,
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        &origin,
+    ).map_err(|e| {
         device_emulation::clear_after_exit(app.app_id);
         format!("could not start {}: {e}", app.name)
     })
@@ -10970,7 +11574,7 @@ mod dry_run {
             ..Default::default()
         };
         println!("mode: {:?}", super::mode(&app, &dir));
-        let cmd = super::command(&app, &dir, &super::UserOptions::default(), &[], 0, "").expect("a command");
+        let (cmd, _) = super::command(&app, &dir, &super::UserOptions::default(), &[], 0, "").expect("a command");
         println!("program: {}", cmd.get_program().to_string_lossy());
         println!("args: {:?}", cmd.get_args().collect::<Vec<_>>());
         println!("cwd: {:?}", cmd.get_current_dir());

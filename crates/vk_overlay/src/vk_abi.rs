@@ -1116,3 +1116,123 @@ pub struct DeviceDispatch {
     pub cmd_bind_descriptor_sets: PFN_vkCmdBindDescriptorSets,
     pub cmd_draw_indexed: PFN_vkCmdDrawIndexed,
 }
+
+
+// KHR_fragment_shading_rate and core/KHR dynamic rendering and Submit2 ABI.
+// These are initialized/consumed only with their exact structure tags.
+pub const VK_STRUCTURE_TYPE_PIPELINE_FRAGMENT_SHADING_RATE_STATE_CREATE_INFO_KHR: i32 =
+    1_000_226_001;
+pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR: i32 =
+    1_000_226_003;
+pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_KHR: i32 = 1_000_226_004;
+pub const VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO: i32 = 1_000_044_002;
+pub const VK_STRUCTURE_TYPE_RENDERING_INFO: i32 = 1_000_044_000;
+pub const VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO: i32 = 1_000_044_001;
+pub const VK_STRUCTURE_TYPE_SUBMIT_INFO_2: i32 = 1_000_314_004;
+pub const VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO: i32 = 1_000_314_005;
+pub const VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO: i32 = 1_000_314_006;
+pub const VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR: i32 = 0;
+pub const VK_DYNAMIC_STATE_FRAGMENT_SHADING_RATE_KHR: i32 = 1_000_226_000;
+pub const VK_VRS_INCOMPLETE: VkResult = 5;
+pub const VK_VRS_DEVICE_LOST: VkResult = -4;
+
+#[repr(C)]
+pub struct VkPhysicalDeviceFragmentShadingRateFeaturesKHR {
+    pub sType: i32,
+    pub pNext: *mut c_void,
+    pub pipelineFragmentShadingRate: VkBool32,
+    pub primitiveFragmentShadingRate: VkBool32,
+    pub attachmentFragmentShadingRate: VkBool32,
+}
+
+#[repr(C)]
+pub struct VkPhysicalDeviceFragmentShadingRateKHR {
+    pub sType: i32,
+    pub pNext: *mut c_void,
+    pub sampleCounts: VkFlags,
+    pub fragmentSize: VkExtent2D,
+}
+
+#[repr(C)]
+pub struct VkPipelineFragmentShadingRateStateCreateInfoKHR {
+    pub sType: i32,
+    pub pNext: *const c_void,
+    pub fragmentSize: VkExtent2D,
+    pub combinerOps: [i32; 2],
+}
+
+#[repr(C)]
+pub struct VkPipelineRenderingCreateInfo {
+    pub sType: i32,
+    pub pNext: *const c_void,
+    pub viewMask: u32,
+    pub colorAttachmentCount: u32,
+    pub pColorAttachmentFormats: *const i32,
+    pub depthAttachmentFormat: i32,
+    pub stencilAttachmentFormat: i32,
+}
+
+#[repr(C)]
+pub struct VkRenderingAttachmentInfo {
+    pub sType: i32,
+    pub pNext: *const c_void,
+    pub imageView: VkImageView,
+    pub imageLayout: i32,
+    pub resolveMode: VkFlags,
+    pub resolveImageView: VkImageView,
+    pub resolveImageLayout: i32,
+    pub loadOp: i32,
+    pub storeOp: i32,
+    pub clearValue: [u32; 4],
+}
+
+#[repr(C)]
+pub struct VkRenderingInfo {
+    pub sType: i32,
+    pub pNext: *const c_void,
+    pub flags: VkFlags,
+    pub renderArea: VkRect2D,
+    pub layerCount: u32,
+    pub viewMask: u32,
+    pub colorAttachmentCount: u32,
+    pub pColorAttachments: *const VkRenderingAttachmentInfo,
+    pub pDepthAttachment: *const VkRenderingAttachmentInfo,
+    pub pStencilAttachment: *const VkRenderingAttachmentInfo,
+}
+
+#[repr(C)]
+pub struct VkSemaphoreSubmitInfo {
+    pub sType: i32,
+    pub pNext: *const c_void,
+    pub semaphore: VkSemaphore,
+    pub value: u64,
+    pub stageMask: u64,
+    pub deviceIndex: u32,
+}
+
+#[repr(C)]
+pub struct VkCommandBufferSubmitInfo {
+    pub sType: i32,
+    pub pNext: *const c_void,
+    pub commandBuffer: VkCommandBuffer,
+    pub deviceMask: u32,
+}
+
+#[repr(C)]
+pub struct VkSubmitInfo2 {
+    pub sType: i32,
+    pub pNext: *const c_void,
+    pub flags: VkFlags,
+    pub waitSemaphoreInfoCount: u32,
+    pub pWaitSemaphoreInfos: *const VkSemaphoreSubmitInfo,
+    pub commandBufferInfoCount: u32,
+    pub pCommandBufferInfos: *const VkCommandBufferSubmitInfo,
+    pub signalSemaphoreInfoCount: u32,
+    pub pSignalSemaphoreInfos: *const VkSemaphoreSubmitInfo,
+}
+
+pub type PFN_vkGetPhysicalDeviceFragmentShadingRatesKHR = unsafe extern "C" fn(
+    VkPhysicalDevice,
+    *mut u32,
+    *mut VkPhysicalDeviceFragmentShadingRateKHR,
+) -> VkResult;
