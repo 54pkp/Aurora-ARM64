@@ -673,9 +673,34 @@ fn parse_wpctl_vol_block(inner: &str) -> (Option<u8>, bool) {
 // Read-only `pactl list sink-inputs` parser
 // ---------------------------------------------------------------------------
 
+/// The ordered native Pulse gain vector from the same observation as the row.
+/// It stays on the command path rather than changing public mixer or recording
+/// receipts, and a malformed gain does not take away an observed mute.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::bigpicture) struct PulseChannelGains(Vec<(String, u32)>);
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(in crate::bigpicture) struct PulseStreamSample {
+    pub(in crate::bigpicture) streams: Vec<AppAudioStream>,
+    pub(in crate::bigpicture) gains: std::collections::BTreeMap<String, PulseChannelGains>,
+}
+
 /// Parse `pactl list sink-inputs` output into per-app [`AppAudioStream`] entries.
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 pub fn parse_pactl_list_sink_inputs(raw: &str) -> Vec<AppAudioStream> {
+    parse_pulse_streams(raw, false).streams
+}
+
+/// The observed QAM path requires the complete gain shape before offering a
+/// slider. The legacy parser's aggregate observation still serves recording.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(in crate::bigpicture) fn parse_pulse_stream_sample(raw: &str) -> PulseStreamSample {
+    parse_pulse_streams(raw, true)
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn parse_pulse_streams(raw: &str, require_channels: bool) -> PulseStreamSample {
     // A repeated or malformed routing field does not constitute a receipt.
     fn observe<T: Copy + PartialEq>(field: &mut Option<Option<T>>, value: Option<T>) {
         *field = match *field {
@@ -685,6 +710,7 @@ pub fn parse_pactl_list_sink_inputs(raw: &str) -> Vec<AppAudioStream> {
         };
     }
     let mut streams = Vec::new();
+    let mut gains = std::collections::BTreeMap::new();
     let mut seen_serials = std::collections::HashSet::new();
     let mut duplicate_serials = std::collections::HashSet::new();
 
@@ -698,6 +724,8 @@ pub fn parse_pactl_list_sink_inputs(raw: &str) -> Vec<AppAudioStream> {
         let mut client_pid = None;
         let mut secure_pid = None;
         let mut volume_fields = 0_u8;
+        let mut channel_map = None;
+        let mut channel_map_fields = 0_u8;
         let mut volume_buf = String::new();
         let mut in_volume = false;
         let mut app_name = String::new();
@@ -771,6 +799,9 @@ pub fn parse_pactl_list_sink_inputs(raw: &str) -> Vec<AppAudioStream> {
                     "no" => Some(false),
                     _ => None,
                 });
+            } else if let Some(val) = trimmed.strip_prefix("Channel Map:") {
+                channel_map_fields = channel_map_fields.saturating_add(1);
+                channel_map = Some(val);
             } else if let Some(val) = trimmed.strip_prefix("Volume:") {
                 volume_fields = volume_fields.saturating_add(1);
                 volume_buf.clear();
@@ -778,12 +809,22 @@ pub fn parse_pactl_list_sink_inputs(raw: &str) -> Vec<AppAudioStream> {
                 in_volume = true;
             }
         }
-        let observed_volume = (volume_fields == 1
+        let mut observed_volume = (volume_fields == 1
             && volume_buf.split(|c: char| c.is_whitespace() || c == ',' || c == '/')
                 .filter_map(|token| token.strip_suffix('%'))
                 .all(|pct| pct.parse::<u32>().is_ok()))
             .then(|| parse_pactl_volume_pct(&volume_buf))
             .flatten();
+        if require_channels && observed_volume.is_some() {
+            if let Some(channels) = (channel_map_fields <= 1)
+                .then(|| PulseChannelGains::parse(&volume_buf, channel_map))
+                .flatten()
+            {
+                gains.insert(stream_id.to_owned(), channels);
+            } else {
+                observed_volume = None;
+            }
+        }
 
         if app_id.is_none() {
             app_id = extract_steam_app_id_hint(&app_name)
@@ -829,7 +870,79 @@ pub fn parse_pactl_list_sink_inputs(raw: &str) -> Vec<AppAudioStream> {
             stream.pulse_receipt = None;
         }
     }
-    streams
+    PulseStreamSample { streams, gains }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl PulseChannelGains {
+    const NORMAL: u64 = 0x1_0000; // PA_VOLUME_NORM
+    const MAX_CHANNELS: usize = 32; // PA_CHANNELS_MAX
+
+    fn parse(volume: &str, channel_map: Option<&str>) -> Option<Self> {
+        let mut channels: Vec<(String, u32)> = Vec::new();
+        for item in volume.split(',') {
+            let (name, values) = item.trim().split_once(':')?;
+            let name = name.trim();
+            if channels.len() == Self::MAX_CHANNELS
+                || name.is_empty()
+                || name.len() > 32
+                || !name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                || channels.iter().any(|(prior, _)| prior == name)
+            {
+                return None;
+            }
+            let (native, display) = values.split_once('/')?;
+            let (percent, units) = display.split_once('/')?;
+            let native = native.trim().parse::<u32>().ok()?;
+            let percent = percent.trim().strip_suffix('%')?.parse::<u32>().ok()?;
+            if native > u32::MAX / 2
+                || units.trim().is_empty()
+                || u64::from(percent).abs_diff((u64::from(native) * 100 + Self::NORMAL / 2) / Self::NORMAL) > 1
+            {
+                return None;
+            }
+            channels.push((name.to_owned(), native));
+        }
+        if let Some(channel_map) = channel_map {
+            if !channel_map.split(',').map(str::trim).eq(channels.iter().map(|(name, _)| name.as_str())) {
+                return None;
+            }
+        } else if !matches!(channels.as_slice(), [(name, _)] if name == "mono") {
+            // A partial listing must not turn a stereo side into a one-arg
+            // command, which pactl would expand to *all* channels.
+            return None;
+        }
+        Some(Self(channels))
+    }
+
+    /// Apply a common gain multiplier in the original channel-map order, never
+    /// a scalar that flattens balance. The aggregate slider requests a mean
+    /// but the loudest channel sets the bound; the readback owns the displayed
+    /// mean if the cap prevents reaching the exact requested value.
+    pub(in crate::bigpicture) fn command(
+        &self,
+        stream_id: &str,
+        requested: u8,
+        ceiling: u8,
+    ) -> Option<(ArgvCommand, Self)> {
+        let id = validate_stream_id(stream_id).ok()?;
+        let target = u64::from(clamp_volume_to_ceiling(requested.into(), ceiling));
+        let ceiling = u64::from(clamp_safe_volume_ceiling(ceiling)) * Self::NORMAL / 100;
+        let mean = ((target * Self::NORMAL + 50) / 100).min(ceiling);
+        let sum = self.0.iter().map(|(_, v)| u64::from(*v)).sum::<u64>();
+        let peak = self.0.iter().map(|(_, v)| u64::from(*v)).max()?;
+        let total = mean * self.0.len() as u64;
+        let (num, den) = if total * peak > ceiling * sum { (ceiling, peak) } else { (total, sum) };
+        let expected = Self(self.0.iter().map(|(name, value)| {
+            // All channels were genuinely silent, so there is no observed
+            // balance to scale. Start equal instead of guessing a prior mix.
+            let value = if den == 0 { mean } else { (u64::from(*value) * num + den / 2) / den };
+            (name.clone(), value as u32)
+        }).collect());
+        let mut args = vec!["set-sink-input-volume".into(), id.into()];
+        args.extend(expected.0.iter().map(|(_, native)| native.to_string()));
+        Some((ArgvCommand { program: "pactl".into(), args }, expected))
+    }
 }
 
 #[cfg(any(test, target_os = "linux"))]

@@ -213,6 +213,15 @@ impl Panel {
             None => "performance",
         }
     }
+    fn record_before_menu(&mut self, summary: Option<OutputSummary>) {
+        // These counters describe the two seconds before opening the menu.
+        // They can belong to a now-retired output. Never publish as live
+        // HDR/scanout protection; only the scoped feedback broker may do so.
+        self.snapshot = summary.as_ref().and_then(|s| s.view);
+        self.summary = summary;
+        self.counters = None;
+    }
+
     pub(super) fn before(&mut self, rows: &mut DrawerRows<'_>, frame: &Frame<'_>) {
         let _ = self.sync_wake_epoch(crate::odin_resume::recovery::global_wake_epoch());
         if !self.requested {
@@ -231,21 +240,7 @@ impl Panel {
         if let Some((rx, _)) = &mut self.counters {
             match rx.try_recv() {
                 Err(oneshot::error::TryRecvError::Empty) => {}
-                other => {
-                    self.summary = other.unwrap_or(None);
-                    self.snapshot = self.summary.as_ref().and_then(|s| s.view);
-                    // Missing feedback does not prove HDR was switched off. Keep
-                    // the protection latched until the compositor reports SDR.
-                    if let Some(hdr) = self.summary.as_ref().and_then(|s| s.hdr) {
-                        crate::bigpicture::color_pass::set_live_output_hdr_active(hdr);
-                    }
-                    crate::bigpicture::color_pass::set_live_direct_scanout_active(
-                        self.summary.as_ref().is_some_and(|s| {
-                            matches!(s.view, Some(View::Output { confirmed, .. }) if confirmed > 0)
-                        }),
-                    );
-                    self.counters = None;
-                }
+                other => self.record_before_menu(other.unwrap_or(None)),
             }
         }
         let Some(snapshot) = self.snapshot else { return };
@@ -473,6 +468,26 @@ mod tests {
         assert!(notice.contains("Auto-HDR"), "{notice}");
         assert!(!res.auto_hdr_overwritten);
         assert_eq!(res.preserved_auto_hdr, auto_hdr);
+    }
+
+    #[test]
+    fn retired_output_readback_is_kept_only_as_before_menu_history() {
+        let mut panel = Panel::default();
+        panel.record_before_menu(Some(OutputSummary {
+            view: Some(View::Output { frames: 60, confirmed: 54 }),
+            internal_active: false,
+            external_active: true,
+            virtual_active: false,
+            active_connector: Some("HDMI-A-1".into()),
+            refresh_mhz: Some(120_000),
+            hdr: Some(true),
+        }));
+        assert!(matches!(panel.snapshot, Some(View::Output { frames: 60, confirmed: 54 })));
+        assert_eq!(panel.summary().and_then(|s| s.hdr), Some(true));
+        // An absent later result is not a verified transition back to SDR.
+        panel.record_before_menu(None);
+        assert!(panel.snapshot.is_none());
+        assert!(panel.summary().is_none());
     }
 
     #[test]
