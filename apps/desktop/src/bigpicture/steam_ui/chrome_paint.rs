@@ -108,6 +108,19 @@ pub(crate) struct TopBarLayout {
     pub avatar_rect: Rect,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CapsulePhase {
+    Preparing,
+    Network,
+    Disk,
+    Checking,
+    Finishing,
+    Unknown,
+    Paused,
+    Failed,
+    Offline,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum HeaderDownload<'a> {
     #[cfg(test)]
@@ -2111,6 +2124,45 @@ mod footer_flow {
 #[cfg(test)]
 mod chrome_footer_material_tests {
     use super::*;
+
+    #[test]
+    fn w13_download_task_capsule_uses_phase_and_only_measured_progress() {
+        let ctx = egui::Context::default();
+        super::install_chrome_footer_test_fonts(&ctx);
+        let bounds = Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 200.0));
+        let rect = Rect::from_min_size(pos2(20.0, 10.0), vec2(130.0, 42.0));
+        for (phase, expected_icon, shows_amount) in [
+            (CapsulePhase::Network, Some(icons::DOWNLOAD), true),
+            (CapsulePhase::Disk, Some(icons::DRIVES), true),
+            (CapsulePhase::Checking, Some(icons::SEARCH), false),
+            (CapsulePhase::Preparing, Some(icons::CLOCK), false),
+            (CapsulePhase::Finishing, Some(icons::REFRESH), false),
+            (CapsulePhase::Unknown, Some(icons::DOWNLOAD), false),
+            (CapsulePhase::Failed, Some(icons::WARNING), false),
+            (CapsulePhase::Offline, Some(icons::PLUGS), false),
+            (CapsulePhase::Paused, None, false),
+        ] {
+            for supplied in [None, Some((0.42, "42%"))] {
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(bounds), ..Default::default() }, |ui| {
+                    paint_download_capsule(ui.painter(), rect,
+                        HeaderDownload::Task { phase, progress: supplied }, false, 1.0);
+                });
+                out.textures_delta.clear();
+                let rendered = out.shapes.iter().filter_map(|s| match &s.shape {
+                    egui::Shape::Text(text) => Some(text.galley.job.text.as_str()),
+                    _ => None,
+                }).collect::<Vec<_>>();
+                if let Some(icon) = expected_icon {
+                    assert!(rendered.contains(&icon), "phase {phase:?} must paint its own icon");
+                } else {
+                    assert!(rendered.is_empty(), "paused uses its two pause bars, not telemetry");
+                    assert!(out.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Rect(_))).count() >= 3);
+                }
+                assert_eq!(rendered.contains(&"42%"), shows_amount && supplied.is_some(),
+                    "phase {phase:?} must never invent or retain an inappropriate amount");
+            }
+        }
+    }
 
     #[test]
     fn w12_footer_galley_uses_six_text_sizes_and_its_measured_slots() {

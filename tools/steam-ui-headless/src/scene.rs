@@ -447,7 +447,7 @@ impl Scene {
                 search_focused,
                 home_edge_search: home,
                 search_placeholder: tr_for_language(language, "Search games"),
-                download_summary: rich_status.then_some(HeaderDownload::Measured { fraction: 0.42, label: "42%" }),
+                download_summary: rich_status.then_some(HeaderDownload::Task { phase: CapsulePhase::Network, progress: Some((0.42, "42%")) }),
                 download_focused: false,
                 unread_notifications: if rich_status { 9 } else { 1 },
                 bell_focused: rich_status,
@@ -1547,6 +1547,11 @@ mod icons {
     // Same Phosphor codepoints as crates/ui/src/icons.rs.
     pub const SEARCH: &str = "\u{E30C}";
     pub const DOWNLOAD: &str = "\u{E20C}";
+    pub const CLOCK: &str = "\u{E19A}";
+    pub const DRIVES: &str = "\u{E2A0}";
+    pub const WARNING: &str = "\u{E4E0}";
+    pub const REFRESH: &str = "\u{E036}";
+    pub const PLUGS: &str = "\u{EB56}";
     pub const BELL: &str = "\u{E0CE}";
     pub const USER: &str = "\u{E4C2}";
     pub const CONTROLLER: &str = "\u{E26E}";

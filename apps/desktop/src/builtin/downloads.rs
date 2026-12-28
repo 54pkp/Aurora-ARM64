@@ -164,18 +164,8 @@ pub(crate) struct CapsuleWorker {
     pub job: u64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum CapsulePhase {
-    Preparing,
-    Network,
-    Disk,
-    Checking,
-    Finishing,
-    Unknown,
-    Paused,
-    Failed,
-    Offline,
-}
+// The pure presentation phase is shared with the standalone painter.
+pub(crate) use crate::bigpicture::steam_ui::chrome::CapsulePhase;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct CapsuleTransfer {

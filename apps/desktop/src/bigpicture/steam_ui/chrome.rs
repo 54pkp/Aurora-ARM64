@@ -18,7 +18,7 @@ use egui::{
 };
 use i18n::t;
 use ui::{icons, widgets as w};
-use crate::builtin::downloads::{CapsulePhase, CapsuleWorker};
+use crate::builtin::downloads::CapsuleWorker;
 
 use super::super::focus::Place;
 use super::super::input::Press;

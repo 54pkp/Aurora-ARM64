@@ -143,6 +143,11 @@ mod shared_chrome {
         pub const CHECK: &str = "\u{E182}";
         pub const SEARCH: &str = "\u{E30C}";
         pub const DOWNLOAD: &str = "\u{E20C}";
+        pub const CLOCK: &str = "\u{E19A}";
+        pub const DRIVES: &str = "\u{E2A0}";
+        pub const WARNING: &str = "\u{E4E0}";
+        pub const REFRESH: &str = "\u{E036}";
+        pub const PLUGS: &str = "\u{EB56}";
         pub const BELL: &str = "\u{E0CE}";
         pub const USER: &str = "\u{E4C2}";
         pub const CONTROLLER: &str = "\u{E26E}";
