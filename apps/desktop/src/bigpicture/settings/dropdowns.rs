@@ -1214,6 +1214,8 @@ fn w37_listed_long_sheet_reveals_selected_after_shrinking_and_consumes_mixed_con
         dir: Option<Dir>, confirm: bool, raw_move: bool| {
         time += 0.25;
         let mut outcome = None;
+        let mut focused = None;
+        let mut hit = None;
         let mut output = ctx.run_ui(egui::RawInput {
             focused: true, screen_rect: Some(screen), time: Some(time), ..Default::default()
         }, |ui| {
@@ -1229,15 +1231,18 @@ fn w37_listed_long_sheet_reveals_selected_after_shrinking_and_consumes_mixed_con
                     assert_eq!((section, source), (GENERAL, row));
                     pick.map(|(_, index)| index)
                 });
+            // Collect the response and the Focus registration in the same pass.
+            // end_pass swaps egui's pass maps; an out-of-pass read_response can
+            // prefer the old map even when the option was just drawn elsewhere.
+            focused = sheet.focus.current;
+            hit = focused.and_then(|id| ctx.read_response(id)).map(|response| {
+                let (current, _) = sheet.focus.focused().expect("registered current option");
+                assert!(current.contains_rect(response.interact_rect),
+                    "response belongs to the just-presented option, not its pre-reflow geometry");
+                response.interact_rect
+            });
         });
         output.textures_delta.clear();
-        let focused = sheet.focus.current;
-        let hit = focused.and_then(|id| ctx.read_response(id)).map(|response| {
-            let (current, _) = sheet.focus.focused().expect("registered current option");
-            assert!(current.contains_rect(response.interact_rect),
-                "response belongs to the just-presented option, not its pre-reflow geometry");
-            response.interact_rect
-        });
         (outcome, focused, hit)
     };
     assert_eq!(drive(&mut sheet, long, 1.0, true, None, true, false).0, None);
