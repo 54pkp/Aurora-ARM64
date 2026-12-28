@@ -1270,7 +1270,12 @@ pub(crate) fn paint_live_card_decorations(
     // shell must never authorize sampling that card's texture.
     let backdrop = if decor.focused {
         let pass = p.ctx().cumulative_pass_nr();
-        p.ctx().data_mut(|d| d.remove_temp::<FocusedArtBackdrop>(focused_art_backdrop_id(p)))
+        let id = focused_art_backdrop_id(p);
+        p.ctx().data_mut(|d| {
+            let backdrop = d.get_temp::<FocusedArtBackdrop>(id);
+            d.remove::<FocusedArtBackdrop>(id);
+            backdrop
+        })
             .filter(|b| b.pass == pass && b.card == card && b.clip == p.clip_rect() && p.opacity() >= 0.999)
     } else { None };
     let badge_clip = card.intersect(p.clip_rect());
@@ -1810,6 +1815,7 @@ mod tests {
                 // Valid exact same-card paint permits one blur, not another later reuse.
                 paint_recent_card_art(p, card, texture, [600, 450], true);
                 paint_recent_card_decorations(p, card, 1.0, decor());
+                assert!(p.ctx().data(|d| d.get_temp::<FocusedArtBackdrop>(focused_art_backdrop_id(p))).is_none());
                 paint_recent_card_decorations(p, card, 1.0, decor());
                 // Invalid next focused candidate retires any older receipt.
                 paint_recent_card_art(p, card, texture, [600, 450], true);

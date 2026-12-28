@@ -92,13 +92,14 @@ pub(super) fn publish_filter_hint(ui: &Ui, model: &LibraryModel, keyboard: bool,
         });
     let key = filter_hint_key(ui);
     ui.data_mut(|d| match hint {
-        Some(hint) => d.insert_temp(key, hint),
+        Some(hint) => { d.insert_temp(key, hint); }
         None => d.remove::<FilterHint>(key),
     });
 }
 
 fn live_filter_hint(ui: &Ui, model: &LibraryModel) -> Option<GlyphFamily> {
-    ui.data(|d| d.get_temp::<FilterHint>(filter_hint_key(ui)))
+    let key = filter_hint_key(ui);
+    ui.data(|d| d.get_temp::<FilterHint>(key))
         .filter(|hint| hint.frame == ui.ctx().cumulative_frame_nr() && Some(hint.scope) == model.filter_scope)
         .map(|hint| hint.family)
 }
@@ -1409,7 +1410,7 @@ fn draw_checkbox(state: &mut LibraryFilterDrawerState, body: &Ui, p: &Painter,
 // already been filtered by COMMITTED settings, so it cannot prove a preview
 // result total for the pending draft (especially offline).
 fn pending_facet_count(draft: &FilterDraft, sort: LibrarySortMode) -> usize {
-    super::super::screens::library_search::LibraryFilterState {
+    crate::bigpicture::screens::library_search::LibraryFilterState {
         extra: draft.gap16_facets.clone(),
         deck_verified_only: draft.deck_filter == DeckFilter::Verified,
         deck_playable_or_verified: draft.deck_filter == DeckFilter::PlayableOrVerified,
@@ -1864,6 +1865,8 @@ mod w40_library_filter_tests {
             assert_eq!(live_filter_hint(ui,&m),Some(GlyphFamily::SteamDeck));
             publish_filter_hint(ui,&m,false,GlyphFamily::Keyboard);
             assert_eq!(live_filter_hint(ui,&m),None);
+            let key = filter_hint_key(ui);
+            assert!(ui.data(|d| d.get_temp::<FilterHint>(key)).is_none());
             publish_filter_hint(ui,&m,false,GlyphFamily::Xbox);
         });
         out.textures_delta.clear();

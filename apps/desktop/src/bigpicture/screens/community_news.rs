@@ -4,7 +4,7 @@ use super::*;
 use super::super::steam_skin::SpPalette;
 use crate::builtin::hub::rich::{self, Block};
 use client::hub::{News, NEWS_LIST};
-use egui::{Stroke, StrokeKind};
+use egui::{Pos2, Stroke, StrokeKind};
 use model::SteamId;
 use std::sync::Arc;
 
