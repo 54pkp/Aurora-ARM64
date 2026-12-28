@@ -63,6 +63,9 @@ enum Event {
     Captured(CaptureEpoch),
     Invalidated,
     Press(u8, Option<CaptureEpoch>),
+    // The guard's ordered socket reader stamps the replay before try_send.
+    // Even unknown ownership is delivered as a non-action to release capture.
+    Replay(Option<super::super::ReplayQueueStamp>, Option<CaptureEpoch>),
     Ended,
 }
 
@@ -365,6 +368,8 @@ impl Bridge {
                         {
                             // Never route a direct OSK without the guard's preceding TAKING.
                             continue;
+                        } else if code == Key::SaveClip as u8 {
+                            Event::Replay(super::super::capture_replay_queue_stamp(), capture.clone())
                         } else if decode(code, false).is_some() {
                             // A Press follows successful capture on the ordered guard socket.
                             Event::Press(code, capture.clone())
@@ -456,10 +461,10 @@ impl Bridge {
         Some(crate::odin_layer::Navigation::new(game, proof.0.clone()))
     }
 
-    pub(super) fn next_captured_press(
+    pub(super) fn next_scoped_press(
         &mut self,
         swap: bool,
-    ) -> std::result::Result<Option<(Press, Option<CaptureEpoch>)>, ()> {
+    ) -> std::result::Result<Option<(Press, Option<CaptureEpoch>, Option<super::super::ReplayQueueStamp>)>, ()> {
         loop {
             match self.events.try_recv() {
                 Ok(Event::Ended) => return Err(()),
@@ -471,14 +476,23 @@ impl Bridge {
                 }
                 Ok(Event::Press(code, capture)) if self.reset.accepts() => {
                     self.reset.opening_press(code, capture.as_ref());
-                    return Ok(decode(code, swap).map(|press| (press, capture)));
+                    return Ok(decode(code, swap).map(|press| (press, capture, None)));
                 }
-                Ok(Event::Press(..)) => continue,
+                Ok(Event::Replay(queued, capture)) if self.reset.accepts() => {
+                    self.reset.opening_press(Key::SaveClip as u8, capture.as_ref());
+                    return Ok(Some((Press::SaveClip, capture, queued)));
+                }
+                Ok(Event::Press(..) | Event::Replay(..)) => continue,
                 Err(mpsc::TryRecvError::Empty) => return Ok(None),
                 _ => return Err(()),
             }
             self.flush_reset();
         }
+    }
+
+    #[cfg(test)]
+    fn next_captured_press(&mut self, swap: bool) -> std::result::Result<Option<(Press, Option<CaptureEpoch>)>, ()> {
+        self.next_scoped_press(swap).map(|result| result.map(|(press, capture, _)| (press, capture)))
     }
 
     #[cfg(test)]
@@ -826,6 +840,36 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn w37_guard_replay_keeps_queue_stamp_and_screenshot_distinct() {
+        use crate::bigpicture::{ReplayQueueOwner, ReplayQueueTarget};
+        let (socket, _guard) = UnixStream::pair().unwrap();
+        let (tx, events) = mpsc::channel();
+        let mut bridge = Bridge { socket, events, reset: Reset::default(), lost: Arc::default(), pause_sync: None };
+        let mut owner = ReplayQueueOwner::default();
+        owner.publish(Some(ReplayQueueTarget {
+            scope: crate::bigpicture::system::recording::RecordingScope {
+                account: 1, app_id: 2, session: 3, output: "synthetic".into(),
+            },
+            launch_epoch: 4, login_generation: 5, game_instance: 6,
+        }));
+        let old = owner.stamp(Instant::now()).unwrap();
+        tx.send(Event::Ready).unwrap();
+        tx.send(Event::Replay(Some(old.clone()), None)).unwrap();
+        owner.publish(None);
+        tx.send(test_press(Key::Screenshot as u8)).unwrap();
+        let (press, _, stamp) = bridge.next_scoped_press(false).unwrap().unwrap();
+        assert_eq!(press, Press::SaveClip);
+        assert_eq!(stamp, Some(old)); // receiver does not rebind to current owner
+        let (press, _, stamp) = bridge.next_scoped_press(false).unwrap().unwrap();
+        assert_eq!(press, Press::Screenshot);
+        assert!(stamp.is_none());
+        tx.send(Event::Replay(None, None)).unwrap();
+        let (press, _, stamp) = bridge.next_scoped_press(false).unwrap().unwrap();
+        assert_eq!(press, Press::SaveClip);
+        assert!(stamp.is_none()); // unscoped edge only drains/releases, no save
     }
 
     #[test]

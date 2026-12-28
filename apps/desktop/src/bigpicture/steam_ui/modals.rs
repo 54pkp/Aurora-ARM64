@@ -746,7 +746,39 @@ fn confirm_footer(card_top: f32, card_bottom: f32, padding: f32, button_h: f32) 
     (bottom - h, h)
 }
 
-fn confirm_heading_job(title: &str, width: f32, scale: f32) -> LayoutJob {
+// Keep the review copy verbatim and prefer normal word breaks. If a token
+// still overflows (a URL or path), fall back to glyph breaks rather than
+// horizontally clipping the tail or replacing it with an ellipsis.
+fn review_galley(
+    p: &Painter,
+    width: f32,
+    mut job: LayoutJob,
+) -> std::sync::Arc<egui::Galley> {
+    let width = width.max(1.0);
+    job.wrap.max_width = width;
+    job.wrap.max_rows = usize::MAX;
+    job.wrap.overflow_character = None;
+    let galley = p.layout_job(job);
+    if galley.size().x > width + 0.5 {
+        let mut job = (*galley.job).clone();
+        job.wrap.break_anywhere = true;
+        p.layout_job(job)
+    } else {
+        galley
+    }
+}
+
+fn review_copy(
+    p: &Painter,
+    width: f32,
+    text: &str,
+    font: FontId,
+    ink: Color32,
+) -> std::sync::Arc<egui::Galley> {
+    review_galley(p, width, LayoutJob::simple(text.to_owned(), font, ink, width))
+}
+
+fn confirm_heading_job(title: &str, scale: f32) -> LayoutJob {
     let mut job = LayoutJob::default();
     job.append(
         &title.to_uppercase(),
@@ -758,9 +790,6 @@ fn confirm_heading_job(title: &str, width: f32, scale: f32) -> LayoutJob {
             ..Default::default()
         },
     );
-    job.wrap.max_width = width;
-    job.wrap.max_rows = 1;
-    job.wrap.overflow_character = Some('…');
     job
 }
 
@@ -794,18 +823,22 @@ pub(crate) fn draw_handoff_modal(
             .inner_margin(margin))
         .show(ctx, |ui| {
             ui.set_width(width);
-            let top = ui.cursor().top();
-            ui.label(confirm_heading_job(title, width, 1.0));
-            ui.add_space(12.0);
             let gap = zoo::MODAL_BUTTON_ROW_GAP_CSS.min(width * 0.25);
             let button_size = vec2(((width - gap) * 0.5).max(1.0), 48.0);
-            let body_h = inner_height - (ui.cursor().top() - top)
-                - button_size.y - 20.0 - 3.0 * ui.spacing().item_spacing.y;
+            let body_h = inner_height - button_size.y - 20.0 - 3.0 * ui.spacing().item_spacing.y;
             crate::bigpicture::handoff::review_body(ui, body_h, input, |ui| {
-                ui.add(egui::Label::new(w::text(message, SpTypography::FIELD_LABEL, SpPalette::FIELD_LABEL)).wrap());
+                // A long heading is part of the disclosure, not space stolen
+                // from the fixed action row on narrow/high-zoom views.
+                let width = width.min(ui.available_width()).max(1.0);
+                let heading = review_galley(ui.painter(), width, confirm_heading_job(title, 1.0));
+                ui.label(heading);
+                ui.add_space(12.0);
+                let message = review_copy(ui.painter(), width, message, w::font(SpTypography::FIELD_LABEL), SpPalette::FIELD_LABEL);
+                ui.label(message);
                 if let Some(detail) = detail {
                     ui.add_space(6.0);
-                    ui.add(egui::Label::new(w::text(detail, SpTypography::ACTIVITY_META, SpPalette::GREYNEUTRAL_12)).wrap());
+                    let detail = review_copy(ui.painter(), width, detail, w::font(SpTypography::ACTIVITY_META), SpPalette::GREYNEUTRAL_12);
+                    ui.label(detail);
                 }
             });
             ui.add_space(20.0);
@@ -983,10 +1016,15 @@ fn paint_cancel_confirm_pair(
         pos2(area.left() + btn_w + gap, area.top()),
         vec2(btn_w, area.height()),
     );
+    let live_clip = clip.intersect(ui.clip_rect());
+    let fully_visible = |rect: Rect| rect.is_positive() && live_clip.contains_rect(rect);
+    let interaction_clip = |rect| {
+        if !pointer_blocked && fully_visible(rect) { live_clip } else { Rect::NOTHING }
+    };
     if active {
         let painter = ui.painter();
-        super::super::paint::qa_record_menu_control(painter, cancel_id, cancel_rect.intersect(clip), cancel_label);
-        super::super::paint::qa_record_menu_control(painter, confirm_id, confirm_rect.intersect(clip), confirm_label);
+        super::super::paint::qa_record_menu_control(painter, cancel_id, cancel_rect.intersect(live_clip), cancel_label);
+        super::super::paint::qa_record_menu_control(painter, confirm_id, confirm_rect.intersect(live_clip), confirm_label);
     }
     let (cancel_hit, confirm_hit) = if presentation == ConfirmPresentation::Uninstall {
         (
@@ -999,7 +1037,7 @@ fn paint_cancel_confirm_pair(
             focus,
             cancel_id,
             cancel_rect,
-            clip,
+            interaction_clip(cancel_rect),
             None,
             cancel_label,
             SpButtonKind::Neutral,
@@ -1016,7 +1054,7 @@ fn paint_cancel_confirm_pair(
             focus,
             confirm_id,
             confirm_rect,
-            clip,
+            interaction_clip(confirm_rect),
             confirm_icon,
             confirm_label,
             confirm_kind,
@@ -1026,12 +1064,12 @@ fn paint_cancel_confirm_pair(
         (cancel_hit, confirm_hit)
     };
     focus.end(&[cancel_id], cancel_id);
-    let cancelled = active && cancel_hit.activated;
-    // Always evaluate the real button so a blocked A/click is consumed now,
-    // never replayed when the review becomes visible. Cancel stays available.
+    let cancelled = active && (presentation == ConfirmPresentation::Uninstall
+        || fully_visible(cancel_rect)) && cancel_hit.activated;
+    // Focus still drains a blocked A on this frame, but clipped actions
+    // cannot activate. The owner's direct Back route remains independent.
     let confirm_activated = active && confirm_ready && !cancelled
-        && clip.intersect(ui.clip_rect()).contains_rect(confirm_rect)
-        && confirm_hit.activated;
+        && fully_visible(confirm_rect) && confirm_hit.activated;
     if !confirm_ready {
         focus.take_press();
     }
@@ -1225,11 +1263,11 @@ impl UninstallBodyTouch {
     }
 }
 
-fn read_uninstall_touch(
-    ui: &Ui, view: UninstallTouchView, accept_drag: bool,
+fn read_review_touch(
+    ui: &Ui, view: UninstallTouchView, accept_drag: bool, uninstall: bool,
 ) -> UninstallTouchSample {
     let ctx = ui.ctx();
-    let key = Id::new(("steam-uninstall-body-touch", ctx.viewport_id()));
+    let key = Id::new(("steam-confirm-body-touch", ctx.viewport_id(), ui.layer_id(), uninstall));
     let frame = ctx.cumulative_frame_nr();
     let focused = super::super::handoff::focused(ctx);
     let mut touch = ctx.data(|data| data.get_temp::<UninstallBodyTouch>(key)).unwrap_or_default();
@@ -1280,6 +1318,37 @@ pub(super) fn draw_scoped_uninstall_confirm_modal(
     )
 }
 
+fn take_confirm_wheel(ui: &Ui, clip: Rect, scale: f32) -> f32 {
+    if !clip.is_positive() || !ui.input(|i| i.pointer.hover_pos().is_some_and(|p| clip.contains(p))) {
+        return 0.0;
+    }
+    ui.input_mut(|input| {
+        let mut scroll = 0.0;
+        let mut handled = false;
+        input.events.retain(|event| {
+            if let egui::Event::MouseWheel { unit, delta, phase: egui::TouchPhase::Move, modifiers, .. } = event
+                && !modifiers.command && !modifiers.ctrl && delta.y != 0.0
+            {
+                let points = match unit {
+                    egui::MouseWheelUnit::Point => delta.y,
+                    egui::MouseWheelUnit::Line => delta.y * (24.0 * scale),
+                    egui::MouseWheelUnit::Page => delta.y * clip.height(),
+                };
+                if points.is_finite() {
+                    scroll -= points;
+                    handled = true;
+                    return false;
+                }
+            }
+            true
+        });
+        if handled {
+            input.smooth_scroll_delta.y = 0.0;
+        }
+        scroll
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_confirm_modal_with_style(
     ui: &mut Ui,
@@ -1322,26 +1391,33 @@ fn draw_confirm_modal_with_style(
     let pad_x = css_pad.x + CONFIRM_CARD_BORDER * s;
     let pad_y = css_pad.y + CONFIRM_CARD_BORDER * s;
     let inner_w = (card_w - pad_x * 2.0).max(1.0);
-    let mut heading = confirm_heading_job(&spec.title, inner_w, s);
-    heading.wrap.max_rows = usize::MAX;
-    let title = ui.painter().layout_job(heading);
+    let p = ui.painter();
+    let title = review_galley(p, inner_w, confirm_heading_job(&spec.title, s));
     let title_h = (30.0 * s).max(title.size().y);
-    let body_font = w::font(SpTypography::FIELD_LABEL * s);
+    let body_ink = SpPalette::FIELD_LABEL;
     let body_gap = if uninstall { 4.0 } else { 6.0 } * s;
-    // Do not ellipsize the installed copy path or the warning. The existing
-    // review scroller remains available if the full disclosure needs more room.
-    let body_rows = usize::MAX;
-    let body_h: f32 = spec
-        .body_lines
-        .iter()
-        .map(|line| wrapped_height(ui.painter(), line, body_font.clone(), inner_w, body_rows) + body_gap)
-        .sum();
-    let warning_h = spec.warning_callout.as_ref().map_or(0.0, |text| {
-        if uninstall {
-            5.0 * s + wrapped_height(ui.painter(), text, body_font.clone(), inner_w, body_rows)
+    let body: Vec<_> = spec.body_lines.iter().map(|line| {
+        (!line.is_empty()).then(|| review_copy(p, inner_w, line, w::font(SpTypography::FIELD_LABEL * s), body_ink))
+    }).collect();
+    let body_h: f32 = body.iter().map(|line| line.as_ref().map_or(0.0, |g| g.size().y) + body_gap).sum();
+    let warning_ink = if uninstall { UNINSTALL_WARNING_INK } else { SpPalette::HIGH_EMPHASIS };
+    let warning_left = if !uninstall && spec.warning_callout.is_some() {
+        // Use the existing callout's icon slot and insets. Measure and draw
+        // the actual unbounded text separately from its chrome.
+        (24.0 * s + p.layout_no_wrap(icons::WARNING.to_owned(), w::font(16.0 * s), Color32::WHITE).size().x)
+            .min((inner_w - 13.0 * s).max(0.0))
+    } else { 0.0 };
+    let warning = spec.warning_callout.as_deref().map(|text| {
+        let (width, font) = if uninstall {
+            (inner_w, SpTypography::FIELD_LABEL)
         } else {
-            64.0 * s
-        }
+            ((inner_w - warning_left - 12.0 * s).max(1.0), SpTypography::ACTIVITY_META)
+        };
+        review_copy(p, width, text, w::font(font * s), warning_ink)
+    });
+    let warning_h = warning.as_ref().map_or(0.0, |g| {
+        if uninstall { 5.0 * s + g.size().y }
+        else { (56.0 * s).max(g.size().y + 16.0 * s) + 8.0 * s }
     });
     let button_gap_y = if uninstall { 26.0 } else { 20.0 } * s;
     let btn_h = if uninstall {
@@ -1362,60 +1438,63 @@ fn draw_confirm_modal_with_style(
     let (card, chrome, entrance) = zoo::paint_d01_entrance_gated(
         ui, screen, card, s, active, review_id, true, extent,
     );
-    let clip = card.intersect(screen);
+    let clip = card.intersect(screen).intersect(ui.clip_rect());
     let (button_y, visible_button_h) = confirm_footer(card.top(), card.bottom(), pad_y, btn_h);
     let body_bottom = (button_y - button_gap_y).max(clip.top());
-    let body_clip = Rect::from_min_max(clip.min, pos2(clip.right(), body_bottom));
-    let body_clip = clip.intersect(body_clip).intersect(ui.clip_rect());
+    let body_clip = clip.intersect(Rect::from_min_max(clip.min, pos2(clip.right(), body_bottom)));
     let body_at_rest_bottom = card.top() + pad_y + title_h + 12.0 * s + body_h + warning_h;
     let max_body_offset = if body_clip.is_positive() {
-        ((body_at_rest_bottom - body_clip.bottom()).max(0.0) >= 0.01).then_some(body_at_rest_bottom - body_clip.bottom()).unwrap_or(0.0)
+        (body_at_rest_bottom - body_clip.bottom()).max(0.0)
     } else {
         0.0
     };
 
-    let touch = review_scope.map_or_else(UninstallTouchSample::default, |review| {
-        read_uninstall_touch(ui, UninstallTouchView {
+    if !uninstall && active && clip.is_positive() {
+        // Register below the action widgets: inert card content owns its
+        // click, so a tap on the disclosure cannot reach the obscured view.
+        let pointer_only = Sense::click().difference(Sense::focusable_noninteractive());
+        ui.interact(clip, review_id.with("confirm-card-shield"), pointer_only);
+    }
+    let touch_review = if uninstall { review_scope } else { active.then_some(review_id) };
+    let touch = touch_review.map_or_else(UninstallTouchSample::default, |review| {
+        read_review_touch(ui, UninstallTouchView {
             review, disclosure: review_id, body_clip, viewport: screen, scale: s,
             pixels_per_point: ui.ctx().pixels_per_point(),
-        }, active && entrance.confirmation_allowed() && max_body_offset > 0.0)
+        }, active && entrance.confirmation_allowed() && max_body_offset > 0.0, uninstall)
     });
-    let delta = if active { stick_delta + touch.scroll } else { 0.0 };
-    let offset = if uninstall {
-        // The clipped disclosure decides the actual limit. The footer and
-        // buttons never move with either touch, stick or wheel.
-        scroll_offset(scroll, delta, max_body_offset, 0.0)
-    } else {
-        scroll_offset(scroll, delta, content_h, card.height())
-    };
+    let delta = if active {
+        let wheel = if !uninstall && super::super::handoff::focused(ui.ctx()) {
+            take_confirm_wheel(ui, body_clip, s)
+        } else { 0.0 };
+        stick_delta + touch.scroll + wheel
+    } else { 0.0 };
+    // The clipped disclosure decides the actual limit, not the entire card;
+    // only its text moves. Cancel/Confirm stay in the fixed action row.
+    let offset = scroll_offset(scroll, delta, max_body_offset, 0.0);
     let p = ui.painter().with_clip_rect(body_clip);
     let mut y = card.top() - offset + pad_y;
 
     p.galley(pos2(card.left() + pad_x, y), title, SpPalette::HIGH_EMPHASIS);
     y += title_h + 12.0 * s;
 
-    for line in &spec.body_lines {
-        let rect = paint_wrapped(
-            &p,
-            pos2(card.left() + pad_x, y),
-            line,
-            body_font.clone(),
-            SpPalette::FIELD_LABEL,
-            inner_w,
-            body_rows,
-        );
-        y += rect.height() + body_gap;
+    for line in body {
+        if let Some(line) = line {
+            let h = line.size().y;
+            p.galley(pos2(card.left() + pad_x, y), line, body_ink);
+            y += h;
+        }
+        y += body_gap;
     }
-    if let Some(warning) = &spec.warning_callout {
+    if let Some(warning) = warning {
+        let left = card.left() + pad_x;
         if uninstall {
-            let pos = pos2(card.left() + pad_x, y + 5.0 * s);
-            paint_wrapped(&p, pos, warning, body_font, UNINSTALL_WARNING_INK, inner_w, body_rows);
+            p.galley(pos2(left, y + 5.0 * s), warning, warning_ink);
         } else {
-            let rect = Rect::from_min_size(
-                pos2(card.left() + pad_x, y + 4.0 * s),
-                vec2(inner_w, 56.0 * s),
-            );
-            primitives::sp_warning_callout(&p, rect, warning, spec.destructive, s);
+            let rect = Rect::from_min_size(pos2(left, y + 4.0 * s), vec2(inner_w, warning_h - 8.0 * s));
+            primitives::sp_warning_callout(&p, rect, "", spec.destructive, s);
+            let anchor = pos2(left + warning_left, rect.center().y);
+            let top = Align2::LEFT_CENTER.anchor_size(anchor, warning.size()).min;
+            p.with_clip_rect(rect.intersect(body_clip)).galley(top, warning, warning_ink);
         }
     }
     let buttons = Rect::from_min_size(pos2(card.left() + pad_x, button_y), vec2(inner_w, visible_button_h));
@@ -5200,14 +5279,91 @@ mod tests {
     }
 
     #[test]
+    fn w38_standard_warning_keeps_full_copy_and_the_fixed_action_row_in_reach() {
+        let mut spec = restart_confirm_spec();
+        spec.body_lines = vec!["Normal line before the warning.\nOne more line.".into()];
+        let warning = format!(
+            "Review before continuing.\nhttps://fixture.invalid/{}?end=last\nLast line.",
+            "0123456789abcdef".repeat(65),
+        );
+        spec.warning_callout = Some(warning.clone());
+        for scale in [1.0, 1.25, 1.42, 1.5] {
+            let ctx = egui::Context::default();
+            super::super::super::paint::set_reduced_motion_ctx(&ctx, true);
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(510.0, 320.0));
+            let mut focus = Focus::default();
+            let mut scroll = Scroller::default();
+            let mut initial_footer = None;
+            let mut limit = 0.0;
+            for (frame, delta) in [0.0, 20_000.0, 20_000.0, -20_000.0].into_iter().enumerate() {
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), focused: true, ..Default::default()
+                }, |ui| {
+                    focus.begin(ui, None, false);
+                    let hit = draw_confirm_modal(ui, &mut focus, &mut scroll, screen, scale, 1.0, delta, true, &spec);
+                    assert!(!hit.cancel_activated && !hit.confirm_activated);
+                    assert_eq!(focus.current, Some(spec.cancel_id));
+                });
+                out.textures_delta.clear();
+                let footer = flat_shapes(&out).into_iter().find_map(|shape| match shape {
+                    egui::Shape::Rect(r) if r.fill == SpPalette::FOCUS_BG && r.rect.width() > r.rect.height() => Some(r.rect),
+                    _ => None,
+                }).expect("actual Cancel button");
+                assert!(screen.contains_rect(footer));
+                assert_eq!(*initial_footer.get_or_insert(footer), footer);
+                if frame == 1 || frame == 2 {
+                    let (text, clip) = out.shapes.iter().find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(t) if t.galley.job.text.as_str() == warning.as_str() => Some((t, shape.clip_rect)),
+                        _ => None,
+                    }).expect("full warning, not an ellipsized replacement label");
+                    assert!(!text.galley.elided && text.galley.rows.len() > 3);
+                    assert!(text.galley.size().x <= text.galley.job.wrap.max_width + 1.0);
+                    let end = text.pos.y + text.galley.size().y;
+                    assert!(end > clip.top() && end <= clip.bottom() + 1.0, "last line is reachable at {scale}");
+                    assert!(clip.bottom() < footer.top());
+                    assert!(scroll.pos > 0.0);
+                    if frame == 1 { limit = scroll.pos; } else { assert_eq!(scroll.pos, limit); }
+                } else {
+                    assert_eq!(scroll.pos, 0.0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w38_standard_cancel_does_not_execute_or_replay_a_from_a_clipped_row() {
+        let ctx = egui::Context::default();
+        let spec = restart_confirm_spec();
+        let bounds = Rect::from_min_size(Pos2::ZERO, vec2(640.0, 400.0));
+        let row = Rect::from_min_size(pos2(140.0, 270.0), vec2(360.0, 48.0));
+        let clipped = Rect::from_min_max(bounds.min, pos2(bounds.right(), row.top() + 1.0));
+        let mut focus = Focus::default();
+        for (clip, press, allowed) in [(clipped, true, false), (bounds, false, false), (bounds, true, true)] {
+            let _ = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(bounds), focused: true, ..Default::default()
+            }, |ui| {
+                ui.set_clip_rect(clip);
+                focus.current = Some(spec.cancel_id);
+                focus.begin(ui, None, press);
+                let hit = paint_cancel_confirm_pair(ui, &mut focus, bounds, row,
+                    spec.cancel_id, &spec.cancel_label, spec.confirm_id, spec.confirm_icon, &spec.confirm_label,
+                    spec.destructive, true, true, 1.0, ConfirmPresentation::Standard, false);
+                assert_eq!(hit.cancel_activated, allowed);
+                assert!(!hit.confirm_activated);
+            });
+        }
+    }
+
+    #[test]
     fn steam_handoff_long_en_zh_review_scrolls_but_keeps_footer_at_auto_and_fixed_zoom() {
         use super::super::super::handoff::{Consent, Input};
         let title_en = format!("{}END EN", "A very long synthetic game title ".repeat(100));
         let title_zh = format!("{}末尾", "很长的合成游戏标题".repeat(140));
-        for message in [&title_en, &title_zh] {
+        let url = format!("https://fixture.invalid/{}?end=last", "samecontiguousword".repeat(120));
+        for message in [&title_en, &title_zh, &url] {
             for zoom in [None, Some(1.0_f32), Some(1.25), Some(1.5)] {
                 let ctx = egui::Context::default();
-                let native = if zoom.is_none() { 1.12 } else { 1.0 };
+                let native = if zoom.is_none() { 1.42 } else { 1.0 };
                 let effective_scale = native * zoom.unwrap_or(1.0);
                 if let Some(zoom) = zoom {
                     ctx.set_zoom_factor(zoom);

@@ -54,6 +54,17 @@ impl TestOrigin {
     }
 }
 
+/// A calibration which keeps receiving moving samples must still terminate.
+/// Match the existing layout calibration's bounded ten-second attempt.
+pub(super) const MOTION_CAPTURE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum MotionFailure {
+    Lost,
+    TimedOut,
+    Rejected,
+}
+
 /// A host publication or a repaint is not a sensor observation. Watermark at
 /// explicit start and accept only new reports on that same source/instance.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -61,6 +72,7 @@ pub(super) struct MotionCapture {
     started_at: Option<std::time::Instant>,
     watermark: Option<client::pads::GyroReportStamp>,
     pending: Option<(client::pads::GyroReportStamp, [f32; 3])>,
+    failure: Option<MotionFailure>,
 }
 
 impl MotionCapture {
@@ -77,36 +89,57 @@ impl MotionCapture {
         *self = Self::default();
     }
 
+    pub(super) fn retire(&mut self, reason: MotionFailure) {
+        self.stop();
+        self.failure = Some(reason);
+    }
+
+    pub(super) fn started(&self) -> bool { self.started_at.is_some() }
+
+    pub(super) fn failure_at(&self, now: std::time::Instant) -> Option<MotionFailure> {
+        if let Some(started) = self.started_at {
+            if now.checked_duration_since(started).is_none_or(|age| age >= MOTION_CAPTURE_TIMEOUT)
+                || self.watermark.is_none_or(|stamp| !stamp.is_fresh_at(now)) {
+                return Some(MotionFailure::TimedOut);
+            }
+        }
+        self.failure
+    }
+
     pub(super) fn is_live_at(&self, now: std::time::Instant) -> bool {
-        self.watermark.is_some_and(|stamp| stamp.is_fresh_at(now))
+        self.started() && self.failure_at(now).is_none()
+            && self.watermark.is_some_and(|stamp| stamp.is_fresh_at(now))
     }
 
     pub(super) fn publish(
         &mut self, report: Option<client::pads::GyroReportStamp>, rate: [f32; 3], now: std::time::Instant,
     ) {
         let Some(previous) = self.watermark else { return; };
-        let Some(stamp) = report.filter(|stamp| previous.is_fresh_at(now)
-            && stamp.is_fresh_at(now) && stamp.same_stream(previous)) else {
-            self.stop();
+        if let Some(reason) = self.failure_at(now) {
+            self.retire(reason);
+            return;
+        }
+        let Some(stamp) = report.filter(|stamp| stamp.is_fresh_at(now) && stamp.same_stream(previous)) else {
+            self.retire(MotionFailure::Lost);
             return;
         };
         // Duplicate and reordered publishes cannot renew or erase an unconsumed ticket.
         if stamp.timestamp_ns <= previous.timestamp_ns { return; }
         if stamp.received_at < previous.received_at || !rate.iter().all(|axis| axis.is_finite()) {
-            self.stop();
+            self.retire(MotionFailure::Lost);
             return;
         }
         self.watermark = Some(stamp);
         // A late callback can carry an already-read report newer than the
         // snapshot obtained on entry. It updates the watermark, not the sample count.
-        if self.started_at.is_some_and(|started| stamp.received_at < started) { return; }
+        if self.started_at.is_some_and(|started| stamp.received_at <= started) { return; }
         // A slow UI may coalesce independent reports, but never recounts a report.
         self.pending = Some((stamp, rate));
     }
 
     pub(super) fn take(&mut self, now: std::time::Instant) -> Option<[f32; 3]> {
         if !self.is_live_at(now) {
-            self.stop();
+            if let Some(reason) = self.failure_at(now) { self.retire(reason); }
             return None;
         }
         self.pending.take().filter(|(stamp, _)| stamp.is_fresh_at(now)).map(|(_, rate)| rate)
@@ -360,6 +393,41 @@ mod tests {
         assert_eq!(cap.take(start), None);
         cap.publish(Some(after), [0.25; 3], after.received_at);
         assert_eq!(cap.take(after.received_at), Some([0.25; 3]));
+    }
+
+    #[test]
+    fn w39_motion_capture_has_bounded_attempt_and_retry_requires_new_scope_report() {
+        use std::time::{Duration,Instant};
+        let now=Instant::now();
+        let baseline=gyro_report(7,10,now);
+        let mut cap=MotionCapture::default();
+        assert!(cap.start(Some(baseline),now));
+        // A different stamp from the same pre-start batch is not a sample.
+        cap.publish(Some(gyro_report(7,11,now)),[0.;3],now);
+        assert!(cap.take(now).is_none());
+        // Live moving reports continue, but not indefinitely.
+        for step in 1..100 {
+            let at=now+Duration::from_millis(step*100);
+            let moving=gyro_report(7,11+step,at);
+            cap.publish(Some(moving),[0.,90.,0.],at);
+            assert_eq!(cap.take(at),Some([0.,90.,0.]));
+        }
+        let deadline=now+MOTION_CAPTURE_TIMEOUT;
+        cap.publish(Some(gyro_report(7,111,deadline)),[0.;3],deadline);
+        assert_eq!(cap.failure_at(deadline),Some(MotionFailure::TimedOut));
+        assert!(cap.take(deadline).is_none());
+        let reconnect=deadline+Duration::from_millis(10);
+        let new=gyro_report(8,1,reconnect);
+        cap.publish(Some(new),[0.;3],reconnect);
+        assert!(cap.take(reconnect).is_none()); // no auto retry after loss/timeout
+        assert!(cap.start(Some(new),reconnect));
+        assert!(cap.take(reconnect).is_none());
+        let later=reconnect+Duration::from_millis(10);
+        cap.publish(Some(gyro_report(8,2,later)),[0.;3],later);
+        assert_eq!(cap.take(later),Some([0.;3]));
+        cap.publish(Some(gyro_report(7,112,later)),[0.;3],later);
+        assert_eq!(cap.failure_at(later),Some(MotionFailure::Lost));
+        assert!(cap.take(later).is_none());
     }
 
     #[test]
