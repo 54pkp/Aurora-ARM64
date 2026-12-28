@@ -1347,6 +1347,8 @@ pub enum Command {
     Install(download::InstallRequest),
     /// Separate frozen DLC intent. Never downgrade this to a legacy Install.
     SubmitFrozenDlc(download::FrozenDlcPlan),
+    /// Nonpersistent, per-login language-content confirmation.
+    SubmitLanguage(game_language::ContentRequest),
     /// Revoke an unadmitted frozen review, never another worker by AppID.
     CancelFrozenDlc { owner: SteamId, login_epoch: u64, app_id: AppId, ticket: u64 },
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1774,6 +1776,7 @@ impl std::fmt::Debug for Command {
             Command::CheckAchievementUnlocks { app_id, .. } => f.debug_struct("CheckAchievementUnlocks").field("app_id", app_id).finish(),
             Command::ActivateKey { .. } => f.debug_struct("ActivateKey").field("key", &"[REDACTED]").finish(),
             Command::Install(req) => f.debug_tuple("Install").field(req).finish(),
+            Command::SubmitLanguage(r) => f.debug_tuple("SubmitLanguage").field(&r.plan.app_id).finish(),
             Command::SubmitFrozenDlc(plan) => f.debug_tuple("SubmitFrozenDlc").field(plan).finish(),
             Command::CancelFrozenDlc { app_id, ticket, .. } => f.debug_tuple("CancelFrozenDlc").field(app_id).field(ticket).finish(),
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -3150,6 +3153,16 @@ impl Client {
         let ticket = CloudChoiceTicket::prepare(owner, epoch, origin, report)?;
         let cmd = ticket.resolve_command(install_dir, choice, then_launch)?;
         self.send_with_review(cmd, None).then_some(ticket)
+    }
+
+    /// When this returns Some only the real engine mailbox has accepted delivery.
+    /// Admission and read-back stay on this invocation's own watch channel.
+    pub fn try_submit_language(&self, req: download::InstallRequest, login: u64, source: ipc::LanguageContent,
+        all_source: Vec<(u32,u64)>, build: u64, required: Vec<(u32,u64)>, copy: Option<download::LanguageCopy>) -> Option<game_language::PendingContent> {
+        if !matches!(&self.tx, ClientTx::Engine(..)) {return None;}
+        if copy.is_none() {return None;}
+        let (request,pending)=game_language::ContentRequest::new(req,login,source,all_source,build,required,copy)?;
+        self.send_with_review(Command::SubmitLanguage(request),None).then_some(pending)
     }
 
     /// Channel delivery is not queue admission. Wait for the exact receipt.

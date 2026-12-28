@@ -7512,14 +7512,18 @@ mod ui_w10_rolling_replay_tests{
         assert_eq!((short.begin, short.end), (1000, 3000));
         let short_sealed = short.wait_closed().unwrap();
         assert_eq!(short_sealed.iter().map(|s| s.seq).collect::<Vec<_>>(), [5]);
-        drop(short);
-        // A full requested duration still waits for the exact live cut.
+        // Full requested durations still wait for their exact live cuts.
         let a = l.admit_at(2, now).unwrap();
         assert_eq!((a.begin, a.end), (1100, 3100));
+        let exact = l.admit_at(1, now).unwrap();
+        assert_eq!((exact.begin, exact.end), (2100, 3100));
         {
             let state = l.state.lock().unwrap();
             let spans = proved_replay_spans(&state);
+            assert_eq!(spans[0].end_ms, 3000);
+            assert!(select_replay_span(&spans, short.begin, short.end).unwrap().is_some());
             assert!(select_replay_span(&spans, a.begin, a.end).unwrap().is_none());
+            assert!(select_replay_span(&spans, exact.begin, exact.end).unwrap().is_none());
             assert_eq!(state.closed[0].end_ms, 2999);
         }
         source_range(&l, at, 32, 40);
@@ -7529,10 +7533,19 @@ mod ui_w10_rolling_replay_tests{
             state.next_seq = 7;
             state.last_end = Some(4000);
         }
+        let frozen_short = short.wait_closed().unwrap();
+        assert_eq!(frozen_short.iter().map(|s| s.seq).collect::<Vec<_>>(), [5]);
+        assert_eq!(frozen_short[0].end_ms, 3000);
+        assert_eq!((short.begin, short.end), (1000, 3000));
+        drop(short);
         let frozen = a.wait_closed().unwrap();
         assert_eq!(frozen.iter().map(|s| s.seq).collect::<Vec<_>>(), [5, 6]);
         assert_eq!(frozen[0].end_ms, 3000);
         assert_eq!((a.begin, a.end), (1100, 3100));
+        let frozen_exact = exact.wait_closed().unwrap();
+        assert_eq!(frozen_exact.iter().map(|s| s.seq).collect::<Vec<_>>(), [5, 6]);
+        assert_eq!(frozen_exact[0].end_ms, 3000);
+        assert_eq!((exact.begin, exact.end), (2100, 3100));
     }
 
     #[test]
