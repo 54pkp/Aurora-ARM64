@@ -991,6 +991,42 @@ mod tests{
     }
 
     #[test]
+    fn ui_int14_codec_probe_uses_actual_capture_quality_options() {
+        let manual = Target::Manual("manual.mkv".into());
+        let ring = Target::Ring("ring_%06d.ts".into(), Arc::new(ReplayLedger::new(PathBuf::new(),"ring_1_".into())));
+        for encoder in [VideoEncoder::X264, VideoEncoder::V4l2, VideoEncoder::OpenH264, VideoEncoder::Mpeg4] {
+            for (quality, rate, crf) in [
+                (RecordingQuality::Low, "4000k", "28"),
+                (RecordingQuality::Medium, "8000k", "23"),
+                (RecordingQuality::High, "16000k", "18"),
+            ] {
+                // encode_probe uses this production policy directly for the
+                // synthetic roundtrip. Compare the real manual and ring builders.
+                let probe_policy = video_encoding_args(encoder, quality);
+                let probe: Vec<_> = probe_policy.iter().map(|s| s.to_str().unwrap()).collect();
+                let (key, value, unused) = if encoder == VideoEncoder::X264 {
+                    assert!(probe.ends_with(&["-preset", "ultrafast", "-tune", "zerolatency", "-crf", crf]));
+                    ("-crf", crf, "-b:v")
+                } else {
+                    assert!(probe.ends_with(&["-b:v", rate]));
+                    ("-b:v", rate, "-crf")
+                };
+                for target in [&manual, &ring] {
+                    for audio in [true, false] {
+                        let live = ffmpeg_args(spec(XR24), encoder, quality, target, audio).unwrap();
+                        assert!(live.windows(probe_policy.len()).any(|args| args == probe_policy.as_slice()));
+                        let args: Vec<_> = live.iter().map(|s| s.to_str().unwrap()).collect();
+                        let values: Vec<_> = args.windows(2)
+                            .filter_map(|pair| (pair[0] == key).then_some(pair[1])).collect();
+                        assert_eq!(values, vec![value]);
+                        assert!(!args.contains(&unused));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn ui_w19_iris_verified_software_decode_keeps_hardware_encode_and_no_false_receipt() {
         let gate = ProbeGate { stop: &AtomicBool::new(false), allowed: &|| true,
             until: Instant::now() + TIMEOUT };
