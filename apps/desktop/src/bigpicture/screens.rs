@@ -2618,6 +2618,7 @@ fn home_model_fingerprint(
     hidden: &std::collections::BTreeSet<AppId>, news: &HomeNewsInputs, minute: u64,
     pinned: &[model::SteamId], activity: &super::steam_ui::home::HomeFriendActivity,
     specials: &super::steam_ui::home::HomeSpecials,
+    store_recommendations: &HomeStoreRecommendations,
 ) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -2627,7 +2628,9 @@ fn home_model_fingerprint(
     hidden.hash(&mut h);
     let language=i18n::language().steam_name();
     (app.state.steam_id,app.state.launch_epoch,language,app.state.store_recs_pending(language),app.state.store_recs_failed(language)).hash(&mut h);
-    app.state.store_recs_for(language).map(|r| (&r.queues, &r.friends)).hash(&mut h);
+    // Raw recommendation ranks can stay unchanged while Store evidence
+    // resolves, expires or is invalidated by a platform selection change.
+    store_recommendations.hash(&mut h);
     hash_home_news(news, &mut h);
     pinned.hash(&mut h);
     activity.hash(&mut h);
@@ -3112,6 +3115,120 @@ fn home_specials_reject_unpriced_or_false_discounts() {
     assert!(home_special_price(&p).is_none());
 }
 
+const HOME_STORE_CARD_LIMIT: usize = 12;
+const HOME_PLAY_NEXT_LIMIT: usize = 8;
+// Stay within the existing C04 Store ranked-window budget. The display
+// cap is applied after verification; an incomplete window is not a total.
+const HOME_STORE_SOURCE_WINDOW: usize = 100;
+
+#[derive(Default, Hash)]
+struct HomeStoreRecommendations {
+    scope: Option<super::steam_ui::home::HomeStoreScope>,
+    cards: Vec<AppId>,
+    unconfirmed: bool,
+}
+
+fn ranked_home_store_cards(
+    ids: impl IntoIterator<Item = AppId>,
+    hidden: &std::collections::BTreeSet<AppId>,
+    limit: usize,
+    mut allows: impl FnMut(AppId) -> bool,
+) -> (Vec<AppId>, bool) {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut cards = Vec::new();
+    let candidates = ids.into_iter()
+        .filter(|&id| id != 0 && !hidden.contains(&id) && seen.insert(id));
+    for (index, id) in candidates.enumerate() {
+        if index == HOME_STORE_SOURCE_WINDOW {
+            return (cards, true);
+        }
+        if allows(id) {
+            cards.push(id);
+            if cards.len() == limit {
+                break;
+            }
+        }
+    }
+    (cards, false)
+}
+
+fn home_store_recommendations(
+    f: &mut Frame,
+    tab: super::steam_ui::home::HomeTab,
+    hidden: &std::collections::BTreeSet<AppId>,
+) -> HomeStoreRecommendations {
+    use super::steam_ui::home::{HomeStoreScope, HomeTab};
+    if !matches!(tab, HomeTab::Recommended | HomeTab::WhatsNew) {
+        return HomeStoreRecommendations::default();
+    }
+    let Some((owner, login, language)) = home_recs_scope(f.app) else {
+        return HomeStoreRecommendations::default();
+    };
+    let Some(recs) = f.app.state.store_recs_for(language) else {
+        return HomeStoreRecommendations::default();
+    };
+    let ml = recs.queues.iter().find(|(kind, _)| kind == "ml").map(|(_, ids)| ids.as_slice());
+    // Own only the ranked IDs before borrowing the real Store extension.
+    // The existing actor already authenticated the recommendation sources.
+    let ids: Vec<_> = ml.filter(|_| tab == HomeTab::Recommended).into_iter()
+        .flatten().copied().chain(recs.friends.iter().map(|&(id, _)| id)).collect();
+    if ids.is_empty() {
+        return HomeStoreRecommendations::default();
+    }
+    with_store(f.app, f.actions, |store, cx| {
+        let platform_mask = store.bp_platform_mask();
+        let scope = HomeStoreScope { owner, login, language, platform_mask };
+        let limit = if tab == HomeTab::Recommended {
+            // Owned Play Next is independent; allow for its overlapping
+            // AppIDs so filtering or deduplication cannot starve the shelf.
+            HOME_STORE_CARD_LIMIT + HOME_PLAY_NEXT_LIMIT
+        } else {
+            HOME_STORE_CARD_LIMIT
+        };
+        let mut unconfirmed = false;
+        let (cards, incomplete_window) = ranked_home_store_cards(ids, hidden, limit, |id| {
+            if platform_mask != 0 {
+                match store.bp_platform_allows(cx, id) {
+                    Some(Ok(true)) => (),
+                    Some(Ok(false)) => return false,
+                    _ => { unconfirmed = true; return false; }
+                }
+            }
+            // Reuse Store's content policy, not a second PIN or classification.
+            match store.shown(id) {
+                Some(visible) => visible,
+                None => { unconfirmed = true; false }
+            }
+        });
+        HomeStoreRecommendations { scope: Some(scope), cards, unconfirmed: unconfirmed || incomplete_window }
+    }).unwrap_or(HomeStoreRecommendations { unconfirmed: true, ..Default::default() })
+}
+
+#[cfg(test)]
+#[test]
+fn home_store_platform_projection_filters_before_paging_and_skips_hidden_or_duplicate_ids() {
+    use std::collections::BTreeSet;
+    let mut consulted = Vec::new();
+    let (first, truncated) = ranked_home_store_cards([0, 2, 3, 3, 11, 12, 13, 14], &BTreeSet::from([2]), 2, |id| {
+        consulted.push(id);
+        // 3 is pending/unknown; first two confirmed games can be past the old page cutoff.
+        matches!(id, 12 | 14)
+    });
+    assert_eq!(first, [12, 14]);
+    assert_eq!(consulted, [3, 11, 12, 13, 14]);
+    assert!(!truncated);
+    let (all, truncated) = ranked_home_store_cards([3, 12, 14], &BTreeSet::new(), 3, |_| true);
+    assert_eq!(all, [3, 12, 14]); // Clearing the platform filter restores rank order.
+    assert!(!truncated);
+    let mut reads = 0;
+    let (sparse, truncated) = ranked_home_store_cards(1..=120, &BTreeSet::new(), 2, |_| {
+        reads += 1;
+        false
+    });
+    assert!(sparse.is_empty() && truncated);
+    assert_eq!(reads, HOME_STORE_SOURCE_WINDOW); // No unbounded evidence requests.
+}
+
 fn build_home_model(
     bp: &BigPicture,
     f: &mut Frame,
@@ -3125,6 +3242,7 @@ fn build_home_model(
     pinned: &[model::SteamId],
     friend_activity: super::steam_ui::home::HomeFriendActivity,
     specials: super::steam_ui::home::HomeSpecials,
+    store_recommendations: HomeStoreRecommendations,
 ) -> super::steam_ui::home::HomeModel {
     use super::steam_ui::home::{
         HomeCarouselCard, HomeFriendCard, HomeFriendFavorite, HomeModel, HomeNewsCard, HomeRecommendedCard,
@@ -3325,7 +3443,7 @@ fn build_home_model(
                 .collect()
         })
         .unwrap_or_default();
-    let play_next = client::store_recs::build_play_next_candidates_scoped(&owned_for_play_next, 8);
+    let play_next = client::store_recs::build_play_next_candidates_scoped(&owned_for_play_next, HOME_PLAY_NEXT_LIMIT);
     let mut recommended: Vec<HomeRecommendedCard> = Vec::with_capacity(16);
     for cand in play_next {
         let aid = cand.app_id;
@@ -3348,29 +3466,12 @@ fn build_home_model(
             owned_play_next: true,
         });
     }
-    if let Some(recs) = f.app.state.store_recs_for(i18n::language().steam_name()).filter(|_| f.app.prefs.bp_home_store_recommendations) {
-        let mut store_ids: Vec<AppId> = Vec::new();
-        if let Some((_, ml_ids)) = recs.queues.iter().find(|(k, _)| k == "ml") {
-            for &aid in ml_ids {
-                if aid != 0 && !store_ids.contains(&aid) {
-                    store_ids.push(aid);
-                }
-            }
-        }
-        for &(aid, _) in &recs.friends {
-            if aid != 0 && !store_ids.contains(&aid) {
-                store_ids.push(aid);
-            }
-        }
-        for aid in store_ids.into_iter().take(12) {
-            if hidden.contains(&aid) || recommended.iter().any(|r| r.app_id == aid) {
-                continue;
-            }
-            let title = f
-                .app
-                .state
-                .app_name(aid)
-                .map(String::from)
+    if bp.steam_home_tab == super::steam_ui::home::HomeTab::Recommended {
+        let own_ids: std::collections::BTreeSet<_> = recommended.iter().map(|r| r.app_id).collect();
+        for aid in store_recommendations.cards.iter().copied()
+            .filter(|id| !own_ids.contains(id)).take(HOME_STORE_CARD_LIMIT)
+        {
+            let title = f.app.state.app_name(aid).map(String::from)
                 .unwrap_or_else(|| format!("App {aid}"));
             recommended.push(HomeRecommendedCard {
                 app_id: aid,
@@ -3411,22 +3512,14 @@ fn build_home_model(
                 owned_play_next: true,
             }
         }));
-        if f.app.prefs.bp_home_store_recommendations
-            && let Some(recs) = f.app.state.store_recs_for(i18n::language().steam_name())
-        {
-            for &(id, _) in &recs.friends {
-                if id == 0 || hidden.contains(&id)
-                    || popular.iter().any(|c: &HomeRecommendedCard| c.app_id == id)
-                { continue; }
-                let owned = installed.is_some_and(|m| m.contains_key(&id))
-                    || f.app.state.apps.as_ref().is_some_and(|apps| apps.contains_key(&id));
-                let title = f.app.state.app_name(id).map(String::from)
-                    .unwrap_or_else(|| format!("App {id}"));
-                popular.push(HomeRecommendedCard {
-                    app_id: id, title, subtitle: String::new(), update_size: None, owned_play_next: owned,
-                });
-                if popular.len() == 12 { break; }
-            }
+        for &id in &store_recommendations.cards {
+            let owned = installed.is_some_and(|m| m.contains_key(&id))
+                || f.app.state.apps.as_ref().is_some_and(|apps| apps.contains_key(&id));
+            let title = f.app.state.app_name(id).map(String::from)
+                .unwrap_or_else(|| format!("App {id}"));
+            popular.push(HomeRecommendedCard {
+                app_id: id, title, subtitle: String::new(), update_size: None, owned_play_next: owned,
+            });
         }
     }
 
@@ -3446,6 +3539,8 @@ fn build_home_model(
         friend_favorites,
         friend_activity,
         recommended,
+        store_scope: store_recommendations.scope,
+        store_unconfirmed: store_recommendations.unconfirmed,
     }
 }
 
@@ -3454,6 +3549,7 @@ fn apply_home_action(
     ui: &Ui,
     f: &mut Frame,
     action: super::steam_ui::home::HomeAction,
+    model: &super::steam_ui::home::HomeModel,
 ) {
     use super::steam_ui::home::HomeAction;
     match action {
@@ -3491,6 +3587,26 @@ fn apply_home_action(
             }
         },
         HomeAction::OpenStoreApp(id) => bp.open(Page::StoreApp(id), f.now),
+        HomeAction::OpenStoreRecommendation(id, owned) => {
+            let Some(painted) = model.store_scope else { return; };
+            if home_recs_scope(f.app) != Some((painted.owner, painted.login, painted.language))
+                || model.active_tab != bp.steam_home_tab
+                || !model.has_store_recommendation(id, owned)
+            {
+                return;
+            }
+            let hidden = with_library(f.app, f.actions, |lib, _| lib.hidden_set()).unwrap_or_default();
+            if hidden.contains(&id) { return; }
+            let current = with_store(f.app, f.actions, |store, cx| {
+                let mask = store.bp_platform_mask();
+                mask == painted.platform_mask
+                    && (mask == 0 || matches!(store.bp_platform_allows(cx, id), Some(Ok(true))))
+                    && store.shown(id) == Some(true)
+            }).unwrap_or(false);
+            if current {
+                if owned { open_game(bp, f, id); } else { bp.open(Page::StoreApp(id), f.now); }
+            }
+        }
         HomeAction::OpenSpecial(id) => {
             let hidden = with_library(f.app, f.actions, |lib, _| lib.hidden_set()).unwrap_or_default();
             if home_specials(f, bp.steam_home_tab, &hidden).cards().iter().any(|c| c.app_id == id) {
@@ -3550,7 +3666,7 @@ fn maybe_request_home_store_recs(ctx: &egui::Context, app: &mut SteamApp) {
     ctx.data_mut(|d|d.insert_temp(key,req));
 }
 
-fn home_recs_status(bp:&mut BigPicture,ui:&Ui,f:&mut Frame,top:f32,height:f32)->f32 {
+fn home_recs_status(bp:&mut BigPicture,ui:&Ui,f:&mut Frame,top:f32,height:f32,store_unconfirmed:bool)->f32 {
     use super::steam_ui::{home::HomeTab,primitives::{sp_row_info,sp_row_action}};
     if !f.app.prefs.bp_home_store_recommendations || f.app.demo
         || !matches!(bp.steam_home_tab,HomeTab::Recommended|HomeTab::WhatsNew) {return height;}
@@ -3559,14 +3675,14 @@ fn home_recs_status(bp:&mut BigPicture,ui:&Ui,f:&mut Frame,top:f32,height:f32)->
     let pending=f.app.state.store_recs_pending(language);
     let failed=f.app.state.store_recs_failed(language);
     let ready=f.app.state.store_recs_for(language).is_some();
-    if ready && failed==0 {return height;}
+    if ready && failed==0 && !store_unconfirmed {return height;}
     let key=Id::unique("bp-home-store-recs-request-v33");
     let now=ui.input(|i|i.time);
     let exhausted=scope.is_some_and(|(owner,login,language)|ui.ctx().data(|d|d.get_temp::<HomeRecsRequest>(key))
         .is_some_and(|r|(r.owner,r.login,r.language)==(owner,login,language)&&r.sends>=3&&now>=r.next));
     let status=if scope.is_none(){t!("Offline")}
         else if pending {t!("Loading")}
-        else if failed!=0 && ready {t!("Some recommendations unavailable")}
+        else if (failed!=0 || store_unconfirmed) && ready {t!("Some recommendations unavailable")}
         else if failed!=0 || exhausted {t!("Recommendations unavailable")}
         else {t!("Checking recommendations")};
     let s=steam_views_scale(bp,ui,f);
@@ -3658,17 +3774,38 @@ fn home(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
         };
         let pinned = owner.and_then(|id| f.app.prefs.favorite_friends_by_account.get(&id)).cloned().unwrap_or_default();
         let specials = home_specials(f, bp.steam_home_tab, &hidden);
-        let fp = home_model_fingerprint(bp, f.app, &folders, &recent, &hidden, &news, now_unix() / 60, &pinned, &activity, &specials);
+        let store_recommendations = home_store_recommendations(f, bp.steam_home_tab, &hidden);
+        let fp = home_model_fingerprint(bp, f.app, &folders, &recent, &hidden, &news,
+            now_unix() / 60, &pinned, &activity, &specials, &store_recommendations);
         let key = Id::unique(("steam-home-model", bp.in_game()));
         let previous = ui.ctx().data(|d| d.get_temp::<HomeModelCache>(key));
         let model = previous.clone().and_then(|c| c.matching(fp))
             .unwrap_or_else(|| {
                 let model = std::sync::Arc::new(build_home_model(bp, f, updates_only, news, installed, folders.home_builds.get(),
-                    &recent, &hidden, owner, &pinned, activity, specials));
+                    &recent, &hidden, owner, &pinned, activity, specials, store_recommendations));
                 ui.ctx().data_mut(|d| d.insert_temp(key, HomeModelCache { fingerprint: fp, model: model.clone() }));
                 model
             });
         if let Some(previous) = previous {
+            if !std::sync::Arc::ptr_eq(&previous.model, &model)
+                && (previous.model.store_scope != model.store_scope
+                    || !previous.model.same_store_recommendation_order(&model))
+            {
+                super::steam_ui::home::retire_store_recommendation_contacts(ui);
+                if let Some(id) = bp.focus.current.filter(|&id| previous.model.store_recommendation_focus(id)) {
+                    let same_viewer = previous.model.store_scope.zip(model.store_scope)
+                        .is_some_and(|(old, new)| (old.owner, old.login, old.language)
+                            == (new.owner, new.login, new.language));
+                    bp.focus.take_press();
+                    if same_viewer && model.store_recommendation_focus(id) {
+                        // Preserve the exact card and let the existing rail
+                        // reveal/clamp its new horizontal geometry.
+                        bp.focus.moved = true;
+                    } else {
+                        bp.focus.redirect_direction(bp.steam_home_tab.id());
+                    }
+                }
+            }
             let owner_changed = previous.model.friend_owner != model.friend_owner;
             if owner_changed {
                 for key in ["steam-home-friends-favorites", "steam-home-friends-online", "steam-home-friends"] {
@@ -3684,10 +3821,10 @@ fn home(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
         }
         let (height, action) = super::steam_ui::home::draw(bp, ui, f, top, model.as_ref());
         if let Some(act) = action {
-            apply_home_action(bp, ui, f, act);
+            apply_home_action(bp, ui, f, act, model.as_ref());
             return height;
         }
-        return home_recs_status(bp,ui,f,top,height);
+        return home_recs_status(bp,ui,f,top,height,model.store_unconfirmed);
     }
     // Prioritize a currently running game as hero, then most recently played installed game.
     let playing = f.app.state.playing;
