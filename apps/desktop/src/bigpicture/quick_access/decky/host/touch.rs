@@ -68,18 +68,36 @@ impl Batch {
     }
 }
 
+/// One actual painted WebKit surface in the host route.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct Surface {
+    pub(super) rect: Rect,
+    pub(super) clip: Rect,
+    pub(super) cover: Option<Rect>,
+    pub(super) size: [u32; 2],
+    pub(super) scale: f32,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct WheelWitness {
+    frame: u64,
+    surface: Surface,
+    position: Pos2,
+}
+
 pub(super) fn collect(
     contact: &mut Option<Contact>,
+    wheel: &mut Option<WheelWitness>,
+    frame: u64,
     input: &InputState,
-    rect: Rect,
-    clip: Rect,
-    size: [u32; 2],
-    scale: f32,
+    surface: Surface,
 ) -> Batch {
     let mut out = Batch::default();
+    let previous_wheel = wheel.take();
+    let Surface { rect, clip, cover, size, scale } = surface;
     let Some(hit) = TextureHitMap::new(rect, clip, size).filter(|_| {
         input.focused && !input.events.iter().any(|e| matches!(e, Event::WindowFocused(false)))
-    }) else {
+    }).map(|hit| hit.excluding(cover)) else {
         out.cancel(contact);
         out.tap = Some(false);
         return out;
@@ -90,6 +108,49 @@ pub(super) fn collect(
         out.cancel(contact);
     }
     let pixel = |pos| hit.page_pixel(pos);
+    let scroll = input.smooth_scroll_delta.y;
+    let live_delta = scroll.is_finite() && scroll.abs() > 0.1;
+    let raw_sample = input.events.iter().rposition(|event| matches!(event,
+        Event::MouseWheel { phase: TouchPhase::Move, delta, .. }
+            if delta.y.is_finite() && delta.y != 0.0
+    ));
+    let point = input.pointer.latest_pos().and_then(|pos| pixel(pos).map(|p| (pos, p)));
+    let near_contact = contact.is_some() || input.events.iter().any(|event| matches!(event,
+        Event::PointerButton { button: PointerButton::Primary, pos, .. } if hit.contains(*pos)
+    ));
+    if (live_delta || raw_sample.is_some()) && (point.is_some() || near_contact) {
+        // A wheel sample and a release cannot authorize different DOM
+        // positions in one pass, including UP then PointerGone.
+        out.cancel(contact);
+        out.tap = Some(false);
+        if let Some((position, p)) = point
+            && live_delta && scale.is_finite() && scale > 0.0
+        {
+            let witnessed = if let Some(at) = raw_sample {
+                !input.events[at + 1..].iter().any(|event| match event {
+                    Event::PointerMoved(pos) | Event::PointerButton { pos, .. } => *pos != position,
+                    Event::PointerGone => true,
+                    _ => false,
+                })
+            } else {
+                // egui's smoothing tail has no routing identity. Never
+                // transfer it after a hidden pass, clip change or pointer move.
+                previous_wheel.is_some_and(|w| {
+                    w.frame.checked_add(1) == Some(frame) && w.surface == surface && w.position == position
+                        && !input.events.iter().any(|event| match event {
+                            Event::PointerMoved(pos) | Event::PointerButton { pos, .. } => *pos != position,
+                            Event::PointerGone => true,
+                            _ => false,
+                        })
+                })
+            };
+            if witnessed {
+                *wheel = Some(WheelWitness { frame, surface, position });
+                out.wheel = Some((p, (-scroll / scale).clamp(-400.0, 400.0)));
+            }
+        }
+        return out;
+    }
     let mut starts = 0;
     let mut trailing: Option<usize> = None;
     for event in &input.events {
@@ -165,12 +226,6 @@ pub(super) fn collect(
     if !input.pointer.primary_down() {
         out.cancel(contact);
     }
-    if let Some(p) = input.pointer.latest_pos().and_then(pixel) {
-        let scroll = input.smooth_scroll_delta.y;
-        if scroll.is_finite() && scroll.abs() > 0.1 && scale.is_finite() && scale > 0. {
-            out.wheel = Some((p, (-scroll / scale).clamp(-400., 400.)));
-        }
-    }
     out
 }
 
@@ -211,7 +266,8 @@ mod tests {
         };
         let mut batch = Batch::default();
         ctx.run_ui(raw, |ui| {
-            batch = ui.input(|i| collect(contact, i, rect, clip, size, scale));
+            let surface = Surface { rect, clip, cover: None, size, scale };
+            batch = ui.input(|i| collect(contact, &mut None, 1, i, surface));
         })
         .textures_delta
         .clear();
@@ -247,6 +303,95 @@ mod tests {
                     assert!(out.events.is_empty(), "scale={scale}");
                     assert_eq!(out.tap, Some(false));
                 }
+            }
+        }
+    }
+
+    fn wheel_event(delta: f32) -> Event {
+        Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, delta),
+            phase: TouchPhase::Move,
+            source: egui::MouseWheelSource::Trackpad,
+            modifiers: Default::default(),
+        }
+    }
+
+    #[test]
+    fn wheel_tail_needs_continuous_same_paint_and_notice_cancels_existing_capture() {
+        let ctx = Context::default();
+        let rect = Rect::from_min_size(pos2(40., 30.), vec2(440., 350.));
+        let surface = Surface { rect, clip: rect.shrink(4.), cover: None, size: [440, 350], scale: 1.0 };
+        let pos = rect.center();
+        let mut contact = None;
+        let mut wheel = None;
+        let mut step = |frame, surface, events, delta| {
+            let mut out = Batch::default();
+            let raw = RawInput { events, screen_rect: Some(rect.expand(30.0)), ..Default::default() };
+            ctx.run_ui(raw, |ui| {
+                ui.ctx().input_mut(|i| i.smooth_scroll_delta = vec2(0.0, delta));
+                out = ui.input(|i| collect(&mut contact, &mut wheel, frame, i, surface));
+            }).textures_delta.clear();
+            out
+        };
+        assert!(step(1, surface, vec![Event::PointerMoved(pos), wheel_event(10.)], 10.).wheel.is_some());
+        assert!(step(2, surface, vec![], 6.).wheel.is_some());
+        assert!(step(4, surface, vec![], 4.).wheel.is_none()); // invisible frame 3
+        assert!(step(5, surface, vec![wheel_event(8.)], 8.).wheel.is_some());
+        let mut covered_elsewhere = surface;
+        covered_elsewhere.cover = Some(Rect::from_min_max(rect.min, pos - vec2(8., 8.)));
+        assert!(step(6, covered_elsewhere, vec![], 4.).wheel.is_none()); // paint changed
+        let down = step(7, surface, vec![button(pos.x, pos.y, true)], 0.);
+        assert_eq!(down.events, [("down", [220, 175])]);
+        let mut covered_here = surface;
+        covered_here.cover = Some(Rect::from_center_size(pos, vec2(60., 30.)));
+        assert_eq!(step(8, covered_here, vec![], 0.).events, [("cancel", [220, 175])]);
+        assert!(step(9, surface, vec![button(pos.x, pos.y, false)], 0.).events.is_empty());
+        assert!(step(10, covered_here, vec![wheel_event(10.)], 10.).wheel.is_none());
+        let tap = step(11, surface, vec![button(pos.x, pos.y, true), button(pos.x, pos.y, false)], 0.);
+        assert_eq!(tap.tap, Some(true));
+    }
+
+    #[test]
+    fn wheel_retires_a_held_release_and_cannot_arm_tap_at_any_drawer_scale() {
+        for scale in [1.0, 1.25, 1.5, 1.42] {
+            for (width, height) in [(476.0, 520.0), (546.0, 380.0)] {
+                let ctx = Context::default();
+                let mut contact = None;
+                let rect = Rect::from_min_size(pos2(28., 44.), vec2(width, height) * scale);
+                let clip = rect.shrink(10. * scale);
+                let pos = rect.center();
+                let size = [400, 320];
+                let target = TextureHitMap::new(rect, clip, size).unwrap().page_pixel(pos).unwrap();
+                assert_eq!(pass_at(&ctx, &mut contact, vec![button(pos.x, pos.y, true)], rect, clip, size, scale).events,
+                    [("down", target)]);
+                let mut out = Batch::default();
+                let raw = RawInput {
+                    events: vec![wheel_event(14.0 * scale), button(pos.x, pos.y, false)],
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000., 1000.))),
+                    ..Default::default()
+                };
+                let surface = Surface { rect, clip, cover: None, size, scale };
+                ctx.run_ui(raw, |ui| {
+                    ui.ctx().input_mut(|i| i.smooth_scroll_delta = vec2(0., 14. * scale));
+                    out = ui.input(|i| collect(&mut contact, &mut None, 2, i, surface));
+                }).textures_delta.clear();
+                assert_eq!(out.events, [("cancel", target)]);
+                assert_eq!(out.tap, Some(false));
+                let (point, delta) = out.wheel.unwrap();
+                assert_eq!(point, target);
+                assert!((delta + 14.0).abs() < 0.001);
+
+                // End the synthetic wheel stream before the fresh press;
+                // egui intentionally retains smoothing on a wheel Move.
+                let mut end = wheel_event(0.0);
+                if let Event::MouseWheel { phase, .. } = &mut end {
+                    *phase = TouchPhase::End;
+                }
+                let fresh = pass_at(&ctx, &mut contact,
+                    vec![end, button(pos.x, pos.y, true), button(pos.x, pos.y, false)], rect, clip, size, scale);
+                assert_eq!(fresh.events, [("down", target), ("up", target)]);
+                assert_eq!(fresh.tap, Some(true));
             }
         }
     }

@@ -4,7 +4,10 @@
 //! produce eligibility: the exact app/client PID and current compositor epoch
 //! must also be attested by the private game capture protocol.
 use super::{focus, game_capture, ipc};
-use crate::bigpicture::system::{recording::RecordingScope, recording_audio::{GamePlaybackOwner, RecordingAudioIntent}};
+use crate::bigpicture::system::{
+    recording::RecordingScope,
+    recording_audio::{GamePlaybackOwner, PlaybackProcess, RecordingAudioIntent},
+};
 use std::{env, fs, io, os::unix::{fs::MetadataExt, net::UnixStream}, path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock}, time::{Duration, Instant}};
 use tokio::{runtime::Runtime, time::timeout};
@@ -32,11 +35,14 @@ fn process_stamp(pid: u32) -> Option<ProcessStamp> {
     let base = format!("/proc/{pid}");
     // SAFETY: geteuid has no arguments.
     if fs::metadata(&base).ok()?.uid() != unsafe { libc::geteuid() } { return None; }
-    let raw = fs::read_to_string(format!("{base}/stat")).ok()?;
+    parse_process_stamp(pid, &fs::read_to_string(format!("{base}/stat")).ok()?)
+}
+
+fn parse_process_stamp(pid: u32, raw: &str) -> Option<ProcessStamp> {
     let (prefix, tail) = raw.rsplit_once(") ")?;
     if prefix.split_once(" (")?.0.parse::<u32>().ok()? != pid { return None; }
     let fields: Vec<_> = tail.split_ascii_whitespace().collect();
-    if matches!(*fields.first()?, "Z" | "X") { return None; }
+    if matches!(*fields.first()?, "Z" | "X" | "x") { return None; }
     Some(ProcessStamp { pid, parent: fields.get(1)?.parse().ok()?,
         born: fields.get(19)?.parse::<u64>().ok().filter(|&n| n != 0)? })
 }
@@ -102,12 +108,14 @@ pub(super) struct VerifiedCandidate {
 fn playback_owner(scene: &focus::RecordingCandidate, launcher: ProcessStamp, app: u32) -> Option<GamePlaybackOwner> {
     let pid = scene.view.pid;
     if pid == launcher.pid || process_stamp(launcher.pid)? != launcher { return None; }
-    let stamp = process_stamp(pid)?;
-    if stamp.born != scene.started || stamp.born < launcher.born { return None; }
-    let file = fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
+    let process = PlaybackProcess::observe(pid).ok()?;
+    let stamp = || parse_process_stamp(pid, &process.stat().ok()?);
+    let initial = stamp()?;
+    if initial.born != scene.started || initial.born < launcher.born { return None; }
+    let file = process.cgroup().ok()?;
     let group = focus::recording_cgroup(&file, app, launcher.pid)?;
-    if process_stamp(pid)? != stamp || process_stamp(launcher.pid)? != launcher { return None; }
-    GamePlaybackOwner::new(pid, scene.started, group.to_owned()).ok()
+    if stamp()? != initial || process_stamp(launcher.pid)? != launcher { return None; }
+    GamePlaybackOwner::from_observed(process, scene.started, group.to_owned()).ok()
 }
 
 pub(super) async fn inspect(key: Key, peer: &ManagedPeer) -> Option<VerifiedCandidate> {
@@ -276,6 +284,18 @@ mod tests {
         for invalid in ["0::/", "0::/other/app-aurora-game7-11.scope", "0::/user.slice/app-aurora-game9-10.scope",
             "0::/app-aurora-game7-10.scope//nested", "0::/app-aurora-game7-10.scope\n0::/elsewhere"]
         { assert!(focus::recording_cgroup(invalid, 7, 10).is_none()); }
+    }
+
+    #[test]
+    fn w37_recording_scope_process_stamp_distinguishes_same_pid_generations() {
+        let raw = |state, born| format!("20 (synthetic ) game) {state} 10 {} {born}", vec!["1"; 17].join(" "));
+        let first = parse_process_stamp(20, &raw("S", 55)).unwrap();
+        assert_eq!(first, ProcessStamp { pid: 20, parent: 10, born: 55 });
+        assert_ne!(parse_process_stamp(20, &raw("S", 56)), Some(first));
+        assert!(parse_process_stamp(21, &raw("S", 55)).is_none());
+        for state in ["Z", "X", "x"] {
+            assert!(parse_process_stamp(20, &raw(state, 55)).is_none());
+        }
     }
 
     #[test]

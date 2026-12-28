@@ -2194,6 +2194,88 @@ fn update_blocks_play(state: &client::State, game: &InstalledGame, available: im
     available()
 }
 
+/// Read-only evidence for the requested installation; AppID is not a copy ID.
+/// Without a selected installed copy, keep the existing app-level install view.
+pub(crate) fn download_status_for_copy<'a>(
+    state: &'a client::State,
+    id: AppId,
+    copy: Option<&InstalledGame>,
+) -> Option<&'a model::DownloadStatus> {
+    state.downloads.get(&id).filter(|d| {
+        d.app_id == id
+            && copy.is_none_or(|game| {
+                client::family::viewer(state).is_some()
+                    && game.app_id == id
+                    && d.install_dir.as_ref() == Some(&game.install_dir)
+            })
+    })
+}
+
+fn queued_download_for_copy(
+    state: &client::State,
+    id: AppId,
+    copy: Option<&InstalledGame>,
+) -> bool {
+    state.download_queue.contains(&id)
+        && (copy.is_none()
+            || download_status_for_copy(state, id, copy)
+                .is_some_and(|d| d.phase == model::DownloadPhase::Queued))
+}
+
+pub(crate) fn download_action_for_copy(
+    state: &client::State,
+    id: AppId,
+    copy: Option<&InstalledGame>,
+) -> Option<MainAction> {
+    use model::DownloadPhase;
+    let status = download_status_for_copy(state, id, copy);
+    if let Some(d) = status.filter(|d| !matches!(d.phase, DownloadPhase::Done | DownloadPhase::Failed)) {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if d.phase == DownloadPhase::Finishing {
+            return Some(MainAction::Finishing);
+        }
+        return Some(MainAction::Busy {
+            fraction: d.fraction(),
+            verifying: d.verifying(),
+            paused: d.paused,
+        });
+    }
+    if queued_download_for_copy(state, id, copy) {
+        return Some(MainAction::Queued);
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        use client::download::held::Reason;
+        let mut same_copy = state.held.rows.iter().filter(|row| {
+            let req = &row.request;
+            req.app_id == id
+                && copy.is_none_or(|game| {
+                    client::family::viewer(state).is_some()
+                        && game.app_id == id
+                        && req.library == game.library
+                        && req.target.as_ref().is_some_and(|target| {
+                            req.library.join("steamapps/common").join(target.folder()) == game.install_dir
+                        })
+                })
+        });
+        if let Some(row) = same_copy.next().filter(|_| same_copy.next().is_none()) {
+            return Some(match &row.reason {
+                Reason::Saved => MainAction::Queued,
+                Reason::Paused => MainAction::DownloadIssue { paused: true, failed: false },
+                Reason::PausedFailure(_) => MainAction::DownloadIssue { paused: true, failed: true },
+                _ => MainAction::DownloadIssue { paused: false, failed: true },
+            });
+        }
+        // The legacy pause marker carries neither an installation nor a job.
+        if copy.is_none() && state.held.paused.as_ref().is_some_and(|(app, _)| *app == id) {
+            return Some(MainAction::DownloadIssue { paused: true, failed: true });
+        }
+    }
+    status
+        .filter(|d| d.phase == DownloadPhase::Failed && !is_cancelled_download_error(d.error.as_deref()))
+        .map(|d| MainAction::DownloadIssue { paused: d.paused, failed: true })
+}
+
 fn installed_action(state: &client::State, game: &InstalledGame, available: impl FnOnce() -> bool) -> MainAction {
     let id = game.app_id;
     if state.playing == Some(id) {
@@ -2563,6 +2645,9 @@ struct ShortcutPrefixChoice {
 #[derive(Default)]
 pub struct Library {
     pending_dlc: BTreeMap<u64,FrozenDlcReview>,
+    // Keep the legacy values separate from the current account's projection,
+    // so neither the old eframe snapshot nor a new account inherits the latter.
+    language_legacy: BTreeMap<AppId, String>,
     /// Declarative library layout tree from the active theme (empty = default Aurora library).
     layout: Option<SharedLibraryLayout>,
     /// This frame's downloads (paused?) and queue, for the right-click menu.
@@ -2891,6 +2976,7 @@ impl Extension for Library {
         let switched = matches!(event, client::Event::LoggedIn { steam_id, .. }
             if self.account.is_some_and(|owner| owner != *steam_id));
         if switched || matches!(event, client::Event::LoggedOut { .. } | client::Event::LoginFailed(_) | client::Event::ConnectionError { .. }) {
+            self.replace_game_language_projection(BTreeMap::new());
             self.reader = None;
             self.news_selection = None;
             self.cloud_hold = None;
@@ -3007,6 +3093,9 @@ impl Extension for Library {
                     self.plugin_selected = None;
                 }
                 self.account = Some(*steam_id);
+                #[cfg(not(test))]
+                self.restore_saved_game_languages(client::family::viewer(ctx.state)
+                    .filter(|owner| *owner == *steam_id && ctx.state.launch_epoch != 0));
                 #[cfg(all(target_os = "linux", target_arch = "aarch64", not(test)))]
                 if *steam_id != 0 && ctx.state.account != "demo" {
                     // Restore a trusted current cache after restart/relogin;
@@ -3365,9 +3454,15 @@ impl Extension for Library {
                 Err(err) => tracing::warn!(kind = ?err.kind(), "Could not save private game wrapper choices"),
             }
         }
+        let mut games = self.games.clone();
+        for (&app, legacy) in &self.language_legacy {
+            if let Some(settings) = games.get_mut(&app) {
+                settings.language.clone_from(legacy);
+            }
+        }
         let saved = Saved {
             tile: self.tile,
-            games: self.games.clone(),
+            games,
             favorites: self.favorites.clone(),
             hidden: self.hidden.clone(),
             custom: self.custom.clone(),
@@ -3423,6 +3518,9 @@ impl Extension for Library {
         let saved: Saved = serde_json::from_str(data).unwrap_or_default();
         self.tile = if saved.tile > 0.0 { saved.tile } else { 160.0 };
         self.games = saved.games;
+        self.language_legacy.clear();
+        #[cfg(not(test))]
+        self.restore_saved_game_languages(self.account);
         #[cfg(all(target_os = "linux", target_arch = "aarch64", not(test)))]
         { self.launch_options_book = LaunchOptionsBook::read(&client::store::config_dir()).ok(); }
         self.favorites = saved.favorites;
@@ -7010,8 +7108,10 @@ impl Library {
             return;
         };
         let (name, installed, owned) = (name.clone(), installed.cloned(), owned.cloned());
-        let download = ctx.state.downloads.get(&id).cloned().filter(|d| !matches!(d.phase, model::DownloadPhase::Done | model::DownloadPhase::Failed));
-        let queued = ctx.state.download_queue.contains(&id);
+        let download = download_status_for_copy(ctx.state, id, installed.as_ref())
+            .filter(|d| !matches!(d.phase, model::DownloadPhase::Done | model::DownloadPhase::Failed))
+            .cloned();
+        let queued = queued_download_for_copy(ctx.state, id, installed.as_ref());
         let soundtrack = is_soundtrack_app(ctx, id);
 
         egui::ScrollArea::vertical().id_salt(("game", id)).auto_shrink([false, false]).show(ui, |ui| {
@@ -8425,29 +8525,8 @@ impl Library {
         if ctx.state.install_script.contains_key(&id) || ctx.state.shader_compiling.contains_key(&id) {
             return MainAction::Preparing;
         }
-        if let Some(d) = ctx.state.downloads.get(&id).filter(|d| !matches!(d.phase, model::DownloadPhase::Done | model::DownloadPhase::Failed)) {
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            if d.phase == model::DownloadPhase::Finishing {
-                return MainAction::Finishing;
-            }
-            return MainAction::Busy { fraction: d.fraction(), verifying: d.verifying(), paused: d.paused };
-        }
-        if ctx.state.download_queue.contains(&id) {
-            return MainAction::Queued;
-        }
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        if let Some(row) = ctx.state.held.rows.iter().find(|r| r.request.app_id == id) {
-            return match &row.reason {
-                client::download::held::Reason::Saved => MainAction::Queued,
-                client::download::held::Reason::Paused => MainAction::DownloadIssue { paused: true, failed: false },
-                client::download::held::Reason::PausedFailure(_) => MainAction::DownloadIssue { paused: true, failed: true },
-                _ => MainAction::DownloadIssue { paused: false, failed: true },
-            };
-        }
-        if let Some(d) = ctx.state.downloads.get(&id) {
-            if d.phase == model::DownloadPhase::Failed && !is_cancelled_download_error(d.error.as_deref()) {
-                return MainAction::DownloadIssue { paused: d.paused, failed: true };
-            }
+        if let Some(action) = download_action_for_copy(ctx.state, id, copy) {
+            return action;
         }
         let soundtrack = is_soundtrack_app(ctx, id);
         let installed = copy.cloned();
@@ -10173,6 +10252,25 @@ impl Library {
     }
 }
 
+#[test]
+fn w38_language_projection_keeps_other_fields_and_never_serializes_another_accounts_choice() {
+    let mut lib = Library::default();
+    lib.set_game_language(42, "english");
+    lib.set_game_branch(42, "stable".to_owned());
+    lib.replace_game_language_projection(BTreeMap::from([(42, "japanese".to_owned()), (43, "french".to_owned())]));
+    assert_eq!(lib.game_manage_snapshot(42).language, "japanese");
+    lib.project_game_language(42, "schinese".to_owned());
+    let old: Saved = serde_json::from_str(&lib.save().unwrap()).unwrap();
+    assert_eq!(old.games[&42].language, "english");
+    assert!(old.games[&43].language.is_empty());
+    lib.replace_game_language_projection(BTreeMap::from([(42, "".to_owned())]));
+    assert_eq!(lib.game_manage_snapshot(42).language, "");
+    assert_eq!(lib.game_manage_snapshot(42).branch, "stable");
+    assert!(lib.game_manage_snapshot(43).language.is_empty());
+    lib.replace_game_language_projection(BTreeMap::new());
+    assert_eq!(lib.game_manage_snapshot(42).language, "english");
+}
+
 impl crate::theme_renderer::LibraryHost for Library {
     fn is_detail_open(&self) -> bool {
         self.custom_selected.is_some()
@@ -11065,6 +11163,81 @@ mod themed_library_tests {
         let mut type_music = Library::default();
         type_music.adv.kinds.insert("music".into());
         assert!(type_music.adv_match_kind(&entry, 0, true));
+    }
+
+    #[test]
+    fn w38_detail_actions_use_the_selected_installation_not_just_the_app() {
+        let id = 426;
+        let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
+        let client = client::Client::from_sender(tx);
+        let fixture = |library: &str| InstalledGame {
+            app_id: id,
+            name: "Fixture".into(),
+            install_dir: std::path::Path::new(library).join("steamapps/common/Fixture"),
+            library: library.into(),
+            size_on_disk: 1024,
+            last_updated: None,
+            last_update_bytes: None,
+            last_played: None,
+            playtime_minutes: None,
+            state: model::InstallState::Installed,
+        };
+        let a = fixture("/fixture/library-a");
+        let b = fixture("/fixture/library-b");
+        let local = local::LocalState { games: vec![a.clone(), b.clone()], ..Default::default() };
+        let theme = Theme::default();
+        let mut registry = extensions::Registry::default();
+        let mut actions = Vec::new();
+        let mut library = Library::default();
+        let mut state = client::State::default();
+        state.phase = client::state::Phase::LoggedIn;
+        state.steam_id = 7;
+        state.launch_epoch = 13;
+        for (phase, paused) in [
+            (model::DownloadPhase::Downloading, true),
+            (model::DownloadPhase::Verifying, false),
+            (model::DownloadPhase::Finishing, false),
+            (model::DownloadPhase::Failed, true),
+        ] {
+            state.downloads.insert(id, model::DownloadStatus {
+                app_id: id,
+                phase,
+                paused,
+                install_dir: Some(a.install_dir.clone()),
+                ..Default::default()
+            });
+            let ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            let current = library.action_for_copy(&ctx, id, Some(&a));
+            let other = library.action_for_copy(&ctx, id, Some(&b));
+            assert!(match current {
+                MainAction::Busy { paused: p, verifying, .. } => {
+                    p == paused && verifying == (phase == model::DownloadPhase::Verifying)
+                        && phase != model::DownloadPhase::Failed
+                }
+                MainAction::DownloadIssue { paused: true, failed: true } =>
+                    phase == model::DownloadPhase::Failed,
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                MainAction::Finishing => phase == model::DownloadPhase::Finishing,
+                _ => false,
+            });
+            assert!(matches!(other, MainAction::Play | MainAction::Update));
+        }
+
+        // Unknown path and an AppID-only pending row cannot replace either copy's action.
+        state.downloads.get_mut(&id).unwrap().install_dir = None;
+        state.download_queue.push(id);
+        assert!(download_action_for_copy(&state, id, Some(&a)).is_none());
+        assert!(download_action_for_copy(&state, id, Some(&b)).is_none());
+        assert_eq!(download_action_for_copy(&state, id, None), Some(MainAction::Queued));
+
+        let row = state.downloads.get_mut(&id).unwrap();
+        row.install_dir = Some(a.install_dir.clone());
+        row.app_id = id + 1;
+        assert!(download_status_for_copy(&state, id, Some(&a)).is_none());
+        state.downloads.get_mut(&id).unwrap().app_id = id;
+        state.steam_id = 0;
+        assert!(download_status_for_copy(&state, id, Some(&a)).is_none());
+        assert!(commands.try_recv().is_err(), "presentation must not send commands");
     }
 
     #[test]
@@ -13120,7 +13293,63 @@ impl Library {
         client::download::set_per_game_gameplay_throttle(id, client::download::gameplay_throttle_override_from_mode(mode));
     }
 
-    /// Only change Aurora's saved preference. Installing content is a separate action.
+    fn project_game_language(&mut self, id: AppId, chosen: String) {
+        let previous = self.games.get(&id).map(|settings| settings.language.clone()).unwrap_or_default();
+        self.language_legacy.entry(id).or_insert(previous);
+        self.set_game_language(id, &chosen);
+    }
+
+    fn replace_game_language_projection(&mut self, values: BTreeMap<AppId, String>) {
+        for (id, legacy) in std::mem::take(&mut self.language_legacy) {
+            if let Some(settings) = self.games.get_mut(&id) {
+                settings.language = legacy;
+            }
+        }
+        for (id, chosen) in values {
+            self.project_game_language(id, chosen);
+        }
+    }
+
+    #[cfg(not(test))]
+    fn restore_saved_game_languages(&mut self, owner: Option<SteamId>) {
+        let values = owner.and_then(|owner| match client::store::game_language_preferences(owner) {
+            Ok(choices) => Some(choices),
+            Err(error) => {
+                tracing::warn!(kind = ?error.kind(), "Game language preferences unavailable");
+                None
+            }
+        }).unwrap_or_default();
+        self.replace_game_language_projection(values);
+    }
+
+    /// Commit to Aurora's private language store before the existing download
+    /// consumers or the properties UI can see a new value. The caller still
+    /// owns the presented input scope and must not auto-request any content.
+    pub(crate) fn commit_game_language(
+        &mut self, state: &client::State, owner: SteamId, login: u64, id: AppId,
+        expected: &str, chosen: &str,
+    ) -> std::io::Result<Option<String>> {
+        use std::io::ErrorKind;
+        if self.account != Some(owner) || client::family::viewer(state) != Some(owner)
+            || login == 0 || state.launch_epoch != login || id == 0
+        {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        let app = state.apps.as_ref().and_then(|apps| apps.get(&id)).ok_or(ErrorKind::NotFound)?;
+        if !chosen.is_empty() && !client::game_language::choices(app).iter().any(|lang| lang == chosen) {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        if self.games.get(&id).map_or("", |settings| settings.language.as_str()) != expected {
+            return Err(ErrorKind::WouldBlock.into());
+        }
+        let durable = client::store::save_game_language_preference(owner, id, expected, chosen)?;
+        let Some(durable) = durable.filter(|actual| actual == chosen) else { return Ok(None) };
+        self.project_game_language(id, durable);
+        Ok(self.games.get(&id).map(|settings| settings.language.clone()))
+    }
+
+    /// Publish a verified choice (also used by existing in-memory test fixtures).
+    /// Installing content is a separate action.
     pub(crate) fn set_game_language(&mut self, id: AppId, language: &str) {
         if language.is_empty() || client::game_language::platform_key(language) {
             self.games.entry(id).or_default().language = language.to_owned();

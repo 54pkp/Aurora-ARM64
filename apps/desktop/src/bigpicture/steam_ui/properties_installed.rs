@@ -1,5 +1,39 @@
 {
+        // A retired panel may refer to a now-disabled opener after an update,
+        // changed volume, or verify transition. Focus only a live root action.
+        fn installed_return_target(opener:Option<Id>,move_id:Id,verify_id:Id,manage_id:Id,
+            move_ready:bool,verify_ready:bool,manage_ready:bool)->Id{
+            if opener==Some(move_id)&&move_ready{move_id}
+            else if opener==Some(manage_id)&&manage_ready{manage_id}
+            else if opener==Some(verify_id)&&verify_ready{verify_id}
+            else if move_ready{move_id}
+            else if verify_ready{verify_id}
+            else if manage_ready{manage_id}
+            else{GamePropertiesTab::InstalledFiles.id()}
+        }
+        fn restore_installed_root(bp:&mut BigPicture,pending:&mut Option<Id>,target:Id){
+            bp.focus.take_press();
+            bp.focus.pause_frame();
+            bp.focus.moved=true;
+            bp.focus.by_pointer=false;
+            bp.focus.current=Some(target);
+            bp.preferred=Some(target);
+            *pending=(target!=GamePropertiesTab::InstalledFiles.id()).then_some(target);
+        }
+        #[cfg(test)]
+        {
+            let move_id=Id::new("w37-move");
+            let verify_id=Id::new("w37-verify");
+            let manage_id=Id::new("w37-manage");
+            assert_eq!(installed_return_target(Some(move_id),move_id,verify_id,manage_id,true,true,true),move_id);
+            assert_eq!(installed_return_target(Some(manage_id),move_id,verify_id,manage_id,true,true,true),manage_id);
+            assert_eq!(installed_return_target(Some(move_id),move_id,verify_id,manage_id,false,true,false),verify_id);
+            assert_eq!(installed_return_target(Some(move_id),move_id,verify_id,manage_id,false,false,true),manage_id);
+            assert_eq!(installed_return_target(Some(manage_id),move_id,verify_id,manage_id,true,false,false),move_id);
+            assert_eq!(installed_return_target(Some(move_id),move_id,verify_id,manage_id,false,false,false),GamePropertiesTab::InstalledFiles.id());
+        }
         let back_key = installed_back_key(ui.ctx());
+        let panel_key = Id::unique(("bp-installed-files-panel",ui.ctx().viewport_id()));
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             let qa_legacy = installed.as_ref().is_some_and(|g|
                 qa_tool_properties::enabled(id) && properties_owner.is_some() && has_manage_snapshot
@@ -43,7 +77,13 @@
             if !scoped_blocking
                 && manage::progress_show(bp, ui, f, id, &mut y, width) {
                 paint_scoped_readout(ui, &mut y);
-                ui.ctx().data_mut(|d| d.remove::<InstalledBackReceipt>(back_key));
+                // The live update/retry owns this view. Do not resurrect a
+                // hidden pre-update accordion or its retired Back receipt.
+                ui.ctx().data_mut(|d|{
+                    d.remove::<InstalledBackReceipt>(back_key);
+                    d.remove::<InstalledBackReceipt>(back_key.with("retired"));
+                    d.remove::<PanelVisit>(panel_key);
+                });
                 f.view = orig_view;
                 f.pad = orig_pad;
                 f.s = orig_s;
@@ -63,7 +103,13 @@
                 width,
             ) {
                 paint_scoped_readout(ui, &mut y);
-                ui.ctx().data_mut(|d| d.remove::<InstalledBackReceipt>(back_key));
+                // The live update/retry owns this view. Do not resurrect a
+                // hidden pre-update accordion or its retired Back receipt.
+                ui.ctx().data_mut(|d|{
+                    d.remove::<InstalledBackReceipt>(back_key);
+                    d.remove::<InstalledBackReceipt>(back_key.with("retired"));
+                    d.remove::<PanelVisit>(panel_key);
+                });
                 f.view = orig_view;
                 f.pad = orig_pad;
                 f.s = orig_s;
@@ -73,6 +119,7 @@
         #[derive(Clone, PartialEq, Eq)]
         struct InstalledCopy {
             account: model::SteamId,
+            login_epoch: u64,
             app: AppId,
             visit: (u64, u64),
             library: std::path::PathBuf,
@@ -94,10 +141,10 @@
             panel: FilePanel,
             frame: u64,
         }
-        let panel_key = Id::unique(("bp-installed-files-panel", ui.ctx().viewport_id()));
         if let Some(g) = installed.as_ref() {
             let copy = InstalledCopy {
                 account: f.app.state.steam_id,
+                login_epoch: f.app.state.launch_epoch,
                 app: id,
                 visit: (bp.page_focus_epoch, bp.page_since.to_bits()),
                 library: g.library.clone(),
@@ -109,7 +156,8 @@
             let frame = ui.ctx().cumulative_frame_nr();
             let base_enabled = property_view_clear(bp, ui, id, false)
                 && !f.app.demo && !f.app.exiting;
-            let fresh = base_enabled && !bp.focus.moved && ui.ctx().current_pass_index() == 0;
+            let fresh = base_enabled && !bp.focus.moved && ui.ctx().current_pass_index() == 0
+                && !ui.ctx().will_discard();
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             let current_copies = &f.app.local.installations;
             #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
@@ -136,8 +184,9 @@
             let returning_move = bp.installed_move_picker_return_pending(id);
             #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
             let returning_move = false;
-            let retired = take_installed_back_receipt(ui.ctx(), back_key.with("retired"))
-                .is_some_and(|receipt| installed_back_current(receipt, copy.account, copy.app, copy.visit, frame));
+            let retired_receipt = take_installed_back_receipt(ui.ctx(), back_key.with("retired"))
+                .filter(|receipt| installed_back_current(*receipt,copy.account,copy.app,copy.visit,frame));
+            let retired=retired_receipt.is_some();
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             let allow_scoped_panel = !scoped_blocking;
             #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
@@ -148,6 +197,11 @@
                         || (returning_move && matches!(&v.panel, FilePanel::Move))
                         || (returning_uninstall && matches!(&v.panel, FilePanel::Manage)))
             });
+            let old_in_visit=old.as_ref().filter(|v|v.copy.account==copy.account
+                && v.copy.login_epoch==copy.login_epoch && v.copy.app==copy.app && v.copy.visit==copy.visit);
+            let invalidated=old_in_visit.is_some()&&visible.is_none();
+            let closing=retired||invalidated;
+            let fresh=fresh&&!closing;
             let mut next_panel = visible.map(|v| v.panel.clone());
             let panel = next_panel.clone();
             if bp.manage.cleanup_plan.is_some()
@@ -178,7 +232,8 @@
                 let font = w::font(SpTypography::ACTIVITY_META * s);
                 let lbl_w = paint::text_width(&p, &lbl, font.clone());
                 let h = 24.0 * s;
-                if lbl_w <= width * 0.45 {
+                let storage_w=paint::text_width(&p,&storage,w::font_medium(SpTypography::ACTIVITY_META*s));
+                if lbl_w <= width * 0.45 && storage_w <= (width-lbl_w-5.0*s).max(1.0) {
                     paint::line(&p, pos2(left, y + h * 0.5), Align2::LEFT_CENTER,
                         &lbl, font, SpPalette::GREYNEUTRAL_11, width * 0.45);
                     paint::line(&p, pos2(left + lbl_w + 5.0 * s, y + h * 0.5), Align2::LEFT_CENTER,
@@ -186,8 +241,13 @@
                         (width - lbl_w - 5.0 * s).max(1.0));
                     y += h + 18.0 * s;
                 } else {
-                    y = paint::wrapped(&p, pos2(left, y), &format!("{lbl}{storage}"),
-                        font, SpPalette::GREYNEUTRAL_12, width, 3).bottom() + 18.0 * s;
+                    let mut job=egui::text::LayoutJob::simple(format!("{lbl}{storage}"),font,
+                        SpPalette::GREYNEUTRAL_12,width.max(1.0));
+                    job.wrap.break_anywhere=true;
+                    let galley=p.layout_job(job);
+                    let height=galley.size().y;
+                    p.galley(pos2(left,y),galley,SpPalette::GREYNEUTRAL_12);
+                    y+=height+18.0*s;
                 }
             } else {
                 primitives::sp_row_info(ui.painter(), Rect::from_min_size(pos2(left,y),vec2(width,row_h)),
@@ -208,11 +268,16 @@
                     }
                     return false;
                 }
-                if odin_body {
+                let target=if odin_body {r}else{
+                    Rect::from_center_size(r.center(),vec2(r.width().max(paint::MIN_HIT_TARGET_PX),
+                        r.height().max(paint::MIN_HIT_TARGET_PX)))
+                };
+                let activated=if odin_body {
                     paint_properties_card_action(ui, focus, row, r, clip, title, None, Some(caption), false, s)
                 } else {
                     primitives::sp_row_action(ui, focus, row, r, clip, title, None, Some(caption), false, s).activated
-                }
+                };
+                activated&&complete_row_clip(target,clip)&&complete_row_clip(target,ui.clip_rect())
             };
 
             let live_target = f.app.local.libraries.iter().any(|p| p != &g.library)
@@ -232,6 +297,39 @@
             } else {
                 None
             };
+            let manage_ready=base_enabled&&copy_live&&allow_scoped_panel;
+            let verify_id=Id::unique(("bp-manage-verify",id));
+            let legacy_verify_ready=has_manage_snapshot&&!busy&&!running&&copy_live&&base_enabled;
+            #[cfg(all(target_os="linux",target_arch="aarch64"))]
+            let verify_ready=if qa_legacy{legacy_verify_ready}else{
+                let available=base_enabled&&copy_live&&has_manage_snapshot&&!bp.pin_modal_open()
+                    &&!bp.is_lock_screen_active()&&!bp.cloud_conflict.is_open()
+                    &&bp.shortcut_picker.is_none()&&!bp.guide_chord_sheet;
+                scoped.as_ref().and_then(|row|manage::install::properties_integrity_intent(row,
+                    available&&!busy&&!running&&!op_busy,available)).is_some()
+            };
+            #[cfg(not(all(target_os="linux",target_arch="aarch64")))]
+            let verify_ready=legacy_verify_ready;
+            let return_to=|opener:Option<Id>|installed_return_target(opener,move_id,verify_id,manage_id,
+                move_block.is_none(),verify_ready,manage_ready);
+            let stale_root=if panel.is_none(){
+                [pending_focus,bp.focus.current].into_iter().flatten().find(|row|
+                    (*row==move_id&&move_block.is_some())||(*row==verify_id&&!verify_ready)
+                    ||(*row==manage_id&&!manage_ready))
+            }else{None};
+            let closing=closing||stale_root.is_some();
+            let fresh=fresh&&!closing;
+            if closing{
+                let original=retired_receipt.and_then(|r|old_in_visit.map(|_|r.opener))
+                    .or_else(||old_in_visit.map(|v|match &v.panel{
+                        FilePanel::Manage=>manage_id,
+                        FilePanel::Move=>move_id,
+                        #[cfg(not(all(target_os = "linux",target_arch = "aarch64")))]
+                        FilePanel::Review(_)=>move_id,
+                    })).or(stale_root);
+                restore_installed_root(bp,&mut pending_focus,return_to(original));
+                ui.ctx().request_repaint();
+            }
             // W32 Storage Y is an explicit one-use source handoff, not a
             // synthetic A or a preselected destination. Only the real fully
             // painted opener in this exact new InstalledFiles visit can
@@ -247,7 +345,7 @@
                 let whole = target.is_finite() && target.is_positive()
                     && clip.is_finite() && clip.intersect(ui.clip_rect()).contains_rect(target);
                 bp.take_storage_move_picker(f, ui.ctx(), g,
-                    panel.is_none() && !retired && base_enabled && copy_live && allow_scoped_panel
+                    panel.is_none() && !closing && base_enabled && copy_live && allow_scoped_panel
                     && !busy && fresh && whole && move_block.is_none()
                     && !bp.pin_modal_open() && !bp.is_lock_screen_active() && !bp.cloud_conflict.is_open()
                     && bp.shortcut_picker.is_none() && !bp.guide_chord_sheet)
@@ -262,11 +360,13 @@
                 bp.focus.set_first_page_entry(false);
             }
             let switching = if panel.is_none() {
-                bp.preferred = Some(if move_block.is_some() {
-                    Id::unique(("bp-manage-verify", id))
-                } else { move_id });
-                manage::apply_uninstall_focus(&mut pending_focus, move_id,
-                    &mut bp.preferred, &mut bp.focus.current);
+                if !closing&&pending_focus.is_none(){
+                    bp.preferred=Some(return_to(None));
+                }
+                if move_block.is_none(){
+                    manage::apply_uninstall_focus(&mut pending_focus, move_id,
+                        &mut bp.preferred, &mut bp.focus.current);
+                }
                 let request = action(ui, &mut bp.focus, &mut y, move_id,
                     t!("Move this game's content to another folder or drive"),
                     t!("Move install folder"), move_block);
@@ -286,7 +386,9 @@
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             if panel.is_none() && !switching && !qa_legacy {
                 use manage::install::PropertiesIntegrityIntent;
-                let verify_id = Id::unique(("bp-manage-verify", id));
+                if verify_ready{
+                    manage::apply_uninstall_focus(&mut pending_focus,verify_id,&mut bp.preferred,&mut bp.focus.current);
+                }
                 let available = base_enabled && copy_live && has_manage_snapshot && !bp.pin_modal_open()
                     && !bp.is_lock_screen_active() && !bp.cloud_conflict.is_open()
                     && bp.shortcut_picker.is_none() && !bp.guide_chord_sheet;
@@ -332,7 +434,9 @@
                 paint_scoped_readout(ui, &mut y);
             }
             if panel.is_none() && !switching && qa_legacy {
-                let verify_id = Id::unique(("bp-manage-verify", id));
+                if verify_ready{
+                    manage::apply_uninstall_focus(&mut pending_focus,verify_id,&mut bp.preferred,&mut bp.focus.current);
+                }
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 let tool_ink = qa_tool_properties::Cursor::start(ui, id, bp.focus.current == Some(verify_id));
                 let verify_locked = !has_manage_snapshot || busy || running || !copy_live || !base_enabled;
@@ -434,10 +538,12 @@
 
             }
             if panel.is_none() && !switching {
-                manage::apply_uninstall_focus(&mut pending_focus, manage_id,
-                    &mut bp.preferred, &mut bp.focus.current);
+                if manage_ready{
+                    manage::apply_uninstall_focus(&mut pending_focus, manage_id,
+                        &mut bp.preferred, &mut bp.focus.current);
+                }
                 if action(ui, &mut bp.focus, &mut y, manage_id, t!("Manage installed files"),
-                          t!("Manage"), (!base_enabled || !copy_live || !allow_scoped_panel).then(|| if !allow_scoped_panel { t!("Busy") } else { t!("Unavailable") }))
+                          t!("Manage"), (!manage_ready).then(|| if !allow_scoped_panel { t!("Busy") } else { t!("Unavailable") }))
                     && fresh
                 {
                     next_panel = Some(FilePanel::Manage);
@@ -468,9 +574,7 @@
                     t!("Move install folder"), t!("Cancel"), None) && fresh;
                 if close || busy {
                     next_panel = None;
-                    pending_focus = Some(move_id);
-                    bp.focus.current = Some(move_id);
-                    bp.focus.pause_frame();
+                    restore_installed_root(bp,&mut pending_focus,return_to(Some(move_id)));
                     ui.ctx().request_repaint();
                 } else {
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -522,9 +626,7 @@
                 };
                 if cancel || !target_live || busy {
                     next_panel = None;
-                    pending_focus = Some(move_id);
-                    bp.focus.current = Some(move_id);
-                    bp.focus.pause_frame();
+                    restore_installed_root(bp,&mut pending_focus,return_to(Some(move_id)));
                 } else if confirm && visible.is_some_and(|v| frame > v.frame) {
                     let active: Vec<AppId> = f.app.state.playing.into_iter()
                         .chain(f.app.state.launching).collect();
@@ -540,9 +642,7 @@
                             t!("Storage or session changed. Review the move again.").into()));
                     }
                     next_panel = None;
-                    pending_focus = Some(move_id);
-                    bp.focus.current = Some(move_id);
-                    bp.focus.pause_frame();
+                    restore_installed_root(bp,&mut pending_focus,return_to(Some(move_id)));
                 }
             }
 
@@ -554,9 +654,7 @@
                                  t!("Cancel"), None) && fresh
                 {
                     next_panel = None;
-                    pending_focus = Some(manage_id);
-                    bp.focus.current = Some(manage_id);
-                    bp.focus.pause_frame();
+                    restore_installed_root(bp,&mut pending_focus,return_to(Some(manage_id)));
                     ui.ctx().request_repaint();
                 }
                 if next_panel.is_some() && bp.manage.cleanup_plan.is_none() {
@@ -885,10 +983,20 @@
                 });
             }
             } else {
+                let retired=take_installed_back_receipt(ui.ctx(),back_key.with("retired")).is_some_and(|receipt|
+                    installed_back_current(receipt,f.app.state.steam_id,id,
+                        (bp.page_focus_epoch,bp.page_since.to_bits()),ui.ctx().cumulative_frame_nr()));
+                let old=ui.ctx().data(|d|d.get_temp::<PanelVisit>(panel_key)).is_some_and(|v|
+                    v.copy.account==f.app.state.steam_id&&v.copy.login_epoch==f.app.state.launch_epoch
+                        &&v.copy.app==id&&v.copy.visit==(bp.page_focus_epoch,bp.page_since.to_bits()));
                 ui.ctx().data_mut(|d| {
                     d.remove::<PanelVisit>(panel_key);
                     d.remove::<InstalledBackReceipt>(back_key);
                 });
+                if retired||old{
+                    restore_installed_root(bp,&mut pending_focus,GamePropertiesTab::InstalledFiles.id());
+                    ui.ctx().request_repaint();
+                }
                 if odin_body {
                     paint_properties_card_info(
                         ui, Rect::from_min_size(pos2(left, y), vec2(width, card_single_h)),

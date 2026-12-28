@@ -15,6 +15,21 @@ pub(super) struct ImagePicker {
     error: Option<String>,
 }
 
+enum PickerIntent {
+    Address(PathBuf),
+    Row { is_file: bool, path: PathBuf },
+}
+
+pub(super) enum PickerOutcome {
+    Pending(ImagePicker),
+    Picked(PathBuf),
+    Canceled,
+}
+
+fn picker_intent(cancel: bool, dismissed: bool, intent: Option<PickerIntent>) -> Result<Option<PickerIntent>, ()> {
+    if cancel || dismissed { Err(()) } else { Ok(intent) }
+}
+
 impl ImagePicker {
     pub(super) fn new() -> Self {
         let directory = directories::UserDirs::new()
@@ -54,9 +69,23 @@ impl ImagePicker {
         self.entries.sort_unstable();
     }
 
-    pub(super) fn show(mut self, ui: &mut Ui, t: &Theme, id: Id) -> Option<PathBuf> {
+    pub(super) fn show(self, ui: &mut Ui, t: &Theme, id: Id) -> Option<PathBuf> {
+        match self.draw(ui, t, id) {
+            PickerOutcome::Pending(picker) => {
+                ui.ctx().data_mut(|data| data.insert_temp(id, picker));
+                None
+            }
+            PickerOutcome::Picked(path) => Some(path),
+            PickerOutcome::Canceled => None,
+        }
+    }
+
+    /// This variant lets a conversation own a picker directly. No temp-state
+    /// key can outlive that conversation's visit or be borrowed by another.
+    pub(super) fn draw(mut self, ui: &mut Ui, t: &Theme, id: Id) -> PickerOutcome {
         let ctx = ui.ctx();
         let size = ctx.content_rect().size();
+        let mut cancel = false;
         let modal = w::modal(ctx, id).show(ctx, |ui| {
             ui.set_width((size.x - 72.0).clamp(160.0, 460.0));
             ui.label(w::text_bold(t!("Upload an image"), 18.0, t.text));
@@ -93,12 +122,6 @@ impl ImagePicker {
                     .inner
                 })
                 .inner;
-            if let Some(path) = destination {
-                if is_image(&path) && path.is_file() {
-                    return Some(path);
-                }
-                self.open(path);
-            }
             if let Some(error) = &self.error {
                 ui.label(w::text(error, 13.0, t.text_dim));
             } else if self.entries.is_empty() {
@@ -134,23 +157,27 @@ impl ImagePicker {
                     selected
                 })
                 .inner;
-            if w::button(ui, t, None, t!("Cancel"), w::Kind::Ghost, w::Size::Sm).clicked() {
-                ui.close();
-            }
-            match selected {
-                Some((true, path)) => Some(path),
-                Some((false, path)) => {
-                    self.open(path);
-                    ctx.request_repaint();
-                    None
-                }
-                None => None,
-            }
+            cancel = w::button(ui, t, None, t!("Cancel"), w::Kind::Ghost, w::Size::Sm).clicked();
+            if cancel { ui.close(); }
+            destination.map(PickerIntent::Address)
+                .or_else(|| selected.map(|(is_file, path)| PickerIntent::Row { is_file, path }))
         });
-        if modal.inner.is_none() && !modal.should_close() {
-            ctx.data_mut(|data| data.insert_temp(id, self));
+        // Always observe dismissal, even with a candidate from the address
+        // field or a row. A cancel never returns a file or opens a directory.
+        let dismissed = modal.should_close();
+        match picker_intent(cancel, dismissed, modal.inner) {
+            Err(()) => PickerOutcome::Canceled,
+            Ok(Some(PickerIntent::Address(path))) if is_image(&path) && path.is_file() =>
+                PickerOutcome::Picked(path),
+            Ok(Some(PickerIntent::Row { is_file: true, path })) =>
+                PickerOutcome::Picked(path),
+            Ok(Some(PickerIntent::Address(path) | PickerIntent::Row { path, .. })) => {
+                self.open(path);
+                ctx.request_repaint();
+                PickerOutcome::Pending(self)
+            }
+            Ok(None) => PickerOutcome::Pending(self),
         }
-        modal.inner
     }
 }
 
@@ -165,6 +192,22 @@ fn is_image(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancellation_beats_both_address_and_row_selection_without_filesystem_io() {
+        let path = || PathBuf::from("synthetic.png");
+        assert!(picker_intent(true, false, Some(PickerIntent::Address(path()))).is_err());
+        assert!(picker_intent(false, true, Some(PickerIntent::Row {
+            is_file: true, path: path(),
+        })).is_err());
+        assert!(picker_intent(true, true, Some(PickerIntent::Row {
+            is_file: false, path: path(),
+        })).is_err());
+        assert!(matches!(
+            picker_intent(false, false, Some(PickerIntent::Address(path()))),
+            Ok(Some(PickerIntent::Address(_)))
+        ));
+    }
 
     #[test]
     fn escape_closes_the_picker_and_is_consumed() {
