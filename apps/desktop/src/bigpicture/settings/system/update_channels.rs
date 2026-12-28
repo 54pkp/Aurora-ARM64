@@ -111,6 +111,21 @@ impl ManagedStatus {
             && self.deployment == previous.deployment && self.source == previous.source
     }
 
+    /// A refreshed read can replace only the observation clock, not what
+    /// the user reviewed. Both the original and live capabilities still
+    /// have to permit this exact operation; a refresh cannot extend a review.
+    fn can_revalidate_review(
+        &self, reviewed: &Self, target: Target, operation: &Operation, now: Instant,
+    ) -> bool {
+        self.belongs_to(target) && reviewed.belongs_to(target)
+            && self.peer == reviewed.peer && self.revision == reviewed.revision
+            && self.same_facts(reviewed)
+            && self.current.seen >= reviewed.current.seen
+            && self.allowed.seen >= reviewed.allowed.seen
+            && self.candidate.seen >= reviewed.candidate.seen
+            && reviewed.permits(operation, now) && self.permits(operation, now)
+    }
+
     fn current(&self, now: Instant) -> Option<Channel> {
         if !self.live(now) { return None; }
         self.current.read(now).copied().flatten().filter(|value| *value != Channel::Unknown)
@@ -168,8 +183,7 @@ impl Preview {
     fn still_valid(&self, current: Option<&ManagedStatus>, now: Instant) -> bool {
         fresh(now, self.opened, PREVIEW_MAX_AGE)
             && current.is_some_and(|value| {
-                value == &self.snapshot && value.belongs_to(self.target)
-                    && value.permits(&self.proposed, now)
+                value.can_revalidate_review(&self.snapshot, self.target, &self.proposed, now)
             })
     }
 }
@@ -236,9 +250,9 @@ impl UpdateState {
     }
 
     fn preview(&mut self, target: Target, reviewed: &ManagedStatus, proposed: Operation, now: Instant) {
-        if self.preview.is_some()
-            || self.status(target) != Some(reviewed) || !reviewed.permits(&proposed, now)
-        {
+        if self.preview.is_some() || !self.status(target).is_some_and(|latest| {
+            latest.can_revalidate_review(reviewed, target, &proposed, now)
+        }) {
             return;
         }
         let Some(request) = self.next_request.checked_add(1) else { return };
@@ -712,6 +726,65 @@ mod tests {
         model.confirm(request, now, |_| panic!("stale request dispatched"));
         assert_eq!(model.resolution, Some(Resolution::Invalidated));
         assert!(model.preview.is_none());
+    }
+
+    #[test]
+    fn w42_update_channel_same_revision_reread_keeps_existing_review_without_retargeting() {
+        let now = Instant::now();
+        let reviewed = status(Target::Os, now);
+        let issued = now + Duration::from_secs(20);
+        let reread = |seen| {
+            let mut latest = reviewed.clone();
+            latest.current.seen = seen;
+            latest.allowed.seen = seen;
+            latest.candidate.seen = seen;
+            latest
+        };
+        let mut model = UpdateState::default();
+        model.managed.seed_fixture(Target::Os, reread(issued));
+        model.preview(Target::Os, &reviewed, Operation::Switch(Channel::Preview), issued);
+        let request = model.preview.as_ref().expect("unchanged visible choice").request;
+        let refreshed_again = issued + Duration::from_secs(20);
+        model.managed.seed_fixture(Target::Os, reread(refreshed_again));
+        model.poll(refreshed_again);
+        model.confirm(request, refreshed_again, |review| {
+            assert_eq!(review.target, Target::Os);
+            assert_eq!(review.proposed, Operation::Switch(Channel::Preview));
+            Resolution::ReadBack
+        });
+        assert_eq!(model.resolution, Some(Resolution::ReadBack));
+        model.confirm(request, refreshed_again, |_| panic!("consumed review replayed"));
+    }
+
+    #[test]
+    fn w42_update_channel_reread_never_renews_or_substitutes_the_review() {
+        let now = Instant::now();
+        let later = now + Duration::from_secs(2);
+        let mut reviewed = status(Target::Os, now);
+        reviewed.expires = now + Duration::from_secs(1);
+        let fresh = status(Target::Os, later);
+        let operation = Operation::Switch(Channel::Preview);
+        assert!(fresh.permits(&operation, later));
+        assert!(!fresh.can_revalidate_review(&reviewed, Target::Os, &operation, later));
+
+        let before = status(Target::Os, now);
+        let mut different = fresh.clone();
+        different.revision += 1;
+        assert!(!different.can_revalidate_review(&before, Target::Os, &operation, later));
+        different = fresh.clone();
+        different.peer = managed::fake_peer(Target::Os, 2);
+        assert!(!different.can_revalidate_review(&before, Target::Os, &operation, later));
+        different = fresh;
+        different.candidate.value = Some("0.8.2".into());
+        assert!(!different.can_revalidate_review(&before, Target::Os, &operation, later));
+
+        let mut model = UpdateState::default();
+        model.managed.seed_fixture(Target::Os, before.clone());
+        model.preview(Target::Os, &before, operation, now);
+        let request = model.preview.as_ref().unwrap().request;
+        model.managed.seed_fixture(Target::Os, different);
+        model.confirm(request, later, |_| panic!("superseded facts dispatched"));
+        assert_eq!(model.resolution, Some(Resolution::Invalidated));
     }
 
     #[test]
