@@ -1998,7 +1998,7 @@ mod tests {
             assert!(d.pending.is_some());
 
             let ctx = egui::Context::default();
-            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
                 d.select(Some(after));
                 d.text = new_text.into();
                 d.rendered(after);
@@ -2010,6 +2010,8 @@ mod tests {
                 assert!(d.take_send(owner, after, true, false).is_none());
                 assert_eq!(d.text, new_text);
             });
+            // This input-only fixture has no texture backend.
+            output.textures_delta.clear();
             d.select(Some(before));
             d.rendered(before);
             assert!(d.take_send(owner, before, true, false).is_none());

@@ -2411,7 +2411,7 @@ mod tests {
         let name = "语音频道AlphaLongUnbrokenTitleНастольныйКанал";
         let count = "В голосовом канале 125 участников";
         let action = "Присоединиться к голосовому каналу";
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             for s in [1.0, 1.5] {
                 for width in [254.0, 684.0] {
                     let c = VoiceCardLayout::new(ui, width, 480.0, s, name, Some(count), Some(action));
@@ -2433,6 +2433,8 @@ mod tests {
                 }
             }
         });
+        // Layout-only fixture: no backend to consume its atlas delta.
+        output.textures_delta.clear();
     }
 
     #[test]
@@ -2440,7 +2442,7 @@ mod tests {
         let ctx = egui::Context::default();
         let name = "SyntheticChannelLongUnbrokenTitle".repeat(30);
         let description = "Answer in listening mode? Your microphone stays off.";
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             for s in [1.0, 1.5] {
                 for width in [254.0, 684.0] {
                     let view_height = 480.0;
@@ -2461,6 +2463,7 @@ mod tests {
                 }
             }
         });
+        output.textures_delta.clear();
     }
 
     #[test]
