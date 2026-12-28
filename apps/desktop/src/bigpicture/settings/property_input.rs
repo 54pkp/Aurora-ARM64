@@ -82,8 +82,8 @@ mod w45_recording_preferences {
     #[test]
     fn w45_recording_long_failure_wraps_at_150_percent() {
         let ctx = egui::Context::default();
-        let _ = ctx.run(egui::RawInput::default(), |ctx| {
-            let painter = ctx.layer_painter(egui::LayerId::background());
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            let painter = ui.ctx().layer_painter(egui::LayerId::background());
             let font = egui::FontId::proportional(12.0 * 1.5);
             let width = 216.0;
             let layout = recording_wrapped_galley(&painter,
@@ -93,7 +93,7 @@ mod w45_recording_preferences {
             assert!(layout.size().y > line.size().y);
             assert!(layout.size().x <= width + 1.0);
             assert!(!layout.elided);
-        });
+        }).textures_delta.clear();
     }
 }
 

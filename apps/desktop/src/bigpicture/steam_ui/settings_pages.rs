@@ -1150,7 +1150,7 @@ mod tests {
         use crate::bigpicture::focus::{Hit, Scroller};
         use host::dropdowns::{W21BodyActivation as A, W21BodyInput};
         let rect = |x, y, w, h| Rect::from_min_size(pos2(x, y), vec2(w, h));
-        let id = Id::unique(("bp-set-row", DISPLAY, "disp-auto-ui-scale"));
+        let id = Id::unique(("bp-set-row", host::DISPLAY, "disp-auto-ui-scale"));
         let fresh_a = Hit { focused: true, activated: true, glow: 1.0, response: None };
         for s in [1.0, 1.25, 1.50, 1.42] {
             for height in [60.0, 190.0] {

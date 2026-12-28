@@ -886,6 +886,7 @@ mod tests {
                     if k.2 == 45 { return None; }
                     Some(Asset {
                         uri: format!("fixture:{}", k.2),
+                        source_digest: Sha256::digest(bytes).into(),
                         clip: decode(bytes, play, live)?,
                         phase: Phase::default(),
                         gpu: None,
