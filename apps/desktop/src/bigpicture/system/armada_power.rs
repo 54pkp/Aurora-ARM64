@@ -2176,6 +2176,9 @@ struct AppliedTuning {
     scheduler: Option<TuningLease<bool>>,
     gpu_revoked: Option<u16>,
     gpu_failed: Option<u16>,
+    // A rejected acquisition may still owe the previous pair its own restore.
+    // The lease, including any ambiguous setter, keeps its original generation.
+    gpu_failure_restore: bool,
     scheduler_revoked: Option<bool>,
     // Separate owners: an unresolved GPU restore never suppresses a safe
     // scheduler restore or creates a scheduler lease for the wrong game.
@@ -2400,10 +2403,23 @@ impl AppliedTuning {
     fn with_fixture() -> Self {
         Self { gpu_capability: Some(GpuCapability::fixture(&[320, 410, 500, 600, 610, 700, 750, 800, 900, 1150], 1, true)), ..Self::default() }
     }
+    fn release_gpu(&mut self,
+        execute: &mut impl FnMut(Result<ArgvCommand, ArmadaPowerError>) -> TuningIo) -> bool {
+        let restored = self.restore_gpu_lease(execute);
+        if self.gpu.is_none() {
+            self.gpu_failure_restore = false;
+        } else if self.gpu_failure_restore {
+            // Do not expose a retry of the rejected request while its restore
+            // still lacks proof. Device change/drift retire the lease instead.
+            self.gpu_state = GpuPolicyState::Pending;
+        }
+        restored
+    }
+
     // Restore the actual original target while still manual, then restore
     // the actual original mode (including a manual baseline). Every step
     // verifies the complete held pair; never unconditionally force auto.
-    fn release_gpu(&mut self,
+    fn restore_gpu_lease(&mut self,
         execute: &mut impl FnMut(Result<ArgvCommand, ArmadaPowerError>) -> TuningIo) -> bool {
         let Some(mut lease) = self.gpu.take() else { self.gpu_state = GpuPolicyState::Released; self.gpu_lease_generation = None; return true };
         let Some(capability) = self.gpu_capability.clone() else { self.gpu = Some(lease); self.gpu_state = GpuPolicyState::Unknown; return false };
@@ -2463,13 +2479,47 @@ impl AppliedTuning {
         restored
     }
 
+    fn reconcile_gpu_failure_restore(&mut self, want: u16,
+        execute: &mut impl FnMut(Result<ArgvCommand, ArmadaPowerError>) -> TuningIo) -> bool {
+        if self.release_gpu(execute) { return true; }
+        if self.gpu.is_none() {
+            // Lost scope is not a successful restore and must not reopen
+            // the setter. Preserve DeviceChanged/ExternalChange this pass.
+            self.gpu_failed = None;
+            self.gpu_revoked = Some(want);
+        }
+        false
+    }
+
+    fn keep_unconfirmed_gpu_set(&mut self, want: u16, lease: TuningLease<GpuTuningSnapshot>, acquired: bool,
+        execute: &mut impl FnMut(Result<ArgvCommand, ArmadaPowerError>) -> TuningIo) -> bool {
+        self.gpu = Some(lease);
+        if lease.pending.is_some() {
+            self.gpu_state = GpuPolicyState::Pending;
+        } else {
+            self.gpu_failed = Some(want);
+            if acquired {
+                self.gpu_failure_restore = true;
+                if !self.reconcile_gpu_failure_restore(want, execute) { return false; }
+            }
+            self.gpu_state = GpuPolicyState::Failed;
+        }
+        false
+    }
+
     fn reconcile_gpu(&mut self, desired: Option<u16>, takeover: Option<(u16, u16)>,
         execute: &mut impl FnMut(Result<ArgvCommand, ArmadaPowerError>) -> TuningIo) -> bool {
         let Some(want) = desired else {
             self.gpu_revoked = None;
-            self.gpu_failed = None;
-            return self.release_gpu(execute);
+            let restored = self.release_gpu(execute);
+            if !self.gpu_failure_restore { self.gpu_failed = None; }
+            return restored;
         };
+        // Keep reading back the old restore, even for a suppressed or changed
+        // target. An ambiguous setter remains single-shot via lease.pending.
+        if self.gpu_failure_restore && !self.reconcile_gpu_failure_restore(want, execute) {
+            return false;
+        }
         let Some(capability) = self.gpu_capability.clone() else { self.gpu_state = if self.gpu.as_ref().is_some_and(|lease| lease.pending.is_some()) { GpuPolicyState::Pending } else { GpuPolicyState::Unknown }; return false };
         if self.gpu.is_some() && self.gpu_lease_generation.as_ref() != Some(&capability.generation) {
             self.gpu = None;
@@ -2509,15 +2559,7 @@ impl AppliedTuning {
             let next = GpuTuningSnapshot { manual: true, ..lease.held };
             match transition_gpu(&mut lease, next, &capability, execute) {
                 LeaseReadback::Held => {}
-                LeaseReadback::Pending => {
-                    self.gpu = Some(lease);
-                    if lease.pending.is_none() {
-                        self.gpu_failed = Some(want);
-                        if acquired { let _ = self.release_gpu(execute); }
-                    }
-                    self.gpu_state = if lease.pending.is_some() { GpuPolicyState::Pending } else { GpuPolicyState::Failed };
-                    return false;
-                }
+                LeaseReadback::Pending => return self.keep_unconfirmed_gpu_set(want, lease, acquired, execute),
                 LeaseReadback::Drift => {
                     self.gpu_revoked = Some(want);
                     self.gpu_lease_generation = None;
@@ -2533,15 +2575,7 @@ impl AppliedTuning {
                 self.gpu_state = GpuPolicyState::ConfirmedTarget;
                 true
             }
-            LeaseReadback::Pending => {
-                self.gpu = Some(lease);
-                if lease.pending.is_none() {
-                    self.gpu_failed = Some(want);
-                    if acquired { let _ = self.release_gpu(execute); }
-                }
-                self.gpu_state = if lease.pending.is_some() { GpuPolicyState::Pending } else { GpuPolicyState::Failed };
-                false
-            }
+            LeaseReadback::Pending => self.keep_unconfirmed_gpu_set(want, lease, acquired, execute),
             LeaseReadback::Drift => {
                 self.gpu_revoked = Some(want);
                 self.gpu_lease_generation = None;
@@ -2604,8 +2638,8 @@ impl AppliedTuning {
         let mut gpu_ok = true;
         if self.gpu_owner != Some(owner) {
             self.gpu_revoked = None;
-            self.gpu_failed = None;
             gpu_ok = self.release_gpu(&mut execute);
+            if !self.gpu_failure_restore { self.gpu_failed = None; }
             if self.gpu.is_none() {
                 self.gpu_owner = Some(owner);
                 if !gpu_ok { self.gpu_revoked = clock; }
@@ -2766,6 +2800,7 @@ pub(crate) fn sync_hardware_profiles(store: &TuningStore) {
                     let takeover = takeover.and_then(|(from, to, generation)| applied.gpu_capability.as_ref()
                         .filter(|cap| cap.generation == generation && cap.permits(from) && cap.permits(to)).map(|_| (from,to)));
                     if user_retry.is_some_and(|generation| applied.gpu_capability.as_ref().is_some_and(|cap| cap.generation == generation)
+                        && !applied.gpu_failure_restore
                         && applied.gpu.as_ref().is_none_or(|lease| lease.pending.is_none()) && applied.gpu_state == GpuPolicyState::Failed) {
                         applied.gpu_revoked = None;
                         applied.gpu_failed = None;
@@ -3655,6 +3690,144 @@ mod tests {
         ]);
         assert!(definitive_gpu_refusal("org.freedesktop.DBus.Error.AccessDenied"));
         assert!(!definitive_gpu_refusal("org.freedesktop.DBus.Error.NoReply"));
+    }
+
+    #[derive(Default)]
+    struct DelayedGpuRestoreBus {
+        bus: FakeTuningBus,
+        now_secs: u64,
+        auto_visible_at: Option<u64>,
+        refused_targets: usize,
+        auto_attempts: usize,
+    }
+
+    impl DelayedGpuRestoreBus {
+        fn advance_to(&mut self, secs: u64) {
+            self.now_secs = secs;
+            if self.auto_visible_at.is_some_and(|t| t <= secs) {
+                self.bus.manual = false;
+                self.auto_visible_at = None;
+            }
+        }
+
+        fn execute(&mut self, request: Result<ArgvCommand, ArmadaPowerError>) -> TuningIo {
+            if let Ok(cmd) = &request
+                && cmd.gpu_set_guard.is_some()
+                && cmd.args[2] == "set-property"
+            {
+                match (cmd.args[6].as_str(), cmd.args.last().map(String::as_str)) {
+                    ("ManualGpuClock", Some("734")) => {
+                        self.refused_targets += 1;
+                        return TuningIo::NotSent;
+                    }
+                    ("GpuPerformanceLevel", Some("auto")) => {
+                        self.auto_attempts += 1;
+                        self.auto_visible_at = Some(self.now_secs + 45);
+                        return TuningIo::Failed; // ambiguous transport result, not a rejection
+                    }
+                    _ => {}
+                }
+            }
+            self.bus.execute(request)
+        }
+
+        fn reconcile(&mut self, tuning: &mut AppliedTuning, owner: TuningOwner, clock: Option<u16>) -> bool {
+            tuning.reconcile_for_context(owner, clock, None, None, |r| self.execute(r)).gpu
+        }
+    }
+
+    fn gpu_restore_fixture() -> (AppliedTuning, DelayedGpuRestoreBus, TuningOwner) {
+        let tuning = AppliedTuning {
+            gpu_capability: Some(GpuCapability::fixture(&[160, 734, 900, 1100], 1, true)),
+            ..Default::default()
+        };
+        let bus = DelayedGpuRestoreBus { bus: FakeTuningBus { clock: 1100, ..Default::default() }, ..Default::default() };
+        (tuning, bus, TuningOwner { account: 7, app: 11, revision: 1 })
+    }
+
+    #[test]
+    fn w35_refused_gpu_target_keeps_reading_back_its_single_shot_auto_restore() {
+        let (mut tuning, mut bus, owner) = gpu_restore_fixture();
+        assert!(!bus.reconcile(&mut tuning, owner, Some(734)));
+        assert_eq!(tuning.gpu_state, GpuPolicyState::Pending);
+        assert!(tuning.gpu_failure_restore);
+        assert_eq!(tuning.gpu_failed, Some(734));
+        assert_eq!(tuning.gpu.unwrap().pending, Some(GpuTuningSnapshot { manual: false, signature: "u", target: 1100 }));
+        assert_eq!((bus.refused_targets, bus.auto_attempts), (1, 1));
+
+        // No readback, then a repeated old pair, then a changed request: none
+        // grants a second write or lets a new target take this lease.
+        for (secs, obscure, target) in [(15, true, 734), (30, false, 734), (44, false, 900)] {
+            bus.advance_to(secs);
+            bus.bus.obscure_clock = obscure;
+            let gets = bus.bus.clock_gets;
+            assert!(!bus.reconcile(&mut tuning, owner, Some(target)));
+            assert!(bus.bus.clock_gets > gets);
+            assert_eq!(tuning.gpu_state, GpuPolicyState::Pending);
+            assert_eq!((bus.refused_targets, bus.auto_attempts), (1, 1));
+            assert_eq!(bus.bus.writes.len(), 1); // confirmed initial manual mode only
+        }
+
+        bus.advance_to(45);
+        assert!(!bus.reconcile(&mut tuning, owner, Some(734)));
+        assert_eq!(tuning.gpu_state, GpuPolicyState::Failed);
+        assert!(tuning.gpu.is_none() && !tuning.gpu_failure_restore);
+        assert!(tuning.gpu_lease_generation.is_none());
+        assert_eq!((bus.bus.manual, bus.bus.clock), (false, 1100));
+        let gets = bus.bus.clock_gets;
+        assert!(!bus.reconcile(&mut tuning, owner, Some(734)));
+        assert_eq!(bus.bus.clock_gets, gets);
+        assert_eq!((bus.refused_targets, bus.auto_attempts), (1, 1));
+    }
+
+    #[test]
+    fn w35_gpu_failure_restore_rejects_changed_generation_and_foreign_pair() {
+        for changed_generation in [false, true] {
+            let (mut tuning, mut bus, owner) = gpu_restore_fixture();
+            assert!(!bus.reconcile(&mut tuning, owner, Some(734)));
+            if changed_generation {
+                tuning.gpu_capability = Some(GpuCapability::fixture(&[160, 734, 900, 1100], 2, true));
+                bus.advance_to(45); // exact pair under the wrong generation is insufficient
+            } else {
+                bus.bus.clock = 900; // simulated external drift
+            }
+            let gets = bus.bus.clock_gets;
+            assert!(!bus.reconcile(&mut tuning, owner, Some(734)));
+            let expected = if changed_generation { GpuPolicyState::DeviceChanged } else { GpuPolicyState::ExternalChange };
+            assert_eq!(tuning.gpu_state, expected);
+            assert!(tuning.gpu.is_none() && !tuning.gpu_failure_restore);
+            if changed_generation { assert_eq!(bus.bus.clock_gets, gets); }
+            assert!(!bus.reconcile(&mut tuning, owner, Some(734)));
+            assert_eq!((bus.refused_targets, bus.auto_attempts, bus.bus.writes.len()), (1, 1, 1));
+        }
+    }
+
+    #[test]
+    fn w35_gpu_failure_restore_survives_disable_and_owner_handoff() {
+        for next in [None, Some(900)] {
+            let (mut tuning, mut bus, first) = gpu_restore_fixture();
+            assert!(!bus.reconcile(&mut tuning, first, Some(734)));
+            let owner = if next.is_some() { TuningOwner { revision: 2, ..first } } else { first };
+            bus.advance_to(30);
+            assert!(!bus.reconcile(&mut tuning, owner, next));
+            assert_eq!(tuning.gpu_owner, Some(first));
+            assert_eq!(tuning.gpu_state, GpuPolicyState::Pending);
+            assert!(tuning.gpu_failure_restore);
+            assert_eq!(tuning.gpu_failed, Some(734));
+            assert_eq!(bus.bus.writes.len(), 1);
+            bus.advance_to(45);
+            assert!(bus.reconcile(&mut tuning, owner, next));
+            assert_eq!(tuning.gpu_owner, Some(owner));
+            assert!(!tuning.gpu_failure_restore);
+            assert_eq!((bus.refused_targets, bus.auto_attempts), (1, 1));
+            if let Some(target) = next {
+                assert_eq!(tuning.gpu_state, GpuPolicyState::ConfirmedTarget);
+                assert_eq!((bus.bus.manual, bus.bus.clock), (true, target));
+            } else {
+                assert_eq!(tuning.gpu_state, GpuPolicyState::Released);
+                assert_eq!((bus.bus.manual, bus.bus.clock), (false, 1100));
+            }
+        }
     }
 
     #[test]

@@ -174,17 +174,23 @@ fn main() -> eframe::Result {
     }
     // Validate before single-instance forwarding, update checks or GUI startup.
     // Hold any private QA file through eframe's last autosave.
+    let native_odin = cfg!(all(target_os = "linux", target_arch = "aarch64"))
+        && std::env::var_os("AURORA_ODIN_SESSION").as_deref() == Some(std::ffi::OsStr::new("1"));
+    let qa_state = std::env::var_os("AURORA_QA_STATE_FILE");
     let persistence = NativePersistence::select(
         preview.as_ref().map(PreviewCleanup::path),
         std::env::var_os("AURORA_PERSISTENCE_PATH").as_deref(),
-        cfg!(all(target_os = "linux", target_arch = "aarch64"))
-            && std::env::var_os("AURORA_ODIN_SESSION").as_deref() == Some(std::ffi::OsStr::new("1"))
-            && std::env::var_os("AURORA_QA_STATE_FILE").is_some_and(|p| !p.is_empty()),
+        native_odin && qa_state.as_ref().is_some_and(|p| !p.is_empty()),
     ).map_err(|e| eframe::Error::AppCreation(Box::new(e)))?;
+    // State observation by itself does not authorize a normal preference write.
+    // Publish the same verified parent pin before either Settings or QAM can load.
+    ACCESSIBILITY_ROOT
+        .set(persistence.accessibility_root(native_odin && qa_state.is_some()))
+        .map_err(|_| qa_scope_error())?;
     if isolated {
         let seed = match &persistence {
             #[cfg(target_os = "linux")]
-            NativePersistence::OdinQa(file) => Some(file),
+            NativePersistence::OdinQa { file, .. } => Some(file),
             _ => None,
         };
         client::store::begin_qa_transfers(seed, transfers.as_deref(), cloud.as_deref(), private_play.as_deref())
@@ -289,11 +295,78 @@ fn qa_scope_error() -> eframe::Error {
     eframe::Error::AppCreation(Box::new(std::io::Error::from(std::io::ErrorKind::PermissionDenied)))
 }
 
+#[cfg(target_os = "linux")]
+struct OdinQaAccessibilityRoot {
+    directory: std::fs::File,
+    named_path: std::path::PathBuf,
+}
+
+#[cfg(target_os = "linux")]
+impl OdinQaAccessibilityRoot {
+    fn directory(&self) -> std::io::Result<std::path::PathBuf> {
+        use std::{fs, os::{fd::AsRawFd, unix::fs::MetadataExt}, path::PathBuf};
+        let pinned = self.directory.metadata()?;
+        let named = fs::symlink_metadata(&self.named_path)?;
+        let fd = PathBuf::from(format!("/proc/self/fd/{}", self.directory.as_raw_fd()));
+        // SAFETY: geteuid takes no arguments and has no error return.
+        let uid = unsafe { libc::geteuid() };
+        if !pinned.is_dir()
+            || !named.is_dir()
+            || pinned.uid() != uid
+            || pinned.mode() & 0o7777 != 0o700
+            || (pinned.dev(), pinned.ino()) != (named.dev(), named.ino())
+            || fs::read_link(&fd)? != self.named_path
+        {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+        // A later rename cannot redirect this handle into a different directory.
+        Ok(fd)
+    }
+}
+
+enum AccessibilityRoot {
+    Normal,
+    QaUnavailable,
+    #[cfg(target_os = "linux")]
+    OdinQa(std::sync::Arc<OdinQaAccessibilityRoot>),
+}
+
+impl AccessibilityRoot {
+    fn qa_directory(&self) -> std::io::Result<Option<std::path::PathBuf>> {
+        match self {
+            Self::Normal => Ok(None),
+            Self::QaUnavailable => Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "private Odin QA accessibility preferences are unavailable",
+            )),
+            #[cfg(target_os = "linux")]
+            Self::OdinQa(root) => root.directory().map(Some),
+        }
+    }
+}
+
+static ACCESSIBILITY_ROOT: std::sync::OnceLock<AccessibilityRoot> = std::sync::OnceLock::new();
+
+/// Only a normal or demo-preview launch can select its usual config directory.
+/// A private scope that is unavailable or no longer valid returns an error.
+fn qa_accessibility_directory() -> std::io::Result<Option<std::path::PathBuf>> {
+    match ACCESSIBILITY_ROOT.get() {
+        Some(root) => root.qa_directory(),
+        #[cfg(test)]
+        None => Ok(None), // isolated non-GUI unit-test entry points
+        #[cfg(not(test))]
+        None => Err(std::io::ErrorKind::PermissionDenied.into()),
+    }
+}
+
 enum NativePersistence {
     Default,
     Preview(std::path::PathBuf),
     #[cfg(target_os = "linux")]
-    OdinQa(std::fs::File),
+    OdinQa {
+        file: std::fs::File,
+        root: std::sync::Arc<OdinQaAccessibilityRoot>,
+    },
 }
 
 impl NativePersistence {
@@ -342,7 +415,22 @@ impl NativePersistence {
             // Require the pre-seeded copy to be readable and writable without truncating it.
             let private = fs::OpenOptions::new().read(true).write(true)
                 .open(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
-            Ok(Self::OdinQa(private))
+            Ok(Self::OdinQa {
+                file: private,
+                root: std::sync::Arc::new(OdinQaAccessibilityRoot {
+                    directory: dir,
+                    named_path: std::path::Path::new("/tmp").join(format!("agy-qa-{id}")),
+                }),
+            })
+        }
+    }
+
+    fn accessibility_root(&self, qa_requested: bool) -> AccessibilityRoot {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::OdinQa { root, .. } => AccessibilityRoot::OdinQa(root.clone()),
+            Self::Default if qa_requested => AccessibilityRoot::QaUnavailable,
+            Self::Default | Self::Preview(_) => AccessibilityRoot::Normal,
         }
     }
 
@@ -353,7 +441,7 @@ impl NativePersistence {
             // Vendored eframe uses File::open/create in place. Returning the pinned
             // inode prevents a later rename/symlink swap redirecting an autosave.
             #[cfg(target_os = "linux")]
-            Self::OdinQa(file) => {
+            Self::OdinQa { file, .. } => {
                 use std::os::fd::AsRawFd;
                 Some(format!("/proc/self/fd/{}", file.as_raw_fd()).into())
             }
@@ -731,10 +819,18 @@ mod odin_qa_persistence {
     #[test]
     fn normal_and_preview_paths_stay_independent_and_invalid_qa_never_falls_back() {
         for enabled in [false, true] {
-            assert!(NativePersistence::select(None, None, enabled).unwrap().path().is_none());
+            let selected = NativePersistence::select(None, None, enabled).unwrap();
+            assert!(selected.path().is_none());
+            let qa_dir = selected.accessibility_root(enabled).qa_directory();
+            if enabled {
+                assert_eq!(qa_dir.unwrap_err().kind(), std::io::ErrorKind::PermissionDenied);
+            } else {
+                assert!(qa_dir.unwrap().is_none());
+            }
             let dir = Path::new("preview");
             let preview = NativePersistence::select(Some(dir), Some(OsStr::new("")), enabled).unwrap();
             assert_eq!(preview.path(), Some(dir.join("preview.ron")));
+            assert!(preview.accessibility_root(enabled).qa_directory().unwrap().is_none());
         }
         for bad in ["", "qa-app.ron", "/tmp/agy-qa-/qa-app.ron", "/tmp/agy-qa-x/app.ron",
             "/tmp/agy-qa-x/../qa-app.ron", "/tmp/agy-qa-x/./qa-app.ron",

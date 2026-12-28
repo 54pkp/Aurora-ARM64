@@ -29,6 +29,8 @@ struct NativeControl {
     slots: [Option<Installed>; 2],
     high_water: [u64; 2],
     last_offer: Option<Instant>,
+    probe: Option<(Ticket, Instant)>,
+    probe_high_water: u64,
     retired_half_launch: Option<u64>,
 }
 
@@ -70,11 +72,13 @@ fn pacing_proof(w: Ticket, local: u64, target: u32) -> Option<Reply> {
 }
 fn release(lane: Lane, local: u64) {
     match lane {
+        Lane::PresentIntervals => {}, // observation holds no render permit
         Lane::HalfRate => crate::half_rate::revoke_permit(local),
         Lane::FramePacing => crate::frame_pacing::revoke_permit(local),
     }
 }
 fn retire(s: &mut NativeControl, lane: Lane) {
+    if lane == Lane::PresentIntervals { return; }
     if let Some(v) = s.slots[lane as usize].take() {
         release(lane, s.local);
         if lane == Lane::HalfRate {
@@ -101,6 +105,7 @@ pub(crate) fn same_permit(
 }
 fn install(lane: Lane, t: Ticket, local: u64, target: u32) -> Ack {
     match lane {
+        Lane::PresentIntervals => Ack::Rejected, // not a feature setting
         Lane::HalfRate => {
             use crate::half_rate::{HalfRateAdmission as A, HalfRatePermit as P, install_permit};
             match install_permit(P {
@@ -172,8 +177,57 @@ struct AcceptedPresent {
     included_overlay_draw: bool,
 }
 
+/// Single writer under the existing present-window guard: fixed work, no
+/// allocation, network I/O or extra lock on the game's present path.
+#[derive(Default)]
+struct MeasuredIntervals {
+    samples: [Option<(Instant, u32)>; crate::wire::PRESENT_CAP],
+    next: usize,
+    len: usize,
+    serial: u64,
+    previous: Option<Instant>,
+    newest: Option<Instant>,
+}
+impl MeasuredIntervals {
+    fn clear(&mut self) { self.len = 0; self.previous = None; }
+    fn observe(&mut self, at: Instant, same_stable_source: bool) {
+        // Keep a high-water mark across a time reversal; do not join either
+        // side of it to an interval from a different clock epoch.
+        if self.newest.is_some_and(|prev| at <= prev) { self.clear(); return; }
+        self.newest = Some(at);
+        self.serial = self.serial.saturating_add(1);
+        if !same_stable_source { self.clear(); }
+        let previous = self.previous.replace(at);
+        if !same_stable_source { return; }
+        let Some(start) = previous else { return };
+        let us = at.duration_since(start).as_micros();
+        if us == 0 || us >= u128::from(crate::wire::PRESENT_TTL_US) {
+            self.len = 0; return;
+        }
+        self.samples[self.next] = Some((start, us as u32));
+        self.next = (self.next + 1) % self.samples.len();
+        self.len = (self.len + 1).min(self.samples.len());
+    }
+    fn after(&self, floor: Instant) -> Option<Reply> {
+        if self.serial == u64::MAX { return None; }
+        let mut intervals_us = [0; crate::wire::PRESENT_CAP];
+        let mut count = 0usize;
+        for k in 0..self.len {
+            let idx = (self.next + self.samples.len() - self.len + k) % self.samples.len();
+            let (start, us) = self.samples[idx]?;
+            if start >= floor {
+                intervals_us[count] = us;
+                count += 1;
+            }
+        }
+        (count > 0).then_some(Reply::PresentIntervals {
+            last_sequence: self.serial, count: count as u8, intervals_us })
+    }
+}
+
 #[derive(Default)]
 struct PresentWindow {
+    timing: MeasuredIntervals,
     ambiguous_until: Option<Instant>,
     source: Option<(u64, u64)>,
     start: Option<Instant>,
@@ -181,9 +235,27 @@ struct PresentWindow {
     last: Option<AcceptedPresent>,
 }
 
+// Only the capability for the proven active chain is eligible. Other registered
+// swapchains may be dormant; duplicate records for that chain are ambiguous.
+fn active_half_rate(chain: u64, caps: impl IntoIterator<Item = (u64, bool, u32)>) -> bool {
+    let mut current = caps.into_iter().filter(|row| row.0 == chain);
+    chain != 0 && matches!(current.next(), Some((_, true, mask)) if mask & 1 != 0)
+        && current.next().is_none()
+}
+
 impl PresentWindow {
+    fn stable_chain(&self, generation: u64, now: Instant) -> Option<u64> {
+        let (g, chain) = self.source?;
+        let last = self.last?;
+        (generation != 0 && g == generation && chain != 0
+            && self.ambiguous_until.is_none_or(|until| now >= until)
+            && now.checked_duration_since(last.accepted_at)? < Duration::from_millis(1500))
+            .then_some(chain)
+    }
+
     fn observe(&mut self, source: (u64, u64), at: Instant, drew_overlay: bool) -> Option<u32> {
-        if self.source != Some(source) {
+        let same = self.source == Some(source);
+        if !same {
             // A process can own multiple native windows. Alternating live
             // chains aren't a single identifiable managed game root.
             if self
@@ -202,6 +274,10 @@ impl PresentWindow {
             self.start = Some(at);
             self.frames = 0;
         }
+        let unambiguous = source.0 != 0 && source.1 != 0
+            && self.ambiguous_until.is_none_or(|until| at >= until);
+        self.timing.observe(at, same && unambiguous);
+        if !unambiguous { self.timing.clear(); } // never span the quarantine boundary
         let sequence = self.last.map_or(1, |p| p.sequence.saturating_add(1));
         self.last = Some(AcceptedPresent { sequence, accepted_at: at, included_overlay_draw: drew_overlay });
         self.frames = self.frames.saturating_add(1);
@@ -235,6 +311,7 @@ pub struct Shared {
     out_tx: Mutex<Option<mpsc::Sender<FromGame>>>,
     connection_generation: AtomicU64,
     present_connected: AtomicBool,
+    probe_enqueued: AtomicU64,
     present_window: Mutex<PresentWindow>,
     control: Mutex<NativeControl>,
     started: AtomicBool,
@@ -263,6 +340,7 @@ impl Shared {
             out_tx: Mutex::new(None),
             connection_generation: AtomicU64::new(0),
             present_connected: AtomicBool::new(false),
+            probe_enqueued: AtomicU64::new(0),
             present_window: Mutex::new(PresentWindow::default()),
             control: Mutex::new(NativeControl::default()),
             started: AtomicBool::new(false),
@@ -337,10 +415,13 @@ impl Shared {
 
     pub(crate) fn accepted_wayland_present(&self, generation: u64, chain: u64, drew_overlay: bool) {
         if generation == 0 || generation != self.connection_generation() { return; }
+        // Timestamp the successful present callback before contending for any
+        // existing guard; a late/out-of-order observer cannot manufacture jitter.
+        let accepted_at = Instant::now();
         let fps = {
             let Ok(mut window) = self.present_window.lock() else { return };
             if generation != self.connection_generation() { return; }
-            window.observe((generation, chain), Instant::now(), drew_overlay)
+            window.observe((generation, chain), accepted_at, drew_overlay)
         };
         if let Some(fps) = fps && let Ok(tx) = self.out_tx.lock()
             && generation == self.connection_generation() && let Some(tx) = tx.as_ref()
@@ -392,7 +473,18 @@ impl Shared {
         {
             return;
         }
+        if lane == Lane::PresentIntervals {
+            // Bound to an already authenticated peer and a chain observed by
+            // the worker. Only this request's subsequent successful presents count.
+            if target == 0 && t.chain_generation != 0 && t.chain_generation == s.chain
+                && t.request_id > s.probe_high_water {
+                s.probe_high_water = t.request_id;
+                s.probe = Some((t, now));
+            }
+            return;
+        }
         let advertised = match lane {
+            Lane::PresentIntervals => return,
             Lane::HalfRate => s.half,
             Lane::FramePacing => s.pacing,
         };
@@ -443,24 +535,33 @@ impl Shared {
             return false;
         }
         let now = Instant::now();
-        let chain = self
-            .present_window
-            .lock()
-            .ok()
-            .and_then(|w| {
-                let (g, c) = w.source?;
-                let last = w.last?;
-                (g == local
-                    && c != 0
-                    && w.ambiguous_until.is_none_or(|until| now >= until)
-                    && now.checked_duration_since(last.accepted_at)? < Duration::from_millis(1500))
-                .then_some(c)
-            })
-            .unwrap_or(0);
-        let caps = crate::half_rate::capabilities();
-        let half = chain != 0
-            && matches!(caps.as_slice(),[c] if c.chain_generation==chain && c.supported
-            && (c.reported_2x1_sample_mask|c.reported_1x2_sample_mask)&1!=0);
+        let (chain, measured) = self.present_window.lock().ok().map(|w| {
+            let chain = w.stable_chain(local, now).unwrap_or(0);
+            let measured = s.probe.and_then(|(t, floor)| {
+                let age = now.checked_duration_since(floor)?;
+                if chain == 0 || t.chain_generation != chain || age < Duration::from_millis(100)
+                    || age >= Duration::from_micros(u64::from(crate::wire::PRESENT_TTL_US)) {
+                    return None;
+                }
+                Some((t, w.timing.after(floor)?))
+            });
+            (chain, measured)
+        }).unwrap_or((0, None));
+        if let Some((t, reply)) = measured {
+            if let Ok(tx) = self.out_tx.try_lock()
+                && let Some(tx) = tx.as_ref()
+                && self.probe_enqueued.compare_exchange(0, local, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                if tx.send(FromGame::RenderReply(t, reply)).is_err() {
+                    let _ = self.probe_enqueued.compare_exchange(local, 0, Ordering::AcqRel, Ordering::Acquire);
+                }
+                s.probe = None;
+            }
+        } else if s.probe.is_some_and(|(t, floor)| t.chain_generation != chain
+            || now.checked_duration_since(floor).is_none_or(|age| age >= Duration::from_millis(1500))) {
+            s.probe = None;
+        }
+        let half = active_half_rate(chain, crate::half_rate::capabilities().iter().map(|c|
+            (c.chain_generation, c.supported, c.reported_2x1_sample_mask | c.reported_1x2_sample_mask)));
 
         let pacing = chain != 0
             && matches!(crate::frame_pacing::capabilities().as_slice(),[c] if c.chain_generation==chain && c.supported);
@@ -718,6 +819,7 @@ impl Shared {
         self.present_connected.store(false, Ordering::Release);
         self.retire_control();
         self.connection_generation.fetch_add(1, Ordering::AcqRel);
+        self.probe_enqueued.store(0, Ordering::Release);
         *self.present_window.lock().unwrap_or_else(|e| e.into_inner()) = PresentWindow::default();
         self.set_open_local(false);
         self.shot_requested.store(false, Ordering::Release);
@@ -845,11 +947,16 @@ fn start_client() {
             *shared().out_tx.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
             shared().present_connected.store(true, Ordering::Release);
 
+            let writer_generation = shared().connection_generation();
             let tx_join = std::thread::Builder::new().name("aurora-vk-overlay-tx".into()).spawn(move || {
                 while let Ok(msg) = rx.recv() {
-                    if crate::wire::write_message(&mut writer, &msg.encode()).is_err() {
-                        break;
+                    let measurement = matches!(msg, FromGame::RenderReply(_, Reply::PresentIntervals { .. }));
+                    let ok = crate::wire::write_message(&mut writer, &msg.encode()).is_ok();
+                    if measurement {
+                        let _ = shared().probe_enqueued.compare_exchange(writer_generation, 0,
+                            Ordering::AcqRel, Ordering::Acquire);
                     }
+                    if !ok { break; }
                 }
             });
 
@@ -938,6 +1045,50 @@ mod tests {
         }
         assert_eq!(window.observe((2, 11), now + Duration::from_secs(5), true), None);
         assert_eq!(window.last.unwrap().sequence, 2);
+    }
+
+    #[test]
+    fn uiw35_half_rate_only_unique_active_record_can_admit() {
+        let (a, b) = ((17, true, 1), (22, false, 0));
+        for caps in [[a, b], [b, a]] { assert!(active_half_rate(17, caps)); }
+        assert!(active_half_rate(17, [a]));
+        for caps in [[a, a], [a, (17, false, 0)], [(17, false, 1), b],
+                     [(17, true, 2), b], [b, b]] {
+            assert!(!active_half_rate(17, caps));
+        }
+        assert!(!active_half_rate(0, [(0, true, 1)]));
+        let t = Instant::now();
+        let mut w = PresentWindow::default();
+        w.observe((1, 17), t, false);
+        assert_eq!(w.stable_chain(1, t), Some(17));
+        assert_eq!(w.stable_chain(2, t), None);
+        assert_eq!(w.stable_chain(1, t + Duration::from_millis(1500)), None);
+        w.observe((1, 22), t + Duration::from_millis(1), false);
+        w.observe((1, 17), t + Duration::from_millis(2), false);
+        assert_eq!(w.stable_chain(1, t + Duration::from_millis(3)), None);
+    }
+
+    #[test]
+    fn uiw35_present_ring_keeps_real_jitter_and_drops_discontinuities() {
+        let t = Instant::now();
+        let mut w = PresentWindow::default();
+        let dt = |us| t + Duration::from_micros(us);
+        for us in [0, 8000, 32000, 96000] { w.observe((4,7),dt(us),false); }
+        let Some(Reply::PresentIntervals{last_sequence,count,intervals_us}) = w.timing.after(t) else {panic!()};
+        assert_eq!((last_sequence,count),(4,3));
+        assert_eq!(&intervals_us[..3], &[8000,24000,64000]);
+        assert!(w.timing.after(dt(40000)).is_none());
+        w.observe((4,7),dt(90000),false);
+        assert!(w.timing.after(t).is_none());
+        w.observe((4,7),dt(97000),false);
+        assert!(w.timing.after(t).is_none());
+        w.observe((4,9),dt(98000),false);
+        assert!(w.timing.after(t).is_none());
+        for n in 0..100 { w.observe((4,9),dt(2_000_000 + 1000*n),false); }
+        let Some(Reply::PresentIntervals{count,..}) = w.timing.after(t) else {panic!()};
+        assert_eq!(usize::from(count), crate::wire::PRESENT_CAP);
+        w.observe((5,9),dt(2_200_000),false);
+        assert!(w.timing.after(t).is_none());
     }
 
     fn sample_tex(id: u64, rgba: Vec<u8>) -> TexSet {
