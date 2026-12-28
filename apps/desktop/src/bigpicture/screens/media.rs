@@ -2534,6 +2534,34 @@ impl ConfirmState {
     }
 }
 
+/// An action is admissible only after a complete prior presentation of the
+/// same draft, geometry and semantic target, followed by a fresh press.
+/// This also keeps a release from an old crop/decoder from activating a row.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct TrimGesture {
+    shown: Option<(u64, Id)>,
+    held: Option<Id>,
+}
+
+impl TrimGesture {
+    fn continues(&self, frame: u64, view: Option<Id>) -> bool {
+        self.shown.zip(view).is_some_and(|((old_frame, old), view)|
+            old_frame.checked_add(1) == Some(frame) && old == view)
+    }
+
+    fn observe(&mut self, frame: u64, view: Option<Id>, pressed: bool,
+        down_on: bool, released_on: bool) -> bool
+    {
+        let continuous = self.continues(frame, view);
+        let held = self.held.take();
+        self.shown = view.map(|view| (frame, view));
+        let Some(view) = view else { return false; };
+        if !continuous || (!pressed && held != Some(view)) { return false; }
+        if down_on { self.held = Some(view); }
+        down_on || released_on
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct TrimModalState {
     source_path: PathBuf,
@@ -2548,6 +2576,9 @@ struct TrimModalState {
     selected_recheck: Option<u64>,
     rail_held: bool,
     review_frame: Option<u64>,
+    input_instance: u64,
+    rail_gesture: TrimGesture,
+    control_gestures: std::collections::HashMap<Id, TrimGesture>,
 }
 
 impl TrimModalState {
@@ -2580,6 +2611,9 @@ impl TrimModalState {
             selected_recheck: None,
             rail_held: false,
             review_frame: None,
+            input_instance: next_media_d01_instance(),
+            rail_gesture: TrimGesture::default(),
+            control_gestures: Default::default(),
         })
     }
 
@@ -2666,9 +2700,15 @@ impl TrimModalState {
     /// Motion preview never credits the export gate. Keep the original
     /// source/range/cursor/job selection while requiring a new endpoint paint.
     fn prepare_motion_preview(&mut self) {
-        self.reviewed = false;
-        self.review_frame = None;
+        self.record_presentation(0, false);
+        self.reset_input();
+    }
+
+    fn reset_input(&mut self) {
+        self.input_instance = next_media_d01_instance();
         self.rail_held = false;
+        self.rail_gesture = TrimGesture::default();
+        self.control_gestures.clear();
     }
 
     fn can_export(&self) -> bool {
@@ -4139,7 +4179,10 @@ impl Gallery {
         true
     }
 
-    fn begin_trim(&mut self, focus: &mut super::super::focus::Focus, state: TrimModalState) {
+    fn begin_trim(&mut self, focus: &mut super::super::focus::Focus, mut state: TrimModalState) {
+        // Confirmed failed export may reopen an older cloned draft. Only its
+        // exact range/source is retained, never input or endpoint presentation.
+        state.prepare_motion_preview();
         self.trim = Some(state);
         self.trim_review=None;
         self.step = 0;
@@ -4869,6 +4912,14 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
             let draft_key = bp.media.trim.as_ref().and_then(TrimModalState::review_key);
             let source_current = visit.as_ref().zip(draft_key.as_ref()).is_some_and(|(visit, key)|
                 visit.shows_source(&page, bp.page_focus_epoch, visible_source.as_deref(), key));
+            if !source_current {
+                // The visible album, login or stamp no longer names this
+                // exact source. Do not paint old duration/preview/controls on
+                // a new selection. W36 restores a fresh legitimate asset.
+                bp.media.cancel_trim(&mut bp.focus);
+                ui.ctx().request_repaint();
+                return f.view.height();
+            }
             let unconfirmed = draft_key.as_ref().is_some_and(|key|
                 f.app.recording_trim.unconfirmed_for(f.app.state.steam_id, key).is_some());
             let jobs: Vec<_> = if source_current
@@ -4980,14 +5031,26 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
             y += 24.0 * s;
 
             let controls_clip = clip.intersect(Rect::from_min_max(clip.min, pos2(clip.right(), foot_y)));
+            let (pressed, pointer_down, released, pointer_live) = ui.input(|input| {
+                let cancelled = input.raw.events.iter().any(|event| matches!(event,
+                    egui::Event::WindowFocused(false) | egui::Event::Touch { phase: egui::TouchPhase::Cancel, .. }));
+                (input.pointer.primary_pressed(), input.pointer.primary_down(), input.pointer.primary_released(),
+                    input.raw.focused && !cancelled)
+            });
+            let pointer_live = pointer_live && !ui.ctx().will_discard();
+            let visit_identity = (f.app.state.steam_id, f.app.state.launch_epoch, bp.page_focus_epoch);
+            let draft_instance = bp.media.trim.as_ref().unwrap().input_instance;
             // A clipped or disabled control is never registered for hit testing or focus.
             let button = |bp: &mut BigPicture, id: Id, r: Rect, txt: &str, enabled: bool, primary: bool, limit: Rect| -> bool {
                 if !enabled || dismissed || !media_d01_visible(ui, r, limit) || r.width() < 40.0 {
+                    if let Some(trim)=bp.media.trim.as_mut() { trim.control_gestures.remove(&id); }
                     p.rect_filled(r, paint::radius(2.0 * s), super::super::steam_skin::SpPalette::GREYNEUTRAL_6);
                     paint::line(&p, r.center(), Align2::CENTER_CENTER, txt, w::font(16.0 * s),
                         dim_col.gamma_multiply(0.65), r.width().max(1.0));
                     return false;
                 }
+                let focus_before=bp.focus.current;
+                let focused_press=bp.focus.controller_press_on(id);
                 let h = if steam_skin {
                     use super::super::steam_ui::primitives::{SpButtonKind, sp_button};
                     sp_button(ui, &mut bp.focus, id, r, limit, None, txt,
@@ -4999,7 +5062,25 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
                     if h.focused { bp.focus.ring_around(shown, shown.height() / 2.0); }
                     h
                 };
-                h.activated && !bp.focus.moved
+                if id==trim_cancel_id() { return h.activated && !bp.focus.moved; }
+                let Some(trim)=bp.media.trim.as_mut() else { return false; };
+                let geometry = media_d01_identity(draft_instance,id,r,limit);
+                let semantic = Id::new((visit_identity, geometry, txt, trim.range.start_secs,
+                    trim.range.end_secs, trim.total_duration_secs, trim.cursor_secs, trim.selected_recheck));
+                let eligible = pointer_live && source_current && !bp.focus.moved && h.response.is_some();
+                let view=eligible.then_some(semantic);
+                let clicked=h.response.as_ref().is_some_and(|r|r.clicked_by(egui::PointerButton::Primary));
+                let down_on=h.response.as_ref().is_some_and(|r|r.is_pointer_button_down_on());
+                let (clicked,down_on)=super::super::steam_ui::primitives::visible_selection_pointer(
+                    ui,id,r,limit,eligible,clicked,down_on);
+                let gesture=trim.control_gestures.entry(id).or_default();
+                let continuous=gesture.continues(frame,view);
+                let pointer_ok=gesture.observe(frame,view,pressed,down_on,
+                    clicked && (pressed || focus_before==Some(id))) && clicked;
+                let atomic=continuous && eligible && focused_press && h.activated
+                    && !pressed && !pointer_down && !released
+                    && !h.response.as_ref().is_some_and(|r|r.clicked());
+                pointer_ok || atomic
             };
 
             // Controller +/- one-second buttons and touch drag change the same
@@ -5011,15 +5092,23 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
             let next = edge(inner.right() - small, y, small);
             let rail = Rect::from_min_max(pos2(prev.right() + gap, y), pos2(next.left() - gap, y + btn_h));
             let rail_visible = media_d01_visible(ui, rail, controls_clip) && rail.width() >= 32.0;
-            let rail_resp = (source_current && !dismissed && rail_visible).then(||
-                ui.interact(rail, trim_control_id("rail"), egui::Sense::click_and_drag()));
-            let rail_input = rail_resp.as_ref().is_some_and(|r|
+            let rail_id=trim_control_id("rail").with(draft_instance);
+            let eligible=source_current && !dismissed && rail_visible && pointer_live;
+            let rail_resp = eligible.then(||
+                ui.interact(rail,rail_id,egui::Sense::click_and_drag()));
+            let raw_rail_input = rail_resp.as_ref().is_some_and(|r|
                 r.clicked() || r.dragged() || r.drag_stopped() || r.is_pointer_button_down_on());
+            let rail_down=pointer_down && rail_resp.as_ref().is_some_and(|r|r.is_pointer_button_down_on() || r.dragged());
+            let rail_release=released && rail_resp.as_ref().is_some_and(|r|
+                r.clicked_by(egui::PointerButton::Primary) || r.drag_stopped());
+            let identity=media_d01_identity(draft_instance,rail_id,rail,controls_clip);
+            let rail_view=eligible.then_some(Id::new((visit_identity,identity,total,range.start_secs,range.end_secs)));
+            let rail_input=bp.media.trim.as_mut().unwrap().rail_gesture.observe(
+                frame,rail_view,pressed,rail_down,rail_release);
             // Keep blocking through the release frame even if a resize hides
-            // the rail and egui no longer returns a response for the old drag.
-            let dragging = rail_input || rail_held;
-            let held = dragging && ui.input(|input| input.pointer.primary_down());
-            if let Some(trim) = bp.media.trim.as_mut() { trim.rail_held = held; }
+            // the rail or the held interaction belonged to a retired draft.
+            let dragging = raw_rail_input || rail_held || rail_input;
+            if let Some(trim) = bp.media.trim.as_mut() { trim.rail_held = dragging && pointer_down; }
             let point_prev = button(bp, trim_control_id("point-dec"), prev, "-1s",
                 source_current && !dragging && rail_visible && cursor > 0, false, controls_clip);
             let point_next = button(bp, trim_control_id("point-inc"), next, "+1s",
@@ -5137,7 +5226,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
                 let rect = edge(inner.left(), y, inner.width());
                 if button(bp, trim_retry_id(), rect, t!("Retry"), !mutating && recheck.is_none(), false, controls_clip) {
                     bp.media.trim_review = None;
-                    if let Some(t) = bp.media.trim.as_mut() { t.reviewed = false; }
+                    if let Some(t) = bp.media.trim.as_mut() { t.prepare_motion_preview(); }
                     ui.ctx().request_repaint();
                 }
             }
@@ -5845,7 +5934,7 @@ enum MediaListEntry {
 /// and `Options (Start / F9)` live cleanly in Footer hints + centered `D01` context menu overlays.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum MediaRecordingAction {
-    Review, Confirm, Cancel, Stop, SaveRecent(std::time::Instant),
+    Review, Confirm, Cancel, Stop, SaveRecent(std::time::Instant, u64),
     SaveManual(u64), DiscardManual(u64),
 }
 
@@ -5854,7 +5943,7 @@ impl MediaRecordingAction {
         use super::super::RecordingUiAction as Ui;
         match self {
             Self::Review => Ui::Review, Self::Confirm => Ui::Confirm, Self::Cancel => Ui::Cancel,
-            Self::Stop => Ui::Revoke, Self::SaveRecent(_) => Ui::SaveRecent,
+            Self::Stop => Ui::Revoke, Self::SaveRecent(_, _) => Ui::SaveRecent,
             Self::SaveManual(ticket) => Ui::SaveManual(ticket), Self::DiscardManual(ticket) => Ui::DiscardManual(ticket),
         }
     }
@@ -5962,8 +6051,12 @@ fn media_background_replay_row(can_save:bool,ticket:Option<std::time::Instant>,d
     // An ordinary overlay supplies no new permission. Display the real
     // in-game chord instead of a fictional disabled Save 30s clip (0:00).
     if let Some((ticket,ms))=can_save.then_some(ticket).flatten().zip(duration).filter(|(_,ms)|*ms>0){
-        (format!("{} ({})",t!("Save 30s clip"),media_recording_duration(ms.min(u64::from(recording::DEFAULT_CLIP_DURATION_SECS)*1000))),
-            Some(MediaRecordingAction::SaveRecent(ticket)))
+        let actual_ms=ms.min(u64::from(recording::DEFAULT_CLIP_DURATION_SECS)*1000);
+        // The visible rounded label alone is not a gesture identity. Retain the
+        // precise savable length on the action so a same-ticket shorter buffer
+        // invalidates the prior row/release before reaching the actual backend.
+        (format!("{} ({})",t!("Save 30s clip"),media_recording_duration(actual_ms)),
+            Some(MediaRecordingAction::SaveRecent(ticket,actual_ms)))
     }else{
         (t!("Return to the game and press Guide + Select to save a clip.").into(),None)
     }
@@ -7263,7 +7356,12 @@ mod tests {
         }
         let (label,action)=media_background_replay_row(true,Some(ticket),Some(500));
         assert!(label.contains("500 ms"));
-        assert_eq!(action,Some(MediaRecordingAction::SaveRecent(ticket)));
+        assert_eq!(action,Some(MediaRecordingAction::SaveRecent(ticket,500)));
+        let (before,old)=media_background_replay_row(true,Some(ticket),Some(1900));
+        let (after,live)=media_background_replay_row(true,Some(ticket),Some(1100));
+        assert_eq!(before,after,"whole-second display may be unchanged");
+        assert_ne!(old,live,"exact short-cache readback must invalidate stale release");
+        assert_eq!(live,Some(MediaRecordingAction::SaveRecent(ticket,1100)));
     }
 
     #[test]
@@ -9125,6 +9223,26 @@ mod tests {
         jobs.forget_unconfirmed(7, 51);
         jobs.forget_unconfirmed(7, 51);
         assert_eq!(jobs.unconfirmed.iter().map(|e| e.job.job_id).collect::<Vec<_>>(), [52]);
+    }
+
+    #[test]
+    fn w38_trim_gesture_cannot_commit_old_draft_or_geometry_after_reopen() {
+        let mut gesture=TrimGesture::default();
+        let a=Id::new("source-a-rect");
+        let b=Id::new("source-b-rect");
+        assert!(!gesture.observe(1,None,false,false,false));
+        assert!(!gesture.observe(2,Some(a),true,true,false));
+        assert!(!gesture.observe(3,Some(a),false,false,true));
+        assert!(gesture.observe(4,Some(a),true,true,false));
+        assert!(!gesture.observe(5,Some(b),false,false,true));
+        assert!(!gesture.observe(6,Some(a),false,false,true));
+        assert!(gesture.observe(7,Some(a),true,true,false));
+        assert!(!gesture.observe(8,None,false,false,false));
+        assert!(!gesture.observe(9,Some(a),false,false,true));
+        assert!(gesture.observe(10,Some(a),true,true,false));
+        assert!(gesture.observe(11,Some(a),false,true,false));
+        assert!(gesture.observe(12,Some(a),false,false,true));
+        assert!(!gesture.observe(13,Some(a),false,false,true));
     }
 
     #[test]
