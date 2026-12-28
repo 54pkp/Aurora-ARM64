@@ -1930,6 +1930,157 @@ mod running_guides_identity_tests {
     }
 }
 
+/// One-shot bookmark minted by the native AppRunning Controller row. Nested
+/// Controller/Properties Back remains independent from this outer menu return.
+#[derive(Clone,Debug)]
+pub(super) struct RunningControllerOrigin {
+    pub(super) app: AppId,
+    owner: SteamId,
+    login: u64,
+    revision: u64,
+    ui_epochs: (u64,u64),
+    viewport: egui::ViewportId,
+    surface: super::PictureSurface,
+    source_tab: Tab,
+    source_stack: Vec<Page>,
+    source_visit: u64,
+    parent_focus: Option<Id>,
+    row: Id,
+    scroll: (f32,f32),
+}
+
+impl RunningControllerOrigin {
+    fn capture(menu:&Menu,bp:&BigPicture,state:&client::State,ui_epochs:(u64,u64),
+        viewport:egui::ViewportId,app:AppId,row:Id)->Option<Self> {
+        let origin=Self {
+            app,owner:state.steam_id,login:state.launch_epoch,revision:state.playing_revision,
+            ui_epochs,viewport,surface:bp.surface,source_tab:bp.tab,source_stack:bp.stack.clone(),
+            source_visit:bp.page_focus_epoch,parent_focus:menu.parent_focus,row,
+            scroll:(menu.scroll.pos,menu.scroll.target),
+        };
+        (bp.active && bp.is_steam_skin() && menu.view==View::RunningGame(app)
+            && menu.running_origin==Some((origin.owner,app,origin.revision))
+            && menu.closing.is_none() && menu.focus.current==Some(row)
+            && row==steam_ui::main_menu::main_menu_item_id("controller")
+            && origin.scroll.0.is_finite() && origin.scroll.1.is_finite()
+            && origin.scroll.0>=0.0 && origin.scroll.1>=0.0
+            && origin.identity_current(state,ui_epochs,viewport)).then_some(origin)
+    }
+    fn identity_current(&self,state:&client::State,ui_epochs:(u64,u64),viewport:egui::ViewportId)->bool {
+        self.owner!=0 && self.login!=0 && self.app!=0 && self.revision!=0
+            && state.phase==client::state::Phase::LoggedIn
+            && state.steam_id==self.owner && state.launch_epoch==self.login
+            && state.playing==Some(self.app) && state.playing_revision==self.revision
+            && state.launching.is_none() && ui_epochs==self.ui_epochs && viewport==self.viewport
+    }
+    fn child_surface(&self)->super::PictureSurface {
+        if self.surface==super::PictureSurface::Drawer {super::PictureSurface::Pages} else {self.surface}
+    }
+    pub(super) fn next_in_scope(&self,page:&Page)->bool {
+        match *page {
+            Page::Controller(app) | Page::GameManage(app) | Page::GameLanguage(app)=>app==self.app,
+            Page::ControllerCalibration(owner,app)=>owner==self.owner && app==self.app,
+            #[cfg(target_os="linux")]
+            Page::Compatibility(app)=>app==self.app,
+            _=>false,
+        }
+    }
+    fn edge_exists(&self,bp:&BigPicture)->bool {
+        let depth=self.source_stack.len();
+        bp.tab==self.source_tab && bp.surface==self.child_surface()
+            && bp.stack.starts_with(&self.source_stack)
+            && bp.stack.get(depth)==Some(&Page::Controller(self.app))
+            && bp.stack[depth+1..].iter().all(|page|self.next_in_scope(page))
+    }
+    pub(super) fn root_child_current(&self,bp:&BigPicture)->bool {
+        self.edge_exists(bp) && bp.stack.len()==self.source_stack.len()+1
+    }
+    pub(super) fn parent_is_current(&self,bp:&BigPicture)->bool {
+        bp.tab==self.source_tab && bp.surface==self.child_surface() && bp.stack==self.source_stack
+    }
+    fn make_menu(&self,now:f64)->Menu {
+        let mut menu=Menu::new(now);
+        menu.set_view(View::RunningGame(self.app));
+        menu.running_origin=Some((self.owner,self.app,self.revision));
+        menu.parent_focus=self.parent_focus;
+        menu.focus.current=Some(self.row);
+        menu.focus.by_pointer=false;
+        menu.scroll.pos=self.scroll.0;
+        menu.scroll.target=self.scroll.1;
+        // A new presentation must register before any confirm can re-enter.
+        menu.wait_pointer_up=true;
+        menu.cancelled=true;
+        menu.press=false;
+        menu.dir=None;
+        menu.pad_target=None;
+        menu
+    }
+    fn from_row(menu:&Menu,bp:&BigPicture,ui:&Ui,f:&Frame,app:AppId,active:bool)->Option<Self> {
+        if !active || !running_controller_input_live(bp,f.app,ui.ctx())
+            || !ui.is_enabled() || !ui.is_visible() || ui.ctx().current_pass_index()!=0
+            || ui.ctx().will_discard() { return None; }
+        let model=build_main_menu_model(bp,f.app,false);
+        let running=model.running_game.as_ref().filter(|g|g.app_id==app)?;
+        let row=steam_ui::main_menu::running_controller_row(running)?;
+        Self::capture(menu,bp,&f.app.state,f.app.qam_identity_epochs(),ui.ctx().viewport_id(),app,row)
+    }
+}
+fn running_controller_input_live(bp:&BigPicture,app:&super::SteamApp,ctx:&egui::Context)->bool {
+    bp.active && bp.is_steam_skin() && !app.demo && !app.exiting
+        && super::handoff::focused(ctx) && !bp.chat_input_blocked
+        && !bp.pin_modal_open() && !bp.is_lock_screen_active() && !bp.osk_open()
+        && !bp.cloud_conflict.is_open() && !bp.activate_product.is_open()
+        && !bp.launch_dialog && !bp.launch_modal_owns_input() && !bp.guide_chord_sheet
+        && bp.quick_access.is_none() && bp.shortcut_picker.is_none()
+        && bp.game_gear_menu.is_none() && bp.library_filter_drawer.is_none()
+}
+
+fn running_controller_return_authorized(bp:&BigPicture,focused:bool)->bool {
+    bp.active && bp.is_steam_skin() && focused && bp.menu.is_none() && bp.quick_access.is_none()
+        && !bp.pin_modal_open() && !bp.is_lock_screen_active()
+        && !bp.is_surface_pin_restricted(super::system::family_pin::RestrictedSurface::Settings)
+}
+
+/// Called before page input on every frame, including while Controller has
+/// nested native views. Identity, focus loss and PIN revocation are terminal.
+pub(super) fn sync_running_controller_return(bp:&mut BigPicture,app:&super::SteamApp,
+    ctx:&egui::Context,now:f64)->bool {
+    // Internal Controller dialogs/OSK do not consume this outer bookmark.
+    // Focus/account/launch loss, competing root drawers and PIN do.
+    let live=!app.demo && !app.exiting && running_controller_return_authorized(bp,super::handoff::focused(ctx));
+    let matches=|origin:&RunningControllerOrigin| {
+        live && origin.identity_current(&app.state,app.qam_identity_epochs(),ctx.viewport_id())
+    };
+    if bp.running_controller_return.as_ref().is_some_and(|origin|!matches(origin)||!origin.edge_exists(bp)) {
+        bp.running_controller_return=None;
+    }
+    if bp.running_controller_pending.as_ref().is_some_and(|(origin,visit)|
+        !matches(origin)||!origin.parent_is_current(bp)||*visit!=bp.page_focus_epoch
+            || !running_controller_input_live(bp,app,ctx)) {
+        bp.running_controller_pending=None;
+    }
+    if ctx.current_pass_index()!=0 || ctx.will_discard() {
+        if bp.running_controller_pending.is_some() { ctx.request_repaint(); }
+        return false;
+    }
+    let Some((origin,_))=bp.running_controller_pending.take() else {return false;};
+    // Verify the original row remains in the actual current native menu model.
+    let model=build_main_menu_model(bp,app,false);
+    if !model.running_game.as_ref().filter(|game|game.app_id==origin.app)
+        .is_some_and(|game|steam_ui::main_menu::running_controller_row(game)==Some(origin.row)) {
+        return false;
+    }
+    bp.surface=origin.surface;
+    bp.focus.current=origin.parent_focus;
+    bp.focus.by_pointer=false;
+    bp.queued.clear();
+    bp.handoff_tap=None;
+    bp.menu=Some(origin.make_menu(now));
+    bp.apply_focus_event(super::focus_arbitrator::FocusEvent::OpenLeftMenu);
+    ctx.request_repaint();
+    true
+}
+
 /// The currently accepted running-menu achievements row, not a page argument.
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(super) struct RunningAchievementOrigin{
@@ -1990,6 +2141,68 @@ impl RunningAchievementOrigin{
         bp.apply_focus_event(super::focus_arbitrator::FocusEvent::OpenLeftMenu);
         ctx.request_repaint();
     }
+}
+
+#[cfg(test)]
+#[test]
+fn w34_running_controller_exact_source_pop_bookmark_and_revocations() {
+    let ctx=egui::Context::default();
+    let mut state=client::State::default();
+    state.phase=client::state::Phase::LoggedIn;state.steam_id=101;state.launch_epoch=2;
+    state.playing=Some(42);state.playing_revision=17;
+    let row=steam_ui::main_menu::main_menu_item_id("controller");
+    let epochs=(3,4);
+    for surface in [super::PictureSurface::Launcher,super::PictureSurface::Drawer] {
+        let mut bp=BigPicture{active:true,surface,..Default::default()};
+        bp.skin.set_skin(ActiveSkin::SteamGameMode);
+        let original=bp.page();
+        let mut menu=Menu::new(1.0);
+        menu.set_view(View::RunningGame(42));
+        menu.running_origin=Some((101,42,17));menu.focus.current=Some(row);
+        menu.parent_focus=Some(Id::new("source focus"));menu.scroll.pos=48.0;menu.scroll.target=52.0;
+        let origin=RunningControllerOrigin::capture(&menu,&bp,&state,epochs,ctx.viewport_id(),42,row).unwrap();
+        assert!(origin.identity_current(&state,epochs,ctx.viewport_id()));
+        assert!(running_controller_return_authorized(&bp,true));
+        assert!(!running_controller_return_authorized(&bp,false));
+        assert!(!origin.identity_current(&state,(4,4),ctx.viewport_id()));
+        assert!(!origin.identity_current(&state,(3,5),ctx.viewport_id()));
+        let mut changed=origin.clone();changed.revision+=1;assert!(!changed.identity_current(&state,epochs,ctx.viewport_id()));
+        changed=origin.clone();changed.owner+=1;assert!(!changed.identity_current(&state,epochs,ctx.viewport_id()));
+        changed=origin.clone();changed.app+=1;assert!(!changed.identity_current(&state,epochs,ctx.viewport_id()));
+        changed=origin.clone();changed.login+=1;assert!(!changed.identity_current(&state,epochs,ctx.viewport_id()));
+        menu.focus.current=Some(menu_id("running-achievements"));
+        assert!(RunningControllerOrigin::capture(&menu,&bp,&state,epochs,ctx.viewport_id(),42,row).is_none());
+        bp.open(Page::Controller(42),2.0);
+        assert!(origin.root_child_current(&bp));
+        bp.running_controller_return=Some(origin.clone());
+        bp.open(Page::ControllerCalibration(101,42),2.5);
+        assert!(origin.edge_exists(&bp) && !origin.root_child_current(&bp));
+        bp.back(3.0);
+        assert_eq!(bp.page(),Page::Controller(42));
+        assert!(bp.running_controller_pending.is_none() && bp.running_controller_return.is_some());
+        bp.back(4.0);
+        assert_eq!(bp.page(),original);
+        let (returned,visit)=bp.running_controller_pending.take().unwrap();
+        assert_eq!(visit,bp.page_focus_epoch);
+        assert!(returned.parent_is_current(&bp) && bp.running_controller_return.is_none()
+            && bp.controller_property_pending.is_none());
+        let restored=returned.make_menu(5.0);
+        assert_eq!(restored.view,View::RunningGame(42));
+        assert_eq!(restored.focus.current,Some(row));assert_eq!(restored.parent_focus,Some(Id::new("source focus")));
+        assert_eq!((restored.scroll.pos,restored.scroll.target),(48.0,52.0));
+        assert!(restored.cancelled && restored.wait_pointer_up && !restored.press);
+        bp.running_controller_pending=Some((returned,visit));
+        bp.open(Page::Game(99),6.0);
+        assert!(bp.running_controller_pending.is_none());
+        assert!(bp.running_controller_return.is_none());
+        use super::system::family_pin::{LockScreenPolicy,PinCode,PinLockController,PinLockRecord};
+        let code=PinCode::from_digits("1234").unwrap();
+        let record=PinLockRecord::with_salt(&code,"abcdef0123456789",LockScreenPolicy::default());
+        bp.pin_controller=Some(PinLockController::from_record(record));
+        assert!(!running_controller_return_authorized(&bp,true));
+    }
+    assert!(matches!(map_main_menu_target(steam_ui::main_menu::MainMenuTarget::ControllerSettings(42),&state),
+        MenuAction::RunningController(42)));
 }
 
 #[cfg(test)]
@@ -2532,6 +2745,22 @@ pub(super) fn show_with_picture_scale(
                 return;
             }
         }
+        Some(MenuAction::RunningController(id)) => {
+            if let Some(origin)=RunningControllerOrigin::from_row(&menu,bp,ui,f,id,active) {
+                if bp.gate_pin_surface(super::system::family_pin::RestrictedSurface::Settings) {
+                    ui.ctx().request_repaint();
+                    return; // A denied route cannot leave a return ticket.
+                }
+                bp.running_controller_return=None;
+                bp.running_controller_pending=None;
+                bp.open(Page::Controller(id),now);
+                if origin.root_child_current(bp) && bp.page_focus_epoch==origin.source_visit.wrapping_add(1) {
+                    bp.running_controller_return=Some(origin);
+                    ui.ctx().request_repaint();
+                    return; // The Controller page owns input, not the taken menu.
+                }
+            }
+        }
         Some(MenuAction::RunningAchievements(id)) => {
             if let Some(origin)=RunningAchievementOrigin::from_row(&menu,bp,ui,f,id,active)
                 && origin.open(bp,ui,f){
@@ -2886,6 +3115,7 @@ enum MenuAction {
     Page(Page),
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     RunningGuides(AppId),
+    RunningController(AppId),
     RunningAchievements(AppId),
     RunningNotes(AppId),
     RunningRecording(AppId),
@@ -3592,7 +3822,7 @@ fn map_main_menu_target(
         MainMenuTarget::ResumeShortcut(id) => MenuAction::ResumeShortcut(id),
         MainMenuTarget::ShortcutDetails(id) => MenuAction::ShortcutDetails(id),
         MainMenuTarget::ResumeGame => MenuAction::Leave,
-        MainMenuTarget::ControllerSettings(id) => MenuAction::Page(Page::Controller(id)),
+        MainMenuTarget::ControllerSettings(id) => MenuAction::RunningController(id),
         MainMenuTarget::Achievements(id) => MenuAction::RunningAchievements(id),
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         MainMenuTarget::Guides(id) => MenuAction::RunningGuides(id),

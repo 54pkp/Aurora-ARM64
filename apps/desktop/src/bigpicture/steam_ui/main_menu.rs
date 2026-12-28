@@ -351,6 +351,12 @@ pub(crate) fn build_idle_menu_rows(model: &MainMenuModel) -> [MainMenuRow; 8] {
     ]
 }
 
+/// The Controller opener must be present in the current AppRunning rows.
+pub(crate) fn running_controller_row(running:&MainMenuRunningGame)->Option<Id> {
+    build_running_game_rows(running).into_iter().find(|row|
+        row.target==MainMenuTarget::ControllerSettings(running.app_id)).map(|row|row.id)
+}
+
 /// AppRunningControls order from the Steam main menu specification.
 pub(crate) fn build_running_game_rows(running: &MainMenuRunningGame) -> Vec<MainMenuRow> {
     use MainMenuTarget as Target;
