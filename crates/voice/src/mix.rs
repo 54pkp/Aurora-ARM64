@@ -242,6 +242,17 @@ impl Mixer {
         }
     }
     pub fn push(&mut self, ssrc: u32, seq: u64, payload: &[u8]) {
+        self.push_or_discard(ssrc, seq, payload, false);
+    }
+
+    /// Retire a packet observed in a discontinuous receive batch without
+    /// queuing or decoding it. The caller must first clear pending audio and
+    /// establish the packet's exact current stream identity.
+    pub(crate) fn discard_received_packet(&mut self, ssrc: u32, seq: u64, payload: &[u8]) {
+        self.push_or_discard(ssrc, seq, payload, true);
+    }
+
+    fn push_or_discard(&mut self, ssrc: u32, seq: u64, payload: &[u8], discard: bool) {
         if payload.is_empty() || payload.len() > MAX_PACKET_BYTES || seq == u64::MAX {
             return;
         }
@@ -260,7 +271,7 @@ impl Mixer {
             }
         }
         if let Some(s) = self.speakers.get_mut(&ssrc) {
-            if self.deaf || self.master == 0.0 || self.muted.contains(&ssrc) || s.gain == 0.0 {
+            if discard || self.deaf || self.master == 0.0 || self.muted.contains(&ssrc) || s.gain == 0.0 {
                 // Keep only the replay watermark while inaudible. Even if
                 // output callbacks stop, no packets or predictor tail survive
                 // a later unmute. Ingress authority remains with ReceivePolicy.
@@ -296,6 +307,9 @@ impl Mixer {
     /// A recovered transport must not play queued samples from before loss.
     pub fn clear_received_audio(&mut self) {
         for speaker in self.speakers.values_mut() { speaker.clear_pending_audio(); }
+    }
+    pub(crate) fn silenced(&self) -> bool {
+        self.deaf || self.master == 0.0
     }
     pub fn set_master(&mut self, gain: f32) {
         let gain = sane_gain(gain);

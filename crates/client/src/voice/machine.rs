@@ -131,6 +131,11 @@ struct Active {
     early_responses: BTreeMap<u64, bool>,
     remote_version: Option<u64>,
     people: BTreeMap<SteamId, Participant>,
+    // An account-level membership/status notice has no per-member sequence.
+    // After a leave, an unversioned join or status cannot identify a new
+    // incarnation. Require the current transport's strictly newer, unique
+    // roster binding before re-admitting that member.
+    departed: BTreeSet<SteamId>,
     roster: Roster,
     streams: BTreeMap<SteamId, (u32, u64)>,
     next_stream_revision: u64,
@@ -248,6 +253,15 @@ impl Machine {
             | Input::Notice(Notice::SessionConnected(_) | Notice::Remote { .. }) => self.dispatch(input),
             _ => Vec::new(),
         }
+    }
+
+    /// The actor must not bind a service chat ID before the reducer would
+    /// accept that very receipt. A duplicate or wrong-stage reply can still
+    /// carry the current turn's scope (the RPC generation alone is insufficient).
+    pub(super) fn expects_chat_receipt(&self, scope: VoiceCallScope, joined: bool) -> bool {
+        self.call_scope() == Some(scope) && self.active.as_ref().is_some_and(|active| {
+            active.awaiting == Some(if joined { Awaiting::Joined } else { Awaiting::Requested })
+        })
     }
 
     pub fn microphone_authorized(&self) -> bool {
@@ -546,6 +560,7 @@ impl Machine {
             early_responses: BTreeMap::new(),
             remote_version: None,
             people: BTreeMap::new(),
+            departed: BTreeSet::new(),
             roster: Roster::default(),
             streams: BTreeMap::new(),
             next_stream_revision: 0,
@@ -735,6 +750,9 @@ impl Machine {
                 a.awaiting = Some(Awaiting::Offer);
                 out.push(Action::Connect);
             }
+            Reply::Joined(Ok(0)) | Reply::Requested(Ok(0)) => {
+                self.fail("Steam did not confirm the voice chat identity".into(), out);
+            }
             Reply::Joined(Ok(voice_chat)) => {
                 let Some(a) = &mut self.active else { return };
                 a.voice_chat = Some(voice_chat);
@@ -782,7 +800,7 @@ impl Machine {
 
     /// Is this about the call we're in?
     fn is_ours(&self, voice_chat: u64) -> bool {
-        self.active.as_ref().is_some_and(|a| a.voice_chat == Some(voice_chat))
+        voice_chat != 0 && self.active.as_ref().is_some_and(|a| a.voice_chat == Some(voice_chat))
     }
 
     fn notice(&mut self, n: Notice, out: &mut Vec<Action>) {
@@ -836,6 +854,9 @@ impl Machine {
                         next
                     };
                     next_streams.insert(who, (ssrc, bound));
+                    // This is a new version from the pinned transport, with
+                    // one unambiguous stream. Only it can clear a leave fence.
+                    a.departed.remove(&who);
                     a.people.entry(who).or_insert(Participant { steam_id: who, ..Default::default() })
                         .stream_revision = bound;
                 }
@@ -876,7 +897,7 @@ impl Machine {
             }
             Notice::CallResponse { voice_chat, from, accepted } => {
                 let Some(a) = &mut self.active else { return };
-                if a.target != CallTarget::Friend(from) || a.phase != CallPhase::Ringing {
+                if voice_chat == 0 || a.target != CallTarget::Friend(from) || a.phase != CallPhase::Ringing {
                     return;
                 }
                 if a.voice_chat != Some(voice_chat) {
@@ -896,17 +917,21 @@ impl Machine {
                 }
             }
             Notice::UserJoined { voice_chat, user } => {
-                if self.is_ours(voice_chat)
+                if self.is_ours(voice_chat) && user != 0
                     && let Some(a) = &mut self.active
+                    && !a.departed.contains(&user)
                 {
                     a.people.entry(user).or_insert(Participant { steam_id: user, ..Default::default() });
                 }
             }
             Notice::UserLeft { voice_chat, user } => {
                 if self.is_ours(voice_chat)
-                    && user != self.me
+                    && user != 0 && user != self.me
                     && let Some(a) = &mut self.active
                 {
+                    // Retire even when Leave precedes the first Join/status
+                    // or when the member did not have a stream yet.
+                    a.departed.insert(user);
                     a.people.remove(&user);
                     if let Some((ssrc, _)) = a.streams.remove(&user) {
                         let remaining: Vec<_> = a.roster.ssrcs().into_iter().filter(|id| *id != ssrc)
@@ -917,8 +942,9 @@ impl Machine {
                 }
             }
             Notice::Status { voice_chat, user, muted, deaf, no_mic } => {
-                if self.is_ours(voice_chat)
+                if self.is_ours(voice_chat) && user != 0
                     && let Some(a) = &mut self.active
+                    && !a.departed.contains(&user)
                 {
                     let p = a.people.entry(user).or_insert(Participant { steam_id: user, ..Default::default() });
                     (p.muted, p.deaf, p.no_mic) = (muted, deaf, no_mic);
@@ -1608,6 +1634,74 @@ mod tests {
     }
 
     #[test]
+    fn w41_out_of_order_member_notices_cannot_resurrect_departed_incarnation() {
+        let mut m = scoped_machine();
+        in_room(&mut m);
+        let call = m.call_scope().unwrap();
+        let remote = |version, streams| Notice::Remote { kind: "answer".into(), version, streams };
+        assert_eq!(notice(&mut m, remote(2, vec![(500,2),(600,3)])), [Action::RefreshReceive]);
+        let old = m.state().call.unwrap().people.into_iter().find(|p| p.steam_id == FRIEND).unwrap().stream_revision;
+        assert_eq!(m.participant_stream(call, FRIEND, old), Some(500));
+        assert_eq!(notice(&mut m, Notice::UserLeft { voice_chat:77, user:FRIEND }), [Action::RefreshReceive]);
+        assert!(notice(&mut m, Notice::UserLeft { voice_chat:77, user:FRIEND }).is_empty());
+        let status = || Notice::Status { voice_chat:77, user:FRIEND, muted:true, deaf:true, no_mic:true };
+        let joined = || Notice::UserJoined { voice_chat:77, user:FRIEND };
+        // Duplicate old notifications can arrive in either order. Neither is
+        // evidence of a fresh member, even though the room is still current.
+        for n in [status(), joined(), joined(), status()] { assert!(notice(&mut m,n).is_empty()); }
+        assert!(!m.state().call.unwrap().people.iter().any(|p| p.steam_id == FRIEND));
+        assert_eq!(m.participant_stream(call, FRIEND, old), None);
+        assert_eq!(m.receive_members().iter().map(|p|p.who).collect::<Vec<_>>(), vec![OTHER]);
+        assert!(notice(&mut m, remote(1, vec![(500,2),(600,3)])).is_empty());
+        assert!(notice(&mut m, remote(2, vec![(500,2),(600,3)])).is_empty());
+        assert_eq!(notice(&mut m, remote(3, vec![(600,3)])), [Action::RefreshReceive]);
+        assert!(notice(&mut m, status()).is_empty());
+        assert!(!m.state().call.unwrap().people.iter().any(|p|p.steam_id==FRIEND));
+        assert_eq!(notice(&mut m, remote(4, vec![(500,2),(500,3)])), [Action::RefreshReceive]);
+        assert!(notice(&mut m, joined()).is_empty());
+        assert!(m.receive_members().is_empty());
+        assert_eq!(notice(&mut m, remote(5, vec![(500,2),(600,3)])), [Action::RefreshReceive]);
+        let fresh = m.state().call.unwrap().people.into_iter().find(|p|p.steam_id==FRIEND).unwrap();
+        assert_ne!(fresh.stream_revision,old);
+        assert!(!fresh.talking && !fresh.muted && !fresh.deaf);
+        assert_eq!(m.participant_stream(call, FRIEND, fresh.stream_revision), Some(500));
+        assert_eq!(m.participant_stream(call, FRIEND, old), None);
+        assert!(notice(&mut m,status()).is_empty());
+        let updated=m.state().call.unwrap().people.into_iter().find(|p|p.steam_id==FRIEND).unwrap();
+        assert!(updated.muted && updated.deaf && updated.no_mic);
+        assert!(!m.microphone_authorized());
+        assert_eq!(m.call_scope(),Some(call));
+    }
+
+    #[test]
+    fn w41_member_leave_before_first_announcement_is_fenced_only_for_that_call() {
+        let mut m=scoped_machine();
+        in_room(&mut m);
+        let call=m.call_scope().unwrap();
+        assert!(notice(&mut m,Notice::UserLeft{voice_chat:77,user:FRIEND}).is_empty());
+        assert!(notice(&mut m,Notice::UserJoined{voice_chat:77,user:FRIEND}).is_empty());
+        assert!(notice(&mut m,Notice::Status{voice_chat:77,user:FRIEND,muted:false,deaf:false,no_mic:false}).is_empty());
+        assert!(notice(&mut m,Notice::UserJoined{voice_chat:77,user:0}).is_empty());
+        assert!(!m.state().call.unwrap().people.iter().any(|p|p.steam_id==FRIEND || p.steam_id==0));
+        assert!(notice(&mut m,Notice::UserJoined{voice_chat:77,user:OTHER}).is_empty());
+        assert!(m.state().call.unwrap().people.iter().any(|p|p.steam_id==OTHER));
+        op(&mut m,VoiceOp::Leave);
+        assert_eq!(op(&mut m,VoiceOp::JoinRoom{group:10,room:20}),[Action::Connect]);
+        assert_eq!(link_up(&mut m),[Action::JoinRoom{group:10,room:20}]);
+        assert_eq!(reply(&mut m,Reply::Joined(Ok(78))),[Action::Report{voice_chat:78,session:SESSION}]);
+        reply(&mut m,Reply::Reported(Ok(())));
+        assert_ne!(m.call_scope(),Some(call));
+        // Actual fresh service chat identity, not merely the same room name.
+        assert!(notice(&mut m,Notice::UserJoined{voice_chat:77,user:FRIEND}).is_empty());
+        assert!(notice(&mut m,Notice::Status{voice_chat:77,user:FRIEND,muted:true,deaf:true,no_mic:true}).is_empty());
+        assert!(notice(&mut m,Notice::Ended{voice_chat:77}).is_empty());
+        assert!(!m.state().call.unwrap().people.iter().any(|p|p.steam_id==FRIEND));
+        assert!(notice(&mut m,Notice::UserJoined{voice_chat:78,user:FRIEND}).is_empty());
+        assert!(m.state().call.unwrap().people.iter().any(|p|p.steam_id==FRIEND));
+        assert!(!m.microphone_authorized());
+    }
+
+    #[test]
     fn mute_and_deafen_are_announced_and_the_next_call_is_muted() {
         let mut m = machine();
         in_room(&mut m);
@@ -1759,6 +1853,72 @@ mod tests {
         m.handle_session(switched, Input::Op(VoiceOp::CallFriend(FRIEND)));
         assert!(m.state().call.unwrap().muted);
         assert_eq!(m.call_scope().unwrap().session, switched);
+    }
+
+    #[test]
+    fn w40_same_friend_redial_and_room_switch_reject_old_scope_and_wrong_reply_phase() {
+        let mut m = scoped_machine();
+        let session = m.session_scope().unwrap();
+        op(&mut m, VoiceOp::CallFriend(FRIEND));
+        let old = m.call_scope().unwrap();
+        link_up(&mut m);
+        assert!(m.expects_chat_receipt(old, false));
+        assert!(!m.expects_chat_receipt(old, true));
+        reply(&mut m, Reply::Requested(Ok(55)));
+        assert!(!m.expects_chat_receipt(old, false));
+        op(&mut m, VoiceOp::Leave);
+        op(&mut m, VoiceOp::CallFriend(FRIEND));
+        let second = m.call_scope().unwrap();
+        link_up(&mut m);
+        assert!(m.expects_chat_receipt(second, false));
+        assert!(!m.expects_chat_receipt(old, false));
+        assert!(m.handle_call(old, Input::Reply(Reply::Requested(Ok(55)))).is_empty());
+        assert!(m.handle_call(old, Input::RingTimeout).is_empty());
+        assert!(m.handle_call(old, Input::Engine(EngineEvent::TalkingScoped { roster: vec![], active: vec![], me: true })).is_empty());
+        assert!(m.handle_session(session, Input::Notice(Notice::CallResponse { voice_chat: 55, from: FRIEND, accepted: true })).is_empty());
+        reply(&mut m, Reply::Requested(Ok(56)));
+        assert!(!m.expects_chat_receipt(second, false));
+        assert!(m.handle_call(second, Input::Reply(Reply::Requested(Ok(99)))).is_empty());
+        assert!(m.handle_session(session, Input::Notice(Notice::Ended { voice_chat: 55 })).is_empty());
+        assert_eq!(m.call_scope(), Some(second));
+        let actions = m.handle_session(session, Input::Notice(Notice::CallResponse { voice_chat: 56, from: FRIEND, accepted: true }));
+        assert!(actions.contains(&Action::Report { voice_chat: 56, session: SESSION }));
+        reply(&mut m, Reply::Reported(Ok(())));
+        assert_eq!(phase(&m), Some(CallPhase::InCall));
+        op(&mut m, VoiceOp::Leave);
+        in_room(&mut m);
+        let room_a = m.call_scope().unwrap();
+        op(&mut m, VoiceOp::Leave);
+        op(&mut m, VoiceOp::JoinRoom { group: 10, room: 21 });
+        let room_b = m.call_scope().unwrap();
+        link_up(&mut m);
+        assert!(m.expects_chat_receipt(room_b, true));
+        assert!(m.handle_call(room_a, Input::Reply(Reply::Joined(Ok(77)))).is_empty());
+        assert!(m.handle_call(second, Input::Engine(EngineEvent::Failed("old".into()))).is_empty());
+        assert!(m.handle_session(session, Input::Notice(Notice::Ended { voice_chat: 77 })).is_empty());
+        reply(&mut m, Reply::Joined(Ok(78)));
+        reply(&mut m, Reply::Reported(Ok(())));
+        assert_eq!(m.call_scope(), Some(room_b));
+        assert_eq!(phase(&m), Some(CallPhase::InCall));
+        notice(&mut m, Notice::Remote { kind: "offer".into(), version: 1, streams: vec![(500, 2)] });
+        let current_roster = vec![(FRIEND, 1, 500)];
+        scoped_talking(&mut m, room_b, current_roster.clone(), current_roster.clone(), false);
+        assert!(marked(&m, FRIEND));
+        scoped_talking(&mut m, room_a, current_roster, vec![], false);
+        assert!(marked(&m, FRIEND), "old empty speaking snapshot cannot clear current mark");
+    }
+
+    #[test]
+    fn w40_zero_chat_identity_never_bind_or_report_and_can_explicitly_retry() {
+        let mut m = scoped_machine();
+        op(&mut m, VoiceOp::JoinRoom { group: 10, room: 20 });
+        let first = m.call_scope().unwrap();
+        link_up(&mut m);
+        let actions = reply(&mut m, Reply::Joined(Ok(0)));
+        assert!(actions.contains(&Action::RetireRoom(first)));
+        assert!(!actions.iter().any(|a| matches!(a, Action::Report { .. })));
+        assert!(m.call_scope().is_none());
+        assert_eq!(op(&mut m, VoiceOp::JoinRoom { group: 10, room: 20 }), [Action::Connect]);
     }
 
     #[test]
