@@ -4242,11 +4242,39 @@ mod tests {
         focus.current = Some(Id::unique("other-chrome"));
         assert!(!preview_frame(&ctx, &mut focus, &mut guard, screen, 1.2, false, pointer_at(outside, true), id).0);
         assert!(preview_frame(&ctx, &mut focus, &mut guard, screen, 1.25, false, pointer_at(outside, false), id).0);
-        // A fresh visit must arm again, then accept the actual Cancel button.
+        // Reopen in the SAME egui context and with the SAME owner/control
+        // ID. A fresh visit first registers logical focus, but the opening
+        // frame deliberately suppresses pointer interaction. egui hit-tests
+        // the previous pass's registered widgets, not just its painted rect.
         guard = PreviewInput::default();
         assert!(!preview_frame(&ctx, &mut focus, &mut guard, screen, 1.3, false, vec![], id).0);
+        assert_eq!(focus.current, Some(id));
+        assert!(focus.exists(id), "opening Cancel is logically registered");
+        assert!(!ctx.interactive_rects_last_pass().contains(&cancel),
+            "opening frame must not register an actionable Cancel widget");
+
+        // Even a press at the right coordinate cannot retroactively acquire
+        // the widget that was absent during hit testing. Preserve this whole
+        // independent gesture as a negative case, including its late release.
         assert!(!preview_frame(&ctx, &mut focus, &mut guard, screen, 1.35, false, pointer_at(cancel.center(), true), id).0);
-        assert!(preview_frame(&ctx, &mut focus, &mut guard, screen, 1.4, false, pointer_at(cancel.center(), false), id).0);
+        assert!(!ctx.read_response(id).is_some_and(|response| response.is_pointer_button_down_on()));
+        assert!(!preview_frame(&ctx, &mut focus, &mut guard, screen, 1.4, false, pointer_at(cancel.center(), false), id).0);
+        assert!(!ctx.read_response(id).is_some_and(|response| response.clicked()));
+
+        // A separate ready paint must actually register the visible button
+        // before the next fresh press. Use its real egui hit rectangle, not
+        // a manufactured controller confirmation or a guessed paint location.
+        assert!(!preview_frame(&ctx, &mut focus, &mut guard, screen, 1.45, false, vec![], id).0);
+        assert!(ctx.interactive_rects_last_pass().contains(&cancel),
+            "ready preview registered the actual Cancel hit rectangle");
+        let hit = ctx.read_response(id).expect("registered Cancel response");
+        assert!(hit.enabled());
+        assert_eq!(hit.interact_rect, cancel);
+        let point = hit.interact_rect.center();
+        assert!(!preview_frame(&ctx, &mut focus, &mut guard, screen, 1.5, false, pointer_at(point, true), id).0);
+        assert!(ctx.read_response(id).expect("fresh Cancel press").is_pointer_button_down_on());
+        assert!(preview_frame(&ctx, &mut focus, &mut guard, screen, 1.55, false, pointer_at(point, false), id).0);
+        assert!(ctx.read_response(id).expect("fresh Cancel release").clicked());
     }
 
     #[test]
