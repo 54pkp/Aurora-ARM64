@@ -649,6 +649,30 @@ jobs:
           python3 -B tools/test_odin3_layer.py
       - name: Run platform-neutral tests
         run: cargo test --locked -p vdf -p model -p i18n -p vk_overlay -p html_shim -p html_helper
+      - name: Verify and configure FFmpeg 8.1.4 SDK for native debug tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          archive=ffmpeg-8.1.4.tar.xz
+          curl --fail --show-error --location --proto '=https' --tlsv1.2 \
+            https://ffmpeg.org/releases/ffmpeg-8.1.4.tar.xz -o "$archive"
+          echo "8155bdaf6640bfcec206d543a152832d1737a225eb64edf7d9e4f912f0f04bac  $archive" | sha256sum --check --strict
+          tar -xJf "$archive"
+          sdk="$RUNNER_TEMP/ffmpeg-8.1.4"
+          runtime="$RUNNER_TEMP/ffmpeg-8.1.4-fixture"
+          cd "$sdk"
+          ./configure --prefix="$runtime" --disable-everything --disable-programs \
+            --disable-doc --disable-network --disable-autodetect --disable-avdevice \
+            --disable-avformat --disable-avfilter --disable-static --enable-shared \
+            --enable-decoder=h264,aac --enable-encoder=aac
+          # Native debug video/live tests need the compiled shim, not the
+          # isolated codec fixture runtime. The release job retains the real
+          # H264/AAC fixture tests and export only within their own step.
+          for header in config.h libavcodec/avcodec.h libavutil/avconfig.h libavutil/version.h libswscale/swscale.h libswresample/swresample.h; do
+            test -f "$sdk/$header"
+          done
+          printf 'AURORA_FFMPEG_SDK=%s\n' "$sdk" >> "$GITHUB_ENV"
       - name: Check shortcut launch, controller UI and local metadata on ARM64
         env:
           ODIN3_TEST_PROFILE: debug
