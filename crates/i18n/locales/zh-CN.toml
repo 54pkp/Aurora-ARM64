@@ -6685,3 +6685,10 @@
 "In use by another family member" = "另一位家庭成员正在使用此副本"
 "Not in use by another family member" = "其他家庭成员未使用此副本"
 "Copy use not verified" = "未核实此副本的占用情况"
+
+# W39: persisted power preference readbacks (M38-TAIL).
+"Sleep preference could not be read" = "未能读取休眠偏好"
+"Charge limit preference could not be read" = "未能读取充电上限偏好"
+"Charge limit threshold" = "充电上限阈值"
+"Sleep preference write not confirmed" = "休眠偏好写入尚未确认"
+"Charge limit preference write not confirmed" = "充电上限偏好写入尚未确认"
