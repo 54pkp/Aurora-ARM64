@@ -820,6 +820,7 @@ fn parse_pulse_streams(raw: &str, require_channels: bool) -> PulseStreamSample {
                 .then(|| PulseChannelGains::parse(&volume_buf, channel_map))
                 .flatten()
             {
+                observed_volume = Some(channels.mean_percentage());
                 gains.insert(stream_id.to_owned(), channels);
             } else {
                 observed_volume = None;
@@ -913,6 +914,15 @@ impl PulseChannelGains {
             return None;
         }
         Some(Self(channels))
+    }
+
+    /// The slider reads the validated native vector. pactl rounds each printed
+    /// channel percentage, so averaging those labels can round a second time.
+    fn mean_percentage(&self) -> u8 {
+        let total = self.0.iter().map(|(_, value)| u64::from(*value)).sum::<u64>();
+        let scale = Self::NORMAL * self.0.len() as u64; // parse requires at least one channel.
+        let percent = (total * 100 + scale / 2) / scale;
+        (percent.min(u64::from(MAX_VOLUME_PCT)) as u8).max(u8::from(total != 0))
     }
 
     /// Apply a common gain multiplier in the original channel-map order, never
