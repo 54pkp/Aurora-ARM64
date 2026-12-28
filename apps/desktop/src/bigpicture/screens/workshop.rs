@@ -191,7 +191,7 @@ struct ListAnchor {
 
 // Remember only the edge we followed. The parent's title for a dependency
 // is not an independent Workshop record or evidence of a subscription.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct DependencyLink {
     app: AppId,
     parent: u64,
