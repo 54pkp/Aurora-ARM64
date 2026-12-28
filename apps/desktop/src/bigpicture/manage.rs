@@ -437,6 +437,84 @@ impl GearUninstallRequest {
     }
 }
 
+const MANUAL_CLOUD_WINDOW: Duration = Duration::from_secs(60);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ManualCloudPhase {
+    Requested,
+    Observed(u64, u64), // actor turn, monotonic read
+    CopyUpdated(u64),
+    Unverified,
+}
+
+struct ManualCloudSync {
+    after: u64,
+    sent: Instant,
+    phase: ManualCloudPhase,
+}
+
+impl ManualCloudSync {
+    fn observe(&mut self, now: Instant, interrupted: bool, busy: bool,
+        pending: Option<(u64, u64)>, terminal: Option<(u64, u64)>,
+    ) {
+        use ManualCloudPhase::*;
+        if let CopyUpdated(read) = self.phase {
+            if interrupted || busy || terminal.is_none_or(|(_, current)| current != read) {
+                self.phase = Unverified;
+            }
+            return;
+        }
+        if self.phase == Unverified { return; }
+        if interrupted || now.saturating_duration_since(self.sent) >= MANUAL_CLOUD_WINDOW {
+            self.phase = Unverified;
+            return;
+        }
+        match self.phase {
+            Requested if busy => {
+                if let Some((turn, read)) = pending.filter(|&(_, read)| read > self.after) {
+                    self.phase = Observed(turn, read);
+                }
+            }
+            Observed(turn, read) if busy => {
+                if pending.is_some_and(|next| next != (turn, read)) {
+                    self.phase = Unverified;
+                }
+            }
+            Observed(turn, read) => {
+                self.phase = if terminal == Some((turn, read)) { CopyUpdated(read) } else { Unverified };
+            }
+            // With no witnessed begin, even newer same-copy data isn't this turn.
+            Requested if terminal.is_some() => self.phase = Unverified,
+            _ => {}
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PropertiesCloudActivity {
+    Idle,
+    AppSyncing,
+    ManualRequested,
+    CopyUpdated,
+    ManualUnverified,
+}
+
+impl PropertiesCloudActivity {
+    pub(crate) fn locks_actions(self) -> bool {
+        matches!(self, Self::AppSyncing | Self::ManualRequested)
+    }
+
+    pub(crate) fn message(self) -> Option<&'static str> {
+        match self {
+            Self::Idle => None,
+            Self::AppSyncing => Some(t!("This game is syncing with Steam Cloud. The selected copy is not yet verified.")),
+            Self::ManualRequested => Some(t!("Steam Cloud sync requested. Waiting to verify the selected copy…")),
+            Self::CopyUpdated => Some(t!("Cloud files verified for this copy. Manual sync completion is unconfirmed.")),
+            Self::ManualUnverified => Some(t!("Could not confirm the requested sync. Refresh cloud files to check.")),
+        }
+    }
+}
+
 /// Shared scoped Cloud read gate for both Properties layouts. A new visit
 /// or physical target forgets only this view's request, not the account cache.
 #[derive(Default)]
@@ -447,8 +525,8 @@ pub(crate) struct PropertiesCloudRead {
     attempted: bool,
     busy_retry_used: bool,
     request: Option<(u64, Instant)>,
-    // Preserve readout after a deliberate Sync on this copy only.
-    write_after: Option<u64>,
+    // The containing selection drops this intent on either source or visit change.
+    manual_sync: Option<ManualCloudSync>,
     send_failed: bool,
 }
 
@@ -474,7 +552,7 @@ impl PropertiesCloudRead {
     }
 
     pub(crate) fn start(&mut self, client: &client::Client, state: &client::State, frame: u64, automatic: bool) -> bool {
-        if !self.ready(frame) { return false; }
+        if !self.ready(frame) || (automatic && self.manual_sync.is_some()) { return false; }
         if automatic && self.attempted {
             // The busy bit is a rejection before I/O, not a failed scan.
             // Guard against an acknowledgement racing the old busy view.
@@ -486,7 +564,7 @@ impl PropertiesCloudRead {
         }
         let Some(source) = self.source.clone() else { return false; };
         self.attempted = true;
-        self.write_after = None;
+        self.manual_sync = None;
         self.request = client.try_check_cloud_copy(source).map(|request| (request, Instant::now()));
         self.send_failed = self.request.is_none();
         self.request.is_some()
@@ -494,8 +572,12 @@ impl PropertiesCloudRead {
 
     pub(crate) fn report<'a>(&self, state: &'a client::State) -> Option<(u64, &'a model::CloudReport)> {
         let source = self.source()?;
-        let read = self.request.and_then(|(request, _)| state.cloud_read_for_request(source, request))
-            .or_else(|| self.write_after.and_then(|after| state.cloud_unrequested_read_after(source, after)))?;
+        let read = if let Some(manual) = &self.manual_sync {
+            let ManualCloudPhase::CopyUpdated(read) = manual.phase else { return None; };
+            read
+        } else {
+            self.request.and_then(|(request, _)| state.cloud_read_for_request(source, request))?
+        };
         Some((read, state.cloud_report_for(source, read)?))
     }
 
@@ -511,11 +593,130 @@ impl PropertiesCloudRead {
                 !state.cloud_syncing.contains(&source.app_id())))
     }
 
-    pub(crate) fn expect_explicit_sync(&mut self, state: &client::State) {
-        let Some(source) = self.source() else { return; };
-        self.write_after = Some(state.cloud_last_source_read(source).unwrap_or(0));
+    pub(crate) fn request_manual_sync(
+        &mut self, client: &client::Client, state: &client::State, frame: u64,
+    ) -> bool {
+        let Some(source) = self.source() else { return false; };
+        let app_id = source.app_id();
+        let request_in_flight = self.manual_sync.as_ref().is_some_and(|manual|
+            matches!(manual.phase, ManualCloudPhase::Requested | ManualCloudPhase::Observed(_, _)));
+        if !self.ready(frame) || request_in_flight || state.cloud_syncing.contains(&app_id)
+            || state.launching == Some(app_id) || state.playing == Some(app_id) || !source.still_current()
+            || client::CloudReportSource::capture(state.steam_id, state.launch_epoch, app_id, source.install_dir())
+                .as_ref() != Some(source)
+        {
+            return false;
+        }
+        let install_dir = source.install_dir().to_owned();
+        let after = state.cloud_readout_stamp(app_id).map_or(0, |stamp| stamp.quota_read)
+            .max(state.cloud_last_source_read(source).unwrap_or(0));
+        self.manual_sync = Some(ManualCloudSync {
+            after, sent: Instant::now(), phase: ManualCloudPhase::Requested,
+        });
         self.request = None;
         self.send_failed = false;
+        client.send(Command::CloudSync {
+            app_id, install_dir, mode: client::cloud::Mode::Sync,
+            keep_local: vec![], keep_cloud: vec![], then_launch: None,
+        });
+        true
+    }
+
+    pub(crate) fn activity(
+        &mut self, state: &client::State, app: AppId, live: bool, interrupted: bool,
+    ) -> PropertiesCloudActivity {
+        use PropertiesCloudActivity::*;
+        if !live { return Idle; }
+        let busy = state.cloud_syncing.contains(&app);
+        let phase = self.source.as_ref().zip(self.manual_sync.as_mut()).map(|(source, manual)| {
+            let pending = state.cloud_pending_readout_stamp(app)
+                .filter(|stamp| stamp.quota_read != 0)
+                .map(|stamp| (stamp.turn, stamp.quota_read));
+            // CloudSync does not echo a request ID. A pinned terminal read can
+            // establish copy freshness, never which caller originated the turn.
+            let terminal = state.cloud_unrequested_read_after(source, manual.after)
+                .zip(state.cloud_readout_stamp(app)).map(|(read, stamp)| (stamp.turn, read));
+            manual.observe(
+                Instant::now(), interrupted || app != source.app_id(), busy, pending, terminal,
+            );
+            manual.phase
+        });
+        if busy { return AppSyncing; }
+        match phase {
+            Some(ManualCloudPhase::Requested | ManualCloudPhase::Observed(_, _)) => ManualRequested,
+            Some(ManualCloudPhase::CopyUpdated(_)) => CopyUpdated,
+            Some(ManualCloudPhase::Unverified) => ManualUnverified,
+            None => Idle,
+        }
+    }
+}
+
+#[cfg(test)]
+mod w27_manual_cloud_tests {
+    use super::*;
+
+    fn requested(at: Instant) -> ManualCloudSync {
+        ManualCloudSync { sent: at, after: 40, phase: ManualCloudPhase::Requested }
+    }
+
+    #[test]
+    fn requested_cloud_turn_requires_a_new_begin_and_exact_copy_terminal() {
+        use ManualCloudPhase::*;
+        let now = Instant::now();
+        let mut request = requested(now);
+        request.observe(now, false, true, Some((2, 40)), None);
+        assert_eq!(request.phase, Requested, "previous read cannot arm this request");
+        request.observe(now, false, true, Some((3, 42)), None);
+        assert_eq!(request.phase, Observed(3, 42));
+        request.observe(now, false, false, None, Some((3, 42)));
+        assert_eq!(request.phase, CopyUpdated(42));
+        assert!(!PropertiesCloudActivity::CopyUpdated.locks_actions());
+        request.observe(now, false, false, None, Some((4, 43)));
+        assert_eq!(request.phase, Unverified, "later report must not take ownership of this click");
+    }
+
+    #[test]
+    fn foreign_unwitnessed_interrupted_expired_or_replaced_turn_never_confirms() {
+        use ManualCloudPhase::*;
+        let now = Instant::now();
+        let mut too_fast = requested(now);
+        too_fast.observe(now, false, false, None, Some((3, 42)));
+        assert_eq!(too_fast.phase, Unverified);
+        for terminal in [None, Some((4, 42)), Some((3, 43))] {
+            let mut other = requested(now);
+            other.observe(now, false, true, Some((3, 42)), None);
+            other.observe(now, false, false, None, terminal);
+            assert_eq!(other.phase, Unverified);
+        }
+        let mut replaced = requested(now);
+        replaced.observe(now, false, true, Some((3, 42)), None);
+        replaced.observe(now, false, true, Some((4, 43)), None);
+        replaced.observe(now, false, false, None, Some((4, 43)));
+        assert_eq!(replaced.phase, Unverified);
+        for (at, interrupted) in [(now, true), (now + MANUAL_CLOUD_WINDOW, false)] {
+            let mut stale = requested(now);
+            stale.observe(now, false, true, Some((3, 42)), None);
+            stale.observe(at, interrupted, false, None, Some((3, 42)));
+            assert_eq!(stale.phase, Unverified);
+        }
+    }
+
+    #[test]
+    fn app_only_busy_locks_without_claiming_the_copy_in_both_readouts() {
+        let mut state = client::State::default();
+        state.cloud_syncing.insert(42);
+        let mut selection = PropertiesCloudRead::default();
+        let activity = selection.activity(&state, 42, true, false);
+        assert!(activity == PropertiesCloudActivity::AppSyncing && activity.locks_actions());
+        assert!(activity.message().is_some());
+        assert!(selection.report(&state).is_none());
+        assert!(!selection.activity(&state, 41, true, false).locks_actions());
+        assert!(!selection.activity(&state, 42, false, false).locks_actions());
+
+        selection.select(None, 20, 100);
+        selection.manual_sync = Some(requested(Instant::now()));
+        selection.select(None, 21, 101);
+        assert!(selection.manual_sync.is_none(), "returning on a new visit cannot adopt old intent");
     }
 }
 
@@ -946,6 +1147,7 @@ pub(crate) struct Gap5Tools {
     pub(crate) id: AppId,
     pub(crate) path: Option<PathBuf>,
     pub(crate) current: Option<String>,
+    pub(crate) properties_generation: u64,
     pub(crate) options: Vec<(Option<String>, String)>,
     pub(crate) armed: bool,
     pub(crate) initial_index: usize,
@@ -971,7 +1173,8 @@ pub(crate) fn gap5_tool_choices(bp: &mut BigPicture, owner: model::SteamId, id: 
         .collect();
     let initial_index = runtime_ui::tool_entry_index(&choices, current.as_deref(), valid).unwrap_or(0);
     let options = choices.into_iter().map(|opt| (opt.value,opt.label)).collect();
-    Gap5Tools { owner,id,path: installed.map(|g| g.install_dir.clone()),current,options,armed:false,initial_index }
+    Gap5Tools { owner,id,path: installed.map(|g| g.install_dir.clone()),current,
+        properties_generation: 0, options,armed:false,initial_index }
 }
 
 #[cfg(target_os = "linux")]
@@ -1705,6 +1908,10 @@ fn draw_aurora_properties(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
         let selection = installed.as_ref().filter(|_| live && scoped_copy).and_then(|g|
             client::CloudReportSource::capture(f.app.state.steam_id, f.app.state.launch_epoch, id, &g.install_dir));
         bp.manage.cloud_selection.select(selection, bp.page_since.to_bits(), frame);
+        let activity = bp.manage.cloud_selection.activity(
+            &f.app.state, id, live && scoped_copy,
+            launch_pending || running || f.app.state.launching == Some(id) || f.app.state.restoring.is_some(),
+        );
         let mut checking = false;
         if can_auto_check {
             if !scoped_copy {
@@ -1726,7 +1933,7 @@ fn draw_aurora_properties(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
         let cloud_row_id = |tag| cloud_properties_row_id(tag, id, touch_scope);
 
         let retry_failed = bp.manage.cloud_selection.failed_request(&f.app.state);
-        if live && scoped_copy && ((bp.manage.cloud_selection.source().is_some() && !unchanged) || checking
+        if live && scoped_copy && ((bp.manage.cloud_selection.source().is_some() && !unchanged) || checking || activity.locks_actions()
             || (can_auto_check && bp.manage.cloud_selection.waiting_for_busy_retry(&f.app.state))) {
             ui.ctx().request_repaint_after(Duration::from_millis(250));
         }
@@ -1740,7 +1947,7 @@ fn draw_aurora_properties(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
             t!("Keep saves in sync with Steam Cloud"),
             if !cloud_on { t!("Off") } else if !global_on { t!("On (global sync off)") } else { t!("On") },
         )
-        .activated
+        .activated && !activity.locks_actions() && !syncing
         {
             with_library(f.app, f.actions, |lib, cx| lib.set_game_cloud(cx, id, !cloud_on));
         }
@@ -1748,9 +1955,12 @@ fn draw_aurora_properties(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
 
         let quota = report.as_ref().map(|r| r.quota_bytes).filter(|q| *q > 0).unwrap_or(cloud_cfg.quota);
         let used = report.as_ref().map(|r| ui::bytes(r.cloud_bytes)).unwrap_or_else(|| "—".into());
-        let notice = crate::offline_ui::cloud_notice(live, if scoped_copy { checking } else { syncing }, pending, report.as_ref());
+        let notice = crate::offline_ui::cloud_notice(live, if scoped_copy { checking } else { syncing }, pending, report.as_ref())
+            .or_else(|| activity.message().map(str::to_owned));
         let attention = notice.is_some() || retry_failed;
-        let summary = if retry_failed {
+        let summary = if let Some(reason) = activity.message().filter(|_| activity.locks_actions()) {
+            reason.to_owned()
+        } else if retry_failed {
             t!("Retry cloud verification").to_string()
         } else if live && installed.is_some() && scoped_copy && bp.manage.cloud_selection.source().is_none() {
             t!("The selected game installation is unavailable.").to_string()
@@ -1781,12 +1991,14 @@ fn draw_aurora_properties(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
         y += 34.0 * s;
 
         if let Some(g) = &installed {
-            let cloud_locked = !unchanged || checking || !live || launch_pending || syncing || op_busy || running
+            let cloud_locked = !unchanged || checking || activity.locks_actions() || !live || launch_pending || syncing || op_busy || running
                 || f.app.state.launching == Some(id) || f.app.state.restoring.is_some();
             let cloud_locked_msg = || {
-                if running {
+                if let Some(reason) = activity.message().filter(|_| activity.locks_actions()) {
+                    reason
+                } else if running {
                     t!("Close the game first.")
-                } else if checking || (syncing && !scoped_copy) {
+                } else if checking || syncing {
                     t!("Syncing…")
                 } else if !live {
                     t!("Go online to sync Steam Cloud saves.")
@@ -1840,15 +2052,20 @@ fn draw_aurora_properties(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
                     if cloud_locked {
                         notify_locked(bp, f, cloud_locked_msg());
                     } else {
-                        bp.manage.cloud_selection.expect_explicit_sync(&f.app.state);
-                        f.app.client.send(Command::CloudSync {
-                            app_id: id,
-                            install_dir: g.install_dir.clone(),
-                            mode: client::cloud::Mode::Sync,
-                            keep_local: vec![],
-                            keep_cloud: vec![],
-                            then_launch: None,
-                        });
+                        if !scoped_copy {
+                            f.app.client.send(Command::CloudSync {
+                                app_id: id,
+                                install_dir: g.install_dir.clone(),
+                                mode: client::cloud::Mode::Sync,
+                                keep_local: vec![],
+                                keep_cloud: vec![],
+                                then_launch: None,
+                            });
+                        } else if bp.manage.cloud_selection.request_manual_sync(&f.app.client, &f.app.state, frame) {
+                            ui.ctx().request_repaint();
+                        } else {
+                            notify_locked(bp, f, t!("The selected game installation is unavailable."));
+                        }
                     }
                 }
                 sync_activated = sync_hit.activated;

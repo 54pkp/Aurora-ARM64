@@ -1201,7 +1201,7 @@ mod launch_copy_tests {
         assert_eq!(state.pending_launch_cancel_for_copy(&ticket.game), None);
     }
 
-    fn fixture(attempt: u64, mount: u64) -> LaunchCopyTicket {
+    pub(crate) fn fixture(attempt: u64, mount: u64) -> LaunchCopyTicket {
         // Synthetic identity only: do not probe a device, filesystem or login.
         let volume = serde_json::from_value(serde_json::json!({
             "root":"/fixture/B", "canonical":"/fixture/B", "boot":"fixture",
@@ -1262,10 +1262,44 @@ mod launch_copy_tests {
         state.apply(&event(fresh,LaunchCopyStatus::Rejected));
         assert!(state.launch_copy_receipt.is_none());
     }
+
+    #[test]
+    fn w27_typed_copy_busy_receipt_keeps_original_attempt_and_rejects_revoked_owner() {
+        let mut state = State::default();
+        state.steam_id=7; state.launch_epoch=11; state.account="fixture".into();
+        state.phase=state::Phase::LoggedIn; state.link=Link::Online;
+        let original=fixture(1,19);
+        let event=|ticket,status| Event::LaunchCopyReceipt(LaunchCopyReceipt {ticket,status});
+        state.apply(&event(original.clone(),LaunchCopyStatus::RejectedOtherDeviceBusy));
+        let receipt=state.launch_copy_receipt.as_ref().unwrap();
+        assert!(receipt.ticket.same_attempt(&original));
+        assert!(matches!(receipt.status,LaunchCopyStatus::RejectedOtherDeviceBusy));
+        assert!(state.launch_scope.is_none());
+        assert!(state.launching.is_none());
+        let retry=fixture(2,19);
+        state.apply(&event(retry.clone(),LaunchCopyStatus::Rejected));
+        state.apply(&event(original.clone(),LaunchCopyStatus::RejectedOtherDeviceBusy));
+        assert!(state.launch_copy_receipt.as_ref().unwrap().ticket.same_attempt(&retry));
+        assert!(matches!(state.launch_copy_receipt.as_ref().unwrap().status,LaunchCopyStatus::Rejected));
+        state.apply(&Event::LaunchEpoch {owner:7,epoch:12});
+        assert!(state.launch_copy_receipt.is_none());
+        state.apply(&event(fixture(3,19),LaunchCopyStatus::RejectedOtherDeviceBusy));
+        assert!(state.launch_copy_receipt.is_none());
+        state.apply(&Event::Link(Link::Offline));
+        state.apply(&event(retry,LaunchCopyStatus::RejectedOtherDeviceBusy));
+        assert!(state.launch_copy_receipt.is_none());
+    }
 }
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 #[derive(Debug, Clone, Copy)]
-pub enum LaunchCopyStatus { Accepted(LaunchScope), Rejected }
+pub enum LaunchCopyStatus {
+    Accepted(LaunchScope),
+    Rejected,
+    /// The original valid selected-copy attempt was refused before a launch
+    /// turn because the authenticated same-account CM busy witness was fresh.
+    /// Not family lender occupancy, and never a takeover or launch admission.
+    RejectedOtherDeviceBusy,
+}
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 #[derive(Debug, Clone)]
 pub struct LaunchCopyReceipt { pub ticket: LaunchCopyTicket, pub status: LaunchCopyStatus }

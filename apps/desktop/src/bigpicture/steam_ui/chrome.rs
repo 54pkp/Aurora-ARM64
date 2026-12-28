@@ -800,15 +800,22 @@ pub(in crate::bigpicture) fn footer_cover_owns_input(bp: &BigPicture, ctx: &egui
 }
 
 fn publish_footer_footprint(bp: &BigPicture, ui: &Ui, bar: Rect, text_factor: f32) {
-    let focus=if let Some(gear)=&bp.game_gear_menu { &gear.focus }
-        else if let Some(drawer)=&bp.library_filter_drawer { &drawer.focus }
-        else if let Some(menu)=&bp.menu { menu.focus() }
-        else { &bp.focus };
+    let focus_rect = if let Some(gear) = &bp.game_gear_menu {
+        gear.focus.focused().map(|(r, _)| r)
+    } else if let Some(drawer) = &bp.library_filter_drawer {
+        drawer.focus.focused().map(|(r, _)| r)
+    } else if let Some(menu) = &bp.menu {
+        menu.focus().focused().map(|(r, _)| r)
+    } else if let Some(qam) = &bp.quick_access {
+        qam.footer_scope(ui.ctx()).target_rect()
+    } else {
+        bp.focus.focused().map(|(r, _)| r)
+    };
     crate::shell::set_steam_chrome_footprint(
         ui.ctx(),
         bar.intersect(ui.clip_rect()),
         text_factor,
-        focus.focused().map(|(r, _)| r),
+        focus_rect,
         bp.osk_open() || bp.guide_chord_sheet || bp.is_lock_screen_active(),
     );
 }
@@ -824,13 +831,24 @@ struct FooterScope {
     flags: u16,
     focus: Option<Id>,
     sublayer: String,
+    qam: Option<quick_access::QamFooterScope>,
 }
-fn footer_action_scope(bp: &BigPicture) -> FooterScope {
+impl FooterScope {
+    fn allows(&self, press: Option<Press>) -> bool {
+        press != Some(Press::A) || self.qam.is_none_or(|qam| {
+            self.layer == super::super::focus_arbitrator::ForegroundLayer::RightQam
+                && qam.target_rect().is_some()
+        })
+    }
+}
+
+fn footer_action_scope(bp: &BigPicture, ctx: &egui::Context) -> FooterScope {
     let owners = [bp.in_game(), bp.quick_access.is_some(), bp.menu.is_some(), bp.game_gear_menu.is_some(),
         bp.library_filter_drawer.is_some(), bp.cloud_conflict.is_open(), bp.activate_product.is_open(),
         bp.pin_modal_open(), bp.shortcut_picker.is_some(), bp.launch_dialog,
         super::super::settings::settings_dropdown_visible(bp)];
     let flags = owners.into_iter().enumerate().fold(0, |mask, (bit, set)| mask | ((set as u16) << bit));
+    let mut qam_scope = None;
     let (focus,sublayer) = if let Some(gear) = &bp.game_gear_menu {
         (gear.focus.current, format!("gear:{:?}:{}:{}",gear.view,gear.app_id,gear.opened_at.to_bits()))
     } else if let Some(drawer) = &bp.library_filter_drawer {
@@ -838,12 +856,14 @@ fn footer_action_scope(bp: &BigPicture) -> FooterScope {
     } else if let Some(menu) = &bp.menu {
         (menu.focus().current,format!("menu:{}:{}:{}",menu.gap6_main_root(),menu.power_footer_guide_active(),menu.back_label()))
     } else if let Some(qam) = &bp.quick_access {
-        (bp.focus.current,format!("qam:{:?}",qam.section))
+        let target = qam.footer_scope(ctx);
+        qam_scope = Some(target);
+        (target.row, String::new())
     } else {
         (bp.focus.current,String::new())
     };
     FooterScope { route: bp.page().key(), visit: bp.page_focus_epoch, opened: bp.page_since.to_bits(),
-        layer:bp.focus_arbitrator.active_layer(),flags,focus,sublayer }
+        layer: bp.focus_arbitrator.active_layer(), flags, focus, sublayer, qam: qam_scope }
 }
 
 #[derive(Clone)]
@@ -863,6 +883,7 @@ fn footer_session(ctx: &egui::Context) -> Option<(u64,u64,u64)> {
 /// Holds are retired if the target disappears, moves, changes focus or owner.
 fn footer_fresh_click(ui:&Ui, response:&egui::Response, scope:&FooterScope, press:Option<Press>, hit:Rect) -> bool {
     let ctx=ui.ctx();
+    if !scope.allows(press) { return false; }
     let frame=ctx.cumulative_frame_nr();
     let session=footer_session(ctx);
     let key=response.id.with("w14-press-owner");
@@ -887,7 +908,11 @@ fn footer_fresh_click(ui:&Ui, response:&egui::Response, scope:&FooterScope, pres
     })
 }
 fn queue_footer_press(bp:&mut BigPicture, ctx:&egui::Context, scope:&FooterScope, press:Press) {
-    if bp.pointer_hint.is_some() || footer_action_scope(bp)!=*scope || ctx.will_discard() { return; }
+    if bp.pointer_hint.is_some() || !scope.allows(Some(press))
+        || footer_action_scope(bp, ctx) != *scope || footer_cover_owns_input(bp, ctx) || ctx.will_discard()
+    {
+        return;
+    }
     bp.pointer_hint=Some(press);
     ctx.data_mut(|d|d.insert_temp(footer_queue_key(),(scope.clone(),press)));
     ctx.request_repaint();
@@ -902,7 +927,8 @@ pub(crate) fn sync_footer_session(ctx:&egui::Context,bp:&mut BigPicture,session:
     });
     if let Some((scope,press))=queued {
         let still_queued=bp.pointer_hint==Some(press);
-        let stale=previous!=Some(session)||footer_action_scope(bp)!=scope||footer_cover_owns_input(bp,ctx);
+        let stale = previous != Some(session) || footer_action_scope(bp, ctx) != scope
+            || !scope.allows(Some(press)) || footer_cover_owns_input(bp, ctx);
         if still_queued && stale { bp.pointer_hint=None; }
         if !still_queued || stale {
             ctx.data_mut(|d|d.remove::<(FooterScope,Press)>(footer_queue_key()));
@@ -1996,7 +2022,7 @@ fn draw_gap6_keyboard_footer(bp: &mut BigPicture, ui: &mut Ui, f: &Frame<'_>, sc
     }) else { return false; };
     let odin = Some(if home { PageChrome::Home } else if library { PageChrome::Library } else { PageChrome::Detail });
     publish_footer_footprint(bp, ui, bar, text_factor);
-    let scope = footer_action_scope(bp);
+    let scope = footer_action_scope(bp, ui.ctx());
     if sort {
         // Measured bottom strip is near-neutral charcoal, not solid black.
         p.rect_filled(bar, CornerRadius::ZERO, Color32::from_gray(6));
@@ -2261,7 +2287,7 @@ pub(crate) fn draw_footer_items(
     );
 
     if !ui.is_enabled() || footer_cover_owns_input(bp, ui.ctx()) { return; }
-    let owner = footer_action_scope(bp);
+    let owner = footer_action_scope(bp, ui.ctx());
     let min_target = (44.0 * footer_s).max(paint::MIN_HIT_TARGET_PX);
     for (i, &(hint_index, item_rect)) in hit_rects.iter().enumerate() {
         let Some((press, label)) = hints.get(hint_index) else {
@@ -3491,7 +3517,7 @@ mod tests {
                 &home, false, false, false, (None, Some(t!("Manage").into())), t!("Back"), Some(region),
             );
             assert_eq!(hints.iter().map(|(press, _)| *press).collect::<Vec<_>>(), want_presses);
-            let scope = footer_action_scope(&bp);
+            let scope = footer_action_scope(&bp, &ctx);
             let mut frame = |events| {
                 let mut out = ctx.run_ui(
                     egui::RawInput { focused: true, screen_rect: Some(screen), events, ..Default::default() },
@@ -4739,13 +4765,14 @@ mod w14_shell_footer_tests {
     use super::*;
     #[test]
     fn w14_footer_scope_retires_same_route_and_subfocus() {
+        let ctx = egui::Context::default();
         let mut bp=BigPicture::default();
-        let a=footer_action_scope(&bp);
+        let a=footer_action_scope(&bp, &ctx);
         bp.page_focus_epoch=bp.page_focus_epoch.wrapping_add(1);
-        let b=footer_action_scope(&bp);
+        let b=footer_action_scope(&bp, &ctx);
         assert_ne!(a,b);
         bp.focus.current=Some(Id::unique("new-field"));
-        assert_ne!(b,footer_action_scope(&bp));
+        assert_ne!(b,footer_action_scope(&bp, &ctx));
     }
     #[test]
     fn w14_same_label_release_after_visit_change_is_not_dispatched() {
@@ -4760,7 +4787,7 @@ mod w14_shell_footer_tests {
             out.textures_delta.clear();
         };
         run(&mut bp,vec![]);
-        let scope=footer_action_scope(&bp);
+        let scope=footer_action_scope(&bp, &ctx);
         let id=Id::unique(("bp-steam-footer",&scope,0usize,&hints[0].1));
         let pos=ctx.read_response(id).expect("visible Select").rect.center();
         let edge=|pressed|vec![egui::Event::PointerMoved(pos),egui::Event::PointerButton{
@@ -4770,6 +4797,91 @@ mod w14_shell_footer_tests {
         run(&mut bp,edge(false));
         assert_eq!(bp.pointer_hint,None);
     }
+    #[test]
+    fn w27_qam_footer_select_sticks_to_its_painted_row_and_is_consumed_once() {
+        use super::super::super::focus_arbitrator::FocusEvent;
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let area = Rect::from_min_max(pos2(710.0, 140.0), pos2(1260.0, 490.0));
+        let rect = Rect::from_min_size(pos2(750.0, 210.0), vec2(380.0, 52.0));
+        let row = Id::unique("w27-qam-row1");
+        let second = Id::unique("w27-qam-row2");
+        let session = (7, 1, 1);
+        let hints = [(Press::A, t!("Select").to_owned())];
+
+        for scenario in ["stable", "row", "tab", "help", "rect", "clipped", "cover", "closed", "reopen", "queued"] {
+            let ctx = egui::Context::default();
+            let mut bp = BigPicture::default();
+            bp.skin.set_skin(super::super::super::steam_skin_switch::ActiveSkin::SteamGameMode);
+            bp.focus_arbitrator.apply_event(FocusEvent::OpenRightQam);
+            bp.quick_access = Some(quick_access::QuickAccess::new(1.0, quick_access::Section::System));
+            sync_footer_session(&ctx, &mut bp, session);
+
+            let frame = |bp: &mut BigPicture, id, row_rect, clip, events| {
+                let mut activated = false;
+                let mut out = ctx.run_ui(
+                    egui::RawInput { focused: true, screen_rect: Some(screen), events, ..Default::default() },
+                    |ui| {
+                        let qam = bp.quick_access.as_mut().unwrap();
+                        activated = qam.footer_test_paint(ui, id, row_rect, clip);
+                        draw_footer_items(bp, ui, 1.0, screen, true, 1.0, &hints);
+                    },
+                );
+                out.textures_delta.clear();
+                activated
+            };
+            assert!(!frame(&mut bp, row, rect, area, vec![]));
+            let scope = footer_action_scope(&bp, &ctx);
+            assert!(scope.allows(Some(Press::A)));
+            assert_eq!(scope.focus, Some(row));
+            assert_eq!(scope.qam.unwrap().target_rect(), Some(rect));
+            let id = Id::unique(("bp-steam-footer", &scope, 0usize, &hints[0].1));
+            let pos = ctx.read_response(id).expect("visible Select").rect.center();
+            let edge = |pressed| vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            }];
+            assert!(!frame(&mut bp, row, rect, area, edge(true)));
+
+            // Use real QAM tab navigation in the same hold as a pointer press.
+            // The hidden launcher root focus and footer caption never change.
+            match scenario {
+                "tab" => bp.quick_access.as_mut().unwrap().input(&[(Press::Rb, false)], 1.1),
+                "help" => bp.quick_access.as_mut().unwrap().footer_test_help_report(),
+                "cover" => { bp.focus_arbitrator.apply_event(FocusEvent::OpenModal); }
+                "closed" => bp.quick_access.as_mut().unwrap().close(1.1),
+                "reopen" => bp.quick_access = Some(
+                    quick_access::QuickAccess::new(1.0, quick_access::Section::System)),
+                _ => {}
+            }
+            let id = if scenario == "row" { second } else { row };
+            let r = if scenario == "rect" { rect.translate(vec2(0.0, 2.0)) } else { rect };
+            let clip = if scenario == "clipped" { Rect::NOTHING } else { area };
+            assert!(!frame(&mut bp, id, r, clip, edge(false)));
+            if scenario == "queued" {
+                assert_eq!(bp.pointer_hint, Some(Press::A), "valid at release");
+                // Route changes after enqueue but before the normal app drain.
+                bp.quick_access.as_mut().unwrap().footer_test_help_report();
+            }
+            sync_footer_session(&ctx, &mut bp, session);
+            if scenario == "stable" {
+                let presses = bp.drain_pad_and_keys(&ctx, false);
+                assert_eq!(presses, [(Press::A, false)]);
+                bp.quick_access.as_mut().unwrap().input(&presses, 1.2);
+                assert!(frame(&mut bp, row, rect, area, vec![]));
+                assert!(!frame(&mut bp, row, rect, area, vec![]), "no replay");
+                bp.quick_access.as_mut().unwrap().input(&[(Press::A, false)], 1.3);
+                assert!(frame(&mut bp, row, rect, area, vec![]), "raw pad Select still works");
+                let touch = rect.center();
+                let tap = |pressed| vec![egui::Event::PointerMoved(touch), egui::Event::PointerButton {
+                    pos: touch, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+                }];
+                assert!(!frame(&mut bp, row, rect, area, tap(true)));
+                assert!(frame(&mut bp, row, rect, area, tap(false)), "direct row touch still works");
+            } else {
+                assert_eq!(bp.pointer_hint, None, "{scenario}: no stale synthetic A");
+            }
+        }
+    }
+
     fn inventory(sampled_at: std::time::Instant, generation: u32,
         connection: client::pads::ConnectionKind, battery_percent: Option<u8>,
     ) -> client::pads::PadInventorySnapshot {

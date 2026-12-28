@@ -1810,6 +1810,7 @@ pub(in crate::bigpicture) struct Picker {
     steam_section: ControllerBindingSection,
     steam_nav_tab: Option<cfg_paint::ConfiguratorNavTab>,
     choose_tab: usize,
+    catalog_search: CatalogSearch,
     community_state: game_input::CommunityCache,
     return_catalog: Option<BindingChoice>,
     catalog_opener: Option<BindingChoice>,
@@ -1846,7 +1847,9 @@ pub(in crate::bigpicture) struct Picker {
     config_return:Option<ReviewOrigin>,
 }
 
-const FACE_KEYS: [client::Control; 4] = [client::Control::A, client::Control::B, client::Control::X, client::Control::Y];
+const BUMPER_KEYS: [client::Control; 2] = [client::Control::LB, client::Control::RB];
+const BUTTON_KEYS: [client::Control; 6] = [client::Control::A, client::Control::B, client::Control::X,
+    client::Control::Y, client::Control::LB, client::Control::RB];
 const DPAD_KEYS: [client::Control; 4] = [client::Control::Up, client::Control::Down, client::Control::Left, client::Control::Right];
 
 fn dpad_device_scope(selected:Option<&NativeEndpoint>) -> Option<(String, &'static str, u16, u16, Option<usize>, Option<u32>)> {
@@ -1927,7 +1930,7 @@ impl DpadRows {
 }
 
 fn key_card(key: client::Control) -> Option<(cfg_paint::ConfiguratorNavTab, usize)> {
-    FACE_KEYS.iter().position(|&k| k == key).map(|i| (cfg_paint::ConfiguratorNavTab::Buttons, i))
+    BUTTON_KEYS.iter().position(|&k| k == key).map(|i| (cfg_paint::ConfiguratorNavTab::Buttons, i))
         .or_else(|| DPAD_KEYS.iter().position(|&k| k == key).map(|i| (cfg_paint::ConfiguratorNavTab::Dpad, i)))
 }
 
@@ -1939,6 +1942,19 @@ fn key_source(root: &Path, scope: Visit, saved: &BindingChoice) -> Option<Layout
     if scope.owner == 0 || scope.game == 0 || !editable_key_source(saved) { return None; }
     if *saved == BindingChoice::Auto { return Some(LayoutDocument::automatic()); }
     client::binding_document(saved, root, model::account_id(scope.owner), scope.game)
+}
+
+fn shoulder_key_source(bp: &BigPicture, f: &Frame, scope: Visit, saved: &BindingChoice) -> Option<LayoutDocument> {
+    if !editable_key_source(saved) || f.app.state.steam_id != scope.owner
+        || f.app.state.phase != client::state::Phase::LoggedIn { return None; }
+    if super::controller_view::selected_installation(bp, f, scope.game).is_none()
+        && f.app.local.games.iter().filter(|g| g.app_id == scope.game).take(2).count() > 1 {
+        return None;
+    }
+    selected_action_document(bp, f, scope, saved).or_else(|| {
+        // This is explicitly a fresh local copy, not an inferred live source.
+        (*saved == BindingChoice::Auto).then(LayoutDocument::automatic)
+    })
 }
 
 impl Picker {
@@ -1969,6 +1985,13 @@ impl Picker {
         self.key_failed = false;
         self.switch(View::KeyBinding(key, gear));
     }
+    fn reject_key_save(&mut self) {
+        // A rejected/stale copy must not leave a misleading edited draft.
+        // No change to the currently selected binding or its document.
+        self.key_draft = self.key_base.clone();
+        self.key_failed = true;
+    }
+
     fn record_controller_save(&mut self, saved: bool) {
         if !saved {
             self.notice = Some(Notice::ControllerSaveFailed);
@@ -2044,6 +2067,12 @@ impl Picker {
     }
 
     fn switch(&mut self, view: View) {
+        if view != View::Templates {
+            self.catalog_search.finish(false);
+        }
+        if matches!(view, View::Browse | View::Closed) {
+            self.catalog_search = CatalogSearch::default();
+        }
         self.native_view_cache=None;
         if view != View::Calibration { self.calibration_visit = None; }
         if view != View::GyroCalibration {
@@ -2071,6 +2100,7 @@ impl Picker {
         }
         self.displayed = None;
         self.displayed_request = None;
+        self.catalog_search.finish(false);
         if let Some(c) = self.calibration_visit.as_mut() { c.invalidate(); }
         if matches!(self.view, View::Confirm | View::Keep(_) | View::Verified | View::ConfigChoice)
             || (self.view == View::Loading && self.verifying)
@@ -2114,6 +2144,12 @@ impl Picker {
     pub(in crate::bigpicture) fn back(&mut self) -> bool {
         if self.view == View::Closed {
             return false;
+        }
+        if self.view == View::Templates && self.catalog_search.editing() {
+            self.catalog_search.finish(false);
+            self.catalog_search.restore = true;
+            self.displayed = None;
+            return true;
         }
         if self.view==View::ConfigChoice {
             self.config_return=self.config_review.take().map(|r|r.origin);
@@ -3334,9 +3370,11 @@ fn draw_steam_configurator_editor(
                 picker.open_config_review(ReviewKind::Face,ReviewOrigin::Card(tab_idx,"drop",1),bp,f,scope,saved);
                 ui.ctx().request_repaint();
             }
+            let shoulder_source = shoulder_key_source(bp, f, scope, saved);
             for (idx, (glyph, label)) in [
                 (SteamGlyph::FaceConfirm, t!("A Button")), (SteamGlyph::FaceBack, t!("B Button")),
                 (SteamGlyph::FaceX, t!("X Button")), (SteamGlyph::FaceY, t!("Y Button")),
+                (SteamGlyph::Lb, t!("Left Bumper")), (SteamGlyph::Rb, t!("Right Bumper")),
             ]
             .into_iter()
             .enumerate()
@@ -3348,9 +3386,37 @@ fn draw_steam_configurator_editor(
                     y += card_h + card_gap;
                     continue;
                 }
-                let (primary, gear) = paint_binding_glyph(bp, &mut y, idx, Some(glyph), label, t!("Edit binding"), false);
+                let control = BUTTON_KEYS[idx];
+                let value = if BUMPER_KEYS.contains(&control) {
+                    shoulder_source.as_ref().map_or_else(
+                        || t!("Source layout unavailable").to_owned(),
+                        |doc| {
+                            if doc.has_native_control(control) {
+                                return t!("Game action (native Steam Input)").to_owned();
+                            }
+                            doc.legacy_map().0.get(&control).map(|outputs| outputs.iter()
+                                .map(|out| out.display_label()).collect::<Vec<_>>().join(", "))
+                                .filter(|v| !v.is_empty()).unwrap_or_else(|| t!("Default").to_owned())
+                        })
+                } else { t!("Edit binding").to_owned() };
+                if BUMPER_KEYS.contains(&control) && shoulder_source.as_ref().is_none_or(|doc| doc.has_native_control(control)) {
+                    let card = layout.card_rect(y, cfg_paint::EDITOR_CARD_H_CSS);
+                    cfg_paint::paint_binding_row_card(ui.painter(), card, cs, false, Some(glyph), family,
+                        label, &value, false, State::Disabled, State::Disabled);
+                    y += card_h + card_gap;
+                    continue;
+                }
+                let (primary, gear) = paint_binding_glyph(bp, &mut y, idx, Some(glyph), label, &value, false);
                 if (primary || gear) && !bp.focus.moved {
-                    picker.open_key(FACE_KEYS[idx], gear, saved, &f.app.local.steam_root, scope);
+                    if BUMPER_KEYS.contains(&control) {
+                        picker.key_device = None;
+                        picker.key_base = shoulder_source.clone();
+                        picker.key_draft = picker.key_base.clone();
+                        picker.key_failed = false;
+                        picker.switch(View::KeyBinding(control, gear));
+                    } else {
+                        picker.open_key(control, gear, saved, &f.app.local.steam_root, scope);
+                    }
                     ui.ctx().request_repaint();
                     return view.height();
                 }
@@ -3647,6 +3713,55 @@ fn draw_steam_configurator_editor(
     (y - top + layout.content_bottom_pad()).max(view.height())
 }
 
+/// Search is view-local and only narrows already admitted, displayed layouts.
+/// Neither editing nor committing a term loads a new catalog or writes a layout.
+#[derive(Default)]
+struct CatalogSearch {
+    query: String,
+    draft: String,
+    keyboard: Option<crate::bigpicture::osk::OskState>,
+    restore: bool,
+    revision: u64,
+}
+
+fn clean_catalog_query(text: &str) -> String {
+    text.chars().filter(|c| !c.is_control()).take(96).collect::<String>().trim().to_owned()
+}
+
+fn catalog_matches(query: &str, labels: &[&str]) -> bool {
+    let fields: Vec<String> = labels.iter().map(|label| label.to_lowercase()).collect();
+    query.split_whitespace().all(|word| {
+        let word = word.to_lowercase();
+        fields.iter().any(|field| field.contains(&word))
+    })
+}
+
+impl CatalogSearch {
+    fn editing(&self) -> bool { self.keyboard.is_some() }
+
+    fn begin(&mut self, target: Id) {
+        self.draft = self.query.clone();
+        let mut keyboard = crate::bigpicture::osk::OskState::game_draft();
+        keyboard.sync_target(target, &self.draft);
+        keyboard.reset_focus();
+        self.keyboard = Some(keyboard);
+    }
+
+    fn finish(&mut self, commit: bool) {
+        if self.keyboard.take().is_some() && commit {
+            self.set_query(clean_catalog_query(&self.draft));
+        }
+        self.draft.clear();
+    }
+
+    fn set_query(&mut self, query: String) {
+        if self.query != query {
+            self.query = query;
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_steam_choose_config(
     bp: &mut BigPicture,
@@ -3663,6 +3778,8 @@ fn draw_steam_choose_config(
     let view = Rect::from_min_size(pos2(f.view.left(), top), f.view.size());
     let family = bp.active_glyph_family(bp.pads > 0);
     let tabs = [t!("Templates"), t!("Local Layouts"), t!("Current"), t!("Community")];
+    let editing = picker.catalog_search.editing();
+    let ready = ready && !editing;
     let return_catalog = picker.return_catalog.take();
     let return_template = picker.return_template.take();
     if return_template.is_some() {
@@ -3694,6 +3811,7 @@ fn draw_steam_choose_config(
             !picker.selection.items.iter().any(|it| &it.choice == choice)) {
             restore_template_focus(bp, tab_id);
         }
+        if editing { continue; }
         let hit = bp.focus.item(ui, tab_id, rect, ui.clip_rect(), Place::Page);
         if hit.focused {
             focused_tab = Some(idx);
@@ -3705,6 +3823,45 @@ fn draw_steam_choose_config(
         }
     }
 
+    // The field and Clear occupy the right half of the existing title bar;
+    // the chooser's row positions and scrolling geometry stay unchanged.
+    let field_id = Id::unique(("bp-steam-choose-search", scope.owner, id, scope.opened, picker.epoch));
+    let clear_id = field_id.with("clear");
+    if std::mem::take(&mut picker.catalog_search.restore) {
+        restore_template_focus(bp, field_id);
+    }
+    let right = probe.header.right() - 12.0 * cs;
+    let field_left = (right - 320.0 * cs).max(probe.header.center().x);
+    let clear_w = (72.0 * cs).min((right - field_left) * 0.3);
+    let field = Rect::from_min_max(pos2(field_left, probe.header.top() + 2.0 * cs),
+        pos2(right - clear_w - 6.0 * cs, probe.header.bottom() - 2.0 * cs));
+    let clear = Rect::from_min_max(pos2(field.right() + 6.0 * cs, field.top()),
+        pos2(right, field.bottom()));
+    let mut field_focused = editing;
+    let mut clear_focused = false;
+    let mut search_transition = false;
+    if !editing {
+        let hit = bp.focus.item(ui, field_id, field, ui.clip_rect(), Place::Page);
+        field_focused = hit.focused;
+        if ready && hit.activated && ui.clip_rect().contains_rect(field) {
+            picker.catalog_search.begin(field_id);
+            search_transition = true;
+        }
+        if !picker.catalog_search.query.is_empty() {
+            let hit = bp.focus.item(ui, clear_id, clear, ui.clip_rect(), Place::Page);
+            clear_focused = hit.focused;
+            if ready && !search_transition && hit.activated && ui.clip_rect().contains_rect(clear) {
+                picker.catalog_search.set_query(String::new());
+                restore_template_focus(bp, field_id);
+                search_transition = true;
+            }
+        }
+        if field_focused || clear_focused { bp.focus.hide_ring(); }
+    }
+    if search_transition { ui.ctx().request_repaint(); }
+    let can_activate = ready && !bp.focus.moved && !search_transition && picker.choose_tab == active_tab;
+    let query = picker.catalog_search.query.as_str();
+    let revision = picker.catalog_search.revision;
     let card_h = cfg_paint::EDITOR_CARD_H_CSS * cs;
     let card_gap = cfg_paint::EDITOR_CARD_GAP_CSS * cs;
     let mut y = probe.body_y;
@@ -3714,51 +3871,54 @@ fn draw_steam_choose_config(
 
     if active_tab == 0 {
         for (idx, tpl_id) in ControllerTemplateId::ALL.into_iter().enumerate() {
+            let name = i18n::tr(tpl_id.name_en());
+            let description = i18n::tr(tpl_id.template().description_en);
+            let (_, badge) = template_snapshot_badge(&tpl_store, id, tpl_id);
+            if !catalog_matches(query, &[name, description, tpl_id.name_en(), tpl_id.template().description_en, badge]) { continue; }
             let rect = Rect::from_min_size(pos2(probe.content_x, y), vec2(probe.content_w, card_h));
-            let cid = Id::unique(("bp-steam-choose-tpl", scope.owner, id, picker.epoch, idx));
+            let cid = Id::unique(("bp-steam-choose-tpl", scope.owner, id, picker.epoch, revision, idx));
             if return_template == Some(tpl_id) {
                 restore_template_focus(bp, cid);
             }
-            let hit = bp.focus.item(ui, cid, rect, ui.clip_rect(), Place::Page);
-            if hit.focused {
-                bp.focus.hide_ring();
-            }
-            if ready && hit.activated {
-                activated_tpl = Some(tpl_id);
-            }
-            let (_, badge) = template_snapshot_badge(&tpl_store, id, tpl_id);
-            cards.push((
-                i18n::tr(tpl_id.name_en()).to_owned(),
-                i18n::tr(tpl_id.template().description_en).to_owned(),
-                (!badge.is_empty()).then(|| badge.to_owned()),
-                !badge.is_empty(),
-                hit.focused,
-            ));
+            let focused = if editing || search_transition { false } else {
+                let hit = bp.focus.item(ui, cid, rect, ui.clip_rect(), Place::Page);
+                if hit.focused { bp.focus.hide_ring(); }
+                if can_activate && hit.activated && ui.clip_rect().contains_rect(rect) && f.view.contains_rect(rect) {
+                    activated_tpl = Some(tpl_id);
+                }
+                hit.focused
+            };
+            cards.push((name.to_owned(), description.to_owned(),
+                (!badge.is_empty()).then(|| badge.to_owned()), !badge.is_empty(), focused));
             y += card_h + card_gap;
         }
     } else if active_tab == 1 || active_tab == 3 {
         for (idx, item) in picker.selection.items.iter().enumerate().filter(|(_, item)|
             matches!(item.choice, BindingChoice::Community(_)) == (active_tab == 3)) {
-            let rect = Rect::from_min_size(pos2(probe.content_x, y), vec2(probe.content_w, card_h));
-            let cid = Id::unique(("bp-steam-choose-cat", scope.owner, id, picker.epoch, idx));
-            if return_catalog.as_ref() == Some(&item.choice) { restore_template_focus(bp, cid); }
-            let hit = bp.focus.item(ui, cid, rect, ui.clip_rect(), Place::Page);
-            if hit.focused {
-                bp.focus.hide_ring();
-            }
-            if ready && hit.activated {
-                activated_catalog = Some(idx);
-            }
             let is_saved = item.choice == *saved;
             let (label, value) = browse_entry_text(idx, item, is_saved);
-            cards.push((label, value, None, is_saved, hit.focused));
+            if !catalog_matches(query, &[&label, &value]) { continue; }
+            let rect = Rect::from_min_size(pos2(probe.content_x, y), vec2(probe.content_w, card_h));
+            let cid = Id::unique(("bp-steam-choose-cat", scope.owner, id, picker.epoch, revision, active_tab, idx));
+            if return_catalog.as_ref() == Some(&item.choice) { restore_template_focus(bp, cid); }
+            let focused = if editing || search_transition { false } else {
+                let hit = bp.focus.item(ui, cid, rect, ui.clip_rect(), Place::Page);
+                if hit.focused { bp.focus.hide_ring(); }
+                if can_activate && hit.activated && ui.clip_rect().contains_rect(rect) && f.view.contains_rect(rect) {
+                    activated_catalog = Some(idx);
+                }
+                hit.focused
+            };
+            cards.push((label, value, None, is_saved, focused));
             y += card_h + card_gap;
         }
     } else {
         // Current is a description, not a selectable layout.
         let current_lbl = describe_saved(&picker.selection, saved);
-        cards.push((current_lbl, t!("Current").to_owned(), None, true, false));
-        y += card_h + card_gap;
+        if catalog_matches(query, &[&current_lbl, t!("Current")]) {
+            cards.push((current_lbl, t!("Current").to_owned(), None, true, false));
+            y += card_h + card_gap;
+        }
     }
 
     let card_refs: Vec<cfg_paint::ChooseConfigCard<'_>> = cards
@@ -3787,12 +3947,35 @@ fn draw_steam_choose_config(
                 game_input::CommunityCache::NotLoaded => t!("Community cache not loaded."),
                 game_input::CommunityCache::Denied => t!("No permission to read the community cache."),
                 game_input::CommunityCache::Unavailable => t!("Community cache unreadable or invalid."),
+                _ if !query.is_empty() => t!("No matching layouts."),
                 _ => t!("No cached community layouts for this game."),
             }
-        } else { t!("No saved layouts available.") },
+        } else if !query.is_empty() { t!("No matching layouts.") }
+        else { t!("No saved layouts available.") },
     );
+    // Overlay the local search control after the chooser backdrop/rows.
+    let p = ui.painter().with_clip_rect(ui.clip_rect().intersect(view));
+    use crate::bigpicture::steam_skin::SpPalette;
+    p.rect_filled(field, paint::radius(4.0 * cs), if field_focused {
+        SpPalette::FOCUS_BG
+    } else { cfg_paint::CARD_IDLE_BG });
+    let shown = if picker.catalog_search.editing() {
+        picker.catalog_search.draft.as_str()
+    } else { picker.catalog_search.query.as_str() };
+    let text = if shown.is_empty() { t!("Search layouts").to_owned() }
+        else { format!("{}: {}", t!("Search"), shown) };
+    paint::line(&p, pos2(field.left() + 8.0 * cs, field.center().y), egui::Align2::LEFT_CENTER,
+        &text, w::font(13.0 * cs), if field_focused { SpPalette::FOCUS_INK }
+        else { SpPalette::HIGH_EMPHASIS }, (field.width() - 16.0 * cs).max(1.0));
+    if !picker.catalog_search.query.is_empty() && !picker.catalog_search.editing() {
+        p.rect_filled(clear, paint::radius(4.0 * cs), if clear_focused {
+            SpPalette::FOCUS_BG
+        } else { cfg_paint::CARD_IDLE_BG });
+        paint::line(&p, clear.center(), egui::Align2::CENTER_CENTER, t!("Clear"), w::font(13.0 * cs),
+            if clear_focused { SpPalette::FOCUS_INK } else { SpPalette::HIGH_EMPHASIS }, clear.width().max(1.0));
+    }
     let hints = [(SteamGlyph::FaceConfirm, t!("Select")), (SteamGlyph::FaceBack, t!("Back"))];
-    let can_select = focused_tab.is_some() || (active_tab != 2 && !cards.is_empty());
+    let can_select = !editing && (field_focused || clear_focused || focused_tab.is_some() || (active_tab != 2 && !cards.is_empty()));
     cfg_paint::paint_controller_footer_bar(
         ui.painter(),
         layout.view,
@@ -3802,7 +3985,38 @@ fn draw_steam_choose_config(
         if can_select { &hints[..] } else { &hints[1..] },
     );
 
-    if let Some(tpl_id) = activated_tpl {
+    if editing {
+        // Existing global B route calls Picker::back before rendering. Own the
+        // remaining pad presses locally, with zero underlying card activation.
+        use crate::bigpicture::osk;
+        if let Some(mut keyboard) = picker.catalog_search.keyboard.take() {
+            keyboard.field_rect = Some(field);
+            let _ = osk::edit_physical_segment(&mut keyboard, &mut picker.catalog_search.draft,
+                ui.ctx(), false, false, false, false);
+            if picker.catalog_search.draft.chars().count() > 96 {
+                picker.catalog_search.draft = picker.catalog_search.draft.chars().take(96).collect();
+                keyboard.sync_target(field_id, &picker.catalog_search.draft);
+            }
+            let input = osk::OskInput { dir: bp.focus.last_dir, confirm: bp.focus.take_press(),
+                x: f.x, y: f.y, lt: f.lt, rt: f.rt, lb: f.lb, rb: f.rb, ..Default::default() };
+            let actions = osk::draw_overlay(&mut keyboard, ui, &f.t, cs,
+                ui.ctx().content_rect(), f.now, t!("Search"), input);
+            let mut finish = None;
+            for action in actions {
+                let out = osk::apply_overlay_action(&mut keyboard, &mut picker.catalog_search.draft,
+                    action, Some(96), false);
+                if out.hide { finish = Some(false); break; }
+                if out.submitted { finish = Some(true); break; }
+            }
+            picker.catalog_search.keyboard = Some(keyboard);
+            if let Some(commit) = finish {
+                picker.catalog_search.finish(commit);
+                restore_template_focus(bp, field_id);
+                picker.displayed = None;
+                ui.ctx().request_repaint();
+            }
+        }
+    } else if let Some(tpl_id) = activated_tpl {
         picker.switch(View::TemplatePreview(tpl_id));
         ui.ctx().request_repaint();
     } else if let Some(idx) = activated_catalog {
@@ -5092,14 +5306,16 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                 }
                 let dpad = dpad_index.map(|_| DpadRows::read(picker.key_base.as_ref()));
                 let native_dpad = dpad_index.zip(dpad.as_ref()).is_some_and(|(i, d)| d.native[i]);
+                let native_shoulder = BUMPER_KEYS.contains(&control)
+                    && picker.key_base.as_ref().is_some_and(|doc| doc.has_native_control(control));
                 if let Some((i, d)) = dpad_index.zip(dpad.as_ref()) {
                     note(ui, f, &mut y, &format!("{} · {}", d.behavior, d.bindings[i]));
                 }
                 let mut save = false;
-                if native_dpad {
+                if native_dpad || native_shoulder {
                     note(ui, f, &mut y, t!("This native game action cannot be edited as a legacy button binding."));
                 } else if let Some(doc) = picker.key_draft.as_mut() {
-                    if saved == BindingChoice::Auto {
+                    if saved == BindingChoice::Auto && picker.key_base.as_ref() == Some(&LayoutDocument::automatic()) {
                         note(ui, f, &mut y, t!("Starting from a new automatic gamepad layout."));
                     }
                     let value = doc.legacy_map().0.get(&control).map(|outputs| outputs.iter()
@@ -5114,7 +5330,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                             if ready && clear.activated { doc.clear_binding(control); }
                         } else { note(ui, f, &mut y, t!("No custom override to remove.")); }
                     } else {
-                        for (i, &out) in FACE_KEYS.iter().chain(DPAD_KEYS.iter()).enumerate() {
+                        for (i, &out) in BUTTON_KEYS.iter().chain(DPAD_KEYS.iter()).enumerate() {
                             let row = layout_action_row(bp, ui, f, key(i + 1), rect(y), icons::CONTROLLER, out.name(), "");
                             y += step;
                             if ready && row.activated { doc.set_binding(control, &client::Output::Pad(out)); }
@@ -5131,7 +5347,10 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                 if save && !picker.key_failed {
                     let do_save = || {
                         let account = model::account_id(scope.owner);
-                        if client::app_binding(id) != saved || key_source(&f.app.local.steam_root, scope, &saved) != picker.key_base
+                        let current = if BUMPER_KEYS.contains(&control) {
+                            shoulder_key_source(bp, f, scope, &saved)
+                        } else { key_source(&f.app.local.steam_root, scope, &saved) };
+                        if client::app_binding(id) != saved || current != picker.key_base
                             || (dpad_index.is_some() && (picker.key_device != dpad_device_scope(picker.native_endpoint.as_ref()) || (client::STANDALONE_ARM && picker.key_device.is_none()))) {
                             return None;
                         }
@@ -5152,7 +5371,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                         picker.return_catalog = Some(choice);
                         picker.after_catalog_tab = Some(1);
                         picker.reload_catalog(ui.ctx(), &f.app.local.steam_root, scope);
-                    } else { picker.key_failed = true; }
+                    } else { picker.reject_key_save(); }
                 }
             }
             View::Failed => {
@@ -7251,8 +7470,8 @@ mod tests {
 
     #[test]
     fn ui_w05_c06_key_controls_restore_exact_opener_and_back_discards_draft() {
-        for (tab, keys) in [(cfg_paint::ConfiguratorNavTab::Buttons, FACE_KEYS), (cfg_paint::ConfiguratorNavTab::Dpad, DPAD_KEYS)] {
-            for (idx, key) in keys.into_iter().enumerate() {
+        for (tab, keys) in [(cfg_paint::ConfiguratorNavTab::Buttons, BUTTON_KEYS.as_slice()), (cfg_paint::ConfiguratorNavTab::Dpad, DPAD_KEYS.as_slice())] {
+            for (idx, &key) in keys.iter().enumerate() {
                 assert!(key_card(key) == Some((tab, idx)));
                 for gear in [false, true] {
                     let base = LayoutDocument::automatic();
@@ -7266,6 +7485,53 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn ui_w27_shoulder_rejected_copy_rolls_draft_back_without_touching_other_controls() {
+        let mut base = LayoutDocument::automatic();
+        base.set_binding(client::Control::RB, &client::Output::Pad(client::Control::Y));
+        base.set_binding(client::Control::Up, &client::Output::Pad(client::Control::Down));
+        let mut draft = base.clone();
+        draft.set_binding(client::Control::LB, &client::Output::Pad(client::Control::X));
+        let mut picker = Picker { view: View::KeyBinding(client::Control::LB, false),
+            key_base: Some(base.clone()), key_draft: Some(draft), ..Default::default() };
+        picker.reject_key_save();
+        assert!(picker.key_failed);
+        assert_eq!(picker.key_draft.as_ref(), Some(&base));
+        assert_eq!(picker.key_base.as_ref(), Some(&base));
+        assert!(picker.back());
+        assert_eq!(picker.key_return, Some((client::Control::LB, false)));
+        assert!(picker.key_base.is_none() && picker.key_draft.is_none());
+    }
+
+    #[test]
+    fn ui_w27_catalog_search_only_filters_local_display_fields_and_cancels_draft() {
+        assert!(catalog_matches("  GAME  PAD ", &["Game Layout", "Gamepad"]));
+        assert!(catalog_matches("手柄", &["标准手柄配置", "Local"]));
+        assert!(!catalog_matches("unknown", &["Gamepad"]));
+        assert!(catalog_matches("", &[]));
+        let mut picker = Picker { view: View::Templates, choose_tab: 3, ..Default::default() };
+        picker.catalog_search.set_query("pad".into());
+        let rev = picker.catalog_search.revision;
+        picker.catalog_search.begin(Id::unique("search-test"));
+        picker.catalog_search.draft = "cancelled".into();
+        assert!(picker.back() && picker.view == View::Templates);
+        assert_eq!(picker.catalog_search.query, "pad");
+        assert_eq!(picker.catalog_search.revision, rev);
+        assert!(!picker.catalog_search.editing());
+        picker.catalog_search.begin(Id::unique("search-test"));
+        picker.catalog_search.draft = "  肩键  ".into();
+        picker.catalog_search.finish(true);
+        assert_eq!(picker.catalog_search.query, "肩键");
+        assert_ne!(picker.catalog_search.revision, rev);
+        picker.switch(View::CachedCommunity);
+        picker.catalog_opener = Some(BindingChoice::Community(17));
+        assert!(picker.back() && picker.view == View::Templates);
+        assert_eq!(picker.catalog_search.query, "肩键");
+        assert!(picker.back() && picker.view == View::Browse);
+        assert!(picker.catalog_search.query.is_empty());
+        assert!(Picker::retire_to_entry().catalog_search.query.is_empty());
     }
 
     #[test]

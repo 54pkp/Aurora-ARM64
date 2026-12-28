@@ -76,6 +76,11 @@ pub enum EngineEvent {
     /// Receive-only recovery; a previous microphone grant never comes back.
     MediaBack,
     InputDeviceApplied { request: u64, selection: Option<String>, result: Result<Option<DeviceRoute>, String> },
+    /// Actual matching pinned capture opened/closed under one current permit.
+    InputCaptureOpened(InputCaptureProof),
+    InputCaptureClosed(InputCaptureProof),
+    /// A failed grant can only fault the same originating capture context.
+    InputCaptureFault { context: InputCaptureContext, reason: String },
     OutputDeviceApplied { request: u64, selection: Option<String>, result: Result<Option<DeviceRoute>, String> },
     NoMic(String),
     NoSpeakers(String),
@@ -84,6 +89,30 @@ pub enum EngineEvent {
 }
 /// Must post events without synchronously calling back into Engine control methods.
 pub type OnEvent = Box<dyn Fn(EngineEvent) + Send>;
+
+/// Origin captured at the actor's explicit grant. None of these identities
+/// grants capture by itself: the current local Gate and physical key do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InputCaptureContext {
+    pub call: ptt::PadCall,
+    pub setup: u64,
+    pub settings_revision: u64,
+    pub capture_revision: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InputCaptureProof {
+    pub context: InputCaptureContext,
+    pub permission_generation: u64,
+    pub key_epoch: u64,
+    pub route: DeviceRoute,
+}
+
+impl InputCaptureProof {
+    fn permit(&self) -> Permit {
+        Permit { generation: self.permission_generation, key_epoch: self.key_epoch }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Permit {
@@ -103,14 +132,19 @@ struct Gate {
     input: Option<String>,
     input_route: Option<DeviceRoute>,
     input_checked: bool,
+    capture_context: Option<InputCaptureContext>,
+    live_capture: Option<InputCaptureProof>,
 }
 impl Gate {
     fn new(config: &EngineConfig) -> Self {
         Self { stop: false, consent: false, pad_scope:None, joined: false, connected: false,
             muted: config.muted, generation: 1, key: config.push_to_talk.clone(), input: config.input.clone(),
-            input_route: None, input_checked: false }
+            input_route: None, input_checked: false, capture_context: None, live_capture: None }
     }
-    fn cut(&mut self) { self.generation = self.generation.wrapping_add(1); }
+    fn cut(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.live_capture = None;
+    }
     fn permit(&self, key: ptt::KeyState) -> Option<Permit> {
         let binding_ok = !self.key.as_deref().is_some_and(|k|ptt::PAD_KEYS.contains(&k))
             || (self.pad_scope.is_some() && key.pad_call==self.pad_scope);
@@ -122,6 +156,7 @@ impl Gate {
     }
     fn revoke(&mut self) {
         self.consent = false;
+        self.capture_context = None;
         self.pad_scope=None;
         self.joined = false;
         self.muted = true;
@@ -211,18 +246,43 @@ impl Engine {
     /// Only after V1/V3 validated a fresh explicit user grant for THIS engine's
     /// current account, call target and generation. Never call from prefs,
     /// device enumeration, an unscoped unmute, or a transport callback.
-    pub fn grant_microphone(&self) {self.grant_for(None);}
+    pub fn grant_microphone(&self) {self.grant_for(None, None);}
     /// Called by the same actor ONLY after checking its real capture ticket,
     /// exact call and consent. Generic grants do not admit physical-pad input.
     pub fn grant_microphone_scoped(&self,call:ptt::PadCall) {
         if !call.valid(){self.revoke_microphone();return;}
-        self.grant_for(Some(call));
+        self.grant_for(Some(call), None);
     }
-    fn grant_for(&self,scope:Option<ptt::PadCall>) {
+
+    /// The client captures this immutable context at renewed explicit consent.
+    /// The worker still requires the current joined scope and live PTT permit.
+    pub fn grant_microphone_with_proof(&self, context: InputCaptureContext) {
+        if !context.call.valid() || context.setup == 0 { self.revoke_microphone(); return; }
+        self.grant_for(Some(context.call), Some(context));
+    }
+
+    /// Recheck a queued open against the current engine and key generation.
+    /// Even before the worker publishes Closed, a release/revocation is false.
+    pub fn input_capture_is_current(&self, proof: &InputCaptureProof) -> bool {
+        self.with_current_input_capture(proof, || ()).is_some()
+    }
+
+    /// Linearize a small, pure actor state update against the exact permit.
+    /// The closure must not perform I/O, take external locks or call Engine.
+    pub fn with_current_input_capture<R>(&self, proof: &InputCaptureProof, accept: impl FnOnce() -> R) -> Option<R> {
+        let gate = self.shared.gate.lock().unwrap_or_else(|p| p.into_inner());
+        if gate.live_capture.as_ref() != Some(proof) || gate.capture_context != Some(proof.context)
+            || gate.input_route.as_ref() != Some(&proof.route) { return None; }
+        ptt::with_key(gate.key.as_deref(), |key|
+            (gate.permit(key) == Some(proof.permit())).then(accept))
+    }
+
+    fn grant_for(&self,scope:Option<ptt::PadCall>, context: Option<InputCaptureContext>) {
         let _serial = self.transitions.lock().unwrap_or_else(|p| p.into_inner());
         let mut gate = self.shared.gate.lock().unwrap_or_else(|p| p.into_inner());
-        if !gate.stop && (!gate.consent || gate.pad_scope!=scope) {
+        if !gate.stop && (!gate.consent || gate.pad_scope!=scope || gate.capture_context != context) {
             gate.pad_scope=scope;
+            gate.capture_context = context;
             gate.consent = true;
             gate.cut();
             ptt::reset();
@@ -335,6 +395,8 @@ struct Capture {
     // Drop stream first; the callback's only producer disappears before the queue.
     stream: Box<dyn Stream>,
     frames: Receiver<[f32; FRAME]>,
+    pinned_route: Option<DeviceRoute>,
+    proof: Option<InputCaptureProof>,
 }
 fn open_mic(backend: &dyn Backend, device: Option<&str>, expected: Option<&DeviceRoute>, shared: &Arc<Shared>, permit: Permit) -> Result<Capture, String> {
     let (tx, frames) = mpsc::sync_channel(QUEUE_FRAMES);
@@ -350,7 +412,23 @@ fn open_mic(backend: &dyn Backend, device: Option<&str>, expected: Option<&Devic
         }
         let _ = tx.try_send(frame);
     }))?;
-    Ok(Capture { permit, stream, frames })
+    // A successful open or matching preference name is not a route receipt.
+    // Check all three service identities on the actual running stream before
+    // any captured frame can enter egress.
+    let live = stream.route();
+    if let Some(expected) = expected {
+        if expected.id.is_empty() || live.as_ref() != Some(expected) {
+            return Err("The selected microphone route was not verified after opening".into());
+        }
+    }
+    if let Some(error) = stream.failure() { return Err(error); }
+    Ok(Capture { permit, stream, frames, pinned_route: expected.cloned(), proof: None })
+}
+
+fn capture_fault(c: &Capture) -> Option<String> {
+    c.stream.failure().or_else(||
+        c.pinned_route.as_ref().filter(|p| c.stream.route().as_ref() != Some(*p))
+            .map(|_| "The live microphone route changed; select and authorize it again".to_owned()))
 }
 /// The latest UI request supersedes pending candidates, not the live output.
 #[derive(Default)]
@@ -612,8 +690,9 @@ impl AudioSender {
 /// Invalidate all three levels before the next transport poll. Never proceed
 /// if the transport cannot prove the old media queue was destroyed.
 fn clear_capture(capture: &mut Option<Capture>, sender: &mut AudioSender,
-    transport_epoch: &mut Option<Permit>, transport: &mut dyn Transport) -> Result<(), String>
+    transport_epoch: &mut Option<Permit>, transport: &mut dyn Transport) -> Result<Option<InputCaptureProof>, String>
 {
+    let proof = capture.as_ref().and_then(|c| c.proof.clone());
     drop(capture.take());
     sender.clear();
     if transport_epoch.take().is_some() {
@@ -622,7 +701,7 @@ fn clear_capture(capture: &mut Option<Capture>, sender: &mut AudioSender,
             return Err(e);
         }
     }
-    Ok(())
+    Ok(proof)
 }
 
 fn run(mut transport: Box<dyn Transport>, config: EngineConfig, backend: Box<dyn Backend>,
@@ -685,12 +764,16 @@ fn run(mut transport: Box<dyn Transport>, config: EngineConfig, backend: Box<dyn
         // The mutex excludes concurrent mute/revoke from an actual device open.
         // The callback uses try_lock, so an open/drop that joins it cannot deadlock.
         let mut mic_error = None;
+        let mut capture_events = Vec::new();
         {
             let mut gate = shared.gate.lock().unwrap_or_else(|p| p.into_inner());
             let permit = gate.current();
             if capture.as_ref().map(|c: &Capture| c.permit) != permit || transport_epoch.is_some_and(|e| Some(e) != permit) {
-                if let Err(e) = clear_capture(&mut capture, &mut sender, &mut transport_epoch, transport.as_mut()) {
-                    failure = Some(e); break 'worker;
+                gate.live_capture = None;
+                match clear_capture(&mut capture, &mut sender, &mut transport_epoch, transport.as_mut()) {
+                    Ok(Some(proof)) => capture_events.push(EngineEvent::InputCaptureClosed(proof)),
+                    Ok(None) => {}
+                    Err(e) => { failure = Some(e); break 'worker; }
                 }
             }
             if gate.stop { break 'worker; }
@@ -700,34 +783,81 @@ fn run(mut transport: Box<dyn Transport>, config: EngineConfig, backend: Box<dyn
             if gate.consent && gate.joined && gate.connected && !gate.input_checked {
                 match backend.resolve_input(gate.input.as_deref()) {
                     Ok(route) => { gate.input_route = route; gate.input_checked = true; }
-                    Err(error) => { gate.revoke(); ptt::reset(); mic_error = Some(error); }
+                    Err(error) => {
+                        mic_error = Some((gate.capture_context, error));
+                        gate.revoke(); ptt::reset();
+                    }
                 }
             }
             if let Some(permit) = gate.current() && capture.is_none() {
-                match sender.begin().and_then(|()| open_mic(backend.as_ref(), gate.input.as_deref(), gate.input_route.as_ref(), &shared, permit)) {
-                    Ok(stream) => capture = Some(stream),
-                    Err(e) => { gate.revoke(); ptt::reset(); sender.clear(); mic_error = Some(e); }
+                let result = if gate.capture_context.is_some() && gate.input_route.is_none() {
+                    Err("No service-verified microphone route is available".into())
+                } else {
+                    sender.begin().and_then(|()| open_mic(backend.as_ref(), gate.input.as_deref(), gate.input_route.as_ref(), &shared, permit))
+                };
+                match result {
+                    Ok(mut stream) if gate.current() == Some(permit) => {
+                        if let (Some(context), Some(route)) = (gate.capture_context, stream.pinned_route.clone()) {
+                            let proof = InputCaptureProof { context, permission_generation: permit.generation,
+                                key_epoch: permit.key_epoch, route };
+                            stream.proof = Some(proof.clone());
+                            gate.live_capture = Some(proof.clone());
+                            capture_events.push(EngineEvent::InputCaptureOpened(proof));
+                        }
+                        capture = Some(stream);
+                    }
+                    Ok(stream) => {
+                        // PTT may have retired while the blocking pinned open
+                        // completed. Never publish its proof or admit its PCM.
+                        drop(stream);
+                        sender.clear();
+                    }
+                    Err(e) => {
+                        mic_error = Some((gate.capture_context, e));
+                        gate.revoke(); ptt::reset(); sender.clear();
+                    }
                 }
             }
-            if let Some(e) = capture.as_ref().and_then(|c| c.stream.failure()) {
+            if let Some(e) = capture.as_ref().and_then(capture_fault) {
+                mic_error = Some((gate.capture_context, e));
                 gate.revoke(); ptt::reset();
-                if let Err(e) = clear_capture(&mut capture, &mut sender, &mut transport_epoch, transport.as_mut()) {
-                    failure = Some(e); break 'worker;
+                match clear_capture(&mut capture, &mut sender, &mut transport_epoch, transport.as_mut()) {
+                    Ok(Some(proof)) => capture_events.push(EngineEvent::InputCaptureClosed(proof)),
+                    Ok(None) => {}
+                    Err(e) => { failure = Some(e); break 'worker; }
                 }
-                mic_error = Some(e);
             }
         }
+        for event in capture_events { on_event(event); }
+        if let Some((context, reason)) = mic_error {
+            on_event(match context {
+                Some(context) => EngineEvent::InputCaptureFault { context, reason },
+                None => EngineEvent::NoMic(reason),
+            });
+        }
         for ack in barriers.drain(..) { let _ = ack.send(()); }
-        if let Some(e) = mic_error { on_event(EngineEvent::NoMic(e)); }
         speakers.poll(&backend, &shared, &on_event);
 
         // The final gate is deliberately checked AGAIN immediately before
         // encoding/egress. A key release/re-press between polls changes the
         // permit. Holding both locks through the bounded V5 step linearizes
         // relative to synchronous mute and focused key-up/reset ingress.
+        let mut late_closed = None;
+        let mut late_error = None;
         let step = {
-            let gate = shared.gate.lock().unwrap_or_else(|p| p.into_inner());
+            let mut gate = shared.gate.lock().unwrap_or_else(|p| p.into_inner());
             if gate.stop { break 'worker; }
+            // A service replacement after the first poll must not send even
+            // one queued frame on its old route. Do not hold the key lock
+            // during the actual stream drop or transport purge.
+            if let Some(e) = capture.as_ref().and_then(capture_fault) {
+                late_error = Some((gate.capture_context, e));
+                gate.revoke(); ptt::reset();
+                match clear_capture(&mut capture, &mut sender, &mut transport_epoch, transport.as_mut()) {
+                    Ok(proof) => late_closed = proof,
+                    Err(error) => { failure = Some(error); break 'worker; }
+                }
+            }
             ptt::with_key(gate.key.as_deref(), |key| {
                 let permitted = gate.permit(key);
                 if transport_epoch.is_some_and(|e| Some(e) != permitted) {
@@ -743,6 +873,13 @@ fn run(mut transport: Box<dyn Transport>, config: EngineConfig, backend: Box<dyn
                 transport.step(Duration::from_millis(4), &mut events)
             })
         };
+        if let Some(proof) = late_closed { on_event(EngineEvent::InputCaptureClosed(proof)); }
+        if let Some((context, reason)) = late_error {
+            on_event(match context {
+                Some(context) => EngineEvent::InputCaptureFault { context, reason },
+                None => EngineEvent::NoMic(reason),
+            });
+        }
         if let Err(e) = step { failure = Some(e); break; }
         // The offline fixture drives the real capture callback only after the
         // gate and PTT lock from the transport step have been released.
@@ -776,7 +913,11 @@ fn run(mut transport: Box<dyn Transport>, config: EngineConfig, backend: Box<dyn
                     let cleared = clear_capture(&mut capture, &mut sender, &mut transport_epoch, transport.as_mut());
                     shared.mixer.lock().unwrap_or_else(|p| p.into_inner()).clear_received_audio();
                     on_event(EngineEvent::MediaLost);
-                    if let Err(e) = cleared { failure = Some(e); break 'worker; }
+                    match cleared {
+                        Ok(Some(proof)) => on_event(EngineEvent::InputCaptureClosed(proof)),
+                        Ok(None) => {}
+                        Err(e) => { failure = Some(e); break 'worker; }
+                    }
                     if was_granted { on_event(EngineEvent::NoMic("Voice connection lost; microphone permission cleared".into())); }
                 }
                 LinkEvent::Back => {
@@ -812,12 +953,14 @@ fn run(mut transport: Box<dyn Transport>, config: EngineConfig, backend: Box<dyn
     }
     stop_output(&shared);
     speakers.retire(&shared);
+    let retired_proof = capture.as_ref().and_then(|c| c.proof.clone());
     drop(capture.take()); sender.clear(); transport.close();
     drop(speakers);
     for ack in barriers { let _ = ack.send(()); }
     // Drop the receiver before invoking external code so any waiting control
     // whose barrier was queued at shutdown cannot deadlock.
     drop(controls);
+    if let Some(proof) = retired_proof { on_event(EngineEvent::InputCaptureClosed(proof)); }
     if let Some(e) = failure { on_event(EngineEvent::Failed(e)); }
 }
 
@@ -853,6 +996,10 @@ mod tests {
         refuse_purge: AtomicBool,
         input_failure: AtomicBool,
         input_serial: AtomicU64,
+        input_actual_serial: AtomicU64,
+        block_input_open: AtomicBool,
+        input_open_entered: AtomicBool,
+        release_input_open: AtomicBool,
         old_output_entered: AtomicBool,
         release_old_output: AtomicBool,
         events: Mutex<Vec<LinkEvent>>,
@@ -870,8 +1017,13 @@ mod tests {
     }
     impl Stream for FakeStream {
         fn route(&self) -> Option<DeviceRoute> {
-            self.live.as_ref().is_none_or(|live| live.load(Ordering::Acquire))
-                .then(|| self.route.clone()).flatten()
+            let mut route = self.live.as_ref().is_none_or(|live| live.load(Ordering::Acquire))
+                .then(|| self.route.clone()).flatten();
+            if self.input {
+                let actual = self.state.input_actual_serial.load(Ordering::SeqCst);
+                if let Some(route) = &mut route && actual != 0 { route.serial = actual; }
+            }
+            route
         }
         fn retire_output(&self) {
             if let Some(live) = &self.live {
@@ -891,12 +1043,23 @@ mod tests {
             if self.resolve_input(id)?.as_ref() != pin { return Err("fake route was replaced".into()); }
             self.open_input(id, cb)
         }
-        fn open_input(&self,_:Option<&str>,cb:OnFrame) -> Result<Box<dyn Stream>,String> {
+        fn open_input(&self,id:Option<&str>,cb:OnFrame) -> Result<Box<dyn Stream>,String> {
             self.0.opens.fetch_add(1,Ordering::SeqCst);
             if self.0.input_failure.load(Ordering::SeqCst) { return Err("fake input failure".into()); }
+            if self.0.block_input_open.load(Ordering::SeqCst) {
+                self.0.input_open_entered.store(true, Ordering::SeqCst);
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while !self.0.release_input_open.load(Ordering::SeqCst) {
+                    if Instant::now() >= deadline { return Err("fake input open timed out".into()); }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
             // Keep the callback so tests can deliberately deliver stale old-epoch PCM.
             self.0.callbacks.lock().unwrap().push(cb);
-            Ok(Box::new(FakeStream { state:self.0.clone(),input:true,route:None,live:None }))
+            let mut route = self.resolve_input(id)?;
+            let actual = self.0.input_actual_serial.load(Ordering::SeqCst);
+            if let Some(route) = &mut route && actual != 0 { route.serial = actual; }
+            Ok(Box::new(FakeStream { state:self.0.clone(),input:true,route,live:None }))
         }
         fn open_output(&self,id:Option<&str>,pull:Pull) -> Result<Box<dyn Stream>,String> {
             self.0.pulls.lock().unwrap().push(pull);
@@ -998,6 +1161,128 @@ mod tests {
         f.hold.store(true,Ordering::SeqCst);
         inject(f, index);
         wait_for(|| f.queue.load(Ordering::SeqCst)>0);
+    }
+
+    fn proof_context(revision: u64) -> InputCaptureContext {
+        InputCaptureContext { call: ptt::PadCall { owner: 7, epoch: 8, generation: 9,
+            target: ptt::PadTarget::Friend(42) }, setup: 17, settings_revision: 13, capture_revision: revision }
+    }
+    fn authorize_proof(e: &Engine, context: InputCaptureContext) {
+        e.grant_microphone_with_proof(context);
+        e.set_transmit(true);
+        e.set_muted(false);
+    }
+    fn next_opened(events: &Receiver<EngineEvent>) -> InputCaptureProof {
+        loop {
+            match events.recv_timeout(Duration::from_secs(5)).unwrap() {
+                EngineEvent::InputCaptureOpened(proof) => return proof,
+                EngineEvent::InputCaptureFault { reason, .. } => panic!("unexpected fixture fault: {reason}"),
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn w27_input_preference_requires_actual_pinned_stream_and_current_key() {
+        let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        let (e, f, events) = engine(EngineConfig { push_to_talk: Some("F20".into()), ..Default::default() });
+        f.input_serial.store(77, Ordering::SeqCst);
+        e.set_input_device_scoped(91, Some("fake-choice".into()));
+        loop {
+            match events.recv_timeout(Duration::from_secs(5)).unwrap() {
+                EngineEvent::InputDeviceApplied { request: 91, result: Ok(Some(route)), .. } => {
+                    assert_eq!(route, DeviceRoute { id: "fake-choice".into(), serial: 77, instance: 7 });
+                    break;
+                }
+                EngineEvent::InputCaptureOpened(_) => panic!("selection opened capture"),
+                _ => {}
+            }
+        }
+        assert_eq!(f.opens.load(Ordering::SeqCst), 0);
+        let context = proof_context(23);
+        authorize_proof(&e, context);
+        settle();
+        assert_eq!(f.opens.load(Ordering::SeqCst), 0);
+        ptt::set_key("F20", true);
+        let first = next_opened(&events);
+        assert_eq!(first.context, context);
+        assert_eq!(first.route, DeviceRoute { id: "fake-choice".into(), serial: 77, instance: 7 });
+        assert!(e.input_capture_is_current(&first));
+        for field in 0..11 {
+            let mut wrong = first.clone();
+            match field {
+                0 => wrong.context.setup += 1,
+                1 => wrong.context.settings_revision += 1,
+                2 => wrong.context.capture_revision += 1,
+                3 => wrong.permission_generation += 1,
+                4 => wrong.key_epoch += 1,
+                5 => wrong.route.serial += 1,
+                6 => wrong.route.instance += 1,
+                7 => wrong.route.id.push('x'),
+                8 => wrong.context.call.owner += 1,
+                9 => wrong.context.call.epoch += 1,
+                _ => wrong.context.call.generation += 1,
+            }
+            assert!(!e.input_capture_is_current(&wrong));
+        }
+        pending_frame(&f, 0);
+        ptt::set_key("F20", false);
+        assert!(!e.input_capture_is_current(&first));
+        wait_for(|| f.closes.load(Ordering::SeqCst) == 1 && f.queue.load(Ordering::SeqCst) == 0);
+        loop {
+            if let EngineEvent::InputCaptureClosed(proof) = events.recv_timeout(Duration::from_secs(5)).unwrap() {
+                assert_eq!(proof, first); break;
+            }
+        }
+        ptt::set_key("F20", true);
+        let second = next_opened(&events);
+        assert_ne!(second.key_epoch, first.key_epoch);
+        assert!(!e.input_capture_is_current(&first) && e.input_capture_is_current(&second));
+        f.input_actual_serial.store(78, Ordering::SeqCst);
+        wait_for(|| !e.input_capture_is_current(&second) && f.closes.load(Ordering::SeqCst) == 2);
+        loop {
+            if let EngineEvent::InputCaptureFault { context: origin, .. } = events.recv_timeout(Duration::from_secs(5)).unwrap() {
+                assert_eq!(origin, context); break;
+            }
+        }
+        assert_eq!(f.queue.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn w27_input_open_mismatch_failure_and_late_release_never_publish() {
+        let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        for case in 0..3 {
+            let (e, f, events) = engine(EngineConfig { input: Some("fake-choice".into()),
+                push_to_talk: Some("F20".into()), ..Default::default() });
+            f.input_serial.store(77, Ordering::SeqCst);
+            match case {
+                0 => f.input_actual_serial.store(78, Ordering::SeqCst),
+                1 => f.input_failure.store(true, Ordering::SeqCst),
+                _ => f.block_input_open.store(true, Ordering::SeqCst),
+            }
+            let context = proof_context(31 + case);
+            authorize_proof(&e, context);
+            ptt::set_key("F20", true);
+            if case == 2 {
+                wait_for(|| f.input_open_entered.load(Ordering::SeqCst));
+                ptt::set_key("F20", false);
+                f.release_input_open.store(true, Ordering::SeqCst);
+                wait_for(|| f.closes.load(Ordering::SeqCst) == 1);
+                e.revoke_microphone();
+            } else {
+                loop {
+                    match events.recv_timeout(Duration::from_secs(5)).unwrap() {
+                        EngineEvent::InputCaptureOpened(_) => panic!("bad route opened"),
+                        EngineEvent::InputCaptureFault { context: origin, .. } => { assert_eq!(origin, context); break; }
+                        _ => {}
+                    }
+                }
+            }
+            settle();
+            assert!(!events.try_iter().any(|event| matches!(event, EngineEvent::InputCaptureOpened(_))));
+            assert_eq!(f.writes.load(Ordering::SeqCst), 0);
+            assert_eq!(f.queue.load(Ordering::SeqCst), 0);
+        }
     }
 
     #[test]

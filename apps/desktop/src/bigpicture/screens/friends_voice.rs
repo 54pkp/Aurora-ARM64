@@ -1022,50 +1022,109 @@ fn device_label<'a>(options: &'a [(Option<String>, String)], selected: &Option<S
     options.iter().find(|(id, _)| id == selected).map_or(t!("Current selection unavailable"), |(_, name)| name)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeviceRouteStatus<'a> {
+    Pending(&'a str),
+    SelectedUnverified,
+    Confirmed(&'a str),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DeviceRouteFeedback<'a> {
+    status: DeviceRouteStatus<'a>,
+    selection: &'a str,
+    selection_available: bool,
+    problem: bool,
+    receipt: Option<VoiceSettingsOutcome>,
+}
+
+// This is a pure view of provider readback. A saved preference (even Applied
+// or Preference) is never an open stream; only the provider's current scoped
+// route may confirm it. Keep the independent fault and selection visible.
+fn device_route_feedback<'a>(state: &State, session: VoiceSessionScope, input: bool,
+    options: &'a [(Option<String>, String)]) -> DeviceRouteFeedback<'a> {
+    let settings = &state.voice_settings;
+    let readback = settings.readback.device(input);
+    let call = call_scope(state).filter(|scope| scope.session == session && scope.generation != 0);
+    let current_call = state.voice.call.as_ref().filter(|_| call.is_some());
+    let scoped = session_scope(state) == Some(session)
+        && settings.readback.session == Some(session)
+        && (state.voice.call.is_none() || call.is_some());
+    let ticket_current = |ticket: VoiceSettingsTicket| scoped
+        && ticket.session == session && ticket.call == call;
+    let selected = if input { &settings.input } else { &settings.output };
+    let selection = device_label(options, selected);
+    let selection_available = settings.readback.inventory_revision.is_some()
+        && options.iter().any(|(id, _)| id.is_some())
+        && options.iter().any(|(id, _)| id == selected);
+    let problem = current_call.is_some_and(|c|
+        if input { c.mic_problem.is_some() } else { c.speaker_problem.is_some() });
+    let pending = readback.pending.as_ref().filter(|(ticket, _)| ticket_current(*ticket));
+    let verified_name = readback.verified_route.as_ref()
+        .filter(|(scope, id)| scoped && Some(*scope) == call && !id.is_empty()
+            && selection_available && !problem
+            && current_call.is_some_and(|c| c.phase == CallPhase::InCall
+                && (!input || (!c.muted && settings.readback.capture.is_some_and(|(s, _)| s == *scope))))
+            && selected.as_ref().is_none_or(|selected| selected == id))
+        .and_then(|(_, id)| options.iter().find_map(|(key, label)|
+            (key.as_deref() == Some(id.as_str())).then_some(label.as_str())));
+    let status = if let Some((_, target)) = pending {
+        DeviceRouteStatus::Pending(device_label(options, target))
+    } else if let Some(name) = verified_name {
+        DeviceRouteStatus::Confirmed(name)
+    } else {
+        DeviceRouteStatus::SelectedUnverified
+    };
+    let receipt = pending.is_none().then(|| readback.receipt.as_ref()
+        .filter(|r| ticket_current(r.ticket)
+            && matches!((&r.change, input),
+                (VoiceSettingsChange::Input(_), true) | (VoiceSettingsChange::Output(_), false)))
+        .map(|r| r.outcome)).flatten();
+    DeviceRouteFeedback { status, selection, selection_available, problem, receipt }
+}
+
 fn device_row(bp: &mut BigPicture, ui: &Ui, panel: &mut Panel, controls: &mut Controls,
     state: &State, input: bool, list: &[AudioDevice], enabled: bool) {
     let Some(session) = controls.session else { return };
     let options = devices(list);
-    let settings = &state.voice_settings;
-    let readback = settings.readback.device(input);
-    let call = call_scope(state);
-    let ticket_current = |ticket: VoiceSettingsTicket| ticket.session == session && ticket.call == call;
-    let selected = if input { &settings.input } else { &settings.output };
-    let pending = readback.pending.as_ref().filter(|(ticket, _)| ticket_current(*ticket));
+    let feedback = device_route_feedback(state, session, input, &options);
     let title = if input { t!("Microphone") } else { t!("Speakers or headphones") };
-    let reported_unavailable = state.voice.call.as_ref().is_some_and(|c|
-        if input { c.mic_problem.is_some() } else { c.speaker_problem.is_some() });
-    let verified_name = readback.verified_route.as_ref()
-        .filter(|(scope, _)| Some(*scope) == call && !reported_unavailable)
-        .map(|(_, id)| device_label(&options, &Some(id.clone())));
-    let detail = if let Some((_, target)) = pending {
-        format!("{}: {}", t!("Pending"), device_label(&options, target))
-    } else if reported_unavailable {
-        t!("Unavailable").to_owned()
-    } else if let Some(name) = verified_name {
-        format!("{}: {name}", t!("Confirmed device"))
-    } else if list.is_empty() || !options.iter().any(|(id, _)| id == selected) {
-        t!("Current selection unavailable").to_owned()
-    } else {
-        t!("Select device").to_owned()
+    let detail = match feedback.status {
+        DeviceRouteStatus::Pending(target) => format!("{}: {target}", t!("Pending")),
+        DeviceRouteStatus::Confirmed(name) => format!("{}: {name}", t!("Confirmed device")),
+        DeviceRouteStatus::SelectedUnverified => t!("Selected, not yet verified").to_owned(),
     };
     let origin = voice_id((session, if input { "input" } else { "output" }));
-    if panel.row(bp, ui, origin, title, Some(&detail), Some(device_label(&options, selected)), false,
-        enabled && pending.is_none() && !list.is_empty()) {
+    let row_enabled = enabled && !matches!(feedback.status, DeviceRouteStatus::Pending(_))
+        && !list.is_empty();
+    if panel.row(bp, ui, origin, title, Some(&detail), Some(feedback.selection), false, row_enabled) {
         controls.open_devices(ui, state, input, origin);
     }
-    if pending.is_none()
-        && let Some(receipt) = readback.receipt.as_ref().filter(|r| ticket_current(r.ticket))
-    {
-        let label = match receipt.outcome {
-            VoiceSettingsOutcome::Unavailable => Some(t!("Device or stream unavailable. Kept the previous setting.")),
-            VoiceSettingsOutcome::Stale => Some(t!("Voice settings changed. Review and try again.")),
-            VoiceSettingsOutcome::Invalid => Some(t!("This voice setting is unavailable.")),
-            VoiceSettingsOutcome::Preference => Some(t!("Selected for the next voice connection.")),
-            VoiceSettingsOutcome::Applied => None,
-        };
-        if let Some(label) = label { panel.text(ui, label, false); }
+    // The existing disabled row paints its title/value, but not the subtitle.
+    // Keep progress/verification readable without adding an actionable control.
+    if !row_enabled || !ui.is_enabled() || panel.input_blocked {
+        // Use the subtitle space already reserved by row(Some(detail)), so
+        // pending/disabled does not grow the selector or shift its neighbors.
+        let s = panel.scale;
+        paint::line(ui.painter(), pos2(panel.left + 14.0 * s, panel.y - 19.0 * s),
+            egui::Align2::LEFT_CENTER, &detail, w::font_medium(14.0 * s),
+            SpPalette::GREYNEUTRAL_10, (panel.width * 0.54).max(1.0));
     }
+    if feedback.problem {
+        panel.text(ui, if input { t!("Microphone unavailable") } else { t!("Speakers unavailable") }, false);
+    }
+    if !feedback.selection_available && feedback.selection != t!("Current selection unavailable") {
+        panel.text(ui, t!("Current selection unavailable"), false);
+    }
+    let label = match feedback.receipt {
+        Some(VoiceSettingsOutcome::Unavailable) => Some(t!("Device or stream unavailable. Kept the previous setting.")),
+        Some(VoiceSettingsOutcome::Stale) => Some(t!("Voice settings changed. Review and try again.")),
+        Some(VoiceSettingsOutcome::Invalid) => Some(t!("This voice setting is unavailable.")),
+        // A Preference receipt remains a selection, not a promise about the
+        // next call. A later exact stream proof supersedes that old wording.
+        Some(VoiceSettingsOutcome::Preference | VoiceSettingsOutcome::Applied) | None => None,
+    };
+    if let Some(label) = label { panel.text(ui, label, false); }
 }
 
 fn device_option(panel: &mut Panel, bp: &mut BigPicture, ui: &Ui, rect: Rect, clip: Rect, id: Id,
@@ -1197,12 +1256,10 @@ fn settings(bp: &mut BigPicture, ui: &Ui, f: &Frame, panel: &mut Panel, controls
         device_row(bp, ui, panel, controls, state, false, outputs, enabled && live && scope_ready);
     } else {
         panel.text(ui, t!("Device list unavailable. Select refresh to retry."), false);
-        for (key, label, selected) in [("input", t!("Microphone"), &s.input),
-            ("output", t!("Speakers or headphones"), &s.output)] {
-            panel.row(bp, ui, voice_id((session, key)), label, None,
-                Some(if selected.is_some() { t!("Current selection unavailable") } else { t!("System default") }),
-                false, false);
-        }
+        // Keep the same disabled selectors and explain their unverified
+        // preferences/route failures even during an inventory refresh.
+        device_row(bp, ui, panel, controls, state, true, &[], false);
+        device_row(bp, ui, panel, controls, state, false, &[], false);
     }
     for (key, label, volume) in [
         ("input-vol", t!("Microphone volume"), s.input_volume),
@@ -1793,6 +1850,126 @@ mod tests {
         state.voice_settings.readback.revision = 5;
         state.voice_settings.readback.inventory_revision = Some(5);
         (state, session, call)
+    }
+
+    #[test]
+    fn ui_w27_preference_and_no_mic_coexist_without_masking_playback() {
+        let (mut state, session, call) = w17_state(CallTarget::Friend(9));
+        let options = devices(&state.voice_devices.as_ref().unwrap().0);
+        state.voice.call.as_mut().unwrap().mic_problem = Some("fixture-no-mic".into());
+        state.voice_settings.readback.capture = Some((call, 8));
+        state.voice_settings.readback.input_device.receipt = Some(model::voice::VoiceSettingsReceipt {
+            ticket: VoiceSettingsTicket { session, call: Some(call), revision: 5, request: 1 },
+            change: VoiceSettingsChange::Input(Some("a".into())),
+            outcome: VoiceSettingsOutcome::Preference,
+        });
+        // A stale optimistic proof must not defeat the real microphone fault.
+        state.voice_settings.readback.input_device.verified_route = Some((call, "a".into()));
+        state.voice_settings.readback.output_device.verified_route = Some((call, "a".into()));
+        let before = state.voice_settings.clone();
+        let input = device_route_feedback(&state, session, true, &options);
+        assert_eq!(input.status, DeviceRouteStatus::SelectedUnverified);
+        assert_eq!(input.receipt, Some(VoiceSettingsOutcome::Preference));
+        assert!(input.problem && input.selection_available);
+        let output = device_route_feedback(&state, session, false, &options);
+        assert!(matches!(output.status, DeviceRouteStatus::Confirmed(_)));
+        assert!(!output.problem);
+        assert_eq!(state.voice_settings, before); // readback never issues a command
+        assert!(state.voice.call.as_ref().unwrap().muted);
+    }
+
+    #[test]
+    fn ui_w27_preselection_and_explicit_grant_need_a_separate_current_stream_proof() {
+        let (mut state, session, call) = w17_state(CallTarget::Room { group: 11, room: 12 });
+        let options = devices(&state.voice_devices.as_ref().unwrap().0);
+        state.voice_settings.readback.capture = Some((call, 8));
+        let ticket = VoiceSettingsTicket { session, call: Some(call), revision: 5, request: 1 };
+        state.voice_settings.readback.input_device.receipt = Some(model::voice::VoiceSettingsReceipt {
+            ticket, change: VoiceSettingsChange::Input(Some("a".into())), outcome: VoiceSettingsOutcome::Preference,
+        });
+        assert_eq!(device_route_feedback(&state, session, true, &options).status,
+            DeviceRouteStatus::SelectedUnverified);
+        // Selecting a device routes only a scoped settings change, never a
+        // capture grant. Permission and the producer's opened-stream proof
+        // are represented by subsequent independent fixture state.
+        assert!(matches!(route(&state, session, Intent::Device { input: true, selected: Some("a".into()),
+            inventory: 5, call: Some(call) }, |_| false),
+            Some(Command::VoiceSessionScoped(_, VoiceOp::ChangeSettings {
+                change: VoiceSettingsChange::Input(_), .. }))));
+        state.voice.call.as_mut().unwrap().muted = false;
+        assert_eq!(device_route_feedback(&state, session, true, &options).status,
+            DeviceRouteStatus::SelectedUnverified);
+        state.voice_settings.readback.input_device.verified_route = Some((call, "a".into()));
+        assert!(matches!(device_route_feedback(&state, session, true, &options).status,
+            DeviceRouteStatus::Confirmed(name) if name == device_label(&options, &Some("a".into()))));
+        state.voice.call.as_mut().unwrap().muted = true;
+        assert_eq!(device_route_feedback(&state, session, true, &options).status,
+            DeviceRouteStatus::SelectedUnverified);
+    }
+
+    #[test]
+    fn ui_w27_old_generation_and_replaced_device_cannot_confirm_new_selection() {
+        let (mut state, session, old_call) = w17_state(CallTarget::Friend(9));
+        let options = devices(&state.voice_devices.as_ref().unwrap().0);
+        state.voice.call.as_mut().unwrap().muted = false;
+        state.voice_settings.readback.capture = Some((old_call, 8));
+        state.voice_settings.readback.input_device.verified_route = Some((old_call, "a".into()));
+        let current = VoiceCallScope { generation: old_call.generation + 1, ..old_call };
+        state.voice_call_scope = Some(current);
+        assert_eq!(device_route_feedback(&state, session, true, &options).status,
+            DeviceRouteStatus::SelectedUnverified);
+        state.voice_settings.readback.input_device.verified_route = Some((current, "a".into()));
+        assert_eq!(device_route_feedback(&state, session, true, &options).status,
+            DeviceRouteStatus::SelectedUnverified); // capture still belongs to old call
+        state.voice_settings.readback.capture = Some((current, 9));
+        assert!(matches!(device_route_feedback(&state, session, true, &options).status,
+            DeviceRouteStatus::Confirmed(_)));
+        state.voice_settings.input = Some("b".into());
+        assert_eq!(device_route_feedback(&state, session, true, &options).status,
+            DeviceRouteStatus::SelectedUnverified);
+        let replaced = devices(&[AudioDevice { id: "replacement".into(), name: "Same name".into() }]);
+        state.voice_settings.input = Some("a".into());
+        let feedback = device_route_feedback(&state, session, true, &replaced);
+        assert_eq!(feedback.status, DeviceRouteStatus::SelectedUnverified);
+        assert!(!feedback.selection_available);
+        // Even the same backend ID is no proof after the producer retires
+        // its serial-bound stream on a graph change.
+        state.voice_settings.readback.input_device.verified_route = None;
+        assert_eq!(device_route_feedback(&state, session, true, &options).status,
+            DeviceRouteStatus::SelectedUnverified);
+        let new_session = VoiceSessionScope { epoch: session.epoch + 1, ..session };
+        state.voice_session_scope = Some(new_session);
+        state.voice_settings.readback.input_device.verified_route = Some((current, "a".into()));
+        assert_eq!(device_route_feedback(&state, new_session, true, &options).status,
+            DeviceRouteStatus::SelectedUnverified);
+    }
+
+    #[test]
+    fn ui_w27_default_output_confirmation_and_pending_receipt_scope_stay_independent() {
+        let (mut state, session, call) = w17_state(CallTarget::Friend(9));
+        let options = devices(&state.voice_devices.as_ref().unwrap().1);
+        state.voice_settings.output = None;
+        state.voice_settings.readback.output_device.verified_route = Some((call, "b".into()));
+        assert!(matches!(device_route_feedback(&state, session, false, &options).status,
+            DeviceRouteStatus::Confirmed(name) if name == device_label(&options, &Some("b".into()))));
+        let old = VoiceSettingsTicket { session, call: None, revision: 4, request: 1 };
+        let current = VoiceSettingsTicket { session, call: Some(call), revision: 5, request: 2 };
+        state.voice_settings.readback.output_device.pending = Some((old, Some("a".into())));
+        assert!(matches!(device_route_feedback(&state, session, false, &options).status,
+            DeviceRouteStatus::Confirmed(_)));
+        state.voice_settings.readback.output_device.pending = Some((current, Some("a".into())));
+        let pending = device_route_feedback(&state, session, false, &options);
+        assert!(matches!(pending.status, DeviceRouteStatus::Pending(_)));
+        assert!(pending.receipt.is_none());
+        state.voice_settings.readback.output_device.pending = None;
+        state.voice_settings.readback.inventory_revision = None;
+        let unavailable = device_route_feedback(&state, session, false, &options);
+        assert_eq!(unavailable.status, DeviceRouteStatus::SelectedUnverified);
+        assert!(!unavailable.selection_available);
+        state.voice_settings.readback.inventory_revision = Some(6);
+        state.voice.call.as_mut().unwrap().phase = CallPhase::Reconnecting;
+        assert_eq!(device_route_feedback(&state, session, false, &options).status,
+            DeviceRouteStatus::SelectedUnverified);
     }
 
     #[test]
