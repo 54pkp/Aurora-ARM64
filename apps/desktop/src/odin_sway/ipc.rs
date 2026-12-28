@@ -126,7 +126,14 @@ const ODIN_OWNER: u32 = 0x4f44_494e;
 // Only the authenticated OWNER stream carries these states. Menu (3) restores
 // brightness early without claiming LUT removal or retiring the stream; fault (2) is terminal.
 // An idle stream carries no timer or polling; a started frame must finish.
-pub(super) async fn headroom_transition<S: AsyncRead + Unpin>(s: &mut S) -> Result<bool> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HeadroomEdge {
+    On,
+    Off,
+    Menu(u64),
+}
+
+pub(super) async fn headroom_transition<S: AsyncRead + Unpin>(s: &mut S) -> Result<HeadroomEdge> {
     let mut header = [0u8; 14];
     s.read_exact(&mut header[..1]).await?;
     if header[0] != MAGIC[0] {
@@ -134,17 +141,31 @@ pub(super) async fn headroom_transition<S: AsyncRead + Unpin>(s: &mut S) -> Resu
     }
     tokio::time::timeout(IPC_READ_TIMEOUT, async {
         s.read_exact(&mut header[1..]).await?;
-        if &header[..6] != MAGIC || header[6..10] != 1u32.to_ne_bytes()
-            || header[10..14] != ODIN_OWNER.to_ne_bytes() {
+        let (len, kind) = decode_header(&header)?;
+        if kind != ODIN_OWNER || !(1..=21).contains(&len) {
             return Err("invalid headroom frame".into());
         }
-        match s.read_u8().await? {
-            b'1' => Ok(true),
-            b'0' | b'3' => Ok(false),
-            b'2' => Err("headroom fault".into()),
+        let mut body = [0u8; 21];
+        s.read_exact(&mut body[..len]).await?;
+        match &body[..len] {
+            b"1" => Ok(HeadroomEdge::On),
+            b"0" | b"3" => Ok(HeadroomEdge::Off), // old one-byte PAUSE has no receipt
+            b"2" => Err("headroom fault".into()),
+            [b'P', digits @ ..] if matches!(digits.first(), Some(b'1'..=b'9'))
+                && digits.iter().all(u8::is_ascii_digit) => {
+                    Ok(HeadroomEdge::Menu(std::str::from_utf8(digits)?.parse::<u64>()?))
+                }
             _ => Err("invalid headroom state".into()),
         }
     }).await?
+}
+
+// One-way reply on the same authenticated OWNER stream, never a public IPC tick.
+pub(super) async fn menu_readback<W: AsyncWrite + Unpin>(s: &mut W, serial: u64, proven: bool) -> Result<()> {
+    let payload = format!("{}{serial}", if proven { 'R' } else { 'N' });
+    let packet = encode_ipc_request(ODIN_OWNER, &payload)?;
+    tokio::time::timeout(IPC_WRITE_TIMEOUT, s.write_all(&packet)).await??;
+    Ok(())
 }
 
 async fn recv_header<S: AsyncRead + Unpin>(s: &mut S) -> Result<(usize, u32)> {
@@ -2621,21 +2642,20 @@ mod tests {
         let packet = |v| encode_ipc_request(ODIN_OWNER, v).unwrap();
         let (mut writer, mut reader) = tokio::io::duplex(1);
         let write = async {
-            for bytes in [packet("1"), packet("3"), packet("0"), packet("1"), packet("2")] {
+            for bytes in [packet("1"), packet("3"), packet("P27"), packet("0"), packet("1"), packet("2")] {
                 writer.write_all(&bytes).await.unwrap();
             }
         };
         let read = async {
-            assert!(headroom_transition(&mut reader).await.unwrap());
-            assert!(!headroom_transition(&mut reader).await.unwrap()); // Menu: release early.
-            assert!(!headroom_transition(&mut reader).await.unwrap()); // LUT off.
-            assert!(headroom_transition(&mut reader).await.unwrap()); // Same stream can raise again.
+            for expected in [HeadroomEdge::On, HeadroomEdge::Off, HeadroomEdge::Menu(27), HeadroomEdge::Off, HeadroomEdge::On] {
+                assert_eq!(headroom_transition(&mut reader).await.unwrap(), expected);
+            }
             assert!(headroom_transition(&mut reader).await.is_err());
         };
         tokio::join!(write, read);
         let mut bad_magic = packet("1");
         bad_magic[0] = 0;
-        for invalid in [bad_magic, packet("?"), packet("01"), packet("1")[..14].to_vec(),
+        for invalid in [bad_magic, packet("?"), packet("01"), packet("P0"), packet("P01"), packet("P-1"), packet("P18446744073709551616"), packet("1")[..14].to_vec(),
             encode_ipc_request(WINDOW, "1").unwrap(), vec![]] {
             assert!(headroom_transition(&mut invalid.as_slice()).await.is_err());
         }

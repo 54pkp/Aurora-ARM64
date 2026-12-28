@@ -219,7 +219,7 @@ impl RenderHost {
             }
             FromGame::RenderReply(t, reply) if Some(t.connection_generation) == connection => {
                 let (lane, sequence) = match reply {
-                    Reply::Admission(l, _) => (l, 0),
+                    Reply::Admission(l, _) if l != Lane::PresentIntervals => (l, 0),
                     Reply::Shaded {
                         submit_sequence,
                         fragment_width,
@@ -460,7 +460,84 @@ impl RenderHost {
     }
 }
 
+/// Sequence numbers count successful presentation API calls, not panel scanouts.
+/// The first interval ends at last_sequence - (intervals_us.len() - 1); gaps
+/// between requested batches must not be drawn as contiguous samples.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PresentIntervals {
+    pub(crate) connection_generation: u64,
+    pub(crate) chain_generation: u64,
+    pub(crate) last_sequence: u64,
+    pub(crate) intervals_us: Vec<u32>,
+}
+
+type PresentScope = (Scope, u64, u64);
+const PROBE_TTL: Duration = Duration::from_micros(wire::PRESENT_TTL_US as u64);
+#[derive(Default)]
+struct PresentTracker {
+    scope: Option<PresentScope>,
+    next: u64,
+    high: u64,
+    pending: Option<(Ticket, Instant)>,
+    sample: Option<(Instant, PresentIntervals)>,
+    last_clock: Option<Instant>,
+}
+impl PresentTracker {
+    fn drive(&mut self, scope: Option<PresentScope>, now: Instant, wanted: bool,
+             mut send: impl FnMut(ToGame) -> bool) {
+        let rollback = self.last_clock.is_some_and(|prev| now < prev);
+        self.last_clock = Some(now);
+        if self.scope != scope || rollback {
+            self.scope = scope;
+            self.pending = None; self.sample = None; self.high = 0;
+        }
+        if self.sample.as_ref().is_some_and(|(at,_)| now.checked_duration_since(*at)
+            .is_none_or(|age| age >= PROBE_TTL)) { self.sample = None; }
+        if self.pending.is_some_and(|(_,at)| now.checked_duration_since(at)
+            .is_none_or(|age| age >= PROBE_TTL)) { self.pending = None; }
+        let Some((s, connection_generation, chain_generation)) = self.scope else { return };
+        if rollback || !wanted || self.pending.is_some() || s.playing_revision == 0
+            || s.output_generation == 0 || connection_generation == 0 || chain_generation == 0 { return; }
+        let Some(id) = self.next.checked_add(1) else {return};
+        self.next = id;
+        let t = Ticket { connection_generation, chain_generation, launch_generation:s.playing_revision,
+            output_generation:s.output_generation, request_id:id };
+        if send(ToGame::RenderRequest {ticket:t,lane:Lane::PresentIntervals,target:0}) {
+            self.pending = Some((t, now));
+        }
+    }
+    fn receive(&mut self, t:Ticket, reply:Reply, connection:Option<u64>, at:Instant) {
+        let Some((pending, requested)) = self.pending else {return};
+        if pending != t || connection != Some(t.connection_generation) {return}
+        let Some(age) = at.checked_duration_since(requested) else {
+            self.pending = None; self.sample = None; return;
+        };
+        if age >= PROBE_TTL { self.pending = None; return; }
+        let Reply::PresentIntervals {last_sequence,count,intervals_us} = reply else {return};
+        let n = usize::from(count);
+        if n == 0 || n > wire::PRESENT_CAP || last_sequence <= u64::from(count)
+            || last_sequence - u64::from(count) + 1 <= self.high {return}
+        let values = &intervals_us[..n];
+        if values.iter().any(|&v| v == 0 || v >= wire::PRESENT_TTL_US)
+            || values.iter().map(|&v| u128::from(v)).sum::<u128>() > age.as_micros() {return}
+        // Every interval has BOTH endpoints after this specific request reached
+        // the producer. Expire from *send*, not from read/paint: no clock sync,
+        // queue-delay rejuvenation, cross-output reset or physical-scanout claim.
+        self.pending = None; self.high = last_sequence;
+        self.last_clock = Some(self.last_clock.map_or(at, |old| old.max(at)));
+        self.sample = Some((requested, PresentIntervals {connection_generation:t.connection_generation,
+            chain_generation:t.chain_generation, last_sequence, intervals_us:values.to_vec()}));
+    }
+    fn get(&self, scope: PresentScope, now:Instant) -> Option<PresentIntervals> {
+        let (at, sample) = self.sample.as_ref()?;
+        (self.scope == Some(scope) && self.last_clock.is_none_or(|c| now >= c)
+            && now.checked_duration_since(*at)? < PROBE_TTL).then(|| sample.clone())
+    }
+}
+
 pub struct Session {
+    present: PresentTracker,
+    present_interest: AtomicBool,
     pub conn: Conn,
     render: RenderHost,
     pub ctx: egui::Context,
@@ -500,6 +577,8 @@ impl Session {
         Self {
             conn,
             render: RenderHost::default(),
+            present: PresentTracker::default(),
+            present_interest: AtomicBool::new(false),
             ctx,
             size,
             input: CapturedInput::default(),
@@ -522,10 +601,35 @@ impl Session {
                 .managed_game_peer(i.scope.peer_pid, i.scope.peer_start_ticks)
         });
         let conn = &self.conn;
-        self.render.sync(live, c, Instant::now(), |m| conn.send(&m))
+        let now = Instant::now();
+        let result = self.render.sync(live, c, now, |m| conn.send(&m));
+        let scope = result.as_ref().and_then(|(s, status)| {
+            let lane = &status.half_rate;
+            (Some(lane.connection_generation) == c).then_some((
+                *s, lane.connection_generation, lane.resource_generation))
+        });
+        self.present.drive(scope, now, self.present_interest.swap(false, Ordering::Relaxed),
+            |m| conn.send(&m));
+        result
+    }
+
+    /// Call only for the active detailed game HUD. A request is registered on
+    /// demand; None means no authenticated, fresh successful-present evidence.
+    pub(crate) fn present_intervals(&self, scope: Scope) -> Option<PresentIntervals> {
+        if !self.is_alive() || self.conn.app_id != scope.app_id || self.render.scope != Some(scope) {
+            return None;
+        }
+        let c = self.conn.managed_game_peer(scope.peer_pid, scope.peer_start_ticks)?;
+        let offer = self.render.offer?;
+        let now = Instant::now();
+        if offer.connection != c || now.checked_duration_since(offer.at)? >= PROBE_TTL {return None;}
+        self.present_interest.store(true, Ordering::Relaxed);
+        self.present.get((scope,c,offer.chain), now)
     }
 
     fn mark_disconnected(&mut self) {
+        self.present = PresentTracker::default();
+        self.present_interest.store(false, Ordering::Relaxed);
         self.render = RenderHost::default();
         self.disconnected = true;
         self.wake_gate.deactivate();
@@ -563,8 +667,10 @@ impl Session {
         }
         let generation = self.conn.managed_layer_generation(self.conn.pid);
         for (at, m) in self.conn.take_render_packets() {
-            if at.elapsed() < Duration::from_millis(1500) {
-                self.render.receive(m, generation, at);
+            if Instant::now().checked_duration_since(at).is_some_and(|age| age < PROBE_TTL) {
+                if let FromGame::RenderReply(t, reply @ Reply::PresentIntervals {..}) = m {
+                    self.present.receive(t, reply, generation, at);
+                } else { self.render.receive(m, generation, at); }
             }
         }
         loop {
@@ -1173,6 +1279,41 @@ pub fn wake(main: &egui::Context, delay: Duration) {
 #[cfg(test)]
 mod managed_wire_tests {
     use super::*;
+
+    #[test]
+    fn uiw35_present_tickets_scope_order_ttl_and_disconnect() {
+        let t = Instant::now();
+        let (_, i, _, _) = setup(t);
+        let key = (i.scope,7,8);
+        let mut h = PresentTracker::default();
+        h.drive(Some(key), t, false, |_| panic!("off must not request"));
+        h.drive(Some(key), t, true, |_|true);
+        let (ticket,_) = h.pending.unwrap();
+        let mut d = [0; wire::PRESENT_CAP]; d[..3].copy_from_slice(&[8_000,24_000,64_000]);
+        let p = Reply::PresentIntervals{last_sequence:44,count:3,intervals_us:d};
+        let at = t + Duration::from_millis(100);
+        h.receive(ticket,p,Some(6),at); assert!(h.get(key,at).is_none());
+        h.receive(Ticket{request_id:ticket.request_id+1,..ticket},p,Some(7),at);
+        assert!(h.get(key,at).is_none());
+        h.receive(ticket,p,Some(7),at);
+        assert_eq!(h.get(key,t+Duration::from_millis(1499)).unwrap().intervals_us,[8_000,24_000,64_000]);
+        assert!(h.get(key,t+Duration::from_millis(1500)).is_none());
+        h.drive(Some(key),at,true, |_|true);
+        let (second,_) = h.pending.unwrap();
+        h.receive(second,p,Some(7),at+Duration::from_millis(100));
+        assert!(h.pending.is_some()); // replay / older last_sequence cannot replace accepted history
+        let out = (Scope{output_generation:i.scope.output_generation+1,..i.scope},7,8);
+        h.drive(Some(out),at,true, |_|true);
+        assert!(h.get(out,at).is_none());
+        h.receive(second,p,Some(7),at+Duration::from_millis(100)); assert!(h.get(out,at).is_none());
+        h.drive(None,at,false, |_|panic!());assert!(h.pending.is_none());
+        h.drive(Some(key),at,true, |_|true);
+        h.drive(Some(key),t,true, |_|panic!());assert!(h.pending.is_none());
+        h.drive(Some(key),t,true, |_|true);
+        let (late,_) = h.pending.unwrap();
+        h.receive(late,p,Some(7),t+PROBE_TTL);
+        assert!(h.get(key,t+PROBE_TTL).is_none());
+    }
     fn setup(now: Instant) -> (RenderHost, Intent, Ticket, Ticket) {
         let mut h = RenderHost::default();
         let i = Intent {
