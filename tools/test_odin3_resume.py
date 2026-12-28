@@ -654,9 +654,16 @@ def _policy_span(source: Path, first: str, last: str) -> str:
 def _write_resume_policy_fixture(system_src: Path, system_dst: Path) -> None:
     # Keep the existing isolated hardware/locale adapters. Import the real
     # data models and pure policies, rather than inventing weaker stand-ins.
+    # The physical output transaction adapters are native-only. Keep the
+    # real presentation constants and pure display-plan models on either
+    # side of that unrelated block in this isolated resume fixture.
     dock = _policy_span(
         system_src / "dock_profile.rs",
         "/// Default internal handheld display connector (Odin handheld DSI panel).",
+        "// W24 physical output mode protocol.",
+    ) + _policy_span(
+        system_src / "dock_profile.rs",
+        "/// Resolution and refresh rate mode for a display.",
         "/// Per-connector saved display mode, scaling, and preferred PipeWire audio sink.",
     )
     dock_adapter = r"""
