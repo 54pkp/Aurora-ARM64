@@ -90,6 +90,7 @@ struct Chain {
     generation: u64,
     surface: (usize, VkSurfaceKHR),
     format: i32,
+    targets_known: bool,
 }
 #[derive(Clone, Copy, Debug)]
 struct Variant {
@@ -162,6 +163,9 @@ struct State {
     commands: HashMap<(usize, usize), Command>,
     binaries: HashSet<(usize, VkSemaphore)>,
     permits: HashMap<u64, HalfRatePermit>,
+    // An alternate was selected at the last pre-bind gate, before a driver call
+    // that may race with withdrawal. Arming or creating a variant alone is reversible.
+    started_recording: HashSet<u64>,
     retired_permits: HashSet<u64>,
     retired_launches: HashSet<u64>,
     signals: HashMap<(usize, VkSemaphore), Submission>,
@@ -174,13 +178,22 @@ impl State {
         self.permits.get(&permit.chain_generation) == Some(&permit)
     }
 
+    fn withdraw(&mut self, chain: u64) {
+        if let Some(permit) = self.permits.remove(&chain)
+            && self.started_recording.remove(&chain)
+        {
+            self.retired_permits.insert(chain);
+            self.retired_launches.insert(permit.launch_generation);
+        }
+    }
+
     fn retire(&mut self, dev: usize, swapchain: VkSwapchainKHR) {
         let Some(chain) = self.chains.remove(&(dev, swapchain)) else {
             return;
         };
         let id = chain.generation;
-        self.permits.remove(&id);
-        self.retired_permits.remove(&id);
+        self.withdraw(id);
+        self.retired_permits.remove(&id); // This WSI generation can never return.
         self.images.retain(|_, image| image.chain != id);
         self.views.retain(|_, target| target.chain != id);
         self.signals
@@ -188,8 +201,12 @@ impl State {
         self.evidence.retain(|e| e.permit.chain_generation != id);
     }
 
-    fn permit_live_for_recording(&self, permit: HalfRatePermit, connection: u64) -> bool {
-        permit.connection_generation == connection && self.live(permit)
+    fn reserve_recording(&mut self, permit: HalfRatePermit, connection: u64) -> bool {
+        if permit.connection_generation != connection || !self.live(permit) {
+            return false;
+        }
+        self.started_recording.insert(permit.chain_generation);
+        true
     }
 
     fn disable_device(&mut self, dev: usize) {
@@ -217,11 +234,7 @@ impl State {
             .filter_map(|(&id, p)| (p.connection_generation == connection).then_some(id))
             .collect();
         for id in ids {
-            if let Some(permit) = self.permits.remove(&id) {
-                self.retired_launches.insert(permit.launch_generation);
-            }
-            // Do not rearm this WSI generation, even with a new request ID.
-            self.retired_permits.insert(id);
+            self.withdraw(id);
         }
         self.signals
             .retain(|_, s| s.coverage.proof.permit.connection_generation != connection);
@@ -246,14 +259,14 @@ impl State {
         {
             return HalfRateAdmission::NextLaunchRequired;
         }
-        let Some((&(dev, _), _)) = self
+        let Some((&(dev, _), chain)) = self
             .chains
             .iter()
             .find(|(_, chain)| chain.generation == permit.chain_generation)
         else {
             return HalfRateAdmission::StaleOrUnknownChain;
         };
-        if self.application_vrs.contains(&dev)
+        if !chain.targets_known || self.application_vrs.contains(&dev)
             || self
                 .rates
                 .get(&dev)
@@ -264,7 +277,18 @@ impl State {
         }
         match self.permits.get(&permit.chain_generation) {
             Some(current) if *current != permit => HalfRateAdmission::NextLaunchRequired,
-            _ => {
+            Some(_) => HalfRateAdmission::Armed,
+            None => {
+                // Reuse an undrawn private variant only within its original device,
+                // connection, launch, output and WSI generation, after a newer grant.
+                for (&(d, _), variant) in &mut self.variants {
+                    let old = variant.permit;
+                    if d == dev && old.request_id < permit.request_id
+                        && (HalfRatePermit { request_id: permit.request_id, ..old }) == permit
+                    {
+                        variant.permit = permit;
+                    }
+                }
                 self.permits.insert(permit.chain_generation, permit);
                 HalfRateAdmission::Armed
             }
@@ -281,7 +305,7 @@ impl State {
         eligible: bool,
     ) {
         for &sem in waits.iter().chain(signals) {
-            self.signals.remove(&(dev, sem));
+            self.take_submit_edge(dev, sem);
         }
         if !eligible {
             return;
@@ -310,7 +334,8 @@ impl State {
             }
         }
         if let Some(coverage) = covered {
-            self.next_submit = self.next_submit.saturating_add(1);
+            let Some(sequence) = self.next_submit.checked_add(1) else { return };
+            self.next_submit = sequence;
             for &sem in signals {
                 if self.binaries.contains(&(dev, sem)) {
                     self.signals.insert(
@@ -324,6 +349,14 @@ impl State {
                 }
             }
         }
+    }
+
+    // One submit can signal several binary semaphores. A failed, ambiguous or
+    // wrong-image present consumes its proof too; an alias must not resurrect it.
+    fn take_submit_edge(&mut self, dev: usize, sem: VkSemaphore) -> Option<Submission> {
+        let edge = self.signals.remove(&(dev, sem))?;
+        self.signals.retain(|&(d, _), other| d != dev || other.sequence != edge.sequence);
+        Some(edge)
     }
 
     fn observe_present(
@@ -340,7 +373,7 @@ impl State {
         let mut chosen = None::<Submission>;
         let mut mixed = false;
         for &sem in waits {
-            let Some(s) = self.signals.remove(&(dev, sem)) else {
+            let Some(s) = self.take_submit_edge(dev, sem) else {
                 continue;
             };
             if s.queue != queue
@@ -364,8 +397,6 @@ impl State {
         {
             return;
         }
-        // A submit may have signaled multiple semaphores; never prove it twice.
-        self.signals.retain(|_, v| v.sequence != s.sequence);
         if self.evidence.len() == 128 {
             self.evidence.pop_front();
         }
@@ -395,6 +426,14 @@ pub(crate) fn install_permit(permit: HalfRatePermit) -> HalfRateAdmission {
     state().admit(permit)
 }
 
+pub(crate) fn permit_live(permit: HalfRatePermit) -> bool {
+    state().live(permit)
+}
+
+pub(crate) fn restart_required(launch: u64) -> bool {
+    state().retired_launches.contains(&launch)
+}
+
 pub(crate) fn revoke_permit(connection_generation: u64) {
     state().revoke(connection_generation);
 }
@@ -409,7 +448,7 @@ pub(crate) fn capabilities() -> Vec<HalfRateCapability> {
                 chain_generation: c.generation,
                 reported_2x1_sample_mask: rates.horizontal,
                 reported_1x2_sample_mask: rates.vertical,
-                supported: !s.application_vrs.contains(&dev) && rates.choose(SAMPLE_1).is_some(),
+                supported: c.targets_known && !s.application_vrs.contains(&dev) && rates.choose(SAMPLE_1).is_some(),
             }
         })
         .collect()
@@ -604,6 +643,13 @@ pub(super) fn forget_signals(dev: usize, result: VkResult) {
     device_result(dev, result);
 }
 
+// A reported hardware rate does not prove a usable target on this WSI
+// generation. Unknown or ambiguous image indices cannot produce a grant.
+fn known_image_indices(images: &[VkImage]) -> bool {
+    !images.is_empty() && images.iter().enumerate()
+        .all(|(index, image)| *image != 0 && !images[..index].contains(image))
+}
+
 pub(super) unsafe fn chain_created(
     device: VkDevice,
     dev: usize,
@@ -620,6 +666,7 @@ pub(super) unsafe fn chain_created(
                 generation,
                 surface,
                 format,
+                targets_known: false,
             },
         );
         if s.rates.get(&dev).and_then(|r| r.choose(SAMPLE_1)).is_none() {
@@ -656,17 +703,17 @@ pub(super) unsafe fn chain_created(
         {
             return;
         }
-        for (index, &image) in images[..count as usize].iter().enumerate() {
-            if image != 0 {
-                s.images.insert(
-                    (dev, image),
-                    Target {
-                        chain: generation,
-                        image_index: index as u32,
-                        format,
-                    },
-                );
-            }
+        let observed = &images[..count as usize];
+        if !known_image_indices(observed) {
+            return;
+        }
+        for (index, &image) in observed.iter().enumerate() {
+            s.images.insert((dev, image), Target {
+                chain: generation, image_index: index as u32, format,
+            });
+        }
+        if let Some(chain) = s.chains.get_mut(&(dev, swapchain)) {
+            chain.targets_known = true;
         }
         return;
     }
@@ -1266,7 +1313,9 @@ fn choose_draw(dev: usize, cb: VkCommandBuffer) -> Option<(VkPipeline, VkPipelin
 fn permit_live_for_recording(permit: HalfRatePermit) -> bool {
     // Return the boolean without retaining the registry lock across driver
     // calls (validation callbacks may reenter a different dispatch).
-    state().permit_live_for_recording(permit, crate::net::shared().connection_generation())
+    let session = crate::net::shared();
+    session.current_half_recording(permit)
+        && state().reserve_recording(permit, session.connection_generation())
 }
 
 fn draw_with(dev: usize, cb: VkCommandBuffer, nonempty: bool, draw: impl FnOnce()) {
@@ -1491,7 +1540,7 @@ pub(super) unsafe fn presented(
     }
     if info.swapchainCount != 1 || info.pSwapchains.is_null() || info.pImageIndices.is_null() {
         for sem in waits {
-            s.signals.remove(&(dev, *sem));
+            s.take_submit_edge(dev, *sem);
         }
         return;
     }
@@ -1698,6 +1747,7 @@ mod tests {
                 generation: 6,
                 surface: (1, 8),
                 format: 44,
+                targets_known: true,
             },
         );
         s.binaries.insert((1, 9));
@@ -1710,6 +1760,66 @@ mod tests {
         );
         assert_eq!(s.admit(permit), HalfRateAdmission::Armed);
         (s, permit, proof)
+    }
+
+    #[test]
+    fn w38_undrawn_grant_releases_and_only_its_exact_scope_variant_rearms() {
+        let (mut s, permit, _) = fixture();
+        let variant = Variant { pipeline: 888, format: 44, rate: Rate(2, 1), permit };
+        let other = HalfRatePermit { output_generation: 77, ..permit };
+        s.variants.insert((1, 88), variant);
+        s.variants.insert((1, 89), Variant { permit: other, ..variant });
+        s.variants.insert((2, 88), variant);
+        assert!(!s.reserve_recording(permit, 77)); // disconnected before the final bind gate
+        s.revoke(permit.connection_generation);
+        assert!(!s.live(permit));
+        assert!(!s.retired_launches.contains(&permit.launch_generation));
+        let fresh = HalfRatePermit { request_id: permit.request_id + 1, ..permit };
+        assert_eq!(s.admit(fresh), HalfRateAdmission::Armed);
+        assert_eq!(s.variants[&(1, 88)].permit, fresh);
+        assert_eq!(s.variants[&(1, 89)].permit, other);
+        assert_eq!(s.variants[&(2, 88)].permit, permit);
+        assert!(!s.reserve_recording(permit, fresh.connection_generation));
+        assert!(s.reserve_recording(fresh, fresh.connection_generation));
+        // Retirement may race the driver bind before post-draw evidence is stamped.
+        s.retire(1, 7);
+        assert!(s.retired_launches.contains(&fresh.launch_generation));
+        assert_eq!(s.admit(fresh), HalfRateAdmission::NextLaunchRequired);
+        assert!(s.evidence.is_empty());
+    }
+
+    #[test]
+    fn w38_missing_or_ambiguous_native_image_index_never_arms() {
+        for invalid in [&[][..], &[1, 0][..], &[9, 9][..]] {
+            assert!(!known_image_indices(invalid));
+        }
+        assert!(known_image_indices(&[3, 2]));
+        let (mut s, permit, _) = fixture();
+        s.revoke(permit.connection_generation);
+        s.chains.get_mut(&(1, 7)).unwrap().targets_known = false;
+        assert_eq!(s.admit(permit), HalfRateAdmission::Unsupported);
+        assert!(!s.live(permit));
+    }
+
+    #[test]
+    fn w38_rejected_present_or_intermediate_wait_consumes_all_submit_aliases() {
+        let (mut s, _, proof) = fixture();
+        s.binaries.insert((1, 12));
+        s.commands.get_mut(&(1, 10)).unwrap().stamp(proof);
+        let cb = 10 as VkCommandBuffer;
+        for (image, accepted) in [(1, false), (0, true)] {
+            s.observe_submit(1, 11, &[], &[cb], &[9, 12], true);
+            s.observe_present(1, 11, &[9], 7, image, accepted, 2);
+            s.observe_present(1, 11, &[12], 7, 1, true, 2);
+            assert!(s.evidence.is_empty());
+        }
+        s.observe_submit(1, 11, &[], &[cb], &[9, 12], true);
+        s.observe_submit(1, 11, &[9], &[], &[], false);
+        s.observe_present(1, 11, &[12], 7, 1, true, 2);
+        assert!(s.evidence.is_empty());
+        s.observe_submit(1, 11, &[], &[cb], &[9, 12], true);
+        s.observe_present(1, 11, &[9,12], 7, 1, true, 2);
+        assert_eq!(s.evidence.len(), 1);
     }
 
     #[test]
@@ -1785,6 +1895,8 @@ mod tests {
         let (mut s, permit, proof) = fixture();
         let cb = 10 as VkCommandBuffer;
         s.commands.get_mut(&(1, 10)).unwrap().stamp(proof);
+        // The real draw reserves rollback debt before calling the driver.
+        assert!(s.reserve_recording(permit, permit.connection_generation));
         s.observe_submit(1, 11, &[], &[cb], &[9], true);
         s.revoke(permit.connection_generation);
         assert_eq!(s.admit(permit), HalfRateAdmission::NextLaunchRequired);
@@ -1797,6 +1909,7 @@ mod tests {
                 generation: 66,
                 surface: (1, 8),
                 format: 44,
+                targets_known: true,
             },
         );
         assert_eq!(s.admit(permit), HalfRateAdmission::NextLaunchRequired);

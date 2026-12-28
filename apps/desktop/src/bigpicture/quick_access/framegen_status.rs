@@ -228,6 +228,9 @@ pub(super) struct LayerReport {
     // Cache ownership is always the current launch; legacy producers also need a trusted file window.
     launch: (model::AppId, u64),
     legacy: bool,
+    // Keep the remaining lifetime of the producer's timestamp on a
+    // monotonic clock. A backward wall-clock step cannot extend a live read.
+    sample_window: Option<(std::time::Instant, std::time::Instant)>,
     pub sgsr_active: Option<bool>,
     pub render_size: Option<(u32, u32)>,
     pub output_size: Option<(u32, u32)>,
@@ -237,6 +240,29 @@ pub(super) struct LayerReport {
 }
 
 impl LayerReport {
+    #[cfg(any(test, target_os = "linux"))]
+    fn seal_sample(
+        mut self,
+        stamp: std::time::SystemTime,
+        wall: std::time::SystemTime,
+        now: std::time::Instant,
+    ) -> Option<Self> {
+        let remaining = HUD_MAX_AGE.checked_sub(wall.duration_since(stamp).ok()?)?;
+        self.sample_window = Some((now, now.checked_add(remaining)?));
+        Some(self)
+    }
+
+    fn fresh_at(self, stamp: std::time::SystemTime, wall: std::time::SystemTime,
+        now: std::time::Instant) -> bool {
+        wall.duration_since(stamp).is_ok_and(|age| age <= HUD_MAX_AGE)
+            && match self.sample_window {
+                Some((sampled, expires)) => sampled <= now && now <= expires,
+                // In production only a successfully validated file read
+                // can publish runtime measurements.
+                None => cfg!(test),
+            }
+    }
+
     pub(super) fn upscale(self) -> crate::bigpicture::perf_hud_layout::UpscaleReadout {
         crate::bigpicture::perf_hud_layout::UpscaleReadout {
             active: self.sgsr_active, render: self.render_size, output: self.output_size,
@@ -247,7 +273,7 @@ impl LayerReport {
 #[cfg(any(test, target_os = "linux"))]
 pub(super) fn parse_layer_report(raw: &[u8], launch: (model::AppId, u64)) -> Option<LayerReport> {
     let (app, revision) = launch;
-    if app == 0 || raw.len() > 128 * 1024 { return None; }
+    if !valid_launch(&launch) || raw.len() > 128 * 1024 { return None; }
     let report: serde_json::Value = serde_json::from_slice(raw).ok()?;
     let expected = app.to_string();
     if report.get("app_id")?.as_str()? != expected.as_str() { return None; }
@@ -265,15 +291,21 @@ pub(super) fn parse_layer_report(raw: &[u8], launch: (model::AppId, u64)) -> Opt
             .then(|| (fps * 1000.0).round() as u32)
     };
     let fg = report.get("fg_active").and_then(|v| v.as_bool()) == Some(true);
+    // A still-loaded layer can be passing frames through. Its output FPS
+    // remains a real measurement, but a retained generation counter is not
+    // evidence of effective generation in bypass. Old producers omit the flag.
+    let generating = fg && matches!(report.get("passthrough_active").map(|v| v.as_bool()),
+        None | Some(Some(false)));
     let values = LayerReport {
         launch,
         legacy: producer_revision.is_none(),
+        sample_window: None,
         sgsr_active: report.get("sgsr_active").and_then(|v| v.as_bool()),
         render_size: size("render_width", "render_height"),
         output_size: size("output_width", "output_height"),
         native_mfps: rate("native_fps"),
         output_mfps: if fg { rate("output_fps") } else { None },
-        generated_count: if fg { report.get("actual_gen_frames").and_then(|v| v.as_u64()) } else { None },
+        generated_count: if generating { report.get("actual_gen_frames").and_then(|v| v.as_u64()) } else { None },
     };
     (values.native_mfps.is_some() || values.output_mfps.is_some() || values.generated_count.is_some()
         || values.sgsr_active.is_some()).then_some(values)
@@ -296,11 +328,16 @@ impl FrameGenSnapshot {
     pub(super) fn measured_for(
         &self, launch: Option<(model::AppId, u64)>, now: std::time::SystemTime,
     ) -> Option<LayerReport> {
-        let required = launch.filter(|(app, _)| *app != 0)?;
+        self.measured_at(launch, now, std::time::Instant::now())
+    }
+
+    fn measured_at(
+        &self, launch: Option<Launch>, wall: std::time::SystemTime, now: std::time::Instant,
+    ) -> Option<LayerReport> {
+        let required = launch.filter(valid_launch)?;
         let (recorded, report) = self.report?;
         (self.launch == Some(required) && report.launch == required
-            && now.duration_since(recorded).ok()? <= HUD_MAX_AGE)
-            .then_some(report)
+            && report.fresh_at(recorded, wall, now)).then_some(report)
     }
 
     /// Expiration is destructive: a clock correction or return to an old
@@ -311,6 +348,52 @@ impl FrameGenSnapshot {
         let current = self.measured_for(launch, now);
         if current.is_none() { self.report = None; }
         current
+    }
+
+    // Unlike the standalone HUD fallback, the QAM must not attribute an
+    // unversioned producer to a new visit or relaunch of the same AppID.
+    pub(super) fn take_qam_readout(
+        &mut self, launch: Launch, since: std::time::SystemTime, now: std::time::SystemTime,
+    ) -> Option<(std::time::SystemTime, LayerReport)> {
+        let report = self.take_current_readout(Some(launch), now)?;
+        let (stamp, _) = self.report?;
+        if report.legacy || stamp <= since {
+            self.report = None;
+            return None;
+        }
+        Some((stamp, report))
+    }
+}
+
+/// Observation of the producer counter within one live QAM visit, not a
+/// configuration toggle and not proof of a particular frame-gen pipeline.
+#[derive(Clone, Copy, Default)]
+pub(super) struct QamCounterWindow {
+    last: Option<(std::time::SystemTime, u64)>,
+    advancing: bool,
+}
+
+impl QamCounterWindow {
+    pub(super) fn observe(
+        &mut self, sample: Option<(std::time::SystemTime, LayerReport)>,
+    ) -> bool {
+        let Some((stamp, count)) = sample.and_then(|(t, r)| r.generated_count.map(|n| (t, n))) else {
+            *self = Self::default();
+            return false;
+        };
+        if let Some((previous, total)) = self.last {
+            if stamp < previous || (stamp == previous && count != total) {
+                self.advancing = false;
+                return false;
+            }
+            if stamp == previous {
+                return self.advancing;
+            }
+            self.advancing = count > total
+                && stamp.duration_since(previous).is_ok_and(|gap| gap <= HUD_MAX_AGE);
+        }
+        self.last = Some((stamp, count));
+        self.advancing
     }
 }
 
@@ -397,8 +480,9 @@ pub(super) fn read_layer_report(
     use std::io::Read;
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-    use std::time::SystemTime;
+    use std::time::{Instant, SystemTime};
 
+    if !valid_launch(&launch) { return None; }
     // Anchor both opens on file descriptors, do not follow links, and never
     // read pipes/devices or a sample written by another user or launch.
     let dir = OpenOptions::new().read(true)
@@ -428,7 +512,11 @@ pub(super) fn read_layer_report(
     let end = file.metadata().ok()?;
     if end.len() != m.len() || end.ctime() != m.ctime() || end.ctime_nsec() != m.ctime_nsec()
         || end.modified().ok()? != when { return None; }
-    Some((when, parse_current_file(&raw, launch, since, when, SystemTime::now())?))
+    let now = Instant::now();
+    let wall = SystemTime::now();
+    let report = parse_current_file(&raw, launch, since, when, wall)?
+        .seal_sample(when, wall, now)?;
+    Some((when, report))
 }
 
 /// A saved launch configuration is evidence of intent, not proof of a
@@ -576,6 +664,11 @@ impl TimingSample {
 
 /// Independent read-only HUD sampler. Nothing here reads the QAM snapshot.
 type Launch = (model::AppId, u64);
+
+fn valid_launch(&(app, revision): &Launch) -> bool {
+    app != 0 && revision != 0
+}
+
 const HUD_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3);
 const HUD_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -601,8 +694,8 @@ impl Observed {
 
     fn layer_for(self, launch: Launch, now: std::time::Instant, wall: std::time::SystemTime) -> Option<LayerReport> {
         self.current(launch, now).then_some(())?;
-        self.layer.filter(|(ts, r)| r.launch == launch
-            && wall.duration_since(*ts).is_ok_and(|age| age <= HUD_MAX_AGE)).map(|(_, r)| r)
+        self.layer.filter(|(ts, r)| r.launch == launch && r.fresh_at(*ts, wall, now))
+            .map(|(_, r)| r)
     }
 
     fn for_launch(self, launch: Launch, now: std::time::Instant, wall: std::time::SystemTime) -> StandaloneMetrics {
@@ -689,8 +782,9 @@ impl StandaloneHudSampler {
         use tokio::sync::oneshot::error::TryRecvError;
         use crate::bigpicture::perf_hud_layout::{HudObservation, stage_standalone_observation};
         stage_standalone_observation(ctx, None);
+        let launch = launch.filter(valid_launch);
         self.select_scope(launch, output_generation, read, std::time::SystemTime::now());
-        let Some(key) = launch.filter(|(id, _)| *id != 0) else { return StandaloneMetrics::default() };
+        let Some(key) = launch else { return StandaloneMetrics::default() };
         if !cfg!(target_os = "linux") { return StandaloneMetrics::default(); }
         let now = std::time::Instant::now();
         if let Some((rx, _)) = &mut self.pending {
@@ -935,7 +1029,7 @@ pub(super) fn layer_readouts(report: Option<LayerReport>) -> [String; 3] {
         r.generated_count.map_or_else(|| missing.to_owned(), |v| v.to_string())]
 }
 
-/// Only fields gated on the producer's explicit fg_active flag are positive evidence.
+/// Only producer evidence with generation enabled and not in pass-through is positive.
 /// A native-only sample is not proof that a saved request is effective.
 pub(super) fn observed_framegen(report: Option<LayerReport>) -> bool {
     // An active layer can present ordinary frames before it generates its
@@ -1074,6 +1168,38 @@ mod tests {
         }
         assert_eq!(parse_layer_report(bytes, (8, 3)), None);
         assert_eq!(parse_layer_report(bytes, (7, 4)), None);
+    }
+
+    #[test]
+    fn w37_readout_clock_correction_does_not_extend_a_sample() {
+        use std::time::{Duration, Instant, SystemTime};
+        let key = (7, 11);
+        let wall = SystemTime::UNIX_EPOCH + Duration::from_secs(90);
+        let mono = Instant::now();
+        let raw = br#"{"app_id":"7","launch_revision":11,"fg_active":true,"output_fps":119.3,"actual_gen_frames":19}"#;
+        let r = parse_layer_report(raw, key).unwrap()
+            .seal_sample(wall, wall + Duration::from_secs(4), mono).unwrap();
+        let cache = FrameGenSnapshot { launch: Some(key), report: Some((wall, r)), ..Default::default() };
+        let after_step = wall + Duration::from_secs(2);
+        assert_eq!(cache.measured_at(Some(key), after_step, mono + Duration::from_secs(1)), Some(r));
+        assert_eq!(cache.measured_at(Some(key), after_step, mono + Duration::from_millis(1001)), None);
+        assert_eq!(cache.measured_at(Some((8, 11)), after_step, mono), None);
+        assert_eq!(cache.measured_at(Some((7, 12)), after_step, mono), None);
+        assert_eq!(cache.measured_at(None, after_step, mono), None);
+        assert!(parse_layer_report(raw, (7, 0)).is_none());
+        assert!(parse_layer_report(br#"{"app_id":"7","native_fps":60}"#, (7, 0)).is_none());
+    }
+
+    #[test]
+    fn w37_passthrough_or_untyped_status_never_reuses_generated_counter() {
+        let key = (7, 11);
+        for (extra, expected) in [("", Some(19)), (",\"passthrough_active\":false", Some(19)),
+            (",\"passthrough_active\":true", None), (",\"passthrough_active\":\"false\"", None)] {
+            let raw = format!(r#"{{"app_id":"7","launch_revision":11,"fg_active":true,"native_fps":59.2,"output_fps":119.3,"actual_gen_frames":19,"multiplier":4{extra}}}"#);
+            let r = parse_layer_report(raw.as_bytes(), key).unwrap();
+            assert_eq!((r.native_mfps, r.output_mfps, r.generated_count), (Some(59200), Some(119300), expected));
+            assert_eq!(observed_framegen(Some(r)), expected.is_some());
+        }
     }
 
     #[test]

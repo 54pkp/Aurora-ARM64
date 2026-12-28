@@ -2009,6 +2009,7 @@ impl Drawer {
         game_levels: bool,
         shortcut_scope: Option<odin_layer::ShortcutBatteryScope>,
         bridge: Option<&Bridge>,
+        qam_window: Option<quick_access::NativeQamWindowScope>,
     ) -> bool {
         // An account change invalidates a game keyboard even while awaiting
         // EGL or a text commit. Ordinary menus retain their own focus.
@@ -2155,6 +2156,12 @@ impl Drawer {
         std::mem::swap(&mut bp.system, &mut root.system);
         bp.pads = root.pads;
         bp.playback = root.playback;
+        let hud_editor_current = sound_front && drawer_focus
+            && self.native_perf_birth.is_some_and(|(owner, epoch, id, revision)| {
+                (owner, epoch, Some(id), revision)
+                    == (app.state.steam_id, app.state.launch_epoch, app.state.playing, app.state.playing_revision)
+            });
+        bp.managed_game_hud_profile.begin_sheet(&root.managed_game_hud_profile, hud_editor_current);
         bp.decky_pending = root.decky_pending;
         if probe && self.keys.is_empty() && self.events.is_empty() && let Some(key) = self.ime.before_frame(bp) {
             self.keys.push(key);
@@ -2293,6 +2300,12 @@ impl Drawer {
                         }
                         let opened = drawer_open_timestamp(now, instant_menus);
                         bp.open_quick_access(ui.ctx(), quick_access::Section::System, opened);
+                        if bp.is_steam_skin()
+                            && let Some(tab) = quick_access::NativeQamWindowScope::recall(main, qam_window)
+                            && let Some(drawer) = bp.quick_access.as_mut()
+                        {
+                            drawer.restore_native_tab(tab);
+                        }
                         let after = native_drawer_side(bp.menu.is_some(), bp.quick_access.is_some());
                         if commit_drawer_open(&mut self.drawer_opened_at, before, after,
                             NativeDrawerSide::Qam, opened)
@@ -2359,6 +2372,12 @@ impl Drawer {
                     .then(|| qa_state::LayerLabels::begin(ui.ctx(), bp)).flatten();
                 let paint = quick_access::show_with_native_paint(bp, ui, &mut frame, screen);
                 qam_footer = paint.and_then(|paint| paint.footer_for(ui.ctx()));
+                if sound_front && drawer_focus
+                    && let Some(window) = qam_window
+                    && let Some(tab) = paint.and_then(|paint| paint.visible_tab(ui.ctx(), bp))
+                {
+                    window.remember(main, tab);
+                }
                 // A retired, covered or replaced drawer cannot publish the
                 // previous tab's witness or infer its page scale from picture s.
                 if qa_labels.is_some() && qa_qam_frontmost(bp, self.keyboard_focus) {
@@ -2456,6 +2475,7 @@ impl Drawer {
             }
         });
         std::mem::swap(&mut bp.system, &mut root.system);
+        root.managed_game_hud_profile.finish_sheet(&mut bp.managed_game_hud_profile);
         // A navigation/close/no-focus frame must not leave the last layer lease visible.
         if transitioned || qa_candidate.is_none() || !bp.active
             || bp.playback == Playback::Idle || self.keyboard_focus == Some(false) {
@@ -3665,6 +3685,14 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
     // admission and publication after Receive() later in this logic pass.
     let running_owner=(owner,login_epoch,game,playing_revision);
     let running_login = app.qam_identity_epochs().0;
+    let qam_active = app.bigpicture.active && !app.bigpicture.odin.paused
+        && !app.resume.as_ref().is_some_and(|m| m.has_pending());
+    let qam_window = quick_access::NativeQamWindowScope::current(main, app, qam_active);
+    // Retire across account/window/resume changes even if no drawer is opened.
+    let _ = quick_access::NativeQamWindowScope::recall(main, qam_window);
+    let hud_session = qam_active.then(||
+        quick_access::ManagedHudSession::current(app, app.bigpicture.playback)).flatten();
+    app.bigpicture.managed_game_hud_profile.begin_pass(hud_session);
     let bare=!app.demo && !app.exiting && app.bigpicture.active && app.state.online()
         && owner!=0 && login_epoch!=0 && playing_revision!=0
         && game.is_some_and(|id|app.bigpicture.playback==Playback::Steam(id))
@@ -4357,7 +4385,7 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
         let missing_ticket = !probe && !drawer.submitted && !drawer.closing && drawer.editor.is_none()
             && drawer.navigation.is_none() && matches!(playing, Playback::Steam(id) if app.state.playing == Some(id));
         let live = wait_for_capture || drawer.draw(main, &mut bp, app, &mut actions, probe, notice_now, game_levels,
-            shortcut_scope, layer.controller.as_ref());
+            shortcut_scope, layer.controller.as_ref(), qam_window);
         if missing_ticket && drawer.submitted {
             eprintln!("aurora-layer: native menu navigation unavailable reason=ticket");
         }
