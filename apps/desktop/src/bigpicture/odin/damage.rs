@@ -1,74 +1,15 @@
 //! Keep the current layer buffer attached when an idle egui wake produces
 //! exactly the same scene. Do not suppress animations, texture operations,
 //! custom callbacks, or the first buffer after a configure.
-use egui::{ClippedPrimitive, TextureId, TexturesDelta, epaint::Primitive};
+use egui::{ClippedPrimitive, TexturesDelta, epaint::Primitive};
 use std::sync::Arc;
 
 type Scene = Arc<[ClippedPrimitive]>;
 
-const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
-const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
-
-#[inline]
-fn fnv_write(hash: &mut u64, bytes: &[u8]) {
-    for &b in bytes {
-        *hash ^= u64::from(b);
-        *hash = hash.wrapping_mul(FNV_PRIME);
-    }
-}
-
-fn scene_hash(primitives: &[ClippedPrimitive], ppp: f32, label: Option<&'static str>) -> Option<u64> {
-    if !ppp.is_finite() {
-        return None;
-    }
-    let mut hash = FNV_OFFSET_BASIS;
-    fnv_write(&mut hash, &ppp.to_bits().to_le_bytes());
-    match label {
-        Some(text) => {
-            fnv_write(&mut hash, &[1]);
-            fnv_write(&mut hash, &(text.len() as u64).to_le_bytes());
-            fnv_write(&mut hash, text.as_bytes());
-        }
-        None => fnv_write(&mut hash, &[0]),
-    }
-    fnv_write(&mut hash, &(primitives.len() as u64).to_le_bytes());
-    for item in primitives {
-        let Primitive::Mesh(mesh) = &item.primitive else {
-            return None;
-        };
-        fnv_write(&mut hash, &item.clip_rect.min.x.to_bits().to_le_bytes());
-        fnv_write(&mut hash, &item.clip_rect.min.y.to_bits().to_le_bytes());
-        fnv_write(&mut hash, &item.clip_rect.max.x.to_bits().to_le_bytes());
-        fnv_write(&mut hash, &item.clip_rect.max.y.to_bits().to_le_bytes());
-        match mesh.texture_id {
-            TextureId::Managed(id) => {
-                fnv_write(&mut hash, &[0]);
-                fnv_write(&mut hash, &id.to_le_bytes());
-            }
-            TextureId::User(id) => {
-                fnv_write(&mut hash, &[1]);
-                fnv_write(&mut hash, &id.to_le_bytes());
-            }
-        }
-        fnv_write(&mut hash, &(mesh.indices.len() as u64).to_le_bytes());
-        for &idx in &mesh.indices {
-            fnv_write(&mut hash, &idx.to_le_bytes());
-        }
-        fnv_write(&mut hash, &(mesh.vertices.len() as u64).to_le_bytes());
-        for v in &mesh.vertices {
-            fnv_write(&mut hash, &v.pos.x.to_bits().to_le_bytes());
-            fnv_write(&mut hash, &v.pos.y.to_bits().to_le_bytes());
-            fnv_write(&mut hash, &v.uv.x.to_bits().to_le_bytes());
-            fnv_write(&mut hash, &v.uv.y.to_bits().to_le_bytes());
-            fnv_write(&mut hash, &[v.color.r(), v.color.g(), v.color.b(), v.color.a()]);
-        }
-    }
-    Some(hash)
-}
+const MAX_RETAINED_BYTES: usize = 2 * 1024 * 1024;
 
 struct LastScene {
     scene: Scene,
-    hash: u64,
     scale_bits: u32,
     label: Option<&'static str>,
 }
@@ -93,19 +34,41 @@ fn comparable(primitives: &[ClippedPrimitive]) -> bool {
         bytes = bytes
             .saturating_add(mesh.vertices.capacity() * size_of::<egui::epaint::Vertex>())
             .saturating_add(mesh.indices.capacity() * size_of::<u32>());
-        if bytes > 2 * 1024 * 1024 {
+        if bytes > MAX_RETAINED_BYTES {
             return false;
         }
     }
     true
 }
 
+// Match the former fingerprint and mesh equality without a full hash pass.
+// Keep signed zero and non-finite input behavior: NaN is never equivalent;
+// an infinite clip can still match the same infinite clip.
+#[inline]
+fn same_point(a: egui::Pos2, b: egui::Pos2) -> bool {
+    a.x.to_bits() == b.x.to_bits()
+        && a.y.to_bits() == b.y.to_bits()
+        && !a.x.is_nan()
+        && !a.y.is_nan()
+}
+
 fn equal(a: &[ClippedPrimitive], b: &[ClippedPrimitive]) -> bool {
     a.len() == b.len()
         && a.iter().zip(b).all(|(a, b)| {
-            a.clip_rect == b.clip_rect
-                && matches!((&a.primitive, &b.primitive),
-            (Primitive::Mesh(m), Primitive::Mesh(n)) if m == n)
+            if !same_point(a.clip_rect.min, b.clip_rect.min)
+                || !same_point(a.clip_rect.max, b.clip_rect.max)
+            {
+                return false;
+            }
+            let (Primitive::Mesh(a), Primitive::Mesh(b)) = (&a.primitive, &b.primitive) else {
+                return false;
+            };
+            a.texture_id == b.texture_id
+                && a.vertices.len() == b.vertices.len()
+                && a.indices == b.indices
+                && a.vertices.iter().zip(&b.vertices).all(|(a, b)| {
+                    a.color == b.color && same_point(a.pos, b.pos) && same_point(a.uv, b.uv)
+                })
         })
 }
 
@@ -131,12 +94,14 @@ impl Damage {
         label: Option<&'static str>,
         idle: bool,
     ) -> Option<Scene> {
-        let hash = scene_hash(&primitives, ppp, label);
+        // Only idle, texture-free candidates can be discarded. The prior
+        // retained scene bounds an exact comparison. Active candidates never
+        // scan vertex/index data here; idle ones can exit at first difference.
+        let scale_bits = ppp.to_bits();
         if idle
             && textures.is_empty()
-            && let (Some(hash), Some(last)) = (hash, &self.last)
-            && last.hash == hash
-            && last.scale_bits == ppp.to_bits()
+            && let Some(last) = &self.last
+            && last.scale_bits == scale_bits
             && last.label == label
             && equal(&last.scene, &primitives)
         {
@@ -144,18 +109,15 @@ impl Damage {
             { self.suppressed_frames = self.suppressed_frames.saturating_add(1); }
             return None;
         }
+        let retain = ppp.is_finite() && textures.free.is_empty() && comparable(&primitives);
         let scene: Scene = primitives.into();
         #[cfg(test)]
         { self.committed_frames = self.committed_frames.saturating_add(1); }
-        self.last = match hash {
-            Some(hash) if textures.free.is_empty() && comparable(&scene) => Some(LastScene {
-                scene: Arc::clone(&scene),
-                hash,
-                scale_bits: ppp.to_bits(),
-                label,
-            }),
-            _ => None,
-        };
+        self.last = retain.then(|| LastScene {
+            scene: Arc::clone(&scene),
+            scale_bits,
+            label,
+        });
         Some(scene)
     }
 }
@@ -163,7 +125,7 @@ impl Damage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use egui::{Color32, Pos2, Rect, epaint::Mesh};
+    use egui::{Color32, Pos2, Rect, TextureId, epaint::Mesh};
 
     fn square() -> Vec<ClippedPrimitive> {
         let clip = Rect::from_min_max(Pos2::ZERO, Pos2::new(32., 16.));
@@ -240,7 +202,79 @@ mod tests {
     }
 
     #[test]
-    fn zero_commit_idle_frame_deduplication_tracks_hash_and_texture_delta() {
+    fn w43_final_120hz_clip_frame_commits_once_then_stays_idle() {
+        let mut damage = Damage::default();
+        let textures = TexturesDelta::default();
+        // Synthetic 120 Hz ticks. The last visible rectangle changes even
+        // though the animation has just stopped requesting another frame.
+        for (tick, right, idle, commits) in [
+            (0_u64, 8.0, false, true),
+            (8_333, 16.0, false, true),
+            (16_666, 16.0, false, true),
+            (24_999, 32.0, true, true),
+            (33_332, 32.0, true, false),
+        ] {
+            let mut scene = square();
+            scene[0].clip_rect.max.x = right;
+            assert_eq!(
+                damage.prepare(scene, 1.5, &textures, Some("guide"), idle).is_some(),
+                commits,
+                "tick {tick} us",
+            );
+        }
+    }
+
+    #[test]
+    fn w43_oversized_mesh_is_submitted_without_becoming_the_idle_reference() {
+        let mut damage = Damage::default();
+        let textures = TexturesDelta::default();
+        assert!(damage.prepare(square(), 1., &textures, None, true).is_some());
+        let oversized = || {
+            let mut scene = square();
+            let Primitive::Mesh(mesh) = &mut scene[0].primitive else {
+                unreachable!()
+            };
+            // Over 2 MiB of indices alone, complete triangles using valid
+            // vertex indices. Old code hashed every index before this budget.
+            mesh.indices.resize(600_000, 0);
+            scene
+        };
+        assert!(damage.prepare(oversized(), 1., &textures, None, false).is_some());
+        assert!(damage.last.is_none());
+        assert!(damage.prepare(oversized(), 1., &textures, None, true).is_some());
+        assert!(damage.last.is_none());
+        assert!(damage.prepare(square(), 1., &textures, None, true).is_some());
+        assert!(damage.prepare(square(), 1., &textures, None, true).is_none());
+    }
+
+    #[test]
+    fn w43_exact_scene_equality_keeps_float_and_index_distinctions() {
+        let mut damage = Damage::default();
+        let textures = TexturesDelta::default();
+        let scene_with_x = |x| {
+            let mut scene = square();
+            let Primitive::Mesh(mesh) = &mut scene[0].primitive else {
+                unreachable!()
+            };
+            mesh.vertices[0].pos.x = x;
+            scene
+        };
+        assert!(damage.prepare(scene_with_x(0.0), 1., &textures, None, true).is_some());
+        assert!(damage.prepare(scene_with_x(-0.0), 1., &textures, None, true).is_some());
+        assert!(damage.prepare(scene_with_x(-0.0), 1., &textures, None, true).is_none());
+        let mut changed_index = scene_with_x(-0.0);
+        let Primitive::Mesh(mesh) = &mut changed_index[0].primitive else {
+            unreachable!()
+        };
+        mesh.indices[0] = (mesh.indices[0] + 1) % mesh.vertices.len() as u32;
+        assert!(damage.prepare(changed_index, 1., &textures, None, true).is_some());
+        for _ in 0..2 {
+            assert!(damage.prepare(scene_with_x(f32::NAN), 1., &textures, None, true).is_some());
+        }
+    }
+
+    #[test]
+    fn zero_commit_idle_frame_deduplication_checks_exact_mesh_and_texture_delta() {
         let mut d = Damage::default();
         let t = TexturesDelta::default();
         // First frame commits once.
@@ -256,7 +290,7 @@ mod tests {
         assert_eq!(d.committed_frames, 1);
         assert_eq!(d.suppressed_frames, 10);
 
-        // UV or texture_id mutation changes hash and forces a commit.
+        // UV or texture identity changes force a commit.
         let mut uv_changed = square();
         let Primitive::Mesh(mesh) = &mut uv_changed[0].primitive else {
             unreachable!()
