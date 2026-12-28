@@ -17,7 +17,7 @@
 use egui::load::{Bytes, BytesLoadResult, BytesLoader, BytesPoll, LoadError, TextureLoader as _};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
@@ -29,6 +29,11 @@ const FRESH_FOR: Duration = Duration::from_secs(3 * 24 * 60 * 60);
 const MAX_BYTES: u64 = 512 * 1024 * 1024;
 /// Downloads at once (Steam's CDN drops connections when flooded).
 const PARALLEL: usize = 8;
+/// Bound the whole admitted lifecycle, not only HTTP after the disk probe.
+/// Deferred sources do not keep entries, tasks, or per-request staging data.
+const MAX_LOAD_JOBS: usize = 64;
+const DISK_PARALLEL: usize = 4;
+const LOAD_RETRY: Duration = Duration::from_millis(96);
 /// High watermark for simultaneously retained GPU texture bytes (96 MiB).
 const MAX_TEXTURE_BYTES: usize = 96 * 1024 * 1024;
 /// Low watermark target when trimming over [`MAX_TEXTURE_BYTES`] (72 MiB)
@@ -140,7 +145,7 @@ fn maybe_schedule_trim(rt: &tokio::runtime::Handle, dir: &PathBuf) {
 #[derive(Clone)]
 enum Entry {
     Pending,
-    Ready(Bytes, Option<String>, std::time::Instant),
+    Ready(Bytes, Option<String>, std::time::Instant, ArtworkHeader),
     /// `disk_cached`: true for persistent 403/404/410 `.missing` markers; false
     /// for transient failures that should auto-retry after `FAILED_TTL`.
     Failed { err: String, at: std::time::Instant, disk_cached: bool },
@@ -159,6 +164,8 @@ pub struct ImageCache {
     http: Option<reqwest::Client>,
     trusted_http: TrustedHttpsClient,
     slots: Arc<tokio::sync::Semaphore>,
+    disk_slots: Arc<tokio::sync::Semaphore>,
+    admitted: Arc<tokio::sync::Semaphore>,
     entries: Arc<Mutex<HashMap<String, Entry>>>,
     /// Monotonic generation bumped on `forget_all()` (including `trim_for_game_launch`)
     /// so in-flight async tasks from before the trim cannot repopulate RAM or wake egui.
@@ -185,9 +192,22 @@ pub fn size() -> u64 {
 /// Delete every saved picture (Settings → Storage).
 pub fn clear(ctx: &egui::Context) {
     let d = dir();
-    let _ = std::fs::remove_dir_all(&d);
-    let _ = std::fs::create_dir_all(&d);
+    // Invalidate local pending publication before removing the disk files.
     ctx.forget_all_images();
+    with_retired_disk_loads(&d, || {
+        let _ = std::fs::remove_dir_all(&d);
+        let _ = std::fs::create_dir_all(&d);
+    });
+}
+
+/// Multiple contexts share cache paths. No old ticket may commit during or
+/// after a clear; a newly registered ticket waits for the disk boundary.
+fn with_retired_disk_loads<T>(dir: &Path, clear: impl FnOnce() -> T) -> T {
+    let mut disk = lock_unpoisoned(&DISK_LOADS);
+    disk.retain(|path, _| !path.starts_with(dir));
+    let output = clear();
+    drop(disk);
+    output
 }
 
 /// Release in-memory GPU textures, decoded images, and cached bytes before
@@ -247,6 +267,8 @@ impl ImageCache {
             http,
             trusted_http,
             slots: Arc::new(tokio::sync::Semaphore::new(PARALLEL)),
+            disk_slots: Arc::new(tokio::sync::Semaphore::new(DISK_PARALLEL)),
+            admitted: Arc::new(tokio::sync::Semaphore::new(MAX_LOAD_JOBS)),
             entries: Default::default(),
             generation: Arc::new(AtomicU64::new(0)),
             live_loads: Default::default(),
@@ -293,7 +315,7 @@ fn insert_cache_entry(
     now: std::time::Instant,
 ) {
     let entry = match entry {
-        Entry::Ready(bytes, _, _) if bytes.len() > MAX_READY_BYTES =>
+        Entry::Ready(bytes, _, _, _) if bytes.len() > MAX_READY_BYTES =>
             Entry::Failed { err: "image exceeds Ready byte budget".into(), at: now, disk_cached: false },
         entry => entry,
     };
@@ -331,11 +353,11 @@ fn evict_ready_lru(
     max_bytes: usize,
     max_entries: usize,
 ) {
-    map.retain(|_, entry| !matches!(entry, Entry::Ready(bytes, _, _) if bytes.len() > max_bytes));
+    map.retain(|_, entry| !matches!(entry, Entry::Ready(bytes, _, _, _) if bytes.len() > max_bytes));
     let mut ready_bytes = 0usize;
     let mut ready_count = 0usize;
     for v in map.values() {
-        if let Entry::Ready(b, _, _) = v {
+        if let Entry::Ready(b, _, _, _) = v {
             ready_bytes = ready_bytes.saturating_add(b.len());
             ready_count += 1;
         }
@@ -348,7 +370,7 @@ fn evict_ready_lru(
     let mut oldest: Vec<(std::time::Instant, usize, String)> = map
         .iter()
         .filter_map(|(k, v)| match v {
-            Entry::Ready(b, _, at) if keep_uri != Some(k.as_str()) => Some((*at, b.len(), k.clone())),
+            Entry::Ready(b, _, at, _) if keep_uri != Some(k.as_str()) => Some((*at, b.len(), k.clone())),
             _ => None,
         })
         .collect();
@@ -375,30 +397,71 @@ fn localized_art_sources(uri: &str) -> Option<(&'static str, Vec<String>)> {
     Some((slot, sources))
 }
 
-fn accepts_artwork(slot: &str, bytes: &[u8]) -> bool {
-    let Ok(format) = image::guess_format(bytes) else { return false };
-    if !matches!(slot, "library_600x900.jpg" | "header.jpg") {
-        return true;
-    }
-    // Check the source dimensions, not the texture after the cover resize.
-    // Real card art with a misleading slot filename is still a miss.
-    image::ImageReader::with_format(std::io::Cursor::new(bytes), format)
-        .into_dimensions()
-        .is_ok_and(|(w, h)| w != 0 && h != 0 && w <= 8192 && h <= 8192
-            && match slot {
-                "header.jpg" => w > h && h <= 4096,
-                _ => w < h,
-            })
+/// Header observation belongs to the exact encoded byte generation. Do it
+/// once on the blocking worker, not again at 120 Hz for every sized cover.
+#[derive(Clone, Copy, Default)]
+struct ArtworkHeader {
+    recognized: bool,
+    dimensions: Option<(u32, u32)>,
 }
 
-fn load_first_art(slot: &str, sources: &[String], mut load: impl FnMut(&str) -> BytesLoadResult) -> BytesLoadResult {
+impl ArtworkHeader {
+    fn inspect(bytes: &[u8]) -> Self {
+        let Ok(format) = image::guess_format(bytes) else { return Self::default() };
+        Self {
+            recognized: true,
+            dimensions: image::ImageReader::with_format(std::io::Cursor::new(bytes), format)
+                .into_dimensions().ok(),
+        }
+    }
+
+    fn accepts(self, slot: &str) -> bool {
+        self.recognized && (!matches!(slot, "library_600x900.jpg" | "header.jpg")
+            || self.dimensions.is_some_and(|(w, h)| w != 0 && h != 0 && w <= 8192 && h <= 8192
+                && match slot {
+                    "header.jpg" => w > h && h <= 4096,
+                    _ => w < h,
+                }))
+    }
+}
+
+#[cfg(test)]
+fn accepts_artwork(slot: &str, bytes: &[u8]) -> bool {
+    ArtworkHeader::inspect(bytes).accepts(slot)
+}
+
+fn ready_art_header(map: &HashMap<String, Entry>, uri: &str, bytes: &Bytes) -> Option<ArtworkHeader> {
+    let Entry::Ready(current, _, _, header) = map.get(uri)? else { return None };
+    // Both Arcs are live: no copying, hashing, or scanning megabytes on UI.
+    std::ptr::eq(current.as_ref(), bytes.as_ref()).then_some(*header)
+}
+
+#[cfg(test)]
+fn load_first_art(slot: &str, sources: &[String], load: impl FnMut(&str) -> BytesLoadResult) -> BytesLoadResult {
+    load_first_art_checked(sources, load, |_, bytes| Some(accepts_artwork(slot, bytes)))
+}
+
+fn load_first_art_checked(
+    sources: &[String],
+    mut load: impl FnMut(&str) -> BytesLoadResult,
+    mut validate: impl FnMut(&str, &Bytes) -> Option<bool>,
+) -> BytesLoadResult {
     let mut last_missing = LoadError::NotSupported;
     let mut retryable = None;
     for url in sources {
         match load(url) {
-            Ok(BytesPoll::Ready { ref bytes, .. }) if !accepts_artwork(slot, &bytes[..]) => {
-                // An error document or wrong-shaped card body is a miss.
-                retryable.get_or_insert_with(|| LoadError::Loading("invalid artwork bytes".into()));
+            Ok(result @ BytesPoll::Ready { .. }) => {
+                let BytesPoll::Ready { ref bytes, .. } = result else { unreachable!() };
+                match validate(url, bytes) {
+                    Some(true) => return Ok(result),
+                    Some(false) => {
+                        // An error document or wrong-shaped body is a miss.
+                        retryable.get_or_insert_with(|| LoadError::Loading("invalid artwork bytes".into()));
+                    }
+                    // A concurrent replacement/eviction cannot lend its header
+                    // to old bytes or send an old image into the decoder.
+                    None => return Ok(BytesPoll::Pending { size: None }),
+                }
             }
             // Wait for a preferred in-flight candidate before trying lower priority.
             Ok(result) => return Ok(result),
@@ -425,7 +488,11 @@ impl BytesLoader for ImageCache {
         if let Some((slot, sources)) = localized_art_sources(uri) {
             // Cache successful bytes and failures under the actual URL, never
             // under the locale alias (fallback must not poison the primary).
-            return load_first_art(slot, &sources, |source| self.load(ctx, source));
+            return load_first_art_checked(&sources, |source| self.load(ctx, source), |source, bytes| {
+                let header = ready_art_header(&lock_unpoisoned(&self.entries), source, bytes);
+                if header.is_none() { ctx.request_repaint_after(LOAD_RETRY); }
+                header.map(|header| header.accepts(slot))
+            });
         }
         let cached = uri.strip_prefix(CACHED_ART_PREFIX);
         let source = cached.unwrap_or(uri);
@@ -433,14 +500,20 @@ impl BytesLoader for ImageCache {
         if !(source.starts_with("https://") || source.starts_with("http://")) {
             return Err(LoadError::NotSupported);
         }
-        let (trusted_cdn, load_epoch, ticket, path) = {
+        let (trusted_cdn, load_epoch, ticket, path, admission) = {
             let now = std::time::Instant::now();
             let mut map = lock_unpoisoned(&self.entries);
             let mut expired_failed = false;
             if let Some(e) = map.get_mut(uri) {
                 match e {
-                    Entry::Pending => return Ok(BytesPoll::Pending { size: None }),
-                    Entry::Ready(bytes, mime, at) => {
+                    Entry::Pending => {
+                        if lock_unpoisoned(&self.live_loads).get(uri).and_then(Weak::upgrade).is_some() {
+                            return Ok(BytesPoll::Pending { size: None });
+                        }
+                        // A retired/aborted task cannot leave a permanent Pending.
+                        expired_failed = true;
+                    },
+                    Entry::Ready(bytes, mime, at, _) => {
                         *at = now;
                         return Ok(BytesPoll::Ready { size: None, bytes: bytes.clone(), mime: mime.clone() });
                     }
@@ -460,6 +533,12 @@ impl BytesLoader for ImageCache {
             if expired_failed {
                 map.remove(uri);
             }
+            let Ok(admission) = Arc::clone(&self.admitted).try_acquire_owned() else {
+                // No Pending entry or task for an unadmitted URI. Visible
+                // demand can retry; already Ready/Pending is still a cache hit.
+                ctx.request_repaint_after(LOAD_RETRY);
+                return Ok(BytesPoll::Pending { size: None });
+            };
             let parsed = match validate_image_url(source) {
                 Ok(u) => u,
                 Err(err) => {
@@ -477,7 +556,7 @@ impl BytesLoader for ImageCache {
             let path = self.dir.join(Self::key(source));
             let ticket = FetchTicket::register(&self.live_loads, uri, (!cache_only).then(|| path.clone()));
             map.insert(uri.to_string(), Entry::Pending);
-            (is_trusted_https_steam_cdn_url(&parsed), epoch, ticket, path)
+            (is_trusted_https_steam_cdn_url(&parsed), epoch, ticket, path, admission)
         };
         let (uri, ctx) = (uri.to_string(), ctx.clone());
         let cache_dir = self.dir.clone();
@@ -486,13 +565,15 @@ impl BytesLoader for ImageCache {
         } else {
             (self.http.clone(), None)
         };
-        let (slots, entries, generation, rt_handle) = (
+        let (slots, disk_slots, entries, generation, rt_handle) = (
             self.slots.clone(),
+            self.disk_slots.clone(),
             self.entries.clone(),
             self.generation.clone(),
             self.rt.clone(),
         );
         self.rt.spawn(async move {
+            let _admission = admission; // survives forget until this task actually stops
             let done = |e: Entry| {
                 let mut map = lock_unpoisoned(&entries);
                 if generation.load(Ordering::Acquire) != load_epoch || !ticket.active() {
@@ -509,13 +590,16 @@ impl BytesLoader for ImageCache {
             // pictures never stall network / Steam CM tasks.
             let probe_path = path.clone();
             enum DiskHit {
-                Fresh(Vec<u8>, Option<String>),
-                Stale(Vec<u8>, Meta),
+                Fresh(Vec<u8>, Option<String>, ArtworkHeader),
+                Stale(Vec<u8>, Meta, ArtworkHeader),
                 KnownMissing(String),
                 Oversize,
                 Miss,
             }
+            let Ok(disk_slot) = disk_slots.acquire_owned().await else { return };
+            if generation.load(Ordering::Acquire) != load_epoch || !ticket.active() { return; }
             let disk = tokio::task::spawn_blocking(move || {
+                let _disk_slot = disk_slot;
                 use std::io::Read as _;
                 if let Ok(file) = std::fs::File::open(&probe_path) {
                     let mut bytes = Vec::new();
@@ -526,10 +610,11 @@ impl BytesLoader for ImageCache {
                         return DiskHit::Oversize;
                     }
                     let meta = read_meta(&probe_path);
+                    let header = ArtworkHeader::inspect(&bytes);
                     if cache_only || age(&probe_path).is_some_and(|a| a < FRESH_FOR) {
-                        DiskHit::Fresh(bytes, meta.mime)
+                        DiskHit::Fresh(bytes, meta.mime, header)
                     } else {
-                        DiskHit::Stale(bytes, meta)
+                        DiskHit::Stale(bytes, meta, header)
                     }
                 } else {
                     let missing = probe_path.with_extension("missing");
@@ -545,17 +630,17 @@ impl BytesLoader for ImageCache {
             .unwrap_or(DiskHit::Miss);
 
             let (has_saved, meta) = match disk {
-                DiskHit::Fresh(bytes, mime) => {
-                    done(Entry::Ready(Bytes::from(bytes), mime, std::time::Instant::now()));
+                DiskHit::Fresh(bytes, mime, header) => {
+                    done(Entry::Ready(Bytes::from(bytes), mime, std::time::Instant::now(), header));
                     return;
                 }
                 DiskHit::KnownMissing(status) => {
                     done(Entry::Failed { err: format!("HTTP {}", status.trim()), at: std::time::Instant::now(), disk_cached: true });
                     return;
                 }
-                DiskHit::Stale(bytes, meta) => {
+                DiskHit::Stale(bytes, meta, header) => {
                     let mime = meta.mime.clone();
-                    done(Entry::Ready(Bytes::from(bytes), mime, std::time::Instant::now()));
+                    done(Entry::Ready(Bytes::from(bytes), mime, std::time::Instant::now(), header));
                     (true, meta)
                 }
                 DiskHit::Oversize if cache_only => {
@@ -632,8 +717,9 @@ impl BytesLoader for ImageCache {
                             let write_path = path.clone();
                             let permit = Arc::clone(&ticket);
                             let disk_bytes = shared.clone();
-                            let stored = tokio::task::spawn_blocking(move || {
-                                if !permit.active() { return false; }
+                            let publication = tokio::task::spawn_blocking(move || {
+                                if !permit.active() { return None; }
+                                let header = ArtworkHeader::inspect(&disk_bytes);
                                 if let Some(parent) = write_path.parent() {
                                     let _ = std::fs::create_dir_all(parent);
                                 }
@@ -649,10 +735,14 @@ impl BytesLoader for ImageCache {
                                     true
                                 }) == Some(true);
                                 if !committed { let _ = std::fs::remove_file(tmp); }
-                                committed
-                            }).await.unwrap_or(false);
-                            if stored { maybe_schedule_trim(&rt_handle, &cache_dir); }
-                            done(Entry::Ready(shared, mime, std::time::Instant::now()));
+                                Some((committed, header))
+                            }).await.ok().flatten();
+                            if let Some((stored, header)) = publication {
+                                if stored { maybe_schedule_trim(&rt_handle, &cache_dir); }
+                                done(Entry::Ready(shared, mime, std::time::Instant::now(), header));
+                            } else if !has_saved {
+                                done(Entry::Failed { err: "image preparation retired".into(), at: std::time::Instant::now(), disk_cached: false });
+                            }
                         }
                         Ok(_) if !has_saved => done(Entry::Failed {
                             err: "image exceeds Ready byte budget".into(), at: std::time::Instant::now(), disk_cached: false,
@@ -718,17 +808,18 @@ impl BytesLoader for ImageCache {
     fn byte_size(&self) -> usize {
         lock_unpoisoned(&self.entries)
             .values()
-            .map(|e| if let Entry::Ready(b, _, _) = e { b.len() } else { 0 })
+            .map(|e| if let Entry::Ready(b, _, _, _) = e { b.len() } else { 0 })
             .sum()
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct TextureUse {
     last_used: std::time::Instant,
     last_pass: u64,
     last_seq: u64,
     linear_id: Option<egui::TextureId>,
+    handles: HashSet<egui::TextureId>,
 }
 
 #[derive(Default)]
@@ -750,7 +841,7 @@ impl TextureLru {
                 entry.last_seq = seq;
             }
             None => {
-                self.used.insert(uri.to_owned(), TextureUse { last_used: now, last_pass: pass, last_seq: seq, linear_id: None });
+                self.used.insert(uri.to_owned(), TextureUse { last_used: now, last_pass: pass, last_seq: seq, linear_id: None, handles: HashSet::new() });
             }
         }
     }
@@ -763,8 +854,10 @@ impl TextureLru {
         id: egui::TextureId,
     ) {
         self.touch(uri, now);
+        let entry = self.used.get_mut(uri).expect("touched entry");
+        entry.handles.insert(id);
         if options == egui::TextureOptions::LINEAR {
-            self.used.get_mut(uri).expect("touched entry").linear_id = Some(id);
+            entry.linear_id = Some(id);
         }
     }
 
@@ -778,8 +871,26 @@ impl TextureLru {
         true
     }
 
-    fn remove_if_unused(&mut self, uri: &str, active_pass: u64) -> bool {
-        self.used.get(uri).is_some_and(|u| u.last_pass < active_pass) && self.remove(uri)
+    fn remove_if_unused(&mut self, uri: &str, active_pass: u64) -> Option<usize> {
+        if !self.used.get(uri).is_some_and(|u| u.last_pass < active_pass) { return None; }
+        self.used.remove(uri).map(|u| u.handles.len().max(1))
+    }
+
+    // DefaultTextureLoader holds multiple option/SVG bucket handles per URI.
+    // Count actual live handles, not just its primary string groups.
+    fn handle_count(&self) -> usize {
+        self.used.values().map(|u| u.handles.len().max(1)).sum()
+    }
+
+    fn prune_released(&mut self, manager: &egui::epaint::textures::TextureManager) {
+        self.used.retain(|_, entry| {
+            let had_handles = !entry.handles.is_empty();
+            entry.handles.retain(|id| manager.meta(*id).is_some());
+            if entry.linear_id.is_some_and(|id| !entry.handles.contains(&id)) {
+                entry.linear_id = None;
+            }
+            !had_handles || !entry.handles.is_empty()
+        });
     }
 
     fn remove(&mut self, uri: &str) -> bool {
@@ -790,6 +901,7 @@ impl TextureLru {
         self.used.clear();
     }
 
+    #[cfg(test)]
     fn len(&self) -> usize {
         self.used.len()
     }
@@ -851,6 +963,7 @@ struct UnloadUnused {
     /// When and on which pass each loaded texture was last asked for.
     lru: Mutex<TextureLru>,
     last_sweep: Mutex<Option<std::time::Instant>>,
+    manager: Option<Weak<egui::epaint::mutex::RwLock<egui::epaint::textures::TextureManager>>>,
 }
 
 fn bounded_texture_loader_key() -> egui::Id {
@@ -858,7 +971,9 @@ fn bounded_texture_loader_key() -> egui::Id {
 }
 
 pub(crate) fn install_bounded_texture_loader(ctx: &egui::Context) {
-    let cache = Arc::new(UnloadUnused::default());
+    let cache = Arc::new(UnloadUnused {
+        manager: Some(Arc::downgrade(&ctx.tex_manager())), ..Default::default()
+    });
     ctx.data_mut(|d| d.insert_temp(bounded_texture_loader_key(), cache.clone()));
     ctx.add_texture_loader(cache);
 }
@@ -932,9 +1047,14 @@ impl UnloadUnused {
         // (never delayed up to 1s by the periodic sweep throttle).
         let over_bytes = self.inner.byte_size() > MAX_TEXTURE_BYTES;
         let (active_pass, stale, over_entries) = {
+            // The inner loader may have released stale size buckets in
+            // end_pass. Prune with the real texture manager before counting.
+            let manager = self.manager.as_ref().and_then(Weak::upgrade);
+            let manager = manager.as_ref().map(|m| m.read());
             let mut lru = lock_unpoisoned(&self.lru);
+            if let Some(manager) = manager.as_ref() { lru.prune_released(manager); }
             let mut last = lock_unpoisoned(&self.last_sweep);
-            let over_entries = lru.len() > MAX_TEXTURE_ENTRIES;
+            let over_entries = lru.handle_count() > MAX_TEXTURE_ENTRIES;
             let due = last.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(1));
             if !due && !over_entries && !over_bytes {
                 lru.current_pass = pass_index.saturating_add(1);
@@ -942,7 +1062,7 @@ impl UnloadUnused {
             }
             *last = Some(now);
             let (active_pass, stale) = lru.finish_pass_and_take_expired(now, pass_index, UNUSED_FOR);
-            let still_over = lru.len() > MAX_TEXTURE_ENTRIES;
+            let still_over = lru.handle_count() > MAX_TEXTURE_ENTRIES;
             (active_pass, stale, still_over)
         };
         for uri in stale {
@@ -951,7 +1071,7 @@ impl UnloadUnused {
         if over_entries || self.inner.byte_size() > MAX_TEXTURE_BYTES {
             let (candidates, mut lru_len) = {
                 let lru = lock_unpoisoned(&self.lru);
-                (lru.lru_candidates(active_pass), lru.len())
+                (lru.lru_candidates(active_pass), lru.handle_count())
             };
             for uri in candidates {
                 let over_cap = lru_len > TARGET_TEXTURE_ENTRIES
@@ -959,8 +1079,8 @@ impl UnloadUnused {
                 if !over_cap {
                     break;
                 }
-                if lock_unpoisoned(&self.lru).remove_if_unused(&uri, active_pass) {
-                    lru_len = lru_len.saturating_sub(1);
+                if let Some(count) = lock_unpoisoned(&self.lru).remove_if_unused(&uri, active_pass) {
+                    lru_len = lru_len.saturating_sub(count);
                     self.inner.forget(&uri);
                 }
             }
@@ -1543,6 +1663,8 @@ mod tests {
             http: build_restricted_http_client(reqwest::Client::builder().user_agent("invalid\nheader")),
             trusted_http: TrustedHttpsClient { client: None, proxy: None },
             slots: Arc::new(tokio::sync::Semaphore::new(PARALLEL)),
+            disk_slots: Arc::new(tokio::sync::Semaphore::new(DISK_PARALLEL)),
+            admitted: Arc::new(tokio::sync::Semaphore::new(MAX_LOAD_JOBS)),
             entries: Default::default(),
             generation: Arc::new(AtomicU64::new(0)),
             live_loads: Default::default(),
@@ -1563,7 +1685,7 @@ mod tests {
                        !matches!(map.get(saved), Some(Entry::Pending)) {
                         assert!(matches!(map.get(missing), Some(Entry::Failed { err, disk_cached: false, .. })
                             if err == "restricted image client unavailable"));
-                        assert!(matches!(map.get(saved), Some(Entry::Ready(bytes, _, _))
+                        assert!(matches!(map.get(saved), Some(Entry::Ready(bytes, _, _, _))
                             if bytes.as_ref() == b"cached artwork"));
                         break;
                     }
@@ -1702,6 +1824,112 @@ mod tests {
     }
 
     #[test]
+    fn w36_admission_is_bounded_and_generation_retirement_never_frees_running_budget_early() {
+        // A current-thread runtime is never driven: admitted futures cannot
+        // perform disk/network work, but actual load admission does run.
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let ctx = egui::Context::default();
+        let cache = ImageCache {
+            dir: PathBuf::from("w36-synthetic-admission-no-disk"),
+            rt: rt.handle().clone(), http: None,
+            trusted_http: TrustedHttpsClient { client: None, proxy: None },
+            slots: Arc::new(tokio::sync::Semaphore::new(PARALLEL)),
+            disk_slots: Arc::new(tokio::sync::Semaphore::new(DISK_PARALLEL)),
+            admitted: Arc::new(tokio::sync::Semaphore::new(MAX_LOAD_JOBS)),
+            entries: Default::default(), generation: Arc::new(AtomicU64::new(0)),
+            live_loads: Default::default(),
+        };
+        let src = |i| format!("https://example.test/w36-fixture/{i}.jpg");
+        for i in 0..MAX_LOAD_JOBS*3 {
+            assert!(matches!(cache.load(&ctx,&src(i)).unwrap(),BytesPoll::Pending{..}));
+        }
+        assert_eq!(lock_unpoisoned(&cache.entries).len(),MAX_LOAD_JOBS);
+        assert_eq!(lock_unpoisoned(&cache.live_loads).len(),MAX_LOAD_JOBS);
+        assert_eq!(cache.admitted.available_permits(),0);
+        // Same URI across multiple size demands is one admission.
+        for _ in 0..20 { assert!(matches!(cache.load(&ctx,&src(0)).unwrap(),BytesPoll::Pending{..})); }
+        assert_eq!(lock_unpoisoned(&cache.entries).len(),MAX_LOAD_JOBS);
+        // Saturation never hides an already-ready source or retries a known miss.
+        let ready=src(MAX_LOAD_JOBS*3+1);
+        let missing=src(MAX_LOAD_JOBS*3+2);
+        let bytes=Bytes::from(vec![1u8]);
+        let now=std::time::Instant::now();
+        {
+            let mut map=lock_unpoisoned(&cache.entries);
+            map.insert(ready.clone(),Entry::Ready(bytes.clone(),None,now,ArtworkHeader::default()));
+            map.insert(missing.clone(),Entry::Failed{err:"HTTP 404 fixture".into(),at:now,disk_cached:true});
+        }
+        assert!(matches!(cache.load(&ctx,&ready).unwrap(),BytesPoll::Ready{bytes:b,..}
+            if std::ptr::eq(b.as_ref(),bytes.as_ref())));
+        assert!(matches!(cache.load(&ctx,&missing),Err(LoadError::Loading(e)) if e=="HTTP 404 fixture"));
+        assert_eq!(cache.admitted.available_permits(),0);
+        cache.forget_all();
+        assert!(lock_unpoisoned(&cache.entries).is_empty());
+        assert!(matches!(cache.load(&ctx,&src(0)).unwrap(),BytesPoll::Pending{..}));
+        assert!(lock_unpoisoned(&cache.entries).is_empty(),"old admitted jobs still own capacity");
+        assert_eq!(cache.admitted.available_permits(),0);
+        assert_eq!(cache.disk_slots.available_permits(),DISK_PARALLEL);
+        drop(rt);
+        assert_eq!(cache.admitted.available_permits(),MAX_LOAD_JOBS);
+    }
+
+    #[test]
+    fn w36_same_source_across_sizes_reuses_header_but_replacement_cannot_lend_old_generation() {
+        fn fixture(w:u32,h:u32)->Bytes {
+            let mut out=std::io::Cursor::new(Vec::new());
+            image::RgbImage::new(w,h).write_to(&mut out,image::ImageFormat::Png).unwrap();
+            Bytes::from(out.into_inner())
+        }
+        let primary="synthetic:portrait-2x".to_owned();
+        let fallback="synthetic:portrait-1x".to_owned();
+        let sources=vec![primary.clone(),fallback.clone()];
+        let bad=fixture(4,2);
+        let good=fixture(2,3);
+        let now=std::time::Instant::now();
+        let mut map=HashMap::new();
+        // Only these two encoded generations need header inspection.
+        map.insert(primary.clone(),Entry::Ready(bad.clone(),None,now,ArtworkHeader::inspect(&bad)));
+        map.insert(fallback.clone(),Entry::Ready(good.clone(),None,now,ArtworkHeader::inspect(&good)));
+        for _ in 0..120 {
+            let result=load_first_art_checked(&sources,|url| {
+                let Entry::Ready(bytes,_,_,_)=map.get(url).unwrap() else {unreachable!()};
+                Ok(BytesPoll::Ready{bytes:bytes.clone(),mime:None,size:None})
+            },|url,bytes|ready_art_header(&map,url,bytes).map(|h|h.accepts("library_600x900.jpg"))).unwrap();
+            assert!(matches!(result,BytesPoll::Ready{bytes,..} if std::ptr::eq(bytes.as_ref(),good.as_ref())));
+        }
+        let replacement=fixture(2,4);
+        map.insert(primary.clone(),Entry::Ready(replacement.clone(),None,now,ArtworkHeader::inspect(&replacement)));
+        assert!(ready_art_header(&map,&primary,&bad).is_none());
+        assert!(ready_art_header(&map,&primary,&replacement).unwrap().accepts("library_600x900.jpg"));
+        let result=load_first_art_checked(&sources,|url| {
+            assert_eq!(url,primary.as_str(),"valid preferred 2x wins without probing fallback");
+            Ok(BytesPoll::Ready{bytes:replacement.clone(),mime:None,size:None})
+        },|url,bytes|ready_art_header(&map,url,bytes).map(|h|h.accepts("library_600x900.jpg"))).unwrap();
+        assert!(matches!(result,BytesPoll::Ready{bytes,..} if std::ptr::eq(bytes.as_ref(),replacement.as_ref())));
+        let result=load_first_art_checked(&sources,|_|Ok(BytesPoll::Ready{bytes:bad.clone(),mime:None,size:None}),
+            |url,bytes|ready_art_header(&map,url,bytes).map(|h|h.accepts("library_600x900.jpg"))).unwrap();
+        assert!(matches!(result,BytesPoll::Pending{..}),"racing old bytes must not fall through or publish");
+    }
+
+    #[test]
+    fn w36_clear_fence_retires_cross_context_disk_tickets_only_for_the_named_cache() {
+        let one:LiveLoads=Default::default();
+        let two:LiveLoads=Default::default();
+        let root=PathBuf::from("w36-cache-clear-fixture");
+        let removed=root.join("cover");
+        let elsewhere=PathBuf::from("w36-unrelated-cache").join("cover");
+        let old=FetchTicket::register(&one,"synthetic:old",Some(removed.clone()));
+        let other=FetchTicket::register(&two,"synthetic:other",Some(elsewhere.clone()));
+        // No filesystem operations, just the actual disk-clear fence.
+        with_retired_disk_loads(&root,||());
+        assert_eq!(old.commit_disk(&removed,||panic!("retired disk write")),None::<()>);
+        assert_eq!(other.commit_disk(&elsewhere,||1),Some(1));
+        let fresh=FetchTicket::register(&two,"synthetic:new",Some(removed.clone()));
+        assert_eq!(fresh.commit_disk(&removed,||2),Some(2));
+        assert_eq!(old.commit_disk(&removed,||3),None);
+    }
+
+    #[test]
     fn ready_cache_evicts_lru_by_bytes_and_entry_cap() {
         let base = std::time::Instant::now();
         let mut map = HashMap::new();
@@ -1710,11 +1938,11 @@ mod tests {
             let at = base + Duration::from_millis((i as u64) * 10);
             map.insert(
                 format!("https://cdn.example/{i}.png"),
-                Entry::Ready(Bytes::from(vec![0u8; 100]), None, at),
+                Entry::Ready(Bytes::from(vec![0u8; 100]), None, at, ArtworkHeader::default()),
             );
         }
         // Touch entry 0 so it becomes most-recently-used.
-        if let Some(Entry::Ready(_, _, at)) = map.get_mut("https://cdn.example/0.png") {
+        if let Some(Entry::Ready(_, _, at, _)) = map.get_mut("https://cdn.example/0.png") {
             *at = base + Duration::from_millis(100);
         }
         // Byte cap 450 -> trims down to <= 225 bytes (2 entries), preserving newest (0) and keep_uri (4).
@@ -1729,7 +1957,7 @@ mod tests {
         let mut tiny = HashMap::new();
         for i in 0..6usize {
             let at = base + Duration::from_millis(i as u64);
-            tiny.insert(format!("https://cdn.example/t{i}.png"), Entry::Ready(Bytes::from(vec![1u8]), None, at));
+            tiny.insert(format!("https://cdn.example/t{i}.png"), Entry::Ready(Bytes::from(vec![1u8]), None, at, ArtworkHeader::default()));
         }
         evict_ready_lru(&mut tiny, Some("https://cdn.example/t5.png"), 1024 * 1024, 4);
         assert!(tiny.len() <= 2, "expected count eviction down to <= max_entries/2, got {}", tiny.len());
@@ -1932,6 +2160,30 @@ mod tests {
     }
 
     #[test]
+    fn w36_option_variants_count_real_handles_and_preserve_current_pass() {
+        let ctx=egui::Context::default();
+        ctx.add_image_loader(Arc::new(StillPixels(Arc::new(egui::ColorImage::filled([1,1],egui::Color32::WHITE)))));
+        install_bounded_texture_loader(&ctx);
+        let cache=ctx.data(|d|d.get_temp::<Arc<UnloadUnused>>(bounded_texture_loader_key())).unwrap();
+        let names:Vec<_>=(0..=MAX_TEXTURE_ENTRIES/2).map(|n|format!("fixture:w36/{n}")).collect();
+        let ids:Vec<_>=names.iter().map(|u|[
+            w28_fixture_texture(&ctx,u,egui::TextureOptions::LINEAR),
+            w28_fixture_texture(&ctx,u,egui::TextureOptions::NEAREST),
+        ]).collect();
+        assert!(cache.inner.byte_size()<MAX_TEXTURE_BYTES);
+        assert_eq!(lock_unpoisoned(&cache.lru).len(),names.len());
+        assert!(lock_unpoisoned(&cache.lru).handle_count()>MAX_TEXTURE_ENTRIES);
+        let now=std::time::Instant::now();
+        cache.sweep(0,now); // all handles are used in this pass
+        assert!(retain_linear_still_for_pass(&ctx,&names[0],ids[0][0]));
+        cache.sweep(1,now+Duration::from_millis(10));
+        assert!(lock_unpoisoned(&cache.lru).handle_count()<=TARGET_TEXTURE_ENTRIES);
+        assert!(ctx.tex_manager().read().meta(ids[0][0]).is_some());
+        assert!(ctx.tex_manager().read().meta(ids[1][0]).is_none());
+        assert!(ctx.tex_manager().read().meta(ids[1][1]).is_none());
+    }
+
+    #[test]
     fn w28_still_lease_shares_96mib_and_384_entry_eviction() {
         let (ctx, cache) = w28_cache_fixture();
         let now = std::time::Instant::now();
@@ -2036,7 +2288,7 @@ mod tests {
         for name in ["d.png", "b.png", "e.png", "a.png", "c.png"] {
             ready_map.insert(
                 format!("https://cdn.example/{name}"),
-                Entry::Ready(Bytes::from(vec![0u8; 100]), None, same_time),
+                Entry::Ready(Bytes::from(vec![0u8; 100]), None, same_time, ArtworkHeader::default()),
             );
         }
         // Cap 400 -> trims to <= 200 bytes (2 entries), preserving keep_uri (a.png) and lexicographically
@@ -2137,6 +2389,8 @@ mod tests {
             http: build_http_client(),
             trusted_http: build_trusted_https_client(),
             slots: Arc::new(tokio::sync::Semaphore::new(PARALLEL)),
+            disk_slots: Arc::new(tokio::sync::Semaphore::new(DISK_PARALLEL)),
+            admitted: Arc::new(tokio::sync::Semaphore::new(MAX_LOAD_JOBS)),
             entries: Default::default(),
             generation: Arc::new(AtomicU64::new(0)),
             live_loads: Default::default(),
@@ -2144,7 +2398,7 @@ mod tests {
         let before_epoch = cache.generation.load(Ordering::Acquire);
         lock_unpoisoned(&cache.entries).insert(
             "https://shared.fastly.steamstatic.com/test.jpg".into(),
-            Entry::Ready(Bytes::from(vec![1u8; 64]), Some("image/jpeg".into()), std::time::Instant::now()),
+            Entry::Ready(Bytes::from(vec![1u8; 64]), Some("image/jpeg".into()), std::time::Instant::now(), ArtworkHeader::default()),
         );
         assert_eq!(cache.byte_size(), 64);
 
