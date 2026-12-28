@@ -6792,3 +6792,18 @@
 "Restart the game to change the launch frame limit" = "Перезапустите игру, чтобы изменить лимит FPS при запуске"
 "In-game frame pacing released" = "Управление темпом кадров в игре прекращено"
 "Reply" = "Ответ"
+
+# --- W37 signed W36 notification, Wayland and controller/chat input ---
+"Enable hint sent to game surface" = "Запрос на включение отправлен игровой поверхности"
+"Restore hint sent to game surface" = "Запрос на восстановление отправлен игровой поверхности"
+"Rejected" = "Отклонено"
+"Wayland tearing hint" = "Запрос Wayland на разрывы изображения"
+"Hide direct chat previews" = "Скрывать предпросмотр личных чатов"
+"Hide sender and message text where local notification previews are shown." = "Скрывать отправителя и текст сообщения в локальном предпросмотре уведомлений."
+"The shared chat privacy setting still applies." = "Общая настройка приватности чатов остаётся в силе."
+"Menu trigger" = "Вызов меню"
+"No owned emoticons" = "Нет смайликов в коллекции"
+"No owned stickers" = "Нет стикеров в коллекции"
+"Steam chat assets are unavailable" = "Ресурсы чата Steam недоступны"
+"Steam chat assets not loaded" = "Ресурсы чата Steam не загружены"
+"Sticker preview only" = "Только предпросмотр стикеров"

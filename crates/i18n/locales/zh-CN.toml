@@ -6665,3 +6665,18 @@
 "Restart the game to change the launch frame limit" = "重启游戏以更改启动帧率上限"
 "In-game frame pacing released" = "已解除对游戏内帧节奏的控制"
 "Reply" = "回复"
+
+# --- W37 signed W36 notification, Wayland and controller/chat input ---
+"Enable hint sent to game surface" = "已向游戏表面发送启用提示"
+"Restore hint sent to game surface" = "已向游戏表面发送恢复提示"
+"Rejected" = "已拒绝"
+"Wayland tearing hint" = "Wayland 画面撕裂提示"
+"Hide direct chat previews" = "隐藏私聊预览"
+"Hide sender and message text where local notification previews are shown." = "在本机通知预览中隐藏发送者和消息内容。"
+"The shared chat privacy setting still applies." = "全局聊天隐私设置仍然生效。"
+"Menu trigger" = "菜单触发方式"
+"No owned emoticons" = "尚未拥有任何表情"
+"No owned stickers" = "尚未拥有任何贴纸"
+"Steam chat assets are unavailable" = "Steam 聊天素材不可用"
+"Steam chat assets not loaded" = "Steam 聊天素材尚未加载"
+"Sticker preview only" = "仅预览贴纸"
