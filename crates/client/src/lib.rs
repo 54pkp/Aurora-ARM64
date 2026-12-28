@@ -1462,6 +1462,8 @@ pub enum Command {
     LoadFriendsGameplayInfo { app_id: AppId },
     /// Read-only verification of the requested copy (no write or launch arguments).
     CheckCloudCopy { source: CloudReportSource, request: u64 },
+    /// Refresh a still-held launch review without consuming its offer or permitting launch.
+    CheckHeldCloudCopy { source: CloudReportSource, scope: LaunchScope, review: Arc<()>, request: u64 },
     LoadAppUserNews { app_id: AppId, language: String },
     PostStatusToFriends { app_id: AppId, status_text: String, language: String },
     /// Explicit actual-login-scoped status post; receipt only via its handle.
@@ -1515,6 +1517,23 @@ impl std::fmt::Debug for CloudReportSource {
         f.debug_struct("CloudReportSource").field("app_id", &self.app_id).finish_non_exhaustive()
     }
 }
+fn next_cloud_copy_request() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static REQUESTS: AtomicU64 = AtomicU64::new(1);
+    REQUESTS.fetch_add(1, Ordering::Relaxed)
+}
+
+pub(crate) fn held_cloud_copy_command(source: CloudReportSource, scope: LaunchScope,
+    report: &model::CloudReport) -> Option<(Command, u64)> {
+    if !source.is_owner(scope.owner, scope.login_epoch) || source.app_id() != scope.app_id
+        || scope.app_id != report.app_id || scope.turn == 0 || scope.phase != LaunchPhase::Cloud {
+        return None;
+    }
+    let review = report.review.clone()?;
+    let request = next_cloud_copy_request();
+    (request != 0).then_some((Command::CheckHeldCloudCopy { source, scope, review, request }, request))
+}
+
 impl CloudReportSource {
     pub fn capture(owner: SteamId, login_epoch: u64, app_id: AppId, dir: &std::path::Path) -> Option<Self> {
         if owner == 0 || login_epoch == 0 || app_id == 0 || !dir.is_absolute()
@@ -1631,6 +1650,7 @@ impl std::fmt::Debug for Command {
             Command::CloudPreferences { enabled, disabled, .. } => f.debug_struct("CloudPreferences").field("enabled", enabled).field("excluded", &disabled.len()).finish(),
             Command::CloudSettings { steam_root, disabled } => f.debug_struct("CloudSettings").field("steam_root", steam_root).field("disabled", disabled).finish(),
             Command::CheckCloudCopy { source, request } => f.debug_struct("CheckCloudCopy").field("source", source).field("request", request).finish(),
+            Command::CheckHeldCloudCopy { source, request, .. } => f.debug_struct("CheckHeldCloudCopy").field("source", source).field("request", request).finish_non_exhaustive(),
             Command::CloudSync { app_id, install_dir, mode, keep_local, keep_cloud, then_launch } => f.debug_struct("CloudSync").field("app_id", app_id).field("install_dir", install_dir).field("mode", mode).field("keep_local", keep_local).field("keep_cloud", keep_cloud).field("then_launch", then_launch).finish(),
             Command::CloudDelete { app_id, install_dir, names } => f.debug_struct("CloudDelete").field("app_id", app_id).field("install_dir", install_dir).field("names", names).finish(),
             Command::CancelHeldCloudLaunch { .. } => f.write_str("CancelHeldCloudLaunch"),
@@ -3470,12 +3490,17 @@ impl Client {
     }
 
     pub fn try_check_cloud_copy(&self, source: CloudReportSource) -> Option<u64> {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static REQUESTS: AtomicU64 = AtomicU64::new(1);
         if !matches!(&self.tx, ClientTx::Engine(..)) { return None; }
-        let request = REQUESTS.fetch_add(1, Ordering::Relaxed);
+        let request = next_cloud_copy_request();
         (request != 0 && self.send_with_review(Command::CheckCloudCopy { source, request }, None))
             .then_some(request)
+    }
+
+    pub fn try_check_held_cloud_copy(&self, source: CloudReportSource, scope: LaunchScope,
+        report: &model::CloudReport) -> Option<u64> {
+        if !matches!(&self.tx, ClientTx::Engine(..)) { return None; }
+        let (command, request) = held_cloud_copy_command(source, scope, report)?;
+        self.send_with_review(command, None).then_some(request)
     }
 
     fn send_with_review(&self, mut cmd: Command, review: Option<Arc<()>>) -> bool {
