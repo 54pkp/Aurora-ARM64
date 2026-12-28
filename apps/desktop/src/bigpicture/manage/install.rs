@@ -31,6 +31,33 @@ fn preflight_space(space: Space, estimated_bytes: u64) -> Result<u64, StorageErr
     Ok(space.available)
 }
 
+/// Never display the same rounded number for a required peak and a smaller
+/// available amount. Round the required value up and the free value down,
+/// carrying a rounded-up 1024.0 into the next unit without floating point.
+fn capacity_bound(bytes: u64, upward: bool) -> String {
+    let units = [t!("B"), t!("KB"), t!("MB"), t!("GB"), t!("TB")];
+    let mut unit = 1_u128;
+    let mut index = 0;
+    let bytes = u128::from(bytes);
+    while index + 1 < units.len() && bytes >= unit * 1024 {
+        unit *= 1024;
+        index += 1;
+    }
+    if index == 0 {
+        return format!("{bytes} {}", units[0]);
+    }
+    let mut tenths = if upward {
+        (bytes * 10).div_ceil(unit)
+    } else {
+        bytes * 10 / unit
+    };
+    if tenths == 10240 && index + 1 < units.len() {
+        tenths = 10;
+        index += 1;
+    }
+    format!("{}.{} {}", tenths / 10, tenths % 10, units[index])
+}
+
 fn preflight_target_status(incomplete: bool, probe: &Probe, estimated_bytes: u64) -> (bool, String) {
     if incomplete {
         return (false, t!("Scan incomplete").to_string());
@@ -38,7 +65,7 @@ fn preflight_target_status(incomplete: bool, probe: &Probe, estimated_bytes: u64
     match probe {
         Err(error) => (false, install_storage::message(*error).to_string()),
         Ok((_, space)) => match preflight_space(*space, estimated_bytes) {
-            Ok(free) => (true, t!("{free} free", free = ui::bytes(free))),
+            Ok(free) => (true, t!("{free} free", free = capacity_bound(free, false))),
             Err(StorageError::Insufficient {
                 required,
                 available,
@@ -46,8 +73,8 @@ fn preflight_target_status(incomplete: bool, probe: &Probe, estimated_bytes: u64
                 false,
                 t!(
                     "Not enough space: need {need}, {free} free",
-                    need = ui::bytes(required),
-                    free = ui::bytes(available)
+                    need = capacity_bound(required, true),
+                    free = capacity_bound(available, false)
                 ),
             ),
             Err(error) => (false, install_storage::message(error).to_string()),
@@ -82,18 +109,10 @@ fn record_install_location_qa(
     }
 }
 
-fn estimated_install_bytes(bp: &BigPicture, state: &client::State, id: AppId, platform: &str) -> u64 {
-    if let Some((cid, cplat, plan)) = &bp.install_plan_cache
-        && *cid == id
-        && *cplat == platform
-    {
-        return plan.size;
-    }
-    state
-        .apps
-        .as_ref()
-        .and_then(|apps| apps.get(&id))
-        .map(|o| {
+fn estimated_install_bytes(app: Option<&model::OwnedApp>, platform: &str) -> u64 {
+    // The modal caches its plan and probe across frames. That is not a
+    // manifest snapshot: the current app may have acquired depots meanwhile.
+    app.map(|o| {
             o.depots
                 .iter()
                 .filter(|d| {
@@ -241,6 +260,7 @@ type Results = OnceLock<Vec<(PathBuf, Probe)>>;
 struct Seen {
     owner: model::SteamId,
     app: AppId,
+    review: (u64, u64, &'static str, u64), // login epoch, visit, platform, estimated bytes
     frame: u64,
     first: u64,
     batch: Weak<Results>,
@@ -248,7 +268,10 @@ struct Seen {
 
 impl Seen {
     fn follow(&mut self, old: &Self) {
-        if self.owner == old.owner && self.app == old.app && self.batch.ptr_eq(&old.batch)
+        if self.owner == old.owner
+            && self.app == old.app
+            && self.review == old.review
+            && self.batch.ptr_eq(&old.batch)
             && (old.frame..=old.frame.saturating_add(1)).contains(&self.frame)
         {
             self.first = old.first;
@@ -433,13 +456,17 @@ pub(crate) fn locations(
     let refresh = Id::unique(("bp-install-refresh", id));
     let owner = f.app.state.steam_id;
     let active = owner != 0 && !f.app.demo && !f.app.exiting
+        && bp.page() == Page::Install(id)
         && f.app.state.phase == client::state::Phase::LoggedIn && f.app.state.online() && accepts(bp, ui);
+    let input_active = active && ui.ctx().current_pass_index() == 0;
     let platform = bp
         .install
         .as_ref()
         .filter(|(app, ..)| *app == id)
         .map_or("windows", |(_, _, _, os)| *os);
-    let estimated_bytes = estimated_install_bytes(bp, &f.app.state, id, platform);
+    let app = f.app.state.apps.as_ref().and_then(|apps| apps.get(&id));
+    let estimated_bytes = estimated_install_bytes(app, platform);
+    let review = (f.app.state.launch_epoch, bp.page_focus_epoch, platform, estimated_bytes);
     let rows = picker.rows.clone();
     let ready = rows.get();
     let frame = ui.ctx().cumulative_frame_nr();
@@ -449,7 +476,7 @@ pub(crate) fn locations(
             data.remove::<Seen>(key);
             return frame;
         }
-        let mut now = Seen { owner, app: id, frame, first: frame, batch: Arc::downgrade(&rows) };
+        let mut now = Seen { owner, app: id, review, frame, first: frame, batch: Arc::downgrade(&rows) };
         if let Some(old) = data.get_temp::<Seen>(key) {
             now.follow(&old);
         }
@@ -479,6 +506,12 @@ pub(crate) fn locations(
                 t!("Read only: the selected drive is missing. Reinsert or remount it, then recheck storage.").to_string()
             } else { status };
             let matches = picker.marks_selected(chosen, path, probe);
+            let awaiting_reselect = path == chosen && usable && !matches;
+            let status = if awaiting_reselect {
+                format!("{} · {status}", install_storage::message(StorageError::ConfirmationRequired))
+            } else {
+                status
+            };
             let is_chosen = matches || (path == chosen && !usable);
             // A replacement at the same path must not inherit preferred focus.
             targets.add(key, usable, is_chosen);
@@ -508,8 +541,11 @@ pub(crate) fn locations(
                     if selected { icons::CHECK } else { icons::DRIVES }, &title, &status, selected, false)
             };
             record_install_location_qa(&hit, key, path, &f.app.local.steam_root, index);
-            details.observe(&title, &status, media, usable, is_chosen, hit.focused);
-            if shown && !changed && !bp.focus.moved && hit.activated && let Some(choice) = bp.install.as_mut() {
+            details.observe(&title, &status, media, usable && !awaiting_reselect,
+                path == chosen, hit.focused);
+            if input_active && shown && !changed && !bp.focus.moved && hit.activated
+                && let Some(choice) = bp.install.as_mut().filter(|choice| choice.0 == id)
+            {
                 // Retain the user's destination even on a refused pick, but
                 // never give a stale or unaffordable disk an approval token.
                 if usable {
@@ -538,11 +574,14 @@ pub(crate) fn locations(
             // no longer returns this mount. Recheck stays the focus fallback.
             let height = if steam_skin { steam_row_h } else { (62.0 * s).max(44.0) };
             let row_gap = if steam_skin { steam_row_gap } else { (14.0 * s).max(8.0) };
-            let _ = super::steam_or_aurora_row(bp, ui, f, refresh.with(("missing", chosen)),
+            let title = chosen.display().to_string();
+            let status = t!("Read only: the selected drive is missing. Reinsert or remount it, then recheck storage.");
+            let hit = super::steam_or_aurora_row(bp, ui, f, refresh.with(("missing", chosen)),
                 Rect::from_min_size(pos2(left, *y), vec2(width, height)), icons::DRIVES,
-                &chosen.display().to_string(),
-                t!("Read only: the selected drive is missing. Reinsert or remount it, then recheck storage."),
-                false, false);
+                &title, status, false, false);
+            // A settled missing result is not "Checking storage..." and
+            // cannot substitute the first attached drive's details.
+            details.observe(&title, status, None, false, true, hit.focused);
             *y += height + row_gap;
         }
         let resolved_detail = details.resolve(had_choice);
@@ -562,8 +601,8 @@ pub(crate) fn locations(
                 *y += 8.0 * s;
             }
         }
-        if targets.usable.is_none() && active && shown && !changed
-            && super::progress::storage_row(bp, ui, f, id, y, width)
+        if targets.usable.is_none() && input_active && shown && !changed
+            && super::progress::install_storage_row(bp, ui, f, id, y, width)
         {
             bp.install_plan_cache = None;
             return Location::Settings;
@@ -626,7 +665,7 @@ pub(crate) fn locations(
                 &p,
                 pos2(summary_rect.left() + pad_x, summary_rect.center().y),
                 Align2::LEFT_CENTER,
-                t!("Checking storage…"),
+                if ready.is_some() { t!("No library folders found") } else { t!("Checking storage…") },
                 w::font(14.0 * ms),
                 SpPalette::GREYNEUTRAL_11,
                 text_w,
@@ -645,7 +684,9 @@ pub(crate) fn locations(
         *y += 84.0 * s;
         hit
     };
-    if shown && !changed && !bp.focus.moved && recheck.activated && let Some(choice) = bp.install.as_mut() {
+    if input_active && shown && !changed && !bp.focus.moved && recheck.activated
+        && let Some(choice) = bp.install.as_mut().filter(|choice| choice.0 == id)
+    {
         picker.refresh(ui, owner, &f.app.local.steam_root, &f.app.local.libraries, &mut choice.1, true);
         changed = true;
     }
@@ -659,7 +700,7 @@ pub(crate) fn locations(
         ui.ctx().request_repaint();
     }
     let Some((app, path, shortcut, platform)) = &bp.install else { return Location::Review };
-    confirmation(targets.selected, active && shown && !changed && *app == id && path == chosen, *shortcut, platform)
+    confirmation(targets.selected, input_active && shown && !changed && *app == id && path == chosen, *shortcut, platform)
 }
 
 type CopyRows = Vec<(PathBuf,PathBuf)>;
@@ -1474,7 +1515,7 @@ mod tests {
         let a = Arc::new(Results::new());
         let b = Arc::new(Results::new());
         let seen = |owner, app, frame, rows| Seen {
-            owner, app, frame, first: frame, batch: Arc::downgrade(rows),
+            owner, app, review: (4, 3, "windows", 0), frame, first: frame, batch: Arc::downgrade(rows),
         };
         let old = seen(7, 42, 10, &a);
         let mut same = seen(7, 42, 11, &a);
@@ -1484,6 +1525,45 @@ mod tests {
             other.follow(&old);
             assert_eq!(other.first, other.frame);
         }
+    }
+
+    #[test]
+    fn w37_install_review_revokes_the_presented_action_on_new_size_or_visit() {
+        let batch = Arc::new(Results::new());
+        let old = Seen {
+            owner: 7, app: 42, review: (1, 4, "windows", 0),
+            frame: 10, first: 9, batch: Arc::downgrade(&batch),
+        };
+        for review in [(1, 4, "windows", 1), (1, 5, "windows", 0),
+                       (2, 4, "windows", 0), (1, 4, "linux", 0)] {
+            let mut now = Seen { frame: 11, first: 11, review, ..old.clone() };
+            now.follow(&old);
+            assert_eq!(now.first, 11, "must present a new readout before acting");
+        }
+        let mut app = model::OwnedApp::default();
+        let free = Space { available: 128 << 20, allocation_unit: 4096 };
+        assert!(preflight_space(free, estimated_install_bytes(Some(&app), "windows")).is_ok());
+        app.depots.push(model::DepotInfo {
+            os: "windows".to_owned(),
+            manifests: vec![("public".to_owned(), 1, 96 << 20)],
+            ..Default::default()
+        });
+        assert_eq!(estimated_install_bytes(Some(&app), "linux"), 0);
+        assert!(matches!(
+            preflight_space(free, estimated_install_bytes(Some(&app), "windows")),
+            Err(StorageError::Insufficient { .. })
+        ));
+    }
+
+    #[test]
+    fn w37_install_capacity_bounds_preserve_a_single_byte_shortfall_and_unit_carry() {
+        let p = 2_u64 << 30;
+        assert_eq!(capacity_bound(p, true), format!("2.0 {}", t!("GB")));
+        assert_eq!(capacity_bound(p - 1, false), format!("1.9 {}", t!("GB")));
+        assert_eq!(capacity_bound((1 << 20) - 1, true), format!("1.0 {}", t!("MB")));
+        assert_eq!(capacity_bound((1 << 20) - 1, false), format!("1023.9 {}", t!("KB")));
+        assert_eq!(capacity_bound(1023, true), format!("1023 {}", t!("B")));
+        assert!(capacity_bound(u64::MAX, true).ends_with(t!("TB")));
     }
 
     #[test]

@@ -2,11 +2,12 @@
 use super::progress::{TransferLifecycle, is_cancelled_error, lifecycle_from_status};
 use super::*;
 use crate::builtin::is_soundtrack_app;
-use model::{DownloadPhase, InstallState, InstalledGame};
+use model::{DownloadPhase, DownloadStatus, InstallState, InstalledGame};
+use std::path::{Path, PathBuf};
 
 const MAX_BACKOFF_SECS: u64 = 30;
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Choice {
     InstallOptions,
     Update,
@@ -23,7 +24,7 @@ enum FailureKind {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum StorageRecovery { Mount, WriteAccess, Prefix, Check }
+enum StorageRecovery { Mount, WriteAccess, Prefix, Capacity, Check }
 
 impl StorageRecovery {
     fn detail(lower: &str) -> Option<Self> {
@@ -36,6 +37,8 @@ impl StorageRecovery {
                 "source library is missing", "original library is unavailable",
                 "selected library is unavailable", "library is offline", "library or mount changed",
                 "storage changed", "no such device", "enodev", "stale file handle", "estale"][..]),
+            (Self::Capacity, &["insufficient space", "no space", "enospc", "disk full", "drive is full",
+                "not enough free space", "not enough space"][..]),
         ].into_iter().find_map(|(kind, terms)| terms.iter().any(|s| lower.contains(*s)).then_some(kind))
     }
 
@@ -44,6 +47,7 @@ impl StorageRecovery {
             Self::Mount => t!("Reconnect the original drive or mount the microSD card, then rescan its library in Storage before retrying."),
             Self::WriteAccess => t!("Check that the original library is writable and that Aurora has permission to use it. Rescan it in Storage before retrying."),
             Self::Prefix => t!("Check both libraries in Storage. Keep the existing Proton prefixes and saves; do not delete or overwrite them to retry the move."),
+            Self::Capacity => t!("There isn't enough free space on this drive."),
             Self::Check => t!("Check the library and installation folder before trying again."),
         }
     }
@@ -65,7 +69,6 @@ fn classify_failure(error: Option<&str>) -> FailureKind {
     // Check storage/mount/capacity failures first so disk errors on a full,
     // read-only, or removed SD card never look like transient retryable errors.
     const OTHER_STORAGE_FATAL: &[&str] = &[
-        "insufficient space", "no space", "enospc", "disk full", "drive is full",
         "staging or destination changed", "original game folder is unavailable",
         "game folder is unavailable", "unsafe or redirected", "library folder is unsafe",
         "cannot identify", "cannot determine available space", "required space is too large",
@@ -281,6 +284,32 @@ fn route_choice(
     checked_choice(choice, destination, libraries, incomplete)
 }
 
+fn settled_failure(
+    download: Option<&DownloadStatus>, queued: bool, worker: bool,
+) -> Option<&DownloadStatus> {
+    if queued || worker {
+        return None;
+    }
+    download.filter(|d| d.phase == DownloadPhase::Failed && !is_cancelled_error(d.error.as_deref()))
+}
+
+/// A real capacity failure may offer an explicitly new first-install review.
+/// It is never a retarget of an installed, held, missing or unverified copy.
+fn can_reselect_after_capacity(
+    reason: Option<StorageRecovery>, has_copy_or_slot: bool, destination: Option<&Path>,
+    libraries: &[PathBuf], incomplete: &[PathBuf],
+) -> bool {
+    reason == Some(StorageRecovery::Capacity) && !has_copy_or_slot && incomplete.is_empty()
+        && !missing_library(destination, libraries)
+}
+
+fn retry_row_id(
+    scope: (model::SteamId, u64, u64, u64, AppId), choice: Choice,
+    old_target: Option<&Path>, displayed_target: Option<&Path>,
+) -> Id {
+    Id::unique(("manage-reselect", scope, choice, old_target, displayed_target))
+}
+
 fn choose(
     id: AppId,
     games: &[InstalledGame],
@@ -332,17 +361,25 @@ pub(super) fn show(
     let download = st.downloads.get(&id);
     let queued = st.download_queue.contains(&id);
     let worker = super::progress::worker_active(st, id);
-    let lifecycle = lifecycle_from_status(download, queued, worker);
-    let failed = download.filter(|d| d.phase == DownloadPhase::Failed);
+    // A published queue or active worker can supersede an old terminal row.
+    let observed = download.filter(|d| !(queued || worker)
+        || !matches!(d.phase, DownloadPhase::Done | DownloadPhase::Failed));
+    let lifecycle = lifecycle_from_status(observed, queued, worker);
+    let failed = settled_failure(download, queued, worker);
     let failure_kind = failed.map(|d| classify_failure(d.error.as_deref()));
 
-    let tracker_key = Id::unique(("bp-manage-retry-tracker", st.steam_id, id));
+    let tracker_key = Id::unique(("bp-manage-retry-tracker", st.steam_id, st.launch_epoch, id));
     let mut tracker = ui.ctx().data_mut(|data| {
         let mut state = data.get_temp::<RetryTracker>(tracker_key).unwrap_or_default();
         state.observe(st.steam_id, lifecycle, failure_kind, f.now);
         data.insert_temp(tracker_key, state);
         state
     });
+
+    if lifecycle == TransferLifecycle::Cancelled {
+        return false;
+    }
+    let focus_key = Id::unique(("bp-manage-retry-row", st.steam_id, st.launch_epoch, id, bp.page_focus_epoch));
 
     let (c_text, c_away) = if f.is_steam_skin() {
         (
@@ -354,20 +391,26 @@ pub(super) fn show(
     };
     let title_active = st.playing == Some(id) || st.launching == Some(id);
     let soundtrack = is_soundtrack_app(st, &f.app.local, id);
-    let busy = busy || title_active || soundtrack || f.app.exiting || f.app.demo || worker;
+    let busy = busy || title_active || soundtrack || f.app.exiting || f.app.demo || worker || queued;
+    let old_target = failed.and_then(|d| d.install_dir.as_deref());
+    let storage_reason = failed.and_then(|d| d.error.as_deref())
+        .and_then(|s| StorageRecovery::detail(&s.to_ascii_lowercase()));
+    let has_copy_or_slot = bp.slot.active(id) || f.app.local.installations.iter().any(|g| g.app_id == id)
+        || f.app.local.games.iter().any(|g| g.app_id == id);
+    let fresh_capacity_review = st.online() && can_reselect_after_capacity(
+        storage_reason, has_copy_or_slot, old_target, &f.app.local.libraries, &f.app.local.incomplete_scans,
+    );
     // Inspecting a local disk does not require network connectivity. A known
     // fatal storage error must not be masked by an offline/network retry hint.
-    if failure_kind == Some(FailureKind::StorageFatal) && !busy
+    if failure_kind == Some(FailureKind::StorageFatal) && !fresh_capacity_review && !busy
         && !st.download_held(id) && !st.restoring.as_ref().is_some_and(|r| r.app_id == id)
         && st.phase == client::state::Phase::LoggedIn && st.steam_id != 0
     {
-        let reason = failed.and_then(|d| d.error.as_deref())
-            .and_then(|s| StorageRecovery::detail(&s.to_ascii_lowercase())).unwrap_or(StorageRecovery::Check);
+        let reason = storage_reason.unwrap_or(StorageRecovery::Check);
         *y = paint::wrapped(ui.painter(), pos2(f.view.left() + f.pad, *y), reason.hint(),
             w::font(18.0 * f.s), c_away, width, usize::MAX).bottom() + 10.0 * f.s;
 
-        let selected = bp.installation(f.app, id).map(|g| g.library.clone());
-        let retry = Id::unique(("manage-reselect", st.steam_id, id, &selected));
+        let retry = ui.ctx().data(|data| data.get_temp::<Id>(focus_key)).unwrap_or(focus_key);
         let safe = Id::unique(("manage-recovery-storage", st.steam_id, id));
         if let Some(safe) = recovery_focus(bp.focus.current, retry, safe)
             && ui.is_enabled() && super::super::handoff::focused(ui.ctx())
@@ -424,7 +467,9 @@ pub(super) fn show(
     let left = f.view.left() + f.pad;
     // A verification failure may have no download record. Still check
     // the selected installation, and never convert a lost slot into Install.
-    let action = if bp.slot.active(id) && path.is_none() {
+    let action = if (bp.slot.active(id) && path.is_none())
+        || (action == Choice::InstallOptions && has_copy_or_slot)
+    {
         Choice::CheckLocation
     } else {
         route_choice(
@@ -432,7 +477,7 @@ pub(super) fn show(
             failed.map_or_else(|| path.map(|g| g.install_dir.as_path()), |d| d.install_dir.as_deref()),
             &f.app.local.libraries,
             &f.app.local.incomplete_scans,
-            failure_kind,
+            if fresh_capacity_review && action == Choice::InstallOptions { None } else { failure_kind },
         )
     };
     let label = match action {
@@ -467,6 +512,10 @@ pub(super) fn show(
             t!("Update this installation with current settings")
         }
     };
+    if fresh_capacity_review && action == Choice::InstallOptions {
+        *y = paint::wrapped(ui.painter(), pos2(left, *y), StorageRecovery::Capacity.hint(),
+            w::font(18.0 * s), c_away, width, usize::MAX).bottom() + 10.0 * s;
+    }
     if let Some(hint) = failure_kind.and_then(transient_notice) {
         *y = paint::wrapped(
             ui.painter(),
@@ -489,14 +538,21 @@ pub(super) fn show(
     } else {
         String::new()
     };
-    let selected = path.map(|g| g.library.clone());
     let row_h = (58.0 * s).max(44.0);
+    let rect = Rect::from_min_size(pos2(left, *y), vec2(width, row_h));
+    let key = retry_row_id(
+        (st.steam_id, st.launch_epoch, bp.page_focus_epoch, st.download_consent_revision(), id),
+        action, old_target, path.map(|g| g.install_dir.as_path()),
+    );
+    if ui.ctx().current_pass_index() == 0 {
+        ui.ctx().data_mut(|data| data.insert_temp(focus_key, key));
+    }
     let hit = super::steam_or_aurora_row(
         bp,
         ui,
         f,
-        Id::unique(("manage-reselect", st.steam_id, id, &selected)),
-        Rect::from_min_size(pos2(left, *y), vec2(width, row_h)),
+        key,
+        rect,
         icons::DOWNLOAD,
         label,
         &row_status,
@@ -506,6 +562,11 @@ pub(super) fn show(
     *y += row_h + (8.0 * s).max(6.0);
     if !hit.activated
         || !ui.is_enabled()
+        || ui.ctx().current_pass_index() != 0
+        || bp.focus.moved
+        || bp.page() != Page::GameManage(id)
+        || !rect.is_positive()
+        || !ui.clip_rect().intersect(f.view).contains_rect(rect)
         || !super::super::handoff::focused(ui.ctx())
         || bp.launch_dialog
         || bp.menu.is_some()
@@ -517,26 +578,33 @@ pub(super) fn show(
         f.actions.push(extensions::Action::Toast(t!("Retry available in {s} s", s = cooldown)));
         return false;
     }
-    tracker.note_retry_dispatched();
-    ui.ctx().data_mut(|data| data.insert_temp(tracker_key, tracker));
     bp.focus.pause_frame();
-    if let Some(library) = selected {
-        // Match the detail page's last live check before queuing an update.
-        if !bp.slot.valid_now(f.app, id) {
-            bp.slot.retire();
-            f.actions.push(extensions::Action::Toast(t!("Install folder unavailable").into()));
-            ui.ctx().request_repaint();
-            return true;
+    match action {
+        Choice::Update => {
+            let Some(game) = path else { return false };
+            // Match the detail page's last live check before queuing an update.
+            if !bp.slot.valid_now(f.app, id) {
+                bp.slot.retire();
+                f.actions.push(extensions::Action::Toast(t!("Install folder unavailable").into()));
+                ui.ctx().request_repaint();
+                return true;
+            }
+            let library = game.library.clone();
+            tracker.note_retry_dispatched();
+            ui.ctx().data_mut(|data| data.insert_temp(tracker_key, tracker));
+            bp.focus.current = Some(Id::unique(("bp-manage-fav", id)));
+            with_library(f.app, f.actions, |lib, cx| {
+                lib.queue_update_game(cx, id, library)
+            });
+            false
         }
-        bp.focus.current = Some(Id::unique(("bp-manage-fav", id)));
-        with_library(f.app, f.actions, |lib, cx| {
-            lib.queue_update_game(cx, id, library)
-        });
-        return false;
+        Choice::InstallOptions => {
+            bp.install = None;
+            bp.open(Page::Install(id), f.now);
+            true
+        }
+        Choice::CheckLocation => false, // the navigation-only branch above already returned
     }
-    bp.install = None;
-    bp.open(Page::Install(id), f.now);
-    true
 }
 
 #[cfg(test)]
@@ -593,6 +661,51 @@ mod tests {
         assert_eq!(checked_choice(action, Some(&game.install_dir), &[], &[]), Choice::CheckLocation);
         game.install_dir = game.library.ancestors().last().unwrap().to_owned();
         assert_eq!(choose(17, &[game], None, true, false), Some(Choice::CheckLocation));
+    }
+
+    #[test]
+    fn w37_retry_uses_only_a_settled_non_cancelled_failure() {
+        let mut old = DownloadStatus {
+            phase: DownloadPhase::Failed,
+            error: Some("Insufficient space: need 1024 bytes, 1023 available".into()),
+            ..Default::default()
+        };
+        assert!(settled_failure(Some(&old), false, false).is_some());
+        assert!(settled_failure(Some(&old), true, false).is_none());
+        assert!(settled_failure(Some(&old), false, true).is_none());
+        old.error = Some("Download canceled.".into());
+        assert!(settled_failure(Some(&old), false, false).is_none());
+        old.phase = DownloadPhase::Done;
+        assert!(settled_failure(Some(&old), false, false).is_none());
+    }
+
+    #[test]
+    fn w37_only_capacity_can_open_a_new_first_install_review() {
+        let old = sample();
+        let dirs = [old.library.clone()];
+        let target = Some(old.install_dir.as_path());
+        let capacity = StorageRecovery::detail("insufficient space: need 20 bytes, 19 available");
+        assert!(can_reselect_after_capacity(capacity, false, target, &dirs, &[]));
+        assert!(!can_reselect_after_capacity(capacity, true, target, &dirs, &[]));
+        assert!(!can_reselect_after_capacity(capacity, false, target, &[], &[]));
+        assert!(!can_reselect_after_capacity(capacity, false, target, &dirs, &dirs));
+        assert!(!can_reselect_after_capacity(Some(StorageRecovery::Mount), false, target, &dirs, &[]));
+        assert_eq!(StorageRecovery::detail("no space: library is offline"), Some(StorageRecovery::Mount));
+    }
+
+    #[test]
+    fn w37_retry_input_binds_the_exact_failed_copy_and_view() {
+        let old = sample();
+        let other = old.install_dir.with_file_name("replacement-in-same-library");
+        let dest = Some(old.install_dir.as_path());
+        let stamp = (1, 3, 4, 5, 17);
+        let key = retry_row_id(stamp, Choice::Update, dest, dest);
+        assert_ne!(key, retry_row_id(stamp, Choice::Update, dest, Some(&other)));
+        assert_ne!(key, retry_row_id(stamp, Choice::Update, Some(&other), dest));
+        assert_ne!(key, retry_row_id(stamp, Choice::InstallOptions, dest, None));
+        assert_ne!(key, retry_row_id((1, 4, 4, 5, 17), Choice::Update, dest, dest));
+        assert_ne!(key, retry_row_id((1, 3, 5, 5, 17), Choice::Update, dest, dest));
+        assert_ne!(key, retry_row_id((1, 3, 4, 6, 17), Choice::Update, dest, dest));
     }
 
     #[test]
