@@ -488,9 +488,22 @@ fn connected_presence(link: client::Link, presence: UserPresence) -> UserPresenc
 // A transport failure outranks a radio notice; an online Steam client does
 // not prove radio connectivity or active voice. Keep fallbacks lazy and
 // preserve the existing current-scope, non-identifying labels.
-fn select_header_reason(transport: Option<&str>, radio: impl FnOnce() -> Option<String>,
+fn select_header_reason(status: SteamConnectionStatus, radio: impl FnOnce() -> Option<String>,
     voice: impl FnOnce() -> Option<String>) -> Option<String> {
-    transport.map(str::to_owned).or_else(radio).or_else(voice)
+    // A stable authenticated Online snapshot is not a message. The existing
+    // admitted Link transition observer owns the short "Back online" toast;
+    // never turn its successful steady state into a permanent header badge.
+    status.notice().map(str::to_owned).or_else(radio).or_else(voice)
+}
+
+fn header_reason_width(ctx: &egui::Context, group: SteamHeaderGroup, label: Option<&str>, scale: f32)
+    -> Option<f32> {
+    if matches!(group, SteamHeaderGroup::OverlaySuppressed { .. } | SteamHeaderGroup::Hidden) {
+        return None;
+    }
+    label.filter(|label| !label.is_empty()).map(|label|
+        ctx.fonts_mut(|fonts| fonts.layout_no_wrap(label.to_owned(),
+            w::font(18.0 * scale), SpPalette::HIGH_EMPHASIS).size().x) + 20.0 * scale)
 }
 
 fn steam_connection_badge(p: &Painter, layout: &TopBarLayout, text: &str)
@@ -520,20 +533,19 @@ fn steam_connection_badge(p: &Painter, layout: &TopBarLayout, text: &str)
     Some((r,galley))
 }
 
-fn paint_steam_connection_reason(p:&Painter,layout:&TopBarLayout,text:&str,online:bool) {
+fn paint_steam_connection_reason(p:&Painter,layout:&TopBarLayout,text:&str) {
     let Some((r,galley))=steam_connection_badge(p,layout,text) else { return; };
     let p=p.with_clip_rect(r);
-    // Only an authenticated online label is neutral. Radio/voice/failure
-    // reasons retain the existing warning treatments.
-    let background=if online { Color32::from_rgb(32,47,59) } else { Color32::from_rgb(65,54,34) };
-    p.rect_filled(r,primitives::corner_radius(4.0*layout.status_unit),background);
+    // Only actual transport/radio/voice messages reserve a cell. Preserve
+    // their existing warning treatment, never paint a healthy-state badge.
+    p.rect_filled(r,primitives::corner_radius(4.0*layout.status_unit),Color32::from_rgb(65,54,34));
     let at=r.center()-galley.size()*0.5;
     p.galley(at,galley,SpPalette::HIGH_EMPHASIS);
 }
 
 #[cfg(test)]
 fn paint_steam_connection(p:&Painter,layout:&TopBarLayout,text:&str) {
-    paint_steam_connection_reason(p,layout,text,false);
+    paint_steam_connection_reason(p,layout,text);
 }
 
 #[cfg(test)]
@@ -2050,17 +2062,14 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         quick_access::steam_offline_switch::observe_connection_receipt(f);
     }
     let steam_status=steam_connection_status(f);
-    let shell_label = (!f.app.demo).then(|| select_header_reason(steam_status.notice(),
+    let shell_label = (!f.app.demo).then(|| select_header_reason(steam_status,
         || {
             #[cfg(all(target_os="linux",target_arch="aarch64"))]
             { bp.sys_status.header_radio_notice() }
             #[cfg(not(all(target_os="linux",target_arch="aarch64")))]
             { None }
         },
-        || voice.label()).or_else(|| (steam_status==SteamConnectionStatus::Online)
-            .then(||steam_status.label().to_owned()))).flatten();
-    let online_reason=steam_status==SteamConnectionStatus::Online
-        && shell_label.as_deref()==Some(steam_status.label());
+        || voice.label())).flatten();
     let frame_ctx = ui.ctx().clone();
     let frame_time = f.now;
     let launcher_root = steam_skin && !bp.in_game()
@@ -2069,13 +2078,7 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         &route_page, initial_group, launcher_root, &bp.focus,
     );
     let frame_layout = |page: &Page, group, overview_title: Option<&str>| {
-        let reason_width = if matches!(group, SteamHeaderGroup::OverlaySuppressed { .. } | SteamHeaderGroup::Hidden) {
-            None
-        } else {
-            shell_label.as_deref().filter(|label| !label.is_empty()).map(|label|
-                frame_ctx.fonts_mut(|fonts| fonts.layout_no_wrap(label.to_owned(),
-                    w::font(18.0 * chrome_s), SpPalette::HIGH_EMPHASIS).size().x) + 20.0 * chrome_s)
-        };
+        let reason_width = header_reason_width(&frame_ctx, group, shell_label.as_deref(), chrome_s);
         let left = if overview_title.is_some() {
             Re5Left::ControllerTitle
         } else {
@@ -2545,7 +2548,7 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     }
     if !f.app.demo && !suppressed {
         if let Some(label) = shell_label.as_deref() {
-            paint_steam_connection_reason(&p,&paint_layout,label,online_reason);
+            paint_steam_connection_reason(&p,&paint_layout,label);
         }
     }
     if let Some(rect) = focus_cell {
@@ -6063,14 +6066,136 @@ mod tests {
         state.steam_id=7;
         state.account="fixture".into();
         state.link = client::Link::Offline;
-        let offline=steam_status_from_observations(&state,None).notice().unwrap();
-        assert_eq!(select_header_reason(Some(offline), || panic!("radio must not override Steam"),
-            || panic!("voice must not override Steam")).as_deref(), Some(offline));
+        let offline=steam_status_from_observations(&state,None);
+        assert_eq!(select_header_reason(offline, || panic!("radio must not override Steam"),
+            || panic!("voice must not override Steam")).as_deref(), offline.notice());
         state.link = client::Link::Online;
-        assert_eq!(select_header_reason(steam_status_from_observations(&state,None).notice(), || Some("wifi reason".into()),
+        let online=steam_status_from_observations(&state,None);
+        assert_eq!(online, SteamConnectionStatus::Online);
+        assert_eq!(select_header_reason(online, || Some("wifi reason".into()),
             || panic!("voice must not override radio")).as_deref(), Some("wifi reason"));
-        assert_eq!(select_header_reason(None, || None, || Some("voice notice".into())).as_deref(), Some("voice notice"));
-        assert!(select_header_reason(None, || None, || None).is_none());
+        assert_eq!(select_header_reason(online, || None, || Some("voice notice".into())).as_deref(), Some("voice notice"));
+        assert!(select_header_reason(online, || None, || None).is_none());
+    }
+
+    #[test]
+    fn w50_steady_online_uses_exact_icon_only_header_and_nononline_keeps_priority() {
+        use SteamConnectionStatus as S;
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let flags = Re5Indicators { controller:true, download:true, settings:true, support:true,
+            bell:true, chat:true, recording:true, party:true, bluetooth:true, battery:true, avatar:true };
+        let mut state = client::State::default();
+        state.phase=client::state::Phase::LoggedIn;
+        state.steam_id=7;
+        state.account="fixture".into();
+        state.link=client::Link::Online;
+        let online=steam_status_from_observations(&state,None);
+        assert_eq!(online,S::Online);
+        // Settings still reads the real authenticated connection status.
+        assert!(!online.label().is_empty());
+        assert!(online.notice().is_none());
+        assert!(!online.settings_link(true));
+        for page in [Page::Settings, Page::GameManage(42)] {
+            let group = SteamHeaderGroup::for_route(&page);
+            let left = re5_left(&page,group,true,false,None);
+            assert_eq!(left, Re5Left::Icon);
+            for scale in [1.0,1.25,1.42,1.5,2.0] {
+                for width in [500.0,1353.5,1920.0] {
+                    let screen=Rect::from_min_size(Pos2::ZERO,vec2(width,761.5));
+                    let mut out=ctx.run_ui(egui::RawInput {screen_rect:Some(screen),..Default::default()},|ui| {
+                        let label=select_header_reason(online,||None,||None);
+                        assert!(label.is_none());
+                        let measured=header_reason_width(ui.ctx(),group,label.as_deref(),scale);
+                        assert!(measured.is_none());
+                        let actual=re5_header_layout_with_reason(screen,scale,left,flags,true,measured);
+                        let stock=re5_header_layout_with_reason(screen,scale,left,flags,true,None);
+                        // No phantom lane or compressed icons/hit geometry.
+                        assert_eq!(actual,stock);
+                        assert!(actual.live.unwrap().reason.is_none());
+                        assert!(actual.search_rect.is_positive() && actual.wifi_rect.is_positive());
+                        assert!(actual.bell_rect.is_positive() && actual.clock_rect.is_positive());
+                        assert!(actual.avatar_rect.is_positive() && actual.battery_rect.is_some());
+                        if let Some(label)=label.as_deref() {
+                            paint_steam_connection_reason(ui.painter(),&actual,label);
+                        }
+                    });
+                    out.textures_delta.clear();
+                    assert!(!collect_shapes(&out.shapes).iter().any(|shape| matches!(shape,egui::Shape::Rect(r)
+                        if r.fill==Color32::from_rgb(32,47,59) || r.fill==Color32::from_rgb(65,54,34))));
+                    assert!(!collect_shapes(&out.shapes).iter().any(|shape| matches!(shape,egui::Shape::Text(t)
+                        if t.galley.job.text==online.label())));
+                }
+            }
+        }
+        // Every non-online/transactional state still outranks other fallback
+        // messages. This does not alter the separate admitted link toast.
+        for status in [S::NotSignedIn,S::Connecting,S::OfflineMode,S::Reconnecting,
+            S::NetworkUnreachable,S::ConnectionFailed,S::Pending,S::OnlineSignInRequired,S::GoOnlineFailed] {
+            assert_eq!(select_header_reason(status,||panic!("radio hidden by transport"),
+                ||panic!("voice hidden by transport")).as_deref(),Some(status.label()));
+        }
+    }
+
+    #[test]
+    fn w50_actual_reason_layout_paint_and_overlay_visibility_keep_long_messages() {
+        use SteamConnectionStatus as S;
+        let ctx=egui::Context::default();
+        ui::install_fonts(&ctx);
+        let page=Page::Settings;
+        let normal=SteamHeaderGroup::for_route(&page);
+        let covered=SteamHeaderGroup::resolve(SteamHeaderContext {
+            page:&page,is_login:false,in_game_normal_play:false,controller_view_fullscreen:false,
+            overlay:SteamOverlayKind::Modal,
+        });
+        assert!(matches!(covered,SteamHeaderGroup::OverlaySuppressed { .. }));
+        let flags=Re5Indicators { controller:true,download:true,settings:true,support:true,
+            bell:true,chat:true,recording:true,party:true,bluetooth:true,battery:true,avatar:true };
+        let long="An intentionally long synthetic radio/voice reason that must be clipped to its own current status cell";
+        let labels=[
+            select_header_reason(S::OfflineMode,||None,||None).unwrap(),
+            select_header_reason(S::Reconnecting,||None,||None).unwrap(),
+            select_header_reason(S::OnlineSignInRequired,||None,||None).unwrap(),
+            select_header_reason(S::Online,||Some(long.into()),||panic!("radio wins")).unwrap(),
+            select_header_reason(S::Online,||None,||Some(long.into())).unwrap(),
+        ];
+        for scale in [1.0,1.25,1.42,1.5,2.0] {
+            for width in [500.0,1353.5] {
+                let screen=Rect::from_min_size(Pos2::ZERO,vec2(width,761.5));
+                for label in &labels {
+                    let mut cell=None;
+                    let mut out=ctx.run_ui(egui::RawInput {screen_rect:Some(screen),..Default::default()},|ui| {
+                        let measured=header_reason_width(ui.ctx(),normal,Some(label),scale);
+                        assert!(measured.is_some());
+                        let layout=re5_header_layout_with_reason(screen,scale,Re5Left::Icon,flags,true,measured);
+                        let reserved=layout.live.unwrap().reason.expect("actual message owns reason lane");
+                        cell=Some(reserved);
+                        let (badge,galley)=steam_connection_badge(ui.painter(),&layout,label)
+                            .expect("nonempty reason must paint");
+                        assert!(reserved.contains_rect(badge) && layout.bar_rect.contains_rect(badge));
+                        assert_eq!(galley.rows.len(),1);
+                        for icon in [layout.search_rect,layout.wifi_rect,layout.bell_rect,layout.clock_rect,layout.avatar_rect] {
+                            assert!(!icon.intersect(badge).is_positive());
+                        }
+                        paint_steam_connection_reason(ui.painter(),&layout,label);
+                        for group in [covered,SteamHeaderGroup::Hidden] {
+                            let hidden_width=header_reason_width(ui.ctx(),group,Some(label),scale);
+                            assert!(hidden_width.is_none());
+                            let hidden=re5_header_layout_with_reason(screen,scale,Re5Left::Icon,flags,true,hidden_width);
+                            assert!(hidden.live.unwrap().reason.is_none());
+                            assert!(hidden.wifi_rect.is_positive() && hidden.clock_rect.is_positive());
+                            assert!(steam_connection_badge(ui.painter(),&hidden,label).is_none());
+                        }
+                    });
+                    out.textures_delta.clear();
+                    let reserved=cell.unwrap();
+                    assert!(collect_shapes(&out.shapes).iter().any(|shape| matches!(shape,egui::Shape::Rect(r)
+                        if r.fill==Color32::from_rgb(65,54,34) && reserved.contains_rect(r.rect))));
+                    assert!(out.shapes.iter().any(|shape| matches!(&shape.shape,egui::Shape::Text(t)
+                        if reserved.contains_rect(shape.clip_rect) && !t.galley.job.text.is_empty())));
+                }
+            }
+        }
     }
 
     #[test]
