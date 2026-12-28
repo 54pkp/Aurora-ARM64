@@ -441,7 +441,7 @@ pub fn parse_bbcode(src: &str) -> Vec<Block> {
         if ["[url", "[p", "[/p", "[list", "[/list", "[olist", "[/olist",
             "[h1", "[h2", "[h3", "[/h1", "[/h2", "[/h3", "[*", "[img", "[previewyoutube",
             "[quote", "[/quote", "[table", "[/table", "[tr", "[/tr", "[hr"]
-            .iter().any(|tag| contents.contains(tag))
+            .iter().any(|tag| contents.contains(*tag))
         { return None; }
         ArticleLink::from_explicit(raw)
     }
