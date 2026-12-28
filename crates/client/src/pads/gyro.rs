@@ -1052,8 +1052,7 @@ impl AimStream {
         let next = config.map(|config| GyroProcessor::with_bias(config, bias, true));
         let changed = self.context != Some(game) || self.processor != next;
         if changed {
-            self.reset_motion();
-            self.live_activation = LiveActivation::WaitingGate;
+            self.retire_live();
             self.context = Some(game);
             self.processor = next;
         }
@@ -1065,6 +1064,14 @@ impl AimStream {
         self.remainder = [0.0; 2];
     }
 
+    /// Lose activation authority as well as the relative integration anchor.
+    /// A pending relative write only resets integration; a new owner, input
+    /// source, calibration boundary or expired report must retire both.
+    pub fn retire_live(&mut self) {
+        self.reset_motion();
+        self.live_activation = LiveActivation::WaitingGate;
+    }
+
     /// Admit both real output modes only under the current scope and a live
     /// physical activation. Do not project a held report on a re-press or
     /// integrate the batch that was queued before a newly observed press.
@@ -1073,8 +1080,7 @@ impl AimStream {
     pub fn admit_live(&mut self, owned: bool, fresh: bool, trigger: GyroTriggerState) -> bool {
         let config = self.processor.as_ref().map(GyroProcessor::config);
         let Some(config) = config.filter(|cfg| owned && cfg.behavior.is_enabled() && cfg.activation_active(trigger)) else {
-            self.live_activation = LiveActivation::WaitingGate;
-            self.reset_motion();
+            self.retire_live();
             return false;
         };
         match self.live_activation {
@@ -1095,6 +1101,30 @@ impl AimStream {
             LiveActivation::WaitingFresh => false,
             LiveActivation::Active => true,
         }
+    }
+
+    /// A scope acquisition is an observation, not an output sample. Both
+    /// AlwaysOn and held activation modes must wait for a later fresh timed
+    /// report after a new foreground/source/calibration or physical gate edge.
+    /// Once the exact scope is active, the reader may keep a still-fresh
+    /// absolute reading; no relative motion is replayed.
+    pub fn admit_scoped_live(
+        &mut self, owned: bool, current_scope: bool, fresh: bool, trigger: GyroTriggerState,
+    ) -> bool {
+        let eligible = owned && self.processor.as_ref().is_some_and(|processor| {
+            let config = processor.config();
+            config.behavior.is_enabled() && config.activation_active(trigger)
+        });
+        if !eligible {
+            self.retire_live();
+            return false;
+        }
+        if !current_scope || matches!(self.live_activation, LiveActivation::WaitingGate) {
+            self.reset_motion();
+            self.live_activation = LiveActivation::WaitingFresh;
+            return false;
+        }
+        self.admit_live(true, fresh, trigger)
     }
 
     /// Stick/D-pad are absolute projections of the current calibrated reading.
@@ -2182,6 +2212,115 @@ mod tests {
             assert_eq!(GyroConfig { activation_button_mask: mask, ..Default::default() }.clamped().activation_button_mask, 0);
             assert!(!GyroTriggerState::from_live_input(&live, false, mask).button_hold);
         }
+    }
+
+    #[test]
+    fn w46_scope_anchor_never_promotes_held_report_for_stick_or_mouse() {
+        let held = GyroTriggerState { button_hold: true, ..Default::default() };
+        let released = GyroTriggerState::default();
+        let rate = [1.0, -32.0, 0.0];
+        let at = |ms: u64| motion(ms * 1_000_000, MotionClock::SdlDevice, rate);
+        for activation in [GyroActivation::AlwaysOn, GyroActivation::ButtonHold] {
+            for behavior in [GyroBehavior::AsRightStick, GyroBehavior::AsLeftStick, GyroBehavior::AsMouse] {
+                let cfg = GyroConfig {
+                    behavior, activation, activation_button_mask: 0x1000,
+                    stick_full_scale_deg_s: 90.0, deadzone_deg_s: 0.0,
+                    mouse_counts_per_deg: 1.0, sensitivity: 1.0, ..Default::default()
+                };
+                let mut aim = AimStream::default();
+                aim.configure(42, Some(cfg), GyroBias::default());
+                // Acquisition batch is fresh by receipt, but belongs to the
+                // pre-publication authority. No cached next-poll projection.
+                assert!(!aim.admit_scoped_live(true, false, true, held));
+                assert!(!aim.admit_scoped_live(true, true, false, held));
+                assert!(aim.admit_scoped_live(true, true, true, held));
+                if behavior == GyroBehavior::AsMouse {
+                    assert!(aim.relative(at(10), held).is_empty());
+                    assert!(aim.relative(at(60), held).dx > 0);
+                } else {
+                    assert!(matches!(aim.gamepad(Some(rate), held),
+                        Some(GyroOutput::RightStick { x, .. } | GyroOutput::LeftStick { x, .. }) if x > 0.0));
+                    assert!(aim.admit_scoped_live(true, true, false, held)); // current held report
+                }
+
+                if activation == GyroActivation::ButtonHold {
+                    assert!(!aim.admit_scoped_live(true, true, false, released));
+                    assert!(!aim.admit_scoped_live(true, true, true, held));
+                    assert!(!aim.admit_scoped_live(true, true, false, held));
+                    assert!(aim.admit_scoped_live(true, true, true, held));
+                }
+                // Calibration/inspection takes the output lease, including when
+                // no sample arrives. The old bias/remainder cannot be replayed.
+                assert!(!aim.admit_scoped_live(false, false, false, held));
+                assert_eq!(aim.remainder, [0.0; 2]);
+                assert!(!aim.admit_scoped_live(true, false, true, held));
+                assert!(!aim.admit_scoped_live(true, true, false, held));
+                assert!(aim.admit_scoped_live(true, true, true, held));
+                if behavior == GyroBehavior::AsMouse {
+                    assert!(aim.relative(at(310), held).is_empty()); // fresh anchor after lost report
+                    assert!(aim.relative(at(360), held).dx > 0);
+                }
+                let new_bias = GyroBias { offset_deg_s: rate, calibrated: true };
+                assert!(aim.configure(42, Some(cfg), new_bias));
+                assert!(!aim.admit_scoped_live(true, false, true, held));
+                assert!(!aim.admit_scoped_live(true, true, false, held));
+                assert!(aim.admit_scoped_live(true, true, true, held));
+                if behavior == GyroBehavior::AsMouse {
+                    assert!(aim.relative(at(410), held).is_empty());
+                    assert!(aim.relative(at(460), held).is_empty());
+                } else {
+                    assert!(matches!(aim.gamepad(Some(rate), held),
+                        Some(GyroOutput::RightStick { x, y }
+                            | GyroOutput::LeftStick { x, y }) if x == 0.0 && y == 0.0));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w46_signed_deadzone_reversal_has_no_mouse_drift_or_absolute_residue() {
+        let neutral = [1.0, -2.0, 0.5];
+        let cfg = GyroConfig { behavior: GyroBehavior::AsMouse,
+            deadzone_deg_s: 5.0, mouse_counts_per_deg: 1.0, sensitivity: 1.0, ..Default::default() };
+        let bias = GyroBias { offset_deg_s: neutral, calibrated: true };
+        let input = GyroTriggerState::default();
+        let mut aim = AimStream::default();
+        aim.configure(42, Some(cfg), bias);
+        let stick = GyroProcessor::with_bias(GyroConfig { behavior: GyroBehavior::AsRightStick,
+            stick_full_scale_deg_s: 90.0, ..cfg }, bias, true);
+        let raw = |speed: f32| [neutral[0], neutral[1] - speed, neutral[2]];
+        let mut ms = 10_u64;
+        let sample = |ms: u64, speed| motion(ms * 1_000_000, MotionClock::SdlDevice, raw(speed));
+        assert!(aim.relative(sample(ms, 0.0), input).is_empty());
+        let mut total = crate::vpad::RelativeMotion::default();
+        for _ in 0..32 {
+            for speed in [15.0_f32, 4.0, 0.0, -4.0, -15.0, 0.0] {
+                ms += 50;
+                let rel = aim.relative(sample(ms, speed), input);
+                total.accumulate(rel);
+                match stick.step(raw(speed), input, 0.0) {
+                    GyroOutput::RightStick { x, y } => {
+                        assert_eq!(y, 0.0);
+                        if speed.abs() <= 5.0 {
+                            assert_eq!(x, 0.0);
+                            assert!(rel.is_empty());
+                        } else {
+                            assert!(x * speed > 0.0);
+                            assert!(rel.dx as f32 * speed >= 0.0 && rel.dx.abs() <= 1);
+                        }
+                    }
+                    other => panic!("expected calibrated stick, got {other:?}"),
+                }
+            }
+        }
+        assert!(total.is_empty(), "symmetric signed motion cannot accumulate pointer drift");
+        // Exactly the report freshness limit is a discontinuity, not a
+        // clamped synthetic delta or a replay of an earlier fractional count.
+        ms += 150;
+        assert!(aim.relative(sample(ms, 100.0), input).is_empty());
+        assert_eq!(aim.remainder, [0.0; 2]);
+        ms += 50;
+        assert!(aim.relative(sample(ms, 0.0), input).is_empty());
     }
 
     #[test]
