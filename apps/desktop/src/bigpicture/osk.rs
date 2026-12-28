@@ -3154,6 +3154,31 @@ fn wrap_focus_target(caps: &[(Id, Rect)], current: Option<Id>, dir: Dir) -> Opti
     target.filter(|&id| id != cur_id)
 }
 
+/// Preserve an explicitly chosen scale whenever its *actual* panel fits.
+/// A narrow/high-zoom viewport can otherwise clip the entire first candidate
+/// row. Reserve one minimum-hit-height for the owner if possible, keeping
+/// the real key height floor (never squash live keys to make the fit pass).
+fn fit_steam_osk_height(screen: Rect, preferred: f32, state: &OskState) -> f32 {
+    let preferred = if preferred.is_finite() && preferred > 0.0 {preferred} else {1.0};
+    if !screen.is_finite() || !screen.is_positive() { return preferred; }
+    let floor = preferred.min(0.5);
+    let floor_h = SteamOskGeometry::measure(floor,state).total;
+    let reserve = (screen.height()-floor_h).clamp(0.0,paint::MIN_HIT_TARGET_PX);
+    let budget = screen.height()-reserve;
+    if SteamOskGeometry::measure(preferred,state).total <= budget {return preferred;}
+    // Below the physical floor the existing clip still disables incomplete
+    // targets. Do not invent clickable rows or claim that they fit.
+    if floor_h >= budget {return floor;}
+    let mut lo=floor;
+    let mut hi=preferred;
+    for _ in 0..20 {
+        let mid=(lo+hi)*0.5;
+        if SteamOskGeometry::measure(mid,state).total <= budget {lo=mid;}
+        else {hi=mid;}
+    }
+    lo
+}
+
 /// Resolve the single effective CSS scale shared by both `draw_overlay` and
 /// `overlay_height_for_ctx` so in-game `draft_roi` / `draft_band` inset height
 /// always matches the actual painted OSK panel with zero gap or overlap.
@@ -3168,11 +3193,12 @@ fn effective_steam_osk_scale(ctx: &egui::Context, screen: Rect, s: f32, state: &
                 .map(|prefs| prefs.sanitized().scale_pct)
         })
         .unwrap_or(state.prefs.scale_pct);
-    if preset == OskThemePreset::SteamDeckDefault && !live_high_contrast && scale_pct == 100 {
+    let preferred=if preset == OskThemePreset::SteamDeckDefault && !live_high_contrast && scale_pct == 100 {
         steam_osk_single_css_scale(screen, s, ctx.pixels_per_point())
     } else {
         s
-    }
+    };
+    fit_steam_osk_height(screen,preferred,state)
 }
 
 /// Current-frame launcher Search geometry, not the previous painted reserve.
@@ -3377,7 +3403,7 @@ pub fn overlay_height(screen: Rect, s: f32, state: &OskState) -> f32 {
         } else {
             s
         };
-        SteamOskGeometry::measure(effective_s, state).total
+        SteamOskGeometry::measure(fit_steam_osk_height(screen,effective_s,state), state).total
     } else {
         overlay_metrics(screen, s, state).0
     }
@@ -11475,6 +11501,46 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn w45_bottom_osk_150_percent_with_large_preference_keeps_live_candidate_and_keyboard_visible() {
+        let screen=Rect::from_min_size(Pos2::ZERO,vec2(720.0,480.0));
+        let ctx=m5_steam_context();
+        let prefs=OskPreferences {scale_pct:125,position:OskPositionMode::DockBottom,
+            enabled_languages:vec![OskInputLanguage::ZhCnPinyin,OskInputLanguage::EnUsQwerty],
+            ..Default::default()};
+        ctx.data_mut(|data|data.insert_temp(Id::unique(OSK_PREFS_CTX_KEY),prefs.clone()));
+        let mut state=w41_steam_fixture();
+        state.apply_preferences(prefs);
+        state.allow_pinyin(true);
+        preedit(&mut state,"ni");
+        assert!(state.composing());
+        assert!(!state.pinyin.candidates().is_empty());
+        assert!(SteamOskGeometry::measure(1.5,&state).total>screen.height());
+        let mut fitted_panel=None;
+        for now in [1.0,1.3] {
+            let mut out=ctx.run_ui(egui::RawInput {screen_rect:Some(screen),time:Some(now),focused:true,..Default::default()},|ui|{
+                let fit=effective_steam_osk_scale(ui.ctx(),screen,1.5,&state);
+                let g=SteamOskGeometry::measure(fit,&state);
+                let panel=g.panel(screen,false);
+                assert!(screen.expand(0.05).contains_rect(panel));
+                assert!(g.key>=paint::MIN_HIT_TARGET_PX && g.candidate_hit>=paint::MIN_HIT_TARGET_PX);
+                assert!(panel.top()>=paint::MIN_HIT_TARGET_PX-0.05);
+                assert_eq!(overlay_height_for_ctx(ui.ctx(),screen,1.5,&state),g.total);
+                assert!(draw_overlay(&mut state,ui,&Theme::default(),1.5,screen,now,"Done",OskInput::default()).is_empty());
+                fitted_panel=Some(panel);
+            });
+            out.textures_delta.clear();
+        }
+        let panel=fitted_panel.unwrap();
+        let first=state.last_caps.iter().find(|(id,_)|*id==Id::unique(("bp-osk-pinyin",2usize))).expect("visible real candidate").1;
+        let bottom=state.last_caps.iter().find(|(id,_)|*id==Id::unique(("bp-osk-k",4usize,6usize))).expect("visible bottom Back").1;
+        assert!(panel.expand(0.05).contains_rect(first) && panel.expand(0.05).contains_rect(bottom));
+        assert!(first.bottom()<=bottom.top() && !first.intersect(bottom).is_positive());
+        assert_eq!(state.prefs.scale_pct,125); // fitting is not a settings write
+        let wide=Rect::from_min_size(Pos2::ZERO,vec2(1920.0,1080.0));
+        assert_eq!(fit_steam_osk_height(wide,1.5,&state),1.5);
     }
 
     #[test]
