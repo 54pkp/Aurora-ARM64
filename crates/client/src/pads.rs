@@ -477,6 +477,78 @@ pub enum ConnectionKind {
     Wireless,
 }
 
+/// The transport's own report clock, never a UI or polling clock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GyroReportSource {
+    SdlEvent,
+    SdlDevice,
+    OdinEvdev,
+}
+
+pub const GYRO_REPORT_MAX_AGE: std::time::Duration = std::time::Duration::from_millis(150);
+
+/// Identity of the raw sample delivered with this LiveInput. Reader time only
+/// expires the lease; it is never used as a replacement hardware report stamp.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GyroReportStamp {
+    pub source: GyroReportSource,
+    pub generation: u64,
+    pub timestamp_ns: u64,
+    pub received_at: std::time::Instant,
+}
+
+impl GyroReportStamp {
+    pub fn is_fresh_at(self, now: std::time::Instant) -> bool {
+        self.generation != 0 && self.timestamp_ns != 0
+            && now.checked_duration_since(self.received_at).is_some_and(|age| age < GYRO_REPORT_MAX_AGE)
+    }
+
+    pub fn same_stream(self, other: Self) -> bool {
+        self.source == other.source && self.generation == other.generation
+    }
+
+    fn from_rate(rate: gyro::TimedRate, generation: u64, received_at: std::time::Instant) -> Self {
+        let source = match rate.clock {
+            gyro::MotionClock::Sdl => GyroReportSource::SdlEvent,
+            gyro::MotionClock::SdlDevice => GyroReportSource::SdlDevice,
+            gyro::MotionClock::Evdev(_) => GyroReportSource::OdinEvdev,
+        };
+        Self { source, generation, timestamp_ns: rate.ns, received_at }
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Copy)]
+struct SdlUiMotion {
+    acceleration: Option<[f32; 3]>,
+    rate_deg_s: [f32; 3],
+    stamp: GyroReportStamp,
+}
+
+/// The Linux SDL UI consumes one selected endpoint's already-admitted event:
+/// the sample and the stamp must describe that same report.
+/// Polling is optional and supplies acceleration only.
+#[cfg(any(target_os = "linux", test))]
+fn selected_sdl_gyro_report(
+    timed: Option<(gyro::TimedRate, std::time::Instant)>,
+    selected_generation: Option<u64>,
+    acceleration: Option<[f32; 3]>,
+    now: std::time::Instant,
+) -> Option<SdlUiMotion> {
+    let (rate, received_at) = timed?;
+    let stamp = GyroReportStamp::from_rate(rate, selected_generation?, received_at);
+    if !matches!(stamp.source, GyroReportSource::SdlEvent | GyroReportSource::SdlDevice)
+        || !stamp.is_fresh_at(now)
+    {
+        return None;
+    }
+    Some(SdlUiMotion {
+        acceleration,
+        rate_deg_s: rate.degrees_per_second,
+        stamp,
+    })
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct LiveInput {
     /// Launcher button mask before applying the optional Nintendo game layout.
@@ -508,6 +580,14 @@ pub struct LiveInput {
     /// Raw gyro rate in degrees/second for calibration, before bias and sensitivity.
     /// SDL's public live `gyro` display remains in radians/second.
     pub raw_gyro: [f32; 3],
+    /// None for cached values without a verified source stamp, or without motion.
+    pub raw_gyro_report: Option<GyroReportStamp>,
+}
+
+impl LiveInput {
+    fn set_raw_gyro_report(&mut self, report: Option<GyroReportStamp>) {
+        self.raw_gyro_report = report.filter(|_| self.has_motion);
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -756,6 +836,7 @@ fn build_live_input(
         accel,
         gyro,
         raw_gyro,
+        raw_gyro_report: None,
     }
 }
 
@@ -1283,6 +1364,7 @@ fn build_live_input_runtime(
         accel,
         gyro,
         raw_gyro,
+        raw_gyro_report: None,
     }
 }
 
@@ -1705,11 +1787,11 @@ mod sdl_dyn {
         pub has_sensor: Option<unsafe extern "C" fn(Gp, i32) -> bool>,
         pub set_sensor_enabled: Option<unsafe extern "C" fn(Gp, i32, bool) -> bool>,
         pub get_sensor_data: Option<unsafe extern "C" fn(Gp, i32, *mut f32, i32) -> bool>,
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
         set_event_enabled: Option<unsafe extern "C" fn(u32, bool)>,
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
         peep_events: Option<unsafe extern "C" fn(*mut SdlEvent, i32, i32, u32, u32) -> i32>,
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
         flush_event: Option<unsafe extern "C" fn(u32)>,
         pub connection_state: Option<unsafe extern "C" fn(Gp) -> i32>,
         pub power_info: Option<unsafe extern "C" fn(Gp, *mut i32) -> i32>,
@@ -1849,11 +1931,11 @@ mod sdl_dyn {
             has_sensor: opt!("SDL_GamepadHasSensor"),
             set_sensor_enabled: opt!("SDL_SetGamepadSensorEnabled"),
             get_sensor_data: opt!("SDL_GetGamepadSensorData"),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
             set_event_enabled: opt!("SDL_SetEventEnabled"),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
             peep_events: opt!("SDL_PeepEvents"),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
             flush_event: opt!("SDL_FlushEvent"),
             connection_state: opt!("SDL_GetGamepadConnectionState"),
             power_info: opt!("SDL_GetGamepadPowerInfo"),
@@ -2006,7 +2088,26 @@ mod sdl_dyn {
         (-(v as i32)).clamp(-32768, 32767) as i16
     }
 
-    pub fn read_raw(sdl: &Sdl, gp: Gp) -> (u16, bool, bool, [bool; 4], [i16; 4], [i16; 2], Option<([f32; 3], [f32; 3])>) {
+    /// Keep the independently valid accelerometer sample even if reading
+    /// the polled gyro fails. Legacy consumers still see the original pair.
+    #[derive(Default)]
+    pub struct SensorPoll {
+        #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+        pub acceleration: Option<[f32; 3]>,
+        #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+        pub legacy_motion: Option<([f32; 3], [f32; 3])>,
+    }
+
+    impl SensorPoll {
+        pub fn from_reads(has_accel: bool, accel: [f32; 3], has_gyro: bool, gyro: [f32; 3]) -> Self {
+            Self {
+                acceleration: (has_accel && accel.iter().all(|axis| axis.is_finite())).then_some(accel),
+                legacy_motion: super::gyro::sdl_motion_frame(has_accel, accel, has_gyro, gyro),
+            }
+        }
+    }
+
+    pub fn read_raw(sdl: &Sdl, gp: Gp) -> (u16, bool, bool, [bool; 4], [i16; 4], [i16; 2], SensorPoll) {
         let b = |i| unsafe { (sdl.button)(gp, i) };
         let a = |i| unsafe { (sdl.axis)(gp, i) };
         let buttons = BUTTONS.iter().filter(|(i, _)| b(*i)).fold(0, |acc, (_, bit)| acc | bit);
@@ -2015,21 +2116,21 @@ mod sdl_dyn {
         let touchpad = b(20);
         let sticks = [a(0), flip(a(1)), a(2), flip(a(3))];
         let triggers = [a(4), a(5)];
-        let motion = sdl.get_sensor_data.and_then(|get_data| {
+        let sensors = sdl.get_sensor_data.map_or_else(SensorPoll::default, |get_data| {
             let mut accel = [0.0f32; 3];
             let mut gyro = [0.0f32; 3];
             let has_a = unsafe { get_data(gp, SENSOR_ACCEL, accel.as_mut_ptr(), 3) };
             let has_g = unsafe { get_data(gp, SENSOR_GYRO, gyro.as_mut_ptr(), 3) };
-            super::gyro::sdl_motion_frame(has_a, accel, has_g, gyro)
+            SensorPoll::from_reads(has_a, accel, has_g, gyro)
         });
-        (buttons, misc, touchpad, paddles, sticks, triggers, motion)
+        (buttons, misc, touchpad, paddles, sticks, triggers, sensors)
     }
 
     // SDL3 SDL_Event is a 128-byte union with 64-bit timestamps. Read
     // SDL_GamepadSensorEvent only after SDL_PeepEvents selected that type.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     const GAMEPAD_SENSOR_UPDATE: u32 = 0x659;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     #[repr(C)]
     #[derive(Clone, Copy)]
     struct GamepadSensorEvent {
@@ -2041,7 +2142,7 @@ mod sdl_dyn {
         data: [f32; 3],
         sensor_timestamp_ns: u64,
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     #[repr(C)]
     #[derive(Clone, Copy)]
     union SdlEvent {
@@ -2049,7 +2150,7 @@ mod sdl_dyn {
         padding: [u8; 128],
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     pub fn enable_timed_gyro(sdl: &Sdl) -> bool {
         if let (Some(toggle), Some(_), Some(flush)) = (sdl.set_event_enabled, sdl.peep_events, sdl.flush_event) {
             unsafe {
@@ -2062,7 +2163,7 @@ mod sdl_dyn {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     pub fn gyro_events(sdl: &Sdl, out: &mut Vec<(u32, super::gyro::TimedRate, bool)>) -> bool {
         out.clear();
         let (Some(peep), Some(flush)) = (sdl.peep_events, sdl.flush_event) else { return false; };
@@ -2652,6 +2753,41 @@ mod w17_inventory_receipt_tests {
     }
 
     #[test]
+    fn w19_raw_report_identity_never_renews_from_cached_ui_motion() {
+        let now = Instant::now();
+        let rate = gyro::TimedRate {
+            clock: gyro::MotionClock::SdlDevice, ns: 83_000_000,
+            degrees_per_second: [1.0, -2.0, 3.0],
+        };
+        let stamp = GyroReportStamp::from_rate(rate, 21, now);
+        assert!(stamp.is_fresh_at(now));
+        assert!(stamp.is_fresh_at(now + GYRO_REPORT_MAX_AGE - Duration::from_millis(1)));
+        assert!(!stamp.is_fresh_at(now + GYRO_REPORT_MAX_AGE));
+        // The same observed report has the same device stamp even when the
+        // UI is sampled later; a clock change or replug is another stream.
+        assert_eq!(GyroReportStamp::from_rate(rate, 21, now), stamp);
+        let replug = GyroReportStamp::from_rate(rate, 22, now);
+        let other_clock = GyroReportStamp::from_rate(
+            gyro::TimedRate { clock: gyro::MotionClock::Sdl, ..rate }, 21, now);
+        assert!(!stamp.same_stream(replug));
+        assert!(!stamp.same_stream(other_clock));
+        assert!(!GyroReportStamp::from_rate(rate, 0, now).is_fresh_at(now));
+
+        let mut live = LiveInput::default();
+        live.set_raw_gyro_report(Some(stamp));
+        assert_eq!(live.raw_gyro_report, None);
+        live.has_motion = true;
+        live.raw_gyro = rate.degrees_per_second;
+        live.set_raw_gyro_report(Some(stamp));
+        assert_eq!(live.raw_gyro_report, Some(stamp));
+        // A cached direct read may keep displaying motion, but cannot retain
+        // a report when the producer has no current independent witness.
+        live.set_raw_gyro_report(None);
+        assert!(live.has_motion);
+        assert_eq!(live.raw_gyro_report, None);
+    }
+
+    #[test]
     fn w17_relative_ack_does_not_block_120hz_and_only_latched_exact_lease_survives() {
         let now = Instant::now();
         let deadline = now + Duration::from_millis(12);
@@ -3061,7 +3197,15 @@ mod platform {
         SERIAL.fetch_add(1, Ordering::Relaxed)
     }
 
+    fn next_gyro_instance() -> Option<u64> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1)).ok()
+    }
+
     struct OpenPad {
+        gyro_instance: Option<u64>,
+        sdl_rates: super::gyro::FreshSdlRates,
+        gyro_endpoint: super::inspection::GyroEndpoint,
         r5: super::action_layers::R5Runtime,
         extended_gate: super::action_layers::ExtendedButtonsGate,
         id: u32,
@@ -3076,7 +3220,6 @@ mod platform {
         mapping: Option<String>,
         has_gyro: bool,
         aim: super::gyro::AimStream,
-        gyro_endpoint: super::inspection::GyroEndpoint,
         rumble: (u16, u16),
         rumbled: Instant,
         vpad: Option<crate::vpad::VirtualXboxPad>,
@@ -3186,6 +3329,8 @@ mod platform {
         let mut scanned: Option<Instant> = None;
         let mut published = [super::PublishedSlot::default(); shm::SLOTS];
         let mut real_xinput_count = 0usize;
+        let mut timed_gyro = sdl_dyn::enable_timed_gyro(sdl);
+        let mut gyro_events = Vec::new();
         loop {
             if !reader_needed() {
                 let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
@@ -3213,7 +3358,9 @@ mod platform {
             unsafe { (sdl.update)() };
             let force = FORCE_RESCAN.swap(false, Ordering::AcqRel);
             let soft = SOFT_REPROBE.swap(false, Ordering::AcqRel);
-            if FLUSH_NEUTRAL.swap(false, Ordering::AcqRel) {
+            let flush_neutral = FLUSH_NEUTRAL.swap(false, Ordering::AcqRel);
+            let mut gyro_fence = force || soft || flush_neutral;
+            if flush_neutral {
                 for o in &mut pads {
                     if let Some(vp) = o.vpad.as_mut() {
                         let _ = vp.update(crate::vpad::VirtualPadState::default());
@@ -3277,6 +3424,9 @@ mod platform {
                     let cal_key = device_calibration_key(vendor, product, &name);
                     let conn_id = super::with_hardware_token(format!("sdl-{id}-{}", next_connection()), sdl_dyn::serial(sdl, gp).as_deref());
                     pads.push(OpenPad {
+                        gyro_instance: next_gyro_instance(),
+                        sdl_rates: Default::default(),
+                        gyro_endpoint: Default::default(),
                         r5: Default::default(),
                         extended_gate: Default::default(),
                         id,
@@ -3291,14 +3441,25 @@ mod platform {
                         mapping,
                         has_gyro,
                         aim: Default::default(),
-                        gyro_endpoint: Default::default(),
                         rumble: (0, 0),
                         rumbled: Instant::now(),
                         vpad: None,
                     });
                     summary_dirty = true;
+                    gyro_fence = true;
                 }
             }
+
+            if gyro_fence {
+                timed_gyro = sdl_dyn::enable_timed_gyro(sdl);
+                for pad in &mut pads {
+                    pad.sdl_rates.discard();
+                    pad.gyro_endpoint.revoke();
+                    pad.aim.reset_motion();
+                }
+            }
+            gyro_events.clear();
+            let gyro_stream_ok = timed_gyro && !flush_neutral && sdl_dyn::gyro_events(sdl, &mut gyro_events);
 
             let cfg = settings_cache.get();
             let ergo = super::ergonomics();
@@ -3341,9 +3502,31 @@ mod platform {
                     return false;
                 }
                 let pad_cal = cfg.calibration_for(&o.cal_key);
-                let (buttons, misc, touchpad, paddles, sticks, triggers, motion) = sdl_dyn::read_raw(sdl, o.gp);
-                let gyro_bias = o.gyro_endpoint.observe(Some(&o.conn_id), (o.has_gyro && motion.is_some())
-                    .then_some(super::inspection::GyroSource::Sdl3));
+                let (buttons, misc, touchpad, paddles, sticks, triggers, sensors) = sdl_dyn::read_raw(sdl, o.gp);
+                let motion = sensors.legacy_motion;
+                let report_now = Instant::now();
+                if o.sdl_rates.expire(report_now) {
+                    o.gyro_endpoint.revoke();
+                    o.aim.reset_motion();
+                }
+                if o.has_gyro && gyro_stream_ok {
+                    for (_, sample, _) in gyro_events.iter().filter(|(id, _, _)| *id == o.id) {
+                        o.sdl_rates.accept(*sample, report_now);
+                    }
+                } else {
+                    o.sdl_rates.discard();
+                }
+                if o.sdl_rates.take_discontinuity() | o.sdl_rates.take_clock_change() {
+                    o.gyro_endpoint.revoke();
+                    o.aim.reset_motion();
+                }
+                let timed = o.sdl_rates.current_report(report_now);
+                let report = timed.zip(o.gyro_instance).map(|((rate, received_at), generation)|
+                    super::GyroReportStamp::from_rate(rate, generation, received_at))
+                    .filter(|stamp| !flush_neutral && stamp.is_fresh_at(report_now));
+                let gyro_bias = o.gyro_endpoint.observe(Some(&o.conn_id), report
+                    .filter(|_| pad_cal.gyro_enabled && motion.is_some())
+                    .map(|_| super::inspection::GyroSource::Sdl3));
                 let paddles = super::PaddleSample::gated(&mut o.extended_gate, game_cfg.as_ref(), paddles);
                 let r5_mask = super::r5_sample(&mut o.r5, game_id, game_cfg.as_ref(), paddles.effective, buttons);
                 let lx_f = sticks[0] as f32 / 32767.0;
@@ -3374,7 +3557,7 @@ mod platform {
                 let trigger = super::gyro_trigger(triggers, paddles, &pad_cal, &ergo, game_cfg.as_ref(), touch);
                 o.aim.configure(game_id,
                     super::effective_gyro_config(pad_cal.gyro_enabled, gyro_config, game_cfg.as_ref()), gyro_bias);
-                let gyro_output = o.aim.gamepad(motion.map(|(_, rate)| rate.map(f32::to_degrees)), trigger);
+                let gyro_output = o.aim.gamepad(timed.filter(|_| report.is_some()).map(|(rate, _)| rate.degrees_per_second), trigger);
                 let mut vstate = build_virtual_pad_state(
                     buttons,
                     paddles,
@@ -3402,8 +3585,11 @@ mod platform {
                         device_id: o.id,
                         ..Default::default()
                     };
-                    if pad_cal.gyro_enabled && let Some((accel, gyro)) = motion {
-                        let corrected = super::apply_gyro_bias(gyro.map(f32::to_degrees), gyro_bias);
+                    // Shared memory carries only actual, current timed rates.
+                    if pad_cal.gyro_enabled && report.is_some()
+                        && let (Some((accel, _)), Some((rate, _))) = (motion, timed)
+                    {
+                        let corrected = super::apply_gyro_bias(rate.degrees_per_second, gyro_bias);
                         st.set_motion(accel, corrected.map(f32::to_radians));
                     }
                     st
@@ -3484,7 +3670,7 @@ mod platform {
                 if ui_on {
                     let (conn, batt) = sdl_dyn::connection_and_battery(sdl, o.gp);
                     let (accel, gyro, has_m) = match motion {
-                        Some((a, g)) => (a, g.map(f32::to_degrees), true),
+                        Some((a, g)) => (a, timed.map_or(g.map(f32::to_degrees), |(r, _)| r.degrees_per_second), true),
                         None => ([0.0; 3], [0.0; 3], false),
                     };
                     let mut live = build_live_input_runtime(
@@ -3508,6 +3694,7 @@ mod platform {
                         paddle_mapping,
                     );
                     super::apply_gyro_to_pad(gyro_output, &mut live);
+                    live.set_raw_gyro_report(report);
                     live.gyro = live.gyro.map(f32::to_radians); // preserve existing SDL display/inspection units
                     live.buttons |= r5_mask;
                     ui_list.push(DetectedController {
@@ -4009,6 +4196,7 @@ mod platform {
         accel: [f32; 3],
         rate_deg_s: [f32; 3],
         fresh: Option<super::gyro::TimedRate>,
+        report: Option<super::GyroReportStamp>,
         generation: u32,
     }
 
@@ -4107,7 +4295,7 @@ mod platform {
             // A poll with no new sample after a SYN_DROPPED boundary is
             // not another loss. Otherwise a 1-report-per-poll device
             // could never leave resynchronization.
-            self.last_report?;
+            let received_at = self.last_report?;
             if fresh_ns.is_some() {
                 let axis = |code: u32| -> Option<f32> {
                     let mut abs = [0_i32; 6]; // input_absinfo: value, min, max, fuzz, flat, resolution
@@ -4126,8 +4314,13 @@ mod platform {
                 self.last_motion = Some((accel, [x, y, z]));
             }
             let (accel, rate) = self.last_motion?;
-            Some(OdinMotionSample { accel, rate_deg_s: rate, generation: self.generation, fresh: self.clock.zip(fresh_ns)
-                .map(|(clock, ns)| super::gyro::TimedRate { clock, ns, degrees_per_second: rate }) })
+            let stamped_rate = |(clock, ns)| super::gyro::TimedRate { clock, ns, degrees_per_second: rate };
+            Some(OdinMotionSample {
+                accel, rate_deg_s: rate, generation: self.generation,
+                fresh: self.clock.zip(fresh_ns).map(stamped_rate),
+                report: self.clock.zip(self.last_device_ns).map(|stamp|
+                    super::GyroReportStamp::from_rate(stamped_rate(stamp), u64::from(self.generation), received_at)),
+            })
         }
     }
 
@@ -4736,7 +4929,9 @@ mod platform {
             let flush_neutral = FLUSH_NEUTRAL.swap(false, Ordering::AcqRel);
             if flush_neutral {
                 super::revoke_gyro_foreground();
+                if let Some(imu) = pair.aux.imu.as_mut() { imu.discard_report(); }
                 for o in &mut pads {
+                    o.gyro_endpoint.revoke();
                     o.r5 = Default::default();
                     o.aim.reset_motion();
                     o.sdl_rates.discard();
@@ -4923,7 +5118,7 @@ mod platform {
             let virtual_on = vpad_active();
             let virtual_include_xbox = vpad_include_xbox();
             let ui_on = ui_active();
-            let imu_frame = if (ui_on || virtual_on) && pair.source_bound {
+            let imu_frame = if (ui_on || virtual_on) && pair.source_bound && !flush_neutral {
                 pair.aux.imu.as_mut().and_then(OdinMotion::sample)
             } else { None };
             let imu_clock = pair.aux.imu.as_ref().and_then(|m|m.clock);
@@ -4995,7 +5190,7 @@ mod platform {
                         super::record_pulse(Some(stamp), false);
                     }
                 }
-                let (buttons, misc, touchpad, paddles, sticks, triggers, motion) = sdl_dyn::read_raw(sdl, o.gp);
+                let (buttons, misc, touchpad, paddles, sticks, triggers, sensors) = sdl_dyn::read_raw(sdl, o.gp);
                 let paddles = pair.paddles(o.kernel_input.as_deref(), paddles);
                 let paddles = super::PaddleSample::gated(&mut o.extended_gate, game_cfg.as_ref(), paddles);
                 // Same actual instance identity used by DetectedController and
@@ -5071,30 +5266,46 @@ mod platform {
                 } else {
                     o.sdl_rates.discard();
                 }
-                let sdl_discontinuity = o.sdl_rates.take_discontinuity();
+                let sdl_discontinuity = o.sdl_rates.take_discontinuity() | o.sdl_rates.take_clock_change();
                 if sdl_discontinuity {
                     o.aim.reset_motion();
                     o.gyro_endpoint.revoke();
                 }
-                let sdl_rate = o.sdl_rates.current(report_now);
+                // One admitted SDL event supplies rate and the identical calibration receipt.
+                // A failed acceleration poll must not hide a valid gyro report.
+                let sdl_report = super::selected_sdl_gyro_report(
+                    o.sdl_rates.current_report(report_now),
+                    (sdl_gyro_selected && gyro_stream_ok && !flush_neutral)
+                        .then_some(u64::from(o.launcher_id)),
+                    sensors.acceleration,
+                    report_now,
+                );
+                let sdl_rate = sdl_report.map(|motion| motion.rate_deg_s);
+                let report = if sdl_gyro_selected {
+                    sdl_report.map(|motion| motion.stamp)
+                } else {
+                    bound_imu.and_then(|motion| motion.report)
+                }.filter(|stamp| !flush_neutral && stamp.is_fresh_at(report_now));
                 let degree_rate = if sdl_gyro_selected {
                     sdl_rate
                 } else {
                     bound_imu.map(|m| m.rate_deg_s).filter(|_| !flush_neutral)
-                };
+                }.filter(|_| report.is_some());
                 let source = if sdl_gyro_selected {
-                    sdl_rate.map(|_| super::inspection::GyroSource::Sdl3)
+                    report.map(|_| super::inspection::GyroSource::Sdl3)
+                } else if ui_on || virtual_on {
+                    bound_imu.filter(|_| report.is_some())
+                        .map(|imu| super::inspection::GyroSource::OdinImu(imu.generation))
                 } else {
-                    let generation = if ui_on || virtual_on {
-                        bound_imu.map(|m| m.generation)
-                    } else {
-                        pair.aux.imu.as_ref().filter(|_| pair.bound_primary(o.kernel_input.as_deref()))
-                            .map(|imu| imu.generation)
-                    };
-                    generation.map(super::inspection::GyroSource::OdinImu)
+                    // An existing calibrated connection survives deliberate idle.
+                    // There is no current report when the sensor is unopened.
+                    pair.aux.imu.as_ref().filter(|imu| pair.bound_primary(o.kernel_input.as_deref())
+                        && imu.clock.is_some())
+                        .map(|imu| super::inspection::GyroSource::OdinImu(imu.generation))
                 };
                 let gyro_endpoint_id = pair.bound_id(o.kernel_input.as_deref(), &o.conn_id);
-                let gyro_bias = o.gyro_endpoint.observe(Some(gyro_endpoint_id.as_ref()), source);
+                let gyro_bias = o.gyro_endpoint.observe(Some(gyro_endpoint_id.as_ref()),
+                    source.filter(|_| pad_cal.gyro_enabled && !flush_neutral));
                 let gyro_config = super::effective_gyro_config(pad_cal.gyro_enabled, gyro_config, game_cfg.as_ref());
                 let trigger = super::gyro_trigger(triggers, paddles, &pad_cal, &ergo, game_cfg.as_ref(),
                     touchpads.iter().any(|t| t.down));
@@ -5113,11 +5324,11 @@ mod platform {
                     let clock = sdl_rate.and(report_clock.or_else(|| previous_clock.filter(|c| is_sdl_clock(*c))));
                     (sdl_rate, clock, report_clock.is_some())
                 } else {
-                    let bound = bound_imu.filter(|_| !flush_neutral && imu_clock.is_some());
+                    let bound = bound_imu.filter(|_| !flush_neutral && imu_clock.is_some() && report.is_some());
                     (bound.map(|m| m.rate_deg_s), bound.and(imu_clock),
                         bound.is_some_and(|m| m.fresh.is_some()))
                 };
-                let rate = rate.filter(|xyz| xyz.iter().all(|v| v.is_finite()));
+                let rate = rate.filter(|xyz| report.is_some() && xyz.iter().all(|v| v.is_finite()));
                 if previous_clock.is_some_and(|old| Some(old) != clock)
                     || ((sdl_expired || sdl_discontinuity)
                         && (sdl_gyro_selected || previous_clock.is_some_and(is_sdl_clock)))
@@ -5309,7 +5520,10 @@ mod platform {
 
                 if ui_on {
                     let (accel, gyro, has_m) = if sdl_gyro_selected {
-                        motion.zip(sdl_rate).map_or(([0.; 3], [0.; 3], false), |((a, _), rate)| (a, rate, true))
+                        sdl_report.map_or(([0.0; 3], [0.0; 3], false), |motion| {
+                            // Acceleration is optional; the admitted timed gyro determines has_motion.
+                            (motion.acceleration.unwrap_or_default(), motion.rate_deg_s, true)
+                        })
                     } else {
                         bound_imu.filter(|_| !flush_neutral)
                             .map_or(([0.; 3], [0.; 3], false), |m| (m.accel, m.rate_deg_s, true))
@@ -5335,6 +5549,7 @@ mod platform {
                         paddle_mapping,
                     );
                     super::apply_gyro_to_pad(gyro_output, &mut live);
+                    live.set_raw_gyro_report(report.filter(|_| !flush_neutral));
                     live.gyro = live.gyro.map(f32::to_radians); // preserve existing SDL display/inspection units
                     live.buttons |= r5_mask;
                     ui_list.push(DetectedController {
@@ -6109,7 +6324,13 @@ mod platform {
             }
             let force = FORCE_RESCAN.swap(false, Ordering::AcqRel)
                 | SOFT_REPROBE.swap(false, Ordering::AcqRel);
-            if FLUSH_NEUTRAL.swap(false, Ordering::AcqRel) {
+            let flush_neutral = FLUSH_NEUTRAL.swap(false, Ordering::AcqRel);
+            if flush_neutral {
+                for (aim, endpoint) in native_aim.values_mut() {
+                    aim.reset_motion();
+                    endpoint.revoke();
+                }
+                if let Some(imu) = pair.aux.imu.as_mut() { imu.discard_report(); }
                 for (_, node) in &mut nodes {
                     if let OpenNode::Evdev { raw, .. } | OpenNode::Js { raw, .. } = node {
                         *raw = RawLinuxState::default();
@@ -6138,7 +6359,7 @@ mod platform {
                 summary_dirty = true;
             }
             let ui_on = ui_active();
-            let imu_frame = if ui_on && pair.source_bound {
+            let imu_frame = if ui_on && pair.source_bound && !flush_neutral {
                 pair.aux.imu.as_mut().and_then(OdinMotion::sample)
             } else { None };
             let preferred = super::slot_order();
@@ -6223,19 +6444,22 @@ mod platform {
                         &pad_cal,
                     ).with_glyph_family(super::LauncherGlyphFamily::from_device(pad.family, pad.vendor_id, &pad.name)));
                 }
-                let motion = imu_frame.filter(|_| pair.bound_primary(pad.kernel_path.as_deref())
-                    && !matches!(node, OpenNode::MetadataOnly));
+                let owns_imu = pair.bound_primary(pad.kernel_path.as_deref()) && !matches!(node, OpenNode::MetadataOnly);
+                let motion = imu_frame.filter(|_| owns_imu);
+                let report = motion.and_then(|imu| imu.report)
+                    .filter(|stamp| !flush_neutral && stamp.is_fresh_at(Instant::now()));
                 let (aim, gyro_endpoint) = native_aim.entry(pad.launcher_id).or_default();
-                // Do not declare sensor loss solely because this read-only
+                // Do not declare sensor loss solely because the read-only
                 // projection is intentionally unopened while UI is idle.
-                let source = if ui_on {
-                    motion.map(|m| super::inspection::GyroSource::OdinImu(m.generation))
+                let gyro_source = if ui_on {
+                    motion.filter(|_| report.is_some())
+                        .map(|imu| super::inspection::GyroSource::OdinImu(imu.generation))
                 } else {
-                    pair.aux.imu.as_ref().filter(|_| pair.bound_primary(pad.kernel_path.as_deref())
-                        && !matches!(node, OpenNode::MetadataOnly))
+                    pair.aux.imu.as_ref().filter(|imu| owns_imu && imu.clock.is_some())
                         .map(|imu| super::inspection::GyroSource::OdinImu(imu.generation))
                 };
-                let gyro_bias = gyro_endpoint.observe(bound.as_deref(), source);
+                let gyro_bias = gyro_endpoint.observe(bound.as_deref(),
+                    gyro_source.filter(|_| pad_cal.gyro_enabled && !flush_neutral));
                 if ui_on {
                     let (accel, degrees) = motion.map_or(([0.; 3], [0.; 3]), |m| (m.accel, m.rate_deg_s));
                     let mut live = match node {
@@ -6270,8 +6494,9 @@ mod platform {
                     };
                     let mut trigger = super::gyro::GyroTriggerState::from_live_input(&live, touch, 0);
                     trigger.back_paddle = paddles.physical.iter().any(|down| *down);
-                    let output = aim.gamepad(motion.map(|m| m.rate_deg_s), trigger);
+                    let output = aim.gamepad(motion.filter(|_| report.is_some()).map(|m| m.rate_deg_s), trigger);
                     super::apply_gyro_to_pad(output, &mut live);
+                    live.set_raw_gyro_report(report);
                     live.gyro = live.gyro.map(f32::to_radians);
                     list.push(DetectedController {
                         id: bound
@@ -6436,6 +6661,143 @@ mod tests {
 
     use super::*;
     use shm::FAMILY_ALL;
+
+    fn w19_sdl_ui_rate(ns: u64, clock: gyro::MotionClock) -> gyro::TimedRate {
+        gyro::TimedRate {
+            clock,
+            ns,
+            degrees_per_second: [10.0, -4.0, 0.5],
+        }
+    }
+
+    #[test]
+    fn ui_w19_sdl_timed_report_survives_missing_and_failed_poll() {
+        let received_at = std::time::Instant::now();
+        let mut cache = gyro::FreshSdlRates::default();
+        let rate = w19_sdl_ui_rate(19, gyro::MotionClock::SdlDevice);
+        assert!(cache.accept(rate, received_at));
+
+        let accel = [0.0, 9.8, 0.0];
+        for (sensors, expected_accel) in [
+            (sdl_dyn::SensorPoll::default(), None),
+            (sdl_dyn::SensorPoll::from_reads(true, accel, false, [0.0; 3]), Some(accel)),
+            (sdl_dyn::SensorPoll::from_reads(true, [f32::NAN; 3], false, [1.0; 3]), None),
+        ] {
+            assert!(sensors.legacy_motion.is_none());
+            let motion = selected_sdl_gyro_report(
+                cache.current_report(received_at), Some(7), sensors.acceleration, received_at,
+            ).unwrap();
+            assert_eq!(motion.acceleration, expected_accel);
+            assert_eq!(motion.rate_deg_s, rate.degrees_per_second);
+            assert_eq!(motion.stamp, GyroReportStamp {
+                source: GyroReportSource::SdlDevice,
+                generation: 7,
+                timestamp_ns: 19,
+                received_at,
+            });
+
+            let cal = PadCalibration { gyro_enabled: true, gyro_sensitivity: 2.0, ..Default::default() };
+            let mut live = build_live_input_runtime(
+                0, false, false, [false; 4], 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                motion.acceleration.unwrap_or_default(), motion.rate_deg_s, true, &cal,
+                &haptics::ControllerErgonomicsProfile::default(),
+                gyro::GyroBias { offset_deg_s: [1.0, -1.0, 0.5], calibrated: true }, None, None,
+            );
+            live.set_raw_gyro_report(Some(motion.stamp));
+            live.gyro = live.gyro.map(f32::to_radians);
+            assert!(live.has_motion);
+            assert_eq!(live.accel, expected_accel.unwrap_or_default());
+            assert_eq!(live.raw_gyro, rate.degrees_per_second);
+            assert_eq!(live.gyro, [18.0_f32, -6.0, 0.0].map(f32::to_radians));
+            assert_eq!(live.raw_gyro_report, Some(motion.stamp));
+
+            // Keep the existing emission filter: a disabled/no-motion
+            // consumer cannot acquire calibration merely from the stamp.
+            let mut disabled = LiveInput::default();
+            disabled.set_raw_gyro_report(Some(motion.stamp));
+            assert!(disabled.raw_gyro_report.is_none());
+        }
+    }
+
+    #[test]
+    fn ui_w19_sdl_timed_report_never_uses_poll_only_or_stale_input() {
+        let now = std::time::Instant::now();
+        let sensor_poll = sdl_dyn::SensorPoll::from_reads(true, [0.0, 9.8, 0.0], true, [0.2; 3]);
+        assert!(sensor_poll.legacy_motion.is_some());
+        assert!(selected_sdl_gyro_report(None, Some(7), sensor_poll.acceleration, now).is_none());
+
+        let rate = w19_sdl_ui_rate(4, gyro::MotionClock::Sdl);
+        let timed = Some((rate, now));
+        assert!(selected_sdl_gyro_report(timed, None, None, now).is_none());
+        assert!(selected_sdl_gyro_report(timed, Some(0), None, now).is_none());
+        assert!(selected_sdl_gyro_report(
+            Some((w19_sdl_ui_rate(4, gyro::MotionClock::Evdev(5)), now)),
+            Some(7), None, now,
+        ).is_none());
+        assert!(selected_sdl_gyro_report(
+            Some((w19_sdl_ui_rate(0, gyro::MotionClock::Sdl), now)), Some(7), None, now,
+        ).is_none());
+        assert!(selected_sdl_gyro_report(timed, Some(7), None, now + GYRO_REPORT_MAX_AGE).is_none());
+        assert!(selected_sdl_gyro_report(
+            timed, Some(7), None, now + std::time::Duration::from_millis(149),
+        ).is_some());
+    }
+
+    #[test]
+    fn ui_w19_sdl_timed_report_repeats_do_not_add_or_renew_tickets() {
+        let start = std::time::Instant::now();
+        for frame_ms in [8, 16, 33] {
+            let mut cache = gyro::FreshSdlRates::default();
+            let mut last_stamp = None;
+            let mut independent = 0;
+            for ns in 1..=120 {
+                let at = start + std::time::Duration::from_millis(ns * 6 * frame_ms);
+                let rate = w19_sdl_ui_rate(ns, gyro::MotionClock::Sdl);
+                assert!(cache.accept(rate, at));
+                let motion = selected_sdl_gyro_report(cache.current_report(at), Some(7), None, at).unwrap();
+                assert_ne!(last_stamp, Some(motion.stamp));
+                last_stamp = Some(motion.stamp);
+                independent += 1;
+                for repeat in 1..=5 {
+                    let later = at + std::time::Duration::from_millis(repeat * frame_ms);
+                    assert!(!cache.accept(rate, later));
+                    if let Some(held) = selected_sdl_gyro_report(cache.current_report(later), Some(7), None, later) {
+                        assert_eq!(held.stamp, motion.stamp);
+                        assert_eq!(held.rate_deg_s, motion.rate_deg_s);
+                    } else {
+                        assert!(later - at >= GYRO_REPORT_MAX_AGE);
+                    }
+                }
+                if ns > 1 {
+                    assert!(!cache.accept(w19_sdl_ui_rate(ns - 1, gyro::MotionClock::Sdl), at));
+                }
+            }
+            assert_eq!(independent, 120);
+        }
+    }
+
+    #[test]
+    fn ui_w19_sdl_timed_report_retires_clock_and_endpoint_identity() {
+        let now = std::time::Instant::now();
+        let mut first = gyro::FreshSdlRates::default();
+        let mut replacement = gyro::FreshSdlRates::default();
+        let old_event = w19_sdl_ui_rate(7, gyro::MotionClock::Sdl);
+        assert!(first.accept(old_event, now));
+        let old = selected_sdl_gyro_report(first.current_report(now), Some(7), None, now).unwrap();
+        assert!(selected_sdl_gyro_report(replacement.current_report(now), Some(8), None, now).is_none());
+
+        assert!(first.accept(w19_sdl_ui_rate(2, gyro::MotionClock::SdlDevice), now));
+        assert!(first.take_clock_change());
+        let new_clock = selected_sdl_gyro_report(first.current_report(now), Some(7), None, now).unwrap();
+        assert!(!new_clock.stamp.same_stream(old.stamp));
+        first.discard();
+        assert!(!first.accept(old_event, now));
+        assert!(selected_sdl_gyro_report(first.current_report(now), Some(7), None, now).is_none());
+
+        assert!(replacement.accept(old_event, now));
+        let new_endpoint = selected_sdl_gyro_report(replacement.current_report(now), Some(8), None, now).unwrap();
+        assert!(!new_endpoint.stamp.same_stream(old.stamp));
+    }
 
     #[test]
     fn passive_observers_do_not_evict_one_another_and_drop_stops_delivery() {

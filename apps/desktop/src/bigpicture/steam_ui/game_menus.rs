@@ -219,6 +219,478 @@ fn take_family_review(
     accepted
 }
 
+/// Native picker targets forwarded from the Controller Overview. These are
+/// local preferences, never a Steam Play tool selection.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DeviceTarget { Face, Preset }
+
+#[derive(Clone, Copy)]
+enum DeviceOrigin {
+    Gear(GearReturn),
+    Controller(Id),
+    Properties(Id),
+}
+
+impl DeviceOrigin {
+    fn row(self) -> Id {
+        match self {
+            Self::Gear(gear) => gear.row,
+            Self::Controller(row) | Self::Properties(row) => row,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct DeviceOpen {
+    owner: model::SteamId,
+    app: AppId,
+    target: DeviceTarget,
+    frame: u64,
+    // Gear enters through the existing, typed OpenProperties dispatch. It
+    // cannot supply the page token until that exact action is consumed.
+    visit: Option<(u64, u64)>,
+    origin: DeviceOrigin,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+struct DeviceScope {
+    owner: model::SteamId,
+    login: u64,
+    app: AppId,
+    visit: (u64, u64),
+    tab: GamePropertiesTab,
+    viewport: egui::ViewportId,
+}
+
+#[derive(Clone)]
+struct DeviceSheet {
+    scope: DeviceScope,
+    opened: u64,
+    painted: u64,
+    origin: DeviceOrigin,
+    parent: Option<Page>,
+    target: DeviceTarget,
+    saved: client::device_emulation::DeviceEmulationPolicy,
+}
+
+fn device_open_key(ctx: &egui::Context) -> Id {
+    Id::unique(("w19-device-preferences-open", ctx.viewport_id()))
+}
+
+fn device_sheet_key(ctx: &egui::Context) -> Id {
+    Id::unique(("w19-device-preferences-sheet", ctx.viewport_id()))
+}
+
+fn take_device_preferences(ctx: &egui::Context) -> (Option<DeviceOpen>, Option<DeviceSheet>) {
+    let open_key = device_open_key(ctx);
+    let sheet_key = device_sheet_key(ctx);
+    // Read and retire both real tickets in one data lock. Missing tickets must
+    // remain absent, so never add Default just to call IdTypeMap::remove_temp.
+    ctx.data_mut(|d| {
+        let opening = d.get_temp::<DeviceOpen>(open_key);
+        let sheet = d.get_temp::<DeviceSheet>(sheet_key);
+        d.remove::<DeviceOpen>(open_key);
+        d.remove::<DeviceSheet>(sheet_key);
+        (opening, sheet)
+    })
+}
+
+fn device_visit(bp: &BigPicture) -> (u64, u64) {
+    (bp.page_focus_epoch, bp.page_since.to_bits())
+}
+
+fn queue_device_preferences(ctx: &egui::Context, request: DeviceOpen) {
+    ctx.data_mut(|d| {
+        d.remove::<DeviceSheet>(device_sheet_key(ctx));
+        d.insert_temp(device_open_key(ctx), request);
+    });
+    ctx.request_repaint();
+}
+
+pub(crate) fn open_device_preferences(
+    bp: &mut BigPicture, ui: &mut Ui, owner: model::SteamId, id: AppId,
+    target: DeviceTarget, now: f64,
+) {
+    if !cfg!(any(test, all(target_os = "linux", target_arch = "aarch64")))
+        || owner == 0 || id == 0 || !ui.is_enabled() || !bp.is_steam_skin()
+        || bp.in_game() || !super::super::handoff::focused(ui.ctx())
+        || bp.menu.is_some() || bp.quick_access.is_some() || bp.launch_dialog
+    {
+        return;
+    }
+    let origin = match bp.page() {
+        Page::Controller(app) if app == id => {
+            let key = match target { DeviceTarget::Face => "face-layout", DeviceTarget::Preset => "device-preset" };
+            let row = Id::unique(("bp-controller-quick", id, key));
+            // Remember the native opener even on an exact pointer activation.
+            bp.focus.current = Some(row);
+            bp.open(Page::GameManage(id), now);
+            DeviceOrigin::Controller(row)
+        }
+        Page::GameManage(app) if app == id && target == DeviceTarget::Face
+            && bp.manage.property_tab == GamePropertiesTab::Controller =>
+        {
+            DeviceOrigin::Properties(Id::unique(("properties-controller-face", id)))
+        }
+        _ => return,
+    };
+    bp.focus.take_press();
+    let ctx = ui.ctx();
+    queue_device_preferences(ctx, DeviceOpen {
+        owner, app: id, target, frame: ctx.cumulative_frame_nr(),
+        visit: Some(device_visit(bp)), origin,
+    });
+}
+
+fn device_scope_matches(scope: DeviceScope, live: Option<DeviceScope>, painted: u64, frame: u64) -> bool {
+    scope.login != 0 && Some(scope) == live && performance_contiguous(painted, frame)
+}
+
+fn restore_device_opener(
+    bp: &mut BigPicture, ctx: &egui::Context, origin: DeviceOrigin, parent: Option<&Page>,
+    owner: model::SteamId, app: AppId, now: f64,
+) {
+    bp.focus.pause_frame();
+    bp.focus.set_first_page_entry(false);
+    if let Some(parent) = parent {
+        let actual_parent = bp.stack.iter().rev().nth(1).cloned().unwrap_or(Page::Tab(bp.tab));
+        if bp.page() != Page::GameManage(app) || &actual_parent != parent {
+            return;
+        }
+        bp.back(now);
+        if &bp.page() != parent { return; }
+    }
+    match origin {
+        DeviceOrigin::Gear(gear) if gear.owner == owner && gear.app == app => {
+            bp.open_game_gear_menu(app, now);
+            if let Some(state) = bp.game_gear_menu.as_mut() {
+                state.view = GearMenuView::Manage;
+                state.focus.current = Some(gear.row);
+                state.scroll = gear.scroll;
+                state.root_return_focus = gear.root_row;
+                state.root_return_scroll = gear.root_scroll;
+            }
+        }
+        DeviceOrigin::Controller(row) | DeviceOrigin::Properties(row) => {
+            bp.focus.current = Some(row);
+            bp.focus.by_pointer = false;
+            bp.preferred = Some(row);
+        }
+        _ => {}
+    }
+    ctx.request_repaint();
+}
+
+fn dismiss_device_preferences_on_back(
+    bp: &mut BigPicture, ctx: &egui::Context, owner: model::SteamId, app: AppId,
+) -> bool {
+    let frame = ctx.cumulative_frame_nr();
+    // Back can also arrive during the one frame before the first paint.
+    let (opening, sheet) = take_device_preferences(ctx);
+    let intended = sheet.as_ref().filter(|s| {
+        s.scope.owner == owner && s.scope.app == app && s.scope.visit == device_visit(bp)
+            && s.scope.tab == bp.manage.property_tab && s.scope.viewport == ctx.viewport_id()
+            && performance_contiguous(s.painted, frame)
+    });
+    let now = ctx.input(|i| i.time);
+    if let Some(sheet) = intended {
+        restore_device_opener(bp, ctx, sheet.origin, sheet.parent.as_ref(), owner, app, now);
+        return true;
+    }
+    if let Some(request) = opening.filter(|r| device_open_current(*r, bp, owner, app, frame)) {
+        let parent = device_origin_parent(bp, request.origin, app);
+        if matches!(request.origin, DeviceOrigin::Properties(_)) || parent.is_some() {
+            restore_device_opener(bp, ctx, request.origin, parent.as_ref(), owner, app, now);
+            return true;
+        }
+    }
+    false
+}
+
+fn device_open_current(request: DeviceOpen, bp: &BigPicture, owner: model::SteamId, id: AppId, frame: u64) -> bool {
+    owner != 0 && request.owner == owner && request.app == id && bp.page() == Page::GameManage(id)
+        && request.visit.is_none_or(|visit| visit == device_visit(bp))
+        && frame.checked_sub(request.frame).is_some_and(|elapsed| elapsed <= 2)
+}
+
+fn device_origin_parent(bp: &BigPicture, origin: DeviceOrigin, id: AppId) -> Option<Page> {
+    let previous = bp.stack.iter().rev().nth(1).cloned().unwrap_or(Page::Tab(bp.tab));
+    match origin {
+        DeviceOrigin::Controller(_) if previous == Page::Controller(id) => Some(previous),
+        DeviceOrigin::Gear(_) if matches!(previous, Page::Game(app) if app == id)
+            || matches!(previous, Page::Tab(super::super::Tab::Home | super::super::Tab::Library)) => Some(previous),
+        _ => None,
+    }
+}
+
+const DEVICE_PRESETS: [client::device_emulation::DeviceEmulationPreset; 4] = {
+    use client::device_emulation::DeviceEmulationPreset::*;
+    [NativeOdin3, SteamDeckOled, SteamDeckLcd, GenericLinuxHandheld]
+};
+
+fn device_choice(target: DeviceTarget, index: usize) -> Option<client::device_emulation::DevicePreferenceChange> {
+    use client::device_emulation::{DevicePreferenceChange, FaceButtonLayout};
+    match target {
+        DeviceTarget::Preset => DEVICE_PRESETS.get(index).copied().map(DevicePreferenceChange::Preset),
+        DeviceTarget::Face => [None, Some(FaceButtonLayout::Xbox), Some(FaceButtonLayout::Nintendo)]
+            .get(index).copied().map(DevicePreferenceChange::Face),
+    }
+}
+
+/// Return true when this picker exclusively owns the Properties frame. No
+/// editor is authorized by a cached app alone, or by eligibility from an old
+/// visit. The path read and write are deliberately separate from live launch.
+fn draw_device_preferences(
+    bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, id: AppId,
+    owner: Option<model::SteamId>, busy: bool, blocked: bool, scale: f32,
+) -> bool {
+    use client::device_emulation::{self, DeviceEmulationPreset, FaceButtonLayout};
+    let ctx = ui.ctx().clone();
+    let frame = ctx.cumulative_frame_nr();
+    let key = device_sheet_key(&ctx);
+    let (request, prior) = take_device_preferences(&ctx);
+    if request.is_none() && prior.is_none() { return false; }
+    let current_owner = identity::viewer(&f.app.state);
+    let source_owner = current_owner.unwrap_or_default();
+    let login = f.app.state.launch_epoch;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let blocked = blocked || bp.manage.move_review_open();
+    let live = owner.filter(|o| Some(*o) == current_owner && *o != 0 && login != 0
+        && !blocked && !busy && property_view_clear(bp, ui, id, false))
+        .map(|owner| DeviceScope { owner, login, app: id, visit: device_visit(bp),
+            tab: bp.manage.property_tab, viewport: ctx.viewport_id() });
+    let mut sheet = if let Some(previous) = prior {
+        if !device_scope_matches(previous.scope, live, previous.painted, frame) {
+            // Never return a stale native token after a switch/relogin. Drop
+            // residual activation without borrowing a newly visible row.
+            bp.focus.pause_frame();
+            if previous.scope.owner == source_owner && previous.scope.login == login
+                && previous.scope.app == id && previous.scope.visit == device_visit(bp)
+                && previous.scope.tab == bp.manage.property_tab
+                && previous.scope.viewport == ctx.viewport_id()
+                && !blocked && property_view_clear(bp, ui, id, false)
+            {
+                restore_device_opener(bp, &ctx, previous.origin, previous.parent.as_ref(), source_owner, id, f.now);
+            }
+            ctx.request_repaint();
+            return !blocked;
+        }
+        previous
+    } else {
+        let Some(request) = request.filter(|r| device_open_current(*r, bp, source_owner, id, frame))
+            else { return false; };
+        let parent = device_origin_parent(bp, request.origin, id);
+        if !matches!(request.origin, DeviceOrigin::Properties(_)) && parent.is_none() { return false; }
+        let Some(scope) = live else {
+            if !blocked && property_view_clear(bp, ui, id, false) {
+                let hint = if busy { t!("Game is busy") } else { t!("Unavailable") };
+                f.actions.push(extensions::Action::Toast(hint.into()));
+                restore_device_opener(bp, &ctx, request.origin, parent.as_ref(), source_owner, id, f.now);
+                return true;
+            }
+            return false;
+        };
+        let saved = match device_emulation::read_device_preference_at(&device_emulation::store_path(), id) {
+            Ok(policy) => policy,
+            Err(_) => {
+                f.actions.push(extensions::Action::Toast(t!("Could not save device emulation settings").into()));
+                restore_device_opener(bp, &ctx, request.origin, parent.as_ref(), source_owner, id, f.now);
+                return true;
+            }
+        };
+        bp.focus.pause_frame();
+        DeviceSheet { scope, opened: frame, painted: frame, origin: request.origin,
+            parent, target: request.target, saved }
+    };
+    sheet.painted = frame;
+    let mut title = match sheet.target {
+        DeviceTarget::Preset => t!("Device emulation preset").to_owned(),
+        DeviceTarget::Face => t!("Button label override").to_owned(),
+    };
+    let selected = match sheet.target {
+        DeviceTarget::Preset => DEVICE_PRESETS.iter().position(|&value| value == sheet.saved.preset),
+        DeviceTarget::Face => Some(match sheet.saved.face_layout {
+            None => 0, Some(FaceButtonLayout::Xbox) => 1, Some(FaceButtonLayout::Nintendo) => 2,
+        }),
+    };
+    if sheet.target == DeviceTarget::Preset && sheet.saved.preset == DeviceEmulationPreset::Custom {
+        title = format!("{title} · {}", t!("Custom"));
+    }
+    let labels: &[&str] = match sheet.target {
+        DeviceTarget::Preset => &[
+            t!("Native Odin 3"), t!("Steam Deck OLED"), t!("Steam Deck LCD"),
+            t!("Generic Linux Handheld"), t!("Cancel"),
+        ],
+        DeviceTarget::Face => &[
+            t!("Use controller settings"), "Xbox (ABXY)", "Nintendo (BAYX)", t!("Cancel"),
+        ],
+    };
+    let owner_id = Id::new(("w19-device-picker", sheet.scope, sheet.opened, sheet.origin.row()));
+    let outcome = primitives::sp_dropdown_overlay_owned(
+        ui, &mut bp.focus, ctx.content_rect(), &title, labels, selected.unwrap_or(labels.len()),
+        scale, owner_id, sheet.origin.row(), false,
+    );
+    match outcome {
+        SpDropdownOutcome::Selected(index) if frame > sheet.opened => {
+            if let Some(change) = device_choice(sheet.target, index) {
+                match device_emulation::save_device_preference(id, &sheet.saved, change) {
+                    Ok(true) => {
+                        f.actions.push(extensions::Action::Toast(t!("Saved for the next launch").into()));
+                    }
+                    Ok(false) => {}
+                    Err(err) => {
+                        let hint = if err.kind() == std::io::ErrorKind::WouldBlock {
+                            t!("Settings changed. Open the picker again.")
+                        } else {
+                            t!("Could not save device emulation settings")
+                        };
+                        f.actions.push(extensions::Action::Toast(hint.into()));
+                    }
+                }
+            }
+            restore_device_opener(bp, &ctx, sheet.origin, sheet.parent.as_ref(), source_owner, id, f.now);
+        }
+        SpDropdownOutcome::Cancelled => {
+            restore_device_opener(bp, &ctx, sheet.origin, sheet.parent.as_ref(), source_owner, id, f.now);
+        }
+        _ => {
+            // Opening click/press, including multiple passes of its frame,
+            // cannot commit. Keep the modal until a fresh, scoped action.
+            ctx.data_mut(|d| d.insert_temp(key, sheet));
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod w19_device_picker_tests {
+    use super::*;
+
+    #[test]
+    fn w19_device_picker_never_accepts_stale_owner_login_page_frame_or_busy() {
+        let scope = DeviceScope { owner: 701, login: 8, app: 83, visit: (12, 34),
+            tab: GamePropertiesTab::Controller, viewport: egui::ViewportId::ROOT };
+        assert!(device_scope_matches(scope, Some(scope), 44, 45));
+        for other in [
+            DeviceScope { owner: 702, ..scope },
+            DeviceScope { login: 9, ..scope },
+            DeviceScope { app: 84, ..scope },
+            DeviceScope { visit: (13, 34), ..scope },
+            DeviceScope { tab: GamePropertiesTab::Compatibility, ..scope },
+        ] {
+            assert!(!device_scope_matches(scope, Some(other), 44, 45));
+        }
+        assert!(!device_scope_matches(scope, None, 44, 45)); // busy, lost focus, ineligible, or overlay
+        assert!(!device_scope_matches(scope, Some(scope), 44, 46));
+        assert!(!device_scope_matches(scope, Some(scope), 44, 43));
+    }
+
+    #[test]
+    fn w33_m511_device_tickets_are_taken_once_without_fabrication() {
+        let ctx = egui::Context::default();
+        let tab = GamePropertiesTab::Controller;
+        let origin = DeviceOrigin::Properties(Id::unique("w33-m511-device"));
+        let target = DeviceTarget::Face;
+        let scope = DeviceScope {
+            owner: 701,
+            login: 8,
+            app: 83,
+            visit: (3, 9),
+            tab,
+            viewport: ctx.viewport_id(),
+        };
+        let request = DeviceOpen {
+            owner: scope.owner,
+            app: scope.app,
+            target,
+            frame: 41,
+            visit: Some(scope.visit),
+            origin,
+        };
+        let sheet = DeviceSheet {
+            scope,
+            opened: 41,
+            painted: 42,
+            origin,
+            parent: None,
+            target,
+            saved: client::device_emulation::DeviceEmulationPolicy::default(),
+        };
+        let open_key = device_open_key(&ctx);
+        let sheet_key = device_sheet_key(&ctx);
+        for (queued, painted) in [(false, false), (true, false), (false, true), (true, true)] {
+            ctx.data_mut(|d| {
+                if queued {
+                    d.insert_temp(open_key, request);
+                }
+                if painted {
+                    d.insert_temp(sheet_key, sheet.clone());
+                }
+            });
+            let (opening, prior) = take_device_preferences(&ctx);
+            assert_eq!(
+                opening.map(|r| (r.owner, r.app, r.frame, r.visit)),
+                queued.then_some((scope.owner, scope.app, 41, Some(scope.visit)))
+            );
+            assert_eq!(prior.map(|p| (p.scope, p.painted)), painted.then_some((scope, 42)));
+            let (opening, prior) = take_device_preferences(&ctx);
+            assert!(opening.is_none() && prior.is_none(), "a repeated pass never gets either ticket");
+        }
+    }
+
+    #[test]
+    fn w19_device_picker_cancel_returns_exact_native_four_openers() {
+        let ctx = egui::Context::default();
+        let app = 83;
+        let owner = 701;
+        let gear_row = Id::new("device-test-gear");
+        let mut bp = BigPicture::default();
+        bp.open(Page::Game(app), 1.0);
+        bp.open(Page::GameManage(app), 2.0);
+        let gear = GearReturn { frame: 1, owner, app, row: gear_row, scroll: Scroller::default(),
+            root_row: Some(Id::new("device-test-root")), root_scroll: Scroller::default() };
+        restore_device_opener(&mut bp, &ctx, DeviceOrigin::Gear(gear), Some(&Page::Game(app)), owner, app, 3.0);
+        assert_eq!(bp.page(), Page::Game(app));
+        let state = bp.game_gear_menu.as_ref().unwrap();
+        assert!(state.view == GearMenuView::Manage);
+        assert_eq!(state.focus.current, Some(gear_row));
+        assert_eq!(state.root_return_focus, gear.root_row);
+
+        for (i, target) in [DeviceTarget::Face, DeviceTarget::Preset].into_iter().enumerate() {
+            let mut bp = BigPicture::default();
+            bp.open(Page::Controller(app), 1.0);
+            bp.open(Page::GameManage(app), 2.0);
+            let row = Id::new((i, target == DeviceTarget::Face));
+            restore_device_opener(&mut bp, &ctx, DeviceOrigin::Controller(row),
+                Some(&Page::Controller(app)), owner, app, 3.0);
+            assert_eq!(bp.page(), Page::Controller(app));
+            assert_eq!(bp.focus.current, Some(row));
+        }
+
+        let mut bp = BigPicture::default();
+        bp.open(Page::GameManage(app), 1.0);
+        bp.manage.property_tab = GamePropertiesTab::Controller;
+        let row = Id::unique(("properties-controller-face", app));
+        restore_device_opener(&mut bp, &ctx, DeviceOrigin::Properties(row), None, owner, app, 3.0);
+        assert_eq!(bp.page(), Page::GameManage(app));
+        assert_eq!(bp.manage.property_tab, GamePropertiesTab::Controller);
+        assert_eq!(bp.focus.current, Some(row));
+    }
+
+    #[test]
+    fn w19_device_picker_only_four_presets_three_face_values_and_cancel() {
+        use client::device_emulation::{DevicePreferenceChange, FaceButtonLayout};
+        for (i, preset) in DEVICE_PRESETS.into_iter().enumerate() {
+            assert_eq!(device_choice(DeviceTarget::Preset, i), Some(DevicePreferenceChange::Preset(preset)));
+        }
+        assert_eq!(device_choice(DeviceTarget::Preset, 4), None);
+        assert_eq!(device_choice(DeviceTarget::Face, 0), Some(DevicePreferenceChange::Face(None)));
+        assert_eq!(device_choice(DeviceTarget::Face, 1), Some(DevicePreferenceChange::Face(Some(FaceButtonLayout::Xbox))));
+        assert_eq!(device_choice(DeviceTarget::Face, 2), Some(DevicePreferenceChange::Face(Some(FaceButtonLayout::Nintendo))));
+        assert_eq!(device_choice(DeviceTarget::Face, 3), None);
+    }
+}
+
 type GearPropertyDestination = (model::SteamId, GamePropertiesTab, u64);
 
 fn gear_destination_key(id: AppId) -> Id {
@@ -1669,7 +2141,18 @@ pub(crate) fn draw_gear_menu(
                     close_menu = true;
                 }
                 "device_preferences" if !model.is_soundtrack && model.can_open_controller => {
-                    emitted_action = Some(GameGearAction::OpenProperties(model.app_id, GamePropertiesTab::Compatibility));
+                    let ctx = ui.ctx();
+                    let frame = ctx.cumulative_frame_nr();
+                    let origin = GearReturn { frame, owner: model.steam_account, app: model.app_id,
+                        row: id, scroll: state.scroll, root_row: state.root_return_focus,
+                        root_scroll: state.root_return_scroll };
+                    queue_device_preferences(ctx, DeviceOpen {
+                        owner: model.steam_account, app: model.app_id, target: DeviceTarget::Preset,
+                        frame, visit: None, origin: DeviceOrigin::Gear(origin),
+                    });
+                    // The existing typed dispatcher enters a new Properties
+                    // visit; the independent picker owns its first paint.
+                    emitted_action = Some(GameGearAction::OpenProperties(model.app_id, GamePropertiesTab::General));
                     close_menu = true;
                 }
                 "controller" => {
@@ -2847,6 +3330,9 @@ pub(crate) fn consume_properties_physical_back(
         bp.focus.by_pointer = false;
         bp.focus.moved = true;
         ctx.request_repaint();
+        return true;
+    }
+    if owner.is_some_and(|owner| dismiss_device_preferences_on_back(bp, ctx, owner, app)) {
         return true;
     }
     dismiss_properties_dropdown_on_back(bp, ctx, owner)
@@ -5111,6 +5597,15 @@ fn draw_properties_inner(
         if ui.is_enabled() && !earlier_inline_confirm {
             bp.focus.current = Some(bp.manage.property_tab.id());
         }
+    }
+
+    let device_busy = op_busy || running || launch_pending || f.app.state.launching == Some(id);
+    if draw_device_preferences(
+        bp, ui, f, id, dropdown_owner,
+        device_busy,
+        earlier_inline_confirm || dropdown_session.is_some() || scoped_family_panel_open, s,
+    ) {
+        return orig_view.height();
     }
 
     // Uninstall owns this frame before any Properties row can consume input.

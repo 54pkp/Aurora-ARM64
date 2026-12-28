@@ -54,28 +54,62 @@ impl TestOrigin {
     }
 }
 
-/// A repaint is not a new sensor observation. The device reader publishes one
-/// pending sample; only the calibration UI consumes it. Slow redraws may skip
-/// observations, but cannot count the last one twice.
+/// A host publication or a repaint is not a sensor observation. Watermark at
+/// explicit start and accept only new reports on that same source/instance.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct MotionCapture {
-    active: bool,
-    pending: Option<[f32; 3]>,
+    started_at: Option<std::time::Instant>,
+    watermark: Option<client::pads::GyroReportStamp>,
+    pending: Option<(client::pads::GyroReportStamp, [f32; 3])>,
 }
 
 impl MotionCapture {
-    pub(super) fn start(&mut self) {
-        self.active = true;
-        self.pending = None;
+    pub(super) fn start(
+        &mut self, baseline: Option<client::pads::GyroReportStamp>, now: std::time::Instant,
+    ) -> bool {
+        self.stop();
+        self.watermark = baseline.filter(|stamp| stamp.is_fresh_at(now));
+        self.started_at = self.watermark.map(|_| now);
+        self.started_at.is_some()
     }
+
     pub(super) fn stop(&mut self) {
         *self = Self::default();
     }
-    pub(super) fn publish(&mut self, rate: Option<[f32; 3]>) {
-        self.pending = rate.filter(|v| self.active && v.iter().all(|n| n.is_finite()));
+
+    pub(super) fn is_live_at(&self, now: std::time::Instant) -> bool {
+        self.watermark.is_some_and(|stamp| stamp.is_fresh_at(now))
     }
-    pub(super) fn take(&mut self) -> Option<[f32; 3]> {
-        self.pending.take()
+
+    pub(super) fn publish(
+        &mut self, report: Option<client::pads::GyroReportStamp>, rate: [f32; 3], now: std::time::Instant,
+    ) {
+        let Some(previous) = self.watermark else { return; };
+        let Some(stamp) = report.filter(|stamp| previous.is_fresh_at(now)
+            && stamp.is_fresh_at(now) && stamp.same_stream(previous)) else {
+            self.stop();
+            return;
+        };
+        // Duplicate and reordered publishes cannot renew or erase an unconsumed ticket.
+        if stamp.timestamp_ns <= previous.timestamp_ns { return; }
+        if stamp.received_at < previous.received_at || !rate.iter().all(|axis| axis.is_finite()) {
+            self.stop();
+            return;
+        }
+        self.watermark = Some(stamp);
+        // A late callback can carry an already-read report newer than the
+        // snapshot obtained on entry. It updates the watermark, not the sample count.
+        if self.started_at.is_some_and(|started| stamp.received_at < started) { return; }
+        // A slow UI may coalesce independent reports, but never recounts a report.
+        self.pending = Some((stamp, rate));
+    }
+
+    pub(super) fn take(&mut self, now: std::time::Instant) -> Option<[f32; 3]> {
+        if !self.is_live_at(now) {
+            self.stop();
+            return None;
+        }
+        self.pending.take().filter(|(stamp, _)| stamp.is_fresh_at(now)).map(|(_, rate)| rate)
     }
 }
 
@@ -276,24 +310,92 @@ mod tests {
         assert!(!WizardGyro.read_only());
     }
 
+    fn gyro_report(
+        generation: u64, timestamp_ns: u64, at: std::time::Instant,
+    ) -> client::pads::GyroReportStamp {
+        client::pads::GyroReportStamp {
+            source: client::pads::GyroReportSource::OdinEvdev,
+            generation, timestamp_ns, received_at: at,
+        }
+    }
+
     #[test]
-    fn w183_gyro_counts_new_publications_not_idle_frames_or_repaints() {
+    fn ui_w19_imu_duplicate_and_reordered_publications_keep_unconsumed_ticket() {
+        use std::time::{Duration, Instant};
+        let anchor = Instant::now();
+        let v = [0.0, 1.25, -0.5];
+        for interval in [8, 16, 33].map(Duration::from_millis) {
+            let mut cap = MotionCapture::default();
+            let baseline = gyro_report(7, 10, anchor);
+            cap.publish(Some(baseline), v, anchor);
+            assert_eq!(cap.take(anchor), None);
+            assert!(cap.start(Some(baseline), anchor));
+            cap.publish(Some(baseline), v, anchor);
+            assert_eq!(cap.take(anchor), None); // recorded before explicit Start
+            let observed = anchor + interval;
+            let sample = gyro_report(7, 11, observed);
+            for _ in 0..5 { cap.publish(Some(sample), v, observed); }
+            cap.publish(Some(baseline), v, observed);
+            assert_eq!(cap.take(observed), Some(v));
+            cap.publish(Some(sample), v, observed + interval);
+            assert_eq!(cap.take(observed + interval), None);
+            let next = observed + interval * 2;
+            cap.publish(Some(gyro_report(7, 12, next)), v, next);
+            assert_eq!(cap.take(next), Some(v)); // equal values, independent report
+            assert_eq!(cap.take(next), None);
+        }
+    }
+
+    #[test]
+    fn ui_w19_imu_delayed_pre_start_publication_is_only_a_watermark() {
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let lagged = gyro_report(4, 10, now);
+        let before = gyro_report(4, 11, now + Duration::from_millis(1));
+        let start = now + Duration::from_millis(8);
+        let after = gyro_report(4, 12, now + Duration::from_millis(16));
         let mut cap = MotionCapture::default();
-        let v = Some([0.0, 1.25, -0.5]);
-        cap.publish(v);
-        assert_eq!(cap.take(), None);
-        cap.start();
-        assert_eq!(cap.take(), None);
-        cap.publish(v);
-        assert_eq!(cap.take(), v);
-        assert_eq!(cap.take(), None);
-        cap.publish(v);
-        assert_eq!(cap.take(), v); // a second identical stationary observation is valid
-        cap.publish(Some([f32::NAN, 0.0, 0.0]));
-        assert_eq!(cap.take(), None);
-        cap.publish(v);
-        cap.stop();
-        assert_eq!(cap.take(), None);
+        assert!(cap.start(Some(lagged), start));
+        cap.publish(Some(before), [0.25; 3], start);
+        assert_eq!(cap.take(start), None);
+        cap.publish(Some(after), [0.25; 3], after.received_at);
+        assert_eq!(cap.take(after.received_at), Some([0.25; 3]));
+    }
+
+    #[test]
+    fn ui_w19_imu_abort_on_expiry_invalid_transport_clock_or_reconnect() {
+        use client::pads::{GYRO_REPORT_MAX_AGE, GyroReportSource};
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let later = now + Duration::from_millis(8);
+        let first = gyro_report(1, 5, now);
+        let same = gyro_report(1, 6, later);
+        let mut cap = MotionCapture::default();
+        assert!(!cap.start(None, now));
+        for report in [None, Some(gyro_report(2, 7, later)),
+            Some(client::pads::GyroReportStamp { source: GyroReportSource::SdlDevice, ..same })] {
+            assert!(cap.start(Some(first), now));
+            cap.publish(Some(same), [0.0; 3], later);
+            cap.publish(report, [0.0; 3], later);
+            assert_eq!(cap.take(later), None);
+            assert!(!cap.is_live_at(later));
+            cap.publish(Some(same), [0.0; 3], later);
+            assert_eq!(cap.take(later), None); // no automatic regrant
+        }
+        assert!(cap.start(Some(first), now));
+        cap.publish(Some(same), [0.0; 3], later);
+        let expired = later + GYRO_REPORT_MAX_AGE;
+        cap.publish(Some(same), [0.0; 3], expired);
+        assert_eq!(cap.take(expired), None);
+        assert!(!cap.is_live_at(expired));
+
+        assert!(cap.start(Some(first), now));
+        cap.publish(Some(same), [f32::NAN, 0.0, 0.0], later);
+        assert!(!cap.is_live_at(later));
+        assert!(cap.start(Some(first), now));
+        cap.publish(Some(same), [0.0; 3], later);
+        cap.stop(); // B or the owning surface exits before the next UI consume
+        assert_eq!(cap.take(later), None);
     }
 
     #[test]

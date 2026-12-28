@@ -1,6 +1,6 @@
 use super::super::nav_sound::Cue;
 use super::super::steam_skin_panels::SteamSkinPalette;
-use super::super::system::{Backlight, Output, RadioError, SystemStatus};
+use super::super::system::{Backlight, Output, RadioError, SystemMonitor, SystemStatus};
 use super::{
     BigPicture, DrawerRows, Frame, Step, icons, level, play_sound, qa_button, qa_caption, qa_id,
     qa_tile, qa_toggle, t,
@@ -425,6 +425,175 @@ fn observe_mic_mute(
     settled
 }
 
+// The controls producer publishes wire:<node>:<serial>:<name>, never a
+// friendly label/default alias. Keep physical focus independent of mute state.
+fn mic_mute_id(source: &str) -> egui::Id {
+    qa_id(&format!("mic-mute:{source}"))
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum MicReceiptState {
+    Pending,
+    Confirmed(Option<bool>),
+    TimedOut,
+    Stale,
+    Unconfirmed,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct MicReceiptStamp {
+    request: u64,
+    state: MicReceiptState,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct MicMuteSample {
+    item: egui::Id,
+    viewport: egui::ViewportId,
+    muted: Option<bool>,
+    receipt: Option<MicReceiptStamp>,
+    busy: bool,
+}
+
+#[derive(Default)]
+struct MicMuteGate {
+    sample: Option<(u64, MicMuteSample, bool)>,
+    last_endpoint: Option<MicMuteObservation>,
+    // Keep only exact identity through a transient unknown readback so a
+    // reappearing same row cannot inherit the old request's receipt.
+    last_identity: Option<(Output, String)>,
+    endpoint_settled: bool,
+    pointer: Option<egui::Id>,
+    attempted_frame: Option<u64>,
+}
+
+impl MicMuteGate {
+    fn item(&self, viewport: egui::ViewportId) -> Option<egui::Id> {
+        self.sample.filter(|(_, sample, _)| sample.viewport == viewport)
+            .map(|(_, sample, _)| sample.item)
+    }
+
+    fn observe(&mut self, frame: u64, sample: MicMuteSample) -> bool {
+        let consecutive = self.sample.is_some_and(|(last, old, settled)| {
+            old == sample && (last.checked_add(1) == Some(frame) || (last == frame && settled))
+        });
+        if !consecutive || sample.busy || sample.muted.is_none() {
+            self.pointer = None;
+        }
+        self.sample = Some((frame, sample, consecutive));
+        consecutive && !sample.busy && sample.muted.is_some()
+    }
+
+    fn clear_endpoint(&mut self) {
+        self.last_endpoint = None;
+        self.endpoint_settled = false;
+        self.pointer = None;
+    }
+
+    fn endpoint_changed(&self, endpoint: &Output, source: &str) -> bool {
+        self.last_identity.as_ref().is_some_and(|(prior, id)| {
+            prior.target != endpoint.target || id != source
+        })
+    }
+
+    // Retain W16's complete wire identity independently of W19's stable focus
+    // ID. A same-label or reused row may not inherit an old pointer/receipt.
+    // A same-frame repaint preserves an existing witness but cannot establish one.
+    fn observe_exact(&mut self, frame: u64, sample: MicMuteSample, endpoint: Output, source: &str) -> bool {
+        if self.last_identity.is_none() || self.endpoint_changed(&endpoint, source) {
+            self.last_identity = Some((endpoint.clone(), source.to_owned()));
+        }
+        let endpoint_settled = if let Some(muted) = sample.muted {
+            let same_frame = self.last_endpoint.as_ref().is_some_and(|(last, prior, id, old)| {
+                *last == frame && prior.target == endpoint.target && id == source && *old == muted
+            });
+            if !same_frame || !self.endpoint_settled {
+                self.endpoint_settled = observe_mic_mute(&mut self.last_endpoint, frame, endpoint, source, muted);
+            }
+            self.endpoint_settled
+        } else {
+            self.clear_endpoint();
+            false
+        };
+        if !endpoint_settled {
+            self.pointer = None;
+        }
+        self.observe(frame, sample) && endpoint_settled
+    }
+
+    fn accepts(&mut self, frame: u64, eligible: bool, owned_action: bool) -> bool {
+        if eligible && owned_action && self.attempted_frame != Some(frame) {
+            self.attempted_frame = Some(frame);
+            self.pointer = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn pointer_action(&mut self, item: egui::Id, eligible: bool, press: MicPointer) -> bool {
+        if !eligible {
+            self.pointer = None;
+            return false;
+        }
+        if press.pressed {
+            self.pointer = press.owns_row.then_some(item);
+        }
+        if press.released {
+            return self.pointer.take() == Some(item) && press.clicked;
+        }
+        if !press.down || !press.owns_row {
+            self.pointer = None;
+        }
+        false
+    }
+}
+
+#[derive(Clone, Copy)]
+struct MicPointer {
+    down: bool,
+    pressed: bool,
+    released: bool,
+    owns_row: bool,
+    clicked: bool,
+}
+
+fn mic_mute_intent(
+    rows: &mut DrawerRows<'_>, step: Step, gate: &mut MicMuteGate,
+    item: egui::Id, muted: bool, write_ready: bool,
+) -> Option<bool> {
+    let ctx = rows.ui.ctx().clone();
+    let (down, pressed, released, position) = ctx.input(|input| {
+        let p = &input.pointer;
+        (p.primary_down(), p.primary_pressed(), p.primary_released(), p.interact_pos())
+    });
+    let pointer_owns_frame = down || pressed || released;
+    let focused_before = rows.focus.current == Some(item);
+    let next = qa_toggle(
+        rows, if pointer_owns_frame { Step { item: None, delta: 0 } } else { step }, item,
+        if muted { icons::SPEAKER_X } else { icons::SPEAKER_HIGH },
+        t!("Microphone mute"), muted,
+    );
+    let response = ctx.read_response(item);
+    let clicked = response.as_ref().is_some_and(|r| r.clicked());
+    let pointer = MicPointer {
+        down, pressed, released,
+        owns_row: response.as_ref().is_some_and(|r| {
+            (r.is_pointer_button_down_on() || r.hovered() || clicked)
+                && position.is_some_and(|pos| r.rect.intersect(rows.clip).contains(pos))
+        }),
+        clicked,
+    };
+    let eligible = write_ready && rows.active && rows.ui.is_enabled();
+    let pointer_action = gate.pointer_action(item, eligible, pointer);
+    // Hover cannot redirect the previous controller focus, and pointer presses
+    // cannot inherit a controller step (including mixed press/release frames).
+    let pad_action = !pointer_owns_frame && focused_before
+        && step.item == Some(item) && rows.focus.current == Some(item)
+        && rows.focus.focused().is_some_and(|(rect, _)| rows.clip.contains(rect.center()));
+    next.filter(|_| gate.accepts(ctx.cumulative_frame_nr(), eligible, pointer_action || pad_action))
+}
+
 #[derive(Default)]
 pub(super) struct Panel {
     preview: Option<(Output, Output)>,
@@ -437,7 +606,7 @@ pub(super) struct Panel {
     last_volume: Option<u8>,
     last_mute: Option<(bool, Option<u16>, bool)>,
     audio_visit: Option<Arc<AtomicBool>>,
-    last_mic_mute: Option<MicMuteObservation>,
+    mic_mute: MicMuteGate,
     game_mixer_request: Option<u64>,
     per_app_mixer_request: Option<u64>,
     mic_mute_request: Option<u64>,
@@ -496,7 +665,7 @@ impl Panel {
         if self.audio_owner != owner {
             self.app_volume.reset();
             self.mixer.reset();
-            self.last_mic_mute = None;
+            self.mic_mute = MicMuteGate::default();
             self.game_mixer_request = None;
             self.per_app_mixer_request = None;
             self.mic_mute_request = None;
@@ -661,7 +830,7 @@ impl Panel {
         self.app_volume.reset();
         self.dismiss_mixer();
         self.audio_owner = None;
-        self.last_mic_mute = None;
+        self.mic_mute = MicMuteGate::default();
         self.game_mixer_request = None;
         self.mic_mute_request = None;
     }
@@ -677,39 +846,91 @@ impl Panel {
         let ctx = rows.ui.ctx().clone();
         let eligible = rows.active && !ctx.will_discard() && super::super::handoff::focused(&ctx);
         let owner = self.sync_audio_scope(bp, f, eligible);
-        let control = &bp.sys_status.controls;
-        let Some((target, source, _, Some(muted))) = control.qam_microphone_readback()
-            .filter(|_| owner.is_some()) else {
-            self.last_mic_mute = None;
-            Self::note_mixer_receipt(rows, &bp.sys_status, self.mic_mute_request);
+        let sent = self.show_mic_mute_in_scope(rows, &bp.sys_status, &mut bp.system, step, action_free, owner);
+        if sent {
+            play_sound(bp, f, Cue::Confirm);
+        }
+        sent
+    }
+
+    fn show_mic_mute_in_scope(
+        &mut self,
+        rows: &mut DrawerRows<'_>,
+        sys: &SystemStatus,
+        system: &mut SystemMonitor,
+        step: Step,
+        action_free: bool,
+        owner: Option<AudioScope>,
+    ) -> bool {
+        let ctx = rows.ui.ctx().clone();
+        let control = &sys.controls;
+        let frame = ctx.cumulative_frame_nr();
+        let viewport = ctx.viewport_id();
+        let prior_item = self.mic_mute.item(viewport);
+        let receipt = control.qam_mixer_receipt().map(|receipt| MicReceiptStamp {
+            request: receipt.request_id(),
+            state: if receipt.is_pending() {
+                MicReceiptState::Pending
+            } else if let Some((_, muted)) = receipt.confirmed_levels() {
+                MicReceiptState::Confirmed(muted)
+            } else if receipt.is_timed_out() {
+                MicReceiptState::TimedOut
+            } else if receipt.is_rejected_stale() {
+                MicReceiptState::Stale
+            } else {
+                MicReceiptState::Unconfirmed
+            },
+        });
+        let current_owner = owner.is_some() && self.audio_owner == owner
+            && self.audio_visit.as_ref().is_some_and(|visit| visit.load(Ordering::Acquire));
+        let Some((target, source, _, muted)) = control.qam_microphone_readback()
+            .filter(|_| current_owner) else {
+            self.mic_mute.clear_endpoint();
+            // Timeout or a temporary missing sample can remove readback while
+            // an operation is still visible. Retain only its known row slot,
+            // not its stale value or any ability to write.
+            if let Some(item) = prior_item.filter(|_| current_owner
+                && (control.pending_mixer || receipt.is_some_and(|r| Some(r.request) == self.mic_mute_request))) {
+                self.mic_mute.observe(frame, MicMuteSample { item, viewport, muted: None, receipt, busy: true });
+                qa_button(rows, item, icons::SPEAKER_HIGH, t!("Microphone mute"), t!("Unknown"), false);
+            } else {
+                self.mic_mute = MicMuteGate::default();
+                self.mic_mute_request = None;
+            }
+            Self::note_mixer_receipt(rows, sys, self.mic_mute_request);
             return false;
         };
-        let frame = ctx.cumulative_frame_nr();
-        let settled = observe_mic_mute(
-            &mut self.last_mic_mute,
-            frame,
-            Output { target: target.clone(), label: String::new() },
-            source,
-            muted,
-        );
-        let key = format!("mic-mute:{source}:{muted}");
-        if let Some(next) = qa_toggle(
-            rows, step, qa_id(&key),
-            if muted { icons::SPEAKER_X } else { icons::SPEAKER_HIGH },
-            t!("Microphone mute"), muted,
-        ) && action_free && settled && !control.pending_mixer
-          && Self::directed_at(rows, step, &key)
-        {
-            let result = bp.system.set_qam_mic_mute_receipted(target, source, next, &ctx);
+        let item = mic_mute_id(source);
+        let endpoint = Output { target: target.clone(), label: String::new() };
+        if prior_item.is_some_and(|prior| prior != item) || self.mic_mute.endpoint_changed(&endpoint, source) {
+            self.mic_mute_request = None;
+            self.mic_mute.clear_endpoint();
+        }
+        // The worker serializes requests and checks Target/lease/request again.
+        // Fence the UI during the frame gap before its new acceptance is visible.
+        let awaiting = self.mic_mute_request.is_some_and(|own| {
+            receipt.is_none_or(|r| r.request < own || (r.request == own && r.state == MicReceiptState::Pending))
+        });
+        let busy = control.pending_mixer || awaiting;
+        let settled = self.mic_mute.observe_exact(frame, MicMuteSample { item, viewport, muted, receipt, busy }, endpoint, source);
+        if !settled && !busy && muted.is_some() {
+            ctx.request_repaint();
+        }
+        let Some(muted) = muted else {
+            qa_button(rows, item, icons::SPEAKER_HIGH, t!("Microphone mute"), t!("Unknown"), false);
+            Self::note_mixer_receipt(rows, sys, self.mic_mute_request);
+            return false;
+        };
+        if let Some(next) = mic_mute_intent(rows, step, &mut self.mic_mute, item, muted, settled && action_free) {
+            let result = system.set_qam_mic_mute_receipted(target, source, next, &ctx);
             if let Some(request_id) = result.accepted_request_id() {
                 self.mic_mute_request = Some(request_id);
-                play_sound(bp, f, Cue::Confirm);
                 ctx.request_repaint();
                 return true;
             }
             rows.note(if result.is_busy() { t!("Audio change pending.") } else { t!("Audio source changed.") });
         } else {
-            Self::note_mixer_receipt(rows, &bp.sys_status, self.mic_mute_request);
+            Self::note_mixer_receipt(rows, sys, self.mic_mute_request);
         }
         false
     }
@@ -1148,38 +1369,8 @@ impl Panel {
             } else {
                 Self::note_mixer_receipt(rows, sys, self.game_mixer_request);
             }
-            if let Some((target, source, _, Some(muted))) = controls.qam_microphone_readback()
-                .filter(|_| owner.is_some()) {
-                let frame = ctx.cumulative_frame_nr();
-                let settled = observe_mic_mute(
-                    &mut self.last_mic_mute,
-                    frame,
-                    Output { target: target.clone(), label: String::new() },
-                    source,
-                    muted,
-                );
-                let key = format!("mic-mute:{source}:{muted}");
-                if let Some(next) = qa_toggle(
-                    rows, step, qa_id(&key),
-                    if muted { icons::SPEAKER_X } else { icons::SPEAKER_HIGH },
-                    t!("Microphone mute"), muted,
-                ) && !action_claimed && settled && !controls.pending_mixer
-                  && Self::directed_at(rows, step, &key)
-                {
-                    let result = bp.system.set_qam_mic_mute_receipted(target, source, next, &ctx);
-                    if let Some(request_id) = result.accepted_request_id() {
-                        self.mic_mute_request = Some(request_id);
-                        play_sound(bp, f, Cue::Confirm);
-                        ctx.request_repaint();
-                    } else {
-                        rows.note(if result.is_busy() { t!("Audio change pending.") } else { t!("Audio source changed.") });
-                    }
-                } else {
-                    Self::note_mixer_receipt(rows, sys, self.mic_mute_request);
-                }
-            } else {
-                self.last_mic_mute = None;
-                Self::note_mixer_receipt(rows, sys, self.mic_mute_request);
+            if self.show_mic_mute_in_scope(rows, sys, &mut bp.system, step, !action_claimed, owner) {
+                play_sound(bp, f, Cue::Confirm);
             }
         } else {
             self.cancel();
@@ -1218,6 +1409,153 @@ fn output_tile_widths(rect_width: f32, s: f32) -> (f32, f32) {
 mod tests {
     use super::super::super::system::Target;
     use super::*;
+    fn w19_mic_sample(source: &str, muted: bool) -> MicMuteSample {
+        MicMuteSample {
+            item: mic_mute_id(source), viewport: egui::ViewportId::ROOT,
+            muted: Some(muted), receipt: None, busy: false,
+        }
+    }
+
+    #[test]
+    fn w19_mic_mute_focus_identity_is_endpoint_not_receipt_or_readback_value() {
+        let mut gate = MicMuteGate::default();
+        let mut sample = w19_mic_sample("wire:17:81:fixture", false);
+        let id = sample.item;
+        assert!(!gate.observe(10, sample));
+        assert!(gate.observe(11, sample));
+        assert!(gate.observe(11, sample)); // same-frame extra pass does not break or advance stability
+        assert!(gate.accepts(11, true, true));
+        assert!(!gate.accepts(11, true, true));
+        sample.busy = true;
+        sample.receipt = Some(MicReceiptStamp { request: 14, state: MicReceiptState::Pending });
+        assert!(!gate.observe(12, sample));
+        assert_eq!(gate.item(sample.viewport), Some(id));
+        sample.muted = Some(true);
+        sample.busy = false;
+        sample.receipt = Some(MicReceiptStamp { request: 14, state: MicReceiptState::Confirmed(Some(true)) });
+        assert!(!gate.observe(13, sample));
+        assert!(!gate.observe(13, sample)); // re-paint cannot redeem the stale A
+        assert_eq!(gate.item(sample.viewport), Some(id));
+        assert!(gate.observe(14, sample));
+        assert!(gate.accepts(14, true, true)); // one fresh A
+        assert!(!gate.accepts(14, true, true));
+        assert_ne!(id, mic_mute_id("wire:17:82:fixture"));
+    }
+
+    #[test]
+    fn w19_mic_mute_rejects_old_touch_after_hotplug_and_receipt_edges() {
+        let a = w19_mic_sample("wire:17:81:fixture", false);
+        let b = w19_mic_sample("wire:17:82:fixture", false);
+        let press = MicPointer { down: true, pressed: true, released: false, owns_row: true, clicked: false };
+        let release = MicPointer { down: false, pressed: false, released: true, owns_row: true, clicked: true };
+        let mut gate = MicMuteGate::default();
+        assert!(!gate.observe(1, a));
+        assert!(gate.observe(2, a));
+        assert!(!gate.pointer_action(a.item, true, press));
+        assert!(!gate.observe(3, b));
+        assert!(!gate.observe(4, a));
+        assert!(gate.observe(5, a));
+        assert!(!gate.pointer_action(a.item, true, release));
+        assert!(!gate.pointer_action(a.item, true, press));
+        let failed = MicMuteSample {
+            receipt: Some(MicReceiptStamp { request: 12, state: MicReceiptState::TimedOut }),
+            ..a
+        };
+        assert!(!gate.observe(6, failed));
+        assert!(gate.observe(7, failed));
+        assert!(!gate.pointer_action(a.item, true, release));
+        assert!(!gate.pointer_action(a.item, true, press));
+        assert!(gate.observe(8, failed));
+        assert!(gate.pointer_action(a.item, true, release));
+        assert!(!gate.pointer_action(a.item, true, release));
+    }
+
+    #[test]
+    fn w19_mic_mute_native_row_keeps_focus_while_mixer_outcomes_change() {
+        use super::super::super::{focus::{Focus, Place}, steam_skin_switch::ActiveSkin};
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        ctx.data_mut(|d| d.insert_temp(egui::Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
+        let screen = egui::Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(800.0, 520.0));
+        let theme = ui::Theme::daylight();
+        let mut focus = Focus::default();
+        let mut gate = MicMuteGate::default();
+        let mut sample = w19_mic_sample("wire:17:81:fixture", false);
+        let item = sample.item;
+        focus.current = Some(item);
+        for (i, (muted, busy, receipt, pressed, expected)) in [
+            (false, false, None, false, None),
+            (false, false, None, true, Some(true)),
+            (false, true, Some((41, MicReceiptState::Pending)), true, None),
+            (false, false, Some((41, MicReceiptState::Unconfirmed)), true, None),
+            (false, false, Some((41, MicReceiptState::Unconfirmed)), true, Some(true)),
+            (true, false, Some((42, MicReceiptState::Confirmed(Some(true)))), true, None),
+            (true, true, Some((43, MicReceiptState::Pending)), true, None),
+            (true, false, Some((43, MicReceiptState::Confirmed(None))), false, None),
+            (true, false, Some((43, MicReceiptState::Confirmed(None))), true, Some(false)),
+        ].into_iter().enumerate() {
+            sample.muted = Some(muted);
+            sample.busy = busy;
+            sample.receipt = receipt.map(|(request, state)| MicReceiptStamp { request, state });
+            let mut intent = None;
+            let _ = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), time: Some(1.0 + 0.016 * i as f64), ..Default::default()
+            }, |ui| {
+                let ready = gate.observe(ui.ctx().cumulative_frame_nr(), sample);
+                focus.begin(ui, None, pressed);
+                let mut rows = DrawerRows {
+                    ui, theme: &theme, focus: &mut focus, clip: screen, span: egui::Rangef::new(200.0, 620.0),
+                    y: 120.0, s: 1.0, active: true, place: Place::Page, open_style: true,
+                };
+                intent = mic_mute_intent(&mut rows, Step { item: Some(item), delta: 0 }, &mut gate, item, muted, ready);
+                let next = rows.next_rect(48.0);
+                let neighbor = qa_id("w19-mic-neighbor");
+                assert!(!rows.focus.item(rows.ui, neighbor, next, screen, Place::Page).activated);
+                assert!(rows.focus.exists(item));
+                rows.focus.end(&[neighbor], neighbor);
+            });
+            assert_eq!(intent, expected, "mock frame {i}");
+            assert_eq!(focus.current, Some(item), "mock frame {i}");
+        }
+    }
+
+    #[test]
+    fn m6_w19_exact_endpoint_and_receipt_gate_share_one_fresh_action() {
+        let endpoint = |serial, label: &str| Output {
+            target: Target::Wire { id: 17, serial, name: "capture".into() }, label: label.into(),
+        };
+        // Deliberately hold the presentation/source row stable while the actual
+        // producer endpoint changes: focus does not confer a backend lease.
+        let source = "wire:17:81:fixture";
+        let sample = w19_mic_sample(source, false);
+        let press = MicPointer { down: true, pressed: true, released: false, owns_row: true, clicked: false };
+        let release = MicPointer { down: false, pressed: false, released: true, owns_row: true, clicked: true };
+        let mut gate = MicMuteGate::default();
+        assert!(!gate.observe_exact(1, sample, endpoint(81, "first"), source));
+        assert!(gate.observe_exact(2, sample, endpoint(81, "renamed"), source));
+        assert!(gate.observe_exact(2, sample, endpoint(81, "renamed"), source));
+        assert!(!gate.pointer_action(sample.item, true, press));
+        assert!(gate.endpoint_changed(&endpoint(82, "renamed"), source));
+        assert!(!gate.observe_exact(3, sample, endpoint(82, "renamed"), source));
+        assert!(!gate.observe_exact(3, sample, endpoint(82, "renamed"), source));
+        assert!(gate.observe_exact(4, sample, endpoint(82, "renamed"), source));
+        assert!(!gate.pointer_action(sample.item, true, release));
+        assert!(!gate.pointer_action(sample.item, true, press));
+        assert!(gate.observe_exact(5, sample, endpoint(82, "renamed"), source));
+        assert!(gate.pointer_action(sample.item, true, release));
+        assert!(gate.accepts(5, true, true));
+        assert!(!gate.accepts(5, true, true));
+        gate.clear_endpoint();
+        assert!(gate.endpoint_changed(&endpoint(83, "renamed"), source));
+        assert!(!gate.observe_exact(5, sample, endpoint(82, "renamed"), source));
+        assert!(!gate.accepts(5, true, true));
+        // Owner/visit renewal constructs a fresh gate; no released touch or
+        // retired sample may write in the first new frame.
+        let mut gate = MicMuteGate::default();
+        assert!(!gate.observe_exact(6, sample, endpoint(82, "renamed"), source));
+        assert!(!gate.pointer_action(sample.item, false, release));
+    }
+
     fn output(index: u32) -> Output {
         Output { target: Target::Pulse { name: format!("sink_{index}"), index }, label: "Headphones".into() }
     }
