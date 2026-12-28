@@ -181,7 +181,24 @@ struct PresentWindow {
     last: Option<AcceptedPresent>,
 }
 
+// Only the capability for the proven active chain is eligible. Other registered
+// swapchains may be dormant; duplicate records for that chain are ambiguous.
+fn active_half_rate(chain: u64, caps: impl IntoIterator<Item = (u64, bool, u32)>) -> bool {
+    let mut current = caps.into_iter().filter(|row| row.0 == chain);
+    chain != 0 && matches!(current.next(), Some((_, true, mask)) if mask & 1 != 0)
+        && current.next().is_none()
+}
+
 impl PresentWindow {
+    fn stable_chain(&self, generation: u64, now: Instant) -> Option<u64> {
+        let (g, chain) = self.source?;
+        let last = self.last?;
+        (generation != 0 && g == generation && chain != 0
+            && self.ambiguous_until.is_none_or(|until| now >= until)
+            && now.checked_duration_since(last.accepted_at)? < Duration::from_millis(1500))
+            .then_some(chain)
+    }
+
     fn observe(&mut self, source: (u64, u64), at: Instant, drew_overlay: bool) -> Option<u32> {
         if self.source != Some(source) {
             // A process can own multiple native windows. Alternating live
@@ -443,24 +460,10 @@ impl Shared {
             return false;
         }
         let now = Instant::now();
-        let chain = self
-            .present_window
-            .lock()
-            .ok()
-            .and_then(|w| {
-                let (g, c) = w.source?;
-                let last = w.last?;
-                (g == local
-                    && c != 0
-                    && w.ambiguous_until.is_none_or(|until| now >= until)
-                    && now.checked_duration_since(last.accepted_at)? < Duration::from_millis(1500))
-                .then_some(c)
-            })
-            .unwrap_or(0);
-        let caps = crate::half_rate::capabilities();
-        let half = chain != 0
-            && matches!(caps.as_slice(),[c] if c.chain_generation==chain && c.supported
-            && (c.reported_2x1_sample_mask|c.reported_1x2_sample_mask)&1!=0);
+        let chain = self.present_window.lock().ok()
+            .and_then(|w| w.stable_chain(local, now)).unwrap_or(0);
+        let half = active_half_rate(chain, crate::half_rate::capabilities().iter().map(|c|
+            (c.chain_generation, c.supported, c.reported_2x1_sample_mask | c.reported_1x2_sample_mask)));
 
         let pacing = chain != 0
             && matches!(crate::frame_pacing::capabilities().as_slice(),[c] if c.chain_generation==chain && c.supported);
@@ -938,6 +941,27 @@ mod tests {
         }
         assert_eq!(window.observe((2, 11), now + Duration::from_secs(5), true), None);
         assert_eq!(window.last.unwrap().sequence, 2);
+    }
+
+    #[test]
+    fn uiw35_half_rate_only_unique_active_record_can_admit() {
+        let (a, b) = ((17, true, 1), (22, false, 0));
+        for caps in [[a, b], [b, a]] { assert!(active_half_rate(17, caps)); }
+        assert!(active_half_rate(17, [a]));
+        for caps in [[a, a], [a, (17, false, 0)], [(17, false, 1), b],
+                     [(17, true, 2), b], [b, b]] {
+            assert!(!active_half_rate(17, caps));
+        }
+        assert!(!active_half_rate(0, [(0, true, 1)]));
+        let t = Instant::now();
+        let mut w = PresentWindow::default();
+        w.observe((1, 17), t, false);
+        assert_eq!(w.stable_chain(1, t), Some(17));
+        assert_eq!(w.stable_chain(2, t), None);
+        assert_eq!(w.stable_chain(1, t + Duration::from_millis(1500)), None);
+        w.observe((1, 22), t + Duration::from_millis(1), false);
+        w.observe((1, 17), t + Duration::from_millis(2), false);
+        assert_eq!(w.stable_chain(1, t + Duration::from_millis(3)), None);
     }
 
     fn sample_tex(id: u64, rgba: Vec<u8>) -> TexSet {
