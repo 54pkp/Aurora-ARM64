@@ -246,6 +246,17 @@ fn receipt_target(target: ChatTarget) -> ReceiptTarget {
     }
 }
 
+// One real reader visit, not merely an account and a recycled room number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ReaderView {
+    target: ChatTarget,
+    owner: SteamId,
+    login: u64,
+    epoch: u64,
+    visit: u64,
+    online: bool,
+}
+
 struct TrackedSend {
     key: DraftKey,
     id: u64,
@@ -290,6 +301,9 @@ pub(super) struct Drafts {
     // A late OSK Enter on an offline frame must not become the first online send.
     offline: bool,
     system_preedit: bool,
+    reader: Option<ReaderView>,
+    retired_reader_frame: Option<u64>,
+    reader_wait_for_neutral: bool,
 }
 
 impl Drafts {
@@ -346,8 +360,54 @@ impl Drafts {
         }
     }
 
-    pub(super) fn set_send_wake(&mut self, ctx: &egui::Context) {
+    pub(super) fn observe_reader(
+        &mut self,
+        ctx: &egui::Context,
+        state: &client::State,
+        login: u64,
+        visit: u64,
+        target: ChatTarget,
+        online: bool,
+    ) -> bool {
         self.wake = Some(ctx.clone());
+        let confirm_held = ctx.input(|i| i.pointer.any_down()
+            || i.key_down(egui::Key::Enter) || i.key_down(egui::Key::Space));
+        self.observe_reader_frame(
+            ReaderView { target, owner: self.owner, login, epoch: state.launch_epoch, visit, online },
+            ctx.cumulative_frame_nr(),
+            confirm_held,
+        )
+    }
+
+    fn observe_reader_frame(&mut self, view: ReaderView, frame: u64, confirm_held: bool) -> bool {
+        let old = self.reader.replace(view);
+        if old == Some(view) {
+            if self.reader_wait_for_neutral && !confirm_held {
+                // This can be the late release itself. Retire the complete
+                // neutral frame, including a second egui pass.
+                self.reader_wait_for_neutral = false;
+                self.retired_reader_frame = Some(frame);
+            }
+            return false;
+        }
+        // Pre-paint input and a late release from the old reader can both
+        // land in the boundary frame. Neither is a fresh send or restore.
+        self.cancel_confirmation();
+        self.retired_reader_frame = Some(frame);
+        self.reader_wait_for_neutral = confirm_held;
+        if !view.online || old.is_some_and(|old|
+            (old.owner, old.login, old.epoch) != (view.owner, view.login, view.epoch))
+        {
+            self.refresh_receipts(true);
+        }
+        // The committed draft belongs to its owner/target; the transient
+        // confirmation does not. Do not clear text or a live native preedit.
+        true
+    }
+
+    fn reader_edge_retired(&self) -> bool {
+        self.reader_wait_for_neutral || self.retired_reader_frame.zip(self.wake.as_ref())
+            .is_some_and(|(frame, ctx)| frame == ctx.cumulative_frame_nr())
     }
 
     fn refresh_receipts(&mut self, disconnected: bool) {
@@ -399,7 +459,8 @@ impl Drafts {
         self.tracked.iter().find(|entry| entry.key == key && entry.status == SendStatus::Unconfirmed
             && has_visible_content(&entry.original)).map(|entry| (
             entry.id,
-            self.text.is_empty() && self.suspended.is_none() && !self.system_preedit && !self.navigation_blocked,
+            self.text.is_empty() && self.suspended.is_none() && !self.system_preedit
+                && !self.navigation_blocked && !self.reader_edge_retired(),
         ))
     }
 
@@ -460,6 +521,8 @@ impl Drafts {
     // not modify or copy the draft that belonged to the previous view.
     pub(super) fn accepts_editor_input(&self, state: &client::State) -> bool {
         self.owner != 0 && self.owner == state.steam_id && self.suspended.is_none()
+            && self.reader.is_none_or(|view| view.owner == state.steam_id
+                && state.phase == client::state::Phase::LoggedIn && view.epoch == state.launch_epoch)
             && !self.navigation_blocked && match self.target {
             Some(ChatTarget::Group(group, room)) => state.chat_groups.get(&group)
                 .and_then(|g| g.channel(room)).is_some_and(|ch| !ch.voice_allowed),
@@ -470,6 +533,7 @@ impl Drafts {
 
     pub(super) fn suspend(&mut self, caret: usize) {
         self.cancel_confirmation();
+        self.reader = None; // A reappearing room still needs a new visible reader.
         self.system_preedit = false;
         if self.owner != 0 && self.target.is_some() && self.suspended.is_none() {
             sanitize_in_place(&mut self.text);
@@ -638,7 +702,9 @@ impl Drafts {
 
     pub(super) fn request(&mut self, target: ChatTarget) {
         if !self.offline && self.owner != 0 && self.target == Some(target)
-            && self.suspended.is_none() && self.pending.is_none() && !self.navigation_blocked {
+            && self.suspended.is_none() && self.pending.is_none() && !self.navigation_blocked
+            && !self.system_preedit && !self.reader_edge_retired()
+        {
             self.refresh_receipts(false);
             if self.tracked.iter().filter(|entry| entry.status != SendStatus::Accepted).count() >= MAX_UNRESOLVED_SENDS {
                 self.send_limit_reached = true;
@@ -686,7 +752,7 @@ impl Drafts {
     ) -> Option<(client::Command, String)> {
         let (confirmed_target, confirmed_text) = self.pending.take()?;
         let scope = DraftKey { owner, target };
-        if self.offline || self.navigation_blocked || confirmed_target != scope
+        if self.offline || self.navigation_blocked || self.reader_edge_retired() || confirmed_target != scope
             || confirmed_text != self.text
             || self.system_preedit
             || self.suspended.is_some()
@@ -750,6 +816,99 @@ mod tests {
         d.rendered(Friend(2));
         d.request(Friend(2));
         d
+    }
+
+    #[test]
+    fn w39_relogin_same_room_fences_prepaint_and_late_release_without_replacing_text() {
+        let target = Friend(2);
+        let mut d = ready();
+        let ctx = egui::Context::default();
+        let mut state = client::State::default();
+        state.steam_id = 1;
+        state.phase = client::state::Phase::LoggedIn;
+        state.launch_epoch = 7;
+        state.link = client::Link::Online;
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            assert!(d.observe_reader(ui.ctx(), &state, 10, 3, target, true));
+            assert!(d.pending.is_none());
+        });
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            d.render_connected(target, true);
+            d.request(target);
+            assert!(d.pending.is_some());
+            // In production LoggedIn can advance the authenticated generation
+            // before the new LaunchEpoch arrives, even for the same account.
+            assert!(d.observe_reader(ui.ctx(), &state, 11, 3, target, true));
+            d.render_connected(target, true);
+            d.request(target);
+            assert!(d.take_send(1, target, true, false).is_none());
+            assert_eq!(d.text, "  \u{4f60}\u{597d} A  ");
+        });
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            d.render_connected(target, true);
+            assert!(!d.observe_reader(ui.ctx(), &state, 11, 3, target, true));
+            d.request(target);
+            let (command, _) = d.take_send(1, target, true, false).expect("fresh confirmation");
+            assert!(matches!(command, client::Command::SendMessage { to: 2, .. }));
+        });
+    }
+
+    #[test]
+    fn w39_new_visit_and_reconnect_keep_composition_and_do_not_restore_over_it() {
+        let target = Group(3, 4);
+        let mut d = Drafts::default();
+        let ctx = egui::Context::default();
+        let mut state = client::State::default();
+        state.steam_id = 1;
+        state.phase = client::state::Phase::LoggedIn;
+        state.launch_epoch = 7;
+        d.bind(1);
+        d.select(Some(target));
+        d.text = "\u{7532}\u{4e59}".into();
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            d.render_connected(target, false);
+            assert!(d.observe_reader(ui.ctx(), &state, 5, 20, target, false));
+        });
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            d.render_connected(target, true);
+            d.system_preedit(true);
+            assert!(d.observe_reader(ui.ctx(), &state, 5, 21, target, true));
+            d.request(target);
+            assert!(d.pending.is_none());
+            assert!(d.system_preedit);
+            assert_eq!(d.text, "\u{7532}\u{4e59}");
+        });
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            d.render_connected(target, true);
+            assert!(!d.observe_reader(ui.ctx(), &state, 5, 21, target, true));
+            d.request(target);
+            assert!(d.pending.is_none());
+            assert!(d.take_send(1, target, true, false).is_none());
+            assert!(d.system_preedit);
+            assert_eq!(d.text, "\u{7532}\u{4e59}");
+        });
+    }
+
+    #[test]
+    fn w39_held_confirm_retires_through_the_late_neutral_frame() {
+        let target = Friend(2);
+        let mut d = ready();
+        let old = ReaderView { target, owner: 1, login: 10, epoch: 7, visit: 4, online: true };
+        let now = ReaderView { login: 11, ..old };
+        assert!(d.observe_reader_frame(old, 1, false));
+        assert!(d.observe_reader_frame(now, 2, true));
+        assert!(d.reader_wait_for_neutral);
+        assert!(!d.observe_reader_frame(now, 3, true));
+        d.rendered(target);
+        d.request(target);
+        assert!(d.pending.is_none());
+        assert!(!d.observe_reader_frame(now, 4, false));
+        assert!(!d.reader_wait_for_neutral);
+        assert_eq!(d.retired_reader_frame, Some(4));
+        assert!(!d.observe_reader_frame(now, 4, false));
+        assert_eq!(d.retired_reader_frame, Some(4));
+        assert!(!d.observe_reader_frame(now, 5, false));
+        assert_eq!(d.retired_reader_frame, Some(4));
     }
 
     #[test]
