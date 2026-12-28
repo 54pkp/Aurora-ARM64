@@ -31,7 +31,7 @@ use client::{BindingChoice, LayoutDocument};
 use egui::{CornerRadius, Id, Rect, Ui, pos2, vec2};
 use i18n::t;
 use model::AppId;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Mutex, OnceLock};
 use ui::{icons, widgets as w};
@@ -423,6 +423,143 @@ impl PersonalProof {
         Self::read(bp, f, self.visit, &self.choice, endpoint).as_ref() == Some(self)
     }
 }
+// A descriptor can be saved as a personal snapshot, never as proof of an
+// installed mapping. The native-game default is a policy placeholder.
+fn snapshot_template_supported(template: ControllerTemplateId) -> bool {
+    template != ControllerTemplateId::OfficialGameDefault
+}
+
+fn scoped_template_badges(scope: &PersonalScope, origin: &PersonalOrigin,
+    records: &[PersonalTemplate]) -> BTreeSet<ControllerTemplateId>
+{
+    records.iter().filter_map(|record| {
+        if record.scope != *scope || record.origin != *origin || record.id == 0 || record.revision == 0 {
+            return None;
+        }
+        let PersonalContent::Preview(layout) = &record.content else { return None; };
+        // A modified snapshot or a different document/selection generation
+        // does not certify this exact unmodified catalog descriptor.
+        (snapshot_template_supported(layout.template_id)
+            && *layout == GameControllerLayout::for_app(scope.app, layout.template_id))
+            .then_some(layout.template_id)
+    }).collect()
+}
+
+#[derive(Clone, Default)]
+struct ChooserEvidence {
+    snapshots: BTreeSet<ControllerTemplateId>,
+    selected: Option<BindingChoice>,
+    title: Option<String>,
+    kind: Option<String>,
+}
+impl ChooserEvidence {
+    fn selected_item(&self, item: &Item) -> bool {
+        self.selected.as_ref() == Some(&item.choice)
+            && (!is_file_layout(&item.choice)
+                || item.matches_header(self.title.as_deref(), self.kind.as_deref()))
+    }
+}
+struct TemplateReadback {
+    key: DisplayKey,
+    epoch: u64,
+    at: std::time::Instant,
+    evidence: ChooserEvidence,
+}
+struct TemplateReadbackJob {
+    key: DisplayKey,
+    epoch: u64,
+    proof: PersonalProof,
+    retired: bool,
+    output: std::sync::Arc<Mutex<Option<BTreeSet<ControllerTemplateId>>>>,
+}
+const TEMPLATE_READBACK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+
+fn personal_template_surface(bp: &BigPicture, ui: &Ui, f: &Frame, scope: Visit) -> bool {
+    use super::super::system::family_pin::RestrictedSurface;
+    overview_interactive(bp, ui, f, scope.game)
+        && visit(bp, f, scope.game) == Some(scope)
+        && !bp.is_surface_pin_restricted(RestrictedSurface::Settings)
+        && !bp.pin_modal_open() && !bp.osk_open()
+        && !bp.cloud_conflict.is_open() && !bp.activate_product.is_open()
+}
+
+fn same_template_turn(key: &DisplayKey, epoch: u64, observed: &DisplayKey, observed_epoch: u64) -> bool {
+    key == observed && epoch == observed_epoch
+}
+
+// Only the actual save-capable chooser requests a scoped local readback.
+// The C49 read-only template preview route never calls this. One bounded
+// pending read contains no writer, and revalidates the full device/document
+// proof before publishing in the same picker generation.
+fn chooser_evidence(bp: &BigPicture, ui: &Ui, f: &Frame, picker: &mut Picker,
+    scope: Visit, saved: &BindingChoice) -> ChooserEvidence
+{
+    let key = (picker.view == View::Templates && !picker.catalog_search.editing()
+        && personal_template_surface(bp, ui, f, scope))
+        .then(|| display_key(bp, f, scope, saved, picker.native_endpoint.as_ref())).flatten();
+    if let Some(job) = picker.template_readback_job.as_mut() {
+        if !key.as_ref().is_some_and(|key| same_template_turn(key, picker.epoch, &job.key, job.epoch)) {
+            job.retired = true;
+        }
+    }
+    let completed = picker.template_readback_job.as_ref()
+        .and_then(|job| job.output.lock().unwrap_or_else(|e| e.into_inner()).take());
+    if let Some(snapshots) = completed {
+        let job = picker.template_readback_job.take().expect("observed readback job");
+        if !job.retired && key.as_ref().is_some_and(|key| same_template_turn(key, picker.epoch, &job.key, job.epoch))
+            && job.proof.current(bp, f, picker.native_endpoint.as_ref())
+            && display_key(bp, f, scope, saved, picker.native_endpoint.as_ref()).as_ref() == Some(&job.key)
+        {
+            let evidence = ChooserEvidence { snapshots, selected: Some(job.proof.choice.clone()),
+                title: job.proof.document.title().map(str::to_owned),
+                kind: job.proof.document.mappings().str("controller_type").map(str::to_owned) };
+            picker.template_readback = Some(TemplateReadback { key: job.key, epoch: job.epoch,
+                at: std::time::Instant::now(), evidence });
+        }
+    }
+    let Some(key) = key else {
+        picker.template_readback = None;
+        return ChooserEvidence::default();
+    };
+    if let Some(cached) = picker.template_readback.as_ref()
+        && same_template_turn(&key, picker.epoch, &cached.key, cached.epoch)
+        && cached.at.elapsed() < TEMPLATE_READBACK_INTERVAL
+    {
+        ui.ctx().request_repaint_after(TEMPLATE_READBACK_INTERVAL.saturating_sub(cached.at.elapsed()));
+        return cached.evidence.clone();
+    }
+    picker.template_readback = None;
+    if picker.template_readback_job.is_none() {
+        let proof = PersonalProof::read(bp, f, scope, saved, picker.native_endpoint.as_ref())
+            .filter(|_| display_key(bp, f, scope, saved, picker.native_endpoint.as_ref()).as_ref() == Some(&key));
+        if let Some(proof) = proof {
+            let owner_scope = proof.scope.clone();
+            let origin = proof.origin();
+            let output = std::sync::Arc::new(Mutex::new(None));
+            let dst = output.clone();
+            let wake = ui.ctx().clone();
+            if std::thread::Builder::new().name("controller-template-readback".into()).spawn(move || {
+                let snapshots = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    templates::personal_templates(&owner_scope).ok()
+                        .map(|records| scoped_template_badges(&owner_scope, &origin, &records))
+                        .unwrap_or_default()
+                })).unwrap_or_default();
+                *dst.lock().unwrap_or_else(|e| e.into_inner()) = Some(snapshots);
+                wake.request_repaint();
+            }).is_ok() {
+                picker.template_readback_job = Some(TemplateReadbackJob { key, epoch: picker.epoch, proof, retired: false, output });
+                return ChooserEvidence::default();
+            }
+        }
+        // Failed/missing authority must not repeatedly read the same layout
+        // on each paint. A new generation bypasses this negative cache.
+        picker.template_readback = Some(TemplateReadback { key, epoch: picker.epoch,
+            at: std::time::Instant::now(), evidence: ChooserEvidence::default() });
+        ui.ctx().request_repaint_after(TEMPLATE_READBACK_INTERVAL);
+    }
+    ChooserEvidence::default()
+}
+
 struct PersonalEdit {
     proof: PersonalProof,
     record: PersonalTemplate,
@@ -804,6 +941,120 @@ fn display_context(bp:&BigPicture,ui:&Ui,f:&Frame,scope:Visit,saved:&BindingChoi
     if matches!(state,DisplayState::Failed){ui.ctx().request_repaint_after(std::time::Duration::from_secs(10));}
     ui.ctx().data_mut(|d|d.insert_temp(id,lane));
     state
+}
+
+#[test]
+fn w50_scoped_saved_template_badge_is_not_current_or_applied() {
+    let scope = PersonalScope { owner: 76561197960265735, app: 42,
+        device: PersonalDevice { id: "fixture-pad".into(), backend: "SDL3".into(), vendor: 1, product: 2 } };
+    let doc = LayoutDocument::parse(r#""controller_mappings" {
+        "title" "Fixture" "controller_type" "controller_xboxone"
+    }"#).unwrap();
+    let origin = PersonalOrigin { choice: BindingChoice::Auto, revision: 7, document: doc.write() };
+    let tpl = ControllerTemplateId::NintendoFaceLayout;
+    let good = PersonalTemplate { id: 1, revision: 2, scope: scope.clone(), origin: origin.clone(),
+        content: PersonalContent::Preview(GameControllerLayout::for_app(scope.app, tpl)) };
+    let mut foreign_owner = good.clone(); foreign_owner.scope.owner += 1;
+    let mut foreign_app = good.clone(); foreign_app.scope.app += 1;
+    let mut foreign_device = good.clone(); foreign_device.scope.device.id = "fixture-other-pad".into();
+    let mut foreign_model = good.clone(); foreign_model.scope.device.product += 1;
+    let mut old_generation = good.clone(); old_generation.origin.revision += 1;
+    let mut old_source = good.clone(); old_source.origin.choice = BindingChoice::Community(2);
+    let mut old_document = good.clone(); old_document.origin.document = "another layout".into();
+    let mut invalid_record = good.clone(); invalid_record.revision = 0;
+    let mut modified = good.clone();
+    if let PersonalContent::Preview(layout) = &mut modified.content { layout.gyro_enabled = Some(true); }
+    let mut wrong_app_layout = good.clone();
+    if let PersonalContent::Preview(layout) = &mut wrong_app_layout.content { layout.app_id += 1; }
+    let mut placeholder = good.clone();
+    placeholder.content = PersonalContent::Preview(GameControllerLayout::for_app(scope.app,
+        ControllerTemplateId::OfficialGameDefault));
+    let mut raw = good.clone(); raw.content = PersonalContent::Document(origin.document.clone());
+    let mut rows = vec![foreign_owner, foreign_app, foreign_device, foreign_model, old_generation,
+        old_source, old_document, invalid_record, modified, wrong_app_layout, placeholder, raw];
+    assert!(scoped_template_badges(&scope, &origin, &rows).is_empty());
+    rows.push(good.clone());
+    let mut second_save = good.clone(); second_save.id += 1;
+    rows.push(second_save);
+    let marks = scoped_template_badges(&scope, &origin, &rows);
+    assert_eq!(marks, BTreeSet::from([tpl]));
+    assert!(!snapshot_template_supported(ControllerTemplateId::OfficialGameDefault));
+
+    // A matching saved preview does not select any actual mapping.
+    let mut evidence = ChooserEvidence { snapshots: marks, ..Default::default() };
+    let current = Item { choice: BindingChoice::Community(9), title: "Fixture".into(), kind: "controller_xboxone".into() };
+    assert!(!evidence.selected_item(&current));
+    evidence.selected = Some(current.choice.clone());
+    evidence.title = Some(current.title.clone());
+    evidence.kind = Some(current.kind.clone());
+    assert!(evidence.selected_item(&current));
+    assert!(!evidence.selected_item(&Item { choice: BindingChoice::Community(10), ..current.clone() }));
+    assert!(!evidence.selected_item(&Item { kind: "controller_other".into(), ..current.clone() }));
+    assert_eq!(evidence.snapshots, BTreeSet::from([tpl]));
+}
+
+#[test]
+fn w50_template_readback_retires_on_epoch_owner_device_origin_and_back() {
+    let visit = Visit { owner: 76561197960265735, game: 42, opened: 3 };
+    let key = DisplayKey { visit, actor_login: 4, ui_login: 5, preferences: 6, revision: 7,
+        root: PathBuf::from("synthetic-root"), copy: None, choice: BindingChoice::Auto,
+        selected: None, endpoint: None, roster: vec![] };
+    assert!(same_template_turn(&key, 10, &key, 10));
+    assert!(!same_template_turn(&key, 10, &key, 11));
+    // Mutate independent observed inputs and require identity equality,
+    // never just the same app or row index.
+    let mut changed = key.clone(); changed.visit.owner += 1;
+    assert!(!same_template_turn(&key, 10, &changed, 10));
+    changed = key.clone(); changed.ui_login += 1;
+    assert!(!same_template_turn(&key, 10, &changed, 10));
+    changed = key.clone(); changed.actor_login += 1;
+    assert!(!same_template_turn(&key, 10, &changed, 10));
+    changed = key.clone(); changed.revision += 1;
+    assert!(!same_template_turn(&key, 10, &changed, 10));
+    changed = key.clone(); changed.choice = BindingChoice::Community(9);
+    assert!(!same_template_turn(&key, 10, &changed, 10));
+    let device = CalDevice { id: "fixture-pad".into(), name: "Fixture".into(), backend: "SDL3",
+        vendor: 1, product: 2, slot: Some(0), transport: client::ConnectionKind::Unknown, key: "fixture".into() };
+    changed = key.clone(); changed.roster.push(device.clone());
+    assert!(!same_template_turn(&key, 10, &changed, 10));
+    let doc = LayoutDocument::parse(r#""controller_mappings" {
+        "title" "Fixture" "controller_type" "controller_xboxone"
+    }"#).unwrap();
+    let scope = PersonalScope { owner: visit.owner, app: visit.game,
+        device: PersonalDevice { id: "fixture-pad".into(), backend: "SDL3".into(), vendor: 1, product: 2 } };
+    let proof = PersonalProof { visit, scope: scope.clone(), choice: key.choice.clone(), revision: key.revision,
+        document: doc, endpoint: None, live_scope: serde_json::json!({"fixture":true}),
+        actor_login: key.actor_login, ui_login: key.ui_login, preferences: key.preferences, root: key.root.clone() };
+    let saved_record = PersonalTemplate { id: 1, revision: 1, scope, origin: proof.origin(),
+        content: PersonalContent::Preview(GameControllerLayout::for_app(visit.game, ControllerTemplateId::WebBrowser)) };
+    let mut picker = Picker { view: View::Templates, epoch: 10, ..Default::default() };
+    picker.template_readback = Some(TemplateReadback { key: key.clone(), epoch: 10,
+        at: std::time::Instant::now(), evidence: ChooserEvidence { snapshots: BTreeSet::from([ControllerTemplateId::WebBrowser]),
+            ..Default::default() } });
+    picker.template_readback_job = Some(TemplateReadbackJob { key, epoch: 10, proof: proof.clone(), retired: false,
+        output: Default::default() });
+    picker.switch(View::TemplatePreview(ControllerTemplateId::WebBrowser));
+    assert!(picker.template_readback.is_none());
+    assert!(picker.template_readback_job.as_ref().unwrap().retired);
+    assert!(picker.back());
+    assert!(picker.view == View::Templates);
+    assert_eq!(picker.return_template, Some(ControllerTemplateId::WebBrowser));
+    // A real controller roster transition must revoke a selected record
+    // and confirmation, even when the number of connected pads is unchanged.
+    picker.switch(View::PersonalTemplates);
+    picker.personal_proof = Some(proof);
+    picker.personal_rows = Some(vec![saved_record.clone()]);
+    picker.personal_record = Some(saved_record);
+    picker.personal_confirm = true;
+    picker.personal_delete = true;
+    picker.pads = Some(1);
+    picker.input_roster = Some(Some(vec![(device.clone(), Some(5))]));
+    assert!(picker.sync_device_roster(1, Some(vec![(device, Some(6))])));
+    assert!(picker.view == View::Templates);
+    assert!(picker.personal_proof.is_none() && picker.personal_rows.is_none() && picker.personal_record.is_none());
+    assert!(!picker.personal_confirm && !picker.personal_delete);
+    assert!(picker.return_template.is_none() && picker.return_template_opener.is_none());
+    assert!(picker.template_readback_job.as_ref().unwrap().retired);
 }
 
 #[test]
@@ -1351,6 +1602,9 @@ fn action_layers_summary(layout: &GameControllerLayout) -> String {
         binding_count = binding_count, layer_list = layer_list, overrides = layout.binding_overrides.len())
 }
 
+// Legacy app-only evidence is retained solely for its existing storage
+// unit tests. Production chooser evidence must come from scoped records.
+#[cfg(test)]
 fn template_snapshot_badge(
     store: &templates::GameControllerLayoutStore,
     app_id: AppId,
@@ -2803,6 +3057,8 @@ pub(in crate::bigpicture) struct Picker {
     seen: u64,
     wake: Option<InputStamp>,
     template_undo: Option<(AppId, Option<GameControllerLayout>)>,
+    template_readback: Option<TemplateReadback>,
+    template_readback_job: Option<TemplateReadbackJob>,
     personal_proof: Option<PersonalProof>,
     personal_rows: Option<Vec<PersonalTemplate>>,
     personal_record: Option<PersonalTemplate>,
@@ -3378,6 +3634,11 @@ impl Picker {
         if !matches!(view, View::Loading | View::Preview | View::Confirm | View::Verified | View::CachedCommunity) {
             self.community_review = None;
         }
+        // Retire the display evidence on every transition including Back to
+        // the chooser after saving/deleting. A pending worker is accepted
+        // only if its observed key AND epoch match, never by an old result.
+        self.template_readback = None;
+        if let Some(job) = self.template_readback_job.as_mut() { job.retired = true; }
         if view != self.view {
             self.personal_proof = None;
             self.personal_rows = None;
@@ -3454,6 +3715,14 @@ impl Picker {
         self.displayed_request = None;
         self.catalog_search.finish(false);
         self.editor_catalog_origin = None;
+        self.template_readback = None;
+        if let Some(job) = self.template_readback_job.as_mut() { job.retired = true; }
+        if matches!(self.view, View::TemplatePreview(_) | View::PersonalTemplates) {
+            // Same-count reconnects and explicit endpoint changes must
+            // retire the old selected/saved record and any confirmation.
+            self.choose_tab = 0;
+            self.switch(View::Templates);
+        }
         if let Some(c) = self.calibration_visit.as_mut() { c.invalidate(); }
         let epoch = self.epoch;
         if matches!(self.view, View::Confirm | View::Keep(_) | View::Verified | View::ConfigChoice
@@ -5637,6 +5906,7 @@ fn draw_steam_choose_config(
     top: f32,
     ready: bool,
     saved: &BindingChoice,
+    evidence: &ChooserEvidence,
 ) -> f32 {
     let restored = picker.return_catalog.take().filter(|opener| opener.current(scope, catalog_login(f)));
     let template_restored = picker.return_template_opener.take().filter(|opener|
@@ -5758,7 +6028,8 @@ fn draw_steam_choose_config(
         for (idx, tpl_id) in ControllerTemplateId::ALL.into_iter().enumerate() {
             let name = i18n::tr(tpl_id.name_en());
             let description = i18n::tr(tpl_id.template().description_en);
-            let badge = "";
+            let badge = if evidence.snapshots.contains(&tpl_id) { t!("Saved") }
+                else if !snapshot_template_supported(tpl_id) { t!("Unavailable") } else { "" };
             if !catalog_matches(query, &[name, description, tpl_id.name_en(), tpl_id.template().description_en]) { continue; }
             let rect = Rect::from_min_size(pos2(probe.content_x, y), vec2(probe.content_w, card_h));
             let cid = Id::unique(("bp-steam-choose-tpl", scope.owner, id, picker.epoch, revision, idx));
@@ -5773,8 +6044,10 @@ fn draw_steam_choose_config(
                 }
                 hit.focused
             };
+            // A saved descriptive snapshot is not the selected mapping.
+            // The existing author/meta line displays the truthful local badge.
             cards.push((name.to_owned(), description.to_owned(),
-                (!badge.is_empty()).then(|| badge.to_owned()), !badge.is_empty(), focused));
+                (!badge.is_empty()).then(|| badge.to_owned()), false, focused));
             y += card_h + card_gap;
         }
     } else if active_tab == 1 || active_tab == 3 {
@@ -5787,13 +6060,18 @@ fn draw_steam_choose_config(
                 activated_personal = personal_action_ready(ui, f, can_activate, &hit, rect);
                 hit.focused
             };
-            cards.push((format!("{} · {}", t!("Local Layouts"), t!("Templates")), t!("Saved").into(), None, false, focused));
+            cards.push((format!("{} · {}", t!("Local Layouts"), t!("Templates")), t!("Browse Layouts").into(), None, false, focused));
             y += card_h + card_gap;
         }
         for (idx, item) in picker.selection.items.iter().enumerate().filter(|(_, item)|
             matches!(item.choice, BindingChoice::Community(_)) == (active_tab == 3)) {
-            let is_saved = item.choice == *saved;
-            let (label, value) = browse_entry_text(idx, item, is_saved);
+            let is_saved = evidence.selected_item(item)
+                && picker.selection.items.iter().filter(|row| row.choice == item.choice).count() == 1;
+            let (label, mut value) = browse_entry_text(idx, item, false);
+            if is_saved {
+                if !value.is_empty() { value.push_str(" · "); }
+                value.push_str(t!("Selected, not yet verified"));
+            }
             if !catalog_matches(query, &[&label, &value]) { continue; }
             let rect = Rect::from_min_size(pos2(probe.content_x, y), vec2(probe.content_w, card_h));
             let cid = community_row_id(Id::unique(("bp-steam-choose-cat", scope.owner, id, picker.epoch, revision, active_tab)), item, idx);
@@ -5813,9 +6091,13 @@ fn draw_steam_choose_config(
         }
     } else {
         // Current is a description, not a selectable layout.
-        let current_lbl = describe_saved(&picker.selection, saved);
+        let selected = evidence.selected.as_ref() == Some(saved);
+        let current_lbl = if selected { describe_saved(&picker.selection, saved) }
+            else { t!("Current selection unavailable").to_owned() };
         if catalog_matches(query, &[&current_lbl, t!("Current")]) {
-            cards.push((current_lbl, t!("Current").to_owned(), None, true, false));
+            let status = if selected { t!("Saved layout. Runtime bindings not verified.") }
+                else { t!("Source layout unavailable") };
+            cards.push((current_lbl, status.to_owned(), None, selected, false));
             y += card_h + card_gap;
         }
     }
@@ -7007,8 +7289,25 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
     }
     let ready = r5_ready && !first_view_frame && !bp.focus.moved
         && picker.device_transition_frame != Some(input_frame);
-    if first_view_frame && matches!(picker.view, View::KeyBinding(..) | View::CachedCommunity |
-        View::TemplatePreview(_) | View::PersonalTemplates) && picker.personal_proof.is_none() {
+    if matches!(picker.view, View::TemplatePreview(_) | View::PersonalTemplates)
+        && (!personal_template_surface(bp, ui, f, scope)
+            || picker.personal_proof.as_ref().is_some_and(|proof|
+                !proof.current(bp, f, picker.native_endpoint.as_ref())))
+    {
+        // A source change is not an implicit selection on the new controller.
+        // Re-enter the chooser; require a fresh card/record activation.
+        picker.switch(View::Templates);
+        picker.choose_tab = 0;
+        bp.focus.take_press();
+        bp.focus.current = None;
+        bp.focus.moved = true;
+        bp.settings.layout = picker;
+        ui.ctx().request_repaint();
+        return Some(0.0);
+    }
+    let wants_personal_proof = matches!(picker.view, View::KeyBinding(..) | View::CachedCommunity | View::PersonalTemplates)
+        || matches!(picker.view, View::TemplatePreview(template) if snapshot_template_supported(template));
+    if first_view_frame && wants_personal_proof && picker.personal_proof.is_none() {
         picker.personal_proof = PersonalProof::read(bp, f, scope, &saved, picker.native_endpoint.as_ref());
         if matches!(picker.view, View::KeyBinding(..)) && picker.personal_edit.is_none() {
             // The automatic choice may resolve a real installed document, not
@@ -7019,6 +7318,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
             }
         }
     }
+    let chooser_evidence = if picker.view == View::Templates {
+        chooser_evidence(bp, ui, f, &mut picker, scope, &saved)
+    } else { ChooserEvidence::default() };
     let key = |slot: usize| Id::unique(("bp-local-layout", scope.owner, id, scope.opened, epoch, slot));
     let config_return = picker.config_return.take().map(|origin| origin.id(scope, epoch));
     if let Some(target) = config_return { restore_template_focus(bp, target); }
@@ -7657,7 +7959,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
         return Some(height);
     }
     if f.is_steam_skin() && picker.view == View::Templates {
-        let height = draw_steam_choose_config(bp, ui, f, &mut picker, scope, id, top, ready, &saved);
+        let height = draw_steam_choose_config(bp, ui, f, &mut picker, scope, id, top, ready, &saved, &chooser_evidence);
         picker.poll();
         bp.bg_want = Some(id);
         bp.settings.layout = picker;
@@ -8979,7 +9281,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                     t!("Built-in Steam Deck controller templates. Snapshots are for preview only and do not change the game's current controller bindings."));
                 let personal_row = rect(y);
                 let personal = layout_action_row(bp, ui, f, key(1), personal_row, icons::CONTROLLER,
-                    &format!("{} · {}", t!("Local Layouts"), t!("Templates")), t!("Saved"));
+                    &format!("{} · {}", t!("Local Layouts"), t!("Templates")), t!("Browse Layouts"));
                 y += step;
                 if personal_action_ready(ui, f, ready, &personal, personal_row) {
                     picker.switch(View::PersonalTemplates);
@@ -8994,7 +9296,10 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                     if return_template == Some(tpl_id) {
                         restore_template_focus(bp, card);
                     }
-                    let (icon, value) = (icons::CONTROLLER, "");
+                    let value = if chooser_evidence.snapshots.contains(&tpl_id) { t!("Saved") }
+                        else if !snapshot_template_supported(tpl_id) { t!("Unavailable") } else { "" };
+                    // No selection check/icon for a descriptive saved copy.
+                    let icon = icons::CONTROLLER;
                     let hit = layout_action_row(
                         bp,
                         ui,
@@ -9018,7 +9323,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                 } else if matches!(picker.notice, Some(Notice::ControllerSaveFailed)) {
                     note(ui, f, &mut y, t!("Could not verify the saved copy. Reopen the layout."));
                 }
-                let proof = picker.personal_proof.clone().filter(|p| p.current(bp, f, picker.native_endpoint.as_ref()));
+                // The page has already established this frame's exact proof
+                // or retired the view. Mutating actions still recheck it.
+                let proof = picker.personal_proof.clone();
                 if let Some(proof) = proof {
                     if picker.personal_rows.is_none() && first_view_frame {
                         picker.personal_rows = templates::personal_templates(&proof.scope).ok();
@@ -9217,53 +9524,68 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                 let preview_layout = GameControllerLayout::for_app(id, tpl_id);
                 note(ui, f, &mut y, i18n::tr(tpl.name_en));
                 note(ui, f, &mut y, i18n::tr(tpl.description_en));
-                note(ui, f, &mut y, &action_layers_summary(&preview_layout));
+                if snapshot_template_supported(tpl_id) {
+                    note(ui, f, &mut y, &action_layers_summary(&preview_layout));
+                } else {
+                    note(ui, f, &mut y, t!("Unavailable"));
+                }
                 if let Some(Notice::TemplateSnapshotFailed(error)) = &picker.notice {
                     note(ui, f, &mut y, error.message());
                 }
-                let flags_text = t!("Gyro: {gyro} · Nintendo ABXY Swap: {swap}",
-                    gyro = if tpl.gyro_enabled { t!("On") } else { t!("Off") },
-                    swap = if tpl.nintendo_face_swap { t!("On") } else { t!("Off") });
-                note(ui, f, &mut y, &flags_text);
-                note(
-                    ui,
-                    f,
-                    &mut y,
-                    t!("Saving this snapshot does not change the game's current controller bindings."),
-                );
-                let apply_hit = layout_action_row(
-                    bp,
-                    ui,
-                    f,
-                    key(1),
-                    rect(y),
-                    icons::CHECK,
-                    t!("Save layout snapshot"),
-                    "",
-                );
-                y += step;
-                if personal_action_ready(ui, f, ready, &apply_hit, rect(y - step)) {
-                    let result = personal_guard(input.as_ref(), wake, || {
-                        let proof = picker.personal_proof.as_ref()?;
-                        if !proof.current(bp, f, picker.native_endpoint.as_ref()) { return None; }
-                        templates::save_personal_template(&proof.scope, None, proof.origin(),
-                            PersonalContent::Preview(preview_layout.clone())).ok()
-                    });
-                    if let Some(record) = result {
-                        picker.switch(View::PersonalTemplates);
-                        picker.personal_record = Some(record);
-                        picker.notice = Some(Notice::TemplateApplied);
-                    } else { picker.notice = Some(Notice::TemplateSnapshotFailed(TemplateSnapshotFailure::Write)); }
-                    ui.ctx().request_repaint();
-                }
-                for binding in &tpl.bindings {
-                    let line = format!(
-                        "{}  →  {}",
-                        i18n::tr(binding.source.label_en()),
-                        template_mode_label(binding.mode)
+                if snapshot_template_supported(tpl_id) {
+                    let flags_text = t!("Gyro: {gyro} · Nintendo ABXY Swap: {swap}",
+                        gyro = if tpl.gyro_enabled { t!("On") } else { t!("Off") },
+                        swap = if tpl.nintendo_face_swap { t!("On") } else { t!("Off") });
+                    note(ui, f, &mut y, &flags_text);
+                    note(
+                        ui,
+                        f,
+                        &mut y,
+                        t!("Saving this snapshot does not change the game's current controller bindings."),
                     );
-                    note(ui, f, &mut y, &line);
-                }
+                    // The current frame's proof was checked above; actual save
+                    // independently rechecks under the input guard below.
+                    let can_save = personal_template_surface(bp, ui, f, scope)
+                        && picker.personal_proof.is_some();
+                    if !can_save {
+                        note(ui, f, &mut y, t!("Source layout unavailable. No changes can be saved."));
+                    }
+                    let apply_hit = can_save.then(|| layout_action_row(
+                        bp,
+                        ui,
+                        f,
+                        key(1),
+                        rect(y),
+                        icons::CHECK,
+                        t!("Save layout snapshot"),
+                        "",
+                    ));
+                    if apply_hit.is_some() { y += step; }
+                    if let Some(apply_hit) = apply_hit
+                        && personal_action_ready(ui, f, ready, &apply_hit, rect(y - step)) {
+                        let result = personal_guard(input.as_ref(), wake, || {
+                            let proof = picker.personal_proof.as_ref()?;
+                            if !personal_template_surface(bp, ui, f, scope)
+                                || !proof.current(bp, f, picker.native_endpoint.as_ref()) { return None; }
+                            templates::save_personal_template(&proof.scope, None, proof.origin(),
+                                PersonalContent::Preview(preview_layout.clone())).ok()
+                        });
+                        if let Some(record) = result {
+                            picker.switch(View::PersonalTemplates);
+                            picker.personal_record = Some(record);
+                            picker.notice = Some(Notice::TemplateApplied);
+                        } else { picker.notice = Some(Notice::TemplateSnapshotFailed(TemplateSnapshotFailure::Write)); }
+                        ui.ctx().request_repaint();
+                    }
+                    for binding in &tpl.bindings {
+                        let line = format!(
+                            "{}  →  {}",
+                            i18n::tr(binding.source.label_en()),
+                            template_mode_label(binding.mode)
+                        );
+                        note(ui, f, &mut y, &line);
+                    }
+                } // Placeholder has no verified bindings, flags or save action.
             }
             View::Closed | View::Calibration | View::GyroCalibration | View::Verified | View::GyroIntro | View::GyroChoices
             | View::OverviewHelp | View::OverviewPaddle(..) | View::OverviewGyro | View::Gap4RightPad(_) | View::ConfigChoice => {}

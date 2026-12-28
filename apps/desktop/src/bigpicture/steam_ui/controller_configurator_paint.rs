@@ -2607,7 +2607,9 @@ pub(crate) fn paint_choose_config_page(
                 (CARD_IDLE_BG, SpPalette::FIELD_LABEL, SpPalette::GREYNEUTRAL_12)
             };
             p.rect_filled(rect, cr, bg);
-            // Selection denotes the saved mapping, independent of navigation focus.
+            // Selection denotes a verified stored choice, not live output.
+            // A descriptive snapshot's Saved author/meta text may be present
+            // without ever acquiring this selection accent.
             if card.selected {
                 let bar = Rect::from_min_size(rect.min, vec2((3.0 * s).max(2.0), rect.height()));
                 p.rect_filled(bar, CornerRadius::ZERO, SpPalette::BLUE_8);
@@ -2761,6 +2763,7 @@ mod tests {
         let cards = [
             ChooseConfigCard { title: "Selected and focused", subtitle: "Fixture", author: None, selected: true, focused: true },
             ChooseConfigCard { title: "Only focused", subtitle: "Fixture", author: None, selected: false, focused: true },
+            ChooseConfigCard { title: "Saved snapshot", subtitle: "Fixture", author: Some("Saved"), selected: false, focused: false },
         ];
         let mut layout = None;
         let mut out = ctx.run_ui(
@@ -2781,6 +2784,11 @@ mod tests {
         }).collect();
         assert_eq!(markers.len(), 1);
         assert_eq!(markers[0].min, pos2(layout.content_x, layout.body_y));
+        let saved_y = layout.body_y + 2.0 * (EDITOR_CARD_H_CSS + EDITOR_CARD_GAP_CSS);
+        assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, Shape::Rect(r)
+            if r.fill == CARD_IDLE_BG && (r.rect.top() - saved_y).abs() < 0.1)));
+        assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, Shape::Text(t)
+            if t.galley.job.text.contains("Saved · Fixture"))));
     }
 
     #[test]
