@@ -172,6 +172,31 @@ fn input_muted(ctx: &egui::Context) -> bool {
     ctx.data(|d| d.get_temp::<bool>(id)).unwrap_or(false)
 }
 
+fn handoff_id(ctx: &egui::Context) -> egui::Id {
+    egui::Id::new(("w40-nav-retired-handoff-frame", ctx.viewport_id()))
+}
+
+fn handoff_retired(ctx: &egui::Context) -> bool {
+    let id = handoff_id(ctx);
+    let frame = ctx.cumulative_frame_nr();
+    ctx.data(|d| d.get_temp::<u64>(id)) == Some(frame)
+}
+
+fn policy_revision_id(viewport: egui::ViewportId) -> egui::Id {
+    egui::Id::new(("w40-nav-policy-revision", viewport))
+}
+
+/// This web editor has actually left its input owner. Keep any already
+/// accepted terminal cue, but do not let a stale controller snapshot, generic
+/// focus restore or a nested painter emit a second cue in the same frame.
+pub(super) fn seal_input_handoff(ctx: &egui::Context) {
+    let id = handoff_id(ctx);
+    let frame = ctx.cumulative_frame_nr();
+    ctx.data_mut(|d| d.insert_temp(id, frame));
+    clear_input_policy(ctx);
+    bind_direct_input(ctx);
+}
+
 /// Scoped denial for native delegation without a verified input owner. A
 /// nested ROOT publisher cannot grant permission over this stronger gate.
 pub(super) struct InputScopeMute { ctx: egui::Context, id: egui::Id, nested: bool }
@@ -201,13 +226,23 @@ pub(super) fn mute_input_scope(ctx: &egui::Context) -> InputScopeMute {
 
 /// Publish the decision for this actual input pass, never for a later repaint.
 pub(super) fn set_input_policy(ctx: &egui::Context, policy: PlaybackPolicy) -> PlaybackPolicy {
-    if ctx.current_pass_index() != 0 || input_muted(ctx) {
+    let retired = handoff_retired(ctx);
+    if ctx.current_pass_index() != 0 || input_muted(ctx) || retired {
+        // A real master veto still cancels an accepted earlier cue; sealing
+        // an input handoff must never weaken the independent master gates.
+        if retired && ctx.current_pass_index() == 0 && master_blocks(policy) {
+            observe_master_policy(policy);
+        }
         clear_input_policy(ctx);
+        // Leave an explicit denied owner for this pass. Otherwise a retained
+        // controller policy can fall through to the unowned compatibility API.
+        bind_direct_input(ctx);
         return PlaybackPolicy::SILENT;
     }
     let viewport = ctx.viewport_id();
     let pass = ctx.cumulative_pass_nr();
     let id = input_epoch_id(viewport);
+    let revision_id = policy_revision_id(viewport);
     // Retire already admitted audio on a newly observed veto, even when no
     // later key attempts a cue. Local focus/privacy gates affect only this owner.
     let master_generation = observe_master_policy(policy);
@@ -217,6 +252,8 @@ pub(super) fn set_input_policy(ctx: &egui::Context, policy: PlaybackPolicy) -> P
         let permit = epoch.permit(master_generation);
         d.insert_temp(input_policy_id(), InputPolicy { viewport, pass, policy, permit });
         d.insert_temp(generic_focus_policy_id(), policy);
+        let revision = d.get_temp::<u64>(revision_id).unwrap_or(0).wrapping_add(1);
+        d.insert_temp(revision_id, revision);
     });
     bind_direct_input(ctx);
     policy
@@ -224,22 +261,33 @@ pub(super) fn set_input_policy(ctx: &egui::Context, policy: PlaybackPolicy) -> P
 
 pub(super) fn clear_input_policy(ctx: &egui::Context) {
     let viewport = ctx.viewport_id();
+    let pass = ctx.cumulative_pass_nr();
     if !input_muted(ctx) {
         DIRECT_INPUT.with(|slot| {
             let mut slot = slot.borrow_mut();
-            if slot.as_ref().is_some_and(|active| &active.ctx == ctx && active.viewport == viewport) {
+            // A cleared live pass is a denial, not permission to fall back to
+            // unowned playback. Retire the binding only when that pass ended.
+            if slot.as_ref().is_some_and(|active| &active.ctx == ctx
+                && active.viewport == viewport && active.pass != pass) {
                 *slot = None;
             }
         });
     }
     ctx.data_mut(|d| {
+        // A different viewport may still own the context's current policy.
+        if d.get_temp::<InputPolicy>(input_policy_id()).is_some_and(|s| s.viewport != viewport) {
+            return;
+        }
         d.remove::<InputPolicy>(input_policy_id());
         d.remove::<PlaybackPolicy>(generic_focus_policy_id());
+        let revision_id = policy_revision_id(viewport);
+        let revision = d.get_temp::<u64>(revision_id).unwrap_or(0).wrapping_add(1);
+        d.insert_temp(revision_id, revision);
     });
 }
 
 fn current_input(ctx: &egui::Context) -> Option<InputPolicy> {
-    if ctx.current_pass_index() != 0 || input_muted(ctx) { return None; }
+    if ctx.current_pass_index() != 0 || input_muted(ctx) || handoff_retired(ctx) { return None; }
     let pass = ctx.cumulative_pass_nr();
     let viewport = ctx.viewport_id();
     ctx.data(|d| d.get_temp::<InputPolicy>(input_policy_id()))
@@ -267,30 +315,57 @@ pub(super) fn input_frame(ctx: &egui::Context) -> InputFrame {
 pub(super) struct GenericFocusMute {
     ctx: egui::Context,
     previous: Option<PlaybackPolicy>,
+    viewport: egui::ViewportId,
+    revision: u64,
 }
 
 impl Drop for GenericFocusMute {
     fn drop(&mut self) {
-        if let Some(previous) = self.previous {
-            self.ctx.data_mut(|d| d.insert_temp(generic_focus_policy_id(), previous));
+        if let Some(previous) = self.previous
+            && self.ctx.viewport_id() == self.viewport && !handoff_retired(&self.ctx) {
+            let revision_id = policy_revision_id(self.viewport);
+            self.ctx.data_mut(|d| {
+                let id = generic_focus_policy_id();
+                // Preserve the typed compatibility policy for live legacy
+                // widgets, but never restore it after an owner was cleared
+                // or republished while this local focus scope was active.
+                if d.get_temp::<u64>(revision_id).unwrap_or(0) == self.revision
+                    && d.get_temp::<PlaybackPolicy>(id).is_none() {
+                    d.insert_temp(id, previous);
+                }
+            });
         }
     }
 }
 
 pub(super) fn mute_generic_focus_cues(ctx: &egui::Context) -> GenericFocusMute {
-    let previous = ctx.data_mut(|d| {
+    let viewport = ctx.viewport_id();
+    let revision_id = policy_revision_id(viewport);
+    let (previous, revision) = ctx.data_mut(|d| {
         let id = generic_focus_policy_id();
         let previous = d.get_temp::<PlaybackPolicy>(id);
         d.remove::<PlaybackPolicy>(id);
-        previous
+        (previous, d.get_temp::<u64>(revision_id).unwrap_or(0))
     });
-    GenericFocusMute { ctx: ctx.clone(), previous }
+    GenericFocusMute { ctx: ctx.clone(), previous, viewport, revision }
 }
 
 /// Exactly one cue of each kind in the same input pass, whether it came
 /// from the controller, generic focus click or an owned touch widget.
 pub(super) fn play_input_cue(ctx: &egui::Context, cue: Cue, local_enabled: bool) -> bool {
     local_enabled && current_input(ctx).is_some_and(|input| play_for_input(ctx, cue, input))
+}
+
+/// Generic focus clicks need both the exact drawing viewport's current-pass
+/// owner and compatibility opt-in. Never use play_with_policy's unowned
+/// fallback from a stale overlay/context snapshot. Owned widgets still use
+/// their explicit cue API; the same per-pass mask coalesces both.
+pub(super) fn play_generic_focus_confirm(ctx: &egui::Context) -> bool {
+    let Some(input) = current_input(ctx) else { return false; };
+    if ctx.data(|d| d.get_temp::<PlaybackPolicy>(generic_focus_policy_id())) != Some(input.policy) {
+        return false;
+    }
+    play_for_input(ctx, Cue::Confirm, input)
 }
 
 fn play_for_input(ctx: &egui::Context, cue: Cue, input: InputPolicy) -> bool {
@@ -1091,6 +1166,71 @@ mod tests {
             }
         });
         assert_eq!(cues, [Cue::Confirm, Cue::TabSwitch, Cue::Confirm, Cue::TabSwitch]);
+    }
+
+    #[test]
+    fn w41_generic_focus_requires_exact_live_draw_owner_and_never_borrows_compatibility_policy() {
+        let owner = egui::Context::default();
+        let other = egui::Context::default();
+        let (_, cues) = record_test_cues(|| {
+            owner.run_ui(Default::default(), |ui| {
+                let ctx = ui.ctx();
+                let _frame = input_frame(ctx);
+                set_input_policy(ctx, audible());
+                assert!(play_generic_focus_confirm(ctx));
+                assert!(!play_input_cue(ctx, Cue::Confirm, true));
+                clear_input_policy(ctx);
+                // An old compatibility-only snapshot cannot revive it.
+                ctx.data_mut(|d| d.insert_temp(generic_focus_policy_id(), audible()));
+                assert!(!play_generic_focus_confirm(ctx));
+            }).textures_delta.clear();
+            other.run_ui(Default::default(), |ui| {
+                let ctx = ui.ctx();
+                ctx.data_mut(|d| d.insert_temp(generic_focus_policy_id(), audible()));
+                assert!(!play_generic_focus_confirm(ctx));
+                let _frame = input_frame(ctx);
+                set_input_policy(ctx, audible());
+                let mute = mute_generic_focus_cues(ctx);
+                assert!(!play_generic_focus_confirm(ctx));
+                drop(mute);
+                assert!(play_generic_focus_confirm(ctx));
+            }).textures_delta.clear();
+        });
+        assert_eq!(cues, [Cue::Confirm, Cue::Confirm]);
+    }
+
+    #[test]
+    fn w40_web_handoff_keeps_one_accepted_cue_and_rejects_retired_pass_suffix() {
+        let ctx = egui::Context::default();
+        let (_, cues) = record_test_cues(|| {
+            ctx.run_ui(Default::default(), |ui| {
+                let ctx = ui.ctx();
+                let _frame = input_frame(ctx);
+                let stale = set_input_policy(ctx, audible());
+                assert!(play_input_cue(ctx, Cue::Back, true));
+                let generic = mute_generic_focus_cues(ctx);
+                seal_input_handoff(ctx);
+                drop(generic);
+                assert!(ctx.data(|d| d.get_temp::<PlaybackPolicy>(generic_focus_policy_id())).is_none());
+                assert!(!play_with_policy(Cue::Back, stale));
+                assert!(!play_with_policy(Cue::FocusMove, stale));
+                assert_eq!(set_input_policy(ctx, audible()), PlaybackPolicy::SILENT);
+                assert!(!play_input_cue(ctx, Cue::Confirm, true));
+            }).textures_delta.clear();
+            // A fresh native input frame gets the usual live policy.
+            ctx.run_ui(Default::default(), |ui| {
+                let ctx = ui.ctx();
+                let _frame = input_frame(ctx);
+                let published = set_input_policy(ctx, audible());
+                assert!(play_with_policy(Cue::Confirm, published));
+                let generic = mute_generic_focus_cues(ctx);
+                clear_input_policy(ctx);
+                drop(generic);
+                assert!(ctx.data(|d| d.get_temp::<PlaybackPolicy>(generic_focus_policy_id())).is_none());
+                assert!(!play_with_policy(Cue::Back, published));
+            }).textures_delta.clear();
+        });
+        assert_eq!(cues, [Cue::Back, Cue::Confirm]);
     }
 
     #[test]

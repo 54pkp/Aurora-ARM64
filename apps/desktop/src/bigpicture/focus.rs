@@ -24,6 +24,9 @@ struct Item {
     id: Id,
     rect: Rect,
     place: Place,
+    // Prior paint's actual pointer hit intersection, never an offscreen
+    // navigation rect. Used only to arbitrate a real same-frame pointer edge.
+    pointer_rect: Option<Rect>,
 }
 
 pub struct Focus {
@@ -38,6 +41,9 @@ pub struct Focus {
     /// Steppable slider/choice item IDs from the preceding frame.
     last_steppable: Vec<Id>,
     press: bool,
+    input_frame: Option<(u64, egui::ViewportId, u64)>,
+    activation_claimed: bool,
+    pointer_return_fence: bool,
     pointer_moved: bool,
     drawer_pointer_blocked: bool,
     // A pointer contact crossing an input-owner boundary or competing with
@@ -95,6 +101,9 @@ impl Default for Focus {
             steppable: Vec::new(),
             last_steppable: Vec::new(),
             press: false,
+            input_frame: None,
+            activation_claimed: false,
+            pointer_return_fence: false,
             pointer_moved: false,
             drawer_pointer_blocked: false,
             pointer_contact_quarantined: false,
@@ -129,6 +138,16 @@ pub struct Hit {
     /// 0..1, eases in and out with focus.
     pub glow: f32,
     pub response: Option<egui::Response>,
+}
+
+// ROOT viewport IDs and frame counters are only unique inside their egui
+// context. Keep an anonymous context-local token instead of retaining a
+// Context handle in every Focus (some controls themselves live in UI memory).
+fn input_context_id(ctx: &egui::Context) -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let id = Id::unique("w41-focus-context-owner");
+    ctx.data_mut(|d| *d.get_temp_mut_or_insert_with(id, || NEXT.fetch_add(1, Ordering::Relaxed)))
 }
 
 impl Focus {
@@ -175,15 +194,17 @@ impl Focus {
         if self.opened == 0.0 {
             self.opened = ui.input(|i| i.time).max(0.001);
         }
-        let frame = ui.ctx().cumulative_frame_nr();
-        if self.paused {
+        let ctx = ui.ctx();
+        let frame = ctx.cumulative_frame_nr();
+        let resumed = self.paused;
+        if resumed {
             self.resume_frame = Some(frame);
             self.restore_reveal = self.current;
         } else if self.restore_reveal != self.current {
             self.restore_reveal = None;
         }
         self.restoring = self.resume_frame == Some(frame);
-        if self.paused {
+        if resumed {
             self.paused = false;
             self.items.clear();
             self.steppable.clear();
@@ -193,12 +214,46 @@ impl Focus {
             std::mem::swap(&mut self.last_steppable, &mut self.steppable);
             self.steppable.clear();
         }
-        // A covered page may have changed membership and geometry. Restore its
-        // logical opener against the actual new registrations before another move.
-        let dir = if self.restoring { None } else { dir };
-        self.press = press && !self.restoring && self.restore_reveal.is_none();
-        self.drawer_pointer_blocked = false;
-        self.moved = false;
+        let owner = input_context_id(ctx);
+        let viewport = ctx.viewport_id();
+        let changed_scope = self.input_frame.is_some_and(|(old, view, _)|
+            old != owner || view != viewport);
+        let replay = self.input_frame == Some((owner, viewport, frame));
+        if !replay {
+            self.input_frame = Some((owner, viewport, frame));
+            self.activation_claimed = false;
+        } else {
+            // Repeated paint registers geometry, but cannot replay an action.
+            self.activation_claimed = true;
+        }
+        if changed_scope { self.pointer_return_fence = true; }
+        let pointer_busy = ui.input(|i| i.pointer.primary_down()
+            || i.pointer.primary_pressed() || i.pointer.primary_released());
+        if self.pointer_return_fence && !pointer_busy {
+            self.pointer_return_fence = false;
+        }
+        let clip = ui.clip_rect();
+        // Keep a directional controller move authoritative and retire its competing
+        // contact. With confirm alone, a genuine hit may own the frame instead.
+        let pointer_owns = dir.is_none() && !replay && !self.restoring
+            && !self.pointer_return_fence && !self.pointer_contact_quarantined
+            && self.pointer_quarantine_frame != Some(frame)
+            && ui.is_enabled() && ui.is_visible()
+            && ui.input(|i| i.events.iter().any(|event| match event {
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, .. } =>
+                    clip.contains(*pos) && self.last.iter().any(|item|
+                        item.pointer_rect.is_some_and(|hit| hit.contains(*pos))),
+                _ => false,
+            }));
+        // Register the actual logical opener before moving or confirming a
+        // guessed replacement, including while its row is still clipped.
+        let unpainted_return = self.current.is_some()
+            && (changed_scope || (resumed && !self.last.iter().any(|item| Some(item.id) == self.current)));
+        let controller_owned = !replay && !pointer_owns && !unpainted_return && !self.restoring;
+        let dir = if controller_owned { dir } else { None };
+        let press = controller_owned && press && !self.activation_claimed && self.restore_reveal.is_none();
+        self.press = press;
+        self.moved = unpainted_return;
         self.last_dir = dir;
         self.enter_first_page_row = false;
         self.direction_source_id = dir.and_then(|_| self.current);
@@ -218,19 +273,21 @@ impl Focus {
         ));
         let gamepad_input = dir.is_some() || press;
         let competing_contact = gamepad_input && (contact_down || contact_edge);
-        // Retire the entire competing contact, including a subsequent release
-        // on another row. No raw Response click is published in this pass.
+        // Fence a covered or competing contact through its release, without
+        // discarding a neutral restore pass's real hit geometry.
         let block_pointer = self.restoring || self.pointer_contact_quarantined || competing_contact
-            || self.pointer_quarantine_frame == Some(frame);
+            || self.pointer_quarantine_frame == Some(frame) || self.pointer_return_fence;
         self.pointer_contact_quarantined = block_pointer && contact_down;
         self.pointer_quarantine_frame = block_pointer.then_some(frame);
-        // A neutral restore can still publish actual visible hit geometry for
-        // the owner. Only a live/retired edge is denied a raw pointer Response.
-        self.drawer_pointer_blocked = block_pointer && (contact_down || contact_edge);
+        self.drawer_pointer_blocked = replay || self.pointer_return_fence
+            || (block_pointer && (contact_down || contact_edge));
         if block_pointer && (contact_down || contact_edge) {
             self.press = false;
         }
-        self.pointer_moved = !block_pointer && !gamepad_input
+        // Movement under a covered parent becomes the new baseline, never a
+        // reason to steal its restored controller focus.
+        self.pointer_moved = !resumed && !changed_scope && !replay
+            && !block_pointer && !self.drawer_pointer_blocked && !gamepad_input
             && matches!((self.last_pointer, pos), (Some(a), Some(b)) if (a - b).length() > 1.0)
             && now - self.opened > 0.6;
         self.last_pointer = pos;
@@ -268,6 +325,7 @@ impl Focus {
         self.restoring = false;
         self.pointer_contact_quarantined = true;
         self.drawer_pointer_blocked = true;
+        self.pointer_return_fence = true;
         self.press = false;
         self.moved = false;
         self.last_dir = None;
@@ -361,36 +419,39 @@ impl Focus {
             self.enter_first_page_row = false;
             self.redirect_direction(id);
         }
-        if valid { self.items.push(Item { id, rect, place }); }
         let mut activated = false;
         let visible = rect.intersect(clip).intersect(ui.clip_rect());
-        let response = (valid && visible.is_positive() && !self.paused && !self.drawer_pointer_blocked)
-            .then(|| ui.interact(visible, id, Sense::click()));
+        let visible_hit = valid && visible.is_positive() && rect_is_finite(visible);
+        if valid {
+            let pointer_rect = (visible_hit && !self.paused && ui.is_visible()
+                && ui.is_enabled()).then_some(visible);
+            self.items.push(Item { id, rect, place, pointer_rect });
+        }
+        let response = (visible_hit && !self.paused && !self.drawer_pointer_blocked)
+            .then(|| ui.interact(visible, id, Sense::click()))
+            // Always register true geometry, but never expose a second actionable
+            // click or drag response after an action is claimed in this owner.
+            .filter(|r| !self.activation_claimed
+                || !(r.clicked() || r.is_pointer_button_down_on() || r.dragged()));
         if let Some(r) = &response {
-            if r.hovered() && self.pointer_moved && self.current != Some(id) {
+            if !self.activation_claimed && r.hovered() && self.pointer_moved && self.current != Some(id) {
                 self.current = Some(id);
                 self.by_pointer = true;
             }
-            if r.clicked() {
+            if !self.activation_claimed && r.clicked() {
                 self.current = Some(id);
                 self.by_pointer = false;
+                self.press = false;
+                self.activation_claimed = true;
                 activated = true;
-                if let Some(policy) = ui
-                    .ctx()
-                    .data(|d| d.get_temp::<super::nav_sound::PlaybackPolicy>(Id::unique("aurora_nav_sound_policy")))
-                {
-                    super::nav_sound::play_with_policy(super::nav_sound::Cue::Confirm, policy);
-                }
+                super::nav_sound::play_generic_focus_confirm(ui.ctx());
             }
         }
         let focused = valid && self.current == Some(id);
-        // During normal scrolling preserve the Q-P1-4 logical-focus contract;
-        // a restored item only reveals itself on the first registration pass.
-        // Invalid, disabled or retired input cannot activate a row.
+        // Ordinary scrolling keeps the Q-P1-4 logical-focus contract; the
+        // first visible registration of a restored opener only reveals it.
         if focused && !self.paused && self.restore_reveal == Some(id) {
-            if visible.is_positive() && ui.is_enabled() && ui.is_visible() {
-                // This pass proves visible geometry. Its incoming confirm was
-                // already retired by begin_frame; only a later edge may act.
+            if visible_hit && ui.is_enabled() && ui.is_visible() {
                 self.restore_reveal = None;
             } else {
                 self.moved = true;
@@ -398,9 +459,11 @@ impl Focus {
         }
         if self.current == Some(id) && self.press {
             self.press = false;
-            if focused && !self.paused && !self.restoring && ui.is_enabled() && ui.is_visible() {
+            if focused && !self.activation_claimed && !self.paused && !self.restoring
+                && ui.is_enabled() && ui.is_visible() {
+                self.activation_claimed = true;
                 activated = true;
-                if !visible.is_positive() {
+                if !visible_hit {
                     self.moved = true;
                 }
             }
@@ -508,14 +571,16 @@ impl Focus {
 
     /// Transfer the pending A/Enter to an overlapping input owner exactly once.
     pub(crate) fn take_press(&mut self) -> bool {
-        std::mem::take(&mut self.press)
+        let press = std::mem::take(&mut self.press) && !self.activation_claimed;
+        if press { self.activation_claimed = true; }
+        press
     }
 
     /// Inspect the same one-shot press that item() consumes. Pointer clicks
     /// also activate an item but must not perform a controller column transfer.
     pub(super) fn controller_press_on(&self, id: Id) -> bool {
-        self.press && !self.paused && !self.restoring && self.restore_reveal != Some(id)
-            && !self.by_pointer && self.current == Some(id)
+        self.press && !self.activation_claimed && !self.paused && !self.restoring
+            && self.restore_reveal != Some(id) && !self.by_pointer && self.current == Some(id)
     }
 
     /// Hold the body-entry hint while a secondary heading action registers.
@@ -1145,7 +1210,7 @@ mod tests {
         let id = Id::unique("color");
         let view = Rect::from_min_size(egui::pos2(0., 100.), egui::vec2(300., 200.));
         let mut focus = Focus { current: Some(id), ..Default::default() };
-        focus.items.push(Item {id, rect: Rect::from_min_size(egui::pos2(0., 230.), egui::vec2(200., 50.)), place: Place::Page});
+        focus.items.push(Item {id, rect: Rect::from_min_size(egui::pos2(0., 230.), egui::vec2(200., 50.)), place: Place::Page, pointer_rect: None});
         scroll.follow_drawer(&focus, view, false);
         assert_eq!(scroll.target, 0.);
         focus.items[0].rect = focus.items[0].rect.translate(egui::vec2(0., 160.));
@@ -1353,6 +1418,132 @@ mod tests {
         output.textures_delta.clear();
         assert!(activated, "Q-P1-4: focused A press must succeed while scrolling into view");
         assert!(focus.moved, "Q-P1-4: offscreen activation must mark moved to scroll into view");
+    }
+
+    #[test]
+    fn w41_same_frame_pointer_and_controller_have_one_focus_action_in_either_order() {
+        use super::super::nav_sound::{self, Cue, PlaybackPolicy};
+        use egui::{Event, Modifiers, PointerButton, pos2, vec2};
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 300.0));
+        let a = Id::new("w41-row-a");
+        let b = Id::new("w41-row-b");
+        let ra = Rect::from_min_size(pos2(30.0, 40.0), vec2(180.0, 45.0));
+        let rb = Rect::from_min_size(pos2(30.0, 130.0), vec2(180.0, 45.0));
+        let pointer = |pressed| Event::PointerButton {
+            pos: rb.center(), button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE
+        };
+        let policy = PlaybackPolicy { ui_nav_sounds: true, do_not_disturb: false,
+            system_muted: false, volume_percent: Some(50) };
+        for rows in [[(a, ra), (b, rb)], [(b, rb), (a, ra)]] {
+            let ctx = egui::Context::default();
+            let mut focus = Focus { current: Some(a), ..Default::default() };
+            let (_, cues) = nav_sound::record_test_cues(|| {
+                for (time, events, press) in [
+                    (1.0, vec![], false),
+                    (1.05, vec![Event::PointerMoved(rb.center()), pointer(true)], false),
+                    (1.10, vec![pointer(false)], true),
+                ] {
+                    let mut admitted = Vec::new();
+                    ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(time),
+                        events, ..Default::default() }, |ui| {
+                        let _frame = nav_sound::input_frame(ui.ctx());
+                        nav_sound::set_input_policy(ui.ctx(), policy);
+                        focus.begin(ui, None, press);
+                        for (id, rect) in rows {
+                            if focus.item(ui, id, rect, screen, Place::Page).activated { admitted.push(id); }
+                        }
+                        focus.end(&[a], a);
+                        if press {
+                            // Repeat of the same input frame, after the
+                            // clicked row has been drawn, is not new A/dir.
+                            focus.begin(ui, Some(Dir::Up), true);
+                            for (id, rect) in rows {
+                                assert!(!focus.item(ui, id, rect, screen, Place::Page).activated);
+                            }
+                            assert_eq!(focus.last_dir, None);
+                            assert_eq!(focus.current, Some(b));
+                        }
+                    }).textures_delta.clear();
+                    assert_eq!(admitted, if press { vec![b] } else { vec![] });
+                }
+                // A genuinely new directional frame remains responsive.
+                ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(1.2),
+                    events: vec![Event::PointerMoved(rb.center() + vec2(3.0, 1.0))],
+                    ..Default::default() }, |ui| {
+                    focus.begin(ui, Some(Dir::Up), false);
+                    for (id, rect) in rows { focus.item(ui, id, rect, screen, Place::Page); }
+                    assert_eq!(focus.current, Some(a));
+                }).textures_delta.clear();
+            });
+            assert_eq!(cues, [Cue::Confirm]);
+        }
+    }
+
+    #[test]
+    fn w41_paused_parent_rebaselines_pointer_and_restored_logical_anchor() {
+        use egui::{Event, Modifiers, PointerButton, pos2, vec2};
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 300.0));
+        let a = Id::new("w41-return-a");
+        let b = Id::new("w41-return-b");
+        let restored = Id::new("w41-return-newly-painted");
+        let ra = Rect::from_min_size(pos2(20.0, 30.0), vec2(170.0, 50.0));
+        let rb = Rect::from_min_size(pos2(20.0, 120.0), vec2(170.0, 50.0));
+        let rc = Rect::from_min_size(pos2(20.0, 230.0), vec2(170.0, 50.0));
+        let press = |pressed| Event::PointerButton { pos: ra.center(),
+            button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        let raw = |time, events| egui::RawInput { time: Some(time),
+            screen_rect: Some(screen), events, ..Default::default() };
+        let mut focus = Focus { current: Some(b), ..Default::default() };
+        ctx.run_ui(raw(1.0, vec![Event::PointerMoved(pos2(350.0, 250.0))]), |ui| {
+            focus.begin(ui, None, false);
+            focus.item(ui, a, ra, screen, Place::Page);
+            focus.item(ui, b, rb, screen, Place::Page);
+        }).textures_delta.clear();
+        focus.pause_frame();
+        // Only the child draws while the pointer moves over the old top row.
+        ctx.run_ui(raw(2.0, vec![Event::PointerMoved(ra.center())]), |_ui| {}).textures_delta.clear();
+        ctx.run_ui(raw(2.1, vec![]), |ui| {
+            focus.begin(ui, None, false);
+            focus.item(ui, a, ra, screen, Place::Page);
+            focus.item(ui, b, rb, screen, Place::Page);
+            assert_eq!(focus.current, Some(b));
+            assert!(!focus.by_pointer);
+        }).textures_delta.clear();
+
+        ctx.run_ui(raw(3.0, vec![press(true)]), |ui| {
+            focus.begin(ui, None, false);
+            focus.item(ui, a, ra, screen, Place::Page);
+            focus.item(ui, b, rb, screen, Place::Page);
+        }).textures_delta.clear();
+        focus.current = Some(b);
+        focus.by_pointer = false;
+        focus.pause_frame();
+        ctx.run_ui(raw(3.1, vec![press(false)]), |ui| {
+            focus.begin(ui, None, false);
+            assert!(!focus.item(ui, a, ra, screen, Place::Page).activated);
+            assert!(!focus.item(ui, b, rb, screen, Place::Page).activated);
+            assert_eq!(focus.current, Some(b));
+        }).textures_delta.clear();
+        focus.pause_frame();
+        focus.current = Some(restored);
+        ctx.run_ui(raw(3.2, vec![]), |ui| {
+            focus.begin(ui, Some(Dir::Down), true);
+            for (id, rect) in [(a, ra), (b, rb), (restored, rc)] {
+                assert!(!focus.item(ui, id, rect, screen, Place::Page).activated);
+            }
+            focus.end(&[a], a);
+            assert_eq!(focus.current, Some(restored));
+            assert!(focus.moved);
+            assert_eq!(focus.last_dir, None);
+        }).textures_delta.clear();
+        ctx.run_ui(raw(3.3, vec![]), |ui| {
+            focus.begin(ui, Some(Dir::Up), false);
+            for (id, rect) in [(a, ra), (b, rb), (restored, rc)] {
+                focus.item(ui, id, rect, screen, Place::Page);
+            }
+            assert_eq!(focus.current, Some(b));
+        }).textures_delta.clear();
     }
 
     #[test]

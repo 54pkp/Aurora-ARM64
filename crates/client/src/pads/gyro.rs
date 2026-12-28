@@ -1197,14 +1197,17 @@ impl AimStream {
             sample.degrees_per_second, trigger, delta.as_secs_f32(),
         ) {
             GyroOutput::MouseDelta { dx, dy } => {
-                let [x, y] = [dx, dy].map(f64::from);
-                self.remainder[0] += x;
-                self.remainder[1] += y;
-                // With ties-away, an exact half count leaves the opposite
-                // half behind, so a stationary frame emits and flips it again.
-                let counts = self.remainder.map(|v| v.round_ties_even() as i32);
-                for (remainder, count) in self.remainder.iter_mut().zip(counts) {
-                    *remainder -= f64::from(count);
+                let mut counts = [0; 2];
+                for ((remainder, count), delta) in self.remainder.iter_mut().zip(&mut counts).zip([dx, dy]) {
+                    if delta == 0.0 {
+                        continue;
+                    }
+                    let sum = *remainder + f64::from(delta);
+                    let rounded = sum.round() as i32;
+                    // At a half-count, carry the opposite-signed fraction
+                    // without letting a stationary axis or a reversal emit it.
+                    *count = if delta > 0.0 { rounded.max(0) } else { rounded.min(0) };
+                    *remainder = sum - f64::from(*count);
                 }
                 (crate::vpad::RelativeMotion { dx: counts[0], dy: counts[1] }, false)
             }
@@ -1417,6 +1420,49 @@ mod tests {
         let mut replacement=AimStream::default();
         replacement.configure(42,Some(cfg),GyroBias::default());
         assert!(replacement.relative(at(250),input).is_empty());
+    }
+
+    #[test]
+    fn w41_relative_half_count_cannot_move_a_stationary_axis() {
+        let cfg = GyroConfig {
+            behavior: GyroBehavior::AsMouse,
+            activation: GyroActivation::ButtonHold,
+            activation_button_mask: 0x1000,
+            mouse_counts_per_deg: 1.0,
+            sensitivity: 1.0,
+            deadzone_deg_s: 0.0,
+            ..Default::default()
+        };
+        let bias = GyroBias { calibrated: true, offset_deg_s: [0.0, -1.0, 0.0] };
+        let held = GyroTriggerState { button_hold: true, ..Default::default() };
+        let released = GyroTriggerState::default();
+        let at = |ms: u64, yaw: f32| motion(ms * 1_000_000, MotionClock::SdlDevice, [0.0, -1.0 - yaw, 0.0]);
+
+        for direction in [-1, 1] {
+            let mut aim = AimStream::default();
+            aim.configure(42, Some(cfg), bias);
+            assert!(!aim.admit_live(true, true, held)); // first observed press
+            assert!(aim.admit_live(true, true, held)); // next report
+            assert!(aim.relative(at(10, 0.0), held).is_empty());
+
+            let half = 10.0 * direction as f32;
+            let delta = aim.relative(at(60, half), held);
+            assert_eq!((delta.dx, delta.dy), (direction, 0));
+            for ms in [110, 160, 210] {
+                assert!(aim.relative(at(ms, 0.0), held).is_empty());
+            }
+            assert!(aim.relative(at(260, half), held).is_empty()); // old fraction preserved
+            assert_eq!(aim.relative(at(310, half), held).dx, direction);
+
+            assert!(!aim.admit_live(true, false, released));
+            assert!(!aim.admit_live(true, true, held)); // reject the re-press batch
+            assert!(!aim.admit_live(true, false, held)); // held reports cannot re-open
+            assert!(aim.admit_live(true, true, held));
+            assert!(aim.relative(at(360, 0.0), held).is_empty()); // re-anchor
+            let sub_half = 8.0 * direction as f32;
+            assert!(aim.relative(at(410, sub_half), held).is_empty());
+            assert_eq!(aim.relative(at(460, sub_half), held).dx, direction); // old fraction cleared
+        }
     }
 
     use super::*;

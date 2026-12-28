@@ -496,6 +496,29 @@ impl Signal {
     }
 }
 
+// Keep the existing continuity limit across completed frames too. A
+// delayed wake between frames must not reset the age of queued PCM. This
+// clock belongs to one pump/pipe and is never carried to a new stream.
+#[derive(Default)]
+struct PcmContinuity(Option<Instant>);
+
+impl PcmContinuity {
+    fn deadline(&self, started: Instant) -> Instant {
+        self.0.unwrap_or(started) + PCM_CONTINUITY_LIMIT
+    }
+
+    fn transferred(&mut self, checked_at: Instant) {
+        self.0 = Some(checked_at);
+    }
+}
+
+// Retain the actual clock read at the last transfer boundary. A separate
+// clock read after the frame helper returns could hide a scheduler pause.
+fn pcm_expired(checked_at: &mut Instant, deadline: Instant) -> bool {
+    *checked_at = Instant::now();
+    *checked_at >= deadline
+}
+
 fn frame_timeout(direction: &str) -> io::Error {
     io::Error::new(io::ErrorKind::TimedOut, format!("PipeWire {direction} PCM frame exceeded continuity budget"))
 }
@@ -553,12 +576,15 @@ fn capture_one_frame(pipe: &mut impl Read, on_frame: &mut OnFrame, signal: &Sign
 fn capture(mut pipe: impl Read, mut on_frame: OnFrame, signal: &Signal) -> io::Result<()> {
     let mut bytes = [0; FRAME_BYTES];
     let mut frame = [0.0; FRAME];
+    let mut continuity = PcmContinuity::default();
     while !signal.stopping() {
-        let started = Instant::now();
+        let mut checked_at = Instant::now();
+        let deadline = continuity.deadline(checked_at);
         if !capture_one_frame(&mut pipe, &mut on_frame, signal, &mut bytes, &mut frame,
-            || started.elapsed() >= PCM_CONTINUITY_LIMIT)? {
+            || pcm_expired(&mut checked_at, deadline))? {
             break;
         }
+        continuity.transferred(checked_at);
     }
     Ok(())
 }
@@ -641,14 +667,17 @@ fn playback_one_frame(pipe: &mut impl Write, pull: &mut Pull, signal: &Signal,
 fn playback(mut pipe: impl Write, mut pull: Pull, signal: &Signal) -> io::Result<()> {
     let mut bytes = [0; FRAME_BYTES];
     let mut frame = [0.0; FRAME];
+    let mut continuity = PcmContinuity::default();
     while !signal.stopping() {
         let started = Instant::now();
         let next = started + PERIOD;
+        let deadline = continuity.deadline(started);
+        let mut checked_at = started;
         if !playback_one_frame(&mut pipe, &mut pull, signal, &mut bytes, &mut frame,
-            || started.elapsed() >= PCM_CONTINUITY_LIMIT)? {
+            || pcm_expired(&mut checked_at, deadline))? {
             break;
         }
-
+        continuity.transferred(checked_at);
         // Do not use a pipe's free capacity to drain the mixer ahead of time.
         // Missed ticks are discarded rather than replayed in a burst.
         while !signal.stopping() && Instant::now() < next {
@@ -1582,6 +1611,55 @@ mod tests {
         playback(&mut sink, Box::new(|_| panic!("playback after stop")), &signal).unwrap();
         assert_eq!(sink.bytes.len(), FRAME_BYTES);
     }
+
+    #[test]
+    fn w41_inter_frame_stall_faults_before_old_pull_or_capture_read() {
+        let opened = Instant::now();
+        let last = opened + PERIOD;
+        let late = last + PCM_CONTINUITY_LIMIT;
+        let mut continuity = PcmContinuity::default();
+        continuity.transferred(last);
+        assert_eq!(continuity.deadline(late), late);
+
+        let old = Signal::default();
+        assert!(old.verify());
+        let mut sink = Vec::new();
+        let mut pending = Cursor::new([17; FRAME_BYTES]);
+        let mut output: Pull = Box::new(|_| panic!("stale pipe must not consume the mixer"));
+        let mut input: OnFrame = Box::new(|_| panic!("stale pipe must not deliver a callback"));
+        let mut bytes = [17; FRAME_BYTES];
+        let mut frame = [0.75; FRAME];
+        let expired = || late >= continuity.deadline(late);
+        let output_error = playback_one_frame(
+            &mut sink, &mut output, &old, &mut bytes, &mut frame, expired,
+        ).unwrap_err();
+        assert_eq!(output_error.kind(), io::ErrorKind::TimedOut);
+        assert!(sink.is_empty());
+        let input_error = capture_one_frame(
+            &mut pending, &mut input, &old, &mut bytes, &mut frame, expired,
+        ).unwrap_err();
+        assert_eq!(input_error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(pending.position(), 0);
+        assert_eq!(old.pulse.load(Ordering::Relaxed), 0);
+
+        seal_pump_error(&old, Direction::Output, &Err(output_error));
+        assert!(old.stopping());
+        assert!(old.admit_write().is_none());
+        // Fresh pipe, independent clock and a real short/underflow callback.
+        let replacement = Signal::default();
+        assert!(replacement.verify());
+        let fresh = PcmContinuity::default();
+        let mut output: Pull = Box::new(|pcm| pcm[0] = 0.25);
+        frame.fill(0.75);
+        assert!(playback_one_frame(
+            &mut sink, &mut output, &replacement, &mut bytes, &mut frame,
+            || late >= fresh.deadline(late),
+        ).unwrap());
+        assert_eq!(&sink[..2], &8192i16.to_ne_bytes());
+        assert!(sink[2..].iter().all(|&byte| byte == 0));
+        assert_eq!(replacement.pulse.load(Ordering::Relaxed), 1);
+    }
+
     #[test]
     fn w39_output_preproof_silence_never_counts_as_media_or_pulls_even_when_proof_arrives_mid_write() {
         struct VerifyWhileWriting<'a> { signal: &'a Signal, bytes: Vec<u8> }
