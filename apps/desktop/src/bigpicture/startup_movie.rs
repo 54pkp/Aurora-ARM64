@@ -1,0 +1,369 @@
+//! Startup movie ownership and presentation are local to the actual launcher.
+//! Never use arbitrary URLs or cache a private movie to disk. The only
+//! admitted asset is the current authenticated owner's owned-item receipt.
+mod playback;
+
+use std::hash::{BuildHasher, Hash, Hasher};
+use std::time::{Duration, Instant};
+use egui::{Context, Id, Rect, Ui};
+use model::ProfileItemChoice;
+use crate::app::SteamApp;
+
+const LOAD_LIMIT: Duration = Duration::from_secs(4);
+const PLAY_LIMIT: Duration = Duration::from_secs(60);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Scope { owner:u64, epoch:u64 }
+impl Scope {
+    fn live(app:&SteamApp) -> Option<Self> {
+        let s=&app.state;
+        (!app.demo && s.phase==client::state::Phase::LoggedIn && s.online()
+            && s.account!="demo" && s.steam_id!=0 && s.launch_epoch!=0)
+            .then_some(Self { owner:s.steam_id,epoch:s.launch_epoch })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Prefs { owner:u64,id:u64,shuffle:bool,resume:bool }
+impl Prefs {
+    fn from_app(app:&SteamApp)->Self {
+        let p=&app.prefs;
+        Self { owner:p.bp_startup_movie_owner,id:p.bp_startup_movie_id,
+            shuffle:p.bp_startup_movie_shuffle,resume:p.bp_startup_movie_resume }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Cause { Launch,Wake,Preview(u64) }
+impl Cause {
+    fn preview(self)->bool { matches!(self,Self::Preview(_)) }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Choice { id:u64, app_id:model::AppId, url:String }
+
+/// Shared with the customization row: a valid owner-list item is not
+/// necessarily supported by the current decoder. WebM is separate from MP4.
+pub(crate) fn playable_url(item:&ProfileItemChoice)->Option<String> {
+    if item.id==0 || item.app_id==0 { return None; }
+    let url=model::art::startup_movie_url(item.app_id,&item.movie)?;
+    // The current remote Player demuxes MP4, not WebM. The video team must
+    // wire a genuine Source::Webm here after that decoder is signed.
+    let path=url.split(['?','#']).next()?;
+    path.to_ascii_lowercase().ends_with(".mp4").then_some(url)
+}
+
+fn choose(items:&[ProfileItemChoice], prefs:Prefs, cause:Cause, seed:u64)->Option<Choice> {
+    let mut unique=std::collections::BTreeMap::new();
+    for item in items {
+        use std::collections::btree_map::Entry;
+        match unique.entry(item.id) {
+            Entry::Vacant(entry)=>{entry.insert(playable_url(item).map(|url|Choice{id:item.id,app_id:item.app_id,url}));}
+            // An ambiguous duplicate economy item ID cannot be selected.
+            Entry::Occupied(mut entry)=>{entry.insert(None);}
+        }
+    }
+    let mut candidates:Vec<_>=unique.into_values().flatten().collect();
+    match cause {
+        Cause::Preview(id)=>candidates.into_iter().find(|c| c.id==id && id!=0),
+        _ if prefs.shuffle && !candidates.is_empty()=>{
+            let i=(seed % candidates.len() as u64) as usize;
+            Some(candidates.swap_remove(i))
+        }
+        _=>candidates.into_iter().find(|c|c.id==prefs.id && prefs.id!=0),
+    }
+}
+
+fn choice_still_owned(items:&[ProfileItemChoice], picked:&Choice)->bool {
+    let mut matching=items.iter().filter(|item|item.id==picked.id);
+    matching.next().is_some_and(|item|item.app_id==picked.app_id
+        && playable_url(item).as_ref()==Some(&picked.url)) && matching.next().is_none()
+}
+
+fn random_seed()->u64 {
+    let mut hash=std::collections::hash_map::RandomState::new().build_hasher();
+    Instant::now().hash(&mut hash);
+    hash.finish()
+}
+
+#[derive(Clone,Copy)]
+struct Preview { owner:u64,id:u64,frame:u64 }
+fn preview_key()->Id { Id::new("owned-startup-movie-preview") }
+
+/// The existing appearance action queues an ID, never a URL. The root's
+/// next visible frame resolves it against current owner/login and list.
+pub(crate) fn request_preview(ctx:&Context,owner:u64,id:u64) {
+    if owner==0 || id==0 || ctx.viewport_id()!=egui::ViewportId::ROOT || ctx.will_discard()
+        || ctx.current_pass_index()!=0 {return;}
+    ctx.data_mut(|d|d.insert_temp(preview_key(),Preview {owner,id,frame:ctx.cumulative_frame_nr()}));
+    ctx.request_repaint();
+}
+fn take_preview(ctx:&Context,scope:Scope,last:Option<Scope>,preview_surface:bool)->Option<Cause> {
+    let preview=ctx.data(|d|d.get_temp::<Preview>(preview_key()))?;
+    // Same-frame (e.g. Egui repeated pass) requests wait for the next root
+    // frame. A hidden/revisited or relogged surface cannot inherit one.
+    let frame=ctx.cumulative_frame_nr();
+    if frame==preview.frame { return None; }
+    ctx.data_mut(|d|d.remove::<Preview>(preview_key()));
+    preview_cause(preview,scope,last,preview_surface,frame)
+}
+
+fn preview_cause(preview:Preview,scope:Scope,last:Option<Scope>,preview_surface:bool,frame:u64)->Option<Cause> {
+    (preview_surface && last==Some(scope) && preview.owner==scope.owner && preview.id!=0
+        && frame.checked_sub(preview.frame)==Some(1)).then_some(Cause::Preview(preview.id))
+}
+
+#[derive(Default)]
+struct EntryGate {
+    pending:bool,
+    consumed:bool,
+    last_safe:Option<Scope>,
+    wake:Option<Scope>,
+}
+impl EntryGate {
+    fn arm(&mut self) { if !self.consumed { self.pending=true; } }
+    fn consume_launch(&mut self,logged_in:bool)->bool {
+        if !logged_in { return false; }
+        let now=std::mem::take(&mut self.pending);
+        self.consumed|=now;
+        now
+    }
+    fn confirmed_wake(&mut self) {
+        self.wake=self.last_safe.take();
+    }
+    fn take_wake(&mut self,scope:Scope)->bool { self.wake.take()==Some(scope) }
+    fn retire(&mut self) { self.last_safe=None;self.wake=None; }
+}
+struct Attempt {
+    scope:Scope,
+    cause:Cause,
+    prefs:Prefs,
+    at:Instant,
+    requested:bool,
+    selected:Option<Choice>,
+    player:Option<playback::Movie>,
+}
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(super) enum FrameResult { Pass, Covered, RestartIntro, Completed, PreviewFailed }
+
+#[derive(Default)]
+pub(super) struct Runtime {
+    gate:EntryGate,
+    active:Option<Attempt>,
+    suppress_legacy:bool,
+}
+impl Runtime {
+    pub(super) fn arm_entry(&mut self) {
+        self.gate.arm();
+        self.suppress_legacy=false;
+    }
+
+    pub(super) fn confirmed_wake(&mut self) {
+        self.active=None; // an older decoder must never resume automatically
+        self.gate.confirmed_wake();
+    }
+
+    pub(super) fn retire(&mut self,ctx:&Context) {
+        if self.active.take().is_some() {self.suppress_legacy=true;}
+        self.gate.retire();
+        ctx.data_mut(|d|d.remove::<Preview>(preview_key()));
+    }
+
+    /// Called even without a root paint. A hidden player must be dropped,
+    /// but a genuine confirmed wake can still be resolved on the next safe
+    /// visible frame for the exact previous account/login.
+    pub(super) fn hide(&mut self,ctx:&Context) {
+        if self.active.take().is_some(){self.suppress_legacy=true;}
+        ctx.data_mut(|d|d.remove::<Preview>(preview_key()));
+    }
+
+    pub(super) fn check_login(&mut self,ctx:&Context,owner:u64,epoch:u64) {
+        let next=Scope{owner,epoch};
+        if self.gate.last_safe.is_some_and(|old|old!=next)
+            || self.gate.wake.is_some_and(|old|old!=next)
+            || self.active.as_ref().is_some_and(|a|a.scope!=next)
+        {self.retire(ctx);}
+    }
+
+    pub(super) fn leave(&mut self,ctx:&Context) {
+        self.retire(ctx);
+        if self.gate.pending { self.gate.consume_launch(true); }
+    }
+
+    pub(super) fn legacy_intro(&self)->bool { !self.suppress_legacy }
+
+    /// Own the entire frame only after checking the actual launcher surface.
+    /// This never starts a player while a PIN, exit or game is in foreground.
+    pub(super) fn prepare(&mut self,app:&SteamApp,ctx:&Context,safe:bool,preview_surface:bool)->bool {
+        let scope=Scope::live(app);
+        if ctx.current_pass_index()!=0 || ctx.will_discard() {
+            let current=safe && scope.is_some() && self.active.as_ref().is_some_and(|a|
+                Some(a.scope)==scope && a.selected.as_ref().is_none_or(|choice|
+                    app.state.owned_startup_movies().is_some_and(|items|choice_still_owned(items,choice))));
+            if !current && self.active.is_some(){self.retire(ctx);}
+            return current;
+        }
+        let launch=self.gate.consume_launch(app.state.phase==client::state::Phase::LoggedIn);
+        let last=self.gate.last_safe;
+        if !safe || scope.is_none() {
+            self.retire(ctx);
+            if launch && scope.is_some_and(|s| {
+                let p=Prefs::from_app(app);
+                p.owner==s.owner && (p.shuffle || p.id!=0)
+            }) {self.suppress_legacy=true;}
+            return false;
+        }
+        let scope=scope.unwrap();
+        let prefs=Prefs::from_app(app);
+        self.gate.last_safe=Some(scope);
+        let preview=take_preview(ctx,scope,last,preview_surface);
+        let wake=self.gate.take_wake(scope);
+        if let Some(a)=&self.active {
+            let valid=a.scope==scope && if a.cause.preview() {preview_surface} else {a.prefs==prefs};
+            if !valid {
+                self.active=None;
+                self.suppress_legacy=true;
+                return false;
+            }
+            // No replacement or replay of a current movie on another request.
+            return true;
+        }
+        let cause=if let Some(preview)=preview {preview}
+            else if launch {Cause::Launch}
+            else if wake && prefs.resume {Cause::Wake}
+            else {return false;};
+        if !cause.preview() && (prefs.owner!=scope.owner || (!prefs.shuffle && prefs.id==0)) {
+            // The zero/default device choice retains the original logo.
+            // On a confirmed wake with a current owner request, arrange the
+            // same fallback even when no paid/owned movie was selected.
+            if cause==Cause::Wake && prefs.owner==scope.owner {
+                self.active=Some(Attempt{scope,cause,prefs,at:Instant::now(),
+                    requested:false,selected:None,player:None});
+                self.suppress_legacy=true;
+                return true;
+            }
+            return false;
+        }
+        self.active=Some(Attempt{scope,cause,prefs,at:Instant::now(),
+            requested:false,selected:None,player:None});
+        if !cause.preview(){self.suppress_legacy=true;}
+        true
+    }
+
+    fn finish(&mut self,fallback:bool)->FrameResult {
+        let preview=self.active.take().is_some_and(|a|a.cause.preview());
+        if fallback {
+            if preview {FrameResult::PreviewFailed}
+            else {
+                self.suppress_legacy=false;
+                FrameResult::RestartIntro
+            }
+        } else {
+            FrameResult::Completed
+        }
+    }
+
+    pub(super) fn frame(&mut self,app:&SteamApp,ui:&mut Ui,screen:Rect,cancel:bool,muted:bool)->FrameResult {
+        let ctx=ui.ctx().clone();
+        if self.active.is_none(){return FrameResult::Pass;}
+        if ctx.current_pass_index()!=0 || ctx.will_discard() {
+            playback::paint(ui,screen,self.active.as_ref().and_then(|a|a.player.as_ref()),false);
+            return FrameResult::Covered;
+        }
+        if cancel {return self.finish(false);}
+        let a=self.active.as_mut().unwrap();
+        if a.cause==Cause::Wake && !a.prefs.shuffle && a.prefs.id==0 {
+            return self.finish(true);
+        }
+        let elapsed=a.at.elapsed();
+        if elapsed>=PLAY_LIMIT {
+            let fallback=!a.player.as_ref().is_some_and(|p|p.has_frame());
+            return self.finish(fallback);
+        }
+        // The renderer may not use a stale list after logout, reconnect or a
+        // changed owned-item response. Never retain or read a user movie URI
+        // from preference text; only the actor's current checked collection.
+        let items=app.state.owned_startup_movies();
+        if items.is_none() && a.selected.is_some() { return self.finish(true); }
+        if a.selected.is_none() {
+            if let Some(items)=items {
+                let Some(choice)=choose(items,a.prefs,a.cause,random_seed()) else{return self.finish(true);};
+                a.selected=Some(choice);
+                // Existing FFmpeg capability check may spawn a process on
+                // first use. Probe once on a worker before constructing Player.
+                a.player=Some(playback::Movie::probe(app._rt.handle(),&ctx));
+            } else {
+                if a.cause.preview() || elapsed>=LOAD_LIMIT {return self.finish(true);}
+                if !a.requested {
+                    a.requested=true;
+                    app.client.send(client::Command::LoadProfileEdit { language:i18n::language().steam_name().to_owned() });
+                }
+            }
+        }
+        if let Some(choice)=a.selected.as_ref() {
+            if !items.is_some_and(|items|choice_still_owned(items,choice)){return self.finish(true);}
+            let player=a.player.as_mut().expect("selected movie has its decoder attempt");
+            match player.advance(app._rt.handle(),&ctx,&choice.url,muted) {
+                playback::Progress::Failed=>return self.finish(true),
+                playback::Progress::Ended=>return self.finish(false),
+                playback::Progress::Waiting if elapsed>=LOAD_LIMIT && !player.has_frame()=>return self.finish(true),
+                _=>{}
+            }
+        }
+        if playback::paint(ui,screen,self.active.as_ref().and_then(|a|a.player.as_ref()),true) {
+            return self.finish(false);
+        }
+        ctx.request_repaint_after(Duration::from_millis(16));
+        FrameResult::Covered
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn w49_launch_once_and_confirmed_wake_does_not_cross_login() {
+        let old=Scope { owner:1,epoch:2 };
+        let new=Scope { owner:1,epoch:3 };
+        let mut gate=EntryGate::default();gate.arm();
+        assert!(!gate.consume_launch(false));assert!(gate.consume_launch(true));
+        gate.arm();assert!(!gate.consume_launch(true));
+        gate.last_safe=Some(old);gate.confirmed_wake();
+        assert!(!gate.take_wake(new));assert!(!gate.take_wake(old));
+        gate.last_safe=Some(new);gate.confirmed_wake();
+        assert!(gate.take_wake(new));assert!(!gate.take_wake(new));
+        gate.last_safe=Some(new);gate.retire();gate.confirmed_wake();assert!(!gate.take_wake(new));
+    }
+
+    #[test]
+    fn w49_preview_default_or_other_owner_cannot_start_and_url_format_is_real() {
+        let owner=Scope {owner:1,epoch:2};let next=Scope {owner:1,epoch:3};
+        let preview=Preview{owner:owner.owner,id:8,frame:20};
+        assert_eq!(preview_cause(preview,owner,Some(owner),true,21),Some(Cause::Preview(8)));
+        assert!(preview_cause(preview,next,Some(owner),true,21).is_none());
+        assert!(preview_cause(preview,owner,Some(owner),false,21).is_none());
+        assert!(preview_cause(preview,owner,Some(owner),true,22).is_none());
+        let p=Prefs{owner:1,id:0,shuffle:false,resume:true};
+        assert!(choose(&[],p,Cause::Preview(0),1).is_none());
+        assert!(choose(&[],p,Cause::Launch,1).is_none());
+        let item=ProfileItemChoice {id:8,app_id:10,movie:"file:///tmp/test.mp4".into(),..Default::default()};
+        assert!(playable_url(&item).is_none());
+        let mut item=item;item.movie="https://cdn.akamai.steamstatic.com/steamcommunity/public/images/items/10/fixture.webm".into();
+        assert!(playable_url(&item).is_none());
+        item.movie="items/10/synthetic.mp4".into();
+        let mut second=item.clone();second.id=9;second.movie="items/10/synthetic2.mp4".into();
+        let mut selected=p;selected.id=item.id;
+        let rows=[item.clone(),second.clone()];
+        let first=choose(&rows,selected,Cause::Launch,0).expect("owned canonical MP4");
+        assert_eq!(first.id,item.id);
+        assert!(choice_still_owned(&rows,&first));
+        assert!(!choice_still_owned(&[second.clone()],&first));
+        assert_eq!(choose(&rows,selected,Cause::Preview(second.id),0).unwrap().id,second.id);
+        selected.shuffle=true;
+        assert_eq!(choose(&rows,selected,Cause::Launch,1).unwrap().id,second.id);
+        let mut revoked=item.clone();revoked.movie="items/10/changed.mp4".into();
+        assert!(!choice_still_owned(&[revoked],&first));
+        assert!(choose(&[item.clone(),item.clone()],p,Cause::Preview(item.id),0).is_none());
+    }
+}
