@@ -7,8 +7,9 @@ use client::pads::haptics::{
 };
 use client::pads::reorder::{
     ControllerSlotManager, DiscoveredDevice, InputSourceKind, PhysicalDeviceKey, SlotAssignment,
-    Paddle, PaddleAction, TransportKind,
+    Paddle, PaddleAction, PaddleConfig, PaddleMapping, TransportKind,
 };
+use client::pads::{active_game_app_id, cached_paddle_pair, paddle_binding_readback, paddle_config};
 use client::{ConnectionKind, ControllerFamily, DetectedController, FamilyToggles};
 use egui::{Context, Id};
 use i18n::t;
@@ -730,42 +731,176 @@ fn paddle_save_notice(result: std::io::Result<()>) -> Option<extensions::Action>
     })
 }
 
+type PaddlePair = (PaddleMapping, Option<PaddleMapping>);
+type PaddleReadback = (u16, u16, bool, bool);
+
 /// Stable choices in the controller root, independent of attached devices.
+/// Only observe already-published runtime caches here: rendering never loads
+/// a profile or runs a hardware probe. The four rows share one config pair.
 pub(super) fn back_paddle_rows() -> [Row; 4] {
-    Paddle::ALL.map(paddle_choice)
+    let app = active_game_app_id();
+    let pair = cached_paddle_pair(app);
+    let readbacks = Paddle::ALL.map(|paddle| {
+        if pair.is_some() && app != 0 {
+            paddle_binding_readback(app, paddle.index())
+        } else {
+            None
+        }
+    });
+    if active_game_app_id() != app {
+        return paddle_rows_from_snapshot(None, None, [None; 4]);
+    }
+    paddle_rows_from_snapshot(Some(app), pair, readbacks)
+}
+
+fn paddle_rows_from_snapshot(
+    app: Option<u32>,
+    pair: Option<PaddlePair>,
+    readbacks: [Option<PaddleReadback>; 4],
+) -> [Row; 4] {
+    Paddle::ALL.map(|p| paddle_choice(p, app, pair, readbacks[p.index()]))
 }
 
 fn paddle_key(paddle: Paddle) -> &'static str {
     ["ctrl-paddle-1", "ctrl-paddle-2", "ctrl-paddle-3", "ctrl-paddle-4"][paddle.index()]
 }
 
-// Read at activation, not menu creation: a stale menu must not overwrite other
-// global or per-game edits. The client replaces the file before publishing it.
-pub(super) fn save_global_paddle(paddle: Paddle, change: ChoiceChange) -> std::io::Result<()> {
-    let mut cfg = client::pads::paddle_config();
+// Preserve every non-global record and the other three global slots. Unbinding
+// here deliberately does NOT unset a game override or its legacy/R5 binding.
+fn global_paddle_change(
+    mut cfg: PaddleConfig, paddle: Paddle, change: ChoiceChange,
+) -> Option<PaddleConfig> {
     let old = cfg.global.get(paddle);
     let next = match change {
         ChoiceChange::Pick(i) => PaddleAction::ALL.get(i).copied().unwrap_or(old),
         ChoiceChange::Step(delta) => next_paddle_action(old, delta),
     };
-    if next == old { return Ok(()); }
+    if next == old { return None; }
     cfg.global.set(paddle, next);
-    client::pads::reload_paddle_config(cfg)
+    Some(cfg)
 }
 
-fn paddle_choice(paddle: Paddle) -> Row {
-    let current = client::pads::global_paddle_mapping().get(paddle);
+// Read at activation, not menu creation: a stale menu must not overwrite other
+// global or per-game edits. The client replaces the file before publishing it.
+#[cfg(test)] // Also exercises the real global-only save path in controller.rs.
+pub(super) fn save_global_paddle(paddle: Paddle, change: ChoiceChange) -> std::io::Result<()> {
+    if let Some(cfg) = global_paddle_change(paddle_config(), paddle, change) {
+        client::pads::reload_paddle_config(cfg)?;
+    }
+    Ok(())
+}
+
+fn reviewed_paddle_change(
+    cfg: PaddleConfig, paddle: Paddle, change: ChoiceChange,
+    reviewed_app: u32, current_app: u32, reviewed_global: PaddleAction,
+) -> Option<PaddleConfig> {
+    if reviewed_app != current_app || cfg.global.get(paddle) != reviewed_global {
+        return None;
+    }
+    global_paddle_change(cfg, paddle, change)
+}
+
+// Same XInput bit definitions as the existing native paddle mapping. Include
+// the additional legacy keys, and keep any unrecognized bits explicit.
+fn paddle_mask_label(mask: u16) -> String {
+    if mask == 0 { return action_label(PaddleAction::Unbound).into(); }
+    let mut labels = Vec::new();
+    let mut remaining = mask;
+    for action in PaddleAction::ALL {
+        let bit = action.xinput_bit();
+        if remaining & bit != 0 {
+            labels.push(action_label(action).to_owned());
+            remaining &= !bit;
+        }
+    }
+    for (bit, label) in [
+        (0x0010, t!("Menu")), (0x0020, t!("View")),
+        (0x0001, t!("D-Pad Up")), (0x0002, t!("D-Pad Down")),
+        (0x0004, t!("D-Pad Left")), (0x0008, t!("D-Pad Right")),
+    ] {
+        if remaining & bit != 0 {
+            labels.push(label.to_owned());
+            remaining &= !bit;
+        }
+    }
+    if remaining != 0 { labels.push(format!("0x{remaining:04X}")); }
+    labels.join(" + ")
+}
+
+fn paddle_readback_note(paddle: Paddle, readback: Option<PaddleReadback>) -> String {
+    // Both masks are post-gate and represent cached runtime mapping, not a
+    // physical press or confirmed hardware delivery. A programmed R5 can
+    // emit its own commands, so do not call the entire button unbound.
+    let Some((legacy, reorder, extended, r5_owned)) = readback else {
+        return t!("Runtime mapping unavailable (configuration only)").into();
+    };
+    let cached = t!("Cached mapping (not an input test)");
+    if !extended {
+        return format!("{cached}: {}", t!("Extended buttons off"));
+    }
+    if paddle == Paddle::Paddle3 && r5_owned {
+        return format!("{cached}: {}", t!("R5 program owns this button"));
+    }
+    format!("{cached}: {} {} | {} {} | OR {}",
+        t!("Legacy"), paddle_mask_label(legacy), t!("Reorder"), paddle_mask_label(reorder),
+        paddle_mask_label(legacy | reorder))
+}
+
+fn paddle_source_note(
+    paddle: Paddle, app: u32, global: PaddleMapping, game_override: Option<PaddleMapping>,
+    readback: Option<PaddleReadback>,
+) -> String {
+    let editing = t!("Editing global mapping");
+    let game_entry = format!("{} > {}", t!("Controller Layout"), t!("Back Paddles"));
+    if app == 0 {
+        return format!("{editing} | {}\n{}: {game_entry}", t!("No active game"), t!("Per-game legacy"));
+    }
+    let (source, configured) = if let Some(mapping) = game_override {
+        (t!("Game override"), mapping.get(paddle))
+    } else {
+        (t!("Game inherits global"), global.get(paddle))
+    };
+    // A full per-game reorder override is separate from the legacy game
+    // layout source; the Controller Layout entry edits only that latter source.
+    format!("{editing} | #{app} {source}: {}\n{}\n{}: {game_entry}",
+        action_label(configured), paddle_readback_note(paddle, readback), t!("Per-game legacy"))
+}
+
+fn paddle_choice(
+    paddle: Paddle, app: Option<u32>, pair: Option<PaddlePair>, readback: Option<PaddleReadback>,
+) -> Row {
+    let (Some(app), Some((global, game_override))) = (app, pair) else {
+        return choice(paddle_key(paddle), paddle_label(paddle),
+            t!("Global mapping snapshot temporarily unavailable"), t!("Unknown").into(),
+            true, true, step_act(|_, _, ctx, _| ctx.request_repaint()));
+    };
+    let current = global.get(paddle);
     let choices = PaddleAction::ALL;
-    let menu: Vec<_> = choices.iter().map(|a| (a.label().to_owned(), action_label(*a).to_owned())).collect();
-    choice(paddle_key(paddle), paddle_label(paddle),
-        t!("Rear button mapping"),
+    let note = paddle_source_note(paddle, app, global, game_override, readback);
+    // ListedDropdown compares the origin's whole option list, not translated
+    // labels alone. Bind menu tokens to the reviewed game context without
+    // changing stable row/focus identities or the global-only edit target.
+    let menu = choices.iter().map(|a| (
+        format!("global-paddle-{app}-{}", a.label()), action_label(*a).to_owned()
+    ));
+    choice(paddle_key(paddle), paddle_label(paddle), &note,
         action_label(current).into(), false, false,
         keyed_menu_step(menu, choices.iter().position(|&a| a == current), move |_, f, ctx, change| {
-            f.actions.extend(paddle_save_notice(save_global_paddle(paddle, change)));
+            // Explicit setting action only. The render snapshot never reads
+            // disk, and the client owns save-before-publish outside UI locks.
+            if active_game_app_id() == app {
+                if let Some(cfg) = reviewed_paddle_change(paddle_config(), paddle, change,
+                    app, active_game_app_id(), current)
+                    && active_game_app_id() == app
+                {
+                    f.actions.extend(paddle_save_notice(client::pads::reload_paddle_config(cfg)));
+                }
+            }
             ctx.request_repaint();
         }),
     )
 }
+
 
 fn editable_details(ctx: &Context, key: String, label: &str, entries: &[(&str, &str)]) -> Row {
     let id = Id::unique(("bp-controller-detail", &key));
@@ -1162,7 +1297,10 @@ mod tests {
             else { panic!() };
         let options = step.menu.unwrap().entries;
         assert_eq!(options.len(), entries.len());
-        for (p, row) in Paddle::ALL.into_iter().zip(back_paddle_rows()) {
+        // Known in-memory profile fixture; the render path must not initialize a
+        // user's process-wide store as a side effect of constructing a row.
+        let rows = paddle_rows_from_snapshot(Some(0), Some((PaddleMapping::default(), None)), [None; 4]);
+        for (p, row) in Paddle::ALL.into_iter().zip(rows) {
             let Row::Choice { key, label, step, .. } = row else { panic!() };
             assert_eq!(key, paddle_key(p));
             assert_eq!(label, paddle_label(p));
@@ -1177,6 +1315,83 @@ mod tests {
             assert_eq!(next_paddle_action(next, -1), current);
         }
         assert!(matches!(stick_curve_row(true), Row::Choice { key, .. } if key == "ctrl-curve-left"));
+    }
+
+    #[test]
+    fn ui_w23_paddle_rows_distinguish_global_override_and_runtime_sources() {
+        use PaddleAction as A;
+        crate::builtin::with_language(i18n::Lang::English, || {
+            let global = PaddleMapping::new(A::A, A::B, A::X, A::Y);
+            let override_map = PaddleMapping::new(A::B, A::Unbound, A::L3, A::Rb);
+            let rows = paddle_rows_from_snapshot(Some(42), Some((global, Some(override_map))), [
+                Some((A::Y.xinput_bit(), A::B.xinput_bit(), true, false)),
+                Some((A::X.xinput_bit(), 0, true, false)),
+                Some((0, 0, true, true)),
+                Some((0, 0, false, false)),
+            ]);
+            for (p, row) in Paddle::ALL.into_iter().zip(rows) {
+                let Row::Choice { key, label, value, note, step, .. } = row else { panic!() };
+                assert_eq!(key, paddle_key(p));
+                assert_eq!(label, paddle_label(p));
+                assert_eq!(value, action_label(global.get(p)), "editor remains global");
+                assert!(note.contains(&format!("#42 Game override: {}", action_label(override_map.get(p)))));
+                assert!(note.contains("Editing global mapping"));
+                assert!(note.contains("Cached mapping (not an input test)"));
+                assert!(note.contains("Per-game legacy: Controller Layout > Back Paddles"));
+                assert_eq!(step.menu.unwrap().entries.len(), A::ALL.len());
+                match p {
+                    Paddle::Paddle1 => assert!(note.contains("Legacy Y | Reorder B | OR B + Y")),
+                    Paddle::Paddle2 => assert!(note.contains("Legacy X | Reorder Unbound | OR X")),
+                    Paddle::Paddle3 => {
+                        assert!(note.contains("R5 program owns this button"));
+                        assert!(!note.contains("OR Unbound"));
+                    }
+                    Paddle::Paddle4 => assert!(note.contains("Extended buttons off")),
+                }
+            }
+            assert_eq!(paddle_mask_label(0x1101), "A + LB + D-Pad Up");
+            assert_eq!(paddle_mask_label(0x1000 | 0x1000), "A");
+            assert_eq!(paddle_mask_label(0x0400), "0x0400");
+            let Row::Choice { note, value, .. } = paddle_choice(Paddle::Paddle1,
+                Some(99), Some((global, None)), None) else { panic!() };
+            assert_eq!(value, "A");
+            assert!(note.contains("#99 Game inherits global: A"));
+            assert!(note.contains("Runtime mapping unavailable (configuration only)"));
+            assert!(!note.contains("OR"));
+            let Row::Choice { value, note, step, .. } = paddle_choice(Paddle::Paddle1,
+                None, None, None) else { panic!() };
+            assert_eq!(value, "Unknown");
+            assert!(note.contains("temporarily unavailable"));
+            assert!(step.menu.is_none(), "unknown config cannot be edited blindly");
+        });
+    }
+
+    #[test]
+    fn ui_w23_global_paddle_review_never_retargets_or_unbinds_game_source() {
+        use PaddleAction as A;
+        let mut cfg = PaddleConfig::default();
+        cfg.global = PaddleMapping::new(A::A, A::B, A::X, A::Y);
+        cfg.set_app_override(42, PaddleMapping::new(A::R3, A::L3, A::Rb, A::Lb)).unwrap();
+        let pair = Some((cfg.global, cfg.per_game.get(&42).copied()));
+        for p in Paddle::ALL {
+            let old = cfg.global.get(p);
+            let next = reviewed_paddle_change(cfg.clone(), p, ChoiceChange::Pick(0), 42, 42, old).unwrap();
+            assert_eq!(next.global.get(p), A::Unbound);
+            assert_eq!(next.per_game, cfg.per_game);
+            for other in Paddle::ALL.into_iter().filter(|other| *other != p) {
+                assert_eq!(next.global.get(other), cfg.global.get(other));
+            }
+            assert!(reviewed_paddle_change(cfg.clone(), p, ChoiceChange::Pick(0), 42, 9, old).is_none());
+            assert!(reviewed_paddle_change(cfg.clone(), p, ChoiceChange::Pick(0), 42, 42, A::Unbound).is_none());
+            assert!(reviewed_paddle_change(cfg.clone(), p, ChoiceChange::Pick(A::ALL.len()), 42, 42, old).is_none());
+            let Row::Choice { key: old_key, step: old_step, .. } = paddle_choice(p, Some(42), pair, None)
+                else { panic!() };
+            let Row::Choice { key: new_key, step: new_step, .. } = paddle_choice(p, Some(9),
+                Some((cfg.global, None)), None) else { panic!() };
+            assert_eq!(old_key, new_key, "paddle focus identity is stable");
+            assert_ne!(old_step.menu.unwrap().entries, new_step.menu.unwrap().entries,
+                "same labels in a different game cannot satisfy the existing fresh menu origin guard");
+        }
     }
 
     #[test]

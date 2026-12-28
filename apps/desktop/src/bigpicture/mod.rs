@@ -744,6 +744,8 @@ pub struct BigPicture {
     pub(crate) pin_controller: Option<system::family_pin::PinLockController>,
     pin_modal: Option<pin_modal::PinLockModal>,
     pin_pending_toast: Option<String>,
+    pin_session_scope: Option<system::family_pin::PinSessionScope>,
+    pin_input_boundary: bool,
     pub(super) chat_emoticon_picker: bool,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     slot: slot::Slot,
@@ -969,10 +971,11 @@ impl BigPicture {
         self.library_filter_drawer = None;
         self.guide_chord_sheet = false;
         self.activate_product.close();
-        self.close_pin_modal();
+        self.discard_pin_modal();
         let _ = self.focus_arbitrator.close_all_overlays();
         self.header_bg_opacity = DEFAULT_HEADER_BG_OPACITY;
         self.enforce_pin_on_login(pin_modal::current_unix_secs());
+        self.ensure_mandatory_pin_prompt(pin_modal::current_unix_secs());
         if !keep_draft_page {
             self.focus.current = None;
             self.chat_keys = false;
@@ -1129,6 +1132,15 @@ impl BigPicture {
 
     /// Open the fullscreen Family View / Lock Screen PIN modal.
     pub(crate) fn open_pin_modal(&mut self, purpose: pin_modal::PinModalPurpose, now_secs: u64) {
+        if self.pin_controller.as_ref().is_some_and(|ctrl| ctrl.mandatory_required()) {
+            self.ensure_mandatory_pin_prompt(now_secs);
+            return;
+        }
+        self.install_pin_modal(pin_modal::PinLockModal::open(purpose, now_secs));
+    }
+
+    fn install_pin_modal(&mut self, modal: pin_modal::PinLockModal) {
+        self.discard_pin_modal();
         self.close_m3_overlays();
         self.menu = None;
         self.quick_access = None;
@@ -1136,8 +1148,86 @@ impl BigPicture {
         self.store_handoff = None;
         self.chat_emoticon_picker = false;
         self.osk.reset_focus();
-        self.pin_modal = Some(pin_modal::PinLockModal::open(purpose, now_secs));
+        self.pin_modal = Some(modal);
         self.apply_focus_event(focus_arbitrator::FocusEvent::OpenModal);
+    }
+
+    fn ensure_mandatory_pin_prompt(&mut self, now_secs: u64) {
+        let Some(challenge) = self.pin_controller.as_ref().and_then(|ctrl| ctrl.mandatory_challenge()) else {
+            return;
+        };
+        if self.pin_modal.as_ref().is_some_and(|modal| modal.mandatory_challenge() == Some(challenge)) {
+            return;
+        }
+        self.retire_pin_input();
+        self.install_pin_modal(pin_modal::PinLockModal::open_mandatory(challenge, now_secs));
+    }
+
+    fn retire_pin_input(&mut self) {
+        self.queued.clear();
+        self.modal_keys.clear();
+        self.pointer_hint = None;
+        self.handoff_tap = None;
+        self.osk.cancel_confirm();
+        self.pin_input_boundary = true;
+    }
+
+    /// Rotate the existing launcher focus/input fence so controls held before
+    /// a new mandatory challenge cannot be interpreted as fresh PIN entries.
+    fn apply_pin_input_boundary(&mut self, ctx: &egui::Context) {
+        if !std::mem::take(&mut self.pin_input_boundary) { return; }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            input::pad_focus_changed(ctx, false);
+            input::pad_focus_changed(ctx, handoff::focused(ctx));
+        }
+        // The producer's next focus generation baselines held controls. Drop
+        // already-delivered old edges but retain actual connection inventory.
+        let last_connected = self.pad.as_ref().and_then(|rx| rx.try_iter().filter_map(|event|
+            if let PadEvent::Connected(n) = event { Some(n) } else { None }).last());
+        if let Some(n) = last_connected { self.controllers_connected(n); }
+        self.queued.clear();
+        self.modal_keys.clear();
+        self.pointer_hint = None;
+        self.handoff_tap = None;
+        self.osk.cancel_confirm();
+        ctx.stop_dragging();
+        ctx.request_repaint();
+    }
+
+    pub(crate) fn retire_pin_session(&mut self) {
+        let had_pin = self.pin_modal.is_some()
+            || self.pin_controller.as_ref().is_some_and(|ctrl| ctrl.mandatory_required());
+        self.discard_pin_modal();
+        self.pin_session_scope = None;
+        if let Some(ctrl) = &mut self.pin_controller {
+            ctrl.retire_mandatory();
+            ctrl.bind_session_owner(None);
+        }
+        if had_pin { self.retire_pin_input(); }
+    }
+
+    fn sync_pin_session_scope(
+        &mut self, scope: Option<system::family_pin::PinSessionScope>, now_secs: u64,
+    ) {
+        if self.pin_session_scope != scope {
+            // A verified old session cannot donate an unlock or draft to the next.
+            if self.pin_session_scope.is_some() || self.pin_modal.as_ref().is_some_and(|m| m.mandatory_challenge().is_some()) {
+                self.retire_pin_session();
+            }
+            self.pin_session_scope = scope;
+            if let Some(scope) = scope {
+                if let Some(ctrl) = &mut self.pin_controller {
+                    ctrl.tick(now_secs);
+                    if ctrl.mandatory_required() {
+                        ctrl.bind_pending_mandatory(scope);
+                    } else {
+                        ctrl.engage_mandatory(system::family_pin::MandatoryPinTrigger::Login, Some(scope));
+                    }
+                }
+            }
+        }
+        self.ensure_mandatory_pin_prompt(now_secs);
     }
 
     /// Returns `true` when `surface` is currently restricted by Family View PIN.
@@ -1154,12 +1244,12 @@ impl BigPicture {
     /// currently locked or in cooldown (consumed by Decky `window.securitystore`).
     pub(crate) fn is_lock_screen_active(&self) -> bool {
         self.pin_controller.as_ref().is_some_and(|ctrl| {
-            ctrl.is_configured()
+            ctrl.mandatory_required() || (ctrl.is_configured()
                 && matches!(
                     ctrl.state(),
                     system::family_pin::PinLockState::Locked
                         | system::family_pin::PinLockState::CooldownUntil(_)
-                )
+                ))
         })
     }
 
@@ -1175,23 +1265,14 @@ impl BigPicture {
     /// Enforce `lock_on_login` Family View PIN policy when entering Big Picture or signing in.
     /// Returns `true` if the PIN lock screen was engaged.
     pub(crate) fn enforce_pin_on_login(&mut self, now_secs: u64) -> bool {
-        let should_lock = if let Some(ctrl) = &mut self.pin_controller {
+        let should_lock = self.pin_controller.as_mut().is_some_and(|ctrl| {
             ctrl.tick(now_secs);
-            if ctrl.is_configured() && ctrl.policy().lock_on_login {
-                ctrl.on_login();
-                matches!(
-                    ctrl.effective_state(now_secs),
-                    system::family_pin::PinLockState::Locked
-                        | system::family_pin::PinLockState::CooldownUntil(_)
-                )
-            } else {
-                false
-            }
-        } else {
-            false
-        };
-        if should_lock && !self.pin_modal_open() {
-            self.open_pin_modal(pin_modal::PinModalPurpose::Unlock, now_secs);
+            ctrl.engage_mandatory(system::family_pin::MandatoryPinTrigger::Login, self.pin_session_scope)
+        });
+        if should_lock {
+            self.discard_pin_modal();
+            self.retire_pin_input();
+            self.ensure_mandatory_pin_prompt(now_secs);
         }
         should_lock
     }
@@ -1211,26 +1292,16 @@ impl BigPicture {
             self.saw_prepare_for_sleep = false;
         }
         self.apply_focus_event(focus_arbitrator::FocusEvent::SystemWakeFromSleep);
-        let should_lock = if let Some(ctrl) = &mut self.pin_controller {
+        let should_lock = self.pin_controller.as_mut().is_some_and(|ctrl| {
             ctrl.tick(now_secs);
-            if ctrl.is_configured() && ctrl.policy().lock_on_wake {
-                ctrl.on_wake();
-                matches!(
-                    ctrl.effective_state(now_secs),
-                    system::family_pin::PinLockState::Locked
-                        | system::family_pin::PinLockState::CooldownUntil(_)
-                )
-            } else {
-                false
-            }
-        } else {
-            false
-        };
+            ctrl.engage_mandatory(system::family_pin::MandatoryPinTrigger::Wake, self.pin_session_scope)
+        });
         if should_lock {
             self.pin_pending_toast = Some(t!("Lock on wake from sleep").to_owned());
-            if !self.pin_modal_open() {
-                self.open_pin_modal(pin_modal::PinModalPurpose::Unlock, now_secs);
-            }
+            // Even an existing unlock, disable or setup modal is from the old wake.
+            self.discard_pin_modal();
+            self.retire_pin_input();
+            self.ensure_mandatory_pin_prompt(now_secs);
         }
         should_lock
     }
@@ -1269,8 +1340,19 @@ impl BigPicture {
             .get_or_insert_with(system::family_pin::PinLockController::unconfigured)
     }
 
-    /// Close the PIN modal (if open) and wipe any buffered PIN digits.
+    /// Ordinary Family View may return. Mandatory policy never closes merely
+    /// because a caller requested modification/dismissal of the current popup.
     pub(crate) fn close_pin_modal(&mut self) {
+        if self.pin_controller.as_ref().is_some_and(|ctrl| ctrl.mandatory_required()) {
+            if let Some(modal) = &mut self.pin_modal { modal.retire_entry(); }
+            self.retire_pin_input();
+            self.ensure_mandatory_pin_prompt(pin_modal::current_unix_secs());
+            return;
+        }
+        self.discard_pin_modal();
+    }
+
+    fn discard_pin_modal(&mut self) {
         if let Some(mut modal) = self.pin_modal.take() {
             modal.wipe_draft();
             self.apply_focus_event(focus_arbitrator::FocusEvent::CloseTopOverlay);
@@ -1379,17 +1461,17 @@ impl BigPicture {
             self.store_handoff = None;
             self.market_requested = None;
             self.cloud_conflict.close();
-            self.close_pin_modal();
-            if matches!(event, client::Event::LoggedIn { .. }) {
-                let now_secs = pin_modal::current_unix_secs();
-                if self.active {
-                    self.enforce_pin_on_login(now_secs);
-                } else if let Some(ctrl) = &mut self.pin_controller {
-                    ctrl.tick(now_secs);
-                    if ctrl.is_configured() && ctrl.policy().lock_on_login {
-                        ctrl.on_login();
-                    }
+            if matches!(event, client::Event::LoggedIn { .. } | client::Event::LoggedOut { .. }
+                | client::Event::LoginFailed(_) | client::Event::LoginCancelled) {
+                // Includes a relogin to the same owner; no old capability survives.
+                self.retire_pin_session();
+                if matches!(event, client::Event::LoggedIn { .. }) {
+                    self.enforce_pin_on_login(pin_modal::current_unix_secs());
                 }
+            } else {
+                // A transient network event is not a grant or a reason to dismiss
+                // a still-current mandatory product prompt.
+                self.close_pin_modal();
             }
             self.activate_product.on_disconnect_or_account_change(matches!(
                 event,
@@ -1484,7 +1566,7 @@ impl BigPicture {
         self.menu = None;
         self.cloud_conflict.close();
         self.activate_product.close();
-        self.close_pin_modal();
+        self.retire_pin_session();
         let _ = self.focus_arbitrator.close_all_overlays();
         self.pin_pending_toast = None;
         self.chat_navigation_notice = None;
@@ -1692,7 +1774,9 @@ impl BigPicture {
         self.guide_chord_sheet = false;
         self.cloud_conflict.close();
         self.activate_product.close();
-        self.close_pin_modal();
+        // The launcher may be hidden, but an outstanding mandatory challenge
+        // persists until its session is retired or its current verification succeeds.
+        self.discard_pin_modal();
         let _ = self.focus_arbitrator.close_all_overlays();
         self.chat_emoticon_picker = false;
         self.queued.clear();
@@ -4651,6 +4735,9 @@ pub fn show(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
     let mut bp = std::mem::take(&mut app.bigpicture);
     let _skin_frame_guard = SteamSkinFrameGuard::enter(false);
     bp.check_clock_jump();
+    bp.bind_chat_account_with_notice(app.state.steam_id, actions);
+    bp.sync_pin_session_scope(system::family_pin::PinSessionScope::new(
+        crate::offline_ui::session_owner(&app.state), app.state.launch_epoch), pin_modal::current_unix_secs());
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     bp.poll_resume_pin_lock();
     bp.sync_skin_with_ctx(ui.ctx());
@@ -5221,6 +5308,9 @@ impl BigPicture {
         self.recording_fresh_a = false;
         self.bind_chat_account_with_notice(app.state.steam_id, actions);
         let ctx = ui.ctx().clone();
+        self.sync_pin_session_scope(system::family_pin::PinSessionScope::new(
+            crate::offline_ui::session_owner(&app.state), app.state.launch_epoch), pin_modal::current_unix_secs());
+        self.apply_pin_input_boundary(&ctx);
         let _nav_frame = nav_sound::input_frame(&ctx);
         let now = ctx.input(|i| i.time);
         self.sync_voice_routes(&app.state, now);
@@ -5455,7 +5545,11 @@ impl BigPicture {
         let physical_note_back = self.queued.iter().any(|p| *p == Press::B);
         let raw_recording_a = raw_a_count == 1 && self.pointer_hint.is_none()
             && !typing && !private_beta_fenced && !embedded_typing && !family_owns_input;
-        let mut presses = if family_owns_input || embedded_typing || self.launch_dialog {
+        let mut presses = if pin_open {
+            // A new mandatory challenge covers the old launch/editor as well:
+            // its keyboard confirm and Back are routed solely to the PIN.
+            self.drain_pad_and_keys(&ctx, false)
+        } else if family_owns_input || embedded_typing || self.launch_dialog {
             self.drain_presses(Vec::new(), now)
         } else {
             #[cfg(target_os = "linux")]
@@ -6620,6 +6714,9 @@ impl BigPicture {
                     self.persist_pin_controller();
                 }
             }
+            // Intent/lifecycle can invalidate an old result, but cannot
+            // remove a still-required current challenge.
+            self.ensure_mandatory_pin_prompt(now_secs);
         }
         self.sync_modal_focus_arbitration();
         if let Some(msg) = self.pin_pending_toast.take() {
@@ -7320,7 +7417,9 @@ impl BigPicture {
             }
         };
         let osk_open = self.osk_open();
-        let back = if conflict_open || pin_open {
+        let back = if pin_open && self.pin_controller.as_ref().is_some_and(|ctrl| ctrl.mandatory_required()) {
+            t!("Clear")
+        } else if conflict_open || pin_open {
             t!("Cancel")
         } else if activate_open {
             if self.activate_product.is_activated() { t!("Close") } else { t!("Cancel") }
@@ -9915,7 +10014,10 @@ mod layout_tests {
         bp.pin_controller = Some(PinLockController::from_record(rec));
         assert!(bp.is_lock_screen_active());
 
-        // Unlock -> inactive.
+        // Unlock -> inactive for the anonymous synthetic current session.
+        let scope = system::family_pin::PinSessionScope::new(Some(101), 1).unwrap();
+        bp.pin_session_scope = Some(scope);
+        bp.pin_controller_mut().bind_session_owner(Some(scope.owner));
         let outcome = bp.pin_controller_mut().verify_pin(&pin, 100);
         assert_eq!(outcome, PinVerifyOutcome::Unlocked);
         assert!(!bp.is_lock_screen_active());
@@ -9925,13 +10027,15 @@ mod layout_tests {
         assert!(bp.is_lock_screen_active());
         assert!(bp.pin_modal_open());
         assert!(bp.pin_pending_toast.is_some());
+        let wake = bp.pin_controller_mut().mandatory_challenge().unwrap();
         bp.close_pin_modal();
+        assert!(bp.pin_modal_open(), "ordinary close cannot dismiss the mandatory prompt");
         bp.pin_pending_toast = None;
 
         // Trigger exponential cooldown via 3 wrong attempts -> still active.
-        let _ = bp.pin_controller_mut().verify_pin(&wrong, 120);
-        let _ = bp.pin_controller_mut().verify_pin(&wrong, 121);
-        let cooldown = bp.pin_controller_mut().verify_pin(&wrong, 122);
+        let _ = bp.pin_controller_mut().verify_mandatory(wake, &wrong, 120);
+        let _ = bp.pin_controller_mut().verify_mandatory(wake, &wrong, 121);
+        let cooldown = bp.pin_controller_mut().verify_mandatory(wake, &wrong, 122);
         assert!(matches!(cooldown, PinVerifyOutcome::WrongPinCooldown { .. }));
         assert!(matches!(
             bp.pin_controller_mut().state(),
@@ -9940,7 +10044,9 @@ mod layout_tests {
         assert!(bp.is_lock_screen_active());
 
         // Unlock after cooldown expires, then test enter() with lock_on_login enabled vs disabled.
-        let _ = bp.pin_controller_mut().verify_pin(&pin, 10_000);
+        assert_eq!(bp.pin_controller_mut().verify_mandatory(wake, &pin, 10_000), PinVerifyOutcome::Unlocked);
+        assert!(bp.pin_controller_mut().finish_mandatory(wake));
+        bp.close_pin_modal();
         assert!(!bp.is_lock_screen_active());
         bp.active = false;
         bp.enter(&ctx);
@@ -9948,7 +10054,9 @@ mod layout_tests {
         assert!(bp.pin_modal_open());
 
         // Disabling lock_on_login and lock_on_wake prevents automatic re-lock.
-        let _ = bp.pin_controller_mut().verify_pin(&pin, 10_010);
+        let login = bp.pin_controller_mut().mandatory_challenge().unwrap();
+        assert_eq!(bp.pin_controller_mut().verify_mandatory(login, &pin, 10_010), PinVerifyOutcome::Unlocked);
+        assert!(bp.pin_controller_mut().finish_mandatory(login));
         bp.close_pin_modal();
         let mut pol = bp.pin_controller_mut().policy();
         pol.lock_on_login = false;
@@ -10074,6 +10182,53 @@ mod layout_tests {
     }
 
     #[test]
+    fn w23_login_wake_retires_every_older_modal_and_session_generation() {
+        use system::family_pin::{LockScreenPolicy, PinCode, PinLockController, PinLockRecord, PinSessionScope, PinVerifyOutcome};
+        let mut bp = BigPicture { active: true, ..Default::default() };
+        let code = PinCode::from_digits("1234").unwrap(); // anonymous synthetic fixture
+        bp.pin_controller = Some(PinLockController::from_record(
+            PinLockRecord::with_salt(&code, "synthetic-w23-fixture-04", LockScreenPolicy::default())));
+        let original = PinSessionScope::new(Some(101), 7).unwrap();
+        bp.pin_session_scope = Some(original);
+        for purpose in [pin_modal::PinModalPurpose::ConfigureNew, pin_modal::PinModalPurpose::VerifyToDisable,
+            pin_modal::PinModalPurpose::Unlock] {
+            bp.open_pin_modal(purpose, 100);
+            bp.queued.push(Press::A);
+            bp.pointer_hint = Some(Press::A);
+            assert!(bp.on_wake_from_sleep(101));
+            let first = bp.pin_controller_mut().mandatory_challenge().unwrap();
+            assert_eq!(first.scope, original);
+            assert_eq!(bp.pin_modal.as_ref().unwrap().mandatory_challenge(), Some(first));
+            assert!(bp.queued.is_empty() && bp.pointer_hint.is_none());
+            assert!(bp.on_wake_from_sleep(102));
+            let next = bp.pin_controller_mut().mandatory_challenge().unwrap();
+            assert_ne!(next, first);
+            assert_eq!(bp.pin_controller_mut().verify_mandatory(first, &code, 103), PinVerifyOutcome::ChallengeRequired);
+            assert_eq!(bp.pin_controller_mut().verify_pin(&code, 103), PinVerifyOutcome::ChallengeRequired);
+            bp.close_pin_modal();
+            assert_eq!(bp.pin_modal.as_ref().unwrap().mandatory_challenge(), Some(next));
+            assert!(bp.is_lock_screen_active());
+            assert_eq!(bp.pin_controller_mut().verify_mandatory(next, &code, 104), PinVerifyOutcome::Unlocked);
+            assert!(bp.is_lock_screen_active(), "verification alone does not consume current challenge");
+            assert!(bp.pin_controller_mut().finish_mandatory(next));
+            bp.close_pin_modal();
+            assert!(!bp.pin_modal_open());
+        }
+        bp.enforce_pin_on_login(110);
+        let login = bp.pin_controller_mut().mandatory_challenge().unwrap();
+        bp.sync_pin_session_scope(PinSessionScope::new(Some(101), 8), 111);
+        let relogin = bp.pin_controller_mut().mandatory_challenge().unwrap();
+        assert_ne!(login, relogin);
+        assert_eq!(bp.pin_controller_mut().verify_mandatory(login, &code, 112), PinVerifyOutcome::ChallengeRequired);
+        bp.sync_pin_session_scope(PinSessionScope::new(Some(202), 9), 113);
+        let other = bp.pin_controller_mut().mandatory_challenge().unwrap();
+        assert_ne!(other, relogin);
+        assert_eq!(other.scope.owner, 202);
+        assert_eq!(bp.pin_controller_mut().verify_mandatory(relogin, &code, 114), PinVerifyOutcome::ChallengeRequired);
+        assert!(bp.pin_modal_open() && bp.is_lock_screen_active());
+    }
+
+    #[test]
     fn on_wake_from_sleep_resets_prepare_flag_and_enforces_lock_policy() {
         use system::family_pin::{LockScreenPolicy, PinCode, PinLockController, PinLockRecord};
 
@@ -10085,6 +10240,7 @@ mod layout_tests {
         };
         let rec = PinLockRecord::with_salt(&code, "abcdef0123456789", policy);
         bp.pin_controller = Some(PinLockController::from_record(rec));
+        bp.pin_session_scope = system::family_pin::PinSessionScope::new(Some(101), 1);
 
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
