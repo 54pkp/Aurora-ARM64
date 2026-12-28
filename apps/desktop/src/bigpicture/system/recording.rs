@@ -1044,7 +1044,17 @@ impl ReplayLedger{
         if s.readers>=4{return Err("Replay save is busy");}
         let end=s.latest_ms;
         if seconds==0{return Err("Empty replay interval");}
-        let begin=end.saturating_sub(u64::from(seconds.min(DEFAULT_CLIP_DURATION_SECS))*1000);
+        let wanted=end.saturating_sub(u64::from(seconds.min(DEFAULT_CLIP_DURATION_SECS))*1000);
+        // Quota can discard the prefix before thirty seconds fit on disk.
+        // Freeze the shorter retained interval now, under the reader pin.
+        // A cold ring may wait for its first close; a pruned, empty one cannot
+        // reconstruct the start of a new segment from an old close receipt.
+        let begin = match s.closed.front() {
+            Some(first) => wanted.max(first.start_ms),
+            None if s.next_seq == 0 => wanted,
+            None => return Err("Replay has not closed a segment"),
+        };
+        if begin >= end { return Err("Empty replay interval"); }
         s.readers+=1;
         let ticket = Arc::new(ReplayReadTicket {
             source: Arc::downgrade(self), begin, end,
@@ -1244,6 +1254,7 @@ struct RingCapture {
     limits: Arc<Mutex<(usize, u64)>>,
     stop_flag: Arc<AtomicBool>,
     quality: RecordingQuality,
+    expected_audio: bool,
     started_unix_secs: u64,
     worker: Option<std::thread::JoinHandle<()>>,
     directory: Arc<tempfile::TempDir>,
@@ -3020,12 +3031,16 @@ impl RecordingManager {
                     let prefix=format!("ring_{}_",now_unix_secs());
                     let ledger=Arc::new(ReplayLedger::new(directory.path().to_owned(),prefix));
                     grant.bind_replay_source(&ledger)?;
-                    let children = Arc::new(Mutex::new(spawn_linux_ring_recorder(recorder, cfg.quality, ledger.clone(),grant.clone())?));
+                    let captures = spawn_linux_ring_recorder(recorder, cfg.quality, ledger.clone(),grant.clone())?;
+                    let [capture] = captures.as_slice() else { return Err("Approved game recording backend is unavailable"); };
+                    let expected_audio = capture.audio_expected();
+                    let children = Arc::new(Mutex::new(captures));
                     let stop_flag = Arc::new(AtomicBool::new(false));
                     grant.limit_segments(max_segments);
                     let limits=grant.ring_limits.clone();
                     let mut ring = RingCapture { directory: directory.clone(), started_unix_secs: now_unix_secs(),
-                        worker: None, stop_flag: stop_flag.clone(), quality: cfg.quality, limits: limits.clone(), children: children.clone(),ledger:ledger.clone() };
+                        worker: None, stop_flag: stop_flag.clone(), quality: cfg.quality, expected_audio,
+                        limits: limits.clone(), children: children.clone(),ledger:ledger.clone() };
                     if worker_cancel.load(Ordering::Acquire) || !grant.valid() { return Err("Replay start cancelled"); }
                     ring.worker = Some(spawn_ring_pruner(stop_flag,directory,limits,children,report,ledger)
                         .map_err(|_| "Unable to start replay buffer quota cleanup")?);
@@ -3695,7 +3710,8 @@ impl RecordingManager {
             if duration_secs==0{return Err("Empty replay interval");}
             let read=ring.ledger.admit(duration_secs.min(DEFAULT_CLIP_DURATION_SECS))?;
             let directory=ring.directory.clone();
-            self.enqueue_replay(scope,read,directory)
+            let expected_audio=ring.expected_audio;
+            self.enqueue_replay(scope,read,directory,expected_audio)
         }
     }
     /// Only the trusted, synchronous ordinary-cover edge may reach this
@@ -3843,8 +3859,8 @@ impl RecordingManager {
         { self.sealed_manual=None;self.covered=None;self.revoke_save_permits(); }
     }
     #[cfg(target_os="linux")]
-    fn enqueue_replay(&mut self,scope:&RecordingScope,read:ReplayReadLease,directory:Arc<tempfile::TempDir>)
-        ->Result<RecordingSaveAdmission,&'static str>{
+    fn enqueue_replay(&mut self,scope:&RecordingScope,read:ReplayReadLease,directory:Arc<tempfile::TempDir>,
+        expected_audio:bool)->Result<RecordingSaveAdmission,&'static str>{
         let ticket = read.ticket.clone().ok_or("No live replay read ticket")?;
         let (caps, probe) = match &self.backend_override {
             Some(caps) => (caps.clone(), find_executable_in_path("ffprobe")
@@ -3884,7 +3900,7 @@ impl RecordingManager {
             let ready = probe_media_tool(&ffmpeg).map_err(|e| e.reason(false))
                 .and_then(|_| probe_media_tool(&probe).map_err(|e| e.reason(true)));
             let (result,recovery) = match ready {
-                Ok(()) => export_live_tail(&ffmpeg,&probe,encoder,read,directory,&dir,&worker_path,&permit,&worker_scope,job_id,&quota),
+                Ok(()) => export_live_tail(&ffmpeg,&probe,encoder,read,directory,&dir,&worker_path,&permit,&worker_scope,job_id,&quota,expected_audio),
                 Err(reason) => (Err(reason), None),
             };
             let (path,ms,recovery)=match result{
@@ -4907,7 +4923,7 @@ fn replay_output_video_duration_ms(text:&str,requested_ms:u64)->Option<u64>{
             }
             "packet" => {
                 let flags=get("flags")?;
-                if flags.contains('C')||flags.contains('D'){return None;}
+                if flags.contains('C')||flags.contains('D')||(packets.is_empty()&&!flags.starts_with('K')){return None;}
                 let pts=replay_timestamp_us(get("pts_time")?)?;
                 let duration=match get("duration_time"){
                     None|Some("N/A")=>None,
@@ -4985,8 +5001,14 @@ fn replay_first_video_preroll_us(text:&str)->Option<i64>{
     let delta=pts.checked_sub(start)?;
     (0..=MAX_REPLAY_AAC_PREROLL_US).contains(&delta).then_some(delta)
 }
+#[cfg(any(target_os="linux",test))]
+fn replay_segment_alignment_us(text:&str,expected_audio:bool)->Option<i64>{
+    let delta=replay_first_video_preroll_us(text)?;
+    // Only a verified audio stream can explain an earlier container origin.
+    (expected_audio||delta==0).then_some(delta)
+}
 #[cfg(target_os="linux")]
-fn probe_replay_video_preroll(probe:&Path,snapshot:&Path,current:&impl Fn()->bool)->Option<i64>{
+fn probe_replay_video_preroll(probe:&Path,snapshot:&Path,expected_audio:bool,current:&impl Fn()->bool)->Option<i64>{
     if !current()||!is_ring_segment_extension(snapshot){return None;}
     let stamp=TrimSourceStamp::read(snapshot).ok()?;
     // The packet limit is counted after v:0 selection, even when AAC has
@@ -4996,7 +5018,7 @@ fn probe_replay_video_preroll(probe:&Path,snapshot:&Path,current:&impl Fn()->boo
         "-format_whitelist",TRIM_FORMATS,"-select_streams","v:0","-read_intervals","%+#1",
         "-show_entries","packet=stream_index,pts,pts_time,dts_time,flags:stream=index,time_base:format=start_time",
         "-of","json","-i"]).arg(snapshot),Duration::from_secs(8),current)?;
-    let delta=replay_first_video_preroll_us(&text)?;
+    let delta=replay_segment_alignment_us(&text,expected_audio)?;
     (current()&&TrimSourceStamp::read(snapshot).ok()==Some(stamp)).then_some(delta)
 }
 #[cfg(any(target_os="linux",test))]
@@ -5016,7 +5038,7 @@ fn replay_microseconds_text(us:u64)->String{format!("{}.{:06}",us/1_000_000,us%1
 #[cfg(target_os="linux")]
 fn export_live_tail(ffmpeg:&Path,probe:&Path,encoder:VideoEncoder,read:ReplayReadLease,
     directory:Arc<tempfile::TempDir>,root:&Path,target:&Path,permit:&PublicationPermit,scope:&RecordingScope,job_id:u64,
-    quota:&PublicationQuota)
+    quota:&PublicationQuota,expected_audio:bool)
 ->(Result<PublishedClip,&'static str>,Option<PathBuf>){
     use std::io::Write;
     if target.parent()!=Some(root)||!is_supported_clip_extension(target){return (Err("Invalid replay destination"),None);}
@@ -5044,20 +5066,20 @@ fn export_live_tail(ffmpeg:&Path,probe:&Path,encoder:VideoEncoder,read:ReplayRea
         // and encode on the private copies. No ring access after this point.
         drop(read);drop(directory);
         let list=work.path().join("segments.txt");let mut file=fs::File::create_new(&list).map_err(|_|"Failed to prepare replay")?;
-        let mut audio=None;
         let mut prerolls=Vec::with_capacity(selected.len());
         for (seg,snap) in selected.iter().zip(&snapshots){
             if !current(){return Err("Recording publication authorization revoked");}
             let has_audio=encoded_game_audio(probe,snap).ok_or("Replay audio layout could not be verified")?;
-            if audio.replace(has_audio).is_some_and(|prior|prior!=has_audio){return Err("Replay changed audio layout");}
+            if has_audio!=expected_audio{return Err("Replay changed audio layout");}
             if !current(){return Err("Recording publication authorization revoked");}
             let duration=measured_container_duration(probe,snap).ok_or("Replay segment duration unavailable")?;
             let interval=seg.end_ms.checked_sub(seg.start_ms).ok_or("Invalid segment timestamp")?;
             if duration.abs_diff(interval)>250{return Err("Replay segment duration disagrees with encoder close receipt");}
             if !is_ring_segment_extension(snap.as_path()){return Err("Invalid replay segment");}
-            let delta=if has_audio{
-                probe_replay_video_preroll(probe,snap,&current).ok_or("Replay video start or AAC preroll unavailable")?
-            }else{0}; // Silent segments retain the original close-ledger timebase.
+            // The first selected video packet must attest a clean keyframe
+            // in every fragment, including fragments with no audio track.
+            let delta=probe_replay_video_preroll(probe,snap,expected_audio,&current)
+                .ok_or("Replay video start or AAC preroll unavailable")?;
             prerolls.push(delta);
         }
         for (index,(seg,snap)) in selected.iter().zip(&snapshots).enumerate(){
@@ -5109,7 +5131,7 @@ fn export_live_tail(ffmpeg:&Path,probe:&Path,encoder:VideoEncoder,read:ReplayRea
         let measured=probe_replay_video_duration(probe,&stage,length,&current)
             .ok_or("Replay video does not cover the requested captured interval")?;
         if !current(){return Err("Recording publication authorization revoked");}
-        if encoded_game_audio(probe,&stage)!=audio{return Err("Replay audio did not survive export");}
+        if encoded_game_audio(probe,&stage)!=Some(expected_audio){return Err("Replay audio did not survive export");}
         fs::File::open(&stage).and_then(|f|f.sync_all()).map_err(|_|"Replay writeback failed")?;
         if TrimSourceStamp::read(&stage)?!=stamp{return Err("Replay staging file changed during verification");}
         quota.publish(root,&stage,stamp,target,permit,|| {
@@ -6918,6 +6940,76 @@ mod ui_w10_rolling_replay_tests{
             bad["format"]["start_time"]=serde_json::json!(invalid);
             assert_eq!(measured(&bad),None);
         }
+    }
+
+    #[test]
+    fn w39_replay_silent_fragments_require_a_clean_zero_origin_keyframe() {
+        let mut first=serde_json::json!({
+            "packets":[{"stream_index":0,"pts":90,"pts_time":"0.001000","flags":"K__"}],
+            "streams":[{"index":0,"time_base":"1/90000"}],
+            "format":{"start_time":"0.001000"}
+        });
+        assert_eq!(replay_segment_alignment_us(&first.to_string(),false),Some(0));
+        first["format"]["start_time"]=serde_json::json!("-0.020000");
+        assert_eq!(replay_segment_alignment_us(&first.to_string(),true),Some(21_000));
+        assert_eq!(replay_segment_alignment_us(&first.to_string(),false),None);
+        first["format"]["start_time"]=serde_json::json!("0.001000");
+        for flags in ["___","KD_","K_C"] {
+            first["packets"][0]["flags"]=serde_json::json!(flags);
+            assert_eq!(replay_segment_alignment_us(&first.to_string(),false),None);
+            assert_eq!(replay_segment_alignment_us(&first.to_string(),true),None);
+        }
+
+        let non_key="packet|pts_time=0.000000|duration_time=0.033000|flags=___";
+        let key="packet|pts_time=0.033000|duration_time=0.033000|flags=K__";
+        let origin="format|start_time=0.000000";
+        assert_eq!(replay_output_video_duration_ms(&format!("{non_key}\n{key}\n{origin}"),66),None);
+        let first_key=non_key.replace("flags=___","flags=K__");
+        let next_delta=key.replace("flags=K__","flags=___");
+        assert_eq!(replay_output_video_duration_ms(&format!("{first_key}\n{next_delta}\n{origin}"),66),Some(66));
+    }
+
+    #[test]
+    fn w39_replay_admission_pins_only_the_retained_tail_without_moving_the_cutoff() {
+        let l=ledger(Path::new("memory-only"));
+        let now=Instant::now();
+        for i in 0..=400 {
+            l.note_source_frame(now,1_000_000+i*100_000_000).unwrap();
+        }
+        {
+            let mut s=l.state.lock().unwrap();
+            s.next_seq=20;
+            s.last_end=Some(40_000);
+            for seq in 16..20 {
+                s.closed.push_back(ClosedReplaySegment {
+                    seq,start_ms:seq*2000,end_ms:(seq+1)*2000,path:PathBuf::from("fixture.ts"),
+                    stamp:TrimSourceStamp { len:1,modified:SystemTime::UNIX_EPOCH,#[cfg(unix)] unix:(0,0,0,0) },
+                    closed_at:now,
+                });
+            }
+            assert_eq!(current_closed_replay_ms(&s),8_000);
+        }
+        let tail=l.admit_at(30,now).unwrap();
+        assert_eq!((tail.begin,tail.end),(32_000,40_000));
+        let shorter=l.admit_at(3,now).unwrap();
+        assert_eq!((shorter.begin,shorter.end),(37_000,40_000));
+        for i in 401..=410 {
+            l.note_source_frame(now,1_000_000+i*100_000_000).unwrap();
+        }
+        assert_eq!(l.state.lock().unwrap().latest_ms,41_000);
+        assert_eq!(tail.wait_closed().unwrap().iter().map(|s|s.seq).collect::<Vec<_>>(),[16,17,18,19]);
+        assert_eq!(tail.end,40_000); // later input never moves this admitted cutoff
+        drop(tail);
+        drop(shorter);
+        l.state.lock().unwrap().closed.clear(); // simulate complete quota eviction, no filesystem
+        assert_eq!(l.admit_at(30,now).err(),Some("Replay has not closed a segment"));
+
+        let next=ledger(Path::new("different-memory-only"));
+        next.note_source_frame(now,1_000_000).unwrap();
+        next.note_source_frame(now,101_000_000).unwrap();
+        let cold=next.admit_at(30,now).unwrap();
+        assert_eq!((cold.begin,cold.end),(0,100)); // wait for this generation's first close only
+        assert!(next.state.lock().unwrap().closed.is_empty());
     }
 
     #[test]
