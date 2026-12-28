@@ -2893,10 +2893,8 @@ impl Extension for Library {
         { self.cloud_hold = None; }
         let switched = matches!(event, client::Event::LoggedIn { steam_id, .. }
             if self.account.is_some_and(|owner| owner != *steam_id));
-        if switched || matches!(event, client::Event::LoggedOut { .. } | client::Event::LoginFailed(_)) {
-            self.replace_game_language_projection(BTreeMap::new());
-        }
         if switched || matches!(event, client::Event::LoggedOut { .. } | client::Event::LoginFailed(_) | client::Event::ConnectionError { .. }) {
+            self.replace_game_language_projection(BTreeMap::new());
             self.reader = None;
             self.news_selection = None;
             self.cloud_hold = None;
