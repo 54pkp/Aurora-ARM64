@@ -21,12 +21,15 @@ pub(crate) fn matching_notice<T>(
     current: &[T],
     id: u64,
     index: usize,
-    id_of: impl FnOnce(&T) -> u64,
+    id_of: impl Fn(&T) -> u64,
 ) -> Option<&T> {
     if !actor_matches || index >= MAX_NOTIFICATIONS {
         return None;
     }
-    current.get(index).filter(|item| id_of(item) == id)
+    let item = current.get(index).filter(|item| id_of(item) == id)?;
+    // Steam IDs are expected to identify one notice. An ambiguous cache
+    // cannot grant either a navigation or a read request.
+    (current.iter().filter(|row| id_of(row) == id).take(2).count() == 1).then_some(item)
 }
 
 /// Same account-specific permission as the legacy Mark-all receiver; use it
@@ -40,10 +43,18 @@ pub(crate) const fn mark_all_allowed(
     actor_matches && live && !demo && unread > 0
 }
 
+/// Opening an available row or receiving its real dispatch acceptance is
+/// required in addition to the existing explicit unread readback authority.
+pub(crate) const fn read_after_open(accepted: bool, mark_one: bool, same_refresh: bool) -> bool {
+    accepted && mark_one && same_refresh
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct NotificationRowItem {
     pub id: u64,
     pub index: usize,
+    /// Actual service event timestamp; zero is unknown, not a date label.
+    pub time: u64,
     /// Output of the existing privacy-aware host preview projector, never raw data.
     pub preview_text: String,
     /// Host-provided chat classification, identical to the existing shell projector.
@@ -54,6 +65,9 @@ pub(crate) struct NotificationRowItem {
 
 #[derive(Clone, Debug)]
 pub(crate) struct NotificationsModel {
+    /// Receiving scope from current host, never reconstructed from preview data.
+    pub owner_epoch: Option<(SteamId, u64)>,
+    pub refresh: u64,
     pub unread: u32,
     pub can_mark_all: bool,
     pub do_not_disturb: bool,
@@ -120,6 +134,172 @@ pub(crate) enum ActivityAction {
 
 fn qa_id(key: &str) -> Id {
     Id::unique(("bp-qa", key))
+}
+
+fn notice_id(id: u64, index: usize) -> Id {
+    Id::unique(("bp-qa-notification", id, index))
+}
+
+
+// Date groups use the actual timestamp and the OS's rule *for that event*
+// (including DST), not the current offset or a translated relative-age label.
+// The packed day is only a date-formatting key, not a replacement event time.
+fn notice_local_day(unix: u64) -> Option<u64> {
+    if unix == 0 { return None; }
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(clock) = libc::time_t::try_from(unix) else { return None; };
+        let mut tm = std::mem::MaybeUninit::<libc::tm>::uninit();
+        // SAFETY: localtime_r writes only the provided caller-owned buffer.
+        let offset = unsafe {
+            if libc::localtime_r(&clock, tm.as_mut_ptr()).is_null() { return None; }
+            tm.assume_init().tm_gmtoff as i64
+        };
+        return unix.checked_add_signed(offset).map(|time| time / 86400 * 86400);
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::SYSTEMTIME;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn SystemTimeToTzSpecificLocalTimeEx(zone: *const std::ffi::c_void,
+                utc: *const SYSTEMTIME, local: *mut SYSTEMTIME) -> i32;
+        }
+        let (year, month, day) = ui::calendar_date(unix);
+        let year = u16::try_from(year).ok()?;
+        let wall = unix % 86400;
+        let utc = SYSTEMTIME { wYear: year, wMonth: month as u16, wDay: day as u16,
+            wDayOfWeek: 0, wHour: (wall / 3600) as u16, wMinute: (wall / 60 % 60) as u16,
+            wSecond: (wall % 60) as u16, wMilliseconds: 0 };
+        let mut local = std::mem::MaybeUninit::<SYSTEMTIME>::uninit();
+        // SAFETY: initialized UTC input; success initializes caller-owned local result.
+        let local = unsafe {
+            if SystemTimeToTzSpecificLocalTimeEx(std::ptr::null(), &utc, local.as_mut_ptr()) == 0 {
+                return None;
+            }
+            local.assume_init()
+        };
+        return [-1_i64, 0, 1].into_iter()
+            .filter_map(|delta| (unix / 86400 * 86400).checked_add_signed(delta * 86400))
+            .find(|&candidate| ui::calendar_date(candidate)
+                == (i64::from(local.wYear), u32::from(local.wMonth), u32::from(local.wDay)));
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    { None }
+}
+
+fn order_notice_rows(
+    items: &[NotificationRowItem],
+    day_of: impl Fn(u64) -> Option<u64>,
+) -> Vec<(Option<u64>, &NotificationRowItem)> {
+    let mut rows: Vec<_> = items.iter().take(MAX_NOTIFICATIONS)
+        .map(|row| (day_of(row.time), row)).collect();
+    rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.time.cmp(&a.1.time))
+        .then_with(|| a.1.index.cmp(&b.1.index)));
+    rows
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct NoticeRowStamp {
+    id: u64,
+    index: usize,
+    time: u64,
+    day: Option<u64>,
+    read: bool,
+    is_chat: bool,
+}
+
+// The view remembers only the opaque row IDs/slots and public read flags.
+// Never retain, hash or infer identity from a private preview or relative-age
+// translation. The current (ID,index) is still the only host action contract.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct NoticeRoster {
+    items: Vec<NoticeRowStamp>,
+    owner_epoch: Option<(SteamId, u64)>,
+    refresh: u64,
+    unread: u32,
+    can_mark_all: bool,
+    service_available: bool,
+    summary_counts: (u32, u32, u32),
+    privacy: bool,
+}
+
+impl NoticeRoster {
+    fn from_model(model: &NotificationsModel, ordered: &[(Option<u64>, &NotificationRowItem)]) -> Self {
+        Self {
+            items: ordered.iter().map(|(day, n)| NoticeRowStamp {
+                id: n.id, index: n.index, time: n.time, day: *day, read: n.read, is_chat: n.is_chat,
+            }).collect(),
+            owner_epoch: model.owner_epoch,
+            refresh: model.refresh,
+            unread: model.unread,
+            can_mark_all: model.can_mark_all,
+            service_available: model.service_available,
+            summary_counts: (model.pending_friends, model.pending_gifts, model.confirmations),
+            privacy: model.hide_chat_previews,
+        }
+    }
+
+    fn resolve_focus(&self, previous: &Self, current: Id) -> Option<Id> {
+        let old = previous.items.iter().find(|row| notice_id(row.id, row.index) == current)?;
+        // Do not preserve a logical identity across owners or a replaced
+        // notification with the same service ID (e.g. a new conversation event).
+        if self.owner_epoch.is_none() || self.owner_epoch != previous.owner_epoch
+            || old.id == 0 || previous.items.iter().filter(|n| n.id == old.id).take(2).count() != 1
+        {
+            return Some(qa_id("notification-preferences"));
+        }
+        let mut matches = self.items.iter().filter(|n| n.id == old.id);
+        let next = matches.next().filter(|n| self.service_available && n.time == old.time);
+        Some(match next.filter(|_| matches.next().is_none()) {
+            Some(n) => notice_id(n.id, n.index),
+            None => qa_id("notification-preferences"),
+        })
+    }
+}
+
+#[derive(Clone)]
+struct VisibleNoticeRoster {
+    roster: NoticeRoster,
+    retired_frame: Option<u64>,
+}
+
+fn observe_notice_roster(ui: &Ui, focus: &mut Focus, active: bool, model: &NotificationsModel,
+    ordered: &[(Option<u64>, &NotificationRowItem)]) {
+    if !active || !ui.is_visible() || !ui.is_enabled() { return; }
+    let ctx = ui.ctx();
+    let viewport = ctx.viewport_id();
+    let frame = ctx.cumulative_frame_nr();
+    let key = ui.id().with(("w48-qam-notice-roster", viewport));
+    let press_key = ui.id().with(("qam-notice-press", viewport));
+    let roster = NoticeRoster::from_model(model, ordered);
+    let current = focus.current;
+    let (retired, destination) = ctx.data_mut(|data| {
+        let previous = data.get_temp::<VisibleNoticeRoster>(key);
+        let changed = previous.as_ref().is_some_and(|p| p.roster != roster);
+        let retired = changed || previous.as_ref().is_some_and(|p| p.retired_frame == Some(frame));
+        // A new server refresh invalidates read gestures even if all painted
+        // rows look alike; only a semantic reorder/owner change scrolls focus.
+        let layout_key = |n: &NoticeRowStamp| (n.id, n.index, n.time, n.day);
+        let reflow = previous.as_ref().is_some_and(|p|
+            p.roster.items.iter().map(layout_key).ne(roster.items.iter().map(layout_key))
+                || p.roster.owner_epoch != roster.owner_epoch || p.roster.summary_counts != roster.summary_counts);
+        let destination = if reflow {
+            previous.as_ref().and_then(|p| current.and_then(|current| roster.resolve_focus(&p.roster, current)))
+        } else { None };
+        if retired { data.remove::<NoticePress>(press_key); }
+        data.insert_temp(key, VisibleNoticeRoster { roster, retired_frame: retired.then_some(frame) });
+        (retired, destination)
+    });
+    if retired {
+        // A controller edge prepared on the previous roster and any old
+        // pointer release are not permission for the newly painted list.
+        focus.take_press();
+        focus.suppress_drawer_pointer();
+        if let Some(destination) = destination {
+            focus.redirect_direction(destination);
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -231,6 +411,124 @@ enum PreviewKind {
     Friend,
 }
 
+#[derive(Clone, Copy)]
+struct NoticePress {
+    id: Id,
+    rect: Rect,
+    frame: u64,
+    touch: Option<(egui::TouchDeviceId, egui::TouchId)>,
+}
+
+#[derive(Default)]
+struct NoticeContact {
+    press: Option<egui::Pos2>,
+    release: Option<egui::Pos2>,
+    touch: Option<(egui::TouchDeviceId, egui::TouchId)>,
+    touch_start: bool,
+    touch_end: bool,
+    invalid: bool,
+}
+
+impl NoticeContact {
+    fn from_events(events: &[egui::Event], rect: Rect) -> Self {
+        use egui::{Event, PointerButton, TouchPhase};
+        let mut input = Self::default();
+        let mut gone = false;
+        for event in events {
+            match *event {
+                Event::WindowFocused(false) => input.invalid = true,
+                Event::PointerGone => gone = true,
+                Event::PointerButton { pos, button: PointerButton::Primary, pressed, .. } => {
+                    input.invalid |= pressed && input.release.is_some();
+                    let point = if pressed { &mut input.press } else { &mut input.release };
+                    input.invalid |= point.replace(pos).is_some();
+                }
+                Event::Touch { device_id, id, phase, pos, .. } => {
+                    let id = (device_id, id);
+                    input.invalid |= input.touch.replace(id).is_some_and(|old| old != id);
+                    match phase {
+                        TouchPhase::Start => {
+                            input.invalid |= input.touch_start || input.touch_end || !rect.contains(pos);
+                            input.touch_start = true;
+                        }
+                        TouchPhase::End => {
+                            input.invalid |= input.touch_end || !rect.contains(pos);
+                            input.touch_end = true;
+                        }
+                        TouchPhase::Cancel => input.invalid = true,
+                        TouchPhase::Move => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Touch release is normally followed by PointerGone in the same batch.
+        input.invalid |= gone && input.release.is_none();
+        input
+    }
+}
+
+/// Egui may attribute a release using the previous pass's widget bounds.
+/// The host still validates (index, id) for routing; this visual receipt
+/// additionally prevents an older press following the row through a relayout.
+fn notice_pointer_allows(
+    ui: &Ui,
+    id: Id,
+    rect: Rect,
+    active: bool,
+    response: Option<&egui::Response>,
+) -> bool {
+    let ctx = ui.ctx();
+    let frame = ctx.cumulative_frame_nr();
+    let key = ui.id().with(("qam-notice-press", ctx.viewport_id()));
+    let (input, down) =
+        ui.input(|i| (NoticeContact::from_events(&i.events, rect), i.pointer.primary_down()));
+    let clicked = response.is_some_and(|r| r.clicked());
+    let pointer_click = clicked
+        && (input.release.is_some() || response.is_some_and(|r| r.interact_pointer_pos().is_some()));
+    let eligible = active && ui.is_visible() && ui.is_enabled()
+        && rect.is_positive() && rect.is_finite() && !ctx.will_discard();
+    ctx.data_mut(|data| {
+        let previous = data.get_temp::<NoticePress>(key);
+        let same = previous.filter(|old| {
+            old.id == id && old.rect == rect && eligible && !input.invalid
+                && (old.frame == frame || old.frame.checked_add(1) == Some(frame))
+                && input.touch.is_none_or(|touch| old.touch == Some(touch))
+        });
+        let fresh = eligible && !input.invalid
+            && input.press.is_some_and(|pos| rect.contains(pos))
+            && (input.touch.is_none() || input.touch_start)
+            && response.is_some_and(|r| r.is_pointer_button_down_on() || r.clicked());
+        if previous.is_some_and(|old| old.id == id) {
+            data.remove::<NoticePress>(key);
+        }
+        if eligible && down && input.release.is_none() {
+            if fresh {
+                data.insert_temp(key, NoticePress { id, rect, frame, touch: input.touch });
+            } else if let Some(old) = same {
+                data.insert_temp(key, NoticePress { frame, ..old });
+            }
+        }
+        if !pointer_click {
+            return true;
+        }
+        if !eligible || input.invalid || !input.release.is_some_and(|pos| rect.contains(pos)) {
+            return false;
+        }
+        let contact = if fresh {
+            input.touch
+        } else if let Some(old) = same.filter(|_| input.press.is_none()) {
+            old.touch
+        } else {
+            return false;
+        };
+        match contact {
+            Some(touch) => input.touch == Some(touch) && input.touch_end,
+            None => input.touch.is_none(),
+        }
+    })
+}
+
 struct Preview<'a> {
     title: &'a str,
     meta: &'a str,
@@ -293,23 +591,21 @@ impl Rows<'_> {
     fn button_at(&mut self, key: &str, title: &str, subtitle: Option<&str>, value: Option<&str>, rect: Rect) -> bool {
         let id = qa_id(key);
         let Some(visible) = super::rail::complete_activity_row(rect, self.viewport) else {
+            if key == "mark-all" {
+                notice_pointer_allows(self.ui, id, Rect::NOTHING, false, None);
+            }
             self.register_for_reveal(id, rect);
             return false;
         };
-        primitives::sp_row_action(
-            self.ui,
-            self.focus,
-            id,
-            rect,
-            visible.intersect(self.clip),
-            title,
-            subtitle,
-            value,
-            false,
-            self.scale,
-        )
-        .activated
-            && self.active
+        let hit_rect = visible.intersect(self.clip);
+        let hit = primitives::sp_row_action(
+            self.ui, self.focus, id, rect, hit_rect, title, subtitle, value, false, self.scale,
+        );
+        // The explicit mark-all action has the same stale-contact risk as a
+        // card, but can affect the entire current inbox. Use C49's witness.
+        let pointer_ok = key != "mark-all"
+            || notice_pointer_allows(self.ui, id, hit_rect, self.active, hit.response.as_ref());
+        self.active && hit.activated && pointer_ok
     }
 
     fn toggle(&mut self, key: &str, title: &str, value: bool) -> bool {
@@ -332,6 +628,18 @@ impl Rows<'_> {
         )
         .activated
             && self.active
+    }
+
+    fn day_header(&mut self, day: u64) {
+        // Noninteractive date bands use their measured text height, not a
+        // fictitious focus target. The same actual rows follow in reading order.
+        let label = ui::date(day);
+        let height = 26.0 * self.scale;
+        let rect = Rect::from_min_max(pos2(self.span.min, self.y), pos2(self.span.max, self.y + height));
+        self.y = rect.bottom();
+        if let Some(clip) = super::rail::visible_row(rect, self.viewport, self.ui.clip_rect()) {
+            primitives::sp_section_header(&self.ui.painter().with_clip_rect(clip), rect, &label, self.scale);
+        }
     }
 
     fn note(&mut self, text: &str) {
@@ -357,9 +665,20 @@ impl Rows<'_> {
         let profile = self.gap12.filter(|_| friend);
         // Map each real friend to an 83 px pitch. The same rect owns focus,
         // pointer activation and scrolling; avatars are still resolved by host.
-        let mut rect = self.next(if let Some(g) = profile { g.px(83.0) / s }
-            else if friend { 56.0 } else if timeline { 89.0 } else { 72.0 });
+        let preferred = if let Some(g) = profile { g.px(83.0) / s }
+            else if friend { 56.0 } else if timeline { 89.0 } else { 72.0 };
         let viewport = self.viewport;
+        let nominal = paint::row_height(preferred, s);
+        // An activity row taller than the entire viewport can never settle
+        // into its complete hit rect. Compact only this notice (not a mere
+        // horizontally/vertically sliced normal row), retaining the 44pt floor.
+        let compact_notice = !friend && viewport.height().is_finite()
+            && viewport.height() >= paint::MIN_HIT_TARGET_PX && viewport.height() < nominal;
+        let height = if compact_notice {
+            (viewport.height() - 0.5).max(paint::MIN_HIT_TARGET_PX)
+        } else { nominal };
+        let mut rect = Rect::from_min_max(pos2(self.span.min, self.y), pos2(self.span.max, self.y + height));
+        self.y = rect.bottom();
         if timeline {
             // The native timeline starts 20px after the rail, closer than
             // Friends and ordinary fields. Never extend it into the rail.
@@ -371,10 +690,16 @@ impl Rows<'_> {
         // it into view. A slice at any edge must not flash a half-card,
         // fetch an avatar, or become an invisible pointer/controller action.
         let Some(visible) = super::rail::complete_activity_row(rect, viewport) else {
+            if !friend {
+                notice_pointer_allows(self.ui, id, Rect::NOTHING, false, None);
+            }
             self.register_for_reveal(id, rect);
             return false;
         };
-        let hit = self.focus.item(self.ui, id, rect, visible.intersect(self.clip), self.place);
+        let hit_rect = visible.intersect(self.clip);
+        let hit = self.focus.item(self.ui, id, rect, hit_rect, self.place);
+        let pointer_ok = friend
+            || notice_pointer_allows(self.ui, id, hit_rect, self.active, hit.response.as_ref());
         {
             let p = self.ui.painter().with_clip_rect(visible);
             if hit.focused {
@@ -447,7 +772,9 @@ impl Rows<'_> {
                 } else {
                     right - 9.0 * s
                 };
-                let split = if friend { rect.center().y } else {
+                let split = if friend { rect.center().y } else if compact_notice {
+                    rect.bottom() - ((SpTypography::ACTIVITY_META + 3.0) * s).min(rect.height() * 0.45)
+                } else {
                     rect.bottom() - (7.0 + SpTypography::ACTIVITY_META + 4.0) * s
                 };
                 let (title_clip, meta_clip) = preview_text_bands(visible, left, label_right, split);
@@ -468,6 +795,15 @@ impl Rows<'_> {
                             text.meta, w::font(profile.map_or(SpTypography::ACTIVITY_META * s, |g| g.px(22.0))),
                             text.status_color, title_w,
                         );
+                    } else if compact_notice {
+                        // A second wrapped title line would cover the metadata
+                        // in this actual smaller row. Preserve independent bands.
+                        let title_font = (SpTypography::FIELD_LABEL * s).min(title_clip.height().max(1.0) * 0.8);
+                        let meta_font = (SpTypography::ACTIVITY_META * s).min(meta_clip.height().max(1.0) * 0.8);
+                        paint::line(&title_p, pos2(left, title_clip.center().y), Align2::LEFT_CENTER,
+                            text.title, w::font_medium(title_font), SpPalette::HIGH_EMPHASIS, title_w);
+                        paint::line(&meta_p, pos2(left, meta_clip.center().y), Align2::LEFT_CENTER,
+                            text.meta, w::font(meta_font), text.status_color, title_w);
                     } else {
                         paint::wrapped(
                             &title_p,
@@ -496,7 +832,7 @@ impl Rows<'_> {
                 }
             }
         }
-        self.active && hit.activated
+        self.active && hit.activated && pointer_ok
     }
 }
 
@@ -517,6 +853,8 @@ pub(crate) fn draw_notifications(
     use ActivityAction as A;
     use NotificationSummaryKind as K;
 
+    let ordered = order_notice_rows(&model.items, notice_local_day);
+    observe_notice_roster(ui, focus, active, model, &ordered);
     let mut rows = Rows {
         ui,
         focus,
@@ -598,10 +936,15 @@ pub(crate) fn draw_notifications(
     // paint previously unredacted previews in the intervening frame.
     let can_paint_previews = model.hide_chat_previews || action != Some(A::ToggleHideChatPreviews);
     let image_scale = rows.scale;
-    for item in model.items.iter().take(MAX_NOTIFICATIONS) {
+    let mut previous_day = None;
+    for (day, item) in ordered {
+        if day != previous_day {
+            if let Some(day) = day { rows.day_header(day); }
+            previous_day = day;
+        }
         let masked = model.hide_chat_previews && item.is_chat;
         let hit = rows.preview(
-            Id::unique(("bp-qa-notification", item.id, item.index)),
+            notice_id(item.id, item.index),
             PreviewKind::Notice,
             can_paint_previews.then_some(Preview {
                 title: if masked {
@@ -635,7 +978,7 @@ pub(crate) fn draw_notifications(
         );
         record(
             &mut action,
-            hit,
+            hit && model.items.iter().filter(|n| n.id == item.id).take(2).count() == 1,
             A::OpenNotification {
                 id: item.id,
                 index: item.index,
@@ -722,6 +1065,7 @@ mod tests {
 
     fn fixture() -> NotificationsModel {
         NotificationsModel {
+            owner_epoch: Some((1, 1)), refresh: 1,
             unread: 1,
             can_mark_all: true,
             do_not_disturb: false,
@@ -733,6 +1077,7 @@ mod tests {
             items: vec![NotificationRowItem {
                 id: 42,
                 index: 0,
+                time: 0, // existing no-date fixtures preserve original layout
                 preview_text: REDACTED.into(),
                 is_chat: true,
                 age_label: "2m".into(),
@@ -1263,6 +1608,222 @@ mod tests {
             });
             assert_eq!(action, None);
         }
+    }
+
+    #[test]
+    #[test]
+    fn w46_notice_press_does_not_follow_relayout_or_replacement() {
+        use egui::{Event, Modifiers, PointerButton};
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 700.0));
+        let pane = Rect::from_min_max(pos2(50.0, 60.0), pos2(450.0, 640.0));
+        let span = Rangef::new(72.0, 428.0);
+        let tap = |pos, pressed| Event::PointerButton {
+            pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+        };
+        for scale in [1.0, 1.25, 1.5] {
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            let mut focus = Focus::default();
+            let mut model = w27_live_notice_fixture();
+            let header = if wide_notice_timeline(span, scale) { 30.0 } else { 36.0 };
+            let pos = pos2(155.0, 80.0 + paint::row_height(header, scale) + 33.0);
+            let mut frame = |model: &NotificationsModel, start, events| {
+                let mut action = None;
+                let mut out = ctx.run_ui(
+                    egui::RawInput { screen_rect: Some(screen), events, ..Default::default() },
+                    |ui| {
+                        focus.begin(ui, None, false);
+                        (_, action) = draw_notifications(
+                            ui, &mut focus, pane, span, start, scale, true, Place::Page,
+                            model, false, |_, _, _, _| {},
+                        );
+                    },
+                );
+                out.textures_delta.clear();
+                action
+            };
+
+            assert_eq!(frame(&model, 80.0, vec![Event::PointerMoved(pos)]), None);
+            assert_eq!(frame(&model, 80.0, vec![tap(pos, true)]), None);
+            // The point is still inside both rectangles. A mere release containment
+            // check would let the old down act on the moved card.
+            assert_eq!(frame(&model, 92.0, vec![]), None);
+            assert_eq!(frame(&model, 92.0, vec![tap(pos, false)]), None);
+            assert_eq!(frame(&model, 92.0, vec![tap(pos, true)]), None);
+            assert_eq!(
+                frame(&model, 92.0, vec![tap(pos, false)]),
+                Some(ActivityAction::OpenNotification { id: 42, index: 0 }),
+            );
+
+            assert_eq!(frame(&model, 92.0, vec![tap(pos, true)]), None);
+            model.items.swap(0, 1);
+            for (index, item) in model.items.iter_mut().enumerate() {
+                item.index = index;
+            }
+            assert_eq!(frame(&model, 92.0, vec![tap(pos, false)]), None);
+            assert_eq!(frame(&model, 92.0, vec![tap(pos, true)]), None);
+            assert_eq!(
+                frame(&model, 92.0, vec![tap(pos, false)]),
+                Some(ActivityAction::OpenNotification { id: 77, index: 0 }),
+            );
+        }
+    }
+
+
+    #[test]
+    fn w48_notice_reorder_restores_logical_row_without_replaying_controller_edge() {
+        let mut model = w27_live_notice_fixture();
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 700.0));
+        let pane = Rect::from_min_max(pos2(50.0, 60.0), pos2(650.0, 640.0));
+        let span = Rangef::new(72.0, 628.0);
+        let mut focus = Focus::default();
+        focus.current = Some(notice_id(42, 0));
+        let frame = |focus: &mut Focus, model: &NotificationsModel, press, time| {
+            let mut result = None;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(time), ..Default::default() }, |ui| {
+                if result.is_none() {
+                    focus.begin(ui, None, press);
+                    result = Some(draw_notifications(ui, focus, pane, span, 80.0, 1.0, true, Place::Page,
+                        model, false, |_, _, _, _| {}).1);
+                }
+            });
+            out.textures_delta.clear();
+            result.unwrap()
+        };
+        assert_eq!(frame(&mut focus, &model, false, 1.0), None);
+        model.items.swap(0, 1);
+        for (index, item) in model.items.iter_mut().enumerate() { item.index = index; }
+        assert_eq!(frame(&mut focus, &model, true, 1.1), None);
+        assert_eq!(focus.current, Some(notice_id(42, 1)));
+        assert_eq!(frame(&mut focus, &model, true, 1.2),
+            Some(ActivityAction::OpenNotification { id: 42, index: 1 }));
+
+        model.items.retain(|n| n.id != 42);
+        assert_eq!(frame(&mut focus, &model, true, 1.3), None);
+        assert_eq!(focus.current, Some(qa_id("notification-preferences")));
+        let duplicate = [42u64, 42, 77];
+        assert!(matching_notice(true, &duplicate, 42, 0, |n| *n).is_none());
+        assert_eq!(matching_notice(true, &duplicate, 77, 2, |n| *n), Some(&77));
+    }
+
+    #[test]
+    fn w48_mark_all_pointer_release_cannot_include_late_arrival() {
+        use egui::{Event, Modifiers, PointerButton};
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 700.0));
+        let pane = Rect::from_min_max(pos2(50.0, 60.0), pos2(650.0, 640.0));
+        let span = Rangef::new(72.0, 628.0);
+        let mut model = w27_live_notice_fixture();
+        let mut focus = Focus::default();
+        let start = 80.0;
+        let pos = pos2(140.0, start + paint::row_height(30.0, 1.0) + 15.0);
+        let button = |pressed| Event::PointerButton { pos, button: PointerButton::Primary,
+            pressed, modifiers: Modifiers::NONE };
+        let mut frame = |model: &NotificationsModel, events| {
+            let mut result = None;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                if result.is_none() {
+                    focus.begin(ui, None, false);
+                    result = Some(draw_notifications(ui, &mut focus, pane, span, start, 1.0, true, Place::Page,
+                        model, true, |_, _, _, _| {}).1);
+                }
+            });
+            out.textures_delta.clear();
+            result.unwrap()
+        };
+        assert_eq!(frame(&model, vec![Event::PointerMoved(pos)]), None);
+        assert_eq!(frame(&model, vec![button(true)]), None);
+        let mut late = model.items[0].clone();
+        late.id = 99;
+        late.index = model.items.len();
+        model.items.push(late);
+        model.unread += 1;
+        assert_eq!(frame(&model, vec![]), None); // the inbox actually changed while held
+        assert_eq!(frame(&model, vec![button(false)]), None);
+        assert_eq!(frame(&model, vec![button(true)]), None);
+        assert_eq!(frame(&model, vec![button(false)]), Some(ActivityAction::MarkAllRead));
+        // Same rows/counts, newer server refresh: a stale down still grants
+        // no permission for potentially changed events beyond this viewport.
+        assert_eq!(frame(&model, vec![button(true)]), None);
+        model.refresh += 1;
+        assert_eq!(frame(&model, vec![]), None);
+        assert_eq!(frame(&model, vec![button(false)]), None);
+    }
+
+    #[test]
+    fn w48_notice_dates_use_real_days_and_slots_and_scope_not_relative_age() {
+        let mut model = w27_live_notice_fixture();
+        // 2026-01-01 UTC midnight is a deterministic synthetic day boundary.
+        let midnight = 1_767_225_600u64;
+        model.items[0].time = midnight - 1;
+        model.items[0].age_label = "same synthetic age".into();
+        model.items[1].time = midnight + 1;
+        model.items[1].age_label = model.items[0].age_label.clone();
+        let mut unknown = model.items[0].clone();
+        unknown.id = 99;
+        unknown.index = 2;
+        unknown.time = 0;
+        model.items.push(unknown);
+        let day = |time: u64| (time != 0).then_some(time / 86400 * 86400);
+        let ordered = order_notice_rows(&model.items, day);
+        assert_eq!(ordered.iter().map(|(day, n)| (*day, n.id, n.index)).collect::<Vec<_>>(),
+            [(Some(midnight), 77, 1), (Some(midnight - 86400), 42, 0), (None, 99, 2)]);
+        assert_eq!(matching_notice(true, &model.items, 77, 1, |n| n.id).map(|n| n.time), Some(midnight + 1));
+        let old = NoticeRoster::from_model(&model, &ordered);
+        // Same ID and slot now refer to a later event; its former card must
+        // not become an implied acknowledgement of the new event.
+        model.items[0].time = midnight + 2;
+        let fresh = NoticeRoster::from_model(&model, &order_notice_rows(&model.items, day));
+        assert_eq!(fresh.resolve_focus(&old, notice_id(42, 0)), Some(qa_id("notification-preferences")));
+        assert_eq!(fresh.resolve_focus(&old, notice_id(77, 1)), Some(notice_id(77, 1)));
+        model.owner_epoch = Some((2, 1));
+        let other = NoticeRoster::from_model(&model, &order_notice_rows(&model.items, day));
+        assert_eq!(other.resolve_focus(&fresh, notice_id(77, 1)), Some(qa_id("notification-preferences")));
+        for accepted in [false, true] {
+            for mark in [false, true] {
+                for same_refresh in [false, true] {
+                    assert_eq!(read_after_open(accepted, mark, same_refresh), accepted && mark && same_refresh);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w48_low_viewport_can_settle_one_complete_compact_notice() {
+        let model = w27_live_notice_fixture();
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 700.0));
+        let pane = Rect::from_min_max(pos2(100.0, 200.0), pos2(680.0, 260.0));
+        let span = Rangef::new(115.0, 650.0);
+        let scale = 1.5;
+        let mut focus = Focus::default();
+        focus.current = Some(notice_id(42, 0));
+        let mut frame = |start, pressed, time| {
+            let mut result = None;
+            let mut pictures = 0;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(time), ..Default::default() }, |ui| {
+                if result.is_none() {
+                    focus.begin(ui, None, pressed);
+                    result = Some(draw_notifications(ui, &mut focus, pane, span, start, scale, true, Place::Page,
+                        &model, false, |_, id, index, rect| {
+                            assert_eq!((id, index), (42, 0));
+                            assert!(pane.contains_rect(rect));
+                            pictures += 1;
+                        }).1);
+                }
+            });
+            out.textures_delta.clear();
+            (result.unwrap(), pictures)
+        };
+        let aligned = pane.top() - paint::row_height(30.0, scale);
+        assert_eq!(frame(aligned - 4.0, false, 1.0), (None, 0));
+        assert_eq!(frame(aligned, false, 1.1), (None, 1));
+        assert_eq!(frame(aligned, true, 1.2),
+            (Some(ActivityAction::OpenNotification { id: 42, index: 0 }), 1));
     }
 
     #[test]
