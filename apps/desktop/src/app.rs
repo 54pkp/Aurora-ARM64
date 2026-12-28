@@ -727,10 +727,18 @@ fn lcd_subpixel_enabled() -> bool {
 /// Stored requests, not an enumeration of modes the currently attached screen supports.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub(crate) enum ResolutionPreset {
+    #[serde(rename = "640x360")]
+    Sd360,
+    #[serde(rename = "800x450")]
+    Sd450,
+    #[serde(rename = "1024x576")]
+    Sd576,
     #[serde(rename = "1280x720")]
     Hd,
     #[serde(rename = "1280x800")]
     Wxga,
+    #[serde(rename = "1600x900")]
+    HdPlus,
     #[serde(rename = "1920x1080")]
     FullHd,
     #[serde(rename = "2560x1440")]
@@ -740,6 +748,60 @@ pub(crate) enum ResolutionPreset {
     #[default]
     #[serde(rename = "default", other)]
     Default,
+}
+
+impl ResolutionPreset {
+    pub(crate) const fn dimensions(self) -> Option<(u32,u32)> {
+        use ResolutionPreset::*;
+        match self {
+            Default=>None, Sd360=>Some((640,360)), Sd450=>Some((800,450)),
+            Sd576=>Some((1024,576)), Hd=>Some((1280,720)), Wxga=>Some((1280,800)),
+            HdPlus=>Some((1600,900)), FullHd=>Some((1920,1080)), Qhd=>Some((2560,1440)),
+            Uhd=>Some((3840,2160)),
+        }
+    }
+    pub(crate) const fn wire(self) -> Option<&'static str> {
+        use ResolutionPreset::*;
+        match self {
+            Default=>None, Sd360=>Some("640x360"), Sd450=>Some("800x450"),
+            Sd576=>Some("1024x576"), Hd=>Some("1280x720"), Wxga=>Some("1280x800"),
+            HdPlus=>Some("1600x900"), FullHd=>Some("1920x1080"), Qhd=>Some("2560x1440"),
+            Uhd=>Some("3840x2160"),
+        }
+    }
+    pub(crate) fn from_wire(value: &str) -> Option<Self> {
+        use ResolutionPreset::*;
+        match value {
+            "640x360"=>Some(Sd360),"800x450"=>Some(Sd450),"1024x576"=>Some(Sd576),
+            "1280x720"=>Some(Hd),"1280x800"=>Some(Wxga),"1600x900"=>Some(HdPlus),
+            "1920x1080"=>Some(FullHd),"2560x1440"=>Some(Qhd),"3840x2160"=>Some(Uhd),
+            _=>None,
+        }
+    }
+}
+
+/// The launcher's global cap record, not the cached UI preference or a physical
+/// mode. Missing/invalid records cannot claim a finite saved cap.
+pub(crate) fn read_game_resolution_cap(path:&std::path::Path) -> std::io::Result<Option<(ResolutionPreset,bool)>> {
+    use std::io::{Error,ErrorKind,Read};
+    let meta=match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind()==ErrorKind::NotFound=>return Ok(None),
+        result=>result?,
+    };
+    if !meta.is_file() || meta.len()>4096 {return Err(Error::new(ErrorKind::InvalidData,"invalid game cap record"));}
+    let file=std::fs::File::open(path)?;
+    if !file.metadata()?.is_file() {return Err(Error::new(ErrorKind::InvalidData,"invalid game cap record"));}
+    let mut bytes=Vec::new();file.take(4097).read_to_end(&mut bytes)?;
+    if bytes.len()>4096 {return Err(Error::new(ErrorKind::InvalidData,"invalid game cap record"));}
+    #[derive(Deserialize)]
+    struct Cap {resolution_override:serde_json::Value,apply_resolution_to_internal:bool}
+    let cap:Cap=serde_json::from_slice(&bytes).map_err(Error::other)?;
+    let preset=match &cap.resolution_override {
+        serde_json::Value::Null=>ResolutionPreset::Default,
+        serde_json::Value::String(value)=>ResolutionPreset::from_wire(value).ok_or_else(||Error::new(ErrorKind::InvalidData,"unknown game cap"))?,
+        _=>return Err(Error::new(ErrorKind::InvalidData,"invalid game cap")),
+    };
+    Ok(Some((preset,cap.apply_resolution_to_internal)))
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -3402,6 +3464,10 @@ impl SteamApp {
         let mut prefs: Prefs = cc.storage.and_then(|s| eframe::get_value(s, "prefs")).unwrap_or_default();
         client::ipc::set_preferred_steam_ui_language(prefs.steam_ui_language.as_deref());
         let cfg_dir = client::store::config_dir();
+        // Launch uses the separate bounded cap record, not eframe's old prefs.
+        // Do not resurrect a stale cached finite selection after reopening.
+        prefs.display_resolution.game_max=read_game_resolution_cap(&cfg_dir.join("display_max_resolution.json"))
+            .ok().flatten().map_or(ResolutionPreset::Default, |(preset,_)|preset);
         prefs.controller = load_controller_preferences(&cfg_dir, &prefs.controller);
         // Defer synchronous bundled-theme sync and directory scanning to a background
         // task scheduled after first paint so frame 1 stays inside the 150ms boot budget.

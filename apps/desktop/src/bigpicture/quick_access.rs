@@ -13,7 +13,7 @@ use super::steam_ui::{primitives, qam::{self, Gap12, rail}};
 use super::steam_ui::qam::quick_settings::{self, QuickSettingsNavigation};
 use super::steam_ui::qam::performance::{PerformanceReadout, ReadoutKind, draw_readout};
 use super::color_pass::{
-    ColorPreset, DISPLAY_TEMP_STEPS_K, DisplayColorEngine, VIBRANCY_MAX, VIBRANCY_MIN,
+    ColorPreset, DISPLAY_TEMP_STEPS_K, VIBRANCY_MAX, VIBRANCY_MIN,
 };
 use super::system::display_ergonomics::NightModeConfig;
 use super::system::recording::{RecordingMode, RecordingState};
@@ -1189,6 +1189,7 @@ fn qam_color_preset_label(preset: ColorPreset) -> &'static str {
     }
 }
 
+#[cfg(test)]
 fn qam_hdr_notice(guard: super::color_pass::HdrColorGuard) -> Option<&'static str> {
     if guard.hdr_active {
         Some(t!("HDR is active; display color adjustment is paused to preserve hardware HDR LUTs (using identity matrix)."))
@@ -1268,11 +1269,6 @@ fn finish_qam_popup_change(ctx: &egui::Context, bp: &BigPicture, f: &mut Frame<'
     f.app.refresh_popups();
     play_sound(ctx, bp, f, Cue::Confirm);
     ctx.request_repaint();
-}
-
-fn hdr_env_active() -> bool {
-    std::env::var_os("ENABLE_HDR_WSI").is_some_and(|v| v != "0" && !v.is_empty())
-        || std::env::var_os("DXVK_HDR").is_some_and(|v| v != "0" && !v.is_empty())
 }
 
 #[derive(Default)]
@@ -2011,7 +2007,6 @@ pub struct QuickAccess {
     voice_gesture: QamVoiceGesture,
     notification_preferences_open: bool,
     night_mode: NightModeConfig,
-    display_color: DisplayColorEngine,
     #[cfg(target_os = "linux")]
     decky: decky::Panel,
     // One input/paint frame stays owned even if a permission or view
@@ -2130,7 +2125,6 @@ impl QuickAccess {
             voice_gesture: QamVoiceGesture::default(),
             notification_preferences_open: false,
             night_mode: NightModeConfig::default(),
-            display_color: DisplayColorEngine::default(),
             #[cfg(target_os = "linux")]
             decky: decky::Panel::default(),
             #[cfg(target_os = "linux")]
@@ -4026,9 +4020,6 @@ pub(super) fn show_with_native_paint(
     if !drawer.help_active && drawer.section == Section::System {
         drawer.night_mode = bp.settings.qam_night_mode_preference(ui.ctx());
     }
-    if let Some(eng) = ui.ctx().data(|d| d.get_temp::<DisplayColorEngine>(Id::unique("aurora_display_color_engine"))) {
-        drawer.display_color = eng;
-    }
     // ROOT painted its page with overlay_blocks_bg before take(). Restore its
     // focus ring once at the next frame; never poll a retired layer or absent drawer.
     let (acc_high_contrast, ui_text_scale_pct, qam_reduced_motion, _decky_accessibility) = {
@@ -4767,7 +4758,7 @@ pub(super) fn show_with_native_paint(
                 let close_performance = if steam_skin && drawer.perf_profile.steam_basic_view() {
                     false
                 } else {
-                    performance_rows(&mut rows, bp, f, step, steam_skin, &palette, &mut drawer.display_color)
+                    performance_rows(&mut rows, bp, f, step, steam_skin, &palette)
                 };
                 if steam_skin
                     && let Some((id, rect)) = end_qam_perf_edits(rows.ui.ctx())
@@ -6034,6 +6025,7 @@ struct QamPerfEditFrame {
     rows: Vec<(Id, Rect)>,
     fps: Option<QamPerfFpsPaint>,
     fps_keys_owned: bool,
+    color_revision: Option<u64>,
 }
 
 #[derive(Clone, Default)]
@@ -6055,7 +6047,7 @@ fn begin_qam_perf_edits(ctx: &egui::Context, owner: Id, viewport: Rect, input: Q
         gate.reveal = None;
         gate.current = Some(QamPerfEditFrame {
             number, owner, profile: None, viewport, input, rows: Vec::new(),
-            fps: None, fps_keys_owned: false,
+            fps: None, fps_keys_owned: false, color_revision: None,
         });
     });
 }
@@ -6110,11 +6102,14 @@ fn qam_perf_row_edit(rows: &DrawerRows<'_>, step: Step, item: Id, rect: Rect, hi
             pos2(rect.right().min(frame.viewport.right()), rect.bottom()),
         );
         let full = enabled && field.is_finite() && field.is_positive() && clip.contains_rect(field);
-        let eligible = full && frame.input.eligible && !discard;
+        let is_color = item == qa_id("display-color-preset");
+        let eligible = full && frame.input.eligible && !discard
+            && (!is_color || frame.color_revision.is_some());
         let stable = eligible && gate.previous.as_ref().is_some_and(|before| {
             before.number.checked_add(1) == Some(frame.number)
                 && before.owner == frame.owner && before.profile == frame.profile
                 && before.viewport == frame.viewport && before.rows.contains(&(item, field))
+                && (!is_color || before.color_revision == frame.color_revision)
         });
         if eligible {
             frame.rows.push((item, field));
@@ -6126,7 +6121,9 @@ fn qam_perf_row_edit(rows: &DrawerRows<'_>, step: Step, item: Id, rect: Rect, hi
             gate.reveal = Some((item, field));
         }
         let wake = eligible && !stable && (hit.focused || clicked || down);
-        Some((frame.number, frame.owner.with((frame.profile, item)), field, stable,
+        let owner = frame.owner.with((frame.profile, item));
+        let owner = if is_color { owner.with(frame.color_revision) } else { owner };
+        Some((frame.number, owner, field, stable,
             frame.input.touch, wake, a, delta))
     })?;
     if wake {
@@ -6823,6 +6820,7 @@ fn qa_notch_slider(
     notch_count: usize,
     selected_notch: usize,
     tick_labels: Option<&[&str]>,
+    color_revision: Option<u64>,
 ) -> Option<usize> {
     let count = notch_count.max(2);
     let selected = selected_notch.min(count - 1);
@@ -6894,6 +6892,9 @@ fn qa_notch_slider(
     if !(rows.active && visible.is_positive()) {
         return None;
     }
+    if steam_skin && let Some(revision) = color_revision {
+        return qam_color_rail_edit(rows, step, item, visible, bar, hit.focused, revision, count, selected);
+    }
     let guarded_perf_track = steam_skin && matches!(key, "perf-profile-scaling" | "perf-gpu-mhz" | "perf-profile-overlay");
     let pointer = if guarded_perf_track {
         steam_perf_track_pointer(rows, visible, bar, key == "perf-profile-overlay")
@@ -6929,6 +6930,106 @@ fn qa_notch_slider(
     (next != selected
         && (!guarded_perf_track || visible_qam_tick(bar, visible, next as f32 / (count - 1) as f32)))
         .then_some(next)
+}
+
+// The visible rail owns press→release, not merely a held primary pointer
+// entering the row. A changed global color receipt retires the capture even
+// when the row/selected notch looks identical (including A → B → A).
+#[allow(clippy::too_many_arguments)]
+fn qam_color_rail_edit(
+    rows: &DrawerRows<'_>, step: Step, item: Id, visible: Rect, bar: Rect,
+    focused: bool, revision: u64, count: usize, selected: usize,
+) -> Option<usize> {
+    let ctx = rows.ui.ctx();
+    let clip = rows.clip.intersect(rows.ui.clip_rect()).intersect(visible);
+    let grab = bar.expand2(vec2(12.0 * rows.s, 15.0 * rows.s)).intersect(clip);
+    let discard = ctx.will_discard();
+    let (down, release) = rows.ui.input(|i| (
+        i.pointer.primary_down(),
+        i.pointer.primary_released().then(|| i.pointer.interact_pos()).flatten(),
+    ));
+    let over = grab.is_positive() && rows.ui.rect_contains_pointer(grab);
+    let (number, owner, eligible, stable, touch, delta) = ctx.data_mut(|data| {
+        let gate = data.get_temp_mut_or_default::<QamPerfEditGate>(qam_perf_edit_key());
+        let frame = gate.current.as_mut()?;
+        let eligible = rows.active && rows.ui.is_enabled() && frame.input.eligible && !discard
+            && frame.color_revision == Some(revision)
+            && grab.is_finite() && grab.is_positive() && bar.is_finite() && bar.is_positive();
+        let stable = eligible && gate.previous.as_ref().is_some_and(|before| {
+            before.number.checked_add(1) == Some(frame.number)
+                && before.owner == frame.owner && before.profile == frame.profile
+                && before.viewport == frame.viewport && before.color_revision == Some(revision)
+                && before.rows.contains(&(item, grab))
+        });
+        if eligible { frame.rows.push((item, grab)); }
+        let delta = if focused && frame.input.focus == Some(item) {
+            step.for_item(item, frame.input.a)
+        } else { 0 };
+        Some((frame.number, frame.owner.with((frame.profile, item, revision)), eligible,
+            stable, frame.input.touch && !frame.input.a && delta == 0, delta))
+    })?;
+    if eligible && !stable && (focused || over) { ctx.request_repaint(); }
+    let (released, _) = primitives::visible_selection_pointer(
+        rows.ui, owner, grab, clip, stable && touch,
+        over && release.is_some(), over && down,
+    );
+    let next = if released {
+        let fraction = ((release?.x - bar.left()) / bar.width()).clamp(0.0, 1.0);
+        (fraction * (count - 1) as f32).round() as usize
+    } else if stable && !down && release.is_none() && delta != 0 {
+        if delta > 1 { (selected + 1) % count }
+        else { (selected as i32 + delta.signum()).clamp(0, count as i32 - 1) as usize }
+    } else {
+        return None;
+    };
+    if next == selected || !visible_qam_tick(bar, clip, next as f32 / (count - 1) as f32) {
+        return None;
+    }
+    ctx.data_mut(|data| {
+        let gate = data.get_temp_mut_or_default::<QamPerfEditGate>(qam_perf_edit_key());
+        if gate.used_frame == Some(number) { return None; }
+        gate.used_frame = Some(number);
+        Some(next)
+    })
+}
+
+#[test]
+fn w40_qam_color_rail_requires_current_press_and_unchanged_readback_revision() {
+    use egui::{Event, Modifiers, PointerButton, RawInput};
+    let ctx = egui::Context::default();
+    let theme = Theme::daylight();
+    let bounds = Rect::from_min_max(pos2(0.0, 0.0), pos2(400.0, 180.0));
+    let bar = Rect::from_min_max(pos2(70.0, 75.0), pos2(310.0, 85.0));
+    let visible = Rect::from_min_max(pos2(45.0, 48.0), pos2(335.0, 112.0));
+    let p = pos2(250.0, 80.0);
+    let item = qa_id("w40-color-rail-fixture");
+    let run = |revision, events: Vec<Event>| {
+        let mut focus = Focus::default();
+        let mut result = None;
+        let _ = ctx.run_ui(RawInput { screen_rect: Some(bounds), events, ..Default::default() }, |ui| {
+            begin_qam_perf_edits(ui.ctx(), Id::new("w40-color-rail-owner"), bounds,
+                QamPerfEditInput { eligible: true, focus: Some(item), a: false, touch: true });
+            ui.ctx().data_mut(|data| {
+                data.get_temp_mut_or_default::<QamPerfEditGate>(qam_perf_edit_key())
+                    .current.as_mut().unwrap().color_revision = Some(revision);
+            });
+            let rows = DrawerRows {
+                ui, theme: &theme, focus: &mut focus, clip: bounds,
+                span: Rangef::new(45.0, 335.0), y: 48.0, s: 1.0,
+                active: true, place: Place::Page, open_style: true,
+            };
+            result = qam_color_rail_edit(&rows, Step { item: None, delta: 0 }, item, visible, bar,
+                true, revision, 5, 1);
+            let _ = end_qam_perf_edits(ui.ctx());
+        });
+        result
+    };
+    let button = |pressed| Event::PointerButton { pos: p, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    assert_eq!(run(7, vec![Event::PointerMoved(p)]), None);
+    assert_eq!(run(7, vec![button(true)]), None);
+    assert_eq!(run(8, vec![button(false)]), None, "one surface changed the global receipt during this gesture");
+    assert_eq!(run(8, vec![button(true)]), None);
+    assert_eq!(run(8, vec![button(false)]), Some(3), "a fresh owned gesture still controls the rail");
 }
 
 fn toggle_value(on: bool) -> &'static str {
@@ -7843,7 +7944,7 @@ fn w30_qam_slider_input_frame(
         };
         let change = if key == "perf-profile-overlay" {
             qa_notch_slider(&mut rows, step, key, icons::EYE, "Overlay level", "3",
-                5, 3, Some(&["Off", "1", "2", "3", "4"]))
+                5, 3, Some(&["Off", "1", "2", "3", "4"]), None)
         } else {
             level(&mut rows, step, key, icons::SPEAKER_X, "Actual level", Some(52), minimum, writable)
                 .map(usize::from)
@@ -10351,7 +10452,6 @@ fn performance_rows(
     step: Step,
     steam_skin: bool,
     palette: &SteamSkinPalette,
-    display_color: &mut DisplayColorEngine,
 ) -> bool {
     let shared = f.app.shared_flags();
     let flags = *shared.lock().unwrap_or_else(|e| e.into_inner());
@@ -10435,84 +10535,60 @@ fn performance_rows(
     }
     rows.separator();
     section_caption(rows, steam_skin, palette, t!("Display"));
-    display_color.hdr_guard.hdr_active = hdr_env_active();
-    let hdr_notice = qam_hdr_notice(display_color.hdr_guard);
-    let preset_label = qam_color_preset_label(display_color.settings.preset);
-    let color_delta = qa_choice(
-        rows,
-        step,
-        qa_id("display-color-preset"),
-        icons::PALETTE,
-        t!("Profile"),
-        preset_label,
-    );
-    if color_delta != 0 {
-        let next = stepped(&ColorPreset::ALL, display_color.settings.preset, color_delta);
-        if next != display_color.settings.preset {
-            display_color.settings.apply_preset(next);
-            let eng = *display_color;
-            rows.ui.ctx().data_mut(|d| d.insert_temp(Id::unique("aurora_display_color_engine"), eng));
-            let nm = bp.settings.night_mode_config();
-            settings::report_display_color_save(settings::persist_display_color_parts(eng.settings, nm), f.actions);
-            play_sound(rows.ui.ctx(), bp, f, Cue::Confirm);
-            rows.ui.ctx().request_repaint();
-        }
+    let ctx = rows.ui.ctx();
+    let (painted_color, hdr_notice) = bp.settings.qam_color_preference(ctx);
+    let color_revision = painted_color.revision();
+    let accepts_color = !f.app.demo && !f.app.exiting && !ctx.will_discard()
+        && super::handoff::focused(ctx) && hdr_notice.is_none();
+    if steam_skin {
+        ctx.data_mut(|data| {
+            let gate = data.get_temp_mut_or_default::<QamPerfEditGate>(qam_perf_edit_key());
+            if let Some(frame) = &mut gate.current {
+                frame.color_revision = accepts_color.then_some(color_revision);
+            }
+        });
     }
-    let s_cfg = display_color.settings.sanitized();
-    // 16 notches: 0.50x .. 2.00x in 0.10x increments.
+    let s_cfg = painted_color.settings;
+    let color_delta = qa_choice(
+        rows, step, qa_id("display-color-preset"), icons::PALETTE, t!("Profile"),
+        qam_color_preset_label(s_cfg.preset),
+    );
+    let next_preset = if color_delta == 0 { s_cfg.preset }
+        else { stepped(&ColorPreset::ALL, s_cfg.preset, color_delta) };
+    // Both sliders are painted from the same confirmed snapshot as the preset.
     let vib_notches = 16usize;
     let vib_idx = (((s_cfg.vibrancy - VIBRANCY_MIN) / (VIBRANCY_MAX - VIBRANCY_MIN)) * (vib_notches - 1) as f32)
-        .round()
-        .clamp(0.0, (vib_notches - 1) as f32) as usize;
+        .round().clamp(0.0, (vib_notches - 1) as f32) as usize;
     let vib_text = format!("{:.2}x", s_cfg.vibrancy);
-    if let Some(next_idx) = qa_notch_slider(
-        rows,
-        step,
-        "display-color-vibrancy",
-        icons::PALETTE,
-        t!("Color vibrancy"),
-        &vib_text,
-        vib_notches,
-        vib_idx,
-        None,
-    ) {
-        let next_vib = VIBRANCY_MIN + (VIBRANCY_MAX - VIBRANCY_MIN) * (next_idx as f32 / (vib_notches - 1) as f32);
-        display_color.settings.set_vibrancy(next_vib);
-        let eng = *display_color;
-        rows.ui.ctx().data_mut(|d| d.insert_temp(Id::unique("aurora_display_color_engine"), eng));
-        let nm = bp.settings.night_mode_config();
-        settings::report_display_color_save(settings::persist_display_color_parts(eng.settings, nm), f.actions);
-        play_sound(rows.ui.ctx(), bp, f, Cue::FocusMove);
-        rows.ui.ctx().request_repaint();
-    }
-    // 14 notches aligned with Settings: 2700K .. 9300K.
+    let next_vib = qa_notch_slider(
+        rows, step, "display-color-vibrancy", icons::PALETTE, t!("Color vibrancy"), &vib_text,
+        vib_notches, vib_idx, None, Some(color_revision),
+    );
     let temp_notches = DISPLAY_TEMP_STEPS_K.len();
-    let temp_idx = DISPLAY_TEMP_STEPS_K
-        .iter()
-        .enumerate()
+    let temp_idx = DISPLAY_TEMP_STEPS_K.iter().enumerate()
         .min_by_key(|&(_, &t)| t.abs_diff(s_cfg.temperature_k))
-        .map(|(i, _)| i)
-        .unwrap_or(7);
+        .map(|(i, _)| i).unwrap_or(7);
     let temp_text = format!("{}K", s_cfg.temperature_k);
-    if let Some(next_idx) = qa_notch_slider(
-        rows,
-        step,
-        "display-color-temperature",
-        icons::SPARKLE,
-        t!("Color temperature"),
-        &temp_text,
-        temp_notches,
-        temp_idx,
-        None,
-    ) {
-        let next_temp = DISPLAY_TEMP_STEPS_K[next_idx.min(temp_notches - 1)];
-        display_color.settings.set_temperature_k(next_temp);
-        let eng = *display_color;
-        rows.ui.ctx().data_mut(|d| d.insert_temp(Id::unique("aurora_display_color_engine"), eng));
-        let nm = bp.settings.night_mode_config();
-        settings::report_display_color_save(settings::persist_display_color_parts(eng.settings, nm), f.actions);
-        play_sound(rows.ui.ctx(), bp, f, Cue::FocusMove);
-        rows.ui.ctx().request_repaint();
+    let next_temp = qa_notch_slider(
+        rows, step, "display-color-temperature", icons::SPARKLE, t!("Color temperature"), &temp_text,
+        temp_notches, temp_idx, None, Some(color_revision),
+    );
+    // Ambiguous input cannot create a second writer; there is no optimistic
+    // engine copy or deferred result that can be replayed after a handoff.
+    if accepts_color {
+        match ((next_preset != s_cfg.preset).then_some(next_preset), next_vib, next_temp) {
+            (Some(preset), None, None) if bp.settings.edit_confirmed_color(ctx, f.actions, painted_color,
+                |color| color.apply_preset(preset)) => play_sound(ctx, bp, f, Cue::Confirm),
+            (None, Some(idx), None) if bp.settings.edit_confirmed_color(ctx, f.actions, painted_color,
+                |color| color.set_vibrancy(VIBRANCY_MIN + (VIBRANCY_MAX - VIBRANCY_MIN)
+                    * (idx as f32 / (vib_notches - 1) as f32))) => play_sound(ctx, bp, f, Cue::FocusMove),
+            (None, None, Some(idx)) if bp.settings.edit_confirmed_color(ctx, f.actions, painted_color,
+                |color| color.set_temperature_k(DISPLAY_TEMP_STEPS_K[idx])) => play_sound(ctx, bp, f, Cue::FocusMove),
+            _ => {}
+        }
+        if next_preset != s_cfg.preset || next_vib.is_some() || next_temp.is_some() {
+            ctx.request_repaint();
+        }
     }
     if let Some(notice) = hdr_notice {
         rows.note(notice);

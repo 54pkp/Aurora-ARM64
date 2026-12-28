@@ -258,7 +258,8 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
         f.actions.push(Action::Toast(message));
     }
     let displayed = bp.settings.committed_display_snapshot();
-    let color_settings = displayed.color_settings;
+    let color_paint = bp.settings.color_edit_witness();
+    let color_settings = color_paint.settings;
     let sampled_hdr = display_hdr_output_sample(ctx);
     let hdr_protected = bp.settings.display_hdr_protected();
     let hdr_notice = hdr_guard_notice(bp.settings.color_engine.hdr_guard)
@@ -357,7 +358,15 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
     let cal_status_text = refresh_calibration_subtitle(
         bp.settings.panel_cal_cache.as_ref().and_then(|(_, status)| status.as_ref()),
     );
-    let refresh_note = panel_refresh_note(cal_status_text, request, live_mode.as_deref());
+    let refresh_managed = panel_refresh_readback_managed();
+    let refresh_ready = panel_refresh_edit_ready(request, refresh_managed, live_mode.as_deref());
+    let mut refresh_note = panel_refresh_note(cal_status_text, request, live_mode.as_deref());
+    if !refresh_ready {
+        refresh_note.push_str("\n");
+        refresh_note.push_str(t!("Display update in progress; try again."));
+    }
+    let refresh_wake = current_wake_epoch();
+    let rates = [panel_refresh::OdinRefreshRate::Hz60, panel_refresh::OdinRefreshRate::Hz120];
     let mut out = vec![
         Row::ColorPreview {
             params: preview_params,
@@ -368,10 +377,24 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
             t!("Refresh rate"),
             &refresh_note,
             saved_rate.map(refresh_rate_label).unwrap_or_else(|| t!("Unknown").to_owned()),
-            request.is_some() || selected_rate == Some(0),
-            request.is_some() || selected_rate == Some(1),
-            menu_step([panel_refresh::OdinRefreshRate::Hz60, panel_refresh::OdinRefreshRate::Hz120].map(refresh_rate_label),
-                selected_rate, |bp, f, _, change| {
+            !refresh_ready || selected_rate == Some(0),
+            !refresh_ready || selected_rate == Some(1),
+            if !refresh_ready {
+                step_act(|_, _, _, _| {})
+            } else {
+                // A new wake/transaction invalidates an open review even if the
+                // visible saved value has returned to the same number.
+                keyed_menu_step(rates.iter().map(|&rate| (
+                    format!("panel-refresh:{rate:?}:{refresh_wake}:{readback_after:?}"),
+                    refresh_rate_label(rate).to_owned(),
+                )), selected_rate, move |bp, f, ctx, change| {
+                let (pending, latest_after) = panel_change_snapshot();
+                if current_wake_epoch() != refresh_wake || latest_after != readback_after
+                    || !panel_refresh_edit_ready(pending, panel_refresh_readback_managed(),
+                        panel_mode_readback(ctx, pending.is_none(), latest_after).as_deref()) {
+                    f.actions.push(Action::Toast(t!("Display update in progress; try again.").into()));
+                    return;
+                }
                 let cur = panel_refresh::PanelRefreshStore::global()
                     .lock()
                     .map(|s| s.baseline())
@@ -385,10 +408,12 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
                     panel_refresh::OdinRefreshRate::Hz120,
                 ];
                 let idx = rates.iter().position(|r| *r == cur).unwrap_or(1);
+                if selected_rate != Some(idx) { return; }
                 let next = rates[change.index(rates.len(), idx)];
                 if f.app.demo || next == cur { return; }
                 spawn_panel_refresh(f,next);
-            }),
+            })
+            },
         ),
         choice(
             "disp-color-preset",
@@ -400,9 +425,7 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
             menu_step(color_pass::ColorPreset::ALL.map(color_preset_label), Some(preset_idx), move |bp, f, ctx, change| {
                 let next = color_pass::ColorPreset::ALL
                     [change.index(color_pass::ColorPreset::ALL.len(), preset_idx)];
-                edit_display_from_settings(bp, f, ctx, displayed, |engine, _| {
-                    engine.settings.apply_preset(next);
-                });
+                edit_color_from_settings(bp, f, ctx, color_paint, |color| color.apply_preset(next));
             }),
         ),
         choice(
@@ -413,10 +436,8 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
             vib_idx == 0,
             vib_idx + 1 >= DISPLAY_VIBRANCY_STEPS.len(),
             step_act(move |bp, f, ctx, delta| {
-                let next = step_f32(&DISPLAY_VIBRANCY_STEPS, displayed.color_settings.vibrancy, delta);
-                edit_display_from_settings(bp, f, ctx, displayed, |engine, _| {
-                    engine.settings.set_vibrancy(next);
-                });
+                let next = step_f32(&DISPLAY_VIBRANCY_STEPS, color_paint.settings.vibrancy, delta);
+                edit_color_from_settings(bp, f, ctx, color_paint, |color| color.set_vibrancy(next));
             }),
         ),
         choice(
@@ -429,9 +450,7 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
             step_act(move |bp, f, ctx, delta| {
                 let next = color_pass::DISPLAY_TEMP_STEPS_K
                     [step_index(color_pass::DISPLAY_TEMP_STEPS_K.len(), temp_idx, delta, delta > 1)];
-                edit_display_from_settings(bp, f, ctx, displayed, |engine, _| {
-                    engine.settings.set_temperature_k(next);
-                });
+                edit_color_from_settings(bp, f, ctx, color_paint, |color| color.set_temperature_k(next));
             }),
         ),
         toggle(
@@ -712,9 +731,9 @@ pub(super) fn settings_brightness_row(bp: &BigPicture, demo: bool) -> Row {
     )
 }
 
-pub(super) const RESOLUTION_PRESETS: [crate::app::ResolutionPreset; 6] = {
+pub(super) const RESOLUTION_PRESETS: [crate::app::ResolutionPreset; 10] = {
     use crate::app::ResolutionPreset::*;
-    [Default, Hd, Wxga, FullHd, Qhd, Uhd]
+    [Default, FullHd, HdPlus, Hd, Sd576, Sd450, Sd360, Wxga, Qhd, Uhd]
 };
 
 pub(super) fn resolution_label(preset: crate::app::ResolutionPreset, game: bool) -> &'static str {
@@ -722,6 +741,10 @@ pub(super) fn resolution_label(preset: crate::app::ResolutionPreset, game: bool)
     match preset {
         Default if game => t!("Default"),
         Default => t!("Native"),
+        Sd360 => "640 × 360",
+        Sd450 => "800 × 450",
+        Sd576 => "1024 × 576",
+        HdPlus => "1600 × 900",
         Hd => t!("1280 × 720"),
         Wxga => t!("1280 × 800"),
         FullHd => t!("1920 × 1080"),
@@ -740,7 +763,11 @@ fn save_game_resolution_cap(path: &std::path::Path, preset: crate::app::Resoluti
         apply_resolution_to_internal: false };
     let json = serde_json::to_string_pretty(&cap)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    display_ergonomics::save_json_atomic_private(path, &json)
+    display_ergonomics::save_json_atomic_private(path, &json)?;
+    if crate::app::read_game_resolution_cap(path)?!=Some((preset,false)) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData,"game cap readback mismatch"));
+    }
+    Ok(())
 }
 
 fn saved_game_resolution_cap_note(preset: crate::app::ResolutionPreset) -> &'static str {
@@ -752,20 +779,53 @@ fn saved_game_resolution_cap_note(preset: crate::app::ResolutionPreset) -> &'sta
 }
 
 pub(super) fn resolution_choice(prefs: crate::app::DisplayResolutionPrefs, game: bool) -> Row {
-    // Only the saved game-buffer cap uses curated presets. The physical
-    // resolution row has its own exact-output mode enumerator.
-    if !game { return choice("disp-resolution",t!("Resolution"),t!("Managed external output is unavailable or read-only."),
-        t!("Unavailable").to_owned(),true,true,step_act(|_,_,_,_| {})); }
+    resolution_choice_with_output(prefs,game,None)
+}
+
+/// The current advertised, verified external output is the only native
+/// geometry available here. Neither an internal-panel assumption nor a game
+/// cap is a proof of a supported physical mode.
+fn game_cap_choices(snap:Option<&dock_profile::ModeSnapshot>) -> Vec<(crate::app::ResolutionPreset,String,String)> {
+    use crate::app::ResolutionPreset::*;
+    let physical=snap.filter(|s|managed_mode_ready(s)).and_then(|s|s.current);
+    let recommended=physical.and_then(|m|RESOLUTION_PRESETS.iter().copied()
+        .find(|p|p.dimensions()==Some((m.width,m.height))));
+    let mut order=RESOLUTION_PRESETS.to_vec();
+    if let Some(p)=recommended {
+        order.retain(|x|*x!=p);
+        order.insert(1,p);
+    }
+    order.into_iter().map(|preset|{
+        let extra=matches!(preset,Wxga|Qhd|Uhd)&&Some(preset)!=recommended;
+        let key=format!("game-cap:{}{}",if extra{"extra:"}else{""},preset.wire().unwrap_or("default"));
+        let label=match (preset,physical) {
+            (Default,Some(m))=>format!("{} ({} × {})",t!("Native"),m.width,m.height),
+            _ if Some(preset)==recommended=>format!("{} ({})",resolution_label(preset,true),t!("Recommended")),
+            _=>resolution_label(preset,true).to_owned(),
+        };
+        (preset,key,label)
+    }).collect()
+}
+
+fn resolution_choice_with_output(prefs: crate::app::DisplayResolutionPrefs, game: bool,
+    snap:Option<&dock_profile::ModeSnapshot>) -> Row {
+    // Physical mode selection remains a separate exact-output enumerator.
+    if !game {return choice("disp-resolution",t!("Resolution"),t!("Managed external output is unavailable or read-only."),
+        t!("Unavailable").to_owned(),true,true,step_act(|_,_,_,_| {}));}
     let current=prefs.game_max;
-    let idx=RESOLUTION_PRESETS.iter().position(|p| *p == current).unwrap_or(0);
+    let entries=game_cap_choices(snap);
+    let options:Vec<_>=entries.iter().map(|(p,_,_)|*p).collect();
+    let idx=options.iter().position(|p|*p==current).unwrap_or(0);
     choice("disp-max-game-resolution",t!("Maximum Game Resolution"),saved_game_resolution_cap_note(current),
-        resolution_label(current,true).to_owned(),idx==0,idx+1==RESOLUTION_PRESETS.len(),
-        menu_step(RESOLUTION_PRESETS.map(|p| resolution_label(p,true)),Some(idx),move |_,f,_,change| {
-            let prefs=&mut f.app.prefs.display_resolution;
-            let next=change.item(&RESOLUTION_PRESETS,prefs.game_max);
+        resolution_label(current,true).to_owned(),idx==0,idx+1==options.len(),
+        keyed_menu_step(entries.into_iter().map(|(_,key,label)|(key,label)),Some(idx),move |bp,f,ctx,change| {
+            if f.app.demo || f.app.exiting || f.app.prefs.display_resolution.game_max!=current
+                || (bp.is_steam_skin() && (!listed_dropdown_root(bp)||!crate::bigpicture::handoff::focused(ctx))) {return;}
+            let next=change.item(&options,current);
+            if next==current {return;} // same selection, Cancel and out-of-range never write
             let path=client::store::config_dir().join("display_max_resolution.json");
             match save_game_resolution_cap(&path,next) {
-                Ok(())=>prefs.game_max=next,
+                Ok(())=>f.app.prefs.display_resolution.game_max=next,
                 Err(_)=>f.actions.push(Action::Toast(t!("Could not save the game resolution limit.").into())),
             }
         }))
@@ -857,7 +917,7 @@ pub(super) fn display_resolution_rows(prefs: crate::app::DisplayResolutionPrefs,
     let step = if available { physical_mode_step(snap) } else { step_act(|_,_,_,_| {}) };
     let mode = choice("disp-resolution", t!("Resolution"), note, physical_resolution_value(snap),
         !available, !available, step);
-    [auto, mode, resolution_choice(prefs, true)]
+    [auto, mode, resolution_choice_with_output(prefs, true, Some(snap))]
 }
 
 
@@ -1124,44 +1184,79 @@ mod resolution_contract_tests {
     fn w23_global_resolution_cap_is_saved_scope_not_live_buffer() {
         use crate::app::ResolutionPreset::*;
         assert_eq!(saved_game_resolution_cap_note(Default), t!("No global game resolution cap. Per-game settings take priority."));
-        for preset in [Hd, Wxga, FullHd, Qhd, Uhd] {
+        for preset in [Sd360,Sd450,Sd576,Hd,Wxga,HdPlus,FullHd,Qhd,Uhd] {
             assert_eq!(saved_game_resolution_cap_note(preset), t!("Saved external-display cap. Per-game overrides and internal-display permission take priority."));
         }
         assert_eq!(resolution_label(Default, true), t!("Default"));
         assert_eq!(resolution_label(Default, false), t!("Native"));
     }
     #[test]
+    fn w40_game_cap_catalog_uses_verified_output_only_and_all_curated_values() {
+        use crate::app::ResolutionPreset::*;
+        let native=dock_profile::OutputMode{width:1920,height:1080,mhz:60000};
+        let mut snap=dock_profile::ModeSnapshot{generation:1,connector:"DP-1".into(),current:Some(native),
+            modes:vec![native],automatic:true,ticket:None,phase:dock_profile::ModePhase::Idle,remaining_ms:0,detail:String::new()};
+        let choices=game_cap_choices(Some(&snap));
+        assert_eq!(choices.len(),10);
+        assert_eq!(choices[0].0,Default);
+        assert!(choices[0].2.contains("1920 × 1080"));
+        assert_eq!(choices[1].0,FullHd);
+        assert!(choices[1].2.contains(t!("Recommended")));
+        assert_eq!(choices.iter().map(|e|e.0).collect::<Vec<_>>(),RESOLUTION_PRESETS);
+        snap.connector="DSI-1".into(); // no verified managed native output proof
+        let choices=game_cap_choices(Some(&snap));
+        assert_eq!(choices[0].2,t!("Default"));
+        assert!(!choices.iter().any(|e|e.2.contains(t!("Recommended"))));
+        assert!(choices.iter().any(|e|e.0==Sd360 && e.1=="game-cap:640x360"));
+    }
+
+    #[test]
     fn launch_contract_keeps_default_absent_and_never_overrides_internal_panel() {
-        let dir = std::env::temp_dir().join(format!("aurora-slot07-cap-{}", std::process::id()));
-        let path = dir.join("display_max_resolution.json");
-        for (p, value) in RESOLUTION_PRESETS.into_iter().zip([None, Some("1280x720"), Some("1280x800"),
-            Some("1920x1080"), Some("2560x1440"), Some("3840x2160")]) {
-            save_game_resolution_cap(&path, p).unwrap();
-            let doc: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-            assert_eq!(doc, serde_json::json!({"resolution_override": value, "apply_resolution_to_internal": false}));
+        use crate::app::ResolutionPreset::*;
+        let dir=tempfile::tempdir().unwrap();
+        let path=dir.path().join("display_max_resolution.json");
+        let expected=[(Default,None),(FullHd,Some("1920x1080")),(HdPlus,Some("1600x900")),
+            (Hd,Some("1280x720")),(Sd576,Some("1024x576")),(Sd450,Some("800x450")),
+            (Sd360,Some("640x360")),(Wxga,Some("1280x800")),(Qhd,Some("2560x1440")),(Uhd,Some("3840x2160"))];
+        assert_eq!(RESOLUTION_PRESETS,expected.map(|(preset,_)|preset));
+        assert_eq!(crate::app::read_game_resolution_cap(&path).unwrap(),None);
+        for (preset,value) in expected {
+            assert_eq!(preset.wire(),value);
+            if let Some(wire)=value {assert_eq!(crate::app::ResolutionPreset::from_wire(wire),Some(preset));}
+            save_game_resolution_cap(&path,preset).unwrap();
+            let doc:serde_json::Value=serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert_eq!(doc,serde_json::json!({"resolution_override":value,"apply_resolution_to_internal":false}));
+            assert_eq!(crate::app::read_game_resolution_cap(&path).unwrap(),Some((preset,false)));
         }
-        let _ = std::fs::remove_file(path);
-        let _ = std::fs::remove_dir(dir);
+        // Restoring Default does not preserve a stale finite backing value.
+        save_game_resolution_cap(&path,Default).unwrap();
+        assert_eq!(crate::app::read_game_resolution_cap(&path).unwrap(),Some((Default,false)));
     }
 }
 
 pub(super) fn load_display_color_from_path(path: &std::path::Path) -> DisplayColorPersist {
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
-        return DisplayColorPersist::default();
+    read_display_color_from_path(path).unwrap_or_default()
+}
+
+fn read_display_color_from_path(path: &std::path::Path) -> std::io::Result<DisplayColorPersist> {
+    use std::io::{Error, ErrorKind, Read};
+    const LIMIT: u64 = 64 * 1024;
+    let meta = match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(DisplayColorPersist::default()),
+        result => result?,
     };
-    if !meta.file_type().is_file() || meta.len() > 64 * 1024 {
-        return DisplayColorPersist::default();
+    if !meta.is_file() || meta.len() > LIMIT {
+        return Err(Error::new(ErrorKind::InvalidData, "invalid display color preference file"));
     }
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<DisplayColorPersist>(&raw).ok())
-        .map(|mut p| {
-            p.color_settings = p.color_settings.sanitized();
-            p.night_mode.color_temp_kelvin =
-                display_ergonomics::clamp_color_temp_kelvin(p.night_mode.color_temp_kelvin);
-            p
-        })
-        .unwrap_or_default()
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    std::fs::File::open(path)?.take(LIMIT + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > LIMIT {
+        return Err(Error::new(ErrorKind::InvalidData, "display color preference exceeds limit"));
+    }
+    let mut observed: DisplayColorPersist = serde_json::from_slice(&bytes).map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
+    observed.color_settings = observed.color_settings.sanitized();
+    observed.night_mode.color_temp_kelvin = observed.night_mode.clamped_kelvin();
+    Ok(observed)
 }
 
 pub(super) fn save_display_color_to_path(
@@ -1376,22 +1471,22 @@ fn accessibility_save_failure_warns_without_rolling_back_scale() {
 }
 
 pub(super) fn ensure_display_color_loaded(settings: &mut SettingsState, ctx: &egui::Context) {
-    if settings.color_loaded {
-        settings.night_mode = settings.night_mode_config();
-        return;
+    if let Some(receipt) = current_color_receipt() {
+        // Separate SettingsState instances must not overwrite the shared
+        // confirmed value with their previous viewport's copy.
+        settings.color_loaded = true;
+        settings.color_engine.settings = receipt.settings;
+    } else if !settings.color_loaded || COLOR_PREFERENCE_RECEIPT.get().is_some() {
+        let path = client::store::config_dir().join(DISPLAY_COLOR_FILENAME);
+        let loaded = load_display_color_from_path(&path);
+        settings.color_loaded = true;
+        settings.color_engine.settings = loaded.color_settings;
+        settings.night_mode = loaded.night_mode;
+        publish_color_receipt(loaded.color_settings);
+        NIGHT_PREFERENCE_RECEIPT.set(Some((client::store::preview_root(), loaded.night_mode)));
     }
-    settings.color_loaded = true;
-    let path = client::store::config_dir().join(DISPLAY_COLOR_FILENAME);
-    let loaded = load_display_color_from_path(&path);
-    settings.color_engine.settings = loaded.color_settings;
-    settings.night_mode = loaded.night_mode;
     settings.night_mode = settings.night_mode_config();
-    let eng = settings.color_engine;
-    let nm = settings.night_mode;
-    ctx.data_mut(|d| {
-        d.insert_temp(Id::unique("aurora_display_color_engine"), eng);
-        d.insert_temp(Id::unique("aurora_night_mode_config"), nm);
-    });
+    ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_night_mode_config"), settings.night_mode));
 }
 
 #[cfg(test)]
@@ -1411,6 +1506,34 @@ type NightPreferenceReceipt = (Option<&'static std::path::Path>, display_ergonom
 thread_local! {
     static NIGHT_PREFERENCE_RECEIPT: std::cell::Cell<Option<NightPreferenceReceipt>>
         = const { std::cell::Cell::new(None) };
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::bigpicture) struct ColorEditWitness {
+    pub(in crate::bigpicture) settings: color_pass::DisplayColorSettings,
+    profile: Option<&'static std::path::Path>,
+    revision: u64,
+}
+
+impl ColorEditWitness {
+    pub(in crate::bigpicture) fn revision(self) -> u64 { self.revision }
+}
+
+thread_local! {
+    static COLOR_PREFERENCE_RECEIPT: std::cell::Cell<Option<ColorEditWitness>>
+        = const { std::cell::Cell::new(None) };
+}
+
+fn current_color_receipt() -> Option<ColorEditWitness> {
+    COLOR_PREFERENCE_RECEIPT.get().filter(|p| p.profile == client::store::preview_root())
+}
+
+fn publish_color_receipt(settings: color_pass::DisplayColorSettings) {
+    let profile = client::store::preview_root();
+    let old = COLOR_PREFERENCE_RECEIPT.get();
+    if old.is_some_and(|p| p.profile == profile && p.settings == settings) { return; }
+    let revision = old.map_or(1, |p| p.revision.wrapping_add(1));
+    COLOR_PREFERENCE_RECEIPT.set(Some(ColorEditWitness { settings, profile, revision }));
 }
 
 #[cfg(test)]
@@ -1450,14 +1573,32 @@ fn commit_display_color_from_snapshot(
     if display_ergonomics::merge_preference_fields(&expected, &desired, &observed, &mut raw)? != observed {
         return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "display edit not confirmed"));
     }
+    publish_display_readback(settings, ctx, observed);
+    Ok(true)
+}
+
+fn publish_display_readback(settings: &mut SettingsState, ctx: &egui::Context, observed: DisplayColorPersist) {
     settings.color_engine.settings = observed.color_settings.sanitized();
     settings.night_mode = observed.night_mode;
+    publish_color_receipt(settings.color_engine.settings);
     NIGHT_PREFERENCE_RECEIPT.set(Some((client::store::preview_root(), observed.night_mode)));
-    ctx.data_mut(|d| {
-        d.insert_temp(Id::unique("aurora_display_color_engine"), settings.color_engine);
-        d.insert_temp(Id::unique("aurora_night_mode_config"), observed.night_mode);
-    });
-    Ok(true)
+    ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_night_mode_config"), observed.night_mode));
+}
+
+fn commit_confirmed_color(
+    settings: &mut SettingsState,
+    ctx: &egui::Context,
+    painted: ColorEditWitness,
+    edit: impl FnOnce(&mut color_pass::DisplayColorSettings),
+    persist: impl FnOnce(&DisplayColorPersist, &DisplayColorPersist) -> std::io::Result<DisplayColorPersist>,
+) -> std::io::Result<bool> {
+    // Both surfaces can outlive the scope that painted a control. A value
+    // comparison alone would admit an old operation after A → B → A.
+    if settings.color_edit_witness() != painted {
+        return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "display color changed since paint"));
+    }
+    let expected = settings.committed_display_snapshot();
+    commit_display_color_from_snapshot(settings, ctx, expected, |engine, _| edit(&mut engine.settings), persist)
 }
 
 fn display_inputs_admitted(demo: bool, exiting: bool, discarded: bool, focused: bool) -> bool {
@@ -1474,19 +1615,19 @@ fn edit_display_from_settings(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Co
     edit_display_color(&mut bp.settings, ctx, f.actions, displayed, edit)
 }
 
+fn edit_color_from_settings(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context,
+    painted: ColorEditWitness, edit: impl FnOnce(&mut color_pass::DisplayColorSettings)) {
+    if display_inputs_admitted(f.app.demo, f.app.exiting, ctx.will_discard(), crate::bigpicture::handoff::focused(ctx)) {
+        bp.settings.edit_confirmed_color(ctx, f.actions, painted, edit);
+    }
+}
+
 fn edit_display_color(settings: &mut SettingsState, ctx: &egui::Context, actions: &mut Vec<Action>,
     displayed: DisplayColorPersist,
     edit: impl FnOnce(&mut color_pass::DisplayColorEngine, &mut display_ergonomics::NightModeConfig)) -> bool {
-    match commit_display_color_from_snapshot(settings, ctx, displayed, edit, |expected, desired| {
-        let path = client::store::config_dir().join(DISPLAY_COLOR_FILENAME);
-        display_ergonomics::persist_preference_fields(&path, expected, desired, DisplayColorPersist::default())
-    }) {
-        Ok(wrote) => wrote,
-        Err(error) => {
-            display_save_error(actions, t!("Could not save display settings."), error);
-            false
-        }
-    }
+    super::report_display_color_save(
+        commit_display_color_from_snapshot(settings, ctx, displayed, edit, super::persist_display_color_parts), actions,
+    )
 }
 
 // The same schedule/strength calculation feeds the launcher paint plan and
@@ -1597,6 +1738,17 @@ fn panel_refresh_note(calibration: &str, request: Option<panel_refresh::OdinRefr
     }
 }
 
+fn panel_refresh_readback_managed() -> bool {
+    #[cfg(target_os = "linux")]
+    { dock_profile::live_dock_session() }
+    #[cfg(not(target_os = "linux"))]
+    { false }
+}
+
+fn panel_refresh_edit_ready(request: Option<panel_refresh::OdinRefreshRate>, managed: bool, live: Option<&str>) -> bool {
+    request.is_none() && (!managed || live.is_some())
+}
+
 fn panel_mode_readback(ctx: &egui::Context, no_request: bool, readback_after: Option<Instant>) -> Option<String> {
     #[cfg(target_os = "linux")]
     if no_request && dock_profile::live_dock_session() {
@@ -1652,7 +1804,7 @@ pub(super) fn spawn_panel_refresh(f: &Frame, rate: panel_refresh::OdinRefreshRat
     });
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(test, target_os = "linux"))]
 #[derive(Clone, Default)]
 struct OutputCache {
     pending: bool,
@@ -1663,17 +1815,64 @@ struct OutputCache {
     notice: Option<String>,
 }
 
+#[cfg(any(test, target_os = "linux"))]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct OutputObservation {
+    at: Instant,
+    began: Instant,
+    wake_epoch: u64,
+}
+
+#[cfg(any(test, target_os = "linux"))]
+impl OutputCache {
+    fn observation(&self, now: Instant, wake_epoch: u64, readback_after: Option<Instant>) -> Option<OutputObservation> {
+        let (at, began) = (self.at?, self.began?);
+        (!self.pending && self.wake_epoch == wake_epoch && began <= at
+            && now.checked_duration_since(at).is_some_and(|age| age <= Duration::from_secs(6))
+            && readback_after.is_none_or(|after| began >= after))
+            .then_some(OutputObservation { at, began, wake_epoch })
+    }
+
+    fn matching_output(&self, id: &display_ergonomics::live_output::Identity)
+        -> Option<&display_ergonomics::live_output::Output>
+    {
+        // A name alone is not a persistent external target. Do not accept a
+        // duplicate connector, even if one entry matched the old receipt.
+        if id.0 != "DSI-1" && !id.stable_external() { return None; }
+        let mut matching = self.outputs.iter().filter(|output| output.id.0 == id.0);
+        let output = matching.next()?;
+        (&output.id == id && matching.next().is_none() && output.mode.is_some()).then_some(output)
+    }
+
+    fn accepts(&self, change: &OutputPropertyEdit, now: Instant, wake_epoch: u64, readback_after: Option<Instant>) -> bool {
+        use display_ergonomics::live_output::{Property, ROTATIONS};
+        if self.observation(now, wake_epoch, readback_after) != Some(change.observation) { return false; }
+        let Some(output) = self.matching_output(&change.id) else { return false; };
+        if output.mode != Some(change.mode) || change.old.read(output) != Some(change.old) { return false; }
+        match (change.old, change.new) {
+            (Property::Rotation(_), Property::Rotation(next)) => ROTATIONS.contains(&next),
+            (Property::Vrr(_), Property::Vrr(_)) => output.vrr_capable,
+            _ => false,
+        }
+    }
+}
+
+#[cfg(any(test, target_os = "linux"))]
+struct OutputPropertyEdit {
+    observation: OutputObservation,
+    id: display_ergonomics::live_output::Identity,
+    mode: (u32, u32, u32),
+    old: display_ergonomics::live_output::Property,
+    new: display_ergonomics::live_output::Property,
+}
+
 #[cfg(target_os = "linux")]
-fn sample_outputs(f: &Frame, ctx: &egui::Context, change: Option<(
-    display_ergonomics::live_output::Identity,
-    display_ergonomics::live_output::Property,
-    display_ergonomics::live_output::Property,
-)>) {
+fn sample_outputs(f: &Frame, ctx: &egui::Context, change: Option<OutputPropertyEdit>) {
     use display_ergonomics::live_output;
     let key = Id::unique("display-live-output-snapshot");
     let began = Instant::now();
     let wake_epoch = current_wake_epoch();
-    let (_, readback_after) = panel_change_snapshot();
+    let (panel_request, readback_after) = panel_change_snapshot();
     let start = ctx.data_mut(|d| {
         // Keep output snapshots and explicit VRR/rotation changes outside the
         // image policy's apply/readback window.
@@ -1681,6 +1880,8 @@ fn sample_outputs(f: &Frame, ctx: &egui::Context, change: Option<(
             return false;
         }
         let cache = d.get_temp_mut_or_default::<OutputCache>(key);
+        if change.as_ref().is_some_and(|edit| panel_request.is_some()
+            || !cache.accepts(edit, began, wake_epoch, readback_after)) { return false; }
         if cache.pending || (change.is_none() && cache.wake_epoch == wake_epoch
             && cache.at.is_some_and(|t| t.elapsed() < Duration::from_secs(5))
             && readback_after.is_none_or(|after| cache.began.is_some_and(|sample| sample >= after)))
@@ -1696,7 +1897,16 @@ fn sample_outputs(f: &Frame, ctx: &egui::Context, change: Option<(
     }
     let ctx = ctx.clone();
     f.app._rt.spawn_blocking(move || {
-        let notice = change.and_then(|(id, old, new)| live_output::apply(&id,old,new).err().map(str::to_owned));
+        let notice = change.and_then(|edit| {
+            // The worker may have been queued before a wake or panel request.
+            // Keep the original backend identity/property CAS and rollback.
+            if current_wake_epoch() != edit.observation.wake_epoch
+                || panel_change_snapshot() != (None, readback_after)
+                || !dock_profile::live_dock_session() {
+                return Some(t!("Display update in progress; try again.").to_owned());
+            }
+            live_output::apply(&edit.id,edit.old,edit.new).err().map(str::to_owned)
+        });
         let outputs = live_output::snapshot();
         ctx.data_mut(|d| d.insert_temp(key, OutputCache {
             pending:false, at:Some(Instant::now()), began:Some(began), wake_epoch, outputs, notice,
@@ -1719,35 +1929,59 @@ fn live_output_rows(rows: &mut Vec<Row>, f: &mut Frame, ctx: &egui::Context) {
         f.actions.push(Action::Toast(t!("Display update in progress; try again.").into()));
     }
     let key=Id::unique("display-live-output-snapshot");
-    let outputs=ctx.data_mut(|d| {
+    let now=Instant::now();
+    let wake_epoch=current_wake_epoch();
+    let (panel_request, readback_after)=panel_change_snapshot();
+    let cache=ctx.data_mut(|d| {
         let cache=d.get_temp_mut_or_default::<OutputCache>(key);
         if let Some(notice)=cache.notice.take() { f.actions.push(Action::Toast(notice)); }
-        cache.outputs.clone()
+        cache.clone()
     });
-    for output in outputs {
+    let policy_busy=ctx.data(|d|d.get_temp::<bool>(Id::unique(IMAGE_POLICY_BUSY)))==Some(true);
+    let observation=(!policy_busy && panel_request.is_none()).then(||
+        cache.observation(now,wake_epoch,readback_after)).flatten();
+    for output in cache.outputs.iter().cloned() {
         let id=output.id;
         let name=&id.0;
         let mode=output.mode.map(|(w,h,r)|format!("{w} × {h} @ {:.3} Hz",f64::from(r)/1000.0))
             .unwrap_or_else(||t!("Unknown").to_owned());
         let scale=output.scale.map(|s|format!("{s:.2}×")).unwrap_or_else(||t!("Unknown").to_owned());
-        rows.push(Row::Info{label:format!("{name} · {}",t!("Display")),value:format!("{mode} · {scale}")});
+        let receipt=observation.zip(cache.matching_output(&id).and_then(|out|out.mode));
+        let verified=receipt.is_some();
+        let note=if verified { "" } else if cache.pending || policy_busy || panel_request.is_some() {
+            t!("Display update in progress; try again.")
+        } else { t!("Not verified") };
+        let info=if verified {format!("{mode} · {scale}")} else {format!("{mode} · {scale} ({})",t!("Not verified"))};
+        rows.push(Row::Info{label:format!("{name} · {}",t!("Display")),value:info});
         if let Some(old)=output.rotation {
             let at=ROTATIONS.iter().position(|v|*v==old).unwrap_or(0);
-            let target=id.clone();
-            rows.push(choice(format!("disp-rotation-{name}"), &format!("{name} · {}",t!("Rotation")), "", old.to_owned(),
-                at==0, at+1==ROTATIONS.len(), menu_step(ROTATIONS, Some(at), move |_,f,ctx,change| {
+            let step=if let Some((observation,mode))=receipt {
+                let target=id.clone();
+                let options=ROTATIONS.map(|label|(
+                    format!("output-rotation:{target:?}:{observation:?}:{mode:?}:{label}"),
+                    label.to_owned(),
+                ));
+                keyed_menu_step(options, Some(at), move |_,f,ctx,change| {
                     let new=change.item(&ROTATIONS,old);
-                    sample_outputs(f,ctx,Some((target,Property::Rotation(old),Property::Rotation(new))));
-                })));
+                    sample_outputs(f,ctx,Some(OutputPropertyEdit{observation,id:target,mode,
+                        old:Property::Rotation(old),new:Property::Rotation(new)}));
+                })
+            } else { step_act(|_,_,_,_|{}) };
+            rows.push(choice(format!("disp-rotation-{name}"), &format!("{name} · {}",t!("Rotation")), note, old.to_owned(),
+                !verified || at==0, !verified || at+1==ROTATIONS.len(), step));
         }
         if let Some(old)=output.vrr.filter(|_|output.vrr_capable) {
-            let target=id.clone();
-            rows.push(toggle(format!("disp-vrr-{name}"), &format!("{name} · VRR"), "", old,
-                act(move |_,f,ctx| {
-                    sample_outputs(f,ctx,Some((target,Property::Vrr(old),Property::Vrr(!old))));
-                })));
+            let apply=if let Some((observation,mode))=receipt {
+                let target=id.clone();
+                act(move |_,f,ctx|sample_outputs(f,ctx,Some(OutputPropertyEdit{observation,id:target,mode,
+                    old:Property::Vrr(old),new:Property::Vrr(!old)})))
+            } else { act(|_,_,_|{}) };
+            rows.push(toggle_enabled(format!("disp-vrr-{name}"), &format!("{name} · VRR"), note, old, verified, apply));
         } else {
-            rows.push(Row::Info{label:format!("{name} · VRR"),value:match output.vrr { Some(false)=>t!("Off"), Some(true)=>t!("On"), None=>t!("Unknown") }.into()});
+            let value=match output.vrr { Some(false)=>t!("Off"), Some(true)=>t!("On"), None=>t!("Unknown") };
+            rows.push(Row::Info{label:format!("{name} · VRR"),value:if verified {value.into()} else {
+                format!("{value} ({})",t!("Not verified"))
+            }});
         }
     }
 }
@@ -2467,6 +2701,55 @@ mod refresh_subtitle_tests {
     }
 
     #[test]
+    fn w40_wake_output_edit_requires_exact_fresh_identity_observation_and_property() {
+        use display_ergonomics::live_output::{Identity,Output,Property};
+        let start=Instant::now();
+        let id=|serial:&str| Identity("HDMI-A-1".into(),["maker".into(),"model".into(),serial.into()]);
+        let output=|serial:&str,mode| Output{id:id(serial),mode:Some(mode),scale:Some(1.0),scale_filter:None,
+            rotation:Some("normal"),vrr:Some(false),vrr_capable:true};
+        let mode=(1920,1080,60000);
+        let mut cache=OutputCache{pending:false,at:Some(start),began:Some(start),wake_epoch:1,
+            outputs:vec![output("A123",mode)],notice:None};
+        let first=cache.observation(start,1,None).unwrap();
+        let old=OutputPropertyEdit{observation:first,id:id("A123"),mode,old:Property::Vrr(false),new:Property::Vrr(true)};
+        assert!(cache.accepts(&old,start,1,None));
+        assert!(!cache.accepts(&old,start,2,None));
+        assert!(!cache.accepts(&old,start+Duration::from_secs(7),1,None));
+        cache.pending=true;
+        assert!(cache.observation(start,1,None).is_none());
+        assert!(!cache.accepts(&old,start,1,None));
+        cache.pending=false;
+        let fresh=start+Duration::from_secs(1);
+        cache.wake_epoch=2;cache.at=Some(fresh);cache.began=Some(fresh);
+        cache.outputs.clear();
+        assert!(!cache.accepts(&old,fresh,2,None));
+        cache.outputs.push(output("B456",(2560,1440,120000)));
+        assert!(!cache.accepts(&old,fresh,2,None));
+        let second=cache.observation(fresh,2,Some(fresh)).unwrap();
+        let new=OutputPropertyEdit{observation:second,id:id("B456"),mode:(2560,1440,120000),
+            old:Property::Rotation("normal"),new:Property::Rotation("90")};
+        assert!(cache.accepts(&new,fresh,2,Some(fresh)));
+        assert!(!cache.accepts(&new,fresh,2,Some(fresh+Duration::from_millis(1))));
+        cache.outputs[0].rotation=Some("180");
+        assert!(!cache.accepts(&new,fresh,2,None));
+        cache.outputs[0].rotation=Some("normal");
+        cache.outputs.push(output("A123",mode));
+        assert!(!cache.accepts(&new,fresh,2,None),"duplicate connector is not a unique target");
+    }
+
+    #[test]
+    fn w40_refresh_waits_for_actual_current_readback() {
+        let request = panel_refresh::OdinRefreshRate::Hz120;
+        assert!(!panel_refresh_edit_ready(Some(request), true, Some("60.000 Hz")));
+        assert!(!panel_refresh_edit_ready(Some(request), false, None));
+        assert!(!panel_refresh_edit_ready(None, true, None));
+        assert!(panel_refresh_edit_ready(None, true, Some("120.000 Hz")));
+        // Unmanaged previews can still edit the saved preference without a
+        // fictitious live mode; no hardware is involved.
+        assert!(panel_refresh_edit_ready(None, false, None));
+    }
+
+    #[test]
     fn w11_refresh_note_does_not_render_a_request_as_current_or_saved() {
         let request = panel_refresh::OdinRefreshRate::Hz120;
         let note = panel_refresh_note("calibration", Some(request), Some("59.940 Hz"));
@@ -2495,7 +2778,7 @@ mod refresh_subtitle_tests {
 // Display settings schema, atomic-writer bridge and color disclosure labels.
 #[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
-pub(super) struct DisplayColorPersist {
+pub(in crate::bigpicture) struct DisplayColorPersist {
     pub(super) color_settings: color_pass::DisplayColorSettings,
     pub(super) night_mode: display_ergonomics::NightModeConfig,
 }
@@ -2503,74 +2786,93 @@ pub(super) struct DisplayColorPersist {
 pub(super) const DISPLAY_COLOR_FILENAME: &str = "display-color.json";
 
 pub(in crate::bigpicture) fn persist_display_color_parts(
-    color_settings: color_pass::DisplayColorSettings,
-    night_mode: display_ergonomics::NightModeConfig,
-) -> std::io::Result<()> {
+    expected: &DisplayColorPersist,
+    desired: &DisplayColorPersist,
+) -> std::io::Result<DisplayColorPersist> {
+    use std::io::{Error, ErrorKind};
     let path = client::store::config_dir().join(DISPLAY_COLOR_FILENAME);
-    let data = DisplayColorPersist {
-        color_settings,
-        night_mode,
-    };
-    save_display_color_to_path(&path, &data)?;
-    let observed: DisplayColorPersist = serde_json::from_slice(&std::fs::read(&path)?)
-        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
-    let mut expected = data;
-    expected.color_settings = expected.color_settings.sanitized();
-    expected.night_mode.color_temp_kelvin = expected.night_mode.clamped_kelvin();
-    if observed == expected { Ok(()) } else {
-        Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "display color preference readback differed"))
+    let color_changed = expected.color_settings != desired.color_settings;
+    if color_changed {
+        // A slider or preset derives its meaning from the full color choice,
+        // not just from the numeric leaf that the field writer would change.
+        let current = read_display_color_from_path(&path)?.color_settings;
+        if current != expected.color_settings && current != desired.color_settings {
+            return Err(Error::new(ErrorKind::WouldBlock, "display color basis changed"));
+        }
     }
+    let observed = display_ergonomics::persist_preference_fields(&path, expected, desired, DisplayColorPersist::default())?;
+    if color_changed && observed.color_settings.sanitized() != desired.color_settings {
+        return Err(Error::new(ErrorKind::WouldBlock, "display color basis not confirmed"));
+    }
+    Ok(observed)
 }
 
-/// The live display setting is already applied. Only persistence changes the notice.
-pub(in crate::bigpicture) fn report_display_color_save(result: std::io::Result<()>, actions: &mut Vec<Action>) -> bool {
-    if let Err(err) = result {
-        tracing::warn!(kind = ?err.kind(), "failed to persist display color and night mode settings");
-        actions.push(Action::Toast(t!("Settings applied for this session, but failed to save to disk.").into()));
-        return false;
+pub(in crate::bigpicture) fn report_display_color_save(result: std::io::Result<bool>, actions: &mut Vec<Action>) -> bool {
+    match result {
+        Ok(changed) => changed,
+        Err(error) => {
+            display_save_error(actions, t!("Could not save display settings."), error);
+            false
+        }
     }
-    true
 }
 
 #[test]
 fn display_color_parts_returns_io_failure_and_emits_one_toast() {
-    // The preview root is process-wide. Run only this case in a child so no
-    // other test or real profile can see the fixture, on Windows or Unix.
-    const CHILD: &str = "AURORA_DISPLAY_COLOR_SAVE_TEST_CHILD";
-    if std::env::var_os(CHILD).is_none() {
-        let name = concat!(module_path!(), "::display_color_parts_returns_io_failure_and_emits_one_toast");
-        let name = name.split_once("::").unwrap().1; // libtest omits the crate name
-        let child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", name, "--test-threads=1"]).env(CHILD, "1").output().unwrap();
-        let stdout = String::from_utf8_lossy(&child.stdout);
-        assert!(child.status.success() && stdout.contains("1 passed"),
-            "isolated test did not pass: {stdout} {}", String::from_utf8_lossy(&child.stderr));
-        return;
-    }
-    let profile = client::store::begin_demo_preview(["--demo", "--no-local", "--no-auto-login"])
-        .unwrap().expect("isolated preview profile");
-    assert_eq!(client::store::config_dir(), profile.path());
-    let path = profile.path().join(DISPLAY_COLOR_FILENAME);
+    COLOR_PREFERENCE_RECEIPT.set(None);
+    NIGHT_PREFERENCE_RECEIPT.set(None);
+    let ctx = egui::Context::default();
+    let mut settings = SettingsState::default();
     let mut actions = Vec::new();
-    let mut color = color_pass::DisplayColorSettings::default();
-    let mut night = display_ergonomics::NightModeConfig::default();
-    assert!(report_display_color_save(persist_display_color_parts(color, night), &mut actions));
-    assert!(actions.is_empty());
-    let previous = std::fs::read(&path).unwrap();
-
-    // An existing directory at the atomic writer's next temporary filename fails
-    // even as root / Administrator and never truncates the prior good config.
-    std::fs::create_dir(path.with_extension(format!("{}.1.tmp", std::process::id()))).unwrap();
-    color.set_temperature_k(4200);
-    night.enabled = true;
-    let write = persist_display_color_parts(color, night);
-    assert!(write.is_err());
-    assert!(!report_display_color_save(write, &mut actions));
+    let painted = settings.color_edit_witness();
+    let failure = commit_confirmed_color(&mut settings, &ctx, painted, |color| color.set_temperature_k(4200),
+        |_, _| Err(std::io::ErrorKind::PermissionDenied.into()));
+    assert_eq!(failure.as_ref().unwrap_err().kind(), std::io::ErrorKind::PermissionDenied);
+    assert!(!report_display_color_save(failure, &mut actions));
     assert!(matches!(actions.as_slice(), [Action::Toast(message)]
-        if message == t!("Settings applied for this session, but failed to save to disk.")));
-    assert_eq!(std::fs::read(path).unwrap(), previous);
-    assert_eq!(color.temperature_k, 4200);
-    assert!(night.enabled);
+        if message == t!("Could not save display settings.")));
+    assert_eq!(settings.color_edit_witness(), painted);
+}
+
+#[test]
+fn w40_two_color_surfaces_share_confirmed_result_and_refuse_old_replays() {
+    use color_pass::ColorPreset;
+    COLOR_PREFERENCE_RECEIPT.set(None);
+    NIGHT_PREFERENCE_RECEIPT.set(None);
+    let launcher_ctx = egui::Context::default();
+    let drawer_ctx = egui::Context::default();
+    let mut launcher = SettingsState::default();
+    let mut drawer = SettingsState::default();
+    let old = launcher.color_edit_witness();
+    let mut disk = launcher.committed_display_snapshot();
+    disk.night_mode.color_temp_kelvin = 4600;
+    let mut raw = serde_json::to_value(disk).unwrap();
+    raw["future_field"] = serde_json::json!(7);
+    let mut persist = |from: &DisplayColorPersist, to: &DisplayColorPersist| {
+        disk = display_ergonomics::merge_preference_fields(from, to, &disk, &mut raw)?;
+        Ok(disk)
+    };
+    assert!(commit_confirmed_color(&mut drawer, &drawer_ctx, old, |c| c.apply_preset(ColorPreset::Boosted),
+        &mut persist).unwrap());
+    let boosted = launcher.color_edit_witness();
+    assert_eq!(boosted.settings.preset, ColorPreset::Boosted);
+    assert_eq!(launcher.night_mode_config().color_temp_kelvin, 4600);
+    assert!(commit_confirmed_color(&mut launcher, &launcher_ctx, boosted, |c| c.apply_preset(ColorPreset::Native),
+        &mut persist).unwrap());
+    let confirmed = drawer.color_edit_witness();
+    assert_eq!(confirmed.settings, old.settings);
+    assert_ne!(confirmed.revision, old.revision);
+    let stale = commit_confirmed_color(&mut drawer, &drawer_ctx, old, |c| c.set_vibrancy(1.4),
+        |_, _| panic!("ABA must not reach persistence"));
+    assert_eq!(stale.unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    let mismatched = commit_confirmed_color(&mut drawer, &drawer_ctx, confirmed, |c| c.set_temperature_k(4100),
+        |from, _| Ok(*from));
+    assert_eq!(mismatched.unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    assert_eq!(launcher.color_edit_witness(), confirmed);
+    assert_eq!(raw["future_field"], 7);
+    assert_eq!(disk.night_mode.color_temp_kelvin, 4600);
+    COLOR_PREFERENCE_RECEIPT.set(None);
+    NIGHT_PREFERENCE_RECEIPT.set(None);
 }
 
 const DISPLAY_VIBRANCY_STEPS: [f32; 16] = [
@@ -2639,13 +2941,52 @@ impl SettingsState {
 
     fn committed_display_snapshot(&self) -> DisplayColorPersist {
         DisplayColorPersist {
-            color_settings: self.color_engine.settings.sanitized(),
+            color_settings: self.color_settings().sanitized(),
             night_mode: self.night_mode_config(),
         }
     }
 
     pub(in crate::bigpicture) fn color_settings(&self) -> color_pass::DisplayColorSettings {
-        self.color_engine.settings
+        current_color_receipt().map_or(self.color_engine.settings, |p| p.settings)
+    }
+
+    fn color_edit_witness(&self) -> ColorEditWitness {
+        current_color_receipt().unwrap_or(ColorEditWitness {
+            settings: self.color_engine.settings.sanitized(),
+            profile: client::store::preview_root(),
+            revision: 0,
+        })
+    }
+
+    pub(in crate::bigpicture) fn qam_color_preference(&mut self, ctx: &egui::Context)
+        -> (ColorEditWitness, Option<&'static str>)
+    {
+        ensure_display_color_loaded(self, ctx);
+        refresh_display_feedback(ctx);
+        let notice = hdr_guard_notice(self.color_engine.hdr_guard)
+            .or_else(|| if self.display_feedback_unknown() { Some(t!("Unavailable")) }
+                else { self.display_hdr_protected().then_some(t!("Display color adjustment is paused to preserve HDR color.")) });
+        (self.color_edit_witness(), notice)
+    }
+
+    pub(in crate::bigpicture) fn edit_confirmed_color(
+        &mut self, ctx: &egui::Context, actions: &mut Vec<Action>, painted: ColorEditWitness,
+        edit: impl FnOnce(&mut color_pass::DisplayColorSettings),
+    ) -> bool {
+        // Same broker/HDR guard and exact-byte field CAS used by Settings.
+        refresh_display_feedback(ctx);
+        let result = commit_confirmed_color(self, ctx, painted, edit, super::persist_display_color_parts);
+        if result.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::WouldBlock)
+            && self.color_edit_witness() == painted
+            && let Ok(observed) = read_display_color_from_path(&client::store::config_dir().join(DISPLAY_COLOR_FILENAME))
+        {
+            // A rejected edit is never retried or published as a draft.
+            // Refresh from the observed preference so the next fresh input
+            // can be based on what is actually stored.
+            publish_display_readback(self, ctx, observed);
+            ctx.request_repaint();
+        }
+        super::report_display_color_save(result, actions)
     }
 
     pub(in crate::bigpicture) fn night_mode_config(&self) -> display_ergonomics::NightModeConfig {
@@ -2786,13 +3127,8 @@ impl SettingsState {
         refresh_display_feedback(ctx);
         let text_pct = self.ensure_accessibility_loaded().ui_text_scale_pct;
         super::super::steam_ui::settings_paint::publish_native_text_scale(ctx, text_pct);
-        if let Some(eng) = ctx.data(|d| {
-            d.get_temp::<color_pass::DisplayColorEngine>(Id::unique("aurora_display_color_engine"))
-        }) && eng != self.color_engine
-        {
-            self.color_engine = eng;
-        }
-
+        // No viewport-local draft or stale runtime guard may replace the
+        // confirmed global preference.
         let feedback = scoped_output_feedback();
         let hdr_or_auto_hdr_active = hdr_feedback_protected(feedback, self.independent_display_hdr_protection(),
             color_pass::live_output_hdr_active());
