@@ -1511,7 +1511,7 @@ impl Queued {
             Command::CloudSettings { disabled, steam_root } => inbox.issue_at(None, true, disabled, steam_root.as_deref()),
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             Command::LaunchSelected { .. } => inbox.revision(),
-            Command::CloudSync { .. } | Command::CloudDelete { .. } | Command::ReviewCloudChoice { .. } | Command::PlayWithoutCloudChoice { .. }
+            Command::CloudSync { .. } | Command::CheckCloudCopy { .. } | Command::CloudDelete { .. } | Command::ReviewCloudChoice { .. } | Command::PlayWithoutCloudChoice { .. }
             | Command::Launch { .. } | Command::LaunchWithoutCloud { .. } => inbox.revision(),
             _ => 0,
         };
@@ -1521,7 +1521,7 @@ impl Queued {
         } else if matches!(command,
             Command::LaunchSelected { .. } | Command::Launch { .. } | Command::LaunchWithoutCloud { .. } | Command::CloudSync { then_launch: Some(_), .. }
                 | Command::ReviewCloudChoice { then_launch: Some(_), .. } | Command::PlayWithoutCloudChoice { .. }
-            | Command::CancelLaunch { .. } | Command::AbortPendingLaunch(_) | Command::StopGame { .. }
+            | Command::CancelLaunch { .. } | Command::AbortPendingLaunch { .. } | Command::StopGame { .. }
         ) { odin_stop::order() } else { 0 };
         #[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
         let issued = 0u64;
@@ -3759,18 +3759,30 @@ impl Handoffs {
     }
 
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-    fn cancel_launch(&mut self, preparations: &mut odin_stop::Preparations, app_id: AppId, issued: u64) -> Option<u64> {
-        if self.pending.get(&app_id).is_some_and(|p| p.opened == 0 || issued <= p.opened) {
+    fn cancel_launch(
+        &mut self, preparations: &mut odin_stop::Preparations, original: crate::LaunchScope,
+        current: crate::LaunchScope, running: bool, issued: u64,
+    ) -> Option<u64> {
+        let app_id = original.app_id;
+        if running || original.owner == 0 || original.login_epoch == 0 || app_id == 0
+            || original.turn == 0 || !original.same_turn(&current)
+            || preparations.turn(app_id) != Some(original.turn)
+            || !preparations.accepts_abort(app_id, original.turn, issued)
+        {
+            // A dialog without the original live preparation is not permission
+            // to retire some other turn's dialog, worker or cloud continuation.
             return None;
         }
-        // A legitimate pending dialog may have outlived its preparation.
-        // Retire only this dialog in that case, without touching a worker.
-        if preparations.turn(app_id).is_none() {
-            self.cancel(app_id);
+        // Like the command, the dialog must have been issued during this
+        // preparation, not left behind by an earlier turn for the same app.
+        let dialog = self.pending.get(&app_id)
+            .filter(|p| preparations.accepts_abort(app_id, original.turn, p.opened));
+        if dialog.is_some_and(|p| issued <= p.opened) {
             return None;
         }
+        let retire_dialog = dialog.is_some();
         let turn = preparations.cancel(app_id, issued)?;
-        self.cancel(app_id);
+        if retire_dialog { self.cancel(app_id); }
         Some(turn)
     }
 
@@ -3782,7 +3794,7 @@ impl Handoffs {
 
 #[cfg(test)]
 #[test]
-fn w113_handoff_replacement_rejects_older_cancel_but_allows_current_dialog_without_worker() {
+fn w20_handoff_cancel_rejects_stale_scope_and_order_without_mutation() {
     let mut q = Handoffs::default();
     let mut preparations = odin_stop::Preparations::default();
     let request = |q: &mut Handoffs| {
@@ -3797,23 +3809,145 @@ fn w113_handoff_replacement_rejects_older_cancel_but_allows_current_dialog_witho
     preparations.begin(42, 17, odin_stop::order());
     let between = odin_stop::order();
     let current = request(&mut q);
+    let a = crate::LaunchScope { owner: 7, login_epoch: 11, app_id: 42, turn: 17,
+        phase: crate::LaunchPhase::Prepare };
+    let advanced = crate::LaunchScope { phase: crate::LaunchPhase::Spawn, ..a };
     for stale in [0, old_cancel, between] {
-        assert_eq!(q.cancel_launch(&mut preparations, 42, stale), None);
+        assert_eq!(q.cancel_launch(&mut preparations, a, advanced, false, stale), None);
+    }
+    for wrong in [
+        crate::LaunchScope { owner: 3, ..a },
+        crate::LaunchScope { login_epoch: 10, ..a },
+        crate::LaunchScope { app_id: 43, ..a },
+        crate::LaunchScope { turn: 16, ..a },
+    ] {
+        assert_eq!(q.cancel_launch(&mut preparations, wrong, advanced, false, odin_stop::order()), None);
+    }
+    assert_eq!(q.cancel_launch(&mut preparations, a, advanced, true, odin_stop::order()), None);
+    assert_eq!(preparations.turn(42), Some(17));
+    assert_eq!(q.pending[&42].id, current);
+    assert!(!q.is_retired(current));
+    let issued = odin_stop::order();
+    assert_eq!(q.cancel_launch(&mut preparations, a, advanced, false, issued), Some(17));
+    assert_eq!(q.cancel_launch(&mut preparations, a, advanced, false, issued), None);
+    assert!(q.is_retired(current));
+    let without_worker = request(&mut q);
+    assert_eq!(q.cancel_launch(&mut preparations, a, advanced, false, odin_stop::order()), None);
+    assert_eq!(q.pending[&42].id, without_worker);
+    assert!(!q.is_retired(without_worker));
+    preparations.begin(42, 18, odin_stop::order());
+    let b = crate::LaunchScope { turn: 18, ..a };
+    assert_eq!(q.cancel_launch(&mut preparations, a, b, false, odin_stop::order()), None);
+    assert_eq!(q.pending[&42].id, without_worker);
+    assert_eq!(preparations.turn(42), Some(18));
+    assert_eq!(q.cancel_launch(&mut preparations, b, b, false, odin_stop::order()), Some(18));
+    assert_eq!(q.pending[&42].id, without_worker);
+    assert!(!q.is_retired(without_worker));
+}
+
+#[cfg(test)]
+#[test]
+fn w113_handoff_replacement_rejects_older_cancel_but_allows_current_dialog_without_worker() {
+    let mut q = Handoffs::default();
+    let mut preparations = odin_stop::Preparations::default();
+    let request = |q: &mut Handoffs| {
+        let Some(Event::SteamHandoffRequested { request_id, .. }) = q.request(
+            42,
+            std::path::Path::new("/games"),
+            &crate::LaunchArgs::default(),
+            "fixture",
+            false,
+        ) else {
+            panic!("expected pending handoff");
+        };
+        request_id
+    };
+
+    let prior = request(&mut q);
+    let old_cancel = odin_stop::order();
+    let (status, launch) = q.answer_with_status(42, prior, false);
+    assert_eq!(status, HandoffAnswerStatus::Accepted { allow: false });
+    assert!(launch.is_none() && q.is_retired(prior) && q.is_empty());
+
+    preparations.begin(42, 17, odin_stop::order());
+    let between = odin_stop::order();
+    let current = request(&mut q);
+    let scope = crate::LaunchScope {
+        owner: 7,
+        login_epoch: 11,
+        app_id: 42,
+        turn: 17,
+        phase: crate::LaunchPhase::Prepare,
+    };
+    let advanced = crate::LaunchScope {
+        phase: crate::LaunchPhase::Spawn,
+        ..scope
+    };
+    for stale in [0, old_cancel, between] {
+        assert_eq!(
+            q.cancel_launch(&mut preparations, scope, advanced, false, stale),
+            None
+        );
         assert_eq!(preparations.turn(42), Some(17));
         assert_eq!(q.pending[&42].id, current);
         assert!(!q.is_retired(current));
     }
-    assert_eq!(q.cancel_launch(&mut preparations, 42, odin_stop::order()), Some(17));
-    assert!(q.is_retired(current));
+    let (status, launch) = q.answer_with_status(42, prior, false);
+    assert_eq!(status, HandoffAnswerStatus::DuplicateOrExpired);
+    assert!(launch.is_none());
+    assert_eq!(q.pending[&42].id, current);
+
+    let issued = odin_stop::order();
+    assert_eq!(
+        q.cancel_launch(&mut preparations, scope, advanced, false, issued),
+        Some(17)
+    );
+    assert_eq!(preparations.turn(42), None);
+    assert!(q.is_retired(current) && q.is_empty());
+
+    // W20 separated generic launch cancellation from the exact dialog answer:
+    // without a live preparation, even a newly issued CancelLaunch grants no
+    // cancellation authority, while the current dialog's explicit decline
+    // still works through the same reducer used by ResolveSteamHandoff.
     let without_worker = request(&mut q);
-    assert_eq!(q.cancel_launch(&mut preparations, 42, old_cancel), None);
+    for stale in [old_cancel, issued, odin_stop::order()] {
+        assert_eq!(
+            q.cancel_launch(&mut preparations, scope, advanced, false, stale),
+            None
+        );
+        assert_eq!(preparations.turn(42), None);
+        assert_eq!(q.pending[&42].id, without_worker);
+        assert!(!q.is_retired(without_worker));
+    }
+    let (status, launch) = q.answer_with_status(42, current, false);
+    assert_eq!(status, HandoffAnswerStatus::DuplicateOrExpired);
+    assert!(launch.is_none());
     assert_eq!(q.pending[&42].id, without_worker);
-    assert_eq!(q.cancel_launch(&mut preparations, 42, odin_stop::order()), None);
-    assert!(q.is_retired(without_worker));
-    assert!(q.is_empty());
+    let (status, launch) = q.answer_with_status(42, without_worker, false);
+    assert_eq!(status, HandoffAnswerStatus::Accepted { allow: false });
+    assert!(launch.is_none() && q.is_retired(without_worker) && q.is_empty());
+    assert_eq!(preparations.turn(42), None);
+    let (status, launch) = q.answer_with_status(42, without_worker, true);
+    assert_eq!(status, HandoffAnswerStatus::DuplicateOrExpired);
+    assert!(launch.is_none());
+
     preparations.begin(42, 18, odin_stop::order());
-    assert_eq!(q.cancel_launch(&mut preparations, 42, old_cancel), None);
-    assert_eq!(q.cancel_launch(&mut preparations, 42, odin_stop::order()), Some(18));
+    let next = crate::LaunchScope { turn: 18, ..scope };
+    assert_eq!(
+        q.cancel_launch(&mut preparations, scope, next, false, odin_stop::order()),
+        None
+    );
+    assert_eq!(
+        q.cancel_launch(&mut preparations, next, next, false, old_cancel),
+        None
+    );
+    assert_eq!(preparations.turn(42), Some(18));
+    assert_eq!(
+        q.cancel_launch(&mut preparations, next, next, false, odin_stop::order()),
+        Some(18)
+    );
+    assert_eq!(preparations.turn(42), None);
+    assert!(q.is_empty());
 }
 
 #[cfg(test)]
@@ -3944,6 +4078,8 @@ enum CloudUpdate {
         login_epoch: u64,
         read: u64,
         applied_limit: Option<u64>,
+        source: Option<crate::CloudReportSource>,
+        request: Option<(crate::CloudReportSource, u64)>,
         permit: cloud_policy::Permit,
         guard: CloudGuard,
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -4208,7 +4344,8 @@ struct Online {
     steam_root_owner: Option<SteamId>,
     auto_cloud: cloud_policy::Policy,
     cloud_tx: mpsc::UnboundedSender<CloudUpdate>,
-    cloud_active: HashMap<AppId, Option<u64>>,
+    cloud_active: HashMap<AppId, (u64, Option<u64>)>,
+    cloud_review_sources: HashMap<AppId, crate::CloudReportSource>,
     // Actor-issued report identity and exact held launch authority, never inferred from AppID.
     cloud_review_origins: HashMap<AppId, (std::sync::Arc<()>, Option<crate::LaunchScope>, std::path::PathBuf, Option<crate::LaunchArgs>)>,
     cloud_choices: HashMap<AppId, (crate::CloudChoiceTicket, Option<crate::LaunchScope>)>,
@@ -6458,6 +6595,26 @@ fn quiet_events() -> (mpsc::UnboundedSender<Packet>, net::connection::Events) {
     mpsc::unbounded_channel()
 }
 
+// This classification applies only to CLIENT_LOGGED_OFF after logon.
+fn logged_on_cm_end(code: i32) -> Ended {
+    const BUSY: i32 = 10;
+    if matches!(code, 3 | BUSY | 16 | eresult::SERVICE_UNAVAILABLE | eresult::TRY_ANOTHER_CM) {
+        Ended::Dropped
+    } else {
+        Ended::Logout(eresult::describe(code, ""))
+    }
+}
+
+#[test]
+fn w20_logged_on_cm_busy_reconnects_without_resurrecting_terminated_logons() {
+    for code in [3, 10, 16, eresult::SERVICE_UNAVAILABLE, eresult::TRY_ANOTHER_CM] {
+        assert!(matches!(logged_on_cm_end(code), Ended::Dropped));
+    }
+    for code in [6, 34, 26] { // Signed-out/replaced, and revoked.
+        assert!(matches!(logged_on_cm_end(code), Ended::Logout(_)));
+    }
+}
+
 /// How a server message ends the session.
 enum Ended {
     /// Signed out for good (logged off, replaced): back to sign-in.
@@ -6551,6 +6708,7 @@ async fn online(
         auto_cloud: cmds.cloud.login(me),
         cloud_tx,
         cloud_active: HashMap::new(),
+        cloud_review_sources: HashMap::new(),
         cloud_review_origins: HashMap::new(),
         cloud_choices: HashMap::new(),
         download_settings_seen: [0; 2],
@@ -7702,7 +7860,7 @@ async fn online(
                         && !st.running.contains_key(&scope.app_id);
                     let idle_holder = st.cloud_review_origins.get(&scope.app_id)
                         .is_some_and(|(_, origin, _, _)| *origin == Some(scope)) && st.cloud_reviews.contains_key(&scope.app_id);
-                    let active = st.cloud_active.get(&scope.app_id) == Some(&Some(scope.turn))
+                    let active = st.cloud_active.get(&scope.app_id).is_some_and(|(_, turn)| *turn == Some(scope.turn))
                         && !st.cloud_choices.contains_key(&scope.app_id); // Typed receipts have their own revocation path.
                     if current && (idle_holder || active) {
                         st.cloud_review_origins.remove(&scope.app_id);
@@ -7908,6 +8066,27 @@ async fn online(
                         st.flush_cloud(sink);
                     }
                 }
+                Some(Command::CheckCloudCopy { source, request }) => {
+                    let app_id = source.app_id();
+                    let target = (request != 0 && st.link == Link::Online
+                        && source.is_owner(st.me, st.launch_epoch) && source.still_current())
+                        .then(|| st.cloud_target_any(app_id, source.install_dir())).flatten();
+                    let Some((target, permit)) = target.zip(st.auto_cloud.manual_at(cloud_revision)) else {
+                        sink(Event::CloudSourceReadRejected { source, request, busy: false });
+                        continue;
+                    };
+                    if st.cloud_active.contains_key(&app_id) || st.cloud_target_busy(app_id, source.install_dir()) {
+                        sink(Event::CloudSourceReadRejected { source, request, busy: true });
+                        continue;
+                    }
+                    let Ok(guard) = cloud_lock(st.me, app_id).try_lock_owned() else {
+                        sink(Event::CloudSourceReadRejected { source, request, busy: true });
+                        continue;
+                    };
+                    st.start_cloud_read(target, permit, guard,
+                        CloudWork::Sync(crate::cloud::Mode::Check, Vec::new(), Vec::new(), None),
+                        None, Some((source, request)), sink);
+                }
                 Some(Command::CloudSync { app_id, install_dir, mode, keep_local, keep_cloud, then_launch }) => {
                     // The conflict dialog can stay open across a card swap.
                     // Recheck before touching the chosen copy's saves.
@@ -7966,12 +8145,15 @@ async fn online(
                     }
                 }
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                Some(Command::AbortPendingLaunch(ticket)) => {
+                Some(Command::AbortPendingLaunch { scope, ticket }) => {
                     let app_id = ticket.app;
-                    // The launch may have completed while B was queued. Never
-                    // convert that race, a stale popup or another login to Stop.
+                    // Retain the process ticket and require its original turn.
+                    // A late Back is not consent to terminate a replacement or Stop.
                     let Some(worker) = st.stop_flags.get(&app_id) else { continue };
-                    if !ticket.matches(app_id, st.me) || !ticket.run.ptr_eq(&std::sync::Arc::downgrade(worker)) {
+                    if scope.turn == 0 || scope.login_epoch == 0
+                        || !scope.same_turn(&st.launch_scope(app_id, crate::LaunchPhase::Spawn))
+                        || !ticket.matches(app_id, st.me) || !ticket.run.ptr_eq(&std::sync::Arc::downgrade(worker))
+                    {
                         continue;
                     }
                     if abort.as_ref().is_some_and(|a| a.current(app_id, st.me, st.cloud_turn, Some(worker))) {
@@ -7997,10 +8179,12 @@ async fn online(
                     sink(Event::LaunchAbortStatus { app_id, status: crate::LaunchAbortStatus::Waiting });
                 }
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                Some(Command::CancelLaunch { app_id } | Command::StopGame { app_id })
-                    if !st.stop_routes.contains_key(&app_id) =>
-                {
-                    let Some(turn) = st.handoffs.cancel_launch(&mut preparations, app_id, issued) else { continue };
+                Some(Command::CancelLaunch { scope }) => {
+                    let app_id = scope.app_id;
+                    let current = st.launch_scope(app_id, crate::LaunchPhase::Spawn);
+                    let running = st.playing == Some(app_id) || st.stop_routes.contains_key(&app_id);
+                    let Some(turn) = st.handoffs.cancel_launch(&mut preparations, scope, current, running, issued)
+                        else { continue };
                     // Revoke only this launch tail. Background installs and sync
                     // must settle normally. Skipping shaders alone still plays.
                     if let Some(job) = st.odin_shader_jobs.get(&app_id).filter(|job| job.ticket.scope.turn == turn) {
@@ -8011,22 +8195,18 @@ async fn online(
                         // Observation only: never signal an unconfirmed child.
                         flag.store(true, std::sync::atomic::Ordering::Release);
                     }
-                    if st.cloud_turn == turn {
-                        st.launch_receipt(app_id, crate::LaunchPhase::Spawn, crate::LaunchOutcome::Cancelled, sink);
-                    }
+                    // The preparation was consumed above. A duplicate cannot
+                    // emit another terminal receipt or revoke the next turn.
+                    sink(Event::LaunchScoped { scope: current, outcome: crate::LaunchOutcome::Cancelled });
                     sink(Event::LaunchCancelled { app_id });
-                    if st.cloud_turn == turn {
-                        st.cloud_turn += 1; // invalidate Workshop and held Cloud launch
-                        let message = if pending {
-                            "Launch cancelled. Close any open game window before trying again."
-                        } else {
-                            "Game launch cancelled."
-                        };
-                        sink(Event::Error(message.into()));
-                    }
+                    st.cloud_turn = st.cloud_turn.wrapping_add(1);
+                    let message = if pending {
+                        "Launch cancelled. Close any open game window before trying again."
+                    } else {
+                        "Game launch cancelled."
+                    };
+                    sink(Event::Error(message.into()));
                 }
-                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                Some(Command::CancelLaunch { .. }) => {} // a late Cancel is never Stop
                 Some(Command::StopGame { app_id }) => {
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                     {
@@ -10373,10 +10553,7 @@ impl Online {
             emsg::CLIENT_LOGGED_OFF => {
                 let off: CMsgClientLoggedOff = p.body()?;
                 // Maintenance or a busy server: reconnect instead of signing out.
-                if matches!(off.eresult(), 3 | 16 | eresult::SERVICE_UNAVAILABLE | eresult::TRY_ANOTHER_CM) {
-                    return Ok(Some(Ended::Dropped));
-                }
-                return Ok(Some(Ended::Logout(eresult::describe(off.eresult(), ""))));
+                return Ok(Some(logged_on_cm_end(off.eresult())));
             }
             other => sink(Event::Unhandled { emsg: other, name: emsg::name(other) }),
         }
@@ -13495,7 +13672,7 @@ impl Online {
         self.review_scope = Default::default();
         self.wishlist = Default::default();
         reset_cloud_transport_on_link_transition(&mut self.auto_cloud, &mut self.cloud_reviews, false);
-        for (app_id, turn) in std::mem::take(&mut self.cloud_active) {
+        for (app_id, (_, turn)) in std::mem::take(&mut self.cloud_active) {
             self.cancel_cloud(app_id, turn, sink);
         }
         if self.cache_dirty {
@@ -13830,6 +14007,8 @@ impl Online {
             && !self.cloud_choices.contains_key(&app_id) && !self.cloud_active.contains_key(&app_id)
             && self.cloud_reviews.contains_key(&app_id)
             && then_launch == ticket.origin().is_some()
+            && (then_launch || self.cloud_review_sources.get(&app_id)
+                .is_none_or(|source| source.install_dir() == dir && source.still_current()))
             && self.cloud_review_origins.get(&app_id).is_some_and(|(key, holder, installed, held_args)|
                 installed.as_path() == dir && then_launch == held_args.is_some()
                     && ticket.exact_report(key) && *holder == ticket.origin()
@@ -13839,6 +14018,7 @@ impl Online {
 
     fn retire_cloud_choices(&mut self, sink: &Sink) {
         self.cloud_review_origins.clear();
+        self.cloud_review_sources.clear();
         for (_, (ticket, _)) in self.cloud_choices.drain() {
             if ticket.revoked() { continue; }
             let _ = ticket.revoke();
@@ -13851,6 +14031,14 @@ impl Online {
     fn start_cloud(
         &mut self, target: crate::cloud::Target, permit: cloud_policy::Permit, guard: CloudGuard,
         work: CloudWork, then_launch: Option<crate::LaunchArgs>, sink: &Sink,
+    ) {
+        self.start_cloud_read(target, permit, guard, work, then_launch, None, sink);
+    }
+
+    fn start_cloud_read(
+        &mut self, target: crate::cloud::Target, permit: cloud_policy::Permit, guard: CloudGuard,
+        work: CloudWork, then_launch: Option<crate::LaunchArgs>,
+        request: Option<(crate::CloudReportSource, u64)>, sink: &Sink,
     ) {
         let app_id = target.app_id;
         // Every new scan retires the preceding report. A queued decision
@@ -13880,14 +14068,15 @@ impl Online {
             Some(files)
         };
         self.cloud_review_origins.remove(&app_id);
+        let choice_source = self.cloud_review_sources.remove(&app_id).filter(|_| choice.is_some());
         let mut review = crate::cloud::Review::new(&target, self.cloud_reviews.remove(&app_id), receipt);
-        self.cloud_active.insert(app_id, then_launch.as_ref().map(|_| self.cloud_turn));
+        self.cloud_report_read = self.cloud_report_read.wrapping_add(1).max(1);
+        let (owner, login_epoch, read) = (self.me, self.launch_epoch, self.cloud_report_read);
+        self.cloud_active.insert(app_id, (read, then_launch.as_ref().map(|_| self.cloud_turn)));
         if then_launch.is_some() {
             self.launch_receipt(app_id, crate::LaunchPhase::Cloud, crate::LaunchOutcome::Advanced, sink);
         }
         sink(Event::CloudSyncing { app_id });
-        self.cloud_report_read = self.cloud_report_read.wrapping_add(1).max(1);
-        let (owner, login_epoch, read) = (self.me, self.launch_epoch, self.cloud_report_read);
         sink(Event::CloudQuotaReadStarted { owner, epoch: login_epoch, app_id, read });
         let (conn, tx, generation) = (self.conn.clone(), self.cloud_tx.clone(), self.generation);
         let progress_sink = sink.clone();
@@ -13898,7 +14087,12 @@ impl Online {
                 if files.as_ref().is_some_and(|copy| !copy.matches(&target.install_dir)) { return false; }
                 permit.valid()
             };
-            let started = valid() && choice.as_ref().is_none_or(|ticket| ticket.begin_io());
+            let observed = (crate::STANDALONE_ARM || request.is_some())
+                .then(|| crate::CloudReportSource::capture(target.steam_id, login_epoch, app_id, &target.install_dir))
+                .flatten().filter(crate::CloudReportSource::still_current);
+            let source_admitted = request.as_ref().is_none_or(|(source, _)| observed.as_ref() == Some(source))
+                && choice_source.as_ref().is_none_or(|source| observed.as_ref() == Some(source));
+            let started = source_admitted && valid() && choice.as_ref().is_none_or(|ticket| ticket.begin_io());
             if started && let Some(ticket) = &choice && ticket.origin().is_none() {
                 // Manual cloud writes cannot be cancelled after entering this boundary.
                 progress_sink(Event::CloudChoiceReceipt { ticket: ticket.clone(), status: crate::CloudChoiceStatus::Irrevocable });
@@ -13937,8 +14131,9 @@ impl Online {
                     }
                 }
             };
+            let source = observed.filter(|source| started && source.still_current());
             let _ = tx.send(CloudUpdate::Finished {
-                generation, owner, login_epoch, read, applied_limit, permit, guard,
+                generation, owner, login_epoch, read, applied_limit, source, request, permit, guard,
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 files,
                 dir: target.install_dir, report, claim, review, work, then_launch, choice,
@@ -13968,7 +14163,7 @@ impl Online {
 
     fn finish_cloud(&mut self, update: CloudUpdate, sink: &Sink) -> Option<(AppId, std::path::PathBuf, crate::LaunchArgs)> {
         use crate::cloud::Mode;
-        let CloudUpdate::Finished { generation, owner, login_epoch, read, applied_limit, permit, guard,
+        let CloudUpdate::Finished { generation, owner, login_epoch, read, applied_limit, source, request, permit, guard,
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             files,
             dir, mut report, claim, review, work, then_launch, choice } = update else {
@@ -13988,9 +14183,11 @@ impl Online {
         { return None; }
         let app_id = report.app_id;
         let current_choice = self.cloud_choices.get(&app_id).map(|(ticket, _)| ticket);
-        if current_choice != choice.as_ref() { return None; }
+        if current_choice != choice.as_ref()
+            || !self.cloud_active.get(&app_id).is_some_and(|(active, _)| *active == read)
+        { return None; }
         let accepted = self.cloud_choices.remove(&app_id);
-        let turn = self.cloud_active.remove(&app_id)?;
+        let (_, turn) = self.cloud_active.remove(&app_id)?;
         if !permit.valid() {
             let reason = permit.interruption_issue().interruption_reason();
             if let Some((ticket, _)) = accepted {
@@ -13999,7 +14196,15 @@ impl Online {
                 ticket.finish();
             }
             self.cancel_cloud_with_reason(app_id, turn, reason, sink);
+            if let Some((source, request)) = request {
+                sink(Event::CloudSourceReadRejected { source, request, busy: false });
+            }
             return None;
+        }
+        let source = source.filter(|source| source.is_owner(owner, login_epoch)
+            && source.app_id() == app_id && source.install_dir() == dir.as_path() && source.still_current());
+        if request.as_ref().is_some_and(|(asked, _)| source.as_ref() != Some(asked)) {
+            report.errors.push((String::new(), "The selected installed copy changed during Steam Cloud work.".into()));
         }
         let cancelled = choice.as_ref().is_some_and(|ticket| ticket.revoked());
         let launch = then_launch.filter(|_| !cancelled && turn == Some(self.cloud_turn) && !self.running.contains_key(&app_id));
@@ -14058,12 +14263,23 @@ impl Online {
         if let Some(key) = report.review.as_ref() {
             self.cloud_review_origins.insert(app_id, (key.clone(), origin, dir.clone(),
                 launch.clone().filter(|_| origin.is_some())));
+            if let Some(source) = &source {
+                self.cloud_review_sources.insert(app_id, source.clone());
+            }
             sink(Event::CloudReviewOrigin { owner: self.me, epoch: self.launch_epoch, app_id, report: key.clone(), origin });
         }
         let limit = if matches!(&work, CloudWork::Sync(Mode::Check, ..))
             && !failed && !changed_review && permit.valid() { applied_limit } else { None };
+        let scoped_report = source.map(|source| Event::CloudSourceRead {
+            source, read, request: request.as_ref().map(|(_, request)| *request), report: report.clone(),
+        });
         sink(Event::CloudReport { report, held_launch: launch.clone().filter(|_| conflict && !failed) });
         sink(Event::CloudQuotaReadFinished { owner, epoch: login_epoch, app_id, read, limit });
+        if let Some(scoped_report) = scoped_report {
+            sink(scoped_report);
+        } else if let Some((source, request)) = request {
+            sink(Event::CloudSourceReadRejected { source, request, busy: false });
+        }
         if let Some(scope) = origin {
             sink(Event::LaunchScoped { scope, outcome: crate::LaunchOutcome::HeldCloudReview });
         }
