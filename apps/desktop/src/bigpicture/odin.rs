@@ -4283,7 +4283,7 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
     let check_shortcut = game_levels && (state.drawer.is_some()
         || buttons.iter().any(|(key, _, _, _)| overlay_trigger(*key).is_some()));
     let recording_visible = matches!(playing, Playback::Steam(app_id)
-        if super::recording_uncovered(app, app_id, main_now));
+        if super::recording_uncovered(app, &app.bigpicture, app_id, main_now));
     let shortcut_scope = if check_shortcut { current_shortcut_battery_scope(app) } else { None };
     let mut bp = std::mem::take(&mut app.bigpicture);
     let mut layer = std::mem::take(&mut bp.odin);
