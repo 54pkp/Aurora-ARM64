@@ -2106,10 +2106,10 @@ mod tests {
     fn g05_two_app_ids_isolate_proton_args_env_and_wayland_preferences_without_mutating_steam_vdf() {
         use super::super::UserOptions;
         use super::super::runtime_config::{
-            AppRuntimeConfig, BinaryKind, CompatToolOrigin, DiscoveredTool,
-            ENV_DISABLE_WINE_WAYLAND_OVERLAY, ENV_PROTON_ENABLE_WAYLAND, ProtonWaylandContext,
-            ProtonWaylandPreference, ResolveInput, SCHEMA_VERSION,
-            apply_proton_wayland_to_command, load_from, resolve_runtime, save_to,
+            AppRuntimeConfig, BinaryKind, CompatToolEligibilityError, CompatToolOrigin, DiscoveredTool,
+            EffectiveRuntime, ENV_DISABLE_WINE_WAYLAND_OVERLAY, ENV_PROTON_ENABLE_WAYLAND, ProtonWaylandContext,
+            ProtonWaylandPreference, ProtonWaylandState, ResolveInput, SCHEMA_VERSION,
+            apply_proton_wayland_to_command, load_from, named_compat_tool_eligibility, resolve_runtime, save_to,
         };
         use std::collections::HashMap;
 
@@ -2132,7 +2132,9 @@ mod tests {
             resolution_override: None,
             apply_resolution_to_internal: false,
         };
-        let cfg_b = AppRuntimeConfig {
+        // A legacy B choice may still exist on disk, but the ARM64 resolver
+        // must reject the unverified x86 tool without rewriting either App.
+        let cfg_b_stale = AppRuntimeConfig {
             schema: SCHEMA_VERSION,
             compat_tool: Some("proton_11".into()),
             arm_guest_steamclient: false,
@@ -2141,7 +2143,9 @@ mod tests {
             apply_resolution_to_internal: false,
         };
         save_to(&aurora_cfg, 553420, &cfg_a).unwrap();
-        save_to(&aurora_cfg, 1145360, &cfg_b).unwrap();
+        save_to(&aurora_cfg, 1145360, &cfg_b_stale).unwrap();
+        assert_eq!(load_from(&aurora_cfg, 553420), cfg_a);
+        assert_eq!(load_from(&aurora_cfg, 1145360), cfg_b_stale);
 
         let discovered = vec![
             DiscoveredTool {
@@ -2155,6 +2159,12 @@ mod tests {
                 display: "Proton 11.0".into(),
                 origin: CompatToolOrigin::ValveProton,
                 arm64: false,
+            },
+            DiscoveredTool {
+                name: "proton-experimental-arm64".into(),
+                display: "Proton Experimental (ARM64)".into(),
+                origin: CompatToolOrigin::ValveProton,
+                arm64: true,
             },
         ];
         let resolve_for = |cfg: &AppRuntimeConfig| {
@@ -2175,8 +2185,30 @@ mod tests {
                 true,
             )
         };
-        let res_a = resolve_for(&cfg_a);
-        let res_b = resolve_for(&cfg_b);
+        let res_a = resolve_for(&load_from(&aurora_cfg, 553420));
+        let rejected_b = resolve_for(&load_from(&aurora_cfg, 1145360));
+        assert!(matches!(named_compat_tool_eligibility(&discovered, "proton_11", true),
+            Err(CompatToolEligibilityError::IncompatibleArchitecture)));
+        assert!(!rejected_b.selected_tool_valid);
+        assert!(matches!(&rejected_b.effective, EffectiveRuntime::Unavailable { .. }));
+        assert_eq!(rejected_b.proton_wayland, ProtonWaylandState::NotApplicable);
+        assert_eq!(load_from(&aurora_cfg, 1145360), cfg_b_stale);
+
+        // An explicitly reselected, verified ARM64 tool is a distinct App B
+        // preference. Its stock GameDefault is not App A's native opt-in.
+        let cfg_b = AppRuntimeConfig {
+            compat_tool: Some("proton-experimental-arm64".into()), ..cfg_b_stale.clone()
+        };
+        save_to(&aurora_cfg, 1145360, &cfg_b).unwrap();
+        assert_eq!(load_from(&aurora_cfg, 553420), cfg_a);
+        let res_b = resolve_for(&load_from(&aurora_cfg, 1145360));
+        assert!(res_a.selected_tool_valid && res_b.selected_tool_valid);
+        assert!(matches!(&res_a.effective, EffectiveRuntime::WindowsViaProton { tool_name, .. }
+            if tool_name == "proton_11-arm64"));
+        assert!(matches!(&res_b.effective, EffectiveRuntime::WindowsViaProton { tool_name, .. }
+            if tool_name == "proton-experimental-arm64"));
+        assert_eq!(res_a.proton_wayland, ProtonWaylandState::Enabled);
+        assert_eq!(res_b.proton_wayland, ProtonWaylandState::Off);
 
         let steam_root = Path::new("/internal/Steam");
         let wayland_ctx = ProtonWaylandContext {
@@ -2192,13 +2224,22 @@ mod tests {
             dir: PathBuf::from("/internal/Steam/steamapps/common/Proton 11.0 (ARM64)"),
             runtime_app: Some(4_185_400),
         };
-        let x86_tool = local::compat::CompatTool {
-            app_id: Some(4_628_710),
-            name: "proton_11".into(),
-            display: "Proton 11.0".into(),
-            dir: PathBuf::from("/internal/Steam/steamapps/common/Proton 11.0"),
-            runtime_app: Some(4_183_110),
+        let arm_tool_b = local::compat::CompatTool {
+            app_id: Some(4_427_310),
+            name: "proton-experimental-arm64".into(),
+            display: "Proton Experimental (ARM64)".into(),
+            dir: PathBuf::from("/internal/Steam/steamapps/common/Proton Experimental (ARM64)"),
+            runtime_app: Some(4_185_400),
         };
+        assert!(arm_tool.is_arm64() && arm_tool_b.is_arm64());
+
+        // Only exercise the pure environment helper for the rejected route.
+        // Never construct or launch an executable for an unavailable tool.
+        for preference in [ProtonWaylandPreference::GameDefault, ProtonWaylandPreference::PreferWayland] {
+            let mut rejected = Command::new("not-run");
+            apply_proton_wayland_to_command(&mut rejected, preference, &rejected_b, &discovered, &wayland_ctx);
+            assert_eq!(rejected.get_envs().count(), 0);
+        }
 
         // Game A: Proton 11 ARM64 + PreferWayland + custom env & args.
         let mut cmd_a = Command::new("/internal/Steam/steamapps/common/SteamLinuxRuntime_4-arm64/_v2-entry-point");
@@ -2226,11 +2267,12 @@ mod tests {
         cmd_a.args(&opts_a.args);
         let cmd_a = opts_a.wrap(cmd_a);
 
-        // Game B: Proton 11 (x86) + UseXwayland + distinct custom env & args.
-        let mut cmd_b = Command::new("/internal/Steam/steamapps/common/SteamLinuxRuntime_4/_v2-entry-point");
+        // Game B: verified Experimental ARM64 + independent GameDefault.
+        // No explicit alternate display driver is synthesized.
+        let mut cmd_b = Command::new("/internal/Steam/steamapps/common/SteamLinuxRuntime_4-arm64/_v2-entry-point");
         configure_proton_env_with(
             &mut cmd_b,
-            &x86_tool,
+            &arm_tool_b,
             None,
             steam_root,
             Path::new("/internal/Steam/steamapps/compatdata/1145360"),
@@ -2243,7 +2285,7 @@ mod tests {
         );
         apply_proton_wayland_to_command(
             &mut cmd_b,
-            ProtonWaylandPreference::UseXwayland,
+            ProtonWaylandPreference::GameDefault,
             &res_b,
             &discovered,
             &wayland_ctx,
@@ -2252,11 +2294,17 @@ mod tests {
         cmd_b.args(&opts_b.args);
         let cmd_b = opts_b.wrap(cmd_b);
 
-        // Game B with GameDefault leaves PROTON_ENABLE_WAYLAND unset.
-        let mut cmd_b_default = Command::new("/internal/Steam/steamapps/common/SteamLinuxRuntime_4/_v2-entry-point");
+        // Preview B's own explicit native Wayland choice independently of
+        // its saved default. This pure command must not modify either config.
+        let cfg_b_native = AppRuntimeConfig {
+            prefer_wayland_proton: true, ..cfg_b.clone()
+        };
+        let res_b_native = resolve_for(&cfg_b_native);
+        assert!(res_b_native.selected_tool_valid && res_b_native.proton_wayland.is_enabled());
+        let mut cmd_b_native = Command::new("/internal/Steam/steamapps/common/SteamLinuxRuntime_4-arm64/_v2-entry-point");
         configure_proton_env_with(
-            &mut cmd_b_default,
-            &x86_tool,
+            &mut cmd_b_native,
+            &arm_tool_b,
             None,
             steam_root,
             Path::new("/internal/Steam/steamapps/compatdata/1145360"),
@@ -2268,15 +2316,15 @@ mod tests {
             None,
         );
         apply_proton_wayland_to_command(
-            &mut cmd_b_default,
-            ProtonWaylandPreference::GameDefault,
-            &res_b,
+            &mut cmd_b_native,
+            ProtonWaylandPreference::PreferWayland,
+            &res_b_native,
             &discovered,
             &wayland_ctx,
         );
-        let opts_b_def = UserOptions::parse("PROTON_LOG=1 %command% -skipintro");
-        cmd_b_default.args(&opts_b_def.args);
-        let cmd_b_default = opts_b_def.wrap(cmd_b_default);
+        let opts_b_native = UserOptions::parse("PROTON_LOG=1 %command% -skipintro");
+        cmd_b_native.args(&opts_b_native.args);
+        let cmd_b_native = opts_b_native.wrap(cmd_b_native);
 
         let env_map = |cmd: &Command| -> HashMap<OsString, Option<OsString>> {
             cmd.get_envs()
@@ -2285,7 +2333,7 @@ mod tests {
         };
         let envs_a = env_map(&cmd_a);
         let envs_b = env_map(&cmd_b);
-        let envs_b_def = env_map(&cmd_b_default);
+        let envs_b_native = env_map(&cmd_b_native);
 
         assert_eq!(envs_a.get(OsStr::new("STEAM_COMPAT_APP_ID")), Some(&Some(OsString::from("553420"))));
         assert_eq!(envs_a.get(OsStr::new("PROTON_USE_ARM64")), Some(&Some(OsString::from("1"))));
@@ -2297,19 +2345,39 @@ mod tests {
         assert_eq!(cmd_a.get_args().collect::<Vec<_>>(), vec![OsStr::new("-windowed")]);
 
         assert_eq!(envs_b.get(OsStr::new("STEAM_COMPAT_APP_ID")), Some(&Some(OsString::from("1145360"))));
-        assert!(!envs_b.contains_key(OsStr::new("PROTON_USE_ARM64")));
-        assert_eq!(envs_b.get(OsStr::new(ENV_PROTON_ENABLE_WAYLAND)), Some(&Some(OsString::from("0"))));
-        assert_eq!(envs_b.get(OsStr::new("PROTON_USE_WAYLAND")), Some(&Some(OsString::from("0"))));
-        assert_eq!(envs_b.get(OsStr::new("WINE_GRAPHICS_DRIVER")), Some(&Some(OsString::from("x11"))));
-        assert_eq!(envs_b.get(OsStr::new(ENV_DISABLE_WINE_WAYLAND_OVERLAY)), Some(&None));
+        assert_eq!(envs_b.get(OsStr::new("PROTON_USE_ARM64")), Some(&Some(OsString::from("1"))));
+        // B's stock GameDefault does not inherit A's explicit native opt-in.
+        for key in [ENV_PROTON_ENABLE_WAYLAND, "PROTON_USE_WAYLAND", "WINE_GRAPHICS_DRIVER",
+            ENV_DISABLE_WINE_WAYLAND_OVERLAY, "FEX_TSOENABLED", "DXVK_HDR"] {
+            assert!(!envs_b.contains_key(OsStr::new(key)), "B default unexpectedly set {key}");
+        }
         assert_eq!(envs_b.get(OsStr::new("PROTON_LOG")), Some(&Some(OsString::from("1"))));
-        assert!(!envs_b.contains_key(OsStr::new("FEX_TSOENABLED")));
         assert_eq!(cmd_b.get_args().collect::<Vec<_>>(), vec![OsStr::new("-novid")]);
 
-        assert!(!envs_b_def.contains_key(OsStr::new(ENV_PROTON_ENABLE_WAYLAND)));
-        assert!(!envs_b_def.contains_key(OsStr::new("WINE_GRAPHICS_DRIVER")));
-        assert_eq!(envs_b_def.get(OsStr::new("PROTON_LOG")), Some(&Some(OsString::from("1"))));
-        assert_eq!(cmd_b_default.get_args().collect::<Vec<_>>(), vec![OsStr::new("-skipintro")]);
+        assert_eq!(envs_b_native.get(OsStr::new("STEAM_COMPAT_APP_ID")), Some(&Some(OsString::from("1145360"))));
+        assert_eq!(envs_b_native.get(OsStr::new("PROTON_USE_ARM64")), Some(&Some(OsString::from("1"))));
+        assert_eq!(envs_b_native.get(OsStr::new(ENV_PROTON_ENABLE_WAYLAND)), Some(&Some(OsString::from("1"))));
+        assert_eq!(envs_b_native.get(OsStr::new(ENV_DISABLE_WINE_WAYLAND_OVERLAY)), Some(&Some(OsString::from("1"))));
+        assert_eq!(envs_b_native.get(OsStr::new("PROTON_LOG")), Some(&Some(OsString::from("1"))));
+        for key in ["WINE_GRAPHICS_DRIVER", "FEX_TSOENABLED", "DXVK_HDR"] {
+            assert!(!envs_b_native.contains_key(OsStr::new(key)));
+        }
+        assert!(!envs_a.contains_key(OsStr::new("WINE_GRAPHICS_DRIVER")));
+        assert_eq!(cmd_b_native.get_args().collect::<Vec<_>>(), vec![OsStr::new("-skipintro")]);
+
+        // Exact per-App compat paths as well as AppID/args/graphics flags.
+        assert_eq!(envs_a.get(OsStr::new("STEAM_COMPAT_TOOL_PATHS")),
+            Some(&Some(arm_tool.dir.as_os_str().to_os_string())));
+        assert_eq!(envs_b.get(OsStr::new("STEAM_COMPAT_TOOL_PATHS")),
+            Some(&Some(arm_tool_b.dir.as_os_str().to_os_string())));
+        assert_eq!(envs_b_native.get(OsStr::new("STEAM_COMPAT_TOOL_PATHS")),
+            envs_b.get(OsStr::new("STEAM_COMPAT_TOOL_PATHS")));
+        assert_eq!(envs_a.get(OsStr::new("STEAM_COMPAT_DATA_PATH")),
+            Some(&Some(OsString::from("/sd/SteamLibrary/steamapps/compatdata/553420"))));
+        assert_eq!(envs_b.get(OsStr::new("STEAM_COMPAT_DATA_PATH")),
+            Some(&Some(OsString::from("/internal/Steam/steamapps/compatdata/1145360"))));
+        assert_eq!(envs_b_native.get(OsStr::new("STEAM_COMPAT_DATA_PATH")),
+            envs_b.get(OsStr::new("STEAM_COMPAT_DATA_PATH")));
 
         assert_eq!(load_from(&aurora_cfg, 553420), cfg_a);
         assert_eq!(load_from(&aurora_cfg, 1145360), cfg_b);

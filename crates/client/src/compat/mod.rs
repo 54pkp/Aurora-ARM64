@@ -1778,6 +1778,59 @@ pub fn execute_confined_remove(
     Ok(plan.fallback_notice.clone())
 }
 
+/// ARM64 integration fixtures use the real discovery/attestation path; the
+/// payload is an inert synthetic ELF header specimen, never executable code.
+/// The fixture root is explicitly bound to a fresh, isolated subprocess HOME
+/// and is never the caller's Steam, compatibilitytools.d or QA play directory.
+#[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
+pub(crate) fn register_private_selection_fixtures(root: &Path, names: &[&str]) {
+    use std::io::Write as _;
+    use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
+
+    let home = PathBuf::from(std::env::var_os("HOME").expect("isolated child HOME"));
+    assert_eq!(home.parent(), Some(Path::new("/tmp")));
+    assert_eq!(home.canonicalize().unwrap(), home);
+    assert_eq!(home.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+    assert_eq!(root, home.join("fixture-steam"));
+    assert_eq!(std::env::var_os("STEAM_ROOT").as_deref(), Some(root.as_os_str()));
+    assert!(!root.exists(), "fixture registry must be fresh");
+    let mut dirs = fs::DirBuilder::new();
+    dirs.mode(0o700).recursive(true);
+    dirs.create(root.join("steamapps/common")).unwrap();
+    let compat = root.join("compatibilitytools.d");
+    dirs.create(&compat).unwrap();
+
+    let mut elf = [0u8; 120]; // ELF64 header + one bounded program-header slot.
+    elf[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+    elf[16..18].copy_from_slice(&2u16.to_le_bytes());
+    elf[18..20].copy_from_slice(&183u16.to_le_bytes()); // EM_AARCH64
+    elf[20..24].copy_from_slice(&1u32.to_le_bytes());
+    elf[32..40].copy_from_slice(&64u64.to_le_bytes());
+    elf[52..54].copy_from_slice(&64u16.to_le_bytes());
+    elf[54..56].copy_from_slice(&56u16.to_le_bytes());
+    elf[56..58].copy_from_slice(&1u16.to_le_bytes());
+    for name in names {
+        assert!(name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')));
+        let dir = compat.join(name);
+        dirs.create(&dir).unwrap();
+        let vdf = format!(r#""compatibilitytools" {{ "compat_tools" {{ "{name}" {{ "install_path" "." }} }} }}"#);
+        fs::OpenOptions::new().write(true).create_new(true).mode(0o600)
+            .open(dir.join("compatibilitytool.vdf")).unwrap().write_all(vdf.as_bytes()).unwrap();
+        // Read-only discovery witnesses the header and file length. It has
+        // no actual instructions, load segment, or executable permissions.
+        fs::OpenOptions::new().write(true).create_new(true).mode(0o600)
+            .open(dir.join("proton")).unwrap().write_all(&elf).unwrap();
+    }
+    assert_eq!(local::find_steam_root().as_deref(), Some(root));
+    let entries = local::compat::compat_tools_in(root, [compat.clone()]);
+    assert_eq!(entries.len(), names.len());
+    for name in names {
+        let entry = entries.iter().find(|entry| entry.name == *name).expect("real fixture registration");
+        assert_eq!(entry.dir.canonicalize().unwrap(), compat.join(name));
+        assert_eq!(entry.commandline().unwrap().0.canonicalize().unwrap(), compat.join(name).join("proton"));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1828,6 +1881,8 @@ mod tests {
                 .env(CHILD, root.path())
                 .env("HOME", root.path())
                 .env("XDG_CONFIG_HOME", root.path())
+                .env("XDG_DATA_HOME", root.path().join("fixture-data"))
+                .env("STEAM_ROOT", root.path().join("fixture-steam"))
                 .env("TMPDIR", root.path())
                 .env("AURORA_ODIN_SESSION", "1")
                 .env("AURORA_QA_STATE_FILE", root.path().join("state.json"))
@@ -1847,6 +1902,7 @@ mod tests {
         assert!(fs::read_dir(root).unwrap().next().is_none());
         let base = crate::store::config_dir_for_read();
         assert!(base.starts_with(root) && !base.exists());
+        register_private_selection_fixtures(&root.join("fixture-steam"), &["fixture-same", "fixture-private"]);
 
         let action = |app_id, choice| CompatWriteAction::SelectAppTool { app_id, choice };
         let apply = |action| {
@@ -1912,6 +1968,9 @@ mod tests {
         let private = LocalSelectionReadback::bind(&action(APP, named())).unwrap();
         assert!(!private.allows_ordinary_cache());
         assert_eq!(private.read().unwrap(), None); // stale ordinary same-name pin must not match
+        assert!(matches!(apply(action(APP, ToolChoice::Named("aurora-w124-fixture-not-installed".into()))),
+            Err(CompatWriteError::IoFailed(reason)) if reason.contains("not installed")));
+        assert_eq!(private.read().unwrap(), None);
         apply(action(APP, named())).unwrap();
         assert_eq!(private.read().unwrap().as_deref(), Some("fixture-same"));
         for choice in [named(), ToolChoice::Default] {
