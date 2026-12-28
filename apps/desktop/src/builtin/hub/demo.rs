@@ -167,6 +167,7 @@ fn events_at(now: u64) -> Vec<Event> {
             total: 3,
             page_size: 15,
             locked: false,
+            reply_permission: None, // Sample posts do not prove permission to reply.
         }),
     }));
 
@@ -219,6 +220,12 @@ mod tests {
             e,
             Event::Hub(Response::Topics { result: Ok(page), .. })
                 if page.topics.iter().any(|t| t.url == THREAD)
+        )));
+        assert!(realistic.iter().any(|e| matches!(
+            e,
+            Event::Hub(Response::Thread { key, result: Ok(thread) })
+                if key == &client::hub::thread_key(THREAD, 1)
+                    && !thread.locked && thread.reply_permission.is_none()
         )));
     }
 }

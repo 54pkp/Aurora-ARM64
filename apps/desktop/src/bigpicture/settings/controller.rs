@@ -207,6 +207,16 @@ fn remember_device_return(bp: &BigPicture, ctx: &egui::Context, pads: &[client::
     ctx.data_mut(|data| data.insert_temp(device_return_anchor_id(), anchor));
 }
 
+fn take_device_return_anchor(ctx: &egui::Context) -> Option<DeviceReturnAnchor> {
+    let id = device_return_anchor_id();
+    ctx.data_mut(|data| {
+        // Keep absence as absence; there is no default controller identity.
+        let anchor = data.get_temp::<DeviceReturnAnchor>(id)?;
+        data.remove::<DeviceReturnAnchor>(id);
+        Some(anchor)
+    })
+}
+
 fn observe_device_return(ctx: &egui::Context, pads: &[client::DetectedController], valid: bool) -> bool {
     if let Some(mut anchor) = ctx.data(|data| data.get_temp::<DeviceReturnAnchor>(device_return_anchor_id())) {
         let current = anchor.observe(pads, valid, client::ActionSetSummary::input_action_device_generation);
@@ -338,7 +348,7 @@ pub(super) fn controller_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Co
     // inventory can verify the connection again and register its actual ID.
     // Do not restore into a category/skin reset without the explicit marker.
     if steam_skin && bp.settings.controller_calibration_parent.is_none()
-        && let Some(mut anchor) = ctx.data_mut(|data| data.remove_temp::<DeviceReturnAnchor>(device_return_anchor_id()))
+        && let Some(mut anchor) = take_device_return_anchor(ctx)
     {
         let marker = bp.settings.rows_paused;
         if controller_calibration_scope(bp) && (marker == Some(controller_calibration_row_id(&anchor.device.row_key()))
@@ -1812,8 +1822,15 @@ mod ui_w06_settings_controller {
         let mut snap = client::DetectionSnapshot::default();
         snap.controllers = vec![fixture_pad("twin-a"), fixture_pad("twin-b")];
         let instance = pad_details::ControllerInstance::current(&snap.controllers, &snap.controllers[1]).unwrap();
-        let mut anchor = DeviceReturnAnchor { device: instance.clone(), generation: Some(7),
-            scroll: 79.0, scroll_target: 103.0 };
+        let ctx = egui::Context::default();
+        assert!(take_device_return_anchor(&ctx).is_none());
+        ctx.data_mut(|data| data.insert_temp(device_return_anchor_id(), DeviceReturnAnchor {
+            device: instance.clone(), generation: Some(7), scroll: 79.0, scroll_target: 103.0,
+        }));
+        let mut anchor = take_device_return_anchor(&ctx).expect("the opening device was recorded");
+        assert_eq!(anchor.device.row_key(), instance.row_key());
+        assert_eq!(anchor.generation, Some(7));
+        assert!(take_device_return_anchor(&ctx).is_none());
         bp.settings.controller_cache = Some((Instant::now(), snap.clone()));
         assert!(begin_device_details(&mut bp, instance, &snap));
         assert!(consume_active_settings_back(&mut bp));
