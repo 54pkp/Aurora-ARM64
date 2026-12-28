@@ -96,6 +96,7 @@ const EMOJI_GRID: [[&str; 8]; 4] = [
 const EMOJI_COLS: usize = 8;
 const EMOJI_PAGE_CAPACITY: usize = 24; // viewport capacity, not inventory size
 const EMOJI_RECENT_CAPACITY: usize = 48;
+pub(super) const EMOJI_TEXT_SYMBOL_CATEGORY: usize = 3;
 const EMOJI_SYMBOL_CATEGORY: usize = 11;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -128,7 +129,8 @@ const EMOJI_FACES: &[EmojiItem] = &[
 
 fn emoji_catalog(category: usize) -> &'static [EmojiItem] {
     match category {
-        3 => &[EmojiItem("✨", "Sparkles"), EmojiItem("⭐", "Star"), EmojiItem("🔥", "Fire"),
+        // Plain Unicode text, not an account effect or an action that sends anything.
+        EMOJI_TEXT_SYMBOL_CATEGORY => &[EmojiItem("✨", "Sparkles"), EmojiItem("⭐", "Star"), EmojiItem("🔥", "Fire"),
             EmojiItem("💡", "Idea"), EMOJI_HEART],
         5 => EMOJI_FACES,
         6 => &[EmojiItem("⚽", "Ball"), EmojiItem("🎾", "Tennis"), EmojiItem("🏀", "Basketball"),
@@ -661,6 +663,7 @@ pub struct OskState {
     // MT-29 is a press-edge effect, independent of release-time text editing.
     launcher_key_shine: Option<(Id, f64)>,
     last_caps: Vec<(Id, Rect)>,
+    pass_scratch: OskPassScratch,
 }
 
 #[cfg(test)]
@@ -733,6 +736,7 @@ impl Default for OskState {
             key_pop: None,
             launcher_key_shine: None,
             last_caps: Vec::new(),
+            pass_scratch: OskPassScratch::default(),
         }
     }
 }
@@ -2428,6 +2432,13 @@ struct RenderedCap {
     extended_base: Option<char>,
 }
 
+/// Retains only allocation capacity between passes, never hit targets or edits.
+#[derive(Default)]
+struct OskPassScratch {
+    caps: Vec<RenderedCap>,
+    navigation_caps: Vec<(Id, Rect)>,
+}
+
 
 const EN_ROW0: [(&str, &str); 13] = [
     ("`", "~"), ("1", "!"), ("2", "@"), ("3", "#"), ("4", "$"), ("5", "%"),
@@ -3174,7 +3185,29 @@ pub fn draw_overlay(
     screen: Rect,
     now: f64,
     go_label: &str,
+    input: OskInput,
+) -> Vec<OverlayAction> {
+    let mut scratch = std::mem::take(&mut state.pass_scratch);
+    let actions = draw_overlay_pass(state, ui, t, s, screen, now, go_label, input, &mut scratch);
+    // Every exit (including an unarmed pass, popup or page change) returns
+    // empty buffers. Only last_caps owns prior layout for focus/navigation.
+    scratch.caps.clear();
+    scratch.navigation_caps.clear();
+    state.pass_scratch = scratch;
+    actions
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_overlay_pass(
+    state: &mut OskState,
+    ui: &Ui,
+    t: &Theme,
+    s: f32,
+    screen: Rect,
+    now: f64,
+    go_label: &str,
     mut input: OskInput,
+    scratch: &mut OskPassScratch,
 ) -> Vec<OverlayAction> {
     let _own_cues = super::nav_sound::mute_generic_focus_cues(ui.ctx());
     // Never acknowledge unconsumed input in a later render/owner.
@@ -3639,31 +3672,28 @@ fn draw_panel(
     state.focus.begin(&panel_ui, input.dir, input.confirm);
     // Compact Steam keys can also match Focus's chip-strip fallback, which
     // advances to a different row. At a keyboard edge the same row wins.
-    let prior_live_caps;
-    let navigation_caps = if input.dir.is_some() {
-        prior_live_caps = state.last_caps.iter().copied()
-            .filter(|&(_, rect)| complete_cap(rect, cap_scope.clip)).collect::<Vec<_>>();
-        prior_live_caps.as_slice()
-    } else {
-        &[]
-    };
-    if let Some(dir) = input.dir
-        && let Some(wrapped) = keyboard_neighbor(
-            navigation_caps, before_step, dir, state.focus.current.filter(|_| state.focus.moved),
-        )
-        && state.focus.current != Some(wrapped)
-    {
-        state.focus.current = Some(wrapped);
-        state.focus.moved = true;
-        state.focus.by_pointer = false;
-        state.focus.changed_at = now;
-        panel_ui.ctx().request_repaint();
+    if let Some(dir) = input.dir {
+        scratch.navigation_caps.extend(
+            state.last_caps.iter().copied()
+                .filter(|&(_, rect)| complete_cap(rect, cap_scope.clip)),
+        );
+        if let Some(wrapped) = keyboard_neighbor(
+            &scratch.navigation_caps, before_step, dir, state.focus.current.filter(|_| state.focus.moved),
+        ) && state.focus.current != Some(wrapped)
+        {
+            state.focus.current = Some(wrapped);
+            state.focus.moved = true;
+            state.focus.by_pointer = false;
+            state.focus.changed_at = now;
+            panel_ui.ctx().request_repaint();
+        }
     }
     if armed && input.dir.is_some() && state.focus.moved && state.focus.current != before_step {
         play_osk_cue(state, ui, super::nav_sound::Cue::FocusMove);
     }
 
-    let mut caps: Vec<RenderedCap> = Vec::with_capacity(80);
+    let caps = &mut scratch.caps;
+    caps.reserve(80);
     let mut op_triggered: Option<(Id, KeyOp)> = None;
     let mut pointer_down_cap: Option<Id> = None;
     let mut y = keys_top;
@@ -3839,7 +3869,7 @@ fn draw_panel(
             master_h,
             gap_x,
             now,
-            &mut caps,
+            caps,
             &mut op_triggered,
         );
         y += master_h + gap * 1.2;
@@ -4406,7 +4436,7 @@ fn draw_panel(
         let finger = state.touchpads[idx];
         if finger.down || finger.click {
             let pos = project_trackpad_pos_with_sensitivity(keys_rect, idx, finger.x, finger.y, tp_sensitivity);
-            let hovered = find_key_at(&caps, pos);
+            let hovered = find_key_at(caps, pos);
             let hovered_id = hovered.map(|c| c.id);
             if hovered_id != state.last_hovered_key[idx] {
                 if hovered_id.is_some() && state.effective_hover_haptics() {
@@ -4693,7 +4723,7 @@ fn draw_panel(
         && !is_reduced_motion(ui.ctx(), state) && ui.is_visible();
     for (index, finger) in state.pad_clicks.drain(..) {
         let pos = project_trackpad_pos_with_sensitivity(keys_rect, index, finger.x, finger.y, tp_sensitivity);
-        if screen.contains(pos) && let Some(cap) = find_key_at(&caps, pos) {
+        if screen.contains(pos) && let Some(cap) = find_key_at(caps, pos) {
             state.focus.current = Some(cap.id);
             if pad_shine && state.extended_popup.is_none() && cap.rect.intersect(ui.clip_rect()).is_positive() {
                 state.launcher_key_shine = Some((cap.id, now));
@@ -8293,6 +8323,72 @@ mod tests {
         assert_eq!(normal, [OverlayAction::Char('1')]);
         assert!(apply_overlay_action(&mut state, &mut text, normal[0], None, false).changed);
         assert_eq!(text, "!1");
+    }
+
+    #[test]
+    fn w34_osk_text_symbols_emit_the_same_plain_unicode_item() {
+        let ctx = m5_steam_context();
+        let mut state = OskState { instant_menus: true, ..Default::default() };
+        let mut text = String::from("ab");
+        let owner = Id::unique("w34-text-symbols-owner");
+        state.sync_target(owner, &text);
+        state.caret = 1;
+        let render = |state: &mut OskState, now, input| m5_run_real_overlay(&ctx, state, now, input, true);
+        let confirm = OskInput { confirm: true, ..Default::default() };
+
+        assert!(render(&mut state, 1.0, OskInput::default()).is_empty());
+        state.focus.current = Some(SteamExtraPage::Emoji.entry_id());
+        assert!(render(&mut state, 1.1, confirm).is_empty());
+        assert!(render(&mut state, 1.2, OskInput::default()).is_empty());
+        state.focus.current = Some(emoji_category_id(EMOJI_TEXT_SYMBOL_CATEGORY));
+        // Category selection is navigation only, even with a competing Submit.
+        assert!(render(&mut state, 1.3, OskInput { rt: true, ..confirm }).is_empty());
+        assert_eq!(state.steam_emoji_category, EMOJI_TEXT_SYMBOL_CATEGORY);
+        assert!(render(&mut state, 1.4, OskInput::default()).is_empty());
+        let item = *state.emoji_items().last().unwrap();
+        assert_eq!(item, EMOJI_HEART);
+        assert!(state.last_caps.iter().any(|(id, _)| *id == item.id()));
+        state.focus.current = Some(item.id());
+        let actions = render(&mut state, 1.5, confirm);
+        let expected: Vec<_> = item.0.chars().map(OverlayAction::Char).collect();
+        assert_eq!(actions, expected);
+        let mut edits = 0;
+        for action in actions {
+            if apply_overlay_action(&mut state, &mut text, action, None, false).changed {
+                edits += 1;
+            }
+        }
+        assert_eq!((text.as_str(), edits), ("a\u{2764}\u{fe0f}b", 1));
+        assert_eq!(state.active_target, Some(owner));
+        assert!(state.pending_emoji_edit.is_none());
+        assert!(render(&mut state, 1.6, OskInput::default()).is_empty());
+    }
+
+    #[test]
+    fn w34_osk_pass_reuses_capacity_without_retaining_hit_targets() {
+        let ctx = m5_steam_context();
+        let mut state = OskState { instant_menus: true, ..Default::default() };
+        let render = |state: &mut OskState, now, dir, enabled| {
+            m5_run_real_overlay(&ctx, state, now, OskInput { dir, ..Default::default() }, enabled)
+        };
+        assert!(render(&mut state, 1.0, None, true).is_empty());
+        assert!(!state.last_caps.is_empty());
+        assert!(render(&mut state, 1.1, Some(Dir::Right), true).is_empty());
+        let buffers = |state: &OskState| {
+            let scratch = &state.pass_scratch;
+            assert!(scratch.caps.is_empty() && scratch.navigation_caps.is_empty());
+            assert!(scratch.caps.capacity() >= 80 && scratch.navigation_caps.capacity() > 0);
+            (scratch.caps.as_ptr(), scratch.navigation_caps.as_ptr())
+        };
+        let warmed = buffers(&state);
+        assert!(render(&mut state, 1.2, Some(Dir::Left), true).is_empty());
+        assert!(!state.last_caps.is_empty());
+        assert_eq!(buffers(&state), warmed);
+        // An unarmed pass may paint, but it never lends its hit targets to
+        // the next owner/pass. Its scratch capacities are still reusable.
+        assert!(render(&mut state, 1.3, None, false).is_empty());
+        assert!(state.last_caps.is_empty());
+        assert_eq!(buffers(&state), warmed);
     }
 
     #[test]

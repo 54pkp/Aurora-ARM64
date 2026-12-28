@@ -19,7 +19,7 @@ pub(crate) const CANDIDATE_BANNER_YELLOW: Color32 = Color32::from_rgb(0xff, 0xc8
 
 /// Exact `TB-1d-3` Emoji panel metrics (`tb1d3.osk.emoji.layout.json`: `1353.5×761.5 @ 1.42×`).
 pub(crate) const EMOJI_PANEL_HEIGHT_CSS: f32 = 230.0;
-/// 4 Steam category tabs + 9 standard Emoji category tabs (separated by 1 black divider slot = 14 slots).
+/// Four leading category tabs and nine other tabs (plus a separator slot).
 pub(crate) const EMOJI_CATEGORY_COUNT: usize = 13;
 pub(crate) const EMOJI_CATEGORY_BAR_HEIGHT_CSS: f32 = 47.0;
 pub(crate) const EMOJI_CATEGORY_TAB_W_CSS: f32 = 75.5;
@@ -333,7 +333,7 @@ fn rasterize_valve_svg_mask(path_d: &str, dim: usize) -> egui::ColorImage {
     egui::ColorImage::from_rgba_unmultiplied([dim, dim], &rgba)
 }
 
-/// Paint one of the 13 geometric monochrome Emoji category icons matching `tb1d3.osk.emoji.png`.
+/// Paint a monochrome Emoji category mark. The local text tab is not ChatFX.
 fn paint_emoji_category_icon(
     p: &Painter,
     rect: Rect,
@@ -396,21 +396,17 @@ fn paint_emoji_category_icon(
                 bg_hole, egui::Stroke::NONE,
             ));
         }
-        3 => {
-            // Sparkles: concave 4-point main star + 2 smaller 4-point stars
-            let star4 = |ctr: Pos2, ro: f32, ri: f32| {
-                // Vertical & horizontal concave diamond lobes via 4 overlapping triangles
-                for (dx, dy) in [(0.0, -ro), (ro, 0.0), (0.0, ro), (-ro, 0.0)] {
-                    let (px, py) = if dx == 0.0 { (ri, 0.0) } else { (0.0, ri) };
-                    p.add(egui::Shape::convex_polygon(
-                        vec![ctr + vec2(dx, dy), ctr + vec2(px, py), ctr - vec2(px, py)],
-                        ink, egui::Stroke::NONE,
-                    ));
-                }
-            };
-            star4(c + vec2(-2.2 * s, 1.5 * s), 8.2 * s, 2.3 * s);
-            star4(c + vec2(5.6 * s, -5.0 * s), 4.2 * s, 1.2 * s);
-            star4(c + vec2(6.5 * s, 5.2 * s), 2.8 * s, 0.9 * s);
+        crate::bigpicture::osk::EMOJI_TEXT_SYMBOL_CATEGORY => {
+            let p = p.with_clip_rect(rect);
+            let label = p.layout_no_wrap(
+                i18n::t!("Text symbols").to_owned(), FontId::proportional(12.0 * s), ink,
+            );
+            if label.size().x + 4.0 * s <= rect.width() {
+                p.galley(c - label.size() * 0.5, label, ink);
+            } else {
+                // Narrow tabs still show a text mark, not an effect icon.
+                p.text(c, Align2::CENTER_CENTER, "Aa", FontId::proportional(16.0 * s), ink);
+            }
         }
         4 => {
             // Filled clock (recent Unicode emoji)
@@ -1674,6 +1670,10 @@ mod tests {
         assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.rect == layout.category_tabs[1] && r.fill == Color32::WHITE)));
         assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.rect == layout.category_tabs[2] && r.fill == EMOJI_TAB_IDLE_BG)));
         assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.rect == layout.separator_slot && r.fill == EMOJI_TAB_SEPARATOR_BG)));
+        let text_tab = layout.category_tabs[crate::bigpicture::osk::EMOJI_TEXT_SYMBOL_CATEGORY];
+        assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(text)
+            if text_tab.contains(text.pos)
+                && (text.galley.text() == i18n::t!("Text symbols") || text.galley.text() == "Aa"))));
     }
 
     #[test]
