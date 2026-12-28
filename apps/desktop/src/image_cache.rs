@@ -2093,7 +2093,10 @@ mod tests {
 
     // Identical synthetic pixels share one CPU Arc. Each real loader texture
     // still has its own ID and is charged to the real byte/entry watermarks.
-    struct StillPixels(Arc<egui::ColorImage>);
+    struct StillPixels {
+        uri_prefix: &'static str,
+        pixels: Arc<egui::ColorImage>,
+    }
 
     impl egui::load::ImageLoader for StillPixels {
         fn id(&self) -> &str { "w28-budget-fixture" }
@@ -2101,8 +2104,8 @@ mod tests {
         fn load(
             &self, _: &egui::Context, uri: &str, _: egui::load::SizeHint,
         ) -> egui::load::ImageLoadResult {
-            if uri.starts_with("fixture:w28/") {
-                Ok(egui::load::ImagePoll::Ready { image: self.0.clone() })
+            if uri.starts_with(self.uri_prefix) {
+                Ok(egui::load::ImagePoll::Ready { image: self.pixels.clone() })
             } else {
                 Err(egui::load::LoadError::NotSupported)
             }
@@ -2110,17 +2113,25 @@ mod tests {
 
         fn forget(&self, _: &str) {}
         fn forget_all(&self) {}
-        fn byte_size(&self) -> usize { self.0.pixels.len() * 4 }
+        fn byte_size(&self) -> usize { self.pixels.pixels.len() * 4 }
     }
 
-    fn w28_cache_fixture() -> (egui::Context, Arc<UnloadUnused>) {
+    fn still_texture_fixture(
+        uri_prefix: &'static str,
+        size: [usize; 2],
+    ) -> (egui::Context, Arc<UnloadUnused>) {
         let ctx = egui::Context::default();
-        ctx.add_image_loader(Arc::new(StillPixels(Arc::new(egui::ColorImage::filled(
-            [512, 128], egui::Color32::WHITE,
-        )))));
+        ctx.add_image_loader(Arc::new(StillPixels {
+            uri_prefix,
+            pixels: Arc::new(egui::ColorImage::filled(size, egui::Color32::WHITE)),
+        }));
         install_bounded_texture_loader(&ctx);
         let cache = ctx.data(|d| d.get_temp::<Arc<UnloadUnused>>(bounded_texture_loader_key())).unwrap();
         (ctx, cache)
+    }
+
+    fn w28_cache_fixture() -> (egui::Context, Arc<UnloadUnused>) {
+        still_texture_fixture("fixture:w28/", [512, 128])
     }
 
     fn w28_fixture_texture(ctx: &egui::Context, uri: &str, options: egui::TextureOptions) -> egui::TextureId {
@@ -2161,22 +2172,33 @@ mod tests {
 
     #[test]
     fn w36_option_variants_count_real_handles_and_preserve_current_pass() {
-        let ctx=egui::Context::default();
-        ctx.add_image_loader(Arc::new(StillPixels(Arc::new(egui::ColorImage::filled([1,1],egui::Color32::WHITE)))));
-        install_bounded_texture_loader(&ctx);
-        let cache=ctx.data(|d|d.get_temp::<Arc<UnloadUnused>>(bounded_texture_loader_key())).unwrap();
-        let names:Vec<_>=(0..=MAX_TEXTURE_ENTRIES/2).map(|n|format!("fixture:w36/{n}")).collect();
-        let ids:Vec<_>=names.iter().map(|u|[
-            w28_fixture_texture(&ctx,u,egui::TextureOptions::LINEAR),
-            w28_fixture_texture(&ctx,u,egui::TextureOptions::NEAREST),
+        // Keep byte pressure below the ceiling; only distinct option handles
+        // trigger the entry budget. This fixture owns the same URI namespace
+        // that the real bounded loader requests, without a network loader.
+        const PREFIX: &str = "fixture:w36/";
+        let (ctx, cache) = still_texture_fixture(PREFIX, [1, 1]);
+        let names: Vec<_> = (0..=MAX_TEXTURE_ENTRIES / 2)
+            .map(|n| format!("{PREFIX}{n}"))
+            .collect();
+        let ids: Vec<_> = names.iter().map(|uri| [
+            w28_fixture_texture(&ctx, uri, egui::TextureOptions::LINEAR),
+            w28_fixture_texture(&ctx, uri, egui::TextureOptions::NEAREST),
         ]).collect();
-        assert!(cache.inner.byte_size()<MAX_TEXTURE_BYTES);
-        assert_eq!(lock_unpoisoned(&cache.lru).len(),names.len());
-        assert!(lock_unpoisoned(&cache.lru).handle_count()>MAX_TEXTURE_ENTRIES);
-        let now=std::time::Instant::now();
-        cache.sweep(0,now); // all handles are used in this pass
-        assert!(retain_linear_still_for_pass(&ctx,&names[0],ids[0][0]));
-        cache.sweep(1,now+Duration::from_millis(10));
+        assert!(ids.iter().all(|[linear, nearest]| linear != nearest));
+        assert!(cache.inner.byte_size() < MAX_TEXTURE_BYTES);
+        assert_eq!(lock_unpoisoned(&cache.lru).len(), names.len());
+        assert_eq!(lock_unpoisoned(&cache.lru).handle_count(), names.len() * 2);
+        assert!(lock_unpoisoned(&cache.lru).handle_count() > MAX_TEXTURE_ENTRIES);
+        let now = std::time::Instant::now();
+        cache.sweep(0, now);
+        {
+            let manager = ctx.tex_manager();
+            let manager = manager.read();
+            assert!(ids.iter().flatten().all(|&id| manager.meta(id).is_some()),
+                "budget may not evict any variant used in the current pass");
+        }
+        assert!(retain_linear_still_for_pass(&ctx, &names[0], ids[0][0]));
+        cache.sweep(1, now + Duration::from_millis(10));
         assert!(lock_unpoisoned(&cache.lru).handle_count()<=TARGET_TEXTURE_ENTRIES);
         assert!(ctx.tex_manager().read().meta(ids[0][0]).is_some());
         assert!(ctx.tex_manager().read().meta(ids[1][0]).is_none());

@@ -1102,14 +1102,16 @@ impl OskState {
 
     fn select_emoji_category(&mut self, category: usize) {
         let category = category % EMOJI_CATEGORY_COUNT;
-        self.steam_emoji_category = category;
-        self.steam_emoji_page = 0;
         let page = if category == EMOJI_SYMBOL_CATEGORY {
             SteamExtraPage::Symbols
         } else {
             SteamExtraPage::Emoji
         };
         self.set_steam_extra_page(page);
+        // Opening Emoji normally chooses Recent; an explicit category wins
+        // after that transition (also when the shoulder leaves Symbols).
+        self.steam_emoji_category = category;
+        self.steam_emoji_page = 0;
         self.discard_presses();
         self.last_caps.clear();
         self.focus = Focus::default();
@@ -1522,6 +1524,8 @@ mod w35_owned_asset_tests {
     fn retires_old_contact_on_account_or_inventory_change() {
         let mut osk = OskState::default();
         osk.select_emoji_category(EMOJI_OWNED_EMOTICONS);
+        assert_eq!(osk.steam_extra_page, SteamExtraPage::Emoji);
+        assert_eq!(osk.steam_emoji_category, EMOJI_OWNED_EMOTICONS);
         let prior = Id::unique(("synthetic-owner", 1, "list-a"));
         let newer = Id::unique(("synthetic-owner", 1, "list-b"));
         osk.sync_owned_asset_view(Some(prior));
@@ -1541,6 +1545,79 @@ mod w35_owned_asset_tests {
         assert_eq!(own_inventory_page_direction(vec2(0.0, 40.0), 24.0), Some(false));
         assert_eq!(own_inventory_page_direction(vec2(60.0, 30.0), 24.0), None);
         assert_eq!(own_inventory_page_direction(vec2(0.0, -5.0), 24.0), None);
+    }
+
+    #[test]
+    fn rc38_owned_asset_replacement_retires_real_release_but_accepts_a_fresh_tap() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let originals = [String::from("fixture_old")];
+        let replacements = [String::from("fixture_new")];
+        for (change_owner, change_inventory) in [(true, false), (false, true)] {
+            // Only a default egui context: no network or account image loaders.
+            let ctx = egui::Context::default();
+            super::super::steam_skin_switch::publish_active_skin(
+                &ctx, super::super::steam_skin_switch::ActiveSkin::SteamGameMode,
+            );
+            let mut osk = OskState {
+                instant_menus: true, nav_sounds: false, ..OskState::local_draft()
+            };
+            osk.select_emoji_category(EMOJI_OWNED_EMOTICONS);
+            let owner = Id::unique("rc38-synthetic-owner");
+            let old = ChatOskAssets { scope: owner, inventory: Some((&originals, &[])) };
+            let names = if change_inventory { &replacements } else { &originals };
+            let next = ChatOskAssets {
+                scope: if change_owner { owner.with("new-login") } else { owner },
+                inventory: Some((names, &[])),
+            };
+            let cell = |state: &OskState, assets: ChatOskAssets<'_>| {
+                let (emotes, _) = assets.inventory.unwrap();
+                let key = assets.scope.with(assets.inventory).with((
+                    "bp-osk-owned-asset", EMOJI_OWNED_EMOTICONS, 0usize, &emotes[0],
+                ));
+                state.last_caps.iter().find(|(id, _)| *id == key)
+                    .expect("real registered asset cell").1.center()
+            };
+            let run = |state: &mut OskState, at, assets, events| {
+                let mut pending = Some(assets);
+                let mut picked = None;
+                let mut edits = None;
+                let mut output = ctx.run_ui(egui::RawInput {
+                    time: Some(at), screen_rect: Some(screen), events, ..Default::default()
+                }, |ui| {
+                    if let Some(assets) = pending.take() {
+                        let (actions, name) = draw_overlay_for_chat(state, ui, &Theme::default(),
+                            1.0, screen, at, "Done", OskInput::default(), Some(assets));
+                        edits = Some(actions);
+                        picked = name.map(str::to_owned);
+                    }
+                });
+                output.textures_delta.clear();
+                assert!(edits.expect("production frame rendered").is_empty());
+                picked
+            };
+            let edge = |pos, pressed| vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos, pressed, button: egui::PointerButton::Primary,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ];
+            for at in [1.0, 1.1] {
+                assert_eq!(run(&mut osk, at, old, vec![]), None);
+            }
+            let origin = cell(&osk, old);
+            assert_eq!(run(&mut osk, 1.2, old, edge(origin, true)), None);
+            assert!(osk.owned_asset_drag.is_some(), "old grid really captured the press");
+            assert_eq!(run(&mut osk, 1.3, next, vec![]), None);
+            assert!(osk.owned_asset_drag.is_none(), "epoch change retired the captured press");
+            assert!(osk.ignore_pointer_release, "retire the live contact through its release");
+            let target = cell(&osk, next);
+            assert_eq!(origin, target, "same geometry must not authorize another asset");
+            assert_eq!(run(&mut osk, 1.4, next, edge(target, false)), None);
+            assert_eq!(run(&mut osk, 1.5, next, edge(target, true)), None);
+            assert_eq!(run(&mut osk, 1.6, next, edge(target, false)).as_deref(),
+                Some(names[0].as_str()), "fresh current press/release remains usable");
+        }
     }
 
     #[test]
