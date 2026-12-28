@@ -5902,7 +5902,8 @@ impl eframe::App for SteamApp {
             use egui::Key;
             // Inspect the native ROOT batch before feed_input synthesizes nav.
             // Menus, keyboard editing and reserved navigation own their batch.
-            let blocked = !raw_input.focused || raw_input.modifiers != egui::Modifiers::NONE
+            let blocked = !raw_input.focused
+                || crate::bigpicture::input::voice_raw_batch_has_modifiers(_ctx, raw_input)
                 || raw_input.viewports.get(&egui::ViewportId::ROOT)
                     .is_some_and(|v| v.focused == Some(false) || v.minimized == Some(true))
                 || raw_input.events.iter().any(|e| {

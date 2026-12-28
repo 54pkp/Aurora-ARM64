@@ -2426,7 +2426,7 @@ fn receipt_physical_frame(
     for event in events {
         match event {
             Event::Ime(ImeEvent::Enabled) => {}
-            Event::Ime(ImeEvent::Preedit(s)) if ordinary => { active = !s.is_empty(); }
+            Event::Ime(ImeEvent::Preedit { text, .. }) if ordinary => { active = !text.is_empty(); }
             Event::Ime(ImeEvent::Commit(s)) if ordinary => {
                 active = false;
                 if !s.is_empty() { edits.push(Event::Paste(s)); }
@@ -4535,7 +4535,7 @@ mod tests {
     fn w15_receipt_platform_commit_owns_physical_frame_once_and_excludes_numeric_fields() {
         use egui::{Event, ImeEvent};
         let same = || vec![
-            Event::Ime(ImeEvent::Preedit("ni".into())), Event::Text("你".into()),
+            Event::Ime(ImeEvent::Preedit { text: "ni".into(), active_range_chars: Some(0..2) }), Event::Text("你".into()),
             Event::Ime(ImeEvent::Commit("你".into())),
         ];
         let (edits, pending, claim) = receipt_physical_frame(same(), true, true);
@@ -4545,6 +4545,24 @@ mod tests {
         assert!(edits.is_empty() && !pending && claim);
         assert!(receipt_physical_frame(Vec::new(), true, true).2,
             "wait across a platform preedit frame instead of treating RT as Done");
+    }
+
+    #[test]
+    fn m4_receipt_struct_preedit_tracks_empty_and_protected_owner_without_committing() {
+        use egui::{Event, ImeEvent};
+        let pre = |text: &str, active_range_chars| Event::Ime(ImeEvent::Preedit {
+            text: text.into(), active_range_chars,
+        });
+        let (edits, active, claim) = receipt_physical_frame(
+            vec![pre("ni", Some(0..2)), Event::Text("noise".into())], true, false);
+        assert!(edits.is_empty() && active && claim);
+        let (edits, active, claim) = receipt_physical_frame(
+            vec![pre("", None), Event::Ime(ImeEvent::Disabled)], true, active);
+        assert!(edits.is_empty() && !active && claim);
+        let (edits, active, claim) = receipt_physical_frame(
+            vec![pre("123", Some(0..3)), Event::Text("123".into()), Event::Ime(ImeEvent::Commit("123".into()))],
+            false, false);
+        assert!(edits.is_empty() && !active && claim);
     }
 
     #[test]

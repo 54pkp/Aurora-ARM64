@@ -156,6 +156,29 @@ fn root_navigation_key(key:Key)->bool {
         |Key::OpenBracket|Key::CloseBracket|Key::W|Key::A|Key::S|Key::D)
 }
 
+/// egui 0.37 carries modifier updates as input events rather than a
+/// RawInput.modifiers field. A raw hook runs before the next input state is
+/// applied: retain the same ROOT context's previous held state, then fence the
+/// entire new batch on any modifier snapshot. A press-and-release within one
+/// batch must not turn a chord into a PTT grant.
+#[cfg(any(test, target_os = "linux"))]
+fn voice_modifiers_in_batch(held: Modifiers, events: &[egui::Event]) -> bool {
+    held != Modifiers::NONE || events.iter().any(|event| match event {
+        egui::Event::ModifiersChanged(modifiers)
+        | egui::Event::Key { modifiers, .. }
+        | egui::Event::PointerButton { modifiers, .. }
+        | egui::Event::MouseWheel { modifiers, .. } => *modifiers != Modifiers::NONE,
+        _ => false,
+    })
+}
+
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) fn voice_raw_batch_has_modifiers(ctx: &egui::Context, raw: &egui::RawInput) -> bool {
+    // Do not borrow input state from a different viewport.
+    if ctx.viewport_id() != raw.viewport_id { return true; }
+    voice_modifiers_in_batch(ctx.input(|input| input.modifiers), &raw.events)
+}
+
 #[cfg(target_os="linux")]
 #[derive(Clone,Default)]
 struct RootVoiceRoute {
@@ -216,7 +239,7 @@ impl super::BigPicture {
         // Evaluate before feed_input adds synthetic controller keys. A batch
         // containing a reserved navigation/chord or focus loss cannot open PTT,
         // regardless of event order. Modal/editing owns the entire batch.
-        let blocked=!raw.focused || raw.modifiers!=Modifiers::NONE
+        let blocked=!raw.focused || voice_raw_batch_has_modifiers(ctx, raw)
             || raw.viewports.get(&egui::ViewportId::ROOT).is_some_and(|v|v.focused==Some(false)||v.minimized==Some(true))
             || raw.events.iter().any(|e|matches!(e,egui::Event::WindowFocused(false))
                 || matches!(e,egui::Event::Key{key,pressed:true,modifiers,..} if root_navigation_key(*key)||*modifiers!=Modifiers::NONE));
@@ -3236,6 +3259,46 @@ mod w12_pad_voice_tests {
         assert!(!g.update(&[p(2,0),p(1,0)],2,b));
         assert!(g.update(&[p(2,b),p(1,0)],2,b));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn m4_root_voice_batch_uses_held_and_actual_modifier_events() {
+    use egui::{Event, PointerButton, Pos2};
+    let key = |modifiers| Event::Key {
+        key: Key::F20, physical_key: Some(Key::F20), pressed: true,
+        repeat: false, modifiers,
+    };
+    let pointer = |modifiers| Event::PointerButton {
+        pos: Pos2::ZERO, button: PointerButton::Middle, pressed: true, modifiers,
+    };
+    assert!(!voice_modifiers_in_batch(Modifiers::NONE, &[key(Modifiers::NONE)]));
+    assert!(!voice_modifiers_in_batch(Modifiers::NONE, &[pointer(Modifiers::NONE)]));
+    assert!(voice_modifiers_in_batch(Modifiers::CTRL, &[key(Modifiers::NONE)]));
+    assert!(voice_modifiers_in_batch(Modifiers::NONE, &[key(Modifiers::SHIFT)]));
+    assert!(voice_modifiers_in_batch(Modifiers::NONE, &[pointer(Modifiers::CTRL)]));
+    let changed = Event::ModifiersChanged(Modifiers::ALT);
+    let released = Event::ModifiersChanged(Modifiers::NONE);
+    assert!(voice_modifiers_in_batch(Modifiers::NONE, &[changed.clone(), released.clone(), key(Modifiers::NONE)]));
+    assert!(voice_modifiers_in_batch(Modifiers::NONE, &[key(Modifiers::NONE), changed, released.clone()]));
+    assert!(voice_modifiers_in_batch(Modifiers::CTRL, &[released.clone()]));
+    assert!(!voice_modifiers_in_batch(Modifiers::NONE, &[released]));
+
+    let ctx = egui::Context::default();
+    let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let ctx = ui.ctx();
+        let mut raw = egui::RawInput::default();
+        raw.events.push(key(Modifiers::NONE));
+        ctx.input_mut(|input| input.modifiers = Modifiers::CTRL);
+        assert!(voice_raw_batch_has_modifiers(ctx, &raw));
+        ctx.input_mut(|input| input.modifiers = Modifiers::NONE);
+        assert!(!voice_raw_batch_has_modifiers(ctx, &raw));
+        raw.events.push(Event::ModifiersChanged(Modifiers::SHIFT));
+        assert!(voice_raw_batch_has_modifiers(ctx, &raw));
+        raw.events.clear();
+        raw.viewport_id = egui::ViewportId::from_hash_of("other-modifier-window");
+        assert!(voice_raw_batch_has_modifiers(ctx, &raw));
+    });
 }
 
 #[cfg(test)]

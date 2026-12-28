@@ -124,7 +124,7 @@ fn poll(fd: RawFd, events: i16) -> Result<i16> {
 // Submit whole frames: honoring a stop between rows feeds FFmpeg a truncated
 // rawvideo packet at EOF. Once a frame starts, drain it with ONE bounded
 // deadline (not a fresh timeout for every padded screen row).
-#[cfg(test)]
+// The native codec roundtrip probe uses this same helper in production.
 fn write_frame(pixels: &[u8], stride: usize, row: usize, stop: &AtomicBool,
     mut write: impl FnMut(&[u8]) -> Result<usize>, mut writable: impl FnMut() -> Result<()>) -> Result<()> {
     let deadline = Instant::now() + TIMEOUT;
@@ -781,6 +781,26 @@ mod tests{
         assert_eq!(bytes, [1,2,3,4]);
         assert_eq!(write_frame(&[5,6], 2, 2, &stop, |_| panic!(), || Ok(())).unwrap_err().kind(),
             io::ErrorKind::Interrupted);
+    }
+
+    #[test]
+    fn w15_native_probe_write_frame_retries_nonblocking_without_truncating_payload() {
+        let stop = AtomicBool::new(false);
+        let mut bytes = Vec::new();
+        let mut attempts = 0;
+        let mut waits = 0;
+        write_frame(&[1, 2, 99, 3, 4, 99], 3, 2, &stop, |src| {
+            attempts += 1;
+            if attempts == 1 { return Err(io::ErrorKind::WouldBlock.into()); }
+            bytes.push(src[0]);
+            Ok(1)
+        }, || { waits += 1; Ok(()) }).unwrap();
+        assert_eq!(bytes, [1, 2, 3, 4]);
+        assert_eq!(waits, 1);
+        assert_eq!(write_frame(&[], 2, 2, &stop, |_| panic!("invalid frame wrote bytes"),
+            || panic!("invalid frame waited")).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(write_frame(&[1, 2], 2, 2, &stop, |_| Ok(0),
+            || panic!("zero write waited")).unwrap_err().kind(), io::ErrorKind::WriteZero);
     }
 
     #[test] fn encoder_eof_flush_and_stalled_encoder_are_both_reaped() {

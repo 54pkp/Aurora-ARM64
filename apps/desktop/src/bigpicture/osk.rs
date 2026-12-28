@@ -2443,7 +2443,7 @@ pub(super) fn overlay_dock_at_top_for_ctx(
     ctx: &egui::Context, screen: Rect, s: f32, state: &OskState,
 ) -> bool {
     if is_steam_skin(ctx) {
-        SteamOskGeometry::measure(effective_steam_osk_scale(ctx, screen, s, state)).dock_top(screen, state)
+        SteamOskGeometry::measure(effective_steam_osk_scale(ctx, screen, s, state), state).dock_top(screen, state)
     } else {
         dock_at_top(state, screen)
     }
@@ -9456,6 +9456,48 @@ mod tests {
         assert_eq!(state.allowed_layout_cycle(), vec![OskInputLanguage::EnUsQwerty]);
         assert_eq!(SteamOskGeometry::measure(1.5, &state).candidate_hit, 0.0);
         assert!(!state.composing());
+    }
+
+    #[test]
+    fn m4_steam_osk_host_prediction_uses_same_live_state_geometry_as_paint() {
+        let ctx = egui::Context::default();
+        crate::bigpicture::steam_skin_switch::publish_active_skin(
+            &ctx, crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode,
+        );
+        let mut state = OskState::default();
+        for pct in [75, 100, 125] {
+            state.apply_preferences(OskPreferences {
+                scale_pct: pct, position: OskPositionMode::AutoAvoidFocus,
+                enabled_languages: vec![OskInputLanguage::ZhCnPinyin], ..Default::default()
+            });
+            for (width, height, zoom) in [(1353.0, 761.0, 1.42), (1134.0, 720.0, 1.5)] {
+                let screen = Rect::from_min_size(pos2(10.0, 20.0), vec2(width, height));
+                for preedit in [false, true] {
+                    state.allow_pinyin(true);
+                    state.pinyin.clear();
+                    if preedit { state.pinyin.push('n'); }
+                    for y in [screen.top() + 30.0, screen.bottom() - 75.0] {
+                        state.field_rect = Some(Rect::from_min_size(pos2(100.0, y), vec2(220.0, 45.0)));
+                        // Same state-aware geometry as draw_overlay, including
+                        // the live preference scale and visible candidates.
+                        let expected = SteamOskGeometry::measure(
+                            effective_steam_osk_scale(&ctx, screen, zoom, &state), &state);
+                        assert_eq!(overlay_dock_at_top_for_ctx(&ctx, screen, zoom, &state),
+                            expected.dock_top(screen, &state));
+                        assert_eq!(overlay_height_for_ctx(&ctx, screen, zoom, &state), expected.total);
+                    }
+                }
+                // A protected owner clears composition; do not reserve the
+                // now-invisible candidate geometry or take stale focus.
+                state.allow_pinyin(false);
+                let expected = SteamOskGeometry::measure(
+                    effective_steam_osk_scale(&ctx, screen, zoom, &state), &state);
+                assert_eq!(expected.candidate_hit, 0.0);
+                assert_eq!(overlay_dock_at_top_for_ctx(&ctx, screen, zoom, &state),
+                    expected.dock_top(screen, &state));
+                assert_eq!(overlay_height_for_ctx(&ctx, screen, zoom, &state), expected.total);
+            }
+        }
     }
 
     #[test]

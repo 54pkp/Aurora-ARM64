@@ -2542,6 +2542,16 @@ fn installed_back_key(ctx: &egui::Context) -> Id {
     Id::unique(("w15-installed-back-receipt", ctx.viewport_id()))
 }
 
+/// Take an actually stored receipt within one egui data transaction. The
+/// receipt has no default authority; a missing key must remain None.
+fn take_installed_back_receipt(ctx: &egui::Context, key: Id) -> Option<InstalledBackReceipt> {
+    ctx.data_mut(|d| {
+        let receipt = d.get_temp::<InstalledBackReceipt>(key);
+        d.remove::<InstalledBackReceipt>(key);
+        receipt
+    })
+}
+
 fn installed_back_current(
     receipt: InstalledBackReceipt, owner: model::SteamId, app: AppId, visit: (u64, u64), frame: u64,
 ) -> bool {
@@ -2560,6 +2570,28 @@ fn w15_installed_back_receipt_cannot_pop_an_other_visit() {
     assert!(!installed_back_current(receipt, 8, 41, (3, 12), 19));
     assert!(!installed_back_current(receipt, 7, 42, (3, 12), 19));
     assert!(!installed_back_current(receipt, 7, 41, (4, 12), 19));
+}
+
+#[test]
+fn w15_installed_back_receipt_take_is_exact_once_and_missing_is_not_authority() {
+    let ctx = egui::Context::default();
+    let key = installed_back_key(&ctx);
+    let retired = key.with("retired");
+    let receipt = InstalledBackReceipt {
+        owner: 7, app: 41, visit: (3, 12), frame: 18, opener: Id::unique("installed-open"),
+    };
+    assert!(take_installed_back_receipt(&ctx, key).is_none());
+    ctx.data_mut(|d| {
+        d.insert_temp(key, receipt);
+        d.insert_temp(retired, InstalledBackReceipt { frame: 16, ..receipt });
+    });
+    let drawn = take_installed_back_receipt(&ctx, key).expect("stored receipt");
+    assert_eq!(drawn.opener, receipt.opener);
+    assert!(installed_back_current(drawn, 7, 41, (3, 12), 19));
+    assert!(take_installed_back_receipt(&ctx, key).is_none());
+    let retired_receipt = take_installed_back_receipt(&ctx, retired).expect("independent key");
+    assert!(!installed_back_current(retired_receipt, 7, 41, (3, 12), 19));
+    assert!(take_installed_back_receipt(&ctx, retired).is_none());
 }
 
 /// Native B arbitration before page pop. Danger first, then the current text
@@ -2585,7 +2617,7 @@ pub(crate) fn consume_properties_physical_back(
         return true;
     }
     let key = installed_back_key(ctx);
-    let receipt = ctx.data_mut(|d| d.remove_temp::<InstalledBackReceipt>(key));
+    let receipt = take_installed_back_receipt(ctx, key);
     if bp.manage.property_tab == GamePropertiesTab::InstalledFiles
         && let (Some(owner), Some(receipt)) = (owner, receipt)
         && installed_back_current(

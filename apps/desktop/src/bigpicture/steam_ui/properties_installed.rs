@@ -90,7 +90,7 @@
             let returning_move = bp.installed_move_picker_return_pending(id);
             #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
             let returning_move = false;
-            let retired = ui.ctx().data_mut(|d| d.remove_temp::<InstalledBackReceipt>(back_key.with("retired")))
+            let retired = take_installed_back_receipt(ui.ctx(), back_key.with("retired"))
                 .is_some_and(|receipt| installed_back_current(receipt, copy.account, copy.app, copy.visit, frame));
             let visible = old.as_ref().filter(|v| {
                 !retired && base_enabled && copy_live && v.copy == copy

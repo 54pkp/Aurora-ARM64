@@ -848,4 +848,32 @@ mod tests {
 }
 }
 
-pub(crate) use recording_ui::{RecordingIdentity, RecordingSurface, RecordingUiLifecycle, identity};
+pub(crate) use recording_ui::{RecentRecordingState, RecordingIdentity, RecordingSurface, RecordingUiLifecycle, identity};
+
+#[cfg(test)]
+#[test]
+fn w15_recording_recent_state_is_exported_with_scoped_receipts() {
+    // Use the same crate-visible contract as menu/QAM, not the child module.
+    use crate::app::client_lifecycle::{RecentRecordingState, RecordingUiLifecycle, identity};
+    use crate::bigpicture::system::recording::RecordingScope;
+
+    let scope = RecordingScope { account: 1, app_id: 77, session: 2, output: "fixture".into() };
+    let launch = Some(identity(&scope));
+    let mut ui = RecordingUiLifecycle::default();
+    ui.bind(Some(1), launch);
+    ui.observe(&scope);
+    assert_eq!(ui.recent_state(launch), None);
+    ui.record_recent_admission(scope.clone(), 42, false);
+    let current: Option<RecentRecordingState> = ui.recent_state(launch);
+    assert_eq!(current, Some(RecentRecordingState::Saving));
+    assert_eq!(ui.recent_state(Some((2, 77, 2))), None);
+    ui.record_recent_result(&scope, 41, Some(30000));
+    assert_eq!(ui.recent_state(launch), Some(RecentRecordingState::Saving));
+    ui.record_recent_result(&scope, 42, None);
+    assert_eq!(ui.recent_state(launch), Some(RecentRecordingState::Failed));
+    ui.record_recent_admission(scope.clone(), 43, false);
+    ui.record_recent_result(&scope, 43, Some(1234));
+    assert_eq!(ui.recent_state(launch), Some(RecentRecordingState::Saved { duration_ms: 1234 }));
+    ui.bind(Some(2), Some((2, 77, 2)));
+    assert_eq!(ui.recent_state(launch), None);
+}

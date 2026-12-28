@@ -2075,6 +2075,29 @@ impl Drop for ToastOverlay {
     }
 }
 
+// The private output may have received a newer generation in this pass,
+// but it cannot be exported by a worker born to another game/login.
+fn managed_hud_owner_current(
+    running: (u64, u64, Option<u32>, u64),
+    live: (u64, u64, Option<u32>, u64),
+    birth: (u64, u64, Option<u32>, u64),
+) -> bool {
+    live == running && birth == running
+}
+
+#[cfg(test)]
+#[test]
+fn w33_managed_hud_publication_requires_same_pass_owner_and_worker_birth() {
+    let running = (7, 9, Some(42), 11);
+    assert!(managed_hud_owner_current(running, running, running));
+    for changed in [(8,9,Some(42),11),(7,10,Some(42),11),(7,9,Some(43),11),
+        (7,9,None,11),(7,9,Some(42),12)] {
+        assert!(!managed_hud_owner_current(running, changed, running));
+        assert!(!managed_hud_owner_current(running, running, changed));
+        assert!(!managed_hud_owner_current(running, changed, changed));
+    }
+}
+
 fn next_managed_draw_sequence()->u64 {
     static NEXT:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);
     NEXT.fetch_update(Ordering::AcqRel,Ordering::Acquire,|v|v.checked_add(1)).unwrap_or(0)
@@ -2514,6 +2537,9 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
     let login_epoch=app.state.launch_epoch;
     let playing_revision=app.state.playing_revision;
     let game=app.state.playing.filter(|id|*id!=0);
+    // Keep the same actual owner/login/game/revision for both passive-layer
+    // admission and publication after Receive() later in this logic pass.
+    let running_owner=(owner,login_epoch,game,playing_revision);
     let bare=!app.demo && !app.exiting && app.bigpicture.active && app.state.online()
         && owner!=0 && login_epoch!=0 && playing_revision!=0
         && game.is_some_and(|id|app.bigpicture.playback==Playback::Steam(id))
@@ -2545,7 +2571,6 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
     }
     // Only an output that was observed in THIS launch's passive worker can
     // be used. No output at first map means OPEN; root cannot invent one.
-    let running_owner=(owner,login_epoch,game,playing_revision);
     if let Some(layer)=bp.odin.toast_layer.as_mut() {
         if layer.birth_owner!=running_owner {layer.close();}
     }
@@ -3248,7 +3273,10 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
     // pass; the next root caller must see the new generation, not a stale one.
     layer.managed_hud_context = layer.toast_layer.as_ref()
         .filter(|tl| owned.is_some() && game_levels && managed_cover_clear
-            && app.overlay.ingame.is_none() && !tl.closing && tl.birth_owner == running_owner)
+            && app.overlay.ingame.is_none() && !tl.closing
+            && managed_hud_owner_current(running_owner,
+                (app.state.steam_id, app.state.launch_epoch, app.state.playing, app.state.playing_revision),
+                tl.birth_owner))
         .and_then(|tl| tl.managed_output).map(|generation| (generation, socket_ready));
     release_idle_controller(target, &mut layer.controller, layer.drawer.as_mut());
     if target == Playback::Idle && layer.drawer.is_none() {
