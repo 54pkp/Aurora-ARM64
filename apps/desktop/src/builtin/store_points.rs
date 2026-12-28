@@ -153,7 +153,7 @@ impl Pointer {
 struct NativeScope { owner:model::SteamId, login:u64, visit:u64, viewport:egui::ViewportId }
 #[derive(Clone,Copy)]
 struct NativeFrame {
-    scope:NativeScope,frame:u64,active:bool,dir:Option<Dir>,confirm:bool,back:bool,
+    scope:NativeScope,frame:u64,active:bool,restricted:bool,dir:Option<Dir>,confirm:bool,back:bool,
 }
 #[derive(Clone,Copy)]
 struct NativePreviewPaint {scope:NativeScope,frame:u64,detail:bool}
@@ -328,13 +328,13 @@ impl Store {
     /// Native owner routes only the exact points visit. No subpage Back
     /// marker means B remains with the original launcher stack.
     pub(crate) fn route_native_points_input(ctx:&egui::Context,owner:model::SteamId,login:u64,visit:u64,
-        active:bool,presses:&mut Vec<(Press,bool)>)
+        active:bool,restricted:bool,presses:&mut Vec<(Press,bool)>)
     {
         let scope=NativeScope{owner,login,visit,viewport:ctx.viewport_id()};
         let frame=ctx.cumulative_frame_nr();
         let old=ctx.data(|d|d.get_temp::<NativePreviewPaint>(native_preview_key()));
         let covered=presses.iter().any(|(p,_)|matches!(p,Press::Guide|Press::QuickAccess|Press::ToggleOsk|Press::Start));
-        let active=active&&!covered;
+        let active=active&&!covered&&!restricted;
         let back_edge=active&&presses.iter().any(|(p,_)|*p==Press::B);
         let back=back_edge&&old.is_some_and(|p|p.scope==scope&&p.frame.checked_add(1)==Some(frame)&&p.detail);
         let dir=if active&&!back_edge {presses.iter().rev().find_map(|(p,_)|match p{Press::Move(dir)=>Some(*dir),_=>None})}else{None};
@@ -342,11 +342,13 @@ impl Store {
         if active{
             presses.retain(|(p,_)|!matches!(p,Press::Move(_)|Press::A)&&!(back&&*p==Press::B));
         }
-        ctx.data_mut(|d|d.insert_temp(native_input_key(),NativeFrame{scope,frame,active,dir,confirm,back}));
+        ctx.data_mut(|d|d.insert_temp(native_input_key(),NativeFrame{scope,frame,active,restricted,dir,confirm,back}));
     }
 
     pub(crate) fn native_points_present(ctx:&egui::Context)->bool{native_frame(ctx).is_some()}
-    pub(crate) fn native_points_allowed(ctx:&egui::Context)->bool{native_frame(ctx).is_some_and(|n|n.active)}
+    pub(crate) fn native_points_allowed(ctx:&egui::Context)->bool{native_frame(ctx).is_some_and(|n|n.active&&!n.restricted)}
+    pub(crate) fn native_points_restricted(ctx:&egui::Context)->bool{native_frame(ctx).is_some_and(|n|n.restricted)}
+    pub(crate) fn native_points_visit(ctx:&egui::Context)->Option<u64>{native_frame(ctx).map(|n|n.scope.visit)}
     pub(super) fn retire_points_visit(&mut self) {self.points.retire_view();self.points.last_frame=None;}
 
     pub(super) fn points_page(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
@@ -420,7 +422,7 @@ impl Store {
             let neutral=!pointer.held&&!pointer.released&&dir.is_none()&&!raw_confirm&&!confirm
                 &&!ui.input(|i|i.key_down(egui::Key::Enter)||i.key_down(egui::Key::Space));
             let key=preview.key();
-            let choice=point_reward_preview::show(ui,t,preview,back,confirm||native.is_none()&&raw_confirm,horiz,active,neutral);
+            let choice=point_reward_preview::show(ui,t,preview,back,confirm&&native.is_some(),horiz,active,neutral);
             match choice{
                 Choice::Back=>{self.points.preview=None;self.points.restore=Some(Target::Item(key));
                     self.points.focus=self.points.restore;self.points.painted=None;self.points.contact=None;ui.ctx().request_repaint();}
