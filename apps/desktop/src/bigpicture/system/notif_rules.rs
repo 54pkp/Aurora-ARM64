@@ -564,6 +564,7 @@ impl LivePolicyCache {
             self.path = path.to_owned();
             self.last_good = None;
             self.loaded_once = false;
+            self.read = PolicyReadState::FirstUse;
             // Never borrow a prior profile's settings if this one is unreadable.
             self.policy = NotificationPolicy::protected_default();
         }
@@ -582,9 +583,14 @@ impl LivePolicyCache {
                     }
                 }
             }
-            // First use has normal defaults. A gap after a known-good save is
-            // not consent to disclose previews; an explicit saved default is.
-            Err(err) if err.kind() == io::ErrorKind::NotFound && self.last_good.is_none() => {
+            // Only an absence without a previous read fault or save is first use.
+            // A gap while recovering damaged settings is not consent to unmute
+            // or disclose previews, even before a last-good revision exists.
+            Err(err)
+                if err.kind() == io::ErrorKind::NotFound
+                    && self.read == PolicyReadState::FirstUse
+                    && self.last_good.is_none() =>
+            {
                 self.read = PolicyReadState::FirstUse;
                 self.policy = NotificationPolicy::default();
             }
@@ -1052,6 +1058,63 @@ mod tests {
         assert_eq!(cache.get(&first_use), NotificationPolicy::default());
         std::fs::write(&first_use, b"{").unwrap();
         assert!(cache.refresh(&first_use).hide_chat_previews);
+    }
+
+    #[test]
+    fn w42_cold_notification_fault_then_missing_is_not_first_use() {
+        use NotificationCategory::{ChatMessage, LowBattery, ScreenshotSaved};
+
+        let temp = tempfile::tempdir().unwrap();
+        for (fixture, initial_read) in [
+            ("corrupt", PolicyReadState::Invalid),
+            ("not-a-file", PolicyReadState::Unreadable),
+        ] {
+            let path = temp.path().join(fixture);
+            if initial_read == PolicyReadState::Invalid {
+                std::fs::write(&path, b"{").unwrap();
+            } else {
+                std::fs::create_dir(&path).unwrap();
+            }
+            let mut cache = LivePolicyCache::default();
+            cache.refresh(&path);
+            assert!(cache.read == initial_read && cache.last_good.is_none());
+
+            // A transient gap at the same settings path must not create a
+            // writable first-use observation, including after page reopen.
+            std::fs::rename(&path, temp.path().join(format!("{fixture}.away"))).unwrap();
+            for _ in 0..2 {
+                cache.loaded_once = false;
+                cache.get(&path);
+                let (policy, read, receipt) = cache.observation();
+                assert!(read == PolicyReadState::Unreadable && receipt.is_none());
+                for in_game in [false, true] {
+                    assert!(policy.hide_chat_previews);
+                    assert!(!policy.allows_category(ChatMessage, in_game));
+                    assert!(!policy.allows_sound(ChatMessage, in_game));
+                    assert!(policy.allows_category(LowBattery, in_game));
+                    assert!(policy.allows_category(ScreenshotSaved, in_game));
+                }
+            }
+
+            let mut restored = NotificationPolicy::default();
+            restored.set_popup_schedule(PopupSchedule::OutsideGames);
+            std::fs::write(&path, serde_json::to_vec(&restored).unwrap()).unwrap();
+            cache.refresh(&path);
+            let (policy, read, receipt) = cache.observation();
+            assert!(read == PolicyReadState::Saved && receipt.is_some());
+            assert_eq!(policy, restored);
+            assert!(policy.allows_category(ChatMessage, false));
+            assert!(policy.allows_sound(ChatMessage, false));
+            assert!(!policy.allows_category(ChatMessage, true));
+            assert!(!policy.allows_sound(ChatMessage, true));
+        }
+
+        // A genuinely new, absent profile has always supported first use.
+        let mut cache = LivePolicyCache::default();
+        cache.refresh(&temp.path().join("not-yet-created"));
+        let (policy, read, receipt) = cache.observation();
+        assert!(read == PolicyReadState::FirstUse && receipt.is_some());
+        assert_eq!(policy, NotificationPolicy::default());
     }
 
     #[test]
