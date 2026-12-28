@@ -735,6 +735,7 @@ pub(crate) struct ReviewSession {
     hold_cancel_failed: bool,
     hold_cancel_rejected: bool,
     opened_frame: u64,
+    last_presented_frame: Option<u64>,
     presentation_visit: u64,
     reading: ReviewReading,
     confirm_latched: bool,
@@ -771,6 +772,7 @@ impl ReviewSession {
             login_epoch: 0, origin: None, watch: None,
             hold_cancel: None, hold_cancel_failed: false, hold_cancel_rejected: false,
             opened_frame: frame,
+            last_presented_frame: None,
             presentation_visit: REVIEW_VISITS.fetch_add(1, Ordering::Relaxed),
             reading: ReviewReading::default(),
             confirm_latched: false,
@@ -984,6 +986,18 @@ impl ReviewSession {
     fn reset_focus(&mut self) {
         self.set_focus(ReviewControl::Action(ConflictAction::Cancel));
         self.confirm_latched = false;
+    }
+
+    /// A covering blocker may omit this renderer entirely. Do not carry a
+    /// staged overwrite or focus into a resumed presentation after that gap.
+    fn observe_presentation(&mut self, frame: u64, visible: bool) -> bool {
+        let interrupted = !visible || match self.last_presented_frame {
+            Some(previous) => frame < previous || frame > previous.saturating_add(1),
+            None => frame != self.opened_frame,
+        };
+        self.last_presented_frame = visible.then_some(frame);
+        if interrupted { self.reset_controls(frame); }
+        interrupted
     }
 
     fn reset_controls(&mut self, frame: u64) {
@@ -1831,9 +1845,7 @@ pub(crate) fn show(
     let page_visit = bp.page_focus_epoch;
 
     let Some(session) = bp.cloud_conflict.session.as_mut() else { return };
-    if !input_visible {
-        session.reset_controls(frame);
-    }
+    session.observe_presentation(frame, input_visible);
     session.retire_stale_source(frame);
     let armed = session.armed(frame);
     if session.manual_retry.is_some() || session.active_held_retry().is_some_and(|r| !r.rejected) {
@@ -3441,6 +3453,33 @@ mod tests {
         assert_eq!(requests, [KeepLocalUpload]);
         assert!(session.selected_source().is_none());
         assert!(session.resolving.is_none() && session.held_launch.is_some());
+    }
+
+    #[test]
+    fn w47_cloud_review_cover_gap_retires_staged_choice_and_return_batch() {
+        use ConflictAction::*;
+        use ReviewControl::*;
+        let mut modal = inert_launch_review();
+        let session = modal.session.as_mut().unwrap();
+        assert!(!session.observe_presentation(10, true));
+        assert!(!session.observe_presentation(11, true));
+        assert_eq!(session.click_control(Action(KeepLocalUpload), 11), None);
+        assert_eq!(session.selected_source(), Some(KeepLocalUpload));
+        assert!(!session.observe_presentation(11, true)); // same-frame discarded/repaint pass
+        assert!(session.observe_presentation(14, true)); // intervening PIN cover skipped renderer
+        assert!(session.selected_source().is_none());
+        assert_eq!(session.focused_control(), Action(Cancel));
+        assert_eq!(session.click_control(Continue, 14), None);
+        assert_eq!(session.click_control(Action(Cancel), 14), None);
+        assert!(!session.observe_presentation(15, true));
+        assert_eq!(session.click_control(Action(UseCloudWithBackup), 15), None);
+        assert_eq!(session.selected_source(), Some(UseCloudWithBackup));
+        assert!(session.observe_presentation(16, false));
+        assert!(session.selected_source().is_none() && session.held_launch.is_some());
+        assert!(session.observe_presentation(17, true));
+        assert_eq!(session.click_control(Action(Cancel), 17), None);
+        assert!(!session.observe_presentation(18, true));
+        assert_eq!(session.click_control(Action(Cancel), 18), Some(Cancel));
     }
 
     #[test]
