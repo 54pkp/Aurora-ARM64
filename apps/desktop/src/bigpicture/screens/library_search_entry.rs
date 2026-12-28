@@ -1878,6 +1878,11 @@ impl Entry {
                 store_rows.as_ref().map_or(All::Unknown, All::from_projection)
             };
             let aggregate = projection::all_sources_state([library_source, friends_source, store_source_state]);
+            // A current signed-in offline owner is different from a missing
+            // extension, unclassified rows, a restriction or an empty query.
+            let store_offline = !query_empty && self.owner.current_offline() && self.owner.store_allowed;
+            let friends_offline = !friend_ready && self.owner.current_offline();
+            let all_offline = friends_offline || store_offline;
 
             let store_items: &[store::Item] = match store_rows.as_ref() {
                 Some(Projection::Ready(items) | Projection::Partial(items, _)) => items.as_slice(),
@@ -2223,7 +2228,8 @@ impl Entry {
                 match self.ext.tab {
                     SearchTab::Friends => {
                         notice(ui, left, s, &mut y,
-                            if friend_ready { t!("No friends to show") } else { t!("Unavailable") }, false);
+                            if friend_ready { t!("No friends to show") }
+                            else if friends_offline { t!("Offline") } else { t!("Unavailable") }, false);
                     }
                     SearchTab::Library => match lib_rows {
                         status if complete_empty_category(&status) => {
@@ -2247,6 +2253,9 @@ impl Entry {
                                 Projection::Error(_) => {
                                     notice(ui, left, s, &mut y, t!("The store didn't load"), true);
                                 }
+                                Projection::Unavailable if store_offline => {
+                                    notice(ui, left, s, &mut y, t!("Offline"), false);
+                                }
                                 other => status_notice_ref(ui, left, s, &mut y, other, true),
                             }
                         }
@@ -2261,6 +2270,8 @@ impl Entry {
                         All::Loading => notice(ui, left, s, &mut y, t!("Loading…"), false),
                         All::Failed if store_source_state == All::Failed =>
                             notice(ui, left, s, &mut y, t!("The store didn't load"), true),
+                        All::Unknown if all_offline =>
+                            notice(ui, left, s, &mut y, t!("Offline"), false),
                         All::Failed | All::Unknown | All::Matches =>
                             notice(ui, left, s, &mut y, t!("Some search results are unavailable"), false),
                     },
@@ -2270,7 +2281,12 @@ impl Entry {
             if self.ext.tab == SearchTab::All && !cards.is_empty()
                 && [library_source, friends_source, store_source_state].contains(&All::Unknown)
             {
-                notice(ui, left, s, &mut y, t!("Some search results are unavailable"), false);
+                // A partial Library projection already paints its own literal
+                // offline reason below. Do not duplicate the status.
+                if !all_offline || lib_partial != Some(PartialStatus::Offline) {
+                    notice(ui, left, s, &mut y,
+                        if all_offline { t!("Offline") } else { t!("Some search results are unavailable") }, false);
+                }
             }
 
             if matches!(self.ext.tab, SearchTab::All | SearchTab::Library | SearchTab::Tools)
@@ -2670,15 +2686,23 @@ fn re5_paint_status(p: &egui::Painter, card: &ssv::SearchCardLayout, icon: Optio
     }
 }
 
+fn paint_search_notice(p: &egui::Painter, left: f32, right: f32, s: f32,
+    y: f32, text: &str, error: bool) -> f32
+{
+    let width = (right - left).max(1.0);
+    let ink = if error { SpPalette::DANGER } else { SpPalette::GREYNEUTRAL_11 };
+    // A wrapped localized reason owns real content height; it may not
+    // overlap the following retry or another source's status at large scale.
+    let galley = p.layout(text.to_owned(), w::font(16.0 * s), ink, width);
+    let height = galley.rect.height();
+    let bounds = Rect::from_min_size(pos2(left, y), vec2(width, height));
+    p.with_clip_rect(p.clip_rect().intersect(bounds)).galley(bounds.min, galley, ink);
+    (height + 12.0 * s).max(34.0 * s)
+}
+
 fn notice(ui: &Ui, left: f32, s: f32, y: &mut f32, text: &str, error: bool) {
-    ui.painter().text(
-        pos2(left, *y),
-        Align2::LEFT_TOP,
-        text,
-        w::font(16.0 * s),
-        if error { SpPalette::DANGER } else { SpPalette::GREYNEUTRAL_11 },
-    );
-    *y += 34.0 * s;
+    let right = ui.ctx().content_rect().right() - 38.0 * s;
+    *y += paint_search_notice(ui.painter(), left, right, s, *y, text, error);
 }
 
 fn partial_notice(ui: &Ui, left: f32, s: f32, y: &mut f32, status: PartialStatus, store: bool) {
@@ -3386,6 +3410,54 @@ mod re5_search_geometry_tests {
         }
         ctx.set_fonts(fonts);
         ctx
+    }
+
+    #[test]
+    fn w47_long_localized_search_notice_wraps_without_overlapping_following_control() {
+        let ctx = search_paint_context();
+        let message = "An unavailable source has not produced a current complete response. ".repeat(5);
+        for s in [1.0, 1.25, 1.5] {
+            let bounds = Rect::from_min_size(pos2(38.0*s, 104.0*s), vec2(180.0*s, 700.0*s));
+            let mut consumed = 0.0;
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                consumed = paint_search_notice(ui.painter(), bounds.left(), bounds.right(),
+                    s, bounds.top(), &message, true);
+            });
+            out.textures_delta.clear();
+            let text = out.shapes.iter().find_map(|shape| {
+                if let egui::Shape::Text(t) = &shape.shape {
+                    (t.galley.job.text == message).then_some((t, shape.clip_rect))
+                } else { None }
+            }).expect("actual status text");
+            assert!(text.0.galley.rows.len() > 1);
+            assert!(consumed >= text.0.galley.rect.height() + 12.0*s);
+            assert!(consumed > 34.0*s);
+            assert!(text.1.right() <= bounds.right());
+            assert!(text.0.visual_bounding_rect().bottom() < bounds.top() + consumed);
+        }
+    }
+
+    #[test]
+    fn w47_long_missing_header_title_stays_inside_card_at_100_to_150_percent() {
+        let ctx = search_paint_context();
+        let title = "An exceptionally long synthetic library title ".repeat(12);
+        for s in [1.0, 1.25, 1.5] {
+            let art = re5_grid_layout(38.0*s, 104.0*s, 1, s).cards[0].art_rect;
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                re5_paint_art_title(ui.painter(), art, &title, s);
+            });
+            out.textures_delta.clear();
+            let (paint, clip) = out.shapes.iter().find_map(|shape| {
+                if let egui::Shape::Text(text) = &shape.shape {
+                    (text.galley.job.text == title).then_some((text, shape.clip_rect))
+                } else { None }
+            }).expect("real missing header text");
+            assert!(paint.galley.elided && paint.galley.rows.len() == 2);
+            assert!(paint.galley.num_vertices > 0);
+            let inner = art.shrink(8.0*s);
+            assert_eq!(clip, inner);
+            assert!(inner.expand(1.0).contains_rect(paint.visual_bounding_rect()));
+        }
     }
 
     #[test]
