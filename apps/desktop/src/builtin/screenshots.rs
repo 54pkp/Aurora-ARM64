@@ -26,12 +26,40 @@ enum ShotSort {
     Name,
 }
 
+// A path or a second-resolution name is not the identity of the file it
+// names. On native Linux the inode and change time also distinguish a
+// replacement with the same size and displayed timestamp.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct ShotStamp {
+    len: u64,
+    modified: std::time::SystemTime,
+    created: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    inode: (u64, u64, i64, i64),
+}
+
+fn shot_stamp(meta: &std::fs::Metadata) -> Option<ShotStamp> {
+    if !meta.is_file() || meta.len() == 0 { return None; }
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+    Some(ShotStamp {
+        len: meta.len(), modified: meta.modified().ok()?, created: meta.created().ok(),
+        #[cfg(unix)]
+        inode: (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()),
+    })
+}
+
+fn same_shot(scanned: Option<ShotStamp>, observed: Option<ShotStamp>) -> bool {
+    scanned.is_some() && scanned == observed
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ShotEntry {
     app_id: AppId,
     name: String,
     path: PathBuf,
     modified: u64,
+    stamp: Option<ShotStamp>,
     kind: MediaKind,
 }
 
@@ -133,6 +161,8 @@ pub struct Screenshots {
     root: PathBuf,
     unavailable: bool,
     serial: u64,
+    view_epoch: Option<u64>,
+    layout_stamp: Option<(u32, u32, u32)>,
     filter_app: Option<AppId>,
     filter_kind: Option<MediaKind>,
     sort: ShotSort,
@@ -157,6 +187,8 @@ impl Screenshots {
             root: PathBuf::new(),
             unavailable: false,
             serial: 0,
+            view_epoch: None,
+            layout_stamp: None,
             filter_app: None,
             filter_kind: None,
             sort: ShotSort::Newest,
@@ -173,6 +205,8 @@ impl Screenshots {
         // Dropping the old receiver also rejects late A → B → A completions.
         (self.tx, self.rx) = mpsc::unbounded_channel();
         self.scope = None;
+        self.view_epoch = None;
+        self.layout_stamp = None;
         self.root.clear();
         self.shots.clear();
         self.thumbs.clear();
@@ -259,17 +293,39 @@ impl Screenshots {
         self.scope = Some(scope);
     }
 
-    fn decode_image_capped(root: &Path, path: &Path, size: (u32, u32)) -> Result<egui::ColorImage, String> {
+    fn current_stamp(root: &Path, path: &Path) -> Option<ShotStamp> {
+        shot_stamp(&Folder::image(root, path).ok()?.metadata().ok()?)
+    }
+
+    fn entry_current(&self, shot: &ShotEntry) -> bool {
+        same_shot(shot.stamp, Self::current_stamp(&self.root, &shot.path))
+    }
+
+    fn current_path(&self, path: &Path) -> bool {
+        self.shots.iter().find(|shot| shot.path == path)
+            .is_some_and(|shot| self.entry_current(shot))
+    }
+
+    fn decode_image_capped(root: &Path, path: &Path, expected: Option<ShotStamp>, size: (u32, u32)) -> Result<egui::ColorImage, String> {
         let file = Folder::image(root, path).map_err(|e| e.to_string())?;
-        Self::decode_file(file, Some(size))
+        if !same_shot(expected, file.metadata().ok().and_then(|meta| shot_stamp(&meta))) {
+            return Err("screenshot identity changed".into());
+        }
+        let image = Self::decode_file(file, Some(size))?;
+        if !same_shot(expected, Self::current_stamp(root, path)) {
+            return Err("screenshot moved or changed".into());
+        }
+        Ok(image)
     }
 
     pub(crate) fn decode_file(file: std::fs::File, max_thumb: Option<(u32, u32)>) -> Result<egui::ColorImage, String> {
+        let before = file.metadata().ok().and_then(|meta| shot_stamp(&meta))
+            .ok_or("screenshot file identity unavailable")?;
         let mut limits = image::Limits::default();
         limits.max_image_width = Some(MAX_SHOT_DIM);
         limits.max_image_height = Some(MAX_SHOT_DIM);
         limits.max_alloc = Some(MAX_SHOT_ALLOC);
-        let reader = image::ImageReader::new(std::io::BufReader::new(file))
+        let reader = image::ImageReader::new(std::io::BufReader::new(&file))
             .with_guessed_format()
             .map_err(|e| e.to_string())?;
         let mut reader = reader;
@@ -282,10 +338,15 @@ impl Screenshots {
         }
         let rgba = img.to_rgba8();
         let size = [rgba.width() as usize, rgba.height() as usize];
+        if !same_shot(Some(before), file.metadata().ok().and_then(|meta| shot_stamp(&meta))) {
+            return Err("screenshot changed during decode".into());
+        }
         Ok(egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()))
     }
 
-    fn request_thumb(&mut self, key: &Path) {
+    fn request_thumb(&mut self, shot: &ShotEntry) {
+        let key = shot.path.as_path();
+        let expected = shot.stamp;
         if self.thumbs.contains_key(key) || !self.in_flight.insert(key.to_path_buf()) {
             return;
         }
@@ -295,10 +356,9 @@ impl Screenshots {
         let egui_ctx = self.ctx.clone();
         self.rt.spawn_blocking(move || {
             if tx.is_closed() { return; }
-            let thumb = key_owned.parent().zip(key_owned.file_name())
-                .map(|(dir, name)| dir.join("thumbnails").join(name));
-            let image = thumb.and_then(|path| Self::decode_image_capped(&root, &path, (420, 260)).ok())
-                .map(Ok).unwrap_or_else(|| Self::decode_image_capped(&root, &key_owned, (420, 260)));
+            // Legacy sidecars have no authenticated binding to the current
+            // original; use the original, not a coincidentally matching name.
+            let image = Self::decode_image_capped(&root, &key_owned, expected, (420, 260));
             let _ = tx.send(DecodeResult::Thumb { key: key_owned, image });
             egui_ctx.request_repaint();
         });
@@ -307,6 +367,7 @@ impl Screenshots {
     fn request_full(&mut self, path: &Path) {
         let root = self.root.clone();
         let serial = self.serial;
+        let expected = self.shots.iter().find(|shot| shot.path == path).and_then(|s| s.stamp);
         let key_owned = path.to_path_buf();
         self.viewer_tex = None;
         self.viewer_err = None;
@@ -314,7 +375,7 @@ impl Screenshots {
         let egui_ctx = self.ctx.clone();
         self.rt.spawn_blocking(move || {
             if tx.is_closed() { return; }
-            let image = Self::decode_image_capped(&root, &key_owned, (1920, 1200));
+            let image = Self::decode_image_capped(&root, &key_owned, expected, (1920, 1200));
             let _ = tx.send(DecodeResult::Full { key: key_owned, serial, image });
             egui_ctx.request_repaint();
         });
@@ -325,6 +386,10 @@ impl Screenshots {
             match msg {
                 DecodeResult::Thumb { key, image } => {
                     self.in_flight.remove(&key);
+                    if !self.current_path(&key) {
+                        self.thumbs.remove(&key);
+                        continue;
+                    }
                     match image {
                         Ok(ci) => {
                             let h = egui_ctx.load_texture(format!("shot-thumb:{}", key.display()), ci, TextureOptions::LINEAR);
@@ -337,6 +402,10 @@ impl Screenshots {
                 }
                 DecodeResult::Full { key, serial, image } => {
                     if self.serial == serial && self.viewer.as_ref() == Some(&key) {
+                        if !self.current_path(&key) {
+                            self.close_viewer();
+                            continue;
+                        }
                         match image {
                             Ok(ci) => {
                                 let h = egui_ctx.load_texture(format!("shot-full:{}", key.display()), ci, TextureOptions::LINEAR);
@@ -450,9 +519,11 @@ fn scan(root: &Path, album: &Path, shared: bool) -> std::io::Result<Vec<ShotEntr
                 _ => continue,
             };
             let name = file.file_name().to_string_lossy().into_owned();
-            let modified = file.metadata()?.modified().ok()
+            let meta = file.metadata()?;
+            let modified = meta.modified().ok()
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0);
-            out.push(ShotEntry { app_id, path, name, modified, kind });
+            let stamp = shot_stamp(&meta);
+            out.push(ShotEntry { app_id, path, name, modified, stamp, kind });
         }
     }
     Ok(out)
@@ -492,8 +563,20 @@ impl Extension for Screenshots {
             .then_some(ctx.state.steam_id).filter(|id| model::account_id(*id) != 0);
         let shared = self.scope.as_ref().is_some_and(|s| s.owner == owner && s.shared);
         let scope = Scope::new(owner, &ctx.local.steam_root, shared);
-        if self.scope.as_ref() != Some(&scope) {
+        let epoch = ctx.state.launch_epoch;
+        if self.scope.as_ref() != Some(&scope) || self.view_epoch != Some(epoch) {
             self.reload(scope);
+            self.view_epoch = Some(epoch);
+        }
+        let viewport = ui.ctx().content_rect();
+        let layout = (viewport.width().to_bits(), viewport.height().to_bits(), ui.ctx().pixels_per_point().to_bits());
+        let layout_changed = self.layout_stamp.replace(layout).is_some_and(|old| old != layout);
+        if layout_changed {
+            self.confirm_delete = None;
+            self.close_viewer();
+        }
+        if self.viewer.as_ref().is_some_and(|path| !self.current_path(path)) {
+            self.close_viewer();
         }
         self.drain_decoded(ui.ctx());
 
@@ -603,31 +686,31 @@ impl Extension for Screenshots {
                 return;
             }
 
-            let cols = ((ui.available_width() + 12.0) / 252.0).floor().max(1.0) as usize;
-            let card_w = ((ui.available_width() - 12.0 * (cols as f32 - 1.0)) / cols as f32).clamp(180.0, 280.0);
-            let img_h = (card_w * 9.0 / 16.0).round();
+            let width = ui.available_width().max(1.0);
+            let cols = ((width + 12.0) / 252.0).floor().max(1.0) as usize;
+            let card_w = ((width - 12.0 * (cols as f32 - 1.0)) / cols as f32).clamp(1.0, 280.0);
+            let inner_w = (card_w - 16.0).max(1.0);
+            let img_h = (inner_w * 9.0 / 16.0).round().max(1.0);
 
             egui::ScrollArea::vertical().id_salt("shots-grid").auto_shrink([false, false]).show(ui, |ui| {
                 for row in visible.chunks(cols) {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 12.0;
                         for shot in row {
-                            if shot.kind == MediaKind::Screenshot {
-                                self.request_thumb(&shot.path);
-                            }
                             let game_name = ctx
                                 .state
                                 .app_name(shot.app_id)
                                 .map(String::from)
                                 .unwrap_or_else(|| format!("App {}", shot.app_id));
-                            let frame_resp = egui::Frame::new()
+                            // Stable identity across game/name ties, rows, sort and scale.
+                            let frame_resp = ui.push_id((shot.app_id, &shot.path, shot.stamp), |ui| egui::Frame::new()
                                 .fill(t.surface)
                                 .stroke(Stroke::new(1.0, t.border))
                                 .corner_radius(t.corner_small())
                                 .inner_margin(Margin::same(8))
                                 .show(ui, |ui| {
-                                    ui.set_width(card_w - 16.0);
-                                    let (img_rect, img_resp) = ui.allocate_exact_size(vec2(card_w - 16.0, img_h), Sense::click());
+                                    ui.set_width(inner_w);
+                                    let (img_rect, img_resp) = ui.allocate_exact_size(vec2(inner_w, img_h), Sense::click());
                                     if shot.kind == MediaKind::Clip {
                                         ui.painter().rect_filled(img_rect, CornerRadius::same(4), t.raised);
                                         ui.painter().text(
@@ -642,7 +725,13 @@ impl Extension for Screenshots {
                                                 let _ = open::that_detached(dir);
                                             }
                                         }
-                                    } else {
+                                    } else if ui.is_rect_visible(img_rect) {
+                                        let current = self.entry_current(shot);
+                                        if current {
+                                            self.request_thumb(shot);
+                                        } else {
+                                            self.thumbs.remove(&shot.path);
+                                        }
                                         match self.thumbs.get(&shot.path).and_then(|o| o.as_ref()) {
                                             Some(tex) => {
                                                 ui.painter().rect_filled(img_rect, CornerRadius::same(4), t.raised);
@@ -656,14 +745,14 @@ impl Extension for Screenshots {
                                                     Color32::WHITE,
                                                 );
                                             }
-                                            None if self.thumbs.contains_key(&shot.path) => {
+                                            None if !current || self.thumbs.contains_key(&shot.path) => {
                                                 ui.painter().text(img_rect.center(), egui::Align2::CENTER_CENTER, t!("Preview unavailable"), w::font(13.0), t.text_dim);
                                             }
                                             None => {
                                                 w::skeleton(ui, &t, img_rect, CornerRadius::same(4));
                                             }
                                         }
-                                        if img_resp.on_hover_cursor(egui::CursorIcon::ZoomIn).clicked() {
+                                        if current && !layout_changed && img_resp.on_hover_cursor(egui::CursorIcon::ZoomIn).clicked() {
                                             open_shot = Some(shot.path.clone());
                                         }
                                     }
@@ -690,7 +779,7 @@ impl Extension for Screenshots {
                                         });
                                     });
                                 })
-                                .response;
+                                .response).inner;
                             if frame_resp.hovered() {
                                 ui.painter().rect_stroke(frame_resp.rect, t.corner_small(), Stroke::new(1.5, t.accent), egui::StrokeKind::Inside);
                             }
@@ -710,7 +799,7 @@ impl Extension for Screenshots {
         if reload_now {
             if let Some(scope) = self.scope.clone() { self.reload(scope); }
             ui.ctx().request_repaint();
-        } else if let Some(path) = open_shot.filter(|p| visible(&self.shots, self.filter_app, self.filter_kind, p)) {
+        } else if let Some(path) = open_shot.filter(|p| visible(&self.shots, self.filter_app, self.filter_kind, p) && self.current_path(p)) {
             self.close_viewer();
             self.viewer = Some(path.clone());
             self.request_full(&path);
@@ -758,12 +847,13 @@ impl Extension for Screenshots {
         if let Some(view_path) = self.viewer.clone() {
             let mut close = ui.input(|i| i.key_pressed(egui::Key::Escape));
             let mut lightbox_delete: Option<(PathBuf, String)> = None;
+            let width = (viewport.width() - 48.0).clamp(1.0, 820.0);
+            let height = (viewport.height() - 160.0).clamp(1.0, 480.0);
             ui::widgets::modal(ui.ctx(), egui::Id::unique("screenshot-viewer-modal")).show(ui.ctx(), |ui| {
-                ui.set_width(820.0);
-                ui.horizontal(|ui| {
-                    let name = view_path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-                    ui.label(w::text_semibold(&name, 14.5, t.text));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.set_width(width);
+                let name = view_path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                ui.add(egui::Label::new(w::text_semibold(&name, 14.5, t.text)).truncate());
+                ui.horizontal_wrapped(|ui| {
                         if w::button(ui, &t, Some(icons::X), t!("Close"), w::Kind::Secondary, w::Size::Sm).clicked() {
                             close = true;
                         }
@@ -781,12 +871,11 @@ impl Extension for Screenshots {
                                 let _ = open::that_detached(dir);
                             }
                         }
-                    });
                 });
                 ui.add_space(4.0);
                 ui.add(egui::Label::new(w::text(view_path.display().to_string(), 11.5, t.text_dim)).truncate());
                 ui.add_space(6.0);
-                let (rect, _) = ui.allocate_exact_size(vec2(820.0, 480.0), Sense::hover());
+                let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
                 match &self.viewer_tex {
                     Some((p, tex)) if *p == view_path => {
                         let ts = tex.size_vec2();
@@ -832,7 +921,7 @@ mod screenshot_scope_tests {
     #[test]
     fn wave3_visible_actions_agree_with_gallery_after_a_filter_change() {
         let make = |id, name: &str, kind| ShotEntry {
-            app_id: id, name: name.into(), path: base().join(id.to_string()).join(name), modified: 10, kind,
+            app_id: id, name: name.into(), path: base().join(id.to_string()).join(name), modified: 10, stamp: None, kind,
         };
         let rows = [make(42, "a.png", MediaKind::Screenshot), make(42, "b.mp4", MediaKind::Clip),
             make(43, "a.png", MediaKind::Screenshot)];
@@ -872,7 +961,7 @@ mod screenshot_scope_tests {
         let (_, folder) = local.album(|| base().join("config")).unwrap();
         let path = folder.join("42/photo.png");
         assert_eq!(path, base().join("config/screenshots/42/photo.png"));
-        let shots = [ShotEntry { app_id: 42, name: "photo.png".into(), path: path.clone(), modified: 0, kind: MediaKind::Screenshot }];
+        let shots = [ShotEntry { app_id: 42, name: "photo.png".into(), path: path.clone(), modified: 0, stamp: None, kind: MediaKind::Screenshot }];
         assert!(visible(&shots, game_filter(Some(" 42 ")), None, &path));
         assert!(!visible(&shots, game_filter(Some("43")), None, &path));
         assert!(!visible(&shots, None, None, &base().join("elsewhere/photo.png")));
@@ -882,9 +971,9 @@ mod screenshot_scope_tests {
     #[test]
     fn filter_entries_separates_all_screenshots_and_clips_via_media_manager() {
         let shots = [
-            ShotEntry { app_id: 42, name: "a.png".into(), path: base().join("42/a.png"), modified: 100, kind: MediaKind::Screenshot },
-            ShotEntry { app_id: 42, name: "b.mp4".into(), path: base().join("42/b.mp4"), modified: 200, kind: MediaKind::Clip },
-            ShotEntry { app_id: 730, name: "c.jpg".into(), path: base().join("730/c.jpg"), modified: 150, kind: MediaKind::Screenshot },
+            ShotEntry { app_id: 42, name: "a.png".into(), path: base().join("42/a.png"), modified: 100, stamp: None, kind: MediaKind::Screenshot },
+            ShotEntry { app_id: 42, name: "b.mp4".into(), path: base().join("42/b.mp4"), modified: 200, stamp: None, kind: MediaKind::Clip },
+            ShotEntry { app_id: 730, name: "c.jpg".into(), path: base().join("730/c.jpg"), modified: 150, stamp: None, kind: MediaKind::Screenshot },
         ];
         let all = filter_entries(&shots, None, None, ShotSort::Newest);
         assert_eq!(all.len(), 3);
@@ -919,6 +1008,7 @@ mod screenshot_scope_tests {
             name: "20261217120000_1.png".into(),
             path: shot.clone(),
             modified: 100,
+            stamp: None,
             kind: MediaKind::Screenshot,
         }];
 
@@ -959,6 +1049,31 @@ mod screenshot_scope_tests {
         assert!(gallery.tx.send(DecodeResult::Full { key: path, serial, image: Err(String::new()) }).is_ok());
         gallery.drain_decoded(&egui::Context::default());
         assert!(gallery.viewer_err.is_none());
+    }
+
+    #[test]
+    fn w37_shot_stamp_rejects_missing_and_replacement_with_same_visible_time() {
+        use std::time::{Duration, UNIX_EPOCH};
+        let initial = ShotStamp { len: 12, modified: UNIX_EPOCH + Duration::from_secs(2),
+            created: Some(UNIX_EPOCH),
+            #[cfg(unix)]
+            inode: (1, 2, 3, 4),
+        };
+        let changed = ShotStamp { len: 13, ..initial };
+        let replaced = ShotStamp { created: Some(UNIX_EPOCH + Duration::from_secs(1)),
+            #[cfg(unix)]
+            inode: (1, 5, 3, 4),
+            ..initial };
+        assert!(same_shot(Some(initial), Some(initial)));
+        assert!(!same_shot(Some(initial), Some(changed)));
+        assert!(!same_shot(Some(initial), Some(replaced)));
+        assert!(!same_shot(Some(initial), None));
+        assert!(!same_shot(None, None));
+        let a = egui::Id::new((42u32, base().join("42/same.jpg"), Some(initial)));
+        let b = egui::Id::new((43u32, base().join("43/same.jpg"), Some(initial)));
+        let c = egui::Id::new((42u32, base().join("42/same.jpg"), Some(replaced)));
+        assert_ne!(a, b);
+        assert_ne!(a, c);
     }
 
     #[test]

@@ -368,6 +368,7 @@ pub(super) struct GameMenu {
     pub(super) handoff_login: super::handoff::LoginWatch,
     game: Playback,
     controller: Option<bridge::Bridge>,
+    replay_queue: Vec<super::ReplayQueueStamp>,
     target_guard: Option<controller_target::TargetSwitchGuard>,
     target_ready: Option<mpsc::Receiver<()>>,
     drawer: Option<Drawer>,
@@ -1073,7 +1074,14 @@ impl GameMenu {
         }
     }
 
+    pub(super) fn enqueue_scoped_replay(&mut self, queued: super::ReplayQueueStamp) {
+        // The physical reader already stamped this edge. Never restamp here,
+        // and bound the secondary host handoff while a frame is in flight.
+        if !self.paused && self.replay_queue.len() < 8 { self.replay_queue.push(queued); }
+    }
+
     pub(super) fn invalidate_input(&mut self, preparing: bool) {
+        self.replay_queue.clear();
         self.game_scaling.revoke();
         self.clear_recovery();
         self.overlay_debounce = ChordDebouncer::default();
@@ -3894,6 +3902,7 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
     let playing = app.bigpicture.playback;
     let active = app.bigpicture.active && !app.demo && !app.exiting;
     let has_sway = app.overlay.has_sway_odin_presses();
+    let has_replay = !app.bigpicture.odin.replay_queue.is_empty();
     let odin_session = odin_session_active();
     let probe = app.bigpicture.odin.test.is_some() && app.demo;
     let main_now = main.input(|i| i.time);
@@ -4042,18 +4051,21 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
         && state.drawer.is_none()
         && state.toast_layer.is_none()
         && !has_sway
+        && !has_replay
         && !has_ingame_toasts
         && !has_ingame_hud
         && !failed
     {
         return;
     }
-    let mut buttons: Vec<(Press, bool, Option<CaptureEpoch>)> = state.take_unbridged_pad_presses()
-        .into_iter().map(|press| (press, false, None)).collect();
+    let mut buttons: Vec<(Press, bool, Option<CaptureEpoch>, Option<super::ReplayQueueStamp>)> =
+        state.take_unbridged_pad_presses().into_iter().map(|press| (press, false, None, None)).collect();
+    buttons.extend(std::mem::take(&mut state.replay_queue).into_iter()
+        .map(|queued| (Press::SaveClip, false, None, Some(queued))));
     if probe && let Some(keys) = &state.test {
         for event in keys.try_iter() {
             match event {
-                ProbeEvent::Key(key) => buttons.push((key, false, None)),
+                ProbeEvent::Key(key) => buttons.push((key, false, None, None)),
                 ProbeEvent::ActivatePlugin => {
                     if let Some(drawer) = &mut state.drawer
                         && !drawer.closing
@@ -4109,7 +4121,7 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
     let mut bridge_pressed = false;
     if let Some(bridge) = &mut state.controller {
         loop {
-            let (press, capture) = match bridge.next_captured_press(app.prefs.bigpicture_swap_ab) {
+            let (press, capture, replay) = match bridge.next_scoped_press(app.prefs.bigpicture_swap_ab) {
                 Ok(Some(event)) => event,
                 Ok(None) => break,
                 Err(()) => {
@@ -4118,14 +4130,14 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
                 }
             };
             bridge_pressed = true;
-            buttons.push((press, true, capture));
+            buttons.push((press, true, capture, replay));
         }
     }
     if failed {
         state.clear_recovery();
         // Drop input from the failed bridge. Sway ticks have their own
         // authenticated source and must still be drained on this wake.
-        buttons.retain(|(_, from_bridge, _)| !*from_bridge);
+        buttons.retain(|(_, from_bridge, _, _)| !*from_bridge);
         bridge_pressed = false;
         if state.drawer.as_ref().is_some_and(|drawer| drawer.bridge_owned)
             && let Some(mut drawer) = state.drawer.take()
@@ -4146,7 +4158,7 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
         } else {
             false
         };
-        let should_return = !has_sway && state.drawer.is_none();
+        let should_return = !has_sway && !has_replay && state.drawer.is_none();
         if warn {
             app.toast(
                 main.input(|i| i.time),
@@ -4160,7 +4172,7 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
         state = &mut app.bigpicture.odin;
     }
     for press in app.overlay.drain_sway_odin_presses() {
-        buttons.push((press, false, None));
+        buttons.push((press, false, None, None));
     }
     // A wake scheduled while draining the bridge will invalidate the
     // drawer in SteamApp::logic. Never dispatch these keys in the meantime.
@@ -4197,7 +4209,7 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
     // End the mutable layer borrow before the read-only app/library snapshots.
     // A bare game frame never needs to poll the shortcut child.
     let check_shortcut = game_levels && (state.drawer.is_some()
-        || buttons.iter().any(|(key, _, _)| overlay_trigger(*key).is_some()));
+        || buttons.iter().any(|(key, _, _, _)| overlay_trigger(*key).is_some()));
     let recording_visible = matches!(playing, Playback::Steam(app_id)
         if super::recording_uncovered(app, app_id, main_now));
     let shortcut_scope = if check_shortcut { current_shortcut_battery_scope(app) } else { None };
@@ -4205,7 +4217,7 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
     let mut layer = std::mem::take(&mut bp.odin);
     let mut actions = vec![];
     let mut bridge_instant_action = false;
-    let opening=buttons.iter().any(|(key,_,_)|overlay_trigger(*key).is_some());
+    let opening=buttons.iter().any(|(key,_,_,_)|overlay_trigger(*key).is_some());
     if opening || layer.drawer.is_some() {
         super::input::revoke_voice_input(main);
         crate::odin_sway::game_input::revoke();
@@ -4216,12 +4228,12 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
         app.overlay.sync_managed_shortcut_hud(main,None,None,false);
         if let Some(tl) = layer.toast_layer.as_mut().filter(|tl| tl.shortcut_visit.is_some()) { tl.close(); }
     }
-    if buttons.iter().any(|(key, _, _)| *key == Press::B) {
+    if buttons.iter().any(|(key, _, _, _)| *key == Press::B) {
         if let Some(drawer) = layer.drawer.as_mut() { drawer.cancel_native_pad(); }
-        buttons.retain(|(key, _, _)| *key == Press::B);
+        buttons.retain(|(key, _, _, _)| *key == Press::B);
         buttons.truncate(1);
     }
-    for (key, from_bridge, capture) in buttons {
+    for (key, from_bridge, capture, replay) in buttons {
         let trigger = overlay_trigger(key);
         if from_bridge && (trigger.is_some() || capture.is_some())
             && !capture.as_ref().is_some_and(|epoch| {
@@ -4292,9 +4304,13 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
         }
         if key == Press::B { app.recording_ui.cancel_unconfirmed(); }
         if key == Press::SaveClip {
-            let native_visible = recording_visible && layer.drawer.is_none()
+            // Never admit an edge in the same batch as a cover opener, even
+            // if the SaveClip arrived before the opener in that drain.
+            let native_visible = odin_session && recording_visible && !opening && layer.drawer.is_none()
                 && layer.toast_layer.is_none() && !layer.paused;
-            super::trigger_save_clip_after_cover_check(app, main_now, native_visible);
+            if let Some(queued) = replay {
+                super::trigger_scoped_replay(app, main_now, native_visible, queued);
+            }
             if from_bridge {
                 bridge_instant_action = true;
             }

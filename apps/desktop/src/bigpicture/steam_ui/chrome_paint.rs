@@ -499,7 +499,7 @@ fn compute_top_bar_layout(
 
 /// Read-only frame evidence. A false/unknown predicate gets no rectangle, no ink and no input.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Re5Left { Browser, Title, Expanded, Icon, Hidden }
+enum Re5Left { Browser, Title, ControllerTitle, Expanded, Icon, Hidden }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Re5Indicators {
@@ -563,7 +563,7 @@ fn re5_header_layout_with_reason(
     // Without a floor, a full cluster could consume its entire rect even
     // when there is no connection reason. Reserve ink beyond the magnifier
     // in either case; wide, unconstrained cells keep their measured widths.
-    let left_preferred = if matches!(left, Re5Left::Expanded | Re5Left::Title | Re5Left::Browser)
+    let left_preferred = if matches!(left, Re5Left::Expanded | Re5Left::Title | Re5Left::ControllerTitle | Re5Left::Browser)
     { (96.0 * nominal).min(space * 0.20) } else { 0.0 };
     // Keep useful space for the time and opt-in battery reading before
     // returning surplus to long status copy. Keep the normal CSS widths when
@@ -938,6 +938,20 @@ fn home_top_controls_keep_known_positions_and_reserve_live_status_space() {
 }
 
 /// Pure painter for the SteamOS `40px` Top Bar.
+/// Uncovered Controller Overview: the stock title starts 38 CSS px into the
+/// left slot. Preserve a bounded amount of space for the actual label in a
+/// compressed bar, and never let even a localized glyph overhang the cluster.
+fn controller_title_text_cell(slot: Rect, s: f32) -> Option<Rect> {
+    if !slot.is_positive() || !primitives::rect_is_finite(slot) { return None; }
+    let leading = (38.0 * s).min(slot.width() * 0.32);
+    let trailing = (8.0 * s).min(slot.width() * 0.10);
+    let cell = Rect::from_min_max(
+        pos2(slot.left() + leading, slot.top()),
+        pos2(slot.right() - trailing, slot.bottom()),
+    );
+    (cell.width() >= 1.0).then_some(cell)
+}
+
 fn paint_top_bar_chrome(
     p: &Painter,
     layout: &TopBarLayout,
@@ -1001,6 +1015,14 @@ fn paint_top_bar_with_home_marks(
                 // header owns the backdrop. Never composite a second black wash.
                 paint_search_bar(p, layout.search_rect, appearance.search_page_input || state.search_focused,
                     state.search_placeholder, None, s, false, appearance);
+            }
+            Re5Left::ControllerTitle => {
+                if let (Some(label), Some(cell)) =
+                    (title, controller_title_text_cell(layout.search_rect, s))
+                {
+                    paint::line(&p.with_clip_rect(cell), cell.left_center(), Align2::LEFT_CENTER,
+                        label, w::font_medium(16.0 * s), SpPalette::HIGH_EMPHASIS, cell.width());
+                }
             }
             Re5Left::Title | Re5Left::Browser => {
                 let r = layout.search_rect;

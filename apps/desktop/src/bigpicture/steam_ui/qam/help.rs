@@ -178,6 +178,110 @@ fn help_label(p: &egui::Painter, label: &str, width: f32, scale: f32) -> std::sy
     p.layout_job(job)
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct ActionStyle {
+    pub min_height: f32,
+    pub gap: f32,
+    pub font: f32,
+    pub pad_x: f32,
+    pub pad_y: f32,
+    pub radius: f32,
+    pub emphasize_focus: bool,
+}
+
+/// One measured scroll row, one stable focus ID, one activation target.
+/// A clipped row remains in D-pad order so the drawer can reveal it, but
+/// even Focus's one-shot A cannot navigate until the whole button is shown.
+pub(crate) fn draw_action(
+    rows: &mut super::DrawerRows<'_>,
+    id: Id,
+    title: &str,
+    enabled: bool,
+    style: ActionStyle,
+) -> (bool, bool) {
+    let width = rows.span.span();
+    if !width.is_finite() || width <= 0.0 {
+        return (false, false);
+    }
+    let clip = rows.clip.intersect(rows.ui.clip_rect());
+    let pad_x = style.pad_x.min(width * 0.25);
+    let label_width = (width - 2.0 * pad_x).max(1.0);
+
+    let high_contrast = style.emphasize_focus
+        && rows.ui.ctx().data(|d| {
+            d.get_temp::<bool>(Id::unique("aurora_decky_live_high_contrast"))
+                .unwrap_or(false)
+        });
+    let normal_ink = if enabled {
+        SpPalette::FIELD_LABEL
+    } else {
+        rows.theme.text_faint
+    };
+    let measure = |medium, ink| {
+        let font = if medium {
+            w::font_medium(style.font)
+        } else {
+            w::font(style.font)
+        };
+        let mut job =
+            egui::text::LayoutJob::simple(title.to_owned(), font, ink, label_width);
+        job.halign = egui::Align::Center;
+        job.wrap.max_rows = usize::MAX;
+        job.wrap.overflow_character = None;
+        rows.ui.painter().layout_job(job)
+    };
+    let normal_label = measure(high_contrast, normal_ink);
+    let focused_label = enabled.then(|| measure(style.emphasize_focus, SpPalette::FOCUS_INK));
+    // Reserve the maximum of both layouts so receiving focus cannot move
+    // the button under a finger or cause the drawer to chase a new row height.
+    let label_h = normal_label
+        .size()
+        .y
+        .max(focused_label.as_ref().map_or(0.0, |g| g.size().y));
+    let height = style.min_height.max(label_h + 2.0 * style.pad_y);
+    let rect = Rect::from_min_max(
+        pos2(rows.span.min, rows.y),
+        pos2(rows.span.max, rows.y + height),
+    );
+    rows.y = rect.bottom() + style.gap;
+
+    let full = enabled
+        && rect.is_finite()
+        && clip.is_positive()
+        && clip.contains_rect(rect);
+    let can_activate = rows.active && full && !rows.ui.ctx().will_discard();
+    let hit = enabled.then(|| {
+        rows.focus.item(
+            rows.ui,
+            id,
+            rect,
+            if can_activate { clip } else { Rect::NOTHING },
+            rows.place,
+        )
+    });
+    let focused = hit.as_ref().is_some_and(|hit| hit.focused);
+    if focused {
+        rows.focus.hide_ring();
+    }
+    let visible = clip.intersect(rect);
+    if visible.is_positive() {
+        let painter = rows.ui.painter().with_clip_rect(visible);
+        let (bg, ink, text) = if focused {
+            (
+                SpPalette::FOCUS_BG,
+                SpPalette::FOCUS_INK,
+                focused_label.unwrap_or(normal_label),
+            )
+        } else {
+            (egui::Color32::from_rgb(50, 55, 61), normal_ink, normal_label)
+        };
+        painter.rect_filled(rect, paint::radius(style.radius), bg);
+        let text_top_left = rect.center() - text.size() * 0.5;
+        painter.galley(text_top_left - text.rect.min.to_vec2(), text, ink);
+    }
+    (can_activate && hit.is_some_and(|hit| hit.activated), full)
+}
+
 /// Content-only renderer. Returns the end of its viewport content, never an
 /// action; button/pointer presses on these rows have no command consumer.
 #[allow(clippy::too_many_arguments)]
@@ -192,6 +296,11 @@ pub(crate) fn draw_help(
     place: Place,
     model: &HelpModel,
 ) -> f32 {
+    // With no physical Guide combinations there is no shortcut sheet to
+    // scroll or focus. Leave the real Back control in the owning page.
+    if model.family == GlyphFamily::Keyboard {
+        return start_y;
+    }
     let s = primitives::sanitize_scale(scale);
     let clip = clip.intersect(ui.clip_rect());
     let body = ui.painter().with_clip_rect(clip);
@@ -206,10 +315,6 @@ pub(crate) fn draw_help(
     );
     let mut y = start_y + header_h;
 
-    if model.family == GlyphFamily::Keyboard {
-        // No synthesized keyboard Guide combinations.
-        return y;
-    }
     for row in rows(model).into_iter().filter(|row| row.enabled) {
         let width = end_x - span.min;
         let pad = (10.0 * s).min(width * 0.08);
@@ -247,9 +352,8 @@ pub(crate) fn draw_help(
             place,
         );
         y = rect.bottom();
-        let whole_fits = rect.height() > clip.height() + 0.5
-            || (rect.top() >= clip.top() - 1.0 && rect.bottom() <= clip.bottom() + 1.0);
-        let visible = if whole_fits { rect.intersect(clip) } else { Rect::NOTHING };
+        // These rows are read-only. Keep the visible slice readable while scrolling.
+        let visible = rect.intersect(clip);
         if !visible.is_positive() {
             continue;
         }
@@ -448,7 +552,7 @@ mod tests {
             },
             |ui| {
                 focus.begin(ui, None, false);
-                draw_help(
+                y = draw_help(
                     ui,
                     &mut focus,
                     screen,
@@ -461,12 +565,13 @@ mod tests {
                 );
             },
         );
+        out.textures_delta.clear();
+        assert_eq!(y, 40.0, "no empty Guide header or reserved row");
         assert!((0..7).all(|i| !focus.exists(id(i))));
         assert!(
             !out.shapes
                 .iter()
-                .any(|shape| has_text(&shape.shape, "Guide"))
+                .any(|shape| has_text(&shape.shape, "Guide") || has_text(&shape.shape, t!("STEAM Shortcuts")))
         );
-        out.textures_delta.clear();
     }
 }

@@ -572,8 +572,13 @@ impl Drafts {
     // Physical edits run before painting. The first unavailable frame must
     // not modify or copy the draft that belonged to the previous view.
     pub(super) fn accepts_editor_input(&self, state: &client::State) -> bool {
-        self.emoticon_input_recent().is_none()
-            && self.owner != 0 && self.owner == state.steam_id && self.suspended.is_none()
+        self.emoticon_input_recent().is_none() && self.accepts_picker_owner(state)
+    }
+
+    // The picker may own text input without making its authenticated draft
+    // unavailable. This does not authorize physical edits to the composer.
+    pub(super) fn accepts_picker_owner(&self, state: &client::State) -> bool {
+        self.owner != 0 && self.owner == state.steam_id && self.suspended.is_none()
             && self.reader.is_none_or(|view| view.owner == state.steam_id
                 && state.phase == client::state::Phase::LoggedIn && view.epoch == state.launch_epoch)
             && !self.navigation_blocked && match self.target {

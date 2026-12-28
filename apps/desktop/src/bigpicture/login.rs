@@ -1716,7 +1716,8 @@ fn draw_connection_error(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> Opt
     let name = who.map(|a| a.persona_name.as_str()).filter(|name| !name.is_empty()).unwrap_or(&err.account);
     paint::line(&p, at(161.0), Align2::CENTER_TOP, name, w::font_semibold(20.0 * s), ink.text, col_w);
 
-    let mut choice = None;
+    let mut actions = crate::offline_ui::ConnectionActions::default();
+    let clip = ui.clip_rect().intersect(f.view);
     for ((id, icon, label, kind, action), rect) in buttons.into_iter().zip(layout.buttons) {
         let activated = if steam_skin {
             let idle = if matches!(kind, Kind::Primary) {
@@ -1733,15 +1734,12 @@ fn draw_connection_error(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> Opt
             }
             hit.activated
         };
-        if activated {
-            nav_sound::play_input_cue(
-                ui.ctx(), if matches!(action, Choice::Back) { Cue::Back } else { Cue::Confirm },
-                ui.is_enabled() && ui.is_visible(),
-            );
-            choice = Some(action);
+        if activated && ui.is_enabled() && ui.is_visible() && rect.is_positive() && clip.contains_rect(rect) {
+            actions.record(action);
         }
     }
 
+    let mut toggle_auto = false;
     if err.offline_ready {
         let row_r = layout.notice;
         let hit = bp.focus.item(ui, err_auto_id().with(scope), row_r, f.view, Place::Page);
@@ -1789,10 +1787,8 @@ fn draw_connection_error(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> Opt
                 bp.focus.ring_around(row_r, 12.0 * s);
             }
         }
-        if hit.activated && choice.is_none() {
-            nav_sound::play_input_cue(ui.ctx(), Cue::Confirm, ui.is_enabled() && ui.is_visible());
-            f.app.prefs.auto_offline = !f.app.prefs.auto_offline;
-        }
+        toggle_auto = hit.activated && ui.is_enabled() && ui.is_visible()
+            && row_r.is_positive() && clip.contains_rect(row_r);
     } else {
         let label = t!("Offline mode needs one online sign-in on this PC first.");
         let font = w::font(17.0 * s);
@@ -1800,8 +1796,14 @@ fn draw_connection_error(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> Opt
         paint::wrapped(&p, pos2(cx - width * 0.5, layout.notice.top()), label, font, ink.faint, width, 3);
     }
 
-    if let Some(choice) = choice {
+    if let Some(choice) = actions.choice() {
+        nav_sound::play_input_cue(ui.ctx(), if choice == Choice::Back { Cue::Back } else { Cue::Confirm }, true);
         crate::offline_ui::choose_connection(f.app, &err, visit, choice);
+        ui.ctx().request_repaint();
+    } else if actions.is_empty() && toggle_auto {
+        nav_sound::play_input_cue(ui.ctx(), Cue::Confirm, true);
+        let value = !f.app.prefs.auto_offline;
+        crate::offline_ui::set_auto_offline_for_card(f.app, &err, visit, value);
         ui.ctx().request_repaint();
     }
     Some(if err.offline_ready { err_offline_id() } else { err_retry_id() }.with(scope))

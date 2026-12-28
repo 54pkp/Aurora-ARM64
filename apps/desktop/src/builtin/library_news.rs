@@ -40,6 +40,7 @@ enum EventPhase {
 // stale row in memory does not give Home or its Reader a current GID.
 #[derive(Clone)]
 struct NewsSnapshot {
+    generation: u64,
     events: Arc<Vec<GameEvent>>,
     visibility_ends: Vec<(String, u64)>,
     boundary: Option<u64>,
@@ -47,11 +48,11 @@ struct NewsSnapshot {
 }
 
 impl NewsSnapshot {
-    fn new(read: EventRead, now: Instant, unix: u64) -> Self {
+    fn new(read: EventRead, generation: u64, now: Instant, unix: u64) -> Self {
         let ttl = read.next_boundary.map_or(NEWS_TTL,
             |edge| NEWS_TTL.min(Duration::from_secs(edge.saturating_sub(unix))));
         Self {
-            events: Arc::new(read.events), visibility_ends: read.visibility_ends,
+            generation, events: Arc::new(read.events), visibility_ends: read.visibility_ends,
             boundary: read.next_boundary, expires_at: now + ttl,
         }
     }
@@ -87,7 +88,7 @@ impl EventState {
         if !matches!(self.phase, EventPhase::InFlight(active) if active == request) { return; }
         match result {
             Some(read) if read.verified => {
-                let mut snapshot = NewsSnapshot::new(read, now, unix);
+                let mut snapshot = NewsSnapshot::new(read, request.generation, now, unix);
                 snapshot.prune_ended(unix);
                 self.last = Some(snapshot);
                 self.phase = EventPhase::Ready;
@@ -126,9 +127,13 @@ impl EventState {
         false
     }
 
-    fn current(&self) -> Option<Arc<Vec<GameEvent>>> {
+    fn current_snapshot(&self) -> Option<&NewsSnapshot> {
         if !matches!(self.phase, EventPhase::Ready) { return None; }
-        self.last.as_ref().map(|last| last.events.clone())
+        self.last.as_ref()
+    }
+
+    fn current(&self) -> Option<Arc<Vec<GameEvent>>> {
+        self.current_snapshot().map(|snapshot| snapshot.events.clone())
     }
 
     fn next_wake(&self, now: Instant, unix: u64) -> Option<Duration> {
@@ -191,6 +196,51 @@ struct NewsFrameReads {
 }
 fn news_reads_id() -> egui::Id { egui::Id::unique("aurora.library.news.frame-reads") }
 fn news_limit_id() -> egui::Id { egui::Id::unique("aurora.library.news.in-flight-limit") }
+
+#[derive(Clone, Default)]
+struct DetailNewsVisit {
+    app: AppId,
+    generation: Option<u64>,
+    frame: u64,
+    serial: u64,
+}
+
+fn detail_news_card_visit(ctx: &egui::Context, app: AppId, generation: Option<u64>) -> u64 {
+    let frame = ctx.cumulative_frame_nr();
+    ctx.data_mut(|data| {
+        let visit = data.get_temp_mut_or_default::<DetailNewsVisit>(
+            egui::Id::unique("aurora.library.news.detail-card-visit"),
+        );
+        if visit.app != app || visit.generation != generation
+            || !matches!(frame.checked_sub(visit.frame), Some(0 | 1))
+        {
+            visit.serial = visit.serial.wrapping_add(1);
+        }
+        visit.app = app;
+        visit.generation = generation;
+        visit.frame = frame;
+        visit.serial
+    })
+}
+
+// Positional egui IDs are reused between same-size news lists. The input ID
+// must identify the rendered article and continuous visit, not its title/row.
+fn detail_news_card(
+    ui: &mut Ui,
+    size: egui::Vec2,
+    visit: u64,
+    app: AppId,
+    gid: &str,
+    clickable: bool,
+) -> (Rect, egui::Response) {
+    let (slot, rect) = ui.allocate_space(size);
+    let (id, sense) = if clickable {
+        (ui.make_persistent_id(("library-news-card", visit, app, gid)), Sense::click())
+    } else {
+        (slot, Sense::hover())
+    };
+    (rect, ui.interact(rect, id, sense))
+}
 /// People playing a game right now, once Steam has answered.
 pub type PlayersSlot = Arc<Mutex<Option<u32>>>;
 
@@ -324,8 +374,25 @@ impl Library {
     /// response may expose Ready(empty). Failures remain distinct for the
     /// typed UI projection; the old Option API cannot claim an empty result.
     pub(super) fn events(&mut self, id: AppId) -> Option<Arc<Vec<GameEvent>>> {
-        let observed = self.observe_news(id);
-        observed.current()
+        let (observed, conflicted) = self.observe_news(id);
+        self.current_news_cards(id, &observed, conflicted)
+    }
+
+    // Both Game Mode Detail and Home consume this provider. Never hand a
+    // second publication of one app to a card in the same frame, or hand out
+    // a list that was superseded between observation and projection.
+    fn current_news_cards(
+        &self,
+        app: AppId,
+        observed: &EventState,
+        conflicted: bool,
+    ) -> Option<Arc<Vec<GameEvent>>> {
+        let events = observed.current()?;
+        if conflicted || self.peek_news(app).is_none_or(|live| !same_news_snapshot(observed, &live)) {
+            if let Some(ctx) = &self.egui { ctx.request_repaint(); }
+            return None;
+        }
+        Some(events)
     }
 
     fn queue_news(&self, id: AppId, slot: &EventsSlot) {
@@ -340,7 +407,7 @@ impl Library {
         }
     }
 
-    fn observe_news(&mut self, id: AppId) -> EventState {
+    fn observe_news(&mut self, id: AppId) -> (EventState, bool) {
         let language = i18n::language().steam_name();
         self.bind_news_language(language);
         if let Some(old) = self.recent.touch(id) {
@@ -375,7 +442,7 @@ impl Library {
             if let Some(ctx) = &self.egui { ctx.request_repaint_after(Duration::from_millis(16)); }
             EventState::default()
         };
-        if let Some(ctx) = &self.egui {
+        let conflicted = self.egui.as_ref().is_some_and(|ctx| {
             let frame = ctx.cumulative_frame_nr();
             ctx.data_mut(|d| {
                 let scope = d.get_temp::<(u64, String)>(news_scope_id());
@@ -384,9 +451,10 @@ impl Library {
                     *reads = NewsFrameReads { frame, scope, language, ..Default::default() };
                 }
                 reads.remember(id, snapshot.clone());
-            });
-        }
-        snapshot
+                reads.conflicted.contains(&id)
+            })
+        });
+        (snapshot, conflicted)
     }
 
     // Revalidate at the point of input, never wait for a worker or use a
@@ -395,11 +463,6 @@ impl Library {
         let mut state = self.events.get(&id)?.try_lock().ok()?;
         state.advance(Instant::now(), news_unix_now());
         Some(state.clone())
-    }
-
-    fn live_news_index(&self, app: AppId, gid: &str) -> Option<usize> {
-        let events = self.peek_news(app)?.current()?;
-        unique_reader_index(&events, gid)
     }
 
     fn frame_reader_gid(&self, ctx: &egui::Context, app: AppId, index: usize) -> Option<String> {
@@ -620,8 +683,11 @@ impl Library {
     pub(super) fn updates_feed(&mut self, ui: &mut Ui, t: &Theme, id: AppId) {
         ui.label(w::caption_text(&t, t!("UPDATES AND NEWS")));
         ui.add_space(6.0);
-        let observed = self.observe_news(id);
-        let Some(events) = observed.current() else {
+        let (observed, conflicted) = self.observe_news(id);
+        let cards = self.current_news_cards(id, &observed, conflicted);
+        let generation = cards.as_ref().and(observed.current_snapshot()).map(|s| s.generation);
+        let visit = detail_news_card_visit(ui.ctx(), id, generation);
+        let Some(events) = cards else {
             if observed.failed() {
                 ui.label(w::text(t!("Unavailable"), 13.5, t.text_faint));
                 if observed.retryable() && ui.button(t!("Retry")).clicked() {
@@ -640,14 +706,16 @@ impl Library {
             ui.label(w::text(t!("No news for this game yet."), 13.5, t.text_faint));
             return;
         }
-        for e in events.iter() {
+        for (index, e) in events.iter().enumerate() {
             if self.peek_news(id).is_none_or(|live| !same_news_snapshot(&observed, &live)) {
                 ui.ctx().request_repaint();
                 break;
             }
             ui.label(w::caption_text(&t, &date(e.time)));
             ui.add_space(4.0);
-            let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 160.0), Sense::click());
+            let clickable = unique_reader_index(&events, &e.gid) == Some(index);
+            let size = vec2(ui.available_width(), 160.0);
+            let (rect, resp) = detail_news_card(ui, size, visit, id, &e.gid, clickable);
             let hover = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.12);
             ui.painter().rect_filled(rect, t.corner(), w::mix(t.surface, t.surface_hover, hover));
             ui.painter().rect_stroke(rect, t.corner(), Stroke::new(1.0, t.border), egui::StrokeKind::Inside);
@@ -667,8 +735,8 @@ impl Library {
             let mut f = ui.new_child(egui::UiBuilder::new().max_rect(foot).layout(Layout::right_to_left(Align::Center)));
             f.label(w::text(format!("{}  {}", icons::THUMBS_UP, e.votes_up), 12.5, t.text_faint));
             f.label(w::text(format!("{}  {}", icons::CHAT, e.comments), 12.5, t.text_faint));
-            if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                if let Some(index) = self.live_news_index(id, &e.gid) {
+            if clickable && resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                if self.peek_news(id).is_some_and(|live| same_news_snapshot(&observed, &live)) {
                     self.reader = Some(Reader { app: id, index });
                     ui.ctx().data_mut(|d| d.insert_temp(reader_anchor_id(), (id, index, e.gid.clone())));
                 } else { ui.ctx().request_repaint(); }
@@ -703,7 +771,7 @@ impl Library {
         if let Some(gid) = &anchor {
             ui.ctx().data_mut(|d| d.insert_temp(reader_anchor_id(), (app, wanted, gid.clone())));
         }
-        let observed = self.observe_news(app);
+        let (observed, _) = self.observe_news(app);
         let Some(events) = observed.current() else {
             // A known previous publication end invalidates the visit even
             // while refreshing. A transport failure alone never proves one.
@@ -780,7 +848,7 @@ impl Library {
                     ui.add(egui::Label::new(w::text_bold(display_title(&e.title, &i18n::tr_dyn(e.kind.label())), 24.0, t.accent)).wrap());
                 });
                 c.add_space(10.0);
-                egui::ScrollArea::vertical().id_salt(("reader", app, index)).auto_shrink([false, false]).show(&mut c, |ui| {
+                egui::ScrollArea::vertical().id_salt(("reader", app, e.gid.as_str())).auto_shrink([false, false]).show(&mut c, |ui| {
                     let wdt = ui.available_width() - 20.0;
                     if let Some(h) = &e.header {
                         let hgt = wdt * 0.3;
@@ -990,6 +1058,78 @@ fn w29_cold_disk_bytes_are_not_authority_or_reader_ordinal_witness() {
     let mut frame=NewsFrameReads::default();
     frame.remember(5,state);
     assert_eq!(frame.reader_gid(5,0),None);
+}
+
+#[test]
+fn w37_detail_news_provider_suppresses_same_frame_publication_swap_only_for_that_app() {
+    let ctx = egui::Context::default();
+    let mut lib = Library { egui: Some(ctx.clone()), ..Default::default() };
+    lib.bind_news_language(i18n::language().steam_name());
+    let now = news_unix_now();
+    let a = Arc::new(Mutex::new(EventState::ready(vec![sample_news_event("a-old", "Patch", now)])));
+    let b = Arc::new(Mutex::new(EventState::ready(vec![sample_news_event("b", "Patch", now)])));
+    lib.events.insert(71, a.clone());
+    lib.events.insert(72, b);
+
+    assert_eq!(lib.events(71).unwrap()[0].gid, "a-old");
+    *a.lock().unwrap() = EventState::ready(vec![sample_news_event("a-new", "Patch", now)]);
+    assert!(lib.events(71).is_none(), "the same frame cannot present two generations");
+    assert_eq!(lib.events(72).unwrap()[0].gid, "b", "another title's exact slot is unaffected");
+
+    let mut next = ctx.run_ui(egui::RawInput::default(), |_| {});
+    next.textures_delta.clear();
+    assert_eq!(lib.events(71).unwrap()[0].gid, "a-new");
+}
+
+#[test]
+fn w37_detail_news_card_release_is_bound_to_game_article_generation_and_visit() {
+    let ctx = egui::Context::default();
+    let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(600.0, 400.0));
+    let draw = |app: AppId, gid: &str, generation, events| {
+        let mut result = None;
+        let mut out = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(screen), focused: true, events, ..Default::default()
+        }, |ui| {
+            let visit = detail_news_card_visit(ui.ctx(), app, Some(generation));
+            let (rect, response) = detail_news_card(ui, vec2(320.0, 160.0), visit, app, gid, true);
+            result = Some((rect, response.id, response.clicked()));
+        });
+        out.textures_delta.clear();
+        result.unwrap()
+    };
+    let a = sample_news_event("shared-gid", "Same title", 100);
+    let b = sample_news_event("shared-gid", "Same title", 100);
+    let (rect, a_id, _) = draw(71, &a.gid, 7, vec![]);
+    let point = rect.center();
+    let button = |pressed| egui::Event::PointerButton {
+        pos: point, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+    };
+    let press = || vec![egui::Event::PointerMoved(point), button(true)];
+
+    assert!(!draw(71, &a.gid, 7, press()).2);
+    let (same_rect, b_id, stale) = draw(72, &b.gid, 7, vec![button(false)]);
+    assert_eq!(rect, same_rect);
+    assert_ne!(a_id, b_id);
+    assert!(!stale, "same title, GID and placement still cannot reuse another app's press");
+
+    assert!(!draw(72, &b.gid, 7, press()).2);
+    draw(71, &a.gid, 7, vec![]);
+    let (_, revisited, stale) = draw(72, &b.gid, 7, vec![button(false)]);
+    assert_ne!(b_id, revisited);
+    assert!(!stale, "away-and-back retires the previous visit");
+
+    assert!(!draw(72, &b.gid, 7, press()).2);
+    let (_, fresh, stale) = draw(72, &b.gid, 8, vec![button(false)]);
+    assert_ne!(fresh, revisited);
+    assert!(!stale, "publication replacement invalidates an old press even with the same GID");
+
+    let revised = sample_news_event("replacement-gid", &b.title, 100);
+    assert!(!draw(72, &b.gid, 8, press()).2);
+    let (_, other_gid, stale) = draw(72, &revised.gid, 8, vec![button(false)]);
+    assert_ne!(fresh, other_gid);
+    assert!(!stale, "a same-title article cannot inherit the release");
+    assert!(!draw(72, &revised.gid, 8, press()).2);
+    assert!(draw(72, &revised.gid, 8, vec![button(false)]).2, "a new exact press still works");
 }
 
 #[test]
