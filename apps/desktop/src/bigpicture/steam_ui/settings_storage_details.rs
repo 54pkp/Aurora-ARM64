@@ -270,11 +270,13 @@ impl StorageCopyLayout {
         let natural_total = p.layout_no_wrap(total.to_owned(), value_font.clone(), Color32::PLACEHOLDER);
         let inline = natural_total.size().x + gap + 80.0 * scale <= available;
         let title_width = if inline { (available-natural_total.size().x-gap).max(1.0) } else { available };
-        let title = p.layout(title.to_owned(), label_font, Color32::PLACEHOLDER, title_width);
-        let details = (!detail.is_empty()).then(|| p.layout(detail.to_owned(), value_font.clone(),
-            Color32::PLACEHOLDER, title_width));
+        // A localized title or install path can have no ordinary word
+        // boundary. Use the same measured full-wrap primitive as the
+        // capacity labels, rather than painting through the amount column.
+        let title = storage_text_galley(p, title, label_font, title_width);
+        let details = (!detail.is_empty()).then(|| storage_text_galley(p, detail, value_font.clone(), title_width));
         let total = if inline { natural_total } else {
-            p.layout(total.to_owned(), value_font, Color32::PLACEHOLDER, available)
+            storage_text_galley(p, total, value_font, available)
         };
         let detail_h = details.as_ref().map_or(0.0, |g| g.size().y + 3.0*scale);
         let text_h = title.size().y + detail_h;
@@ -573,9 +575,12 @@ fn root_capacity_id(ctx: &egui::Context) -> Id {
 }
 
 pub(super) fn root_capacity(ctx: &egui::Context, volume: &VolumeKey) -> Option<RootCapacity> {
-    ctx.data(|data| data.get_temp::<RootCapacity>(root_capacity_id(ctx)))
-        .filter(|model| model.volume == *volume && model.frame == ctx.cumulative_frame_nr()
-            && model.pass == ctx.cumulative_pass_nr())
+    // Resolve viewport and paint epochs before holding egui's data lock.
+    let id = root_capacity_id(ctx);
+    let frame = ctx.cumulative_frame_nr();
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data(|data| data.get_temp::<RootCapacity>(id))
+        .filter(|model| model.volume == *volume && model.frame == frame && model.pass == pass)
 }
 
 /// Left-align only known occupied bytes. A distinct, measured free segment
@@ -794,6 +799,11 @@ pub(super) fn append_observed_rows(
     use super::{Row, choice, keyed_menu_step};
     use storage_top_apps::RootOrder;
 
+    // A new projection replaces the preceding capacity witness even when
+    // the selected volume is unavailable or lacks an attested mount. Do not
+    // leave a same-pass bar for the previous view behind.
+    let capacity_id = root_capacity_id(ctx);
+    ctx.data_mut(|data| data.remove::<RootCapacity>(capacity_id));
     let path = selected.root();
     let entry = match observed_volume(selected, snapshot) {
         Ok(entry) => entry,
@@ -811,7 +821,7 @@ pub(super) fn append_observed_rows(
             volume: volume.clone(), frame: ctx.cumulative_frame_nr(), pass: ctx.cumulative_pass_nr(),
             values: usage.observed, total: observed_capacity(entry).and_then(|(_, total)| total),
         };
-        ctx.data_mut(|data| data.insert_temp(root_capacity_id(ctx), capacity));
+        ctx.data_mut(|data| data.insert_temp(capacity_id, capacity));
     }
     let description = usage_labels().into_iter().zip(usage.observed).map(|(label, size)| {
         let size = size.map(ui::bytes).unwrap_or_else(|| t!("Unknown").into());
@@ -2131,6 +2141,36 @@ mod tests {
     }
 
     #[test]
+    fn w50_storage_copy_unbroken_titles_and_paths_keep_all_ink_inside_measured_row() {
+        let ctx = egui::Context::default();
+        // An unbroken Latin mount component combined with CJK text exercises
+        // both missing ordinary separators and full Unicode glyph wrapping.
+        let title = format!("{}{}", "合成长名".repeat(18), "NoWordBoundary".repeat(24));
+        let path = format!("/fixture/{}{}", "相同名称".repeat(18), "LongPathSegment".repeat(24));
+        let amount = "184.39 GiB";
+        for scale in [1.0, 1.5] {
+            for width in [240.0, 320.0, 984.0] {
+                let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    let layout = StorageCopyLayout::new(ui.painter(), width, scale, &title, &path,
+                        amount, FontId::proportional(16.0*scale), FontId::proportional(12.0*scale));
+                    let row = Rect::from_min_size(pos2(0.0,0.0),egui::vec2(width,layout.height));
+                    let (name, meta, total) = layout.text_rects(row);
+                    let meta=meta.unwrap();
+                    assert!(row.contains_rect(name) && row.contains_rect(meta) && row.contains_rect(total));
+                    assert!(!name.intersect(total).is_positive() && !meta.intersect(total).is_positive());
+                    assert!(layout.art_rect(row).right() < name.left() && name.bottom() < meta.top());
+                    assert!(!layout.title.elided && !layout.details.as_ref().unwrap().elided);
+                    assert_eq!(layout.title.job.text, title);
+                    assert_eq!(layout.details.as_ref().unwrap().job.text, path);
+                    layout.paint_text(ui.painter(), row, true);
+                });
+                out.textures_delta.clear();
+                assert!(out.shapes.iter().any(|s| matches!(&s.shape,egui::Shape::Text(t) if t.galley.job.text == amount)));
+            }
+        }
+    }
+
+    #[test]
     fn w37_h54_selected_volume_never_borrows_late_capacity_or_copy() {
         let old = Instant::now();
         let receipt = old + Duration::from_millis(1);
@@ -2174,6 +2214,78 @@ mod tests {
             |_| panic!("unverified volume cannot create a copy action"),
         ));
         assert!(matches!(rows.as_slice(), [super::super::Row::Info { .. }]));
+    }
+
+    #[test]
+    fn w50_root_capacity_retires_old_same_pass_on_switch_failure_and_replacement() {
+        let ctx = egui::Context::default();
+        let receipt = Instant::now();
+        let a = w37_observed_entry("/fixture/one/Games", 40, 17);
+        let b = w37_observed_entry("/fixture/two/Games", 20, 23);
+        let key = |entry: &StorageEntry, inode| VolumeKey {
+            root: entry.path.clone(), receipt,
+            mount: MountInstance { canonical: entry.path.clone(), dev: 1, inode, mount: "fixture same label".into() },
+        };
+        let key_a = key(&a, 1);
+        let key_b = key(&b, 2);
+        let selected_a = ReadOnlyLibrarySelection::from_volume(&key_a);
+        let selected_b = ReadOnlyLibrarySelection::from_volume(&key_b);
+        let selected_legacy = ReadOnlyLibrarySelection::from_visible_row(receipt, &key_b.root);
+        let replacement = VolumeKey { receipt: receipt + std::time::Duration::from_millis(1),
+            mount: MountInstance { inode: 3, ..key_b.mount.clone() }, ..key_b.clone() };
+        let entries = [a, b];
+        let ready = || VolumeSnapshot::Ready { receipt, entries: &entries };
+        let copy_act = |copy: &StorageCopyRow| super::super::Act::InspectStorageCopy(copy.clone());
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let ctx = ui.ctx();
+            let mut rows = Vec::new();
+            assert!(append_observed_rows(&mut rows, ctx, &selected_a, ready(), copy_act));
+            assert_eq!(root_capacity(ctx, &key_a).unwrap().values[5], Some(40));
+            assert!(root_capacity(ctx, &key_b).is_none());
+            assert!(rows.iter().any(|row| matches!(row, super::super::Row::Button {
+                act: super::super::Act::InspectStorageCopy(copy), ..
+            } if copy.volume == selected_a && copy.app_id == 17)));
+
+            rows.clear();
+            assert!(append_observed_rows(&mut rows, ctx, &selected_b, ready(), copy_act));
+            assert!(root_capacity(ctx, &key_a).is_none());
+            assert_eq!(root_capacity(ctx, &key_b).unwrap().values[5], Some(20));
+            assert!(rows.iter().any(|row| matches!(row, super::super::Row::Button {
+                act: super::super::Act::InspectStorageCopy(copy), ..
+            } if copy.volume == selected_b && copy.app_id == 23)));
+            assert!(!rows.iter().any(|row| matches!(row, super::super::Row::Button {
+                act: super::super::Act::InspectStorageCopy(copy), ..
+            } if copy.app_id == 17)));
+
+            rows.clear();
+            assert!(!append_observed_rows(&mut rows, ctx, &selected_b, VolumeSnapshot::Scanning, copy_act));
+            assert!(root_capacity(ctx, &key_b).is_none());
+            assert!(matches!(rows.as_slice(), [super::super::Row::Info { .. }]));
+            rows.clear();
+            assert!(append_observed_rows(&mut rows, ctx, &selected_b, ready(), copy_act));
+            rows.clear();
+            assert!(append_observed_rows(&mut rows, ctx, &selected_legacy, ready(), copy_act));
+            assert!(root_capacity(ctx, &key_b).is_none());
+
+            // A newly observed replacement at the same path has its own
+            // receipt/mount and cannot resurrect the old row or bar.
+            let selection = ReadOnlyLibrarySelection::from_volume(&replacement);
+            let replaced = w37_observed_entry("/fixture/two/Games", 5, 99);
+            rows.clear();
+            assert!(append_observed_rows(&mut rows, ctx, &selection,
+                VolumeSnapshot::Ready { receipt: replacement.receipt, entries: std::slice::from_ref(&replaced) }, copy_act));
+            assert!(root_capacity(ctx, &key_b).is_none());
+            assert_eq!(root_capacity(ctx, &replacement).unwrap().values[5], Some(5));
+            assert!(!rows.iter().any(|row| matches!(row, super::super::Row::Button {
+                act: super::super::Act::InspectStorageCopy(copy), ..
+            } if copy.app_id == 23)));
+        });
+        out.textures_delta.clear();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            assert!(root_capacity(ui.ctx(), &key_b).is_none());
+            assert!(root_capacity(ui.ctx(), &replacement).is_none(), "prior frame capacity cannot leak");
+        });
+        out.textures_delta.clear();
     }
 
     #[test]
