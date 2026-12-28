@@ -548,30 +548,32 @@ mod tests {
         let screen = Rect::from_min_size(pos2(5.0, 5.0), vec2(160.0, 160.0));
         let area = Rect::from_min_size(pos2(20.0, 20.0), vec2(52.0, 35.0));
         let color = egui::Color32::WHITE;
-        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() },
-            |ui| paint_level_text(ui.painter(), area, area.center().y,
-                "Brightness long label", &value, FontId::proportional(21.0), color, true));
-        let mut ink = Vec::new();
-        let mut found = false;
-        for clipped in &out.shapes {
-            if let egui::Shape::Text(text) = &clipped.shape {
-                let rect = text.galley.rect.translate(text.pos.to_vec2());
-                assert!(area.expand(0.5).contains_rect(rect));
-                assert!(clipped.clip_rect.expand(0.5).contains_rect(rect));
-                if text.galley.text() == "100%" {
-                    assert!(!text.galley.elided);
-                    assert!(text.galley.num_vertices > 0);
-                    assert!(area.expand(0.5).contains_rect(text.visual_bounding_rect()));
-                    found = true;
-                } else {
-                    assert_ne!(text.galley.text(), "00%");
+        for scale in [1.0, 1.25, 1.42, 1.5] {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                |ui| paint_level_text(ui.painter(), area, area.center().y,
+                    "Brightness long label", &value, FontId::proportional(14.0 * scale), color, true));
+            let mut ink = Vec::new();
+            let mut found = false;
+            for clipped in &out.shapes {
+                if let egui::Shape::Text(text) = &clipped.shape {
+                    let rect = text.galley.rect.translate(text.pos.to_vec2());
+                    assert!(area.expand(0.5).contains_rect(rect));
+                    assert!(clipped.clip_rect.expand(0.5).contains_rect(rect));
+                    if text.galley.text() == "100%" {
+                        assert!(!text.galley.elided);
+                        assert!(text.galley.num_vertices > 0);
+                        assert!(area.expand(0.5).contains_rect(text.visual_bounding_rect()));
+                        found = true;
+                    } else {
+                        assert_ne!(text.galley.text(), "00%");
+                    }
+                    assert!(!ink.iter().any(|previous: &Rect| previous.intersect(rect).is_positive()));
+                    ink.push(rect);
                 }
-                assert!(!ink.iter().any(|previous: &Rect| previous.intersect(rect).is_positive()));
-                ink.push(rect);
             }
+            assert!(found, "readout must remain whole rather than clipped");
+            out.textures_delta.clear();
         }
-        assert!(found, "readout must remain whole rather than clipped");
-        out.textures_delta.clear();
     }
 
     #[test]

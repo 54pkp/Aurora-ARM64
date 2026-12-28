@@ -3561,7 +3561,7 @@ mod re5_search_geometry_tests {
     fn w47_long_missing_header_title_stays_inside_card_at_100_to_150_percent() {
         let ctx = search_paint_context();
         let title = "An exceptionally long synthetic library title ".repeat(12);
-        for s in [1.0, 1.25, 1.5] {
+        for s in [1.0, 1.25, 1.42, 1.5] {
             let art = re5_grid_layout(38.0*s, 104.0*s, 1, s).cards[0].art_rect;
             let mut out = ctx.run_ui(Default::default(), |ui| {
                 re5_paint_art_title(ui.painter(), art, &title, s);

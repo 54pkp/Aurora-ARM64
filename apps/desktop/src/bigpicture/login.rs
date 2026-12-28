@@ -2808,27 +2808,29 @@ fn w47_long_login_error_is_measured_before_short_form_actions() {
     let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
         let text = "Fixture extremely long diagnostic without any real account or credentials ".repeat(6);
         for steam in [false, true] {
-            for (width, height) in [(772.0,364.0),(640.0,320.0),(1184.0,648.0)] {
-                let measured = login_form_measure(ui.painter(),width,height,1.5,steam,false,Some(&text),Color32::WHITE);
-                let s = measured.scale;
-                let (_,galley,error_h) = measured.error.as_ref().unwrap();
-                assert!(galley.rows.len() > 1 && galley.rows.len() <= 3);
-                assert!(galley.size().x <= measured.form_w + 1.0 && *error_h >= galley.size().y);
-                assert!(measured.content_h + 2.0*measured.pad_y <= height);
-                assert!(measured.sign_h >= 42.0 && measured.secondary_h >= 42.0);
-                // Independently reconstruct the original actual draw order;
-                // the fitter must preserve all controls and their hit floors.
-                let bottom = measured.top + 50.0*s + 22.0*s + 54.0*s + 12.0*s
-                    + 22.0*s + 54.0*s + 10.0*s + measured.remember_h + 8.0*s
-                    + *error_h + measured.sign_h + 12.0*s + measured.secondary_h;
-                assert!(bottom <= height, "short form controls must fit");
-                assert!(bottom <= measured.top + measured.content_h);
-                assert!(measured.top + measured.content_h + measured.pad_y <= height);
-                // The same fitter is used when the visible container is
-                // reduced by the keyboard and top-aligned.
-                let keyboard = login_form_measure(ui.painter(),width,height,1.5,steam,true,Some(&text),Color32::WHITE);
-                assert!(keyboard.top + keyboard.form_extent <= height);
-                assert!(keyboard.top + keyboard.content_h + keyboard.pad_y <= height);
+            for requested in [1.0, 1.25, 1.42, 1.5] {
+                for (width, height) in [(772.0,364.0),(640.0,320.0),(1184.0,648.0)] {
+                    let measured = login_form_measure(ui.painter(),width,height,requested,steam,false,Some(&text),Color32::WHITE);
+                    let s = measured.scale;
+                    let (_,galley,error_h) = measured.error.as_ref().unwrap();
+                    assert!(galley.rows.len() > 1 && galley.rows.len() <= 3);
+                    assert!(galley.size().x <= measured.form_w + 1.0 && *error_h >= galley.size().y);
+                    assert!(measured.content_h + 2.0*measured.pad_y <= height);
+                    assert!(measured.sign_h >= 42.0 && measured.secondary_h >= 42.0);
+                    // Independently reconstruct the original actual draw order;
+                    // the fitter must preserve all controls and their hit floors.
+                    let bottom = measured.top + 50.0*s + 22.0*s + 54.0*s + 12.0*s
+                        + 22.0*s + 54.0*s + 10.0*s + measured.remember_h + 8.0*s
+                        + *error_h + measured.sign_h + 12.0*s + measured.secondary_h;
+                    assert!(bottom <= height, "short form controls must fit");
+                    assert!(bottom <= measured.top + measured.content_h);
+                    assert!(measured.top + measured.content_h + measured.pad_y <= height);
+                    // The same fitter is used when the visible container is
+                    // reduced by the keyboard and top-aligned.
+                    let keyboard = login_form_measure(ui.painter(),width,height,requested,steam,true,Some(&text),Color32::WHITE);
+                    assert!(keyboard.top + keyboard.form_extent <= height);
+                    assert!(keyboard.top + keyboard.content_h + keyboard.pad_y <= height);
+                }
             }
         }
     });
