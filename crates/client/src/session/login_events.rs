@@ -318,6 +318,7 @@ fn account_event(event: &Event) -> bool {
             | CloudReport { .. }
             | CloudQuotaReadStarted { .. }
             | CloudQuotaReadFinished { .. }
+            | PropertiesQuotaResult { .. }
     )
 }
 
