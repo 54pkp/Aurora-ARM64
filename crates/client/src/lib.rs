@@ -9,6 +9,7 @@
 //! can render, so extensions see exactly the same data as built-in pages.
 
 pub mod download;
+pub mod peer_content;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 mod odin_install_finish;
 pub mod feed;
@@ -1330,6 +1331,7 @@ pub enum Command {
     /// Speed limit (KB/s, 0 = none) and parallel chunk downloads.
     DownloadLimits { limit_kbps: u64, concurrency: u32 },
     ApplyDownloadSettings { owner: SteamId, epoch: u64, request_id: u64, settings: DownloadSettings },
+    PeerContentSettings(peer_content::PeerContentRequest),
     /// Unsubscribe from a workshop item (Steam removes it from the game).
     UnsubscribeWorkshop { app_id: AppId, file_id: u64 },
     /// Only the specific confirmation that offers to remove downloaded files.
@@ -1743,6 +1745,7 @@ impl std::fmt::Debug for Command {
             Command::SetAutoDownloads(on) => f.debug_tuple("SetAutoDownloads").field(on).finish(),
             Command::ProbeRegions { request_id, .. } => f.debug_struct("ProbeRegions").field("request_id", request_id).finish(),
             Command::DownloadRegion { cell_id, host } => f.debug_struct("DownloadRegion").field("cell_id", cell_id).field("host", host).finish(),
+            Command::PeerContentSettings(_) => f.write_str("PeerContentSettings"),
             Command::ApplyDownloadSettings { request_id, .. } => f.debug_struct("ApplyDownloadSettings").field("request_id", request_id).finish(),
             Command::DownloadLimits { limit_kbps, concurrency } => f.debug_struct("DownloadLimits").field("limit_kbps", limit_kbps).field("concurrency", concurrency).finish(),
             Command::UnsubscribeWorkshop { app_id, file_id } => f.debug_struct("UnsubscribeWorkshop").field("app_id", app_id).field("file_id", file_id).finish(),
@@ -2984,6 +2987,16 @@ impl Client {
         self.send_with_review(command, None)
     }
 
+    /// Query or change this device's outbound sharing scope. Queue admission is not an ACK.
+    /// Only consume the returned receipt while its originating settings view/login is current.
+    pub fn try_peer_content_settings(&self, owner: SteamId, login_epoch: u64, request_id: u64,
+        op: peer_content::PeerContentOp) -> Option<tokio::sync::oneshot::Receiver<peer_content::PeerContentReceipt>> {
+        let ClientTx::Engine(tx, inbox) = &self.tx else { return None; };
+        let (req, rx) = peer_content::PeerContentRequest::new(owner, login_epoch, request_id, op)?;
+        tx.send(session::Queued::new(Command::PeerContentSettings(req), inbox)).ok()?;
+        Some(rx)
+    }
+
     pub fn try_download_settings(&self, owner: SteamId, epoch: u64, request_id: u64, settings: DownloadSettings) -> bool {
         owner != 0 && epoch != 0 && request_id != 0 && matches!(&self.tx, ClientTx::Engine(..))
             && self.send_with_review(Command::ApplyDownloadSettings { owner, epoch, request_id, settings }, None)
@@ -3074,7 +3087,7 @@ impl Client {
             let _ = self.try_join_voice_room(*ticket);
             return;
         }
-        if matches!(&cmd, Command::CheckAppBeta(_)) { return; } // sole deliberate one-shot API above
+        if matches!(&cmd, Command::CheckAppBeta(_) | Command::PeerContentSettings(_)) { return; } // sole deliberate one-shot API above
         if matches!(&cmd, Command::LogOut | Command::CancelLogin | Command::LoginQr | Command::LoginSaved { .. }
             | Command::LoginPassword { .. } | Command::StartOffline { .. } | Command::GoOffline) {
             self.voice_rooms.retire();
