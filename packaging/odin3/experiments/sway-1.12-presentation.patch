@@ -8,7 +8,7 @@
  
  struct sway_server;
  struct sway_container;
-@@ -65,6 +66,8 @@
+@@ -65,11 +66,13 @@
  	struct wlr_color_transform *color_transform;
  	struct wlr_ext_workspace_group_handle_v1 *ext_workspace_group;
  
@@ -17,6 +17,12 @@
  	struct timespec last_presentation;
  	uint32_t refresh_nsec;
  	int max_render_time; // In milliseconds
+ 	struct wl_event_source *repaint_timer;
+-
++	struct odin_drm_flip { uint32_t seq, flags; } odin_drm_flip;
+ 	bool allow_tearing;
+ 	bool hdr;
+ };
 --- a/sway/desktop/output.c
 +++ b/sway/desktop/output.c
 @@ -305,6 +305,11 @@
@@ -31,7 +37,7 @@
  	}
  	wlr_output_state_finish(&pending);
  	return 0;
-@@ -470,6 +475,16 @@
+@@ -470,10 +475,20 @@
  	struct sway_output *output = wl_container_of(listener, output, present);
  	struct wlr_output_event_present *output_event = data;
  
@@ -48,6 +54,11 @@
  	if (!output->enabled || !output_event->presented) {
  		return;
  	}
+-
++	output->odin_drm_flip = (struct odin_drm_flip){ output_event->commit_seq, physical ? output_event->flags : 0 };
+ 	output->last_presentation = output_event->when;
+ 	output->refresh_nsec = output_event->refresh;
+ }
 --- a/sway/desktop/layer_shell.c
 +++ b/sway/desktop/layer_shell.c
 @@ -220,6 +220,11 @@
@@ -92,6 +103,24 @@
  		if (seat->focused_layer == surface->layer_surface) {
 --- a/sway/ipc-json.c
 +++ b/sway/ipc-json.c
+@@ -29,7 +29,7 @@
+ 
+ static const int i3_output_id = INT32_MAX;
+ static const int i3_scratch_id = INT32_MAX - 1;
+-
++static void ipc_json_add_odin_drm_flip(struct sway_output *output, json_object *object);
+ static const char *ipc_json_node_type_description(enum sway_node_type node_type) {
+ 	switch (node_type) {
+ 	case N_ROOT:
+@@ -361,7 +361,7 @@
+ 			wlr_output->adaptive_sync_status);
+ 	json_object_object_add(object, "adaptive_sync_status",
+ 		json_object_new_string(adaptive_sync_status));
+-
++	ipc_json_add_odin_drm_flip(output, object);
+ 	struct sway_workspace *ws = output_get_active_workspace(output);
+ 	if (!sway_assert(ws, "Expected output to have a workspace")) {
+ 		return;
 @@ -410,6 +410,16 @@
  	json_object_object_add(object, "max_render_time", json_object_new_int(output->max_render_time));
  	json_object_object_add(object, "allow_tearing", json_object_new_boolean(output->allow_tearing));
@@ -109,3 +138,35 @@
  }
  
  json_object *ipc_json_describe_disabled_output(struct sway_output *output) {
+@@ -1479,3 +1489,31 @@
+ 			json_object_new_string(config->current_mode->name));
+ 	return current_mode;
+ }
++
++/* Read-only. For pinned wlroots 0.20.2's native DRM page-flip completion
++ * (not arbitrary presentation feedback), VSYNC is set iff the submitted
++ * page-flip was not DRM_MODE_PAGE_FLIP_ASYNC. No preference, ownership or
++ * game/surface attribution is implied. Never publish an older commit's flag
++ * as the current one; the reader also joins the scene receipt by seq/time. */
++static void ipc_json_add_odin_drm_flip(struct sway_output *output, json_object *object) {
++	const struct odin_drm_flip flip = output->odin_drm_flip;
++	const uint32_t hardware = WLR_OUTPUT_PRESENT_HW_CLOCK | WLR_OUTPUT_PRESENT_HW_COMPLETION;
++	const struct timespec t = output->last_presentation;
++	if (!output->enabled || !output->wlr_output->enabled ||
++			(flip.flags & hardware) != hardware || flip.seq != output->wlr_output->commit_seq ||
++			t.tv_sec < 0 || t.tv_nsec < 0 || t.tv_nsec >= 1000000000L ||
++			(uint64_t)t.tv_sec > (UINT64_MAX - (uint64_t)t.tv_nsec) / 1000000000ull) {
++		return;
++	}
++	uint64_t ns = (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
++	if (!ns) {
++		return;
++	}
++	json_object *sample = json_object_new_object();
++	json_object_object_add(sample, "version", json_object_new_int(1));
++	json_object_object_add(sample, "commit_seq", json_object_new_uint64(flip.seq));
++	json_object_object_add(sample, "present_ns", json_object_new_uint64(ns));
++	json_object_object_add(sample, "async",
++			json_object_new_boolean(!(flip.flags & WLR_OUTPUT_PRESENT_VSYNC)));
++	json_object_object_add(object, "aurora_drm_output_flip", sample);
++}
