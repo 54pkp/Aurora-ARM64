@@ -6819,3 +6819,8 @@
 "Charge limit threshold" = "Порог предела заряда"
 "Sleep preference write not confirmed" = "Сохранение настройки сна не подтверждено"
 "Charge limit preference write not confirmed" = "Сохранение настройки лимита заряда не подтверждено"
+
+# W40: Native launch failure details (W38 C44).
+"Launcher exit code 126 before the game window was ready. Check execute permission on the launcher and whether its runtime can be executed." = "Программа запуска завершилась с кодом 126 до появления окна игры. Проверьте права на выполнение программы запуска и убедитесь, что её среду выполнения можно запустить."
+"Launcher exit code 127 before the game window was ready. Check that the launcher and its required runtime files are installed." = "Программа запуска завершилась с кодом 127 до появления окна игры. Убедитесь, что программа запуска и необходимые файлы среды выполнения установлены."
+"Launcher exit code 255 before the game window was ready. Check the selected compatibility tool and the drive containing the game." = "Программа запуска завершилась с кодом 255 до появления окна игры. Проверьте выбранный инструмент совместимости и диск, на котором находится игра."

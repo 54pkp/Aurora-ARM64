@@ -6692,3 +6692,8 @@
 "Charge limit threshold" = "充电上限阈值"
 "Sleep preference write not confirmed" = "休眠偏好写入尚未确认"
 "Charge limit preference write not confirmed" = "充电上限偏好写入尚未确认"
+
+# W40: Native launch failure details (W38 C44).
+"Launcher exit code 126 before the game window was ready. Check execute permission on the launcher and whether its runtime can be executed." = "游戏窗口就绪前，启动器以代码 126 退出。请检查启动器是否具有执行权限，并确认其运行时环境能否启动。"
+"Launcher exit code 127 before the game window was ready. Check that the launcher and its required runtime files are installed." = "游戏窗口就绪前，启动器以代码 127 退出。请确认启动器及其所需的运行时文件均已安装。"
+"Launcher exit code 255 before the game window was ready. Check the selected compatibility tool and the drive containing the game." = "游戏窗口就绪前，启动器以代码 255 退出。请检查所选兼容性工具和游戏所在的驱动器。"
