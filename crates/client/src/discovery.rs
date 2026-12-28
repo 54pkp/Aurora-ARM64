@@ -7,6 +7,25 @@ use net::Connection;
 
 /// Your discovery queue (Steam keeps it until you've been through it; with
 /// `rebuild` you get a fresh one).
+/// Shared admission for native scoped queue commands and their companion receipt.
+pub(crate) fn scoped_queue_current(owner:SteamId, epoch:u64, current_owner:SteamId, current_epoch:u64,
+    online:bool, request:&std::sync::Weak<()>) -> bool {
+    online && owner!=0 && epoch!=0 && owner==current_owner && epoch==current_epoch && request.strong_count()!=0
+}
+
+#[cfg(test)]
+#[test]
+fn w43_discovery_queue_scoped_identity_and_lifetime() {
+    let token=std::sync::Arc::new(());
+    let request=std::sync::Arc::downgrade(&token);
+    assert!(scoped_queue_current(7,9,7,9,true,&request));
+    for (owner,epoch,live) in [(8,9,true),(7,10,true),(7,9,false),(0,9,true),(7,0,true)] {
+        assert!(!scoped_queue_current(7,9,owner,epoch,live,&request));
+    }
+    drop(token);
+    assert!(!scoped_queue_current(7,9,7,9,true,&request));
+}
+
 pub async fn queue(conn: &Connection, country: &str, rebuild: bool) -> Result<Vec<AppId>, String> {
     if rebuild {
         // Like going through the queue on Steam: the games in it count as

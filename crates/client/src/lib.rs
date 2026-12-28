@@ -1280,6 +1280,10 @@ pub enum Command {
     LoadAppReviews { app_id: AppId, language: String, cursor: Option<String>, filter: model::ReviewFilter },
     /// Your store discovery queue (`rebuild` skips the current one and asks Steam for a fresh dozen).
     LoadDiscoveryQueue { country: String, rebuild: bool },
+    /// Same queue request, scoped to one current logged-in presentation.
+    /// The caller retains the sole strong request handle while current.
+    LoadDiscoveryQueueScoped { country: String, rebuild: bool, owner: SteamId,
+        launch_epoch: u64, request: std::sync::Weak<()> },
     /// Load your Steam Points Shop balance.
     LoadPointsBalance,
     /// Mark a game in your discovery queue as seen ("Next in queue").
@@ -1731,6 +1735,7 @@ impl std::fmt::Debug for Command {
                 f.debug_struct("LoadAppReviews").field("app_id", app_id).field("language", language).field("cursor", cursor).field("filter", filter).finish()
             }
             Command::LoadDiscoveryQueue { country, rebuild } => f.debug_struct("LoadDiscoveryQueue").field("country", country).field("rebuild", rebuild).finish(),
+            Command::LoadDiscoveryQueueScoped { country, rebuild, .. } => f.debug_struct("LoadDiscoveryQueueScoped").field("country", country).field("rebuild", rebuild).finish(),
             Command::LoadPointsBalance => write!(f, "LoadPointsBalance"),
             Command::SkipDiscoveryQueueItem { app_id, .. } => f.debug_struct("SkipDiscoveryQueueItem").field("app_id", app_id).finish(),
             Command::IgnoreApp { app_id, ignore } => f.debug_struct("IgnoreApp").field("app_id", app_id).field("ignore", ignore).finish(),
@@ -2478,6 +2483,12 @@ pub enum Event {
     AppReviews { app_id: AppId, filter: model::ReviewFilter, more: bool, result: Result<model::AppReviews, String> },
     /// Your store discovery queue (app ids, next to see first).
     DiscoveryQueue(Result<Vec<AppId>, String>),
+    /// A response never holds a strong handle that could revive a retired request.
+    DiscoveryQueueScoped { owner: SteamId, launch_epoch:u64, request:std::sync::Weak<()>,
+        result:Result<Vec<AppId>,String> },
+    /// The existing companion followed-list refresh, bound to the same queue read.
+    DiscoveryQueueFollowedScoped { owner: SteamId, launch_epoch:u64, request:std::sync::Weak<()>,
+        ids:Vec<AppId> },
     DiscoverySkipped { request: Arc<()>, confirmed: bool },
     /// Your Steam Points Shop balance.
     PointsBalance(Result<u64, String>),

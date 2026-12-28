@@ -11154,6 +11154,9 @@ async fn online(
                 Some(Command::WishlistRemove { app_id, ticket }) => st.start_wishlist(ticket, WishAction::Change(app_id, false), sink),
                 Some(Command::WishlistMove { app_id, to, ticket }) => st.start_wishlist(ticket, WishAction::Move(app_id, to), sink),
                 Some(Command::LoadDiscoveryQueue { country, rebuild }) => st.load_discovery_queue(country, rebuild, sink),
+                Some(Command::LoadDiscoveryQueueScoped { country, rebuild, owner, launch_epoch, request }) => {
+                    st.load_discovery_queue_scoped(country, rebuild, owner, launch_epoch, request);
+                },
                 Some(Command::LoadPointsBalance) => {
                     let conn = conn.clone();
                     let refresh = st.refresh_token.clone();
@@ -13841,6 +13844,27 @@ impl Online {
             sink(Event::DiscoveryQueue(result));
             if let Ok(followed) = crate::discovery::followed(&conn, me).await {
                 sink(Event::FollowedApps(followed));
+            }
+        });
+    }
+
+    fn load_discovery_queue_scoped(&self, country:String, rebuild:bool, owner:SteamId, launch_epoch:u64,
+        request:std::sync::Weak<()>) {
+        if !crate::discovery::scoped_queue_current(owner,launch_epoch,self.me,self.launch_epoch,
+            self.link==Link::Online,&request) { return; }
+        let conn=self.conn.clone();
+        // As well as the immutable request epoch, retire this transport's
+        // event path on account/connection replacement.
+        let sink=self.profile_events.events.clone();
+        tokio::spawn(async move {
+            if request.strong_count()==0 {return;}
+            let result=crate::discovery::queue(&conn,&country,rebuild).await;
+            if request.strong_count()==0 {return;}
+            sink(Event::DiscoveryQueueScoped { owner, launch_epoch, request:request.clone(), result });
+            if request.strong_count()==0 {return;}
+            if let Ok(ids)=crate::discovery::followed(&conn,owner).await
+                && request.strong_count()!=0 {
+                sink(Event::DiscoveryQueueFollowedScoped { owner, launch_epoch, request, ids });
             }
         });
     }
