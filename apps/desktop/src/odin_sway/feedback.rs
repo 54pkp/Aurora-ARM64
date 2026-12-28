@@ -184,33 +184,115 @@ struct DisplayTarget {
     node_id: Option<u64>,
 }
 
+// Native version 1 presentation receipt. This is not the before-menu
+// history, the UI refresh rate, or a fabricated activation identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LivePresentation { activation: u64, commit_seq: u32, present_ns: u64, direct: Option<bool> }
+
+impl LivePresentation {
+    fn parse(value: &Value) -> Option<Self> {
+        if value.get("version")?.as_u64()? != 1 { return None; }
+        let activation = value.get("activation")?.as_u64()?;
+        if activation == 0 { return None; }
+        let commit_seq = u32::try_from(value.get("commit_seq")?.as_u64()?).ok()?;
+        let present_ns = value.get("present_ns")?.as_u64()?;
+        let direct = match value.get("direct")? {
+            Value::Null => None,
+            Value::Bool(value) => Some(*value),
+            _ => return None,
+        };
+        if direct.is_some() && present_ns == 0 { return None; }
+        if direct.is_none() && (commit_seq != 0 || present_ns != 0) { return None; }
+        Some(Self { activation, commit_seq, present_ns, direct })
+    }
+
+    fn follows(self, earlier: Self) -> bool {
+        if self.activation != earlier.activation { return false; }
+        // The native publisher initializes the generation with null/0/0,
+        // then emits a genuine first presentation (whose wrapping seq may be 0).
+        match (earlier.direct, self.direct) {
+            (None, Some(_)) => return self.present_ns > 0,
+            (Some(_), None) => return false,
+            _ => {},
+        }
+        let delta = self.commit_seq.wrapping_sub(earlier.commit_seq);
+        if delta == 0 { return self == earlier; }
+        // u32 compositor serial arithmetic: a half-range or reverse serial
+        // is ambiguous; advancing commits must also advance presentation time.
+        delta < (1 << 31) && self.present_ns > earlier.present_ns
+    }
+}
+
+const DISPLAY_PRESENT_TTL: Duration = Duration::from_secs(1);
+
+fn monotonic_ns() -> Option<u64> {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: CLOCK_MONOTONIC, one initialized writable timespec.
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } != 0
+        || !(0..1_000_000_000).contains(&ts.tv_nsec) { return None; }
+    u64::try_from(ts.tv_sec).ok()?.checked_mul(1_000_000_000)?
+        .checked_add(u64::try_from(ts.tv_nsec).ok()?)
+}
+
+fn live_time_left(live: LivePresentation, floor_ns: u64, observed_ns: u64) -> Option<Duration> {
+    if live.present_ns == 0 || live.present_ns < floor_ns { return None; }
+    let age = Duration::from_nanos(observed_ns.checked_sub(live.present_ns)?);
+    DISPLAY_PRESENT_TTL.checked_sub(age).filter(|duration| !duration.is_zero())
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct DisplayObservation {
     target: DisplayTarget,
     hdr: Option<bool>,
     direct_scanout: Option<bool>,
+    live: Option<LivePresentation>,
 }
 
 fn display_observation(data: &Value) -> Option<DisplayObservation> {
     let mode = current_output_mode(data)?;
     let outputs = data.as_array()?;
     let out = outputs.iter().find(|o| o["name"].as_str() == Some(mode.connector.as_str()))?;
-    // aurora_before_menu is frozen *past* presentation history. Even a
-    // successfully joined sample lacks a live activation-generation direct
-    // receipt. Keep that distinct from current read-only mode/HDR evidence.
-    // OPEN: native current direct-scanout receipt is not yet exposed here.
-    let direct_scanout = None;
+    // Old Sway reports no live field. Preserve the mode/HDR observation;
+    // even twelve perfectly direct frozen before-menu frames are not live.
+    let live = match out.get("aurora_live_output") {
+        None | Some(Value::Null) => None,
+        Some(raw) => Some(LivePresentation::parse(raw)?),
+    };
     Some(DisplayObservation {
         target: DisplayTarget { mode, node_id: out.get("id").and_then(Value::as_u64) },
         hdr: out.get("hdr").and_then(Value::as_bool),
-        direct_scanout,
+        direct_scanout: None,
+        live,
     })
 }
 
 fn joined_display_observation(before: &Value, after: &Value) -> Option<DisplayObservation> {
     let first = display_observation(before)?;
     let second = display_observation(after)?;
-    (first == second).then_some(second)
+    if first.target != second.target || first.hdr != second.hdr { return None; }
+    match (first.live, second.live) {
+        (None, None) => Some(second),
+        (Some(a), Some(b)) if b.follows(a) => Some(second),
+        _ => None, // activation/contract changed, non-monotonic or contradictory
+    }
+}
+
+// Join native output identity and mode on the same query socket, with local
+// CLOCK_MONOTONIC time after each actual response. No SystemTime/Unix epoch.
+fn timed_display_observation(before: &Value, after: &Value, before_ns: u64, after_ns: u64,
+    floor_ns: u64, received: std::time::Instant) -> Option<(DisplayObservation, Option<std::time::Instant>)> {
+    if after_ns < before_ns { return None; }
+    let mut joined = joined_display_observation(before, after)?;
+    if display_observation(before)?.live.is_some_and(|live| live.present_ns > before_ns)
+        || joined.live.is_some_and(|live| live.present_ns > after_ns) { return None; }
+    let expires = joined.live.and_then(|live| {
+        let direct = live.direct?;
+        let left = live_time_left(live, floor_ns, after_ns)?;
+        let expires = received.checked_add(left)?;
+        joined.direct_scanout = Some(direct);
+        Some(expires)
+    });
+    Some((joined, expires))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -260,6 +342,16 @@ fn socket_instance(path: &Path) -> Option<SocketInstance> {
 struct ScopedDisplayReceipt {
     connection: SocketInstance,
     observation: DisplayObservation,
+    direct_expires: Option<std::time::Instant>,
+}
+
+/// A subscription ACK from the same verified process and socket inode as the
+/// query. The time floor retires observations from before an OUTPUT event.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DisplayWatch {
+    peer: super::recording_scope::ManagedPeer,
+    connection: SocketInstance,
+    floor_ns: u64,
 }
 
 /// Existing managed external-mode protocol's real generation, only when
@@ -281,6 +373,8 @@ struct DisplayTicket {
     request: u64,
     scope: DisplayScope,
     mode_hint: Option<ManagedModeHint>,
+    watch: Option<DisplayWatch>,
+    floor_ns: u64,
     began: std::time::Instant,
 }
 
@@ -316,6 +410,9 @@ struct FeedbackCache {
     observed_generation: u64,
     accepted: Option<AcceptedDisplay>,
     last_target: Option<(DisplayScope, SocketInstance, DisplayTarget)>,
+    last_live: Option<(DisplayScope, SocketInstance, DisplayTarget, LivePresentation)>,
+    watch: Option<DisplayWatch>,
+    scope_floor_ns: u64,
     pending: Option<DisplayTicket>,
     next_due: Option<std::time::Instant>,
     failures: u32,
@@ -325,6 +422,7 @@ impl FeedbackCache {
     fn observe_scope(&mut self, scope: &DisplayScope, now: std::time::Instant) {
         if self.scope.as_ref() == Some(scope) { return; }
         self.scope = Some(scope.clone());
+        self.scope_floor_ns = monotonic_ns().unwrap_or(u64::MAX);
         self.mode_hint = None;
         self.mode_hint_at = None;
         self.accepted = None;
@@ -338,9 +436,20 @@ impl FeedbackCache {
         self.mode_hint_at = hint.as_ref().map(|_| now);
         if self.mode_hint == hint { return; }
         self.mode_hint = hint;
+        self.scope_floor_ns = monotonic_ns().unwrap_or(u64::MAX);
         self.accepted = None;
         self.last_target = None;
         self.next_due = Some(now);
+        self.failures = 0;
+    }
+
+    fn retire_output(&mut self, watch: Option<DisplayWatch>, now: std::time::Instant) {
+        self.watch = watch;
+        self.accepted = None;
+        self.pending = None;
+        self.last_target = None;
+        // Coalesce event bursts. This is a new read, never a display command.
+        self.next_due = Some(now + DISPLAY_RETRY_MIN);
         self.failures = 0;
     }
 
@@ -367,7 +476,9 @@ impl FeedbackCache {
         }
         if self.next_due.is_some_and(|due| now < due) { return None; }
         self.seq = self.seq.checked_add(1)?;
-        let ticket = DisplayTicket { request: self.seq, scope: scope.clone(), mode_hint: self.mode_hint.clone(), began: now };
+        let floor_ns = self.scope_floor_ns.max(self.watch.as_ref().map_or(0, |watch| watch.floor_ns));
+        let ticket = DisplayTicket { request: self.seq, scope: scope.clone(), mode_hint: self.mode_hint.clone(),
+            watch: self.watch.clone(), floor_ns, began: now };
         self.pending = Some(ticket.clone());
         self.accepted = None;
         Some(ticket)
@@ -384,7 +495,8 @@ impl FeedbackCache {
     fn finish(&mut self, ticket: &DisplayTicket, now: std::time::Instant, receipt: Option<ScopedDisplayReceipt>) {
         if self.pending.as_ref() != Some(ticket) { return; }
         self.pending = None;
-        if self.scope.as_ref() != Some(&ticket.scope) || self.mode_hint != ticket.mode_hint { return; }
+        if self.scope.as_ref() != Some(&ticket.scope) || self.mode_hint != ticket.mode_hint
+            || self.watch != ticket.watch { return; }
         if now.saturating_duration_since(ticket.began) >= DISPLAY_PENDING_LIMIT {
             self.failed(now);
             return;
@@ -394,15 +506,30 @@ impl FeedbackCache {
             self.failed(now); return;
         }
         let target = (ticket.scope.clone(), receipt.connection.clone(), receipt.observation.target.clone());
+        if let Some(live) = receipt.observation.live {
+            // Global compositor activation is never recycled across output
+            // identity or mode. Keep the watermark after event and TTL expiry.
+            if self.last_live.as_ref().is_some_and(|(scope, socket, output, earlier)|
+                scope.connection == ticket.scope.connection && socket == &receipt.connection &&
+                (if live.activation == earlier.activation {
+                    output != &receipt.observation.target || !live.follows(*earlier)
+                } else { live.activation <= earlier.activation ||
+                    (live.present_ns != 0 && live.present_ns <= earlier.present_ns) })) {
+                self.failed(now); return;
+            }
+            self.last_live = Some((target.0.clone(), target.1.clone(), target.2.clone(), live));
+        }
         if self.last_target.as_ref() != Some(&target) {
             let Some(next) = self.observed_generation.checked_add(1) else { self.failed(now); return; };
             self.observed_generation = next;
             self.last_target = Some(target);
         }
+        let next_due = receipt.direct_expires.map_or(now + DISPLAY_TTL, |expires|
+            expires.min(now + DISPLAY_TTL).max(now + DISPLAY_RETRY_MIN));
         self.accepted = Some(AcceptedDisplay { scope: ticket.scope.clone(), request: ticket.request,
             observed_generation: self.observed_generation, received: now, receipt });
         self.failures = 0;
-        self.next_due = Some(now + DISPLAY_TTL);
+        self.next_due = Some(next_due);
     }
 
     fn snapshot(&self, scope: &DisplayScope, now: std::time::Instant) -> LiveDisplayFeedback {
@@ -413,8 +540,9 @@ impl FeedbackCache {
             || self.pending.is_some() || now.saturating_duration_since(accepted.received) >= DISPLAY_TTL
             || self.mode_hint_at.is_some_and(|at| now.saturating_duration_since(at) >= DISPLAY_TTL)
         { return unknown; }
-        LiveDisplayFeedback { managed: true, hdr: accepted.receipt.observation.hdr,
-            direct_scanout: accepted.receipt.observation.direct_scanout }
+        let direct_scanout = accepted.receipt.direct_expires.filter(|expires| now < *expires)
+            .and(accepted.receipt.observation.direct_scanout);
+        LiveDisplayFeedback { managed: true, hdr: accepted.receipt.observation.hdr, direct_scanout }
     }
 }
 
@@ -431,43 +559,125 @@ pub(crate) fn live_display_feedback(wake: u64) -> LiveDisplayFeedback {
     }, |cache| cache.snapshot(&scope, std::time::Instant::now()))
 }
 
+// These legacy atomics are a protection latch, not UI evidence. Serialize a
+// release with OUTPUT revocation so an already-retired sample cannot clear
+// the guard between the scoped plan and the actual color-pass paint.
+fn set_display_protection(sample: LiveDisplayFeedback) {
+    use crate::bigpicture::color_pass;
+    color_pass::set_live_output_hdr_active(sample.hdr != Some(false));
+    color_pass::set_live_direct_scanout_active(sample.direct_scanout != Some(false));
+}
+
+pub(crate) fn publish_live_display_protection(wake: u64) {
+    let Some(scope) = display_scope(wake) else { return; };
+    if let Ok(cache) = DISPLAY_FEEDBACK.try_lock() {
+        set_display_protection(cache.snapshot(&scope, std::time::Instant::now()));
+    } else {
+        set_display_protection(LiveDisplayFeedback::default()); // conservative, not an HDR readout
+    }
+}
+
+fn update_display_watch(watch: Option<DisplayWatch>, repaint: &egui::Context) {
+    if let Ok(mut cache) = DISPLAY_FEEDBACK.lock() {
+        cache.retire_output(watch, std::time::Instant::now());
+        set_display_protection(LiveDisplayFeedback::default());
+    } else {
+        set_display_protection(LiveDisplayFeedback::default());
+    }
+    repaint.request_repaint();
+}
+
+async fn watch_display_events(repaint: egui::Context) {
+    let mut retry = DISPLAY_RETRY_MIN;
+    loop {
+        let established = async {
+            let request = Request::detect(false)?;
+            if request.demo { return None; }
+            let peer = super::recording_scope::ManagedPeer::current()?;
+            let connection = socket_instance(&request.socket)?;
+            let mut socket = timeout(Duration::from_millis(400), async {
+                let mut socket = UnixStream::connect(&request.socket).await.ok()?;
+                let credential = socket.peer_cred().ok()?;
+                if credential.pid() != Some(request.pid) || credential.uid() != unsafe { libc::geteuid() } {
+                    return None;
+                }
+                ipc::subscribe_display_output(&mut socket).await.ok()?;
+                Some(socket)
+            }).await.ok().flatten()?;
+            if super::recording_scope::ManagedPeer::current().as_ref() != Some(&peer)
+                || socket_instance(&request.socket).as_ref() != Some(&connection) { return None; }
+            let watch = DisplayWatch { peer, connection, floor_ns: monotonic_ns()? };
+            Some((request, socket, watch))
+        }.await;
+        if let Some((request, mut socket, mut watch)) = established {
+            let connected_at = std::time::Instant::now();
+            update_display_watch(Some(watch.clone()), &repaint);
+            // A persistent, separately authenticated socket. Never cancel a
+            // partially-read event when a receipt request arrives.
+            while ipc::next_display_output(&mut socket).await.is_ok() {
+                if super::recording_scope::ManagedPeer::current().as_ref() != Some(&watch.peer)
+                    || socket_instance(&request.socket).as_ref() != Some(&watch.connection) { break; }
+                let Some(floor_ns) = monotonic_ns() else { break; };
+                watch.floor_ns = floor_ns.max(watch.floor_ns);
+                update_display_watch(Some(watch.clone()), &repaint);
+            }
+            // A rapidly closing subscription must back off even if each
+            // handshake was acknowledged; a stable stream resets the budget.
+            if connected_at.elapsed() >= DISPLAY_TTL { retry = DISPLAY_RETRY_MIN; }
+        }
+        update_display_watch(None, &repaint);
+        tokio::time::sleep(retry).await;
+        retry = (retry * 2).min(DISPLAY_RETRY_MAX);
+    }
+}
+
 struct DisplayWork {
     ticket: DisplayTicket,
     repaint: egui::Context,
 }
-static DISPLAY_WORKER: std::sync::Mutex<Option<std::sync::mpsc::Sender<DisplayWork>>> =
+static DISPLAY_WORKER: std::sync::Mutex<Option<tokio::sync::mpsc::Sender<DisplayWork>>> =
     std::sync::Mutex::new(None);
 
 fn deliver_display_work(work: DisplayWork) -> Result<(), DisplayWork> {
+    use tokio::sync::mpsc::error::TrySendError;
     let Ok(mut sender) = DISPLAY_WORKER.try_lock() else { return Err(work); };
     if let Some(tx) = sender.as_ref() {
-        match tx.send(work) {
-            Ok(()) => return Ok(()),
-            Err(error) => {
-                *sender = None;
-                return Err(error.0);
-            }
-        }
+        return match tx.try_send(work) {
+            Ok(()) => Ok(()),
+            Err(TrySendError::Full(work)) => Err(work),
+            Err(TrySendError::Closed(work)) => { *sender = None; Err(work) }
+        };
     }
-    let (tx, rx) = std::sync::mpsc::channel::<DisplayWork>();
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<DisplayWork>(1);
+    let repaint = work.repaint.clone();
     let worker = std::thread::Builder::new().name("aurora-display-feedback".into()).spawn(move || {
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().ok();
-        while let Ok(work) = rx.recv() {
-            let receipt = rt.as_ref().and_then(|rt| rt.block_on(async {
-                let request = Request::detect(false)?;
-                if work.ticket.scope.connection.as_ref() != Some(&request.display_connection()) { return None; }
-                request.read_scoped_display().await
-            }));
-            let now = std::time::Instant::now();
-            if let Ok(mut cache) = DISPLAY_FEEDBACK.lock() {
-                cache.finish(&work.ticket, now, receipt);
-            }
-            work.repaint.request_repaint();
+        if let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() {
+            rt.block_on(async {
+                let read_work = async {
+                    while let Some(work) = rx.recv().await {
+                        let receipt = async {
+                            let request = Request::detect(false)?;
+                            if work.ticket.scope.connection.as_ref() != Some(&request.display_connection()) { return None; }
+                            request.read_scoped_display(&work.ticket).await
+                        }.await;
+                        let now = std::time::Instant::now();
+                        if let Ok(mut cache) = DISPLAY_FEEDBACK.lock() {
+                            cache.finish(&work.ticket, now, receipt);
+                        }
+                        work.repaint.request_repaint();
+                    }
+                };
+                tokio::select! {
+                    _ = watch_display_events(repaint.clone()) => {},
+                    _ = read_work => {},
+                }
+            });
         }
+        update_display_watch(None, &repaint);
     });
     if worker.is_err() { return Err(work); }
     *sender = Some(tx.clone());
-    tx.send(work).map_err(|e| e.0)
+    tx.try_send(work).map_err(|e| e.into_inner())
 }
 
 /// Feed only the already-observed native external mode generation. A
@@ -687,24 +897,32 @@ impl Request {
         DisplayConnection { socket: self.socket.clone(), pid: self.pid }
     }
 
-    async fn read_scoped_display(self) -> Option<ScopedDisplayReceipt> {
+    async fn read_scoped_display(self, ticket: &DisplayTicket) -> Option<ScopedDisplayReceipt> {
         if self.demo { return None; }
+        let watch = ticket.watch.as_ref()?;
         let peer = super::recording_scope::ManagedPeer::current()?;
         let instance = socket_instance(&self.socket)?;
-        let observation = timeout(Duration::from_millis(400), async {
+        if watch.peer != peer || watch.connection != instance { return None; }
+        let (mut observation, direct_expires) = timeout(Duration::from_millis(400), async {
             let mut socket = UnixStream::connect(&self.socket).await.ok()?;
             let credential = socket.peer_cred().ok()?;
             if credential.pid() != Some(self.pid) || credential.uid() != unsafe { libc::geteuid() } {
                 return None;
             }
             let before = ipc::outputs(&mut socket).await.ok()?;
+            let before_ns = monotonic_ns()?;
             let after = ipc::outputs(&mut socket).await.ok()?;
-            joined_display_observation(&before, &after)
+            let after_ns = monotonic_ns()?;
+            timed_display_observation(&before, &after, before_ns, after_ns,
+                ticket.floor_ns, std::time::Instant::now())
         }).await.ok().flatten()?;
         if super::recording_scope::ManagedPeer::current().as_ref() != Some(&peer)
             || socket_instance(&self.socket).as_ref() != Some(&instance)
         { return None; }
-        Some(ScopedDisplayReceipt { connection: instance, observation })
+        if direct_expires.is_none_or(|expires| std::time::Instant::now() >= expires) {
+            observation.direct_scanout = None;
+        }
+        Some(ScopedDisplayReceipt { connection: instance, observation, direct_expires })
     }
 
     pub(crate) async fn read_summary(self) -> Option<OutputSummary> {
@@ -775,7 +993,88 @@ mod tests {
 
     fn fixture_receipt(data: &Value, inode: u64) -> ScopedDisplayReceipt {
         ScopedDisplayReceipt { connection: SocketInstance { dev: 1, inode, ctime: 2, ctime_ns: 3 },
-            observation: display_observation(data).unwrap() }
+            observation: display_observation(data).unwrap(), direct_expires: None }
+    }
+
+    fn live_fixture(activation: u64, seq: u32, at: u64, direct: Option<bool>) -> Value {
+        let mut output = fixture_output("DSI-1", Some(false), 1920, 60000);
+        output[0]["aurora_live_output"] = json!({
+            "version":1,"activation":activation,"commit_seq":seq,"present_ns":at,"direct":direct
+        });
+        output
+    }
+
+    #[test]
+    fn w31_live_output_monotonic_bracket_wrap_first_present_expiry_and_old_sway() {
+        let now = std::time::Instant::now();
+        let first = live_fixture(9, u32::MAX, 3_000_000_000, Some(false));
+        let next = live_fixture(9, 0, 3_010_000_000, Some(true));
+        let observed = |a: &Value, b: &Value, floor| timed_display_observation(
+            a, b, 3_005_000_000, 3_020_000_000, floor, now);
+        let (value, expires) = observed(&first, &next, 3_000_000_000).unwrap();
+        assert_eq!(value.direct_scanout, Some(true));
+        assert_eq!(expires, Some(now + Duration::from_millis(990)));
+        assert_eq!(observed(&first, &next, 3_011_000_000).unwrap().0.direct_scanout, None,
+            "sample older than OUTPUT/wake floor cannot clear current protection");
+        assert!(observed(&next, &first, 0).is_none());
+        let pending = live_fixture(9, 0, 0, None);
+        assert_eq!(observed(&pending, &next, 0).unwrap().0.direct_scanout, Some(true));
+        assert!(observed(&first, &pending, 0).is_none());
+        assert!(observed(&first, &live_fixture(10, 0, 3_010_000_000, Some(false)), 0).is_none());
+        assert!(observed(&first, &live_fixture(9, 0, 3_030_000_000, Some(false)), 0).is_none());
+        assert!(observed(&first, &live_fixture(9, u32::MAX, 3_000_000_000, Some(true)), 0).is_none());
+        let stale = live_fixture(9, 0, 2_000_000_000, Some(false));
+        assert_eq!(observed(&stale, &stale, 0).unwrap().0.direct_scanout, None);
+        let mut changed_mode = next.clone();
+        changed_mode[0]["current_mode"]["width"] = json!(1280);
+        assert!(observed(&first, &changed_mode, 0).is_none());
+        let mut invalid = next.clone();
+        invalid[0]["aurora_live_output"]["version"] = json!(2);
+        assert!(observed(&invalid, &invalid, 0).is_none());
+        invalid = live_fixture(0, 1, 3_000_000_000, Some(false));
+        assert!(observed(&invalid, &invalid, 0).is_none());
+        invalid = live_fixture(9, 1, 0, None);
+        assert!(observed(&invalid, &invalid, 0).is_none());
+        let old = fixture_output("DSI-1", Some(false), 1920, 60000);
+        assert_eq!(observed(&old, &old, 0).unwrap().0.direct_scanout, None);
+        assert!(observed(&old, &next, 0).is_none());
+    }
+
+    #[test]
+    fn w31_output_event_retires_pending_ticket_and_expired_or_replayed_live_proof() {
+        let now = std::time::Instant::now();
+        let scope = fixture_scope(1, 41);
+        let mut cache = FeedbackCache::default();
+        let old = cache.begin(&scope, now).unwrap();
+        let output = live_fixture(9, 8, 9_000_000_000, Some(false));
+        let mut receipt = fixture_receipt(&output, 10);
+        let (observation, expires) = timed_display_observation(&output, &output,
+            9_000_000_001, 9_000_000_001, 0, now).unwrap();
+        receipt.observation = observation;
+        receipt.direct_expires = expires;
+        cache.retire_output(None, now); // actual OUTPUT/disconnect handler retires same ticket
+        cache.finish(&old, now, Some(receipt.clone()));
+        assert_eq!(cache.snapshot(&scope, now).direct_scanout, None);
+        assert!(cache.begin(&scope, now).is_none(), "event burst must be coalesced");
+        let due = now + DISPLAY_RETRY_MIN;
+        let new = cache.begin(&scope, due).unwrap();
+        cache.finish(&new, due, Some(receipt.clone()));
+        assert_eq!(cache.snapshot(&scope, due).direct_scanout, Some(false));
+        assert_eq!(cache.snapshot(&scope, now + DISPLAY_PRESENT_TTL).direct_scanout, None);
+        let next = now + DISPLAY_TTL;
+        cache.retire_output(None, next);
+        let next = next + DISPLAY_RETRY_MIN;
+        let stale_ticket = cache.begin(&scope, next).unwrap();
+        let mut replay = receipt.clone();
+        replay.observation.live.as_mut().unwrap().activation = 8;
+        cache.finish(&stale_ticket, next, Some(replay));
+        assert_eq!(cache.snapshot(&scope, next).hdr, None, "older activation cannot publish HDR either");
+        let next = next + DISPLAY_RETRY_MIN;
+        let reattach = cache.begin(&scope, next).unwrap();
+        let mut other_output = receipt.clone();
+        other_output.observation.target.mode.connector = "DP-1".into();
+        cache.finish(&reattach, next, Some(other_output));
+        assert_eq!(cache.snapshot(&scope, next).hdr, None, "activation reuse on another output is invalid");
     }
 
     #[test]
