@@ -597,20 +597,72 @@ mod tests {
         assert!(fresh.decoded.is_empty());
     }
 
+    /// Encode 20/10/20 ms from one synthetic stream. The live Encoder
+    /// intentionally accepts only 20 ms microphone frames; a received Opus
+    /// packet may legitimately be 10 ms. Keep this fixture's raw codec local
+    /// to the test, with finite generated samples and an owned encoder.
+    fn short_opus_sequence() -> [Vec<u8>; 3] {
+        use opusic_sys as sys;
+        struct FixtureEncoder(*mut sys::OpusEncoder);
+        impl Drop for FixtureEncoder {
+            fn drop(&mut self) {
+                // SAFETY: exclusively owned successful encoder, dropped once.
+                unsafe { sys::opus_encoder_destroy(self.0) };
+            }
+        }
+        let mut error = 0;
+        // SAFETY: valid 48 kHz mono VOIP settings; writable error result.
+        let raw = unsafe {
+            sys::opus_encoder_create(crate::codec::SAMPLE_RATE as i32, 1, sys::OPUS_APPLICATION_VOIP, &mut error)
+        };
+        assert!(!raw.is_null());
+        let e = FixtureEncoder(raw);
+        assert_eq!(error, sys::OPUS_OK);
+        let mut pcm = [0.0f32; FRAME];
+        for (i,sample) in pcm.iter_mut().enumerate() {
+            *sample = if (i / 16) % 2 == 0 { 0.15 } else { -0.15 };
+        }
+        [FRAME, FRAME / 2, FRAME].map(|len| {
+            let mut packet = [0u8; 500];
+            // SAFETY: valid Opus 10/20 ms length, finite mono buffer,
+            // uniquely owned encoder and correctly sized writable payload.
+            let count = unsafe {
+                sys::opus_encode_float(e.0, pcm.as_ptr(), len as i32, packet.as_mut_ptr(), packet.len() as i32)
+            };
+            assert!(count > 0 && (count as usize) <= packet.len());
+            packet[..count as usize].to_vec()
+        })
+    }
+
+    /// Establish the real prebuffer, predictor and accepted short decode.
+    /// Only then replace the decoded sample values to make the existing
+    /// exact additive and fade assertions independent of codec coefficients.
+    fn prime_short_pcm(m: &mut Mixer) -> Vec<u8> {
+        let [first, short, next] = short_opus_sequence();
+        m.push(7, 9, &first);
+        assert_eq!(pull(m), [0.0; FRAME]); // a single packet cannot start playout
+        assert!(m.speakers[&7].decoder.is_none());
+        m.push(7, 10, &short);
+        pull(m); // real prebuffer start and a complete 20 ms playout
+        let s = m.speakers.get_mut(&7).unwrap();
+        assert!(s.decoder.is_some());
+        assert_eq!(s.played_through, Some(9));
+        assert!(s.decoded.is_empty() && s.queue.contains_key(&10));
+        assert!(s.decode_next()); // real accepted packet, not a synthetic cursor
+        assert!(s.queue.is_empty());
+        assert_eq!(s.played_through, Some(10));
+        assert_eq!(s.next, Some(11));
+        assert_eq!(s.decoded.len(), FRAME / 2);
+        for sample in &mut s.decoded { *sample = 0.5; }
+        next
+    }
+
     #[test]
     fn w43_short_pcm_leaves_next_real_packet_and_other_speaker_intact() {
-        let p = pulse_packet();
         let mut m = Mixer::new(1.0);
-        m.push(7, 10, &p);
+        let p = prime_short_pcm(&mut m);
         m.speakers.insert(8, Speaker::new(1.0));
         let short = FRAME / 2;
-        {
-            let s = m.speakers.get_mut(&7).unwrap();
-            // Exactly the state after an accepted 10 ms Opus decode.
-            assert!(s.queue.remove(&10).is_some());
-            s.advance(10);
-            s.decoded.extend([0.5; FRAME / 2]);
-        }
         m.speakers.get_mut(&8).unwrap().decoded.extend([-0.125; FRAME]);
 
         let out = pull(&mut m);
@@ -627,20 +679,49 @@ mod tests {
         m.push(7, 11, &p);
         assert!(m.speakers[&7].queue.contains_key(&11));
         pull(&mut m);
-        assert_eq!(m.speakers[&7].played_through, Some(11));
+        let s = &m.speakers[&7];
+        assert_eq!(s.played_through, Some(11));
+        assert_eq!(s.next, Some(12));
+        assert_eq!(s.concealed, 0);
+        assert!(s.decoder.is_some() && s.queue.is_empty() && s.decoded.is_empty());
+    }
+
+    #[test]
+    fn w50_actual_short_opus_packet_does_not_preconsume_next_sequence() {
+        let [first, short, next] = short_opus_sequence();
+        let mut m = Mixer::new(1.0);
+        m.push(7, 9, &first);
+        assert_eq!(pull(&mut m), [0.0; FRAME]);
+        m.push(7, 10, &short);
+        pull(&mut m);
+        assert_eq!(m.speakers[&7].played_through, Some(9));
+
+        // The receiver naturally consumes a 10 ms packet on the next pull.
+        // Its missing half must be zero, not a whole premature PLC frame.
+        let tail = pull(&mut m);
+        assert!(tail[FRAME / 2..].iter().all(|x| *x == 0.0));
+        let s = &m.speakers[&7];
+        assert_eq!(s.next, Some(11));
+        assert_eq!(s.played_through, Some(10));
+        assert_eq!(s.concealed, 0);
+        assert!(s.decoder.is_some() && s.decoded.is_empty());
+        m.push(7, 11, &next);
+        assert!(m.speakers[&7].queue.contains_key(&11));
+        let following = pull(&mut m);
+        assert!(rms(&following) > 0.0);
+        let s = &m.speakers[&7];
+        assert_eq!(s.played_through, Some(11));
+        assert_eq!(s.next, Some(12));
+        assert_eq!(s.concealed, 0);
+        assert!(s.queue.is_empty() && s.decoded.is_empty());
+        m.push(7, 11, &next);
+        assert!(m.speakers[&7].queue.is_empty(), "the already played packet is a late replay");
     }
 
     #[test]
     fn w43_short_underrun_cannot_resurrect_after_mute_or_departure() {
-        let p = pulse_packet();
         let mut m = Mixer::new(1.0);
-        m.push(7, 10, &p);
-        {
-            let s = m.speakers.get_mut(&7).unwrap();
-            assert!(s.queue.remove(&10).is_some());
-            s.advance(10);
-            s.decoded.extend([0.5; FRAME / 2]);
-        }
+        let p = prime_short_pcm(&mut m);
         pull(&mut m);
         m.push(7, 11, &p);
         m.push(7, 12, &p);
