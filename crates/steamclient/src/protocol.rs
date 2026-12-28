@@ -555,6 +555,27 @@ pub struct Session {
     /// True when Aurora is running on Odin handheld Game Mode (Steam Deck UI compat).
     #[serde(default)]
     pub steam_deck: bool,
+    /// New managed launch's privacy intent (0 existing policy, 1 never,
+    /// 2 confirmed friends, 3 permitted by existing policy). Not a grant
+    /// or a command to initiate a connection. Unknown values must deny.
+    #[serde(default)]
+    pub steam_networking_share_ip: u8,
+}
+
+#[cfg(test)]
+mod network_privacy_session_tests {
+    use super::*;
+
+    #[test]
+    fn w50_network_privacy_session_roundtrips_and_legacy_defaults() {
+        for mode in [0, 1, 2, 3, 255] {
+            let session = Session { steam_networking_share_ip: mode, ..Default::default() };
+            let mut json = serde_json::to_value(&session).unwrap();
+            assert_eq!(serde_json::from_value::<Session>(json.clone()).unwrap().steam_networking_share_ip, mode);
+            json.as_object_mut().unwrap().remove("steam_networking_share_ip");
+            assert_eq!(serde_json::from_value::<Session>(json).unwrap().steam_networking_share_ip, 0);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

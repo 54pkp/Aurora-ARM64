@@ -92,6 +92,8 @@ pub mod perf_profile;
 pub mod support;
 mod pics;
 pub mod session;
+mod network_privacy;
+pub use network_privacy::publish_steam_networking_share_ip;
 pub mod state;
 pub mod store;
 

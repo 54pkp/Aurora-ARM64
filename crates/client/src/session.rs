@@ -6180,6 +6180,9 @@ struct Online {
     join_epoch: friend_join::JoinEpoch,
     /// Each running game's token on that pipe.
     launch_tokens: HashMap<AppId, String>,
+    // Privacy intent is frozen for each actual managed Steamclient launch.
+    network_privacy_login: crate::network_privacy::LoginLease,
+    network_privacy_launches: HashMap<AppId, crate::network_privacy::LaunchPolicy>,
     launch_layouts: HashMap<AppId, std::sync::Arc<tokio::sync::Mutex<crate::input_config::LaunchLayout>>>,
     // One actor-owned lifetime for the actual spawned instance, never AppID alone.
     layout_authority: HashMap<AppId, (u64, std::sync::Arc<std::sync::atomic::AtomicBool>)>,
@@ -8639,6 +8642,8 @@ async fn online(
             epoch
         },
         launch_tokens: HashMap::new(),
+        network_privacy_login: Default::default(),
+        network_privacy_launches: HashMap::new(),
         launch_layouts: HashMap::new(),
         layout_authority: HashMap::new(),
         pad_users: HashSet::new(),
@@ -8748,6 +8753,8 @@ async fn online(
     reconnect_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     if !offline_start {
+        let live = st.live_social() && st.account != "demo";
+        st.network_privacy_login.bind(me, st.launch_epoch, live);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         st.move_scope.bind(me, st.launch_epoch);
         sink(Event::LoggedIn { steam_id: me, account: account.account_name.clone() });
@@ -12344,6 +12351,7 @@ async fn online(
                 if let Some(include_xbox) = st.vpad_users.remove(&app_id) {
                     crate::pads::stop_virtual_pads(include_xbox);
                 }
+                st.network_privacy_launches.remove(&app_id);
                 if let Some(token) = st.launch_tokens.remove(&app_id) {
                     launch::swap_exited(&token);
                     st.ipc.forget(&token);
@@ -12813,6 +12821,9 @@ impl Online {
                     self.voice.friends_ready = true;
                 }
                 if self.live_social() {
+                    // Fence asynchronous Hello against any later relationship
+                    // update (full or incremental) in this same generation.
+                    self.network_privacy_login.observe_roster();
                     self.active_groups.observe_friends(&self.friends, !list.bincremental());
                 }
                 for id in prior_voice_friends {
@@ -15242,6 +15253,12 @@ impl Online {
                             self.vpad_users.insert(app_id, vpad_include_xbox);
                         }
                         self.launch_tokens.insert(app_id, token.clone());
+                        let live = self.live_social() && self.account != "demo";
+                        if let Some(policy) = self.network_privacy_login.freeze_launch(live) {
+                            self.network_privacy_launches.insert(app_id, policy);
+                        } else {
+                            self.network_privacy_launches.remove(&app_id);
+                        }
                         if input_decision.enabled {
                             self.retire_layout_launch(app_id);
                             static NEXT_LAYOUT_RUN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -15452,8 +15469,10 @@ impl Online {
         match req {
             Request::Hello if self.link != Link::Online => {
                 tracing::info!("game {app_id} (pid {pid}) connected to Aurora's steamclient (offline)");
+                let privacy = self.network_privacy_receipt(app_id, Some(&token));
                 mark_swap_loaded(token);
                 let mut session = self.ipc_session(app_id, &ipc_root());
+                session.steam_networking_share_ip = crate::network_privacy::receipt_mode(privacy.as_ref());
                 if !private { session.stats = offline::offline_view(&offline::load_stats(me, app_id)); }
                 let _ = reply.send(Reply::Hello(Box::new(session)));
             }
@@ -15470,6 +15489,7 @@ impl Online {
             }
             Request::Hello => {
                 tracing::info!("game {app_id} (pid {pid}) connected to Aurora's steamclient");
+                let privacy = self.network_privacy_receipt(app_id, Some(&token));
                 mark_swap_loaded(token);
                 let ipc_root=ipc_root();
                 let session = self.ipc_session(app_id, &ipc_root);
@@ -15492,6 +15512,7 @@ impl Online {
                         }
                         session.stats = stats.ok();
                         session.level = level.unwrap_or(0);
+                        session.steam_networking_share_ip = crate::network_privacy::receipt_mode(privacy.as_ref());
                         let _ = reply.send(Reply::Hello(Box::new(session)));
                         return;
                     }
@@ -15512,6 +15533,7 @@ impl Online {
                         }
                     }
                     session.level = level.unwrap_or(0);
+                    session.steam_networking_share_ip = crate::network_privacy::receipt_mode(privacy.as_ref());
                     let _ = reply.send(Reply::Hello(Box::new(session)));
                 });
             }
@@ -16080,6 +16102,19 @@ impl Online {
         self.personas.get(&self.me).map(|p| p.name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| self.account.clone())
     }
 
+    fn network_privacy_receipt(&self, app_id: AppId, hello_token: Option<&str>)
+        -> Option<crate::network_privacy::LaunchReceipt>
+    {
+        // Only the existing actual managed launch may publish this preference.
+        // No change to IPC authentication or the old friends API.
+        if !self.live_social() || self.account == "demo" || !self.running.contains_key(&app_id)
+            || hello_token.is_some_and(|token| self.launch_tokens.get(&app_id).map(String::as_str) != Some(token))
+        {
+            return None;
+        }
+        self.network_privacy_launches.get(&app_id)?.receipt(self.voice.friends_ready)
+    }
+
     /// What a game learns about the player at start-up.
     fn ipc_session(&self, app_id: AppId, steam_root: &std::path::Path) -> crate::ipc::protocol::Session {
         use crate::ipc::protocol::{Friend, Session};
@@ -16130,6 +16165,8 @@ impl Online {
             overlay_enabled: true,
             big_picture,
             steam_deck: odin_session,
+            steam_networking_share_ip: crate::network_privacy::receipt_mode(
+                self.network_privacy_receipt(app_id, None).as_ref()),
         }
     }
 }
@@ -16387,6 +16424,7 @@ impl Online {
                 self.legacy_link_floor = legacy_link_order();
             }
             if link!=Link::Online {
+                self.network_privacy_login.retire();
                 self.retire_store_os(sink);
                 self.discovery_reads.retire();
                 self.family_launch.retire();
@@ -16541,6 +16579,8 @@ impl Online {
         self.inspection_epoch.retire();
         for work in self.integrity_verifies.values() { work.cancel(); }
         self.launch_epoch = next_launch_epoch();
+        let live = self.live_social() && self.account != "demo";
+        self.network_privacy_login.bind(self.me, self.launch_epoch, live);
         self.legacy_link_floor = legacy_link_order();
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         self.move_scope.bind(self.me, self.launch_epoch);
