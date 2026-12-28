@@ -3778,7 +3778,7 @@ mod tests {
         let mut focus = super::super::super::focus::Focus::default();
         let page = Page::Controller(42);
         let group = SteamHeaderGroup::for_route(&page);
-        let _ = ctx.run_ui(input(), |ui| {
+        ctx.run_ui(input(), |ui| {
             focus.begin(ui, None, false);
             // Same route with a picker/editor/preview rather than the overview
             // is not a title witness. An overview for another app isn't either.
@@ -3799,11 +3799,11 @@ mod tests {
                     SteamHeaderGroup::OverlaySuppressed { backdrop }, true, &focus), None);
             }
             assert_eq!(launcher_controller_overview_title(&page, SteamHeaderGroup::Hidden, true, &focus), None);
-        });
-        let _ = ctx.run_ui(input(), |ui| {
+        }).textures_delta.clear();
+        ctx.run_ui(input(), |ui| {
             focus.begin(ui, None, false);
             assert_eq!(launcher_controller_overview_title(&page, group, true, &focus), None);
-        });
+        }).textures_delta.clear();
     }
 
     #[test]
@@ -3827,9 +3827,10 @@ mod tests {
                 }
                 let mut state = sample_top_state();
                 state.page_title = Some(label);
-                let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() },
                     |ui| paint_top_bar_with_home_marks(ui.painter(), &layout, &state,
                         appearance_for_header_group(group, &page, false), None));
+                out.textures_delta.clear();
                 let title_shapes: Vec<_> = out.shapes.iter().filter(|shape|
                     matches!(&shape.shape, egui::Shape::Text(t) if t.galley.job.text == label)).collect();
                 assert_eq!(title_shapes.len(), 1);
@@ -5656,7 +5657,7 @@ mod tests {
         for s in [1.0,1.25,1.5] {
             for width in [360.0,500.0,1353.5] {
                 let screen=Rect::from_min_size(Pos2::ZERO,vec2(width,761.5));
-                let _=ctx.run_ui(egui::RawInput {screen_rect:Some(screen),..Default::default()},|ui| {
+                ctx.run_ui(egui::RawInput {screen_rect:Some(screen),..Default::default()},|ui| {
                     let layout=re5_header_layout_with_reason(screen,s,Re5Left::Icon,flags,true,Some(170.0*s));
                     let Some(reason)=layout.live.and_then(|live|live.reason) else {return;};
                     for label in ["Offline mode","Reconnecting…","Network unreachable","Connection error","Connected to Steam"] {
@@ -5669,7 +5670,7 @@ mod tests {
                             }
                         }
                     }
-                });
+                }).textures_delta.clear();
             }
         }
     }
