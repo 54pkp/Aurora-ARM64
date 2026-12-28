@@ -4332,6 +4332,9 @@ fn clean_catalog_query(text: &str) -> String {
 }
 
 fn catalog_matches(query: &str, labels: &[&str]) -> bool {
+    // An empty (or all-whitespace) query already matches every row. Avoid
+    // allocating/lowercasing the entire catalog just to accept all entries.
+    if query.split_whitespace().next().is_none() { return true; }
     let fields: Vec<String> = labels.iter().map(|label| label.to_lowercase()).collect();
     query.split_whitespace().all(|word| {
         let word = word.to_lowercase();
@@ -8575,6 +8578,14 @@ mod tests {
         assert!(catalog_matches("手柄", &["标准手柄配置", "Local"]));
         assert!(!catalog_matches("unknown", &["Gamepad"]));
         assert!(catalog_matches("", &[]));
+        // Empty queries retain the original stable row ids and order, including
+        // entries with empty text. Whitespace had the same vacuous-match rule.
+        let rows=[["Local Layouts","Saved"],["Gamepad","Template"],["",""],["Community","手柄"]];
+        let visible=|query:&str|rows.iter().enumerate().filter(|(_,labels)|catalog_matches(query,*labels)).map(|(i,_)|i).collect::<Vec<_>>();
+        assert_eq!(visible(""),vec![0,1,2,3]);
+        assert_eq!(visible(" 	 "),vec![0,1,2,3]);
+        assert_eq!(visible("GAME"),vec![1]);
+        assert_eq!(visible("手柄 community"),vec![3]);
         let mut picker = Picker { view: View::Templates, choose_tab: 3, ..Default::default() };
         picker.catalog_search.set_query("pad".into());
         let rev = picker.catalog_search.revision;
