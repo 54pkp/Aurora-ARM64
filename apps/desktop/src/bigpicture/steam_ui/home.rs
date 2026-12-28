@@ -181,6 +181,8 @@ pub(crate) struct HomeCarouselCard {
     pub title: String,
     /// Rendered strictly underneath ONLY when focused (`.CarouselGameLabelWrapper`); NEVER overlaid on art!
     pub status_label: String,
+    /// Read-only detail-action projection; None is unverified, never playable.
+    pub action: Option<crate::builtin::library::MainAction>,
     /// Positive Steam rolling-window minutes, present only for the active account.
     pub recent_minutes: Option<u64>,
     pub installed: bool,
@@ -226,6 +228,28 @@ impl HomeFriendFavorite {
     }
 }
 
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub(crate) enum HomeActivityTarget {
+    Game(AppId),
+    Workshop(AppId, u64),
+    File(u64),
+    Image,
+}
+
+impl HomeActivityTarget {
+    pub(crate) fn openable(self) -> bool {
+        matches!(self, Self::Game(_)) || (cfg!(all(target_os = "linux", target_arch = "aarch64"))
+            && matches!(self, Self::Workshop(_, _)))
+    }
+}
+
+#[derive(Clone, Debug, Hash)]
+pub(crate) struct HomeActivityObject {
+    pub focus_id: Id,
+    pub label: String,
+    pub target: HomeActivityTarget,
+}
+
 #[derive(Clone, Debug, Hash)]
 pub(crate) struct HomeFriendActivityRow {
     pub focus_id: Id,
@@ -233,6 +257,7 @@ pub(crate) struct HomeFriendActivityRow {
     pub date: String,
     pub name: String,
     pub text: String,
+    pub objects: Vec<HomeActivityObject>,
 }
 
 #[derive(Clone, Debug, Hash)]
@@ -282,7 +307,7 @@ fn home_playing_groups(friends: &[HomeFriendCard]) -> Vec<(&HomeFriendCard, usiz
 }
 
 /// View-model for a Play Next (`owned_play_next = true`) or Store recommendation (`owned_play_next = false`) card.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Hash)]
 pub(crate) struct HomeRecommendedCard {
     pub app_id: AppId,
     pub title: String,
@@ -290,6 +315,22 @@ pub(crate) struct HomeRecommendedCard {
     /// Size of a real last update, not a fragment parsed from the localized date.
     pub update_size: Option<String>,
     pub owned_play_next: bool,
+}
+
+/// Independently obtained real Store specials; failure is not an empty catalog.
+#[derive(Clone, Debug, Hash)]
+pub(crate) enum HomeSpecials {
+    Inactive,
+    Loading,
+    Offline,
+    Unavailable,
+    Ready(Vec<HomeRecommendedCard>),
+}
+
+impl HomeSpecials {
+    pub(crate) fn cards(&self) -> &[HomeRecommendedCard] {
+        match self { Self::Ready(cards) => cards, _ => &[] }
+    }
 }
 
 /// Complete read-only Home Screen presentation model built by `screens::build_home_model`.
@@ -303,6 +344,7 @@ pub(crate) struct HomeModel {
     pub news: Vec<HomeNewsCard>,
     pub updates: Vec<HomeRecommendedCard>,
     pub popular: Vec<HomeRecommendedCard>,
+    pub specials: HomeSpecials,
     pub online_friends_count: usize,
     pub friends: Vec<HomeFriendCard>,
     pub friend_owner: Option<SteamId>,
@@ -544,6 +586,7 @@ enum HomeOpenTarget {
     LibraryTail,
     RefreshActivity(SteamId, &'static str),
     Activity(Option<SteamId>, SteamId),
+    ActivityObject(Option<SteamId>, Id, Id),
     Discovery,
 }
 
@@ -1009,10 +1052,11 @@ fn paint_news_status(bp: &mut BigPicture, ui: &Ui, left: f32, top: f32, width: f
 
 const NEWS_UPDATES: &str = "home-news-updates";
 const NEWS_POPULAR: &str = "home-news-popular";
+const NEWS_SPECIALS: &str = "home-news-specials";
 
 impl HomeModel {
     fn news_continuations(&self) -> impl Iterator<Item=(&'static str, &[HomeRecommendedCard], bool)> {
-        [(NEWS_UPDATES, self.updates.as_slice(), false), (NEWS_POPULAR, self.popular.as_slice(), true)]
+        [(NEWS_UPDATES, self.updates.as_slice(), false), (NEWS_POPULAR, self.popular.as_slice(), true), (NEWS_SPECIALS, self.specials.cards(), true)]
             .into_iter().filter(move |(_, cards, _)| self.active_tab == HomeTab::WhatsNew && !cards.is_empty())
     }
     fn news_feed_focus(&self, id: Id) -> bool {
@@ -1020,6 +1064,7 @@ impl HomeModel {
             || self.news.iter().any(|n| id == news_card_id(None, n))
             || self.updates.iter().any(|c| id == Id::unique((NEWS_UPDATES, c.app_id)))
             || self.popular.iter().any(|c| id == Id::unique((NEWS_POPULAR, c.app_id)))
+            || self.specials.cards().iter().any(|c| id == Id::unique((NEWS_SPECIALS, c.app_id)))
     }
     pub(crate) fn friends_panel_focus(&self, id: Id) -> bool {
         (matches!(&self.friend_activity, HomeFriendActivity::Ready(_) | HomeFriendActivity::Unavailable)
@@ -1027,7 +1072,7 @@ impl HomeModel {
             || self.friends.iter().any(|friend| id == home_friend_row_id(friend))
             || self.friend_favorites.iter().any(|favorite| id == favorite.id())
             || matches!(&self.friend_activity, HomeFriendActivity::Ready(rows)
-                if rows.iter().any(|row| row.focus_id == id))
+                if rows.iter().any(|row| row.focus_id == id || row.objects.iter().any(|object| object.target.openable() && object.focus_id == id)))
     }
     fn lower_pane_focus(&self, id: Id) -> bool {
         HomeTab::ALL.iter().any(|tab| id == tab.id())
@@ -1092,8 +1137,30 @@ pub(crate) enum HomeAction {
     OpenNews(AppId, usize),
     RefreshFriendActivity(SteamId, &'static str),
     OpenFriend(SteamId),
+    OpenActivityObject(Option<SteamId>, Id, Id),
     OpenStoreApp(AppId),
+    OpenSpecial(AppId),
     OpenDiscoveryQueue,
+}
+
+// Home has account-derived content even outside Friends. The shared paint
+// transition receives an empty outgoing range, never old viewer-scoped ink.
+// Its 80ms handoff window and 320ms live incoming phase remain independent.
+fn home_lower_motion_switch(tab: HomeTab, action: Option<HomeAction>, lb: bool, rb: bool) -> Option<(u32, f32)> {
+    let Some(HomeAction::SelectTab(to)) = action else { return None; };
+    (to != tab).then(|| (to.index() as u32,
+        super::content_transition::direction(tab.index(), to.index(), HomeTab::ALL.len(), lb, rb)))
+}
+
+#[cfg(test)]
+#[test]
+fn home_lower_motion_only_real_tab_switch_and_direction() {
+    let first = HomeTab::ALL[0];
+    let last = HomeTab::ALL[HomeTab::ALL.len()-1];
+    assert_eq!(home_lower_motion_switch(first, Some(HomeAction::SelectTab(first)), false, false), None);
+    assert_eq!(home_lower_motion_switch(first, Some(HomeAction::OpenLibrary), false, false), None);
+    assert_eq!(home_lower_motion_switch(first, Some(HomeAction::SelectTab(last)), true, false), Some((last.index() as u32, -1.0)));
+    assert_eq!(home_lower_motion_switch(last, Some(HomeAction::SelectTab(first)), false, true), Some((first.index() as u32, 1.0)));
 }
 
 // ---------- Pure Carousel Layout Calculator (headlessly unit-testable) ----------
@@ -1566,7 +1633,8 @@ fn draw_inner_with_open_scope(
             action = Some(empty_action);
         }
         let tab_top = top + 288.0 * s + (44.0 * s).max(paint::MIN_HIT_TARGET_PX) * 0.5;
-        return draw_lower_tabs(bp, ui, &input, model, tab_top, strip_avail_w, action, None, calibrated_css, portrait_art);
+        return draw_lower_tabs(bp, ui, &input, model, tab_top, strip_avail_w, action, None,
+            calibrated_css, portrait_art, other_pad_input, account, fresh_confirm);
     }
 
 
@@ -1987,7 +2055,8 @@ fn draw_inner_with_open_scope(
     } else {
         layout.label_band_rect.bottom() + LOWER_TABS_GAP * s
     };
-    let result = draw_lower_tabs(bp, ui, &input, model, tab_top, strip_avail_w, action, news_unit, calibrated_css, portrait_art);
+    let result = draw_lower_tabs(bp, ui, &input, model, tab_top, strip_avail_w, action, news_unit,
+        calibrated_css, portrait_art, other_pad_input, account, fresh_confirm);
     // The lower strip may steal focus in this very pass. Both the neighbor
     // prefetch and Hero must use the final card focus (not registration order).
     let focused_index = bp.focus.current.and_then(|focus|
@@ -2798,6 +2867,9 @@ fn draw_lower_tabs(
     news_unit: Option<f32>,
     calibrated_css: Option<f32>,
     portrait_art: Option<gap15::PortraitArt<'_>>,
+    other_pad_input: bool,
+    account: Option<(SteamId, u64)>,
+    fresh_confirm: bool,
 ) -> (f32, Option<HomeAction>) {
     let view = input.view;
     let top = input.top;
@@ -2977,6 +3049,35 @@ fn draw_lower_tabs(
     // below the pinned tabs together, without creating a separate page scroller.
     if sticky { ui.set_clip_rect(feed_clip); }
     let panel_s = cal_css.unwrap_or(s);
+    let prior_action = action;
+    let body_rect = feed_clip.intersect(view);
+    let switch = home_lower_motion_switch(model.active_tab, prior_action, input.lb, input.rb);
+    let motion_scope = account.filter(|(owner, _)| *owner != 0)
+        .filter(|_| !input.reduced_motion && home_art_interaction_allowed(bp, ui))
+        .map(|account| Id::unique(("home-lower-motion", bp.page_focus_epoch, account, s.to_bits())));
+    let interrupted = other_pad_input || fresh_confirm || input.start
+        || super::content_transition::pointer_or_key(ui.ctx())
+        || (prior_action.is_some() && switch.is_none());
+    let (mut lower_motion, block_pointer) = super::content_transition::BodyPaint::begin(
+        ui, Id::unique(("home-lower-motion", ui.ctx().viewport_id())), motion_scope, None,
+        view, body_rect, input.now, model.active_tab.index() as u32, switch, interrupted,
+    );
+    if lower_motion.as_ref().is_some_and(|motion| motion.is_start()) {
+        // The outgoing Home body is not replayable: titles, names, prices,
+        // avatars and identifiers may be viewer scoped. Finish the zero-shape
+        // range before actual body paint. The real old body still paints on
+        // this switch frame; the 80ms handoff replays neither it nor fake cards.
+        if let Some(motion) = lower_motion.take() { motion.finish(ui, false); }
+    }
+    let (panel_top, panel_h) = {
+    // A new pointer contact can be based on previously translated ink. On
+    // that frame snap and fence pointer activation, as the library does.
+    let mut disabled_body;
+    let ui = if block_pointer {
+        disabled_body = ui.new_child(egui::UiBuilder::new().max_rect(ui.max_rect()).disabled());
+        disabled_body.set_clip_rect(feed_clip);
+        &mut disabled_body
+    } else { &mut *ui };
     let mut panel_top = if let Some(css) = cal_css {
         tab_bar_rect.bottom() + if lower_pane_active { 8.0 } else { 20.0 } * css
     } else {
@@ -3042,13 +3143,37 @@ fn draw_lower_tabs(
 
     // Each continuation has its own source; an empty news feed does not hide the shelf.
     for (key, cards, wide_art) in model.news_continuations() {
-        let heading = if wide_art { t!("Popular with your friends") } else { t!("Recently updated") };
+        let heading = if key == NEWS_SPECIALS { t!("Specials") } else if wide_art { t!("Popular with your friends") } else { t!("Recently updated") };
         panel_h += 24.0 * panel_s;
         let (height, next) = news_continuation(bp, ui, rail, panel_top + panel_h,
             feed_clip, key, &heading, cards, wide_art, panel_s);
         panel_h += height;
         if action.is_none() { action = next; }
     }
+    if model.active_tab == HomeTab::WhatsNew {
+        let notice = match &model.specials {
+            HomeSpecials::Inactive => None,
+            HomeSpecials::Loading => Some(t!("Loading…")),
+            HomeSpecials::Offline => Some(t!("Offline")),
+            HomeSpecials::Unavailable => Some(t!("Unavailable")),
+            HomeSpecials::Ready(cards) if cards.is_empty() => Some(t!("Nothing here yet")),
+            HomeSpecials::Ready(_) => None,
+        };
+        if let Some(notice) = notice {
+            panel_h += 24.0 * panel_s;
+            let p = ui.painter_at(feed_clip);
+            paint::line(&p, pos2(rail.left, panel_top + panel_h), Align2::LEFT_TOP,
+                t!("Specials"), w::font_medium(18.0 * panel_s), SpPalette::HIGH_EMPHASIS, rail.width);
+            panel_h += 32.0 * panel_s;
+            panel_h += paint_lower_empty_notice(&p, rail.left, panel_top + panel_h, rail.width, notice, panel_s);
+        }
+    }
+    if let Some(motion) = lower_motion {
+        motion.finish(ui, action != prior_action || interrupted);
+    }
+    if block_pointer { action = prior_action; }
+    (panel_top, panel_h)
+    };
     if sticky {
         ui.set_clip_rect(clip);
         if let Some(css) = cal_css {
@@ -3544,12 +3669,17 @@ fn paint_focused_carousel_label(
         12.0
     };
     let title_y = label_band_rect.top() + title_inset_y * s + lift_y;
-    let (lead_icon, lead_color) = if card.running || (card.installed && !card.soundtrack) {
-        (icons::PLAY, SpPalette::PLAY_GREEN)
-    } else if card.soundtrack {
-        (icons::SPEAKER_HIGH, SpPalette::GREYNEUTRAL_11)
-    } else {
-        (icons::DOWNLOAD, SpPalette::BLUE_8)
+    use crate::builtin::library::MainAction;
+    let playable = card.action == Some(MainAction::Play);
+    let (lead_icon, lead_color) = match card.action {
+        Some(MainAction::Play | MainAction::Running) if !card.soundtrack =>
+            (icons::PLAY, SpPalette::PLAY_GREEN),
+        Some(MainAction::DownloadIssue { .. } | MainAction::Queued | MainAction::Preparing |
+             MainAction::Syncing | MainAction::Moving(_) | MainAction::BackingUp(_) |
+             MainAction::Uninstalling) | None => (icons::CLOCK, SpPalette::GREYNEUTRAL_11),
+        Some(MainAction::StorePage) if card.soundtrack =>
+            (icons::SPEAKER_HIGH, SpPalette::GREYNEUTRAL_11),
+        _ => (icons::DOWNLOAD, SpPalette::BLUE_8),
     };
 
     if calibrated
@@ -3558,7 +3688,7 @@ fn paint_focused_carousel_label(
         && card.friends_playing == 0
         && !card.running
     {
-        let recent_owned = if card.installed && !card.soundtrack
+        let recent_owned = if playable && !card.soundtrack
             && let Some(minutes) = card.recent_minutes.filter(|&m| m > 0)
         {
             let time = if minutes <= 60 { t!("{n} min", n = minutes) } else { ui::playtime(minutes) };
@@ -3663,7 +3793,7 @@ fn paint_focused_carousel_label(
     if card.friends_playing > 0 {
         let friends_text = t!("Friends playing right now: {n}", n = card.friends_playing);
         let combined = carousel_social_caption(card.running, &card.status_label, &friends_text);
-        let ink = SpPalette::PLAY_GREEN.gamma_multiply(alpha);
+        let ink = lead_color.gamma_multiply(alpha);
         if calibrated {
             let galley = clipped.layout_job(home_calibrated_subtitle_job(combined, meta_w, s, ink));
             clipped.galley(pos2(meta_x, meta_y), galley, ink);
@@ -3679,7 +3809,7 @@ fn paint_focused_carousel_label(
             );
         }
     } else if (featured.is_some() || portrait.is_some())
-        && card.installed && !card.running && !card.soundtrack
+        && playable && !card.soundtrack
         && let Some(minutes) = card.recent_minutes.filter(|&minutes| minutes > 0)
     {
         let ink = SpPalette::LABEL_SUBTEXT.gamma_multiply(alpha);
@@ -3996,7 +4126,8 @@ fn news_continuation(
             r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &card.title));
         }
         if open && action.is_none() {
-            action = Some(if card.owned_play_next { HomeAction::OpenGame(card.app_id) }
+            action = Some(if key == NEWS_SPECIALS { HomeAction::OpenSpecial(card.app_id) }
+                else if card.owned_play_next { HomeAction::OpenGame(card.app_id) }
                 else { HomeAction::OpenStoreApp(card.app_id) });
         }
         // Bind the focus ring before culling. A pad-selected row can be fully
@@ -4004,6 +4135,8 @@ fn news_continuation(
         if hit.focused { bp.focus.ring_around_clipped(rect, 0.0, clip); }
         if !rect.intersect(clip).is_positive() { continue; }
         let inset = 10.0 * s;
+        let special_label = (key == NEWS_SPECIALS).then(|| format!("{} · {}", card.subtitle, card.title));
+        let rail_title = special_label.as_deref().unwrap_or(&card.title);
         if rail.calibrated && wide_art {
             p.rect_filled(rect, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_6);
             let bar_h = 28.0 * s;
@@ -4014,7 +4147,7 @@ fn news_continuation(
             let bar = Rect::from_min_max(pos2(rect.left(), rect.bottom() - bar_h), rect.max);
             p.rect_filled(bar, CornerRadius::ZERO, Color32::from_rgb(60, 93, 132));
             paint::line(&p, pos2(bar.left() + inset, bar.center().y), Align2::LEFT_CENTER,
-                &card.title, w::font(14.0 * s), Color32::WHITE, (cw - 2.0 * inset).max(1.0));
+                rail_title, w::font(14.0 * s), Color32::WHITE, (cw - 2.0 * inset).max(1.0));
         } else if rail.calibrated {
             let bg = if hit.focused {
                 Color32::from_rgba_unmultiplied(255, 255, 255, 58)
@@ -4055,7 +4188,7 @@ fn news_continuation(
                 paint_art_placeholder(&p, image, CornerRadius::ZERO);
             }
             paint::line(&p, pos2(rect.left() + inset, image.bottom() + 4.0 * s), Align2::LEFT_TOP,
-                &card.title, w::font(16.0 * s), SpPalette::HIGH_EMPHASIS, cw - 2.0 * inset);
+                rail_title, w::font(16.0 * s), SpPalette::HIGH_EMPHASIS, cw - 2.0 * inset);
         } else {
             p.rect_filled(rect, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_6);
             let split = rect.top() + ch * 0.65;
@@ -4426,6 +4559,7 @@ fn draw_home_friend_activity(
     }
     let HomeFriendActivity::Ready(rows) = activity else { return (0.0, None) };
     let height = 62.0 * s;
+    let mut previous_date: Option<&str> = None;
     for row in rows {
         let rect = Rect::from_min_size(pos2(left,y), vec2(width,height));
         let checked = home_open_item(bp, ui, row.focus_id, HomeOpenTarget::Activity(owner, row.author),
@@ -4440,7 +4574,10 @@ fn draw_home_friend_activity(
             p.rect_filled(rect, CornerRadius::ZERO, bg);
             let x = rect.left() + 14.0*s;
             let text_w = (rect.width()-28.0*s).max(1.0);
-            let meta = if row.name.is_empty() { row.date.clone() } else { format!("{} · {}", row.date, row.name) };
+            let first_day = previous_date != Some(row.date.as_str());
+            let meta = if row.name.is_empty() { row.date.clone() } else if first_day {
+                format!("{} · {}", row.date, row.name)
+            } else { row.name.clone() };
             paint::line(&p, pos2(x,rect.top()+9.0*s), Align2::LEFT_TOP, &meta,
                 w::font(12.0*s), SpPalette::FIELD_LABEL, text_w);
             paint::line(&p, pos2(x,rect.top()+29.0*s), Align2::LEFT_TOP, &row.text,
@@ -4450,7 +4587,39 @@ fn draw_home_friend_activity(
                 paint_news_entry_border(&p, rect, clip, s, true);
             }
         }
+        previous_date = Some(row.date.as_str());
         y += height + 8.0 * s;
+        for object in &row.objects {
+            let inset = 18.0 * s;
+            let rect = Rect::from_min_size(pos2(left + inset, y), vec2((width - inset).max(1.0), 38.0*s));
+            let openable = object.target.openable() && owner.is_some();
+            let mut focused = false;
+            if openable {
+                let checked = home_open_item(bp, ui, object.focus_id,
+                    HomeOpenTarget::ActivityObject(owner, row.focus_id, object.focus_id),
+                    rect, hit_clip, false, false, false, false);
+                focused = checked.hit.focused;
+                if checked.open && action.is_none() {
+                    bp.focus.current = Some(object.focus_id);
+                    action = Some(HomeAction::OpenActivityObject(owner, row.focus_id, object.focus_id));
+                }
+                if let Some(response) = checked.hit.response {
+                    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &object.label));
+                }
+            }
+            if rect.intersects(clip) {
+                p.rect_filled(rect, CornerRadius::ZERO, if focused { SpPalette::GREYNEUTRAL_7 } else { SpPalette::GREYNEUTRAL_6 });
+                let caption = if openable { object.label.clone() } else { format!("{} · {}", object.label, t!("Unavailable")) };
+                paint::line(&p, rect.left_center() + vec2(12.0*s, 0.0), Align2::LEFT_CENTER,
+                    &caption, w::font(14.0*s), if openable { Color32::WHITE } else { SpPalette::FIELD_LABEL },
+                    (rect.width() - 24.0*s).max(1.0));
+                if focused {
+                    bp.focus.hide_ring();
+                    paint_news_entry_border(&p, rect, clip, s, true);
+                }
+            }
+            y += 42.0*s;
+        }
     }
     (y-top, action)
 }
@@ -5246,7 +5415,7 @@ mod tests {
         let activity_id = Id::unique("w26-friend-activity");
         let activity = HomeFriendActivity::Ready(vec![HomeFriendActivityRow {
             focus_id: activity_id, author, date: "12 Sep".into(), name: "Fixture".into(),
-            text: "Fixture activity".into(),
+            text: "Fixture activity".into(), objects: Vec::new(),
         }]);
         let model = sample_home_model(HomeTab::Recommended);
         for (id, expected) in [
@@ -5842,6 +6011,7 @@ mod tests {
                     focus_id: Id::unique(("bp-home-main", 1091500_u32)),
                     title: "Cyberpunk 2077".into(),
                     status_label: "Played today".into(),
+                    action: Some(crate::builtin::library::MainAction::Running),
                     recent_minutes: None,
                     installed: true,
                     running: true,
@@ -5854,6 +6024,7 @@ mod tests {
                     focus_id: Id::unique(("bp-recent", 1145360_u32)),
                     title: "Hades".into(),
                     status_label: "2 days ago".into(),
+                    action: Some(crate::builtin::library::MainAction::Play),
                     recent_minutes: None,
                     installed: true,
                     running: false,
@@ -5866,6 +6037,7 @@ mod tests {
                     focus_id: Id::unique(("bp-recent", 367520_u32)),
                     title: "Hollow Knight OST".into(),
                     status_label: "Soundtrack ready".into(),
+                    action: Some(crate::builtin::library::MainAction::StorePage),
                     recent_minutes: None,
                     installed: true,
                     running: false,
@@ -5879,6 +6051,7 @@ mod tests {
             news_loading: false,
             updates: Vec::new(),
             popular: Vec::new(),
+            specials: HomeSpecials::Inactive,
             news: vec![HomeNewsCard {
                 app_id: 1091500,
                 post_index: 0,
@@ -8768,6 +8941,7 @@ mod tests {
             let card = HomeCarouselCard {
                 app_id: 1, focus_id: Id::unique("w16-fixture-app"), title: "Fixture game".into(),
                 status_label: "Actual status".into(), recent_minutes: None, installed, running, soundtrack,
+                action: Some(if soundtrack { crate::builtin::library::MainAction::StorePage } else if running { crate::builtin::library::MainAction::Running } else if installed { crate::builtin::library::MainAction::Play } else { crate::builtin::library::MainAction::Install }),
                 options_available: true, friends_playing: 0,
             };
             let mut out = ctx.run_ui(
@@ -9203,7 +9377,8 @@ mod tests {
                 let original = ui.clip_rect();
                 bp.focus.current = Some(id);
                 bp.focus.begin(ui, None, true);
-                let (_, got) = draw_lower_tabs(&mut bp, ui, &input, &model, -500.0, 1400.0, None, Some(1.0), None, None);
+                let (_, got) = draw_lower_tabs(&mut bp, ui, &input, &model, -500.0, 1400.0,
+                    None, Some(1.0), None, None, false, None, true);
                 assert_eq!(ui.clip_rect(), original, "leaking the sticky body clip hides the page chrome");
                 assert_eq!(got, Some(action));
                 assert!(bp.focus.exists(news_store_id()));
@@ -9237,7 +9412,7 @@ mod tests {
                             ui.set_clip_rect(outer);
                             bp.focus.current = Some(id);
                             bp.focus.begin(ui, None, true);
-                            let (_, got) = draw_lower_tabs(&mut bp, ui, &input, &filtered, -1000.0, 1400.0, None, Some(1.0), None, None);
+                            let (_, got) = draw_lower_tabs(&mut bp, ui, &input, &filtered, -1000.0, 1400.0, None, Some(1.0), None, None, false, None, true);
                             assert_eq!(got, None, "offscreen or missing row cannot open");
                             if expected.is_some() {
                                 let (rect, _) = bp.focus.focused().expect("hidden live row is still registered");
@@ -9254,7 +9429,7 @@ mod tests {
                                 let original = ui.clip_rect();
                                 bp.focus.current = Some(id);
                                 bp.focus.begin(ui, None, active);
-                                let (_, got) = draw_lower_tabs(&mut bp, ui, &input, &filtered, -150.0, 1400.0, None, Some(1.0), None, None);
+                                let (_, got) = draw_lower_tabs(&mut bp, ui, &input, &filtered, -150.0, 1400.0, None, Some(1.0), None, None, false, None, active);
                                 assert_eq!(ui.clip_rect(), original);
                                 if expected.is_some() {
                                     let (rect, _) = bp.focus.focused().expect("visible live row");
@@ -10393,7 +10568,7 @@ mod tests {
                 let favorites = [HomeFriendFavorite { card, online: false }];
                 let row = HomeFriendActivityRow {
                     focus_id: Id::unique("fixture-dated-feed-row"), author, date: "12 Sep".into(),
-                    name: "Fixture".into(), text: "Fixture activity".into(),
+                    name: "Fixture".into(), text: "Fixture activity".into(), objects: Vec::new(),
                 };
                 let id = if favorite { favorites[0].id() } else { row.focus_id };
                 let activity = HomeFriendActivity::Ready(vec![row]);
@@ -11120,6 +11295,7 @@ mod tests {
                     focus_id: Id::unique(("re8-home-prefetch", app_id)),
                     title: format!("Prefetch Game {i}"),
                     status_label: String::new(),
+                    action: Some(crate::builtin::library::MainAction::Play),
                     recent_minutes: Some(60),
                     installed: true,
                     running: false,

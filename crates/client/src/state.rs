@@ -240,6 +240,11 @@ pub struct State {
     #[doc(hidden)] pub cloud_pending_epoch: u64,
     #[doc(hidden)] pub cloud_pending_key: Option<crate::cloud::CloudPendingKey>,
     #[doc(hidden)] pub cloud_pending_paired: Option<crate::cloud::CloudPendingReadout>,
+    /// Independent integrity checks; terminal readbacks stay keyed to their
+    /// exact ticket until superseded in this authenticated generation.
+    pub integrity_verifies: HashMap<AppId, crate::IntegrityVerifySnapshot>,
+    #[doc(hidden)] pub integrity_verify_epoch: Option<(SteamId, u64)>,
+    #[doc(hidden)] pub integrity_verify_rejections: HashMap<AppId, (crate::IntegrityVerifyRequest, String)>,
     /// Games currently being moved between library folders.
     pub moving: HashMap<AppId, TransferProgress>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -257,6 +262,7 @@ struct DownloadConsentScope {
     signed_in: bool,
     online: bool,
     rows: Vec<(AppId, bool, bool, bool, bool, Option<std::path::PathBuf>)>,
+    integrity_active: Vec<(AppId, u64)>,
     queue: Vec<AppId>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     worker: Option<(AppId, u64, bool, bool)>,
@@ -660,6 +666,10 @@ impl State {
             .map(|d| (d.app_id, d.paused, d.phase == Queued, d.phase == Downloading, d.verifying(), d.install_dir.clone()))
             .collect();
         rows.sort_unstable();
+        let mut integrity_active: Vec<_> = self.integrity_verifies.iter()
+            .filter(|(_, s)| s.phase.active())
+            .map(|(&id, s)| (id, s.ticket.worker())).collect();
+        integrity_active.sort_unstable();
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let (worker, queued_target, held) = {
             use crate::download::held::Reason;
@@ -677,7 +687,7 @@ impl State {
         };
         DownloadConsentScope {
             owner: self.steam_id, epoch: self.launch_epoch, signed_in: self.phase == Phase::LoggedIn,
-            online: self.online(), rows, queue: self.download_queue.clone(),
+            online: self.online(), rows, integrity_active, queue: self.download_queue.clone(),
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             worker,
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -720,7 +730,7 @@ impl State {
         if matches!(e, Event::ConnectionError { .. }) { self.launch_copy_receipt = None; }
         let mut relevant = matches!(e,
             Event::Download(_) | Event::DownloadQueue(_) | Event::DownloadFinished { .. } | Event::VerifyFinished { .. }
-            | Event::Connecting | Event::LoggedIn { .. } | Event::LaunchEpoch { .. } | Event::Link(_)
+            | Event::IntegrityVerify(_) | Event::Connecting | Event::LoggedIn { .. } | Event::LaunchEpoch { .. } | Event::Link(_)
             | Event::LoggedOut { .. } | Event::LoginCancelled | Event::LoginFailed(_) | Event::ConnectionError { .. });
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         { relevant |= matches!(e, Event::HeldDownloads { owner, .. } if *owner != 0 && *owner == self.steam_id && self.phase == Phase::LoggedIn); }
@@ -742,6 +752,13 @@ impl State {
     fn apply_event(&mut self, e: &Event) {
         self.apply_cloud_pending_readout(e);
         self.apply_current_catalog_license(e);
+        if matches!(e, Event::Connecting | Event::LoggedIn { .. } | Event::LoggedOut { .. }
+            | Event::LoginCancelled | Event::LoginFailed(_) | Event::ConnectionError { .. })
+        {
+            self.integrity_verify_epoch = None;
+            self.integrity_verifies.clear();
+            self.integrity_verify_rejections.clear();
+        }
         match e {
             Event::Connecting => {
                 self.retire_voice();
@@ -1572,6 +1589,9 @@ impl State {
             Event::LaunchEpoch { owner, epoch } => {
                 if self.phase == Phase::LoggedIn && self.steam_id == *owner && *epoch > self.launch_epoch {
                     self.launch_epoch = *epoch;
+                    self.integrity_verifies.clear();
+                    self.integrity_verify_rejections.clear();
+                    self.integrity_verify_epoch = (*owner != 0 && self.account != "demo").then_some((*owner, *epoch));
                     self.card_sets.clear();
                     self.card_set_epoch = if *owner != 0 && self.online() && self.account != "demo" {
                         *epoch
@@ -1732,6 +1752,7 @@ impl State {
                     self.downloads.remove(app_id);
                 }
             }
+            Event::IntegrityVerify(event) => self.apply_integrity_verify(event),
             Event::MoveProgress { app_id, done_bytes, total_bytes } => {
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 if self.move_snapshots.contains_key(app_id) { return; }
@@ -2282,6 +2303,93 @@ impl State {
         if terminal { self.moving.remove(&app); }
         else { self.moving.insert(app, TransferProgress { done_bytes: snapshot.done_bytes, total_bytes: snapshot.total_bytes }); }
         self.move_snapshots.insert(app, snapshot.clone());
+    }
+
+    /// Freeze one explicit UI request from the current login and already
+    /// scanned visible installation. Does not enumerate or hash any files.
+    pub fn integrity_verify_request(&self, game: &model::InstalledGame, steam_root: std::path::PathBuf,
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))] volume: local::odin_storage::LibraryId,
+    ) -> Option<crate::IntegrityVerifyRequest> {
+        if self.phase != Phase::LoggedIn || self.account == "demo"
+            || self.integrity_verify_epoch != Some((self.steam_id, self.launch_epoch)) { return None; }
+        crate::IntegrityVerifyRequest::issue(self.steam_id, self.launch_epoch, game, steam_root,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))] volume)
+    }
+
+    pub fn integrity_verify_for(&self, game: &model::InstalledGame,
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))] volume: &local::odin_storage::LibraryId,
+    ) -> Option<&crate::IntegrityVerifySnapshot> {
+        self.integrity_verifies.get(&game.app_id).filter(|snapshot|
+            self.integrity_verify_epoch == Some((self.steam_id, self.launch_epoch))
+                && snapshot.ticket.matches_context(self.steam_id, self.launch_epoch)
+                && snapshot.ticket.request().matches_game(game)
+                && {
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    { snapshot.ticket.request().matches_volume(volume) }
+                    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                    { true }
+                })
+    }
+
+    pub fn integrity_verify_rejection(&self, request: &crate::IntegrityVerifyRequest) -> Option<&str> {
+        if self.integrity_verify_epoch != Some((self.steam_id, self.launch_epoch))
+            || !request.matches_context(self.steam_id, self.launch_epoch) { return None; }
+        self.integrity_verify_rejections.get(&request.app_id())
+            .filter(|(old, _)| old == request).map(|(_, reason)| reason.as_str())
+    }
+
+    fn apply_integrity_verify(&mut self, event: &crate::IntegrityVerifyEvent) {
+        use crate::{IntegrityVerifyEvent as E, IntegrityVerifyPhase as P};
+        if self.phase != Phase::LoggedIn || self.account == "demo"
+            || self.integrity_verify_epoch != Some((self.steam_id, self.launch_epoch)) { return; }
+        if let E::Rejected { request, reason } = event {
+            let app = request.app_id();
+            if app == 0 || request.attempt() == 0
+                || !request.matches_context(self.steam_id, self.launch_epoch)
+                || self.integrity_verifies.get(&app).is_some_and(|old|
+                    old.ticket.request().attempt() >= request.attempt())
+                || self.integrity_verify_rejections.get(&app).is_some_and(|(old, _)|
+                    old.attempt() >= request.attempt()) { return; }
+            self.integrity_verify_rejections.insert(app, (request.clone(), reason.clone()));
+            return;
+        }
+        let (snapshot, accepted, terminal) = match event {
+            E::Accepted(s) => (s, true, false),
+            E::Progress(s) => (s, false, false),
+            E::Terminal(s) => (s, false, true),
+            E::Rejected { .. } => unreachable!(),
+        };
+        let ticket = &snapshot.ticket;
+        let app = ticket.app_id();
+        if app == 0 || !ticket.matches_context(self.steam_id, self.launch_epoch)
+            || snapshot.progress.total_bytes.is_some_and(|n| n < snapshot.progress.done_bytes) { return; }
+        if terminal {
+            use crate::IntegrityVerifyOutcome as O;
+            use local::odin_verify::{classify, Outcome};
+            let complete = snapshot.progress.total_bytes == Some(snapshot.progress.done_bytes);
+            if match &snapshot.phase {
+                P::Terminal(O::Passed { report }) => !complete || classify(report) != Outcome::Passed,
+                P::Terminal(O::NeedsReview { report }) => !complete || !matches!(classify(report), Outcome::NeedsReview(_)),
+                _ => false,
+            } { return; }
+        }
+        if accepted {
+            if !matches!(snapshot.phase, P::Running)
+                || self.integrity_verifies.get(&app).is_some_and(|old| old.phase.active()
+                    || old.ticket.worker() >= ticket.worker()
+                    || old.ticket.request().attempt() >= ticket.request().attempt()) { return; }
+            self.integrity_verify_rejections.remove(&app);
+        } else {
+            let Some(old) = self.integrity_verifies.get(&app) else { return; };
+            if old.ticket != *ticket || !old.phase.active()
+                || terminal != !snapshot.phase.active()
+                || (matches!(old.phase, P::CancelRequested)
+                    && !matches!(snapshot.phase, P::CancelRequested | P::Terminal(crate::IntegrityVerifyOutcome::Cancelled)))
+                || old.progress.done_bytes > snapshot.progress.done_bytes
+                || old.progress.total_bytes.is_some_and(|total| snapshot.progress.total_bytes != Some(total))
+            { return; }
+        }
+        self.integrity_verifies.insert(app, snapshot.clone());
     }
 
     // A disconnected view may still display this account's package and price.
@@ -4285,6 +4393,99 @@ fn quota_zero_requires_the_same_finished_cloud_read() {
     assert_eq!(s.cloud_readout_stamp(app_id).unwrap().quota_limit, None);
     s.apply(&Event::Link(crate::Link::Offline));
     assert!(s.cloud_readout_stamp(app_id).is_none());
+}
+
+#[cfg(test)]
+mod w28_integrity_state_tests {
+    use super::*;
+    use crate::{IntegrityVerifyEvent as I, IntegrityVerifyOutcome as O,
+        IntegrityVerifyPhase as P, IntegrityVerifyProgress, IntegrityVerifySnapshot, IntegrityVerifyTicket};
+
+    fn signed_in() -> State {
+        let mut state = State::default();
+        state.apply(&Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+        state.apply(&Event::LaunchEpoch { owner: 7, epoch: 10 });
+        state
+    }
+    fn sample(ticket: &IntegrityVerifyTicket, done: u64, total: Option<u64>, phase: P) -> IntegrityVerifySnapshot {
+        IntegrityVerifySnapshot { ticket: ticket.clone(), progress: IntegrityVerifyProgress { done_bytes: done, total_bytes: total }, phase }
+    }
+    fn apply(state: &mut State, event: I) { state.apply(&Event::IntegrityVerify(event)); }
+    fn complete_report() -> local::manage::VerifyReport {
+        let mut report = local::manage::VerifyReport::default();
+        report.files = 1;
+        report.ok = 1;
+        report
+    }
+
+    #[test]
+    fn w28_verify_reducer_rejects_old_generation_duplicate_and_wrong_copy_worker() {
+        let mut s = signed_in();
+        let ticket = crate::w28_integrity_fixture(7, 10, 42, 1, 1);
+        let next = crate::w28_integrity_fixture(7, 10, 42, 2, 2);
+        let wrong = crate::w28_integrity_fixture(8, 10, 42, 1, 1);
+        let stale = crate::w28_integrity_fixture(7, 9, 42, 1, 1);
+        for t in [&wrong, &stale] {
+            apply(&mut s, I::Accepted(sample(t, 0, None, P::Running)));
+        }
+        assert!(s.integrity_verifies.is_empty());
+        let rev_before = s.download_consent_revision();
+        apply(&mut s, I::Accepted(sample(&ticket, 0, None, P::Running)));
+        let rev_active = s.download_consent_revision();
+        assert_ne!(rev_active, rev_before);
+        apply(&mut s, I::Accepted(sample(&next, 0, None, P::Running)));
+        assert_eq!(s.integrity_verifies[&42].ticket, ticket);
+        apply(&mut s, I::Progress(sample(&ticket, 10, Some(100), P::Running)));
+        assert_eq!(s.download_consent_revision(), rev_active);
+        apply(&mut s, I::Progress(sample(&ticket, 5, Some(100), P::Running)));
+        apply(&mut s, I::Progress(sample(&ticket, 20, None, P::Running)));
+        apply(&mut s, I::Progress(sample(&next, 99, Some(100), P::Running)));
+        assert_eq!(s.integrity_verifies[&42].progress.done_bytes, 10);
+        apply(&mut s, I::Progress(sample(&ticket, 10, Some(100), P::CancelRequested)));
+        apply(&mut s, I::Progress(sample(&ticket, 20, Some(100), P::Running)));
+        apply(&mut s, I::Terminal(sample(&ticket, 100, Some(100), P::Terminal(O::Passed { report: complete_report() }))));
+        assert!(matches!(s.integrity_verifies[&42].phase, P::CancelRequested));
+        apply(&mut s, I::Terminal(sample(&ticket, 10, Some(100), P::Terminal(O::Cancelled))));
+        assert_ne!(s.download_consent_revision(), rev_active);
+        apply(&mut s, I::Progress(sample(&ticket, 20, Some(100), P::Running)));
+        assert!(matches!(s.integrity_verifies[&42].phase, P::Terminal(O::Cancelled)));
+        apply(&mut s, I::Accepted(sample(&next, 0, None, P::Running)));
+        apply(&mut s, I::Terminal(sample(&ticket, 10, Some(100), P::Terminal(O::Cancelled))));
+        assert_eq!(s.integrity_verifies[&42].ticket, next);
+        assert!(matches!(s.integrity_verifies[&42].phase, P::Running));
+        apply(&mut s, I::Rejected { request: ticket.request().clone(), reason: "stale".into() });
+        assert!(s.integrity_verify_rejections.is_empty());
+        let future = crate::w28_integrity_fixture(7, 10, 42, 3, 3);
+        apply(&mut s, I::Rejected { request: future.request().clone(), reason: "busy".into() });
+        assert_eq!(s.integrity_verify_rejection(future.request()), Some("busy"));
+        assert_eq!(s.integrity_verifies[&42].ticket, next);
+    }
+
+    #[test]
+    fn w28_verify_reducer_retires_same_account_generation_and_preserves_download_row() {
+        let mut s = signed_in();
+        let ticket = crate::w28_integrity_fixture(7, 10, 42, 1, 1);
+        s.apply(&Event::Download(model::DownloadStatus { app_id: 42,
+            phase: model::DownloadPhase::Verifying, downloaded: 17, ..Default::default() }));
+        apply(&mut s, I::Accepted(sample(&ticket, 0, None, P::Running)));
+        apply(&mut s, I::Terminal(sample(&ticket, 0, None, P::Terminal(O::Failed { reason: "fixture".into() }))));
+        assert!(matches!(s.integrity_verifies[&42].phase, P::Terminal(O::Failed { .. })));
+        assert_eq!(s.downloads[&42].downloaded, 17);
+        s.apply(&Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+        apply(&mut s, I::Accepted(sample(&ticket, 0, None, P::Running)));
+        assert!(s.integrity_verifies.is_empty());
+        s.apply(&Event::LaunchEpoch { owner: 7, epoch: 11 });
+        apply(&mut s, I::Accepted(sample(&ticket, 0, None, P::Running)));
+        assert!(s.integrity_verifies.is_empty());
+        let fresh = crate::w28_integrity_fixture(7, 11, 42, 2, 2);
+        apply(&mut s, I::Accepted(sample(&fresh, 0, None, P::Running)));
+        apply(&mut s, I::Terminal(sample(&ticket, 0, None, P::Terminal(O::Failed { reason: "late".into() }))));
+        assert_eq!(s.integrity_verifies[&42].ticket, fresh);
+        apply(&mut s, I::Terminal(sample(&fresh, 100, Some(100), P::Terminal(O::Passed { report: Default::default() }))));
+        assert!(matches!(s.integrity_verifies[&42].phase, P::Running)); // inconsistent success cannot settle it
+        apply(&mut s, I::Terminal(sample(&fresh, 100, Some(100), P::Terminal(O::Passed { report: complete_report() }))));
+        assert!(matches!(s.integrity_verifies[&42].phase, P::Terminal(O::Passed { .. })));
+    }
 }
 
 #[cfg(test)]

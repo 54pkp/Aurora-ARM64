@@ -261,6 +261,8 @@ pub(crate) struct QuickSettingsAvailability {
     pub wifi_disabled: Option<&'static str>,
     pub bluetooth_disabled: Option<&'static str>,
     pub brightness_disabled: Option<&'static str>,
+    pub microphone_disabled: Option<&'static str>,
+    pub night_mode_disabled: Option<&'static str>,
     pub auto_scale_disabled: Option<&'static str>,
 }
 
@@ -471,7 +473,8 @@ impl QuickRowsLayout {
             model.airplane_mode.is_some() && availability.airplane_disabled.is_none(),
             model.wifi_enabled.is_some() && availability.wifi_disabled.is_none(),
             model.bluetooth_enabled.is_some() && availability.bluetooth_disabled.is_none(),
-            true, model.auto_scale_ui.is_some() && availability.auto_scale_disabled.is_none(),
+            availability.night_mode_disabled.is_none(),
+            model.auto_scale_ui.is_some() && availability.auto_scale_disabled.is_none(),
         ];
         let mut headers = [Rect::NOTHING; 4];
         let mut rows = [None; 8];
@@ -985,10 +988,14 @@ pub(crate) fn draw_scoped_quick_settings_sections(
     }
 
     // 2. 音频 (音量 + 可选麦克风)
-    let audio_heading = model.volume_pct.is_none().then(|| format!(
-        "{} · {}: {}", t!("Audio"), t!("Volume"), t!("Unknown"),
-    ));
-    section(1, audio_heading.as_deref().unwrap_or(t!("Audio")));
+    let mut audio_heading = t!("Audio").to_owned();
+    if model.volume_pct.is_none() {
+        audio_heading.push_str(&format!(" · {}: {}", t!("Volume"), t!("Unknown")));
+    }
+    if model.microphone_pct.is_some() && let Some(reason) = availability.microphone_disabled {
+        audio_heading.push_str(&format!(" · {}: {reason}", t!("Microphone")));
+    }
+    section(1, &audio_heading);
     let vol_icon = if model.volume_muted {
         QamRowIcon::VolumeMuted
     } else {
@@ -1013,7 +1020,7 @@ pub(crate) fn draw_scoped_quick_settings_sections(
             QamRowIcon::Microphone,
             Some(mic_pct),
             0,
-            true,
+            availability.microphone_disabled.is_none(),
             drag.microphone,
         )
         && intent.is_none()
@@ -1065,7 +1072,7 @@ pub(crate) fn draw_scoped_quick_settings_sections(
         QamRowIcon::NightMode,
         t!("Night mode"),
         Some(model.night_mode),
-        None,
+        availability.night_mode_disabled,
     )
     .is_some()
         && intent.is_none()
@@ -1260,6 +1267,34 @@ mod tests {
         assert_eq!(h.frame(185.0, Some(Dir::Up), false, false).0.map(|(id, _)| id), Some(mic));
         assert_eq!(h.frame(0.0, None, false, false), (None, true, None));
         assert_eq!(h.focus.current, Some(mic));
+    }
+
+    #[test]
+    fn w28_qam_disabled_night_keeps_row_without_focus_or_activation() {
+        let mut h = RevealHarness::new(true, 640.0, 460.0);
+        h.availability.night_mode_disabled = Some("HDR");
+        let model = &h.model;
+        let pane = h.viewport;
+        let layout = QuickRowsLayout::new(pane, egui::Rangef::new(pane.left(), pane.right()),
+            pane.top(), h.scale, model, h.availability);
+        assert!(!layout.rows[6].unwrap().enabled);
+        assert!(layout.rows[2].unwrap().enabled);
+        h.availability.microphone_disabled = Some("Busy");
+        let layout = QuickRowsLayout::new(pane, egui::Rangef::new(pane.left(), pane.right()),
+            pane.top(), h.scale, model, h.availability);
+        // Known gain is still present/readable, but draw_slider cannot step.
+        assert_eq!(model.microphone_pct, Some(41));
+        assert!(layout.rows[2].is_some());
+        let mic = row_id("microphone");
+        h.focus.current = Some(mic);
+        assert_eq!(h.frame(0.0, None, false, false).2, None);
+        assert!(h.focus.exists(mic));
+        assert_eq!(h.frame(0.0, Some(Dir::Left), true, false).2, None);
+        assert_eq!(h.frame(0.0, Some(Dir::Right), true, false).2, None);
+        let night = row_id("night-mode");
+        h.focus.current = Some(night);
+        assert_eq!(h.frame(0.0, None, true, false).2, None);
+        assert!(!h.focus.exists(night));
     }
 
     #[test]
