@@ -117,6 +117,54 @@ impl Directory {
     }
 
     pub fn commit(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+        self.commit_inner(name, bytes, None)
+    }
+
+    // Verify the staged bytes and the exact original before the one publish
+    // operation. No fallible post-write verification can misreport a changed
+    // file as an unsuccessful edit.
+    pub fn replace_checked(&self, name: &str, original: &str, bytes: &[u8]) -> io::Result<()> {
+        // Serialize cooperating clients across processes, not only UI threads.
+        // The claim disappears automatically; do not leave a stale lock on crash.
+        let _claim = self.replacement_claim(name)?;
+        self.commit_inner(name, bytes, Some(original))
+    }
+
+    fn replacement_claim(&self, name: &str) -> io::Result<File> {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            use rustix::fs::{Mode,OFlags,openat};
+            let f = File::from(openat(&self.fd,name,OFlags::RDWR|OFlags::NOFOLLOW|OFlags::NONBLOCK|OFlags::CLOEXEC,Mode::empty())?);
+            if !f.metadata()?.is_file() { return Err(invalid("unsafe controller layout destination")); }
+            // A separate open file description per writer, released by closing.
+            if unsafe { libc::flock(f.as_raw_fd(),libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(f)
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // Do not hold the destination file open across replacement on Windows.
+            // An exclusive CREATE_NEW sibling under our pinned directory is
+            // removed by the OS when the handle closes, including on process exit.
+            OpenOptions::new().read(true).write(true).create_new(true).share_mode(0)
+                .custom_flags(0x04000000 | 0x00200000) // DELETE_ON_CLOSE | OPEN_REPARSE_POINT
+                .open(self.path.join(format!(".{name}.edit-lock")))
+        }
+        #[cfg(not(any(unix,windows)))]
+        { Err(io::Error::new(io::ErrorKind::Unsupported,"atomic custom layout edits unavailable")) }
+    }
+
+    fn check_replace(&self, name: &str, original: &str, bytes: &[u8], staged: String) -> io::Result<()> {
+        if staged.as_bytes() != bytes || self.read(name)? != original {
+            return Err(invalid("staged layout differs or original changed before publish"));
+        }
+        Ok(())
+    }
+
+    fn commit_inner(&self, name: &str, bytes: &[u8], expected: Option<&str>) -> io::Result<()> {
         if bytes.len() > MAX_BYTES {
             return Err(invalid("controller layout exceeds 4 MiB"));
         }
@@ -135,6 +183,9 @@ impl Directory {
                     Ok(meta) if rustix::fs::FileType::from_raw_mode(meta.st_mode) == rustix::fs::FileType::RegularFile => {}
                     Err(rustix::io::Errno::NOENT) => {}
                     _ => return Err(invalid("unsafe controller layout destination")),
+                }
+                if let Some(original) = expected {
+                    self.check_replace(name,original,bytes,self.read(&temp)?)?;
                 }
                 renameat(&self.fd, temp.as_str(), &self.fd, name)?;
                 Ok(())
@@ -158,6 +209,9 @@ impl Directory {
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                     _ => return Err(invalid("unsafe controller layout destination")),
                 }
+                if let Some(original) = expected {
+                    self.check_replace(name,original,bytes,read_file(&temp)?)?;
+                }
                 fs::rename(&temp, destination)
             })();
             if result.is_err() {
@@ -178,4 +232,24 @@ fn lock_directory(path: &Path) -> io::Result<File> {
         return Err(invalid("unsafe controller layout directory"));
     }
     Ok(dir)
+}
+
+#[cfg(all(test,any(unix,windows)))]
+mod w42_storage_tests {
+    use super::*;
+    #[test]
+    fn w42_contended_private_replace_fails_without_modifying_original() {
+        let root = std::env::temp_dir().join(format!("w42-private-store-{}",crate::ipc::os_random_hex(16)));
+        let dir = Directory::open(&root,&["custom"],true).unwrap();
+        dir.commit("fixture.vdf",b"old").unwrap();
+        let claim = dir.replacement_claim("fixture.vdf").unwrap();
+        assert!(dir.replace_checked("fixture.vdf","old",b"late").is_err());
+        assert_eq!(dir.read("fixture.vdf").unwrap(),"old");
+        drop(claim);
+        dir.replace_checked("fixture.vdf","old",b"new").unwrap();
+        assert_eq!(dir.read("fixture.vdf").unwrap(),"new");
+        assert_eq!(std::fs::read_dir(&dir.path).unwrap().count(),1);
+        drop(dir);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }
