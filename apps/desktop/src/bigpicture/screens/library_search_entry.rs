@@ -1605,7 +1605,7 @@ impl Entry {
         let viewport = ui.ctx().content_rect();
         let s = viewport.width() / 1353.5;
         if !s.is_finite() || s <= 0.0 { return 0.0; }
-        let origin_y = viewport.top() - (f.view.top() - top);
+        let origin_y = re5_search_origin_y(viewport, f.view, top, s);
         let left = viewport.left() + 38.0 * s;
         let content = (viewport.width() - 76.0 * s).max(1.0);
         let query = bp.query.trim().to_owned();
@@ -2428,6 +2428,14 @@ fn re5_count_text(counts: [Option<usize>; 5]) -> [String; 5] {
         Some(n) => n.to_string(),
         None => "\u{2014}".into(),
     })
+}
+
+fn re5_search_origin_y(viewport: Rect, view: Rect, top: f32, s: f32) -> f32 {
+    // Standard Search keeps its reference 52 px top. The launcher can
+    // reserve a larger header at accessibility scale; lay out below that
+    // actual clip while preserving the ordinary page scroller.
+    let extra = (view.top() + 2.0 * s - (viewport.top() + 52.0 * s)).max(0.0);
+    viewport.top() + extra - (view.top() - top)
 }
 
 fn re5_pill_layout(bounds: Rect, widths: impl AsRef<[f32]>, s: f32) -> Vec<Rect> {
@@ -3341,6 +3349,31 @@ mod re5_search_geometry_tests {
             let footer_top = 702.0 * s;
             let clip = Rect::from_min_max(bounds.left_top(), pos2(bounds.right(), footer_top));
             assert!(clip.contains_rect(last));
+        }
+    }
+
+    #[test]
+    fn w41_five_tabs_clear_scaled_chrome_without_pinning_during_scroll() {
+        let s = 1.33;
+        let viewport = Rect::from_min_size(pos2(9.25, 14.5), vec2(1353.5 * s, 762.0 * s));
+        for scale in [1.0, 1.25, 1.5] {
+            let view = Rect::from_min_max(
+                pos2(viewport.left(), viewport.top() + 40.0 * s * scale),
+                pos2(viewport.right(), viewport.bottom() - 40.0 * s * scale),
+            );
+            let origin = re5_search_origin_y(viewport, view, view.top(), s);
+            let pill_top = origin + 52.0 * s;
+            if scale == 1.0 {
+                assert_eq!(origin, viewport.top());
+            }
+            let bounds = Rect::from_min_size(
+                pos2(view.left() + 38.0 * s, pill_top),
+                vec2(view.width() - 76.0 * s, 34.0 * s),
+            );
+            let pills = re5_pill_layout(bounds, [110.0 * s; 5], s);
+            assert!(pills.iter().all(|rect| view.contains_rect(*rect)));
+            assert!((re5_search_origin_y(viewport, view, view.top() - 70.0, s)
+                - (origin - 70.0)).abs() < 0.01);
         }
     }
 
