@@ -403,7 +403,8 @@ fn move_terminal_label(
         match failure {
             Some(StorageError::Insufficient { required, available }) => {
                 return t!("Not enough space: need {need}, {free} free",
-                    need = ui::bytes(required), free = ui::bytes(available));
+                    need = super::install::capacity_bound(required, true),
+                    free = super::install::capacity_bound(available, false));
             }
             Some(error) => return crate::builtin::library::install_storage::message(error).to_owned(),
             None => {}
@@ -415,18 +416,28 @@ fn move_terminal_label(
 #[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
 #[test]
 fn ui_w38_move_terminal_uses_the_typed_reason_only_for_failed() {
+    use i18n::t;
     use local::{manage::MovePhase::*, odin_storage::StorageError};
 
     let required = 80 * 1024 * 1024;
-    let available = 16 * 1024 * 1024;
+    let available = required - 1;
     let space = StorageError::Insufficient { required, available };
-    let label = move_terminal_label(Failed, Some(space));
-    assert!(label.contains(&ui::bytes(required)));
-    assert!(label.contains(&ui::bytes(available)));
-    assert_ne!(move_terminal_label(Failed, Some(StorageError::Unavailable)), move_phase_label(Failed));
+    assert_eq!(
+        move_terminal_label(Failed, Some(space)),
+        t!(
+            "Not enough space: need {need}, {free} free",
+            need = format!("80.0 {}", t!("MB")),
+            free = format!("79.9 {}", t!("MB"))
+        ),
+    );
+    assert_eq!(
+        move_terminal_label(Failed, Some(StorageError::Unavailable)),
+        crate::builtin::library::install_storage::message(StorageError::Unavailable),
+    );
     assert_eq!(move_terminal_label(Failed, None), move_phase_label(Failed));
-    assert_eq!(move_terminal_label(Cancelled, Some(space)), move_phase_label(Cancelled));
-    assert_eq!(move_terminal_label(Completed, Some(space)), move_phase_label(Completed));
+    for phase in [StopRequested, Publishing, Cancelled, CancelledSourceRetained, Completed] {
+        assert_eq!(move_terminal_label(phase, Some(space)), move_phase_label(phase));
+    }
 }
 
 /// Return true when opening a review or leaving Manage so the old page stops registering actions.
