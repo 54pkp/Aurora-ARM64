@@ -627,18 +627,37 @@ mod tests {
                 .env(CHILD, isolated.path())
                 .env("HOME", isolated.path())
                 .env("XDG_CONFIG_HOME", isolated.path())
+                // The test-only store profile uses tempfile::Builder::tempdir();
+                // constrain it to this subprocess's private root, not global /tmp.
+                .env("TMPDIR", isolated.path())
                 .output().unwrap();
             assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
             assert!(String::from_utf8_lossy(&out.stdout).contains("W121_PRIVATE_PARENT_OK"));
             return;
         };
 
-        fixture(|seed, ron, _, _| {
-            let base = super::super::config_dir_for_read();
+        fixture(|seed, ron, transfers, steam| {
             let isolated = Path::new(&home);
             assert_eq!(isolated.parent(), Some(Path::new("/tmp")));
             assert!(isolated.file_name().unwrap().to_str().unwrap().starts_with("aurora-w121-fake-config-"));
             assert_eq!(isolated.canonicalize().unwrap(), isolated);
+            assert_eq!(std::env::temp_dir(), isolated);
+
+            // The real QA queue gate requires literal top-level /tmp/agy-qa-*
+            // siblings. These remain independently generated 0700 private
+            // fixture roots; nesting them under TMPDIR would fail the real gate.
+            let private = ron.parent().unwrap();
+            let group = steam.parent().unwrap().parent().unwrap();
+            assert_eq!(private.parent(), Some(Path::new("/tmp")));
+            assert_eq!(group.parent(), Some(Path::new("/tmp")));
+            for root in [isolated, private, group, steam.parent().unwrap(), steam, transfers] {
+                assert_eq!(root.canonicalize().unwrap(), root);
+                let meta = fs::symlink_metadata(root).unwrap();
+                assert!(meta.is_dir());
+                owned(&meta, 0o700).unwrap();
+            }
+
+            let base = super::super::config_dir_for_read();
             assert!(base.starts_with(isolated) && !base.exists());
             let disk = cfg::AppRuntimeConfig {
                 compat_tool: Some("existing".into()),

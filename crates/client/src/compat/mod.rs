@@ -1828,6 +1828,7 @@ mod tests {
                 .env(CHILD, root.path())
                 .env("HOME", root.path())
                 .env("XDG_CONFIG_HOME", root.path())
+                .env("TMPDIR", root.path())
                 .env("AURORA_ODIN_SESSION", "1")
                 .env("AURORA_QA_STATE_FILE", root.path().join("state.json"))
                 .env("AURORA_PERSISTENCE_PATH", root.path().join("qa-app.ron"))
