@@ -65,6 +65,7 @@ struct Scene {
     selection: Option<(AppId, usize)>,
     // The last sampled motion time is held while focus is outside the carousel.
     sample_time: Option<f64>,
+    raw_time: Option<f64>,
     paused_at: Option<f64>,
     sampled_motion: bool,
     direction: i8,
@@ -263,22 +264,28 @@ impl Scene {
     }
 
     fn clock(&mut self, now: f64, hold: bool) -> f64 {
+        // Keep a logical presentation timeline. A stale/out-of-order time
+        // sample cannot rewind an admitted layer or count the same interval
+        // twice. An invalid clock ends the segment, not the Hero.
+        let raw = now.is_finite().then_some(now);
+        let previous = self.raw_time;
+        self.raw_time = raw.map(|t| previous.map_or(t, |last| last.max(t)));
+        let mut sample = self.sample_time.unwrap_or(raw.unwrap_or(0.0));
         if hold {
-            let held = *self
-                .paused_at
-                .get_or_insert(self.sample_time.unwrap_or(now));
-            return held;
-        }
-        if let Some(held) = self.paused_at.take() {
-            let pause = (now - held).max(0.0);
-            self.focused_at += pause;
-            if let Some(away) = &mut self.focus_away_at {
-                *away += pause;
+            self.paused_at.get_or_insert(sample);
+        } else if self.paused_at.take().is_none() {
+            if let Some((last, next)) = previous.zip(self.raw_time) {
+                let delta = next - last;
+                if delta.is_finite() {
+                    let advanced = sample + delta;
+                    if advanced.is_finite() { sample = advanced; }
+                }
             }
-            self.transition_at += pause;
         }
-        self.sample_time = Some(now);
-        now
+        // Resume samples exactly the held pose; later fresh time progresses.
+        // No anchor or transition rewrite at wake, decode, or occlusion.
+        self.sample_time = Some(sample);
+        sample
     }
 
     fn select(&mut self, id: AppId, index: usize, now: f64) {
@@ -584,6 +591,7 @@ pub(super) fn paint(
     now: f64,
     css: f32,
     visible: bool,
+    foreground: bool,
     animate: bool,
     visit: u64,
     shapes: &mut Vec<egui::Shape>,
@@ -629,8 +637,11 @@ pub(super) fn paint(
     {
         scene.inactive = None;
     }
-    let hold = focused_index.is_none() || !visible;
-    let now = scene.clock(if now.is_finite() { now } else { 0.0 }, hold);
+    let hold = focused_index.is_none() || !visible || !foreground;
+    let now = scene.clock(now, hold || !animate);
+    // Decoder jobs may warm the bounded cache in the background, but a
+    // covered/offscreen owner does not spend a completion repaint.
+    custom::set_wake_allowed(ctx, visible && foreground && (!hold || scene.active.is_none()));
     scene.select(app, index, now);
     if !visible {
         // Keep selection across scrolling below the Hero; a hidden pane
@@ -641,6 +652,15 @@ pub(super) fn paint(
         return uri;
     }
     let moving = animate && !hold;
+    // Turning motion back on after an actual static presentation starts
+    // from its visible 1.0 pose, not an earlier zoom cursor. Ordinary
+    // occlusion leaves sampled_motion intact and resumes the held pose.
+    if !animate {
+        scene.sampled_motion = false;
+    } else if moving && !scene.sampled_motion && scene.active.as_ref().is_some_and(|art| art.app == app) {
+        scene.focused_at = now;
+        scene.focus_away_at = None;
+    }
     // Pin the exact visible IDs *before* a ready decode can allocate and
     // trim this pass's cache. Reject invalidated IDs, not just changed URIs.
     scene.retain_visible_layers(ctx, app, animate, now);
@@ -840,7 +860,7 @@ mod tests {
         }, |ui| {
             ui.set_clip_rect(rect);
             let mut shapes = vec![];
-            result.0 = paint(ui, rect, cards, focus, None, at, 1.0, true, true, 1, &mut shapes);
+            result.0 = paint(ui, rect, cards, focus, None, at, 1.0, true, true, true, 1, &mut shapes);
             result.1 = shapes.into_iter().filter_map(|shape| match shape {
                 egui::Shape::Mesh(mesh) => Some((mesh.texture_id,
                     mesh.vertices.iter().map(|v| v.color.a()).max().unwrap_or(0))),
@@ -1348,6 +1368,28 @@ mod tests {
         assert_eq!(scene.active_elapsed(40.0), 0.0, "a late first frame has no catch-up");
         assert_eq!(scene.active_zoom(40.0), 1.0);
         assert!((scene.active_zoom(65.0) - 1.1).abs() < 0.00001);
+    }
+
+    #[test]
+    fn w47_hero_clock_rejects_rewind_and_reanchors_after_occlusion() {
+        let mut scene = Scene::default();
+        assert_eq!(scene.clock(10.0, false), 10.0);
+        scene.transition_at = 10.0;
+        scene.focused_at = 10.0;
+        let t = scene.clock(10.125, false);
+        let phase = switch_layers(t - scene.transition_at, 1).0.alpha;
+        assert_eq!(scene.clock(9.0, false), t);
+        assert_eq!(scene.clock(10.0, false), t);
+        assert_eq!(switch_layers(scene.clock(10.125, false) - scene.transition_at, 1).0.alpha, phase);
+        assert_eq!(scene.clock(f64::NAN, false), t);
+        assert_eq!(scene.clock(30.0, false), t, "invalid segment cannot catch up");
+        assert_eq!(scene.clock(30.125, false), t + 0.125);
+        let held = scene.clock(30.25, true);
+        assert_eq!(scene.clock(99.0, true), held);
+        assert_eq!(scene.clock(100.0, false), held, "first uncovered sample resumes held pose");
+        assert_eq!(scene.clock(100.125, false), held + 0.125);
+        assert_eq!(scene.focused_at, 10.0);
+        assert_eq!(scene.transition_at, 10.0);
     }
 
     #[test]
