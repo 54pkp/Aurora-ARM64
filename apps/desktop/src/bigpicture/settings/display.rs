@@ -1180,8 +1180,14 @@ fn read_accessibility_from_path(path: &std::path::Path) -> std::io::Result<acces
 }
 
 pub(super) fn load_accessibility_from_disk() -> accessibility::AccessibilityConfig {
-    read_accessibility_from_path(&client::store::config_dir().join(ACCESSIBILITY_FILENAME))
-        .unwrap_or_default()
+    display_ergonomics::with_accessibility_root(|root, qa| {
+        let path = root.join(ACCESSIBILITY_FILENAME);
+        if qa {
+            display_ergonomics::read_accessibility_preferences_at(&path, true, true)
+        } else {
+            read_accessibility_from_path(&path)
+        }
+    }).unwrap_or_default()
 }
 
 fn save_accessibility_to_path(
@@ -1191,7 +1197,14 @@ fn save_accessibility_to_path(
 }
 
 pub(super) fn save_accessibility_to_disk(cfg: &accessibility::AccessibilityConfig) -> std::io::Result<()> {
-    save_accessibility_to_path(&client::store::config_dir().join(ACCESSIBILITY_FILENAME), cfg)
+    display_ergonomics::with_accessibility_root(|root, qa| {
+        let path = root.join(ACCESSIBILITY_FILENAME);
+        if qa {
+            display_ergonomics::save_qa_accessibility_preferences(&path, cfg)
+        } else {
+            save_accessibility_to_path(&path, cfg)
+        }
+    })
 }
 
 #[cfg(test)]
@@ -2027,11 +2040,10 @@ pub(super) fn scale_preview_actions(bp: &BigPicture, ctx: &egui::Context) -> Vec
                 ScaleEdit::Text { expected, next } => {
                     let cfg = &mut bp.settings.accessibility_cfg;
                     let expected_config = cfg.clone().sanitized();
-                    let path = client::store::config_dir().join(ACCESSIBILITY_FILENAME);
                     let result = match TEXT_SCALE_STEPS.iter().position(|&p| p == next) {
                         Some(index) if cfg.ui_text_scale_pct == expected =>
                             update_text_scale(cfg, ChoiceChange::Pick(index), |desired| {
-                                display_ergonomics::commit_accessibility_appearance(&path, &expected_config, desired)
+                                display_ergonomics::commit_accessibility_appearance(&expected_config, desired)
                             }),
                         _ => Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "text scale preference changed")),
                     };
@@ -2126,11 +2138,10 @@ fn edit_accessibility_appearance(
     live: &mut accessibility::AccessibilityConfig,
     edit: impl FnOnce(&mut accessibility::AccessibilityConfig),
 ) -> std::io::Result<()> {
-    let path = client::store::config_dir().join(ACCESSIBILITY_FILENAME);
     let expected = live.clone().sanitized();
     let mut desired = expected.clone();
     edit(&mut desired);
-    *live = display_ergonomics::commit_accessibility_appearance(&path, &expected, &desired)?;
+    *live = display_ergonomics::commit_accessibility_appearance(&expected, &desired)?;
     Ok(())
 }
 
@@ -2164,10 +2175,9 @@ pub(super) fn accessibility_rows(bp: &mut BigPicture, reduced_motion: bool, stea
                     }
                     return;
                 }
-                let path = client::store::config_dir().join(ACCESSIBILITY_FILENAME);
                 let expected = bp.settings.accessibility_cfg.clone().sanitized();
                 match update_text_scale(&mut bp.settings.accessibility_cfg, change, |desired| {
-                    display_ergonomics::commit_accessibility_appearance(&path, &expected, desired)
+                    display_ergonomics::commit_accessibility_appearance(&expected, desired)
                 }) {
                     Ok(true) => {
                         // The separately persisted Interface size and the

@@ -1,7 +1,7 @@
 diff --git a/include/sway/ipc-server.h b/include/sway/ipc-server.h
 --- a/include/sway/ipc-server.h
 +++ b/include/sway/ipc-server.h
-@@ -1,12 +1,26 @@
+@@ -1,12 +1,30 @@
  #ifndef _SWAY_IPC_SERVER_H
  #define _SWAY_IPC_SERVER_H
  #include <sys/socket.h>
@@ -13,10 +13,14 @@ diff --git a/include/sway/ipc-server.h b/include/sway/ipc-server.h
  
  struct sway_server;
 +struct sway_output;
++struct sway_layer_surface;
 +struct timespec;
 +struct wlr_surface;
 +
 +void ipc_odin_focus_changed(void);
++bool ipc_odin_headroom_hold_frame(struct sway_output *out);
++void ipc_odin_headroom_menu_committed(struct sway_output *out);
++void ipc_odin_headroom_forget_menu(struct sway_layer_surface *layer);
 +bool ipc_odin_headroom_watch_output(struct sway_output *out);
 +void ipc_odin_headroom_uncompensated(struct sway_output *out);
 +void ipc_odin_headroom_topology_changed(void);
@@ -38,15 +42,16 @@ diff --git a/sway/ipc-server.c b/sway/ipc-server.c
  // See https://i3wm.org/docs/ipc.html for protocol information
  #include <linux/input-event-codes.h>
  #include <assert.h>
-@@ -19,6 +22,7 @@
+@@ -19,6 +22,8 @@
  #include "sway/desktop/transaction.h"
  #include "sway/ipc-json.h"
  #include "sway/ipc-server.h"
 +#include "sway/odin_menu.h"
++#include "sway/layers.h"
  #include "sway/output.h"
  #include "sway/server.h"
  #include "sway/input/input-manager.h"
-@@ -55,16 +59,660 @@
+@@ -55,16 +60,838 @@
  	enum ipc_command_type pending_type;
  };
  
@@ -75,7 +80,7 @@ diff --git a/sway/ipc-server.c b/sway/ipc-server.c
 +
 +static struct {
 +	bool enabled, auto_sdr, used_auto;
-+	bool headroom_enabled, headroom_owner, headroom_on, headroom_failed;
++	bool headroom_enabled, headroom_owner, headroom_on, headroom_failed, headroom_was_on;
 +	struct wlr_session *headroom_session;
 +	struct wl_listener headroom_session_active, headroom_session_destroy;
 +	enum odin_g22_policy g22_policy;
@@ -87,6 +92,28 @@ diff --git a/sway/ipc-server.c b/sway/ipc-server.c
 +	struct wl_listener unmap;
 +	uint64_t app_id, dev, ino, view_id;
 +} odin_color;
++
++// One output and one mapped/granted drawer in this supervised experiment.
++// The serial never rolls over. A zero pending serial is not an acknowledgement:
++// the separate layer pointer names the current successful generation.
++static struct {
++	struct sway_layer_surface *layer;
++	struct wl_listener destroy;
++	struct wl_event_source *timer;
++	uint64_t sequence, pending;
++	bool invalid, published;
++} menu_pause;
++
++static void odin_menu_invalidate(void) {
++	if (menu_pause.layer && !menu_pause.published) {
++		menu_pause.invalid = true;
++		// Only mark from focus/topology/lifetime callbacks. Never destroy a
++		// layer reentrantly from its map, focus or unmap callback.
++		if (menu_pause.timer) {
++			wl_event_source_timer_update(menu_pause.timer, 1);
++		}
++	}
++}
 +
 +int ipc_client_handle_writable(int client_fd, uint32_t mask, void *data);
 +void ipc_client_disconnect(struct ipc_client *client);
@@ -106,7 +133,7 @@ diff --git a/sway/ipc-server.c b/sway/ipc-server.c
 +		ipc_client_disconnect(client);
 +		return false;
 +	}
-+	if (!ipc_send_reply(client, (enum ipc_command_type)ODIN_NATIVE_REQUEST, payload, 1)) {
++	if (!ipc_send_reply(client, (enum ipc_command_type)ODIN_NATIVE_REQUEST, payload, strlen(payload))) {
 +		return false;
 +	}
 +	ipc_client_handle_writable(client->fd, WL_EVENT_WRITABLE, client);
@@ -127,6 +154,7 @@ diff --git a/sway/ipc-server.c b/sway/ipc-server.c
 +	if (!odin_color.headroom_enabled || odin_color.headroom_failed) {
 +		return;
 +	}
++	odin_menu_invalidate();
 +	odin_color.headroom_failed = true;
 +	odin_color.headroom_on = false;
 +	if (odin_color.control && odin_color.headroom_owner) {
@@ -164,6 +192,9 @@ diff --git a/sway/ipc-server.c b/sway/ipc-server.c
 +}
 +
 +void ipc_odin_headroom_topology_changed(void) {
++	if (menu_pause.pending && root && root->outputs && root->outputs->length != 1) {
++		odin_menu_invalidate();
++	}
 +	if (odin_color.headroom_on && root && root->outputs &&
 +			root->outputs->length != 1) {
 +		odin_headroom_fail();
@@ -171,6 +202,9 @@ diff --git a/sway/ipc-server.c b/sway/ipc-server.c
 +}
 +
 +void ipc_odin_headroom_fault(struct sway_output *out) {
++	if (menu_pause.layer && menu_pause.layer->output == out) {
++		odin_menu_invalidate();
++	}
 +	if (odin_color.headroom_owner && (odin_color.headroom_on || odin_color.auto_sdr) &&
 +			ipc_odin_headroom_watch_output(out)) {
 +		odin_headroom_fail();
@@ -243,6 +277,7 @@ diff --git a/sway/ipc-server.c b/sway/ipc-server.c
 +
 +static void odin_native_color_clear_binding(bool headroom_fault) {
 +	if (odin_color.binding) {
++		odin_menu_invalidate();
 +		bool headroom_target = odin_color.headroom_owner && odin_color.auto_sdr;
 +		odin_color.binding = NULL;
 +		odin_color.auto_sdr = false;
@@ -443,6 +478,8 @@ diff --git a/sway/ipc-server.c b/sway/ipc-server.c
 +	return true;
 +}
 +
++static void odin_menu_result(uint64_t serial, bool proven);
++
 +static bool odin_request(struct ipc_client *client, char *buf, size_t size) {
 +	struct ucred peer;
 +	socklen_t length = sizeof(peer);
@@ -453,6 +490,14 @@ diff --git a/sway/ipc-server.c b/sway/ipc-server.c
 +		return false;
 +	}
 +	uint64_t v[6] = {0};
++	if (*buf == 'R' || *buf == 'N') {
++		if (client != odin_color.control || peer.pid != odin_color.supervisor ||
++				!odin_color.headroom_owner || !odin_fields(buf + 1, 1, v)) {
++			return false;
++		}
++		odin_menu_result(v[0], *buf == 'R');
++		return true; // one-way private receipt; no JSON reply on the event stream
++	}
 +	if (!strncmp(buf, "OWNER ", 6)) {
 +		bool request_sdr = strchr(buf + 6, ' ') != NULL;
 +		if (peer.pid != odin_color.supervisor || odin_color.control ||
@@ -579,6 +624,142 @@ diff --git a/sway/ipc-server.c b/sway/ipc-server.c
 +		root_find_container(odin_matches_view, NULL) && odin_scope();
 +}
 +
++// A wl_surface can unmap and later reuse the very same address. Both
++// navigation teardown and layer unmap/destroy discard the proof and timer.
++void ipc_odin_headroom_forget_menu(struct sway_layer_surface *layer) {
++	if (!layer || menu_pause.layer != layer) {
++		return;
++	}
++	if (menu_pause.timer) {
++		wl_event_source_remove(menu_pause.timer);
++		menu_pause.timer = NULL;
++	}
++	wl_list_remove(&menu_pause.destroy.link);
++	menu_pause.layer = NULL;
++	menu_pause.pending = 0;
++	menu_pause.invalid = false;
++	menu_pause.published = false;
++	odin_damage(); // rebuild from the live scene; no cached output state
++}
++
++static void odin_menu_destroyed(struct wl_listener *listener, void *data) {
++	ipc_odin_headroom_forget_menu(menu_pause.layer);
++}
++
++static void odin_menu_decline(void) {
++	struct sway_layer_surface *layer = menu_pause.layer;
++	if (layer) {
++		ipc_odin_headroom_forget_menu(layer);
++		// Exact authenticated drawer only. This sends closed and unmaps
++		// through wlroots; it never blanks, disables or modesets the output.
++		wlr_layer_surface_v1_destroy(layer->layer_surface);
++	}
++}
++
++static int odin_menu_timeout(void *data) {
++	odin_menu_decline();
++	return 0;
++}
++
++static bool odin_menu_live(struct sway_layer_surface *layer) {
++	struct sway_output *out = layer ? layer->output : NULL;
++	return out && root && root->outputs && root->outputs->length == 1 &&
++		root->outputs->items[0] == out && out->enabled &&
++		ipc_odin_headroom_watch_output(out) && out->wlr_output->enabled &&
++		!server.session_lock.lock && !odin_color.headroom_failed &&
++		odin_color.headroom_session && odin_color.headroom_session->active &&
++		odin_headroom_binding_valid() &&
++		(odin_menu_candidate() == layer || out->odin_menu == layer);
++}
++
++static void odin_menu_result(uint64_t serial, bool proven) {
++	if (!serial || serial != menu_pause.pending) {
++		return; // close/reopen, stale response or already timed out
++	}
++	if (!proven || menu_pause.invalid || !odin_menu_live(menu_pause.layer)) {
++		odin_menu_decline();
++		return;
++	}
++	wl_event_source_remove(menu_pause.timer);
++	menu_pause.timer = NULL;
++	menu_pause.pending = 0;
++	odin_damage();
++}
++
++// Called before building any output state (including the first ordinary
++// composed buffer). While waiting, retain the already visible frame. No wait,
++// cached buffer, forced LUT, or polling on the compositor thread. Admission
++// on the menu navigation protocol remains synchronous for older clients.
++bool ipc_odin_headroom_hold_frame(struct sway_output *out) {
++	if (menu_pause.layer && !menu_pause.published &&
++			(menu_pause.invalid || !odin_menu_live(menu_pause.layer))) {
++		bool here = menu_pause.layer->output == out;
++		odin_menu_decline();
++		return here; // unrelated outputs (especially lock screens) do not wait
++	}
++	if (!odin_color.headroom_enabled || !odin_color.headroom_was_on ||
++			!ipc_odin_headroom_watch_output(out)) {
++		return false;
++	}
++	struct sway_layer_surface *layer = odin_menu_candidate();
++	if (!layer || layer->output != out) {
++		layer = out->odin_menu; // exclusive-keyboard fallback is a real drawer too
++	}
++	if (!layer || !layer->layer_surface || layer->output != out) {
++		return false;
++	}
++	if (menu_pause.layer == layer) {
++		return menu_pause.pending != 0;
++	}
++	// Never act on a foreign layer or authorize a raise by namespace alone.
++	pid_t pid;
++	uid_t uid;
++	wl_client_get_credentials(wl_resource_get_client(layer->layer_surface->resource),
++		&pid, &uid, NULL);
++	if (!odin_color.auto_sdr || pid != odin_color.owner || uid != geteuid() ||
++			!odin_alive(&odin_color.app_watch)) {
++		return false;
++	}
++	if (menu_pause.layer) {
++		if (menu_pause.pending) {
++			odin_menu_decline();
++			return true;
++		}
++		ipc_odin_headroom_forget_menu(menu_pause.layer);
++	}
++	menu_pause.layer = layer;
++	menu_pause.destroy.notify = odin_menu_destroyed;
++	wl_signal_add(&layer->layer_surface->events.destroy, &menu_pause.destroy);
++	if (!odin_menu_live(layer) || menu_pause.sequence == UINT64_MAX) {
++		odin_menu_decline();
++		return true;
++	}
++	menu_pause.pending = ++menu_pause.sequence;
++	menu_pause.timer = wl_event_loop_add_timer(server.wl_event_loop, odin_menu_timeout, NULL);
++	if (!menu_pause.timer || wl_event_source_timer_update(menu_pause.timer, 2500) < 0) {
++		odin_menu_decline();
++		return true;
++	}
++	char payload[32];
++	snprintf(payload, sizeof(payload), "P%llu", (unsigned long long)menu_pause.pending);
++	odin_color.headroom_on = false;
++	if (!odin_headroom_send(payload)) {
++		odin_menu_decline();
++	}
++	return true;
++}
++
++// Do not retire the pre-publication identity check just because a worker
++// replied. A skipped build, failed commit or still-unmapped drawer is not a
++// successfully submitted drawer buffer.
++void ipc_odin_headroom_menu_committed(struct sway_output *out) {
++	if (menu_pause.layer && !menu_pause.pending && !menu_pause.invalid &&
++			menu_pause.layer->output == out && menu_pause.layer->mapped &&
++			out->odin_menu == menu_pause.layer) {
++		menu_pause.published = true;
++	}
++}
++
 +// Borrow the verified toplevel for this build only. wlroots rechecks the
 +// actual scanout surface and source metadata before any transform.
 +struct wlr_surface *ipc_odin_game_surface(struct sway_output *out, bool *auto_sdr,
@@ -673,6 +854,8 @@ diff --git a/sway/ipc-server.c b/sway/ipc-server.c
 +		return;
 +	}
 +	if (!odin_color.headroom_on) {
++		odin_color.headroom_was_on = true;
++		ipc_odin_headroom_forget_menu(menu_pause.layer);
 +		odin_color.headroom_on = true;
 +		if (!odin_headroom_send("1")) {
 +			odin_headroom_fail();
@@ -711,7 +894,7 @@ diff --git a/sway/ipc-server.c b/sway/ipc-server.c
  	if (ipc_event_source) {
  		wl_event_source_remove(ipc_event_source);
  	}
-@@ -82,6 +730,14 @@
+@@ -82,6 +909,14 @@
  }
  
  void ipc_init(struct sway_server *server) {
@@ -726,7 +909,7 @@ diff --git a/sway/ipc-server.c b/sway/ipc-server.c
  	ipc_socket = socket(AF_UNIX, SOCK_STREAM, 0);
  	if (ipc_socket == -1) {
  		sway_abort("Unable to create IPC socket");
-@@ -565,6 +1221,7 @@
+@@ -565,6 +1400,7 @@
  		return;
  	}
  
@@ -734,7 +917,7 @@ diff --git a/sway/ipc-server.c b/sway/ipc-server.c
  	shutdown(client->fd, SHUT_RDWR);
  
  	sway_log(SWAY_INFO, "IPC Client %d disconnected", client->fd);
-@@ -615,6 +1272,12 @@
+@@ -615,6 +1451,12 @@
  		return;
  	}
  
@@ -747,7 +930,7 @@ diff --git a/sway/ipc-server.c b/sway/ipc-server.c
  	char *buf = malloc(payload_length + 1);
  	if (!buf) {
  		sway_log_errno(SWAY_INFO, "Unable to allocate IPC payload");
-@@ -624,7 +1287,7 @@
+@@ -624,7 +1466,7 @@
  	if (payload_length > 0) {
  		// Payload should be fully available
  		ssize_t received = recv(client->fd, buf, payload_length, 0);
@@ -756,11 +939,12 @@ diff --git a/sway/ipc-server.c b/sway/ipc-server.c
  		{
  			sway_log_errno(SWAY_INFO, "Unable to receive payload from IPC client");
  			ipc_client_disconnect(client);
-@@ -634,6 +1297,23 @@
+@@ -634,6 +1476,27 @@
  	}
  	buf[payload_length] = '\0';
  
 +	if (native) {
++		bool receipt = buf[0] == 'R' || buf[0] == 'N';
 +		bool ok = odin_request(client, buf, payload_length);
 +		free(buf);
 +		if (!ok) {
@@ -772,6 +956,9 @@ diff --git a/sway/ipc-server.c b/sway/ipc-server.c
 +				return;
 +			}
 +			odin_disconnect(client);
++		}
++		if (ok && receipt) {
++			return;
 +		}
 +		const char *reply = ok ? "[{\"success\":true}]" : "[{\"success\":false}]";
 +		ipc_send_reply(client, payload_type, reply, strlen(reply));
@@ -855,10 +1042,13 @@ diff --git a/sway/desktop/output.c b/sway/desktop/output.c
  		return 0;
  	}
  
-@@ -281,6 +295,15 @@
+@@ -281,6 +295,18 @@
  		.color_transform = output->color_transform,
  	};
  
++	if (ipc_odin_headroom_hold_frame(output)) {
++		return 0; // no build/commit; the matching receipt or deadline wakes this output
++	}
 +	opts.odin_native_game_surface = ipc_odin_game_surface(output,
 +		&opts.odin_native_untagged_sdr, &opts.odin_native_g22_apply_after);
 +	bool selected = opts.odin_native_game_surface != NULL;
@@ -871,7 +1061,7 @@ diff --git a/sway/desktop/output.c b/sway/desktop/output.c
  	struct wlr_scene_output *scene_output = output->scene_output;
  	if (!wlr_scene_output_needs_frame(scene_output)) {
  		return 0;
-@@ -289,8 +312,18 @@
+@@ -289,8 +315,18 @@
  	struct wlr_output_state pending;
  	wlr_output_state_init(&pending);
  	if (!wlr_scene_output_build_state(output->scene_output, &pending, &opts)) {
@@ -890,7 +1080,7 @@ diff --git a/sway/desktop/output.c b/sway/desktop/output.c
  	}
  
  	if (output_can_tear(output)) {
-@@ -303,8 +336,28 @@
+@@ -303,15 +339,56 @@
  		}
  	}
  
@@ -918,9 +1108,14 @@ diff --git a/sway/desktop/output.c b/sway/desktop/output.c
 +			sway_log(SWAY_ERROR, "Page-flip failed on output %s", output->wlr_output->name);
 +		}
  	} else if (pending.committed & WLR_OUTPUT_STATE_BUFFER) {
++		// A skipped or still-direct game flip is not the first composed
++		// drawer frame. Keep checking its binding until an ordinary buffer.
++		if (!selected && !scene_output->WLR_PRIVATE.prev_scanout) {
++			ipc_odin_headroom_menu_committed(output);
++		}
  		// Sway and the private wlroots are pinned together. Only classify
  		// successful commits from this exact scene repaint.
-@@ -312,6 +365,22 @@
+ 		odin_queue(&output->odin, output->wlr_output->commit_seq,
  			scene_output->WLR_PRIVATE.prev_scanout);
  	}
  	wlr_output_state_finish(&pending);
@@ -943,7 +1138,7 @@ diff --git a/sway/desktop/output.c b/sway/desktop/output.c
  	return 0;
  }
  
-@@ -319,6 +388,12 @@
+@@ -319,6 +396,12 @@
  	struct sway_output *output =
  		wl_container_of(listener, output, frame);
  	if (!output->enabled || !output->wlr_output->enabled) {
@@ -956,7 +1151,7 @@ diff --git a/sway/desktop/output.c b/sway/desktop/output.c
  		return;
  	}
  
-@@ -434,6 +509,11 @@
+@@ -434,6 +517,11 @@
  }
  
  static void begin_destroy(struct sway_output *output) {
@@ -968,7 +1163,7 @@ diff --git a/sway/desktop/output.c b/sway/desktop/output.c
  
  	wl_list_remove(&output->layout_destroy.link);
  	wl_list_remove(&output->destroy.link);
-@@ -480,6 +560,14 @@
+@@ -480,6 +568,14 @@
  	physical = wlr_output_is_drm(output->wlr_output);
  #endif
  	const uint32_t flags = WLR_OUTPUT_PRESENT_HW_CLOCK | WLR_OUTPUT_PRESENT_HW_COMPLETION;
@@ -983,7 +1178,7 @@ diff --git a/sway/desktop/output.c b/sway/desktop/output.c
  	odin_complete(&output->odin, output_event->commit_seq,
  		(uint64_t)output_event->when.tv_sec * 1000000000ull + output_event->when.tv_nsec,
  		output->enabled && output_event->presented,
-@@ -492,6 +580,18 @@
+@@ -492,6 +588,18 @@
  	output->last_presentation = output_event->when;
  	output->refresh_nsec = output_event->refresh;
  }
@@ -1002,7 +1197,7 @@ diff --git a/sway/desktop/output.c b/sway/desktop/output.c
  
  static void handle_request_state(struct wl_listener *listener, void *data) {
  	struct sway_output *output =
-@@ -600,6 +700,12 @@
+@@ -600,6 +708,12 @@
  	output->destroy.notify = handle_destroy;
  	wl_signal_add(&wlr_output->events.present, &output->present);
  	output->present.notify = handle_present;
@@ -1018,12 +1213,13 @@ diff --git a/sway/desktop/output.c b/sway/desktop/output.c
 diff --git a/include/sway/odin_menu.h b/include/sway/odin_menu.h
 --- a/include/sway/odin_menu.h
 +++ b/include/sway/odin_menu.h
-@@ -17,6 +17,8 @@
+@@ -17,6 +17,9 @@
  struct wlr_surface;
  enum odin_stream_kind { ODIN_BUTTON, ODIN_GESTURE, ODIN_TOUCH };
  enum odin_edge { ODIN_BEGIN, ODIN_UPDATE, ODIN_END };
 +// Side-effect-free; color selection must not route input or revoke a grant.
 +bool odin_menu_active(void);
++struct sway_layer_surface *odin_menu_candidate(void);
  bool odin_menu_shields(struct sway_seat *seat);
  bool odin_menu_accepts(struct sway_seat *seat, struct wlr_surface *surface);
  bool odin_menu_default_op(struct sway_seat *seat);
@@ -1038,18 +1234,31 @@ diff --git a/sway/odin_menu.c b/sway/odin_menu.c
  #include "sway/input/cursor.h"
  #include "sway/input/input-manager.h"
  #include "sway/input/keyboard.h"
-@@ -306,6 +307,7 @@
+@@ -306,6 +307,8 @@
  	}
  	odin_menu_mouse_leave(nav->seat);
  	active = NULL;
++	ipc_odin_headroom_forget_menu(nav->layer);
 +	ipc_odin_focus_changed(); // re-evaluate SDR/HDR on the next scene frame
  	cancel_touch(nav);
  	wl_list_remove(&nav->game_destroy.link);
  	nav->game = NULL;
-@@ -355,6 +357,10 @@
+@@ -341,6 +344,7 @@
+ }
+ 
+ void odin_menu_end(struct sway_layer_surface *layer) {
++	ipc_odin_headroom_forget_menu(layer);
+ 	if (active && active->layer == layer) {
+ 		finish(active, false);
+ 	}
+@@ -355,6 +359,14 @@
  		cancel_touch(active);
  		aurora_odin_menu_v1_send_revoked(active->resource);
  	}
++}
++
++struct sway_layer_surface *odin_menu_candidate(void) {
++	return active ? active->layer : NULL;
 +}
 +
 +bool odin_menu_active(void) {
@@ -1057,14 +1266,22 @@ diff --git a/sway/odin_menu.c b/sway/odin_menu.c
  }
  
  bool odin_menu_shields(struct sway_seat *seat) {
-@@ -817,6 +823,7 @@
- 	wl_signal_add(&nav->seat->wlr_seat->events.destroy, &nav->destroy);
+@@ -818,6 +830,15 @@
  	nav->locked_at_acquire = nav->seat->cursor->active_constraint != NULL;
  	active = nav;
-+	ipc_odin_focus_changed(); // gate before the NONE layer can map
  	nav->used = true;
++	// Keep the v1 grant synchronous. Arm the physical publication barrier
++	// before the empty-configured layer can attach its first buffer.
++	if (nav->layer->output) {
++		ipc_odin_headroom_hold_frame(nav->layer->output);
++		if (active != nav) {
++			return; // setup failed and closed precisely this layer
++		}
++	}
++	ipc_odin_focus_changed();
  	aurora_odin_menu_v1_send_granted(resource);
  	return;
+ deny:
 diff --git a/sway/tree/output.c b/sway/tree/output.c
 --- a/sway/tree/output.c
 +++ b/sway/tree/output.c
