@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use store::browse::BrowseInfo;
 use store::{Details, Item, Section, html::Block};
-use self::{platform_filter::PlatformCatalog, platforms::{LABELS as PLATFORM_LABELS, PlatformSelection}};
+use self::{platform_filter::{HomePlatformCache, PlatformCatalog, home_scope}, platforms::{LABELS as PLATFORM_LABELS, PlatformSelection}};
 use ui::{Theme, icons, widgets as w};
 
 #[path = "store_more.rs"]
@@ -265,6 +265,7 @@ pub struct Store {
     rt: tokio::runtime::Handle,
     egui: egui::Context,
     api: PlatformCatalog,
+    home_platforms: HomePlatformCache,
     front: Option<Shared<Arc<StoreFront>>>,
     details: HashMap<AppId, Shared<Arc<Details>>>,
     details_generations: HashMap<AppId, u64>,
@@ -393,6 +394,7 @@ impl Store {
             rt,
             egui,
             api: PlatformCatalog::default(),
+            home_platforms: HomePlatformCache::default(),
             front: None,
             details: HashMap::new(),
             details_generations: HashMap::new(),
@@ -486,6 +488,7 @@ impl Store {
             return;
         }
         self.api.selection = selection;
+        self.home_platforms = HomePlatformCache::default();
         // Replace only affected slots. Old workers keep immutable old settings
         // and weak output slots, so A -> B -> A cannot revive the original A.
         self.front = None;
@@ -732,6 +735,7 @@ impl Store {
     }
 
     fn reset_locale_cache(&mut self) {
+        self.home_platforms = HomePlatformCache::default();
         self.bump_fetch_epoch();
         self.front = None;
         self.details.clear();
@@ -786,6 +790,7 @@ impl Store {
     }
 
     fn cancel_transient_on_offline(&mut self) {
+        self.home_platforms = HomePlatformCache::default();
         self.online = false;
         self.stop_trailer();
         self.micro = Default::default();
@@ -1447,7 +1452,18 @@ impl Extension for Store {
         self.in_nav = false;
     }
 
-    fn tick(&mut self, _ctx: &mut Ctx) {
+    fn tick(&mut self, ctx: &mut Ctx) {
+        // Only active Home reads enqueue; use the existing Store fetch executor.
+        let scope = if self.api.selection.active() { home_scope(ctx.state) } else { None };
+        self.home_platforms.sync(scope);
+        if let Some(ids) = self.home_platforms.next_batch(std::time::Instant::now()) {
+            let api = self.api.clone();
+            let batch = ids.clone();
+            let slot = self.fetch(async move {
+                api.item_platform_evidence(&batch).await.map(|proof| (std::time::Instant::now(), proof))
+            });
+            self.home_platforms.attach(ids, slot);
+        }
         // Registry ticks follow both desktop and Big Picture rendering.
         self.micro_end_frame();
         if !std::mem::take(&mut self.trailer_drawn) {
@@ -3267,6 +3283,24 @@ impl Store {
 
     pub(crate) fn bp_toggle_platform(&mut self, id: u8) {
         self.set_platform_selection(self.api.selection.toggle(id));
+    }
+
+    pub(crate) fn bp_platform_mask(&self) -> u8 {
+        self.api.selection.mask()
+    }
+
+    /// Companion for native Home recommendation consumers. This is not a
+    /// descriptor gate, license check or a global catalog result count.
+    pub(crate) fn bp_platform_allows(&mut self, ctx: &Ctx, id: AppId) -> Option<Result<bool, String>> {
+        let selection = self.api.selection;
+        if !selection.active() { return Some(Ok(true)); }
+        let scope = home_scope(ctx.state);
+        if scope.is_none() || !self.sync_locale(ctx) {
+            self.home_platforms.sync(None);
+            return None;
+        }
+        self.home_platforms.sync(scope);
+        self.home_platforms.read(selection, id, std::time::Instant::now(), &self.egui)
     }
 
     /// Big Picture shares the very same descriptor set used to filter store items.

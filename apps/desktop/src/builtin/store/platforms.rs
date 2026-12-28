@@ -31,20 +31,31 @@ impl PlatformSelection {
     pub(super) fn accepts(self, confirmed: u8) -> bool {
         !self.active() || self.0 & confirmed != 0
     }
+
+    pub(super) fn matches(self, proof: store::query::PlatformEvidence) -> Option<bool> {
+        if !self.active() { return Some(true); }
+        let flags = [proof.windows, proof.mac, proof.linux];
+        let mut missing = false;
+        for (id, flag) in flags.into_iter().enumerate() {
+            if !self.selected(id as u8) { continue; }
+            match flag {
+                Some(true) => return Some(true),
+                Some(false) => (),
+                None => missing = true,
+            }
+        }
+        if missing { None } else { Some(false) }
+    }
 }
 
-/// QueryItem and Details map *missing* platform data to (true, false, false).
-/// Only a tuple distinct from that sentinel can provide positive evidence here;
-/// an explicit Windows-only release cannot be distinguished at this boundary.
+/// QueryItem and Details now project only observed true flags. Their
+/// tuple remains a compatibility shape; use optional evidence to prove false.
 pub(super) fn query_witness((win, mac, linux): (bool, bool, bool)) -> u8 {
-    if (win, mac, linux) == (true, false, false) {
-        return 0;
-    }
     u8::from(win) | (u8::from(mac) << 1) | (u8::from(linux) << 2)
 }
 
 /// Only the legacy StoreFront parser's explicit windows_available flag is a
-/// witness. Do not use search Items, which can inherit the decoded sentinel.
+/// witness. Search Items alone cannot represent all three optional fields.
 pub(super) fn front_witness(windows_available: bool) -> u8 {
     if windows_available { WIN } else { 0 }
 }
@@ -72,7 +83,12 @@ mod tests {
 
     #[test]
     fn weak_or_missing_platform_data_never_synthesizes_support() {
-        assert_eq!(query_witness((true, false, false)), 0);
+        assert_eq!(query_witness((true, false, false)), 1);
+        let windows = PlatformSelection::from_mask(1);
+        let unknown = store::query::PlatformEvidence::default();
+        assert_eq!(windows.matches(unknown), None);
+        assert_eq!(windows.matches(store::query::PlatformEvidence { windows: Some(true), ..unknown }), Some(true));
+        assert_eq!(windows.matches(store::query::PlatformEvidence { windows: Some(false), ..unknown }), Some(false));
         assert_eq!(query_witness((false, false, false)), 0);
         assert_eq!(query_witness((false, true, false)), 0b010);
         assert_eq!(query_witness((true, false, true)), 0b101);
