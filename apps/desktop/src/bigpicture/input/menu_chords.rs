@@ -98,7 +98,15 @@ pub(crate) fn take_press(ctx: &Context, pair: &MenuChords, allowed: bool) -> Opt
     if !allowed || !pair.valid() || ctx.viewport_id() != ViewportId::ROOT
         || ctx.will_discard() || ctx.current_pass_index() != 0
     { return None; }
-    ctx.input_mut(|i| take_events(&mut i.events, pair))
+    // A focus-loss then regain can be delivered in one root pass. A former
+    // surface's edge does not become a menu action merely because final focus
+    // is true again.
+    ctx.input_mut(|i| {
+        if i.events.iter().any(|e|matches!(e,Event::WindowFocused(false))) {
+            return None;
+        }
+        take_events(&mut i.events, pair)
+    })
 }
 
 fn take_events(events: &mut Vec<Event>, pair: &MenuChords) -> Option<Press> {
@@ -169,9 +177,20 @@ pub(crate) fn store_draft(ctx: &Context, draft: Option<Draft>) {
 /// dispatcher must withhold ordinary key navigation when this returns true.
 pub(crate) fn retain_draft(ctx: &Context, expected: Option<EditScope>) -> bool {
     let Some(current) = draft(ctx) else { return false };
-    if expected != Some(current.scope) || ctx.viewport_id() != ViewportId::ROOT {
-        store_draft(ctx, None); false
+    if expected != Some(current.scope) || ctx.viewport_id() != ViewportId::ROOT
+        || ctx.input(|i|i.events.iter().any(|e|matches!(e,Event::WindowFocused(false))))
+    {
+        store_draft(ctx, None);
+        // The caller knows a prior modal owned these events. Keep its old
+        // capture input from replaying into a replacement visit/account.
+        retire_draft_keys(ctx);
+        false
     } else { true }
+}
+
+fn retire_draft_keys(ctx:&Context) {
+    if ctx.viewport_id()!=ViewportId::ROOT { return; }
+    ctx.input_mut(|i|i.events.retain(|e| !matches!(e,Event::Key{..}|Event::Text(_)|Event::Ime(_))));
 }
 
 /// ROOT calls this only for a fresh real A/B from its current modal-owned pad
@@ -248,6 +267,11 @@ mod tests {
             assert!(ui.input(|i|i.events.contains(&original)));
             assert_eq!(take_press(ui.ctx(),&pair,true),Some(Press::QuickAccess));
             assert!(!ui.input(|i|i.events.contains(&original)));
+            assert_eq!(take_press(ui.ctx(),&pair,true),None);
+        });
+        out.textures_delta.clear();
+        let mut out=ctx.run_ui(egui::RawInput { events:vec![Event::WindowFocused(false),
+            original.clone(),Event::WindowFocused(true)],..Default::default() },|ui| {
             assert_eq!(take_press(ui.ctx(),&pair,true),None);
         });
         out.textures_delta.clear();
