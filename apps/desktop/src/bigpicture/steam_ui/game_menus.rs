@@ -9222,14 +9222,15 @@ mod tests {
                 "--skip", "--no-local", "--skip", "--no-auto-login"])
                 .env(CHILD, "1").env("AURORA_WAYLAND_PROBE", "1").env("RUST_MIN_STACK", "8388608");
             for key in ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME",
-                "XDG_DATA_HOME", "XDG_CACHE_HOME", "STEAM_ROOT"] {
+                "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "STEAM_ROOT"] {
                 command.env(key, home.path());
             }
-            let out = command.output().unwrap();
+            let out = command.output().expect("run isolated exact Properties test executable");
             let stdout = String::from_utf8_lossy(&out.stdout);
             assert!(out.status.success() && stdout.contains(DONE)
                 && (!cloud_only || stdout.contains("W105_REAL_GENERAL_CLOUD_TRAVERSAL_OK")),
-                "isolated Properties fixture did not finish: {stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+                "isolated Properties fixture {test} exited {}: {stdout}\n{}",
+                out.status, String::from_utf8_lossy(&out.stderr));
             return;
         }
 
@@ -9356,14 +9357,20 @@ mod tests {
                 scene.bp.open(Page::Game(id), 0.5);
                 scene.bp.open(Page::GameManage(id), 0.75);
                 assert!(!scene.bp.direct_home_manage(id));
-                scene.bp.focus = Focus::default();
                 scene.bp.focus.current = Some(general.id());
                 scene.scroll = Scroller::default();
             }
 
-            // Reopened rail: no previous registered rectangle at all.
-            let first = scene.enter(general, false, installed);
+            // A new real page visit has deliberately retired the previous
+            // geometry. The first simultaneous edge only restores the rail,
+            // not an unseen body target. Then enter on a fresh direction.
+            scene.frame(Some(Dir::Right), true, 0);
+            scene.at(general, Place::Bar);
             assert!(scene.bp.focus.direction_source().is_none());
+            assert!(!scene.bp.focus.take_press(), "no opener A replay");
+            scene.frame(None, false, 0);
+            let first = scene.enter(general, false, installed);
+            assert_eq!(scene.bp.focus.direction_source(), Some((general.id(), Place::Bar)));
             if cloud_only {
                 // Actual General page, initially compact, then down through
                 // every available normal Properties row. No A, no sync, no
@@ -10891,8 +10898,9 @@ mod tests {
     fn w20_uninstall_review_records_only_explicit_focused_unlocked_confirm() {
         if !w33_isolated_uninstall_fixture("w20_uninstall_review_records_only_explicit_focused_unlocked_confirm") { return; }
         let ctx = egui::Context::default();
-        // This ten-frame input sequence checks every disclosure immediately.
-        // The moving 500 ms review, including lock changes, is tested above.
+        // This sequence checks every disclosure and the actual neutral return
+        // required after entry or window-focus loss. The moving 500 ms review,
+        // including lock changes, is tested above.
         paint::set_reduced_motion_ctx(&ctx, true);
         let (_isolated, game) = w33_discovered_uninstall_copy(440);
         let mut bp = BigPicture::default();
@@ -10905,20 +10913,27 @@ mod tests {
         let go = Id::unique(("bp-manage-uninst-go", game.app_id));
         assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &game, 7, 1, None, true, true, false, &mut dispatch),
             (false, UninstallDialogIntent::Stay, Some(cancel)));
-        let outcome = w20_render_uninstall_review(&mut bp, &ctx, &game, 7, 2, Some(Dir::Right), true, true, false, &mut dispatch);
+        // The inactive opening pass paused Focus. An edge on its first
+        // uncovering is discarded; it must neither approve nor move.
+        assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &game, 7, 2, Some(Dir::Right), true, true, false, &mut dispatch),
+            (true, UninstallDialogIntent::Stay, Some(cancel)));
+        let outcome = w20_render_uninstall_review(&mut bp, &ctx, &game, 7, 3, Some(Dir::Right), true, true, false, &mut dispatch);
         assert_eq!(outcome, (true, UninstallDialogIntent::Stay, Some(go)));
-        assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &game, 7, 3, None, true, false, false, &mut dispatch).1,
-            UninstallDialogIntent::Stay);
-        // Losing window focus resets the modal back to Cancel; re-select Confirm before testing Locked.
-        assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &game, 7, 4, Some(Dir::Right), false, true, false, &mut dispatch),
+        assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &game, 7, 4, None, true, false, false, &mut dispatch),
+            (false, UninstallDialogIntent::Stay, Some(cancel)));
+        // Focus loss resets the modal to Cancel. Repaint the actual row first;
+        // a fresh direction, not the old interrupted input, re-selects Confirm.
+        assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &game, 7, 5, Some(Dir::Right), true, true, false, &mut dispatch),
+            (true, UninstallDialogIntent::Stay, Some(cancel)));
+        assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &game, 7, 6, Some(Dir::Right), false, true, false, &mut dispatch),
             (true, UninstallDialogIntent::Stay, Some(go)));
         // Changing locked changes the visible destructive style. Each change
         // invalidates the old review, even if Confirm still has focus.
-        assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &game, 7, 5, None, true, true, true, &mut dispatch),
+        assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &game, 7, 7, None, true, true, true, &mut dispatch),
             (true, UninstallDialogIntent::Stay, Some(go)));
-        assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &game, 7, 6, None, false, true, true, &mut dispatch).1,
+        assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &game, 7, 8, None, false, true, true, &mut dispatch).1,
             UninstallDialogIntent::Stay);
-        assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &game, 7, 7, None, true, true, true, &mut dispatch).1,
+        assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &game, 7, 9, None, true, true, true, &mut dispatch).1,
             UninstallDialogIntent::Locked);
         let mut swapped = game.clone();
         swapped.library = "w20-fixture-other-library".into();
@@ -10932,12 +10947,12 @@ mod tests {
             assert_eq!(prepare_uninstall_dialog(&ctx, &mut bp.focus, copy, scope, cancel), None);
         }
         assert!(dispatch.is_empty());
-        assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &game, 7, 8, None, true, true, false, &mut dispatch),
+        assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &game, 7, 10, None, true, true, false, &mut dispatch),
             (true, UninstallDialogIntent::Stay, Some(go)));
-        assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &game, 7, 9, None, false, true, false, &mut dispatch).1,
+        assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &game, 7, 11, None, false, true, false, &mut dispatch).1,
             UninstallDialogIntent::Stay);
         assert!(dispatch.is_empty(), "no delayed confirmation after unlocking");
-        assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &game, 7, 10, None, true, true, false, &mut dispatch).1,
+        assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &game, 7, 12, None, true, true, false, &mut dispatch).1,
             UninstallDialogIntent::Submit);
         assert_eq!(dispatch, vec![(7, game.app_id, game.install_dir)]);
         println!("W33_ISOLATED_UNINSTALL_FIXTURE_OK");
@@ -12179,8 +12194,11 @@ mod tests {
                         assert!(!bp.focus.exists(opener));
                         assert!(!bp.focus.exists(id.with(0_usize)));
                         bp.focus.item(ui, rail, target, screen, Place::Bar);
-                        bp.focus.end(&[rail], rail);
-                        assert_eq!(bp.focus.current, Some(rail));
+                        // A late rail registration on this retired closing
+                        // pass cannot overwrite the logical parent opener.
+                        assert!(!bp.focus.end(&[rail], rail));
+                        assert_eq!(bp.focus.current, Some(opener));
+                        assert!(!bp.focus.exists(opener), "no surrogate opener geometry");
                     }).textures_delta.clear();
                 }
 
@@ -13420,7 +13438,7 @@ mod tests {
             for (activity, syncing, press, events) in states {
                 let reason = general_cloud_switch_lock(syncing, activity);
                 let scope = reason.is_none().then(|| row.with("same-game-copy"));
-                let out = ctx.run_ui(egui::RawInput { screen_rect: Some(clip), events, ..Default::default() }, |ui| {
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(clip), events, ..Default::default() }, |ui| {
                     focus.current = Some(row);
                     focus.begin(ui, None, press);
                     let had_confirm = focus.controller_press_on(row);
@@ -13439,6 +13457,7 @@ mod tests {
                     let ink = collect_text_strings(&out.shapes);
                     assert!(ink.iter().any(|line| line == reason));
                 }
+                out.textures_delta.clear();
             }
             assert_eq!(writes, 1);
         }

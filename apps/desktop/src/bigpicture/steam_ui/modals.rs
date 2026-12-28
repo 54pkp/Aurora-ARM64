@@ -1263,11 +1263,15 @@ impl UninstallBodyTouch {
     }
 }
 
+fn review_touch_key(ui: &Ui, uninstall: bool) -> Id {
+    Id::new(("steam-confirm-body-touch", ui.ctx().viewport_id(), ui.layer_id(), uninstall))
+}
+
 fn read_review_touch(
     ui: &Ui, view: UninstallTouchView, accept_drag: bool, uninstall: bool,
 ) -> UninstallTouchSample {
     let ctx = ui.ctx();
-    let key = Id::new(("steam-confirm-body-touch", ctx.viewport_id(), ui.layer_id(), uninstall));
+    let key = review_touch_key(ui, uninstall);
     let frame = ctx.cumulative_frame_nr();
     let focused = super::super::handoff::focused(ctx);
     let mut touch = ctx.data(|data| data.get_temp::<UninstallBodyTouch>(key)).unwrap_or_default();
@@ -5195,8 +5199,10 @@ mod tests {
                 ui, focus, scroll, screen, scale, 1.0, axis_and_wheel, true, spec,
                 Id::new("W18 anonymous reviewed copy"),
             );
-            let id = Id::new(("steam-uninstall-body-touch", ctx.viewport_id()));
-            let (_, view) = ctx.data(|d| d.get_temp::<UninstallBodyTouch>(id)).unwrap().previous.unwrap();
+            let id = review_touch_key(ui, true);
+            let (_, view) = ctx.data(|d| d.get_temp::<UninstallBodyTouch>(id))
+                .and_then(|touch| touch.previous)
+                .expect("actual scoped uninstall touch geometry on this layer");
             frame = Some((result, view.body_clip, ctx.read_response(spec.confirm_id).map(|r| r.rect)));
         });
         // No renderer consumes this fixture frame; callers still inspect its shapes.
@@ -5540,7 +5546,7 @@ mod tests {
         let clipped = Rect::from_min_max(bounds.min, pos2(bounds.right(), row.top() + 1.0));
         let mut focus = Focus::default();
         for (clip, press, allowed) in [(clipped, true, false), (bounds, false, false), (bounds, true, true)] {
-            let _ = ctx.run_ui(egui::RawInput {
+            let mut out = ctx.run_ui(egui::RawInput {
                 screen_rect: Some(bounds), focused: true, ..Default::default()
             }, |ui| {
                 ui.set_clip_rect(clip);
@@ -5552,6 +5558,7 @@ mod tests {
                 assert_eq!(hit.cancel_activated, allowed);
                 assert!(!hit.confirm_activated);
             });
+            out.textures_delta.clear();
         }
     }
 
@@ -5774,7 +5781,13 @@ mod tests {
             let ctx = egui::Context::default();
             let mut focus = Focus::default();
             let mut scroll = Scroller::default();
-            for (press, active) in [(false, true), (true, false), (true, true)] {
+            // The standard review pauses geometry while inactive. Its first
+            // uncovered pass restores the actual Cancel row, never an old A.
+            // The simple Power list has its own existing active Back route.
+            for (press, active, resumed) in [
+                (false, true, false), (true, false, false), (true, true, true),
+                (false, true, false), (true, true, false),
+            ] {
                 let mut out = ctx.run_ui(
                     egui::RawInput { screen_rect: Some(screen()), ..Default::default() },
                     |ui| {
@@ -5793,7 +5806,7 @@ mod tests {
                                 active, &spec,
                             );
                             assert_eq!(focus.current, Some(spec.cancel_id));
-                            assert_eq!(outcome.cancel_activated, active && press);
+                            assert_eq!(outcome.cancel_activated, active && press && !resumed);
                             assert!(!outcome.confirm_activated && !outcome.confirm_clicked_primary);
                         }
                     },
