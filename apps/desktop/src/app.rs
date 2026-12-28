@@ -5955,31 +5955,32 @@ impl SteamApp {
                     self.client.send(Command::JoinChatGroup { group_id, chat_id, invite_code: code });
                 }
                 Action::ToggleOverlay => {
+                    use crate::overlay::ManualOverlayToggle;
+                    use crate::bigpicture::focus_arbitrator::ForegroundLayer;
+
+                    let owner = self.bigpicture.focus_arbitrator.active_game_app_id();
+                    let plan = self.overlay.plan_action_toggle(owner, self.prefs.overlay_enabled);
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                    if !self.overlay.open { crate::bigpicture::fence_recording_cover(self, true); }
-                    self.overlay.toggle();
-                    if self.overlay.open {
-                        if let Some((app_id, _)) = self.overlay.game {
-                            self.bigpicture.apply_focus_event(
-                                crate::bigpicture::focus_arbitrator::FocusEvent::OpenInGameOverlay { app_id },
-                            );
-                            self.client.send(Command::OverlayActivated {
-                                app_id,
-                                active: true,
-                                user_initiated: true,
-                            });
-                        }
-                    } else {
-                        self.bigpicture.apply_focus_event(
-                            crate::bigpicture::focus_arbitrator::FocusEvent::CloseTopOverlay,
-                        );
-                        if let Some((app_id, _)) = self.overlay.game {
-                            self.client.send(Command::OverlayActivated {
-                                app_id,
-                                active: false,
-                                user_initiated: true,
-                            });
-                        }
+                    if matches!(plan, ManualOverlayToggle::Opened(Some(_))) {
+                        crate::bigpicture::fence_recording_cover(self, true);
+                    }
+                    let restore_game_focus = match plan {
+                        ManualOverlayToggle::Closed(Some(app_id)) =>
+                            self.bigpicture.focus_arbitrator.should_restore_after_game_overlay_close(app_id),
+                        ManualOverlayToggle::Closed(None) => owner.is_none()
+                            && self.overlay.game.is_none()
+                            && self.overlay.ingame.is_none()
+                            && self.bigpicture.focus_arbitrator.active_layer() == ForegroundLayer::LauncherBase,
+                        _ => false,
+                    };
+                    let outcome = self.overlay.apply_action_toggle(plan, restore_game_focus);
+                    if let Some((app_id, active, event)) = outcome.game_transition() {
+                        self.bigpicture.apply_focus_event(event);
+                        self.client.send(Command::OverlayActivated {
+                            app_id,
+                            active,
+                            user_initiated: true,
+                        });
                     }
                 }
                 Action::ToggleSmallMode => self.prefs.small_mode = !self.prefs.small_mode,

@@ -477,6 +477,74 @@ mod menu_tests {
         assert_eq!(menu_route(Some(1), true, Some((2, true))), OtherSession);
         assert_eq!(menu_route(None, true, Some((2, true))), OtherSession);
     }
+
+    #[test]
+    fn action_toggle_noop_and_stale_cleanup_never_report_game_activation() {
+        use super::{ManualOverlayToggle::*, plan_manual_action_toggle};
+        for (open, game, enabled, session, owner, expected) in [
+            (false, None, false, None, None, Opened(None)), // explicit preview
+            (false, Some(1), false, None, Some(1), Ignored),
+            (false, Some(1), true, Some((2, true)), Some(1), Ignored),
+            (false, Some(1), true, Some((1, false)), Some(1), Ignored),
+            (false, Some(1), true, None, Some(2), Ignored),
+            (false, Some(1), true, None, None, Ignored),
+            (false, Some(0), true, None, Some(0), Ignored),
+            (false, None, true, None, Some(1), Ignored),
+            (true, None, false, None, None, Closed(None)),
+            (true, Some(1), true, Some((2, true)), Some(1), Closed(None)),
+            (true, Some(1), true, None, Some(2), Closed(None)),
+        ] {
+            let plan = plan_manual_action_toggle(open, game, enabled, session, owner);
+            assert_eq!(plan, expected);
+            let after = match plan { Opened(_) => true, Closed(_) => false, Ignored => open };
+            assert_eq!(plan.observed_transition(open, after).game_transition(), None);
+        }
+        // Neither a repeated nor a failed physical/logical transition earns a receipt.
+        assert_eq!(Opened(Some(1)).observed_transition(false, false).game_transition(), None);
+        assert_eq!(Opened(Some(1)).observed_transition(true, true).game_transition(), None);
+        assert_eq!(Closed(Some(1)).observed_transition(false, false).game_transition(), None);
+        assert_eq!(Closed(Some(1)).observed_transition(true, true).game_transition(), None);
+    }
+
+    #[test]
+    fn action_toggle_round_trip_reports_exact_owner_and_preserves_covering_layers() {
+        use super::plan_manual_action_toggle;
+        use crate::bigpicture::focus_arbitrator::{
+            FocusArbitratorState, FocusEvent, ForegroundLayer, InputRoutingTarget,
+        };
+        let app = 570;
+        let mut focus = FocusArbitratorState::new();
+        focus.apply_event(FocusEvent::GameStarted { app_id: app });
+        let mut open = false;
+        for _ in 0..2 {
+            let outcome = plan_manual_action_toggle(open, Some(app), true, None, Some(app))
+                .observed_transition(open, !open);
+            let (id, active, event) = outcome.game_transition().unwrap();
+            assert_eq!((id, active), (app, !open));
+            assert_eq!(event, if active { FocusEvent::OpenInGameOverlay { app_id: app } }
+                else { FocusEvent::CloseInGameOverlay { app_id: app } });
+            if !active { assert!(focus.should_restore_after_game_overlay_close(app)); }
+            focus.apply_event(event);
+            open = active;
+        }
+        assert_eq!(focus.active_layer(), ForegroundLayer::InGameActive { app_id: app });
+        assert_eq!(focus.routing_target(), InputRoutingTarget::RunningGame);
+
+        focus.apply_event(FocusEvent::OpenRightQam);
+        focus.apply_event(FocusEvent::OpenInGameOverlay { app_id: app });
+        focus.apply_event(FocusEvent::OpenOsk);
+        let outcome = plan_manual_action_toggle(true, Some(app), false, Some((app, true)), Some(app))
+            .observed_transition(true, false);
+        let (_, active, event) = outcome.game_transition().unwrap();
+        assert!(!active); // disabling an already open owner still allows a real close
+        assert!(!focus.should_restore_after_game_overlay_close(app));
+        focus.apply_event(event);
+        assert_eq!(focus.routing_target(), InputRoutingTarget::OskCapture);
+        focus.apply_event(FocusEvent::CloseTopOverlay);
+        assert_eq!(focus.active_layer(), ForegroundLayer::RightQam);
+        focus.apply_event(FocusEvent::CloseTopOverlay);
+        assert_eq!(focus.active_layer(), ForegroundLayer::InGameActive { app_id: app });
+    }
 }
 
 /// Snapshot the producer's exact launch identity when a Stop review opens.
@@ -1773,6 +1841,56 @@ mod w15_managed_game_hud_tests {
     }
 }
 
+/// Only a real, owner-bound manual transition may produce a game focus event.
+/// Preview and stale-surface cleanup deliberately carry no game owner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ManualOverlayToggle {
+    Ignored,
+    Opened(Option<AppId>),
+    Closed(Option<AppId>),
+}
+
+impl ManualOverlayToggle {
+    fn observed_transition(self, was_open: bool, is_open: bool) -> Self {
+        match (self, was_open, is_open) {
+            (Self::Opened(owner), false, true) => Self::Opened(owner),
+            (Self::Closed(owner), true, false) => Self::Closed(owner),
+            _ => Self::Ignored,
+        }
+    }
+
+    pub(crate) fn game_transition(self) -> Option<(AppId, bool, crate::bigpicture::focus_arbitrator::FocusEvent)> {
+        use crate::bigpicture::focus_arbitrator::FocusEvent;
+        match self {
+            Self::Opened(Some(id)) => Some((id, true, FocusEvent::OpenInGameOverlay { app_id: id })),
+            Self::Closed(Some(id)) => Some((id, false, FocusEvent::CloseInGameOverlay { app_id: id })),
+            _ => None,
+        }
+    }
+}
+
+fn plan_manual_action_toggle(
+    open: bool,
+    game: Option<AppId>,
+    enabled: bool,
+    session: Option<(AppId, bool)>,
+    focus_owner: Option<AppId>,
+) -> ManualOverlayToggle {
+    use session_isolation::ToggleDecision;
+    use ManualOverlayToggle::*;
+    let owned = game.filter(|&id| {
+        id != 0 && focus_owner == Some(id) && session.is_none_or(|(owner, _)| owner == id)
+    });
+    match session_isolation::evaluate_manual_toggle(open, game, enabled, session) {
+        // Retire even a stale open surface, but never restore/report another
+        // game's focus or synthesize a generic CloseTopOverlay.
+        ToggleDecision::Close => Closed(owned),
+        ToggleDecision::Allow if owned.is_some() => Opened(owned),
+        ToggleDecision::Allow if game.is_none() && focus_owner.is_none() => Opened(None),
+        _ => Ignored,
+    }
+}
+
 pub struct Overlay {
     pub open: bool,
     /// Keep the panels open while the standalone window is hidden on Alt+Tab.
@@ -2468,10 +2586,31 @@ impl Overlay {
             && self.ingame.is_none()
     }
 
+    pub(crate) fn plan_action_toggle(&self, focus_owner: Option<AppId>, global: bool) -> ManualOverlayToggle {
+        let session = self.ingame.as_ref().map(|s| (s.conn.app_id, s.is_alive()));
+        plan_manual_action_toggle(self.open, self.game.map(|(id, _)| id),
+            global && self.enabled, session, focus_owner)
+    }
+
+    pub(crate) fn apply_action_toggle(&mut self, plan: ManualOverlayToggle, restore_game_focus: bool) -> ManualOverlayToggle {
+        let was_open = self.open;
+        if !matches!((plan, was_open),
+            (ManualOverlayToggle::Opened(_), false) | (ManualOverlayToggle::Closed(_), true))
+        {
+            return ManualOverlayToggle::Ignored;
+        }
+        self.toggle_with_restore(restore_game_focus);
+        plan.observed_transition(was_open, self.open)
+    }
+
     pub fn toggle(&mut self) {
+        self.toggle_with_restore(true);
+    }
+
+    fn toggle_with_restore(&mut self, restore_game_focus: bool) {
         let session = self.ingame.as_ref().map(|s| (s.conn.app_id, s.is_alive()));
         match session_isolation::evaluate_manual_toggle(self.open, self.game.map(|(id, _)| id), self.enabled, session) {
-            session_isolation::ToggleDecision::Close => self.close(),
+            session_isolation::ToggleDecision::Close => self.close_with_restore(restore_game_focus),
             session_isolation::ToggleDecision::Ignore(reason) => {
                 tracing::debug!("overlay toggle ignored: {}", reason.message());
             }
@@ -2497,6 +2636,10 @@ impl Overlay {
     }
 
     fn close(&mut self) {
+        self.close_with_restore(true);
+    }
+
+    fn close_with_restore(&mut self, restore_game_focus: bool) {
         self.confirm_stop = None;
         self.show_chord_sheet = false;
         if !self.open {
@@ -2516,7 +2659,7 @@ impl Overlay {
             let overlay_addr = if any_pinned { st.overlay_addr.take() } else { None };
             st.cancel_placement();
             drop(st);
-            if !suspended && crate::hyprland::is_available() {
+            if restore_game_focus && !suspended && crate::hyprland::is_available() {
                 if let Some(addr) = self.game_hypr_addr.as_deref() {
                     match crate::hyprland::focus_game_keeping_overlay_top(addr, overlay_addr.as_deref()) {
                         Ok(()) => return,
@@ -2525,7 +2668,7 @@ impl Overlay {
                 }
             }
             #[cfg(target_arch = "aarch64")]
-            if !suspended && let Some((id, _)) = self.game.filter(|(id, _)| *id != 0)
+            if restore_game_focus && !suspended && let Some((id, _)) = self.game.filter(|(id, _)| *id != 0)
                 && std::env::var_os("SWAYSOCK").is_some_and(|v| !v.is_empty()) {
                 // The Sway matcher checks both tiled and floating containers by ID
                 // and process. If ambiguous, do not fall back to a stale native handle.
@@ -2533,7 +2676,7 @@ impl Overlay {
                 return;
             }
         }
-        if !suspended {
+        if restore_game_focus && !suspended {
             give_focus(self.game_window);
         }
     }
