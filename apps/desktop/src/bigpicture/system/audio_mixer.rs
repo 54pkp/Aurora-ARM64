@@ -195,6 +195,9 @@ pub(crate) struct PulseStreamReceipt {
     pub game: Option<u32>,
     #[serde(default)]
     pub process_pid: Option<u32>,
+    /// Only the PipeWire security property, never the client supplied PID.
+    #[serde(default)]
+    pub secure_pid: Option<u32>,
     #[serde(default)]
     pub observed_gain: bool,
     #[serde(default)]
@@ -219,6 +222,7 @@ impl PulseStreamReceipt {
             && self.serial == other.serial
             && self.game == other.game
             && self.process_pid == other.process_pid
+            && self.secure_pid == other.secure_pid
             && self.track_owner == other.track_owner
     }
 }
@@ -231,6 +235,11 @@ pub struct AppAudioStream {
     pub app_name: String,
     pub binary_name: String,
     pub app_id: Option<u32>,
+    /// Independent of receipt validity: a malformed/duplicate serial is still a
+    /// competing track. None is absent, Some(0) is an explicit invalid/conflicting
+    /// security PID, and Some(nonzero) is the observed security property.
+    #[serde(default)]
+    pub(crate) secure_pid: Option<u32>,
     #[serde(default)]
     pub(crate) pulse_receipt: Option<PulseStreamReceipt>,
     /// Per-stream volume percentage, clamped to `0..=150`.
@@ -790,17 +799,20 @@ pub fn parse_pactl_list_sink_inputs(raw: &str) -> Vec<AppAudioStream> {
             duplicate_serials.insert(serial);
         }
 
+        let trusted_pid = secure_pid.map(|pid| pid.unwrap_or(0));
         streams.push(AppAudioStream {
             stream_id: stream_id.to_string(),
             app_name: resolved_name.to_string(),
             binary_name,
             app_id,
+            secure_pid: trusted_pid,
             pulse_receipt: sink.flatten().zip(serial.flatten())
                 .map(|(sink, serial)| PulseStreamReceipt {
                     sink,
                     serial,
                     game: explicit_game.flatten(),
                     process_pid: secure_pid.unwrap_or_else(|| client_pid.flatten()),
+                    secure_pid: trusted_pid.filter(|pid| *pid != 0),
                     observed_gain: observed_volume.is_some(),
                     observed_mute: muted.flatten(),
                     track_owner: None,
@@ -2283,4 +2295,22 @@ mod w13_settings_audio_receipts {
             edit: SettingsAudioEdit::Gain { was: 30, to: 31, muted: true } };
         assert!(request.command_if_fresh(&snap).is_none());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn w33_shortcut_security_pid_is_not_the_client_pid_and_survives_invalid_receipts() {
+    let input = |id, props: &str| format!("Sink Input #{id}\nSink: 9\nMute: no\nVolume: mono: 0 / 38% / 0 dB\nProperties:\n{props}");
+    let rows = parse_pactl_list_sink_inputs(&format!("{}{}{}",
+        input(1, "\t\tapplication.process.id = \"19\"\n\t\tobject.serial = \"74\"\n"),
+        input(2, "\t\tapplication.process.id = \"20\"\n\t\tpipewire.sec.pid = \"21\"\n"),
+        input(3, "\t\tpipewire.sec.pid = \"19\"\n\t\tpipewire.sec.pid = \"21\"\n\t\tobject.serial = \"76\"\n")));
+    assert_eq!(rows[0].secure_pid, None);
+    assert_eq!(rows[0].pulse_receipt.unwrap().process_pid, Some(19));
+    assert_eq!(rows[0].pulse_receipt.unwrap().secure_pid, None);
+    assert_eq!(rows[1].secure_pid, Some(21));
+    assert!(rows[1].pulse_receipt.is_none());
+    assert_eq!(rows[2].secure_pid, Some(0));
+    assert_eq!(rows[2].pulse_receipt.unwrap().secure_pid, None);
+    assert_eq!(rows[2].pulse_receipt.unwrap().process_pid, None);
 }

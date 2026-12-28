@@ -10,6 +10,75 @@ use model::{AppId, Family, FamilyPlayingMember, FamilyRole, FamilyRunningApp, Fa
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{Hash, Hasher};
 
+/// The actor's own connection-local negative evidence. Only actual family
+/// events feed this reducer, never UI state, local credentials, or a guessed
+/// reservation. The sparse State holds only the family fields and exact
+/// transport identity; reuse the same reducer/inspect rules as the UI.
+#[derive(Clone, Default)]
+pub(crate) struct FamilyLaunchSnapshot(std::sync::Arc<std::sync::Mutex<State>>);
+
+impl FamilyLaunchSnapshot {
+    pub(crate) fn connected(owner: SteamId, epoch: u64) -> Self {
+        if owner == 0 || epoch == 0 { return Self::default(); }
+        let mut state = State::default();
+        state.steam_id = owner;
+        state.launch_epoch = epoch;
+        state.phase = Phase::LoggedIn;
+        state.link = crate::Link::Online;
+        state.account = "family-actor".into();
+        // This is a local incarnation marker, not an inventory grant.
+        state.inventory_access = Some(std::sync::Arc::new(()));
+        Self(std::sync::Arc::new(std::sync::Mutex::new(state)))
+    }
+
+    pub(crate) fn retire(&self) {
+        if let Ok(mut state) = self.0.lock() { *state = State::default(); }
+    }
+
+    pub(crate) fn observe(&self, event: &crate::Event) {
+        if !matches!(event, crate::Event::Family { .. } | crate::Event::FamilyRunningApps { .. }
+            | crate::Event::FamilyAction(_) | crate::Event::PreferredCopyChanged { .. }) { return; }
+        if let Ok(mut state) = self.0.lock() { state.apply(event); }
+    }
+
+    /// Wrap only the existing family login event source. Reconnection replaces
+    /// the whole snapshot and revokes the old sink; a late retired clone
+    /// cannot populate the replacement. Never hold a mutex while forwarding.
+    pub(crate) fn sink(&self, output: &crate::Sink) -> crate::Sink {
+        let snapshot = self.clone();
+        let output = output.clone();
+        std::sync::Arc::new(move |event| { snapshot.observe(&event); output(event); })
+    }
+
+    /// An already queued online launch worker must not use a retired
+    /// connection, including a same-account reconnect. A live unknown
+    /// family catalogue is still not evidence of busy.
+    pub(crate) fn worker_block_reason(&self, owner: SteamId, epoch: u64, app_id: AppId) -> Option<&'static str> {
+        let Ok(state) = self.0.lock() else { return Some("Game is unavailable"); };
+        if owner == 0 || epoch == 0 || state.steam_id != owner || state.launch_epoch != epoch || !state.online() {
+            return Some("Game is unavailable");
+        }
+        match inspect(&state, app_id).conflict() {
+            Some(LenderConflict::AllCopiesInUse { .. }) => Some("All family copies in use"),
+            Some(LenderConflict::PreferredLenderBusy { .. }) => Some("Preferred copy in use"),
+            _ => None,
+        }
+    }
+
+    /// Unknown remains unknown; only a proven busy exact personal/preferred
+    /// copy or all copies busy can deny. No other copy is selected here.
+    pub(crate) fn block_reason(&self, owner: SteamId, epoch: u64, app_id: AppId) -> Option<&'static str> {
+        let state = self.0.lock().ok()?;
+        if owner == 0 || epoch == 0 || app_id == 0 || state.steam_id != owner || state.launch_epoch != epoch {
+            return None;
+        }
+        match inspect(&state, app_id).conflict()? {
+            LenderConflict::AllCopiesInUse { .. } => Some("All family copies in use"),
+            LenderConflict::PreferredLenderBusy { .. } => Some("Preferred copy in use"),
+        }
+    }
+}
+
 /// Connection-scoped snapshot of currently running apps inside one Steam Family.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunningSnapshot {
@@ -807,6 +876,43 @@ mod tests {
 
     fn connect(s: &mut State, owner: SteamId) {
         s.apply(&Event::InventoryAccess { owner, key: std::sync::Arc::new(()) });
+    }
+
+    #[test]
+    fn w33_actor_family_late_busy_rechecks_and_old_transport_cannot_authorize_worker() {
+        let shared = SharedApp { app_id: 42, owners: vec![8, 9], ..Default::default() };
+        let family = make_family(5, &[7, 8, 9], vec![shared], vec![(42, 8)]);
+        let current = FamilyLaunchSnapshot::connected(7, 11);
+        let old_clone = current.clone();
+        let report = |owner, group, playing_members| Event::FamilyRunningApps { steam_id: owner, family_id: group,
+            apps: vec![FamilyRunningApp { app_id: 42, playing_members }] };
+        current.observe(&Event::Family { steam_id: 7, result: Ok(family.clone()) });
+        current.observe(&report(7, 5, vec![]));
+        assert_eq!(current.block_reason(7, 11, 42), None); // initial Play
+        let busy = vec![FamilyPlayingMember { member: 8, owner: 8 }];
+        current.observe(&report(8, 5, busy.clone())); // wrong viewer
+        current.observe(&report(7, 99, busy.clone())); // wrong family
+        assert_eq!(current.block_reason(7, 11, 42), None);
+        current.observe(&report(7, 5, busy.clone())); // while cloud held
+        assert_eq!(current.block_reason(7, 11, 42), Some("Preferred copy in use"));
+        assert_eq!(current.worker_block_reason(7, 11, 42), Some("Preferred copy in use"));
+        assert_eq!(current.block_reason(7, 11, 100), None);
+        // No implicit borrowing another free copy. A genuine new clear row
+        // removes the negative; a further occupied row vetoes at final spawn.
+        current.observe(&report(7, 5, vec![]));
+        assert_eq!(current.block_reason(7, 11, 42), None);
+        current.observe(&report(7, 5, vec![
+            FamilyPlayingMember { member: 8, owner: 8 }, FamilyPlayingMember { member: 9, owner: 9 }
+        ]));
+        assert_eq!(current.block_reason(7, 11, 42), Some("All family copies in use"));
+        current.retire();
+        let replacement = FamilyLaunchSnapshot::connected(7, 12);
+        old_clone.observe(&Event::Family { steam_id: 7, result: Ok(family) });
+        old_clone.observe(&report(7, 5, busy)); // late worker
+        assert_eq!(replacement.block_reason(7, 12, 42), None);
+        assert_eq!(old_clone.block_reason(7, 11, 42), None);
+        assert!(old_clone.worker_block_reason(7, 11, 42).is_some());
+        assert_eq!(replacement.worker_block_reason(7, 12, 42), None);
     }
 
     #[test]

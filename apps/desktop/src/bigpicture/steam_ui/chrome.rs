@@ -1815,6 +1815,26 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         (search_focused || (page == Page::Search && bp.search_osk_open)) && !suppressed;
     let reduced_motion = paint::is_reduced_motion_ctx(ui.ctx());
     if page == Page::Search && !suppressed {
+        if page == route_page && bp.search_osk_open && appearance.expanded_search
+            && bp.active && !bp.in_game()
+        {
+            use super::super::osk::{LauncherCaretField, LauncherCaretScope};
+            let scope = LauncherCaretScope {
+                field: LauncherCaretField::Search,
+                owner: f.app.state.steam_id,
+                login_epoch: f.app.state.launch_epoch,
+                visit: bp.page_focus_epoch,
+            };
+            let rect = paint_layout.search_rect;
+            let scale = paint_layout.status_unit;
+            let clip = expanded_search_editor_clip(ui.painter(), rect, scale);
+            // Parent chrome remains disabled: this one path only moves the
+            // existing ordinary editor's caret, and never invokes top_search_hit.
+            if let Some(at) = bp.osk.launcher_caret_release(ui, scope, &bp.query, clip, scale, f.now) {
+                let caret = expanded_search_editor_caret(ui.painter(), rect, scale, &bp.query, bp.osk.caret, at);
+                bp.osk.apply_launcher_caret(ui.ctx(), caret);
+            }
+        }
         appearance.search_page_input = true;
         appearance.search_has_query = !bp.query.is_empty();
         appearance.search_caret = bp.osk.caret;

@@ -1,0 +1,160 @@
+// Shared pure scalar/cluster caret math for live OSK and both chrome paint roots.
+use egui::Pos2;
+
+// Keep the public cursor in scalar coordinates (egui/owner contracts), but
+// treat common composed clusters as indivisible. Full UAX #29 needs a direct
+// Unicode segmentation dependency; this patch intentionally changes no manifest.
+pub(crate) fn osk_cluster_spans(text: &str) -> Vec<(usize, usize)> {
+    fn extend(c: char) -> bool {
+        matches!(c as u32,
+            0x0300..=0x036f | 0x0483..=0x0489 | 0x0591..=0x05bd | 0x05bf |
+            0x05c1..=0x05c2 | 0x05c4..=0x05c5 | 0x0610..=0x061a |
+            0x064b..=0x065f | 0x0670 | 0x06d6..=0x06ed |
+            0x1ab0..=0x1aff | 0x1dc0..=0x1dff | 0x20d0..=0x20ff |
+            0xfe00..=0xfe0f | 0xfe20..=0xfe2f | 0x1f3fb..=0x1f3ff |
+            0xe0020..=0xe007f | 0xe0100..=0xe01ef)
+    }
+    fn regional(c: char) -> bool { matches!(c as u32, 0x1f1e6..=0x1f1ff) }
+    // Retain the existing common pictograph coverage, including the two
+    // newer head-shake sequence arrows (U+2194/U+2195). RI and modifiers
+    // have their own rules, and are not standalone pictograph prefixes.
+    fn pictographic(c: char) -> bool {
+        !extend(c) && !regional(c)
+            && matches!(c as u32, 0x2194..=0x2195 | 0x2300..=0x27ff | 0x1f000..=0x1faff)
+    }
+    let mut spans = Vec::new();
+    let mut start = 0;
+    let mut count = 0;
+    let mut prior: Option<char> = None;
+    let mut ri = 0usize;
+    // GB11 shape for the supported subset: pictograph Extend* ZWJ
+    // pictograph. The joiner alone is not proof of a pictographic prefix.
+    // A+ZWJ+emoji must not eat the ordinary A when deleting the emoji.
+    let mut pictograph_prefix = false;
+    let mut pictograph_zwj = false;
+    for (i, c) in text.chars().enumerate() {
+        let joins = prior.is_some_and(|p| {
+            (p == '\r' && c == '\n')
+                || (!p.is_control() && !c.is_control()
+                    && (extend(c) || c == '\u{200d}' || (p == '\u{200d}' && pictograph_zwj && pictographic(c))
+                        || (regional(p) && regional(c) && ri % 2 == 1)))
+        });
+        if i > 0 && !joins {
+            spans.push((start, i));
+            start = i;
+            pictograph_prefix = false;
+        }
+        if c == '\u{200d}' {
+            pictograph_zwj = pictograph_prefix;
+            pictograph_prefix = false;
+        } else {
+            pictograph_zwj = false;
+            if !extend(c) {
+                pictograph_prefix = pictographic(c);
+            }
+        }
+        ri = if regional(c) { ri + 1 } else { 0 };
+        prior = Some(c);
+        count = i + 1;
+    }
+    if count > 0 { spans.push((start, count)); }
+    spans
+}
+
+pub(crate) fn osk_cluster(text: &str, caret: usize, before: bool) -> Option<(usize, usize)> {
+    let caret = caret.min(text.chars().count());
+    osk_cluster_spans(text).into_iter().find(|&(start, end)| {
+        if before { start < caret && caret <= end } else { start <= caret && caret < end }
+    })
+}
+
+pub(crate) fn osk_snap_caret(text: &str, caret: usize) -> usize {
+    let caret = caret.min(text.chars().count());
+    osk_cluster(text, caret, false)
+        .filter(|&(start, _)| start < caret).map_or(caret, |(_, end)| end)
+}
+
+/// Invert the live galley positions in the same Unicode scalar coordinate
+/// space as the existing OSK editor. A combining/emoji cluster is one stop.
+pub(crate) fn launcher_caret_from_paint(
+    text: &str, galley: &egui::Galley, origin: Pos2, at: Pos2,
+) -> usize {
+    let rel = at - origin;
+    // The vendored Galley returns a typed Unicode scalar CharIndex, not a byte
+    // offset. Convert once at the editor boundary, preserving scalar clamping.
+    let scalar = usize::from(galley.cursor_from_pos(rel).index).min(text.chars().count());
+    if let Some((start, end)) = osk_cluster(text, scalar, false)
+        && start < scalar
+    {
+        let x = |index| galley.pos_from_cursor(egui::text::CCursor::new(index)).min.x;
+        if (rel.x - x(start)).abs() <= (rel.x - x(end)).abs() { start } else { end }
+    } else {
+        scalar
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn w33_shared_launcher_caret_reads_multibyte_scalar_not_byte_offsets() {
+        let context = egui::Context::default();
+        let _ = context.run_ui(egui::RawInput::default(), |ui| {
+            let text = "\u{00e9}X\u{00f6}Y";
+            assert_eq!(text.len(), 6);
+            assert_eq!(text.chars().count(), 4);
+            let galley = ui.painter().layout_no_wrap(
+                text.to_owned(), egui::FontId::proportional(18.0), egui::Color32::WHITE,
+            );
+            let origin = egui::pos2(-30.0, 17.0);
+            let y = origin.y + galley.size().y * 0.5;
+            for scalar in 0..=text.chars().count() {
+                let x = origin.x + galley.pos_from_cursor(egui::text::CCursor::new(scalar)).min.x;
+                let at = egui::pos2(x, y);
+                assert_eq!(usize::from(galley.cursor_from_pos(at - origin).index), scalar);
+                assert_eq!(launcher_caret_from_paint(text, &galley, origin, at), scalar);
+            }
+            assert_eq!(launcher_caret_from_paint(text, &galley, origin, egui::pos2(origin.x - 50.0, y)), 0);
+            assert_eq!(launcher_caret_from_paint(text, &galley, origin,
+                egui::pos2(origin.x + galley.size().x + 50.0, y)), 4);
+        });
+    }
+
+    #[test]
+    fn w33_shared_launcher_caret_keeps_scalar_cluster_stops() {
+        let context = egui::Context::default();
+        let _ = context.run_ui(egui::RawInput::default(), |ui| {
+            for arrow in ['\u{2194}', '\u{2195}'] {
+                let text = format!("A\u{301}\u{1f642}\u{200d}{arrow}\u{fe0f}\u{6587}\u{1f1fa}\u{1f1f8}Z");
+                let spans = [(0, 2), (2, 6), (6, 7), (7, 9), (9, 10)];
+                let stops = [0, 2, 6, 7, 9, 10];
+                assert_eq!(osk_cluster_spans(&text), spans);
+                for (start, end) in spans {
+                    assert_eq!(osk_cluster(&text, start, false), Some((start, end)));
+                    assert_eq!(osk_cluster(&text, end, true), Some((start, end)));
+                    for inside in start + 1..end {
+                        assert_eq!(osk_snap_caret(&text, inside), end);
+                    }
+                }
+                for scale in [1.0, 1.25, 1.42, 1.5] {
+                    let galley = ui.painter().layout_no_wrap(
+                        text.clone(), egui::FontId::proportional(18.0 * scale), egui::Color32::WHITE,
+                    );
+                    // Real horizontally scrolled origin; cursor offsets are scalar,
+                    // not byte offsets or positions of a separately measured string.
+                    let origin = egui::pos2(-40.0 * scale, 12.0);
+                    let y = origin.y + galley.size().y * 0.5;
+                    for scalar in 0..=text.chars().count() {
+                        let x = origin.x + galley.pos_from_cursor(egui::text::CCursor::new(scalar)).min.x;
+                        let caret = launcher_caret_from_paint(&text, &galley, origin, egui::pos2(x, y));
+                        assert!(stops.contains(&caret), "painted caret split a composed cluster");
+                    }
+                    assert_eq!(launcher_caret_from_paint(&text, &galley, origin, egui::pos2(origin.x - 50.0, y)), 0);
+                    assert_eq!(launcher_caret_from_paint(&text, &galley, origin,
+                        egui::pos2(origin.x + galley.size().x + 50.0, y)), text.chars().count());
+                }
+            }
+        });
+    }
+}

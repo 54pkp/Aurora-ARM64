@@ -855,6 +855,458 @@ pub fn verify(steam_root: &Path, game: &InstalledGame, progress: &Progress) -> V
     report
 }
 
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, PartialEq, Eq)]
+struct UninstallCopy {
+    owner: u64,
+    login: u64,
+    app: AppId,
+    library: PathBuf,
+    dir: PathBuf,
+    updated: Option<u64>,
+}
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl UninstallCopy {
+    fn at(owner: u64, login: u64, game: &InstalledGame) -> Self {
+        Self { owner, login, app: game.app_id, library: game.library.clone(),
+            dir: game.install_dir.clone(), updated: game.last_updated }
+    }
+    fn permits<V: Eq>(&self, current: &Self, original: &V, observed: Option<&V>, stopped: bool) -> bool {
+        !stopped && self.owner != 0 && self.app != 0 && self == current && observed == Some(original)
+    }
+}
+
+// The destructive pass never inherits authorization from the enumeration pass.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn reviewed_inventory_then_apply<P>(
+    guard: impl Fn() -> Result<(),String>, inventory: impl FnOnce() -> Result<P,String>,
+    apply: impl FnOnce(P) -> Result<(),String>,
+) -> Result<(),String> {
+    guard()?;
+    let plan = inventory()?;
+    guard()?;
+    apply(plan)
+}
+
+/// Shared by all clones of the one original review. Retirement must remain
+/// observable after worker admission, without changing an already committed
+/// physical result into a cancellation.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+struct UninstallReviewState(std::sync::atomic::AtomicU8);
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl UninstallReviewState {
+    const OPEN: u8 = 0;
+    const RUNNING: u8 = 1;
+    const RETIRED: u8 = 2;
+    const COMMITTED: u8 = 3;
+
+    fn new() -> Self {
+        Self(std::sync::atomic::AtomicU8::new(Self::OPEN))
+    }
+
+    fn is_open(&self) -> bool {
+        self.0.load(Ordering::Acquire) == Self::OPEN
+    }
+
+    fn begin(&self) -> bool {
+        self.0.compare_exchange(Self::OPEN, Self::RUNNING, Ordering::AcqRel, Ordering::Acquire).is_ok()
+    }
+
+    fn is_running(&self) -> bool {
+        self.0.load(Ordering::Acquire) == Self::RUNNING
+    }
+
+    fn revoke(&self) {
+        let _ = self.0.fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+            matches!(state, Self::OPEN | Self::RUNNING).then_some(Self::RETIRED)
+        });
+    }
+
+    /// The only caller has already removed the original tree and manifest.
+    /// A retirement racing the end of that syscall cannot undo its result.
+    fn mark_committed(&self) {
+        self.0.store(Self::COMMITTED, Ordering::Release);
+    }
+
+    fn is_committed(&self) -> bool {
+        self.0.load(Ordering::Acquire) == Self::COMMITTED
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub use reviewed_uninstall::{UninstallReview, uninstall_reviewed};
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+mod reviewed_uninstall {
+    use super::*;
+    use crate::odin_storage::{CheckedLibrary, GameTarget, LibraryId};
+    use rustix::fs::{AtFlags, Mode, OFlags, RenameFlags, ResolveFlags, mkdirat, openat2, renameat_with, unlinkat};
+    use std::ffi::{OsStr, OsString};
+    use std::fs::File;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{FileExt, MetadataExt};
+    use std::sync::Arc;
+
+    const CHANGED: &str = "The selected installation changed. Recheck storage.";
+    fn err<E: std::fmt::Display>(e: E) -> String { e.to_string() }
+    fn changed() -> String { CHANGED.into() }
+    fn fdpath(f: &File) -> PathBuf { PathBuf::from(format!("/proc/self/fd/{}", f.as_raw_fd())) }
+    fn child(parent: &File, name: &OsStr, flags: OFlags) -> Result<File, String> {
+        if !matches!((Path::new(name).components().next(), Path::new(name).components().count()),
+            (Some(Component::Normal(n)), 1) if n == name) { return Err(changed()); }
+        Ok(openat2(parent, name, flags | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::empty(), ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV)
+            .map_err(err)?.into())
+    }
+    fn identity(m: &fs::Metadata) -> (u64, u64) { (m.dev(), m.ino()) }
+    fn at(parent: &File, name: &OsStr, expected: &File) -> Result<(), String> {
+        let live = child(parent, name, OFlags::PATH)?;
+        if identity(&expected.metadata().map_err(err)?) == identity(&live.metadata().map_err(err)?) {
+            Ok(())
+        } else { Err(changed()) }
+    }
+    fn move_new(from: &File, src: &OsStr, to: &File, dst: &OsStr) -> Result<(), String> {
+        renameat_with(from, src, to, dst, RenameFlags::NOREPLACE).map_err(err)
+    }
+    fn absent(parent: &File, name: &OsStr) -> bool {
+        fs::symlink_metadata(fdpath(parent).join(name)).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    }
+    fn manifest(file: &File, app: AppId, folder: &str) -> Result<[u8; 32], String> {
+        let m = file.metadata().map_err(err)?;
+        if !m.is_file() || !(1..=4*1024*1024).contains(&m.len()) { return Err(changed()); }
+        let mut bytes = vec![0; m.len() as usize];
+        file.read_exact_at(&mut bytes, 0).map_err(err)?;
+        let doc = vdf::parse(std::str::from_utf8(&bytes).map_err(err)?).map_err(err)?;
+        let state = selected_app_state(&doc, app, folder).ok_or_else(changed)?;
+        if manifest_has_music_config(state) || !matches!(InstallState::from_flags(
+            state.u64("StateFlags").ok_or_else(changed)?), InstallState::Installed | InstallState::UpdateRequired) {
+            return Err(changed());
+        }
+        if file.metadata().map_err(err)?.len() != m.len() { return Err(changed()); }
+        Ok(Sha256::digest(&bytes).into())
+    }
+
+    struct Anchors {
+        copy: UninstallCopy, volume: LibraryId, pin: CheckedLibrary, dir: File, acf: File,
+        digest: [u8; 32], folder: String, name: String, state: UninstallReviewState,
+    }
+    /// Clones share one grant and its revocation. Not serializable.
+    #[derive(Clone)]
+    pub struct UninstallReview(Arc<Anchors>);
+    impl UninstallReview {
+        pub fn capture(owner: u64, login: u64, game: &InstalledGame, volume: &LibraryId) -> Result<Self, String> {
+            if owner == 0 || game.app_id == 0 || game.library != volume.root()
+                || !matches!(game.state, InstallState::Installed | InstallState::UpdateRequired) {
+                return Err(changed());
+            }
+            ensure_not_soundtrack(game, false, "uninstall")?;
+            ensure_safe_input_path(&game.library, "source library")?;
+            ensure_safe_input_path(&game.install_dir, "install folder")?;
+            crate::validate_common_child(&game.library.join("steamapps/common"), &game.install_dir)?;
+            let folder = game.install_dir.file_name().and_then(OsStr::to_str).ok_or_else(changed)?;
+            let pin = volume.uninstall_pin(None).map_err(err)?;
+            let dir = pin.check_game(folder, GameTarget::Existing).map_err(err)?.ok_or_else(changed)?;
+            let name = format!("appmanifest_{}.acf", game.app_id);
+            let acf = child(pin.steamapps(), name.as_ref(), OFlags::RDONLY | OFlags::NONBLOCK)?;
+            let digest = manifest(&acf, game.app_id, folder)?;
+            let review = Self(Arc::new(Anchors { copy: UninstallCopy::at(owner,login,game),
+                volume: volume.clone(), pin, dir, acf, digest, folder: folder.to_owned(), name,
+                state: UninstallReviewState::new() }));
+            review.0.live_names()?;
+            Ok(review)
+        }
+        pub fn revoke(&self) { self.0.state.revoke(); }
+        pub fn matches(&self, owner: u64, login: u64, game: &InstalledGame) -> bool {
+            let a = &self.0;
+            if !a.state.is_open() { return false; }
+            let known = crate::odin_storage::scanned_library(&game.library);
+            a.copy.permits(&UninstallCopy::at(owner,login,game), &a.volume, known.as_ref().ok(),
+                !a.state.is_open())
+                && matches!(game.state, InstallState::Installed | InstallState::UpdateRequired)
+                && a.live_names().is_ok()
+        }
+    }
+    impl Anchors {
+        fn mounted(&self) -> Result<(), String> {
+            self.volume.uninstall_pin(Some(&self.pin)).map(|_| ()).map_err(err)
+        }
+        fn common(&self) -> Result<&File, String> { self.pin.common().ok_or_else(changed) }
+        fn acf_ok(&self) -> Result<(), String> {
+            if manifest(&self.acf,self.copy.app,&self.folder)? == self.digest { Ok(()) } else { Err(changed()) }
+        }
+        fn live_names(&self) -> Result<(), String> {
+            self.mounted()?;
+            at(self.common()?, self.folder.as_ref(), &self.dir)?;
+            at(self.pin.steamapps(), self.name.as_ref(), &self.acf)?;
+            self.acf_ok()
+        }
+    }
+
+    // Enumerate only from the opened game. Pin one directory per recursion level;
+    // do not keep a descriptor per installed asset. Recheck each planned entry
+    // before isolating it, never sweep unenumerated newcomers at the end.
+    struct Entry {
+        name: OsString, id: (u64,u64), size: u64, dir: bool, children: Vec<Entry>,
+    }
+    fn inventory(parent: &File, depth: usize, total: &mut u64, count: &mut usize, check: &impl Fn() -> Result<(),String>)
+        -> Result<Vec<Entry>,String> {
+        if depth > 128 { return Err(changed()); }
+        check()?;
+        let mut list = Vec::new();
+        for item in fs::read_dir(fdpath(parent)).map_err(err)? {
+            let name = item.map_err(err)?.file_name();
+            *count = count.checked_add(1).filter(|n| *n <= 2_000_000).ok_or_else(changed)?;
+            let file = child(parent, &name, OFlags::PATH)?;
+            let m = file.metadata().map_err(err)?;
+            if !(m.is_dir() || m.is_file() || m.file_type().is_symlink()) { return Err(changed()); }
+            let size = if m.is_file() {m.len()} else {0};
+            *total = total.checked_add(size).ok_or_else(changed)?;
+            let children = if m.is_dir() { inventory(&file,depth+1,total,count,check)? } else { Vec::new() };
+            list.push(Entry{name,id:identity(&m),size,dir:m.is_dir(),children});
+        }
+        Ok(list)
+    }
+    fn purge(parent: &File, plan: &[Entry], stage: &File, progress: &Progress,
+        guard: &impl Fn() -> Result<(),String>, recovery_guard: &impl Fn() -> Result<(),String>,
+        authorized: &impl Fn() -> Result<(),String>) -> Result<(),String> {
+        let item = OsStr::new("entry");
+        for e in plan {
+            guard()?;
+            let file = child(parent,&e.name,OFlags::PATH)?;
+            let meta = file.metadata().map_err(err)?;
+            if identity(&meta) != e.id || meta.is_dir()!=e.dir || (meta.is_file() && meta.len()!=e.size) { return Err(changed()); }
+            if e.dir { purge(&file,&e.children,stage,progress,guard,recovery_guard,authorized)?; }
+            guard()?;
+            authorized()?;
+            move_new(parent,&e.name,stage,item)?;
+            let finish = (|| {
+                guard()?;
+                at(stage,item,&file)?;
+                authorized()?;
+                unlinkat(stage,item,if e.dir {AtFlags::REMOVEDIR} else {AtFlags::empty()}).map_err(err)
+            })();
+            if let Err(e1) = finish {
+                // A replacement or inaccessible volume is retained, not unlinked,
+                // and rollback may never overwrite a new name in the parent.
+                if recovery_guard().is_ok() && at(stage,item,&file).is_ok() {
+                    move_new(stage,item,parent,&e.name)?;
+                }
+                return Err(e1);
+            }
+            progress.done_bytes.fetch_add(e.size, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    pub fn uninstall_reviewed(game: &InstalledGame, progress: &Progress, review: &UninstallReview) -> Result<(),String> {
+        let a = &review.0;
+        if progress.cancel.load(Ordering::Acquire) || !review.matches(a.copy.owner,a.copy.login,game)
+            || !a.state.begin() {
+            return Err(changed());
+        }
+        // This grant was consumed even when preflight fails. Check it again
+        // after non-mutating validation, immediately before each mutation.
+        let authorized = || {
+            if progress.cancel.load(Ordering::Acquire) || !a.state.is_running() {
+                return Err("Operation cancelled.".to_owned());
+            }
+            Ok(())
+        };
+        let active = || { authorized()?; a.mounted() };
+        active()?;
+        a.live_names()?;
+        let apps = a.pin.steamapps();
+        let common = a.common()?;
+        retirement_claims(&fdpath(apps),game.app_id,&a.folder)?;
+        let tmp = format!(".aurora-uninstall-{}-{}",game.app_id,next_temp_tag());
+        let tmp = OsStr::new(&tmp);
+        active()?;
+        authorized()?;
+        mkdirat(apps,tmp,Mode::from_bits_truncate(0o700)).map_err(err)?;
+        let stage = child(apps,tmp,OFlags::RDONLY | OFlags::DIRECTORY)?;
+        let acf = OsStr::new("manifest.acf");
+        let tree = OsStr::new("game");
+        let original_acf = OsStr::new(&a.name);
+        let original_tree = OsStr::new(&a.folder);
+        let recovery = || { a.mounted()?; at(apps,tmp,&stage) };
+        let guard = || {
+            active()?; at(apps,tmp,&stage)?;
+            at(&stage,acf,&a.acf)?; at(&stage,tree,&a.dir)?;
+            if !absent(apps,original_acf) || !absent(common,original_tree) {return Err(changed());}
+            Ok(())
+        };
+        let mut moved_acf = false;
+        let mut moved_tree = false;
+        let mut removed_tree = false;
+        let outcome = (|| {
+            active()?; at(apps,tmp,&stage)?; a.live_names()?;
+            authorized()?;
+            move_new(apps,original_acf,&stage,acf)?;
+            moved_acf = true;
+            active()?; at(apps,tmp,&stage)?; at(&stage,acf,&a.acf)?; a.acf_ok()?;
+            at(common,original_tree,&a.dir)?;
+            retirement_claims(&fdpath(apps),game.app_id,&a.folder)?;
+            authorized()?;
+            move_new(common,original_tree,&stage,tree)?;
+            moved_tree = true;
+            super::reviewed_inventory_then_apply(&guard, || {
+                let mut total = 0; let mut count = 0;
+                let plan = inventory(&a.dir,0,&mut total,&mut count,&active)?;
+                progress.total_bytes.store(total.max(1),Ordering::Release);
+                Ok(plan)
+            }, |plan| {
+                a.acf_ok()?;
+                retirement_claims(&fdpath(apps),game.app_id,&a.folder)?;
+                purge(&a.dir,&plan,&stage,progress,&guard,&recovery,&authorized)
+            })?;
+            guard()?;
+            // REMOVEDIR must fail on any unenumerated addition.
+            authorized()?;
+            unlinkat(&stage,tree,AtFlags::REMOVEDIR).map_err(err)?;
+            moved_tree = false; removed_tree = true;
+            active()?; recovery()?; at(&stage,acf,&a.acf)?; a.acf_ok()?;
+            if !absent(apps,original_acf) || !absent(common,original_tree) {return Err(changed());}
+            authorized()?;
+            unlinkat(&stage,acf,AtFlags::empty()).map_err(err)?;
+            moved_acf = false;
+            a.state.mark_committed();
+            // Only the already-created, pinned empty stage remains. This
+            // cleanup uses the same identity and mount guard as rollback.
+            recovery()?;
+            unlinkat(apps,tmp,AtFlags::REMOVEDIR).map_err(err)
+        })();
+        if let Err(reason) = outcome {
+            // An unmounted/replaced library is never an acceptable rollback
+            // destination. Leave recovery bytes on the ORIGINAL medium.
+            let r = (|| {
+                recovery()?;
+                if moved_tree {
+                    at(&stage,tree,&a.dir)?;
+                    move_new(&stage,tree,common,original_tree)?;
+                }
+                if moved_acf {
+                    if removed_tree { return Err(changed()); }
+                    recovery()?; at(&stage,acf,&a.acf)?;
+                    move_new(&stage,acf,apps,original_acf)?;
+                }
+                recovery()?;
+                unlinkat(apps,tmp,AtFlags::REMOVEDIR).map_err(err)
+            })();
+            if a.state.is_committed() {
+                return if r.is_ok() { Ok(()) } else {
+                    Err(format!("The game and manifest were removed, but temporary cleanup failed: {reason} Recovery: {}",
+                        game.library.join("steamapps").join(tmp).display()))
+                };
+            }
+            return if r.is_err() { Err(format!("{reason} Recovery: {}",game.library.join("steamapps").join(tmp).display())) }
+                else { Err(reason) };
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w33_m409_admitted_original_review_remains_revocable_at_apply_gate() {
+    use std::cell::Cell;
+    use std::sync::Arc;
+
+    let original = Arc::new(UninstallReviewState::new());
+    let worker = original.clone();
+    let apply_calls = Cell::new(0);
+    assert!(worker.is_open());
+    assert!(worker.begin());
+    assert!(worker.is_running());
+    let result = reviewed_inventory_then_apply(
+        || worker.is_running().then_some(()).ok_or_else(|| "retired".to_owned()),
+        || {
+            // The UI retires the same review during read-only staging, after
+            // admission but before its production apply guard.
+            original.revoke();
+            Ok("in-memory entry")
+        },
+        |_| {
+            apply_calls.set(apply_calls.get() + 1);
+            Ok(())
+        },
+    );
+    assert_eq!(result, Err("retired".to_owned()));
+    assert_eq!(apply_calls.get(), 0);
+    assert!(!worker.begin());
+
+    let next_review = UninstallReviewState::new();
+    assert!(next_review.begin());
+    assert!(next_review.is_running());
+}
+
+#[cfg(test)]
+#[test]
+fn w33_m409_completed_original_review_is_not_relabelled_as_retired() {
+    use std::sync::Arc;
+
+    for retire_while_final_operation_is_in_flight in [false, true] {
+        let original = Arc::new(UninstallReviewState::new());
+        let worker = original.clone();
+        assert!(worker.begin());
+        assert!(worker.is_running());
+        if retire_while_final_operation_is_in_flight {
+            original.revoke();
+            assert!(!worker.is_running());
+        }
+        // Model a successful final operation which had already passed its
+        // live guard. This is an outcome receipt, not another authorization.
+        worker.mark_committed();
+        original.revoke();
+        assert!(worker.is_committed());
+        assert!(!worker.is_running());
+        assert!(!worker.begin());
+    }
+
+    let queued = UninstallReviewState::new();
+    queued.revoke();
+    assert!(!queued.begin());
+    assert!(!queued.is_committed());
+}
+
+#[cfg(test)]
+#[test]
+fn w33_reviewed_uninstall_keeps_the_original_volume_at_every_boundary() {
+    // No filesystem, fixture directories or workers; the swap changes only a
+    // memory token. The same AppID, name and path deliberately remain unchanged.
+    let key = UninstallCopy { owner: 7,login: 10,app: 91, library:"library".into(),
+        dir:"library/steamapps/common/fixture".into(),updated:Some(11) };
+    let a = 10u64; let b = 20u64;
+    for swap in 0..=3 { // confirm / before worker / after enumeration / no swap
+        let mut operations = Vec::new();
+        for phase in 0..3 {
+            let observed = if phase >= swap {&b} else {&a};
+            if !key.permits(&key,&a,Some(observed),false) {break;}
+            if phase == 2 { operations.push(*observed); }
+        }
+        assert_eq!(operations,if swap==3 {vec![a]} else {vec![]});
+    }
+    use std::cell::{Cell,RefCell};
+    for (before, during, cancel) in [(a,a,false),(b,b,false),(a,b,false),(a,a,true)] {
+        let volume = Cell::new(before);
+        let stop = Cell::new(false);
+        let writes = RefCell::new(Vec::new());
+        let result = reviewed_inventory_then_apply(
+            || key.permits(&key,&a,Some(&volume.get()),stop.get()).then_some(()).ok_or("changed".to_owned()),
+            || { volume.set(during); stop.set(cancel); Ok("synthetic entry") },
+            |entry| { writes.borrow_mut().push((volume.get(),entry)); Ok(()) });
+        assert_eq!(result.is_ok(), before==a && during==a && !cancel);
+        assert!(writes.borrow().iter().all(|(v,_)| *v==a));
+        assert_eq!(writes.borrow().len(),usize::from(result.is_ok()));
+    }
+    assert!(!key.permits(&key, &a, None, false));
+    assert!(!key.permits(&key, &a, Some(&a), true));
+    for wrong in [UninstallCopy{owner:9,..key.clone()}, UninstallCopy{login:11,..key.clone()},
+        UninstallCopy{dir:"other".into(),..key.clone()}] {
+        assert!(!key.permits(&wrong,&a,Some(&a),false));
+    }
+}
+
 /// Delete a game's files and its app manifest. Refuses anything that isn't
 /// a folder inside `<library>/steamapps/common`.
 pub fn uninstall(game: &InstalledGame) -> Result<(), String> {
@@ -863,6 +1315,12 @@ pub fn uninstall(game: &InstalledGame) -> Result<(), String> {
 
 /// Uninstall file by file, counting deleted bytes in `progress` (run it
 /// off the UI thread: a big game takes a while).
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub fn uninstall_with(_game: &InstalledGame, _progress: &Progress) -> Result<(), String> {
+    Err("The selected installation changed. Recheck storage.".into())
+}
+
+#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
 pub fn uninstall_with(game: &InstalledGame, progress: &Progress) -> Result<(), String> {
     if game.state == InstallState::Downloading {
         return Err("Wait for the download to finish before modifying this game.".into());
