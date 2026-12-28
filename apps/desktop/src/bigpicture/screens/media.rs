@@ -1087,17 +1087,23 @@ fn scan_filtered_impl(
             for entry in entries {
                 let name = entry.file_name();
                 let name_path = Path::new(&name);
-                if let Some(assets)=owner_assets{
-                    let Some(asset)=assets.get(&rec_root.join(&name)) else{continue};
-                    if asset.scope.account!=owner || (game!=0&&asset.scope.app_id!=game)
-                        || !recording::owned_recording_stamp_current(asset){continue;}
-                }
+                let publication = match owner_assets {
+                    Some(assets) => {
+                        let Some(asset) = assets.get(&rec_root.join(&name)) else { continue; };
+                        if asset.scope.account != owner || (game != 0 && asset.scope.app_id != game) {
+                            continue;
+                        }
+                        Some(asset)
+                    }
+                    None => None, // isolated raw parser fixtures only
+                };
                 if !is_clip_file(name_path) {
                     continue;
                 }
-                let Some((_, parsed_ts)) = local::media_manager::recording_in_scope(&name, Some(game)) else {
+                let Some((tag, parsed_ts)) = local::media_manager::recording_in_scope(&name, Some(game)) else {
                     continue;
                 };
+                if publication.is_some_and(|asset| tag != Some(asset.scope.app_id)) { continue; }
                 let Ok(mut file) = OpenOptions::new()
                     .read(true)
                     .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -1112,8 +1118,14 @@ fn scan_filtered_impl(
                     continue;
                 }
                 use std::os::unix::fs::MetadataExt;
-                if !local::media_manager::clip_has_media_payload(&mut file)
-                    || !seen.insert((meta.dev(), meta.ino())) { continue; }
+                // Never read a replacement's body after an earlier index lookup.
+                let still_owned = |file: &File| publication.is_none_or(|asset|
+                    recording::owned_recording_file_current(asset, file));
+                if !still_owned(&file) || !local::media_manager::clip_has_media_payload(&mut file) {
+                    continue;
+                }
+                let duration_ms = local::media_manager::clip_trim_limit_ms(&mut file);
+                if !still_owned(&file) || !seen.insert((meta.dev(), meta.ino())) { continue; }
                 let modified = if let Some(parsed_ts) = parsed_ts {
                     SystemTime::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(parsed_ts))
                         .unwrap_or(SystemTime::UNIX_EPOCH)
@@ -1125,7 +1137,7 @@ fn scan_filtered_impl(
                     modified,
                     name,
                     size_bytes: meta.len(),
-                    duration_ms: local::media_manager::clip_trim_limit_ms(&mut file),
+                    duration_ms,
                     source: EntrySource::Recordings,
                 });
             }
@@ -1543,6 +1555,7 @@ fn resolve_validated_clip_path(
 
 type DecodedEntry = (Option<egui::ColorImage>, FileStamp, Option<u64>);
 
+#[cfg(test)]
 fn decode_entry(
     dir: &File,
     dir_path: &Path,
@@ -1767,6 +1780,13 @@ impl Album {
     fn load_d01_target(&mut self, target: &MediaD01Origin)
         -> Result<Option<egui::ColorImage>, ShotError>
     {
+        self.load_d01_target_with(target, extract_or_load_clip_thumbnail)
+    }
+
+    fn load_d01_target_with(
+        &mut self, target: &MediaD01Origin,
+        mut thumbnail: impl FnMut(&Path, FileStamp) -> Option<egui::ColorImage>,
+    ) -> Result<Option<egui::ColorImage>, ShotError> {
         use std::os::unix::fs::MetadataExt;
         self.inspected = None;
         self.selected_id = None;
@@ -1780,7 +1800,7 @@ impl Album {
         }
 
         let (file_id, result) = decode_entry_checked(
-            dir, root, &self.names[index], Some(expected), &mut extract_or_load_clip_thumbnail,
+            dir, root, &self.names[index], Some(expected), &mut thumbnail,
         );
         let (image, measured, duration) = result?;
         if measured != expected || file_id != Some(FileIdentity(expected.0, expected.1)) {
@@ -1832,7 +1852,11 @@ impl Album {
             self.at = self.at.min(self.names.len() - 1);
             let res = match self.entry_dir(self.at) {
                 Some((dir_fd, dir_path)) => {
-                    let (id, result) = decode_entry(dir_fd, dir_path, self.names[self.at].as_os_str(), &mut thumbnail);
+                    let expected = if self.sources.get(self.at) == Some(&EntrySource::Recordings) {
+                        self.thumb_stamps.get(self.at).copied().flatten()
+                    } else { None };
+                    let (id, result) = decode_entry_checked(dir_fd, dir_path,
+                        self.names[self.at].as_os_str(), expected, &mut thumbnail);
                     last_id = id;
                     result
                 }
@@ -3780,11 +3804,14 @@ fn cached_media_caption(ui: &Ui, slot: &'static str, version: Id, make: impl FnO
 pub(in crate::bigpicture) struct Gallery {
     storage_visit: Option<StorageMediaVisit>,
     scope: Option<(u64, AppId, PathBuf)>,
+    scope_login_epoch: u64,
     shared: bool,
     tab: MediaTab,
     sort: SortOrder,
     view_mode: steam_skin_views::MediaViewMode,
     pending: Option<oneshot::Receiver<Reply>>,
+    pending_passive_scan: bool,
+    pending_recording_focus: bool,
     album: Option<Album>,
     page_paint: Option<Arc<MediaPagePaint>>,
     card_thumbs: CardThumbCache,
@@ -3834,6 +3861,8 @@ pub(in crate::bigpicture) struct Gallery {
     recording_seen: std::collections::HashSet<(u64,u32,u64,u64)>,
     recording_receipts_seeded: bool,
     recording_revision: u64,
+    recording_history_revision: Option<u64>,
+    recording_arrival: Option<RecordingArrival>,
     filter_dropdown_open: bool,
     pending_focus_clip: Option<PathBuf>,
     focus_after_delete: bool,
@@ -4171,10 +4200,14 @@ impl Gallery {
             && self.scope.as_ref().is_some_and(|(o, g, r)| *o == owner && *g == game && r == root)
     }
 
+    fn matches_login(&self, owner: u64, game: AppId, root: &Path, login_epoch: u64) -> bool {
+        self.scope_login_epoch == login_epoch && self.matches(owner, game, root)
+    }
+
     fn same_scope(&self, app: &SteamApp, id: AppId) -> bool {
         !app.demo
             && app.state.phase == client::state::Phase::LoggedIn
-            && self.matches(app.state.steam_id, id, &app.local.steam_root)
+            && self.matches_login(app.state.steam_id, id, &app.local.steam_root, app.state.launch_epoch)
     }
 
     fn cloud_query(&self, app: &SteamApp, id: AppId, same: bool) -> Option<CloudGalleryQuery> {
@@ -4592,33 +4625,69 @@ impl Gallery {
         });
     }
 
-    fn observe_recording_receipts(&mut self, owner:u64, game:AppId, receipts:&[recording::RecordingSaveReceipt]) {
-        if self.shared || self.scope.as_ref().is_none_or(|(a,g,_)|*a!=owner||*g!=game) {
-            return;
+    fn can_follow_recording_arrival(&self) -> bool {
+        !self.shared && self.tab != MediaTab::Screenshots && !self.fullscreen
+            && !self.media_modal_open()
+            && !self.asset_return_pending && !self.asset_return_reveal
+            && !self.d01_prepare && !self.trim_child_return_edge && self.trim_focus_job.is_none()
+            && self.pending_focus_clip.is_none() && !self.focus_after_delete
+            && self.step == 0 && self.page_step == 0 && self.select_index.is_none()
+            && (self.pending.is_none() || self.pending_passive_scan)
+    }
+
+    fn cancel_recording_focus(&mut self) {
+        self.recording_arrival = None;
+        if self.pending_recording_focus {
+            self.pending = None;
+            self.pending_recording_focus = false;
+            self.pending_passive_scan = false;
+            self.refresh = true;
         }
-        // The manager's non-consuming history is bounded. Mirror the keys only
-        // while present, never pop global FIFO, never toast another feature's job.
-        let mut current=std::collections::HashSet::new();
-        for receipt in receipts {
-            let Some(scope)=receipt.scope.as_ref() else {continue;};
-            if scope.account!=owner || scope.app_id==0 || scope.session==0
-                || (game!=0 && game!=scope.app_id) || receipt.requested_app_id!=Some(scope.app_id)
-            {continue;}
-            let key=(scope.account,scope.app_id,scope.session,receipt.job_id);
-            if !current.insert(key){continue;}
-            if (!self.recording_receipts_seeded&&self.album.is_none()&&self.pending.is_none())
-                ||self.recording_seen.contains(&key){continue;}
-            if let Ok(path)=&receipt.result
-                && receipt.expected_path.as_ref()==Some(path)
-                && path.file_name().and_then(|n|local::media_manager::recording_in_scope(n,Some(scope.app_id))).is_some()
-            {
-                // Scope may have ended; refresh only the matching album. Never
-                // move focus because another caller's job id completed.
-                self.refresh=true;
+    }
+
+    fn observe_recording_revision(&mut self, revision: u64) -> bool {
+        if self.recording_revision == revision { return false; }
+        self.recording_revision = revision;
+        self.recording_arrival = None;
+        if self.tab != MediaTab::Screenshots {
+            self.refresh = true;
+            // A passive pre-publication snapshot must not become current. Keep
+            // a user-owned selection, trim, return, or Options worker intact.
+            if self.pending_passive_scan {
+                self.pending = None;
+                self.pending_passive_scan = false;
+                self.pending_recording_focus = false;
             }
         }
-        self.recording_seen=current;
-        self.recording_receipts_seeded=true;
+        true
+    }
+
+    fn observe_recording_receipts(
+        &mut self, owner: u64, game: AppId, receipts: &[recording::RecordingSaveReceipt],
+    ) -> Option<RecordingArrival> {
+        if self.shared || self.scope.as_ref().is_none_or(|(a, g, _)| *a != owner || *g != game) {
+            return None;
+        }
+        // Root still owns delivery. Seed on first entry; the initial owner scan
+        // already covers earlier saves. Never seize another user's gallery.
+        let mut current = std::collections::HashSet::new();
+        let mut newest: Option<RecordingArrival> = None;
+        for receipt in receipts {
+            let Some(arrival) = RecordingArrival::from_receipt(owner, game, receipt) else { continue; };
+            let key = (arrival.scope.account, arrival.scope.app_id, arrival.scope.session, arrival.job_id);
+            if !current.insert(key) || !self.recording_receipts_seeded || self.recording_seen.contains(&key) {
+                continue;
+            }
+            if self.tab != MediaTab::Screenshots
+                && newest.as_ref().is_none_or(|previous| arrival.job_id > previous.job_id)
+            {
+                newest = Some(arrival);
+            }
+        }
+        self.recording_seen = current;
+        self.recording_receipts_seeded = true;
+        self.refresh |= newest.is_some();
+        newest
     }
 
     fn clip_saved(&mut self, path: PathBuf, game: AppId) {
@@ -4725,6 +4794,15 @@ impl Gallery {
         self.pending_focus_clip = None;
         self.pending_trim_stamp = None;
         self.recording_revision = 0;
+        self.recording_history_revision = None;
+        self.recording_arrival = None;
+        self.pending = None;
+        self.pending_passive_scan = false;
+        self.pending_recording_focus = false;
+        self.album = None;
+        self.page_paint = None;
+        self.texture = None;
+        self.card_thumbs = Default::default();
         self.recording_seen.clear();
         self.recording_receipts_seeded = false;
         // Dropping the playback guard cancels the old scope without focusing its stale row.
@@ -4774,6 +4852,11 @@ impl Gallery {
             return;
         }
         let fresh = !self.same_scope(app, id);
+        if fresh || toggle || cycle_sort || set_tab.is_some_and(|tab| tab != self.tab)
+            || !self.can_follow_recording_arrival()
+        {
+            self.cancel_recording_focus();
+        }
         // Retire before a pending scan's early return: picking A, then B,
         // then A again is not the interaction that started the old job.
         if toggle || cycle_sort || set_tab.is_some_and(|tab| tab != self.tab)
@@ -4795,6 +4878,8 @@ impl Gallery {
             // Drop the previous receiver, directory, texture, preview and confirm state together.
             *self = Self {
                 scope: Some((owner, id, root.clone())),
+                scope_login_epoch: app.state.launch_epoch,
+                recording_revision: app.recording_ui.media_revision(owner, id),
                 shared: shared_after_change(self.shared, fresh, toggle),
                 tab: if fresh { MediaTab::default() } else { self.tab },
                 sort: if fresh { SortOrder::default() } else { self.sort },
@@ -4853,6 +4938,10 @@ impl Gallery {
                         && self.steam_overlay.is_none()
                         && self.confirm.is_none() && self.trim.is_none()
                     {
+                        if self.pending_recording_focus && is_steam_skin(ctx) {
+                            self.steam_grid_focus = None;
+                            self.asset_return_reveal = true;
+                        }
                         self.pending_focus = Some(if album.names.is_empty() {
                             if is_steam_skin(ctx) { shot_focus_id() } else { control_id(0) }
                         } else if is_steam_skin(ctx) {
@@ -4913,6 +5002,8 @@ impl Gallery {
             // Worker wake caused this frame; update runs after painting. Repaint the installed
             // snapshot/texture once, rather than polling an unchanged grid or fullscreen preview.
             self.pending = None;
+            self.pending_passive_scan = false;
+            self.pending_recording_focus = false;
             self.pending_d01_refresh = None;
             ctx.request_repaint();
         }
@@ -4977,8 +5068,13 @@ impl Gallery {
         } else {
             None
         };
+        let passive = !prepare && option_target.is_none() && returning.is_none()
+            && focus_clip.is_none() && !refocus && step == 0 && page_step == 0 && select_index.is_none();
+        let arrival = self.recording_arrival.take().filter(|_| passive && self.can_follow_recording_arrival());
         let (tx, rx) = oneshot::channel::<Reply>();
         self.pending = Some(rx);
+        self.pending_passive_scan = passive;
+        self.pending_recording_focus = arrival.is_some();
         self.pending_d01_refresh = option_target.as_ref().map(|_| refresh);
         let ctx = ctx.clone();
         app._rt.spawn_blocking(move || {
@@ -5022,6 +5118,11 @@ impl Gallery {
                         // a fallback) on removal, replacement, or decode failure.
                         let image = a.load_d01_target(target);
                         return (a, Some(image), false);
+                    }
+                    if let Some(arrival) = arrival.as_ref()
+                        && let Some(image) = arrival.load_into(&mut a, || !tx.is_closed(), extract_or_load_clip_thumbnail)
+                    {
+                        return (a, Some(Ok(image)), true);
                     }
                     let target_path = wanted.and_then(|i| a.entry_path(i));
                     let image=if returning.is_some()||refocus{a.load_current_nearby()}else{a.load_current()};
@@ -5068,21 +5169,33 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
         bp.focus.take_press();
         if steam_skin && bp.media.trim.is_none() { bp.media.d01_cancel_edge = true; }
     }
+    let handling_input = bp.focus.moved || f.stick_scroll != 0.0
+        || ui.input(|input| input.pointer.any_down() || input.pointer.any_pressed()
+            || input.pointer.any_released() || input.smooth_scroll_delta != egui::Vec2::ZERO
+            || input.key_down(egui::Key::Enter) || input.key_down(egui::Key::Space));
     if bp.focus.moved { bp.media.trim_focus_job = None; }
+    if handling_input { bp.media.cancel_recording_focus(); }
 
-    // The root owns the terminal delivery and gives this owner+game
-    // a refresh revision after the real file has been verified.
+    // Root alone consumes terminal delivery and marks an actual publication.
+    // The owner scan is still authoritative even if app/worker locks are busy.
     if same && !bp.media.shared {
-        let revision = f.app.recording_ui.media_revision(f.app.state.steam_id, id);
-        if bp.media.recording_revision != revision {
-            bp.media.recording_revision = revision;
-            // This is advisory history only; the root verified the actual
-            // owner's publication. Never consume here or shift focus.
-            if let Ok(manager) = RecordingManager::global().try_lock() {
-                let history = manager.completed_save_receipts_for_account(f.app.state.steam_id);
-                bp.media.observe_recording_receipts(f.app.state.steam_id, id, &history);
+        let owner = f.app.state.steam_id;
+        let revision = f.app.recording_ui.media_revision(owner, id);
+        let changed = bp.media.observe_recording_revision(revision);
+        if bp.media.recording_history_revision != Some(revision) {
+            let history = RecordingManager::try_completed_save_receipts_for_account(owner);
+            if let Some(history) = history {
+                let previously_seeded = bp.media.recording_history_revision.is_some();
+                bp.media.recording_history_revision = Some(revision);
+                let arrival = bp.media.observe_recording_receipts(owner, id, &history);
+                if revision != 0 && previously_seeded && !handling_input
+                    && bp.media.can_follow_recording_arrival()
+                {
+                    bp.media.recording_arrival = arrival;
+                }
+            } else if changed {
+                ui.ctx().request_repaint_after(Duration::from_millis(75));
             }
-            bp.media.refresh = true;
         }
     }
 
@@ -6104,6 +6217,54 @@ struct MediaD01Origin {
     source: EntrySource,
     path: Option<PathBuf>,
     stamp: Option<FileStamp>,
+}
+
+// A terminal's actual path is only a candidate. Rejoin the exact owner/job
+// manifest and inspect that very row on the existing album worker.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RecordingArrival {
+    scope: recording::RecordingScope,
+    job_id: u64,
+    path: PathBuf,
+    duration_ms: u64,
+}
+
+impl RecordingArrival {
+    fn from_receipt(owner: u64, game: AppId, receipt: &recording::RecordingSaveReceipt) -> Option<Self> {
+        let scope = receipt.scope.as_ref()?;
+        let path = receipt.result.as_ref().ok()?;
+        let duration_ms = receipt.duration_ms.filter(|ms| *ms != 0)?;
+        let (tag, _) = local::media_manager::recording_in_scope(path.file_name()?, Some(scope.app_id))?;
+        (owner != 0 && scope.account == owner && scope.app_id != 0 && scope.session != 0
+            && !scope.output.is_empty() && (game == 0 || game == scope.app_id)
+            && receipt.requested_app_id == Some(scope.app_id) && receipt.job_id != 0
+            && tag == Some(scope.app_id) && path.is_absolute())
+            .then(|| Self { scope: scope.clone(), job_id: receipt.job_id, path: path.clone(), duration_ms })
+    }
+
+    fn load_into(
+        &self, album: &mut Album, current: impl Fn() -> bool,
+        thumbnail: impl FnMut(&Path, FileStamp) -> Option<egui::ColorImage>,
+    ) -> Option<Option<egui::ColorImage>> {
+        let root = album.recordings_path.as_deref()?;
+        if self.path.parent() != Some(root) { return None; }
+        let mut hits = album.sources.iter().enumerate().filter(|&(i, source)|
+            *source == EntrySource::Recordings && album.entry_path(i).as_deref() == Some(self.path.as_path()));
+        let index = hits.next()?.0;
+        if hits.next().is_some() { return None; }
+        let origin = MediaD01Origin::capture(album, index)?;
+        let asset = recording::checked_recording_publication(root, &self.scope,
+            self.job_id, &self.path, &current)?;
+        if asset.duration_ms != self.duration_ms { return None; }
+        let before = album.at;
+        let image = album.load_d01_target_with(&origin, thumbnail).ok()?;
+        if current() && origin.is_prepared(album) && recording::owned_recording_stamp_current(&asset) {
+            Some(image)
+        } else {
+            album.at = before; // ordinary browse selection, never substitute for the receipt
+            None
+        }
+    }
 }
 
 impl MediaD01Origin {
@@ -9523,6 +9684,97 @@ mod tests {
         assert!(g.pending_focus_clip.is_none());
         g.refresh=false;g.observe_recording_receipts(7,42,&history);assert!(!g.refresh);
         assert_eq!(history.len(),4); // non-consuming, reverse completion order preserved
+    }
+
+    #[test]
+    fn w49_recording_revision_retires_passive_scan_but_not_an_input_owned_scan() {
+        let root = PathBuf::from("/fixture");
+        let mut gallery = Gallery { scope: Some((7, 42, root.clone())), scope_login_epoch: 5,
+            recording_revision: 1, ..Default::default() };
+        assert!(gallery.matches_login(7, 42, &root, 5));
+        assert!(!gallery.matches_login(7, 42, &root, 6));
+        assert!(!gallery.matches_login(8, 42, &root, 5));
+        let (stale, rx) = oneshot::channel::<Reply>();
+        gallery.pending = Some(rx);
+        gallery.pending_passive_scan = true;
+        assert!(gallery.observe_recording_revision(2));
+        assert!(gallery.refresh && gallery.pending.is_none() && stale.is_closed());
+        assert!(!gallery.observe_recording_revision(2));
+
+        let (user_owned, rx) = oneshot::channel::<Reply>();
+        gallery.pending = Some(rx);
+        assert!(gallery.observe_recording_revision(3));
+        assert!(!user_owned.is_closed());
+        assert!(!gallery.can_follow_recording_arrival());
+        gallery.reset_for_scope_change(&mut Default::default());
+        assert!(gallery.album.is_none() && gallery.texture.is_none() && user_owned.is_closed());
+
+        let (autofocus, rx) = oneshot::channel::<Reply>();
+        gallery.pending = Some(rx);
+        gallery.pending_passive_scan = true;
+        gallery.pending_recording_focus = true;
+        gallery.cancel_recording_focus();
+        assert!(gallery.refresh && autofocus.is_closed());
+    }
+
+    #[test]
+    fn w49_real_replay_result_may_differ_from_provisional_mp4_name() {
+        let scope = recording::RecordingScope { account: 7, app_id: 42, session: 3, output: "fixture".into() };
+        let path = PathBuf::from("/fixture/aurora_replay_42_100.mkv");
+        let receipt = recording::RecordingSaveReceipt {
+            scope: Some(scope), job_id: 7, requested_app_id: Some(42),
+            expected_path: Some(path.with_extension("mp4")), result: Ok(path.clone()),
+            duration_ms: Some(30_000), recovery_path: None,
+        };
+        let mut gallery = Gallery { scope: Some((7, 42, PathBuf::from("/fixture"))), ..Default::default() };
+        assert!(gallery.observe_recording_receipts(7, 42, &[]).is_none());
+        let arrival = gallery.observe_recording_receipts(7, 42, std::slice::from_ref(&receipt)).unwrap();
+        assert_eq!(arrival.path, path);
+        assert!(gallery.refresh);
+        assert!(gallery.observe_recording_receipts(7, 42, std::slice::from_ref(&receipt)).is_none());
+        assert!(RecordingArrival::from_receipt(8, 42, &receipt).is_none());
+        assert!(RecordingArrival::from_receipt(7, 43, &receipt).is_none());
+        let failed = recording::RecordingSaveReceipt {
+            result: Err("fixture publish failed"), recovery_path: Some(path), ..receipt
+        };
+        assert!(RecordingArrival::from_receipt(7, 42, &failed).is_none());
+    }
+
+    #[test]
+    fn w49_arrival_selects_only_exact_indexed_row_and_never_same_basename() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let steam = root.join("steam");
+        let primary = location(&steam, 7, 42).unwrap();
+        let rec = root.join("recordings");
+        std::fs::create_dir_all(&primary).unwrap();
+        std::fs::create_dir_all(&rec).unwrap();
+        let name = "aurora_clip_42_100.mp4";
+        let same_name = primary.join(name);
+        let saved = rec.join(name);
+        let failed = rec.join("aurora_replay_42_200.mkv");
+        std::fs::write(&same_name, synthetic_movie(2)).unwrap();
+        std::fs::write(&saved, synthetic_movie(3)).unwrap();
+        std::fs::write(&failed, synthetic_movie(4)).unwrap();
+        let scope = recording::RecordingScope { account: 7, app_id: 42, session: 3, output: "fixture".into() };
+        recording::persist_fixture_recording_asset(&rec, &scope, 10, &saved, 3000).unwrap();
+        let assets = recording::owned_recording_assets(&rec, 7);
+        let mut album = scan_filtered_impl(&steam, 7, 42, false, SortOrder::Name,
+            MediaTab::Clips, Some(&rec), Some(&assets)).unwrap().unwrap();
+        assert_eq!(album.names.len(), 2); // two equal names, no unindexed failure row
+        let primary_at = album.sources.iter().position(|s| *s == EntrySource::Primary).unwrap();
+        album.at = primary_at;
+        let arrival = RecordingArrival { scope, job_id: 10, path: saved.clone(), duration_ms: 3000 };
+        let wrong_job = RecordingArrival { job_id: 11, ..arrival.clone() };
+        assert!(wrong_job.load_into(&mut album, || true, |_, _| None).is_none());
+        assert_eq!(album.entry_path(album.at), Some(same_name.clone()));
+        assert!(arrival.load_into(&mut album, || true, |_, _| None).is_some_and(|image| image.is_none()));
+        assert_eq!(album.current_local_path(), Some(saved.clone()));
+        assert!(album.inspected.is_some());
+        album.at = primary_at;
+        std::fs::write(&saved, synthetic_movie(9)).unwrap();
+        assert!(arrival.load_into(&mut album, || true, |_, _| panic!("replaced source opened")).is_none());
+        assert_eq!(album.entry_path(album.at), Some(same_name));
     }
 
     #[test]
