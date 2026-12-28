@@ -1,6 +1,7 @@
 //! Display, resolution, and color settings.
 use super::*;
 use super::system::{report_settings_save, save_settings_json};
+use display_ergonomics::{NightControl, NightWallTime};
 
 fn color_preset_label(preset: color_pass::ColorPreset) -> &'static str {
     use color_pass::ColorPreset;
@@ -89,35 +90,29 @@ struct NightClockSample {
     viewport: egui::ViewportId,
     pass: u64,
     wake: u64,
-    minute: Option<u16>,
+    time: Option<NightWallTime>,
 }
 
-fn local_night_minute(ctx: Option<&egui::Context>, wake: u64) -> Option<u16> {
-    fn sample() -> (Option<u16>, u64) {
-        let (hm, until_next_minute) = crate::bigpicture::system::local_clock_hm();
-        (crate::bigpicture::system::parse_hm_to_minute_of_day(&hm), until_next_minute)
-    }
-    let Some(ctx) = ctx else { return sample().0 };
+fn night_wall_time(ctx: &egui::Context, wake: u64) -> Option<NightWallTime> {
     let key = Id::unique("night-mode-local-wall-clock");
     let viewport = ctx.viewport_id();
     let pass = ctx.cumulative_pass_nr();
     if let Some(cached) = ctx.data(|d| d.get_temp::<NightClockSample>(key))
         .filter(|s| s.viewport == viewport && s.pass == pass && s.wake == wake)
     {
-        return cached.minute;
+        return cached.time;
     }
-    // Re-evaluate wall time, not elapsed time or a HUD sample from before a
-    // clock adjustment. Keep preview and paint consistent inside this pass.
-    let (minute, until_next_minute) = sample();
-    ctx.data_mut(|d| d.insert_temp(key, NightClockSample { viewport, pass, wake, minute }));
-    ctx.request_repaint_after(Duration::from_secs(until_next_minute));
-    minute
+    // Absolute and civil time come from the same read. A new wake or pass
+    // must never reuse a pre-suspend timestamp or the HUD's HH:MM text.
+    let time = NightWallTime::now();
+    ctx.data_mut(|d| d.insert_temp(key, NightClockSample { viewport, pass, wake, time }));
+    ctx.request_repaint_after(Duration::from_secs(time.map_or(5, NightWallTime::seconds_until_minute)));
+    time
 }
 
 #[cfg(test)]
-fn night_preview_active(cfg: display_ergonomics::NightModeConfig, minute: impl FnOnce() -> Option<u16>) -> bool {
-    let minute = (cfg.enabled && cfg.use_schedule).then(minute).flatten();
-    cfg.configured_active(minute)
+fn test_night_sample(minute: u16) -> Option<NightWallTime> {
+    NightWallTime::from_parts(i64::from(minute) * 60, minute)
 }
 
 fn night_hour_label(hour_of_day: u8, minute: u8) -> String {
@@ -285,10 +280,11 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
         .min_by_key(|&(_, &t)| t.abs_diff(night_cfg.color_temp_kelvin))
         .map(|(i, _)| i)
         .unwrap_or(2);
-    let minute = (night_cfg.enabled && night_cfg.use_schedule)
-        .then(|| local_night_minute(Some(ctx), current_wake_epoch()))
-        .flatten();
-    let preview_night_strength = night_mode_strength_at(night_cfg, minute);
+    let night_wake = current_wake_epoch();
+    let night_time = night_cfg.requires_wall_clock().then(|| night_wall_time(ctx, night_wake)).flatten();
+    let manual_active = night_cfg.manual_active_at(night_time);
+    let schedule_enabled = night_cfg.schedule_enabled();
+    let preview_night_strength = night_mode_strength_at(night_cfg, night_time);
     let preview_params = bp
         .settings
         .color_engine
@@ -453,35 +449,33 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
                 edit_color_from_settings(bp, f, ctx, color_paint, |color| color.set_temperature_k(next));
             }),
         ),
-        toggle(
-            "disp-night-mode",
-            t!("Night mode"),
-            &if night_cfg.use_schedule {
-                format!("{} ({}, {}K)", t!("Reduce blue light with a warm tint"),
-                    night_cfg.schedule.format_window(), night_cfg.clamped_kelvin())
-            } else {
-                format!("{} ({}K)", t!("Reduce blue light with a warm tint"), night_cfg.clamped_kelvin())
+        match manual_active {
+            Some(shown_active) => toggle(
+                "disp-night-mode",
+                t!("Enable Night Mode Until Morning"),
+                &format!("{} ({}K)", t!("Reduce blue light with a warm tint"), night_cfg.clamped_kelvin()),
+                shown_active,
+                act(move |bp, f, ctx| {
+                    edit_night_from_settings(bp, f, ctx, displayed, night_wake,
+                        NightControl::ManualUntilMorning { shown_active });
+                }),
+            ),
+            None => Row::Info {
+                label: t!("Enable Night Mode Until Morning").into(),
+                value: t!("Unknown").into(),
             },
-            night_cfg.enabled,
-            act(move |bp, f, ctx| {
-                edit_display_from_settings(bp, f, ctx, displayed, |_, night| {
-                    night.enabled = !night.enabled;
-                });
-            }),
-        ),
+        },
         toggle(
             "disp-night-use-schedule",
             t!("Use schedule"),
             &format!("{}: {}", t!("Night Mode Schedule"), night_cfg.schedule.format_window()),
-            night_cfg.use_schedule,
+            schedule_enabled,
             act(move |bp, f, ctx| {
-                edit_display_from_settings(bp, f, ctx, displayed, |_, night| {
-                    night.use_schedule = !night.use_schedule;
-                });
+                edit_night_from_settings(bp, f, ctx, displayed, night_wake, NightControl::Schedule);
             }),
         ),
     ];
-    if night_cfg.use_schedule || (steam_skin && !bp.in_game()) {
+    if schedule_enabled || (steam_skin && !bp.in_game()) {
         let (start, end) = (night_cfg.schedule.start_minute(), night_cfg.schedule.end_minute());
         let (start_h, end_h) = ((start / 60) as u8, (end / 60) as u8);
         let (start_m, end_m) = ((start % 60) as u8, (end % 60) as u8);
@@ -490,10 +484,10 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
             t!("From"),
             t!("Night Mode Schedule"),
             night_hour_label(start_h, start_m),
-            !night_cfg.use_schedule || start_h == 0,
-            !night_cfg.use_schedule || start_h == 23,
+            !schedule_enabled || start_h == 0,
+            !schedule_enabled || start_h == 23,
             menu_step((0u8..24).map(|h| night_hour_label(h, start_m)), Some(start_h as usize), move |bp, f, ctx, change| {
-                if !displayed.night_mode.use_schedule || !bp.settings.night_mode_config().use_schedule {
+                if !displayed.night_mode.schedule_enabled() || !bp.settings.night_mode_config().schedule_enabled() {
                     return;
                 }
                 let next = change.index(24, usize::from(start_h)) as u8;
@@ -509,10 +503,10 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
             t!("To"),
             t!("Night Mode Schedule"),
             night_hour_label(end_h, end_m),
-            !night_cfg.use_schedule || end_h == 0,
-            !night_cfg.use_schedule || end_h == 23,
+            !schedule_enabled || end_h == 0,
+            !schedule_enabled || end_h == 23,
             menu_step((0u8..24).map(|h| night_hour_label(h, end_m)), Some(end_h as usize), move |bp, f, ctx, change| {
-                if !displayed.night_mode.use_schedule || !bp.settings.night_mode_config().use_schedule {
+                if !displayed.night_mode.schedule_enabled() || !bp.settings.night_mode_config().schedule_enabled() {
                     return;
                 }
                 let next = change.index(24, usize::from(end_h)) as u8;
@@ -524,7 +518,7 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
             }),
         ));
     }
-    if night_cfg.enabled || (steam_skin && !bp.in_game()) {
+    if manual_active != Some(false) || schedule_enabled || (steam_skin && !bp.in_game()) {
         out.push(choice(
             "disp-night-temp",
             t!("Night Mode Warmth"),
@@ -1028,6 +1022,7 @@ fn steam_launcher_display_rows(rows: Vec<Row>, scale: Row, expanded: bool, sdr_e
                 night.push(row);
             }
             Row::Choice { key, .. } if key.starts_with("disp-night-") => night.push(row),
+            Row::Info { label, .. } if label == t!("Enable Night Mode Until Morning") => night.push(row),
             Row::Info { label, .. } if label == t!("HDR Color Guard") || label == t!("Dock & External Display Profile") => {
                 // Keep these diagnostic readouts available, but only in the
                 // expanded detail area, not ordinary Display's main content.
@@ -1069,6 +1064,7 @@ fn steam_launcher_display_rows(rows: Vec<Row>, scale: Row, expanded: bool, sdr_e
         Row::Choice { key, .. } if key == "disp-night-from" => 1,
         Row::Choice { key, .. } if key == "disp-night-to" => 2,
         Row::Toggle { key, .. } if key == "disp-night-mode" => 3,
+        Row::Info { label, .. } if label == t!("Enable Night Mode Until Morning") => 3,
         _ => 4,
     });
     brightness.extend(night);
@@ -1615,6 +1611,15 @@ fn edit_display_from_settings(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Co
     edit_display_color(&mut bp.settings, ctx, f.actions, displayed, edit)
 }
 
+fn edit_night_from_settings(
+    bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, displayed: DisplayColorPersist,
+    wake: u64, control: NightControl,
+) {
+    if display_inputs_admitted(f.app.demo, f.app.exiting, ctx.will_discard(), crate::bigpicture::handoff::focused(ctx)) {
+        bp.settings.edit_night_control(ctx, f.actions, displayed.night_mode, true, wake, control);
+    }
+}
+
 fn edit_color_from_settings(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context,
     painted: ColorEditWitness, edit: impl FnOnce(&mut color_pass::DisplayColorSettings)) {
     if display_inputs_admitted(f.app.demo, f.app.exiting, ctx.will_discard(), crate::bigpicture::handoff::focused(ctx)) {
@@ -1632,8 +1637,8 @@ fn edit_display_color(settings: &mut SettingsState, ctx: &egui::Context, actions
 
 // The same schedule/strength calculation feeds the launcher paint plan and
 // the QAM explanation; no estimated hardware or presentation success.
-fn night_mode_strength_at(cfg: display_ergonomics::NightModeConfig, minute: Option<u16>) -> Option<f32> {
-    if !cfg.configured_active(minute) {
+fn night_mode_strength_at(cfg: display_ergonomics::NightModeConfig, time: Option<NightWallTime>) -> Option<f32> {
+    if cfg.configured_state_at(time) != Some(true) {
         return None;
     }
     let k = f32::from(cfg.clamped_kelvin());
@@ -1654,13 +1659,14 @@ enum QamNightRuntime {
     ViewportTint,
 }
 
-fn qam_night_runtime(cfg: display_ergonomics::NightModeConfig, minute: Option<u16>,
+fn qam_night_runtime(cfg: display_ergonomics::NightModeConfig, time: Option<NightWallTime>,
     supported: bool, hdr: bool, ctm: bool, direct_scanout: bool, viewport_tint: bool) -> QamNightRuntime {
     use color_pass::ColorPassPlan;
     use QamNightRuntime::*;
     if !supported { return Unavailable; }
-    if !cfg.enabled { return Off; }
-    let strength = night_mode_strength_at(cfg, minute);
+    let configured = cfg.configured_state_at(time);
+    if configured == Some(false) && !cfg.schedule_enabled() { return Off; }
+    let strength = night_mode_strength_at(cfg, time);
     let night_only = color_pass::DisplayColorParams {
         night_mode_enabled: strength.is_some(),
         night_mode_strength: strength.unwrap_or_default(),
@@ -1668,7 +1674,7 @@ fn qam_night_runtime(cfg: display_ergonomics::NightModeConfig, minute: Option<u1
     };
     let plan = color_pass::evaluate_color_pipeline_for_scanout(&night_only, hdr, ctm, direct_scanout);
     if plan == ColorPassPlan::BypassedForHdr { return Hdr; }
-    if cfg.use_schedule && minute.is_none_or(|m| m >= 24 * 60) { return AwaitingClock; }
+    if configured.is_none() { return AwaitingClock; }
     if strength.is_none() { return OutsideSchedule; }
     match plan {
         ColorPassPlan::BypassedForDirectScanout => DirectScanout,
@@ -2680,10 +2686,10 @@ mod refresh_subtitle_tests {
         };
         for (minute, active) in [(None, false), (Some(21 * 60), false), (Some(22 * 60), true),
             (Some(0), true), (Some(6 * 60), false)] {
-            assert_eq!(night_preview_active(cfg, || minute), active);
+            assert_eq!(night_mode_strength_at(cfg, minute.and_then(test_night_sample)).is_some(), active);
         }
         cfg.use_schedule = false;
-        assert!(night_preview_active(cfg, || panic!("manual mode does not need a clock")));
+        assert!(night_mode_strength_at(cfg, None).is_some(), "legacy unscheduled preference stays active");
     }
 
     #[test]
@@ -3003,10 +3009,9 @@ impl SettingsState {
         self.night_mode_config()
     }
 
-    pub(in crate::bigpicture) fn edit_qam_night_mode(
+    pub(in crate::bigpicture) fn edit_night_control(
         &mut self, ctx: &egui::Context, actions: &mut Vec<Action>,
-        displayed: display_ergonomics::NightModeConfig, supported: bool,
-        edit: impl FnOnce(&mut display_ergonomics::NightModeConfig),
+        displayed: display_ergonomics::NightModeConfig, supported: bool, wake: u64, control: NightControl,
     ) -> bool {
         if !supported {
             actions.push(Action::Toast(format!("{} · {}", t!("Night mode"), t!("Unavailable"))));
@@ -3019,41 +3024,50 @@ impl SettingsState {
                 else { t!("Night Mode paused while HDR is active.") }.into()));
             return false;
         }
-        if self.night_mode_config() != displayed {
+        if current_wake_epoch() != wake || self.night_mode_config() != displayed {
             actions.push(Action::Toast(t!("Could not save display settings.").into()));
             return false;
         }
         let expected = self.committed_display_snapshot();
-        edit_display_color(self, ctx, actions, expected, |_, night| edit(night))
-    }
-
-    fn night_mode_minute(
-        &self,
-        clock_hm: &str,
-        ctx: Option<&egui::Context>,
-        wake_epoch: u64,
-    ) -> Option<u16> {
-        #[cfg(all(target_os = "linux", target_arch = "aarch64", not(test)))]
-        let refresh = true;
-        #[cfg(not(all(target_os = "linux", target_arch = "aarch64", not(test))))]
-        let refresh = !cfg!(test) && wake_epoch != self.last_wake_epoch;
-        if refresh {
-            local_night_minute(ctx, wake_epoch)
-        } else {
-            crate::bigpicture::system::parse_hm_to_minute_of_day(clock_hm)
+        let mut draft = expected.night_mode;
+        match draft.apply_control(control) {
+            Ok(true) => {}
+            Ok(false) => return false,
+            Err(_) => {
+                actions.push(Action::Toast(format!("{} · {}", t!("Night mode"), t!("Unknown"))));
+                return false;
+            }
         }
+        if current_wake_epoch() != wake {
+            return false;
+        }
+        let result = commit_display_color_from_snapshot(self, ctx, expected,
+            |_, night| *night = draft, super::persist_display_color_parts);
+        if result.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::WouldBlock)
+            && self.night_mode_config() == displayed
+            && let Ok(observed) = read_display_color_from_path(&client::store::config_dir().join(DISPLAY_COLOR_FILENAME))
+        {
+            // Refresh confirmed input after a CAS rejection; never retry the old gesture.
+            publish_display_readback(self, ctx, observed);
+            ctx.request_repaint();
+        }
+        super::report_display_color_save(result, actions)
     }
 
-    pub(in crate::bigpicture) fn qam_night_mode_notice(&self, clock_hm: &str,
+    pub(in crate::bigpicture) fn qam_night_wall_time(&self, ctx: &egui::Context,
+        cfg: display_ergonomics::NightModeConfig, wake: u64,
+    ) -> Option<NightWallTime> {
+        cfg.requires_wall_clock().then(|| night_wall_time(ctx, wake)).flatten()
+    }
+
+    pub(in crate::bigpicture) fn qam_night_mode_notice(&self,
+        cfg: display_ergonomics::NightModeConfig, time: Option<NightWallTime>,
         supported: bool, viewport_tint: bool,
     ) -> Option<String> {
-        let cfg = self.night_mode_config();
-        let minute = (supported && cfg.enabled && cfg.use_schedule)
-            .then(|| self.night_mode_minute(clock_hm, None, current_wake_epoch())).flatten();
         let feedback = scoped_output_feedback();
         let independent = self.independent_display_hdr_protection();
-        let runtime = qam_night_runtime(cfg, minute, supported, supported && cfg.enabled
-            && hdr_feedback_protected(feedback, independent, color_pass::live_output_hdr_active()),
+        let runtime = qam_night_runtime(cfg, time, supported,
+            supported && hdr_feedback_protected(feedback, independent, color_pass::live_output_hdr_active()),
             color_pass::live_compositor_supports_ctm(), direct_scanout_protected(feedback,
                 color_pass::live_direct_scanout_active()), viewport_tint);
         let label = t!("Night mode");
@@ -3063,8 +3077,7 @@ impl SettingsState {
             QamNightRuntime::Hdr if feedback.managed && feedback.hdr.is_none() && !independent =>
                 Some(format!("{label} / {paused} / {}", t!("Unknown"))),
             QamNightRuntime::Hdr => Some(t!("Night Mode paused while HDR is active.").into()),
-            QamNightRuntime::AwaitingClock => Some(format!("{} · {paused} · {}",
-                t!("Night Mode Schedule"), t!("Unknown"))),
+            QamNightRuntime::AwaitingClock => Some(format!("{label} · {paused} · {}", t!("Unknown"))),
             QamNightRuntime::OutsideSchedule => Some(format!("{} · {paused} · {}",
                 t!("Night Mode Schedule"), cfg.schedule.format_window())),
             QamNightRuntime::DirectScanout if feedback.managed && feedback.direct_scanout.is_none() =>
@@ -3121,7 +3134,7 @@ impl SettingsState {
     pub(in crate::bigpicture) fn active_color_pass_plan(
         &mut self,
         ctx: &egui::Context,
-        clock_hm: &str,
+        _clock_hm: &str,
     ) -> color_pass::ColorPassPlan {
         ensure_display_color_loaded(self, ctx);
         refresh_display_feedback(ctx);
@@ -3135,11 +3148,9 @@ impl SettingsState {
 
         let wake_epoch = current_wake_epoch();
         let cfg = self.night_mode_config();
-        let minute = (cfg.enabled && cfg.use_schedule)
-            .then(|| self.night_mode_minute(clock_hm, Some(ctx), wake_epoch))
-            .flatten();
+        let time = cfg.requires_wall_clock().then(|| night_wall_time(ctx, wake_epoch)).flatten();
         self.last_wake_epoch = wake_epoch;
-        let strength = night_mode_strength_at(cfg, minute);
+        let strength = night_mode_strength_at(cfg, time);
         let params = self
             .color_engine
             .to_pass_params(strength.is_some(), strength.unwrap_or_default())
@@ -3161,7 +3172,7 @@ impl SettingsState {
 mod w36_night_clock_tests {
     use super::{ChoiceChange, DisplayColorPersist, NIGHT_PREFERENCE_RECEIPT, QamNightRuntime,
         SettingsState, commit_display_color_from_snapshot, display_inputs_admitted,
-        night_mode_strength_at, qam_night_runtime, settings_brightness_intent};
+        night_mode_strength_at, qam_night_runtime, settings_brightness_intent, test_night_sample};
     use crate::bigpicture::system::{display_ergonomics, parse_hm_to_minute_of_day};
 
     #[test]
@@ -3221,18 +3232,18 @@ mod w36_night_clock_tests {
             ("21:59", false), ("22:00", true), ("23:59", true), ("00:00", true),
             ("05:59", true), ("06:00", false), ("23:05", true), ("19:05", false),
         ] {
-            let minute = parse_hm_to_minute_of_day(hm);
+            let minute = parse_hm_to_minute_of_day(hm).and_then(test_night_sample);
             assert_eq!(night_mode_strength_at(cfg, minute).is_some(), active, "{hm}");
         }
-        for minute in [parse_hm_to_minute_of_day("--:--"), Some(24 * 60)] {
+        for minute in [parse_hm_to_minute_of_day("--:--").and_then(test_night_sample), test_night_sample(24 * 60)] {
             assert_eq!(night_mode_strength_at(cfg, minute), None);
             assert_eq!(qam_night_runtime(cfg, minute, true, false, false, false, true),
                 QamNightRuntime::AwaitingClock);
         }
-        assert_eq!(qam_night_runtime(cfg, Some(0), true, true, false, false, true),
+        assert_eq!(qam_night_runtime(cfg, test_night_sample(0), true, true, false, false, true),
             QamNightRuntime::Hdr);
         let neutral = display_ergonomics::NightModeConfig { color_temp_kelvin: 6500, ..cfg };
-        assert_eq!(qam_night_runtime(neutral, Some(0), true, false, false, false, true),
+        assert_eq!(qam_night_runtime(neutral, test_night_sample(0), true, false, false, false, true),
             QamNightRuntime::Neutral);
     }
 }
@@ -3283,7 +3294,7 @@ mod w27_night_mode_tests {
             assert_eq!(qam.night_mode_config(), old);
             assert_eq!(ctx.data(|d| d.get_temp(key)), Some(old));
             ensure_display_color_loaded(&mut launcher, &launcher_ctx);
-            assert_eq!(night_mode_strength_at(launcher.night_mode_config(), Some(0)), None);
+            assert_eq!(night_mode_strength_at(launcher.night_mode_config(), test_night_sample(0)), None);
         }
 
         // Untrusted viewport drafts can be observed by UI tests but are not
@@ -3319,14 +3330,44 @@ mod w27_night_mode_tests {
         s.color_loaded = true;
         let mut actions = Vec::new();
         let old = s.night_mode;
-        assert!(!s.edit_qam_night_mode(&ctx, &mut actions, old, false, |_| panic!("unsupported edit")));
+        let wake = current_wake_epoch();
+        assert!(!s.edit_night_control(&ctx, &mut actions, old, false, wake, NightControl::Schedule));
         assert_eq!(actions.len(), 1);
         s.color_engine.hdr_guard = color_pass::HdrColorGuard::AUTO_HDR_ACTIVE;
-        assert!(!s.edit_qam_night_mode(&ctx, &mut actions, old, true, |_| panic!("HDR edit")));
+        assert!(!s.edit_night_control(&ctx, &mut actions, old, true, wake, NightControl::Schedule));
         assert_eq!(actions.len(), 2);
         assert!(!commit_display_color_readback(&mut s, &ctx, |_, _| panic!("HDR edit"),
             |_, _| panic!("HDR disk mutation")).unwrap());
         assert_eq!(s.night_mode_config(), old);
+    }
+
+    #[test]
+    fn manual_lease_does_not_render_until_a_real_write_readback_confirms_it() {
+        NIGHT_PREFERENCE_RECEIPT.set(None);
+        let ctx = egui::Context::default();
+        let mut s = SettingsState::default();
+        s.color_loaded = true;
+        let old = s.night_mode_config();
+        let start = NightWallTime::from_parts(23 * 3600, 23 * 60).unwrap();
+        let midnight = NightWallTime::from_parts(24 * 3600, 0).unwrap();
+        let dawn = NightWallTime::from_parts(30 * 3600, 6 * 60).unwrap();
+        let mut draft = old;
+        draft.color_temp_kelvin = 3200;
+        assert!(draft.set_manual_until_morning_at(true, Some((start, 30 * 3600))).unwrap());
+        let result = commit_display_color_readback(&mut s, &ctx, |_, night| *night = draft,
+            |expected, _| Ok(*expected));
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        assert_eq!(s.night_mode_config(), old);
+        assert_eq!(night_mode_strength_at(s.night_mode_config(), Some(midnight)), None);
+        assert!(commit_display_color_readback(&mut s, &ctx, |_, night| *night = draft,
+            |_, desired| Ok(*desired)).unwrap());
+        let confirmed = s.night_mode_config();
+        assert!(!confirmed.schedule_enabled());
+        assert_eq!(qam_night_runtime(confirmed, None, true, false, false, false, true), AwaitingClock);
+        assert_eq!(qam_night_runtime(confirmed, Some(midnight), true, true, false, false, true), Hdr);
+        assert_eq!(qam_night_runtime(confirmed, Some(midnight), true, false, false, false, true), ViewportTint);
+        assert_eq!(qam_night_runtime(confirmed, Some(dawn), true, false, false, false, true), Off);
+        NIGHT_PREFERENCE_RECEIPT.set(None);
     }
 
     #[test]
@@ -3336,12 +3377,12 @@ mod w27_night_mode_tests {
             schedule: display_ergonomics::NightModeSchedule::new(22 * 60, 6 * 60),
             color_temp_kelvin: 3400,
         };
-        let at_midnight = Some(0);
+        let at_midnight = test_night_sample(0);
         for (minute, supported, hdr, ctm, direct, viewport, want) in [
             (at_midnight, false, false, false, false, false, Unavailable),
-            (Some(6 * 60), true, true, false, true, false, Hdr),
+            (test_night_sample(6 * 60), true, true, false, true, false, Hdr),
             (None, true, false, false, false, true, AwaitingClock),
-            (Some(6 * 60), true, false, false, true, true, OutsideSchedule),
+            (test_night_sample(6 * 60), true, false, false, true, true, OutsideSchedule),
             (at_midnight, true, false, false, true, true, DirectScanout),
             (at_midnight, true, false, true, true, true, NotProjected),
             (at_midnight, true, false, false, false, false, NotProjected),

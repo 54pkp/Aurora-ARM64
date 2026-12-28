@@ -5971,59 +5971,107 @@ pub(super) fn profile_notch_slider(
 }
 
 fn steam_overlay_choice(rows: &mut DrawerRows<'_>, step: Step, store: &mut ProfileStore, active_app: Option<AppId>) -> bool {
-    use super::{steam_perf_track_pointer, visible_qam_tick};
-    use super::super::steam_ui::{primitives::SpSliderFocus, qam::performance::paint_hud_overlay_slider};
+    use super::{QamPerfEditGate, qam_perf_edit_key, steam_perf_track_pointer, visible_qam_tick};
+    use super::super::steam_ui::{
+        primitives::{SpSliderFocus, visible_selection_pointer}, qam::performance::paint_hud_overlay_slider,
+    };
 
     let item = qa_id("perf-profile-overlay");
+    let track_id = item.with("hud-track");
     let overlay = store.active_profile(active_app).overlay_level;
     let selected = usize::from(overlay.as_u8());
     let upper = OverlayLevel::ALL.len() - 1;
     let fraction = |index: usize| index as f32 / upper as f32;
     let rect = super::steam_qam_field_rect(rows, 76.0);
-    let clip = if rows.active { rows.clip } else { egui::Rect::NOTHING };
-    rows.focus.mark_steppable(item);
-    let hit = rows.focus.item(rows.ui, item, rect, clip, rows.place);
-    let bar = paint_hud_overlay_slider(rows.ui.painter(), rect,
+    let clip = rows.clip.intersect(rows.ui.clip_rect()).intersect(rows.ui.painter().clip_rect());
+    let ctx = rows.ui.ctx().clone();
+    let enabled = rows.active && rows.ui.is_visible() && rows.ui.is_enabled() && !ctx.will_discard();
+    let was_focused = rows.focus.current == Some(item);
+    let bar = paint_hud_overlay_slider(&rows.ui.painter().with_clip_rect(clip), rect,
         t!("Performance overlay level"), overlay_level_label(overlay), fraction(selected),
-        &[t!("Off"), "1", "2", "3", "4"], hit.focused, rows.s,
-        (rows.active && rows.ui.is_enabled()).then_some(SpSliderFocus { id: item, animate: rect.intersects(rows.clip) }));
-    let visible = rect.intersect(rows.clip).intersect(rows.ui.painter().clip_rect());
-    if !rows.active || !visible.is_positive() || !bar.is_positive()
-        || ![bar.min.x, bar.min.y, bar.max.x, bar.max.y].into_iter().all(f32::is_finite)
-    {
+        &[t!("Off"), "1", "2", "3", "4"], was_focused, rows.s,
+        enabled.then_some(SpSliderFocus { id: item, animate: rect.intersects(clip) }));
+    let binding = ctx.data_mut(|data| {
+        let gate = data.get_temp_mut_or_default::<QamPerfEditGate>(qam_perf_edit_key());
+        let frame = gate.current.as_mut()?;
+        // As in the normal QAM edit gate, exclude decorative horizontal bleed
+        // but require complete vertical geometry and the actual painted rail.
+        let field = egui::Rect::from_min_max(
+            pos2(rect.left().max(frame.viewport.left()), rect.top()),
+            pos2(rect.right().min(frame.viewport.right()), rect.bottom()),
+        );
+        let full = enabled && field.is_finite() && field.is_positive()
+            && clip.contains_rect(field) && bar.is_finite() && bar.is_positive()
+            && field.contains_rect(bar);
+        let eligible = full && frame.input.eligible && frame.profile.is_some();
+        let stable = eligible && gate.previous.as_ref().is_some_and(|before| {
+            before.number.checked_add(1) == Some(frame.number)
+                && before.owner == frame.owner && before.profile == frame.profile
+                && before.viewport == frame.viewport
+                && before.rows.contains(&(item, field)) && before.rows.contains(&(track_id, bar))
+        });
+        if eligible {
+            frame.rows.push((item, field));
+            frame.rows.push((track_id, bar));
+        }
+        Some((frame.number, frame.owner.with((frame.profile, track_id)), field, frame.input, full, stable))
+    });
+    let full = binding.is_some_and(|(_, _, _, _, full, _)| full);
+    if full {
+        rows.focus.mark_steppable(item);
+    }
+    // Offscreen logical rows remain revealable without registering clickable
+    // geometry or reserving Left/Right from the other drawer navigation.
+    let hit = rows.focus.item(rows.ui, item, rect, if full { clip } else { egui::Rect::NOTHING }, rows.place);
+    let Some((frame, owner, field, input, full, stable)) = binding else { return false };
+    if hit.focused != was_focused || (full && input.eligible && !stable) {
+        ctx.request_repaint();
+    }
+    let focused = hit.focused && input.focus == Some(item);
+    let pointer_activation = hit.response.as_ref().is_some_and(|response| response.clicked());
+    let a = input.a && focused && hit.activated && !pointer_activation;
+    if a && !full && enabled {
+        ctx.data_mut(|data| {
+            data.get_temp_mut_or_default::<QamPerfEditGate>(qam_perf_edit_key()).reveal = Some((item, field));
+        });
+    }
+    if !stable {
         return false;
     }
-
-    // Keep the existing full-row drag ownership, closest-notch quantization
-    // and clipping gate. Hit testing uses the painter's actual travel range.
-    let next = if let Some(pointer) = steam_perf_track_pointer(rows, visible, bar, true)
-        && rect.contains(pointer)
-    {
+    // Preserve closest-notch full-row scrubbing, but only if the *press*
+    // belongs to this settled profile/visit. The existing capture also
+    // revokes an out-and-back contact, not just a release outside the rail.
+    let delta = if a { 2 } else if focused && !input.a { step.for_item(item, false) } else { 0 };
+    let touch = input.touch && !input.a && delta == 0;
+    let pointer = touch.then(|| steam_perf_track_pointer(rows, field, bar, true)).flatten();
+    let (down, up) = rows.ui.input(|i| (i.pointer.primary_down(), i.pointer.primary_released()));
+    let (released, held) = visible_selection_pointer(rows.ui, owner, field, clip, touch,
+        up && pointer.is_some(), down && pointer.is_some());
+    let next = if (released || held) && let Some(pointer) = pointer {
         let f = ((pointer.x - bar.left()) / bar.width().max(1.0)).clamp(0.0, 1.0);
-        let next = (f * upper as f32).round() as usize;
-        if !visible_qam_tick(bar, visible, fraction(next)) {
-            return false;
-        }
         rows.focus.current = Some(item);
         rows.focus.by_pointer = true;
-        next
+        (f * upper as f32).round() as usize
+    } else if delta > 1 {
+        (selected + 1) % (upper + 1)
+    } else if delta != 0 && !down && !up {
+        (selected as i32 + delta.signum()).clamp(0, upper as i32) as usize
     } else {
-        let pointer_activation = hit.response.as_ref().is_some_and(|response| response.clicked());
-        let delta = step.for_item(item, hit.activated && !pointer_activation);
-        if delta == 0 {
-            return false;
-        }
-        let next = if delta > 1 { (selected + 1) % (upper + 1) }
-            else { (selected as i32 + delta.signum()).clamp(0, upper as i32) as usize };
-        if !visible_qam_tick(bar, visible, fraction(next)) {
-            return false;
-        }
-        next
+        return false;
     };
-    if next != selected && let Some(&next) = OverlayLevel::ALL.get(next) {
-        return store.update_active(active_app, |p| p.overlay_level = next);
+    if next == selected || !visible_qam_tick(bar, field, fraction(next)) {
+        return false;
     }
-    false
+    let accepted = ctx.data_mut(|data| {
+        let gate = data.get_temp_mut_or_default::<QamPerfEditGate>(qam_perf_edit_key());
+        if gate.used_frame == Some(frame) {
+            return false;
+        }
+        gate.used_frame = Some(frame);
+        true
+    });
+    accepted && OverlayLevel::ALL.get(next).is_some_and(|&next|
+        store.update_active(active_app, |profile| profile.overlay_level = next))
 }
 
 // Resolve the destination at edit time: enabling per-game above already switched this frame.
@@ -7572,40 +7620,77 @@ mod tests {
     }
 
     #[test]
-    fn w40_qam_overlay_leading_rail_preserves_scope_and_rejects_clipped_notch() {
+    fn w41_qam_overlay_uses_fresh_visible_owner_input_and_preserves_drag_and_profile() {
+        use super::super::{PendingInput, QamPerfEditInput, begin_qam_perf_edits, end_qam_perf_edits, qam_perf_edit_profile};
         use super::super::super::focus::Place;
+        use egui::{Event, Modifiers, PointerButton};
+
         let ctx = egui::Context::default();
         ui::install_fonts(&ctx);
         let mut store = ProfileStore::default();
         let app = Some(553420);
         assert_eq!(edit_scope(&mut store, app, app, ScopeEdit::PerGame(true)), (true, None));
         store.update_active(app, |p| p.overlay_level = OverlayLevel::ALL[0]);
-        let global = store.global.overlay_level;
+        store.update_active(None, |p| p.overlay_level = OverlayLevel::ALL[4]);
         let bounds = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(620.0, 250.0));
+        let cut = egui::Rect::from_min_max(pos2(0.0, 88.0), bounds.max);
         let theme = ui::Theme::daylight();
-        let mut focus = Focus::default();
         let item = qa_id("perf-profile-overlay");
-        for (clip, changed) in [
-            (egui::Rect::from_min_max(pos2(0.0, 88.0), bounds.max), false),
-            (bounds, true),
-        ] {
-            let mut first = true;
-            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(bounds), ..Default::default() }, |ui| {
+        let no_pointer = Vec::new;
+        let mut frame = |visit, active_app, scope_toggle, clip, press, delta, events: Vec<Event>| {
+            if let Some(on) = scope_toggle {
+                let _ = edit_scope(&mut store, active_app, active_app, ScopeEdit::PerGame(on));
+            }
+            let pending = PendingInput {
+                press, dir: (delta != 0).then_some(Dir::Right), block_activate: delta != 0,
+                ..Default::default()
+            };
+            let mut focus = Focus::default();
+            let mut changed = false;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(bounds), events, ..Default::default() }, |ui| {
                 focus.current = Some(item);
-                focus.begin(ui, None, false);
+                focus.begin(ui, None, press);
+                begin_qam_perf_edits(ui.ctx(), egui::Id::new(("w41-overlay-visit", visit)), bounds,
+                    QamPerfEditInput::from_pending(&pending, true, Some(item), false));
+                qam_perf_edit_profile(ui.ctx(), store.active_scope(active_app), false, false);
                 let mut rows = DrawerRows {
                     ui, theme: &theme, focus: &mut focus, clip, span: egui::Rangef::new(36.0, 584.0),
                     y: 30.0, s: 1.0, active: true, place: Place::Page, open_style: true,
                 };
-                let step = Step { item: Some(item), delta: if first { 1 } else { 0 } };
-                assert_eq!(steam_overlay_choice(&mut rows, step, &mut store, app), first && changed);
+                changed |= steam_overlay_choice(&mut rows, Step { item: Some(item), delta }, &mut store, active_app);
                 assert!((rows.y - 106.0).abs() < 0.01, "preserve the 76px profile slot");
-                first = false;
+                let reveal = end_qam_perf_edits(ui.ctx());
+                if clip == cut && press && delta == 0 {
+                    assert_eq!(reveal.map(|(id, _)| id), Some(item), "hidden A only reveals");
+                }
             });
             out.textures_delta.clear();
-        }
-        assert_eq!(store.active_profile(app).overlay_level, OverlayLevel::ALL[1]);
-        assert_eq!(store.global.overlay_level, global);
+            (changed, focus.was_steppable(item), store.active_profile(active_app).overlay_level.as_u8())
+        };
+        assert_eq!(frame(1, app, None, cut, false, 1, no_pointer()), (false, false, 0));
+        assert_eq!(frame(1, app, None, cut, true, 0, no_pointer()), (false, false, 0));
+        assert_eq!(frame(1, app, None, bounds, false, 1, no_pointer()), (false, true, 0));
+        assert_eq!(frame(1, app, None, bounds, false, 1, no_pointer()), (true, true, 1));
+        assert_eq!(frame(1, app, None, bounds, true, 0, no_pointer()), (true, true, 2));
+        assert_eq!(frame(1, app, Some(false), bounds, true, 0, no_pointer()), (false, true, 4));
+        assert_eq!(frame(1, app, None, bounds, false, 0, no_pointer()), (false, true, 4));
+        assert_eq!(frame(1, app, None, bounds, true, 0, no_pointer()), (true, true, 0), "A wraps");
+        assert_eq!(frame(2, None, None, bounds, false, 1, no_pointer()), (false, true, 0));
+        assert_eq!(frame(2, None, None, bounds, false, 1, no_pointer()), (true, true, 1));
+
+        let left = pos2(38.0, 68.0);
+        let right = pos2(581.0, 68.0);
+        let button = |pos, pressed| Event::PointerButton {
+            pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+        };
+        let press = |pos| vec![Event::PointerMoved(pos), button(pos, true)];
+        assert_eq!(frame(2, None, None, bounds, false, 0, press(left)), (true, true, 0));
+        assert_eq!(frame(2, None, None, bounds, false, 0, vec![Event::PointerMoved(right)]), (true, true, 4));
+        assert_eq!(frame(2, None, None, cut, false, 0, no_pointer()), (false, false, 4));
+        assert_eq!(frame(3, None, None, bounds, false, 0, no_pointer()), (false, true, 4));
+        assert_eq!(frame(3, None, None, bounds, false, 0,
+            vec![Event::PointerMoved(left), button(left, false)]), (false, true, 4), "never reuse old release");
+        assert_eq!(frame(3, None, None, bounds, false, 0, press(left)), (true, true, 0));
     }
 
     #[test]

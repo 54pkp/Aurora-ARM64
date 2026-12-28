@@ -2617,6 +2617,8 @@ impl Runner {
                 if voice_chat == 0 || self.retired.contains(&voice_chat) => return,
             Wire::Call(Notice::Rejoin { .. }) => return, // Only the pinned RejoinRoom message may request a move.
             Wire::Call(Notice::Ended { voice_chat }) => {
+                // The peer wire may need this before its open receipt; only
+                // terminal_chat_notice can admit it to the current reducer.
                 self.friend_wire.observe_remote_end(voice_chat);
                 let Some(ended) = self.terminal_chat_notice(voice_chat) else { return };
                 ended

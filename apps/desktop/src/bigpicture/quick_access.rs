@@ -15,7 +15,7 @@ use super::steam_ui::qam::performance::{PerformanceReadout, ReadoutKind, draw_re
 use super::color_pass::{
     ColorPreset, DISPLAY_TEMP_STEPS_K, VIBRANCY_MAX, VIBRANCY_MIN,
 };
-use super::system::display_ergonomics::NightModeConfig;
+use super::system::display_ergonomics::{NightControl, NightModeConfig};
 use super::system::recording::{RecordingMode, RecordingState};
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 use super::system::recording::RecordingScope;
@@ -1216,10 +1216,6 @@ fn perf_profile_app_for_playback(playing: Option<AppId>, page: &Page, playback: 
     perf_profile_app(playing, page)
 }
 
-fn toggle_night_mode(cfg: &mut NightModeConfig) {
-    cfg.enabled = !cfg.enabled;
-}
-
 fn qam_night_mode_supported() -> bool {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     { super::system::dock_profile::live_dock_session() }
@@ -1229,7 +1225,7 @@ fn qam_night_mode_supported() -> bool {
 
 fn apply_qam_night_mode(
     rows: &DrawerRows<'_>, bp: &mut BigPicture, f: &mut Frame<'_>, current: &mut NightModeConfig,
-    supported: bool, edit: impl FnOnce(&mut NightModeConfig),
+    supported: bool, wake: u64, control: NightControl,
 ) {
     let ctx = rows.ui.ctx();
     if !rows.active || !rows.ui.is_enabled() || f.app.demo || f.app.exiting
@@ -1237,7 +1233,7 @@ fn apply_qam_night_mode(
     {
         return;
     }
-    if bp.settings.edit_qam_night_mode(ctx, f.actions, *current, supported, edit) {
+    if bp.settings.edit_night_control(ctx, f.actions, *current, supported, wake, control) {
         *current = bp.settings.night_mode_config();
         play_sound(ctx, bp, f, Cue::Confirm);
     }
@@ -8652,8 +8648,11 @@ fn steam_quick_settings_rows(
         None::<super::system::display_ergonomics::ViewScalePreference>, Some(t!("Unavailable")),
     );
     let night_supported = qam_night_mode_supported();
+    let night_wake = current_wake_epoch();
+    let night_time = night_supported.then(|| bp.settings.qam_night_wall_time(&ctx, *night_mode, night_wake)).flatten();
+    let night_manual = night_mode.manual_active_at(night_time);
     let night_runtime_note = (!f.app.demo && night_supported).then(|| bp.settings.qam_night_mode_notice(
-        &bp.sys_status.clock, night_supported, bp.surface == super::PictureSurface::Launcher,
+        *night_mode, night_time, night_supported, bp.surface == super::PictureSurface::Launcher,
     )).flatten();
     // The renderer derives this plan from the same HDR gate the edit API
     // rechecks; do not duplicate the HDR/env/dock checks in the UI.
@@ -8661,6 +8660,7 @@ fn steam_quick_settings_rows(
         super::color_pass::ColorPassPlan::BypassedForHdr);
     let night_mode_disabled = if !night_supported { Some(t!("Unavailable")) }
         else if night_hdr { Some(t!("Night Mode paused while HDR is active.")) }
+        else if night_manual.is_none() { Some(t!("Unknown")) }
         else if !accepts_quick_writes { Some(t!("Read-only")) } else { None };
     let sys = &bp.sys_status;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -8787,7 +8787,10 @@ fn steam_quick_settings_rows(
         airplane_mode,
         wifi_enabled,
         bluetooth_enabled,
-        night_mode: night_mode.enabled,
+        // Carry the authority's actual readback across the renderer boundary.
+        // Unsupported/unknown is not Off; known preference remains visible
+        // while HDR or read-only permissions prevent changing it.
+        night_mode: night_supported.then_some(night_manual).flatten(),
         auto_scale_ui: view_scale.as_ref().map(|value| value.is_auto()),
     };
     let native = bp.in_game();
@@ -9045,8 +9048,9 @@ fn steam_quick_settings_rows(
             }
         }
         QuickSettingsSectionIntent::ToggleNightMode => {
-            if night_mode_disabled.is_none() {
-                apply_qam_night_mode(rows, bp, f, night_mode, night_supported, toggle_night_mode);
+            if night_mode_disabled.is_none() && let Some(shown_active) = night_manual {
+                apply_qam_night_mode(rows, bp, f, night_mode, night_supported, night_wake,
+                    NightControl::ManualUntilMorning { shown_active });
             }
         }
         QuickSettingsSectionIntent::ToggleAutoScaleUi => {
@@ -10207,26 +10211,31 @@ fn system_rows(
     rows.separator();
     section_caption(rows, steam_skin, palette, t!("Display"));
     let supported = qam_night_mode_supported();
-    if toggle_row(
-        rows, steam_skin, palette, qa_id("night-mode"), icons::EYE, t!("Night mode"), night_mode.enabled,
-    ) {
-        apply_qam_night_mode(rows, bp, f, night_mode, supported, toggle_night_mode);
+    let night_wake = current_wake_epoch();
+    let night_time = supported.then(|| bp.settings.qam_night_wall_time(rows.ui.ctx(), *night_mode, night_wake)).flatten();
+    let manual_label = t!("Enable Night Mode Until Morning");
+    if let Some(shown_active) = night_mode.manual_active_at(night_time) {
+        if toggle_row(rows, steam_skin, palette, qa_id("night-mode"), icons::EYE, manual_label, shown_active) {
+            apply_qam_night_mode(rows, bp, f, night_mode, supported, night_wake,
+                NightControl::ManualUntilMorning { shown_active });
+        }
+    } else {
+        rows.note(&format!("{manual_label} · {}", t!("Unknown")));
     }
-    if toggle_row(
-        rows, steam_skin, palette, qa_id("night-mode-schedule"), icons::CLOCK, t!("Use schedule"),
-        night_mode.use_schedule,
-    ) {
-        apply_qam_night_mode(rows, bp, f, night_mode, supported, |cfg| cfg.use_schedule = !cfg.use_schedule);
+    if toggle_row(rows, steam_skin, palette, qa_id("night-mode-schedule"), icons::CLOCK, t!("Use schedule"),
+        night_mode.schedule_enabled())
+    {
+        apply_qam_night_mode(rows, bp, f, night_mode, supported, night_wake, NightControl::Schedule);
     }
     if let Some(note) = bp.settings.qam_night_mode_notice(
-        &bp.sys_status.clock, supported, bp.surface == super::PictureSurface::Launcher,
+        *night_mode, night_time, supported, bp.surface == super::PictureSurface::Launcher,
     ) {
         rows.note(&note);
-    } else if night_mode.use_schedule {
+    } else if night_mode.schedule_enabled() {
         rows.note(&format!("{} · {} · {}K", t!("Night Mode Schedule"), night_mode.schedule.format_window(),
             night_mode.clamped_kelvin()));
-    } else if night_mode.enabled {
-        rows.note(&format!("{} · {}K", t!("Night mode"), night_mode.clamped_kelvin()));
+    } else if night_mode.manual_active_at(night_time) == Some(true) {
+        rows.note(&format!("{manual_label} · {}K", night_mode.clamped_kelvin()));
     }
     rows.separator();
     section_caption(rows, steam_skin, palette, t!("Account"));
@@ -12836,19 +12845,25 @@ fn s04_10_perf_profile_app_falls_back_to_game_detail_and_manage_pages() {
 
 #[cfg(test)]
 #[test]
-fn toggling_night_mode_preserves_use_schedule_flag() {
+fn qam_manual_state_does_not_echo_the_schedule_switch() {
+    use super::system::display_ergonomics::NightWallTime;
     let mut cfg = NightModeConfig {
-        enabled: false,
+        enabled: true,
         use_schedule: true,
         ..NightModeConfig::default()
     };
-    toggle_night_mode(&mut cfg);
-    assert!(cfg.enabled);
-    assert!(cfg.use_schedule, "toggling Night Mode on must preserve use_schedule");
+    let at_23 = NightWallTime::from_parts(23 * 3600, 23 * 60).unwrap();
+    let midnight = NightWallTime::from_parts(24 * 3600, 0).unwrap();
+    let deadline = 30 * 3600;
 
-    toggle_night_mode(&mut cfg);
-    assert!(!cfg.enabled);
-    assert!(cfg.use_schedule, "toggling Night Mode off must preserve use_schedule");
+    assert_eq!(cfg.manual_active_at(Some(at_23)), Some(false));
+    assert!(cfg.set_manual_until_morning_at(true, Some((at_23, deadline))).unwrap());
+    assert_eq!(cfg.manual_active_at(Some(midnight)), Some(true));
+    assert_eq!(cfg.manual_active_at(None), None);
+    assert!(cfg.set_manual_until_morning_at(false, None).unwrap());
+    assert_eq!(cfg.manual_active_at(Some(midnight)), Some(false));
+    assert!(cfg.schedule_enabled(), "clearing a lease must preserve the daily schedule");
+    assert_eq!(cfg.configured_state_at(Some(midnight)), Some(true));
 }
 
 #[cfg(test)]
@@ -14106,7 +14121,7 @@ fn w92_steam_quick_settings_matches_official_4_sections_without_unofficial_clutt
         airplane_mode: Some(false),
         wifi_enabled: Some(true),
         bluetooth_enabled: Some(true),
-        night_mode: false,
+        night_mode: Some(false),
         auto_scale_ui: Some(true),
     };
 
@@ -14686,7 +14701,7 @@ fn w105_qam_mic_level_never_fabricates_77_and_tracks_live_provider_state() {
         airplane_mode: Some(false),
         wifi_enabled: Some(true),
         bluetooth_enabled: Some(false),
-        night_mode: false,
+        night_mode: Some(false),
         auto_scale_ui: Some(true),
     };
     let ctx = egui::Context::default();

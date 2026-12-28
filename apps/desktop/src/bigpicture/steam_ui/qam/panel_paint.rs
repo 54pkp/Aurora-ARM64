@@ -1363,11 +1363,24 @@ pub fn paint_qam_toggle_row_sampled(
         20.0,
         30.5,
         label,
-        on,
+        Some(on),
         focused,
         show_separator,
         scale,
         sample,
+    );
+}
+
+/// Preserve the exact switch row, icon, label and rail without inventing
+/// a checked or unchecked endpoint when authoritative readback is missing.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn paint_qam_toggle_row_unavailable(
+    p: &Painter, row_rect: Rect, content_span_x: Rangef, icon: QamRowIcon,
+    label: &str, show_separator: bool, scale: f32,
+) {
+    paint_qam_toggle_row_with_icon_slot(
+        p, row_rect, content_span_x, icon, 20.0, 30.5, label, None,
+        false, show_separator, scale, None,
     );
 }
 
@@ -1380,7 +1393,7 @@ fn paint_qam_toggle_row_with_icon_slot(
     icon_slot_w_css: f32,
     text_offset_css: f32,
     label: &str,
-    on: bool,
+    on: Option<bool>,
     focused: bool,
     show_separator: bool,
     scale: f32,
@@ -1454,6 +1467,19 @@ fn paint_qam_toggle_row_with_icon_slot(
         sp.rect_filled(halo, corner_radius(halo_h * 0.5), QamPalette::RAIL_ICON_IDLE);
     }
 
+    let Some(on) = on else {
+        // Same pill silhouette, no On/Off thumb, no accent or animation.
+        // The separate reason note remains under the owner's row layout.
+        sp.rect_filled(toggle_rect, corner_radius(toggle_h * 0.5), QamPalette::SURFACE_15);
+        sp.rect_stroke(
+            toggle_rect, corner_radius(toggle_h * 0.5),
+            Stroke::new(s.max(1.0), QamPalette::RAIL_ICON_IDLE), StrokeKind::Inside,
+        );
+        if show_separator {
+            paint_row_separator(p, content_span_x, row_rect.bottom(), s);
+        }
+        return;
+    };
     let endpoint = f32::from(u8::from(on));
     let (thumb, rail) = sample.filter(|(thumb, rail)| thumb.is_finite() && rail.is_finite())
         .map_or((endpoint, endpoint), |(thumb, rail)| (thumb.clamp(-0.25, 1.25), rail.clamp(0.0, 1.0)));
@@ -2957,7 +2983,7 @@ fn paint_performance_body(
                         36.0,
                         45.6,
                         label,
-                        on,
+                        Some(on),
                         false,
                         true,
                         s,
@@ -3116,6 +3142,53 @@ mod tests {
                 hardware_heading: (!extra.is_empty()).then_some("设备"),
                 extra_rows: extra,
             }),
+        }
+    }
+
+    #[test]
+    fn w41_qam_unknown_night_mode_keeps_pill_without_either_thumb() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 600.0));
+        for scale in [1.42_f32, 1.42 * 1.25, 1.42 * 1.50] {
+            let row = Rect::from_min_size(pos2(100.0, 100.0), vec2(660.0, TOGGLE_ROW_HEIGHT_CSS * scale));
+            let span = Rangef::new(130.0, 730.0);
+            let right = (span.max - 3.3 * scale).max(span.min + TOGGLE_WIDTH_CSS * scale);
+            let cy = row.center().y - 0.3 * scale;
+            let rail = Rect::from_min_max(
+                pos2(right - TOGGLE_WIDTH_CSS * scale, cy - TOGGLE_HEIGHT_CSS * scale * 0.5),
+                pos2(right, cy + TOGGLE_HEIGHT_CSS * scale * 0.5),
+            );
+            for state in [Some(false), Some(true), None] {
+                let mut out = ctx.run_ui(
+                    egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                    |ui| match state {
+                        Some(on) => paint_qam_toggle_row(ui.painter(), row, span, QamRowIcon::NightMode,
+                            "Night mode", on, false, true, scale),
+                        None => paint_qam_toggle_row_unavailable(ui.painter(), row, span, QamRowIcon::NightMode,
+                            "Night mode", true, scale),
+                    },
+                );
+                out.textures_delta.clear();
+                let mut pill = false;
+                let mut thumbs = Vec::new();
+                for shape in &out.shapes {
+                    match &shape.shape {
+                        Shape::Rect(rect) if rect.rect.min.distance(rail.min) < 0.01
+                            && rect.rect.max.distance(rail.max) < 0.01 => pill = true,
+                        Shape::Circle(circle) if rail.contains(circle.center) && circle.fill == QamPalette::WHITE =>
+                            thumbs.push(circle.center.x),
+                        _ => {}
+                    }
+                }
+                assert!(pill, "known and unknown all preserve identical pill bounds");
+                match state {
+                    Some(on) => {
+                        assert_eq!(thumbs.len(), 1);
+                        assert_eq!(thumbs[0] > rail.center().x, on);
+                    }
+                    None => assert!(thumbs.is_empty(), "unknown has no endpoint ink"),
+                }
+            }
         }
     }
 
