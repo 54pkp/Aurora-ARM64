@@ -138,13 +138,15 @@ pub(super) fn group_body(state: &client::State, text: &str, game: Option<&GameIn
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct GroupInviteLogin { owner: SteamId, login: u64, epoch: u64 }
 impl GroupInviteLogin {
-    fn from_frame(f: &Frame<'_>) -> Option<Self> {
+    fn identity(f: &Frame<'_>) -> Option<Self> {
         let owner = f.app.state.steam_id;
         let login = f.app.qam_identity_epochs().0;
         let epoch = f.app.state.launch_epoch;
-        (!f.app.demo && !f.app.exiting && f.app.state.online()
-            && f.app.state.phase == client::state::Phase::LoggedIn
-            && owner != 0 && login != 0 && epoch != 0).then_some(Self { owner, login, epoch })
+        (!f.app.demo && !f.app.exiting && owner != 0 && login != 0 && epoch != 0)
+            .then_some(Self {owner,login,epoch})
+    }
+    fn from_frame(f: &Frame<'_>) -> Option<Self> {
+        Self::identity(f).filter(|_|f.app.state.online() && f.app.state.phase == client::state::Phase::LoggedIn)
     }
 }
 
@@ -215,17 +217,55 @@ impl GroupInviteTicket {
 }
 
 #[derive(Clone)]
-enum GroupReviewPhase { Waiting, Preview(model::GroupInviteInfo), Denied, Sent(model::GroupInviteInfo) }
+struct ScopedGroupPending {
+    ticket: client::GroupRequestTicket,
+    pending: std::sync::Arc<std::sync::Mutex<client::GroupPending>>,
+}
+impl ScopedGroupPending {
+    fn new(pending: client::GroupPending, login: GroupInviteLogin, op: client::GroupOp) -> Option<Self> {
+        let ticket = *pending.ticket();
+        if ticket.owner != login.owner || ticket.launch_epoch != login.epoch || ticket.nonce == 0 || ticket.op != op {
+            pending.revoke();
+            return None;
+        }
+        Some(Self { ticket, pending: std::sync::Arc::new(std::sync::Mutex::new(pending)) })
+    }
+    fn revoke(&self) {
+        if let Ok(pending) = self.pending.lock() { pending.revoke(); }
+    }
+    fn receive(&self) -> Option<client::GroupReceipt> {
+        let mut pending = self.pending.lock().ok()?;
+        let result = pending.try_recv()?;
+        Some(group_matching_receipt(self.ticket,result))
+    }
+}
+fn group_matching_receipt(expected: client::GroupRequestTicket, result: client::GroupCompletion) -> client::GroupReceipt {
+    if result.ticket == expected {result.receipt}
+    else {client::GroupReceipt::Unknown("Group request receipt mismatch")}
+}
+fn group_wake(ctx: &egui::Context) -> impl Fn() + Send + Sync + 'static {
+    let ctx = ctx.clone();
+    move || ctx.request_repaint()
+}
+
 #[derive(Clone)]
-struct GroupReview { ticket: GroupInviteTicket, at: std::time::Instant, phase: GroupReviewPhase,
-    fence: Option<client::chat_groups::GroupInviteResolveFence> }
+enum GroupReviewPhase {
+    Waiting(ScopedGroupPending),
+    Preview(model::GroupInviteInfo, u64),
+    Denied,
+    Joining(ScopedGroupPending, model::GroupInviteInfo),
+    Unknown,
+    Confirmed(model::GroupInviteInfo),
+}
+#[derive(Clone)]
+struct GroupReview { ticket: GroupInviteTicket, at: std::time::Instant, phase: GroupReviewPhase }
 #[derive(Default, Clone)]
 pub(super) struct GroupInviteUi {
     login: Option<GroupInviteLogin>,
-    // Result API has only the reference key, not a per-message request nonce.
-    // Never reuse a cached, abandoned, denied or already-issued reference this
-    // login, nor overwrite another pending ticket. Bound memory fail-closed.
-    used: Vec<u64>,
+    // Only writes with an uncertain result need a read-only membership
+    // recheck. References themselves are not burnt: each new Resolve obtains
+    // a non-reused actor nonce, including another message with the same ref.
+    uncertain: Vec<u64>,
     review: Option<GroupReview>,
     frame: Option<u64>,
     presented: Option<(Id, u64)>,
@@ -235,50 +275,82 @@ const GROUP_INVITE_LOOKUP_WAIT: std::time::Duration = std::time::Duration::from_
 impl GroupInviteUi {
     fn key(_in_game: bool) -> Id { Id::unique("bp-group-invite-ui") }
 
+    fn note_uncertain(&mut self, reference: u64) {
+        if !self.uncertain.contains(&reference) && self.uncertain.len() < 256 {
+            self.uncertain.push(reference);
+        }
+    }
+
+    fn retire_review(&mut self) {
+        if let Some(r) = self.review.take() {
+            match r.phase {
+                GroupReviewPhase::Waiting(pending) => pending.revoke(),
+                GroupReviewPhase::Joining(pending, _) => {
+                    pending.revoke();
+                    self.note_uncertain(r.ticket.ref_id());
+                }
+                _ => {}
+            }
+        }
+        self.presented = None;
+    }
+
     pub(super) fn begin(bp: &BigPicture, ui: &Ui, f: &Frame<'_>, target: ChatTarget, active: bool) -> Self {
         let login = GroupInviteLogin::from_frame(f);
         let frame = ui.ctx().cumulative_frame_nr();
         let mut this = ui.ctx().data(|d| d.get_temp::<Self>(Self::key(bp.in_game()))).unwrap_or_default();
         if login.is_some() && this.login != login {
-            // Do not resurrect state or use a cache from another login. An
-            // offline gap alone must not enable reissuance of the same ref.
+            this.retire_review();
             this = Self { login, ..Default::default() };
         }
         let active = active && login.is_some();
         let continuous = this.frame.is_some_and(|prev| prev == frame || prev.checked_add(1) == Some(frame));
         if !active || !continuous || this.review.as_ref().is_some_and(|r|
             r.ticket.target != target || !r.ticket.live(&f.app.state, login)) {
-            this.review = None;
-            this.presented = None;
+            this.retire_review();
         }
         this.frame = active.then_some(frame);
-        if let Some(review) = this.review.as_mut() {
-            if matches!(review.phase, GroupReviewPhase::Waiting) {
-                let age = review.at.elapsed();
-                use client::chat_groups::GroupInviteResolveStatus as Status;
-                let status = review.fence.map(|f| f.observe()).unwrap_or(Status::Ambiguous);
-                if age >= GROUP_INVITE_LOOKUP_WAIT || status == Status::Ambiguous {
-                    review.phase = GroupReviewPhase::Denied;
-                } else if status == Status::Ready
-                    && let Some(receipt) = f.app.state.group_invite_previews.get(&review.ticket.reference.key()) {
-                    review.phase = match receipt {
-                        Ok(info) if review.ticket.matches_preview(info, super::now_unix()) => GroupReviewPhase::Preview(info.clone()),
-                        _ => GroupReviewPhase::Denied,
-                    };
-                } else {
-                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(100)
-                        .min(GROUP_INVITE_LOOKUP_WAIT.saturating_sub(age)));
+        if let Some(mut review) = this.review.take() {
+            let age = review.at.elapsed();
+            match &review.phase {
+                GroupReviewPhase::Waiting(pending) => {
+                    if let Some(receipt) = pending.receive() {
+                        review.phase = match receipt {
+                            client::GroupReceipt::Resolved(info) if review.ticket.matches_preview(&info, super::now_unix()) => {
+                                this.uncertain.retain(|r| *r != review.ticket.ref_id());
+                                GroupReviewPhase::Preview(info, pending.ticket.nonce)
+                            }
+                            _ => GroupReviewPhase::Denied,
+                        };
+                        this.presented = None;
+                    } else if age >= GROUP_INVITE_LOOKUP_WAIT {
+                        pending.revoke();
+                        review.phase = GroupReviewPhase::Denied;
+                        this.presented = None;
+                    } else { ui.ctx().request_repaint_after(GROUP_INVITE_LOOKUP_WAIT.saturating_sub(age)); }
                 }
-            } else if let GroupReviewPhase::Sent(info) = &review.phase {
-                if Self::open_member(&f.app.state, info) && Self::info_is_current(&f.app.state, &review.ticket, info, super::now_unix()) {
-                    // A current membership publication, not queue admission, enables navigation.
-                    review.phase = GroupReviewPhase::Preview(info.clone());
-                } else if review.at.elapsed() >= GROUP_INVITE_LOOKUP_WAIT {
-                    review.phase = GroupReviewPhase::Denied;
-                } else {
-                    ui.ctx().request_repaint_after(GROUP_INVITE_LOOKUP_WAIT.saturating_sub(review.at.elapsed()));
+                GroupReviewPhase::Joining(pending, info) => {
+                    if let Some(receipt) = pending.receive() {
+                        review.phase = match receipt {
+                            client::GroupReceipt::Joined {group_id, chat_id, ..}
+                                if group_id == info.group_id && chat_id == info.chat_id => GroupReviewPhase::Confirmed(info.clone()),
+                            client::GroupReceipt::Rejected(_) => GroupReviewPhase::Denied,
+                            _ => {
+                                this.note_uncertain(review.ticket.ref_id());
+                                GroupReviewPhase::Unknown
+                            }
+                        };
+                        this.presented = None;
+                    } else if age >= GROUP_INVITE_LOOKUP_WAIT {
+                        pending.revoke();
+                        this.note_uncertain(review.ticket.ref_id());
+                        review.phase = GroupReviewPhase::Unknown;
+                        this.presented = None;
+                    } else { ui.ctx().request_repaint_after(GROUP_INVITE_LOOKUP_WAIT.saturating_sub(age)); }
                 }
+                _ => {}
             }
+            this.review = Some(review);
         }
         this
     }
@@ -292,9 +364,6 @@ impl GroupInviteUi {
 
     fn new_operation(&mut self, id: Id, frame: u64, focused: bool, hit: bool) -> bool {
         let stable = self.presented.is_some_and(|(key, first)| key == id && first < frame);
-        // A focus/action transition needs a neutral, visible frame before a
-        // fresh activation. A pressed/released pointer on the old action
-        // cannot arm the new Join/Open action.
         if focused && !hit && !stable && self.presented.is_none_or(|(key, _)| key != id) {
             self.presented = Some((id, frame));
         }
@@ -311,11 +380,6 @@ impl GroupInviteUi {
         info: &model::GroupInviteInfo, now: u64) -> bool
     {
         ticket.matches_preview(info, now)
-            && state.group_invite_previews.get(&ticket.reference.key()).and_then(|r| r.as_ref().ok())
-                .is_some_and(|current| ticket.matches_preview(current, now)
-                    && current.group_id == info.group_id && current.chat_id == info.chat_id
-                    && current.expires == info.expires && current.kick_expires == info.kick_expires
-                    && current.already_member == info.already_member)
             && state.chat_groups.get(&info.group_id).is_none_or(|g| {
                 let perms = g.effective_permissions(model::steam_id_to_account(state.steam_id));
                 g.id == info.group_id && g.channel(info.chat_id).is_some_and(|c| !c.voice_allowed)
@@ -331,20 +395,21 @@ impl GroupInviteUi {
         })
     }
 
-    // The label and focus id change between preview and join; an old press
-    // cannot perform the new action. A group name is sanitized and never a code.
     pub(super) fn presentation(&self, state: &client::State, ticket: &GroupInviteTicket,
         active: bool) -> (u8, String)
     {
         if !active || !ticket.live(state, self.login) { return (0, t!("Unavailable").into()); }
         if let Some(r) = self.review.as_ref().filter(|r| &r.ticket == ticket) {
             return match &r.phase {
-                GroupReviewPhase::Waiting => (2, t!("Loading invite…").into()),
-                GroupReviewPhase::Denied => (0, t!("Group invitation unavailable").into()),
-                GroupReviewPhase::Sent(_) => (0, t!("Join request pending").into()),
-                GroupReviewPhase::Preview(info) if r.fence.is_some_and(|f|
-                    f.observe() == client::chat_groups::GroupInviteResolveStatus::Ready)
-                    && Self::info_is_current(state, ticket, info, super::now_unix()) => {
+                GroupReviewPhase::Waiting(_) => (0, t!("Loading invite…").into()),
+                GroupReviewPhase::Denied => (1, t!("Invitation unavailable · Retry preview").into()),
+                GroupReviewPhase::Joining(_, _) => (0, t!("Join request pending").into()),
+                GroupReviewPhase::Unknown => (1, t!("Join not confirmed · Recheck membership").into()),
+                GroupReviewPhase::Confirmed(info) => {
+                    if Self::open_member(state, info) { (4, t!("Open group").into()) }
+                    else { (1, t!("Membership confirmed · Recheck group").into()) }
+                }
+                GroupReviewPhase::Preview(info, _) if Self::info_is_current(state, ticket, info, super::now_unix()) => {
                     let name = super::chat_history::sanitize_display_text(&info.name);
                     let name = match &ticket.reference {
                         model::GroupInviteRef::Link { code } if !code.is_empty() => name.replace(code, ""),
@@ -352,19 +417,18 @@ impl GroupInviteUi {
                     };
                     if Self::open_member(state, info) { (4, format!("{name}\n{}", t!("Open group"))) }
                     else if info.already_member || state.chat_groups.contains_key(&info.group_id) {
-                        (0, t!("Group membership or text permission not verified").into())
+                        (1, t!("Group membership or text permission not verified · Recheck").into())
                     }
                     else { (3, format!("{name}\n{}", t!("Join group"))) }
                 }
-                _ => (0, t!("Group invitation expired").into()),
+                _ => (1, t!("Group invitation changed · Retry preview").into()),
             };
         }
-        if self.used.len() >= 256 || self.used.contains(&ticket.ref_id())
-            || state.group_invite_previews.contains_key(&ticket.reference.key())
-            || self.review.as_ref().is_some_and(|r| matches!(r.phase, GroupReviewPhase::Waiting | GroupReviewPhase::Sent(_))) {
-            return (0, t!("Group invitation unavailable; review cannot be verified").into());
+        if self.uncertain.contains(&ticket.ref_id()) {
+            (1, t!("Join not confirmed · Recheck membership").into())
+        } else {
+            (1, t!("Preview invitation").into())
         }
-        (1, t!("Preview invitation").into())
     }
 
     pub(super) fn activate(&mut self, bp: &mut BigPicture, ui: &Ui, f: &mut Frame<'_>,
@@ -377,36 +441,37 @@ impl GroupInviteUi {
             || self.presentation(&f.app.state, ticket, active).0 != phase { return; }
         match phase {
             1 => {
-                // A first explicit operation; no render-time resolution or join.
-                self.used.push(ticket.ref_id());
-                let fence = client::chat_groups::group_invite_resolve_fence(ticket.login.owner, &ticket.reference);
+                // A fresh explicit Resolve, including after an unknown write,
+                // is read-only. An old command's cache/Event cannot satisfy it.
+                self.retire_review();
+                let pending = f.app.client.try_resolve_group_invite(ticket.login.owner, ticket.login.epoch,
+                    ticket.reference.clone(), group_wake(ui.ctx()))
+                    .and_then(|p| ScopedGroupPending::new(p, ticket.login, client::GroupOp::Resolve));
                 self.review = Some(GroupReview { ticket: ticket.clone(), at: std::time::Instant::now(),
-                    phase: if fence.is_some() { GroupReviewPhase::Waiting } else { GroupReviewPhase::Denied }, fence });
-                if fence.is_some() {
-                    f.app.client.send(client::Command::ResolveGroupInvite { invite: ticket.reference.clone() });
-                }
+                    phase: pending.map(GroupReviewPhase::Waiting).unwrap_or(GroupReviewPhase::Denied) });
             }
             3 | 4 => {
                 let Some(review) = self.review.as_mut().filter(|r| &r.ticket == ticket) else { return; };
-                let GroupReviewPhase::Preview(info) = &review.phase else { return; };
-                let info = info.clone();
-                if !Self::info_is_current(&f.app.state, ticket, &info, super::now_unix()) { return; }
+                let (info, resolve_nonce) = match &review.phase {
+                    GroupReviewPhase::Preview(info, nonce) => (info.clone(), Some(*nonce)),
+                    GroupReviewPhase::Confirmed(info) => (info.clone(), None),
+                    _ => return,
+                };
                 let member = Self::open_member(&f.app.state, &info);
                 if phase == 4 && member {
                     self.review = None;
-                    bp.open(Page::Chat(ChatTarget::Group(info.group_id, info.chat_id)), f.now);
-                } else if phase == 3 && !member && !info.already_member {
-                    // A group-wide direct invite is narrowed to the displayed
-                    // text room; Link retains its exact code for server recheck.
-                    let invite_code = match &ticket.reference {
-                        model::GroupInviteRef::Link { code } => Some(code.clone()),
-                        model::GroupInviteRef::Direct { .. } => None,
-                    };
-                    review.phase = GroupReviewPhase::Sent(info.clone());
+                    super::open_chat_reviewed(bp, f, ChatTarget::Group(info.group_id, info.chat_id));
+                } else if phase == 3 && !member && !info.already_member
+                    && !f.app.state.chat_groups.contains_key(&info.group_id)
+                    && Self::info_is_current(&f.app.state, ticket, &info, super::now_unix())
+                    && let Some(nonce) = resolve_nonce
+                {
+                    let pending = f.app.client.try_join_group_invite(ticket.login.owner, ticket.login.epoch, nonce,
+                        ticket.reference.clone(), info.group_id, info.chat_id, group_wake(ui.ctx()))
+                        .and_then(|p| ScopedGroupPending::new(p, ticket.login, client::GroupOp::Join));
                     review.at = std::time::Instant::now();
-                    f.app.client.send(client::Command::JoinChatGroup {
-                        group_id: Some(info.group_id), chat_id: Some(info.chat_id), invite_code,
-                    });
+                    review.phase = pending.map(|p| GroupReviewPhase::Joining(p, info))
+                        .unwrap_or(GroupReviewPhase::Denied);
                 }
             }
             _ => {}
@@ -415,7 +480,514 @@ impl GroupInviteUi {
         ui.ctx().request_repaint();
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum GroupManagePlace { Roster, Group(u64), Voice(u64) }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum ManageKind { Create, Invite(u64), Voice(u64) }
 
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum ManageIntent {
+    Create { name: Option<String>, friends: Vec<SteamId> },
+    Invite { group: u64, friend: SteamId },
+    Voice { group: u64, name: String },
+}
+impl ManageIntent {
+    fn op(&self) -> client::GroupOp {
+        match self { Self::Create {..} => client::GroupOp::CreateGroup,
+            Self::Invite {..} => client::GroupOp::InviteFriend, Self::Voice {..} => client::GroupOp::CreateVoiceChannel }
+    }
+    fn kind(&self) -> ManageKind {
+        match self { Self::Create {..} => ManageKind::Create, Self::Invite {group,..} => ManageKind::Invite(*group),
+            Self::Voice {group,..} => ManageKind::Voice(*group) }
+    }
+    fn valid(&self, state: &client::State, login: GroupInviteLogin) -> bool {
+        if !manage_permitted(state, login, self.kind()) { return false; }
+        match self {
+            Self::Create { name, friends } => name.as_ref().is_none_or(|n| valid_group_name(n))
+                && friends.len() <= 64 && friends.iter().enumerate().all(|(i,id)|
+                    !friends[..i].contains(id) && eligible_friend(state, login, None, *id)),
+            Self::Invite {group, friend} => eligible_friend(state, login, Some(*group), *friend),
+            Self::Voice {name,..} => valid_group_name(name),
+        }
+    }
+    fn dispatch(&self, f: &Frame<'_>, login: GroupInviteLogin, ctx: &egui::Context) -> Option<ScopedGroupPending> {
+        if GroupInviteLogin::from_frame(f) != Some(login) || !self.valid(&f.app.state, login) { return None; }
+        let pending = match self {
+            Self::Create {name, friends} => f.app.client.try_create_chat_group(login.owner, login.epoch, name.clone(), friends.clone(), group_wake(ctx)),
+            Self::Invite {group,friend} => f.app.client.try_invite_to_chat_group(login.owner, login.epoch, *group, None, *friend, group_wake(ctx)),
+            Self::Voice {group,name} => f.app.client.try_create_voice_channel(login.owner, login.epoch, *group, name.clone(), group_wake(ctx)),
+        }?;
+        ScopedGroupPending::new(pending, login, self.op())
+    }
+}
+
+fn valid_group_name(name: &str) -> bool {
+    !name.trim().is_empty() && name.trim().chars().count() <= 100
+        && !name.chars().any(char::is_control)
+}
+fn manage_permitted(state: &client::State, login: GroupInviteLogin, kind: ManageKind) -> bool {
+    if !state.online() || state.phase != client::state::Phase::LoggedIn
+        || state.steam_id != login.owner || state.launch_epoch != login.epoch { return false; }
+    match kind {
+        ManageKind::Create => true,
+        ManageKind::Invite(group) | ManageKind::Voice(group) => state.chat_groups.get(&group).is_some_and(|g| {
+            let perms = g.effective_permissions(model::steam_id_to_account(login.owner));
+            g.id == group && group != 0 && match kind {
+                ManageKind::Invite(_) => perms.can_invite,
+                ManageKind::Voice(_) => perms.can_create_rename_delete_channel,
+                _ => false,
+            }
+        }),
+    }
+}
+fn eligible_friend(state: &client::State, login: GroupInviteLogin, group: Option<u64>, id: SteamId) -> bool {
+    id != 0 && id != login.owner && state.friends.get(&id) == Some(&Relationship::Friend)
+        && group.is_none_or(|g| state.chat_groups.get(&g).is_some_and(|g| !g.members.iter().any(|m| m.steam_id == id)))
+}
+
+#[derive(Clone)]
+enum ManageOutcome { Created(u64, bool), Invited(u64, SteamId), VoiceCreated(u64, u64), Rejected, Unknown }
+fn manage_outcome(intent: &ManageIntent, receipt: client::GroupReceipt) -> ManageOutcome {
+    match (intent, receipt) {
+        (ManageIntent::Create {..}, client::GroupReceipt::GroupCreated {group_id,name_saved})
+            if group_id != 0 => ManageOutcome::Created(group_id,name_saved),
+        (ManageIntent::Invite {group,friend}, client::GroupReceipt::InviteAccepted {group_id,chat_id,friend: who})
+            if *group == group_id && *friend == who && chat_id.is_none() => ManageOutcome::Invited(group_id,who),
+        (ManageIntent::Voice {group,..}, client::GroupReceipt::VoiceChannelCreated {group_id,chat_id})
+            if *group == group_id && chat_id != 0 => ManageOutcome::VoiceCreated(group_id,chat_id),
+        (_, client::GroupReceipt::Rejected(_)) => ManageOutcome::Rejected,
+        _ => ManageOutcome::Unknown,
+    }
+}
+#[derive(Clone)]
+enum ManagePhase {
+    Edit,
+    Review(ManageIntent),
+    Pending(ManageIntent, ScopedGroupPending, std::time::Instant),
+    Result(ManageIntent, ManageOutcome),
+}
+#[derive(Clone)]
+struct ManageForm {
+    kind: ManageKind,
+    login: GroupInviteLogin,
+    place: GroupManagePlace,
+    visit: u64,
+    name: String,
+    selected: Vec<SteamId>,
+    page: usize,
+    keyboard: bool,
+    phase: ManagePhase,
+    first: u64,
+    armed: Option<(Id,u64)>,
+    return_focus: Id,
+    status: Option<&'static str>,
+    refreshed_unknown: bool,
+}
+impl ManageForm {
+    fn intent(&self) -> Option<ManageIntent> {
+        let name = self.name.trim().to_owned();
+        match self.kind {
+            ManageKind::Create => Some(ManageIntent::Create {name: (!name.is_empty()).then_some(name), friends:self.selected.clone()}),
+            ManageKind::Invite(group) => (self.selected.len() == 1).then(|| ManageIntent::Invite {group, friend:self.selected[0]}),
+            ManageKind::Voice(group) => valid_group_name(&name).then(|| ManageIntent::Voice {group,name}),
+        }
+    }
+    fn key(&self, tag: &'static str, value: u64) -> Id {
+        Id::unique(("bp-group-manage", self.login, self.place, self.visit, self.kind, tag, value))
+    }
+    fn stable(&mut self, key: Id, frame: u64, focus: bool, hit: bool) -> bool {
+        let ready = self.armed.is_some_and(|(id, at)| id == key && at < frame);
+        if focus && !hit && !ready && self.armed.is_none_or(|(id,_)|id != key) {
+            self.armed = Some((key,frame));
+        }
+        focus && hit && ready && frame > self.first
+    }
+    fn reset(&mut self, frame: u64) {
+        self.first = frame;
+        self.armed = None;
+    }
+    fn retire(&mut self) {
+        if let ManagePhase::Pending(intent,pending,_) = &self.phase {
+            pending.revoke();
+            // Revocation may produce a definitive no-write rejection, a
+            // partial create receipt with the exact new ID, or unknown write.
+            let outcome=pending.receive().map(|r|manage_outcome(intent,r)).unwrap_or(ManageOutcome::Unknown);
+            self.phase = ManagePhase::Result(intent.clone(), outcome);
+        }
+        self.keyboard = false;
+        self.armed = None;
+    }
+    fn poll(&mut self, ctx: &egui::Context, frame: u64) {
+        let ManagePhase::Pending(intent,pending,at) = &self.phase else {return;};
+        let outcome = if let Some(receipt) = pending.receive() {
+            Some(manage_outcome(intent,receipt))
+        } else if at.elapsed() >= GROUP_INVITE_LOOKUP_WAIT {
+            pending.revoke();
+            Some(pending.receive().map(|r|manage_outcome(intent,r)).unwrap_or(ManageOutcome::Unknown))
+        } else { ctx.request_repaint_after(GROUP_INVITE_LOOKUP_WAIT.saturating_sub(at.elapsed())); None };
+        if let Some(outcome) = outcome {
+            let intent = intent.clone();
+            if matches!(outcome, ManageOutcome::Rejected) {
+                self.phase = ManagePhase::Edit;
+                self.status = Some(t!("Request rejected; review and retry"));
+            } else {
+                self.phase = ManagePhase::Result(intent, outcome);
+            }
+            self.reset(frame);
+        }
+    }
+}
+#[derive(Default, Clone)]
+struct ManageState { form: Option<ManageForm>, frame: Option<u64>, open: bool }
+
+fn manage_key() -> Id { Id::unique("bp-group-management") }
+fn manage_entry(place: GroupManagePlace, kind: ManageKind) -> Id {
+    Id::unique(("bp-group-manage-entry",place,kind))
+}
+fn place_on_page(place: GroupManagePlace, page: &Page) -> bool {
+    match (place, page) {
+        (GroupManagePlace::Roster, Page::Tab(super::Tab::Friends)) => true,
+        (GroupManagePlace::Group(g), Page::Group(id)) => g == *id,
+        (GroupManagePlace::Voice(g), Page::Voice(_, super::super::steam_ui::VoiceRoute::Group(id))) => g == *id,
+        _ => false,
+    }
+}
+
+pub(super) fn retire_group_surfaces(bp: &mut BigPicture, ui: &Ui, f: &Frame<'_>) {
+    let page = bp.page();
+    let login = GroupInviteLogin::from_frame(f);
+    if let Some(mut invites) = ui.ctx().data(|d| d.get_temp::<GroupInviteUi>(GroupInviteUi::key(bp.in_game()))) {
+        if invites.review.as_ref().is_some_and(|r| !matches!(&page, Page::Chat(t) if *t == r.ticket.target)
+            || login != Some(r.ticket.login)) {
+            invites.retire_review();
+            invites.frame = None;
+            invites.store(bp,ui);
+        }
+    }
+    if let Some(mut state) = ui.ctx().data(|d| d.get_temp::<ManageState>(manage_key())) {
+        if state.open && let Some(form) = state.form.as_mut() {
+            if login != Some(form.login) || !place_on_page(form.place,&page) || form.visit != bp.page_focus_epoch {
+                let keep = matches!(form.phase, ManagePhase::Pending(..) | ManagePhase::Result(..))
+                    && GroupInviteLogin::identity(f) == Some(form.login);
+                form.retire();
+                if !keep { state.form = None; }
+                state.open = false;
+                state.frame = None;
+                bp.osk.reset_focus();
+                ui.ctx().data_mut(|d| d.insert_temp(manage_key(), state));
+            }
+        }
+    }
+}
+
+pub(super) fn close_group_management_tab(bp: &mut BigPicture, ui: &Ui) {
+    if let Some(mut state) = ui.ctx().data(|d| d.get_temp::<ManageState>(manage_key())) {
+        if state.open && let Some(form) = state.form.as_mut() {
+            let keep = matches!(form.phase, ManagePhase::Pending(..) | ManagePhase::Result(..));
+            form.retire();
+            if !keep { state.form = None; }
+            state.open = false;
+            state.frame = None;
+            bp.osk.reset_focus();
+            ui.ctx().data_mut(|d| d.insert_temp(manage_key(),state));
+        }
+    }
+}
+
+fn manage_note(ui: &Ui, f: &Frame<'_>, left: f32, y: &mut f32, width: f32, s: f32, text: &str) {
+    let g = ui.painter().layout(text.to_owned(), super::w::font_medium(17.0*s),
+        f.t.text, (width-20.0*s).max(1.0));
+    let h = g.size().y + 12.0*s;
+    ui.painter().galley(pos2(left+10.0*s,*y+4.0*s),g,f.t.text);
+    *y += h;
+}
+fn manage_row(bp: &mut BigPicture, ui: &Ui, f: &Frame<'_>, id: Id, left: f32, y: &mut f32,
+    width: f32, s: f32, label: &str, detail: Option<&str>, enabled: bool) -> (bool,bool)
+{
+    use super::super::steam_ui::primitives::sp_row_action;
+    let h = (52.0*s).max(super::paint::MIN_HIT_TARGET_PX);
+    let rect = Rect::from_min_size(pos2(left,*y), vec2(width,h));
+    *y += h + 4.0*s;
+    let clip = ui.clip_rect().intersect(f.view);
+    let complete = rect.intersect(clip) == rect;
+    if enabled && ui.is_enabled() {
+        // Permit controller scrolling to an off-screen row, but never accept
+        // it until the entire actual target is present.
+        let hit = sp_row_action(ui,&mut bp.focus,id,rect,clip,label,detail,None,false,s);
+        if let Some(r) = &hit.response {
+            r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button,true,label));
+        }
+        return (complete && hit.focused, complete && hit.activated);
+    }
+    ui.painter().rect_filled(rect,super::paint::radius(3.0*s),SpPalette::GREYNEUTRAL_6);
+    super::paint::line(ui.painter(),pos2(rect.left()+12.0*s,rect.center().y),egui::Align2::LEFT_CENTER,
+        label,super::w::font_medium(17.0*s),SpPalette::GREYNEUTRAL_11,(rect.width()-24.0*s).max(1.0));
+    (false,false)
+}
+
+fn kind_label(kind: ManageKind) -> &'static str { match kind {
+    ManageKind::Create => t!("Create group"), ManageKind::Invite(_) => t!("Invite friend"),
+    ManageKind::Voice(_) => t!("Create voice channel"),
+} }
+fn group_name(state: &client::State, id: u64) -> String {
+    state.chat_groups.get(&id).map(|g| super::chat_history::sanitize_display_text(&state.group_display_name(g)))
+        .unwrap_or_else(||t!("Unavailable").into())
+}
+fn friend_name(state: &client::State, id: SteamId) -> String {
+    super::chat_history::sanitize_display_text(&state.persona(id).display_name())
+}
+
+fn review_lines(intent: &ManageIntent, state: &client::State) -> Vec<String> {
+    match intent {
+        ManageIntent::Create {name,friends} => {
+            let mut lines=vec![format!("{}: {}",t!("Group name"),name.as_deref().unwrap_or(t!("Default"))),
+                t!("Invite selected friends: {n}",n=friends.len())];
+            lines.extend(friends.iter().map(|id| friend_name(state,*id)));
+            lines
+        }
+        ManageIntent::Invite {group,friend} => vec![format!("{}: {}",t!("Group"),group_name(state,*group)),
+            format!("{}: {}",t!("Invite friend"),friend_name(state,*friend)), t!("A group invitation will be sent; it does not join them automatically.").into()],
+        ManageIntent::Voice {group,name} => vec![format!("{}: {}",t!("Group"),group_name(state,*group)),
+            format!("{}: {}",t!("Channel name"),name), t!("Creates a voice channel without joining or opening the microphone.").into()],
+    }
+}
+
+/// Draw native local draft/review and existing scoped actor receipt controls.
+/// Returns (next y, expanded editor); the caller suppresses other page rows
+/// when expanded. B/page departure never submits and retires the review.
+pub(super) fn group_management(bp: &mut BigPicture, ui: &Ui, f: &mut Frame<'_>,
+    place: GroupManagePlace, left: f32, mut y: f32, width: f32, s: f32, active: bool) -> (f32,bool)
+{
+    let login = GroupInviteLogin::from_frame(f);
+    let frame = ui.ctx().cumulative_frame_nr();
+    let scrolling = ui.input(|i| i.raw_scroll_delta != egui::Vec2::ZERO || i.smooth_scroll_delta != egui::Vec2::ZERO
+        || i.events.iter().any(|e| matches!(e,egui::Event::Touch{phase:egui::TouchPhase::Move | egui::TouchPhase::Cancel,..})))
+        || f.stick_scroll != 0.0 || bp.scroll.get(&format!("{}/page",bp.page_state_key())).is_some_and(|sc|sc.pos != sc.target);
+    let active = active && ui.is_enabled() && super::super::handoff::focused(ui.ctx())
+        && !scrolling && ui.opacity() >= 0.99 && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard();
+    let mut state = ui.ctx().data(|d| d.get_temp::<ManageState>(manage_key())).unwrap_or_default();
+    if let Some(form) = state.form.as_mut() {
+        if login != Some(form.login) || form.place != place || form.visit != bp.page_focus_epoch {
+            form.retire();
+            if GroupInviteLogin::identity(f) != Some(form.login) || !matches!(form.phase,ManagePhase::Result(..)) {state.form=None;}
+            state.open=false;
+        }
+    }
+    if state.open && !state.frame.is_some_and(|prev|prev==frame || prev.checked_add(1)==Some(frame)) {
+        if let Some(form)=state.form.as_mut() {form.retire();}
+        state.open=false;
+    }
+    state.frame=Some(frame);
+    let kinds: Vec<_> = match place {
+        GroupManagePlace::Roster=>vec![ManageKind::Create],
+        GroupManagePlace::Group(g)=>vec![ManageKind::Invite(g),ManageKind::Voice(g)],
+        GroupManagePlace::Voice(g)=>vec![ManageKind::Voice(g)],
+    };
+    if !state.open {
+        for kind in kinds {
+            let permitted = login.is_some_and(|l|manage_permitted(&f.app.state,l,kind));
+            let existing=state.form.as_ref().is_some_and(|form|form.place==place && form.kind==kind
+                && matches!(form.phase,ManagePhase::Result(..)));
+            let entry=manage_entry(place,kind);
+            let (focused,hit)=manage_row(bp,ui,f,entry,left,&mut y,width,s,
+                if existing {t!("Review previous group request")} else {kind_label(kind)},None,
+                active && (permitted || existing));
+            if !permitted && !existing {
+                manage_note(ui,f,left,&mut y,width,s,t!("Unavailable: current group permission or login required"));
+            }
+            if hit && focused && !bp.focus.moved && let Some(login)=login {
+                if existing {
+                    if let Some(form)=state.form.as_mut() {form.visit=bp.page_focus_epoch;form.reset(frame);}
+                } else if permitted {
+                    state.form=Some(ManageForm {kind,login,place,visit:bp.page_focus_epoch,name:String::new(),
+                        selected:vec![],page:0,keyboard:false,phase:ManagePhase::Edit,first:frame,armed:None,
+                        return_focus:entry,status:None,refreshed_unknown:false});
+                }
+                state.open=state.form.is_some();
+                if state.open {
+                    if let Some(form)=state.form.as_ref() {bp.preferred=Some(form.key("cancel",0));}
+                    ui.ctx().request_repaint();
+                    break;
+                }
+            }
+        }
+        if !state.open {
+            ui.ctx().data_mut(|d|d.insert_temp(manage_key(),state));
+            return (y,false);
+        }
+    }
+    let Some(mut form)=state.form.take() else {return (y,false);};
+    form.poll(ui.ctx(),frame);
+    manage_note(ui,f,left,&mut y,width,s,kind_label(form.kind));
+    let permitted = login == Some(form.login) && manage_permitted(&f.app.state,form.login,form.kind);
+    let editable = active && permitted && !form.keyboard;
+    let cancel_id=form.key("cancel",0);
+    if let Some(message)=form.status {manage_note(ui,f,left,&mut y,width,s,message);}
+    if !permitted {manage_note(ui,f,left,&mut y,width,s,t!("Current permission lost; no request will be sent"));}
+    if form.keyboard {
+        // Genuine launcher OSK edits only the local draft. Done is not Create.
+        let field=form.key("name",0);
+        let nav=super::super::osk::OskInput{dir:bp.focus.last_dir, confirm:active && frame>form.first && bp.focus.take_press(),
+            x:f.x,y:f.y,lt:f.lt,rt:f.rt,lb:f.lb,rb:f.rb,..Default::default()};
+        bp.focus.pause_frame();
+        bp.osk.sync_target(field,&form.name);
+        if active && permitted && frame>form.first {
+            super::super::osk::edit_physical_segment(&mut bp.osk,&mut form.name,ui.ctx(),true,false,true,false);
+            let actions=super::super::osk::draw_overlay(&mut bp.osk,ui,&f.t,f.s,ui.max_rect(),f.now,t!("Done"),nav);
+            for a in actions {
+                let result=super::super::osk::apply_overlay_action(&mut bp.osk,&mut form.name,a,Some(100),false);
+                if result.hide || result.submitted {
+                    form.keyboard=false; bp.osk.reset_focus(); bp.focus.current=Some(field); form.reset(frame);break;
+                }
+            }
+        }
+        manage_note(ui,f,left,&mut y,width,s,&form.name);
+        ui.ctx().request_repaint();
+    } else {
+        match form.phase.clone() {
+            ManagePhase::Edit => {
+                if matches!(form.kind,ManageKind::Create | ManageKind::Voice(_)) {
+                    let name_id=form.key("name",0);
+                    let label=if form.name.is_empty(){t!("Name").to_owned()}else{format!("{}: {}",t!("Name"),form.name)};
+                    let (focus,hit)=manage_row(bp,ui,f,name_id,left,&mut y,width,s,&label,Some(t!("Edit")),editable);
+                    if (matches!(form.kind,ManageKind::Voice(_)) || !form.name.trim().is_empty())
+                        && !valid_group_name(form.name.trim()){
+                        manage_note(ui,f,left,&mut y,width,s,t!("Enter a channel or group name of at most 100 characters"));
+                    }
+                    if form.stable(name_id,frame,focus,hit) && !bp.focus.moved {
+                        form.keyboard=true;bp.osk.reset_focus();bp.focus.pause_frame();form.reset(frame);ui.ctx().request_repaint();
+                    }
+                }
+                if matches!(form.kind,ManageKind::Create | ManageKind::Invite(_)) {
+                    let group=match form.kind{ManageKind::Invite(g)=>Some(g),_=>None};
+                    let mut candidates:Vec<_>=f.app.state.friends.keys().copied()
+                        .filter(|id|eligible_friend(&f.app.state,form.login,group,*id)).collect();
+                    candidates.sort_unstable();
+                    const PAGE:usize=8;
+                    let pages=candidates.len().div_ceil(PAGE).max(1);
+                    form.page=form.page.min(pages-1);
+                    manage_note(ui,f,left,&mut y,width,s,&t!("Selected: {n}",n=form.selected.len()));
+                    if candidates.is_empty(){manage_note(ui,f,left,&mut y,width,s,t!("No eligible friends"));}
+                    for id in candidates.into_iter().skip(form.page*PAGE).take(PAGE) {
+                        let key=form.key("friend",id);
+                        let chosen=form.selected.contains(&id);
+                        let (focus,hit)=manage_row(bp,ui,f,key,left,&mut y,width,s,&friend_name(&f.app.state,id),
+                            Some(if chosen{t!("Selected")}else{t!("Select")}),editable);
+                        if form.stable(key,frame,focus,hit) && !bp.focus.moved {
+                            if chosen{form.selected.retain(|old|*old!=id);}
+                            else if matches!(form.kind,ManageKind::Invite(_)){form.selected=vec![id];}
+                            else if form.selected.len()<64{form.selected.push(id);}
+                            else{form.status=Some(t!("At most 64 invitees"));}
+                            form.reset(frame);
+                        }
+                    }
+                    for (tag,label,can,next) in [("previous",t!("Previous"),form.page>0,form.page.saturating_sub(1)),
+                        ("next",t!("Next"),form.page+1<pages,form.page+1)] {
+                        let key=form.key(tag,0);
+                        let (focus,hit)=manage_row(bp,ui,f,key,left,&mut y,width,s,label,None,editable&&can);
+                        if form.stable(key,frame,focus,hit) && !bp.focus.moved {form.page=next;form.reset(frame);}
+                    }
+                }
+                let review=form.key("review",0);
+                let intent=form.intent().filter(|i|i.valid(&f.app.state,form.login));
+                if intent.is_none(){manage_note(ui,f,left,&mut y,width,s,t!("Check the name, selected friends, and current permissions before review"));}
+                let (focus,hit)=manage_row(bp,ui,f,review,left,&mut y,width,s,t!("Review"),None,editable&&intent.is_some()&&!form.keyboard);
+                if !form.keyboard && form.stable(review,frame,focus,hit) && !bp.focus.moved
+                    && let Some(intent)=intent {form.phase=ManagePhase::Review(intent);form.reset(frame);bp.preferred=Some(cancel_id);}
+            }
+            ManagePhase::Review(intent) => {
+                for line in review_lines(&intent,&f.app.state){manage_note(ui,f,left,&mut y,width,s,&line);}
+                use std::hash::{Hash,Hasher};
+                let mut digest=std::collections::hash_map::DefaultHasher::new();
+                intent.hash(&mut digest);
+                let key=form.key("confirm",digest.finish());
+                let same=form.intent().as_ref()==Some(&intent);
+                let (focus,hit)=manage_row(bp,ui,f,key,left,&mut y,width,s,kind_label(form.kind),
+                    Some(t!("Confirm")),editable&&same&&intent.valid(&f.app.state,form.login));
+                if form.stable(key,frame,focus,hit) && !bp.focus.moved {
+                    if let Some(pending)=intent.dispatch(f,form.login,ui.ctx()) {
+                        form.refreshed_unknown=false;
+                        form.phase=ManagePhase::Pending(intent,pending,std::time::Instant::now());
+                    } else {form.phase=ManagePhase::Edit;form.status=Some(t!("Request not accepted; review and retry"));}
+                    form.reset(frame);
+                }
+                let back=form.key("edit",0);
+                let (focus,hit)=manage_row(bp,ui,f,back,left,&mut y,width,s,t!("Edit"),None,active);
+                if form.stable(back,frame,focus,hit)&&!bp.focus.moved{form.phase=ManagePhase::Edit;form.reset(frame);}
+            }
+            ManagePhase::Pending(..)=>manage_note(ui,f,left,&mut y,width,s,t!("Request pending")),
+            ManagePhase::Result(intent,outcome)=>{
+                for line in review_lines(&intent,&f.app.state){manage_note(ui,f,left,&mut y,width,s,&line);}
+                let (label,open)=match outcome{
+                    ManageOutcome::Created(gid,name_saved)=>{
+                        let seen=f.app.state.chat_groups.get(&gid).is_some_and(|g|g.id==gid);
+                        manage_note(ui,f,left,&mut y,width,s,&format!("{} #{} · {}",t!("Group"),gid,
+                            if seen{group_name(&f.app.state,gid)}else{t!("Refresh groups").into()}));
+                        (if name_saved{t!("Group created")}else{t!("Group created; name not confirmed")},seen.then_some(gid))
+                    }
+                    ManageOutcome::Invited(gid,friend) => {
+                        manage_note(ui,f,left,&mut y,width,s,&format!("{} · {}",group_name(&f.app.state,gid),friend_name(&f.app.state,friend)));
+                        (t!("Invitation accepted by service; friend has not necessarily joined"),None)
+                    }
+                    ManageOutcome::VoiceCreated(gid,cid)=>{
+                        let channel=f.app.state.chat_groups.get(&gid).filter(|g|g.id==gid)
+                            .and_then(|g|g.channel(cid)).filter(|c|c.voice_allowed);
+                        manage_note(ui,f,left,&mut y,width,s,&format!("{} #{} · {} #{} · {}",
+                            t!("Group"),gid,t!("Voice channel"),cid,
+                            channel.map(|c|super::chat_history::sanitize_display_text(&c.name)).unwrap_or_else(||t!("Refresh groups").into())));
+                        (if channel.is_some(){t!("Voice channel created")}else{t!("Voice channel receipt; refresh group to verify channel")},None)
+                    }
+                    ManageOutcome::Unknown => (t!("Outcome unknown. Recheck groups; do not repeat the write."),None),
+                    ManageOutcome::Rejected => (t!("Request rejected"),None),
+                };
+                manage_note(ui,f,left,&mut y,width,s,label);
+                let refresh=form.key("refresh",0);
+                let (focus,hit)=manage_row(bp,ui,f,refresh,left,&mut y,width,s,t!("Refresh groups"),None,active&&login==Some(form.login));
+                if form.stable(refresh,frame,focus,hit)&&!bp.focus.moved{
+                    f.app.client.send(client::Command::LoadChatGroups);form.refreshed_unknown=true;form.reset(frame);
+                }
+                if matches!(form.phase,ManagePhase::Result(_,ManageOutcome::Unknown)){
+                    // Only explicit local dismissal after reviewing the group
+                    // list can discard an unknown result. It sends no request
+                    // and never retries the affected write.
+                    let key=form.key("ack-unknown",0);
+                    let (focus,hit)=manage_row(bp,ui,f,key,left,&mut y,width,s,t!("I checked the result · Discard draft"),None,
+                        active&&form.refreshed_unknown);
+                    if form.stable(key,frame,focus,hit)&&!bp.focus.moved {
+                        state.open=false;
+                        bp.focus.current=Some(form.return_focus);bp.preferred=Some(form.return_focus);
+                        state.form=None;
+                        ui.ctx().data_mut(|d|d.insert_temp(manage_key(),state));
+                        return(y,true);
+                    }
+                }
+                if let Some(gid)=open{
+                    let key=form.key("open",gid);
+                    let (focus,hit)=manage_row(bp,ui,f,key,left,&mut y,width,s,t!("Open group"),None,active&&login==Some(form.login));
+                    if form.stable(key,frame,focus,hit)&&!bp.focus.moved{
+                        bp.open(Page::Group(gid),f.now);state.open=false;
+                    }
+                }
+            }
+        }
+        let (focus,hit)=manage_row(bp,ui,f,cancel_id,left,&mut y,width,s,
+            if matches!(form.phase,ManagePhase::Result(..)){t!("Close")}else{t!("Cancel")},None,active);
+        if form.stable(cancel_id,frame,focus,hit)&&!bp.focus.moved{
+            let keep=matches!(form.phase,ManagePhase::Pending(..) | ManagePhase::Result(_,ManageOutcome::Unknown));
+            form.retire();
+            bp.osk.reset_focus();
+            bp.focus.current=Some(form.return_focus);bp.preferred=Some(form.return_focus);
+            state.open=false;
+            if keep{state.form=Some(form);}
+            ui.ctx().data_mut(|d|d.insert_temp(manage_key(),state));
+            return(y,true);
+        }
+    }
+    if form.armed.is_some_and(|(id,_)|bp.focus.current!=Some(id)){form.armed=None;}
+    state.form=Some(form);
+    ui.ctx().data_mut(|d|d.insert_temp(manage_key(),state));
+    (y,true)
+}
 fn is_expired(invite_time: u64, now_unix: u64) -> bool {
     // A missing local clock or future-dated record cannot prove freshness.
     invite_time == 0 || now_unix.checked_sub(invite_time).is_none_or(|age| age > INVITE_MAX_AGE_SECS)
@@ -1058,7 +1630,7 @@ mod tests {
     }
 
     #[test]
-    fn w31_group_invite_requires_new_neutral_frame_and_never_reuses_cached_or_seen_key() {
+    fn w32_group_invite_requires_new_neutral_frame_and_ignores_reference_cache() {
         let (mut state, login, tickets) = group_ticket_fixture();
         let a = &tickets[0];
         let b = &tickets[1];
@@ -1073,11 +1645,84 @@ mod tests {
         assert!(!ui.new_operation(join, 4, true, true));
         assert!(!ui.new_operation(join, 5, true, false));
         assert!(ui.new_operation(join, 6, true, true));
-        ui.used.push(a.ref_id());
-        assert_eq!(ui.presentation(&state, a, true).0, 0);
+        ui.uncertain.push(a.ref_id());
+        assert_eq!(ui.presentation(&state, a, true).0, 1); // explicit read-only membership recheck, not Join
         assert_eq!(ui.presentation(&state, b, true).0, 1);
         state.group_invite_previews.insert(b.reference.key(), Err("fixture late".into()));
-        assert_eq!(ui.presentation(&state, b, true).0, 0);
+        assert_eq!(ui.presentation(&state, b, true).0, 1); // old cache cannot satisfy or prevent a fresh nonce
+    }
+
+    #[test]
+    fn w32_group_receipt_is_exact_owner_epoch_nonce_and_operation() {
+        use client::{GroupCompletion,GroupOp,GroupReceipt,GroupRequestTicket};
+        let ticket=GroupRequestTicket{owner:7,launch_epoch:9,nonce:12,op:GroupOp::Resolve};
+        let info=model::GroupInviteInfo{key:"fixture".into(),group_id:20,chat_id:21,name:"test".into(),
+            avatar_url:None,member_count:0,banned:false,kick_expires:0,expires:0,already_member:false};
+        for other in [GroupRequestTicket{nonce:11,..ticket},GroupRequestTicket{owner:8,..ticket},
+            GroupRequestTicket{launch_epoch:10,..ticket},GroupRequestTicket{op:GroupOp::Join,..ticket}]{
+            assert!(matches!(group_matching_receipt(ticket,GroupCompletion{ticket:other,receipt:GroupReceipt::Resolved(info.clone())}),GroupReceipt::Unknown(_)));
+        }
+        assert!(matches!(group_matching_receipt(ticket,GroupCompletion{ticket,receipt:GroupReceipt::Resolved(info)}),GroupReceipt::Resolved(_)));
+    }
+
+    #[test]
+    fn w32_group_management_live_permission_and_audience_are_exact() {
+        let (mut state,login,_tickets)=group_ticket_fixture();
+        state.friends.insert(2,Relationship::Friend);
+        // Explicit owner rank supplies both permissions.
+        let group=state.chat_groups.get_mut(&3).unwrap();
+        group.my_rank=50;
+        let create=ManageIntent::Create{name:Some("fixture".into()),friends:vec![2]};
+        let invite=ManageIntent::Invite{group:3,friend:2};
+        let voice=ManageIntent::Voice{group:3,name:"voice".into()};
+        assert!(create.valid(&state,login) && invite.valid(&state,login) && voice.valid(&state,login));
+        assert!(!ManageIntent::Invite{group:3,friend:99}.valid(&state,login));
+        assert!(!ManageIntent::Create{name:None,friends:vec![2,2]}.valid(&state,login));
+        assert!(!ManageIntent::Voice{group:3,name:String::new()}.valid(&state,login));
+        state.chat_groups.get_mut(&3).unwrap().my_rank=0;
+        state.chat_groups.get_mut(&3).unwrap().role_actions=vec![model::ChatRoleActions{role_id:1,..Default::default()}];
+        state.chat_groups.get_mut(&3).unwrap().default_role_id=1;
+        assert!(!invite.valid(&state,login) && !voice.valid(&state,login));
+        state.steam_id=99;
+        assert!(!create.valid(&state,login));
+    }
+
+    #[test]
+    fn w32_group_management_partial_create_unknown_and_channel_readback_do_not_fake_success() {
+        let create=ManageIntent::Create{name:Some("x".into()),friends:vec![]};
+        let voice=ManageIntent::Voice{group:3,name:"x".into()};
+        let invite=ManageIntent::Invite{group:3,friend:8};
+        assert!(matches!(manage_outcome(&create,client::GroupReceipt::GroupCreated{group_id:44,name_saved:false}),ManageOutcome::Created(44,false)));
+        assert!(matches!(manage_outcome(&create,client::GroupReceipt::Unknown("fixture")),ManageOutcome::Unknown));
+        assert!(matches!(manage_outcome(&create,client::GroupReceipt::GroupCreated{group_id:0,name_saved:true}),ManageOutcome::Unknown));
+        assert!(matches!(manage_outcome(&voice,client::GroupReceipt::VoiceChannelCreated{group_id:9,chat_id:42}),ManageOutcome::Unknown));
+        assert!(matches!(manage_outcome(&voice,client::GroupReceipt::VoiceChannelCreated{group_id:3,chat_id:42}),ManageOutcome::VoiceCreated(3,42)));
+        assert!(matches!(manage_outcome(&invite,client::GroupReceipt::InviteAccepted{group_id:3,chat_id:None,friend:8}),ManageOutcome::Invited(3,8)));
+        assert!(matches!(manage_outcome(&invite,client::GroupReceipt::InviteAccepted{group_id:3,chat_id:Some(1),friend:8}),ManageOutcome::Unknown));
+        assert!(matches!(manage_outcome(&voice,client::GroupReceipt::Rejected("fixture")),ManageOutcome::Rejected));
+    }
+
+    #[test]
+    fn w32_group_management_draft_reconfirmation_and_cancel_do_not_dispatch() {
+        let (_,login,_tickets)=group_ticket_fixture();
+        let mut form=ManageForm{kind:ManageKind::Voice(3),login,place:GroupManagePlace::Group(3),visit:5,
+            name:"voice".into(),selected:vec![],page:0,keyboard:false,phase:ManagePhase::Edit,first:1,
+            armed:None,return_focus:Id::unique("fixture-entry"),status:None,refreshed_unknown:false};
+        let before=form.intent().unwrap();
+        let review=form.key("review",0);
+        let confirm=form.key("confirm",1);
+        assert!(!form.stable(review,1,true,true));
+        assert!(!form.stable(review,2,true,false));
+        assert!(form.stable(review,3,true,true));
+        form.phase=ManagePhase::Review(before.clone());form.reset(3);
+        assert!(!form.stable(confirm,3,true,true) && !form.stable(confirm,4,true,true));
+        assert!(!form.stable(confirm,5,true,false));
+        assert!(form.stable(confirm,6,true,true));
+        form.name="changed".into();
+        assert!(form.intent().as_ref()!=Some(&before));
+        form.retire();
+        assert!(matches!(form.phase,ManagePhase::Review(_))); // no pending/write ever constructed
+        assert!(!place_on_page(GroupManagePlace::Group(3),&Page::Group(4)));
     }
 
     #[test]

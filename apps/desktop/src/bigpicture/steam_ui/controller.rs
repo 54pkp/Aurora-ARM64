@@ -10,6 +10,7 @@ use ui::{icons, widgets as w};
 use super::super::focus::{Focus, Place};
 use super::super::paint::{self, GlyphFamily};
 use super::super::steam_skin::{SpMetrics, SpPalette};
+use super::super::system::display_ergonomics::ViewScalePreference;
 #[cfg(test)]
 use super::super::steam_skin_switch::ActiveSkin;
 use super::controller_overview_paint::{self as overview_paint, overview_layout};
@@ -289,7 +290,7 @@ fn controller_standard_scale_eligible(ui: &Ui) -> bool {
         })
 }
 
-fn controller_frame_scale(ui: &Ui, view: Rect, scale: f32) -> f32 {
+fn legacy_controller_frame_scale(ui: &Ui, view: Rect, scale: f32) -> f32 {
     overview_paint::launcher_controller_scale(
         ui.ctx().content_rect(),
         view,
@@ -299,17 +300,26 @@ fn controller_frame_scale(ui: &Ui, view: Rect, scale: f32) -> f32 {
     )
 }
 
-pub(crate) fn view_layout_hit_rect(view: Rect, top: f32, scale: f32) -> Rect {
-    let est_screen = if primitives::rect_is_finite(view) && view.is_positive() {
-        Rect::from_min_size(
-            view.min,
-            vec2(view.width(), view.height().max(view.width() * 9.0 / 16.0)),
-        )
-    } else {
-        view
-    };
-    let s = overview_paint::launcher_controller_scale(est_screen, view, scale, 1.0, true);
-    overview_layout(view, top, s).inspect
+fn controller_frame_scale(
+    ui: &Ui,
+    view: Rect,
+    scale: f32,
+    preference: Option<ViewScalePreference>,
+) -> f32 {
+    let ctx = ui.ctx();
+    // A same-frame accessibility scale above 100 is not standard. This hint
+    // can only opt out of the cap; the preference, not the hint, decides Auto.
+    let standard = controller_standard_scale_eligible(ui)
+        && ctx.data(|d| d.get_temp::<u8>(Id::unique("aurora_decky_live_scale_pct"))
+            .is_none_or(|pct| pct == 100));
+    overview_paint::launcher_controller_scale_for_mode(
+        ctx.content_rect(),
+        view,
+        scale,
+        ctx.pixels_per_point(),
+        standard,
+        preference,
+    )
 }
 
 fn saved_selection_kind(choice: &client::BindingChoice) -> SavedSelectionKind {
@@ -719,6 +729,8 @@ fn draw_overview_quick(
     y + card_h + 16.0 * s
 }
 
+// Headless fixtures have no live, saved view preference.
+#[cfg(test)]
 pub(crate) fn draw_controller_overview(
     ui: &Ui,
     focus: &mut Focus,
@@ -727,11 +739,27 @@ pub(crate) fn draw_controller_overview(
     scale: f32,
     model: &ControllerOverviewModel<'_>,
 ) -> (f32, Option<ControllerOverviewAction>) {
+    let s = legacy_controller_frame_scale(ui, view, scale);
+    let (height, action, _) = draw_controller_overview_mode(ui, focus, view, top, s, model, None);
+    (height, action)
+}
+
+/// Return the exact painted View Layout target clipped by this frame's hit
+/// boundary, so the host does not reconstruct it from a different scale.
+pub(in crate::bigpicture) fn draw_controller_overview_mode(
+    ui: &Ui,
+    focus: &mut Focus,
+    view: Rect,
+    top: f32,
+    scale: f32,
+    model: &ControllerOverviewModel<'_>,
+    preference: Option<ViewScalePreference>,
+) -> (f32, Option<ControllerOverviewAction>, Rect) {
     if !primitives::rect_is_finite(view) || !view.is_positive() || !top.is_finite() {
-        return (0.0, None);
+        return (0.0, None, Rect::NOTHING);
     }
     use ControllerOverviewAction as Action;
-    let s = controller_frame_scale(ui, view, scale);
+    let s = controller_frame_scale(ui, view, scale, preference);
     let clip = view.intersect(ui.clip_rect());
     let p = ui.painter().with_clip_rect(clip);
     let layout = overview_layout(view, top, s);
@@ -919,7 +947,7 @@ pub(crate) fn draw_controller_overview(
     ).paint_rows(&p, &saved_rows);
     let total_h = (y - top + summary_h).max(layout.top_h + bottom_layout_h);
 
-    (total_h, intent)
+    (total_h, intent, layout.inspect.intersect(clip))
 }
 
 // The client exposes normalized global defaults, not a live per-controller
@@ -961,10 +989,23 @@ pub(crate) fn draw_calibration_with_axes(
     values: Option<client::PadCalibration>,
     axes: Option<ControllerAxesReadback>,
 ) -> (f32, bool) {
+    // Preserve compatibility until the host callsite supplies its observed
+    // preference. A compatibility cap is not evidence of Auto.
+    let s = legacy_controller_frame_scale(ui, view, scale);
+    draw_calibration_with_axes_mode(ui, focus, view, top, s, app_id, values, axes, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(in crate::bigpicture) fn draw_calibration_with_axes_mode(
+    ui: &Ui, focus: &mut Focus, view: Rect, top: f32, scale: f32, app_id: AppId,
+    values: Option<client::PadCalibration>,
+    axes: Option<ControllerAxesReadback>,
+    preference: Option<ViewScalePreference>,
+) -> (f32, bool) {
     if !primitives::rect_is_finite(view) || !view.is_positive() || !top.is_finite() {
         return (0.0, false);
     }
-    let s = controller_frame_scale(ui, view, scale);
+    let s = controller_frame_scale(ui, view, scale, preference);
     let clip = view.intersect(ui.clip_rect());
     let p = ui.painter().with_clip_rect(clip);
     let layout = controller_calibration_paint::CalibrationReadbackLayout::new(view, top, s);
@@ -1586,37 +1627,39 @@ mod tests {
             can_edit: false, can_view: true, can_open_input: false, can_open_calibration: true,
             rumble_enabled: true, quick: None,
         };
-        let measure_card_width = |high_contrast: bool, skin: Option<ActiveSkin>| {
+        let auto = Some(ViewScalePreference::Auto { restore: 1.30 });
+        let measure_card_and_hit = |high_contrast: bool, skin: Option<ActiveSkin>| {
             let ctx = egui::Context::default();
             ctx.data_mut(|d| {
                 d.insert_temp(Id::unique("aurora_decky_live_high_contrast"), high_contrast);
-                d.insert_temp(Id::unique("aurora_decky_live_scale_pct"), 130_u8);
+                d.insert_temp(Id::unique("aurora_decky_live_scale_pct"), 100_u8);
                 if let Some(skin) = skin {
                     d.insert_temp(Id::unique("aurora_active_skin"), skin);
                 }
             });
             let mut focus = Focus::default();
+            let mut hit = Rect::NOTHING;
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 focus.begin(ui, None, false);
-                draw_controller_overview(ui, &mut focus, view, view.top(), inflated, &model);
+                hit = draw_controller_overview_mode(ui, &mut focus, view, view.top(), inflated, &model, auto).2;
             });
             out.textures_delta.clear();
-            out.shapes.iter().find_map(|shape| match &shape.shape {
+            let width = out.shapes.iter().find_map(|shape| match &shape.shape {
                 egui::Shape::Rect(rect) if rect.fill == SpPalette::GREYNEUTRAL_5 && rect.rect.width() > 700.0 => {
                     Some(rect.rect.width())
                 }
                 _ => None,
-            }).expect("passive current-layout card")
+            }).expect("passive current-layout card");
+            (width, hit)
         };
-        // Standard Steam Game Mode on Odin 3 (user_scale=1.3, ui_text_scale_pct==100): single 1.42x (800*1.42=1136px).
-        let standard_w = measure_card_width(false, Some(ActiveSkin::SteamGameMode));
-        assert_eq!(measure_card_width(false, None), standard_w, "frame-zero controller scale");
+        // Standard Steam Game Mode Auto on Odin 3 retains the single 1.42x cap.
+        let (standard_w, hit) = measure_card_and_hit(false, Some(ActiveSkin::SteamGameMode));
+        assert_eq!(measure_card_and_hit(false, None).0, standard_w, "frame-zero controller scale");
         assert!((standard_w - 1136.0).abs() < 0.2, "expected 1136px, got {standard_w}");
-        let hit = view_layout_hit_rect(view, view.top(), inflated);
         assert!((hit.width() - 525.4).abs() < 0.2, "expected 370*1.42=525.4px, got {}", hit.width());
         // High-contrast and AuroraDefault retain the caller's enlarged scale.
-        assert!(measure_card_width(true, Some(ActiveSkin::SteamGameMode)) > 1250.0);
-        assert!(measure_card_width(false, Some(ActiveSkin::AuroraDefault)) > 1250.0);
+        assert!(measure_card_and_hit(true, Some(ActiveSkin::SteamGameMode)).0 > 1250.0);
+        assert!(measure_card_and_hit(false, Some(ActiveSkin::AuroraDefault)).0 > 1250.0);
 
         // Calibration readback also uses single 1.42x (row width 800*1.42=1136px) and emits the passive deep row.
         let ctx = egui::Context::default();
@@ -1644,6 +1687,138 @@ mod tests {
             _ => None,
         }).collect();
         assert!(labels.contains(&t!("Calibration & Deadzones")));
+    }
+
+    #[test]
+    fn w32_controller_overview_mode_handoff_uses_the_painted_hit_and_scroll_extent() {
+        let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(980.0, 520.0));
+        let scale = 2.07;
+        let mode = Some(ViewScalePreference::Manual(1.5));
+        let long = "Synthetic status from the currently selected controller detail. ".repeat(8);
+        let model = ControllerOverviewModel {
+            app_id: 42,
+            game_title: "Fixture",
+            steam_input_preference: ControllerInputPreference::Enabled,
+            virtual_target_label: None,
+            virtual_face_label: None,
+            virtual_target_hint: Some(&long),
+            device_preset_label: None,
+            observed: None,
+            layout_name: "Fixture layout",
+            can_edit: false,
+            can_view: true,
+            can_open_input: false,
+            can_open_calibration: false,
+            rumble_enabled: false,
+            quick: None,
+        };
+        let layout = overview_layout(view, view.top(), scale);
+        let point = layout.inspect.center();
+        let pointer = |pressed| egui::Event::PointerButton {
+            pos: point,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let ctx = egui::Context::default();
+        let mut focus = Focus::default();
+        let mut height = 0.0;
+        for (time, events, want) in [
+            (1.0, vec![], None),
+            (1.04, vec![egui::Event::PointerMoved(point), pointer(true)], None),
+            (1.09, vec![pointer(false)], Some(ControllerOverviewAction::ViewLayout)),
+        ] {
+            let _ = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(view), time: Some(time), events, ..Default::default()
+            }, |ui| {
+                ui.set_clip_rect(view);
+                focus.begin(ui, None, false);
+                let (h, action, rect) = draw_controller_overview_mode(
+                    ui, &mut focus, view, view.top(), scale, &model, mode,
+                );
+                assert_eq!(rect, layout.inspect);
+                assert_eq!(action, want);
+                height = h;
+            });
+        }
+
+        // A partially clipped draw still returns the real visible target, but
+        // neither it nor an A edge authorizes the higher-level View action.
+        let top = view.bottom() - layout.inspect.bottom() + 1.0;
+        let partial = overview_layout(view, top, scale).inspect;
+        let _ = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(view), time: Some(1.14), ..Default::default()
+        }, |ui| {
+            ui.set_clip_rect(view);
+            focus.current = Some(view_layout_id(model.app_id));
+            focus.begin(ui, None, true);
+            let (_, action, rect) = draw_controller_overview_mode(
+                ui, &mut focus, view, top, scale, &model, mode,
+            );
+            assert_eq!(rect, partial.intersect(view));
+            assert!(rect.is_positive() && rect.height() < partial.height());
+            assert_eq!(action, None);
+        });
+
+        assert!(height > view.height());
+        let scroll = layout.top_h.min(height - view.height());
+        let detail_top = view.top() - scroll;
+        let out = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(view), time: Some(1.19), ..Default::default()
+        }, |ui| {
+            ui.set_clip_rect(view);
+            focus.begin(ui, None, false);
+            draw_controller_overview_mode(ui, &mut focus, view, detail_top, scale, &model, mode);
+        });
+        let (clip, wrapped) = out.shapes.iter().find_map(|shape| {
+            if let egui::Shape::Text(text) = &shape.shape
+                && text.galley.text().trim_end() == long.trim_end()
+            {
+                assert!(text.galley.rows.len() > 1);
+                Some((shape.clip_rect, Rect::from_min_size(text.pos, text.galley.size())))
+            } else {
+                None
+            }
+        }).expect("full wrapped detail has a scroll position");
+        assert!(clip.expand(0.1).contains_rect(wrapped), "clipped detail {wrapped:?} in {clip:?}");
+    }
+
+    #[test]
+    fn w32_controller_calibration_mode_keeps_manual_and_back_at_the_rendered_scale() {
+        let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
+        let auto = Some(ViewScalePreference::Auto { restore: 1.50 });
+        let manual = Some(ViewScalePreference::Manual(1.50));
+        for (mode, text_pct, expected) in [
+            (auto, 100_u8, 1.42),
+            (manual, 100, 2.07),
+            (auto, 150, 2.07),
+            (None, 100, 2.07),
+        ] {
+            let ctx = egui::Context::default();
+            ctx.data_mut(|d| {
+                d.insert_temp(Id::unique("aurora_decky_live_scale_pct"), text_pct);
+                d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode);
+            });
+            let mut focus = Focus::default();
+            let out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(view), ..Default::default()
+            }, |ui| {
+                focus.current = Some(calibration_back_id(42));
+                focus.begin(ui, None, true);
+                let (height, back) = draw_calibration_with_axes_mode(
+                    ui, &mut focus, view, view.top(), 2.07, 42,
+                    Some(client::PadCalibration::default()), None, mode,
+                );
+                assert!(height > 0.0 && back);
+            });
+            let width = out.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::LineSegment { points, stroke } if stroke.color == SpPalette::FIELD_SEPARATOR => {
+                    Some((points[1].x - points[0].x).abs())
+                }
+                _ => None,
+            }).expect("read-only calibration row separator");
+            assert!((width - 800.0 * expected).abs() < 0.2, "mode={mode:?} text={text_pct}: {width}");
+        }
     }
 
     #[test]

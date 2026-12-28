@@ -27,6 +27,7 @@ use super::system::panel_refresh::{self, OdinRefreshRate};
 use super::system::panel_refresh::PanelCalibrationStatus;
 use super::{BigPicture, ChatTarget, Frame, Page, Tab, paint, settings};
 use crate::builtin::settings::FpsCorner;
+use crate::overlay::GameStopReview;
 use client::Command;
 use egui::{Align2, Color32, Id, Rangef, Rect, Sense, Stroke, Ui, pos2, vec2};
 use extensions::Action;
@@ -1475,38 +1476,53 @@ struct StopKey {
 
 #[derive(Clone, Copy, Debug)]
 struct StopReview {
-    key: StopKey, expires: f64, opened_frame: u64, presented: Option<u64>,
+    key: StopKey, route: GameStopReview, expires: f64, opened_frame: u64, presented: Option<u64>,
 }
 
 #[derive(Default)]
-struct StopConfirmation(Option<StopReview>);
+struct StopConfirmation(Option<StopReview>, Option<u64>);
 
 impl StopConfirmation {
     fn armed(&self, key: StopKey, now: f64) -> bool {
         self.0.is_some_and(|r| r.key == key && now < r.expires)
     }
-    fn observe(&mut self, key: Option<StopKey>, now: f64) {
-        if self.0.is_some_and(|r| Some(r.key) != key || now >= r.expires) { self.0 = None; }
+    fn observe(&mut self, key: Option<StopKey>, now: f64, frame: u64, live: impl FnOnce(StopReview) -> bool) {
+        if self.0.is_some_and(|r| Some(r.key) != key || now >= r.expires || !live(r)) {
+            self.0 = None;
+            self.1 = Some(frame);
+        }
     }
     /// No invisible row, same-frame opener, stale/new instance or a held
     /// pointer may supply a confirmation. The review label must first have
     /// had a separate, fully visible and neutral rendered frame.
-    fn frame(&mut self, key: StopKey, now: f64, frame: u64, full: bool, pressed: bool, neutral: bool) -> bool {
-        self.observe(Some(key), now);
-        if !full { self.0 = None; return false; }
+    fn frame_with_route(&mut self, key: StopKey, now: f64, frame: u64, full: bool, pressed: bool,
+        neutral: bool, capture: impl FnOnce() -> Option<GameStopReview>) -> Option<GameStopReview>
+    {
+        self.observe(Some(key), now, frame, |_| true);
+        if !full {
+            if self.0.take().is_some() { self.1 = Some(frame); }
+            return None;
+        }
+        if self.1 == Some(frame) { return None; }
         if let Some(review) = &mut self.0 {
             if pressed {
                 if review.presented.is_some_and(|shown| frame > shown) {
-                    self.0 = None;
-                    return true;
+                    self.1 = Some(frame);
+                    return self.0.take().map(|r| r.route);
                 }
             } else if neutral && frame > review.opened_frame {
                 review.presented = Some(frame);
             }
-        } else if pressed {
-            self.0 = Some(StopReview { key, expires: now + STOP_CONFIRM_SECS, opened_frame: frame, presented: None });
+        } else if pressed && let Some(route) = capture() {
+            self.0 = Some(StopReview { key, route, expires: now + STOP_CONFIRM_SECS,
+                opened_frame: frame, presented: None });
         }
-        false
+        None
+    }
+
+    #[cfg(test)]
+    fn frame(&mut self, key: StopKey, now: f64, frame: u64, full: bool, pressed: bool, neutral: bool) -> bool {
+        self.frame_with_route(key, now, frame, full, pressed, neutral, || Some(GameStopReview::Legacy)).is_some()
     }
 }
 
@@ -2916,7 +2932,8 @@ fn launcher_chrome_rejects_preview_protected_and_closing_drawer() {
     drawer.protect_decky = true;
     assert!(!drawer.ordinary_launcher_chrome());
     drawer.protect_decky = false;
-    drawer.stop.0 = Some(StopReview { key: test_stop_key(42), expires: 2.0, opened_frame: 1, presented: None });
+    drawer.stop.0 = Some(StopReview { key: test_stop_key(42), route: GameStopReview::Legacy,
+        expires: 2.0, opened_frame: 1, presented: None });
     assert!(!drawer.ordinary_launcher_chrome());
     drawer.stop.0 = None;
     drawer.select(Section::Performance);
@@ -3940,7 +3957,8 @@ pub(super) fn show_with_native_paint(
         && f.app.state.playing_revision != 0 && f.app.state.launching.is_none())
         .map(|app| StopKey { account: f.app.state.steam_id, login, app, revision: f.app.state.playing_revision,
             game_instance, drawer: drawer.instance, visit: drawer.visit, page: bp.page_focus_epoch });
-    drawer.stop.observe(stop_key, now);
+    drawer.stop.observe(stop_key, now, ui.ctx().cumulative_frame_nr(),
+        |r| r.route.is_current(&f.app.state, r.key.app));
     let report_scope = logged_in.then_some(help_report::Scope { account: f.app.state.steam_id,
         login, drawer: drawer.instance, visit: drawer.visit });
     let restore_report = report_scope.filter(|scope| drawer.report.owner() != Some((scope.account, scope.login)))
@@ -5162,15 +5180,21 @@ fn live_banner(
         let frame = rows.ui.ctx().cumulative_frame_nr();
         let neutral = rows.ui.input(|i| !i.pointer.any_down() && !i.pointer.any_pressed() && !i.pointer.any_released());
         if let Some(key) = key {
-            if stop.frame(key, f.now, frame, full && destructive_ready, pressed, neutral) {
+            if rows.ui.ctx().current_pass_index() == 0
+                && let Some(route) = stop.frame_with_route(key, f.now, frame,
+                    full && destructive_ready && !rows.ui.ctx().will_discard(),
+                    pressed, neutral, || GameStopReview::capture(&f.app.state, key.app))
+            {
                 // Exact root state is still the one that was reviewed. No
                 // generic Stop from another tab, cropped row or new launch.
                 let (login, instance) = f.app.qam_identity_epochs();
                 if f.app.state.steam_id == key.account && f.app.state.playing == Some(key.app)
                     && f.app.state.playing_revision == key.revision && login == key.login && instance == key.game_instance
                 {
-                    f.app.client.send(Command::StopGame { app_id: key.app });
-                    return true;
+                    if let Some(command) = route.command(&f.app.state, key.app) {
+                        f.app.client.send(command);
+                        return true;
+                    }
                 }
             }
         } else { stop.0 = None; }
@@ -11197,6 +11221,26 @@ mod tests {
         assert!(stop.0.is_none());
         assert!(!stop.frame(a, 2.0, 10, true, true, true));
         assert!(!stop.frame(a, 2.0 + STOP_CONFIRM_SECS, 11, true, true, true));
+    }
+
+    #[test]
+    fn w32_qam_stop_revokes_same_frame_input_and_only_captures_on_open() {
+        use std::cell::Cell;
+        let captures = Cell::new(0);
+        let capture = || { captures.set(captures.get() + 1); Some(GameStopReview::Legacy) };
+        let key = test_stop_key(42);
+        let mut stop = StopConfirmation::default();
+        assert!(stop.frame_with_route(key, 0.0, 1, true, true, false, capture).is_none());
+        assert!(stop.frame_with_route(key, 0.1, 2, true, false, true, capture).is_none());
+        stop.observe(Some(key), 0.2, 3, |_| false); // producer replaced while AppId is unchanged
+        assert!(stop.frame_with_route(key, 0.2, 3, true, true, false, capture).is_none());
+        assert_eq!(captures.get(), 1);
+        assert!(stop.frame_with_route(key, 0.3, 4, true, true, false, capture).is_none());
+        assert!(stop.frame_with_route(key, 0.4, 5, true, false, true, capture).is_none());
+        assert!(matches!(stop.frame_with_route(key, 0.5, 6, true, true, false, capture),
+            Some(GameStopReview::Legacy)));
+        assert!(stop.frame_with_route(key, 0.5, 6, true, true, false, capture).is_none());
+        assert_eq!(captures.get(), 2);
     }
 
     #[test]

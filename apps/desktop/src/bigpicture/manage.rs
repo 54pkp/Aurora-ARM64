@@ -801,7 +801,7 @@ pub struct ManageState {
     cache_key: Option<(AppId, Option<(PathBuf, PathBuf)>, u64, Option<u64>, Vec<PathBuf>, bool)>,
     probed_at: Option<Instant>,
     pub installed_build: (u64, String),
-    pub installed_language: Option<String>,
+    pub(crate) language_content: Option<client::ipc::LanguageContent>,
     pub installed_depots: Vec<local::manage::InstalledDepot>,
     pub move_targets: Vec<(PathBuf, Option<u64>)>,
     pub confirm_uninstall: bool,
@@ -833,6 +833,43 @@ pub struct ManageState {
 }
 
 impl ManageState {
+    // A manifest preference is never an installed label. Tie the receipt to the
+    // current selected installation, viewer, branch/build and exact depot set.
+    pub(crate) fn language_scope<'a>(&'a self, app: &model::OwnedApp, game: &model::InstalledGame,
+        owner: Option<model::SteamId>) -> Option<(&'a client::ipc::LanguageContent, &'static str)> {
+        let receipt = self.language_content.as_ref()?;
+        if owner.is_none() || receipt.owner != owner || self.app_id != Some(app.app_id)
+            || receipt.app_id != app.app_id || game.app_id != app.app_id
+            || receipt.install_dir != game.install_dir
+            || game.install_dir != game.library.join("steamapps/common").join(&app.install_dir)
+            || receipt.build != self.installed_build.0 || receipt.branch != self.installed_build.1
+            || !matches!(game.state, model::InstallState::Installed | model::InstallState::UpdateRequired) {
+            return None;
+        }
+        let mut main: Vec<_> = self.installed_depots.iter().filter(|d| d.dlc_app.is_none())
+            .map(|d| (d.depot,d.manifest)).collect();
+        main.sort_unstable();
+        if main != receipt.depots { return None; }
+        let platform = client::game_language::content_platform(app,&receipt.depots,receipt.platform.as_deref())?;
+        Some((receipt,platform))
+    }
+
+    pub(crate) fn proven_language(&self, app: Option<&model::OwnedApp>, game: Option<&model::InstalledGame>,
+        owner: Option<model::SteamId>) -> Option<String> {
+        let app = app?;
+        let (receipt,platform) = self.language_scope(app,game?,owner)?;
+        let mounted = receipt.mounted.as_ref()?;
+        let target = client::game_language::content_target(app,platform,&receipt.branch,mounted)?;
+        client::game_language::content_proven(&target,&receipt.depots).then(|| mounted.clone())
+    }
+
+    pub(crate) fn language_available(&self, app: Option<&model::OwnedApp>, game: Option<&model::InstalledGame>,
+        owner: Option<model::SteamId>, language: &str) -> Option<bool> {
+        let app = app?;
+        let (receipt,platform) = self.language_scope(app,game?,owner)?;
+        Some(client::game_language::content_target(app,platform,&receipt.branch,language).is_some())
+    }
+
     pub(crate) fn clear_dlc_draft(&mut self){self.dlc_plan=None;self.dlc_draft=None;self.frozen_dlc=None;}
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     pub(crate) fn move_review_open(&self) -> bool {
@@ -937,7 +974,7 @@ impl ManageState {
         self.probed_at = Some(Instant::now());
         if let Some(g) = installed {
             self.installed_build = local::manage::installed_build(g);
-            self.installed_language = client::ipc::manifest_info(g.app_id, &g.install_dir).0;
+            self.language_content = client::ipc::manifest_language_content(g.app_id, &g.install_dir);
             self.installed_depots = local::manage::installed_depots(g);
             self.move_targets = libraries
                 .iter()
@@ -952,7 +989,7 @@ impl ManageState {
                 .collect();
         } else {
             self.installed_build = (0, "public".into());
-            self.installed_language = None;
+            self.language_content = None;
             self.installed_depots.clear();
             self.move_targets.clear();
             self.beta_preview = None;
@@ -1740,11 +1777,21 @@ fn draw_aurora_properties(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
     }
     y += row_step;
 
-    if !snap.language.is_empty() || bp.manage.installed_language.is_some() || owned.as_ref().is_some_and(|app| {
+    let language_owner = super::identity::viewer(&f.app.state).filter(|_| !f.app.demo);
+    let proven_language = bp.manage.proven_language(owned.as_ref(),installed.as_ref(),language_owner);
+    if !snap.language.is_empty() || proven_language.is_some() || owned.as_ref().is_some_and(|app| {
         !app.supported_languages.is_empty() || !client::game_language::choices(app).is_empty()
     }) {
-        let target = if snap.language.is_empty() { bp.manage.installed_language.as_deref() } else { Some(snap.language.as_str()) };
-        let status = target.map(super::game_language::label).unwrap_or_else(|| t!("Keep game language")).to_owned();
+        let target = if snap.language.is_empty() { proven_language.as_deref() } else { Some(snap.language.as_str()) };
+        let status = if snap.language.is_empty() {
+            target.map(super::game_language::label).unwrap_or_else(|| t!("Keep game language")).to_owned()
+        } else {
+            let selected = client::game_language::canonical_token(&snap.language);
+            let verdict = if selected.is_some() && selected == proven_language { t!("Installed") }
+                else if bp.manage.language_available(owned.as_ref(),installed.as_ref(),language_owner,&snap.language) == Some(false) { t!("Unavailable") }
+                else { t!("Pending") };
+            format!("{} / {verdict}", super::game_language::label(&snap.language))
+        };
         if compact_row(
             bp, ui, f, Id::unique(("bp-manage-language", id)),
             Rect::from_min_size(pos2(left, y), vec2(width, row_h)),

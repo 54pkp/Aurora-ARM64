@@ -580,6 +580,226 @@ impl StatusPostRequest {
     }
 }
 
+/// Opaque authorization to review stopping one exact, already verified run.
+/// The actor owns the original worker and gate. The AppId alone cannot forge
+/// or refresh this ticket; even same-title restart gets a different nonce.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct StopReviewTicket {
+    owner: SteamId, launch_epoch: u64, app_id: AppId, route_nonce: u64, worker_nonce: u64,
+}
+impl std::fmt::Debug for StopReviewTicket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StopReviewTicket").field("app_id", &self.app_id)
+            .field("route_nonce", &self.route_nonce).finish_non_exhaustive()
+    }
+}
+impl StopReviewTicket {
+    fn matches(self, owner: SteamId, epoch: u64, app: AppId) -> bool {
+        owner != 0 && epoch != 0 && app != 0 && self.route_nonce != 0 && self.worker_nonce != 0
+            && self.owner == owner && self.launch_epoch == epoch && self.app_id == app
+    }
+}
+
+/// One explicit group action on the authenticated actor, not a cache event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GroupOp { Resolve, Join, CreateGroup, InviteFriend, CreateVoiceChannel }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct GroupRequestTicket {
+    pub owner: SteamId, pub launch_epoch: u64, pub nonce: u64, pub op: GroupOp,
+}
+impl std::fmt::Debug for GroupRequestTicket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GroupRequestTicket").field("nonce", &self.nonce).field("op", &self.op).finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone)]
+pub enum GroupReceipt {
+    Resolved(GroupInviteInfo),
+    Joined { group_id: GroupChatId, chat_id: ChatRoomId, already_member: bool },
+    GroupCreated { group_id: GroupChatId, name_saved: bool },
+    InviteAccepted { group_id: GroupChatId, chat_id: Option<ChatRoomId>, friend: SteamId },
+    VoiceChannelCreated { group_id: GroupChatId, chat_id: ChatRoomId },
+    Rejected(&'static str),
+    Unknown(&'static str),
+}
+impl std::fmt::Debug for GroupReceipt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Resolved(_) => "Resolved(<redacted>)",
+            Self::Joined { .. } => "Joined(<redacted>)",
+            Self::GroupCreated { name_saved: true, .. } => "GroupCreated",
+            Self::GroupCreated { name_saved: false, .. } => "GroupCreated(name_unconfirmed)",
+            Self::InviteAccepted { .. } => "InviteAccepted(<redacted>)",
+            Self::VoiceChannelCreated { .. } => "VoiceChannelCreated(<redacted>)",
+            Self::Rejected(_) => "Rejected",
+            Self::Unknown(_) => "Unknown",
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct GroupCompletion { pub ticket: GroupRequestTicket, pub receipt: GroupReceipt }
+
+#[derive(Clone)]
+pub(crate) enum GroupAction {
+    Resolve { invite: GroupInviteRef },
+    Join { resolve_nonce: u64, invite: GroupInviteRef, group_id: GroupChatId, chat_id: ChatRoomId },
+    CreateGroup { name: Option<String>, invitees: Vec<SteamId> },
+    InviteFriend { group_id: GroupChatId, chat_id: Option<ChatRoomId>, friend: SteamId },
+    CreateVoiceChannel { group_id: GroupChatId, name: String },
+}
+impl GroupAction {
+    fn op(&self) -> GroupOp {
+        match self {
+            Self::Resolve { .. } => GroupOp::Resolve, Self::Join { .. } => GroupOp::Join,
+            Self::CreateGroup { .. } => GroupOp::CreateGroup, Self::InviteFriend { .. } => GroupOp::InviteFriend,
+            Self::CreateVoiceChannel { .. } => GroupOp::CreateVoiceChannel,
+        }
+    }
+}
+
+enum GroupPhase {
+    Queued,
+    Started { wrote: bool, created: Option<GroupChatId> },
+    Terminal { receipt: Option<GroupReceipt>, resolved: bool, uncertain_write: bool },
+}
+struct GroupControlInner {
+    phase: std::sync::Mutex<GroupPhase>,
+    running: std::sync::atomic::AtomicBool,
+    deadline: std::time::Instant,
+    wake: Arc<dyn Fn() + Send + Sync>,
+}
+#[derive(Clone)]
+pub(crate) struct GroupControl(Arc<GroupControlInner>);
+impl GroupControl {
+    fn new(wake: impl Fn() + Send + Sync + 'static) -> Self {
+        Self(Arc::new(GroupControlInner {
+            phase: std::sync::Mutex::new(GroupPhase::Queued),
+            running: std::sync::atomic::AtomicBool::new(false),
+            deadline: std::time::Instant::now() + std::time::Duration::from_secs(30),
+            wake: Arc::new(wake),
+        }))
+    }
+    pub(crate) fn same(&self, other: &Self) -> bool { Arc::ptr_eq(&self.0, &other.0) }
+    pub(crate) fn remaining(&self) -> std::time::Duration {
+        self.0.deadline.saturating_duration_since(std::time::Instant::now())
+    }
+    pub(crate) fn begin(&self) -> bool {
+        let mut p = self.0.phase.lock().unwrap_or_else(|e| e.into_inner());
+        if self.remaining().is_zero() || !matches!(*p, GroupPhase::Queued) { return false; }
+        *p = GroupPhase::Started { wrote: false, created: None };
+        self.0.running.store(true, std::sync::atomic::Ordering::Release);
+        true
+    }
+    pub(crate) fn live(&self) -> bool {
+        !self.remaining().is_zero() && matches!(*self.0.phase.lock().unwrap_or_else(|e| e.into_inner()), GroupPhase::Started { .. })
+    }
+    pub(crate) fn running(&self) -> bool { self.0.running.load(std::sync::atomic::Ordering::Acquire) }
+    pub(crate) fn mark_write(&self) -> bool {
+        let mut p = self.0.phase.lock().unwrap_or_else(|e| e.into_inner());
+        if self.remaining().is_zero() { return false; }
+        let GroupPhase::Started { wrote, .. } = &mut *p else { return false; };
+        *wrote = true;
+        true
+    }
+    pub(crate) fn created(&self, group_id: GroupChatId) {
+        let mut p = self.0.phase.lock().unwrap_or_else(|e| e.into_inner());
+        if let GroupPhase::Started { created, .. } = &mut *p { *created = Some(group_id); }
+    }
+    pub(crate) fn resolved(&self) -> bool {
+        matches!(*self.0.phase.lock().unwrap_or_else(|e| e.into_inner()), GroupPhase::Terminal { resolved: true, .. })
+    }
+    pub(crate) fn uncertain_write(&self) -> bool {
+        matches!(*self.0.phase.lock().unwrap_or_else(|e| e.into_inner()), GroupPhase::Terminal { uncertain_write: true, .. })
+    }
+    fn terminal(&self, receipt: Option<GroupReceipt>) {
+        let changed = {
+            let mut p = self.0.phase.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(*p, GroupPhase::Terminal { .. }) { false }
+            else {
+                let (wrote, partial) = match *p {
+                    GroupPhase::Started { wrote, created } => (wrote, created),
+                    _ => (false, None),
+                };
+                let receipt = receipt.unwrap_or_else(|| {
+                    if let Some(group_id) = partial { GroupReceipt::GroupCreated { group_id, name_saved: false } }
+                    else if wrote { GroupReceipt::Unknown("Result unknown; refresh before any further action.") }
+                    else { GroupReceipt::Rejected("Request expired or its session changed before being sent.") }
+                });
+                let resolved = matches!(receipt, GroupReceipt::Resolved(_));
+                let uncertain_write = wrote && matches!(receipt, GroupReceipt::Unknown(_));
+                *p = GroupPhase::Terminal { receipt: Some(receipt), resolved, uncertain_write };
+                true
+            }
+        };
+        if changed { (self.0.wake)(); }
+    }
+    pub(crate) fn reject(&self, reason: &'static str) { self.terminal(Some(GroupReceipt::Rejected(reason))); }
+    pub(crate) fn revoke(&self) { self.terminal(None); }
+    pub(crate) fn finish(&self, receipt: GroupReceipt) {
+        if self.live() { self.terminal(Some(receipt)); } else { self.revoke(); }
+        self.0.running.store(false, std::sync::atomic::Ordering::Release);
+    }
+    fn take(&self) -> Option<GroupReceipt> {
+        if self.remaining().is_zero() { self.revoke(); }
+        let mut p = self.0.phase.lock().unwrap_or_else(|e| e.into_inner());
+        if let GroupPhase::Terminal { receipt, .. } = &mut *p { receipt.take() } else { None }
+    }
+}
+
+pub struct GroupPending { ticket: GroupRequestTicket, control: GroupControl }
+impl GroupPending {
+    pub fn ticket(&self) -> &GroupRequestTicket { &self.ticket }
+    pub fn try_recv(&mut self) -> Option<GroupCompletion> {
+        self.control.take().map(|receipt| GroupCompletion { ticket: self.ticket, receipt })
+    }
+    pub fn revoke(&self) { self.control.revoke(); }
+}
+impl Drop for GroupPending { fn drop(&mut self) { self.revoke(); } }
+impl std::fmt::Debug for GroupPending {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GroupPending").field("ticket", &self.ticket).finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone)]
+pub struct GroupRequest {
+    pub(crate) ticket: GroupRequestTicket, pub(crate) action: GroupAction, pub(crate) control: GroupControl,
+}
+impl GroupRequest {
+    fn new(owner: SteamId, launch_epoch: u64, nonce: u64, action: GroupAction,
+        wake: impl Fn() + Send + Sync + 'static) -> (Self, GroupPending) {
+        let ticket = GroupRequestTicket { owner, launch_epoch, nonce, op: action.op() };
+        let control = GroupControl::new(wake);
+        (Self { ticket, action, control: control.clone() }, GroupPending { ticket, control })
+    }
+}
+
+#[cfg(test)]
+mod w32_group_ticket_tests {
+    use super::*;
+    #[test]
+    fn w32_group_private_receipt_only_once_and_redacted() {
+        let invite = GroupInviteRef::Link { code: "fixture-secret".into() };
+        let (request, mut pending) = GroupRequest::new(2, 3, 4, GroupAction::Resolve { invite }, || {});
+        assert!(!format!("{:?}", Command::GroupScoped(request.clone())).contains("fixture-secret"));
+        assert!(request.control.begin());
+        assert!(pending.try_recv().is_none());
+        pending.revoke();
+        assert!(!request.control.mark_write());
+        request.control.finish(GroupReceipt::Unknown("late"));
+        assert!(matches!(pending.try_recv().unwrap().receipt, GroupReceipt::Rejected(_)));
+        assert!(pending.try_recv().is_none());
+        let (write, mut pending) = GroupRequest::new(2, 3, 5, GroupAction::CreateGroup { name: None, invitees: vec![] }, || {});
+        assert!(write.control.begin() && write.control.mark_write());
+        pending.revoke();
+        assert!(matches!(pending.try_recv().unwrap().receipt, GroupReceipt::Unknown(_)));
+        assert!(write.control.uncertain_write());
+    }
+}
+
 #[cfg(test)]
 mod scoped_status_ticket_tests {
     use super::*;
@@ -701,6 +921,8 @@ pub enum Command {
     AbortPendingLaunch { scope: LaunchScope, ticket: LaunchAbortTicket },
     /// Close a running game (and the processes it started).
     StopGame { app_id: AppId },
+    /// Exact instance reviewed when the UI opened the stop confirmation.
+    StopGameReviewed { ticket: StopReviewTicket },
     /// For developers: let a game started by hand (a debugger, a test probe)
     /// use this session's Steam features. Answered with
     /// [`Event::GameAttached`]; nothing is reported to Steam as played.
@@ -761,6 +983,7 @@ pub enum Command {
     LoadGroupInviteLinks { group_id: GroupChatId },
     DeleteGroupInviteLink { group_id: GroupChatId, code: String },
     ResolveGroupInvite { invite: GroupInviteRef },
+    GroupScoped(GroupRequest),
     KickGroupMember { group_id: GroupChatId, steam_id: SteamId, expiration_secs: i32 },
     BanGroupMember { group_id: GroupChatId, steam_id: SteamId, ban: bool },
     LoadGroupBanList { group_id: GroupChatId },
@@ -1188,6 +1411,7 @@ impl std::fmt::Debug for Command {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             Command::AbortPendingLaunch { .. } => f.write_str("AbortPendingLaunch"),
             Command::StopGame { app_id } => f.debug_struct("StopGame").field("app_id", app_id).finish(),
+            Command::StopGameReviewed { ticket } => f.debug_struct("StopGameReviewed").field("ticket", ticket).finish(),
             Command::AttachGame { app_id, install_dir } => f.debug_struct("AttachGame").field("app_id", app_id).field("install_dir", install_dir).finish(),
             Command::JoinRunningGame { app_id, friend, connect } => f.debug_struct("JoinRunningGame").field("app_id", app_id).field("friend", friend).field("connect", connect).finish(),
             Command::TextInputReply { key, floating, submitted, text } => f
@@ -1237,6 +1461,7 @@ impl std::fmt::Debug for Command {
             Command::LoadGroupInviteLinks { group_id } => f.debug_struct("LoadGroupInviteLinks").field("group_id", group_id).finish(),
             Command::DeleteGroupInviteLink { group_id, .. } => f.debug_struct("DeleteGroupInviteLink").field("group_id", group_id).finish_non_exhaustive(),
             Command::ResolveGroupInvite { .. } => f.debug_struct("ResolveGroupInvite").finish_non_exhaustive(),
+            Command::GroupScoped(request) => f.debug_struct("GroupScoped").field("ticket", &request.ticket).finish_non_exhaustive(),
             Command::KickGroupMember { group_id, steam_id, expiration_secs } => f.debug_struct("KickGroupMember").field("group_id", group_id).field("steam_id", steam_id).field("expiration_secs", expiration_secs).finish(),
             Command::BanGroupMember { group_id, steam_id, ban } => f.debug_struct("BanGroupMember").field("group_id", group_id).field("steam_id", steam_id).field("ban", ban).finish(),
             Command::LoadGroupBanList { group_id } => f.debug_struct("LoadGroupBanList").field("group_id", group_id).finish(),
@@ -1850,6 +2075,10 @@ pub enum Event {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     LaunchCancelled { app_id: AppId },
     GameStarted { app_id: AppId },
+    /// Same actor FIFO, immediately after the authenticated GameStarted edge.
+    StopReviewReady { ticket: StopReviewTicket },
+    /// The exact reviewed run was retired or its one use was consumed.
+    StopReviewRevoked { ticket: StopReviewTicket },
     /// The `STEAMINRUST_IPC` value for a game started by hand ([`Command::AttachGame`]).
     GameAttached { app_id: AppId, env: String },
     /// A game asked for Steam's overlay (see `ipc::protocol::Request::Overlay`
@@ -2510,6 +2739,38 @@ impl Client {
         let (request, pending) = StatusPostRequest::new(ticket, text.to_string(), wake);
         tx.send(session::Queued::new(Command::PostStatusScoped(request), inbox)).ok()?;
         Some(pending)
+    }
+
+    fn try_group_action(&self, owner: SteamId, launch_epoch: u64, action: GroupAction,
+        wake: impl Fn() + Send + Sync + 'static) -> Option<GroupPending> {
+        let ClientTx::Engine(tx, inbox) = &self.tx else { return None; };
+        if owner == 0 || launch_epoch == 0 { return None; }
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let nonce = NEXT.fetch_update(std::sync::atomic::Ordering::Relaxed,
+            std::sync::atomic::Ordering::Relaxed, |n| n.checked_add(1)).ok()?;
+        let (request, pending) = GroupRequest::new(owner, launch_epoch, nonce, action, wake);
+        tx.send(session::Queued::new(Command::GroupScoped(request), inbox)).ok()?;
+        Some(pending)
+    }
+    pub fn try_resolve_group_invite(&self, owner: SteamId, launch_epoch: u64, invite: GroupInviteRef,
+        wake: impl Fn() + Send + Sync + 'static) -> Option<GroupPending> {
+        self.try_group_action(owner, launch_epoch, GroupAction::Resolve { invite }, wake)
+    }
+    pub fn try_join_group_invite(&self, owner: SteamId, launch_epoch: u64, resolve_nonce: u64, invite: GroupInviteRef,
+        group_id: GroupChatId, chat_id: ChatRoomId, wake: impl Fn() + Send + Sync + 'static) -> Option<GroupPending> {
+        self.try_group_action(owner, launch_epoch, GroupAction::Join { resolve_nonce, invite, group_id, chat_id }, wake)
+    }
+    pub fn try_create_chat_group(&self, owner: SteamId, launch_epoch: u64, name: Option<String>,
+        invitees: Vec<SteamId>, wake: impl Fn() + Send + Sync + 'static) -> Option<GroupPending> {
+        self.try_group_action(owner, launch_epoch, GroupAction::CreateGroup { name, invitees }, wake)
+    }
+    pub fn try_invite_to_chat_group(&self, owner: SteamId, launch_epoch: u64, group_id: GroupChatId,
+        chat_id: Option<ChatRoomId>, friend: SteamId, wake: impl Fn() + Send + Sync + 'static) -> Option<GroupPending> {
+        self.try_group_action(owner, launch_epoch, GroupAction::InviteFriend { group_id, chat_id, friend }, wake)
+    }
+    pub fn try_create_voice_channel(&self, owner: SteamId, launch_epoch: u64, group_id: GroupChatId,
+        name: String, wake: impl Fn() + Send + Sync + 'static) -> Option<GroupPending> {
+        self.try_group_action(owner, launch_epoch, GroupAction::CreateVoiceChannel { group_id, name }, wake)
     }
 
     /// Login recovery UI may restore its error view when the actual engine channel is closed.

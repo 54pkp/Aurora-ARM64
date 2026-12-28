@@ -134,12 +134,14 @@ pub(crate) enum HeaderDownload<'a> {
 pub(crate) enum HeaderRecording {
     Stopped,
     Recording,
+    /// Valid current capture ticket, but the actual nonblocking readback is unavailable.
+    Checking,
 }
 
 impl HeaderRecording {
 
     fn is_visible(self) -> bool {
-        self == Self::Recording
+        self != Self::Stopped
     }
 }
 
@@ -996,7 +998,7 @@ fn paint_top_bar_with_home_marks(
     if state.recording.is_visible()
         && let Some(rec_rect) = layout.recording_rect.filter(|r| r.is_positive())
     {
-        paint_recording_indicator(&p.with_clip_rect(rec_rect), rec_rect, s);
+        paint_recording_indicator(&p.with_clip_rect(rec_rect), rec_rect, s, state.recording);
     }
 
     // 6. Optional Bluetooth indicator.
@@ -1396,12 +1398,25 @@ fn paint_bell_cell(p: &Painter, rect: Rect, unread: usize, focused: bool, s: f32
     }
 }
 
-fn paint_recording_indicator(p: &Painter, rect: Rect, s: f32) {
+fn paint_recording_indicator(p: &Painter, rect: Rect, s: f32, state: HeaderRecording) {
     let c = rect.center();
     let outer_r = (6.5 * s).min(rect.width().min(rect.height()) * 0.45);
     let inner_r = (4.0 * s).min(outer_r * 0.7);
-    p.circle_filled(c, outer_r, SpPalette::DESTRUCTIVE_RED.gamma_multiply(0.35));
-    p.circle_filled(c, inner_r, SpPalette::DESTRUCTIVE_RED);
+    match state {
+        HeaderRecording::Recording => {
+            p.circle_filled(c, outer_r, SpPalette::DESTRUCTIVE_RED.gamma_multiply(0.35));
+            p.circle_filled(c, inner_r, SpPalette::DESTRUCTIVE_RED);
+        }
+        HeaderRecording::Checking => {
+            // Neutral, steady hollow indicator; never reuse the real capture's
+            // red mark, elapsed state or active claim without a fresh receipt.
+            let ink = SpPalette::FIELD_LABEL;
+            p.circle_stroke(c, outer_r, Stroke::new((1.25 * s).min(outer_r), ink));
+            p.line_segment([pos2(c.x-inner_r*0.5,c.y), pos2(c.x+inner_r*0.5,c.y)],
+                Stroke::new((1.0*s).min(inner_r), ink));
+        }
+        HeaderRecording::Stopped => {}
+    }
 }
 
 fn paint_bluetooth_icon(p: &Painter, rect: Rect, s: f32, ink: Color32) {
