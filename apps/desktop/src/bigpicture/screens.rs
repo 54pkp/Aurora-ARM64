@@ -140,6 +140,8 @@ pub fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, pos: f32) -> f32 {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         Page::CommunityNews(owner, view) => community_news::page(bp, ui, f, top, owner, view),
         Page::Embedded(page, arg) if page == super::shortcuts::DETAIL_ROUTE => super::shortcuts::shortcut_detail_page(bp, ui, f, top, arg.as_deref()),
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        Page::Embedded(page, arg) if page == hub_reader::ROUTE => hub_reader::draw(bp, ui, f, arg.as_deref()),
         Page::Embedded(page, arg) => embedded(bp, ui, f, &page, arg.as_deref()),
         Page::Video(id, i) => video_page(bp, ui, f, id, i),
         Page::Install(id) => install_page(bp, ui, f, top, id),
@@ -1941,7 +1943,7 @@ fn home_friends_activity(
         Some(Err(_)) => return HomeFriendActivity::Unavailable,
         Some(Ok(feed)) => feed,
     };
-    let mut occurrences = std::collections::HashMap::<Id, usize>::new();
+    let mut seen = std::collections::HashSet::<Id>::new();
     let rows = feed.posts.iter().filter_map(|post| {
         if post.author == 0 || post.author == owner
             || state.friends.get(&post.author) != Some(&model::Relationship::Friend)
@@ -1959,14 +1961,17 @@ fn home_friends_activity(
             .into_iter().map(|s| s.trim()).find(|s| !s.is_empty())?;
         let name = state.personas.get(&post.author).map(|p| p.name.trim())
             .filter(|s| !s.is_empty()).unwrap_or_else(|| post.author_name.trim());
-        let base = if post.file_id != 0 || post.time != 0 || !post.url.is_empty() {
-            Id::unique(("bp-home-activity-event", owner, post.author, post.file_id, post.time, &post.url))
-        } else {
-            Id::unique(("bp-home-activity-dated", owner, post.author, &date, text))
-        };
-        let occurrence = occurrences.entry(base).or_default();
-        let focus_id = Id::unique((base, *occurrence));
-        *occurrence += 1;
+        // A shared file or game URL identifies a source, not an occurrence.
+        // Include the actual event day/timestamp and author/app. With no
+        // explicit event gid, indistinguishable duplicate rows share an ID;
+        // never assign order-derived identities that move after deletion.
+        let focus_id = Id::unique((
+            ("bp-home-activity-event", owner, language, post.author, post.app_id,
+                post.file_id, post.time, &date),
+            (std::mem::discriminant(&post.kind), &post.url, &post.action,
+                &post.title, &post.text, &post.images),
+        ));
+        if !seen.insert(focus_id) { return None; }
         Some(HomeFriendActivityRow {
             focus_id, author: post.author, date, name: name.to_owned(), text: text.to_owned(),
         })
@@ -2032,7 +2037,8 @@ fn steam_home_friends_activity_uses_real_dates_and_exact_owner_locale() {
     state.apply(&client::Event::Link(client::Link::Online));
     state.friends.insert(100, model::Relationship::Friend);
     let post = |author, when: &str, time| client::feed::Post {
-        author, when: when.to_owned(), time, action: "Fixture action".into(), ..Default::default()
+        author, when: when.to_owned(), time, action: "Fixture action".into(),
+        app_id: 42, file_id: 123, url: "https://example.invalid/shared/123".into(), ..Default::default()
     };
     state.hub.apply(&client::hub::Response::HomeActivity {
         owner: 41, language: "english".into(), result: Ok(client::feed::Feed {
@@ -2046,6 +2052,16 @@ fn steam_home_friends_activity_uses_real_dates_and_exact_owner_locale() {
     assert_eq!(rows[0].date, "18 Nov");
     assert_eq!(rows[1].date, ui::date(1_700_000_000));
     assert_ne!(rows[0].focus_id, rows[1].focus_id);
+    let retained = rows[1].focus_id;
+    state.hub.apply(&client::hub::Response::HomeActivity {
+        owner: 41, language: "english".into(), result: Ok(client::feed::Feed {
+            posts: vec![post(100, "", 1_700_000_000), post(100, "", 1_700_000_000)], next: 0,
+        }),
+    });
+    let HomeFriendActivity::Ready(rows) = home_friends_activity(&state, Some(41), "english")
+    else { panic!("retained friend event") };
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].focus_id, retained);
     assert!(matches!(home_friends_activity(&state, Some(41), "schinese"), HomeFriendActivity::Loading));
     assert!(matches!(home_friends_activity(&state, Some(42), "english"), HomeFriendActivity::Offline));
     state.apply(&client::Event::Link(client::Link::Offline));
@@ -2208,7 +2224,9 @@ fn build_home_model(
             f.app.state.apps.as_ref().is_some_and(|apps| apps.contains_key(&gid))
         });
         let in_game = online && (game_app_id.is_some() || p.game_name.as_deref().is_some_and(|n| !n.trim().is_empty()));
-        let status_text = if !online {
+        let status_text = if !f.app.state.online() {
+            t!("Unknown").to_string()
+        } else if !online {
             t!("Offline").to_string()
         } else if let Some(gid) = game_app_id {
             p.game_name.as_ref().filter(|n| !n.trim().is_empty()).cloned()
@@ -2828,6 +2846,7 @@ pub(super) fn record_home_news_intent(ctx: &egui::Context, app: AppId, index: us
     record_news_intent(ctx, news_intent_id(), app, vec![(index, gid.to_owned())]);
 }
 
+#[cfg(test)]
 fn record_detail_news_intent(ctx: &egui::Context, app: AppId, posts: &[(AppId, usize, store::events::GameEvent)]) {
     let entries = posts.iter().take(8).filter(|(id, _, _)| *id == app)
         .map(|(_, index, event)| (*index, event.gid.clone())).collect();
@@ -3836,13 +3855,15 @@ fn steam_library_fingerprint(bp: &BigPicture, f: &Frame, inputs: &SteamLibraryIn
     for row in &f.app.state.achievements { row.hash(&mut h); }
     client::family::state_fingerprint(&f.app.state).hash(&mut h);
     super::identity::viewer(&f.app.state).hash(&mut h);
+    // The projected FilterScope carries these two generations; never
+    // reuse an Arc from a retired visit. Drawer repaint alone changes neither.
     bp.page_since.to_bits().hash(&mut h);
     bp.page_focus_epoch.hash(&mut h);
     f.app.exiting.hash(&mut h);
     h.finish()
 }
 
-fn cached_library_model(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, collect_languages: bool)
+pub(crate) fn cached_library_model(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, collect_languages: bool)
     -> std::sync::Arc<super::steam_ui::library::LibraryModel> {
     let inputs = steam_library_inputs(bp, ui, f);
     let fp = steam_library_fingerprint(bp, f, &inputs, collect_languages);
@@ -4165,7 +4186,10 @@ fn build_steam_library_projection(bp: &mut BigPicture, f: &mut Frame, collect_la
 
     let mut tag_list: Vec<(String, usize)> = genre_counts.into_iter().collect();
     tag_list.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    let available_tags: Vec<String> = tag_list.into_iter().take(16).map(|(g, _)| g).collect();
+    let mut available_tags: Vec<String> = tag_list.into_iter().take(16).map(|(g, _)| g).collect();
+    let mut available_languages: Vec<String> = languages.into_iter().map(str::to_owned).collect();
+    super::steam_ui::library::retain_selected_facet(&mut available_tags, steam_filter.genre_tag.as_deref());
+    super::steam_ui::library::retain_selected_facet(&mut available_languages, steam_filter.extra.language.as_deref());
 
     let deck_filter = if steam_filter.deck_verified_only {
         DeckFilter::Verified
@@ -4194,7 +4218,7 @@ fn build_steam_library_projection(bp: &mut BigPicture, f: &mut Frame, collect_la
         install_scope: steam_filter.install_scope,
         selected_tag: steam_filter.genre_tag,
         gap16_facets: steam_filter.extra,
-        gap16_languages: languages.into_iter().map(str::to_owned).collect(),
+        gap16_languages: available_languages,
         available_tags,
         drilled_collection: drilled,
         games,
@@ -4332,7 +4356,7 @@ pub(crate) fn apply_library_action(
             | LibraryAction::ToggleDeckFilter(_) | LibraryAction::ToggleCategory(_)
             | LibraryAction::SetFacetLanguage(_) | LibraryAction::SetPlayed(_)
             | LibraryAction::ToggleControllerFull | LibraryAction::SetInstallScope(_)
-            | LibraryAction::ToggleTag(_) | LibraryAction::ClearFilters)
+            | LibraryAction::ToggleTag(_) | LibraryAction::ClearFilters | LibraryAction::ApplyFilters(_))
     {
         return;
     }
@@ -4342,12 +4366,15 @@ pub(crate) fn apply_library_action(
             if library_filter_scope(bp,f)!=Some(scope){return;}
             *change
         }
+        // Whole drafts must carry their actual opener's scope, not merely
+        // be sent while some other account/visit happens to have a Library.
+        LibraryAction::ApplyFilters(_) => return,
         other=>other,
     };
     if matches!(&action,LibraryAction::SetSort(_)|LibraryAction::SetSteamOsFilter(_)
         |LibraryAction::ToggleDeckFilter(_)|LibraryAction::ToggleCategory(_)|LibraryAction::SetFacetLanguage(_)
         |LibraryAction::SetPlayed(_)|LibraryAction::ToggleControllerFull|LibraryAction::SetInstallScope(_)
-        |LibraryAction::ToggleTag(_)|LibraryAction::ClearFilters)
+        |LibraryAction::ToggleTag(_)|LibraryAction::ClearFilters|LibraryAction::ApplyFilters(_))
         && library_filter_scope(bp,f).is_none(){return;}
     let owner = f.app.state.steam_id;
     let (view_key, mut view) = load_library_view(bp, ui, owner);
@@ -4504,6 +4531,18 @@ pub(crate) fn apply_library_action(
         }
         LibraryAction::ToggleTag(tag) => {
             view.steam_filter.genre_tag = tag;
+            dirty_view = true;
+        }
+        LibraryAction::ApplyFilters(draft) => {
+            // The W16 drawer commits one exact scoped snapshot. No per-field
+            // intermediate projection, duplicate dispatch, or partial save.
+            view.steam_filter.deck_verified_only = draft.deck_filter == DeckFilter::Verified;
+            view.steam_filter.deck_playable_or_verified = draft.deck_filter == DeckFilter::PlayableOrVerified;
+            view.steam_filter.steamos = draft.steamos_filter;
+            view.steam_filter.controller_full = draft.controller_full_only;
+            view.steam_filter.install_scope = draft.install_scope;
+            view.steam_filter.genre_tag = draft.selected_tag;
+            view.steam_filter.extra = draft.gap16_facets;
             dirty_view = true;
         }
         LibraryAction::ClearFilters => {
@@ -5570,6 +5609,8 @@ pub(crate) fn build_game_detail_model(
                 title: badge.to_string(),
                 subtitle: ach_summary.sync_badge().to_string(),
                 open_news_index: None,
+                news_focus: None,
+                event_time: None,
                 image: None,
             });
         } else if let Some(rarest) = &ach_summary.rarest_unlocked {
@@ -5577,6 +5618,8 @@ pub(crate) fn build_game_detail_model(
                 title: format!("{} ({:.1}%)", rarest.name, rarest.global_percent),
                 subtitle: ach_summary.sync_badge().to_string(),
                 open_news_index: None,
+                news_focus: None,
+                event_time: None,
                 image: None,
             });
         }
@@ -5618,14 +5661,27 @@ pub(crate) fn build_game_detail_model(
         Vec::new()
     };
 
-    record_detail_news_intent(ui.ctx(), id, &news_posts);
+    let mut news_entries = Vec::new();
     let mut activities: Vec<DetailActivityItem> = ach_activity_highlights;
-    activities.extend(news_posts.into_iter().take(8).map(|(_, post_idx, e)| DetailActivityItem {
-        title: e.title,
-        subtitle: ui::date(e.time),
-        open_news_index: Some(post_idx),
-        image: e.capsule.or(e.header),
-    }));
+    if let Some(source) = news_scope(f) {
+        let login_epoch = f.app.qam_identity_epochs().0;
+        let mut seen = std::collections::HashSet::new();
+        activities.extend(news_posts.into_iter().filter_map(|(app, post_idx, e)| {
+            if app != id || e.gid.trim().is_empty() || !seen.insert(e.gid.clone()) { return None; }
+            news_entries.push((post_idx, e.gid.clone()));
+            let news_focus = Id::unique(("bp-detail-publisher-news", source.owner, login_epoch, source.language,
+                source.country.as_str(), source.session, id, bp.page_focus_epoch, e.gid.as_str()));
+            Some(DetailActivityItem {
+                title: e.title,
+                subtitle: ui::date(e.time),
+                open_news_index: Some(post_idx),
+                news_focus: Some(news_focus),
+                event_time: Some(e.time),
+                image: e.capsule.or(e.header),
+            })
+        }).take(8));
+    }
+    record_news_intent(ui.ctx(), detail_news_intent_id(), id, news_entries);
 
     #[cfg(target_os = "linux")]
     let has_media_page = !soundtrack && !f.app.demo && id != 0 && f.app.state.steam_id as u32 != 0;
@@ -5712,7 +5768,100 @@ fn detail_catalog_license(state:&client::State,id:AppId)->bool {
     super::identity::viewer(state).is_some() && state.apps.as_ref().is_some_and(|apps|apps.contains_key(&id))
 }
 
+/// Main CTA binding shared by the renderer and its live dispatch. Progress
+/// fractions and labels never make a new owner; semantic work generations do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct DetailPrimaryScope {
+    pub(super) key: Id,
+    pub(super) actionable: bool,
+}
+
+pub(super) fn detail_primary_scope(bp: &mut BigPicture, f: &mut Frame, id: AppId) -> DetailPrimaryScope {
+    let soundtrack = is_soundtrack_app(&f.app.state, &f.app.local, id);
+    let copy = if soundtrack {
+        music_copy(&f.app.state, &f.app.local, id)
+    } else {
+        bp.installation(f.app, id).cloned()
+    };
+    let action = if soundtrack {
+        MainAction::StorePage
+    } else {
+        with_library(f.app, f.actions, |lib, cx| lib.action_for_copy(cx, id, copy.as_ref()))
+            .unwrap_or(MainAction::StorePage)
+    };
+    let action = reconcile_detail_download_action(action, &f.app.state, id);
+    let login_epoch = f.app.qam_identity_epochs().0;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let native_job = with_downloads(f.app, f.actions, |dl, cx| dl.native_queue_frame(cx.state)).flatten()
+        .and_then(|lease| {
+            let worker = lease.worker;
+            lease.current.as_ref().filter(|j| j.app == id && worker == Some((j.app, j.job)))
+                .map(|job| (job.owner, job.login_epoch, job.app, job.job))
+        });
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let native_job: Option<()> = None;
+    let state = &f.app.state;
+    let target = game_button(bp.in_game(), state.playing, id, action);
+    let preparing = client::STANDALONE_ARM && action == MainAction::Preparing && target == GameButton::Normal;
+    let cancel = preparing && f.app.launch_progress.for_app(id) == crate::launch_popup::Preparation::Local
+        && state.launching == Some(id) && !f.app.demo;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let shared_job = bp.slot.active(id) && matches!(action, MainAction::Busy { .. } | MainAction::Finishing);
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let shared_job = false;
+    let action_flags = match action {
+        MainAction::Busy { verifying, paused, .. } => (verifying, paused),
+        MainAction::DownloadIssue { paused, failed } => (paused, failed),
+        _ => (false, false),
+    };
+    let licensed = detail_catalog_license(state, id);
+    let owner = super::identity::viewer(state);
+    let allowed = soundtrack || shared_job || cancel || target != GameButton::Normal
+        || (!preparing && match action {
+            MainAction::Play | MainAction::Install | MainAction::Update => licensed,
+            MainAction::StorePage | MainAction::Queued | MainAction::Busy { .. }
+            | MainAction::DownloadIssue { .. } => true,
+            _ => false,
+        });
+    let download = state.downloads.get(&id).map(|d|
+        (std::mem::discriminant(&d.phase), d.paused, d.verifying(), &d.install_dir, &d.error));
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let worker = state.held.worker().filter(|(app, _)| *app == id);
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let worker: Option<(AppId, u64)> = None;
+    let key = Id::unique((
+        ("bp-detail-primary", id, owner, state.steam_id, state.account.as_str(),
+            std::mem::discriminant(&state.phase), state.online(), f.app.demo, login_epoch),
+        (bp.page_since.to_bits(), bp.page_focus_epoch, bp.in_game(), state.playing,
+            state.playing_revision, state.launching, f.app.local_rev, f.app.apps_rev),
+        (copy.as_ref().map(|g| (&g.install_dir, &g.library, g.last_updated,
+            std::mem::discriminant(&g.state))), client::family::state_fingerprint(state),
+            licensed, soundtrack, std::mem::discriminant(&action), action_flags,
+            std::mem::discriminant(&target), cancel, shared_job),
+        (download, worker, native_job, state.download_queue.contains(&id)),
+    ));
+    DetailPrimaryScope { key, actionable: allowed }
+}
+
 pub(crate) fn apply_game_detail_action(
+    bp: &mut BigPicture,
+    ui: &Ui,
+    f: &mut Frame,
+    id: AppId,
+    action: super::steam_ui::detail::GameDetailAction,
+) {
+    use super::steam_ui::detail::GameDetailAction;
+    if matches!(action, GameDetailAction::PrimaryCta | GameDetailAction::OpenStorePage) {
+        let receipt = super::steam_ui::detail::take_primary_release(ui);
+        let current = detail_primary_scope(bp, f, id);
+        if receipt != Some(current.key) || (action == GameDetailAction::PrimaryCta && !current.actionable) {
+            return;
+        }
+    }
+    dispatch_game_detail_action(bp, ui, f, id, action);
+}
+
+fn dispatch_game_detail_action(
     bp: &mut BigPicture,
     ui: &Ui,
     f: &mut Frame,
@@ -6041,7 +6190,7 @@ pub(crate) fn apply_gear_menu_action(
     match action {
         GameGearAction::PlayReadyCopy(id) => {
             if gap6_can_play(bp, f, id) {
-                apply_game_detail_action(bp, ui, f, id, super::steam_ui::detail::GameDetailAction::PrimaryCta);
+                dispatch_game_detail_action(bp, ui, f, id, super::steam_ui::detail::GameDetailAction::PrimaryCta);
             }
         }
         GameGearAction::ToggleFavorite(id) => {
@@ -15030,7 +15179,15 @@ fn voice_entry(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: Id, rect: Rect,
             else { t!("Voice chat unavailable") };
         format!("{label} · {reason}")
     };
-    paint::line(ui.painter(), pos2(rect.left()+14.0*f.s, rect.center().y),
+    let p = ui.painter().with_clip_rect(ui.clip_rect().intersect(rect));
+    if is_steam_skin(ui.ctx()) {
+        // Preserve the real disabled row shape, no focus/hit registration.
+        use super::steam_skin::SpPalette;
+        p.rect_filled(rect, paint::radius(2.0 * scale), SpPalette::GREYNEUTRAL_6);
+        p.line_segment([rect.left_bottom(), rect.right_bottom()],
+            egui::Stroke::new(scale.max(1.0), SpPalette::FIELD_SEPARATOR));
+    }
+    paint::line(&p, pos2(rect.left()+14.0*f.s, rect.center().y),
         Align2::LEFT_CENTER, &description, w::font_medium(18.0*f.s),
         if ready { f.t.text } else { f.t.text_dim }, (rect.width()-28.0*f.s).max(1.0));
     false
@@ -15805,6 +15962,32 @@ fn chat_row_gaps(is_group: bool, meta: chat_history::BubbleGroupMeta, has_day: b
 /// filling the middle (it scrolls), the message box at the bottom. The
 /// on-screen keyboard slides up while the message box is selected, like
 /// Steam's; a real keyboard types any time (Enter sends from the focused input).
+/// Widths for one-row or stacked, in-bounds chat composer. Never overflow the
+/// available viewport to satisfy minimum field width or localized button text.
+fn chat_composer_widths(avail: f32, min_field: f32, emo: f32, send: f32, gap: f32) -> (f32, f32, f32, f32, bool) {
+    let avail = avail.max(1.0);
+    let gap = gap.min(avail / 4.0).max(0.0);
+    let stacked = min_field + emo + send + 2.0 * gap > avail;
+    if !stacked { return (avail - emo - send - 2.0 * gap, emo, send, gap, false); }
+    let row = avail - gap;
+    let sum = (emo + send).max(1.0);
+    let (emo, send) = if sum <= row { (emo, send) } else {
+        let emo = row * emo / sum;
+        (emo, row - emo)
+    };
+    (avail, emo, send, gap, true)
+}
+
+#[test]
+fn narrow_chat_composer_keeps_send_inside_viewport() {
+    for width in [170.0, 240.0, 350.0, 387.0, 388.0, 600.0] {
+        let (field, emo, send, gap, stack) = chat_composer_widths(width, 160.0, 112.0, 96.0, 10.0);
+        assert!(field <= width && send > 0.0);
+        assert!(emo + gap + send + if stack { 0.0 } else { field + gap } <= width + 0.01);
+        assert_eq!(stack, width < 388.0);
+    }
+}
+
 fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: ChatTarget) -> f32 {
     let s = f.s;
     let left = f.view.left() + f.pad;
@@ -15962,7 +16145,8 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
         paint::pill_width(ui, true, send_label, s)
     };
     let btn_gap = if steam_skin { 10.0 * s } else { 14.0 * s };
-    let field_w = (right - left - emo_w - send_w - 2.0 * btn_gap - 4.0 * s).max(160.0 * s);
+    let (field_w, emo_w, send_w, btn_gap, stacked_buttons) =
+        chat_composer_widths(right - left, 160.0 * s, emo_w, send_w, btn_gap);
     let font = w::font_semibold(if steam_skin { 18.0 * s } else { 26.0 * s });
     let text_pad_x = if steam_skin { 16.0 * s } else { 32.0 * s };
     let text_w = (field_w - 2.0 * text_pad_x).max(60.0 * s);
@@ -15983,7 +16167,14 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
         (lines * line_h + 34.0 * s).max(72.0 * s)
     };
     let bottom = input_bottom - if steam_skin { 12.0 * s } else { 20.0 * s };
-    let field = Rect::from_min_max(pos2(left, bottom - field_h), pos2(left + field_w, bottom));
+    let button_h = if steam_skin { steam_btn_h } else { 72.0 * s };
+    let field_bottom = if stacked_buttons { bottom - button_h - btn_gap } else { bottom };
+    let field_h = field_h.min((field_bottom - head_bottom).max(1.0));
+    let field = Rect::from_min_max(pos2(left, field_bottom - field_h), pos2(left + field_w, field_bottom));
+    let button_left = if stacked_buttons { left } else { field.right() + btn_gap };
+    let send_bounds = Rect::from_min_size(pos2(button_left + emo_w + btn_gap, bottom - button_h), vec2(send_w, button_h));
+    let send_clip = ui.clip_rect().intersect(f.view);
+    let mut send_visible = send_bounds.is_positive() && send_bounds.intersect(send_clip) == send_bounds;
     if steam_skin {
         let composer_bar = Rect::from_min_max(
             pos2(f.view.left(), field.top() - 10.0 * s),
@@ -16076,7 +16267,7 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
     let (emo_hit, send_hit) = if steam_skin {
         use super::steam_ui::primitives::{SpButtonKind, sp_button};
         let emo_rect = Rect::from_min_size(
-            pos2(field.right() + btn_gap, bottom - steam_btn_h),
+            pos2(button_left, bottom - steam_btn_h),
             vec2(emo_w, steam_btn_h),
         );
         let send_rect = Rect::from_min_size(
@@ -16107,7 +16298,7 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
                 s,
             )
         });
-        let sh = shelf_hit(chat_interactive, || {
+        let sh = shelf_hit(chat_interactive && send_visible, || {
             sp_button(
                 ui,
                 &mut bp.focus,
@@ -16135,14 +16326,14 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
             ui,
             f,
             chat_emoticons::button_id(),
-            pos2(field.right() + btn_gap, bottom - 72.0 * s),
+            pos2(button_left, bottom - 72.0 * s),
             emo_w,
             Some(icons::SPARKLE),
             emo_label,
             if bp.chat_emoticon_picker { Kind::Primary } else { Kind::Secondary },
             None,
         );
-        let (_, sh) = button(
+        let (actual_send, sh) = button(
             bp,
             ui,
             f,
@@ -16154,6 +16345,7 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
             if empty_box { Kind::Secondary } else { Kind::Primary },
             None,
         );
+        send_visible = actual_send.is_positive() && actual_send.intersect(send_clip) == actual_send;
         (eh, sh)
     };
     if chat_interactive && (emo_hit.activated || (!bp.chat_keys && f.y)) {
@@ -16166,7 +16358,7 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
         }
         ui.ctx().request_repaint();
     }
-    if chat_interactive && connected && send_hit.activated && !bp.osk.composing() {
+    if chat_interactive && !empty_box && send_visible && send_hit.activated && !bp.osk.composing() {
         bp.drafts.request(target);
     }
     if chat_interactive {
@@ -17052,8 +17244,7 @@ fn activate_inventory_control(bp: &mut BigPicture, now: f64, target: &InventoryT
 }
 
 fn embedded(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, page: &str, arg: Option<&str>) -> f32 {
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    if page == hub_reader::ROUTE { return hub_reader::draw(bp,ui,f,arg); }
+    // Native hub_reader routes are dispatched before this common embedded handler.
     let want = (page.to_owned(), arg.map(str::to_owned));
     if bp.embedded.as_ref() != Some(&want) {
         f.app.registry.navigate(page, arg);

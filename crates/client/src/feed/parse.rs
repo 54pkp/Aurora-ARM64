@@ -71,20 +71,27 @@ fn rollup_line(line: &str, when: &str) -> Option<Post> {
         PostKind::Status
     };
     let url = links(span).into_iter().find(|l| l.contains("/app/") || l.contains("filedetails")).unwrap_or_default();
+    // The opened roll-up element can carry its authoritative AppID.
+    // Keep an actual AppID when the localized text has no app link.
+    let app_id = attr(line.split('>').next().unwrap_or_default(), "data-appid")
+        .and_then(|id| id.parse().ok()).filter(|id| *id != 0).unwrap_or_else(|| app_link(span));
     let names = names.join("\n\n");
     // "+18": more achievements than the icons shown.
     let more = div_inner(tail, "rollup_plus").map(|m| first_number(&text(m))).unwrap_or(0);
     // The game's name, from its link.
     let game = span.split("<a ").skip(1).find(|a| a.contains("/app/")).and_then(|a| between(a, ">", "</a>")).map(text).unwrap_or_default();
-    Some(Post { kind, author, author_name, avatar, app_id: app_link(span), game, action, text: names, images, url, more, when: when.to_string(), ..Default::default() })
+    Some(Post { kind, author, author_name, avatar, app_id, game, action, text: names, images, url, more, when: when.to_string(), ..Default::default() })
 }
 
 fn blotter_block(block: &str, when: &str) -> Option<Post> {
-    let block = block.split_once('>')?.1;
+    let (outer, block) = block.split_once('>')?;
     let class = between(block, "class=\"", "\"")?.split_whitespace().next()?.to_string();
     let mut p = Post { when: when.to_string(), ..Default::default() };
     let head = block.split('>').next().unwrap_or_default();
-    p.app_id = attr(head, "data-appid").and_then(|a| a.parse().ok()).unwrap_or(0);
+    // The block opener and its typed child may both contain source metadata.
+    // Only use explicit IDs; a day header or pagination cursor is not an app.
+    p.app_id = attr(outer, "data-appid").or_else(|| attr(head, "data-appid"))
+        .and_then(|a| a.parse().ok()).unwrap_or(0);
     if let Some(author) = div_inner(block, "blotter_author_block") {
         p.author = miniprofile(author);
         if p.author == 0 {
@@ -552,4 +559,16 @@ fn localized_cards_keep_distinct_images_even_without_ids() {
     assert_eq!(rows[0].kind, PostKind::Artwork);
     assert_eq!(rows[0].game, "游戏");
     assert_ne!(rows[0].images, rows[1].images);
+}
+
+#[test]
+fn same_rollup_source_keeps_distinct_real_day_and_app() {
+    let line = r#" data-appid="42"><span><a data-miniprofile="12">Friend</a> visited <a href="https://example.invalid/app/42">Game</a></span>"#;
+    let first = rollup_line(line, "2026-12-01").expect("first actual date");
+    let second = rollup_line(line, "2026-12-02").expect("second actual date");
+    assert_eq!(first.app_id, 42);
+    assert_eq!(first.app_id, second.app_id);
+    assert_eq!(first.url, second.url);
+    assert_ne!(first.when, second.when);
+    assert_eq!(first.time, 0);
 }

@@ -1,5 +1,5 @@
 //! Read-only projections of the current login. An installed game is not proof of ownership.
-use client::family::{self, CopySource, LenderConflict, Ownership};
+use client::family::{self, AppFamilyStatus, Availability, CopySource, LenderConflict, Ownership};
 use client::{Link, State};
 use i18n::t;
 use model::{AppId, SteamId};
@@ -26,12 +26,46 @@ pub(super) fn current(state: &State) -> Option<String> {
     })
 }
 
-/// A catalog and its detailed labels live only under the current connected family scope.
-pub(super) fn copy_access_scope(state: &State, app: AppId) -> Option<family::FamilyGuardScope> {
-    if !matches!(family::copy_source(state, app), CopySource::Multiple | CopySource::Preferred(_)) {
-        return None;
+fn connected_family(state: &State) -> Option<family::FamilyGuardScope> {
+    family::family_guard_scope(state).filter(family::FamilyGuardScope::has_connection_identity)
+}
+
+/// A verified catalogue can support neutral copy review; only a proven row
+/// under the live connection may accompany it with a name or quantity.
+struct FamilyProjection {
+    status: AppFamilyStatus,
+    scope: Option<family::FamilyGuardScope>,
+}
+
+impl FamilyProjection {
+    fn current_report(&self) -> bool {
+        self.scope.is_some() && match &self.status.availability {
+            Availability::Available { free_copies, total_copies } =>
+                *free_copies > 0 && *free_copies <= *total_copies,
+            Availability::Conflict(_) => true,
+            _ => false,
+        }
     }
-    family::family_guard_scope(state).filter(|scope| scope.has_connection_identity())
+
+    fn copy_access_scope(&self) -> Option<family::FamilyGuardScope> {
+        if matches!(self.status.source, CopySource::Multiple | CopySource::Preferred(_)) {
+            self.scope.clone()
+        } else {
+            None
+        }
+    }
+}
+
+fn projection(state: &State, app: AppId) -> FamilyProjection {
+    FamilyProjection { status: family::inspect(state, app), scope: connected_family(state) }
+}
+
+pub(super) fn copy_access_scope(state: &State, app: AppId) -> Option<family::FamilyGuardScope> {
+    projection(state, app).copy_access_scope()
+}
+
+fn generic_family_source() -> String {
+    i18n::steam_loc_or("#FamilyGroup_GameAvailable", "From your Steam Family library")
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -58,22 +92,32 @@ pub(super) struct ConflictNotice {
 }
 
 pub(super) fn borrowed_badge(state: &State, app: AppId) -> Option<BorrowedBadge> {
-    let status = family::inspect(state, app);
-    let Ownership::Borrowed { lender, owners, .. } = &status.ownership else {
+    let view = projection(state, app);
+    let Ownership::Borrowed { lender, owners, .. } = &view.status.ownership else {
         return None;
     };
-    let busy = status.is_busy();
+    let current_report = view.current_report();
+    let busy = current_report && view.status.is_busy();
     let pill = if busy { t!("In use").to_string() } else { t!("Borrowed").to_string() };
-    let detail = match lender {
-        Some(owner) if owners.len() > 1 => t!("Borrowed from {member} · {n} copies", member = label(state, *owner), n = owners.len()),
-        Some(owner) => t!("Borrowed from {member}", member = label(state, *owner)),
-        None => t!("Borrowed from Steam Family · {n} copies", n = owners.len()),
+    let detail = if current_report {
+        match lender {
+            Some(owner) if owners.len() > 1 => t!("Borrowed from {member} · {n} copies", member = label(state, *owner), n = owners.len()),
+            Some(owner) => t!("Borrowed from {member}", member = label(state, *owner)),
+            None => t!("Borrowed from Steam Family · {n} copies", n = owners.len()),
+        }
+    } else {
+        generic_family_source()
     };
     Some(BorrowedBadge { pill, detail, busy })
 }
 
 pub(super) fn conflict_notice(state: &State, app: AppId) -> Option<ConflictNotice> {
-    let status = family::inspect(state, app);
+    project_conflict(state, &projection(state, app))
+}
+
+fn project_conflict(state: &State, view: &FamilyProjection) -> Option<ConflictNotice> {
+    if !view.current_report() { return None; }
+    let status = &view.status;
     let conflict = status.conflict()?;
     Some(match conflict {
         LenderConflict::AllCopiesInUse { active_players, total_copies, .. } => {
@@ -107,16 +151,19 @@ pub(super) fn conflict_notice(state: &State, app: AppId) -> Option<ConflictNotic
 
 pub(super) fn family_note(state: &State, app: AppId) -> String {
     let Some(who) = current(state) else { return String::new() };
-    let note: String = match family::copy_source(state, app) {
+    let view = projection(state, app);
+    let current_report = view.current_report();
+    let note: String = match view.status.source {
         CopySource::Offline => t!("Family sharing cannot be checked offline.").into(),
         CopySource::Unknown => t!("Copy source unknown. Check Family in desktop settings.").into(),
         CopySource::NoFamily => t!("No family in the last Steam report.").into(),
         CopySource::Excluded => t!("Steam last listed this game as excluded from family sharing.").into(),
-        CopySource::Multiple => t!("Multiple family copies were listed. Preferred copy unknown.").into(),
-        CopySource::Sole(id) => t!("Last reported sole owner: {member}", member = label(state, id)),
-        CopySource::Preferred(id) => t!("Last reported preferred copy: {member}", member = label(state, id)),
+        CopySource::Multiple if current_report => t!("Multiple family copies were listed. Preferred copy unknown.").into(),
+        CopySource::Sole(id) if current_report => t!("Last reported sole owner: {member}", member = label(state, id)),
+        CopySource::Preferred(id) if current_report => t!("Last reported preferred copy: {member}", member = label(state, id)),
+        CopySource::Multiple | CopySource::Sole(_) | CopySource::Preferred(_) => generic_family_source(),
     };
-    if let Some(conflict) = conflict_notice(state, app) {
+    if let Some(conflict) = project_conflict(state, &view) {
         format!("{who}\n{note}\n{} · {}", conflict.title, conflict.detail)
     } else {
         format!("{who}\n{note}")
@@ -162,6 +209,7 @@ pub(super) struct FamilyRecheck {
 
 impl FamilyRecheck {
     fn contains(&mut self, scope: Option<family::FamilyGuardScope>, app: AppId, needed: Option<bool>) -> bool {
+        let scope = scope.filter(family::FamilyGuardScope::has_connection_identity);
         if self.scope != scope {
             self.scope = scope;
             self.apps.clear();
@@ -179,15 +227,15 @@ impl FamilyRecheck {
 }
 
 pub(super) fn family_detail(state: &State, app: AppId, recheck: &mut FamilyRecheck) -> Option<FamilyDetail> {
-    use client::family::Availability;
-    let status = family::inspect(state, app);
+    let view = projection(state, app);
+    let status = &view.status;
     let personal = viewer(state).and_then(|me| state.player_games.get(&me)).is_some_and(
         |r| r.as_ref().is_ok_and(|games| games.iter().any(|g| g.app_id == app)));
     let borrowed = status.is_borrowed();
     let denied = matches!(status.ownership, Ownership::Excluded { owned_by_viewer: false });
     let owned = status.is_owned_by_viewer();
-    let authority = family::family_guard_scope(state).filter(|scope| scope.has_connection_identity());
-    let review_available = authority.is_some() && copy_access_scope(state, app).is_some();
+    let authority = view.scope.clone();
+    let review_available = view.copy_access_scope().is_some();
     let requires_running_proof = borrowed || matches!(&status.ownership, Ownership::Owned { .. });
     let remembered = recheck.contains(
         authority.clone(), app,
@@ -196,20 +244,15 @@ pub(super) fn family_detail(state: &State, app: AppId, recheck: &mut FamilyReche
     // personal game, not a grant to use an unresolved family copy.
     let confirmed_owned = owned || (!borrowed && !denied && !remembered && personal);
     let needs_family = !confirmed_owned;
-    let current_report = authority.is_some() && match &status.availability {
-        Availability::Available { free_copies, total_copies } =>
-            *free_copies > 0 && *free_copies <= *total_copies,
-        Availability::Conflict(_) => true,
-        _ => false,
-    };
+    let current_report = view.current_report();
     let review = if review_available { FamilyRemedy::ReviewCopies } else { FamilyRemedy::NoAction };
     // A membership source is not proof that the old selected lender remains
     // current while the exact per-app report is unknown or revoked.
     let source: String = match status.source {
         CopySource::Sole(id) if borrowed && current_report => t!("Borrowed from {member}", member = label(state, id)),
-        CopySource::Preferred(id) if current_report => t!("Last reported preferred copy: {member}", member = label(state, id)),
+        CopySource::Preferred(id) if borrowed && current_report => t!("Last reported preferred copy: {member}", member = label(state, id)),
         CopySource::Multiple | CopySource::Sole(_) | CopySource::Preferred(_) if borrowed =>
-            i18n::steam_loc_or("#FamilyGroup_GameAvailable", "From your Steam Family library"),
+            generic_family_source(),
         CopySource::Excluded if needs_family => t!("Steam last listed this game as excluded from family sharing.").into(),
         _ => t!("Steam Family").into(),
     };
@@ -227,7 +270,7 @@ pub(super) fn family_detail(state: &State, app: AppId, recheck: &mut FamilyReche
         Availability::Offline if needs_family || requires_running_proof =>
             (t!("Family sharing cannot be checked offline.").into(), Some(FamilyRemedy::NoAction)),
         _ if needs_family || requires_running_proof =>
-            (format!("{}: {}", free_copies_label(), t!("Unknown")), Some(review)),
+            (t!("Copy availability unknown").into(), Some(review)),
         _ => return None,
     };
     Some(FamilyDetail { source, occupancy, remedy, needs_family, review_available })
@@ -266,10 +309,21 @@ mod tests {
     fn view(change: impl FnOnce(&mut Family)) -> State {
         let mut s = State::default();
         s.apply(&login(7));
+        connect(&mut s);
         let mut status = family();
         change(status.family.as_mut().unwrap());
         s.apply(&Event::Family { steam_id: 7, result: Ok(status) });
         s
+    }
+
+    fn connect(s: &mut State) {
+        s.apply(&Event::InventoryAccess { owner: 7, key: std::sync::Arc::new(()) });
+    }
+
+    fn report(s: &mut State, players: Vec<FamilyPlayingMember>) {
+        s.apply(&Event::FamilyRunningApps { steam_id: 7, family_id: 1, apps: vec![
+            FamilyRunningApp { app_id: 10, playing_members: players },
+        ] });
     }
 
     #[test]
@@ -306,6 +360,7 @@ mod tests {
     #[test]
     fn family_copy_hides_previous_account_on_disconnect_and_switch() {
         let mut s = view(|_| {});
+        report(&mut s, vec![]);
         assert!(family_note(&s, 10).contains("#8"));
         assert!(!current(&s).unwrap().contains("private-login"));
         for link in [Link::Offline, Link::Reconnecting { attempt: 1, retry_in: 1 }] {
@@ -343,6 +398,47 @@ mod tests {
     }
 
     #[test]
+    fn w16_family_surfaces_share_current_per_app_evidence() {
+        let mut s = State::default();
+        let catalogue = Event::Family { steam_id: 7, result: Ok(family()) };
+        let busy = vec![FamilyPlayingMember { member: 8, owner: 8 }];
+        let mut memory = FamilyRecheck::default();
+        let check_unknown = |s: &State, recheck: &mut FamilyRecheck| {
+            let badge = borrowed_badge(s, 10).expect("static borrowed source is still known");
+            assert_eq!(badge.detail, generic_family_source());
+            assert!(!badge.busy && conflict_notice(s, 10).is_none());
+            assert!(!family_note(s, 10).contains("#8"));
+            let detail = family_detail(s, 10, recheck).expect("unknown family state explained");
+            assert!(!detail.source.contains("#8"));
+            assert_eq!(detail.occupancy, t!("Copy availability unknown"));
+            assert_eq!(detail.remedy, Some(FamilyRemedy::NoAction));
+        };
+
+        s.apply(&login(7));
+        s.apply(&catalogue);
+        report(&mut s, busy.clone());
+        check_unknown(&s, &mut memory);
+
+        connect(&mut s);
+        check_unknown(&s, &mut memory);
+        report(&mut s, vec![]);
+        assert!(borrowed_badge(&s, 10).unwrap().detail.contains("#8"));
+        assert!(family_note(&s, 10).contains("#8"));
+        assert!(family_detail(&s, 10, &mut memory).unwrap().source.contains("#8"));
+        report(&mut s, busy.clone());
+        assert!(conflict_notice(&s, 10).unwrap().detail.contains("#8"));
+        assert!(borrowed_badge(&s, 10).unwrap().busy);
+        // An invalid app row revokes all four disclosures, not just details.
+        report(&mut s, vec![busy[0], busy[0]]);
+        check_unknown(&s, &mut memory);
+        report(&mut s, busy);
+        s.apply(&login(7));
+        s.apply(&catalogue);
+        connect(&mut s);
+        check_unknown(&s, &mut memory);
+    }
+
+    #[test]
     fn borrowed_badge_and_conflict_notice_project_sanitized_lender_status() {
         let mut s = view(|f| {
             f.members.push(FamilyMember { steam_id: 9, role: FamilyRole::Adult, ..Default::default() });
@@ -360,6 +456,7 @@ mod tests {
         assert!(conflict_notice(&s, 30).is_none());
 
         // Borrowed available game shows sanitized lender without control/bidi chars.
+        report(&mut s, vec![]);
         let badge = borrowed_badge(&s, 10).expect("borrowed sole app");
         assert!(!badge.busy);
         assert!(badge.detail.contains("#8 Bob"));

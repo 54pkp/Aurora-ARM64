@@ -276,8 +276,9 @@ fn poll(
     app: AppId,
     elapsed: f64,
     animate: bool,
+    prewarm: bool,
 ) -> (Option<Art>, Option<String>, bool) {
-    match custom::frame(ui.ctx(), art, app, elapsed, animate) {
+    match custom::frame(ui.ctx(), art, app, elapsed, animate, prewarm) {
         Ok(Some((uri, handle))) => {
             let tex = SizedTexture::from_handle(&handle);
             return (
@@ -441,6 +442,7 @@ pub(super) fn paint(
             app,
             elapsed.min(2.0 * PERIOD),
             moving && elapsed < 2.0 * PERIOD,
+            false,
         );
         if !(hold && pending && current.is_none()) {
             scene.present(current, pending, now, moving);
@@ -513,8 +515,10 @@ pub(super) fn paint(
         .flatten()
         .and_then(|i| cards.get(i))
         .map(|c| c.app_id)
-        .filter(|&n| n != 0 && n != app);
-    let preload = neighbor.and_then(|id| poll(ui, rect, sources, id, 0.0, false).1);
+        .filter(|&n| n != 0 && n != app
+            && !scene.active.as_ref().is_some_and(|a| a.app == n)
+            && !scene.inactive.as_ref().is_some_and(|a| a.app == n));
+    let preload = neighbor.and_then(|id| poll(ui, rect, sources, id, 0.0, false, true).1);
     if scene.preloaded != preload {
         if let Some(old) = scene.preloaded.take().filter(|u| {
             picked.as_ref() != Some(u)

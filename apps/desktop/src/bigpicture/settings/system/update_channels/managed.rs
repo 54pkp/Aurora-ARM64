@@ -3,9 +3,10 @@
 //! its payload. This module never discovers services by guessed name, reads
 //! an untrusted release cache as a feed, or exposes a write operation.
 use super::{fresh, valid_version, ManagedStatus, Origin, Target, TIMEOUT};
+use super::providers::NativePort;
 use std::time::{Duration, Instant};
 
-const READER_CONTRACT: u32 = 1;
+pub(super) const READER_CONTRACT: u32 = 1;
 const REFRESH: Duration = Duration::from_secs(20);
 const RETRY: Duration = Duration::from_secs(5);
 
@@ -35,6 +36,8 @@ impl Peer {
 pub(super) enum Lookup {
     NoOsAdapter,
     ManualArchive,
+    MissingTrust,
+    ProviderGone,
     Platform,
     Paused,
     Checking,
@@ -46,7 +49,7 @@ pub(super) enum Lookup {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum Contact {
+pub(super) enum Contact {
     Unavailable(Lookup),
     Bound(Peer),
 }
@@ -55,14 +58,14 @@ enum Contact {
 /// must be delivered on the same authenticated route and echo this ticket
 /// through the adapter. Even a valid response from an older request is inert.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Ticket {
-    target: Target,
+pub(super) struct Ticket {
+    pub(super) target: Target,
     id: u64,
-    peer: Peer,
-    issued: Instant,
+    pub(super) peer: Peer,
+    pub(super) issued: Instant,
 }
 
-enum Readback {
+pub(super) enum Readback {
     Snapshot { ticket: Ticket, status: ManagedStatus },
     Denied { ticket: Ticket },
 }
@@ -79,56 +82,10 @@ impl Readback {
 /// authenticated peer/generation, not a system-bus activation or a file probe.
 /// A real adapter must repaint on peer replacement, connection loss, and
 /// received replies. Requests are read-only; no update/channel write API.
-trait ReadPort {
+pub(super) trait ReadPort {
     fn contact(&self, target: Target) -> Contact;
     fn begin_read(&mut self, ticket: Ticket) -> Result<(), Lookup>;
     fn take_readback(&mut self, target: Target) -> Option<Readback>;
-}
-
-/// On Odin the implemented updater is an externally owned OS + manual
-/// Aurora archive reader. That actual module has no authenticated channel
-/// port; return its typed policy rather than fabricate a service or infer
-/// its presence from OSTree, OS-release, a compile label, or an archive hash.
-/// This inspection performs no subprocess, D-Bus activation, filesystem
-/// access, release lookup or networking.
-#[derive(Default)]
-pub(super) struct NativePort;
-
-impl ReadPort for NativePort {
-    fn contact(&self, target: Target) -> Contact {
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        {
-            use crate::updater::{ManagedChannelOwner, ManagedReadAccess};
-            let owner = match target {
-                Target::Os => ManagedChannelOwner::Os,
-                Target::Client => ManagedChannelOwner::Aurora,
-            };
-            let reason = match crate::updater::managed_channel_read_access(owner) {
-                ManagedReadAccess::ExternalOsNoAdapter => Lookup::NoOsAdapter,
-                ManagedReadAccess::ManualArchiveNoVerifier => Lookup::ManualArchive,
-            };
-            Contact::Unavailable(reason)
-        }
-        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-        {
-            let _ = target;
-            Contact::Unavailable(Lookup::Platform)
-        }
-    }
-
-    fn begin_read(&mut self, ticket: Ticket) -> Result<(), Lookup> {
-        // No authenticated endpoint is presently implemented. Never issue
-        // a fictional request or silently fall back to the cache.
-        match self.contact(ticket.target) {
-            Contact::Unavailable(reason) => Err(reason),
-            Contact::Bound(_) => Err(Lookup::Invalid),
-        }
-    }
-
-    fn take_readback(&mut self, _target: Target) -> Option<Readback> {
-        // With no channel transport there is no receipt to consume.
-        None
-    }
 }
 
 struct Lane {
@@ -272,6 +229,14 @@ pub(super) struct Readbacks {
 
 impl Readbacks {
     pub(super) fn drive_native(&mut self, port: &mut NativePort, now: Instant) {
+        port.refresh(now);
+        for target in [Target::Os, Target::Client] {
+            let lane = &mut self.lanes[target.index()];
+            if lane.accepted.as_ref().is_some_and(|status| !port.still_observed(target, status)) {
+                lane.accepted = None;
+                lane.next_due = Some(now);
+            }
+        }
         self.drive(port, now);
     }
 
@@ -285,8 +250,9 @@ impl Readbacks {
         for lane in &mut self.lanes { lane.clear_visit(); }
     }
 
-    pub(super) fn suspend_native(&mut self, port: &NativePort) {
+    pub(super) fn suspend_native(&mut self, port: &mut NativePort) {
         self.clear_visit();
+        port.suspend();
         for target in [Target::Os, Target::Client] {
             let lane = &mut self.lanes[target.index()];
             // Retain the actual unavailable reason, but never initiate a
@@ -300,14 +266,16 @@ impl Readbacks {
 
     pub(super) fn can_retry(&self, target: Target) -> bool {
         let lane = &self.lanes[target.index()];
-        matches!(&lane.contact, Some(Contact::Bound(_))) && lane.pending.is_none()
-            && matches!(lane.lookup, Lookup::Refused | Lookup::TimedOut | Lookup::Invalid | Lookup::Expired)
+        lane.pending.is_none() && matches!(lane.lookup,
+            Lookup::NoOsAdapter | Lookup::ManualArchive | Lookup::MissingTrust | Lookup::ProviderGone
+            | Lookup::Refused | Lookup::TimedOut | Lookup::Invalid | Lookup::Expired)
     }
 
     pub(super) fn retry_native(&mut self, port: &mut NativePort, target: Target, now: Instant) {
         if self.can_retry(target) {
             self.lanes[target.index()].next_due = Some(now);
-            self.drive(port, now);
+            port.reprobe(target, now);
+            self.drive_native(port, now);
         }
     }
 
@@ -384,6 +352,8 @@ mod tests {
             current: Observation { seen: now, value: Some(Channel::Beta) },
             allowed: Observation { seen: now, value: vec![Channel::Beta, Channel::Preview] },
             candidate: Observation { seen: now, value: Some("1.2.3".into()) },
+            deployment: None,
+            source: None,
         }
     }
 
@@ -394,7 +364,7 @@ mod tests {
     #[test]
     fn w14_managed_channels_native_port_does_not_invent_authority() {
         let mut state = Readbacks::default();
-        let mut port = NativePort;
+        let mut port = NativePort::default();
         let now = Instant::now();
         state.drive_native(&mut port, now);
         assert!(state.status(Target::Os).is_none());

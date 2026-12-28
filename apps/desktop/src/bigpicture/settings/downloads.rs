@@ -586,13 +586,14 @@ struct ScanScope {
     mounts: Option<Arc<str>>,
 }
 
-type ScanOutput = Result<(Vec<StorageEntry>, Option<u64>, Vec<local::LibraryCandidate>), ()>;
+type VolumeIdentities = std::collections::BTreeMap<PathBuf, storage_details::MountInstance>;
+type ScanOutput = Result<(Vec<StorageEntry>, Option<u64>, Vec<local::LibraryCandidate>, VolumeIdentities), ()>;
 
 enum ProbePhase {
     Idle,
     Scanning(mpsc::Receiver<ScanOutput>),
     Failed,
-    Ready { cache_size: Option<u64> },
+    Ready { cache_size: Option<u64>, identities: VolumeIdentities },
 }
 
 struct StorageProbe {
@@ -727,7 +728,7 @@ fn update_storage_probe(bp: &mut BigPicture, f: &Frame, ctx: &egui::Context, now
     };
     if let Some(result) = result {
         scan.phase = match result {
-            Ok((entries, cache_size, candidates)) => {
+            Ok((entries, cache_size, candidates, identities)) => {
                 // The receiver belongs to this single generation and is dropped
                 // before accepting a replacement root list or mount table.
                 let receipt = Instant::now().max(scan.ticket + Duration::from_nanos(1));
@@ -737,7 +738,7 @@ fn update_storage_probe(bp: &mut BigPicture, f: &Frame, ctx: &egui::Context, now
                 scan.ticket = receipt;
                 bp.settings.storage_cache = Some((receipt, entries, cache_size.unwrap_or(0)));
                 ctx.data_mut(|d| d.insert_temp(Id::unique(LIBRARY_CANDIDATES), Arc::clone(&candidates)));
-                ProbePhase::Ready { cache_size }
+                ProbePhase::Ready { cache_size, identities }
             }
             Err(()) => ProbePhase::Failed,
         };
@@ -847,14 +848,42 @@ fn append_storage_volume(
     disambiguate_drive_labels(&mut options);
     let paths: Vec<_> = entries.iter().map(|e| e.path.clone()).collect();
     let view_key = Id::unique(STORAGE_VIEW);
-    let current = ctx.data(|d| d.get_temp::<PathBuf>(view_key));
     let def = bp.settings.storage_prefs.default_library_path.as_deref();
     let default = options.iter().position(|(path, _)| Some(path.as_str()) == def);
-    let index = current.as_ref().and_then(|root| paths.iter().position(|p| p == root))
-        .or(default).unwrap_or(0);
+    let (index, key) = if bp.is_steam_skin() {
+        let indexed = volume_keys(ctx, receipt, entries);
+        let Some(chosen) = choose_volume(&indexed, bp.settings.storage_volume_view.as_ref(), default) else {
+            out.push(Row::Info { label: t!("Storage volume").into(), value: t!("Drive unavailable").into() });
+            return None;
+        };
+        let tabs = indexed.iter().map(|(i, key)| {
+            let entry = &entries[*i];
+            let capacity = entry.breakdown.free_space_bytes.map_or_else(
+                || t!("Unknown").to_owned(),
+                |free| {
+                    let free = ui::bytes(free);
+                    if entry.mount_summary.total_bytes > 0 {
+                        format!("{} / {}", t!("{free} free", free = free), ui::bytes(entry.mount_summary.total_bytes))
+                    } else {
+                        t!("{free} free", free = free).to_string()
+                    }
+                },
+            );
+            storage_details::VolumeTab {
+                key: key.clone(), title: options[*i].1.clone(), capacity,
+                preferred: default == Some(*i),
+            }
+        }).collect();
+        out.push(Row::StorageTabs { tabs, selected: chosen.1.clone() });
+        (chosen.0, Some(chosen.1.clone()))
+    } else {
+        let current = ctx.data(|d| d.get_temp::<PathBuf>(view_key));
+        (current.as_ref().and_then(|root| paths.iter().position(|p| p == root))
+            .or(default).unwrap_or(0), None)
+    };
     let entry = entries.get(index)?;
     let title = options[index].1.clone();
-    if entries.len() > 1 {
+    if !bp.is_steam_skin() && entries.len() > 1 {
         let ids = paths.clone();
         let previews = options.iter().zip(entries).map(|((_, label), volume)| (
             storage_details::entry_key(&volume.path),
@@ -873,22 +902,22 @@ fn append_storage_volume(
                     ctx.request_repaint();
                 }
             })));
-    } else {
+    } else if !bp.is_steam_skin() {
         out.push(Row::Info { label: t!("Storage volume").into(),
             value: storage_details::volume_caption(&title, entry) });
     }
-    let selected = storage_details::ReadOnlyLibrarySelection::from_visible_row(receipt, &entry.path);
+    let selected = key.as_ref().map_or_else(
+        || storage_details::ReadOnlyLibrarySelection::from_visible_row(receipt, &entry.path),
+        storage_details::ReadOnlyLibrarySelection::from_volume,
+    );
     let snapshot = storage_details::VolumeSnapshot::Ready { receipt, entries };
-    let valid = storage_details::append_observed_rows(out, ctx, &selected, snapshot, |bp, f, ctx, at, root, id| {
-        if live_storage_receipt(bp, f, ctx, at, root) {
-            open_storage_top_app(bp, id, f.now);
-        }
-    });
+    let valid = storage_details::append_observed_rows(out, ctx, &selected, snapshot,
+        |copy| Act::InspectStorageCopy(copy.clone()));
     if !valid {
         return None;
     }
     let drive_label = entry.mount_summary.kind.label(locale);
-    out.push(storage_details_entry_row(receipt, entry, drive_label));
+    out.push(storage_details_entry_row_for(selected, entry, drive_label));
     if entries.len() > 1 {
         let path_labels = options.iter().map(|(_, label)| label.clone()).collect::<Vec<_>>();
         let choices = options.into_iter().map(|(_, label)| label).collect::<Vec<_>>();
@@ -918,6 +947,125 @@ fn append_storage_volume(
             value: format!("{} ({})", ui::bytes(entry.orphaned.total_bytes()), entry.orphaned.total_dirs()) });
     }
     Some((receipt, entry.path.clone()))
+}
+
+fn volume_keys(ctx: &egui::Context, receipt: Instant, entries: &[StorageEntry])
+    -> Vec<(usize, storage_details::VolumeKey)>
+{
+    let Some(state) = storage_probe_state(ctx) else { return Vec::new() };
+    let scan = state.lock().unwrap_or_else(|err| err.into_inner());
+    if scan.ticket != receipt { return Vec::new(); }
+    let ProbePhase::Ready { identities, .. } = &scan.phase else { return Vec::new() };
+    entries.iter().enumerate().filter_map(|(index, entry)| {
+        let mount = identities.get(&entry.path).filter(|_| storage_details::entry_is_observed(entry))?;
+        Some((index, storage_details::VolumeKey {
+            root: entry.path.clone(), mount: mount.clone(), receipt,
+        }))
+    }).collect()
+}
+
+fn choose_volume<'a>(
+    keys: &'a [(usize, storage_details::VolumeKey)],
+    current: Option<&storage_details::VolumeKey>,
+    default: Option<usize>,
+) -> Option<&'a (usize, storage_details::VolumeKey)> {
+    current.and_then(|current| keys.iter().find(|(_, key)| key.same_instance(current)))
+        .or_else(|| default.and_then(|index| keys.iter().find(|(i, _)| *i == index)))
+        .or_else(|| keys.first())
+}
+
+#[cfg(test)]
+fn test_volume_key(root: &str, instance: u64, receipt: Instant) -> storage_details::VolumeKey {
+    let root = PathBuf::from(root);
+    storage_details::VolumeKey { mount: storage_details::MountInstance {
+        canonical: root.clone(), dev: 1, inode: instance, mount: format!("{instance} mount"),
+    }, root, receipt }
+}
+
+#[test]
+fn w15_storage_tabs_single_empty_and_same_label_roots_never_use_an_ordinal_as_identity() {
+    let receipt = Instant::now();
+    let next = receipt + Duration::from_millis(1);
+    let a = test_volume_key("/card-one/Games", 20, receipt);
+    let b = test_volume_key("/card-two/Games", 21, receipt);
+    assert!(choose_volume(&[], Some(&b), Some(1)).is_none());
+    assert_eq!(choose_volume(&[(0, a.clone())], None, None).map(|(_, key)| key.clone()), Some(a.clone()));
+    assert_ne!(a.tab_id(), b.tab_id());
+    let reobserved = test_volume_key("/card-two/Games", 21, next);
+    assert_ne!(b.tab_id(), reobserved.tab_id());
+    let same = [(0, a.clone()), (1, reobserved.clone())];
+    assert_eq!(choose_volume(&same, Some(&b), Some(0)).map(|(_, key)| key), Some(&reobserved));
+    let replaced = test_volume_key("/card-two/Games", 99, next);
+    let remount = [(0, a.clone()), (1, replaced)];
+    assert_eq!(choose_volume(&remount, Some(&b), Some(0)).map(|(_, key)| key), Some(&a));
+    assert!(!b.same_instance(&remount[1].1));
+}
+
+#[test]
+fn w15_storage_copy_readout_returns_same_card_but_never_auto_manages_a_duplicate() {
+    use std::path::Path;
+    let receipt = Instant::now();
+    let a = test_volume_key("/one/Games", 12, receipt);
+    let mut copy = storage_details::StorageCopyRow {
+        volume: storage_details::ReadOnlyLibrarySelection::from_volume(&a),
+        app_id: 42,
+        install_dir: PathBuf::from("/one/Games/common/A"),
+    };
+    let first = (42, a.root.as_path(), Path::new("/one/Games/common/A"));
+    let other = (42, Path::new("/two/Games"), Path::new("/two/Games/common/A"));
+    assert!(exact_single_copy([first].into_iter(), &copy));
+    assert!(!exact_single_copy([other].into_iter(), &copy));
+    assert!(!exact_single_copy([first, other].into_iter(), &copy));
+    assert!(!exact_single_copy([first, first].into_iter(), &copy));
+    let old = copy.clone();
+    copy.volume = storage_details::ReadOnlyLibrarySelection::from_volume(
+        &test_volume_key("/one/Games", 12, receipt + Duration::from_millis(1)));
+    assert!(old.same_card(&copy));
+    assert_ne!(old.row_id(), copy.row_id());
+    copy.volume = storage_details::ReadOnlyLibrarySelection::from_volume(
+        &test_volume_key("/one/Games", 13, receipt + Duration::from_millis(1)));
+    assert!(!old.same_card(&copy));
+}
+
+fn volume_key_observed(ctx: &egui::Context, key: &storage_details::VolumeKey) -> bool {
+    let Some(state) = storage_probe_state(ctx) else { return false };
+    let scan = state.lock().unwrap_or_else(|err| err.into_inner());
+    scan.ticket == key.receipt
+        && matches!(&scan.phase, ProbePhase::Ready { identities, .. }
+            if identities.get(&key.root) == Some(&key.mount))
+}
+
+pub(super) fn choose_storage_tab(
+    bp: &mut BigPicture, f: &Frame, ctx: &egui::Context,
+    before: storage_details::VolumeKey, after: storage_details::VolumeKey,
+) {
+    if before == after || before.receipt != after.receipt || !storage_details_scope(bp)
+        || bp.settings.storage_detail_parent.is_some()
+        || !live_storage_receipt(bp, f, ctx, after.receipt, &after.root)
+    {
+        return;
+    }
+    let Some((receipt, entries)) = usable_storage_cache(&bp.settings, &f.app.local.libraries, Instant::now())
+        else { return };
+    if receipt != before.receipt { return; }
+    let keys = volume_keys(ctx, receipt, entries);
+    let default = bp.settings.storage_prefs.default_library_path.as_deref()
+        .and_then(|pref| entries.iter().position(|entry| entry.path.display().to_string() == pref));
+    if choose_volume(&keys, bp.settings.storage_volume_view.as_ref(), default)
+        .is_none_or(|(_, current)| current != &before)
+        || !keys.iter().any(|(_, key)| key == &after)
+    {
+        return;
+    }
+    // Do not touch default_library_path, prefs, actions, or the probe worker.
+    let id = after.tab_id();
+    bp.settings.storage_volume_view = Some(after);
+    bp.focus.current = Some(id);
+    bp.focus.by_pointer = false;
+    bp.settings.last_focus = Some(id);
+    let scroll = bp.scroller("rows");
+    scroll.target = 0.0;
+    ctx.request_repaint();
 }
 
 pub(super) fn with_downloads<R>(f: &mut Frame, g: impl FnOnce(&mut Downloads, &mut extensions::Ctx) -> R) -> Option<R> {
@@ -1100,6 +1248,7 @@ fn start_storage_probe(f: &Frame, ctx: egui::Context, scope: ScanScope) -> mpsc:
             let roots: Vec<_> = scope.libraries.iter().map(|(path, _)| path.clone()).collect();
             let candidates = local::discover_writable_library_candidates(&roots);
             let mut entries = Vec::with_capacity(scope.libraries.len());
+            let mut identities = VolumeIdentities::new();
             for (path, summary) in scope.libraries {
                 let id = (!incomplete.contains(&path)).then(|| storage_root_identity(&path, mounts)).flatten();
                 let cached_copies = installed_by_lib.remove(&path).unwrap_or_default();
@@ -1113,6 +1262,12 @@ fn start_storage_probe(f: &Frame, ctx: egui::Context, scope: ScanScope) -> mpsc:
                 if id.is_none() || id != storage_root_identity(&path, mounts) {
                     detailed = Default::default();
                     total_bytes = 0;
+                } else if let Some((canonical, dev, inode)) = id
+                    && let Some(mount) = covering_mount(mounts, &canonical)
+                {
+                    identities.insert(path.clone(), storage_details::MountInstance {
+                        canonical, dev, inode, mount: mount.to_owned(),
+                    });
                 }
                 let breakdown = detailed.breakdown;
                 let free_bytes = breakdown.free_space_bytes;
@@ -1134,7 +1289,7 @@ fn start_storage_probe(f: &Frame, ctx: egui::Context, scope: ScanScope) -> mpsc:
             }
             let cache = measured_picture_cache().ok();
             if read_storage_mounts().as_deref() != Some(mounts) { return Err(()); }
-            Ok((entries, cache, candidates))
+            Ok((entries, cache, candidates, identities))
         })();
         let _ = tx.send(result);
         ctx.request_repaint_of(egui::ViewportId::ROOT);
@@ -1975,13 +2130,22 @@ pub(super) fn open_storage_top_app(bp: &mut BigPicture, id: model::AppId, now: f
 }
 
 pub(super) fn storage_details_entry_row(receipt: Instant, entry: &StorageEntry, drive_label: &str) -> Row {
+    storage_details_entry_row_for(
+        storage_details::ReadOnlyLibrarySelection::from_visible_row(receipt, &entry.path),
+        entry, drive_label,
+    )
+}
+
+fn storage_details_entry_row_for(
+    selected: storage_details::ReadOnlyLibrarySelection, entry: &StorageEntry, drive_label: &str,
+) -> Row {
     Row::Button {
-        key: storage_details::entry_key(&entry.path),
+        key: selected.row_key(),
         icon: icons::DRIVES,
         label: format!("{} · {drive_label} · {}", t!("Library details"), entry.path.display()),
         danger: false,
         checked: false,
-        act: Act::EnterStorageDetails(storage_details::ReadOnlyLibrarySelection::from_visible_row(receipt, &entry.path)),
+        act: Act::EnterStorageDetails(selected),
     }
 }
 
@@ -2015,6 +2179,7 @@ pub(super) fn enter_storage_details(
     let finite = |value: f32| if value.is_finite() { value.max(0.0) } else { 0.0 };
     let parent = StorageDetailParent {
         selected,
+        copy: None,
         row_index: old_index,
         pos: finite(scroll.pos),
         target: finite(scroll.target),
@@ -2034,7 +2199,7 @@ pub(super) fn close_storage_details(bp: &mut BigPicture) -> bool {
         return false;
     }
     let Some(parent) = bp.settings.storage_detail_parent.take() else { return false };
-    let row = storage_details::entry_id(parent.selected.root());
+    let row = parent.copy.as_ref().map_or_else(|| parent.selected.row_id(), |copy| copy.row_id());
     bp.settings.storage_transition_focus = Some((row, parent.row_index));
     bp.settings.storage_return_expected = Some(row);
     bp.settings.rows_paused = Some(row);
@@ -2057,7 +2222,8 @@ pub(super) fn check_storage_return_row(bp: &mut BigPicture, rows: &[Row]) {
     let Some(expected) = bp.settings.storage_return_expected.take() else { return };
     let exists = rows.iter().any(|row| match row {
         Row::Button { act: Act::EnterStorageDetails(selected), .. } =>
-            storage_details::entry_id(selected.root()) == expected,
+            selected.row_id() == expected,
+        Row::Button { act: Act::InspectStorageCopy(copy), .. } => copy.row_id() == expected,
         _ => false,
     });
     if !exists {
@@ -2071,21 +2237,124 @@ pub(super) fn check_storage_return_row(bp: &mut BigPicture, rows: &[Row]) {
     }
 }
 
-#[cfg(test)]
-pub(super) fn storage_details_view(
-    settings: &SettingsState, current_roots: &[PathBuf], now: Instant,
+pub(super) fn storage_selection_is_live(
+    bp: &BigPicture, f: &Frame, ctx: &egui::Context,
     selected: &storage_details::ReadOnlyLibrarySelection,
-) -> Option<(Instant, storage_details::DetailView)> {
-    let snapshot = storage_volume_snapshot(settings, current_roots, now, selected);
-    let storage_details::VolumeSnapshot::Ready { receipt, entries } = snapshot else { return None };
-    let view = storage_details::observed_view_for_test(selected,
-        storage_details::VolumeSnapshot::Ready { receipt, entries }, observed_storage_summary)?;
-    Some((receipt, view))
+) -> bool {
+    live_storage_receipt(bp, f, ctx, selected.receipt(), selected.root())
+        && selected.volume().is_some_and(|key| volume_key_observed(ctx, key))
+}
+
+fn observed_storage_copy(
+    copy: &storage_details::StorageCopyRow, receipt: Instant, entries: &[StorageEntry],
+) -> bool {
+    copy.volume.resolve(Some(receipt), entries, storage_entry_root).ok()
+        .filter(|entry| storage_details::entry_is_observed(entry))
+        .and_then(|entry| storage_top_apps::unambiguous_copy(entry, copy.app_id))
+        .is_some_and(|current| current.install_dir == copy.install_dir)
+}
+
+pub(super) fn inspect_storage_copy(
+    bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, copy: storage_details::StorageCopyRow,
+) {
+    if bp.settings.storage_detail_parent.is_some()
+        || !live_storage_receipt(bp, f, ctx, copy.volume.receipt(), copy.volume.root())
+        || !usable_storage_cache(&bp.settings, &f.app.local.libraries, Instant::now())
+            .is_some_and(|(at, entries)| observed_storage_copy(&copy, at, entries))
+    {
+        return;
+    }
+    if !bp.is_steam_skin() {
+        // The legacy view keeps its Manage route, but never retargets an
+        // observed card onto another installation.
+        if storage_manage_copy_is_current(bp, f, &copy) {
+            open_storage_top_app(bp, copy.app_id, f.now);
+        }
+    } else if storage_selection_is_live(bp, f, ctx, &copy.volume)
+        && enter_storage_details(bp, &f.app.local.libraries, Instant::now(), copy.volume.clone())
+        && let Some(parent) = bp.settings.storage_detail_parent.as_mut()
+    {
+        parent.copy = Some(copy);
+        ctx.request_repaint();
+    }
+}
+
+fn exact_single_copy<'a>(
+    copies: impl Iterator<Item = (model::AppId, &'a std::path::Path, &'a std::path::Path)>,
+    request: &storage_details::StorageCopyRow,
+) -> bool {
+    let mut matching = copies.filter(|(id, _, _)| *id == request.app_id);
+    let exact = matching.next().is_some_and(|(_, root, dir)|
+        root == request.volume.root() && dir == request.install_dir.as_path());
+    exact && matching.next().is_none()
+}
+
+fn storage_manage_copy_is_current(bp: &BigPicture, f: &Frame, copy: &storage_details::StorageCopyRow) -> bool {
+    if f.app.demo || f.app.state.steam_id == 0 || f.app.state.phase != client::state::Phase::LoggedIn {
+        return false;
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let installs = &f.app.local.installations;
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let installs = &f.app.local.games;
+    // The established Manage host has a primary-copy path and a generic
+    // copy picker, not a public exact-copy setter. Do not offer this handoff
+    // for an ambiguous AppID or when that host would use a different copy.
+    exact_single_copy(installs.iter().map(|g| (g.app_id, g.library.as_path(), g.install_dir.as_path())), copy)
+        && bp.installation(f.app, copy.app_id).is_some_and(|g|
+            g.library.as_path() == copy.volume.root() && g.install_dir == copy.install_dir)
+}
+
+pub(super) fn restore_storage_copy_anchor(bp: &mut BigPicture, owner: model::SteamId, rows: &[Row]) {
+    let Some((who, _)) = bp.settings.storage_copy_return.as_ref() else { return };
+    if *who != owner || owner == 0 || bp.settings.section != STORAGE {
+        bp.settings.storage_copy_return = None;
+        return;
+    }
+    // Reopening Settings starts a new scan/receipt, so find the same mount
+    // instance and exact copy in the current list, never reuse the old action.
+    if bp.settings.storage_cache.is_none() { return; }
+    let Some((_, old)) = bp.settings.storage_copy_return.take() else { return };
+    let row = rows.iter().find_map(|row| match row {
+        Row::Button { act: Act::InspectStorageCopy(current), .. } if old.same_card(current) => Some(current.row_id()),
+        _ => None,
+    });
+    if let Some(id) = row {
+        bp.focus.redirect_direction(id);
+        bp.settings.last_focus = Some(id);
+        bp.settings.rows_paused = None;
+    } else {
+        let id = nav_id(STORAGE);
+        bp.focus.current = Some(id);
+        bp.settings.last_focus = Some(id);
+        bp.settings.last_row_index = None;
+        bp.settings.rows_paused = None;
+    }
 }
 
 fn observed_storage_summary(entry: &StorageEntry) -> String {
     format_storage_detail(entry.summary, entry.breakdown.free_space_bytes
         .filter(|_| entry.breakdown.library == entry.path))
+}
+
+pub(super) fn storage_details_view(
+    settings: &SettingsState, current_roots: &[PathBuf], now: Instant,
+    selected: &storage_details::ReadOnlyLibrarySelection,
+) -> Option<(Instant, storage_details::DetailView)> {
+    usable_storage_cache(settings, current_roots, now)?;
+    let storage_details::VolumeSnapshot::Ready { receipt, entries } =
+        storage_volume_snapshot(settings, current_roots, now, selected)
+    else {
+        return None;
+    };
+    let entry = entries.first()?;
+    let (mut games, _) = storage_top_apps::detail_games(entry);
+    games.sort_by(|a, b| b.bytes.cmp(&a.bytes).then(a.app_id.cmp(&b.app_id)));
+    Some((receipt, storage_details::DetailView {
+        library: entry.path.display().to_string(),
+        summary: observed_storage_summary(entry),
+        games,
+    }))
 }
 
 /// Observe only the receipt the user opened; a newer pass must be opened anew.
@@ -2154,7 +2423,7 @@ mod volume_snapshot_tests {
     #[test]
     fn w13_probe_does_not_claim_no_volumes_or_cache_bytes_without_a_receipt() {
         let idle = ProbePhase::Idle;
-        let ready = ProbePhase::Ready { cache_size: None };
+        let ready = ProbePhase::Ready { cache_size: None, identities: Default::default() };
         assert_eq!(root_storage_state(&idle, None), RootStorageState::Scanning);
         assert_eq!(root_storage_state(&ProbePhase::Failed, Some(&[])), RootStorageState::Failed);
         assert_eq!(root_storage_state(&ready, None), RootStorageState::Scanning);
@@ -2206,8 +2475,8 @@ mod volume_snapshot_tests {
         probe.phase = ProbePhase::Scanning(fresh_rx);
         probe.ticket = next;
         probe.scope = returned;
-        assert!(stale_tx.send(Ok((vec![], Some(0), vec![]))).is_err());
-        assert!(fresh_tx.send(Ok((vec![entry(&card)], Some(7), vec![]))).is_ok());
+        assert!(stale_tx.send(Ok((vec![], Some(0), vec![], Default::default()))).is_err());
+        assert!(fresh_tx.send(Ok((vec![entry(&card)], Some(7), vec![], Default::default()))).is_ok());
         let ProbePhase::Scanning(rx) = probe.phase else { panic!("retry mock worker"); };
         let (entries, size, _) = rx.try_recv().unwrap().unwrap();
         assert_eq!(entries[0].path, card);
@@ -2277,16 +2546,51 @@ mod volume_snapshot_tests {
     }
 }
 
+// Retain the inert fixture entry point; only the Frame-backed host can
+// offer a Manage handoff, and a readout cannot authorize an operation.
 pub(super) fn draw_cached_storage_details(
     bp: &mut BigPicture, ui: &Ui, view: Rect, pad: f32, scale: f32,
     current_roots: &[PathBuf], now: Instant,
 ) {
-    let Some(parent) = bp.settings.storage_detail_parent.as_ref() else { return };
+    draw_storage_details_body(bp, ui, view, pad, scale, current_roots, now, false, true);
+}
+
+pub(super) fn draw_live_storage_details(bp: &mut BigPicture, ui: &Ui, f: &mut Frame) {
+    let now = Instant::now();
+    let requested = bp.settings.storage_detail_parent.as_ref().and_then(|parent| parent.copy.clone());
+    let can_manage = requested.as_ref().is_some_and(|copy| storage_manage_copy_is_current(bp, f, copy));
+    let valid_scope = storage_probe_state(ui.ctx()).is_some_and(|scan| {
+        let scan = scan.lock().unwrap_or_else(|e| e.into_inner());
+        scan.scope.owner == f.app.state.steam_id && scan.scope.inventory_rev == f.app.local_rev
+    });
+    if draw_storage_details_body(bp, ui, f.view, f.pad, f.s, &f.app.local.libraries, now, can_manage, valid_scope)
+        && let Some(copy) = requested
+        && storage_selection_is_live(bp, f, ui.ctx(), &copy.volume)
+        && usable_storage_cache(&bp.settings, &f.app.local.libraries, Instant::now())
+            .is_some_and(|(at, entries)| observed_storage_copy(&copy, at, entries))
+        && storage_manage_copy_is_current(bp, f, &copy)
+    {
+        let owner = f.app.state.steam_id;
+        let id = copy.app_id;
+        if close_storage_details(bp) && open_storage_top_app(bp, id, f.now) {
+            bp.settings.storage_copy_return = Some((owner, copy));
+            ui.ctx().request_repaint();
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_storage_details_body(
+    bp: &mut BigPicture, ui: &Ui, view: Rect, pad: f32, scale: f32,
+    current_roots: &[PathBuf], now: Instant, can_manage: bool, valid_scope: bool,
+) -> bool {
+    let Some(parent) = bp.settings.storage_detail_parent.as_ref() else { return false };
     let selection = parent.selected.clone();
+    let copy = parent.copy.clone();
 
     let s = primitives::sanitize_scale(scale);
     let clip = view.intersect(ui.clip_rect());
-    if !clip.is_positive() { return; }
+    if !clip.is_positive() { return false; }
     let left = clip.left() + pad;
     let top = clip.top() + 8.0 * s;
     ui.painter().text(pos2(left, top), Align2::LEFT_TOP, t!("Library details"),
@@ -2295,7 +2599,7 @@ pub(super) fn draw_cached_storage_details(
         pos2(left, (top + 68.0 * s).min(clip.bottom())),
         pos2((clip.right() - pad).max(left), (clip.bottom() - 6.0 * s).max(top + 68.0 * s)),
     ).intersect(clip);
-    if !body.is_positive() { return; }
+    if !body.is_positive() { return false; }
     bp.preferred = Some(storage_details::back_id());
     let pos = bp.scroller("storage-details").pos;
     let origin = body.top() - pos;
@@ -2308,7 +2612,12 @@ pub(super) fn draw_cached_storage_details(
                 || !matches!(&scan.phase, ProbePhase::Ready { .. })
             {
                 snapshot = storage_details::VolumeSnapshot::Expired;
-            } else if !entries.iter().all(storage_details::entry_is_observed) {
+            } else if !valid_scope || selection.volume().is_some_and(|key|
+                !matches!(&scan.phase, ProbePhase::Ready { identities, .. }
+                    if scan.ticket == key.receipt && identities.get(&key.root) == Some(&key.mount)))
+                || !entries.iter().find(|entry| entry.path == selection.root())
+                    .is_some_and(storage_details::entry_is_observed)
+            {
                 snapshot = storage_details::VolumeSnapshot::Unavailable;
             }
         }
@@ -2318,18 +2627,19 @@ pub(super) fn draw_cached_storage_details(
         let next = STORAGE_DETAILS_MAX_AGE.saturating_sub(now.saturating_duration_since(*receipt));
         ui.ctx().request_repaint_after(next.max(Duration::from_millis(5)));
     }
+    if !valid_scope { snapshot = storage_details::VolumeSnapshot::Expired; }
     let result = storage_details::draw_observed(
-        ui, &mut bp.focus, body, origin, s, ui.is_enabled(), &selection, snapshot,
+        ui, &mut bp.focus, body, origin, s, ui.is_enabled(), &selection, snapshot, copy.as_ref(), can_manage,
         observed_storage_summary,
     );
     if result.back {
         if close_storage_details(bp) {
             ui.ctx().request_repaint();
         }
-        return;
+        return false;
     }
     if !ui.is_enabled() {
-        return;
+        return false;
     }
     let reveal = bp.focus.moved.then(|| bp.focus.focused()).flatten()
         .map(|(rect, _)| (rect.top() - origin, rect.bottom() - origin));
@@ -2342,6 +2652,7 @@ pub(super) fn draw_cached_storage_details(
     }
     scroll.clamp(result.next_y - origin, body.height());
     scroll.step(ui);
+    result.manage
 }
 
 #[derive(Clone, Eq, PartialEq)]
@@ -2372,6 +2683,7 @@ const CONNECTIONS: [u32; 6] = [4, 8, 16, 24, 32, 48];
 #[derive(Clone)]
 pub(super) struct StorageDetailParent {
     pub(super) selected: storage_details::ReadOnlyLibrarySelection,
+    pub(super) copy: Option<storage_details::StorageCopyRow>,
     pub(super) row_index: Option<usize>,
     pub(super) pos: f32,
     pub(super) target: f32,
