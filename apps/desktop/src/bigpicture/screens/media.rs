@@ -9578,6 +9578,16 @@ mod tests {
             let axis=Rect::from_min_max(pos2(0.,0.),pos2(total as f32,20.));
             assert_eq!(trim_track_ms(axis,start as f32,total),Some(start));
             assert_eq!(trim_track_ms(axis,end as f32,total),Some(end));
+            // Opening/reopening the real modal retires the old input instance.
+            // Construct its rail from the live modal, not from the pre-open draft.
+            let old_input = draft.input_instance;
+            let mut gallery=Gallery::default();
+            let mut focus=Default::default();
+            gallery.begin_trim(&mut focus,draft);
+            let draft=gallery.trim.as_mut().expect("opened trim");
+            assert_ne!(draft.input_instance,old_input);
+            assert_eq!(draft.cursor_ms,end);
+            assert_eq!(draft.range,checked_trim_range_ms(start,end,total).unwrap());
             let view=TrimRailView {geometry:TimelineGeometry::new(axis,axis,1.,1.).unwrap(),
                 owner:7,login_epoch:2,visit:3,source_stamp:draft.source_stamp.unwrap(),
                 scope:Id::new(("trim-precise-fixture",draft.input_instance)),range:draft.range,total};
@@ -9586,18 +9596,22 @@ mod tests {
             let drag=draft.rail_pointer.observe(2,Some(view),w40_c51_press(start as f32));
             assert!(drag.started&&drag.blocking);
             assert_eq!(drag.preview_x,Some(start as f32));
-            let mut gallery=Gallery::default();
-            let mut focus=Default::default();
-            gallery.begin_trim(&mut focus,draft);
             // B cancels the current drag, not the original committed endpoint.
             assert!(gallery.dismiss_active_dialog_or_fullscreen());
+            assert!(gallery.dismiss_active_dialog_or_fullscreen(),"held drag still drains Back");
             let draft=gallery.trim.as_mut().expect("B during drag returns stored cursor");
             assert_eq!(draft.cursor_ms,end);
             assert_eq!(draft.range,checked_trim_range_ms(start,end,total).unwrap());
-            assert_eq!(draft.rail_pointer.observe(3,Some(view),w40_c51_release(start as f32)).committed_x,None);
+            let drained=draft.rail_pointer.observe(3,Some(view),w40_c51_release(start as f32));
+            assert!(drained.blocking);
+            assert_eq!(drained.committed_x,None);
             draft.rail_pointer.observe(4,Some(view),idle);
             assert!(draft.rail_pointer.observe(5,Some(view),w40_c51_press(start as f32)).started);
-            assert_eq!(draft.rail_pointer.observe(6,Some(view),w40_c51_release(start as f32)).committed_x,Some(start as f32));
+            let release=draft.rail_pointer.observe(6,Some(view),w40_c51_release(start as f32));
+            assert_eq!(release.committed_x,Some(start as f32));
+            assert!(draft.place_cursor(trim_track_ms(axis,release.committed_x.unwrap(),total).unwrap()));
+            assert_eq!(draft.cursor_ms,start);
+            assert_eq!(draft.range,checked_trim_range_ms(start,end,total).unwrap());
             gallery.cancel_trim(&mut focus);
             assert_eq!(focus.current,Some(clip_trim_action_id()));
         }
@@ -9878,6 +9892,7 @@ mod tests {
         ).unwrap().unwrap();
         assert_eq!(album.names, vec![std::ffi::OsString::from("whole.mp4")]);
         assert_eq!(album.durations, vec![Some(3_000)]);
+        let listed_duration_ms = album.durations[0];
         let dir_fd = album.dir.unwrap();
         let (_, result) = decode_entry(&dir_fd, &dir, std::ffi::OsStr::new("renamed-fragment.mp4"),
             &mut |_, _| panic!("unverified payload must not reach thumbnail"));
@@ -9885,8 +9900,15 @@ mod tests {
         let (_, result) = decode_entry(&dir_fd, &dir, std::ffi::OsStr::new("undersized.mp4"),
             &mut |_, _| panic!("declared sample exceeds mdat; no thumbnail"));
         assert!(matches!(result, Err(ShotError::Corrupt)));
-        let (_, result) = decode_entry(&dir_fd, &dir, std::ffi::OsStr::new("whole.mp4"), &mut |_, _| None);
-        assert_eq!(result.ok().map(|(_, _, limit)| limit), Some(Some(3)));
+        let mut thumbnail_calls = 0;
+        let (_, result) = decode_entry(&dir_fd, &dir, std::ffi::OsStr::new("whole.mp4"), &mut |_, _| {
+            thumbnail_calls += 1;
+            None
+        });
+        let decoded_duration_ms = result.ok().map(|(_, _, limit)| limit);
+        assert_eq!(thumbnail_calls, 1);
+        assert_eq!(decoded_duration_ms, Some(Some(3_000)));
+        assert_eq!(decoded_duration_ms, Some(listed_duration_ms));
     }
 
     #[test]
