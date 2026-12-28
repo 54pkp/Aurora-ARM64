@@ -572,10 +572,19 @@ fn root_capacity_id(ctx: &egui::Context) -> Id {
     Id::unique(("w49-storage-capacity", ctx.viewport_id()))
 }
 
+// Context::viewport_id, frame and pass are Context accesses themselves.
+// Snapshot them before opening the data lock, retaining the exact same scope.
+fn store_root_capacity(ctx: &egui::Context, capacity: RootCapacity) {
+    let key = root_capacity_id(ctx);
+    ctx.data_mut(|data| data.insert_temp(key, capacity));
+}
+
 pub(super) fn root_capacity(ctx: &egui::Context, volume: &VolumeKey) -> Option<RootCapacity> {
-    ctx.data(|data| data.get_temp::<RootCapacity>(root_capacity_id(ctx)))
-        .filter(|model| model.volume == *volume && model.frame == ctx.cumulative_frame_nr()
-            && model.pass == ctx.cumulative_pass_nr())
+    let key = root_capacity_id(ctx);
+    let frame = ctx.cumulative_frame_nr();
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data(|data| data.get_temp::<RootCapacity>(key))
+        .filter(|model| model.volume == *volume && model.frame == frame && model.pass == pass)
 }
 
 /// Left-align only known occupied bytes. A distinct, measured free segment
@@ -811,7 +820,7 @@ pub(super) fn append_observed_rows(
             volume: volume.clone(), frame: ctx.cumulative_frame_nr(), pass: ctx.cumulative_pass_nr(),
             values: usage.observed, total: observed_capacity(entry).and_then(|(_, total)| total),
         };
-        ctx.data_mut(|data| data.insert_temp(root_capacity_id(ctx), capacity));
+        store_root_capacity(ctx, capacity);
     }
     let description = usage_labels().into_iter().zip(usage.observed).map(|(label, size)| {
         let size = size.map(ui::bytes).unwrap_or_else(|| t!("Unknown").into());
@@ -1920,8 +1929,11 @@ mod tests {
                 volume: volume.clone(), frame: viewport.cumulative_frame_nr(),
                 pass: viewport.cumulative_pass_nr(), total: Some(40), values: [Some(3); 6],
             };
-            viewport.data_mut(|data| data.insert_temp(root_capacity_id(viewport), model));
-            assert!(root_capacity(viewport, &volume).is_some());
+            assert!(root_capacity(viewport, &volume).is_none());
+            store_root_capacity(viewport, model);
+            let actual = root_capacity(viewport, &volume).expect("same volume/frame/pass");
+            assert_eq!(actual.values, [Some(3); 6]);
+            assert_eq!(actual.total, Some(40));
             assert!(root_capacity(viewport, &fresh).is_none());
             assert!(root_capacity(viewport, &replacement).is_none());
         }).textures_delta.clear();
