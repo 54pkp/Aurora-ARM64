@@ -8,9 +8,10 @@
 //!   are stored strictly in Aurora's own local metadata directory
 //!   (`controller_layouts.json`), never mutating Steam's `.vdf` files or
 //!   `userdata` directories.
-//! - Unknown or missing template identifiers safely fall back to
+//! - In the legacy app-only store, unknown or missing identifiers fall back to
 //!   [`ControllerTemplateId::GamepadWithJoystickTrackpad`], while structurally
-//!   corrupt or out-of-range JSON payloads are rejected cleanly.
+//!   corrupt or out-of-range JSON payloads are rejected cleanly. Scoped
+//!   personal previews require an explicit canonical template identity.
 
 use model::AppId;
 use serde::de::{self, Deserializer, Visitor};
@@ -1159,7 +1160,32 @@ pub struct PersonalOrigin {
 pub enum PersonalContent {
     Document(String),
     // Seven descriptive layout previews do not claim a VDF BindingChoice mapping.
-    Preview(GameControllerLayout),
+    // Unlike legacy layouts, a saved personal record must not manufacture
+    // the default template from an unknown/missing identifier at readback.
+    Preview(#[serde(deserialize_with = "deserialize_personal_preview")] GameControllerLayout),
+}
+
+fn deserialize_personal_preview<'de, D>(deserializer: D) -> Result<GameControllerLayout, D::Error>
+where D: Deserializer<'de>
+{
+    #[derive(Deserialize)]
+    struct StrictPreview {
+        // Required (no default), string and exactly the canonical spelling.
+        // The outer serde struct also rejects a duplicate template_id field.
+        template_id: String,
+        // Reuse the legacy shape/defaults for every other layout field, not
+        // its identifier fallback. The explicit field above owns the wire ID.
+        #[serde(flatten)]
+        layout: GameControllerLayout,
+    }
+    let raw = StrictPreview::deserialize(deserializer)?;
+    let template_id = ControllerTemplateId::parse_id(&raw.template_id)
+        .filter(|id| id.as_str() == raw.template_id.as_str())
+        .ok_or_else(|| <D::Error as de::Error>::custom("personal preview requires a canonical template_id"))?;
+    let mut layout = raw.layout;
+    layout.template_id = template_id;
+    layout.validate().map_err(<D::Error as de::Error>::custom)?;
+    Ok(layout)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1367,6 +1393,74 @@ mod tests {
         assert_eq!(reopened.records, vec![newer.clone(), other.clone()]);
         store.delete(&scope, &newer).unwrap();
         assert_eq!(store.records, vec![other]);
+    }
+
+    #[test]
+    fn w50_personal_preview_requires_explicit_canonical_id_without_changing_legacy_fallback() {
+        use serde_json::json;
+        // Every already-valid canonical personal preview remains readable,
+        // including old descriptive placeholders (not actual bindings).
+        for template in ControllerTemplateId::ALL {
+            let content = PersonalContent::Preview(GameControllerLayout::for_app(42, template));
+            let wire = serde_json::to_value(&content).unwrap();
+            assert_eq!(wire["Preview"]["template_id"], json!(template.as_str()));
+            assert_eq!(serde_json::from_value::<PersonalContent>(wire).unwrap(), content);
+        }
+        let mut custom = GameControllerLayout::for_app(42, ControllerTemplateId::WebBrowser);
+        custom.custom_name = Some("Fixture".into());
+        custom.gyro_enabled = Some(false);
+        custom.trackpad_sensitivity_percent = Some(135);
+        let good = PersonalContent::Preview(custom.clone());
+        let wire = serde_json::to_value(&good).unwrap();
+        assert_eq!(serde_json::from_value::<PersonalContent>(wire.clone()).unwrap(), good);
+
+        let mut missing = wire.clone();
+        missing["Preview"].as_object_mut().unwrap().remove("template_id");
+        assert!(serde_json::from_value::<PersonalContent>(missing.clone()).is_err());
+        assert_eq!(serde_json::from_value::<GameControllerLayout>(missing["Preview"].clone()).unwrap().template_id,
+            ControllerTemplateId::GamepadWithJoystickTrackpad, "legacy missing ID remains compatible");
+        let mut unknown = wire.clone();
+        unknown["Preview"]["template_id"] = json!("future_unknown_template");
+        assert!(serde_json::from_value::<PersonalContent>(unknown.clone()).is_err());
+        assert_eq!(serde_json::from_value::<GameControllerLayout>(unknown["Preview"].clone()).unwrap().template_id,
+            ControllerTemplateId::GamepadWithJoystickTrackpad, "legacy unknown ID remains compatible");
+        for legacy in [missing["Preview"].clone(), unknown["Preview"].clone()] {
+            let stored: GameControllerLayoutStore = serde_json::from_value(json!({
+                "schema_version": SCHEMA_VERSION, "games": { "42": legacy }
+            })).unwrap();
+            assert_eq!(stored.get(42).unwrap().template_id, ControllerTemplateId::GamepadWithJoystickTrackpad);
+        }
+        let mut invalid_layout = wire.clone();
+        invalid_layout["Preview"]["trackpad_sensitivity_percent"] = json!(1);
+        assert!(serde_json::from_value::<PersonalContent>(invalid_layout).is_err());
+
+        for id in [json!(null), json!(0), json!(""), json!("WebBrowser"), json!(" web_browser ")] {
+            let mut bad = wire.clone();
+            bad["Preview"]["template_id"] = id;
+            assert!(serde_json::from_value::<PersonalContent>(bad).is_err());
+        }
+        assert!(serde_json::from_str::<PersonalContent>(
+            r#"{"Preview":{"app_id":42,"template_id":"web_browser","template_id":"gamepad_with_joystick_trackpad"}}"#
+        ).is_err(), "duplicate template identity must not resolve to a default");
+
+        let doc = crate::LayoutDocument::automatic().write();
+        let scope = PersonalScope { owner: 7, app: 42, device: PersonalDevice {
+            id: "fixture-a".into(), backend: "SDL3".into(), vendor: 1, product: 2 } };
+        let origin = PersonalOrigin { choice: crate::BindingChoice::Auto, revision: 13, document: doc.clone() };
+        let mut store = PersonalStore::default();
+        store.save(&scope, None, origin.clone(), good).unwrap();
+        // Other personal document records remain fully compatible.
+        store.save(&scope, None, origin, PersonalContent::Document(doc)).unwrap();
+        let encoded = serde_json::to_value(&store).unwrap();
+        assert_eq!(serde_json::from_value::<PersonalStore>(encoded.clone()).unwrap(), store);
+        for bad in [missing, unknown] {
+            let mut corrupted = encoded.clone();
+            corrupted["records"][0]["content"] = bad;
+            // read_personal decodes this exact PersonalStore and propagates
+            // failure; never produces a store eligible to repair or rewrite.
+            assert!(serde_json::from_value::<PersonalStore>(corrupted).is_err());
+        }
+        assert_eq!(serde_json::to_value(&store).unwrap(), encoded);
     }
 
     #[test]
