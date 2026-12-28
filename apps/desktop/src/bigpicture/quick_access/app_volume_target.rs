@@ -2037,7 +2037,7 @@ mod tests {
 
 
     fn w36_stereo(serial: u64, left: u32, right: u32) -> String {
-        let percent = |gain| (gain * 100 + 32768) / 65536;
+        let percent = |gain: u32| (u64::from(gain) * 100 + 32768) / 65536;
         w15_stream(41, serial, 19, None, "no").replace(
             "Properties:",
             &format!("Channel Map: front-left,front-right\nVolume: front-left: {left} / {}% / -1 dB,\n        front-right: {right} / {}% / -1 dB\nProperties:",
@@ -2051,6 +2051,7 @@ mod tests {
         let exact = w36_stereo(74, 19661, 58983);
         let flat = w36_stereo(74, 39322, 39322);
         let capped = w36_stereo(74, 17476, 52428);
+        let capped_one_unit_off = w36_stereo(74, 17477, 52428);
         let reordered = exact.replace("front-left,front-right", "front-right,front-left");
         let unmapped = input.replace("Channel Map: front-left,front-right\n", "");
         let observed = |raw| parse_pulse_stream_sample(raw).streams[0].observed_pulse_volume();
@@ -2058,6 +2059,7 @@ mod tests {
         assert_eq!(observed(&exact), Some(60));
         assert_eq!(observed(&flat), Some(60)); // Same average does not certify either side.
         assert_eq!(observed(&capped), Some(53));
+        assert_eq!(observed(&capped_one_unit_off), Some(53)); // Same label is not an exact receipt.
         assert_eq!(observed(&unmapped), None);
 
         for (before, after, request, cap, expected_native, expected_reads, success) in [
@@ -2065,6 +2067,7 @@ mod tests {
             (&input, Some(&flat), 60, 100, Some(("19661", "58983")), 2, false),
             (&input, Some(&reordered), 60, 100, Some(("19661", "58983")), 2, false),
             (&input, Some(&capped), 100, 80, Some(("17476", "52428")), 2, true),
+            (&input, Some(&capped_one_unit_off), 100, 80, Some(("17476", "52428")), 2, false),
             (&input, None, 60, 100, Some(("19661", "58983")), 1, false),
             (&unmapped, Some(&exact), 60, 100, None, 1, false),
         ] {
@@ -2088,6 +2091,28 @@ mod tests {
             });
             assert_eq!((result, reads, writes), (success, expected_reads, usize::from(expected_native.is_some())));
         }
+    }
+
+    #[test]
+    fn qam_observed_mean_rounds_native_channels_once() {
+        let observed = |raw: &str| parse_pulse_stream_sample(raw).streams[0].observed_pulse_volume();
+        let capped = w36_stereo(74, 17476, 52428);
+        assert_eq!(parse_pactl_list_sink_inputs(&capped)[0].observed_pulse_volume(), Some(54));
+        assert_eq!(observed(&capped), Some(53));
+
+        for (left, right, expected) in [
+            (0, 0, 0),
+            (0, 1, 1), // Nonzero native gain is not silence even when printed as 0%.
+            (0, 5898, 4),
+            (0, 5899, 5), // The same printed 9% straddles an aggregate half-step.
+            (65536, 65536, 100),
+            (u32::MAX / 2, u32::MAX / 2, 150),
+        ] {
+            assert_eq!(observed(&w36_stereo(74, left, right)), Some(expected), "{left}/{right}");
+        }
+        let noisy_silence = w36_stereo(74, 0, 0).replacen("0 / 0%", "0 / 1%", 1);
+        assert_eq!(observed(&noisy_silence), Some(0));
+        assert_eq!(observed(&w36_stereo(74, 0, u32::MAX / 2 + 1)), None);
     }
 
     #[test]
