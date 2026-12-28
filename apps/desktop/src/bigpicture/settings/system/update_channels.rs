@@ -1,14 +1,15 @@
 //! Source-bound projection for the two independently managed update channels.
-//! Odin's present updater exposes manual build labels and an unverified local
-//! comparison, not channel management or an authenticated release feed.
-//! Do not infer either channel from a build branch or run an updater here.
+//! Provisioned, signed metadata is read separately from manual build labels
+//! and the unverified local comparison. No channel or installer write port.
 use super::*;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use hardware_info::UpdateChannel as Channel;
 mod managed;
-use managed::{Lookup, NativePort, Readbacks};
+mod providers;
+use managed::{Lookup, Readbacks};
+use providers::NativePort;
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 const CACHE_MAX_AGE: Duration = Duration::from_secs(300);
@@ -85,6 +86,8 @@ struct ManagedStatus {
     current: Observation<Option<Channel>>,
     allowed: Observation<Vec<Channel>>,
     candidate: Observation<Option<String>>,
+    deployment: Option<String>,
+    source: Option<String>,
 }
 
 impl ManagedStatus {
@@ -105,6 +108,7 @@ impl ManagedStatus {
     fn same_facts(&self, previous: &Self) -> bool {
         self.current.value == previous.current.value && self.allowed.value == previous.allowed.value
             && self.candidate.value == previous.candidate.value
+            && self.deployment == previous.deployment && self.source == previous.source
     }
 
     fn current(&self, now: Instant) -> Option<Channel> {
@@ -224,7 +228,7 @@ impl UpdateState {
         self.poll(now); // revoke superseded reviews before drawing or accepting actions
     }
 
-    fn suspend_managed(&mut self) { self.managed.suspend_native(&self.native); }
+    fn suspend_managed(&mut self) { self.managed.suspend_native(&mut self.native); }
 
     fn retry_managed(&mut self, target: Target, now: Instant) {
         self.managed.retry_native(&mut self.native, target, now);
@@ -352,6 +356,16 @@ fn lookup_note(lookup: Lookup) -> &'static str {
             "Manual archive only; no verified release feed", "Archive manuelle uniquement ; aucun flux vérifié",
             "Solo archivo manual; no hay fuente verificada", "Только ручной архив; нет проверенного источника выпусков",
             "仅手动归档；未接通经验证的发布源",
+        ),
+        Lookup::MissingTrust => steam_system_text(
+            "Independent verification key missing", "Clé de vérification indépendante absente",
+            "Falta la clave de verificación independiente", "Нет независимого ключа проверки",
+            "缺少独立验证公钥",
+        ),
+        Lookup::ProviderGone => steam_system_text(
+            "Authenticated deployment provider not running", "Le fournisseur de déploiement authentifié est inactif",
+            "El proveedor de despliegue autenticado no está activo", "Доверенный поставщик развёртывания не запущен",
+            "经认证的部署提供者未运行或已换代",
         ),
         Lookup::Platform | Lookup::Paused => t!("Unavailable"),
         Lookup::Checking => steam_system_text(
@@ -538,7 +552,7 @@ pub(super) fn rows(ctx: &egui::Context) -> Vec<Row> {
         if value.last_frame.is_some_and(|previous| frame.saturating_sub(previous) > 1) || !focused {
             value.preview = None;
             value.pending = None;
-            value.managed.clear_visit();
+            value.suspend_managed();
         }
         value.last_frame = Some(frame);
         if focused {
@@ -554,7 +568,7 @@ pub(super) fn rows(ctx: &egui::Context) -> Vec<Row> {
             value.managed.lookup(Target::Client),
             value.managed.can_retry(Target::Os),
             value.managed.can_retry(Target::Client),
-            value.managed.next_wake(now),
+            value.managed.next_wake(now).into_iter().chain(value.native.next_wake(now)).min(),
             cache_value(&value, now),
             value.pending.as_ref().map(|pending| pending.id),
             value.last_cache_request,
@@ -598,6 +612,14 @@ pub(super) fn rows(ctx: &egui::Context) -> Vec<Row> {
         })));
     }
     for (target, snapshot) in [(Target::Os, os), (Target::Client, client)] {
+        if let Some(status) = snapshot.as_ref().filter(|value| value.live(now)) {
+            if let Some(deployment) = &status.deployment {
+                out.push(info(&format!("{} · {}", target.label(), t!("Version")), deployment));
+            }
+            if let Some(source) = &status.source {
+                out.push(info(&format!("{} · {}", target.label(), t!("Build source")), source));
+            }
+        }
         if let Some(reviewed) = snapshot
             && let Some(version) = reviewed.candidate(now).map(str::to_owned)
         {
@@ -650,6 +672,8 @@ mod tests {
             current: Observation { seen: now, value: Some(Channel::Beta) },
             allowed: Observation { seen: now, value: vec![Channel::Beta, Channel::Preview, Channel::Preview, Channel::Unknown] },
             candidate: Observation { seen: now, value: Some("0.8.1-rc1".into()) },
+            deployment: None,
+            source: None,
         }
     }
 

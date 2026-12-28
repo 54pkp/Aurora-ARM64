@@ -167,8 +167,23 @@ pub(crate) struct DetailActivityItem {
     pub title: String,
     pub subtitle: String,
     pub open_news_index: Option<usize>,
+    /// Current visit/source/GID-derived identity, never current row ordinal.
+    pub news_focus: Option<Id>,
+    /// Timestamp from that same publisher event, never another cached ordinal lookup.
+    pub event_time: Option<u64>,
     /// Publisher-provided art from the very same event, never a captured UI.
     pub image: Option<String>,
+}
+
+impl DetailActivityItem {
+    fn news_focus_id(&self, _app: AppId, _ordinal: usize) -> Option<Id> {
+        if self.news_focus.is_some() { return self.news_focus; }
+        // Historical anonymous renderer fixtures have no network GID.
+        #[cfg(test)]
+        return Some(Id::unique(("bp-steam-detail-activity-post", _app, _ordinal)));
+        #[cfg(not(test))]
+        return None;
+    }
 }
 
 /// Compact friend-playing entry rendered inside `DetailTab::Activity`.
@@ -202,7 +217,7 @@ struct Re5Social {
     previous: Vec<Re5Friend>,
     wishlist: Vec<Re5Friend>,
     activity: Vec<Re5Activity>,
-    news_times: std::collections::HashMap<usize,(String,u64)>,
+
     game_icon: Option<String>,
     software: bool,
     post_feedback: Option<bool>,
@@ -387,7 +402,7 @@ fn re5_social(state: &client::State, app_id: AppId) -> Re5Social {
             if name.trim().is_empty(){continue;}
             let avatar=persona.and_then(|p|DetailFriendPlaying::from_cached(p).avatar);
             let (title,inline_game_at)=activity_row_title(&n.kind,name,game,n.time);
-            result.activity.push(Re5Activity{item:DetailActivityItem{title,subtitle:activity_date(n.time,now),open_news_index:None,image:None},time:n.time,avatar,inline_game_at});
+            result.activity.push(Re5Activity{item:DetailActivityItem{title,subtitle:activity_date(n.time,now),open_news_index:None, news_focus: None, event_time: None,image:None},time:n.time,avatar,inline_game_at});
         }
         result.activity.sort_by_key(|e|std::cmp::Reverse(e.time));
     }
@@ -611,6 +626,7 @@ struct DetailDrawInput<'a> {
     social: Option<&'a Re5Social>,
     share: Option<&'a mut bool>,
     family: Option<&'a FamilyDetail>,
+    primary_scope: Option<super::super::screens::DetailPrimaryScope>,
 }
 
 #[derive(Clone, Copy)]
@@ -765,17 +781,14 @@ pub(crate) fn draw(
             f.app.client.send(command);
         }
     }
-    let activity_read = activity_enabled.then(|| {
+    let mut activity_read = activity_enabled.then(|| {
         if !personal { return DetailRead::NotRequested; }
         activity_read_state(&f.app.state, model.app_id, detail_language())
     });
-    let mut social = (personal && steam_launcher && model.active_tab == DetailTab::Activity)
+    let social = (personal && steam_launcher && model.active_tab == DetailTab::Activity)
         .then(|| re5_social(&f.app.state,model.app_id));
-    if let Some(social)=social.as_mut(){
-        social.news_times=super::super::screens::with_library(f.app,f.actions,|lib,_| {
-            let (posts,_)=lib.detail_news_posts(model.app_id);
-            posts.into_iter().map(|(_,index,event)|(index,(event.title,event.time))).collect()
-        }).unwrap_or_default();
+    if activity_read == Some(DetailRead::Ready) && social.as_ref().is_some_and(|social| social.activity.is_empty()) {
+        activity_read = Some(DetailRead::Empty);
     }
     // Per-viewport cache carries only the current verified scope's negative
     // AppId guard; current ownership and occupancy are always re-inspected.
@@ -792,6 +805,7 @@ pub(crate) fn draw(
     let can_share = personal && f.app.state.online() && f.app.state.steam_id != 0;
     let mut open_share = false;
     let mut qa_detail = qa_tool_detail::begin(bp, ui, f, model);
+    let primary_scope = super::super::screens::detail_primary_scope(bp, f, model.app_id);
     let (height, action, auxiliary) = draw_inner_observed(
         bp,
         ui,
@@ -813,6 +827,7 @@ pub(crate) fn draw(
             )),
             store_shots, social: social.as_ref(),
             share: can_share.then_some(&mut open_share), family: family.as_ref(),
+            primary_scope: Some(primary_scope),
         },
         model,
         qa_detail.as_mut(),
@@ -834,9 +849,12 @@ pub(crate) fn draw(
     }
     if action.is_none() && !open_share {
         match auxiliary {
-            Some(DetailAuxiliary::ReviewFamilyCopies) if family.as_ref().is_some_and(|detail| {
-                detail.remedy == Some(FamilyRemedy::ReviewCopies) && detail.review_available
-            }) && super::super::identity::copy_access_scope(&f.app.state, model.app_id).is_some() => {
+            Some(DetailAuxiliary::ReviewFamilyCopies)
+                if take_primary_release(ui) == Some(super::super::screens::detail_primary_scope(bp, f, model.app_id).key)
+                    && family.as_ref().is_some_and(|detail| {
+                        detail.remedy == Some(FamilyRemedy::ReviewCopies) && detail.review_available
+                    }) && super::super::identity::copy_access_scope(&f.app.state, model.app_id).is_some() =>
+            {
                 // Recheck the current account/connection and copy catalog as
                 // well as this painted intent. The native helper then binds
                 // the short-lived owner/app/visit read-only review; neither
@@ -908,6 +926,98 @@ fn family_primary_remedy(cta: &PrimaryCtaKind, family: Option<&FamilyDetail>) ->
     } else {
         None // In particular, do not confiscate Cancel, Stop or an already-running local game.
     }
+}
+
+#[derive(Clone, Copy, Default)]
+struct DetailPrimaryGesture {
+    frame: u64,
+    visible: Option<Id>,
+    pressed: Option<Id>,
+}
+
+impl DetailPrimaryGesture {
+    fn observe(&mut self, frame: u64, visible: Option<Id>, press: bool,
+        inside: bool, down: bool, release: bool, clicked: bool, activation: bool) -> bool {
+        if frame > self.frame.saturating_add(1) {
+            self.visible = None;
+            self.pressed = None;
+        }
+        // A changed/covered/absent action retires both witnesses, even if the
+        // old action returns before button-up. No re-arm on a held press.
+        if self.pressed != visible { self.pressed = None; }
+        if press {
+            self.pressed = if inside { visible } else { None };
+        }
+        let accepted = if release || clicked {
+            activation && release && clicked && visible.is_some() && self.pressed == visible
+        } else {
+            activation && !down && !press && visible.is_some() && self.visible == visible
+        };
+        if release || !down { self.pressed = None; }
+        self.visible = visible;
+        self.frame = frame;
+        accepted
+    }
+}
+
+fn primary_release_id(ui: &Ui) -> Id {
+    Id::unique(("detail-primary-release", ui.ctx().viewport_id()))
+}
+
+pub(in crate::bigpicture) fn take_primary_release(ui: &Ui) -> Option<Id> {
+    let key = primary_release_id(ui);
+    ui.ctx().data_mut(|d| {
+        let receipt = d.get_temp::<Id>(key);
+        d.remove::<Id>(key);
+        receipt
+    })
+}
+
+fn observe_primary_gesture(ui: &Ui, binding: Option<Id>, rect: Rect, clip: Rect,
+    hit: &super::super::focus::Hit, eligible: bool, controller_eligible: bool) -> bool {
+    let hit_rect = Rect::from_center_size(rect.center(), vec2(
+        rect.width().max(paint::MIN_HIT_TARGET_PX), rect.height().max(paint::MIN_HIT_TARGET_PX)));
+    let visible = if eligible && ui.is_enabled() && primitives::rect_is_finite(hit_rect)
+        && clip.contains_rect(hit_rect) && ui.clip_rect().contains_rect(hit_rect) {
+        binding
+    } else { None };
+    let key = Id::unique(("detail-primary-gesture", ui.ctx().viewport_id()));
+    let (press, inside, down, release) = ui.input(|i| (
+        i.pointer.primary_pressed(),
+        i.pointer.press_origin().or_else(|| i.pointer.interact_pos()).is_some_and(|p| hit_rect.contains(p)),
+        i.pointer.primary_down(), i.pointer.primary_released(),
+    ));
+    let clicked = hit.response.as_ref().is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
+    let frame = ui.ctx().cumulative_frame_nr();
+    ui.ctx().data_mut(|d| {
+        let mut gesture = d.get_temp::<DetailPrimaryGesture>(key).unwrap_or_default();
+        let accepted = gesture.observe(frame, visible, press, inside, down,
+            release, clicked, hit.activated && (clicked || controller_eligible));
+        d.insert_temp(key, gesture);
+        accepted
+    })
+}
+
+#[test]
+fn detail_primary_gesture_keeps_pressed_semantics_and_requires_fresh_controller_view() {
+    let cancel = Id::new("cancel-generation1");
+    let play = Id::new("play-generation1");
+    let later = Id::new("play-generation2");
+    let mut g = DetailPrimaryGesture::default();
+    assert!(!g.observe(1, Some(cancel), false, false, false, false, false, true));
+    assert!(!g.observe(2, Some(cancel), true, true, true, false, false, false));
+    assert!(!g.observe(3, Some(play), false, true, true, false, false, false));
+    assert!(!g.observe(4, Some(cancel), false, true, false, true, true, true));
+    assert!(!g.observe(5, Some(play), false, false, false, false, false, true));
+    assert!(g.observe(6, Some(play), false, false, false, false, false, true));
+    assert!(!g.observe(7, Some(play), true, true, true, false, false, false));
+    assert!(g.observe(8, Some(play), false, true, false, true, true, true));
+    assert!(!g.observe(9, Some(play), true, true, true, false, false, false));
+    assert!(!g.observe(10, None, false, true, true, false, false, false));
+    assert!(!g.observe(11, Some(play), false, true, false, true, true, true));
+    assert!(!g.observe(12, Some(play), true, true, true, false, false, false));
+    assert!(!g.observe(13, Some(later), false, true, false, true, true, true));
+    assert!(!g.observe(16, Some(later), false, false, false, false, false, true));
 }
 
 fn detail_action_header_height(screen: Rect, view: Rect, frame_scale: f32, calibrated: bool) -> f32 {
@@ -1214,45 +1324,72 @@ fn draw_inner_observed(
 
     // 3. One action row: primary CTA, optional Stop, metadata and two icon squares.
     let play_id = detail_play_id(model.app_id);
-    bp.preferred = Some(play_id);
-    if let Some(remedy) = family_primary_remedy(&model.primary_cta, input.family) {
-        let label = match remedy {
-            FamilyRemedy::ReviewCopies => t!("View copies"),
-            FamilyRemedy::ViewStore => t!("Store Page"),
-            FamilyRemedy::NoAction => input.family.map_or(t!("Unavailable"), |family| family.occupancy.as_str()),
-        };
-        // Missing/offline/foreign scope has no actionable primary. Paint its
-        // actual reason without registering a control or artificial focus.
-        let available = match remedy {
-            FamilyRemedy::ReviewCopies => input.family.is_some_and(|detail| detail.review_available),
-            FamilyRemedy::ViewStore => true,
-            FamilyRemedy::NoAction => false,
-        };
-        let hit = if available {
-            Some(primitives::sp_button(ui, &mut bp.focus, play_id, layout.play_btn_rect, clip,
-                Some(icons::INFO), label, SpButtonKind::Neutral, None, s))
-        } else {
-            bp.preferred = None;
+    let remedy = family_primary_remedy(&model.primary_cta, input.family);
+    let scope = input.primary_scope;
+    // Unscoped fixtures test only geometry/intents and never reach dispatch.
+    let fixture = cfg!(test) && scope.is_none();
+    let family_available = match remedy {
+        Some(FamilyRemedy::ReviewCopies) => input.family.is_some_and(|detail| detail.review_available),
+        Some(FamilyRemedy::NoAction) => false,
+        _ => true,
+    };
+    let enabled = family_available && match remedy {
+        Some(_) => scope.is_some() || fixture,
+        None => scope.is_some_and(|scope| scope.actionable) || fixture,
+    } && !gear_owns_input && ui.is_enabled();
+    let binding = scope.map(|scope| Id::unique((scope.key, match remedy {
+        Some(FamilyRemedy::ReviewCopies) => 1u8,
+        Some(FamilyRemedy::ViewStore) => 2,
+        Some(FamilyRemedy::NoAction) => 3,
+        None => 0,
+    })));
+    // A visually disabled CTA is not a focus candidate; use the actual
+    // available Manage square and do not consume A in the custom registry.
+    bp.preferred = Some(if enabled { play_id } else { detail_gear_id(model.app_id) });
+    if !enabled && bp.focus.current == Some(play_id) { bp.focus.current = bp.preferred; }
+    let mut inert_focus = super::super::focus::Focus::default();
+    let focus = if enabled { &mut bp.focus } else { &mut inert_focus };
+    let hit = ui.add_enabled_ui(enabled, |ui| {
+        if !family_available {
+            // Missing/offline/foreign scope has no actionable primary. Paint
+            // its actual reason without registering any hit or focus target.
             let rect = layout.play_btn_rect;
             let p = ui.painter().with_clip_rect(rect.intersect(clip));
             let reason = input.family.map_or(t!("Unavailable"), |detail| detail.occupancy.as_str());
             paint::line(&p, rect.center(), Align2::CENTER_CENTER, reason,
                 w::font_medium(15.0 * s), SpPalette::GREYNEUTRAL_11, (rect.width() - 8.0 * s).max(1.0));
-            None
-        };
-        if available && hit.is_some_and(|hit| hit.activated) && action.is_none()
-            && auxiliary.is_none() && !bp.focus.moved
-        {
-            match remedy {
-                FamilyRemedy::ReviewCopies => auxiliary = Some(DetailAuxiliary::ReviewFamilyCopies),
-                FamilyRemedy::ViewStore => action = Some(GameDetailAction::OpenStorePage),
-                FamilyRemedy::NoAction => {}
-            }
+            super::super::focus::Hit { focused: false, activated: false, glow: 0.0, response: None }
+        } else if let Some(remedy) = remedy {
+            let label = match remedy {
+                FamilyRemedy::ReviewCopies => t!("View copies"),
+                FamilyRemedy::ViewStore => t!("Store Page"),
+                FamilyRemedy::NoAction => input.family.map_or(t!("Unavailable"), |family| family.occupancy.as_str()),
+            };
+            primitives::sp_button(ui, focus, play_id, layout.play_btn_rect, clip,
+                Some(icons::INFO), label, SpButtonKind::Neutral, None, s)
+        } else {
+            paint_model_cta(ui, focus, play_id, layout.play_btn_rect, clip, model, style, &prepared.cta)
         }
+    }).inner;
+    let _ = take_primary_release(ui);
+    let accepted = if fixture {
+        enabled && hit.activated
     } else {
-        let hit = paint_model_cta(ui, &mut bp.focus, play_id, layout.play_btn_rect, clip, model, style, &prepared.cta);
-        if hit.activated && action.is_none() && auxiliary.is_none() {
-            action = Some(GameDetailAction::PrimaryCta);
+        observe_primary_gesture(ui, binding, layout.play_btn_rect, clip, &hit,
+            enabled && ui.is_visible() && ui.opacity() >= 0.99, !bp.focus.moved)
+    };
+    if accepted && action.is_none() && auxiliary.is_none()
+        && (remedy.is_none() || !bp.focus.moved)
+    {
+        if let Some(scope) = scope {
+            let receipt_key = primary_release_id(ui);
+            ui.ctx().data_mut(|d| d.insert_temp(receipt_key, scope.key));
+        }
+        match remedy {
+            Some(FamilyRemedy::ReviewCopies) => auxiliary = Some(DetailAuxiliary::ReviewFamilyCopies),
+            Some(FamilyRemedy::ViewStore) => action = Some(GameDetailAction::OpenStorePage),
+            Some(FamilyRemedy::NoAction) => {}
+            None => action = Some(GameDetailAction::PrimaryCta),
         }
     }
 
@@ -3075,7 +3212,7 @@ fn draw_activity_tab(
     // Register all model-provided posts in page coordinates, including those outside today's clip.
     // Focus::item clips pointer interaction only; Page scrolling then reveals the focused row.
     let mut timeline:Vec<_>=model.activities.iter().map(|item| {
-        let time=item.open_news_index.and_then(|idx|social.and_then(|s|s.news_times.get(&idx))).filter(|(title,_)|title==&item.title).map(|(_,t)|*t);
+        let time = item.event_time;
         (false,item,time,None::<&str>,None)
     }).chain(social.into_iter().flat_map(|s|s.activity.iter()).map(|r|(true,&r.item,Some(r.time),r.avatar.as_deref(),r.inline_game_at))).collect();
     if social.is_some(){
@@ -3088,11 +3225,11 @@ fn draw_activity_tab(
     let now=activity_now();
     for (idx, (from_friend,item,time,avatar,inline_game_at)) in timeline.into_iter().enumerate() {
         if let Some(u) = demo_unit {
-            let id = item.open_news_index.map(|_| Id::unique(("bp-steam-detail-activity-post",model.app_id,idx)));
+            let id = item.open_news_index.and_then(|_| item.news_focus_id(model.app_id, idx));
             let context = super::gap14::activity_context(&item.subtitle, id.is_some(), &mut previous_news);
             let (h, open) = super::gap14::activity_entry(bp, ui, Rect::from_min_size(pos2(left,y),area.size()),
                 clip, &item.title, context, id, item.image.as_deref(), u);
-            if open && action.is_none() { action = item.open_news_index.map(GameDetailAction::OpenNewsPost); }
+            if open && id.is_some() && action.is_none() { action = item.open_news_index.map(GameDetailAction::OpenNewsPost); }
             y += h;
             continue;
         }
@@ -3106,12 +3243,12 @@ fn draw_activity_tab(
             }
             last_native_date=sub.map(str::to_owned);
         }
-        if let Some(news_idx) = item.open_news_index {
+        if let (Some(news_idx), Some(news_focus)) = (item.open_news_index, item.news_focus_id(model.app_id, idx)) {
             if gap2 && let Some(url) = item.image.as_deref().filter(|url| !url.is_empty()) {
                 let card_w = (width * (2.0 / 3.0)).min(620.0 * s);
                 let h = card_w * (9.0 / 16.0) + if sub.is_some() { 54.0 } else { 36.0 } * s;
                 let r = Rect::from_min_size(pos2(left, y), vec2(card_w, h));
-                if gap2_card(bp, ui, r, clip, Id::unique(("bp-steam-detail-activity-post", model.app_id, idx)),
+                if gap2_card(bp, ui, r, clip, news_focus,
                     &item.title, sub, icons::IMAGE, Some(url), s) && action.is_none() {
                     action = Some(GameDetailAction::OpenNewsPost(news_idx));
                 }
@@ -3123,7 +3260,7 @@ fn draw_activity_tab(
                 let card_rect = Rect::from_min_size(pos2(left, y), vec2(width, card_h));
                 let hit = bp.focus.item(
                     ui,
-                    Id::unique(("bp-steam-detail-activity-post", model.app_id, idx)),
+                    news_focus,
                     card_rect,
                     clip,
                     super::super::focus::Place::Page,
@@ -3165,7 +3302,7 @@ fn draw_activity_tab(
             let hit = primitives::sp_row_action(
                 ui,
                 &mut bp.focus,
-                Id::unique(("bp-steam-detail-activity-post", model.app_id, idx)),
+                news_focus,
                 Rect::from_min_size(pos2(left, y), vec2(width, h)),
                 clip,
                 &item.title,
@@ -4352,7 +4489,7 @@ mod tests {
         model.friends_playing.clear();
         model.full_game = None;
         let item = DetailActivityItem { title: "Article".into(), subtitle: String::new(),
-            open_news_index: Some(13), image: None };
+            open_news_index: Some(13), news_focus: None, event_time: None, image: None };
         model.activities = vec![item; 12];
         let id = Id::unique(("bp-steam-detail-activity-post",model.app_id,11usize));
         let mut bp = BigPicture::default();
@@ -4463,7 +4600,7 @@ mod tests {
         model.achievements_unlocked = 1;
         model.achievements_total = 2;
         model.activities = vec![DetailActivityItem {
-            title: "Old activity fixture".into(), subtitle: String::new(), open_news_index: None, image: None,
+            title: "Old activity fixture".into(), subtitle: String::new(), open_news_index: None, news_focus: None, event_time: None, image: None,
         }];
         let (tabs, compact) = crate::builtin::with_language(i18n::Lang::SimplifiedChinese, || {
             let tabs = detail_tab_items(&model, true);
@@ -4609,7 +4746,7 @@ mod tests {
                     glyph_family: GlyphFamily::SteamDeck, logo_anchor: None,
                     interface_high_contrast: Some(false), steam_launcher: true,
                     standard_text_scale: false, steam_art: None,
-                    store_shots: Vec::new(), social: None, share: None, family: None,
+                    store_shots: Vec::new(), social: None, share: None, family: None, primary_scope: None,
                 }, &model).1;
                 let rect = ui.ctx().read_response(target.id()).expect("single real pinned tab").interact_rect;
                 assert!(rect.is_positive() && rect.top() >= view.top() && rect.bottom() <= view.bottom());
@@ -4838,7 +4975,7 @@ mod tests {
                     glyph_family: GlyphFamily::SteamDeck, logo_anchor: None,
                     interface_high_contrast: Some(false), steam_launcher: true,
                     standard_text_scale: true, steam_art: None, store_shots: Vec::new(),
-                    social: Some(&social), share: None, family: None,
+                    social: Some(&social), share: None, family: None, primary_scope: None,
                 }, &model);
                 let page = Page::Game(model.app_id);
                 let g = detail_reveal(ui.ctx(), &page, bp.page_focus_epoch).expect("actual current native Detail paint");
@@ -4929,7 +5066,7 @@ mod tests {
                 view, top: view.top() - 490.0, scale: 1.8, lb: false, rb: false, start: false,
                 glyph_family: GlyphFamily::SteamDeck, logo_anchor: None,
                 interface_high_contrast: Some(false), steam_launcher: true,
-                standard_text_scale: true, steam_art: None, store_shots: Vec::new(), social: None, share: None, family: None,
+                standard_text_scale: true, steam_art: None, store_shots: Vec::new(), social: None, share: None, family: None, primary_scope: None,
             }, &model);
             assert_eq!(ui.clip_rect(), screen, "the foreground clip must not leak to the caller");
             let hit = ui.ctx().read_response(detail_play_id(model.app_id)).unwrap();
@@ -4987,7 +5124,7 @@ mod tests {
                 view, top: view.top(), scale: 1.8, lb: false, rb: false, start: false,
                 glyph_family: GlyphFamily::SteamDeck, logo_anchor: None,
                 interface_high_contrast: Some(false), steam_launcher: true,
-                standard_text_scale: true, steam_art: None, store_shots: Vec::new(), social: None, share: None, family: None,
+                standard_text_scale: true, steam_art: None, store_shots: Vec::new(), social: None, share: None, family: None, primary_scope: None,
             }, &model);
             let play = ui.ctx().read_response(detail_play_id(model.app_id)).unwrap().interact_rect;
             let ctrl = ui.ctx().read_response(detail_controller_id(model.app_id)).unwrap().interact_rect;
@@ -5015,7 +5152,7 @@ mod tests {
                 view, top: view.top() - 240.0, scale: 1.8, lb: false, rb: false, start: false,
                 glyph_family: GlyphFamily::SteamDeck, logo_anchor: None,
                 interface_high_contrast: Some(false), steam_launcher: true,
-                standard_text_scale: true, steam_art: None, store_shots: Vec::new(), social: None, share: None, family: None,
+                standard_text_scale: true, steam_art: None, store_shots: Vec::new(), social: None, share: None, family: None, primary_scope: None,
             }, &model);
         });
         out_scrolled.textures_delta.clear();
@@ -6090,7 +6227,7 @@ mod tests {
             activities: vec![DetailActivityItem {
                 title: "Balance Update 1.38".into(),
                 subtitle: "Update · Yesterday".into(),
-                open_news_index: Some(0),
+                open_news_index: Some(0), news_focus: None, event_time: None,
                 image: None,
             }],
             has_media_page: true,
@@ -6174,7 +6311,7 @@ mod tests {
                         glyph_family: GlyphFamily::SteamDeck,
                         logo_anchor: None,
                         interface_high_contrast: None,
-                        steam_launcher: false, standard_text_scale: false, steam_art: None, store_shots: Vec::new(), social: None, share: None, family: None,
+                        steam_launcher: false, standard_text_scale: false, steam_art: None, store_shots: Vec::new(), social: None, share: None, family: None, primary_scope: None,
                     },
                     model,
                 );
@@ -6481,7 +6618,7 @@ mod tests {
                     view, top: view.top(), scale: 1.0, lb: false, rb: false, start: false,
                     glyph_family: GlyphFamily::SteamDeck, logo_anchor: None,
                     interface_high_contrast: Some(false), steam_launcher: true, standard_text_scale: true,
-                    steam_art: None, store_shots: Vec::new(), social: None, share: None, family: Some(&evidence),
+                    steam_art: None, store_shots: Vec::new(), social: None, share: None, family: Some(&evidence), primary_scope: None,
                 }, &model, None, None);
                 result = (action, auxiliary);
                 let blocked = remedy == Some(FamilyRemedy::NoAction)
@@ -6789,7 +6926,7 @@ mod tests {
                     glyph_family: GlyphFamily::SteamDeck,
                     logo_anchor: None,
                     interface_high_contrast: None,
-                    steam_launcher: false, standard_text_scale: false, steam_art: None, store_shots: Vec::new(), social: None, share: None, family: None,
+                    steam_launcher: false, standard_text_scale: false, steam_art: None, store_shots: Vec::new(), social: None, share: None, family: None, primary_scope: None,
                 }, &model).1;
             });
             out.textures_delta.clear();
@@ -7037,7 +7174,7 @@ mod tests {
         model.activities = vec![DetailActivityItem {
             title: "Official Anniversary Patch".into(),
             subtitle: "2024-03-16".into(),
-            open_news_index: Some(0),
+            open_news_index: Some(0), news_focus: None, event_time: None,
             image: None,
         }];
         let friend = |name: &str, mins| Re5Friend { name: name.into(), avatar: None, recent_minutes: mins };
@@ -7062,6 +7199,7 @@ mod tests {
                     standard_text_scale: true, steam_art: None,
                     store_shots: Vec::new(), social: Some(&social),
                     share: Some(&mut open_share), family: Some(&FamilyDetail { source: "Fixture source".into(), occupancy: "1/1".into(), remedy: None, needs_family: true, review_available: false }),
+                    primary_scope: None,
                 }, &model);
             });
             out.textures_delta.clear();
@@ -7079,4 +7217,13 @@ mod tests {
         assert_eq!(step(Some(Dir::Down)), Some(Id::unique(("bp-steam-detail-activity-news", model.app_id))));
         assert_eq!(step(Some(Dir::Down)), Some(Id::unique(("bp-steam-detail-activity-post", model.app_id, 0usize))));
     }
+}
+
+#[test]
+fn detail_news_focus_survives_insert_and_never_targets_new_ordinal() {
+    let id = Id::unique(("bp-detail-publisher-news", 42u64, 3u64, "fixture-gid"));
+    let row = DetailActivityItem { title: "Synthetic".into(), subtitle: String::new(), open_news_index: Some(7), news_focus: Some(id), event_time: None, image: None };
+    assert_eq!(row.news_focus_id(19, 1), row.news_focus_id(19, 4));
+    let other = DetailActivityItem { news_focus: Some(Id::unique(("bp-detail-publisher-news", 42u64, 3u64, "other-gid"))), event_time: None, ..row.clone() };
+    assert_ne!(row.news_focus_id(19, 1), other.news_focus_id(19, 1));
 }

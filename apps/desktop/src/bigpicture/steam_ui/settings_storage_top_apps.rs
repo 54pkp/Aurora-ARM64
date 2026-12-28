@@ -82,6 +82,16 @@ fn distinct_copies(entry: &StorageEntry) -> Vec<&CachedCopy> {
     by_library_app.into_values().flatten().collect()
 }
 
+pub(super) fn unambiguous_copy(entry: &StorageEntry, app_id: AppId) -> Option<&CachedCopy> {
+    let mut rows = entry.cached_copies.iter().filter(|copy| copy.app_id == app_id);
+    let first = rows.next()?;
+    if app_id == 0 || first.install_dir.as_os_str().is_empty() { return None; }
+    rows.try_fold(first, |a, b| {
+        (a.install_dir == b.install_dir && a.base_bytes == b.base_bytes)
+            .then_some(if a.name <= b.name { a } else { b })
+    })
+}
+
 pub(super) fn detail_games(entry: &StorageEntry) -> (Vec<super::storage_details::GameLine>, usize) {
     let copies = distinct_copies(entry);
     let omitted = entry.cached_copies.len().saturating_sub(copies.len());

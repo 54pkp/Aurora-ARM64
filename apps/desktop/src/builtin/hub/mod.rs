@@ -337,6 +337,71 @@ pub(crate) fn native_reader_owner(state: &State) -> Option<(SteamId, u64)> {
 
 type ReaderFocus<'a> = &'a mut dyn FnMut(&Ui, &egui::Response) -> bool;
 
+/// A frame's choices are owned by one login, app and reader visit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ReaderVisit {
+    pub(crate) app: AppId,
+    pub(crate) generation: u64,
+    pub(crate) token: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ReaderSource { Pointer, Confirm }
+
+#[derive(Clone, Copy)]
+struct ReaderHit {
+    source: ReaderSource,
+    anchor: Option<egui::Id>,
+}
+
+enum GuideAction {
+    EditSearch, SubmitSearch, CancelSearch, Sort(u32), Days(u32),
+    Category(&'static str), Language, Page(u32), Retry,
+}
+
+enum ReaderAction {
+    Route(View),
+    Guide { entry: Box<FileEntry>, ticket: ReaderTicket },
+    Filter(GuideAction),
+}
+
+pub(crate) struct ReaderChoice {
+    visit: ReaderVisit,
+    hit: ReaderHit,
+    action: ReaderAction,
+}
+
+fn reader_offer(choice: &mut Option<ReaderChoice>, visit: ReaderVisit, hit: ReaderHit, action: ReaderAction) {
+    if choice.as_ref().is_none_or(|old| old.hit.source < hit.source) {
+        *choice = Some(ReaderChoice { visit, hit, action });
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct ReaderUpdate {
+    pub(crate) focus: Option<Option<egui::Id>>,
+    pub(crate) show_osk: bool,
+    pub(crate) retire_requests: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReaderLoad { Pending, Observed, Expired }
+
+impl ReaderLoad {
+    fn accept_at(&mut self, elapsed: std::time::Duration) -> bool {
+        if *self == Self::Pending && elapsed >= std::time::Duration::from_secs(15) {
+            *self = Self::Expired;
+        }
+        *self != Self::Expired
+    }
+}
+
+struct GuideEdit {
+    app: AppId,
+    anchor: Option<egui::Id>,
+    focus_field: bool,
+}
+
 /// What a view needs from the app while it draws; commands, actions and
 /// pages to open are collected and handed over afterwards.
 pub struct Io<'a> {
@@ -347,27 +412,68 @@ pub struct Io<'a> {
     /// Drawn inside an overlay window (narrower, no app navigation).
     pub overlay: bool,
     native_app: Option<AppId>,
+    reader_visit: Option<ReaderVisit>,
+    reader_hit: Option<ReaderHit>,
+    reader_choice: Option<ReaderChoice>,
     focus: Option<ReaderFocus<'a>>,
 }
 
 impl<'a> Io<'a> {
     pub fn new(state: &'a State, overlay: bool) -> Self {
         Self { state, cmds: Vec::new(), actions: Vec::new(), open: Vec::new(), overlay,
-            native_app: None, focus: None }
+            native_app: None, reader_visit: None, reader_hit: None, reader_choice: None, focus: None }
     }
-    pub(crate) fn new_reader(state: &'a State, app: AppId, focus: ReaderFocus<'a>) -> Self {
-        Self { native_app: Some(app), focus: Some(focus), .. Self::new(state, false) }
+
+    pub(crate) fn new_reader(state: &'a State, visit: ReaderVisit, focus: ReaderFocus<'a>) -> Self {
+        Self { native_app: Some(visit.app), reader_visit: Some(visit), focus: Some(focus), ..Self::new(state, false) }
     }
+
+    pub(crate) fn finish_reader(self, visit: ReaderVisit) -> (Vec<Command>, Option<ReaderChoice>) {
+        if self.reader_visit != Some(visit) { return (Vec::new(), None); }
+        (self.cmds, self.reader_choice)
+    }
+
     fn native(&self) -> bool { self.native_app.is_some() }
+
+    fn hit(&mut self, ui: &Ui, response: &egui::Response) -> Option<ReaderHit> {
+        if !ui.is_enabled() || !response.enabled() { return None; }
+        let confirm = self.focus.as_mut().is_some_and(|hit| hit(ui, response));
+        let source = if confirm { ReaderSource::Confirm }
+            else if response.clicked() { ReaderSource::Pointer }
+            else { return None };
+        Some(ReaderHit { source, anchor: Some(response.id) })
+    }
+
     fn activate(&mut self, ui: &Ui, response: egui::Response) -> bool {
-        let confirm = self.focus.as_mut().is_some_and(|hit| hit(ui, &response));
-        response.clicked() || confirm
+        self.reader_hit = self.hit(ui, &response);
+        self.reader_hit.is_some()
+    }
+
+    fn offer_reader(&mut self, hit: ReaderHit, action: ReaderAction) {
+        if let Some(visit) = self.reader_visit {
+            reader_offer(&mut self.reader_choice, visit, hit, action);
+        }
+    }
+
+    fn guide_control(&mut self, ui: &Ui, response: egui::Response, action: GuideAction) {
+        if let Some(hit) = self.hit(ui, &response) {
+            self.offer_reader(hit, ReaderAction::Filter(action));
+        }
+    }
+
+    fn guide_key(&mut self, action: GuideAction) {
+        self.offer_reader(ReaderHit { source: ReaderSource::Confirm, anchor: None }, ReaderAction::Filter(action));
     }
     fn send(&mut self, c: Command) {
         self.cmds.push(c);
     }
     fn go(&mut self, v: View) {
-        self.open.push(v);
+        if self.native() {
+            let hit = self.reader_hit.take().unwrap_or(ReaderHit { source: ReaderSource::Pointer, anchor: None });
+            self.offer_reader(hit, ReaderAction::Route(v));
+        } else {
+            self.open.push(v);
+        }
     }
     fn lang(&self) -> String {
         i18n::language().steam_name().to_string()
@@ -384,6 +490,20 @@ struct ListState {
     page: u32,
     tags: BTreeSet<String>,
     my_language: bool,
+}
+
+fn guide_entry_matches(app: AppId, entry: &FileEntry) -> bool {
+    app != 0 && entry.app_id == app && entry.creator != 0 && entry.id != 0 && !entry.mature
+}
+
+impl ListState {
+    fn commit_search(&mut self) -> bool {
+        let query = self.search.trim();
+        if self.submitted == query { return false; }
+        self.submitted = query.to_owned();
+        self.page = 1;
+        true
+    }
 }
 
 impl Default for ListState {
@@ -421,8 +541,10 @@ pub struct HubView {
     user_filters: HashMap<(SteamId, FileKind), hub::UserFilter>,
     /// The search in that page's game menu.
     user_game_search: String,
-    reader_slots: HashMap<u8, (ReaderTicket, std::time::Instant, bool)>,
+    reader_slots: HashMap<u8, (ReaderTicket, std::time::Instant, ReaderLoad)>,
     native_guide: Option<FileEntry>,
+    native_returns: Vec<(Option<egui::Id>, Option<FileEntry>)>,
+    guide_edit: Option<GuideEdit>,
 }
 
 impl HubView {
@@ -437,6 +559,10 @@ impl HubView {
         }
         if reset {
             self.stack.clear();
+            self.native_returns.clear();
+            self.native_guide = None;
+            self.guide_edit = None;
+            self.reader_slots.clear();
         }
         if self.stack.last() != Some(&v) {
             self.stack.push(v);
@@ -470,28 +596,150 @@ impl HubView {
         }) {
             let attempt = READER_ATTEMPT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let t = ReaderTicket { owner, login_generation, app, language: lang, attempt, target };
-            self.reader_slots.insert(slot, (t.clone(), std::time::Instant::now(), false));
+            self.reader_slots.insert(slot, (t.clone(), std::time::Instant::now(), ReaderLoad::Pending));
             io.send(Command::Hub(Request::Reader(t)));
         }
-        let (ticket, since, expired) = self.reader_slots.get_mut(&slot)?;
-        if !*expired && since.elapsed() < std::time::Duration::from_secs(15) {
-            return io.state.hub.reader(ticket).cloned();
+        let (ticket, since, status) = self.reader_slots.get_mut(&slot)?;
+        if !status.accept_at(since.elapsed()) {
+            return Some(Err("The community request timed out.".into()));
         }
-        // Cache hits already observed on screen stay usable; a locally timed-out
-        // attempt is never allowed to reappear after its retry/error surface.
-        if !*expired {
-            if let Some(result) = io.state.hub.reader(ticket) { return Some(result.clone()); }
-            *expired = true;
+        if let Some(result) = io.state.hub.reader(ticket) {
+            *status = ReaderLoad::Observed;
+            return Some(result.clone());
         }
-        Some(Err("The community request timed out.".into()))
+        if *status == ReaderLoad::Observed {
+            *status = ReaderLoad::Expired;
+            return Some(Err("The community request timed out.".into()));
+        }
+        None
     }
 
-    fn open_guide(&mut self, io: &mut Io, entry: &FileEntry) {
+    pub(crate) fn retire_reader_commands(&mut self, commands: &[Command]) {
+        self.reader_slots.retain(|_, (ticket, _, _)| {
+            !commands.iter().any(|command| matches!(command, Command::Hub(Request::Reader(queued)) if queued == ticket))
+        });
+    }
+
+    fn open_guide(&self, io: &mut Io, entry: &FileEntry, hit: ReaderHit) {
         if let Some(app) = io.native_app {
-            if entry.app_id != app || entry.creator == 0 || entry.id == 0 || entry.mature { return; }
-            self.native_guide = Some(entry.clone());
+            if let Some((ticket, _, ReaderLoad::Observed)) = self.reader_slots.get(&0)
+                && guide_entry_matches(app, entry)
+            {
+                io.offer_reader(hit, ReaderAction::Guide { entry: Box::new(entry.clone()), ticket: ticket.clone() });
+            }
+        } else {
+            io.go(View::Item(entry.id));
         }
-        io.go(View::Item(entry.id));
+    }
+
+    pub(crate) fn apply_reader_choice(
+        &mut self, visit: ReaderVisit, choice: ReaderChoice, allows: impl FnOnce(&View) -> bool,
+    ) -> ReaderUpdate {
+        let mut out = ReaderUpdate::default();
+        if choice.visit != visit { return out; }
+        match choice.action {
+            ReaderAction::Filter(action) if self.current() == Some(&View::Guides(visit.app)) => {
+                return self.apply_guide_action(visit.app, action, choice.hit);
+            }
+            action if self.guide_edit.is_none() => {
+                let (view, selected) = match action {
+                    ReaderAction::Guide { entry, ticket }
+                        if self.current() == Some(&View::Guides(visit.app))
+                            && guide_entry_matches(visit.app, &entry)
+                            && ticket.app == visit.app && ticket.login_generation == visit.generation
+                            && self.reader_slots.get(&0).is_some_and(|(active, _, status)| *status == ReaderLoad::Observed && *active == ticket) =>
+                    {
+                        (View::Item(entry.id), Some(*entry))
+                    }
+                    ReaderAction::Route(view) if !matches!(view, View::Item(_)) => (view, None),
+                    _ => return out,
+                };
+                if self.current() != Some(&view) && allows(&view) {
+                    // Commit the chosen file record and its derived route together.
+                    let previous = std::mem::replace(&mut self.native_guide, selected);
+                    self.native_returns.push((choice.hit.anchor, previous));
+                    self.open(view, false);
+                    self.reader_slots.clear();
+                    out.focus = Some(None);
+                    out.retire_requests = true;
+                }
+            }
+            _ => {}
+        }
+        out
+    }
+
+    fn apply_guide_action(&mut self, app: AppId, action: GuideAction, hit: ReaderHit) -> ReaderUpdate {
+        let mut out = ReaderUpdate::default();
+        if self.guide_edit.is_some() {
+            if matches!(action, GuideAction::SubmitSearch | GuideAction::CancelSearch)
+                && let Some(edit) = self.guide_edit.take()
+            {
+                let l = self.lists.entry((edit.app, HubTab::Guides)).or_default();
+                if matches!(action, GuideAction::SubmitSearch) && l.commit_search() {
+                    self.reader_slots.remove(&0);
+                    out.retire_requests = true;
+                } else {
+                    l.search.clone_from(&l.submitted);
+                }
+                out.focus = Some(edit.anchor);
+            }
+            return out;
+        }
+        let l = self.lists.entry((app, HubTab::Guides)).or_default();
+        let changed = match action {
+            GuideAction::EditSearch => {
+                l.search.clone_from(&l.submitted);
+                self.guide_edit = Some(GuideEdit { app, anchor: hit.anchor, focus_field: true });
+                out.show_osk = hit.source == ReaderSource::Confirm;
+                out.focus = Some(hit.anchor);
+                false
+            }
+            GuideAction::Sort(sort) if l.sort != sort => { l.sort = sort; l.page = 1; true }
+            GuideAction::Days(days) if l.days != days => { l.days = days; l.page = 1; true }
+            GuideAction::Category(tag) => {
+                if !l.tags.remove(tag) { l.tags.insert(tag.to_owned()); }
+                l.page = 1;
+                true
+            }
+            GuideAction::Language => { l.my_language = !l.my_language; l.page = 1; true }
+            GuideAction::Page(page) if l.page != page => { l.page = page; true }
+            GuideAction::Retry => true,
+            _ => false,
+        };
+        if changed {
+            self.reader_slots.remove(&0);
+            out.retire_requests = true;
+        }
+        out
+    }
+
+    pub(crate) fn reader_is_editing(&self) -> bool { self.guide_edit.is_some() }
+
+    pub(crate) fn reader_search_draft(&mut self) -> Option<&mut String> {
+        let app = self.guide_edit.as_ref()?.app;
+        Some(&mut self.lists.entry((app, HubTab::Guides)).or_default().search)
+    }
+
+    pub(crate) fn reader_search_refocus(&mut self) {
+        if let Some(edit) = &mut self.guide_edit { edit.focus_field = true; }
+    }
+
+    pub(crate) fn reader_search_submit(&mut self) -> ReaderUpdate {
+        let Some(app) = self.guide_edit.as_ref().map(|e| e.app) else { return ReaderUpdate::default() };
+        self.apply_guide_action(app, GuideAction::SubmitSearch, ReaderHit { source: ReaderSource::Confirm, anchor: None })
+    }
+
+    pub(crate) fn reader_back(&mut self) -> Option<Option<egui::Id>> {
+        if let Some(app) = self.guide_edit.as_ref().map(|e| e.app) {
+            return self.apply_guide_action(app, GuideAction::CancelSearch, ReaderHit { source: ReaderSource::Confirm, anchor: None }).focus;
+        }
+        let (anchor, previous) = self.native_returns.pop()?;
+        self.stack.pop();
+        self.native_guide = previous;
+        self.reader_slots.clear();
+        self.scroll_to = None;
+        Some(anchor)
     }
 
     /// Send a request once (until `retry`).
@@ -673,13 +921,16 @@ impl HubView {
                 for tab in HubTab::ALL {
                     if io.native() && !matches!(tab, HubTab::All | HubTab::Discussions | HubTab::Guides) { continue; }
                     let hit = w::nav_tab(ui, t, &tab.label(), tab == active, 34.0);
-                    if tab != active && io.activate(ui, hit) {
-                        io.go(match tab {
+                    let picked = io.hit(ui, &hit);
+                    if let Some(picked) = picked.filter(|_| tab != active) {
+                        let view = match tab {
                             HubTab::Discussions => View::Forum { app, forum: String::new() },
                             HubTab::Guides => View::Guides(app),
                             HubTab::Workshop => View::Page("workshop".into(), Some(app.to_string())),
                             tab => View::Hub { app, tab },
-                        });
+                        };
+                        if io.native() { io.offer_reader(picked, ReaderAction::Route(view)); }
+                        else { io.go(view); }
                     }
                 }
             });
@@ -954,6 +1205,128 @@ fn file_query(app: AppId, kind: FileKind, l: &ListState, per_page: u32, page: u3
 #[cfg(test)]
 mod tests {
     use super::*;
+
+
+    fn guide_fixture(app: AppId, generation: u64, attempt: u64) -> ReaderTicket {
+        ReaderTicket {
+            owner: 9, login_generation: generation, app, language: "english".into(), attempt,
+            target: ReaderTarget::Guides(file_query(app, FileKind::Guides, &ListState::default(), 20, 1, "english".into())),
+        }
+    }
+
+    fn mock_choice(
+        visit: ReaderVisit, ticket: ReaderTicket, id: u64, source: ReaderSource, anchor: egui::Id,
+    ) -> ReaderChoice {
+        let entry = FileEntry { id, app_id: visit.app, creator: 73, ..FileEntry::default() };
+        ReaderChoice {
+            visit, hit: ReaderHit { source, anchor: Some(anchor) },
+            action: ReaderAction::Guide { entry: Box::new(entry), ticket },
+        }
+    }
+
+    #[test]
+    fn w16_guide_colliding_input_commits_one_matching_file_and_returns_to_its_card() {
+        let visit = ReaderVisit { app: 42, generation: 10, token: 3 };
+        let ticket = guide_fixture(visit.app, visit.generation, 12);
+        let controller_card = egui::Id::new("controller-card");
+        let touch_card = egui::Id::new("touch-card");
+        for flip in [false, true] {
+            let mut hub = HubView::default();
+            hub.open(View::Guides(visit.app), true);
+            hub.reader_slots.insert(0, (ticket.clone(), std::time::Instant::now(), ReaderLoad::Observed));
+            let mut selected = None;
+            let mut choices = [
+                mock_choice(visit, ticket.clone(), 1001, ReaderSource::Confirm, controller_card),
+                mock_choice(visit, ticket.clone(), 1002, ReaderSource::Pointer, touch_card),
+            ];
+            if flip { choices.reverse(); }
+            for candidate in choices {
+                reader_offer(&mut selected, candidate.visit, candidate.hit, candidate.action);
+            }
+            let update = hub.apply_reader_choice(visit, selected.take().unwrap(), |_| true);
+            assert!(update.retire_requests);
+            assert!(selected.is_none());
+            assert_eq!(hub.current(), Some(&View::Item(1001)));
+            assert_eq!(hub.native_guide.as_ref().map(|entry| (entry.id, entry.creator)), Some((1001, 73)));
+            assert_eq!(hub.reader_back(), Some(Some(controller_card)));
+            assert_eq!(hub.current(), Some(&View::Guides(visit.app)));
+            assert!(hub.native_guide.is_none());
+            assert_eq!(hub.reader_back(), None);
+        }
+    }
+
+    #[test]
+    fn w16_guide_old_selection_wrong_route_and_unobserved_ticket_cannot_open() {
+        let visit = ReaderVisit { app: 42, generation: 10, token: 3 };
+        let old_visit = ReaderVisit { token: 2, ..visit };
+        let old = guide_fixture(42, 10, 12);
+        let current = guide_fixture(42, 10, 13);
+        let anchor = egui::Id::new("synthetic-card");
+        let mut hub = HubView::default();
+        hub.open(View::Guides(visit.app), true);
+        hub.reader_slots.insert(0, (current.clone(), std::time::Instant::now(), ReaderLoad::Observed));
+        for choice in [
+            mock_choice(old_visit, current.clone(), 1, ReaderSource::Confirm, anchor),
+            mock_choice(visit, old, 1, ReaderSource::Confirm, anchor),
+            ReaderChoice {
+                visit,
+                hit: ReaderHit { source: ReaderSource::Confirm, anchor: Some(anchor) },
+                action: ReaderAction::Route(View::Item(1)),
+            },
+        ] {
+            let update = hub.apply_reader_choice(visit, choice, |_| true);
+            assert!(!update.retire_requests);
+            assert_eq!(hub.current(), Some(&View::Guides(visit.app)));
+            assert!(hub.native_guide.is_none());
+        }
+        hub.reader_slots.insert(0, (current.clone(), std::time::Instant::now(), ReaderLoad::Pending));
+        let choice = mock_choice(visit, current, 1, ReaderSource::Confirm, anchor);
+        assert!(!hub.apply_reader_choice(visit, choice, |_| true).retire_requests);
+        assert_eq!(hub.current(), Some(&View::Guides(visit.app)));
+    }
+
+    #[test]
+    fn w16_guide_draft_cancel_submit_toggle_and_retry_are_distinct() {
+        let app = 42;
+        let visit = ReaderVisit { app, generation: 10, token: 3 };
+        let mut hub = HubView::default();
+        hub.open(View::Guides(app), true);
+        hub.lists.entry((app, HubTab::Guides)).or_default().page = 3;
+        let anchor = egui::Id::new("synthetic-search");
+        let hit = ReaderHit { source: ReaderSource::Confirm, anchor: Some(anchor) };
+        let ticket = guide_fixture(app, visit.generation, 12);
+        hub.reader_slots.insert(0, (ticket.clone(), std::time::Instant::now(), ReaderLoad::Observed));
+        assert!(hub.apply_guide_action(app, GuideAction::EditSearch, hit).show_osk);
+        hub.reader_search_draft().unwrap().push_str(" draft   ");
+        assert!(hub.lists[&(app, HubTab::Guides)].submitted.is_empty());
+        assert_eq!(hub.lists[&(app, HubTab::Guides)].page, 3);
+        assert_eq!(hub.reader_back(), Some(Some(anchor)));
+        assert_eq!(hub.reader_slots[&0].0, ticket);
+        assert!(hub.lists[&(app, HubTab::Guides)].search.is_empty());
+        hub.apply_guide_action(app, GuideAction::EditSearch, hit);
+        hub.reader_search_draft().unwrap().push_str("   fixture   ");
+        assert_eq!(hub.reader_search_submit().focus, Some(Some(anchor)));
+        assert_eq!(hub.lists[&(app, HubTab::Guides)].submitted, "fixture");
+        assert_eq!(hub.lists[&(app, HubTab::Guides)].page, 1);
+        assert!(!hub.reader_slots.contains_key(&0));
+        hub.apply_guide_action(app, GuideAction::Category("Workshop"), hit);
+        hub.apply_guide_action(app, GuideAction::Language, hit);
+        assert!(hub.lists[&(app, HubTab::Guides)].my_language);
+        assert!(hub.lists[&(app, HubTab::Guides)].tags.contains("Workshop"));
+        hub.reader_slots.insert(0, (ticket, std::time::Instant::now(), ReaderLoad::Expired));
+        assert!(hub.apply_guide_action(app, GuideAction::Retry, hit).retire_requests);
+        assert!(!hub.reader_slots.contains_key(&0));
+        assert_eq!(hub.lists[&(app, HubTab::Guides)].submitted, "fixture");
+    }
+
+    #[test]
+    fn w16_guide_never_takes_a_late_unobserved_result() {
+        let mut pending = ReaderLoad::Pending;
+        assert!(pending.accept_at(std::time::Duration::from_millis(14_999)));
+        assert!(!pending.accept_at(std::time::Duration::from_secs(15)));
+        assert!(!pending.accept_at(std::time::Duration::ZERO));
+        assert!(ReaderLoad::Observed.accept_at(std::time::Duration::from_secs(30)));
+    }
 
     #[test]
     fn routes_steam_links() {

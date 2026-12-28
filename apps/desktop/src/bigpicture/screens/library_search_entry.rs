@@ -191,11 +191,13 @@ impl SearchCounts {
             SearchTab::Tools => self.tools,
             // Hidden belongs to the independent current-query projection.
             SearchTab::Hidden => None,
-            // Sum only known source counts, as for a typed query.
-            SearchTab::All => [self.library, self.friends, self.store, self.tools]
-                .into_iter()
-                .flatten()
-                .reduce(usize::saturating_add),
+            // Partial positive counts can be shown, but partial zero must
+            // not present a completed, empty global search.
+            SearchTab::All => {
+                let sources = [self.library, self.friends, self.store, self.tools];
+                let total = sources.iter().copied().flatten().fold(0usize, usize::saturating_add);
+                (total != 0 || sources.iter().all(Option::is_some)).then_some(total)
+            },
         }
     }
 }
@@ -1014,6 +1016,20 @@ impl Entry {
                     None
                 };
 
+            // Store is not requested for the idle projection. For an active
+            // query a missing answer is unknown, never an empty response.
+            use projection::AllSourceState as All;
+            let library_source = All::from_projection(&lib_rows);
+            let friends_source = match friend_count {
+                None => All::Unknown,
+                Some(0) => All::Empty,
+                Some(_) => All::Matches,
+            };
+            let store_source_state = if query_empty { All::Empty } else {
+                store_rows.as_ref().map_or(All::Unknown, All::from_projection)
+            };
+            let aggregate = projection::all_sources_state([library_source, friends_source, store_source_state]);
+
             let store_items: &[store::Item] = match store_rows.as_ref() {
                 Some(Projection::Ready(items) | Projection::Partial(items, _)) => items.as_slice(),
                 _ => &[],
@@ -1320,18 +1336,21 @@ impl Entry {
                         // removes this tab before painting or accepting input.
                         notice(ui, left, s, &mut y, t!("No results"), false);
                     }
-                    SearchTab::All => {
-                        if matches!(store_rows.as_ref(), Some(Projection::Loading))
-                            || matches!(lib_rows, Projection::Loading)
-                        {
-                            notice(ui, left, s, &mut y, t!("Loading…"), false);
-                        } else if matches!(store_rows.as_ref(), Some(Projection::Error(_))) {
-                            notice(ui, left, s, &mut y, t!("The store didn't load"), true);
-                        } else {
-                            notice(ui, left, s, &mut y, t!("No results"), false);
-                        }
-                    }
+                    SearchTab::All => match aggregate {
+                        All::Empty => notice(ui, left, s, &mut y, t!("No results"), false),
+                        All::Loading => notice(ui, left, s, &mut y, t!("Loading…"), false),
+                        All::Failed if store_source_state == All::Failed =>
+                            notice(ui, left, s, &mut y, t!("The store didn't load"), true),
+                        All::Failed | All::Unknown | All::Matches =>
+                            notice(ui, left, s, &mut y, t!("Some search results are unavailable"), false),
+                    },
                 }
+            }
+
+            if self.ext.tab == SearchTab::All && !cards.is_empty()
+                && [library_source, friends_source, store_source_state].contains(&All::Unknown)
+            {
+                notice(ui, left, s, &mut y, t!("Some search results are unavailable"), false);
             }
 
             if matches!(self.ext.tab, SearchTab::All | SearchTab::Library | SearchTab::Tools)
@@ -1925,7 +1944,7 @@ mod search_idle_count_tests {
         assert_eq!(search_pill_counts(false, || panic!("idle scan during typing"), filtered),
             [Some(3), Some(1), None, Some(2), Some(0)]);
         let unknown = search_pill_counts(true, || SearchCounts::idle(None, None, None), filtered);
-        assert_eq!(unknown, [Some(0), None, None, Some(0), None]);
+        assert_eq!(unknown, [None, None, None, Some(0), None]);
     }
 
     #[test]

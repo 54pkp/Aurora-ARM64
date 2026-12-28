@@ -310,7 +310,11 @@ jobs:
           grep -Fxq 'test local_codec::tests::real::real_aac_silent_pcm_pts_and_flush ... ok' "$logfile"
           grep -Fq 'test result: ok. 3 passed; 0 failed; 0 ignored;' "$logfile"
       - name: Compile Aurora and Linux helpers
-        run: cargo build --release --locked -p aurora -p vk_overlay -p html_shim -p html_helper
+        run: |
+          # Compile the release reader into Aurora, not into an additional
+          # archive entry. The existing exact bundle validator stays unchanged.
+          test -s packaging/odin3/aurora-release-reader
+          cargo build --release --locked -p aurora -p vk_overlay -p html_shim -p html_helper
       - name: Compile odin-standalone Linux ARM64 steamclient.so
         env:
           RUSTFLAGS: "-C link-arg=-Wl,-z,nodelete"
