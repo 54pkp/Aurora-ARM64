@@ -2,6 +2,9 @@
 
 use super::*;
 
+#[path = "notification_provider.rs"]
+mod notification_provider;
+
 pub(super) const NOTIF_RULES_FILENAME: &str = "notif_rules.json";
 
 // One notification settings view is active on the UI thread. Reset this
@@ -775,8 +778,8 @@ fn shared_chat_privacy_row(requested: bool, policy_locked: bool, read: NotifRead
         requested || policy_locked, !policy_locked, action)
 }
 
-pub(super) fn notification_rows(bp: &mut BigPicture, flags: AppFlags,
-    download_scanout_unreachable: bool) -> Vec<Row> {
+pub(super) fn notification_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context,
+    flags: AppFlags, download_scanout_unreachable: bool) -> Vec<Row> {
     let path = client::store::config_dir().join(NOTIF_RULES_FILENAME);
     let path_changed = NOTIF_VIEW_PATH.with(|prior| {
         let changed = prior.borrow().as_ref() != Some(&path);
@@ -841,12 +844,7 @@ pub(super) fn notification_rows(bp: &mut BigPicture, flags: AppFlags,
         checked: false,
         act: act(|bp, f, _| bp.open(Page::Notifications, f.now)),
     });
-    // These channels require account/provider read and write support. Do not
-    // manufacture local checkboxes whose value does not affect delivery.
-    rows.push(Row::Info {
-        label: t!("Account notification preferences").into(),
-        value: t!("Email, mobile and push notification preferences cannot be edited here.").into(),
-    });
+    notification_provider::append(&mut rows, bp, f, ctx);
     // The forced privacy fallback must not be attributed to a saved choice.
     // Diagnostic rows remain non-selectable, preserving cell indices.
     if read == NotifRead::Saved && policy.hide_chat_previews {

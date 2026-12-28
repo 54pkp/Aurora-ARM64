@@ -3817,7 +3817,7 @@ mod categories {
                     ).is_some();
                     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                     let download_scanout_unreachable = false;
-                    notifications::notification_rows(bp, flags, download_scanout_unreachable)
+                    notifications::notification_rows(bp, f, ctx, flags, download_scanout_unreachable)
                 },
                 CONTROLLER => controller::controller_rows(bp, f, ctx, steam_skin),
                 OVERLAY => notifications::overlay_rows(flags),
