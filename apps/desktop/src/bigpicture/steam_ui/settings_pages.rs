@@ -5351,7 +5351,7 @@ mod columns {
             let is_tab = |id: Option<Id>| crate::bigpicture::TABS.iter().any(|tab| id == Some(crate::bigpicture::tab_id(*tab)));
             let dir = if restoring_color_focus { None } else { bp.focus.last_dir };
             let skin_overlay = settings_dropdown_open(bp) || settings_dropdown_closed_this_frame(bp, ui.ctx())
-                || quick_chat::is_editing(bp,ctx);
+                || quick_chat::is_editing(bp,ctx) || quick_chat_host::fenced(ctx);
 
             let root_owns_input = steam_skin && !skin_overlay
                 && !bp.settings.steam_theme_nav.is_open() && bp.settings.controller_hub.is_none()
@@ -6263,6 +6263,16 @@ mod page_session {
                 let h=SettingsPageLayout::draw_columns(bp,&mut background,f,steam_skin,s);
                 quick_chat_host::finish_editor(bp,ui,f,nav);
                 return h;
+            }
+            if quick_chat_host::fenced(ui.ctx()) {
+                // Cancel/retirement can happen before this paint. Never
+                // let the same physical release hit the ordinary Settings UI.
+                let mut background=ui.new_child(egui::UiBuilder::new().max_rect(ui.max_rect()));
+                background.set_clip_rect(ui.clip_rect());
+                background.disable();
+                (f.x,f.y,f.lt,f.rt,f.lb,f.rb,f.start)=(false,false,false,false,false,false,false);
+                f.stick_scroll=0.0;
+                return SettingsPageLayout::draw_columns(bp,&mut background,f,steam_skin,s);
             }
             let h=SettingsPageLayout::draw_columns(bp,ui,f,steam_skin,s);
             if let Some(nav)=quick_chat_host::take_keyboard(bp,f,ui.ctx()) {

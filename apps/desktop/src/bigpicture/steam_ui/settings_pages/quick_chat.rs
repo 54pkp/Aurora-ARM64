@@ -8,6 +8,7 @@ use egui::FontId;
 #[derive(Clone, Copy, Debug, Default)]
 struct RootFence {
     owned: bool,
+    confirm_down: bool,
     neutral_required: bool,
     draining: bool,
     blocked_frame: Option<u64>,
@@ -63,6 +64,13 @@ pub(in crate::bigpicture) fn fenced(ctx: &egui::Context) -> bool {
 pub(in crate::bigpicture) fn private_surface(bp:&BigPicture,ctx:&egui::Context)->bool {
     fenced(ctx) || (bp.active && bp.is_steam_skin() && !bp.in_game()
         && matches!(bp.page(),Page::Settings) && bp.settings.section==KEYBOARD)
+}
+/// Exact native A-down/release observation supplied by the existing ROOT
+/// dispatcher. A queue-empty render alone is not a physical A release.
+pub(in crate::bigpicture) fn observe_confirm_down(ctx:&egui::Context,down:bool) {
+    let mut guard=fence(ctx);
+    guard.confirm_down=down;
+    put_fence(ctx,guard);
 }
 fn wipe_event(event: &mut egui::Event) -> bool {
     match event {
@@ -126,9 +134,7 @@ pub(in crate::bigpicture) fn retire_for_cover(bp:&mut BigPicture,ctx:&egui::Cont
 fn neutral(ctx:&egui::Context,presses:&[(Press,bool)])->bool {
     presses.is_empty() && ctx.input(|i| {
         !i.pointer.any_down() && !i.pointer.any_pressed() && !i.pointer.any_released()
-            && ![egui::Key::Enter,egui::Key::Escape,egui::Key::Space,
-                egui::Key::ArrowUp,egui::Key::ArrowDown,egui::Key::ArrowLeft,egui::Key::ArrowRight]
-                .into_iter().any(|key| i.key_down(key) || i.key_pressed(key) || i.key_released(key))
+            && i.keys_down.is_empty() && !i.events.iter().any(|event|matches!(event,egui::Event::Key{..}))
     })
 }
 
@@ -149,7 +155,7 @@ pub(in crate::bigpicture) fn route_root(bp:&mut BigPicture,ctx:&egui::Context,
         quick_chat::consume_back(bp,ctx);
         sync_fence(bp,ctx);
     } else if ctx.current_pass_index()==0 && !ctx.will_discard()
-        && guard.accept_local(frame,neutral(ctx,presses))
+        && guard.accept_local(frame,!guard.confirm_down && neutral(ctx,presses))
     {
         let mut nav=osk::OskInput::default();
         for &(press,from_keys) in presses.iter() {
@@ -264,6 +270,11 @@ mod tests {
         fence.observe(1,true);
         assert!(fence.blocked(1)&&!fence.accept_local(1,false));
         fence.observe(2,true);
+        fence.confirm_down=true;
+        let neutral=!fence.confirm_down;
+        assert!(!fence.accept_local(2,neutral));
+        assert!(fence.neutral_required);
+        fence.confirm_down=false;
         assert!(!fence.accept_local(2,true));
         assert!(fence.accept_local(3,false));
         fence.observe(3,false);
