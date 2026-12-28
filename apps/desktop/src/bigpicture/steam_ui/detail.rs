@@ -1113,15 +1113,17 @@ pub(crate) fn draw(
     // Per-viewport cache carries only the current verified scope's negative
     // AppId guard; current ownership and occupancy are always re-inspected.
     let family_key = Id::unique(("detail-family-recheck", ui.ctx().viewport_id()));
-    let family = if steam_launcher && !f.app.demo && !model.is_soundtrack && model.app_id != 0 {
-        let mut cache = ui.ctx().data(|d| d.get_temp::<FamilyRecheck>(family_key)).unwrap_or_default();
-        let detail = super::super::identity::family_detail(&f.app.state, model.app_id, &mut cache);
-        ui.ctx().data_mut(|d| d.insert_temp(family_key, cache));
-        detail
-    } else {
-        ui.ctx().data_mut(|d| d.remove::<FamilyRecheck>(family_key));
-        None
-    };
+    let (family, family_display_deadline) =
+        if steam_launcher && !f.app.demo && !model.is_soundtrack && model.app_id != 0 {
+            let mut cache = ui.ctx().data(|d| d.get_temp::<FamilyRecheck>(family_key)).unwrap_or_default();
+            let detail = super::super::identity::family_detail_with_display_deadline(
+                &f.app.state, model.app_id, &mut cache);
+            ui.ctx().data_mut(|d| d.insert_temp(family_key, cache));
+            detail
+        } else {
+            ui.ctx().data_mut(|d| d.remove::<FamilyRecheck>(family_key));
+            (None, None)
+        };
     let can_share = activity_enabled && model.full_game.is_none();
     let mut open_share = false;
     let mut qa_detail = qa_tool_detail::begin(bp, ui, f, model);
@@ -1146,6 +1148,9 @@ pub(crate) fn draw(
         interactive: notes_interact,
         cards: detail_has_cards(f, model, steam_launcher),
         dlc: detail_has_dlc(f, model, steam_launcher),
+        family_display_deadline: if !f.app.exiting && bp.page() == Page::Game(model.app_id) {
+            family_display_deadline
+        } else { None },
         soundtrack: SoundtrackDetailNotice::for_model(
             model,
             cfg!(target_os = "linux")
@@ -1343,6 +1348,7 @@ struct DetailNavView {
     cards: bool,
     dlc: bool,
     soundtrack: Option<SoundtrackDetailNotice>,
+    family_display_deadline: Option<Instant>,
 }
 
 fn detail_nav_scope(bp: &BigPicture, f: &Frame<'_>, model: &GameDetailModel) -> Option<DetailNavScope> {
@@ -1756,6 +1762,23 @@ fn detail_achievement_retry_mixed_input_does_not_adopt_stale_row() {
     assert!(!gesture.observe(6, None, false, false, false, false, false, true));
     assert!(!gesture.observe(7, Some(after), false, false, false, false, false, true));
     assert!(gesture.observe(8, Some(after), false, false, false, false, false, true));
+}
+
+fn family_display_area_visible(clip: Rect, note: Rect, primary: Rect) -> bool {
+    note.intersect(clip).is_positive() || primary.intersect(clip).is_positive()
+}
+
+#[test]
+fn w49_detail_family_deadline_uses_visible_content_not_visit_alone() {
+    let rect = |left, top, right, bottom| Rect::from_min_max(pos2(left, top), pos2(right, bottom));
+    let clip = rect(0.0, 40.0, 200.0, 160.0);
+    let beyond = rect(5.0, 160.0, 80.0, 179.0);
+    let visible = rect(5.0, 128.0, 80.0, 181.0);
+    let scrolled_above = rect(5.0, 0.0, 80.0, 40.0);
+    assert!(family_display_area_visible(clip, visible, beyond));
+    assert!(family_display_area_visible(clip, beyond, visible));
+    assert!(!family_display_area_visible(clip, beyond, scrolled_above));
+    assert!(!family_display_area_visible(Rect::NOTHING, visible, visible));
 }
 
 fn family_primary_remedy(cta: &PrimaryCtaKind, family: Option<&FamilyDetail>) -> Option<FamilyRemedy> {
@@ -2269,10 +2292,16 @@ fn draw_inner_observed(
     // background extent. Resolve their geometry before any controls are painted.
     let (content_left, content_w) = super::tab_band_paint::detail_tab_content_span(view, s);
     let mut strip_top = layout.action_row_rect.bottom() + 4.0 * s;
-    let family_note = input.family.map(|_| {
-        let anchor = if style.native_rail { layout.play_btn_rect } else { layout.action_row_rect };
-        detail_family_note_rect(view, anchor, s)
-    });
+    let family_anchor = if style.native_rail { layout.play_btn_rect } else { layout.action_row_rect };
+    let family_rect = detail_family_note_rect(view, family_anchor, s);
+    let family_note = input.family.map(|_| family_rect);
+    // The same view's evidence and CTA must age without another navigation
+    // event. Clipped pages don't initiate any new expiry wake.
+    if navigation.family_display_deadline.is_some()
+        && family_display_area_visible(clip, family_rect, layout.play_btn_rect)
+    {
+        super::super::identity::request_family_display_at(ui.ctx(), navigation.family_display_deadline);
+    }
     if let Some(row) = family_note {
         strip_top = strip_top.max(row.bottom() + 16.0 * s);
     }
