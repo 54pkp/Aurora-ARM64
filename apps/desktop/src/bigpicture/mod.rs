@@ -8824,13 +8824,21 @@ impl BigPicture {
                     native_qam, launcher_material, rail_right_px = ?Option::<f32>::None,
                     rail_source = "settings_renderer_only", eligibility_only = true, "tb0c_launcher_gates");
             }
+            // The launcher QAM is not page content. Pass the full output for
+            // scale and the same chrome-bounded view that ROOT just laid out.
+            let launcher_qam = quick_access::LauncherQamFrame {
+                full: screen,
+                body: view,
+                picture_scale,
+                auto_view: root_view_scale.committed.is_some_and(|view| view.is_auto()),
+            };
             if launch_menu_input.blocks_activation() {
                 ui.scope(|ui| {
                     disable_top_level_ui(ui);
-                    quick_access::show(self, ui, &mut f, drawer_screen);
+                    quick_access::show(self, ui, &mut f, drawer_screen, launcher_qam);
                 });
             } else {
-                quick_access::show(self, ui, &mut f, drawer_screen);
+                quick_access::show(self, ui, &mut f, drawer_screen, launcher_qam);
             }
         }
         if !modal_covers_drawers && let Some(mut gear) = self.game_gear_menu.take() {

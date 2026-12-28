@@ -9,6 +9,7 @@ use super::menu::{
 use super::nav_sound::{self, Cue};
 use super::steam_skin::{SpMetrics, SpPalette};
 use super::steam_skin_panels::{self, SteamSkinPalette};
+pub(super) use super::steam_ui::qam::rail::LauncherQamFrame;
 use super::steam_ui::{primitives, qam::{self, Gap12, rail}};
 use super::steam_ui::qam::quick_settings::{self, QuickSettingsNavigation};
 use super::steam_ui::qam::performance::{DisabledSliderCaption, DisabledToggleRow, PerformanceReadout, ReadoutKind, draw_readout};
@@ -3247,19 +3248,17 @@ fn steam_qam_content_pad(content_width: f32, ui_scale: f32) -> f32 {
     (steam_skin_panels::QAM_CONTENT_PAD_X * horizontal_scale).min(content_width * 0.12)
 }
 
-/// Align launcher `drawer_screen` bottom edge flush onto the unified SteamOS `41.5 CSS px`
-/// (~59px @ 1.42x) global footer when standard `1.42x` calibration applies (`ui_text_scale_pct == 100`
-/// and `!high_contrast`), matching `menu.rs::steam_launcher_overlay_layout`.
-fn calibrated_launcher_qam_screen(
+/// Keep the existing in-game Pages alignment. Idle ROOT provides the actual
+/// chrome-bounded body directly and the native game drawer never enters here.
+fn legacy_pages_qam_screen(
     full_screen: Rect,
     screen: Rect,
     raw_scale: f32,
     pixels_per_point: f32,
     ui_text_scale_pct: u8,
     high_contrast: bool,
-    drawer_surface: bool,
 ) -> Rect {
-    if drawer_surface || high_contrast || ui_text_scale_pct != 100 {
+    if high_contrast || ui_text_scale_pct != 100 {
         return screen;
     }
     if full_screen.is_positive()
@@ -3268,15 +3267,11 @@ fn calibrated_launcher_qam_screen(
         && full_screen.bottom() > screen.bottom()
     {
         let ref_s = qam::panel_paint::qam_calibrated_scale(
-            full_screen,
-            raw_scale,
-            pixels_per_point,
-            ui_text_scale_pct,
-            high_contrast,
+            full_screen, raw_scale, pixels_per_point, ui_text_scale_pct, high_contrast,
         );
         let footer_h = super::steam_ui::chrome::standard_launcher_footer_height(full_screen, ref_s);
-        let desired_bottom = (full_screen.bottom() - footer_h).max(screen.top());
-        Rect::from_min_max(screen.min, pos2(screen.right(), desired_bottom))
+        let bottom = (full_screen.bottom() - footer_h).max(screen.top());
+        Rect::from_min_max(screen.min, pos2(screen.right(), bottom))
     } else {
         screen
     }
@@ -4035,12 +4030,22 @@ fn w21_qam_reveal_uses_content_coords_and_stays_clamped() {
     assert_eq!(section.scroll.target, 200.0);
 }
 
-pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
-    let _ = show_with_native_paint(bp, ui, f, screen);
+pub(super) fn show(
+    bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect, launcher: LauncherQamFrame,
+) {
+    let _ = show_with_geometry(bp, ui, f, screen, Some(launcher));
 }
 
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub(super) fn show_with_native_paint(
     bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect,
+) -> Option<NativeQamPaint> {
+    show_with_geometry(bp, ui, f, screen, None)
+}
+
+fn show_with_geometry(
+    bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect,
+    launcher: Option<LauncherQamFrame>,
 ) -> Option<NativeQamPaint> {
     quick_settings::clear_painted_levels(ui.ctx());
     let mut drawer = bp.quick_access.take()?;
@@ -4090,20 +4095,20 @@ pub(super) fn show_with_native_paint(
     let painted_scope = (steam_skin && drawer_surface)
         .then(|| NativeQamPaintScope::of(ui.ctx(), bp, &drawer));
     let ppp = ui.ctx().pixels_per_point();
-    let qam_screen = if steam_skin {
-        calibrated_launcher_qam_screen(
-            ui.max_rect(),
-            screen,
-            f.s,
-            ppp,
-            ui_text_scale_pct,
-            acc_high_contrast,
-            drawer_surface,
-        )
+    let launcher = launcher.filter(|_| steam_skin && !drawer_surface && !bp.in_game());
+    let qam_screen = if let Some(geometry) = launcher {
+        geometry.body
+    } else if steam_skin && !drawer_surface {
+        // In-game Pages are a different host. Keep their existing strip
+        // alignment rather than applying the idle launcher's output policy.
+        legacy_pages_qam_screen(ui.max_rect(), screen, f.s, ppp, ui_text_scale_pct, acc_high_contrast)
     } else {
         screen
     };
-    let (steam_layout, s) = if steam_skin {
+    let (steam_layout, s) = if let Some(geometry) = launcher {
+        let (layout, scale) = geometry.layout(ppp, ui_text_scale_pct, acc_high_contrast, e);
+        (Some(layout), scale)
+    } else if steam_skin {
         let (layout, cal_s) = rail::compute_calibrated_qam_layout(
             qam_screen,
             f.s,
@@ -14073,18 +14078,16 @@ fn w05_steam_qam_retracts_at_half_physical_pixel_of_the_wide_shell() {
 #[test]
 fn w05_steam_qam_live_host_selects_native_drawer_but_keeps_standard_launcher() {
     let full = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
-    let inflated_drawer_screen = Rect::from_min_max(full.min, pos2(1920.0, 1004.0));
-    let aligned_launcher = calibrated_launcher_qam_screen(full, inflated_drawer_screen, 1.90, 1.0, 100, false, false);
-    assert!(
-        (aligned_launcher.bottom() - (1080.0 - 41.5 * 1.42)).abs() < 0.2,
-        "launcher drawer bottom should sit flush on unified 59px footer, got {}",
-        aligned_launcher.bottom()
-    );
-
-    for (screen, ingame) in [(aligned_launcher, false), (full, true)] {
+    let launcher_body = Rect::from_min_max(pos2(0.0, 40.0 * 1.42), pos2(1920.0, 1080.0 - 41.5 * 1.42));
+    for ingame in [false, true] {
         for raw_scale in [1.495_f32, 1.7665, 1.90] {
-            let (layout, cal_s) =
-                rail::compute_calibrated_qam_layout(screen, raw_scale, 1.0, 100, false, 1.0, ingame);
+            let (layout, cal_s) = if ingame {
+                rail::compute_calibrated_qam_layout(full, raw_scale, 1.0, 100, false, 1.0, true)
+            } else {
+                LauncherQamFrame { full, body: launcher_body, picture_scale: raw_scale, auto_view: true }
+                    .layout(1.0, 100, false, 1.0)
+            };
+            if !ingame { assert_eq!(layout.bounds, launcher_body); }
             assert!((cal_s - 1.42).abs() < 0.001, "expected 1.42x, got {cal_s}");
             let (left, width) = if ingame { (1260.0, 660.0) } else { (1428.0, 492.0) };
             assert!((layout.panel_rect.left() - left).abs() < 0.6);
