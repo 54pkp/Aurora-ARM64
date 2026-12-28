@@ -1151,7 +1151,7 @@ fn build_steam_controller_spec(
 
     // D-Pad: the document supplies the displayed binding, never a hard-coded
     // default direction or a claim that the game has already applied it.
-    let dpad = DpadRows::read(action_sets.map(|ctx| &ctx.document));
+    let dpad = DpadRows::from_context(action_sets, cfg);
     for (i, glyph) in ["↑", "↓", "←", "→"].into_iter().enumerate() {
         rows.push(BindingRowSpec::new(
             ControllerBindingSection::Dpad,
@@ -2886,21 +2886,42 @@ struct DpadRows {
     behavior: String,
     bindings: [String; 4],
     native: [bool; 4],
+    // The existing key editor edits the default legacy preset only.
+    base_editable: bool,
 }
 
 impl DpadRows {
+    fn from_context(ctx: Option<&ActionSetContext>, cfg: &GameControllerConfig) -> Self {
+        let Some(ctx) = ctx else { return Self::read(None); };
+        let selected = ctx.selected(cfg).and_then(|i| ctx.sets.get(i));
+        Self::read_named(Some(&ctx.document), selected.map(|set| set.name.as_str()))
+    }
+
     fn read(doc: Option<&LayoutDocument>) -> Self {
+        Self::read_named(doc, None)
+    }
+
+    fn read_named(doc: Option<&LayoutDocument>, selected: Option<&str>) -> Self {
         let mut out = Self {
             behavior: t!("Source layout unavailable").into(),
             bindings: std::array::from_fn(|_| t!("Unknown").into()),
             native: [false; 4],
+            base_editable: false,
         };
         let Some(doc) = doc else { return out; };
         let mappings = doc.mappings();
         let presets = || mappings.iter().filter(|(k, _)| k.eq_ignore_ascii_case("preset"))
             .filter_map(|(_, v)| v.as_obj());
-        let preset = presets().find(|p| p.str("id") == Some("0")).or_else(|| presets().next());
-        let links = preset.and_then(|p| p.obj("group_source_bindings"));
+        let base = presets().find(|p| p.str("id") == Some("0")).or_else(|| presets().next());
+        let preset = if let Some(name) = selected {
+            let mut matching = presets().filter(|p| p.str("name") == Some(name));
+            matching.next().filter(|_| matching.next().is_none())
+        } else {
+            base
+        };
+        let Some(preset) = preset else { return out; };
+        out.base_editable = base.is_some_and(|b| std::ptr::eq(b, preset));
+        let links = preset.obj("group_source_bindings");
         let mut groups = links.into_iter().flat_map(|l| l.iter()).filter_map(|(id, value)| {
             let mut tokens = value.as_str()?.split_whitespace();
             (tokens.next()? == "dpad" && tokens.next()? == "active").then_some(id)
@@ -2917,7 +2938,7 @@ impl DpadRows {
             .map(|mode| mode.trim().chars().filter(|c| !c.is_control()).take(48).collect::<String>())
             .filter(|mode| !mode.is_empty()).unwrap_or_else(|| t!("D-Pad behavior not declared").into());
         let (_, sets) = client::parse_vdf_summary(&doc.write());
-        let set = preset.and_then(|p| p.str("name")).and_then(|name| {
+        let set = preset.str("name").and_then(|name| {
             let mut selectable = sets.iter().filter(|s| !s.is_layer && s.name == name);
             let selected = selectable.next()?;
             selectable.next().is_none().then_some(selected)
@@ -2929,7 +2950,12 @@ impl DpadRows {
                 src == source && input_name == input).flat_map(|(_, _, names)| names).cloned().collect();
             let group_action = group.is_some_and(|g| g.obj("gameactions").is_some());
             out.native[i] = !direct.is_empty() || group_action;
-            let mapped: Vec<_> = legacy.0.get(&key).into_iter().flatten().map(|v| v.display_label()).collect();
+            // A legacy map is the base preset, never evidence for another set.
+            let mapped: Vec<_> = if out.base_editable {
+                legacy.0.get(&key).into_iter().flatten().map(|v| v.display_label()).collect()
+            } else {
+                Vec::new()
+            };
             let mut labels = direct;
             labels.extend(mapped);
             if !labels.is_empty() {
@@ -2942,6 +2968,21 @@ impl DpadRows {
         }
         out
     }
+}
+
+fn selected_set_is_base(doc: &LayoutDocument, name: &str) -> bool {
+    let presets = || doc.mappings().iter().filter(|(k, _)| k.eq_ignore_ascii_case("preset"))
+        .filter_map(|(_, value)| value.as_obj());
+    let base = presets().find(|p| p.str("id") == Some("0")).or_else(|| presets().next());
+    base.and_then(|preset| preset.str("name")) == Some(name)
+}
+
+fn selected_button_caption(set: &client::ActionSetSummary, control: client::Control) -> Option<String> {
+    let (source, input) = control.steam();
+    let labels = set.bindings.iter().filter(|(src, key, _)| src == source && key == input)
+        .flat_map(|(_, _, names)| names.iter()).map(|name| summary_caption(name))
+        .filter(|label| !label.is_empty()).collect::<Vec<_>>();
+    (!labels.is_empty()).then(|| summary_commands(labels))
 }
 
 fn key_card(key: client::Control) -> Option<(cfg_paint::ConfiguratorNavTab, usize)> {
@@ -3141,6 +3182,22 @@ impl Picker {
         self.key_failed = false;
         self.switch(View::KeyBinding(key, gear));
     }
+    // The default key editor may only open the document its row just showed.
+    // Keep the established write/review policy; reject a newly mismatched source.
+    fn open_key_checked(&mut self, key: client::Control, gear: bool, saved: &BindingChoice,
+        root: &Path, scope: Visit, shown: Option<&LayoutDocument>) {
+        let base = key_source(root, scope, saved);
+        if shown.is_some_and(|doc| base.as_ref() != Some(doc)) {
+            self.record_controller_save(false);
+            return;
+        }
+        self.key_device = if DPAD_KEYS.contains(&key) { dpad_device_scope(self.native_endpoint.as_ref()) } else { None };
+        self.key_base = base;
+        self.key_draft = self.key_base.clone();
+        self.key_failed = false;
+        self.switch(View::KeyBinding(key, gear));
+    }
+
     fn reject_key_save(&mut self) {
         // A rejected/stale copy must not leave a misleading edited draft.
         // No change to the currently selected binding or its document.
@@ -4640,6 +4697,54 @@ fn draw_steam_calibration_page(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Back keys keep their typed IDs when their cards wrap or the controller changes.
+fn rear_editor_cards(
+    layout: &cfg_paint::EditorShellLayout, y: f32, scale: f32,
+) -> ([Rect; 4], f32) {
+    let gap = (cfg_paint::EDITOR_CARD_GAP_CSS * scale).max(6.0 * scale);
+    let full = layout.card_rect(y, cfg_paint::EDITOR_CARD_H_CSS);
+    let half = (full.width() - gap) * 0.5;
+    let probe = Rect::from_min_size(full.min, vec2(half.max(1.0), full.height()));
+    let controls = cfg_paint::BindingRowControlLayout::compute(probe, scale);
+    // Two columns need space for both button targets and the rear-key glyph.
+    let two = half > 0.0 && controls.primary_btn.width() >= paint::MIN_HIT_TARGET_PX
+        && controls.gear_btn.width() + 0.01 >= (cfg_paint::GEAR_BTN_SIZE_CSS * scale).min(paint::MIN_HIT_TARGET_PX)
+        && controls.label_max_right - probe.left() >= 72.0 * scale;
+    let cols = if two { 2 } else { 1 };
+    let width = if two { half } else { full.width() };
+    let cards = std::array::from_fn(|i| Rect::from_min_size(
+        pos2(full.left() + (i % cols) as f32 * (width + gap),
+            y + (i / cols) as f32 * (full.height() + gap)),
+        vec2(width, full.height()),
+    ));
+    (cards, y + (4 / cols) as f32 * (full.height() + gap))
+}
+
+fn editor_shell_and_body(
+    viewport: Rect, top: f32, scale: f32, clip: Rect,
+) -> (cfg_paint::EditorShellLayout, cfg_paint::EditorShellLayout, Rect) {
+    let shell = cfg_paint::EditorShellLayout::compute(viewport, scale);
+    let body = cfg_paint::EditorShellLayout::compute(
+        Rect::from_min_size(pos2(viewport.left(), top), viewport.size()), scale,
+    );
+    let bottom = (viewport.bottom() - cfg_paint::FOOTER_HEIGHT_CSS * scale).max(shell.header.bottom());
+    let content_clip = clip.intersect(Rect::from_min_max(
+        pos2(shell.pane.left(), shell.header.bottom()),
+        pos2(shell.pane.right(), bottom),
+    ));
+    (shell, body, content_clip)
+}
+
+fn editor_hit_ready(ui: &Ui, f: &Frame, ready: bool, hit: &Hit, rect: Rect, clip: Rect) -> bool {
+    clip.contains_rect(rect)
+        && hit.response.as_ref().is_some_and(|response| clip.contains_rect(response.rect))
+        && personal_action_ready(ui, f, ready, hit, rect)
+}
+
+fn exclusive_card_activation(primary: bool, gear: bool) -> (bool, bool) {
+    if primary == gear { (false, false) } else { (primary, gear) }
+}
+
 fn draw_steam_configurator_editor(
     bp: &mut BigPicture,
     ui: &Ui,
@@ -4660,7 +4765,7 @@ fn draw_steam_configurator_editor(
         ConfiguratorIcon as Icon, ConfiguratorNavTab as Tab, ControlVisualState as State,
     };
     let returned = picker.r5_editor_return.take();
-    let top = if let Some(anchor) = &returned {
+    let mut top = if let Some(anchor) = &returned {
         let scroll = bp.scroller("page");
         let restored_top = top + scroll.pos - anchor.scroll;
         *scroll = Default::default();
@@ -4672,8 +4777,8 @@ fn draw_steam_configurator_editor(
         top
     };
     let cs = calibrated_controller_scale(bp, ui, f);
-    let view = Rect::from_min_size(pos2(f.view.left(), top), f.view.size());
-    let layout = cfg_paint::EditorShellLayout::compute(view, cs);
+    // The rail/header/footer are tied to the live viewport, not scroll offset.
+    let (shell, _, _) = editor_shell_and_body(f.view, top, cs, ui.clip_rect());
     let family = bp.active_glyph_family(bp.pads > 0);
     let active_tab = picker
         .steam_nav_tab
@@ -4697,7 +4802,7 @@ fn draw_steam_configurator_editor(
     let mut focused_rail_tab = None;
     let mut tab_change = gap9::FrameChoice::Empty;
     for (idx, tab) in Tab::ALL.into_iter().enumerate() {
-        let tab_rect = layout.rail_tab_rect(tab);
+        let tab_rect = shell.rail_tab_rect(tab);
         let tab_id = Id::unique(("bp-steam-cfg-rail", scope.owner, id, scope.opened, epoch, idx));
         let hit = bp.focus.item(ui, tab_id, tab_rect, ui.clip_rect(), Place::Page);
         if hit.focused {
@@ -4717,16 +4822,20 @@ fn draw_steam_configurator_editor(
         bp.focus.take_press();
         bp.focus.moved = true;
         *bp.scroller("page") = Default::default();
+        top = f.view.top();
         ui.ctx().request_repaint();
     }
     // The rail gets the first gesture, never the newly exposed content.
     let ready = ready && picker.editor_tab_frame != Some(frame);
+    let (shell, layout, body_clip) = editor_shell_and_body(f.view, top, cs, ui.clip_rect());
+    let view = layout.view;
+    let body_painter = ui.painter().with_clip_rect(body_clip);
 
     let header_title = format!("{} · {}", spec.game_title, spec.active_template_name);
     let active_tab = picker.steam_nav_tab.unwrap_or(active_tab);
     cfg_paint::paint_editor_shell_focused(
         ui.painter(),
-        &layout,
+        &shell,
         &header_title,
         active_tab,
         focused_rail_tab,
@@ -4734,13 +4843,18 @@ fn draw_steam_configurator_editor(
         family,
     );
 
+    // Paint before body so opening a sheet also keeps this frame's chrome.
+    cfg_paint::paint_editor_footer_bar(
+        ui.painter(), shell.view, cs, family, t!("Menu"),
+        &[(SteamGlyph::FaceConfirm, t!("Select")), (SteamGlyph::FaceBack, t!("Back"))],
+    );
     let show_help = active_tab == Tab::ActionSets;
     let mut help_focused = false;
     if show_help {
         let help_id = Id::unique(("bp-steam-cfg-help", scope.owner, id, epoch));
         if std::mem::take(&mut picker.help_return) { restore_template_focus(bp, help_id); }
-        let hit = bp.focus.item(ui, help_id, layout.help_btn_rect, ui.clip_rect(), Place::Page);
-        if ready && !bp.focus.moved && hit.activated {
+        let hit = bp.focus.item(ui, help_id, layout.help_btn_rect, body_clip, Place::Page);
+        if !bp.focus.moved && editor_hit_ready(ui, f, ready, &hit, layout.help_btn_rect, body_clip) {
             picker.switch(View::ActionSetHelp);
             ui.ctx().request_repaint();
             return view.height();
@@ -4751,7 +4865,7 @@ fn draw_steam_configurator_editor(
         }
     }
     let tab_idx = Tab::ALL.iter().position(|&t| t == active_tab).unwrap_or(0);
-    cfg_paint::paint_editor_page_title(ui.painter(), &layout, tab_labels[tab_idx], show_help, help_focused);
+    cfg_paint::paint_editor_page_title(&body_painter, &layout, tab_labels[tab_idx], show_help, help_focused);
 
     let mut y = layout.first_content_y();
     let card_h = cfg_paint::EDITOR_CARD_H_CSS * cs;
@@ -4777,15 +4891,15 @@ fn draw_steam_configurator_editor(
     let endpoints=if gyro_tab{selectable_gyro_endpoints(&snapshot)}else{selectable_endpoints(&snapshot)};
     let selected=if gyro_tab{picker.gyro_native_endpoint.clone()}else{picker.native_endpoint.clone()};
     if snapshot.controllers.len()>1 || selected.as_ref().is_some_and(|e|!endpoints.iter().any(|(v,_)|v==e)){
-        y=cfg_paint::paint_editor_section_heading(ui.painter(),&layout,y,t!("Select controller"));
+        y=cfg_paint::paint_editor_section_heading(&body_painter,&layout,y,t!("Select controller"));
         for (endpoint,label) in endpoints {
             let card=layout.card_rect(y,cfg_paint::EDITOR_CARD_H_CSS);
             let target=Id::unique((if gyro_tab{"bp-w29-gyro-controller"}else{"bp-w26-controller"},scope.owner,id,scope.opened,epoch,endpoint.id(),endpoint.generation()));
-            let full=ui.clip_rect().contains_rect(card) && f.view.contains_rect(card);
-            let hit=bp.focus.item(ui,target,card,ui.clip_rect(),Place::Page);
+            let full=body_clip.contains_rect(card) && f.view.contains_rect(card);
+            let hit=bp.focus.item(ui,target,card,body_clip,Place::Page);
             if hit.focused{bp.focus.hide_ring();}
             let label=if selected.as_ref()==Some(&endpoint){format!("{}: {}",t!("Selected"),label)}else{label};
-            cfg_paint::paint_actionset_row_card(ui.painter(),card,cs,hit.focused,&label,
+            cfg_paint::paint_actionset_row_card(&body_painter,card,cs,hit.focused,&label,
                 if hit.focused{State::Focused}else{State::Normal});
             y+=card_h+card_gap;
             if ready && !bp.focus.moved && hit.activated && full && ui.is_enabled()
@@ -4793,6 +4907,8 @@ fn draw_steam_configurator_editor(
                     else{selected_endpoint(&client::poll_controllers(),Some(&endpoint))}).as_ref()==Some(&endpoint){
                 if gyro_tab{picker.gyro_native_endpoint=Some(endpoint);picker.gyro_view_cache=None;}
                 else{picker.native_endpoint=Some(endpoint);picker.native_view_cache=None;}
+                bp.focus.take_press();
+                picker.editor_tab_frame = Some(frame);
                 bp.focus.moved=true;ui.ctx().request_repaint();return (y-top).max(view.height());
             }
         }
@@ -4822,8 +4938,8 @@ fn draw_steam_configurator_editor(
      -> (bool, bool) {
         let card = layout.card_rect(*y, cfg_paint::EDITOR_CARD_H_CSS);
         let controls = cfg_paint::BindingRowControlLayout::compute(card, cs);
-        let p_hit = bp.focus.item(ui, row_key("prim", idx), controls.primary_btn, ui.clip_rect(), Place::Page);
-        let g_hit = bp.focus.item(ui, row_key("gear", idx), controls.gear_btn, ui.clip_rect(), Place::Page);
+        let p_hit = bp.focus.item(ui, row_key("prim", idx), controls.primary_btn, body_clip, Place::Page);
+        let g_hit = bp.focus.item(ui, row_key("gear", idx), controls.gear_btn, body_clip, Place::Page);
         let row_focused = p_hit.focused || g_hit.focused;
         if row_focused {
             bp.focus.hide_ring();
@@ -4841,24 +4957,27 @@ fn draw_steam_configurator_editor(
             State::Normal
         };
         cfg_paint::paint_binding_row_card(
-            ui.painter(), card, cs, row_focused, glyph, family, label, val, is_dropdown, p_state, g_state,
+            &body_painter, card, cs, row_focused, glyph, family, label, val, is_dropdown, p_state, g_state,
         );
         *y += card_h + card_gap;
-        (ready && p_hit.activated, ready && g_hit.activated)
+        let enabled = ready && !bp.focus.moved;
+        exclusive_card_activation(
+            editor_hit_ready(ui, f, enabled, &p_hit, controls.primary_btn, body_clip),
+            editor_hit_ready(ui, f, enabled, &g_hit, controls.gear_btn, body_clip),
+        )
     };
 
-    let paint_binding_icon = |bp: &mut BigPicture,
-                                  y: &mut f32,
+    let paint_binding_icon_card = |bp: &mut BigPicture,
+                                  card: Rect,
                                   idx: usize,
                                   icon: Icon,
                                   label: &str,
                                   val: &str,
                                   is_dropdown: bool|
      -> (bool, bool) {
-        let card = layout.card_rect(*y, cfg_paint::EDITOR_CARD_H_CSS);
         let controls = cfg_paint::BindingRowControlLayout::compute(card, cs);
-        let p_hit = bp.focus.item(ui, row_key("iprim", idx), controls.primary_btn, ui.clip_rect(), Place::Page);
-        let g_hit = bp.focus.item(ui, row_key("igear", idx), controls.gear_btn, ui.clip_rect(), Place::Page);
+        let p_hit = bp.focus.item(ui, row_key("iprim", idx), controls.primary_btn, body_clip, Place::Page);
+        let g_hit = bp.focus.item(ui, row_key("igear", idx), controls.gear_btn, body_clip, Place::Page);
         let row_focused = p_hit.focused || g_hit.focused;
         if row_focused {
             bp.focus.hide_ring();
@@ -4876,36 +4995,46 @@ fn draw_steam_configurator_editor(
             State::Normal
         };
         cfg_paint::paint_binding_row_card_icon(
-            ui.painter(), card, cs, row_focused, Some(icon), family, label, val, is_dropdown, p_state, g_state,
+            &body_painter, card, cs, row_focused, Some(icon), family, label, val, is_dropdown, p_state, g_state,
         );
+        let enabled = ready && !bp.focus.moved;
+        exclusive_card_activation(
+            editor_hit_ready(ui, f, enabled, &p_hit, controls.primary_btn, body_clip),
+            editor_hit_ready(ui, f, enabled, &g_hit, controls.gear_btn, body_clip),
+        )
+    };
+
+    let paint_binding_icon = |bp: &mut BigPicture, y: &mut f32, idx, icon, label: &str, val: &str, is_dropdown| {
+        let card = layout.card_rect(*y, cfg_paint::EDITOR_CARD_H_CSS);
+        let activation = paint_binding_icon_card(bp, card, idx, icon, label, val, is_dropdown);
         *y += card_h + card_gap;
-        (ready && p_hit.activated, ready && g_hit.activated)
+        activation
     };
 
     let paint_dropdown = |bp: &mut BigPicture, y: &mut f32, idx: usize, label: &str, val: &str| -> bool {
         let card = layout.card_rect(*y, cfg_paint::EDITOR_CARD_H_CSS);
         let controls = cfg_paint::BindingRowControlLayout::compute(card, cs);
-        let hit = bp.focus.item(ui, row_key("drop", idx), controls.standalone_dropdown, ui.clip_rect(), Place::Page);
+        let hit = bp.focus.item(ui, row_key("drop", idx), controls.standalone_dropdown, body_clip, Place::Page);
         if hit.focused {
             bp.focus.hide_ring();
         }
         let state = if hit.focused { State::Focused } else { State::Normal };
-        cfg_paint::paint_standalone_dropdown_row(ui.painter(), card, cs, hit.focused, label, val, state);
+        cfg_paint::paint_standalone_dropdown_row(&body_painter, card, cs, hit.focused, label, val, state);
         *y += card_h + card_gap;
-        ready && hit.activated
+        !bp.focus.moved && editor_hit_ready(ui, f, ready, &hit, controls.standalone_dropdown, body_clip)
     };
 
     let paint_inline_btn = |bp: &mut BigPicture, y: &mut f32, idx: usize, label: &str, btn: &str| -> bool {
         let card = layout.card_rect(*y, cfg_paint::EDITOR_CARD_H_CSS);
         let controls = cfg_paint::BindingRowControlLayout::compute(card, cs);
-        let hit = bp.focus.item(ui, row_key("act", idx), controls.inline_action_btn, ui.clip_rect(), Place::Page);
+        let hit = bp.focus.item(ui, row_key("act", idx), controls.inline_action_btn, body_clip, Place::Page);
         if hit.focused {
             bp.focus.hide_ring();
         }
         let state = if hit.focused { State::Focused } else { State::Normal };
-        cfg_paint::paint_inline_action_row(ui.painter(), card, cs, hit.focused, label, btn, state);
+        cfg_paint::paint_inline_action_row(&body_painter, card, cs, hit.focused, label, btn, state);
         *y += card_h + card_gap;
-        ready && hit.activated
+        !bp.focus.moved && editor_hit_ready(ui, f, ready, &hit, controls.inline_action_btn, body_clip)
     };
 
     let native_identity=if matches!(active_tab,Tab::Triggers|Tab::Joysticks|Tab::Trackpads|Tab::VirtualMenus) {
@@ -4919,7 +5048,7 @@ fn draw_steam_configurator_editor(
             let reason=if !endpoint_available{
                 t!("Select controller")
             }else{t!("Source layout unavailable")};
-            cfg_paint::paint_binding_row_card_icon(ui.painter(),card,cs,false,Some(ic),family,label,reason,false,State::Disabled,State::Disabled);
+            cfg_paint::paint_binding_row_card_icon(&body_painter,card,cs,false,Some(ic),family,label,reason,false,State::Disabled,State::Disabled);
             *y+=card_h+card_gap;return false;
         }
         let value=native_saved_target(cfg,native_identity.as_ref(),source).map_or_else(
@@ -4947,10 +5076,10 @@ fn draw_steam_configurator_editor(
         if !enabled&&bp.focus.current==Some(row_id){
             bp.focus.take_press();bp.focus.current=None;bp.focus.moved=true;
         }
-        let hit=enabled.then(||bp.focus.item(ui,row_id,control,ui.clip_rect(),Place::Page));
+        let hit=enabled.then(||bp.focus.item(ui,row_id,control,body_clip,Place::Page));
         let focused=hit.as_ref().is_some_and(|h|h.focused);
         if focused{bp.focus.hide_ring();}
-        cfg_paint::paint_standalone_dropdown_row(ui.painter(),card,cs,focused,field.title(),&value,
+        cfg_paint::paint_standalone_dropdown_row(&body_painter,card,cs,focused,field.title(),&value,
             if !enabled{State::Disabled}else if focused{State::Focused}else{State::Normal});
         *y+=card_h+card_gap;
         if let Some(hit)=hit.as_ref() && let Some(proof)=axis_state.proof
@@ -4962,7 +5091,7 @@ fn draw_steam_configurator_editor(
     };
     match active_tab {
         Tab::Buttons => {
-            y = cfg_paint::paint_editor_section_heading(ui.painter(), &layout, y, t!("Face Buttons"));
+            y = cfg_paint::paint_editor_section_heading(&body_painter, &layout, y, t!("Face Buttons"));
             if paint_dropdown(bp, &mut y, 0, t!("Virtual controller target"), &spec.target_device_label) {
                 picker.open_config_review(ReviewKind::Target,ReviewOrigin::Card(tab_idx,"drop",0),bp,f,scope,saved);
                 ui.ctx().request_repaint();
@@ -4978,6 +5107,11 @@ fn draw_steam_configurator_editor(
                 ui.ctx().request_repaint();
             }
             let shoulder_source = shoulder_key_source(bp, f, scope, saved);
+            let shown = display_context(bp, ui, f, scope, saved, picker.native_endpoint.as_ref());
+            let source_agrees = shown.ready().is_none_or(|ctx| shoulder_source.as_ref() == Some(&ctx.document));
+            let shown_set = shown.ready().filter(|_| source_agrees).and_then(|ctx| ctx.selected(cfg)
+                .and_then(|index| ctx.sets.get(index).map(|set| (ctx, set))));
+            let non_base = shown_set.is_some_and(|(ctx, set)| !selected_set_is_base(&ctx.document, &set.name));
             for (idx, (glyph, label)) in [
                 (SteamGlyph::FaceConfirm, t!("A Button")), (SteamGlyph::FaceBack, t!("B Button")),
                 (SteamGlyph::FaceX, t!("X Button")), (SteamGlyph::FaceY, t!("Y Button")),
@@ -4988,27 +5122,33 @@ fn draw_steam_configurator_editor(
             {
                 if !editable_key_source(saved) {
                     let card = layout.card_rect(y, cfg_paint::EDITOR_CARD_H_CSS);
-                    cfg_paint::paint_binding_row_card(ui.painter(), card, cs, false, Some(glyph), family,
+                    cfg_paint::paint_binding_row_card(&body_painter, card, cs, false, Some(glyph), family,
                         label, t!("External layout (read-only)"), false, State::Disabled, State::Disabled);
                     y += card_h + card_gap;
                     continue;
                 }
                 let control = BUTTON_KEYS[idx];
-                let value = if BUMPER_KEYS.contains(&control) {
-                    shoulder_source.as_ref().map_or_else(
-                        || t!("Source layout unavailable").to_owned(),
-                        |doc| {
-                            if doc.has_native_control(control) {
-                                return t!("Game action (native Steam Input)").to_owned();
-                            }
-                            doc.legacy_map().0.get(&control).map(|outputs| outputs.iter()
-                                .map(|out| out.display_label()).collect::<Vec<_>>().join(", "))
-                                .filter(|v| !v.is_empty()).unwrap_or_else(|| t!("Default").to_owned())
-                        })
-                } else { t!("Edit binding").to_owned() };
-                if BUMPER_KEYS.contains(&control) && shoulder_source.as_ref().is_none_or(|doc| doc.has_native_control(control)) {
+                let value = shown_set.and_then(|(_, set)| selected_button_caption(set, control))
+                    .unwrap_or_else(|| if !source_agrees {
+                        t!("Source layout unavailable").to_owned()
+                    } else if non_base {
+                        t!("Unknown").to_owned()
+                    } else {
+                        shoulder_source.as_ref().map_or_else(
+                            || t!("Source layout unavailable").to_owned(),
+                            |doc| {
+                                if doc.has_native_control(control) {
+                                    return t!("Game action (native Steam Input)").to_owned();
+                                }
+                                doc.legacy_map().0.get(&control).map(|outputs| outputs.iter()
+                                    .map(|out| out.display_label()).collect::<Vec<_>>().join(", "))
+                                    .filter(|v| !v.is_empty()).unwrap_or_else(|| t!("Default").to_owned())
+                            })
+                    });
+                if !source_agrees || non_base || shoulder_source.is_none()
+                    || (BUMPER_KEYS.contains(&control) && shoulder_source.as_ref().is_some_and(|doc| doc.has_native_control(control))) {
                     let card = layout.card_rect(y, cfg_paint::EDITOR_CARD_H_CSS);
-                    cfg_paint::paint_binding_row_card(ui.painter(), card, cs, false, Some(glyph), family,
+                    cfg_paint::paint_binding_row_card(&body_painter, card, cs, false, Some(glyph), family,
                         label, &value, false, State::Disabled, State::Disabled);
                     y += card_h + card_gap;
                     continue;
@@ -5022,27 +5162,26 @@ fn draw_steam_configurator_editor(
                         picker.key_failed = false;
                         picker.switch(View::KeyBinding(control, gear));
                     } else {
-                        picker.open_key(control, gear, saved, &f.app.local.steam_root, scope);
+                        picker.open_key_checked(control, gear, saved, &f.app.local.steam_root, scope, shoulder_source.as_ref());
                     }
                     ui.ctx().request_repaint();
                     return view.height();
                 }
             }
             y += section_gap;
-            y = cfg_paint::paint_editor_section_heading(ui.painter(), &layout, y, t!("Back Grip Buttons"));
-            for key in RearKey::UI {
+            y = cfg_paint::paint_editor_section_heading(&body_painter, &layout, y, t!("Back Grip Buttons"));
+            let (rear_cards, next_y) = rear_editor_cards(&layout, y, cs);
+            for (key, card) in RearKey::UI.into_iter().zip(rear_cards) {
                 let lbl = key.label();
                 let val = key.mapping(rear_cfg);
                 if !cfg.extended_buttons_enabled {
-                    let card = layout.card_rect(y, cfg_paint::EDITOR_CARD_H_CSS);
-                    cfg_paint::paint_binding_row_card_icon(ui.painter(), card, cs, false, Some(Icon::BackPaddle(lbl)), family,
+                    cfg_paint::paint_binding_row_card_icon(&body_painter, card, cs, false, Some(Icon::BackPaddle(lbl)), family,
                         lbl, t!("Unavailable"), false, State::Disabled, State::Disabled);
-                    y += card_h + card_gap;
                     continue;
                 }
-                let (prim_act, gear_act) = paint_binding_icon(
+                let (prim_act, gear_act) = paint_binding_icon_card(
                     bp,
-                    &mut y,
+                    card,
                     key.card(),
                     Icon::BackPaddle(lbl),
                     lbl,
@@ -5063,12 +5202,13 @@ fn draw_steam_configurator_editor(
                         return view.height();
                     }
             }
+            y = next_y;
         }
         Tab::Dpad => {
-            y = cfg_paint::paint_editor_section_heading(ui.painter(), &layout, y, t!("Directional Pad"));
+            y = cfg_paint::paint_editor_section_heading(&body_painter, &layout, y, t!("Directional Pad"));
             let display=display_context(bp,ui,f,scope,saved,picker.native_endpoint.as_ref());
-            let dpad=DpadRows::read(display.ready().map(|d|&d.context.document));
-            y = cfg_paint::paint_editor_section_heading(ui.painter(), &layout, y, &dpad.behavior);
+            let dpad=DpadRows::from_context(display.ready().map(|d|&d.context), cfg);
+            y = cfg_paint::paint_editor_section_heading(&body_painter, &layout, y, &dpad.behavior);
             // Source document behavior stays above the separate native setting.
             // Cached saved scope is display-only; opening must recapture live proof.
             let mode=if client::STANDALONE_ARM && selected_endpoint(&snapshot,picker.native_endpoint.as_ref()).is_some(){
@@ -5077,15 +5217,15 @@ fn draw_steam_configurator_editor(
             }else{None};
             let card=layout.card_rect(y,cfg_paint::EDITOR_CARD_H_CSS);
             let control=cfg_paint::BindingRowControlLayout::compute(card,cs).standalone_dropdown;
-            let full=ui.clip_rect().contains_rect(control) && f.view.contains_rect(control);
-            let hit=mode.is_some().then(||bp.focus.item(ui,row_key("drop",0),control,ui.clip_rect(),Place::Page));
+            let full=body_clip.contains_rect(control) && f.view.contains_rect(control);
+            let hit=mode.is_some().then(||bp.focus.item(ui,row_key("drop",0),control,body_clip,Place::Page));
             let focused=hit.as_ref().is_some_and(|h|h.focused);
             if focused{bp.focus.hide_ring();}
-            cfg_paint::paint_standalone_dropdown_row(ui.painter(),card,cs,focused,t!("Native D-Pad mode (saved)"),
+            cfg_paint::paint_standalone_dropdown_row(&body_painter,card,cs,focused,t!("Native D-Pad mode (saved)"),
                 mode.map(native_dpad_mode_label).unwrap_or(t!("Unavailable")),
                 if mode.is_none(){State::Disabled}else if focused{State::Focused}else{State::Normal});
             y+=card_h+card_gap;
-            if ready && full && !bp.focus.moved && hit.is_some_and(|h|h.activated){
+            if full && !bp.focus.moved && hit.as_ref().is_some_and(|h|editor_hit_ready(ui,f,ready,h,control,body_clip)){
                 picker.open_dpad_review(ReviewOrigin::Card(tab_idx,"drop",0),bp,ui,f,scope,saved);
                 ui.ctx().request_repaint();return view.height();
             }
@@ -5093,23 +5233,24 @@ fn draw_steam_configurator_editor(
                 (Icon::DpadUp, t!("D-Pad Up")), (Icon::DpadDown, t!("D-Pad Down")),
                 (Icon::DpadLeft, t!("D-Pad Left")), (Icon::DpadRight, t!("D-Pad Right")),
             ].into_iter().enumerate() {
-                if !editable_key_source(saved) {
+                if !editable_key_source(saved) || (display.ready().is_some() && !dpad.base_editable) {
                     let card = layout.card_rect(y, cfg_paint::EDITOR_CARD_H_CSS);
-                    cfg_paint::paint_binding_row_card_icon(ui.painter(), card, cs, false, Some(ic), family,
+                    cfg_paint::paint_binding_row_card_icon(&body_painter, card, cs, false, Some(ic), family,
                         lbl, &dpad.bindings[idx], false, State::Disabled, State::Disabled);
                     y += card_h + card_gap;
                     continue;
                 }
                 let (primary, gear) = paint_binding_icon(bp, &mut y, idx, ic, lbl, &dpad.bindings[idx], false);
                 if (primary || gear) && !bp.focus.moved {
-                    picker.open_key(DPAD_KEYS[idx], gear, saved, &f.app.local.steam_root, scope);
+                    picker.open_key_checked(DPAD_KEYS[idx], gear, saved, &f.app.local.steam_root, scope,
+                        display.ready().map(|ctx| &ctx.document));
                     ui.ctx().request_repaint();
                     return view.height();
                 }
             }
         }
         Tab::Triggers => {
-            y = cfg_paint::paint_editor_section_heading(ui.painter(), &layout, y, t!("Trigger Behavior"));
+            y = cfg_paint::paint_editor_section_heading(&body_painter, &layout, y, t!("Trigger Behavior"));
             if paint_dropdown(bp, &mut y, 0, t!("Trigger response curve"), cfg.trigger_curve.label()) {
                 picker.open_config_review(ReviewKind::Trigger,ReviewOrigin::Card(tab_idx,"drop",0),bp,f,scope,saved);
                 ui.ctx().request_repaint();
@@ -5127,7 +5268,7 @@ fn draw_steam_configurator_editor(
             }
         }
         Tab::Joysticks => {
-            y = cfg_paint::paint_editor_section_heading(ui.painter(), &layout, y, t!("Thumbsticks"));
+            y = cfg_paint::paint_editor_section_heading(&body_painter, &layout, y, t!("Thumbsticks"));
             let dz_label = format!("{}%", cfg.stick_deadzone_pct);
             if paint_dropdown(bp, &mut y, 0, t!("Stick deadzone"), &dz_label) {
                 picker.open_config_review(ReviewKind::Deadzone,ReviewOrigin::Card(tab_idx,"drop",0),bp,f,scope,saved);
@@ -5154,7 +5295,7 @@ fn draw_steam_configurator_editor(
             }
         }
         Tab::Trackpads => {
-            y = cfg_paint::paint_editor_section_heading(ui.painter(), &layout, y, t!("Left Trackpad"));
+            y = cfg_paint::paint_editor_section_heading(&body_painter, &layout, y, t!("Left Trackpad"));
             for (idx, (ic, lbl)) in [
                 (Icon::TrackpadClickLeft, t!("Left Trackpad Click")),
                 (Icon::TrackpadTouchLeft, t!("Left Trackpad Touch")),
@@ -5169,7 +5310,7 @@ fn draw_steam_configurator_editor(
                 if native_row(bp,picker,&mut y,idx,ic,lbl) {return view.height();}
             }
             y += section_gap;
-            y = cfg_paint::paint_editor_section_heading(ui.painter(), &layout, y, t!("Right Trackpad"));
+            y = cfg_paint::paint_editor_section_heading(&body_painter, &layout, y, t!("Right Trackpad"));
             if client::STANDALONE_ARM {
                 if axis_row(bp,picker,&mut y,72,AxisField::PadGain) || axis_row(bp,picker,&mut y,73,AxisField::PadInvert){return view.height();}
             }
@@ -5207,20 +5348,20 @@ fn draw_steam_configurator_editor(
             }
         }
         Tab::Gyro => {
-            y = cfg_paint::paint_editor_section_heading(ui.painter(), &layout, y, t!("Gyro Behavior"));
+            y = cfg_paint::paint_editor_section_heading(&body_painter, &layout, y, t!("Gyro Behavior"));
             if client::STANDALONE_ARM {
                 let mode=picker.gyro_paint_mode(bp,ui,f,scope,saved,cfg);
                 let card=layout.card_rect(y,cfg_paint::EDITOR_CARD_H_CSS);
                 let control=cfg_paint::BindingRowControlLayout::compute(card,cs).standalone_dropdown;
-                let full=ui.clip_rect().contains_rect(control) && f.view.contains_rect(control);
-                let hit=mode.is_some().then(||bp.focus.item(ui,row_key("drop",0),control,ui.clip_rect(),Place::Page));
+                let full=body_clip.contains_rect(control) && f.view.contains_rect(control);
+                let hit=mode.is_some().then(||bp.focus.item(ui,row_key("drop",0),control,body_clip,Place::Page));
                 let focused=hit.as_ref().is_some_and(|h|h.focused);
                 if focused{bp.focus.hide_ring();}
-                cfg_paint::paint_standalone_dropdown_row(ui.painter(),card,cs,focused,t!("Per-controller gyro mode (saved)"),
+                cfg_paint::paint_standalone_dropdown_row(&body_painter,card,cs,focused,t!("Per-controller gyro mode (saved)"),
                     mode.map(GyroBehaviorMode::label).unwrap_or(t!("Unavailable")),
                     if mode.is_none(){State::Disabled}else if focused{State::Focused}else{State::Normal});
                 y+=card_h+card_gap;
-                if ready && full && !bp.focus.moved && hit.is_some_and(|h|h.activated){
+                if full && !bp.focus.moved && hit.as_ref().is_some_and(|h|editor_hit_ready(ui,f,ready,h,control,body_clip)){
                     picker.open_gyro_review(ReviewOrigin::Card(tab_idx,"drop",0),bp,ui,f,scope,saved);
                     ui.ctx().request_repaint();return view.height();
                 }
@@ -5237,9 +5378,9 @@ fn draw_steam_configurator_editor(
             }
         }
         Tab::VirtualMenus => {
-            y = cfg_paint::paint_editor_section_heading(ui.painter(), &layout, y, t!("Virtual Menus"));
+            y = cfg_paint::paint_editor_section_heading(&body_painter, &layout, y, t!("Virtual Menus"));
             if !native_identity.as_ref().is_some_and(|s|s.get("scope_version").and_then(|v|v.as_u64())==Some(2)){
-                cfg_paint::paint_editor_section_heading(ui.painter(),&layout,y,if endpoint_available{t!("Source layout unavailable")}else{t!("Select controller")});
+                cfg_paint::paint_editor_section_heading(&body_painter,&layout,y,if endpoint_available{t!("Source layout unavailable")}else{t!("Select controller")});
                 return view.height();
             }
             let radial_summary = cfg.radial_menu.summary();
@@ -5296,30 +5437,30 @@ fn draw_steam_configurator_editor(
             }
         }
         Tab::ActionSets => {
-            y = cfg_paint::paint_editor_section_heading(ui.painter(), &layout, y, t!("Action Sets"));
+            y = cfg_paint::paint_editor_section_heading(&body_painter, &layout, y, t!("Action Sets"));
             let display=display_context(bp,ui,f,scope,saved,picker.native_endpoint.as_ref());
             let action_sets=display.ready();
             let action_reason=display.action_set_reason(cfg);
             if let Some(reason)=action_reason {
-                y=cfg_paint::paint_editor_section_heading(ui.painter(),&layout,y,reason);
+                y=cfg_paint::paint_editor_section_heading(&body_painter,&layout,y,reason);
             }
             for (idx, set) in action_sets.as_ref().into_iter().flat_map(|ctx|ctx.sets.iter().enumerate()) {
                 let ctx = action_sets.as_ref().expect("iterating real action sets");
                 let name = if ctx.selected(cfg) == Some(idx) {format!("{}: {}", t!("Saved"), summary_caption(&set.title))} else {summary_caption(&set.title)};
                 let gear = ctx.overview_set_proof(scope, idx).map(ReviewOrigin::EditorActionSetGear);
                 let base=layout.card_rect(y,cfg_paint::EDITOR_CARD_H_CSS);
-                let row_h=cfg_paint::actionset_card_height(ui.painter(),base,cs,&name);
+                let row_h=cfg_paint::actionset_card_height(&body_painter,base,cs,&name);
                 let card=Rect::from_min_size(base.min,vec2(base.width(),row_h));
                 let controls = cfg_paint::BindingRowControlLayout::compute(card, cs);
                 let hit = gear.map(|origin| bp.focus.item(
-                    ui, origin.id(scope, epoch), controls.gear_btn, ui.clip_rect(), Place::Page,
+                    ui, origin.id(scope, epoch), controls.gear_btn, body_clip, Place::Page,
                 ));
                 let focused = hit.as_ref().is_some_and(|hit| hit.focused);
                 if focused { bp.focus.hide_ring(); }
                 let state = if focused { State::Focused } else if gear.is_some() {
                     State::Normal
                 } else { State::Disabled };
-                cfg_paint::paint_actionset_row_card(ui.painter(), card, cs, focused, &name, state);
+                cfg_paint::paint_actionset_row_card(&body_painter, card, cs, focused, &name, state);
                 // Target and captured review both name the exact visible source.
                 y += row_h + card_gap;
                 if let Some((origin, hit)) = gear.zip(hit)
@@ -5335,14 +5476,14 @@ fn draw_steam_configurator_editor(
                 for (source, input, names) in &set.bindings {
                     let caption = format!("{} / {}: {}", summary_caption(source), summary_caption(input),
                         summary_commands(names.iter().map(|name| summary_caption(name)).collect()));
-                    y = cfg_paint::paint_editor_section_heading(ui.painter(), &layout, y, &caption);
+                    y = cfg_paint::paint_editor_section_heading(&body_painter, &layout, y, &caption);
                 }
             }
             // Management uses the exact private base-set keys from the signed
             // document API. Keep the established Select/Browse controls separate.
             let private_rows = action_sets.and_then(|ctx| private_set_rows(ctx));
             if let Some(message) = picker.private_set_status {
-                y = cfg_paint::paint_editor_section_heading(ui.painter(), &layout, y, message);
+                y = cfg_paint::paint_editor_section_heading(&body_painter, &layout, y, message);
             }
             let can_manage = private_rows.is_some() && private_set_surface(bp, ui, f, scope);
             let manage_rows = private_rows.as_ref().map(|rows| rows.iter().map(|(key, title)|
@@ -5358,12 +5499,12 @@ fn draw_steam_configurator_editor(
                     picker.private_set_return = None;
                     restore_template_focus(bp, action_id);
                 }
-                let hit = can_manage.then(|| bp.focus.item(ui, action_id, controls.inline_action_btn, ui.clip_rect(), Place::Page));
+                let hit = can_manage.then(|| bp.focus.item(ui, action_id, controls.inline_action_btn, body_clip, Place::Page));
                 let focused = hit.as_ref().is_some_and(|hit| hit.focused);
                 if focused { bp.focus.hide_ring(); }
                 let caption = if i == 0 { t!("Add Action Set") } else { t!("Rename Action Set") };
                 let state = if !can_manage { State::Disabled } else if focused { State::Focused } else { State::Normal };
-                cfg_paint::paint_inline_action_row(ui.painter(), card, cs, focused, &label, caption, state);
+                cfg_paint::paint_inline_action_row(&body_painter, card, cs, focused, &label, caption, state);
                 y += card_h + card_gap;
                 if let Some(hit) = hit
                     && personal_action_ready(ui, f, ready, &hit, controls.inline_action_btn)
@@ -5378,16 +5519,16 @@ fn draw_steam_configurator_editor(
                     else if overview_busy(f, id) { t!("Game is busy") }
                     else if private_rows.is_none() { if display.ready().is_some() { t!("Source layout unavailable") } else { display.caption() } }
                     else { t!("Unavailable") };
-                y = cfg_paint::paint_editor_section_heading(ui.painter(), &layout, y, reason);
+                y = cfg_paint::paint_editor_section_heading(&body_painter, &layout, y, reason);
             }
             let (left_btn, right_btn) = layout.actionset_dual_button_rects(y + card_gap);
-            let l_hit=action_reason.is_none().then(||bp.focus.item(ui,row_key("dual",0),left_btn,ui.clip_rect(),Place::Page));
-            let r_hit = bp.focus.item(ui, row_key("dual", 1), right_btn, ui.clip_rect(), Place::Page);
+            let l_hit=action_reason.is_none().then(||bp.focus.item(ui,row_key("dual",0),left_btn,body_clip,Place::Page));
+            let r_hit = bp.focus.item(ui, row_key("dual", 1), right_btn, body_clip, Place::Page);
             if l_hit.as_ref().is_some_and(|h|h.focused) || r_hit.focused {
                 bp.focus.hide_ring();
             }
             cfg_paint::paint_actionset_dual_buttons(
-                ui.painter(),
+                &body_painter,
                 &layout,
                 y + card_gap,
                 t!("Select Action Set"),
@@ -5417,28 +5558,20 @@ fn draw_steam_configurator_editor(
     // Local catalog quick-switch row when layouts exist, preserving existing catalog access.
     if !picker.selection.items.is_empty() {
         y += section_gap;
-        y = cfg_paint::paint_editor_section_heading(ui.painter(), &layout, y, t!("Saved Layouts"));
+        y = cfg_paint::paint_editor_section_heading(&body_painter, &layout, y, t!("Saved Layouts"));
         let current_lbl = describe_saved(&picker.selection, saved);
         let card = layout.card_rect(y, cfg_paint::EDITOR_CARD_H_CSS);
         let button = cfg_paint::BindingRowControlLayout::compute(card, cs).inline_action_btn;
         if paint_inline_btn(bp, &mut y, 90, &current_lbl, t!("Browse Layouts")) && !bp.focus.moved
-            && f.view.intersect(ui.clip_rect()).contains_rect(button)
+            && f.view.intersect(body_clip).contains_rect(button)
         {
             picker.open_editor_catalog(scope, catalog_login(f), tab_idx, EditorCatalogButton::SavedLayouts);
             ui.ctx().request_repaint();
         }
     }
 
-    let _wide_ref = layout.view.width() >= cfg_paint::REF_VIEWPORT_W_CSS * cs;
-    cfg_paint::paint_editor_footer_bar(
-        ui.painter(),
-        layout.view,
-        cs,
-        family,
-        t!("Menu"),
-        &[(SteamGlyph::FaceConfirm, t!("Select")), (SteamGlyph::FaceBack, t!("Back"))],
-    );
-    (y - top + layout.content_bottom_pad()).max(view.height())
+    let trailing = layout.content_bottom_pad().max(cfg_paint::FOOTER_HEIGHT_CSS * cs);
+    (y - top + trailing).max(view.height())
 }
 
 /// Search is view-local and only narrows already admitted, displayed layouts.
@@ -6285,7 +6418,11 @@ pub(super) fn overview_summary_scoped(
                 let identity=ep.as_ref().zip(ctx.install.as_ref()).and_then(|(e,install)|
                     client::pads::scoped_gyro_editor_scope(scope.owner,ctx.actor_login,id,&saved,&ctx.digest,&install.path,e));
                 out.gyro_mode=scoped_gyro_saved(&controller_config(id),id,identity.as_ref())
-                    .map(GyroBehaviorMode::label).unwrap_or(t!("Select controller"));
+                    .map(GyroBehaviorMode::label).unwrap_or_else(|| if ep.is_some() {
+                        t!("Source layout unavailable")
+                    } else {
+                        t!("Select controller")
+                    });
             }
         }
     }
@@ -8248,6 +8385,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                     let paddle_unit = if picker.steam_section == ControllerBindingSection::BackPaddles {
                         controller_sheet_unit(bp, ui, f.view, s)
                     } else { None };
+                    let dpad_source_editable = picker.steam_section != ControllerBindingSection::Dpad || action_sets.is_none_or(|ctx|
+                        DpadRows::from_context(Some(&ctx.context), &cfg).base_editable);
                     let mut focused_row_action = None;
                     for (idx, (row_spec, action)) in section_rows.into_iter().enumerate() {
                         let row_rect = layout.binding_row_rect(rows_rect, idx);
@@ -8261,6 +8400,12 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                                 idx,
                             ));
                         let gear_id = row_id.with("gap4-gear");
+                        if matches!(action, SteamRowAction::InspectDpad(_))
+                            && (!editable_key_source(&saved) || !dpad_source_editable)
+                        {
+                            steam_skin_controller::paint_binding_row(ui.painter(),row_rect,row_spec,false,s);
+                            continue;
+                        }
                         if gyro_tab && action==SteamRowAction::CycleGyroBehavior && gyro_mode.is_none(){
                             steam_skin_controller::paint_binding_row(ui.painter(),row_rect,row_spec,false,s);
                             continue;
@@ -8328,7 +8473,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                             paint::line(ui.painter(),g.center(),egui::Align2::CENTER_CENTER,icons::GEAR,w::font(20.0*s),ui.visuals().text_color(),g.width());
                             if ready && gear.activated && !bp.focus.moved {
                                 if let SteamRowAction::InspectDpad(i) = action {
-                                    picker.open_key(DPAD_KEYS[i], true, &saved, &f.app.local.steam_root, scope);
+                                    picker.open_key_checked(DPAD_KEYS[i], true, &saved, &f.app.local.steam_root, scope,
+                                        action_sets.map(|ctx| &ctx.document));
                                 } else if let SteamRowAction::CycleBackPaddle(slot) = action {
                                     picker.open_rear_fallback(slot,true,ReviewOrigin::Row(picker.steam_section.index(),idx,true),scope,f);
                                 }
@@ -8371,7 +8517,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                                 }
                                 SteamRowAction::InspectDpad(i) => {
                                     if !bp.focus.moved {
-                                        picker.open_key(DPAD_KEYS[i], false, &saved, &f.app.local.steam_root, scope);
+                                        picker.open_key_checked(DPAD_KEYS[i], false, &saved, &f.app.local.steam_root, scope,
+                                            action_sets.map(|ctx| &ctx.document));
                                     }
                                 }
                                 SteamRowAction::CycleActionSet => {
@@ -9334,6 +9481,93 @@ mod tests {
         }
         assert_eq!(entry["active_action_set"], 2);
         assert_eq!(read_controller_config_strict(&path).unwrap(), store);
+    }
+
+    #[test]
+    fn w50_scrolled_editor_keeps_shell_and_rear_control_identity() {
+        use cfg_paint::ConfiguratorNavTab as Tab;
+        let view = Rect::from_min_size(pos2(0.0, 56.0), vec2(1920.0, 964.0));
+        for scale in [1.0, 1.42, 1.50] {
+            let (shell, home, clip) = editor_shell_and_body(view, view.top(), scale, view);
+            let (scrolled_shell, scrolled, scrolled_clip) =
+                editor_shell_and_body(view, view.top() - 640.0, scale, view);
+            assert_eq!(shell.header, scrolled_shell.header);
+            assert_eq!(clip, scrolled_clip);
+            for tab in Tab::ALL {
+                assert_eq!(shell.rail_tab_rect(tab), scrolled_shell.rail_tab_rect(tab));
+                assert!(view.contains_rect(shell.rail_tab_rect(tab)));
+            }
+            assert!((home.title_rect.top() - scrolled.title_rect.top() - 640.0).abs() < 0.01);
+            assert_eq!(clip.top(), shell.header.bottom());
+            assert!(clip.bottom() <= view.bottom() - cfg_paint::FOOTER_HEIGHT_CSS * scale + 0.01);
+            let (cards, tail) = rear_editor_cards(&home, home.first_content_y(), scale);
+            assert_eq!(cards[0].top(), cards[1].top());
+            assert_eq!(cards[2].top(), cards[3].top());
+            assert!(cards[1].left() > cards[0].right());
+            assert!(cards[2].top() > cards[0].bottom());
+            assert!(tail > cards[3].bottom());
+            let visit = Visit { owner: 7, game: 42, opened: 3 };
+            let mut targets = std::collections::HashSet::new();
+            for (key, card) in RearKey::UI.into_iter().zip(cards) {
+                let ctl = cfg_paint::BindingRowControlLayout::compute(card, scale);
+                assert!(card.contains_rect(ctl.primary_btn));
+                assert!(card.contains_rect(ctl.gear_btn));
+                assert!(ctl.primary_btn.right() < ctl.gear_btn.left());
+                for tag in ["iprim", "igear"] {
+                    assert!(targets.insert(editor_card_id(visit, 9, 0, tag, key.card())));
+                }
+            }
+            assert_eq!(targets.len(), 8);
+        }
+        let narrow = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0));
+        let (_, layout, _) = editor_shell_and_body(narrow, 0.0, 1.5, narrow);
+        let (cards, _) = rear_editor_cards(&layout, 0.0, 1.5);
+        assert!(cards[1].top() > cards[0].bottom());
+        assert_eq!(exclusive_card_activation(true,true), (false,false));
+        assert_eq!(exclusive_card_activation(false,true), (false,true));
+        assert_eq!(exclusive_card_activation(true,false), (true,false));
+        assert_eq!(exclusive_card_activation(false,false), (false,false));
+    }
+
+    #[test]
+    fn w50_dpad_mode_and_face_commands_follow_exact_selected_set() {
+        let raw = r#""controller_mappings" {
+            "actions" { "Walk" {"title" "Walk"} "Drive" {"title" "Drive"} }
+            "group" { "id" "1" "mode" "dpad" "inputs" {} }
+            "group" { "id" "2" "mode" "four_buttons" "inputs" {} }
+            "group" { "id" "3" "mode" "four_buttons" "inputs" {
+                "button_a" { "activators" { "Full_Press" { "bindings" {
+                    "binding" "game_action Drive horn"
+                } } } }
+            } }
+            "preset" { "id" "0" "name" "Walk" "group_source_bindings" {"1" "dpad active"} }
+            "preset" { "id" "1" "name" "Drive" "group_source_bindings" {"2" "dpad active" "3" "button_diamond active"} }
+        }"#;
+        let doc = LayoutDocument::parse(raw).unwrap();
+        let encoded = doc.write();
+        let (_, sets) = client::parse_vdf_summary(&encoded);
+        let mut ctx = ActionSetContext { document: doc, digest: "synthetic".into(), device: None, endpoint: None,
+            sets, choice: BindingChoice::Auto, revision: 1,
+            scope: serde_json::json!({"account":1,"game":42,"device":{"id":"one"}}),
+            install: None, root: PathBuf::new(), preferences: 0, actor_login: 1, ui_login: 1 };
+        let drive = ctx.sets.iter().position(|s| s.name == "Drive").unwrap();
+        let mut cfg = GameControllerConfig::default();
+        cfg.action_set_scope = ctx.identity(drive);
+        assert!(cfg.action_set_scope.is_some());
+        let rows = DpadRows::from_context(Some(&ctx), &cfg);
+        assert_eq!(rows.behavior, "four_buttons");
+        assert!(!rows.base_editable);
+        assert!(!selected_set_is_base(&ctx.document, "Drive"));
+        assert!(selected_button_caption(&ctx.sets[drive], BUTTON_KEYS[0]).unwrap()
+            .to_ascii_lowercase().contains("horn"));
+        assert!(!DpadRows::read_named(Some(&ctx.document), Some("missing")).base_editable);
+        // A different device cannot retain the previous device's selected set.
+        ctx.scope["device"]["id"] = serde_json::json!("two");
+        assert!(ctx.selected(&cfg).is_none());
+        let base = DpadRows::from_context(Some(&ctx), &cfg);
+        assert_eq!(base.behavior, "dpad");
+        assert!(base.base_editable);
+        assert!(selected_set_is_base(&ctx.document, "Walk"));
     }
 
     #[test]
