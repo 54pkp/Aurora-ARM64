@@ -5853,7 +5853,9 @@ mod tests {
     fn w37_compact_activity_composer_consumes_only_fresh_uncovered_confirm() {
         let model = sample_game_model(DetailTab::Activity);
         let app = model.app_id;
-        let scope = status_fixture(Some(app));
+        // The live Activity composer binds its scope to detail_language(),
+        // not the fixed language used by the isolated reducer fixtures.
+        let scope = StatusScope { language: detail_language(), ..status_fixture(Some(app)) };
         let nav = DetailNavScope {
             owner: scope.owner, epoch: scope.login, app, visit: scope.visit,
             arrived: 0, tab: DetailTab::Activity, language: scope.language,
@@ -5864,17 +5866,25 @@ mod tests {
             ui::install_fonts(&ctx);
             let clip = Rect::from_min_max(pos2(15.0, 25.0), pos2(710.0, 670.0));
             let mut bp = BigPicture::default();
-            for (press, interactive, expected) in [(false, true, false), (true, true, true), (true, false, false)] {
+            for (press, interactive, expected) in [
+                (false, true, false), (true, true, true), (false, true, false), (true, false, false),
+            ] {
                 bp.status_intent = None;
-                bp.recording_fresh_a = press;
                 bp.focus.current = Some(opener);
                 bp.focus.by_pointer = false;
                 let mut opened = false;
                 let mut out = ctx.run_ui(egui::RawInput {
-                    screen_rect: Some(clip), ..Default::default()
+                    screen_rect: Some(clip), focused: true,
+                    events: vec![egui::Event::Key { key: egui::Key::Enter, physical_key: None,
+                        pressed: press, repeat: false, modifiers: egui::Modifiers::NONE }],
+                    ..Default::default()
                 }, |ui| {
                     ui.set_clip_rect(clip);
-                    bp.focus.begin(ui, None, press);
+                    let fresh = crate::bigpicture::input::keyboard(ui.ctx(), false)
+                        .contains(&crate::bigpicture::Press::A);
+                    assert_eq!(fresh, press);
+                    bp.recording_fresh_a = fresh;
+                    bp.focus.begin(ui, None, fresh);
                     draw_activity_tab_observed(&mut bp, ui, clip, clip, &model, scale,
                         false, false, None, Some(&mut opened), false,
                         DetailNavView { scope: Some(nav), interactive, ..Default::default() }, &mut None);
@@ -5895,7 +5905,9 @@ mod tests {
         let tab = DetailTab::Activity;
         let mut model = sample_game_model(tab);
         let app = model.app_id;
-        let scope = status_fixture(Some(app));
+        // Keep the long multilingual draft, but bind it to the actual
+        // current locale so the production composer can expose its review.
+        let scope = StatusScope { language: detail_language(), ..status_fixture(Some(app)) };
         let nav = DetailNavScope {
             owner: scope.owner, epoch: scope.login, app, visit: scope.visit,
             arrived: 0, tab, language: scope.language,
@@ -5918,15 +5930,26 @@ mod tests {
                 let active = model.active_tab;
                 let mut share = false;
                 let mut out = ctx.run_ui(egui::RawInput {
-                    screen_rect: Some(screen), ..Default::default()
+                    screen_rect: Some(screen), focused: true,
+                    events: vec![
+                        egui::Event::Key { key: egui::Key::Enter, physical_key: None,
+                            pressed: press, repeat: false, modifiers: egui::Modifiers::NONE },
+                        egui::Event::Key { key: egui::Key::PageDown, physical_key: None,
+                            pressed: switch, repeat: false, modifiers: egui::Modifiers::NONE },
+                    ],
+                    ..Default::default()
                 }, |ui| {
                     ui.set_clip_rect(screen);
                     bp.focus.current = Some(if active == tab { post } else { active.id() });
                     bp.focus.by_pointer = false;
-                    bp.recording_fresh_a = press;
-                    bp.focus.begin(ui, None, press);
+                    let presses = crate::bigpicture::input::keyboard(ui.ctx(), false);
+                    let fresh = presses.contains(&crate::bigpicture::Press::A);
+                    let rb = presses.contains(&crate::bigpicture::Press::Rb);
+                    assert_eq!((fresh, rb), (press, switch));
+                    bp.recording_fresh_a = fresh;
+                    bp.focus.begin(ui, None, fresh);
                     let (height, action, _) = draw_inner_observed(&mut bp, ui, DetailDrawInput {
-                        view, top: view.top() - scroll, scale, lb: false, rb: switch, start: false,
+                        view, top: view.top() - scroll, scale, lb: false, rb, start: false,
                         glyph_family: GlyphFamily::SteamDeck, logo_anchor: None,
                         interface_high_contrast: Some(false), steam_launcher: true,
                         standard_text_scale: false, steam_art: None, store_shots: Vec::new(), social: None,
@@ -8179,10 +8202,18 @@ mod tests {
         start: bool,
         press: bool,
     ) -> (Vec<Shape>, Option<GameDetailAction>) {
+        run_detail_frame_surface(bp, model, lb, rb, start, press, false)
+    }
+
+    fn run_detail_frame_surface(
+        bp: &mut BigPicture, model: &GameDetailModel, lb: bool, rb: bool, start: bool,
+        press: bool, steam_launcher: bool,
+    ) -> (Vec<Shape>, Option<GameDetailAction>) {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
         let view = Rect::from_min_max(pos2(0.0, 40.0), pos2(1280.0, 680.0));
         let ctx = egui::Context::default();
         ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        if steam_launcher { ui::install_fonts(&ctx); }
         ctx.data_mut(|d| {
             d.insert_temp(
                 Id::unique("aurora_active_skin"),
@@ -8192,18 +8223,29 @@ mod tests {
         paint::set_reduced_motion_ctx(&ctx, true);
 
         let mut action = None;
-        let secondary_target = bp.focus.current.is_some_and(|id| [
+        let secondary_target = bp.focus.current.filter(|id| [
             detail_gear_id(model.app_id), detail_controller_id(model.app_id),
             detail_favorite_id(model.app_id), detail_stop_id(model.app_id),
-        ].contains(&id));
-        let mut run = |press| ctx.run_ui(
+        ].contains(id));
+        let mut run = |press: bool| ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(screen), focused: true,
+                events: if press { vec![egui::Event::Key { key: egui::Key::Enter, physical_key: None,
+                    pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }] } else { Vec::new() },
                 ..Default::default()
             },
             |ui| {
-                bp.recording_fresh_a = press;
-                bp.focus.begin(ui, None, press);
+                if steam_launcher { ui.set_clip_rect(view); }
+                let fresh = crate::bigpicture::input::keyboard(ui.ctx(), false).contains(&crate::bigpicture::Press::A);
+                assert_eq!(fresh, press);
+                bp.recording_fresh_a = fresh;
+                bp.focus.begin(ui, None, fresh);
+                if let Some(id) = secondary_target.filter(|_| fresh && !start) {
+                    let key = private_ui_id(("detail-secondary-gesture", id, ui.ctx().viewport_id()));
+                    assert!(ui.ctx().data(|d| d.get_temp::<DetailPrimaryGesture>(key)).is_some_and(|g|
+                        g.visible.is_some() && g.frame.checked_add(1) == Some(ui.ctx().cumulative_frame_nr())),
+                        "secondary action requires a genuinely observed preceding visible frame");
+                }
                 let (_, act) = draw_inner(
                     bp,
                     ui,
@@ -8216,8 +8258,8 @@ mod tests {
                         start,
                         glyph_family: GlyphFamily::SteamDeck,
                         logo_anchor: None,
-                        interface_high_contrast: None,
-                        steam_launcher: false, standard_text_scale: false, steam_art: None, store_shots: Vec::new(), social: None, share: None, family: None, primary_scope: None,
+                        interface_high_contrast: steam_launcher.then_some(false),
+                        steam_launcher, standard_text_scale: false, steam_art: None, store_shots: Vec::new(), social: None, share: None, family: None, primary_scope: None,
                         secondary_scope: Some(Id::new(("detail-action-row-fixture", model.app_id))),
                     },
                     model,
@@ -8225,7 +8267,11 @@ mod tests {
                 action = act;
             },
         );
-        if press && secondary_target && !start {
+        if press && !start && (secondary_target.is_some() || steam_launcher) {
+            // At frame zero a default DetailPrimaryGesture intentionally
+            // cannot publish a same-frame witness. Complete two actual
+            // neutral draws before the later fresh physical confirmation.
+            run(false).textures_delta.clear();
             run(false).textures_delta.clear();
         }
         let mut out = run(press);
@@ -8818,10 +8864,12 @@ mod tests {
             (DetailTab::GameInfo.id(), GameDetailAction::SelectTab(DetailTab::GameInfo)),
             (detail_gear_id(model.app_id), GameDetailAction::OpenGearMenu),
         ] {
-            let mut bp_act = BigPicture::default();
-            bp_act.focus.current = Some(target_id);
-            let (_, act) = run_detail_frame(&mut bp_act, &model, false, false, false, true);
-            assert_eq!(act, Some(expected));
+            for steam_launcher in [false, true] {
+                let mut bp_act = BigPicture::default();
+                bp_act.focus.current = Some(target_id);
+                let (_, act) = run_detail_frame_surface(&mut bp_act, &model, false, false, false, true, steam_launcher);
+                assert_eq!(act, Some(expected.clone()));
+            }
         }
         let mut bp_start = BigPicture::default();
         let (_, start_act) = run_detail_frame(&mut bp_start, &model, false, false, true, false);
