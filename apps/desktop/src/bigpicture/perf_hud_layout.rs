@@ -1870,10 +1870,11 @@ mod tests {
                 let mut raw = egui::RawInput { screen_rect: Some(vp), ..Default::default() };
                 raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(dpi);
                 let mut layout = compute_perf_hud_layout(level, &snap, vp, HudCorner::BottomRight, HudLocale::ZhCn).unwrap();
-                let output = ctx.run_ui(raw, |ui| {
+                let mut output = ctx.run_ui(raw, |ui| {
                     reflow_hud_rows(ui.ctx(), &mut layout, vp, HudCorner::BottomRight);
                     paint_layout_contents(ui.painter(), &layout, &snap);
                 });
+                output.textures_delta.clear();
                 assert!(vp.contains_rect(layout.panel_rect), "{dpi} {level:?}");
                 let rect = hud_text_rect(&layout);
                 let mut rendered = Vec::new();
