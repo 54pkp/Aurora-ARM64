@@ -844,6 +844,11 @@ pub(crate) struct LibraryFilterDrawerState {
     view: LibraryOverlayView,
     sort_cancel_pointer: Option<Rect>,
     sort_cancel_painted: Option<(Rect, Rect)>,
+    sort_choice_painted: Option<SortChoicePaint>,
+    sort_choice_pointer: Option<SortChoiceRow>,
+    sort_choice_frame: Option<u64>,
+    sort_choice_finished: bool,
+    sort_scroll_input: bool,
     gap16: gap16_filter::Navigation,
     w08_controls: bool,
     center_fallback: bool,
@@ -870,6 +875,11 @@ impl LibraryFilterDrawerState {
             view: LibraryOverlayView::Filters,
             sort_cancel_pointer: None,
             sort_cancel_painted: None,
+            sort_choice_painted: None,
+            sort_choice_pointer: None,
+            sort_choice_frame: None,
+            sort_choice_finished: false,
+            sort_scroll_input: false,
             gap16: Default::default(),
             w08_controls: false,
             center_fallback: false,
@@ -968,6 +978,7 @@ impl LibraryFilterDrawerState {
         self.filter_scope=Some(scope);self.dir=None;self.press=false;self.focus=Focus::default();
         self.sort_cancel_pointer = None;
         self.sort_cancel_painted = None;
+        self.reset_sort_choice();
         self.gap16=Default::default();self.scroll=Scroller::default();self.filter_draft=None;
         self.shortcut_draft=None;
         self.batch_filter_draft=None; self.filter_batch.clear(); self.w08_touch=W08Touch::default();
@@ -1035,6 +1046,14 @@ impl LibraryFilterDrawerState {
         }
     }
 
+    fn reset_sort_choice(&mut self) {
+        self.sort_choice_painted = None;
+        self.sort_choice_pointer = None;
+        self.sort_choice_frame = None;
+        self.sort_choice_finished = false;
+        self.sort_scroll_input = false;
+    }
+
     fn finish_filter(&mut self, apply: bool) -> (Option<LibraryAction>, bool) {
         self.press = false; self.dir = None;
         if !apply {
@@ -1043,6 +1062,7 @@ impl LibraryFilterDrawerState {
             self.shortcut_draft = None;
             self.sort_cancel_pointer = None;
             self.sort_cancel_painted = None;
+            self.reset_sort_choice();
         }
         let action = self.filter_draft.as_mut().and_then(|session| {
             if std::mem::replace(&mut session.consumed, true) || !apply
@@ -1123,6 +1143,7 @@ impl LibraryFilterDrawerState {
             }
             Press::Scroll(ticks) => {
                 self.scroll.target += f32::from(ticks) * 48.0;
+                self.sort_scroll_input |= self.is_sort_menu() && ticks != 0;
                 false
             }
             _ => false,
@@ -5256,10 +5277,61 @@ fn draw_reference_sort_picker_shell(ui: &Ui, bounds: Rect, card: Rect) -> bool {
     dismissed
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SortChoiceRow {
+    entry: SortMenuEntry,
+    rect: Rect,
+}
+
+#[derive(PartialEq)]
+struct SortChoiceScope {
+    owner: Option<FilterScope>,
+    viewport: egui::ViewportId,
+    clip: Rect,
+    current: SortMenuEntry,
+    entries: Vec<SortMenuEntry>,
+}
+
+struct SortChoicePaint {
+    scope: SortChoiceScope,
+    frame: u64,
+    rows: Vec<SortChoiceRow>,
+}
+
+// A release cannot borrow an option that moved under a held finger or was
+// newly revealed. These stamps represent exact selectable, fully visible rows.
+fn sort_choice_pointer_release(
+    armed: &mut Option<SortChoiceRow>, ready: &[SortChoiceRow], events: &[egui::Event],
+) -> Option<SortChoiceRow> {
+    if armed.is_some_and(|old| !ready.contains(&old)) { *armed = None; }
+    let mut picked = None;
+    for event in events {
+        match event {
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, .. } => {
+                if *pressed {
+                    if armed.is_some() || picked.is_some() { *armed = None; return None; }
+                    *armed = ready.iter().copied().find(|row| row.rect.contains(*pos));
+                } else {
+                    picked = armed.take().filter(|row| ready.contains(row) && row.rect.contains(*pos));
+                }
+            }
+            egui::Event::PointerMoved(pos) | egui::Event::Touch { pos, phase: egui::TouchPhase::Move, .. } => {
+                if armed.is_some_and(|row| !row.rect.contains(*pos)) { *armed = None; }
+            }
+            egui::Event::PointerGone => { *armed = None; }
+            egui::Event::WindowFocused(false) | egui::Event::Touch { phase: egui::TouchPhase::Cancel, .. } => {
+                *armed = None; return None;
+            }
+            _ => {}
+        }
+    }
+    picked
+}
+
 fn draw_sort_picker_row(
     ui: &Ui, focus: &mut Focus, entry: SortMenuEntry, row: SortPickerRow, viewport: Rect,
     current: SortMenuEntry, text: SortPickerText,
-) -> Option<SortMenuEntry> {
+) -> Option<(SortMenuEntry, bool)> {
     let rect = row.rect;
     let selectable = entry.enabled();
     // Presentation-only entries may have stable IDs (for assertions), but
@@ -5301,10 +5373,9 @@ fn draw_sort_picker_row(
     }
     let (label_pos, galley) = text.layout_label(&p, entry, label, row, available, ink);
     p.galley(label_pos, galley, ink);
-    if hit.is_some_and(|h| h.activated) && rect.intersect(viewport).is_positive() {
-        return Some(entry);
-    }
-    None
+    hit.filter(|h| h.activated).map(|h| {
+        (entry, h.response.is_some_and(|r| r.clicked_by(egui::PointerButton::Primary)))
+    })
 }
 
 fn w08_sort_cancel_id() -> Id {
@@ -5370,9 +5441,16 @@ fn draw_sort_picker(
     entries: &[SortMenuEntry],
     steam_layout: bool,
 ) -> (Option<SortMenuEntry>, bool) {
+    if state.sort_choice_finished { return (None, true); }
     let game_sort = matches!(current, SortMenuEntry::Mode(_));
     let was_painted = state.sort_cancel_painted.take();
     let mut pointer = state.sort_cancel_pointer.take();
+    let prior_choices = state.sort_choice_painted.take();
+    let mut choice_pointer = state.sort_choice_pointer.take();
+    let frame = ui.ctx().cumulative_frame_nr();
+    let fresh_pass = state.sort_choice_frame != Some(frame);
+    state.sort_choice_frame = Some(frame);
+    let manual_scroll = std::mem::take(&mut state.sort_scroll_input);
     if !primitives::rect_is_finite(screen) {
         return (None, false);
     }
@@ -5429,6 +5507,7 @@ fn draw_sort_picker(
         content_rows
     };
     let height = rows_height + cancel_h;
+    let old_touch = state.w08_touch.contact.as_ref().map(|c| (c.device, c.id));
     let touch = if state.w08_controls { state.w08_touch.read(ui, list) } else { W08TouchSample::default() };
     touch.apply(&mut state.scroll);
     if dismissed && !touch.blocks_tap { return (None, true); }
@@ -5442,7 +5521,9 @@ fn draw_sort_picker(
         state.focus.current = Some(active_id);
         let idx = entries.iter().position(|&entry| entry == current).unwrap_or(0);
         let top = idx as f32 * row_h;
-        state.scroll.reveal(top, top + row_h, list.height(), 0.0);
+        // Match the normal drawer follow margin on the first paint so the
+        // checked row is fully settled rather than beginning a second scroll.
+        state.scroll.reveal(top, top + row_h, list.height(), 10.0);
         state.scroll.clamp(height, list.height());
         state.scroll.pos = state.scroll.target;
     }
@@ -5450,9 +5531,52 @@ fn draw_sort_picker(
     let dir = input_dir.filter(|dir| matches!(dir, Dir::Up | Dir::Down));
     let can_activate = std::mem::take(&mut state.press);
     let body = menu::clipped_child(ui, list, list);
-    state.focus.begin_drawer(&body, dir, can_activate && !opening && input_dir.is_none() && !touch.blocks_tap, |_| false, true);
+    let events = body.input(|input| input.events.clone());
+    let wheel_active = body.rect_contains_pointer(viewport)
+        && body.input(|input| input.smooth_scroll_delta.y != 0.0)
+        || events.iter().any(|event| matches!(event, egui::Event::MouseWheel { delta, .. } if delta.x != 0.0 || delta.y != 0.0));
+    let mut touch_id = old_touch;
+    let mixed_touch = events.iter().any(|event| {
+        if let egui::Event::Touch { device_id, id, .. } = event {
+            let token = (*device_id, *id);
+            if touch_id.is_some_and(|old| old != token) { return true; }
+            touch_id = Some(token);
+        }
+        false
+    });
+    let pointer_flow = old_touch.is_some() || events.iter().any(|event| matches!(event, egui::Event::Touch { .. }))
+        || body.input(|input| input.pointer.primary_down()
+            || input.pointer.primary_pressed() || input.pointer.primary_released());
+    let quiet = !wheel_active && !manual_scroll && !touch.blocks_tap && !mixed_touch
+        && !(can_activate && pointer_flow);
+    if !pointer_flow { choice_pointer = None; }
+    let controller_press = fresh_pass && can_activate && !opening && input_dir.is_none() && quiet && !pointer_flow;
+    state.focus.begin_drawer(&body, dir, controller_press, |_| false, true);
+    let controller_target = controller_press.then_some(state.focus.current).flatten();
     state.scroll.clamp(height, viewport.height());
     let painted_pos = state.scroll.pos;
+    let choice_scope = SortChoiceScope {
+        owner: state.filter_scope, viewport: ui.ctx().viewport_id(), clip: viewport, current,
+        entries: entries.to_vec(),
+    };
+    let drawn_rows: Vec<_> = entries.iter().enumerate().filter(|(_, e)| e.enabled()).map(|(i, &entry)| {
+        SortChoiceRow { entry, rect: SortPickerRow::new(list, i, row_h, painted_pos, reference).rect }
+    }).collect();
+    let prior = prior_choices.as_ref().filter(|paint| paint.scope == choice_scope
+        && frame.checked_sub(paint.frame).is_some_and(|gap| gap <= 1));
+    let ready_rows: Vec<_> = if !opening && input_dir.is_none() && quiet {
+        drawn_rows.iter().copied().filter(|row| {
+            prior.is_some_and(|paint| paint.rows.contains(row))
+                && sort_cancel_is_settled(row.rect, viewport, painted_pos, &state.scroll)
+        }).collect()
+    } else { Vec::new() };
+    let previous_frame = prior.is_some_and(|paint| paint.frame != frame);
+    let pointer_choice = if fresh_pass && previous_frame {
+        sort_choice_pointer_release(&mut choice_pointer, &ready_rows, &events)
+    } else {
+        if fresh_pass || choice_pointer.is_some_and(|row| !ready_rows.contains(&row)) { choice_pointer = None; }
+        None
+    };
     let cancel_id = w08_sort_cancel_id();
     // At the end of the scroll use the exact clip edge, avoiding a rounding
     // gap that could make a fully revealed row fail containment indefinitely.
@@ -5461,11 +5585,8 @@ fn draw_sort_picker(
         pos2(viewport.left(), cancel_bottom - cancel_h),
         pos2(viewport.right(), cancel_bottom),
     );
-    let controller_confirm = can_activate && !opening && input_dir.is_none() && !touch.blocks_tap
-        && state.focus.current == Some(cancel_id);
-    let wheel_active = body.rect_contains_pointer(viewport)
-        && body.input(|input| input.smooth_scroll_delta.y != 0.0);
-    let ready = !opening && input_dir.is_none() && !wheel_active && !touch.blocks_tap
+    let controller_confirm = controller_target == Some(cancel_id);
+    let ready = fresh_pass && !opening && input_dir.is_none() && quiet
         && was_painted == Some((cancel_rect, viewport))
         && sort_cancel_is_settled(cancel_rect, viewport, painted_pos, &state.scroll);
     // A touch/mouse click starts earlier than its release. It cannot gain
@@ -5474,10 +5595,10 @@ fn draw_sort_picker(
         sort_cancel_pointer_release(&mut pointer, cancel_rect, ready, &input.events)
     });
 
-    let mut action = None;
+    let mut attempt = None;
     for (i, &entry) in entries.iter().enumerate() {
-        let row = SortPickerRow::new(list, i, row_h, state.scroll.pos, reference);
-        action = action.or(draw_sort_picker_row(&body, &mut state.focus, entry, row, list, current, text));
+        let row = SortPickerRow::new(list, i, row_h, painted_pos, reference);
+        attempt = attempt.or(draw_sort_picker_row(&body, &mut state.focus, entry, row, list, current, text));
     }
     let cancel = primitives::sp_button(
         &body, &mut state.focus, cancel_id, cancel_rect, viewport,
@@ -5485,17 +5606,31 @@ fn draw_sort_picker(
     );
     let cancel_touch = cancel.response.as_ref().is_some_and(|r| r.clicked());
     state.focus.end(&[active_id], active_id);
-    menu::scroll_body_with_follow(&body, &state.focus, &mut state.scroll, list, height, 0.0, true, !touch.blocks_tap);
-    let still_settled = !wheel_active && !touch.blocks_tap
+    // Do not launch a second focus-follow scroll when a pointer just
+    // selected a complete row. Manual scroll/drag already owns motion.
+    menu::scroll_body_with_follow(&body, &state.focus, &mut state.scroll, list, height, 0.0, true,
+        !touch.blocks_tap && !pointer_flow && !manual_scroll);
+    let still_settled = quiet
         && sort_cancel_is_settled(cancel_rect, viewport, painted_pos, &state.scroll);
     if still_settled {
         state.sort_cancel_painted = Some((cancel_rect, viewport));
         state.sort_cancel_pointer = pointer;
     }
 
+    let choices_settled = quiet && !ui.ctx().will_discard()
+        && painted_pos == state.scroll.pos && painted_pos == state.scroll.target;
+    if choices_settled {
+        let rows: Vec<_> = drawn_rows.iter().copied().filter(|row| {
+            sort_cancel_is_settled(row.rect, viewport, painted_pos, &state.scroll)
+        }).collect();
+        state.sort_choice_pointer = choice_pointer.filter(|row| rows.contains(row));
+        state.sort_choice_painted = Some(SortChoicePaint { scope: choice_scope, frame, rows });
+    }
+
     if touch.blocks_tap || opening { return (None, false); }
 
     if cancel.activated || controller_confirm {
+        state.sort_choice_pointer = None;
         if cancel.activated && ready && still_settled
             && (controller_confirm || (cancel_touch && pointer_confirm))
         {
@@ -5513,8 +5648,33 @@ fn draw_sort_picker(
         // Reveal consumes this press. No deferred activation can survive it.
         return (None, false);
     }
-    let selected=action.is_some();
-    (action,selected)
+    if let Some((entry, clicked)) = attempt
+        && let Some(row) = drawn_rows.iter().copied().find(|row| row.entry == entry)
+    {
+        let controller_choice = controller_target == Some(entry.id())
+            && state.focus.current == Some(entry.id()) && !state.focus.moved;
+        if fresh_pass && previous_frame && choices_settled && ready_rows.contains(&row)
+            && (controller_choice || (clicked && pointer_choice == Some(row)))
+        {
+            state.sort_choice_finished = true;
+            state.sort_choice_pointer = None;
+            state.sort_choice_painted = None;
+            return (Some(entry), true);
+        }
+        // A clipped/moving row can reveal, but the consumed press never
+        // becomes a delayed preference write. Manual scroll keeps ownership.
+        if fresh_pass && quiet && !ui.ctx().will_discard() {
+            let top = row.rect.top() - viewport.top() + painted_pos;
+            state.scroll.reveal(top, top + row.rect.height(), viewport.height(), 0.0);
+            state.scroll.clamp(height, viewport.height());
+            state.sort_choice_pointer = None;
+            if state.scroll.pos != state.scroll.target {
+                state.sort_choice_painted = None;
+                ui.ctx().request_repaint();
+            }
+        }
+    }
+    (None, false)
 }
 
 /// Start on a tab or the empty shelf never borrows an unrelated game's AppId.
@@ -10337,6 +10497,116 @@ mod tests {
             let (action,closed,_) = w07_sort_frame(&ctx,&mut state,screen,1.0,&model,vec![]);
             assert_eq!((action,closed),(Some(LibraryAction::SetSort(mode)),true));
         }
+    }
+
+    #[test]
+    fn w34_sort_one_visible_pixel_and_wheel_confirm_only_reveal_then_fresh_select() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(640.0, 360.0));
+        let model = sample_model(LibraryTab::AllGames);
+        let mut state = LibraryFilterDrawerState::sort_menu(0.0);
+        let scale = 1.3;
+        assert_eq!((w07_sort_frame(&ctx, &mut state, screen, scale, &model, vec![]).0), None);
+        let clip = state.sort_choice_painted.as_ref().expect("settled opening paint").scope.clip;
+        let id = sort_menu_id(LibrarySortMode::Size);
+        state.focus.current = Some(id);
+        let old = state.focus.focused().expect("real registered sort row").0;
+        let offset = old.top() - clip.bottom() + state.scroll.pos + 1.0;
+        assert!(offset > 0.0);
+        state.scroll.pos = offset;
+        state.scroll.target = offset;
+        state.handle_press(Press::A, 0.1);
+        let (action, close, _) = sort_frame_observe(&ctx, &mut state, screen, scale, &model, vec![], |ui, state| {
+            let full = state.focus.focused().expect("still focused row").0;
+            let hit = ui.ctx().read_response(id).expect("visible sliver").interact_rect;
+            assert!(!clip.contains_rect(full));
+            assert!((hit.height() - 1.0).abs() < 0.5, "{hit:?}");
+        });
+        assert_eq!((action, close), (None, false));
+        assert!(state.scroll.target > offset);
+        for _ in 0..3 {
+            state.scroll.pos = state.scroll.target;
+            let (action, close, _) = w07_sort_frame(&ctx, &mut state, screen, scale, &model, vec![]);
+            assert_eq!((action, close), (None, false), "reveal never queues an A");
+        }
+        let settled_pos = state.scroll.pos;
+        let target = state.sort_choice_painted.as_ref().unwrap().rows.iter()
+            .find(|row| row.entry == SortMenuEntry::Mode(LibrarySortMode::Size)).unwrap().rect.center();
+        let wheel = egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, -12.0),
+            phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Unknown,
+            modifiers: egui::Modifiers::NONE,
+        };
+        state.handle_press(Press::A, 0.2);
+        let (action, close, _) = w07_sort_frame(&ctx, &mut state, screen, scale, &model,
+            vec![egui::Event::PointerMoved(target), wheel]);
+        assert_eq!((action, close), (None, false), "wheel+A cannot write");
+        state.handle_press(Press::A, 0.3);
+        let (action, close, _) = w07_sort_frame(&ctx, &mut state, screen, scale, &model, vec![]);
+        assert_eq!((action, close), (None, false), "unsettled/freshly moved paint cannot write");
+        // Restore the known revealed scroll coordinate in the isolated
+        // fixture while real wheel smoothing drains; only a genuinely stable
+        // painted witness may permit a later independent confirm.
+        for _ in 0..64 {
+            state.scroll.pos = settled_pos;
+            state.scroll.target = settled_pos;
+            let (action, close, _) = w07_sort_frame(&ctx, &mut state, screen, scale, &model, vec![]);
+            assert_eq!((action, close), (None, false));
+            if state.sort_choice_painted.as_ref().is_some_and(|paint| paint.rows.iter().any(|row| row.entry.id() == id)) {
+                break;
+            }
+        }
+        assert_eq!(state.focus.current, Some(id));
+        assert!(state.sort_choice_painted.as_ref().unwrap().rows.iter().any(|row| row.entry.id() == id));
+        state.handle_press(Press::A, 0.4);
+        let (action, close, _) = w07_sort_frame(&ctx, &mut state, screen, scale, &model, vec![]);
+        assert_eq!((action, close), (Some(LibraryAction::SetSort(LibrarySortMode::Size)), true));
+        state.handle_press(Press::A, 0.5);
+        let (action, close, _) = w07_sort_frame(&ctx, &mut state, screen, scale, &model, vec![]);
+        assert_eq!((action, close), (None, true), "the terminal picker cannot write again");
+        assert_eq!(model.sort_mode, LibrarySortMode::Title);
+    }
+
+    #[test]
+    fn w34_collection_sort_stale_touch_cannot_transfer_across_reordered_rows() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let mut state = LibraryFilterDrawerState::sort_menu(0.0);
+        state.w08_controls = true;
+        let current = SortMenuEntry::Collection(CollectionSort::NameAscending);
+        let selected = SortMenuEntry::Collection(CollectionSort::NameDescending);
+        let entries = COLLECTION_SORT_MENU_ENTRIES;
+        let mut reordered = entries;
+        reordered.swap(1, 2);
+        let frame = |state: &mut LibraryFilterDrawerState, entries: &[SortMenuEntry], events| {
+            let mut result = (None, false);
+            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                result = draw_sort_picker(state, ui, screen, 1.0, current, entries, true);
+            }).textures_delta.clear();
+            result
+        };
+        let edge = |pos, pressed| egui::Event::PointerButton {
+            pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+        };
+        let touch = |pos, phase| egui::Event::Touch {
+            device_id: egui::TouchDeviceId(1), id: egui::TouchId(1), phase, pos, force: None,
+        };
+        assert_eq!(frame(&mut state, &entries, vec![]), (None, false));
+        let at = state.sort_choice_painted.as_ref().unwrap().rows.iter()
+            .find(|row| row.entry == selected).unwrap().rect.center();
+        assert_eq!(frame(&mut state, &entries, vec![egui::Event::PointerMoved(at),
+            touch(at, egui::TouchPhase::Start), edge(at, true)]), (None, false));
+        assert!(state.sort_choice_pointer.is_some());
+        assert_eq!(frame(&mut state, &reordered, vec![touch(at, egui::TouchPhase::End), edge(at, false)]),
+            (None, false), "new row under the stale touch is not authorized");
+        assert_eq!(frame(&mut state, &reordered, vec![]), (None, false));
+        let at = state.sort_choice_painted.as_ref().unwrap().rows.iter()
+            .find(|row| row.entry == selected).unwrap().rect.center();
+        assert_eq!(frame(&mut state, &reordered, vec![egui::Event::PointerMoved(at),
+            touch(at, egui::TouchPhase::Start), edge(at, true)]), (None, false));
+        assert_eq!(frame(&mut state, &reordered, vec![touch(at, egui::TouchPhase::End), edge(at, false)]),
+            (Some(selected), true));
+        assert_eq!(frame(&mut state, &reordered, vec![edge(at, false)]), (None, true));
     }
 
     #[test]
