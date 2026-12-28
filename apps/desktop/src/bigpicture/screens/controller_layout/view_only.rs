@@ -94,7 +94,7 @@ struct DocumentView {
 }
 
 fn binding_caption(value: &str) -> String {
-    super::summary_caption(value).trim().to_owned()
+    super::super::controller_layout::summary_caption(value).trim().to_owned()
 }
 
 fn binding_label(command: &str) -> String {
@@ -356,7 +356,7 @@ impl ViewLayoutSnapshot {
 }
 
 fn metadata_caption(value: &str) -> Option<String> {
-    let text = super::summary_caption(value);
+    let text = super::super::controller_layout::summary_caption(value);
     let trimmed = text.trim();
     (!trimmed.is_empty() && !trimmed.starts_with('#')).then(|| trimmed.to_owned())
 }
@@ -695,6 +695,16 @@ mod tests {
         "preset" { "id" "0" "name" "one" "group_source_bindings" { "1" "button_diamond active" "2" "button_diamond inactive" } }
         "preset" { "id" "1" "name" "two" "group_source_bindings" { "2" "button_diamond active" } }
     }"#;
+
+    #[test]
+    fn w43_view_only_reuses_shared_caption_sanitizer() {
+        let caption = " \u{202e}e\u{301}\n\u{6d4b}\u{8bd5}\u{0000}\u{2069} ";
+        let expected = "e\u{301}\n\u{6d4b}\u{8bd5}";
+        assert_eq!(binding_caption(caption), expected);
+        assert_eq!(metadata_caption(caption).as_deref(), Some(expected));
+        assert_eq!(metadata_caption(" \u{2066}#raw_token\u{2069}"), None);
+        assert_eq!(metadata_caption(" \u{0000}\u{202e} "), None);
+    }
 
     #[test]
     fn w33_view_only_uses_shared_configurator_for_saved_binding() {
