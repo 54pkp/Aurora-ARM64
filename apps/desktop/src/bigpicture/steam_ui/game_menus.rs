@@ -4356,25 +4356,25 @@ fn w13_properties_seven_tabs_enter_and_return_without_replaying_a() {
             let body = focus.item(ui, field, body, screen, Place::Page);
             assert!(!rail.activated && !body.activated);
         };
-        let _ = ctx.run_ui(input(), |ui| {
+        ctx.run_ui(input(), |ui| {
             focus.begin(ui, None, false);
             focus.current = Some(tab.id());
             register(ui, &mut focus);
-        });
-        let _ = ctx.run_ui(input(), |ui| {
+        }).textures_delta.clear();
+        ctx.run_ui(input(), |ui| {
             focus.begin(ui, Some(Dir::Right), true);
             let enter = properties_column_move(&mut focus, tab, tabs, false);
             assert!(enter);
             focus.set_first_page_entry(enter);
             register(ui, &mut focus);
             assert_eq!(focus.current, Some(field));
-        });
-        let _ = ctx.run_ui(input(), |ui| {
+        }).textures_delta.clear();
+        ctx.run_ui(input(), |ui| {
             focus.begin(ui, Some(Dir::Left), true);
             assert!(!properties_column_move(&mut focus, tab, tabs, false));
             register(ui, &mut focus);
             assert_eq!(focus.current, Some(tab.id()));
-        });
+        }).textures_delta.clear();
     }
 }
 
@@ -7070,9 +7070,8 @@ mod tests {
                 let install_dir = library.join("steamapps").join("common").join(name);
                 std::fs::create_dir_all(&install_dir).unwrap();
                 std::fs::create_dir_all(move_dest.join("steamapps/common")).unwrap();
-                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 {
-                    // The native Move rows use actual discovery identities
+                    // The real Move picker uses actual discovery identities
                     // and scanned libraries, not the legacy cached targets.
                     // Both real directories belong to the isolated demo root.
                     let path = move_dest.to_str().expect("UTF-8 fixture path")
@@ -7082,15 +7081,16 @@ mod tests {
                     let scanned = local::load(Some(library.clone())).expect("scan isolated source and destination");
                     assert!(scanned.libraries.contains(&library));
                     assert!(scanned.libraries.contains(&move_dest));
-                    assert!(local::odin_storage::scanned_library(&library).is_ok(),
-                        "native source identity must be scanned");
-                    assert!(local::odin_storage::scanned_library(&move_dest).is_ok(),
-                        "native destination identity must be scanned");
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    {
+                        assert!(local::odin_storage::scanned_library(&library).is_ok(),
+                            "native source identity must be scanned");
+                        assert!(local::odin_storage::scanned_library(&move_dest).is_ok(),
+                            "native destination identity must be scanned");
+                        app.local.incomplete_scans = scanned.incomplete_scans;
+                    }
                     app.local.libraries = scanned.libraries;
-                    app.local.incomplete_scans = scanned.incomplete_scans;
                 }
-                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-                app.local.libraries.push(library.clone());
                 app.local.games.push(model::InstalledGame {
                     app_id: id, name: name.into(), install_dir, library,
                     size_on_disk: 64, last_updated: None, last_update_bytes: None,
@@ -7250,32 +7250,56 @@ mod tests {
                 #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                 { bp.manage.move_targets = vec![(move_dest.clone(), Some(1 << 30))]; }
                 bp.manage.property_tab = GamePropertiesTab::InstalledFiles;
+                // The current Installed Files page has explicit, mutually-exclusive Move
+                // and Manage panels. Traverse their real focus targets; do not fabricate a
+                // flat destination or uninstall row before its parent is opened.
+                macro_rules! reveal_fixture_row {
+                    ($row:expr, $label:literal) => {{
+                        let row = $row;
+                        bp.focus.current = Some(row);
+                        let actual_scroll = bp.scroller("page").pos;
+                        let (height, rect) = tick(&mut bp, false);
+                        let offset = (actual_scroll + rect.expect($label).center().y - view.center().y)
+                            .clamp(0.0, (height - view.height()).max(0.0));
+                        bp.scroller("page").pos = offset;
+                        bp.scroller("page").target = offset;
+                        let (_, revealed) = tick(&mut bp, false);
+                        assert!(bp.focus.exists(row), "missing real {}", $label);
+                        assert_eq!(bp.focus.current, Some(row));
+                        assert!(view.contains_rect(revealed.expect($label)), "clipped {}", $label);
+                        offset
+                    }};
+                }
+                let move_picker = Id::unique(("bp-installed-move-picker", id));
+                let move_back = move_picker.with("back");
                 let move_id = Id::unique(("bp-manage-move", id, &move_dest));
-                bp.focus.current = Some(move_id);
-                let (height, rect) = tick(&mut bp, false);
-                let move_offset = (rect.expect("real scanned Move row").center().y - view.center().y)
-                    .clamp(0.0, (height - view.height()).max(0.0));
-                bp.scroller("page").pos = move_offset;
-                bp.scroller("page").target = move_offset;
-                let (_, revealed_move) = tick(&mut bp, false);
-                assert!(bp.focus.exists(move_id));
-                assert_eq!(bp.focus.current, Some(move_id));
-                assert!(view.contains_rect(revealed_move.expect("entire real Move row after reveal")));
-                // Never confirm Move. Restore the starting viewport, then
-                // preserve the existing uninstall/review cancellation test.
+                reveal_fixture_row!(move_picker, "Move picker entry");
+                assert!(!bp.focus.exists(move_id), "destination must not precede its owner");
+                tick(&mut bp, true);
+                tick(&mut bp, false);
+                assert!(bp.focus.exists(move_back), "real Move picker opened");
+                assert!(!bp.focus.exists(move_picker), "parent cannot be a second action owner");
+                reveal_fixture_row!(move_id, "entire real Move row after reveal");
+                // Never confirm Move. Explicitly cancel the real picker and check its return.
+                reveal_fixture_row!(move_back, "Move picker cancel");
+                tick(&mut bp, true);
+                tick(&mut bp, false);
+                assert!(bp.focus.exists(move_picker));
+                assert_eq!(bp.focus.current, Some(move_picker));
+                assert!(!bp.focus.exists(move_id));
                 bp.scroller("page").pos = 0.0;
                 bp.scroller("page").target = 0.0;
+                let manage_picker = Id::unique(("bp-installed-manage-picker", id));
+                let manage_back = manage_picker.with("back");
                 let opener = Id::unique(("bp-manage-uninst", id));
                 let cancel = Id::unique(("bp-manage-uninst-cancel", id));
-                bp.focus.current = Some(opener);
-                let (height, rect) = tick(&mut bp, false);
-                let offset = (rect.expect("real uninstall row").center().y - view.center().y)
-                    .clamp(0.0, (height - view.height()).max(0.0));
-                bp.scroller("page").pos = offset;
-                bp.scroller("page").target = offset;
-                let (_, revealed) = tick(&mut bp, false);
-                assert!(bp.focus.exists(Id::unique(("bp-manage-move", id, &move_dest))));
-                assert!(view.contains_rect(revealed.expect("entire uninstall row after reveal")));
+                reveal_fixture_row!(manage_picker, "Manage picker entry");
+                assert!(!bp.focus.exists(opener), "uninstall must not precede its owner");
+                tick(&mut bp, true);
+                tick(&mut bp, false);
+                assert!(bp.focus.exists(manage_back), "real Manage picker opened");
+                assert!(!bp.focus.exists(move_id), "Move and Manage must not share an action owner");
+                let offset = reveal_fixture_row!(opener, "entire uninstall row after reveal");
                 tick(&mut bp, true);
                 assert!(bp.manage.confirm_uninstall);
                 let mut active = tick(&mut bp, false).1;
