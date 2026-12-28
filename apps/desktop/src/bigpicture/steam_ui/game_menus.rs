@@ -4173,17 +4173,9 @@ fn commit_display_preference(
 #[cfg(any(test, target_os = "linux"))]
 fn property_resolution_saved_limit(mode: &str, global: crate::app::ResolutionPreset, internal: bool)
     -> Result<Option<PropertyResolutionLimit>, ()> {
-    use crate::app::ResolutionPreset::*;
     let size = match mode {
         "Native" => None,
-        "Default" => match global {
-            Default => None,
-            Hd => Some((1280, 720)),
-            Wxga => Some((1280, 800)),
-            FullHd => Some((1920, 1080)),
-            Qhd => Some((2560, 1440)),
-            Uhd => Some((3840, 2160)),
-        },
+        "Default" => global.dimensions(),
         explicit => {
             let (w, h) = explicit.split_once('x').ok_or(())?;
             let dim = |s: &str| s.parse::<u32>().ok().filter(|n| (1..=16384).contains(n)
@@ -4356,6 +4348,22 @@ fn w194_compat_back_restores_the_real_opener_without_writing() {
     assert!(state.cancel_inline_confirm(&mut focus));
     assert!(state.gap5_tools.is_none() && focus.current == Some(Id::unique(("bp-manage-compat-tool",42u32))));
     assert!(!state.cancel_inline_confirm(&mut focus));
+}
+
+#[test]
+fn w40_property_resolution_new_inherited_and_explicit_choices_are_same_exact_cap() {
+    use crate::app::ResolutionPreset::*;
+    let choices=resolution_choices(None);
+    for (preset,wire,w,h) in [(HdPlus,"1600x900",1600,900),(Sd576,"1024x576",1024,576),
+        (Sd450,"800x450",800,450),(Sd360,"640x360",640,360)] {
+        assert_eq!(choices.iter().filter(|s|**s==wire).count(),1);
+        for internal in [false,true] {
+            assert_eq!(property_resolution_saved_limit("Default",preset,internal),Ok(Some((w,h,internal))));
+            assert_eq!(property_resolution_saved_limit(wire,FullHd,internal),Ok(Some((w,h,internal))));
+            assert_eq!(property_resolution_saved_limit("Native",preset,internal),Ok(None));
+        }
+    }
+    assert_eq!(property_resolution_saved_limit("Default",Default,false),Ok(None));
 }
 
 #[test]

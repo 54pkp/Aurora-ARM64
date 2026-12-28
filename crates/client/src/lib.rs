@@ -387,6 +387,28 @@ impl NotificationReadRequest {
     }
 }
 
+/// The last *applied* UI owner and transport, not actor state sampled after
+/// a queued legacy mode change. Countdown ticks do not change link identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LegacyLinkKind { Online, Offline, Reconnecting }
+
+impl LegacyLinkKind {
+    pub(crate) fn of(link: Link) -> Self {
+        match link {
+            Link::Online => Self::Online,
+            Link::Offline => Self::Offline,
+            Link::Reconnecting { .. } => Self::Reconnecting,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LegacyLinkOrigin {
+    pub(crate) owner: SteamId,
+    pub(crate) transport: u64,
+    pub(crate) kind: LegacyLinkKind,
+}
+
 /// A manual offline-to-online operation is tied to the UI's originating
 /// account and globally unique launch/transport epoch. A transport epoch
 /// also identifies its login; the UI independently retains its login lifetime.
@@ -2260,6 +2282,9 @@ pub enum Event {
     ChatAttachmentFailed(String),
     ChatTextUnconfirmed,
     Connecting,
+    /// Native actor login attempt. The desktop projects an admitted event to
+    /// the existing Connecting view; a stale attempt must never reset it.
+    ConnectingScoped { attempt: u64 },
     /// Show this URL as a QR code (it may be replaced by a newer one).
     QrChallenge { url: String },
     /// Steam Guard needs the user. `guards` lists allowed options, preferred first.
@@ -2271,6 +2296,8 @@ pub enum Event {
     /// A saved login couldn't reach Steam (no network, servers down). The
     /// login itself is fine; offline mode is possible if `offline_ready`.
     ConnectionError { account: String, message: String, offline_ready: bool },
+    /// A saved-account connection failure carries the actual login attempt.
+    ConnectionErrorScoped { attempt: u64, account: String, message: String, offline_ready: bool },
     /// The connection to Steam changed (online, offline mode, reconnecting).
     Link(Link),
     /// Play sessions recorded while not connected: (game, seconds in all,
@@ -2895,7 +2922,8 @@ mod sleep_transfer_origin_tests {
     fn engine() -> (Client, mpsc::UnboundedReceiver<session::Queued>) {
         let (tx, rx) = mpsc::unbounded_channel();
         (Client { tx: ClientTx::Engine(tx, session::CloudInbox::default()),
-            transfer_origin: Default::default(), generations: Default::default(), voice_rooms: Default::default() }, rx)
+            transfer_origin: Default::default(), legacy_link_origin: Default::default(),
+            generations: Default::default(), voice_rooms: Default::default() }, rx)
     }
 
     fn grant(rx: &mut mpsc::UnboundedReceiver<session::Queued>) -> SleepGrant {
@@ -3025,6 +3053,7 @@ impl VoiceRooms {
 pub struct Client {
     tx: ClientTx,
     transfer_origin: Arc<std::sync::Mutex<TransferOrigin>>,
+    legacy_link_origin: Arc<std::sync::Mutex<Option<LegacyLinkOrigin>>>,
     generations: Arc<std::sync::Mutex<launch::LaunchGenerations>>,
     voice_rooms: VoiceRooms,
 }
@@ -3043,15 +3072,23 @@ impl Client {
         let inbox = session::CloudInbox::default();
         let voice_rooms = VoiceRooms::default();
         rt.spawn(session::run(rx, sink, inbox.clone(), voice_rooms.clone()));
-        Self { tx: ClientTx::Engine(tx, inbox), transfer_origin: Default::default(), generations: Default::default(), voice_rooms }
+        Self { tx: ClientTx::Engine(tx, inbox), transfer_origin: Default::default(),
+            legacy_link_origin: Default::default(), generations: Default::default(), voice_rooms }
     }
 
     /// Create a client whose commands go to a custom channel (e.g. demo mode or tests).
     pub fn from_sender(tx: mpsc::UnboundedSender<Command>) -> Self {
-        Self { tx: ClientTx::Custom(tx), transfer_origin: Default::default(), generations: Default::default(), voice_rooms: Default::default() }
+        Self { tx: ClientTx::Custom(tx), transfer_origin: Default::default(),
+            legacy_link_origin: Default::default(), generations: Default::default(), voice_rooms: Default::default() }
     }
 
     /// Event-driven mirror of the actual GUI state revision, never a polling clock.
+    /// The host publishes only its accepted State after the event reducer.
+    /// An actor/UI race must not stamp a press with the actor's newer session.
+    pub fn observe_recovery_state(&self, state: &State) {
+        *self.legacy_link_origin.lock().unwrap_or_else(|e| e.into_inner()) = state.legacy_link_origin();
+    }
+
     pub fn observe_playing_revision(&self, owner: SteamId, revision: u64) {
         self.generations.lock().unwrap_or_else(|e| e.into_inner()).observe(owner, revision);
     }
@@ -3222,7 +3259,9 @@ impl Client {
         if matches!(&command, Command::LoginSaved { .. } | Command::StartOffline { .. }) {
             self.transfer_origin.lock().unwrap_or_else(|e| e.into_inner()).observe(0, None);
         }
-        if matches!(&command, Command::LoginSaved { .. } | Command::StartOffline { .. } | Command::GoOffline) {
+        if matches!(&command, Command::LoginSaved { .. } | Command::StartOffline { .. })
+            || !cfg!(all(target_os = "linux", target_arch = "aarch64")) && matches!(&command, Command::GoOffline)
+        {
             self.voice_rooms.retire();
         }
         self.send_with_review(command, None)
@@ -3332,7 +3371,9 @@ impl Client {
         if matches!(&cmd, Command::ManualDownloadScoped(_)) { return; } // engine-owned manual API
         if matches!(&cmd, Command::CheckAppBeta(_) | Command::PeerContentSettings(_)) { return; } // sole deliberate one-shot API above
         if matches!(&cmd, Command::LogOut | Command::CancelLogin | Command::LoginQr | Command::LoginSaved { .. }
-            | Command::LoginPassword { .. } | Command::StartOffline { .. } | Command::GoOffline) {
+            | Command::LoginPassword { .. } | Command::StartOffline { .. })
+            || !cfg!(all(target_os = "linux", target_arch = "aarch64")) && matches!(&cmd, Command::GoOffline)
+        {
             self.voice_rooms.retire();
         }
         if matches!(&cmd, Command::LogOut | Command::CancelLogin | Command::LoginQr | Command::LoginSaved { .. }
@@ -3454,7 +3495,17 @@ impl Client {
         }
         match &self.tx {
             ClientTx::Engine(tx, inbox) => {
+                let legacy = matches!(&cmd, Command::GoOnline | Command::GoOffline);
                 let mut queued = session::Queued::new(cmd, inbox);
+                if legacy {
+                    let origin = *self.legacy_link_origin.lock().unwrap_or_else(|e| e.into_inner());
+                    // Native legacy UI actions cannot acquire a later actor
+                    // identity or retire voice before the actor's admission.
+                    if cfg!(all(target_os = "linux", target_arch = "aarch64")) && origin.is_none() {
+                        return false;
+                    }
+                    queued.stamp_legacy_link(origin);
+                }
                 queued.cloud_review = review;
                 tx.send(queued).is_ok()
             }

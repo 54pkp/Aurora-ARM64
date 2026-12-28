@@ -17,7 +17,12 @@ pub(crate) use playback_process::PlaybackProcess;
 const SAMPLE_RATE: u64 = 48_000;
 const FRAME_BYTES: usize = 4; // stereo S16LE
 const CHUNK_BYTES: usize = 960 * FRAME_BYTES; // 20 ms
-const MAX_CLOCK_DRIFT_NS: u64 = 250_000_000;
+// The raw private receiver carries samples, not hardware timestamps. Do not
+// turn a long buffered read into newly captured audio. Initial drain-to-read
+// must be close; the steady stream can tolerate bounded scheduler/encoder
+// jitter inside the recording feed's 150ms freshness gate. Neither reanchors.
+const MAX_FIRST_CLOCK_DRIFT_NS:u64=40_000_000;
+const MAX_CLOCK_DRIFT_NS: u64 = 130_000_000;
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64", target_endian = "little")))]
 mod evidence {
@@ -479,13 +484,24 @@ pub(crate) struct TimestampedPcm {
     pub(crate) pcm: Vec<u8>,
 }
 
+impl TimestampedPcm {
+    pub(crate) fn end_ns(&self)->Option<u64> {
+        if self.pcm.is_empty() || self.pcm.len()%FRAME_BYTES!=0 { return None; }
+        let samples=u64::try_from(self.pcm.len()/FRAME_BYTES).ok()?;
+        self.pts_ns.checked_add(samples.checked_mul(1_000_000_000)?/SAMPLE_RATE)
+    }
+}
+
 #[cfg(any(
     test,
     all(target_os = "linux", target_arch = "aarch64", target_endian = "little")
 ))]
-#[derive(Default)]
 struct SampleClock {
-    next_pts_ns: Option<u64>,
+    epoch: u64,
+    next_pts_ns: u64,
+    last_read_ns: u64,
+    first: bool,
+    retired: bool,
 }
 
 #[cfg(any(
@@ -493,21 +509,25 @@ struct SampleClock {
     all(target_os = "linux", target_arch = "aarch64", target_endian = "little")
 ))]
 impl SampleClock {
-    fn packet(&mut self, epoch: u64, now_ns: u64, pcm: Vec<u8>) -> io::Result<TimestampedPcm> {
-        if pcm.len() != CHUNK_BYTES || pcm.len() % FRAME_BYTES != 0 {
-            return Err(invalid("invalid stereo PCM block"));
+    fn after_drain(epoch:u64, at:u64)->io::Result<Self> {
+        if epoch==0 || at==0 { return Err(invalid("missing scoped PCM drain clock")); }
+        Ok(Self { epoch, next_pts_ns:at, last_read_ns:at, first:true, retired:false })
+    }
+
+    fn packet(&mut self, epoch: u64, now_ns: u64, mut pcm: Vec<u8>) -> io::Result<TimestampedPcm> {
+        let pts_ns=self.next_pts_ns;
+        let end=pts_ns.checked_add(CHUNK_BYTES as u64 / FRAME_BYTES as u64 * 1_000_000_000 / SAMPLE_RATE);
+        let drift=if self.first {MAX_FIRST_CLOCK_DRIFT_NS}else{MAX_CLOCK_DRIFT_NS};
+        if self.retired || epoch!=self.epoch || now_ns<self.last_read_ns
+            || pcm.len()!=CHUNK_BYTES || !end.is_some_and(|end| now_ns.abs_diff(end)<=drift)
+            || now_ns<pts_ns {
+            self.retired=true;
+            pcm.fill(0);
+            return Err(invalid("game audio clock discontinuity or invalid stereo PCM block"));
         }
-        let duration = (pcm.len() / FRAME_BYTES) as u64 * 1_000_000_000 / SAMPLE_RATE;
-        let pts_ns = self
-            .next_pts_ns
-            .unwrap_or_else(|| now_ns.saturating_sub(duration));
-        let end = pts_ns
-            .checked_add(duration)
-            .ok_or_else(|| invalid("PCM clock overflow"))?;
-        if now_ns.abs_diff(end) > MAX_CLOCK_DRIFT_NS {
-            return Err(invalid("game audio clock discontinuity"));
-        }
-        self.next_pts_ns = Some(end);
+        self.next_pts_ns=end.ok_or_else(||invalid("PCM clock overflow"))?;
+        self.last_read_ns=now_ns;
+        self.first=false;
         Ok(TimestampedPcm { epoch, pts_ns, pcm })
     }
 }
@@ -1316,6 +1336,9 @@ mod linux {
                     return Err(invalid("receiver setup had unaligned PCM"));
                 }
             }
+            // Anchor immediately after the verified setup drain. A delayed
+            // first read must not re-label pre-encoder buffered bytes as live.
+            let clock=SampleClock::after_drain(grant.epoch, mono_ns()?)?;
             authorized(&grant)?;
             // The PCM drain is part of the first proof's age, not a
             // reason to timestamp that proof again.
@@ -1339,9 +1362,7 @@ mod linux {
                     }
                     monitor_grant.stop("game audio no longer authorized");
                 })?;
-            Ok(Self {
-                clock: SampleClock::default(),
-            })
+            Ok(Self { clock })
         }
 
         pub(super) fn next(
@@ -1682,11 +1703,10 @@ mod tests {
 
     #[test]
     fn w12_recording_audio_pts_uses_exact_stereo_sample_count_and_rejects_backlog() {
-        let mut c = SampleClock::default();
-        assert!(
-            c.packet(2, 1_000_000_000, vec![0; CHUNK_BYTES - 2])
-                .is_err()
-        );
+        let mut bad=SampleClock::after_drain(2,980_000_000).unwrap();
+        assert!(bad.packet(2,1_000_000_000,vec![0;CHUNK_BYTES-2]).is_err());
+        assert!(bad.packet(2,1_000_000_000,vec![0;CHUNK_BYTES]).is_err());
+        let mut c=SampleClock::after_drain(2,980_000_000).unwrap();
         let a = c.packet(2, 1_000_000_000, vec![0; CHUNK_BYTES]).unwrap();
         let b = c.packet(2, 1_020_000_000, vec![0; CHUNK_BYTES]).unwrap();
         assert_eq!(
@@ -1695,6 +1715,21 @@ mod tests {
         );
         assert_eq!(b.pts_ns - a.pts_ns, 20_000_000);
         assert!(c.packet(2, 2_000_000_000, vec![0; CHUNK_BYTES]).is_err());
+    }
+
+    #[test]
+    fn w40_pcm_stale_initial_read_and_epoch_change_never_reanchor() {
+        let start=1_000_000_000;
+        for (epoch,read) in [(7,start+61_000_000),(8,start+20_000_000),(7,start-1)] {
+            let mut c=SampleClock::after_drain(7,start).unwrap();
+            assert!(c.packet(epoch,read,vec![0;CHUNK_BYTES]).is_err());
+            assert!(c.packet(7,start+20_000_000,vec![0;CHUNK_BYTES]).is_err());
+        }
+        let mut c=SampleClock::after_drain(7,start).unwrap();
+        let first=c.packet(7,start+20_000_000,vec![0;CHUNK_BYTES]).unwrap();
+        let next=c.packet(7,start+41_000_000,vec![0;CHUNK_BYTES]).unwrap();
+        assert_eq!((first.pts_ns,next.pts_ns),(start,start+20_000_000));
+        assert!(c.packet(7,start+40_000_000,vec![0;CHUNK_BYTES]).is_err());
     }
 
     fn fixture() -> Vec<Value> {

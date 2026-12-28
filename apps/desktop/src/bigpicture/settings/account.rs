@@ -62,6 +62,17 @@ pub(crate) fn step_bp_scale(current: f32, delta: i32) -> f32 {
     step_f32(&SIZES, clamp_bp_scale(current), delta)
 }
 
+// The manual View row can show an exact, restored value between detents.
+// Use its real neighbors for horizontal input, not the nearest detent's neighbors.
+fn step_view_scale(current: f32, is_auto: bool, delta: i32) -> Option<f32> {
+    match (is_auto, delta) {
+        (false, -1) => SIZES.into_iter().rev().find(|&size| size < current),
+        (false, 1) => SIZES.into_iter().find(|&size| size > current),
+        // Keep Auto transitions and the existing confirm/wrap behavior.
+        _ => Some(step_bp_scale(current, delta)),
+    }
+}
+
 #[cfg(test)]
 #[test]
 fn w36_view_scale_preserves_exact_125_percent_detent() {
@@ -73,6 +84,42 @@ fn w36_view_scale_preserves_exact_125_percent_detent() {
     assert_eq!(step_bp_scale(1.25, -1), 1.15);
     assert_eq!(step_bp_scale(1.25, 1), 1.3);
     assert_eq!(clamp_bp_scale(1.25), 1.25);
+}
+
+#[cfg(test)]
+#[test]
+fn w42_manual_view_scale_steps_from_exact_auto_restore() {
+    use crate::bigpicture::system::display_ergonomics::ViewScalePreference;
+
+    let restored = ViewScalePreference::Auto { restore: 1.42 }
+        .request_auto(false)
+        .expect("Auto restores an exact legal manual value");
+    assert_eq!(restored, ViewScalePreference::Manual(1.42));
+    for (delta, adjacent) in [(-1, 1.3), (1, 1.5)] {
+        let stepped = step_view_scale(restored.manual_restore_value(), restored.is_auto(), delta);
+        assert_eq!(stepped, Some(adjacent));
+        assert_eq!(
+            stepped.and_then(|scale| restored.request_manual(scale)),
+            Some(ViewScalePreference::Manual(adjacent)),
+        );
+    }
+    assert_eq!(restored.manual_restore_value(), 1.42);
+}
+
+#[cfg(test)]
+#[test]
+fn w42_manual_view_scale_strict_neighbors_and_unchanged_auto_confirm() {
+    assert_eq!(step_view_scale(1.37, false, -1), Some(1.3));
+    assert_eq!(step_view_scale(1.23, false, 1), Some(1.25));
+    assert_eq!(step_view_scale(1.25, false, -1), Some(1.15));
+    assert_eq!(step_view_scale(1.25, false, 1), Some(1.3));
+    assert_eq!(step_view_scale(0.85, false, -1), None);
+    assert_eq!(step_view_scale(0.85, false, 1), Some(1.0));
+    assert_eq!(step_view_scale(1.5, false, -1), Some(1.3));
+    assert_eq!(step_view_scale(1.5, false, 1), None);
+    assert_eq!(step_view_scale(0.85, true, -1), Some(0.85));
+    assert_eq!(step_view_scale(1.5, true, 1), Some(1.5));
+    assert_eq!(step_view_scale(1.5, false, 2), Some(step_bp_scale(1.5, 2)));
 }
 
 pub(crate) fn step_scroll_speed(current: f32, delta: i32) -> f32 {
@@ -190,7 +237,8 @@ pub(super) fn view_scale_row(bp: &BigPicture, f: &Frame, scope: Option<&egui::Co
         .and_then(|draft| draft.view()).map(|(_, candidate)| candidate).or(observed);
     let bp_scale = shown.map_or(DEFAULT_BP_SCALE, ViewScalePreference::manual_restore_value);
     let is_auto = shown.is_some_and(ViewScalePreference::is_auto);
-    let size_idx = nearest_f32_index(&SIZES, bp_scale);
+    let at_start = step_view_scale(bp_scale, is_auto, -1).is_none();
+    let at_end = step_view_scale(bp_scale, is_auto, 1).is_none();
     let note = if is_auto {
         display::auto_view_scale_status(scope.and_then(display::rendered_settings_scale), bp_scale)
     } else {
@@ -203,16 +251,17 @@ pub(super) fn view_scale_row(bp: &BigPicture, f: &Frame, scope: Option<&egui::Co
     choice(
         "gen-scale", t!("Interface size"), &note,
         if is_auto { t!("Automatic").into() } else { format!("{}%", (bp_scale * 100.0).round() as u32) },
-        size_idx == 0 && !is_auto, size_idx + 1 >= SIZES.len() && !is_auto,
+        at_start, at_end,
         menu_step(SIZES.map(|size| format!("{}%", (size * 100.0).round() as u32)),
             (!is_auto).then(|| SIZES.iter().position(|size| *size == bp_scale)).flatten(),
             move |bp, f, ctx, change| {
                 let Some(expected) = observed else { return; };
                 let Some(current) = shown else { return; };
                 let manual = match change {
-                    ChoiceChange::Step(delta) => step_bp_scale(bp_scale, delta),
-                    ChoiceChange::Pick(i) => match SIZES.get(i) { Some(&scale) => scale, None => return },
+                    ChoiceChange::Step(delta) => step_view_scale(bp_scale, is_auto, delta),
+                    ChoiceChange::Pick(i) => SIZES.get(i).copied(),
                 };
+                let Some(manual) = manual else { return; };
                 if let Some(next) = current.request_manual(manual) {
                     if preview {
                         display::stage_view_scale(bp, f, ctx, expected, next);
