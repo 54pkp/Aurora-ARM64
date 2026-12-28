@@ -4418,6 +4418,11 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let mut save_clip_requested = false;
     let mut had_pad_activity = false;
+    // Bind FPS evidence to this actual drain, not a producer-side mailbox
+    // that may contain a later event than the ones collected below.
+    let horizontal = |press: &Press| matches!(press, Press::Move(Dir::Left | Dir::Right));
+    input::begin_qam_fps_pad_drain(ctx,
+        bp.queued.iter().any(horizontal) || bp.pointer_hint.as_ref().is_some_and(horizontal));
     let events: Vec<_> = rx.try_iter().collect();
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let mut replay_requests = Vec::new();
@@ -4432,9 +4437,10 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
     for event in events {
         // Restore the exact original X press before any existing owner makes
         // a routing decision. Only the ordinary launcher branch may use its hold.
-        let (event, physical_osk_x) = match event {
-            PadEvent::OskHeldXPress => (PadEvent::Press(Press::X), true),
-            event => (event, false),
+        let (event, physical_osk_x, fps_receipt) = match event {
+            PadEvent::OskHeldXPress => (PadEvent::Press(Press::X), true, None),
+            PadEvent::QamFpsMove(dir, receipt) => (PadEvent::Press(Press::Move(dir)), false, Some(receipt)),
+            event => (event, false, None),
         };
         if pad_event_counts_as_user_activity(&event) {
             had_pad_activity = true;
@@ -4564,9 +4570,17 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
                 if physical_osk_x && focused && bp.active && signed_in && bp.is_steam_skin() && bp.osk_open() {
                     bp.osk.set_launcher_osk_x_down(true);
                 }
+                // handle_pad_press queues only focused active ROOT. Native
+                // drawer, menu capture and background branches above have
+                // already returned and may not certify a ROOT FPS step.
+                if focused && bp.active && signed_in && !app.exiting && !app.demo
+                    && horizontal(&press)
+                {
+                    input::receive_qam_fps_pad(ctx, fps_receipt);
+                }
                 show_window |= bp.handle_pad_press(ctx, press, focused, playing);
             }
-            PadEvent::Press(_) | PadEvent::OskHeldXPress => {}
+            PadEvent::Press(_) | PadEvent::OskHeldXPress | PadEvent::QamFpsMove(..) => {}
         }
     }
     bp.pad = Some(rx);
@@ -4614,7 +4628,8 @@ fn pad_event_counts_as_user_activity(event: &PadEvent) -> bool {
     match event {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         PadEvent::Replay(_) => true,
-        PadEvent::Press(_) | PadEvent::OskHeldXPress | PadEvent::ForceQuitWitness(input::ForceQuitEvent::Prompt(_)) => true,
+        PadEvent::Press(_) | PadEvent::QamFpsMove(..) | PadEvent::OskHeldXPress
+            | PadEvent::ForceQuitWitness(input::ForceQuitEvent::Prompt(_)) => true,
         PadEvent::ConfirmDown(true, _, _) => true,
         PadEvent::GuideChordSheet(true) => true,
         PadEvent::Touchpads(pads) => pads.iter().any(|t| t.down || t.click),
