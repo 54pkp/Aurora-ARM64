@@ -767,6 +767,7 @@ pub(crate) struct SummaryLayout {
     pub(crate) row_w: f32,
     pub(crate) bottom_y: f32,
     side_bottom: [f32; 2],
+    pub(crate) content_bottom: f32,
 }
 
 impl SummaryLayout {
@@ -805,6 +806,7 @@ impl SummaryLayout {
             row_w: SUMMARY_ROW_W_CSS * stage_scale,
             bottom_y: stage_origin.y + SUMMARY_BOTTOM_Y_CSS * stage_scale,
             side_bottom: [stage_origin.y; 2],
+            content_bottom: view.bottom(),
         }
     }
 
@@ -847,8 +849,23 @@ fn summary_galley(
     }
 }
 
-fn summary_text(p: &Painter, text: &str, width: f32, size: f32, ink: Color32) -> std::sync::Arc<egui::Galley> {
+pub(crate) fn summary_text(p: &Painter, text: &str, width: f32, size: f32, ink: Color32) -> std::sync::Arc<egui::Galley> {
     summary_galley(p, text, width, TextFormat { font_id: w::font(size), color: ink, ..Default::default() })
+}
+
+/// The non-interactive summary diagram is a drag surface. Register it below
+/// the selector/action hit targets so a click on either remains a click.
+pub(crate) fn summary_scroll_drag(ui: &egui::Ui, id: egui::Id, body: Rect, armed: bool) -> f32 {
+    let body = body.intersect(ui.clip_rect());
+    if !armed || !ui.is_enabled() || ui.ctx().current_pass_index() != 0 || !body.is_positive() {
+        return 0.0;
+    }
+    let hit = ui.interact(body, id, egui::Sense::drag());
+    if hit.dragged_by(egui::PointerButton::Primary) {
+        let dy = ui.input(|input| input.pointer.delta().y);
+        if dy.is_finite() { return dy; }
+    }
+    0.0
 }
 
 fn summary_heading(p: &Painter, text: &str, width: f32, s: f32) -> std::sync::Arc<egui::Galley> {
@@ -1240,6 +1257,14 @@ pub(crate) fn paint_device_wireframe(
     }
 }
 
+/// Flowing production view: compute in content coordinates but paint only in
+/// the real scrolling body. The footer and input stay independently clipped.
+pub(crate) struct SummaryFlow<'a> {
+    pub(crate) clip: Rect,
+    pub(crate) right_header_space: f32,
+    pub(crate) trackpads: Option<[SummaryCalloutGroup<'a>; 2]>,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn paint_summary_page(
     p: &Painter,
@@ -1252,18 +1277,64 @@ pub(crate) fn paint_summary_page(
     right_rows: &[SummaryCalloutRow<'_>],
     bottom_columns: &[SummaryCalloutGroup<'_>],
 ) -> SummaryLayout {
-    let s = primitives::sanitize_scale(scale);
-    let mut layout = SummaryLayout::compute(view, s);
-    if !primitives::rect_is_finite(view) || !view.is_positive() {
-        return layout;
-    }
-    let clip = p.clip_rect().intersect(layout.view);
-    let p = p.with_clip_rect(clip);
-    p.rect_filled(layout.view, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_2);
+    paint_summary_flow(p, view, scale, device, header_title, family, left_rows, right_rows, bottom_columns, None)
+}
 
-    // Always paint the 40 CSS translucent top bar (`rgba(0,0,0,0.5)` -> `#070A0D`)
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn paint_summary_flow(
+    p: &Painter,
+    view: Rect,
+    scale: f32,
+    device: SummaryDeviceKind,
+    header_title: Option<&str>,
+    family: paint::GlyphFamily,
+    left_rows: &[SummaryCalloutRow<'_>],
+    right_rows: &[SummaryCalloutRow<'_>],
+    bottom_columns: &[SummaryCalloutGroup<'_>],
+    flow: Option<SummaryFlow<'_>>,
+) -> SummaryLayout {
+    let s = primitives::sanitize_scale(scale);
+    if !primitives::rect_is_finite(view) || !view.is_positive() {
+        return SummaryLayout::compute(view, s);
+    }
+    let nominal_header_h = HEADER_HEIGHT_CSS * s;
+    let title_pad = (HEADER_TITLE_X_CSS * s).min(view.width() * 0.20);
+    let title_ink = SpPalette::FIELD_LABEL;
+    let full_title = flow.as_ref().and(header_title).map(|title| {
+        summary_galley(p, title, view.width() - 2.0 * title_pad, TextFormat {
+            font_id: w::font_medium(16.0 * s), color: title_ink, ..Default::default()
+        })
+    });
+    let header_h = full_title.as_ref().map_or(nominal_header_h, |galley|
+        nominal_header_h.max(galley.size().y + 12.0 * s));
+    let mut geometry = view;
+    if let Some(flow) = &flow {
+        // A short viewport may scroll instead of shrinking the keycaps. The
+        // nominal design still fits its original box when there is room.
+        let stage_h = SUMMARY_STAGE_H_CSS * (view.width() / SUMMARY_STAGE_W_CSS).min(s);
+        geometry.max.y = geometry.max.y.max(geometry.min.y + stage_h);
+        geometry = geometry.translate(vec2(0.0, header_h - nominal_header_h));
+        let probe = SummaryLayout::compute(geometry, s);
+        let right_start = if device == SummaryDeviceKind::SteamDeck { 79.0 } else { 134.5 };
+        if flow.right_header_space > 0.0 {
+            let selector_clear = view.top() + header_h + flow.right_header_space;
+            let shift = (selector_clear - (probe.stage_origin.y + right_start * probe.stage_scale)).max(0.0);
+            geometry = geometry.translate(vec2(0.0, shift));
+        }
+    }
+    let mut layout = SummaryLayout::compute(geometry, s);
+    layout.view = view;
+    layout.header = Rect::from_min_size(view.min, vec2(view.width(), header_h));
+    let bounds = flow.as_ref().map_or(view, |f| {
+        f.clip.intersect(Rect::from_min_max(view.min, pos2(view.right(), f.clip.bottom().max(view.top()))))
+    });
+    let p = p.with_clip_rect(p.clip_rect().intersect(bounds));
+    let backdrop = p.add(Shape::Noop);
     p.rect_filled(layout.header, CornerRadius::ZERO, SpPalette::BAR_TRANSLUCENT_BG);
-    if let Some(title) = header_title {
+    if let Some((title, galley)) = header_title.zip(full_title) {
+        paint::line_galley(&p, pos2(view.left() + title_pad, layout.header.center().y), Align2::LEFT_CENTER,
+            title, galley, title_ink);
+    } else if let Some(title) = header_title {
         paint::line(
             &p,
             pos2(view.left() + HEADER_TITLE_X_CSS * s, layout.header.center().y),
@@ -1296,6 +1367,16 @@ pub(crate) fn paint_summary_page(
         layout.side_bottom[index] = layout.stage_origin.y + stage_y * layout.stage_scale;
     }
 
+    if let Some(groups) = flow.as_ref().and_then(|flow| flow.trackpads) {
+        // Both trackpad columns are part of the measured body, not late
+        // overlays that can cover the bottom action-set columns.
+        for (index, group) in groups.into_iter().enumerate() {
+            let rect = paint_summary_side_group(&p, &layout, index == 0, 195.0, group, false, family);
+            layout.side_bottom[index] = layout.side_bottom[index].max(rect.bottom());
+        }
+    }
+    layout.content_bottom = layout.header.bottom().max(layout.device_rect.bottom())
+        .max(layout.side_bottom[0]).max(layout.side_bottom[1]);
     if !bottom_columns.is_empty() {
         let ss = layout.stage_scale;
         let glyph_w = SUMMARY_GLYPH_W_CSS * ss;
@@ -1346,9 +1427,13 @@ pub(crate) fn paint_summary_page(
                 paint::line_galley(&p, pos2(text_x, cy), Align2::LEFT_CENTER, row.label, galley, ink);
                 y += summary_text_step(y, cy, h, step, ss);
             }
+            layout.content_bottom = layout.content_bottom.max(y);
         }
     }
 
+    let bottom = if flow.is_some() { layout.content_bottom.max(view.bottom()) } else { view.bottom() };
+    let bg = Rect::from_min_max(view.min, pos2(view.right(), bottom));
+    p.set(backdrop, Shape::rect_filled(bg, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_2));
     layout
 }
 
@@ -2821,6 +2906,57 @@ mod tests {
         // Verify selected card uses #3D4450 and focused card uses #FFFFFF
         assert!(out.shapes.iter().any(|sh| matches!(&sh.shape, Shape::Rect(r) if r.fill == SUMMARY_FOCUS_BG)));
         assert!(out.shapes.iter().any(|sh| matches!(&sh.shape, Shape::Rect(r) if r.fill == SpPalette::FOCUS_BG)));
+    }
+
+    #[test]
+    fn w40_summary_flow_measures_the_wrapped_header_and_trackpad_before_bottom_columns() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(980.0, 400.0));
+        let title = format!("{} END", "long title e\u{301} ".repeat(50));
+        let label = "paired keycap and command e\u{301} ".repeat(200);
+        let rows = [SummaryCalloutRow {
+            label: &label, glyph: ConfiguratorIcon::TrackpadClickLeft, secondary_glyph: None,
+            focused: false, tall: false,
+        }; 6];
+        let trackpads = [
+            SummaryCalloutGroup { heading: "Left trackpad", mode_label: None, rows: &rows },
+            SummaryCalloutGroup { heading: "Right trackpad", mode_label: None, rows: &[] },
+        ];
+        let bottom = [SummaryCalloutGroup { heading: "Tail", mode_label: Some("Final action"), rows: &[] }];
+        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            for scale in [1.0, 1.25, 1.42, 1.5] {
+                let layout = paint_summary_flow(ui.painter(), screen, scale, SummaryDeviceKind::SteamDeck,
+                    Some(&title), paint::GlyphFamily::SteamDeck, &[], &[], &bottom,
+                    Some(SummaryFlow { clip: screen, right_header_space: 42.0 * scale, trackpads: Some(trackpads) }));
+                assert!(layout.header.height() > HEADER_HEIGHT_CSS * scale);
+                assert!(layout.bottom_y > layout.side_bottom[0]);
+                assert!(layout.content_bottom > layout.bottom_y && layout.content_bottom > screen.bottom());
+                assert!(layout.stage_scale > screen.height() / SUMMARY_STAGE_H_CSS);
+            }
+        }).textures_delta.clear();
+    }
+
+    #[test]
+    fn w40_summary_touch_drag_changes_only_the_armed_body() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(820.0, 320.0));
+        let body = Rect::from_min_size(pos2(10.0, 10.0), vec2(800.0, 240.0));
+        let finger = pos2(250.0, 150.0);
+        let run = |events, armed| {
+            let mut dy = 0.0;
+            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                dy = summary_scroll_drag(ui, egui::Id::new("w40 long summary scroll"), body, armed);
+            }).textures_delta.clear();
+            dy
+        };
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        };
+        assert_eq!(run(vec![egui::Event::PointerMoved(finger)], true), 0.0);
+        assert_eq!(run(vec![button(finger, true)], true), 0.0);
+        let moved = finger - vec2(0.0, 64.0);
+        assert!(run(vec![egui::Event::PointerMoved(moved)], true) < 0.0);
+        assert_eq!(run(vec![button(moved, false)], false), 0.0);
     }
 
     #[test]

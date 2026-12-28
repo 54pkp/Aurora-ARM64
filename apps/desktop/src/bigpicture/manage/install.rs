@@ -399,13 +399,7 @@ fn withdraw_missing_approval(picker: &mut Picker, choice: &mut PathBuf, probe: O
     }
 }
 
-fn steam_install_modal_metrics(view_height: f32, s: f32) -> (f32, f32, f32, f32) {
-    let ms = s.min((view_height.max(1.0) / 560.0).max(0.75)).max(0.75);
-    let row_h = (46.0 * ms).max(paint::MIN_HIT_TARGET_PX);
-    let row_gap = (6.0 * ms).max(4.0);
-    let summary_h = (52.0 * ms).max(paint::MIN_HIT_TARGET_PX);
-    (ms, row_h, row_gap, summary_h)
-}
+use super::super::screens::steam_install_modal_metrics;
 
 fn install_row_fully_visible(rect: Rect, clip: Rect) -> bool {
     rect.is_positive() && clip.contains_rect(rect)
@@ -453,7 +447,7 @@ fn storage_media_has_scan_identity(
 
 pub(crate) fn locations(
     bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId,
-    y: &mut f32, picker: &mut Picker, chosen: &Path,
+    y: &mut f32, picker: &mut Picker, chosen: &Path, outer_scroll: bool,
 ) -> Location {
     let steam_skin = f.is_steam_skin();
     let s = f.s;
@@ -539,7 +533,9 @@ pub(crate) fn locations(
     } else {
         s
     };
-    let location_budget = if steam_skin {
+    // The compact host owns one scroll viewport for the entire dialog. Never
+    // subtract a fixed footer or create a second scroll owner inside it.
+    let location_budget = if steam_skin && !outer_scroll {
         steam_install_location_budget(f.view.bottom(), *y, caller_scale)
     } else {
         f32::INFINITY
@@ -696,17 +692,21 @@ pub(crate) fn locations(
                 *y += height + row_gap;
             }
             if steam_skin && recovery_needed && input_active && shown && !changed {
-                let rect = Rect::from_min_size(pos2(left, *y), vec2(row_width, (58.0 * s).max(44.0)));
+                let compact_s = if outer_scroll { s.min(f.view.height() / 58.0) } else { s };
+                let rect = Rect::from_min_size(pos2(left, *y), vec2(row_width, (58.0 * compact_s).max(44.0)));
                 let key = Id::unique(("install-recovery-storage", owner, id, review.0, review.1));
                 if bp.focus.current == Some(key) && !bp.focus.by_pointer && !install_row_fully_visible(rect, clip)
                     && bp.focus.last_dir.is_some()
                 {
                     ui.scroll_to_rect(rect, None);
                 }
+                let original_s = f.s;
+                f.s = compact_s;
                 recovery = super::progress::install_storage_row(bp, ui, f, id, y, row_width);
+                f.s = original_s;
             }
         };
-        if steam_skin && list_height > 0.0 {
+        if steam_skin && !outer_scroll && list_height > 0.0 {
             let list_rect = Rect::from_min_size(pos2(left, *y), vec2(width, list_height));
             let list_clip = ui.clip_rect().intersect(list_rect);
             ui.scope_builder(egui::UiBuilder::new().max_rect(list_rect), |ui| {
@@ -724,7 +724,7 @@ pub(crate) fn locations(
                     });
             });
             *y = list_rect.bottom() + steam_row_gap;
-        } else if !steam_skin {
+        } else if !steam_skin || outer_scroll {
             draw_rows(ui, y);
         }
         drop(draw_rows);
