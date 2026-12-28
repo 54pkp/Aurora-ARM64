@@ -4870,7 +4870,23 @@ fn w40_native_news_preserves_long_tail_styled_runs_and_visible_actions() {
         assert!(title.wrap.break_anywhere && title.wrap.overflow_character.is_none());
         let para = news_reading_runs(&runs, false, width, scale, Color32::WHITE).unwrap();
         assert_eq!(para.text, format!("Visible first {url} last block"));
-        assert_eq!(para.sections[2].format.font_id, w::font_semibold(21.0 * scale));
+        // LayoutJob may coalesce adjacent equal formats (the plain run and
+        // its separator). Test the URL's actual byte range, not an unstable
+        // section ordinal, and require plain styling everywhere outside it.
+        let start = "Visible first ".len();
+        let end = start + url.len();
+        let mut covered = 0;
+        for section in &para.sections {
+            let range = &section.byte_range;
+            if range.start < end && start < range.end {
+                assert!(range.start >= start && range.end <= end);
+                assert_eq!(section.format.font_id, w::font_semibold(21.0 * scale));
+                covered += range.len();
+            } else {
+                assert_eq!(section.format.font_id, w::font(21.0 * scale));
+            }
+        }
+        assert_eq!(covered, url.len(), "every byte of the styled URL must remain semibold");
         let bullet = news_reading_runs(&runs, true, width, scale, Color32::WHITE).unwrap();
         assert!(bullet.text.starts_with("•  Visible first "));
         assert!(bullet.text.ends_with("last block"));
