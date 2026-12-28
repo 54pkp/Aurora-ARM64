@@ -577,6 +577,7 @@ struct Rows<'a> {
     active: bool,
     place: Place,
     gap12: Option<super::Gap12>,
+    notice_controls: bool,
 }
 
 fn wide_notice_timeline(span: Rangef, scale: f32) -> bool {
@@ -612,7 +613,7 @@ impl Rows<'_> {
     fn button_at(&mut self, key: &str, title: &str, subtitle: Option<&str>, value: Option<&str>, rect: Rect) -> bool {
         let id = qa_id(key);
         let Some(visible) = super::rail::complete_activity_row(rect, self.viewport) else {
-            if key == "mark-all" {
+            if self.notice_controls {
                 activity_pointer_allows(self.ui, ActivityPressDomain::Notice, id, Rect::NOTHING, false, None);
             }
             self.register_for_reveal(id, rect);
@@ -622,9 +623,11 @@ impl Rows<'_> {
         let hit = primitives::sp_row_action(
             self.ui, self.focus, id, rect, hit_rect, title, subtitle, value, false, self.scale,
         );
-        // The explicit mark-all action has the same stale-contact risk as a
-        // card, but can affect the entire current inbox. Use C49's witness.
-        let pointer_ok = key != "mark-all"
+        // Every notice-domain action shares the same stale-contact risk.
+        // In particular the Settings row may move below the toolbar as
+        // accessibility scaling narrows the column. A previous down may
+        // not follow the moved Settings, mark-all, or summary control.
+        let pointer_ok = !self.notice_controls
             || activity_pointer_allows(self.ui, ActivityPressDomain::Notice, id, hit_rect, self.active, hit.response.as_ref());
         self.active && hit.activated && pointer_ok
     }
@@ -633,22 +636,19 @@ impl Rows<'_> {
         let rect = self.next(SpMetrics::FIELD_ROW_HEIGHT);
         let id = qa_id(key);
         let Some(visible) = super::rail::complete_activity_row(rect, self.viewport) else {
+            if self.notice_controls {
+                activity_pointer_allows(self.ui, ActivityPressDomain::Notice, id, Rect::NOTHING, false, None);
+            }
             self.register_for_reveal(id, rect);
             return false;
         };
-        primitives::sp_row_toggle(
-            self.ui,
-            self.focus,
-            id,
-            rect,
-            visible.intersect(self.clip),
-            title,
-            None,
-            value,
-            self.scale,
-        )
-        .activated
-            && self.active
+        let hit_rect=visible.intersect(self.clip);
+        let hit=primitives::sp_row_toggle(
+            self.ui,self.focus,id,rect,hit_rect,title,None,value,self.scale,
+        );
+        let pointer_ok=!self.notice_controls
+            || activity_pointer_allows(self.ui,ActivityPressDomain::Notice,id,hit_rect,self.active,hit.response.as_ref());
+        hit.activated && self.active && pointer_ok
     }
 
     fn day_header(&mut self, day: u64) {
@@ -904,6 +904,7 @@ pub(crate) fn draw_notifications(
         active,
         place,
         gap12: None,
+        notice_controls: true,
     };
     let unread = if model.service_available { t!("{n} unread", n = model.unread) }
         else { t!("Notifications").to_owned() };
@@ -1051,6 +1052,7 @@ pub(crate) fn draw_friends(
         active,
         place,
         gap12,
+        notice_controls: false,
     };
     let mut action = rows
         .page_button_sized("friends-page", t!("Friends"), 36.0)
@@ -1647,58 +1649,168 @@ mod tests {
     #[test]
     fn w46_notice_press_does_not_follow_relayout_or_replacement() {
         use egui::{Event, Modifiers, PointerButton};
+
+        struct NoticeFrame {
+            action: Option<ActivityAction>,
+            notice: Option<egui::Response>,
+            settings: Option<egui::Response>,
+            thumbnail: Option<Rect>,
+            press: Option<(Id, Rect)>,
+        }
+
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 700.0));
         let pane = Rect::from_min_max(pos2(50.0, 60.0), pos2(450.0, 640.0));
         let span = Rangef::new(72.0, 428.0);
         let tap = |pos, pressed| Event::PointerButton {
             pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
         };
+        let settings_id = qa_id("notification-preferences");
+        let moved_by = vec2(0.0, 12.0);
         for scale in [1.0, 1.25, 1.5] {
             let ctx = egui::Context::default();
             ui::install_fonts(&ctx);
             let mut focus = Focus::default();
             let mut model = w27_live_notice_fixture();
-            let header = if wide_notice_timeline(span, scale) { 30.0 } else { 36.0 };
-            let pos = pos2(155.0, 80.0 + paint::row_height(header, scale) + 33.0);
             let mut frame = |model: &NotificationsModel, start, events| {
-                let mut action = None;
+                let first = &model.items[0];
+                let first_id = notice_id(first.id, first.index);
+                let mut observed = None;
+                let mut actions = Vec::new();
                 let mut out = ctx.run_ui(
                     egui::RawInput { screen_rect: Some(screen), events, ..Default::default() },
                     |ui| {
+                        let mut thumbnail = None;
                         focus.begin(ui, None, false);
-                        (_, action) = draw_notifications(
+                        let (_, action) = draw_notifications(
                             ui, &mut focus, pane, span, start, scale, true, Place::Page,
-                            model, false, |_, _, _, _| {},
+                            model, false, |_, id, index, rect| {
+                                if (id, index) == (first.id, first.index) {
+                                    thumbnail = Some(rect);
+                                }
+                            },
                         );
+                        actions.extend(action);
+                        // Probe actual widgets after layout, *inside* the pass.
+                        // egui end_pass swaps this/prev_pass; read_response
+                        // prefers this_pass. After run_ui it can return the
+                        // pre-relayout rectangle.
+                        let key = activity_press_key(ui, ActivityPressDomain::Notice);
+                        observed = Some(NoticeFrame {
+                            action: None,
+                            notice: ui.ctx().read_response(first_id),
+                            settings: ui.ctx().read_response(settings_id),
+                            thumbnail,
+                            press: ui.ctx().data(|d| d.get_temp::<NoticePress>(key))
+                                .map(|p| (p.id, p.rect)),
+                        });
                     },
                 );
                 out.textures_delta.clear();
-                action
+                assert!(actions.len() <= 1, "repeated paint cannot replay the input");
+                let mut observed = observed.expect("actual activity pass");
+                observed.action = actions.first().copied();
+                observed
             };
 
-            assert_eq!(frame(&model, 80.0, vec![Event::PointerMoved(pos)]), None);
-            assert_eq!(frame(&model, 80.0, vec![tap(pos, true)]), None);
-            // The point is still inside both rectangles. A mere release containment
-            // check would let the old down act on the moved card.
-            assert_eq!(frame(&model, 92.0, vec![]), None);
-            assert_eq!(frame(&model, 92.0, vec![tap(pos, false)]), None);
-            assert_eq!(frame(&model, 92.0, vec![tap(pos, true)]), None);
+            let initial = frame(&model, 80.0, vec![]);
+            assert_eq!(initial.action, None);
+            // At 150% Settings can occupy its own toolbar row. Identify the
+            // actual complete first notice rather than guessing its y offset.
+            let first = initial.notice.expect("actual first notice");
+            let thumb = initial.thumbnail.expect("actual first notice picture");
+            assert_eq!(first.id, notice_id(42, 0));
+            assert!(first.interact_rect.is_positive() && first.interact_rect.contains_rect(first.rect));
+            assert!(first.interact_rect.contains_rect(thumb));
+            let pos = first.interact_rect.center();
+            assert_eq!(frame(&model, 80.0, vec![Event::PointerMoved(pos)]).action, None);
+            let down = frame(&model, 80.0, vec![tap(pos, true)]);
+            assert_eq!(down.action, None);
+            assert_eq!(down.press, Some((first.id, first.interact_rect)));
+            // Witness real movement while the original contact is held. The
+            // actual picture callback must move with the same registered row.
+            let held = frame(&model, 92.0, vec![]);
+            assert_eq!(held.action, None);
+            assert_eq!(held.press, None);
+            let shifted = held.notice.expect("actual moved notice");
+            let shifted_thumb = held.thumbnail.expect("actual moved notice picture");
+            assert_eq!(shifted.id, first.id);
+            assert_ne!(shifted.interact_rect, first.interact_rect);
+            assert_eq!(shifted.interact_rect, first.interact_rect.translate(moved_by));
+            assert_eq!(shifted_thumb, thumb.translate(moved_by));
+            assert!(shifted.interact_rect.contains_rect(shifted_thumb));
+            assert!(first.interact_rect.contains(pos) && shifted.interact_rect.contains(pos),
+                "old down is still physically within both targets");
+            assert_eq!(frame(&model, 92.0, vec![tap(pos, false)]).action, None);
+            let neutral = frame(&model, 92.0, vec![]);
+            assert_eq!(neutral.action, None);
+            assert_eq!(neutral.press, None);
+            assert_eq!(neutral.notice.expect("new neutral registration").interact_rect, shifted.interact_rect);
+            let down = frame(&model, 92.0, vec![tap(pos, true)]);
+            assert_eq!(down.action, None);
+            assert_eq!(down.press, Some((shifted.id, shifted.interact_rect)));
             assert_eq!(
-                frame(&model, 92.0, vec![tap(pos, false)]),
+                frame(&model, 92.0, vec![tap(pos, false)]).action,
                 Some(ActivityAction::OpenNotification { id: 42, index: 0 }),
             );
+            assert_eq!(frame(&model, 92.0, vec![]).action, None, "no replay");
 
-            assert_eq!(frame(&model, 92.0, vec![tap(pos, true)]), None);
+            let down = frame(&model, 92.0, vec![tap(pos, true)]);
+            assert_eq!(down.action, None);
+            assert_eq!(down.press, Some((shifted.id, shifted.interact_rect)));
             model.items.swap(0, 1);
             for (index, item) in model.items.iter_mut().enumerate() {
                 item.index = index;
             }
-            assert_eq!(frame(&model, 92.0, vec![tap(pos, false)]), None);
-            assert_eq!(frame(&model, 92.0, vec![tap(pos, true)]), None);
+            let replaced_up = frame(&model, 92.0, vec![tap(pos, false)]);
+            assert_eq!(replaced_up.action, None);
+            assert_eq!(replaced_up.press, None);
+            let neutral = frame(&model, 92.0, vec![]);
+            assert_eq!(neutral.action, None);
+            let replacement = neutral.notice.expect("actual replacement target");
+            assert_eq!(replacement.id, notice_id(77, 0));
+            assert_ne!(replacement.id, shifted.id);
+            assert_eq!(replacement.interact_rect, shifted.interact_rect);
+            assert!(replacement.interact_rect.contains(pos));
+            assert_eq!(neutral.thumbnail, Some(shifted_thumb));
+            let down = frame(&model, 92.0, vec![tap(pos, true)]);
+            assert_eq!(down.action, None);
+            assert_eq!(down.press, Some((replacement.id, replacement.interact_rect)));
             assert_eq!(
-                frame(&model, 92.0, vec![tap(pos, false)]),
+                frame(&model, 92.0, vec![tap(pos, false)]).action,
                 Some(ActivityAction::OpenNotification { id: 77, index: 0 }),
             );
+            let neutral = frame(&model, 92.0, vec![]);
+            assert_eq!(neutral.action, None, "no replay of replacement");
+
+            // Exercise the independently real Settings target too. The
+            // 150% narrow toolbar row used to bypass the notice witness.
+            let before = neutral.settings.expect("visible settings action");
+            assert_eq!(before.id, settings_id);
+            assert!(before.interact_rect.is_positive() && before.interact_rect.contains_rect(before.rect));
+            let point = before.interact_rect.center();
+            assert_eq!(frame(&model, 92.0, vec![Event::PointerMoved(point)]).action, None);
+            let down = frame(&model, 92.0, vec![tap(point, true)]);
+            assert_eq!(down.action, None);
+            assert_eq!(down.press, Some((before.id, before.interact_rect)));
+            let held = frame(&model, 104.0, vec![]);
+            assert_eq!(held.action, None);
+            assert_eq!(held.press, None);
+            let after = held.settings.expect("actual moved settings action");
+            assert_eq!(after.id, before.id);
+            assert_ne!(after.interact_rect, before.interact_rect);
+            assert_eq!(after.interact_rect, before.interact_rect.translate(moved_by));
+            assert!(before.interact_rect.contains(point) && after.interact_rect.contains(point));
+            assert_eq!(frame(&model, 104.0, vec![tap(point, false)]).action, None);
+            let neutral = frame(&model, 104.0, vec![]);
+            assert_eq!(neutral.action, None);
+            assert_eq!(neutral.press, None);
+            assert_eq!(neutral.settings.expect("new neutral settings registration").interact_rect, after.interact_rect);
+            let down = frame(&model, 104.0, vec![tap(point, true)]);
+            assert_eq!(down.action, None);
+            assert_eq!(down.press, Some((after.id, after.interact_rect)));
+            assert_eq!(frame(&model, 104.0, vec![tap(point, false)]).action,
+                Some(ActivityAction::ToggleNotificationPreferences));
+            assert_eq!(frame(&model, 104.0, vec![]).action, None, "no settings replay");
         }
     }
 

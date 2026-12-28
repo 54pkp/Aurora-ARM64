@@ -7970,18 +7970,58 @@ mod overlay_page_tests {
 
     #[test]
     fn w35_hook_fps_window_does_not_create_l4_frame_statistics() {
-        use crate::bigpicture::perf_hud_layout::{compute_perf_hud_layout, HudCorner, HudLocale};
+        use crate::bigpicture::perf_hud_layout::{compute_perf_hud_layout, paint_perf_hud_for_managed_game, FrametimeRing, HudCorner, HudLocale};
         let avg = perf_hud_snapshot_for_overlay(Some(60), &Default::default(), None, true, Default::default());
         assert_eq!(avg.native_fps, Some(60.0));
         assert_eq!(avg.sanitized_frametime_ms(), None);
         assert!(avg.frametime_history.stats().is_none());
+        assert_eq!(avg.frametime_history.len(), 0);
         let viewport = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let full = compute_perf_hud_layout(
             PerfOverlayLevel::FullVertical, &avg, viewport, HudCorner::TopLeft, HudLocale::En,
         ).unwrap();
-        assert!(full.sparkline_rect.is_some());
+        // W45 releases unused plot space when there are no admitted frame
+        // intervals. The hook supplies an FPS window, not a sample history.
+        assert!(full.sparkline_rect.is_none());
         assert!(full.rows.iter().flat_map(|row| &row.segments)
             .any(|segment| segment.label == "FT Range" && segment.value == "--"));
+
+        // Keep the positive L4 sparkline contract for actual intervals,
+        // including the rendered stroke, no synthetic samples from the FPS
+        // estimate, and true min/avg/max units.
+        let mut history = FrametimeRing::new(8);
+        for ms in [12.0, 18.0, 24.0] { history.push(ms); }
+        let measured = perf_hud_snapshot_for_overlay(Some(60), &history, None, true, Default::default());
+        assert_eq!(measured.native_fps, Some(60.0));
+        assert_eq!(measured.sanitized_frametime_ms(), Some(24.0));
+        assert_eq!(measured.frametime_history.len(), 3);
+        let stats = measured.frametime_history.stats().unwrap();
+        assert_eq!((stats.min_ms, stats.avg_ms, stats.max_ms), (12.0, 18.0, 24.0));
+        let with_plot = compute_perf_hud_layout(
+            PerfOverlayLevel::FullVertical, &measured, viewport, HudCorner::TopLeft, HudLocale::En,
+        ).unwrap();
+        assert!(with_plot.sparkline_rect.is_some());
+        assert!(with_plot.panel_rect.height() > full.panel_rect.height());
+        assert!(with_plot.rows.iter().flat_map(|row| &row.segments)
+            .any(|segment| segment.label == "FT Range" && segment.value == "12.0/18.0/24.0 ms"));
+        let ctx = egui::Context::default();
+        let mut painted_plot = None;
+        let mut frame = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
+            painted_plot = paint_perf_hud_for_managed_game(ui.ctx(), PerfOverlayLevel::FullVertical, &measured, HudCorner::TopLeft, (77, 3))
+                .and_then(|layout| layout.sparkline_rect);
+        });
+        frame.textures_delta.clear();
+        let plotted = painted_plot.expect("real measured frame history retains the painted graph");
+        fn real_trace(shape: &egui::Shape, clip: Rect, plot: Rect) -> bool {
+            match shape {
+                egui::Shape::Path(path) => path.points.len() == 3
+                    && path.stroke.color == egui::epaint::ColorMode::Solid(egui::Color32::from_rgb(104, 224, 146))
+                    && path.points.iter().all(|p| plot.contains(*p) && clip.expand(0.01).contains(*p)),
+                egui::Shape::Vec(shapes) => shapes.iter().any(|s| real_trace(s, clip, plot)),
+                _ => false,
+            }
+        }
+        assert!(frame.shapes.iter().any(|shape| real_trace(&shape.shape, shape.clip_rect, plotted)));
     }
 
     #[test]

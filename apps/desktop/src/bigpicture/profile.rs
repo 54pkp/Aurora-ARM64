@@ -4290,7 +4290,7 @@ mod tests {
         let body = "这是离线示例。 This preview has multiple lines and should not touch its footnote. ".repeat(7);
         let copy = [title, "Posted at the time · 1,000 hours on record", body.as_str(), "63 people found this helpful"];
         let colors = [Color32::WHITE; 4];
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             for scale in [1.0, 1.5] {
                 for width in [240.0, 940.0] {
                     let g = profile_review_card_layout(ui.painter(), pos2(20.0, 30.0), width, scale, copy, colors);
@@ -4312,6 +4312,7 @@ mod tests {
                 }
             }
         });
+        output.textures_delta.clear();
     }
 
     #[test]

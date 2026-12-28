@@ -4861,6 +4861,25 @@ fn draw(ctx: &egui::Context, app: &mut SteamApp, bp: &mut BigPicture, dir: Optio
 }
 
 #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+fn draw_open_settings_rail(ctx: &egui::Context, app: &mut SteamApp, bp: &mut BigPicture, now: &mut f64) {
+    let rail = nav_id(bp.settings.section);
+    // Arriving at a new page clears the prior geometry. Its first paint picks
+    // the preferred rail at Focus::end; that does not yet register the rail
+    // while it owns focus. An incoming held direction must not enter its body.
+    draw(ctx, app, bp, Some(Dir::Right), now);
+    assert_eq!(bp.focus.current, Some(rail), "opening must not replay an old directional edge");
+    // A separate neutral, real render registers the newly focused rail and
+    // releases the restoration/held-direction fence. The caller's next Right
+    // is an independent fresh edge, not a retry or a forced focus assignment.
+    draw(ctx, app, bp, None, now);
+    assert_eq!(bp.focus.current, Some(rail));
+    assert!(bp.focus.exists(rail));
+    assert!(bp.focus.focused().is_some_and(|(rect, place)|
+        place == Place::Bar && rect.intersect(ctx.content_rect()).is_positive()),
+        "the selected rail must have a real visible registration before entering the body");
+}
+
+#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
 fn assert_system_readouts(ctx: &egui::Context, app: &mut SteamApp, bp: &mut BigPicture, now: f64) {
     assert_eq!(bp.settings.section, SYSTEM);
     let steam = current_active_skin(ctx, &mut bp.settings).is_steam_game_mode();
@@ -4973,7 +4992,7 @@ pub(super) fn run_root_controller_multiframe(registered_module: &str) {
     bp.sync_skin_with_ctx(&ctx);
     let mut now = 1.0;
     bp.open_settings_at(SYSTEM, now);
-    draw(&ctx, &mut app, &mut bp, None, &mut now);
+    draw_open_settings_rail(&ctx, &mut app, &mut bp, &mut now);
     let rail = nav_id(SYSTEM);
     assert_eq!(bp.focus.current, Some(rail));
     draw(&ctx, &mut app, &mut bp, Some(Dir::Right), &mut now);
@@ -5015,6 +5034,7 @@ pub(super) fn run_root_controller_multiframe(registered_module: &str) {
     assert_ne!(bp.page(), Page::Settings, "second B on the rail must leave Settings");
 
     bp.open(Page::Settings, now);
+    draw_open_settings_rail(&ctx, &mut app, &mut bp, &mut now);
     for replace in [false, true] {
         draw(&ctx, &mut app, &mut bp, None, &mut now);
         draw(&ctx, &mut app, &mut bp, Some(Dir::Right), &mut now);
@@ -5184,7 +5204,7 @@ fn settings_slim_zero_focus_loss_on_skin_switch_and_section_reentry() {
         apply_live_skin_with_path(ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
         bp.sync_skin_with_ctx(ctx);
         bp.open_settings_at(SYSTEM, now);
-        draw(ctx, app, &mut bp, None, &mut now);
+        draw_open_settings_rail(ctx, app, &mut bp, &mut now);
         draw(ctx, app, &mut bp, Some(Dir::Right), &mut now);
         let version = reach_steam_system_version(ctx, app, &mut bp, &mut now);
         // The full diagnostics page may request a clock probe: keep it pending, never run it.

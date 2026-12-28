@@ -1549,7 +1549,7 @@ mod tests {
     #[test]
     fn w50_row_reveal_native_audio_read_uses_the_current_real_context_pass() {
         let ctx = egui::Context::default();
-        let _ = ctx.run_ui(Default::default(), |ui| {
+        let mut first = ctx.run_ui(Default::default(), |ui| {
             let ctx = ui.ctx();
             assert!(current_row_reveal_pass(ctx).is_none());
             begin_row_reveal_pass(ctx, 31.0, true);
@@ -1562,9 +1562,12 @@ mod tests {
             assert_eq!(next.scroll_pos, 92.0);
             assert!(!next.manual);
         });
-        let _ = ctx.run_ui(Default::default(), |ui| {
+        // The no-backend fixture proves frame-local state, not texture delivery.
+        first.textures_delta.clear();
+        let mut next = ctx.run_ui(Default::default(), |ui| {
             assert!(current_row_reveal_pass(ui.ctx()).is_none(), "no prior-pass receipt");
         });
+        next.textures_delta.clear();
     }
 
     struct RevealHarness {
