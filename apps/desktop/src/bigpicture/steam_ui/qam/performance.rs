@@ -23,6 +23,51 @@ pub(crate) struct PerformanceModel {
     pub thermal_status: String,
 }
 
+const MIN_READOUT_ROW: f32 = 66.0;
+
+struct ThermalReadout {
+    pad: f32,
+    title: std::sync::Arc<egui::Galley>,
+    primary: std::sync::Arc<egui::Galley>,
+    secondary: Option<std::sync::Arc<egui::Galley>>,
+    value_y: f32,
+    height: f32,
+}
+
+fn measure_thermals(p: &Painter, row_width: f32, scale: f32, value: &str) -> ThermalReadout {
+    let s = primitives::sanitize_scale(scale);
+    let pad = (14.0 * s).min(row_width * 0.08);
+    let width = (row_width - 2.0 * pad).max(1.0);
+    let ink = Color32::PLACEHOLDER;
+    let title = wrap_performance_field(
+        p, t!("Thermals"), w::font_medium(SpTypography::FIELD_LABEL * s), ink, width,
+    );
+    let font = w::font(SpTypography::ACTIVITY_META * s);
+    let value = value.trim();
+    let value = if value.is_empty() { t!("Unavailable") } else { value };
+    let combined = p.layout_no_wrap(value.to_owned(), font.clone(), ink);
+    let (primary, secondary) = if combined.size().x <= width {
+        (combined, None)
+    } else if let Some((cpu, gpu)) = value.split_once(" · ") {
+        // Keep each sample and its unit together when it fits, and always
+        // preserve the second sample. Both galleys also size the actual row.
+        (
+            wrap_performance_field(p, cpu, font.clone(), ink, width),
+            Some(wrap_performance_field(p, gpu, font, ink, width)),
+        )
+    } else {
+        (wrap_performance_field(p, value, font, ink, width), None)
+    };
+    let value_y = (27.0 * s).max(6.0 * s + title.size().y + 4.0 * s);
+    let content_bottom = value_y + primary.size().y + secondary.as_ref().map_or(0.0, |g| g.size().y);
+    let height = MIN_READOUT_ROW.max((content_bottom / s + 8.0).ceil());
+    ThermalReadout { pad, title, primary, secondary, value_y, height }
+}
+
+pub(crate) fn thermal_row_height(p: &Painter, width: f32, scale: f32, value: &str) -> f32 {
+    measure_thermals(p, width, scale, value).height
+}
+
 /// Render one info row. The caller retains the existing QAM focus/scroll
 /// registration and telemetry lifecycle. No action, sampler or setting is owned here.
 pub(crate) fn draw(ui: &Ui, rect: Rect, clip: Rect, scale: f32, model: &PerformanceModel) {
@@ -32,34 +77,14 @@ pub(crate) fn draw(ui: &Ui, rect: Rect, clip: Rect, scale: f32, model: &Performa
     }
     let s = primitives::sanitize_scale(scale);
     let p = ui.painter().with_clip_rect(visible);
-    let pad = (14.0 * s).min(rect.width() * 0.08);
-    let x = rect.left() + pad;
-    let width = (rect.width() - 2.0 * pad).max(1.0);
-    paint::line(
-        &p,
-        pos2(x, rect.top() + 6.0 * s),
-        Align2::LEFT_TOP,
-        t!("Thermals"),
-        w::font_medium(SpTypography::FIELD_LABEL * s),
-        SpPalette::FIELD_LABEL,
-        width,
-    );
-
-    let size = SpTypography::ACTIVITY_META * s;
-    let value = model.thermal_status.trim();
-    let value = if value.is_empty() { t!("Unavailable") } else { value };
-    let fg = SpPalette::HIGH_EMPHASIS;
-    let combined = p.layout_no_wrap(value.to_owned(), w::font(size), fg);
-    let value_top = rect.top() + 27.0 * s;
-    if combined.size().x <= width {
-        p.galley(pos2(x, value_top), combined, fg);
-    } else if let Some((cpu, gpu)) = value.split_once(" · ") {
-        // Keep both measurements together as label/value/unit groups when the
-        // pane narrows; never trade the second measurement for an ellipsis.
-        let first_h = paint_value(&p, pos2(x, value_top), cpu, size, width, fg);
-        paint_value(&p, pos2(x, value_top + first_h), gpu, size, width, fg);
-    } else {
-        paint_value(&p, pos2(x, value_top), value, size, width, fg);
+    let layout = measure_thermals(&p, rect.width(), s, &model.thermal_status);
+    let x = rect.left() + layout.pad;
+    p.galley(pos2(x, rect.top() + 6.0 * s), layout.title, SpPalette::FIELD_LABEL);
+    let value_top = rect.top() + layout.value_y;
+    let primary_h = layout.primary.size().y;
+    p.galley(pos2(x, value_top), layout.primary, SpPalette::HIGH_EMPHASIS);
+    if let Some(secondary) = layout.secondary {
+        p.galley(pos2(x, value_top + primary_h), secondary, SpPalette::HIGH_EMPHASIS);
     }
 
     let ppp = ui.ctx().pixels_per_point().max(1.0);
@@ -69,18 +94,6 @@ pub(crate) fn draw(ui: &Ui, rect: Rect, clip: Rect, scale: f32, model: &Performa
         0.0,
         SpPalette::FIELD_SEPARATOR,
     );
-}
-
-fn paint_value(p: &Painter, pos: Pos2, value: &str, size: f32, width: f32, color: Color32) -> f32 {
-    let mut line = p.layout_no_wrap(value.to_owned(), w::font(size), color);
-    let measured = line.size().x;
-    if measured > width {
-        let fit = (width / measured).clamp(0.72, 1.0);
-        line = p.layout_no_wrap(value.to_owned(), w::font(size * fit), color);
-    }
-    let height = line.size().y;
-    p.galley(pos, line, color);
-    height
 }
 
 /// Exact kernel frequency formatting. Do not round a sparse/nonintegral
@@ -594,6 +607,61 @@ pub(crate) struct PerformanceReadout<'a> {
     pub alert: bool,
 }
 
+fn readout_icon_label(kind: ReadoutKind) -> (&'static str, &'static str) {
+    use ReadoutKind as K;
+    match kind {
+        K::AppliedProfile => (icons::SLIDERS, t!("Armada profile readback")),
+        K::SystemDraw => (icons::LIGHTNING, t!("System draw (estimate)")),
+        K::GlobalProfile => (icons::GLOBE, t!("Active profile")),
+        K::PerGameProfile => (icons::SLIDERS, t!("Active profile")),
+        K::Battery => (icons::LIGHTNING, t!("Battery")),
+        K::FrameGeneration => (icons::SPARKLE, crate::bigpicture::quick_access::framegen_status::framegen_row_label()),
+        K::NativeFps => (icons::CHART_BAR, t!("Native FPS")),
+        K::OutputFps => (icons::CHART_BAR, t!("Output FPS")),
+        K::Compositor => (icons::STACK, t!("Compositor")),
+        K::DirectScanout => (icons::EYE, t!("Direct scanout")),
+    }
+}
+
+fn readout_columns(row_width: f32, scale: f32) -> (f32, f32) {
+    let left = (42.0 * scale).min(row_width * 0.25);
+    (left, (row_width - 10.0 * scale - left).max(1.0))
+}
+
+struct StackedReadout {
+    label: std::sync::Arc<egui::Galley>,
+    value: std::sync::Arc<egui::Galley>,
+    value_y: f32,
+    height: f32,
+}
+
+fn stacked_readout(p: &Painter, width: f32, s: f32, label: &str, label_width: f32, value: &str) -> StackedReadout {
+    let font_size = SpTypography::ACTIVITY_META * s;
+    let label = wrap_performance_field(
+        p, label, w::font_semibold(stacked_label_size(font_size, width, label_width)), Color32::PLACEHOLDER, width,
+    );
+    let value = wrap_performance_field(p, value, w::font_medium(font_size), Color32::PLACEHOLDER, width);
+    let value_y = (28.0 * s).max(7.0 * s + label.size().y + 4.0 * s);
+    let height = MIN_READOUT_ROW.max(((value_y + value.size().y) / s + 8.0).ceil());
+    StackedReadout { label, value, value_y, height }
+}
+
+/// Use the same text and width as the painter before Focus registers the row.
+/// The scroll extent therefore grows with actual glyphs, not with guessed lines.
+pub(crate) fn readout_row_height(p: &Painter, row_width: f32, scale: f32, kind: ReadoutKind, value: &str) -> f32 {
+    let s = primitives::sanitize_scale(scale);
+    let (_, width) = readout_columns(row_width, s);
+    let (_, label) = readout_icon_label(kind);
+    let font_size = SpTypography::ACTIVITY_META * s;
+    let label_width = paint::text_width(p, label, w::font_semibold(font_size));
+    let value_width = paint::text_width(p, value, w::font_medium(font_size));
+    if !value.contains('\n') && inline_readout(width, label_width, value_width, s) {
+        MIN_READOUT_ROW
+    } else {
+        stacked_readout(p, width, s, label, label_width, value).height
+    }
+}
+
 /// Paint one already-present row. The caller still owns Focus registration,
 /// the sampled/unknown state, battery ETA notes and every refresh/action.
 pub(crate) fn draw_readout(
@@ -606,18 +674,7 @@ pub(crate) fn draw_readout(
 ) {
     use ReadoutKind as K;
     let Some(visible) = super::rail::visible_row(rect, clip, ui.clip_rect()) else { return };
-    let (icon, label) = match model.kind {
-        K::AppliedProfile => (icons::SLIDERS, t!("Armada profile readback")),
-        K::SystemDraw => (icons::LIGHTNING, t!("System draw (estimate)")),
-        K::GlobalProfile => (icons::GLOBE, t!("Active profile")),
-        K::PerGameProfile => (icons::SLIDERS, t!("Active profile")),
-        K::Battery => (icons::LIGHTNING, t!("Battery")),
-        K::FrameGeneration => (icons::SPARKLE, crate::bigpicture::quick_access::framegen_status::framegen_row_label()),
-        K::NativeFps => (icons::CHART_BAR, t!("Native FPS")),
-        K::OutputFps => (icons::CHART_BAR, t!("Output FPS")),
-        K::Compositor => (icons::STACK, t!("Compositor")),
-        K::DirectScanout => (icons::EYE, t!("Direct scanout")),
-    };
+    let (icon, label) = readout_icon_label(model.kind);
     let s = primitives::sanitize_scale(scale);
     let p = ui.painter().with_clip_rect(visible);
     let palette = SteamSkinPalette::steam_deck_dark();
@@ -656,8 +713,8 @@ pub(crate) fn draw_readout(
         w::font(20.0 * s),
         icon_fg,
     );
-    let left = rect.left() + (42.0 * s).min(rect.width() * 0.25);
-    let width = (rect.right() - 10.0 * s - left).max(1.0);
+    let (left, width) = readout_columns(rect.width(), s);
+    let left = rect.left() + left;
     let font_size = SpTypography::ACTIVITY_META * s;
     let title_width = paint::text_width(&p, label, w::font_semibold(font_size));
     let value_width = paint::text_width(&p, model.value, w::font_medium(font_size));
@@ -667,6 +724,15 @@ pub(crate) fn draw_readout(
             w::font_semibold(font_size), title_fg, width - value_width - 8.0*s);
         paint::line(&p, pos2(left + width, y), Align2::RIGHT_CENTER, model.value,
             w::font_medium(font_size), value_fg, value_width + 1.0);
+        return;
+    }
+    // Fixed-height profile rows are owned by another caller. Preserve their
+    // established pill layout; diagnostic rows have already reserved the
+    // full measured stack in perf_status before reaching this painter.
+    if !matches!(model.kind, K::GlobalProfile | K::PerGameProfile) {
+        let stack = stacked_readout(&p, width, s, label, title_width, model.value);
+        p.galley(pos2(left, rect.top() + 7.0 * s), stack.label, title_fg);
+        p.galley(pos2(left, rect.top() + stack.value_y), stack.value, value_fg);
         return;
     }
     paint::line(

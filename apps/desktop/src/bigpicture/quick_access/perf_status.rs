@@ -2767,7 +2767,10 @@ fn render_thermals(rows: &mut DrawerRows<'_>, thermals: &ThermalTelemetry) {
     if super::is_steam_skin(rows.ui.ctx()) {
         // Keep the legacy focus identity and scrolling contract; a status row
         // still never consumes activation to change telemetry or settings.
-        let rect = rows.next_rect(66.0);
+        let height = super::super::steam_ui::qam::performance::thermal_row_height(
+            rows.ui.painter(), rows.span.span(), rows.s, &thermal_status,
+        );
+        let rect = rows.next_rect(height);
         let clip = if rows.active { rows.clip } else { egui::Rect::NOTHING };
         let hit = rows.focus.item(rows.ui, qa_id("perf-thermals"), rect, clip, rows.place);
         if let Some(response) = hit.response {
@@ -2939,6 +2942,75 @@ fn w32_framegen_readout_never_aliases_output_in_a_short_steam_drawer() {
     }
 }
 
+#[test]
+fn w47_performance_measured_rows_keep_full_values_and_drawer_order_at_100_125_150() {
+    use crate::bigpicture::focus::{Dir, Focus, Place};
+    use crate::bigpicture::steam_skin_switch::ActiveSkin;
+    use egui::{Id, Rangef, Rect, Shape};
+
+    fn full_value(shape: &Shape, clip: Rect, expected: &str, exact: bool) -> bool {
+        match shape {
+            Shape::Text(text) => {
+                let matches = if exact { text.galley.job.text == expected }
+                    else { text.galley.job.text.contains(expected) };
+                matches && !text.galley.elided
+                    && clip.expand(0.01).contains_rect(Rect::from_min_size(text.pos, text.galley.size()))
+            }
+            Shape::Vec(children) => children.iter().any(|child| full_value(child, clip, expected, exact)),
+            _ => false,
+        }
+    }
+
+    let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 720.0));
+    let value = "Frame generation observed in this launch\nProvider readback for the active profile\nStatus is read-only until the next sample.";
+    let samples = ThermalTelemetry { cpu_tenths_c: Some(483), gpu_tenths_c: Some(524) };
+    let ids = [qa_id("perf-fg-effective"), qa_id("perf-thermals"), Id::new("w47-disabled-action-fixture")];
+    for s in [1.0, 1.25, 1.5] {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
+        let theme = ui::Theme::daylight();
+        let mut focus = Focus::default();
+        focus.current = Some(ids[0]);
+        for (dir, expected) in [
+            (None, ids[0]),
+            (Some(Dir::Down), ids[1]),
+            (Some(Dir::Down), ids[2]),
+            (Some(Dir::Up), ids[1]),
+        ] {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                focus.begin_drawer(ui, dir, false, |_| false, false);
+                let mut rows = DrawerRows {
+                    ui, theme: &theme, focus: &mut focus, clip: screen,
+                    span: Rangef::new(418.0, 598.0), y: 38.0, s, active: true,
+                    place: Place::Page, open_style: true,
+                };
+                status_row(&mut rows, "perf-fg-effective", icons::SPARKLE, framegen_row_label(), value, false);
+                render_thermals(&mut rows, &samples);
+                // Register the following logical control only. No handler, input
+                // event, provider or command is needed to exercise drawer order.
+                let tail = rows.next_rect(48.0);
+                rows.focus.item(rows.ui, ids[2], tail, rows.clip, rows.place);
+            });
+            out.textures_delta.clear();
+            assert_eq!(focus.current, Some(expected), "scale={s}");
+            assert!(ids.iter().all(|id| focus.exists(*id)));
+            let [status, thermals, tail] = ids.map(|id| ctx.read_response(id).unwrap().rect);
+            assert!(status.height() > 66.0 * s, "scale={s}");
+            assert!(status.bottom() <= thermals.top() && thermals.bottom() <= tail.top());
+            assert!(screen.contains_rect(tail));
+            assert!(out.shapes.iter().any(|entry| full_value(
+                &entry.shape, entry.clip_rect.intersect(status), value, true,
+            )));
+            for measured in [format_temp_tenths(483), format_temp_tenths(524)] {
+                assert!(out.shapes.iter().any(|entry| full_value(
+                    &entry.shape, entry.clip_rect.intersect(thermals), &measured, false,
+                )), "scale={s}: {measured}");
+            }
+        }
+    }
+}
+
 /// Focusable read-only status row so D-pad Up/Down scrolls every metric cleanly
 /// into view on the in-game layer with zero focus traps and zero write actions.
 fn status_row(rows: &mut DrawerRows<'_>, key: &str, icon: &str, label: &str, value: &str, alert: bool) {
@@ -2954,7 +3026,10 @@ fn status_row(rows: &mut DrawerRows<'_>, key: &str, icon: &str, label: &str, val
         _ => None,
     };
     if super::is_steam_skin(rows.ui.ctx()) && let Some(kind) = new_kind {
-        super::draw_steam_performance_readout(rows, key, 66.0, kind, value, alert);
+        let height = super::super::steam_ui::qam::performance::readout_row_height(
+            rows.ui.painter(), rows.span.span(), rows.s, kind, value,
+        );
+        super::draw_steam_performance_readout(rows, key, height, kind, value, alert);
         return;
     }
     let rect = rows.next_rect(66.0);
