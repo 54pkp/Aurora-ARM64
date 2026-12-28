@@ -2230,7 +2230,7 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     }
 
     paint_top_bar_with_home_marks(&p, &paint_layout, &state, appearance, None);
-    let animate_activity = !reduced_motion && !suppressed && ui.is_visible();
+    let animate_activity = !reduced_motion && !high_contrast && !suppressed && ui.is_visible() && ui.is_enabled();
     if paint_header_activity_badges(&p, &paint_layout, f.now, animate_activity) && animate_activity {
         // Only the visible real pending badges request a bounded animation wake.
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(150));
