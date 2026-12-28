@@ -5381,6 +5381,53 @@ impl ViewModeActivation {
     }
 }
 
+// Focus consumes A even on a clipped item. Only the existing QAM edit
+// witness can turn that press into a view change; otherwise an offscreen
+// press requests the drawer's normal reveal, with no deferred activation.
+fn view_mode_controller_activation(
+    rows: &DrawerRows<'_>, id: egui::Id, mode: egui::Id, face: egui::Rect,
+    clip: egui::Rect, controller: bool,
+) -> bool {
+    let ctx = rows.ui.ctx();
+    if !rows.active || !rows.ui.is_enabled() || !rows.ui.is_visible()
+        || !super::super::handoff::focused(ctx) || ctx.will_discard()
+    {
+        return false;
+    }
+    let number = ctx.cumulative_frame_nr();
+    let focused = rows.focus.current == Some(id);
+    let full = clip.contains_rect(face);
+    let witness = (id.with(mode), face);
+    let (accept, wake) = ctx.data_mut(|data| {
+        let gate = data.get_temp_mut_or_default::<super::QamPerfEditGate>(super::qam_perf_edit_key());
+        let Some(frame) = gate.current.as_mut().filter(|frame| frame.number == number) else {
+            return (false, false);
+        };
+        let eligible = full && frame.input.eligible;
+        let stable = eligible && gate.previous.as_ref().is_some_and(|before| {
+            before.number.checked_add(1) == Some(number)
+                && before.owner == frame.owner && before.profile == frame.profile
+                && before.viewport == frame.viewport && before.rows.contains(&witness)
+        });
+        if eligible {
+            frame.rows.push(witness);
+        }
+        let pressed = controller && focused && frame.input.focus == Some(id) && frame.input.a;
+        if pressed && !full {
+            gate.reveal = Some((id, face));
+        }
+        let accept = pressed && stable && gate.used_frame != Some(number);
+        if accept {
+            gate.used_frame = Some(number);
+        }
+        (accept, eligible && !stable && focused)
+    });
+    if wake {
+        ctx.request_repaint();
+    }
+    accept
+}
+
 // Native Steam mode switch is a centered full-width button rather than
 // the icon/value action row used for unrelated QAM controls.
 fn view_mode_button(rows: &mut DrawerRows<'_>, label: &str) -> bool {
@@ -5402,7 +5449,8 @@ fn view_mode_button(rows: &mut DrawerRows<'_>, label: &str) -> bool {
     let hit = rows.focus.item(rows.ui, id, face, hit_clip, rows.place);
     performance::draw_view_mode_button(rows.ui, face, visible_clip, rows.s, hit.focused, label);
     let pointer_click = hit.response.as_ref().is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
-    let non_pointer = active && hit.activated && (controller || !pointer_click);
+    let mode = egui::Id::unique(label);
+    let non_pointer = view_mode_controller_activation(rows, id, mode, face, hit_clip, controller);
     let visible = face.intersect(hit_clip);
     // Raw pointer event positions use global coordinates. The actual
     // interacted face is local to this drawer's layer.
@@ -5412,7 +5460,7 @@ fn view_mode_button(rows: &mut DrawerRows<'_>, label: &str) -> bool {
     let binding = (active && rows.ui.is_visible() && hit.response.is_some()
         && super::super::handoff::focused(ctx) && face.is_finite()
         && visible.is_finite() && visible.is_positive())
-        .then_some(ViewModePointerBinding { face, visible, mode: egui::Id::unique(label) });
+        .then_some(ViewModePointerBinding { face, visible, mode });
     let mut gesture = ctx.data(|d| d.get_temp::<ViewModeActivation>(key)).unwrap_or_default();
     let accepted = rows.ui.input(|i| gesture.observe(frame, binding, &i.events,
         i.pointer.primary_down(), pointer_click, non_pointer));
@@ -5681,7 +5729,12 @@ fn w17_view_mode_real_focus_uses_face_and_consumes_one_activation() {
             let mut out = ctx.run_ui(egui::RawInput {
                 screen_rect: Some(screen), time: Some(now), focused: true, events, ..Default::default()
             }, |ui| {
+                let prior = focus.current;
                 focus.begin(ui, None, press);
+                let input = super::PendingInput { press, ..Default::default() };
+                super::begin_qam_perf_edits(ui.ctx(), id, clip,
+                    super::QamPerfEditInput::from_pending(&input, true, prior, false));
+                super::qam_perf_edit_profile(ui.ctx(), ProfileScope::Global, basic, false);
                 let mut rows = DrawerRows {
                     ui, theme: &theme, focus: &mut focus, clip,
                     span: egui::Rangef::new(row.left(), row.right()), y: row.top(),
@@ -5696,6 +5749,7 @@ fn w17_view_mode_real_focus_uses_face_and_consumes_one_activation() {
                 performance_settings_title(&mut rows);
                 assert_eq!(rows.focus.current, Some(id));
                 assert_eq!(rows.focus.focused(), Some((registered, place)));
+                assert!(super::end_qam_perf_edits(ui.ctx()).is_none());
             });
             out.textures_delta.clear();
             assert!(activations <= 1, "a frame may toggle once, even if egui repaints it");
@@ -5736,6 +5790,86 @@ fn w17_view_mode_real_focus_uses_face_and_consumes_one_activation() {
         assert!(!frame(false, clip, vec![]));
         assert!(!basic); // exactly one A + one visible click, no blank/clipped clicks
     }
+}
+
+#[cfg(test)]
+#[test]
+fn w34_view_mode_a_reveals_before_any_fresh_toggle() {
+    use super::{PendingInput, SectionState};
+    use super::super::focus::Place;
+
+    let ctx = egui::Context::default();
+    ui::install_fonts(&ctx);
+    paint::set_reduced_motion_ctx(&ctx, true);
+    let screen = egui::Rect::from_min_size(pos2(0., 0.), vec2(640., 480.));
+    let clip = egui::Rect::from_min_size(pos2(260., 100.), vec2(280., 160.));
+    let theme = ui::Theme::daylight();
+    let id = qa_id("perf-advanced-view");
+    let mut section = SectionState::default();
+    section.focus.current = Some(id);
+    let mut basic = true;
+    let frame = |section: &mut SectionState, owner: u8, press: bool, manual: bool, repeated_a: bool, focused: bool, basic: &mut bool| {
+        let mut toggles = 0;
+        let mut reveals = 0;
+        let mut out = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(screen), focused, ..Default::default()
+        }, |ui| {
+            let prior = section.focus.current;
+            section.focus.begin_drawer(ui, None, press, |_| false, false);
+            let input = PendingInput { press, ..Default::default() };
+            let settled = !manual && section.scroll.pos == section.scroll.target;
+            super::begin_qam_perf_edits(ui.ctx(), egui::Id::new(owner), clip,
+                super::QamPerfEditInput::from_pending(&input, settled, prior, repeated_a));
+            super::qam_perf_edit_profile(ui.ctx(), ProfileScope::Global, *basic, false);
+            let top = clip.top() - section.scroll.pos;
+            let mut rows = DrawerRows {
+                ui, theme: &theme, focus: &mut section.focus, clip,
+                span: egui::Rangef::new(clip.left(), clip.right()), y: top + 24.,
+                s: 1., active: true, place: Place::Page, open_style: true,
+            };
+            if view_mode_button(&mut rows, if *basic { "Advanced View" } else { "Basic View" }) {
+                toggles += 1;
+                *basic = !*basic;
+                super::qam_perf_edit_profile(ui.ctx(), ProfileScope::Global, *basic, false);
+            }
+            assert_eq!(rows.focus.current, Some(id));
+            assert!(!rows.focus.take_press(), "the mode row must consume A, even when offscreen");
+            if let Some((item, face)) = super::end_qam_perf_edits(ui.ctx()) {
+                assert_eq!(item, id);
+                if !manual {
+                    // Same content coordinate conversion and reveal used by QAM.
+                    assert!(section.reveal_pending_steam_row(clip, 420., 1., face.translate(vec2(0., -top))));
+                    reveals += 1;
+                }
+            }
+        });
+        out.textures_delta.clear();
+        assert!(toggles <= 1);
+        (toggles, reveals)
+    };
+
+    assert_eq!(frame(&mut section, 1_u8, false, false, false, true, &mut basic), (0, 0));
+    // Right-stick/wheel motion scrolls the same logical focus offscreen.
+    section.scroll.pos = 120.;
+    section.scroll.target = 120.;
+    assert_eq!(frame(&mut section, 1, true, true, false, true, &mut basic), (0, 0));
+    assert_eq!(section.scroll.target, 120., "manual scrolling keeps priority");
+    assert_eq!(frame(&mut section, 1, true, false, false, true, &mut basic), (0, 1));
+    assert!(section.scroll.target < 120.);
+    assert!(basic);
+    section.scroll.pos = section.scroll.target + 18.;
+    let (toggles, _) = frame(&mut section, 1, true, false, false, true, &mut basic);
+    assert_eq!(toggles, 0, "partial/scrolling face cannot toggle");
+    section.scroll.pos = section.scroll.target;
+    assert_eq!(frame(&mut section, 1, false, false, false, true, &mut basic), (0, 0));
+    assert!(basic, "reveal does not replay the old press");
+    assert_eq!(frame(&mut section, 1, true, false, true, true, &mut basic), (0, 0));
+    assert_eq!(frame(&mut section, 1, true, false, false, true, &mut basic), (1, 0));
+    assert!(!basic);
+    assert_eq!(frame(&mut section, 1, false, false, false, true, &mut basic), (0, 0));
+    assert_eq!(frame(&mut section, 2, true, false, false, true, &mut basic), (0, 0));
+    assert_eq!(frame(&mut section, 2, true, false, false, false, &mut basic), (0, 0));
+    assert!(!basic, "scope handoff and window focus loss cannot toggle");
 }
 
 #[cfg(test)]
