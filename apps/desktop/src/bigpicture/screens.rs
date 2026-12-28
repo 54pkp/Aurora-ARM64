@@ -16737,12 +16737,23 @@ fn steam_downloads(
     });
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let native_status = native_current.and_then(|job| project_native_transfer(job.app, job.metrics));
+    // Keep the admitted raw phase/paused bit from this frame: projected
+    // Waiting/Offline/Paused labels do not identify the underlying depot phase.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let native_manual_frame = native_current.and_then(|job| {
+        use client::ManualDownloadDirection::{Pause, Resume};
+        let sample = f.app.state.downloads.get(&job.app)?;
+        let direction = if sample.paused { Resume } else { Pause };
+        (sample.app_id == job.app && client::ManualDownloadIntent::permits(sample, direction))
+            .then_some((sample.phase, sample.paused))
+    });
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let active = native_status.as_slice();
     let can_control = |d: &model::DownloadStatus| {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        { native_current.is_some_and(|job| job.app == d.app_id
-            && if d.paused { job.resumable } else { job.pausable }) }
+        { native_manual_frame.is_some_and(|(_, paused)| paused == d.paused)
+            && native_current.is_some_and(|job| job.app == d.app_id
+                && if d.paused { job.resumable } else { job.pausable }) }
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         { !matches!(d.phase, model::DownloadPhase::Queued | model::DownloadPhase::Finishing) }
     };
@@ -17490,7 +17501,22 @@ fn steam_downloads(
         match action {
             Re5DownloadAction::Details(id) => open_game(bp, f, id),
             Re5DownloadAction::Manage(id) => bp.open(Page::GameManage(id), f.now),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            Re5DownloadAction::Pause(id) | Re5DownloadAction::Resume(id) => {
+                use client::ManualDownloadDirection::{Pause, Resume};
+                let direction = if matches!(action, Re5DownloadAction::Resume(_)) { Resume } else { Pause };
+                let intent = native_current.filter(|j| j.app == id).and_then(|j| {
+                    let d = f.app.state.downloads.get(&id)?;
+                    if Some((d.phase, d.paused)) != native_manual_frame { return None; }
+                    client::ManualDownloadIntent::capture(j.owner, j.login_epoch, (j.app, j.job), d, direction)
+                });
+                if !intent.is_some_and(|i| f.app.client.try_manual_download(i)) {
+                    f.actions.push(Action::Toast(t!("Unavailable").into()));
+                }
+            }
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
             Re5DownloadAction::Pause(id) => f.app.client.send(Command::PauseDownload { app_id: id }),
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
             Re5DownloadAction::Resume(id) => f.app.client.send(Command::ResumeDownload { app_id: id }),
             Re5DownloadAction::Move(from, to) if from < queue.len() && to < queue.len() && from != to => {
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
