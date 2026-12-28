@@ -1195,6 +1195,10 @@ pub struct Prefs {
     network_share_guards: std::collections::BTreeMap<u64, u8>,
     #[serde(skip)]
     network_share_publication: Option<NetworkSharePublication>,
+    /// Only the owner of a successful publication may be narrowed on revoke.
+    /// Keep this independent of the display/retry receipt and never persist it.
+    #[serde(skip)]
+    network_share_revoke_owner: Option<u64>,
     pub bigpicture_swap_ab: bool,
     pub bigpicture_instant_menus: bool,
     pub(crate) display_resolution: DisplayResolutionPrefs,
@@ -1492,17 +1496,38 @@ impl Prefs {
         {
             return; // no per-frame republish; failed logout clear retries slowly
         }
-        let scope_changed = self.network_share_publication.is_none_or(|p| p.scope != current);
-        let cleared = !(scope_changed || current.is_none()) || publish(0, 0);
+        // NET-OWNER independently binds the actual authenticated actor. Its
+        // owner-zero operation retires that binding, so a UI scope entry must
+        // never clear it before publishing the current owner's saved intent.
         let confirmed = if let Some(scope) = current {
-            if cleared && publish(scope.owner, mode) { true }
-            else {
-                // Do not leave an earlier broader publication after failure.
-                let _ = publish(0, 0);
+            if publish(scope.owner, mode) {
+                // A successful current-owner publication supersedes an older
+                // owner: the backend can have only one authenticated binding.
+                self.network_share_revoke_owner = Some(scope.owner);
+                true
+            } else {
+                // Only narrow an owner whose publication was actually
+                // confirmed; never clear another owner's actor binding.
+                let _ = self.revoke_network_share_publication(&mut publish);
                 false
             }
-        } else { cleared };
+        } else {
+            self.revoke_network_share_publication(&mut publish)
+        };
         self.network_share_publication = Some(NetworkSharePublication { scope: current, mode, confirmed, attempted_at: now });
+    }
+
+    fn revoke_network_share_publication(&mut self, publish: &mut impl FnMut(u64, u8) -> bool) -> bool {
+        let Some(owner) = self.network_share_revoke_owner else { return true };
+        // Never is a restriction, even if a same-owner login has just rebound.
+        // A different current owner refuses this request. The actor, not the
+        // UI, owns actual retirement and rebind; a failed revoke stays pending.
+        if publish(owner, 1) {
+            self.network_share_revoke_owner = None;
+            true
+        } else {
+            false
+        }
     }
 
     fn save_network_share_transaction(&mut self, current: Option<ScreenshotUiScope>,
@@ -1588,6 +1613,7 @@ mod network_share_tests {
         assert_eq!(observed.network_share_view(Some(a)).mode, 2);
         assert_eq!(observed.network_share_view(Some(scope(8, 1))).mode, 0);
         assert!(observed.network_share_pending.is_none());
+        assert!(observed.network_share_revoke_owner.is_none());
         assert!(observed.network_share_publication.is_none());
     }
 
@@ -1618,7 +1644,7 @@ mod network_share_tests {
         let b = scope(8, 1);
         let mut calls = Vec::new();
         prefs.reconcile_network_share(Some(a), |owner, mode| { calls.push((owner, mode)); true });
-        assert_eq!(calls, vec![(0,0),(7,0)]);
+        assert_eq!(calls, vec![(7,0)]);
         prefs.reconcile_network_share(Some(a), |_,_| panic!("identical frame"));
         let shown = prefs.network_share_view(Some(a));
         assert!(!prefs.request_network_share(a, shown, 4, true));
@@ -1646,11 +1672,13 @@ mod network_share_tests {
         prefs.save_network_share_transaction(Some(a), |_,_,_| None);
         assert_eq!(prefs.network_share_view(Some(a)).mode, 1);
         assert_eq!(prefs.network_share_view(Some(a)).failed, Some(1));
+        let before_switch = calls.len();
         prefs.reconcile_network_share(Some(b), |owner,mode| { calls.push((owner,mode)); true });
-        assert_eq!(&calls[calls.len()-2..], &[(0,0),(8,0)]);
+        assert_eq!(&calls[before_switch..], &[(8,0)]);
         let reacquired = scope(7,2);
+        let before_reacquire = calls.len();
         prefs.reconcile_network_share(Some(reacquired), |owner,mode| { calls.push((owner,mode)); true });
-        assert_eq!(&calls[calls.len()-2..], &[(0,0),(7,1)]);
+        assert_eq!(&calls[before_reacquire..], &[(7,1)]);
         assert_eq!(prefs.network_share_view(Some(reacquired)).failed, Some(1));
     }
 
@@ -1681,8 +1709,9 @@ mod network_share_tests {
         let mut prefs = Prefs::default();
         let a = scope(17, 1);
         let mut calls = Vec::new();
-        prefs.reconcile_network_share(Some(a), |owner,mode| { calls.push((owner,mode)); owner == 0 });
-        assert_eq!(calls, vec![(0,0),(17,0),(0,0)]);
+        prefs.reconcile_network_share(Some(a), |owner,mode| { calls.push((owner,mode)); false });
+        // No positive receipt exists: do not retire an unrelated actor.
+        assert_eq!(calls, vec![(17,0)]);
         assert!(!prefs.network_share_view(Some(a)).published);
         prefs.reconcile_network_share(Some(a), |_,_| panic!("no per-frame retry"));
         let shown = prefs.network_share_view(Some(a));
@@ -1690,7 +1719,97 @@ mod network_share_tests {
         prefs.reconcile_network_share(Some(a), |_,_| true);
         assert!(prefs.network_share_view(Some(a)).published);
         prefs.reconcile_network_share(None, |owner,mode| { calls.push((owner,mode)); true });
-        assert_eq!(calls.last(), Some(&(0,0)));
+        assert_eq!(calls.last(), Some(&(17,1)));
+    }
+
+    #[test]
+    fn w50_network_share_publication_respects_actor_binding_and_scoped_revocation() {
+        // Offline model of NET-OWNER Preference::publish: owner zero destroys
+        // its binding; only the independently bound current owner can publish.
+        // This catches the old UI's clear-then-publish sequence, unlike a fake
+        // provider that always returns true. No real client actor or account.
+        #[derive(Default)]
+        struct Actor {
+            login: Option<(u64, u64)>,
+            mode: u8,
+            refuse_broader: bool,
+            calls: Vec<(u64, u8)>,
+        }
+        impl Actor {
+            fn bind(&mut self, owner: u64, generation: u64) {
+                self.login = Some((owner, generation));
+                self.mode = 0;
+            }
+            fn publish(&mut self, owner: u64, mode: u8) -> bool {
+                self.calls.push((owner, mode));
+                if mode > 3 { return false; }
+                if owner == 0 { self.login = None; self.mode = 0; return true; }
+                if self.login.is_none_or(|key| key.0 != owner)
+                    || (self.refuse_broader && mode != 1) { return false; }
+                self.mode = mode;
+                true
+            }
+        }
+        let a = scope(7, 1);
+        let b = scope(8, 1);
+        let a2 = scope(7, 2);
+        let mut actor = Actor::default();
+        actor.bind(7, 1);
+        let mut prefs = Prefs::default();
+        prefs.bp_steam_networking_share_ip.insert(7, 2);
+        prefs.reconcile_network_share(Some(a), |o,m| actor.publish(o,m));
+        assert_eq!(actor.calls, vec![(7,2)]);
+        assert_eq!(actor.login, Some((7,1)));
+        assert!(prefs.network_share_view(Some(a)).published);
+        assert_eq!(actor.mode, 2);
+
+        // Explicitly confirmed relaxation must not publish until readback.
+        assert!(prefs.request_network_share(a, prefs.network_share_view(Some(a)), 3, true));
+        prefs.reconcile_network_share(Some(a), |_,_| panic!("unverified broader request"));
+        prefs.save_network_share_transaction(Some(a), |_,_,_| Some(2));
+        assert_eq!(actor.mode, 2);
+        assert_eq!(prefs.network_share_view(Some(a)).failed, Some(3));
+        assert!(prefs.request_network_share(a, prefs.network_share_view(Some(a)), 3, true));
+        prefs.save_network_share_transaction(Some(a), |p,o,_| p.bp_steam_networking_share_ip.get(&o).copied());
+        actor.refuse_broader = true;
+        prefs.reconcile_network_share(Some(a), |o,m| actor.publish(o,m));
+        assert_eq!(&actor.calls[actor.calls.len()-2..], &[(7,3),(7,1)]);
+        assert_eq!(actor.mode, 1);
+        assert_eq!(actor.login, Some((7,1)));
+        assert!(!prefs.network_share_view(Some(a)).published);
+        actor.refuse_broader = false;
+
+        // Restore only from the confirmed new scope's own saved preference.
+        actor.bind(8, 1);
+        prefs.reconcile_network_share(Some(b), |o,m| actor.publish(o,m));
+        assert_eq!(actor.calls.last(), Some(&(8,0)));
+        assert_eq!(actor.login, Some((8,1)));
+        assert_eq!(actor.mode, 0);
+        assert!(prefs.network_share_view(Some(b)).published);
+
+        // A late loss of the old UI scope cannot destroy the new actor's
+        // binding. Only its previously confirmed owner is narrowed, rejected
+        // here because the actor independently moved to the new owner/epoch.
+        actor.bind(7, 2);
+        prefs.reconcile_network_share(None, |o,m| actor.publish(o,m));
+        assert_eq!(actor.calls.last(), Some(&(8,1)));
+        assert_eq!(actor.login, Some((7,2)));
+        assert_eq!(actor.mode, 0);
+        prefs.reconcile_network_share(Some(a2), |o,m| actor.publish(o,m));
+        assert_eq!(actor.calls.last(), Some(&(7,3)));
+        assert_eq!(actor.mode, 3);
+        assert!(prefs.network_share_view(Some(a2)).published);
+
+        // Final clear and explicit retry may discard display receipt, not the
+        // last confirmed revoke owner. Never survives same-owner rebind safely.
+        actor.bind(7, 3);
+        prefs.network_share_publication = None;
+        prefs.reconcile_network_share(None, |o,m| actor.publish(o,m));
+        assert_eq!(actor.calls.last(), Some(&(7,1)));
+        assert_eq!(actor.login, Some((7,3)));
+        assert_eq!(actor.mode, 1);
+        assert!(prefs.network_share_revoke_owner.is_none());
+        assert!(actor.calls.iter().all(|(owner,_)| *owner != 0));
     }
 }
 
@@ -1963,6 +2082,7 @@ impl Default for Prefs {
             network_share_failed: None,
             network_share_guards: Default::default(),
             network_share_publication: None,
+            network_share_revoke_owner: None,
             bigpicture_swap_ab: false,
             bigpicture_instant_menus: false,
             display_resolution: DisplayResolutionPrefs::default(),
@@ -6844,7 +6964,8 @@ impl SteamApp {
 
 impl SteamApp {
     pub(crate) fn network_share_scope(&self) -> Option<ScreenshotUiScope> {
-        (!self.demo && !self.exiting && self.login.signing_in.is_none())
+        (!self.demo && !self.exiting && self.login.signing_in.is_none()
+            && self.state.link == client::Link::Online)
             .then(|| ScreenshotUiScope::current(&self.state)).flatten()
     }
 
