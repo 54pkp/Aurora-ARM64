@@ -55,6 +55,38 @@ pub const SECTION_HEADER_HEIGHT_CSS: f32 = 22.0;
 pub const SECTION_HEADER_GAP_CSS: f32 = 8.0;
 /// Vertical gap between sections (`24 CSS px`, `sp.css:258:1471`).
 pub const SECTION_GAP_CSS: f32 = 24.0;
+/// Mode switching reserves space around the 40 CSS-px button, separately from its hit face.
+pub(super) const PERFORMANCE_MODE_ROW_HEIGHT_CSS: f32 = 60.0;
+
+/// The unavailable Performance toggle keeps one horizontal label/reason lane.
+/// The reason must not restart at the row inset and paint under the glyph.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PerformanceToggleColumns {
+    pub icon: Option<Rangef>,
+    pub text: Rangef,
+    pub switch: Rangef,
+}
+
+pub(super) fn performance_toggle_columns(
+    width: f32,
+    scale: f32,
+    has_icon: bool,
+) -> PerformanceToggleColumns {
+    let s = sanitize_scale(scale);
+    let width = if width.is_finite() { width.max(0.0) } else { 0.0 };
+    let inset = (CONTENT_PAD_X_CSS * s).min(width * 0.16);
+    let right = width - inset;
+    let inner = (right - inset).max(0.0);
+    let switch_width = (TOGGLE_WIDTH_CSS * s).min(inner * 0.36);
+    let switch = Rangef::new(right - switch_width, right);
+    let before_switch = (switch.min - inset).max(0.0);
+    let text_end = switch.min - (10.0 * s).min(before_switch * 0.20);
+    let icon = (has_icon && before_switch >= 86.0 * s)
+        .then(|| Rangef::new(inset, inset + 20.0 * s));
+    let text_start = if icon.is_some() { inset + 28.0 * s } else { inset };
+    let text = Rangef::new(text_start, text_end.max(text_start));
+    PerformanceToggleColumns { icon, text, switch }
+}
 /// Quick Settings slider row height (`44 CSS px`).
 pub const SLIDER_ROW_HEIGHT_CSS: f32 = 44.0;
 /// Standard toggle row height (`42.5 CSS px`).
@@ -1077,10 +1109,50 @@ pub fn paint_qam_slider_row(
     show_separator: bool,
     scale: f32,
 ) -> Rect {
-    paint_qam_slider_row_at_scale(p, row_rect, content_span_x, icon, fraction, focused, show_separator, scale, 1.0)
+    paint_qam_slider_row_at_scale(p, row_rect, content_span_x, icon, fraction, focused, show_separator, scale, 1.0).track
 }
 
-/// MT-39 only scales the painted knob. Drag and notch travel use the resting radius.
+// Draw and hit-test the same rail and thumb center. The focus pop enlarges
+// the white ink, not the value travel or the geometry of an existing lease.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct QuickSliderGeometry {
+    track: Rect,
+    thumb_r: f32,
+    travel_min: f32,
+    travel_max: f32,
+}
+
+impl QuickSliderGeometry {
+    fn new(track: Rect, thumb_r: f32) -> Self {
+        let travel_min = (track.left() + thumb_r).min(track.center().x);
+        let travel_max = (track.right() - thumb_r).max(travel_min);
+        Self { track, thumb_r, travel_min, travel_max }
+    }
+
+    fn thumb_center(self, fraction: f32) -> Pos2 {
+        pos2(
+            self.travel_min + fraction * (self.travel_max - self.travel_min),
+            self.track.center().y,
+        )
+    }
+
+    pub(super) fn fraction_at(self, x: f32) -> f32 {
+        ((x - self.travel_min) / (self.travel_max - self.travel_min)).clamp(0.0, 1.0)
+    }
+
+    pub(super) fn contains(self, pos: Pos2, fraction: f32, knob_scale: f32) -> bool {
+        if !self.track.is_finite() || self.travel_max <= self.travel_min {
+            return false;
+        }
+        let resting_band = Rect::from_center_size(
+            self.track.center(),
+            egui::vec2(self.track.width(), 2.0 * self.thumb_r),
+        );
+        let ink_r = self.thumb_r * knob_scale;
+        resting_band.contains(pos)
+            || (pos - self.thumb_center(fraction)).length_sq() <= ink_r * ink_r
+    }
+}
 #[allow(clippy::too_many_arguments)]
 pub(super) fn paint_qam_slider_row_at_scale(
     p: &Painter,
@@ -1092,7 +1164,7 @@ pub(super) fn paint_qam_slider_row_at_scale(
     show_separator: bool,
     scale: f32,
     knob_scale: f32,
-) -> Rect {
+) -> QuickSliderGeometry {
     let s = sanitize_scale(scale);
     let measured = fraction.is_finite();
     let frac = if measured { fraction.clamp(0.0, 1.0) } else { 0.0 };
@@ -1119,33 +1191,31 @@ pub(super) fn paint_qam_slider_row_at_scale(
         pos2(track_right, cy + track_h * 0.5),
     );
     let r = corner_radius(track_h * 0.5);
+    let geometry = QuickSliderGeometry::new(track, (SLIDER_HANDLE_DIAMETER_CSS * 0.5) * s);
     p.rect_filled(track, r, QamPalette::SURFACE_15);
     if !measured {
         // A retained rail explains geometry only; it certifies no zero value or knob.
         if show_separator { paint_row_separator(p, content_span_x, row_rect.bottom(), s); }
-        return track;
+        return geometry;
     }
 
-    let thumb_r = (SLIDER_HANDLE_DIAMETER_CSS * 0.5) * s;
-    let travel_min = (track.left() + thumb_r).min(track.center().x);
-    let travel_max = (track.right() - thumb_r).max(travel_min);
-    let thumb_x = travel_min + frac * (travel_max - travel_min);
+    let thumb = geometry.thumb_center(frac);
     if frac > 0.001 {
-        let active_right = if frac >= 0.999 { track.right() } else { thumb_x };
+        let active_right = if frac >= 0.999 { track.right() } else { thumb.x };
         let active = Rect::from_min_max(track.min, pos2(active_right.max(track.left()), track.bottom()));
         p.rect_filled(active, r, QamPalette::ACCENT_BLUE);
     }
-    let ink_r = thumb_r * knob_scale;
+    let ink_r = geometry.thumb_r * knob_scale;
     if focused {
-        p.circle_stroke(pos2(thumb_x, cy), ink_r + 2.0 * s, Stroke::new(3.0 * s, QamPalette::SURFACE_15));
+        p.circle_stroke(thumb, ink_r + 2.0 * s, Stroke::new(3.0 * s, QamPalette::SURFACE_15));
     }
-    p.circle_filled(pos2(thumb_x, cy), ink_r + 1.0 * s, QamPalette::HANDLE_SHADOW);
-    p.circle_filled(pos2(thumb_x, cy), ink_r, QamPalette::WHITE);
+    p.circle_filled(thumb, ink_r + 1.0 * s, QamPalette::HANDLE_SHADOW);
+    p.circle_filled(thumb, ink_r, QamPalette::WHITE);
 
     if show_separator {
         paint_row_separator(p, content_span_x, row_rect.bottom(), s);
     }
-    track
+    geometry
 }
 
 /// Paint a labeled + optionally notched Performance slider row (e.g., `性能叠加界面等级`, `帧率限制`, `缩放模式`).
@@ -2791,7 +2861,7 @@ fn paint_performance_body(
 
     // 4. Basic / Advanced view toggle button (`y=295..355 CSS`, button `305..345`,
     //    separator at `354.5 CSS` -> `560px` when advanced settings follow).
-    let btn_row = Rect::from_min_max(pos2(pane_l, y), pos2(pane_r, y + 60.0 * s));
+    let btn_row = Rect::from_min_max(pos2(pane_l, y), pos2(pane_r, y + PERFORMANCE_MODE_ROW_HEIGHT_CSS * s));
     match row_clip_decision(btn_row, viewport, allow_partial) {
         RowVisibility::Paint(c) => {
             paint_qam_action_button_sep(
@@ -2812,7 +2882,7 @@ fn paint_performance_body(
 
     if v.advanced_view {
         // 5. `性能设置` heading (`y=379..401 CSS`, color `#8b929a`) + `(i)` glyph (`cx=span.max-10.2, cy=394`).
-        y += 24.0 * s;
+        y += SECTION_GAP_CSS * s;
         let hdr = Rect::from_min_max(pos2(span.min, y), pos2(span.max, y + SECTION_HEADER_HEIGHT_CSS * s));
         if let RowVisibility::Paint(c) = row_clip_decision(hdr, viewport, allow_partial) {
             paint_qam_section_header_tinted(&p.with_clip_rect(c), hdr, v.settings_heading, QamPalette::RAIL_ICON_IDLE, s);
@@ -3096,6 +3166,26 @@ mod tests {
                     assert_eq!(rail_unread_badge(slot, revealed, unread, scale).unwrap().0, badge);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn w37_quick_slider_hits_the_painted_pop_at_125_and_150_percent() {
+        for s in [1.42 * 1.25, 1.42 * 1.50] {
+            let track = Rect::from_min_size(pos2(501.0, 248.0), egui::vec2(202.0 * s, 6.3 * s));
+            let geometry = QuickSliderGeometry::new(track, 12.0 * s);
+            for fraction in [0.0, 0.5, 1.0] {
+                let center = geometry.thumb_center(fraction);
+                let popped_ink = center + egui::vec2(0.0, 15.0 * s);
+                assert!(!geometry.contains(popped_ink, fraction, 1.0));
+                assert!(geometry.contains(popped_ink, fraction, 1.4));
+                assert!(!geometry.contains(center + egui::vec2(0.0, 18.0 * s), fraction, 1.4));
+                assert!((geometry.fraction_at(popped_ink.x) - fraction).abs() < 0.0001);
+            }
+            // A narrow collapsed rail does not manufacture a writable slider.
+            let narrow = Rect::from_min_size(track.min, egui::vec2(10.0 * s, track.height()));
+            let collapsed = QuickSliderGeometry::new(narrow, 12.0 * s);
+            assert!(!collapsed.contains(narrow.center(), 0.5, 1.4));
         }
     }
 

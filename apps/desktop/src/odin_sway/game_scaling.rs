@@ -2,9 +2,10 @@
 //! a gyro, recording, HUD, or Vulkan lease. No desktop output commands.
 use super::recording_scope::{self, Key as CandidateKey, ManagedPeer};
 use std::{
+    cell::RefCell,
     io,
     os::fd::{AsFd, AsRawFd},
-    sync::{Arc, Mutex, atomic::{AtomicBool, Ordering::{Acquire, Release}}, mpsc},
+    sync::{Arc, Mutex, Weak, atomic::{AtomicBool, Ordering::{Acquire, Release}}, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -350,6 +351,13 @@ impl Gate {
         self.failure = None;
         true
     }
+
+    fn applied_for(&self, ready: Ticket) -> Option<Receipt> {
+        let target = self.target?;
+        self.applied.filter(|r| r.ticket.seq != 0 && r.commit != 0
+            && r.commit == self.last_commit && r.ticket == (Ticket { seq: r.ticket.seq, ..ready })
+            && matches_geometry(target, *r))
+    }
 }
 
 fn valid_rejection(request: Command, receipt: Receipt, status: u32, now: Instant) -> bool {
@@ -359,10 +367,54 @@ fn valid_rejection(request: Command, receipt: Receipt, status: u32, now: Instant
         && receipt.source == empty && receipt.destination == empty
 }
 
+// Validate the logical geometry committed by the existing Sway provider. These
+// are protocol invariants, not permission to scale or evidence of physical display.
+fn matches_geometry(target: Target, receipt: Receipt) -> bool {
+    if !target.valid() || !receipt.source.within(target.source)
+        || !receipt.destination.within(target.destination) {
+        return false;
+    }
+    if receipt.mode == Mode::Auto {
+        // Auto restores the compositor's native placement, which can be clipped
+        // or off-centre. Only the provider knows its origin on the output.
+        return receipt.source.x == 0 && receipt.source.y == 0
+            && receipt.source.width == receipt.destination.width
+            && receipt.source.height == receipt.destination.height;
+    }
+
+    let (sw, sh) = target.source;
+    let (tw, th) = target.destination;
+    // Match the compositor's admitted logical extent, not physical pixel ratio.
+    if [sw, sh, tw, th].into_iter().any(|d| d > 32_768) { return false; }
+    let ratio = |a: u32, b: u32, c: u32| ((u64::from(a) * u64::from(b)) / u64::from(c)) as u32;
+    let width_limited = u64::from(tw) * u64::from(sh) <= u64::from(th) * u64::from(sw);
+    let (source, destination) = match receipt.mode {
+        Mode::Integer => {
+            let n = (tw / sw).min(th / sh);
+            if n == 0 { return false; }
+            ((sw, sh), (sw * n, sh * n))
+        }
+        Mode::Fit if width_limited => ((sw, sh), (tw, ratio(tw, sh, sw))),
+        Mode::Fit => ((sw, sh), (ratio(th, sw, sh), th)),
+        Mode::Stretch => ((sw, sh), (tw, th)),
+        Mode::Fill if width_limited => ((ratio(tw, sh, th), sh), (tw, th)),
+        Mode::Fill => ((sw, ratio(th, sw, tw)), (tw, th)),
+        Mode::Auto => unreachable!(),
+    };
+    let centered = |(w, h): (u32, u32), (width, height): (u32, u32)| Rect {
+        x: ((w - width) / 2) as i32, y: ((h - height) / 2) as i32, width, height,
+    };
+    receipt.source == centered(target.source, source)
+        && receipt.destination == centered(target.destination, destination)
+}
+
+// The same gate validates early wire dispatch, then publication after the
+// entire batch (including any revoke or geometry change).
 fn valid_receipt(request:Command, target:Target, last_commit:u32, receipt:Receipt, now:Instant) -> bool {
     receipt.ticket == request.ticket && receipt.mode == request.mode && now < request.deadline
-        && receipt.commit > last_commit && receipt.source.within(target.source)
-        && receipt.destination.within(target.destination)
+        && request.ticket.seq != 0 && request.ticket.resource_generation == target.epoch
+        && request.ticket.output_generation == target.output
+        && receipt.commit > last_commit && matches_geometry(target, receipt)
 }
 
 struct Shared {
@@ -382,6 +434,34 @@ impl Shared {
         let recent = self.last_root.lock().ok()
             .is_some_and(|at| now.saturating_duration_since(*at) < ROOT_TTL);
         recent && self.live.load(Acquire)
+    }
+
+    fn scale_status(&self, generation: u64, previous_failure: Option<Failure>, now: Instant) -> Status {
+        let failed = |failure| Status::Failed { failure, retry_ready: None };
+        let unavailable = |failure: Option<Failure>| {
+            failure.or(previous_failure).map_or(Status::ProviderUnavailable, failed)
+        };
+        let Ok(gate) = self.gate.try_lock() else {
+            // Checking preserves the last host UI state; never return it for
+            // a dead/expired lease just because the wire still owns the gate.
+            return if self.available_at(now) { Status::Checking } else { unavailable(None) };
+        };
+        if !self.available_at(now) { return unavailable(gate.retiring_failure()); }
+        if let Some(p) = gate.pending {
+            // Only the wire that actually sent this command may declare a
+            // response timeout. Until that disposition arrives, stay checking.
+            return if now < p.deadline { Status::Pending { ticket: p.ticket, mode: p.mode } }
+                else { Status::Checking };
+        }
+        let ready = gate.ready_ticket(generation);
+        if let Some(failure) = gate.failure.or(previous_failure) {
+            return Status::Failed { failure, retry_ready: ready };
+        }
+        if gate.limit_pending.is_some() { return Status::ResolutionPending; }
+        let Some(ready) = ready else { return Status::Checking; };
+        let status = gate.applied_for(ready).map_or(Status::Ready(ready), Status::Applied);
+        // A revoke/transport loss can race the geometry read itself.
+        if self.available_at(now) { status } else { unavailable(gate.retiring_failure()) }
     }
 
     fn touch(&self, now:Instant) {
@@ -416,6 +496,36 @@ impl Shared {
     }
 }
 
+// QAM's native drawer is painted on the same UI thread with GameMenu
+// temporarily moved out of BigPicture. Expose a weak, exact-scope read view
+// of the *existing* worker; never cache receipts, keep a worker alive, poll
+// another provider, or confer control authority to the renderer.
+struct ScaleReadback {
+    scope: Scope,
+    generation: u64,
+    shared: Weak<Shared>,
+}
+
+thread_local! {
+    static SCALE_READBACK: RefCell<Option<ScaleReadback>> = const { RefCell::new(None) };
+}
+
+pub(crate) fn current_readback(scope: Scope) -> Status {
+    readback_at(scope, Instant::now())
+}
+
+fn readback_at(scope: Scope, now: Instant) -> Status {
+    SCALE_READBACK.with(|slot| {
+        let source = slot.borrow();
+        let Some(view) = source.as_ref().filter(|view| view.scope == scope) else {
+            return Status::NoManagedForeground;
+        };
+        view.shared.upgrade().map_or(Status::ProviderUnavailable, |shared| {
+            shared.scale_status(view.generation, None, now)
+        })
+    })
+}
+
 struct Worker { shared:Arc<Shared>, send:mpsc::SyncSender<Command> }
 
 impl Drop for Worker {
@@ -423,6 +533,14 @@ impl Drop for Worker {
 }
 
 impl Worker {
+    fn expose_readback(&self, scope: Scope, generation: u64) {
+        SCALE_READBACK.with(|slot| {
+            *slot.borrow_mut() = Some(ScaleReadback {
+                scope, generation, shared: Arc::downgrade(&self.shared),
+            });
+        });
+    }
+
     fn spawn(scope:Scope, generation:u64, now:Instant) -> io::Result<Self> {
         let shared = Arc::new(Shared::new(now));
         let (send, commands) = mpsc::sync_channel(1);
@@ -471,6 +589,9 @@ impl Controller {
         let Some(generation) = self.generation.checked_add(1) else { return; };
         self.generation = generation;
         self.worker = Worker::spawn(scope, generation, now).ok();
+        if let Some(worker) = &self.worker {
+            worker.expose_readback(scope, generation);
+        }
     }
 
     pub(crate) fn revoke(&mut self) { self.sync_foreground(None, Instant::now()); }
@@ -481,29 +602,12 @@ impl Controller {
 
     fn status_at(&self, scope: Scope, now: Instant) -> Status {
         if self.scope != Some(scope) { return Status::NoManagedForeground; }
-        let failed = |f: Failure| Status::Failed { failure: f, retry_ready: None };
         let Some(w) = self.worker.as_ref() else {
-            return self.failure.map_or(Status::ProviderUnavailable, failed);
+            return self.failure.map_or(Status::ProviderUnavailable, |failure| {
+                Status::Failed { failure, retry_ready: None }
+            });
         };
-        let Ok(gate) = w.shared.gate.try_lock() else { return Status::Checking; };
-        if !w.shared.available_at(now) {
-            return gate.retiring_failure().or(self.failure)
-                .map_or(Status::ProviderUnavailable, failed);
-        }
-        if let Some(p) = gate.pending {
-            // Only the wire that actually sent this command may declare a
-            // response timeout. Until that disposition arrives, stay checking.
-            return if now < p.deadline { Status::Pending { ticket:p.ticket, mode:p.mode } }
-                else { Status::Checking };
-        }
-        let ready = gate.ready_ticket(self.generation);
-        if let Some(failure) = gate.failure.or(self.failure) {
-            return Status::Failed { failure, retry_ready: ready };
-        }
-        if gate.limit_pending.is_some() { return Status::ResolutionPending; }
-        let Some(ready) = ready else { return Status::Checking; };
-        // The zero-sequence ticket proves readiness only, not a submission.
-        gate.applied.map_or(Status::Ready(ready), Status::Applied)
+        w.shared.scale_status(self.generation, self.failure, now)
     }
 
     // Only the current live worker can export its sealed foreground. This
@@ -542,14 +646,13 @@ impl Controller {
         let w = self.worker.as_ref().filter(|w| w.shared.available_at(now)).ok_or(Blocked::NoCurrentProof)?;
         let mut gate = w.shared.gate.try_lock().map_err(|_| Blocked::Busy)?;
         if gate.pending.is_some() || gate.limit_pending.is_some() { return Err(Blocked::Busy); }
-        if gate.pending.is_none() && gate.failure.is_none() && self.failure.is_none() {
-            if let Some(a) = gate.applied.filter(|a| a.mode == mode) {
-                return if w.shared.available_at(now) { Ok(Submission::AlreadyApplied(a)) }
-                    else { Err(Blocked::NoCurrentProof) };
-            }
-        }
-        if !w.shared.available_at(now) || gate.ready_ticket(self.generation).is_none() {
-            return Err(Blocked::NoCurrentProof);
+        let ready = gate.ready_ticket(self.generation).ok_or(Blocked::NoCurrentProof)?;
+        if !w.shared.available_at(now) { return Err(Blocked::NoCurrentProof); }
+        if gate.failure.is_none() && self.failure.is_none()
+            && let Some(a) = gate.applied_for(ready).filter(|a| a.mode == mode)
+        {
+            return if w.shared.available_at(now) { Ok(Submission::AlreadyApplied(a)) }
+                else { Err(Blocked::NoCurrentProof) };
         }
         let request = gate.begin(self.generation, mode, now)?;
         self.failure = None;
@@ -864,9 +967,15 @@ mod tests {
     fn target() -> Target { Target { epoch:23, output:7, source:(640,480), destination:(1280,720) } }
 
     fn receipt(q:Command, commit:u32) -> Receipt {
-        Receipt { ticket:q.ticket, mode:q.mode, commit,
-            source:Rect { x:0, y:0, width:640, height:480 },
-            destination:Rect { x:160, y:0, width:960, height:720 } }
+        let full = Rect { x: 0, y: 0, width: 640, height: 480 };
+        let (source, destination) = match q.mode {
+            Mode::Auto | Mode::Integer => (full, Rect { x: 320, y: 120, ..full }),
+            Mode::Fit => (full, Rect { x: 160, y: 0, width: 960, height: 720 }),
+            Mode::Stretch => (full, Rect { x: 0, y: 0, width: 1280, height: 720 }),
+            Mode::Fill => (Rect { y: 60, height: 360, ..full },
+                Rect { x: 0, y: 0, width: 1280, height: 720 }),
+        };
+        Receipt { ticket: q.ticket, mode: q.mode, commit, source, destination }
     }
 
     #[test]
@@ -1043,6 +1152,87 @@ mod tests {
             NativeForegroundProof::new(scope, generation, target, 71, 123).unwrap(), target));
         let (send, recv) = mpsc::sync_channel(1);
         (Worker { shared, send }, recv)
+    }
+
+    #[test]
+    fn w38_scale_requires_mode_geometry_and_real_auto_fallback() {
+        let now = Instant::now();
+        let mut gate = Gate::default();
+        assert!(gate.ready(target()));
+        let fit = gate.begin(5, Mode::Fit, now).unwrap();
+        let good = receipt(fit, 1);
+        // In-bounds, but really an unscaled source/destination.
+        assert!(!gate.confirm(Receipt { destination: good.source, ..good }, now));
+        assert!(!gate.confirm(Receipt {
+            destination: Rect { x: 159, ..good.destination }, ..good
+        }, now));
+        assert!(gate.confirm(good, now));
+        let auto = gate.begin(5, Mode::Auto, now).unwrap();
+        assert!(!gate.confirm(Receipt { ticket: auto.ticket, mode: auto.mode, commit: 2, ..good }, now));
+        // Compositor's actual native content may be clipped and off centre;
+        // equal geometry plus a new authenticated accepted commit is proof.
+        let crop = Rect { x: 0, y: 0, width: 630, height: 478 };
+        let restored = Receipt { source: crop, destination: Rect { x: 319, y: 117, ..crop },
+            ..receipt(auto, 2) };
+        assert!(gate.confirm(restored, now));
+        let new_source = Target { source: (800, 600), ..target() };
+        assert!(!matches_geometry(new_source, good));
+        let too_small = Target { destination: (600, 460), ..target() };
+        let integer = Receipt {
+            mode: Mode::Integer, destination: Rect { width: 600, height: 460, ..crop }, ..good
+        };
+        assert!(!matches_geometry(too_small, integer));
+    }
+
+    #[test]
+    fn w38_scale_live_readback_never_carries_applied_to_replacement() {
+        let now = Instant::now();
+        let scope = Scope::new(1, 2, 3, 4).unwrap();
+        let (worker, commands) = synthetic_worker(scope, 5, target(), now);
+        worker.expose_readback(scope, 5);
+        let mut c = Controller { scope: Some(scope), worker: Some(worker), generation: 5,
+            next: None, failure: None };
+        assert!(matches!(readback_at(scope, now), Status::Ready(_)));
+        assert!(matches!(c.request_at(scope, Mode::Fit, now), Ok(Submission::Sent(_))));
+        let q = commands.try_recv().unwrap();
+        assert!(matches!(readback_at(scope, now), Status::Pending { .. }));
+        let applied = receipt(q, 1);
+        {
+            let w = c.worker.as_ref().unwrap();
+            let mut gate = w.shared.gate.lock().unwrap();
+            assert!(gate.confirm(applied, now));
+        }
+        assert_eq!(readback_at(scope, now), Status::Applied(applied));
+        assert_eq!(c.request_at(scope, Mode::Fit, now), Ok(Submission::AlreadyApplied(applied)));
+        let wrong = Scope::new(1, 9, 3, 4).unwrap();
+        assert_eq!(readback_at(wrong, now), Status::NoManagedForeground);
+        {
+            let w = c.worker.as_ref().unwrap();
+            let _busy = w.shared.gate.lock().unwrap();
+            assert_eq!(readback_at(scope, now), Status::Checking);
+            w.shared.retire();
+            assert_eq!(readback_at(scope, now), Status::ProviderUnavailable);
+            assert_eq!(c.status_at(scope, now), Status::ProviderUnavailable);
+        }
+        let replacement = Target { epoch: 24, source: (800, 600), ..target() };
+        let (new, next) = synthetic_worker(scope, 6, replacement, now);
+        new.expose_readback(scope, 6);
+        c.worker = Some(new);
+        c.generation = 6;
+        assert!(matches!(readback_at(scope, now), Status::Ready(Ticket { resource_generation: 24, .. })));
+        assert!(matches!(c.request_at(scope, Mode::Fit, now), Ok(Submission::Sent(_))));
+        let replacing = next.try_recv().unwrap();
+        let mut gate = c.worker.as_ref().unwrap().shared.gate.lock().unwrap();
+        assert!(!gate.confirm(applied, now));
+        assert!(!gate.confirm(Receipt { ticket: replacing.ticket, ..applied }, now));
+        let fresh = Receipt {
+            source: Rect { x: 0, y: 0, width: 800, height: 600 },
+            ..receipt(replacing, 1)
+        };
+        assert!(gate.confirm(fresh, now));
+        drop(gate);
+        assert_eq!(readback_at(scope, now), Status::Applied(fresh));
+        assert_eq!(readback_at(scope, now + ROOT_TTL), Status::ProviderUnavailable);
     }
 
     #[test]
