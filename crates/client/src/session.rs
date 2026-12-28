@@ -1793,7 +1793,7 @@ mod w44_held_entry_tests {
 fn download_action(command: &Command) -> bool {
     matches!(command, Command::Install(_) | Command::AutoInstall(_)
         | Command::SubmitFrozenDlc(_) | Command::CancelFrozenDlc { .. }
-        | Command::PauseDownload { .. } | Command::ResumeDownload { .. }
+        | Command::PauseDownload { .. } | Command::ResumeDownload { .. } | Command::ManualDownloadScoped(_)
         | Command::CancelDownload { .. } | Command::CancelReviewedDownload { .. } | Command::ReorderDownloads(_)
         | Command::ReorderDownloadsChecked(_)
         | Command::CancelMove { .. } | Command::CancelMoveScoped { .. } | Command::CancelVerify { .. }
@@ -10683,6 +10683,12 @@ async fn online(
                         st.refresh_active_throttle(sink);
                     }
                 }
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                Some(Command::ManualDownloadScoped(request)) => {
+                    if controls_current_worker(issued, request.intent.app, st.held.worker()) {
+                        st.apply_manual_download(&request, sink);
+                    }
+                }
                 Some(Command::PauseDownload { app_id }) => {
                     if !st.active.as_ref().is_some_and(|(id, _)| *id == app_id) { continue; }
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -12565,6 +12571,43 @@ impl Online {
         { self.held.worker() }
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         { None }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn apply_manual_download(&mut self, request: &crate::ManualDownloadRequest, sink: &Sink) {
+        use std::sync::atomic::Ordering::Release;
+        let Some((app, progress)) = &self.active else { return; };
+        let Some(req) = &self.active_req else { return; };
+        let app = *app;
+        let progress = progress.clone();
+        let resume = request.intent.direction == crate::ManualDownloadDirection::Resume;
+        let online = self.link == Link::Online;
+        let playing = self.download_gameplay();
+        let req_app = req.app_id;
+        let target = req.target.as_ref();
+        let changed = request.consume(self.me, self.launch_epoch, self.held.worker(),
+            app, req_app, &progress, || {
+                // Never probe storage for a mismatched owner/job or a manual pause.
+                (resume && online).then(|| target.ok_or(local::odin_storage::StorageError::ConfirmationRequired)
+                    .and_then(|t| t.check(app)))
+            }, |storage, paused| {
+                self.held.manual_control(app, true);
+                self.throttle.manual(resume, playing);
+                if !resume {
+                    self.auto_paused = false;
+                    paused.store(true, Release);
+                } else if let Some(result) = storage {
+                    self.held.paused = result.err().map(|e| (app, e));
+                    if self.held.paused.is_none() {
+                        self.held.manual_control(app, false);
+                        paused.store(false, Release);
+                    }
+                } else {
+                    // The user's resume is pending connectivity, not a false unpause.
+                    self.auto_paused = true;
+                }
+            });
+        if changed { self.save_downloads(sink); }
     }
 
     fn apply_sleep_transfer(&mut self, grant: &crate::SleepGrant, sink: &Sink) {
