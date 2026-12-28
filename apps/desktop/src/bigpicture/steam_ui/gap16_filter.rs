@@ -1647,7 +1647,7 @@ pub(super) fn draw_centered_live(state:&mut LibraryFilterDrawerState,ui:&mut Ui,
         blocked=true;
     }
     if front && previously_front && !opening && !suppress_input
-        && super::super::input::take_footer_key(ui.ctx(),egui::Key::F3)
+        && crate::bigpicture::input::take_footer_key(ui.ctx(),egui::Key::F3)
     {
         let competing=press || raw_dir.is_some() || touch.blocks_tap || scroll_in_motion
             || ui.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space)

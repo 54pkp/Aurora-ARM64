@@ -7581,7 +7581,7 @@ impl BigPicture {
         let allowed = match layer {
             Layer::Page => self.focus_arbitrator.active_layer() == ForegroundLayer::LauncherBase
                 && !self.in_game() && self.menu.is_none() && self.quick_access.is_none()
-                && self.page() == Page::Settings && self.settings.section == settings::ACCESSIBILITY,
+                && self.page() == Page::Settings && self.settings.is_section(settings::ACCESSIBILITY),
             Layer::Menu => self.focus_arbitrator.active_layer() == ForegroundLayer::LeftSteamMenu
                 && self.menu.is_some() && self.quick_access.is_none(),
             Layer::Qam => self.focus_arbitrator.active_layer() == ForegroundLayer::RightQam
@@ -7692,7 +7692,7 @@ impl BigPicture {
         // decoration over an interactive page. Login/PIN/exit/launch and
         // in-game surfaces have already taken their ordinary safety paths.
         let movie_safe=self.startup_movie_surface_safe(app,ui,screen);
-        let preview_visit=(self.page()==Page::Settings && self.settings.section==settings::APPEARANCE)
+        let preview_visit=(self.page()==Page::Settings && self.settings.is_section(settings::APPEARANCE))
             .then_some(self.page_focus_epoch);
         if self.startup_movie.prepare(app,&ctx,movie_safe,preview_visit) {
             settings::quick_chat_host::retire_for_cover(self,&ctx);
@@ -7948,7 +7948,7 @@ impl BigPicture {
             && !restoring_running_controller && menu_web_normal)
             .then(|| crate::app::ScreenshotUiScope::current(&app.state)).flatten();
         let menu_edit_scope = menu_owner.filter(|_| !drawer_open && page == Page::Settings
-            && self.settings.section == settings::OVERLAY)
+            && self.settings.is_section(settings::OVERLAY))
             .map(|owner| menu_keys::EditScope {owner,visit:self.page_focus_epoch,
                 opened:self.page_since.to_bits(),viewport:ctx.viewport_id()});
         let menu_editor = menu_keys::retain_draft(&ctx,menu_edit_scope);
