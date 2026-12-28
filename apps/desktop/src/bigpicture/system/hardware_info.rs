@@ -208,7 +208,7 @@ impl OdinSystemSummary {
                 continue;
             };
             let val = raw_val.trim().trim_matches('"').trim_matches('\'').trim();
-            if val.is_empty() {
+            if val.is_empty() || val.chars().any(char::is_control) {
                 continue;
             }
             match key.trim() {
@@ -220,7 +220,15 @@ impl OdinSystemSummary {
             }
         }
 
-        (name.or(pretty_name), version_id.or(version))
+        if let Some(name) = name {
+            (Some(name), version_id.or(version))
+        } else if pretty_name.is_some() {
+            // PRETTY_NAME is already the display label, often with its own
+            // version and suffix. The System row joins both returned parts.
+            (pretty_name, None)
+        } else {
+            (None, version_id.or(version))
+        }
     }
 
     /// Format labeled rows suitable for the System Info settings section.
@@ -467,10 +475,11 @@ pub(crate) fn parse_power_supply_uevent(uevent: &str) -> BatteryHealthTelemetry 
         }
     }
 
-    // Fallback: derive uW from CURRENT_NOW * VOLTAGE_NOW when POWER_NOW is absent.
+    // Fallback: derive uW only from two instantaneous samples. A battery's
+    // design voltage is not a measurement of its voltage under load.
     if telemetry.power_now_uw.is_none() {
         let fallback_uw = current_now_ua
-            .zip(voltage_now_uv.or(voltage_min_design_uv))
+            .zip(voltage_now_uv)
             .and_then(|(ua, uv)| {
                 let abs_uw = (u128::from(ua.unsigned_abs()) * u128::from(uv)) / 1_000_000;
                 if abs_uw <= u128::from(MAX_PLAUSIBLE_POWER_UW) {
@@ -929,6 +938,39 @@ POWER_SUPPLY_TEMP=345
         assert!((tel.temperature_celsius().unwrap() - 34.5).abs() < 0.01);
         assert!(tel.format_summary(DisplayLocale::En).contains("Health 92%"));
         assert!(tel.format_summary(DisplayLocale::ZhCn).contains("健康度 92%"));
+    }
+
+    #[test]
+    fn os_release_pretty_name_without_valid_name_is_a_complete_device_label() {
+        let device = "NAME=\"\"\nPRETTY_NAME=\"Example OS 24.04 LTS\"\nVERSION_ID=\"24.04\"\n";
+        assert_eq!(
+            OdinSystemSummary::parse_os_release(device),
+            (Some("Example OS 24.04 LTS".into()), None)
+        );
+        let unavailable = "NAME=\" \"\nPRETTY_NAME=\"\u{0007}\"\nVERSION_ID=\"\"\n";
+        assert_eq!(OdinSystemSummary::parse_os_release(unavailable), (None, None));
+        assert_eq!(
+            OdinSystemSummary::parse_os_release("NAME=\"Example OS\"\nVERSION_ID=\"24.04\"\n"),
+            (Some("Example OS".into()), Some("24.04".into()))
+        );
+    }
+
+    #[test]
+    fn instantaneous_battery_power_needs_measured_voltage_unless_reported() {
+        const DESIGN_ONLY: &str = concat!(
+            "POWER_SUPPLY_STATUS=Discharging\n",
+            "POWER_SUPPLY_CURRENT_NOW=-1500000\n",
+            "POWER_SUPPLY_VOLTAGE_MIN_DESIGN=3500000\n",
+        );
+        assert_eq!(parse_power_supply_uevent(DESIGN_ONLY).watts(), None);
+        let unloaded = format!("{DESIGN_ONLY}POWER_SUPPLY_VOLTAGE_NOW=0\n");
+        assert_eq!(parse_power_supply_uevent(&unloaded).watts(), None);
+        let measured = format!("{DESIGN_ONLY}POWER_SUPPLY_VOLTAGE_NOW=4000000\n");
+        let reported_zero = format!("{measured}POWER_SUPPLY_POWER_NOW=0\n");
+        let telemetry = parse_power_supply_uevent(&measured);
+        assert_eq!(telemetry.power_now_uw, Some(-6_000_000));
+        assert_eq!(telemetry.watts(), Some(6.0));
+        assert_eq!(parse_power_supply_uevent(&reported_zero).watts(), Some(0.0));
     }
 
     #[test]
