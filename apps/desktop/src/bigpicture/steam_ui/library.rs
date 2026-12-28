@@ -571,6 +571,62 @@ struct RootCollectionAnchor {
     scope: FilterScope,
     id: Id,
     index: usize,
+    following: Option<Id>,
+    preceding: Option<Id>,
+}
+
+fn root_collection_fallback(model: &LibraryModel) -> Id {
+    // Called with the same ordered projection as the root painter.
+    if let Some(card) = model.collections.iter().find(|card|
+        model.filter_scope.is_some_and(|scope| card.key.owner() == scope.owner)) {
+        collection_card_id(&card.key)
+    } else if model.can_manage_local_collections {
+        Id::unique("bp-steam-lib-manage-local-collections")
+    } else if model.active_filter_count > 0 {
+        Id::unique("bp-steam-lib-empty-clear-filters")
+    } else {
+        LibraryTab::Collections.id() // active tab remains present at zero count
+    }
+}
+
+fn root_collection_has_target(model: &LibraryModel, target: Id) -> bool {
+    model.collections.iter().any(|card| model.filter_scope.is_some_and(|scope| card.key.owner() == scope.owner)
+        && collection_card_id(&card.key) == target)
+        || (model.can_manage_local_collections && target == Id::unique("bp-steam-lib-manage-local-collections"))
+        || (model.collections.is_empty() && model.active_filter_count > 0
+            && target == Id::unique("bp-steam-lib-empty-clear-filters"))
+        || target == LibraryTab::Collections.id()
+}
+
+impl RootCollectionAnchor {
+    fn replacement(self, model: &LibraryModel, current: Option<Id>) -> Option<Id> {
+        if model.root_collection_sort_scope() != Some(self.scope) || current != Some(self.id)
+            || root_collection_has_target(model, self.id)
+        {
+            return None;
+        }
+        // Prefer a surviving previously adjacent *identity*, never the
+        // newly occupying ordinal after a delete, sort, or filter change.
+        [self.following, self.preceding].into_iter().flatten()
+            .find(|id| root_collection_has_target(model, *id))
+            .or_else(|| Some(root_collection_fallback(model)))
+    }
+}
+
+fn recover_missing_root_collection(bp: &mut BigPicture, ui: &Ui, model: &LibraryModel) -> Option<Id> {
+    if bp.library_filter_drawer.is_some() || !grid_focus_interactive(ui, model, ui.clip_rect()) {
+        return None;
+    }
+    let slot = Id::unique(("bp-root-collection-focus-order", bp.in_game()));
+    let anchor = ui.data(|data| data.get_temp::<RootCollectionAnchor>(slot))?;
+    let id = anchor.replacement(model, bp.focus.current)?;
+    bp.focus.take_press();
+    bp.focus.suppress_drawer_pointer();
+    bp.focus.current = Some(id);
+    bp.focus.by_pointer = false;
+    bp.focus.moved = true;
+    ui.ctx().request_repaint();
+    Some(id)
 }
 
 fn reveal_reordered_root_collection(
@@ -601,7 +657,9 @@ fn follow_root_collection_order(bp: &mut BigPicture, ui: &Ui, model: &LibraryMod
     else { return; };
     let Some(index) = model.collections.iter().position(|card| collection_card_id(&card.key) == id)
     else { return; };
-    let anchor = RootCollectionAnchor { scope, id, index };
+    let preceding = index.checked_sub(1).and_then(|i| model.collections.get(i)).map(|c| collection_card_id(&c.key));
+    let following = model.collections.get(index + 1).map(|c| collection_card_id(&c.key));
+    let anchor = RootCollectionAnchor { scope, id, index, following, preceding };
     let slot = Id::unique(("bp-root-collection-focus-order", bp.in_game()));
     let previous = ui.data_mut(|d| {
         let previous = d.get_temp::<RootCollectionAnchor>(slot);
@@ -678,7 +736,14 @@ fn take_nested_collection_return(
             ui.data(|data| data.get_temp::<(u64, model::SteamId, u64, u64, Id)>(frame_slot))
         && (seen, seen_owner, seen_login, seen_visit) == (frame, owner, login, visit)
     {
-        return Some(id);
+        // A discarded/repeated layout pass can observe a new projection
+        // in the same frame. Do not reinstall a deleted card.
+        let ordered = root_collection_view(ui.ctx(), model);
+        if root_collection_has_target(&ordered, id) { return Some(id); }
+        let fallback = root_collection_fallback(&ordered);
+        *bp.scroller("page") = Scroller::default();
+        ui.data_mut(|data| data.insert_temp(frame_slot, (frame, owner, login, visit, fallback)));
+        return Some(fallback);
     }
     let ticket = ui.data_mut(|data| {
         let mut ticket = data.get_temp::<NestedCollectionReturn>(ticket_slot)?;
@@ -690,11 +755,13 @@ fn take_nested_collection_return(
             }
             return None;
         }
-        (ticket.window.restore(visit, bp.slide < 0.0)
-            && model.collections.iter().any(|card| card.key == ticket.key)).then_some(ticket)
+        ticket.window.restore(visit, bp.slide < 0.0).then_some(ticket)
     })?;
+    let ordered = root_collection_view(ui.ctx(), model);
     let id = collection_card_id(&ticket.key);
-    *bp.scroller("page") = ticket.scroll;
+    let exact = ordered.collections.iter().any(|card| card.key == ticket.key);
+    let id = if exact { id } else { root_collection_fallback(&ordered) };
+    *bp.scroller("page") = if exact { ticket.scroll } else { Scroller::default() };
     ui.data_mut(|data| data.insert_temp(frame_slot, (frame, owner, login, visit, id)));
     Some(id)
 }
@@ -2400,7 +2467,8 @@ fn draw_inner(
 
     let (body_bottom, body_action) = match model.active_tab {
         LibraryTab::Collections => {
-            if let Some((_, col_name)) = &model.drilled_collection {
+            if let Some((key, col_name)) = &model.drilled_collection {
+                let crumb = collection_back_id(key, library_grid_focus_scope(&input, model));
                 let (grid_top, crumb_action) = draw_collection_breadcrumb(
                     bp,
                     ui,
@@ -2408,6 +2476,7 @@ fn draw_inner(
                     y,
                     content_w,
                     clip,
+                    crumb,
                     col_name,
                     model.games.len() + if is_typed_collection(model) { model.shortcuts.len() } else { 0 },
                     s,
@@ -2423,6 +2492,7 @@ fn draw_inner(
 
             } else {
                 let ordered = root_collection_view(ui.ctx(), model);
+                let recovered = if action.is_none() { recover_missing_root_collection(bp, ui, &ordered) } else { None };
                 let source = if collection_reference.is_some() { "responsive-collections" } else { "collections" };
                 let mut activation = LibraryCardActivation::begin(bp, ui, &input, &ordered, source, false);
                 let result = if let Some(u) = collection_reference {
@@ -2445,7 +2515,16 @@ fn draw_inner(
                     )
                 };
                 activation.finish(ui);
-                follow_root_collection_order(bp, ui, &ordered, clip.intersect(view));
+                let body = clip.intersect(view);
+                follow_root_collection_order(bp, ui, &ordered, body);
+                if recovered.is_some() && recovered == bp.focus.current
+                    && let Some((rect, Place::Page)) = bp.focus.focused()
+                    && body.is_positive() && rect.is_positive() && !body.contains_rect(rect)
+                {
+                    let sc = bp.scroller("page");
+                    let start = sc.pos + rect.top() - body.top();
+                    sc.reveal(start, start + rect.height(), body.height(), 0.0);
+                }
                 result
             }
         }
@@ -3078,6 +3157,10 @@ struct LibraryGridFocusScope {
     login: u64,
 }
 
+fn collection_back_id(key: &CollectionKey, scope: Option<LibraryGridFocusScope>) -> Id {
+    Id::unique(("bp-steam-lib-collection-back", key, scope.map(|s| (s.parent, s.login))))
+}
+
 fn library_grid_focus_scope(input: &LibraryDrawInput<'_>, model: &LibraryModel) -> Option<LibraryGridFocusScope> {
     let parent = model.filter_scope?;
     let state = input.family_state?;
@@ -3132,7 +3215,7 @@ impl LibraryGridFocusObservation {
     fn after_empty(&self, current: Option<Id>, by_pointer: bool) -> Option<Id> {
         let id = self.focused?.0;
         let empty_control = current == Some(Id::unique("bp-steam-lib-empty-clear-filters"))
-            || (self.collection.is_some() && current == Some(Id::unique("bp-steam-lib-collection-back")));
+            || self.collection.as_ref().is_some_and(|key| current == Some(collection_back_id(key, self.scope)));
         // Do not replace a tab, a search control, or a new card that the
         // user actually picked. An empty view has no neighboring item.
         (self.empty && self.scope.is_some()
@@ -4368,6 +4451,7 @@ fn draw_collection_breadcrumb(
     top: f32,
     width: f32,
     clip: Rect,
+    back_id: Id,
     name: &str,
     count: usize,
     s: f32,
@@ -4380,7 +4464,7 @@ fn draw_collection_breadcrumb(
     let hit = primitives::sp_button(
         ui,
         &mut bp.focus,
-        Id::unique("bp-steam-lib-collection-back"),
+        back_id,
         back_rect,
         clip,
         Some(icons::CARET_LEFT),
@@ -6711,6 +6795,8 @@ mod tests {
         assert!(!old.matches(Some(scope), super::LibraryTab::Collections, None));
         let clear = egui::Id::unique("bp-steam-lib-empty-clear-filters");
         assert_eq!(old.after_empty(Some(clear), true), Some(card));
+        assert_eq!(old.after_empty(Some(collection_back_id(&key, Some(scope))), false), Some(card));
+        assert_eq!(old.after_empty(Some(collection_back_id(&key, Some(LibraryGridFocusScope { login: 5, ..scope }))), false), None);
         assert_eq!(old.after_empty(Some(egui::Id::new("other toolbar")), false), None);
         assert_eq!(old.after_empty(None, false), Some(card));
         let restored = [egui::Id::new("same old index"), card];
@@ -12467,6 +12553,84 @@ mod tests {
         let first = CollectionKey::LocalGroup { owner: 41, id: 7 };
         let same_title_elsewhere = CollectionKey::LocalGroup { owner: 41, id: 9 };
         assert_ne!(collection_card_id(&first), collection_card_id(&same_title_elsewhere));
+    }
+
+    #[test]
+    fn w47_root_collection_removal_returns_only_to_a_real_identity_or_empty_control() {
+        let mut model = sample_model(LibraryTab::Collections);
+        model.can_manage_local_collections = false;
+        let scope = model.filter_scope.unwrap();
+        let original = model.collections[0].clone();
+        let successor = model.collections[1].clone();
+        let displaced = LibraryCollectionCard {
+            key: CollectionKey::LocalGroup { owner: scope.owner, id: 867_5309 },
+            ..original.clone()
+        };
+        let id = collection_card_id(&original.key);
+        let next = collection_card_id(&successor.key);
+        let anchor = RootCollectionAnchor { scope, id, index: 0, following: Some(next), preceding: None };
+        assert_eq!(anchor.replacement(&model, Some(id)), None);
+        model.collections = vec![displaced, successor];
+        assert_eq!(anchor.replacement(&model, Some(id)), Some(next));
+        assert_eq!(anchor.replacement(&model, Some(next)), None); // intentional selection wins
+        model.collections.clear();
+        assert_eq!(anchor.replacement(&model, Some(id)), Some(LibraryTab::Collections.id()));
+        model.active_filter_count = 1;
+        assert_eq!(anchor.replacement(&model, Some(id)), Some(Id::unique("bp-steam-lib-empty-clear-filters")));
+        model.can_manage_local_collections = true;
+        assert_eq!(anchor.replacement(&model, Some(id)), Some(Id::unique("bp-steam-lib-manage-local-collections")));
+        model.filter_scope = Some(FilterScope { epoch: scope.epoch + 1, ..scope });
+        assert_eq!(anchor.replacement(&model, Some(id)), None);
+        // The same-position Back button in other collection, login or visit
+        // must not inherit the previous hit/egui contact.
+        let view = LibraryGridFocusScope { parent: scope, login: 8 };
+        let back = collection_back_id(&original.key, Some(view));
+        let other = CollectionKey::LocalGroup { owner: scope.owner, id: 99_000 };
+        assert_ne!(back, collection_back_id(&other, Some(view)));
+        assert_ne!(back, collection_back_id(&original.key, Some(LibraryGridFocusScope { login: 9, ..view })));
+        assert_ne!(back, collection_back_id(&original.key, Some(LibraryGridFocusScope {
+            parent: FilterScope { epoch: scope.epoch + 1, ..scope }, ..view
+        })));
+    }
+
+    #[test]
+    fn w47_root_removal_discards_the_old_edge_in_the_real_grid() {
+        let ctx = egui::Context::default();
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let theme = Theme::default();
+        let mut model = sample_model(LibraryTab::Collections);
+        model.can_manage_local_collections = false;
+        model.games.clear();
+        let removed = collection_card_id(&model.collections[0].key);
+        let neighbor = collection_card_id(&model.collections[1].key);
+        let mut bp = BigPicture::default();
+        bp.focus.current = Some(removed);
+        let paint = |bp: &mut BigPicture, model: &LibraryModel, confirm: bool| {
+            let mut action = None;
+            let raw = egui::RawInput { screen_rect: Some(view), focused: true, ..Default::default() };
+            let mut out = ctx.run_ui(raw, |ui| {
+                ui.set_clip_rect(view);
+                bp.preferred = None;
+                bp.focus.begin(ui, None, confirm);
+                let mut input = base_draw_input(view, &theme);
+                input.top = view.top() - bp.scroller("page").pos;
+                action = draw_inner(bp, ui, input, model).1;
+                let preferred: Vec<_> = bp.preferred.into_iter().collect();
+                bp.focus.end(&preferred, model.active_tab.id());
+            });
+            out.textures_delta.clear();
+            action
+        };
+        assert_eq!(paint(&mut bp, &model, false), None);
+        assert_eq!(bp.focus.current, Some(removed));
+        model.collections.remove(0);
+        model.counts.collections = 1;
+        assert_eq!(paint(&mut bp, &model, true), None, "old A cannot activate the surviving card");
+        assert_eq!(bp.focus.current, Some(neighbor));
+        model.collections.clear();
+        model.counts.collections = 0;
+        assert_eq!(paint(&mut bp, &model, true), None, "old A cannot activate the empty fallback");
+        assert_eq!(bp.focus.current, Some(LibraryTab::Collections.id()));
     }
 
     #[test]
