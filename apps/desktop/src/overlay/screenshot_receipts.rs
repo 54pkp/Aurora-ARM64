@@ -26,6 +26,35 @@ impl CaptureKey {
             || active.map_or(0, |(id, _)| id) != game { return None; }
         Some(Self { game, owner, launch: active.map(|(_, t)| t) })
     }
+
+    /// A staged or queued connection was never admitted to the active overlay.
+    /// Its AppID alone cannot establish original account or launch ownership.
+    pub(super) fn for_admitted_renderer(
+        game: AppId, owner: u32, active: Option<(AppId, std::time::Instant)>,
+        account_ready: bool, admitted: bool,
+    ) -> Option<Self> {
+        if game == 0 || !account_ready || !admitted {
+            return None;
+        }
+        Self::for_game(game, owner, active)
+    }
+
+    // Each admitted renderer has its own egui Context for its lifetime.
+    // A second binding is permitted only for the very same original key.
+    pub(super) fn bind_renderer(self, ctx: &egui::Context) -> Option<Self> {
+        let id = egui::Id::new("aurora-runtime-screenshot-original-key");
+        ctx.data_mut(|data| {
+            if let Some(bound) = data.get_temp::<Self>(id) {
+                return (bound == self).then_some(bound);
+            }
+            data.insert_temp(id, self);
+            Some(self)
+        })
+    }
+
+    pub(super) fn bound_renderer(ctx: &egui::Context) -> Option<Self> {
+        ctx.data(|data| data.get_temp(egui::Id::new("aurora-runtime-screenshot-original-key")))
+    }
 }
 
 #[derive(Default)]
@@ -109,6 +138,39 @@ impl CaptureWorker {
     }
 }
 
+
+#[cfg(test)]
+#[test]
+fn w39_retired_renderer_must_have_original_admitted_scope() {
+    use std::time::{Duration, Instant};
+    let time = Instant::now();
+    let active = Some((7, time));
+    // Admission follows the active overlay, not a queued same-AppId handshake.
+    assert!(CaptureKey::for_admitted_renderer(7, 11, active, true, false).is_none());
+    assert!(CaptureKey::for_admitted_renderer(7, 11, active, false, true).is_none());
+    assert!(CaptureKey::for_admitted_renderer(0, 11, None, true, true).is_none());
+    assert!(CaptureKey::for_admitted_renderer(8, 11, active, true, true).is_none());
+    let original = CaptureKey::for_admitted_renderer(7, 11, active, true, true).unwrap();
+    let old_ctx = egui::Context::default();
+    assert!(CaptureKey::bound_renderer(&old_ctx).is_none());
+    assert_eq!(original.bind_renderer(&old_ctx), Some(original));
+    assert_eq!(original.bind_renderer(&old_ctx), Some(original));
+    assert!(original.is_current(11, active));
+    // The originally admitted connection can finish before the old scope is
+    // retired, but its key must never be restamped with the next owner/launch.
+    assert!(!original.is_current(12, active));
+    assert!(!original.is_current(11, None));
+    let next = CaptureKey::for_admitted_renderer(
+        7, 11, Some((7, time + Duration::from_millis(1))), true, true,
+    ).unwrap();
+    let other_owner = CaptureKey::for_admitted_renderer(7, 12, active, true, true).unwrap();
+    assert!(next.bind_renderer(&old_ctx).is_none());
+    assert!(other_owner.bind_renderer(&old_ctx).is_none());
+    assert_eq!(CaptureKey::bound_renderer(&old_ctx), Some(original));
+    assert!(!original.is_current(11, next.launch.map(|start| (7, start))));
+    let new_ctx = egui::Context::default();
+    assert_eq!(next.bind_renderer(&new_ctx), Some(next));
+}
 
 #[cfg(test)]
 #[test]
