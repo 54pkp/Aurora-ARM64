@@ -3098,7 +3098,6 @@ pub(super) fn bluetooth_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Con
 
 pub(super) fn internet_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
     let steam_launcher = bp.is_steam_skin() && !bp.in_game();
-    let online = f.app.state.online();
     let mut out = Vec::new();
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     {
@@ -3383,7 +3382,14 @@ pub(super) fn internet_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
             });
         }
     }
-    out.push(internet_account_row(online));
+    // Keep the existing review and action rows in their original position.
+    // Their established reducer settles any current reply before the status read.
+    let offline_rows = if f.app.demo {
+        Vec::new()
+    } else {
+        super::account::session_offline_rows(bp, f, true)
+    };
+    out.push(internet_account_row(super::super::steam_ui::chrome::steam_connection_status(f)));
     if !steam_launcher {
         poll_clock_diag(bp, f, ctx);
         out.extend([
@@ -3414,9 +3420,7 @@ pub(super) fn internet_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
         },
         ]);
     }
-    if !f.app.demo {
-        out.extend(super::account::session_offline_rows(bp, f, true));
-    }
+    out.extend(offline_rows);
     out
 }
 
@@ -5888,10 +5892,45 @@ pub(super) fn show_bluetooth_overview(
     true
 }
 
-pub(super) fn internet_account_row(online: bool) -> Row {
+// Keep existing cross-file Wi-Fi isolation tests source-compatible; production
+// only passes the typed status, not a bool inferred from Wi-Fi or State::online.
+#[cfg(test)]
+impl From<bool> for super::super::steam_ui::chrome::SteamConnectionStatus {
+    fn from(online: bool) -> Self {
+        if online { Self::Online } else { Self::OfflineMode }
+    }
+}
+
+pub(super) fn internet_account_row(
+    status: impl Into<super::super::steam_ui::chrome::SteamConnectionStatus>,
+) -> Row {
     Row::Info {
         label: t!("Internet").into(),
-        value: if online { t!("Connected to Steam").into() } else { t!("Offline mode").into() },
+        value: status.into().label().into(),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w43_internet_row_uses_the_same_public_status_labels_as_the_header() {
+    use super::super::steam_ui::chrome::SteamConnectionStatus as S;
+    for (status, expected) in [
+        (S::NotSignedIn, t!("Not connected")),
+        (S::Connecting, t!("Connecting to Steam…")),
+        (S::Online, t!("Connected to Steam")),
+        (S::OfflineMode, t!("Offline mode")),
+        (S::Reconnecting, t!("Reconnecting…")),
+        (S::Pending, t!("Pending")),
+        (S::NetworkUnreachable, t!("Network unreachable")),
+        (S::ConnectionFailed, t!("Connection error")),
+        (S::OnlineSignInRequired, t!("Sign in again to go online.")),
+        (S::GoOnlineFailed, t!("Couldn't connect to Steam. Still offline.")),
+    ] {
+        let Row::Info { label, value } = internet_account_row(status) else {
+            panic!("Steam connectivity is a read-only Internet status row");
+        };
+        assert_eq!(label, t!("Internet"));
+        assert_eq!(value, expected);
     }
 }
 

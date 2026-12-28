@@ -375,7 +375,7 @@ fn re5_controller_alert(ctx: &egui::Context, app: &crate::app::SteamApp, active:
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SteamConnectionStatus {
     NotSignedIn, Connecting, OfflineMode, Reconnecting, NetworkUnreachable,
-    ConnectionFailed, Online,
+    ConnectionFailed, Online, Pending, OnlineSignInRequired, GoOnlineFailed,
 }
 
 impl SteamConnectionStatus {
@@ -388,6 +388,9 @@ impl SteamConnectionStatus {
             Self::NetworkUnreachable => t!("Network unreachable"),
             Self::ConnectionFailed => t!("Connection error"),
             Self::Online => t!("Connected to Steam"),
+            Self::Pending => t!("Pending"),
+            Self::OnlineSignInRequired => t!("Sign in again to go online."),
+            Self::GoOnlineFailed => t!("Couldn't connect to Steam. Still offline."),
         }
     }
 
@@ -398,7 +401,8 @@ impl SteamConnectionStatus {
     fn settings_link(self, authenticated:bool) -> bool {
         // Navigate to the existing Internet view/review only. While a retry
         // is pending, the existing original button remains gated by its actor.
-        authenticated && matches!(self,Self::OfflineMode|Self::Reconnecting)
+        authenticated && matches!(self, Self::OfflineMode | Self::Reconnecting
+            | Self::Pending | Self::OnlineSignInRequired | Self::GoOnlineFailed)
     }
 }
 
@@ -431,11 +435,30 @@ fn steam_status_from_observations(
     Status::NotSignedIn
 }
 
+fn with_connection_activity(
+    status: SteamConnectionStatus,
+    activity: Option<quick_access::steam_offline_switch::ConnectionActivity>,
+) -> SteamConnectionStatus {
+    use SteamConnectionStatus as S;
+    use quick_access::steam_offline_switch::ConnectionActivity as A;
+    match (status, activity) {
+        (S::Online | S::OfflineMode, Some(A::Pending)) => S::Pending,
+        (S::OfflineMode, Some(A::AuthenticationRequired)) => S::OnlineSignInRequired,
+        (S::OfflineMode, Some(A::FailedStillOffline)) => S::GoOnlineFailed,
+        // Neither a prior ticket nor a radio sample can override actual login or reconnect.
+        _ => status,
+    }
+}
+
 pub(crate) fn steam_connection_status(f:&Frame<'_>) -> SteamConnectionStatus {
+    if f.app.demo || f.app.exiting { return SteamConnectionStatus::NotSignedIn; }
     let login = &f.app.login;
-    let error = (!f.app.demo && !login.cancelling && login.signing_in.is_none())
+    let error = (!login.cancelling && login.signing_in.is_none())
         .then(|| login.connection_error.as_ref().map(|card|card.message.as_str())).flatten();
-    steam_status_from_observations(&f.app.state,error)
+    with_connection_activity(
+        steam_status_from_observations(&f.app.state, error),
+        quick_access::steam_offline_switch::connection_activity(f),
+    )
 }
 
 // Never paint a disconnected avatar as online just because a cached Persona
@@ -1823,6 +1846,9 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         settings: settings_alert, support, bell: unread>0, chat:dm_sender.is_some(),
         recording: recording.is_visible(), party, bluetooth: bluetooth.is_visible(),
         battery:battery_percent.is_some(), avatar:signed_in};
+    if ui.ctx().viewport_id() == egui::ViewportId::ROOT {
+        quick_access::steam_offline_switch::observe_connection_receipt(f);
+    }
     let steam_status=steam_connection_status(f);
     let shell_label = (!f.app.demo).then(|| select_header_reason(steam_status.notice(),
         || {
@@ -5503,6 +5529,31 @@ mod tests {
         assert!(S::Reconnecting.settings_link(true));
         assert!(!S::Online.settings_link(true));
         assert!(!S::OfflineMode.settings_link(false));
+    }
+
+    #[test]
+    fn w43_header_projection_keeps_ticket_failure_distinct_from_login_and_reconnect() {
+        use SteamConnectionStatus as S;
+        use quick_access::steam_offline_switch::ConnectionActivity as A;
+        for status in [S::NotSignedIn, S::Connecting, S::Reconnecting, S::ConnectionFailed, S::NetworkUnreachable] {
+            for activity in [A::Pending, A::AuthenticationRequired, A::FailedStillOffline] {
+                assert_eq!(with_connection_activity(status, Some(activity)), status);
+            }
+        }
+        for (status, activity, expected) in [
+            (S::Online, A::Pending, S::Pending),
+            (S::OfflineMode, A::Pending, S::Pending),
+            (S::OfflineMode, A::AuthenticationRequired, S::OnlineSignInRequired),
+            (S::OfflineMode, A::FailedStillOffline, S::GoOnlineFailed),
+            (S::Online, A::FailedStillOffline, S::Online),
+        ] {
+            assert_eq!(with_connection_activity(status, Some(activity)), expected);
+        }
+        for status in [S::Pending, S::OnlineSignInRequired, S::GoOnlineFailed] {
+            assert!(status.settings_link(true));
+            assert!(!status.settings_link(false));
+        }
+        assert!(!S::ConnectionFailed.settings_link(false));
     }
 
     #[test]
