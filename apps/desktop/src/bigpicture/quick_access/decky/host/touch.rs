@@ -90,6 +90,25 @@ pub(super) fn collect(
         out.cancel(contact);
     }
     let pixel = |pos| hit.page_pixel(pos);
+    let scroll = input.smooth_scroll_delta.y;
+    if let Some(p) = input.pointer.latest_pos().and_then(pixel) {
+        // A wheel sample and a release cannot authorize two different DOM
+        // positions in one pass. Retire the contact before forwarding scroll
+        // (or a raw scroll whose smooth delta has already been consumed).
+        let live_delta = scroll.is_finite() && scroll.abs() > 0.1;
+        let raw_scroll = input.events.iter().any(|event| matches!(event,
+            Event::MouseWheel { phase: TouchPhase::Move, delta, .. }
+                if delta.y.is_finite() && delta.y != 0.0
+        ));
+        if live_delta || raw_scroll {
+            out.cancel(contact);
+            out.tap = Some(false);
+            if live_delta && scale.is_finite() && scale > 0.0 {
+                out.wheel = Some((p, (-scroll / scale).clamp(-400.0, 400.0)));
+            }
+            return out;
+        }
+    }
     let mut starts = 0;
     let mut trailing: Option<usize> = None;
     for event in &input.events {
@@ -164,12 +183,6 @@ pub(super) fn collect(
     }
     if !input.pointer.primary_down() {
         out.cancel(contact);
-    }
-    if let Some(p) = input.pointer.latest_pos().and_then(pixel) {
-        let scroll = input.smooth_scroll_delta.y;
-        if scroll.is_finite() && scroll.abs() > 0.1 && scale.is_finite() && scale > 0. {
-            out.wheel = Some((p, (-scroll / scale).clamp(-400., 400.)));
-        }
     }
     out
 }
@@ -247,6 +260,43 @@ mod tests {
                     assert!(out.events.is_empty(), "scale={scale}");
                     assert_eq!(out.tap, Some(false));
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn wheel_retires_a_held_release_and_cannot_arm_tap_at_any_drawer_scale() {
+        for scale in [1.0, 1.25, 1.5, 1.42] {
+            for (width, height) in [(476.0, 520.0), (546.0, 380.0)] {
+                let ctx = Context::default();
+                let mut contact = None;
+                let rect = Rect::from_min_size(pos2(28., 44.), vec2(width, height) * scale);
+                let clip = rect.shrink(10. * scale);
+                let pos = rect.center();
+                let size = [400, 320];
+                let target = TextureHitMap::new(rect, clip, size).unwrap().page_pixel(pos).unwrap();
+                assert_eq!(pass_at(&ctx, &mut contact, vec![button(pos.x, pos.y, true)], rect, clip, size, scale).events,
+                    [("down", target)]);
+                let mut out = Batch::default();
+                let raw = RawInput {
+                    events: vec![button(pos.x, pos.y, false)],
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000., 1000.))),
+                    ..Default::default()
+                };
+                ctx.run_ui(raw, |ui| {
+                    ui.ctx().input_mut(|i| i.smooth_scroll_delta = vec2(0., 14. * scale));
+                    out = ui.input(|i| collect(&mut contact, i, rect, clip, size, scale));
+                }).textures_delta.clear();
+                assert_eq!(out.events, [("cancel", target)]);
+                assert_eq!(out.tap, Some(false));
+                let (point, delta) = out.wheel.unwrap();
+                assert_eq!(point, target);
+                assert!((delta + 14.0).abs() < 0.001);
+
+                let fresh = pass_at(&ctx, &mut contact,
+                    vec![button(pos.x, pos.y, true), button(pos.x, pos.y, false)], rect, clip, size, scale);
+                assert_eq!(fresh.events, [("down", target), ("up", target)]);
+                assert_eq!(fresh.tap, Some(true));
             }
         }
     }
