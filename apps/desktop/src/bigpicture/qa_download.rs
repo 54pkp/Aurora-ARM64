@@ -205,7 +205,7 @@ mod w122_downloads {
             metrics: client::download::transfer_readback(&d, true, None),
             cancellable: true, pausable: true, resumable: false,
         }), upcoming: vec![12, 11], queue_published: true, catalog_ready: true, last_result: None };
-        let read = |readback| Sample::new(7, Some((91, 5)), Some(91), 2, 1, 1,
+        let read = |readback: Option<&NativeQueueFrame>| Sample::new(7, Some((91, 5)), Some(91), 2, 1, 1,
             None, Some(&d), Some((0, 0)), Paint::default()).bound_to_native_frame(readback);
         let mut continuity = Continuity::default();
         let visit = (5, 6);

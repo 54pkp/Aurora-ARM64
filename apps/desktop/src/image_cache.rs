@@ -692,7 +692,7 @@ impl BytesLoader for ImageCache {
     fn forget(&self, uri: &str) {
         let mut entries = lock_unpoisoned(&self.entries);
         let mut live = lock_unpoisoned(&self.live_loads);
-        let retire = |source: &str, entries: &mut HashMap<String, Entry>, live: &mut HashMap<String, Weak<()>>, retain_miss| {
+        let retire = |source: &str, entries: &mut HashMap<String, Entry>, live: &mut HashMap<String, Weak<()>>, retain_miss: bool| {
             live.remove(source);
             if !retain_miss || !matches!(entries.get(source), Some(Entry::Failed { .. })) {
                 entries.remove(source);

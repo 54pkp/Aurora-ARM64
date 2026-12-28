@@ -3674,7 +3674,8 @@ fn guarded_complete_property_row(ui:&mut Ui,focus:&mut Focus,row_id:Id,rect:Rect
     let (down,pressed,released,inside,scrolling)=ui.input(|i|{
         (i.pointer.primary_down(),i.pointer.primary_pressed(),i.pointer.primary_released(),
             i.pointer.interact_pos().is_some_and(|p|rect.contains(p)),
-            i.smooth_scroll_delta!=Vec2::ZERO||i.raw_scroll_delta!=Vec2::ZERO)
+            i.smooth_scroll_delta!=Vec2::ZERO || i.raw.events.iter().any(
+                |event| matches!(event, egui::Event::MouseWheel { delta, .. } if *delta != Vec2::ZERO)))
     });
     let signature=scope.filter(|_|complete_row_clip(rect,clip)&&complete_row_clip(rect,ui.clip_rect())&&ui.is_enabled())
         .map(|scope|scope.with((rect.min.x.to_bits(),rect.min.y.to_bits(),rect.max.x.to_bits(),rect.max.y.to_bits())));

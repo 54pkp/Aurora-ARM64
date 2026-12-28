@@ -151,11 +151,6 @@ fn display_title<'a>(title: &'a str, fallback: &'a str) -> &'a str {
 }
 
 impl Library {
-    /// Home must preserve its recency window even when just one game supplies news.
-    pub(crate) fn home_whats_new_posts(&mut self, ids: &[AppId]) -> (Vec<(AppId, usize, GameEvent)>, bool) {
-        self.whats_new_posts_with_limit(ids, super::whats_new::DEFAULT_PER_APP, super::whats_new::DEFAULT_MAX_AGE_SECS)
-    }
-
     // A context menu can open news for another game without selecting it.
     // Only retire an existing reader on an actual page transition.
     fn sync_reader_selection(&mut self) {

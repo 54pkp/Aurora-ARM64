@@ -3948,7 +3948,7 @@ mod tests {
     #[test]
     fn w12_family_remedy_only_intercepts_the_launch_actions() {
         let review = FamilyDetail { source: String::new(), occupancy: String::new(),
-            remedy: Some(FamilyRemedy::ReviewCopies) };
+            remedy: Some(FamilyRemedy::ReviewCopies), needs_family: true, review_available: true };
         for cta in [PrimaryCtaKind::Play, PrimaryCtaKind::Install, PrimaryCtaKind::Update] {
             assert_eq!(family_primary_remedy(&cta, Some(&review)), Some(FamilyRemedy::ReviewCopies));
             assert_eq!(family_primary_remedy(&cta, None), None);

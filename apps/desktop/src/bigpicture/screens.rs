@@ -5388,7 +5388,7 @@ pub(crate) fn build_game_detail_model(
             .filter(|(k, set)| !k.starts_with('\0') && set.contains(&id))
             .map(|(k, _)| k)
             .collect();
-        let (posts, _) = lib.whats_new_posts(&[id]);
+        let (posts, _) = lib.detail_news_posts(id);
         (fav, cols, posts)
     })
     .unwrap_or_default();
