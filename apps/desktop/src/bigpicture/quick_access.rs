@@ -8722,9 +8722,10 @@ fn steam_quick_settings_rows(
         airplane_mode,
         wifi_enabled,
         bluetooth_enabled,
-        // The legacy presenter needs a bool even for locked readouts. The
-        // adjacent Unknown reason is authoritative and cannot trigger input.
-        night_mode: night_manual.unwrap_or(false),
+        // Carry the authority's actual readback across the renderer boundary.
+        // Unsupported/unknown is not Off; known preference remains visible
+        // while HDR or read-only permissions prevent changing it.
+        night_mode: night_supported.then_some(night_manual).flatten(),
         auto_scale_ui: view_scale.as_ref().map(|value| value.is_auto()),
     };
     let native = bp.in_game();
@@ -14055,7 +14056,7 @@ fn w92_steam_quick_settings_matches_official_4_sections_without_unofficial_clutt
         airplane_mode: Some(false),
         wifi_enabled: Some(true),
         bluetooth_enabled: Some(true),
-        night_mode: false,
+        night_mode: Some(false),
         auto_scale_ui: Some(true),
     };
 
@@ -14635,7 +14636,7 @@ fn w105_qam_mic_level_never_fabricates_77_and_tracks_live_provider_state() {
         airplane_mode: Some(false),
         wifi_enabled: Some(true),
         bluetooth_enabled: Some(false),
-        night_mode: false,
+        night_mode: Some(false),
         auto_scale_ui: Some(true),
     };
     let ctx = egui::Context::default();

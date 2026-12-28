@@ -163,7 +163,8 @@ pub(crate) struct QuickSettingsSectionsModel {
     pub airplane_mode: Option<bool>,
     pub wifi_enabled: Option<bool>,
     pub bluetooth_enabled: Option<bool>,
-    pub night_mode: bool,
+    /// The authoritative manual-until-morning readback. None never means Off.
+    pub night_mode: Option<bool>,
     pub auto_scale_ui: Option<bool>,
 }
 
@@ -571,7 +572,7 @@ fn quick_reason_notes(model: &QuickSettingsSectionsModel, availability: QuickSet
             (t!("Airplane mode"), toggle_reason(model.airplane_mode, availability.airplane_disabled)),
             (t!("Wi-Fi"), toggle_reason(model.wifi_enabled, availability.wifi_disabled)),
             (t!("Bluetooth"), toggle_reason(model.bluetooth_enabled, availability.bluetooth_disabled)),
-            (t!("Night mode"), toggle_reason(Some(model.night_mode), availability.night_mode_disabled)),
+            (t!("Night mode"), toggle_reason(model.night_mode, availability.night_mode_disabled)),
         ]),
         grouped_toggle_reasons([
             (t!("Automatically scale UI"), toggle_reason(model.auto_scale_ui, availability.auto_scale_disabled)),
@@ -614,7 +615,7 @@ impl QuickRowsLayout {
             model.airplane_mode.is_some() && availability.airplane_disabled.is_none(),
             model.wifi_enabled.is_some() && availability.wifi_disabled.is_none(),
             model.bluetooth_enabled.is_some() && availability.bluetooth_disabled.is_none(),
-            availability.night_mode_disabled.is_none(),
+            model.night_mode.is_some() && availability.night_mode_disabled.is_none(),
             model.auto_scale_ui.is_some() && availability.auto_scale_disabled.is_none(),
         ];
         let mut headers = [Rect::NOTHING; 4];
@@ -1187,6 +1188,12 @@ pub(crate) fn draw_scoped_quick_settings_sections(
             panel_paint::paint_qam_toggle_row_sampled(
                 &painter, rect, span, icon, title, on, focused, true, s, Some(sample),
             );
+        } else if icon == QamRowIcon::NightMode {
+            // Preserve the official night-mode control shape without painting
+            // either endpoint. The provider reason is measured separately.
+            panel_paint::paint_qam_toggle_row_unavailable(
+                &painter, rect, span, icon, title, true, s,
+            );
         } else {
             // An unobserved radio/scale state does not have an Off (or On) thumb.
             let label_cell = Rect::from_min_max(
@@ -1304,7 +1311,7 @@ pub(crate) fn draw_scoped_quick_settings_sections(
         focus,
         QamRowIcon::NightMode,
         t!("Night mode"),
-        Some(model.night_mode),
+        model.night_mode,
         availability.night_mode_disabled,
     )
     .is_some()
@@ -1432,7 +1439,7 @@ mod tests {
                     brightness_pct: Some(48), can_set_brightness: true,
                     volume_pct: Some(52), volume_muted: false, can_set_volume: true,
                     microphone_pct: mic.then_some(41), airplane_mode: Some(false),
-                    wifi_enabled: Some(false), bluetooth_enabled: Some(false), night_mode: false, auto_scale_ui: Some(false),
+                    wifi_enabled: Some(false), bluetooth_enabled: Some(false), night_mode: Some(false), auto_scale_ui: Some(false),
                 },
                 availability: QuickSettingsAvailability {
                     airplane_disabled: Some("Unavailable"), wifi_disabled: Some("Unavailable"),
@@ -1550,7 +1557,7 @@ mod tests {
             brightness_pct: Some(40), can_set_brightness: true, volume_pct: Some(25),
             volume_muted: false, can_set_volume: true, microphone_pct: Some(50),
             airplane_mode: Some(false), wifi_enabled: Some(true), bluetooth_enabled: Some(false),
-            night_mode: false, auto_scale_ui: Some(true),
+            night_mode: Some(false), auto_scale_ui: Some(true),
         };
         for s in [1.0_f32, 1.42, 1.5] {
             for (air, wifi, reason) in labels {
@@ -1683,6 +1690,77 @@ mod tests {
             Some(QuickSettingsSectionIntent::ToggleNightMode));
         assert_eq!(h.focus.current, Some(night));
         assert_eq!(h.frame(0.0, None, false, false).2, None);
+    }
+
+    #[test]
+    fn w41_qam_unknown_night_mode_never_consumes_old_contact_and_recovers() {
+        let night = row_id("night-mode");
+        let volume = row_id("volume");
+        for scale in [1.42_f32, 1.42 * 1.25, 1.42 * 1.50] {
+            for touch in [false, true] {
+                let mut h = RevealHarness::new(true, 500.0, 440.0);
+                h.scale = scale;
+                h.viewport.max.y = h.viewport.top() + 500.0 * scale;
+                h.focus.current = Some(night);
+                assert_eq!(h.frame(0.0, None, false, false).2, None);
+                let pos = h.focus.focused().expect("known row focus").0.center();
+                let events = |id, pressed| {
+                    let mut events = Vec::new();
+                    if touch {
+                        events.push(egui::Event::Touch {
+                            device_id: egui::TouchDeviceId(1), id: egui::TouchId(id),
+                            phase: if pressed { egui::TouchPhase::Start } else { egui::TouchPhase::End },
+                            pos, force: None,
+                        });
+                    }
+                    events.push(egui::Event::PointerMoved(pos));
+                    events.push(egui::Event::PointerButton {
+                        pos, pressed, button: egui::PointerButton::Primary,
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                    events
+                };
+                assert_eq!(h.frame_with_events(0.0, None, false, false, events(1, true)).2, None);
+                h.model.night_mode = None;
+                h.availability.night_mode_disabled = Some("Unknown");
+                assert_eq!(h.frame(0.0, None, false, false).2, None);
+                assert!(!h.focus.exists(night));
+                let pane = h.viewport;
+                let span = egui::Rangef::new(pane.left(), pane.right());
+                let unknown = QuickRowsLayout::new(pane, span, pane.top(), h.scale, &h.model, h.availability);
+                let row = unknown.rows[6].expect("unknown retains its geometry");
+                assert!(!row.enabled);
+                assert!(quick_reason_notes(&h.model, h.availability)[0].iter().any(|note| note.contains("Unknown")));
+
+                // Recover before release: a previous unobserved contact does
+                // not become a new command, even at the same physical point.
+                h.model.night_mode = Some(true);
+                h.availability.night_mode_disabled = None;
+                h.focus.current = Some(volume);
+                assert_eq!(h.frame_with_events(0.0, None, false, false, events(1, false)).2, None);
+                assert!(h.focus.exists(night));
+                assert_ne!(h.focus.current, Some(night), "recovery must not grab another row's focus");
+                assert_eq!(h.frame(0.0, None, false, false).2, None);
+                assert_eq!(h.frame_with_events(0.0, None, false, false, events(2, true)).2, None);
+                assert_eq!(h.frame_with_events(0.0, None, false, false, events(2, false)).2,
+                    Some(QuickSettingsSectionIntent::ToggleNightMode));
+
+                // Even a missing provider reason cannot make an unknown
+                // authoritative value writable by controller/keyboard.
+                h.model.night_mode = None;
+                h.focus.current = Some(night);
+                assert_eq!(h.frame(0.0, None, true, false).2, None);
+                assert!(!h.focus.exists(night));
+                h.focus.current = Some(volume);
+                h.model.night_mode = Some(false);
+                assert_eq!(h.frame(0.0, None, false, false).2, None);
+                assert_eq!(h.focus.current, Some(volume));
+                h.focus.current = Some(night);
+                assert_eq!(h.frame(0.0, None, false, false).2, None);
+                assert_eq!(h.frame(0.0, None, true, false).2,
+                    Some(QuickSettingsSectionIntent::ToggleNightMode));
+            }
+        }
     }
 
     #[test]
@@ -1835,7 +1913,7 @@ mod tests {
                 brightness_pct: Some(50), can_set_brightness: can_set, volume_pct: Some(50),
                 volume_muted: false, can_set_volume: true, microphone_pct: Some(50),
                 airplane_mode: Some(false), wifi_enabled: Some(true), bluetooth_enabled: Some(false),
-                night_mode: false, auto_scale_ui: Some(false),
+                night_mode: Some(false), auto_scale_ui: Some(false),
             };
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(time),
                 ..Default::default() }, |ui| {
@@ -1882,7 +1960,7 @@ mod tests {
             brightness_pct: None, can_set_brightness: true, volume_pct: Some(50),
             volume_muted: false, can_set_volume: true, microphone_pct: None,
             airplane_mode: Some(false), wifi_enabled: Some(true), bluetooth_enabled: Some(false),
-            night_mode: false, auto_scale_ui: Some(false),
+            night_mode: Some(false), auto_scale_ui: Some(false),
         };
         let mut intent = None;
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
@@ -1942,7 +2020,7 @@ mod tests {
                             brightness_pct: Some(50), can_set_brightness: true,
                             volume_pct: Some(50), volume_muted: false, can_set_volume: true,
                             microphone_pct: Some(50), airplane_mode: Some(false), wifi_enabled: Some(false),
-                            bluetooth_enabled: Some(false), night_mode: false, auto_scale_ui: Some(false),
+                            bluetooth_enabled: Some(false), night_mode: Some(false), auto_scale_ui: Some(false),
                         },
                     );
                 },
@@ -2011,7 +2089,7 @@ mod tests {
                     brightness_pct: None, can_set_brightness: false,
                     volume_pct: Some(50), volume_muted: false, can_set_volume: true,
                     microphone_pct: None, airplane_mode: Some(false), wifi_enabled: Some(false),
-                    bluetooth_enabled: Some(false), night_mode: false, auto_scale_ui: Some(false),
+                    bluetooth_enabled: Some(false), night_mode: Some(false), auto_scale_ui: Some(false),
                 };
                 let reason = if scenario == "unavailable" { t!("Backlight unavailable") } else { t!("Busy") };
                 let avail = QuickSettingsAvailability { brightness_disabled: Some(reason), ..Default::default() };
@@ -2067,7 +2145,7 @@ mod tests {
                     airplane_mode: Some(false),
                     wifi_enabled: Some(false),
                     bluetooth_enabled: Some(false),
-                    night_mode: false,
+                    night_mode: Some(false),
                     auto_scale_ui: Some(false),
                 };
 
@@ -2139,7 +2217,7 @@ mod tests {
             airplane_mode: Some(false),
             wifi_enabled: Some(true),
             bluetooth_enabled: Some(false),
-            night_mode: false,
+            night_mode: Some(false),
             auto_scale_ui: Some(true),
         };
         let ctx = egui::Context::default();
@@ -2186,7 +2264,7 @@ mod tests {
             brightness_pct: Some(50), can_set_brightness: true, volume_pct: Some(50),
             volume_muted: false, can_set_volume: true, microphone_pct: None,
             airplane_mode: Some(false), wifi_enabled: Some(true), bluetooth_enabled: Some(false),
-            night_mode: false, auto_scale_ui: Some(false),
+            night_mode: Some(false), auto_scale_ui: Some(false),
         };
         let header = panel_paint::SECTION_HEADER_HEIGHT_CSS + panel_paint::SECTION_HEADER_GAP_CSS;
         let wifi_top = 3.0 * header + 2.0 * (panel_paint::SLIDER_ROW_HEIGHT_CSS
@@ -2227,7 +2305,7 @@ mod tests {
             brightness_pct: Some(50), can_set_brightness: true, volume_pct: None,
             volume_muted: false, can_set_volume: true, microphone_pct: None,
             airplane_mode: None, wifi_enabled: None, bluetooth_enabled: None,
-            night_mode: false, auto_scale_ui: None,
+            night_mode: Some(false), auto_scale_ui: None,
         };
         for key in ["volume", "system-airplane", "system-wifi", "system-bluetooth", "auto-scale-ui"] {
             let ctx = egui::Context::default();
