@@ -6700,3 +6700,8 @@
 "In use by another family member" = "Utilisé par un autre membre de la famille"
 "Not in use by another family member" = "Aucun autre membre de la famille n'utilise cet exemplaire"
 "Copy use not verified" = "Utilisation de l'exemplaire non vérifiée"
+"Sleep preference could not be read" = "Impossible de lire le réglage de mise en veille"
+"Charge limit preference could not be read" = "Impossible de lire le réglage de la limite de charge"
+"Charge limit threshold" = "Seuil de limite de charge"
+"Sleep preference write not confirmed" = "Enregistrement du réglage de mise en veille non confirmé"
+"Charge limit preference write not confirmed" = "Enregistrement du réglage de la limite de charge non confirmé"
