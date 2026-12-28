@@ -490,6 +490,31 @@ impl RearPrograms {
     }
 }
 
+/// Suppress a program-owned source at the legacy/reorder projection. On
+/// revocation or a bank switch, a held source cannot become a new legacy
+/// press until an actual valid neutral sample. Missing capability is not neutral.
+#[derive(Default)]
+pub(crate) struct RearLegacyGate {
+    owned: [bool; 4],
+    waiting_release: [bool; 4],
+}
+impl RearLegacyGate {
+    pub(crate) fn sample(&mut self, programs: RearPrograms, physical: [bool;4],
+        effective: [bool;4], valid: bool) -> [bool;4] {
+        if !valid {
+            for i in 0..4 { self.waiting_release[i] |= self.owned[i]; }
+            return std::array::from_fn(|i| effective[i] && !self.owned[i] && !self.waiting_release[i]);
+        }
+        let owned = programs.in_sdl_order().map(|entry| entry.is_some());
+        let output = std::array::from_fn(|i| {
+            self.waiting_release[i] = (self.waiting_release[i] || (self.owned[i] && !owned[i])) && physical[i];
+            effective[i] && !owned[i] && !self.waiting_release[i]
+        });
+        self.owned = owned;
+        output
+    }
+}
+
 /// Keep each producer separate until the final mask is emitted so another
 /// rear key cannot provide a legacy R5-only receipt, including same-bit collisions.
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
@@ -542,7 +567,24 @@ impl RearRuntime {
 
 #[cfg(test)]
 mod w42_independent_rear_tests {
-    use super::{RearPrograms, RearRuntime, R5Button, R5Press, R5Program};
+    use super::{RearLegacyGate, RearPrograms, RearRuntime, R5Button, R5Press, R5Program};
+
+    #[test]
+    fn w43_rear_revocation_needs_valid_neutral_before_legacy_remap() {
+        let mut gate = RearLegacyGate::default();
+        let bank = RearPrograms { r4:Some(program(R5Button::A,R5Button::X)),
+            l5:Some(program(R5Button::B,R5Button::Y)), ..Default::default() };
+        let all=[true;4];
+        assert_eq!(gate.sample(bank,all,all,true),[false,true,true,false]);
+        assert_eq!(gate.sample(RearPrograms::default(),all,all,false),[false,true,true,false]);
+        assert_eq!(gate.sample(RearPrograms::default(),all,all,true),[false,true,true,false]);
+        assert_eq!(gate.sample(RearPrograms::default(),[false,true,true,true],[false,true,true,true],true),
+            [false,true,true,false]);
+        assert_eq!(gate.sample(RearPrograms::default(),all,all,true),[true,true,true,false]);
+        assert_eq!(gate.sample(RearPrograms::default(),[true,true,true,false],[true,true,true,false],true),
+            [true,true,true,false]);
+        assert_eq!(gate.sample(RearPrograms::default(),all,all,true),all);
+    }
 
     fn program(main: R5Button, sub: R5Button) -> R5Program {
         R5Program { main, sub, delay_ms: 70, duration_ms: 80, ..R5Program::default() }

@@ -16,7 +16,7 @@
 mod shm;
 
 pub use crate::input_config::active_game_app_id;
-pub use crate::input_config::paddle_binding_readback;
+pub use crate::input_config::{GameControllerRuntimeConfig, RearProgramGroup, paddle_binding_readback};
 pub use crate::input_config::{NativeBindingGroup,NativeMenuPage,NativeMenuBinding,NativeSource,NativeTarget,native_binding_written,NativeAxisGroup,ScopedAxisTuning,NativeDpadMode,GyroBehaviorMode as ScopedGyroMode};
 /// Exact single connection, supplied by the native SDL producer. A slot/name
 /// alone is not an address; a new hot-plug generation must be selected again.
@@ -1430,16 +1430,9 @@ fn runtime_configured_paddles(
     apply_configured_paddles(mapping, buttons, paddles)
 }
 
-/// The configuration adapter is deliberately kept in one place: the old
-/// on-disk schema currently exposes only R5. The input-config owner should
-/// replace this adapter with its gated `active_rear_programs()` accessor when
-/// the other three persisted programs are wired. No disk read or shadow store
-/// here may bypass the existing app/device/action-set admission.
-fn rear_programs(
-    cfg: Option<&crate::input_config::GameControllerRuntimeConfig>,
-) -> action_layers::RearPrograms {
-    action_layers::RearPrograms::default()
-        .with_legacy_r5(cfg.and_then(|g| g.active_r5_program()))
+/// Only consume the identity-bound snapshot supplied by the existing foreground gate.
+fn rear_programs(cfg: Option<&GameControllerRuntimeConfig>) -> action_layers::RearPrograms {
+    cfg.map(GameControllerRuntimeConfig::active_rear_programs).unwrap_or_default()
 }
 
 /// Read one gated paddle sample per SDL tick for both virtual pad and UI monitor.
@@ -5794,6 +5787,7 @@ mod platform {
     struct SdlPad {
         r5: super::action_layers::RearRuntime,
         r5_scope: Option<crate::input_config::VirtualActionScope>,
+        rear_legacy_gate: super::action_layers::RearLegacyGate,
         r5_aux_source: Option<PathBuf>,
         extended_gate: super::action_layers::ExtendedButtonsGate,
         id: u32,
@@ -6449,6 +6443,7 @@ mod platform {
                     pads.push(SdlPad {
                         r5: Default::default(),
                         r5_scope: None,
+                        rear_legacy_gate: Default::default(),
                         r5_aux_source: None,
                         extended_gate: Default::default(),
                         id,
@@ -6921,6 +6916,13 @@ mod platform {
                         // new route. Legacy selection and gyro retain the old sole gate.
                         let mut native_pads=if native_route.is_some() || tune_route.is_some(){sdl_dyn::paired_native_touchpads(sdl,o.gp,touchpad,
                             o.vendor==0x28de && matches!(o.product,0x1205|0x12f0),touchpads)}else{[super::TouchpadFinger::default();2]};
+                        // Suppress just the admitted advanced sources at legacy/reorder
+                        // projection. Physical button bits and other paddles remain intact.
+                        let paddles = super::PaddleSample {
+                            effective: o.rear_legacy_gate.sample(super::rear_programs(r5_cfg.filter(|_| rear_sample_valid)),
+                                paddles.physical, paddles.effective, rear_sample_valid),
+                            ..paddles
+                        };
                         let untuned_physical_base=build_virtual_pad_state(buttons,paddles,sticks,triggers,&pad_cal,&ergo,
                             game_cfg.as_ref(),paddle_mapping,None);
                         let physical_buttons=o.native_dpad_gate.project(dpad_route.and_then(|r|r.tuning.map(|t|(r.generation,t.dpad_mode))),buttons);
@@ -9438,6 +9440,8 @@ mod tests {
             active_action_set: 0,
             extended_buttons_enabled: true,
             r5_program: None,
+            rear_programs: Default::default(),
+            rear_program_groups: Vec::new(),
             gyro_behavior: crate::input_config::GyroBehaviorMode::Off,
             stick_deadzone_pct: 15,
             trigger_curve: crate::input_config::TriggerCurvePreset::HairTrigger,
@@ -9494,6 +9498,36 @@ mod tests {
         assert!(vstate.lx > vstate.rx && vstate.rx > 0);
         assert_eq!(vstate.lt, 255);
         assert_eq!(vstate.rt, 0);
+    }
+
+    #[test]
+    fn w43_rear_resolved_bank_is_consumed_once_without_ordinary_button_loss() {
+        use action_layers::{R5Button, R5Program, RearPrograms, RearRuntime};
+        let program = |main| R5Program { main, ..Default::default() };
+        let mut cfg = GameControllerRuntimeConfig { rear_programs: RearPrograms {
+            r4:Some(program(R5Button::A)), l4:Some(program(R5Button::B)),
+            l5:Some(program(R5Button::X)), ..Default::default()
+        }, active_action_set:1, ..Default::default() };
+        let cal = PadCalibration::default();
+        let ergo = haptics::ControllerErgonomicsProfile::default();
+        let raw=0x40; // physical L3 never masked by an advanced rear source
+        let all=[true;4];
+        let vpad=build_virtual_pad_state(raw,all,[0;4],[0;2],&cal,&ergo,Some(&cfg),None,None);
+        assert_eq!(vpad.buttons,raw|0x8000); // only legacy R5 is not owned
+        let mut rear=RearRuntime::default(); rear.bind("synthetic-controller");
+        assert_eq!(rear.tick(42,1,rear_programs(Some(&cfg)),[false;4],raw,0).mask(),0);
+        let frame=rear.tick(42,1,rear_programs(Some(&cfg)),all,raw,10);
+        assert_eq!(frame.mask(),0x1000|0x2000|0x4000);
+        assert_eq!(frame.exclusive_r5(),0);
+        assert_eq!(vpad.buttons | frame.mask(),raw|0xF000);
+        // New set/scope must retire old clocks; held keys cannot start or release.
+        cfg.active_action_set=2;
+        assert_eq!(rear.tick(42,2,rear_programs(Some(&cfg)),all,raw,20).mask(),0);
+        assert_eq!(rear.tick(42,2,rear_programs(Some(&cfg)),[false;4],raw,30).mask(),0);
+        assert_eq!(rear.tick(42,2,rear_programs(Some(&cfg)),all,raw,40).mask(),0x7000);
+        cfg.extended_buttons_enabled=false;
+        assert_eq!(rear.tick(42,2,rear_programs(Some(&cfg)),all,raw,50).mask(),0);
+        assert_eq!(build_virtual_pad_state(raw,all,[0;4],[0;2],&cal,&ergo,Some(&cfg),None,None).buttons,raw);
     }
 
     #[test]
