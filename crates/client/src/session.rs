@@ -2108,12 +2108,56 @@ pub(super) struct Queued {
     social_order: Option<u64>,
     community_order: Option<u64>,
     voice_order: Option<u64>,
+    legacy_link: Option<LegacyLinkStamp>,
     pub(super) cloud_review: Option<std::sync::Arc<()>>,
     #[cfg(target_os = "linux")]
     issued: u64,
     #[cfg(target_os = "linux")]
     friend_join: Option<(SteamId, SteamId)>,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LegacyLinkStamp { origin: crate::LegacyLinkOrigin, issued: u64 }
+
+fn legacy_link_order() -> u64 {
+    static ORDER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    ORDER.fetch_update(std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed,
+        |old| old.checked_add(1)).unwrap_or(u64::MAX)
+}
+
+fn admits_legacy_link(stamp: Option<LegacyLinkStamp>, owner: SteamId, transport: u64,
+    link: Link, floor: u64) -> bool
+{
+    use crate::{LegacyLinkKind, LegacyLinkOrigin};
+    owner != 0 && transport != 0 && stamp.is_some_and(|stamp|
+        stamp.issued > floor && stamp.issued != u64::MAX
+            && stamp.origin == (LegacyLinkOrigin { owner, transport, kind: LegacyLinkKind::of(link) }))
+}
+
+#[test]
+fn w39_legacy_mode_queue_never_rebinds_across_login_or_transport() {
+    use crate::{LegacyLinkKind, LegacyLinkOrigin};
+    let base = legacy_link_order();
+    let original = LegacyLinkOrigin { owner: 7, transport: 11, kind: LegacyLinkKind::Reconnecting };
+    let inbox = CloudInbox::default();
+    let mut offline = Queued::new(Command::GoOffline, &inbox);
+    offline.stamp_legacy_link(Some(original));
+    let queued = offline.legacy_link;
+    let link = Link::Reconnecting { attempt: 1, retry_in: 3 };
+    assert!(admits_legacy_link(queued, 7, 11, link, base));
+    assert!(admits_legacy_link(queued, 7, 11, Link::Reconnecting { attempt: 2, retry_in: 0 }, base));
+    assert!(!admits_legacy_link(queued, 8, 11, link, base));
+    assert!(!admits_legacy_link(queued, 7, 12, link, base)); // same username relogin
+    assert!(!admits_legacy_link(queued, 7, 11, Link::Online, base));
+    assert!(!admits_legacy_link(None, 7, 11, link, base));
+    let transport_floor = legacy_link_order();
+    assert!(!admits_legacy_link(queued, 7, 11, link, transport_floor)); // ABA reconnect
+    let mut online = Queued::new(Command::GoOnline, &inbox);
+    online.stamp_legacy_link(Some(LegacyLinkOrigin { transport: 12,
+        kind: LegacyLinkKind::Offline, ..original }));
+    assert!(admits_legacy_link(online.legacy_link, 7, 12, Link::Offline, transport_floor));
+    assert!(!admits_legacy_link(online.legacy_link, 7, 12, Link::Online, transport_floor));
+}
+
 // Requests for public profiles and private community writes must not acquire
 // the viewer/session of a subsequent login while waiting in the command queue.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2565,6 +2609,12 @@ fn social_recipient(recipient: crate::ChatRecipient, relationship: Option<Relati
 }
 
 impl Queued {
+    pub(super) fn stamp_legacy_link(&mut self, origin: Option<crate::LegacyLinkOrigin>) {
+        if matches!(&self.command, Command::GoOnline | Command::GoOffline) {
+            self.legacy_link = origin.map(|origin| LegacyLinkStamp { origin, issued: legacy_link_order() });
+        }
+    }
+
     pub(super) fn new(command: Command, inbox: &CloudInbox) -> Self {
         let cloud_revision = match &command {
             Command::CloudPreferences { account, enabled, disabled, steam_root } =>
@@ -2598,6 +2648,7 @@ impl Queued {
             cloud_revision,
             chat: None,
             cloud_review: None,
+            legacy_link: None,
             #[cfg(target_os = "linux")]
             issued,
             #[cfg(target_os = "linux")]
@@ -3879,6 +3930,11 @@ pub(super) async fn run(rx: mpsc::UnboundedReceiver<Queued>, sink: Sink, cloud: 
             Login::Saved { account, .. } => Some(account.clone()),
             _ => None,
         };
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let login_attempt = next_launch_epoch();
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        sink(Event::ConnectingScoped { attempt: login_attempt });
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         sink(Event::Connecting);
         let outcome = session(login, &mut cmds, &sink, &mut next, &storage).await;
         cmds.deferred.clear();
@@ -3902,6 +3958,14 @@ pub(super) async fn run(rx: mpsc::UnboundedReceiver<Queued>, sink: Sink, cloud: 
                 let Some(a) = saved else { continue };
                 tracing::warn!("saved sign-in could not reach Steam");
                 let offline_ready = offline::load_account_for(a.steam_id, &a.account_name).is_some();
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                sink(Event::ConnectionErrorScoped {
+                    attempt: login_attempt,
+                    account: a.account_name,
+                    message: format_connection_error(&e),
+                    offline_ready,
+                });
+                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                 sink(Event::ConnectionError {
                     account: a.account_name,
                     message: format_connection_error(&e),
@@ -5831,6 +5895,7 @@ fn ui_w18_inspection_scope_retirement_rejects_old_worker_after_same_owner_relogi
 struct Online {
     osk_read: OskListRead,
     launch_epoch: u64,
+    legacy_link_floor: u64,
     inspection_epoch: InspectionEpoch,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     move_scope: StorageMoveScope,
@@ -8343,6 +8408,7 @@ async fn online(
         cloud_runs: HashMap::new(),
         cloud_reviews: HashMap::new(),
         launch_epoch: next_launch_epoch(),
+        legacy_link_floor: legacy_link_order(),
         inspection_epoch: InspectionEpoch::default(),
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         move_scope: StorageMoveScope::new(storage.clone()),
@@ -9027,6 +9093,7 @@ async fn online(
         let mut sleep_grant = None;
         let mut social_order = None;
         let mut community_stamp = None;
+        let mut legacy_link = None;
         let mut voice_stamp = None;
         // drop_connection / reconnected retire these sinks. Late HTTP or chat
         // replies cannot repopulate the next transport's private caches.
@@ -9065,6 +9132,7 @@ async fn online(
                 chat_attempt = item.chat;
                 social_order = item.social_order;
                 community_stamp = item.community_order;
+                legacy_link = item.legacy_link;
                 voice_stamp = item.voice_order;
                 cloud_review = item.cloud_review;
                 #[cfg(target_os = "linux")]
@@ -9171,6 +9239,7 @@ async fn online(
                     match result {
                         Ok(()) => {
                             scoped_reconnect = Some(ScopedReconnect { request, generation: st.generation });
+                            st.legacy_link_floor = legacy_link_order();
                             st.from_offline = true;
                             retry_at = Some(reconnect_backoff.manual_retry_at(tokio::time::Instant::now()));
                         }
@@ -9178,17 +9247,27 @@ async fn online(
                     }
                 }
                 Some(Command::GoOnline) => {
+                    if cfg!(all(target_os = "linux", target_arch = "aarch64"))
+                        && !admits_legacy_link(legacy_link, st.me, st.launch_epoch, st.link, st.legacy_link_floor) {
+                        continue;
+                    }
                     if st.link != Link::Online && reconnecting.is_none() && scoped_reconnect.is_none() {
                         // Do not send an empty or already denied token; keep the local library.
                         if offline_needs_sign_in || account.refresh_token.is_empty() {
                             sink(Event::Error("No saved sign-in is available. Sign out and sign in again to go online.".into()));
                             continue;
                         }
+                        st.legacy_link_floor = legacy_link_order();
                         st.from_offline = st.link == Link::Offline;
                         retry_at = Some(reconnect_backoff.manual_retry_at(tokio::time::Instant::now()));
                     }
                 }
                 Some(Command::GoOffline) => {
+                    if cfg!(all(target_os = "linux", target_arch = "aarch64"))
+                        && !admits_legacy_link(legacy_link, st.me, st.launch_epoch, st.link, st.legacy_link_floor) {
+                        continue;
+                    }
+                    st.legacy_link_floor = legacy_link_order();
                     finish_scoped_reconnect(&mut scoped_reconnect, st.me, st.launch_epoch, st.generation, crate::GoOnlineResult::Replaced);
                     status_posts.retire();
                     group_requests.retire();
@@ -15836,6 +15915,9 @@ impl Online {
 
     fn set_link(&mut self, link: Link, sink: &Sink) {
         if self.link != link {
+            if crate::LegacyLinkKind::of(self.link) != crate::LegacyLinkKind::of(link) {
+                self.legacy_link_floor = legacy_link_order();
+            }
             if link!=Link::Online {
                 self.family_launch.retire();
                 self.family_launch = Default::default();
@@ -15924,6 +16006,7 @@ impl Online {
         self.conn = Connection::closed();
         let _ = self.conn_tx.send(self.conn.clone());
         self.generation += 1;
+        self.legacy_link_floor = legacy_link_order();
         self.handoffs.invalidate();
         self.join_epoch.invalidate();
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -15985,6 +16068,7 @@ impl Online {
         self.inspection_epoch.retire();
         for work in self.integrity_verifies.values() { work.cancel(); }
         self.launch_epoch = next_launch_epoch();
+        self.legacy_link_floor = legacy_link_order();
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         self.move_scope.bind(self.me, self.launch_epoch);
         self.download_settings_seen = [0; 2];
@@ -16101,6 +16185,7 @@ impl Online {
         self.inspection_epoch.retire();
         for work in self.integrity_verifies.values() { work.cancel(); }
         self.launch_epoch = next_launch_epoch();
+        self.legacy_link_floor = legacy_link_order();
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         self.move_scope.bind(self.me, self.launch_epoch);
         sink(Event::LaunchEpoch { owner: self.me, epoch: self.launch_epoch });
