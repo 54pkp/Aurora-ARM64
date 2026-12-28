@@ -383,16 +383,6 @@ impl RailRange {
     }
 }
 
-// Whole-second official transport text is retained for ordinary clips.
-// A real sub-second published replay, however, must not look like a zero-length movie.
-fn playback_clock(seconds: f64, duration: f64) -> String {
-    if duration > 0.0 && duration < 1.0 {
-        format!("{} ms", (seconds.clamp(0.0, duration) * 1000.0).floor() as u64)
-    } else {
-        playback_time(seconds)
-    }
-}
-
 fn playback_readback_ms(seconds: f64, duration: f64) -> String {
     if !seconds.is_finite() || seconds<0.0 || !duration.is_finite() || duration<=0.0 {
         return "–:–".into();
@@ -1278,7 +1268,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
         &mut s.volume_draft, &mut s.volume_view, &mut s.volume_pointer, &mut bp.focus, ui, volume_id, volume_rail, axis(volume_rail), clip, scale, proof, volume,
     );
     if volume_pointer { s.seek_draft = None; }
-    let clock: fn(f64, f64) -> String = if s.selection.is_some() { playback_readback_ms } else { playback_clock };
+    let clock = playback_readback_ms;
     let timestamp = if let Some(timeline) = timeline {
         let shown = format!("{} / {}", clock(timeline.position,timeline.duration), clock(timeline.duration,timeline.duration));
         if let Some(draft) = s.seek_draft {
@@ -1607,9 +1597,11 @@ mod tests{
         assert!(RailRange::from_readback(1.0, f64::INFINITY).is_none());
         assert!(RailRange::from_readback(f64::NAN, 30.0).is_none());
         assert_eq!(playback_time(3661.9), "01:01:01");
-        assert_eq!(playback_clock(0.125,0.5), "125 ms");
-        assert_eq!(playback_clock(0.5,0.5), "500 ms");
-        assert_eq!(playback_clock(2.8,10.0), "00:02");
+        // C38 signed the real fractional-ms display for ordinary and
+        // selection readback. Keep the old short/long coverage at that precision.
+        assert_eq!(playback_readback_ms(0.125,0.5), "00:00.125");
+        assert_eq!(playback_readback_ms(0.5,0.5), "00:00.500");
+        assert_eq!(playback_readback_ms(2.8,10.0), "00:02.800");
     }
 
     #[test]
