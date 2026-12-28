@@ -3465,7 +3465,7 @@ fn draw_overlay_pass(
             }
             draw_panel(
                 state, panel_ui, t, effective_s, screen, panel, dock_top, key_h, master_h, gap, pad_y, steam_metrics,
-                now, go_label, input, shortcut, armed, physical_draft, passive_offset,
+                now, go_label, input, shortcut, armed, physical_draft, passive_offset, scratch,
             )
         })
         .inner
@@ -3525,6 +3525,7 @@ fn draw_panel(
     // The same frame sampled at draw_overlay before controller dispatch.
     physical_draft: bool,
     passive_offset: Option<egui::Vec2>,
+    scratch: &mut OskPassScratch,
 ) -> Vec<OverlayAction> {
     let (grid_left, grid_w, bottom_pad, gap_x) = if let Some(g) = steam_metrics {
         (panel.left() + g.scale, (panel.width() - 4.0 * g.scale).max(0.0), g.bottom, 2.0 * g.scale)
@@ -8384,9 +8385,19 @@ mod tests {
         assert!(render(&mut state, 1.2, Some(Dir::Left), true).is_empty());
         assert!(!state.last_caps.is_empty());
         assert_eq!(buffers(&state), warmed);
+        // Back returns before the nested panel is entered. The outer pass
+        // must still return the warmed scratch and retire the old hit targets.
+        assert_eq!(m5_run_real_overlay(&ctx, &mut state, 1.3,
+            OskInput { back: true, ..Default::default() }, true), vec![OverlayAction::Hide]);
+        assert!(state.last_caps.is_empty());
+        assert_eq!(buffers(&state), warmed);
+        // Reopen the actual keyboard with the same pass-owned buffers.
+        assert!(render(&mut state, 1.4, None, true).is_empty());
+        assert!(!state.last_caps.is_empty());
+        assert_eq!(buffers(&state), warmed);
         // An unarmed pass may paint, but it never lends its hit targets to
         // the next owner/pass. Its scratch capacities are still reusable.
-        assert!(render(&mut state, 1.3, None, false).is_empty());
+        assert!(render(&mut state, 1.5, None, false).is_empty());
         assert!(state.last_caps.is_empty());
         assert_eq!(buffers(&state), warmed);
     }
