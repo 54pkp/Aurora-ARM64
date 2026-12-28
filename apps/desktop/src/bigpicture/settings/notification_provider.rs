@@ -446,7 +446,7 @@ mod tests {
         let ctx = egui::Context::default();
         let (sender, receiver) = watch::channel(PrefState::Loading);
         let mut receiver = Some(receiver);
-        let _ = ctx.run_ui(Default::default(), |ui| {
+        let mut frame_output = ctx.run_ui(Default::default(), |ui| {
             let ctx = ui.ctx();
             let Some(receiver) = receiver.take() else { return; };
             let lease = Lease {
@@ -463,8 +463,10 @@ mod tests {
             });
             assert!(Arc::ptr_eq(&view, &current_handle(ctx).unwrap()));
         });
+        frame_output.textures_delta.clear();
         assert!(!sender.is_closed());
-        let _ = ctx.run_ui(Default::default(), |_| {});
+        let mut frame_output = ctx.run_ui(Default::default(), |_| {});
+        frame_output.textures_delta.clear();
         assert!(sender.is_closed());
         assert!(current_handle(&ctx).is_none());
     }
@@ -472,7 +474,7 @@ mod tests {
     #[test]
     fn w50_notification_context_handle_create_read_retire_in_real_egui_pass() {
         let ctx = egui::Context::default();
-        let _ = ctx.run_ui(Default::default(), |ui| {
+        let mut frame_output = ctx.run_ui(Default::default(), |ui| {
             let ctx = ui.ctx();
             assert!(current_handle(ctx).is_none());
             let first = ensure_handle(ctx);
@@ -486,6 +488,7 @@ mod tests {
             retire(ctx);
             assert!(current_handle(ctx).is_none());
         });
+        frame_output.textures_delta.clear();
     }
 
     #[test]
