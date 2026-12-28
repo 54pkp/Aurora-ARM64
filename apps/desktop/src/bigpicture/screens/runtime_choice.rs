@@ -772,7 +772,20 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId, dir: &Pat
                 cy += h + gap;
             }
 
-            let mut buttons = ui.new_child(egui::UiBuilder::new().max_rect(view));
+            // Keep the modal controls on the same layer without borrowing the host Ui mutably.
+            let builder = egui::UiBuilder::new()
+                .max_rect(view)
+                .layer_id(ui.layer_id())
+                .style(ui.style().clone())
+                .accessibility_parent(ui.unique_id());
+            let builder = if ui.is_visible() { builder } else { builder.invisible() };
+            let mut buttons = egui::Ui::new(
+                ui.ctx().clone(),
+                ui.unique_id().with("runtime-review-buttons"),
+                builder,
+            );
+            buttons.set_clip_rect(ui.clip_rect());
+            buttons.set_opacity(ui.opacity());
             if !can_interact {
                 buttons.disable();
             }

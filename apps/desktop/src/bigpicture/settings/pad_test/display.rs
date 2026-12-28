@@ -183,7 +183,9 @@ impl Canvas<'_> {
             i.pointer.primary_down(),
             i.pointer.press_origin(),
             i.pointer.interact_pos(),
-            i.raw_scroll_delta != Vec2::ZERO,
+            i.raw.events.iter().any(
+                |event| matches!(event, egui::Event::MouseWheel { delta, .. } if *delta != Vec2::ZERO),
+            ),
         ));
         let shown = enabled.then_some((self.touch_scope, rect));
         let pointer_clicked = hit.clicked_by(primary);
