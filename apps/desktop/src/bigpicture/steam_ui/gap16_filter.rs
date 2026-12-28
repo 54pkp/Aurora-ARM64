@@ -60,6 +60,7 @@ pub(super) struct Navigation {
     steamos_taps: [SteamosRadioTap; 3],
     live_scope: Option<FilterDrawerScope>,
     live_input: FilterDrawerInput,
+    footer_front_frame: Option<u64>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1432,6 +1433,102 @@ fn pending_facet_count(draft: &FilterDraft, sort: LibrarySortMode) -> usize {
     }.active_filter_count()
 }
 
+// A transparent, measured inline object participates in the SAME text wrap
+// as the translated sentence. It never becomes a separate right-aligned
+// footer prompt, clickable control, or fixed-width locale spacer.
+const FILTER_HINT_OBJECT: &str = "\u{fffc}";
+
+struct FilterIntro {
+    text: String,
+    galley: std::sync::Arc<egui::Galley>,
+    badge: Option<(Rect, SteamGlyph, GlyphFamily)>,
+}
+
+fn filter_intro_width(viewport: Rect, s: f32) -> f32 {
+    // The existing scroll thumb occupies the rightmost 8 logical points.
+    // Keep clear of it and leave breathing room even at narrow scales.
+    (viewport.width() - (8.0 + 4.0*s).min(viewport.width()*0.15)).max(1.0)
+}
+
+fn layout_filter_intro(p: &Painter, width: f32, s: f32, base: &str,
+    hint: Option<(GlyphFamily, &str)>, ink: Color32) -> FilterIntro {
+    let width = width.max(1.0);
+    let format = egui::TextFormat { font_id: w::font(14.0*s),
+        color: ink, line_height: Some(27.5*s), ..Default::default() };
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = width;
+    job.append(base, 0.0, format.clone());
+
+    let Some((family, sentence, before, after)) = hint.and_then(|(family,sentence)| {
+        let (before,after) = sentence.split_once(FILTER_HINT_OBJECT)?;
+        (!after.contains(FILTER_HINT_OBJECT)).then_some((family,sentence,before,after))
+    }) else {
+        return FilterIntro { text: base.into(), galley: p.layout_job(job), badge: None };
+    };
+    let glyph = if family == GlyphFamily::Keyboard { SteamGlyph::KeyCap("F3") }
+        else { SteamGlyph::from_press(Press::X,family) };
+    let glyph_h = 18.5*s;
+    let glyph_w = super::super::glyphs::measure_glyph(p,glyph,family,glyph_h,s);
+    let padding = (3.0*s).min(width*0.07);
+    let desired = (glyph_w+2.0*padding).min(width);
+    // The object is a single non-whitespace glyph (so line breaking will not
+    // discard it). Adjust its own font size using measured advance, not a
+    // fixed number of spaces or a guessed glyph width. Paint the actual
+    // controller glyph/keyboard keycap inside its final advance.
+    let marker_width = |size| p.layout_no_wrap(FILTER_HINT_OBJECT.into(),
+        w::font(size), Color32::TRANSPARENT).size().x;
+    let mut marker_size = 14.0*s;
+    for _ in 0..3 {
+        let measured = marker_width(marker_size);
+        if !measured.is_finite() || measured <= 0.0 { break; }
+        marker_size = (marker_size * desired/measured).clamp(1.0, 64.0*s);
+    }
+    let prefix = format!(" {before}");
+    job.append(&prefix, 0.0, format.clone());
+    job.append(FILTER_HINT_OBJECT, 0.0, egui::TextFormat {
+        font_id: w::font(marker_size), color: Color32::TRANSPARENT,
+        line_height: Some(27.5*s), ..Default::default()
+    });
+    job.append(after, 0.0, format);
+    let galley = p.layout_job(job);
+    let marker = FILTER_HINT_OBJECT.chars().next().unwrap();
+    let badge = galley.rows.iter().find_map(|row| {
+        let slot = row.glyphs.iter().find(|g| g.chr==marker)?;
+        let local_x = row.pos.x+slot.pos.x;
+        let usable = (slot.advance_width-2.0*padding).min(glyph_w)
+            .min((width-local_x).max(0.0));
+        if !usable.is_finite() || usable <= 0.0 || glyph_w <= 0.0 { return None; }
+        let h = glyph_h * (usable/glyph_w).min(1.0);
+        let rect = Rect::from_center_size(
+            pos2(local_x+slot.advance_width*0.5,row.rect().center().y),
+            vec2(usable,h));
+        (rect.left()>=-0.5 && rect.right()<=width+0.5).then_some((rect,glyph,family))
+    });
+    // If an extreme viewport or font cannot admit the measured object,
+    // omit the complete shortcut sentence rather than leave an invisible
+    // key in the middle of an instruction.
+    if badge.is_none() {
+        let mut fallback = egui::text::LayoutJob::default();
+        fallback.wrap.max_width=width;
+        fallback.append(base,0.0,egui::TextFormat { font_id:w::font(14.0*s),
+            color:ink,line_height:Some(27.5*s),..Default::default() });
+        return FilterIntro {text:base.into(),galley:p.layout_job(fallback),badge:None};
+    }
+    let label = if family==GlyphFamily::Keyboard { "F3" } else { "X" };
+    FilterIntro { text: format!("{base} {}",sentence.replace(FILTER_HINT_OBJECT,label)),
+        galley, badge }
+}
+
+fn paint_filter_intro(p: &Painter, at: Pos2, intro: FilterIntro, s: f32, ink: Color32) -> Rect {
+    let origin = at - intro.galley.rect.min.to_vec2();
+    let rect = paint::line_galley(p,at,Align2::LEFT_TOP,&intro.text,intro.galley,ink);
+    if let Some((badge,glyph,family))=intro.badge {
+        super::super::glyphs::paint_glyph(p,badge.translate(origin.to_vec2()),glyph,
+            family,super::super::glyphs::GlyphStyle::FooterLight,s);
+    }
+    rect
+}
+
 fn apply_anchor_reflow(scroll: &mut Scroller, shift: f32, content: f32, view: f32) {
     scroll.pos += shift;
     scroll.target += shift;
@@ -1473,7 +1570,8 @@ pub(super) fn draw_centered_live(state:&mut LibraryFilterDrawerState,ui:&mut Ui,
     if opening{state.gap16.started=true;state.focus.current=Some(first);state.scroll=Scroller::default();}
     let touch=if state.w08_controls { state.w08_touch.read(ui,panel) } else { W08TouchSample::default() };
     touch.apply(&mut state.scroll);
-    let dialog_high = library_dialog_contrast(ui).unwrap_or_else(|| is_high_contrast_ctx(ui.ctx()));
+    let dialog_receipt = library_dialog_contrast(ui);
+    let dialog_high = dialog_receipt.unwrap_or_else(|| is_high_contrast_ctx(ui.ctx()));
     let shell = if !dialog_high && crate::bigpicture::steam_skin_switch::is_steam_skin_ctx(ui.ctx()) {
         paint_library_dialog_backdrop(ui, screen, bounds, s);
         primitives::sp_modal_shell_without_scrim(ui, bounds, panel, None, s)
@@ -1500,6 +1598,19 @@ pub(super) fn draw_centered_live(state:&mut LibraryFilterDrawerState,ui:&mut Ui,
     }
     let suppress_input=std::mem::take(&mut state.gap16.suppress_input);
     let mut blocked=opening || suppress_input || touch.blocks_tap || !first_pass || !active;
+    // The Library producer stamps this exact pass only when its open drawer
+    // is the front layer (no QAM/menu/game/OSK/PIN/other modal). Require a
+    // consecutive admitted paint too: resumed or newly opened layers cannot
+    // consume a key that belonged to the previous layer.
+    let frame=ui.ctx().cumulative_frame_nr();
+    let front=first_pass && active && dialog_receipt.is_some() && m.filter_scope.is_some()
+        && ui.ctx().viewport_id()==egui::ViewportId::ROOT
+        && !m.search_open && !ui.ctx().egui_wants_keyboard_input();
+    let previously_front=state.gap16.footer_front_frame
+        .and_then(|old|old.checked_add(1))==Some(frame);
+    if first_pass {
+        state.gap16.footer_front_frame=front.then_some(frame);
+    }
 
     let groups = centered_groups(m, &selection);
 
@@ -1526,6 +1637,29 @@ pub(super) fn draw_centered_live(state:&mut LibraryFilterDrawerState,ui:&mut Ui,
     });
     let press=std::mem::take(&mut state.press);
     let scroll_in_motion=(state.scroll.pos-state.scroll.target).abs()>0.5;
+    if front && (!previously_front || opening || suppress_input)
+        && ui.input(|i| i.events.iter().any(|event| matches!(event,
+            egui::Event::Key {key:egui::Key::F3,pressed:true,repeat:false,modifiers,..}
+                if *modifiers==egui::Modifiers::NONE)))
+    {
+        // The opening/resumed frame belongs to neither old F3 nor an A
+        // paired with it. Do not consume that key on behalf of a stale layer.
+        blocked=true;
+    }
+    if front && previously_front && !opening && !suppress_input
+        && super::super::input::take_footer_key(ui.ctx(),egui::Key::F3)
+    {
+        let competing=press || raw_dir.is_some() || touch.blocks_tap || scroll_in_motion
+            || ui.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space)
+                || i.pointer.primary_down() || i.pointer.primary_pressed() || i.pointer.primary_released());
+        // Mixed contact/confirmation and cancel must not apply a draft or
+        // retarget a press. Consume the fresh F3 edge, suppress the mixed
+        // frame, and leave the original draft untouched.
+        if !blocked && !competing {
+            return state.finish_filter_live(ui,live,false);
+        }
+        blocked=true;
+    }
     state.focus.begin_drawer(&body,dir.filter(|_|!blocked),
         !blocked&&!scroll_in_motion&&raw_dir.is_none()&&press,|_|false,false);
     // The scroll tail is a two-button row. Override the tentative horizontal
@@ -1555,21 +1689,13 @@ pub(super) fn draw_centered_live(state:&mut LibraryFilterDrawerState,ui:&mut Ui,
     y+=38.0*s;
     let info_label=format!("{} {}", t!("Choose which games to show in your library and collections."),
         t!("These filters affect all library views and collections."));
-    let prompt=live_filter_hint(ui,m).map(|family| {
-        let glyph=if family==GlyphFamily::Keyboard {SteamGlyph::KeyCap("F3")}
-            else {SteamGlyph::from_press(Press::X,family)};
-        let scale=s*0.82;
-        let width=super::super::glyphs::measure_prompt_item(&paintp,glyph,t!("Filters"),family,scale);
-        (family,glyph,scale,width)
-    }).filter(|(_,_,_,width)| *width < viewport.width()*0.4);
-    let reserved=prompt.as_ref().map_or(0.0,|(_,_,_,width)| *width+8.0*s);
-    let info=paint::wrapped(&paintp,pos2(viewport.left(),y),&info_label,
-        w::font(14.0*s),MUTED,(viewport.width()-reserved).max(1.0),8);
-    if let Some((family,glyph,scale,width))=prompt {
-        super::super::glyphs::paint_prompt_item(&paintp,pos2(viewport.right()-width, info.center().y),
-            glyph,t!("Filters"),family,super::super::glyphs::GlyphStyle::FooterLight,scale);
-    }
-    y=info.bottom()+18.0*s;
+    let hint=t!("Press {key} to close and discard unsaved changes.", key = FILTER_HINT_OBJECT);
+    let hint_family=live_filter_hint(ui,m);
+    let intro_ink=if high { Color32::WHITE } else { Color32::from_rgb(184,188,191) };
+    let intro=layout_filter_intro(&paintp,filter_intro_width(viewport,s),s,&info_label,
+        hint_family.map(|family|(family,hint.as_str())),intro_ink);
+    let info=paint_filter_intro(&paintp,pos2(viewport.left(),y),intro,s,intro_ink);
+    y=info.bottom()+4.0*s;
     let [heading,compatible,untested,all]=steamos_filter_labels(i18n::language());
     let heading_h=row_text_height(&paintp,viewport.width(),heading,17.0*s,8.0*s).max(26.0*s);
     wrapped_row_text(&paintp,Rect::from_min_size(pos2(viewport.left(),y),vec2(viewport.width(),heading_h)),heading,17.0*s,normal);
@@ -1883,6 +2009,119 @@ mod w40_library_filter_tests {
             assert_eq!(live_filter_hint(ui,&m),None);
         });
         out.textures_delta.clear();
+    }
+
+    #[test]
+    fn w50_filter_intro_wraps_real_inline_keys_without_scrollbar_overlap() {
+        let ctx=egui::Context::default();
+        let screen=Rect::from_min_size(Pos2::ZERO,vec2(1920.0,1080.0));
+        let base="Choose which games to show in your library and collections. These filters affect all library views and collections.";
+        let long="A long description with additional words describing the library and collections. The changes remain staged until Apply.";
+        let sentence=format!("Press {FILTER_HINT_OBJECT} to close and discard unsaved changes.");
+        for s in [1.0_f32,1.25,1.42,1.5] {
+            let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+                for family in [GlyphFamily::Keyboard,GlyphFamily::Xbox,GlyphFamily::SteamDeck] {
+                    let mut heights=Vec::new();
+                    for (css_width,text) in [(581.5,base),(183.0,long)] {
+                        let viewport=Rect::from_min_size(pos2(50.0,140.0),vec2(css_width*s,750.0));
+                        let max_width=filter_intro_width(viewport,s);
+                        let intro=layout_filter_intro(ui.painter(),max_width,s,text,Some((family,&sentence)),MUTED);
+                        let marker=FILTER_HINT_OBJECT.chars().next().unwrap();
+                        let marker_row=intro.galley.rows.iter().find(|r|r.glyphs.iter().any(|g|g.chr==marker))
+                            .expect("measured inline object");
+                        let (badge,_,actual_family)=intro.badge.expect("real matching badge in wrapped text");
+                        assert_eq!(actual_family,family);
+                        assert!(badge.is_positive() && marker_row.rect().expand(0.5).contains_rect(badge));
+                        assert!(badge.left()>=-0.5 && badge.right()<=max_width+0.5);
+                        let i=marker_row.glyphs.iter().position(|g|g.chr==marker).unwrap();
+                        if let Some(next)=marker_row.glyphs.get(i+1) {
+                            assert!(badge.right()<=marker_row.pos.x+next.pos.x+0.5);
+                        }
+                        if i>0 {
+                            assert!(badge.left()+0.5>=marker_row.pos.x+marker_row.glyphs[i-1].max_x());
+                        }
+                        assert!(!intro.galley.elided);
+                        let h=intro.galley.size().y;
+                        let occupied=paint_filter_intro(ui.painter(),viewport.min,intro,s,MUTED);
+                        assert!((occupied.height()-h).abs()<0.5);
+                        assert!(occupied.right()<=viewport.right()-8.0+0.5,
+                            "paint must not cover the existing thumb at this scale");
+                        heights.push(h);
+                    }
+                    assert!(heights[1]>heights[0],"narrow long translated blocks grow naturally");
+                }
+                let intro=layout_filter_intro(ui.painter(),200.0*s,s,base,None,MUTED);
+                assert!(intro.badge.is_none());
+                assert_eq!(intro.text,base);
+                assert!(!intro.galley.job.text.contains(FILTER_HINT_OBJECT));
+                let _=paint_filter_intro(ui.painter(),pos2(900.0,200.0),intro,s,MUTED);
+            });
+            out.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn w50_filter_f3_current_front_edge_only_discards_without_applying() {
+        use egui::{Event,Key,Modifiers};
+        let ctx=egui::Context::default();
+        let screen=Rect::from_min_size(Pos2::ZERO,vec2(1280.0,720.0));
+        let m=model(LibraryTab::AllGames,"");
+        let mut drawer=LibraryFilterDrawerState::new(1.0);
+        drawer.bind_scope(m.filter_scope.unwrap());
+        let key=|pressed,repeat,modifiers| Event::Key {
+            key:Key::F3,physical_key:Some(Key::F3),pressed,repeat,modifiers
+        };
+        let draw=|drawer:&mut LibraryFilterDrawerState, front:bool, events:Vec<Event>| {
+            let mut result=(None,false);
+            let mut output=ctx.run_ui(egui::RawInput {
+                screen_rect:Some(screen),focused:true,events,..Default::default()
+            },|ui|{
+                if front {
+                    // The actual covered Library producer supplies this exact
+                    // pass receipt only for its own unobscured filter sheet.
+                    let pass=ui.ctx().cumulative_pass_nr();
+                    ui.data_mut(|d|d.insert_temp(Id::unique("bp-library-dialog-pass"),(pass,false)));
+                }
+                publish_filter_hint(ui,&m,true,GlyphFamily::Xbox);
+                let step=draw_centered_live(drawer,ui,screen,1.0,&m);
+                if step.1 { result=step; }
+            });
+            output.textures_delta.clear();
+            result
+        };
+        assert_eq!(draw(&mut drawer,true,vec![key(true,false,Modifiers::NONE)]),(None,false),
+            "opening edge cannot dismiss the freshly opened sheet");
+        drawer.stage_filter(LibraryAction::SetInstallScope(InstallScope::InstalledLocal));
+        assert!(drawer.draft_dirty());
+        assert_eq!(draw(&mut drawer,true,vec![key(true,true,Modifiers::NONE)]),(None,false));
+        assert!(drawer.draft_dirty(),"held F3 cannot close or apply");
+        assert_eq!(draw(&mut drawer,true,vec![key(false,false,Modifiers::NONE)]),(None,false));
+        assert_eq!(draw(&mut drawer,true,vec![key(true,false,Modifiers::CTRL)]),(None,false));
+        assert!(drawer.draft_dirty(),"modified F3 belongs to neither filter action");
+        assert_eq!(draw(&mut drawer,true,vec![key(false,false,Modifiers::CTRL)]),(None,false));
+
+        assert!(!drawer.handle_press(Press::A,2.0));
+        assert_eq!(draw(&mut drawer,true,vec![key(true,false,Modifiers::NONE)]),(None,false));
+        assert!(drawer.draft_dirty(),"mixed controller A / F3 cannot apply or close");
+        assert_eq!(draw(&mut drawer,true,vec![key(false,false,Modifiers::NONE)]),(None,false));
+
+        assert_eq!(draw(&mut drawer,false,vec![key(true,false,Modifiers::NONE)]),(None,false),
+            "no current front receipt: do not intercept or close");
+        assert_eq!(draw(&mut drawer,false,vec![key(false,false,Modifiers::NONE)]),(None,false));
+        assert_eq!(draw(&mut drawer,true,vec![key(true,false,Modifiers::NONE)]),(None,false),
+            "first resumed frame cannot inherit old key");
+        assert_eq!(draw(&mut drawer,true,vec![key(false,false,Modifiers::NONE)]),(None,false));
+        assert!(drawer.draft_dirty());
+        assert_eq!(draw(&mut drawer,true,vec![key(true,false,Modifiers::NONE)]),(None,true));
+        assert!(!drawer.draft_dirty(),"fresh exact F3 uses Cancel, not Apply");
+        assert_eq!(m.install_scope,InstallScope::All);
+
+        let mut x_drawer=LibraryFilterDrawerState::new(3.0);
+        x_drawer.bind_scope(m.filter_scope.unwrap());
+        let _=draw(&mut x_drawer,true,vec![key(false,false,Modifiers::NONE)]);
+        x_drawer.stage_filter(LibraryAction::SetInstallScope(InstallScope::InstalledLocal));
+        assert!(x_drawer.handle_press(Press::X,3.0));
+        assert!(!x_drawer.draft_dirty(),"controller X retains whole-draft discard");
     }
 
     #[test]
