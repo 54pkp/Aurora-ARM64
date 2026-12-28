@@ -601,6 +601,9 @@ pub enum ForceQuitEvent {
 
 pub enum PadEvent {
     Press(Press),
+    /// Native replay chord stamped at the actual physical reader's enqueue.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    Replay(super::ReplayQueueStamp),
     /// On the same existing physical reader, not a synthetic UI release.
     ForceQuitWitness(ForceQuitEvent),
     /// Live touchpad contacts (`[left, right]` on dual-pad devices such as Steam Deck).
@@ -1668,7 +1671,17 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let active = true;
         let send = |e: PadEvent| {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let e = match e {
+                PadEvent::Press(Press::SaveClip) => {
+                    let Some(queued) = super::capture_replay_queue_stamp() else { return true; };
+                    PadEvent::Replay(queued)
+                }
+                other => other,
+            };
             let is_press = matches!(e, PadEvent::Press(_) | PadEvent::ForceQuitWitness(ForceQuitEvent::Prompt(_)));
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let is_press = is_press || matches!(e, PadEvent::Replay(_));
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             if !matches!(e, PadEvent::Connected(_)) && focus.stamp() != seen_focus {
                 return true;

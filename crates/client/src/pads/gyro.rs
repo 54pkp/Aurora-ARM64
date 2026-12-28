@@ -1060,28 +1060,59 @@ impl AimStream {
         }
     }
 
-    pub fn relative(&mut self, sample: TimedRate, trigger: GyroTriggerState) -> crate::vpad::RelativeMotion {
+    pub fn relative_batch(
+        &mut self,
+        samples: impl Iterator<Item = TimedRate>,
+        trigger: GyroTriggerState,
+    ) -> crate::vpad::RelativeMotion {
+        let mut relative = crate::vpad::RelativeMotion::default();
+        for sample in samples {
+            let (output, discontinuity) = self.relative_step(sample, trigger);
+            if discontinuity {
+                // A delivery can contain both sides of a stall. Do not
+                // forward counts accumulated before the new anchor.
+                relative = Default::default();
+            }
+            relative.accumulate(output);
+        }
+        relative
+    }
+
+    #[cfg(test)]
+    fn relative(&mut self, sample: TimedRate, trigger: GyroTriggerState) -> crate::vpad::RelativeMotion {
+        self.relative_step(sample, trigger).0
+    }
+
+    fn relative_step(
+        &mut self,
+        sample: TimedRate,
+        trigger: GyroTriggerState,
+    ) -> (crate::vpad::RelativeMotion, bool) {
         let zero = crate::vpad::RelativeMotion::default();
         if !self.begin_relative(true, trigger) {
-            return zero;
+            return (zero, true);
         }
         if sample.ns == 0 || !sample.degrees_per_second.iter().all(|v| v.is_finite()) {
             self.reset_motion();
-            return zero;
+            return (zero, true);
         }
         let previous = self.stamp;
         // Stale/replayed records cannot move or rewind this connection's clock.
         if matches!(previous, Some((clock, ns)) if clock == sample.clock && sample.ns <= ns) {
-            return zero;
+            return (zero, false);
         }
         self.stamp = Some((sample.clock, sample.ns));
-        let Some((clock, ns)) = previous else { return zero; };
-        let delta = std::time::Duration::from_nanos(
-            if clock == sample.clock { sample.ns - ns } else { 0 },
-        );
-        if delta.is_zero() || delta > std::time::Duration::from_secs_f32(MAX_DT_SECS) {
+        let Some((clock, ns)) = previous else { return (zero, false); };
+        if clock != sample.clock {
             self.remainder = [0.0; 2];
-            return zero;
+            return (zero, true);
+        }
+        let delta = std::time::Duration::from_nanos(sample.ns - ns);
+        // A fresh receipt is not proof that adjacent source timestamps are
+        // contiguous: SDL can drain both events in the same poll.
+        if delta >= super::GYRO_REPORT_MAX_AGE {
+            self.remainder = [0.0; 2];
+            return (zero, true);
         }
         match self.processor.as_ref().expect("active relative processor").step(
             sample.degrees_per_second, trigger, delta.as_secs_f32(),
@@ -1090,13 +1121,15 @@ impl AimStream {
                 let [x, y] = [dx, dy].map(f64::from);
                 self.remainder[0] += x;
                 self.remainder[1] += y;
-                let counts = self.remainder.map(|v| v.round() as i32);
+                // With ties-away, an exact half count leaves the opposite
+                // half behind, so a stationary frame emits and flips it again.
+                let counts = self.remainder.map(|v| v.round_ties_even() as i32);
                 for (remainder, count) in self.remainder.iter_mut().zip(counts) {
                     *remainder -= f64::from(count);
                 }
-                crate::vpad::RelativeMotion { dx: counts[0], dy: counts[1] }
+                (crate::vpad::RelativeMotion { dx: counts[0], dy: counts[1] }, false)
             }
-            _ => zero,
+            _ => (zero, false),
         }
     }
 }
@@ -1479,6 +1512,73 @@ mod tests {
         let mut replacement = AimStream::default();
         replacement.configure(4, Some(mouse_cfg()), GyroBias::default());
         assert!(replacement.relative(sample(820, MotionClock::Evdev(1)), input).is_empty());
+    }
+
+    #[test]
+    fn w37_mouse_half_count_is_quiet_at_calibrated_neutral_and_preserves_subcounts() {
+        let mut aim = AimStream::default();
+        let neutral = [1., -2., 0.];
+        aim.configure(42, Some(mouse_cfg()), GyroBias {
+            offset_deg_s: neutral,
+            calibrated: true,
+        });
+        let input = GyroTriggerState::default();
+        let sample = |tick, rate| motion(1 + tick * 125_000_000_u64, MotionClock::Sdl, rate);
+        assert!(aim.relative(sample(0, neutral), input).is_empty());
+        assert_eq!(aim.relative(sample(1, [13., -14., 0.]), input),
+            crate::vpad::RelativeMotion { dx: 2, dy: -2 });
+        for tick in 2..=4 {
+            assert!(aim.relative(sample(tick, neutral), input).is_empty());
+        }
+        let counts = aim.relative_batch((5..=9).map(|tick| sample(tick, [1., -4., 0.])), input);
+        assert_eq!(counts, crate::vpad::RelativeMotion { dx: 1, dy: 0 });
+    }
+
+    #[test]
+    fn w37_mode_switch_preserves_calibrated_neutral_without_replaying_mouse_fraction() {
+        let mut aim = AimStream::default();
+        let bias = GyroBias { offset_deg_s: [2., -3., 0.], calibrated: true };
+        let move_rate = [2., -11., 0.];
+        let input = GyroTriggerState::default();
+        let cfg = mouse_cfg();
+        let sample = |tick| motion(1 + tick * 50_000_000_u64, MotionClock::SdlDevice, move_rate);
+        aim.configure(42, Some(cfg), bias);
+        assert!(aim.relative(sample(0), input).is_empty());
+        assert!(aim.relative(sample(1), input).is_empty()); // 0.4 count retained
+        assert!(aim.configure(42, Some(GyroConfig { behavior: GyroBehavior::AsLeftStick, ..cfg }), bias));
+        assert_eq!(aim.gamepad(Some(bias.offset_deg_s), input),
+            Some(GyroOutput::LeftStick { x: 0., y: 0. }));
+        assert!(matches!(aim.gamepad(Some(move_rate), input), Some(GyroOutput::LeftStick { x, .. }) if x > 0.));
+        assert!(aim.relative(sample(2), input).is_empty());
+        assert!(aim.configure(42, Some(cfg), bias));
+        assert!(aim.gamepad(Some(move_rate), input).is_none());
+        assert!(aim.relative(sample(3), input).is_empty());
+        assert!(aim.relative(sample(4), input).is_empty());
+        assert_eq!(aim.relative(sample(5), input).dx, 1);
+    }
+
+    #[test]
+    fn w37_sdl_batch_drops_pre_gap_counts_and_anchors_at_freshness_limit() {
+        for clock in [MotionClock::Sdl, MotionClock::SdlDevice] {
+            for gap_ns in [150_000_000_u64, 200_000_000] {
+                let mut aim = AimStream::default();
+                aim.configure(42, Some(mouse_cfg()), GyroBias::default());
+                let input = GyroTriggerState::default();
+                let sample = |ns, speed| motion(ns, clock, [0., -speed, 0.]);
+                let restart = 51_000_000 + gap_ns;
+                // Build a fraction in a previous pass, then build a whole
+                // count before a gap in this delivery. Both must be dropped.
+                assert!(aim.relative(sample(1_000_000, 8.), input).is_empty());
+                assert!(aim.relative(sample(41_000_000, 8.), input).is_empty());
+                let delta = aim.relative_batch([
+                    sample(51_000_000, 100.),
+                    sample(restart, 100.),
+                    sample(restart + 40_000_000, 8.),
+                ].into_iter(), input);
+                assert!(delta.is_empty());
+                assert_eq!(aim.relative(sample(restart + 80_000_000, 8.), input).dx, 1);
+            }
+        }
     }
 
     #[test]
