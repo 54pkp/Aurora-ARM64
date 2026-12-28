@@ -253,6 +253,13 @@ pub(crate) struct IdleLauncherGrid {
 }
 
 impl IdleLauncherGrid {
+    pub(crate) fn from_chrome_body(body: Rect, scale: f32) -> Option<Self> {
+        let s = primitives::sanitize_scale(scale);
+        (primitives::rect_is_finite(body) && body.width() >= paint::MIN_HIT_TARGET_PX
+            && body.height() >= paint::row_height(SpMetrics::MAIN_MENU_ITEM_HEIGHT, s))
+            .then_some(Self { unit: s / 1.9, bounds: body, center_height: body.height() })
+    }
+
     pub(crate) fn responsive(full: Rect, drawer: Rect, picture_scale: f32) -> Option<Self> {
         if !primitives::rect_is_finite(full) || !primitives::rect_is_finite(drawer)
             || !picture_scale.is_finite() || picture_scale <= 0.0
@@ -672,7 +679,7 @@ pub(crate) fn draw(
     idle_grid: Option<IdleLauncherGrid>,
 ) -> (Option<MainMenuTarget>, bool) {
     draw_with_shortcut(focus, scroll, selection, scope, ui, screen, scale, extent,
-        stick_delta, stick_input, active, is_ingame_drawer, running_panel, model, None, idle_grid)
+        stick_delta, stick_input, active, is_ingame_drawer, running_panel, model, None, idle_grid, None)
 }
 
 /// Same presentation/admission as the Steam-only entry point, with an
@@ -695,15 +702,25 @@ pub(crate) fn draw_with_shortcut(
     model: &MainMenuModel,
     shortcut: Option<&MainMenuRunningShortcut>,
     idle_grid: Option<IdleLauncherGrid>,
+    chrome_body: Option<Rect>,
 ) -> (Option<MainMenuTarget>, bool) {
     // An actual Steam game takes the existing Steam-only path, even if a
     // background shortcut is still present.
     let shortcut = shortcut.filter(|_| model.running_game.is_none());
     let local_rows = shortcut.map(build_running_shortcut_rows).unwrap_or_default();
     let has_running = model.running_game.is_some() || shortcut.is_some();
-    let s = primitives::sanitize_scale(idle_grid.map_or(scale, |g| 1.9 * g.unit));
+    // A ROOT aperture comes with its own unified scale. Keep the existing
+    // responsive grid and its scaling only for other callers/surfaces.
+    let chrome_body = chrome_body.filter(|_| !is_ingame_drawer);
+    let s = primitives::sanitize_scale(if chrome_body.is_some() {
+        scale
+    } else {
+        idle_grid.map_or(scale, |g| 1.9 * g.unit)
+    });
     let mut layout = compute_main_menu_layout(screen, s, is_ingame_drawer);
-    if let Some(grid) = idle_grid {
+    if let Some(body) = chrome_body {
+        layout.bounds = body.intersect(screen);
+    } else if let Some(grid) = idle_grid {
         layout.bounds = grid.bounds;
     }
     if !primitives::rect_is_finite(layout.bounds) {
@@ -1039,6 +1056,36 @@ mod tests {
             assert!(cropped.contains_rect(grid.bounds));
             assert!(IdleLauncherGrid::responsive(full, drawer, f32::NAN).is_none());
         }
+    }
+
+    #[test]
+    fn w42_main_menu_drawer_and_focus_fit_between_the_same_root_bars() {
+        let ctx = egui::Context::default();
+        let model = sample_idle_model(MainMenuRoute::Home);
+        let full = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let s = 1.42;
+        let body = Rect::from_min_max(
+            pos2(full.left(), full.top() + chrome::header_height(full, s)),
+            pos2(full.right(), full.bottom() - chrome::standard_launcher_footer_height(full, s)),
+        );
+        let drawer = Rect::from_min_max(full.min, body.max);
+        let grid = IdleLauncherGrid::from_chrome_body(body, s).unwrap();
+        assert_eq!(grid.bounds, body);
+        let mut focus = Focus::default();
+        focus.current = Some(main_menu_item_id("home"));
+        let mut scroll = Scroller::default();
+        let mut selection = MainMenuSelection::default();
+        ctx.run_ui(egui::RawInput { screen_rect: Some(full), ..Default::default() }, |ui| {
+            focus.begin_drawer(ui, None, false, |_| false, true);
+            let result = draw_with_shortcut(&mut focus, &mut scroll, &mut selection,
+                MainMenuScope::default(), ui, drawer, s, 1.0, 0.0, false, true, false, false,
+                &model, None, Some(grid), Some(body));
+            assert_eq!(result, (None, false));
+            let (hit, _) = focus.focused().expect("painted Home hit");
+            assert!(body.contains_rect(hit));
+            assert!((hit.width() - 240.0 * s).abs() < 1e-3);
+            assert!((hit.height() - 48.0 * s).abs() < 1e-3);
+        }).textures_delta.clear();
     }
 
     #[test]

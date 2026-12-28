@@ -326,6 +326,97 @@ impl DisabledToggleRow {
     }
 }
 
+/// The passive Performance slider's reason stays readable without sharing
+/// a tight horizontal lane with the title or borrowing the active rail.
+pub(crate) struct DisabledSliderCaption {
+    s: f32,
+    pad: f32,
+    title: std::sync::Arc<egui::Galley>,
+    reason: std::sync::Arc<egui::Galley>,
+    stacked: bool,
+}
+
+impl DisabledSliderCaption {
+    pub(crate) fn measure(p: &Painter, width: f32, s: f32, title: &str, reason: &str) -> Self {
+        let s = primitives::sanitize_scale(s);
+        let pad = (16.0 * s).min(width * 0.16);
+        let text_width = (width - 2.0 * pad).max(1.0);
+        let palette = SteamSkinPalette::steam_deck_dark();
+        let title_font = w::font_semibold(16.0 * s);
+        let reason_font = w::font_medium(11.0 * s);
+        let one_title = p.layout_no_wrap(title.to_owned(), title_font.clone(), palette.text_primary);
+        let one_reason = p.layout_no_wrap(reason.to_owned(), reason_font.clone(), palette.text_secondary);
+        let stacked = one_title.size().x + 6.0 * s + one_reason.size().x > text_width;
+        let (title, reason) = if stacked {
+            (
+                wrap_performance_field(p, title, title_font, palette.text_primary, text_width),
+                wrap_performance_field(p, reason, reason_font, palette.text_secondary, text_width),
+            )
+        } else {
+            (one_title, one_reason)
+        };
+        Self { s, pad, title, reason, stacked }
+    }
+
+    fn reason_top(&self) -> f32 {
+        11.0 * self.s + self.title.size().y
+    }
+
+    fn stacked_caption_end(&self) -> f32 {
+        self.reason_top() + self.reason.size().y + 3.0 * self.s
+    }
+
+    pub(crate) fn extra_height(&self) -> f32 {
+        if !self.stacked {
+            return 0.0;
+        }
+        // With no focus halo, the existing 64/76-point passive slider starts
+        // painting after 26 points (including its largest allowed thumb).
+        // Shift it down only as far as the wrapped captions need.
+        (self.stacked_caption_end() / self.s - 26.0).ceil().max(0.0)
+    }
+
+    pub(crate) fn rail_clip(&self, row: Rect) -> Rect {
+        if !self.stacked {
+            return row;
+        }
+        Rect::from_min_max(pos2(row.left(), row.top() + self.stacked_caption_end()), row.right_bottom())
+    }
+
+    pub(crate) fn paint(&self, painter: &Painter, row: Rect, opacity: f32) {
+        let inner = Rect::from_min_max(
+            pos2(row.left() + self.pad, row.top()),
+            pos2(row.right() - self.pad, if self.stacked { self.rail_clip(row).top() } else { row.bottom() }),
+        ).intersect(painter.clip_rect());
+        if !inner.is_positive() {
+            return;
+        }
+        let palette = SteamSkinPalette::steam_deck_dark();
+        let p = painter.with_clip_rect(inner);
+        let mut dim = p.clone();
+        dim.set_opacity(opacity * 0.55);
+        let x = row.left() + self.pad;
+        let (title_at, title_align, reason_at, reason_align) = if self.stacked {
+            (
+                pos2(x, row.top() + 8.0 * self.s),
+                Align2::LEFT_TOP,
+                pos2(x, row.top() + self.reason_top()),
+                Align2::LEFT_TOP,
+            )
+        } else {
+            let y = row.top() + 20.0 * self.s;
+            (
+                pos2(x, y),
+                Align2::LEFT_CENTER,
+                pos2(row.right() - self.pad, y),
+                Align2::RIGHT_CENTER,
+            )
+        };
+        paint::line_galley(&dim, title_at, title_align, self.title.text(), self.title.clone(), palette.text_primary);
+        paint::line_galley(&p, reason_at, reason_align, self.reason.text(), self.reason.clone(), palette.text_secondary);
+    }
+}
+
 /// Performance overlay level uses a compact leading band inside its existing
 /// row. Return the *real* travel range so the host's existing touch/step gate
 /// tests the newly painted centers rather than the legacy lower rail.
@@ -708,6 +799,55 @@ mod tests {
             }
         });
         out.textures_delta.clear();
+    }
+
+    #[test]
+    fn w42_passive_slider_keeps_localized_reason_above_the_rail_without_shrinking_type() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 720.0));
+        let fixtures = [
+            (130.0, "帧率限制", "暂时无法读取实际帧率限制。请返回正在运行的游戏后重试。", true),
+            (140.0, "Limite d’images", "Impossible de lire les paramètres actuels. Revenez au jeu et réessayez.", true),
+            (145.0, "Ограничение частоты кадров", "Не удалось прочитать текущее состояние. Вернитесь в игру и повторите попытку.", true),
+            (365.0, "Scaling filter", "Unavailable", false),
+        ];
+        for s in [1.0_f32, 1.25, 1.42, 1.5] {
+            for (width, title, reason, stacked) in fixtures {
+                let ctx = egui::Context::default();
+                ui::install_fonts(&ctx);
+                let mut rail_clip = Rect::NOTHING;
+                let out = ctx.run_ui(
+                    egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                    |ui| {
+                        let caption = DisabledSliderCaption::measure(ui.painter(), width * s, s, title, reason);
+                        assert_eq!(caption.stacked, stacked);
+                        assert_eq!(caption.extra_height() > 0.0, stacked);
+                        let row = Rect::from_min_size(pos2(36.0, 52.0), vec2(width * s, (76.0 + caption.extra_height()) * s));
+                        rail_clip = caption.rail_clip(row);
+                        caption.paint(ui.painter(), row, 1.0);
+                    },
+                );
+                let find = |value| out.shapes.iter().find_map(|shape| match &shape.shape {
+                    Shape::Text(t) if t.galley.text() == value => {
+                        Some((t.galley.rect.translate(t.pos.to_vec2()), shape.clip_rect, &t.galley))
+                    }
+                    _ => None,
+                });
+                let (heading, heading_clip, heading_galley) = find(title).expect("full title");
+                let (detail, detail_clip, detail_galley) = find(reason).expect("full localized reason");
+                assert!(heading_clip.expand(0.5).contains_rect(heading));
+                assert!(detail_clip.expand(0.5).contains_rect(detail));
+                assert_eq!(heading_galley.job.sections[0].format.font_id, w::font_semibold(16.0 * s));
+                assert_eq!(detail_galley.job.sections[0].format.font_id, w::font_medium(11.0 * s));
+                if stacked {
+                    assert!(detail_galley.rows.len() > 1);
+                    assert!((heading.left() - detail.left()).abs() < 0.5);
+                    assert!(heading.bottom() < detail.top());
+                    assert!(detail.bottom() < rail_clip.top());
+                } else {
+                    assert!(heading.right() + 2.0 * s < detail.left());
+                }
+            }
+        }
     }
 
     #[test]
