@@ -83,10 +83,58 @@ pub fn parse(body: &str) -> Result<ProfileEdit, String> {
     })
 }
 
+// ProfileItem.communityitemid is the inventory instance, not item_type,
+// defid or appid. A response category confers ownership; an explicitly
+// contradictory class is not accepted (SteamDeckStartupMovie = 17).
+fn startup_movie_choice(i: &ProfileItem) -> Option<ProfileItemChoice> {
+    if i.communityitemid() == 0 || i.item_class.is_some_and(|class| class != 17) {
+        return None;
+    }
+    let app_id = i.appid();
+    let movie = model::art::startup_movie_url(app_id, i.movie_mp4())
+        .filter(|url| url.ends_with(".mp4"))
+        .or_else(|| model::art::startup_movie_url(app_id, i.movie_webm())
+            .filter(|url| url.ends_with(".webm")))?;
+    let large = model::art::startup_movie_art_url(app_id, i.image_large()).unwrap_or_default();
+    let image = model::art::startup_movie_art_url(app_id, i.image_small())
+        .unwrap_or_else(|| large.clone());
+    Some(ProfileItemChoice {
+        id: i.communityitemid(),
+        name: if i.item_title().is_empty() { i.name() } else { i.item_title() }.to_string(),
+        image, app_id, large, movie, app_name: String::new(),
+    })
+}
+
+// Retain the returned order, collapse exact repeats, and retire *all*
+// choices for a conflicting inventory ID, including a malformed repeat.
+fn startup_movies(items: &[ProfileItem]) -> Vec<ProfileItemChoice> {
+    use std::collections::{HashMap, hash_map::Entry};
+    let mut by_id = HashMap::new();
+    let mut order = Vec::new();
+    for item in items {
+        let id = item.communityitemid();
+        if id == 0 {
+            continue;
+        }
+        let choice = startup_movie_choice(item);
+        match by_id.entry(id) {
+            Entry::Vacant(e) => { order.push(id); e.insert(choice); }
+            Entry::Occupied(mut e) => {
+                if e.get() != &choice { e.insert(None); }
+            }
+        }
+    }
+    order.into_iter().filter_map(|id| by_id.remove(&id).flatten()).collect()
+}
+
 /// Your profile's editable details, privacy, owned items, themes, and featured badge.
 pub async fn load(web: &Web, conn: &Connection, language: &str) -> Result<ProfileEdit, String> {
     let body = crate::market::page(web, &format!("{COMMUNITY}/profiles/{}/edit/info", web.me)).await?;
     let mut e = parse(&body)?;
+    let startup_owner = web.me;
+    let startup_owner_matches = || startup_owner != 0
+        && conn.is_logged_on() && conn.steam_id() == startup_owner;
+    let startup_request_scoped = startup_owner_matches();
     let owned: Result<CPlayerGetProfileItemsOwnedResponse, _> = conn
         .call("Player.GetProfileItemsOwned#1", &CPlayerGetProfileItemsOwnedRequest { language: Some(language.to_string()), ..Default::default() })
         .await;
@@ -109,6 +157,10 @@ pub async fn load(web: &Web, conn: &Connection, language: &str) -> Result<Profil
         e.mini_backgrounds = list(&o.mini_profile_backgrounds);
         e.frames = list(&o.avatar_frames);
         e.animated_avatars = list(&o.animated_avatars);
+        if startup_request_scoped && startup_owner_matches() {
+            e.startup_movies = startup_movies(&o.steam_deck_startup_movies);
+            e.startup_movies_owner = startup_owner;
+        }
         // Which game each item comes from, by name.
         let mut apps: Vec<u32> = e
             .backgrounds
@@ -116,6 +168,7 @@ pub async fn load(web: &Web, conn: &Connection, language: &str) -> Result<Profil
             .chain(&e.mini_backgrounds)
             .chain(&e.frames)
             .chain(&e.animated_avatars)
+            .chain(&e.startup_movies)
             .map(|i| i.app_id)
             .filter(|a| *a != 0)
             .collect();
@@ -130,6 +183,7 @@ pub async fn load(web: &Web, conn: &Connection, language: &str) -> Result<Profil
                     .chain(e.mini_backgrounds.iter_mut())
                     .chain(e.frames.iter_mut())
                     .chain(e.animated_avatars.iter_mut())
+                    .chain(e.startup_movies.iter_mut())
                 {
                     i.app_name = names.get(&i.app_id).cloned().unwrap_or_default();
                 }
@@ -148,6 +202,13 @@ pub async fn load(web: &Web, conn: &Connection, language: &str) -> Result<Profil
         conn.call("Player.GetFavoriteBadge#1", &CPlayerGetFavoriteBadgeRequest { steamid: Some(web.me) }).await;
     if let Ok(b) = badge {
         e.favorite_badge = if b.has_favorite_badge() { b.badgeid() } else { 0 };
+    }
+    // Subsequent awaits may outlive the login; the surrounding LoginEvents
+    // gate also retires old reads before publishing to State.
+    if !startup_owner_matches() {
+        e.startup_movies.clear();
+        e.startup_movies_owner = 0;
+        e.startup_movies_epoch = 0;
     }
     Ok(e)
 }
@@ -407,6 +468,85 @@ pub fn parse_locations(v: &Value) -> Vec<(String, String)> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn w49_startup_movies_are_full_owned_distinct_and_validated() {
+        use super::*;
+        let fixture = |id, app, movie: &str| ProfileItem {
+            communityitemid: Some(id), appid: Some(app), item_class: Some(17),
+            movie_mp4: Some(movie.into()), name: Some("Fixture".into()),
+            image_small: Some(format!("items/{app}/poster.png")),
+            ..Default::default()
+        };
+        let a = fixture(90, 42, "items/42/clip.mp4");
+        let b = ProfileItem {
+            movie_webm: Some("https://shared.fastly.steamstatic.com/community_assets/images/items/42/second.webm".into()),
+            ..fixture(91, 42, "items/42/poster.png")
+        };
+        let c = fixture(92, 42, "items/42/clip.mp4");
+        let conflicting = fixture(92, 42, "items/42/conflict.mp4");
+        let bad = fixture(93, 42, "items/43/clip.mp4");
+        let small_only = ProfileItem {
+            movie_mp4_small: Some("items/42/small.mp4".into()),
+            ..fixture(94, 42, "")
+        };
+        let wrong_category = ProfileItem { item_class: Some(16), ..fixture(95, 42, "items/42/clip.mp4") };
+        let malformed_repeat = fixture(96, 42, "items/42/stable.mp4");
+        let invalid_repeat = fixture(96, 42, "https://evil.invalid/clip.mp4");
+        let items = startup_movies(&[a.clone(), b, a, c.clone(), conflicting, c,
+            bad, small_only, wrong_category, malformed_repeat, invalid_repeat,
+            fixture(0, 42, "items/42/clip.mp4")]);
+        assert_eq!(items.iter().map(|i| i.id).collect::<Vec<_>>(), [90, 91]);
+        assert!(items[0].movie.ends_with("/items/42/clip.mp4"));
+        assert!(items[1].movie.ends_with("/items/42/second.webm"));
+        assert!(items[0].image.ends_with("/items/42/poster.png"));
+        assert_eq!(items[0].app_id, 42);
+        assert_eq!(items[0].name, "Fixture");
+    }
+
+    #[test]
+    fn w49_startup_movie_owner_and_legacy_serde_are_fail_closed() {
+        use super::*;
+        let mut edit = ProfileEdit::default();
+        assert!(edit.owned_startup_movies(0).is_none());
+        assert!(edit.owned_startup_movies(11).is_none());
+        edit.startup_movies_owner = 11;
+        assert!(edit.owned_startup_movies(11).is_none());
+        edit.startup_movies_epoch = 8;
+        assert_eq!(edit.owned_startup_movies(11), Some(&[][..]));
+        assert!(edit.owned_startup_movies(22).is_none());
+        let mut old = serde_json::to_value(&edit).unwrap();
+        old.as_object_mut().unwrap().remove("startup_movies");
+        old.as_object_mut().unwrap().remove("startup_movies_owner");
+        old.as_object_mut().unwrap().remove("startup_movies_epoch");
+        let old: ProfileEdit = serde_json::from_value(old).unwrap();
+        assert!(old.startup_movies.is_empty());
+        assert_eq!(old.startup_movies_owner, 0);
+        assert_eq!(old.startup_movies_epoch, 0);
+        assert!(old.owned_startup_movies(11).is_none());
+    }
+
+    #[test]
+    fn w49_startup_movie_urls_reject_non_media_and_ambiguous_paths() {
+        use model::art::{startup_movie_url, startup_movie_art_url};
+        assert!(startup_movie_url(42, "items/42/movie.mp4").is_some());
+        assert!(startup_movie_url(42, "https://shared.akamai.steamstatic.com/community_assets/images/items/42/movie.webm").is_some());
+        for invalid in [
+            "https://shared.akamai.steamstatic.com.evil/community_assets/images/items/42/movie.webm",
+            "https://user@shared.akamai.steamstatic.com/community_assets/images/items/42/movie.webm",
+            "https://shared.akamai.steamstatic.com:443/community_assets/images/items/42/movie.webm",
+            "http://shared.akamai.steamstatic.com/community_assets/images/items/42/movie.mp4",
+            "items/42/movie.mp4?x=1", "items/42/movie.mp4#x", "items/42/movie%2emp4",
+            "items/42/../movie.mp4", "items/42/movie.png", "items/43/movie.mp4",
+            "items/42/movie.mp4/", "items/42/.mp4", "items/42/movie name.mp4",
+            "items/42/a\\movie.mp4", "file:///items/42/movie.mp4", "//items/42/movie.mp4",
+        ] {
+            assert!(startup_movie_url(42, invalid).is_none(), "{invalid}");
+        }
+        assert!(startup_movie_url(0, "items/0/movie.mp4").is_none());
+        assert!(startup_movie_art_url(42, "items/42/poster.png").is_some());
+        assert!(startup_movie_art_url(42, "items/42/movie.mp4").is_none());
+    }
+
     #[test]
     fn reads_the_edit_page() {
         let body = r#"<div id="profile_edit_config" data-profile-edit="{&quot;strPersonaName&quot;:&quot;Pal &amp; Co&quot;,&quot;strCustomURL&quot;:&quot;pal&quot;,&quot;strRealName&quot;:&quot;&quot;,&quot;strSummary&quot;:&quot;hi&quot;,&quot;LocationData&quot;:{&quot;locCountry&quot;:&quot;Kazakhstan&quot;,&quot;locCountryCode&quot;:&quot;KZ&quot;,&quot;locState&quot;:&quot;&quot;,&quot;locStateCode&quot;:&quot;&quot;,&quot;locCity&quot;:&quot;&quot;,&quot;locCityCode&quot;:0},&quot;Privacy&quot;:{&quot;PrivacySettings&quot;:{&quot;PrivacyProfile&quot;:3,&quot;PrivacyInventory&quot;:2,&quot;PrivacyInventoryGifts&quot;:1,&quot;PrivacyOwnedGames&quot;:3,&quot;PrivacyPlaytime&quot;:3,&quot;PrivacyFriendsList&quot;:3},&quot;eCommentPermission&quot;:0},&quot;ProfilePreferences&quot;:{&quot;hide_profile_awards&quot;:1},&quot;ActiveTheme&quot;:{&quot;theme_id&quot;:&quot;Summer&quot;},&quot;rgAvailableThemes&quot;:[{&quot;theme_id&quot;:&quot;Summer&quot;,&quot;title&quot;:&quot;Summer&quot;}]}"></div>"#;
