@@ -1339,6 +1339,52 @@ fn merge_mangohud_config(existing: Option<&str>, overlay: OverlayLevel, fps_limi
     tokens.join(",")
 }
 
+/// Actual Wine scaling family. Any explicit assignment/removal owns this
+/// whole route: a profile must not silently complete or replace it.
+const WINE_SCALING_KEYS: [&str; 3] = [
+    "WINE_FULLSCREEN_INTEGER_SCALING", "WINE_FULLSCREEN_FSR", "WINE_FULLSCREEN_FSR_STRENGTH",
+];
+
+/// A launch request is not a verified compositor or output receipt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScalingLaunchRoute { Default, NearestUnavailable, IntegerRequest, FsrRequest, ExternalScaler, FrameGeneration }
+
+fn scaling_launch_route(filter: ScalingFilter, framegen: bool, reserved: bool) -> ScalingLaunchRoute {
+    use ScalingLaunchRoute as Route;
+    match filter {
+        ScalingFilter::Linear => Route::Default,
+        // No verified per-game nearest launch consumer. Integer changes
+        // geometry and must never be a silent substitute for Pixel.
+        ScalingFilter::Nearest => Route::NearestUnavailable,
+        _ if framegen => Route::FrameGeneration,
+        _ if reserved => Route::ExternalScaler,
+        ScalingFilter::Integer => Route::IntegerRequest,
+        ScalingFilter::Fsr => Route::FsrRequest,
+    }
+}
+
+fn launch_options_reserve_scaler(raw: &str) -> bool {
+    let mut tokens = raw.split_whitespace().map(|s| s.trim_matches(['\'', '"']))
+        .take_while(|s| *s != "%command%");
+    while let Some(token) = tokens.next() {
+        if matches!(token, "-u" | "--unset") {
+            if tokens.next().is_some_and(|key| WINE_SCALING_KEYS.contains(&key)) { return true; }
+        } else if let Some(key) = token.strip_prefix("--unset=") {
+            if WINE_SCALING_KEYS.contains(&key) { return true; }
+        } else if let Some((key, _)) = token.split_once('=') {
+            if WINE_SCALING_KEYS.contains(&key) { return true; }
+        }
+    }
+    false
+}
+
+/// Advisory readout of known same-game launch options, not real apply proof.
+pub fn scaling_launch_route_for_options(filter: ScalingFilter, raw: Option<&str>) -> ScalingLaunchRoute {
+    let raw = raw.unwrap_or("");
+    let (lsfg, framegen, _) = inspect_launch_options(raw);
+    scaling_launch_route(filter, lsfg || framegen, launch_options_reserve_scaler(raw))
+}
+
 /// Pure translation from an active `PerformanceProfile` to MangoHud / runtime env
 /// overrides, respecting `existing_env` so Auto-HDR, Armada Control, LSFG-VK, Vela,
 /// and Odin 3 NPU Power settings are never broken or modified.
@@ -1346,13 +1392,15 @@ pub fn build_runtime_env(
     profile: &PerformanceProfile,
     existing_env: &BTreeMap<String, String>,
 ) -> BTreeMap<String, String> {
-    build_runtime_env_with_framegen(profile, existing_env, has_active_framegen(existing_env))
+    build_runtime_env_with_framegen(profile, existing_env, has_active_framegen(existing_env),
+        WINE_SCALING_KEYS.iter().any(|key| existing_env.contains_key(*key)))
 }
 
 fn build_runtime_env_with_framegen(
     profile: &PerformanceProfile,
     existing_env: &BTreeMap<String, String>,
     framegen_active: bool,
+    explicit_scaler: bool,
 ) -> BTreeMap<String, String> {
     let mut overrides = BTreeMap::new();
 
@@ -1396,49 +1444,35 @@ fn build_runtime_env_with_framegen(
         }
     }
 
-    // 4. Scaling filter (Linear is native default; Integer/Nearest/FSR defer to LSFG-VK/Vela or explicit user vars).
-    match profile.scaling_filter {
-        ScalingFilter::Linear => {}
-        ScalingFilter::Nearest => {
-            overrides.insert("AURORA_PERF_SCALING".to_owned(), "nearest".to_owned());
-            overrides.insert("AURORA_PERF_SCALING_FILTER".to_owned(), "nearest".to_owned());
-            if !existing_env.contains_key("WINE_FULLSCREEN_INTEGER_SCALING")
-                && !existing_env.contains_key("WINE_FULLSCREEN_FSR")
-                && !framegen_active
-            {
-                overrides.insert("WINE_FULLSCREEN_INTEGER_SCALING".to_owned(), "1".to_owned());
-            }
+    // 4. Preference markers are intent only. Pixel must not select Integer
+    // geometry. Existing explicit scaler/strength and framegen own their path.
+    let filter_intent = match profile.scaling_filter {
+        ScalingFilter::Linear => None,
+        ScalingFilter::Nearest => Some("nearest"),
+        ScalingFilter::Integer => Some("integer"),
+        ScalingFilter::Fsr => Some("fsr"),
+    };
+    if let Some(intent) = filter_intent {
+        overrides.insert("AURORA_PERF_SCALING".to_owned(), intent.to_owned());
+        overrides.insert("AURORA_PERF_SCALING_FILTER".to_owned(), intent.to_owned());
+    }
+    let route = scaling_launch_route(profile.scaling_filter, framegen_active, explicit_scaler);
+    match route {
+        ScalingLaunchRoute::IntegerRequest => {
+            overrides.insert("WINE_FULLSCREEN_INTEGER_SCALING".to_owned(), "1".to_owned());
         }
-        ScalingFilter::Integer => {
-            overrides.insert("AURORA_PERF_SCALING".to_owned(), "integer".to_owned());
-            overrides.insert("AURORA_PERF_SCALING_FILTER".to_owned(), "integer".to_owned());
-            if !existing_env.contains_key("WINE_FULLSCREEN_INTEGER_SCALING")
-                && !existing_env.contains_key("WINE_FULLSCREEN_FSR")
-                && !framegen_active
-            {
-                overrides.insert("WINE_FULLSCREEN_INTEGER_SCALING".to_owned(), "1".to_owned());
-            }
+        ScalingLaunchRoute::FsrRequest => {
+            overrides.insert("WINE_FULLSCREEN_FSR".to_owned(), "1".to_owned());
         }
-        ScalingFilter::Fsr => {
-            overrides.insert("AURORA_PERF_SCALING".to_owned(), "fsr".to_owned());
-            overrides.insert("AURORA_PERF_SCALING_FILTER".to_owned(), "fsr".to_owned());
-            if !existing_env.contains_key("WINE_FULLSCREEN_FSR")
-                && !existing_env.contains_key("WINE_FULLSCREEN_INTEGER_SCALING")
-                && !framegen_active
-            {
-                overrides.insert("WINE_FULLSCREEN_FSR".to_owned(), "1".to_owned());
-            }
-        }
+        _ => {}
     }
 
-    // 5. Sharpness (0-5; 0 is off/default. For FSR, map 1..=5 to WINE_FULLSCREEN_FSR_STRENGTH 4..=0).
+    // 5. 0 keeps backend default. 1..=5 maps to 4..=0 only with the actual
+    // eligible FSR launch request above. The own marker remains intent.
     let sharpness = clamp_sharpness(profile.sharpness);
     if sharpness > 0 {
         overrides.insert("AURORA_PERF_SHARPNESS".to_owned(), sharpness.to_string());
-        if profile.scaling_filter == ScalingFilter::Fsr
-            && !existing_env.contains_key("WINE_FULLSCREEN_FSR_STRENGTH")
-            && !framegen_active
-        {
+        if route == ScalingLaunchRoute::FsrRequest {
             overrides.insert(
                 "WINE_FULLSCREEN_FSR_STRENGTH".to_owned(),
                 (MAX_SHARPNESS - sharpness).to_string(),
@@ -1695,7 +1729,11 @@ pub fn apply_profile_to_command_with(
     let baseline = RuntimeEnvBaseline::from(effective_command_env(cmd, base_env));
     let existing = &baseline.0;
     let framegen_active = has_active_framegen(existing) || command_has_framegen_wrapper(cmd);
-    let overrides = build_runtime_env_with_framegen(profile, existing, framegen_active);
+    // Explicit removals, inherited/command values and real env-wrapper
+    // operands reserve the family. An unset is not permission to reinsert.
+    let explicit_scaler = WINE_SCALING_KEYS.iter().any(|key|
+        user_reserves_display_hint(cmd, base_env, key));
+    let overrides = build_runtime_env_with_framegen(profile, existing, framegen_active, explicit_scaler);
 
     // Always clear any managed AURORA_PERF_* marker that is not active for this
     // launch so resetting/disabling a setting never leaves stale vars behind.
@@ -2187,7 +2225,10 @@ mod tests {
         assert_eq!(envs.get("MANGOHUD").and_then(|v| v.as_deref()), Some("1"));
         assert_eq!(envs.get("MANGOHUD_CONFIG").and_then(|v| v.as_deref()), Some("fps_only,fps_limit=30"));
         assert_eq!(envs.get("MESA_VK_WSI_PRESENT_MODE").and_then(|v| v.as_deref()), Some("immediate"));
-        assert_eq!(envs.get("WINE_FULLSCREEN_INTEGER_SCALING").and_then(|v| v.as_deref()), Some("1"));
+        // Pixel selection is not Integer geometry or an FSR receipt.
+        assert!(!envs.contains_key("WINE_FULLSCREEN_INTEGER_SCALING"));
+        assert!(!envs.contains_key("WINE_FULLSCREEN_FSR"));
+        assert!(!envs.contains_key("WINE_FULLSCREEN_FSR_STRENGTH"));
 
         let preload = envs.get("LD_PRELOAD").and_then(|v| v.as_deref()).unwrap();
         assert!(preload.starts_with("/existing/preload.so:"), "{preload}");
@@ -2430,6 +2471,88 @@ mod tests {
         assert_eq!(plain_envs.get("MESA_VK_WSI_PRESENT_MODE").and_then(|v| v.as_deref()), Some("immediate"));
         assert_eq!(plain_envs.get("WINE_FULLSCREEN_FSR").and_then(|v| v.as_deref()), Some("1"));
         assert_eq!(plain_envs.get("WINE_FULLSCREEN_FSR_STRENGTH").and_then(|v| v.as_deref()), Some("2"));
+    }
+
+    #[test]
+    fn w24_scaling_launch_matrix_uses_only_distinct_supported_requests() {
+        for filter in ScalingFilter::ALL {
+            for sharpness in 0..=MAX_SHARPNESS {
+                let profile = PerformanceProfile { scaling_filter: filter, sharpness, ..Default::default() };
+                let plain = build_runtime_env(&profile, &BTreeMap::new());
+                assert_eq!(plain.get("WINE_FULLSCREEN_INTEGER_SCALING").map(String::as_str),
+                    (filter == ScalingFilter::Integer).then_some("1"));
+                assert_eq!(plain.get("WINE_FULLSCREEN_FSR").map(String::as_str),
+                    (filter == ScalingFilter::Fsr).then_some("1"));
+                let expected = (filter == ScalingFilter::Fsr && sharpness > 0)
+                    .then(|| (MAX_SHARPNESS - sharpness).to_string());
+                assert_eq!(plain.get("WINE_FULLSCREEN_FSR_STRENGTH"), expected.as_ref());
+                if filter == ScalingFilter::Nearest {
+                    assert_eq!(plain.get("AURORA_PERF_SCALING_FILTER").map(String::as_str), Some("nearest"));
+                }
+                for key in WINE_SCALING_KEYS {
+                    for value in ["0", "1", "5", "custom"] {
+                        let base = BTreeMap::from([(key.to_owned(), value.to_owned())]);
+                        let overrides = build_runtime_env(&profile, &base);
+                        assert!(WINE_SCALING_KEYS.iter().all(|k| !overrides.contains_key(*k)));
+                        assert_eq!(merge_runtime_env(&profile, &base).get(key), base.get(key));
+                    }
+                }
+                for external in [BTreeMap::from([("ENABLE_LSFG_VK".to_owned(), "1".to_owned())]),
+                    BTreeMap::from([("ENABLE_VELA".to_owned(), "1".to_owned())])] {
+                    let overrides = build_runtime_env(&profile, &external);
+                    assert!(WINE_SCALING_KEYS.iter().all(|k| !overrides.contains_key(*k)));
+                    for key in external.keys() { assert_eq!(merge_runtime_env(&profile, &external).get(key), external.get(key)); }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w24_scaler_command_assignments_removals_and_wrapper_operands_are_not_overwritten() {
+        for filter in [ScalingFilter::Nearest, ScalingFilter::Integer, ScalingFilter::Fsr] {
+            let profile = PerformanceProfile { scaling_filter: filter, sharpness: 5, ..Default::default() };
+            for key in WINE_SCALING_KEYS {
+                let mut explicit = Command::new("not-run");
+                explicit.env(key, "0");
+                apply_profile_to_command_with(&mut explicit, &profile, &BTreeMap::new(), &[], None);
+                let env = cmd_env_map(&explicit);
+                assert_eq!(env.get(key).and_then(|v| v.as_deref()), Some("0"));
+                assert!(WINE_SCALING_KEYS.iter().filter(|k| **k != key).all(|k| !env.contains_key(*k)));
+                let mut unset = Command::new("not-run");
+                unset.env_remove(key);
+                apply_profile_to_command_with(&mut unset, &profile, &BTreeMap::new(), &[], None);
+                assert_eq!(cmd_env_map(&unset).get(key), Some(&None));
+                assert!(WINE_SCALING_KEYS.iter().filter(|k| **k != key).all(|k| !cmd_env_map(&unset).contains_key(*k)));
+                let mut wrapper = Command::new("systemd-run");
+                wrapper.args(["--scope", "--", "env", "-u", key, "not-run"]);
+                apply_profile_to_command_with(&mut wrapper, &profile, &BTreeMap::new(), &[], None);
+                assert!(WINE_SCALING_KEYS.iter().all(|k| !cmd_env_map(&wrapper).contains_key(*k)));
+                let mut assignment = Command::new("env");
+                assignment.arg(format!("{key}=0")).arg("not-run");
+                apply_profile_to_command_with(&mut assignment, &profile, &BTreeMap::new(), &[], None);
+                assert!(WINE_SCALING_KEYS.iter().all(|k| !cmd_env_map(&assignment).contains_key(*k)));
+            }
+        }
+        let mut arg = Command::new("not-run");
+        arg.arg("WINE_FULLSCREEN_FSR=ordinary-game-argument");
+        let profile = PerformanceProfile { scaling_filter: ScalingFilter::Fsr, sharpness: 5, ..Default::default() };
+        apply_profile_to_command_with(&mut arg, &profile, &BTreeMap::new(), &[], None);
+        assert_eq!(cmd_env_map(&arg)["WINE_FULLSCREEN_FSR"].as_deref(), Some("1"));
+        assert_eq!(cmd_env_map(&arg)["WINE_FULLSCREEN_FSR_STRENGTH"].as_deref(), Some("0"));
+    }
+
+    #[test]
+    fn w24_scaling_launch_options_projection_respects_ownership_without_claiming_readback() {
+        use ScalingLaunchRoute::*;
+        assert_eq!(scaling_launch_route_for_options(ScalingFilter::Nearest, None), NearestUnavailable);
+        assert_eq!(scaling_launch_route_for_options(ScalingFilter::Integer, None), IntegerRequest);
+        assert_eq!(scaling_launch_route_for_options(ScalingFilter::Fsr, None), FsrRequest);
+        for raw in ["WINE_FULLSCREEN_FSR=0 %command%", "env -u WINE_FULLSCREEN_INTEGER_SCALING %command%",
+            "WINE_FULLSCREEN_FSR_STRENGTH=5 %command%"] {
+            assert_eq!(scaling_launch_route_for_options(ScalingFilter::Fsr, Some(raw)), ExternalScaler);
+        }
+        assert_eq!(scaling_launch_route_for_options(ScalingFilter::Fsr, Some("lsfg-vk %command%")), FrameGeneration);
+        assert_eq!(scaling_launch_route_for_options(ScalingFilter::Fsr, Some("%command% WINE_FULLSCREEN_FSR=0")), FsrRequest);
     }
 
     #[test]
