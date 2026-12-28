@@ -179,6 +179,82 @@ pub(crate) enum QuickSettingsSectionIntent {
     ToggleAutoScaleUi,
 }
 
+/// Build the switch from native radio readback, never AP association or an
+/// optimistic requested value. Renderer and dispatcher use the same gate.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WifiRadioView {
+    readback: Option<bool>,
+    block: Option<WifiRadioBlock>,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WifiRadioBlock { Unavailable, Busy, Airplane, RemoteSession }
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl WifiRadioView {
+    pub(crate) fn from_readback(
+        radio: Option<bool>, airplane: Option<bool>, unavailable: bool, pending: bool,
+        remote: bool,
+    ) -> Self {
+        use WifiRadioBlock::*;
+        let block = if unavailable || radio.is_none() || airplane.is_none() { Some(Unavailable) }
+            else if pending { Some(Busy) }
+            else if airplane == Some(true) { Some(Airplane) }
+            else if remote && radio == Some(true) { Some(RemoteSession) }
+            else { None };
+        Self { readback: radio, block }
+    }
+
+    pub(crate) fn enabled(self) -> bool {
+        self.readback == Some(true)
+    }
+
+    pub(crate) fn target(self) -> Option<bool> {
+        self.block.is_none().then(|| self.readback.map(|enabled| !enabled)).flatten()
+    }
+
+    pub(crate) fn disabled_reason(self) -> Option<&'static str> {
+        Some(match self.block? {
+            WifiRadioBlock::Unavailable => t!("Unavailable"),
+            WifiRadioBlock::Busy => t!("Busy"),
+            WifiRadioBlock::Airplane => t!("Airplane mode"),
+            WifiRadioBlock::RemoteSession => t!("Permission denied"),
+        })
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w18_qam_wifi_uses_radio_not_ap_and_waits_for_real_readback() {
+    let snapshot = |radio, airplane, unavailable, pending, remote| {
+        WifiRadioView::from_readback(radio, airplane, unavailable, pending, remote)
+    };
+    let on = snapshot(Some(true), Some(false), false, false, false);
+    assert!(on.enabled());
+    assert_eq!(on.target(), Some(false));
+    for (radio, airplane, unavailable, pending, remote, reason) in [
+        (Some(true), Some(false), false, true, false, WifiRadioBlock::Busy),
+        (Some(true), Some(false), false, false, true, WifiRadioBlock::RemoteSession),
+        (Some(false), Some(true), false, false, false, WifiRadioBlock::Airplane),
+        (None, Some(false), false, false, false, WifiRadioBlock::Unavailable),
+        (Some(false), None, false, false, false, WifiRadioBlock::Unavailable),
+        (Some(false), Some(false), true, false, false, WifiRadioBlock::Unavailable),
+    ] {
+        let view = snapshot(radio, airplane, unavailable, pending, remote);
+        assert_eq!(view.enabled(), radio == Some(true));
+        assert_eq!(view.block, Some(reason));
+        assert_eq!(view.target(), None);
+        assert!(view.disabled_reason().is_some());
+    }
+    // The old confirmed On still paints throughout a pending Off. A rejection
+    // leaves the same state; only a new real Off can switch the painted value.
+    assert!(snapshot(Some(true), Some(false), false, true, false).enabled());
+    assert_eq!(snapshot(Some(true), Some(false), false, false, false), on);
+    assert_eq!(snapshot(Some(false), Some(false), false, false, true).target(), Some(true));
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct QuickSettingsAvailability {
     pub airplane_disabled: Option<&'static str>,

@@ -223,6 +223,7 @@
             visit.observe(now, frame);
         }
     }
+    #[cfg(test)]
     fn has_exact_base_manifest(depots: &[model::DepotInfo], branch: &str) -> bool {
         depots.iter().any(|depot| {
             depot.dlc_app.is_none() && !depot.shared_install && !depot.low_violence
@@ -232,6 +233,67 @@
                 && depot.manifests.iter().any(|(name, gid, _)| name == branch && *gid != 0)
         })
     }
+
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum PublicBetaHold {
+        Offline,
+        Busy,
+        Metadata,
+        ManifestMissing,
+        ManifestZero,
+    }
+
+    fn public_beta_manifest<'a>(
+        owned: &'a model::OwnedApp,
+        app: model::AppId,
+        branch: &str,
+    ) -> Result<(&'a model::Branch, Vec<(u32, u64, u64)>), PublicBetaHold> {
+        let mut matches = owned.branches.iter().filter(|b| b.name == branch);
+        let target = matches.next().filter(|b| !b.password && b.build_id != 0
+            && !b.name.is_empty() && b.name.trim() == b.name);
+        let target = target.filter(|_| owned.app_id == app && !owned.is_dlc()
+            && matches.next().is_none()).ok_or(PublicBetaHold::Metadata)?;
+        let mut exact = Vec::new();
+        let mut zero = false;
+        for depot in owned.depots.iter().filter(|d| d.dlc_app.is_none() && !d.shared_install
+            && !d.low_violence && d.is_global_realm()) {
+            // Never use DepotInfo::manifest here: it falls back to public.
+            let mut entries = depot.manifests.iter().filter(|m| m.0 == branch);
+            if let Some((_, gid, bytes)) = entries.next() {
+                if entries.next().is_some() { return Err(PublicBetaHold::Metadata); }
+                if *gid == 0 { zero = true; }
+                else { exact.push((depot.id, *gid, *bytes)); }
+            }
+        }
+        if zero { return Err(PublicBetaHold::ManifestZero); }
+        if exact.is_empty() { return Err(PublicBetaHold::ManifestMissing); }
+        exact.sort_unstable();
+        Ok((target, exact))
+    }
+
+    #[derive(Clone, Copy)]
+    struct PublicBetaReview {
+        signature: Id,
+        opened_frame: u64,
+    }
+
+    // A receipt is for this exact frozen preview and this exact copy/visit, not
+    // for a previously selected name. None is a change, not a recoverable click.
+    fn public_beta_still_current(
+        frozen: &manage::BetaSwitchPreview,
+        receipt: Option<PublicBetaReview>,
+        live: Option<(&manage::BetaSwitchPreview, Id)>,
+    ) -> bool {
+        receipt.zip(live).is_some_and(|(receipt, (preview, scope))| {
+            receipt.signature == scope && frozen == preview
+        })
+    }
+
+    fn public_beta_can_send(current: bool, confirmed: bool, cancelled: bool, fresh: bool) -> bool {
+        current && confirmed && !cancelled && fresh
+    }
+
 
     fn retire_unpainted(slot: &mut Option<Visit>, pass: u64, focused: bool) {
         if !focused || slot.as_ref().is_some_and(|visit| visit.last_pass != pass) {
@@ -255,6 +317,64 @@
             assert!(has_exact_base_manifest(std::slice::from_ref(&depot), "branch"));
             depot.dlc_app = Some(63);
             assert!(!has_exact_base_manifest(&[depot], "branch"));
+
+
+            // W18 public branch: a public fallback, a DLC and exact gid=0 do
+            // not grant permission to switch. The first eligible copy/build
+            // needs a fresh review; no stale, canceled or offline dispatch.
+            let mut owned = model::OwnedApp {
+                app_id: 7,
+                branches: vec![model::Branch {
+                    name: "preview".into(), build_id: 100, ..Default::default()
+                }],
+                depots: vec![
+                    model::DepotInfo { id: 11, manifests: vec![("public".into(), 3, 45)], ..Default::default() },
+                    model::DepotInfo { id: 22, dlc_app: Some(2),
+                        manifests: vec![("preview".into(), 4, 46)], ..Default::default() },
+                ],
+                ..Default::default()
+            };
+            assert!(matches!(public_beta_manifest(&owned, 7, "preview"), Err(PublicBetaHold::ManifestMissing)));
+            owned.depots[0].manifests.push(("preview".into(), 0, 45));
+            assert!(matches!(public_beta_manifest(&owned, 7, "preview"), Err(PublicBetaHold::ManifestZero)));
+            owned.depots[0].manifests[1].1 = 31;
+            assert_eq!(public_beta_manifest(&owned, 7, "preview").unwrap().1, vec![(11, 31, 45)]);
+
+            let first = manage::BetaSwitchPreview {
+                app_id: 7, from_branch: "public".into(), from_build: 99,
+                to_branch: "preview".into(), to_build: 100, to_description: String::new(),
+                target_path: "fixture/original-copy/game".into(), current_bytes: 9, estimated_target_bytes: 45,
+            };
+            let scope = Id::new("fixture-original-library");
+            let ticket = Some(PublicBetaReview { signature: scope, opened_frame: 1 });
+            assert!(!public_beta_still_current(&first, None, Some((&first, scope))));
+            assert!(public_beta_still_current(&first, ticket, Some((&first, scope))));
+            owned.branches[0].build_id = 101;
+            let mut latest = first.clone();
+            latest.to_build = public_beta_manifest(&owned, 7, "preview").unwrap().0.build_id;
+            assert!(!public_beta_still_current(&first, ticket, Some((&latest, scope))));
+            latest.to_build = first.to_build;
+            latest.target_path = "fixture/replaced-path/game".into();
+            assert!(!public_beta_still_current(&first, ticket, Some((&latest, scope))));
+            assert!(!public_beta_still_current(&first, ticket, Some((&first, Id::new("fixture-copy-2")))));
+            assert!(!public_beta_still_current(&first, ticket, None)); // Offline, missing branch, gone copy.
+            owned.branches[0].password = true;
+            assert!(matches!(public_beta_manifest(&owned, 7, "preview"), Err(PublicBetaHold::Metadata)));
+            assert!(!public_beta_can_send(true, true, true, true)); // Touch Cancel wins.
+            assert!(!public_beta_can_send(false, true, false, true)); // B has retired the receipt.
+            assert!(!public_beta_can_send(true, true, false, false)); // Opener edge is not new consent.
+            assert!(public_beta_can_send(true, true, false, true));
+            // A down/up that crossed a disabled state or changed scope is
+            // not a new review edge. Exercise the same guard the UI uses.
+            let mut input = CompleteRowInput::default();
+            assert!(!input.observe(None, 1, true, true, false, false));
+            assert!(!input.observe(Some(scope), 2, false, false, true, false));
+            let _ = input.observe(Some(scope), 3, false, false, false, false);
+            assert!(!input.pointer_press);
+            assert!(input.observe(Some(scope), 4, true, true, false, false));
+            assert!(input.pointer_press);
+            assert!(!input.observe(None, 5, false, false, true, false));
+            assert!(!input.pointer_press);
 
             let scope: Scope = (1, 2, 3, 4, 5);
             let now = Instant::now();
@@ -441,265 +561,293 @@
                 y = hdr.bottom() + 4.0 * s;
             }
 
-            if let Some(o) = &owned {
-                let installed_branch =
-                    crate::builtin::library::display_branch("", &bp.manage.installed_build.1);
-                let chosen =
-                    crate::builtin::library::display_branch(&snap.branch, installed_branch);
-                let mut public_branches = manage::version_rows(&o.branches, installed_branch, chosen);
-                sort_public_versions(&mut public_branches);
-                if public_branches.is_empty() {
-                    if odin_body {
-                        paint_properties_card_info(
-                            ui, Rect::from_min_size(pos2(left, y), vec2(width, card_single_h)),
-                            clip, t!("Versions & betas"), t!("None (default version)"), s,
-                        );
-                        y += card_single_h + card_gap;
-                    } else {
-                        primitives::sp_row_info(
-                            ui.painter(),
-                            Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
-                            t!("Versions & betas"),
-                            t!("None (default version)"),
-                            s,
-                        );
-                        y += row_h;
-                    }
-                } else {
-                    let switch = (chosen != installed_branch && has_exact_base_manifest(&o.depots, chosen))
-                        .then(|| {
-                            manage::switch_id(id, &bp.manage.installed_build, chosen, &public_branches)
-                        })
-                        .flatten();
-                    let installed_branch = installed_branch.to_owned();
-                    let chosen = chosen.to_owned();
-                    let mut picked = false;
-                    if let Some(fields) = wide_fields {
-                        wide_version_header(ui, clip, left, width, fields);
-                        y = fields.versions_start();
-                    }
-                    for (index, &branch) in public_branches.iter().enumerate() {
-                        let label = if branch.name == "public" {
-                            t!("None (default version)").to_string()
-                        } else if !branch.description.is_empty() {
-                            format!("{} · {}", branch.name, branch.description)
-                        } else {
-                            branch.name.clone()
-                        };
-                        let selected = chosen == branch.name;
-                        let status = if installed.is_some()
-                            && bp.manage.installed_build.0 != 0
-                            && branch.name == installed_branch
-                        {
-                            Some(t!("Installed"))
-                        } else if selected {
-                            Some(t!("Selected"))
-                        } else {
-                            None
-                        };
-                        let branch_id = Id::unique(("bp-manage-beta", id, &branch.name));
-                        let height = wide_fields.map_or(if odin_body { card_detail_h } else { row_h }, |fields| fields.version_height(index, hit_floor));
-                        let rect = Rect::from_min_size(pos2(left, y), vec2(width, height));
-                        let activated = if let Some(fields) = wide_fields {
-                            wide_version_row(ui, &mut bp.focus, branch_id, rect, clip, branch,
-                                status, selected, index, fields.unit)
-                        } else if odin_body {
-                            paint_properties_card_action(ui, &mut bp.focus, branch_id, rect,
-                                clip, &label, None, status, false, s)
-                        } else {
-                            primitives::sp_row_action(ui, &mut bp.focus, branch_id, rect,
-                                clip, &label, None, status, false, s).activated
-                        };
-                        if !private_blocks_mutation && activated
-                            && !picked
-                            && (!client::STANDALONE_ARM || (!bp.focus.moved && !bp.launch_dialog))
-                        {
-                            picked = true;
-                            let target = branch.name.clone();
-                            with_library(f.app, f.actions, |lib, _| lib.set_game_branch(id, target));
+
+    let installed_branch =
+        crate::builtin::library::display_branch("", &bp.manage.installed_build.1).to_owned();
+    let chosen = crate::builtin::library::display_branch(&snap.branch, &installed_branch).to_owned();
+    let mut public_branches = owned.as_ref()
+        .map(|o| manage::version_rows(&o.branches, &installed_branch, &chosen))
+        .unwrap_or_default();
+    sort_public_versions(&mut public_branches);
+
+    let review_key = Id::new(("w18-public-beta-review", viewport_id, id));
+    let visit = (bp.page_since.to_bits(), bp.page_focus_epoch);
+    let note_key = review_key.with("changed");
+    let fence_key = review_key.with("fence");
+    let receipt = ui.ctx().data(|d| d.get_temp::<PublicBetaReview>(review_key));
+    let touch_cancel = ui.input(|input| input.events.iter().any(|event| {
+        matches!(event, egui::Event::Touch { phase: egui::TouchPhase::Cancel, .. })
+    }));
+    let live_owner = properties_owner.filter(|owner| *owner == state.steam_id
+        && state.launch_epoch != 0 && state.phase == client::state::Phase::LoggedIn);
+    let visibility_ok = property_view_clear(bp, ui, id,
+        bp.manage.confirm_uninstall || bp.manage.cleanup_plan.is_some() || bp.manage.dlc_plan.is_some());
+    let switch_id = installed.as_ref().filter(|_| chosen != installed_branch).map(|g| {
+        manage::switch_id(id, &bp.manage.installed_build, &chosen, &public_branches)
+            .unwrap_or_else(|| Id::unique(("w18-unavailable-switch", id, &chosen)))
+            .with((&g.library, &g.install_dir))
+    });
+    let online = state.online();
+    let login_epoch = state.launch_epoch;
+    let exiting = f.app.exiting;
+    let current_review = |bp: &BigPicture| {
+        if offline_apply || !online { return Err(PublicBetaHold::Offline); }
+        if defer_copy || blocked_by_game || !public_switch_allowed || !visibility_ok
+            || bp.in_game() || exiting
+        {
+            return Err(PublicBetaHold::Busy);
+        }
+        let g = installed.as_ref().filter(|g| g.app_id == id).ok_or(PublicBetaHold::Metadata)?;
+        let owner = live_owner.filter(|_| has_manage_snapshot && bp.manage.installed_build.0 != 0).ok_or(PublicBetaHold::Metadata)?;
+        let o = owned.as_ref().ok_or(PublicBetaHold::Metadata)?;
+        let (target, exact) = public_beta_manifest(o, id, &chosen)?;
+        let mut preview = manage::build_beta_switch_preview(
+            id, o, &installed_branch, bp.manage.installed_build.0,
+            &chosen, g, &bp.manage.installed_depots,
+        ).filter(|preview| preview.to_build == target.build_id).ok_or(PublicBetaHold::Metadata)?;
+        // The review may quote only known exact manifests, never public data
+        // for a branch with a missing target. The worker still revalidates.
+        preview.estimated_target_bytes = exact.iter()
+            .fold(0u64, |sum, (_, _, bytes)| sum.saturating_add(*bytes));
+        let signature = Id::new((owner, login_epoch, visit, id, &g.library, &g.install_dir,
+            g.last_updated, &bp.manage.installed_build, target.build_id, target.updated, exact));
+        Ok((preview, signature))
+    };
+    let candidate = switch_id.map(|_| current_review(bp));
+    let live = candidate.as_ref().and_then(|c| c.as_ref().ok());
+    let ready_switch = switch_id.filter(|_| live.is_some());
+    let same_branch = public_branches.iter().find(|branch| branch.name == chosen)
+        .map(|branch| Id::unique(("bp-manage-beta", id, &branch.name)));
+    let cancel_id = Id::unique(("bp-manage-beta-cancel", id));
+    let focus_return = ready_switch.or(same_branch).unwrap_or(GamePropertiesTab::Betas.id());
+    let frozen = bp.manage.beta_preview.clone();
+    let review_current = frozen.as_ref().is_some_and(|preview| {
+        public_beta_still_current(preview, receipt, live.map(|(preview, scope)| (preview, *scope)))
+    });
+    let invalid = frozen.is_some() && !review_current;
+    let retire_preview = (frozen.is_some() && (invalid || touch_cancel))
+        || (frozen.is_none() && receipt.is_some()); // physical B resolved it upstream
+    if retire_preview {
+        if frozen.is_some() {
+            bp.manage.cancel_inline_confirm(&mut bp.focus);
+        }
+        bp.focus.take_press();
+        bp.focus.moved = true;
+        bp.focus.current = Some(focus_return);
+        bp.preferred = Some(focus_return);
+        pending_focus = (focus_return != GamePropertiesTab::Betas.id()).then_some(focus_return);
+        ui.ctx().data_mut(|d| {
+            d.remove::<PublicBetaReview>(review_key);
+            d.insert_temp(fence_key, frame);
+            if invalid { d.insert_temp(note_key, visit); }
+        });
+        ui.ctx().request_repaint();
+    }
+    // An old selectable switch is not part of today's focus graph at all.
+    let previous_key = review_key.with("focusable-opener");
+    let previous_switch = ui.ctx().data_mut(|d| {
+        let old = d.get_temp::<Id>(previous_key);
+        if let Some(new) = ready_switch { d.insert_temp(previous_key, new); }
+        else { d.remove::<Id>(previous_key); }
+        old
+    });
+    if let Some(old) = previous_switch.filter(|old| Some(*old) != ready_switch) {
+        if pending_focus == Some(old) { pending_focus = Some(focus_return); }
+        if bp.preferred == Some(old) { bp.preferred = Some(focus_return); }
+        if bp.focus.current == Some(old) {
+            bp.focus.take_press();
+            bp.focus.moved = true;
+            bp.focus.current = Some(focus_return);
+        }
+    }
+    let no_reuse = touch_cancel || retire_preview
+        || ui.ctx().data(|d| d.get_temp::<u64>(fence_key)) == Some(frame);
+
+    if public_branches.is_empty() {
+        if odin_body {
+            paint_properties_card_info(
+                ui, Rect::from_min_size(pos2(left, y), vec2(width, card_single_h)),
+                clip, t!("Versions & betas"), t!("None (default version)"), s,
+            );
+            y += card_single_h + card_gap;
+        } else {
+            primitives::sp_row_info(
+                ui.painter(), Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
+                t!("Versions & betas"), t!("None (default version)"), s,
+            );
+            y += row_h;
+        }
+    } else if let Some(fields) = wide_fields {
+        wide_version_header(ui, clip, left, width, fields);
+        y = fields.versions_start();
+    }
+    let mut picked = false;
+    for (index, &branch) in public_branches.iter().enumerate() {
+        let label = if branch.name == "public" {
+            t!("None (default version)").to_string()
+        } else if !branch.description.is_empty() {
+            format!("{} · {}", branch.name, branch.description)
+        } else {
+            branch.name.clone()
+        };
+        let selected = chosen == branch.name;
+        let status = if installed.is_some() && bp.manage.installed_build.0 != 0
+            && branch.name == installed_branch
+        {
+            Some(t!("Installed"))
+        } else if selected { Some(t!("Selected")) }
+        else { None };
+        let branch_id = Id::unique(("bp-manage-beta", id, &branch.name));
+        manage::apply_uninstall_focus(&mut pending_focus, branch_id, &mut bp.preferred, &mut bp.focus.current);
+        let height = wide_fields.map_or(if odin_body { card_detail_h } else { row_h },
+            |fields| fields.version_height(index, hit_floor));
+        let rect = Rect::from_min_size(pos2(left, y), vec2(width, height));
+        let activated = if let Some(fields) = wide_fields {
+            wide_version_row(ui, &mut bp.focus, branch_id, rect, clip, branch,
+                status, selected, index, fields.unit)
+        } else if odin_body {
+            paint_properties_card_action(ui, &mut bp.focus, branch_id, rect,
+                clip, &label, None, status, false, s)
+        } else {
+            primitives::sp_row_action(ui, &mut bp.focus, branch_id, rect,
+                clip, &label, None, status, false, s).activated
+        };
+        if !private_blocks_mutation && !no_reuse && activated && !picked
+            && (!client::STANDALONE_ARM || (!bp.focus.moved && !bp.launch_dialog))
+        {
+            picked = true;
+            let target = branch.name.clone();
+            with_library(f.app, f.actions, |lib, _| lib.set_game_branch(id, target));
+        }
+        y += height + if wide_fields.is_none() && odin_body { card_gap } else { 0.0 };
+    }
+
+    let action_label = t!("Switch now");
+    if let Some(switch) = switch_id {
+        y += 10.0 * s;
+        if let (Some(preview), Some(receipt), Some((_, scope))) = (&frozen, receipt, live)
+            && !retire_preview
+        {
+            let detail = format!("{} · {} (#{}) → {} (#{}) · {}: {} · {}",
+                t!("Confirm branch switch (preview)"), preview.from_branch, preview.from_build,
+                preview.to_branch, preview.to_build, t!("Target path"), preview.target_path.display(),
+                t!("Cancel touches zero files. Switching branches never touches saves, shared runtimes, or other games."));
+            let callout = Rect::from_min_size(pos2(left, y), vec2(width, 76.0 * s));
+            primitives::sp_warning_callout(ui.painter(), callout, &detail, false, s);
+            y = callout.bottom() + 10.0 * s;
+
+            bp.preferred = Some(cancel_id);
+            manage::apply_uninstall_focus(&mut pending_focus, cancel_id, &mut bp.preferred, &mut bp.focus.current);
+            let btn_w = ((width - 12.0 * s) * 0.5).min(240.0 * s);
+            let btn_h = paint::row_height(48.0, s);
+            let cancel_rect = Rect::from_min_size(pos2(left, y), vec2(btn_w, btn_h));
+            let confirm_rect = Rect::from_min_size(pos2(cancel_rect.right() + 12.0 * s, y), vec2(btn_w, btn_h));
+            let cancel = primitives::sp_button(
+                ui, &mut bp.focus, cancel_id, cancel_rect, clip, Some(icons::X),
+                t!("Cancel"), SpButtonKind::Neutral, None, s,
+            ).activated;
+            let confirm_id = switch.with("confirm");
+            let fresh = frame > receipt.opened_frame && ui.ctx().current_pass_index() == 0
+                && !ui.ctx().will_discard() && !no_reuse;
+            let confirmed = guarded_complete_property_row(
+                ui, &mut bp.focus, confirm_id, confirm_rect, clip,
+                (fresh && !cancel && !picked).then_some(scope.with(receipt.opened_frame)),
+                |ui, focus| primitives::sp_button(ui, focus, confirm_id, confirm_rect, clip,
+                    Some(icons::DOWNLOAD), action_label, SpButtonKind::InstallBlue, None, s).activated,
+            );
+            if cancel || picked || confirmed {
+                // Rebuild from live public metadata at the confirmation edge, even
+                // when the rendered review appeared current. No private grant is
+                // a source for this transaction.
+                let latest = confirmed.then(|| current_review(bp)).and_then(Result::ok);
+                let matches = public_beta_still_current(
+                    preview, Some(receipt), latest.as_ref().map(|(p, scope)| (p, *scope)),
+                );
+                bp.manage.cancel_inline_confirm(&mut bp.focus);
+                bp.focus.take_press();
+                bp.focus.moved = true;
+                bp.focus.current = Some(focus_return);
+                bp.preferred = Some(focus_return);
+                pending_focus = (focus_return != GamePropertiesTab::Betas.id()).then_some(focus_return);
+                let mut dispatched = false;
+                if public_beta_can_send(matches, confirmed, cancel || picked, fresh)
+                    && let Some(g) = &installed
+                {
+                    dispatched = with_library(f.app, f.actions, |lib, cx| {
+                        // A changed preference must not borrow approval for this
+                        // preview, even if the worker would accept the new target.
+                        let branch = lib.game_manage_snapshot(id).branch;
+                        if crate::builtin::library::display_branch(&branch, &installed_branch) != chosen {
+                            return false;
                         }
-                        y += height + if wide_fields.is_none() && odin_body { card_gap } else { 0.0 };
-                    }
-
-                    if let (Some(g), Some(switch)) = (&installed, switch) {
-                        let switch_btn_id = switch.with((&g.library, &g.install_dir));
-                        let preview_active = bp.manage.beta_preview.as_ref().is_some_and(|p| {
-                            p.app_id == id
-                                && p.to_branch == chosen
-                                && p.target_path == g.install_dir
-                        });
-                        let beta_label = if defer_copy {
-                            t!("Busy")
-                        } else if offline_apply {
-                            t!("Go online to apply changes")
-                        } else {
-                            t!("Switch now")
-                        };
-
-                        y += 10.0 * s;
-                        if preview_active {
-                            let preview = bp.manage.beta_preview.clone().unwrap();
-                            let detail = format!(
-                                "{} · {} (#{}) → {} (#{}) · {}: {} · {}",
-                                t!("Confirm branch switch (preview)"),
-                                preview.from_branch,
-                                preview.from_build,
-                                preview.to_branch,
-                                preview.to_build,
-                                t!("Target path"),
-                                preview.target_path.display(),
-                                t!("Cancel touches zero files. Switching branches never touches saves, shared runtimes, or other games.")
-                            );
-                            let callout = Rect::from_min_size(pos2(left, y), vec2(width, 76.0 * s));
-                            primitives::sp_warning_callout(ui.painter(), callout, &detail, false, s);
-                            y = callout.bottom() + 10.0 * s;
-
-                            let cancel_id = Id::unique(("bp-manage-beta-cancel", id));
-                            bp.preferred = Some(cancel_id);
-                            manage::apply_uninstall_focus(
-                                &mut pending_focus,
-                                cancel_id,
-                                &mut bp.preferred,
-                                &mut bp.focus.current,
-                            );
-                            let btn_w = ((width - 12.0 * s) * 0.5).min(240.0 * s);
-                            let btn_h = paint::row_height(48.0, s);
-                            let cancel_rect = Rect::from_min_size(pos2(left, y), vec2(btn_w, btn_h));
-                            let confirm_rect = Rect::from_min_size(
-                                pos2(cancel_rect.right() + 12.0 * s, y),
-                                vec2(btn_w, btn_h),
-                            );
-                            let cancel_hit = primitives::sp_button(
-                                ui,
-                                &mut bp.focus,
-                                cancel_id,
-                                cancel_rect,
-                                clip,
-                                Some(icons::X),
-                                t!("Cancel"),
-                                SpButtonKind::Neutral,
-                                None,
-                                s,
-                            );
-                            let confirm_hit = primitives::sp_button(
-                                ui,
-                                &mut bp.focus,
-                                switch.with((&g.library, &g.install_dir, "confirm")),
-                                confirm_rect,
-                                clip,
-                                Some(icons::DOWNLOAD),
-                                beta_label,
-                                if defer_copy || offline_apply {
-                                    SpButtonKind::Neutral
-                                } else {
-                                    SpButtonKind::InstallBlue
-                                },
-                                None,
-                                s,
-                            );
-                            if !private_blocks_mutation && cancel_hit.activated {
-                                bp.manage.cancel_inline_confirm(&mut bp.focus);
-                                pending_focus = Some(switch_btn_id);
-                                ui.ctx().request_repaint();
-                            } else if public_switch_allowed && confirm_hit.activated {
-                                if defer_copy {
-                                    manage::notify_locked(bp, f, manage::busy_message());
-                                } else if offline_apply {
-                                    manage::notify_locked(bp, f, t!("Go online to apply changes"));
-                                } else if !picked
-                                    && (!client::STANDALONE_ARM
-                                        || (!bp.focus.moved && !bp.launch_dialog))
-                                {
-                                    bp.manage.beta_preview = None;
-                                    // Re-match the public preview against live metadata
-                                    // before queueing. The private grant cannot create it.
-                                    if manage::build_beta_switch_preview(
-                                        id, o, &installed_branch, bp.manage.installed_build.0,
-                                        &chosen, g, &bp.manage.installed_depots,
-                                    ).as_ref() == Some(&preview)
-                                    {
-                                        let lib_path = g.library.clone();
-                                        with_library(f.app, f.actions, |lib, cx| {
-                                            lib.apply_game_changes(cx, id, lib_path)
-                                        });
-                                    }
-                                }
-                            }
-                            y = confirm_rect.bottom() + 14.0 * s;
-                        } else {
-                            manage::apply_uninstall_focus(
-                                &mut pending_focus,
-                                switch_btn_id,
-                                &mut bp.preferred,
-                                &mut bp.focus.current,
-                            );
-                            let btn_rect = Rect::from_min_size(
-                                pos2(left, y),
-                                vec2(width.min(280.0 * s), paint::row_height(48.0, s)),
-                            );
-                            if primitives::sp_button(
-                                ui,
-                                &mut bp.focus,
-                                switch_btn_id,
-                                btn_rect,
-                                clip,
-                                Some(icons::DOWNLOAD),
-                                beta_label,
-                                if defer_copy || offline_apply {
-                                    SpButtonKind::Neutral
-                                } else {
-                                    SpButtonKind::InstallBlue
-                                },
-                                None,
-                                s,
-                            )
-                            .activated
-                            && public_switch_allowed
-                            {
-                                if defer_copy {
-                                    manage::notify_locked(bp, f, manage::busy_message());
-                                } else if offline_apply {
-                                    manage::notify_locked(bp, f, t!("Go online to apply changes"));
-                                } else if !picked
-                                    && (!client::STANDALONE_ARM
-                                        || (!bp.focus.moved && !bp.launch_dialog))
-                                {
-                                    bp.manage.beta_preview = manage::build_beta_switch_preview(
-                                        id,
-                                        o,
-                                        &installed_branch,
-                                        bp.manage.installed_build.0,
-                                        &chosen,
-                                        g,
-                                        &bp.manage.installed_depots,
-                                    );
-                                    if bp.manage.beta_preview.is_some() {
-                                        pending_focus =
-                                            Some(Id::unique(("bp-manage-beta-cancel", id)));
-                                        ui.ctx().request_repaint();
-                                    }
-                                }
-                            }
-                            y = btn_rect.bottom() + 14.0 * s;
-                        }
-                    }
+                        lib.apply_game_changes(cx, id, g.library.clone());
+                        true
+                    }).unwrap_or(false);
                 }
-            } else if odin_body {
-                paint_properties_card_info(
-                    ui, Rect::from_min_size(pos2(left, y), vec2(width, card_single_h)),
-                    clip, t!("Versions & betas"), t!("None (default version)"), s,
-                );
-                y += card_single_h + card_gap;
-            } else {
-                primitives::sp_row_info(
-                    ui.painter(),
-                    Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
-                    t!("Versions & betas"),
-                    t!("None (default version)"),
-                    s,
-                );
-                y += row_h;
+                ui.ctx().data_mut(|d| {
+                    d.remove::<PublicBetaReview>(review_key);
+                    d.insert_temp(fence_key, frame);
+                    if picked || (confirmed && !dispatched) { d.insert_temp(note_key, visit); }
+                });
+                ui.ctx().request_repaint();
             }
+            y = confirm_rect.bottom() + 14.0 * s;
+        } else {
+            let rect = Rect::from_min_size(pos2(left, y),
+                vec2(width.min(280.0 * s), paint::row_height(48.0, s)));
+            if let Some((_, scope)) = live {
+                manage::apply_uninstall_focus(&mut pending_focus, switch, &mut bp.preferred, &mut bp.focus.current);
+                let can_open = !no_reuse && !picked && ui.ctx().current_pass_index() == 0
+                    && !ui.ctx().will_discard();
+                let activated = guarded_complete_property_row(
+                    ui, &mut bp.focus, switch, rect, clip, can_open.then_some(*scope),
+                    |ui, focus| primitives::sp_button(ui, focus, switch, rect, clip,
+                        Some(icons::DOWNLOAD), action_label, SpButtonKind::InstallBlue, None, s).activated,
+                );
+                if activated && let Ok((preview, signature)) = current_review(bp) {
+                    bp.manage.beta_preview = Some(preview);
+                    pending_focus = Some(cancel_id);
+                    ui.ctx().data_mut(|d| {
+                        d.remove::<(u64, u64)>(note_key);
+                        d.insert_temp(review_key, PublicBetaReview { signature, opened_frame: frame });
+                        d.insert_temp(fence_key, frame);
+                    });
+                    ui.ctx().request_repaint();
+                }
+            } else if let Some(Err(hold)) = candidate.as_ref() {
+                let reason = match hold {
+                    PublicBetaHold::Offline => t!("Go online to apply changes"),
+                    PublicBetaHold::Busy => t!("Busy"),
+                    PublicBetaHold::Metadata => local("Branch details unavailable.", "分支信息暂不可用。"),
+                    PublicBetaHold::ManifestMissing => local("Branch manifest unavailable.", "该分支的安装清单暂不可用。"),
+                    PublicBetaHold::ManifestZero => local("Invalid branch manifest.", "该分支的安装清单无效。"),
+                };
+                // Paint the button in the original footprint, but register no
+                // focus row, selectable widget, pointer or touch hit target.
+                let p = ui.painter().with_clip_rect(rect.intersect(clip));
+                p.rect_filled(rect, primitives::corner_radius(SpMetrics::RADIUS_SM * s), SpPalette::GREYNEUTRAL_7);
+                let ink = SpPalette::FIELD_LABEL;
+                let icon = p.layout_no_wrap(icons::DOWNLOAD.to_owned(), w::font(18.0 * s), ink);
+                let label = p.layout_no_wrap(action_label.to_owned(), w::font_bold(SpTypography::FIELD_LABEL * s), ink);
+                let x = rect.center().x - (icon.size().x + 8.0 * s + label.size().x) * 0.5;
+                let label_x = x + icon.size().x + 8.0 * s;
+                p.galley(pos2(x, rect.center().y - icon.size().y * 0.5), icon, ink);
+                p.galley(pos2(label_x, rect.center().y - label.size().y * 0.5), label, ink);
+                let p = ui.painter().with_clip_rect(clip);
+                paint::line(&p, pos2(left, rect.bottom() + 6.0 * s), Align2::LEFT_TOP,
+                    reason, w::font(14.0 * s), SpPalette::FIELD_LABEL, width);
+            }
+            y = rect.bottom() + if live.is_some() { 14.0 * s } else { 28.0 * s };
+        }
+    }
+    if ui.ctx().data(|d| d.get_temp::<(u64, u64)>(note_key)) == Some(visit) {
+        let p = ui.painter().with_clip_rect(clip);
+        paint::line(&p, pos2(left, y), Align2::LEFT_TOP,
+            local("Branch details changed. Review the switch again.", "分支信息已变更，请重新审核切换。"),
+            w::font(14.0 * s), SpPalette::FIELD_LABEL, width);
+        y += 24.0 * s;
+    }
+
 
     // Official public reference: table followed by a label/help pair, then
     // a 40 CSS-pixel field, 10 gap and 160-wide secondary button. Stack only
