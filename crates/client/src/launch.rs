@@ -1007,7 +1007,7 @@ fn spawn_tracked_render_child(
         Ok(child) => {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             if let (Some(grant), Some(policy)) = (claimed, policy) {
-                managed_render_launch::record_spawn(grant, child.id(), policy, origin.resolution());
+                managed_render_launch::record_spawn(grant, child.id(), policy, origin.resolution(), origin.allow_tearing());
             }
             Ok(child)
         }
@@ -1086,6 +1086,9 @@ pub fn observe_managed_render_launch(
     managed_render_launch::observe(before, state, event, confirmed_start, transport_resumed);
 }
 
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(crate) use managed_render_launch::TearingLaunch;
+
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 mod managed_render_launch {
     use super::{AppId, Command, LaunchGeneration, Path, is_env_name, ManagedResolutionLimit, ManagedResolutionStatus};
@@ -1135,6 +1138,8 @@ mod managed_render_launch {
 
         pub(super) fn freeze_resolution(&mut self, limit: Option<ManagedResolutionLimit>) { self.resolution = limit; }
         pub(super) fn resolution(&self) -> Option<ManagedResolutionLimit> { self.resolution }
+
+        pub(super) fn allow_tearing(&self) -> bool { self.injected_frame_limit.allow_tearing }
 
         pub(super) fn freeze_frame_limit(&mut self, injected: InjectedFrameLimit) {
             self.injected_frame_limit = injected;
@@ -1360,7 +1365,44 @@ mod managed_render_launch {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     struct Ticket {
         expected: View, base: u64, root: Process, policy: Policy,
+        allow_tearing: bool,
         resolution: Option<ManagedResolutionLimit>, frame_limit: Option<LaunchFrameLimitSource>,
+    }
+
+    // Carries the exact submitted child, login and playing revision. A repeated
+    // app/PID, a second config read or the game's environment cannot mint it.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct TearingLaunch(Ticket);
+
+    impl TearingLaunch {
+        fn capture(b: &Book, owner: u64, login: u64, app: AppId, child: Process) -> Option<Self> {
+            if owner == 0 || login == 0 || app == 0 { return None; }
+            let t = b.pending?;
+            (t.allow_tearing && t.root == child && t.expected.owner == owner
+                && t.expected.login == login && t.expected.playing == Some(app)).then_some(Self(t))
+        }
+
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        pub(crate) fn for_child(owner: u64, login: u64, app: AppId, child: &std::process::Child) -> Option<Self> {
+            let root = process(child.id())?;
+            Self::capture(&book(), owner, login, app, root)
+        }
+
+        fn active_in(&self, b: &Book) -> bool {
+            b.view == Some(self.0.expected) && b.active == Some(self.0)
+        }
+
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        pub(crate) fn active(&self) -> bool { self.active_in(&book()) }
+
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        pub(crate) fn pending(&self) -> bool { book().pending == Some(self.0) }
+
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        pub(crate) fn owns(&self, pid: u32, birth: u64) -> bool {
+            let v = self.0.expected;
+            v.playing.and_then(|app| verified_ticket(v.owner, v.login, app, v.revision, pid, birth)) == Some(self.0)
+        }
     }
 
     const RESOLUTION_TTL: Duration = Duration::from_millis(250);
@@ -1405,11 +1447,11 @@ mod managed_render_launch {
         }
         #[cfg(test)]
         fn register(&mut self, grant: &LaunchGeneration, root: Process, policy: Policy) {
-            self.register_with_resolution(grant, root, policy, None, None);
+            self.register_with_resolution(grant, root, policy, None, None, false);
         }
 
         fn register_with_resolution(&mut self, grant: &LaunchGeneration, root: Process, policy: Policy,
-            resolution: Option<ManagedResolutionLimit>, frame_limit: Option<LaunchFrameLimitSource>) {
+            resolution: Option<ManagedResolutionLimit>, frame_limit: Option<LaunchFrameLimitSource>, allow_tearing: bool) {
             let Some(view) = self.view else { return; };
             if self.issued.as_ref() != Some(grant) || grant.login == 0
                 || view.owner != grant.owner || view.login != grant.login
@@ -1418,7 +1460,7 @@ mod managed_render_launch {
             }
             self.pending = Some(Ticket {
                 expected: View { playing: Some(grant.app), revision: grant.revision, ..view },
-                base: grant.base_revision, root, policy, resolution, frame_limit,
+                base: grant.base_revision, root, policy, resolution, frame_limit, allow_tearing,
             });
         }
         fn advance(&mut self, before: View, after: Option<View>, started: Option<AppId>, cancelled: Option<AppId>, reset: bool) {
@@ -1689,6 +1731,31 @@ mod managed_render_launch {
         }
 
         #[test]
+        fn w37_tearing_only_original_enabled_child_from_this_login_until_retired() {
+            let before = view(17, 30, None, 10);
+            let active = view(17, 30, Some(7), 11);
+            let child = identity(10, 2, 90, 12);
+            let mut b = Book::new();
+            b.advance(before, Some(before), None, None, false);
+            let issued = grant(before, 7);
+            b.issue(&issued);
+            b.register_with_resolution(&issued, child, (true, true), None, None, false);
+            assert!(TearingLaunch::capture(&b, 17, 30, 7, child).is_none());
+            b.pending = None;
+            b.register_with_resolution(&issued, child, (true, true), None, None, true);
+            for (owner, login, app, peer) in [(18,30,7,child),(17,31,7,child),(17,30,8,child),
+                (17,30,7,identity(10,2,91,12))] {
+                assert!(TearingLaunch::capture(&b, owner, login, app, peer).is_none());
+            }
+            let lease = TearingLaunch::capture(&b, 17, 30, 7, child).unwrap();
+            assert!(!lease.active_in(&b));
+            b.advance(before, Some(active), Some(7), None, false);
+            assert!(lease.active_in(&b));
+            b.advance(active, Some(view(17,31,Some(7),11)), None, None, true);
+            assert!(!lease.active_in(&b));
+        }
+
+        #[test]
         fn w19_render_launch_rejects_wrong_scope_reconnect_and_stale_exit() {
             let before = view(17, 30, None, 10);
             let active = view(17, 30, Some(7), 11);
@@ -1703,7 +1770,7 @@ mod managed_render_launch {
             b.register(&grant(before, 7), child, (true, true));
             assert!(b.pending.is_none()); // Same scope, different immutable claim.
             let frame_limit = LaunchFrameLimitSource::AuroraStaticRequest { fps: 60 };
-            b.register_with_resolution(&issued, child, (true, false), None, Some(frame_limit));
+            b.register_with_resolution(&issued, child, (true, false), None, Some(frame_limit), false);
             assert!(b.active.is_none());
             b.retire(old);
             assert!(b.pending.is_some());
@@ -1754,7 +1821,7 @@ mod managed_render_launch {
             b.advance(before, Some(before), None, None, false);
             let g = grant(before, 7);
             b.issue(&g);
-            b.register_with_resolution(&g, root, (true, true), Some(limit), None);
+            b.register_with_resolution(&g, root, (true, true), Some(limit), None, false);
             assert!(b.active.is_none());
             b.advance(before, Some(running), Some(7), None, false);
             let t = b.active.unwrap();
@@ -1778,7 +1845,7 @@ mod managed_render_launch {
             assert!(b.read_resolution(running, now).is_none());
             let same_app_generation = grant(exit, 7);
             b.issue(&same_app_generation);
-            b.register_with_resolution(&same_app_generation, identity(10, 2, 41, 12), (true, true), Some(limit), None);
+            b.register_with_resolution(&same_app_generation, identity(10, 2, 41, 12), (true, true), Some(limit), None, false);
             b.advance(exit, Some(view(1, 2, Some(7), 6)), Some(7), None, false);
             assert!(b.watch_mut(second).is_none());
             assert!(b.read_resolution(view(1, 2, Some(7), 6), now).is_none());
@@ -1833,10 +1900,10 @@ mod managed_render_launch {
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     pub(super) fn record_spawn(grant: &LaunchGeneration, child: u32, policy: ClassifiedPolicy,
-        resolution: Option<ManagedResolutionLimit>) {
+        resolution: Option<ManagedResolutionLimit>, allow_tearing: bool) {
         let Some(root) = process(child) else { return; };
         if grant.claim.load(std::sync::atomic::Ordering::Acquire) == super::LAUNCH_CLAIMED {
-            book().register_with_resolution(grant, root, policy.eligibility, resolution, policy.frame_limit);
+            book().register_with_resolution(grant, root, policy.eligibility, resolution, policy.frame_limit, allow_tearing);
         }
     }
 
