@@ -3,6 +3,12 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+/// Display metadata only. Listing/selection identity still uses the original
+/// fields and current owner/readout stamp.
+pub(super) fn file_size_label(file: &model::CloudFile) -> String {
+    file.size_for_display().map_or_else(|| "\u{2014}".to_string(), ui::bytes)
+}
+
 #[derive(Default)]
 pub(crate) struct Browser {
     scope: Option<(u64, u32, PathBuf)>,
@@ -252,6 +258,26 @@ mod tests {
         }
     }
 
+    #[test]
+    fn w43_properties_size_badge_does_not_change_file_listing_identity() {
+        let mut report = sample();
+        report.files[0] = serde_json::from_str(
+            r#"{"raw":"prefix//one","name":"prefix/one","size":0,"time":0}"#,
+        ).unwrap();
+        let snapshot = ListingSnapshot::from_report(&report);
+        assert_eq!(file_size_label(&report.files[0]), "\u{2014}");
+        report.files[0].size_reported = true;
+        assert_eq!(file_size_label(&report.files[0]), ui::bytes(0));
+        let json = serde_json::to_string(&report.files[0]).unwrap();
+        let decoded: model::CloudFile = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.reported_size(), Some(0));
+        assert!(snapshot.matches(&report), "presence alone is not a different delete target");
+
+        report.files[1].size = 17;
+        assert_eq!(file_size_label(&report.files[1]), ui::bytes(17));
+        assert!(!snapshot.matches(&report), "the existing numeric metadata check remains");
+    }
+
     fn stamp(epoch:u64,turn:u64,finished:bool)->client::state::CloudReadoutStamp{
         // Completing a file list does not prove that a quota read ran.
         client::state::CloudReadoutStamp {
@@ -320,7 +346,9 @@ mod tests {
                 ..Default::default()
             },
         )]));
-        let report = sample();
+        let mut report = sample();
+        // This fixture represents a complete remote listing of two empty files.
+        for file in &mut report.files { file.size_reported = true; }
         let completion = Event::CloudReport { report: report.clone(), held_launch: None };
 
         for (read, limit) in [(8, Some(1024)), (9, Some(0)), (0, None)] {

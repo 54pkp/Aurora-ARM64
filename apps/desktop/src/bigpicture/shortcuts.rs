@@ -2986,6 +2986,27 @@ impl ShortcutVisit {
     }
 }
 
+// A Decky refresh may keep the key while replacing the launch projection.
+// A visit never adopts a new target from such a refresh. A fresh selection
+// (or a verified local Properties save) is the only way to bind a target.
+#[derive(Clone)]
+struct BoundShortcutVisit<T> {
+    visit: ShortcutVisit,
+    target: Option<T>,
+}
+
+impl<T: PartialEq> BoundShortcutVisit<T> {
+    fn observe(&mut self, sampled: Option<&T>, active_pass: bool) -> bool {
+        let same = self.target.as_ref().is_some_and(|target| Some(target) == sampled);
+        if !same && active_pass {
+            self.target = None;
+        }
+        same
+    }
+}
+
+type LiveShortcutVisit = BoundShortcutVisit<crate::builtin::library::ResolvedShortcutLaunch>;
+
 fn shortcut_visit_id() -> Id { Id::unique("bp-shortcut-detail-visit") }
 
 // A painted action is not authority on its own. Bind the previous full
@@ -3043,6 +3064,39 @@ mod w27_shortcut_action_tests {
             rect: shortcut_button_hit_rect(pos2(30.0, 40.0), 128.0 * scale, scale, true),
             clip: Rect::from_min_max(pos2(0.0, 0.0), pos2(480.0, 400.0)),
         }
+    }
+
+    #[test]
+    fn shortcut_visit_rejects_same_key_source_replacement_until_reopened() {
+        let shown = stamp(1.0, "play").visit;
+        let original = ("program-a", "initial options");
+        let replacement = ("program-a", "refreshed options");
+        let mut bound = BoundShortcutVisit { visit: shown.clone(), target: Some(original) };
+
+        assert!(bound.observe(Some(&original), true));
+        assert!(!bound.observe(Some(&replacement), true));
+        assert!(!bound.observe(Some(&replacement), true));
+        assert!(!bound.observe(Some(&original), true));
+        assert_eq!(bound.visit.route("detail"), shown.route("detail"));
+
+        let new_visit = ShortcutVisit { nonce: shown.nonce + 1, ..shown.clone() };
+        let mut reopened = BoundShortcutVisit { visit: new_visit, target: Some(replacement) };
+        assert!(reopened.observe(Some(&replacement), true));
+        assert_ne!(reopened.visit.detail_control("detail", "play"), shown.detail_control("detail", "play"));
+    }
+
+    #[test]
+    fn shortcut_visit_retires_only_on_its_active_pass_and_never_revives_after_removal() {
+        let mut bound = BoundShortcutVisit {
+            visit: stamp(1.0, "manage").visit,
+            target: Some("fixture-target"),
+        };
+
+        assert!(!bound.observe(None, false)); // discarded or outgoing draw
+        assert!(bound.observe(Some(&"fixture-target"), true));
+        assert!(!bound.observe(None, true)); // removal in the live detail
+        assert!(!bound.observe(Some(&"fixture-target"), true));
+        assert!(!bound.observe(None, true)); // absent is never a matched target
     }
 
     #[test]
@@ -3314,9 +3368,12 @@ fn shortcut_detail_key_survives_reorder_and_rejects_duplicate_or_removed() {
     assert!(unique_shortcut_row(vec![make(other)], key).is_none());
 }
 
-fn scoped_detail(f: &mut Frame, owner: u64, key: Id)
-    -> Option<(crate::builtin::library::ShortcutRow, crate::builtin::library::ResolvedShortcutLaunch)>
-{
+type ShortcutDetailSample = (
+    crate::builtin::library::ShortcutRow,
+    crate::builtin::library::ResolvedShortcutLaunch,
+);
+
+fn scoped_detail(f: &mut Frame, owner: u64, key: Id) -> Option<ShortcutDetailSample> {
     if f.app.demo || owner == 0 || super::identity::viewer(&f.app.state) != Some(owner) { return None; }
     with_library(f.app, f.actions, |lib, ctx| {
         active_shortcut_count(lib, ctx.state, owner)?;
@@ -3417,12 +3474,60 @@ fn detail_input_allowed(bp: &BigPicture, ui: &Ui, f: &Frame) -> bool {
         && bp.library_filter_drawer.is_none()
 }
 
+fn shortcut_detail_active_pass(bp: &BigPicture, ui: &Ui, arg: Option<&str>) -> bool {
+    bp.active && matches!(bp.page(), Page::Embedded(route, token)
+        if route == DETAIL_ROUTE && token.as_deref() == arg)
+        && ui.is_visible() && ui.opacity() >= 0.99 && !ui.ctx().will_discard()
+}
+
+fn sample_shortcut_visit(
+    bp: &mut BigPicture, ui: &Ui, f: &mut Frame, arg: Option<&str>,
+) -> Option<(ShortcutVisit, &'static str, ShortcutDetailSample)> {
+    let mut bound = ui.ctx().data(|d| d.get_temp::<LiveShortcutVisit>(shortcut_visit_id()))?;
+    // Outgoing/pass-through frames for another route cannot retire this visit.
+    let stage = bound.visit.stage(arg)?;
+    let current_account = bound.visit.current(f);
+    let had_target = bound.target.is_some();
+    let sample = if had_target && current_account {
+        scoped_detail(f, bound.visit.owner, bound.visit.key)
+    } else {
+        None
+    };
+    let front = shortcut_detail_active_pass(bp, ui, arg);
+    if !bound.observe(sample.as_ref().map(|(_, target)| target), front) {
+        if front && had_target {
+            let owns_picker = bp.shortcut_picker.as_ref().is_some_and(|picker| {
+                picker.owner == bound.visit.owner && picker.cover_browser.as_ref()
+                    .is_some_and(|browser| browser.target_key == bound.visit.key)
+            });
+            if owns_picker && current_account {
+                close_picker(bp);
+            } else if owns_picker {
+                bp.shortcut_picker = None;
+                bp.library_query.clear();
+                bp.library_search_open = false;
+            }
+            ui.ctx().data_mut(|d| {
+                d.remove::<ShortcutPropertiesEditor>(shortcut_properties_editor_id());
+                d.insert_temp(shortcut_visit_id(), bound);
+            });
+            *bp.scroller("page") = Default::default();
+            bp.focus.current = None;
+            bp.focus.pause_frame();
+            ui.ctx().request_repaint();
+        }
+        return None;
+    }
+    Some((bound.visit, stage, sample?))
+}
+
 pub(super) fn open_shortcut_detail(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, owner: u64, key: Id) -> bool {
-    if !detail_input_allowed(bp, ui, f) || scoped_detail(f, owner, key).is_none() { return false; }
+    if !detail_input_allowed(bp, ui, f) { return false; }
+    let Some((_, target)) = scoped_detail(f, owner, key) else { return false; };
     let visit = ShortcutVisit { owner, key, nonce: ui.ctx().cumulative_frame_nr(),
         login: f.app.qam_identity_epochs().0, launch_epoch: f.app.state.launch_epoch };
     let page = visit.route("detail");
-    ui.ctx().data_mut(|d| d.insert_temp(shortcut_visit_id(), visit));
+    ui.ctx().data_mut(|d| d.insert_temp(shortcut_visit_id(), BoundShortcutVisit { visit, target: Some(target) }));
     bp.focus.current = Some(key);
     bp.open(page, f.now);
     true
@@ -3591,17 +3696,18 @@ fn shortcut_properties_page(
     if apply {
         let result = with_library(f.app, f.actions, |lib, ctx| {
             active_shortcut_count(lib, ctx.state, visit.owner)?;
-            Some(lib.commit_shortcut_properties(&editor.expected, editor.values.clone()))
+            let saved = lib.commit_shortcut_properties(&editor.expected, editor.values.clone());
+            Some(saved.map(|key| (key, lib.resolve_shortcut_launch_by_key(key))))
         }).flatten();
         match result {
-            Some(Ok(key)) => {
+            Some(Ok((key, target))) => {
                 let mut next = visit.clone();
                 next.key = key;
                 reanchor_edited_shortcut(bp, &visit, &next);
                 let properties_scroll = *bp.scroller("page");
                 ui.ctx().data_mut(|d| {
                     d.remove::<ShortcutPropertiesEditor>(shortcut_properties_editor_id());
-                    d.insert_temp(shortcut_visit_id(), next.clone());
+                    d.insert_temp(shortcut_visit_id(), BoundShortcutVisit { visit: next.clone(), target });
                 });
                 let route = next.route("properties");
                 bp.replace_top(route.clone(), f.now);
@@ -3658,20 +3764,20 @@ pub(super) fn shortcut_detail_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Fra
     let left = f.view.left() + f.pad;
     let width = (f.view.width() - 2.0 * f.pad).max(1.0);
     let mut y = top + 20.0 * s;
-    let visit = ui.ctx().data(|d| d.get_temp::<ShortcutVisit>(shortcut_visit_id()));
-    let live = visit.as_ref().and_then(|visit| {
-        let stage = visit.stage(arg)?;
-        if !visit.current(f) { return None; }
-        let (row, target) = scoped_detail(f, visit.owner, visit.key)?;
-        Some((visit.clone(), stage, row, target))
-    });
-    let Some((visit, stage, row, target)) = live else {
-        // A detached row, stale route, or account change cannot show old
-        // shortcut metadata or issue any launch/cover command.
-        ui.ctx().data_mut(|d| d.remove::<ShortcutVisit>(shortcut_visit_id()));
-        let (_, back) = button(bp, ui, f, Id::unique("bp-shortcut-unavailable-back"), pos2(left, y),
+    let Some((visit, stage, (row, target))) = sample_shortcut_visit(bp, ui, f, arg) else {
+        // A detached or replaced row leaves only a route-local Back action.
+        let active = shortcut_detail_active_pass(bp, ui, arg);
+        let back_id = Id::unique(("bp-shortcut-unavailable-back", arg));
+        let (_, back) = button(bp, ui, f, back_id, pos2(left, y),
             0.0, Some(icons::CARET_LEFT), t!("Back"), Kind::Secondary, None);
-        if back.activated && accepts_input(bp, ui) { bp.back(f.now); }
+        if active {
+            bp.preferred = Some(back_id);
+            if back.activated && detail_input_allowed(bp, ui, f) && bp.shortcut_picker.is_none()
+                && bp.game_gear_menu.is_none() && !bp.cloud_conflict.is_open() && !bp.activate_product.is_open()
+            {
+                bp.back(f.now);
+            }
+        }
         y += 70.0 * s;
         empty(bp, ui, f, y, icons::CONTROLLER, t!("No matching games"), "", None);
         return y - top + 320.0 * s;
@@ -3705,7 +3811,7 @@ pub(super) fn shortcut_detail_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Fra
         let at = pos2(x, y);
         let (rect, hit) = button(bp, ui, f, id, at, 0.0, Some(icon), label, kind, None);
         x = rect.right() + 12.0 * s;
-        let activated = if matches!(name, "play" | "clear" | "cover") {
+        let activated = if name != "back" {
             let stamp = ShortcutLiveStamp {
                 visit: visit.clone(), page_epoch: bp.page_focus_epoch, stage, action: name, control: id,
                 online: f.app.state.online(), target: target.clone(), name: row.name.clone(),
@@ -3753,24 +3859,24 @@ pub(super) fn shortcut_detail_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Fra
             y = r.bottom() + 16.0 * s;
         }
     }
-    if action == Some("back") && accepts_input(bp, ui) {
-        bp.back(f.now);
-    } else if let Some(action) = action && detail_input_allowed(bp, ui, f) && visit.current(f)
-        && bp.page() == visit.route(stage)
-        && let Some((fresh, fresh_target)) = scoped_detail(f, visit.owner, visit.key)
-    {
-        let exact = !fresh.running && fresh.key == row.key && fresh.name == row.name
-            && fresh.custom_cover == row.custom_cover && fresh_target == target
-            && shortcut_action_scope_open(bp, ui, f, &visit, stage);
-        match action {
-            "play" if exact => launch_shortcut(bp, ui, f, &fresh),
-            "manage" | "properties" => {
-                bp.focus.current = Some(button_id(action));
-                bp.open(visit.route(action), f.now);
-            },
-            "cover" if exact => { open_cover_browser(bp, ui, f, &fresh); }
-            "clear" if exact && fresh.custom_cover.is_some() => clear_shortcut_cover(bp, ui, f, fresh.key),
-            _ => {}
+    if let Some(action) = action && shortcut_action_scope_open(bp, ui, f, &visit, stage) {
+        if action == "back" {
+            bp.back(f.now);
+        } else if let Some((checked_visit, checked_stage, (fresh, fresh_target))) =
+            sample_shortcut_visit(bp, ui, f, arg)
+            && checked_visit == visit && checked_stage == stage && fresh.key == row.key
+            && fresh.name == row.name && fresh.custom_cover == row.custom_cover && fresh_target == target
+        {
+            match action {
+                "play" if !fresh.running => launch_shortcut(bp, ui, f, &fresh),
+                "manage" | "properties" => {
+                    bp.focus.current = Some(button_id(action));
+                    bp.open(visit.route(action), f.now);
+                },
+                "cover" if !fresh.running => { open_cover_browser(bp, ui, f, &fresh); }
+                "clear" if !fresh.running && fresh.custom_cover.is_some() => clear_shortcut_cover(bp, ui, f, fresh.key),
+                _ => {}
+            }
         }
     }
     y - top + 40.0 * s

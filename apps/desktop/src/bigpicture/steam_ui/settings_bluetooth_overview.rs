@@ -6,12 +6,12 @@ use std::time::{Duration, Instant};
 
 use egui::{Id, Rangef, Rect, Ui};
 use i18n::t;
-use ui::icons;
 
 use super::super::focus::{Focus, Place};
 use super::super::steam_skin::SpPalette;
 use super::super::steam_ui::primitives;
-use super::{BLUETOOTH, BluetoothProbeSnapshot, network_details::ReadoutLayout};
+use super::network_details::{ReadoutLayout, draw_cached_back, reveal_reflow};
+use super::{BLUETOOTH, BluetoothProbeSnapshot};
 
 pub(super) const ENTRY_KEY: &str = "bluetooth-device-overview";
 const BACK_KEY: &str = "bluetooth-overview-back";
@@ -181,21 +181,12 @@ pub(super) fn draw(
     let hit_clip = if active { clip } else { Rect::NOTHING };
     let p = ui.painter().with_clip_rect(clip);
     let row = |y, height| super::settings_detail_row(span, y, height, s);
-    let first = row(start_y, 48.0);
-    let back = primitives::sp_row_action(
-        ui,
-        focus,
-        back_id(),
-        first,
-        hit_clip,
-        t!("Cached device overview"),
-        None,
-        Some(icons::CARET_LEFT),
-        false,
-        s,
+    let (first, back) = draw_cached_back(
+        ui, focus, back_id(), clip, span, start_y, s, active, place, t!("Cached device overview"),
     );
-    let action = (active && back.activated).then_some(OverviewAction::Back);
+    let action = back.then_some(OverviewAction::Back);
     let mut y = first.bottom();
+    let mut focused_readout = None;
     let count_text = |value: Option<usize>| value.map(|n| n.to_string())
         .unwrap_or_else(|| t!("Unknown").to_owned());
     for (key, label, text) in [
@@ -216,7 +207,11 @@ pub(super) fn draw(
         let layout = ReadoutLayout::new(&p, span, s, label, &text);
         let rect = row(y, layout.row_height(61.0, s));
         y = rect.bottom();
-        let hit = focus.item(ui, info_id(key), rect, hit_clip, place);
+        let id = info_id(key);
+        let hit = focus.item(ui, id, rect, hit_clip, place);
+        if active && hit.focused {
+            focused_readout = Some((id, rect));
+        }
         let visible = rect.intersect(clip);
         if !visible.is_positive() {
             continue;
@@ -232,6 +227,7 @@ pub(super) fn draw(
         }
         layout.paint(&painter, rect);
     }
+    reveal_reflow(ui, focus, back_id(), clip, start_y, focused_readout);
     BodyResult { next_y: y, action }
 }
 
@@ -269,6 +265,15 @@ mod tests {
             .devices
             .extend([paired, signal, list_only.remove(0)]);
         (now, snapshot)
+    }
+
+    #[test]
+    fn w44_bluetooth_back_reveals_before_acting_at_large_text_scale() {
+        let cached = DeviceOverview::default();
+        super::super::network_details::check_cached_back_reveal(back_id(), |ui, focus, clip, y, s, active| {
+            draw(ui, focus, clip, clip.x_range(), y, s, active, Place::Page, &cached).action
+                == Some(OverviewAction::Back)
+        });
     }
 
     #[test]
