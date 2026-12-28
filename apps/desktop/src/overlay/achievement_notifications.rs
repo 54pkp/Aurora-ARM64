@@ -1,4 +1,4 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::ToastPlacement;
@@ -13,6 +13,9 @@ const POLL_INTERVAL: Duration = Duration::from_secs(15);
 const TOAST_DURATION: Duration = Duration::from_secs(5);
 // One visible card and at most two waiting; never replay minutes of old unlocks.
 const MAX_QUEUED_TOASTS: usize = 3;
+// Keep a short simultaneous burst separate from the active presentation budget.
+const MAX_WAITING_TOASTS: usize = 8;
+const WAITING_TOAST_TTL: Duration = Duration::from_secs(20);
 const MAX_TOAST_TITLE_CHARS: usize = 96;
 const MAX_TOAST_BODY_CHARS: usize = 160;
 
@@ -24,9 +27,10 @@ pub(super) struct Notifications {
     stored_since: u64,
     next_poll: Option<Instant>,
     seen: HashSet<u32>,
-    seen_keys: HashSet<String>,
+    seen_keys: HashMap<AchievementDedupKey, AchievementDelivery>,
     seen_unnamed_stored: bool,
     queue: VecDeque<Achievement>,
+    waiting: VecDeque<(Instant, Achievement)>,
     expires: Option<Instant>,
     quiet: bool,
     private: bool,
@@ -102,16 +106,27 @@ pub(super) fn format_hud_toast(title: &str, body: &str, hide_previews: bool) -> 
     (clean_title, clean_body)
 }
 
-fn achievement_dedup_key(achievement: &Achievement) -> Option<String> {
-    let title = clean_toast_title(&achievement.name);
-    if !title.is_empty() {
-        return Some(format!("n:{}", title.to_lowercase()));
-    }
-    let icon = achievement.icon.trim();
-    if !icon.is_empty() {
-        return Some(format!("i:{}", icon.to_ascii_lowercase()));
-    }
-    None
+// Completion events carry either an authoritative internal poll ID or the
+// immediate stored notification's title/icon pair. Display elision and the
+// wall-clock second are not identity.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct AchievementDedupKey {
+    title: String,
+    icon: String,
+}
+
+#[derive(Default)]
+struct AchievementDelivery {
+    stored: bool,
+    polled: bool,
+}
+
+fn achievement_dedup_key(achievement: &Achievement) -> Option<AchievementDedupKey> {
+    let title=achievement.name.chars().map(|c|if c.is_control(){' '}else{c})
+        .collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+    // The URL/path can be case-sensitive; don't lowercase the actual icon.
+    let icon=achievement.icon.trim().to_owned();
+    (!title.is_empty()||!icon.is_empty()).then_some(AchievementDedupKey{title,icon})
 }
 
 impl Notifications {
@@ -134,6 +149,7 @@ impl Notifications {
         }
         self.quiet = quiet;
         self.queue.clear();
+        self.waiting.clear();
         self.expires = None;
         self.next_poll = None;
         if !quiet && let Some((_, since)) = &mut self.session {
@@ -141,8 +157,10 @@ impl Notifications {
             // Skip the muted interval, including the ambiguous transition second.
             let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
             self.stored_since = self.stored_since.max(now.saturating_add(1));
-            *since = (*since).max(now.saturating_add(1));
-            self.last_since = self.last_since.max(*since);
+            // A second quiet cycle in the same second must still retire
+            // the first cycle's in-flight polling generation.
+            *since = (*since).max(now.saturating_add(1)).max(self.last_since.saturating_add(1));
+            self.last_since = *since;
         }
     }
 
@@ -170,6 +188,23 @@ impl Notifications {
         }
     }
 
+    fn promote_waiting(&mut self,now:Instant) {
+        self.waiting.retain(|(at,_)|now.checked_duration_since(*at).is_some_and(|age|age<=WAITING_TOAST_TTL));
+        while self.queue.len()<MAX_QUEUED_TOASTS {
+            let Some((_,achievement))=self.waiting.pop_front() else{break;};
+            self.queue.push_back(achievement);
+        }
+    }
+
+    fn queue_completion(&mut self,a:&Achievement,now:Instant) {
+        self.promote_waiting(now);
+        if self.queue.len()<MAX_QUEUED_TOASTS {
+            self.queue.push_back(a.clone());
+        }else if self.waiting.len()<MAX_WAITING_TOASTS {
+            self.waiting.push_back((now,a.clone()));
+        }
+    }
+
     pub(super) fn enqueue(&mut self, app_id: AppId, since: u64, achievements: &[(u32, Achievement)]) {
         if self.quiet || self.session != Some((app_id, since)) {
             return;
@@ -178,14 +213,16 @@ impl Notifications {
             if !self.seen.insert(*id) {
                 continue;
             }
-            if let Some(key) = achievement_dedup_key(a)
-                && !self.seen_keys.insert(key)
-            {
-                continue;
+            if let Some(key)=achievement_dedup_key(a) {
+                let delivery=self.seen_keys.entry(key).or_default();
+                // Only one prior immediate notification can reconcile with a
+                // fresh numeric ID. Two different numeric IDs never collapse
+                // into each other, even with identical labels/icons.
+                let already_stored=delivery.stored&&!delivery.polled;
+                delivery.polled=true;
+                if already_stored {continue;}
             }
-            if self.queue.len() < MAX_QUEUED_TOASTS {
-                self.queue.push_back(a.clone());
-            }
+            self.queue_completion(a,Instant::now());
         }
     }
 
@@ -197,9 +234,10 @@ impl Notifications {
             if a.unlock_time != 0 && a.unlock_time < self.stored_since { continue; }
             match achievement_dedup_key(a) {
                 Some(key) => {
-                    if !self.seen_keys.insert(key) {
-                        continue;
-                    }
+                    let delivery=self.seen_keys.entry(key).or_default();
+                    if delivery.stored {continue;}
+                    delivery.stored=true;
+                    if delivery.polled {continue;}
                 }
                 None => {
                     if self.seen_unnamed_stored {
@@ -208,15 +246,14 @@ impl Notifications {
                     self.seen_unnamed_stored = true;
                 }
             }
-            if self.queue.len() < MAX_QUEUED_TOASTS {
-                self.queue.push_back(a.clone());
-            }
+            self.queue_completion(a,Instant::now());
         }
     }
 
     pub(super) fn update(&mut self, visible: bool, ctx: &egui::Context) {
         if self.quiet {
             self.queue.clear();
+            self.waiting.clear();
             self.expires = None;
             return;
         }
@@ -225,6 +262,7 @@ impl Notifications {
             self.queue.pop_front();
             self.expires = None;
         }
+        self.promote_waiting(now);
         if visible && !self.queue.is_empty() && self.expires.is_none() {
             self.expires = Some(now + TOAST_DURATION);
         }
@@ -525,6 +563,52 @@ mod tests {
         n.start(730);
         n.enqueue_stored(730, &[first]);
         assert_eq!(n.queue.len(), 1);
+    }
+
+    #[test]
+    fn w37_distinct_poll_ids_and_full_stored_identity_rotate_same_second() {
+        let mut n=Notifications::default();
+        n.start(7);
+        let (_,since)=n.session.unwrap();
+        let first=Achievement{name:"Shared title".into(),icon:"same.png".into(),unlocked:true,..Default::default()};
+        n.enqueue_stored(7,&[first.clone()]);
+        n.enqueue(7,since,&[(11,first.clone()),(12,first.clone()),(12,first.clone()),(13,first.clone())]);
+        assert_eq!(n.queue.len(),3,"one stored/polled reconciliation; distinct IDs remain distinct");
+        let fourth=Achievement{icon:"different.png".into(),..first.clone()};
+        n.enqueue_stored(7,&[fourth.clone(),fourth]);
+        assert_eq!(n.waiting.len(),1);
+        let a=Achievement{name:format!("{} A","x".repeat(MAX_TOAST_TITLE_CHARS+20)),..first.clone()};
+        let b=Achievement{name:format!("{} B","x".repeat(MAX_TOAST_TITLE_CHARS+20)),..first};
+        assert_eq!(clean_toast_title(&a.name),clean_toast_title(&b.name));
+        n.enqueue_stored(7,&[a,b]);
+        assert_eq!(n.waiting.len(),3,"elided display titles are not dedupe keys");
+        n.expires=Some(Instant::now());
+        n.update(true,&egui::Context::default());
+        assert_eq!(n.queue.back().unwrap().icon,"different.png");
+        assert_eq!(n.waiting.len(),2);
+        n.start(8);
+        assert!(n.waiting.is_empty()&&n.queue.is_empty());
+        n.enqueue(7,since,&[(11,Achievement::default())]);
+        assert!(n.queue.is_empty());
+    }
+
+    #[test]
+    fn w37_same_second_quiet_cycles_revoke_old_poll_and_waiting_burst(){
+        let mut n=Notifications::default();
+        n.start(7);
+        let (_,initial)=n.session.unwrap();
+        n.set_quiet(true);n.set_quiet(false);
+        let (_,first)=n.session.unwrap();
+        n.set_quiet(true);n.set_quiet(false);
+        let (_,second)=n.session.unwrap();
+        assert!(initial<first&&first<second);
+        n.enqueue(7,first,&[(7,Achievement::default())]);
+        assert!(n.queue.is_empty());
+        for id in 1..=5 { n.enqueue(7,second,&[(id,Achievement::default())]); }
+        assert_eq!(n.queue.len(),3);
+        assert_eq!(n.waiting.len(),2);
+        n.set_quiet(true);
+        assert!(n.queue.is_empty()&&n.waiting.is_empty());
     }
 
     #[test]
