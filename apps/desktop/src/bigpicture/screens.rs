@@ -16004,6 +16004,100 @@ fn re5_downloads_sample(owner: model::SteamId, worker: Option<(AppId, u64)>, top
         rows.iter().filter(|d| re5_download_is_active(d)).count(), remote, top.transfer(), rates, paint)
 }
 
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn w35_move_ids(queue: &[AppId], from: usize, to: usize) -> Option<(AppId, AppId)> {
+    let (&moved, &target) = (queue.get(from)?, queue.get(to)?);
+    (moved != 0 && target != 0 && moved != target).then_some((moved,target))
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+mod native_reorder {
+    use super::*;
+    use client::{DownloadReorderOutcome as Outcome, DownloadReorderWitness as Witness};
+    use std::sync::{Arc, Mutex};
+    use tokio::sync::oneshot::{Receiver, error::TryRecvError};
+
+    #[derive(Clone)]
+    pub(super) struct Seen {
+        pub scope: Id, pub frame: u64, pub witness: Option<Witness>,
+    }
+    impl Seen {
+        pub(super) fn matches(&self, scope: Id, now: &Option<Witness>) -> bool {
+            self.scope == scope && self.witness.is_some() && self.witness == *now
+        }
+    }
+    #[derive(Clone)]
+    struct Pending {
+        owner: Id, rx: Arc<Mutex<Receiver<Outcome>>>,
+    }
+    pub(super) fn poll(ui: &Ui, f: &mut Frame, slot: Id, owner: Id) -> bool {
+        let Some(pending) = ui.data(|d| d.get_temp::<Pending>(slot)) else {return false};
+        if pending.owner != owner {
+            ui.data_mut(|d| d.remove::<Pending>(slot));
+            return false; // No receipt, toast or authority crosses a page visit/login.
+        }
+        match pending.rx.lock().map(|mut rx| rx.try_recv()).unwrap_or(Err(TryRecvError::Closed)) {
+            Err(TryRecvError::Empty) => {
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(70));
+                true
+            }
+            result => {
+                ui.data_mut(|d| d.remove::<Pending>(slot));
+                // New order is painted from the actor's published queue, never optimistic.
+                if !matches!(result, Ok(Outcome::Applied)) {
+                    f.actions.push(Action::Toast(match result {
+                        Ok(Outcome::Stale) => format!("{} · {}",t!("Unavailable"),t!("Try again")),
+                        _ => t!("Unavailable").to_owned(),
+                    }));
+                }
+                ui.ctx().request_repaint();
+                false
+            }
+        }
+    }
+    pub(super) fn submit(ui: &Ui, f: &mut Frame, slot: Id, owner: Id,
+        witness: Option<Witness>, ids: Option<(AppId,AppId)>, busy: bool) {
+        let rx = (!busy).then_some(()).and_then(|_| witness.zip(ids))
+            .and_then(|(w,(id,target))| f.app.client.try_reorder_downloads(w,id,target));
+        if let Some(rx) = rx {
+            ui.data_mut(|d| d.insert_temp(slot,Pending {owner,rx:Arc::new(Mutex::new(rx))}));
+            ui.ctx().request_repaint();
+        } else { f.actions.push(Action::Toast(t!("Unavailable").into())); }
+    }
+
+    #[derive(Clone)]
+    struct Drag { seen: Seen, app: AppId, pos: egui::Pos2, last: u64, rows: Vec<(AppId,Rect,Rect)> }
+    // Only a press on the painted artwork begins a queue drag. The separate
+    // action plate and ordinary scrolling/clicks retain their original semantics.
+    pub(super) fn drag(ui: &Ui, slot: Id, seen: &Seen, rows: &[(AppId,Rect,Rect)],
+        enabled: bool) -> Option<Result<(AppId,AppId), ()>> {
+        if ui.ctx().current_pass_index()!=0 { return None; }
+        let prior = ui.data_mut(|d|d.remove_temp::<Option<Drag>>(slot).flatten());
+        let (press, release, pos, held, touch_cancel) = ui.input(|i|(
+            i.pointer.primary_pressed(),i.pointer.primary_released(),i.pointer.interact_pos(),
+            i.pointer.primary_down(), i.events.iter().any(|e|matches!(e,egui::Event::Touch{phase:egui::TouchPhase::Cancel,..}))
+                || i.multi_touch().is_some()
+        ));
+        if !enabled || touch_cancel {return None}
+        let pos=pos?;
+        if let Some(mut drag)=prior {
+            let valid = drag.last.checked_add(1)==Some(seen.frame) && drag.seen.matches(seen.scope,&seen.witness)
+                && drag.rows == rows;
+            if !valid {return Some(Err(()))}
+            if release {
+                if drag.pos.distance(pos)<8.0 {return None}
+                return rows.iter().find(|(app,_,rect)|*app!=drag.app && rect.contains(pos))
+                    .map(|(app,..)|Ok((drag.app,*app)));
+            }
+            if held {drag.last=seen.frame;ui.data_mut(|d|d.insert_temp(slot,Some(drag)));}
+        } else if press && held && seen.witness.is_some()
+            && let Some((app,_,_))=rows.iter().find(|(_,handle,_)|handle.contains(pos)) {
+            ui.data_mut(|d|d.insert_temp(slot,Some(Drag{ seen:seen.clone(), app:*app,pos,last:seen.frame,rows:rows.to_vec() })));
+        }
+        None
+    }
+}
+
 fn steam_downloads(
     bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, active: &[model::DownloadStatus],
     queue: &[AppId], updates: &[Re5DownloadUpdate], completed: &[model::DownloadStatus],
@@ -16068,7 +16162,12 @@ fn steam_downloads(
     // Freeze the exact current page/owner/worker/queue together. A change
     // between pointer down and up retires the contact, even for the same AppID.
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let native_witness = native.as_ref().and_then(|n| client::DownloadReorderWitness::capture(
+        &f.app.state, n.queue_published && n.catalog_ready, &n.upcoming, n.worker));
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let worker_scope = native.as_ref().map(|n| (n.worker, n.queue_published, n.catalog_ready,
+        f.app.state.held.queued_target().and_then(|t| match t {
+            client::download::held::CancelTarget::Queued{revision} => Some(revision), _=>None }),
         n.current.as_ref().map(|j| (j.owner, j.login_epoch, j.app, j.job))));
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let worker_scope: Option<()> = None;
@@ -16079,6 +16178,23 @@ fn steam_downloads(
     let action_scope = Id::new(((owner, f.app.qam_identity_epochs().0, f.app.state.launch_epoch,
         &f.app.state.account, bp.page_focus_epoch, bp.in_game(), f.app.local_rev, f.app.apps_rev),
         (queue, worker_scope, active_keys, finished_keys)));
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let (reorder_slot, reorder_owner, reorder_busy, seen, original, mut drag_rows) = {
+        let slot=Id::unique(("bp-checked-download-reorder",ui.ctx().viewport_id(),bp.in_game()));
+        let lease=Id::new((owner,f.app.state.launch_epoch,bp.page_focus_epoch,bp.in_game(),&f.app.state.account));
+        let busy=native_reorder::poll(ui,f,slot,lease);
+        let seen=native_reorder::Seen {scope:action_scope,frame,witness:native_witness.clone()};
+        let prior=if menu.is_some() {
+            ui.data(|d|d.get_temp::<native_reorder::Seen>(slot.with("menu")))
+        } else {
+            ui.data(|d|d.get_temp::<native_reorder::Seen>(slot.with("previous")))
+                .filter(|p|p.frame.checked_add(1)==Some(frame))
+        };
+        if ui.ctx().current_pass_index()==0 {
+            ui.data_mut(|d|d.insert_temp(slot.with("previous"),seen.clone()));
+        }
+        (slot,lease,busy,seen,prior,Vec::<(AppId,Rect,Rect)>::new())
+    };
     let scrolling = f.stick_scroll != 0.0 || ui.input(re5_download_scroll_active);
     let settled = { let scroll = bp.scroller("page"); (scroll.pos - scroll.target).abs() < 0.5 };
     let action_frame = Re5DownloadActionFrame { frame, scope: action_scope,
@@ -16236,6 +16352,8 @@ fn steam_downloads(
         bp.bg_want = bp.bg_want.or(Some(id));
     } else if let Some(Re5DownloadHero::Pending(id)) = hero_top {
         let row = re5_download_pending_row(f, id, 0, queue.len(), true);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        { let visible=top_rect.intersect(ui.clip_rect()); if visible.is_positive(){drag_rows.push((id,Rect::NOTHING,visible));} }
         re5_download_top_input(bp, ui, top_rect, &row, browse, request_options, frame, &mut menu, &mut chosen);
         let layout = ssv::layout_downloads_active_top_section(top_rect, false, false, false, false, s);
         paint_re5_active_hero_and_logo(ui, f, &layout, id, &row.title, show_remote_pill, s);
@@ -16587,6 +16705,11 @@ fn steam_downloads(
         }
         for row in rows {
             let layout = re5_download_row_layout(left, width, y, s);
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if i==0 && let Some(id)=row.app {
+                let target=layout.row.intersect(ui.clip_rect());
+                if target.is_positive() {drag_rows.push((id,layout.art.intersect(target),target));}
+            }
             let row_browse = browse && chosen.is_none() && menu.is_none();
             let (activate, options) = re5_download_row(bp, ui, layout, row, s, row_browse, request_options);
             if row_browse && !preferred && bp.preferred.is_none() {
@@ -16609,6 +16732,15 @@ fn steam_downloads(
             y = layout.row.bottom();
         }
         y += (if i == 0 && rows.is_empty() { 9.0 } else { 17.0 }) * s;
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if menu.is_some_and(|m|m.opened==frame) && ui.ctx().current_pass_index()==0 {
+        ui.data_mut(|d|d.insert_temp(reorder_slot.with("menu"),seen.clone()));
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if let Some(result)=native_reorder::drag(ui,reorder_slot.with("drag"),&seen,&drag_rows,
+        action_frame.settled && browse && chosen.is_none() && menu.is_none() && !reorder_busy) {
+        native_reorder::submit(ui,f,reorder_slot,reorder_owner,native_witness.clone(),result.ok(),reorder_busy);
     }
     if let (Some(row), Some(open)) = (menu_row, menu) {
         let (outcome, action) = re5_download_menu(bp, ui, f, s, row, open);
@@ -16718,10 +16850,17 @@ fn steam_downloads(
             Re5DownloadAction::Pause(id) => f.app.client.send(Command::PauseDownload { app_id: id }),
             Re5DownloadAction::Resume(id) => f.app.client.send(Command::ResumeDownload { app_id: id }),
             Re5DownloadAction::Move(from, to) if from < queue.len() && to < queue.len() && from != to => {
-                let mut next = queue.to_vec();
-                let id = next.remove(from);
-                next.insert(to, id);
-                f.app.client.send(Command::ReorderDownloads(next));
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                native_reorder::submit(ui,f,reorder_slot,reorder_owner,
+                    original.as_ref().filter(|s|s.matches(action_scope,&native_witness)).and_then(|s|s.witness.clone()),
+                    w35_move_ids(queue,from,to),reorder_busy);
+                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                {
+                    let mut next = queue.to_vec();
+                    let id = next.remove(from);
+                    next.insert(to, id);
+                    f.app.client.send(Command::ReorderDownloads(next));
+                }
             }
             Re5DownloadAction::Stop(id, false, verifying) => cancel_transfer(bp, ui, f, id, verifying),
             Re5DownloadAction::Stop(id, true, _) => {
@@ -16760,6 +16899,15 @@ fn steam_downloads(
 #[cfg(test)]
 mod re5_download_tests {
     use super::*;
+
+    #[test]
+    fn w35_checked_move_preserves_painted_target_not_index_after_change() {
+        let queue = [51,17,42];
+        assert_eq!(w35_move_ids(&queue,0,1),Some((51,17)));
+        assert_eq!(w35_move_ids(&queue,2,0),Some((42,51)));
+        for (from,to) in [(1,1),(0,3),(usize::MAX,0)] {assert_eq!(w35_move_ids(&queue,from,to),None);}
+        assert_eq!(w35_move_ids(&[0,3],0,1),None);
+    }
 
     #[test]
     fn w122_downloads_producer_uses_popped_worker_not_first_pending_id() {
@@ -18189,7 +18337,8 @@ fn downloads(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
     let mut y = top + DOWNLOADS_INSET * s;
     let left = f.view.left() + f.pad;
     let width = f.view.width() - 2.0 * f.pad;
-    let steam_skin = is_steam_skin(ui.ctx());
+    // Native uses the published queue and checked reorder, never legacy raw controls.
+    let steam_skin = cfg!(all(target_os="linux",target_arch="aarch64")) || is_steam_skin(ui.ctx());
     let reduced_motion = f.app.prefs.bigpicture_instant_menus || paint::is_reduced_motion_ctx(ui.ctx());
     let online = f.app.state.online();
     let mut active: Vec<model::DownloadStatus> = f.app.state.downloads.values().filter(|d| !matches!(d.phase, model::DownloadPhase::Done | model::DownloadPhase::Failed)).cloned().collect();
@@ -18406,6 +18555,7 @@ fn downloads(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
             }
             if let Some((x, w)) = up_x {
                 let (_, up_hit) = downloads_button(bp, ui, f, Id::unique(("bp-q-up", *id)), pos2(x, row.center().y - 36.0 * s), w, Some(icons::CARET_UP), "", Kind::Secondary, None);
+                #[cfg(not(all(target_os="linux",target_arch="aarch64")))]
                 if up_hit.activated {
                     let mut next = queue.clone();
                     next.swap(n - 1, n);
@@ -18414,6 +18564,7 @@ fn downloads(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
             }
             if let Some((x, w)) = dn_x {
                 let (_, dn_hit) = downloads_button(bp, ui, f, Id::unique(("bp-q-down", *id)), pos2(x, row.center().y - 36.0 * s), w, Some(icons::CARET_DOWN), "", Kind::Secondary, None);
+                #[cfg(not(all(target_os="linux",target_arch="aarch64")))]
                 if dn_hit.activated {
                     let mut next = queue.clone();
                     next.swap(n, n + 1);
