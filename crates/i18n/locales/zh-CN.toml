@@ -6883,3 +6883,10 @@
 "This preference is unavailable." = "此偏好设置不可用。"
 "Unavailable: no verified playable startup movie." = "不可用：没有已确认可播放的启动动画。"
 "Use up to 127 characters without control characters." = "最多输入 127 个字符，不得包含控制字符。"
+
+# W50: verified gyro and screen reader status
+"Gyro mapping saved; runtime output is not verified here." = "陀螺仪映射已保存；此处尚未验证运行时输出。"
+"Mouse mode requires an authorized native foreground game and relative pointer output." = "鼠标模式需要已获授权且在前台运行的原生游戏，以及相对指针输出。"
+"Read public focused controls aloud." = "朗读当前获得焦点的公开控件。"
+"Screen reader settings unavailable." = "屏幕阅读器设置不可用。"
+"Screen reader unavailable. Change a setting or disable it to retry." = "屏幕阅读器不可用。请更改设置，或关闭后重试。"

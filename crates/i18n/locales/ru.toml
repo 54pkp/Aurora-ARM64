@@ -7006,3 +7006,10 @@
 "This preference is unavailable." = "Эта настройка недоступна."
 "Unavailable: no verified playable startup movie." = "Недоступно: нет заставок запуска с подтверждённой возможностью воспроизведения."
 "Use up to 127 characters without control characters." = "Используйте до 127 символов без управляющих символов."
+
+# W50: verified gyro and screen reader status
+"Gyro mapping saved; runtime output is not verified here." = "Назначение гироскопа сохранено. Фактический вывод здесь не проверен."
+"Mouse mode requires an authorized native foreground game and relative pointer output." = "Для режима мыши требуется разрешённая нативная игра на переднем плане и вывод относительных перемещений указателя."
+"Read public focused controls aloud." = "Озвучивать общедоступные элементы управления в фокусе."
+"Screen reader settings unavailable." = "Настройки экранного диктора недоступны."
+"Screen reader unavailable. Change a setting or disable it to retry." = "Экранный диктор недоступен. Измените настройку или отключите его, чтобы повторить попытку."
