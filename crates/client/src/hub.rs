@@ -389,6 +389,18 @@ pub struct ChangeNote {
     pub text: String,
 }
 
+/// Coverage of the separately fetched children of a native Workshop detail.
+#[derive(Debug, Clone, Default)]
+pub struct WorkshopDependencies {
+    /// Visible and unresolved declared IDs, in the parent's order.
+    pub order: Vec<u64>,
+    /// Only these unresolved IDs can reuse previously authorized metadata.
+    pub unresolved: Vec<u64>,
+    /// Explicitly restricted IDs; never carry names or other child metadata.
+    pub hidden: Vec<u64>,
+    pub incomplete: bool,
+}
+
 /// A Workshop item or guide with everything its page shows.
 #[derive(Debug, Clone, Default)]
 pub struct Item {
@@ -399,6 +411,8 @@ pub struct Item {
     pub previews: Vec<Preview>,
     /// Items this one needs (title, preview), in Steam's order.
     pub required: Vec<FileEntry>,
+    /// Only signed native Workshop detail replies carry dependency coverage.
+    pub workshop_dependencies: Option<WorkshopDependencies>,
     pub change_notes: Vec<ChangeNote>,
     pub change_total: u32,
     pub lifetime_subscriptions: u64,
@@ -1121,12 +1135,9 @@ pub(crate) async fn handle(conn: Connection, me: SteamId, web: Result<Arc<Web>, 
     match req {
         Request::WorkshopItem { ticket } => {
             let result = if ticket.valid_for(me) {
-                tokio::time::timeout(
-                    WORKSHOP_ITEM_READ_TIMEOUT,
-                    item_with_scope(&conn, me, ticket.file_id, &ticket.language, Some(ticket.app_id)),
-                )
-                .await
-                .map_or(Err(WorkshopItemFailure::TimedOut), |r| r.map_err(|(reason, _)| reason))
+                item_with_scope(&conn, me, ticket.file_id, &ticket.language, Some(ticket.app_id))
+                    .await
+                    .map_err(|(reason, _)| reason)
             } else {
                 Err(WorkshopItemFailure::Rejected)
             };
@@ -1499,7 +1510,7 @@ async fn public_media(conn: &Connection, ticket: &ReaderTicket, kind: FileKind, 
     public_media_page(ticket.app, kind, page, response)
 }
 
-async fn details(conn: &Connection, ids: Vec<u64>, language: &str, full: bool) -> Result<Vec<PublishedFileDetails>, String> {
+async fn details(conn: &Connection, ids: Vec<u64>, language: &str, full: bool) -> Result<Vec<PublishedFileDetails>, net::Error> {
     let req = CPublishedFileGetDetailsRequest {
         publishedfileids: ids,
         includetags: Some(true),
@@ -1510,8 +1521,89 @@ async fn details(conn: &Connection, ids: Vec<u64>, language: &str, full: bool) -
         language: Some(language_id(language)),
         ..Default::default()
     };
-    let r: CPublishedFileGetDetailsResponse = conn.call("PublishedFile.GetDetails#1", &req).await.map_err(|e| e.to_string())?;
+    let r: CPublishedFileGetDetailsResponse = conn.call("PublishedFile.GetDetails#1", &req).await?;
     Ok(r.publishedfiledetails)
+}
+
+fn workshop_child_ids(parent: &PublishedFileDetails) -> (Vec<u64>, bool) {
+    let mut incomplete = parent.num_children.is_some_and(|n| n as usize != parent.children.len());
+    let mut children: Vec<_> = parent.children.iter().filter(|c| c.file_type() == 0).collect();
+    children.sort_by_key(|c| c.sortorder());
+    let mut ids = Vec::new();
+    for child in children {
+        let id = child.publishedfileid();
+        if id == 0 || id == parent.publishedfileid() {
+            incomplete = true;
+        } else if !ids.contains(&id) {
+            if ids.len() == crate::workshop::MAX_DEPENDENCY_ITEMS {
+                incomplete = true;
+                break;
+            }
+            ids.push(id);
+        }
+    }
+    (ids, incomplete)
+}
+
+enum WorkshopChildReply<'a> {
+    Returned(&'a [PublishedFileDetails]),
+    Unavailable,
+    Denied,
+}
+
+fn workshop_child_snapshot(
+    app: AppId, ids: &[u64], incomplete: bool, reply: WorkshopChildReply<'_>,
+) -> (Vec<FileEntry>, WorkshopDependencies) {
+    let mut coverage = WorkshopDependencies { incomplete, ..Default::default() };
+    let mut required = Vec::new();
+    let rows = match reply {
+        WorkshopChildReply::Returned(rows) => rows,
+        // Transient lookup failure is not evidence of a removed relation.
+        WorkshopChildReply::Unavailable => {
+            coverage.incomplete |= !ids.is_empty();
+            coverage.order.extend_from_slice(ids);
+            coverage.unresolved.extend_from_slice(ids);
+            return (required, coverage);
+        }
+        // Explicit service denial grants no authority to reuse child content.
+        WorkshopChildReply::Denied => {
+            coverage.incomplete |= !ids.is_empty();
+            return (required, coverage);
+        }
+    };
+
+    for &id in ids {
+        let mut matches = rows.iter().filter(|row| row.publishedfileid() == id);
+        // A restricted duplicate wins over any visible copy. Do not hand its
+        // metadata to the caller or request the creator's persona.
+        if matches.clone().any(|row| row.result() == 15 || (row.consumer_appid() == app
+            && (row.banned() || row.maybe_inappropriate_sex() || row.spoiler_tag()
+                || row.content_descriptorids.iter().any(|c| MATURE.contains(c)))))
+        {
+            coverage.hidden.push(id);
+            continue;
+        }
+        match (matches.next(), matches.next()) {
+            (Some(row), None) if row.result() == 1 && row.consumer_appid() == app && row.file_type() == 0 => {
+                coverage.order.push(id);
+                required.push(entry(row));
+            }
+            (None, None) => {
+                coverage.incomplete = true;
+                coverage.order.push(id);
+                coverage.unresolved.push(id);
+            }
+            (Some(row), None) if !matches!(row.result(), 1 | 9) => {
+                coverage.incomplete = true;
+                coverage.order.push(id);
+                coverage.unresolved.push(id);
+            }
+            // Contradictory scope, definite removal, or ambiguous duplicates:
+            // do not pick a payload or resurrect an earlier one.
+            _ => coverage.incomplete = true,
+        }
+    }
+    (required, coverage)
 }
 
 async fn item(conn: &Connection, me: SteamId, file_id: u64, language: &str) -> Result<Item, String> {
@@ -1521,9 +1613,16 @@ async fn item(conn: &Connection, me: SteamId, file_id: u64, language: &str) -> R
 async fn item_with_scope(
     conn: &Connection, me: SteamId, file_id: u64, language: &str, workshop_app: Option<AppId>,
 ) -> Result<Item, (WorkshopItemFailure, String)> {
-    let d = details(conn, vec![file_id], language, true)
-        .await
-        .map_err(|e| (WorkshopItemFailure::Unavailable, e))?
+    let deadline = workshop_app.map(|_| tokio::time::Instant::now() + WORKSHOP_ITEM_READ_TIMEOUT);
+    let parent = details(conn, vec![file_id], language, true);
+    let parent = if let Some(deadline) = deadline {
+        tokio::time::timeout_at(deadline, parent).await
+            .map_err(|_| (WorkshopItemFailure::TimedOut, "Workshop item lookup timed out.".to_owned()))?
+    } else {
+        parent.await
+    };
+    let d = parent
+        .map_err(|e| (WorkshopItemFailure::Unavailable, e.to_string()))?
         .into_iter()
         .next()
         .ok_or_else(|| (WorkshopItemFailure::Missing, "Steam didn't find this item".into()))?;
@@ -1565,7 +1664,28 @@ async fn item_with_scope(
             it.previews.push(Preview { url, youtube: yt });
         }
     }
-    // Required items: one more lookup for their names.
+    if let (Some(app), Some(deadline)) = (workshop_app, deadline) {
+        let (ids, incomplete) = workshop_child_ids(&d);
+        let queried = if ids.is_empty() {
+            None
+        } else {
+            Some(tokio::time::timeout_at(deadline, details(conn, ids.clone(), language, false)).await)
+        };
+        let reply = match &queried {
+            None => WorkshopChildReply::Returned(&[]),
+            Some(Ok(Ok(rows))) => WorkshopChildReply::Returned(rows),
+            Some(Ok(Err(net::Error::EResult(code, _)))) if *code == net::eresult::ACCESS_DENIED =>
+                WorkshopChildReply::Denied,
+            _ => WorkshopChildReply::Unavailable,
+        };
+        let (required, coverage) = workshop_child_snapshot(app, &ids, incomplete, reply);
+        it.required = required;
+        it.workshop_dependencies = Some(coverage);
+        // Native detail does not use legacy change notes or voting metadata.
+        // Neither can make an already authorized parent fail after the child lookup.
+        return Ok(it);
+    }
+    // Legacy generic detail: one more lookup for required item names.
     let mut children: Vec<_> = d.children.iter().filter(|c| c.file_type() == 0).collect();
     children.sort_by_key(|c| c.sortorder());
     let ids: Vec<u64> = children.iter().map(|c| c.publishedfileid()).collect();
@@ -2161,6 +2281,61 @@ pub fn parse_thread(body: &str) -> Result<Thread, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w34_workshop_child_coverage_distinguishes_failed_empty_and_partial_lookup() {
+        let parent = PublishedFileDetails {
+            publishedfileid: Some(7),
+            num_children: Some(2),
+            children: vec![
+                published_file_details::Child { publishedfileid: Some(9), sortorder: Some(20), ..Default::default() },
+                published_file_details::Child { publishedfileid: Some(8), sortorder: Some(10), ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        let (ids, incomplete) = workshop_child_ids(&parent);
+        assert_eq!(ids, [8, 9]);
+        assert!(!incomplete);
+        for reply in [WorkshopChildReply::Unavailable, WorkshopChildReply::Returned(&[])] {
+            let (rows, evidence) = workshop_child_snapshot(11, &ids, incomplete, reply);
+            assert!(rows.is_empty());
+            assert!(evidence.incomplete);
+            assert_eq!(evidence.order, ids);
+            assert_eq!(evidence.unresolved, ids);
+        }
+        let child = PublishedFileDetails {
+            result: Some(1), publishedfileid: Some(9), consumer_appid: Some(11),
+            title: Some("authorized child".into()), ..Default::default()
+        };
+        let rows = [child.clone()];
+        let (visible, evidence) = workshop_child_snapshot(11, &ids, false, WorkshopChildReply::Returned(&rows));
+        assert_eq!(visible.iter().map(|row| row.id).collect::<Vec<_>>(), [9]);
+        assert_eq!(evidence.order, [8, 9]);
+        assert_eq!(evidence.unresolved, [8]);
+
+        let denied = workshop_child_snapshot(11, &ids, false, WorkshopChildReply::Denied).1;
+        assert!(denied.incomplete && denied.order.is_empty() && denied.unresolved.is_empty());
+
+        let duplicates = [child.clone(), PublishedFileDetails { banned: Some(true), ..child.clone() }];
+        let (visible, evidence) =
+            workshop_child_snapshot(11, &[9], false, WorkshopChildReply::Returned(&duplicates));
+        assert!(visible.is_empty() && evidence.order.is_empty() && evidence.unresolved.is_empty());
+        assert_eq!(evidence.hidden, [9]);
+
+        let wrong = [PublishedFileDetails { consumer_appid: Some(12), ..child }];
+        let (visible, evidence) = workshop_child_snapshot(11, &[9], false, WorkshopChildReply::Returned(&wrong));
+        assert!(visible.is_empty() && evidence.order.is_empty() && evidence.unresolved.is_empty());
+        assert!(evidence.incomplete);
+
+        let empty = PublishedFileDetails { children: Vec::new(), num_children: Some(0), ..parent };
+        let (ids, incomplete) = workshop_child_ids(&empty);
+        let (_, complete_empty) = workshop_child_snapshot(11, &ids, incomplete, WorkshopChildReply::Returned(&[]));
+        assert!(!complete_empty.incomplete && complete_empty.order.is_empty());
+        let truncated = PublishedFileDetails { num_children: Some(2), ..empty };
+        let (ids, incomplete) = workshop_child_ids(&truncated);
+        let (_, unknown_empty) = workshop_child_snapshot(11, &ids, incomplete, WorkshopChildReply::Returned(&[]));
+        assert!(unknown_empty.incomplete);
+    }
 
     #[test]
     fn w33_workshop_item_ticket_owner_and_legacy_cache_isolation() {

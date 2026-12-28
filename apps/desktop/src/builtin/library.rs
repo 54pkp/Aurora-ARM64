@@ -8626,6 +8626,33 @@ fn app_shortcut_cleanup_allowed(app:AppId,complete_scan:Option<&[InstalledGame]>
     app!=0&&same_scope&&own_authorization&&complete_scan.is_some_and(|rows|rows.iter().all(|row|row.app_id!=app))
 }
 
+fn uninstall_cleanup_warning(name: &str) -> String {
+    // Compose existing localized status labels. No paths or raw I/O errors
+    // reach this receipt, and the next action is storage review, not uninstall.
+    format!(
+        "{} · {} {}: {} · {}",
+        t!("{name} was uninstalled", name = name),
+        icons::WARNING,
+        t!("Clear"),
+        t!("Failed"),
+        t!("Recheck storage"),
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn w34_uninstall_cleanup_warning_keeps_success_and_storage_recovery() {
+    let name = "Synthetic game";
+    let text = uninstall_cleanup_warning(name);
+    let committed = t!("{name} was uninstalled", name = name).to_string();
+    let cleanup = format!("{}: {}", t!("Clear"), t!("Failed"));
+    let storage = t!("Recheck storage").to_string();
+    assert!(text.starts_with(committed.as_str()));
+    assert!(text.contains(cleanup.as_str()));
+    assert!(text.ends_with(storage.as_str()));
+    assert!(!contains_raw_path(&text));
+}
+
 /// A game being uninstalled in the background.
 struct Uninstalling {
     name: String,
@@ -8634,7 +8661,7 @@ struct Uninstalling {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     review: local::manage::UninstallReview,
     progress: Arc<Progress>,
-    result: Arc<Mutex<Option<Result<(), String>>>>,
+    result: Arc<Mutex<Option<Result<local::manage::UninstallCompletion, String>>>>,
 }
 
 impl Library {
@@ -8647,7 +8674,7 @@ impl Library {
             self.invalidate_qa_check(id);
             let name = job.name;
             match job.result.lock().unwrap().take() {
-                Some(Ok(())) => {
+                Some(Ok(local::manage::UninstallCompletion::Committed)) => {
                     // An AppID shortcut belongs to the app, not to the one
                     // uninstalled copy. This completion has no trusted,
                     // same-generation complete all-volume rescan receipt.
@@ -8658,8 +8685,12 @@ impl Library {
                         ctx.toast(t!("{name} was uninstalled and its desktop shortcut removed", name = name));
                     }else{ctx.toast(t!("{name} was uninstalled", name = name));}
                 }
+                Some(Ok(local::manage::UninstallCompletion::CommittedWithCleanupWarning)) => {
+                    tracing::warn!(app_id = id, "Game uninstall committed; temporary cleanup incomplete");
+                    ctx.toast(uninstall_cleanup_warning(&name));
+                }
                 Some(Err(e)) => {
-                    tracing::warn!(app_id = id, error = %e, "Game uninstall failed");
+                    tracing::warn!(app_id = id, "Game uninstall failed before commit");
                     ctx.toast(format_generic_io_error(&e));
                 }
                 None => {}
@@ -12861,7 +12892,8 @@ impl Library {
             let r=if admission.admit(){local::manage::uninstall_reviewed(&g,&progress,&review)}
                 else{Err(t!("The game or its installation has changed. Return to the game and try again.").to_owned())};
             #[cfg(not(all(target_os="linux",target_arch="aarch64")))]
-            let r = local::manage::uninstall_with(&g, &progress);
+            let r = local::manage::uninstall_with(&g, &progress)
+                .map(|()| local::manage::UninstallCompletion::Committed);
             *result.lock().unwrap() = Some(r);
             egui_ctx.request_repaint_of(egui::ViewportId::ROOT);
         });

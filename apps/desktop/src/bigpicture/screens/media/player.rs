@@ -6,7 +6,9 @@ use std::os::unix::fs::MetadataExt;
 use std::time::Instant;
 
 use crate::bigpicture::focus::Dir;
-use crate::bigpicture::steam_ui::primitives::{compute_sp_slider_geometry, paint_sp_slider_track};
+use crate::bigpicture::steam_ui::primitives::{
+    compute_sp_slider_geometry, paint_sp_slider_track, visible_selection_pointer,
+};
 
 use super::recording::RecordingAssetContainer;
 
@@ -326,12 +328,83 @@ fn playback_time(seconds: f64) -> String {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ButtonIntent {
+    Pause,
+    Play,
+    Replay,
+    SkipBack,
+    SkipForward,
+    Mute { was_muted: bool },
+}
+
+impl ButtonIntent {
+    fn transport(paused: bool, ended: bool) -> Self {
+        if ended { Self::Replay } else if paused { Self::Play } else { Self::Pause }
+    }
+
+    fn slot(self) -> usize {
+        match self {
+            Self::Pause | Self::Play | Self::Replay => 0,
+            Self::SkipBack => 1,
+            Self::SkipForward => 2,
+            Self::Mute { .. } => 5,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ButtonView {
+    proof: FrameProof,
+    intent: ButtonIntent,
+    rect: Rect,
+}
+
+#[derive(Default)]
+struct ButtonGesture {
+    shown: Option<(u64, ButtonView)>,
+    held: Option<(ButtonView, Option<Id>)>,
+}
+
+impl ButtonGesture {
+    fn observe(
+        &mut self,
+        frame: u64,
+        view: Option<ButtonView>,
+        pressed: bool,
+        pointer: (bool, bool),
+        focus_before: Option<Id>,
+        focus_after: Option<Id>,
+    ) -> Option<ButtonIntent> {
+        let previous = self.shown.take();
+        let held = self.held.take();
+        let view = view?;
+        self.shown = Some((frame, view));
+        let (clicked, down_on) = pointer;
+        // Egui targets the last registered widget. The new poll may already
+        // have changed its meaning before we first observe a physical down.
+        let continuous = previous.is_some_and(|(old_frame, old)| {
+            old_frame.checked_add(1) == Some(frame) && old == view
+        });
+        if !continuous || (!pressed && held != Some((view, focus_before))) {
+            return None;
+        }
+        if clicked {
+            Some(view.intent)
+        } else {
+            if down_on {
+                self.held = Some((view, focus_after));
+            }
+            None
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum PlaybackAction {
-    Toggle,
+    Button(ButtonIntent),
     Seek(f64),
     Volume(f32),
-    Mute,
     Back,
 }
 
@@ -397,6 +470,7 @@ pub(super) struct Session {
     notice: Option<PlaybackNotice>,
     seek_draft: Option<RailDraft>,
     volume_draft: Option<RailDraft>,
+    button_gestures: [ButtonGesture; 4],
     preferred: bool,
     selection: Option<SelectionPreview>,
 }
@@ -520,7 +594,8 @@ impl Session {
             login: Login::capture(&app.state), stamp, identity: identity_expected,
             publication, cancelled, initial: Some(InitialCheck { deadline, receipt }), verified: None,
             recheck: None, play_on_frame: selection.is_none(), closing: None, notice: None,
-            seek_draft: None, volume_draft: None, preferred: true, selection,
+            seek_draft: None, volume_draft: None, button_gestures: Default::default(),
+            preferred: true, selection,
         })
     }
 
@@ -610,6 +685,7 @@ impl Session {
     fn stop(&mut self, notice: Option<PlaybackNotice>) {
         self.seek_draft = None;
         self.volume_draft = None;
+        self.button_gestures = Default::default();
         self.cancelled.store(true, Ordering::Release);
         self.lease.cancel();
         if self.closing.is_none() {
@@ -625,6 +701,18 @@ impl Session {
         self.stop(None);
     }
 
+    fn button_intent(&self, slot: usize) -> Option<ButtonIntent> {
+        match slot {
+            0 => Some(ButtonIntent::transport(
+                self.player.is_paused(), self.player.status() == video::Status::Ended,
+            )),
+            1 => Some(ButtonIntent::SkipBack),
+            2 => Some(ButtonIntent::SkipForward),
+            5 if self.player.has_audio() => Some(ButtonIntent::Mute { was_muted: self.player.muted() }),
+            _ => None,
+        }
+    }
+
     fn playback_action(&mut self, action: PlaybackAction) {
         // Selection actions are handled by their own visible checked controls.
         // Ordinary seek, replay-from-zero or mixer commands cannot escape it.
@@ -633,19 +721,27 @@ impl Session {
             return;
         }
         match action {
-            PlaybackAction::Toggle if self.player.is_paused() || self.player.status() == video::Status::Ended => {
-                self.player.play();
-            }
-            PlaybackAction::Toggle => {
-                let position = self.player.position();
-                self.player.pause();
-                self.player.seek(position);
+            PlaybackAction::Button(intent) if self.button_intent(intent.slot()) == Some(intent) => {
+                match intent {
+                    ButtonIntent::Play | ButtonIntent::Replay => self.player.play(),
+                    ButtonIntent::Pause => {
+                        let position = self.player.position();
+                        self.player.pause();
+                        self.player.seek(position);
+                    }
+                    ButtonIntent::SkipBack | ButtonIntent::SkipForward => {
+                        if let Some(timeline) = RailRange::from_readback(self.player.position(), self.player.duration()) {
+                            let delta = if intent == ButtonIntent::SkipBack { -5.0 } else { 5.0 };
+                            self.player.seek(timeline.shifted(timeline.position, delta));
+                        }
+                    }
+                    ButtonIntent::Mute { was_muted } => self.player.set_muted(!was_muted),
+                }
             }
             PlaybackAction::Seek(position) => self.player.seek(position),
             PlaybackAction::Volume(volume) if self.player.has_audio() => {
                 self.player.set_volume(volume);
             }
-            PlaybackAction::Mute if self.player.has_audio() => self.player.set_muted(!self.player.muted()),
             PlaybackAction::Back => self.close(),
             _ => {}
         }
@@ -1031,14 +1127,14 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
     draw_rail(&painter, seek_rail, scale, &timestamp, timeline, s.seek_draft, seek_focus, f.t.text);
     draw_rail(&painter, volume_rail, scale, &audio_text, volume, s.volume_draft, volume_focus, f.t.text);
 
-    let play = if s.player.is_paused() || s.player.status() == video::Status::Ended { t!("Play") } else { t!("Pause") };
-    let mute = if s.player.muted() { t!("Unmute") } else { t!("Mute") };
+    let transport = ButtonIntent::transport(s.player.is_paused(), s.player.status() == video::Status::Ended);
+    let mute = s.player.muted();
     let controls = [
-        (0, play, proof.is_some(), PlaybackAction::Toggle),
-        (1, "−5 s", timeline.is_some(), PlaybackAction::Seek(timeline.map_or(0.0, |t| t.shifted(t.position, -5.0)))),
-        (2, "+5 s", timeline.is_some(), PlaybackAction::Seek(timeline.map_or(0.0, |t| t.shifted(t.position, 5.0)))),
-        (5, mute, audio, PlaybackAction::Mute),
-        (3, t!("Back"), true, PlaybackAction::Back),
+        (0, if transport == ButtonIntent::Pause { t!("Pause") } else { t!("Play") }, proof.is_some(), Some(transport)),
+        (1, "−5 s", timeline.is_some(), Some(ButtonIntent::SkipBack)),
+        (2, "+5 s", timeline.is_some(), Some(ButtonIntent::SkipForward)),
+        (5, if mute { t!("Unmute") } else { t!("Mute") }, audio, Some(ButtonIntent::Mute { was_muted: mute })),
+        (3, t!("Back"), true, None),
     ];
     bp.preferred = Some(s.control(0));
     if s.preferred && proof.is_some() {
@@ -1053,14 +1149,43 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
         seek.map(PlaybackAction::Seek).or_else(|| changed_volume.map(|v| PlaybackAction::Volume(v as f32)))
     };
     let width = area.width() / controls.len() as f32;
-    for (i, (slot, label, enabled, command)) in controls.into_iter().enumerate() {
+    let frame_nr = ui.ctx().cumulative_frame_nr();
+    let (pressed, pointer_busy, pointer_context_live) = ui.input(|input| {
+        let pressed = input.pointer.primary_pressed();
+        let cancelled = input.raw.events.iter().any(|event| matches!(event,
+            egui::Event::WindowFocused(false)
+                | egui::Event::Touch { phase: egui::TouchPhase::Cancel, .. }));
+        (pressed, pressed || input.pointer.primary_down() || input.pointer.primary_released(),
+            input.raw.focused && !cancelled)
+    });
+    for (i, (slot, label, enabled, intent)) in controls.into_iter().enumerate() {
         let left = area.left() + i as f32 * width;
         let rect = Rect::from_min_max(pos2(left, center_y), pos2(left + width, area.bottom())).shrink(2.0 * scale);
         let active = enabled && media_d01_visible(ui, rect, clip)
             && (!seek_pointer && !volume_pointer && s.seek_draft.is_none() && s.volume_draft.is_none() || slot == 3);
-        let hit = shelf_hit(active, || bp.focus.item(ui, s.control(slot), rect, clip, Place::Page));
-        if active && hit.activated && !bp.focus.moved && (action.is_none() || slot == 3) {
-            action = Some(command);
+        let id = s.control(slot);
+        let focus_before = bp.focus.current;
+        // The launcher already owns A/Enter as a one-shot edge. Never treat
+        // an unsealed egui click as that independent non-pointer path.
+        let focused_press = bp.focus.controller_press_on(id);
+        let hit = shelf_hit(active, || bp.focus.item(ui, id, rect, clip, Place::Page));
+        if let Some(intent) = intent {
+            let eligible = active && !bp.focus.moved && pointer_context_live && !ui.ctx().will_discard();
+            let view = proof.filter(|_| eligible && hit.response.is_some())
+                .map(|proof| ButtonView { proof, intent, rect });
+            let primary_click = hit.response.as_ref().is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
+            let down_on = hit.response.as_ref().is_some_and(|r| r.is_pointer_button_down_on());
+            let observed = visible_selection_pointer(ui, id, rect, clip, view.is_some(), primary_click, down_on);
+            let pointer_action = s.button_gestures[i].observe(
+                frame_nr, view, pressed, observed, focus_before, bp.focus.current,
+            );
+            let atomic_confirm = eligible && focused_press && hit.activated && !pointer_busy
+                && !hit.response.as_ref().is_some_and(|r| r.clicked());
+            if action.is_none() {
+                action = pointer_action.or_else(|| atomic_confirm.then_some(intent)).map(PlaybackAction::Button);
+            }
+        } else if active && hit.activated && !bp.focus.moved {
+            action = Some(PlaybackAction::Back);
         }
         if rect.is_positive() {
             let kind = if active { Kind::Secondary } else { Kind::Muted };
@@ -1107,6 +1232,83 @@ mod tests{
         }}}
         assert!(!can_offer(None,false));assert!(!can_offer(None,true));
     }
+    fn button_view(ticket: u64, epoch: u64, pts: f64, seq: u64, intent: ButtonIntent) -> ButtonView {
+        let frame = video::LocalDecodedFrame {
+            ticket, decode_epoch: epoch, sequence: seq, pts_seconds: pts,
+            texture: egui::TextureId::Managed(0), size: vec2(32.0, 18.0),
+        };
+        ButtonView {
+            proof: FrameProof::from_frame(&frame, Version(1, 2, 3, 4, 5)),
+            intent,
+            rect: Rect::from_min_size(pos2(0.0, 0.0), vec2(60.0, 30.0)),
+        }
+    }
+
+    #[test]
+    fn w34_clip_buttons_keep_the_original_obligation_across_pts_and_natural_end() {
+        let pause = ButtonIntent::transport(false, false);
+        let play = ButtonIntent::transport(true, false);
+        let replay = ButtonIntent::transport(true, true);
+        assert_eq!(pause, ButtonIntent::Pause);
+        assert_eq!(play, ButtonIntent::Play);
+        assert_eq!(replay, ButtonIntent::Replay);
+        let mut gesture = ButtonGesture::default();
+        let focus = Some(Id::new("test-transport"));
+        let start = button_view(7, 3, 6.0, 8, pause);
+        let later = button_view(7, 3, 6.9, 9, pause);
+        let ended = button_view(7, 3, 7.0, 10, replay);
+        assert_eq!(start, later, "normal PTS/sequence advance must not revoke the witness");
+        let mut step = |nr, view, pressed, pointer| {
+            gesture.observe(nr, Some(view), pressed, pointer, focus, focus)
+        };
+        assert_eq!(step(1, start, false, (false, false)), None);
+        assert_eq!(step(2, start, true, (false, true)), None);
+        assert_eq!(step(3, later, false, (true, false)), Some(pause));
+        assert_eq!(step(4, start, true, (false, true)), None);
+        assert_eq!(step(5, ended, false, (true, false)), None, "Pause cannot turn into replay");
+        assert_eq!(step(6, ended, true, (false, true)), None);
+        assert_eq!(step(7, ended, false, (true, false)), Some(replay));
+        let paused = button_view(7, 3, 6.0, 8, play);
+        assert_eq!(step(8, paused, false, (false, false)), None);
+        assert_eq!(step(9, ended, true, (true, false)), None, "a same-batch tap cannot target a different last-painted action");
+        assert_eq!(step(10, paused, false, (false, false)), None);
+        assert_eq!(step(11, paused, true, (false, true)), None);
+        assert_eq!(step(12, paused, false, (true, false)), Some(play));
+    }
+
+    #[test]
+    fn w34_clip_buttons_revoke_on_ticket_epoch_authorization_focus_or_mute_change() {
+        let source = ButtonIntent::Mute { was_muted: false };
+        let current = button_view(7, 3, 1.0, 1, source);
+        let focus = Some(Id::new("test-mute"));
+        let away = Some(Id::new("test-other"));
+        let mut other_verified = current;
+        other_verified.proof.verified = Version(2, 2, 3, 4, 5);
+        for (replacement, new_focus) in [
+            (Some(button_view(8, 3, 1.0, 1, source)), focus),
+            (Some(button_view(7, 4, 1.0, 1, source)), focus),
+            (Some(other_verified), focus),
+            (None, focus),
+            (Some(current), away),
+            (Some(button_view(7, 3, 1.0, 1, ButtonIntent::Mute { was_muted: true })), focus),
+        ] {
+            let mut gesture = ButtonGesture::default();
+            assert_eq!(gesture.observe(1, Some(current), false, (false, false), focus, focus), None);
+            assert_eq!(gesture.observe(2, Some(current), true, (false, true), focus, focus), None);
+            assert_eq!(gesture.observe(3, replacement, false, (false, true), new_focus, new_focus), None);
+            assert_eq!(gesture.observe(4, Some(current), false, (true, false), focus, focus), None,
+                "restoring the old state must not revive its held receipt");
+        }
+        let mut gesture = ButtonGesture::default();
+        assert_eq!(gesture.observe(1, Some(current), false, (false, false), away, away), None);
+        assert_eq!(gesture.observe(2, Some(current), true, (false, true), away, focus), None);
+        assert_eq!(gesture.observe(3, Some(current), false, (true, false), focus, focus), Some(source));
+        assert_eq!(gesture.observe(3, Some(current), false, (true, false), focus, focus), None);
+        assert_eq!(gesture.observe(4, Some(current), true, (false, true), focus, focus), None);
+        assert_eq!(gesture.observe(6, Some(current), false, (true, false), focus, focus), None,
+            "a hidden or unpainted frame breaks the held receipt");
+    }
+
     #[test]
     fn w27_selection_preview_is_half_open_and_requires_the_real_authorized_frame_ticket() {
         let range = ClipTrimRange { start_secs: 3, end_secs: 8 };

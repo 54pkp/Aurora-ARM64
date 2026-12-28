@@ -2841,6 +2841,18 @@ impl Client {
             && self.send_with_review(Command::LoadStoreRecommendations { ticket }, None)
     }
 
+    /// Try to enqueue one already-reviewed move on the engine channel.
+    /// True means enqueued in the transport, never a MoveAccepted or a transfer start.
+    /// Actor admission and the mover's existing scope and lock checks stay authoritative.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub fn try_enqueue_reviewed_move(
+        &self, game: model::InstalledGame, dest_library: PathBuf, selection: odin_storage::Selection,
+    ) -> bool {
+        matches!(&self.tx, ClientTx::Engine(..)) && self.send_with_review(
+            Command::MoveGame { game, dest_library, selection: Ok(selection) }, None,
+        )
+    }
+
     pub fn send(&self, cmd: Command) {
         let cmd = match cmd {
             Command::LoadStoreRecommendations { ticket } => {
@@ -3014,6 +3026,62 @@ mod detail_social;
 #[cfg(test)]
 mod w13_explicit_admission_tests {
     use super::*;
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn w34_reviewed_move_enqueue_is_not_actor_acceptance() {
+        let ticket = session::ui_w18_move_fixture(9, 3);
+        let game = model::InstalledGame {
+            app_id: ticket.app(), name: "Fixture".into(),
+            library: ticket.source_library().into(), install_dir: ticket.source_path().into(),
+            size_on_disk: 32, last_updated: Some(1), last_update_bytes: None, last_played: None,
+            playtime_minutes: None, state: model::InstallState::Installed,
+        };
+        assert!(ticket.matches_source(&game));
+        let dest = ticket.selection().destination_requested().to_owned();
+        let selection = ticket.selection().clone();
+
+        let (custom_tx, mut custom_rx) = mpsc::unbounded_channel();
+        let custom = Client::from_sender(custom_tx);
+        assert!(!custom.try_enqueue_reviewed_move(game.clone(), dest.clone(), selection.clone()));
+        assert!(matches!(custom_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+        // The unrelated ordinary send keeps its existing behavior.
+        custom.send(Command::MoveGame { game: game.clone(), dest_library: dest.clone(), selection: Ok(selection.clone()) });
+        assert!(matches!(custom_rx.try_recv(), Ok(Command::MoveGame {
+            game: forwarded, dest_library, selection: Ok(forwarded_selection),
+        }) if ticket.matches_source(&forwarded) && dest_library == dest && forwarded_selection == selection));
+
+        // Real transport type with an in-memory receiver only. No actor or worker is started.
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let engine = Client { tx: ClientTx::Engine(tx, session::CloudInbox::default()), ..custom };
+        let mut state = State::default();
+        state.steam_id = ticket.owner();
+        state.launch_epoch = ticket.login_epoch();
+        state.phase = state::Phase::LoggedIn;
+        assert!(engine.try_enqueue_reviewed_move(game.clone(), dest.clone(), selection.clone()));
+        assert!(rx.try_recv().is_ok());
+        assert!(matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+        assert!(state.move_status(ticket.app()).is_none());
+
+        let progress = local::manage::Progress::default();
+        let snapshot = odin_storage::MoveSnapshot::read(ticket.clone(), &progress);
+        state.apply(&Event::MoveProgressScoped(snapshot.clone()));
+        assert!(state.move_status(ticket.app()).is_none());
+        let stale = session::ui_w18_move_fixture(8, 2);
+        state.apply(&Event::MoveAccepted(odin_storage::MoveSnapshot::read(stale, &progress)));
+        assert!(state.move_status(ticket.app()).is_none());
+        let wrong_owner = odin_storage::MoveTicket::new(
+            ticket.owner() + 1, ticket.login_epoch(), ticket.app(), ticket.job(), selection.clone(), &game,
+        );
+        state.apply(&Event::MoveAccepted(odin_storage::MoveSnapshot::read(wrong_owner, &progress)));
+        assert!(state.move_status(ticket.app()).is_none());
+        state.apply(&Event::MoveAccepted(snapshot));
+        assert_eq!(state.move_status(ticket.app()).unwrap().ticket, ticket);
+
+        rx.close();
+        assert!(!engine.try_enqueue_reviewed_move(game, dest, selection));
+        assert!(rx.try_recv().is_err());
+    }
 
     #[test]
     fn w33_store_recs_admission_reports_only_real_channel_enqueue() {

@@ -406,6 +406,57 @@ fn review_step(cancelled: bool, expected: Option<u64>, probe: Option<&SpaceResul
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum MoveEnqueueError {
+    InputChanged,
+    TransportUnavailable,
+}
+
+fn enqueue_confirmed_move(
+    input: Option<&Input>,
+    stamp: Option<InputStamp>,
+    enqueue: impl FnOnce() -> bool,
+) -> Result<(), MoveEnqueueError> {
+    // Serialize only the original nonblocking send with input invalidation.
+    let delivered = match (input, stamp) {
+        (Some(input), Some(stamp)) => input.if_current(stamp, enqueue),
+        (None, None) => Some(enqueue()),
+        _ => None,
+    };
+    match delivered {
+        Some(true) => Ok(()),
+        Some(false) => Err(MoveEnqueueError::TransportUnavailable),
+        None => Err(MoveEnqueueError::InputChanged),
+    }
+}
+
+fn finish_move_enqueue(
+    bp: &mut BigPicture,
+    ctx: &egui::Context,
+    f: &mut Frame,
+    id: AppId,
+    back: Id,
+    result: Result<(), MoveEnqueueError>,
+) {
+    let message = match result {
+        Ok(()) => {
+            // This is only navigation after enqueue, not actor acceptance.
+            // Move status is published only by the actor's scoped receipt.
+            bp.focus.current = Some(Id::unique(("bp-manage-fav", id)));
+            return;
+        }
+        Err(MoveEnqueueError::InputChanged) => t!("Storage or session changed. Review the move again."),
+        Err(MoveEnqueueError::TransportUnavailable) => {
+            t!("The request could not be sent. Review the changes and try again.")
+        }
+    };
+    // The review was already taken. Restore the target, never the confirmation
+    // or command, so retrying requires a new review and explicit confirmation.
+    bp.manage.next_focus = Some(back);
+    f.actions.push(extensions::Action::Toast(message.into()));
+    ctx.request_repaint();
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ReviewedCopy {
     app: AppId,
@@ -1530,30 +1581,10 @@ fn render_d01_move_modal(
             f.actions.push(extensions::Action::Toast(t!("Storage or session changed. Review the move again.").into()));
             ui.ctx().request_repaint();
         } else {
-            let send = || {
-                f.app.client.send(Command::MoveGame {
-                    game: g.clone(),
-                    dest_library: r.destination,
-                    selection: Ok(r.selection),
-                })
-            };
-            let sent = match (input, visit.wake) {
-                (Some(input), Some(stamp)) => input.if_current(stamp, send).is_some(),
-                (None, None) => {
-                    send();
-                    true
-                }
-                _ => false,
-            };
-            if sent {
-                bp.focus.current = Some(Id::unique(("bp-manage-fav", id)));
-            } else {
-                bp.manage.next_focus = Some(back);
-                f.actions.push(extensions::Action::Toast(
-                    t!("Storage or session changed. Review the move again.").into(),
-                ));
-                ui.ctx().request_repaint();
-            }
+            let result = enqueue_confirmed_move(input.as_ref(), visit.wake, || {
+                f.app.client.try_enqueue_reviewed_move(g.clone(), r.destination, r.selection)
+            });
+            finish_move_enqueue(bp, ui.ctx(), f, id, back, result);
         }
     } else {
         if matches!(probe, Some(Err(_))) {
@@ -1921,30 +1952,10 @@ pub(super) fn show(
                 f.actions.push(extensions::Action::Toast(t!("Storage or session changed. Review the move again.").into()));
                 ui.ctx().request_repaint();
             } else {
-                let send = || {
-                    f.app.client.send(Command::MoveGame {
-                        game: g.clone(),
-                        dest_library: r.destination,
-                        selection: Ok(r.selection),
-                    })
-                };
-                let sent = match (input, visit.wake) {
-                    (Some(input), Some(stamp)) => input.if_current(stamp, send).is_some(),
-                    (None, None) => {
-                        send();
-                        true
-                    }
-                    _ => false,
-                };
-                if sent {
-                    bp.focus.current = Some(Id::unique(("bp-manage-fav", id)));
-                } else {
-                    bp.manage.next_focus = Some(back);
-                    f.actions.push(extensions::Action::Toast(
-                        t!("Storage or session changed. Review the move again.").into(),
-                    ));
-                    ui.ctx().request_repaint();
-                }
+                let result = enqueue_confirmed_move(input.as_ref(), visit.wake, || {
+                    f.app.client.try_enqueue_reviewed_move(g.clone(), r.destination, r.selection)
+                });
+                finish_move_enqueue(bp, ui.ctx(), f, id, back, result);
             }
         } else {
             // Capacity failures remain visible but withdraw consent.
@@ -2272,6 +2283,43 @@ fn review_expires_across_gaps_navigation_and_wake() {
         }
         .follows(old)
     );
+}
+
+#[cfg(test)]
+#[test]
+fn w34_move_enqueue_distinguishes_closed_transport_from_expired_press() {
+    use crate::odin_resume::Action;
+    use MoveEnqueueError::{InputChanged, TransportUnavailable};
+
+    let (input, invalidate) = Input::test_pair();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let stamp = input.stamp();
+
+    assert_eq!(enqueue_confirmed_move(Some(&input), Some(stamp), || tx.send(()).is_ok()), Ok(()));
+    rx.try_recv().expect("exactly one enqueue for a fresh press");
+    assert!(matches!(rx.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)));
+    rx.close();
+    assert_eq!(enqueue_confirmed_move(Some(&input), Some(stamp), || tx.send(()).is_ok()),
+        Err(TransportUnavailable));
+    assert_eq!(enqueue_confirmed_move(None, None, || tx.send(()).is_ok()), Err(TransportUnavailable));
+
+    invalidate(Action::PrepareForSleep);
+    let no_enqueue = || panic!("a stale, sleeping, or mismatched press must not call the transport");
+    assert_eq!(enqueue_confirmed_move(Some(&input), Some(stamp), no_enqueue), Err(InputChanged));
+    assert_eq!(enqueue_confirmed_move(Some(&input), Some(input.stamp()), no_enqueue), Err(InputChanged));
+    invalidate(Action::Resume);
+    assert_eq!(enqueue_confirmed_move(Some(&input), Some(stamp), no_enqueue), Err(InputChanged));
+    assert_eq!(enqueue_confirmed_move(Some(&input), None, no_enqueue), Err(InputChanged));
+    assert_eq!(enqueue_confirmed_move(None, Some(stamp), no_enqueue), Err(InputChanged));
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    assert!(matches!(rx.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)));
+    assert_eq!(enqueue_confirmed_move(Some(&input), Some(input.stamp()), || tx.send(()).is_ok()), Ok(()));
+    rx.try_recv().expect("exactly one enqueue for a fresh press");
+    assert!(matches!(rx.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)));
+    assert_eq!(enqueue_confirmed_move(None, None, || tx.send(()).is_ok()), Ok(()));
+    rx.try_recv().expect("exactly one enqueue without a resume monitor");
+    assert!(matches!(rx.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)));
 }
 
 #[cfg(test)]

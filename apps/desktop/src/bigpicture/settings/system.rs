@@ -406,6 +406,9 @@ pub(super) struct BluetoothProbeSnapshot {
     pub(super) rfkill: Vec<bluez_manager::RfkillEntry>,
     pub(super) devices: Vec<bluez_manager::BluetoothDeviceInfo>,
     pub(super) available: bool,
+    // Timestamp from the worker before sampling, never the UI receipt time.
+    pub(super) sampled_at: Option<Instant>,
+    pub(super) witnesses: Vec<bluez_manager::BtDeviceWitness>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -2096,7 +2099,7 @@ fn scan_notice(outcome: bluez_manager::DiscoveryOutcome) -> Option<String> {
     Some(format!("{}: {detail}", t!("Action failed")))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum BtRowAction { Disconnect, Connect, PairAndConnect }
 
 impl BtRowAction {
@@ -2147,6 +2150,185 @@ fn w25_bluetooth_connected_wins_over_pairing_for_all_four_flags() {
 }
 
 const BT_FORGET_TTL: Duration = Duration::from_secs(6);
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct BtRowTicket {
+    observed_at: Instant,
+    target: bluez_manager::BtDeviceWitness,
+    controller: Option<(u32, String)>,
+    mode: BtRowAction,
+}
+
+fn bt_controller(rfkill: &[bluez_manager::RfkillEntry]) -> Option<Option<(u32, String)>> {
+    let row = bluez_manager::find_bluetooth_rfkill(rfkill);
+    // Reject ambiguous/unverified hci0 entries rather than silently falling
+    // back to the default controller when it was explicitly observed.
+    if row.is_none() && rfkill.iter().any(|r| r.index == 0 || r.name == bluez_manager::DEFAULT_ADAPTER) {
+        return None;
+    }
+    if row.is_some_and(|r| r.hard_blocked || r.soft_blocked) { return None; }
+    Some(row.map(|r| (r.index, r.name.clone())))
+}
+
+impl BtRowTicket {
+    fn capture(snap: &BluetoothProbeSnapshot, mac: &str, at: Instant) -> Option<Self> {
+        if !snap.available || !snap.adapter.powered || snap.adapter.hard_blocked
+            || snap.sampled_at != Some(at) { return None; }
+        let mac = bluez_manager::normalize_mac(mac).ok()?;
+        let mut devices = snap.devices.iter().filter(|d| d.mac.eq_ignore_ascii_case(&mac));
+        let dev = devices.next()?;
+        let mut witnesses = snap.witnesses.iter().filter(|d| d.mac == mac);
+        let target = witnesses.next()?;
+        let controller = bt_controller(&snap.rfkill)?;
+        let adapter = controller.as_ref().map_or(bluez_manager::DEFAULT_ADAPTER, |(_, s)| s.as_str());
+        if devices.next().is_some() || witnesses.next().is_some()
+            || target.adapter != adapter || target.paired != dev.paired || target.connected != dev.connected {
+            return None;
+        }
+        Some(Self { observed_at: at, target: target.clone(), controller,
+            mode: BtRowAction::for_device(dev.paired, dev.connected) })
+    }
+
+    fn same_state(&self, other: &Self) -> bool {
+        self.target == other.target && self.controller == other.controller && self.mode == other.mode
+    }
+
+    fn fresh(&self, now: Instant, ttl: Duration) -> bool {
+        now.checked_duration_since(self.observed_at).is_some_and(|age| age <= ttl)
+    }
+
+    fn matches(&self, cache: Option<&(Instant, BluetoothProbeSnapshot)>, now: Instant, ttl: Duration) -> bool {
+        self.fresh(now, ttl) && cache.and_then(|(at, snap)| Self::capture(snap, &self.target.mac, *at))
+            .as_ref() == Some(self)
+    }
+
+    fn key(&self) -> String {
+        use std::hash::{Hash, Hasher};
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        self.hash(&mut hash);
+        format!("bt-dev-{}-{:016x}", self.target.mac, hash.finish())
+    }
+
+    fn id(&self) -> Id { Id::unique(("bp-set-row", BLUETOOTH, self.key().as_str())) }
+}
+
+fn drain_bluetooth_probe(settings: &mut SettingsState, now: Instant) -> bool {
+    let Some(rx) = settings.bt_rx.as_ref() else { return false };
+    match rx.try_recv() {
+        Ok(snap) => {
+            settings.bt_rx = None;
+            if let Some(at) = snap.sampled_at.filter(|at| *at <= now
+                && settings.bt_cache.as_ref().is_none_or(|(previous, _)| *at > *previous)) {
+                settings.bt_cache = Some((at, snap));
+                return true;
+            }
+        }
+        Err(std::sync::mpsc::TryRecvError::Disconnected) => { settings.bt_rx = None; }
+        Err(std::sync::mpsc::TryRecvError::Empty) => {}
+    }
+    false
+}
+
+#[cfg(test)]
+mod w34_bt_row_ticket_tests {
+    use super::*;
+
+    fn sample(at: Instant) -> BluetoothProbeSnapshot {
+        let mac = "02:00:00:00:00:01";
+        BluetoothProbeSnapshot {
+            adapter: bluez_manager::BluetoothAdapterState { powered: true, ..Default::default() },
+            devices: vec![bluez_manager::BluetoothDeviceInfo { mac: mac.into(), name: "Fixture".into(),
+                paired: true, connected: false, rssi: None, battery_pct: Some(50) }],
+            available: true, sampled_at: Some(at),
+            witnesses: vec![bluez_manager::BtDeviceWitness {
+                owner: ":1.2".into(), adapter: "hci0".into(), adapter_address: "02:00:00:00:00:02".into(),
+                path: "/org/bluez/hci0/dev_02_00_00_00_00_01".into(), mac: mac.into(),
+                address_type: "public".into(), paired: true, connected: false,
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn held_row_ticket_is_not_reused_on_state_object_or_publication_change() {
+        let at = Instant::now();
+        let original = sample(at);
+        let mac = &original.devices[0].mac;
+        let connect = BtRowTicket::capture(&original, mac, at).unwrap();
+        assert_eq!(connect.mode, BtRowAction::Connect);
+        assert!(connect.matches(Some(&(at, original.clone())), at, BT_FORGET_TTL));
+        assert!(!connect.fresh(at + BT_FORGET_TTL + Duration::from_millis(1), BT_FORGET_TTL));
+        let later = at + Duration::from_millis(1);
+        let mut changed = sample(later);
+        let same = BtRowTicket::capture(&changed, mac, later).unwrap();
+        assert!(connect.same_state(&same));
+        assert_ne!(connect.id(), same.id()); // W21 pointer lease can't migrate.
+        assert!(!connect.matches(Some(&(later, changed.clone())), later, BT_FORGET_TTL));
+        changed.devices[0].connected = true;
+        changed.witnesses[0].connected = true;
+        let disconnect = BtRowTicket::capture(&changed, mac, later).unwrap();
+        assert_eq!(disconnect.mode, BtRowAction::Disconnect);
+        assert!(!connect.same_state(&disconnect));
+        assert_ne!(connect.id(), disconnect.id());
+        changed.devices[0].connected = false;
+        changed.witnesses[0].connected = false;
+        changed.devices[0].paired = false;
+        changed.witnesses[0].paired = false;
+        let pair = BtRowTicket::capture(&changed, mac, later).unwrap();
+        assert_eq!(pair.mode, BtRowAction::PairAndConnect);
+        assert_ne!(pair.id(), connect.id());
+        changed.witnesses[0].owner = ":1.3".into();
+        assert!(!pair.same_state(&BtRowTicket::capture(&changed, mac, later).unwrap()));
+        changed.witnesses[0].adapter = "hci1".into();
+        assert!(BtRowTicket::capture(&changed, mac, later).is_none());
+        changed.witnesses[0].adapter = "hci0".into();
+        changed.witnesses.push(changed.witnesses[0].clone());
+        assert!(BtRowTicket::capture(&changed, mac, later).is_none());
+        changed.witnesses.clear();
+        assert!(BtRowTicket::capture(&changed, mac, later).is_none());
+    }
+
+    #[test]
+    fn delayed_probe_keeps_sampling_clock_and_old_receipt_cannot_replace_newer() {
+        let mut settings = SettingsState::default();
+        let now = Instant::now();
+        let at = now - Duration::from_secs(9);
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(sample(at)).unwrap();
+        settings.bt_rx = Some(rx);
+        assert!(drain_bluetooth_probe(&mut settings, now));
+        assert!(settings.bt_rx.is_none());
+        assert_eq!(settings.bt_cache.as_ref().unwrap().0, at);
+        let ticket = BtRowTicket::capture(&settings.bt_cache.as_ref().unwrap().1, "02:00:00:00:00:01", at).unwrap();
+        assert!(!ticket.matches(settings.bt_cache.as_ref(), now, BT_FORGET_TTL));
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(sample(at - Duration::from_secs(1))).unwrap();
+        settings.bt_rx = Some(rx);
+        assert!(!drain_bluetooth_probe(&mut settings, now));
+        assert_eq!(settings.bt_cache.as_ref().unwrap().0, at);
+        assert!(settings.bt_rx.is_none());
+    }
+}
+
+// A refreshed publication invalidates pointer leases via the new row ID. A
+// focus transfer is safe only for an unchanged exact object and action.
+fn drain_bluetooth_root_probe(bp: &mut BigPicture, now: Instant) {
+    let focused = bp.focus.current.and_then(|id| {
+        let (at, snap) = bp.settings.bt_cache.as_ref()?;
+        snap.devices.iter().filter_map(|d| BtRowTicket::capture(snap, &d.mac, *at))
+            .find(|ticket| ticket.id() == id)
+    });
+    if drain_bluetooth_probe(&mut bp.settings, now) {
+        if let Some(old) = focused {
+            let new = bp.settings.bt_cache.as_ref().and_then(|(at, snap)| BtRowTicket::capture(snap, &old.target.mac, *at));
+            if let Some(new) = new.filter(|new| old.same_state(new)) {
+                bp.focus.current = Some(new.id());
+                bp.settings.last_focus = Some(new.id());
+            }
+        }
+    }
+}
+
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct BtForgetDevice {
@@ -2319,7 +2501,7 @@ fn show_bt_forget_modal(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> bool
             let rfkill = bp.settings.bt_cache.as_ref().map(|(_, snap)| snap.rfkill.clone()).unwrap_or_default();
             if let Ok(cmd) = bluez_manager::build_remove_forget_cmd(&modal.device.mac) {
                 bp.settings.bt_cache = None; bp.settings.bt_rx = None;
-                spawn_bt_job(f, ctx.clone(), vec![cmd], rfkill, None, Some(modal.device));
+                spawn_bt_job(f, ctx.clone(), vec![cmd], rfkill, None, Some(modal.device), None);
             }
         }
         restore_modal_origin(bp, bt_forget_refresh_origin());
@@ -2345,7 +2527,7 @@ mod w25_bt_forget_tests {
             adapter: bluez_manager::BluetoothAdapterState { powered: true, ..Default::default() },
             devices: vec![bluez_manager::BluetoothDeviceInfo { mac: "AA:BB:CC:DD:EE:FF".into(),
                 name: "Fixture".into(), paired: true, connected: true, rssi: None, battery_pct: None }],
-            rfkill: vec![],
+            rfkill: vec![], ..Default::default()
         }
     }
     #[test]
@@ -2419,18 +2601,7 @@ pub(super) fn bluetooth_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Con
         }
         _ => None,
     };
-    if let Some(rx) = &bp.settings.bt_rx {
-        match rx.try_recv() {
-            Ok(snap) => {
-                bp.settings.bt_cache = Some((Instant::now(), snap));
-                bp.settings.bt_rx = None;
-            }
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                bp.settings.bt_rx = None;
-            }
-            Err(std::sync::mpsc::TryRecvError::Empty) => {}
-        }
-    }
+    drain_bluetooth_root_probe(bp, now);
     let poll_ttl = if scan_remaining.is_some() {
         Duration::from_secs(2)
     } else {
@@ -2444,6 +2615,7 @@ pub(super) fn bluetooth_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Con
     let publication = bp.settings.bt_cache.as_ref().filter(|(at, _)|
         Instant::now().checked_duration_since(*at).is_some_and(|age| age <= poll_ttl));
     let known_snapshot = publication.is_some();
+    let sample_at = publication.map(|(at, _)| *at);
     let snap = publication.map(|(_, s)| s.clone()).unwrap_or_default();
     let rfkill_for_toggle = snap.rfkill.clone();
     let adapter = snap.adapter;
@@ -2549,21 +2721,34 @@ pub(super) fn bluetooth_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Con
     if list_state != BluetoothListState::Visible {
         push_bluetooth_empty(&mut out, list_state);
     } else {
-        for dev in snap.devices.into_iter().filter(|dev| bt_device_visible(dev, actual_show_all)) {
+        for dev in snap.devices.iter().filter(|dev| bt_device_visible(dev, actual_show_all)) {
             let mac = dev.mac.clone();
             let rfkill_copy = snap.rfkill.clone();
             let pair_name = dev.name.clone();
             let connected = dev.connected;
             let mode = BtRowAction::for_device(dev.paired, connected);
+            let ticket = sample_at.and_then(|at| BtRowTicket::capture(&snap, &mac, at));
+            let scope = BtForgetScope::current(bp, f, ctx);
+            let key = ticket.as_ref().map(BtRowTicket::key).unwrap_or_else(|| format!("bt-unverified-{mac}"));
             let status_suffix = mode.label(dev.battery_pct);
             out.push(Row::Button {
-                key: format!("bt-dev-{mac}"),
+                key,
                 icon: icons::LINK,
                 label: format!("{} ({status_suffix})", dev.name),
                 danger: false,
                 checked: connected,
                 act: act(move |bp, f, ctx| {
                     bp.settings.bt_forget_confirm = None;
+                    let Some(ticket) = ticket.filter(|ticket|
+                        ticket.matches(bp.settings.bt_cache.as_ref(), Instant::now(), poll_ttl)
+                        && scope == BtForgetScope::current(bp, f, ctx)
+                        && matches!(bp.page(), Page::Settings) && bp.settings.section == BLUETOOTH
+                        && bp.settings.bluetooth_overview_parent.is_none() && !bp.osk_open()
+                        && !f.app.demo && !f.app.exiting && crate::bigpicture::handoff::focused(ctx)
+                        && ctx.viewport_id() == egui::ViewportId::ROOT) else {
+                        f.actions.push(Action::Toast(t!("Bluetooth unavailable").into()));
+                        return;
+                    };
                     match mode.commands(&mac) {
                         Ok(list) => {
                             if mode.needs_pair_session() {
@@ -2574,9 +2759,9 @@ pub(super) fn bluetooth_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Con
                                 let session = bluez_manager::BtPairSession::new(mac.clone(), pair_name);
                                 bp.settings.bt_pair_session = Some(session.clone());
                                 ctx.request_repaint();
-                                spawn_bt_job(f, ctx.clone(), list, rfkill_copy, Some(session), None);
+                                spawn_bt_job(f, ctx.clone(), list, rfkill_copy, Some(session), None, Some((ticket, poll_ttl)));
                             } else {
-                                spawn_safe_bt_cmds(f, ctx.clone(), list, rfkill_copy);
+                                spawn_bt_job(f, ctx.clone(), list, rfkill_copy, None, None, Some((ticket, poll_ttl)));
                             }
                         }
                         Err(err) => f.actions.push(Action::Toast(err.to_string())),
@@ -4060,23 +4245,26 @@ pub(super) fn start_bluetooth_probe(
     let (tx, rx) = std::sync::mpsc::channel();
     #[cfg(target_os = "linux")]
     f.app._rt.spawn(async move {
+        let sampled_at = Some(Instant::now());
         let rfkill = read_rfkill().await;
         let adapter_name = bluez_manager::find_bluetooth_rfkill(&rfkill)
             .map_or(bluez_manager::DEFAULT_ADAPTER, |entry| entry.name.as_str());
-        let observed = tokio::time::timeout(Duration::from_secs(4),
-            bluez_manager::native::snapshot(adapter_name)).await;
-        let (mut adapter, devices, available) = match observed {
-            Ok(Ok((adapter, devices))) => (adapter, devices, true),
-            _ => (Default::default(), vec![], false),
+        let observed = tokio::time::timeout(Duration::from_secs(4), async {
+            let bus = zbus::Connection::system().await.map_err(|e| e.to_string())?;
+            bluez_manager::native::bound_snapshot(&bus, adapter_name).await
+        }).await;
+        let (mut adapter, devices, witnesses, available) = match observed {
+            Ok(Ok((adapter, devices, witnesses))) => (adapter, devices, witnesses, true),
+            _ => (Default::default(), vec![], vec![], false),
         };
         bluez_manager::apply_bluetooth_rfkill(&mut adapter, &rfkill);
-        let _ = tx.send(BluetoothProbeSnapshot { adapter, devices, rfkill, available });
+        let _ = tx.send(BluetoothProbeSnapshot { adapter, devices, rfkill, available, sampled_at, witnesses });
         ctx.request_repaint_of(egui::ViewportId::ROOT);
     });
     #[cfg(not(target_os = "linux"))]
     {
         let _ = f;
-        let _ = tx.send(BluetoothProbeSnapshot::default());
+        let _ = tx.send(BluetoothProbeSnapshot { sampled_at: Some(Instant::now()), ..Default::default() });
         ctx.request_repaint_of(egui::ViewportId::ROOT);
     }
     rx
@@ -4133,7 +4321,7 @@ pub(super) fn spawn_safe_bt_cmds(
     cmds: Vec<bluez_manager::ArgvCommand>,
     rfkill_entries: Vec<bluez_manager::RfkillEntry>,
 ) {
-    spawn_bt_job(f, ctx, cmds, rfkill_entries, None, None);
+    spawn_bt_job(f, ctx, cmds, rfkill_entries, None, None, None);
 }
 
 fn spawn_bt_job(
@@ -4141,6 +4329,7 @@ fn spawn_bt_job(
     rfkill_entries: Vec<bluez_manager::RfkillEntry>,
     pair: Option<std::sync::Arc<bluez_manager::BtPairSession>>,
     forget: Option<BtForgetDevice>,
+    device: Option<(BtRowTicket, Duration)>,
 ) {
     #[cfg(target_os = "linux")]
     f.app._rt.spawn(async move {
@@ -4153,13 +4342,26 @@ fn spawn_bt_job(
             // exact argv. Verify the current adapter and paired target again
             // under the same writer lock before the native single write.
             let removes = cmds.iter().any(|cmd| cmd.args.first().is_some_and(|v| v == "remove"));
+            let mut target = if let Some((ticket, max_age)) = device.as_ref() {
+                if forget.is_some() || pair.is_some() != ticket.mode.needs_pair_session()
+                    || ticket.target.adapter != name || !ticket.fresh(Instant::now(), *max_age)
+                    || ticket.mode.commands(&ticket.target.mac).map_err(|e| e.to_string())? != cmds
+                    || bt_controller(&read_rfkill().await) != Some(ticket.controller.clone()) {
+                    return Err("Bluetooth device action target changed".into());
+                }
+                Some(ticket.target.clone())
+            } else { None };
+            if target.is_none() && cmds.iter().any(|cmd| cmd.args.first().is_some_and(|verb|
+                matches!(verb.as_str(), "connect" | "disconnect" | "pair"))) {
+                return Err("Bluetooth device action requires a current observation".into());
+            }
             if let Some(expected) = forget.as_ref() {
                 if pair.is_some() || cmds.len() != 1 || cmds[0] != bluez_manager::build_remove_forget_cmd(&expected.mac).map_err(|e| e.to_string())?
                     || expected.adapter != name { return Err("Bluetooth forget target changed".into()); }
                 let rfkill = read_rfkill().await;
                 let (mut adapter, devices) = bluez_manager::native::snapshot(name).await?;
                 bluez_manager::apply_bluetooth_rfkill(&mut adapter, &rfkill);
-                let fresh = BluetoothProbeSnapshot { adapter, devices, rfkill, available: true };
+                let fresh = BluetoothProbeSnapshot { adapter, devices, rfkill, available: true, ..Default::default() };
                 if bt_forget_device(&fresh, &expected.mac).as_ref() != Some(expected) {
                     return Err("Bluetooth forget target changed or unavailable".into());
                 }
@@ -4173,12 +4375,20 @@ fn spawn_bt_job(
                     if !same_controller { return Err("Bluetooth rfkill target changed or is blocked".into()); }
                     host_output("rfkill", &cmd.args).await?;
                 } else {
-                    if cmd.args.first().is_some_and(|v| v == "pair") {
-                        let session = pair.as_ref().ok_or("Bluetooth pairing requires a user session")?;
-                        if cmd.args.get(1) != Some(&session.mac) { return Err("Pairing target changed".into()); }
-                        bluez_manager::native::pair_device_with_agent(name, session.clone(), ctx.clone()).await?;
+                    if let Some(expected) = target.as_ref() {
+                        let (ticket, _) = device.as_ref().ok_or("Bluetooth device observation missing")?;
+                        if bt_controller(&read_rfkill().await) != Some(ticket.controller.clone()) {
+                            return Err("Bluetooth controller changed or is blocked".into());
+                        }
+                        if cmd.args.first().is_some_and(|v| v == "pair") {
+                            let session = pair.as_ref().ok_or("Bluetooth pairing requires a user session")?;
+                            if cmd.args.get(1) != Some(&session.mac) { return Err("Pairing target changed".into()); }
+                            target = Some(bluez_manager::native::pair_device_with_agent(name, session.clone(), ctx.clone(), expected).await?);
+                        } else {
+                            if pair.as_ref().is_some_and(|s| !s.active()) { return Err("Pairing canceled".into()); }
+                            bluez_manager::native::bound_device_action(&bus, name, &cmd, expected).await?;
+                        }
                     } else {
-                        if pair.as_ref().is_some_and(|s| !s.active()) { return Err("Pairing canceled".into()); }
                         bluez_manager::native::device_action(&bus, name, &cmd).await?;
                     }
                 }
@@ -4190,7 +4400,7 @@ fn spawn_bt_job(
         ctx.request_repaint_of(egui::ViewportId::ROOT);
     });
     #[cfg(not(target_os = "linux"))]
-    { if let Some(session) = pair { session.cancel(); } let _ = (f, cmds, rfkill_entries, forget); receipt(&BT_RECEIPTS, Err(t!("Bluetooth unavailable").into())); ctx.request_repaint(); }
+    { if let Some(session) = pair { session.cancel(); } let _ = (f, cmds, rfkill_entries, forget, device); receipt(&BT_RECEIPTS, Err(t!("Bluetooth unavailable").into())); ctx.request_repaint(); }
 }
 
 fn restore_modal_origin(bp: &mut BigPicture, origin: Id) {
@@ -4203,6 +4413,11 @@ fn bt_origin(mac: &str) -> Id {
     Id::unique(("bp-set-row", BLUETOOTH, format!("bt-dev-{mac}").as_str()))
 }
 
+fn bt_current_origin(bp: &BigPicture, mac: &str) -> Id {
+    bp.settings.bt_cache.as_ref().and_then(|(at, snap)| BtRowTicket::capture(snap, mac, *at))
+        .map(|ticket| ticket.id()).unwrap_or_else(|| bt_origin(mac))
+}
+
 pub(super) fn cancel_pair_back(bp: &mut BigPicture) -> bool {
     if let Some(modal) = bp.settings.bt_forget_confirm.take() {
         bp.osk.reset_focus();
@@ -4213,7 +4428,7 @@ pub(super) fn cancel_pair_back(bp: &mut BigPicture) -> bool {
     }
     let Some(session) = bp.settings.bt_pair_session.as_ref() else { return false };
     let active = session.active() || bp.settings.bt_pair_modal.is_some();
-    let origin = bt_origin(&session.mac);
+    let origin = bt_current_origin(bp, &session.mac);
     if let Some(prompt) = session.visible_prompt() {
         session.answer(prompt.id, bluez_manager::BtPairDecision::Reject);
     }
@@ -4262,7 +4477,7 @@ pub(super) fn show_bt_pair_modal(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame
     };
     let cancel = Id::unique("bt-pair-cancel");
     let confirm = Id::unique("bt-pair-confirm");
-    let origin = bt_origin(&prompt.mac);
+    let origin = bt_current_origin(bp, &prompt.mac);
     let mut modal = match bp.settings.bt_pair_modal.take() {
         Some(mut m) if m.prompt.id == prompt.id => {
             // DisplayPasskey updates the entered count without creating a new dialog.
@@ -4978,8 +5193,8 @@ pub(super) fn enter_bluetooth_overview(bp: &mut BigPicture) -> bool {
     if !bluetooth_overview_scope(bp) || bp.settings.bluetooth_overview_parent.is_some() {
         return false;
     }
-    // The child is cached-only. Retire the root scan and any in-flight sample
-    // rather than accepting a late receipt after leaving its owner page.
+    // Retire active discovery and its sample. A non-scanning read already
+    // in flight may finish in the child, which never starts a new probe.
     if bp.settings.bt_scan.take().is_some() {
         bp.settings.bt_cache = None;
         bp.settings.bt_rx = None;
@@ -5021,8 +5236,8 @@ pub(super) fn apply_bluetooth_transition_focus(bp: &mut BigPicture) {
 pub(super) fn bluetooth_overview_cache(
     settings: &SettingsState, _now: Instant,
 ) -> Option<&(Instant, BluetoothProbeSnapshot)> {
-    // The only input is the previously published root snapshot. In particular,
-    // don't receive an in-flight worker or start discovery from this child.
+    // Pure projection of the published snapshot; a child may only drain its
+    // inherited read worker, never start one or start discovery.
     if settings.bt_rx.is_some() || settings.bt_scan.is_some() {
         return None;
     }
@@ -5034,6 +5249,9 @@ pub(super) fn show_bluetooth_overview(
 ) -> bool {
     if !bluetooth_overview_scope(bp) || bp.settings.bluetooth_overview_parent.is_none() {
         return false;
+    }
+    if bp.settings.bt_scan.is_none() {
+        drain_bluetooth_probe(&mut bp.settings, now);
     }
     let cache = bluetooth_overview_cache(&bp.settings, now);
     let model = bluetooth_overview::project(cache, now);

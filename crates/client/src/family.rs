@@ -10,10 +10,10 @@ use model::{AppId, Family, FamilyPlayingMember, FamilyRole, FamilyRunningApp, Fa
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{Hash, Hasher};
 
-/// The actor's own connection-local negative evidence. Only actual family
-/// events feed this reducer, never UI state, local credentials, or a guessed
-/// reservation. The sparse State holds only the family fields and exact
-/// transport identity; reuse the same reducer/inspect rules as the UI.
+/// Connection-local launch evidence for the actor and its queued workers.
+/// Family updates and authenticated same-account device updates have separate
+/// ingress paths. The sparse state carries neither credentials nor any launch
+/// permission, and is never populated from a UI decision.
 #[derive(Clone, Default)]
 pub(crate) struct FamilyLaunchSnapshot(std::sync::Arc<std::sync::Mutex<State>>);
 
@@ -41,6 +41,32 @@ impl FamilyLaunchSnapshot {
         if let Ok(mut state) = self.0.lock() { state.apply(event); }
     }
 
+    /// Called only for the session actor's authenticated device observation.
+    /// Do not let the family event sink populate this separate busy reason.
+    pub(crate) fn observe_other_device(&self, event: &crate::Event) {
+        if !matches!(event, crate::Event::OtherDevicePlaying { .. }) {
+            return;
+        }
+        if let Ok(mut state) = self.0.lock() {
+            state.apply(event);
+        }
+    }
+
+    fn matches_transport(state: &State, owner: SteamId, epoch: u64) -> bool {
+        owner != 0 && epoch != 0 && state.steam_id == owner
+            && state.launch_epoch == epoch && state.online()
+    }
+
+    fn device_busy(state: &State) -> bool {
+        let sample = state.other_device_playing.map(|(blocked, _, at)| (blocked, at));
+        crate::session::other_device_blocks_play_at(state.link, sample, std::time::Instant::now())
+    }
+
+    pub(crate) fn other_device_blocks_play(&self, owner: SteamId, epoch: u64) -> bool {
+        self.0.lock().is_ok_and(|state| Self::matches_transport(&state, owner, epoch)
+            && Self::device_busy(&state))
+    }
+
     /// Wrap only the existing family login event source. Reconnection replaces
     /// the whole snapshot and revokes the old sink; a late retired clone
     /// cannot populate the replacement. Never hold a mutex while forwarding.
@@ -55,8 +81,11 @@ impl FamilyLaunchSnapshot {
     /// family catalogue is still not evidence of busy.
     pub(crate) fn worker_block_reason(&self, owner: SteamId, epoch: u64, app_id: AppId) -> Option<&'static str> {
         let Ok(state) = self.0.lock() else { return Some("Game is unavailable"); };
-        if owner == 0 || epoch == 0 || state.steam_id != owner || state.launch_epoch != epoch || !state.online() {
+        if !Self::matches_transport(&state, owner, epoch) {
             return Some("Game is unavailable");
+        }
+        if Self::device_busy(&state) {
+            return Some(crate::session::OTHER_DEVICE_PLAYING_REASON);
         }
         match inspect(&state, app_id).conflict() {
             Some(LenderConflict::AllCopiesInUse { .. }) => Some("All family copies in use"),

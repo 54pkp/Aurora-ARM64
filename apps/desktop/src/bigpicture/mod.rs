@@ -2060,6 +2060,18 @@ impl BigPicture {
             ("library", None) => self.switch_tab(Tab::Library, now, true),
             ("store", None) => self.switch_tab(Tab::Store, now, true),
             ("settings", None) => self.open(Page::Settings, now),
+            // The shared notification producers already emit these exact
+            // deep links. In native Steam Game Mode, keep the current
+            // launcher visit and its ordinary Settings/PIN navigation.
+            ("settings", Some(section @ ("family" | "security"))) if self.is_steam_skin() && !self.in_game() => {
+                let target = if section == "family" { settings::FAMILY_READOUT } else { settings::SECURITY };
+                // Do not even stage a new section while Family View owns
+                // this route. open_settings_at also goes through open_page's
+                // usual authorization; never convert a PIN refusal to desktop.
+                if !self.gate_pin_surface(system::family_pin::RestrictedSurface::Settings) {
+                    self.open_settings_at(target, now);
+                }
+            }
             ("profile", arg) => {
                 let (dest, edit_sec) = profile::parse_route(0, arg);
                 if let Some(sec) = edit_sec {
@@ -3908,6 +3920,13 @@ fn reader_drawer_opening_batch(
     presses.retain(|(p, _)| matches!(p, Press::Screenshot | Press::SaveClip));
     presses.push(opener);
     true
+}
+
+fn hidden_card_input_batch(presses: &mut Vec<(Press, bool)>) {
+    let actionable = presses.iter().filter(|(p, _)| !matches!(p, Press::Screenshot | Press::SaveClip)).count();
+    if actionable != 1 {
+        presses.retain(|(p, _)| !matches!(p, Press::A | Press::Start));
+    }
 }
 
 fn direct_reader_page(page: &Page) -> bool {
@@ -6277,7 +6296,7 @@ impl BigPicture {
     }
 
     /// Returns `true` when `Press::Start` (`☰` Menu/Options) should be routed into `Frame::start`
-    /// instead of opening the Left Main Menu (SteamOS non-in-game Home, Library and Game Detail;
+    /// instead of opening the Left Main Menu (SteamOS non-in-game Home, Library, Hidden Games and Game Detail;
     /// `Press::Guide` always opens the Left Main Menu and `AuroraDefault` is untouched).
     pub(crate) fn should_route_start_to_page(&self, page: &Page) -> bool {
         self.is_steam_skin()
@@ -6293,7 +6312,7 @@ impl BigPicture {
             && !self.launch_dialog
             && match page {
                 Page::Tab(Tab::Home | Tab::Downloads) => true,
-                Page::Tab(Tab::Library) => self.shortcut_picker.is_none(),
+                Page::Tab(Tab::Library) | Page::HiddenGames(_) => self.shortcut_picker.is_none(),
                 Page::Game(_) => true,
                 _ => false,
             }
@@ -6344,7 +6363,7 @@ impl BigPicture {
         match page {
             Page::Tab(Tab::Home) => &[(Key::F3, Press::Guide), (Key::F9, Press::Start)],
             Page::Tab(Tab::Library) => &[(Key::F3, Press::X), (Key::F4, Press::Start)],
-            Page::Game(_) => &[(Key::F9, Press::Start)],
+            Page::Game(_) | Page::HiddenGames(_) => &[(Key::F9, Press::Start)],
             _ => &[],
         }
     }
@@ -7096,11 +7115,18 @@ impl BigPicture {
         }
         isolate_force_quit_opening(&mut presses);
         let native_reader = self.is_steam_skin() && !self.in_game() && direct_reader_page(&page);
+        let native_hidden = self.is_steam_skin() && !self.in_game() && matches!(page, Page::HiddenGames(_));
+        // The hidden card list accepts only one fresh confirm/options edge.
+        // A direction or X/Y filter/sort in the same batch cannot open a new card.
+        if native_hidden {
+            hidden_card_input_batch(&mut presses);
+        }
+        let reader_page = native_reader || native_hidden;
         let reader_cover_at_start = drawer_open || osk_active || conflict_open || activate_open || pin_open
             || self.launch_dialog || self.launch_modal_owns_input() || self.guide_chord_sheet
             || self.shortcut_picker.is_some() || self.is_lock_screen_active();
-        let reader_was_covered_this_frame = native_reader && reader_frame_marked(&ctx, "covered");
-        let reader_window_focused = !native_reader || handoff::focused(&ctx);
+        let reader_was_covered_this_frame = reader_page && reader_frame_marked(&ctx, "covered");
+        let reader_window_focused = !reader_page || handoff::focused(&ctx);
         if reader_was_covered_this_frame {
             // A discarded/duplicate pass must not reopen a layer just dismissed
             // by B or run any action against the old page.
@@ -7108,14 +7134,14 @@ impl BigPicture {
         } else if !reader_window_focused && !reader_cover_at_start {
             presses.retain(|(p, _)| matches!(p, Press::Screenshot | Press::SaveClip));
         }
-        let reader_opening = native_reader && !reader_was_covered_this_frame && !reader_cover_at_start
+        let reader_opening = reader_page && !reader_was_covered_this_frame && !reader_cover_at_start
             && reader_window_focused && reader_drawer_opening_batch(
                 &mut presses, self.should_route_start_to_page(&page), app.state.playing.is_some(),
             );
-        if native_reader && (drawer_open || reader_opening) {
+        if reader_page && (drawer_open || reader_opening || (native_hidden && reader_cover_at_start)) {
             mark_reader_frame(&ctx, "covered");
         }
-        let reader_frame_covered = native_reader && reader_frame_marked(&ctx, "covered");
+        let reader_frame_covered = reader_page && reader_frame_marked(&ctx, "covered");
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if !reader_frame_covered && self.is_steam_skin() && !self.in_game_normal_play()
             && !drawer_open && !osk_active && !conflict_open && !activate_open && !pin_open
@@ -7386,7 +7412,8 @@ impl BigPicture {
                             || steam_ui::game_menus::dismiss_properties_dropdown_on_back(
                             self, &ctx, (app.state.steam_id != 0).then_some(app.state.steam_id))
                             || self.consume_steam_home_back() || settings::consume_active_settings_back(self)
-                            || screens::close_download_options_on_back(self, &ctx, app.state.steam_id) {
+                            || screens::close_download_options_on_back(self, &ctx, app.state.steam_id)
+                            || (native_hidden && screens::close_hidden_options_on_back(self, &ctx, app)) {
                             // Drop every old-frame action including a duplicate Back.
                             // Do not replay movement or activation on the newly exposed parent.
                             press = false;
@@ -7564,18 +7591,20 @@ impl BigPicture {
         }
         // Check the resulting owner before any direct page side effect. The
         // ordinary focus gate later in the frame is too late for these paths.
-        if native_reader {
+        if reader_page {
             let reader_current = !reader_frame_covered && !reader_cover_at_start && self.page() == page
                 && self.page_focus_epoch == input_page_epoch && reader_window_focused
                 && self.menu.is_none() && self.quick_access.is_none() && self.game_gear_menu.is_none()
                 && self.library_filter_drawer.is_none() && !self.osk_open()
                 && !self.launch_dialog && !self.launch_modal_owns_input()
                 && !settings_dropdown_frame.blocks_background && !app.exiting;
-            let direct_input = dir.is_some() || press || stick_scroll != 0.0;
+            let direct_input = dir.is_some() || press || stick_scroll != 0.0
+                || (native_hidden && (start || x || y));
             if !reader_current || (direct_input && !take_direct_reader_edges(&ctx)) {
                 dir = None;
                 press = false;
                 stick_scroll = 0.0;
+                if native_hidden { (x, y, start) = (false, false, false); }
             }
         }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -10607,10 +10636,56 @@ mod guide_tests {
     }
 
     #[test]
+    fn w34_notification_settings_native_routes_and_back_keep_exact_source() {
+        let ctx = egui::Context::default();
+        for (route, section) in [("family",settings::FAMILY_READOUT),("security",settings::SECURITY)] {
+            let mut bp = BigPicture { active:true, ..Default::default() };
+            bp.skin.set_skin(steam_skin_switch::ActiveSkin::SteamGameMode);
+            bp.open(Page::Notifications,0.0);
+            let origin_depth = bp.stack.len();
+            assert!(bp.navigate(&ctx,"settings",Some(route)));
+            assert!(bp.active && bp.page() == Page::Settings);
+            assert_eq!(bp.stack.len(),origin_depth+1);
+            assert_eq!(bp.settings.opened_section_for_test(),section);
+            bp.back(1.0);
+            assert!(bp.active && bp.page() == Page::Notifications);
+            assert_eq!(bp.stack.len(),origin_depth);
+        }
+        let mut inactive = BigPicture::default();
+        assert!(!inactive.active);
+        assert!(!inactive.navigate(&ctx,"settings",Some("security")));
+    }
+
+    #[test]
+    fn w34_notification_settings_never_bypasses_family_pin() {
+        use system::family_pin::{LockScreenPolicy, PinCode, PinLockController, PinLockRecord};
+        let ctx=egui::Context::default();
+        for route in ["family","security"] {
+            let mut bp=BigPicture{active:true,..Default::default()};
+            bp.skin.set_skin(steam_skin_switch::ActiveSkin::SteamGameMode);
+            bp.open(Page::Notifications,0.0);
+            bp.settings.open_at(settings::GENERAL);
+            let original=bp.settings.opened_section_for_test();
+            let depth=bp.stack.len();
+            let code=PinCode::from_digits("1234").unwrap();
+            let record=PinLockRecord::with_salt(&code,"abcdef0123456789",LockScreenPolicy::default());
+            bp.pin_controller=Some(PinLockController::from_record(record));
+            assert!(bp.navigate(&ctx,"settings",Some(route)));
+            assert!(bp.active && bp.pin_modal_open() && bp.page() == Page::Notifications);
+            assert_eq!(bp.stack.len(),depth);
+            assert_eq!(bp.settings.opened_section_for_test(),original);
+        }
+    }
+
+    #[test]
     fn desktop_handoff_retires_the_embedded_page_and_pending_scroll() {
         let ctx = egui::Context::default();
-        for (page, arg) in [("settings", "security"), ("support", "ticket:1"), ("library", "add")] {
+        use steam_skin_switch::ActiveSkin;
+        for (skin, page, arg) in [(ActiveSkin::AuroraDefault,"settings","security"),
+            (ActiveSkin::AuroraDefault,"settings","family"),(ActiveSkin::SteamGameMode,"settings","unrecognized"),
+            (ActiveSkin::SteamGameMode,"support","ticket:1"),(ActiveSkin::SteamGameMode,"library","add")] {
             let mut bp = BigPicture { active: true, embedded: Some(("inventory".into(), None)), wheel: 120.0, ..Default::default() };
+            bp.skin.set_skin(skin);
             bp.queued.push(Press::A);
             assert!(!bp.navigate(&ctx, page, Some(arg)));
             assert!(!bp.active && bp.queued.is_empty() && bp.embedded.is_none());
@@ -12417,6 +12492,7 @@ mod layout_tests {
         assert!(!bp.should_route_start_to_page(&Page::Game(570)));
         assert!(!bp.should_route_start_to_page(&Page::Tab(Tab::Home)));
         assert!(!bp.should_route_start_to_page(&Page::Tab(Tab::Downloads)));
+        assert!(!bp.should_route_start_to_page(&Page::HiddenGames(42)));
 
         // SteamGameMode non-ingame: Home, Library and Game route Start to the page.
         bp.skin.set_skin(steam_skin_switch::ActiveSkin::SteamGameMode);
@@ -12424,6 +12500,8 @@ mod layout_tests {
         assert!(bp.should_route_start_to_page(&Page::Game(570)));
         assert!(bp.should_route_start_to_page(&Page::Tab(Tab::Home)));
         assert!(bp.should_route_start_to_page(&Page::Tab(Tab::Downloads)));
+        assert!(bp.should_route_start_to_page(&Page::HiddenGames(42)));
+        assert_eq!(BigPicture::footer_bindings(&Page::HiddenGames(42)), &[(egui::Key::F9, Press::Start)]);
         // Other pages still open Left Main Menu.
         assert!(!bp.should_route_start_to_page(&Page::Settings));
         assert!(!bp.should_route_start_to_page(&Page::GameManage(570)));
@@ -12440,6 +12518,25 @@ mod layout_tests {
         assert!(!bp.should_route_start_to_page(&Page::Tab(Tab::Downloads)));
         assert!(!bp.should_route_start_to_page(&Page::Tab(Tab::Library)));
         assert!(!bp.should_route_start_to_page(&Page::Game(570)));
+        assert!(!bp.should_route_start_to_page(&Page::HiddenGames(42)));
+    }
+
+    #[test]
+    fn w34_hidden_card_batch_preserves_filter_sort_and_back() {
+        for edge in [Press::A, Press::Start] {
+            let mut single = vec![(edge, false)];
+            hidden_card_input_batch(&mut single);
+            assert_eq!(single, vec![(edge, false)]);
+            assert!(!reader_drawer_opening_batch(&mut single, true, false));
+            for other in [Press::X, Press::Y, Press::Move(Dir::Down), Press::B, Press::Guide, Press::QuickAccess] {
+                let mut mixed = vec![(edge, false), (other, false)];
+                hidden_card_input_batch(&mut mixed);
+                assert_eq!(mixed, vec![(other, false)]);
+            }
+            let mut repeated = vec![(edge, false), (edge, true)];
+            hidden_card_input_batch(&mut repeated);
+            assert!(repeated.is_empty());
+        }
     }
 
     #[test]

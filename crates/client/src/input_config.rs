@@ -142,6 +142,8 @@ impl ActionSetSummary {
     pub fn input_action_readout(app: AppId, account: u32, revision: u64, digest: &str,
         device: u32) -> Option<InputActionReadout> {
         if !crate::pads::action_input_device_is_current(device) { return None; }
+        let config_generation=GAME_CONTROLLER_CONFIG_CACHE.get().and_then(|cache|cache.try_lock().ok())
+            .map(|cache|cache.readback_generation);
         let runtime = action_runtime().lock().unwrap_or_else(|e| e.into_inner());
         let current = foreground_current(&runtime, app, Instant::now())?;
         if current.proof.account != account || current.proof.revision != revision
@@ -166,11 +168,13 @@ impl ActionSetSummary {
         };
         let native = runtime.native.get(&device).and_then(summarize);
         let legacy = runtime.legacy.get(&device).and_then(summarize);
-        let virtual_output_verified = runtime.virtual_write.as_ref().is_some_and(|entry| {
-            entry.generation == device && entry.launch.ptr_eq(&Arc::downgrade(&current.launch))
-                && entry.active_epoch == current.active_epoch && fresh(entry.at, Instant::now(), SDL_READY_MAX_AGE)
-                && runtime.foreground.as_ref().and_then(|fg| fg.sdl_ready.as_ref())
-                    .is_some_and(|sdl| sdl.identity == entry.identity && fresh(sdl.at, Instant::now(), SDL_READY_MAX_AGE))
+        let now = Instant::now();
+        let virtual_output_verified = runtime.virtual_write.get(&device).is_some_and(|entry| {
+            Some(entry.scope.config_generation)==config_generation
+                && entry.scope.launch.ptr_eq(&Arc::downgrade(&current.launch))
+                && entry.scope.active_epoch == current.active_epoch && fresh(entry.at, now, SDL_READY_MAX_AGE)
+                && runtime.foreground.as_ref().and_then(|fg| fg.sdl_ready.get(&device))
+                    .is_some_and(|sdl| sdl.scope == entry.scope && fresh(sdl.at, now, SDL_READY_MAX_AGE))
         });
         Some(InputActionReadout { native, legacy, virtual_output_verified })
     }
@@ -386,14 +390,15 @@ struct StagedActionLaunch {
     observation_floor: Mutex<Instant>,
 }
 struct SdlReadyReceipt {
-    identity: serde_json::Value,
+    scope: VirtualActionScope,
     at: Instant,
+    sole: bool,
 }
 struct ForegroundPublication {
     launch: Weak<StagedActionLaunch>,
     active_epoch:u64,
     observed_at:Instant,
-    sdl_ready:Option<SdlReadyReceipt>,
+    sdl_ready:HashMap<u32,SdlReadyReceipt>,
 }
 #[derive(Default)]
 struct ActionRuntime {
@@ -401,7 +406,7 @@ struct ActionRuntime {
     foreground:Option<ForegroundPublication>,
     native: HashMap<u32, RuntimeActionReceipt>,
     legacy: HashMap<u32, RuntimeActionReceipt>,
-    virtual_write: Option<VirtualActionWrite>,
+    virtual_write: HashMap<u32,VirtualActionWrite>,
     native_write:HashMap<(String,NativeSource),NativeWriteReceipt>,
 }
 static ACTION_RUNTIME: OnceLock<Mutex<ActionRuntime>> = OnceLock::new();
@@ -457,19 +462,36 @@ fn display_publication_matches(current: &CurrentAction, choice: &BindingChoice, 
         && &proof.choice == choice && proof.revision == revision
         && proof.steam_root == steam_root && proof.install_dir == install_dir
 }
-fn clear_sdl_receipt(app:AppId){
-    let mut runtime=action_runtime().lock().unwrap_or_else(|e|e.into_inner());
-    if let Some(fg)=runtime.foreground.as_mut()
-        && fg.launch.upgrade().is_some_and(|launch|launch.key.app==app){
-        fg.sdl_ready=None;
+fn clear_sdl_receipt(runtime:&mut ActionRuntime,generation:u32){
+    if let Some(fg)=runtime.foreground.as_mut(){fg.sdl_ready.remove(&generation);}
+    runtime.virtual_write.remove(&generation);
+}
+
+/// A nonmatching or retired SDL handle cannot withdraw its companion's receipt.
+pub(crate) fn retire_scoped_r5_device(generation:u32){
+    if let Some(lock)=ACTION_RUNTIME.get(){
+        clear_sdl_receipt(&mut lock.lock().unwrap_or_else(|e|e.into_inner()),generation);
     }
 }
-fn note_sdl_ready(current:&CurrentAction,identity:&serde_json::Value)->bool {
+fn note_sdl_ready(stamp:&mut VirtualActionStamp,sole:bool)->bool {
+    static NEXT_LEASE:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);
     let now=Instant::now();
     let mut runtime=action_runtime().lock().unwrap_or_else(|e|e.into_inner());
+    let current=&stamp.current;
     if foreground_current(&runtime,current.proof.app,now).is_none_or(|next|!same_publication(current,&next)){return false;}
     let fg=runtime.foreground.as_mut().expect("validated current publication");
-    fg.sdl_ready=Some(SdlReadyReceipt{identity:identity.clone(),at:now});
+    if let Some(ready)=fg.sdl_ready.get_mut(&stamp.generation).filter(|ready|
+        ready.scope.same_inputs(&stamp.scope) && fresh(ready.at,now,SDL_READY_MAX_AGE)){
+        stamp.scope.lease=ready.scope.lease;
+        ready.at=now;
+        ready.sole=sole;
+    }else{
+        // Loss/reacquisition in the same foreground launch is still a new
+        // R5 lease. A queued release or chord from the previous lease dies.
+        stamp.scope.lease=NEXT_LEASE.fetch_add(1,AcqRel);
+        fg.sdl_ready.insert(stamp.generation,SdlReadyReceipt{scope:stamp.scope.clone(),at:now,sole});
+        runtime.virtual_write.remove(&stamp.generation);
+    }
     true
 }
 
@@ -532,21 +554,22 @@ impl ActionSetSummary {
     /// Same desired identity readback and, if available, an independently
     /// observed fresh SDL3 R5 consumer handoff. Never claim physical delivery.
     pub fn runtime_action_status(app:AppId,identity:&serde_json::Value,index:usize)->ActionSetRuntimeStatus{
-        let stored={
+        let stored_generation={
             let mut cache=game_config_cache().lock().unwrap_or_else(|e|e.into_inner());
             cache.refresh_if_stale(&game_controller_config_path(),false);
-            cache.scoped_games.contains(&app) && cache.identities.get(&app).is_some_and(|ids|ids.contains(identity))
-                && cache.store.games.contains_key(&app)
+            (cache.scoped_games.contains(&app) && cache.identities.get(&app).is_some_and(|ids|ids.contains(identity))
+                && cache.store.games.contains_key(&app)).then_some(cache.readback_generation)
         };
-        if !stored || !saved_identity_well_formed(app,identity,index){
+        let Some(config_generation)=stored_generation.filter(|_|saved_identity_well_formed(app,identity,index))else{
             return ActionSetRuntimeStatus::Unavailable;
-        }
+        };
         let now=Instant::now();
         let runtime=action_runtime().lock().unwrap_or_else(|e|e.into_inner());
         if let Some(current)=foreground_current(&runtime,app,now)
             && identity.get("device").and_then(|device|identity_for_current(&current,device,index)).as_ref()==Some(identity)
-            && runtime.foreground.as_ref().and_then(|fg|fg.sdl_ready.as_ref())
-                .is_some_and(|receipt|receipt.identity==*identity && fresh(receipt.at,now,SDL_READY_MAX_AGE)){
+            && runtime.foreground.as_ref().is_some_and(|fg|fg.sdl_ready.values()
+                .any(|receipt|receipt.scope.identity==*identity && receipt.scope.config_generation==config_generation
+                    && fresh(receipt.at,now,SDL_READY_MAX_AGE))){
             return ActionSetRuntimeStatus::SdlR5Ready;
         }
         ActionSetRuntimeStatus::SavedOnly
@@ -922,8 +945,8 @@ impl LaunchLayout {
         let inherited=runtime.foreground.take().and_then(|prior|{
             (prior.launch.ptr_eq(&Arc::downgrade(&launch)) && prior.active_epoch==epoch
                 && observed_at>=prior.observed_at && fresh(prior.observed_at,now,FOREGROUND_MAX_AGE))
-                .then_some(prior.sdl_ready).flatten()
-        });
+                .then_some(prior.sdl_ready)
+        }).unwrap_or_default();
         runtime.foreground=Some(ForegroundPublication{launch:Arc::downgrade(&launch),active_epoch:epoch,
             observed_at,sdl_ready:inherited});
         true
@@ -2329,9 +2352,13 @@ fn cached_paddle_scope(app: AppId, epoch: u64, now: Instant) -> Option<(ActionLa
     };
     let runtime = ACTION_RUNTIME.get()?.try_lock().ok()?;
     let current = checked_foreground(&runtime, app, active_game_app_id(), epoch, &selected, now)?;
-    let ready = runtime.foreground.as_ref()?.sdl_ready.as_ref()?;
-    if !fresh(ready.at, now, SDL_READY_MAX_AGE) { return None; }
-    Some((current.launch.key.clone(), ready.identity.clone()))
+    // This old readback has no endpoint parameter. Never use it to
+    // present another pad's scoped selection in a multi-pad session.
+    let mut ready = runtime.foreground.as_ref()?.sdl_ready.values()
+        .filter(|receipt| receipt.sole && fresh(receipt.at,now,SDL_READY_MAX_AGE));
+    let only=ready.next()?;
+    if ready.next().is_some(){return None;}
+    Some((current.launch.key.clone(), only.scope.identity.clone()))
 }
 
 #[derive(PartialEq, Eq)]
@@ -2397,7 +2424,7 @@ pub fn paddle_binding_readback(app: u32, slot: usize) -> Option<(u16, u16, bool,
 
 /// Exact scoped consumer entry for the native/legacy receiver. The caller must
 /// provide the independently established identity, not the value read from disk.
-fn active_game_controller_config_scoped(current:&CurrentAction,identity: &serde_json::Value, index: usize) -> Option<GameControllerRuntimeConfig> {
+fn active_game_controller_config_scoped(current:&CurrentAction,identity: &serde_json::Value, index: usize) -> Option<(GameControllerRuntimeConfig,u64)> {
     let app_id = active_game_app_id();
     if identity.get("device").and_then(|device|identity_for_current(current,device,index)).as_ref()!=Some(identity)
         || current_action_publication(app_id).is_none_or(|next|!same_publication(current,&next)){return None;}
@@ -2411,7 +2438,7 @@ fn active_game_controller_config_scoped(current:&CurrentAction,identity: &serde_
     if !guard.identities.get(&app_id)?.contains(identity) || active_game_app_id() != app_id { return None; }
     let mut config = guard.store.games.get(&app_id)?.clone();
     config.active_action_set = index;
-    Some(config)
+    Some((config,guard.readback_generation))
 }
 
 /// A lookup never uses an identity from the setting as its own proof. The game
@@ -2605,9 +2632,9 @@ pub(crate) fn native_route(app:AppId,device:Option<&serde_json::Value>,selection
     let device_generation=crate::pads::action_input_device_generation(device.get("id")?.as_str()?)?;
     let scope=match selection {
         ScopedActionSet::Ready(_,stamp) if same_publication(&stamp.current,&current)=>{
-            let index=usize::try_from(stamp.identity.get("index")?.as_u64()?).ok()?;
-            let selected_device=stamp.identity.get("device")?;
-            if identity_for_current(&current,selected_device,index).as_ref()!=Some(&stamp.identity){return None;}
+            let index=usize::try_from(stamp.scope.identity.get("index")?.as_u64()?).ok()?;
+            let selected_device=stamp.scope.identity.get("device")?;
+            if identity_for_current(&current,selected_device,index).as_ref()!=Some(&stamp.scope.identity){return None;}
             if selected_device!=device && (!same_native_device(selected_device,device)
                 || selected_device.get("generation").and_then(|v|v.as_u64())!=Some(u64::from(device_generation))){return None;}
             // Derive the old identity from the same actual proof and old
@@ -2754,35 +2781,66 @@ pub(crate) enum ScopedActionSet {
     Ready(GameControllerRuntimeConfig, VirtualActionStamp),
 }
 
+/// Per-handle R5 lease. A retained timer must not bridge a new launch,
+/// configuration generation or selected endpoint/action-set identity.
+#[derive(Clone)]
+pub(crate) struct VirtualActionScope {
+    launch: Weak<StagedActionLaunch>,
+    active_epoch: u64,
+    config_generation: u64,
+    identity: serde_json::Value,
+    lease:u64,
+}
+impl VirtualActionScope {
+    fn same_inputs(&self,other:&Self)->bool{
+        self.launch.ptr_eq(&other.launch) && self.active_epoch==other.active_epoch
+            && self.config_generation==other.config_generation && self.identity==other.identity
+    }
+}
+impl PartialEq for VirtualActionScope {
+    fn eq(&self,other:&Self)->bool{self.lease==other.lease && self.same_inputs(other)}
+}
+
 pub(crate) struct VirtualActionStamp {
     current: CurrentAction,
-    identity: serde_json::Value,
+    generation: u32,
+    pub(crate) scope: VirtualActionScope,
 }
 
 struct VirtualActionWrite {
-    launch: Weak<StagedActionLaunch>,
-    active_epoch: u64,
-    generation: u32,
-    identity: serde_json::Value,
+    scope: VirtualActionScope,
     at: Instant,
 }
 
 impl VirtualActionStamp {
-    /// Report only the actual scoped R5 kernel emission. It says nothing about
-    /// whether a game subsequently consumed the corresponding pad event.
-    pub(crate) fn record_kernel_write(&self, generation: u32, connection: &str) {
-        if generation == 0 || self.identity.get("device").and_then(|d| d.get("id"))
-            .and_then(serde_json::Value::as_str) != Some(connection) { return; }
-        let mut runtime = action_runtime().lock().unwrap_or_else(|e| e.into_inner());
-        let now = Instant::now();
-        if foreground_current(&runtime, self.current.proof.app, now)
-            .is_none_or(|next| !same_publication(&next, &self.current))
-            || runtime.foreground.as_ref().and_then(|fg| fg.sdl_ready.as_ref())
-                .is_none_or(|sdl| sdl.identity != self.identity || !fresh(sdl.at, now, SDL_READY_MAX_AGE)) { return; }
-        runtime.virtual_write = Some(VirtualActionWrite {
-            launch: Arc::downgrade(&self.current.launch), active_epoch: self.current.active_epoch,
-            generation, identity: self.identity.clone(), at: now,
-        });
+    fn matches_device_and_config(&self,generation:u32,connection:&str)->bool{
+        if generation==0 || generation!=self.generation || self.scope.identity.get("device")
+            .and_then(|d|d.get("id")).and_then(|v|v.as_str())!=Some(connection){return false;}
+        let guard=game_config_cache().lock().unwrap_or_else(|e|e.into_inner());
+        guard.readback_generation==self.scope.config_generation
+            && guard.identities.get(&self.current.proof.app).is_some_and(|ids|ids.contains(&self.scope.identity))
+    }
+
+    fn publication_current(&self,runtime:&ActionRuntime,now:Instant)->bool{
+        foreground_current(runtime,self.current.proof.app,now)
+            .is_some_and(|next|same_publication(&next,&self.current))
+            && runtime.foreground.as_ref().and_then(|fg|fg.sdl_ready.get(&self.generation))
+                .is_some_and(|ready|ready.scope==self.scope && fresh(ready.at,now,SDL_READY_MAX_AGE))
+    }
+
+    pub(crate) fn still_current(&self,generation:u32,connection:&str)->bool{
+        self.matches_device_and_config(generation,connection)
+            && self.publication_current(&action_runtime().lock().unwrap_or_else(|e|e.into_inner()),Instant::now())
+    }
+
+    /// Report only an actual scoped R5 kernel emission, not native game consumption.
+    pub(crate) fn record_kernel_write(&self,generation:u32,connection:&str){
+        if !self.matches_device_and_config(generation,connection){return;}
+        let mut runtime=action_runtime().lock().unwrap_or_else(|e|e.into_inner());
+        let now=Instant::now();
+        if self.publication_current(&runtime,now){
+            runtime.virtual_write.insert(generation,VirtualActionWrite{scope:self.scope.clone(),at:now});
+        }
     }
 }
 
@@ -2796,43 +2854,53 @@ fn valid_sdl_device(device:&serde_json::Value)->bool{
         // produced connection instance + sole slot are the identity proof.
         && device.get("transport").and_then(serde_json::Value::as_str).is_some_and(|t|!t.is_empty())
 }
-pub(crate) fn runtime_action_set_for_device(app: AppId, device: Option<&serde_json::Value>,native_device:Option<&serde_json::Value>) -> ScopedActionSet {
-    if app == 0 { return ScopedActionSet::Legacy; }
-    let identities = {
-        let path = game_controller_config_path();
-        let mut guard = game_config_cache().lock().unwrap_or_else(|e|e.into_inner());
-        guard.refresh_if_stale(&path, false);
-        if !guard.scoped_games.contains(&app) {None}else{Some(guard.identities.get(&app).cloned().unwrap_or_default())}
+fn selected_r5_identity(current:&CurrentAction,identities:&[serde_json::Value],generation:u32,
+    sole_device:Option<&serde_json::Value>,native_device:Option<&serde_json::Value>)->Option<(usize,serde_json::Value)>{
+    if generation==0{return None;}
+    let choose=|device:&serde_json::Value|{
+        let mut matches=current.proof.sets.iter().enumerate().filter_map(|(index,_)|{
+            let identity=identity_for_current(current,device,index)?;
+            identities.contains(&identity).then_some((index,identity))
+        });
+        let selected=matches.next();
+        if matches.next().is_some(){return None;}
+        Some(selected)
     };
-    let Some(identities)=identities else{clear_sdl_receipt(app);return ScopedActionSet::Legacy;};
+    if let Some(device)=native_device {
+        if !valid_native_endpoint(device) || device.get("generation").and_then(|v|v.as_u64())!=Some(u64::from(generation)){
+            return None;
+        }
+        if let Some(exact)=choose(device)?{return Some(exact);}
+    }
+    // An old slot/transport identity can only come from the original
+    // sole-device gate, never from sorting or choosing among multiple pads.
+    choose(sole_device.filter(|d|valid_sdl_device(d))?)?
+}
+
+pub(crate) fn runtime_action_set_for_device(app:AppId,generation:u32,sole_device:Option<&serde_json::Value>,
+    native_device:Option<&serde_json::Value>)->ScopedActionSet{
+    if app==0 {retire_scoped_r5_device(generation);return ScopedActionSet::Legacy;}
+    let identities={
+        let path=game_controller_config_path();
+        let mut guard=game_config_cache().lock().unwrap_or_else(|e|e.into_inner());
+        guard.refresh_if_stale(&path,false);
+        guard.scoped_games.contains(&app).then(||guard.identities.get(&app).cloned().unwrap_or_default())
+    };
+    let Some(identities)=identities else{retire_scoped_r5_device(generation);return ScopedActionSet::Legacy;};
     let result=(||{
         let current=current_action_publication(app)?;
-        // The caller supplies both only for the original sole R5 path.
-        // Prefer an exact newly selected V2 identity; old sole-only history
-        // remains readable but can never authorize a multi-device route.
-        let choose=|device:&serde_json::Value|{
-            let mut matches=current.proof.sets.iter().enumerate().filter_map(|(index,_)|{
-                let identity=identity_for_current(&current,device,index)?;
-                identities.contains(&identity).then_some((index,identity))
-            });
-            let selected=matches.next();
-            if matches.next().is_some(){return None;}
-            Some(selected)
-        };
-        let exact=native_device.filter(|d|valid_native_endpoint(d)).map(&choose).unwrap_or(Some(None))?;
-        let (index,identity)=match exact{
-            Some(value)=>value,None=>choose(device.filter(|d|valid_sdl_device(d))?)??,
-        };
-        let config=active_game_controller_config_scoped(&current,&identity,index)?;
-        // The sole SDL3 caller hands this to r5_sample immediately. This
-        // records that scoped handoff *only*, not a generated event or a
-        // native/legacy/virtual receiver activation.
-        if !note_sdl_ready(&current,&identity){return None;}
-        Some((config, VirtualActionStamp { current, identity }))
+        let (index,identity)=selected_r5_identity(&current,&identities,generation,sole_device,native_device)?;
+        let (config,config_generation)=active_game_controller_config_scoped(&current,&identity,index)?;
+        let scope=VirtualActionScope{launch:Arc::downgrade(&current.launch),active_epoch:current.active_epoch,
+            config_generation,identity,lease:0};
+        let mut stamp=VirtualActionStamp{current,generation,scope};
+        // Handoff to this SDL R5 consumer only, not an emitted or received event.
+        if !note_sdl_ready(&mut stamp,sole_device.is_some()){return None;}
+        Some((config,stamp))
     })();
     match result{
-        Some((config, stamp))=>ScopedActionSet::Ready(config, stamp),
-        None=>{clear_sdl_receipt(app);ScopedActionSet::Unavailable}
+        Some((config,stamp))=>ScopedActionSet::Ready(config,stamp),
+        None=>{retire_scoped_r5_device(generation);ScopedActionSet::Unavailable}
     }
 }
 
@@ -3271,7 +3339,7 @@ mod tests {
         let selection=(1,BindingChoice::Auto);
         assert!(checked_foreground(&runtime,42,42,9,&selection,now).is_none());
         runtime.foreground=Some(ForegroundPublication{launch:Arc::downgrade(&first),
-            active_epoch:9,observed_at:now,sdl_ready:None});
+            active_epoch:9,observed_at:now,sdl_ready:HashMap::new()});
         assert!(checked_foreground(&runtime,42,42,9,&selection,now).is_some());
         assert!(checked_foreground(&runtime,42,0,9,&selection,now).is_none());
         assert!(checked_foreground(&runtime,42,42,10,&selection,now).is_none());
@@ -3308,6 +3376,87 @@ mod tests {
             assert!(!status.legacy_action_set_applied());
             assert!(!status.virtual_action_set_applied());
         }
+    }
+
+    #[test]
+    fn w34_r5_exact_v2_selection_and_receipts_survive_two_pad_order() {
+        let now=Instant::now();
+        let make=|owner,login,copy:&str,epoch|{
+            let document=LayoutDocument::parse(SAMPLE_VDF).unwrap();
+            let (_,sets)=parse_vdf_summary(&document.write());
+            let proof=Arc::new(ActionProof{app:42,account:model::account_id(owner),revision:2,
+                choice:BindingChoice::Auto,digest:layout_sha256(&document),document,sets,
+                steam_root:PathBuf::new(),install_dir:PathBuf::from(copy)});
+            let launch=Arc::new(StagedActionLaunch{
+                key:ActionLaunchKey::new(owner,login,42,"fixture",1).unwrap(),
+                proof:Arc::downgrade(&proof),live:AtomicBool::new(true),layout_ack:AtomicBool::new(false),
+                observation_floor:Mutex::new(now),
+            });
+            CurrentAction{launch,proof,active_epoch:epoch}
+        };
+        let owner=76561197960265738;
+        let current=make(owner,1,"copy-a",4);
+        let endpoint=|id:&str,generation|serde_json::json!({
+            "id":id,"backend":"SDL3","vendor":1,"product":2,"generation":generation,"epoch":"fixture"
+        });
+        let a=endpoint("one",7);
+        let b=endpoint("two",8);
+        let a0=identity_for_current(&current,&a,0).unwrap();
+        let b1=identity_for_current(&current,&b,1).unwrap();
+        let legacy=serde_json::json!({"id":"one","backend":"SDL3","vendor":1,"product":2,"slot":0,"transport":"Usb"});
+        let legacy0=identity_for_current(&current,&legacy,0).unwrap();
+
+        // A second identical model is not a route and neither iteration order
+        // borrows a companion's selected set. Explicitly saving both is independent.
+        for order in [[(&a,7,Some(0)),(&b,8,None)],[(&b,8,None),(&a,7,Some(0))]] {
+            for (pad,generation,expected) in order {
+                assert_eq!(selected_r5_identity(&current,&[a0.clone(),legacy0.clone()],
+                    generation,None,Some(pad)).map(|(index,_)|index),expected);
+            }
+        }
+        let both=[a0.clone(),b1.clone()];
+        assert_eq!(selected_r5_identity(&current,&both,8,None,Some(&b)),Some((1,b1.clone())));
+        assert!(selected_r5_identity(&current,&both,7,None,None).is_none());
+        assert!(selected_r5_identity(&current,&both,8,None,Some(&a)).is_none());
+        let mut reader_restart=a.clone();
+        reader_restart["epoch"]="next-reader".into();
+        for (generation,pad) in [(9,endpoint("one",9)),(7,reader_restart)] {
+            assert!(selected_r5_identity(&current,&both,generation,None,Some(&pad)).is_none());
+        }
+        for changed in [make(owner+1,1,"copy-a",4),make(owner,2,"copy-a",4),make(owner,1,"copy-b",4)] {
+            assert!(selected_r5_identity(&changed,&both,7,None,Some(&a)).is_none());
+        }
+        let ambiguous=[a0.clone(),identity_for_current(&current,&a,1).unwrap(),legacy0.clone()];
+        assert!(selected_r5_identity(&current,&ambiguous,7,Some(&legacy),Some(&a)).is_none());
+        assert!(selected_r5_identity(&current,std::slice::from_ref(&legacy0),7,None,Some(&a)).is_none());
+        assert_eq!(selected_r5_identity(&current,std::slice::from_ref(&legacy0),7,Some(&legacy),Some(&a)),
+            Some((0,legacy0)));
+
+        let scope=|identity|VirtualActionScope{
+            launch:Arc::downgrade(&current.launch),active_epoch:4,config_generation:1,identity,lease:1,
+        };
+        let sa=scope(a0);
+        let sb=scope(b1);
+        let mut new_generation=sa.clone();
+        new_generation.config_generation+=1;
+        assert!(new_generation!=sa && sa!=sb);
+        let mut reacquired=sa.clone();
+        reacquired.lease+=1;
+        assert!(reacquired.same_inputs(&sa) && reacquired!=sa);
+        let mut runtime=ActionRuntime::default();
+        runtime.foreground=Some(ForegroundPublication{launch:Arc::downgrade(&current.launch),active_epoch:4,
+            observed_at:now,sdl_ready:HashMap::new()});
+        let fg=runtime.foreground.as_mut().unwrap();
+        for (generation,scope) in [(7,sa),(8,sb)] {
+            fg.sdl_ready.insert(generation,SdlReadyReceipt{scope:scope.clone(),at:now,sole:false});
+            runtime.virtual_write.insert(generation,VirtualActionWrite{scope,at:now});
+        }
+        clear_sdl_receipt(&mut runtime,9); // unknown/nonmatching
+        assert_eq!(runtime.virtual_write.len(),2);
+        clear_sdl_receipt(&mut runtime,8); // unplug only second pad
+        let ready=&runtime.foreground.as_ref().unwrap().sdl_ready;
+        assert!(ready.contains_key(&7) && !ready.contains_key(&8));
+        assert!(runtime.virtual_write.contains_key(&7) && !runtime.virtual_write.contains_key(&8));
     }
 
     const SAMPLE_VDF: &str = r##""controller_mappings"

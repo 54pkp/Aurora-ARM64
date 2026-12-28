@@ -848,6 +848,7 @@ struct DetailDrawInput<'a> {
     share: Option<&'a mut bool>,
     family: Option<&'a FamilyDetail>,
     primary_scope: Option<super::super::screens::DetailPrimaryScope>,
+    secondary_scope: Option<Id>,
 }
 
 #[derive(Clone, Copy)]
@@ -1029,6 +1030,13 @@ pub(crate) fn draw(
     let mut open_share = false;
     let mut qa_detail = qa_tool_detail::begin(bp, ui, f, model);
     let primary_scope = super::super::screens::detail_primary_scope(bp, f, model.app_id);
+    // The current live primary binding already contains account/login, app,
+    // visit and runtime action generation. Secondary actions are not primary
+    // launches; preserve their separate permissions, but bind the same view.
+    let secondary_scope = (bp.page() == Page::Game(model.app_id)
+        && model.app_id != 0 && detail_retry_input(bp, ui, f)
+        && super::super::handoff::focused(ui.ctx()))
+        .then(|| detail_secondary_scope_key(primary_scope.key, bp, f, model));
     let achievement = detail_achievement_view(bp, ui, f, model, primary_scope.key);
     let note_scope = (steam_launcher && !model.is_soundtrack && model.active_tab == DetailTab::YourStuff
         && !(f.lb ^ f.rb)).then(|| game_notes::game_notes_scope(bp, f.app, model.app_id, true)).flatten();
@@ -1041,7 +1049,7 @@ pub(crate) fn draw(
         cards: detail_has_cards(f, model, steam_launcher),
         dlc: detail_has_dlc(f, model, steam_launcher),
     };
-    let (height, action, auxiliary) = draw_inner_observed(
+    let (height, mut action, auxiliary) = draw_inner_observed(
         bp,
         ui,
         DetailDrawInput {
@@ -1062,7 +1070,7 @@ pub(crate) fn draw(
             )),
             store_shots, social: social.as_ref(),
             share: can_share.then_some(&mut open_share), family: family.as_ref(),
-            primary_scope: Some(primary_scope),
+            primary_scope: Some(primary_scope), secondary_scope,
         },
         model,
         qa_detail.as_mut(),
@@ -1071,6 +1079,27 @@ pub(crate) fn draw(
         notes.as_ref().map(|notes| (notes, notes_interact)),
         navigation,
     );
+
+    // The row receipt is visit-local. Recheck the live binding immediately
+    // before returning to the dispatching host; Start/F9 is a separate entry.
+    if action.as_ref().is_some_and(|action| matches!(action,
+        GameDetailAction::StopRunning | GameDetailAction::OpenController
+        | GameDetailAction::ToggleFavorite | GameDetailAction::OpenGearMenu)
+        && !(f.start && matches!(action, GameDetailAction::OpenGearMenu)))
+    {
+        let still_current = secondary_scope.is_some()
+            && bp.page() == Page::Game(model.app_id) && detail_retry_input(bp, ui, f)
+            && super::super::handoff::focused(ui.ctx())
+            && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard()
+            && {
+                let current = super::super::screens::detail_primary_scope(bp, f, model.app_id);
+                Some(detail_secondary_scope_key(current.key, bp, f, model)) == secondary_scope
+            };
+        let same_favorite = still_current && (!matches!(action.as_ref(), Some(GameDetailAction::ToggleFavorite))
+            || (model.is_soundtrack && super::super::screens::with_library(f.app, f.actions,
+                |lib, _| lib.is_favorite(model.app_id)) == Some(model.favorite)));
+        if !still_current || !same_favorite { action = None; }
+    }
 
     if action.is_none() && !open_share && auxiliary.is_none() {
         if let Some(q) = qa_detail { q.finish(ui, bp); }
@@ -1646,6 +1675,74 @@ fn observe_detail_gesture(ui: &Ui, gesture: impl std::hash::Hash, binding: Optio
     })
 }
 
+#[derive(Clone, Copy, Hash)]
+enum DetailSecondaryAction {
+    Stop,
+    Controller,
+    Gear { soundtrack: bool },
+    Favorite { was_favorite: bool },
+}
+
+fn detail_secondary_hit_rect(rect: Rect) -> Rect {
+    Rect::from_center_size(rect.center(), vec2(
+        rect.width().max(paint::MIN_HIT_TARGET_PX), rect.height().max(paint::MIN_HIT_TARGET_PX)))
+}
+
+fn detail_secondary_hit_clip(ui: &Ui, rect: Rect, clip: Rect) -> Rect {
+    let hit_rect = detail_secondary_hit_rect(rect);
+    if primitives::rect_is_finite(hit_rect) && clip.contains_rect(hit_rect)
+        && ui.clip_rect().contains_rect(hit_rect) { clip } else { Rect::NOTHING }
+}
+
+fn detail_secondary_scope_key(primary: Id, bp: &BigPicture, f: &Frame<'_>, model: &GameDetailModel) -> Id {
+    private_ui_id((primary, f.app.state.steam_id, f.app.state.launch_epoch,
+        model.app_id, bp.page_focus_epoch, model.active_tab.index()))
+}
+
+fn detail_secondary_controller(bp: &BigPicture, id: Id) -> bool {
+    // Use the host's actual fresh A/keyboard edge, not a repeated Enter or
+    // synthetic footer confirmation, and never a moved/revealing focus.
+    bp.recording_fresh_a && bp.focus.controller_press_on(id)
+        && bp.focus.last_dir.is_none() && !bp.focus.moved
+}
+
+// Like the primary CTA, an intent needs a live visible witness. A secondary
+// control also seals its exact action value and geometry, including a pointer
+// press's previous fully visible frame. Moving/scrolled/covered controls lose
+// both witnesses; they can still register focus geometry for page reveal.
+#[allow(clippy::too_many_arguments)]
+fn observe_detail_secondary(ui: &Ui, id: Id, scope: Option<Id>, action: DetailSecondaryAction,
+    rect: Rect, clip: Rect, hit: &super::super::focus::Hit, eligible: bool,
+    controller_eligible: bool, navigation_batch: bool) -> bool {
+    let hit_rect = detail_secondary_hit_rect(rect);
+    let geometry = |r: Rect| [r.left().to_bits(), r.top().to_bits(), r.right().to_bits(), r.bottom().to_bits()];
+    let visible = if eligible && ui.is_enabled() && ui.is_visible() && ui.opacity() >= 0.99
+        && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard()
+        && super::super::handoff::focused(ui.ctx()) && detail_secondary_hit_clip(ui, rect, clip).is_positive()
+    {
+        scope.map(|scope| private_ui_id((scope, id, action, geometry(hit_rect),
+            geometry(clip.intersect(ui.clip_rect())))))
+    } else { None };
+    let key = private_ui_id(("detail-secondary-gesture", id, ui.ctx().viewport_id()));
+    let (press, inside, down, release) = ui.input(|i| (
+        i.pointer.primary_pressed(),
+        i.pointer.press_origin().or_else(|| i.pointer.interact_pos()).is_some_and(|p| hit_rect.contains(p)),
+        i.pointer.primary_down(), i.pointer.primary_released(),
+    ));
+    let clicked = hit.response.as_ref().is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
+    let frame = ui.ctx().cumulative_frame_nr();
+    ui.ctx().data_mut(|d| {
+        let mut gesture = d.get_temp::<DetailPrimaryGesture>(key).unwrap_or_default();
+        let stable = visible.is_some() && gesture.visible == visible
+            && gesture.frame.checked_add(1) == Some(frame);
+        if navigation_batch { gesture.pressed = None; }
+        let accepted = gesture.observe(frame, visible, press, inside && stable && !navigation_batch, down,
+            release, clicked, stable && !navigation_batch && hit.activated && (clicked || controller_eligible));
+        d.insert_temp(key, gesture);
+        accepted
+    })
+}
+
 #[test]
 fn detail_primary_gesture_keeps_pressed_semantics_and_requires_fresh_controller_view() {
     let cancel = Id::new("cancel-generation1");
@@ -2048,20 +2145,27 @@ fn draw_inner_observed(
         }
     }
 
+    let secondary_clip = clip.intersect(view);
+    let secondary_eligible = !gear_owns_input && input.secondary_scope.is_some();
+    let secondary_navigation = bp.focus.last_dir.is_some();
     if let Some(stop_rect) = layout.stop_btn_rect {
+        let id = detail_stop_id(model.app_id);
+        let controller = detail_secondary_controller(bp, id);
         let stop_hit = primitives::sp_button(
             ui,
             &mut bp.focus,
-            detail_stop_id(model.app_id),
+            id,
             stop_rect,
-            clip,
+            detail_secondary_hit_clip(ui, stop_rect, secondary_clip),
             Some(icons::STOP),
             "",
             SpButtonKind::Danger,
             None,
             s,
         );
-        if stop_hit.activated && action.is_none() {
+        if observe_detail_secondary(ui, id, input.secondary_scope, DetailSecondaryAction::Stop,
+            stop_rect, secondary_clip, &stop_hit, secondary_eligible, controller, secondary_navigation)
+            && action.is_none() {
             action = Some(GameDetailAction::StopRunning);
         }
     }
@@ -2074,43 +2178,62 @@ fn draw_inner_observed(
     // Right-aligned `48×48px` icon-only squares (strictly ZERO text pills).
     if model.is_soundtrack {
         if let Some(fav_rect) = layout.icon_btn_rects[0] {
+            let id = detail_favorite_id(model.app_id);
+            let controller = detail_secondary_controller(bp, id);
             let fav_hit = detail_icon_button(
-                ui, &mut bp.focus, detail_favorite_id(model.app_id), fav_rect, clip, icons::STAR,
+                ui, &mut bp.focus, id, fav_rect, secondary_clip, icons::STAR,
                 if model.favorite { t!("Remove from Favorites") } else { t!("Add to Favorites") }, if model.favorite { SpPalette::AMBER } else { SpPalette::HIGH_EMPHASIS }, style,
             );
-            if fav_hit.activated && action.is_none() {
+            if observe_detail_secondary(ui, id, input.secondary_scope,
+                DetailSecondaryAction::Favorite { was_favorite: model.favorite },
+                fav_rect, secondary_clip, &fav_hit, secondary_eligible, controller, secondary_navigation)
+                && action.is_none() {
                 action = Some(GameDetailAction::ToggleFavorite);
             }
         }
         if let Some(gear_rect) = layout.icon_btn_rects[1] {
+            let id = detail_gear_id(model.app_id);
+            let controller = detail_secondary_controller(bp, id);
             let gear_hit = detail_icon_button(
-                ui, &mut bp.focus, detail_gear_id(model.app_id), gear_rect, clip, icons::GEAR,
+                ui, &mut bp.focus, id, gear_rect, secondary_clip, icons::GEAR,
                 t!("Manage"), SpPalette::HIGH_EMPHASIS, style,
             );
-            if gear_hit.activated && action.is_none() {
+            if observe_detail_secondary(ui, id, input.secondary_scope,
+                DetailSecondaryAction::Gear { soundtrack: model.is_soundtrack },
+                gear_rect, secondary_clip, &gear_hit, secondary_eligible, controller, secondary_navigation)
+                && action.is_none() {
                 action = Some(GameDetailAction::OpenGearMenu);
             }
         }
     } else {
         if let Some(ctrl_rect) = layout.icon_btn_rects[0] {
+            let id = detail_controller_id(model.app_id);
+            let controller = detail_secondary_controller(bp, id);
             let ctrl_hit = detail_icon_button(
-                ui, &mut bp.focus, detail_controller_id(model.app_id), ctrl_rect, clip, icons::CONTROLLER,
+                ui, &mut bp.focus, id, ctrl_rect, secondary_clip, icons::CONTROLLER,
                 t!("Controller layout"), SpPalette::HIGH_EMPHASIS, style,
             );
-            if ctrl_hit.activated && action.is_none() {
+            if observe_detail_secondary(ui, id, input.secondary_scope, DetailSecondaryAction::Controller,
+                ctrl_rect, secondary_clip, &ctrl_hit, secondary_eligible, controller, secondary_navigation)
+                && action.is_none() {
                 action = Some(GameDetailAction::OpenController);
             }
         }
         if let Some(gear_rect) = layout.icon_btn_rects[1] {
             let qa_start = qa_detail.as_ref().map(|_| qa_tool_detail::cursor(ui));
+            let id = detail_gear_id(model.app_id);
+            let controller = detail_secondary_controller(bp, id);
             let gear_hit = detail_icon_button(
-                ui, &mut bp.focus, detail_gear_id(model.app_id), gear_rect, clip, icons::GEAR,
+                ui, &mut bp.focus, id, gear_rect, secondary_clip, icons::GEAR,
                 t!("Manage"), SpPalette::HIGH_EMPHASIS, style,
             );
             if let (Some(q), Some(first)) = (qa_detail.as_deref_mut(), qa_start) {
                 q.gear(ui, first, gear_rect, clip, detail_gear_id(model.app_id), &gear_hit);
             }
-            if gear_hit.activated && action.is_none() {
+            if observe_detail_secondary(ui, id, input.secondary_scope,
+                DetailSecondaryAction::Gear { soundtrack: model.is_soundtrack },
+                gear_rect, secondary_clip, &gear_hit, secondary_eligible, controller, secondary_navigation)
+                && action.is_none() {
                 action = Some(GameDetailAction::OpenGearMenu);
             }
         }
@@ -2665,7 +2788,7 @@ fn detail_icon_button(
         rect.width().max(paint::MIN_HIT_TARGET_PX),
         rect.height().max(paint::MIN_HIT_TARGET_PX),
     ));
-    let mut hit = focus.item(ui, id, hit_rect, clip, Place::Page);
+    let mut hit = focus.item(ui, id, hit_rect, detail_secondary_hit_clip(ui, rect, clip), Place::Page);
     if hit.focused {
         focus.hide_ring();
     }
@@ -5921,7 +6044,7 @@ mod tests {
                     glyph_family: GlyphFamily::SteamDeck, logo_anchor: None,
                     interface_high_contrast: Some(false), steam_launcher: true,
                     standard_text_scale: false, steam_art: None,
-                    store_shots: Vec::new(), social: None, share: None, family: None, primary_scope: None,
+                    store_shots: Vec::new(), social: None, share: None, family: None, primary_scope: None, secondary_scope: None,
                 }, &model).1;
                 let rect = ui.ctx().read_response(target.id()).expect("single real pinned tab").interact_rect;
                 assert!(rect.is_positive() && rect.top() >= view.top() && rect.bottom() <= view.bottom());
@@ -6150,7 +6273,7 @@ mod tests {
                     glyph_family: GlyphFamily::SteamDeck, logo_anchor: None,
                     interface_high_contrast: Some(false), steam_launcher: true,
                     standard_text_scale: true, steam_art: None, store_shots: Vec::new(),
-                    social: Some(&social), share: None, family: None, primary_scope: None,
+                    social: Some(&social), share: None, family: None, primary_scope: None, secondary_scope: None,
                 }, &model);
                 let page = Page::Game(model.app_id);
                 let g = detail_reveal(ui.ctx(), &page, bp.page_focus_epoch).expect("actual current native Detail paint");
@@ -6241,7 +6364,7 @@ mod tests {
                 view, top: view.top() - 490.0, scale: 1.8, lb: false, rb: false, start: false,
                 glyph_family: GlyphFamily::SteamDeck, logo_anchor: None,
                 interface_high_contrast: Some(false), steam_launcher: true,
-                standard_text_scale: true, steam_art: None, store_shots: Vec::new(), social: None, share: None, family: None, primary_scope: None,
+                standard_text_scale: true, steam_art: None, store_shots: Vec::new(), social: None, share: None, family: None, primary_scope: None, secondary_scope: None,
             }, &model);
             assert_eq!(ui.clip_rect(), screen, "the foreground clip must not leak to the caller");
             let hit = ui.ctx().read_response(detail_play_id(model.app_id)).unwrap();
@@ -6299,7 +6422,7 @@ mod tests {
                 view, top: view.top(), scale: 1.8, lb: false, rb: false, start: false,
                 glyph_family: GlyphFamily::SteamDeck, logo_anchor: None,
                 interface_high_contrast: Some(false), steam_launcher: true,
-                standard_text_scale: true, steam_art: None, store_shots: Vec::new(), social: None, share: None, family: None, primary_scope: None,
+                standard_text_scale: true, steam_art: None, store_shots: Vec::new(), social: None, share: None, family: None, primary_scope: None, secondary_scope: None,
             }, &model);
             let play = ui.ctx().read_response(detail_play_id(model.app_id)).unwrap().interact_rect;
             let ctrl = ui.ctx().read_response(detail_controller_id(model.app_id)).unwrap().interact_rect;
@@ -6327,7 +6450,7 @@ mod tests {
                 view, top: view.top() - 240.0, scale: 1.8, lb: false, rb: false, start: false,
                 glyph_family: GlyphFamily::SteamDeck, logo_anchor: None,
                 interface_high_contrast: Some(false), steam_launcher: true,
-                standard_text_scale: true, steam_art: None, store_shots: Vec::new(), social: None, share: None, family: None, primary_scope: None,
+                standard_text_scale: true, steam_art: None, store_shots: Vec::new(), social: None, share: None, family: None, primary_scope: None, secondary_scope: None,
             }, &model);
         });
         out_scrolled.textures_delta.clear();
@@ -7457,6 +7580,7 @@ mod tests {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
         let view = Rect::from_min_max(pos2(0.0, 40.0), pos2(1280.0, 680.0));
         let ctx = egui::Context::default();
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
         ctx.data_mut(|d| {
             d.insert_temp(
                 Id::unique("aurora_active_skin"),
@@ -7466,12 +7590,17 @@ mod tests {
         paint::set_reduced_motion_ctx(&ctx, true);
 
         let mut action = None;
-        let mut out = ctx.run_ui(
+        let secondary_target = bp.focus.current.is_some_and(|id| [
+            detail_gear_id(model.app_id), detail_controller_id(model.app_id),
+            detail_favorite_id(model.app_id), detail_stop_id(model.app_id),
+        ].contains(&id));
+        let mut run = |press| ctx.run_ui(
             egui::RawInput {
-                screen_rect: Some(screen),
+                screen_rect: Some(screen), focused: true,
                 ..Default::default()
             },
             |ui| {
+                bp.recording_fresh_a = press;
                 bp.focus.begin(ui, None, press);
                 let (_, act) = draw_inner(
                     bp,
@@ -7487,12 +7616,17 @@ mod tests {
                         logo_anchor: None,
                         interface_high_contrast: None,
                         steam_launcher: false, standard_text_scale: false, steam_art: None, store_shots: Vec::new(), social: None, share: None, family: None, primary_scope: None,
+                        secondary_scope: Some(Id::new(("detail-action-row-fixture", model.app_id))),
                     },
                     model,
                 );
                 action = act;
             },
         );
+        if press && secondary_target && !start {
+            run(false).textures_delta.clear();
+        }
+        let mut out = run(press);
         out.textures_delta.clear();
         (flatten_clipped_shapes(&out.shapes), action)
     }
@@ -7775,6 +7909,7 @@ mod tests {
     #[test]
     fn w10_family_cta_routes_recoverable_actions_for_pad_and_pointer() {
         let ctx = egui::Context::default();
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
         let view = Rect::from_min_max(pos2(0.0, 40.0), pos2(1280.0, 680.0));
@@ -7788,8 +7923,9 @@ mod tests {
         let mut frame = |remedy, available, press, events, selected: Option<Id>, dir: Option<Dir>| {
             let mut result = (None, None);
             let mut center = Pos2::ZERO;
-            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true, events, ..Default::default() }, |ui| {
                 if let Some(id) = selected { bp.focus.current = Some(id); }
+                bp.recording_fresh_a = press && dir.is_none();
                 bp.focus.begin(ui, dir, press);
                 let retired_play_focus = bp.focus.current == Some(play);
                 let evidence = FamilyDetail { source: "Family fixture".into(), occupancy: "Synthetic report".into(),
@@ -7799,6 +7935,7 @@ mod tests {
                     glyph_family: GlyphFamily::SteamDeck, logo_anchor: None,
                     interface_high_contrast: Some(false), steam_launcher: true, standard_text_scale: true,
                     steam_art: None, store_shots: Vec::new(), social: None, share: None, family: Some(&evidence), primary_scope: None,
+                    secondary_scope: Some(Id::new(("w10-family-secondary", model.app_id))),
                 }, &model, None, None, None, None, DetailNavView::default());
                 result = (action, auxiliary);
                 let blocked = remedy == Some(FamilyRemedy::NoAction)
@@ -8312,7 +8449,7 @@ mod tests {
                     glyph_family: GlyphFamily::SteamDeck,
                     logo_anchor: None,
                     interface_high_contrast: None,
-                    steam_launcher: false, standard_text_scale: false, steam_art: None, store_shots: Vec::new(), social: None, share: None, family: None, primary_scope: None,
+                    steam_launcher: false, standard_text_scale: false, steam_art: None, store_shots: Vec::new(), social: None, share: None, family: None, primary_scope: None, secondary_scope: None,
                 }, &model).1;
             });
             out.textures_delta.clear();
@@ -8380,6 +8517,164 @@ mod tests {
         let mut bp_lb = BigPicture::default();
         let (_, lb_act) = run_detail_frame(&mut bp_lb, &model, true, false, false, false);
         assert_eq!(lb_act, Some(GameDetailAction::SelectTab(DetailTab::GameInfo)));
+    }
+
+    #[test]
+    fn w34_detail_soundtrack_secondary_requires_same_visible_fresh_action() {
+        use super::super::super::focus::Dir;
+        let ctx = egui::Context::default();
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        ui::install_fonts(&ctx);
+        paint::set_reduced_motion_ctx(&ctx, true);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let view = Rect::from_min_max(pos2(0.0, 40.0), pos2(1280.0, 680.0));
+        let mut model = sample_soundtrack_model(DetailTab::Activity, true);
+        let star = detail_favorite_id(model.app_id);
+        let gear = detail_gear_id(model.app_id);
+        let mut bp = BigPicture::default();
+        bp.focus.current = Some(star);
+        // Explicit synthetic owner/login/visit tickets exercise the real
+        // secondary gesture, never the unscoped primary fixture bypass.
+        let before = private_ui_id(("w34-detail-test", 7_u64, 41_u64, model.app_id, 1_u64));
+        let later = private_ui_id(("w34-detail-test", 7_u64, 42_u64, model.app_id, 2_u64));
+        let frame = |bp: &mut BigPicture, model: &GameDetailModel, scope: Option<Id>,
+                         scroll: f32, dir: Option<Dir>, press: bool, events: Vec<egui::Event>| {
+            let mut action = None;
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), focused: true, events, ..Default::default()
+            }, |ui| {
+                ui.set_clip_rect(view);
+                // The production page host converts wheel/page scroll to top;
+                // replicate that scroller state, keeping the real focus item.
+                let page = bp.scroller("page");
+                page.pos = scroll;
+                page.target = scroll;
+                bp.recording_fresh_a = press && dir.is_none();
+                bp.focus.begin(ui, dir, press);
+                let (_, intent) = draw_inner(bp, ui, DetailDrawInput {
+                    view, top: view.top() - scroll, scale: 1.0,
+                    lb: false, rb: false, start: false, glyph_family: GlyphFamily::SteamDeck,
+                    logo_anchor: None, interface_high_contrast: Some(false),
+                    steam_launcher: true, standard_text_scale: true, steam_art: None,
+                    store_shots: Vec::new(), social: None, share: None, family: None,
+                    primary_scope: None, secondary_scope: scope,
+                }, model);
+                action = intent;
+                assert!(bp.focus.exists(star), "clipped star keeps real focus geometry for reveal");
+            });
+            out.textures_delta.clear();
+            (action, bp.focus.current, bp.focus.moved, bp.focus.focused().map(|(rect, _)| rect))
+        };
+        let first = frame(&mut bp, &model, Some(before), 0.0, None, false, vec![]);
+        assert_eq!(first.0, None);
+        assert_eq!(first.1, Some(star));
+        assert!(view.contains_rect(first.3.expect("visible real star")));
+        // Simulate manual page scrolling while the star remains the owner.
+        let wheel = egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, -900.0), phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown, modifiers: egui::Modifiers::NONE };
+        let hidden = frame(&mut bp, &model, Some(before), 900.0, None, false, vec![wheel]);
+        assert_eq!(hidden.0, None);
+        assert_eq!(hidden.1, Some(star));
+        assert!(!hidden.3.expect("registered offscreen star").intersect(view).is_positive());
+        let reveal = frame(&mut bp, &model, Some(before), 900.0, None, true, vec![]);
+        assert_eq!(reveal.0, None, "offscreen A is only a reveal, not a toggle");
+        assert_eq!(reveal.1, Some(star));
+        assert!(reveal.2, "focus requests the production scroll reveal");
+        assert!(model.favorite);
+        // Re-entering/changed geometry with A cannot reuse the old view.
+        assert_eq!(frame(&mut bp, &model, Some(before), 0.0, None, true, vec![]).0, None);
+        assert_eq!(frame(&mut bp, &model, Some(before), 0.0, None, false, vec![]).0, None);
+        let fresh = frame(&mut bp, &model, Some(before), 0.0, None, true, vec![]);
+        assert_eq!(fresh.0, Some(GameDetailAction::ToggleFavorite));
+        // Only the actual emitted intent may update this synthetic model.
+        model.favorite = !model.favorite;
+        assert!(!model.favorite);
+        // A new favorite value retires the previous action binding.
+        assert_eq!(frame(&mut bp, &model, Some(before), 0.0, None, true, vec![]).0, None);
+
+        // Direction+A cannot open the adjacent Gear; a later fresh A in its
+        // settled target remains valid, including after the favorite change.
+        let direction = frame(&mut bp, &model, Some(before), 0.0, Some(Dir::Right), true, vec![]);
+        assert_eq!(direction.1, Some(gear));
+        assert_eq!(direction.0, None);
+        assert_eq!(frame(&mut bp, &model, Some(before), 0.0, None, false, vec![]).0, None);
+        assert_eq!(frame(&mut bp, &model, Some(before), 0.0, None, true, vec![]).0,
+            Some(GameDetailAction::OpenGearMenu));
+        let moved_back = frame(&mut bp, &model, Some(before), 0.0, Some(Dir::Left), false, vec![]);
+        assert_eq!(moved_back.1, Some(star));
+        let at = moved_back.3.expect("actual star rect").center();
+        let pointer = |pressed| egui::Event::PointerButton { pos: at,
+            button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        assert_eq!(frame(&mut bp, &model, Some(before), 0.0, None, false,
+            vec![egui::Event::PointerMoved(at), pointer(true)]).0, None);
+        assert_eq!(frame(&mut bp, &model, Some(later), 0.0, None, false, vec![]).0, None);
+        assert_eq!(frame(&mut bp, &model, Some(later), 0.0, None, false, vec![pointer(false)]).0,
+            None, "old-login pointer release cannot mutate the new view");
+        assert!(!model.favorite);
+        // Retire the old ticket and re-arm only from a new fully visible frame.
+        assert_eq!(frame(&mut bp, &model, None, 0.0, None, true, vec![]).0, None);
+        assert_eq!(frame(&mut bp, &model, Some(later), 0.0, None, true, vec![]).0, None);
+        assert_eq!(frame(&mut bp, &model, Some(later), 0.0, None, false, vec![]).0, None);
+        assert_eq!(frame(&mut bp, &model, Some(later), 0.0, None, true, vec![]).0,
+            Some(GameDetailAction::ToggleFavorite));
+        // A fresh pointer gesture on the same current, settled action is
+        // still legal; it cannot be mistaken for an old controller A.
+        assert_eq!(frame(&mut bp, &model, Some(later), 0.0, None, false,
+            vec![egui::Event::PointerMoved(at), pointer(true)]).0, None);
+        assert_eq!(frame(&mut bp, &model, Some(later), 0.0, None, false, vec![pointer(false)]).0,
+            Some(GameDetailAction::ToggleFavorite));
+    }
+
+    #[test]
+    fn w34_detail_game_secondary_controls_reveal_before_dispatch() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let view = Rect::from_min_max(pos2(0.0, 40.0), pos2(1280.0, 680.0));
+        let mut model = sample_game_model(DetailTab::Activity);
+        model.primary_cta = PrimaryCtaKind::Running { can_resume: false };
+        let scope = private_ui_id(("w34-running-fixture", 7_u64, 41_u64, model.app_id, 1_u64));
+        for (id, expected) in [
+            (detail_stop_id(model.app_id), GameDetailAction::StopRunning),
+            (detail_controller_id(model.app_id), GameDetailAction::OpenController),
+            (detail_gear_id(model.app_id), GameDetailAction::OpenGearMenu),
+        ] {
+            let ctx = egui::Context::default();
+            ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+            ui::install_fonts(&ctx);
+            paint::set_reduced_motion_ctx(&ctx, true);
+            let mut bp = BigPicture::default();
+            bp.focus.current = Some(id);
+            let mut frame = |scroll: f32, press: bool| {
+                let mut action = None;
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), focused: true, ..Default::default()
+                }, |ui| {
+                    ui.set_clip_rect(view);
+                    bp.recording_fresh_a = press;
+                    bp.focus.begin(ui, None, press);
+                    let (_, intent) = draw_inner(&mut bp, ui, DetailDrawInput {
+                        view, top: view.top() - scroll, scale: 1.0,
+                        lb: false, rb: false, start: false, glyph_family: GlyphFamily::SteamDeck,
+                        logo_anchor: None, interface_high_contrast: Some(false),
+                        steam_launcher: true, standard_text_scale: false, steam_art: None,
+                        store_shots: Vec::new(), social: None, share: None, family: None,
+                        primary_scope: None, secondary_scope: Some(scope),
+                    }, &model);
+                    action = intent;
+                    assert!(bp.focus.exists(id));
+                });
+                out.textures_delta.clear();
+                (action, bp.focus.moved, bp.focus.current)
+            };
+            assert_eq!(frame(0.0, false).0, None);
+            let hidden = frame(900.0, true);
+            assert_eq!(hidden.0, None);
+            assert!(hidden.1, "offscreen A moves only the reveal for {expected:?}");
+            assert_eq!(hidden.2, Some(id));
+            assert_eq!(frame(0.0, true).0, None);
+            assert_eq!(frame(0.0, false).0, None);
+            assert_eq!(frame(0.0, true).0, Some(expected));
+        }
     }
 
     #[test]
@@ -8585,7 +8880,7 @@ mod tests {
                     standard_text_scale: true, steam_art: None,
                     store_shots: Vec::new(), social: Some(&social),
                     share: Some(&mut open_share), family: Some(&FamilyDetail { source: "Fixture source".into(), occupancy: "1/1".into(), remedy: None, needs_family: true, review_available: false }),
-                    primary_scope: None,
+                    primary_scope: None, secondary_scope: None,
                 }, &model);
             });
             out.textures_delta.clear();

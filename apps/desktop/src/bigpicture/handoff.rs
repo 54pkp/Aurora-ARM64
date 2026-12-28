@@ -1,7 +1,7 @@
 //! A switch to the official client always needs a fresh action on this notice.
 //! Keep the controller out of the shared, next-frame Tab/Enter injection queue.
 use super::{BigPicture, Dir, Press};
-use egui::{Color32, Context, Event, Key, ModalResponse, PointerButton, Response};
+use egui::{Color32, Context, Event, Key, ModalResponse, PointerButton, Rect, Response};
 use std::time::{Duration, Instant};
 
 const TAP: Duration = Duration::from_millis(650);
@@ -65,6 +65,7 @@ pub(crate) struct Input {
     login: Option<LoginStamp>,
     back: bool,
     next: Option<bool>,
+    body_step: Option<f32>,
     down: Option<Button>,
     up: Option<Button>,
     tap: Option<Instant>,
@@ -102,7 +103,14 @@ impl Input {
                 match press {
                     Press::B => input.back = true,
                     Press::A => input.press(Button::Pad),
-                    Press::Move(dir) => input.next = Some(matches!(dir, Dir::Down | Dir::Right)),
+                    Press::Move(dir) => {
+                        input.next = Some(matches!(dir, Dir::Down | Dir::Right));
+                        input.body_step = match dir {
+                            Dir::Up => Some(64.0),
+                            Dir::Down => Some(-64.0),
+                            _ => None,
+                        };
+                    }
                     _ => input.ambiguous = true,
                 }
             }
@@ -151,6 +159,35 @@ impl Input {
     }
 }
 
+/// Only the explanatory body scrolls. A vertical pad step scrolls long
+/// copy instead of changing the action; short notices retain the old route.
+pub(crate) fn review_body(
+    ui: &mut egui::Ui,
+    max_height: f32,
+    input: &mut Input,
+    content: impl FnOnce(&mut egui::Ui),
+) {
+    if max_height <= 0.0 {
+        return;
+    }
+    let step = input.body_step.filter(|_| !input.back && ui.ctx().current_pass_index() == 0);
+    let scroll = egui::ScrollArea::vertical()
+        .id_salt("steam-handoff-review-body")
+        .max_height(max_height)
+        .min_scrolled_height(0.0)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            if let Some(dy) = step {
+                ui.scroll_with_delta(egui::vec2(0.0, dy));
+            }
+            content(ui);
+        });
+    if step.is_some() && scroll.content_size.y > scroll.inner_rect.height() {
+        input.next = None;
+        input.ambiguous = true;
+    }
+}
+
 // One bounded entry per egui context, not one timer per historical request.
 // Losing window focus resets Consent in the caller; it must not extend a
 // displayed notice's life or resurrect a choice already sent to the client.
@@ -162,11 +199,71 @@ struct ReviewWindow {
     resolved: bool,
 }
 
+// Coordinates alone are insufficient: a DPI/zoom change can keep the
+// logical rectangles identical while moving the real hit target.
+#[derive(Clone, Copy, PartialEq)]
+struct ActionLayout {
+    viewport: Rect,
+    pixels_per_point: f32,
+    layer: egui::LayerId,
+    cancel: (egui::Id, Rect),
+    open: (egui::Id, Rect),
+}
+
+impl ActionLayout {
+    fn visible(cancel: &Response, open: &Response) -> Option<Self> {
+        let ctx = &open.ctx;
+        let viewport = ctx.content_rect();
+        let pixels_per_point = ctx.pixels_per_point();
+        let layer = open.layer_id;
+        // These are native (untransformed) modal controls. Do not reuse the
+        // token if a host starts transforming the layer independently.
+        if cancel.layer_id != layer
+            || !viewport.is_finite()
+            || !viewport.is_positive()
+            || ctx.layer_transform_to_global(layer)
+                .is_some_and(|t| t != egui::emath::TSTransform::IDENTITY)
+            || !pixels_per_point.is_finite()
+            || pixels_per_point <= 0.0
+            || ![cancel, open].into_iter().all(|r| {
+                r.enabled()
+                    && r.rect.is_finite()
+                    && r.rect.is_positive()
+                    && viewport.contains_rect(r.rect)
+                    && r.interact_rect.contains_rect(r.rect)
+            })
+        {
+            return None;
+        }
+
+        // Egui's top-modal flag uses the previous frame. Also look at paint
+        // already present in this pass, including non-interactive overlays.
+        // At equal ordering, treat potentially overlapping layers as
+        // obscurers rather than guessing whether focus still grants consent.
+        let foreground = ctx.memory(|m| m.areas().visible_layer_ids());
+        let targets = [cancel.rect, open.rect];
+        let covered = foreground.into_iter().filter(|l| *l != layer && l.order >= layer.order).any(|l| {
+            let to_global = ctx.layer_transform_to_global(l);
+            ctx.graphics(|g| g.get(l).is_some_and(|paint| paint.all_entries().any(|entry| {
+                let bounds = entry.clip_rect.intersect(entry.shape.visual_bounding_rect());
+                let bounds = to_global.map_or(bounds, |t| t * bounds);
+                targets.iter().any(|r| r.intersect(bounds).is_positive())
+            })))
+        });
+        (!covered).then_some(Self {
+            viewport, pixels_per_point, layer,
+            cancel: (cancel.id, cancel.rect),
+            open: (open.id, open.rect),
+        })
+    }
+}
+
 pub(crate) struct Consent {
     created: Instant,
     bound_request: Option<RequestKey>,
     shown: Option<u64>,
     last_frame: Option<u64>,
+    layout: Option<ActionLayout>,
     selected: Option<Instant>,
     held: Option<(Button, f64)>,
     resolved_request: Option<RequestKey>,
@@ -176,7 +273,7 @@ impl Default for Consent {
     fn default() -> Self {
         Self {
             created: Instant::now(), bound_request: None, shown: None,
-            last_frame: None, selected: None, held: None, resolved_request: None,
+            last_frame: None, layout: None, selected: None, held: None, resolved_request: None,
         }
     }
 }
@@ -272,6 +369,7 @@ impl Consent {
     fn reset_interaction(&mut self) {
         self.shown = None;
         self.last_frame = None;
+        self.layout = None;
         self.selected = None;
         self.held = None;
     }
@@ -296,9 +394,19 @@ impl Consent {
         if input.back || close || cancel.clicked_by(PointerButton::Primary) {
             return Some(false);
         }
-        if !focused(ctx) || !modal.is_top_modal || modal.any_popup_open {
+        if !focused(ctx) || !modal.is_top_modal || modal.any_popup_open || ctx.will_discard() {
             self.reset_interaction();
             return None;
+        }
+        let Some(layout) = ActionLayout::visible(cancel, open) else {
+            self.reset_interaction();
+            return None;
+        };
+        if self.layout != Some(layout) {
+            self.reset_interaction();
+            if first_pass {
+                self.layout = Some(layout);
+            }
         }
         if first_pass {
             self.last_frame = Some(frame);
@@ -431,6 +539,64 @@ mod tests {
         let _ = ctx.run_ui(Default::default(), |_| {});
         assert_eq!(frame(&ctx, &mut gate, Input { tap: Some(tap), ..Default::default() }, Default::default()), None);
         assert!(gate.selected.is_none() && gate.held.is_none());
+    }
+
+    #[test]
+    fn clipped_covered_or_rescaled_action_needs_a_new_press() {
+        for interruption in ["clip", "cover", "scale"] {
+            let ctx = Context::default();
+            let mut gate = Consent::default();
+            let mut time = 0.0;
+            let mut step = |input: Input, clip: bool, cover: bool, scale: f32| {
+                let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(540.0, 300.0));
+                let mut raw = egui::RawInput { screen_rect: Some(screen), time: Some(time), ..Default::default() };
+                raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(scale);
+                time += 0.025;
+                let mut input = input;
+                let mut result = None;
+                let mut out = ctx.run_ui(raw, |_| {
+                    let mut modal = egui::Modal::new(egui::Id::unique("layout-bound-handoff"))
+                        .show(&ctx, |ui| (ui.button("Cancel"), ui.button("Open Steam")));
+                    if clip {
+                        // The current layout painted/accepted only the left
+                        // part of a control; its focus bit alone is stale.
+                        modal.inner.1.interact_rect.max.x -= 3.0;
+                    }
+                    if cover {
+                        // A same-pass, paint-only overlay covers a small piece
+                        // of the CTA after the modal returned a valid response.
+                        let layer = egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("handoff-cover"));
+                        ctx.move_to_top(layer);
+                        let open = modal.inner.1.rect;
+                        ctx.layer_painter(layer).rect_filled(
+                            Rect::from_min_size(open.min + egui::vec2(1.0, 1.0), egui::vec2(3.0, 3.0)),
+                            0.0, Color32::WHITE,
+                        );
+                    }
+                    result = result.or_else(|| gate.decide(std::mem::take(&mut input), &modal, Color32::WHITE));
+                });
+                out.textures_delta.clear();
+                result
+            };
+            for _ in 0..5 {
+                assert_eq!(step(Input::default(), false, false, 1.0), None);
+            }
+            let select = || Input { next: Some(true), ..Default::default() };
+            let press = || Input { down: Some(Button::Key(Key::Enter)), ..Default::default() };
+            let release = || Input { up: Some(Button::Key(Key::Enter)), ..Default::default() };
+            assert_eq!(step(select(), false, false, 1.0), None);
+            assert_eq!(step(press(), false, false, 1.0), None);
+
+            let scale = if interruption == "scale" { 1.5 } else { 1.0 };
+            assert_eq!(step(release(), interruption == "clip", interruption == "cover", scale), None);
+            // Merely uncovering or settling the new scale must not revive it.
+            for _ in 0..5 {
+                assert_eq!(step(release(), false, false, scale), None);
+            }
+            assert_eq!(step(select(), false, false, scale), None);
+            assert_eq!(step(press(), false, false, scale), None);
+            assert_eq!(step(release(), false, false, scale), Some(true));
+        }
     }
 
     #[test]

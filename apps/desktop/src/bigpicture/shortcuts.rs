@@ -77,12 +77,49 @@ struct CoverRoot {
     path: PathBuf,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 struct CoverEntry {
     name: String,
     path: PathBuf,
     is_dir: bool,
     preview_url: Option<String>,
+    source_version: Option<CoverSourceVersion>,
+    preview_started: bool,
+    gesture: Option<PickerGesture<CoverChoice>>,
+}
+
+// Bind the listed preview to the file that is actually opened for import.
+// On Odin/Linux inode + change time also catch same-size replacements with
+// a restored mtime. Comparing the opened handle keeps path validation from
+// blessing a different file between lookup and read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CoverSourceVersion {
+    len: u64,
+    modified: std::time::SystemTime,
+    #[cfg(unix)]
+    object: (u64, u64, i64, i64),
+    #[cfg(not(unix))]
+    created: Option<std::time::SystemTime>,
+}
+
+impl CoverSourceVersion {
+    fn of(meta: &std::fs::Metadata) -> Option<Self> {
+        if !meta.is_file() || local::is_symlink_or_reparse(meta)
+            || meta.len() == 0 || meta.len() > MAX_COVER_IMAGE_BYTES
+        {
+            return None;
+        }
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt as _;
+        Some(Self {
+            len: meta.len(),
+            modified: meta.modified().ok()?,
+            #[cfg(unix)]
+            object: (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()),
+            #[cfg(not(unix))]
+            created: meta.created().ok(),
+        })
+    }
 }
 
 fn discover_cover_roots() -> Vec<CoverRoot> {
@@ -227,7 +264,16 @@ fn open_cover_image_nofollow(path: &Path) -> Result<std::fs::File, &'static str>
     }
 }
 
+#[cfg(test)]
 fn read_and_validate_cover_image(path: &Path, allowed_roots: &[PathBuf]) -> Result<(Vec<u8>, &'static str), &'static str> {
+    read_cover_source(path, allowed_roots, None)
+}
+
+fn read_cover_source(
+    path: &Path,
+    allowed_roots: &[PathBuf],
+    expected: Option<CoverSourceVersion>,
+) -> Result<(Vec<u8>, &'static str), &'static str> {
     if is_denied_cover_path(path) {
         return Err("Invalid cover image path.");
     }
@@ -254,16 +300,19 @@ fn read_and_validate_cover_image(path: &Path, allowed_roots: &[PathBuf]) -> Resu
     if path.starts_with(matching_root) && ancestors_have_symlink(path, matching_root) {
         return Err("Invalid cover image path.");
     }
-    let file = open_cover_image_nofollow(&canon)?;
+    let mut file = open_cover_image_nofollow(&canon)?;
     let fmeta = file.metadata().map_err(|_| "Cover image file not found.")?;
-    if !fmeta.is_file() || fmeta.len() == 0 || fmeta.len() > MAX_COVER_IMAGE_BYTES {
+    let version = CoverSourceVersion::of(&fmeta).ok_or("Invalid cover image path.")?;
+    if expected.is_some_and(|preview| preview != version) {
         return Err("Invalid cover image path.");
     }
-    let mut bytes = Vec::with_capacity((fmeta.len() as usize).min(64 * 1024));
-    file.take(MAX_COVER_IMAGE_BYTES + 1)
+    let mut bytes = Vec::with_capacity((version.len as usize).min(64 * 1024));
+    (&mut file).take(MAX_COVER_IMAGE_BYTES + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| "Cover image file not found.")?;
-    if bytes.is_empty() || bytes.len() as u64 > MAX_COVER_IMAGE_BYTES {
+    let after = file.metadata().ok().as_ref().and_then(CoverSourceVersion::of);
+    let at_path = std::fs::symlink_metadata(path).ok().as_ref().and_then(CoverSourceVersion::of);
+    if bytes.len() as u64 != version.len || after != Some(version) || at_path != Some(version) {
         return Err("Invalid cover image path.");
     }
     let ext = valid_cover_magic(&bytes)
@@ -273,15 +322,25 @@ fn read_and_validate_cover_image(path: &Path, allowed_roots: &[PathBuf]) -> Resu
 
 /// Validate and copy a selected cover image into Aurora's own XDG data
 /// directory. Never mutates Steam's `shortcuts.vdf` or Steam `grid/` dirs.
+#[cfg(test)]
 fn import_cover_to_aurora_store(
     source: &Path,
     allowed_roots: &[PathBuf],
     store_dir: &Path,
 ) -> Result<PathBuf, &'static str> {
+    publish_cover_to_aurora_store(source, allowed_roots, store_dir, None)
+}
+
+fn publish_cover_to_aurora_store(
+    source: &Path,
+    allowed_roots: &[PathBuf],
+    store_dir: &Path,
+    expected: Option<CoverSourceVersion>,
+) -> Result<PathBuf, &'static str> {
     if is_denied_cover_path(store_dir) || is_steam_grid_or_vdf_path(store_dir) {
         return Err("Invalid cover image path.");
     }
-    let (bytes, ext) = read_and_validate_cover_image(source, allowed_roots)?;
+    let (bytes, ext) = read_cover_source(source, allowed_roots, expected)?;
     let digest = Sha256::digest(&bytes);
     let mut hex = String::with_capacity(32);
     for b in &digest[..16] {
@@ -327,7 +386,8 @@ fn list_cover_dir(dir: &Path, allowed_roots: &[PathBuf]) -> Result<Vec<CoverEntr
                 && !in_private_cover_store(&sub_canon)
                 && path_within_roots(&sub_canon, allowed_roots)
             {
-                entries.push(CoverEntry { name, path: sub_canon, is_dir: true, preview_url: None });
+                entries.push(CoverEntry { name, path: sub_canon, is_dir: true,
+                    preview_url: None, source_version: None, preview_started: false, gesture: None });
             }
         } else if meta.file_type().is_file()
             && has_allowed_cover_extension(&path)
@@ -335,7 +395,9 @@ fn list_cover_dir(dir: &Path, allowed_roots: &[PathBuf]) -> Result<Vec<CoverEntr
             && meta.len() <= MAX_COVER_IMAGE_BYTES
         {
             let preview_url = local::shortcuts::resolve_cover_url(path.to_str());
-            entries.push(CoverEntry { name, path, is_dir: false, preview_url });
+            let source_version = CoverSourceVersion::of(&meta);
+            entries.push(CoverEntry { name, path, is_dir: false,
+                preview_url, source_version, preview_started: false, gesture: None });
         }
     }
     entries.sort_by(|a, b| {
@@ -1037,6 +1099,10 @@ pub(super) struct Picker {
     library_opening_frame: Option<u64>,
     cover_browser: Option<CoverBrowser>,
     create_program: Option<CreateProgram>,
+    // UI-only witness; a new Picker never inherits an old contact or selection.
+    write_session: Option<(u64, u64)>,
+    import_gesture: Option<PickerGesture<ImportSelection>>,
+    y_selection: Option<(u64, PickerWriteScope, ImportSelection)>,
 }
 
 #[derive(Default)]
@@ -1078,7 +1144,8 @@ impl Picker {
             }
         }
         Self { owner, entries, previous_query, revision: 0, reveal: None, library_parent: None,
-            library_opening: None, library_opening_frame: None, cover_browser: None, create_program: None }
+            library_opening: None, library_opening_frame: None, cover_browser: None, create_program: None,
+            write_session: None, import_gesture: None, y_selection: None }
     }
 
     fn cover_browser(owner: u64, target_key: Id, target_name: String, previous_query: String) -> Self {
@@ -1093,6 +1160,9 @@ impl Picker {
             library_opening_frame: None,
             cover_browser: Some(CoverBrowser::new(target_key, target_name)),
             create_program: None,
+            write_session: None,
+            import_gesture: None,
+            y_selection: None,
         }
     }
 
@@ -1137,6 +1207,7 @@ impl Picker {
         let mut filtered = false;
         let mut next = Self::new(self.owner, fresh, std::mem::take(&mut self.previous_query));
         next.library_parent = self.library_parent.take();
+        next.write_session = self.write_session;
         next.revision = self.revision.wrapping_add(1);
         let mut used = vec![false; self.entries.len()];
         for (index, entry) in next.entries.iter_mut().enumerate() {
@@ -1355,7 +1426,9 @@ pub(super) fn open_picker(bp: &mut BigPicture, f: &mut Frame) {
     };
     let Some(shortcuts) = with_library(f.app, f.actions, |lib, ctx|
         active_shortcut_count(lib, ctx.state, owner).map(|_| lib.steam_shortcuts(ctx))).flatten() else { return };
-    bp.shortcut_picker = Some(Picker::new(owner, shortcuts, std::mem::take(&mut bp.library_query)));
+    let mut picker = Picker::new(owner, shortcuts, std::mem::take(&mut bp.library_query));
+    picker.write_session = Some(picker_session(f));
+    bp.shortcut_picker = Some(picker);
     bp.library_search_open = false;
     bp.focus.current = None;
     *bp.scroller("page") = Default::default();
@@ -1386,6 +1459,7 @@ pub(super) fn open_library_picker(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, t
         scroll: *bp.scroller("page"),
     });
     picker.library_opening = Some(ticket.source);
+    picker.write_session = Some(picker_session(f));
     bp.shortcut_picker = Some(picker);
     bp.library_search_open = false;
     bp.focus.pause_frame();
@@ -1718,6 +1792,229 @@ pub(super) fn close_picker(bp: &mut BigPicture) -> bool {
     true
 }
 
+// A picker write belongs to this account's original login and this view.
+// The witness stays in the actual Picker/entry, not egui state shared by
+// different visits or by the already-guarded shortcut detail routes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PickerWriteScope {
+    owner: u64,
+    login: (u64, u64),
+    visit: u64,
+    epoch: u64,
+    viewport: egui::ViewportId,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ImportSelection {
+    origin: Option<LibraryImportTicket>,
+    revision: u64,
+    query: String,
+    selected: Vec<ImportSourceKey>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CoverChoice {
+    revision: u64,
+    draft: crate::builtin::library::ShortcutPropertyDraft,
+    path: PathBuf,
+    version: CoverSourceVersion,
+}
+
+#[derive(Clone)]
+struct PickerGesture<T> {
+    scope: PickerWriteScope,
+    target: T,
+    rect: Rect,
+    clip: Rect,
+    frame: u64,
+    focused: bool,
+    down: Option<super::RecordingContactDown>,
+}
+
+impl<T: PartialEq> PickerGesture<T> {
+    fn continues(&self, scope: PickerWriteScope, target: &T, rect: Rect, clip: Rect, frame: u64) -> bool {
+        self.scope == scope && &self.target == target && self.rect == rect && self.clip == clip
+            && self.frame.checked_add(1) == Some(frame)
+            && super::recording_full_rect(rect, clip)
+    }
+}
+
+fn picker_session(f: &Frame) -> (u64, u64) {
+    (f.app.qam_identity_epochs().0, f.app.state.launch_epoch)
+}
+
+fn picker_write_scope(bp: &BigPicture, ui: &Ui, f: &Frame, picker: &Picker) -> Option<PickerWriteScope> {
+    let login = picker_session(f);
+    (picker.write_session == Some(login) && picker.owner != 0
+        && super::identity::viewer(&f.app.state) == Some(picker.owner)
+        && detail_input_allowed(bp, ui, f) && bp.game_gear_menu.is_none()
+        && !bp.cloud_conflict.is_open() && !bp.activate_product.is_open()
+        && ui.is_visible() && ui.opacity() >= 0.99 && !ui.ctx().will_discard()).then_some(PickerWriteScope {
+        owner: picker.owner, login, visit: bp.page_since.to_bits(), epoch: bp.page_focus_epoch,
+        viewport: ui.ctx().viewport_id(),
+    })
+}
+
+fn picker_page_settled(bp: &mut BigPicture, ui: &Ui, f: &Frame) -> bool {
+    let manual = ui.input(|i| shortcut_manual_scroll(f.stick_scroll, i));
+    let scroll = bp.scroller("page");
+    !manual && (scroll.pos - scroll.target).abs() < 0.5
+}
+
+// Options and the host's B/OSK/navigation owners take precedence over a
+// same-batch write. B is isolated by the host before it routes the picker.
+fn picker_uncontested(bp: &BigPicture, f: &Frame) -> bool {
+    !f.start && !f.x && !f.lt && !f.rt && !f.lb && !f.rb && bp.focus.last_dir.is_none()
+}
+
+fn picker_pointer_busy(i: &egui::InputState) -> bool {
+    i.pointer.primary_down() || i.pointer.primary_pressed() || i.pointer.primary_released()
+        || i.events.iter().any(|e| matches!(e, egui::Event::Touch { .. }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn picker_visible_press<T: PartialEq>(
+    bp: &BigPicture,
+    ui: &Ui,
+    history: &mut Option<PickerGesture<T>>,
+    candidate: Option<(PickerWriteScope, T)>,
+    rect: Rect,
+    clip: Rect,
+    hit: &super::focus::Hit,
+    controller_before: bool,
+    settled: bool,
+) -> bool {
+    let previous = history.take();
+    let Some((scope, target)) = candidate.filter(|_| settled && !bp.focus.moved
+        && super::recording_full_rect(rect, clip)
+        && hit.response.as_ref().is_some_and(|r| r.enabled() && r.rect == rect && r.interact_rect == rect))
+    else { return false };
+    let frame = ui.ctx().cumulative_frame_nr();
+    let prior = previous.as_ref().filter(|p| p.continues(scope, &target, rect, clip, frame));
+    let pad = bp.recording_fresh_a;
+    let (down, released, pad_confirm) = ui.input(|i| {
+        let (down, released) = super::recording_contact_edges(&i.events, rect,
+            prior.and_then(|p| p.down), prior.is_some() && !controller_before && !pad);
+        let repeat = i.events.iter().any(|e| matches!(e, egui::Event::Key {
+            key: egui::Key::Enter | egui::Key::Space, pressed: true, repeat: true, ..
+        }));
+        (down, released, controller_before && pad && hit.focused && !picker_pointer_busy(i) && !repeat)
+    });
+    let click = hit.response.as_ref().is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
+    let allowed = prior.is_some_and(|p| picker_accepts_press(
+        hit.activated, p.focused, click, pad_confirm, released));
+    *history = Some(PickerGesture { scope, target, rect, clip, frame, focused: hit.focused, down });
+    allowed
+}
+
+fn picker_accepts_press(
+    activated: bool, previously_focused: bool, primary_click: bool, fresh_a: bool, same_release: bool,
+) -> bool {
+    activated && ((!primary_click && fresh_a && previously_focused) || (primary_click && same_release))
+}
+
+fn picker_accepts_y(requested: bool, same_selection: bool, settled: bool, moved: bool, competing_press: bool) -> bool {
+    requested && same_selection && settled && !moved && !competing_press
+}
+
+fn reveal_picker_control(bp: &mut BigPicture, ui: &Ui, id: Id, rect: Rect, clip: Rect) {
+    bp.focus.current = Some(id);
+    bp.focus.by_pointer = false;
+    bp.focus.moved = true;
+    if rect.is_positive() && clip.is_positive() {
+        let scroll = bp.scroller("page");
+        let y = rect.top() - clip.top() + scroll.pos;
+        scroll.reveal(y, y + rect.height(), clip.height(), 0.0);
+    }
+    ui.ctx().request_repaint();
+}
+
+#[cfg(test)]
+mod w34_picker_write_tests {
+    use super::*;
+    use egui::{Event, Modifiers, PointerButton};
+
+    fn scope() -> PickerWriteScope {
+        PickerWriteScope { owner: 7, login: (3, 4), visit: 11, epoch: 12, viewport: egui::ViewportId::ROOT }
+    }
+
+    fn selection(program: &str) -> ImportSelection {
+        ImportSelection { origin: None, revision: 5, query: "synthetic".into(),
+            selected: vec![ImportSourceKey(Id::new(program))] }
+    }
+
+    #[test]
+    fn import_requires_adjacent_visible_unchanged_scope_selection_and_fresh_press() {
+        let clip = Rect::from_min_max(pos2(0.0, 0.0), pos2(200.0, 160.0));
+        let rect = Rect::from_min_max(pos2(24.0, 40.0), pos2(176.0, 80.0));
+        let old = PickerGesture { scope: scope(), target: selection("original"), rect, clip,
+            frame: 30, focused: true, down: None };
+        assert!(old.continues(scope(), &selection("original"), rect, clip, 31));
+        for moved in [rect.translate(vec2(0.0, 141.0)), rect.translate(vec2(0.0, 121.0)),
+            rect.translate(vec2(0.0, 2.0))]
+        {
+            assert!(!old.continues(scope(), &selection("original"), moved, clip, 31));
+        }
+        assert!(!old.continues(scope(), &selection("replacement"), rect, clip, 31));
+        let revised = ImportSelection { revision: 6, ..selection("original") };
+        assert!(!old.continues(scope(), &revised, rect, clip, 31));
+        for changed in [PickerWriteScope { owner: 8, ..scope() }, PickerWriteScope { login: (4, 4), ..scope() },
+            PickerWriteScope { epoch: 13, ..scope() }, PickerWriteScope { visit: 12, ..scope() }]
+        {
+            assert!(!old.continues(changed, &selection("original"), rect, clip, 31));
+        }
+        assert!(!old.continues(scope(), &selection("original"), rect, clip, 32));
+        // Held/repeat or Direction+A do not supply the router's fresh A
+        // witness; an auto-reveal then needs a new press on the settled row.
+        assert!(!picker_accepts_press(true, true, false, false, false));
+        assert!(!picker_accepts_press(true, false, false, true, false));
+        assert!(picker_accepts_press(true, true, false, true, false));
+    }
+
+    #[test]
+    fn picker_pointer_contact_requires_a_continuous_visible_control() {
+        let rect = Rect::from_min_max(pos2(20.0, 30.0), pos2(180.0, 90.0));
+        let button = |pressed| Event::PointerButton { pos: rect.center(),
+            button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        let (held, _) = super::super::recording_contact_edges(&[button(true)], rect, None, true);
+        assert!(held.is_some());
+        let (_, released) = super::super::recording_contact_edges(&[button(false)], rect, held, false);
+        assert!(!picker_accepts_press(true, true, true, false, released));
+        let (_, released) = super::super::recording_contact_edges(&[button(false)], rect, held, true);
+        assert!(picker_accepts_press(true, true, true, false, released));
+        let (_, again) = super::super::recording_contact_edges(&[button(false)], rect, None, true);
+        assert!(!picker_accepts_press(true, true, true, false, again));
+    }
+
+    #[test]
+    fn explicit_y_keeps_its_own_route_without_reusing_unstable_selection() {
+        assert!(picker_accepts_y(true, true, true, false, false));
+        assert!(!picker_accepts_y(true, false, true, false, false));
+        assert!(!picker_accepts_y(true, true, false, false, false));
+        assert!(!picker_accepts_y(true, true, true, true, false));
+        assert!(!picker_accepts_y(true, true, true, false, true));
+        assert!(!picker_accepts_y(false, true, true, false, false));
+    }
+
+    #[test]
+    fn replaced_preview_cannot_publish_and_fresh_version_can() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let source = root.join("fixture.png");
+        let store = root.join("store");
+        std::fs::write(&source, b"\x89PNG\r\n\x1a\noriginal").unwrap();
+        let preview = CoverSourceVersion::of(&std::fs::symlink_metadata(&source).unwrap()).unwrap();
+        std::fs::write(&source, b"\x89PNG\r\n\x1a\nreplacement").unwrap();
+        let roots = [root];
+        assert!(publish_cover_to_aurora_store(&source, &roots, &store, Some(preview)).is_err());
+        assert!(!store.exists());
+        let new = CoverSourceVersion::of(&std::fs::symlink_metadata(&source).unwrap()).unwrap();
+        let cover = publish_cover_to_aurora_store(&source, &roots, &store, Some(new)).unwrap();
+        assert_eq!(std::fs::read(cover).unwrap(), b"\x89PNG\r\n\x1a\nreplacement");
+        assert_eq!(std::fs::read_dir(store).unwrap().count(), 1);
+    }
+}
+
 fn cover_browser_ui(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, mut picker: Picker) -> f32 {
     let mut browser = picker.cover_browser.take().expect("cover browser is open");
     let s = f.s;
@@ -1851,33 +2148,43 @@ fn cover_browser_ui(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, m
 
     let mut visible = Vec::new();
     let mut next_dir: Option<PathBuf> = None;
-    let mut picked_image: Option<PathBuf> = None;
-    for (index, entry) in browser.entries.iter().enumerate() {
+    let mut picked_image = None;
+    let scope = picker_write_scope(bp, ui, f, &picker)
+        .filter(|_| picker_uncontested(bp, f) && !f.y);
+    let clip = f.view.intersect(ui.clip_rect()).intersect(ui.ctx().content_rect());
+    let settled = picker_page_settled(bp, ui, f);
+    for (index, entry) in browser.entries.iter_mut().enumerate() {
         let id = Id::unique(("bp-cover-entry", picker.owner, browser.revision, index));
         if visible.is_empty() {
             bp.preferred = Some(id);
         }
         let rect = Rect::from_min_size(pos2(left, y), vec2(width, 76.0 * s));
-        let hit = if entry.is_dir {
-            shortcut_hit(bp, ui, f, id, rect, icons::FOLDER, &entry.name, t!("FOLDER"))
-        } else {
-            shortcut_game_hit(
-                bp,
-                ui,
-                f,
-                id,
-                rect,
-                icons::FOLDER,
-                entry.preview_url.as_deref(),
-                &entry.name,
-                t!("Select"),
-            )
-        };
-        if hit {
-            if entry.is_dir {
+        if entry.is_dir {
+            if shortcut_hit(bp, ui, f, id, rect, icons::FOLDER, &entry.name, t!("FOLDER")) {
                 next_dir = Some(entry.path.clone());
-            } else {
-                picked_image = Some(entry.path.clone());
+            }
+        } else {
+            if !entry.preview_started && ui.clip_rect().intersects(rect) {
+                // The file URL is reused by the loader even after a refresh.
+                // Retire old cached artwork once per listed/painted preview.
+                if let Some(url) = &entry.preview_url { ui.ctx().forget_image(url); }
+                entry.preview_started = true;
+            }
+            let before = bp.focus.controller_press_on(id);
+            let hit = shortcut_game_row(bp, ui, f, id, rect, icons::FOLDER,
+                entry.preview_url.as_deref(), &entry.name, t!("Select"));
+            let candidate = scope.filter(|_| super::recording_full_rect(rect, clip))
+                .zip(browser.expected.as_ref()).zip(entry.source_version)
+                .map(|((scope, draft), version)| (scope, CoverChoice {
+                    revision: browser.revision, draft: draft.clone(), path: entry.path.clone(), version,
+                }));
+            let selected = picker_visible_press(bp, ui, &mut entry.gesture, candidate, rect, clip, &hit, before, settled);
+            if let (true, Some(version)) = (selected, entry.source_version) {
+                picked_image = Some((entry.path.clone(), version));
+            } else if scope.is_some() && before && bp.recording_fresh_a && hit.activated
+                && !ui.input(picker_pointer_busy)
+            {
+                reveal_picker_control(bp, ui, id, rect, clip);
             }
         }
         y += 86.0 * s;
@@ -1895,7 +2202,7 @@ fn cover_browser_ui(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, m
         return 0.0;
     }
 
-    if let Some(image_path) = picked_image {
+    if let Some((image_path, source_version)) = picked_image {
         let allowed = browser.root_paths();
         let target_key = browser.target_key;
         let Some(expected) = browser.expected.clone() else {
@@ -1918,7 +2225,7 @@ fn cover_browser_ui(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, m
         let result = aurora_custom_covers_dir()
             .and_then(|root| owner_cover_store(&root, picker.owner))
             .ok_or("Invalid cover image path.")
-            .and_then(|store_dir| import_cover_to_aurora_store(&image_path, &allowed, &store_dir));
+            .and_then(|store_dir| publish_cover_to_aurora_store(&image_path, &allowed, &store_dir, Some(source_version)));
         match result {
             Ok(stored_path) => {
                 let raw = stored_path.to_string_lossy().into_owned();
@@ -2028,6 +2335,7 @@ pub(super) fn picker(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) 
     let mut x = left;
     let btn_h = (zoo::BUTTON_HEIGHT_CSS * s).max(paint::MIN_HIT_TARGET_PX);
     let btn_row_step = if steam_skin { btn_h + 10.0 * s } else { 82.0 * s };
+    let mut import_control = None;
     let mut control = |bp: &mut BigPicture, key: &str, icon: &str, label: &str, kind: Kind| {
         let est_w = if steam_skin {
             let text = format!("{icon}  {label}");
@@ -2042,6 +2350,7 @@ pub(super) fn picker(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) 
             y += btn_row_step;
         }
         let id = Id::unique(("bp-pick", key));
+        let before = key == "import" && bp.focus.controller_press_on(id);
         let (r, hit) = if steam_skin {
             let rect = Rect::from_min_size(pos2(x, y), vec2(est_w, btn_h));
             let idle = match kind {
@@ -2055,9 +2364,17 @@ pub(super) fn picker(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) 
             button(bp, ui, f, id, pos2(x, y), 0.0, Some(icon), label, kind, None)
         };
         x = r.right() + 14.0 * s;
-        hit.activated && !transitioning && accepts_input(bp, ui)
+        let activated = hit.activated && !transitioning && accepts_input(bp, ui);
+        if key == "import" {
+            let min = paint::MIN_HIT_TARGET_PX;
+            let rect = if steam_skin {
+                Rect::from_center_size(r.center(), vec2(r.width().max(min), r.height().max(min)))
+            } else { r };
+            import_control = Some((id, rect, hit, before));
+        }
+        activated
     };
-    let go = control(bp, "import", icons::DOWNLOAD, &confirm, if count == 0 { Kind::Muted } else { Kind::Primary });
+    control(bp, "import", icons::DOWNLOAD, &confirm, if count == 0 { Kind::Muted } else { Kind::Primary });
     let mut selection_changed = false;
     let mut available = picker.entries.iter().filter(|e| !e.added && e.matches(&query)).peekable();
     if available.peek().is_some() {
@@ -2167,8 +2484,45 @@ pub(super) fn picker(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) 
     }
     // A row activation and Y may arrive in one frame. Never import the
     // previous selection while the user is changing it or clearing search.
-    let confirm = (go || f.y) && !transitioning && !selection_changed
-        && !cleared && reveal.is_none() && accepts_input(bp, ui);
+    let clip = f.view.intersect(ui.clip_rect()).intersect(ui.ctx().content_rect());
+    let settled = picker_page_settled(bp, ui, f);
+    let scope = picker_write_scope(bp, ui, f, &picker).filter(|_| {
+        !transitioning && !selection_changed && !cleared && reveal.is_none()
+            && !search && !open_search && !refresh && picker_uncontested(bp, f)
+    });
+    let selection = scope.map(|scope| (scope, ImportSelection {
+        origin: picker.library_parent.as_ref().map(|parent| parent.ticket),
+        revision: picker.revision,
+        query: bp.library_query.clone(),
+        selected: picker.selected().map(ImportSourceKey::of).collect(),
+    }));
+    let prior_y = picker.y_selection.take();
+    let frame = ui.ctx().cumulative_frame_nr();
+    // Explicit Y is still a picker-wide shortcut, not synthetic focus on the
+    // Import button. It does not need that button's geometry, but it cannot
+    // use a selection changed in this batch or ride an A/pointer activation.
+    let y_current = selection.as_ref().is_some_and(|(scope, selection)| {
+        prior_y.as_ref().is_some_and(|(old_frame, old_scope, old)| {
+            old_frame.checked_add(1) == Some(frame) && old_scope == scope && old == selection
+        })
+    });
+    let mut go = false;
+    let mut button_a = false;
+    if let Some((id, rect, hit, before)) = import_control {
+        button_a = before && hit.activated;
+        go = picker_visible_press(bp, ui, &mut picker.import_gesture,
+            selection.clone().filter(|_| !f.y), rect, clip, &hit, before, settled);
+        if !go && !f.y && scope.is_some() && button_a && bp.recording_fresh_a
+            && !ui.input(picker_pointer_busy)
+        {
+            reveal_picker_control(bp, ui, id, rect, clip);
+        }
+    }
+    let confirm = go || picker_accepts_y(f.y, y_current, settled, bp.focus.moved,
+        button_a || bp.recording_fresh_a || ui.input(picker_pointer_busy));
+    if settled && !bp.focus.moved {
+        picker.y_selection = selection.map(|(scope, target)| (frame, scope, target));
+    }
     if confirm && count == 0 {
         f.actions.push(Action::Toast(t!("Select at least one shortcut before importing.").into()));
     }
@@ -2314,9 +2668,17 @@ fn apply_shortcut_game_focus_ring(
     }
 }
 
+fn shortcut_game_hit(
+    bp: &mut BigPicture, ui: &Ui, f: &Frame, id: Id, rect: Rect, icon: &str,
+    cover_url: Option<&str>, name: &str, status: &str,
+) -> bool {
+    let hit = shortcut_game_row(bp, ui, f, id, rect, icon, cover_url, name, status);
+    ui.clip_rect().intersects(rect) && hit.activated && accepts_input(bp, ui)
+}
+
 /// Non-Steam shortcut row with optional local custom cover thumbnail and safe
 /// icon fallback when the custom cover is unset or missing on disk.
-fn shortcut_game_hit(
+fn shortcut_game_row(
     bp: &mut BigPicture,
     ui: &Ui,
     f: &Frame,
@@ -2326,13 +2688,13 @@ fn shortcut_game_hit(
     cover_url: Option<&str>,
     name: &str,
     status: &str,
-) -> bool {
+) -> super::focus::Hit {
     if !ui.clip_rect().intersects(rect) {
         let hit = bp.focus.item(ui, id, rect, ui.clip_rect(), super::focus::Place::Page);
         if f.is_steam_skin() && hit.focused {
             bp.focus.hide_ring();
         }
-        return false;
+        return hit;
     }
     let s = f.s;
     let steam_skin = f.is_steam_skin();
@@ -2390,7 +2752,7 @@ fn shortcut_game_hit(
         );
     }
     apply_shortcut_game_focus_ring(bp, steam_skin, hit.focused, rect, 10.0 * s);
-    hit.activated && accepts_input(bp, ui)
+    hit
 }
 
 /// Apply a user-selected or cleared custom cover path to an Aurora-managed
@@ -3301,6 +3663,7 @@ pub(crate) fn open_cover_browser(
     let mut picker = Picker::cover_browser(viewer, row.key, row.name.clone(),
         std::mem::take(&mut bp.library_query));
     if let Some(browser) = &mut picker.cover_browser { browser.expected = Some(expected); }
+    picker.write_session = Some(picker_session(f));
     bp.shortcut_picker = Some(picker);
     bp.library_search_open = false;
     bp.focus.current = None;

@@ -774,14 +774,17 @@ pub(crate) fn draw_handoff_modal(
     detail: Option<&str>,
     cancel: &str,
     confirm: &str,
+    input: &mut crate::bigpicture::handoff::Input,
 ) -> egui::ModalResponse<(egui::Response, egui::Response)> {
     let viewport = ctx.content_rect();
     let card_w = confirm_card_width(viewport, 1.0);
     let pad = confirm_card_padding(viewport.size(), card_w, 1.0);
     // egui::Frame stores integer margins. Subtract the *applied* margin
     // rather than a fractional ideal so the outer box stays 660 points.
-    let margin = egui::Margin::symmetric(pad.x.round() as i8, pad.y.round() as i8);
+    let vertical_margin = pad.y.min((viewport.height() - 100.0).max(0.0) * 0.15);
+    let margin = egui::Margin::symmetric(pad.x.round() as i8, vertical_margin.round() as i8);
     let width = (card_w - 2.0 * (f32::from(margin.left) + CONFIRM_CARD_BORDER)).max(1.0);
+    let inner_height = viewport.height() - 2.0 * (f32::from(margin.top) + CONFIRM_CARD_BORDER + 6.0);
     egui::Modal::new(id)
         .backdrop_color(SpPalette::MODAL_SCRIM_40)
         .frame(egui::Frame::new()
@@ -791,20 +794,26 @@ pub(crate) fn draw_handoff_modal(
             .inner_margin(margin))
         .show(ctx, |ui| {
             ui.set_width(width);
+            let top = ui.cursor().top();
             ui.label(confirm_heading_job(title, width, 1.0));
             ui.add_space(12.0);
-            ui.add(egui::Label::new(w::text(message, SpTypography::FIELD_LABEL, SpPalette::FIELD_LABEL)).wrap());
-            if let Some(detail) = detail {
-                ui.add_space(6.0);
-                ui.add(egui::Label::new(w::text(detail, SpTypography::ACTIVITY_META, SpPalette::GREYNEUTRAL_12)).wrap());
-            }
-            ui.add_space(20.0);
             let gap = zoo::MODAL_BUTTON_ROW_GAP_CSS.min(width * 0.25);
             let button_size = vec2(((width - gap) * 0.5).max(1.0), 48.0);
+            let body_h = inner_height - (ui.cursor().top() - top)
+                - button_size.y - 20.0 - 3.0 * ui.spacing().item_spacing.y;
+            crate::bigpicture::handoff::review_body(ui, body_h, input, |ui| {
+                ui.add(egui::Label::new(w::text(message, SpTypography::FIELD_LABEL, SpPalette::FIELD_LABEL)).wrap());
+                if let Some(detail) = detail {
+                    ui.add_space(6.0);
+                    ui.add(egui::Label::new(w::text(detail, SpTypography::ACTIVITY_META, SpPalette::GREYNEUTRAL_12)).wrap());
+                }
+            });
+            ui.add_space(20.0);
+            let can_review = ui.is_visible() && ui.opacity() >= 0.99 && body_h >= SpTypography::FIELD_LABEL;
             let strong = contrast_buttons(ui);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
-                let mut button = |label: &str| {
+                let button = |ui: &mut Ui, label: &str| {
                     let (rect, response) = ui.allocate_exact_size(button_size, Sense::click());
                     let state = if response.has_focus() {
                         if strong {
@@ -818,7 +827,9 @@ pub(crate) fn draw_handoff_modal(
                     zoo::paint_zoo_button(ui.painter(), rect, label, state, 1.0);
                     response.on_hover_cursor(egui::CursorIcon::PointingHand)
                 };
-                (button(cancel), button(confirm))
+                let back = button(ui, cancel);
+                let open = ui.add_enabled_ui(can_review, |ui| button(ui, confirm)).inner;
+                (back, open)
             }).inner
         })
 }
@@ -5160,7 +5171,7 @@ mod tests {
         for time in [0.0, dt, settled, settled + dt] {
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen()), time: Some(time), ..Default::default() }, |_| {
                 let modal = draw_handoff_modal(&ctx, Id::unique(("confirm-steam-handoff", false, 7_u64)),
-                    "Open the official Steam client?", "Fixture message", Some("One launch only."), "Cancel", "Open Steam this time");
+                    "Open the official Steam client?", "Fixture message", Some("One launch only."), "Cancel", "Open Steam this time", &mut Input::default());
                 cancel = modal.inner.0.rect;
                 assert!(modal.inner.0.rect.right() <= modal.inner.1.rect.left());
                 assert_eq!(modal.inner.0.rect.height(), 48.0);
@@ -5180,12 +5191,89 @@ mod tests {
         for events in [vec![egui::Event::PointerMoved(point), pointer(true)], vec![pointer(false)]] {
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen()), events, ..Default::default() }, |_| {
                 let modal = draw_handoff_modal(&ctx, Id::unique(("confirm-steam-handoff", false, 7_u64)),
-                    "Open the official Steam client?", "Fixture message", Some("One launch only."), "Cancel", "Open Steam this time");
+                    "Open the official Steam client?", "Fixture message", Some("One launch only."), "Cancel", "Open Steam this time", &mut Input::default());
                 decision = decision.or_else(|| consent.decide_for_request(7, Input::default(), &modal, SpPalette::FOCUS_BG));
             });
             out.textures_delta.clear();
         }
         assert_eq!(decision, Some(false));
+    }
+
+    #[test]
+    fn steam_handoff_long_en_zh_review_scrolls_but_keeps_footer_at_auto_and_fixed_zoom() {
+        use super::super::super::handoff::{Consent, Input};
+        let title_en = format!("{}END EN", "A very long synthetic game title ".repeat(100));
+        let title_zh = format!("{}末尾", "很长的合成游戏标题".repeat(140));
+        for message in [&title_en, &title_zh] {
+            for zoom in [None, Some(1.0_f32), Some(1.25), Some(1.5)] {
+                let ctx = egui::Context::default();
+                let native = if zoom.is_none() { 1.12 } else { 1.0 };
+                let effective_scale = native * zoom.unwrap_or(1.0);
+                if let Some(zoom) = zoom {
+                    ctx.set_zoom_factor(zoom);
+                }
+                let screen = Rect::from_min_size(Pos2::ZERO, vec2(600.0, 360.0) / effective_scale);
+                let mut consent = Consent::default();
+                let mut footer = (Rect::NOTHING, Rect::NOTHING);
+                let mut initial_y = None;
+                let mut body_pointer = None;
+                let mut scrolled = false;
+                let mut default_cancel_seen = false;
+                for frame in 0..14 {
+                    let mut raw = egui::RawInput {
+                        screen_rect: Some(screen),
+                        time: Some(frame as f64 * 0.033),
+                        ..Default::default()
+                    };
+                    raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(native);
+                    if frame == 6 && let Some(point) = body_pointer {
+                        raw.events = vec![
+                            egui::Event::PointerMoved(point),
+                            egui::Event::MouseWheel {
+                                unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, -240.0),
+                                modifiers: egui::Modifiers::NONE,
+                            },
+                        ];
+                    }
+                    let mut out = ctx.run_ui(raw, |_| {
+                        let mut input = Input::default();
+                        let modal = draw_handoff_modal(
+                            &ctx, Id::unique("scrolled-steam-handoff"),
+                            "Open the official Steam client?", message, Some("End of review"), "Cancel", "Open Steam this time",
+                            &mut input,
+                        );
+                        assert!(consent.decide_for_request(21, input, &modal, SpPalette::FOCUS_BG).is_none());
+                        if frame >= 4 {
+                            assert!((ctx.pixels_per_point() - effective_scale).abs() < 0.01);
+                            let pair = (modal.inner.0.rect, modal.inner.1.rect);
+                            assert!(ctx.content_rect().contains_rect(pair.0) && ctx.content_rect().contains_rect(pair.1));
+                            assert!(modal.inner.0.interact_rect.contains_rect(pair.0));
+                            assert!(modal.inner.1.interact_rect.contains_rect(pair.1));
+                            assert!(pair.0.right() <= pair.1.left());
+                            default_cancel_seen |= modal.inner.0.has_focus() && !modal.inner.1.has_focus();
+                            if frame == 4 { footer = pair; } else { assert_eq!(footer, pair, "body must not move footer"); }
+                        }
+                    });
+                    out.textures_delta.clear();
+                    if frame >= 4 {
+                        let (y, clip, height) = out.shapes.iter().find_map(|shape| {
+                            let egui::Shape::Text(t) = &shape.shape else { return None };
+                            (t.galley.job.text.as_str() == message.as_str())
+                                .then_some((t.pos.y, shape.clip_rect, t.galley.size().y))
+                        }).expect("actual long wrapped body paint");
+                        assert!(height > clip.height(), "body must have a bounded scroll viewport");
+                        assert!(clip.bottom() <= footer.0.top(), "body clip must end before the fixed footer");
+                        if frame == 4 {
+                            initial_y = Some(y);
+                            body_pointer = Some(clip.center());
+                        }
+                        scrolled |= initial_y.is_some_and(|top| y < top - 4.0);
+                    }
+                }
+                assert!(default_cancel_seen, "Cancel is the default action");
+                assert!(scrolled, "a wheel over the review must move the long text only");
+            }
+        }
     }
 
     #[test]
@@ -6310,6 +6398,7 @@ mod tests {
                         None,
                         "Cancel",
                         "Continue",
+                        &mut crate::bigpicture::handoff::Input::default(),
                     );
                 },
             );

@@ -57,7 +57,7 @@ impl SystemStatus {
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     pub(crate) fn visible_wifi_link(&self) -> telemetry::Wifi {
-        if self.controls.loading || self.controls.unavailable || self.controls.wifi_busy || self.controls.pending_radio {
+        if self.controls.unavailable || self.controls.wifi_read_pending() {
             telemetry::Wifi::Unknown
         } else {
             self.health.wifi
