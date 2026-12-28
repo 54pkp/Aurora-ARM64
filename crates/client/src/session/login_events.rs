@@ -99,7 +99,8 @@ fn account_event(event: &Event) -> bool {
             | CartStatus(_)
             | SteamCollections(_)
             | SteamCollectionsSaved { .. }
-            | StoreRecommendations(_)
+            | StoreRecsStarted(_)
+            | StoreRecommendations { .. }
             | InputConfigInspected { .. }
             | ControllerLayouts { .. }
             | ControllerLayoutDownloaded { .. }
@@ -312,6 +313,39 @@ mod tests {
         }
         (next.events)(Event::Wishlist(vec![(42, 0)]));
         assert!(matches!(rx.try_recv(), Ok(Event::Wishlist(list)) if list == [(42, 0)]));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn m8_store_recommendation_admission_and_result_retire_with_the_login() {
+        use crate::store_recs::{StoreRecsResult, StoreRecsTicket, STORE_RECS_ALL_FAILED};
+
+        let (out, rx) = recorder();
+        let generation = LoginEvents::new(&out);
+        let old = generation.events.clone();
+        // Deliberately reuse even the complete public ticket across the
+        // synthetic login sources; the sink's own source lifetime must win.
+        let ticket = StoreRecsTicket {
+            owner: 7, launch_epoch: 9, language: "english".into(), attempt: 1,
+        };
+        let result = |failed| Event::StoreRecommendations {
+            ticket: ticket.clone(),
+            result: StoreRecsResult { data: model::StoreRecommendations::default(), failed },
+        };
+        old(Event::StoreRecsStarted(ticket.clone()));
+        assert!(matches!(rx.try_recv(), Ok(Event::StoreRecsStarted(t)) if t == ticket));
+
+        drop(generation);
+        let current = LoginEvents::new(&out);
+        old(Event::StoreRecsStarted(ticket.clone()));
+        old(result(STORE_RECS_ALL_FAILED));
+        assert!(rx.try_recv().is_err());
+        (current.events)(Event::StoreRecsStarted(ticket.clone()));
+        old(result(0));
+        (current.events)(result(0));
+        assert!(matches!(rx.try_recv(), Ok(Event::StoreRecsStarted(t)) if t == ticket));
+        assert!(matches!(rx.try_recv(), Ok(Event::StoreRecommendations { ticket: t, result })
+            if t == ticket && result.failed == 0));
         assert!(rx.try_recv().is_err());
     }
 

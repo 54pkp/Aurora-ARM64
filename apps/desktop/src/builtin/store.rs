@@ -168,6 +168,62 @@ fn scope_store_shots(
 
 type StoreFront = (Vec<Item>, Vec<Section>);
 
+const RECS_ADMISSION_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+const RECS_CARDS_DEADLINE: std::time::Duration = std::time::Duration::from_secs(8);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ClassicRecsScope {
+    owner: model::SteamId,
+    launch_epoch: u64,
+    language: &'static str,
+}
+
+#[derive(Default)]
+struct ClassicRecsRead {
+    scope: Option<ClassicRecsScope>,
+    last_send: Option<std::time::Instant>,
+}
+
+impl ClassicRecsRead {
+    fn set_scope(&mut self, scope: Option<ClassicRecsScope>) -> bool {
+        if self.scope == scope {
+            return false;
+        }
+        self.scope = scope;
+        self.last_send = None;
+        true
+    }
+
+    fn admission_grace(&self, now: std::time::Instant) -> Option<std::time::Duration> {
+        let sent = self.last_send?;
+        let left = RECS_ADMISSION_GRACE.saturating_sub(now.saturating_duration_since(sent));
+        (!left.is_zero()).then_some(left)
+    }
+
+    fn can_request(
+        &self,
+        now: std::time::Instant,
+        pending: bool,
+        has_result: bool,
+        failed: u8,
+        explicit: bool,
+    ) -> bool {
+        self.scope.is_some()
+            && !pending
+            && self.admission_grace(now).is_none()
+            && if explicit {
+                !has_result || failed != 0
+            } else {
+                self.last_send.is_none() && !has_result && failed == 0
+            }
+    }
+}
+
+struct PersonalShelves {
+    sections: Arc<[Section]>,
+    metadata_incomplete: bool,
+}
+
 struct Players {
     asked: std::time::Instant,
     slot: Shared<Option<u32>>,
@@ -192,10 +248,9 @@ enum View {
 pub struct Store {
     /// A game's reviews (read, or write your own).
     reviews: Option<super::reviews::ReviewWindow>,
-    /// The personal picks were asked for (once per sign-in).
-    recs_language: Option<&'static str>,
-    /// Personal shelves built from the picks: (picks they came from, shelves).
-    recs: Option<(model::StoreRecommendations, Shared<Arc<[Section]>>)>,
+    recs_read: ClassicRecsRead,
+    /// Hydrated only from the current scoped recommendation result.
+    recs: Option<(model::StoreRecommendations, Shared<PersonalShelves>)>,
     /// A view opened inside the store, to record in Back/Forward history.
     nav_out: Option<Option<String>>,
     /// Set while the app navigates us (Back, Forward, links): don't record again.
@@ -315,7 +370,7 @@ impl Store {
     pub fn new(rt: tokio::runtime::Handle, egui: egui::Context) -> Self {
         Self {
             reviews: None,
-            recs_language: None,
+            recs_read: ClassicRecsRead::default(),
             recs: None,
             rt,
             egui,
@@ -713,9 +768,7 @@ impl Store {
         if self.cart_names.as_ref().is_some_and(|(_, s)| is_loading(s)) {
             self.cart_names = None;
         }
-        if self.recs.as_ref().is_some_and(|(_, s)| is_loading(s)) {
-            self.recs = None;
-        }
+        self.reset_personal_scope(None);
         if self.tags.as_ref().is_some_and(is_loading) {
             self.tags = None;
             self.tags_asked = None;
@@ -1204,6 +1257,8 @@ impl Extension for Store {
         self.online = ctx.state.online();
         if matches!(event, client::Event::Link(link) if *link != client::Link::Online) {
             self.cancel_transient_on_offline();
+        } else if matches!(event, client::Event::LaunchEpoch { .. }) {
+            self.reset_personal_scope(None);
         }
         if let Some(r) = &mut self.reviews {
             r.on_event(event, ctx);
@@ -1280,8 +1335,7 @@ impl Extension for Store {
             self.sync_browse_price_scope(None);
             self.reset_locale_cache();
             // A new account: its own picks and discovery queue.
-            self.recs_language = None;
-            self.recs = None;
+            self.reset_personal_scope(None);
             self.discovery = None;
             self.discovery_skip = None;
             self.discovery_bp_pending = None;
@@ -1369,6 +1423,9 @@ impl Extension for Store {
     fn page(&mut self, _page: &str, ui: &mut Ui, ctx: &mut Ctx) {
         self.drawn_frame = self.frames;
         self.online = ctx.state.online();
+        let language = i18n::language().steam_name();
+        let scope = classic_recs_scope(ctx.state, language);
+        self.reset_personal_scope(scope);
         if !self.online {
             self.stop_trailer();
             self.micro = Default::default();
@@ -1425,7 +1482,7 @@ impl Extension for Store {
             }
             return;
         }
-        self.personal(ctx);
+
         if !self.cart_pending {
             if let Some(read) = ctx.state.cart_load(false) {
                 self.cart_pending = true;
@@ -1482,7 +1539,7 @@ impl Extension for Store {
                     ui.add_space(8.0);
                     w::centered(ui, 1200.0, 28.0, |ui| {
                         match view {
-                            View::Home => self.home(ui, &t),
+                            View::Home => self.home(ui, &t, ctx),
                             View::Section(id) => self.section(ui, &t, &id),
                             View::Search(q) => self.search_results(ui, &t, &t!("Results for “{q}”", q = q)),
                             View::Creator(kind, name) => {
@@ -1671,7 +1728,9 @@ impl Store {
         });
     }
 
-    fn home(&mut self, ui: &mut Ui, t: &Theme) {
+    fn home(&mut self, ui: &mut Ui, t: &Theme, ctx: &Ctx) {
+        self.personal(ctx);
+        self.personal_status(ui, t, ctx);
         let Some(data) = self.front_data() else {
             let w_ = ui.available_width();
             let (r, _) = ui.allocate_exact_size(vec2(w_, 380.0), Sense::hover());
@@ -1726,7 +1785,7 @@ impl Store {
         }
         if !spotlight.is_empty() {
             if let Some((s, _)) = personal.first() {
-                ui.label(w::text_bold(&self.shelf_title(s), 20.0, t.text));
+                ui.label(w::text_bold(&s.title, 20.0, t.text));
                 ui.add_space(8.0);
             }
             self.carousel(ui, t, &spotlight);
@@ -1738,18 +1797,59 @@ impl Store {
         }
     }
 
-    /// Ask for the personal picks once signed in, and turn them into
-    /// shelves of store cards when they arrive.
-    fn personal(&mut self, ctx: &mut Ctx) {
-        if self.recs_language.is_none() && ctx.state.online() {
-            let language = i18n::language().steam_name();
-            self.recs_language = Some(language);
-            ctx.send(client::Command::LoadStoreRecommendations { language: language.into() });
+    fn reset_personal_scope(&mut self, scope: Option<ClassicRecsScope>) {
+        if self.recs_read.set_scope(scope) {
+            self.recs = None;
+            self.shelf_page.retain(|id, _| !id.starts_with("you-"));
         }
-        let Some(recs) = ctx.state.store_recs.clone() else { return };
-        if self.recs.as_ref().is_some_and(|(r, _)| *r == recs) {
+    }
+
+    fn ask_for_picks(&mut self, ctx: &Ctx, explicit: bool) {
+        let Some(scope) = self.recs_read.scope else { return };
+        if classic_recs_scope(ctx.state, scope.language) != Some(scope) {
             return;
         }
+        let language = scope.language;
+        let now = std::time::Instant::now();
+        if !self.recs_read.can_request(
+            now,
+            ctx.state.store_recs_pending(language),
+            ctx.state.store_recs_for(language).is_some(),
+            ctx.state.store_recs_failed(language),
+            explicit,
+        ) {
+            return;
+        }
+        let ticket = client::store_recs::StoreRecsTicket::new(scope.owner, scope.launch_epoch, language);
+        // Ctx deliberately exposes a fire-and-forget command. The real Client
+        // routes this through try_store_recs. A UI attempt does NOT mean that
+        // the worker accepted it; only State's current Started goes pending.
+        ctx.send(client::Command::LoadStoreRecommendations { ticket });
+        self.recs_read.last_send = Some(now);
+        self.egui.request_repaint_after(RECS_ADMISSION_GRACE);
+    }
+
+    fn personal(&mut self, ctx: &Ctx) {
+        let Some(scope) = self.recs_read.scope else { return };
+        self.ask_for_picks(ctx, false);
+        let Some(recs) = ctx.state.store_recs_for(scope.language) else {
+            self.recs = None;
+            return;
+        };
+        if self.recs.as_ref().is_some_and(|(r, _)| r == recs) {
+            return;
+        }
+        if picks_empty(recs) {
+            self.recs = Some((
+                recs.clone(),
+                Arc::new(Mutex::new(Load::Ready(PersonalShelves {
+                    sections: Arc::from(Vec::<Section>::new()),
+                    metadata_incomplete: false,
+                }))),
+            ));
+            return;
+        }
+        let recs = recs.clone();
         let api = self.api.clone();
         let picks = recs.clone();
         let titles: Vec<(String, String)> = [
@@ -1772,27 +1872,36 @@ impl Store {
             let ids: Vec<AppId> = lists.iter().flat_map(|(_, l)| l.iter().copied()).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
             let tag0 = picks.tags.first().cloned();
             let tag1 = picks.tags.get(1).cloned();
-            let api0 = api.clone();
-            let api1 = api.clone();
-            let items_fut = api.items(&ids);
-            let tag0_fut = async move {
-                if let Some((tag, name)) = tag0 {
-                    let f = store::query::Filters { tags: vec![tag], sort: store::query::Sort::TopSellers, ..Default::default() };
-                    api0.query(&f, 0, 24).await.ok().map(|(items, _)| (tag, name, items))
+            // Hydration cannot make successful recommendation sources disappear
+            // simply because one independent card lookup failed or timed out.
+            let items_fut = async {
+                if ids.is_empty() {
+                    Some(Vec::new())
                 } else {
-                    None
+                    tokio::time::timeout(RECS_CARDS_DEADLINE, api.items(&ids))
+                        .await.ok().and_then(Result::ok)
                 }
             };
-            let tag1_fut = async move {
-                if let Some((tag, name)) = tag1 {
-                    let f = store::query::Filters { tags: vec![tag], sort: store::query::Sort::TopSellers, ..Default::default() };
-                    api1.query(&f, 0, 24).await.ok().map(|(items, _)| (tag, name, items))
-                } else {
-                    None
+            let tag_items = |api: StoreClient, entry: Option<(u32, String)>| async move {
+                let Some((tag, name)) = entry else { return (None, false) };
+                let filters = store::query::Filters {
+                    tags: vec![tag], sort: store::query::Sort::TopSellers, ..Default::default()
+                };
+                match tokio::time::timeout(RECS_CARDS_DEADLINE, api.query(&filters, 0, 24))
+                    .await.ok().and_then(Result::ok)
+                {
+                    Some((items, _)) => (Some((tag, name, items)), false),
+                    None => (None, true),
                 }
             };
-            let (items_res, tag0_res, tag1_res) = tokio::join!(items_fut, tag0_fut, tag1_fut);
-            let cards: HashMap<AppId, Item> = items_res?.into_iter().map(|q| (q.app_id, query_card(q))).collect();
+            let (items_res, (tag0_res, tag0_failed), (tag1_res, tag1_failed)) = tokio::join!(
+                items_fut,
+                tag_items(api.clone(), tag0),
+                tag_items(api.clone(), tag1),
+            );
+            let metadata_incomplete = items_res.is_none() || tag0_failed || tag1_failed;
+            let cards: HashMap<AppId, Item> = items_res.unwrap_or_default().into_iter()
+                .map(|q| (q.app_id, query_card(q))).collect();
             let mut out = Vec::new();
             for (id, title) in &titles {
                 let Some((_, list)) = lists.iter().find(|(l, _)| l == id) else { continue };
@@ -1803,28 +1912,72 @@ impl Store {
             for (tag, name, items) in [tag0_res, tag1_res].into_iter().flatten() {
                 out.push(Section { id: format!("you-tag-{tag}"), title: tag_title.replace("{tag}", &name), items: items.into_iter().map(query_card).collect() });
             }
-            Ok(Arc::from(out))
+            Ok(PersonalShelves { sections: Arc::from(out), metadata_incomplete })
         });
         self.recs = Some((recs, shelves));
     }
 
-    // Reuse the recommendation IDs across languages, not the original tag names.
-    // Do not rebuild discovery queues just to translate a shelf heading.
-    fn shelf_title(&mut self, section: &Section) -> String {
-        if self.recs_language != Some(self.locale.1.as_str())
-            && let Some(id) = section.id.strip_prefix("you-tag-").and_then(|s| s.parse::<u32>().ok())
-        {
-            return match self.tag_name(id).filter(|s| !s.trim().is_empty()) {
-                Some(tag) => t!("Top picks in {tag}", tag = tag),
-                None => t!("Recommended for you").into(),
-            };
+    fn personal_status(&mut self, ui: &mut Ui, t: &Theme, ctx: &Ctx) {
+        let Some(scope) = self.recs_read.scope else { return };
+        let now = std::time::Instant::now();
+        let pending = ctx.state.store_recs_pending(scope.language);
+        let failed = ctx.state.store_recs_failed(scope.language);
+        let picks = ctx.state.store_recs_for(scope.language);
+        let wait = self.recs_read.admission_grace(now);
+        if let Some(left) = wait {
+            self.egui.request_repaint_after(left);
         }
-        section.title.clone()
+        let (cards_pending, cards_failed) = self.recs.as_ref().map_or((false, false), |(_, slot)| {
+            match &*slot.lock().unwrap() {
+                Load::Loading => (true, false),
+                Load::Ready(shelves) => (false, shelves.metadata_incomplete),
+                Load::Failed(_) => (false, true),
+            }
+        });
+        let retry_sources = self.recs_read.can_request(now, pending, picks.is_some(), failed, true);
+        let retry_cards = cards_failed && failed == 0 && !pending;
+        let message = if pending {
+            t!("Loading recommendations…").to_string()
+        } else if failed != 0 {
+            let title = if failed & client::store_recs::STORE_RECS_ALL_FAILED == client::store_recs::STORE_RECS_ALL_FAILED {
+                t!("Couldn't load your recommendations.")
+            } else {
+                t!("Some recommendation sources couldn't load.")
+            };
+            format!("{title} {}", failed_picks_names(failed))
+        } else if picks.is_none() {
+            if wait.is_some() {
+                t!("Waiting for the recommendation request…").to_string()
+            } else {
+                t!("The recommendation request wasn't confirmed.").to_string()
+            }
+        } else if cards_pending {
+            t!("Loading recommendation cards…").to_string()
+        } else if cards_failed {
+            t!("Some recommendation cards couldn't load.").to_string()
+        } else if picks.is_some_and(picks_empty) {
+            t!("No recommendations right now.").to_string()
+        } else {
+            return;
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.label(w::text(message, 14.0, t.text));
+            if (retry_sources || retry_cards)
+                && w::button(ui, t, Some(icons::REFRESH), t!("Try again"), w::Kind::Secondary, w::Size::Md).clicked()
+            {
+                if retry_sources {
+                    self.ask_for_picks(ctx, true);
+                } else {
+                    self.recs = None;
+                    self.egui.request_repaint();
+                }
+            }
+        });
     }
 
     fn personal_sections(&self) -> Option<Arc<[Section]>> {
         match &*self.recs.as_ref()?.1.lock().unwrap() {
-            Load::Ready(s) => Some(s.clone()),
+            Load::Ready(s) => Some(s.sections.clone()),
             _ => None,
         }
     }
@@ -1950,7 +2103,7 @@ impl Store {
         let page = self.shelf_page.get(&s.id).copied().unwrap_or(0).min(pages.saturating_sub(1));
         let mut see_all = false;
         ui.horizontal(|ui| {
-            ui.label(w::text_bold(&self.shelf_title(s), 20.0, t.text));
+            ui.label(w::text_bold(&s.title, 20.0, t.text));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_enabled_ui(page + 1 < pages, |ui| {
                     if w::icon_button(ui, t, icons::CARET_RIGHT, t!("Next"), false, 0).clicked() {
@@ -2947,6 +3100,41 @@ fn is_loading<T>(slot: &Shared<T>) -> bool {
     matches!(&*slot.lock().unwrap(), Load::Loading)
 }
 
+fn picks_empty(picks: &model::StoreRecommendations) -> bool {
+    picks.queues.iter().all(|(_, ids)| ids.is_empty())
+        && picks.friends.is_empty()
+        && picks.tags.is_empty()
+}
+
+fn failed_picks_names(failed: u8) -> String {
+    [
+        t!("Recommended for you"),
+        t!("Recommended specials"),
+        t!("Free games you might like"),
+        t!("Upcoming games you might like"),
+        t!("Popular with your friends"),
+        t!("Recommended tags"),
+    ]
+    .into_iter()
+    .enumerate()
+    .filter(|(i, _)| failed & (1u8 << i) != 0)
+    .map(|(_, name)| name.to_string())
+    .collect::<Vec<_>>()
+    .join(", ")
+}
+
+fn classic_recs_scope(
+    state: &client::State,
+    language: &'static str,
+) -> Option<ClassicRecsScope> {
+    (state.online() && state.steam_id != 0 && state.launch_epoch != 0 && state.account != "demo")
+        .then_some(ClassicRecsScope {
+            owner: state.steam_id,
+            launch_epoch: state.launch_epoch,
+            language,
+        })
+}
+
 fn can_claim_free(state: &client::State) -> bool {
     state.online() && state.steam_id != 0 && state.account != "demo"
 }
@@ -3092,24 +3280,58 @@ mod tests {
     }
 
     #[test]
-    fn recommendation_tags_follow_current_locale_without_rebuilding_queues() {
+    fn w33_personal_recs_scope_retires_late_cards_on_language_relogin_and_disconnect() {
+        use super::{ClassicRecsScope, Load, PersonalShelves, Section};
+        use std::sync::{Arc, Mutex};
         let (_rt, mut store) = offline_store();
-        store.recs_language = Some("french");
-        let section = super::Section { id: "you-tag-42".into(), title: "old-label".into(), items: vec![] };
-        store.locale.1 = "french".into();
-        assert_eq!(store.shelf_title(&section), "old-label");
-        let old = super::Shared::new(std::sync::Mutex::new(super::Load::Loading));
-        store.tags = Some(old.clone());
-        store.reset_locale_cache();
-        store.locale.1 = "schinese".into();
-        let current = super::Shared::new(std::sync::Mutex::new(super::Load::Loading));
-        store.tags = Some(current.clone());
-        *old.lock().unwrap() = super::Load::Ready([(42, "old-label".into())].into());
-        assert_ne!(store.shelf_title(&section), "old-label");
-        *current.lock().unwrap() = super::Load::Ready([(42, "new-label".into())].into());
-        assert!(store.shelf_title(&section).contains("new-label"));
-        assert_eq!(store.recs_language, Some("french"));
+        let old_scope = ClassicRecsScope { owner: 41, launch_epoch: 1, language: "french" };
+        store.reset_personal_scope(Some(old_scope));
+        let old = Arc::new(Mutex::new(Load::Loading));
+        store.recs = Some((model::StoreRecommendations::default(), old.clone()));
+        store.recs_read.last_send = Some(std::time::Instant::now());
+        store.shelf_page.insert("you-tag-42".into(), 3);
+
+        let chinese = ClassicRecsScope { language: "schinese", ..old_scope };
+        store.reset_personal_scope(Some(chinese));
+        *old.lock().unwrap() = Load::Ready(PersonalShelves {
+            sections: Arc::from(vec![Section { id: "you-tag-42".into(), title: "old-label".into(), items: vec![] }]),
+            metadata_incomplete: false,
+        });
+        assert!(store.personal_sections().is_none());
+        assert!(!store.shelf_page.contains_key("you-tag-42"));
+        assert!(store.recs_read.last_send.is_none());
+
+        let now = std::time::Instant::now();
+        store.recs_read.last_send = Some(now);
+        store.reset_personal_scope(Some(ClassicRecsScope { launch_epoch: 2, ..chinese }));
+        assert!(store.recs_read.can_request(now, false, false, 0, false));
+        store.reset_personal_scope(None);
+        assert!(!store.recs_read.can_request(now, false, false, 0, false));
     }
+
+    #[test]
+    fn w33_personal_recs_true_empty_single_flight_and_explicit_failure_retry() {
+        use super::{ClassicRecsRead, ClassicRecsScope, picks_empty, RECS_ADMISSION_GRACE};
+        let now = std::time::Instant::now();
+        let mut read = ClassicRecsRead::default();
+        read.set_scope(Some(ClassicRecsScope { owner: 41, launch_epoch: 1, language: "english" }));
+        assert!(picks_empty(&model::StoreRecommendations::default()));
+        assert!(!read.can_request(now, false, true, 0, false));
+        assert!(!read.can_request(now, false, true, 0, true));
+        assert!(!read.can_request(now, true, false, 0, false));
+        assert!(read.can_request(now, false, false, 0, false));
+
+        read.last_send = Some(now);
+        assert!(!read.can_request(now, false, false, 0, true));
+        let later = now + RECS_ADMISSION_GRACE;
+        assert!(!read.can_request(later, false, false, 0, false));
+        assert!(read.can_request(later, false, false, 0, true));
+        assert!(!read.can_request(later, false, true, 1 << 4, false));
+        assert!(read.can_request(later, false, true, 1 << 4, true));
+        assert!(!read.can_request(later, true, true, 1 << 4, true));
+        assert!(read.can_request(later, false, false, client::store_recs::STORE_RECS_ALL_FAILED, true));
+    }
+
 
     #[test]
     fn stale_locale_workers_cannot_replace_new_ratings_or_clear_new_busy_flag() {

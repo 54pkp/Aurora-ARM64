@@ -108,6 +108,11 @@ pub struct State {
     pub my_reviews: HashMap<AppId, Result<Option<model::UserReview>, String>>,
     /// The store's personal picks for this account (after sign-in).
     pub store_recs: Option<model::StoreRecommendations>,
+    pub store_recs_identity: Option<(SteamId, u64)>,
+    pub store_recs_ticket: Option<crate::store_recs::StoreRecsTicket>,
+    // None after a real Started means pending. Some(0) is genuine success,
+    // Some(0x3f) is all sources failed, and partial failures retain good data.
+    pub store_recs_failed_bits: Option<u8>,
     pub groups: HashMap<SteamId, Result<Vec<model::UserGroup>, String>>,
     /// Card collections by (profile, game, foil), for the current viewer.
     pub card_sets: HashMap<(SteamId, AppId, bool), Result<model::CardSet, String>>,
@@ -202,6 +207,10 @@ pub struct State {
     pub launch_copy_receipt: Option<crate::LaunchCopyReceipt>,
     pub cloud_review_origins: HashMap<AppId, (std::sync::Arc<()>, Option<crate::LaunchScope>)>,
     pub cloud_choice_receipts: BTreeMap<u64, (crate::CloudChoiceTicket, crate::CloudChoiceStatus)>,
+    // Exact actor admission and real Cloud Begun evidence are independent events.
+    // Keep bounded same-login facts even if the watch observes a later status.
+    pub cloud_choice_acceptances: BTreeMap<u64, (crate::CloudChoiceTicket, Option<crate::LaunchScope>)>,
+    pub cloud_choice_begun: BTreeMap<u64, crate::LaunchScope>,
     pub cloud_terminal_inbox: Vec<(crate::CloudChoiceTicket, crate::CloudChoiceStatus)>,
     pub cloud_terminal_seen: std::collections::BTreeSet<u64>,
     pub dlc_plan_receipts: BTreeMap<(AppId, u64), bool>,
@@ -476,6 +485,8 @@ impl State {
         self.cloud_source_rejected.clear();
         self.cloud_review_origins.clear();
         self.cloud_choice_receipts.clear();
+        self.cloud_choice_acceptances.clear();
+        self.cloud_choice_begun.clear();
         self.cloud_terminal_inbox.clear();
         self.cloud_terminal_seen.clear();
         self.dlc_plan_receipts.clear();
@@ -498,6 +509,15 @@ impl State {
             if old != ticket || matches!(prior, Cancelled | Rejected(_) | Failed(_) | Completed { .. }) { return; }
             if matches!(prior, Irrevocable) && matches!(status, Accepted { .. } | CancelRejected(_) | Cancelled) { return; }
         }
+        if let Accepted { scope } = status {
+            if scope.is_some_and(|s| s.turn == 0 || ticket.origin().is_some_and(|old| s.turn < old.turn)) {
+                return;
+            }
+            if self.cloud_choice_acceptances.get(&id).is_some_and(|(old, expected)| old != ticket || expected != scope) {
+                return;
+            }
+            self.cloud_choice_acceptances.insert(id, (ticket.clone(), *scope));
+        }
         self.cloud_choice_receipts.insert(id, (ticket.clone(), status.clone()));
         if matches!(status, Cancelled | Rejected(_) | Failed(_) | Completed { .. }) {
             self.cloud_terminal_seen.insert(id);
@@ -507,6 +527,32 @@ impl State {
         while self.cloud_choice_receipts.len() > 64 {
             let Some(oldest) = self.cloud_choice_receipts.keys().next().copied() else { break };
             self.cloud_choice_receipts.remove(&oldest);
+            self.cloud_choice_acceptances.remove(&oldest);
+        }
+    }
+
+    /// Accept only the actor's exact ticket and its actual admitted scope.
+    /// Ordinary held synchronization allocates a new Cloud Begun, whereas
+    /// bypass accepts the original holder before continuing and manual
+    /// synchronization has no launch scope. Neither order of events guesses
+    /// a successor from the origin's numeric turn.
+    pub fn cloud_choice_accepted(&self, ticket: &crate::CloudChoiceTicket, scope: Option<crate::LaunchScope>, bypass: bool) -> bool {
+        if !self.online() || self.phase != Phase::LoggedIn || self.steam_id == 0
+            || self.steam_id != ticket.owner() || self.launch_epoch != ticket.epoch()
+            || !self.cloud_choice_acceptances.get(&ticket.request_id()).is_some_and(|(t, s)| t == ticket && *s == scope) {
+            return false;
+        }
+        match (ticket.origin(), scope, bypass) {
+            (None, None, false) => true,
+            (Some(origin), Some(accepted), true) => origin == accepted,
+            (Some(origin), Some(accepted), false) => {
+                accepted.turn > origin.turn
+                    && accepted.owner == origin.owner && accepted.login_epoch == origin.login_epoch
+                    && accepted.app_id == origin.app_id && accepted.phase == crate::LaunchPhase::Cloud
+                    && self.cloud_choice_begun.get(&accepted.turn) == Some(&accepted)
+                    && self.launch_scope.is_some_and(|live| live.same_turn(&accepted))
+            }
+            _ => false,
         }
     }
 
@@ -518,6 +564,40 @@ impl State {
         pending.retain(|(ticket, _)| self.online() && self.steam_id != 0
             && self.steam_id == ticket.owner() && self.launch_epoch == ticket.epoch());
         pending
+    }
+
+    fn retire_store_recs(&mut self) {
+        self.store_recs = None;
+        self.store_recs_identity = None;
+        self.store_recs_ticket = None;
+        self.store_recs_failed_bits = None;
+    }
+
+    fn store_recs_current(&self, ticket: &crate::store_recs::StoreRecsTicket) -> bool {
+        self.phase == Phase::LoggedIn && self.online() && self.account != "demo"
+            && self.steam_id != 0 && self.steam_id == ticket.owner
+            && self.launch_epoch != 0 && self.launch_epoch == ticket.launch_epoch
+            && self.store_recs_identity == Some((ticket.owner, ticket.launch_epoch))
+            && ticket.attempt != 0 && !ticket.language.trim().is_empty()
+    }
+
+    fn store_recs_view(&self, language: &str) -> bool {
+        self.store_recs_ticket.as_ref().is_some_and(|t| t.language == language && self.store_recs_current(t))
+    }
+
+    /// Current-language data from the exact latest actor attempt; an empty
+    /// successful response is Some(empty), never an all-failed substitute.
+    pub fn store_recs_for(&self, language: &str) -> Option<&model::StoreRecommendations> {
+        if !self.store_recs_view(language) || self.store_recs_failed_bits.is_none_or(|b| b == 0x3f) { return None; }
+        self.store_recs.as_ref()
+    }
+
+    pub fn store_recs_pending(&self, language: &str) -> bool {
+        self.store_recs_view(language) && self.store_recs_failed_bits.is_none()
+    }
+
+    pub fn store_recs_failed(&self, language: &str) -> u8 {
+        if self.store_recs_view(language) { self.store_recs_failed_bits.unwrap_or(0) } else { 0 }
     }
 
     pub fn matches_applied_launch_outcome(&self, scope: &crate::LaunchScope, outcome: &crate::LaunchOutcome) -> bool {
@@ -572,6 +652,13 @@ impl State {
             self.launch_scope = Some(scope);
             self.launch_outcome = Some(Begun);
             self.launching = Some(scope.app_id);
+            if scope.phase == crate::LaunchPhase::Cloud {
+                self.cloud_choice_begun.insert(scope.turn, scope);
+                while self.cloud_choice_begun.len() > 64 {
+                    let Some(oldest) = self.cloud_choice_begun.keys().next().copied() else { break };
+                    self.cloud_choice_begun.remove(&oldest);
+                }
+            }
         } else if self.matches_launch_receipt(&scope) &&
             (!self.launch_outcome.as_ref().is_some_and(crate::LaunchOutcome::terminal)
                 || (self.launch_scope == Some(scope) && self.launch_outcome == Some(HeldCloudReview) && matches!(outcome, Cancelled))) {
@@ -721,6 +808,7 @@ impl State {
         {
             self.card_set_epoch = 0;
             self.card_sets.clear();
+            self.retire_store_recs();
             // Same-account login and loss of transport revoke the old Home
             // authority immediately. Online alone cannot rearm an old epoch.
             self.hub.retire_home_activity();
@@ -975,7 +1063,22 @@ impl State {
                 }
             }
             Event::AppFollowed { .. } | Event::WishlistChanging { .. } => {}
-            Event::StoreRecommendations(r) => self.store_recs = Some(r.clone()),
+            Event::StoreRecsStarted(ticket) => {
+                if self.store_recs_current(ticket)
+                    && self.store_recs_ticket.as_ref().is_none_or(|old| old.attempt < ticket.attempt) {
+                    self.store_recs_ticket = Some(ticket.clone());
+                    self.store_recs = None;
+                    self.store_recs_failed_bits = None;
+                }
+            }
+            Event::StoreRecommendations { ticket, result } => {
+                if self.store_recs_current(ticket) && self.store_recs_ticket.as_ref() == Some(ticket)
+                    && self.store_recs_failed_bits.is_none() {
+                    let failed = result.failed & 0x3f;
+                    self.store_recs_failed_bits = Some(failed);
+                    self.store_recs = (failed != 0x3f).then(|| result.data.clone());
+                }
+            }
             Event::TradeOfferSent { .. } => {}
             Event::Groups { steam_id, result } => {
                 self.groups.insert(*steam_id, result.clone());
@@ -1618,6 +1721,10 @@ impl State {
                 if self.phase == Phase::LoggedIn && self.steam_id == *owner && *epoch > self.launch_epoch {
                     self.launch_epoch = *epoch;
                     self.stop_review_binding = None;
+                    self.retire_store_recs();
+                    if *owner != 0 && self.account != "demo" {
+                        self.store_recs_identity = Some((*owner, *epoch));
+                    }
                     // The actor publishes LaunchEpoch before Link::Online on
                     // reconnect. Arm the new identity here, not on Online;
                     // the actual request/response paths also require Online.
@@ -2523,7 +2630,7 @@ impl State {
         self.ignored_apps.clear();
         self.wishlist = None;
         self.cart = None;
-        self.store_recs = None;
+        self.retire_store_recs();
         self.points_balance = None;
         self.purchases = None;
         self.licenses = None;
@@ -4850,4 +4957,118 @@ mod w32_stop_review_state_tests {
         s.apply(&Event::StopReviewReady { ticket: c });
         assert!(s.stop_review_ticket(42).is_none());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn w33_cloud_acceptance_is_exact_actual_begun_and_not_a_guessed_turn() {
+    use crate::{CloudChoiceStatus as S, CloudChoiceTicket, LaunchScope, LaunchPhase, LaunchOutcome as O};
+    let origin = LaunchScope { owner: 7, login_epoch: 10, app_id: 42, turn: 11, phase: LaunchPhase::Cloud };
+    let successor = LaunchScope { turn: 18, ..origin };
+    let report = model::CloudReport { app_id: 42, review: Some(std::sync::Arc::new(())),
+        conflicts: vec![model::CloudConflict { name: "fixture".into(), local_time: 1, cloud_time: 2, local_size: 3, cloud_size: 4 }], ..Default::default() };
+    let ready = || {
+        let mut state = State::default();
+        state.apply(&Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+        state.apply(&Event::LaunchEpoch { owner: 7, epoch: 10 });
+        state.apply(&Event::Link(crate::Link::Online));
+        state.apply(&Event::LaunchScoped { scope: origin, outcome: O::Begun });
+        state.apply(&Event::LaunchScoped { scope: origin, outcome: O::HeldCloudReview });
+        state
+    };
+    for accepted_first in [false, true] {
+        let mut state = ready();
+        let ticket = CloudChoiceTicket::prepare(7, 10, Some(origin), &report).unwrap();
+        let wrong = CloudChoiceTicket::prepare(7, 10, Some(origin), &report).unwrap();
+        let accepted = Event::CloudChoiceReceipt { ticket: ticket.clone(), status: S::Accepted { scope: Some(successor) } };
+        let begun = Event::LaunchScoped { scope: successor, outcome: O::Begun };
+        if accepted_first {
+            state.apply(&accepted);
+            assert!(!state.cloud_choice_accepted(&ticket, Some(successor), false));
+            state.apply(&begun);
+        } else {
+            state.apply(&begun);
+            assert!(!state.cloud_choice_accepted(&ticket, Some(successor), false));
+            state.apply(&accepted);
+        }
+        assert!(state.cloud_choice_accepted(&ticket, Some(successor), false));
+        assert!(!state.cloud_choice_accepted(&wrong, Some(successor), false));
+        assert!(!state.cloud_choice_accepted(&ticket, Some(LaunchScope { turn: 12, ..origin }), false));
+        assert!(!state.cloud_choice_accepted(&ticket, Some(successor), true));
+        state.apply(&Event::LaunchScoped { scope: LaunchScope { phase: LaunchPhase::Spawn, ..successor }, outcome: O::Advanced });
+        assert!(state.cloud_choice_accepted(&ticket, Some(successor), false));
+        state.apply(&Event::LaunchScoped { scope: LaunchScope { turn: 19, app_id: 90, ..successor }, outcome: O::Begun });
+        assert!(!state.cloud_choice_accepted(&ticket, Some(successor), false));
+        state.apply(&Event::Link(crate::Link::Offline));
+        assert!(!state.cloud_choice_accepted(&ticket, Some(successor), false));
+    }
+    let mut state = ready();
+    let manual = CloudChoiceTicket::prepare(7, 10, None, &report).unwrap();
+    let bypass = CloudChoiceTicket::prepare(7, 10, Some(origin), &report).unwrap();
+    state.apply(&Event::CloudChoiceReceipt { ticket: manual.clone(), status: S::Accepted { scope: None } });
+    state.apply(&Event::CloudChoiceReceipt { ticket: bypass.clone(), status: S::Accepted { scope: Some(origin) } });
+    assert!(state.cloud_choice_accepted(&manual, None, false));
+    assert!(!state.cloud_choice_accepted(&manual, None, true));
+    assert!(state.cloud_choice_accepted(&bypass, Some(origin), true));
+    assert!(!state.cloud_choice_accepted(&bypass, Some(origin), false));
+    state.apply(&Event::CloudChoiceReceipt { ticket: bypass.clone(), status: S::Accepted { scope: Some(successor) } });
+    assert!(!state.cloud_choice_accepted(&bypass, Some(successor), false)); // cannot replace accepted origin
+    state.apply(&Event::LaunchEpoch { owner: 7, epoch: 11 });
+    assert!(!state.cloud_choice_accepted(&manual, None, false));
+    assert!(!state.cloud_choice_accepted(&bypass, Some(origin), true));
+}
+
+#[cfg(test)]
+#[test]
+fn w33_store_recs_exact_attempt_language_and_current_epoch() {
+    use crate::store_recs::{StoreRecsTicket as T, StoreRecsResult as R};
+    let mut state = State::default();
+    state.apply(&Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+    state.apply(&Event::LaunchEpoch { owner: 7, epoch: 3 });
+    state.apply(&Event::Link(crate::Link::Online));
+    let first = T { owner: 7, launch_epoch: 3, language: "english".into(), attempt: 91 };
+    let second = T { language: "schinese".into(), attempt: 92, ..first.clone() };
+    let result = |ticket: &T, failed| Event::StoreRecommendations {
+        ticket: ticket.clone(), result: R { data: model::StoreRecommendations::default(), failed } };
+    state.apply(&result(&first, 0)); // no actual actor Started
+    assert!(state.store_recs_for("english").is_none());
+    state.apply(&Event::StoreRecsStarted(first.clone()));
+    assert!(state.store_recs_pending("english"));
+    state.apply(&Event::StoreRecsStarted(second.clone()));
+    assert!(state.store_recs_pending("schinese") && !state.store_recs_pending("english"));
+    state.apply(&result(&first, 0));
+    state.apply(&Event::StoreRecsStarted(first.clone())); // delayed older attempt
+    state.apply(&result(&T { owner: 8, ..second.clone() }, 0));
+    assert!(state.store_recs_pending("schinese"));
+    state.apply(&result(&second, 0x3f));
+    assert_eq!(state.store_recs_failed("schinese"), 0x3f);
+    assert!(!state.store_recs_pending("schinese") && state.store_recs_for("schinese").is_none());
+    state.apply(&Event::StoreRecsStarted(second.clone())); // duplicate does not reopen
+    state.apply(&result(&second, 0)); // duplicate result cannot overwrite terminal
+    assert_eq!(state.store_recs_failed("schinese"), 0x3f);
+    let third = T { attempt: 93, ..second.clone() };
+    state.apply(&Event::StoreRecsStarted(third.clone()));
+    state.apply(&result(&third, 0b001001));
+    assert_eq!(state.store_recs_failed("schinese"), 9);
+    assert!(state.store_recs_for("schinese").is_some());
+    let fourth = T { attempt: 94, ..second.clone() };
+    state.apply(&Event::StoreRecsStarted(fourth.clone()));
+    state.apply(&result(&fourth, 0));
+    assert!(state.store_recs_for("schinese").is_some()); // truly empty success
+    state.apply(&Event::Link(crate::Link::Offline));
+    assert!(state.store_recs_for("schinese").is_none());
+    state.apply(&Event::Link(crate::Link::Online));
+    state.apply(&Event::StoreRecsStarted(T { attempt: 95, ..fourth.clone() }));
+    assert!(!state.store_recs_pending("schinese")); // Online alone cannot re-arm
+    state.apply(&Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+    state.apply(&Event::LaunchEpoch { owner: 7, epoch: 4 });
+    state.apply(&Event::StoreRecsStarted(T { attempt: 96, ..fourth.clone() }));
+    assert!(!state.store_recs_pending("schinese")); // same-owner re-login old epoch
+    let fresh = T { attempt: 97, launch_epoch: 4, ..fourth };
+    state.apply(&Event::StoreRecsStarted(fresh.clone()));
+    assert!(state.store_recs_pending("schinese"));
+    state.apply(&result(&fresh, 0));
+    assert!(state.store_recs_for("schinese").is_some());
+    state.apply(&Event::LoggedIn { steam_id: 8, account: "other".into() });
+    assert!(state.store_recs_for("schinese").is_none());
 }

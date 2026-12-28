@@ -2159,7 +2159,7 @@ fn w16_timeout_and_replaced_invocation_never_publish_or_retry_a_late_result() {
 #[test]
 fn w16_same_numeric_track_after_reopen_cannot_confirm_or_inherit_the_previous_ticket() {
     let orig = PulseStreamReceipt {
-        sink: 3, serial: 80, game: Some(8), process_pid: Some(21),
+        sink: 3, serial: 80, game: Some(8), process_pid: Some(21), secure_pid: None,
         observed_gain: true, observed_mute: Some(false),
         track_owner: Some(audio_mixer::PulseTrackOwner { daemon_cookie: 5, process_start: 30, sink_serial: 75 }),
     };
@@ -2176,7 +2176,7 @@ fn w16_same_numeric_track_after_reopen_cannot_confirm_or_inherit_the_previous_ti
     let after = |r, id: &str, pct| MixerSnapshot {
         streams: vec![AppAudioStream {
             stream_id: id.into(), app_name: "Synthetic".into(), binary_name: "synthetic".into(),
-            app_id: Some(8), pulse_receipt: Some(r), volume_pct: pct, muted: false,
+            app_id: Some(8), secure_pid: None, pulse_receipt: Some(r), volume_pct: pct, muted: false,
         }],
         stream_backend: Some(StreamBackend::ObservedPulseSinkInput),
         ..Default::default()

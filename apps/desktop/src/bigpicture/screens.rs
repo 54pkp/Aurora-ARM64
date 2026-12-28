@@ -247,7 +247,7 @@ pub fn x_hint(bp: &BigPicture) -> Option<String> {
         }),
         Page::Tab(Tab::Downloads) if steam_skin && !bp.in_game() => None,
         Page::Tab(Tab::Downloads) if steam_skin => Some(t!("Options").into()),
-        Page::HiddenGames(_) if steam_skin => Some(t!("Options").into()),
+        Page::HiddenGames(_) if steam_skin => Some(t!("Filter").into()),
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         Page::LocalCollections(..) if steam_skin && !bp.library_search_open => {
             Some(t!("Options").into())
@@ -278,6 +278,7 @@ pub fn y_hint(bp: &BigPicture) -> Option<String> {
         Page::Tab(Tab::Library) if bp.shortcut_picker.is_some() => Some(t!("Import").into()),
         Page::Tab(Tab::Library) if bp.library_filter == Some(super::LibraryFilter::NonSteam) => Some(t!("Import from Steam").into()),
         Page::Tab(Tab::Library) => Some(t!("Sort").into()),
+        Page::HiddenGames(_) if steam_skin => Some(t!("Sort").into()),
         Page::Tab(Tab::Home) if bp.home_manage.is_some_and(|(_, key, _)| bp.focus.current == Some(key)) => Some(t!("Manage").into()),
         #[cfg(target_os = "linux")]
         Page::Media(_) if steam_skin && !bp.media.overlay_open() => Some(SteamMediaOverlay::Filter.footer_label()),
@@ -430,6 +431,27 @@ fn hidden_year_and_date_from_unix(ts: u64) -> Option<(i64, String)> {
     Some((year, format!("{year:04}-{m:02}-{d:02}")))
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum HiddenFilter { #[default] All, Played, Never }
+impl HiddenFilter {
+    fn next(self) -> Self { match self { Self::All => Self::Played, Self::Played => Self::Never, Self::Never => Self::All } }
+    fn title(self) -> &'static str { match self { Self::All=>t!("All hidden games"),Self::Played=>t!("Played"),Self::Never=>t!("Never") } }
+    fn accepts(self, played: Option<u64>) -> bool { match self { Self::All=>true,Self::Played=>played.is_some_and(|t|t>0),Self::Never=>played==Some(0) } }
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum HiddenSort { #[default] Recent, Title }
+impl HiddenSort {
+    fn next(self)->Self { match self { Self::Recent=>Self::Title,Self::Title=>Self::Recent } }
+    fn title(self)->&'static str { match self { Self::Recent=>t!("Recently played"),Self::Title=>t!("Alphabetical") } }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HiddenVisit { owner:u64, login:u64, ui_login:u64, visit:u64, epoch:u64 }
+#[derive(Clone, Debug)]
+struct HiddenView { scope:HiddenVisit, filter:HiddenFilter, sort:HiddenSort, menu:Option<(AppId,String)> }
+impl HiddenView {
+    fn fresh(scope:HiddenVisit)->Self { Self { scope, filter:HiddenFilter::All, sort:HiddenSort::Recent, menu:None } }
+}
+
 fn hidden_games_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, owner: model::SteamId) -> f32 {
     use super::steam_skin::{SpMetrics, SpPalette, SpTypography};
     use super::steam_ui::modals::zoo;
@@ -464,13 +486,13 @@ fn hidden_games_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, 
         // Align with `tb1d1.library.collection.hidden`: `#0E141B` canvas, centered Library
         // `GamepadTabbedPage` pill bar (`y=52, h=34`), bold title at `y=114`, crisp year-group
         // separator headers, pure 6-col `172×258` vertical covers (zero welded 46px Unhide block),
-        // and `D01` Options context menu triggered by `A` / `Start` / `X` / right-click.
+        // and `D01` Options context menu triggered by `A` / `Start` / F9 / right-click.
         let vs = steam_views_scale(bp, ui, f);
-        let menu_key = Id::unique(("bp-hidden-d01-menu", owner));
-        let mut menu_target = ui
-            .ctx()
-            .data(|d| d.get_temp::<Option<(AppId, String)>>(menu_key))
-            .flatten();
+        let view_key = Id::unique(("bp-hidden-visit", bp.in_game()));
+        let scope = HiddenVisit { owner, login:f.app.state.launch_epoch, ui_login:f.app.qam_identity_epochs().0, visit:bp.page_since.to_bits(), epoch:bp.page_focus_epoch };
+        let mut view = ui.ctx().data(|d|d.get_temp::<HiddenView>(view_key))
+            .filter(|old| old.scope==scope && rows.is_some()).unwrap_or_else(||HiddenView::fresh(scope));
+        let mut menu_target = view.menu.take();
         if let Some((tid, _)) = &menu_target
             && !rows.as_ref().is_some_and(|list| list.iter().any(|(_, id)| id == tid))
         {
@@ -507,6 +529,7 @@ fn hidden_games_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, 
             y += row_h;
         } else {
             let rows = rows.unwrap_or_default();
+            let history_known = f.app.state.player_games.get(&owner).is_some_and(|r|r.is_ok());
             let played_map: std::collections::HashMap<AppId, u64> = f
                 .app
                 .state
@@ -518,11 +541,48 @@ fn hidden_games_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, 
                 .filter_map(|g| g.last_played.map(|ts| (g.app_id, ts)))
                 .collect();
 
+            // The controls belong to this exact hidden visit, never the normal library filter.
+            let row_h=(42.0*vs).max(paint::MIN_HIT_TARGET_PX);
+            let gap=8.0*vs;
+            let half=(width-gap)*0.5;
+            let filter_rect=Rect::from_min_size(pos2(left,y),vec2(half,row_h));
+            let sort_rect=filter_rect.translate(vec2(half+gap,0.0));
+            let controls = [
+                (Id::unique(("bp-hidden-filter",owner)),filter_rect,format!("{}: {}",t!("Filter"),view.filter.title())),
+                (Id::unique(("bp-hidden-sort",owner)),sort_rect,format!("{}: {}",t!("Sort"),view.sort.title())),
+            ];
+            let mut filter_pressed=browse && f.x && !bp.focus.moved;
+            let mut sort_pressed=browse && f.y && !bp.focus.moved;
+            for (i,(key,rect,label)) in controls.into_iter().enumerate() {
+                let hit=if browse {sp_row_action(ui,&mut bp.focus,key,rect,clip,&label,None,None,false,vs)}
+                    else {sp_row_info(ui.painter(),rect,&label,"",vs);shelf_hit(false,||unreachable!())};
+                if browse && hit.activated && !bp.focus.moved {
+                    if i==0 {filter_pressed=true;} else {sort_pressed=true;}
+                }
+            }
+            let old_focus=bp.focus.current;
+            if filter_pressed {view.filter=view.filter.next();}
+            if sort_pressed {view.sort=view.sort.next();}
+            y+=row_h+gap;
+            let rows:Vec<_>=rows.into_iter().filter(|(_,id)|view.filter.accepts(
+                played_map.get(id).copied().or_else(||history_known.then_some(0)))).collect();
+            if rows.is_empty(){
+                let why=if !history_known && view.filter!=HiddenFilter::All {t!("Play history unavailable")}else{t!("No matching hidden games")};
+                sp_row_info(ui.painter(),Rect::from_min_size(pos2(left,y),vec2(width,row_h)),t!("Hidden Games"),why,vs);
+                y+=row_h;
+            }
+            if (filter_pressed||sort_pressed) && old_focus.is_some_and(|id|rows.iter().any(|(_,app)|id==Id::unique(("bp-restore-hidden",owner,*app)))) {
+                bp.focus.current=old_focus;
+                bp.preferred=old_focus;
+            }
+
             // Partition into descending year groups + trailing `Never` group.
             let mut by_year: std::collections::BTreeMap<i64, Vec<(String, AppId, String)>> =
                 std::collections::BTreeMap::new();
             let mut never_played: Vec<(String, AppId, String)> = Vec::new();
+            let mut title_rows=Vec::new();
             for (name, id) in rows {
+                if view.sort==HiddenSort::Title {title_rows.push((name,id,String::new()));continue;}
                 let ts = played_map.get(&id).copied().unwrap_or(0);
                 if let Some((year, date_label)) = hidden_year_and_date_from_unix(ts) {
                     by_year.entry(year).or_default().push((name, id, date_label));
@@ -536,8 +596,9 @@ fn hidden_games_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, 
                 .map(|(year, items)| (year.to_string(), items))
                 .collect();
             if !never_played.is_empty() {
-                groups.push((t!("Never").to_owned(), never_played));
+                groups.push((if history_known{t!("Never")}else{t!("Play history unavailable")}.to_owned(), never_played));
             }
+            if !title_rows.is_empty(){groups.push((t!("Alphabetical").into(),title_rows));}
 
             let grid_pad = (46.0 * vs).min(f.view.width() * 0.08);
             let grid_left = f.view.left() + grid_pad;
@@ -550,7 +611,7 @@ fn hidden_games_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, 
             let date_bar_h = 24.0 * vs;
             let mut first_set = false;
             let open_opts_key = browse
-                && (f.start || f.x || ui.input(|i| i.key_pressed(egui::Key::F9)))
+                && (f.start || ui.input(|i| i.key_pressed(egui::Key::F9)))
                 && !bp.focus.moved;
 
             for (group_label, items) in groups {
@@ -706,7 +767,8 @@ fn hidden_games_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, 
                         }
                         1 => {
                             menu_target = None;
-                            ui.ctx().data_mut(|d| d.insert_temp(menu_key, menu_target));
+                            view.menu=menu_target;
+                            ui.ctx().data_mut(|d| d.insert_temp(view_key,view));
                             bp.open(Page::Game(target_id), f.now);
                             return (y - top + 24.0 * vs).max(f.view.height());
                         }
@@ -732,7 +794,8 @@ fn hidden_games_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, 
                 ui.ctx().request_repaint();
             }
         }
-        ui.ctx().data_mut(|d| d.insert_temp(menu_key, menu_target));
+        view.menu=menu_target;
+        ui.ctx().data_mut(|d| d.insert_temp(view_key,view));
 
         if let Some(id) = restore {
             if !f.app.demo && with_library(f.app, f.actions, |lib, cx| lib.restore_managed_hidden(cx, owner, id)) == Some(true) {
@@ -2219,7 +2282,9 @@ fn home_model_fingerprint(
         app.prefs.bp_home_updates_only, app.prefs.bp_home_store_recommendations, minute).hash(&mut h);
     recent.hash(&mut h);
     hidden.hash(&mut h);
-    app.state.store_recs.as_ref().map(|r| (&r.queues, &r.friends)).hash(&mut h);
+    let language=i18n::language().steam_name();
+    (app.state.steam_id,app.state.launch_epoch,language,app.state.store_recs_pending(language),app.state.store_recs_failed(language)).hash(&mut h);
+    app.state.store_recs_for(language).map(|r| (&r.queues, &r.friends)).hash(&mut h);
     hash_home_news(news, &mut h);
     pinned.hash(&mut h);
     activity.hash(&mut h);
@@ -2939,7 +3004,7 @@ fn build_home_model(
             owned_play_next: true,
         });
     }
-    if let Some(recs) = f.app.state.store_recs.as_ref().filter(|_| f.app.prefs.bp_home_store_recommendations) {
+    if let Some(recs) = f.app.state.store_recs_for(i18n::language().steam_name()).filter(|_| f.app.prefs.bp_home_store_recommendations) {
         let mut store_ids: Vec<AppId> = Vec::new();
         if let Some((_, ml_ids)) = recs.queues.iter().find(|(k, _)| k == "ml") {
             for &aid in ml_ids {
@@ -2954,7 +3019,7 @@ fn build_home_model(
             }
         }
         for aid in store_ids.into_iter().take(12) {
-            if recommended.iter().any(|r| r.app_id == aid) {
+            if hidden.contains(&aid) || recommended.iter().any(|r| r.app_id == aid) {
                 continue;
             }
             let title = f
@@ -3003,7 +3068,7 @@ fn build_home_model(
             }
         }));
         if f.app.prefs.bp_home_store_recommendations
-            && let Some(recs) = &f.app.state.store_recs
+            && let Some(recs) = f.app.state.store_recs_for(i18n::language().steam_name())
         {
             for &(id, _) in &recs.friends {
                 if id == 0 || hidden.contains(&id)
@@ -3104,21 +3169,87 @@ fn open_home_discovery_queue(bp: &mut BigPicture, now: f64) {
     bp.open(Page::DiscoveryQueue(0), now);
 }
 
+#[derive(Clone)]
+struct HomeRecsRequest { owner:u64, login:u64, language:&'static str, sends:u8, next:f64 }
+fn home_recs_scope(app:&SteamApp)->Option<(u64,u64,&'static str)>{
+    (!app.demo && app.prefs.bp_home_store_recommendations && app.state.online()
+        && app.state.steam_id!=0 && app.state.launch_epoch!=0
+        && app.state.phase==client::state::Phase::LoggedIn)
+        .then(||(app.state.steam_id,app.state.launch_epoch,i18n::language().steam_name()))
+}
+fn home_recs_retry_allowed(pending:bool, ready:bool, failed:u8, sends:u8, now:f64, next:f64)->bool {
+    !pending && (!ready || failed!=0) && sends<3 && now>=next
+}
 fn maybe_request_home_store_recs(ctx: &egui::Context, app: &mut SteamApp) {
-    if app.demo || !app.prefs.bp_home_store_recommendations || !app.state.online() || app.state.store_recs.is_some() {
-        return;
+    let key=Id::unique("bp-home-store-recs-request-v33");
+    let Some((owner,login,language))=home_recs_scope(app) else {
+        ctx.data_mut(|d|d.remove::<HomeRecsRequest>(key));return;
+    };
+    let now=ctx.input(|i|i.time);
+    let mut req=ctx.data(|d|d.get_temp::<HomeRecsRequest>(key))
+        .filter(|r|(r.owner,r.login,r.language)==(owner,login,language))
+        .unwrap_or(HomeRecsRequest{owner,login,language,sends:0,next:now});
+    let pending=app.state.store_recs_pending(language);
+    let ready=app.state.store_recs_for(language).is_some();
+    let failed=app.state.store_recs_failed(language);
+    if home_recs_retry_allowed(pending,ready,failed,req.sends,now,req.next){
+        let ticket=client::store_recs::StoreRecsTicket::new(owner,login,language);
+        let accepted=app.client.try_store_recs(ticket);
+        req.sends+=1;
+        // The queue admission alone is not a result. A bounded dispatch grace
+        // prevents issuing an immediate second attempt while Started is in flight.
+        req.next=now+if accepted {35.0} else {2.0};
     }
-    let owner = app.state.steam_id;
-    if owner == 0 {
-        return;
+    if !pending && (!ready || failed!=0) && (req.sends<3 || now<req.next) {
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64((req.next-now).max(0.05)));
     }
-    let language = i18n::language().steam_name();
-    let key = Id::unique("bp-home-store-recs-requested");
-    let already = ctx.data(|d| d.get_temp::<(u64, &'static str)>(key)) == Some((owner, language));
-    if !already {
-        ctx.data_mut(|d| d.insert_temp(key, (owner, language)));
-        app.client.send(Command::LoadStoreRecommendations { language: language.into() });
-    }
+    ctx.data_mut(|d|d.insert_temp(key,req));
+}
+
+fn home_recs_status(bp:&mut BigPicture,ui:&Ui,f:&mut Frame,top:f32,height:f32)->f32 {
+    use super::steam_ui::{home::HomeTab,primitives::{sp_row_info,sp_row_action}};
+    if !f.app.prefs.bp_home_store_recommendations || f.app.demo
+        || !matches!(bp.steam_home_tab,HomeTab::Recommended|HomeTab::WhatsNew) {return height;}
+    let language=i18n::language().steam_name();
+    let scope=home_recs_scope(f.app);
+    let pending=f.app.state.store_recs_pending(language);
+    let failed=f.app.state.store_recs_failed(language);
+    let ready=f.app.state.store_recs_for(language).is_some();
+    if ready && failed==0 {return height;}
+    let key=Id::unique("bp-home-store-recs-request-v33");
+    let now=ui.input(|i|i.time);
+    let exhausted=scope.is_some_and(|(owner,login,language)|ui.ctx().data(|d|d.get_temp::<HomeRecsRequest>(key))
+        .is_some_and(|r|(r.owner,r.login,r.language)==(owner,login,language)&&r.sends>=3&&now>=r.next));
+    let status=if scope.is_none(){t!("Offline")}
+        else if pending {t!("Loading")}
+        else if failed!=0 && ready {t!("Some recommendations unavailable")}
+        else if failed!=0 || exhausted {t!("Recommendations unavailable")}
+        else {t!("Checking recommendations")};
+    let s=steam_views_scale(bp,ui,f);
+    let rect=Rect::from_min_size(pos2(f.view.left()+f.pad,top+height),vec2((f.view.width()-2.0*f.pad).max(1.0),(52.0*s).max(paint::MIN_HIT_TARGET_PX)));
+    if exhausted && !pending && ui.is_enabled() {
+        let hit=sp_row_action(ui,&mut bp.focus,Id::unique("bp-home-recs-retry"),rect,ui.clip_rect(),status,None,Some(t!("Retry")),false,s);
+        if hit.activated && !bp.focus.moved && super::handoff::focused(ui.ctx()) {
+            ui.ctx().data_mut(|d|d.remove::<HomeRecsRequest>(key));
+            ui.ctx().request_repaint();
+        }
+    }else{sp_row_info(ui.painter(),rect,t!("Store recommendations"),status,s);}
+    height+rect.height()+8.0*s
+}
+
+#[test]
+fn w33_home_recs_retry_and_hidden_scope(){
+    assert!(!home_recs_retry_allowed(false,true,0,0,100.0,0.0));
+    assert!(!home_recs_retry_allowed(true,false,0,0,100.0,0.0));
+    assert!(!home_recs_retry_allowed(false,true,4,3,100.0,0.0));
+    assert!(!home_recs_retry_allowed(false,false,0,1,2.0,3.0));
+    assert!(home_recs_retry_allowed(false,true,4,1,3.0,3.0));
+    assert!(HiddenFilter::All.accepts(None));
+    assert!(!HiddenFilter::Never.accepts(None));
+    assert!(HiddenFilter::Never.accepts(Some(0)));
+    let old=HiddenVisit{owner:1,login:2,ui_login:1,visit:3,epoch:4};
+    let new=HiddenVisit{login:5,..old};
+    assert_ne!(old,new);assert_eq!(HiddenView::fresh(new).filter,HiddenFilter::All);
 }
 
 fn home(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
@@ -3173,8 +3304,9 @@ fn home(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
         let (height, action) = super::steam_ui::home::draw(bp, ui, f, top, model.as_ref());
         if let Some(act) = action {
             apply_home_action(bp, ui, f, act);
+            return height;
         }
-        return height;
+        return home_recs_status(bp,ui,f,top,height);
     }
     // Prioritize a currently running game as hero, then most recently played installed game.
     let playing = f.app.state.playing;
@@ -9560,8 +9692,9 @@ fn controller_calibration_readback(
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let axes = None;
     bp.preferred = Some(controller::calibration_back_id(id));
-    let (height, back) = controller::draw_calibration_with_axes(
-        ui, &mut bp.focus, f.view, top, f.s, id, values, axes,
+    let mode=bp.settings.cached_view_scale_preference(f.app.prefs.bigpicture_scale);
+    let (height, back) = controller::draw_calibration_with_axes_mode(
+        ui, &mut bp.focus, f.view, top, f.s, id, values, axes, mode,
     );
     if back && super::handoff::focused(ui.ctx()) {
         clear_controller_calibration(ui.ctx());

@@ -1349,6 +1349,7 @@ impl<E: Executor> Host<E> {
                     app_name: st.friendly_name,
                     binary_name: String::new(),
                     app_id: None,
+                    secure_pid: None,
                     pulse_receipt: None,
                     volume_pct: st.volume_pct.unwrap_or(100),
                     muted: st.muted,
