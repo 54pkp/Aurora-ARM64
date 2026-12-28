@@ -1,0 +1,710 @@
+//! Settings-side startup movie controls. Only the authenticated current
+//! inventory and the existing preview handoff are authority; this module
+//! never fetches, stores, decodes or invents media.
+
+use super::*;
+use model::ProfileItemChoice;
+use std::cell::Cell;
+
+const REQUEST_WAIT: f64 = 15.0;
+const SHOP: &str = "https://store.steampowered.com/points/shop";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct Scope {
+    owner: u64,
+    epoch: u64,
+    visit: u64,
+    since: u64,
+}
+
+impl Scope {
+    fn capture(bp: &BigPicture, f: &Frame<'_>) -> Option<Self> {
+        let state = &f.app.state;
+        (listed_dropdown_root(bp)
+            && bp.settings.section == APPEARANCE
+            && !bp.settings.steam_theme_nav.is_open()
+            && !bp.in_game()
+            && !f.app.demo
+            && !f.app.exiting
+            && state.account != "demo"
+            && state.phase == client::state::Phase::LoggedIn
+            && state.online()
+            && state.steam_id != 0
+            && state.launch_epoch != 0)
+            .then_some(Self {
+                owner: state.steam_id,
+                epoch: state.launch_epoch,
+                visit: bp.page_focus_epoch,
+                since: bp.page_since.to_bits(),
+            })
+    }
+
+    fn login(self) -> (u64, u64) {
+        (self.owner, self.epoch)
+    }
+
+    fn key(self, catalog: Id, control: &str) -> String {
+        // Including the immutable current catalog in the registered ID keeps
+        // old pointer/controller geometry from being transferred to replacements.
+        format!(
+            "startup-movie-{:016x}-{control}",
+            Id::new((self, catalog)).value()
+        )
+    }
+
+    fn current(self, bp: &BigPicture, f: &Frame<'_>, ctx: &egui::Context) -> bool {
+        !ctx.will_discard()
+            && super::super::super::handoff::focused(ctx)
+            && Self::capture(bp, f) == Some(self)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct LoadGate {
+    login: Option<(u64, u64)>,
+    requested_at: Option<f64>,
+}
+
+impl LoadGate {
+    fn observe(&mut self, login: Option<(u64, u64)>) {
+        if self.login != login {
+            self.login = login;
+            self.requested_at = None;
+        }
+    }
+
+    fn may_retry(self, now: f64) -> bool {
+        self.login.is_some()
+            && now.is_finite()
+            && self.requested_at.is_some_and(|at| now - at >= REQUEST_WAIT)
+    }
+
+    fn request(&mut self, login: (u64, u64), available: bool, now: f64, retry: bool) -> bool {
+        self.observe(Some(login));
+        if !now.is_finite()
+            || available
+            || (self.requested_at.is_some() && !(retry && self.may_retry(now)))
+        {
+            return false;
+        }
+        self.requested_at = Some(now);
+        true
+    }
+}
+
+thread_local! {
+    static LOAD: Cell<LoadGate> = const { Cell::new(LoadGate { login: None, requested_at: None }) };
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct MovieIdentity {
+    id: u64,
+    app: model::AppId,
+    url: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct OwnedRow {
+    id: u64,
+    name: String,
+    playable: Option<MovieIdentity>,
+}
+
+fn playable_identity(item: &ProfileItemChoice) -> Option<MovieIdentity> {
+    if item.id == 0 {
+        return None;
+    }
+    // The playback owner defines actual supported formats; do not let the
+    // settings path drift into claiming formats the decoder cannot consume.
+    let url = crate::bigpicture::startup_movie::playable_url(item)?;
+    Some(MovieIdentity {
+        id: item.id,
+        app: item.app_id,
+        url,
+    })
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+struct Catalog {
+    available: bool,
+    rows: Vec<OwnedRow>,
+}
+
+impl Catalog {
+    fn from_inventory(inventory: Option<&[ProfileItemChoice]>) -> Self {
+        let Some(items) = inventory else {
+            return Self::default();
+        };
+        let mut rows: Vec<OwnedRow> = Vec::new();
+        for item in items.iter().filter(|item| item.id != 0) {
+            if rows.iter().any(|r| r.id == item.id) {
+                continue;
+            }
+            let mut name: String = item
+                .name
+                .chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect();
+            name = name.trim().to_owned();
+            if name.is_empty() {
+                name = t!("Startup movie").to_owned();
+            }
+            let unique = items.iter().filter(|p| p.id == item.id).take(2).count() == 1;
+            rows.push(OwnedRow {
+                id: item.id,
+                name,
+                playable: if unique {
+                    playable_identity(item)
+                } else {
+                    None
+                },
+            });
+        }
+        // Stable order independent of arrival/order of the service snapshot.
+        rows.sort_by_key(|row| row.id);
+        Self {
+            available: true,
+            rows,
+        }
+    }
+
+    fn current(state: &client::State) -> Self {
+        // C05's real owner/epoch/armed/online receipt. The generic cached
+        // ProfileEdit may contain unrelated data and is not a freshness proof.
+        Self::from_inventory(state.owned_startup_movies())
+    }
+
+    fn identity(&self, id: u64) -> Option<&MovieIdentity> {
+        self.rows.iter().find(|r| r.id == id)?.playable.as_ref()
+    }
+
+    fn has_playable(&self) -> bool {
+        self.rows.iter().any(|r| r.playable.is_some())
+    }
+
+    fn admits(&self, wanted: &MovieIdentity) -> bool {
+        self.identity(wanted.id) == Some(wanted)
+    }
+
+    fn stamp(&self) -> Id {
+        Id::new(self)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Selection {
+    owner: u64,
+    id: u64,
+    shuffle: bool,
+    resume: bool,
+}
+
+impl Selection {
+    fn read(f: &Frame<'_>) -> Self {
+        Self {
+            owner: f.app.prefs.bp_startup_movie_owner,
+            id: f.app.prefs.bp_startup_movie_id,
+            shuffle: f.app.prefs.bp_startup_movie_shuffle,
+            resume: f.app.prefs.bp_startup_movie_resume,
+        }
+    }
+
+    fn effective(self, owner: u64, catalog: &Catalog) -> Self {
+        if owner == 0 || self.owner != owner {
+            return Self {
+                owner,
+                ..Default::default()
+            };
+        }
+        let id = if catalog.identity(self.id).is_some() {
+            self.id
+        } else {
+            0
+        };
+        let shuffle = self.shuffle && catalog.has_playable();
+        let resume = self.resume && (id != 0 || shuffle);
+        Self {
+            owner,
+            id,
+            shuffle,
+            resume,
+        }
+    }
+
+    fn next(self, owner: u64, catalog: &Catalog, intent: &Change) -> Option<Self> {
+        if owner == 0 {
+            return None;
+        }
+        let mut next = self.effective(owner, catalog);
+        match intent {
+            Change::Choose(None) => next.id = 0,
+            Change::Choose(Some(item)) if catalog.admits(item) => next.id = item.id,
+            Change::Shuffle(value) if catalog.has_playable() => next.shuffle = *value,
+            Change::Resume(value) if next.id != 0 || next.shuffle => next.resume = *value,
+            _ => return None,
+        }
+        if next.id == 0 && !next.shuffle {
+            next.resume = false;
+        }
+        Some(next)
+    }
+
+    fn apply(self, f: &mut Frame<'_>) {
+        // These are the four normal Prefs fields. The existing eframe
+        // save path persists them; no separate file or optimistic IO claim.
+        f.app.prefs.bp_startup_movie_owner = self.owner;
+        f.app.prefs.bp_startup_movie_id = self.id;
+        f.app.prefs.bp_startup_movie_shuffle = self.shuffle;
+        f.app.prefs.bp_startup_movie_resume = self.resume;
+    }
+}
+
+enum Change {
+    Choose(Option<MovieIdentity>),
+    Shuffle(bool),
+    Resume(bool),
+}
+
+fn still_current(
+    scope: Scope,
+    expected: Id,
+    bp: &BigPicture,
+    f: &Frame<'_>,
+    ctx: &egui::Context,
+) -> Option<Catalog> {
+    if !scope.current(bp, f, ctx) {
+        return None;
+    }
+    let catalog = Catalog::current(&f.app.state);
+    (catalog.stamp() == expected).then_some(catalog)
+}
+
+fn changed_notice(f: &mut Frame<'_>) {
+    f.actions.push(Action::Toast(
+        t!("Startup movie selection changed. Review the list again.").into(),
+    ));
+}
+
+fn change_act(scope: Scope, stamp: Id, observed: Selection, change: Change) -> Act {
+    act(move |bp, f, ctx| {
+        let Some(catalog) = still_current(scope, stamp, bp, f, ctx) else {
+            changed_notice(f);
+            return;
+        };
+        if Selection::read(f) != observed {
+            changed_notice(f);
+            return;
+        }
+        if let Some(next) = observed.next(scope.owner, &catalog, &change) {
+            next.apply(f);
+            ctx.request_repaint();
+        } else {
+            changed_notice(f);
+        }
+    })
+}
+
+fn row_button(key: String, icon: &'static str, label: String, checked: bool, action: Act) -> Row {
+    Row::Button {
+        key,
+        icon,
+        label,
+        danger: false,
+        checked,
+        act: action,
+    }
+}
+
+fn info(label: impl Into<String>, value: impl Into<String>) -> Row {
+    Row::Info {
+        label: label.into(),
+        value: value.into(),
+    }
+}
+
+fn loc(token: &str, fallback: &str) -> String {
+    i18n::steam_loc_or(token, fallback)
+}
+
+fn request_catalog(scope: Scope, available: bool, f: &mut Frame<'_>, retry: bool) {
+    let send = LOAD.with(|slot| {
+        let mut gate = slot.get();
+        let send = gate.request(scope.login(), available, f.now, retry);
+        slot.set(gate);
+        send
+    });
+    if send {
+        f.app.client.send(client::Command::LoadProfileEdit {
+            language: i18n::language().steam_name().to_string(),
+        });
+    }
+}
+
+fn reset_load_if_logged_out(f: &Frame<'_>) {
+    if f.app.demo
+        || f.app.state.phase != client::state::Phase::LoggedIn
+        || f.app.state.steam_id == 0
+        || f.app.state.launch_epoch == 0
+    {
+        LOAD.with(|slot| {
+            let mut gate = slot.get();
+            gate.observe(None);
+            slot.set(gate);
+        });
+    }
+}
+
+fn shop_act(scope: Scope) -> Act {
+    act(move |bp, f, ctx| {
+        if !scope.current(bp, f, ctx) {
+            return;
+        }
+        // Same existing native profile link policy. Only the explicit user
+        // action can open this fixed public storefront URL; no fetch on paint.
+        if crate::links::external_browser_blocked_in_session() {
+            ctx.copy_text(SHOP.to_string());
+            f.actions.push(Action::Toast(t!("Copy link").into()));
+        } else if !crate::links::open_http(SHOP) {
+            f.actions.push(Action::Toast(
+                t!("Couldn't open the browser. Check your default browser and try again.").into(),
+            ));
+        }
+    })
+}
+
+pub(super) fn rows(bp: &mut BigPicture, f: &mut Frame<'_>) -> Vec<Row> {
+    if bp.settings.steam_theme_nav.is_open() {
+        return Vec::new();
+    }
+    let mut out = vec![info(
+        loc("#Settings_Customization_StartupVideo", "Startup Movie"),
+        t!("Choose an owned startup movie for this device."),
+    )];
+    let Some(scope) = Scope::capture(bp, f) else {
+        reset_load_if_logged_out(f);
+        out.push(info(
+            t!("Default"),
+            t!("This page needs a connection to Steam."),
+        ));
+        return out;
+    };
+    let catalog = Catalog::current(&f.app.state);
+    request_catalog(scope, catalog.available, f, false);
+    let stamp = catalog.stamp();
+    let observed = Selection::read(f);
+    let current = observed.effective(scope.owner, &catalog);
+
+    let shuffle_title = loc(
+        "#Settings_Customization_StartupVideo_Shuffle",
+        "Shuffle Startup Movie",
+    );
+    let resume_title = loc(
+        "#Settings_Customization_StartupVideo_Resume",
+        "Use as Wake Movie",
+    );
+    let ready = catalog.has_playable();
+    let unavailable = t!("No verified playable startup movie.");
+    let shuffle_note = if ready {
+        loc(
+            "#Settings_Customization_StartupVideo_Shuffle_Desc",
+            "Choose a random movie each time Steam starts",
+        )
+    } else {
+        unavailable.to_string()
+    };
+    let can_resume = current.id != 0 || current.shuffle;
+    let resume_note = if can_resume {
+        loc(
+            "#Settings_Customization_StartupVideo_Resume_Desc",
+            "Play the selected movie when resuming from sleep",
+        )
+    } else {
+        unavailable.to_string()
+    };
+    out.push(toggle_enabled(
+        scope.key(stamp, "shuffle"),
+        &shuffle_title,
+        &shuffle_note,
+        current.shuffle,
+        ready,
+        change_act(scope, stamp, observed, Change::Shuffle(!current.shuffle)),
+    ));
+    out.push(toggle_enabled(
+        scope.key(stamp, "resume"),
+        &resume_title,
+        &resume_note,
+        current.resume,
+        can_resume,
+        change_act(scope, stamp, observed, Change::Resume(!current.resume)),
+    ));
+
+    out.push(row_button(
+        scope.key(stamp, "default"),
+        icons::PLAY,
+        t!("Default").into(),
+        current.id == 0,
+        change_act(scope, stamp, observed, Change::Choose(None)),
+    ));
+    if !catalog.available {
+        let can_retry = LOAD.with(|slot| slot.get().may_retry(f.now));
+        out.push(info(
+            t!("Startup movie"),
+            if can_retry {
+                t!("Startup movie list is unavailable.")
+            } else {
+                t!("Loading…")
+            },
+        ));
+        if can_retry {
+            out.push(row_button(
+                scope.key(stamp, "retry"),
+                icons::REFRESH,
+                t!("Retry").into(),
+                false,
+                act(move |bp, f, ctx| {
+                    if let Some(current) = still_current(scope, stamp, bp, f, ctx) {
+                        request_catalog(scope, current.available, f, true);
+                    }
+                }),
+            ));
+        }
+    } else if catalog.rows.is_empty() {
+        out.push(info(
+            t!("Startup movie"),
+            t!("You don't own any yet. They're in the Points Shop."),
+        ));
+    }
+
+    for row in &catalog.rows {
+        if let Some(item) = &row.playable {
+            out.push(row_button(
+                scope.key(stamp, &format!("select-{}", row.id)),
+                icons::PLAY,
+                row.name.clone(),
+                current.id == row.id,
+                change_act(scope, stamp, observed, Change::Choose(Some(item.clone()))),
+            ));
+        } else {
+            // Real owned item, not a download/readiness claim or a clickable
+            // unsupported path. No thumbnails or private media are read here.
+            out.push(info(
+                &row.name,
+                t!("Unavailable: no verified playable startup movie."),
+            ));
+        }
+    }
+
+    if let Some(item) = catalog.identity(current.id).cloned() {
+        out.push(row_button(
+            scope.key(stamp, &format!("preview-{}", item.id)),
+            icons::EYE,
+            t!("Preview startup movie").into(),
+            false,
+            act(move |bp, f, ctx| {
+                let Some(catalog) = still_current(scope, stamp, bp, f, ctx) else {
+                    changed_notice(f);
+                    return;
+                };
+                let current = Selection::read(f).effective(scope.owner, &catalog);
+                if current.id != item.id || !catalog.admits(&item) {
+                    changed_notice(f);
+                    return;
+                }
+                // Selecting/previewing are separate. Preview does not change
+                // preferences; the shared owner intercepts and restores focus.
+                crate::bigpicture::startup_movie::request_preview(ctx, scope.owner, item.id);
+                ctx.request_repaint();
+            }),
+        ));
+    }
+    out.push(row_button(
+        scope.key(stamp, "shop"),
+        icons::STOREFRONT,
+        loc(
+            "#Settings_Customization_StartupVideo_PointsShop_Visit",
+            "Visit the Points Shop",
+        ),
+        false,
+        shop_act(scope),
+    ));
+
+    out.push(info(
+        loc("#Settings_Customization_Screensaver", "Screensaver"),
+        "",
+    ));
+    out.push(row_button(
+        scope.key(Id::new("screen-saver"), "saver-preview"),
+        icons::EYE,
+        loc(
+            "#Settings_Customization_Preview",
+            "Test your screensaver selection",
+        ),
+        false,
+        act(move |bp, f, ctx| {
+            if scope.current(bp, f, ctx) {
+                crate::bigpicture::screen_saver::request_preview(ctx);
+                ctx.request_repaint();
+            }
+        }),
+    ));
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(id: u64, app: u32, url: &str) -> ProfileItemChoice {
+        ProfileItemChoice {
+            id,
+            app_id: app,
+            name: "Synthetic startup movie".into(),
+            movie: url.into(),
+            ..Default::default()
+        }
+    }
+
+    fn synthetic_catalog() -> Catalog {
+        // Use the exact pure UI policy on synthetic identities; the C05
+        // source independently tests the genuine URL normalizer.
+        Catalog {
+            available: true,
+            rows: vec![OwnedRow {
+                id: 9,
+                name: "Synthetic".into(),
+                playable: Some(MovieIdentity {
+                    id: 9,
+                    app: 2,
+                    url: "https://fixture.invalid/movie.mp4".into(),
+                }),
+            }],
+        }
+    }
+
+    #[test]
+    fn w49_startup_movie_requests_once_per_live_epoch_and_retry_is_bounded() {
+        let mut gate = LoadGate::default();
+        gate.observe(None);
+        assert!(!gate.may_retry(200.0));
+        assert!(gate.request((11, 1), false, 1.0, false));
+        assert!(!gate.request((11, 1), false, 100.0, false));
+        assert!(!gate.request((11, 1), false, 2.0, true));
+        assert!(gate.request((11, 1), false, 16.0, true));
+        assert!(!gate.request((11, 1), true, 50.0, true));
+        assert!(gate.request((11, 2), false, 51.0, false));
+        assert!(gate.request((12, 2), false, 52.0, false));
+        assert!(!gate.request((12, 2), false, 53.0, true));
+    }
+
+    #[test]
+    fn w49_startup_movie_owner_changes_do_not_carry_selection_shuffle_or_resume() {
+        let catalog = synthetic_catalog();
+        let item = catalog.identity(9).unwrap().clone();
+        let original = Selection {
+            owner: 11,
+            id: 9,
+            shuffle: true,
+            resume: true,
+        };
+        assert_eq!(
+            original.effective(12, &catalog),
+            Selection {
+                owner: 12,
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            original.effective(11, &Catalog::default()),
+            Selection {
+                owner: 11,
+                ..Default::default()
+            }
+        );
+        let next = original
+            .next(12, &catalog, &Change::Choose(Some(item.clone())))
+            .unwrap();
+        assert_eq!(
+            next,
+            Selection {
+                owner: 12,
+                id: 9,
+                shuffle: false,
+                resume: false
+            }
+        );
+        assert!(
+            original
+                .next(0, &catalog, &Change::Choose(Some(item.clone())))
+                .is_none()
+        );
+        assert!(
+            original
+                .next(11, &Catalog::default(), &Change::Choose(Some(item.clone())))
+                .is_none()
+        );
+        let updated = MovieIdentity {
+            url: "https://fixture.invalid/replacement.mp4".into(),
+            ..item
+        };
+        assert!(
+            original
+                .next(11, &catalog, &Change::Choose(Some(updated)))
+                .is_none()
+        );
+        let fixed = Selection {
+            owner: 11,
+            id: 9,
+            shuffle: false,
+            resume: true,
+        };
+        assert_eq!(
+            fixed.next(11, &catalog, &Change::Choose(None)),
+            Some(Selection {
+                owner: 11,
+                ..Default::default()
+            })
+        );
+        assert!(
+            fixed
+                .next(11, &Catalog::default(), &Change::Shuffle(true))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn w49_startup_movie_invalid_resources_are_not_clickable_and_keys_bind_view() {
+        let items = [
+            entry(1, 2, "https://fixture.invalid/secret.mp4"),
+            entry(1, 2, "ignored"),
+            entry(0, 2, ""),
+            entry(3, 2, ""),
+            entry(4, 2, "javascript:bad"),
+        ];
+        let catalog = Catalog::from_inventory(Some(&items));
+        assert!(catalog.available && !catalog.has_playable());
+        assert_eq!(
+            catalog.rows.iter().map(|r| r.id).collect::<Vec<_>>(),
+            [1, 3, 4]
+        );
+        assert!(!Catalog::from_inventory(None).available);
+        assert!(Catalog::from_inventory(Some(&[])).available);
+        let first = Scope {
+            owner: 11,
+            epoch: 1,
+            visit: 5,
+            since: 0,
+        };
+        let next = Scope { epoch: 2, ..first };
+        let current = synthetic_catalog();
+        let stamp = current.stamp();
+        assert_ne!(first.key(stamp, "select-9"), next.key(stamp, "select-9"));
+        assert_ne!(
+            first.key(stamp, "select-9"),
+            first.key(catalog.stamp(), "select-9")
+        );
+        assert_eq!(
+            first.key(stamp, "preview-9"),
+            first.key(current.stamp(), "preview-9")
+        );
+    }
+}

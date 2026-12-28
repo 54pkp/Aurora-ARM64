@@ -4,6 +4,8 @@ use super::*;
 
 #[path = "notification_provider.rs"]
 mod notification_provider;
+#[path = "startup_movie.rs"]
+mod startup_movie_settings;
 
 pub(super) const NOTIF_RULES_FILENAME: &str = "notif_rules.json";
 
@@ -1000,11 +1002,12 @@ pub(super) fn appearance_rows(bp: &mut BigPicture, f: &mut Frame) -> Vec<Row> {
         })
         .clone();
 
-    let mut out = appearance_identity_and_theme_rows(
+    let mut out = startup_movie_settings::rows(bp, f);
+    out.extend(appearance_identity_and_theme_rows(
         ActiveSkin::SteamGameMode,
         &themes_list,
         f.app.prefs.active_theme_id.as_deref(),
-    );
+    ));
 
     // Active theme options (Bool, Select, Slider) right inside Big Picture!
     let active_options = {
