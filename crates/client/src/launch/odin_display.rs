@@ -517,6 +517,12 @@ pub fn gamescope_display_present() -> bool {
     current_session() == DisplaySession::GamescopeDisplay
 }
 
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub fn saved_scaling_for_managed_launch(app: AppId) -> Option<crate::perf_profile::ScalingMode> {
+    if app == 0 || !is_dedicated_wayland_session() { return None; }
+    super::runtime_config::display_preferences(app).scaling
+}
+
 pub(super) fn is_dedicated_wayland_session() -> bool {
     current_session() == DisplaySession::OdinWayland
 }
@@ -605,15 +611,6 @@ fn child_display_disabled(cmd: &Command, opts: &UserOptions, route: Choice) -> b
         .unwrap_or(false)
 }
 
-// Child-scoped Gamescope hint only; no compositor, monitor, DPMS or global mutations.
-fn apply_scaling_preference(cmd: &mut Command, scaling: Option<crate::perf_profile::ScalingMode>, reserved: impl Fn(&str) -> bool) {
-    const KEY: &str = "AURORA_PERF_SCALING_MODE";
-    if let Some(value) = scaling.and_then(|s| s.as_env_value())
-        && !reserved(KEY) && !cmd.get_envs().any(|(k, _)| k == KEY) {
-        cmd.env(KEY, value);
-    }
-}
-
 pub(super) fn apply(cmd: &mut Command, app: &OwnedApp, dir: &Path, plan: &linux::Plan, opts: &UserOptions, controller: u8) {
     let session = current_session();
     let user_reserved = |key: &str| opts.env.iter().any(|(k, _)| k == key)
@@ -624,7 +621,8 @@ pub(super) fn apply(cmd: &mut Command, app: &OwnedApp, dir: &Path, plan: &linux:
     if app.app_id == 0 || session != DisplaySession::OdinWayland { return; }
     let prefs = super::runtime_config::display_preferences(app.app_id);
     let route = driver_for(prefs, plan.proton_dir().is_some(), legacy_choice(app.app_id));
-    apply_scaling_preference(cmd, prefs.scaling, |k| user_reserved(k) || env::var_os(k).is_some());
+    // The final performance launch step resolves scaling with the QAM scope;
+    // display routing must not write a competing or already-applied hint.
     // prefer_direct_scanout is a preference, not a license to reconfigure an output.
     if route == Choice::Unchanged
         || child_display_disabled(cmd, opts, route)
@@ -857,16 +855,16 @@ mod tests {
         assert_eq!(driver_for(prefs, true, Choice::Unchanged), Choice::Xwayland);
         assert_eq!(driver_for(prefs, false, Choice::Unchanged), Choice::PreferWayland);
         assert_eq!(driver_for(Default::default(), false, Choice::Unchanged), Choice::Unchanged);
+        use crate::perf_profile::{apply_profile_to_command_with, ProfileStore, SCALING_MODE_HINT};
+        let store = ProfileStore::default();
+        let intent = store.launch_profile(Some(42), prefs.scaling);
         let mut child = Command::new("not-run");
-        apply_scaling_preference(&mut child, prefs.scaling, |_| false);
-        assert_eq!(child.get_envs().count(), 1);
-        let (k,v) = child.get_envs().next().unwrap();
-        assert_eq!(k, "AURORA_PERF_SCALING_MODE"); assert_eq!(v, Some(OsStr::new("fit")));
-        apply_scaling_preference(&mut child, Some(ScalingMode::Stretch), |_| false);
-        assert_eq!(child.get_envs().next().unwrap().1, Some(OsStr::new("fit")));
-        let mut plain = Command::new("not-run");
-        apply_scaling_preference(&mut plain, prefs.scaling, |_| true);
-        assert_eq!(plain.get_envs().count(), 0);
+        apply_profile_to_command_with(&mut child, &intent, &Default::default(), &[], None);
+        assert_eq!(child.get_envs().find(|(k, _)| *k == SCALING_MODE_HINT).unwrap().1, Some(OsStr::new("fit")));
+        let mut explicit = Command::new("not-run");
+        explicit.env_remove(SCALING_MODE_HINT);
+        apply_profile_to_command_with(&mut explicit, &intent, &Default::default(), &[], None);
+        assert_eq!(explicit.get_envs().find(|(k, _)| *k == SCALING_MODE_HINT).unwrap().1, None);
     }
 
     #[test]
