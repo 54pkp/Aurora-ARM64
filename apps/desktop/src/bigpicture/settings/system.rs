@@ -1497,6 +1497,47 @@ fn settings_master_volume_available(
             && node.is_default && node.target.serial > 0 && node.volume.is_some() && node.mute.is_some())
 }
 
+// The observed physical node and its adjustable mixer level are independent
+// facts. Keep the existing operation gates; explain why a visible device is
+// read-only without claiming that it disappeared.
+#[derive(Clone, Copy)]
+struct SettingsMixerReadback {
+    can_adjust: bool,
+    target_known: bool,
+    level_known: bool,
+    mute_known: bool,
+}
+
+impl SettingsMixerReadback {
+    const GRAPH_ONLY: Self = Self {
+        can_adjust: true, target_known: true, level_known: true, mute_known: true,
+    };
+
+    fn managed_ready(self) -> bool {
+        self.can_adjust && self.target_known && self.level_known && self.mute_known
+    }
+
+    fn unavailable_reason(self, node: Option<&SettingsAudioNode>) -> &'static str {
+        let Some(node) = node else { return t!("No verified audio device"); };
+        if node.target.serial == 0 || !self.target_known {
+            steam_system_text("Audio device identity unavailable", "Identité du périphérique audio indisponible",
+                "Identidad del dispositivo de audio no disponible", "Идентификатор аудиоустройства недоступен",
+                "无法核实音频设备标识")
+        } else if node.volume.is_none() || !self.level_known {
+            t!("Audio level unavailable")
+        } else if node.mute.is_none() || !self.mute_known {
+            t!("Mute status unavailable")
+        } else if !self.can_adjust {
+            settings_audio_controls_unavailable()
+        } else { "" }
+    }
+}
+
+fn settings_audio_controls_unavailable() -> &'static str {
+    steam_system_text("Audio controls unavailable", "Commandes audio indisponibles",
+        "Controles de audio no disponibles", "Управление звуком недоступно", "音频控制不可用")
+}
+
 fn settings_managed_audio_busy(bp: &BigPicture) -> bool {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     {
@@ -1546,7 +1587,10 @@ fn audio_gain_row(
         (Some(p), _) => format!("{p}%"),
         _ => t!("Unknown").to_owned(),
     };
-    let note = if enabled { "" } else if !why.is_empty() { why } else { t!("Audio level unavailable") };
+    let note = if enabled { "" } else if !why.is_empty() { why } else {
+        let reason = SettingsMixerReadback::GRAPH_ONLY.unavailable_reason(node);
+        if reason.is_empty() { settings_audio_controls_unavailable() } else { reason }
+    };
     choice(key, title, note, value, !enabled || pct == Some(0), !enabled || pct.is_some_and(|p| p >= max),
         StepAct { menu: None, run: Box::new(move |bp, f, ctx, change| {
             let (Some(target), Some(was), Some(muted)) = (target, pct, mute) else { return; };
@@ -1590,7 +1634,8 @@ fn w40_one_endpoint_default_pin_and_unknown_have_distinct_selection() {
 
 fn audio_device_row(
     key: &'static str, label: &str, kind: SettingsAudioKind,
-    snapshot: Option<&SettingsAudioSnapshot>, ready: bool, why: &str, ticket: Option<AudioTicket>, ceiling: u8,
+    snapshot: Option<&SettingsAudioSnapshot>, ready: bool, why: &str, mixer_reason: &str,
+    ticket: Option<AudioTicket>, ceiling: u8,
 ) -> Row {
     let policy = snapshot.and_then(|s| s.policy.clone());
     let direction = SettingsRoutePolicy::index(kind);
@@ -1641,9 +1686,17 @@ fn audio_device_row(
             if label.is_empty() { t!("Unknown").into() } else { label.clone() }))).collect::<Vec<_>>()).unwrap_or_default();
     let note = if !why.is_empty() { why } else if kind == SettingsAudioKind::Input
         && snapshot.is_some_and(|s| s.captures_idle != Some(true)) { t!("Input selection is unavailable while capture is active or unverified.") }
+        else if current.is_none() { t!("No verified audio device") }
         else if policy.is_none() { steam_system_text("Routing policy is unavailable.", "La politique de routage est indisponible.",
             "La política de enrutamiento no está disponible.", "Режим маршрутизации недоступен.", "无法核实音频路由策略。") }
-        else if !can_route { t!("No verified audio device") } else if matches!(configured, Some(Some(_))) && !can_follow { reset_unavailable } else { "" };
+        else if !can_route {
+            if !current_target.as_ref().is_some_and(|target| policy.as_ref().is_some_and(|p| p.includes(target)))
+                || choices.is_empty() {
+                steam_system_text("Current device routing is unverified.", "Le routage du périphérique actuel n’est pas vérifié.",
+                    "El enrutamiento del dispositivo actual no está verificado.", "Маршрутизация текущего устройства не подтверждена.",
+                    "无法核实当前设备的路由。")
+            } else if !mixer_reason.is_empty() { mixer_reason } else { settings_audio_controls_unavailable() }
+        } else if matches!(configured, Some(Some(_))) && !can_follow { reset_unavailable } else { "" };
     choice(key, label, note, value, true, true,
         keyed_menu_step(menu, selected, move |bp, f, ctx, change| {
             // Left/right only navigates the dropdown. No direct device changes.
@@ -1673,6 +1726,129 @@ fn audio_device_row(
             });
         }),
     )
+}
+
+#[cfg(test)]
+mod w50_audio_node_and_mixer_readback {
+    use super::*;
+
+    fn graph() -> SettingsAudioSnapshot {
+        use serde_json::json;
+        let server = audio_mixer::SettingsAudioServer { cookie: 1, socket_device: 2, socket_inode: 3 };
+        let node = |kind, index, serial, name: &str, label: &str, volume| SettingsAudioNode {
+            target: SettingsAudioTarget { server, kind, index, serial, name: name.into() },
+            label: label.into(), volume: Some(volume), mute: Some(false), is_default: true,
+            active_profile: None, profiles: Vec::new(),
+        };
+        let mut snapshot = SettingsAudioSnapshot {
+            server,
+            nodes: vec![
+                node(SettingsAudioKind::Output, 10, 11, "fixture-out", "Fixture output", 45),
+                node(SettingsAudioKind::Input, 20, 21, "fixture-in", "Fixture input", 73),
+            ],
+            captures_idle: Some(true), policy: None,
+        };
+        // Real policy parser, no backend requests or forged capability.
+        let raw = json!([
+            {"type":"PipeWire:Interface:Core","id":0,"info":{"cookie":501}},
+            {"type":"PipeWire:Interface:Client","id":8,"info":{"props":{"object.serial":30,"application.process.binary":"wireplumber"}}},
+            {"type":"PipeWire:Interface:Metadata","props":{"metadata.name":"default","object.serial":31,"client.id":"8"},
+                "metadata":[{"subject":0,"key":"default.audio.source","value":{"name":"fixture-in"}},
+                    {"subject":0,"key":"default.audio.sink","value":{"name":"fixture-out"}}]},
+            {"type":"PipeWire:Interface:Node","info":{"props":{"node.name":"fixture-in","object.serial":21,"media.class":"Audio/Source"}}},
+            {"type":"PipeWire:Interface:Node","info":{"props":{"node.name":"fixture-out","object.serial":11,"media.class":"Audio/Sink"}}}
+        ]).to_string();
+        snapshot.policy = audio_mixer::settings_route_policy(raw.as_bytes(),
+            "Settings\n └─ Default Configured Devices:", (2,3), &snapshot);
+        assert!(snapshot.policy.is_some());
+        snapshot
+    }
+
+    fn selector(snap: &SettingsAudioSnapshot, kind: SettingsAudioKind, ready: bool, why: &str,
+        mixer: SettingsMixerReadback) -> (String, String, bool) {
+        let row = audio_device_row("fixture-audio-device", "Fixture device", kind, Some(snap),
+            ready, why, mixer.unavailable_reason(snap.current(kind)), None, 100);
+        let Row::Choice { note, value, step, .. } = row else { panic!("expected selector") };
+        (note, value, step.menu.is_some())
+    }
+
+    #[test]
+    fn present_input_with_missing_managed_level_is_read_only_not_absent_and_output_stays_adjustable() {
+        let snap = graph();
+        let missing = SettingsMixerReadback { level_known: false, ..SettingsMixerReadback::GRAPH_ONLY };
+        assert!(!missing.managed_ready());
+        let (note, selected, menu) = selector(&snap, SettingsAudioKind::Input, missing.managed_ready(), "", missing);
+        assert_eq!(note, t!("Audio level unavailable"));
+        assert!(selected.contains("Fixture input"));
+        assert!(!menu);
+        let (note, selected, menu) = selector(&snap, SettingsAudioKind::Output, true, "", SettingsMixerReadback::GRAPH_ONLY);
+        assert!(note.is_empty() && selected.contains("Fixture output") && menu);
+        let full = SettingsMixerReadback::GRAPH_ONLY;
+        assert!(full.managed_ready());
+        let (note, selected, menu) = selector(&snap, SettingsAudioKind::Input, full.managed_ready(), "", full);
+        assert!(note.is_empty() && selected.contains("Fixture input") && menu);
+    }
+
+    #[test]
+    fn missing_level_never_invents_a_slider_fraction_and_known_readback_remains_read_only() {
+        let mut snap = graph();
+        let ctx = egui::Context::default();
+        let missing = SettingsMixerReadback { level_known: false, ..SettingsMixerReadback::GRAPH_ONLY };
+        let input = snap.current(SettingsAudioKind::Input);
+        let row = audio_gain_row(AUDIO_IN_SLIDER, "Fixture gain", input, audio_mixer::MAX_VOLUME_PCT,
+            false, missing.unavailable_reason(input), &ctx, None);
+        let Row::Choice { note, value, at_start, at_end, .. } = row else { panic!("expected slider") };
+        assert_eq!(note, t!("Audio level unavailable"));
+        assert_eq!(value, "73%");
+        assert!(at_start && at_end);
+        let visual = audio_slider_view(&ctx, AUDIO_IN_SLIDER).unwrap();
+        assert_eq!(visual.percent, Some(73));
+        assert!(!visual.enabled);
+
+        snap.nodes[1].volume = None;
+        let input = snap.current(SettingsAudioKind::Input);
+        let row = audio_gain_row(AUDIO_IN_SLIDER, "Fixture gain", input, audio_mixer::MAX_VOLUME_PCT,
+            false, missing.unavailable_reason(input), &ctx, None);
+        let Row::Choice { value, .. } = row else { panic!("expected slider") };
+        assert_eq!(value, t!("Unknown"));
+        let visual = audio_slider_view(&ctx, AUDIO_IN_SLIDER).unwrap();
+        assert_eq!(visual.percent, None);
+        assert!(!visual.enabled && visual.target.is_some());
+    }
+
+    #[test]
+    fn route_reason_keeps_busy_capture_policy_identity_and_absence_distinct() {
+        let mut snap = graph();
+        let good = SettingsMixerReadback::GRAPH_ONLY;
+        let unavailable = SettingsMixerReadback { can_adjust: false, ..good };
+        let (note, value, menu) = selector(&snap, SettingsAudioKind::Input, false, "", unavailable);
+        assert_eq!(note, settings_audio_controls_unavailable());
+        assert!(value.contains("Fixture input") && !menu);
+        let (note, _, menu) = selector(&snap, SettingsAudioKind::Input, false,
+            t!("Applying audio change…"), unavailable);
+        assert_eq!(note, t!("Applying audio change…"));
+        assert!(!menu);
+        for capture in [None, Some(false)] {
+            snap.captures_idle = capture;
+            let (note, value, menu) = selector(&snap, SettingsAudioKind::Input, true, "", good);
+            assert_eq!(note, t!("Input selection is unavailable while capture is active or unverified."));
+            assert!(value.contains("Fixture input") && !menu);
+        }
+        snap.captures_idle = Some(true);
+        let policy = snap.policy.take();
+        let (note, value, menu) = selector(&snap, SettingsAudioKind::Input, true, "", good);
+        assert!(!note.is_empty() && note != t!("No verified audio device"));
+        assert!(value.contains("Fixture input") && !menu);
+        snap.policy = policy;
+        snap.nodes[1].target.serial = 22;
+        let (note, value, menu) = selector(&snap, SettingsAudioKind::Input, true, "", good);
+        assert!(!note.is_empty() && note != t!("No verified audio device"));
+        assert!(value.contains("Fixture input") && !menu);
+        snap.nodes.remove(1);
+        let (note, value, menu) = selector(&snap, SettingsAudioKind::Input, false, "", good);
+        assert_eq!(note, t!("No verified audio device"));
+        assert!(!value.contains("Fixture input") && !menu);
+    }
 }
 
 fn audio_mute_row(node: &SettingsAudioNode, microphone: bool, ready: bool, ticket: Option<AudioTicket>) -> Row {
@@ -1832,23 +2008,38 @@ pub(super) fn audio_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
     );
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let output_ready = ready && settings_master_volume_available(true, output.and_then(|n| n.volume), output);
+    // The input readiness conjunction and output's existing capability gate
+    // are unchanged; explain each independent managed readback separately.
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let input_ready = ready && bp.sys_status.can_set_mic
-        && bp.sys_status.controls.mic_source_id.is_some()
-        && bp.sys_status.controls.mic_muted.is_some()
-        && bp.sys_status.controls.mic_volume_pct.is_some();
+    let output_mixer = SettingsMixerReadback {
+        can_adjust: bp.sys_status.can_set_volume, target_known: true,
+        level_known: bp.sys_status.volume_percent.is_some(), mute_known: true,
+    };
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let input_mixer = SettingsMixerReadback {
+        can_adjust: bp.sys_status.can_set_mic,
+        target_known: bp.sys_status.controls.mic_source_id.is_some(),
+        level_known: bp.sys_status.controls.mic_volume_pct.is_some(),
+        mute_known: bp.sys_status.controls.mic_muted.is_some(),
+    };
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-    let input_ready = ready;
+    let (output_mixer, input_mixer) = (SettingsMixerReadback::GRAPH_ONLY, SettingsMixerReadback::GRAPH_ONLY);
+    let input_ready = ready && input_mixer.managed_ready();
+    let output_reason = output_mixer.unavailable_reason(output);
+    let input_reason = input_mixer.unavailable_reason(input);
+    let gain_reason = |mixer_reason: &'static str| {
+        if busy_or_unavailable.is_empty() { mixer_reason } else { busy_or_unavailable }
+    };
     let prefs = current_settings_audio_prefs(bp, f.app.prefs.ui_nav_sounds);
     let ceiling = prefs.max_safe_volume_pct;
     let mut out = vec![
-        audio_gain_row(AUDIO_OUT_SLIDER, t!("Volume"), output, ceiling.min(100), output_ready, busy_or_unavailable, ctx, ticket),
+        audio_gain_row(AUDIO_OUT_SLIDER, t!("Volume"), output, ceiling.min(100), output_ready, gain_reason(output_reason), ctx, ticket),
         audio_device_row("audio-output-device", steam_system_text("Output device", "Périphérique de sortie",
-            "Dispositivo de salida", "Устройство вывода", "输出设备"), SettingsAudioKind::Output, live, output_ready, busy_or_unavailable, ticket, ceiling),
+            "Dispositivo de salida", "Устройство вывода", "输出设备"), SettingsAudioKind::Output, live, output_ready, busy_or_unavailable, output_reason, ticket, ceiling),
         audio_gain_row(AUDIO_IN_SLIDER, t!("Microphone volume"), input,
-            audio_mixer::MAX_VOLUME_PCT, input_ready, busy_or_unavailable, ctx, ticket),
+            audio_mixer::MAX_VOLUME_PCT, input_ready, gain_reason(input_reason), ctx, ticket),
         audio_device_row("audio-input-source", steam_system_text("Input device", "Périphérique d'entrée",
-            "Dispositivo de entrada", "Устройство ввода", "输入设备"), SettingsAudioKind::Input, live, input_ready, busy_or_unavailable, ticket, ceiling),
+            "Dispositivo de entrada", "Устройство ввода", "输入设备"), SettingsAudioKind::Input, live, input_ready, busy_or_unavailable, input_reason, ticket, ceiling),
         toggle_enabled("audio-ui-sounds", steam_system_text("Enable UI sounds", "Activer les sons de l’interface",
             "Activar sonidos de interfaz", "Включить звуки интерфейса", "启用 UI 音效"), "", prefs.ui_sounds_enabled, !f.app.demo,
             act(|bp, f, ctx| {
