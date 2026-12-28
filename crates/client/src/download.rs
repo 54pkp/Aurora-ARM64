@@ -2009,12 +2009,12 @@ impl FrozenDlcWorker {
 /// The original source is compared under the exact opened writer directory,
 /// never by resolving another drive or using a synthetic InstalledGame row.
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-fn frozen_source_pinned(plan: &FrozenDlcPlan, apps: &Path) -> bool {
+fn frozen_acf_bytes(app_id: AppId, apps: &Path) -> Option<Vec<u8>> {
     use std::io::Read;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     let snapshot = || -> Option<(Vec<u8>, (u64,u64))> {
         let file = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(apps.join(format!("appmanifest_{}.acf", plan.app_id))).ok()?;
+            .open(apps.join(format!("appmanifest_{}.acf", app_id))).ok()?;
         let meta = file.metadata().ok()?;
         if !meta.is_file() || meta.nlink() != 1 || meta.len() > MAX_FROZEN_DLC_ACF { return None; }
         let mut bytes = Vec::new();
@@ -2022,10 +2022,60 @@ fn frozen_source_pinned(plan: &FrozenDlcPlan, apps: &Path) -> bool {
         (u64::try_from(bytes.len()).ok()? <= MAX_FROZEN_DLC_ACF)
             .then_some((bytes, (meta.dev(),meta.ino())))
     };
-    let Some(a) = snapshot() else { return false };
-    std::str::from_utf8(&a.0).is_ok_and(|text|
-        frozen_acf_matches(text, plan.app_id, plan.installed_build, &plan.depot_manifests))
-        && snapshot().is_some_and(|b| a == b)
+    let a=snapshot()?;
+    (snapshot()?==a).then_some(a.0)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn frozen_source_pinned(plan: &FrozenDlcPlan, apps: &Path) -> bool {
+    frozen_acf_bytes(plan.app_id,apps).is_some_and(|bytes| std::str::from_utf8(&bytes).is_ok_and(|text|
+        frozen_acf_matches(text, plan.app_id, plan.installed_build, &plan.depot_manifests)))
+}
+
+/// Directory held from explicit review through the final readback. Keeping the
+/// original FD alive rules out remove/recreate and inode reuse at the same path.
+#[derive(Clone,Debug)]
+pub struct LanguageCopy {
+    #[cfg(all(target_os="linux",target_arch="aarch64"))]
+    _dir: Arc<std::fs::File>,
+    identity: (u64,u64),
+}
+impl PartialEq for LanguageCopy {fn eq(&self,other:&Self)->bool {self.identity==other.identity}}
+impl Eq for LanguageCopy {}
+#[cfg(all(target_os="linux",target_arch="aarch64"))]
+pub fn capture_language_copy(req:&InstallRequest) -> Option<LanguageCopy> {
+    use std::os::unix::fs::MetadataExt;
+    let file=odin::open(req).ok()?.game?;
+    let meta=file.metadata().ok()?;
+    meta.is_dir().then_some(LanguageCopy {_dir:Arc::new(file),identity:(meta.dev(),meta.ino())})
+}
+
+pub(crate) fn content_failure(e:&Failure) -> crate::game_language::ContentPhase {
+    if e.kind==failure::FailureKind::Cancelled {crate::game_language::ContentPhase::Cancelled}
+    else {crate::game_language::ContentPhase::Failed}
+}
+
+/// Reopen the original pinned volume, never a path from a completion notification.
+pub(crate) fn language_mount_current(job:&crate::game_language::ContentBinding, completed:bool) -> bool {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        let p=&job.plan; let req=&p.request;
+        let Ok(place)=odin::open(req) else {return false};
+        use std::os::unix::fs::MetadataExt;
+        let identity=place.game.as_ref().and_then(|dir|dir.metadata().ok()).map(|m|(m.dev(),m.ino()));
+        if job.copy.as_ref().is_none_or(|p|Some(p.identity)!=identity) || job.from.install_dir != req.library.join("steamapps/common").join(&place.folder) {return false;}
+        let Some(bytes)=frozen_acf_bytes(p.app_id,&place.apps) else{return false};
+        let Ok(text)=std::str::from_utf8(&bytes) else{return false};
+        // A pending different UserConfig beta cannot be applied by this language action.
+        if vdf::parse(text).ok().and_then(|v|v.path(&["AppState","UserConfig"])
+            .and_then(|o|o.str("BetaKey")).map(str::to_owned)).filter(|s|!s.is_empty())
+            .as_deref().unwrap_or("public") != req.branch {return false;}
+        let (build,manifests)=if completed {(job.target_build,&p.target_manifests)} else {(p.installed_build,&p.depot_manifests)};
+        frozen_acf_matches(text,p.app_id,build,manifests)
+            && crate::ipc::parse_language_content(p.app_id,&job.from.install_dir,text).is_some_and(|read|job.matches_mount(&read,completed))
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    {let _=(job,completed);false}
 }
 
 impl FrozenDlcPlan {
