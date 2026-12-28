@@ -8423,6 +8423,21 @@ mod tests {
             assert!(!state.composing());
             assert_eq!(state.caret, 3);
             assert_eq!(text, "你好，世界");
+            // Supply the real key-up before a second independent deletion.
+            // egui otherwise treats the next Backspace down as auto-repeat,
+            // which the new preedit-domain lease must (correctly) reject.
+            let release = Event::Key {
+                key: Key::Backspace,
+                physical_key: None,
+                pressed: false,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            };
+            assert!(step(&mut state, &mut text, vec![release], OskInput::default(),
+                1.45 + idx as f64 * 0.1).is_empty());
+            assert!(!state.composing());
+            assert_eq!(state.caret, 3);
+            assert_eq!(text, "你好，世界");
         }
     }
 
@@ -10048,7 +10063,20 @@ mod tests {
         assert!(frame(&mut state, 1.0, vec![], true).is_empty());
         assert!(frame(&mut state, 1.17, vec![arrow.clone()], false).is_empty());
         assert!(!state.launcher_motion_settled && state.last_caps.is_empty());
+        // A press under a disabled owner remains a held key until its
+        // actual up. A later raw down without that up is not a fresh edge.
+        let release = egui::Event::Key {
+            key: egui::Key::ArrowRight, physical_key: None, pressed: false, repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        assert!(frame(&mut state, 1.175, vec![release], false).is_empty());
+        assert!(!state.launcher_motion_settled && state.last_caps.is_empty());
         assert!(frame(&mut state, 1.18, vec![], true).is_empty());
+        // First return chooses a real visible opener; the following neutral
+        // registration witnesses it before a fresh directional edge.
+        assert!(frame(&mut state, 1.185, vec![], true).is_empty());
+        assert!(!state.launcher_motion_settled);
+        assert!(state.focus.current.is_some_and(|id| state.focus.exists(id)));
         let before = state.focus.current;
         assert!(frame(&mut state, 1.19, vec![arrow], true).is_empty());
         assert!(state.launcher_motion_settled);
