@@ -11198,11 +11198,24 @@ mod guide_tests {
             assert_eq!(bp.focus.current, Some(old));
         });
         out.textures_delta.clear();
+        // Arrival retired the previous page. The fallback was chosen by end(),
+        // after its item was painted; it has not been shown as focused yet.
+        let mut out = ctx.run_ui(frame(), |ui| {
+            bp.focus.begin(ui, None, true);
+            let reveal = bp.focus.item(ui, old, old_rect, canvas, Place::Page);
+            assert!(reveal.focused && !reveal.activated);
+            assert!(!bp.focus.end(&[old], tab_id(Tab::Friends)));
+            assert_eq!(bp.page(), Page::Tab(Tab::Friends));
+        });
+        out.textures_delta.clear();
+
+        // A fresh edge after that visible focused frame can open this row once.
         let mut out = ctx.run_ui(frame(), |ui| {
             let painted_page = bp.page();
             let epoch = bp.page_focus_epoch;
             bp.focus.begin(ui, None, true);
             assert!(bp.focus.item(ui, old, old_rect, canvas, Place::Page).activated);
+            assert!(!bp.focus.take_press());
             bp.open(Page::Friend(41), 1.0);
             // The retired list continues painting after opening Friend.
             bp.preferred = Some(old);
