@@ -11340,7 +11340,7 @@ fn steam_help_rows(rows: &mut DrawerRows<'_>, bp: &BigPicture, f: &Frame<'_>, pa
         page_keyboard,
         game_keyboard,
         screenshot_route: hook || wayland,
-        clip_exporter: super::system::recording::cached_clip_export_supported(),
+        clip_exporter: super::show_save30_shortcut(f.app, bp, f.now),
         brightness_control,
     };
     let model = route.model(family, input::swapped_ab(), cfg!(all(target_os = "linux", target_arch = "aarch64")));
