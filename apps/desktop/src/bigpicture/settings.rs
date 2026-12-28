@@ -468,6 +468,7 @@ pub struct SettingsState {
     bt_scan: Option<bluez_manager::BluetoothScanSession>,
     bt_pair_session: Option<std::sync::Arc<bluez_manager::BtPairSession>>,
     bt_pair_modal: Option<BtPairModal>,
+    bt_forget_confirm: Option<system::BtForgetConfirm>,
     /// Wave 23: Live OSK preferences (`$XDG_CONFIG_HOME/aurora/osk_prefs.json`).
     osk_prefs: OskPreferences,
     osk_prefs_loaded: bool,

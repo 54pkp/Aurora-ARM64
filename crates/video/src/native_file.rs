@@ -6,6 +6,8 @@ use std::io::{Read, Seek, SeekFrom};
 use std::sync::{Arc, Mutex, atomic::{AtomicBool, AtomicUsize, AtomicU64, Ordering}};
 use std::time::{Duration, Instant};
 
+mod matroska;
+
 pub const LOCAL_MAX_BYTES: u64 = MAX_MEDIA_BYTES as u64;
 
 const VISIBILITY_LEASE: Duration = Duration::from_millis(900);
@@ -241,7 +243,7 @@ impl Player {
 
 /// Read only a finite exact regular handle. Authorization is over the actual
 /// bytes, not a successful open, format guess, or file name. Parsing/demux
-/// is limited to the existing bounded local MP4 formats.
+/// remains confined to these exact bytes for both MP4 and recorder Matroska.
 fn read_verified(mut source: LocalFile, live: impl Fn() -> bool) -> Result<Vec<u8>, String> {
     source.file.seek(SeekFrom::Start(0)).map_err(|_| "Cannot read recording source")?;
     let mut bytes = Vec::new();
@@ -268,7 +270,11 @@ fn load_file(sh: &Arc<Shared>, source: LocalFile) -> Result<(), String> {
     let control = sh.local.as_ref().ok_or("Missing local playback authorization")?;
     if source.ticket != control.ticket() { return Err("Wrong local playback authorization".into()); }
     let bytes = read_verified(source, || !sh.stopped())?;
-    let movie = mp4::parse_movie(&bytes).map_err(|_| "Unsupported local clip format")?;
+    let movie = if bytes.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) {
+        matroska::parse(&bytes, || !sh.stopped())?
+    } else {
+        mp4::parse_movie(&bytes).map_err(|_| "Unsupported local clip format")?
+    };
     let track = movie.video().filter(|t|
         !t.samples.is_empty() && t.duration > 0 && t.timescale > 0
         && t.width > 0 && t.height > 0 && t.width <= mp4::MAX_DIM && t.height <= mp4::MAX_DIM

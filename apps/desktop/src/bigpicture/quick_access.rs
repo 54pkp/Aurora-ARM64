@@ -5148,7 +5148,16 @@ fn qa_steam_perf_notches(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PerfUnavailableReason { Unknown, ReadOnly, Busy, MissingBackend, Restricted }
+enum PerfUnavailableReason {
+    Unknown,
+    ReadOnly,
+    Busy,
+    MissingBackend,
+    Restricted,
+    ProfileLoading,
+    ManualGpuOff,
+    Native(client::perf_profile::NativePerfPhase),
+}
 
 impl PerfUnavailableReason {
     fn label(self) -> &'static str {
@@ -5158,20 +5167,17 @@ impl PerfUnavailableReason {
             Self::Busy => t!("Busy"),
             Self::MissingBackend => t!("Not implemented"),
             Self::Restricted => t!("Permission denied"),
+            Self::ProfileLoading => t!("Loading…"),
+            Self::ManualGpuOff => t!("Off"),
+            Self::Native(phase) => perf_profile::native_phase_caption(phase),
         }
     }
 }
 
-fn qa_disabled_perf_slider(rows: &mut DrawerRows<'_>, label: &str, ticks: &[&str]) {
-    // Existing unimplemented native scaling mode is distinct from absent GPU readback.
-    let reason = if label == t!("Scaling mode") { PerfUnavailableReason::MissingBackend }
-        else { PerfUnavailableReason::Unknown };
-    qa_disabled_perf_slider_with_reason(rows, label, ticks, reason);
-}
-
 fn qa_disabled_perf_slider_with_reason(rows: &mut DrawerRows<'_>, label: &str, ticks: &[&str],
     unavailable: PerfUnavailableReason) {
-    let rect = steam_qam_field_rect(rows, 76.0);
+    let ticks = (!ticks.is_empty()).then_some(ticks);
+    let rect = steam_qam_field_rect(rows, if ticks.is_some() { 76.0 } else { 64.0 });
     let s = rows.s;
     let palette = SteamSkinPalette::steam_deck_dark();
     let painter = rows.ui.painter();
@@ -5180,7 +5186,7 @@ fn qa_disabled_perf_slider_with_reason(rows: &mut DrawerRows<'_>, label: &str, t
     // Retain the native rail and notches, never a stale saved/effective value.
     // No FOCUS, step, hit registration or motion for this unsupported control.
     let _ = paint_steam_sp_slider_row_with_focus(
-        &disabled, rect, None, Some(ticks), "", "", 0.0, false, s, &palette,
+        &disabled, rect, None, ticks, "", "", 0.0, false, s, &palette,
         QamSliderRail::Standard, None,
     );
     let pad = (16.0 * s).min(rect.width() * 0.16);
@@ -5199,6 +5205,25 @@ fn qa_disabled_perf_slider_with_reason(rows: &mut DrawerRows<'_>, label: &str, t
     paint::line(
         &painter.with_clip_rect(inner), pos2(rect.right() - pad, header), Align2::RIGHT_CENTER,
         reason, font, palette.text_secondary, reason_width,
+    );
+}
+
+fn qa_disabled_perf_choice(rows: &mut DrawerRows<'_>, icon: &str, label: &str, reason: PerfUnavailableReason) {
+    let rect = steam_qam_field_rect(rows, 48.0);
+    let mut painter = rows.ui.painter().with_clip_rect(rows.ui.painter().clip_rect().intersect(rows.clip));
+    painter.set_opacity(rows.ui.opacity() * 0.55);
+    let value = format!("{}  {}  {}", icons::CARET_LEFT, reason.label(), icons::CARET_RIGHT);
+    steam_skin_panels::paint_qam_action_row(&painter, rect, icon, label, &value,
+        false, false, rows.s, &SteamSkinPalette::steam_deck_dark());
+}
+
+fn qa_unread_perf_toggle(rows: &mut DrawerRows<'_>, item: Id, icon: &str, label: &str,
+    reason: PerfUnavailableReason) {
+    let rect = steam_qam_field_rect(rows, 48.0);
+    paint_steam_sp_toggle_row_state(
+        &rows.ui.painter().with_clip_rect(rows.ui.painter().clip_rect().intersect(rows.clip)),
+        rect, item, icon, label, None, false, rows.s, &SteamSkinPalette::steam_deck_dark(),
+        Some(reason.label()), rows.ui.opacity(),
     );
 }
 
@@ -5592,6 +5617,24 @@ fn paint_steam_sp_toggle_row_with_reason(
     reason: Option<&str>,
     opacity: f32,
 ) {
+    paint_steam_sp_toggle_row_state(painter, rect, item, icon, label, Some(on),
+        focused, s, palette, reason, opacity);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_steam_sp_toggle_row_state(
+    painter: &egui::Painter,
+    rect: Rect,
+    item: Id,
+    icon: &str,
+    label: &str,
+    on: Option<bool>,
+    focused: bool,
+    s: f32,
+    palette: &SteamSkinPalette,
+    reason: Option<&str>,
+    opacity: f32,
+) {
     let mut disabled = painter.clone();
     if reason.is_some() {
         disabled.set_opacity(opacity * 0.55);
@@ -5654,7 +5697,12 @@ fn paint_steam_sp_toggle_row_with_reason(
             );
         }
     }
-    primitives::sp_toggle(p, pill, on, focused, if on { 1.0 } else { 0.0 }, pill_s);
+    if let Some(on) = on {
+        primitives::sp_toggle(p, pill, on, focused, if on { 1.0 } else { 0.0 }, pill_s);
+    } else {
+        // Unknown is not Off: keep the switch track without either selected end.
+        p.rect_filled(pill, pill.height() * 0.5, palette.text_secondary.gamma_multiply(0.35));
+    }
 }
 
 #[test]
@@ -5680,7 +5728,8 @@ fn w06_cap_unsupported_perf_widgets_are_painted_without_hover_or_focus_targets()
             };
             qa_disabled_perf_toggle(&mut rows, toggle_id, "", "TDP");
             assert!((rows.y - top - 48.0).abs() < 0.01);
-            qa_disabled_perf_slider(&mut rows, "Scaling mode", &["Auto", "Fit"]);
+            qa_disabled_perf_slider_with_reason(&mut rows, "Scaling mode", &["Auto", "Fit"],
+                PerfUnavailableReason::MissingBackend);
             assert!((rows.y - top - 124.0).abs() < 0.01);
             assert!(!rows.focus.exists(toggle_id));
             assert!(!rows.focus.exists(slider_id));
@@ -5703,6 +5752,18 @@ fn w06_cap_unsupported_perf_widgets_are_painted_without_hover_or_focus_targets()
     assert_eq!(captions.iter().filter(|&&s| s == steam_perf_unavailable_reason()).count(), 1);
     assert_ne!(PerfUnavailableReason::Busy.label(), PerfUnavailableReason::ReadOnly.label());
     assert_ne!(PerfUnavailableReason::Restricted.label(), PerfUnavailableReason::Unknown.label());
+}
+
+#[test]
+fn w25_unavailable_scaling_captions_are_typed_not_inferred_from_the_label() {
+    use client::perf_profile::NativePerfPhase;
+    for phase in [NativePerfPhase::Pending, NativePerfPhase::Delegated, NativePerfPhase::Unavailable] {
+        let label = PerfUnavailableReason::Native(phase).label();
+        assert_eq!(label, perf_profile::native_phase_caption(phase));
+        assert_ne!(label, PerfUnavailableReason::MissingBackend.label());
+    }
+    assert_ne!(PerfUnavailableReason::Native(NativePerfPhase::Pending).label(),
+        PerfUnavailableReason::Native(NativePerfPhase::Delegated).label());
 }
 
 #[test]
