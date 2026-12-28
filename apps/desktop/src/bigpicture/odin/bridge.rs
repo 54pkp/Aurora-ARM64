@@ -66,6 +66,8 @@ enum Event {
     // The guard's ordered socket reader stamps the replay before try_send.
     // Even unknown ownership is delivered as a non-action to release capture.
     Replay(Option<super::super::ReplayQueueStamp>, Option<CaptureEpoch>),
+    // Stamp on the ordered native guard socket before enqueue, not ROOT drain.
+    Screenshot(Option<crate::overlay::shot_route::PadStamp>, Option<CaptureEpoch>),
     Ended,
 }
 
@@ -370,6 +372,8 @@ impl Bridge {
                             continue;
                         } else if code == Key::SaveClip as u8 {
                             Event::Replay(super::super::capture_replay_queue_stamp(), capture.clone())
+                        } else if code == Key::Screenshot as u8 {
+                            Event::Screenshot(crate::overlay::shot_route::capture_pad_stamp(), capture.clone())
                         } else if decode(code, false).is_some() {
                             // A Press follows successful capture on the ordered guard socket.
                             Event::Press(code, capture.clone())
@@ -464,7 +468,8 @@ impl Bridge {
     pub(super) fn next_scoped_press(
         &mut self,
         swap: bool,
-    ) -> std::result::Result<Option<(Press, Option<CaptureEpoch>, Option<super::super::ReplayQueueStamp>)>, ()> {
+    ) -> std::result::Result<Option<(Press, Option<CaptureEpoch>, Option<super::super::ReplayQueueStamp>,
+        Option<crate::overlay::shot_route::PadStamp>)>, ()> {
         loop {
             match self.events.try_recv() {
                 Ok(Event::Ended) => return Err(()),
@@ -476,13 +481,17 @@ impl Bridge {
                 }
                 Ok(Event::Press(code, capture)) if self.reset.accepts() => {
                     self.reset.opening_press(code, capture.as_ref());
-                    return Ok(decode(code, swap).map(|press| (press, capture, None)));
+                    return Ok(decode(code, swap).map(|press| (press, capture, None, None)));
                 }
                 Ok(Event::Replay(queued, capture)) if self.reset.accepts() => {
                     self.reset.opening_press(Key::SaveClip as u8, capture.as_ref());
-                    return Ok(Some((Press::SaveClip, capture, queued)));
+                    return Ok(Some((Press::SaveClip, capture, queued, None)));
                 }
-                Ok(Event::Press(..) | Event::Replay(..)) => continue,
+                Ok(Event::Screenshot(queued, capture)) if self.reset.accepts() => {
+                    self.reset.opening_press(Key::Screenshot as u8, capture.as_ref());
+                    return Ok(Some((Press::Screenshot, capture, None, queued)));
+                }
+                Ok(Event::Press(..) | Event::Replay(..) | Event::Screenshot(..)) => continue,
                 Err(mpsc::TryRecvError::Empty) => return Ok(None),
                 _ => return Err(()),
             }
@@ -492,7 +501,7 @@ impl Bridge {
 
     #[cfg(test)]
     fn next_captured_press(&mut self, swap: bool) -> std::result::Result<Option<(Press, Option<CaptureEpoch>)>, ()> {
-        self.next_scoped_press(swap).map(|result| result.map(|(press, capture, _)| (press, capture)))
+        self.next_scoped_press(swap).map(|result| result.map(|(press, capture, _, _)| (press, capture)))
     }
 
     #[cfg(test)]
@@ -859,17 +868,24 @@ mod tests {
         tx.send(Event::Ready).unwrap();
         tx.send(Event::Replay(Some(old.clone()), None)).unwrap();
         owner.publish(None);
-        tx.send(test_press(Key::Screenshot as u8)).unwrap();
-        let (press, _, stamp) = bridge.next_scoped_press(false).unwrap().unwrap();
+        let shot = crate::overlay::shot_route::synthetic_pad_stamp(Instant::now());
+        tx.send(Event::Screenshot(Some(shot), None)).unwrap();
+        tx.send(test_press(Key::Screenshot as u8)).unwrap(); // unscoped legacy edge
+        let (press, _, stamp, shot_stamp) = bridge.next_scoped_press(false).unwrap().unwrap();
         assert_eq!(press, Press::SaveClip);
         assert_eq!(stamp, Some(old)); // receiver does not rebind to current owner
-        let (press, _, stamp) = bridge.next_scoped_press(false).unwrap().unwrap();
+        assert!(shot_stamp.is_none());
+        let (press, _, stamp, shot_stamp) = bridge.next_scoped_press(false).unwrap().unwrap();
         assert_eq!(press, Press::Screenshot);
-        assert!(stamp.is_none());
+        assert!(stamp.is_none()); // distinct from original replay route
+        assert_eq!(shot_stamp, Some(shot));
+        let (press, _, stamp, shot_stamp) = bridge.next_scoped_press(false).unwrap().unwrap();
+        assert_eq!(press, Press::Screenshot);
+        assert!(stamp.is_none() && shot_stamp.is_none());
         tx.send(Event::Replay(None, None)).unwrap();
-        let (press, _, stamp) = bridge.next_scoped_press(false).unwrap().unwrap();
+        let (press, _, stamp, shot_stamp) = bridge.next_scoped_press(false).unwrap().unwrap();
         assert_eq!(press, Press::SaveClip);
-        assert!(stamp.is_none()); // unscoped edge only drains/releases, no save
+        assert!(stamp.is_none() && shot_stamp.is_none()); // unscoped edge only drains/releases, no save
     }
 
     #[test]
