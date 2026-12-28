@@ -3927,17 +3927,148 @@ fn select_news_event(
     visit.published.as_ref().filter(|event| event.gid == gid).cloned()
 }
 
-fn news_image(ui: &Ui, f: &Frame, left: f32, y: f32, width: f32, url: &str, steam_skin: bool) -> f32 {
-    let s = f.s;
+fn news_image(ui: &Ui, theme: &ui::Theme, s: f32, left: f32, y: f32, width: f32, url: &str, steam_skin: bool) -> f32 {
     let img_r = Rect::from_min_size(pos2(left, y), vec2(width, (width * 0.42).min(360.0 * s)));
     let radius = paint::radius(if steam_skin { 4.0 * s } else { 14.0 * s });
-    if !w::paint_cover(ui, img_r, url, radius) {
-        paint::skeleton(ui, &f.t, img_r, radius);
+    // The same decoder draw supplies the state for this exact image/size.
+    // Don't probe another size, remember a previous article, or retry a
+    // terminal response from this presentation path.
+    match w::paint_cover_state(ui, img_r, url, radius) {
+        w::ImageState::Ready => {}
+        w::ImageState::Loading => paint::skeleton(ui, theme, img_r, radius),
+        w::ImageState::Missing => {
+            let clip = img_r.intersect(ui.clip_rect());
+            if clip.is_positive() {
+                let p = ui.painter().with_clip_rect(clip);
+                let fill = if steam_skin {
+                    super::steam_skin::SpPalette::GREYNEUTRAL_5
+                } else {
+                    theme.surface_hover
+                };
+                p.rect_filled(img_r, radius, fill);
+                // Paint-only terminal status: no link, raw URL, focus target,
+                // input registration, or shift to the surrounding article.
+                paint::line(&p, img_r.center(), Align2::CENTER_CENTER,
+                    t!("Image unavailable"), w::font(15.0 * s), theme.text_dim,
+                    (img_r.width() - 16.0 * s).max(1.0));
+            }
+        }
     }
     if steam_skin {
         ui.painter().rect_stroke(img_r, radius, egui::Stroke::new(1.0, super::steam_skin_views::STEAM_BORDER_SUBTLE), egui::StrokeKind::Inside);
     }
     img_r.bottom() + 26.0 * s
+}
+
+#[cfg(test)]
+#[test]
+fn w34_news_image_terminal_state_is_static_local_and_preserves_article_geometry() {
+    use egui::load::{LoadError, SizeHint, SizedTexture, TextureLoadResult, TextureLoader, TexturePoll};
+    use std::sync::{Arc, Mutex, atomic::{AtomicU8, AtomicUsize, Ordering}};
+
+    const ARTICLE: &str = "https://news-fixture.invalid/active.jpg";
+    const OTHER: &str = "https://news-fixture.invalid/other.jpg";
+    struct Loader {
+        phase: AtomicU8,
+        calls: Mutex<Vec<String>>,
+        forgets: AtomicUsize,
+    }
+    impl TextureLoader for Loader {
+        fn id(&self) -> &str { "w34-news-image-terminal-fixture" }
+        fn load(&self, _: &egui::Context, uri: &str, _: egui::TextureOptions, _: SizeHint) -> TextureLoadResult {
+            self.calls.lock().unwrap().push(uri.to_owned());
+            let base = w::parse_sized(uri).map_or(uri, |(url, ..)| url);
+            if base == OTHER {
+                return Ok(TexturePoll::Ready { texture: SizedTexture::new(
+                    egui::TextureId::User(34_002), vec2(640.0, 480.0)) });
+            }
+            if base != ARTICLE { return Err(LoadError::NotSupported); }
+            match self.phase.load(Ordering::Relaxed) {
+                0 => Ok(TexturePoll::Pending { size: None }),
+                1 => Ok(TexturePoll::Ready { texture: SizedTexture::new(
+                    egui::TextureId::User(34_001), vec2(640.0, 480.0)) }),
+                2 => Err(LoadError::Loading("HTTP 404 fixture not found".into())),
+                3 => Err(LoadError::Loading("HTTP 410 fixture gone".into())),
+                _ => Err(LoadError::NotSupported),
+            }
+        }
+        fn forget(&self, _: &str) { self.forgets.fetch_add(1, Ordering::Relaxed); }
+        fn forget_all(&self) {}
+        fn byte_size(&self) -> usize { 0 }
+    }
+
+    let label = t!("Image unavailable").to_string();
+    let theme = ui::Theme::daylight();
+    let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
+    let texture = |shape: &egui::Shape, id| match shape {
+        egui::Shape::Mesh(m) => m.texture_id == id,
+        egui::Shape::Rect(r) => r.brush.as_ref().is_some_and(|b| b.fill_texture_id == id),
+        _ => false,
+    };
+
+    for (s, width) in [(1.0, 120.0), (1.25, 480.0), (1.5, 900.0), (1.42, 650.0)] {
+        let ctx = egui::Context::default();
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        let loader = Arc::new(Loader { phase: AtomicU8::new(0), calls: Mutex::new(vec![]),
+            forgets: AtomicUsize::new(0) });
+        ctx.add_texture_loader(loader.clone());
+        let left = 28.0;
+        let top = 40.0;
+        let rect = Rect::from_min_size(pos2(left, top), vec2(width, (width * 0.42_f32).min(360.0 * s)));
+        let next = rect.bottom() + 26.0 * s;
+
+        // Both header and a following body image use the real production
+        // painter. Size, next paragraph anchor, and separate image identities
+        // are invariant on pending, ready, 404, 410 and unsupported responses.
+        for (phase, reason, ready) in [(0, false, false), (1, false, true),
+            (2, true, false), (3, true, false), (4, true, false)] {
+            loader.phase.store(phase, Ordering::Relaxed);
+            loader.calls.lock().unwrap().clear();
+            let mut expected = Vec::new();
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                ui.set_clip_rect(screen);
+                let request_size = rect.size() * ui.ctx().pixels_per_point();
+                expected.push(w::sized_url(ARTICLE, request_size, true));
+                expected.push(w::sized_url(OTHER, request_size, true));
+                let y = news_image(ui, &theme, s, left, top, width, ARTICLE, true);
+                assert_eq!(y, next);
+                assert!((news_image(ui, &theme, s, left, y, width, OTHER, true)
+                    - (y + rect.height() + 26.0 * s)).abs() < 0.01);
+            });
+            out.textures_delta.clear();
+            assert_eq!(*loader.calls.lock().unwrap(), expected, "one draw lookup per exact image/size");
+            assert_eq!(out.shapes.iter().any(|c| matches!(&c.shape, egui::Shape::Text(t)
+                if t.galley.job.text == label && rect.contains(t.pos))), reason);
+            assert_eq!(out.shapes.iter().any(|c| texture(&c.shape, egui::TextureId::User(34_001))), ready);
+            if !ready {
+                assert!(out.shapes.iter().any(|c| matches!(&c.shape, egui::Shape::Rect(r)
+                    if r.rect == rect && r.fill != egui::Color32::TRANSPARENT)),
+                    "loading and terminal states both retain the exact painted slot");
+            }
+            assert!(out.shapes.iter().any(|c| texture(&c.shape, egui::TextureId::User(34_002))),
+                "other body image must not inherit the first image's failure");
+            assert_eq!(loader.forgets.load(Ordering::Relaxed), 0, "terminal paint must not retry");
+        }
+
+        // A new article paints only its current image. A late terminal
+        // response for the retired URL cannot acquire a new article slot.
+        loader.phase.store(3, Ordering::Relaxed);
+        loader.calls.lock().unwrap().clear();
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            assert_eq!(news_image(ui, &theme, s, left, top, width, OTHER, true), next);
+            // An empty URL is a known missing image without any load request.
+            assert!((news_image(ui, &theme, s, left, next, width, "", true)
+                - (next + rect.height() + 26.0 * s)).abs() < 0.01);
+        });
+        out.textures_delta.clear();
+        assert_eq!(loader.calls.lock().unwrap().len(), 1);
+        assert!(out.shapes.iter().any(|c| texture(&c.shape, egui::TextureId::User(34_002))));
+        assert!(!out.shapes.iter().any(|c| matches!(&c.shape, egui::Shape::Text(t)
+            if t.galley.job.text == label && rect.contains(t.pos))));
+        let second = rect.translate(vec2(0.0, next - top));
+        assert!(out.shapes.iter().any(|c| matches!(&c.shape, egui::Shape::Text(t)
+            if t.galley.job.text == label && second.contains(t.pos))));
+    }
 }
 
 #[test]
@@ -4493,7 +4624,7 @@ fn news_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
 
     if let Some(url) = event.header.as_deref().and_then(store::html::valid_http_url)
         .or_else(|| event.capsule.as_deref().and_then(store::html::valid_http_url)) {
-        y = news_image(ui, f, left, y, width, &url, steam_skin);
+        y = news_image(ui, &f.t, s, left, y, width, &url, steam_skin);
     }
 
     if event.body.is_empty() && !event.summary.is_empty() {
@@ -4523,7 +4654,7 @@ fn news_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
                 }
                 store::html::Block::Image(url) => {
                     if let Some(url) = store::html::valid_http_url(url) {
-                        y = news_image(ui, f, left, y, width, &url, steam_skin);
+                        y = news_image(ui, &f.t, s, left, y, width, &url, steam_skin);
                     }
                 }
                 store::html::Block::Video(id) => {
