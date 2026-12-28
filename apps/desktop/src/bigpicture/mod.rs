@@ -55,6 +55,7 @@ pub(crate) mod quick_access;
 mod screens;
 pub(crate) use screens::library_search::Query as LibraryQuery;
 pub(crate) mod search_rank;
+pub(super) mod soundtrack;
 mod settings;
 pub(crate) use settings::FamilyReceiptStamp;
 mod shortcuts;
@@ -4289,6 +4290,7 @@ pub(crate) fn sync_managed_game_hud(
 }
 
 pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
+    if soundtrack::observe(app) { ctx.request_repaint_after(std::time::Duration::from_millis(200)); }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     if !app.demo && !app.exiting {
         app.bigpicture.poll_clock_anchor(&app._rt, ctx);
@@ -5331,6 +5333,7 @@ pub(crate) fn fence_recording_inactive(app: &mut SteamApp) {
 /// Process boundary: immediately revoke grants, not just presentation state.
 /// Called for suspend, logout/game changes and exit, including no-draw paths.
 pub(crate) fn revoke_recording_ui(app: &mut SteamApp) {
+    soundtrack::revoke();
     app.bigpicture.power.publish_review_scope(None);
     clear_property_recording_review();
     app.recording_ui.revoke();

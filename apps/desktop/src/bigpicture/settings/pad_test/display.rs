@@ -29,10 +29,35 @@ fn gyro_status_notice(cal: GyroCalUi) -> Option<String> {
     match cal.state {
         CalibrationState::Sampling{collected,target,..} =>
             Some(t!("Keep the controller still · {collected}/{target}",collected=collected,target=target)),
-        CalibrationState::Completed if cal.bias.calibrated =>
+        CalibrationState::Completed if verified_bias_notice(cal).is_some() =>
             Some(t!("Gyro calibrated and verified for this connection.").into()),
+        CalibrationState::Cancelled =>
+            Some(t!("Calibration cancelled. No new bias was applied.").into()),
         _=>None,
     }
+}
+
+// The caller populates this only from current-scope backend readback.
+// A local sample/candidate, missing source, or nonfinite bias is not a result.
+fn verified_bias_notice(cal: GyroCalUi) -> Option<String> {
+    let [bx, by, bz] = cal.bias.offset_deg_s;
+    (cal.bias.calibrated && [bx, by, bz].iter().all(|v| v.is_finite())).then(|| {
+        format!("{} ({bx:+.2}, {by:+.2}, {bz:+.2})", t!("Current gyro bias (°/s)"))
+    })
+}
+
+fn gyro_action_kind(cal: GyroCalUi) -> u8 {
+    if matches!(cal.state, CalibrationState::Sampling{..}) { 0 }
+    else if cal.failure.is_some() || matches!(cal.state, CalibrationState::Cancelled) { 1 }
+    else { 2 }
+}
+
+// Design-space cells between the analog cards (bottom 604) and footer
+// actions (top 632); the same transformed geometry is painted at every DPI.
+fn gyro_notice_cells(at: Pos2, s: f32, bias: bool) -> (Rect, Option<Rect>) {
+    let cell=|x: f32,w: f32| Rect::from_center_size(at+vec2(x,618.)*s,vec2(w,26.)*s);
+    if bias { (cell(399.,710.),Some(cell(1000.,472.))) }
+    else { (cell(640.,1192.),None) }
 }
 
 #[cfg(test)]
@@ -50,6 +75,16 @@ fn w39_calibration_notice_does_not_mistake_rejected_candidate_for_success() {
     assert!(gyro_status_notice(ui).is_none()); // local state alone is not readback
     ui.bias=prior;
     assert_eq!(gyro_status_notice(ui).as_deref(),Some(t!("Gyro calibrated and verified for this connection.")));
+    ui.bias.offset_deg_s[1]=f32::NAN;
+    assert!(gyro_status_notice(ui).is_none());
+    assert!(verified_bias_notice(ui).is_none());
+    ui.bias=prior;
+    ui.state=CalibrationState::Cancelled;
+    assert_eq!(gyro_status_notice(ui).as_deref(),Some(t!("Calibration cancelled. No new bias was applied.")));
+    assert!(verified_bias_notice(ui).is_some()); // prior actual readback is retained
+    assert_eq!(gyro_action_kind(ui),1);
+    ui.state=CalibrationState::Idle;
+    assert_eq!(gyro_action_kind(ui),2);
 }
 
 #[derive(Clone, Copy)]
@@ -806,34 +841,18 @@ fn draw(
             d.buttons(view);
             d.motion(pad, live, &view.motion_reason, c);
         }
-        if let Some(cal_ui) = gyro {
-            match cal_ui.state {
-                CalibrationState::Sampling { collected, target, .. } => {
-                    let bar = d.box_at(640., 590., 360., 14.);
-                    let bar_rad = if steam_skin { CornerRadius::same(4) } else { paint::radius(6. * s) };
-                    d.p.rect_filled(bar, bar_rad, d.bg_color());
-                    let frac = cal_ui.progress.clamp(0.0, 1.0);
-                    if frac > 0.0 {
-                        d.p.rect_filled(
-                            Rect::from_min_size(bar.min, vec2(bar.width() * frac, bar.height())),
-                            bar_rad,
-                            accent_col,
-                        );
-                    }
-                    let status = format!("{} ({collected}/{target})", t!("Calibrating…"));
-                    d.center(640., 590., 350., &status, text_col, 13.);
-                }
-                _ if cal_ui.can_calibrate => {
-                    if cal_ui.bias.calibrated {
-                        let [bx, by, bz] = cal_ui.bias.offset_deg_s;
-                        let bias_txt = format!("Bias ({bx:+.2}, {by:+.2}, {bz:+.2})");
-                        d.center(640., 590., 350., &bias_txt, dim_col, 13.);
-                    }
-                    let action=if cal_ui.failure.is_some(){t!("Retry")}else{t!("Calibrate Gyro Zero-Drift")};
-                    calibrate_clicked = d.action(ui, "calibrate-gyro-drift", 0,
-                        action, !leaving);
-                }
-                _ => {}
+        if let Some(cal_ui) = gyro
+            && matches!(cal_ui.state, CalibrationState::Sampling { .. }) {
+            let bar = d.box_at(640., 590., 360., 14.);
+            let bar_rad = if steam_skin { CornerRadius::same(4) } else { paint::radius(6. * s) };
+            d.p.rect_filled(bar, bar_rad, d.bg_color());
+            let frac = if cal_ui.progress.is_finite() { cal_ui.progress.clamp(0.0, 1.0) } else { 0.0 };
+            if frac > 0.0 {
+                d.p.rect_filled(
+                    Rect::from_min_size(bar.min, vec2(bar.width() * frac, bar.height())),
+                    bar_rad,
+                    accent_col,
+                );
             }
         }
     } else {
@@ -844,8 +863,29 @@ fn draw(
         };
         d.center(640., 356., 1160., message, text_col, 27.);
     }
-    // Use the full footer width for a potentially long localized reason.
-    // Keep the existing compact progress count inside its small gauge.
+    // Hold the same action ID and screen position while sampling, awaiting
+    // input, or showing a failure. Requiring a new touch witness when the
+    // action meaning changes prevents an old Calibrate tap clicking Retry.
+    if let Some(cal_ui) = gyro
+        && (pad.has_gyro || cal_ui.can_calibrate || cal_ui.failure.is_some()
+            || matches!(cal_ui.state, CalibrationState::Sampling { .. })) {
+        let kind=gyro_action_kind(cal_ui);
+        let action=match kind {
+            0 => t!("Calibrating…"),
+            1 => t!("Retry"),
+            _ => t!("Calibrate Gyro Zero-Drift"),
+        };
+        let gyro_canvas=Canvas {
+            p:d.p,t:d.t,steam_skin:d.steam_skin,at:d.at,s:d.s,text_scale:d.text_scale,
+            touch_scope:d.touch_scope.with((kind,cal_ui.failure.map(|reason| match reason {
+                super::MotionFailure::Lost => 0u8,
+                super::MotionFailure::TimedOut => 1,
+                super::MotionFailure::Rejected => 2,
+            }))),
+        };
+        calibrate_clicked=gyro_canvas.action(ui,"calibrate-gyro-drift",0,action,
+            kind!=0 && cal_ui.can_calibrate && !leaving && view.live.is_some());
+    }
     let gyro_notice=gyro.and_then(gyro_status_notice);
     let notice = if leaving {
         t!("Release the controls and center the sticks to return.")
@@ -853,12 +893,23 @@ fn draw(
         t!("Read-only")
     } else if let Some(status)=gyro_notice.as_deref() {
         status
+    } else if gyro.is_some_and(|cal|pad.has_gyro && !cal.can_calibrate) {
+        t!("Waiting for live motion input")
     } else if c.nintendo_layout {
         t!("Showing input before Nintendo button remapping.")
     } else {
         t!("A dot marks each button you have pressed. No settings will change.")
     };
-    d.text(44., 619., 1192., Align2::LEFT_CENTER, notice, dim_col, 16.);
+    if gyro.is_some() && detail.is_none() && (pad.has_gyro || gyro_notice.is_some()) {
+        let bias=if leaving {None} else {gyro.and_then(verified_bias_notice)};
+        let (message_rect,bias_rect)=gyro_notice_cells(d.at,d.s,bias.is_some());
+        d.label_box(message_rect,Align2::LEFT_CENTER,notice,dim_col,16.);
+        if let Some((bias_rect,bias))=bias_rect.zip(bias.as_deref()) {
+            d.label_box(bias_rect,Align2::CENTER_CENTER,bias,dim_col,16.);
+        }
+    } else {
+        d.text(44., 619., 1192., Align2::LEFT_CENTER, notice, dim_col, 16.);
+    }
     let (receipt, can_probe) = controls.map(|a| (a.receipt, a.can_probe))
         .unwrap_or((super::ProbeReceipt::NoEndpoint, false));
     let probe_label = format!("Y · {}", t!("Test vibration"));
@@ -927,6 +978,44 @@ mod tests {
                     assert!(rects[i + 1..].iter().all(|other| !rect.intersects(*other)));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn w44_gyro_retry_remains_the_same_visible_slot_during_sampling_and_readback() {
+        let screen=Rect::from_min_size(Pos2::ZERO,vec2(720.,480.));
+        let pad=Device {id:"gyro-fixture".into(),name:"Synthetic pad".into(),backend:"SDL3",
+            vendor:1,product:2,has_gyro:true};
+        let view=View {live:Some(LiveInput {has_motion:true,..Default::default()}),..Default::default()};
+        let mut controls=TestControls {
+            gyro:Some(GyroCalUi {state:CalibrationState::Idle,progress:0.,failure:None,
+                bias:GyroBias {calibrated:true,offset_deg_s:[0.1,0.2,0.3]},can_calibrate:true}),
+            can_probe:false,probe_count:0,probe_interval_ms:None,receipt:super::super::ProbeReceipt::NoEndpoint,
+        };
+        let ctx=test_context();
+        let mut prior=None;
+        for (state,failure,can_calibrate) in [
+            (CalibrationState::Idle,None,true),
+            (CalibrationState::Sampling{collected:3,target:120,rejected_spikes:0},None,true),
+            (CalibrationState::Cancelled,Some(super::super::MotionFailure::TimedOut),false),
+            (CalibrationState::Cancelled,Some(super::super::MotionFailure::TimedOut),true),
+        ] {
+            let cal=controls.gyro.as_mut().unwrap();
+            cal.state=state;cal.failure=failure;cal.can_calibrate=can_calibrate;
+            let mut out=ctx.run_ui(RawInput {screen_rect:Some(screen),..Default::default()},|ui|{
+                assert_eq!(draw_with_gyro(ui,&Theme::default(),1.5,&pad,&view,PadCalibration::default(),
+                    false,false,Some(controls)),(false,false,false));
+                let (_,at,s)=visual_canvas(ui.max_rect(),ui.clip_rect()).unwrap();
+                let (status,bias)=gyro_notice_cells(at,s,true);
+                let bias=bias.unwrap();
+                assert!(screen.contains_rect(status) && screen.contains_rect(bias));
+                assert!(!status.intersects(bias));
+            });
+            out.textures_delta.clear();
+            let rect=ctx.read_response(Id::unique("calibrate-gyro-drift")).unwrap().rect;
+            assert!(screen.contains_rect(rect));
+            if let Some(prior)=prior { assert_eq!(rect,prior); }
+            prior=Some(rect);
         }
     }
 

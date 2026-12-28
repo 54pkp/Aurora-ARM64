@@ -27,17 +27,27 @@ fn current_group(state: &State, group: u64) -> Option<&model::ChatGroup> {
     state.chat_groups.get(&group).filter(|g| g.id == group)
 }
 
+pub(super) fn current_group_display_name(state: &State, group: u64) -> Option<String> {
+    let group = current_group(state, group)?;
+    let name = super::chat_history::sanitize_display_text(&state.group_display_name(group));
+    (!name.trim().is_empty()).then_some(name)
+}
+
 pub(super) fn rooms(state: &State, group: u64) -> Vec<Room> {
     current_group(state, group).map_or_else(Vec::new, visible_rooms)
 }
 
 // Naming a live room uses the very same membership/ambiguity check as
 // granting an action. Display names (even identical ones) never select a room.
-pub(super) fn current_room(state: &State, group: u64, room: u64) -> Option<&model::ChatRoomChannel> {
+pub(super) fn unique_channel(group: &model::ChatGroup, room: u64) -> Option<&model::ChatRoomChannel> {
     if room == 0 { return None; }
-    let mut matches = current_group(state, group)?.rooms.iter().filter(|r| r.id == room);
+    let mut matches = group.rooms.iter().filter(|r| r.id == room);
     let candidate = matches.next()?;
-    (candidate.voice_allowed && matches.next().is_none()).then_some(candidate)
+    matches.next().is_none().then_some(candidate)
+}
+
+pub(super) fn current_room(state: &State, group: u64, room: u64) -> Option<&model::ChatRoomChannel> {
+    unique_channel(current_group(state, group)?, room).filter(|channel| channel.voice_allowed)
 }
 
 pub(super) fn has_unique_room(state: &State, group: u64, room: u64) -> bool {
@@ -78,17 +88,21 @@ mod tests {
         state.steam_id = 76561197960265829;
         state.chat_groups.insert(1, ChatGroup {
             id: 1,
+            name: "Long synthetic group name".into(),
             rooms: vec![ChatRoomChannel { id: 8, voice_allowed: true, ..Default::default() }],
             ..Default::default()
         });
         state.voice_session_scope = Some(VoiceSessionScope { account: state.steam_id, epoch: 8 });
         assert!(super::rooms(&state, 1).is_empty(), "a cached offline group is not admissible");
+        assert_eq!(super::current_group_display_name(&state, 1), None);
         state.link = client::Link::Online;
         assert_eq!(super::rooms(&state, 1)[0].id, 8);
+        assert_eq!(super::current_group_display_name(&state, 1).as_deref(), Some("Long synthetic group name"));
         assert!(super::rooms(&state, 0).is_empty());
 
         state.voice_session_scope = Some(VoiceSessionScope { account: state.steam_id + 1, epoch: 8 });
         assert!(super::rooms(&state, 1).is_empty());
+        assert_eq!(super::current_group_display_name(&state, 1), None);
         state.voice_session_scope = Some(VoiceSessionScope { account: state.steam_id, epoch: 0 });
         assert!(super::rooms(&state, 1).is_empty());
         state.voice_session_scope = Some(VoiceSessionScope { account: state.steam_id, epoch: 9 });

@@ -995,12 +995,21 @@ impl RunningCardScope {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct RunningPaneScroll {
+    scope:RunningCardScope,
+    child:View,
+    pos:f32,
+    target:f32,
+}
+
 pub struct Menu {
     force_quit_pad_confirm: bool,
     native_pad_hold: Option<NativePadHold>,
     native_pad_poisoned: bool,
     lifecycle_stamp: Option<(u64, u64, u64)>,
     running_origin: Option<RunningCardScope>,
+    running_pane_scroll: Option<RunningPaneScroll>,
     running_recorder: RunningRecorder,
     running_notes: Option<RunningNotesEditor>,
     stop_review: Option<StopReview>,
@@ -1065,6 +1074,7 @@ impl Menu {
             native_pad_hold: None,
             native_pad_poisoned: false,
             running_origin: None,
+            running_pane_scroll: None,
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             game_windows: RunningWindowMenu::default(),
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1144,6 +1154,19 @@ impl Menu {
     }
 
     fn set_view(&mut self, view: View) {
+        // Internal child actions only borrow the running-pane scroll. Preserve
+        // it for the same account/login/app/playing revision and exact child;
+        // never use it after a new game or an unrelated parent takes ownership.
+        let saved=self.running_pane_scroll.take();
+        let restore=saved.filter(|bookmark|self.running_origin==Some(bookmark.scope)
+            && self.view==bookmark.child && view==View::RunningGame(bookmark.scope.app));
+        self.running_pane_scroll=self.running_origin.and_then(|scope|{
+            if self.view==View::RunningGame(scope.app)
+                && matches!(view,View::RunningNotes(id)|View::RunningRecording(id)|View::ConfirmStop(id) if id==scope.app)
+                && self.scroll.pos.is_finite()&&self.scroll.target.is_finite()&&self.scroll.pos>=0.0&&self.scroll.target>=0.0
+            {Some(RunningPaneScroll{scope,child:view,pos:self.scroll.pos,target:self.scroll.target})}
+            else {saved.filter(|bookmark|bookmark.scope==scope&&self.view==view&&view==bookmark.child)}
+        });
         self.stop_review = None;
         let wait_pointer_up = self.wait_pointer_up | self.scroll.cancel_drawer_gesture();
         self.cancel_native_pad();
@@ -1183,6 +1206,12 @@ impl Menu {
         self.focus = Focus::default();
         self.focus.current = Some(view.default_item());
         self.scroll = Scroller::default();
+        if let Some(bookmark)=restore {
+            self.scroll.pos=bookmark.pos;
+            self.scroll.target=bookmark.target;
+            // Next active draw clamps to the newly measured pane and reveals
+            // the restored exact opener; no prior gesture/press is retained.
+        }
         self.dir = None;
         self.press = false;
         self.stick = 0.0;
@@ -2475,6 +2504,34 @@ fn w38_running_child_return_distinguishes_the_direct_pop_from_new_navigation() {
     }
     state.launch_epoch += 1;
     assert!(!origin.signed_scope_current(&state));
+}
+
+#[cfg(test)]
+#[test]
+fn w45_running_child_back_preserves_only_exact_pane_scroll_and_opener() {
+    let mut state=client::State::default();
+    state.steam_id=101;state.launch_epoch=7;state.playing=Some(42);state.playing_revision=12;
+    let scope=RunningCardScope::current(&state,42).unwrap();
+    for (child,row) in [(View::RunningNotes(42),menu_id("running-notes")),
+        (View::RunningRecording(42),menu_id("running-recording")),(View::ConfirmStop(42),menu_id("stop"))]{
+        let mut m=Menu::restored_running_card(1.0,scope,row,None);
+        m.cancelled=false;
+        m.scroll.pos=180.0;m.scroll.target=200.0;
+        m.set_view(child);
+        assert_eq!((m.scroll.pos,m.scroll.target),(0.0,0.0));
+        m.scroll.pos=33.0;m.scroll.target=40.0;m.press=true;
+        assert!(m.leave_to_parent());
+        assert_eq!(m.view,View::RunningGame(42));
+        assert_eq!(m.focus.current,Some(row));
+        assert_eq!((m.scroll.pos,m.scroll.target),(180.0,200.0));
+        assert!(!m.press&&m.running_pane_scroll.is_none());
+        m.set_view(child);
+        let mut replaced=state.clone();replaced.playing_revision+=1;
+        assert!(m.retire_stale_running_card(&replaced,true));
+        assert_eq!(m.view,View::Main);
+        assert!(m.running_pane_scroll.is_none());
+        assert_eq!((m.scroll.pos,m.scroll.target),(0.0,0.0));
+    }
 }
 
 #[cfg(test)]

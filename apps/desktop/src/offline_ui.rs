@@ -626,6 +626,55 @@ fn offline_preference_for_event(state: &client::State, login: &LoginForm, e: &Ev
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LinkFeedback {
+    Lost,
+    Restored,
+}
+
+impl LinkFeedback {
+    fn labels(self, lang: i18n::Lang) -> (&'static str, &'static str) {
+        let (title, body) = match self {
+            Self::Lost => ("Connection to Steam lost", "Reconnecting… Your games keep running."),
+            Self::Restored => ("Back online", "Connected to Steam again."),
+        };
+        (i18n::tr_for_language(lang, title), i18n::tr_for_language(lang, body))
+    }
+}
+
+fn link_kind_changed(before: Link, next: Link) -> bool {
+    std::mem::discriminant(&before) != std::mem::discriminant(&next)
+}
+
+fn link_feedback(before: Link, next: Link, authenticated: bool) -> Option<LinkFeedback> {
+    if !authenticated {
+        return None;
+    }
+    match (before, next) {
+        (Link::Online, Link::Reconnecting { .. }) => Some(LinkFeedback::Lost),
+        (Link::Offline | Link::Reconnecting { .. }, Link::Online) => Some(LinkFeedback::Restored),
+        _ => None,
+    }
+}
+
+fn retire_link_feedback(toasts: &mut Vec<crate::app::Toast>) {
+    // Only these two feedback messages are produced by the link observer.
+    // Match their full translated pairs, including a language changed while a toast
+    // is still visible. Leave other feedback and Steam/chat previews alone.
+    let current = i18n::language();
+    toasts.retain(|toast| {
+        !toast.is_feedback() || ![LinkFeedback::Lost, LinkFeedback::Restored]
+            .into_iter()
+            .any(|notice| {
+                let matches = |lang| {
+                    let (title, body) = notice.labels(lang);
+                    toast.title == title && toast.body == body
+                };
+                matches(current) || i18n::Lang::ALL.into_iter().any(matches)
+            })
+    });
+}
+
 /// Called for every engine event, before the state snapshot changes.
 pub fn on_event(app: &mut SteamApp, e: &Event, now: f64) {
     if !app.demo && let Some(offline) = offline_preference_for_event(&app.state, &app.login, e) {
@@ -637,6 +686,7 @@ pub fn on_event(app: &mut SteamApp, e: &Event, now: f64) {
         | Event::LoginCancelled | Event::LoginFailed(_) | Event::ConnectionError { .. })
     {
         crate::bigpicture::pin_modal::retire_session(&mut app.bigpicture);
+        retire_link_feedback(&mut app.toasts);
     }
     bind_cloud_event(app, e);
     match e {
@@ -692,25 +742,31 @@ pub fn on_event(app: &mut SteamApp, e: &Event, now: f64) {
         Event::LoggedIn { .. } => app.login.retire_recovery_card(),
         Event::Link(link) => {
             let before = app.state.link;
-            match link {
-                Link::Offline => {}
+            let authenticated = !app.demo && !app.login.cancelling
+                && app.login.signing_in.is_none() && !app.login.loading_offline
+                && session_owner(&app.state).is_some();
+            if link_kind_changed(before, *link) {
+                retire_link_feedback(&mut app.toasts);
+            }
+            let feedback = link_feedback(before, *link, authenticated);
+            let quiet = match link {
                 Link::Online => {
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                    let quiet_wake = app.note_resume_link_online();
+                    { app.note_resume_link_online() }
                     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-                    let quiet_wake = false;
-                    if !quiet_wake && before != Link::Online && app.state.phase == client::state::Phase::LoggedIn {
-                        app.toast(now, t!("Back online"), t!("Connected to Steam again."));
-                    }
+                    { false }
                 }
                 Link::Reconnecting { .. } if before == Link::Online => {
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                    if app.suppress_resume_reconnecting_toast() {
-                        return;
-                    }
-                    app.toast(now, t!("Connection to Steam lost"), t!("Reconnecting… Your games keep running."));
+                    { app.suppress_resume_reconnecting_toast() }
+                    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                    { false }
                 }
-                Link::Reconnecting { .. } => {}
+                _ => false,
+            };
+            if !quiet && let Some(feedback) = feedback {
+                let (title, body) = feedback.labels(i18n::language());
+                app.toast(now, title, body);
             }
         }
         Event::CloudSkipped { app_id } => {
@@ -764,10 +820,69 @@ pub(crate) fn friends_offline_notice_text(link: Link) -> Option<&'static str> {
     }
 }
 
-pub(crate) fn downloads_offline_notice_text(online: bool) -> Option<&'static str> {
-    (!online).then(|| {
-        t!("Downloads are paused while you're offline. They continue once you're back online.")
-    })
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SteamSurfaceStatus {
+    Online,
+    OfflineMode,
+    Reconnecting,
+    Connecting,
+    NotConnected,
+}
+
+impl SteamSurfaceStatus {
+    fn from_app(app: &SteamApp) -> Self {
+        Self::from_state(&app.state, &app.login, app.demo)
+    }
+
+    fn from_state(state: &client::State, login: &LoginForm, demo: bool) -> Self {
+        use client::state::Phase;
+        // A selected cached sign-in is not authenticated yet and does not
+        // connect to Steam. A pending switch must not borrow the old link.
+        if login.cancelling || login.loading_offline {
+            return Self::NotConnected;
+        }
+        if login.signing_in.is_some() {
+            return Self::Connecting;
+        }
+        // Link::Online is also the initial/reset default. A link alone is
+        // not a session, and an offline snapshot without a login is not a
+        // current user. Keep the existing isolated demo projection only.
+        if session_owner(state).is_some() || (demo && state.phase == Phase::LoggedIn) {
+            return match state.link {
+                Link::Online => Self::Online,
+                Link::Offline => Self::OfflineMode,
+                Link::Reconnecting { .. } => Self::Reconnecting,
+            };
+        }
+        if state.phase == Phase::Connecting {
+            Self::Connecting
+        } else {
+            Self::NotConnected
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Online => t!("Connected to Steam"),
+            Self::OfflineMode => t!("Steam offline"),
+            Self::Reconnecting => t!("Reconnecting to Steam…"),
+            Self::Connecting => t!("Connecting to Steam…"),
+            Self::NotConnected => t!("Not connected"),
+        }
+    }
+
+    fn offline_controls(self) -> bool {
+        matches!(self, Self::OfflineMode | Self::Reconnecting)
+    }
+
+    fn download_notice(self) -> Option<&'static str> {
+        // A transport observation does not prove a specific job paused or
+        // that a previously user-paused job will resume.
+        match self {
+            Self::OfflineMode | Self::Reconnecting | Self::Connecting => Some(self.label()),
+            Self::Online | Self::NotConnected => None,
+        }
+    }
 }
 
 pub(crate) fn offline_playtime_tooltip(
@@ -881,10 +996,10 @@ fn live_link_ui_scope(app: &SteamApp) -> Option<LinkUiScope> {
 /// Clicking it tries to connect now.
 pub fn badge(app: &mut SteamApp, ui: &mut Ui, t: &Theme) {
     let link = app.state.link;
-    let (icon, text, color) = match link {
-        Link::Online => return,
-        Link::Offline => (icons::PLUGS, t!("Offline"), t.away),
-        Link::Reconnecting { .. } => (icons::REFRESH, t!("Reconnecting…"), t.text_dim),
+    let (icon, text, color) = match SteamSurfaceStatus::from_app(app) {
+        SteamSurfaceStatus::OfflineMode => (icons::PLUGS, t!("Offline"), t.away),
+        SteamSurfaceStatus::Reconnecting => (icons::REFRESH, t!("Reconnecting…"), t.text_dim),
+        _ => return,
     };
     let scope = live_link_ui_scope(app);
     let galley = ui.painter().layout_no_wrap(format!("{icon}  {text}"), w::font_semibold(12.5), color);
@@ -916,6 +1031,12 @@ pub fn account_items(app: &mut SteamApp, ui: &mut Ui, t: &Theme) {
     let item = |ui: &mut Ui, icon: &str, label: &str, color: Color32| {
         w::menu_item_tinted(ui, t, icon, label, (color != t.text).then_some(color)).clicked()
     };
+    let status = SteamSurfaceStatus::from_app(app);
+    if matches!(status, SteamSurfaceStatus::NotConnected | SteamSurfaceStatus::Connecting) {
+        ui.label(w::text(status.label(), 12.5, t.text_dim));
+        ui.separator();
+        return;
+    }
     let scope = live_link_ui_scope(app);
     let (go_online, go_offline) = ui.push_id(("steam-link-account", scope), |ui| {
         ui.add_enabled_ui(scope.is_some(), |ui| match app.state.link {
@@ -937,27 +1058,38 @@ pub fn account_items(app: &mut SteamApp, ui: &mut Ui, t: &Theme) {
     ui.separator();
 }
 
-/// A page that needs Steam, while offline: "You're offline" instead.
-/// Returns true when it drew the page.
+/// Explain why a Steam-only page is unavailable. The Library link is a
+/// browsing route, not proof that any installed game can currently launch.
 pub fn page(app: &mut SteamApp, ui: &mut Ui, page: &str) -> bool {
-    if app.state.online() || !needs_steam(page) {
+    let status = SteamSurfaceStatus::from_app(app);
+    if status == SteamSurfaceStatus::Online || !needs_steam(page) {
         return false;
     }
     let t = app.prefs.theme.clone();
-    let reconnecting = matches!(app.state.link, Link::Reconnecting { .. });
     ui.vertical_centered(|ui| {
         ui.add_space(110.0);
         ui.label(w::text(icons::PLUGS, 52.0, t.text_faint));
         ui.add_space(10.0);
-        ui.label(w::text_bold(if reconnecting { t!("Reconnecting to Steam…") } else { t!("You're offline") }, 22.0, t.text));
+        let title = if status == SteamSurfaceStatus::OfflineMode {
+            t!("You're offline")
+        } else {
+            status.label()
+        };
+        ui.label(w::text_bold(title, 22.0, t.text));
         ui.add_space(4.0);
         ui.label(w::text(t!("This page needs a connection to Steam."), 14.0, t.text_dim));
-        ui.label(w::text(t!("Your library and installed games still work."), 14.0, t.text_dim));
+        if !status.offline_controls() {
+            return;
+        }
         ui.add_space(18.0);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 10.0;
             ui.add_space(clamp_finite_space((ui.available_width() - 340.0) / 2.0));
-            let label = if reconnecting { t!("Try again now") } else { t!("Go online") };
+            let label = if status == SteamSurfaceStatus::Reconnecting {
+                t!("Try again now")
+            } else {
+                t!("Go online")
+            };
             let scope = live_link_ui_scope(app);
             let clicked = ui.push_id(("steam-link-page", page, scope), |ui| {
                 ui.add_enabled_ui(scope.is_some(), |ui| {
@@ -1011,14 +1143,21 @@ fn notice(ui: &mut Ui, t: &Theme, text: &str) {
 
 /// Friends while offline: their status is unknown.
 pub fn friends_notice(app: &SteamApp, ui: &mut Ui, t: &Theme) {
-    if let Some(text) = friends_offline_notice_text(app.state.link) {
+    let status = SteamSurfaceStatus::from_app(app);
+    let text = match status {
+        SteamSurfaceStatus::OfflineMode | SteamSurfaceStatus::Reconnecting =>
+            friends_offline_notice_text(app.state.link),
+        SteamSurfaceStatus::Connecting => Some(status.label()),
+        _ => None,
+    };
+    if let Some(text) = text {
         notice(ui, t, text);
     }
 }
 
 /// Downloads wait for the connection.
 pub fn downloads_notice(app: &SteamApp, ui: &mut Ui, t: &Theme) {
-    if let Some(text) = downloads_offline_notice_text(app.state.online()) {
+    if let Some(text) = SteamSurfaceStatus::from_app(app).download_notice() {
         egui::Frame::new().inner_margin(Margin { left: 24, right: 24, top: 16, bottom: 0 }).show(ui, |ui| {
             notice(ui, t, text);
         });
@@ -1027,8 +1166,10 @@ pub fn downloads_notice(app: &SteamApp, ui: &mut Ui, t: &Theme) {
 
 /// In the status bar, next to "Downloads".
 pub fn status_note(app: &SteamApp, ui: &mut Ui, t: &Theme) {
-    if !app.state.online() {
-        ui.label(w::text(t!("· paused while offline"), 12.5, t.away));
+    let status = SteamSurfaceStatus::from_app(app);
+    if let Some(text) = status.download_notice() {
+        let color = if status == SteamSurfaceStatus::OfflineMode { t.away } else { t.text_dim };
+        ui.label(w::text(format!("· {text}"), 12.5, color));
     }
 }
 
@@ -1489,13 +1630,75 @@ mod offline_hygiene_tests {
     }
 
     #[test]
+    fn w45_link_notice_retires_opposite_feedback_but_not_local_or_chat_feedback() {
+        let retry = |retry_in| Link::Reconnecting { attempt: 1, retry_in };
+        assert_eq!(link_feedback(Link::Online, retry(6), false), None);
+        assert_eq!(link_feedback(Link::Online, retry(6), true), Some(LinkFeedback::Lost));
+        assert!(!link_kind_changed(retry(6), retry(5)));
+        assert_eq!(link_feedback(retry(6), retry(5), true), None);
+        assert!(link_kind_changed(retry(5), Link::Online));
+        assert_eq!(link_feedback(retry(5), Link::Online, true), Some(LinkFeedback::Restored));
+        assert_eq!(link_feedback(Link::Online, Link::Offline, true), None);
+
+        // Check exact pairs independently of the language when the newest event is handled.
+        let (lost_title, lost_body) = LinkFeedback::Lost.labels(i18n::Lang::Russian);
+        let (restored_title, restored_body) = LinkFeedback::Restored.labels(i18n::Lang::Spanish);
+        let mut toasts = vec![
+            crate::app::Toast::feedback_for_test(lost_title, lost_body, 5.0),
+            crate::app::Toast::feedback_for_test(restored_title, restored_body, 6.0),
+            crate::app::Toast::feedback_for_test(lost_title, "local receipt", 6.0),
+            crate::app::Toast::chat_for_test(lost_title, lost_body, 6.0),
+        ];
+        retire_link_feedback(&mut toasts);
+        assert_eq!(toasts.len(), 2);
+        assert_eq!(toasts[0].body, "local receipt");
+        assert!(!toasts[1].is_feedback());
+    }
+
+    #[test]
+    fn w45_offline_readout_needs_current_session_and_clears_on_recovery_or_switch() {
+        use SteamSurfaceStatus::*;
+        let mut state = client::State::default();
+        let mut form = LoginForm::default();
+        let status = |state: &client::State, form: &LoginForm| {
+            SteamSurfaceStatus::from_state(state, form, false)
+        };
+        assert_eq!(state.link, Link::Online);
+        assert_eq!(status(&state, &form), NotConnected);
+        state.apply(&Event::Connecting);
+        assert_eq!(status(&state, &form), Connecting);
+        form.loading_offline = true;
+        assert_eq!(status(&state, &form), NotConnected);
+        form.loading_offline = false;
+        state.apply(&Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+        assert_eq!(status(&state, &form), Online);
+        state.apply(&Event::Link(Link::Offline));
+        assert_eq!(status(&state, &form), OfflineMode);
+        let retry = Link::Reconnecting { attempt: 2, retry_in: 3 };
+        state.apply(&Event::Link(retry));
+        assert_eq!(status(&state, &form), Reconnecting);
+        assert_ne!(OfflineMode.download_notice(), Reconnecting.download_notice());
+        form.signing_in = Some("new-fixture".into());
+        assert_eq!(status(&state, &form), Connecting);
+        form.signing_in = None;
+        state.apply(&Event::Link(Link::Online));
+        assert_eq!(status(&state, &form), Online);
+        assert_eq!(status(&state, &form).download_notice(), None);
+        state.apply(&Event::LoggedOut { reason: "fixture".into() });
+        state.apply(&Event::Link(retry));
+        assert_eq!(status(&state, &form), NotConnected);
+        assert!(!status(&state, &form).offline_controls());
+    }
+
+    #[test]
     fn offline_notices_and_playtime_tooltips_are_localized_and_bounded() {
         assert_eq!(default_connection_choice(), ConnectionChoice::Back);
         assert_eq!(friends_offline_notice_text(Link::Online), None);
         assert!(friends_offline_notice_text(Link::Offline).is_some());
         assert!(friends_offline_notice_text(Link::Reconnecting { attempt: 1, retry_in: 3 }).is_some());
-        assert_eq!(downloads_offline_notice_text(true), None);
-        assert!(downloads_offline_notice_text(false).is_some());
+        assert_eq!(SteamSurfaceStatus::Online.download_notice(), None);
+        assert!(SteamSurfaceStatus::OfflineMode.download_notice().is_some());
+        assert!(SteamSurfaceStatus::Reconnecting.download_notice().is_some());
 
         assert_eq!(offline_playtime_tooltip(59, 0, true), None);
         assert_eq!(offline_playtime_tooltip(120, 30, true), None);
