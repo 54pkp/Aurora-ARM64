@@ -1682,9 +1682,12 @@ mod w40_library_filter_tests {
         drawer.bind_scope(original.filter_scope.unwrap());
         let draw = |m: &LibraryModel, drawer: &mut LibraryFilterDrawerState| {
             let mut output = (None, false);
-            let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true, ..Default::default() }, |ui| {
+            let mut frame = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true, ..Default::default() }, |ui| {
                 output = draw_centered_live(drawer, ui, screen, 1.0, m);
             });
+            // No backend in the source/route fixture; explicitly retire the
+            // texture deltas after drawing the actual controls.
+            frame.textures_delta.clear();
             output
         };
         assert_eq!(draw(&original, &mut drawer), (None, false));
@@ -1741,7 +1744,7 @@ mod w40_library_filter_tests {
         let mut focus = Focus::default();
         let mut draw = |now, row, controller_a, events| {
             let mut did = false;
-            let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(now), events,
+            let mut frame = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(now), events,
                 focused: true, ..Default::default() }, |ui| {
                 let pass_zero = ui.ctx().current_pass_index() == 0;
                 if pass_zero {
@@ -1755,6 +1758,7 @@ mod w40_library_filter_tests {
                 if pass_zero { did = activate; }
                 focus.end(&[id], id);
             });
+            frame.textures_delta.clear();
             did
         };
         assert!(!draw(1.0, row, false, vec![]));
