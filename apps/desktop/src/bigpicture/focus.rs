@@ -1704,6 +1704,49 @@ mod tests {
     }
 
     #[test]
+    fn w46_new_page_fallback_needs_focused_reveal_then_a_fresh_confirm() {
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 240.0));
+        let visible = Rect::from_min_size(egui::pos2(24.0, 36.0), egui::vec2(180.0, 42.0));
+        let clipped = visible.translate(egui::vec2(0.0, 300.0));
+        let row = Id::new("w46-route-fallback");
+        let other = Id::new("w46-missing-fallback");
+
+        for place in [Place::Page, Place::Bar] {
+            let ctx = egui::Context::default();
+            let raw = || egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+            let mut focus = Focus::default();
+            focus.clear_page_geometry();
+            // The real page registers before end() chooses its initial focus.
+            ctx.run_ui(raw(), |ui| {
+                focus.begin(ui, None, true);
+                let hit = focus.item(ui, row, visible, screen, place);
+                assert!(!hit.activated && !hit.focused);
+                assert!(focus.end(&[row], other));
+                assert_eq!(focus.current, Some(row));
+            }).textures_delta.clear();
+
+            // Registration while clipped cannot reveal the fallback. Its first
+            // visible focused paint only reveals, even with a simultaneous A.
+            // Nor can that A leak into the next frame without a fresh edge.
+            for (rect, press, activates) in [
+                (clipped, true, false),
+                (visible, true, false),
+                (visible, false, false),
+                (visible, true, true),
+            ] {
+                ctx.run_ui(raw(), |ui| {
+                    focus.begin(ui, None, press);
+                    let hit = focus.item(ui, row, rect, screen, place);
+                    assert!(hit.focused);
+                    assert_eq!(hit.activated, activates);
+                    assert!(!focus.take_press());
+                    assert!(!focus.end(&[row], other));
+                }).textures_delta.clear();
+            }
+        }
+    }
+
+    #[test]
     fn w38_controller_direction_retires_competing_pointer_contact_through_release() {
         let ctx=egui::Context::default();
         let screen=Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(320.0,240.0));
