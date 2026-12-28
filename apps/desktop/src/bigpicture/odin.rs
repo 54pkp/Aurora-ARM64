@@ -2,7 +2,7 @@
 //! background UI. The Wayland/EGL worker owns neither Steam state nor inputs
 //! outside the short-lived layer. An SDL background event alone never grants
 //! us ownership of the buttons that still belong to the game.
-use super::{BigPicture, Device, Frame, Page, PictureSurface, Playback, Press, SteamApp, Tab, input, menu, qa_state, quick_access};
+use super::{BigPicture, Device, Frame, Page, PictureSurface, Playback, Press, SteamApp, Tab, input, menu, nav_sound, qa_state, quick_access};
 use crate::odin_layer::{self, TextRequestKey, Host, KeyboardTarget, Message};
 use egui::{Context, Pos2, Rect, Vec2, ViewportId};
 use extensions::Action;
@@ -784,6 +784,8 @@ struct Drawer {
     // Fence text drafts to the same account *and* game launch, even on a
     // rapid restart with the same AppID and window title.
     keyboard_owner: Option<KeyboardOwner>,
+    sound_owner: Option<(qa_state::LayerEpoch, Playback)>,
+    keyboard_open_sound: bool,
     // Single-flight, on this drawer's private non-pooled keyboard worker.
     pending_commit_draft: Option<RecoverableGameDraft>,
     commit_waiting: bool,
@@ -930,7 +932,10 @@ impl Drawer {
     }
 
     fn take_warm(&mut self) -> Option<WarmLayer> {
-        if let Some(rt)=&self.runtime {clear_qam_configure_generation(&rt.ctx);}
+        if let Some(rt)=&self.runtime {
+            clear_qam_configure_generation(&rt.ctx);
+            nav_sound::clear_input_policy(&rt.ctx);
+        }
         self.runtime.take()
     }
 
@@ -940,7 +945,12 @@ impl Drawer {
         self.keys.retain(|p| *p != Press::A);
     }
     fn revoke_input(&mut self) {
-        if let Some(rt)=&self.runtime {clear_qam_configure_generation(&rt.ctx);}
+        if let Some(rt)=&self.runtime {
+            clear_qam_configure_generation(&rt.ctx);
+            nav_sound::clear_input_policy(&rt.ctx);
+        }
+        self.sound_owner = None;
+        self.keyboard_open_sound = false;
         self.input_epoch=0;
         self.cancel_native_pad();
         drop(self.sheet.quick_access.take());
@@ -1124,9 +1134,6 @@ impl Drawer {
         let floating = (req.floating && req.rect.is_some()).then(|| req.key());
         let keyboard = owner.map(|owner| KeyboardTarget { owner, floating });
         let mut drawer = Self::open(main, app, Press::ToggleOsk, keyboard, false, bridge_owned, &mut warm_pool)?;
-        if owner.is_none() {
-            super::nav_sound::play(super::nav_sound::Cue::Confirm, app.prefs.ui_nav_sounds);
-        }
         drawer.bind_steamworks_editor(req, Self::keyboard_epoch(app));
         Ok(drawer)
     }
@@ -1138,6 +1145,7 @@ impl Drawer {
         // its first frame. The authenticated request is the opening action.
         self.keys.clear();
         self.keyboard_owner = Some(owner);
+        self.keyboard_open_sound = true;
         self.editor = Some(game_keyboard::Editor::for_steamworks(req));
     }
 
@@ -1178,6 +1186,7 @@ impl Drawer {
                     }
                 }
                 clear_qam_configure_generation(&cached.ctx);
+                nav_sound::clear_input_policy(&cached.ctx);
                 if !cached.host.show(trace) {
                     return None;
                 }
@@ -1240,9 +1249,8 @@ impl Drawer {
                 }
             }
         };
-        if keyboard.is_some() {
-            super::nav_sound::play(super::nav_sound::Cue::Confirm, app.prefs.ui_nav_sounds);
-        }
+        // No audio permission here: this constructor can run while update()
+        // has temporarily moved the real ROOT out of app.
         Ok(Self {
             runtime: Some(runtime),
             warm,
@@ -1276,6 +1284,8 @@ impl Drawer {
             qa_qam: Default::default(),
             keyboard_focus: None,
             keyboard_owner: keyboard.map(|_| Self::keyboard_epoch(app)),
+            sound_owner: None,
+            keyboard_open_sound: keyboard.is_some(),
             pending_commit_draft: None,
             commit_waiting: false,
             commit_refused: false,
@@ -1288,6 +1298,13 @@ impl Drawer {
             last_label: None,
             damage: damage::Damage::default(),
         })
+    }
+
+    fn bind_sound_owner(&mut self, root: &BigPicture, app: &SteamApp) {
+        let (owner, logged_in, _) = Self::keyboard_epoch(app);
+        self.sound_owner = (root.active && !app.demo && !app.exiting && logged_in
+            && owner != 0 && root.playback != Playback::Idle)
+            .then(|| (qa_state::LayerEpoch::of(&app.state), root.playback));
     }
 
     fn keyboard_epoch(app: &SteamApp) -> (model::SteamId, bool, u64) {
@@ -1352,6 +1369,7 @@ impl Drawer {
                     self.events.push(egui::Event::PointerButton {pos:egui::pos2(-100.0,-100.0),
                         button:egui::PointerButton::Primary,pressed:false,modifiers:egui::Modifiers::NONE});
                     if let Some(rt)=&self.runtime {
+                        nav_sound::clear_input_policy(&rt.ctx);
                         rt.ctx.data_mut(|d|d.insert_temp(qam_epoch_id(),epoch));
                         super::publish_qam_configure_generation(&rt.ctx,Some(epoch));
                     }
@@ -1581,6 +1599,18 @@ impl Drawer {
         vp.focused = Some(true);
         // The root can keep receiving compositor frames while a layer is up.
         // Share the control worker but never share page stacks or egui ids.
+        let sound_front = !probe && root.active && !app.demo && !app.exiting
+            && !root.pin_modal_open() && !root.is_lock_screen_active()
+            && self.input_epoch != 0 && self.keyboard_focus != Some(false)
+            && self.sound_owner == Some((qa_epoch, root.playback))
+            && match root.playback {
+                Playback::Idle => false,
+                Playback::Steam(id) => app.state.playing == Some(id),
+                _ => true,
+            };
+        let drawer_focus = self.keyboard_focus == Some(true)
+            || self.navigation.as_ref().is_some_and(odin_layer::Navigation::granted)
+            || self.bridge_capture.as_ref().is_some_and(CaptureEpoch::is_live);
         let bp = &mut *self.sheet;
         bp.chat_input_blocked = self.keyboard_focus == Some(false);
         std::mem::swap(&mut bp.system, &mut root.system);
@@ -1616,7 +1646,22 @@ impl Drawer {
                 rect
             });
             let qa_front = bp.active && bp.playback != Playback::Idle && self.keyboard_focus != Some(false);
+            // This is the real ROOT SystemMonitor temporarily in the sheet,
+            // not the default bp or app.bigpicture shell. Get the current
+            // snapshot before either a key handler or the OSK can play.
+            if bp.surface != PictureSurface::Pages {
+                bp.sys_status = bp.system.snapshot(sound_front || bp.quick_access.is_some(), Some(ui.ctx()));
+            }
             if let Some(editor) = &mut self.editor {
+                let editor_owned = sound_front && self.keyboard_owner == Some(owner)
+                    && editor.qa_public_keys();
+                let policy = nav_sound::set_input_policy(ui.ctx(),
+                    drawer_sound_policy(bp.nav_sound_policy(app), editor_owned));
+                // One opening event, not a cue on the next redraw when an
+                // initially private, waiting, or unowned field becomes ready.
+                if std::mem::take(&mut self.keyboard_open_sound) && self.keys.is_empty() {
+                    nav_sound::play_with_policy(nav_sound::Cue::Confirm, policy);
+                }
                 if let Some(qa) = &mut bp.quick_access {
                     qa.capture_receipt_text(ui.ctx(), None);
                 }
@@ -1632,6 +1677,10 @@ impl Drawer {
                 return;
             }
             if bp.surface == PictureSurface::Pages {
+                // The normal page frame acquires its own same-pass policy.
+                // A drawer that lost authority must never lend it its old one.
+                let _mute = (!sound_front || !drawer_focus)
+                    .then(|| nav_sound::mute_input_scope(ui.ctx()));
                 let painted = (qa_front && qa_state::LayerLabels::enabled(ui.ctx())).then(|| qa_state::page_witness(bp));
                 bp.queued.append(&mut self.keys);
                 // A drawer can vanish without a final frame. Keep the session's
@@ -1662,6 +1711,10 @@ impl Drawer {
                 qa.capture_receipt_text(ui.ctx(), receipt_owner);
                 qa.owns_web_text(ui.ctx(), receipt_owner)
             });
+            let owned = sound_front && drawer_focus && !web_owns_enter
+                && !bp.pin_modal_open() && !bp.is_lock_screen_active();
+            let source = drawer_sound_policy(bp.nav_sound_policy(app), owned);
+            let policy = nav_sound::set_input_policy(ui.ctx(), source);
             let physical = if web_owns_enter {
                 input::keyboard_for_web_draft(ui.ctx())
             } else {
@@ -1672,7 +1725,8 @@ impl Drawer {
             if let Some((_, from_keyboard)) = presses.last() {
                 bp.device = if *from_keyboard { Device::Keyboard } else { Device::Pad };
             }
-            let sound_enabled = app.prefs.ui_nav_sounds;
+            let mut open_cued = false;
+            let mut tab_cued = false;
             let instant_menus = super::paint::is_reduced_motion_ctx(ui.ctx()) || merged_rm;
             let was_open = bp.menu.is_some() || bp.quick_access.is_some();
             for (press, keyboard) in presses {
@@ -1689,7 +1743,7 @@ impl Drawer {
                 };
                 match press {
                     Press::Guide | Press::Start if bp.menu.is_none() => {
-                        super::nav_sound::play(super::nav_sound::Cue::Confirm, sound_enabled);
+                        play_drawer_cue_once(&mut open_cued, nav_sound::Cue::Confirm, policy, nav_sound::play_with_policy);
                         bp.open_menu(opened);
                     }
                     Press::QuickAccess if bp.quick_access.is_none() => {
@@ -1697,31 +1751,31 @@ impl Drawer {
                             // This is the root monitor swapped into the sheet above.
                             bp.system.prime_drawer_levels(ui.ctx());
                         }
-                        super::nav_sound::play(super::nav_sound::Cue::Confirm, sound_enabled);
+                        play_drawer_cue_once(&mut open_cued, nav_sound::Cue::Confirm, policy, nav_sound::play_with_policy);
                         bp.open_quick_access(ui.ctx(), quick_access::Section::System, opened);
                     }
                     _ if bp.menu.is_some() => {
                         // Guide toggles this in-game layer. Never exit Big
                         // Picture or switch sessions from a repeated Guide.
                         let key = if press == Press::Guide { Press::B } else { press };
-                        if let Some(cue) = nav_cue_for_press(key) {
-                            super::nav_sound::play(cue, sound_enabled);
-                        }
                         if let Some(m) = &mut bp.menu {
-                            m.input(&[(key, keyboard)], now);
+                            // Menu owns the accepted edge and its local mute.
+                            m.input_for_frame(&[(key, keyboard)], now, policy);
                         }
                     }
                     _ => {
-                        if let Some(cue) = nav_cue_for_press(press) {
-                            super::nav_sound::play(cue, sound_enabled);
-                        }
                         if let Some(qa) = &mut bp.quick_access {
+                            let before = qa.section;
                             qa.input(&[(press, keyboard)], now);
+                            // Body controls own their accepted A/Back/focus
+                            // sound. Only a real rail switch needs our cue.
+                            if qa.section != before {
+                                play_drawer_cue_once(&mut tab_cued, nav_sound::Cue::TabSwitch, policy, nav_sound::play_with_policy);
+                            }
                         }
                     }
                 }
             }
-            bp.sys_status = bp.system.snapshot(bp.quick_access.is_some(), Some(ui.ctx()));
             let s = bp.compute_scale(ui.ctx(), screen, view_multiplier);
             // The native layout uses this actual scale. Consumption occurs
             // only after its real QAM/Guide painter is done in this same pass.
@@ -1817,8 +1871,9 @@ impl Drawer {
                         app.prefs.hide_chat_previews, footer, corner, occupied, critical_rect, steam, merged_rm);
                 }
             } else if was_open {
+                // Never sound a second Back on a later animation/layout pass.
                 self.drawer_opened_at = None;
-                super::nav_sound::play(super::nav_sound::Cue::Back, sound_enabled);
+                nav_sound::clear_input_policy(ui.ctx());
             }
             if bp.surface == PictureSurface::Pages {
                 // A drawer opened a tab, chat, settings or another page.
@@ -2671,7 +2726,8 @@ pub(crate) fn open_game_keyboard_for_request(
         }
     }
     match Drawer::open_steamworks_keyboard(main, app, req, bridge_owned) {
-        Ok(drawer) => {
+        Ok(mut drawer) => {
+            drawer.bind_sound_owner(&app.bigpicture, app);
             if bridge_owned
                 && let Some(bridge) = &mut app.bigpicture.odin.controller
             {
@@ -3283,6 +3339,7 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
             };
             match Drawer::open(main, app, key, keyboard.map(|owner| KeyboardTarget { owner, floating: None }), probe, from_bridge, &mut layer.warm) {
                 Ok(mut drawer) => {
+                    drawer.bind_sound_owner(&bp, app);
                     drawer.claim_open_bridge(layer.controller.as_mut(), acquire_drawer_bridge);
                     eprintln!("aurora-layer: drawer opened kind={key:?} bridge={} from_bridge={from_bridge}", drawer.bridge_owned);
                     if let Some(rt) = drawer.runtime.as_ref() {
@@ -3396,7 +3453,10 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
                 Drawer::open(main, app, Press::ToggleOsk, Some(KeyboardTarget { owner, floating: None }), probe, owned, &mut layer.warm)
             }) {
                 Ok(mut next) => {
-                    if let Some(keyboard) = &mut next { layer.recover_hotkey(keyboard); }
+                    if let Some(keyboard) = &mut next {
+                        keyboard.bind_sound_owner(&bp, app);
+                        layer.recover_hotkey(keyboard);
+                    }
                     layer.drawer = next;
                 }
                 Err(e) => eprintln!("aurora-layer: failed to switch from menu to keyboard: {e}"),
@@ -3537,15 +3597,20 @@ fn drawer_open_timestamp(now: f64, instant_menus: bool) -> f64 {
     }
 }
 
-fn nav_cue_for_press(press: Press) -> Option<super::nav_sound::Cue> {
-    use super::nav_sound::Cue;
-    match press {
-        Press::Move(_) => Some(Cue::FocusMove),
-        Press::A => Some(Cue::Confirm),
-        Press::B => Some(Cue::Back),
-        Press::Lb | Press::Rb | Press::Lt | Press::Rt => Some(Cue::TabSwitch),
-        Press::Guide | Press::Start | Press::QuickAccess => Some(Cue::Confirm),
-        _ => None,
+fn drawer_sound_policy(policy: nav_sound::PlaybackPolicy, owned: bool) -> nav_sound::PlaybackPolicy {
+    // A default/unavailable worker is not evidence that the speaker is
+    // unmuted; avoid PlaybackPolicy's generic unknown-volume default here.
+    if owned && policy.volume_percent.is_some() { policy } else { nav_sound::PlaybackPolicy::SILENT }
+}
+
+fn play_drawer_cue_once(
+    used: &mut bool,
+    cue: nav_sound::Cue,
+    policy: nav_sound::PlaybackPolicy,
+    enqueue: impl FnOnce(nav_sound::Cue, nav_sound::PlaybackPolicy) -> bool,
+) {
+    if !std::mem::replace(used, true) && policy.allows_playback() {
+        enqueue(cue, policy);
     }
 }
 
@@ -4144,19 +4209,82 @@ mod tests {
     }
 
     #[test]
-    fn drawer_open_timestamp_respects_instant_menus_and_nav_cues() {
+    fn drawer_open_timestamp_respects_instant_menus() {
         let now = 12.5_f64;
         assert_eq!(drawer_open_timestamp(now, false), now);
         let snapped = drawer_open_timestamp(now, true);
         assert!(now - snapped >= 1.0);
+    }
 
-        assert_eq!(
-            nav_cue_for_press(Press::Move(super::super::focus::Dir::Down)),
-            Some(super::super::nav_sound::Cue::FocusMove)
-        );
-        assert_eq!(nav_cue_for_press(Press::A), Some(super::super::nav_sound::Cue::Confirm));
-        assert_eq!(nav_cue_for_press(Press::B), Some(super::super::nav_sound::Cue::Back));
-        assert_eq!(nav_cue_for_press(Press::Rb), Some(super::super::nav_sound::Cue::TabSwitch));
+    fn w19_audible_drawer_policy() -> nav_sound::PlaybackPolicy {
+        nav_sound::PlaybackPolicy {
+            ui_nav_sounds: true, do_not_disturb: false, system_muted: false, volume_percent: Some(35),
+        }
+    }
+
+    #[test]
+    fn w19_odin_nav_audio_blocks_every_individual_gate_before_enqueue() {
+        use nav_sound::Cue;
+        let enabled = w19_audible_drawer_policy();
+        let cases = [
+            (nav_sound::PlaybackPolicy { ui_nav_sounds: false, ..enabled }, true),
+            (nav_sound::PlaybackPolicy { do_not_disturb: true, ..enabled }, true),
+            (nav_sound::PlaybackPolicy { system_muted: true, ..enabled }, true),
+            (nav_sound::PlaybackPolicy { volume_percent: Some(0), ..enabled }, true),
+            (nav_sound::PlaybackPolicy { volume_percent: None, ..enabled }, true),
+            (enabled, false),
+        ];
+        for (source, owned) in cases {
+            let mut used = false;
+            let policy = drawer_sound_policy(source, owned);
+            for cue in [Cue::Confirm, Cue::Back, Cue::TabSwitch] {
+                play_drawer_cue_once(&mut used, cue, policy, |_, _| panic!("unowned or quiet cue enqueued"));
+                used = false;
+            }
+        }
+    }
+
+    #[test]
+    fn w19_odin_nav_audio_open_and_rail_cues_do_not_duplicate_or_replay() {
+        use nav_sound::Cue;
+        let policy = drawer_sound_policy(w19_audible_drawer_policy(), true);
+        let mut opened = false;
+        let mut switched = false;
+        let mut queued = Vec::new();
+        let mut fake_enqueue = |cue, current| {
+            assert_eq!(current, policy);
+            queued.push(cue);
+            true
+        };
+        for _ in 0..2 {
+            play_drawer_cue_once(&mut opened, Cue::Confirm, policy, &mut fake_enqueue);
+            play_drawer_cue_once(&mut switched, Cue::TabSwitch, policy, &mut fake_enqueue);
+        }
+        assert_eq!(queued, vec![Cue::Confirm, Cue::TabSwitch]);
+
+        let mut went_private = false;
+        play_drawer_cue_once(&mut went_private, Cue::Confirm, nav_sound::PlaybackPolicy::SILENT, |_, _| false);
+        play_drawer_cue_once(&mut went_private, Cue::Confirm, policy, |_, _| panic!("old opening replayed"));
+    }
+
+    #[test]
+    fn w19_odin_nav_audio_independent_context_has_no_old_permission() {
+        let root = Context::default();
+        let drawer = Context::default();
+        let enabled = w19_audible_drawer_policy();
+        let _ = root.run_ui(egui::RawInput::default(), |ui| {
+            nav_sound::set_input_policy(ui.ctx(), enabled);
+            assert_eq!(nav_sound::input_policy(ui.ctx()), enabled);
+            let _ = drawer.run_ui(egui::RawInput::default(), |drawer_ui| {
+                let ctx = drawer_ui.ctx();
+                assert_eq!(nav_sound::input_policy(ctx), nav_sound::PlaybackPolicy::SILENT);
+                let mute = nav_sound::mute_input_scope(ctx);
+                assert_eq!(nav_sound::set_input_policy(ctx, enabled), nav_sound::PlaybackPolicy::SILENT);
+                drop(mute);
+                assert_eq!(nav_sound::input_policy(ctx), nav_sound::PlaybackPolicy::SILENT);
+            });
+            assert_eq!(nav_sound::input_policy(ui.ctx()), enabled);
+        });
     }
 
     #[test]
@@ -4383,6 +4511,8 @@ mod tests {
             qa_qam: Default::default(),
             keyboard_focus: None,
             keyboard_owner: None,
+            sound_owner: None,
+            keyboard_open_sound: false,
             pending_commit_draft: None,
             commit_waiting: false,
             commit_refused: false,

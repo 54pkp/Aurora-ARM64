@@ -443,6 +443,7 @@ fn stalled_qr_and_saved_token_cancel_without_consuming_the_next_accounts_result(
 
 fn show_inner(bp: &mut BigPicture, app: &mut SteamApp, ui: &mut Ui) {
     let ctx = ui.ctx().clone();
+    let _nav_frame = nav_sound::input_frame(&ctx);
     bp.sync_skin_with_ctx(&ctx);
     let steam_skin = bp.is_steam_skin();
     let t = if steam_skin {
@@ -637,8 +638,11 @@ fn show_inner(bp: &mut BigPicture, app: &mut SteamApp, ui: &mut Ui) {
         }
     }
 
+    let nav_sounds = nav_sound::set_input_policy(
+        &ctx, bp.nav_sound_policy(app).with_local_enabled(super::handoff::focused(&ctx)),
+    );
+    let _owned_cues = nav_sound::mute_generic_focus_cues(&ctx);
     let presses = bp.drain_pad_and_keys(&ctx, typing);
-    let nav_sounds = bp.nav_sound_policy(app);
     // Under SteamGameMode (`SteamHeaderGroup::Hidden`), Exit Big Picture lives in `.BasicFooter` (`Start`).
     if steam_skin && !app.login.bp_osk_open && presses.iter().any(|(p, _)| *p == Press::Start) {
         nav_sound::play_with_policy(Cue::Back, nav_sounds);
@@ -931,6 +935,12 @@ fn show_inner(bp: &mut BigPicture, app: &mut SteamApp, ui: &mut Ui) {
             t!("Continue")
         };
         bp.osk.hover_haptics = f.app.prefs.osk_touchpad_haptics;
+        // Account text may use the normal policy; don't emit cues for secrets.
+        let _ = nav_sound::set_input_policy(
+            &ctx, nav_sounds.with_local_enabled(
+                screen_kind == LoginScreen::Form && f.app.login.osk_field == Some(LoginField::Account),
+            ),
+        );
         for action in osk::draw_overlay(&mut bp.osk, ui, &t, s, screen, now, go_label, osk_input) {
             ctx.request_repaint();
             bp.osk.queue_function_key(action);
@@ -1180,7 +1190,7 @@ fn pill_btn(
             f.s,
         );
         if hit.activated {
-            nav_sound::play_with_policy(Cue::Confirm, bp.nav_sound_policy(f.app));
+            nav_sound::play_input_cue(ui.ctx(), Cue::Confirm, ui.is_enabled() && ui.is_visible());
         }
         return hit.activated;
     }
@@ -1190,7 +1200,7 @@ fn pill_btn(
         bp.focus.ring_around(shown, shown.height() / 2.0);
     }
     if hit.activated {
-        nav_sound::play_with_policy(Cue::Confirm, bp.nav_sound_policy(f.app));
+        nav_sound::play_input_cue(ui.ctx(), Cue::Confirm, ui.is_enabled() && ui.is_visible());
     }
     hit.activated
 }
@@ -1213,7 +1223,7 @@ fn compact_btn(
         };
         let hit = zoo::zoo_focus_button(ui, &mut bp.focus, id, rect, f.view, icon, label, idle, false, true, f.s);
         if hit.activated {
-            nav_sound::play_with_policy(Cue::Confirm, bp.nav_sound_policy(f.app));
+            nav_sound::play_input_cue(ui.ctx(), Cue::Confirm, ui.is_enabled() && ui.is_visible());
         }
         return hit.activated;
     }
@@ -1242,7 +1252,7 @@ fn compact_btn(
         bp.focus.ring_around(shown, r);
     }
     if hit.activated {
-        nav_sound::play_with_policy(Cue::Confirm, bp.nav_sound_policy(f.app));
+        nav_sound::play_input_cue(ui.ctx(), Cue::Confirm, ui.is_enabled() && ui.is_visible());
     }
     hit.activated
 }
@@ -1409,7 +1419,7 @@ fn draw_language(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> Option<Id> 
             }
         }
         if hit.activated {
-            nav_sound::play_with_policy(Cue::Confirm, bp.nav_sound_policy(f.app));
+            nav_sound::play_input_cue(ui.ctx(), Cue::Confirm, ui.is_enabled() && ui.is_visible());
             pick = *lang;
             i18n::set_language(*lang);
         }
@@ -1724,9 +1734,9 @@ fn draw_connection_error(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> Opt
             hit.activated
         };
         if activated {
-            nav_sound::play_with_policy(
-                if matches!(action, Choice::Back) { Cue::Back } else { Cue::Confirm },
-                bp.nav_sound_policy(f.app),
+            nav_sound::play_input_cue(
+                ui.ctx(), if matches!(action, Choice::Back) { Cue::Back } else { Cue::Confirm },
+                ui.is_enabled() && ui.is_visible(),
             );
             choice = Some(action);
         }
@@ -1780,7 +1790,7 @@ fn draw_connection_error(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> Opt
             }
         }
         if hit.activated && choice.is_none() {
-            nav_sound::play_with_policy(Cue::Confirm, bp.nav_sound_policy(f.app));
+            nav_sound::play_input_cue(ui.ctx(), Cue::Confirm, ui.is_enabled() && ui.is_visible());
             f.app.prefs.auto_offline = !f.app.prefs.auto_offline;
         }
     } else {
@@ -2046,7 +2056,7 @@ fn draw_saved(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, compact: bool, pr
                 p.text(rect.center(), Align2::CENTER_CENTER, icon, w::font(24.0 * s), color);
             }
             if enabled && response.clicked() && !paged {
-                nav_sound::play_with_policy(Cue::FocusMove, bp.nav_sound_policy(f.app));
+                nav_sound::play_input_cue(ui.ctx(), Cue::FocusMove, ui.is_enabled() && ui.is_visible());
                 first_row = if up { first_row - 1 } else { first_row + 1 };
                 let target = if up { first_row } else { first_row + visible_rows - 1 };
                 bp.focus.current = Some(saved_tile_id(accounts.get(target * per_row).map(|a| a.steam_id), offline));
@@ -2153,7 +2163,7 @@ fn draw_saved(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, compact: bool, pr
                         bp.focus.ring_around(shown, r);
                     }
                     if hit.activated && !bp.focus.moved && restored.is_none() {
-                        nav_sound::play_with_policy(Cue::Confirm, bp.nav_sound_policy(f.app));
+                        nav_sound::play_input_cue(ui.ctx(), Cue::Confirm, ui.is_enabled() && ui.is_visible());
                         picks.push(SavedPick::Login(acc.account_name.clone(), acc.steam_id));
                     }
                     continue;
@@ -2179,11 +2189,11 @@ fn draw_saved(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, compact: bool, pr
                     p.text(xr.center(), Align2::CENTER_CENTER, if armed { icons::TRASH } else { icons::X }, w::font(14.0 * s), Color32::WHITE);
                 }
                 if x_resp.clicked() {
-                    nav_sound::play_with_policy(Cue::Confirm, bp.nav_sound_policy(f.app));
+                    nav_sound::play_input_cue(ui.ctx(), Cue::Confirm, ui.is_enabled() && ui.is_visible());
                     picks.push(SavedPick::Forget(acc.account_name.clone(), acc.steam_id));
                 }
                 if hit.activated {
-                    nav_sound::play_with_policy(Cue::Confirm, bp.nav_sound_policy(f.app));
+                    nav_sound::play_input_cue(ui.ctx(), Cue::Confirm, ui.is_enabled() && ui.is_visible());
                     picks.push(SavedPick::Login(acc.account_name.clone(), acc.steam_id));
                 }
             } else {
@@ -2207,7 +2217,7 @@ fn draw_saved(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, compact: bool, pr
                 p.text(pic.center(), Align2::CENTER_CENTER, icons::PLUS, w::font(44.0 * s), if steam_skin { if hit.focused { SpPalette::HIGH_EMPHASIS } else { SpPalette::BLUE_8 } } else { w::mix(f.t.text_dim, f.t.accent, hit.glow) });
                 paint::line(&p, pos2(shown.center().x, pic.bottom() + 26.0 * s), Align2::CENTER_CENTER, t!("Add account"), w::font_semibold(19.0 * s), if steam_skin { if hit.focused { SpPalette::HIGH_EMPHASIS } else { SpPalette::FIELD_LABEL } } else { f.t.text_dim }, shown.width() - 20.0 * s);
                 if hit.activated {
-                    nav_sound::play_with_policy(Cue::Confirm, bp.nav_sound_policy(f.app));
+                    nav_sound::play_input_cue(ui.ctx(), Cue::Confirm, ui.is_enabled() && ui.is_visible());
                     picks.push(SavedPick::Add);
                 }
             }
@@ -2514,7 +2524,7 @@ fn draw_form(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, phase: &Phase) -> 
         }
     }
     if rem_hit.activated && !bp.focus.moved && !busy {
-        nav_sound::play_with_policy(Cue::Confirm, bp.nav_sound_policy(f.app));
+        nav_sound::play_input_cue(ui.ctx(), Cue::Confirm, ui.is_enabled() && ui.is_visible());
         f.app.login.toggle_remember_me();
         f.app.client.send(client::Command::SetRememberLogin(f.app.login.remember_me()));
     }

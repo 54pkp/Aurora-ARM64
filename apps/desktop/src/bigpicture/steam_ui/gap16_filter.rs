@@ -248,6 +248,7 @@ fn choices(group: Group, m: &LibraryModel, selection: &FilterValues) -> Vec<Choi
             }
         }
         Group::Status => {
+            add(Id::unique("gap16-ready-to-play"),t!("Ready to Play"),draft.ready_only,LibraryAction::ToggleReady);
             for scope in [
                 InstallScope::All,
                 InstallScope::InstalledLocal,

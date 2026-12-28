@@ -3045,6 +3045,33 @@ fn re5_tab_edge_shoulders(p: &Painter, strip: Rect, view: Rect, clip: Rect, fami
 }
 
 
+// Register geometric reading stops, not fake buttons. The D-pad can reveal
+// them using normal page focus; there is no pointer hit, A action or ring.
+fn register_activity_read_stop(
+    bp: &mut BigPicture, ui: &Ui, app: AppId, ordinal: usize, time: Option<u64>, rect: Rect,
+) {
+    if !rect.is_positive() || !primitives::rect_is_finite(rect) { return; }
+    let id = Id::new(("detail-activity-read-stop", app, bp.page_focus_epoch, ordinal, time));
+    if bp.focus.current == Some(id) {
+        bp.focus.take_press();
+    }
+    if bp.focus.item(ui, id, rect, Rect::NOTHING, super::super::focus::Place::Page).focused {
+        bp.focus.hide_ring();
+    }
+}
+
+// Offscreen-below activation while a new target is being revealed stays
+// unchanged. A parked news item scrolled above its actual clip is not actionable.
+fn retire_news_press_above_tail(
+    bp: &mut BigPicture, id: Id, rect: Rect, clip: Rect, has_read_tail: bool,
+) {
+    if has_read_tail && clip.is_positive() && rect.bottom() <= clip.top()
+        && bp.focus.current == Some(id)
+    {
+        bp.focus.take_press();
+    }
+}
+
 fn draw_activity_tab(
     bp: &mut BigPicture,
     ui: &Ui,
@@ -3180,10 +3207,32 @@ fn draw_activity_tab(
             y+=24.0*s;
         }
     }
+    // Register all model-provided posts in page coordinates, including those outside today's clip.
+    // Focus::item clips pointer interaction only; Page scrolling then reveals the focused row.
+    let mut timeline:Vec<_>=model.activities.iter().map(|item| {
+        let time = item.event_time;
+        (false,item,time,None::<&str>,None)
+    }).chain(social.into_iter().flat_map(|s|s.activity.iter()).map(|r|(true,&r.item,Some(r.time),r.avatar.as_deref(),r.inline_game_at))).collect();
+    if social.is_some(){
+        timeline.sort_by(|a,b| {
+            let timeless=|x:&(bool,&DetailActivityItem,Option<u64>,Option<&str>,Option<usize>)|!x.0 && x.1.open_news_index.is_none();
+            timeless(b).cmp(&timeless(a)).then_with(||b.2.cmp(&a.2))
+        });
+    }
+    let native_read_stops = ui.is_enabled()
+        && detail_reveal(ui.ctx(), &super::super::Page::Game(model.app_id), bp.page_focus_epoch).is_some()
+        // In the demo layout a real News link comes after the timeline.
+        && !(demo_unit.is_some() && model.has_community_news_page);
+    let first_tail = timeline.iter().enumerate().rfind(|(idx, row)|
+        row.1.open_news_index.is_some() && row.1.news_focus_id(model.app_id, *idx).is_some()
+    ).map_or(0, |(index, _)| index + 1);
+    let has_read_tail = native_read_stops && first_tail < timeline.len();
     let news_link = |bp: &mut BigPicture, y| {
+        let id = Id::unique(("bp-steam-detail-activity-news", model.app_id));
         if stock_friends_heading {
             let rect=Rect::from_min_size(pos2(left+(width-244.0*s).max(0.0),y),vec2(width.min(244.0*s),row_h));
-            let hit=bp.focus.item(ui,Id::unique(("bp-steam-detail-activity-news",model.app_id)),rect,clip,super::super::focus::Place::Page);
+            retire_news_press_above_tail(bp, id, rect, clip, has_read_tail);
+            let hit=bp.focus.item(ui,id,rect,clip,super::super::focus::Place::Page);
             if rect.intersects(clip) {
                 let p=ui.painter().with_clip_rect(clip.intersect(rect));
                 paint::line(&p,rect.right_center(),Align2::RIGHT_CENTER,&i18n::steam_loc_or("#AppActivity_ViewLatestNews","View Latest News"),
@@ -3191,11 +3240,13 @@ fn draw_activity_tab(
             }
             return hit.activated;
         }
+        let rect = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
+        retire_news_press_above_tail(bp, id, rect, clip, has_read_tail);
         primitives::sp_row_action(
             ui,
             &mut bp.focus,
-            Id::unique(("bp-steam-detail-activity-news", model.app_id)),
-            Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
+            id,
+            rect,
             clip,
             t!("News"),
             None,
@@ -3212,28 +3263,26 @@ fn draw_activity_tab(
     }
 
     let mut previous_news = None;
-    // Register all model-provided posts in page coordinates, including those outside today's clip.
-    // Focus::item clips pointer interaction only; Page scrolling then reveals the focused row.
-    let mut timeline:Vec<_>=model.activities.iter().map(|item| {
-        let time = item.event_time;
-        (false,item,time,None::<&str>,None)
-    }).chain(social.into_iter().flat_map(|s|s.activity.iter()).map(|r|(true,&r.item,Some(r.time),r.avatar.as_deref(),r.inline_game_at))).collect();
-    if social.is_some(){
-        timeline.sort_by(|a,b| {
-            let timeless=|x:&(bool,&DetailActivityItem,Option<u64>,Option<&str>,Option<usize>)|!x.0 && x.1.open_news_index.is_none();
-            timeless(b).cmp(&timeless(a)).then_with(||b.2.cmp(&a.2))
-        });
-    }
     let mut last_native_date:Option<String>=None;
     let now=activity_now();
     for (idx, (from_friend,item,time,avatar,inline_game_at)) in timeline.into_iter().enumerate() {
+        let readonly_stop = has_read_tail && idx >= first_tail;
+        let row_top = y;
         if let Some(u) = demo_unit {
             let id = item.open_news_index.and_then(|_| item.news_focus_id(model.app_id, idx));
             let context = super::gap14::activity_context(&item.subtitle, id.is_some(), &mut previous_news);
             let (h, open) = super::gap14::activity_entry(bp, ui, Rect::from_min_size(pos2(left,y),area.size()),
                 clip, &item.title, context, id, item.image.as_deref(), u);
-            if open && id.is_some() && action.is_none() { action = item.open_news_index.map(GameDetailAction::OpenNewsPost); }
+            if open && id.is_some() && action.is_none()
+                && (!has_read_tail || !clip.is_positive() || y + h > clip.top())
+            {
+                action = item.open_news_index.map(GameDetailAction::OpenNewsPost);
+            }
             y += h;
+            if readonly_stop {
+                let rect = Rect::from_min_size(pos2(left, row_top), vec2(width, y - row_top));
+                register_activity_read_stop(bp, ui, model.app_id, idx, time, rect);
+            }
             continue;
         }
         let native_date=time.map(|t|activity_date(t,now));
@@ -3251,6 +3300,7 @@ fn draw_activity_tab(
                 let card_w = (width * (2.0 / 3.0)).min(620.0 * s);
                 let h = card_w * (9.0 / 16.0) + if sub.is_some() { 54.0 } else { 36.0 } * s;
                 let r = Rect::from_min_size(pos2(left, y), vec2(card_w, h));
+                retire_news_press_above_tail(bp, news_focus, r, clip, has_read_tail);
                 if gap2_card(bp, ui, r, clip, news_focus,
                     &item.title, sub, icons::IMAGE, Some(url), s) && action.is_none() {
                     action = Some(GameDetailAction::OpenNewsPost(news_idx));
@@ -3261,6 +3311,7 @@ fn draw_activity_tab(
             if stock_friends_heading {
                 let card_h = (44.0 * s).max(paint::MIN_HIT_TARGET_PX);
                 let card_rect = Rect::from_min_size(pos2(left, y), vec2(width, card_h));
+                retire_news_press_above_tail(bp, news_focus, card_rect, clip, has_read_tail);
                 let hit = bp.focus.item(
                     ui,
                     news_focus,
@@ -3302,11 +3353,13 @@ fn draw_activity_tab(
                 continue;
             }
             let h = if sub.is_some() { sub_row_h } else { row_h };
+            let rect = Rect::from_min_size(pos2(left, y), vec2(width, h));
+            retire_news_press_above_tail(bp, news_focus, rect, clip, has_read_tail);
             let hit = primitives::sp_row_action(
                 ui,
                 &mut bp.focus,
                 news_focus,
-                Rect::from_min_size(pos2(left, y), vec2(width, h)),
+                rect,
                 clip,
                 &item.title,
                 sub,
@@ -3371,6 +3424,10 @@ fn draw_activity_tab(
                 s,
             );
             y += row_h;
+        }
+        if readonly_stop {
+            let rect = Rect::from_min_size(pos2(left, row_top), vec2(width, y - row_top));
+            register_activity_read_stop(bp, ui, model.app_id, idx, time, rect);
         }
     }
 
@@ -4488,6 +4545,81 @@ mod tests {
             out.textures_delta.clear();
             assert_eq!(actual,Some(action));
         }
+    }
+
+    #[test]
+    fn w19_activity_read_tail_reaches_bottom_and_returns_to_real_news() {
+        use super::super::super::focus::{Dir, Place, Scroller};
+        let ctx = egui::Context::default();
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 235.0));
+        let clip = Rect::from_min_max(pos2(0.0, 60.0), view.max);
+        let mut model = sample_game_model(DetailTab::Activity);
+        model.friends_playing.clear();
+        model.full_game = None;
+        model.has_community_news_page = false;
+        let news = Id::new("w19-real-post");
+        let read_only = DetailActivityItem {
+            title: "Synthetic activity".into(), subtitle: String::new(),
+            open_news_index: None, news_focus: None, event_time: None, image: None,
+        };
+        model.activities = vec![DetailActivityItem {
+            title: "Synthetic article".into(), open_news_index: Some(7), news_focus: Some(news),
+            ..read_only.clone()
+        }];
+        model.activities.extend(std::iter::repeat_n(read_only.clone(), 20));
+        let mut bp = BigPicture::default();
+        let mut sc = Scroller::default();
+        let make_frame = |bp: &mut BigPicture, sc: &mut Scroller, model: &GameDetailModel, dir, press| {
+            let mut input = Some((dir, press));
+            let mut result = None;
+            ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
+                let Some((dir, press)) = input.take() else { return; };
+                let ctx = ui.ctx();
+                let g = DetailReveal { app: model.app_id, pass: ctx.cumulative_pass_nr(),
+                    viewport: ctx.viewport_id(), epoch: bp.page_focus_epoch, foreground: view,
+                    body: clip, pinned_body_top: clip.top(), pinned: true, painted_scroll: sc.pos, scale: 1.5 };
+                ctx.data_mut(|d| d.insert_temp(Id::unique("native-detail-reveal"), g));
+                bp.focus.begin(ui, dir, press);
+                let area = Rect::from_min_size(pos2(32.0, 60.0 - sc.pos), vec2(840.0, 1.0));
+                let (height, outcome) = draw_activity_tab(bp, ui, area, clip, model, 1.5, true, true, None, None, false);
+                result = outcome;
+                if bp.focus.moved && let (Some(id), Some((rect, Place::Page))) = (bp.focus.current, bp.focus.focused()) {
+                    g.reveal(sc, id, rect);
+                }
+                sc.clamp(height + 60.0, view.height());
+                sc.pos = sc.target; // Settle each step without a timer or visible device.
+            }).textures_delta.clear();
+            result
+        };
+        bp.focus.current = Some(news);
+        assert!(make_frame(&mut bp, &mut sc, &model, None, false).is_none());
+        for ordinal in 1usize..=20 {
+            assert!(make_frame(&mut bp, &mut sc, &model, Some(Dir::Down), false).is_none());
+            assert_eq!(bp.focus.current, Some(Id::new(("detail-activity-read-stop", model.app_id,
+                bp.page_focus_epoch, ordinal, None::<u64>))));
+        }
+        assert!(sc.pos > view.height() * 5.0);
+        assert!(make_frame(&mut bp, &mut sc, &model, None, true).is_none());
+        bp.focus.current = Some(news); // a parked original action is above the real clip
+        assert!(make_frame(&mut bp, &mut sc, &model, None, true).is_none());
+        bp.focus.current = Some(Id::new(("detail-activity-read-stop", model.app_id, bp.page_focus_epoch, 20usize, None::<u64>)));
+        for _ in 0..20 {
+            assert!(make_frame(&mut bp, &mut sc, &model, Some(Dir::Up), false).is_none());
+        }
+        assert_eq!(bp.focus.current, Some(news));
+        assert!(sc.pos < view.height());
+        model.activities.truncate(1);
+        assert!(make_frame(&mut bp, &mut sc, &model, None, false).is_none());
+        assert!(make_frame(&mut bp, &mut sc, &model, Some(Dir::Down), false).is_none());
+        assert_eq!(bp.focus.current, Some(news)); // an empty suffix adds no stop
+        bp.focus = Default::default();
+        model.activities = vec![read_only; 20];
+        sc = Default::default();
+        assert!(make_frame(&mut bp, &mut sc, &model, None, false).is_none());
+        assert!(make_frame(&mut bp, &mut sc, &model, Some(Dir::Down), false).is_none());
+        assert_eq!(bp.focus.current, Some(Id::new(("detail-activity-read-stop", model.app_id,
+            bp.page_focus_epoch, 0usize, None::<u64>))));
+        assert!(make_frame(&mut bp, &mut sc, &model, None, true).is_none());
     }
 
     #[test]
