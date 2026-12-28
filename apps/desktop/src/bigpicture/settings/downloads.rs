@@ -81,8 +81,16 @@ struct DownloadScope {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct DownloadPolicyOrigin {
     worker: Option<(model::AppId, u64)>,
+    worker_pause: Option<DownloadPolicyPause>,
     queue_revision: Option<u64>,
     catalog_ready: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DownloadPolicyPause {
+    status_bit: Option<bool>,
+    gameplay: bool,
+    storage: bool,
 }
 
 impl DownloadPolicyOrigin {
@@ -94,8 +102,20 @@ impl DownloadPolicyOrigin {
                 Some(CancelTarget::Queued { revision }) => Some(revision),
                 _ => None,
             };
+            let worker = state.held.worker();
+            // These facts only retire gestures, never authorize controls or
+            // supply metrics. An existing worker ID survives manual pause.
+            let worker_pause = worker.map(|(app, _)| DownloadPolicyPause {
+                status_bit: state.downloads.get(&app)
+                    .filter(|d| d.app_id == app && d.error.is_none() && matches!(d.phase,
+                        model::DownloadPhase::Preparing | model::DownloadPhase::Checking
+                        | model::DownloadPhase::Downloading))
+                    .map(|d| d.paused),
+                gameplay: state.held.paused_for_game(app),
+                storage: state.held.paused.as_ref().is_some_and(|(id, _)| *id == app),
+            });
             Some(Self {
-                worker: state.held.worker(),
+                worker, worker_pause,
                 queue_revision,
                 catalog_ready: state.held.catalog_ready,
             })
@@ -754,8 +774,10 @@ mod extension_availability_tests {
 
     #[test]
     fn w41_policy_choice_retires_on_exact_queue_or_job_replacement_without_changing_saved_settings() {
+        let ready = DownloadPolicyPause { status_bit: Some(false), gameplay: false, storage: false };
         let pending = DownloadPolicyOrigin {
-            worker: Some((41, 12)), queue_revision: Some(8), catalog_ready: true,
+            worker: Some((41, 12)), worker_pause: Some(ready),
+            queue_revision: Some(8), catalog_ready: true,
         };
         let a = DownloadScope::next(None, 17, true, 9).with_queue_origin(Some(pending));
         assert!(a.accepts_policy_origin(a.with_queue_origin(Some(pending))));
@@ -772,6 +794,13 @@ mod extension_availability_tests {
             catalog_ready: false, ..pending
         }));
         let returned = replacement.with_queue_origin(Some(pending));
+        let paused = a.with_queue_origin(Some(DownloadPolicyOrigin {
+            worker_pause: Some(DownloadPolicyPause { status_bit: Some(true), ..ready }), ..pending
+        }));
+        let held_pause = a.with_queue_origin(Some(DownloadPolicyOrigin {
+            worker_pause: Some(DownloadPolicyPause { gameplay: true, ..ready }), ..pending
+        }));
+        let resumed = paused.with_queue_origin(Some(pending));
         let old = DownloadSettings {
             limit_bandwidth: true, limit_kbps: 500, schedule: true,
             schedule_from: 23, schedule_to: 7, ..Default::default()
@@ -786,9 +815,20 @@ mod extension_availability_tests {
                 _ => None,
             }).expect("actual menu"))
         };
-        for stale in [replacement, next_app, same_rows_reissued, catalog_pending, returned] {
+        let focus_keys = |scope| {
+            let mut rows = Vec::new();
+            append_extension_download_rows(&mut rows, DownloadSnapshot {
+                settings: old.clone(), regions: vec![], status: RegionProbeStatus::Empty, view: scope,
+            }, Some(scope));
+            rows.into_iter().filter_map(|row| match row {
+                Row::Choice { key, .. } if key == "dl-speed" || key == "dl-from" || key == "dl-to" => Some(key),
+                _ => None,
+            }).collect::<Vec<_>>()
+        };
+        for stale in [replacement, next_app, same_rows_reissued, catalog_pending, returned, paused, held_pause, resumed] {
             assert!(!a.accepts_policy_origin(stale));
             assert_ne!(choices(a), choices(stale));
+            assert_eq!(focus_keys(a), focus_keys(stale));
             assert_eq!(a.key("region"), stale.key("region"));
         }
         assert_eq!((old.limit_kbps, old.schedule_from, old.schedule_to), (500, 23, 7));

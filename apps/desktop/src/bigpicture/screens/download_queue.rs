@@ -516,16 +516,42 @@ fn transfer_metrics(status: &DownloadStatus, online: bool, state: QueueVisualSta
     render_transfer_metrics(done, total, net, disk, eta, state)
 }
 
-fn reviewed_transfer_metrics(sample: TransferReadback, state: QueueVisualState) -> TransferMetrics {
-    // Only the reviewed worker owns these amounts and rate windows. A positive
-    // disk denominator is not a wire denominator; choose one whole axis.
-    let amount = if sample.network.total.is_some()
+fn reviewed_transfer_metrics(
+    sample: TransferReadback, state: QueueVisualState, network_rate: Option<&str>,
+) -> TransferMetrics {
+    // Only the reviewed worker owns these amounts and rate windows. Name the
+    // axis explicitly: a measured disk denominator is not a wire denominator.
+    let disk_only = sample.network.done == 0 && sample.network.total.is_none()
+        && sample.disk.total.is_some();
+    let (axis, amount) = if sample.network.total.is_some()
         || (sample.disk.total.is_none() && sample.network.done > 0)
-    { sample.network } else { sample.disk };
-    let (net, disk, eta) = if matches!(state, QueueVisualState::Active | QueueVisualState::OfflineRetry) {
-        (sample.network_bps, sample.disk_bps, sample.eta_seconds)
-    } else { (0, 0, None) };
-    render_transfer_metrics(amount.done, amount.total.unwrap_or(0), net, disk, eta, state)
+    { (t!("Network"), sample.network) } else { (t!("Disk"), sample.disk) };
+    let total = amount.total.filter(|&total| total > 0 && amount.done <= total);
+    let fraction = total.map_or(0.0, |total| (amount.done as f64 / total as f64) as f32);
+    let bytes_line = match total {
+        Some(total) => {
+            let done_text = ui::bytes(amount.done);
+            let total_text = ui::bytes(total);
+            if amount.done == total { format!("{axis} {done_text} / {total_text}") }
+            else {
+                let percent = u128::from(amount.done) * 100 / u128::from(total);
+                if done_text == total_text {
+                    format!("{axis} {percent}%  ·  {} / {total} {}", amount.done, t!("B"))
+                } else { format!("{axis} {percent}%  ·  {done_text} / {total_text}") }
+            }
+        }
+        None if amount.done > 0 => format!("{axis} {}", ui::bytes(amount.done)),
+        None => String::new(),
+    };
+    let net = if state == QueueVisualState::Active && sample.phase == TransferActivity::Downloading
+        && !disk_only
+    { sample.network_bps } else { 0 };
+    let disk = if matches!(state, QueueVisualState::Active | QueueVisualState::OfflineRetry)
+        && !matches!(sample.phase, TransferActivity::Paused(_) | TransferActivity::Failed | TransferActivity::Queued)
+    { sample.disk_bps } else { 0 };
+    // The badge already states Paused. No second pause label, stale rate or ETA.
+    let rate_eta_line = transfer_rate_eta_line(net, disk, sample.eta_seconds, network_rate);
+    TransferMetrics { fraction, known_total: total.is_some(), bytes_line, rate_eta_line }
 }
 
 fn render_transfer_metrics(
@@ -544,23 +570,23 @@ fn render_transfer_metrics(
     // while a local stage is checked or finished. It is never a wire rate/ETA.
     let rate_eta_line = if state == QueueVisualState::Paused {
         t!("Paused").to_owned()
-    } else if net == 0 && disk == 0 {
-        // A pre-pause or pre-failure throughput sample is not current evidence.
-        String::new()
-    } else {
-        let mut fields = Vec::with_capacity(3);
-        if net > 0 {
-            fields.push(t!("network {rate}", rate = format!("{}/s", ui::bytes(net))).to_owned());
-        }
-        if disk > 0 {
-            fields.push(t!("disk {rate}", rate = format!("{}/s", ui::bytes(disk))).to_owned());
-        }
-        if let Some(seconds) = eta.filter(|_| net > 0) {
-            fields.push(t!("{time} left", time = ui::playtime(seconds.div_ceil(60))).to_owned());
-        }
-        fields.join("  ·  ")
-    };
+    } else { transfer_rate_eta_line(net, disk, eta, None) };
     TransferMetrics { fraction, known_total: total > 0, bytes_line, rate_eta_line }
+}
+
+fn transfer_rate_eta_line(net: u64, disk: u64, eta: Option<u64>, network_rate: Option<&str>) -> String {
+    let mut fields = Vec::with_capacity(3);
+    if net > 0 {
+        let formatted = network_rate.map(str::to_owned).unwrap_or_else(|| format!("{}/s", ui::bytes(net)));
+        fields.push(t!("network {rate}", rate = formatted).to_owned());
+    }
+    if disk > 0 {
+        fields.push(t!("disk {rate}", rate = format!("{}/s", ui::bytes(disk))).to_owned());
+    }
+    if let Some(seconds) = eta.filter(|_| net > 0) {
+        fields.push(t!("{time} left", time = ui::playtime(seconds.div_ceil(60))).to_owned());
+    }
+    fields.join("  ·  ")
 }
 
 // Fixed card heights and reserved single-line metric slots prevent layout
@@ -799,25 +825,34 @@ fn queued_cancel_neighbor(
         .find(|&(_, id)| id != 0 && id != removed && usable(id))
 }
 
-fn stop_and_return(bp: &mut BigPicture, ui: &Ui, f: &Frame, review: Review, input: Option<&Input>) {
+fn published_cancel_neighbor(
+    frame: &crate::builtin::downloads::NativeQueueFrame,
+    removed: AppId,
+) -> Option<(usize, AppId, usize)> {
+    if !frame.queue_published { return None; }
+    let (n, id) = queued_cancel_neighbor(&frame.upcoming, removed,
+        |id| frame.worker.is_none_or(|(worker, _)| worker != id))?;
+    Some((n, id, frame.upcoming.len()))
+}
+
+fn stop_and_return(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, review: Review, input: Option<&Input>) {
     let mut dispatched = false;
     review.send(input, |command| {
         f.app.client.send(command);
         dispatched = true;
     });
     bp.back(f.now);
-    // A confirmed enqueue is not a successful removal. Move to a neighboring
-    // currently admitted queue row so the next publication cannot orphan focus
-    // if it removes the reviewed row. A dismissed dialog keeps origin focus.
-    let state = &f.app.state;
+    // Enqueue does not prove removal. Use the same admitted upcoming rows as
+    // the parent, not the raw queue during handoff/reconnect. A dispatched
+    // review with no painted successor leaves fallback to the parent.
     if dispatched && matches!(review.target, Target::Queued { .. })
         && bp.page() == Page::Tab(Tab::Downloads)
-        && state.steam_id == review.owner && state.launch_epoch == review.login_epoch
-        && let Some((n, id)) = queued_cancel_neighbor(&state.download_queue, review.id, |id| {
-            !state.download_held(id) && !held_ui::worker_active(state, id)
-        })
+        && f.app.state.steam_id == review.owner && f.app.state.launch_epoch == review.login_epoch
+        && let Some((n, id, len)) = super::with_downloads(f.app, f.actions, |dl, cx| {
+            published_cancel_neighbor(&dl.native_queue_frame(cx.state)?, review.id)
+        }).flatten()
     {
-        let row = super::re5_download_pending_row(f, id, n, state.download_queue.len(), n == 0);
+        let row = super::re5_download_pending_row(f, id, n, len, n == 0);
         bp.focus.current = Some(row.key);
         bp.focus.by_pointer = false;
         bp.focus.moved = true;
@@ -842,12 +877,14 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, rev
         Target::Queued { .. } => (t!("Remove from queue"), t!("Removing this task may stop automatic updates for this version.")),
         Target::Active { .. } => (t!("Cancel download"), t!("Canceling may delete partial files and stop automatic updates for this version.")),
     };
-    let live = if matches!(review.target, Target::Active { .. }) {
-        super::with_downloads(f.app, f.actions, |dl, cx| dl.native_queue_frame(cx.state)).flatten()
-    } else {
-        None
-    };
-    let observed = active_review_sample(review, live.as_ref());
+    let (observed, network_rate) = if matches!(review.target, Target::Active { .. }) {
+        super::with_downloads(f.app, f.actions, |dl, cx| {
+            let live = dl.native_queue_frame(cx.state);
+            let sampled = active_review_sample(review, live.as_ref());
+            let rate = sampled.filter(|v| v.network_bps > 0).map(|v| dl.tv_rate(v.network_bps));
+            (sampled, rate)
+        }).unwrap_or_default()
+    } else { (None, None) };
     if matches!(review.target, Target::Active { .. }) && observed.is_none() {
         // Lost proof retires the review itself (including any held press).
         // Never rebind an open confirmation to a new worker or show its bytes.
@@ -865,6 +902,7 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, rev
     let state = review_visual_state(
         transfer_state_for_app(&f.app.state, review.id, review.target, status), observed,
     );
+    let current_metrics = observed.map(|sample| reviewed_transfer_metrics(sample, state, network_rate.as_deref()));
 
     let key = Id::unique(("bp-download-review", ui.ctx().viewport_id(), review.owner,
         review.login_epoch, review.id, review.control_key(), bp.page_focus_epoch, bp.page_since.to_bits()));
@@ -962,8 +1000,7 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, rev
         if !badge.is_empty() {
             paint::line(&p, layout.badge_pos, egui::Align2::LEFT_TOP, &badge, w::font_medium(16.0 * s), badge_color, layout.text_w);
         }
-        if let (Some(bar), Some(observed)) = (layout.bar, observed) {
-            let metrics = reviewed_transfer_metrics(observed, state);
+        if let (Some(bar), Some(metrics)) = (layout.bar, current_metrics.as_ref()) {
             if metrics.known_total {
                 let steam_t = super::super::steam_skin_modals::steam_surface_theme(&f.t);
                 paint::bar(ui, &steam_t, bar, metrics.fraction, state == QueueVisualState::Active);
@@ -1056,8 +1093,7 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, rev
     if !badge.is_empty() {
         paint::line(p, layout.badge_pos, egui::Align2::LEFT_TOP, &badge, w::font_medium(20.0 * s), badge_color, layout.text_w);
     }
-    if let (Some(bar), Some(observed)) = (layout.bar, observed) {
-        let metrics = reviewed_transfer_metrics(observed, state);
+    if let (Some(bar), Some(metrics)) = (layout.bar, current_metrics.as_ref()) {
         if metrics.known_total {
             paint::bar(ui, &f.t, bar, metrics.fraction, state == QueueVisualState::Active);
         }
@@ -1340,6 +1376,58 @@ mod tests {
     }
 
     #[test]
+    fn w43_review_focus_uses_only_published_pending_neighbors_after_promotion() {
+        use crate::builtin::downloads::NativeQueueFrame;
+        let mut frame = NativeQueueFrame {
+            worker: Some((42, 12)), current: None, upcoming: vec![17, 25, 99],
+            queue_published: true, catalog_ready: true, last_result: None,
+        };
+        assert_eq!(published_cancel_neighbor(&frame, 17), Some((1, 25, 3)));
+        frame.worker = Some((25, 13)); // 25 became the active hero; not a pending focus key
+        frame.upcoming = vec![17, 99];
+        assert_eq!(published_cancel_neighbor(&frame, 17), Some((1, 99, 2)));
+        frame.worker = Some((17, 14)); // the reviewed pending job itself was promoted
+        frame.upcoming = vec![99];
+        assert_eq!(published_cancel_neighbor(&frame, 17), None);
+        frame.upcoming = vec![17, 99]; // stale raw order, not an admitted publication
+        frame.queue_published = false;
+        assert_eq!(published_cancel_neighbor(&frame, 17), None);
+    }
+
+    #[test]
+    fn w43_review_metrics_never_reuse_wire_time_or_announce_completion_after_pause() {
+        let mut raw = DownloadStatus {
+            app_id: 42, phase: Phase::Downloading, downloaded: 1_049_999, download_total: 1_050_000,
+            speed: 1_024, disk_speed: 256, disk_done: 20, disk_total: 100, ..Default::default()
+        };
+        let status = |raw, online, pause| client::download::transfer_readback(raw, online, pause);
+        let active = reviewed_transfer_metrics(status(&raw, true, None), QueueVisualState::Active, Some("fixture-bits/s"));
+        assert!(active.bytes_line.starts_with(t!("Network")) && active.bytes_line.contains("99%"));
+        assert!(!active.bytes_line.contains("100%"));
+        assert!(active.rate_eta_line.contains("fixture-bits/s") &&
+            active.rate_eta_line.contains(&t!("{time} left", time = ui::playtime(1))));
+        let paused = reviewed_transfer_metrics(status(&raw, true, Some(TransferPause::Storage)),
+            QueueVisualState::Paused, Some("fixture-bits/s"));
+        assert_eq!(paused.bytes_line, active.bytes_line);
+        assert!(paused.rate_eta_line.is_empty()); // one badge, no hot throughput or ETA
+        let offline = reviewed_transfer_metrics(status(&raw, false, None),
+            QueueVisualState::OfflineRetry, Some("fixture-bits/s"));
+        assert!(!offline.rate_eta_line.contains("fixture-bits/s") &&
+            !offline.rate_eta_line.contains(&t!("{time} left", time = ui::playtime(1))));
+        assert!(offline.rate_eta_line.contains(&format!("{}/s", ui::bytes(256))));
+        raw.downloaded = raw.download_total;
+        let settling = reviewed_transfer_metrics(status(&raw, true, None),
+            QueueVisualState::Active, None);
+        assert!(settling.bytes_line.starts_with(t!("Network")) && !settling.bytes_line.contains('%'));
+        raw.downloaded = 0;
+        raw.download_total = 0;
+        let disk_only = reviewed_transfer_metrics(status(&raw, true, None),
+            QueueVisualState::Active, Some("retired-wire"));
+        assert!(disk_only.bytes_line.starts_with(t!("Disk")) && disk_only.bytes_line.contains("20%"));
+        assert!(!disk_only.rate_eta_line.contains("retired-wire"));
+    }
+
+    #[test]
     fn w40_cancel_review_needs_an_exact_sample_for_the_same_worker() {
         use crate::builtin::downloads::{NativeQueueFrame, NativeTransfer};
 
@@ -1395,7 +1483,7 @@ mod tests {
             last_result: None };
         let before = active_review_sample(first, Some(&frame)).unwrap();
         assert_eq!((before.network_bps, before.disk_bps, before.eta_seconds), (9000, 400, Some(1)));
-        assert_eq!(reviewed_transfer_metrics(before, QueueVisualState::Active).fraction, 0.3);
+        assert_eq!(reviewed_transfer_metrics(before, QueueVisualState::Active, None).fraction, 0.3);
 
         let paused = client::download::transfer_readback(&raw, true, Some(TransferPause::Gameplay));
         assert!(!raw.paused); // native held pause precedes the status bit
@@ -1405,7 +1493,7 @@ mod tests {
         let sample = active_review_sample(fresh, Some(&frame)).unwrap();
         let state = review_visual_state(QueueVisualState::Active, Some(sample));
         assert_eq!(state, QueueVisualState::AutoPausedForGameplay);
-        assert!(reviewed_transfer_metrics(sample, state).rate_eta_line.is_empty());
+        assert!(reviewed_transfer_metrics(sample, state, None).rate_eta_line.is_empty());
 
         raw.speed = 100;
         let resumed = client::download::transfer_readback(&raw, true, None);
