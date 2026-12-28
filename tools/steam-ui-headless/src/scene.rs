@@ -834,6 +834,11 @@ pub(crate) fn fixture_fonts(cjk: bool, external: Option<&FixtureFonts>) -> FontD
     fonts
 }
 
+#[cfg(test)]
+fn install_chrome_footer_test_fonts(ctx: &egui::Context) {
+    ctx.set_fonts(fixture_fonts(false, None));
+}
+
 include!("../../../apps/desktop/src/bigpicture/steam_ui/chrome_paint.rs");
 include!("../../../apps/desktop/src/bigpicture/steam_ui/home_recents_paint.rs");
 include!("../../../apps/desktop/src/bigpicture/steam_ui/capsule_fallback_paint.rs");

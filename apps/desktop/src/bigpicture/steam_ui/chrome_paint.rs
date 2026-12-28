@@ -122,13 +122,6 @@ pub(crate) enum HeaderRecording {
 }
 
 impl HeaderRecording {
-    fn from_target_probe(expected: u32, readback: Option<super::super::system::recording::RecordingState>) -> Self {
-        use super::super::system::recording::RecordingState;
-        if expected == 0 { return Self::Stopped; }
-        Self::from_probe(readback.map(|state| matches!(state,
-            RecordingState::Recording { app_id: Some(id), .. } if id == expected)))
-    }
-
     fn from_probe(recording: Option<bool>) -> Self {
         match recording {
             Some(true) => Self::Recording,
@@ -140,18 +133,6 @@ impl HeaderRecording {
     fn is_visible(self) -> bool {
         self != Self::Stopped
     }
-}
-
-#[cfg(test)]
-#[test]
-fn w12_recording_badge_requires_a_current_target_readback() {
-    use super::super::system::recording::RecordingState;
-    let state = |app_id| Some(RecordingState::Recording { started_unix_secs: 1, app_id });
-    assert_eq!(HeaderRecording::from_target_probe(1, state(Some(1))), HeaderRecording::Recording);
-    assert_eq!(HeaderRecording::from_target_probe(1, state(Some(2))), HeaderRecording::Stopped);
-    assert_eq!(HeaderRecording::from_target_probe(1, state(None)), HeaderRecording::Stopped);
-    assert_eq!(HeaderRecording::from_target_probe(0, state(Some(0))), HeaderRecording::Stopped);
-    assert_eq!(HeaderRecording::from_target_probe(1, None), HeaderRecording::Busy);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2110,7 +2091,7 @@ mod chrome_footer_material_tests {
     #[test]
     fn w12_footer_galley_uses_six_text_sizes_and_its_measured_slots() {
         let ctx = egui::Context::default();
-        ui::install_fonts(&ctx);
+        super::install_chrome_footer_test_fonts(&ctx);
         let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 300.0));
         let bar = Rect::from_min_size(pos2(0.0, 240.0), vec2(800.0, 60.0));
         let prompts = [

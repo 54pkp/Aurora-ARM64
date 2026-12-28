@@ -79,6 +79,33 @@ pub(crate) use chrome_backdrop::set_enabled as set_glow_backdrop_enabled;
 
 include!("chrome_paint.rs");
 
+// Native readback adapter: the shared painters have no platform/session dependency.
+impl HeaderRecording {
+    fn from_target_probe(expected: u32, readback: Option<super::super::system::recording::RecordingState>) -> Self {
+        use super::super::system::recording::RecordingState;
+        if expected == 0 { return Self::Stopped; }
+        Self::from_probe(readback.map(|state| matches!(state,
+            RecordingState::Recording { app_id: Some(id), .. } if id == expected)))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w12_recording_badge_requires_a_current_target_readback() {
+    use super::super::system::recording::RecordingState;
+    let state = |app_id| Some(RecordingState::Recording { started_unix_secs: 1, app_id });
+    assert_eq!(HeaderRecording::from_target_probe(1, state(Some(1))), HeaderRecording::Recording);
+    assert_eq!(HeaderRecording::from_target_probe(1, state(Some(2))), HeaderRecording::Stopped);
+    assert_eq!(HeaderRecording::from_target_probe(1, state(None)), HeaderRecording::Stopped);
+    assert_eq!(HeaderRecording::from_target_probe(0, state(Some(0))), HeaderRecording::Stopped);
+    assert_eq!(HeaderRecording::from_target_probe(1, None), HeaderRecording::Busy);
+}
+
+#[cfg(test)]
+fn install_chrome_footer_test_fonts(ctx: &egui::Context) {
+    ui::install_fonts(ctx);
+}
+
 /// The Library family eases the search field in once on entry (450 ms). Search itself
 /// is immediate, and reduced motion skips the transition entirely.
 fn re5_enter_rail(ctx: &egui::Context, layout: &mut TopBarLayout, page: &Page, now: f64) {

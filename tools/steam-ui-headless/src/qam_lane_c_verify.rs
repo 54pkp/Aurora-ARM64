@@ -168,6 +168,11 @@ mod shared_chrome {
     use glyphs::{GlyphStyle, SteamGlyph};
     use paint::GlyphFamily;
 
+    #[cfg(test)]
+    fn install_chrome_footer_test_fonts(ctx: &egui::Context) {
+        ctx.set_fonts(crate::scene::fixture_fonts(false, None));
+    }
+
     include!("../../../apps/desktop/src/bigpicture/steam_ui/chrome_paint.rs");
 
     /// Paint the real shared production QAM top bar & dynamic bottom footer chrome
