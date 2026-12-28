@@ -1485,6 +1485,70 @@ impl<E: Executor> Host<E> {
         self.exec.command("/usr/bin/busctl", &args)
     }
 
+    fn ethernet_witness(
+        &mut self, owner: &str, sample: &net_diag::EthernetSample,
+    ) -> Option<net_diag::EthernetWitness> {
+        let props = self.nm_wifi_properties(owner, &sample.device_path,
+            "org.freedesktop.NetworkManager.Device",
+            &["DeviceType", "State", "ActiveConnection", "Ip4Config", "Ip6Config",
+              "Ip4Connectivity", "Ip6Connectivity"])?;
+        let mut fields = props.lines();
+        let unsigned = |value: &str| value.trim().strip_prefix("u ")?.parse::<u32>().ok();
+        if unsigned(fields.next()?)? != 1 || unsigned(fields.next()?)? != sample.state {
+            return None;
+        }
+        let activation = net_diag::decode_nm_object(fields.next()?,
+            "/org/freedesktop/NetworkManager/ActiveConnection/")?;
+        if activation != sample.activation.as_deref() {
+            return None;
+        }
+        let ip4 = net_diag::decode_nm_object(fields.next()?,
+            "/org/freedesktop/NetworkManager/IP4Config/")?.map(str::to_owned);
+        let ip6 = net_diag::decode_nm_object(fields.next()?,
+            "/org/freedesktop/NetworkManager/IP6Config/")?.map(str::to_owned);
+        let connectivity = [unsigned(fields.next()?)?, unsigned(fields.next()?)?];
+        if fields.next().is_some() {
+            return None;
+        }
+        let carrier = net_diag::decode_nm_bool(&self.nm_wifi_properties(
+            owner, &sample.device_path, "org.freedesktop.NetworkManager.Device.Wired", &["Carrier"],
+        )?)?;
+        let (default4, default6) = if carrier && sample.state == 100 && let Some(path) = activation {
+            let props = self.nm_wifi_properties(owner, path,
+                "org.freedesktop.NetworkManager.Connection.Active", &["Default", "Default6"])?;
+            let mut fields = props.lines();
+            let default = (net_diag::decode_nm_bool(fields.next()?)?,
+                net_diag::decode_nm_bool(fields.next()?)?);
+            if fields.next().is_some() { return None; }
+            default
+        } else {
+            (false, false)
+        };
+        Some(net_diag::EthernetWitness { carrier, ip4, ip6, default4, default6, connectivity })
+    }
+
+    fn read_bound_ethernet(&mut self) -> Option<net_diag::EthernetReadback> {
+        // Use the same bounded, locale-stable device-show executor as Wi-Fi,
+        // without scan/connect, profile names, route probes or global status.
+        const ROUTES: &[&str] = &[
+            "--wait", "1", "--colors", "no", "-t", "-f",
+            "GENERAL.DEVICE,GENERAL.TYPE,GENERAL.STATE,GENERAL.DBUS-PATH,GENERAL.CON-PATH,IP4.ADDRESS,IP4.GATEWAY,IP4.DNS,IP6.ADDRESS,IP6.GATEWAY,IP6.DNS",
+            "device", "show",
+        ];
+        let owner = self.nm_service_owner()?;
+        let before = net_diag::ethernet_samples(&self.exec.command("/usr/bin/nmcli", ROUTES)?)?;
+        let proofs = before.iter().map(|sample| self.ethernet_witness(&owner, sample))
+            .collect::<Option<Vec<_>>>()?;
+        let during = net_diag::ethernet_samples(&self.exec.command("/usr/bin/nmcli", ROUTES)?)?;
+        if during != before || during.iter().zip(&proofs)
+            .any(|(sample, proof)| self.ethernet_witness(&owner, sample).as_ref() != Some(proof))
+            || self.nm_service_owner().as_deref() != Some(owner.as_str())
+        {
+            return None;
+        }
+        net_diag::project_ethernet(during, proofs)
+    }
+
     fn wifi_route_witness(
         &mut self, owner: &str, link: &net_diag::WifiLinkIdentity,
     ) -> Option<net_diag::WifiRouteWitness> {
@@ -2114,6 +2178,9 @@ impl<E: Executor> Backend for Host<E> {
     fn set_bt_card_profile(&mut self, card_name: &str, profile_name: &str) -> bool {
         self.write_bt_card_profile(card_name, profile_name)
     }
+    fn ethernet_readback(&mut self) -> Option<net_diag::EthernetReadback> {
+        self.read_bound_ethernet()
+    }
     fn wifi_snapshot(&mut self, rescan: bool) -> WifiSnapshot {
         self.read_wifi_snapshot(rescan)
     }
@@ -2299,6 +2366,58 @@ mod w41_bound_wifi_tests {
             let (command, response) = self.0.pop_front().expect("only expected fixture calls");
             assert_eq!(format!("{tool} {}", args.join(" ")), command);
             response
+        }
+    }
+
+    const ETH_QUERY: &str = "/usr/bin/nmcli --wait 1 --colors no -t -f GENERAL.DEVICE,GENERAL.TYPE,GENERAL.STATE,GENERAL.DBUS-PATH,GENERAL.CON-PATH,IP4.ADDRESS,IP4.GATEWAY,IP4.DNS,IP6.ADDRESS,IP6.GATEWAY,IP6.DNS device show";
+    const ETH_CONFIG: &str = "/usr/bin/busctl --system --no-pager get-property :1.22 /org/freedesktop/NetworkManager/Devices/8 org.freedesktop.NetworkManager.Device DeviceType State ActiveConnection Ip4Config Ip6Config Ip4Connectivity Ip6Connectivity";
+    const ETH_CARRIER: &str = "/usr/bin/busctl --system --no-pager get-property :1.22 /org/freedesktop/NetworkManager/Devices/8 org.freedesktop.NetworkManager.Device.Wired Carrier";
+    const ETH_DEFAULT: &str = "/usr/bin/busctl --system --no-pager get-property :1.22 /org/freedesktop/NetworkManager/ActiveConnection/14 org.freedesktop.NetworkManager.Connection.Active Default Default6";
+    const ETH_DEVICE: &str = concat!(
+        "GENERAL.DEVICE:eth-fixture\nGENERAL.TYPE:ethernet\nGENERAL.STATE:100 (connected)\n",
+        "GENERAL.DBUS-PATH:/org/freedesktop/NetworkManager/Devices/8\n",
+        "GENERAL.CON-PATH:/org/freedesktop/NetworkManager/ActiveConnection/14\n",
+        "IP4.ADDRESS[1]:192.0.2.91/24\nIP4.GATEWAY:192.0.2.1\n",
+    );
+    const ETH_WITNESS: &str = concat!(
+        "u 1\nu 100\n",
+        "o \"/org/freedesktop/NetworkManager/ActiveConnection/14\"\n",
+        "o \"/org/freedesktop/NetworkManager/IP4Config/7\"\no \"/\"\nu 4\nu 1\n",
+    );
+
+    #[test]
+    fn w49_bound_ethernet_rejects_changes_and_only_reads_selected_device() {
+        // Stub rejects every command outside this exact nmcli/busctl read script.
+        for (after, carrier, owner, accepted) in [
+            (ETH_DEVICE.to_owned(), true, ":1.22", true),
+            (ETH_DEVICE.to_owned(), false, ":1.22", false),
+            (ETH_DEVICE.to_owned(), true, ":1.23", false),
+            (ETH_DEVICE.replace("ActiveConnection/14", "ActiveConnection/15"), true, ":1.22", false),
+        ] {
+            let mut script = Stub::default();
+            script.push(OWNER, "s \":1.22\"");
+            script.push(ETH_QUERY, format!("{LINK}{ETH_DEVICE}"));
+            script.push(ETH_CONFIG, ETH_WITNESS);
+            script.push(ETH_CARRIER, "b true");
+            script.push(ETH_DEFAULT, "b true\nb false\n");
+            // Cables and routes have independent receipts; Wi-Fi disappearance
+            // is irrelevant to the Ethernet bracket.
+            script.push(ETH_QUERY, after.as_str());
+            if after == ETH_DEVICE {
+                script.push(ETH_CONFIG, ETH_WITNESS);
+                script.push(ETH_CARRIER, format!("b {carrier}"));
+                if carrier {
+                    script.push(ETH_DEFAULT, "b true\nb false\n");
+                    script.push(OWNER, format!("s \"{owner}\""));
+                }
+            }
+            let mut host = Host { exec: script };
+            let result = host.read_bound_ethernet();
+            assert_eq!(result.is_some(), accepted);
+            if let Some(readback) = result {
+                assert_eq!(readback.routes.unwrap().gateway4, "192.0.2.1");
+            }
+            assert!(host.exec.0.is_empty());
         }
     }
 
