@@ -1032,6 +1032,31 @@ mod w35_checked_reorder_tests {
     }
 }
 
+/// A local UI operation, never serialized into the service request. Distinct
+/// even across views, account changes and repeated actions in one direction.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WorkshopMutationTicket {
+    pub owner: SteamId,
+    pub app_id: AppId,
+    pub file_id: u64,
+    pub subscribe: bool,
+    attempt: u64,
+}
+
+impl WorkshopMutationTicket {
+    pub fn new(owner: SteamId, app_id: AppId, file_id: u64, subscribe: bool) -> Option<Self> {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        if owner == 0 || app_id == 0 || file_id == 0 { return None; }
+        let attempt = NEXT.fetch_update(Relaxed, Relaxed, |n| n.checked_add(1)).ok()?;
+        Some(Self { owner, app_id, file_id, subscribe, attempt })
+    }
+
+    pub fn may_dispatch(self, owner: SteamId, online: bool) -> bool {
+        online && self.owner == owner && owner != 0 && self.app_id != 0 && self.file_id != 0 && self.attempt != 0
+    }
+}
+
 #[derive(Clone)]
 pub enum Command {
     /// Log in with account name and password.
@@ -1300,6 +1325,8 @@ pub enum Command {
     Install(download::InstallRequest),
     /// Separate frozen DLC intent. Never downgrade this to a legacy Install.
     SubmitFrozenDlc(download::FrozenDlcPlan),
+    /// Nonpersistent, per-login language-content confirmation.
+    SubmitLanguage(game_language::ContentRequest),
     /// Revoke an unadmitted frozen review, never another worker by AppID.
     CancelFrozenDlc { owner: SteamId, login_epoch: u64, app_id: AppId, ticket: u64 },
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1344,6 +1371,8 @@ pub enum Command {
     /// Native Workshop query: failures go only to the requesting view.
     QueryNativeWorkshop { request_id: u64, language: String, app_id: AppId, query_type: u32, page: u32, search: String, days: u32, tags: Vec<String> },
     WorkshopSubscribe { app_id: AppId, file_id: u64 },
+    /// Subscribe or unsubscribe-and-keep, bound to its original local attempt.
+    WorkshopMutation(WorkshopMutationTicket),
     /// Check an installed game's files against Steam's manifests, shown on
     /// the Downloads page like Steam's "Verify integrity of game files".
     VerifyGame {
@@ -1725,6 +1754,7 @@ impl std::fmt::Debug for Command {
             Command::CheckAchievementUnlocks { app_id, .. } => f.debug_struct("CheckAchievementUnlocks").field("app_id", app_id).finish(),
             Command::ActivateKey { .. } => f.debug_struct("ActivateKey").field("key", &"[REDACTED]").finish(),
             Command::Install(req) => f.debug_tuple("Install").field(req).finish(),
+            Command::SubmitLanguage(r) => f.debug_tuple("SubmitLanguage").field(&r.plan.app_id).finish(),
             Command::SubmitFrozenDlc(plan) => f.debug_tuple("SubmitFrozenDlc").field(plan).finish(),
             Command::CancelFrozenDlc { app_id, ticket, .. } => f.debug_tuple("CancelFrozenDlc").field(app_id).field(ticket).finish(),
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1756,6 +1786,7 @@ impl std::fmt::Debug for Command {
             Command::UnsubscribeWorkshopAndDeleteLocal { app_id, file_id, .. } => f.debug_struct("UnsubscribeWorkshopAndDeleteLocal").field("app_id", app_id).field("file_id", file_id).finish(),
             Command::WorkshopQuery { request_id, app_id, query_type, page, search, days, tags, .. } => f.debug_struct("WorkshopQuery").field("request_id", request_id).field("app_id", app_id).field("query_type", query_type).field("page", page).field("search", search).field("days", days).field("tags", tags).finish(),
             Command::QueryNativeWorkshop { request_id, app_id, query_type, page, search, days, tags, .. } => f.debug_struct("QueryNativeWorkshop").field("request_id", request_id).field("app_id", app_id).field("query_type", query_type).field("page", page).field("search", search).field("days", days).field("tags", tags).finish(),
+            Command::WorkshopMutation(ticket) => f.debug_struct("WorkshopMutation").field("app_id", &ticket.app_id).field("file_id", &ticket.file_id).field("subscribe", &ticket.subscribe).finish(),
             Command::WorkshopSubscribe { app_id, file_id } => f.debug_struct("WorkshopSubscribe").field("app_id", app_id).field("file_id", file_id).finish(),
             Command::VerifyGame { game, steam_root, .. } => f.debug_struct("VerifyGame").field("game", game).field("steam_root", steam_root).finish(),
             Command::CancelVerify { app_id } => f.debug_struct("CancelVerify").field("app_id", app_id).finish(),
@@ -2498,6 +2529,7 @@ pub enum Event {
     HeldDownloads { owner: SteamId, state: download::held::Queue },
     DownloadFinished { app_id: AppId, result: Result<String, DownloadFinishError> },
     WorkshopUnsubscribed { file_id: u64, result: Result<(), String> },
+    WorkshopMutationResult { ticket: WorkshopMutationTicket, result: Result<(), String> },
     WorkshopResults { request_id: u64, total: u64, items: Vec<model::WorkshopEntry> },
     /// A failed catalog request, correlated by the submitted request ID.
     /// Deliver to its requesting view; not a store-wide error or an empty page.
@@ -3084,6 +3116,16 @@ impl Client {
         let ticket = CloudChoiceTicket::prepare(owner, epoch, origin, report)?;
         let cmd = ticket.resolve_command(install_dir, choice, then_launch)?;
         self.send_with_review(cmd, None).then_some(ticket)
+    }
+
+    /// When this returns Some only the real engine mailbox has accepted delivery.
+    /// Admission and read-back stay on this invocation's own watch channel.
+    pub fn try_submit_language(&self, req: download::InstallRequest, login: u64, source: ipc::LanguageContent,
+        all_source: Vec<(u32,u64)>, build: u64, required: Vec<(u32,u64)>, copy: Option<download::LanguageCopy>) -> Option<game_language::PendingContent> {
+        if !matches!(&self.tx, ClientTx::Engine(..)) {return None;}
+        if copy.is_none() {return None;}
+        let (request,pending)=game_language::ContentRequest::new(req,login,source,all_source,build,required,copy)?;
+        self.send_with_review(Command::SubmitLanguage(request),None).then_some(pending)
     }
 
     /// Channel delivery is not queue admission. Wait for the exact receipt.

@@ -254,9 +254,62 @@ pub fn route(url: &str) -> Option<View> {
     }
 }
 
-/// Workshop subscriptions changed this session, strictly bound to the active
-/// account (`SteamId`) so replies or cached states never cross accounts.
-static SUBSCRIBED: Mutex<Option<(SteamId, HashMap<u64, bool>)>> = Mutex::new(None);
+/// Receipt acceptance is local to this account, game, published file and
+/// attempt. A receipt cannot create an expectation or select its own account.
+#[derive(Default)]
+struct WorkshopSubscriptionBook {
+    owner: SteamId,
+    known: HashMap<(AppId, u64), bool>,
+    pending: HashMap<(AppId, u64), (client::WorkshopMutationTicket, std::time::Instant)>,
+}
+
+impl WorkshopSubscriptionBook {
+    const RESPONSE_WINDOW: std::time::Duration = std::time::Duration::from_secs(30);
+    fn bind(&mut self, owner: SteamId) {
+        if self.owner != owner { *self = Self { owner, ..Default::default() }; }
+    }
+
+    fn begin(&mut self, owner: SteamId, app: AppId, id: u64, on: bool, now: std::time::Instant)
+        -> Option<client::WorkshopMutationTicket>
+    {
+        if owner == 0 || app == 0 || id == 0 { return None; }
+        self.bind(owner);
+        self.pending.retain(|_, (_, since)| now.saturating_duration_since(*since) < Self::RESPONSE_WINDOW);
+        if self.pending.contains_key(&(app, id)) || self.pending.len() >= 256 { return None; }
+        let ticket = client::WorkshopMutationTicket::new(owner, app, id, on)?;
+        self.pending.insert((app, id), (ticket, now));
+        Some(ticket)
+    }
+
+    fn finish(&mut self, owner: SteamId, ticket: client::WorkshopMutationTicket,
+              success: bool, now: std::time::Instant) -> bool {
+        let key = (ticket.app_id, ticket.file_id);
+        if self.owner != owner || ticket.owner != owner || owner == 0 { return false; }
+        let Some(&(expected, since)) = self.pending.get(&key) else { return false };
+        if ticket != expected { return false; }
+        self.pending.remove(&key);
+        if now.saturating_duration_since(since) >= Self::RESPONSE_WINDOW { return false; }
+        if success { self.known.insert(key, ticket.subscribe); }
+        true
+    }
+}
+
+static SUBSCRIBED: Mutex<Option<WorkshopSubscriptionBook>> = Mutex::new(None);
+
+pub(super) fn begin_workshop_change(owner: SteamId, app: AppId, file: u64, on: bool) -> Option<Command> {
+    SUBSCRIBED.lock().ok()?.get_or_insert_with(Default::default)
+        .begin(owner, app, file, on, std::time::Instant::now()).map(Command::WorkshopMutation)
+}
+
+pub(super) fn workshop_change_pending(owner: SteamId, app: AppId, file: u64) -> bool {
+    SUBSCRIBED.lock().ok().is_some_and(|b| b.as_ref().is_some_and(|b| b.owner == owner && owner != 0
+        && b.pending.get(&(app,file)).is_some_and(|(_,since)| since.elapsed() < WorkshopSubscriptionBook::RESPONSE_WINDOW)))
+}
+
+pub(super) fn scoped_subscription(owner: SteamId, app: AppId, file: u64) -> Option<bool> {
+    if owner == 0 || app == 0 || file == 0 { return None; }
+    SUBSCRIBED.lock().ok()?.as_ref().filter(|b| b.owner == owner)?.known.get(&(app,file)).copied()
+}
 
 pub(crate) fn workshop_ready(state: &State, app: AppId) -> bool {
     app != 0 && state.steam_id != 0 && state.online() && state.account != "demo"
@@ -274,31 +327,23 @@ pub fn clear_subscribed() {
     *SUBSCRIBED.lock().unwrap() = None;
 }
 
+// Legacy file-only callers retain their projection, but it cannot qualify a
+// scoped read or acknowledge a newly reviewed mutation for a specific game.
 pub fn set_subscribed_for(owner: SteamId, id: u64, on: bool) {
-    if owner == 0 || id == 0 {
-        return;
-    }
+    if owner == 0 || id == 0 { return; }
     let mut guard = SUBSCRIBED.lock().unwrap();
-    let map = match guard.as_mut() {
-        Some((cur, map)) if *cur == owner => map,
-        _ => {
-            *guard = Some((owner, HashMap::new()));
-            &mut guard.as_mut().unwrap().1
-        }
-    };
-    map.insert(id, on);
+    let book = guard.get_or_insert_with(Default::default);
+    book.bind(owner);
+    book.known.insert((0,id),on);
 }
 
 pub fn subscribed_for(owner: SteamId, id: u64) -> Option<bool> {
-    if owner == 0 || id == 0 {
-        return None;
-    }
-    SUBSCRIBED
-        .lock()
-        .unwrap()
-        .as_ref()
-        .filter(|(cur, _)| *cur == owner)
-        .and_then(|(_, m)| m.get(&id).copied())
+    if owner == 0 || id == 0 { return None; }
+    let guard = SUBSCRIBED.lock().ok()?;
+    let book = guard.as_ref().filter(|b| b.owner == owner)?;
+    let mut found = book.known.iter().filter_map(|((_,file),on)| (*file == id).then_some(*on));
+    let first = found.next()?;
+    found.all(|other| other == first).then_some(first)
 }
 
 #[derive(Default)]
@@ -1298,7 +1343,7 @@ impl Extension for Hub {
                 | Event::LoginCancelled
                 | Event::ConnectionError { .. }
                 | Event::LoginFailed(_)
-                | Event::Link(client::Link::Offline)
+                | Event::Link(client::Link::Offline | client::Link::Reconnecting { .. })
         ) {
             clear_subscribed();
         }
@@ -1311,18 +1356,14 @@ impl Extension for Hub {
             self.view = HubView::default();
         }
         match event {
-            Event::WorkshopSubscribed { file_id, result: Ok(()) } => {
-                if let Some(owner) = active_workshop_owner(self.owner, ctx.state) {
-                    set_subscribed_for(owner, *file_id, true);
-                }
-            }
-            Event::WorkshopUnsubscribed { file_id, result } => {
-                if let Some(owner) = active_workshop_owner(self.owner, ctx.state) {
+            Event::WorkshopMutationResult { ticket, result } => {
+                let Some(owner) = active_workshop_owner(self.owner, ctx.state) else { return };
+                let accepted = SUBSCRIBED.lock().ok().is_some_and(|mut book| book.as_mut()
+                    .is_some_and(|b| b.finish(owner, *ticket, result.is_ok(), std::time::Instant::now())));
+                if accepted {
                     match result {
-                        Ok(()) => {
-                            set_subscribed_for(owner, *file_id, false);
-                            ctx.toast(t!("Unsubscribed. Local files were kept."));
-                        }
+                        Ok(()) if ticket.subscribe => ctx.toast(t!("Subscribed. Downloading it if the game is installed…")),
+                        Ok(()) => ctx.toast(t!("Unsubscribed. Local files were kept.")),
                         Err(e) => ctx.toast(e.clone()),
                     }
                 }
@@ -1642,6 +1683,33 @@ mod tests {
         assert_eq!(hv.lightbox, None);
         hv.follow(&mut io, rich::Click::Image("https://steamuserimages-a.akamaihd.net/x.png".into()));
         assert_eq!(hv.lightbox.as_deref(), Some("https://steamuserimages-a.akamaihd.net/x.png"));
+    }
+
+    #[test]
+    fn w40_workshop_subscription_book_rejects_late_and_foreign_results() {
+        let now = std::time::Instant::now();
+        let later = now + WorkshopSubscriptionBook::RESPONSE_WINDOW;
+        let mut book = WorkshopSubscriptionBook::default();
+        let first = book.begin(41, 11, 7, true, now).unwrap();
+        assert!(book.begin(41, 11, 7, true, now).is_none());
+        let retry = book.begin(41, 11, 7, true, later).unwrap();
+        assert!(!book.finish(41, first, true, later));
+        for wrong in [
+            client::WorkshopMutationTicket::new(41,11,7,false).unwrap(),
+            client::WorkshopMutationTicket::new(41,12,7,true).unwrap(),
+            client::WorkshopMutationTicket::new(42,11,7,true).unwrap(),
+        ] {
+            assert!(!book.finish(41, wrong, true, later));
+        }
+        assert!(book.known.is_empty());
+        assert!(book.finish(41, retry, false, later));
+        assert!(book.known.is_empty(), "failure/timeout never means subscribed or unsubscribed");
+        let old_owner = book.begin(41, 11, 7, true, later).unwrap();
+        let other = book.begin(42, 11, 7, true, later).unwrap();
+        assert!(!book.finish(42, old_owner, true, later));
+        assert!(book.finish(42, other, true, later));
+        assert!(!book.finish(42, other, false, later));
+        assert_eq!(book.known.get(&(11,7)),Some(&true));
     }
 
     #[test]

@@ -266,10 +266,165 @@ pub fn for_runtime(app: Option<&OwnedApp>, installed: Option<&str>, steam_ui: Op
     resolve(app, "", game.as_deref(), ui.as_deref())
 }
 
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ContentPhase { Submitted, Accepted, Rejected, Failed, Cancelled, Unverified, Mounted }
+
+/// Only the real actor owns the sender. A replica, ordinary Install or
+/// unrelated completion for the same AppID cannot publish to this channel.
+#[derive(Clone, Debug)]
+pub struct ContentRequest {
+    binding: std::sync::Arc<ContentBinding>,
+    claimed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    out: tokio::sync::watch::Sender<ContentPhase>,
+}
+impl std::ops::Deref for ContentRequest {
+    type Target=ContentBinding;
+    fn deref(&self)->&Self::Target {&self.binding}
+}
+
+#[derive(Debug)]
+pub struct ContentBinding {
+    pub(crate) plan: crate::download::FrozenDlcPlan,
+    pub(crate) from: crate::ipc::LanguageContent,
+    pub(crate) copy: Option<crate::download::LanguageCopy>,
+    pub(crate) target_build: u64,
+    pub(crate) required: Vec<(u32,u64)>,
+    valid: std::sync::atomic::AtomicBool,
+}
+
+#[derive(Clone)]
+pub struct PendingContent {
+    view: tokio::sync::watch::Receiver<ContentPhase>,
+    binding: std::sync::Arc<ContentBinding>,
+}
+impl PendingContent {
+    pub fn phase(&self) -> ContentPhase {
+        let phase = *self.view.borrow();
+        if matches!(phase, ContentPhase::Submitted | ContentPhase::Accepted) && self.view.has_changed().is_err() {
+            ContentPhase::Unverified
+        } else { phase }
+    }
+    pub fn retire(&self) { self.binding.valid.store(false, std::sync::atomic::Ordering::Release); }
+    pub fn current_mount(&self, completed:bool) -> bool { crate::download::language_mount_current(&self.binding,completed) }
+}
+
+impl ContentRequest {
+    pub(crate) fn new(req: crate::download::InstallRequest, login: u64, from: crate::ipc::LanguageContent,
+        all_source: Vec<(u32,u64)>, target_build: u64, required: Vec<(u32,u64)>, copy: Option<crate::download::LanguageCopy>) -> Option<(Self,PendingContent)> {
+        use std::sync::{Arc, atomic::{AtomicBool, AtomicU64, Ordering}};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let owner = from.owner?;
+        let folder = from.install_dir.file_name()?.to_str()?;
+        if !local::is_valid_folder_name(folder) || from.install_dir != req.library.join("steamapps/common").join(folder)
+            || from.app_id != req.app_id || from.branch != req.branch || target_build == 0
+            || !platform_key(&req.language) || !req.add_dlc.is_empty() || !req.skip_dlc.is_empty()
+            || required.is_empty() || !content_proven(&from.depots,&all_source) {
+            return None;
+        }
+        // Already installed non-target depots may stay only at the exact reviewed
+        // manifest. Language confirmation cannot authorize a new/changed DLC.
+        let mut targets = required.clone();
+        targets.extend(all_source.iter().copied().filter(|(id,_)| !required.iter().any(|(d,_)| d==id)));
+        targets.sort_unstable();
+        let plan = crate::download::FrozenDlcPlan { owner, login_epoch:login,
+            ticket:NEXT.fetch_update(Ordering::Relaxed,Ordering::Relaxed,|n|n.checked_add(1)).ok()?,
+            app_id:req.app_id, request:req, installed_build:from.build, depot_manifests:all_source,
+            target_manifests:targets };
+        if !plan.is_well_formed() { return None; }
+        let (out,view) = tokio::sync::watch::channel(ContentPhase::Submitted);
+        let binding=Arc::new(ContentBinding {plan,from,target_build,required,copy,valid:AtomicBool::new(true)});
+        Some((Self {binding:binding.clone(),claimed:Arc::new(AtomicBool::new(false)),out},
+            PendingContent {view,binding}))
+    }
+    pub(crate) fn claim(&self) -> bool {
+        !self.claimed.swap(true,std::sync::atomic::Ordering::AcqRel)
+    }
+    pub(crate) fn report(&self, next: ContentPhase) {
+        use ContentPhase::*;
+        self.out.send_if_modified(|p| {
+            if matches!((*p,next),(Submitted,Accepted|Rejected)|(Accepted,Unverified|Failed|Cancelled|Mounted)) {
+                *p=next; true
+            } else { false }
+        });
+    }
+}
+
+impl ContentBinding {
+    pub(crate) fn live(&self) -> bool { self.valid.load(std::sync::atomic::Ordering::Acquire) }
+    pub(crate) fn catalog_matches(&self, app:&OwnedApp) -> bool {
+        let r=&self.plan.request;
+        app.app_id==self.plan.app_id && !app.is_dlc() && local::is_valid_folder_name(&app.install_dir)
+            && self.from.install_dir==r.library.join("steamapps/common").join(&app.install_dir)
+            && app.branches.iter().any(|b|b.name==r.branch && !b.password && b.build_id==self.target_build)
+            && content_target(app,&r.platform,&r.branch,&r.language).as_ref()==Some(&self.required)
+    }
+    pub(crate) fn matches_mount(&self, read:&crate::ipc::LanguageContent, completed:bool) -> bool {
+        let p=&self.plan; let r=&p.request;
+        self.live() && read.owner==Some(p.owner) && read.app_id==p.app_id
+            && read.install_dir==self.from.install_dir && read.branch==r.branch
+            && if completed {
+                read.build==self.target_build && read.platform.as_deref()==Some(r.platform.as_str())
+                    && read.mounted.as_deref()==Some(r.language.as_str()) && content_proven(&self.required,&read.depots)
+            } else {read==&self.from}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use model::DepotInfo;
+
+    // Source-only fixtures: no filesystem, account, download or transport.
+    fn synthetic_language_job() -> (ContentRequest,PendingContent) {
+        let lib=std::path::PathBuf::from(if cfg!(windows) {r"C:\synthetic-card"} else {"/synthetic-card"});
+        let from=crate::ipc::LanguageContent {app_id:42,owner:Some(11),install_dir:lib.join("steamapps/common/title"),
+            branch:"public".into(),build:2,mounted:Some("english".into()),platform:Some("linux".into()),depots:vec![(3,30)]};
+        let req=crate::download::InstallRequest {app_id:42,library:lib.clone(),steam_root:lib,
+            #[cfg(all(target_os="linux",target_arch="aarch64"))] target:None,
+            branch:"public".into(),language:"french".into(),platform:"linux".into(),skip_dlc:vec![],add_dlc:vec![]};
+        ContentRequest::new(req,21,from,vec![(3,30),(7,70)],3,vec![(4,40)],None).unwrap()
+    }
+
+    #[test]
+    fn w41_language_source_target_and_unchanged_extras_are_distinct() {
+        let (job,_)=synthetic_language_job();
+        assert!(job.matches_mount(&job.from,false));
+        assert!(!job.matches_mount(&job.from,true));
+        assert!(!job.plan.matches_scope(11,22));
+        assert!(!job.plan.matches_scope(12,21));
+        assert!(job.plan.matches_target(&[(3,30),(4,40),(7,70)]));
+        assert!(!job.plan.matches_target(&[(3,30),(4,40),(7,71)]));
+        let mounted=crate::ipc::LanguageContent {build:3,mounted:Some("french".into()),depots:vec![(3,30),(4,40)],..job.from.clone()};
+        assert!(job.matches_mount(&mounted,true));
+        for bad in [
+            crate::ipc::LanguageContent{owner:Some(12),..mounted.clone()},
+            crate::ipc::LanguageContent{app_id:77,..mounted.clone()},
+            crate::ipc::LanguageContent{branch:"beta".into(),..mounted.clone()},
+            crate::ipc::LanguageContent{install_dir:mounted.install_dir.join("another"),..mounted.clone()},
+            crate::ipc::LanguageContent{platform:Some("windows".into()),..mounted.clone()},
+            crate::ipc::LanguageContent{mounted:None,..mounted.clone()},
+            crate::ipc::LanguageContent{depots:vec![(7,40)],..mounted.clone()},
+            crate::ipc::LanguageContent{depots:vec![(4,40),(4,40)],..mounted.clone()},
+        ] {assert!(!job.matches_mount(&bad,true));}
+    }
+
+    #[test]
+    fn w41_language_receipts_do_not_cross_requests_or_invent_admission() {
+        use ContentPhase::*;
+        let (old,old_view)=synthetic_language_job(); let (new,new_view)=synthetic_language_job();
+        assert_ne!(old.plan.ticket,new.plan.ticket);
+        assert!(old.claim()); assert!(!old.clone().claim());
+        old.report(Mounted); assert_eq!(old_view.phase(),Submitted);
+        old.report(Accepted); assert_eq!(old_view.phase(),Accepted);
+        assert_eq!(new_view.phase(),Submitted);
+        old_view.retire(); assert!(!old.matches_mount(&old.from,false));
+        old.report(Unverified); old.report(Mounted);
+        assert_eq!(old_view.phase(),Unverified);
+        new.report(Rejected);new.report(Accepted);
+        assert_eq!(new_view.phase(),Rejected);
+        let (lost,pending)=synthetic_language_job();drop(lost);assert_eq!(pending.phase(),Unverified);
+    }
 
     fn title(languages: &[&str]) -> OwnedApp {
         OwnedApp {
