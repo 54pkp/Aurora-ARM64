@@ -27,11 +27,14 @@ pub enum NotificationCategory {
     DownloadComplete,
     LowBattery,
     SystemUpdate,
+    ControllerConnected,
+    ControllerDisconnected,
+    ControllerLowBattery,
 }
 
 impl NotificationCategory {
     /// All supported notification categories in deterministic display order.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 12] = [
         Self::FriendOnline,
         Self::FriendInGame,
         Self::ChatMessage,
@@ -41,13 +44,17 @@ impl NotificationCategory {
         Self::DownloadComplete,
         Self::LowBattery,
         Self::SystemUpdate,
+        Self::ControllerConnected,
+        Self::ControllerDisconnected,
+        Self::ControllerLowBattery,
     ];
 
     /// Default per-category toast, sound, and in-game visibility rule matching Steam Game Mode.
     #[must_use]
     pub const fn default_rule(self) -> CategoryNotifRule {
         match self {
-            Self::FriendOnline | Self::FriendInGame => CategoryNotifRule {
+            Self::FriendOnline | Self::FriendInGame
+            | Self::ControllerConnected | Self::ControllerDisconnected => CategoryNotifRule {
                 show_toast: true,
                 play_sound: false,
                 show_in_game: true,
@@ -57,7 +64,7 @@ impl NotificationCategory {
             | Self::AchievementUnlocked
             | Self::ScreenshotSaved
             | Self::DownloadComplete
-            | Self::LowBattery => CategoryNotifRule {
+            | Self::LowBattery | Self::ControllerLowBattery => CategoryNotifRule {
                 show_toast: true,
                 play_sound: true,
                 show_in_game: true,
@@ -140,7 +147,8 @@ impl PresentationChannel {
             // Other Steam inbox kinds are not aliases for a friend or chat event.
             Self::Popup | Self::Sound | Self::WhilePlaying => matches!(
                 category, FriendOnline | FriendInGame | ChatMessage | AchievementUnlocked
-                    | DownloadComplete | ScreenshotSaved
+                    | DownloadComplete | ScreenshotSaved | ControllerConnected
+                    | ControllerDisconnected | ControllerLowBattery
             ),
         }
     }
@@ -159,6 +167,174 @@ impl PresentationChannel {
             Self::Sound => rule.play_sound = value,
             Self::WhilePlaying => rule.show_in_game = value,
         }
+    }
+}
+
+// These are local controller observations, never handheld power or Steam inbox
+// events. The existing read-only inventory owns the connection generation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ControllerNoticeKind {
+    Connected,
+    Disconnected,
+    LowBattery,
+}
+
+impl ControllerNoticeKind {
+    pub(crate) const fn category(self) -> NotificationCategory {
+        match self {
+            Self::Connected => NotificationCategory::ControllerConnected,
+            Self::Disconnected => NotificationCategory::ControllerDisconnected,
+            Self::LowBattery => NotificationCategory::ControllerLowBattery,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ControllerNotice {
+    pub(crate) kind: ControllerNoticeKind,
+    instance: u32,
+    at: Instant,
+}
+
+#[derive(Clone, Copy)]
+struct ObservedController {
+    connection: client::pads::ConnectionKind,
+    battery: Option<u8>,
+    armed: bool,
+}
+
+const CONTROLLER_INVENTORY_FRESH: Duration = Duration::from_secs(3);
+const CONTROLLER_NOTICE_AGE: Duration = Duration::from_secs(8);
+const CONTROLLER_NOTICE_LIMIT: usize = 64;
+const CONTROLLER_LOW_PCT: u8 = 15;
+
+/// Scope follows the existing header inventory guard. Invalid, discontinuous,
+/// or initial observations are not evidence of an insertion or a removal.
+#[derive(Default)]
+pub(crate) struct ControllerNoticeFeed {
+    seen_at: Option<Instant>,
+    sampled_at: Option<Instant>,
+    devices: BTreeMap<u32, ObservedController>,
+    pending: Vec<ControllerNotice>,
+    live: Vec<ControllerNotice>,
+}
+
+impl ControllerNoticeFeed {
+    pub(crate) fn new(now: Instant) -> Self {
+        Self { seen_at: Some(now), ..Self::default() }
+    }
+
+    fn invalidate(&mut self, now: Instant) -> bool {
+        let changed = !self.live.is_empty() || !self.pending.is_empty();
+        self.seen_at = Some(self.seen_at.map_or(now, |old| old.max(now)));
+        self.sampled_at = None;
+        self.devices.clear();
+        self.pending.clear();
+        self.live.clear();
+        changed
+    }
+
+    fn matches(devices: &BTreeMap<u32, ObservedController>, notice: ControllerNotice) -> bool {
+        let device = devices.get(&notice.instance);
+        match notice.kind {
+            ControllerNoticeKind::Connected => device.is_some(),
+            ControllerNoticeKind::Disconnected => device.is_none(),
+            ControllerNoticeKind::LowBattery => device.is_some_and(|d|
+                d.connection == client::pads::ConnectionKind::Wireless
+                    && d.battery.is_some_and(|pct| pct <= CONTROLLER_LOW_PCT)),
+        }
+    }
+
+    pub(crate) fn observe(&mut self, snapshot: &client::pads::PadInventorySnapshot, now: Instant) -> bool {
+        use client::pads::ConnectionKind;
+        let Some(at) = snapshot.sampled_at else { return self.invalidate(now); };
+        if !snapshot.valid { return self.invalidate(now); }
+        if self.seen_at.is_some_and(|old| at <= old) { return false; }
+        if now.checked_duration_since(at).is_none_or(|age| age >= CONTROLLER_INVENTORY_FRESH) {
+            return self.invalidate(now);
+        }
+
+        let continuous = self.sampled_at.is_some_and(|last|
+            at.checked_duration_since(last).is_some_and(|gap| gap < CONTROLLER_INVENTORY_FRESH));
+        let mut next = BTreeMap::new();
+        let mut low = Vec::new();
+        for row in &snapshot.devices {
+            let id = row.instance_generation;
+            let prior = continuous.then(|| self.devices.get(&id)).flatten();
+            if id == 0 || prior.is_some_and(|d| d.connection != row.connection) {
+                return self.invalidate(now);
+            }
+            let battery = (row.connection == ConnectionKind::Wireless)
+                .then(|| row.battery_percent.filter(|&pct| pct <= 100)).flatten();
+            let armed = match battery {
+                Some(pct) if pct > CONTROLLER_LOW_PCT => true,
+                Some(_) => {
+                    if prior.is_some_and(|d| d.armed) {
+                        low.push(ControllerNotice { kind: ControllerNoticeKind::LowBattery, instance: id, at });
+                    }
+                    false
+                }
+                // Unknown never rearms a low device, nor creates a warning.
+                None => prior.is_some_and(|d| d.armed),
+            };
+            if next.insert(id, ObservedController { connection: row.connection, battery, armed }).is_some() {
+                return self.invalidate(now);
+            }
+        }
+
+        let old_len = self.live.len();
+        self.seen_at = Some(at);
+        self.sampled_at = Some(at);
+        if !continuous {
+            self.devices = next;
+            self.pending.clear();
+            self.live.clear();
+            return old_len != 0;
+        }
+        let removed: Vec<_> = self.devices.keys().filter(|id| !next.contains_key(*id)).copied().collect();
+        let added: Vec<_> = next.keys().filter(|id| !self.devices.contains_key(*id)).copied().collect();
+        let mut emitted = Vec::new();
+        // The producer also rotates generation on connection reclassification.
+        // Mixed disappearance/appearance in one sample cannot prove physical
+        // unplug/replug. Only an unambiguous one-way edge is announced.
+        if removed.is_empty() {
+            emitted.extend(added.into_iter().map(|instance| ControllerNotice {
+                kind: ControllerNoticeKind::Connected, instance, at,
+            }));
+        } else if added.is_empty() {
+            emitted.extend(removed.into_iter().map(|instance| ControllerNotice {
+                kind: ControllerNoticeKind::Disconnected, instance, at,
+            }));
+        }
+        emitted.extend(low);
+        self.devices = next;
+        let devices = &self.devices;
+        let supported = |notice: &ControllerNotice|
+            Self::matches(devices, *notice)
+                && now.checked_duration_since(notice.at).is_some_and(|age| age < CONTROLLER_NOTICE_AGE);
+        self.live.retain(|notice| supported(notice));
+        self.pending.retain(|notice| supported(notice));
+        let changed = old_len != self.live.len() || !emitted.is_empty();
+        self.pending.extend(emitted.iter().copied());
+        self.live.extend(emitted);
+        let excess = self.live.len().saturating_sub(CONTROLLER_NOTICE_LIMIT);
+        self.live.drain(..excess);
+        let excess = self.pending.len().saturating_sub(CONTROLLER_NOTICE_LIMIT);
+        self.pending.drain(..excess);
+        changed
+    }
+
+    pub(crate) fn keeps_visible(&self, notice: ControllerNotice, now: Instant) -> bool {
+        self.sampled_at.and_then(|at| now.checked_duration_since(at))
+            .is_some_and(|age| age < CONTROLLER_INVENTORY_FRESH)
+            && now.checked_duration_since(notice.at).is_some_and(|age| age < CONTROLLER_NOTICE_AGE)
+            && self.live.contains(&notice) && Self::matches(&self.devices, notice)
+    }
+
+    pub(crate) fn take_pending(&mut self, now: Instant) -> Vec<ControllerNotice> {
+        std::mem::take(&mut self.pending).into_iter().filter(|notice|
+            now.checked_duration_since(notice.at).is_some_and(|age| age < CONTROLLER_INVENTORY_FRESH)
+                && self.keeps_visible(*notice, now)).collect()
     }
 }
 
@@ -1102,6 +1278,97 @@ mod tests {
         std::fs::write(&path,serde_json::to_vec(&original).unwrap()).unwrap();
         assert_eq!(transact_policy(&path,&shown,PolicyEdit::Schedule(PopupSchedule::Always),
             |_,_|panic!("stale hidden schedule bit wrote")),Err(PolicyWriteError::Conflict));
+    }
+
+    fn controller_fixture(at: Instant, devices: &[(u32, client::pads::ConnectionKind, Option<u8>)])
+        -> client::pads::PadInventorySnapshot
+    {
+        client::pads::PadInventorySnapshot { valid: true, sampled_at: Some(at),
+            devices: devices.iter().map(|&(instance_generation, connection, battery_percent)|
+                client::pads::PadInventoryEntry { instance_generation, connection, battery_percent }).collect() }
+    }
+
+    #[test]
+    fn w46_controller_observer_seeds_rearms_and_retires_exact_instances() {
+        use client::pads::ConnectionKind::{Wireless, Wired};
+        use ControllerNoticeKind::*;
+        let base = Instant::now();
+        let at = |n| base + Duration::from_millis(n);
+        let mut feed = ControllerNoticeFeed::new(base);
+        // A cached first delivery, first fresh low sample and repeating low do not notify.
+        assert!(!feed.observe(&controller_fixture(base, &[(1, Wireless, Some(10))]), base));
+        assert!(!feed.observe(&controller_fixture(at(100), &[(1, Wireless, Some(10))]), at(100)));
+        assert!(!feed.observe(&controller_fixture(at(200), &[(1, Wireless, Some(9))]), at(200)));
+        assert!(feed.take_pending(at(200)).is_empty());
+        feed.observe(&controller_fixture(at(300), &[(1, Wireless, Some(20))]), at(300));
+        feed.observe(&controller_fixture(at(400), &[(1, Wireless, Some(15)), (2, Wired, Some(1))]), at(400));
+        let notices = feed.take_pending(at(400));
+        assert_eq!(notices.iter().map(|n| n.kind).collect::<Vec<_>>(), [Connected, LowBattery]);
+        let low = notices[1];
+        assert!(feed.keeps_visible(low, at(400)));
+        assert!(feed.take_pending(at(401)).is_empty());
+        feed.observe(&controller_fixture(at(500), &[(1, Wireless, None), (2, Wired, Some(0))]), at(500));
+        assert!(!feed.keeps_visible(low, at(500)));
+        feed.observe(&controller_fixture(at(600), &[(1, Wireless, Some(14)), (2, Wired, Some(0))]), at(600));
+        assert!(feed.take_pending(at(600)).is_empty()); // unknown did not rearm
+        feed.observe(&controller_fixture(at(700), &[(1, Wireless, Some(16)), (2, Wired, None)]), at(700));
+        feed.observe(&controller_fixture(at(800), &[(1, Wireless, Some(13)), (2, Wired, None)]), at(800));
+        let next = feed.take_pending(at(800));
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0].kind, LowBattery);
+        assert_ne!(next[0], low);
+        feed.observe(&controller_fixture(at(900), &[(2, Wired, None)]), at(900));
+        assert!(!feed.keeps_visible(next[0], at(900)));
+        let gone = feed.take_pending(at(900));
+        assert_eq!(gone.len(), 1);
+        assert_eq!(gone[0].kind, Disconnected);
+        assert!(!feed.keeps_visible(notices[0], at(4000))); // stale observation, not a new unplug
+    }
+
+    #[test]
+    fn w46_controller_loss_invalid_and_ambiguous_generation_swap_never_synthesize_hotplug() {
+        use client::pads::ConnectionKind::{Wireless, Wired};
+        let base = Instant::now();
+        let at = |n| base + Duration::from_millis(n);
+        let mut feed = ControllerNoticeFeed::new(base);
+        feed.observe(&controller_fixture(at(100), &[(1, Wireless, Some(70))]), at(100));
+        // Same underlying native key could be reclassified; generation swap is ambiguous.
+        assert!(!feed.observe(&controller_fixture(at(200), &[(2, Wired, Some(2))]), at(200)));
+        assert!(feed.take_pending(at(200)).is_empty());
+        feed.observe(&controller_fixture(at(300), &[(2, Wired, None), (3, Wireless, Some(60))]), at(300));
+        let first = feed.take_pending(at(300));
+        assert_eq!(first.len(), 1);
+        feed.observe(&controller_fixture(at(400), &[(2, Wired, None), (3, Wireless, Some(12))]), at(400));
+        // A loss of inventory is not a disconnect and queued low must be revoked.
+        feed.observe(&client::pads::PadInventorySnapshot::default(), at(500));
+        assert!(!feed.keeps_visible(first[0], at(500)));
+        assert!(feed.take_pending(at(500)).is_empty());
+        feed.observe(&controller_fixture(at(600), &[]), at(600));
+        assert!(feed.take_pending(at(600)).is_empty());
+        feed.observe(&controller_fixture(at(4000), &[(4, Wireless, Some(9))]), at(4000));
+        assert!(feed.take_pending(at(4000)).is_empty()); // new baseline after gap
+        feed.observe(&controller_fixture(at(4100), &[(4, Wireless, Some(9)), (4, Wireless, Some(5))]), at(4100));
+        assert!(feed.take_pending(at(4100)).is_empty()); // duplicate generation invalidates all
+        feed.observe(&controller_fixture(at(4200), &[]), at(4200));
+        assert!(feed.take_pending(at(4200)).is_empty()); // no false disconnect after invalid
+    }
+
+    #[test]
+    fn w46_controller_policy_distinguishes_handheld_safety_and_all_three_channels() {
+        use NotificationCategory::*;
+        let mut p = NotificationPolicy::default();
+        for category in [ControllerConnected, ControllerDisconnected, ControllerLowBattery] {
+            p.rules.insert(category, CategoryNotifRule { show_toast: true, play_sound: true, show_in_game: true });
+        }
+        assert!(p.toggle_cell(ControllerConnected, PresentationChannel::Popup));
+        assert!(!p.allows_category(ControllerConnected, false) && p.allows_sound(ControllerConnected, false));
+        assert!(p.allows_category(ControllerDisconnected, false));
+        assert!(p.allows_category(ControllerLowBattery, false));
+        p.do_not_disturb = true;
+        for category in [ControllerConnected, ControllerDisconnected, ControllerLowBattery] {
+            assert!(!p.allows_category(category, false) && !p.allows_sound(category, true));
+        }
+        assert!(p.allows_category(LowBattery, true)); // handheld exception is not a controller rule
     }
 
     #[test]
