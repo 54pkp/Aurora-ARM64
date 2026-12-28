@@ -1386,7 +1386,7 @@ mod tests {
         entry.mount_summary.total_bytes = 90;
         let receipt = Instant::now();
         let selection = ReadOnlyLibrarySelection::from_visible_row(receipt, &root);
-        let render = |snapshot| observed_detail(&selection, snapshot, |_| "fixture".into())
+        let render = |snapshot: VolumeSnapshot<'_>| observed_detail(&selection, snapshot, |_| "fixture".into())
             .map(|(view, usage)| (view.library, usage.observed));
         let mut wrong = entry.clone();
         wrong.path = PathBuf::from("/fixture/library/wrong");
