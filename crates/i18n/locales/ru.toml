@@ -6786,3 +6786,9 @@
 "Some required items could not be verified." = "Не удалось проверить некоторые необходимые предметы."
 "No required items." = "Необходимых предметов нет."
 "Known required items: {total} ({missing} missing, {unknown} unconfirmed)." = "Известные необходимые предметы: {total} (отсутствуют: {missing}, не подтверждены: {unknown})."
+
+# --- W36 frame limit and discussion readback ---
+"Frame limit requested at launch: {fps} FPS" = "При запуске запрошено ограничение: {fps} FPS"
+"Restart the game to change the launch frame limit" = "Перезапустите игру, чтобы изменить лимит FPS при запуске"
+"In-game frame pacing released" = "Управление темпом кадров в игре прекращено"
+"Reply" = "Ответ"
