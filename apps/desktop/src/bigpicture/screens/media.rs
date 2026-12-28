@@ -1827,12 +1827,54 @@ enum ConfirmKind {
     Share,
 }
 
+/// The album index and basename are not a source identity. In the global
+/// gallery they can even describe another game's equal-named screenshot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ConfirmEntry {
+    source: EntrySource,
+    media: MediaKind,
+    app: AppId,
+    root: PathBuf,
+}
+
+impl ConfirmEntry {
+    fn from_album(album: &Album, scope: AppId) -> Option<Self> {
+        let source = *album.sources.get(album.at)?;
+        // Recordings and per-game screenshot directories have already been
+        // classified by their verified scan source; never infer that source
+        // from a filename extension. Primary may contain validated clips.
+        let media = match source {
+            EntrySource::Recordings => MediaKind::Clip,
+            EntrySource::GameShots(_) => MediaKind::Screenshot,
+            EntrySource::Primary => album.current_kind()?,
+        };
+        Some(Self {
+            source, media,
+            app: album_entry_app_id(album, album.at, scope)?,
+            root: album.current_root_path()?.to_path_buf(),
+        })
+    }
+
+    // The global tile's parsed app tag must agree with the authoritative
+    // recording receipt. Recheck on open and on the committing edge rather
+    // than scanning the private manifest directory on every visual frame.
+    fn owned_for(&self, owner: u64, album: &Album) -> bool {
+        if self.source != EntrySource::Recordings { return true; }
+        let Some(path) = album.current_local_path() else { return false; };
+        if path.parent() != Some(self.root.as_path()) { return false; }
+        recording::owned_recording_assets(&self.root, owner).remove(&path)
+            .is_some_and(|asset| asset.scope.account == owner && asset.scope.app_id == self.app
+                && recording::owned_recording_stamp_current(&asset))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ConfirmState {
     kind: ConfirmKind,
     owner: u64,
     game: AppId,
     shared: bool,
+    entry: ConfirmEntry,
     name: std::ffi::OsString,
     label: String,
     local_path: Option<String>,
@@ -1849,6 +1891,7 @@ impl ConfirmState {
         owner: u64,
         game: AppId,
         shared: bool,
+        entry: ConfirmEntry,
         name: std::ffi::OsString,
         label: String,
         local_path: Option<String>,
@@ -1856,16 +1899,36 @@ impl ConfirmState {
         stamp: Option<FileStamp>,
         return_focus: Id,
     ) -> Option<Self> {
-        if owner as u32 == 0 || game == 0 || name.is_empty() {
+        if owner as u32 == 0 || entry.app == 0 || (game != 0 && game != entry.app)
+            || name.is_empty() || entry.root.as_os_str().is_empty()
+        {
             return None;
         }
         match kind {
             // Shared legacy screenshots are never deletable from this gallery.
             ConfirmKind::Delete if shared || file_id.is_none() => return None,
-            ConfirmKind::Share if stamp.is_none() => return None,
+            ConfirmKind::Share if stamp.is_none() || file_id.is_none() => return None,
             _ => {}
         }
-        Some(Self { kind, owner, game, shared, name, label, local_path, file_id, stamp, return_focus, reviewed: false })
+        Some(Self { kind, owner, game, shared, entry, name, label, local_path, file_id, stamp, return_focus, reviewed: false })
+    }
+
+    fn open_from_album(kind: ConfirmKind, owner: u64, game: AppId, shared: bool,
+        album: &Album, origin: Id) -> Option<Self>
+    {
+        let entry = ConfirmEntry::from_album(album, game)?;
+        if !entry.owned_for(owner, album) { return None; }
+        Self::open(kind, owner, game, shared, entry,
+            album.names.get(album.at)?.clone(), album.label.clone(),
+            album.current_local_path().map(|p| display_local_path(&p)),
+            album.selected_id, album.inspected, origin)
+    }
+
+    fn matches_album(&self, owner: u64, scope: AppId, shared: bool, album: &Album) -> bool {
+        let entry = ConfirmEntry::from_album(album, scope);
+        self.matches_target(owner, scope, shared, entry.as_ref(),
+            album.names.get(album.at).map(std::ffi::OsString::as_os_str),
+            album.selected_id, album.inspected)
     }
 
     fn matches_target(
@@ -1873,16 +1936,58 @@ impl ConfirmState {
         owner: u64,
         game: AppId,
         shared: bool,
+        entry: Option<&ConfirmEntry>,
         name: Option<&std::ffi::OsStr>,
         file_id: Option<FileIdentity>,
         stamp: Option<FileStamp>,
     ) -> bool {
-        if self.owner != owner || self.game != game || self.shared != shared || name != Some(self.name.as_os_str()) {
+        if self.owner != owner || self.game != game || self.shared != shared
+            || entry != Some(&self.entry) || name != Some(self.name.as_os_str())
+            || self.file_id.is_none() || self.file_id != file_id
+        {
             return false;
         }
         match self.kind {
-            ConfirmKind::Delete => !shared && self.file_id.is_some() && self.file_id == file_id,
+            ConfirmKind::Delete => !shared && self.stamp.is_none_or(|old| Some(old) == stamp),
             ConfirmKind::Share => self.stamp.is_some() && self.stamp == stamp,
+        }
+    }
+
+    fn copy_for(kind: ConfirmKind, media: MediaKind) -> (&'static str, &'static str, &'static str, Kind) {
+        match (kind, media) {
+            (ConfirmKind::Delete, MediaKind::Screenshot) => (
+                t!("Delete this screenshot?"),
+                t!("This permanently deletes the screenshot and its thumbnail from this device."),
+                t!("Confirm delete"), Kind::Danger,
+            ),
+            (ConfirmKind::Delete, MediaKind::Clip) => (
+                t!("Delete this recording?"),
+                t!("This permanently deletes the recording and its thumbnail from this device."),
+                t!("Confirm delete"), Kind::Danger,
+            ),
+            (ConfirmKind::Share, MediaKind::Screenshot) => (
+                t!("Locate screenshot file"),
+                t!("Local file only (never auto-uploaded). Copy this exact path to the clipboard?"),
+                t!("Copy path"), Kind::Primary,
+            ),
+            (ConfirmKind::Share, MediaKind::Clip) => (
+                t!("Locate recording file"),
+                t!("Local file only (never auto-uploaded). Copy this exact path to the clipboard?"),
+                t!("Copy path"), Kind::Primary,
+            ),
+        }
+    }
+
+    fn feedback(kind: ConfirmKind, media: MediaKind, success: bool) -> &'static str {
+        match (kind, media, success) {
+            (ConfirmKind::Share, MediaKind::Screenshot, true) => t!("Screenshot path copied"),
+            (ConfirmKind::Share, MediaKind::Clip, true) => t!("Recording path copied"),
+            (ConfirmKind::Share, MediaKind::Screenshot, false) => t!("Unable to load local screenshots"),
+            (ConfirmKind::Share, MediaKind::Clip, false) => t!("Unable to load local recording"),
+            (ConfirmKind::Delete, MediaKind::Screenshot, true) => t!("Screenshot deleted"),
+            (ConfirmKind::Delete, MediaKind::Clip, true) => t!("Recording deleted"),
+            (ConfirmKind::Delete, MediaKind::Screenshot, false) => t!("Couldn't delete screenshot"),
+            (ConfirmKind::Delete, MediaKind::Clip, false) => t!("Couldn't delete recording"),
         }
     }
 }
@@ -2014,6 +2119,14 @@ impl TrimModalState {
             return true;
         }
         false
+    }
+
+    /// Motion preview never credits the export gate. Keep the original
+    /// source/range/cursor/job selection while requiring a new endpoint paint.
+    fn prepare_motion_preview(&mut self) {
+        self.reviewed = false;
+        self.review_frame = None;
+        self.rail_held = false;
     }
 
     fn can_export(&self) -> bool {
@@ -3533,7 +3646,7 @@ impl Gallery {
                     || id == trim_cancel_id()
                     || id == trim_export_id()
                     || id == trim_retry_id()
-                    || ["point-dec", "point-inc", "set-start", "set-end", "job-prev", "job-next", "job-check"]
+                    || ["point-dec", "point-inc", "set-start", "set-end", "preview-selection", "job-prev", "job-next", "job-check"]
                         .into_iter().any(|kind| id == trim_control_id(kind))
                     || id == trim_start_dec_id()
                     || id == trim_start_inc_id()
@@ -3825,10 +3938,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
         let valid = {
             let confirm = bp.media.confirm.as_ref().unwrap();
             let album = bp.media.album.as_ref().filter(|a| a.at < a.names.len());
-            let name = album.and_then(|a| a.names.get(a.at)).map(std::ffi::OsString::as_os_str);
-            let file_id = album.and_then(|a| a.selected_id);
-            let file_stamp = album.and_then(|a| a.inspected);
-            same && confirm.matches_target(owner, id, bp.media.shared, name, file_id, file_stamp)
+            same && album.is_some_and(|a| confirm.matches_album(owner, id, bp.media.shared, a))
         };
         if !valid {
             bp.media.cancel_confirm(&mut bp.focus);
@@ -3837,6 +3947,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
             let confirm = bp.media.confirm.as_mut().unwrap();
             let legacy_ready = confirm.reviewed;
             let kind = confirm.kind;
+            let media = confirm.entry.media;
             let label = confirm.label.as_str();
             let local_path = confirm.local_path.as_deref();
             let target_name = confirm.name.as_os_str();
@@ -3864,20 +3975,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
                 p.rect_filled(card, paint::radius(16.0 * s), f.t.surface);
                 p.rect_stroke(card, paint::radius(16.0 * s), egui::Stroke::new(1.5 * s, f.t.border), egui::StrokeKind::Inside);
             }
-            let (title_text, body_text, ok_label, ok_kind) = match kind {
-                ConfirmKind::Delete => (
-                    t!("Delete this screenshot?"),
-                    t!("This permanently deletes the screenshot and its thumbnail from this device."),
-                    t!("Confirm delete"),
-                    Kind::Danger,
-                ),
-                ConfirmKind::Share => (
-                    t!("Locate screenshot file"),
-                    t!("Local file only (never auto-uploaded). Copy this exact path to the clipboard?"),
-                    t!("Copy path"),
-                    Kind::Primary,
-                ),
-            };
+            let (title_text, body_text, ok_label, ok_kind) = ConfirmState::copy_for(kind, media);
             let inner = card.shrink2(vec2(28.0 * s, 24.0 * s));
             let mut y = inner.top();
             let title_col = if steam_skin { super::super::steam_skin::SpPalette::HIGH_EMPHASIS } else { f.t.text };
@@ -3949,15 +4047,28 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
                 bp.media.cancel_confirm(&mut bp.focus);
                 ui.ctx().request_repaint();
             } else if positive {
+                // Recheck the exact frozen ticket and live recording owner/app
+                // receipt before clipboard or deletion; a removed/replaced
+                // receipt cannot authorize a stale visible confirmation.
+                let current = bp.media.album.as_ref().is_some_and(|a|
+                    confirm.matches_album(owner, id, bp.media.shared, a)
+                        && confirm.entry.owned_for(owner, a));
+                if !current {
+                    bp.media.cancel_confirm(&mut bp.focus);
+                    bp.media.refresh = true;
+                    f.app.toast(f.now, t!("Unable to load local media"), "");
+                    ui.ctx().request_repaint();
+                    return f.view.height();
+                }
                 match kind {
                     ConfirmKind::Share => {
                         let copied = bp.media.album.as_ref().and_then(validated_share_copy_path);
                         if let Some(path) = copied {
                             ui.ctx().copy_text(path);
-                            f.app.toast(f.now, t!("Screenshot path copied"), "");
+                            f.app.toast(f.now, ConfirmState::feedback(kind, media, true), "");
                         } else {
                             bp.media.refresh = true;
-                            f.app.toast(f.now, t!("Unable to load local screenshots"), "");
+                            f.app.toast(f.now, ConfirmState::feedback(kind, media, false), "");
                         }
                         bp.media.cancel_confirm(&mut bp.focus);
                     }
@@ -3977,11 +4088,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
                         } else { shot_focus_id() };
                         bp.media.pending_focus = Some(interim);
                         restore_focus(&mut bp.focus, interim);
-                        if deleted {
-                            f.app.toast(f.now, t!("Screenshot deleted"), "");
-                        } else {
-                            f.app.toast(f.now, t!("Couldn't delete screenshot"), "");
-                        }
+                        f.app.toast(f.now, ConfirmState::feedback(kind, media, deleted), "");
                     }
                 }
                 ui.ctx().request_repaint();
@@ -4032,10 +4139,10 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
                 exact_review_ready(bp.media.trim_review.as_ref(), k));
             let retry = source_current && matches!(bp.media.trim_review.as_ref(), Some(TrimReview::Failed { .. }));
             let has_jobs = !jobs.is_empty();
-            let nominal_h = (if has_jobs { 752.0 } else { 678.0 }) + if retry { 54.0 } else { 0.0 };
+            let nominal_h = (if has_jobs { 806.0 } else { 732.0 }) + if retry { 54.0 } else { 0.0 };
             let s = f.s.min(area.height() / nominal_h).min(area.width() / 700.0).max(0.1);
             let card_w = area.width().min(700.0 * s);
-            let card_h = area.height().min(nominal_h * s + (44.0 - 48.0 * s).max(0.0) * 7.0);
+            let card_h = area.height().min(nominal_h * s + (44.0 - 48.0 * s).max(0.0) * 8.0);
             let card = Rect::from_center_size(area.center(), vec2(card_w, card_h));
             let mut dismissed = false;
             if steam_skin {
@@ -4068,7 +4175,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
             // Reserve the rail, both endpoint controls, both existing step rows,
             // optional original-job/retry rows, and a stable footer before sizing frames.
             let foot_y = inner.bottom() - btn_h;
-            let rows = 4 + usize::from(has_jobs) + usize::from(retry);
+            let rows = 5 + usize::from(has_jobs) + usize::from(retry);
             let job_label_h = if has_jobs { 18.0 * s } else { 0.0 };
             let tile_h = (tile_w * 9.0 / 16.0).min(150.0 * s)
                 .min((foot_y - y - 28.0 * s - job_label_h - rows as f32 * stride).max(0.0));
@@ -4213,6 +4320,19 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
                 ui.ctx().request_repaint();
             }
 
+            // Motion playback uses the same immutable key, but never grants
+            // endpoint review or export. Wait for an in-flight endpoint seek
+            // to settle before offering this different, private decoder path.
+            let preview_id = trim_control_id("preview-selection");
+            let preview_rect = edge(inner.left(), y, inner.width());
+            let can_preview = source_current && !mutating && !unconfirmed
+                && !f.app.recording_trim.is_pending()
+                && !matches!(bp.media.trim_review.as_ref(), Some(TrimReview::Pending(_)))
+                && player::can_offer(bp.media.album.as_ref(), bp.media.shared);
+            let preview = button(bp, preview_id, preview_rect, t!("Preview selection (muted)"),
+                can_preview, false, controls_clip);
+            y += stride;
+
             let mut recheck = None;
             if has_jobs {
                 // Stable by original job ID, not by a recycled row or the newly
@@ -4258,13 +4378,26 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
             bp.preferred = Some(trim_cancel_id());
             let cancel = button(bp, trim_cancel_id(), cancel_rect, t!("Cancel"), true, false, clip);
             let review_presented = trim_review_presented(matching, previews_visible, source_current, mutating);
-            let export_available = review_presented && reviewed && !unconfirmed && recheck.is_none()
+            let export_available = review_presented && reviewed && !unconfirmed && !preview && recheck.is_none()
                 && !f.app.recording_trim.is_pending();
             let export = button(bp, trim_export_id(), export_rect, t!("Export trimmed clip"), export_available, true, clip);
             // Only a previous complete frame can enable export. Drag/click,
             // any range change, dismissal and recheck cannot leak confirm to it.
             if cancel || dismissed {
                 bp.media.cancel_trim(&mut bp.focus);
+                ui.ctx().request_repaint();
+            } else if preview && can_preview && recheck.is_none()
+                && let Some(current) = bp.media.trim.as_ref().and_then(TrimModalState::review_key)
+                && draft_key.as_ref() == Some(&current)
+            {
+                if let Some(session) = player::Session::open_selection(
+                    &bp.media, f.app, ui.ctx(), current, preview_id, bp.page_focus_epoch)
+                {
+                    if let Some(draft) = bp.media.trim.as_mut() { draft.prepare_motion_preview(); }
+                    bp.media.local_player = Some(session);
+                } else {
+                    f.app.toast(f.now, player::disabled_reason(), "");
+                }
                 ui.ctx().request_repaint();
             } else if let Some(job_id) = recheck {
                 if let Some(draft) = bp.media.trim.clone()
@@ -4557,9 +4690,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
         };
         if let Some((kind, origin)) = requested {
             let pending_confirm = bp.media.album.as_ref().and_then(|album| {
-                let name = album.names.get(album.at)?.clone();
-                let local_path = album.current_local_path().map(|p| display_local_path(&p));
-                ConfirmState::open(kind, owner, id, shared, name, album.label.clone(), local_path, album.selected_id, album.inspected, origin)
+                ConfirmState::open_from_album(kind, owner, id, shared, album, origin)
             });
             if let Some(confirm) = pending_confirm {
                 bp.media.begin_confirm(&mut bp.focus, confirm);
@@ -4567,7 +4698,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
                 return f.view.height();
             } else {
                 bp.media.refresh = true;
-                f.app.toast(f.now, t!("Unable to load local screenshots"), "");
+                f.app.toast(f.now, t!("Unable to load local media"), "");
             }
         }
     }
@@ -5841,20 +5972,7 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
         };
         if let Some((kind, origin)) = requested {
             let pending_confirm = bp.media.album.as_ref().and_then(|album| {
-                let name = album.names.get(album.at)?.clone();
-                let local_path = album.current_local_path().map(|p| display_local_path(&p));
-                ConfirmState::open(
-                    kind,
-                    owner,
-                    id,
-                    shared,
-                    name,
-                    album.label.clone(),
-                    local_path,
-                    album.selected_id,
-                    album.inspected,
-                    origin,
-                )
+                ConfirmState::open_from_album(kind, owner, id, shared, album, origin)
             });
             if let Some(confirm) = pending_confirm {
                 bp.media.begin_confirm(&mut bp.focus, confirm);
@@ -5862,7 +5980,7 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
                 return f.view.height();
             } else {
                 bp.media.refresh = true;
-                f.app.toast(f.now, t!("Unable to load local screenshots"), "");
+                f.app.toast(f.now, t!("Unable to load local media"), "");
             }
         }
     }
@@ -6617,6 +6735,71 @@ mod tests {
     }
 
     #[test]
+    fn w27_confirmation_ticket_keeps_scope_source_kind_and_file_identity() {
+        let id = FileIdentity(1, 42);
+        let stamp = FileStamp(1, 42, 100, 1, 0);
+        let name = std::ffi::OsStr::new("same-name.mp4");
+        let recording = ConfirmEntry { source: EntrySource::Recordings, media: MediaKind::Clip,
+            app: 730, root: "/fixture/recordings".into() };
+        for kind in [ConfirmKind::Delete, ConfirmKind::Share] {
+            // Media(0) is the global scope, but the selected entity has its own
+            // verified application. The old zero-app blanket denial was wrong.
+            let ticket = ConfirmState::open(kind, 7, 0, false, recording.clone(),
+                name.to_owned(), "label".into(), None, Some(id), Some(stamp), control_id(3)).unwrap();
+            let matches = |scope, owner, entry: &ConfirmEntry, file_id, file_stamp|
+                ticket.matches_target(owner, scope, false, Some(entry), Some(name), Some(file_id), Some(file_stamp));
+            assert!(matches(0, 7, &recording, id, stamp));
+            assert!(!matches(730, 7, &recording, id, stamp));
+            assert!(!matches(0, 8, &recording, id, stamp));
+            for altered in [
+                ConfirmEntry { source: EntrySource::Primary, ..recording.clone() },
+                ConfirmEntry { media: MediaKind::Screenshot, ..recording.clone() },
+                ConfirmEntry { root: "/fixture/other".into(), ..recording.clone() },
+                ConfirmEntry { app: 440, ..recording.clone() },
+            ] { assert!(!matches(0, 7, &altered, id, stamp)); }
+            assert!(!matches(0, 7, &recording, FileIdentity(1, 43), stamp));
+            assert!(!matches(0, 7, &recording, id, FileStamp(1, 42, 101, 2, 0)));
+            assert!(!ticket.matches_target(7, 0, true, Some(&recording), Some(name), Some(id), Some(stamp)));
+            assert_ne!(ConfirmState::copy_for(kind, MediaKind::Clip).0, ConfirmState::copy_for(kind, MediaKind::Screenshot).0);
+            for success in [false, true] {
+                assert_ne!(ConfirmState::feedback(kind, MediaKind::Clip, success),
+                    ConfirmState::feedback(kind, MediaKind::Screenshot, success));
+            }
+            let mut bp = BigPicture::default();
+            let mut gallery = Gallery::default();
+            gallery.begin_confirm(&mut bp.focus, ticket);
+            gallery.cancel_confirm(&mut bp.focus);
+            assert!(gallery.confirm.is_none());
+        }
+    }
+
+    #[test]
+    fn w27_motion_preview_does_not_change_draft_or_credit_trim_export() {
+        let mut draft = TrimModalState::open("/fixture/a.mp4".into(), "clip".into(), 100, 12, control_id(1)).unwrap();
+        draft.range = ClipTrimRange { start_secs: 2, end_secs: 10 };
+        draft.cursor_secs = 5;
+        draft.selected_recheck = Some(77);
+        assert!(draft.record_presentation(10, true));
+        assert!(draft.previously_presented(11));
+        let original = draft.clone();
+        draft.prepare_motion_preview();
+        assert_eq!(draft.range, original.range);
+        assert_eq!(draft.cursor_secs, original.cursor_secs);
+        assert_eq!(draft.source_path, original.source_path);
+        assert_eq!(draft.selected_recheck, original.selected_recheck);
+        assert_eq!(draft.return_focus, original.return_focus);
+        assert!(!draft.previously_presented(12));
+        assert!(draft.record_presentation(12, true));
+        assert!(!draft.previously_presented(12));
+        assert!(draft.previously_presented(13));
+    }
+
+    fn confirm_fixture_entry(app: AppId) -> ConfirmEntry {
+        ConfirmEntry { source: EntrySource::Primary, media: MediaKind::Screenshot,
+            app, root: PathBuf::from("/fixture/screenshots") }
+    }
+
+    #[test]
     fn delete_and_share_confirmations_default_to_cancel_and_enforce_scope() {
         let mut bp = BigPicture::default();
         let mut gallery = Gallery::default();
@@ -6624,16 +6807,16 @@ mod tests {
         let fstamp = FileStamp(1, 42, 1024, 10, 0);
 
         // Delete is refused for shared legacy screenshots or missing file identity.
-        assert!(ConfirmState::open(ConfirmKind::Delete, 7, 10, true, "a.png".into(), "a.png".into(), None, Some(fid), Some(fstamp), control_id(3)).is_none());
-        assert!(ConfirmState::open(ConfirmKind::Delete, 7, 10, false, "a.png".into(), "a.png".into(), None, None, None, control_id(3)).is_none());
+        assert!(ConfirmState::open(ConfirmKind::Delete, 7, 10, true, confirm_fixture_entry(10), "a.png".into(), "a.png".into(), None, Some(fid), Some(fstamp), control_id(3)).is_none());
+        assert!(ConfirmState::open(ConfirmKind::Delete, 7, 10, false, confirm_fixture_entry(10), "a.png".into(), "a.png".into(), None, None, None, control_id(3)).is_none());
         // Share requires a verified decoded stamp.
-        assert!(ConfirmState::open(ConfirmKind::Share, 7, 10, false, "a.png".into(), "a.png".into(), None, Some(fid), None, control_id(2)).is_none());
+        assert!(ConfirmState::open(ConfirmKind::Share, 7, 10, false, confirm_fixture_entry(10), "a.png".into(), "a.png".into(), None, Some(fid), None, control_id(2)).is_none());
 
-        let del = ConfirmState::open(ConfirmKind::Delete, 7, 10, false, "a.png".into(), "a.png".into(), Some("/steam/userdata/7/760/remote/10/screenshots/a.png".into()), Some(fid), None, control_id(3)).unwrap();
+        let del = ConfirmState::open(ConfirmKind::Delete, 7, 10, false, confirm_fixture_entry(10), "a.png".into(), "a.png".into(), Some("/steam/userdata/7/760/remote/10/screenshots/a.png".into()), Some(fid), None, control_id(3)).unwrap();
         assert!(!del.reviewed);
-        assert!(del.matches_target(7, 10, false, Some(std::ffi::OsStr::new("a.png")), Some(fid), None));
-        assert!(!del.matches_target(8, 10, false, Some(std::ffi::OsStr::new("a.png")), Some(fid), None));
-        assert!(!del.matches_target(7, 10, false, Some(std::ffi::OsStr::new("a.png")), Some(FileIdentity(1, 99)), None));
+        assert!(del.matches_target(7, 10, false, Some(&confirm_fixture_entry(10)), Some(std::ffi::OsStr::new("a.png")), Some(fid), None));
+        assert!(!del.matches_target(8, 10, false, Some(&confirm_fixture_entry(10)), Some(std::ffi::OsStr::new("a.png")), Some(fid), None));
+        assert!(!del.matches_target(7, 10, false, Some(&confirm_fixture_entry(10)), Some(std::ffi::OsStr::new("a.png")), Some(FileIdentity(1, 99)), None));
 
         bp.focus.by_pointer = true;
         gallery.step = 1;
@@ -6732,6 +6915,7 @@ mod tests {
             7,
             10,
             false,
+            confirm_fixture_entry(10),
             "boss.png".into(),
             "boss.png".into(),
             None,
@@ -6762,6 +6946,7 @@ mod tests {
             7,
             10,
             false,
+            confirm_fixture_entry(10),
             "boss.png".into(),
             "boss.png".into(),
             None,
@@ -6810,6 +6995,7 @@ mod tests {
             7,
             10,
             false,
+            confirm_fixture_entry(10),
             "shot.png".into(),
             "shot.png".into(),
             None,
@@ -6924,6 +7110,7 @@ mod tests {
                 42,
                 730,
                 true,
+                confirm_fixture_entry(730),
                 "20261217120000_1.png".into(),
                 "20261217120000_1.png".into(),
                 None,
