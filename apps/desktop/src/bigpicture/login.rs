@@ -659,9 +659,7 @@ fn show_inner(bp: &mut BigPicture, app: &mut SteamApp, ui: &mut Ui) {
                 true
             }
             LoginScreen::ConnectionError => {
-                if let Some(err) = app.login.connection_error.clone() {
-                    crate::offline_ui::choose_connection(app, &err, crate::offline_ui::ConnectionChoice::Back);
-                }
+                crate::offline_ui::dismiss_connection(app);
                 true
             }
             LoginScreen::Form if !app.saved.is_empty() => {
@@ -1683,7 +1681,8 @@ fn recovery_controls(view: Rect, width: f32, scale: f32, widths: &[f32]) -> Reco
 fn draw_connection_error(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> Option<Id> {
     use crate::offline_ui::ConnectionChoice as Choice;
     let err = f.app.login.connection_error.clone()?;
-    let scope = (f.app.login.saved_focus, err.offline_ready);
+    let visit = f.app.login.connection_visit()?;
+    let scope = (visit, f.app.login.saved_focus, err.offline_ready);
     let retry = if err.offline_ready { Kind::Secondary } else { Kind::Primary };
     let mut buttons = vec![
         (err_retry_id(), Some(icons::REFRESH), t!("Retry connection"), retry, Choice::Retry),
@@ -1707,7 +1706,8 @@ fn draw_connection_error(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> Opt
     let at = |line: f32| pos2(cx, layout.top + line * s);
     p.text(at(0.0), Align2::CENTER_TOP, icons::PLUGS, w::font(40.0 * s), ink.away);
     paint::line(&p, at(50.0), Align2::CENTER_TOP, t!("Connection error"), w::font_bold(30.0 * s), ink.text, col_w);
-    let subtitle = t!("Aurora can't reach the Steam servers right now.");
+    let subtitle = f.app.login.recovery_notice.map_or_else(
+        || t!("Aurora can't reach the Steam servers right now."), crate::login::RecoveryNotice::label);
     let font = w::font(18.0 * s);
     let sw = paint::text_width(&p, subtitle, font.clone()).min(col_w);
     paint::wrapped(&p, at(90.0) - vec2(sw * 0.5, 0.0), subtitle, font, ink.dim, sw, 2);
@@ -1801,7 +1801,8 @@ fn draw_connection_error(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> Opt
     }
 
     if let Some(choice) = choice {
-        crate::offline_ui::choose_connection(f.app, &err, choice);
+        crate::offline_ui::choose_connection(f.app, &err, visit, choice);
+        ui.ctx().request_repaint();
     }
     Some(if err.offline_ready { err_offline_id() } else { err_retry_id() }.with(scope))
 }
@@ -1953,25 +1954,31 @@ fn draw_splash(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> Option<Id> {
     let offline_w = can_offline.then(|| paint::pill_width(ui, true, t!("Start in offline mode"), s).max(220.0 * s));
     let cancel_w = paint::pill_width(ui, false, t!("Cancel"), s).max(180.0 * s);
     let (offline_r, cancel_r) = splash_action_layout(f.view, f.pad, s, y, offline_w, cancel_w);
+    let visit = f.app.login.splash_recovery_visit();
+    let scoped_offline = splash_offline_id().with(visit);
+    let scoped_cancel = splash_cancel_id().with(visit);
     let offline_clicked = offline_r.is_some_and(|r| {
-        pill_btn(bp, ui, f, splash_offline_id(), r, Some(icons::PLUGS), t!("Start in offline mode"), Kind::Primary)
+        pill_btn(bp, ui, f, scoped_offline, r, Some(icons::PLUGS), t!("Start in offline mode"), Kind::Primary)
     });
-    let cancel_clicked = pill_btn(bp, ui, f, splash_cancel_id(), cancel_r, None, t!("Cancel"), Kind::Secondary);
+    let cancel_clicked = pill_btn(bp, ui, f, scoped_cancel, cancel_r, None, t!("Cancel"), Kind::Secondary);
     if cancel_clicked {
         retire_login_ui(bp, f.app);
         f.app.client.send(f.app.login.cancel_login());
         ui.ctx().request_repaint();
-    } else if offline_clicked
-        && !bp.focus.moved
-        && let Some(cmd) = f.app.login.start_offline_now()
-    {
-        f.app.state.last_error = None;
-        bp.focus.current = None;
-        f.app.client.send(cmd);
+    } else if offline_clicked && !bp.focus.moved {
+        if crate::offline_ui::choose_splash_offline(f.app) {
+            bp.focus.current = None;
+        }
         ui.ctx().request_repaint();
     }
+    if let Some(notice) = f.app.login.recovery_notice {
+        let font = w::font(15.0 * s);
+        let width = f.view.width() - 2.0 * f.pad;
+        paint::line(&p, pos2(f.view.center().x, bar_r.top() - 7.0 * s), Align2::CENTER_BOTTOM,
+            notice.label(), font, ink.faint, width);
+    }
 
-    Some(if can_offline { splash_offline_id() } else { splash_cancel_id() })
+    Some(if can_offline { scoped_offline } else { scoped_cancel })
 }
 
 // ---------- 5. Saved accounts picker ----------
@@ -2002,8 +2009,10 @@ fn draw_saved(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, compact: bool, pr
     let toggle = compact_btn(bp, ui, f, toggle_id, toggle_rect, Some(icons::PLUGS), label, offline);
     y += (if compact { 50.0 } else { 56.0 } * s).max(toggle_h + 6.0);
 
-    if let Some(e) = &f.app.state.last_error {
-        let error = format!("{}  {}", icons::WARNING, crate::login::login_error_text(e));
+    let reason = f.app.login.recovery_notice.map(|n| n.label().to_owned())
+        .or_else(|| f.app.state.last_error.as_deref().map(crate::login::login_error_text));
+    if let Some(reason) = reason {
+        let error = format!("{}  {reason}", icons::WARNING);
         let font = w::font(18.0 * s);
         let width = paint::text_width(&p, &error, font.clone()).min(avail_w);
         let at = pos2(f.view.center().x - width * 0.5, y);
@@ -2283,14 +2292,11 @@ fn draw_saved(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, compact: bool, pr
             f.app.login.bp_forget_confirm = Some((account, owner, f.now + FORGET_CONFIRM_SECS));
         }
     } else if let Some(SavedPick::Login(account, owner)) = pick {
-        if let Some(cmd) = f.app.login.begin_saved(account.clone(), owner, f.app.prefs.auto_login.as_deref(), f.app.prefs.wants_offline) {
+        if crate::login::queue_saved_pick(f.app, account, owner) {
             retire_picker_draft(&mut f.app.login);
             retire_login_ui(bp, f.app);
-            let offline_ready = !f.app.login.loading_offline
-                && client::offline::inspect_account_for(owner, &account).is_ok();
-            f.app.login.set_splash_offline_ready(offline_ready);
-            f.app.client.send(cmd);
         }
+        ui.ctx().request_repaint();
     } else if matches!(pick, Some(SavedPick::Add)) {
         f.app.login.open_add_account();
         retire_login_ui(bp, f.app);
