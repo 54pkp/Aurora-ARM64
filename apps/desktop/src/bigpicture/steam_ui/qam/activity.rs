@@ -412,7 +412,7 @@ enum PreviewKind {
     Friend { compact: bool },
 }
 
-#[derive(Clone, Copy, Hash)]
+#[derive(Clone, Copy, Debug, Hash)]
 enum ActivityPressDomain {
     Notice,
     Friend,
