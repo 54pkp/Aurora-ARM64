@@ -403,7 +403,16 @@ fn paint_menu_row(
         let primary = hit.response.as_ref().is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
         let down = hit.response.as_ref().is_some_and(|r| r.is_pointer_button_down_on());
         let visible = active && primitives::selection_row_visible(rect, clip.intersect(ui.clip_rect()));
+        let frame=ui.ctx().cumulative_frame_nr();
+        let switch_row=matches!(row.target,MainMenuTarget::SwitchWindows(_));
+        let plan=if switch_row{
+            ui.ctx().data(|d|d.get_temp::<(u64,u64)>(Id::unique("w16-window-plan")))
+                .filter(|(at,_)|*at==frame)
+        }else{None};
+        let previous=ui.ctx().data(|d|d.get_temp::<(u64,u64)>(Id::unique("w16-window-seen")));
+        let switch_ready=!switch_row||window_plan_fresh(plan,previous,frame);
         let pointer_id = match row.target {
+            MainMenuTarget::SwitchWindows(_) => ui.id().with((row.id,owner_game,plan.map(|(_,g)|g))),
             MainMenuTarget::SaveRecentRecording(launch, ticket) => ui.id().with((row.id, owner_game, launch, ticket)),
             MainMenuTarget::RecordingMedia(launch) => ui.id().with((row.id, owner_game, launch)),
             _ => ui.id().with((row.id, owner_game)),
@@ -413,7 +422,13 @@ fn paint_menu_row(
         // Generic item still registers invisible rows so D-pad can navigate there;
         // the menu alone refuses selection while revealing or coalescing direction+A.
         let picked = hit.activated && visible && focus.last_dir.is_none()
-            && (!clicked || pointer_ok);
+            && (!clicked || pointer_ok) && switch_ready && !ui.ctx().will_discard();
+        if let Some(stamp)=plan.filter(|_|visible&&!ui.ctx().will_discard()){
+            ui.ctx().data_mut(|d|{
+                d.insert_temp(Id::unique("w16-window-seen"),stamp);
+                if picked{d.insert_temp(Id::unique("w16-window-pick"),stamp);}
+            });
+        }
         if !clicked && hit.activated && hit.focused && !picked {
             focus.moved = true;
             ui.ctx().request_repaint();
@@ -424,7 +439,9 @@ fn paint_menu_row(
         (false, 0.0, false)
     };
 
-    let reduced_motion = paint::is_reduced_motion_ctx(ui.ctx());
+    let frame=ui.ctx().cumulative_frame_nr();
+    let reduced_motion=paint::is_reduced_motion_ctx(ui.ctx())||ui.ctx().data(|d|
+        d.get_temp::<(u64,bool)>(Id::unique("w16-menu-motion"))==Some((frame,true)));
     let high_contrast = ui.ctx().data(|d| {
         d.get_temp::<bool>(Id::unique("aurora_decky_live_high_contrast"))
             .unwrap_or(false)
@@ -460,6 +477,17 @@ fn paint_menu_row(
         |icon_rect| icon_uri.is_some_and(|uri| w::paint_cover(ui, icon_rect, uri, CornerRadius::ZERO)),
     );
     picked
+}
+
+// A newly discovered or changed plan must have been painted in a preceding
+// frame; selecting an old row/held pointer cannot target its replacement.
+fn window_plan_fresh(plan:Option<(u64,u64)>,seen:Option<(u64,u64)>,frame:u64)->bool{
+    matches!((plan,seen),(Some((now,g)),Some((before,old))) if now==frame&&g==old&&frame.checked_sub(before)==Some(1))
+}
+fn record_menu_target(slot:&mut Option<MainMenuTarget>,ambiguous:&mut bool,target:MainMenuTarget){
+    if *ambiguous{return;}
+    if slot.is_some_and(|prior|prior!=target){*slot=None;*ambiguous=true;}
+    else{*slot=Some(target);}
 }
 
 /// Draw the root menu and, while open, its right-hand running-game controls.
@@ -599,6 +627,7 @@ pub(crate) fn draw(
         - if running_panel { 0.0 } else { scroll_pos };
     let header_y = y;
     let mut activated = None;
+    let mut ambiguous=false;
 
     if let Some(running) = &model.running_game {
         let entry = running_game_entry(running, running_panel);
@@ -607,7 +636,7 @@ pub(crate) fn draw(
             &body_ui, (!running_panel).then_some(&mut *focus), &entry, MenuPane::Root,
             rect, body_clip, s, active, running.icon_uri.as_deref(), Some(running.app_id),
         ) {
-            activated = Some(entry.target);
+            record_menu_target(&mut activated,&mut ambiguous,entry.target);
         }
         y += row_h;
         let divider = Rect::from_min_size(pos2(viewport.left(), y), vec2(viewport.width(), divider_h));
@@ -621,7 +650,7 @@ pub(crate) fn draw(
             &body_ui, (!running_panel).then_some(&mut *focus), row, MenuPane::Root, rect, body_clip, s, active, None,
             model.running_game.as_ref().map(|game| game.app_id),
         ) {
-            activated = Some(row.target);
+            record_menu_target(&mut activated,&mut ambiguous,row.target);
         }
         y += row_h;
         if idx == 5 && divider_h > 0.0 {
@@ -645,7 +674,7 @@ pub(crate) fn draw(
             let rect = Rect::from_min_size(pos2(right.left(), y), vec2(right.width(), row_h));
             if paint_menu_row(&right_ui, Some(&mut *focus), row, MenuPane::RunningControls, rect, clip, s, active, None,
                 model.running_game.as_ref().map(|game| game.app_id)) {
-                activated = Some(row.target);
+                record_menu_target(&mut activated,&mut ambiguous,row.target);
             }
             y += row_h + row_gap;
         }
@@ -674,7 +703,8 @@ pub(crate) fn draw(
         menu::scroll_body(&body_ui, focus, scroll, viewport, content_h, stick_delta, active);
     }
 
-    (activated, dismissed_outside && !drag_blocked)
+    let dismissed=dismissed_outside&&!drag_blocked;
+    (if dismissed||ambiguous{None}else{activated},dismissed)
 }
 
 #[cfg(test)]
@@ -1452,5 +1482,26 @@ mod tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod w16_menu_window_fixture_tests{
+    use super::*;
+    #[test]
+    fn w16_window_plan_requires_prior_visible_generation(){
+        assert!(!window_plan_fresh(Some((9,5)),None,9));
+        assert!(!window_plan_fresh(Some((9,5)),Some((9,5)),9));
+        assert!(!window_plan_fresh(Some((9,5)),Some((8,4)),9));
+        assert!(!window_plan_fresh(Some((9,5)),Some((6,5)),9));
+        assert!(window_plan_fresh(Some((9,5)),Some((8,5)),9));
+    }
+    #[test]
+    fn w16_menu_conflicting_pad_and_touch_never_select_later_target(){
+        let mut selected=None;let mut ambiguous=false;
+        record_menu_target(&mut selected,&mut ambiguous,MainMenuTarget::Power);
+        record_menu_target(&mut selected,&mut ambiguous,MainMenuTarget::Settings);
+        record_menu_target(&mut selected,&mut ambiguous,MainMenuTarget::Power);
+        assert!(ambiguous&&selected.is_none());
     }
 }

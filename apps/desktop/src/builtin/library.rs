@@ -5375,14 +5375,44 @@ impl Library {
                                     self.queue_install(ctx, id, Some(g.library.clone()));
                                 }
                             }
+                            Some(g) if ctx.state.launch_preparation_for(id, &g.install_dir).is_some_and(|r| {
+                                use client::LaunchPreparationStage::*;
+                                !matches!(r.stage, ShaderCompiled | ShaderDegraded | ShaderNotStarted
+                                    | ShaderSkipped | ShaderReaped | InstallCompleted | InstallFailed
+                                    | InstallPartial { .. } | InstallExecutedUnconfirmed { .. })
+                            }) => {
+                                use client::LaunchPreparationStage::*;
+                                if let Some(receipt) = ctx.state.launch_preparation_for(id, &g.install_dir) {
+                                    match receipt.stage {
+                                        InstallPreparing => busy_bar(ui, t, t!("Running install script…"), 0.0),
+                                        ShaderCompiling { done, total } => {
+                                            compile_bar(ui, t, done, total);
+                                            if let Some(ticket) = receipt.skip.clone() {
+                                                ui.add_space(8.0);
+                                                if w::button(ui, t, None, t!("Skip"), w::Kind::Secondary, w::Size::Lg)
+                                                    .on_hover_text(t!("Start the game now; it compiles what's missing while you play")).clicked()
+                                                {
+                                                    ctx.send(Command::SkipShaderCompileScoped { ticket });
+                                                }
+                                            }
+                                        }
+                                        ShaderSkipRequested | ShaderReaping => {
+                                            busy_bar(ui, t, t!("Finishing…"), 0.0);
+                                        }
+                                        ShaderReapFailed => {
+                                            ui.label(t!("Could not stop the shader worker."));
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
                             Some(_) if ctx.state.install_script.contains_key(&id) => {
-                                // Like Steam's "Running install script" on a first launch.
                                 let step = &ctx.state.install_script[&id];
                                 let label = if step.is_empty() { t!("Running install script…").to_string() } else { t!("Running install script: {step}", step = step) };
                                 busy_bar(ui, t, label, 0.0);
                             }
+                            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                             Some(_) if ctx.state.shader_compiling.contains_key(&id) => {
-                                // Like Steam's "Processing Vulkan shaders": the game starts after.
                                 let (done, total) = ctx.state.shader_compiling[&id];
                                 compile_bar(ui, t, done, total);
                                 ui.add_space(8.0);
@@ -6052,6 +6082,16 @@ impl Library {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if go {
             let mut d = self.install_dialog.take().unwrap();
+            let current_revision = ctx.state.download_consent_revision();
+            if d.consent_revision != current_revision {
+                // This click did not authorize the changed queue/Verify/login
+                // scope. Refresh the review, but don't send a download command.
+                d.consent_revision = current_revision;
+                d.picker.refresh(ui, ctx.state.steam_id, &ctx.local.steam_root, &ctx.local.libraries, &mut d.library, true);
+                self.install_dialog = Some(d);
+                ctx.toast(t!("The library changed. Review your selection and try again."));
+                return;
+            }
             if !self.install_selected(ctx, id, d.library.clone(), d.desktop, &d.platform, &d.picker) {
                 d.picker.refresh(ui, ctx.state.steam_id, &ctx.local.steam_root, &ctx.local.libraries, &mut d.library, true);
                 self.install_dialog = Some(d);
@@ -7390,6 +7430,8 @@ pub(crate) mod install_storage {
 
 pub(crate) struct InstallDialog {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    consent_revision: u64,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     picker: install_storage::Picker,
     app: AppId,
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
@@ -7423,6 +7465,8 @@ impl InstallDialog {
         Self {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             picker: Default::default(),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            consent_revision: ctx.state.download_consent_revision(),
             #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
             libraries,
             app, library, desktop: true, platform, choose_platform

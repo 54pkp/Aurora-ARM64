@@ -463,6 +463,7 @@ pub(crate) fn identity(scope: &RecordingScope) -> RecordingIdentity {
 pub(crate) enum RecordingSurface {
     Settings,
     QuickAccess,
+    Media,
     RunningMenu,
     Hotkey,
 }
@@ -514,11 +515,13 @@ struct SealedTail {
     scope: RecordingScope,
     expires: Instant,
     spent: bool,
+    manual_ticket: Option<u64>,
 }
 
 #[derive(Default)]
 pub(crate) struct RecordingUiLifecycle {
     owner: Option<u64>,
+    login_generation: u64,
     launch: Option<RecordingIdentity>,
     /// Last attested scope, only for pinning a consent target. It is not a grant.
     target: Option<RecordingScope>,
@@ -532,6 +535,29 @@ pub(crate) struct RecordingUiLifecycle {
 }
 
 impl RecordingUiLifecycle {
+    /// ROOT observes the authenticated actor login epoch, independently of its
+    /// current view. A same-number account relogin must retire every review,
+    /// sealed tail and pending receipt from the former actor.
+    pub(crate) fn bind_session(&mut self, owner: Option<u64>, generation: u64,
+        launch: Option<RecordingIdentity>) -> bool {
+        let generation_changed = self.login_generation != generation;
+        if generation_changed {
+            self.login_generation = generation;
+            self.terminal = TerminalCursor::default();
+            self.published.clear();
+            self.pending_recent = None;
+            self.last_recent = None;
+            self.revoke();
+        }
+        self.bind(owner, launch) || generation_changed
+    }
+
+    pub(crate) fn matches_session(&self, owner: u64, generation: u64,
+        launch: Option<RecordingIdentity>) -> bool {
+        generation != 0 && self.owner == Some(owner) && self.login_generation == generation
+            && launch.is_some() && self.launch == launch
+    }
+
     /// Reset history only on an account boundary. A previous game's real
     /// terminal receipt can still be delivered to the same signed-in owner.
     pub(crate) fn bind(&mut self, owner: Option<u64>, launch: Option<RecordingIdentity>) -> bool {
@@ -672,7 +698,30 @@ impl RecordingUiLifecycle {
             return;
         }
         let spent = self.pending_recent.as_ref().is_some_and(|(admitted, _)| *admitted == scope);
-        self.sealed = Some(SealedTail { scope, expires: now + RETURN_WINDOW, spent });
+        self.sealed = Some(SealedTail { scope, expires: now + RETURN_WINDOW, spent, manual_ticket: None });
+    }
+
+    pub(crate) fn remember_manual_seal(&mut self, scope: RecordingScope, ticket: u64, now: Instant) {
+        if ticket == 0 || Some(identity(&scope)) != self.launch
+            || self.sealed(Some(identity(&scope)), now).is_some() {
+            return;
+        }
+        self.sealed = Some(SealedTail { scope, expires: now + RETURN_WINDOW,
+            spent: false, manual_ticket: Some(ticket) });
+    }
+
+    pub(crate) fn sealed_manual(&self, launch: Option<RecordingIdentity>, now: Instant)
+        -> Option<(&RecordingScope, u64)> {
+        let scope = self.sealed(launch, now)?;
+        let tail = self.sealed.as_ref().filter(|tail| !tail.spent)?;
+        Some((scope, tail.manual_ticket?))
+    }
+
+    pub(crate) fn spend_manual(&mut self, scope: &RecordingScope, ticket: u64) {
+        if let Some(tail) = self.sealed.as_mut().filter(|tail|
+            &tail.scope == scope && tail.manual_ticket == Some(ticket)) {
+            tail.spent = true;
+        }
     }
 
     pub(crate) fn sealed(&self, launch: Option<RecordingIdentity>, now: Instant) -> Option<&RecordingScope> {
@@ -682,7 +731,7 @@ impl RecordingUiLifecycle {
     }
 
     pub(crate) fn sealed_for_save(&self, launch: Option<RecordingIdentity>, now: Instant) -> Option<&RecordingScope> {
-        self.sealed(launch, now).filter(|_| self.sealed.as_ref().is_some_and(|tail| !tail.spent))
+        self.sealed(launch, now).filter(|_| self.sealed.as_ref().is_some_and(|tail| !tail.spent && tail.manual_ticket.is_none()))
     }
 
     pub(crate) fn sealed_ticket(&self, launch: Option<RecordingIdentity>, now: Instant) -> Option<Instant> {
@@ -757,6 +806,49 @@ mod tests {
 
     fn scope(owner: u64, session: u64, output: &str) -> RecordingScope {
         RecordingScope { account: owner, app_id: 77, session, output: output.into() }
+    }
+
+    #[test]
+    fn w16_manual_tail_is_not_save_recent_and_is_one_shot() {
+        let mut ui = RecordingUiLifecycle::default();
+        let now = Instant::now();
+        let game = scope(1, 2, "game");
+        let key = Some(identity(&game));
+        assert!(ui.bind_session(Some(1), 7, key));
+        ui.observe(&game);
+        ui.remember_manual_seal(game.clone(), 42, now);
+        assert_eq!(ui.sealed_manual(key, now), Some((&game, 42)));
+        assert!(ui.sealed_for_save(key, now).is_none());
+        ui.spend_manual(&game, 41);
+        assert_eq!(ui.sealed_manual(key, now), Some((&game, 42)));
+        ui.record_recent_admission(game.clone(), 42, true);
+        ui.remember_manual_seal(game.clone(), 42, now + Duration::from_secs(1));
+        assert!(ui.sealed_manual(key, now).is_none());
+        // The covered route may remain alive for the admitted worker, but no
+        // save or discard may be issued a second time.
+        assert_eq!(ui.sealed(key, now), Some(&game));
+        assert!(ui.bind_session(Some(1), 8, key));
+        assert!(ui.sealed(key, now).is_none());
+        assert!(!ui.matches_session(1, 7, key));
+        assert!(ui.matches_session(1, 8, key));
+    }
+
+    #[test]
+    fn w16_manual_discard_expiry_and_cross_game_revoke() {
+        let mut ui = RecordingUiLifecycle::default();
+        let now = Instant::now();
+        let game = scope(7, 9, "game");
+        let key = Some(identity(&game));
+        ui.bind_session(Some(7), 11, key);
+        ui.remember_manual_seal(game.clone(), 51, now);
+        assert!(ui.sealed_manual(key, now + RETURN_WINDOW).is_none());
+        ui.spend_manual(&game, 51);
+        assert!(ui.sealed_manual(key, now).is_none());
+        ui.revoke();
+        assert!(ui.sealed(key, now).is_none());
+        ui.remember_manual_seal(game.clone(), 52, now);
+        ui.bind_session(Some(7), 11, Some(identity(&scope(7, 10, "next"))));
+        assert!(ui.sealed_manual(key, now).is_none());
     }
 
     #[test]

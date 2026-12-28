@@ -32,11 +32,12 @@ use super::super::input::Press;
 use super::super::steam_ui::primitives::{SpDropdownOutcome, sp_dropdown_overlay};
 use client::perf_profile::{
     FpsLimit, LoadStatus, MAX_SHARPNESS, OverlayLevel, PerformanceProfile, PowerProfilePreset,
-    ProfileScope, ProfileStore, RefreshTarget, ScalingFilter, ScalingMode, clamp_sharpness,
-    default_profiles_path, open_for_edit, save_to_path,
+    ProfileScope, ProfileStore, ProfilePersistenceStatus, ProfilePersistenceTracker,
+    RefreshTarget, ScalingFilter, ScalingMode, clamp_sharpness,
+    default_profiles_path, open_for_edit, save_to_path_verified,
 };
 #[cfg(test)]
-use client::perf_profile::{RuntimeEnvBaseline, load_from_path, transition_runtime_env};
+use client::perf_profile::{RuntimeEnvBaseline, load_from_path, save_to_path, transition_runtime_env};
 #[cfg(any(test, target_os = "linux"))]
 use client::perf_profile::{PluginConflictKind, PluginConflictNotice};
 #[cfg(target_os = "linux")]
@@ -411,8 +412,8 @@ struct SaverState {
     flush_now: bool,
     shutdown: bool,
     flushed_gen: u64,
-    last_error: Option<u64>,
-    last_ok: Option<u64>,
+    last_error: Option<(u64, std::io::ErrorKind)>,
+    last_verified: Option<(u64, ProfileStore)>,
     wake_ctx: Option<egui::Context>,
 }
 
@@ -482,17 +483,17 @@ fn saver_worker(shared: Arc<(Mutex<SaverState>, Condvar)>) {
         let Some((path, store, seq)) = task else {
             continue;
         };
-        let result = save_to_path(&path, &store);
+        let result = save_to_path_verified(&path, &store);
         let wake = {
             let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
             st.flushed_gen = st.flushed_gen.max(seq);
             match result {
-                Ok(()) => {
-                    st.last_ok = Some(seq);
+                Ok(readback) => {
+                    st.last_verified = Some((seq, readback));
                 }
                 Err(err) => {
                     tracing::warn!("could not save performance profiles to {}: {err}", path.display());
-                    st.last_error = Some(seq);
+                    st.last_error = Some((seq, err.kind()));
                 }
             }
             cv.notify_all();
@@ -532,12 +533,19 @@ impl AsyncSaver {
         store: ProfileStore,
         ctx: Option<egui::Context>,
     ) -> Result<u64, String> {
-        if !self.ensure_worker() {
-            save_to_path(&path, &store).map_err(|e| e.to_string())?;
-            return Ok(self.next_gen);
-        }
-        self.next_gen = self.next_gen.saturating_add(1);
+        // Allocate the revision before either execution path. A synchronous
+        // fallback must never claim revision zero or lack actual readback.
+        self.next_gen = self.next_gen.checked_add(1).ok_or_else(|| "profile save revision exhausted".to_owned())?;
         let seq = self.next_gen;
+        if !self.ensure_worker() {
+            let result = save_to_path_verified(&path, &store);
+            let mut st = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+            st.flushed_gen = seq;
+            return match result {
+                Ok(readback) => { st.last_verified = Some((seq, readback)); Ok(seq) }
+                Err(err) => { st.last_error = Some((seq, err.kind())); Err(err.to_string()) }
+            };
+        }
         let mut st = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
         st.pending = Some((path, store, seq));
         st.deadline = Some(Instant::now() + SAVE_DEBOUNCE);
@@ -587,20 +595,32 @@ impl AsyncSaver {
         }
     }
 
-    fn committed(&self, revision: u64) -> bool {
-        if self.worker.is_none() { return true; } // synchronous enqueue returned Ok
+    fn drained(&self) -> bool {
         let st = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
-        st.last_ok.is_some_and(|ok| ok >= revision && st.last_error.is_none_or(|error| error <= ok))
+        st.pending.is_none() && st.flushed_gen >= self.next_gen
     }
 
-    fn poll_status(&self) -> (bool, bool) {
-        if self.worker.is_none() {
-            return (false, false);
-        }
+    // Avoid cloning the full readback each frame after it has already been seen.
+    fn receipts_after(&self, verified: u64, failed: u64)
+        -> (Option<(u64, ProfileStore)>, Option<(u64, std::io::ErrorKind)>)
+    {
         let st = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
-        let failed = st.last_error.is_some_and(|e| st.last_ok.is_none_or(|ok| e > ok));
-        let succeeded = st.last_ok.is_some();
-        (failed, succeeded)
+        (st.last_verified.as_ref().filter(|(seq, _)| *seq > verified).cloned(),
+            st.last_error.filter(|(seq, _)| *seq > failed))
+    }
+
+    #[cfg(test)]
+    fn committed(&self, revision: u64) -> bool {
+        let st = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        st.last_verified.as_ref().is_some_and(|(seq, _)| *seq == revision
+            && st.last_error.is_none_or(|(error, _)| error < *seq))
+    }
+
+    #[cfg(test)]
+    fn poll_status(&self) -> (bool, bool) {
+        let st = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        let ok = st.last_verified.as_ref().map(|(seq, _)| *seq);
+        (st.last_error.is_some_and(|(e, _)| ok.is_none_or(|rev| e > rev)), ok.is_some())
     }
 }
 
@@ -1084,8 +1104,7 @@ pub(super) struct Panel {
     #[cfg(test)]
     active_override_app: Option<AppId>,
     corrupt_fallback: bool,
-    save_error: bool,
-    expected_save: u64,
+    persistence: ProfilePersistenceTracker,
     saver: AsyncSaver,
     armada_requested: bool,
     armada_checked: Option<Instant>,
@@ -1224,7 +1243,7 @@ impl Panel {
         {
             self.active_override_app = None;
         }
-        self.save_error = false;
+        self.persistence = ProfilePersistenceTracker::default();
         self.armada_requested = false;
         self.armada_checked = None;
         self.armada_pending = None;
@@ -1284,7 +1303,8 @@ impl Panel {
                 // Withdraw the previous receipt even before the next poll.
                 self.armada_tweaks_active = false;
             }
-            self.save_error = false;
+            // Persistence receipts belong to the edited scope, not the visible game.
+            // Do not erase a pending or failed save on a view/game transition.
             self.refresh_error = None;
             #[cfg(test)]
             self.sync_active_override(normalized);
@@ -1365,6 +1385,7 @@ impl Panel {
                 self.pending_load = None;
                 match reply {
                     Ok((store, status)) => {
+                        self.persistence.load(&store, status, self.saver.next_gen);
                         self.store = store;
                         self.corrupt_fallback = status == LoadStatus::CorruptFallback;
                         self.loaded = true;
@@ -1447,12 +1468,21 @@ impl Panel {
                 self.accept_refresh_reply(reply);
             }
         }
-        let (failed, succeeded) = self.saver.poll_status();
-        if failed {
-            self.save_error = true;
-        } else if succeeded && self.saver.committed(self.expected_save) {
-            self.save_error = false;
+        self.poll_save_receipts();
+    }
+
+    fn poll_save_receipts(&mut self) {
+        let (verified, failed) = self.saver.receipts_after(
+            self.persistence.verified_revision(), self.persistence.failed_revision());
+        // A successful earlier whole-store write may cover its own scope, while
+        // a newer failure remains applicable to unsettled newer scope edits.
+        if let Some((revision, readback)) = verified
+            && self.persistence.accept_verified(revision, readback)
+        {
             self.corrupt_fallback = false;
+        }
+        if let Some((revision, kind)) = failed {
+            self.persistence.accept_failure(revision, kind);
         }
     }
 
@@ -1460,9 +1490,16 @@ impl Panel {
         if self.loaded || self.pending_load.is_some() { return; }
         if isolated {
             self.store = ProfileStore::default();
+            self.persistence.load(&self.store, LoadStatus::Missing, self.saver.next_gen);
             self.corrupt_fallback = false;
             self.loaded = true;
             self.load_retry = None;
+            return;
+        }
+        // If invalidate's bounded flush timed out, do not race a stale writer
+        // with a new editor load. The worker remains single-owner and drains.
+        if !self.saver.drained() {
+            ctx.request_repaint_after(Duration::from_millis(50));
             return;
         }
         if let Some(next) = self.load_retry && next > Instant::now() {
@@ -1481,24 +1518,18 @@ impl Panel {
         });
     }
 
-    fn persist(&mut self, isolated: bool, ctx: Option<egui::Context>, immediate: bool) {
-        if isolated {
-            self.save_error = false;
-            return;
-        }
+    fn persist(&mut self, isolated: bool, ctx: Option<egui::Context>, immediate: bool, retry: bool) {
+        if isolated { return; }
         let path = default_profiles_path();
-        match self.saver.enqueue(path.clone(), self.store.clone(), ctx) {
-            Ok(revision) => {
-                self.expected_save = revision;
-                if immediate { self.saver.flush(); }
-                self.save_error = immediate && !self.saver.committed(revision);
-                if !self.save_error { self.corrupt_fallback = false; }
-            }
-            Err(err) => {
-                tracing::warn!("could not save performance profiles to {}: {err}", path.display());
-                self.save_error = true;
-            }
+        let result = self.saver.enqueue(path.clone(), self.store.clone(), ctx);
+        // The enqueue allocates the sequence even for a synchronous failure.
+        self.persistence.record_selection(self.saver.next_gen, &self.store, retry);
+        match result {
+            Ok(_) => { if immediate { self.saver.flush(); } }
+            Err(err) => tracing::warn!("could not save performance profiles to {}: {err}", path.display()),
         }
+        // A bounded flush timing out is still pending, not a disk failure or success.
+        self.poll_save_receipts();
     }
 
     #[cfg(target_os = "linux")]
@@ -2111,7 +2142,7 @@ impl Panel {
                         Some(index) => rows.note(&t!("Only one supported target: {value}", value = telemetry_quantity(targets[index], "MHz"))),
                         None => {
                             if let Some(old) = configured {
-                                rows.note(&t!("Saved target {value} is not a currently authorized GPU step.", value = telemetry_quantity(old, "MHz")));
+                                rows.note(&t!("Selected target {value} is not a currently authorized GPU step.", value = telemetry_quantity(old, "MHz")));
                             }
                             // Invalid old candidate remains intact until an
                             // explicit fresh edit. No forged slider index.
@@ -2149,7 +2180,7 @@ impl Panel {
                 } else {
                     let id = qa_id("perf-manual-gpu");
                     let rect = super::steam_qam_field_rect(rows, 48.0);
-                    let reason = if pending_gpu { t!("Waiting for hardware confirmation") }
+                    let reason = if pending_gpu && can_write { t!("Waiting for hardware confirmation") }
                         else if capability.is_none() { t!("GPU capabilities not confirmed") }
                         else { t!("GPU write authorization not confirmed") };
                     super::paint_steam_sp_toggle_row_with_reason(
@@ -2176,7 +2207,7 @@ impl Panel {
                     rows.note(if manual { t!("GPU: manual") } else { t!("GPU: auto") });
                 }
                 if let Some(mhz) = configured {
-                    rows.note(&t!("Saved GPU target: {value}", value = telemetry_quantity(mhz, "MHz")));
+                    rows.note(&t!("Selected GPU target: {value}", value = telemetry_quantity(mhz, "MHz")));
                 }
                 if original != configured {
                     changed |= self.store.update_active(active_app, |p| p.manual_gpu_clock_mhz = configured);
@@ -2188,8 +2219,8 @@ impl Panel {
                 if !effective_owner && configured.is_some() {
                     rows.note(t!("Applies the next time this game starts, if authorized."));
                 } else if original != configured {
-                    rows.note(t!("Waiting for hardware confirmation"));
-                } else if pending_gpu {
+                    rows.note(t!("GPU profile selection changed; hardware effect not confirmed."));
+                } else if pending_gpu && can_write {
                     rows.note(t!("GPU clock request unresolved; no repeat write until confirmed."));
                 } else if configured.is_none() {
                     rows.note(t!("No game GPU clock override; system mode is independent."));
@@ -2198,7 +2229,7 @@ impl Panel {
                     rows.note(t!("GPU target confirmed; actual frequency may differ."));
                 } else {
                     rows.note(match policy_state {
-                        Some(GpuPolicyState::NotLegal) => t!("Saved clock is not an authorized device step."),
+                        Some(GpuPolicyState::NotLegal) => t!("Selected clock is not an authorized device step."),
                         Some(GpuPolicyState::DeviceChanged) => t!("GPU device changed; old request retired."),
                         Some(GpuPolicyState::ExternalChange) => t!("Existing GPU mode or target changed; review before taking over."),
                         Some(GpuPolicyState::Failed) => t!("GPU request not sent or failed; retry explicitly."),
@@ -2399,7 +2430,8 @@ impl Panel {
                 if running.is_none() || !self.store.scope_applies_live(self.store.active_scope(active_app), running) {
                     rows.note(t!("Applies the next time this game starts."));
                 } else if before != requested {
-                    rows.note(t!("Waiting for hardware confirmation"));
+                    // A readable CPU value is not proof that a write was accepted.
+                    rows.note(t!("CPU profile selection changed; hardware effect not confirmed."));
                 } else if requested.is_some() && observed != requested {
                     rows.note(t!("Hardware did not confirm the requested performance settings."));
                 } else if requested.is_none() {
@@ -2471,6 +2503,7 @@ impl Panel {
                 isolated,
                 Some(rows.ui.ctx().clone()),
                 scope_changed || pending_refresh_sync.is_some() || self.store.is_per_game_enabled(active_app),
+                false,
             );
             rows.ui.ctx().request_repaint();
         }
@@ -2528,10 +2561,27 @@ impl Panel {
         }
         // This is a next-launch preview, not a write to the Home environment.
         let env_overrides = client::perf_profile::export_env(&self.store.active_profile(active_app), &Default::default());
-        if self.save_error {
-            rows.note(t!("Could not save performance profile. Changes remain active for this session."));
-        } else if self.corrupt_fallback {
-            rows.note(t!("Saved performance profiles could not be read. Defaults were restored."));
+        let persisted = if isolated { ProfilePersistenceStatus::Selected }
+            else { self.persistence.status(&self.store, active_app) };
+        match persisted {
+            ProfilePersistenceStatus::Selected => {
+                rows.note(t!("Performance profile selected; not verified on disk."));
+                if self.corrupt_fallback {
+                    rows.note(t!("Saved performance profiles could not be read. Defaults were restored."));
+                }
+            }
+            ProfilePersistenceStatus::Pending => rows.note(t!("Saving performance profile")),
+            ProfilePersistenceStatus::Verified => rows.note(t!("Performance profile saved and verified")),
+            ProfilePersistenceStatus::Failed => {
+                rows.note(t!("Could not save performance profile. Changes remain active for this session."));
+                if !isolated && !changed && rows.active
+                    && qa_button(rows, qa_id("perf-profile-save-retry"), icons::REFRESH, t!("Retry save"), "", false)
+                {
+                    // Retry only the current full selected configuration, not an old captured request.
+                    self.persist(false, Some(rows.ui.ctx().clone()), false, true);
+                    rows.ui.ctx().request_repaint();
+                }
+            }
         }
         if let Some(err) = &self.refresh_error {
             rows.note(&format_refresh_error_note(err));
@@ -4244,6 +4294,34 @@ mod tests {
         assert_eq!(saved.active_profile(Some(a)).fps_limit, FpsLimit::Fps30);
         assert_eq!(saved.active_profile(Some(b)).fps_limit, FpsLimit::Fps90);
         assert_eq!(saved.active_profile(None).fps_limit, FpsLimit::Off);
+    }
+
+    #[test]
+    fn w16_async_saver_receipt_binds_exact_coalesced_store_and_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join(PROFILES_FILENAME);
+        let mut saver = AsyncSaver::default();
+        let mut store = ProfileStore::default();
+        store.global.fps_limit = FpsLimit::Fps30;
+        let old = saver.enqueue(path.clone(), store.clone(), None).unwrap();
+        store.global.fps_limit = FpsLimit::Fps90;
+        let new = saver.enqueue(path.clone(), store.clone(), None).unwrap();
+        saver.flush();
+        let (verified, failed) = saver.receipts_after(0, 0);
+        assert_eq!(verified, Some((new, store.clone())));
+        assert!(failed.is_none());
+        assert!(!saver.committed(old));
+        assert!(saver.committed(new));
+
+        let bad = path.join("not-a-directory");
+        let _ = saver.enqueue(bad, ProfileStore::default(), None);
+        let bad_gen = saver.next_gen;
+        saver.flush();
+        let (verified, failed) = saver.receipts_after(new, 0);
+        assert!(verified.is_none());
+        assert_eq!(failed.unwrap().0, bad_gen);
+        assert!(!saver.committed(bad_gen));
+        assert_eq!(load_from_path(&path), (store, LoadStatus::Loaded));
     }
 
     #[test]

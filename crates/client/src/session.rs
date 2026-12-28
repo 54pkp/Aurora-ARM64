@@ -1796,6 +1796,7 @@ enum LaunchUpdate {
     Exited(Option<std::path::PathBuf>),
 }
 type LaunchTx = mpsc::UnboundedSender<(AppId, LaunchUpdate)>;
+type DownloadTerminal = (AppId, Option<std::sync::Arc<depot::Progress>>, Result<String, crate::download::Failure>);
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn send_verified_stop(app_id: AppId, job: odin_stop::Request<StopScope>,
@@ -1808,6 +1809,41 @@ fn send_verified_stop(app_id: AppId, job: odin_stop::Request<StopScope>,
             Err(()) => { let _ = tx.send((app_id, LaunchUpdate::StopFailed(serial))); }
         }
     });
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+struct OdinPreparationWorker {
+    ticket: crate::ShaderPreparationTicket,
+    dir: std::path::PathBuf,
+    args: crate::LaunchArgs,
+    _files: cloud_policy::CopyUse,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+enum OdinPreparation {
+    Install(OdinPreparationWorker, crate::installscript::RunOutcome),
+    ShaderProgress(crate::ShaderPreparationTicket, crate::shaders::CompileEvent),
+    Shader(OdinPreparationWorker, Result<crate::shaders::CompileEnd, String>),
+    ShaderReaped(crate::ShaderPreparationTicket),
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+struct OdinShaderJob {
+    ticket: crate::ShaderPreparationTicket,
+    dir: std::path::PathBuf,
+    cancel: crate::shaders::ShaderCancel,
+    files: cloud_policy::CopyUse,
+    sequence: u64,
+    skipping: bool,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn preparation_receipt(sink: &Sink, ticket: &crate::ShaderPreparationTicket,
+    dir: &std::path::Path, sequence: u64, stage: crate::LaunchPreparationStage, can_skip: bool)
+{
+    sink(Event::LaunchPreparation(crate::LaunchPreparationReceipt { stage,
+        skip: can_skip.then(|| ticket.clone()), ticket: ticket.clone(),
+        selected_dir: dir.to_owned(), sequence }));
 }
 
 // Preserve the exact request and worker identity until the session retires
@@ -3644,6 +3680,8 @@ enum CloudUpdate {
         applied_limit: Option<u64>,
         permit: cloud_policy::Permit,
         guard: CloudGuard,
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        files: Option<cloud_policy::CopyUse>,
         dir: std::path::PathBuf,
         report: model::CloudReport,
         claim: Result<offline::Claim, &'static str>,
@@ -3851,6 +3889,10 @@ struct Online {
     /// The running download's request, kept so it can be saved and resumed.
     active_req: Option<crate::download::InstallRequest>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    active_copy: Option<cloud_policy::CopyUse>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    verify_copies: HashMap<AppId, cloud_policy::CopyUse>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     held: crate::download::held::Queue,
     /// Unfinished downloads from the last run were put back in the queue.
     downloads_restored: bool,
@@ -3942,6 +3984,10 @@ struct Online {
     active_groups: crate::chat_groups::ActiveGroups,
     /// Games compiling their shaders before launch; set to skip the rest.
     shader_jobs: HashMap<AppId, std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    odin_shader_jobs: HashMap<AppId, OdinShaderJob>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    odin_install_jobs: HashMap<AppId, crate::ShaderPreparationTicket>,
     /// A pending first-run setup owns the launch until the worker returns.
     prefix_setups: launch::odin_helper::PrefixSetups,
 }
@@ -6119,6 +6165,10 @@ async fn online(
         frozen_dlc_seen: HashSet::new(),
         frozen_dlc_active: None,
         active_req: None,
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        active_copy: None,
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        verify_copies: HashMap::new(),
         throttle: Default::default(),
         download_games: Default::default(),
         manual_requests: Default::default(),
@@ -6193,10 +6243,14 @@ async fn online(
         cache_saved: std::time::Instant::now(),
         active_groups: Default::default(),
         shader_jobs: Default::default(),
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        odin_shader_jobs: Default::default(),
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        odin_install_jobs: Default::default(),
         prefix_setups: Default::default(),
         from_offline: false,
     };
-    let (dl_tx, mut dl_rx) = mpsc::unbounded_channel::<(AppId, Result<String, crate::download::Failure>)>();
+    let (dl_tx, mut dl_rx) = mpsc::unbounded_channel::<DownloadTerminal>();
     let (dlc_ready_tx, mut dlc_ready_rx) = mpsc::unbounded_channel::<crate::download::FrozenDlcReady>();
     let (apps_tx, mut apps_rx) = mpsc::unbounded_channel::<CatalogReceipt>();
     let (catalog_retry_tx, mut catalog_retry_rx) = mpsc::unbounded_channel::<(SteamId, u64, CatalogKey)>();
@@ -6209,6 +6263,10 @@ async fn online(
     let mut stopping = HashMap::<AppId, u64>::new();
     // Installers, Workshop and shaders keep independent worker identities.
     let (launch_tx, mut launch_rx) = mpsc::unbounded_channel::<StepMessage<()>>();
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let (prep_tx, mut prep_rx) = mpsc::unbounded_channel::<OdinPreparation>();
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let (_prep_tx, mut prep_rx) = mpsc::unbounded_channel::<()>();
     #[cfg(not(windows))]
     let (prefix_tx, mut prefix_rx) = mpsc::unbounded_channel::<(
         crate::LaunchScope, std::path::PathBuf, crate::LaunchArgs,
@@ -6218,7 +6276,8 @@ async fn online(
     let (ws_tx, mut ws_rx) = mpsc::unbounded_channel::<StepMessage<Sink>>();
     let (sh_tx, mut sh_rx) = mpsc::unbounded_channel::<StepMessage<std::sync::Arc<std::sync::atomic::AtomicBool>>>();
     // Verifications that ended.
-    let (vf_tx, mut vf_rx) = mpsc::unbounded_channel::<(AppId, local::manage::VerifyReport, Option<crate::VerifyQaRequest>)>();
+    let (vf_tx, mut vf_rx) = mpsc::unbounded_channel::<(AppId, std::sync::Arc<local::manage::Progress>,
+        local::manage::VerifyReport, Option<crate::VerifyQaRequest>)>();
     // Reconnect attempts, and checks of a connection that went quiet.
     // Keep the attempt inside this login: a detached logon can still remove a
     // saved account on rejection after logout or a subsequent fresh login.
@@ -6376,7 +6435,7 @@ async fn online(
             }
             // Steam's download and shader settings as chosen in Aurora,
             // before anything of Steam's starts for this game.
-            if !st.shader_jobs.contains_key(&app_id) && !st.running.contains_key(&app_id)
+            if !st.shaders_busy(app_id) && !st.running.contains_key(&app_id)
                 && !matches!(mode, Some(crate::LaunchMode::OfficialSteam { .. }))
             {
                 launch::apply_steam_prefs();
@@ -6384,9 +6443,24 @@ async fn online(
             // First launch: the game's install script (registry keys,
             // anti-cheat setup…), like Steam's "Running install script".
             // The official client runs its own.
-            let busy = st.running.contains_key(&app_id) || st.shader_jobs.contains_key(&app_id);
+            let busy = st.running.contains_key(&app_id) || st.shaders_busy(app_id);
             let starts_here = !matches!(mode, Some(crate::LaunchMode::OfficialSteam { .. }));
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
             let script = app.filter(|_| !busy && starts_here).and_then(|a| crate::installscript::pending(a, &install_dir));
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let script = match app.filter(|_| !busy && starts_here).map(|a| crate::installscript::pending_checked(a, &install_dir)) {
+                Some(crate::installscript::PendingCheck::Pending(p)) => Some(p),
+                Some(crate::installscript::PendingCheck::Rejected(reason)) => {
+                    if let Ok(key) = cloud_policy::CopyKey::new(&install_dir) {
+                        let receipt = st.preparation_ticket(app_id, key.path());
+                        preparation_receipt(sink, &receipt, &install_dir, 1, crate::LaunchPreparationStage::InstallFailed, false);
+                    }
+                    preparations.finish(app_id);
+                    st.launch_failed(app_id, crate::LaunchPhase::Spawn, reason.into(), sink);
+                    continue;
+                }
+                _ => None,
+            };
             // First launch in a new Proton prefix, no install script to
             // create it: set it up so our steamclient answers from the start.
             #[cfg(not(windows))]
@@ -6440,60 +6514,150 @@ async fn online(
             }
             if let Some(p) = script {
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                let ticket = if crate::installscript::odin_install::enabled() {
-                    match crate::installscript::odin_install::reserve(app_id) {
-                        Ok(ticket) => Some(ticket),
-                        Err(reason) => {
-                            st.launch_failed(app_id, crate::LaunchPhase::Spawn, reason.into(), sink);
-                            continue;
-                        }
-                    }
-                } else {
-                    None
-                };
-                sink(Event::InstallScript { app_id, step: Some(String::new()) });
-                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                preparations.wait_for_files(app_id, turn);
-                let sink = sink.clone();
-                let reply = StepReply::new(launch_tx.clone(), (turn, app_id, install_dir, args, (), None));
-                tokio::task::spawn_blocking(move || {
-                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                    if let Err(error) = reply.check(&queued) {
-                        drop(ticket);
-                        reply.finish(Some(error));
-                        return;
-                    }
-                    let progress = |s: &str| {
-                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                        if queued.upgrade().is_none() {
-                            return;
-                        }
-                        sink(Event::InstallScript { app_id, step: Some(s.to_string()) });
+                {
+                    let Some(files) = st.claim_copy(app_id, &install_dir) else {
+                        preparations.finish(app_id);
+                        st.launch_failed(app_id, crate::LaunchPhase::Spawn, cloud_policy::COPY_BUSY.into(), sink);
+                        continue;
                     };
-                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                    if let Some(ticket) = ticket {
-                        if let Err(reason) = ticket.run(p, progress) {
-                            reply.finish(Some(reason.into()));
-                            return;
+                    let script_ticket = if crate::installscript::odin_install::enabled() {
+                        match crate::installscript::odin_install::reserve(app_id) {
+                            Ok(ticket) => Some(ticket),
+                            Err(reason) => {
+                                preparations.finish(app_id);
+                                st.launch_failed(app_id, crate::LaunchPhase::Spawn, reason.into(), sink);
+                                continue;
+                            }
                         }
-                    } else {
-                        crate::installscript::run(p, progress);
-                    }
-                    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-                    crate::installscript::run(p, progress);
-                    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-                    sink(Event::InstallScript { app_id, step: None });
-                    // Back through launch_now: shaders, then the game.
-                    reply.finish(None);
-                });
+                    } else { None };
+                    let ticket = st.preparation_ticket(app_id, files.key().path());
+                    st.odin_install_jobs.insert(app_id, ticket.clone());
+                    preparations.wait_for_files(app_id, turn);
+                    preparation_receipt(sink, &ticket, &install_dir, 1, crate::LaunchPreparationStage::InstallPreparing, false);
+                    let worker = OdinPreparationWorker { ticket, dir: install_dir, args, _files: files };
+                    let tx = prep_tx.clone();
+                    tokio::task::spawn_blocking(move || {
+                        use crate::installscript::RunOutcome;
+                        let supervised = script_ticket.is_some();
+                        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            if queued.upgrade().is_none() || worker.args.check_selected_copy(app_id, &worker.dir).is_err()
+                                || queued.upgrade().is_none() || !worker._files.matches(&worker.dir)
+                            {
+                                return RunOutcome::Rejected("The selected installed copy is no longer available.");
+                            }
+                            if let Some(ticket) = script_ticket {
+                                ticket.run(p, |_| {})
+                            } else {
+                                crate::installscript::run_checked(p, |_| {})
+                            }
+                        })).unwrap_or(RunOutcome::ExecutedUnconfirmed { completed: 0,
+                            reason: "The installation worker did not finish. Review the installer before trying again." });
+                        if supervised && crate::installscript::odin_install::check(app_id).is_err() {
+                            // This provider cannot distinguish Draining from Retry in a typed readout.
+                            // Keep the copy protected until a subsequent explicit Play is able to
+                            // reopen the provider's Retry state; never infer an installer exit.
+                            cloud_policy::retain_install_drain(app_id, worker._files.clone());
+                        }
+                        let _ = tx.send(OdinPreparation::Install(worker, outcome));
+                    });
+                }
+                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                {
+                    sink(Event::InstallScript { app_id, step: Some(String::new()) });
+                    let sink = sink.clone();
+                    let reply = StepReply::new(launch_tx.clone(), (turn, app_id, install_dir, args, (), None));
+                    tokio::task::spawn_blocking(move || {
+                        crate::installscript::run(p, |s| sink(Event::InstallScript { app_id, step: Some(s.to_string()) }));
+                        sink(Event::InstallScript { app_id, step: None });
+                        reply.finish(None);
+                    });
+                }
             } else {
-            #[cfg(not(windows))]
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            {
+                use crate::shaders::PendingState;
+                let pending = if !busy && starts_here && app.is_some() {
+                    crate::shaders::pending_checked(&install_dir, app_id)
+                } else { Ok(PendingState::Disabled) };
+                if st.shaders_busy(app_id) { continue; }
+                match pending {
+                    Ok(PendingState::Ready(p)) => {
+                        let Some(files) = st.claim_copy(app_id, &install_dir) else {
+                            preparations.finish(app_id);
+                            st.launch_failed(app_id, crate::LaunchPhase::Spawn, cloud_policy::COPY_BUSY.into(), sink);
+                            continue;
+                        };
+                        let ticket = st.preparation_ticket(app_id, files.key().path());
+                        let cancel = p.cancel_token();
+                        st.odin_shader_jobs.insert(app_id, OdinShaderJob { ticket: ticket.clone(),
+                            dir: install_dir.clone(), cancel: cancel.clone(), files: files.clone(), sequence: 1, skipping: false });
+                        preparations.wait_for_files(app_id, turn);
+                        preparation_receipt(sink, &ticket, &install_dir, 1,
+                            crate::LaunchPreparationStage::ShaderCompiling { done: 0, total: 0 }, true);
+                        let worker = OdinPreparationWorker { ticket, dir: install_dir, args, _files: files };
+                        let tx = prep_tx.clone();
+                        tokio::task::spawn_blocking(move || {
+                            use crate::shaders::CompileEnd;
+                            let outcome = if queued.upgrade().is_none()
+                                || worker.args.check_selected_copy(app_id, &worker.dir).is_err()
+                                || queued.upgrade().is_none() || !worker._files.matches(&worker.dir)
+                            { Ok(CompileEnd::NotStarted) } else {
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    crate::shaders::compile_checked(&p, &cancel, |e| {
+                                        let _ = tx.send(OdinPreparation::ShaderProgress(worker.ticket.clone(), e));
+                                    })
+                                })).unwrap_or_else(|_| Ok(CompileEnd::ReapFailed("Shader worker result is unconfirmed.".into())))
+                            };
+                            let recover = matches!(outcome, Ok(CompileEnd::ReapFailed(_)));
+                            let retained = recover.then(|| (worker.ticket.clone(), worker._files.clone()));
+                            let _ = tx.send(OdinPreparation::Shader(worker, outcome));
+                            if let Some((ticket, files)) = retained {
+                                loop {
+                                    match cancel.retry_reap() {
+                                        Ok(true) => {
+                                            let _ = tx.send(OdinPreparation::ShaderReaped(ticket));
+                                            break;
+                                        }
+                                        Ok(false) => {
+                                            // No recorded child is not proof of exit. Keep the file gate closed.
+                                            cloud_policy::retain_unknown_shader(files);
+                                            break;
+                                        }
+                                        Err(_) => std::thread::sleep(Duration::from_secs(2)),
+                                    }
+                                }
+                            }
+                        });
+                    }
+                    other => {
+                        if other.is_err() || matches!(other, Ok(PendingState::ToolUnavailable | PendingState::PreviouslyDegraded)) {
+                            if let Ok(key) = cloud_policy::CopyKey::new(&install_dir) {
+                                let ticket = st.preparation_ticket(app_id, key.path());
+                                preparation_receipt(sink, &ticket, &install_dir, 1,
+                                    crate::LaunchPreparationStage::ShaderDegraded, false);
+                            }
+                        }
+                        let files = if !busy && starts_here && app.is_some() {
+                            let Some(files) = st.claim_copy(app_id, &install_dir) else {
+                                preparations.finish(app_id);
+                                st.launch_failed(app_id, crate::LaunchPhase::Spawn, cloud_policy::COPY_BUSY.into(), sink);
+                                continue;
+                            };
+                            Some(files)
+                        } else { None };
+                        let _ = st.launch(app_id, &install_dir, &args, sink, &exit_tx, None).await;
+                        drop(files);
+                        if store::qa_play_active() && !st.running.contains_key(&app_id) { preparations.finish(app_id); }
+                    }
+                }
+            }
+            #[cfg(all(not(windows), not(all(target_os = "linux", target_arch = "aarch64"))))]
             {
                 let pending = app.filter(|_| !busy && starts_here)
                     .and_then(|_| crate::shaders::pending(&install_dir, app_id));
                 match pending {
                     // Already compiling: Play again doesn't start it twice.
-                    _ if st.shader_jobs.contains_key(&app_id) => {}
+                    _ if st.shaders_busy(app_id) => {}
                     Some(p) => {
                         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                         st.shader_jobs.insert(app_id, cancel.clone());
@@ -6789,7 +6953,7 @@ async fn online(
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 Some(Command::Launch { app_id, .. } | Command::LaunchWithoutCloud { app_id, .. }
                     | Command::CloudSync { app_id, then_launch: Some(_), .. })
-                    if st.pending_play.contains(&app_id) || st.shader_jobs.contains_key(&app_id) || preparations.busy(app_id) => {
+                    if st.pending_play.contains(&app_id) || st.shaders_busy(app_id) || preparations.busy(app_id) => {
                         if preparations.turn(app_id).is_none() {
                             sink(Event::StoreError("This launch is still finishing. Try again when it closes.".into()));
                         }
@@ -6826,18 +6990,31 @@ async fn online(
                     if st.running.contains_key(&app_id) {
                         emit_verify_finished(sink, app_id, Err("Close the game before verifying its files.".into()), qa_request);
                     } else if st.verifying.contains_key(&app_id)
-                        || (cfg!(all(target_os = "linux", target_arch = "aarch64")) && st.queue.iter().any(|q| q.app_id == app_id))
-                        || st.active.as_ref().is_some_and(|(a, _)| *a == app_id)
+                        || (!cfg!(all(target_os = "linux", target_arch = "aarch64"))
+                            && st.active.as_ref().is_some_and(|(a, _)| *a == app_id))
                         || storage_busy(storage, app_id)
                     {
                         emit_verify_finished(sink, app_id, Err("This game is already being updated, verified, or moved.".into()), qa_request);
                     } else {
+                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                        let files = {
+                            if st.queued_copy_conflicts(app_id, &game.install_dir) {
+                                emit_verify_finished(sink, app_id, Err(cloud_policy::COPY_BUSY.into()), qa_request);
+                                continue;
+                            }
+                            let Some(files) = st.claim_copy(app_id, &game.install_dir) else {
+                                emit_verify_finished(sink, app_id, Err(cloud_policy::COPY_BUSY.into()), qa_request);
+                                continue;
+                            };
+                            st.verify_copies.insert(app_id, files.clone());
+                            files
+                        };
                         let progress = std::sync::Arc::new(local::manage::Progress::default());
                         st.verifying.insert(app_id, progress.clone());
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                         {
                             qa_verify::accepted(app_id, qa_request, qa_login.as_ref());
-                            odin_verify::start(game, steam_root, selection, progress, sink.clone(), qa_request, vf_tx.clone());
+                            odin_verify::start(game, steam_root, selection, progress, files, sink.clone(), qa_request, vf_tx.clone());
                         }
                         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                         {
@@ -6850,7 +7027,7 @@ async fn online(
                             tokio::spawn(async move {
                                 loop {
                                     if let Some(report) = result2.lock().unwrap().take() {
-                                        let _ = tx.send((app_id, report, None));
+                                        let _ = tx.send((app_id, p2.clone(), report, None));
                                         break;
                                     }
                                     sink2(Event::Download(model::DownloadStatus {
@@ -6887,7 +7064,12 @@ async fn online(
                         st.launch_failed(app_id, crate::LaunchPhase::Prepare, e, sink);
                     } else {
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                        crate::installscript::odin_install::new_play(app_id);
+                        {
+                            crate::installscript::odin_install::new_play(app_id);
+                            if crate::installscript::odin_install::check(app_id).is_ok() {
+                                cloud_policy::release_install_drain(app_id);
+                            }
+                        }
                         // Like Steam: subscribed Workshop items are downloaded
                         // (or updated) before the game starts, then cloud saves.
                         let sync = if let Some(app) = st.apps.get(&app_id) {
@@ -7027,7 +7209,7 @@ async fn online(
                     let Some(request) = request else { continue };
                     if st.verifying.contains_key(&app_id)
                         || st.active.as_ref().is_some_and(|(id, _)| *id == app_id)
-                        || st.shader_jobs.contains_key(&app_id)
+                        || st.shaders_busy(app_id)
                         || storage_busy(storage, app_id)
                     {
                         sink(Event::StoreError("This game is being updated, verified, or moved. You can play when that finishes.".into()));
@@ -7150,7 +7332,7 @@ async fn online(
                     if store::qa_transfers_active() || !st.auto_cloud.belongs(cloud_revision) {
                         rejected("Save operation unavailable for the current connection or mode."); continue;
                     }
-                    if !st.accepts_cloud_choice(&ticket, &install_dir, then_launch.is_some()) || st.cloud_files_busy(app_id) {
+                    if !st.accepts_cloud_choice(&ticket, &install_dir, then_launch.is_some()) || st.cloud_target_busy(app_id, &install_dir) {
                         rejected("The save review, account or launch changed. Check again."); continue;
                     }
                     let Some(target) = st.cloud_target_any(app_id, &install_dir) else {
@@ -7160,7 +7342,7 @@ async fn online(
                         rejected("Steam Cloud is already syncing this game."); continue;
                     };
                     // Recheck under the same cloud lock which owns the eventual worker and save review.
-                    if !st.accepts_cloud_choice(&ticket, &install_dir, then_launch.is_some()) || st.cloud_files_busy(app_id) {
+                    if !st.accepts_cloud_choice(&ticket, &install_dir, then_launch.is_some()) || st.cloud_target_busy(app_id, &install_dir) {
                         rejected("The save review changed before it could be accepted."); continue;
                     }
                     // The worker holds the exact original launch args and installation.
@@ -7218,9 +7400,29 @@ async fn online(
                     }
                 }
                 Some(Command::SkipShaderCompile { app_id }) => {
+                    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                     if let Some(cancel) = st.shader_jobs.get(&app_id) {
                         cancel.store(true, std::sync::atomic::Ordering::Relaxed);
                     }
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    let _ = app_id; // AppID alone is never Skip authority on Odin.
+                }
+                Some(Command::SkipShaderCompileScoped { ticket }) => {
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    {
+                        let id = ticket.scope.app_id;
+                        if !st.current_preparation(&ticket) || !preparations.owns_files(id, ticket.scope.turn) { continue; }
+                        if let Some(job) = st.odin_shader_jobs.get_mut(&id)
+                            && job.ticket == ticket && job.files.matches(&job.dir) && job.cancel.request_skip()
+                        {
+                            job.skipping = true;
+                            job.sequence = job.sequence.saturating_add(1);
+                            preparation_receipt(sink, &job.ticket, &job.dir, job.sequence,
+                                crate::LaunchPreparationStage::ShaderSkipRequested, false);
+                        }
+                    }
+                    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                    let _ = ticket;
                 }
                 Some(Command::ProbeRegions) => {
                     let (sink, root) = (sink.clone(), st.steam_root.clone());
@@ -7272,7 +7474,7 @@ async fn online(
                     };
                     if let Some(Err(e)) = then_launch.as_ref().map(|a| launch::safe_connect_args(&a.connect)) {
                         sink(Event::Error(e));
-                    } else if mode != crate::cloud::Mode::Check && st.cloud_files_busy(app_id) {
+                    } else if mode != crate::cloud::Mode::Check && st.cloud_target_busy(app_id, &install_dir) {
                         sink(Event::Error("Close the game before syncing Steam Cloud.".into()));
                     } else if let Some(target) = st.cloud_target_any(app_id, &install_dir) {
                         let Ok(guard) = cloud_lock(st.me, app_id).try_lock_owned() else {
@@ -7291,7 +7493,7 @@ async fn online(
                     }
                 }
                 Some(Command::CloudDelete { app_id, install_dir, names }) => {
-                    if st.cloud_files_busy(app_id) {
+                    if st.cloud_target_busy(app_id, &install_dir) {
                         sink(Event::Error("Close the game before deleting Steam Cloud files.".into()));
                     } else if let Some(target) = st.cloud_target_any(app_id, &install_dir) {
                         let Ok(guard) = cloud_lock(st.me, app_id).try_lock_owned() else {
@@ -7343,8 +7545,8 @@ async fn online(
                     let Some(turn) = st.handoffs.cancel_launch(&mut preparations, app_id, issued) else { continue };
                     // Revoke only this launch tail. Background installs and sync
                     // must settle normally. Skipping shaders alone still plays.
-                    if let Some(cancel) = st.shader_jobs.get(&app_id) {
-                        cancel.store(true, std::sync::atomic::Ordering::Release);
+                    if let Some(job) = st.odin_shader_jobs.get(&app_id).filter(|job| job.ticket.scope.turn == turn) {
+                        job.cancel.request_skip();
                     }
                     let pending = st.pending_play.contains(&app_id);
                     if pending && let Some(flag) = st.stop_flags.get(&app_id) {
@@ -8509,9 +8711,11 @@ async fn online(
                 }
             }
             Some(()) = flush_rx.recv() => st.flush_cloud(sink),
-            Some((app_id, result)) = dl_rx.recv() => {
+            Some((app_id, _worker, result)) = dl_rx.recv() => {
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                if !st.active.as_ref().is_some_and(|a| a.0 == app_id) { continue; }
+                if !st.active.as_ref().is_some_and(|(id, current)| *id == app_id
+                    && _worker.as_ref().is_some_and(|worker| std::sync::Arc::ptr_eq(current, worker)))
+                { continue; }
                 let frozen = st.frozen_dlc_active.take();
                 let was_frozen = frozen.is_some();
                 if let Some(mut reviewed) = frozen {
@@ -8526,9 +8730,12 @@ async fn online(
                     st.held.complete(app_id, persisted, result.as_ref().map(|_| ()));
                 }
                 st.active_req = None;
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                { st.active_copy = None; }
                 st.auto_paused = false;
                 sink(Event::DownloadFinished { app_id, result: result.map_err(crate::DownloadFinishError::from) });
                 st.pump(sink, &dl_tx);
+                st.flush_cloud(sink);
                 st.save_downloads(sink);
             }
             Some(prefix) = prefix_rx.recv() => {
@@ -8571,6 +8778,113 @@ async fn online(
                     }
                     // Re-enter the normal launch path, including Ready recheck.
                     launch_now!(app_id, dir, args);
+                }
+            }
+            Some(update) = prep_rx.recv() => {
+                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                let _ = update;
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                {
+                    use crate::LaunchPreparationStage as Stage;
+                    use crate::installscript::RunOutcome;
+                    use crate::shaders::{CompileEnd, CompileEvent};
+                    match update {
+                        OdinPreparation::Install(worker, outcome) => {
+                            let id = worker.ticket.scope.app_id;
+                            let turn = worker.ticket.scope.turn;
+                            if st.odin_install_jobs.get(&id) != Some(&worker.ticket) { continue; }
+                            st.odin_install_jobs.remove(&id);
+                            let owned = preparations.owns_files(id, turn);
+                            let live = preparations.files_done(id, turn);
+                            if !owned || !live || !st.current_preparation(&worker.ticket) { continue; }
+                            let stage = match outcome {
+                                RunOutcome::Completed => Stage::InstallCompleted,
+                                RunOutcome::Rejected(_) => Stage::InstallFailed,
+                                RunOutcome::PartialFailure { completed, .. } => Stage::InstallPartial { completed },
+                                RunOutcome::ExecutedUnconfirmed { completed, .. } => Stage::InstallExecutedUnconfirmed { completed },
+                            };
+                            preparation_receipt(sink, &worker.ticket, &worker.dir, 2, stage, false);
+                            let copy_ok = worker._files.matches(&worker.dir)
+                                && worker.args.check_selected_copy(id, &worker.dir).is_ok();
+                            drop(worker._files);
+                            if let Err(reason) = outcome.into_result() {
+                                preparations.finish(id);
+                                st.launch_failed(id, crate::LaunchPhase::Spawn, reason.into(), sink);
+                            } else if !copy_ok {
+                                preparations.finish(id);
+                                st.launch_failed(id, crate::LaunchPhase::Spawn,
+                                    "The selected installed copy is no longer available.".into(), sink);
+                            } else {
+                                launch_now!(id, worker.dir, worker.args);
+                            }
+                        }
+                        OdinPreparation::ShaderProgress(ticket, event) => {
+                            let id = ticket.scope.app_id;
+                            if !st.current_preparation(&ticket) || !preparations.owns_files(id, ticket.scope.turn) { continue; }
+                            let Some(job) = st.odin_shader_jobs.get_mut(&id).filter(|j| j.ticket == ticket) else { continue; };
+                            let stage = match event {
+                                CompileEvent::Progress { done, total } if !job.skipping => Stage::ShaderCompiling { done, total },
+                                CompileEvent::Progress { .. } => continue,
+                                CompileEvent::SkipRequested => { job.skipping = true; Stage::ShaderSkipRequested }
+                                CompileEvent::Reaping => { job.skipping = true; Stage::ShaderReaping }
+                            };
+                            job.sequence = job.sequence.saturating_add(1);
+                            preparation_receipt(sink, &job.ticket, &job.dir, job.sequence, stage, !job.skipping);
+                        }
+                        OdinPreparation::Shader(worker, outcome) => {
+                            let id = worker.ticket.scope.app_id;
+                            let turn = worker.ticket.scope.turn;
+                            let Some(job) = st.odin_shader_jobs.get(&id).filter(|job| job.ticket == worker.ticket) else { continue; };
+                            let sequence = job.sequence.saturating_add(1);
+                            let current = st.current_preparation(&worker.ticket) && preparations.owns_files(id, turn);
+                            if matches!(outcome, Ok(CompileEnd::ReapFailed(_))) {
+                                if current {
+                                    preparation_receipt(sink, &worker.ticket, &worker.dir, sequence, Stage::ShaderReapFailed, false);
+                                    st.launch_failed(id, crate::LaunchPhase::Spawn, "The shader worker has not exited.".into(), sink);
+                                }
+                                // Not a terminal file receipt. Leave the exact worker and preparation in place.
+                                continue;
+                            }
+                            st.odin_shader_jobs.remove(&id);
+                            let live = preparations.files_done(id, turn);
+                            if !current || !live { continue; }
+                            let stage = match outcome {
+                                Ok(CompileEnd::Compiled) => Stage::ShaderCompiled,
+                                Ok(CompileEnd::NotStarted) => Stage::ShaderNotStarted,
+                                Ok(CompileEnd::Cancelled) => Stage::ShaderSkipped,
+                                Ok(CompileEnd::OptionalUnavailable | CompileEnd::Degraded) | Err(_) => Stage::ShaderDegraded,
+                                Ok(CompileEnd::ReapFailed(_)) => unreachable!("handled without release"),
+                            };
+                            preparation_receipt(sink, &worker.ticket, &worker.dir, sequence, stage, false);
+                            let copy_ok = worker._files.matches(&worker.dir)
+                                && worker.args.check_selected_copy(id, &worker.dir).is_ok();
+                            if !copy_ok {
+                                preparations.finish(id);
+                                st.launch_failed(id, crate::LaunchPhase::Spawn,
+                                    "The selected installed copy is no longer available.".into(), sink);
+                                continue;
+                            }
+                            let _ = st.launch(id, &worker.dir, &worker.args, sink, &exit_tx, None).await;
+                            drop(worker._files);
+                            if store::qa_play_active() && !st.running.contains_key(&id) { preparations.finish(id); }
+                        }
+                        OdinPreparation::ShaderReaped(ticket) => {
+                            let id = ticket.scope.app_id;
+                            if let Some(job) = st.odin_shader_jobs.get(&id).filter(|job| job.ticket == ticket) {
+                                if st.current_preparation(&ticket) && preparations.owns_files(id, ticket.scope.turn) {
+                                    preparation_receipt(sink, &ticket, &job.dir, job.sequence.saturating_add(2),
+                                        Stage::ShaderReaped, false);
+                                }
+                                st.odin_shader_jobs.remove(&id);
+                                if preparations.owns_files(id, ticket.scope.turn) {
+                                    preparations.files_done(id, ticket.scope.turn);
+                                    preparations.finish(id);
+                                }
+                            }
+                        }
+                    }
+                    st.pump(sink, &dl_tx);
+                    st.flush_cloud(sink);
                 }
             }
             Some((_turn, app_id, dir, args, (), error)) = launch_rx.recv() => {
@@ -8641,24 +8955,29 @@ async fn online(
                 if let Some((app_id, dir, args)) = st.finish_cloud(result, sink) {
                     launch_now!(app_id, dir, args);
                 }
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                st.pump(sink, &dl_tx);
             }
-            Some((app_id, report, qa_request)) = vf_rx.recv() => {
+            Some((app_id, worker, report, qa_request)) = vf_rx.recv() => {
+                if !st.verifying.get(&app_id).is_some_and(|live| std::sync::Arc::ptr_eq(live, &worker)) { continue; }
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 let report = {
                     let Some(progress) = st.verifying.remove(&app_id) else { continue };
                     if odin_verify::cancel_waiting(cmds, download_login, app_id) {
                         progress.cancel.store(true, std::sync::atomic::Ordering::Release);
                     }
-                    let updating = st.active.as_ref().is_some_and(|(id, _)| *id == app_id)
-                        || st.queue.iter().any(|req| req.app_id == app_id);
+                    let Some(files) = st.verify_copies.remove(&app_id) else { continue; };
+                    let updating = st.active_copy.as_ref().is_some_and(|live| live.key().overlaps(files.key()))
+                        || st.queued_key_conflicts(app_id, files.key());
                     odin_verify::finish(&progress, report, updating)
                 };
                 #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                 st.verifying.remove(&app_id);
                 emit_verify_finished(sink, app_id, Ok(report), qa_request);
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                if st.queue.iter().any(|req| req.app_id == app_id) {
+                {
                     st.pump(sink, &dl_tx);
+                    st.flush_cloud(sink);
                 }
             }
             Some(call) = ipc_rx.recv() => st.ipc_call(call, sink, chat_sink, &mut achievement_reads),
@@ -10039,7 +10358,7 @@ impl Online {
     }
 
     /// Start the next queued download if nothing is running.
-    fn pump(&mut self, sink: &Sink, done: &mpsc::UnboundedSender<(AppId, Result<String, crate::download::Failure>)>) {
+    fn pump(&mut self, sink: &Sink, done: &mpsc::UnboundedSender<DownloadTerminal>) {
         // The queue is reported after the next game leaves it, so the one
         // that's downloading isn't also listed as "queued".
         if self.active.is_some() || self.link != Link::Online {
@@ -10056,12 +10375,15 @@ impl Online {
         }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let (req,app,owned)=loop {
-            let checks=&self.verifying;
-            let manual=&self.manual_requests;
-            let catalog=&self.manual_catalog;
-            let Some(mut req)=odin_verify::next_ready(&mut self.queue,|req|
-                self.free_tools.active.contains_key(&req.app_id) || !download_candidate_ready(false,Link::Online,fresh,manual.contains(&req.app_id),
-                    current && catalog.ready(req).is_some(),checks.contains_key(&req.app_id))) else {
+            let index = self.queue.iter().position(|req| {
+                let app = if fresh { self.apps.get(&req.app_id) }
+                    else { self.manual_catalog.ready(req).map(|(app, _)| app) };
+                !self.free_tools.active.contains_key(&req.app_id)
+                    && download_candidate_ready(false,Link::Online,fresh,self.manual_requests.contains(&req.app_id),
+                        current && self.manual_catalog.ready(req).is_some(),false)
+                    && app.is_none_or(|app| !cloud_policy::CopyUse::busy(&Self::download_copy(req, app)))
+            });
+            let Some(mut req) = index.and_then(|i| self.queue.remove(i)) else {
                 sink(Event::DownloadQueue(self.queue.iter().map(|q|q.app_id).collect()));
                 return;
             };
@@ -10103,7 +10425,7 @@ impl Online {
             let Some((app,owned))=snapshot else{
                 self.manual_requests.remove(&req.app_id);
                 self.manual_catalog.cancel(req.app_id);
-                let _=done.send((req.app_id,Err("Your library is still loading. Try again in a moment.".into())));
+                let _=done.send((req.app_id,None,Err("Your library is still loading. Try again in a moment.".into())));
                 return;
             };
             (req,app,owned)
@@ -10115,9 +10437,31 @@ impl Online {
 
     fn start_tracked_download(&mut self, req: crate::download::InstallRequest,
         app: OwnedApp, owned: HashSet<AppId>, sink: &Sink,
-        done: &mpsc::UnboundedSender<(AppId, Result<String, crate::download::Failure>)>,
+        done: &mpsc::UnboundedSender<DownloadTerminal>,
         frozen: Option<crate::download::FrozenDlcWorker>) {
         let app_id = req.app_id;
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let files = {
+            let dest = Self::download_copy(&req, &app);
+            let Some(files) = self.claim_copy(app_id, &dest) else {
+                if frozen.is_some() {
+                    // The admission owned the review, but no original worker or
+                    // terminal transfer receipt exists for this rejection.
+                    if let Some(mut review) = self.frozen_dlc_active.take() {
+                        review.live.store(false, std::sync::atomic::Ordering::Release);
+                        review.report(false, sink);
+                    }
+                } else {
+                    // Contention after selection is not a download failure.
+                    self.queue.push_front(req);
+                    sink(Event::DownloadQueue(self.queue.iter().map(|q| q.app_id).collect()));
+                    self.save_downloads(sink);
+                }
+                return;
+            };
+            self.active_copy = Some(files.clone());
+            files
+        };
         // A consumed manual receipt is tied to this one queued request.
         self.free_tools.forget(app_id);
         let _manual=self.manual_requests.remove(&app_id) || frozen.is_some();
@@ -10126,7 +10470,7 @@ impl Online {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         self.save_downloads(sink);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        let dest = req.library.join("steamapps/common").join(req.target.as_ref().map(|t| t.folder()).unwrap_or(&app.install_dir));
+        let dest = Self::download_copy(&req, &app);
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let dest = req.library.join("steamapps").join("common").join(if app.install_dir.is_empty() { &app.name } else { &app.install_dir });
         let progress = std::sync::Arc::new(depot::Progress::default());
@@ -10191,6 +10535,15 @@ impl Online {
             }
         });
         tokio::spawn(async move {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let _files = files; // the worker and actor each retain the exact reservation
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if !_files.matches(&dest) {
+                progress.ended.store(true, std::sync::atomic::Ordering::Release);
+                _ticker.abort();
+                let _ = done.send((app_id, Some(progress), Err(cloud_policy::COPY_BUSY.into())));
+                return;
+            }
             let ended = progress.clone();
             let task = crate::download::run_tracked_frozen(conn_rx, app, owned, req, cell, host, me, progress, frozen);
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -10239,7 +10592,7 @@ impl Online {
                 tracing::warn!("download {app_id} failed: {e}");
             }
             let _ = sink2;
-            let _ = done.send((app_id, msg));
+            let _ = done.send((app_id, Some(ended), msg));
         });
     }
 
@@ -10303,7 +10656,7 @@ impl Online {
     }
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    fn restore_downloads(&mut self, sink: &Sink, done: &mpsc::UnboundedSender<(AppId, Result<String, crate::download::Failure>)>) {
+    fn restore_downloads(&mut self, sink: &Sink, done: &mpsc::UnboundedSender<DownloadTerminal>) {
         if !self.auto_downloads || !self.apps_fresh { return; }
         let apps = &self.apps;
         let active = self.active.as_ref().map(|a| a.0);
@@ -10317,7 +10670,7 @@ impl Online {
     }
 
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-    fn restore_downloads(&mut self, sink: &Sink, done: &mpsc::UnboundedSender<(AppId, Result<String, crate::download::Failure>)>) {
+    fn restore_downloads(&mut self, sink: &Sink, done: &mpsc::UnboundedSender<DownloadTerminal>) {
         // With automatic downloads off, don't resume by ourselves on startup;
         // the saved list stays on disk and comes back when they're turned on
         // again (or the player starts the game).
@@ -12873,12 +13226,70 @@ impl Online {
 
     /// A game may be preparing or attached before it appears in the
     /// running list. Only read-only checks are safe during those transitions.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn download_copy(req: &crate::download::InstallRequest, app: &OwnedApp) -> std::path::PathBuf {
+        req.library.join("steamapps/common").join(req.target.as_ref().map(|t| t.folder()).unwrap_or(&app.install_dir))
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn queued_key_conflicts(&self, id: AppId, key: &cloud_policy::CopyKey) -> bool {
+        self.queue.iter().any(|req| {
+            let app = self.apps.get(&req.app_id).or_else(|| self.manual_catalog.ready(req).map(|(app, _)| app));
+            app.and_then(|app| cloud_policy::CopyKey::new(&Self::download_copy(req, app)).ok())
+                .map_or(req.app_id == id, |candidate| candidate.overlaps(key))
+        })
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn queued_copy_conflicts(&self, id: AppId, dir: &std::path::Path) -> bool {
+        cloud_policy::CopyKey::new(dir).map_or(true, |key| self.queued_key_conflicts(id, &key))
+    }
+
+    fn cloud_target_busy(&self, app: AppId, dir: &std::path::Path) -> bool {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            let launched = self.running.contains_key(&app) || self.playing == Some(app) || self.pending_play.contains(&app);
+            let same_running = launched && self.launched_dirs.get(&app).is_none_or(|live|
+                cloud_policy::CopyKey::new(live).and_then(|l| cloud_policy::CopyKey::new(dir).map(|d| l.overlaps(&d))).unwrap_or(true));
+            return same_running || self.prefix_setups.running(app) || cloud_policy::CopyUse::busy(dir);
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        { let _ = dir; self.cloud_files_busy(app) }
+    }
+
+    fn shaders_busy(&self, id: AppId) -> bool {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if self.odin_shader_jobs.contains_key(&id) { return true; }
+        self.shader_jobs.contains_key(&id)
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn claim_copy(&self, app: AppId, path: &std::path::Path) -> Option<cloud_policy::CopyUse> {
+        cloud_policy::CopyUse::claim(self.me, self.launch_epoch, app, path).ok()
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn preparation_ticket(&self, id: AppId, path: &std::path::Path) -> crate::ShaderPreparationTicket {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        crate::ShaderPreparationTicket { scope: self.launch_scope(id, crate::LaunchPhase::Spawn),
+            worker: NEXT.fetch_add(1, Ordering::Relaxed), connection: self.generation,
+            canonical_copy: path.to_owned() }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn current_preparation(&self, ticket: &crate::ShaderPreparationTicket) -> bool {
+        ticket.scope == self.launch_scope(ticket.scope.app_id, crate::LaunchPhase::Spawn)
+            && ticket.scope.owner != 0 && ticket.scope.login_epoch != 0 && ticket.scope.turn != 0
+            && ticket.connection == self.generation
+    }
+
     fn cloud_files_busy(&self, app_id: AppId) -> bool {
         self.running.contains_key(&app_id)
             || self.playing == Some(app_id)
             || self.pending_play.contains(&app_id)
             || self.prefix_setups.running(app_id)
-            || self.shader_jobs.contains_key(&app_id)
+            || self.shaders_busy(app_id)
     }
 
     fn accepts_cloud_choice(&self, ticket: &crate::CloudChoiceTicket, dir: &std::path::Path, then_launch: bool) -> bool {
@@ -12918,6 +13329,24 @@ impl Online {
         };
         let choice = self.cloud_choices.get(&app_id)
             .filter(|(ticket, _)| receipt.is_some_and(|key| ticket.exact_report(key))).map(|(ticket, _)| ticket.clone());
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let files = if matches!(&work, CloudWork::Sync(crate::cloud::Mode::Check, ..)) {
+            None
+        } else {
+            let bound = !self.cloud_target_busy(app_id, &target.install_dir);
+            let Some(files) = bound.then(|| self.claim_copy(app_id, &target.install_dir)).flatten() else {
+                if let Some(ticket) = choice {
+                    self.cloud_choices.remove(&app_id);
+                    ticket.finish();
+                    sink(Event::CloudChoiceReceipt { ticket,
+                        status: crate::CloudChoiceStatus::Failed(cloud_policy::COPY_BUSY.into()) });
+                } else if !matches!(&work, CloudWork::Upload) {
+                    self.cancel_cloud_with_reason(app_id, then_launch.as_ref().map(|_| self.cloud_turn), cloud_policy::COPY_BUSY, sink);
+                }
+                return;
+            };
+            Some(files)
+        };
         self.cloud_review_origins.remove(&app_id);
         let mut review = crate::cloud::Review::new(&target, self.cloud_reviews.remove(&app_id), receipt);
         self.cloud_active.insert(app_id, then_launch.as_ref().map(|_| self.cloud_turn));
@@ -12932,7 +13361,11 @@ impl Online {
         let progress_sink = sink.clone();
         tokio::spawn(async move {
             use crate::cloud::{Mode, delete_if, sync_reviewed_with_quota};
-            let valid = || permit.valid();
+            let valid = || {
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                if files.as_ref().is_some_and(|copy| !copy.matches(&target.install_dir)) { return false; }
+                permit.valid()
+            };
             let started = valid() && choice.as_ref().is_none_or(|ticket| ticket.begin_io());
             if started && let Some(ticket) = &choice && ticket.origin().is_none() {
                 // Manual cloud writes cannot be cancelled after entering this boundary.
@@ -12973,7 +13406,10 @@ impl Online {
                 }
             };
             let _ = tx.send(CloudUpdate::Finished {
-                generation, owner, login_epoch, read, applied_limit, permit, guard, dir: target.install_dir, report, claim, review, work, then_launch, choice,
+                generation, owner, login_epoch, read, applied_limit, permit, guard,
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                files,
+                dir: target.install_dir, report, claim, review, work, then_launch, choice,
             });
         });
     }
@@ -13000,10 +13436,13 @@ impl Online {
 
     fn finish_cloud(&mut self, update: CloudUpdate, sink: &Sink) -> Option<(AppId, std::path::PathBuf, crate::LaunchArgs)> {
         use crate::cloud::Mode;
-        let CloudUpdate::Finished { generation, owner, login_epoch, read, applied_limit, permit, guard, dir, mut report, claim, review, work, then_launch, choice } = update else {
+        let CloudUpdate::Finished { generation, owner, login_epoch, read, applied_limit, permit, guard,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            files,
+            dir, mut report, claim, review, work, then_launch, choice } = update else {
             if let CloudUpdate::Ready(target, permit, guard) = update
                 && permit.valid() && self.cache_refresh.can_publish(self.link == Link::Online)
-                && !self.cloud_files_busy(target.app_id) && !self.cloud_reviews.contains_key(&target.app_id)
+                && !self.cloud_target_busy(target.app_id, &target.install_dir) && !self.cloud_reviews.contains_key(&target.app_id)
                 // The catalog or userdata root may have changed while waiting for the lock.
                 // If unresolved, keep the pending record for a later authorized flush.
                 && let Some(target) = self.cloud_target(target.app_id, &target.install_dir)
@@ -13033,12 +13472,19 @@ impl Online {
         let cancelled = choice.as_ref().is_some_and(|ticket| ticket.revoked());
         let launch = then_launch.filter(|_| !cancelled && turn == Some(self.cloud_turn) && !self.running.contains_key(&app_id));
         let changed = matches!(work, CloudWork::Upload | CloudWork::Sync(Mode::Sync | Mode::Upload, ..));
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let copy_current = files.as_ref().is_none_or(|hold| hold.matches(&dir));
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let copy_current = true;
+        if !copy_current {
+            report.errors.push((String::new(), "The selected installed copy changed during Steam Cloud work.".into()));
+        }
         if changed && report.errors.is_empty() && report.conflicts.is_empty() {
             if let Err(reason) = claim.and_then(|expected| offline::complete_cloud_pending(self.me, app_id, &dir, &expected)) {
                 report.errors.push((String::new(), reason.into()));
             }
         }
-        if (changed || launch.is_some()) && (!report.conflicts.is_empty() || report.review_changed)
+        if copy_current && (changed || launch.is_some()) && (!report.conflicts.is_empty() || report.review_changed)
             && offline::hold_cloud_pending(self.me, app_id).is_err()
         {
             report.errors.push((String::new(), "Could not pause an earlier Steam Cloud upload.".into()));
@@ -13046,12 +13492,15 @@ impl Online {
         if changed {
             self.send_pending_saves(sink);
         }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        drop(files); // retain until the actor has consumed this exact terminal result
         // The accepted original report and continuation authorization must still
         // match, even if a worker returned a successful scan after replacement.
         let continuation_current = launch.as_ref().is_some_and(|args| {
-            permit.valid() && turn == Some(self.cloud_turn)
-                && !self.cloud_files_busy(app_id) && !self.verifying.contains_key(&app_id)
-                && !self.active.as_ref().is_some_and(|(id, _)| *id == app_id)
+            permit.valid() && copy_current && turn == Some(self.cloud_turn)
+                && !self.cloud_target_busy(app_id, &dir)
+                && (cfg!(all(target_os = "linux", target_arch = "aarch64")) ||
+                    (!self.verifying.contains_key(&app_id) && !self.active.as_ref().is_some_and(|(id, _)| *id == app_id)))
                 && self.cloud_target(app_id, &dir).is_some()
                 && self.apps.get(&app_id).is_some_and(|app| self.game_launch_mode(app, &dir, args)
                     .is_ok_and(|mode| mode.uses_aurora_sync()))
@@ -13143,7 +13592,7 @@ impl Online {
             return;
         }
         for (app_id, dir) in offline::cloud_pending(self.me) {
-            if self.cloud_files_busy(app_id) || !self.auto_cloud.can_retry(app_id) || !offline::retry_cloud_pending(self.me, app_id) {
+            if self.cloud_target_busy(app_id, &dir) || !self.auto_cloud.can_retry(app_id) || !offline::retry_cloud_pending(self.me, app_id) {
                 continue; // keep pending data while disabled or explicitly skipped
             }
             match self.cloud_target(app_id, &dir) {

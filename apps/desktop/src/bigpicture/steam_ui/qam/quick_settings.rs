@@ -214,12 +214,89 @@ pub(crate) struct QuickSettingsDragTargets {
     pub microphone: Option<u64>,
 }
 
+/// Passive visual proof, not an input grant. It comes from the actual rail
+/// painter, never from last pass's widget response or a replayed tab texture.
+#[derive(Clone, Copy)]
+pub(crate) struct PaintedLevelRow {
+    pub scope: QuickSettingsDragScope,
+    pass: u64,
+    frame: u64,
+    pub endpoint: u64,
+    pub percent: u8,
+    pub muted: bool,
+    row: Rect,
+    clip: Rect,
+}
+
+impl PaintedLevelRow {
+    fn visible_in(self, pass: u64, frame: u64, viewport: egui::ViewportId, ppp: u32,
+                  unobscured: Rect) -> bool {
+        self.pass == pass && self.frame == frame && self.scope.viewport == viewport
+            && self.scope.pixels_per_point == ppp && self.row.is_finite() && self.row.is_positive()
+            && self.clip.contains_rect(self.row) && self.scope.bounds.contains_rect(self.row)
+            && unobscured.contains_rect(self.row)
+    }
+}
+
+fn painted_level_key(ctx: &egui::Context, row: &'static str) -> Id {
+    Id::new(("qam-same-pass-level-row", ctx.viewport_id(), row))
+}
+
+pub(crate) fn clear_painted_levels(ctx: &egui::Context) {
+    let volume = painted_level_key(ctx, "volume");
+    let brightness = painted_level_key(ctx, "brightness");
+    ctx.data_mut(|d| {
+        d.remove::<PaintedLevelRow>(volume);
+        d.remove::<PaintedLevelRow>(brightness);
+    });
+}
+
+pub(crate) fn painted_level(ctx: &egui::Context, row: &'static str) -> Option<PaintedLevelRow> {
+    let key = painted_level_key(ctx, row);
+    if ctx.will_discard() { return None; }
+    ctx.data(|d| d.get_temp::<PaintedLevelRow>(key)).filter(|r| r.visible_in(
+        ctx.cumulative_pass_nr(), ctx.cumulative_frame_nr(), ctx.viewport_id(),
+        ctx.pixels_per_point().to_bits(), ctx.content_rect(),
+    ))
+}
+
+pub(crate) fn qam_endpoint_generation<T: Clone + PartialEq + Send + Sync + 'static>(
+    ctx: &egui::Context, row: &'static str, current: Option<&T>,
+) -> Option<u64> {
+    let current = current?;
+    let id = Id::new(("qam-live-target", ctx.viewport_id(), row));
+    ctx.data(|d| d.get_temp::<(Option<T>, u64)>(id))
+        .filter(|(cached, generation)| *generation != 0 && cached.as_ref() == Some(current))
+        .map(|(_, generation)| generation)
+}
+
+#[test]
+fn w17_level_paint_proof_cannot_use_an_old_pass_or_partial_row() {
+    let vp = egui::ViewportId::ROOT;
+    let area = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(120.0, 80.0));
+    let row = Rect::from_min_max(egui::pos2(10.0, 10.0), egui::pos2(110.0, 40.0));
+    let scale = 1.25_f32.to_bits();
+    let scope = QuickSettingsDragScope {
+        account: 1, login: 2, launch_epoch: 2, game: Some(3), launch_revision: 4,
+        drawer: 5, visit: 6, page_visit: 7, configure: Some(8), viewport: vp,
+        pixels_per_point: scale, bounds: area,
+    };
+    let proof = PaintedLevelRow { scope, pass: 41, frame: 40, endpoint: 4, percent: 30,
+        muted: false, row, clip: area };
+    assert!(proof.visible_in(41, 40, vp, scale, area));
+    assert!(!proof.visible_in(42, 40, vp, scale, area)); // replaced egui pass
+    assert!(!proof.visible_in(41, 41, vp, scale, area)); // skipped painter / cover
+    assert!(!proof.visible_in(41, 40, vp, 1.5_f32.to_bits(), area));
+    let clipped = PaintedLevelRow { clip: Rect::from_min_max(area.min, egui::pos2(120.0, 35.0)), ..proof };
+    assert!(!clipped.visible_in(41, 40, vp, scale, area));
+}
+
 /// Retain exact typed endpoint equality without exposing a worker's private
 /// endpoint type or putting identifying strings into focus ids or diagnostics.
 pub(crate) fn observe_qam_endpoint<T: Clone + PartialEq + Send + Sync + 'static>(
     ctx: &egui::Context, row: &'static str, current: Option<&T>,
 ) -> Option<u64> {
-    let id = Id::new(("qam-live-target", row));
+    let id = Id::new(("qam-live-target", ctx.viewport_id(), row));
     ctx.data_mut(|data| {
         let (previous, generation) = data.get_temp::<(Option<T>, u64)>(id).unwrap_or((None, 0));
         let changed = previous.as_ref() != current;
@@ -464,6 +541,20 @@ pub(crate) fn draw_scoped_quick_settings_sections(
             egui::vec2(track.width(), panel_paint::SLIDER_HANDLE_DIAMETER_CSS * s),
         );
         let whole = visible.contains_rect(rect) && clip.contains_rect(rect) && target.is_positive();
+        // Publish only after the real rail was drawn; a partially painted
+        // row, muted/value mismatch, or unknown identity cannot replace HUD.
+        if whole && focused && matches!(key, "brightness" | "volume")
+            && let (Some(scope), Some(endpoint)) = (drag_scope, endpoint)
+        {
+            let ctx = ui.ctx();
+            let id = painted_level_key(ctx, key);
+            let proof = PaintedLevelRow {
+                scope, pass: ctx.cumulative_pass_nr(), frame, endpoint,
+                percent: pct, muted: key == "volume" && model.volume_muted,
+                row: rect, clip: visible.intersect(clip).intersect(border_clip),
+            };
+            ctx.data_mut(|d| d.insert_temp(id, proof));
+        }
         let inside = whole && ui.rect_contains_pointer(target);
         let prior = may_continue.take_if(|p| p.row == id).filter(|ticket| {
             Some(ticket.endpoint) == endpoint && ticket.target == target && whole
