@@ -876,6 +876,56 @@ impl UninstallCopy {
     }
 }
 
+/// The result of the authorized removal, separate from empty-stage cleanup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UninstallCompletion {
+    Committed,
+    CommittedWithCleanupWarning,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn complete_reviewed_uninstall(
+    transaction: Result<(), String>,
+    mut cleanup_stage: impl FnMut() -> Result<(), String>,
+) -> Result<UninstallCompletion, String> {
+    // No success until the game tree and its exact manifest were removed.
+    transaction?;
+    // Preserve the original bounded retry; each call rechecks the pinned stage.
+    if cleanup_stage().is_ok() || cleanup_stage().is_ok() {
+        Ok(UninstallCompletion::Committed)
+    } else {
+        Ok(UninstallCompletion::CommittedWithCleanupWarning)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w34_uninstall_commit_and_stage_cleanup_have_distinct_receipts() {
+    let failed = "fixture manifest removal refused".to_owned();
+    assert_eq!(
+        complete_reviewed_uninstall(Err(failed.clone()), || panic!("cleanup before commit")),
+        Err(failed),
+    );
+
+    for (first_success, second_success, expected_attempts, expected) in [
+        (true, false, 1, UninstallCompletion::Committed),
+        (false, true, 2, UninstallCompletion::Committed),
+        (false, false, 2, UninstallCompletion::CommittedWithCleanupWarning),
+    ] {
+        let mut attempts = 0;
+        let result = complete_reviewed_uninstall(Ok(()), || {
+            attempts += 1;
+            if (attempts == 1 && first_success) || (attempts == 2 && second_success) {
+                Ok(())
+            } else {
+                Err("fixture staging cleanup refused".into())
+            }
+        });
+        assert_eq!(result, Ok(expected));
+        assert_eq!(attempts, expected_attempts);
+    }
+}
+
 // The destructive pass never inherits authorization from the enumeration pass.
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 fn reviewed_inventory_then_apply<P>(
@@ -1099,7 +1149,7 @@ mod reviewed_uninstall {
         Ok(())
     }
 
-    pub fn uninstall_reviewed(game: &InstalledGame, progress: &Progress, review: &UninstallReview) -> Result<(),String> {
+    pub fn uninstall_reviewed(game: &InstalledGame, progress: &Progress, review: &UninstallReview) -> Result<UninstallCompletion,String> {
         let a = &review.0;
         if progress.cancel.load(Ordering::Acquire) || !review.matches(a.copy.owner,a.copy.login,game)
             || !a.state.begin() {
@@ -1171,12 +1221,16 @@ mod reviewed_uninstall {
             unlinkat(&stage,acf,AtFlags::empty()).map_err(err)?;
             moved_acf = false;
             a.state.mark_committed();
-            // Only the already-created, pinned empty stage remains. This
-            // cleanup uses the same identity and mount guard as rollback.
+            Ok(())
+        })();
+        // Post-commit cleanup is not a rollback. Only the already-created,
+        // pinned empty stage can be removed, with the same guard on each try.
+        let completion = super::complete_reviewed_uninstall(outcome, || {
+            debug_assert!(a.state.is_committed());
             recovery()?;
             unlinkat(apps,tmp,AtFlags::REMOVEDIR).map_err(err)
-        })();
-        if let Err(reason) = outcome {
+        });
+        if let Err(reason) = completion {
             // An unmounted/replaced library is never an acceptable rollback
             // destination. Leave recovery bytes on the ORIGINAL medium.
             let r = (|| {
@@ -1193,16 +1247,10 @@ mod reviewed_uninstall {
                 recovery()?;
                 unlinkat(apps,tmp,AtFlags::REMOVEDIR).map_err(err)
             })();
-            if a.state.is_committed() {
-                return if r.is_ok() { Ok(()) } else {
-                    Err(format!("The game and manifest were removed, but temporary cleanup failed: {reason} Recovery: {}",
-                        game.library.join("steamapps").join(tmp).display()))
-                };
-            }
             return if r.is_err() { Err(format!("{reason} Recovery: {}",game.library.join("steamapps").join(tmp).display())) }
                 else { Err(reason) };
         }
-        Ok(())
+        completion
     }
 }
 
@@ -1397,7 +1445,11 @@ pub(crate) fn uninstall_fixture_copy(
 
         // Real reviewed worker, not a simulated success. Caller keeps its
         // original assertions about restored and neighbouring files.
-        uninstall_reviewed(selected, &Progress::default(), &review)
+        assert_eq!(
+            uninstall_reviewed(selected, &Progress::default(), &review)?,
+            UninstallCompletion::Committed,
+        );
+        Ok(())
     }
 }
 
