@@ -66,7 +66,7 @@ use crate::app::SteamApp;
 use crate::builtin::{is_soundtrack_app, music_copy};
 #[cfg(test)]
 use crate::builtin::is_soundtrack_entry;
-use crate::builtin::library::{Library, MainAction};
+use crate::builtin::library::{Library, MainAction, download_status_for_copy};
 use crate::builtin::store::{Store, StoreShot, StoreShotFeed, StoreShotKey, StoreShotScope};
 use crate::builtin::inventory::{Inventory, InventoryTab, StripSale, StripSaleKind, inventory_tabs};
 use client::Command;
@@ -1556,110 +1556,27 @@ fn dynamic_collection_chip_copy(demo: bool, dynamic_count: usize) -> Option<(Str
     ))
 }
 
-fn is_cancelled_download_msg(error: Option<&str>) -> bool {
-    error.map(str::trim).is_some_and(|s| {
-        s.eq_ignore_ascii_case("cancelled")
-            || s.eq_ignore_ascii_case("canceled")
-            || s.eq_ignore_ascii_case("download canceled.")
-            || s.eq_ignore_ascii_case("download cancelled.")
-    })
-}
-
-/// Ensure Game Detail primary button NEVER reverts to a misleading `"Install"`
-/// CTA while a failed, paused, or held download job sits in `state` (`L08.06`).
+/// Resolve a copy's status through the same projection as the Library action,
+/// including when the Library surface is temporarily absent.
 fn reconcile_detail_download_action(
     action: MainAction,
     state: &client::State,
     id: AppId,
+    copy: Option<&model::InstalledGame>,
 ) -> MainAction {
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let held_action = state
-        .held
-        .rows
-        .iter()
-        .find(|row| row.request.app_id == id)
-        .map(|row| match &row.reason {
-            client::download::held::Reason::Saved => MainAction::Queued,
-            client::download::held::Reason::Paused => MainAction::DownloadIssue {
-                paused: true,
-                failed: false,
-            },
-            client::download::held::Reason::PausedFailure(_) => MainAction::DownloadIssue {
-                paused: true,
-                failed: true,
-            },
-            _ => MainAction::DownloadIssue {
-                paused: false,
-                failed: true,
-            },
-        })
-        .or_else(|| {
-            state
-                .held
-                .paused
-                .as_ref()
-                .filter(|(app, _)| *app == id)
-                .map(|_| MainAction::DownloadIssue {
-                    paused: true,
-                    failed: true,
-                })
-        });
-    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-    let held_action: Option<MainAction> = None;
-
     match action {
-        MainAction::DownloadIssue { paused, failed } => {
-            if let Some(MainAction::DownloadIssue {
-                paused: h_paused,
-                failed: h_failed,
-            }) = held_action
-            {
-                MainAction::DownloadIssue {
-                    paused: paused || h_paused,
-                    failed: failed || h_failed,
-                }
-            } else {
-                MainAction::DownloadIssue { paused, failed }
-            }
-        }
-        MainAction::Install | MainAction::Update | MainAction::StorePage => {
-            if let Some(resolved) = held_action {
-                return resolved;
-            }
-            if state.download_queue.contains(&id) {
-                return MainAction::Queued;
-            }
-            if let Some(d) = state.downloads.get(&id)
-                && d.phase == model::DownloadPhase::Failed
-                && !is_cancelled_download_msg(d.error.as_deref())
-            {
-                return MainAction::DownloadIssue {
-                    paused: d.paused,
-                    failed: true,
-                };
-            }
-            action
-        }
-        other => other,
+        MainAction::Install | MainAction::Update | MainAction::StorePage =>
+            crate::builtin::library::download_action_for_copy(state, id, copy).unwrap_or(action),
+        _ => action,
     }
 }
 
-/// Localized subtitle for Game Detail mirroring the Downloads queue status
-/// whenever a download is paused after an error or failed (`L08.06`).
-fn detail_download_issue_subtitle(
-    action: MainAction,
-    state: &client::State,
-    id: AppId,
-) -> Option<&'static str> {
-    let resolved = reconcile_detail_download_action(action, state, id);
-    match resolved {
-        MainAction::DownloadIssue { failed: true, .. } => {
-            Some(t!("Download paused after an error. Resume or review in Downloads."))
-        }
-        MainAction::DownloadIssue {
-            paused: true,
-            failed: false,
-        } => Some(t!("Paused")),
+/// Subtitle for the already copy-scoped action. Do not resolve it again by AppID.
+fn detail_download_issue_subtitle(action: MainAction) -> Option<&'static str> {
+    match action {
+        MainAction::DownloadIssue { failed: true, .. } =>
+            Some(t!("Download paused after an error. Resume or review in Downloads.")),
+        MainAction::DownloadIssue { paused: true, failed: false } => Some(t!("Paused")),
         _ => None,
     }
 }
@@ -6042,7 +5959,7 @@ fn actual_ready_apps(bp:&BigPicture,f:&mut Frame,folders:&FolderCheck)->std::col
     with_library(f.app,f.actions,|lib,cx|{
         candidates.iter().filter_map(|copy|{
             let action=lib.action_for_copy(cx,copy.app_id,Some(copy));
-            (reconcile_detail_download_action(action,cx.state,copy.app_id)==MainAction::Play).then_some(copy.app_id)
+            (reconcile_detail_download_action(action,cx.state,copy.app_id,Some(copy))==MainAction::Play).then_some(copy.app_id)
         }).collect()
     }).unwrap_or_default()
 }
@@ -8289,12 +8206,14 @@ pub(crate) fn build_game_detail_model(
         PrimaryCtaKind::SoundtrackBrowse {
             downloaded: soundtrack_copy.is_some(),
         }
+    } else if detail_copy_unavailable(bp, id, installed.as_ref()) {
+        PrimaryCtaKind::Status { label: t!("Unavailable").into(), icon: icons::INFO }
     } else {
         let action = with_library(f.app, f.actions, |lib, cx| {
             lib.action_for_copy(cx, id, installed.as_ref())
         })
         .unwrap_or(MainAction::StorePage);
-        let action = reconcile_detail_download_action(action, &f.app.state, id);
+        let action = reconcile_detail_download_action(action, &f.app.state, id, installed.as_ref());
         let target = game_button(bp.in_game(), f.app.state.playing, id, action);
         let preparation = f.app.launch_progress.for_app(id);
         let preparing = client::STANDALONE_ARM
@@ -8307,8 +8226,7 @@ pub(crate) fn build_game_detail_model(
             (t!("Cancel launch").to_owned(), icons::X, Kind::Secondary, None)
         } else {
             detail_transfer_button(
-                action, target, f.app.state.downloads.get(&id).filter(|d|
-                    installed.as_ref().is_none_or(|g| d.install_dir.as_ref()==Some(&g.install_dir))),
+                action, target, download_status_for_copy(&f.app.state, id, installed.as_ref()),
                 preparation == crate::launch_popup::Preparation::Steam,
             )
         };
@@ -8608,6 +8526,16 @@ pub(crate) fn build_game_detail_model(
     }
 }
 
+/// Losing a pinned installation is not the same as visiting a never-installed app.
+fn detail_copy_unavailable(_bp: &BigPicture, _id: AppId, copy: Option<&model::InstalledGame>) -> bool {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if _bp.slot.active(_id) {
+        return copy.is_none();
+    }
+    let _ = copy;
+    false
+}
+
 fn detail_catalog_license(state:&client::State,id:AppId)->bool {
     super::identity::viewer(state).is_some() && state.apps.as_ref().is_some_and(|apps|apps.contains_key(&id))
 }
@@ -8644,15 +8572,13 @@ pub(super) fn detail_primary_scope(bp: &mut BigPicture, f: &mut Frame, id: AppId
         with_library(f.app, f.actions, |lib, cx| lib.action_for_copy(cx, id, copy.as_ref()))
             .unwrap_or(MainAction::StorePage)
     };
-    let action = reconcile_detail_download_action(action, &f.app.state, id);
+    let action = reconcile_detail_download_action(action, &f.app.state, id, copy.as_ref());
     let login_epoch = f.app.qam_identity_epochs().0;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let native_job = with_downloads(f.app, f.actions, |dl, cx| dl.native_queue_frame(cx.state)).flatten()
-        .and_then(|lease| {
-            let worker = lease.worker;
-            lease.current.as_ref().filter(|j| j.app == id && worker == Some((j.app, j.job)))
-                .map(|job| (job.owner, job.login_epoch, job.app, job.job))
-        });
+        .as_ref().zip(copy.as_ref())
+        .and_then(|(frame, copy)| DetailDownloadTarget::capture(&f.app.state, frame, id, copy))
+        .map(|job| (job.owner, job.login_epoch, job.app, job.job));
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let native_job: Option<()> = None;
     let state = &f.app.state;
@@ -8672,22 +8598,23 @@ pub(super) fn detail_primary_scope(bp: &mut BigPicture, f: &mut Frame, id: AppId
     };
     let licensed = detail_catalog_license(state, id);
     let owner = super::identity::viewer(state);
-    let allowed = soundtrack || shared_job || cancel || target != GameButton::Normal
-        || (!preparing && match action {
-            MainAction::Play | MainAction::Install | MainAction::Update => licensed,
-            MainAction::StorePage | MainAction::Queued | MainAction::Busy { .. }
-            | MainAction::DownloadIssue { .. } => true,
-            _ => false,
-        });
-    let download = state.downloads.get(&id).map(|d|
+    let allowed = !detail_copy_unavailable(bp, id, copy.as_ref())
+        && (soundtrack || shared_job || cancel || target != GameButton::Normal
+            || (!preparing && match action {
+                MainAction::Play | MainAction::Install | MainAction::Update => licensed,
+                MainAction::StorePage | MainAction::Queued | MainAction::Busy { .. }
+                | MainAction::DownloadIssue { .. } => true,
+                _ => false,
+            }));
+    let download = download_status_for_copy(state, id, copy.as_ref()).map(|d|
         (std::mem::discriminant(&d.phase), d.paused, d.verifying(), &d.install_dir, &d.error));
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let worker = state.held.worker().filter(|(app, _)| *app == id);
+    let worker = download.as_ref().and(state.held.worker()).filter(|(app, _)| *app == id);
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let worker: Option<(AppId, u64)> = None;
     let key = Id::unique((
         ("bp-detail-primary", id, owner, state.steam_id, state.account.as_str(),
-            std::mem::discriminant(&state.phase), state.online(), f.app.demo, login_epoch),
+            std::mem::discriminant(&state.phase), state.online(), f.app.demo, login_epoch, state.launch_epoch),
         (bp.page_since.to_bits(), bp.page_focus_epoch, bp.in_game(), state.playing,
             state.playing_revision, state.launching, f.app.local_rev, f.app.apps_rev),
         (copy.as_ref().map(|g| (&g.install_dir, &g.library, g.last_updated,
@@ -8698,6 +8625,169 @@ pub(super) fn detail_primary_scope(bp: &mut BigPicture, f: &mut Frame, id: AppId
             cancel_scope.map(client::LaunchScope::turn_key)),
     ));
     DetailPrimaryScope { key, actionable: allowed, cancel_scope }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DetailDownloadTarget {
+    owner: model::SteamId,
+    login_epoch: u64,
+    app: AppId,
+    job: u64,
+    library: std::path::PathBuf,
+    install_dir: std::path::PathBuf,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl DetailDownloadTarget {
+    fn capture(
+        state: &client::State,
+        frame: &crate::builtin::downloads::NativeQueueFrame,
+        id: AppId,
+        copy: &model::InstalledGame,
+    ) -> Option<Self> {
+        let live = frame.current.as_ref()?;
+        let target = Self {
+            owner: live.owner,
+            login_epoch: live.login_epoch,
+            app: id,
+            job: live.job,
+            library: copy.library.clone(),
+            install_dir: copy.install_dir.clone(),
+        };
+        (copy.app_id == id && target.matches_live(state, frame)
+            && download_status_for_copy(state, id, Some(copy)).is_some()).then_some(target)
+    }
+
+    fn matches_live(&self, state: &client::State, frame: &crate::builtin::downloads::NativeQueueFrame) -> bool {
+        self.app != 0 && self.job != 0
+            && super::identity::viewer(state) == Some(self.owner)
+            && state.launch_epoch == self.login_epoch
+            && frame.worker == Some((self.app, self.job))
+            && frame.current.as_ref().is_some_and(|job| {
+                (job.owner, job.login_epoch, job.app, job.job)
+                    == (self.owner, self.login_epoch, self.app, self.job)
+            })
+            && state.downloads.get(&self.app).is_some_and(|d| {
+                d.app_id == self.app && d.install_dir.as_ref() == Some(&self.install_dir)
+            })
+    }
+
+    fn hero(
+        &self,
+        state: &client::State,
+        games: &[model::InstalledGame],
+        frame: &crate::builtin::downloads::NativeQueueFrame,
+        painted_app: Option<AppId>,
+    ) -> Option<Id> {
+        if painted_app != Some(self.app) || !self.matches_live(state, frame) {
+            return None;
+        }
+        let mut copies = games.iter().filter(|g| {
+            g.app_id == self.app && g.library == self.library && g.install_dir == self.install_dir
+        });
+        (copies.next().is_some() && copies.next().is_none())
+            .then(|| detail_download_hero_key(self.owner, self.app, self.login_epoch, self.job))
+    }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn detail_download_hero_key(owner: model::SteamId, app: AppId, login: u64, job: u64) -> Id {
+    Id::unique(("bp-re5-dl-hero", owner, app, Some((login, job))))
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Debug)]
+struct DetailDownloadsEntry {
+    visit: u64,
+    target: Option<DetailDownloadTarget>,
+    initial: bool,
+    auto_selected: Option<Id>,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl DetailDownloadsEntry {
+    fn initial_focus(&mut self, live: Option<Id>, neutral: Id) -> Option<Id> {
+        if !self.initial { return None; }
+        self.initial = false;
+        self.auto_selected = live;
+        Some(live.unwrap_or(neutral))
+    }
+
+    fn retire_auto_focus(&mut self, current: Option<Id>, live: Option<Id>) -> bool {
+        let Some(original) = self.auto_selected else { return false; };
+        if (current.is_none() || current == Some(original)) && live == Some(original) {
+            return false;
+        }
+        self.auto_selected = None;
+        // A raced promotion/refresh must not hand a held confirm to its replacement.
+        current == Some(original)
+    }
+
+    fn bind_focus(
+        &mut self,
+        focus: &mut super::focus::Focus,
+        ui: &Ui,
+        neutral: Id,
+        top: Rect,
+        live: Option<Id>,
+    ) -> (Option<Id>, Option<Id>) {
+        let first = self.initial_focus(live, neutral);
+        if first.is_none() && self.retire_auto_focus(focus.current, live) {
+            focus.take_press();
+            focus.redirect_direction(neutral);
+            ui.ctx().request_repaint();
+        }
+        // A fresh paint may be followed by another pass before Focus::end.
+        // Keep the neutral entry available, not the next unrelated worker.
+        let preferred = first.or_else(|| focus.current.is_none().then_some(self.auto_selected.unwrap_or(neutral)));
+        let anchor = preferred == Some(neutral) || focus.current == Some(neutral);
+        if anchor {
+            // No pointer target or command. Ordinary rows remain reachable
+            // through explicit input, with the existing execution checks.
+            let rect = Rect::from_min_size(top.left_top(), vec2(1.0, 1.0));
+            focus.item(ui, neutral, rect, Rect::NOTHING, Place::Page);
+            if focus.current == Some(neutral) { focus.hide_ring(); }
+        }
+        (preferred, anchor.then_some(neutral))
+    }
+}
+
+fn open_detail_downloads(
+    bp: &mut BigPicture,
+    ui: &Ui,
+    f: &mut Frame,
+    id: AppId,
+    copy: Option<&model::InstalledGame>,
+) {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let target = if f.app.demo {
+        None
+    } else {
+        let native = with_downloads(f.app, f.actions, |dl, cx| dl.native_queue_frame(cx.state)).flatten();
+        native.as_ref().zip(copy).and_then(|(frame, copy)| {
+            DetailDownloadTarget::capture(&f.app.state, frame, id, copy)
+        })
+    };
+    let visit = bp.page_focus_epoch;
+    bp.open(Page::Tab(Tab::Downloads), f.now);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if bp.page_focus_epoch != visit && bp.page() == Page::Tab(Tab::Downloads) {
+        let entry = DetailDownloadsEntry {
+            visit: bp.page_focus_epoch,
+            target,
+            initial: true,
+            auto_selected: None,
+        };
+        ui.data_mut(|d| d.insert_temp(detail_download_entry_key(bp, ui), entry));
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let _ = (ui, id, copy, visit);
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn detail_download_entry_key(bp: &BigPicture, ui: &Ui) -> Id {
+    Id::new(("bp-detail-download-entry", ui.ctx().viewport_id(), bp.in_game()))
 }
 
 pub(crate) fn apply_game_detail_action(
@@ -8750,11 +8840,12 @@ fn dispatch_game_detail_action(
                 }
                 return;
             }
+            if detail_copy_unavailable(bp, id, installed.as_ref()) { return; }
             let main_act = with_library(f.app, f.actions, |lib, cx| {
                 lib.action_for_copy(cx, id, installed.as_ref())
             })
             .unwrap_or(MainAction::StorePage);
-            let main_act = reconcile_detail_download_action(main_act, &f.app.state, id);
+            let main_act = reconcile_detail_download_action(main_act, &f.app.state, id, installed.as_ref());
             let target = game_button(bp.in_game(), f.app.state.playing, id, main_act);
             if target==GameButton::Normal && matches!(main_act,MainAction::Play|MainAction::Install|MainAction::Update)
                 && !detail_catalog_license(&f.app.state,id){
@@ -8771,7 +8862,7 @@ fn dispatch_game_detail_action(
                 && main_act == MainAction::Preparing
                 && target == GameButton::Normal;
             if shared_job {
-                bp.open(Page::Tab(Tab::Downloads), f.now);
+                open_detail_downloads(bp, ui, f, id, installed.as_ref());
             } else if preparing {
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 if !f.app.demo && preparation == crate::launch_popup::Preparation::Local
@@ -8788,7 +8879,7 @@ fn dispatch_game_detail_action(
                 main_act,
                 MainAction::DownloadIssue { .. } | MainAction::Busy { .. } | MainAction::Queued
             ) {
-                bp.open(Page::Tab(Tab::Downloads), f.now);
+                open_detail_downloads(bp, ui, f, id, installed.as_ref());
             } else if main_act == MainAction::StorePage {
                 bp.open(Page::StoreApp(id), f.now);
             } else if main_act == MainAction::Install {
@@ -9034,7 +9125,7 @@ pub(crate) fn gap6_can_play(bp: &mut BigPicture, f: &mut Frame, id: AppId) -> bo
     }
     let Some(copy) = bp.installation(f.app, id).cloned() else { return false; };
     with_library(f.app, f.actions, |lib,cx| lib.action_for_copy(cx,id,Some(&copy)))
-        .is_some_and(|action| reconcile_detail_download_action(action, &f.app.state, id) == MainAction::Play)
+        .is_some_and(|action| reconcile_detail_download_action(action, &f.app.state, id, Some(&copy)) == MainAction::Play)
 }
 
 pub(crate) fn apply_gear_menu_action(
@@ -9497,8 +9588,14 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
         return y - top + 40.0 * s;
     }
 
-    let action = with_library(f.app, f.actions, |lib, cx| lib.action_for_copy(cx, id, installed.as_ref())).unwrap_or(MainAction::StorePage);
-    let action = reconcile_detail_download_action(action, &f.app.state, id);
+    let copy_unavailable = detail_copy_unavailable(bp, id, installed.as_ref());
+    let action = if copy_unavailable {
+        MainAction::StorePage
+    } else {
+        let action = with_library(f.app, f.actions, |lib, cx| lib.action_for_copy(cx, id, installed.as_ref()))
+            .unwrap_or(MainAction::StorePage);
+        reconcile_detail_download_action(action, &f.app.state, id, installed.as_ref())
+    };
     if f.y {
         bp.open(Page::GameManage(id), f.now);
     }
@@ -9512,7 +9609,9 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
     let cancel_scope = detail_cancel_scope(&f.app.state, installed.as_ref(),
         preparing && preparation == crate::launch_popup::Preparation::Local && !f.app.demo);
     let cancel_launch = cancel_scope.is_some();
-    let (label, icon, kind, progress) = if cancel_launch {
+    let (label, icon, kind, progress) = if copy_unavailable {
+        (t!("Unavailable").to_owned(), icons::INFO, Kind::Muted, None)
+    } else if cancel_launch {
         (t!("Cancel launch").to_owned(), icons::X, Kind::Secondary, None)
     } else if shared_job {
         (t!("Downloads").to_owned(), icons::DOWNLOAD, Kind::Secondary, None)
@@ -9526,9 +9625,9 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
     } else { main_id };
     bp.preferred = Some(main_id);
     let (b, main) = button(bp, ui, f, main_id, pos2(left, y), 260.0 * s, Some(icon), &label, kind, progress);
-    if main.activated && (!preparing || cancel_launch) {
+    if main.activated && !copy_unavailable && (!preparing || cancel_launch) {
         if shared_job {
-            bp.open(Page::Tab(Tab::Downloads), f.now);
+            open_detail_downloads(bp, ui, f, id, installed.as_ref());
             return y - top + 100.0 * s;
         }
         if cancel_launch {
@@ -9543,7 +9642,7 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
         } else if target == GameButton::CurrentGameMenu {
             bp.open_menu(f.now);
         } else if matches!(action, MainAction::DownloadIssue { .. }) {
-            bp.open(Page::Tab(Tab::Downloads), f.now);
+            open_detail_downloads(bp, ui, f, id, installed.as_ref());
             return y - top + 100.0 * s;
         } else if action == MainAction::StorePage {
             bp.open(Page::StoreApp(id), f.now);
@@ -9646,7 +9745,7 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
     }
     y += 72.0 * s + 44.0 * s;
 
-    if let Some(issue_sub) = detail_download_issue_subtitle(action, &f.app.state, id) {
+    if let Some(issue_sub) = detail_download_issue_subtitle(action) {
         let accent = if matches!(action, MainAction::DownloadIssue { failed: true, .. }) {
             f.t.away
         } else {
@@ -16735,6 +16834,29 @@ fn steam_downloads(
     let hero_top = paint_re5_download_top_base(&p, top_rect, top_item, s, i18n::language());
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     if let (Some(probe), Some(start)) = (&mut extra, idle_start) { probe.base(start, &p, top_rect, false); }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let (detail_entry_default, detail_entry_neutral) = if browse {
+        let key = detail_download_entry_key(bp, ui);
+        let entry = ui.data(|d| d.get_temp::<DetailDownloadsEntry>(key))
+            .filter(|entry| entry.visit == bp.page_focus_epoch);
+        if let Some(mut entry) = entry {
+            let neutral = key.with(("no-exact-job", entry.visit));
+            let painted_app = match hero_top {
+                Some(Re5DownloadHero::Transfer(d)) => Some(d.app_id),
+                _ => None,
+            };
+            let live = entry.target.as_ref().zip(native.as_ref()).and_then(|(target, frame)| {
+                target.hero(&f.app.state, &f.app.local.games, frame, painted_app)
+            });
+            let outcome = entry.bind_focus(&mut bp.focus, ui, neutral, top_rect, live);
+            ui.data_mut(|d| d.insert_temp(key, entry));
+            outcome
+        } else {
+            (None, None)
+        }
+    } else {
+        (None, None)
+    };
     if let Some(Re5DownloadHero::Transfer(d)) = hero_top {
         let id = d.app_id;
         let online = f.app.state.online();
@@ -16785,7 +16907,9 @@ fn steam_downloads(
             paused: d.paused,
         };
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        let hero_key = Id::unique(("bp-re5-dl-hero", owner, id, native_current.map(|j|(j.login_epoch,j.job))));
+        let hero_key = native_current
+            .map(|j| detail_download_hero_key(owner, id, j.login_epoch, j.job))
+            .unwrap_or_else(|| Id::unique(("bp-re5-dl-hero", owner, id, None::<(u64, u64)>)));
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let hero_key = Id::unique(("bp-re5-dl-hero", owner, id));
         let mut row = Re5DownloadRow::new(hero_key, Some(id), title.clone(), String::new());
@@ -17136,6 +17260,8 @@ fn steam_downloads(
     let has_remove_all = !groups[3].is_empty();
     if browse && menu.is_none() {
         let mut order: Vec<Id> = Vec::new();
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        order.extend(detail_entry_neutral);
         if let Some(hk) = hero_key_opt { order.push(hk); }
         order.extend(integrity_ids.iter().copied());
         for (idx, rows) in groups.iter().enumerate() {
@@ -17277,6 +17403,10 @@ fn steam_downloads(
             ui.ctx().request_repaint();
         }
         menu = None;
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if let Some(preferred) = detail_entry_default {
+        bp.preferred = Some(preferred);
     }
     // At this point the page's own options menu has settled. Report from
     // the still-intact full groups, regardless of which rows were clipped.
@@ -23131,6 +23261,129 @@ mod steam_skin_screens_tests {
     }
 
     #[test]
+    fn w38_detail_queue_focus_rechecks_copy_owner_login_and_worker() {
+        use crate::builtin::downloads::{NativeQueueFrame, NativeTransfer};
+        let mut state = client::State::default();
+        state.phase = client::state::Phase::LoggedIn;
+        state.steam_id = 7;
+        state.launch_epoch = 13;
+        let id = 426;
+        let fixture = |library: &str| model::InstalledGame {
+            app_id: id,
+            name: "Fixture".into(),
+            install_dir: std::path::Path::new(library).join("steamapps/common/Fixture"),
+            library: library.into(),
+            size_on_disk: 1,
+            last_updated: None,
+            last_update_bytes: None,
+            last_played: None,
+            playtime_minutes: None,
+            state: model::InstallState::Installed,
+        };
+        let a = fixture("/fixture/library-a");
+        let b = fixture("/fixture/library-b");
+        let status = model::DownloadStatus {
+            app_id: id,
+            install_dir: Some(a.install_dir.clone()),
+            phase: model::DownloadPhase::Downloading,
+            ..Default::default()
+        };
+        let current = NativeTransfer {
+            owner: 7,
+            login_epoch: 13,
+            app: id,
+            job: 20,
+            metrics: client::download::transfer_readback(&status, true, None),
+            cancellable: true,
+            pausable: true,
+            resumable: false,
+        };
+        state.downloads.insert(id, status);
+        let mut frame = NativeQueueFrame {
+            worker: Some((id, 20)),
+            current: Some(current),
+            upcoming: Vec::new(),
+            queue_published: true,
+            catalog_ready: true,
+            last_result: None,
+        };
+        let games = [a.clone(), b.clone()];
+        let old = detail_download_hero_key(7, id, 13, 20);
+        let safe = Id::new("w38-detail-download-neutral");
+        let target = DetailDownloadTarget::capture(&state, &frame, id, &a).unwrap();
+        assert_eq!(target.hero(&state, &games, &frame, Some(id)), Some(old));
+        assert_eq!(target.hero(&state, &games, &frame, None), None);
+        assert_eq!(target.hero(&state, &games[1..], &frame, Some(id)), None);
+        assert_eq!(target.hero(&state, &[a.clone(), a.clone()], &frame, Some(id)), None);
+        assert!(DetailDownloadTarget::capture(&state, &frame, id, &b).is_none());
+        let mut missed = DetailDownloadsEntry { visit: 1, target: None, initial: true, auto_selected: None };
+        assert_eq!(missed.initial_focus(None, safe), Some(safe));
+        assert_eq!(missed.initial_focus(Some(old), safe), None, "late workers must not grab focus");
+
+        let mut matching = DetailDownloadsEntry {
+            visit: 1, target: Some(target.clone()), initial: true, auto_selected: None,
+        };
+        assert_eq!(matching.initial_focus(Some(old), safe), Some(old));
+        assert!(!matching.retire_auto_focus(Some(old), Some(old)));
+
+        frame.current = Some(NativeTransfer { job: 21, ..current });
+        frame.worker = Some((id, 21));
+        assert_eq!(target.hero(&state, &games, &frame, Some(id)), None);
+        assert!(matching.retire_auto_focus(Some(old), None));
+        assert!(!matching.retire_auto_focus(Some(old), None));
+
+        frame.current = Some(current);
+        assert_eq!(target.hero(&state, &games, &frame, Some(id)), None);
+        frame.worker = Some((id, 20));
+        state.launch_epoch += 1;
+        assert_eq!(target.hero(&state, &games, &frame, Some(id)), None);
+        state.launch_epoch = 13;
+        state.steam_id += 1;
+        assert_eq!(target.hero(&state, &games, &frame, Some(id)), None);
+        state.steam_id = 7;
+        state.downloads.get_mut(&id).unwrap().install_dir = Some(b.install_dir);
+        assert_eq!(target.hero(&state, &games, &frame, Some(id)), None);
+    }
+
+    #[test]
+    fn w38_detail_queue_focus_never_sends_confirm_to_a_replacement_row() {
+        use super::super::focus::Focus;
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 700.0));
+        let top = Rect::from_min_size(pos2(0.0, 48.0), vec2(1200.0, 240.0));
+        let exact = detail_download_hero_key(7, 426, 13, 20);
+        let replacement = detail_download_hero_key(7, 426, 13, 21);
+        let neutral = Id::new("fixture-navigation-only-anchor");
+        for starts_matching in [false, true] {
+            let mut entry = DetailDownloadsEntry { visit: 1, target: None, initial: true, auto_selected: None };
+            let mut focus = Focus::default();
+            let mut first = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                focus.begin(ui, None, false);
+                let matches = starts_matching.then_some(exact);
+                let shown = matches.unwrap_or(replacement);
+                let (preferred, _) = entry.bind_focus(&mut focus, ui, neutral, top, matches);
+                let hit = downloads_focus_item(&mut focus, ui, shown, top, screen, "Fixture worker");
+                assert!(!hit.activated);
+                let preferred: Vec<_> = preferred.into_iter().collect();
+                assert!(focus.end(&preferred, Id::NULL));
+                assert_eq!(focus.current, Some(matches.unwrap_or(neutral)));
+            });
+            first.textures_delta.clear();
+            let mut next = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                focus.begin(ui, None, true); // next synthetic A after open or a job replacement
+                let (preferred, safe) = entry.bind_focus(&mut focus, ui, neutral, top, None);
+                let hit = downloads_focus_item(&mut focus, ui, replacement, top, screen, "Replacement");
+                assert_eq!(safe, Some(neutral));
+                assert!(!hit.focused && !hit.activated);
+                let preferred: Vec<_> = preferred.into_iter().collect();
+                focus.end(&preferred, Id::NULL);
+                assert_eq!(focus.current, Some(neutral));
+            });
+            next.textures_delta.clear();
+        }
+    }
+
+    #[test]
     fn detail_download_parity_never_reverts_to_install_on_failed_paused_or_held() {
         let id = 420u32;
         let mut state = client::State::default();
@@ -23146,50 +23399,50 @@ mod steam_skin_screens_tests {
                 ..Default::default()
             },
         );
-        let resolved = reconcile_detail_download_action(MainAction::Install, &state, id);
+        let resolved = reconcile_detail_download_action(MainAction::Install, &state, id, None);
         assert_eq!(resolved, MainAction::DownloadIssue { paused: true, failed: true });
         let (btn_label, _, _, _) = main_button(resolved, GameButton::Normal, false);
         let (install_label, _, _, _) = main_button(MainAction::Install, GameButton::Normal, false);
         assert_ne!(btn_label, install_label);
-        assert!(detail_download_issue_subtitle(MainAction::Install, &state, id).is_some());
+        assert!(detail_download_issue_subtitle(reconcile_detail_download_action(MainAction::Install, &state, id, None)).is_some());
 
         // Failed unpaused download also stays DownloadIssue.
         state.downloads.get_mut(&id).unwrap().paused = false;
         assert_eq!(
-            reconcile_detail_download_action(MainAction::Install, &state, id),
+            reconcile_detail_download_action(MainAction::Install, &state, id, None),
             MainAction::DownloadIssue { paused: false, failed: true }
         );
-        assert!(detail_download_issue_subtitle(MainAction::Install, &state, id).is_some());
+        assert!(detail_download_issue_subtitle(reconcile_detail_download_action(MainAction::Install, &state, id, None)).is_some());
 
         // Explicit user cancellation does not trigger a failure issue.
         state.downloads.get_mut(&id).unwrap().error = Some("cancelled".into());
         assert_eq!(
-            reconcile_detail_download_action(MainAction::Install, &state, id),
+            reconcile_detail_download_action(MainAction::Install, &state, id, None),
             MainAction::Install
         );
-        assert_eq!(detail_download_issue_subtitle(MainAction::Install, &state, id), None);
+        assert_eq!(detail_download_issue_subtitle(reconcile_detail_download_action(MainAction::Install, &state, id, None)), None);
 
         // Queued job never reverts to Install.
         state.downloads.clear();
         state.download_queue.push(id);
         assert_eq!(
-            reconcile_detail_download_action(MainAction::Install, &state, id),
+            reconcile_detail_download_action(MainAction::Install, &state, id, None),
             MainAction::Queued
         );
 
         // Paused without failure shows paused subtitle.
         state.download_queue.clear();
         let paused_only = MainAction::DownloadIssue { paused: true, failed: false };
-        assert!(detail_download_issue_subtitle(paused_only, &state, id).is_some());
+        assert!(detail_download_issue_subtitle(paused_only).is_some());
 
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
             state.held.paused = Some((id, local::odin_storage::StorageError::Unavailable));
             assert_eq!(
-                reconcile_detail_download_action(MainAction::Install, &state, id),
+                reconcile_detail_download_action(MainAction::Install, &state, id, None),
                 MainAction::DownloadIssue { paused: true, failed: true }
             );
-            assert!(detail_download_issue_subtitle(MainAction::Install, &state, id).is_some());
+            assert!(detail_download_issue_subtitle(reconcile_detail_download_action(MainAction::Install, &state, id, None)).is_some());
         }
     }
 
