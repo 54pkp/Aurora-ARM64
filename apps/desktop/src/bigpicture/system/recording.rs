@@ -143,6 +143,33 @@ impl CaptureGrant {
         self.ordinary_cover.store(true,Ordering::Release);
         *seen=None;self.clock.1.store(0,Ordering::Release);true
     }
+    /// Freeze the live source and its verified closes in the same critical
+    /// section. Unlike manual cover, even a partially submitted frame gets no
+    /// ordinary-cover exception. The retained bytes are only closed fragments.
+    #[cfg(target_os="linux")]
+    fn fence_background_cover<'a>(&self, scope: &RecordingScope, ledger: &'a Arc<ReplayLedger>,
+        clock: impl FnOnce() -> Instant) -> Option<(Instant, std::sync::MutexGuard<'a, ReplayLedgerState>)>
+    {
+        let mut seen = self.seen.lock().ok()?;
+        if &self.scope != scope || self.budget() == 0
+            || !self.replay_source.lock().ok()?.as_ref()?.ptr_eq(&Arc::downgrade(ledger))
+        {
+            return None;
+        }
+        let mut state = ledger.state.lock().ok()?;
+        let now = clock();
+        if !seen.is_some_and(|t| now.saturating_duration_since(t).as_millis() <= u128::from(CAPTURE_LEASE_MS))
+            || state.source_stopped || state.ended || state.error.is_some()
+            || state.last_frame.is_none_or(|t| now.saturating_duration_since(t).as_millis() > u128::from(MAX_CAPTURE_GAP_MS))
+        {
+            return None;
+        }
+        *seen = None;
+        self.clock.1.store(0, Ordering::Release);
+        state.source_stopped = true;
+        ledger.changed.notify_all();
+        Some((now, state))
+    }
     fn set_budget(&self,bytes:u64){
         self.max_bytes.fetch_min(bytes,Ordering::AcqRel);
         let mut limit=self.ring_limits.lock().unwrap_or_else(|e|e.into_inner());
@@ -630,13 +657,29 @@ pub(crate) struct RecordingSaveReceipt {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct PublicationPermit(Arc<Mutex<bool>>,Option<Instant>);
+pub(crate) struct PublicationPermit(Arc<Mutex<bool>>,Option<Instant>,Arc<OnceLock<Instant>>);
 impl PublicationPermit {
     pub(crate) fn new()->Self{Self::through(None)}
-    fn through(until:Option<Instant>)->Self{Self(Arc::new(Mutex::new(true)),until)}
+    fn through(until:Option<Instant>)->Self{
+        Self(Arc::new(Mutex::new(true)),until,Arc::new(OnceLock::new()))
+    }
     pub(crate) fn revoke(&self){if let Ok(mut valid)=self.0.lock(){*valid=false;}}
     pub(crate) fn valid(&self)->bool{self.0.lock().is_ok_and(|v|*v)&&self.not_expired()}
-    fn not_expired(&self)->bool{self.1.is_none_or(|until|Instant::now()<until)}
+    fn not_expired(&self)->bool{self.not_expired_at(Instant::now())}
+    fn not_expired_at(&self, now: Instant) -> bool {
+        self.1.is_none_or(|until| now < until) && self.2.get().is_none_or(|until| now < *until)
+    }
+    #[cfg(any(target_os="linux",test))]
+    fn carry_through_cover(&self, now: Instant, deadline: Instant) -> bool {
+        let Ok(mut valid) = self.0.lock() else { return false; };
+        // The worker holds this same gate over its one-shot commit. Neither
+        // a second cover nor a consumed/revoked permit can issue another right.
+        if *valid && now < deadline && self.not_expired_at(now) && self.2.set(deadline).is_ok() {
+            return true;
+        }
+        *valid = false;
+        false
+    }
     // Trim also has a cancellation flag checked inside the publish gate.
     // A UI revocation does not wait for a worker's already-claimed commit.
     #[cfg(target_os="linux")]
@@ -645,7 +688,7 @@ impl PublicationPermit {
     }
     pub(crate) fn publish<T>(&self, action:impl FnOnce()->Result<T,&'static str>)->Result<T,&'static str>{
         let mut valid=self.0.lock().map_err(|_|"Recording publication authorization unavailable")?;
-        if !*valid||self.1.is_some_and(|until|Instant::now()>=until){return Err("Recording publication authorization revoked");}
+        if !*valid||!self.not_expired(){return Err("Recording publication authorization revoked");}
         *valid=false; // one-shot terminal commit, even if publication fails
         action()
     }
@@ -663,6 +706,36 @@ struct AsyncSaveStatus {
     completed: std::collections::BTreeMap<u64, RecordingSaveReceipt>,
     scoped_pending: std::collections::BTreeMap<u64, RecordingScope>,
     save_permits: std::collections::BTreeMap<u64, PublicationPermit>,
+    #[cfg(any(target_os="linux",test))]
+    replay_reads: std::collections::BTreeMap<u64, Arc<ReplayReadTicket>>,
+}
+
+#[cfg(any(target_os="linux",test))]
+impl AsyncSaveStatus {
+    fn carry_precover_replays(&self, scope: &RecordingScope, ledger: &Arc<ReplayLedger>,
+        frozen: &ReplayLedgerState, cutoff: Instant) -> Option<Instant>
+    {
+        let source = Arc::downgrade(ledger);
+        let trustworthy = frozen.source_stopped && !frozen.ended && frozen.error.is_none();
+        self.save_permits.iter().filter_map(|(job, permit)| {
+            let eligible = self.replay_reads.get(job).and_then(|read| {
+                let deadline = *read.deadline.get()?;
+                (trustworthy && self.scoped_pending.get(job) == Some(scope) && read.source.ptr_eq(&source)
+                    && cutoff < deadline
+                    && read.end.checked_sub(read.begin) == Some(u64::from(DEFAULT_CLIP_DURATION_SECS) * 1000)
+                    && read.proved_segments(frozen, cutoff).is_ok_and(|p| p.is_some_and(|segments|
+                        segments.windows(2).all(|pair| pair[0].end_ms >= pair[1].start_ms))))
+                    .then_some(deadline)
+            });
+            if let Some(deadline) = eligible {
+                if permit.carry_through_cover(cutoff, deadline) {
+                    return Some(deadline);
+                }
+            }
+            permit.revoke();
+            None
+        }).max()
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -738,7 +811,9 @@ const CLOSE_SOURCE_WAIT: Duration = Duration::from_millis(TIMELINE_TOL_MS);
 const REPLAY_SOURCE_STOPPED: &str = "Replay source stopped before segment verification";
 #[cfg(any(target_os="linux",test))]
 #[derive(Clone,Debug)]
-struct ClosedReplaySegment{seq:u64,start_ms:u64,end_ms:u64,path:PathBuf,stamp:TrimSourceStamp}
+struct ClosedReplaySegment {
+    seq:u64, start_ms:u64, end_ms:u64, path:PathBuf, stamp:TrimSourceStamp, closed_at:Instant,
+}
 #[cfg(any(target_os="linux",test))]
 #[derive(Default)]
 struct ReplayLedgerState{
@@ -902,7 +977,7 @@ impl ReplayLedger{
                     state.pts_origin = Some(origin);
                     state.last_end = Some(finish);
                     state.closed.push_back(ClosedReplaySegment {
-                        seq: index, start_ms: begin, end_ms: finish, path, stamp,
+                        seq: index, start_ms: begin, end_ms: finish, path, stamp, closed_at: Instant::now(),
                     });
                     self.changed.notify_all();
                     return Ok(());
@@ -928,8 +1003,14 @@ impl ReplayLedger{
         if seconds==0{return Err("Empty replay interval");}
         let begin=end.saturating_sub(u64::from(seconds.min(DEFAULT_CLIP_DURATION_SECS))*1000);
         s.readers+=1;
-        Ok(ReplayReadLease{ledger:self.clone(),begin,end,sealed:None})
+        let ticket = Arc::new(ReplayReadTicket {
+            source: Arc::downgrade(self), begin, end,
+            deadline: OnceLock::new(),
+            seal: Mutex::new(None),
+        });
+        Ok(ReplayReadLease { ledger:self.clone(), begin, end, ticket:Some(ticket), #[cfg(test)] sealed:None })
     }
+    #[cfg(test)]
     fn seal_closed_prefix(self:&Arc<Self>)->Result<ReplayReadLease,&'static str>{
         let mut state=self.state.lock().map_err(|_|"Replay ledger unavailable")?;
         if state.error.is_some()||state.ended||state.source_stopped||state.readers>=4
@@ -942,7 +1023,7 @@ impl ReplayLedger{
         let begin=oldest.max(end.saturating_sub(u64::from(DEFAULT_CLIP_DURATION_SECS)*1000));
         let frozen=select_replay_span(&closed,begin,end)?.ok_or("Replay interval has not closed")?;
         state.readers+=1;
-        Ok(ReplayReadLease{ledger:self.clone(),begin,end,sealed:Some(frozen)})
+        Ok(ReplayReadLease { ledger:self.clone(), begin, end, ticket:None, sealed:Some(frozen) })
     }
 }
 // FFmpeg segment CSV can report the last millisecond before the next
@@ -1004,7 +1085,58 @@ fn current_closed_replay_ms(state: &ReplayLedgerState) -> u64 {
 }
 
 #[cfg(any(target_os="linux",test))]
-struct ReplayReadLease{ledger:Arc<ReplayLedger>,begin:u64,end:u64,sealed:Option<Vec<ClosedReplaySegment>>}
+struct ReplayReadLease {
+    ledger:Arc<ReplayLedger>, begin:u64, end:u64, ticket:Option<Arc<ReplayReadTicket>>,
+    #[cfg(test)]
+    sealed:Option<Vec<ClosedReplaySegment>>,
+}
+
+#[cfg(any(target_os="linux",test))]
+#[derive(Debug)]
+struct ReplayReadSeal {
+    sealed_at: Instant,
+    segments: Vec<ClosedReplaySegment>,
+}
+
+#[cfg(any(target_os="linux",test))]
+#[derive(Debug)]
+struct ReplayReadTicket {
+    source: std::sync::Weak<ReplayLedger>,
+    begin: u64,
+    end: u64,
+    // The existing read wait owns this absolute deadline. A queued worker
+    // that has not started its read cannot establish an exception at cover.
+    deadline: OnceLock<Instant>,
+    seal: Mutex<Option<ReplayReadSeal>>,
+}
+
+#[cfg(any(target_os="linux",test))]
+impl ReplayReadTicket {
+    // Both the worker and the cover use this proof under the ledger lock.
+    // A worker that already copied its segments keeps the same immutable proof
+    // even after releasing the ring pin. No re-selection is allowed at cover.
+    fn proved_segments(&self, state: &ReplayLedgerState, cutoff: Instant)
+        -> Result<Option<Vec<ClosedReplaySegment>>, &'static str>
+    {
+        let deadline = *self.deadline.get().ok_or("No active replay read deadline")?;
+        let mut seal = self.seal.lock().map_err(|_| "Replay seal unavailable")?;
+        if let Some(frozen) = seal.as_ref() {
+            return if frozen.sealed_at <= cutoff && frozen.sealed_at < deadline {
+                Ok(Some(frozen.segments.clone()))
+            } else {
+                Err("Replay seal missed its deadline")
+            };
+        }
+        let Some(segments) = select_replay_span(&proved_replay_spans(state), self.begin, self.end)?
+        else { return Ok(None); };
+        let sealed_at = segments.iter().map(|s| s.closed_at).max().ok_or("Empty replay seal")?;
+        if sealed_at > cutoff || sealed_at >= deadline {
+            return Err("Replay seal missed its deadline");
+        }
+        *seal = Some(ReplayReadSeal { sealed_at, segments: segments.clone() });
+        Ok(Some(segments))
+    }
+}
 #[cfg(target_os="linux")]
 struct SealedManual {
     scope:RecordingScope, ticket:u64, expires:Instant,
@@ -1013,10 +1145,6 @@ struct SealedManual {
     // The only writer is synchronously fenced before this handle exists.
     // This worker only closes the encoder. It never exports or publishes.
     closed:std::thread::JoinHandle<Result<TrimSourceStamp,&'static str>>,
-}
-#[cfg(target_os="linux")]
-struct SealedReplay{
-    scope:RecordingScope, expires:Instant, directory:Arc<tempfile::TempDir>, pin:ReplayReadLease,
 }
 #[cfg(any(target_os="linux",test))]
 impl Drop for ReplayReadLease{
@@ -1038,6 +1166,7 @@ fn select_replay_span(closed:&std::collections::VecDeque<ClosedReplaySegment>,be
 }
 #[cfg(any(target_os="linux",test))]
 impl ReplayReadLease{
+    #[cfg(test)]
     fn shorter_sealed_tail(&self,seconds:u32)->Result<Self,&'static str>{
         let frozen=self.sealed.as_ref().ok_or("No sealed replay")?;
         let begin=self.begin.max(self.end.saturating_sub(u64::from(seconds)*1000));
@@ -1046,18 +1175,21 @@ impl ReplayReadLease{
         let mut state=self.ledger.state.lock().map_err(|_|"Replay ledger unavailable")?;
         if state.readers>=4{return Err("Replay save is busy");}
         state.readers+=1;
-        Ok(Self{ledger:self.ledger.clone(),begin,end:self.end,sealed:Some(selected)})
+        Ok(Self { ledger:self.ledger.clone(), begin, end:self.end, ticket:None, sealed:Some(selected) })
     }
     fn wait_closed(&self)->Result<Vec<ClosedReplaySegment>,&'static str>{
+        #[cfg(test)]
         if let Some(frozen)=&self.sealed{return Ok(frozen.clone());}
-        let until=Instant::now()+std::time::Duration::from_secs(u64::from(LIVE_SEGMENT_SECS)+4);
+        let ticket = self.ticket.as_ref().ok_or("No replay read ticket")?;
+        let until = Instant::now() + Duration::from_secs(u64::from(LIVE_SEGMENT_SECS) + 4);
         let mut s=self.ledger.state.lock().unwrap_or_else(|e|e.into_inner());
+        let until = *ticket.deadline.get_or_init(|| until);
         loop{
             if let Some(error)=s.error{return Err(error);}
-            let closed=proved_replay_spans(&s);
-            if let Some(segments)=select_replay_span(&closed,self.begin,self.end)?{return Ok(segments);}
+            let now = Instant::now();
+            if let Some(segments)=ticket.proved_segments(&s,now)?{return Ok(segments);}
             if s.ended||s.source_stopped{return Err("Capture ended before requested replay interval sealed");}
-            let Some(remaining)=until.checked_duration_since(Instant::now()) else{return Err("Timed out waiting for replay segment seal");};
+            let Some(remaining)=until.checked_duration_since(now) else{return Err("Timed out waiting for replay segment seal");};
             let (next,timeout)=self.ledger.changed.wait_timeout(s,remaining).unwrap_or_else(|e|e.into_inner());
             s=next;if timeout.timed_out(){return Err("Timed out waiting for replay segment seal");}
         }
@@ -2099,6 +2231,13 @@ fn recording_usage(root: &Path) -> io::Result<RecordingUsage> {
     Ok(usage)
 }
 
+#[cfg(target_os="linux")]
+struct CoveredRecordingScope {
+    scope: RecordingScope,
+    expires: Instant,
+    background_replay: bool,
+}
+
 #[cfg(target_os = "linux")]
 struct PendingRing {
     cancelled: Arc<AtomicBool>,
@@ -2136,11 +2275,9 @@ pub(crate) struct RecordingManager {
     #[cfg(target_os = "linux")]
     ring: Option<RingCapture>,
     #[cfg(target_os = "linux")]
-    sealed_replay: Option<SealedReplay>,
-    #[cfg(target_os = "linux")]
     sealed_manual:Option<SealedManual>,
     #[cfg(target_os = "linux")]
-    covered:Option<(RecordingScope,Instant)>,
+    covered:Option<CoveredRecordingScope>,
     #[cfg(target_os = "linux")]
     child: Mutex<Option<Capture>>,
 }
@@ -2228,8 +2365,6 @@ impl RecordingManager {
             #[cfg(target_os = "linux")]
             ring: None,
             #[cfg(target_os = "linux")]
-            sealed_replay: None,
-            #[cfg(target_os = "linux")]
             sealed_manual:None,
             #[cfg(target_os = "linux")]
             covered:None,
@@ -2276,8 +2411,6 @@ impl RecordingManager {
             #[cfg(target_os = "linux")]
             ring: None,
             #[cfg(target_os = "linux")]
-            sealed_replay: None,
-            #[cfg(target_os = "linux")]
             sealed_manual:None,
             #[cfg(target_os = "linux")]
             covered:None,
@@ -2312,8 +2445,8 @@ impl RecordingManager {
         let now = Instant::now();
         let next = scope.filter(RecordingScope::valid);
         #[cfg(target_os="linux")]
-        if next.is_none() || self.covered.as_ref().is_some_and(|(old,until)|
-            now>=*until || next.as_ref()!=Some(old)) { self.clear_sealed_replay(); }
+        if next.is_none() || self.covered.as_ref().is_some_and(|cover|
+            now>=cover.expires || next.as_ref()!=Some(&cover.scope)) { self.clear_sealed_replay(); }
         let same = self.observed.as_ref().is_some_and(|(old, seen)| next.as_ref()==Some(old)
             && now.saturating_duration_since(*seen).as_millis() <= CAPTURE_LEASE_MS as u128);
         if same && self.consent.as_ref().is_none_or(|g| g.renew(now)) {
@@ -2323,8 +2456,8 @@ impl RecordingManager {
         // A covered tail is admitted only via its explicit sealed scope. The
         // previously live save tickets are revoked when that observation dies.
         let returning_to_cover_owner={
-            #[cfg(target_os="linux")] { self.covered.as_ref().is_some_and(|(s,until)|
-                next.as_ref()==Some(s)&&now<*until) }
+            #[cfg(target_os="linux")] { self.covered.as_ref().is_some_and(|cover|
+                next.as_ref()==Some(&cover.scope)&&now<cover.expires) }
             #[cfg(not(target_os="linux"))] {false}
         };
         if !returning_to_cover_owner && (self.observed.as_ref().map(|(s, _)| s) != next.as_ref() || !same) {
@@ -2345,8 +2478,8 @@ impl RecordingManager {
     /// method never renews capture, creates a ticket, or extends a deadline.
     pub(crate) fn observe_covered_scope(&mut self,scope:&RecordingScope){
         #[cfg(target_os="linux")]
-        if self.capture_scope.is_none() && self.covered.as_ref().is_some_and(|(s,until)|
-            s==scope&&Instant::now()<*until){self.observed=None;return;}
+        if self.capture_scope.is_none() && self.covered.as_ref().is_some_and(|cover|
+            &cover.scope==scope&&Instant::now()<cover.expires){self.observed=None;return;}
         let _=scope;
         self.observe_running_scope(None);
     }
@@ -2365,16 +2498,15 @@ impl RecordingManager {
         let live = self.observed.as_ref().is_some_and(|(scope, seen)|
             scope == expected && seen.elapsed().as_millis() <= u128::from(CAPTURE_LEASE_MS));
         #[cfg(target_os="linux")]
-        let covered = self.covered.as_ref().is_some_and(|(scope, until)|
-            scope == expected && Instant::now() < *until);
+        let covered = self.covered.as_ref().is_some_and(|cover|
+            &cover.scope == expected && Instant::now() < cover.expires);
         #[cfg(not(target_os="linux"))]
         let covered = false;
         if !live && !covered { return None; }
         let initiated = self.readback_scope.as_ref().filter(|(scope, _)| scope == expected);
         let mode = initiated.map_or(self.config.mode, |(_, mode)| *mode);
         #[allow(unused_mut)]
-        let mut sealed_replay_ms = (mode == RecordingMode::Background)
-            .then(|| self.sealed_replay_duration_ms(expected, DEFAULT_CLIP_DURATION_SECS).unwrap_or(0));
+        let mut sealed_replay_ms = (mode == RecordingMode::Background).then_some(0);
         let save = self.async_save.try_lock().ok()?;
         let saving = save.scoped_pending.values().any(|scope| scope == expected);
         let issue = initiated.and(save.ring_issue).or_else(|| self.start_failure
@@ -2489,7 +2621,8 @@ impl RecordingManager {
         self.capture_scope=Some(scope.clone()); self.consent=Some(grant.clone()); Ok(grant)
     }
     fn revoke_save_permits(&self){
-        if let Ok(s)=self.async_save.lock(){for permit in s.save_permits.values(){permit.revoke();}}
+        let status = self.async_save.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        for permit in status.save_permits.values() { permit.revoke(); }
     }
     fn revoke_capture(&mut self) {
         if let Some(g)=self.consent.take(){g.revoke();}
@@ -2672,9 +2805,16 @@ impl RecordingManager {
         { Err(unavailable_reason()) }
     }
 
-    /// Stop only the current opt-in session; the saved Background preference stays.
+    /// Explicit stop or a hard boundary also cancels pending publication.
     pub(crate) fn stop_background_capture(&mut self) {
-        if self.background_armed { self.revoke_save_permits();self.revoke_capture(); }
+        if self.background_armed { self.revoke_save_permits(); }
+        self.stop_background_capture_source();
+    }
+
+    /// Stop the only capture authority. The ordinary-cover caller has
+    /// separately resolved each old publication permit before retiring it.
+    fn stop_background_capture_source(&mut self) {
+        if self.background_armed { self.revoke_capture(); }
         self.background_armed = false;
         #[cfg(target_os = "linux")]
         {
@@ -3292,41 +3432,46 @@ impl RecordingManager {
             if duration_secs==0{return Err("Empty replay interval");}
             let read=ring.ledger.admit(duration_secs.min(DEFAULT_CLIP_DURATION_SECS))?;
             let directory=ring.directory.clone();
-            self.enqueue_replay(scope,read,directory,None)
+            self.enqueue_replay(scope,read,directory)
         }
     }
-    /// Freeze only already-closed fragments and stop the stream before cover.
-    /// This never authorizes a new frame, even if it fails to obtain a tail.
-    pub(crate) fn seal_replay_for_cover(&mut self,scope:&RecordingScope)->Result<(),&'static str>{
-        #[cfg(not(target_os="linux"))] {let _=scope;Err(unavailable_reason())}
-        #[cfg(target_os="linux")] {
+    /// Only the trusted, synchronous ordinary-cover edge may reach this
+    /// transition. It creates no ticket and never resumes the capture.
+    pub(crate) fn fence_replay_for_cover(&mut self, scope: &RecordingScope) {
+        #[cfg(target_os="linux")]
+        {
             self.poll_ring_start();
-            if self.capture_scope.as_ref()!=Some(scope)||!self.background_armed{
-                return Err("No background capture for this game session");
+            if self.background_armed && self.active_scope().as_ref() == Some(scope)
+                && self.effective_capture_mode() == RecordingMode::Background
+            {
+                let carried = self.ring.as_ref().zip(self.consent.as_ref()).and_then(|(ring, grant)| {
+                    let (now, frozen) = grant.fence_background_cover(scope, &ring.ledger, Instant::now)?;
+                    self.async_save.lock().ok()?
+                        .carry_precover_replays(scope, &ring.ledger, &frozen, now)
+                });
+                self.covered = carried.map(|expires| CoveredRecordingScope {
+                    scope:scope.clone(), expires, background_replay:true,
+                });
+                self.observed = None;
+                if carried.is_some() {
+                    self.stop_background_capture_source();
+                    return;
+                }
             }
-            let frozen=if self.active_scope().as_ref()==Some(scope){
-                self.ring.as_ref().ok_or("No active replay to seal")
-                    .and_then(|ring|Ok((ring.directory.clone(),ring.ledger.seal_closed_prefix()?)))
-            }else{Err("Recording scope changed or expired")};
+            self.clear_sealed_replay();
             self.stop_background_capture();
-            self.sealed_replay=None;
-            let (directory,pin)=frozen?;
-            let until=Instant::now()+Duration::from_secs(20);
-            self.covered=Some((scope.clone(),until));self.observed=None;
-            self.sealed_replay=Some(SealedReplay{scope:scope.clone(),expires:until,directory,pin});
-            Ok(())
         }
+        #[cfg(not(target_os="linux"))]
+        let _ = scope;
     }
-    /// Only closed contiguous media counts; menu dwell/live recorder time
-    /// cannot increase this value. Manual recordings never create a replay pin.
-    pub(crate) fn sealed_replay_duration_ms(&self,scope:&RecordingScope,cap_secs:u32)->Option<u64>{
-        #[cfg(target_os="linux")] {
-            let seal=self.sealed_replay.as_ref().filter(|s|&s.scope==scope&&Instant::now()<s.expires)?;
-            let ms=seal.pin.end.checked_sub(seal.pin.begin)?
-                .min(u64::from(cap_secs.min(DEFAULT_CLIP_DURATION_SECS))*1000);
-            return (ms>0).then_some(ms);
-        }
-        #[cfg(not(target_os="linux"))] {let _=(scope,cap_secs);None}
+
+    /// Observation of this bounded old job is not a save UI capability.
+    pub(crate) fn covered_replay_scope(&self) -> Option<&RecordingScope> {
+        #[cfg(target_os="linux")]
+        { self.covered.as_ref().filter(|cover| cover.background_replay && Instant::now() < cover.expires)
+            .map(|cover| &cover.scope) }
+        #[cfg(not(target_os="linux"))]
+        { None }
     }
     /// Only on a proven ordinary same-instance overlay BEFORE it appears.
     /// The capture grant is revoked synchronously; private drain is not save.
@@ -3359,7 +3504,7 @@ impl RecordingManager {
                 Ok(stamp)
             }).map_err(|_|"Could not close the recording")?;
             let ticket=next_recording_save_job();let expires=Instant::now()+Duration::from_secs(20);
-            self.covered=Some((scope.clone(),expires));
+            self.covered=Some(CoveredRecordingScope { scope:scope.clone(), expires, background_replay:false });
             self.sealed_manual=Some(SealedManual{scope:scope.clone(),ticket,expires,directory,
                 staging,output,expected_audio,max_bytes:self.config.max_storage_bytes(),remaining,closed});
             Ok(ticket)
@@ -3422,24 +3567,12 @@ impl RecordingManager {
     /// Call on logout/handoff even if visual observation remains None.
     pub(crate) fn clear_sealed_replay(&mut self){
         #[cfg(target_os="linux")]
-        { self.sealed_replay=None; self.sealed_manual=None;self.covered=None;self.revoke_save_permits(); }
-    }
-    /// Only the independently verified original owner and launch may save a tail.
-    pub(crate) fn save_sealed_recent_clip(&mut self,scope:&RecordingScope,duration_secs:u32)
-        ->Result<RecordingSaveAdmission,&'static str>{
-        #[cfg(not(target_os="linux"))] {let _=(scope,duration_secs);Err(unavailable_reason())}
-        #[cfg(target_os="linux")] {
-            if self.sealed_replay.as_ref().is_some_and(|s|Instant::now()>=s.expires){self.clear_sealed_replay();}
-            let seal=self.sealed_replay.as_ref().filter(|s|&s.scope==scope).ok_or("No sealed replay for this game session")?;
-            if duration_secs==0{return Err("Empty replay interval");}
-            let read=seal.pin.shorter_sealed_tail(duration_secs.min(DEFAULT_CLIP_DURATION_SECS))?;
-            let directory=seal.directory.clone();let until=seal.expires;
-            self.enqueue_replay(scope,read,directory,Some(until))
-        }
+        { self.sealed_manual=None;self.covered=None;self.revoke_save_permits(); }
     }
     #[cfg(target_os="linux")]
-    fn enqueue_replay(&mut self,scope:&RecordingScope,read:ReplayReadLease,directory:Arc<tempfile::TempDir>,expires:Option<Instant>)
+    fn enqueue_replay(&mut self,scope:&RecordingScope,read:ReplayReadLease,directory:Arc<tempfile::TempDir>)
         ->Result<RecordingSaveAdmission,&'static str>{
+        let ticket = read.ticket.clone().ok_or("No live replay read ticket")?;
         let (caps, probe) = match &self.backend_override {
             Some(caps) => (caps.clone(), find_executable_in_path("ffprobe")
                 .ok_or("Replay duration validation requires ffprobe")?),
@@ -3460,12 +3593,13 @@ impl RecordingManager {
         let admission=RecordingSaveAdmission{job_id,expected_path:expected.clone(),scope:scope.clone()};
         let shared=self.async_save.clone();let worker_shared=shared.clone();
         let worker_scope=scope.clone();let worker_path=expected.clone();
-        let permit=PublicationPermit::through(expires);
+        let permit=PublicationPermit::new();
         {
             let mut status=shared.lock().unwrap_or_else(|e|e.into_inner());
             if status.in_flight>=2{return Err("Replay save is busy");}
             status.in_flight+=1;status.scoped_pending.insert(job_id,scope.clone());
             status.save_permits.insert(job_id,permit.clone());
+            status.replay_reads.insert(job_id,ticket);
         }
         let spawn=std::thread::Builder::new().name("aurora-rec-scoped-tail".into()).spawn(move||{
             // The real worker uses the cached selected pair and rechecks that
@@ -3749,6 +3883,8 @@ fn record_scoped_save_receipt(
     let mut guard = async_save.lock().unwrap_or_else(|e| e.into_inner());
     if guard.completed.contains_key(&job_id){return;}
     guard.scoped_pending.remove(&job_id);guard.save_permits.remove(&job_id);
+    #[cfg(any(target_os="linux",test))]
+    guard.replay_reads.remove(&job_id);
     guard.in_flight = guard.in_flight.saturating_sub(1);
     match result {
         Ok(Some(path)) => {
@@ -6213,29 +6349,19 @@ mod ui_w10_rolling_replay_tests{
         let expired=PublicationPermit::through(Some(Instant::now()-Duration::from_millis(1)));
         assert!(!expired.valid());assert!(expired.publish::<()>(||panic!("expired")).is_err());
     }
-    #[cfg(target_os="linux")]
     #[test]
-    fn ui_w15_only_same_unexpired_closed_media_counts_zero_seven_thirty(){
-        let tmp=tempfile::tempdir().unwrap();
-        let mut mgr=manager(tmp.path());let a=scope(2,3,4,"DSI-1");
-        let directory=Arc::new(tempfile::tempdir().unwrap());let l=ledger(directory.path());
+    fn ui_w15_only_closed_media_counts_zero_seven_thirty(){
+        let directory=tempfile::tempdir().unwrap();let l=ledger(directory.path());
         let now=Instant::now();
-        assert_eq!(mgr.sealed_replay_duration_ms(&a,30),None);
+        assert!(l.seal_closed_prefix().is_err());
         for i in 0..=350 {
             l.note_source_frame(now,1_000_000+i*100_000_000).unwrap();
             if i>0 && i%10==0 {closed(&l,i/10-1,(i/10-1)*1000,i*100);}
-            if i==70 || i==350{
-                let until=now+Duration::from_secs(20);
-                mgr.covered=Some((a.clone(),until));
-                mgr.sealed_replay=Some(SealedReplay{scope:a.clone(),expires:until,
-                    directory:directory.clone(),pin:l.seal_closed_prefix().unwrap()});
-                assert_eq!(mgr.sealed_replay_duration_ms(&a,0),None);
-                assert_eq!(mgr.sealed_replay_duration_ms(&a,30),Some((i*100).min(30000)));
-                assert_eq!(mgr.sealed_replay_duration_ms(&scope(2,3,5,"DSI-1"),30),None);
+            if i==70 || i==350 {
+                let pin=l.seal_closed_prefix().unwrap();
+                assert_eq!(pin.end-pin.begin,(i*100).min(30000));
             }
         }
-        mgr.sealed_replay.as_mut().unwrap().expires=now;
-        assert_eq!(mgr.sealed_replay_duration_ms(&a,30),None);
     }
     #[cfg(target_os="linux")]
     fn cover_fixture(mgr:&mut RecordingManager,scope:&RecordingScope,root:&Path,data:&[u8])->u64{
@@ -6249,8 +6375,7 @@ mod ui_w10_rolling_replay_tests{
         mgr.state=RecordingState::Recording{started_unix_secs:1,app_id:Some(scope.app_id)};
         let ticket=mgr.seal_manual_for_cover(scope).unwrap();mgr.observe_covered_scope(scope);
         assert!(mgr.active_scope().is_none());assert!(mgr.running_scope().is_none());
-        assert_eq!(mgr.sealed_replay_duration_ms(scope,30),None);
-        assert!(mgr.save_sealed_recent_clip(scope,30).is_err());ticket
+        assert!(mgr.covered_replay_scope().is_none());ticket
     }
     #[cfg(target_os="linux")]
     #[test]
@@ -6349,6 +6474,125 @@ mod ui_w12_publication_tests{
 
 
 #[cfg(test)]
+mod w28_prior_window_cover_tests {
+    use super::*;
+
+    const JOB: u64 = 41;
+
+    fn scope() -> RecordingScope {
+        RecordingScope { account: 7, app_id: 42, session: 3, output: "synthetic".into() }
+    }
+
+    fn source() -> Arc<ReplayLedger> {
+        Arc::new(ReplayLedger::new(PathBuf::new(), String::new()))
+    }
+
+    fn frozen(sealed_at: Instant) -> ReplayLedgerState {
+        ReplayLedgerState {
+            source_stopped: true,
+            closed: [(0,0,15_000), (1,15_000,30_000)].into_iter().map(|(seq,start_ms,end_ms)|
+                ClosedReplaySegment { seq, start_ms, end_ms, closed_at:sealed_at, path:PathBuf::new(),
+                    stamp:TrimSourceStamp { len:1, modified:UNIX_EPOCH, #[cfg(unix)] unix:(0,0,0,0) },
+                }).collect(),
+            ..ReplayLedgerState::default()
+        }
+    }
+
+    fn admit(ledger: &Arc<ReplayLedger>, owner: RecordingScope, end: u64, deadline: Instant)
+        -> (AsyncSaveStatus, PublicationPermit)
+    {
+        let mut status = AsyncSaveStatus::default();
+        status.scoped_pending.insert(JOB, owner);
+        status.replay_reads.insert(JOB, Arc::new(ReplayReadTicket {
+            source:Arc::downgrade(ledger), begin:0, end, deadline:OnceLock::from(deadline), seal:Mutex::new(None),
+        }));
+        let permit = PublicationPermit::new();
+        status.save_permits.insert(JOB, permit.clone());
+        (status, permit)
+    }
+
+    #[test]
+    fn w28_ordinary_cover_carries_exact_full_old_job_once_without_new_authority() {
+        let sealed_at = Instant::now();
+        let cutoff = sealed_at + Duration::from_millis(10);
+        let deadline = sealed_at + Duration::from_secs(6);
+        let ledger = source();
+        let owner = scope();
+        let (status, permit) = admit(&ledger, owner.clone(), 30_000, deadline);
+        assert_eq!(status.carry_precover_replays(&owner, &ledger, &frozen(sealed_at), cutoff), Some(deadline));
+        assert_eq!(status.replay_reads[&JOB].seal.lock().unwrap().as_ref().unwrap().sealed_at, sealed_at);
+        assert!(permit.not_expired_at(cutoff));
+        assert!(!permit.not_expired_at(deadline));
+        assert_eq!(permit.publish(|| Ok(7)), Ok(7));
+        assert!(permit.publish::<()>(|| panic!("duplicate publication")).is_err());
+        assert_eq!(status.carry_precover_replays(&owner, &ledger, &frozen(sealed_at), cutoff), None);
+        assert_eq!(status.save_permits.len(), 1);
+    }
+
+    #[test]
+    fn w28_ordinary_cover_denies_incomplete_mismatched_expired_and_revoked_jobs() {
+        let cutoff = Instant::now();
+        let deadline = cutoff + Duration::from_secs(6);
+        let ledger = source();
+        let owner = scope();
+        for case in ["short", "open", "gap", "late", "expired", "scope-account", "scope-game",
+            "scope-launch", "scope-output", "source", "job", "no-read", "nonordinary", "revoked", "consumed"]
+        {
+            let mut actual = owner.clone();
+            match case {
+                "scope-account" => actual.account += 1,
+                "scope-game" => actual.app_id += 1,
+                "scope-launch" => actual.session += 1,
+                "scope-output" => actual.output.push_str("-other"),
+                _ => {}
+            }
+            let (mut status, permit) = admit(&ledger, actual,
+                if case == "short" { 29_999 } else { 30_000 },
+                if case == "expired" { cutoff } else { deadline });
+            let mut proof = frozen(if case == "late" { cutoff+Duration::from_millis(1) } else { cutoff });
+            if case == "open" { proof.closed.pop_back(); }
+            if case == "gap" { proof.closed[1].start_ms += 1; }
+            if case == "job" { status.scoped_pending.remove(&JOB); }
+            if case == "no-read" {
+                Arc::get_mut(status.replay_reads.get_mut(&JOB).unwrap()).unwrap().deadline = OnceLock::new();
+            }
+            if case == "nonordinary" { proof.source_stopped = false; }
+            if case == "revoked" { permit.revoke(); }
+            if case == "consumed" { assert!(permit.publish(|| Ok(())).is_ok()); }
+            let observed_source = if case == "source" { source() } else { ledger.clone() };
+            assert_eq!(status.carry_precover_replays(&owner, &observed_source, &proof, cutoff), None, "{case}");
+            assert!(permit.publish::<()>(|| panic!("unexpected publication: {case}")).is_err());
+        }
+    }
+
+    #[cfg(target_os="linux")]
+    #[test]
+    fn w28_ordinary_cover_fences_capture_and_hard_revocation_kills_the_carried_job() {
+        let now = Instant::now();
+        let ledger = source();
+        let owner = scope();
+        let grant = CaptureGrant::new(owner.clone(), now);
+        grant.bind_replay_source(&ledger).unwrap();
+        *ledger.state.lock().unwrap() = ReplayLedgerState {
+            source_stopped:false, last_frame:Some(now), ..frozen(now)
+        };
+        let manager = RecordingManager::new_for_test(PathBuf::new(), PathBuf::new(), BackendCaps::default());
+        let (status, permit) = admit(&ledger, owner.clone(), 30_000, now + Duration::from_secs(6));
+        *manager.async_save.lock().unwrap() = status;
+        {
+            let (cutoff, state) = grant.fence_background_cover(&owner, &ledger, || now).unwrap();
+            assert!(state.source_stopped);
+            assert!(manager.async_save.lock().unwrap()
+                .carry_precover_replays(&owner, &ledger, &state, cutoff).is_some());
+        }
+        assert!(!grant.valid());
+        assert!(grant.submit_if_current::<()>(|| panic!("post-cover frame")).is_err());
+        manager.revoke_save_permits();
+        assert!(permit.publish::<()>(|| panic!("after hard revocation")).is_err());
+    }
+}
+
+#[cfg(test)]
 mod w16_recording_readback_fixtures {
     use super::*;
 
@@ -6382,7 +6626,8 @@ mod w16_recording_readback_fixtures {
     fn closed_tail_reports_zero_seven_thirty_and_does_not_bridge_a_gap() {
         fn segment(seq:u64,start_ms:u64,end_ms:u64)->ClosedReplaySegment {
             ClosedReplaySegment { seq,start_ms,end_ms,path:PathBuf::from("fixture.ts"),
-                stamp:TrimSourceStamp { len:1,modified:UNIX_EPOCH,#[cfg(unix)] unix:(0,0,0,0) } }
+                stamp:TrimSourceStamp { len:1,modified:UNIX_EPOCH,#[cfg(unix)] unix:(0,0,0,0) },
+                closed_at:Instant::now() }
         }
         let mut state=ReplayLedgerState::default();
         assert_eq!(current_closed_replay_ms(&state),0);

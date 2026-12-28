@@ -53,7 +53,7 @@ pub fn inline_url(url: &str, max_w: f32, max_h: f32, ppp: f32) -> String {
 
 enum Entry {
     Probing(Arc<()>),
-    Pending { job: Arc<DecodeRequest>, waiters: Vec<egui::Context>, last_demand: Instant },
+    Pending { job: Arc<DecodeRequest>, waiters: Vec<SizedWake>, last_demand: Instant },
     Ready(Arc<ColorImage>, Instant),
     Failed(String, Instant),
 }
@@ -188,20 +188,31 @@ fn decode_cost(source: &[u8]) -> Result<usize, String> {
     Ok(source.len() + pixels as usize * 20)
 }
 struct DecodeRequest {
-    _reservation: Reservation,
+    reservation: Mutex<Reservation>,
+    source: String,
     bytes: egui::load::Bytes,
     cover: bool,
     blur: Blur,
     w: u32,
     h: u32,
 }
-struct Job { uri: String, request: std::sync::Weak<DecodeRequest>, ctx: egui::Context }
+struct SizedWake {
+    ctx: egui::Context,
+    view: egui::ViewportId,
+}
+impl SizedWake {
+    fn new(ctx: &egui::Context) -> Self { Self { ctx: ctx.clone(), view: ctx.viewport_id() } }
+    fn same(&self, other: &Self) -> bool { self.ctx == other.ctx && self.view == other.view }
+    fn repaint(&self) { self.ctx.request_repaint_of(self.view); }
+    fn repaint_after(&self, delay: Duration) { self.ctx.request_repaint_after_for(delay, self.view); }
+}
+struct Job { uri: String, request: std::sync::Weak<DecodeRequest>, origin: SizedWake }
 pub struct SizedLoader {
     entries: Arc<Mutex<HashMap<String, Entry>>>,
     jobs: Mutex<SyncSender<Job>>,
     meter: Arc<Mutex<LimitsUsed>>,
     swept: Mutex<Instant>,
-    source_retry: Mutex<SourceRetry>,
+    source_retry: Arc<Mutex<SourceRetry>>,
 }
 
 #[derive(Default)]
@@ -237,6 +248,12 @@ static SHARED_SIZED_LOADER: OnceLock<Arc<SizedLoader>> = OnceLock::new();
 pub(crate) fn with_existing_sized_image<T>(
     uri: &str, read: impl FnOnce(&ColorImage) -> T,
 ) -> Option<T> {
+    let plain = uri.strip_suffix(ui::widgets::BLUR_BOTTOM_SUFFIX)
+        .or_else(|| uri.strip_suffix(ui::widgets::BLUR_SUFFIX)).unwrap_or(uri);
+    let (source, _, _, _) = ui::widgets::parse_sized(plain)?;
+    if !crate::local_art::is_registered_uri(source) {
+        return None;
+    }
     SHARED_SIZED_LOADER.get()?.with_ready_image(uri, read)
 }
 
@@ -262,15 +279,16 @@ impl SizedLoader {
             let entries: Arc<Mutex<HashMap<String, Entry>>> = Default::default();
             let (tx, rx) = std::sync::mpsc::sync_channel::<Job>(MAX_QUEUED_JOBS);
             let rx = Arc::new(Mutex::new(rx));
+            let source_retry = Arc::new(Mutex::new(SourceRetry::default()));
             // A few decoders: enough to keep up with scrolling, few enough that a
             // page of art doesn't hold dozens of full-size pictures at once.
             let threads = std::thread::available_parallelism().map(|n| (n.get() / 2).clamp(1, 3)).unwrap_or(2);
             for i in 0..threads {
-                let (rx, entries) = (rx.clone(), entries.clone());
-                let _ = std::thread::Builder::new().name(format!("picture-decode-{i}")).spawn(move || worker(&rx, &entries));
+                let (rx, entries, retry) = (rx.clone(), entries.clone(), source_retry.clone());
+                let _ = std::thread::Builder::new().name(format!("picture-decode-{i}")).spawn(move || worker(&rx, &entries, &retry));
             }
             Arc::new(SizedLoader { entries, jobs: Mutex::new(tx), meter: Default::default(),
-                swept: Mutex::new(Instant::now()), source_retry: Default::default() })
+                swept: Mutex::new(Instant::now()), source_retry })
         }))
     }
 
@@ -292,46 +310,103 @@ impl SizedLoader {
     }
 }
 
-fn worker(rx: &Mutex<Receiver<Job>>, entries: &Mutex<HashMap<String, Entry>>) {
+enum DecodeOutcome {
+    Image(Result<ColorImage, String>),
+    Retry,
+    Retired,
+}
+fn decode_request(request: &DecodeRequest, resizer: &mut fast_image_resize::Resizer) -> DecodeOutcome {
+    if !crate::local_art::is_registered_uri(&request.source) {
+        return DecodeOutcome::Retired;
+    }
+    // This can parse image/container headers and must not run in load()/paint.
+    let cost = match decode_cost(&request.bytes) {
+        Ok(cost) if cost <= MAX_RESERVED_BYTES => cost,
+        result => return DecodeOutcome::Image(Err(
+            result.err().unwrap_or_else(|| "image exceeds decode budget".into()),
+        )),
+    };
+    if !request.reservation.lock().unwrap().grow_to(cost) {
+        return DecodeOutcome::Retry;
+    }
+    DecodeOutcome::Image(decode_with(
+        &request.bytes, request.cover, request.w, request.h, resizer,
+    ).map(|mut image| {
+        match request.blur {
+            Blur::None => {}
+            Blur::Bottom => blur_bottom_with(&mut image, resizer),
+            Blur::All => blur_all_with(&mut image, resizer),
+        }
+        image
+    }))
+}
+
+fn worker(rx: &Mutex<Receiver<Job>>, entries: &Mutex<HashMap<String, Entry>>, source_retry: &Mutex<SourceRetry>) {
     let mut resizer = fast_image_resize::Resizer::new();
     loop {
         let Ok(job) = rx.lock().unwrap().recv() else { return };
-        // Skip obsolete jobs whose entry was forgotten while waiting in the queue.
         let Some(request) = job.request.upgrade() else { continue };
         if !matches!(entries.lock().unwrap().get(&job.uri),
             Some(Entry::Pending { job: active, .. }) if Arc::ptr_eq(active, &request)) { continue; }
-        let result = decode_with(&request.bytes, request.cover, request.w, request.h, &mut resizer).map(|mut image| {
-            match request.blur {
-                Blur::None => {}
-                Blur::Bottom => blur_bottom_with(&mut image, &mut resizer),
-                Blur::All => blur_all_with(&mut image, &mut resizer),
-            }
-            image
-        });
+        let result = decode_request(&request, &mut resizer);
+        let is_anim = is_animated_image(&request.bytes);
         let mut map = entries.lock().unwrap();
-        // Forgotten meanwhile (another page): don't keep it.
-        if let Some(Entry::Pending { job: active, waiters, last_demand }) = map.get_mut(&job.uri)
-            && Arc::ptr_eq(active, &request) {
-            if last_demand.elapsed() >= IDLE_PENDING {
+        // Check both the sized demand and the registered source after decoding.
+        let Some(Entry::Pending { job: active, waiters, last_demand }) = map.get_mut(&job.uri) else { continue };
+        if !Arc::ptr_eq(active, &request) {
+            continue;
+        }
+        if last_demand.elapsed() >= IDLE_PENDING {
+            map.remove(&job.uri);
+            continue;
+        }
+        let mut waiters = std::mem::take(waiters);
+        waiters.retain(|wake| !wake.same(&job.origin));
+        let now = Instant::now();
+        if !crate::local_art::is_registered_uri(&request.source) || matches!(&result, DecodeOutcome::Retired) {
+            map.remove(&job.uri);
+            drop(map);
+            job.origin.repaint();
+            for wake in waiters {
+                wake.repaint();
+            }
+            continue;
+        }
+        let result = match result {
+            DecodeOutcome::Image(result) => result,
+            DecodeOutcome::Retry => {
+                // Share one retry time among all fit sizes for the same source.
+                let delay = source_retry.lock().unwrap().defer(&request.source, now);
                 map.remove(&job.uri);
+                drop(map);
+                job.origin.repaint_after(delay);
+                for wake in waiters {
+                    wake.repaint_after(delay);
+                }
                 continue;
             }
-            let waiters = std::mem::take(waiters);
-            let now = Instant::now();
-            let keep = job.uri.clone();
-            map.insert(job.uri, match result {
-                Ok(image) if rgba_ready_bytes(&image) <= MAX_READY_BYTES
-                    && image.size.iter().all(|&side| side <= MAX_READY_SIDE as usize) =>
-                    Entry::Ready(Arc::new(image), now),
-                Ok(_) => Entry::Failed("image exceeds Ready budget".into(), now),
-                Err(e) => Entry::Failed(e, now),
-            });
-            evict_sized_entries(&mut map, Some(&keep), now, MAX_READY_BYTES, MAX_READY_ENTRIES, MAX_FAILED_ENTRIES);
-            drop(map);
-            job.ctx.request_repaint();
-            for ctx in waiters {
-                ctx.request_repaint();
+            DecodeOutcome::Retired => unreachable!("retired sizes were removed above"),
+        };
+        let keep = job.uri.clone();
+        map.insert(job.uri, match result {
+            Ok(image) if rgba_ready_bytes(&image) <= MAX_READY_BYTES
+                && image.size.iter().all(|&side| side <= MAX_READY_SIDE as usize) =>
+                Entry::Ready(Arc::new(image), now),
+            Ok(_) => Entry::Failed("image exceeds Ready budget".into(), now),
+            Err(e) => Entry::Failed(e, now),
+        });
+        evict_sized_entries(&mut map, Some(&keep), now, MAX_READY_BYTES, MAX_READY_ENTRIES, MAX_FAILED_ENTRIES);
+        drop(map);
+        // Leave intentional animated-image fallback intact. Never turn a disk
+        // miss, expired registration, or capacity retry into a full-size decode.
+        if !is_anim {
+            for loader in job.origin.ctx.loaders().bytes.lock().iter() {
+                loader.forget(&request.source);
             }
+        }
+        job.origin.repaint();
+        for wake in waiters {
+            wake.repaint();
         }
     }
 }
@@ -557,18 +632,14 @@ fn blur_all_with(image: &mut ColorImage, resizer: &mut fast_image_resize::Resize
 
 const MAX_PENDING_WAITERS: usize = 4;
 
-fn push_unique_waiter(waiters: &mut Vec<egui::Context>, ctx: &egui::Context) {
+fn push_unique_waiter(waiters: &mut Vec<SizedWake>, ctx: &egui::Context) {
     if waiters.len() >= MAX_PENDING_WAITERS {
         return;
     }
-    let ctx_loaders = ctx.loaders();
-    if waiters
-        .iter()
-        .any(|existing| Arc::ptr_eq(&existing.loaders(), &ctx_loaders))
-    {
-        return;
+    let wake = SizedWake::new(ctx);
+    if !waiters.iter().any(|previous| previous.same(&wake)) {
+        waiters.push(wake);
     }
-    waiters.push(ctx.clone());
 }
 
 impl ImageLoader for SizedLoader {
@@ -585,6 +656,9 @@ impl ImageLoader for SizedLoader {
         let Some((url, cover, w, h)) = ui::widgets::parse_sized(plain) else {
             return Err(LoadError::NotSupported);
         };
+        if !crate::local_art::is_registered_uri(url) {
+            return Err(LoadError::Loading("local artwork registration retired".into()));
+        }
         let (probe, mut reservation) = {
             let now = Instant::now();
             let mut map = self.entries.lock().unwrap();
@@ -629,15 +703,6 @@ impl ImageLoader for SizedLoader {
             (probe, reservation)
         };
         let source = ctx.try_load_bytes(url);
-        let mut estimate = None;
-        if let Ok(BytesPoll::Ready { bytes, .. }) = &source {
-            if bytes.len() > MAX_SOURCE_BYTES {
-                estimate = Some(Err("image source exceeds byte limit".into()));
-            } else if reservation.grow_to(bytes.len()) {
-                // Header parsing holds only this slot/byte permit, never the entries lock.
-                estimate = Some(decode_cost(bytes));
-            }
-        }
         let mut map = self.entries.lock().unwrap();
         if !matches!(map.get(uri), Some(Entry::Probing(active)) if Arc::ptr_eq(active, &probe)) {
             return Ok(ImagePoll::Pending { size: None });
@@ -645,44 +710,27 @@ impl ImageLoader for SizedLoader {
         map.remove(uri);
         match source {
             Ok(BytesPoll::Ready { bytes, .. }) => {
-                let Some(estimate) = estimate else {
-                    drop(map);
-                    ctx.request_repaint_after(self.source_retry.lock().unwrap().defer(url, Instant::now()));
-                    return Ok(ImagePoll::Pending { size: None });
-                };
-                let cost = match estimate {
-                    Ok(cost) if cost <= MAX_RESERVED_BYTES => cost,
-                    result => {
-                        let err = result.err().unwrap_or_else(|| "image exceeds decode budget".into());
-                        let now = Instant::now();
-                        map.insert(uri.to_owned(), Entry::Failed(err.clone(), now));
-                        evict_sized_entries(&mut map, Some(uri), now, MAX_READY_BYTES, MAX_READY_ENTRIES, MAX_FAILED_ENTRIES);
-                        return Err(LoadError::Loading(err));
-                    }
-                };
-                if !reservation.grow_to(cost) {
+                if bytes.len() > MAX_SOURCE_BYTES {
+                    let error = "image source exceeds byte limit".to_owned();
+                    let now = Instant::now();
+                    map.insert(uri.to_owned(), Entry::Failed(error.clone(), now));
+                    evict_sized_entries(&mut map, Some(uri), now, MAX_READY_BYTES, MAX_READY_ENTRIES, MAX_FAILED_ENTRIES);
+                    return Err(LoadError::Loading(error));
+                }
+                if !reservation.grow_to(bytes.len()) {
                     drop(map);
                     ctx.request_repaint_after(self.source_retry.lock().unwrap().defer(url, Instant::now()));
                     return Ok(ImagePoll::Pending { size: None });
                 }
-                let is_anim = is_animated_image(&bytes);
-                let request = Arc::new(DecodeRequest { _reservation: reservation, bytes, cover, blur, w, h });
-                let job = Job { uri: uri.to_owned(), request: Arc::downgrade(&request), ctx: ctx.clone() };
+                let request = Arc::new(DecodeRequest {
+                    reservation: Mutex::new(reservation), source: url.to_owned(), bytes, cover, blur, w, h,
+                });
+                let job = Job { uri: uri.to_owned(), request: Arc::downgrade(&request), origin: SizedWake::new(ctx) };
                 map.insert(uri.to_owned(), Entry::Pending {
                     job: request, waiters: Vec::new(), last_demand: Instant::now(),
                 });
                 match self.jobs.lock().unwrap().try_send(job) {
-                    Ok(()) => {
-                        drop(map);
-                        // The decoder has its own copy now; the disk cache has the file.
-                        // Keep raw bytes in the bytes loader only for animated images so the
-                        // fallback animated loader does not have to re-read from disk.
-                        if !is_anim {
-                            for loader in ctx.loaders().bytes.lock().iter() {
-                                loader.forget(url);
-                            }
-                        }
-                    }
+                    Ok(()) => {}
                     Err(TrySendError::Full(_)) => {
                         // One source has one earliest retry, even across different fit sizes.
                         map.remove(uri);
@@ -764,7 +812,7 @@ mod tests {
         let at = Instant::now();
         let meter = Arc::new(Mutex::new(LimitsUsed::default()));
         let request = Arc::new(DecodeRequest {
-            _reservation: Reservation::acquire(&meter, 16).unwrap(),
+            reservation: Mutex::new(Reservation::acquire(&meter, 16).unwrap()), source: String::new(),
             bytes: egui::load::Bytes::Static(&[]), cover: false, blur: Blur::None, w: 1, h: 1,
         });
         let queued = Arc::downgrade(&request);
@@ -787,6 +835,35 @@ mod tests {
         }
         assert_eq!(retry.remaining("asset", now + SOURCE_RETRY), None);
         assert_eq!(retry.remaining("different asset", now), None);
+    }
+
+    #[test]
+    fn w28_local_art_decode_budget_waits_without_original_size_fallback() {
+        let meter = Arc::new(Mutex::new(LimitsUsed::default()));
+        let body = egui::load::Bytes::from(jpeg(64, 96));
+        let hold = Reservation::acquire(&meter, MAX_RESERVED_BYTES - body.len()).unwrap();
+        let work = DecodeRequest {
+            reservation: Mutex::new(Reservation::acquire(&meter, body.len()).unwrap()),
+            source: "fixture".into(), bytes: body, cover: false, blur: Blur::None, w: 16, h: 24,
+        };
+        let mut resizer = fast_image_resize::Resizer::new();
+        assert!(matches!(decode_request(&work, &mut resizer), DecodeOutcome::Retry));
+        drop(hold);
+        assert!(matches!(decode_request(&work, &mut resizer),
+            DecodeOutcome::Image(Ok(image)) if image.size == [16, 24]));
+    }
+
+    #[test]
+    fn w28_local_art_stale_registration_is_retired_before_header_parse() {
+        let meter = Arc::new(Mutex::new(LimitsUsed::default()));
+        let work = DecodeRequest {
+            reservation: Mutex::new(Reservation::acquire(&meter, 0).unwrap()),
+            source: "file:///aurora-local-art/stale-fixture.png".into(),
+            bytes: egui::load::Bytes::Static(b"not an image"), cover: false, blur: Blur::None, w: 16, h: 24,
+        };
+        let mut resizer = fast_image_resize::Resizer::new();
+        assert!(matches!(decode_request(&work, &mut resizer), DecodeOutcome::Retired));
+        assert_eq!(meter.lock().unwrap().bytes, 0);
     }
 
     #[test]
@@ -904,7 +981,7 @@ mod tests {
         let decoded = Arc::new(ColorImage::new([2, 2], vec![egui::Color32::RED; 4]));
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         let meter = Arc::new(Mutex::new(LimitsUsed::default()));
-        let request = Arc::new(DecodeRequest { _reservation: Reservation::acquire(&meter, 16).unwrap(),
+        let request = Arc::new(DecodeRequest { reservation: Mutex::new(Reservation::acquire(&meter, 16).unwrap()), source: String::new(),
             bytes: egui::load::Bytes::Static(&[]), cover: false, blur: Blur::None, w:1, h:1 });
         let map = HashMap::from([
             ("ready".to_owned(), Entry::Ready(Arc::clone(&decoded), at)),
@@ -1076,7 +1153,7 @@ mod admission_tests {
     use super::*;
 
     fn request(meter: &Arc<Mutex<LimitsUsed>>, n: usize) -> Arc<DecodeRequest> {
-        Arc::new(DecodeRequest { _reservation: Reservation::acquire(meter, n).unwrap(),
+        Arc::new(DecodeRequest { reservation: Mutex::new(Reservation::acquire(meter, n).unwrap()), source: String::new(),
             bytes: egui::load::Bytes::Static(&[]), cover:false, blur:Blur::None, w:1,h:1 })
     }
     #[test]

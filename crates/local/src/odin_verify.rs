@@ -1,6 +1,7 @@
 //! Interpret the verifier's counters without treating a report as an install request.
 //! VerifyFinished carries an app ID, but no library, mount or account identity.
 use crate::manage::VerifyReport;
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 use model::{AppId, InstallState, InstalledGame};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -14,7 +15,14 @@ pub enum Outcome {
 /// Return only unambiguous manifest-relative file names, never a write authorization.
 /// A contradictory receipt cannot classify an on-disk object as *both* a file
 /// and an ancestor of another file, even if the depots used different case.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 pub fn repair_files(report: &VerifyReport) -> Option<Vec<String>> {
+    checked_report_files(report)
+}
+
+// Only the outcome is portable; keep the native repair-plan-facing entry
+// point gated while using exactly the same in-memory validation everywhere.
+fn checked_report_files(report: &VerifyReport) -> Option<Vec<String>> {
     if report.cancelled || report.files == 0 || !report.unchecked_depots.is_empty()
         || report.ok.checked_add(report.missing.len())?.checked_add(report.corrupt.len())? != report.files {
         return None;
@@ -40,7 +48,7 @@ pub fn classify(report: &VerifyReport) -> Outcome {
     if report.cancelled {
         return Outcome::Cancelled;
     }
-    let Some(files) = repair_files(report) else { return Outcome::Incomplete; };
+    let Some(files) = checked_report_files(report) else { return Outcome::Incomplete; };
     if files.is_empty() {
         Outcome::Passed
     } else {
@@ -51,6 +59,7 @@ pub fn classify(report: &VerifyReport) -> Outcome {
 /// A manual update is a new action on a specific, visible installation.
 /// queue_install resolves (app, library), so hide ambiguous pairs and rows
 /// whose directory cannot be displayed exactly. The writer rechecks storage.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 pub fn manual_targets(app: AppId, games: &[InstalledGame]) -> impl Iterator<Item = &InstalledGame> {
     let mut counts = std::collections::HashMap::new();
     for g in games.iter().filter(|g| g.app_id == app) {

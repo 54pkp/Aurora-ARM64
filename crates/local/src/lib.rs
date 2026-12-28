@@ -7,7 +7,8 @@ pub mod shortcuts;
 pub mod manage;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub mod odin_storage;
-#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+// The report outcome is also used by the portable client receipt reducer.
+// Native review/target helpers retain their own platform gates.
 pub mod odin_verify;
 pub mod servers;
 

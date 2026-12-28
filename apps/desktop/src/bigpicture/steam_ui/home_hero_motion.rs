@@ -24,9 +24,16 @@ struct Art {
     app: AppId,
     uri: String,
     texture: SizedTexture,
-    // The shared still-image loader owns its own cache. Custom frames can
-    // outlive their cache entry while a delayed new app is becoming ready.
+    // Custom frames already retain their handle. Shared stills borrow from
+    // the same bounded cache that allocated them, for each drawing pass.
     _owner: Option<TextureHandle>,
+}
+
+impl Art {
+    fn retain_for_pass(&self, ctx: &Context) -> bool {
+        self._owner.is_some()
+            || crate::image_cache::retain_linear_still_for_pass(ctx, &self.uri, self.texture.id)
+    }
 }
 
 // The request identity is the Home owner/visit (Scene.scope), app, and full
@@ -568,8 +575,13 @@ pub(super) fn paint(
     // Non-card focus preserves the decoded frame and its transform. A larger
     // still-image bucket may replace only its pixels, without resuming motion.
     // If selected art has yet to load, only that art may be polled.
-    let frozen_resident =
-        hold && same_selection && scene.active.as_ref().is_some_and(|a| a.app == app);
+    let frozen = hold && same_selection && scene.active.as_ref().is_some_and(|a| a.app == app);
+    let frozen_resident = frozen && scene.active.as_ref().is_some_and(|a| a.retain_for_pass(ctx));
+    if frozen && !frozen_resident {
+        // Repoll only this selection, never an evicted previous URI. An old ID
+        // is not drawable even if the same URI now has a ready replacement.
+        scene.active = None;
+    }
     let picked = if frozen_resident {
         scene.refresh_held_resolution(ctx, rect.size());
         scene.active.as_ref().map(|a| a.uri.clone())
@@ -595,12 +607,30 @@ pub(super) fn paint(
     if !hold {
         scene.sampled_motion = moving;
     }
+    if scene.active.as_ref().is_some_and(|a| {
+        (animate || a.app == app) && !a.retain_for_pass(ctx)
+    }) {
+        scene.active = None;
+    }
+    if scene.inactive.as_ref().is_some_and(|a| {
+        !animate || now >= scene.transition_at + FADE || !a.retain_for_pass(ctx)
+    }) {
+        scene.inactive = None;
+    }
+
+    let active = scene.visible_active(app, animate);
     let mut incoming = SwitchLayer::SETTLED;
     let mut painted_direction = scene.direction;
-    let outgoing = scene.inactive.as_ref().filter(|_| animate);
+    let outgoing = scene.inactive.as_ref();
     if let Some(old) = outgoing {
         painted_direction = scene.transition_direction;
-        let (enter, exit) = switch_layers(now - scene.transition_at, painted_direction);
+        let (enter, exit) = if active.is_some() {
+            switch_layers(now - scene.transition_at, painted_direction)
+        } else {
+            // A hard invalidation can remove the incoming texture during a fade.
+            // If an outgoing texture is still resident, don't fade it into a hole.
+            (SwitchLayer::SETTLED, SwitchLayer::SETTLED)
+        };
         incoming = enter;
         if let Some(mesh) = art_mesh(old, rect, clip, scene.outgoing_zoom, css, exit) {
             shapes.push(egui::Shape::mesh(mesh));
@@ -622,7 +652,6 @@ pub(super) fn paint(
             }
         }
     }
-    let active = scene.visible_active(app, animate);
     let show_active = active.is_some();
     if let Some(active) = active {
         let z = if !scene.sampled_motion {
@@ -665,6 +694,8 @@ pub(super) fn paint(
     scene.preloaded = preload;
     let uri = if show_active {
         scene.backdrop_uri(picked)
+    } else if let Some(old) = outgoing {
+        Some(old.uri.clone())
     } else {
         picked
     };
@@ -675,6 +706,142 @@ pub(super) fn paint(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[derive(Default)]
+    struct StillFixture(std::sync::Mutex<std::collections::HashMap<String, Option<std::sync::Arc<egui::ColorImage>>>>);
+
+    impl egui::load::ImageLoader for StillFixture {
+        fn id(&self) -> &str { "w28-home-still-fixture" }
+
+        fn load(&self, _: &Context, uri: &str, _: egui::load::SizeHint) -> egui::load::ImageLoadResult {
+            match self.0.lock().unwrap().get(uri) {
+                Some(Some(image)) => Ok(ImagePoll::Ready { image: image.clone() }),
+                Some(None) => Ok(ImagePoll::Pending { size: None }),
+                None => Err(egui::load::LoadError::NotSupported),
+            }
+        }
+
+        // Scripted source state is independent of the real texture cache.
+        fn forget(&self, _: &str) {}
+        fn forget_all(&self) {}
+        fn byte_size(&self) -> usize { 0 }
+    }
+
+    impl StillFixture {
+        fn set(&self, uri: &str, ready: bool) {
+            self.0.lock().unwrap().insert(uri.to_owned(), ready.then(||
+                std::sync::Arc::new(egui::ColorImage::filled([64, 32], Color32::WHITE))));
+        }
+    }
+
+    fn w28_still_fixture() -> (Context, std::sync::Arc<StillFixture>, [HomeCarouselCard; 3], [String; 3]) {
+        let ctx = Context::default();
+        let fixture = std::sync::Arc::new(StillFixture::default());
+        ctx.add_image_loader(fixture.clone());
+        crate::image_cache::install_bounded_texture_loader(&ctx);
+        let cards = [84, 85, 86].map(|app| HomeCarouselCard {
+            app_id: app, focus_id: Id::new(("w28-test", app)), title: String::new(),
+            // An art-only fixture has no verified library action.
+            status_label: String::new(), action: None, recent_minutes: None, installed: false,
+            running: false, soundtrack: false, options_available: false, friends_playing: 0,
+        });
+        let mut urls = std::array::from_fn(|_| String::new());
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for (url, card) in urls.iter_mut().zip(&cards) {
+                *url = gap15::hero_urls(ui, None, card.app_id).remove(0);
+            }
+        });
+        (ctx, fixture, cards, urls)
+    }
+
+    fn w28_paint_stills(
+        ctx: &Context, cards: &[HomeCarouselCard], size: egui::Vec2, focus: Option<usize>, at: f64,
+    ) -> (Option<String>, Vec<(egui::TextureId, u8)>) {
+        let mut result = (None, Vec::new());
+        let rect = Rect::from_min_size(egui::Pos2::ZERO, size);
+        let _ = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(rect), time: Some(at), ..Default::default()
+        }, |ui| {
+            ui.set_clip_rect(rect);
+            let mut shapes = vec![];
+            result.0 = paint(ui, rect, cards, focus, None, at, 1.0, true, true, 1, &mut shapes);
+            result.1 = shapes.into_iter().filter_map(|shape| match shape {
+                egui::Shape::Mesh(mesh) => Some((mesh.texture_id,
+                    mesh.vertices.iter().map(|v| v.color.a()).max().unwrap_or(0))),
+                _ => None,
+            }).collect();
+        });
+        result
+    }
+
+    #[test]
+    fn w28_still_lease_rapid_focus_keeps_valid_a_and_skips_evicted_exit() {
+        let (ctx, fixture, cards, urls) = w28_still_fixture();
+        let size = vec2(640.0, 320.0);
+        let [a, b, c] = urls.map(|url| home_hero_uri(&url, size, ctx.pixels_per_point()));
+        fixture.set(&a, true);
+        fixture.set(&b, false);
+        fixture.set(&c, false);
+        let first = w28_paint_stills(&ctx, &cards, size, Some(0), 1.0).1;
+        assert_eq!(first.len(), 1);
+        let aid = first[0].0;
+        assert_eq!(w28_paint_stills(&ctx, &cards, size, Some(1), 1.1).1, first);
+        fixture.set(&b, true); // Finishes just as C takes focus; must not become visible.
+        assert_eq!(w28_paint_stills(&ctx, &cards, size, Some(2), 1.2).1, first);
+        fixture.set(&c, true);
+        assert_eq!(w28_paint_stills(&ctx, &cards, size, Some(2), 1.3).1, first);
+
+        let cross = w28_paint_stills(&ctx, &cards, size, Some(2), 1.45).1;
+        assert_eq!(cross.len(), 2);
+        assert_eq!(cross[0].0, aid);
+        assert!(cross.iter().all(|&(_, alpha)| alpha > 0 && alpha < 255));
+        let cid = cross[1].0;
+        ctx.forget_image(&a);
+        let TexturePoll::Ready { texture: replacement } = ctx
+            .try_load_texture(&a, egui::TextureOptions::LINEAR, Default::default()).unwrap()
+        else { panic!("expected real synthetic cache replacement") };
+        assert_ne!(replacement.id, aid);
+        assert_eq!(w28_paint_stills(&ctx, &cards, size, Some(2), 1.46).1, vec![(cid, 255)]);
+    }
+
+    #[test]
+    fn w28_still_lease_frozen_resize_skips_superseded_bucket_and_recovers_after_clear() {
+        let (ctx, fixture, cards, urls) = w28_still_fixture();
+        let density = ctx.pixels_per_point();
+        let base = vec2(640.0, 320.0);
+        let middle = vec2(1000.0, 500.0);
+        let large = vec2(1500.0, 750.0);
+        let a = home_hero_uri(&urls[0], base, density);
+        let b = home_upgrade_cache_uri(&held_resize_uri(&a, middle, density).unwrap());
+        let c = home_upgrade_cache_uri(&held_resize_uri(&a, large, density).unwrap());
+        fixture.set(&a, true);
+        fixture.set(&b, false);
+        fixture.set(&c, false);
+        let id = w28_paint_stills(&ctx, &cards, base, Some(0), 1.0).1[0].0;
+        assert_eq!(w28_paint_stills(&ctx, &cards, middle, None, 8.0).1[0].0, id);
+
+        fixture.set(&b, true);
+        assert_eq!(w28_paint_stills(&ctx, &cards, large, None, 9.0).1[0].0, id);
+        fixture.set(&c, true);
+        let (uri, grown) = w28_paint_stills(&ctx, &cards, large, None, 10.0);
+        assert_eq!(uri.as_deref(), Some(c.as_str()));
+        let grown = grown[0].0;
+        assert_ne!(grown, id);
+        // No extra owner: the real cache clear frees both handles immediately.
+        ctx.forget_all_images();
+        assert!(ctx.tex_manager().read().meta(id).is_none());
+        assert!(ctx.tex_manager().read().meta(grown).is_none());
+        let current = home_hero_uri(&urls[0], large, density);
+        fixture.set(&current, false);
+        assert!(w28_paint_stills(&ctx, &cards, large, None, 11.0).1.is_empty());
+        fixture.set(&current, true);
+        let (uri, restored) = w28_paint_stills(&ctx, &cards, large, None, 12.0);
+        assert_eq!(uri.as_deref(), Some(current.as_str()));
+        assert_ne!(restored[0].0, grown);
+
+        let _ = ctx.run_ui(egui::RawInput { time: Some(13.0), ..Default::default() }, |_| {});
+        assert!(ctx.data(|d| d.get_temp::<Scene>(key())).is_none(), "unmount releases the Home scene");
+    }
+
     #[derive(Default)]
     struct HeldFixture {
         entries: std::sync::Mutex<Vec<(String, Option<u64>)>>,

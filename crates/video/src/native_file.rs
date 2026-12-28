@@ -28,6 +28,63 @@ pub struct LocalFile {
     len: u64,
     ticket: u64,
     verify: Box<dyn FnOnce(&[u8]) -> bool + Send>,
+    selection: Option<SelectionBounds>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SelectionBounds {
+    pub(crate) start_us: i64,
+    pub(crate) end_us: i64,
+}
+
+impl SelectionBounds {
+    fn new(start_secs: u32, end_secs: u32) -> Option<Self> {
+        (start_secs < end_secs).then_some(Self {
+            start_us: i64::from(start_secs) * 1_000_000,
+            end_us: i64::from(end_secs) * 1_000_000,
+        })
+    }
+    fn contains_seconds(self, seconds: f64) -> bool {
+        seconds.is_finite() && seconds >= self.start_us as f64 / 1e6
+            && seconds < self.end_us as f64 / 1e6
+    }
+}
+
+/// The verified local file lease owns these bounds. The permit is not a
+/// durable toggle: only the explicitly restarted decode epoch may emit PCM.
+struct SelectionAudio {
+    bounds: SelectionBounds,
+    available: AtomicBool,
+    permitted: AtomicU64, // epoch + 1; zero means no audio permission
+}
+impl SelectionAudio {
+    fn new(bounds: SelectionBounds) -> Self {
+        Self { bounds, available: AtomicBool::new(false), permitted: AtomicU64::new(0) }
+    }
+    fn active(&self, epoch: u64) -> bool {
+        self.available.load(Ordering::Acquire)
+            && epoch.checked_add(1) == Some(self.permitted.load(Ordering::Acquire))
+    }
+    fn allow(&self, epoch: u64) -> bool {
+        let Some(token) = epoch.checked_add(1) else { return false; };
+        if !self.available.load(Ordering::Acquire) { return false; }
+        self.permitted.store(token, Ordering::Release);
+        true
+    }
+    fn revoke(&self) {
+        self.available.store(false, Ordering::Release);
+        self.permitted.store(0, Ordering::Release);
+    }
+    fn retire(&self, epoch: u64, failed: bool) {
+        if let Some(token) = epoch.checked_add(1) {
+            let retired = self.permitted.compare_exchange(token, 0, Ordering::AcqRel, Ordering::Acquire);
+            // A late error from an older epoch is not evidence about the
+            // newer permit. Current initialization errors may have no token.
+            if failed && (retired.is_ok() || retired == Err(0)) {
+                self.available.store(false, Ordering::Release);
+            }
+        }
+    }
 }
 
 impl LocalFile {
@@ -39,7 +96,14 @@ impl LocalFile {
         }
         let md = file.metadata().map_err(|_| "Unavailable recording source")?;
         if !md.is_file() || md.len() != len { return Err("Recording source changed"); }
-        Ok(Self { file, len, ticket, verify: Box::new(verify) })
+        Ok(Self { file, len, ticket, verify: Box::new(verify), selection: None })
+    }
+
+    /// Bind immutable selection bounds, not permission to play sound. The
+    /// caller must still submit a current verified frame and request audio.
+    pub fn with_selection_bounds(mut self, start_secs: u32, end_secs: u32) -> Result<Self, &'static str> {
+        self.selection = Some(SelectionBounds::new(start_secs, end_secs).ok_or("Invalid local selection")?);
+        Ok(self)
     }
 }
 
@@ -53,11 +117,12 @@ pub(crate) struct LocalControl {
     seen: Mutex<Instant>,
     workers: AtomicUsize,
     painted: AtomicU64, // epoch + 1; zero means no frame submitted to this viewport
+    selection: Option<SelectionAudio>,
     joins: Mutex<Vec<std::thread::JoinHandle<()>>>,
 }
 
 impl LocalControl {
-    pub(crate) fn acquire(ticket: u64) -> Option<Arc<Self>> {
+    fn acquire(ticket: u64, selection: Option<SelectionBounds>) -> Option<Arc<Self>> {
         let mut gate = ADMISSION.lock().unwrap_or_else(|p| p.into_inner());
         if gate.busy || gate.retired.iter().any(|h| !h.is_finished()) { return None; }
         for handle in gate.retired.drain(..) { let _ = handle.join(); }
@@ -66,6 +131,7 @@ impl LocalControl {
         Some(Arc::new(Self {
             ticket, revoked: AtomicBool::new(false), seen: Mutex::new(Instant::now()),
             workers: AtomicUsize::new(0), painted: AtomicU64::new(0),
+            selection: selection.map(SelectionAudio::new),
             joins: Mutex::new(Vec::with_capacity(2)),
         }))
     }
@@ -86,7 +152,24 @@ impl LocalControl {
         !self.revoked.load(Ordering::Acquire)
     }
 
-    pub(crate) fn signal_cancel(&self) { self.revoked.store(true, Ordering::Release); }
+    pub(crate) fn signal_cancel(&self) {
+        self.revoked.store(true, Ordering::Release);
+        if let Some(selection) = &self.selection { selection.revoke(); }
+    }
+
+    pub(crate) fn selection_bounds(&self) -> Option<SelectionBounds> {
+        self.selection.as_ref().map(|s| s.bounds)
+    }
+    pub(crate) fn selection_audio_available(&self) -> bool {
+        self.selection.as_ref().is_some_and(|s| s.available.load(Ordering::Acquire))
+    }
+    pub(crate) fn selection_audio_permitted(&self, epoch: u64, target_us: i64) -> bool {
+        self.live() && self.selection.as_ref().is_some_and(|s|
+            s.bounds.start_us == target_us && s.active(epoch))
+    }
+    pub(crate) fn retire_selection_audio(&self, epoch: u64, failed: bool) {
+        if let Some(selection) = &self.selection { selection.retire(epoch, failed); }
+    }
 
     fn revoke(&self) { self.signal_cancel(); }
 
@@ -144,7 +227,9 @@ impl LocalPlayback {
     /// audio sink must not start on a mere open, decoder init or queued frame.
     pub fn mark_view_frame(&self, frame: &LocalDecodedFrame) -> bool {
         let Some(next) = frame.decode_epoch.checked_add(1) else { return false; };
-        if frame.sequence == 0 || frame.ticket != self.ticket() || !self.0.live() { return false; }
+        if frame.sequence == 0 || frame.ticket != self.ticket() || !self.0.live()
+            || self.0.selection_bounds().is_some_and(|bounds| !bounds.contains_seconds(frame.pts_seconds))
+        { return false; }
         self.0.painted.store(next, Ordering::Release);
         true
     }
@@ -168,6 +253,13 @@ pub fn local_decode_available() -> bool {
 }
 
 
+fn selection_sound_edge(bounds:SelectionBounds, ticket:u64, frame_ticket:u64, epoch:u64,
+    frame_epoch:u64, sequence:u64, painted:bool, live:bool, pts:f64) -> bool
+{
+    live && painted && ticket!=0 && ticket==frame_ticket && epoch==frame_epoch
+        && sequence!=0 && bounds.contains_seconds(pts)
+}
+
 impl Player {
     /// Read a single pinned file. The decoder and scoped audio sink run
     /// only from its verified memory; no streaming plan/worker is created.
@@ -176,9 +268,11 @@ impl Player {
     {
         if !local_decode_available() { return Err("Managed local decoder unavailable"); }
         if ctx.viewport_id() != egui::ViewportId::ROOT { return Err("Managed media viewport unavailable"); }
-        let control = LocalControl::acquire(source.ticket).ok_or("Local player is still stopping")?;
+        let control = LocalControl::acquire(source.ticket, source.selection).ok_or("Local player is still stopping")?;
         opts.autoplay = false;
         opts.looping = false;
+        // A bounded selection is silent regardless of caller-provided Options.
+        if source.selection.is_some() { opts.muted = true; opts.volume = 0.0; }
         let sh = Self::new_shared(ctx, opts, Some(control.clone()));
         // Watchdog revokes only this local session even when the UI stops
         // polling. Workers must observe cancellation before publishing.
@@ -221,6 +315,60 @@ impl Player {
         }).map_err(|_| {control.revoke(); "Could not start local playback reader"})?;
         control.retain_join(load_job);
         Ok((Self::from_shared(sh, None), LocalPlayback(control)))
+    }
+
+    pub fn local_selection_audio_available(&self) -> bool {
+        self.sh.local.as_ref().is_some_and(|c| c.live() && c.selection_audio_available())
+    }
+
+    pub fn local_selection_audio_active(&self) -> bool {
+        self.sh.local.as_ref().is_some_and(|c| c.live() && c.selection.as_ref()
+            .is_some_and(|s| s.active(self.sh.epoch())))
+    }
+
+    /// An explicit UI action after its own publication/view check. The old
+    /// frame must really be submitted and still current. Restart at the
+    /// immutable selection start; the new epoch needs its own submitted
+    /// picture before the PCM sink can open. No normal seek retains permission.
+    pub fn enable_local_selection_audio(&mut self, lease: &LocalPlayback, frame: &LocalDecodedFrame) -> bool {
+        let Some(control) = self.sh.local.as_ref().cloned() else { return false; };
+        let Some(selection) = &control.selection else { return false; };
+        if !Arc::ptr_eq(&control, &lease.0)
+            || !selection_sound_edge(selection.bounds,control.ticket(),frame.ticket,self.sh.epoch(),
+                frame.decode_epoch,frame.sequence,control.painted(frame.decode_epoch),control.live(),frame.pts_seconds)
+            || self.local_decoded_frame().as_ref() != Some(frame)
+        { return false; }
+        let mut st = self.sh.lock();
+        if !st.ready || st.epoch != frame.decode_epoch || selection.active(st.epoch)
+            || !selection.available.load(Ordering::Acquire)
+            || st.epoch.checked_add(2).is_none()
+        { return false; }
+        let start = selection.bounds.start_us as f64 / 1e6;
+        if !st.duration.is_finite() || selection.bounds.end_us as f64 / 1e6 > st.duration
+            || start >= (st.duration - 0.05).max(0.0)
+        { return false; }
+        st.paused = true;
+        st.muted = false;
+        st.volume = 0.7;
+        st.audio = crate::Audio::Pending;
+        st.restart(start);
+        self.sh.epoch.store(st.epoch, Ordering::Release);
+        // The worker cannot observe the permitted epoch until this state is
+        // unlocked. Cancellation clears the token independently of the UI.
+        let permitted = control.live() && selection.allow(st.epoch) && control.live();
+        if !permitted {
+            selection.retire(st.epoch, false);
+            st.muted = true;
+            st.volume = 0.0;
+            st.audio = crate::Audio::Off;
+        }
+        drop(st);
+        self.status = crate::Status::Loading;
+        self.pos = start;
+        self.ended_flag = false;
+        self.sh.notify();
+        self.sh.repaint();
+        permitted
     }
 
     /// This is the actual frame uploaded by Player::poll for the current
@@ -279,16 +427,24 @@ fn load_file(sh: &Arc<Shared>, source: LocalFile) -> Result<(), String> {
         !t.samples.is_empty() && t.duration > 0 && t.timescale > 0
         && t.width > 0 && t.height > 0 && t.width <= mp4::MAX_DIM && t.height <= mp4::MAX_DIM
     ).ok_or("No supported H.264 video in local file")?;
-    if movie.tracks.iter().any(|t| {
-        (!t.is_video() && !t.is_audio())
-            || t.samples.is_empty() || t.timescale == 0 || t.duration == 0
-            || t.samples.iter().any(|s| s.size == 0 || s.offset.checked_add(s.size).is_none_or(|end| end > bytes.len())
-                || s.dts.checked_add(s.cts).and_then(|pts| pts.checked_sub(t.delay)).is_none())
-    }) || movie.tracks.iter().filter(|t| t.is_video()).count() != 1
-        || movie.tracks.iter().filter(|t| t.is_audio()).count() > 1
+    let malformed = |t: &mp4::Track| t.samples.is_empty() || t.timescale == 0 || t.duration == 0
+        || t.samples.iter().any(|s| s.size == 0 || s.offset.checked_add(s.size).is_none_or(|end| end > bytes.len())
+            || s.dts.checked_add(s.cts).and_then(|pts| pts.checked_sub(t.delay)).is_none());
+    let selection = control.selection_bounds();
+    let audio_tracks = movie.tracks.iter().filter(|t| t.is_audio()).count();
+    if movie.tracks.iter().any(|t| (!t.is_video() && !t.is_audio())
+        || ((t.is_video() || selection.is_none()) && malformed(t)))
+        || movie.tracks.iter().filter(|t| t.is_video()).count() != 1
+        || (selection.is_none() && audio_tracks > 1)
     {
         return Err("Unsupported local clip tracks".into());
     }
+    // A missing or invalid optional audio timeline is a silent selection,
+    // not permission to guess a clock from packet order.
+    let usable_selection_audio = audio_tracks == 1 && movie.audio().is_some_and(|t|
+        !malformed(t) && matches!(&t.codec, mp4::Codec::Aac { .. }))
+        && selection.is_none_or(|b| i128::from(b.end_us)*i128::from(track.timescale)
+            <= i128::from(track.duration)*1_000_000);
     if !crate::local_playback::validate_access_units(track, &bytes, || !sh.stopped()) {
         return Err("Malformed or revoked H.264 access units".into());
     }
@@ -300,11 +456,67 @@ fn load_file(sh: &Arc<Shared>, source: LocalFile) -> Result<(), String> {
         let mut state = sh.lock();
         if sh.stopped() {return Err("Local clip authorization expired".into());}
         state.duration = duration;
-        state.audio = if movie.audio().is_some() { crate::Audio::Pending } else { crate::Audio::Off };
+        if let Some(selection) = &control.selection {
+            selection.available.store(usable_selection_audio, Ordering::Release);
+            state.audio = crate::Audio::Off; // no clock/sink until explicit enable
+        } else {
+            state.audio = if movie.audio().is_some() { crate::Audio::Pending } else { crate::Audio::Off };
+        }
         state.ready = true;
     }
     sh.notify();
     sh.repaint();
     crate::local_playback::play_verified(sh, &movie, &bytes)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod selection_contract {
+    use super::*;
+
+    #[test]
+    fn bounded_audio_permit_is_explicit_epoch_local_and_revocable() {
+        assert!(SelectionBounds::new(8, 8).is_none());
+        let bounds = SelectionBounds::new(3, 8).unwrap();
+        assert!(bounds.contains_seconds(3.0));
+        assert!(bounds.contains_seconds(7.999));
+        assert!(!bounds.contains_seconds(8.0));
+        assert!(!bounds.contains_seconds(f64::NAN));
+        let selection = SelectionAudio::new(bounds);
+        assert!(!selection.active(4));
+        assert!(!selection.allow(4)); // no validated audio timeline
+        selection.available.store(true, Ordering::Release);
+        assert!(selection.allow(4));
+        assert!(selection.active(4));
+        assert!(!selection.active(5)); // seek/restart cannot borrow old permission
+        assert!(selection.allow(5));
+        selection.retire(4, false); // late old worker cannot retire new epoch
+        selection.retire(4, true);
+        assert!(selection.active(5));
+        selection.retire(5, false);
+        assert!(!selection.active(5));
+        assert!(selection.allow(6));
+        selection.retire(6, true);
+        assert!(!selection.active(6));
+        assert!(!selection.allow(7));
+        assert!(!selection.allow(u64::MAX));
+        let fresh=SelectionAudio::new(bounds);
+        fresh.available.store(true,Ordering::Release);
+        assert!(fresh.allow(2));
+        fresh.revoke();
+        assert!(!fresh.active(2));
+        assert!(!fresh.allow(3));
+    }
+
+    #[test]
+    fn sound_edge_requires_real_current_painted_view_and_exact_ticket() {
+        let b=SelectionBounds::new(3,8).unwrap();
+        assert!(selection_sound_edge(b,9,9,4,4,1,true,true,3.0));
+        assert!(!selection_sound_edge(b,9,8,4,4,1,true,true,3.0));
+        assert!(!selection_sound_edge(b,9,9,4,3,1,true,true,3.0));
+        assert!(!selection_sound_edge(b,9,9,4,4,0,true,true,3.0));
+        assert!(!selection_sound_edge(b,9,9,4,4,1,false,true,3.0));
+        assert!(!selection_sound_edge(b,9,9,4,4,1,true,false,3.0));
+        assert!(!selection_sound_edge(b,9,9,4,4,1,true,true,8.0));
+    }
 }

@@ -14,7 +14,7 @@
 //! downloaded copy), and only while it's on screen: a texture unused for
 //! [`UNUSED_FOR`] is dropped and comes back from the disk cache when needed.
 
-use egui::load::{Bytes, BytesLoadResult, BytesLoader, BytesPoll, LoadError};
+use egui::load::{Bytes, BytesLoadResult, BytesLoader, BytesPoll, LoadError, TextureLoader as _};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -254,7 +254,7 @@ impl ImageCache {
         // Once a picture is a texture, drop its downloaded and decoded copies
         // (the disk cache has it), and unload textures that are off screen.
         ctx.options_mut(|o| o.reduce_texture_memory = true);
-        ctx.add_texture_loader(Arc::new(UnloadUnused::default()));
+        install_bounded_texture_loader(ctx);
         // Still pictures decoded at the size they're drawn at (sized_images.rs).
         crate::sized_images::SizedLoader::install(ctx);
     }
@@ -728,6 +728,7 @@ struct TextureUse {
     last_used: std::time::Instant,
     last_pass: u64,
     last_seq: u64,
+    linear_id: Option<egui::TextureId>,
 }
 
 #[derive(Default)]
@@ -749,9 +750,36 @@ impl TextureLru {
                 entry.last_seq = seq;
             }
             None => {
-                self.used.insert(uri.to_owned(), TextureUse { last_used: now, last_pass: pass, last_seq: seq });
+                self.used.insert(uri.to_owned(), TextureUse { last_used: now, last_pass: pass, last_seq: seq, linear_id: None });
             }
         }
+    }
+
+    fn touch_ready(
+        &mut self,
+        uri: &str,
+        now: std::time::Instant,
+        options: egui::TextureOptions,
+        id: egui::TextureId,
+    ) {
+        self.touch(uri, now);
+        if options == egui::TextureOptions::LINEAR {
+            self.used.get_mut(uri).expect("touched entry").linear_id = Some(id);
+        }
+    }
+
+    // A use by a mesh is the same lifetime/budget event as a cache hit.
+    // In particular, a miss may neither resurrect a URI nor pin its replacement.
+    fn lend_linear(&mut self, uri: &str, id: egui::TextureId, now: std::time::Instant) -> bool {
+        if self.used.get(uri).and_then(|entry| entry.linear_id) != Some(id) {
+            return false;
+        }
+        self.touch(uri, now);
+        true
+    }
+
+    fn remove_if_unused(&mut self, uri: &str, active_pass: u64) -> bool {
+        self.used.get(uri).is_some_and(|u| u.last_pass < active_pass) && self.remove(uri)
     }
 
     fn remove(&mut self, uri: &str) -> bool {
@@ -825,6 +853,44 @@ struct UnloadUnused {
     last_sweep: Mutex<Option<std::time::Instant>>,
 }
 
+fn bounded_texture_loader_key() -> egui::Id {
+    egui::Id::unique("aurora-bounded-texture-loader")
+}
+
+pub(crate) fn install_bounded_texture_loader(ctx: &egui::Context) {
+    let cache = Arc::new(UnloadUnused::default());
+    ctx.data_mut(|d| d.insert_temp(bounded_texture_loader_key(), cache.clone()));
+    ctx.add_texture_loader(cache);
+}
+
+/// Borrow a still image for the current painting pass without a load, retry,
+/// extra handle, texture copy, or separate budget. The LRU must own this exact
+/// LINEAR URI/ID and will not evict a successful borrower in this pass.
+pub(crate) fn retain_linear_still_for_pass(
+    ctx: &egui::Context,
+    uri: &str,
+    id: egui::TextureId,
+) -> bool {
+    if let Some(cache) = ctx.data(|d| d.get_temp::<Arc<UnloadUnused>>(bounded_texture_loader_key())) {
+        // Also reject a texture already freed by the texture manager, e.g. an
+        // automatically discarded egui size bucket.
+        if ctx.tex_manager().read().meta(id).is_none() {
+            return false;
+        }
+        return lock_unpoisoned(&cache.lru).lend_linear(uri, id, std::time::Instant::now());
+    }
+    // The offline preview doesn't install the bounded network image cache.
+    // Its regular egui loader still owns a real texture identified by its URI.
+    let manager = ctx.tex_manager();
+    let manager = manager.read();
+    match manager.meta(id) {
+        Some(meta) => meta.name == uri,
+        // Older synthetic paint fixtures return fake IDs and never allocate.
+        // The bounded production-cache branch above never accepts those IDs.
+        None => cfg!(test),
+    }
+}
+
 impl egui::load::TextureLoader for UnloadUnused {
     fn id(&self) -> &str {
         egui::generate_loader_id!(UnloadUnused)
@@ -832,8 +898,8 @@ impl egui::load::TextureLoader for UnloadUnused {
 
     fn load(&self, ctx: &egui::Context, uri: &str, texture_options: egui::TextureOptions, size_hint: egui::SizeHint) -> egui::load::TextureLoadResult {
         let result = self.inner.load(ctx, uri, texture_options, size_hint);
-        if matches!(result, Ok(egui::load::TexturePoll::Ready { .. })) {
-            lock_unpoisoned(&self.lru).touch(uri, std::time::Instant::now());
+        if let Ok(egui::load::TexturePoll::Ready { texture }) = &result {
+            lock_unpoisoned(&self.lru).touch_ready(uri, std::time::Instant::now(), texture_options, texture.id);
         }
         result
     }
@@ -851,7 +917,16 @@ impl egui::load::TextureLoader for UnloadUnused {
 
     fn end_pass(&self, pass_index: u64) {
         self.inner.end_pass(pass_index);
-        let now = std::time::Instant::now();
+        self.sweep(pass_index, std::time::Instant::now());
+    }
+
+    fn byte_size(&self) -> usize {
+        self.inner.byte_size()
+    }
+}
+
+impl UnloadUnused {
+    fn sweep(&self, pass_index: u64, now: std::time::Instant) {
         // Check GPU byte ceiling outside `self.lru` lock so spikes past
         // MAX_TEXTURE_BYTES trigger immediate eviction on the same frame
         // (never delayed up to 1s by the periodic sweep throttle).
@@ -884,16 +959,12 @@ impl egui::load::TextureLoader for UnloadUnused {
                 if !over_cap {
                     break;
                 }
-                if lock_unpoisoned(&self.lru).remove(&uri) {
+                if lock_unpoisoned(&self.lru).remove_if_unused(&uri, active_pass) {
                     lru_len = lru_len.saturating_sub(1);
+                    self.inner.forget(&uri);
                 }
-                self.inner.forget(&uri);
             }
         }
-    }
-
-    fn byte_size(&self) -> usize {
-        self.inner.byte_size()
     }
 }
 
@@ -1790,6 +1861,95 @@ mod tests {
         }
         assert!(map.len() <= MAX_FAILED_ENTRIES, "failed entries must stay capped, got {}", map.len());
         assert!(map.contains_key(&format!("https://cdn.example/missing-{}.jpg", MAX_FAILED_ENTRIES + 49)));
+    }
+
+    // Identical synthetic pixels share one CPU Arc. Each real loader texture
+    // still has its own ID and is charged to the real byte/entry watermarks.
+    struct StillPixels(Arc<egui::ColorImage>);
+
+    impl egui::load::ImageLoader for StillPixels {
+        fn id(&self) -> &str { "w28-budget-fixture" }
+
+        fn load(
+            &self, _: &egui::Context, uri: &str, _: egui::load::SizeHint,
+        ) -> egui::load::ImageLoadResult {
+            if uri.starts_with("fixture:w28/") {
+                Ok(egui::load::ImagePoll::Ready { image: self.0.clone() })
+            } else {
+                Err(egui::load::LoadError::NotSupported)
+            }
+        }
+
+        fn forget(&self, _: &str) {}
+        fn forget_all(&self) {}
+        fn byte_size(&self) -> usize { self.0.pixels.len() * 4 }
+    }
+
+    fn w28_cache_fixture() -> (egui::Context, Arc<UnloadUnused>) {
+        let ctx = egui::Context::default();
+        ctx.add_image_loader(Arc::new(StillPixels(Arc::new(egui::ColorImage::filled(
+            [512, 128], egui::Color32::WHITE,
+        )))));
+        install_bounded_texture_loader(&ctx);
+        let cache = ctx.data(|d| d.get_temp::<Arc<UnloadUnused>>(bounded_texture_loader_key())).unwrap();
+        (ctx, cache)
+    }
+
+    fn w28_fixture_texture(ctx: &egui::Context, uri: &str, options: egui::TextureOptions) -> egui::TextureId {
+        match ctx.try_load_texture(uri, options, Default::default()).unwrap() {
+            egui::load::TexturePoll::Ready { texture } => texture.id,
+            _ => panic!("unexpected pending in synthetic pixels"),
+        }
+    }
+
+    #[test]
+    fn w28_still_lease_ages_out_when_not_drawn_and_never_pins_same_uri_replacement() {
+        let (ctx, cache) = w28_cache_fixture();
+        let a = "fixture:w28/A";
+        let b = "fixture:w28/B";
+        let now = std::time::Instant::now();
+        let aid = w28_fixture_texture(&ctx, a, egui::TextureOptions::LINEAR);
+        let bid = w28_fixture_texture(&ctx, b, egui::TextureOptions::LINEAR);
+        let alt = w28_fixture_texture(&ctx, a, egui::TextureOptions::NEAREST);
+        cache.sweep(0, now);
+        cache.sweep(1, now + Duration::from_secs(1));
+
+        assert!(!retain_linear_still_for_pass(&ctx, a, alt));
+        assert!(!retain_linear_still_for_pass(&ctx, b, aid));
+        assert!(retain_linear_still_for_pass(&ctx, a, aid));
+        cache.sweep(2, now + Duration::from_secs(92));
+        assert!(ctx.tex_manager().read().meta(aid).is_some());
+        assert!(ctx.tex_manager().read().meta(bid).is_none());
+
+        ctx.forget_image(a);
+        let replacement = w28_fixture_texture(&ctx, a, egui::TextureOptions::LINEAR);
+        assert_ne!(aid, replacement);
+        assert!(!retain_linear_still_for_pass(&ctx, a, aid));
+        assert!(retain_linear_still_for_pass(&ctx, a, replacement));
+        ctx.forget_all_images();
+        assert!(!retain_linear_still_for_pass(&ctx, a, replacement));
+        assert_eq!(lock_unpoisoned(&cache.lru).len(), 0);
+    }
+
+    #[test]
+    fn w28_still_lease_shares_96mib_and_384_entry_eviction() {
+        let (ctx, cache) = w28_cache_fixture();
+        let now = std::time::Instant::now();
+        let uris: Vec<_> = (0..=MAX_TEXTURE_ENTRIES).map(|n| format!("fixture:w28/{n}")).collect();
+        let ids: Vec<_> = uris.iter().map(|u|
+            w28_fixture_texture(&ctx, u, egui::TextureOptions::LINEAR)).collect();
+
+        // 385 * 256 KiB stresses both production high watermarks together.
+        assert!(cache.inner.byte_size() > MAX_TEXTURE_BYTES);
+        assert!(lock_unpoisoned(&cache.lru).len() > MAX_TEXTURE_ENTRIES);
+        cache.sweep(0, now);
+        assert!(retain_linear_still_for_pass(&ctx, &uris[0], ids[0]));
+        cache.sweep(1, now + Duration::from_millis(10));
+        assert!(cache.inner.byte_size() <= TARGET_TEXTURE_BYTES);
+        assert!(lock_unpoisoned(&cache.lru).len() <= TARGET_TEXTURE_ENTRIES);
+        assert!(ctx.tex_manager().read().meta(ids[0]).is_some(), "oldest but actually drawn");
+        assert!(ctx.tex_manager().read().meta(ids[1]).is_none(), "true unused LRU");
+        assert!(!retain_linear_still_for_pass(&ctx, &uris[1], ids[1]));
     }
 
     #[test]
