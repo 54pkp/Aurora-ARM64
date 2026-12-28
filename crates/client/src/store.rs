@@ -354,7 +354,7 @@ fn config_path_candidate() -> Option<PathBuf> {
 }
 
 /// The same path as config_dir(), without creating it or changing permissions.
-pub(crate) fn config_dir_for_read() -> PathBuf {
+pub fn config_dir_for_read() -> PathBuf {
     if let Some(root) = preview_root() {
         return root.to_path_buf();
     }
