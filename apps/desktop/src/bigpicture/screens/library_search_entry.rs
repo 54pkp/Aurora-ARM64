@@ -218,11 +218,113 @@ impl LibraryPartition {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct SearchImeScope {
+    visit: u64,
+    account: SteamId,
+    session: (u64, u64),
+    language: &'static str,
+    edit_epoch: u64,
+}
+
+impl SearchImeScope {
+    fn same_field(self, next: Self) -> bool {
+        Self { edit_epoch: next.edit_epoch, ..self } == next
+    }
+}
+
+/// Keep no preedit text. An IME event belongs to the Search editor, not to
+/// the pill/card/shortcut the launcher happened to focus before this frame.
+#[derive(Clone, Default)]
+struct SearchIme {
+    scope: Option<SearchImeScope>,
+    frame: Option<u64>,
+    preediting: bool,
+    retired: bool,
+    fenced: bool,
+    draining: bool,
+}
+
+impl SearchIme {
+    fn take(
+        &mut self,
+        scope: SearchImeScope,
+        frame: u64,
+        owns_editor: bool,
+        events: &mut Vec<egui::Event>,
+    ) -> (String, bool) {
+        use egui::{Event, ImeEvent};
+        if self.frame == Some(frame) && self.scope == Some(scope) {
+            // Layout passes can revisit the same raw events. Never commit
+            // twice or cancel an active preedit merely because pass > 0.
+            events.retain(|event| {
+                if matches!(event, Event::Ime(_)) {
+                    self.fenced = true;
+                    false
+                } else {
+                    true
+                }
+            });
+            return (String::new(), self.fenced || self.draining);
+        }
+
+        // The common footer can enqueue touch shortcuts after Search has
+        // painted. Inhibit just the next frame's delayed edge, not the next
+        // distinct gesture. This survives an edit epoch change on commit.
+        self.draining = self.fenced && self.scope.is_some_and(|old| old.same_field(scope))
+            && self.frame.and_then(|old| old.checked_add(1)) == Some(frame);
+        let focused = owns_editor
+            && !events.iter().any(|event| matches!(event, Event::WindowFocused(false)));
+        let current = focused && self.scope == Some(scope);
+        let mut fenced = self.preediting;
+        if !current {
+            self.retired |= self.preediting;
+            self.preediting = false;
+        }
+
+        let mut committed = String::new();
+        events.retain(|event| {
+            let Event::Ime(event) = event else { return true };
+            fenced = true;
+            match event {
+                ImeEvent::Preedit { text, .. } => {
+                    if !text.is_empty() && !focused {
+                        self.retired = true;
+                    }
+                    self.preediting = focused && !text.is_empty() && !self.retired;
+                }
+                ImeEvent::Commit(text) => {
+                    if current && !self.retired {
+                        committed.extend(text.chars().filter(|ch| {
+                            !ch.is_control() && !matches!(*ch, '\u{2028}' | '\u{2029}')
+                        }));
+                    }
+                    self.preediting = false;
+                    self.retired = false;
+                }
+                ImeEvent::DeleteSurrounding { .. } => {}
+                _ => {
+                    // An explicit platform disable/enable ends the old
+                    // preedit. It is not a candidate selection or submit.
+                    self.preediting = false;
+                    self.retired = false;
+                }
+            }
+            false
+        });
+        self.scope = Some(scope);
+        self.frame = Some(frame);
+        self.fenced = fenced;
+        (committed, fenced || self.draining)
+    }
+}
+
 #[derive(Clone, Default)]
 struct SearchTabExt {
     library_partition: Option<Arc<LibraryPartition>>,
     tab: SearchTab,
     grid_focus: Option<GridFocusStamp>,
+    ime: SearchIme,
     library_games_count: Option<usize>,
     friends_count: Option<usize>,
     tools_count: Option<usize>,
@@ -425,7 +527,8 @@ fn selected_search_tab(current: SearchTab, shoulder: Option<SearchTab>, pill: Op
 fn settle_switched_tab_focus(bp: &mut BigPicture, next: SearchTab, by_shoulder: bool) {
     let target = tab_focus_id(next);
     bp.preferred = Some(target);
-    if by_shoulder {
+    let _ = bp.focus.take_press();
+    if by_shoulder || bp.focus.current != Some(target) {
         bp.focus.redirect_direction(target);
     }
 }
@@ -1093,6 +1196,62 @@ impl SearchCardActivation {
 mod card_activation_tests {
     use super::*;
 
+    #[test]
+    fn w41_system_ime_claims_one_frame_and_commits_literal_unicode_only_once() {
+        use egui::{Event, ImeEvent};
+        let scope = SearchImeScope { visit: 10, account: 42, session: (1, 2), language: "japanese", edit_epoch: 1 };
+        let mut ime = SearchIme::default();
+        assert_eq!(ime.take(scope, 1, true, &mut vec![]), (String::new(), false));
+
+        let mut preedit = vec![Event::Ime(ImeEvent::Preedit {
+            text: "fixture".into(), active_range_chars: None,
+        })];
+        assert_eq!(ime.take(scope, 2, true, &mut preedit), (String::new(), true));
+        assert!(preedit.is_empty());
+        assert!(ime.preediting);
+        assert_eq!(ime.take(scope, 2, false, &mut vec![]), (String::new(), true));
+        assert!(ime.preediting); // a second egui pass cannot retire the editor
+        assert_eq!(ime.take(scope, 3, true, &mut vec![]), (String::new(), true));
+
+        let literal = format!("{}{}", "界\u{1f980}e\u{301}", "長い".repeat(400));
+        let text = format!("{literal}\n\u{2028}");
+        let mut committed = vec![Event::Ime(ImeEvent::Commit(text.clone()))];
+        assert_eq!(ime.take(scope, 4, true, &mut committed), (literal, true));
+        assert!(committed.is_empty());
+        assert_eq!(ime.take(scope, 4, true, &mut vec![Event::Ime(ImeEvent::Commit(text))]),
+            (String::new(), true));
+        let edited = SearchImeScope { edit_epoch: 2, ..scope };
+        assert_eq!(ime.take(edited, 5, true, &mut vec![]), (String::new(), true));
+        assert_eq!(ime.take(edited, 5, false, &mut vec![]), (String::new(), true));
+        assert_eq!(ime.take(edited, 6, true, &mut vec![]), (String::new(), false));
+    }
+
+    #[test]
+    fn w41_late_ime_commit_cannot_cross_the_search_owner_language_login_visit_or_edit() {
+        use egui::{Event, ImeEvent};
+        let old = SearchImeScope { visit: 5, account: 42, session: (1, 2), language: "english", edit_epoch: 1 };
+        for next in [
+            SearchImeScope { account: 43, ..old },
+            SearchImeScope { language: "schinese", ..old },
+            SearchImeScope { session: (1, 3), ..old },
+            SearchImeScope { visit: 6, ..old },
+            SearchImeScope { edit_epoch: 2, ..old },
+        ] {
+            let mut ime = SearchIme::default();
+            let mut preedit = vec![Event::Ime(ImeEvent::Preedit {
+                text: "fixture".into(), active_range_chars: None,
+            })];
+            assert!(ime.take(old, 1, true, &mut preedit).1);
+            // The context changed before the delayed commit, not in its frame.
+            assert!(ime.take(next, 2, true, &mut vec![]).1);
+            assert_eq!(ime.take(next, 3, true, &mut vec![Event::Ime(ImeEvent::Commit("old".into()))]),
+                (String::new(), true));
+            assert_eq!(ime.take(next, 4, true, &mut vec![Event::Ime(ImeEvent::Commit("今".into()))]),
+                ("今".into(), true));
+        }
+    }
+
+
     fn visit() -> Visit {
         let mut visit = Visit::default();
         visit.sync(Owner {
@@ -1335,6 +1494,7 @@ pub(in crate::bigpicture::screens) struct Entry {
     visit: Visit,
     ext: SearchTabExt,
     transitioned: bool,
+    editor_fenced: bool,
 }
 
 impl Entry {
@@ -1353,6 +1513,41 @@ impl Entry {
             bp.osk.reset_focus();
             bp.query_changed=f.now;
         }
+        let ctx = ui.ctx();
+        let composing = bp.osk.composing();
+        let owns_editor = !account_changed && !session_changed && !composing
+            && bp.page() == Page::Search && ui.is_enabled() && ctx.current_pass_index() == 0
+            && !ctx.will_discard() && crate::bigpicture::handoff::focused(ctx)
+            && !bp.in_game() && bp.menu.is_none() && bp.quick_access.is_none()
+            && bp.game_gear_menu.is_none() && !bp.cloud_conflict.is_open()
+            && !bp.activate_product.is_open() && !bp.pin_modal_open()
+            && !bp.launch_dialog && bp.shortcut_picker.is_none();
+        let ime_scope = SearchImeScope {
+            visit: bp.page_focus_epoch,
+            account: owner.account,
+            session: search_session(f),
+            language: owner.language,
+            edit_epoch: bp.query_changed.to_bits(),
+        };
+        let frame = ctx.cumulative_frame_nr();
+        let (committed, ime_fenced) = ctx.input_mut(|input| {
+            ext.ime.take(ime_scope, frame, owns_editor, &mut input.events)
+        });
+        if !committed.is_empty()
+            && crate::bigpicture::osk::insert_text_at_caret(
+                &mut bp.osk, &mut bp.query, &committed, None, false,
+            )
+        {
+            bp.submitted.clear();
+            bp.query_changed = f.now;
+            ctx.request_repaint();
+        }
+        if ime_fenced && !ext.ime.preediting {
+            // One fresh frame re-arms shortcuts after commit or cancel, even
+            // if the platform does not send another event.
+            ctx.request_repaint();
+        }
+        let editor_fenced = composing || ime_fenced;
         let (changed, return_from_result) = visit.sync(
             owner.clone(),
             bp.query.trim(),
@@ -1384,12 +1579,13 @@ impl Entry {
             visit,
             ext,
             transitioned: changed || return_from_result,
+            editor_fenced,
         }
     }
 
-    /// A query/Back transition cannot consume stale A, X or click inputs.
+    /// A query/Back transition or IME owns the old A, X and click edges.
     pub(in crate::bigpicture::screens) fn accepts_inputs(&self) -> bool {
-        !self.transitioned
+        !self.transitioned && !self.editor_fenced
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1428,13 +1624,14 @@ impl Entry {
             self.ext.tab = SearchTab::All;
             self.ext.grid_focus = None;
             self.visit.scope = Scope::All;
+            self.visit.clear_focus();
             self.transitioned = true;
             let _ = bp.focus.take_press();
             bp.focus.current = Some(if bp.search_osk_open { top_search_id() } else { tab_focus_id(SearchTab::All) });
             bp.focus.moved = true;
             ui.ctx().request_repaint();
         }
-        let browse = browse && !forced_switch;
+        let browse = browse && !forced_switch && !self.editor_fenced;
         let pill_counts = search_pill_counts(
             query_empty,
             || read_idle_counts(&self.owner, ui, f),
@@ -1462,7 +1659,9 @@ impl Entry {
             pos2(left, origin_y + 52.0 * s), vec2(content, 34.0 * s),
         );
         let pill_rects = re5_pill_layout(pill_bounds, pill_widths, s);
-        if !bp.search_osk_open {
+        if self.editor_fenced {
+            bp.preferred = Some(top_search_id());
+        } else if !bp.search_osk_open {
             bp.preferred = Some(tab_focus_id(self.ext.tab));
         }
 
@@ -1558,6 +1757,7 @@ impl Entry {
             // dislodge it (and A on the next frame would select it again).
             settle_switched_tab_focus(bp, next_tab, shoulder_tab.is_some());
             self.ext.grid_focus = None;
+            self.visit.clear_focus();
             // Paint the exiting tab once with its own original projection
             // and no body activation. Commit selection once, before save.
             if !outgoing {
@@ -1630,20 +1830,25 @@ impl Entry {
             // 3. Poll the exact typed Store query for live counts on every tab.
             let store_rows: Option<Projection<Vec<store::Item>>> =
                 if !query_empty {
-                    let fresh = self.visit.fresh_store_slot();
-                    let submitted = bp.submitted == query;
+                    let live_owner = owner(bp, f);
+                    let session = search_session(f);
+                    let poll = self.visit.store_poll(
+                        &live_owner, session, &query, epoch, &bp.submitted, self.editor_fenced,
+                    );
                     // Observe the existing provider poll; never dispatch a second QA request.
                     use crate::bigpicture::qa_state::{self, SearchStoreStage as Stage};
                     let mut stage = Stage::Unavailable;
                     let mut total = None;
                     let (polled, rows) = store_source(self.owner.can_read_store()
-                        && self.visit.session_current(search_session(f)) && self.owner == owner(bp,f), || {
+                        && self.visit.session_current(session) && self.owner == live_owner, || {
                         with_store(f.app, f.actions, |st, cx| {
-                            if !submitted {
-                                // One non-CJK letter never auto-submits. It is not an in-flight request.
+                            let Some(fresh) = poll else {
+                                // Neither an editor-owned edge nor an old submission
+                                // can advance the Store slot. Short explicit queries
+                                // are still issued once their live submission matches.
                                 if super::store_auto_query(&query) { stage = Stage::Debounce; }
                                 return (false, Projection::Loading);
-                            }
+                            };
                             let result = search_store(st, cx, &query, fresh);
                             let waiting_for_locale = result.is_none() && self.owner.country.is_none();
                             let (rows, server_total) = counted_store_projection(result, |id| st.shown(id));
@@ -2227,15 +2432,19 @@ fn re5_count_text(counts: [Option<usize>; 5]) -> [String; 5] {
 
 fn re5_pill_layout(bounds: Rect, widths: impl AsRef<[f32]>, s: f32) -> Vec<Rect> {
     let widths = widths.as_ref();
-    let gap = 8.0 * s;
-    let gap_total = widths.len().saturating_sub(1) as f32 * gap;
+    let gap_count = widths.len().saturating_sub(1) as f32;
+    let gap = (8.0 * s).min(bounds.width() / (2.0 * gap_count.max(1.0)));
+    let gap_total = gap_count * gap;
     let sum: f32 = widths.iter().sum();
     let fit = ((bounds.width() - gap_total) / sum.max(1.0)).clamp(0.0, 1.0);
     let mut x = bounds.center().x - (sum * fit + gap_total) * 0.5;
     widths.iter().map(|w| {
-        let rect = Rect::from_min_size(pos2(x, bounds.top()), vec2(*w * fit, 34.0 * s));
-        x = rect.right() + gap;
-        rect
+        // Full containment is also required for the visible hit receipt:
+        // fractional scale/rounding must not clip the trailing action.
+        let left = x.clamp(bounds.left(), bounds.right());
+        let right = (x + *w * fit).clamp(left, bounds.right());
+        x = right + gap;
+        Rect::from_min_max(pos2(left, bounds.top()), pos2(right, bounds.bottom()))
     }).collect()
 }
 
@@ -2252,13 +2461,18 @@ fn re5_paint_pill(p: &egui::Painter, rect: Rect, label: &str, count: &str, activ
     };
     p.rect_filled(rect, paint::radius(17.0 * s), bg);
     let font = w::font_bold(12.0 * s);
-    let cw = paint::text_width(p, count, font.clone());
-    let gap = 6.0 * s;
-    let lw = paint::text_width(p, label, font.clone())
-        .min((rect.width() - 24.0 * s - cw - gap).max(0.0));
+    let padding = (12.0 * s).min(rect.width() * 0.25);
+    let inner = rect.width() - 2.0 * padding;
+    let cw = paint::text_width(p, count, font.clone()).min(inner);
+    let gap = (6.0 * s).min((inner - cw) * 0.5);
+    let lw = paint::text_width(p, label, font.clone()).min(inner - cw - gap);
     let x = rect.center().x - (lw + gap + cw) * 0.5;
-    paint::line(p, pos2(x, rect.center().y), Align2::LEFT_CENTER, label, font.clone(), ink, lw.max(1.0));
-    paint::line(p, pos2(x + lw + gap, rect.center().y), Align2::LEFT_CENTER, count, font, RE5_STATUS_INK, cw + 2.0);
+    if lw >= 1.0 {
+        paint::line(p, pos2(x, rect.center().y), Align2::LEFT_CENTER, label, font.clone(), ink, lw);
+    }
+    if cw >= 1.0 {
+        paint::line(p, pos2(x + lw + gap, rect.center().y), Align2::LEFT_CENTER, count, font, RE5_STATUS_INK, cw + 2.0);
+    }
 }
 
 const SEARCH_GRID_COLUMNS: usize = 7;
@@ -2650,6 +2864,24 @@ mod tests {
         bp.focus.current=Some(tab_focus_id(SearchTab::Library));
         restore_search_result_focus(&mut bp,&visit);
         assert_eq!(bp.focus.current,Some(tab_focus_id(SearchTab::Library))); // user moved, do not steal focus
+    }
+
+    #[test]
+    fn w41_touch_tab_settles_on_the_clicked_control_and_pad_back_still_leaves_search() {
+        let mut bp = BigPicture::default();
+        let (mut visit, _) = w19_friend_visit(42);
+        bp.open(Page::Search, 1.0);
+        let old = FocusAnchor::Row(visit.key(Source::Store, 99));
+        visit.remember_focus(old);
+        bp.focus.current = Some(focus_id(old)); // concurrent focus on the outgoing view
+        let next = selected_search_tab(SearchTab::All, None, Some(SearchTab::Tools));
+        settle_switched_tab_focus(&mut bp, next, false);
+        visit.clear_focus();
+        assert_eq!(bp.focus.current, Some(tab_focus_id(SearchTab::Tools)));
+        assert_eq!(bp.preferred, bp.focus.current);
+        assert!(visit.focus_anchor().is_none());
+        bp.back(2.0);
+        assert_ne!(bp.page(), Page::Search);
     }
 
     #[test]
@@ -3091,6 +3323,24 @@ mod re5_search_geometry_tests {
             assert!((pills[0].top()/s-52.0).abs()<0.01);
             assert!((pills[4].bottom()/s-86.0).abs()<0.01);
             assert!(((pills[0].left()+pills[4].right())/2.0-bounds.center().x).abs()<0.01);
+        }
+    }
+
+    #[test]
+    fn w41_five_long_tabs_and_trailing_zero_stay_inside_the_hit_clip_at_100_to_150_percent() {
+        for s in [1.0, 1.25, 1.5] {
+            let bounds = Rect::from_min_size(pos2(38.23 * s, 52.0 * s), vec2(1277.5 * s, 34.0 * s));
+            let widths = [290.25 * s, 451.9 * s, 510.32 * s, 318.08 * s, 202.82 * s];
+            let pills = re5_pill_layout(bounds, widths, s);
+            assert_eq!(pills.len(), 5);
+            assert!(pills.iter().all(|rect| rect.is_positive() && bounds.contains_rect(*rect)));
+            assert!(pills.windows(2).all(|pair| pair[0].right() < pair[1].left()));
+            assert_eq!(&re5_count_text([Some(0); 5])[4], "0");
+            let grid = re5_grid_layout(bounds.left(), bounds.bottom() + 18.0 * s, 7, s);
+            let last = grid.cards.last().unwrap().container;
+            let footer_top = 702.0 * s;
+            let clip = Rect::from_min_max(bounds.left_top(), pos2(bounds.right(), footer_top));
+            assert!(clip.contains_rect(last));
         }
     }
 
