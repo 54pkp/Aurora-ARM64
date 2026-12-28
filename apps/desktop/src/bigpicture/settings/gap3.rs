@@ -873,7 +873,7 @@ pub(super) mod inventory {
 
     pub(in crate::bigpicture::settings) fn action<'a>(key: &str, label: &'a str) -> Option<(&'a str, &'static str)> {
         match key {
-            ADD => Some((label, t!("Add a controller"))),
+            ADD => Some((label, t!("Bluetooth settings"))),
             key if key.starts_with("ctrl-w13-device-") => Some((label, t!("Details"))),
             ADVANCED => Some((label, t!("Show advanced settings"))),
             _ => None,
