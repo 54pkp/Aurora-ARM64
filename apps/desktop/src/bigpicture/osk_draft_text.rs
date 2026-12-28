@@ -147,11 +147,13 @@ mod tests {
         let down = backspace(true, false);
         let up = backspace(false, false);
         let repeat = backspace(true, true);
-        assert_eq!(run(&mut state, &ctx, vec![down.clone(), preedit("ni"), up.clone()], true),
+        // Hold the key into the repeat frame; egui derives repeat from its key state.
+        assert_eq!(run(&mut state, &ctx, vec![down.clone(), preedit("ni")], true),
             (String::new(), true, Vec::new()));
         assert_eq!(run(&mut state, &ctx, vec![repeat, up.clone()], true),
             (String::new(), true, Vec::new()));
-        assert_eq!(run(&mut state, &ctx, vec![preedit(""), down.clone()], true),
+        // The ending frame owns both edges; the following press is genuinely fresh.
+        assert_eq!(run(&mut state, &ctx, vec![preedit(""), down.clone(), up.clone()], true),
             (String::new(), true, Vec::new()));
         assert_eq!(run(&mut state, &ctx, vec![down.clone(), up.clone()], true),
             (String::new(), false, vec![down, up]));
@@ -163,7 +165,7 @@ mod tests {
         let mut state = DraftTextInput::default();
         assert_eq!(run(&mut state, &ctx, vec![preedit("shi")], true), (String::new(), true, Vec::new()));
         let disabled = Event::Ime(ImeEvent::Disabled);
-        assert_eq!(run(&mut state, &ctx, vec![disabled, enter(), enter_up(), backspace(true, false)], true),
+        assert_eq!(run(&mut state, &ctx, vec![disabled, enter(), enter_up(), backspace(true, false), backspace(false, false)], true),
             (String::new(), true, Vec::new()));
         let fresh = vec![enter(), backspace(true, false)];
         assert_eq!(run(&mut state, &ctx, fresh.clone(), true), (String::new(), false, fresh));
@@ -175,9 +177,9 @@ mod tests {
         let mut state = DraftTextInput::default();
         let joined = "\u{1f469}\u{200d}\u{1f4bb}";
         assert_eq!(run(&mut state, &ctx, vec![preedit("ni")], true), (String::new(), true, Vec::new()));
-        assert_eq!(run(&mut state, &ctx, vec![Event::Ime(ImeEvent::Commit("你".into())), enter()], false),
+        assert_eq!(run(&mut state, &ctx, vec![Event::Ime(ImeEvent::Commit("你".into())), enter(), enter_up()], false),
             (String::new(), true, Vec::new()));
-        assert_eq!(run(&mut state, &ctx, vec![Event::Ime(ImeEvent::Commit(joined.into())), enter()], true),
+        assert_eq!(run(&mut state, &ctx, vec![Event::Ime(ImeEvent::Commit(joined.into())), enter(), enter_up()], true),
             (joined.into(), true, Vec::new()));
         assert_eq!(run(&mut state, &ctx, vec![enter()], true), (String::new(), false, vec![enter()]));
     }
