@@ -1370,7 +1370,9 @@ mod w09_st04_scale_tests {
 
         sc_scale_01_seed_preview(&ctx, DISPLAY, ScaleFocusOwner::Auto, edit);
         for _ in 0..2 {
-            let _ = ctx.run(egui::RawInput::default(), |_| {});
+            let mut output = ctx.run_ui(egui::RawInput::default(), |_| {});
+            // No renderer is attached to this synthetic frame.
+            output.textures_delta.clear();
         }
         assert!(scale_preview(&ctx, DISPLAY).is_none());
         assert!(refresh_scale_preview(&ctx, DISPLAY, true).is_none());
