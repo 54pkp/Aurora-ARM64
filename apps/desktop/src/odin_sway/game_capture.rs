@@ -182,6 +182,13 @@ impl Worker {
         self.observed.lock().ok()?.as_ref().filter(|m| m.at.elapsed() <= LEASE).map(|m| m.scope.clone())
     }
     pub(super) fn cancel(&self) { self.live.store(false, Ordering::Release); }
+    pub(super) fn cancel_for_resolution_change(&self,pid:u32,birth:u64)->bool {
+        let Ok(observed)=self.observed.lock() else { self.cancel();return true; };
+        if observed.as_ref().is_some_and(|o|o.candidate.scene.view.pid!=pid || o.candidate.scene.started!=birth) {
+            return false; // unrelated or replaced process; never cancel its lease
+        }
+        self.cancel(); true
+    }
     fn binding(&self, scope: &RecordingScope) -> io::Result<CaptureBinding> {
         if !self.live() { return Err(invalid()); }
         let observed = self.observed.lock().map_err(|_| invalid())?;
@@ -242,7 +249,10 @@ pub(crate) struct GameFrames {
     audio_consumed: bool,
 }
 impl GameFrames {
-    pub(crate) fn is_live(&self) -> bool { self.binding.is_live() }
+    pub(crate) fn is_live(&self) -> bool {
+        if self.binding.is_current() { true }
+        else { self.cancel(); false }
+    }
     pub(crate) fn cancel(&self) { self.binding.live.store(false, Ordering::Release); }
 
     /// Redeem only on the exact current immutable frame selected to start
@@ -273,11 +283,13 @@ impl GameFrames {
     pub(crate) fn next_frame(&mut self, timeout: Duration) -> io::Result<Option<GameFrame>> {
         let end = Instant::now().checked_add(timeout).ok_or_else(invalid)?;
         loop {
-            if !self.is_live() { return Err(invalid()); }
+            if !self.is_live() { self.cancel(); return Err(invalid()); }
             let remaining = end.saturating_duration_since(Instant::now());
             match self.frames.recv_timeout(remaining.min(TICK)) {
                 Ok(frame) if self.is_live() && Arc::ptr_eq(&frame.live, &self.binding.live)
-                    && frame.epoch == self.binding.eligible.epoch => {
+                    && frame.epoch == self.binding.eligible.epoch
+                    && frame.width == self.binding.eligible.width && frame.height == self.binding.eligible.height
+                    && frame_size(frame.width,frame.height,frame.stride,frame.format).is_some() => {
                     self.delivered = Some(frame.identity());
                     return Ok(Some(frame));
                 }
@@ -428,7 +440,7 @@ impl Work {
     fn run(&self) -> io::Result<()> {
         let rt = Builder::new_current_thread().enable_io().enable_time().build()?;
         let peer = ManagedPeer::current().ok_or_else(invalid)?;
-        let candidate = Arc::new(rt.block_on(recording_scope::inspect(self.key, &peer)).ok_or_else(invalid)?);
+        let candidate = Arc::new(rt.block_on(recording_scope::inspect_capture(self.key, &peer)).ok_or_else(invalid)?);
         let scope = RecordingScope { account: self.key.owner, app_id: self.key.app,
             session: self.key.launch, output: candidate.scene.output.clone() };
         let socket = rt.block_on(peer.connect_display()).ok_or_else(invalid)?;
@@ -455,7 +467,7 @@ impl Work {
         }
         let eligible = s.eligible.ok_or_else(invalid)?;
         let same = |next: Option<VerifiedCandidate>| next.as_ref() == Some(candidate.as_ref());
-        if !same(rt.block_on(recording_scope::inspect(self.key, &peer))) { return Err(invalid()); }
+        if !same(rt.block_on(recording_scope::inspect_capture(self.key, &peer))) { return Err(invalid()); }
         pump(&conn, &mut queue, &mut s)?;
         let mut next = Instant::now();
         let mut frames = None;
@@ -463,7 +475,7 @@ impl Work {
         while is_live(&self.live, &self.heartbeat) {
             pump(&conn, &mut queue, &mut s)?;
             if Instant::now() >= next {
-                if !same(rt.block_on(recording_scope::inspect(self.key, &peer))) { return Err(invalid()); }
+                if !same(rt.block_on(recording_scope::inspect_capture(self.key, &peer))) { return Err(invalid()); }
                 pump(&conn, &mut queue, &mut s)?;
                 if !is_live(&self.live, &self.heartbeat) { break; }
                 let now = Instant::now();
@@ -477,7 +489,7 @@ impl Work {
                 if !is_live(&self.live, &self.heartbeat) { break; }
                 match command {
                     Command::Start { epoch, frames: tx } if !s.active && epoch == eligible.epoch => {
-                        if !same(rt.block_on(recording_scope::inspect(self.key, &peer))) { return Err(invalid()); }
+                        if !same(rt.block_on(recording_scope::inspect_capture(self.key, &peer))) { return Err(invalid()); }
                         pump(&conn, &mut queue, &mut s)?;
                         if !is_live(&self.live, &self.heartbeat) { break; }
                         let (hi, lo) = pair(epoch);
@@ -500,6 +512,15 @@ impl Work {
                 pump(&conn, &mut queue, &mut s)?;
                 if !is_live(&self.live, &self.heartbeat) { break; }
                 if start_deadline.is_some_and(|end| Instant::now() >= end) { return Err(invalid()); }
+                // Do not export a pending immutable descriptor with an
+                // expired/superseded geometry observation, even while the
+                // UI heartbeat is live. This is a local lock check, not IPC
+                // per frame; the private producer still validates each commit.
+                if !self.observed.lock().is_ok_and(|sample|sample.as_ref().is_some_and(|o|
+                    o.at.elapsed()<=LEASE && o.scope==scope && o.eligible==eligible
+                        && Arc::ptr_eq(&o.candidate,&candidate) && o.candidate.geometry.is_some())) {
+                    return Err(invalid());
+                }
                 let frame = GameFrame { epoch: m.epoch, seq: m.seq, commit: m.commit,
                     pts_ns: m.pts_ns, width: m.width, height: m.height, stride: m.stride,
                     format: m.format, file,
@@ -586,6 +607,30 @@ mod tests {
         assert!(s.eligible.is_none());
         assert!(!live.load(Ordering::Acquire));
     }
+    #[test]
+    fn w41_capture_live_heartbeat_does_not_extend_retired_observation() {
+        let (worker,scope)=fixture_worker();
+        let (_tx,rx)=mpsc::sync_channel(1);
+        let mut frames=GameFrames { binding:worker.binding(&scope).unwrap(),frames:rx,delivered:None,audio_consumed:false };
+        assert!(frames.is_live());
+        let now=Instant::now();
+        worker.observed.lock().unwrap().as_mut().unwrap().at=now.checked_sub(LEASE+TICK).unwrap();
+        worker.touch();
+        assert!(worker.live());
+        assert!(!frames.is_live());
+        worker.observed.lock().unwrap().as_mut().unwrap().at=Instant::now();
+        assert!(!frames.is_live());
+        assert!(frames.next_frame(TICK).is_err());
+        assert!(!worker.live());
+        let (worker,scope)=fixture_worker();
+        let (_tx,rx)=mpsc::sync_channel(1);
+        let frames=GameFrames { binding:worker.binding(&scope).unwrap(),frames:rx,delivered:None,audio_consumed:false };
+        assert!(!worker.cancel_for_resolution_change(20,56));
+        assert!(frames.is_live());
+        assert!(worker.cancel_for_resolution_change(20,55));
+        assert!(!frames.is_live());
+    }
+
     fn fixture_worker() -> (Worker, RecordingScope) {
         use crate::{odin_sway::focus::{RecordingCandidate, View},
             bigpicture::system::recording_audio::GamePlaybackOwner};
@@ -598,6 +643,7 @@ mod tests {
             scene: RecordingCandidate { view: View {id: 9, pid: 20}, started: 55,
                 output: scope.output.clone(), mode: (640, 480, Some(60_000)), workspace: 2 },
             playback_owner: GamePlaybackOwner::new(20, 55, "/app-aurora-game7-10.scope/nested".into()).unwrap(),
+            geometry: Some(recording_scope::GeometryWitness::synthetic()),
         });
         let observed = Arc::new(Mutex::new(Some(Observation { scope: scope.clone(),
             eligible: Eligible::new(m.epoch, m.width, m.height).unwrap(), candidate, at: now })));

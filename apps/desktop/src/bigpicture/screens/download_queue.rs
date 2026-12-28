@@ -9,6 +9,182 @@ use model::{DownloadStatus, SteamId};
 use client::download::held::{CancelTarget as Target, Queue as HeldQueue};
 use client::download::{TransferActivity, TransferPause, TransferReadback};
 
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+use crate::builtin::downloads::{DownloadSettings, NativeTransfer, PreferenceRequest};
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+use client::download::{LocalClockTime, ScheduleWindow, ThrottlePolicy};
+
+/// The legend is display-only. Use the same native worker leased to the hero
+/// and do not substitute a raw AppID, which survives job and login changes.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn throttle_legend_job_matches(
+    scope: (SteamId, u64), worker: Option<(AppId, u64)>, painted_app: AppId, job: &NativeTransfer,
+) -> bool {
+    scope.0 != 0 && scope.1 != 0 && painted_app != 0 && job.job != 0
+        && (job.owner, job.login_epoch, job.app) == (scope.0, scope.1, painted_app)
+        && worker == Some((job.app, job.job))
+}
+
+/// A global publication by itself lacks an account; a stored preference or
+/// worker ack by itself does not prove the effective published policy.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn confirmed_throttle_bytes(
+    settings: &DownloadSettings, limits: PreferenceRequest, local_matches: bool,
+    published: ThrottlePolicy, minute_of_day: impl FnOnce() -> Option<u16>,
+) -> Option<u64> {
+    if limits != PreferenceRequest::WorkerReadback || !local_matches || !settings.limit_bandwidth
+        || published.limit_kib_per_sec != settings.limit_kbps
+    {
+        return None;
+    }
+    let bytes_per_sec = published.cap_bytes_per_sec()?;
+    let window = if settings.schedule {
+        let (from, to) = (settings.schedule_from, settings.schedule_to);
+        // Equal/invalid hours represent a closed setting in the provider, not
+        // the full-day sentinel that the standalone window type accepts.
+        if from >= 24 || to >= 24 || from == to {
+            return None;
+        }
+        Some(ScheduleWindow::from_hours(from, to))
+    } else {
+        None
+    };
+    if published.allowed_window != window {
+        return None;
+    }
+    if let Some(window) = window {
+        let minute = minute_of_day().filter(|&minute| minute < 24 * 60)?;
+        let local = LocalClockTime::new((minute / 60) as u8, (minute % 60) as u8);
+        // This governs the caption only, not admission, or the bandwidth of an
+        // already-admitted/manual transfer outside its configured hours.
+        if !window.contains(local) {
+            return None;
+        }
+    }
+    Some(bytes_per_sec)
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn throttle_rate_text(bytes_per_sec: u64, show_bits: bool) -> String {
+    if show_bits {
+        format!("{:.1} Mbps", bytes_per_sec as f64 * 8.0 / 1_000_000.0)
+    } else {
+        // The verified cap is an integral number of KiB/s, never decimal KB/s.
+        format!("{} KiB/s", bytes_per_sec / 1024)
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(super) fn published_throttle_rate(
+    downloads: &crate::builtin::downloads::Downloads, state: &client::State,
+    painted_app: AppId, job: &NativeTransfer,
+) -> Option<String> {
+    if !throttle_legend_job_matches((state.steam_id, state.launch_epoch), state.held.worker(), painted_app, job) {
+        return None;
+    }
+    let published = client::download::active_throttle_policy();
+    published.cap_bytes_per_sec()?;
+    let settings = downloads.tv_settings();
+    // This existing receipt projection rejects offline/demo, replaced owner or
+    // login epoch, displaced request IDs, expired attempts and differing values.
+    let (_, limits, local_matches) = downloads.tv_preference_readout(state);
+    let bytes_per_sec = confirmed_throttle_bytes(&settings, limits, local_matches, published, || {
+        let (hm, _) = crate::bigpicture::system::local_clock_hm();
+        crate::bigpicture::system::parse_hm_to_minute_of_day(&hm)
+    })?;
+    Some(throttle_rate_text(bytes_per_sec, settings.show_bits))
+}
+
+#[cfg(test)]
+mod throttle_legend_tests {
+    use super::*;
+
+    fn enabled() -> (DownloadSettings, ThrottlePolicy) {
+        let settings = DownloadSettings { limit_bandwidth: true, limit_kbps: 1_000, ..Default::default() };
+        let policy = ThrottlePolicy { limit_bandwidth: true, limit_kib_per_sec: 1_000, ..Default::default() };
+        (settings, policy)
+    }
+
+    #[test]
+    fn w42_throttle_legend_needs_an_enabled_positive_matching_publication() {
+        let (mut settings, enabled) = enabled();
+        let readback = PreferenceRequest::WorkerReadback;
+        assert_eq!(confirmed_throttle_bytes(&settings, readback, true, enabled, || None), Some(1_024_000));
+        assert_eq!(confirmed_throttle_bytes(&settings, readback, false, enabled, || None), None);
+        for bad in [
+            ThrottlePolicy { limit_bandwidth: false, ..enabled },
+            ThrottlePolicy { limit_kib_per_sec: 0, ..enabled },
+            ThrottlePolicy { limit_kib_per_sec: 2_000, ..enabled },
+        ] {
+            assert_eq!(confirmed_throttle_bytes(&settings, readback, true, bad, || None), None);
+        }
+        settings.limit_bandwidth = false;
+        assert_eq!(settings.limit_kbps, 1_000);
+        assert_eq!(confirmed_throttle_bytes(&settings, readback, true, enabled, || None), None);
+    }
+
+    #[test]
+    fn w42_throttle_legend_uses_published_overnight_window_and_fails_closed() {
+        let (mut settings, mut policy) = enabled();
+        (settings.schedule, settings.schedule_from, settings.schedule_to) = (true, 23, 7);
+        policy.allowed_window = Some(ScheduleWindow::from_hours(23, 7));
+        let readback = PreferenceRequest::WorkerReadback;
+        for (time, visible) in [
+            (Some(22 * 60 + 59), false), (Some(23 * 60), true), (Some(0), true),
+            (Some(6 * 60 + 59), true), (Some(7 * 60), false), (None, false), (Some(1440), false),
+        ] {
+            assert_eq!(confirmed_throttle_bytes(&settings, readback, true, policy, || time).is_some(), visible);
+        }
+        let stale_window = ThrottlePolicy { allowed_window: Some(ScheduleWindow::from_hours(23, 8)), ..policy };
+        assert_eq!(confirmed_throttle_bytes(&settings, readback, true, stale_window, || Some(0)), None);
+        (settings.schedule_from, settings.schedule_to) = (7, 7);
+        policy.allowed_window = None;
+        assert_eq!(confirmed_throttle_bytes(&settings, readback, true, policy, || Some(0)), None);
+        settings.schedule_to = 24;
+        assert_eq!(confirmed_throttle_bytes(&settings, readback, true, policy, || Some(0)), None);
+    }
+
+    #[test]
+    fn w42_throttle_legend_hides_until_the_current_limit_readback() {
+        use PreferenceRequest::*;
+        let (settings, policy) = enabled();
+        // The producer rejects late, superseded and wrong-account request IDs
+        // before surfacing WorkerReadback; rendering must not bypass it.
+        for status in [LocalOnly, AttemptedUnconfirmed, DeliveryFailed, WorkerPending,
+            WorkerDifferent, WorkerRejected, ReceiptExpired]
+        {
+            assert_eq!(confirmed_throttle_bytes(&settings, status, true, policy, || None), None);
+        }
+        assert_eq!(confirmed_throttle_bytes(&settings, WorkerReadback, true, policy, || None), Some(1_024_000));
+    }
+
+    #[test]
+    fn w42_throttle_legend_does_not_reuse_job_after_account_or_login_switch() {
+        let job = NativeTransfer {
+            owner: 71, login_epoch: 5, app: 30, job: 19,
+            metrics: client::download::transfer_readback(&DownloadStatus::default(), true, None),
+            cancellable: false, pausable: false, resumable: false,
+        };
+        let worker = Some((30, 19));
+        assert!(throttle_legend_job_matches((71, 5), worker, 30, &job));
+        assert!(!throttle_legend_job_matches((72, 5), worker, 30, &job));
+        assert!(!throttle_legend_job_matches((71, 6), worker, 30, &job));
+        assert!(!throttle_legend_job_matches((71, 5), Some((30, 20)), 30, &job));
+        assert!(!throttle_legend_job_matches((71, 5), worker, 31, &job));
+        assert!(!throttle_legend_job_matches((71, 5), None, 30, &job));
+        assert!(!throttle_legend_job_matches((71, 0), worker, 30, &job));
+        assert!(!throttle_legend_job_matches((71, 5), Some((30, 0)), 30, &NativeTransfer { job: 0, ..job }));
+    }
+
+    #[test]
+    fn w42_throttle_legend_keeps_kib_and_decimal_megabits_distinct() {
+        assert_eq!(throttle_rate_text(1_024_000, false), "1000 KiB/s");
+        assert_eq!(throttle_rate_text(1_024_000, true), "8.2 Mbps");
+        assert_eq!(throttle_rate_text(102_400_000, false), "100000 KiB/s");
+        assert_eq!(throttle_rate_text(102_400_000, true), "819.2 Mbps");
+    }
+}
+
 fn held_pause(held: &HeldQueue, id: AppId) -> Option<TransferPause> {
     match (held.paused_for_game(id), held.paused.as_ref().is_some_and(|(app, _)| *app == id)) {
         (true, false) => Some(TransferPause::Gameplay),
