@@ -905,6 +905,7 @@ struct View {
     selected_back_only: bool,
     exact_gyro_instance: bool,
     details: Option<details::Tracking>,
+    detail_visit: Option<super::controller::DeviceDetailTestVisit>,
     retired: bool,
 }
 
@@ -965,6 +966,12 @@ impl View {
 
     fn resolve<'a>(&self, initial: &Device, pads: &'a [DetectedController]) -> Option<(&'a DetectedController, bool)> {
         if self.disconnected { return None; }
+        if let Some(visit) = &self.detail_visit {
+            // The detail card is a physical visit, not a generic observer that
+            // can follow a replacement Odin composite or reusable input slot.
+            return visit.resolve(pads, client::ActionSetSummary::input_action_device_generation)
+                .map(|pad| (pad, false));
+        }
         let bound = self.bound.as_deref().unwrap_or(initial);
         let transport_matches = |pad: &DetectedController| self.transport.is_none_or(|kind| kind == pad.connection);
         let mut same = pads.iter().filter(|p| !is_sysfs(p.backend) && p.id.trim() == bound.id.trim());
@@ -1094,6 +1101,7 @@ impl View {
         } else if !chosen_id.is_empty()
             && match_count == 0
             && !self.exact_gyro_instance
+            && self.detail_visit.is_none()
             && !self.stale
             && self.live.is_none()
             && !self.disconnected
@@ -1198,6 +1206,7 @@ impl Test {
         swap: bool,
         rt: &tokio::runtime::Handle,
         origin: TestOrigin,
+        detail_visit: Option<super::controller::DeviceDetailTestVisit>,
     ) -> Self {
         let read_only = origin.read_only();
         let address = ProbeAddress { pad: pad.clone(), transport };
@@ -1208,6 +1217,7 @@ impl Test {
         }
         let shared = Arc::new(Mutex::new(View { transport: Some(transport), selected_back_only: read_only,
             details: (origin == TestOrigin::CalibrationReadOnly).then(details::Tracking::default),
+            detail_visit,
             last_probe: tally.last, pulse_requested: tally.last.is_some(), probe_count: tally.count,
             probe_interval_ms: tally.interval_ms, ..View::default() }));
         let data = shared.clone();
@@ -1372,16 +1382,41 @@ pub(super) struct TestRequest {
     display_name: String,
     row_id: Id,
     origin: TestOrigin,
+    detail_visit: Option<super::controller::DeviceDetailTestVisit>,
 }
 
 impl TestRequest {
+    pub(super) fn for_detail(item: &DetectedController, visit: super::controller::DeviceDetailTestVisit) -> Self {
+        Self::for_pad(item, TestOrigin::CalibrationReadOnly, Some(visit))
+    }
+
+    fn for_pad(
+        item: &DetectedController, origin: TestOrigin,
+        detail_visit: Option<super::controller::DeviceDetailTestVisit>,
+    ) -> Self {
+        let key = test_input_key(item);
+        Self {
+            pad: Device::from(item),
+            transport: item.connection,
+            display_name: controller_label(item),
+            row_id: Id::unique(("bp-set-row", CONTROLLER, key.as_str())),
+            origin,
+            detail_visit,
+        }
+    }
+
     pub(super) fn display_name(&self) -> &str {
         &self.display_name
     }
 }
 
+fn test_input_key(item: &DetectedController) -> String {
+    format!("ctrl-test-{}", item.id.trim())
+}
+
 fn activate_with(
     bp: &mut BigPicture,
+    ctx: &Context,
     request: TestRequest,
     current: impl FnOnce() -> DetectionSnapshot,
     begin: impl FnOnce(TestRequest) -> Test,
@@ -1390,19 +1425,30 @@ fn activate_with(
     if bp.playback != Playback::Idle || bp.in_game() || bp.settings.input_test.is_some()
         || bp.page() != Page::Settings || bp.settings.section != CONTROLLER
         || bp.menu.is_some() || bp.quick_access.is_some() || bp.launch_dialog
-        || !request.origin.allows_panel(current_controller_panel(bp))
+        || !match request.detail_visit.as_ref() {
+            Some(visit) => request.origin == TestOrigin::CalibrationReadOnly && visit.matches_host(bp, ctx),
+            None => request.origin.allows_panel(current_controller_panel(bp)),
+        }
     {
         return false;
     }
     // The cached visible row can outlive the actual connection. Use the same
     // exact latest-snapshot identity guard before opening the existing reader.
     let snapshot = current();
-    if !request.pad.available(&snapshot.controllers)
+    let exact = request.detail_visit.as_ref().is_none_or(|visit| {
+        visit.resolve(&snapshot.controllers, client::ActionSetSummary::input_action_device_generation)
+            .is_some_and(|pad| request.pad.matches(pad) && pad.connection == request.transport)
+    });
+    if !exact || !request.pad.available(&snapshot.controllers)
         || !snapshot.controllers.iter().any(|p| request.pad.matches(p) && p.connection == request.transport)
         || (request.origin == TestOrigin::WizardGyro &&
         !wizard_gyro_device(&snapshot, configured_global_target()).is_ok_and(|p| request.pad.matches(p))) {
         bp.settings.controller_cache = None;
-        focus_refresh(bp);
+        if let Some(visit) = &request.detail_visit {
+            visit.restore_focus(bp, ctx, true);
+        } else {
+            focus_refresh(bp);
+        }
         return true;
     }
     let row_id = request.row_id;
@@ -1418,9 +1464,9 @@ pub(super) fn activate(
     bp: &mut BigPicture, request: TestRequest, ctx: &Context,
     swap: bool, rt: &tokio::runtime::Handle,
 ) {
-    if activate_with(bp, request, client::poll_controllers, |request| {
+    if activate_with(bp, ctx, request, client::poll_controllers, |request| {
         Test::begin(request.pad, request.transport, request.display_name, ctx, swap, rt,
-            request.origin)
+            request.origin, request.detail_visit)
     }) {
         ctx.request_repaint();
     }
@@ -1446,14 +1492,8 @@ pub(super) fn device_rows(
                     value: (if is_sysfs(item.backend) { t!("No permissions") } else { t!("Input unavailable") }).into(),
                 };
             }
-            let key = format!("ctrl-test-{}", item.id.trim());
-            let request = TestRequest {
-                pad: Device::from(item),
-                transport: item.connection,
-                display_name: display_name.clone(),
-                row_id: Id::unique(("bp-set-row", CONTROLLER, key.as_str())),
-                origin,
-            };
+            let key = test_input_key(item);
+            let request = TestRequest::for_pad(item, origin, None);
             Row::Button {
                 key,
                 icon: icons::CONTROLLER,
@@ -1820,7 +1860,7 @@ fn input_test_at_with_clock(
     {
         let lost = bp.settings.input_test.as_ref().is_some_and(|test| {
             let view = test.shared.lock().unwrap_or_else(|e| e.into_inner());
-            view.disconnected || view.live.is_none()
+            view.detail_visit.is_none() && (view.disconnected || view.live.is_none())
         });
         if lost && bp.page() == Page::Settings && bp.settings.section == CONTROLLER {
             focus_refresh(bp);
@@ -1831,20 +1871,30 @@ fn input_test_at_with_clock(
 
     let calibration_panel = current_controller_panel(bp) == Some(super::controller_wizard::Panel::Tests)
         && !bp.is_surface_pin_restricted(crate::bigpicture::system::family_pin::RestrictedSurface::Settings);
-    let test = bp.settings.input_test.as_mut().unwrap();
     let (view, pad_probe, pad_back, observation_now) = {
+        let test = bp.settings.input_test.as_ref().unwrap();
         let mut reader = test.shared.lock().unwrap_or_else(|e| e.into_inner());
+        // A publication may arrive after the frame's action clock. Sample its
+        // clock inside this acquisition and do not draw an expired generation
+        // even when no controller observation has woken the reader yet.
+        let observed_at = observation_clock();
+        if !reader.disconnected && reader.detail_visit.as_ref().is_some_and(|visit| {
+            !visit.matches_generation(&test.pad.id, client::ActionSetSummary::input_action_device_generation)
+        }) {
+            reader.ingest_pads(&test.pad, &[], swap, observed_at);
+        }
         let edge = std::mem::take(&mut reader.probe_key_edge);
         let back = std::mem::take(&mut reader.motion_back);
-        // A publication may arrive after the frame's action clock but
-        // before we clone the locked reader. Test the snapshot against an
-        // observation clock taken *inside* this same acquisition.
-        (reader.clone(), edge, back, observation_clock())
+        (reader.clone(), edge, back, observed_at)
     };
-    if view.details.is_some() && !calibration_panel {
+    let details_host_live = view.detail_visit.as_ref().map_or(calibration_panel, |visit| {
+        visit.matches_host(bp, ui.ctx())
+    });
+    if view.details.is_some() && !details_host_live {
         finish_input_test(bp, ui);
         return true;
     }
+    let test = bp.settings.input_test.as_mut().unwrap();
     if let Some(bound) = &view.bound && test.pad.id != bound.id {
         test.pad.id.clone_from(&bound.id);
         test.pad.has_gyro = bound.has_gyro;
@@ -2022,7 +2072,9 @@ fn input_test_at_with_clock(
             view.disconnected || view.live.is_none(), now)
     };
     if ready {
-        if lost {
+        if let Some(visit) = &view.detail_visit {
+            visit.restore_focus(bp, ui.ctx(), lost);
+        } else if lost {
             focus_refresh(bp);
         }
         finish_input_test(bp, ui);
