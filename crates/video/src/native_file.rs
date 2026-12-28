@@ -38,11 +38,18 @@ pub(crate) struct SelectionBounds {
 }
 
 impl SelectionBounds {
+    #[cfg(test)]
     fn new(start_secs: u32, end_secs: u32) -> Option<Self> {
-        (start_secs < end_secs).then_some(Self {
-            start_us: i64::from(start_secs) * 1_000_000,
-            end_us: i64::from(end_secs) * 1_000_000,
-        })
+        Self::new_ms(u64::from(start_secs) * 1_000, u64::from(end_secs) * 1_000)
+    }
+
+    fn new_ms(start_ms: u64, end_ms: u64) -> Option<Self> {
+        if start_ms >= end_ms { return None; }
+        // Decode clocks and PCM clipping already use integer microseconds.
+        // Reject overflow rather than round or saturate the authorized end.
+        let start_us = i64::try_from(start_ms).ok()?.checked_mul(1_000)?;
+        let end_us = i64::try_from(end_ms).ok()?.checked_mul(1_000)?;
+        Some(Self { start_us, end_us })
     }
     fn contains_seconds(self, seconds: f64) -> bool {
         seconds.is_finite() && seconds >= self.start_us as f64 / 1e6
@@ -101,8 +108,14 @@ impl LocalFile {
 
     /// Bind immutable selection bounds, not permission to play sound. The
     /// caller must still submit a current verified frame and request audio.
-    pub fn with_selection_bounds(mut self, start_secs: u32, end_secs: u32) -> Result<Self, &'static str> {
-        self.selection = Some(SelectionBounds::new(start_secs, end_secs).ok_or("Invalid local selection")?);
+    pub fn with_selection_bounds(self, start_secs: u32, end_secs: u32) -> Result<Self, &'static str> {
+        self.with_selection_bounds_ms(u64::from(start_secs) * 1_000, u64::from(end_secs) * 1_000)
+    }
+
+    /// Exact half-open [start,end) milliseconds. This sets only the immutable
+    /// decode selection, never the independent audio/replay permission.
+    pub fn with_selection_bounds_ms(mut self, start_ms: u64, end_ms: u64) -> Result<Self, &'static str> {
+        self.selection = Some(SelectionBounds::new_ms(start_ms, end_ms).ok_or("Invalid local selection")?);
         Ok(self)
     }
 }
@@ -473,6 +486,23 @@ fn load_file(sh: &Arc<Shared>, source: LocalFile) -> Result<(), String> {
 #[cfg(test)]
 mod selection_contract {
     use super::*;
+
+    #[test]
+    fn w41_local_selection_milliseconds_are_exact_and_half_open() {
+        let bounds = SelectionBounds::new_ms(3_001, 3_002).unwrap();
+        assert_eq!((bounds.start_us, bounds.end_us), (3_001_000, 3_002_000));
+        assert!(bounds.contains_seconds(3.001));
+        assert!(bounds.contains_seconds(3.001_999));
+        assert!(!bounds.contains_seconds(3.000_999));
+        assert!(!bounds.contains_seconds(3.002));
+        assert!(!bounds.contains_seconds(f64::INFINITY));
+        assert!(!bounds.contains_seconds(f64::NAN));
+        assert_eq!(SelectionBounds::new(3, 8), SelectionBounds::new_ms(3_000, 8_000));
+        assert!(SelectionBounds::new_ms(3, 3).is_none());
+        assert!(SelectionBounds::new_ms(4, 3).is_none());
+        assert!(SelectionBounds::new_ms(0, u64::MAX).is_none());
+        assert!(SelectionBounds::new_ms(0, i64::MAX as u64 / 1_000 + 1).is_none());
+    }
 
     #[test]
     fn bounded_audio_permit_is_explicit_epoch_local_and_revocable() {
