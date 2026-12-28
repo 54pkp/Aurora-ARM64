@@ -939,12 +939,14 @@ fn home_top_controls_keep_known_positions_and_reserve_live_status_space() {
 
 /// Pure painter for the SteamOS `40px` Top Bar.
 /// Uncovered Controller Overview: the stock title starts 38 CSS px into the
-/// left slot. Preserve a bounded amount of space for the actual label in a
-/// compressed bar, and never let even a localized glyph overhang the cluster.
+/// left slot. Yield the inset only when needed for readable title ink in a
+/// compressed bar; the right boundary still belongs to the actual left cell.
 fn controller_title_text_cell(slot: Rect, s: f32) -> Option<Rect> {
     if !slot.is_positive() || !primitives::rect_is_finite(slot) { return None; }
-    let leading = (38.0 * s).min(slot.width() * 0.32);
     let trailing = (8.0 * s).min(slot.width() * 0.10);
+    // Reserve two ems when possible: a full-width glyph and room for elision.
+    let min_ink_width = (32.0 * s).max(1.0);
+    let leading = (38.0 * s).min((slot.width() - trailing - min_ink_width).max(0.0));
     let cell = Rect::from_min_max(
         pos2(slot.left() + leading, slot.top()),
         pos2(slot.right() - trailing, slot.bottom()),

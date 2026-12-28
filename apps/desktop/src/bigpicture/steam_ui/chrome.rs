@@ -3847,6 +3847,22 @@ mod tests {
     }
 
     #[test]
+    fn w48_controller_title_preserves_stock_inset_until_ink_needs_space() {
+        let slot = |width| Rect::from_min_size(pos2(11.0, 7.0), vec2(width, 60.0));
+        let scale = 1.5;
+        let room = controller_title_text_cell(slot(147.5), scale).unwrap();
+        assert_eq!(room.left(), 68.0); // 11 origin + 38 CSS px at 150%.
+        assert_eq!(room.right(), 146.5);
+
+        let crowded = controller_title_text_cell(slot(80.0), scale).unwrap();
+        assert_eq!(crowded.left(), 35.0);
+        assert_eq!(crowded.width(), 48.0);
+        let very_narrow = controller_title_text_cell(slot(40.0), scale).unwrap();
+        assert_eq!(very_narrow.left(), 11.0);
+        assert!(slot(40.0).contains_rect(very_narrow));
+    }
+
+    #[test]
     fn odin_top_library_draws_search_at_left_and_retains_actual_status_information() {
         let ctx = egui::Context::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
