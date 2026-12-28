@@ -173,6 +173,7 @@ impl std::fmt::Debug for SavedAccount {
     }
 }
 
+#[cfg(any(not(test), unix))]
 fn fallback_config_dir() -> PathBuf {
     #[cfg(unix)]
     {
@@ -193,24 +194,85 @@ fn fallback_config_dir() -> PathBuf {
     }
 }
 
+#[cfg(not(test))]
 fn fallback_local_data_dir() -> PathBuf {
     fallback_config_dir().join("data")
 }
 
+#[cfg(not(test))]
 fn select_config_path(primary: Option<PathBuf>) -> PathBuf {
     primary.filter(|p| !p.as_os_str().is_empty() && p != Path::new(".")).unwrap_or_else(fallback_config_dir)
 }
 
+#[cfg(not(test))]
 fn resolve_config_dir(primary: Option<PathBuf>) -> PathBuf {
     let dir = select_config_path(primary);
     let _ = ensure_private_dir_at(&dir, None);
     dir
 }
 
+#[cfg(not(test))]
 fn resolve_local_data_dir(primary: Option<PathBuf>) -> PathBuf {
     let dir = primary.filter(|p| !p.as_os_str().is_empty() && p != Path::new(".")).unwrap_or_else(fallback_local_data_dir);
     let _ = ensure_private_dir_at(&dir, None);
     dir
+}
+
+// Unit tests must never resolve a normal account's config/data directories.
+// Keep one uniquely created directory for this whole libtest process (not a
+// thread-local root). A static retains the TempDir guard for every test; no
+// explicit cleanup of this root or any prior process's files is attempted.
+#[cfg(test)]
+pub(crate) fn test_profile_root() -> &'static Path {
+    static ROOT: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+    ROOT.get_or_init(|| {
+        let temp = create_test_profile().expect("create isolated client test profile");
+        assert!(temp.path().is_absolute(), "test profile must be absolute");
+        ensure_private_dir_at(temp.path(), None).expect("secure isolated client test profile");
+        temp
+    }).path()
+}
+
+#[cfg(test)]
+fn create_test_profile() -> std::io::Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("aurora-client-test-");
+
+    // The existing S4-3 isolated libtest runner explicitly mounts /s4qa
+    // as private tmpfs and requires its config path to descend from
+    // /s4qa/config. Keep that proof, not a flag-only escape to ProjectDirs.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if let Some(marker) = std::env::var_os("AURORA_S4_QA_ISOLATED") {
+        let root = Path::new("/s4qa/config");
+        let denied = || std::io::Error::new(std::io::ErrorKind::PermissionDenied, "invalid S4 test profile mount");
+        let mounts = std::fs::read_to_string("/proc/self/mountinfo")?;
+        if marker.as_os_str() != std::ffi::OsStr::new("1")
+            || std::env::var_os("XDG_CONFIG_HOME").as_deref() != Some(root.as_os_str())
+            || !mounts.lines().any(|line| {
+                line.split_once(" - ").is_some_and(|(before, after)|
+                    before.split_whitespace().nth(4) == Some("/s4qa")
+                        && after.split_whitespace().next() == Some("tmpfs"))
+            })
+            || std::fs::canonicalize(root)?.as_path() != root
+        {
+            return Err(denied());
+        }
+        return builder.tempdir_in(root);
+    }
+
+    builder.tempdir()
+}
+
+// A read may initialize the private process root, but never creates or
+// changes permissions on the config child. A creating call fails closed.
+#[cfg(test)]
+fn test_profile_dir(root: &Path, child: &str, create: bool) -> std::io::Result<PathBuf> {
+    assert!(matches!(child, "config" | "data"));
+    let dir = root.join(child);
+    if create {
+        ensure_private_dir_at(&dir, Some(root))?;
+    }
+    Ok(dir)
 }
 
 // Only the explicit synthetic desktop preview uses a disposable profile.
@@ -263,6 +325,7 @@ fn preview_requires_all_three_exact_flags() {
     assert!(!preview_requested(["--no-auto-login=false", "--no-local", "--demo"]));
 }
 
+#[cfg(not(test))]
 fn config_path_candidate() -> Option<PathBuf> {
     directories::ProjectDirs::from("dev", "SteamInRust", "SteamInRust")
         .map(|d| d.config_dir().to_path_buf())
@@ -273,14 +336,20 @@ pub(crate) fn config_dir_for_read() -> PathBuf {
     if let Some(root) = preview_root() {
         return root.to_path_buf();
     }
-    select_config_path(config_path_candidate())
+    #[cfg(test)]
+    { test_profile_dir(test_profile_root(), "config", false).expect("isolated test config read path") }
+    #[cfg(not(test))]
+    { select_config_path(config_path_candidate()) }
 }
 
 pub fn config_dir() -> PathBuf {
     if let Some(root) = preview_root() {
         return root.to_path_buf();
     }
-    resolve_config_dir(config_path_candidate())
+    #[cfg(test)]
+    { test_profile_dir(test_profile_root(), "config", true).expect("create isolated test config directory") }
+    #[cfg(not(test))]
+    { resolve_config_dir(config_path_candidate()) }
 }
 
 /// Aurora's local data directory (used for non-config local data such as
@@ -291,29 +360,45 @@ pub fn local_data_dir() -> PathBuf {
         let _ = ensure_private_dir_at(&dir, Some(root));
         return dir;
     }
-    resolve_local_data_dir(directories::ProjectDirs::from("dev", "SteamInRust", "SteamInRust").map(|d| d.data_local_dir().to_path_buf()))
+    #[cfg(test)]
+    { test_profile_dir(test_profile_root(), "data", true).expect("create isolated test data directory") }
+    #[cfg(not(test))]
+    { resolve_local_data_dir(directories::ProjectDirs::from("dev", "SteamInRust", "SteamInRust").map(|d| d.data_local_dir().to_path_buf())) }
 }
 
 pub(crate) fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
     if let Some(root) = preview_root() {
         return ensure_private_dir_at(dir, Some(root));
     }
-    let proj = directories::ProjectDirs::from("dev", "SteamInRust", "SteamInRust");
-    let config_base = proj
-        .as_ref()
-        .map(|d| d.config_dir().to_path_buf())
-        .unwrap_or_else(fallback_config_dir);
-    if dir.starts_with(&config_base) {
-        return ensure_private_dir_at(dir, Some(&config_base));
+    #[cfg(test)]
+    {
+        let root = test_profile_root();
+        if dir.starts_with(root) {
+            return ensure_private_dir_at(dir, Some(root));
+        }
+        // Explicit fixture paths (including the pinned QA scopes) retain
+        // their normal permissions checks. Never consult ProjectDirs here.
+        ensure_private_dir_at(dir, None)
     }
-    let data_base = proj
-        .as_ref()
-        .map(|d| d.data_local_dir().to_path_buf())
-        .unwrap_or_else(fallback_local_data_dir);
-    if dir.starts_with(&data_base) {
-        return ensure_private_dir_at(dir, Some(&data_base));
+    #[cfg(not(test))]
+    {
+        let proj = directories::ProjectDirs::from("dev", "SteamInRust", "SteamInRust");
+        let config_base = proj
+            .as_ref()
+            .map(|d| d.config_dir().to_path_buf())
+            .unwrap_or_else(fallback_config_dir);
+        if dir.starts_with(&config_base) {
+            return ensure_private_dir_at(dir, Some(&config_base));
+        }
+        let data_base = proj
+            .as_ref()
+            .map(|d| d.data_local_dir().to_path_buf())
+            .unwrap_or_else(fallback_local_data_dir);
+        if dir.starts_with(&data_base) {
+            return ensure_private_dir_at(dir, Some(&data_base));
+        }
+        ensure_private_dir_at(dir, None)
     }
-    ensure_private_dir_at(dir, None)
 }
 
 fn ensure_private_dir_at(dir: &Path, base: Option<&Path>) -> std::io::Result<()> {
@@ -945,13 +1030,69 @@ mod tests {
         crate::offline::write(&off, &vec![1u32, 2, 3]);
         assert_eq!(std::fs::metadata(&off).unwrap().permissions().mode() & 0o777, 0o600);
 
-        // Verify config_dir fallback never returns "." and enforces 0700 `/tmp/steaminrust-<uid>`!
-        let fb = resolve_config_dir(None);
+        // Check the production fallback's naming purely, without creating
+        // or inspecting that stable path. The unit-test locator gets an
+        // actual private 0700 directory under its own unique profile.
         let uid = unsafe { libc::getuid() };
-        assert_eq!(fb, PathBuf::from(format!("/tmp/steaminrust-{uid}")));
+        assert_eq!(fallback_config_dir(), PathBuf::from(format!("/tmp/steaminrust-{uid}")));
+        let fb = config_dir();
+        assert!(fb.is_absolute());
+        assert_ne!(fb, Path::new("."));
+        assert_eq!(fb, test_profile_root().join("config"));
         assert_eq!(std::fs::metadata(&fb).unwrap().permissions().mode() & 0o777, 0o700);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn w17_test_profile_config_and_data_are_private_and_shared_across_threads() {
+        let root = test_profile_root();
+        assert!(root.is_absolute());
+        assert!(root.file_name().unwrap().to_string_lossy().starts_with("aurora-client-test-"));
+        let read = config_dir_for_read();
+        assert_eq!(read, root.join("config"));
+        assert_eq!(config_dir(), read);
+        let data = local_data_dir();
+        assert_eq!(data, root.join("data"));
+        assert_ne!(read, data);
+        let workers: Vec<_> = (0..3).map(|_| std::thread::spawn(|| {
+            (test_profile_root().to_path_buf(), config_dir_for_read(), config_dir(), local_data_dir())
+        })).collect();
+        for worker in workers {
+            let (actual_root, actual_read, actual_config, actual_data) = worker.join().unwrap();
+            assert_eq!(actual_root.as_path(), root);
+            assert_eq!(actual_read, read);
+            assert_eq!(actual_config, read);
+            assert_eq!(actual_data, data);
+        }
+        assert!(read.is_dir() && data.is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for dir in [root, read.as_path(), data.as_path()] {
+                assert_eq!(std::fs::metadata(dir).unwrap().permissions().mode() & 0o777, 0o700);
+            }
+        }
+        let other = tempfile::Builder::new().prefix("aurora-client-test-").tempdir().unwrap();
+        assert_ne!(other.path(), root);
+    }
+
+    #[test]
+    fn w17_profile_read_does_not_create_and_write_failure_has_no_fallback() {
+        // A fresh fixture root avoids depending on the other test threads'
+        // use of the process-wide config/data paths.
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let config = test_profile_dir(root, "config", false).unwrap();
+        assert_eq!(config, root.join("config"));
+        assert!(!config.exists());
+        assert_eq!(test_profile_dir(root, "config", true).unwrap(), config);
+        assert!(config.is_dir());
+        let data = root.join("data");
+        std::fs::write(&data, b"fixture blocker").unwrap();
+        assert!(test_profile_dir(root, "data", true).is_err());
+        assert_eq!(std::fs::read(&data).unwrap(), b"fixture blocker");
+        assert_eq!(test_profile_dir(root, "data", false).unwrap(), data);
     }
 
     struct MockKeyring {

@@ -3767,6 +3767,33 @@ mod https_tests {
     }
 }
 
+// These fixtures share the store's private test-process root. A repeated or
+// overlapping fixture must fail rather than remove someone else's state.
+#[cfg(test)]
+fn require_absent_cloud_fixture_entry(path: &Path) {
+    let err = std::fs::symlink_metadata(path)
+        .expect_err("cloud fixture path must not already exist");
+    assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+}
+
+#[cfg(test)]
+fn fresh_cloud_fixture_backups(t: &Target) -> PathBuf {
+    let root = crate::store::test_profile_root();
+    let config = crate::store::config_dir_for_read();
+    assert_eq!(config, root.join("config"));
+    assert_eq!(crate::store::local_data_dir(), root.join("data"));
+    let snapshot = snapshot_path(t);
+    let backup = backups_dir(t.app_id);
+    assert!(snapshot.starts_with(root) && backup.starts_with(root));
+    require_absent_cloud_fixture_entry(&snapshot);
+    // The legacy lookup must be fresh too; never remove an existing receipt.
+    require_absent_cloud_fixture_entry(
+        &config.join("cloud").join(t.account().to_string()).join(format!("{}.json", t.app_id)),
+    );
+    require_absent_cloud_fixture_entry(&backup);
+    backup
+}
+
 #[cfg(test)]
 mod cloud_policy {
     use super::*;
@@ -3943,9 +3970,7 @@ mod cloud_policy {
             prefix_user: None,
         };
 
-        let _ = std::fs::remove_file(snapshot_path(&t));
-        let backup_base = backups_dir(app_id);
-        let _ = std::fs::remove_dir_all(&backup_base);
+        let backup_base = fresh_cloud_fixture_backups(&t);
         let journal_path = backup_base.join(format!("retry-download-{steam_id}.json"));
 
         // 1) Initial Check sees conflict, publishes review receipt.
@@ -4018,8 +4043,6 @@ mod cloud_policy {
         assert_eq!(restore_from_backup(&latest).unwrap().restored_files, 1);
         assert_eq!(std::fs::read(&slot_path).unwrap(), local_v2);
 
-        let _ = std::fs::remove_file(snapshot_path(&t));
-        let _ = std::fs::remove_dir_all(&backup_base);
     }
 
     #[test]
@@ -4421,9 +4444,7 @@ mod cloud_policy {
             prefix_user: None,
         };
 
-        let _ = std::fs::remove_file(snapshot_path(&t));
-        let backup_base = backups_dir(app_id);
-        let _ = std::fs::remove_dir_all(&backup_base);
+        let backup_base = fresh_cloud_fixture_backups(&t);
         let upload_journal_path = backup_base.join(format!("retry-upload-{steam_id}.json"));
 
         // Seed a corrupt upload journal from an earlier crash, then simulate a disconnect on live upload.
@@ -4458,8 +4479,6 @@ mod cloud_policy {
         assert_eq!(uploaded.uploaded, 1);
         assert!(!upload_journal_path.exists(), "completed upload must leave no orphan retry journal");
 
-        let _ = std::fs::remove_file(snapshot_path(&t));
-        let _ = std::fs::remove_dir_all(&backup_base);
     }
 
     #[tokio::test]
@@ -4708,9 +4727,7 @@ mod cloud_policy {
             cell_id: 0,
             prefix_user: None,
         };
-        let _ = std::fs::remove_file(snapshot_path(&t));
-        let backup_base = backups_dir(app_id);
-        let _ = std::fs::remove_dir_all(&backup_base);
+        let backup_base = fresh_cloud_fixture_backups(&t);
         let claim = Ok(crate::offline::Claim::Absent);
 
         let closed = Connection::closed();
@@ -4737,8 +4754,6 @@ mod cloud_policy {
         assert_eq!(up.uploaded, 1);
         assert!(!backup_base.join(format!("retry-upload-{steam_id}.json")).exists());
 
-        let _ = std::fs::remove_file(snapshot_path(&t));
-        let _ = std::fs::remove_dir_all(&backup_base);
         shutdown.store(true, Ordering::SeqCst);
         let _ = proxy_server.await;
         let expected_prev_proxy = env_guard.saved_proxy().map(std::ffi::OsStr::to_os_string);
@@ -4983,9 +4998,7 @@ mod cloud_policy {
             cell_id: 0,
             prefix_user: None,
         };
-        let _ = std::fs::remove_file(snapshot_path(&t));
-        let backup_base = backups_dir(app_id);
-        let _ = std::fs::remove_dir_all(&backup_base);
+        let _ = fresh_cloud_fixture_backups(&t);
         let claim = Ok(crate::offline::Claim::Absent);
 
         // Runtime view tracks unsynced pending dirty state across disconnect -> reconnect -> recovery.
@@ -5052,14 +5065,26 @@ mod cloud_policy {
         assert_eq!(final_snap.last, Some((app_id, finished_ts, CloudRunResult::Transferred)));
         assert_eq!(final_snap.last_transfer, Some((app_id, finished_ts)));
 
-        let _ = std::fs::remove_file(snapshot_path(&t));
-        let _ = std::fs::remove_dir_all(&backup_base);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cloud_fixture_freshness_refuses_existing_state_without_removing_it() {
+        let fixture = tempfile::tempdir().unwrap();
+        let path = fixture.path().join("other-fixture");
+        require_absent_cloud_fixture_entry(&path);
+        std::fs::create_dir(&path).unwrap();
+        let sentinel = path.join("receipt.json");
+        std::fs::write(&sentinel, b"other fixture receipt").unwrap();
+        assert!(std::panic::catch_unwind(|| require_absent_cloud_fixture_entry(&path)).is_err());
+        assert_eq!(std::fs::read(&sentinel).unwrap(), b"other fixture receipt");
+        assert!(std::panic::catch_unwind(|| require_absent_cloud_fixture_entry(&sentinel)).is_err());
+        assert_eq!(std::fs::read(&sentinel).unwrap(), b"other fixture receipt");
+    }
 
     #[test]
     fn cloud_batch_waits_for_all_files_and_permission() {
@@ -5627,8 +5652,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn rejects_intermediate_symlinks_under_save_root() {
-        let root = std::env::temp_dir().join(format!("sir-cloud-sym-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path();
         let game = root.join("game");
         let outside = root.join("outside");
         std::fs::create_dir_all(&game).unwrap();
@@ -5656,7 +5681,6 @@ mod tests {
         std::os::unix::fs::symlink(&sym_file, t.install_dir.join("link.sav")).unwrap();
         assert!(review::create_atomic_backup(&root.join("backups"), t.steam_id, t.app_id, 1,
             [("link.sav", t.install_dir.join("link.sav").as_path())]).is_err());
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -5925,9 +5949,7 @@ mod tests {
             prefix_user: None,
         };
 
-        let _ = std::fs::remove_file(snapshot_path(&t));
-        let backup_base = backups_dir(app_id);
-        let _ = std::fs::remove_dir_all(&backup_base);
+        let backup_base = fresh_cloud_fixture_backups(&t);
 
         // 1) Initial Check observes BOTH File A (remote conflict) and File B (local-only Auto-Cloud).
         let claim = Ok(crate::offline::Claim::Absent);
@@ -5998,8 +6020,6 @@ mod tests {
         assert_eq!(receipt.entries.len(), 1);
         assert_eq!(receipt.entries[0].sha1, local_a_sha);
 
-        let _ = std::fs::remove_file(snapshot_path(&t));
-        let _ = std::fs::remove_dir_all(&backup_base);
     }
 
     // This uses the real MockLocal -> sync_reviewed_inner listing/check
@@ -6137,9 +6157,7 @@ mod tests {
             prefix_user: None,
         };
 
-        let _ = std::fs::remove_file(snapshot_path(&t));
-        let backup_base = backups_dir(app_id);
-        let _ = std::fs::remove_dir_all(&backup_base);
+        let _ = fresh_cloud_fixture_backups(&t);
 
         let check = session.sync(&t, Mode::Check, &[], &[], None).await;
         assert!(check.errors.is_empty());
@@ -6164,7 +6182,5 @@ mod tests {
         assert_eq!(std::fs::read(&slot_a_path).unwrap(), cloud_a);
         assert_eq!(std::fs::read(&local_b_path).unwrap(), local_b);
 
-        let _ = std::fs::remove_file(snapshot_path(&t));
-        let _ = std::fs::remove_dir_all(&backup_base);
     }
 }

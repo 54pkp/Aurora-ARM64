@@ -30,13 +30,15 @@
 //! alone can never open input. The client binds each Engine to one authorized
 //! account/connection epoch/call target+generation before granting capture.
 
-use crate::audio::{Backend, DeviceRoute, Stream, System};
+use crate::audio::{Backend, DeviceRoute, Pull, Stream, System};
 use crate::codec::{Encoder, FRAME};
 use crate::link::{Link, LinkEvent};
 use crate::mix::Mixer;
 use crate::ptt;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(test)]
+use std::sync::atomic::AtomicU64;
 use std::sync::mpsc::{self, Receiver, Sender as ControlSender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -133,14 +135,14 @@ enum Control {
     PersonGain(u32, f32),
     PersonMute(u32, bool),
     Input { request: Option<u64>, device: Option<String> },
-    Output { generation: u64, request: Option<u64>, device: Option<String> },
+    Output(OutputRequest),
     Barrier(ControlSender<()>),
 }
 
 struct Shared {
     gate: Mutex<Gate>,
     mixer: Mutex<Mixer>,
-    output_generation: AtomicU64,
+    output: Mutex<OutputGate>,
 }
 
 /// The transport seam is also the no-network fake used by regression tests.
@@ -189,7 +191,7 @@ impl Engine {
         ptt::reset();
         let mut mixer = Mixer::new(config.output_gain);
         mixer.set_deaf(config.deaf);
-        let shared = Arc::new(Shared { gate: Mutex::new(Gate::new(&config)), mixer: Mutex::new(mixer), output_generation: AtomicU64::new(1) });
+        let shared = Arc::new(Shared { gate: Mutex::new(Gate::new(&config)), mixer: Mutex::new(mixer), output: Mutex::new(OutputGate::default()) });
         let (control, controls) = mpsc::channel();
         let state = Arc::clone(&shared);
         let thread = std::thread::Builder::new().name("voice".into())
@@ -306,8 +308,11 @@ impl Engine {
     pub fn set_output_device_scoped(&self, request: u64, device: Option<String>) { self.select_output(Some(request), device); }
 
     fn select_output(&self, request: Option<u64>, device: Option<String>) {
-        let generation = self.shared.output_generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-        let _ = self.control.send(Control::Output { generation, request, device });
+        let mut output = self.shared.output.lock().unwrap_or_else(|p| p.into_inner());
+        if output.stopped { return; }
+        output.latest_request = output.latest_request.wrapping_add(1);
+        let generation = output.latest_request;
+        let _ = self.control.send(Control::Output(OutputRequest { generation, request, device }));
     }
 }
 
@@ -317,6 +322,7 @@ impl Drop for Engine {
             let mut gate = self.shared.gate.lock().unwrap_or_else(|p| p.into_inner());
             gate.revoke(); gate.stop = true; ptt::reset();
         }
+        stop_output(&self.shared);
         // Synchronous destruction, not a detached task with an open microphone.
         if let Some(t) = self.thread.take() { let _ = t.join(); }
     }
@@ -346,16 +352,216 @@ fn open_mic(backend: &dyn Backend, device: Option<&str>, expected: Option<&Devic
     }))?;
     Ok(Capture { permit, stream, frames })
 }
-fn open_speakers(backend: &dyn Backend, device: Option<&str>, shared: &Arc<Shared>, generation: u64) -> Result<Box<dyn Stream>, String> {
-    let shared = Arc::clone(shared);
-    backend.open_output(device, Box::new(move |out| {
-        if shared.output_generation.load(Ordering::Acquire) != generation {
-            out.fill(0.0);
+/// The latest UI request supersedes pending candidates, not the live output.
+#[derive(Default)]
+struct OutputGate {
+    latest_request: u64,
+    active_generation: Option<u64>,
+    stopped: bool,
+}
+
+struct OutputRequest {
+    generation: u64,
+    request: Option<u64>,
+    device: Option<String>,
+}
+
+impl OutputRequest {
+    fn report(self, result: Result<Option<DeviceRoute>, String>, on_event: &OnEvent) {
+        if let Some(request) = self.request {
+            on_event(EngineEvent::OutputDeviceApplied { request, selection: self.device, result });
+        }
+    }
+}
+
+fn stop_output(shared: &Shared) {
+    let mut gate = shared.output.lock().unwrap_or_else(|p| p.into_inner());
+    gate.active_generation = None;
+    gate.stopped = true;
+}
+
+fn speaker_pull(shared: Arc<Shared>, generation: u64) -> Pull {
+    Box::new(move |out| {
+        out.fill(0.0);
+        let Ok(output) = shared.output.try_lock() else { return; };
+        if output.active_generation != Some(generation) {
             return;
         }
-        if let Ok(mut mix) = shared.mixer.try_lock() { mix.pull(out); } else { out.fill(0.0); }
-        if shared.output_generation.load(Ordering::Acquire) != generation { out.fill(0.0); }
-    }))
+        // Lock remains held through pull: a stale or silent candidate cannot
+        // consume a frame, including during the sole ownership switch.
+        if let Ok(mut mix) = shared.mixer.try_lock() {
+            mix.pull(out);
+        }
+    })
+}
+
+struct Speakers {
+    stream: Box<dyn Stream>,
+    route: DeviceRoute,
+}
+
+struct OpeningOutput {
+    request: Option<OutputRequest>,
+    cancelled: Arc<AtomicBool>,
+    result: Receiver<Result<Speakers, String>>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl OpeningOutput {
+    fn begin(request: OutputRequest, backend: Arc<dyn Backend>, shared: Arc<Shared>) -> Result<Self, (OutputRequest, String)> {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancel_worker = cancelled.clone();
+        let device = request.device.clone();
+        let generation = request.generation;
+        let (tx, result) = mpsc::channel();
+        // Backend startup and graph readback are bounded but can take seconds.
+        // Keep receiving/mixing on the old route and service mute/revoke barriers.
+        let worker = std::thread::Builder::new().name("voice-output-selection".into()).spawn(move || {
+            let prepared = (|| {
+                let stream = backend.open_output_candidate(device.as_deref(), speaker_pull(shared, generation), &cancel_worker)?;
+                let route = stream.confirm_output_route(&cancel_worker)?;
+                if device.as_deref().is_some_and(|id| id != route.id.as_str())
+                    || route.id.is_empty() || route.serial == 0 || route.instance == 0
+                {
+                    return Err("speaker route identity did not match the requested device".into());
+                }
+                Ok(Speakers { stream, route })
+            })();
+            let _ = tx.send(prepared);
+        });
+        match worker {
+            Ok(worker) => Ok(Self { request: Some(request), cancelled, result, worker: Some(worker) }),
+            Err(error) => Err((request, error.to_string())),
+        }
+    }
+}
+
+impl Drop for OpeningOutput {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+#[derive(Default)]
+struct OutputSwitch {
+    active: Option<Speakers>,
+    pending: Option<OutputRequest>,
+    opening: Option<OpeningOutput>,
+    unavailable_reported: bool,
+}
+
+impl OutputSwitch {
+    fn enqueue(&mut self, request: OutputRequest, on_event: &OnEvent) {
+        if let Some(previous) = self.pending.replace(request) {
+            previous.report(Err("speaker selection superseded".into()), on_event);
+        }
+    }
+
+    fn no_speakers(&mut self, error: String, on_event: &OnEvent) {
+        if self.active.is_none() && !self.unavailable_reported {
+            self.unavailable_reported = true;
+            on_event(EngineEvent::NoSpeakers(error));
+        }
+    }
+
+    fn retire_if_invalid(&mut self, shared: &Shared, on_event: &OnEvent) {
+        let Some(active) = &self.active else { return; };
+        let fault = active.stream.failure().or_else(|| {
+            (active.stream.route().as_ref() != Some(&active.route))
+                .then(|| "confirmed speaker route is no longer available".to_owned())
+        });
+        if let Some(error) = fault {
+            self.retire(shared);
+            self.no_speakers(error, on_event);
+        }
+    }
+
+    fn retire(&mut self, shared: &Shared) {
+        let mut output = shared.output.lock().unwrap_or_else(|p| p.into_inner());
+        output.active_generation = None;
+        if let Some(active) = &self.active {
+            active.stream.retire_output();
+        }
+        drop(output);
+        drop(self.active.take());
+    }
+
+    fn finish(&mut self, request: OutputRequest, prepared: Result<Speakers, String>, shared: &Shared, on_event: &OnEvent) {
+        self.retire_if_invalid(shared, on_event);
+        let mut gate = shared.output.lock().unwrap_or_else(|p| p.into_inner());
+        if gate.stopped || gate.latest_request != request.generation {
+            drop(gate);
+            drop(prepared);
+            request.report(Err("speaker selection superseded".into()), on_event);
+            return;
+        }
+        let result = match prepared {
+            Ok(candidate) if candidate.stream.route().as_ref() == Some(&candidate.route) => {
+                let route = candidate.route.clone();
+                if let Some(active) = &self.active {
+                    active.stream.retire_output();
+                }
+                let old = self.active.replace(candidate);
+                gate.active_generation = Some(request.generation);
+                drop(gate);
+                drop(old);
+                self.unavailable_reported = false;
+                Ok(Some(route))
+            }
+            unready => {
+                drop(gate);
+                let error = match unready {
+                    Err(error) => error,
+                    Ok(_) => "confirmed speaker route was lost before activation".into(),
+                };
+                // Failed candidates never alter the mixer owner. Report lack of
+                // audio only when the active stream is really absent/invalid.
+                self.retire_if_invalid(shared, on_event);
+                self.no_speakers(error.clone(), on_event);
+                Err(error)
+            }
+        };
+        request.report(result, on_event);
+    }
+
+    fn poll(&mut self, backend: &Arc<dyn Backend>, shared: &Arc<Shared>, on_event: &OnEvent) {
+        self.retire_if_invalid(shared, on_event);
+        let latest = {
+            let gate = shared.output.lock().unwrap_or_else(|p| p.into_inner());
+            (!gate.stopped).then_some(gate.latest_request)
+        };
+        if let Some(opening) = &self.opening {
+            if opening.request.as_ref().is_some_and(|request| Some(request.generation) != latest) {
+                opening.cancelled.store(true, Ordering::Release);
+            }
+            let ready = match opening.result.try_recv() {
+                Ok(result) => Some(result),
+                Err(mpsc::TryRecvError::Disconnected) => Some(Err("speaker selection worker stopped".into())),
+                Err(mpsc::TryRecvError::Empty) => None,
+            };
+            if let Some(result) = ready {
+                let mut opening = self.opening.take().expect("polled opening");
+                let request = opening.request.take().expect("opening request");
+                drop(opening);
+                self.finish(request, result, shared, on_event);
+            }
+        }
+        // Bounded one in-flight proposal, native cancellation releases the old
+        // candidate quickly. Never try an intermediate request once superseded.
+        if self.opening.is_none() && let Some(request) = self.pending.take() {
+            if Some(request.generation) != latest {
+                request.report(Err("speaker selection superseded".into()), on_event);
+            } else {
+                match OpeningOutput::begin(request, backend.clone(), shared.clone()) {
+                    Ok(opening) => self.opening = Some(opening),
+                    Err((request, error)) => self.finish(request, Err(error), shared, on_event),
+                }
+            }
+        }
+    }
 }
 
 struct AudioSender {
@@ -425,9 +631,10 @@ fn run(mut transport: Box<dyn Transport>, config: EngineConfig, backend: Box<dyn
     let mut sender = AudioSender::new(config.input_gain, transport.ssrc());
     let mut capture = None;
     let mut transport_epoch = None;
-    let mut speakers = match open_speakers(backend.as_ref(), config.output.as_deref(), &shared, 1) {
-        Ok(s) => Some(s),
-        Err(e) => { on_event(EngineEvent::NoSpeakers(e)); None }
+    let backend: Arc<dyn Backend> = Arc::from(backend);
+    let mut speakers = OutputSwitch {
+        pending: Some(OutputRequest { generation: 0, request: None, device: config.output }),
+        ..OutputSwitch::default()
     };
     let started = Instant::now();
     let mut ever_connected = false;
@@ -471,35 +678,7 @@ fn run(mut transport: Box<dyn Transport>, config: EngineConfig, backend: Box<dyn
                         on_event(EngineEvent::InputDeviceApplied { request, selection: device, result });
                     }
                 }
-                Control::Output { generation, request, device } => {
-                    let stale = || shared.output_generation.load(Ordering::Acquire) != generation;
-                    let result = if stale() {
-                        Err("speaker selection superseded".into())
-                    } else {
-                        drop(speakers.take());
-                        match open_speakers(backend.as_ref(), device.as_deref(), &shared, generation) {
-                            _ if stale() => Err("speaker selection superseded".into()),
-                            Ok(stream) => {
-                                let route = stream.route();
-                                if request.is_some() && route.is_none() {
-                                    let error = "speaker route was not confirmed by the audio service".to_owned();
-                                    on_event(EngineEvent::NoSpeakers(error.clone()));
-                                    Err(error)
-                                } else {
-                                    speakers = Some(stream);
-                                    Ok(route)
-                                }
-                            }
-                            Err(error) => {
-                                on_event(EngineEvent::NoSpeakers(error.clone()));
-                                Err(error)
-                            }
-                        }
-                    };
-                    if let Some(request) = request {
-                        on_event(EngineEvent::OutputDeviceApplied { request, selection: device, result });
-                    }
-                }
+                Control::Output(request) => speakers.enqueue(request, &on_event),
                 Control::Barrier(ack) => barriers.push(ack),
             }
         }
@@ -540,9 +719,7 @@ fn run(mut transport: Box<dyn Transport>, config: EngineConfig, backend: Box<dyn
         }
         for ack in barriers.drain(..) { let _ = ack.send(()); }
         if let Some(e) = mic_error { on_event(EngineEvent::NoMic(e)); }
-        if let Some(e) = speakers.as_ref().and_then(|s| s.failure()) {
-            drop(speakers.take()); on_event(EngineEvent::NoSpeakers(e));
-        }
+        speakers.poll(&backend, &shared, &on_event);
 
         // The final gate is deliberately checked AGAIN immediately before
         // encoding/egress. A key release/re-press between polls changes the
@@ -633,7 +810,10 @@ fn run(mut transport: Box<dyn Transport>, config: EngineConfig, backend: Box<dyn
         let mut gate = shared.gate.lock().unwrap_or_else(|p| p.into_inner());
         gate.revoke(); gate.connected = false; gate.stop = true; ptt::reset();
     }
-    drop(capture.take()); sender.clear(); transport.close(); drop(speakers.take());
+    stop_output(&shared);
+    speakers.retire(&shared);
+    drop(capture.take()); sender.clear(); transport.close();
+    drop(speakers);
     for ack in barriers { let _ = ack.send(()); }
     // Drop the receiver before invoking external code so any waiting control
     // whose barrier was queued at shutdown cannot deadlock.
@@ -678,12 +858,26 @@ mod tests {
         events: Mutex<Vec<LinkEvent>>,
         callbacks: Mutex<Vec<OnFrame>>,
         pulls: Mutex<Vec<Pull>>,
+        output_lives: Mutex<Vec<Arc<AtomicBool>>>,
         injection: Mutex<Option<(usize, ControlSender<()>)>>,
     }
     struct FakeAudio(Arc<FakeState>);
-    struct FakeStream { state: Arc<FakeState>, input: bool, route: Option<DeviceRoute> }
+    struct FakeStream {
+        state: Arc<FakeState>,
+        input: bool,
+        route: Option<DeviceRoute>,
+        live: Option<Arc<AtomicBool>>,
+    }
     impl Stream for FakeStream {
-        fn route(&self) -> Option<DeviceRoute> { self.route.clone() }
+        fn route(&self) -> Option<DeviceRoute> {
+            self.live.as_ref().is_none_or(|live| live.load(Ordering::Acquire))
+                .then(|| self.route.clone()).flatten()
+        }
+        fn retire_output(&self) {
+            if let Some(live) = &self.live {
+                live.store(false, Ordering::Release);
+            }
+        }
     }
     impl Drop for FakeStream {
         fn drop(&mut self) { if self.input { self.state.closes.fetch_add(1, Ordering::SeqCst); } }
@@ -702,16 +896,28 @@ mod tests {
             if self.0.input_failure.load(Ordering::SeqCst) { return Err("fake input failure".into()); }
             // Keep the callback so tests can deliberately deliver stale old-epoch PCM.
             self.0.callbacks.lock().unwrap().push(cb);
-            Ok(Box::new(FakeStream { state:self.0.clone(),input:true,route:None }))
+            Ok(Box::new(FakeStream { state:self.0.clone(),input:true,route:None,live:None }))
         }
         fn open_output(&self,id:Option<&str>,pull:Pull) -> Result<Box<dyn Stream>,String> {
-            if id == Some("old-output") {
-                self.0.old_output_entered.store(true,Ordering::SeqCst);
-                wait_for(|| self.0.release_old_output.load(Ordering::SeqCst));
-            }
             self.0.pulls.lock().unwrap().push(pull);
-            let route=id.map(|id|DeviceRoute{id:id.to_owned(),serial:82,instance:7});
-            Ok(Box::new(FakeStream { state:self.0.clone(),input:false,route }))
+            let live = Arc::new(AtomicBool::new(true));
+            let mut routes = self.0.output_lives.lock().unwrap();
+            routes.push(live.clone());
+            let serial = routes.len() as u64 + 81;
+            drop(routes);
+            if matches!(id, Some("old-output" | "denied-output")) {
+                self.0.old_output_entered.store(true,Ordering::SeqCst);
+                // A faux backend ignored cancellation and may return late;
+                // the engine still must never activate the superseded stream.
+                let deadline=Instant::now()+Duration::from_secs(2);
+                while !self.0.release_old_output.load(Ordering::SeqCst) {
+                    if Instant::now() >= deadline { return Err("fake open deadline expired".into()); }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                if id == Some("denied-output") { return Err("fake service refused B".into()); }
+            }
+            let route=Some(DeviceRoute{id:id.unwrap_or("fake-default-output").to_owned(),serial,instance:7});
+            Ok(Box::new(FakeStream { state:self.0.clone(),input:false,route,live:Some(live) }))
         }
     }
     struct FakeTransport(Arc<FakeState>);
@@ -969,10 +1175,81 @@ mod tests {
         assert_eq!(f.wire.load(Ordering::SeqCst),0);
     }
 
+    fn w17_sample_output(f: &FakeState, index: usize) -> [f32; FRAME] {
+        let mut buf = [1.0; FRAME];
+        (f.pulls.lock().unwrap()[index])(&mut buf);
+        buf
+    }
+
+    fn w17_seed_output(e: &Engine) {
+        let mut enc = Encoder::new().unwrap();
+        let mut mix = e.shared.mixer.lock().unwrap();
+        for seq in 0..8 {
+            let mut packet = [0; 500];
+            let n = enc.encode(&synthetic_speech(seq), &mut packet).unwrap();
+            mix.push(937, seq as u64, &packet[..n]);
+        }
+    }
+
+    fn w17_active(e: &Engine) -> Option<u64> {
+        e.shared.output.lock().unwrap().active_generation
+    }
+
+    #[test]
+    fn w17_denied_candidate_keeps_audible_a_and_never_drains_its_mixer() {
+        let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        let (e, f, events) = engine(EngineConfig { output: Some("speaker-A".into()), ..Default::default() });
+        wait_for(|| w17_active(&e) == Some(0));
+        e.set_output_device_scoped(61, Some("denied-output".into()));
+        wait_for(|| f.old_output_entered.load(Ordering::SeqCst));
+        // Do not stall transport/capture barriers behind the pending audio open.
+        e.revoke_microphone();
+        w17_seed_output(&e);
+        for _ in 0..16 {
+            assert_eq!(rms(&w17_sample_output(&f, 1)), 0.0);
+        }
+        assert!(rms(&w17_sample_output(&f, 0)) > 0.001);
+        f.release_old_output.store(true, Ordering::SeqCst);
+        assert!(matches!(events.recv_timeout(Duration::from_secs(5)).unwrap(),
+            EngineEvent::OutputDeviceApplied { request: 61, result: Err(_), .. }));
+        assert_eq!(w17_active(&e), Some(0));
+        assert!(rms(&w17_sample_output(&f, 0)) > 0.001);
+        assert_eq!(f.opens.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn w17_loss_of_a_while_b_pending_is_silent_and_a_can_be_explicitly_reopened() {
+        let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        let (e, f, events) = engine(EngineConfig { output: Some("speaker-A".into()), ..Default::default() });
+        wait_for(|| w17_active(&e) == Some(0));
+        e.set_output_device_scoped(71, Some("denied-output".into()));
+        wait_for(|| f.old_output_entered.load(Ordering::SeqCst));
+        f.output_lives.lock().unwrap()[0].store(false, Ordering::Release);
+        assert!(matches!(events.recv_timeout(Duration::from_secs(5)).unwrap(), EngineEvent::NoSpeakers(_)));
+        assert_eq!(w17_active(&e), None);
+        w17_seed_output(&e);
+        assert_eq!(rms(&w17_sample_output(&f, 0)), 0.0);
+        assert_eq!(rms(&w17_sample_output(&f, 1)), 0.0);
+        f.release_old_output.store(true, Ordering::SeqCst);
+        assert!(matches!(events.recv_timeout(Duration::from_secs(5)).unwrap(),
+            EngineEvent::OutputDeviceApplied { request: 71, result: Err(_), .. }));
+        e.set_output_device_scoped(72, Some("speaker-A".into()));
+        match events.recv_timeout(Duration::from_secs(5)).unwrap() {
+            EngineEvent::OutputDeviceApplied { request: 72, result: Ok(Some(route)), .. } => {
+                assert_eq!(route.id, "speaker-A");
+                assert_ne!(route.serial, 82);
+            }
+            other => panic!("expected the explicit A reopen, got {other:?}"),
+        }
+        assert!(rms(&w17_sample_output(&f, 2)) > 0.001);
+        assert_eq!(f.opens.load(Ordering::SeqCst), 0);
+    }
+
     #[test]
     fn w15_late_output_cannot_claim_the_new_route() {
         let _serial=SERIAL.lock().unwrap_or_else(|p|p.into_inner());
         let (e,f,events)=engine(EngineConfig::default());
+        wait_for(|| w17_active(&e) == Some(0));
         e.set_output_device_scoped(41,Some("old-output".into()));
         wait_for(|| f.old_output_entered.load(Ordering::SeqCst));
         e.set_output_device_scoped(42,Some("current-output".into()));
@@ -990,6 +1267,10 @@ mod tests {
                 other => panic!("expected only ordered speaker receipts, got {other:?}"),
             }
         }
+        w17_seed_output(&e);
+        assert_eq!(rms(&w17_sample_output(&f, 0)), 0.0, "retired A must not receive PCM");
+        assert_eq!(rms(&w17_sample_output(&f, 1)), 0.0, "late B must not receive PCM");
+        assert!(rms(&w17_sample_output(&f, 2)) > 0.001, "C alone owns the queue");
         assert_eq!(f.opens.load(Ordering::SeqCst),0);
     }
 

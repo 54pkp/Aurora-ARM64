@@ -92,8 +92,23 @@ pub(crate) enum ControllerOverviewAction {
     OpenOverviewHelp,
     SelectActionSet(usize),
     ToggleExtendedButtons(bool), // expected saved value
-    OpenPaddle(usize, bool),
+    OpenPaddle(usize, PaddleSource),
     OpenOverviewGyro,
+}
+
+/// Which actual overview cell opened the existing rear-button editor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PaddleSource { Binding, Gear, Commands }
+
+impl PaddleSource {
+    pub(crate) fn opener(self, app: AppId, slot: usize) -> Option<Id> {
+        match self {
+            Self::Binding if slot < 4 => Some(overview_paddle_id(app, slot, false)),
+            Self::Gear if slot < 4 => Some(overview_paddle_id(app, slot, true)),
+            Self::Commands if slot == 3 => Some(overview_r5_commands_id(app)),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -178,6 +193,10 @@ pub(crate) fn overview_gyro_id(app_id: AppId) -> Id {
 
 pub(crate) fn overview_extended_buttons_id(app_id: AppId) -> Id {
     quick_id(app_id, "extended-buttons")
+}
+
+pub(crate) fn overview_r5_commands_id(app_id: AppId) -> Id {
+    quick_id(app_id, "r5-commands")
 }
 
 pub(crate) fn overview_paddle_id(app_id: AppId, slot: usize, gear: bool) -> Id {
@@ -557,21 +576,21 @@ fn draw_overview_quick(
             if quick_control(ui, focus, clip, overview_paddle_id(model.app_id, slot, false), key,
                 &quick.rear_bindings[slot], Some(label), field, false,
                 model.can_edit && key.width() >= paint::MIN_HIT_TARGET_PX, s)
-            { intent.get_or_insert(Action::OpenPaddle(slot, false)); }
+            { intent.get_or_insert(Action::OpenPaddle(slot, PaddleSource::Binding)); }
             if gear.width() >= paint::MIN_HIT_TARGET_PX && quick_control(ui, focus, clip,
                 overview_paddle_id(model.app_id, slot, true), gear,
                 if inline_gear { icons::GEAR } else { t!("Edit binding") },
                 Some(t!("Edit binding")), field, false, model.can_edit, s)
-            { intent.get_or_insert(Action::OpenPaddle(slot, true)); }
+            { intent.get_or_insert(Action::OpenPaddle(slot, PaddleSource::Gear)); }
         }
         y += (4 / cols) as f32 * (rear_h + gap);
         let row = Rect::from_min_size(pos2(left,y),vec2(width,card_h));
-        if quick_control(ui, focus, clip, quick_id(model.app_id, "r5-commands"), row,
+        if quick_control(ui, focus, clip, overview_r5_commands_id(model.app_id), row,
             t!("R5 commands"), Some(t!("Edit binding")), field, false,
             model.can_edit && width >= paint::MIN_HIT_TARGET_PX, s)
         {
             // Existing R5 Menu owns add/edit/remove and secondary-command policy.
-            intent.get_or_insert(Action::OpenPaddle(3, true));
+            intent.get_or_insert(Action::OpenPaddle(3, PaddleSource::Commands));
         }
         y += card_h + gap;
     }
@@ -1039,8 +1058,11 @@ mod tests {
                 gyro_mode: "Off", action_sets: ["Default", "Combat", "Menu"].map(str::to_owned).to_vec(), active_action_set: Some(0) }),
         };
         for (target, expected) in [
-            (overview_paddle_id(42, 2, false), Some(Action::OpenPaddle(2, false))),
-            (overview_paddle_id(42, 2, true), Some(Action::OpenPaddle(2, true))),
+            (overview_paddle_id(42, 2, false), Some(Action::OpenPaddle(2, PaddleSource::Binding))),
+            (overview_paddle_id(42, 2, true), Some(Action::OpenPaddle(2, PaddleSource::Gear))),
+            (overview_paddle_id(42, 3, false), Some(Action::OpenPaddle(3, PaddleSource::Binding))),
+            (overview_paddle_id(42, 3, true), Some(Action::OpenPaddle(3, PaddleSource::Gear))),
+            (overview_r5_commands_id(42), Some(Action::OpenPaddle(3, PaddleSource::Commands))),
             (overview_gyro_id(42), None),
         ] {
             let ctx = egui::Context::default();

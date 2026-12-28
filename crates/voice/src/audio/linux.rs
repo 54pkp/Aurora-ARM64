@@ -7,7 +7,7 @@
 //! enumeration opens a graph connection and playback opens a sink. PCM never
 //! leaves the process pipes or goes to disk.
 
-use super::{Device, DeviceRoute, Devices, OnFrame, Pull, Stream};
+use super::{Device, DeviceRoute, Devices, OnFrame, Pull, Stream, output_cancelled};
 use crate::codec::{FRAME, SAMPLE_RATE};
 use serde_json::Value;
 use std::io::{self, Read, Write};
@@ -256,6 +256,17 @@ impl Graph {
         }
         Ok(active.then_some((stream.node, stream.serial)))
     }
+
+    fn check_output_link(&self, chosen: &Endpoint, route: &DeviceRoute, follows_default: bool, link: ActiveLink) -> Result<(), String> {
+        if chosen.direction != Direction::Output {
+            return Err("PipeWire stream is not playback".into());
+        }
+        self.check_route(chosen, route, follows_default)?;
+        if self.stream_linked(chosen, link.pid)? != Some(link.stream) {
+            return Err("PipeWire playback route lost or replaced before selection".into());
+        }
+        Ok(())
+    }
 }
 
 // Reap every child, including errors during setup/read/write. These direct
@@ -430,8 +441,17 @@ enum Pump {
     Playback(Pull),
 }
 
+#[derive(Clone, Copy)]
+struct ActiveLink {
+    pid: u32,
+    stream: (u64, u64),
+}
+
 struct Running {
     route: DeviceRoute,
+    chosen: Endpoint,
+    follows_default: bool,
+    link: Option<ActiveLink>,
     signal: Arc<Signal>,
     supervisor: Option<JoinHandle<()>>,
 }
@@ -443,6 +463,28 @@ impl Stream for Running {
 
     fn failure(&self) -> Option<String> {
         self.signal.failure.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn confirm_output_route(&self, cancelled: &AtomicBool) -> Result<DeviceRoute, String> {
+        output_cancelled(cancelled)?;
+        let route = self.route().ok_or("PipeWire output stopped before selection could be confirmed")?;
+        let link = self.link.ok_or("PipeWire output has no confirmed live stream")?;
+        // The ready notification proves a previous verified graph and one
+        // media frame, not that a candidate is still bound at commit time.
+        snapshot(cancelled)?.check_output_link(&self.chosen, &route, self.follows_default, link)?;
+        output_cancelled(cancelled)?;
+        if self.route().as_ref() != Some(&route) {
+            return Err("PipeWire output stopped during selection".into());
+        }
+        Ok(route)
+    }
+
+    fn retire_output(&self) {
+        self.signal.verified.store(false, Ordering::Release);
+        self.signal.stop.store(true, Ordering::Release);
+        if let Some(thread) = &self.supervisor {
+            thread.thread().unpark();
+        }
     }
 }
 
@@ -466,7 +508,7 @@ fn supervise(
     follows_default: bool,
     pump: Pump,
     signal: Arc<Signal>,
-    ready: mpsc::SyncSender<Result<(), String>>,
+    ready: mpsc::SyncSender<Result<ActiveLink, String>>,
 ) {
     // On input this whole worker is created only by Backend::open_input.
     // Device listing and the playback constructor never reach this capture arm.
@@ -572,8 +614,11 @@ fn supervise(
             last_io = Instant::now();
             // Require service proof AND a complete post-proof frame. This is
             // not a physical loopback measurement.
-            if signal.verified.load(Ordering::Acquire) && let Some(tx) = ready.take() {
-                let _ = tx.send(Ok(()));
+            if signal.verified.load(Ordering::Acquire)
+                && let Some(stream) = linked_stream
+                && let Some(tx) = ready.take()
+            {
+                let _ = tx.send(Ok(ActiveLink { pid, stream }));
             }
         } else if last_io.elapsed() >= STALL {
             break Some(format!("PipeWire {} stopped transferring frames", chosen.direction.label()));
@@ -583,16 +628,16 @@ fn supervise(
 
     signal.verified.store(false, Ordering::Release);
     signal.stop.store(true, Ordering::Release);
-    // Stop/reap native audio before joining I/O, so blocked capture/read or
-    // playback/write wakes up even if its PipeWire graph stopped making progress.
+    if let Some(error) = fault {
+        signal.fail(error.clone());
+        if let Some(tx) = ready.take() {
+            let _ = tx.send(Err(error));
+        }
+    }
+    // Fail closed before potentially blocking teardown. Closing the pipe
+    // releases I/O even if the service graph stopped making progress.
     drop(child);
     io.thread().unpark();
-    if let Some(error) = fault {
-        if let Some(tx) = ready.take() {
-            let _ = tx.send(Err(error.clone()));
-        }
-        signal.fail(error);
-    }
     let _ = io.join();
 }
 
@@ -601,9 +646,10 @@ pub fn resolve_input(device: Option<&str>) -> Result<DeviceRoute, String> {
     graph.route(graph.pick(Direction::Input, device)?)
 }
 
-fn open(direction: Direction, requested: Option<&str>, expected: Option<&DeviceRoute>, pump: Pump) -> Result<Box<dyn Stream>, String> {
+fn open(direction: Direction, requested: Option<&str>, expected: Option<&DeviceRoute>, pump: Pump, cancelled: Option<&AtomicBool>) -> Result<Box<dyn Stream>, String> {
     let signal = Arc::new(Signal::default());
-    let graph = snapshot(&signal.stop)?;
+    let cancel = cancelled.unwrap_or(&signal.stop);
+    let graph = snapshot(cancel)?;
     let chosen = graph.pick(direction, requested)?.clone();
     let route = graph.route(&chosen)?;
     if expected.is_some_and(|expected| expected != &route) {
@@ -613,15 +659,34 @@ fn open(direction: Direction, requested: Option<&str>, expected: Option<&DeviceR
     let actual = route.clone();
     let follows_default = requested.is_none();
     let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+    let endpoint = chosen.clone();
+    if let Some(cancelled) = cancelled {
+        output_cancelled(cancelled)?;
+    }
     let supervisor = thread::Builder::new().name(format!("voice-pw-{}", direction.label()))
         .spawn(move || supervise(chosen, actual, follows_default, pump, state, ready_tx))
         .map_err(|e| e.to_string())?;
-    let stream = Running { route, signal, supervisor: Some(supervisor) };
-    match ready_rx.recv_timeout(STALL + DUMP_LIMIT + TICK) {
-        Ok(Ok(())) if stream.route().is_some() => Ok(Box::new(stream)),
-        Ok(Ok(())) => Err(format!("PipeWire {} lost its route during setup", direction.label())),
-        Ok(Err(error)) => Err(error),
-        Err(_) => Err(format!("timed out opening PipeWire {}", direction.label())),
+    let mut stream = Running { route, chosen: endpoint, follows_default, link: None, signal: signal.clone(), supervisor: Some(supervisor) };
+    let deadline = Instant::now() + STALL + DUMP_LIMIT + TICK;
+    loop {
+        if let Some(cancelled) = cancelled {
+            output_cancelled(cancelled)?;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(format!("timed out opening PipeWire {}", direction.label()));
+        }
+        match ready_rx.recv_timeout(TICK.min(remaining)) {
+            Ok(Ok(link)) if stream.route().is_some() => {
+                stream.link = Some(link);
+                return Ok(Box::new(stream));
+            }
+            Ok(Ok(_)) => return Err(format!("PipeWire {} lost its route during setup", direction.label())),
+            Ok(Err(error)) => return Err(error),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) =>
+                return Err(format!("PipeWire {} stopped during setup", direction.label())),
+        }
     }
 }
 
@@ -630,11 +695,15 @@ pub fn open_input(device: Option<&str>, on_frame: OnFrame) -> Result<Box<dyn Str
 }
 
 pub fn open_input_pinned(device: Option<&str>, pin: Option<&DeviceRoute>, on_frame: OnFrame) -> Result<Box<dyn Stream>, String> {
-    open(Direction::Input, device, pin, Pump::Capture(on_frame))
+    open(Direction::Input, device, pin, Pump::Capture(on_frame), None)
 }
 
 pub fn open_output(device: Option<&str>, pull: Pull) -> Result<Box<dyn Stream>, String> {
-    open(Direction::Output, device, None, Pump::Playback(pull))
+    open(Direction::Output, device, None, Pump::Playback(pull), None)
+}
+
+pub fn open_output_candidate(device: Option<&str>, pull: Pull, cancelled: &AtomicBool) -> Result<Box<dyn Stream>, String> {
+    open(Direction::Output, device, None, Pump::Playback(pull), Some(cancelled))
 }
 
 #[cfg(test)]
@@ -709,6 +778,40 @@ mod tests {
         let mut graph = Graph::parse(GRAPH).unwrap();
         graph.endpoints.push(Endpoint { node: 75, serial: chosen.serial, ..chosen.clone() });
         assert!(graph.pick(Direction::Output, None).is_err());
+    }
+
+    #[test]
+    fn w17_default_rebind_and_graph_identity_never_adopt_a_stranger() {
+        let mut graph = Graph::parse(GRAPH).unwrap();
+        let a = graph.pick(Direction::Output, None).unwrap().clone();
+        let a_route = graph.route(&a).unwrap();
+        let b = Endpoint {
+            device: Device { id: "sink.other".into(), name: a.device.name.clone() },
+            serial: 29, node: 19, direction: Direction::Output,
+        };
+        graph.endpoints.push(b.clone());
+        graph.clients.push((31, 9001));
+        graph.streams.push(GraphStream { node: 32, serial: 700, client: 31, direction: Direction::Output });
+        graph.links.push(GraphLink { from: 32, to: a.node, active: true });
+        let link = ActiveLink { pid: 9001, stream: (32, 700) };
+        assert!(graph.check_output_link(&a, &a_route, true, link).is_ok());
+
+        graph.default_output = Some(b.device.id.clone());
+        assert!(graph.check_output_link(&a, &a_route, true, link).is_err());
+        assert!(graph.check_output_link(&a, &a_route, false, link).is_ok());
+        assert!(graph.check_output_link(&b, &graph.route(&b).unwrap(), true, link).is_err());
+        graph.links[0].to = b.node;
+        assert!(graph.check_output_link(&a, &a_route, false, link).is_err());
+        let b_route = graph.route(&b).unwrap();
+        assert!(graph.check_output_link(&b, &b_route, true, link).is_ok());
+        graph.streams[0].serial += 1; // same node ID, not the same native stream
+        assert!(graph.check_output_link(&b, &b_route, true, link).is_err());
+        let link = ActiveLink { pid: 9001, stream: (32, 701) };
+        graph.instance = Some(502);
+        assert!(graph.check_output_link(&b, &b_route, true, link).is_err());
+        graph.instance = Some(501);
+        graph.endpoints.iter_mut().find(|p| p.node == b.node).unwrap().serial += 1;
+        assert!(graph.check_output_link(&b, &b_route, true, link).is_err());
     }
 
     #[test]

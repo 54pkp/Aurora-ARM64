@@ -409,7 +409,7 @@ fn news_gesture(ui: &Ui, key: &str, clip: Rect, scale: f32) -> (bool, f32) {
         if let (Some(start), Some(current)) = (g.start, pos) {
             if down || released {
                 let travel = current - start;
-                if travel.length_sq() >= (8.0 * scale.max(0.5)).powi(2) { g.dragged = true; }
+                if travel.length_sq() >= home_touch_slop(scale).powi(2) { g.dragged = true; }
                 if g.dragged && travel.x.abs() >= travel.y.abs() {
                     delta = g.last.map_or(0.0, |last| last.x - current.x);
                 }
@@ -420,6 +420,194 @@ fn news_gesture(ui: &Ui, key: &str, clip: Rect, scale: f32) -> (bool, f32) {
         if released || !down { *g = Default::default(); }
         (suppress, delta)
     })
+}
+
+fn home_touch_slop(scale: f32) -> f32 {
+    8.0 * scale.max(0.5)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RecentsAxis {
+    Pending,
+    Horizontal,
+    Vertical,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RecentsContact(egui::TouchDeviceId, egui::TouchId);
+
+#[derive(Clone, Copy, PartialEq)]
+struct RecentsTouchScope {
+    viewport: egui::ViewportId,
+    visit: u64,
+    scale: f32,
+    css: f32,
+    pixels_per_point: f32,
+    extent: (egui::Vec2, f32),
+}
+
+#[derive(Clone, Copy)]
+struct RecentsPress {
+    contact: RecentsContact,
+    origin: Pos2,
+    last: Pos2,
+    card: Option<Id>,
+    axis: RecentsAxis,
+    sampled_at: f64,
+    velocity_x: f32,
+}
+
+#[derive(Clone, Default)]
+struct RecentsTouch {
+    scope: Option<RecentsTouchScope>,
+    frame: Option<u64>,
+    press: Option<RecentsPress>,
+    coast: Option<(f64, f32)>,
+    block_click: bool,
+}
+
+#[derive(Default)]
+struct RecentsTouchFrame {
+    x: f32,
+    y: f32,
+    tap: Option<Id>,
+    block_click: bool,
+    hold_x: bool,
+    repaint: bool,
+}
+
+impl RecentsTouch {
+    #[allow(clippy::too_many_arguments)]
+    fn observe(
+        &mut self,
+        scope: RecentsTouchScope,
+        frame: u64,
+        now: f64,
+        enabled: bool,
+        take_over: bool,
+        reduced_motion: bool,
+        rail: Rect,
+        events: &[(RecentsContact, egui::TouchPhase, Pos2)],
+        card_at: impl Fn(Pos2) -> Option<Id>,
+    ) -> RecentsTouchFrame {
+        if reduced_motion {
+            self.coast = None;
+        }
+        if self.scope == Some(scope) && self.frame == Some(frame) && enabled && !take_over {
+            return RecentsTouchFrame {
+                block_click: self.block_click || !events.is_empty(),
+                hold_x: self.press.is_some_and(|press| press.axis != RecentsAxis::Vertical),
+                ..Default::default()
+            };
+        }
+        let stale = self.scope.is_some_and(|old| old != scope)
+            || self.frame.is_some_and(|last| frame != last.wrapping_add(1));
+        self.scope = Some(scope);
+        self.frame = Some(frame);
+        self.block_click = self.press.is_some() || !events.is_empty();
+        if stale || !enabled || take_over || !now.is_finite() {
+            self.press = None;
+            self.coast = None;
+        }
+        let mut result = RecentsTouchFrame { block_click: self.block_click, ..Default::default() };
+        if !enabled || take_over || !now.is_finite() {
+            return result;
+        }
+        let mut new_coast = false;
+        let mut began = false;
+        for &(contact, phase, point) in events {
+            use egui::TouchPhase::{Cancel, End, Move, Start};
+            match phase {
+                Start => {
+                    self.coast = None;
+                    // One contact can own this frame; never let a second finger
+                    // take over from a contact released later in the same pass.
+                    if !began && self.press.is_none() && result.tap.is_none() && rail.is_positive()
+                        && point.x.is_finite() && point.y.is_finite() && rail.contains(point)
+                    {
+                        began = true;
+                        self.press = Some(RecentsPress {
+                            contact, origin: point, last: point, card: card_at(point),
+                            axis: RecentsAxis::Pending, sampled_at: now, velocity_x: 0.0,
+                        });
+                    }
+                }
+                Move | End | Cancel => {
+                    let Some(press) = self.press.as_mut().filter(|press| press.contact == contact)
+                        else { continue; };
+                    began = true;
+                    if phase == Cancel || !point.x.is_finite() || !point.y.is_finite() {
+                        self.press = None;
+                        continue;
+                    }
+                    let travel = point - press.origin;
+                    let was_pending = press.axis == RecentsAxis::Pending;
+                    if was_pending && travel.length_sq() >= home_touch_slop(scope.scale).powi(2) {
+                        // The first decisive motion owns the axis, including a later reversal.
+                        press.axis = if travel.x.abs() > travel.y.abs() { RecentsAxis::Horizontal }
+                            else { RecentsAxis::Vertical };
+                    }
+                    let delta = if was_pending { -travel } else { press.last - point };
+                    match press.axis {
+                        RecentsAxis::Horizontal => {
+                            result.x += delta.x;
+                            let dt = (now - press.sampled_at) as f32;
+                            if dt < 0.0 || dt > 0.08 {
+                                press.velocity_x = 0.0;
+                            } else if delta.x != 0.0 && dt >= 0.001 {
+                                press.velocity_x = (delta.x / dt)
+                                    .clamp(-2200.0 * scope.scale, 2200.0 * scope.scale);
+                            } else if delta.x != 0.0
+                                && delta.x.signum() != press.velocity_x.signum()
+                            {
+                                press.velocity_x = 0.0;
+                            }
+                        }
+                        RecentsAxis::Vertical => result.y += delta.y,
+                        RecentsAxis::Pending => {}
+                    }
+                    // A release with no travel must not refresh a stale flick sample.
+                    if point != press.last {
+                        press.last = point;
+                        press.sampled_at = now;
+                    }
+                    if phase == End {
+                        if press.axis == RecentsAxis::Pending && rail.contains(point)
+                            && press.card.is_some() && press.card == card_at(point)
+                        {
+                            result.tap = press.card;
+                        } else if press.axis == RecentsAxis::Horizontal && !reduced_motion
+                            && now - press.sampled_at <= 0.08
+                            && press.velocity_x.abs() >= 12.0 * scope.scale
+                        {
+                            self.coast = Some((now, press.velocity_x));
+                            new_coast = true;
+                        }
+                        self.press = None;
+                    }
+                }
+            }
+        }
+        if let Some((last, velocity)) = self.coast {
+            let dt = (now - last) as f32;
+            if !new_coast && dt > 0.0 && dt <= 0.25 {
+                // Integrate v(t)=v0*e^(-10t), using actual elapsed seconds rather than frames.
+                let decay = (-10.0 * dt).exp();
+                result.x += velocity * (1.0 - decay) / 10.0;
+                self.coast = (velocity.abs() * decay >= 12.0 * scope.scale)
+                    .then_some((now, velocity * decay));
+            } else if !new_coast && !(0.0..=0.25).contains(&dt) {
+                self.coast = None;
+            }
+        }
+        result.hold_x = self.press.is_some_and(|press| press.axis != RecentsAxis::Vertical);
+        result.repaint = self.coast.is_some();
+        result
+    }
+}
+
+fn recents_touch_id() -> Id {
+    Id::unique("steam-home-carousel-touch")
 }
 
 fn paint_news_status(bp: &mut BigPicture, ui: &Ui, left: f32, top: f32, width: f32,
@@ -864,6 +1052,7 @@ pub(crate) fn draw(
         )),
         calibrated_css,
         &card_compat,
+        f.x || f.y || f.lt || f.rt || f.stick_scroll != 0.0,
     );
     let retry = ui.ctx().data_mut(|d| {
         d.remove::<HomeNewsLive>(home_news_live_id());
@@ -891,7 +1080,7 @@ fn draw_inner_with_art(
     news_unit: Option<f32>,
     portrait_art: Option<gap15::PortraitArt<'_>>,
 ) -> (f32, Option<HomeAction>) {
-    draw_inner_calibrated(bp, ui, input, model, backdrop, news_unit, portrait_art, None, &[])
+    draw_inner_calibrated(bp, ui, input, model, backdrop, news_unit, portrait_art, None, &[], false)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -905,6 +1094,7 @@ fn draw_inner_calibrated(
     portrait_art: Option<gap15::PortraitArt<'_>>,
     calibrated_css: Option<f32>,
     card_compat: &[(bool, bool)],
+    other_pad_input: bool,
 ) -> (f32, Option<HomeAction>) {
     let s = primitives::sanitize_scale(input.scale);
     let view = input.view;
@@ -967,6 +1157,7 @@ fn draw_inner_calibrated(
 
     // 2. An empty recent-games strip must not hide independent news/friends/recommendations.
     if model.carousel.is_empty() {
+        ui.ctx().data_mut(|data| data.remove::<RecentsTouch>(recents_touch_id()));
         ui.ctx().data_mut(|data| data.insert_temp(Id::unique("steam-home-carousel-caption-motion"),
             HomeLabelMotion { page_epoch: bp.page_since.to_bits(), focus: None, started: None }));
         hero_motion::clear(ui.ctx());
@@ -999,19 +1190,70 @@ fn draw_inner_calibrated(
         0.0
     };
 
+    let rail = layout.strip_rect.intersect(view).intersect(clip);
+    let focus_id_for = |card: &HomeCarouselCardLayout| if card.is_go_to_library {
+        go_to_library_id()
+    } else {
+        model.carousel[card.index].focus_id
+    };
+    let card_at = |p| {
+        if rail.contains(p) { layout.cards.iter().find(|c| c.rect.contains(p)).map(focus_id_for) }
+        else { None }
+    };
+    let tap_or_move_from_pad = other_pad_input || input.lb || input.rb || input.start
+        || bp.focus.last_dir.is_some()
+        || bp.focus.current.is_some_and(|id| bp.focus.controller_press_on(id));
+    let events = ui.input(|i| i.events.iter().filter_map(|event| match event {
+        egui::Event::Touch { device_id, id, phase, pos, .. } =>
+            Some((RecentsContact(*device_id, *id), *phase, *pos)),
+        _ => None,
+    }).collect::<Vec<_>>());
+    let raw_wheel = wheel_x != 0.0 && events.is_empty() && ui.input(|i| i.events.iter().any(
+        |event| matches!(event, egui::Event::MouseWheel { delta, .. } if delta.x != 0.0),
+    ));
+    let scope = RecentsTouchScope {
+        viewport: ui.ctx().viewport_id(), visit: bp.page_focus_epoch, scale: s, css: layout_css,
+        pixels_per_point: ui.ctx().pixels_per_point(), extent,
+    };
+    let enabled = ui.is_enabled() && super::super::handoff::focused(ui.ctx());
+    let frame = ui.ctx().cumulative_frame_nr();
+    let touch = ui.ctx().data_mut(|data| {
+        data.get_temp_mut_or_default::<RecentsTouch>(recents_touch_id()).observe(
+            scope, frame, input.now, enabled, tap_or_move_from_pad || raw_wheel,
+            input.reduced_motion, rail, &events, card_at,
+        )
+    });
+    if touch.y != 0.0 {
+        // Same vertical owner as BigPicture::frame, which clamps to page height
+        // after this Home draw. A horizontal drag never writes this scroller.
+        let page = bp.scroller("page");
+        page.pos = (page.pos + touch.y).max(0.0);
+        page.target = page.pos;
+        ui.ctx().request_repaint();
+    }
+
     // Registration pass in reading order (`0..=game_count`).
     let mut registered: Vec<(HomeCarouselCardLayout, Id, Hit)> =
         Vec::with_capacity(layout.cards.len());
     for card_layout in &layout.cards {
-        let focus_id = if card_layout.is_go_to_library {
-            go_to_library_id()
-        } else {
-            model.carousel[card_layout.index].focus_id
-        };
+        let focus_id = focus_id_for(card_layout);
         if card_layout.index == 0 {
             bp.preferred = Some(focus_id);
         }
-        let hit = bp.focus.item(ui, focus_id, card_layout.rect, clip, Place::Page);
+        // egui emits a fallback mouse click alongside the real Touch event.
+        // Leave the logical pad item registered while fencing that duplicate.
+        let tapped = touch.tap == Some(focus_id) && action.is_none();
+        if tapped {
+            bp.focus.current = Some(focus_id);
+            bp.focus.by_pointer = false;
+            if let Some(policy) = ui.ctx().data(|d| d.get_temp::<super::super::nav_sound::PlaybackPolicy>(
+                Id::unique("aurora_nav_sound_policy"))) {
+                super::super::nav_sound::play_with_policy(super::super::nav_sound::Cue::Confirm, policy);
+            }
+        }
+        let hit_clip = if touch.block_click { Rect::NOTHING } else { clip };
+        let mut hit = bp.focus.item(ui, focus_id, card_layout.rect, hit_clip, Place::Page);
+        hit.activated |= tapped;
         #[cfg(test)]
         tests::capture_long_recents_hit(ui, input.now, focus_id, &hit);
         if !card_layout.is_go_to_library && let Some(response)=hit.response.as_ref() {
@@ -1021,7 +1263,8 @@ fn draw_inner_calibrated(
         // A viewport or UI-scale change can hide a still-selected card
         // without producing a D-pad move. Follow only the non-pointer focus
         // and leave a manual wheel scroll on this frame alone.
-        if hit.focused && (bp.focus.moved || (extent_changed && !bp.focus.by_pointer && wheel_x == 0.0)) {
+        if hit.focused && (bp.focus.moved || (extent_changed && !bp.focus.by_pointer
+            && wheel_x == 0.0 && touch.x == 0.0 && !touch.block_click)) {
             let start_x =
                 card_layout.rect.left() - (view.left() + layout.gutter) + carousel_scroll_x;
             let end_x = start_x + card_layout.rect.width();
@@ -1091,16 +1334,28 @@ fn draw_inner_calibrated(
         );
     }
 
-    // Horizontal pointer wheel scrolling over the carousel strip.
+    // Keep wheel/Pad easing, but direct touch follows the finger without a
+    // second interpolation step. The already-painted layout is from pos-before.
     {
         let sc = bp.scroller("steam-home-carousel");
-        if wheel_x != 0.0 {
+        if touch.x != 0.0 {
+            sc.pos += touch.x;
+            sc.target = sc.pos;
+        } else if touch.hold_x || touch.block_click && !raw_wheel {
+            sc.target = sc.pos;
+        } else if wheel_x != 0.0 {
             sc.target -= wheel_x;
         }
+        let intended = sc.pos;
         sc.clamp(layout.content_width, strip_avail_w);
         sc.step(ui);
-        // Geometry for this paint pass used the previous position. Ensure a
-        // snapped position (including reduced motion) paints on the next pass.
+        if touch.repaint && touch.x != 0.0 && sc.pos != intended {
+            ui.ctx().data_mut(|data| {
+                data.get_temp_mut_or_default::<RecentsTouch>(recents_touch_id()).coast = None;
+            });
+        } else if touch.repaint {
+            ui.ctx().request_repaint();
+        }
         if sc.pos != carousel_scroll_x {
             ui.ctx().request_repaint();
         }
@@ -4369,6 +4624,167 @@ mod tests {
     use super::*;
     use egui::Shape;
 
+    fn recents_test_touch(device: u64, id: u64, phase: egui::TouchPhase, x: f32, y: f32)
+        -> (RecentsContact, egui::TouchPhase, Pos2)
+    {
+        (RecentsContact(egui::TouchDeviceId(device), egui::TouchId(id)), phase, pos2(x, y))
+    }
+
+    #[derive(Default)]
+    struct RecentsTouchFixture {
+        state: RecentsTouch,
+        frame: u64,
+    }
+
+    impl RecentsTouchFixture {
+        fn step(&mut self, time: f64, visit: u64, scale: f32, enabled: bool,
+            pad: bool, reduced: bool, events: &[(RecentsContact, egui::TouchPhase, Pos2)])
+            -> RecentsTouchFrame
+        {
+            self.frame += 1;
+            let rails = Rect::from_min_max(pos2(5.0, 5.0), pos2(100.0, 60.0));
+            self.state.observe(
+                RecentsTouchScope { viewport: egui::ViewportId::ROOT, visit, scale,
+                    css: 1.0, pixels_per_point: 1.0,
+                    extent: (rails.size(), 145.0) },
+                self.frame, time, enabled, pad, reduced, rails, events,
+                |pos| (pos.x >= 78.0 && rails.contains(pos)).then_some(go_to_library_id()),
+            )
+        }
+    }
+
+    #[test]
+    fn recents_touch_owns_only_originating_contact_and_clipped_tail_taps_once() {
+        use egui::TouchPhase::{End, Move, Start};
+        let mut f = RecentsTouchFixture::default();
+        let finger = |phase, x, y| recents_test_touch(1, 5, phase, x, y);
+        // A gesture starting outside the clipped tail cannot enter from the right.
+        f.step(0.0, 1, 1.0, true, false, true, &[finger(Start, 102.0, 25.0)]);
+        let outside = f.step(0.01, 1, 1.0, true, false, true, &[finger(End, 98.0, 25.0)]);
+        assert!(outside.tap.is_none() && outside.block_click && outside.x == 0.0);
+        f.step(0.02, 1, 1.0, true, false, true, &[finger(Start, 98.0, 25.0)]);
+        let other = f.step(0.03, 1, 1.0, true, false, true, &[
+            recents_test_touch(2, 5, Move, 10.0, 15.0),
+            recents_test_touch(2, 5, End, 98.0, 25.0),
+        ]);
+        assert!(other.tap.is_none() && other.x == 0.0 && other.y == 0.0);
+        let tap = f.step(0.04, 1, 1.0, true, false, true, &[finger(End, 96.0, 25.0)]);
+        assert_eq!(tap.tap, Some(go_to_library_id()));
+        assert!(tap.block_click, "reject egui synthetic mouse replay");
+        let neutral = f.step(0.05, 1, 1.0, true, false, true, &[]);
+        assert!(neutral.tap.is_none() && !neutral.block_click);
+    }
+
+    #[test]
+    fn recents_touch_locks_first_axis_and_does_not_click_after_reversing_or_releasing_outside() {
+        use egui::TouchPhase::{End, Move, Start};
+        let mut f = RecentsTouchFixture::default();
+        let finger = |phase, x, y| recents_test_touch(1, 5, phase, x, y);
+        f.step(0.0, 1, 1.0, true, false, true, &[finger(Start, 93.0, 25.0)]);
+        let horizontal = f.step(0.01, 1, 1.0, true, false, true, &[finger(Move, 70.0, 40.0)]);
+        assert_eq!((horizontal.x, horizontal.y), (23.0, 0.0));
+        let reverse = f.step(0.02, 1, 1.0, true, false, true, &[finger(Move, 94.0, 64.0)]);
+        assert_eq!((reverse.x, reverse.y), (-24.0, 0.0));
+        let released = f.step(0.03, 1, 1.0, true, false, true, &[finger(End, 106.0, 65.0)]);
+        assert!(released.tap.is_none() && released.block_click && !released.repaint);
+        f.step(0.04, 1, 1.0, true, false, true, &[finger(Start, 85.0, 25.0)]);
+        let vertical = f.step(0.05, 1, 1.0, true, false, true, &[finger(Move, 80.0, 12.0)]);
+        assert_eq!((vertical.x, vertical.y), (0.0, 13.0));
+        let vertical_release = f.step(0.06, 1, 1.0, true, false, true, &[finger(End, 100.0, 14.0)]);
+        assert_eq!((vertical_release.x, vertical_release.y), (0.0, -2.0));
+        assert!(vertical_release.tap.is_none() && !vertical_release.repaint);
+    }
+
+    #[test]
+    fn recents_touch_inertia_integrates_real_time_and_reduced_motion_never_coasts() {
+        use egui::TouchPhase::{End, Move, Start};
+        let finger = |phase, x| recents_test_touch(1, 5, phase, x, 25.0);
+        let fling = |reduced| {
+            let mut f = RecentsTouchFixture::default();
+            f.step(0.0, 1, 1.0, true, false, reduced, &[finger(Start, 92.0)]);
+            f.step(0.02, 1, 1.0, true, false, reduced, &[finger(Move, 70.0)]);
+            let release = f.step(0.03, 1, 1.0, true, false, reduced, &[finger(End, 70.0)]);
+            assert_eq!(release.repaint, !reduced);
+            f
+        };
+        let mut fine = fling(false);
+        let many = (1..=12).map(|n| {
+            fine.step(0.03 + f64::from(n) / 120.0, 1, 1.0, true, false, false, &[]).x
+        }).sum::<f32>();
+        let mut coarse = fling(false);
+        let one = coarse.step(0.13, 1, 1.0, true, false, false, &[]).x;
+        assert!(one > 0.0 && (one - many).abs() < 0.01, "{one} vs {many}");
+        assert_eq!(fling(true).step(0.13, 1, 1.0, true, false, true, &[]).x, 0.0);
+        let mut stopped = fling(false);
+        let aborted = stopped.step(0.09, 1, 1.0, true, true, false, &[]);
+        assert!(aborted.x == 0.0 && !aborted.repaint);
+    }
+
+    #[test]
+    fn recents_touch_does_not_rearm_after_scale_visit_focus_pad_or_cancel() {
+        use egui::TouchPhase::{Cancel, End, Start};
+        let finger = |phase| recents_test_touch(1, 5, phase, 92.0, 25.0);
+        for (visit, scale, enabled, pad) in [(2, 1.0, true, false), (1, 1.5, true, false),
+            (1, 1.0, false, false), (1, 1.0, true, true)]
+        {
+            let mut f = RecentsTouchFixture::default();
+            f.step(0.0, 1, 1.0, true, false, false, &[finger(Start)]);
+            let denied = f.step(0.01, visit, scale, enabled, pad, false, &[finger(End)]);
+            assert!(denied.tap.is_none() && denied.block_click && !denied.repaint);
+            let late = f.step(0.02, visit, scale, true, false, false, &[finger(End)]);
+            assert!(late.tap.is_none() && late.block_click);
+        }
+        let mut f = RecentsTouchFixture::default();
+        f.step(0.0, 1, 1.0, true, false, false, &[finger(Start)]);
+        f.step(0.01, 1, 1.0, true, false, false, &[finger(Cancel)]);
+        assert!(f.step(0.02, 1, 1.0, true, false, false, &[finger(End)]).tap.is_none());
+    }
+
+    #[test]
+    fn recents_touch_native_home_route_fences_synthetic_click_and_uses_page_scroller() {
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(760.0, 620.0));
+        let model = sample_home_model(HomeTab::WhatsNew);
+        let layout = compute_home_carousel_layout(view, view.top(), model.carousel.len(), 0.0, 1.0);
+        let point = layout.cards[0].rect.intersect(layout.strip_rect).intersect(view).center();
+        let card = model.carousel[0].app_id;
+        let event = |phase, pos| egui::Event::Touch {
+            device_id: egui::TouchDeviceId(1), id: egui::TouchId(1), phase, pos, force: None,
+        };
+        let mouse = |pressed, pos| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        };
+        let paint = |bp: &mut BigPicture, now, events| {
+            let mut action = None;
+            let _ = ctx.run_ui(
+                egui::RawInput { events, focused: true, time: Some(now), screen_rect: Some(view),
+                    ..Default::default() },
+                |ui| {
+                    ui.set_clip_rect(view);
+                    bp.focus.begin(ui, None, false);
+                    (_, action) = draw_inner(bp, ui, HomeDrawInput {
+                        view, top: view.top(), scale: 1.0, now, lb: false, rb: false, start: false,
+                        glyph_family: GlyphFamily::Xbox, reduced_motion: true, odin_recents: false,
+                    }, &model);
+                },
+            );
+            action
+        };
+        use egui::TouchPhase::{End, Move, Start};
+        assert_eq!(paint(&mut bp, 1.00, vec![]), None);
+        assert_eq!(paint(&mut bp, 1.01, vec![event(Start, point), mouse(true, point)]), None);
+        let up = point - vec2(4.0, 22.0);
+        assert_eq!(paint(&mut bp, 1.02, vec![event(Move, up), egui::Event::PointerMoved(up)]), None);
+        assert_eq!(paint(&mut bp, 1.03, vec![event(End, up), mouse(false, up)]), None);
+        assert_eq!(bp.scroller("page").pos, 22.0);
+        assert_eq!(bp.scroller("steam-home-carousel").pos, 0.0);
+        assert_eq!(paint(&mut bp, 1.04, vec![event(Start, point), mouse(true, point)]), None);
+        assert_eq!(paint(&mut bp, 1.05, vec![event(End, point), mouse(false, point)]),
+            Some(HomeAction::OpenGame(card)));
+        assert_eq!(paint(&mut bp, 1.06, vec![]), None);
+    }
+
     // home_scene_paint::big_art_mesh uses the same 16 linear ramp segments.
     const HOME_HERO_RAMP_SEGMENTS: usize = 16;
 
@@ -5088,6 +5504,60 @@ mod tests {
         loader.assets.lock().unwrap()[1].1 = HeroTestState::Ready(1201);
         assert_eq!(render(None, 0.4, true),
             (Some(urls[1].clone()), vec![egui::TextureId::Managed(1201)]));
+    }
+
+    #[test]
+    fn w17_hero_non_card_focus_upgrades_ready_bucket_without_black_frame_or_motion_restart() {
+        let model = sample_home_model(HomeTab::Friends);
+        let ctx = egui::Context::default();
+        let sizes = [vec2(640.0, 320.0), vec2(1000.0, 500.0), vec2(1500.0, 750.0)];
+        let source = art::hero(model.carousel[0].app_id);
+        let uris = sizes.map(|size| home_hero_uri(&source, size, 1.0));
+        let loader = Arc::new(HeroTestLoader {
+            assets: std::sync::Mutex::new(vec![
+                (uris[0].clone(), HeroTestState::Ready(1700)),
+                (uris[1].clone(), HeroTestState::Pending),
+                (uris[2].clone(), HeroTestState::Portrait),
+            ]),
+            calls: Default::default(),
+        });
+        ctx.add_texture_loader(loader.clone());
+        let render = |size, focus, now| {
+            let rect = Rect::from_min_size(Pos2::ZERO, size);
+            let mut output = (None, Vec::new());
+            let mut frame = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(rect), time: Some(now), ..Default::default() },
+                |ui| {
+                    ui.set_clip_rect(rect);
+                    let mut shapes = Vec::new();
+                    let uri = hero_motion::paint(ui, rect, &model.carousel, focus, None,
+                        now, 1.0, true, true, 0, &mut shapes);
+                    output = (uri, shapes.into_iter().filter_map(|shape| match shape {
+                        Shape::Mesh(mesh) => Some(mesh), _ => None,
+                    }).collect::<Vec<_>>());
+                },
+            );
+            frame.textures_delta.clear();
+            output
+        };
+        assert_eq!(render(sizes[0], Some(0), 0.0).1[0].texture_id, egui::TextureId::Managed(1700));
+        render(sizes[0], Some(0), 8.0);
+        let (pending_uri, pending_mesh) = render(sizes[1], None, 9.0);
+        assert_eq!(pending_uri.as_ref(), Some(&uris[0]));
+        assert_eq!(pending_mesh.len(), 1);
+        assert_eq!(pending_mesh[0].texture_id, egui::TextureId::Managed(1700));
+        loader.assets.lock().unwrap()[1].1 = HeroTestState::Ready(1701);
+        // The pending request finishing after the viewport shrank is not current.
+        assert_eq!(render(sizes[0], None, 9.5).0.as_ref(), Some(&uris[0]));
+        let (ready_uri, ready_mesh) = render(sizes[1], None, 10.0);
+        assert_eq!(ready_uri.as_ref(), Some(&uris[1]));
+        assert_eq!(ready_mesh.len(), 1);
+        assert_eq!(ready_mesh[0].texture_id, egui::TextureId::Managed(1701));
+        assert_eq!(ready_mesh[0].vertices, pending_mesh[0].vertices, "held zoom and mask unchanged");
+        assert_eq!(render(sizes[2], None, 11.0).0.as_ref(), Some(&uris[1]));
+        assert_eq!(render(sizes[2], None, 12.0).0.as_ref(), Some(&uris[1]));
+        assert_eq!(loader.calls.lock().unwrap().iter().filter(|uri| uri.as_str() == uris[2].as_str()).count(), 1);
+        assert_eq!(render(sizes[0], None, 13.0).0.as_ref(), Some(&uris[1]), "no held downgrade");
     }
 
     #[test]
@@ -9069,6 +9539,7 @@ mod tests {
                     None,
                     Some(css),
                     &compat,
+                    false,
                 );
             },
         );
@@ -9190,6 +9661,7 @@ mod tests {
                         None,
                         Some(css),
                         &[],
+                        false,
                     );
                 },
             );
@@ -9276,6 +9748,7 @@ mod tests {
                     None,
                     Some(css),
                     &[],
+                    false,
                 );
             },
         );
@@ -9329,6 +9802,7 @@ mod tests {
                     None,
                     Some(css),
                     &[],
+                    false,
                 );
             },
         );
