@@ -114,6 +114,9 @@ impl Owner {
 #[derive(Clone, Default)]
 pub(super) struct Visit {
     owner: Option<Owner>,
+    // A same-account relogin can occur while Search is below a subpage.
+    // The owner/locale value alone cannot distinguish those two sessions.
+    session: Option<(u64,u64)>,
     query: String,
     edit_epoch: u64,
     arrival: Option<u64>,
@@ -129,6 +132,29 @@ pub(super) struct Visit {
 }
 
 impl Visit {
+    /// Bind the actual client and UI login generations before syncing the
+    /// query. A new session retires the owner immediately; sync() then clears
+    /// its generation, counts, category, response slot and focus together.
+    pub(super) fn sync_session(&mut self, session: (u64,u64)) -> bool {
+        if self.session == Some(session) {
+            return false;
+        }
+        let changed = self.session.is_some() || self.owner.is_some();
+        self.session = Some(session);
+        if changed {
+            self.owner = None;
+            self.retire_store_slot();
+            self.focus_anchor = None;
+            self.library_count = None;
+            self.hidden_matches.clear();
+        }
+        changed
+    }
+
+    pub(super) fn session_current(&self, session: (u64,u64)) -> bool {
+        self.session == Some(session)
+    }
+
     pub(super) fn account_changed(&self,owner:&Owner)->bool{
         self.owner.as_ref().is_some_and(|prior|prior.account!=owner.account || prior.demo!=owner.demo)
     }
@@ -557,6 +583,40 @@ mod tests {
         assert!(view.fresh_store_slot());
         assert!(!view.current(old, &owner(7, "english"), "a", 3));
         assert!(view.current(view.key(Source::Store, 42), &owner(7, "english"), "a", 3));
+    }
+
+    #[test]
+    fn w36_same_account_relogin_retires_exact_search_results_retry_and_back_anchor() {
+        for next in [(8, 10), (7, 11)] {
+            let who = owner(42, "schinese");
+            let mut visit = Visit::default();
+            assert!(!visit.sync_session((7,10)));
+            assert_eq!(visit.sync(who.clone(), "xinghe", 1, 1, false), (true,false));
+            let row = visit.key(Source::Store, 42);
+            let friend = visit.friend_key(0x1_0000_0042).unwrap();
+            visit.observe_store(true, &Projection::Ready(()));
+            visit.remember_focus(FocusAnchor::Row(row));
+            assert!(!visit.sync_session((7,10)));
+            assert_eq!(visit.sync(who.clone(), "xinghe", 1, 2, true), (false,true));
+            assert_eq!(visit.focus_anchor(), Some(FocusAnchor::Row(row)));
+            visit.observe_store(true, &Projection::<()>::Error("synthetic".into()));
+            let retry = visit.store_retry_key().unwrap();
+            visit.remember_focus(FocusAnchor::Retry(retry));
+
+            assert!(visit.sync_session(next));
+            assert!(!visit.session_current((7,10)));
+            assert!(visit.session_current(next));
+            assert!(visit.store_retry_key().is_none());
+            assert!(visit.focus_anchor().is_none());
+            assert!(!visit.current(row, &who, "xinghe", 1));
+            assert!(!visit.friend_current(friend, &who, "xinghe", 1));
+            assert_eq!(visit.sync(who.clone(), "xinghe", 1, 3, true), (true,false));
+            assert!(visit.fresh_store_slot());
+            assert!(visit.focus_anchor().is_none());
+            assert!(!visit.retry_store(retry, &who, "xinghe", 1, true));
+            assert_ne!(visit.key(Source::Store, 42), row);
+            assert_ne!(visit.friend_key(0x1_0000_0042), Some(friend));
+        }
     }
 
     #[test]

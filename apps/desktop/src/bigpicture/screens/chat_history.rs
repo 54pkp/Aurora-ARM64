@@ -476,12 +476,23 @@ fn page_cursor(group: u64, room: u64, more: bool, items: &[model::GroupMessage])
     items.iter().filter_map(|m| oldest_cursor(group, room, true, Some(m))).min()
 }
 
+// A prepend or overlapping reply need not leave the newest room row last.
+// Select the actual server ordering key, never another room or vector order.
+pub(super) fn newest_room_message(group: u64, room: u64, messages: &[model::GroupMessage]) -> Option<&model::GroupMessage> {
+    messages.iter().filter(|m| (m.group_id, m.chat_id) == (group, room))
+        .max_by_key(|m| (m.time, m.ordinal))
+}
+
 fn room_tail(group: u64, room: u64, messages: &[model::GroupMessage]) -> Option<(u64, model::SteamId)> {
-    messages
-        .iter()
-        .rev()
-        .find(|m| (m.group_id, m.chat_id) == (group, room))
-        .map(|m| (m.time, m.from))
+    newest_room_message(group, room, messages).map(|m| (m.time, m.from))
+}
+
+pub(super) fn reader_scope(owner: model::SteamId, login: u64, epoch: u64, target: super::ChatTarget) -> super::Id {
+    super::Id::unique(("bp-chat-reader", owner, login, epoch, target))
+}
+
+fn older_cursor_advanced(before: Cursor, cursor: Option<Cursor>) -> bool {
+    cursor.is_some_and(|next| next < before)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -519,7 +530,9 @@ impl History {
         }
         if let Some((before, start)) = self.older {
             let left = RETRY_AFTER.saturating_sub(now.saturating_duration_since(start));
-            if cursor == Some(before) && !left.is_zero() {
+            // An overlapping page or late refresh that moves the oldest
+            // visible cursor forward is not evidence this prepend completed.
+            if cursor.is_some() && !older_cursor_advanced(before, cursor) && !left.is_zero() {
                 return Earlier::Pending(left);
             }
             self.older = None;
@@ -669,7 +682,12 @@ fn action_width(available: f32, preferred: f32, two: bool, scale: f32) -> f32 {
     }
     let slots = if two { 2.0 } else { 1.0 };
     let budget = available * 0.76 / slots - 16.0 * scale.max(0.0);
-    preferred.min(budget.max(0.0))
+    // At narrow/high-scale sizes, the two short actual targets may still
+    // physically fit even when the proportional preferred-width reserve
+    // would otherwise hide both. Never exceed the available right-side area.
+    let fit = (available / slots - 16.0 * scale.max(0.0)).max(0.0);
+    let minimum = (60.0 * scale.max(0.0)).min(fit);
+    preferred.max(minimum).min(budget.max(minimum).min(fit))
 }
 
 // Keep both 60-point actions reachable when the rejection notice appears.
@@ -753,10 +771,11 @@ pub(super) fn header(
     use i18n::t;
 
     let state = &f.app.state;
+    let scope = reader_scope(state.steam_id, f.app.qam_identity_epochs().0, state.launch_epoch, target);
     bind_draft_view(bp, state);
     if opened {
         enter_draft_target(bp, target);
-        super::chat_invites::returned_to_history(bp, ui, state.steam_id, target);
+        super::chat_invites::returned_to_history(bp, ui, scope, target);
     }
     if bp.drafts.observe_visible_target(target) && let Some(caret) = bp.drafts.resume() {
         bp.osk.reset_focus();
@@ -783,7 +802,6 @@ pub(super) fn header(
         }
     };
     let key = Id::unique(("bp-chat-history-request", bp.in_game()));
-    let scope = Id::unique((state.steam_id, target));
     let now = Instant::now();
     // arrive() and bind_chat_account() clear chat_for. A new view resets
     // timing and cursor data. No raw account, room or text lives in this timer.
@@ -796,6 +814,7 @@ pub(super) fn header(
         // The URL-confirmation overlay is keyed by target outside this module.
         // A stale account/room must never supply the next reader's URL prompt.
         ui.ctx().data_mut(|d| d.remove::<Option<String>>(Id::unique(("bp-chat-pending-url", target))));
+        bp.drafts.cancel_confirmation();
     }
     let fresh_view = changed_scope || opened;
     let mut step = history.step(now, fresh_view, online, false);
@@ -843,7 +862,7 @@ pub(super) fn header(
             } else { label };
             let btn_h = (zoo::BUTTON_HEIGHT_CSS * s).max(paint::MIN_HIT_TARGET_PX);
             let rect = egui::Rect::from_min_size(pos2(right - width, center.y - btn_h * 0.5), egui::vec2(width, btn_h));
-            let id = Id::unique(("bp-chat-restore-draft", state.steam_id, target, attempt));
+            let id = Id::unique(("bp-chat-restore-draft", scope, bp.page_focus_epoch, attempt));
             let hit = zoo::zoo_focus_button(
                 ui, &mut bp.focus, id, rect, ui.clip_rect(), None, shown,
                 zoo::ZooButtonState::Idle, false, enabled, s,
@@ -881,7 +900,8 @@ pub(super) fn header(
             right = bounds.left() - 16.0 * s;
         }
     } else {
-        if !fresh_view && online && bp.chat_edges.0 && pending.is_some_and(|(before, _)| cursor != Some(before)) {
+        if !fresh_view && online && bp.chat_edges.0
+            && pending.is_some_and(|(before, _)| older_cursor_advanced(before, cursor)) {
             // A short first page used to fit entirely. Keep the earlier
             // messages in view instead of following the newly extended tail.
             bp.chat_follow = false;
@@ -912,9 +932,9 @@ pub(super) fn header(
                 continue;
             }
             let id = if older {
-                Id::unique(("bp-chat-older", state.steam_id, target, cursor))
+                Id::unique(("bp-chat-older", scope, bp.page_focus_epoch, cursor))
             } else {
-                Id::unique(("bp-chat-refresh", state.steam_id, target, cached, rejected))
+                Id::unique(("bp-chat-refresh", scope, bp.page_focus_epoch, cached, rejected))
             };
             let (at, hit) = if steam_skin {
                 let btn_h = (zoo::BUTTON_HEIGHT_CSS * s).max(paint::MIN_HIT_TARGET_PX);
@@ -951,7 +971,7 @@ pub(super) fn header(
                 (at, hit)
             };
             right = at.x - 16.0 * s;
-            if hit.activated && ui.ctx().current_pass_index() == 0
+            if hit.activated && !fresh_view && ui.ctx().current_pass_index() == 0
                 && !bp.focus.moved && !bp.chat_keys && !bp.osk.composing()
                 && bp.chat_visible(target, ui.ctx()) && super::super::handoff::focused(ui.ctx())
             {
@@ -1157,6 +1177,38 @@ mod tests {
     }
 
     #[test]
+    fn w36_history_scope_cursor_and_narrow_actions_remain_bound() {
+        use super::super::ChatTarget;
+        let target = ChatTarget::Group(3, 4);
+        let a = reader_scope(7, 11, 20, target);
+        assert_ne!(a, reader_scope(7, 12, 20, target));
+        assert_ne!(a, reader_scope(7, 11, 21, target));
+        assert_ne!(a, reader_scope(7, 11, 20, ChatTarget::Group(3, 5)));
+        let mut h = History::default();
+        let now = Instant::now();
+        assert!(h.bind_scope(a));
+        let old = (20, 3);
+        h.older = Some((old, now));
+        for overlap in [old, (20, 4), (21, 1)] {
+            assert!(!older_cursor_advanced(old, Some(overlap)));
+            assert_eq!(h.earlier(now, &Step::Ready, Some(overlap)), Earlier::Pending(RETRY_AFTER));
+            assert_eq!(h.older, Some((old, now)));
+        }
+        assert!(!older_cursor_advanced(old, None));
+        assert_eq!(h.earlier(now, &Step::Ready, Some((20, 2))), Earlier::Available((20, 2)));
+        assert!(h.older.is_none());
+        h.older = Some((old, now));
+        assert!(h.bind_scope(reader_scope(7, 11, 21, target)));
+        assert!(h.requested.is_none() && h.initial.is_none() && h.older.is_none());
+        for scale in [1.0, 1.25, 1.42, 1.5] {
+            let available = 160.0 * scale;
+            let width = action_width(available, 900.0 * scale, true, scale);
+            assert!(width >= 60.0 * scale);
+            assert!((width + 16.0 * scale) * 2.0 <= available + 0.01);
+        }
+    }
+
+    #[test]
     fn rejected_draft_leaves_both_history_actions_reachable() {
         let s = 1.25;
         let small = action_area(350.0, s, 210.0);
@@ -1271,6 +1323,9 @@ mod tests {
         };
         assert_eq!(room_tail(3, 4, &[msg(3, 4, 2, 20), msg(3, 5, 9, 50)]), Some((20, 2)));
         assert_eq!(room_tail(3, 4, &[msg(3, 5, 9, 50)]), None);
+        let mut latest = msg(3, 4, 8, 20);
+        latest.ordinal = 2;
+        assert_eq!(room_tail(3, 4, &[latest, msg(3, 4, 2, 20), msg(3, 4, 3, 19)]), Some((20, 8)));
     }
 
     #[test]
