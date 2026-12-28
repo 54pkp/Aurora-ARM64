@@ -45,6 +45,10 @@ pub(super) struct Trial {
     done: usize,
     running: bool,
     budget: u8,
+    // The probe emits discrete D-pad edges, not an indefinitely held pad.
+    // Let each move release on a real neutral frame before the next edge,
+    // including the first reveal of a freshly restored keyboard.
+    navigation_release_pending: bool,
     // One pending Down across Launch options. This drawer already owns the per-frame probe hook.
     pub(super) launch_step: Option<f64>,
 }
@@ -112,6 +116,7 @@ impl Trial {
             return false;
         }
         self.budget = Self::LIMIT;
+        self.navigation_release_pending = false;
         self.running = true;
         true
     }
@@ -130,23 +135,29 @@ impl Trial {
             return None;
         }
         self.budget -= 1;
-        let target = match STEPS[self.done].0 {
-            // A single edge opens the OSK. Spend the remaining budget on real
-            // rendering while waiting for a focusable key, never another toggle.
-            Button(ToggleOsk) if self.budget + 1 != Self::LIMIT => return None,
-            Button(key) => return Some(key),
-            SelectSecond => Id::unique(("bp-osk-pinyin", 3usize)),
-            Type(text) => return bp.osk_open().then(|| letter(&bp.osk, text)).flatten(),
-            Input::Layout => Id::unique(("bp-osk-k", 4usize, 1usize)),
-        };
-        if !bp.osk_open() {
+        if std::mem::take(&mut self.navigation_release_pending) {
             return None;
         }
-        if bp.osk.focus.current == Some(target) {
-            Some(Press::A)
-        } else {
-            bp.osk.demo_direction(target).map(Press::Move)
-        }
+        let toward = |target| {
+            if !bp.osk_open() {
+                None
+            } else if bp.osk.focus.current == Some(target) {
+                Some(Press::A)
+            } else {
+                bp.osk.demo_direction(target).map(Press::Move)
+            }
+        };
+        let next = match STEPS[self.done].0 {
+            // A single edge opens the OSK. Spend the remaining budget on real
+            // rendering while waiting for a focusable key, never another toggle.
+            Button(ToggleOsk) if self.budget + 1 != Self::LIMIT => None,
+            Button(key) => Some(key),
+            SelectSecond => toward(Id::unique(("bp-osk-pinyin", 3usize))),
+            Type(text) => bp.osk_open().then(|| letter(&bp.osk, text)).flatten(),
+            Input::Layout => toward(Id::unique(("bp-osk-k", 4usize, 1usize))),
+        };
+        self.navigation_release_pending = matches!(next, Some(Press::Move(_)));
+        next
     }
 
     pub(super) fn after_frame(&mut self, bp: &BigPicture) -> &'static str {
@@ -189,9 +200,15 @@ mod tests {
         for &(_, expected, ..) in STEPS {
             assert!(trial.begin(&bp, Some(last)), "{expected}");
             let mut toggles = 0;
+            let mut previous_move = false;
             for _ in 0..Trial::LIMIT {
                 let mut input = osk::OskInput::default();
-                if let Some(key) = trial.before_frame(&bp) {
+                let edge = trial.before_frame(&bp);
+                if previous_move {
+                    assert!(edge.is_none(), "a new D-pad edge needs a real neutral frame");
+                }
+                previous_move = matches!(edge, Some(Press::Move(_)));
+                if let Some(key) = edge {
                     if matches!(key, Press::ToggleOsk) { toggles += 1; }
                     if bp.osk_open() {
                         input.handle_press(key, false);
@@ -208,11 +225,12 @@ mod tests {
                 let mut actions = Vec::new();
                 now += 0.2;
                 let raw = egui::RawInput { screen_rect: Some(screen), time: Some(now), ..Default::default() };
-                let _ = ctx.run_ui(raw, |ui| {
+                let mut output = ctx.run_ui(raw, |ui| {
                     if let Some(input) = pending.take() {
                         actions = osk::draw_overlay(keyboard, ui, &theme, 0.72, screen, now, "Done", input);
                     }
                 });
+                output.textures_delta.clear();
                 for action in actions {
                     let (state, text) = split_osk_field(&mut bp, &page).unwrap();
                     let result = osk::apply_overlay_action(state, text, action, None, false);
