@@ -489,7 +489,10 @@ pub struct Thread {
     pub posts: Vec<Post>,
     pub total: u32,
     pub page_size: u32,
+    /// A lock indicator on the topic itself, independent of this viewer's permissions.
     pub locked: bool,
+    /// Readback for this viewer and page only. Never authorizes a write.
+    pub reply_permission: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1859,9 +1862,9 @@ async fn read_reader_page(conn: &Connection, web: &Web, t: &ReaderTicket) -> Res
                 .and_then(|b| parse_topics(&b, t.app)).map(ReaderPage::Topics)
         }
         ReaderTarget::Thread { url, page } if *page > 0 && reader_thread(t.app, url) => {
-            let url = thread_url(url, *page, &t.language)?;
-            crate::market::page(web, &url).await
-                .and_then(|b| parse_thread(&b)).map(ReaderPage::Thread)
+            let page_url = thread_url(url, *page, &t.language)?;
+            crate::market::page(web, &page_url).await
+                .and_then(|b| observed_thread(t.app, url, &b)).map(ReaderPage::Thread)
         }
         _ => Err("Not available in the read-only community reader.".into()),
     }
@@ -1892,6 +1895,25 @@ fn reader_thread(app: AppId, url: &str) -> bool {
             && topic.parse::<u64>().is_ok_and(|id| id != 0),
         _ => false,
     }
+}
+
+/// Only the ordinary app discussion topology is evidenced here; its public OP
+/// number is not a Community.PostCommentToThread transport actor or feature.
+fn observed_thread(app: AppId, url: &str, body: &str) -> Result<Thread, String> {
+    if !reader_thread(app, url) { return Err("Steam didn't send the discussion".into()); }
+    let mut thread = parse_thread(body)?;
+    if url.starts_with(&format!("{COMMUNITY}/app/{app}/discussions/")) {
+        let expected = url.trim_end_matches('/').rsplit('/').next().and_then(|s| s.parse::<u64>().ok());
+        if expected.is_none() {
+            return Err("Steam didn't send the discussion".into());
+        }
+        if thread.op.id == 0 {
+            thread.reply_permission = None; // Legacy/partial page is readable, not permission evidence.
+        } else if expected != Some(thread.op.id) {
+            return Err("Steam didn't send the discussion".into());
+        }
+    }
+    Ok(thread)
 }
 
 async fn file_comments(web: &Web, file_id: u64, creator: SteamId, start: u32, language: Option<&str>) -> Result<model::Comments, String> {
@@ -2241,6 +2263,90 @@ fn post(block: &str, author_class: &str, content_open: &str) -> Post {
     }
 }
 
+/// The page chrome around one complete div; partial markup supplies no evidence.
+fn forum_outside_div(body: &str, start: usize) -> Option<(&str, &str)> {
+    let content = inner(body, start)?;
+    let (_, inside) = body.get(start..)?.split_once('>')?;
+    Some((body.get(..start)?, inside.get(content.len()..)?.strip_prefix("</div>")?))
+}
+
+/// Do not scan the OP or reply bodies for metadata, even if they contain markup.
+fn forum_reply_permission(body: &str, op_start: usize) -> Option<bool> {
+    #[derive(serde::Deserialize)]
+    struct TopicConfig { permissions: Permissions }
+    #[derive(serde::Deserialize)]
+    struct Permissions { can_reply: serde_json::Value }
+    let (before_op, after_op) = forum_outside_div(body, op_start)?;
+    let (before_replies, after_replies) =
+        if let Some(attr) = after_op.find("class=\"commentthread_comments\"") {
+            forum_outside_div(after_op, after_op.get(..attr)?.rfind("<div")?)?
+        } else {
+            (after_op, "")
+        };
+    let mut calls = [before_op, before_replies, after_replies].into_iter()
+        .flat_map(|part| part.split("<script").skip(1)).filter_map(|rest| {
+        if !rest.as_bytes().first().is_some_and(|b| *b == b'>' || b.is_ascii_whitespace()) {
+            return None;
+        }
+        let (_, inside) = rest.split_once('>')?;
+        let (script, _) = inside.split_once("</script>")?;
+        script.trim().strip_prefix("InitializeForumTopic")
+    });
+    let call = calls.next()?;
+    if calls.next().is_some() { return None; }
+    let args = call.trim().strip_suffix(';').unwrap_or(call.trim()).trim_end();
+    let config = args.strip_prefix('(')?.strip_suffix(')')?;
+    let config: TopicConfig = serde_json::from_str(config).ok()?;
+    match config.permissions.can_reply {
+        serde_json::Value::Bool(b) => Some(b),
+        serde_json::Value::Number(n) => match n.as_u64() {
+            Some(0) => Some(false),
+            Some(1) => Some(true),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn forum_topic_has_lock(op: &str) -> bool {
+    // The marker is a class on the topic chrome, not a substring of the author's post.
+    let Some((header, footer)) = op.find("<div class=\"content\"")
+        .and_then(|start| forum_outside_div(op, start)) else { return false; };
+    [header, footer].into_iter().flat_map(|part| part.split('<').skip(1))
+        .filter_map(|tag| tag.split_once('>'))
+        .filter_map(|(tag, _)| tag.split_once(" class=\""))
+        .filter_map(|(_, classes)| classes.split_once('"'))
+        .any(|(classes, _)| classes.split_ascii_whitespace().any(|c| c == "forum_icon_Locked"))
+}
+
+/// Read the OP number only from its own id attribute, not a child id or quoted title.
+fn forum_op_id(tag: &str) -> Option<u64> {
+    let mut attrs = tag.strip_prefix("<div")?.trim_start();
+    let mut id = None;
+    while !attrs.is_empty() {
+        let end = attrs.find(|c: char| c.is_ascii_whitespace() || c == '=').unwrap_or(attrs.len());
+        if end == 0 { return None; }
+        let key = &attrs[..end];
+        attrs = attrs[end..].trim_start();
+        let Some(rest) = attrs.strip_prefix('=') else { continue };
+        let rest = rest.trim_start();
+        let (value, tail) = match rest.as_bytes().first()? {
+            b'"' => rest[1..].split_once('"')?,
+            b'\'' => rest[1..].split_once('\'')?,
+            _ => rest.split_at(rest.find(|c: char| c.is_ascii_whitespace()).unwrap_or(rest.len())),
+        };
+        if key.eq_ignore_ascii_case("id") {
+            let n = value.strip_prefix("forum_op_")?;
+            if id.is_some() || !numeric_segment(n) { return None; }
+            let parsed = n.parse::<u64>().ok()?;
+            if parsed == 0 { return None; }
+            id = Some(parsed);
+        }
+        attrs = tail.trim_start();
+    }
+    id
+}
+
 pub fn parse_thread(body: &str) -> Result<Thread, String> {
     let Some(op_at) = body.find("class=\"forum_op ") else {
         if body.contains("is private") || body.contains("not available") {
@@ -2251,7 +2357,7 @@ pub fn parse_thread(body: &str) -> Result<Thread, String> {
     let op_start = body[..op_at].rfind("<div").unwrap_or(op_at);
     let op_block = inner(body, op_start).unwrap_or_default();
     let mut op = post(op_block, "forum_op_author", "<div class=\"content\"");
-    op.id = between(op_block, "id=\"forum_op_", "\"").and_then(|i| i.parse().ok()).unwrap_or(0);
+    op.id = body[op_start..].split_once('>').and_then(|(tag, _)| forum_op_id(tag)).unwrap_or(0);
     let title = element(op_block, "<div class=\"topic\"").map(strip_tags).unwrap_or_default();
     let json = between(body, "InitializeCommentThread(", "</script>").unwrap_or_default();
     let total = between(json, "\"total_count\":", ",").and_then(|n| n.trim().parse().ok()).unwrap_or(0);
@@ -2262,7 +2368,7 @@ pub fn parse_thread(body: &str) -> Result<Thread, String> {
         .unwrap_or_else(|| breadcrumb_name(crumb, true));
     let forum_url = extract_json_string_field(body, "forum_url").filter(|url| !url.trim().is_empty())
         .or_else(|| breadcrumb_forum_link(crumb).map(|(url, _)| url)).unwrap_or_default();
-    let can_reply = between(body, "\"can_reply\":", ",").map(|v| v.trim() == "1").unwrap_or(true);
+    let reply_permission = forum_reply_permission(body, op_start);
     let mut posts = Vec::new();
     if let Some(list) = body.find("class=\"commentthread_comments\"").map(|i| &body[i..]) {
         let mut rest = list;
@@ -2275,7 +2381,7 @@ pub fn parse_thread(body: &str) -> Result<Thread, String> {
             rest = &rest[at + 10..];
         }
     }
-    Ok(Thread { title, forum, forum_url, op, posts, total, page_size, locked: !can_reply || op_block.contains("forum_icon_Locked") })
+    Ok(Thread { title, forum, forum_url, op, posts, total, page_size, locked: forum_topic_has_lock(op_block), reply_permission })
 }
 
 #[cfg(test)]
@@ -2478,6 +2584,51 @@ mod tests {
     <div class="commentthread_comment_text" id="comment_content_2">Second</div>
   </div>
 </div>"#;
+
+    #[test]
+    fn w35_forum_readback_is_bound_to_the_requested_discussion_not_a_child_id() {
+        let url = "https://steamcommunity.com/app/413150/discussions/0/564798618066955213/";
+        let valid = observed_thread(413150, url, THREAD).unwrap();
+        assert_eq!((valid.op.id, valid.reply_permission), (564798618066955213, Some(true)));
+        assert!(observed_thread(99, url, THREAD).is_err());
+        assert!(observed_thread(413150, &url.replace("564798618066955213", "77"), THREAD).is_err());
+        let hidden = THREAD.replacen(r#" id="forum_op_564798618066955213""#, "", 1)
+            .replace("I have", r#"<b id="forum_op_564798618066955213">x</b>"#);
+        let missing = observed_thread(413150, url, &hidden).unwrap();
+        assert_eq!((missing.op.id, missing.reply_permission), (0, None));
+        assert_eq!(forum_op_id(r#"<div title=' id="forum_op_8"' class="forum_op " id = 'forum_op_7'"#), Some(7));
+        assert_eq!(forum_op_id(r#"<div id="forum_op_7" id="forum_op_8""#), None);
+    }
+
+    #[test]
+    fn w35_forum_reply_permission_is_not_topic_lock_or_write_authority() {
+        let permitted = parse_thread(THREAD).unwrap();
+        assert_eq!((permitted.locked, permitted.reply_permission), (false, Some(true)));
+        let denied = THREAD.replace(r#""can_reply":1,"can_post":1"#, r#""can_post":1, "can_reply": 0"#);
+        let denied = parse_thread(&denied).unwrap();
+        assert_eq!((denied.locked, denied.reply_permission), (false, Some(false)));
+        let closed = THREAD.replace("<div class=\"topic\"", "<i class=\"forum_icon_Locked\"></i><div class=\"topic\"");
+        let closed = parse_thread(&closed).unwrap();
+        assert_eq!((closed.locked, closed.reply_permission), (true, Some(true)));
+    }
+
+    #[test]
+    fn w35_forum_missing_or_ambiguous_page_permissions_stay_unknown() {
+        for field in [r#""unrelated":1"#, r#""can_reply":"1""#, r#""can_reply":2"#,
+            r#""can_reply":null"#, r#""can_reply":0,"can_reply":1"#] {
+            let body = THREAD.replace(r#""can_reply":1"#, field)
+                .replace("I have", r#"someone wrote "can_reply":1, forum_icon_Locked / I have"#);
+            let t = parse_thread(&body).unwrap();
+            assert_eq!((t.locked, t.reply_permission), (false, None));
+        }
+        let with_second = format!(r#"{THREAD}<script>InitializeForumTopic({{"permissions":{{"can_reply":false}}}});</script>"#);
+        assert_eq!(parse_thread(&with_second).unwrap().reply_permission, None);
+        let injected = r#"<script>InitializeForumTopic({"permissions":{"can_reply":1}});</script><i class="forum_icon_Locked"></i>"#;
+        let fake = THREAD.replace("InitializeForumTopic(", "OtherPage(")
+            .replace("I have", injected).replace("Second</div>", &format!("{injected}</div>"));
+        let t = parse_thread(&fake).unwrap();
+        assert_eq!((t.locked, t.reply_permission), (false, None));
+    }
 
     #[test]
     fn reads_threads() {

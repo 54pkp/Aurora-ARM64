@@ -230,6 +230,11 @@ pub(super) fn thread(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, url:
     ui.horizontal(|ui| {
         if data.locked {
             ui.label(w::text(format!("{}  {}", icons::LOCK_SIMPLE, t!("Locked")), 12.5, t.text_faint));
+        } else {
+            // A viewer can lack reply permission on an open topic. A positive readback
+            // does not authorize submitting through this read-only transport.
+            let reason = if data.reply_permission == Some(false) { t!("Permission denied") } else { t!("Read only") };
+            ui.label(w::text(format!("{}: {}", t!("Reply"), reason), 12.5, t.text_faint));
         }
     });
     ui.add_space(4.0);
