@@ -2955,6 +2955,8 @@ pub(in crate::bigpicture) struct Gallery {
     fullscreen: bool,
     focus_before_fullscreen: Option<Id>,
     steam_overlay: Option<SteamMediaOverlay>,
+    game_picker_page: usize,
+    game_picker_has_paged: bool,
     // New review identity for every open, including re-opening the same
     // target or changing from Filter to Options in the same frame.
     d01_instance: u64,
@@ -3301,6 +3303,8 @@ impl Gallery {
     fn open_steam_overlay(&mut self, focus: &mut super::super::focus::Focus, kind: SteamMediaOverlay) {
         self.focus_before_overlay = focus.current;
         self.steam_overlay = Some(kind);
+        self.game_picker_page = 0;
+        self.game_picker_has_paged = false;
         self.d01_instance = next_media_d01_instance();
         self.d01_keys = MediaD01KeyFence::default();
         let first = steam_overlay_row_id(kind, 0);
@@ -4822,6 +4826,7 @@ struct MediaD01Row {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum MediaD01Action {
     PickGame(AppId),
+    GamePickerPage { page: usize, forward: bool, focus: Id },
     ToggleShared(bool),
     SetTab(MediaTab),
     CycleSort,
@@ -4836,6 +4841,66 @@ enum MediaD01Action {
     RecordingStatus,
     Refresh,
     Cancel,
+}
+
+// Use semantic action identity instead of a recycled viewport row number.
+fn media_game_picker_row_id(action: MediaD01Action) -> Id {
+    if action == MediaD01Action::PickGame(0) {
+        steam_overlay_row_id(SteamMediaOverlay::SelectGame, 0)
+    } else {
+        Id::unique(("media-steam-game-picker", action))
+    }
+}
+
+fn media_d01_rows_identity(rows: &[MediaD01Row]) -> Id {
+    Id::new(rows.iter().map(|row| (
+        row.action, row.enabled, row.divider_after, row.label.as_str(),
+    )).collect::<Vec<_>>())
+}
+
+fn sort_media_game_candidates(candidates: &mut [(AppId, String)], current: AppId) {
+    candidates.sort_by_cached_key(|(id, name)| (*id != current, name.to_lowercase(), *id));
+}
+
+fn media_game_picker_body_budget(height: f32, scale: f32, header_h: f32, row_h: f32, div_h: f32) -> f32 {
+    // Reclaim the outer padding before losing a complete game/nav/Cancel row.
+    let available = (height - header_h).max(0.0);
+    (available - 80.0 * scale).max(3.0 * row_h + div_h).min(available)
+}
+
+struct MediaGamePickerPage {
+    index: usize,
+    count: usize,
+    per_page: usize,
+}
+
+impl MediaGamePickerPage {
+    fn new(total: usize, visible_rows: usize, requested: usize) -> Self {
+        // One row is permanently reserved for Cancel. A paged menu reserves
+        // one more for the pair of navigation buttons. PAGE_SIZE counts
+        // games, in addition to the All Games source on the first page.
+        let inline = visible_rows.saturating_sub(1).clamp(1, PAGE_SIZE + 1);
+        let per_page = if total > inline {
+            inline.min(visible_rows.saturating_sub(2).max(1))
+        } else {
+            inline
+        };
+        let count = total.div_ceil(per_page).max(1);
+        Self { index: requested.min(count - 1), count, per_page }
+    }
+
+    fn range(&self, total: usize) -> std::ops::Range<usize> {
+        let first = self.index * self.per_page;
+        first..(first + self.per_page).min(total)
+    }
+
+    fn adjacent(&self, forward: bool) -> Option<usize> {
+        if forward {
+            (self.index + 1 < self.count).then_some(self.index + 1)
+        } else {
+            self.index.checked_sub(1)
+        }
+    }
 }
 
 enum MediaListEntry {
@@ -5519,19 +5584,34 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
 
     // Centered `D01` context menu overlays for Select Game (X), Filter (Y), and Options (Start).
     if let Some(active_overlay) = bp.media.steam_overlay {
+        let is_game_picker = active_overlay == SteamMediaOverlay::SelectGame;
+        let screen = ui.max_rect();
+        let layout = if is_game_picker { screen.intersect(ui.clip_rect()) } else { screen };
+        let row_h = (super::super::steam_skin::SpMetrics::FIELD_ROW_HEIGHT * scale)
+            .max(paint::MIN_HIT_TARGET_PX);
+        let div_h = (2.0 * scale).max(1.0);
+        let header_h = 40.0 * scale;
+        let max_body_h = if is_game_picker {
+            media_game_picker_body_budget(layout.height(), scale, header_h, row_h, div_h)
+        } else {
+            (screen.height() - 80.0 * scale - header_h).max(row_h)
+        };
+        let mut picker_projection = None;
+        let mut picker_body_rows = 0usize;
+        let mut picker_paged = false;
         let mut rows: Vec<MediaD01Row> = Vec::new();
         let caption = match active_overlay {
             SteamMediaOverlay::SelectGame => {
-                rows.push(MediaD01Row {
+                let mut choices = vec![MediaD01Row {
                     label: if id == 0 {
                         format!("{}  {}", icons::CHECK, t!("All Games"))
                     } else {
                         t!("All Games").to_owned()
                     },
-                    divider_after: true,
+                    divider_after: false,
                     enabled: true,
                     action: MediaD01Action::PickGame(0),
-                });
+                }];
                 let mut candidates: Vec<(AppId, String)> = Vec::new();
                 let mut seen = std::collections::HashSet::new();
                 if id != 0 && seen.insert(id) {
@@ -5549,38 +5629,60 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
                         }
                     }
                 }
-                candidates.sort_by(|a, b| {
-                    (b.0 == id)
-                        .cmp(&(a.0 == id))
-                        .then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase()))
-                });
-                candidates.truncate(8);
-                let has_shared = can_choose_shared_source(id);
-                let last_idx = candidates.len().saturating_sub(1);
-                for (i, (gid, gname)) in candidates.into_iter().enumerate() {
+                sort_media_game_candidates(&mut candidates, id);
+                for (gid, gname) in candidates {
                     let selected = gid == id && !show_shared;
-                    rows.push(MediaD01Row {
+                    choices.push(MediaD01Row {
                         label: if selected {
                             format!("{}  {gname}", icons::CHECK)
                         } else {
                             gname
                         },
-                        divider_after: i == last_idx && !has_shared,
+                        divider_after: false,
                         enabled: true,
                         action: MediaD01Action::PickGame(gid),
                     });
                 }
-                if has_shared {
-                    rows.push(MediaD01Row {
+                if can_choose_shared_source(id) {
+                    choices.push(MediaD01Row {
                         label: if show_shared {
                             format!("{}  {}", icons::CHECK, t!("Shared local screenshots"))
                         } else {
                             t!("Shared local screenshots").to_owned()
                         },
-                        divider_after: true,
+                        divider_after: false,
                         enabled: true,
                         action: MediaD01Action::ToggleShared(!show_shared),
                     });
+                }
+                let visible_rows = ((max_body_h - div_h) / row_h).floor().max(0.0) as usize;
+                let page = MediaGamePickerPage::new(choices.len(), visible_rows, bp.media.game_picker_page);
+                bp.media.game_picker_page = page.index;
+                picker_paged = page.count > 1;
+                let range = page.range(choices.len());
+                // Bind the full catalog and login generation, not just the
+                // visible positions: off-page replacements retire a held press too.
+                picker_projection = Some(Id::new((
+                    f.app.state.launch_epoch, page.index, media_d01_rows_identity(&choices),
+                )));
+                let nav = [false, true].map(|forward| {
+                    let target = page.adjacent(forward);
+                    let focus = target.and_then(|index| choices.get(index * page.per_page))
+                        .map(|row| media_game_picker_row_id(row.action))
+                        .unwrap_or_else(|| media_game_picker_row_id(MediaD01Action::PickGame(0)));
+                    MediaD01Row {
+                        label: if forward { t!("Next page").to_owned() } else { t!("Previous page").to_owned() },
+                        divider_after: false,
+                        enabled: target.is_some(),
+                        action: MediaD01Action::GamePickerPage { page: target.unwrap_or(page.index), forward, focus },
+                    }
+                });
+                let shown = range.len();
+                rows.extend(choices.into_iter().skip(range.start).take(shown));
+                // Keep the footer in the same rectangle on short final pages.
+                picker_body_rows = if picker_paged { page.per_page + 2 } else { shown + 1 };
+                if picker_paged {
+                    rows.extend(nav);
                 }
                 rows.push(MediaD01Row {
                     label: t!("Cancel").to_owned(),
@@ -5588,7 +5690,11 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
                     enabled: true,
                     action: MediaD01Action::Cancel,
                 });
-                t!("Games").to_owned()
+                if picker_paged {
+                    format!("{} · {}/{}", t!("Games"), page.index + 1, page.count)
+                } else {
+                    t!("Games").to_owned()
+                }
             }
             SteamMediaOverlay::Filter => {
                 for (i, tab) in MediaTab::ALL.into_iter().enumerate() {
@@ -5728,23 +5834,18 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
             }
         };
 
-        let screen = ui.max_rect();
-        let row_h = (super::super::steam_skin::SpMetrics::FIELD_ROW_HEIGHT * scale)
-            .max(paint::MIN_HIT_TARGET_PX);
-        let div_h = (2.0 * scale).max(1.0);
         let div_count = rows.iter().filter(|r| r.divider_after).count();
-        let menu_w = (320.0 * scale).min((screen.width() - 32.0 * scale).max(200.0));
-        let header_h = 40.0 * scale;
-        let max_body_h = (screen.height() - 80.0 * scale - header_h).max(row_h);
-        let raw_body_h = row_h * rows.len() as f32 + div_h * div_count as f32;
-        let card_h = (header_h + raw_body_h.min(max_body_h)).min(screen.height() - 32.0 * scale);
-        let card = Rect::from_center_size(screen.center(), vec2(menu_w, card_h));
+        let menu_w = (320.0 * scale).min((layout.width() - 32.0 * scale).max(200.0));
+        let (menu_w, height_limit, raw_body_h) = if is_game_picker {
+            (menu_w.min(layout.width()), layout.height(), div_h + row_h * picker_body_rows as f32)
+        } else {
+            (menu_w, screen.height() - 32.0 * scale, row_h * rows.len() as f32 + div_h * div_count as f32)
+        };
+        let card_h = (header_h + raw_body_h.min(max_body_h)).min(height_limit);
+        let card = Rect::from_center_size(layout.center(), vec2(menu_w, card_h));
         // Row actions and selected item bind the review (not the elapsed
         // recording timer text). If choices reorder or change, review again.
-        let rows_id = Id::new(rows.iter().map(|row| (
-            row.action, row.enabled, row.divider_after,
-            row.label.as_str(),
-        )).collect::<Vec<_>>());
+        let rows_id = media_d01_rows_identity(&rows);
         let selected = bp.media.album.as_ref().and_then(|album| {
             let name = album.names.get(album.at)?;
             Some((name.as_os_str(), album.selected_id.map(|fid| (fid.0, fid.1))))
@@ -5752,10 +5853,11 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
         let rec_identity=rec.as_ref().map(|r|(&r.scope.account,&r.scope.app_id,&r.scope.session,
             r.scope.output.as_str(),r.login_epoch,r.reviewing));
         let content = Id::new((f.app.state.steam_id,id,bp.page_focus_epoch,
-            active_overlay as u8,active_idx,show_shared,rec_identity,selected,&caption,rows_id));
+            active_overlay as u8,active_idx,show_shared,rec_identity,selected,&caption,rows_id,picker_projection));
         let identity = media_d01_identity(bp.media.d01_instance, content, card, screen.intersect(ui.clip_rect()));
+        let allow_motion = !is_game_picker || !bp.media.game_picker_has_paged;
         let (card, chrome, entrance) = zoo::paint_d01_entrance_gated(
-            ui, screen, card, scale, ui.is_enabled(), identity, true, 1.0);
+            ui, screen, card, scale, ui.is_enabled(), identity, allow_motion, 1.0);
         let ready = bp.media.d01_keys.ready(ui, identity, entrance.confirmation_allowed());
         let action_clip = card.intersect(screen).intersect(ui.clip_rect());
         let mp = ui.painter().with_clip_rect(action_clip);
@@ -5780,17 +5882,59 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
         let mut chosen: Option<MediaD01Action> = None;
         let high_contrast=super::is_high_contrast(bp);
         let mut preferred_offered=false;
+        let picker_cancel_top = card.bottom() - row_h;
+        let picker_footer_top = if picker_paged { picker_cancel_top - row_h } else { picker_cancel_top };
+        let picker_choices_top = head_r.bottom() + div_h;
+        let picker_slots = picker_body_rows.saturating_sub(if picker_paged { 2 } else { 1 }).max(1);
+        let picker_body = action_clip.intersect(Rect::from_min_max(
+            pos2(card.left(), picker_choices_top), card.max,
+        ));
         for (idx,row) in rows.iter().enumerate(){
-            let rid = steam_overlay_row_id(active_overlay, idx);
-            let r=Rect::from_min_size(pos2(card.left(),my),vec2(card.width(),row_h));
-            let offered=row.enabled&&media_d01_visible(ui,r,action_clip);
+            let rid = if is_game_picker {
+                media_game_picker_row_id(row.action)
+            } else {
+                steam_overlay_row_id(active_overlay, idx)
+            };
+            let (r, row_clip) = match row.action {
+                MediaD01Action::GamePickerPage { forward, .. } => {
+                    let center = card.center().x;
+                    let (left, right) = if forward { (center, card.right()) } else { (card.left(), center) };
+                    (
+                        Rect::from_min_max(pos2(left, picker_footer_top), pos2(right, picker_cancel_top)),
+                        picker_body,
+                    )
+                }
+                MediaD01Action::Cancel if is_game_picker => (
+                    Rect::from_min_max(pos2(card.left(), picker_cancel_top), card.max),
+                    picker_body,
+                ),
+                _ if is_game_picker => {
+                    // Share exact endpoints with the footer clip. Adding
+                    // fractional rows repeatedly at 1.42x can otherwise put
+                    // the last row just outside contains_rect().
+                    let boundary = |index| {
+                        if index == picker_slots {
+                            picker_footer_top
+                        } else {
+                            picker_choices_top + (picker_footer_top - picker_choices_top)
+                                * index as f32 / picker_slots as f32
+                        }
+                    };
+                    (
+                        Rect::from_min_max(pos2(card.left(), boundary(idx)), pos2(card.right(), boundary(idx + 1))),
+                        picker_body.intersect(Rect::from_min_max(card.min, pos2(card.right(), picker_footer_top))),
+                    )
+                }
+                _ => (Rect::from_min_size(pos2(card.left(), my), vec2(card.width(), row_h)), action_clip),
+            };
+            let offered=row.enabled&&media_d01_visible(ui,r,row_clip);
             if offered&&!preferred_offered{bp.preferred=Some(rid);preferred_offered=true;}
-            let hit=shelf_hit(offered,||bp.focus.item(ui,rid,r,action_clip,Place::Page));
+            let hit=shelf_hit(offered,||bp.focus.item(ui,rid,r,row_clip,Place::Page));
             if hit.focused {
                 bp.focus.hide_ring();
             }
             zoo::paint_context_menu_row(
-                &mp,
+                &mp.with_clip_rect(row_clip),
                 r,
                 &row.label,
                 hit.focused,
@@ -5807,7 +5951,7 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
                 if is_cancel && hit.activated && !bp.focus.moved {
                     chosen = Some(row.action);
                 } else if !is_cancel
-                    && media_d01_affirmative(ui, ready, r, action_clip, hit.activated, bp.focus.moved)
+                    && media_d01_affirmative(ui, ready, r, row_clip, hit.activated, bp.focus.moved)
                 {
                     chosen = Some(row.action);
                 }
@@ -5840,6 +5984,14 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
                     } else if show_shared {
                         toggle = true;
                     }
+                }
+                MediaD01Action::GamePickerPage { page, focus, .. } => {
+                    bp.media.game_picker_page = page;
+                    // Skip replaying the opening animation, not the new
+                    // presentation witness and pointer/key release fences.
+                    bp.media.game_picker_has_paged = true;
+                    bp.media.pending_focus = Some(focus);
+                    restore_focus(&mut bp.focus, focus);
                 }
                 MediaD01Action::ToggleShared(want_shared) => {
                     bp.media.close_steam_overlay(&mut bp.focus);
@@ -6039,6 +6191,79 @@ mod tests {
         assert_eq!(discard.root(), RecordingUiAction::DiscardManual(42));
         assert_eq!(MediaRecordingAction::Stop.root(), RecordingUiAction::Revoke);
         assert_ne!(manual_recording_choices(43)[0].1, save);
+    }
+
+    #[test]
+    fn w32_media_game_picker_covers_empty_eight_nine_and_last_at_handheld_scales() {
+        // Choice 0 is All Games; the rest are actual games (no mock filler).
+        for (height, scale) in [(1080.0, 1.0f32), (1080.0, 1.25), (1080.0, 1.5), (761.0, 1.42), (320.0, 1.5)] {
+            let header = 40.0 * scale;
+            let row = (super::super::super::steam_skin::SpMetrics::FIELD_ROW_HEIGHT * scale)
+                .max(paint::MIN_HIT_TARGET_PX);
+            let divider = (2.0 * scale).max(1.0);
+            let budget = media_game_picker_body_budget(height, scale, header, row, divider);
+            let visible_rows = ((budget - divider) / row).floor() as usize;
+            for games in [0, 8, 9, 33] {
+                let total = games + 1;
+                let first = MediaGamePickerPage::new(total, visible_rows, 0);
+                let last = MediaGamePickerPage::new(total, visible_rows, usize::MAX);
+                assert_eq!(last.index + 1, first.count);
+                assert_eq!(first.adjacent(false), None);
+                assert_eq!(last.adjacent(true), None);
+                if games >= 9 {
+                    assert!(first.count > 1, "one viewport must not cap the catalog");
+                }
+                let mut seen = Vec::new();
+                for index in 0..first.count {
+                    let page = MediaGamePickerPage::new(total, visible_rows, index);
+                    let rows = page.range(total);
+                    assert!(rows.len() + 1 + usize::from(page.count > 1) <= visible_rows);
+                    seen.extend(rows);
+                }
+                assert_eq!(seen, (0..total).collect::<Vec<_>>());
+            }
+        }
+    }
+
+    #[test]
+    fn w32_media_game_picker_ids_and_full_projection_reject_stale_release() {
+        let mut games = vec![(30, "Same".into()), (20, "same".into()), (40, "Z".into()), (10, "A".into())];
+        sort_media_game_candidates(&mut games, 40);
+        assert_eq!(games.iter().map(|row| row.0).collect::<Vec<_>>(), [40, 10, 20, 30]);
+        let row = |id| MediaD01Row {
+            label: "Same".into(),
+            divider_after: false,
+            enabled: true,
+            action: MediaD01Action::PickGame(id),
+        };
+        let a = MediaD01Action::PickGame(20);
+        let b = MediaD01Action::PickGame(30);
+        assert_ne!(media_game_picker_row_id(a), media_game_picker_row_id(b));
+        let before = media_d01_rows_identity(&[row(20), row(30)]);
+        let after = media_d01_rows_identity(&[row(30), row(20)]);
+        assert_ne!(before, after);
+        assert_ne!(before, media_d01_rows_identity(&[row(20), row(31)]));
+        let ctx = egui::Context::default();
+        crate::bigpicture::paint::set_reduced_motion_ctx(&ctx, true);
+        let mut focus = crate::bigpicture::focus::Focus::default();
+        let mut keys = MediaD01KeyFence::default();
+        let mut frame = |identity, now, events| {
+            w112_media_d01_frame(&ctx, &mut focus, &mut keys, identity, now, false, false, false, events)
+        };
+        let point = frame(before, 1.0, vec![]).2.center();
+        let pointer = |pressed| egui::Event::PointerButton {
+            pos: point, button: egui::PointerButton::Primary,
+            pressed, modifiers: egui::Modifiers::NONE,
+        };
+        frame(before, 1.016, vec![egui::Event::PointerMoved(point)]);
+        frame(before, 1.032, vec![]);
+        assert!(!frame(before, 1.048, vec![pointer(true)]).0);
+        assert!(!frame(after, 1.064, vec![]).0);
+        assert!(!frame(after, 1.080, vec![pointer(false)]).0, "release cannot pick the replacement");
+        frame(after, 1.096, vec![]);
+        frame(after, 1.112, vec![]);
+        assert!(!frame(after, 1.128, vec![pointer(true)]).0);
+        assert!(frame(after, 1.144, vec![pointer(false)]).0, "fresh reviewed click still works");
     }
 
     #[test]

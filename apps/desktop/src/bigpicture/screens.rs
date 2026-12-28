@@ -59,6 +59,7 @@ pub fn with_store<R>(app: &mut SteamApp, actions: &mut Vec<Action>, f: impl FnOn
 }
 
 pub fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, pos: f32) -> f32 {
+    chat_invites::retire_group_surfaces(bp, ui, f);
     let top = f.view.top() - pos;
     if !matches!(bp.page(), Page::Game(..)) {
         clear_game_notes(ui.ctx());
@@ -6504,7 +6505,7 @@ fn library_tab(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32
         let top = if restored.is_some() || import_return.is_some() {
             f.view.top() - bp.scroller("page").pos
         } else { top };
-        let (height, action) = super::steam_ui::library::draw(bp, ui, f, top, model.as_ref());
+        let (height, action) = super::steam_ui::library::draw(bp, ui, f, top, &model);
         if let Some(saved) = import_return {
             let opener = saved.opener(&model.shortcuts);
             let fallback = super::shortcuts::steam_import_id();
@@ -9629,6 +9630,10 @@ fn steam_controller_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
         t!("Unavailable")
     };
 
+    // Copy the same-frame cached preference before the controller observer
+    // lends its snapshot from SettingsState. Keep the actual inventory
+    // borrowed through the renderer, without cloning or repolling it.
+    let overview_mode = bp.settings.cached_view_scale_preference(f.app.prefs.bigpicture_scale);
     let observed = if f.app.demo {
         None
     } else {
@@ -9653,7 +9658,7 @@ fn steam_controller_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
         can_open_calibration: calibration_owner.is_some(),
         rumble_enabled: client::controller_settings().calibration.rumble_enabled, quick,
     };
-    let (height, action) = controller::draw_controller_overview(ui, &mut bp.focus, f.view, top, f.s, &model);
+    let (height, action, view_layout_rect) = controller::draw_controller_overview_mode(ui, &mut bp.focus, f.view, top, f.s, &model, overview_mode);
     match action {
         Some(Intent::OpenControllerSettings) => controller_settings_navigation(bp, f.now),
         Some(Intent::OpenCalibrationReadback)
@@ -9720,8 +9725,7 @@ fn steam_controller_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
         }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         Some(Intent::ViewLayout) => {
-            let rect = controller::view_layout_hit_rect(f.view, top, f.s);
-            controller_view::open_overview_view(bp, ui, f, id, rect);
+            controller_view::open_overview_view(bp, ui, f, id, view_layout_rect);
         }
         _ => {}
     }
@@ -9939,6 +9943,80 @@ fn m5_controller_host_only_navigates_to_the_original_controller_section_when_vis
     }
 }
 
+
+#[test]
+fn w32_controller_overview_cached_mode_keeps_observed_view_target() {
+    use super::steam_ui::{
+        controller::{self, ControllerInputPreference, ControllerOverviewAction, ControllerOverviewModel},
+        controller_overview_paint::overview_layout,
+    };
+    use super::steam_skin_switch::ActiveSkin;
+    use super::system::{accessibility::AccessibilityConfig, display_ergonomics::ViewScalePreference};
+    let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1920.0, 1080.0));
+    let stable = client::DetectionSnapshot { backend: "SDL3", ..Default::default() };
+    let id = 42;
+    let auto = ViewScalePreference::Auto { restore: 1.30 };
+    let manual = ViewScalePreference::Manual(1.50);
+    for (preference, legacy, expected_mode, expected_scale) in [
+        (Some(auto), 1.5, Some(auto), 1.42),
+        (Some(manual), 1.3, Some(manual), 2.07),
+        (None, 1.5, Some(manual), 2.07),
+        (None, f32::NAN, None, 2.07),
+    ] {
+        for observed in [None, Some(&stable)] {
+            let ctx = egui::Context::default();
+            ctx.data_mut(|d| {
+                d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode);
+                d.insert_temp(Id::unique("aurora_decky_live_scale_pct"), 100_u8);
+                d.insert_temp(Id::unique("aurora_decky_live_high_contrast"), false);
+            });
+            let mut bp = BigPicture::default();
+            bp.settings.set_accessibility_for_test(AccessibilityConfig {
+                ui_view_scale: preference, ..Default::default()
+            });
+            // Read only synthetic cached settings and a synthetic borrowed
+            // observation; never poll physical controllers in an offline test.
+            let mode = bp.settings.cached_view_scale_preference(legacy);
+            assert_eq!(mode, expected_mode);
+            let model = ControllerOverviewModel {
+                app_id: id, game_title: "Fixture",
+                steam_input_preference: ControllerInputPreference::FollowDefault,
+                virtual_target_label: None, virtual_face_label: None, virtual_target_hint: None,
+                device_preset_label: None, observed, layout_name: "Fixture layout",
+                can_edit: false, can_view: true, can_open_input: false, can_open_calibration: false,
+                rumble_enabled: false, quick: None,
+            };
+            let want_rect = overview_layout(screen, 0.0, expected_scale).inspect;
+            let point = want_rect.center();
+            let pointer = |pressed| egui::Event::PointerButton {
+                pos: point, button: egui::PointerButton::Primary, pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            for (time, events, want) in [
+                (1.0, vec![], None),
+                (1.04, vec![egui::Event::PointerMoved(point), pointer(true)], None),
+                (1.09, vec![pointer(false)], Some(ControllerOverviewAction::ViewLayout)),
+            ] {
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), time: Some(time), events, ..Default::default()
+                }, |ui| {
+                    ui.set_clip_rect(screen);
+                    bp.focus.begin(ui, None, false);
+                    let (height, action, rect) = controller::draw_controller_overview_mode(
+                        ui, &mut bp.focus, screen, 0.0, 2.07, &model, mode,
+                    );
+                    assert!(height > 0.0);
+                    assert_eq!(rect, want_rect);
+                    assert_eq!(action, want);
+                });
+                out.textures_delta.clear();
+                let heading = if observed.is_some() { t!("No controllers detected") } else { t!("Input unavailable") };
+                assert!(out.shapes.iter().any(|shape| matches!(&shape.shape,
+                    egui::Shape::Text(text) if text.galley.text().starts_with(heading))));
+            }
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct NotificationRevealStamp {
@@ -18443,6 +18521,10 @@ fn friends(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
         sy = tab_rect.bottom() + 14.0 * vs;
 
         if active_tab == 1 {
+            let (next, expanded) = chat_invites::group_management(bp, ui, f,
+                chat_invites::GroupManagePlace::Roster, f_left, sy, f_width, vs, active);
+            sy = next;
+            if expanded { return (sy - top + 20.0 * vs).max(f.view.height()); }
             if f.app.state.chat_groups.is_empty() {
                 empty(bp, ui, f, sy, icons::USERS, t!("Group chats"), t!("No messages yet"), None);
                 return (sy - top + 300.0 * vs).max(f.view.height());
@@ -18485,6 +18567,7 @@ fn friends(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
             return sy - top + 20.0 * vs;
         }
 
+        chat_invites::close_group_management_tab(bp, ui);
         let voice_row = Rect::from_min_size(pos2(f_left, sy),
             vec2(f_width, (52.0*vs).max(paint::MIN_HIT_TARGET_PX)));
         if voice_entry(bp, ui, f, Id::unique("bp-friends-voice"), voice_row,
@@ -18847,11 +18930,17 @@ fn group_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: mod
         use super::steam_ui::primitives::sp_row_action;
         let vp_fill = Rect::from_min_size(pos2(f.view.left(), top), vec2(f.view.width(), f.view.height().max(720.0 * s)));
         ui.painter().rect_filled(vp_fill, egui::CornerRadius::ZERO, SpPalette::GREYNEUTRAL_2);
-        if channels.is_empty() && !has_voice {
-            return chat_history::unavailable(bp, ui, f, top);
-        }
         heading(ui, f, &mut y, &name);
         let width = (f.view.width() - 2.0 * f.pad).min(880.0 * s).max(1.0);
+        let (next, expanded) = chat_invites::group_management(bp, ui, f,
+            chat_invites::GroupManagePlace::Group(id), left, y, width, s, ui.is_enabled());
+        y=next;
+        if expanded { return (y-top+20.0*s).max(f.view.height()); }
+        if channels.is_empty() && !has_voice {
+            paint::line(ui.painter(), pos2(left,y+12.0*s), Align2::LEFT_TOP, t!("No channels available"),
+                w::font_medium(17.0*s), SpPalette::GREYNEUTRAL_11, width);
+            return (y-top+68.0*s).max(f.view.height());
+        }
         let row_h = (52.0 * s).max(paint::MIN_HIT_TARGET_PX);
         let clip = ui.clip_rect();
         if has_voice {
@@ -18870,10 +18959,17 @@ fn group_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: mod
         }
         return y - top + 20.0 * s;
     }
-    if channels.is_empty() && !has_voice {
-        return chat_history::unavailable(bp, ui, f, top);
-    }
     heading(ui, f, &mut y, &name);
+    let width=(f.view.width()-2.0*f.pad).max(1.0);
+    let (next,expanded)=chat_invites::group_management(bp,ui,f,
+        chat_invites::GroupManagePlace::Group(id),left,y,width,s,ui.is_enabled());
+    y=next;
+    if expanded { return (y-top+20.0*s).max(f.view.height()); }
+    if channels.is_empty() && !has_voice {
+        paint::line(ui.painter(),pos2(left,y+12.0*s),Align2::LEFT_TOP,t!("No channels available"),
+            w::font_medium(17.0*s),f.t.text_dim,width);
+        return (y-top+68.0*s).max(f.view.height());
+    }
     if has_voice {
         let rect = Rect::from_min_size(pos2(left,y), vec2((f.view.width()-2.0*f.pad).max(1.0), (52.0*s).max(paint::MIN_HIT_TARGET_PX)));
         if voice_entry(bp, ui, f, Id::unique("bp-group-voice"), rect,

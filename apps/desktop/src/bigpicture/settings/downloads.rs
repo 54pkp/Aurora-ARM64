@@ -1062,6 +1062,20 @@ fn w15_storage_tabs_single_empty_and_same_label_roots_never_use_an_ordinal_as_id
 }
 
 #[test]
+fn w32_storage_shortcut_exact_mount_inode_device_and_cover_rechecked() {
+    let receipt = Instant::now();
+    let key = test_volume_key("/one/Games", 12, receipt);
+    let identity = (key.mount.canonical.clone(), key.mount.dev, key.mount.inode);
+    assert!(storage_mount_matches(&key, Some(identity.clone()), Some(&key.mount.mount)));
+    assert!(!storage_mount_matches(&key, None, Some(&key.mount.mount)));
+    assert!(!storage_mount_matches(&key, Some(identity.clone()), None));
+    assert!(!storage_mount_matches(&key, Some(identity.clone()), Some("replacement mount")));
+    assert!(!storage_mount_matches(&key, Some((identity.0.clone(), identity.1+1, identity.2)), Some(&key.mount.mount)));
+    assert!(!storage_mount_matches(&key, Some((identity.0.clone(), identity.1, identity.2+1)), Some(&key.mount.mount)));
+    assert!(!storage_mount_matches(&key, Some((PathBuf::from("/other"), identity.1, identity.2)), Some(&key.mount.mount)));
+}
+
+#[test]
 fn w15_storage_copy_readout_returns_same_card_but_never_auto_manages_a_duplicate() {
     use std::path::Path;
     let receipt = Instant::now();
@@ -2490,16 +2504,138 @@ fn storage_manage_copy_is_current(bp: &BigPicture, f: &Frame, copy: &storage_det
             g.library.as_path() == copy.volume.root() && g.install_dir == copy.install_dir)
 }
 
-pub(super) fn restore_storage_copy_anchor(bp: &mut BigPicture, owner: model::SteamId, rows: &[Row]) {
-    let Some((who, _)) = bp.settings.storage_copy_return.as_ref() else { return };
-    if *who != owner || owner == 0 || bp.settings.section != STORAGE {
+// Only an exact received copy on the actual selected volume can open a
+// review. This does not perform a filesystem operation or issue a command.
+fn storage_shortcut_source(
+    bp: &BigPicture, f: &mut Frame, ctx: &egui::Context, copy: &storage_details::StorageCopyRow,
+) -> Option<(model::InstalledGame, bool)> {
+    if f.app.exiting || f.app.demo || bp.in_game() || !storage_details_scope(bp)
+        || bp.settings.storage_detail_parent.is_some() || bp.pin_modal_open()
+        || bp.is_lock_screen_active() || bp.cloud_conflict.is_open() || bp.launch_dialog
+        || bp.menu.is_some() || bp.quick_access.is_some() || bp.game_gear_menu.is_some()
+        || !crate::bigpicture::handoff::focused(ctx)
+        || crate::offline_ui::session_owner(&f.app.state).is_none() || f.app.state.launch_epoch == 0
+        || storage_job_active(ctx, EJECT_JOB)
+        || !storage_selection_is_live(bp, f, ctx, &copy.volume)
+        || !storage_manage_copy_is_current(bp, f, copy) {
+        return None;
+    }
+    let (receipt, entries) = usable_storage_cache(&bp.settings, &f.app.local.libraries, Instant::now())?;
+    if !observed_storage_copy(copy, receipt, entries) { return None; }
+    let keys = volume_keys(ctx, receipt, entries);
+    let preferred = bp.settings.storage_prefs.default_library_path.as_deref()
+        .and_then(|path| entries.iter().position(|entry| entry.path.display().to_string() == path));
+    let selected = &choose_volume(&keys, bp.settings.storage_volume_view.as_ref(), preferred)?.1;
+    if copy.volume.volume() != Some(selected) { return None; }
+    let game = bp.installation(f.app, copy.app_id)?.clone();
+    if !matches!(game.state, model::InstallState::Installed | model::InstallState::UpdateRequired)
+        || crate::builtin::is_soundtrack_app(&f.app.state, &f.app.local, game.app_id)
+        || local::is_soundtrack(&game) {
+        return None;
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if f.app.local.incomplete_scans.contains(&game.library)
+        || f.app.state.download_held(game.app_id)
+        || crate::builtin::downloads::held_ui::worker_active(&f.app.state, game.app_id)
+        || local::odin_storage::scanned_library(&game.library).is_err()
+    { return None; }
+    let move_available = keys.iter().any(|(_, key)| key.root != selected.root
+        && key.mount.canonical != selected.mount.canonical && f.app.local.libraries.contains(&key.root));
+    if !crate::bigpicture::screens::with_library(f.app, f.actions, |library, cx|
+        !library.is_app_busy(cx, game.app_id) && !library.launch_dialog_pending()).unwrap_or(false) {
+        return None;
+    }
+    Some((game, move_available && cfg!(all(target_os = "linux", target_arch = "aarch64"))))
+}
+
+pub(super) fn storage_shortcut_capabilities(
+    bp: &BigPicture, f: &mut Frame, ctx: &egui::Context, copy: &storage_details::StorageCopyRow,
+) -> (bool, bool) {
+    storage_shortcut_source(bp, f, ctx, copy).map_or((false, false), |(_, can_move)| (true, can_move))
+}
+
+#[derive(Clone)]
+struct StorageShortcutReturn {
+    owner: model::SteamId, login: u64, copy: storage_details::StorageCopyRow, pos: f32, target: f32,
+}
+fn storage_shortcut_return_key(ctx: &egui::Context) -> Id {
+    Id::unique(("w32-storage-shortcut-return", ctx.viewport_id()))
+}
+
+fn storage_mount_matches(key: &storage_details::VolumeKey,
+    observed: Option<(PathBuf, u64, u64)>, covering: Option<&str>) -> bool
+{
+    observed.is_some_and(|(canonical, dev, inode)| canonical == key.mount.canonical
+        && dev == key.mount.dev && inode == key.mount.inode)
+        && covering == Some(key.mount.mount.as_str())
+}
+
+fn storage_exact_mount_current(ctx: &egui::Context, copy: &storage_details::StorageCopyRow) -> bool {
+    let Some(key) = copy.volume.volume() else { return false; };
+    let Some(mounts) = storage_mounts(ctx, Instant::now(), true) else { return false; };
+    let identity = storage_root_identity(&key.root, &mounts);
+    let covering = identity.as_ref().and_then(|(root, _, _)| covering_mount(Some(&mounts), root).unique());
+    storage_mount_matches(key, identity, covering)
+}
+
+pub(super) fn open_storage_shortcut_review(
+    bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, copy: storage_details::StorageCopyRow,
+    owner: model::SteamId, login: u64, moving: bool,
+) -> bool {
+    if ctx.current_pass_index() != 0 || ctx.will_discard() || !bp.w21_settings_body_confirm_scope()
+        || bp.focus.current != Some(copy.row_id()) || crate::offline_ui::session_owner(&f.app.state) != Some(owner)
+        || login == 0 || login != f.app.state.launch_epoch { return false; }
+    let Some((game, can_move)) = storage_shortcut_source(bp, f, ctx, &copy) else { return false; };
+    if moving && !can_move || !storage_exact_mount_current(ctx, &copy) { return false; }
+    let (pos, target) = { let scroll = bp.scroller("rows"); (scroll.pos, scroll.target) };
+    let depth = bp.stack.len();
+    bp.focus.take_press();
+    bp.focus.set_first_page_entry(false);
+    let opened = if moving {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            let Ok(volume) = local::odin_storage::scanned_library(&game.library) else { return false; };
+            if !storage_exact_mount_current(ctx, &copy) { return false; }
+            bp.open_storage_move_picker(f, ctx, &game, volume)
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        { false }
+    } else {
+        let request = crate::bigpicture::manage::GearUninstallRequest::for_copy(owner, &game);
+        if !storage_exact_mount_current(ctx, &copy) { return false; }
+        bp.open_gear_uninstall_review(request, f.now);
+        bp.stack.len() > depth && bp.page() == Page::GameManage(game.app_id)
+    };
+    if !opened { return false; }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    { bp.slot = Default::default(); } // only the proven unique primary copy
+    bp.settings.storage_volume_view = copy.volume.volume().cloned();
+    bp.settings.storage_copy_return = Some((owner, copy.clone()));
+    let key = storage_shortcut_return_key(ctx);
+    ctx.data_mut(|data| data.insert_temp(key, StorageShortcutReturn { owner, login, copy, pos, target }));
+    true
+}
+
+pub(super) fn restore_storage_copy_anchor(bp: &mut BigPicture, owner: model::SteamId, login: u64,
+    ctx: &egui::Context, rows: &[Row]) {
+    let return_key = storage_shortcut_return_key(ctx);
+    let shortcut = ctx.data(|data| data.get_temp::<StorageShortcutReturn>(return_key));
+    let Some((who, old)) = bp.settings.storage_copy_return.as_ref() else {
+        ctx.data_mut(|data| data.remove::<StorageShortcutReturn>(return_key));
+        return;
+    };
+    if *who != owner || owner == 0 || bp.settings.section != STORAGE
+        || shortcut.as_ref().is_some_and(|r| r.owner != owner || r.login != login || login == 0 || r.copy != *old)
+    {
         bp.settings.storage_copy_return = None;
+        ctx.data_mut(|data| data.remove::<StorageShortcutReturn>(return_key));
         return;
     }
     // Reopening Settings starts a new scan/receipt, so find the same mount
     // instance and exact copy in the current list, never reuse the old action.
     if bp.settings.storage_cache.is_none() { return; }
     let Some((_, old)) = bp.settings.storage_copy_return.take() else { return };
+    ctx.data_mut(|data| data.remove::<StorageShortcutReturn>(return_key));
     let row = rows.iter().find_map(|row| match row {
         Row::Button { act: Act::InspectStorageCopy(current), .. } if old.same_card(current) => Some(current.row_id()),
         _ => None,
@@ -2508,6 +2644,13 @@ pub(super) fn restore_storage_copy_anchor(bp: &mut BigPicture, owner: model::Ste
         bp.focus.redirect_direction(id);
         bp.settings.last_focus = Some(id);
         bp.settings.rows_paused = None;
+        if let Some(origin) = shortcut.filter(|r| r.copy == old) {
+            let scroll = bp.scroller("rows");
+            if origin.pos.is_finite() && origin.target.is_finite() {
+                scroll.pos = origin.pos.max(0.0);
+                scroll.target = origin.target.max(0.0);
+            }
+        }
     } else {
         let id = nav_id(STORAGE);
         bp.focus.current = Some(id);

@@ -6121,6 +6121,44 @@ impl BigPicture {
             }
     }
 
+    /// Storage shortcuts are independent of the Start/Options route. The
+    /// selected rail is only a pre-input route; C12 must still certify the
+    /// actual current-pass, fully visible copy before opening a review.
+    fn storage_shortcut_page(&self) -> bool {
+        self.is_steam_skin() && !self.in_game() && self.settings_rail_visible(&[settings::STORAGE])
+    }
+
+    fn storage_shortcut_input_scope(&self, ctx: &egui::Context) -> bool {
+        self.storage_shortcut_page() && self.w21_settings_body_confirm_scope()
+            && self.menu.is_none() && self.quick_access.is_none()
+            && self.game_gear_menu.is_none() && self.library_filter_drawer.is_none()
+            && !self.cloud_conflict.is_open() && !self.activate_product.is_open()
+            && !self.pin_modal_open() && !self.launch_dialog && !self.launch_modal_owns_input()
+            && self.shortcut_picker.is_none() && !steam_ui::chrome::footer_cover_owns_input(self, ctx)
+            && handoff::focused(ctx)
+    }
+
+    fn storage_shortcut_batch(presses: &mut Vec<(Press, bool)>, allowed: bool) {
+        // Mixed keys, direction, A, another layer or duplicate edges cannot
+        // choose or approve a destructive review. Preserve ordinary navigation.
+        let sole = allowed && presses.len() == 1
+            && matches!(presses[0].0, Press::X | Press::Y);
+        if !sole {
+            presses.retain(|(p, _)| !matches!(p, Press::X | Press::Y));
+        }
+    }
+
+    fn storage_shortcut_cue_once(ctx: &egui::Context, accepted: bool) -> bool {
+        if !accepted || ctx.will_discard() { return false; }
+        let key = Id::unique("w32-storage-review-accepted-sound");
+        let frame = ctx.cumulative_frame_nr();
+        ctx.data_mut(|d| {
+            if d.get_temp::<u64>(key) == Some(frame) { return false; }
+            d.insert_temp(key, frame);
+            true
+        })
+    }
+
     /// Steam's shortcuts are page-local, not aliases for global controller buttons.
     /// F9 in Library is resolved against the visible card model by the Library renderer.
     fn footer_bindings(page: &Page) -> &'static [(egui::Key, Press)] {
@@ -6821,6 +6859,19 @@ impl BigPicture {
         } else if private_beta_fenced {
             presses.clear();
         }
+        let storage_shortcut_page = self.storage_shortcut_page();
+        let storage_shortcut_ready = storage_shortcut_page && !private_beta_fenced
+            && !family_owns_input && !typing && !app.exiting && !app.demo
+            && self.storage_shortcut_input_scope(&ctx);
+        if storage_shortcut_ready {
+            // No dependency on the Start/Options route. A physical unmodified
+            // F-key is the same edge as its Storage-specific X/Y legend.
+            let uninstall = input::take_footer_key(&ctx, egui::Key::F3);
+            let move_content = input::take_footer_key(&ctx, egui::Key::F4);
+            if uninstall || move_content { self.gap6_keyboard_edge(); }
+            if uninstall { presses.push((Press::X, true)); }
+            if move_content { presses.push((Press::Y, true)); }
+        }
         if !private_beta_fenced && !family_owns_input && !typing
             && self.should_route_start_to_page(&page) && handoff::focused(&ctx) {
             for &(key, press) in Self::footer_bindings(&page) {
@@ -6952,6 +7003,10 @@ impl BigPicture {
             ||settings_dropdown_frame.blocks_background||view_layout_frame||private_beta_fenced,
             now,s){
             nav_sound::play_with_policy(cue,nav_sounds);
+        }
+        if storage_shortcut_page {
+            Self::storage_shortcut_batch(&mut presses, storage_shortcut_ready
+                && !settings_dropdown_frame.blocks_background && !view_layout_frame);
         }
         let mut dir = None;
         let mut press = false;
@@ -7216,11 +7271,17 @@ impl BigPicture {
                     }
                     Press::X => {
                         x = true;
-                        nav_sound::play_with_policy(nav_sound::Cue::Confirm, nav_sounds);
+                        // Storage's review admission is checked by the body,
+                        // never by the raw edge (including footer touch).
+                        if !storage_shortcut_page {
+                            nav_sound::play_with_policy(nav_sound::Cue::Confirm, nav_sounds);
+                        }
                     }
                     Press::Y => {
                         y = true;
-                        nav_sound::play_with_policy(nav_sound::Cue::Confirm, nav_sounds);
+                        if !storage_shortcut_page {
+                            nav_sound::play_with_policy(nav_sound::Cue::Confirm, nav_sounds);
+                        }
                     }
                     Press::Lt => {
                         lt = true;
@@ -7611,6 +7672,22 @@ impl BigPicture {
             x |= keyboard_x;
             y |= keyboard_y;
         }
+        // A previous Settings visit, cover or in-pass navigation is not an
+        // authorization for Storage. Recheck before passing the sole edge.
+        let storage_shortcut_candidate = storage_shortcut_ready
+            && page == Page::Settings && self.page() == page
+            && self.page_focus_epoch == input_page_epoch
+            // preferred is deliberately cleared at draw start. Do not
+            // reread the old rail sentinel here; C12 validates the actual
+            // section and copy against this pass's witness.
+            && self.w21_settings_body_confirm_scope() && handoff::focused(&ctx)
+            && !steam_ui::chrome::footer_cover_owns_input(self, &ctx)
+            && !overlay_blocks_bg && !top_block_body && content.is_enabled()
+            && content.is_visible() && !app.exiting && (x ^ y);
+        if storage_shortcut_page && !storage_shortcut_candidate {
+            x = false;
+            y = false;
+        }
         let mut f = Frame { app, actions, t: t.clone(), s, view: page_view, pad, now, x, y, lt, rt, lb, rb, start, stick_scroll };
 
         self.background(ui, &f);
@@ -7659,6 +7736,14 @@ impl BigPicture {
         self.publish_running_achievement_frame(&ctx,f.app,!overlay_blocks_bg&&!top_block_body
             && content.is_enabled()&&content.is_visible()&&handoff::focused(&ctx));
         let height = screens::draw(self, &mut content, &mut f, pos);
+        // C12 certifies the actual one-pass review admission. It can navigate
+        // to the existing review UI, so the original page's post-draw receipt,
+        // not the destination page or the raw X/Y edge, owns the cue.
+        if storage_shortcut_candidate && painted_page == Page::Settings
+            && Self::storage_shortcut_cue_once(&ctx, self.settings_storage_action_accepted(&ctx))
+        {
+            nav_sound::play_with_policy(nav_sound::Cue::Confirm, nav_sounds);
+        }
         if let Some(intent) = self.status_intent.take() {
             if !overlay_blocks_bg && !top_block_body && content.is_enabled() && content.is_visible()
                 && self.page_focus_frame_current(&painted_page, painted_focus_epoch)
@@ -11983,6 +12068,53 @@ mod layout_tests {
         assert_eq!(count_ring_shapes(true, true), 0);
         assert!(count_ring_shapes(false, true) > 0);
         assert!(count_ring_shapes(true, false) > 0);
+    }
+
+    #[test]
+    fn w32_storage_shortcuts_keep_single_request_and_cancel_conflicts() {
+        for edge in [Press::X, Press::Y] {
+            let mut p = vec![(edge, true)];
+            BigPicture::storage_shortcut_batch(&mut p, true);
+            assert_eq!(p, [(edge, true)]);
+            BigPicture::storage_shortcut_batch(&mut p, false);
+            assert!(p.is_empty());
+        }
+        for conflicting in [Press::A, Press::B, Press::Move(Dir::Down), Press::Guide, Press::Start] {
+            let mut p = vec![(Press::X, true), (conflicting, false)];
+            BigPicture::storage_shortcut_batch(&mut p, true);
+            assert_eq!(p, [(conflicting, false)]);
+        }
+        let mut both = vec![(Press::X, true), (Press::Y, false)];
+        BigPicture::storage_shortcut_batch(&mut both, true);
+        assert!(both.is_empty());
+        let mut repeated = vec![(Press::X, true), (Press::X, false)];
+        BigPicture::storage_shortcut_batch(&mut repeated, true);
+        assert!(repeated.is_empty());
+        let mut bp = BigPicture::default();
+        bp.skin.set_skin(steam_skin_switch::ActiveSkin::SteamGameMode);
+        bp.stack.push(Page::Settings);
+        bp.preferred = Some(Id::unique(("bp-set-nav", settings::STORAGE)));
+        assert!(bp.storage_shortcut_page());
+        assert!(!bp.should_route_start_to_page(&Page::Settings));
+        bp.preferred = Some(Id::unique(("bp-set-nav", settings::SYSTEM)));
+        assert!(!bp.storage_shortcut_page());
+        bp.preferred = Some(Id::unique(("bp-set-nav", settings::STORAGE)));
+        bp.surface = PictureSurface::Drawer;
+        assert!(!bp.storage_shortcut_page());
+    }
+
+    #[test]
+    fn w32_storage_review_cue_requires_acceptance_and_is_single_per_frame() {
+        let ctx = egui::Context::default();
+        for _ in 0..2 {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let ctx = ui.ctx();
+                assert!(!BigPicture::storage_shortcut_cue_once(ctx, false));
+                assert!(BigPicture::storage_shortcut_cue_once(ctx, true));
+                assert!(!BigPicture::storage_shortcut_cue_once(ctx, true));
+            });
+            output.textures_delta.clear();
+        }
     }
 
     #[test]

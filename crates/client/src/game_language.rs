@@ -127,6 +127,69 @@ pub fn choices(app: &OwnedApp) -> Vec<String> {
     list
 }
 
+// Content evidence is independent of the requested/preferred language. A
+// main-game language-specific depot on another platform/branch cannot be
+// substituted with a neutral executable or a localized DLC.
+fn base_depot(d: &model::DepotInfo) -> bool {
+    d.id != 0 && d.dlc_app.is_none() && !d.shared_install
+        && !d.low_violence && d.is_global_realm()
+}
+
+fn for_os(d: &model::DepotInfo, platform: &str) -> bool {
+    d.os.is_empty() || d.os.split(',').any(|os| os.trim() == platform)
+}
+
+/// Exact language content expected by the ordinary downloader. Public
+/// manifest fallback has the same semantics as DepotInfo::manifest; an
+/// unrelated beta never qualifies. A zero manifest never qualifies.
+pub fn content_target(app: &OwnedApp, platform: &str, branch: &str, language: &str) -> Option<Vec<(u32,u64)>> {
+    let lang = canonical_token(language)?;
+    if app.app_id == 0 || !["linux", "windows", "macos"].contains(&platform)
+        || branch.is_empty() || !choices(app).contains(&lang) {
+        return None;
+    }
+    let main: Vec<_> = app.depots.iter().filter(|d| base_depot(d)).collect();
+    let localized = main.iter().any(|d| !d.language.is_empty());
+    let mut eligible: Vec<_> = main.into_iter().filter(|d| for_os(d, platform)
+        && (d.language.is_empty() || d.language == lang)
+        && d.manifest(branch).is_some_and(|(gid,_)| gid != 0)).collect();
+    let has64 = eligible.iter().any(|d| d.arch == "64");
+    eligible.retain(|d| d.arch != "32" || !has64);
+    if eligible.is_empty() || (localized && !eligible.iter().any(|d| d.language == lang)) {
+        return None;
+    }
+    let mut out: Vec<_> = eligible.into_iter().filter_map(|d|
+        d.manifest(branch).map(|(gid,_)| (d.id,gid))).collect();
+    out.sort_unstable();
+    if out.windows(2).any(|w| w[0].0 == w[1].0) { return None; }
+    Some(out)
+}
+
+/// Require the actual, non-DLC InstalledDepots records for the same selected
+/// target, not a language string or a successful but incomplete request.
+pub fn content_proven(target: &[(u32,u64)], installed: &[(u32,u64)]) -> bool {
+    !target.is_empty() && target.iter().all(|&(id,gid)| id != 0 && gid != 0
+        && installed.iter().filter(|(d,_)| *d == id).count() == 1
+        && installed.contains(&(id,gid)))
+}
+
+/// A persisted platform from our successful downloader is usable only with
+/// matching base-depot evidence. Otherwise require one unambiguous explicit
+/// OS from the observed installed depot IDs; never guess default Windows.
+pub fn content_platform(app: &OwnedApp, installed: &[(u32,u64)], recorded: Option<&str>) -> Option<&'static str> {
+    let main: Vec<_> = app.depots.iter().filter(|d| base_depot(d)
+        && installed.iter().any(|&(id,gid)| id == d.id && gid != 0)).collect();
+    if main.is_empty() { return None; }
+    let platforms = ["linux", "windows", "macos"];
+    if let Some(os) = platforms.into_iter().find(|&os| Some(os) == recorded) {
+        return main.iter().any(|d| for_os(d,os)).then_some(os);
+    }
+    let mut observed = platforms.into_iter().filter(|os| main.iter().any(|d|
+        !d.os.is_empty() && for_os(d,os)));
+    let one = observed.next()?;
+    observed.next().is_none().then_some(one)
+}
+
 fn fallbacks(lang: &str) -> &'static [&'static str] {
     match lang {
         "brazilian" => &["portuguese"],
@@ -213,6 +276,35 @@ mod tests {
             supported_languages: languages.iter().copied().map(String::from).collect(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn w32_language_content_requires_same_os_branch_and_main_game_manifest() {
+        let depot = |id,os:&str,lang:&str,branch:&str,gid| DepotInfo {
+            id, os:os.into(), language:lang.into(), manifests:vec![(branch.into(),gid,1)],
+            ..Default::default()
+        };
+        let mut app = title(&["english","french"]);
+        app.app_id = 42;
+        app.depots = vec![depot(1,"linux","","public",11), depot(2,"linux","english","public",22),
+            depot(3,"windows","french","public",33), depot(4,"linux","french","other",44),
+            DepotInfo { dlc_app:Some(99), ..depot(5,"linux","french","public",55) },
+            depot(6,"linux","french","public",0)];
+        assert_eq!(content_platform(&app,&[(1,11),(2,22)],None),Some("linux"));
+        assert!(content_target(&app,"linux","public","french").is_none());
+        let english=content_target(&app,"linux","public","english").unwrap();
+        assert!(content_proven(&english,&[(1,11),(2,22)]));
+        assert!(!content_proven(&english,&[(1,11),(2,99),(3,33)]));
+        assert!(!content_proven(&english,&[(1,11),(2,22),(2,99)]));
+        app.depots.push(depot(7,"linux","french","public",77));
+        let french=content_target(&app,"linux","public","french").unwrap();
+        assert!(!content_proven(&french,&[(1,11),(3,33),(5,55)]));
+        assert!(content_proven(&french,&[(1,11),(7,77)]));
+        // A declared all-language title may legitimately use a neutral pack.
+        app.depots=vec![depot(8,"linux","","public",88)];
+        let shared=content_target(&app,"linux","public","french").unwrap();
+        assert!(content_proven(&shared,&[(8,88)]));
+        assert!(!content_proven(&shared,&[(8,89)]));
     }
 
     #[test]

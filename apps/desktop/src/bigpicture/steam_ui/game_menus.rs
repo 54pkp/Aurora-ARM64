@@ -1063,7 +1063,7 @@ fn property_language_label(saved: &str) -> String {
 }
 
 /// A preference alone never witnesses the language installed in the selected copy.
-fn property_language_readout(access: PropertyLanguageAccess, saved: &str, installed: Option<&str>) -> String {
+fn property_language_readout(access: PropertyLanguageAccess, saved: &str, installed: Option<&str>, available: Option<bool>) -> String {
     let installed = installed.and_then(client::game_language::canonical_token);
     if access != PropertyLanguageAccess::Select {
         return installed.as_deref().map(game_language::label)
@@ -1076,7 +1076,7 @@ fn property_language_readout(access: PropertyLanguageAccess, saved: &str, instal
         };
     }
     let selected = client::game_language::canonical_token(saved);
-    let state = if selected.is_some() && installed == selected { t!("Installed") } else { t!("Pending") };
+    let state = if selected.is_some() && installed == selected { t!("Installed") } else if available == Some(false) { t!("Unavailable") } else { t!("Pending") };
     format!("{} / {state}", property_language_label(saved))
 }
 
@@ -1084,14 +1084,16 @@ fn property_language_readout(access: PropertyLanguageAccess, saved: &str, instal
 #[test]
 fn w11_property_language_separates_follow_pending_and_install_receipt() {
     let access = PropertyLanguageAccess::Select;
-    let pending = property_language_readout(access, "schinese", Some("english"));
+    let pending = property_language_readout(access, "schinese", Some("english"), Some(true));
     assert!(pending.contains(t!("Pending")));
     assert!(!pending.contains(t!("Installed")));
-    assert!(property_language_readout(access, "zh-CN", Some("schinese")).contains(t!("Installed")));
-    assert!(property_language_readout(access, "english", None).contains(t!("Pending")));
-    let follow = property_language_readout(access, "", Some("english"));
+    assert!(property_language_readout(access, "zh-CN", Some("schinese"), Some(true)).contains(t!("Installed")));
+    assert!(property_language_readout(access, "english", None, None).contains(t!("Pending")));
+    assert!(property_language_readout(access, "french", Some("english"), Some(false)).contains(t!("Unavailable")));
+    assert!(!property_language_readout(access, "french", Some("english"), Some(false)).contains(t!("Installed")));
+    let follow = property_language_readout(access, "", Some("english"), None);
     assert!(follow.contains(t!("Keep game language")) && follow.contains(game_language::label("english")));
-    assert_eq!(property_language_readout(PropertyLanguageAccess::ReadOnly, "schinese", Some("english")),
+    assert_eq!(property_language_readout(PropertyLanguageAccess::ReadOnly, "schinese", Some("english"), None),
         game_language::label("english"));
 }
 
@@ -6298,6 +6300,9 @@ fn draw_properties_inner(
     let fresh_visit = bp.manage.app_id != Some(id);
     bp.manage
         .refresh_if_needed(id, installed.as_ref(), &f.app.local.libraries, op_busy);
+    let language_owner = identity::viewer(&f.app.state).filter(|_| !f.app.demo);
+    let installed_language = bp.manage.proven_language(owned.as_ref(),installed.as_ref(),language_owner);
+    let language_available = bp.manage.language_available(owned.as_ref(),installed.as_ref(),language_owner,&snap.language);
     if bp.manage.dlc_draft.as_ref().is_some_and(|d|d.scope.owner!=f.app.state.steam_id
         ||d.scope.epoch!=f.app.state.launch_epoch||d.scope.app!=id||d.scope.visit!=bp.page_since.to_bits()) {
         bp.manage.clear_dlc_draft();
@@ -6697,7 +6702,7 @@ fn draw_properties_inner(
         let (language_codes, language_selected) = if dd_kind == PropertiesDropdownKind::Language {
             if language_write_ready && let Some(app) = owned.as_ref().filter(|_| dropdown_owner.is_some())
                 && property_language_access(Some(app), has_manage_snapshot, &snap.language,
-                    bp.manage.installed_language.is_some()) == PropertyLanguageAccess::Select
+                    installed_language.is_some()) == PropertyLanguageAccess::Select
             {
                 property_language_tokens(app, &snap.language)
             } else {
@@ -6756,7 +6761,7 @@ fn draw_properties_inner(
         let signature = Id::new(("properties-dropdown-options", sheet.scope, dd_kind,
             dd_title, &options, selected, &choices, &language_codes,
             (dd_kind == PropertiesDropdownKind::Language).then(|| (
-                snap.language.as_str(), bp.manage.installed_language.as_deref(),
+                snap.language.as_str(), installed_language.as_deref(),
                 snap.branch.as_str(), &bp.manage.installed_build,
                 installed.as_ref().map(|g| (&g.library, &g.install_dir))))));
         let adaptive_menu = if steam_launcher {
@@ -6842,8 +6847,8 @@ fn draw_properties_inner(
                             // Only the existing native reviewer may plan or confirm an actual
                             // download. Choosing a language never queues depot writes itself.
                             open_language_review = !code.is_empty() && installed.is_some()
-                                && bp.manage.installed_language.as_deref()
-                                    .and_then(client::game_language::canonical_token).as_ref() != Some(code);
+                                && installed_language.as_ref() != Some(code)
+                                && bp.manage.language_available(owned.as_ref(),installed.as_ref(),language_owner,code) == Some(true);
                         }
                     }
                     PropertiesDropdownKind::Resolution => {
@@ -6929,8 +6934,6 @@ fn draw_properties_inner(
             && owned.as_ref().is_some_and(|app| app.app_id == id && !app.is_dlc())
     });
     let language_app = owned.as_ref().filter(|_| properties_owner.is_some());
-    let installed_language = bp.manage.installed_language.as_deref()
-        .and_then(client::game_language::canonical_token);
     let mut language_access = property_language_access(language_app, has_manage_snapshot,
         &snap.language, installed_language.is_some());
     if !language_write_ready && language_access == PropertyLanguageAccess::Select {
@@ -7183,7 +7186,7 @@ fn draw_properties_inner(
                 show_language.then(|| Rect::from_min_size(pos2(left, y), vec2(width, lang_h)))
             };
             if let Some(rect) = lang_rect {
-                let status = property_language_readout(language_access, &snap.language, installed_language.as_deref());
+                let status = property_language_readout(language_access, &snap.language, installed_language.as_deref(), language_available);
                 let ready = property_language_row_ready(ui.ctx(), language_scope, rect, clip, &mut drawn.language);
                 if paint_property_language_entry(
                     ui, &mut bp.focus, language_row, rect, clip, &status, s, language_access, ready,
@@ -7790,7 +7793,7 @@ fn draw_properties_inner(
                 }
             }
 
-            if !compact && let Some(inst_lang) = bp.manage.installed_language.as_deref() {
+            if !compact && let Some(inst_lang) = installed_language.as_deref() {
                 if odin_body {
                     paint_properties_card_info(
                         ui, Rect::from_min_size(pos2(left, y), vec2(width, card_single_h)),

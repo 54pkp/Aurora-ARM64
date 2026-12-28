@@ -1054,6 +1054,9 @@ pub struct PluginConflictNotice {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PluginOverlapInput<'a> {
+    /// Names offered by callers as possible overlap candidates. The legacy
+    /// name covers both loader entries and directory inventory, neither of
+    /// which proves that the current game produced frames.
     pub active_plugins: &'a [String],
     pub launch_options: Option<&'a str>,
     pub env: Option<&'a BTreeMap<String, String>>,
@@ -1201,8 +1204,10 @@ pub fn evaluate_plugin_overlaps(input: &PluginOverlapInput<'_>) -> Vec<PluginCon
     let (env_lsfg, env_vela) = input.env.map(detect_framegen_env).unwrap_or((false, false));
     let env_no_mh = input.env.is_some_and(mangohud_explicitly_disabled);
 
-    let lsfg_active = lsfg_plugin.is_some() || opt_lsfg || env_lsfg;
-    let vela_active = vela_plugin.is_some() || opt_vela || env_vela;
+    let lsfg_requested = opt_lsfg || env_lsfg;
+    let vela_requested = opt_vela || env_vela;
+    let lsfg_candidate = lsfg_plugin.is_some() || lsfg_requested;
+    let vela_candidate = vela_plugin.is_some() || vela_requested;
     let mangohud_disabled = opt_no_mh || env_no_mh;
 
     let lsfg_label = lsfg_plugin.unwrap_or_else(|| "LSFG-VK + SGSR".to_owned());
@@ -1210,31 +1215,40 @@ pub fn evaluate_plugin_overlaps(input: &PluginOverlapInput<'_>) -> Vec<PluginCon
 
     let mut notices = Vec::new();
 
-    // 1. DualFrameGen: LSFG-VK + SGSR and Vela simultaneously loaded/configured.
-    if lsfg_active && vela_active {
+    // A loader entry or installed directory only warrants a possible overlap.
+    // Explicit requests warrant review, but are still not measurements.
+    if lsfg_candidate && vela_candidate {
         notices.push(PluginConflictNotice {
             kind: PluginConflictKind::DualFrameGen,
-            severity: PluginConflictSeverity::Warning,
+            severity: if lsfg_requested && vela_requested {
+                PluginConflictSeverity::Warning
+            } else {
+                PluginConflictSeverity::Info
+            },
             plugins: vec![lsfg_label.clone(), vela_label.clone()],
             armada_tweaks_active: false,
         });
     }
 
-    // 2. FrameGenVsAuroraPerf: LSFG-VK/Vela active while Aurora sets scaling, tearing, or FPS limit.
+    // 2. A candidate or request may overlap with Aurora profile settings.
     let framegen_perf_overlap = input.profile.scaling_filter != ScalingFilter::Linear
         || input.profile.allow_tearing
         || input.profile.fps_limit != FpsLimit::Off;
-    if (lsfg_active || vela_active) && framegen_perf_overlap {
+    if (lsfg_candidate || vela_candidate) && framegen_perf_overlap {
         let mut plugins = Vec::new();
-        if lsfg_active {
+        if lsfg_candidate {
             plugins.push(lsfg_label);
         }
-        if vela_active {
+        if vela_candidate {
             plugins.push(vela_label);
         }
         notices.push(PluginConflictNotice {
             kind: PluginConflictKind::FrameGenVsAuroraPerf,
-            severity: PluginConflictSeverity::Warning,
+            severity: if lsfg_requested || vela_requested {
+                PluginConflictSeverity::Warning
+            } else {
+                PluginConflictSeverity::Info
+            },
             plugins,
             armada_tweaks_active: false,
         });
@@ -2632,6 +2646,41 @@ mod tests {
         });
         assert_eq!(npu_notices.len(), 1);
         assert_eq!(npu_notices[0].kind, PluginConflictKind::NpuReadOnlyInvariant);
+    }
+
+    #[test]
+    fn w32_framegen_overlap_keeps_plugin_names_and_launch_requests_distinct() {
+        use PluginConflictKind::{DualFrameGen, FrameGenVsAuroraPerf};
+        use PluginConflictSeverity::{Info, Warning};
+
+        let names = ["LSFG-VK + SGSR".into(), "Vela".into()];
+        let profile = PerformanceProfile { fps_limit: FpsLimit::Fps60, ..Default::default() };
+        let env = BTreeMap::from([("ENABLE_LSFG_VK".to_owned(), "1".to_owned())]);
+        let mut input = PluginOverlapInput { profile, ..Default::default() };
+
+        // Cold and loaded caches supply names only; neither proves a request.
+        for names in [&names[..1], &names[..]] {
+            input.active_plugins = names;
+            let notices = evaluate_plugin_overlaps(&input);
+            assert_eq!(notices.len(), names.len());
+            assert!(notices.iter().all(|notice| notice.severity == Info));
+            assert_eq!(notices.last().unwrap().kind, FrameGenVsAuroraPerf);
+        }
+        input.active_plugins = &[];
+        assert!(evaluate_plugin_overlaps(&input).is_empty());
+        input.launch_options = Some("ENABLE_LSFG_VK=1 %command%");
+        assert_eq!(evaluate_plugin_overlaps(&input)[0].severity, Warning);
+        input.active_plugins = &names;
+        // The second name alone is not a second request.
+        let pair = evaluate_plugin_overlaps(&input);
+        assert_eq!((pair[0].kind, pair[0].severity), (DualFrameGen, Info));
+        assert_eq!((pair[1].kind, pair[1].severity), (FrameGenVsAuroraPerf, Warning));
+        input.launch_options = None;
+        input.active_plugins = &[];
+        input.env = Some(&env);
+        let configured = evaluate_plugin_overlaps(&input);
+        assert_eq!(configured.len(), 1);
+        assert_eq!((configured[0].kind, configured[0].severity), (FrameGenVsAuroraPerf, Warning));
     }
 
     #[test]

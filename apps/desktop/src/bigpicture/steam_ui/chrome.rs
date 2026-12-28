@@ -82,18 +82,41 @@ include!("chrome_paint.rs");
 
 // Native readback adapter: the shared painters have no platform/session dependency.
 impl HeaderRecording {
+    fn valid_scope(scope: &super::super::system::recording::RecordingScope) -> bool {
+        scope.account != 0 && scope.app_id != 0 && scope.session != 0
+            && !scope.output.is_empty() && scope.output.len() <= 128
+            && scope.output.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    }
+
+    #[cfg(test)]
     fn from_scoped_probe(
         expected: Option<&super::super::system::recording::RecordingScope>,
         healthy: Option<&super::super::system::recording::RecordingScope>,
     ) -> Self {
+        // Preserve the exact positive readback contract of the earlier tests.
         match (expected, healthy) {
-            (Some(expected), Some(healthy)) if expected == healthy
-                && expected.account != 0 && expected.app_id != 0 && expected.session != 0
-                && !expected.output.is_empty() && expected.output.len() <= 128
-                && expected.output.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-                => Self::Recording,
-            // No fallback to app ID, invalid scope, or a status held from an earlier frame.
+            (Some(expected), Some(healthy)) if expected == healthy && Self::valid_scope(expected) => Self::Recording,
             _ => Self::Stopped,
+        }
+    }
+
+    fn scoped_readback<T>(
+        expected: Option<&super::super::system::recording::RecordingScope>,
+        manager: Option<&std::sync::Mutex<T>>,
+        read: impl FnOnce(&T, &super::super::system::recording::RecordingScope) -> Option<bool>,
+    ) -> Self {
+        let Some(expected) = expected.filter(|scope| Self::valid_scope(scope)) else {
+            return Self::Stopped;
+        };
+        // Do not retain a positive badge from a previous frame. A valid,
+        // current ticket may be checked while the real worker owns either
+        // lock, but an absent/retired ticket never reserves a badge.
+        let Some(manager) = manager else { return Self::Checking; };
+        let Ok(locked) = manager.try_lock() else { return Self::Checking; };
+        match read(&locked, expected) {
+            Some(true) => Self::Recording,
+            Some(false) => Self::Stopped,
+            None => Self::Checking,
         }
     }
 }
@@ -127,7 +150,8 @@ fn w12_recording_badge_requires_a_current_target_readback() {
     assert_eq!(HeaderRecording::from_scoped_probe(Some(&expected), Some(&wrong_app)), HeaderRecording::Stopped);
     assert_eq!(HeaderRecording::from_scoped_probe(None, Some(&expected)), HeaderRecording::Stopped);
     assert_eq!(HeaderRecording::from_scoped_probe(Some(&expected), None), HeaderRecording::Stopped);
-    // Matching malformed tickets are never positive readback; Busy is no longer visible.
+    // Matching malformed tickets are never positive readback; the separate
+    // neutral Checking state requires a valid current scope.
     for invalid in [
         RecordingScope { app_id: 0, ..expected.clone() },
         RecordingScope { account: 0, ..expected.clone() },
@@ -1521,10 +1545,14 @@ fn current_header_recording(bp: &BigPicture, app: &super::super::SteamApp) -> He
     let Some(expected) = app.recording_ui.target(launch) else {
         return HeaderRecording::Stopped;
     };
-    // The signed manager returns an active scope only for the current,
-    // consented healthy capture. Neither a sealed clip nor a lock miss is live.
-    let healthy = RecordingManager::global().try_lock().ok().and_then(|m| m.active_scope());
-    HeaderRecording::from_scoped_probe(Some(expected), healthy.as_ref())
+    // Passive paint must not initialize the manager or wait on its outer,
+    // save, consent or child locks. A different/expired actual scope is a
+    // confirmed removal; a matching valid ticket with unavailable readback
+    // is a neutral check, never a red recording claim.
+    HeaderRecording::scoped_readback(Some(expected), RecordingManager::try_global(), |manager, scope| {
+        if manager.running_scope().as_ref() != Some(scope) { return Some(false); }
+        manager.healthy_scope_readback(scope)
+    })
 }
 
 /// Keep the native Expanded Search ink and its only hit in the same actual
@@ -1552,6 +1580,11 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     let signed_in = f.app.state.steam_id != 0 && matches!(&f.app.state.phase,client::state::Phase::LoggedIn);
     let dl_summary = (!f.app.demo).then(|| header_download(f)).flatten();
     let recording = current_header_recording(bp, f.app);
+    if recording == HeaderRecording::Checking {
+        // Retry the nonblocking read while the same legal scope is visible,
+        // not an unconditional 120 Hz polling loop.
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
+    }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let bluetooth = {
         let (powered,connected)=bp.sys_status.header_bluetooth_readback();
@@ -2133,6 +2166,34 @@ fn add_launcher_guide_prompt(hints: &mut Vec<(Press, String)>, visible: bool) {
 
 // A horizontal D-pad legend describes the actual range action. It is
 // not a face-button Select and not an ambiguous footer tap-to-adjust.
+fn settings_storage_edge_allowed(press: Press, ticket: Option<(bool, bool)>) -> bool {
+    match (press, ticket) {
+        (Press::X, Some((uninstall, _))) => uninstall,
+        (Press::Y, Some((_, move_content))) => move_content,
+        _ => false,
+    }
+}
+
+fn settings_storage_keycap(press: Press, ticket: Option<(bool, bool)>, keyboard: bool)
+    -> Option<&'static str> {
+    if !keyboard || !settings_storage_edge_allowed(press, ticket) { return None; }
+    match press { Press::X => Some("F3"), Press::Y => Some("F4"), _ => None }
+}
+
+fn apply_settings_storage_footer(hints: &mut Vec<(Press, String)>, ticket: Option<(bool, bool)>) {
+    let Some((uninstall, move_content)) = ticket else { return; };
+    hints.retain(|(press, _)| !matches!(press, Press::X | Press::Y));
+    let mut at = hints.iter().position(|(press, _)| *press == Press::A || *press == Press::B)
+        .unwrap_or(hints.len());
+    if uninstall {
+        hints.insert(at, (Press::X, t!("Uninstall").into()));
+        at += 1;
+    }
+    if move_content {
+        hints.insert(at, (Press::Y, t!("Move content").into()));
+    }
+}
+
 fn apply_settings_audio_footer(hints: &mut Vec<(Press, String)>, step: Option<(bool, bool)>) {
     let Some((left, right)) = step else { return; };
     let Some(index) = hints.iter().position(|(press, _)| *press == Press::A) else { return; };
@@ -2181,7 +2242,11 @@ pub(crate) fn draw_footer_bar(bp: &mut BigPicture, ui: &mut Ui, f: &Frame<'_>, s
     let page = bp.page();
     // On handheld Auto, a real contextual keyboard edge selects the keyboard
     // legend just as it does for the existing gap6 pages. Pad input restores it.
-    let editor_keyboard = !BigPicture::editor_footer_bindings(&page).is_empty()
+    let storage_ticket = (page == Page::Settings && !drawer_open && !modal_open && !osk_open
+        && !footer_cover_owns_input(bp, ui.ctx()) && !bp.launch_dialog && bp.shortcut_picker.is_none())
+        .then(|| bp.settings_storage_footer(ui.ctx())).flatten();
+    let editor_keyboard = (!BigPicture::editor_footer_bindings(&page).is_empty()
+        || storage_ticket.is_some_and(|(x, y)| x || y))
         && !drawer_open && !modal_open && !footer_cover_owns_input(bp, ui.ctx())
         && !bp.launch_dialog && bp.shortcut_picker.is_none() && bp.gap6_keyboard_hints(hints_mode);
     let pad_mode = bp.effective_pad_mode(hints_mode) && !editor_keyboard;
@@ -2207,6 +2272,7 @@ pub(crate) fn draw_footer_bar(bp: &mut BigPicture, ui: &mut Ui, f: &Frame<'_>, s
         && !footer_cover_owns_input(bp, ui.ctx()) && !bp.launch_dialog && bp.shortcut_picker.is_none()
     {
         apply_settings_audio_footer(&mut hints, bp.settings_audio_footer_adjust(ui.ctx()));
+        apply_settings_storage_footer(&mut hints, storage_ticket);
     }
     if matches!(page, Page::Tab(Tab::Downloads)) && !bp.in_game() && !drawer_open && !modal_open
     {
@@ -2287,6 +2353,9 @@ pub(crate) fn draw_footer_items(
     let swap_face_ink = pad_mode && super::super::input::active_pad_glyph_family().is_some()
         && super::super::input::swapped_ab();
     let page = bp.page();
+    let storage_ticket = (page == Page::Settings)
+        .then(|| bp.settings_storage_footer(ui.ctx())).flatten();
+    let storage_page = bp.storage_shortcut_page();
     let keyboard_delete = (page.library_field() && bp.library_search_open)
         || bp.profile.active_text_mut(&page).is_some();
     let flash_press = bp
@@ -2299,7 +2368,8 @@ pub(crate) fn draw_footer_items(
         .iter()
         .enumerate()
         .map(|(idx, (press, label))| {
-            let glyph = if let Some(keycap) = editor_footer_keycap(&page, *press, steam_skin && !pad_mode) {
+            let glyph = if let Some(keycap) = editor_footer_keycap(&page, *press, steam_skin && !pad_mode)
+                .or_else(|| settings_storage_keycap(*press, storage_ticket, steam_skin && !pad_mode)) {
                 SteamGlyph::KeyCap(keycap)
             } else if !pad_mode && *press == Press::X && keyboard_delete {
                 SteamGlyph::KeyCap("Backspace")
@@ -2372,6 +2442,11 @@ pub(crate) fn draw_footer_items(
         // The actual slider track retains its native pointer interaction.
         if matches!(press, Press::Move(Dir::Left | Dir::Right))
             && bp.settings_audio_footer_adjust(ui.ctx()).is_some() { continue; }
+        // Storage's touch footer is just another request on this same fully
+        // painted row and frame. No stale/hidden button may queue an X/Y edge.
+        if storage_page && matches!(press, Press::X | Press::Y)
+            && !settings_storage_edge_allowed(*press, bp.settings_storage_footer(ui.ctx()))
+        { continue; }
         let hit = Rect::from_center_size(
             item_rect.center(),
             vec2(item_rect.width(), item_rect.height().max(min_target)),
@@ -2393,13 +2468,60 @@ pub(crate) fn draw_footer_items(
         );
         if footer_fresh_click(ui,&resp,&owner,Some(*press),hit) && bp.pointer_hint.is_none() {
             let edge=if bp.in_game() && *press == Press::Guide { Press::Start } else { *press };
-            queue_footer_press(bp,ui.ctx(),&owner,edge);
+            if !storage_page || !matches!(edge, Press::X | Press::Y)
+                || settings_storage_edge_allowed(edge, bp.settings_storage_footer(ui.ctx()))
+            {
+                queue_footer_press(bp,ui.ctx(),&owner,edge);
+            }
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn w32_storage_footer_requires_current_ticket_and_distinct_uninstall_move() {
+        let base = steam_page_footer_prompts(&Page::Settings, false, false, false,
+            (None, None), t!("Back"), None);
+        let mut hints = base.clone();
+        apply_settings_storage_footer(&mut hints, None);
+        assert_eq!(hints, base);
+        for (x, y) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut hints = base.clone();
+            let ticket = Some((x, y));
+            apply_settings_storage_footer(&mut hints, ticket);
+            assert_eq!(hints.iter().filter(|(p, _)| *p == Press::X).count(), x as usize);
+            assert_eq!(hints.iter().filter(|(p, _)| *p == Press::Y).count(), y as usize);
+            assert_eq!(settings_storage_keycap(Press::X, ticket, true), x.then_some("F3"));
+            assert_eq!(settings_storage_keycap(Press::Y, ticket, true), y.then_some("F4"));
+            assert_eq!(settings_storage_keycap(Press::Y, ticket, false), None);
+            assert!(hints.iter().any(|(p, _)| *p == Press::B));
+        }
+        assert!(!settings_storage_edge_allowed(Press::X, None));
+        assert!(!settings_storage_edge_allowed(Press::Y, Some((true, false))));
+    }
+
+    #[test]
+    fn w32_recording_check_is_neutral_on_real_lock_contention_but_clears_on_scope_revoke() {
+        use super::super::super::system::recording::RecordingScope;
+        let scope = RecordingScope { account: 7, app_id: 42, session: 3, output: "internal".into() };
+        let mgr = std::sync::Mutex::new(());
+        let lock = mgr.lock().unwrap();
+        assert_eq!(HeaderRecording::scoped_readback(Some(&scope), Some(&mgr), |_, _| panic!("must not read while busy")),
+            HeaderRecording::Checking);
+        assert!(HeaderRecording::Checking.is_visible());
+        assert_eq!(HeaderRecording::scoped_readback(None, Some(&mgr), |_, _| panic!("revoked")),
+            HeaderRecording::Stopped);
+        let invalid = RecordingScope { account: 0, ..scope.clone() };
+        assert_eq!(HeaderRecording::scoped_readback(Some(&invalid), Some(&mgr), |_, _| panic!("invalid")),
+            HeaderRecording::Stopped);
+        drop(lock);
+        assert_eq!(HeaderRecording::scoped_readback(Some(&scope), Some(&mgr), |_, _| Some(true)), HeaderRecording::Recording);
+        assert_eq!(HeaderRecording::scoped_readback(Some(&scope), Some(&mgr), |_, _| None), HeaderRecording::Checking);
+        assert_eq!(HeaderRecording::scoped_readback(Some(&scope), Some(&mgr), |_, _| Some(false)), HeaderRecording::Stopped);
+        assert_eq!(HeaderRecording::scoped_readback::<()>(Some(&scope), None, |_, _| unreachable!()), HeaderRecording::Checking);
+    }
+
     #[test]
     fn w30_audio_footer_adjust_preserves_other_actions_and_never_claims_select() {
         let base = steam_page_footer_prompts(&Page::Settings, false, false, false,
