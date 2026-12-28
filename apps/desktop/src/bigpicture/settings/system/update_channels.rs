@@ -136,6 +136,20 @@ impl ManagedStatus {
         self.candidate.read(now).and_then(Option::as_deref).filter(|value| valid_version(value))
     }
 
+    /// Sole input for the indicator is an authenticated, still-observed
+    /// managed candidate on a current channel; never an unverified file check.
+    fn badge_deadline(&self, target: Target, now: Instant, observed_after: Option<Instant>) -> Option<Instant> {
+        if !self.belongs_to(target)
+            || observed_after.is_some_and(|at| self.current.seen <= at || self.candidate.seen <= at)
+        {
+            return None;
+        }
+        self.current(now)?;
+        self.candidate(now)?;
+        Some(self.expires.min(self.current.seen.checked_add(CACHE_MAX_AGE)?)
+            .min(self.candidate.seen.checked_add(CACHE_MAX_AGE)?))
+    }
+
     fn next_expiry(&self, now: Instant) -> Option<Duration> {
         [self.current.seen, self.allowed.seen, self.candidate.seen].into_iter()
             .filter_map(|seen| CACHE_MAX_AGE.checked_sub(now.checked_duration_since(seen)?))
@@ -230,6 +244,9 @@ struct UpdateState {
     pending: Option<CacheRequest>,
     last_cache_request: u64,
     last_frame: Option<u64>,
+    // A previously accepted readback must not get a new visual lease just
+    // because the Settings page repaints after a wake or logind reconnect.
+    badge_wake: Option<(u64, Option<Instant>)>,
 }
 
 impl UpdateState {
@@ -238,8 +255,28 @@ impl UpdateState {
     }
 
     fn refresh_managed(&mut self, now: Instant) {
+        let epoch = current_wake_epoch();
+        match self.badge_wake {
+            None => self.badge_wake = Some((epoch, None)),
+            Some((previous, _)) if previous != epoch => self.badge_wake = Some((epoch, Some(now))),
+            _ => {}
+        }
         self.managed.drive_native(&mut self.native, now);
         self.poll(now); // revoke superseded reviews before drawing or accepting actions
+    }
+
+    fn cached_badge_deadline(&self, now: Instant, wake_epoch: u64) -> Option<Instant> {
+        let (epoch, observed_after) = self.badge_wake?;
+        if epoch != wake_epoch {
+            return None;
+        }
+        [Target::Os, Target::Client].into_iter().filter_map(|target| {
+            let status = self.status(target)?;
+            if !self.native.still_observed(target, status) {
+                return None;
+            }
+            status.badge_deadline(target, now, observed_after)
+        }).max()
     }
 
     fn suspend_managed(&mut self) { self.managed.suspend_native(&mut self.native); }
@@ -558,6 +595,12 @@ pub(super) fn rows(ctx: &egui::Context) -> Vec<Row> {
             state
         })
     });
+    let readback = Arc::downgrade(&state);
+    crate::bigpicture::menu::install_settings_update_readback(ctx, move |now| {
+        let shared = readback.upgrade()?;
+        let state = shared.try_lock().ok()?;
+        state.cached_badge_deadline(now, current_wake_epoch())
+    });
     let now = Instant::now();
     let (os, client, os_lookup, client_lookup, retry_os, retry_client, managed_wake, cache, running, seen_request, preview, resolution) = {
         let mut value = lock(&state);
@@ -678,6 +721,26 @@ pub(super) fn rows(ctx: &egui::Context) -> Vec<Row> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w47_badge_requires_matching_live_managed_candidate_and_fresh_post_wake_receipt() {
+        let earlier = Instant::now();
+        let now = earlier + Duration::from_secs(12);
+        let mut observed = status(Target::Os, now);
+        assert_eq!(observed.badge_deadline(Target::Os, now, None), Some(observed.expires));
+        assert_eq!(observed.badge_deadline(Target::Client, now, None), None);
+        assert_eq!(observed.badge_deadline(Target::Os, now, Some(now)), None);
+        assert_eq!(observed.badge_deadline(Target::Os, observed.expires, None), None);
+
+        observed.candidate.seen = earlier;
+        assert_eq!(observed.badge_deadline(Target::Os, now, None), Some(earlier + CACHE_MAX_AGE));
+        assert_eq!(observed.badge_deadline(Target::Os, now, Some(earlier)), None);
+        observed.candidate.value = None;
+        assert_eq!(observed.badge_deadline(Target::Os, now, None), None);
+        observed.candidate.value = Some("0.8.1-rc1".into());
+        observed.current.value = Some(Channel::Unknown);
+        assert_eq!(observed.badge_deadline(Target::Os, now, None), None);
+    }
 
     fn status(target: Target, now: Instant) -> ManagedStatus {
         ManagedStatus {

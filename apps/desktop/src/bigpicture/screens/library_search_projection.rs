@@ -109,6 +109,18 @@ impl Owner {
     pub(super) fn can_read_store(&self) -> bool {
         self.account != 0 && self.online && self.store_allowed && !self.demo
     }
+
+    pub(super) fn current_offline(&self) -> bool {
+        self.account != 0 && !self.demo && !self.online
+    }
+
+    // Connectivity and Store restriction change response authority, not
+    // the user's chosen category. A different account, locale or region
+    // is still a different view; a relogin retires owner in sync_session.
+    fn same_category_owner(&self, other: &Self) -> bool {
+        self.account == other.account && self.demo == other.demo
+            && self.language == other.language && self.country == other.country
+    }
 }
 
 #[derive(Clone, Default)]
@@ -167,7 +179,9 @@ impl Visit {
         let owner_changed = self.owner.as_ref() != Some(&owner);
         let changed = owner_changed || self.query != query || self.edit_epoch != edit_epoch
             || (arrival_changed && !back);
-        if owner_changed || (arrival_changed && !back) {
+        let category_owner_changed = self.owner.as_ref().is_none_or(|prior|
+            !prior.same_category_owner(&owner));
+        if category_owner_changed || (arrival_changed && !back) {
             self.scope = Scope::All;
         }
         self.owner = Some(owner);
@@ -723,6 +737,69 @@ mod tests {
                 change.can_read_store(),
             );
         }
+    }
+
+    #[test]
+    fn w47_availability_preserves_category_but_retires_every_result_and_retry() {
+        let online = owner(7, "english");
+        let session = (7, 19);
+        for scope in [Scope::Store, Scope::Library, Scope::Friends, Scope::Hidden] {
+            let mut view = Visit::default();
+            view.sync_session(session);
+            view.sync(online.clone(), "mixed 中文", 1, 1, false);
+            view.scope = scope;
+            let old = view.key(Source::Store, 42);
+            let library = view.key(Source::Library, 42);
+            view.set_source_count(Source::Store, Some(42));
+            view.set_source_count(Source::Library, Some(1));
+            view.set_hidden_matches([42]);
+            view.observe_store(true, &Projection::<()>::Error("synthetic".into()));
+            let retry = view.store_retry_key();
+            if let Some(key) = retry {
+                view.remember_focus(FocusAnchor::Retry(key));
+            }
+            let offline = Owner { online: false, ..online.clone() };
+            assert!(offline.current_offline());
+            assert_eq!(view.sync(offline.clone(), "mixed 中文", 1, 1, false), (true, false));
+            assert_eq!(view.scope, scope);
+            assert!(view.fresh_store_slot() && view.focus_anchor().is_none());
+            assert_eq!(view.pill_count(Scope::Store), None);
+            assert_eq!(view.pill_count(Scope::Library), None);
+            assert!(!view.current(old, &offline, "mixed 中文", 1));
+            assert!(!view.current(library, &offline, "mixed 中文", 1));
+            assert!(view.store_poll(&offline, session, "mixed 中文", 1, "mixed 中文", false).is_none());
+            if let Some(key) = retry {
+                assert!(!view.retry_store(key, &offline, "mixed 中文", 1, true));
+            }
+
+            let restricted = Owner { store_allowed: false, ..online.clone() };
+            assert!(!restricted.current_offline());
+            assert_eq!(view.sync(restricted.clone(), "mixed 中文", 1, 1, false), (true, false));
+            assert_eq!(view.scope, scope);
+            assert!(view.store_poll(&restricted, session, "mixed 中文", 1, "mixed 中文", false).is_none());
+            assert_eq!(view.sync(online.clone(), "mixed 中文", 1, 1, false), (true, false));
+            assert_eq!(view.scope, scope);
+            assert_eq!(view.store_poll(&online, session, "mixed 中文", 1, "mixed 中文", false), Some(true));
+            assert!(!view.current(old, &online, "mixed 中文", 1));
+            assert_ne!(view.key(Source::Store, 42), old);
+            assert!(view.sync_session((7, 20)));
+            view.sync(online.clone(), "mixed 中文", 1, 2, true);
+            assert_eq!(view.scope, Scope::All);
+        }
+        for change in [
+            owner(8, "english"),
+            owner(7, "schinese"),
+            Owner { country: None, ..online.clone() },
+            Owner { demo: true, ..online.clone() },
+        ] {
+            let mut view = Visit::default();
+            view.sync(online.clone(), "same", 1, 1, false);
+            view.scope = Scope::Store;
+            view.sync(change, "same", 1, 1, false);
+            assert_eq!(view.scope, Scope::All);
+        }
+        assert!(!Owner { account: 0, online: false, ..online.clone() }.current_offline());
+        assert!(!Owner { demo: true, online: false, ..online }.current_offline());
     }
 
     #[test]
