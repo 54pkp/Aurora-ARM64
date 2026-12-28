@@ -616,6 +616,19 @@ impl Observed {
     }
 }
 
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+enum StandaloneRead {
+    #[default]
+    ReportOnly,
+    ReportAndScanout,
+}
+
+impl StandaloneRead {
+    fn probes_scanout(self) -> bool {
+        self == Self::ReportAndScanout
+    }
+}
+
 /// Enforce a single in-flight read and a global rate limit, including when
 /// visibility or a launch changes rapidly. Replacing a scope retires its
 /// receiver before any result from the previous scope can be consumed.
@@ -623,6 +636,7 @@ impl Observed {
 pub(crate) struct StandaloneHudSampler {
     scope: Option<Launch>,
     output_generation: Option<u64>,
+    read: StandaloneRead,
     scope_started: Option<std::time::SystemTime>,
     last_poll: Option<std::time::Instant>,
     observed: Option<Observed>,
@@ -640,26 +654,42 @@ impl StandaloneHudSampler {
 
     pub(crate) fn sample(&mut self, launch: Option<Launch>, rt: &tokio::runtime::Runtime,
         ctx: &egui::Context) -> StandaloneMetrics {
-        self.sample_scoped(launch, None, rt, ctx)
+        self.sample_scoped(launch, None, StandaloneRead::ReportAndScanout, rt, ctx)
     }
 
     pub(crate) fn sample_for_output(&mut self, launch: Option<Launch>, output_generation: u64,
         rt: &tokio::runtime::Runtime, ctx: &egui::Context) -> StandaloneMetrics {
         let generation = (output_generation != 0).then_some(output_generation);
-        self.sample_scoped(launch.filter(|_| generation.is_some()), generation, rt, ctx)
+        self.sample_scoped(launch.filter(|_| generation.is_some()), generation,
+            StandaloneRead::ReportAndScanout, rt, ctx)
     }
 
-    fn sample_scoped(&mut self, launch: Option<Launch>, output_generation: Option<u64>,
+    /// Low HUD levels may read a report the game layer already produced.
+    /// They must not start the independent DRM plane/scanout probe.
+    pub(crate) fn sample_report_for_output(&mut self, launch: Launch, output_generation: u64,
         rt: &tokio::runtime::Runtime, ctx: &egui::Context) -> StandaloneMetrics {
-        use tokio::sync::oneshot::error::TryRecvError;
-        use crate::bigpicture::perf_hud_layout::{HudObservation, stage_standalone_observation};
-        stage_standalone_observation(ctx, None);
-        if self.scope != launch || self.output_generation != output_generation {
+        let generation = (output_generation != 0).then_some(output_generation);
+        self.sample_scoped(generation.map(|_| launch), generation,
+            StandaloneRead::ReportOnly, rt, ctx)
+    }
+
+    fn select_scope(&mut self, launch: Option<Launch>, output_generation: Option<u64>,
+        read: StandaloneRead, wall: std::time::SystemTime) {
+        if (self.scope, self.output_generation, self.read) != (launch, output_generation, read) {
             self.hide();
             self.scope = launch;
             self.output_generation = output_generation;
-            self.scope_started = launch.map(|_| std::time::SystemTime::now());
+            self.read = read;
+            self.scope_started = launch.map(|_| wall);
         }
+    }
+
+    fn sample_scoped(&mut self, launch: Option<Launch>, output_generation: Option<u64>,
+        read: StandaloneRead, rt: &tokio::runtime::Runtime, ctx: &egui::Context) -> StandaloneMetrics {
+        use tokio::sync::oneshot::error::TryRecvError;
+        use crate::bigpicture::perf_hud_layout::{HudObservation, stage_standalone_observation};
+        stage_standalone_observation(ctx, None);
+        self.select_scope(launch, output_generation, read, std::time::SystemTime::now());
         let Some(key) = launch.filter(|(id, _)| *id != 0) else { return StandaloneMetrics::default() };
         if !cfg!(target_os = "linux") { return StandaloneMetrics::default(); }
         let now = std::time::Instant::now();
@@ -677,7 +707,7 @@ impl StandaloneHudSampler {
             let viewport = ctx.viewport_id();
             let Some(since) = self.scope_started else { return StandaloneMetrics::default() };
             let task = rt.spawn(async move {
-                let observed = collect_standalone(key, now, since).await;
+                let observed = collect_standalone(key, now, since, read).await;
                 if tx.send(observed).is_ok() { ctx.request_repaint_of(viewport); }
             });
             self.pending = Some((rx, task));
@@ -697,21 +727,24 @@ impl Drop for StandaloneHudSampler {
     fn drop(&mut self) { self.hide(); }
 }
 
-async fn collect_standalone(launch: Launch, at: std::time::Instant, since: std::time::SystemTime) -> Observed {
+async fn collect_standalone(launch: Launch, at: std::time::Instant, since: std::time::SystemTime,
+    read: StandaloneRead) -> Observed {
     #[cfg(target_os = "linux")]
     let layer = tokio::task::spawn_blocking(move || read_layer_report(launch, since)).await.ok().flatten();
     #[cfg(not(target_os = "linux"))]
     let layer = { let _ = since; None };
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let direct = {
-        use crate::odin_sway::drm_probe::{LiveScanoutProbe, probe_live_planes_snapshot};
-        match probe_live_planes_snapshot(false).await {
-            LiveScanoutProbe::Snapshot(raw) => panel_scanout(&raw),
-            _ => None,
+    let direct = if read.probes_scanout() {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            use crate::odin_sway::drm_probe::{LiveScanoutProbe, probe_live_planes_snapshot};
+            match probe_live_planes_snapshot(false).await {
+                LiveScanoutProbe::Snapshot(raw) => panel_scanout(&raw),
+                _ => None,
+            }
         }
-    };
-    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-    let direct = None;
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        { None }
+    } else { None };
     Observed { launch, at, layer, direct }
 }
 
@@ -801,6 +834,35 @@ mod standalone_tests {
         let stale = sample.for_launch((7,2),now,wall + Duration::from_secs(6));
         assert_eq!((stale.output_fps, stale.generated, stale.direct), (None,None,Some(false)));
     }
+    #[test]
+    fn w35_report_only_retires_probe_and_scope_without_refunding_poll_budget() {
+        use std::time::{Instant, SystemTime};
+        let now = Instant::now();
+        let wall = SystemTime::UNIX_EPOCH;
+        let mut sampler = StandaloneHudSampler::default();
+        let high = StandaloneRead::ReportAndScanout;
+        let low = StandaloneRead::ReportOnly;
+        assert!(high.probes_scanout());
+        assert!(!low.probes_scanout());
+        sampler.select_scope(Some((7, 2)), Some(3), high, wall);
+        sampler.last_poll = Some(now);
+        sampler.observed = Some(Observed { launch: (7, 2), at: now, layer: None, direct: Some(true) });
+        sampler.select_scope(Some((7, 2)), Some(3), low, wall);
+        assert!(sampler.observed.is_none());
+        assert_eq!(sampler.last_poll, Some(now));
+        let measured = Observed { launch: (7, 2), at: now, layer: None, direct: None };
+        sampler.observed = Some(measured);
+        sampler.select_scope(Some((7, 2)), Some(4), low, wall);
+        assert!(sampler.observed.is_none());
+        sampler.observed = Some(measured);
+        sampler.select_scope(Some((7, 3)), Some(4), low, wall);
+        assert!(sampler.observed.is_none());
+        sampler.observed = Some(Observed { launch: (7, 3), ..measured });
+        sampler.hide();
+        assert!(sampler.observed.is_none());
+        assert_eq!(sampler.last_poll, Some(now));
+    }
+
     #[test]
     fn standalone_paint_cannot_read_even_same_frame_qam_evidence() {
         use crate::bigpicture::perf_hud_layout::{HudObservation, publish_hud_observation};
