@@ -810,6 +810,22 @@ fn paint_calibration_deep_section(
     )
 }
 
+fn current_layout_labels<'a>(model: &ControllerOverviewModel<'a>) -> (&'a str, &'a str) {
+    // A saved choice is not a successful source read. When there is no
+    // document or real set to present, surface the scoped reader's reason
+    // alongside navigation into the existing catalog. No enumeration or
+    // binding change is initiated by painting this row.
+    if model.can_edit
+        && let Some(quick) = model.quick.as_ref()
+        && quick.saved_layout.is_none()
+        && quick.action_sets.is_empty()
+        && let Some(reason) = quick.action_set_reason
+    {
+        return (reason, t!("Browse Layouts"));
+    }
+    (t!("Current Layout"), model.layout_name)
+}
+
 /// The card and its optional catalog cue are one focus / tap target, so
 /// the original catalog back-anchor works for a click on either surface.
 fn current_layout_card(
@@ -818,10 +834,11 @@ fn current_layout_card(
 ) -> bool {
     let p = ui.painter().with_clip_rect(rect.intersect(clip));
     let target = catalog_cue.map_or(rect, |cue| rect.union(cue));
+    let (caption, name) = current_layout_labels(model);
     let (focused, active) = if model.can_edit {
         let hit = primitives::sp_button(ui, focus, choose_layout_id(model.app_id), target, clip,
             None, "", SpButtonKind::Neutral, None, s);
-        if let Some(response)=hit.response { response.on_hover_text(model.layout_name); }
+        if let Some(response)=hit.response { response.on_hover_text(name); }
         (hit.focused, hit.activated)
     } else {
         overview_paint::paint_passive_layout_plate(&p, rect, s);
@@ -832,7 +849,7 @@ fn current_layout_card(
         else { SpPalette::GREYNEUTRAL_11 };
     let secondary = if focused { SpPalette::FOCUS_INK } else { SpPalette::GREYNEUTRAL_12 };
     overview_paint::paint_current_layout_labels(
-        &p, rect, s, t!("Current Layout"), model.layout_name, model.can_edit.then_some(icons::CARET_RIGHT),
+        &p, rect, s, caption, name, model.can_edit.then_some(icons::CARET_RIGHT),
         primary, secondary,
     );
     ui.is_enabled() && target.intersect(clip).is_positive() && active
@@ -1688,8 +1705,10 @@ pub(in crate::bigpicture) fn draw_controller_overview_mode(
     let s = controller_frame_scale(ui, view, scale, preference);
     let clip = view.intersect(ui.clip_rect());
     let p = ui.painter().with_clip_rect(clip);
-    let mut layout = overview_paint::overview_layout_named(&p,view,top,s,t!("Current Layout"),
-        model.layout_name,model.can_edit);
+    let (caption, name) = current_layout_labels(model);
+    let mut layout = overview_paint::overview_layout_named(
+        &p, view, top, s, caption, name, model.can_edit,
+    );
     // Conditional explanation only: layout provenance cannot prove official support.
     let community_hint=model.can_edit.then(||t!("For games without official controller support, browse Community Layouts."));
     let controller_note=model.can_edit.then(||t!("Controller-specific changes are available through the gear icon menu above."));
@@ -2209,6 +2228,88 @@ mod tests {
                 }
             });
             out.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn w52_game_layout_source_card_shows_read_state_and_opens_only_catalog() {
+        use ControllerOverviewAction as Action;
+        let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 1080.0));
+        let layout = overview_layout(view, 0.0, 1.0);
+        for (reason, readable, can_edit) in [
+            (Some(t!("Checking layout")), false, true),
+            (Some(t!("No source layout")), false, true),
+            (Some(t!("Source layout unavailable")), false, true),
+            (Some(t!("Read only")), true, true),
+            (Some(t!("No source layout")), false, false),
+        ] {
+            let ctx = egui::Context::default();
+            let mut focus = Focus::default();
+            let app_id = 42;
+            let model = ControllerOverviewModel {
+                app_id,
+                game_title: "Synthetic game",
+                steam_input_preference: ControllerInputPreference::Enabled,
+                virtual_target_label: None,
+                virtual_face_label: None,
+                virtual_target_hint: None,
+                device_preset_label: None,
+                observed: None,
+                layout_name: "Original layout choice",
+                can_edit,
+                can_view: true,
+                can_open_input: false,
+                can_open_calibration: false,
+                rumble_enabled: false,
+                quick: Some(ControllerQuickSummary {
+                    extended_buttons_enabled: false,
+                    rear_bindings: ["A", "B", "X", "Y"].map(str::to_owned),
+                    r5_subcommand: None,
+                    r5_sub_proof: None,
+                    action_set_reason: reason,
+                    gyro_mode: t!("Input unavailable"),
+                    gyro_proof: None,
+                    odin_test: None,
+                    action_sets: if readable {
+                        vec![ActionSetPill { proof: None, label: "Real source set".into() }]
+                    } else { Vec::new() },
+                    active_action_set: None,
+                    saved_layout: None,
+                    axes: None,
+                }),
+            };
+            let chooser = choose_layout_id(app_id);
+            let raw = || egui::RawInput { screen_rect: Some(view), ..Default::default() };
+            let mut intent = None;
+            let mut out = ctx.run_ui(raw(), |ui| {
+                focus.begin(ui, None, false);
+                intent = draw_controller_overview_mode(ui, &mut focus, view, 0.0, 1.0, &model, None).1;
+            });
+            out.textures_delta.clear();
+            assert_eq!(intent, None);
+            let card_contains = |label: &str| out.shapes.iter().any(|item| match &item.shape {
+                egui::Shape::Text(text) => text.galley.text() == label && layout.current.contains(text.pos),
+                _ => false,
+            });
+            if can_edit && !readable {
+                assert!(card_contains(reason.unwrap()));
+                assert!(card_contains(t!("Browse Layouts")));
+                assert!(!card_contains(model.layout_name));
+            } else {
+                assert!(card_contains(t!("Current Layout")));
+                assert!(card_contains(model.layout_name));
+                assert!(!card_contains(t!("Browse Layouts")));
+            }
+            assert_eq!(ctx.read_response(chooser).is_some(), can_edit);
+            assert_eq!(ctx.read_response(edit_layout_id(app_id)).is_some(), can_edit);
+            assert!(ctx.read_response(view_layout_id(app_id)).is_some());
+            focus.current = Some(chooser);
+            let mut out = ctx.run_ui(raw(), |ui| {
+                focus.begin(ui, None, true);
+                intent = draw_controller_overview_mode(ui, &mut focus, view, 0.0, 1.0, &model, None).1;
+            });
+            out.textures_delta.clear();
+            assert_eq!(intent, can_edit.then_some(Action::ChooseLayout));
         }
     }
 
