@@ -56,6 +56,10 @@ const MAX_FAILED_ENTRIES: usize = 2048;
 /// so long sessions do not grow unboundedly.
 const MAX_READY_BYTES: usize = 32 * 1024 * 1024;
 const MAX_READY_ENTRIES: usize = 512;
+/// Oversize results cannot become Ready at this budget. Track them separately
+/// from time-based transport failures; keys are fixed-size, and eviction is LRU.
+const MAX_OVERSIZE_ENTRIES: usize = 1024;
+const OVERSIZE_ERROR: &str = "image exceeds 32 MiB Ready byte budget";
 static WRITES_SINCE_TRIM: AtomicUsize = AtomicUsize::new(0);
 static TRIM_RUNNING: AtomicBool = AtomicBool::new(false);
 static NEXT_STAGE: AtomicU64 = AtomicU64::new(0);
@@ -158,6 +162,64 @@ struct Meta {
     last_modified: Option<String>,
 }
 
+#[derive(Clone, Copy)]
+struct OversizeMemo {
+    saved: bool,
+    at: std::time::Instant,
+}
+
+/// One record per exact loader URI, including the cache-only namespace. An
+/// oversize cache-only file must not prevent a normal URL from fetching a
+/// smaller replacement. A saved valid image may coexist with this memo.
+#[derive(Default)]
+struct OversizeCache {
+    entries: HashMap<[u8; 32], OversizeMemo>,
+}
+
+impl OversizeCache {
+    fn key(uri: &str) -> [u8; 32] {
+        Sha256::digest(uri.as_bytes()).into()
+    }
+
+    fn lookup(&mut self, uri: &str, now: std::time::Instant) -> Option<bool> {
+        let memo = self.entries.get_mut(&Self::key(uri))?;
+        memo.at = now;
+        Some(memo.saved)
+    }
+
+    fn record(&mut self, uri: &str, saved: bool, now: std::time::Instant) {
+        let key = Self::key(uri);
+        if !self.entries.contains_key(&key) && self.entries.len() >= MAX_OVERSIZE_ENTRIES {
+            if let Some(oldest) = self.entries.iter()
+                .min_by_key(|(key, memo)| (memo.at, **key))
+                .map(|(key, _)| *key)
+            {
+                self.entries.remove(&oldest);
+            }
+        }
+        self.entries.insert(key, OversizeMemo { saved, at: now });
+    }
+
+    fn forget(&mut self, uri: &str) {
+        self.entries.remove(&Self::key(uri));
+    }
+}
+
+fn remember_oversize(
+    map: &mut HashMap<String, Entry>,
+    oversize: &mut OversizeCache,
+    uri: &str,
+    saved: bool,
+    now: std::time::Instant,
+) {
+    // Do not replace or evict an already usable old result on revalidation.
+    let ready = matches!(map.get(uri), Some(Entry::Ready(bytes, _, _, _)) if bytes.len() <= MAX_READY_BYTES);
+    oversize.record(uri, saved || ready, now);
+    if !ready {
+        map.remove(uri);
+    }
+}
+
 pub struct ImageCache {
     dir: PathBuf,
     rt: tokio::runtime::Handle,
@@ -167,6 +229,8 @@ pub struct ImageCache {
     disk_slots: Arc<tokio::sync::Semaphore>,
     admitted: Arc<tokio::sync::Semaphore>,
     entries: Arc<Mutex<HashMap<String, Entry>>>,
+    /// Always lock after entries; forget/publication share the same fence.
+    oversize: Arc<Mutex<OversizeCache>>,
     /// Monotonic generation bumped on `forget_all()` (including `trim_for_game_launch`)
     /// so in-flight async tasks from before the trim cannot repopulate RAM or wake egui.
     generation: Arc<AtomicU64>,
@@ -270,6 +334,7 @@ impl ImageCache {
             disk_slots: Arc::new(tokio::sync::Semaphore::new(DISK_PARALLEL)),
             admitted: Arc::new(tokio::sync::Semaphore::new(MAX_LOAD_JOBS)),
             entries: Default::default(),
+            oversize: Default::default(),
             generation: Arc::new(AtomicU64::new(0)),
             live_loads: Default::default(),
         }));
@@ -310,15 +375,16 @@ fn age(path: &PathBuf) -> Option<Duration> {
 
 fn insert_cache_entry(
     map: &mut HashMap<String, Entry>,
+    oversize: &mut OversizeCache,
     uri: String,
     entry: Entry,
     now: std::time::Instant,
 ) {
-    let entry = match entry {
-        Entry::Ready(bytes, _, _, _) if bytes.len() > MAX_READY_BYTES =>
-            Entry::Failed { err: "image exceeds Ready byte budget".into(), at: now, disk_cached: false },
-        entry => entry,
-    };
+    // A last-line defense against any future producer bypassing the reader.
+    if matches!(&entry, Entry::Ready(bytes, _, _, _) if bytes.len() > MAX_READY_BYTES) {
+        remember_oversize(map, oversize, &uri, false, now);
+        return;
+    }
     if matches!(entry, Entry::Failed { .. }) {
         let failed_count = map.values().filter(|v| matches!(v, Entry::Failed { .. })).count();
         if failed_count >= MAX_FAILED_ENTRIES {
@@ -500,9 +566,10 @@ impl BytesLoader for ImageCache {
         if !(source.starts_with("https://") || source.starts_with("http://")) {
             return Err(LoadError::NotSupported);
         }
-        let (trusted_cdn, load_epoch, ticket, path, admission) = {
+        let (trusted_cdn, load_epoch, ticket, path, admission, suppress_remote) = {
             let now = std::time::Instant::now();
             let mut map = lock_unpoisoned(&self.entries);
+            let mut oversize = lock_unpoisoned(&self.oversize);
             let mut expired_failed = false;
             if let Some(e) = map.get_mut(uri) {
                 match e {
@@ -533,6 +600,13 @@ impl BytesLoader for ImageCache {
             if expired_failed {
                 map.remove(uri);
             }
+            // A previous oversized body is not a transient failure. No timer,
+            // repaint, new request or admission on repeated visible misses.
+            let suppress_remote = match oversize.lookup(uri, now) {
+                Some(false) => return Err(LoadError::Loading(OVERSIZE_ERROR.into())),
+                Some(true) => true, // still allow the last valid disk copy
+                None => false,
+            };
             let Ok(admission) = Arc::clone(&self.admitted).try_acquire_owned() else {
                 // No Pending entry or task for an unadmitted URI. Visible
                 // demand can retry; already Ready/Pending is still a cache hit.
@@ -545,6 +619,7 @@ impl BytesLoader for ImageCache {
                     tracing::warn!("image_cache: blocked image URL: {err}");
                     insert_cache_entry(
                         &mut map,
+                        &mut oversize,
                         uri.to_string(),
                         Entry::Failed { err: err.clone(), at: now, disk_cached: false },
                         now,
@@ -554,9 +629,9 @@ impl BytesLoader for ImageCache {
             };
             let epoch = self.generation.load(Ordering::Acquire);
             let path = self.dir.join(Self::key(source));
-            let ticket = FetchTicket::register(&self.live_loads, uri, (!cache_only).then(|| path.clone()));
+            let ticket = FetchTicket::register(&self.live_loads, uri, (!cache_only && !suppress_remote).then(|| path.clone()));
             map.insert(uri.to_string(), Entry::Pending);
-            (is_trusted_https_steam_cdn_url(&parsed), epoch, ticket, path, admission)
+            (is_trusted_https_steam_cdn_url(&parsed), epoch, ticket, path, admission, suppress_remote)
         };
         let (uri, ctx) = (uri.to_string(), ctx.clone());
         let cache_dir = self.dir.clone();
@@ -565,10 +640,11 @@ impl BytesLoader for ImageCache {
         } else {
             (self.http.clone(), None)
         };
-        let (slots, disk_slots, entries, generation, rt_handle) = (
+        let (slots, disk_slots, entries, oversize, generation, rt_handle) = (
             self.slots.clone(),
             self.disk_slots.clone(),
             self.entries.clone(),
+            self.oversize.clone(),
             self.generation.clone(),
             self.rt.clone(),
         );
@@ -579,7 +655,16 @@ impl BytesLoader for ImageCache {
                 if generation.load(Ordering::Acquire) != load_epoch || !ticket.active() {
                     return;
                 }
-                insert_cache_entry(&mut map, uri.clone(), e, std::time::Instant::now());
+                insert_cache_entry(&mut map, &mut lock_unpoisoned(&oversize), uri.clone(), e, std::time::Instant::now());
+                drop(map);
+                ctx.request_repaint();
+            };
+            let too_large = |saved: bool| {
+                let mut map = lock_unpoisoned(&entries);
+                if generation.load(Ordering::Acquire) != load_epoch || !ticket.active() {
+                    return;
+                }
+                remember_oversize(&mut map, &mut lock_unpoisoned(&oversize), &uri, saved, std::time::Instant::now());
                 drop(map);
                 ctx.request_repaint();
             };
@@ -609,19 +694,29 @@ impl BytesLoader for ImageCache {
                     return DiskHit::Retired;
                 }
                 use std::io::Read as _;
-                if let Ok(file) = std::fs::File::open(&probe_path) {
+                if let Ok(mut file) = std::fs::File::open(&probe_path) {
                     // Check freshness on the open image, not a second lookup
                     // of a name that a different context may have replaced.
                     let fresh = cache_only || file.metadata()
                         .and_then(|meta| meta.modified())
                         .ok().and_then(|at| SystemTime::now().duration_since(at).ok())
                         .is_some_and(|elapsed| elapsed < FRESH_FOR);
-                    let mut bytes = Vec::new();
-                    if file.take(MAX_READY_BYTES as u64 + 1).read_to_end(&mut bytes).is_err() {
-                        return DiskHit::Miss;
-                    }
-                    if bytes.len() > MAX_READY_BYTES {
+                    if file.metadata().ok().is_some_and(|meta| meta.len() > MAX_READY_BYTES as u64) {
                         return DiskHit::Oversize;
+                    }
+                    let mut bytes = Vec::new();
+                    let mut chunk = [0u8; 64 * 1024];
+                    loop {
+                        match file.read(&mut chunk) {
+                            Ok(0) => break,
+                            Ok(count) => match append_image_chunk(&mut bytes, &chunk[..count]) {
+                                Ok(()) => {},
+                                Err(ImageBodyError::Oversize) => return DiskHit::Oversize,
+                                Err(ImageBodyError::Transport(_) | ImageBodyError::Retired) => return DiskHit::Miss,
+                            },
+                            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(_) => return DiskHit::Miss,
+                        }
                     }
                     let meta = read_meta(&probe_path);
                     let header = ArtworkHeader::inspect(&bytes);
@@ -649,6 +744,10 @@ impl BytesLoader for ImageCache {
                     done(Entry::Ready(Bytes::from(bytes), mime, std::time::Instant::now(), header));
                     return;
                 }
+                DiskHit::KnownMissing(_) if suppress_remote => {
+                    too_large(false);
+                    return;
+                }
                 DiskHit::KnownMissing(status) => {
                     done(Entry::Failed { err: format!("HTTP {}", status.trim()), at: std::time::Instant::now(), disk_cached: true });
                     return;
@@ -656,10 +755,15 @@ impl BytesLoader for ImageCache {
                 DiskHit::Stale(bytes, meta, header) => {
                     let mime = meta.mime.clone();
                     done(Entry::Ready(Bytes::from(bytes), mime, std::time::Instant::now(), header));
+                    if suppress_remote { return; }
                     (true, meta)
                 }
-                DiskHit::Oversize if cache_only => {
-                    done(Entry::Failed { err: "image exceeds Ready byte budget".into(), at: std::time::Instant::now(), disk_cached: false });
+                DiskHit::Oversize if cache_only || suppress_remote => {
+                    too_large(false);
+                    return;
+                }
+                DiskHit::Miss if suppress_remote => {
+                    too_large(false);
                     return;
                 }
                 DiskHit::Miss if cache_only => {
@@ -725,8 +829,8 @@ impl BytesLoader for ImageCache {
                     }
                     let header = |name| resp.headers().get(name).and_then(|v: &reqwest::header::HeaderValue| v.to_str().ok()).map(String::from);
                     let meta = Meta { mime: header(reqwest::header::CONTENT_TYPE), etag: header(reqwest::header::ETAG), last_modified: header(reqwest::header::LAST_MODIFIED) };
-                    match read_image_bytes(resp).await {
-                        Ok(bytes) if bytes.len() <= MAX_READY_BYTES => {
+                    match read_image_bytes_while(resp, || generation.load(Ordering::Acquire) == load_epoch && ticket.active()).await {
+                        Ok(bytes) => {
                             let shared = Bytes::from(bytes);
                             let mime = meta.mime.clone();
                             let write_path = path.clone();
@@ -759,11 +863,9 @@ impl BytesLoader for ImageCache {
                                 done(Entry::Failed { err: "image preparation retired".into(), at: std::time::Instant::now(), disk_cached: false });
                             }
                         }
-                        Ok(_) if !has_saved => done(Entry::Failed {
-                            err: "image exceeds Ready byte budget".into(), at: std::time::Instant::now(), disk_cached: false,
-                        }),
-                        Ok(_) => {},
-                        Err(e) if !has_saved => done(Entry::Failed { err: e, at: std::time::Instant::now(), disk_cached: false }),
+                        Err(ImageBodyError::Oversize) => too_large(has_saved),
+                        Err(ImageBodyError::Retired) => {},
+                        Err(ImageBodyError::Transport(e)) if !has_saved => done(Entry::Failed { err: e, at: std::time::Instant::now(), disk_cached: false }),
                         Err(_) => {}
                     }
                 }
@@ -796,28 +898,39 @@ impl BytesLoader for ImageCache {
 
     fn forget(&self, uri: &str) {
         let mut entries = lock_unpoisoned(&self.entries);
+        let mut oversize = lock_unpoisoned(&self.oversize);
         let mut live = lock_unpoisoned(&self.live_loads);
-        let retire = |source: &str, entries: &mut HashMap<String, Entry>, live: &mut HashMap<String, Weak<()>>, retain_miss: bool| {
+        let retire = |source: &str, entries: &mut HashMap<String, Entry>, oversize: &mut OversizeCache, live: &mut HashMap<String, Weak<()>>, retain_miss: bool| {
             live.remove(source);
+            // The successful still decode calls BytesLoader::forget to release
+            // bytes, including an alias's fallback sources. Keep its oversize
+            // memo; otherwise releasing old valid pixels would immediately
+            // re-arm a rejected remote payload. Explicit forget of a failed
+            // exact URI, or forget_all, may recheck.
+            if !retain_miss && !matches!(entries.get(source), Some(Entry::Ready(..))) {
+                oversize.forget(source);
+            }
             if !retain_miss || !matches!(entries.get(source), Some(Entry::Failed { .. })) {
                 entries.remove(source);
             }
         };
         if let Some((_, sources)) = localized_art_sources(uri) {
             for source in sources {
-                retire(&source, &mut entries, &mut live, true);
+                retire(&source, &mut entries, &mut oversize, &mut live, true);
             }
         } else {
-            retire(uri, &mut entries, &mut live, false);
+            retire(uri, &mut entries, &mut oversize, &mut live, false);
         }
     }
 
     fn forget_all(&self) {
         let mut map = lock_unpoisoned(&self.entries);
+        let mut oversize = lock_unpoisoned(&self.oversize);
         let mut live = lock_unpoisoned(&self.live_loads);
         self.generation.fetch_add(1, Ordering::AcqRel);
         live.clear();
         map.clear();
+        oversize.entries.clear();
     }
 
     fn byte_size(&self) -> usize {
@@ -1187,11 +1300,6 @@ fn trim(dir: &PathBuf) {
         total = total.saturating_sub(len);
     }
 }
-
-// Steam Workshop's animated GIF artwork is routinely larger than the 16 MiB
-// limit that is sensible for static thumbnails. Keep a firm bound for remote
-// data, but allow a complete GIF through to egui's animated-image loader.
-const MAX_IMAGE_BYTES: usize = 64 * 1024 * 1024;
 
 fn is_public_ipv4(ip: std::net::Ipv4Addr) -> bool {
     let [a, b, _, _] = ip.octets();
@@ -1592,19 +1700,60 @@ fn validate_image_url(uri: &str) -> Result<reqwest::Url, String> {
     Ok(url)
 }
 
-async fn read_image_bytes(mut resp: reqwest::Response) -> Result<Vec<u8>, String> {
-    if resp.content_length().is_some_and(|len| len > MAX_IMAGE_BYTES as u64) {
-        return Err("image exceeds 16 MiB limit".into());
+#[derive(Debug, PartialEq, Eq)]
+enum ImageBodyError {
+    Oversize,
+    Transport(String),
+    Retired,
+}
+
+fn declared_image_capacity(length: Option<u64>) -> Result<usize, ImageBodyError> {
+    if length.is_some_and(|len| len > MAX_READY_BYTES as u64) {
+        return Err(ImageBodyError::Oversize);
     }
-    let cap = resp.content_length().map(|n| (n as usize).min(MAX_IMAGE_BYTES)).unwrap_or(0);
-    let mut buf = Vec::with_capacity(cap);
-    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
-        if buf.len().saturating_add(chunk.len()) > MAX_IMAGE_BYTES {
-            return Err("image exceeds 16 MiB limit".into());
-        }
-        buf.extend_from_slice(&chunk);
+    Ok(length.unwrap_or(0) as usize)
+}
+
+fn image_chunk_end(current: usize, chunk: usize) -> Result<usize, ImageBodyError> {
+    current.checked_add(chunk).filter(|&end| end <= MAX_READY_BYTES).ok_or(ImageBodyError::Oversize)
+}
+
+fn append_image_chunk(buf: &mut Vec<u8>, chunk: &[u8]) -> Result<(), ImageBodyError> {
+    let end = image_chunk_end(buf.len(), chunk.len())?;
+    if end > buf.capacity() {
+        // Vec's implicit exponential growth may allocate above the budget
+        // even when length is allowed. Request bounded growth explicitly.
+        let target = end.max(buf.capacity().saturating_mul(2)).min(MAX_READY_BYTES);
+        buf.try_reserve_exact(target - buf.len()).map_err(|_| ImageBodyError::Transport("image buffer allocation unavailable".into()))?;
     }
+    buf.extend_from_slice(chunk);
+    Ok(())
+}
+
+async fn read_image_bytes_while(
+    mut resp: reqwest::Response,
+    active: impl Fn() -> bool,
+) -> Result<Vec<u8>, ImageBodyError> {
+    // One encoded body can never be larger than its actual Ready admission
+    // budget. Reject known length before allocation or reading any chunks;
+    // absent/compressed/untrusted lengths still get the streaming bound.
+    if !active() { return Err(ImageBodyError::Retired); }
+    let cap = declared_image_capacity(resp.content_length())?;
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(cap).map_err(|_| ImageBodyError::Transport("image buffer allocation unavailable".into()))?;
+    loop {
+        if !active() { return Err(ImageBodyError::Retired); }
+        let Some(chunk) = resp.chunk().await.map_err(|e| ImageBodyError::Transport(e.to_string()))? else { break };
+        if !active() { return Err(ImageBodyError::Retired); }
+        append_image_chunk(&mut buf, &chunk)?;
+    }
+    if !active() { return Err(ImageBodyError::Retired); }
     Ok(buf)
+}
+
+#[cfg(test)]
+async fn read_image_bytes(resp: reqwest::Response) -> Result<Vec<u8>, ImageBodyError> {
+    read_image_bytes_while(resp, || true).await
 }
 
 #[cfg(test)]
@@ -1637,18 +1786,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn blocks_redirect_ssrf_and_caps_streaming_body_at_64_mib() {
+    async fn blocks_redirect_ssrf_and_caps_streaming_body_at_32_mib() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let srv = std::thread::spawn(move || {
             let (mut sock, _) = listener.accept().unwrap();
             let mut req = [0u8; 1024];
             let _ = sock.read(&mut req);
-            let too_large = MAX_IMAGE_BYTES + 1024 * 1024;
+            let too_large = MAX_READY_BYTES + 1024 * 1024;
             let header = format!("HTTP/1.1 200 OK\r\nContent-Length: {too_large}\r\nConnection: close\r\n\r\n");
             let _ = sock.write_all(header.as_bytes());
             let block = vec![0u8; 1024 * 1024];
-            for _ in 0..(MAX_IMAGE_BYTES / block.len() + 1) {
+            for _ in 0..(MAX_READY_BYTES / block.len() + 1) {
                 if sock.write_all(&block).is_err() {
                     break;
                 }
@@ -1656,10 +1805,10 @@ mod tests {
         });
         let raw_client = reqwest::Client::new();
         let resp = raw_client.get(format!("http://{addr}/bomb.png")).send().await.unwrap();
-        assert!(read_image_bytes(resp).await.is_err(), "image > 64 MiB must be rejected");
+        assert_eq!(read_image_bytes(resp).await.unwrap_err(), ImageBodyError::Oversize, "declared image > 32 MiB");
         tokio::task::spawn_blocking(move || srv.join().unwrap()).await.unwrap();
 
-        // Also test a chunked body without Content-Length exceeding 64 MiB.
+        // Also test a chunked body without Content-Length exceeding 32 MiB.
         let chunked = TcpListener::bind("127.0.0.1:0").unwrap();
         let caddr = chunked.local_addr().unwrap();
         let csrv = std::thread::spawn(move || {
@@ -1669,7 +1818,7 @@ mod tests {
             let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n");
             let chunk_hdr = format!("{:x}\r\n", 1024 * 1024);
             let block = vec![b'a'; 1024 * 1024];
-            for _ in 0..(MAX_IMAGE_BYTES / block.len() + 1) {
+            for _ in 0..(MAX_READY_BYTES / block.len() + 1) {
                 if sock.write_all(chunk_hdr.as_bytes()).is_err()
                     || sock.write_all(&block).is_err()
                     || sock.write_all(b"\r\n").is_err()
@@ -1680,7 +1829,7 @@ mod tests {
             let _ = sock.write_all(b"0\r\n\r\n");
         });
         let resp = raw_client.get(format!("http://{caddr}/chunked.png")).send().await.unwrap();
-        assert!(read_image_bytes(resp).await.is_err(), "chunked image > 64 MiB must be rejected");
+        assert_eq!(read_image_bytes(resp).await.unwrap_err(), ImageBodyError::Oversize, "chunked image > 32 MiB");
         drop(raw_client);
         tokio::task::spawn_blocking(move || csrv.join().unwrap()).await.unwrap();
 
@@ -1708,6 +1857,123 @@ mod tests {
     }
 
     #[test]
+    fn w52_image_body_uses_ready_budget_for_declaration_and_stream_boundaries() {
+        assert_eq!(MAX_READY_BYTES, 32 * 1024 * 1024);
+        for len in [0, 1, MAX_READY_BYTES as u64 - 1, MAX_READY_BYTES as u64] {
+            assert_eq!(declared_image_capacity(Some(len)), Ok(len as usize));
+        }
+        assert_eq!(declared_image_capacity(None), Ok(0));
+        for len in [MAX_READY_BYTES as u64 + 1, 33 * 1024 * 1024, 64 * 1024 * 1024, u64::MAX] {
+            assert_eq!(declared_image_capacity(Some(len)), Err(ImageBodyError::Oversize));
+        }
+        let mut size = 0;
+        for part in [MAX_READY_BYTES / 3, MAX_READY_BYTES / 3, MAX_READY_BYTES - 2 * (MAX_READY_BYTES / 3)] {
+            size = image_chunk_end(size, part).unwrap();
+        }
+        assert_eq!(size, MAX_READY_BYTES);
+        assert_eq!(image_chunk_end(size, 0), Ok(size));
+        assert_eq!(image_chunk_end(size, 1), Err(ImageBodyError::Oversize));
+        assert_eq!(image_chunk_end(usize::MAX, 1), Err(ImageBodyError::Oversize));
+        assert_eq!(image_chunk_end(0, MAX_READY_BYTES + 1), Err(ImageBodyError::Oversize));
+        // Actual tiny, purely synthetic chunks exercise the append boundary;
+        // large logical lengths above require no allocation.
+        let mut bytes = Vec::new();
+        for part in [&b"abc"[..], &b"d"[..], &b"efghij"[..]] {
+            append_image_chunk(&mut bytes, part).unwrap();
+        }
+        assert_eq!(bytes.as_slice(), b"abcdefghij");
+        assert!(bytes.capacity() <= MAX_READY_BYTES);
+    }
+
+    #[test]
+    fn w52_oversize_lru_is_sticky_separate_bounded_and_preserves_valid_ready() {
+        let now = std::time::Instant::now();
+        let mut map = HashMap::new();
+        let mut memo = OversizeCache::default();
+        let old = Bytes::from(vec![7; 100]);
+        let uri = "https://example.invalid/w52-cover";
+        map.insert(uri.into(), Entry::Ready(old.clone(), None, now, ArtworkHeader::default()));
+        remember_oversize(&mut map, &mut memo, uri, true, now);
+        assert!(matches!(map.get(uri), Some(Entry::Ready(bytes, _, _, _)) if std::ptr::eq(bytes.as_ref(), old.as_ref())));
+        assert_eq!(memo.lookup(uri, now + FAILED_TTL * 100), Some(true));
+        let cache_only = format!("{CACHED_ART_PREFIX}{uri}");
+        map.insert(cache_only.clone(), Entry::Pending);
+        remember_oversize(&mut map, &mut memo, &cache_only, false, now);
+        assert!(!map.contains_key(&cache_only));
+        assert_eq!(memo.lookup(&cache_only, now + FAILED_TTL * 101), Some(false));
+        assert_eq!(memo.lookup(uri, now + FAILED_TTL * 101), Some(true));
+        // Whole-body rejection is independent of the transient failure cache.
+        let mut bounded = OversizeCache::default();
+        for i in 0..MAX_OVERSIZE_ENTRIES {
+            bounded.record(&format!("synthetic:{i}"), false, now + Duration::from_millis(i as u64));
+        }
+        let recent = now + Duration::from_secs(60);
+        assert_eq!(bounded.lookup("synthetic:0", recent), Some(false));
+        bounded.record("synthetic:new", false, recent);
+        assert_eq!(bounded.entries.len(), MAX_OVERSIZE_ENTRIES);
+        assert_eq!(bounded.lookup("synthetic:1", recent), None);
+        assert_eq!(bounded.lookup("synthetic:0", recent), Some(false));
+        bounded.forget("synthetic:0");
+        assert_eq!(bounded.lookup("synthetic:0", recent), None);
+        assert!(matches!(map.get(uri), Some(Entry::Ready(..))));
+        assert_eq!(map.values().filter(|v| matches!(v, Entry::Failed { .. })).count(), 0);
+    }
+
+    #[test]
+    fn w52_oversize_visible_miss_has_no_admission_until_invalidation_and_old_art_stays_ready() {
+        // This current-thread runtime is never driven; no disk or HTTP work
+        // occurs, and both clients deliberately absent.
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let ctx = egui::Context::default();
+        let cache = ImageCache {
+            dir: PathBuf::from("w52-oversize-inert-no-disk"),
+            rt: rt.handle().clone(), http: None,
+            trusted_http: TrustedHttpsClient { client: None, proxy: None },
+            slots: Arc::new(tokio::sync::Semaphore::new(PARALLEL)),
+            disk_slots: Arc::new(tokio::sync::Semaphore::new(DISK_PARALLEL)),
+            admitted: Arc::new(tokio::sync::Semaphore::new(MAX_LOAD_JOBS)),
+            entries: Default::default(), oversize: Default::default(),
+            generation: Arc::new(AtomicU64::new(0)), live_loads: Default::default(),
+        };
+        let now = std::time::Instant::now();
+        let miss = "https://example.invalid/w52-big";
+        let saved = "https://example.invalid/w52-old";
+        let old = Bytes::from(vec![4; 32]);
+        {
+            let mut map = lock_unpoisoned(&cache.entries);
+            let mut memo = lock_unpoisoned(&cache.oversize);
+            map.insert(miss.into(), Entry::Pending);
+            remember_oversize(&mut map, &mut memo, miss, false, now);
+            map.insert(saved.into(), Entry::Ready(old.clone(), None, now, ArtworkHeader::default()));
+            remember_oversize(&mut map, &mut memo, saved, true, now);
+        }
+        for _ in 0..100 {
+            assert!(matches!(cache.load(&ctx, miss), Err(LoadError::Loading(err)) if err == OVERSIZE_ERROR));
+            assert!(matches!(cache.load(&ctx, saved), Ok(BytesPoll::Ready {bytes, ..}) if std::ptr::eq(bytes.as_ref(), old.as_ref())));
+        }
+        assert_eq!(cache.admitted.available_permits(), MAX_LOAD_JOBS);
+        assert_eq!(cache.byte_size(), old.len());
+        // Successful still-decode release keeps the rejected replacement memo.
+        cache.forget(saved);
+        assert_eq!(lock_unpoisoned(&cache.oversize).lookup(saved, now), Some(true));
+        assert!(matches!(cache.load(&ctx, saved), Ok(BytesPoll::Pending {..})));
+        // No write ticket for the suppressed remote path: only disk read may start.
+        let path = cache.dir.join(ImageCache::key(saved));
+        assert!(!lock_unpoisoned(&DISK_LOADS).contains_key(&path));
+        // Explicit failed-source forget allows a new probe/request.
+        cache.forget(miss);
+        assert_eq!(lock_unpoisoned(&cache.oversize).lookup(miss, now), None);
+        assert!(matches!(cache.load(&ctx, miss), Ok(BytesPoll::Pending {..})));
+        let path = cache.dir.join(ImageCache::key(miss));
+        assert!(lock_unpoisoned(&DISK_LOADS).contains_key(&path));
+        cache.forget_all();
+        assert!(lock_unpoisoned(&cache.entries).is_empty());
+        assert!(lock_unpoisoned(&cache.oversize).entries.is_empty());
+        drop(rt);
+        assert_eq!(cache.admitted.available_permits(), MAX_LOAD_JOBS);
+    }
+
+    #[test]
     fn regular_image_builder_failure_never_falls_back() {
         // Invalid header construction deterministically poisons the builder;
         // exercise the same restricted construction path as production.
@@ -1728,6 +1994,7 @@ mod tests {
             disk_slots: Arc::new(tokio::sync::Semaphore::new(DISK_PARALLEL)),
             admitted: Arc::new(tokio::sync::Semaphore::new(MAX_LOAD_JOBS)),
             entries: Default::default(),
+            oversize: Default::default(),
             generation: Arc::new(AtomicU64::new(0)),
             live_loads: Default::default(),
         };
@@ -1898,7 +2165,7 @@ mod tests {
             slots: Arc::new(tokio::sync::Semaphore::new(PARALLEL)),
             disk_slots: Arc::new(tokio::sync::Semaphore::new(DISK_PARALLEL)),
             admitted: Arc::new(tokio::sync::Semaphore::new(MAX_LOAD_JOBS)),
-            entries: Default::default(), generation: Arc::new(AtomicU64::new(0)),
+            entries: Default::default(), oversize: Default::default(), generation: Arc::new(AtomicU64::new(0)),
             live_loads: Default::default(),
         };
         let src = |i| format!("https://example.test/w36-fixture/{i}.jpg");
@@ -2140,10 +2407,12 @@ mod tests {
     fn failed_cache_entries_stay_bounded_across_long_sessions() {
         let base = std::time::Instant::now();
         let mut map = HashMap::new();
+        let mut oversize = OversizeCache::default();
         for i in 0..(MAX_FAILED_ENTRIES + 50) {
             let now = base + Duration::from_millis(i as u64);
             insert_cache_entry(
                 &mut map,
+                &mut oversize,
                 format!("https://cdn.example/missing-{i}.jpg"),
                 Entry::Failed { err: "HTTP 404".into(), at: now, disk_cached: false },
                 now,
@@ -2416,6 +2685,7 @@ mod tests {
         }
         insert_cache_entry(
             &mut failed_map,
+            &mut OversizeCache::default(),
             "https://cdn.example/f-99999.jpg".into(),
             Entry::Failed { err: "HTTP 404".into(), at: same_time, disk_cached: false },
             same_time,
@@ -2498,6 +2768,7 @@ mod tests {
             disk_slots: Arc::new(tokio::sync::Semaphore::new(DISK_PARALLEL)),
             admitted: Arc::new(tokio::sync::Semaphore::new(MAX_LOAD_JOBS)),
             entries: Default::default(),
+            oversize: Default::default(),
             generation: Arc::new(AtomicU64::new(0)),
             live_loads: Default::default(),
         });
