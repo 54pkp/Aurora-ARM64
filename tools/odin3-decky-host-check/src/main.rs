@@ -81,7 +81,6 @@ mod theme_bridge {
 
 mod native_modal {
     use super::services::FilePickerRequest;
-    use std::path::{Path, PathBuf};
     use tokio::sync::oneshot;
 
     pub(crate) const LIVE_THEME_CTX_KEY: &str = "aurora_decky_live_theme_css";
@@ -89,13 +88,17 @@ mod native_modal {
     pub(crate) const LOCK_SCREEN_CTX_KEY: &str = "aurora_lock_screen_active";
     pub(crate) const HUB_CTX_KEY: &str = "aurora_decky_native_modal_hub";
 
+    // Match the production FilePicker constructor without importing its
+    // filesystem worker. This isolated checker never acquires a picker
+    // snapshot or a selection, and the modal hub still refuses all requests.
+    #[derive(Default)]
+    pub(crate) struct PickerLoad;
+
     pub(crate) enum NativeModalKind {
         FilePicker {
             plugin_name: String,
             req: FilePickerRequest,
-            current_dir: PathBuf,
-            home_root: PathBuf,
-            entries: Vec<String>,
+            picker: PickerLoad,
         },
         CollectionSync {
             plugin_name: String,
@@ -155,20 +158,29 @@ mod native_modal {
         pub(crate) fn set_status_toast(&self, _msg: &'static str) {}
     }
 
-    pub(crate) fn resolve_home_root() -> Option<PathBuf> {
-        None
-    }
-
-    pub(crate) fn validate_scoped_dir(_home: &Path, _path: &Path) -> Option<PathBuf> {
-        None
-    }
-
-    pub(crate) fn list_scoped_entries(
-        _home: &Path,
-        _dir: &Path,
-        _req: &FilePickerRequest,
-    ) -> Vec<String> {
-        Vec::new()
+    // Run this check in the standalone binary (its Cargo target has
+    // test=false), before any of the existing end-to-end cases. Neither a
+    // synthetic service request nor a constructor with the current production
+    // shape must acquire an offline native file picker or a reply receiver.
+    pub(super) fn verify_fixture_picker_contract() -> super::Result<()> {
+        use super::services::{ServiceError, parse_host_action};
+        let path = "/synthetic-only/never-open";
+        if !matches!(
+            parse_host_action("open_file_picker", &serde_json::json!({ "start_path": path })),
+            Err(ServiceError::Unsupported)
+        ) {
+            return Err("offline file picker service accepted");
+        }
+        let hub = NativeModalHub::default();
+        let kind = NativeModalKind::FilePicker {
+            plugin_name: super::NAME.to_owned(),
+            req: FilePickerRequest { start_path: path.to_owned() },
+            picker: Default::default(),
+        };
+        if hub.request(1, kind).is_some() {
+            return Err("offline file picker acquired native modal");
+        }
+        Ok(())
     }
 }
 
@@ -834,6 +846,7 @@ async fn bounded<T>(
 
 async fn tests(png: bool) -> Result<Value> {
     loader::verify_fixture_inventory_contract()?;
+    native_modal::verify_fixture_picker_contract()?;
     observer::verify()?;
     let mut stale = None;
     let mut cases = Vec::new();
