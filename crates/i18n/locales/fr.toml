@@ -6991,3 +6991,6 @@
 "Checking local installation…" = "Vérification de l’installation locale…"
 "Another installation has a task in Downloads: {path}" = "Une tâche dans Téléchargements concerne une autre installation : {path}"
 "Open Downloads to check which installation this task belongs to." = "Ouvrez Téléchargements pour voir à quelle installation correspond cette tâche."
+"Plugin order updated in Aurora." = "Ordre des plugins mis à jour dans Aurora."
+"Ambiguous cloud path" = "Chemin ambigu dans le cloud"
+"Image is no longer available" = "Cette image n’est plus disponible"

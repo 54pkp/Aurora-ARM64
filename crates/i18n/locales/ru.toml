@@ -7108,3 +7108,6 @@
 "Checking local installation…" = "Проверка локальной установки…"
 "Another installation has a task in Downloads: {path}" = "В разделе «Загрузки» есть задача для другой установки: {path}"
 "Open Downloads to check which installation this task belongs to." = "Откройте «Загрузки», чтобы узнать, к какой установке относится задача."
+"Plugin order updated in Aurora." = "Порядок плагинов в Aurora обновлён."
+"Ambiguous cloud path" = "Неоднозначный путь в облаке"
+"Image is no longer available" = "Изображение больше недоступно"

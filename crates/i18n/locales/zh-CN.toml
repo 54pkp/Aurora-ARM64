@@ -6985,3 +6985,6 @@
 "Checking local installation…" = "正在检查本地安装…"
 "Another installation has a task in Downloads: {path}" = "“下载”中有其他安装位置的任务：{path}"
 "Open Downloads to check which installation this task belongs to." = "打开“下载”查看此任务对应的安装位置。"
+"Plugin order updated in Aurora." = "已在 Aurora 中更新插件顺序。"
+"Ambiguous cloud path" = "无法确定唯一的云端路径"
+"Image is no longer available" = "此图片已不可用"
