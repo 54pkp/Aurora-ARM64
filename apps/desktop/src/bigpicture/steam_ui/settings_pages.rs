@@ -3218,10 +3218,15 @@ mod row_renderer {
                                 card.title == label && card.row_key() == value)
                         {
                             let layout = storage_details::StorageCopyLayout::new(&q, width, control_scale,
-                                &card.title, &card.details, &card.total, field_label_font.clone(), field_note_font.clone());
+                                &card.title, &card.facts, &card.total, field_label_font.clone(), field_note_font.clone());
                             let r = column.next(&mut y, layout.height, row_gap);
                             let (id, hit, shown) = register_row(bp, &child, &mut rendered_rows,
                                 &mut first_row, &mut reveal, &value, r, &label);
+                            if let Some(response) = &hit.response {
+                                response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label,
+                                    child.is_enabled(), format!("{} {} {}", card.title,
+                                        storage_details::storage_facts_label(&card.facts), card.total)));
+                            }
                             if id == card.row_id() && shown.intersect(row_clip).is_positive() {
                                 let p = q.with_clip_rect(shown.intersect(row_clip));
                                 let art = layout.art_rect(shown);
@@ -3230,7 +3235,7 @@ mod row_renderer {
                                     let uri = model::art::header_for_locale(card.app_id, i18n::language().steam_name(), true);
                                     w::paint_cover_state(&child, art, &uri, egui::CornerRadius::ZERO);
                                 }
-                                layout.paint_text(&p, shown, hit.focused);
+                                layout.paint_text(&p, shown, hit.focused || bp.settings.ensure_accessibility_loaded().high_contrast);
                             }
                             // Focus-only observed readout. No Act, body dispatch,
                             // per-copy footer capabilities, or operation ticket.
@@ -3513,9 +3518,9 @@ mod row_renderer {
                         let title_offset = if w >= 96.0 * scale { 47.0 * scale } else { 4.0 * scale };
                         let available = (w - title_offset - 12.0 * scale).max(1.0);
                         let labels: Vec<_> = tabs.iter().map(|tab| {
-                            let title = if tab.preferred { format!("{} ★", tab.title) } else { tab.title.clone() };
-                            let title = storage_details::storage_text_galley(&q, &title,
-                                field_label_font.clone(), available);
+                            let badge = if tab.preferred { 18.0 * scale } else { 0.0 };
+                            let title = storage_details::storage_text_galley(&q, &tab.title,
+                                field_label_font.clone(), (available - badge).max(1.0));
                             let capacity = storage_details::storage_text_galley(&q, &tab.capacity,
                                 field_note_font.clone(), available);
                             (title, capacity)
@@ -3559,7 +3564,7 @@ mod row_renderer {
                                 if enabled { row_clip } else { Rect::NOTHING });
                             if let Some(response) = &hit.response {
                                 response.widget_info(|| egui::WidgetInfo::selected(
-                                    egui::WidgetType::Button, enabled, active, &tab.title));
+                                    egui::WidgetType::Button, enabled, active, tab.accessible_label()));
                             }
                             if hit.focused {
                                 bp.settings.last_row_index = Some(rendered_rows.len() - 1);
@@ -3573,14 +3578,14 @@ mod row_renderer {
                                 steam_skin_settings::COLOR_SETTING_SECONDARY
                             };
                             if w >= 96.0 * scale {
-                                q.text(pos2(r.left() + 25.0 * scale, r.center().y),
-                                    Align2::CENTER_CENTER, icons::DRIVES, w::font(17.0 * scale), ink);
+                                tab.paint_device(&q, pos2(r.left() + 25.0 * scale, r.center().y), scale, ink);
                             }
                             let (title, capacity) = &labels[i];
                             let label_x = r.left() + title_offset;
                             let gap_text = 2.0 * scale;
                             let label_y = r.center().y - (title.size().y + capacity.size().y + gap_text) / 2.0;
                             let tab_p = q.with_clip_rect(r.intersect(row_clip));
+                            tab.paint_preference(&tab_p, Rect::from_min_size(pos2(label_x, label_y), title.size()), scale);
                             tab_p.galley(pos2(label_x, label_y), title.clone(), if active { Color32::WHITE }
                                 else { steam_skin_settings::COLOR_SETTING_LABEL });
                             tab_p.galley(pos2(label_x, label_y + title.size().y + gap_text),
@@ -4575,10 +4580,15 @@ mod row_renderer {
                             && let Some(card) = storage_cards.get(&copy.row_id()).filter(|card| &card.copy == copy)
                         {
                             let layout = storage_details::StorageCopyLayout::new(&q, width, control_scale,
-                                &card.title, &card.details, &card.total, field_label_font.clone(), field_note_font.clone());
+                                &card.title, &card.facts, &card.total, field_label_font.clone(), field_note_font.clone());
                             let r = column.next(&mut y, layout.height, row_gap);
                             let (id, hit, shown) = register_row(bp, &child, &mut rendered_rows,
                                 &mut first_row, &mut reveal, &key, r, &label);
+                            if let Some(response) = &hit.response {
+                                response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button,
+                                    child.is_enabled(), format!("{} {} {}", card.title,
+                                        storage_details::storage_facts_label(&card.facts), card.total)));
+                            }
                             if shown.intersect(row_clip).is_positive() {
                                 let p = q.with_clip_rect(shown.intersect(row_clip));
                                 let art = layout.art_rect(shown);
@@ -4589,7 +4599,7 @@ mod row_renderer {
                                     let uri = model::art::header_for_locale(copy.app_id, i18n::language().steam_name(), true);
                                     w::paint_cover_state(&child, art, &uri, egui::CornerRadius::ZERO);
                                 }
-                                layout.paint_text(&p, shown, hit.focused);
+                                layout.paint_text(&p, shown, hit.focused || bp.settings.ensure_accessibility_loaded().high_contrast);
                             }
                             (r, id, hit, None)
                         } else {

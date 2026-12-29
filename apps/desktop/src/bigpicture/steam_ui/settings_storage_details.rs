@@ -38,6 +38,57 @@ pub(super) struct VolumeTab {
     pub(super) title: String,
     pub(super) capacity: String,
     pub(super) preferred: bool,
+    pub(super) kind: StorageKind,
+}
+
+impl VolumeTab {
+    pub(super) fn accessible_label(&self) -> String {
+        let mut label = format!("{} {}", self.title, self.capacity);
+        if self.preferred {
+            label.push(' ');
+            label.push_str(t!("Default install drive"));
+        }
+        label
+    }
+
+    pub(super) fn paint_device(&self, p: &Painter, center: Pos2, scale: f32, ink: Color32) {
+        let at = |x, y| center + egui::vec2(x, y) * scale;
+        match self.kind {
+            StorageKind::MicroSd => {
+                // Cut corner and three independent contacts.
+                p.add(egui::Shape::convex_polygon(vec![at(-8.,-4.), at(-4.,-8.),
+                    at(8.,-8.), at(8.,8.), at(-8.,8.)], ink, Stroke::NONE));
+                for x in [-3., 0.5, 4.] {
+                    p.rect_filled(Rect::from_min_max(at(x,-6.), at(x+2.,-2.)), 0., SpPalette::GREYNEUTRAL_2);
+                }
+            }
+            StorageKind::InternalStorage => {
+                p.add(egui::Shape::convex_polygon(vec![at(-8.,0.), at(-6.,-7.),
+                    at(6.,-7.), at(8.,0.)], ink, Stroke::NONE));
+                p.rect_filled(Rect::from_min_max(at(-8.,2.), at(8.,7.)), 0., ink);
+                for x in [2., 5.] { p.circle_filled(at(x,4.5), scale, SpPalette::GREYNEUTRAL_2); }
+            }
+            StorageKind::ExternalUsb => {
+                p.rect_stroke(Rect::from_min_max(at(-4.,-7.), at(4.,-1.)), 0.,
+                    Stroke::new(1.5 * scale, ink), StrokeKind::Inside);
+                p.rect_filled(Rect::from_min_max(at(-6.,-2.), at(6.,8.)), scale, ink);
+            }
+        }
+    }
+
+    pub(super) fn paint_preference(&self, p: &Painter, title: Rect, scale: f32) {
+        if !self.preferred { return; }
+        let center = pos2(title.right() + 11.0 * scale, title.center().y);
+        let point = |i: usize| {
+            let angle = i as f32 * std::f32::consts::PI / 5.;
+            let radius = if i % 2 == 0 { 6.5 } else { 3.2 };
+            center + egui::vec2(angle.sin(), -angle.cos()) * (radius * scale)
+        };
+        for i in (0..10).step_by(2) {
+            p.add(egui::Shape::convex_polygon(vec![center, point(i+1), point(i+2), point(i+3)],
+                Color32::from_rgb(255, 204, 51), Stroke::NONE));
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -134,6 +185,7 @@ use super::super::focus::{Focus, Place};
 use super::super::paint;
 use super::super::steam_skin::{SpMetrics, SpPalette, SpTypography};
 use super::super::steam_ui::{primitives, settings_paint};
+use super::super::system::hardware_info::StorageKind;
 use super::{STORAGE, StorageEntry, storage_top_apps};
 
 pub(super) fn entry_key(root: &Path) -> String {
@@ -185,7 +237,7 @@ pub(super) struct StorageFirstCard {
     install_dir: PathBuf,
     pub(super) title: String,
     pub(super) total: String,
-    pub(super) details: String,
+    pub(super) facts: Vec<StorageFact>,
 }
 
 impl StorageFirstCard {
@@ -200,7 +252,7 @@ impl StorageFirstCard {
 
     pub(super) fn observe_played(&mut self, date: Option<u64>) {
         if let Some(date) = date.filter(|date| *date > 0) {
-            self.details = format!("{} · {} {}", self.details, t!("Last played"), ui::date(date));
+            self.facts.push(StorageFact::Played(ui::date(date)));
         }
     }
 }
@@ -388,7 +440,7 @@ pub(super) struct StorageCopyCard {
     pub copy: StorageCopyRow,
     pub title: String,
     pub total: String,
-    pub details: String,
+    pub(super) facts: Vec<StorageFact>,
 }
 
 pub(super) fn storage_copy_card(entry: &StorageEntry, copy: &StorageCopyRow,
@@ -400,16 +452,14 @@ pub(super) fn storage_copy_card(entry: &StorageEntry, copy: &StorageCopyRow,
     let cached = storage_top_apps::unambiguous_copy(entry, copy.app_id)
         .filter(|candidate| candidate.install_dir == copy.install_dir)?;
     let auxiliary = entry.per_game.get(&copy.app_id).filter(|a| a.app_id == copy.app_id);
-    let mut parts = Vec::new();
+    let mut facts = Vec::new();
     if let Some(a) = auxiliary {
-        for (label, bytes) in [(t!("Shader cache"), a.shader_cache_bytes),
-            (t!("Compatdata"), a.compatdata_bytes), (t!("Workshop"), a.workshop_bytes)]
-        {
-            if bytes > 0 { parts.push(format!("{label} {}", ui::bytes(bytes))); }
-        }
+        if a.shader_cache_bytes > 0 { facts.push(StorageFact::Shader(ui::bytes(a.shader_cache_bytes))); }
+        if a.compatdata_bytes > 0 { facts.push(StorageFact::Compat(ui::bytes(a.compatdata_bytes))); }
+        if a.workshop_bytes > 0 { facts.push(StorageFact::Workshop(ui::bytes(a.workshop_bytes))); }
     }
     if let Some(date) = last_played.filter(|&date| date > 0) {
-        parts.push(format!("{} {}", t!("Last played"), ui::date(date)));
+        facts.push(StorageFact::Played(ui::date(date)));
     }
     // A missing auxiliary observation cannot certify an exact measured total.
     // Never substitute DLC, game/media or another volume for these categories.
@@ -419,7 +469,129 @@ pub(super) fn storage_copy_card(entry: &StorageEntry, copy: &StorageCopyRow,
     let recorded = storage_top_apps::recorded_bytes_label(bytes);
     let total = if auxiliary.is_none() { format!("≥ {recorded}") } else { recorded };
     Some(StorageCopyCard { copy: copy.clone(), title: cached.name.clone(),
-        total, details: parts.join(" · ") })
+        total, facts })
+}
+
+// No DLC/download amount is supplied by this inventory. Keep each real
+// category distinct in both the glyph and the accessible description.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum StorageFact {
+    Status(String),
+    Shader(String),
+    Compat(String),
+    Workshop(String),
+    Played(String),
+}
+
+impl StorageFact {
+    fn parts(&self) -> (&str, &str) {
+        match self {
+            Self::Status(v) => ("", v),
+            Self::Shader(v) => (t!("Shader cache"), v),
+            Self::Compat(v) => (t!("Compatdata"), v),
+            Self::Workshop(v) => (t!("Workshop"), v),
+            Self::Played(v) => (t!("Last played"), v),
+        }
+    }
+
+    fn icon(&self, p: &Painter, r: Rect, ink: Color32) {
+        let at = |x: f32, y: f32| r.min + egui::vec2(x, y) * (r.width() / 16.0);
+        let stroke = Stroke::new(r.width() * 0.11, ink);
+        let line = |a, b| { p.line_segment([a, b], stroke); };
+        match self {
+            Self::Status(_) => (),
+            Self::Played(_) => {
+                p.circle_stroke(r.center(), r.width() * 0.36, stroke);
+                line(at(8., 4.), at(8., 8.));
+                line(at(8., 8.), at(11., 11.));
+            }
+            Self::Shader(_) => {
+                p.circle_stroke(r.center(), r.width() * 0.36, stroke);
+                p.add(egui::Shape::convex_polygon(
+                    vec![at(3., 11.), at(12., 3.),
+                         at(14., 8.), at(12., 12.), at(8., 14.)], ink, Stroke::NONE));
+            }
+            Self::Compat(_) => {
+                for y in [4., 8., 12.] {
+                    line(at(2., y - 2.), at(8., y + 1.));
+                    line(at(8., y + 1.), at(14., y - 2.));
+                }
+            }
+            Self::Workshop(_) => {
+                line(at(2., 5.), at(8., 2.));
+                line(at(8., 2.), at(14., 5.));
+                for x in [2., 8., 14.] {
+                    let y = if x == 8. { 8. } else { 5. };
+                    line(at(x, y), at(x, y + 6.));
+                }
+                for y in [5., 11.] {
+                    line(at(2., y), at(8., y + 3.));
+                    line(at(8., y + 3.), at(14., y));
+                }
+            }
+        }
+    }
+}
+
+pub(super) fn storage_facts_label(facts: &[StorageFact]) -> String {
+    facts.iter().map(|fact| {
+        let (label, value) = fact.parts();
+        if label.is_empty() { value.to_owned() } else { format!("{label} {value}") }
+    }).collect::<Vec<_>>().join(" · ")
+}
+
+struct FactItem {
+    fact: StorageFact,
+    text: Arc<Galley>,
+    origin: egui::Vec2,
+    icon: f32,
+    indent: f32,
+}
+
+struct FactLine {
+    items: Vec<FactItem>,
+    size: egui::Vec2,
+}
+
+impl FactLine {
+    fn size(&self) -> egui::Vec2 { self.size }
+
+    fn measure(p: &Painter, facts: &[StorageFact], font: FontId, width: f32, scale: f32) -> Option<Self> {
+        if facts.is_empty() { return None; }
+        // Official storage rows: 16px SVG, 4px to value, 16px between groups.
+        // Move a whole group to a new line before wrapping its own value.
+        let mut items = Vec::with_capacity(facts.len());
+        let mut size = egui::Vec2::ZERO;
+        let mut cursor = egui::Vec2::ZERO;
+        for fact in facts {
+            let icon = if matches!(fact, StorageFact::Status(_)) { 0.0 } else { 16.0 * scale };
+            let indent = icon * 1.25;
+            let text = storage_text_galley(p, fact.parts().1, font.clone(), (width - indent).max(1.0));
+            let item_w = indent + text.size().x;
+            if cursor.x > 0.0 && cursor.x + item_w > width {
+                cursor = egui::vec2(0.0, size.y + 3.0 * scale);
+            }
+            size.x = size.x.max(cursor.x + item_w);
+            size.y = size.y.max(cursor.y + icon.max(text.size().y));
+            items.push(FactItem { fact: fact.clone(), text, origin: cursor, icon, indent });
+            cursor.x += item_w + 16.0 * scale;
+        }
+        Some(Self { items, size })
+    }
+
+    fn paint(&self, p: &Painter, origin: Pos2, strong: bool) {
+        let text = if strong { Color32::WHITE } else { Color32::from_rgb(139, 146, 154) };
+        let icon = if strong { Color32::WHITE } else { Color32::from_rgb(184, 188, 191) };
+        for item in &self.items {
+            let start = origin + item.origin;
+            let center = start.y + 0.5 * item.icon.max(item.text.size().y);
+            if item.icon > 0.0 {
+                item.fact.icon(p, Rect::from_min_size(pos2(start.x, center - item.icon * 0.5),
+                    egui::Vec2::splat(item.icon)), icon);
+            }
+            p.galley(pos2(start.x + item.indent, center - item.text.size().y * 0.5), item.text.clone(), text);
+        }
+    }
 }
 
 /// Measure the real title and metadata before registering the one semantic
@@ -431,7 +603,7 @@ pub(super) struct StorageCopyLayout {
     text_x: f32,
     pad: f32,
     title: Arc<Galley>,
-    details: Option<Arc<Galley>>,
+    details: Option<FactLine>,
     total: Arc<Galley>,
     inline: bool,
     gap: f32,
@@ -439,7 +611,7 @@ pub(super) struct StorageCopyLayout {
 
 impl StorageCopyLayout {
     pub(super) fn new(p: &Painter, width: f32, scale: f32, title: &str,
-        detail: &str, total: &str, label_font: FontId, value_font: FontId) -> Self
+        facts: &[StorageFact], total: &str, label_font: FontId, value_font: FontId) -> Self
     {
         let pad = (8.0 * scale).min(width * 0.06);
         let inner = (width - 2.0 * pad).max(1.0);
@@ -455,7 +627,7 @@ impl StorageCopyLayout {
         // boundary. Use the same measured full-wrap primitive as the
         // capacity labels, rather than painting through the amount column.
         let title = storage_text_galley(p, title, label_font, title_width);
-        let details = (!detail.is_empty()).then(|| storage_text_galley(p, detail, value_font.clone(), title_width));
+        let details = FactLine::measure(p, facts, value_font.clone(), title_width, scale);
         let total = if inline { natural_total } else {
             storage_text_galley(p, total, value_font, available)
         };
@@ -489,11 +661,10 @@ impl StorageCopyLayout {
     pub(super) fn paint_text(&self, p: &Painter, row: Rect, focused: bool) {
         let p = p.with_clip_rect(p.clip_rect().intersect(row));
         let ink = SpPalette::HIGH_EMPHASIS;
-        let metadata = if focused { ink } else { SpPalette::FIELD_LABEL };
         let (title, details, total) = self.text_rects(row);
         p.galley(title.min, self.title.clone(), ink);
         if let Some((rect,g)) = details.zip(self.details.as_ref()) {
-            p.galley(rect.min, g.clone(), metadata);
+            g.paint(&p, rect.min, focused);
         }
         p.galley(total.min, self.total.clone(), ink);
     }
@@ -1032,7 +1203,7 @@ pub(super) fn append_first_observed_rows(out: &mut Vec<super::Row>, ctx: &egui::
             let card = StorageFirstCard { volume: selected.clone(), app_id: game.app_id,
                 install_dir: copy.install_dir.clone(), title: game.name,
                 total: format!("≥ {}", storage_top_apps::recorded_bytes_label(game.bytes)),
-                details: t!("Scanning…").into() };
+                facts: vec![StorageFact::Status(t!("Scanning…").into())] };
             out.push(Row::Info { label: card.title.clone(), value: card.row_key() });
             cards.push(card);
         } else {
@@ -1082,7 +1253,7 @@ fn w50_first_volume_paints_measured_free_and_passive_base_list_only() {
             && value == &cards[0].row_key()));
         assert!(cards[0].total.contains(ui::bytes(10).as_str()));
         assert!(!cards[0].total.contains(ui::bytes(1010).as_str()));
-        assert_eq!(cards[0].details, t!("Scanning…"));
+        assert_eq!(cards[0].facts, vec![StorageFact::Status(t!("Scanning…").into())]);
         assert!(rows.iter().all(|r| !matches!(r, Row::Button{..})));
         let mut wrong = key.clone();
         wrong.root = PathBuf::from("/fixture/replacement");
@@ -1756,7 +1927,7 @@ mod tests {
         -> StorageRootFocusRows {
         let mut rows=vec![super::super::Row::StorageTabs {
             tabs: tabs.iter().map(|key|VolumeTab { key:key.clone(), title:"Fixture".into(),
-                capacity:"Known".into(), preferred:false }).collect(), selected:selected.clone() }];
+                capacity:"Known".into(), preferred:false, kind: StorageKind::InternalStorage }).collect(), selected:selected.clone() }];
         rows.extend(copies.iter().map(|copy|super::super::Row::Button {
             key:copy.row_key(), icon:icons::DRIVES, label:"Fixture".into(), danger:false,
             checked:false, act:super::super::Act::InspectStorageCopy(copy.clone()) }));
@@ -1771,10 +1942,10 @@ mod tests {
         let b = root_focus_volume("/fixture/b/Games", 13, now);
         let card = StorageFirstCard { volume: a.clone(), app_id: 42,
             install_dir: a.root.join("fixture"), title: "Same title".into(),
-            total: ">= 10".into(), details: t!("Scanning…").into() };
+            total: ">= 10".into(), facts: vec![StorageFact::Status(t!("Scanning…").into())] };
         let rows = vec![
             Row::StorageTabs { tabs: [a.clone(), b.clone()].into_iter().map(|key| VolumeTab {
-                key, title: "Same label".into(), capacity: "Known".into(), preferred: false,
+                key, title: "Same label".into(), capacity: "Known".into(), preferred: false, kind: StorageKind::InternalStorage,
             }).collect(), selected: a.clone() },
             Row::Info { label: card.title.clone(), value: card.row_key() },
         ];
@@ -2548,7 +2719,7 @@ mod tests {
         assert!(storage_copy_card(&other,&copy,None).is_none());
         let bare = storage_copy_card(&chosen,&copy,None).unwrap();
         assert_eq!(bare.title, chosen.cached_copies[0].name);
-        assert!(bare.details.is_empty());
+        assert!(bare.facts.is_empty());
         assert_eq!(bare.total, format!("≥ {}", ui::bytes(13)));
         chosen.per_game.insert(42, local::storage_breakdown::PerGameStorageBreakdown {
             app_id: 42, shader_cache_bytes: 2048, compatdata_bytes: 0, workshop_bytes: 1024,
@@ -2556,9 +2727,12 @@ mod tests {
         let card = storage_copy_card(&chosen,&copy,Some(1_582_934_400)).unwrap();
         assert_eq!(card.copy,copy);
         assert_eq!(card.total, ui::bytes(3085));
-        assert!(card.details.contains(&ui::bytes(2048)) && card.details.contains(&ui::bytes(1024)));
-        assert!(card.details.contains(&ui::date(1_582_934_400)));
-        assert!(!card.details.contains(t!("Compatdata")));
+        assert_eq!(card.facts, vec![StorageFact::Shader(ui::bytes(2048)),
+            StorageFact::Workshop(ui::bytes(1024)), StorageFact::Played(ui::date(1_582_934_400))]);
+        let label = storage_facts_label(&card.facts);
+        assert!(label.contains(&ui::bytes(2048)) && label.contains(&ui::bytes(1024)));
+        assert!(label.contains(&ui::date(1_582_934_400)));
+        assert!(!label.contains(t!("Compatdata")));
         let mut ambiguous = chosen.cached_copies[0].clone();
         ambiguous.install_dir = chosen.path.join("steamapps/common/other");
         chosen.cached_copies.push(ambiguous);
@@ -2566,6 +2740,67 @@ mod tests {
         chosen.cached_copies.pop();
         chosen.breakdown.free_space_bytes = None;
         assert!(storage_copy_card(&chosen,&copy,None).is_none());
+    }
+
+    #[test]
+    fn w52_storage_fact_groups_wrap_without_entering_title_or_total() {
+        let ctx = egui::Context::default();
+        let facts = [
+            StorageFact::Shader("253.8 MB".into()), StorageFact::Compat("521.7 MB".into()),
+            StorageFact::Workshop("4.01 GB".into()), StorageFact::Played("2026-12-06".into()),
+        ];
+        let label = storage_facts_label(&facts);
+        for fact in &facts {
+            assert!(label.contains(fact.parts().0) && label.contains(fact.parts().1));
+        }
+        for scale in [1.0, 1.25, 1.5] {
+            for width in [240.0, 320.0, 1007.0] {
+                let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    let layout = StorageCopyLayout::new(ui.painter(), width, scale, "Fixture", &facts,
+                        "99.1 GB", FontId::proportional(16.0 * scale), FontId::proportional(12.0 * scale));
+                    let row = Rect::from_min_size(pos2(4.3, 5.7), egui::vec2(width, layout.height));
+                    let (title, meta, total) = layout.text_rects(row);
+                    let meta = meta.unwrap();
+                    let line = layout.details.as_ref().unwrap();
+                    assert_eq!(line.items.len(), facts.len());
+                    assert!(meta.top() > title.bottom() && !meta.intersect(total).is_positive());
+                    assert!(row.expand(0.01).contains_rect(meta));
+                    let mut boxes: Vec<Rect> = Vec::new();
+                    for (item, fact) in line.items.iter().zip(&facts) {
+                        assert_eq!(&item.fact, fact);
+                        assert_eq!(item.text.job.text, fact.parts().1);
+                        assert_eq!((item.icon, item.indent), (16.0 * scale, 20.0 * scale));
+                        let rect = Rect::from_min_size(meta.min + item.origin, egui::vec2(
+                            item.indent + item.text.size().x, item.icon.max(item.text.size().y)));
+                        assert!(meta.expand(0.01).contains_rect(rect));
+                        assert!(!boxes.iter().any(|b| b.intersect(rect).is_positive()));
+                        boxes.push(rect);
+                    }
+                    if width <= 320.0 { assert!(boxes[3].top() > boxes[0].top()); }
+                    if width == 1007.0 && scale == 1.0 { assert_eq!(boxes[3].top(), boxes[0].top()); }
+                    layout.paint_text(ui.painter(), row, false);
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn w52_storage_star_requires_known_preference_even_for_internal_drive() {
+        let ctx = egui::Context::default();
+        for preferred in [false, true] {
+            for kind in [StorageKind::InternalStorage, StorageKind::MicroSd, StorageKind::ExternalUsb] {
+                let tab = VolumeTab { key: root_focus_volume("/fixture", 1, Instant::now()),
+                    title: "Fixture".into(), capacity: "8 GB".into(), preferred, kind };
+                assert_eq!(tab.accessible_label().contains(t!("Default install drive")), preferred);
+                let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    tab.paint_device(ui.painter(), pos2(30., 30.), 1., Color32::WHITE);
+                    tab.paint_preference(ui.painter(), Rect::from_min_max(pos2(50.,20.), pos2(100.,40.)), 1.);
+                });
+                let stars = output.shapes.iter().filter(|s| matches!(&s.shape,
+                    egui::Shape::Path(path) if path.fill == Color32::from_rgb(255, 204, 51))).count();
+                assert_eq!(stars, if preferred { 5 } else { 0 });
+            }
+        }
     }
 
     #[test]
@@ -2577,7 +2812,7 @@ mod tests {
             for width in [984.0,320.0] {
                 let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
                     let layout = StorageCopyLayout::new(ui.painter(),width,scale,&title,
-                        details,"184.39 GiB",FontId::proportional(16.0*scale),FontId::proportional(12.0*scale));
+                        &[StorageFact::Status(details.into())],"184.39 GiB",FontId::proportional(16.0*scale),FontId::proportional(12.0*scale));
                     let row = Rect::from_min_size(pos2(0.0,0.0),egui::vec2(width,layout.height));
                     let art = layout.art_rect(row);
                     let (name, meta, total) = layout.text_rects(row);
@@ -2587,7 +2822,7 @@ mod tests {
                     assert!(art.right() < name.left() && name.bottom() < meta.top());
                     assert!(!name.intersect(total).is_positive() && !meta.intersect(total).is_positive());
                     assert!((total.right()-(row.right()-layout.pad)).abs()<0.01);
-                    assert!(!layout.title.elided && !layout.details.as_ref().unwrap().elided);
+                    assert!(!layout.title.elided && !layout.details.as_ref().unwrap().items[0].text.elided);
                     layout.paint_text(ui.painter(), row, false);
                 });
                 out.textures_delta.clear();
@@ -2607,7 +2842,7 @@ mod tests {
         for scale in [1.0, 1.5] {
             for width in [240.0, 320.0, 984.0] {
                 let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
-                    let layout = StorageCopyLayout::new(ui.painter(), width, scale, &title, &path,
+                    let layout = StorageCopyLayout::new(ui.painter(), width, scale, &title, &[StorageFact::Status(path.clone())],
                         amount, FontId::proportional(16.0*scale), FontId::proportional(12.0*scale));
                     let row = Rect::from_min_size(pos2(0.0,0.0),egui::vec2(width,layout.height));
                     let (name, meta, total) = layout.text_rects(row);
@@ -2615,9 +2850,9 @@ mod tests {
                     assert!(row.contains_rect(name) && row.contains_rect(meta) && row.contains_rect(total));
                     assert!(!name.intersect(total).is_positive() && !meta.intersect(total).is_positive());
                     assert!(layout.art_rect(row).right() < name.left() && name.bottom() < meta.top());
-                    assert!(!layout.title.elided && !layout.details.as_ref().unwrap().elided);
+                    assert!(!layout.title.elided && !layout.details.as_ref().unwrap().items[0].text.elided);
                     assert_eq!(layout.title.job.text, title);
-                    assert_eq!(layout.details.as_ref().unwrap().job.text, path);
+                    assert_eq!(layout.details.as_ref().unwrap().items[0].text.job.text, path);
                     layout.paint_text(ui.painter(), row, true);
                 });
                 out.textures_delta.clear();
