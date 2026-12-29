@@ -279,6 +279,14 @@ impl ChargeGate {
         charge_power_stamp(get, self.scope.boundary(), Instant::now()) == self.scope.power
     }
 
+    fn idle_choice_current(ctx: &egui::Context, reviewed: ChargeScope) -> bool {
+        let gate = Self::capture(ctx, reviewed.visit);
+        // Both saved source policies can be edited without a hardware sensor.
+        // A *change* in the observed source still ends an open review.
+        gate.scope == reviewed && gate.current()
+            && ctx.data(|d| gate.power_current(|key| d.get_temp(key)))
+    }
+
     fn live(&self, ctx: &egui::Context) -> bool {
         self.source_ready() && self.current() && ctx.data(|d| self.power_current(|key| d.get_temp(key)))
     }
@@ -625,6 +633,19 @@ fn idle_minute_menu(
     })
 }
 
+fn bind_idle_minute_review(mut step: StepAct, scope: ChargeScope, revision: u64) -> StepAct {
+    // ListedDropdown refreshes callbacks for identical options. Include the
+    // invisible review identity so it closes the old picker (and restores
+    // its origin) even if AC changes without changing any displayed label.
+    if let Some(menu) = &mut step.menu {
+        let review = format!(":{scope:?}:{revision}");
+        for (key, _) in &mut menu.entries {
+            key.push_str(&review);
+        }
+    }
+    step
+}
+
 fn idle_minute_change(presets: &[u16], shown: &[u16], change: ChoiceChange) -> Option<ChoiceChange> {
     match change {
         ChoiceChange::Step(_) => Some(change),
@@ -635,6 +656,8 @@ fn idle_minute_change(presets: &[u16], shown: &[u16], change: ChoiceChange) -> O
 pub(super) fn power_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
     let prefs = observe_power_preferences(bp, ctx, f.app.demo);
     let visit = prefs.visit;
+    let mut charge_gate = ChargeGate::capture(ctx, visit);
+    let idle_scope = charge_gate.scope;
     let sleep_known = prefs.sleep.is_some();
     let sleep_enabled = sleep_known && !f.app.demo;
     if let Some(rx) = &bp.settings.hw_rx {
@@ -737,10 +760,11 @@ pub(super) fn power_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
             format_power_sleep_mins(mins, dim),
             mins == 0,
             mins >= POWER_SLEEP_PRESETS_MINS[POWER_SLEEP_PRESETS_MINS.len() - 1],
-            idle_minute_menu(
+            bind_idle_minute_review(idle_minute_menu(
                 &POWER_SLEEP_PRESETS_MINS, mins, |m| format_power_sleep_mins(m, dim),
                 move |bp, f, ctx, change| {
-                    if !power_edit_origin_current(bp, f, ctx, visit, prefs.wake) || !sleep_edit_current(bp, ctx, prefs, sp) { return; }
+                    if !power_edit_origin_current(bp, f, ctx, visit, prefs.wake)
+                        || !ChargeGate::idle_choice_current(ctx, idle_scope) || !sleep_edit_current(bp, ctx, prefs, sp) { return; }
                     let mut proposed = sp;
                     let current = timer.mins(source, proposed);
                     let next = match change {
@@ -755,7 +779,7 @@ pub(super) fn power_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
                         publish_sleep_preference(&mut bp.settings.power_sleep_policy, proposed, ctx);
                     }
                 },
-            ),
+            ), idle_scope, prefs.sleep_revision),
         ));
     }
     // These are independent Aurora slideshow preferences, not display
@@ -774,23 +798,24 @@ pub(super) fn power_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
         let current = saver_snapshot.policy.map(|p| p.minutes(on_ac));
         let value = current.map(format_saver_mins).unwrap_or_else(|| t!("Unknown").into());
         let note = if saver_snapshot.saving { t!("Saving…") }
-            else if saver_snapshot.busy { t!("Loading…") }
+            else if saver_snapshot.busy && current.is_none() { t!("Loading…") }
             else if saver_snapshot.failed { t!("Not confirmed") }
             else { "" };
-        if let Some(mins) = current.filter(|_| !saver_snapshot.busy && !f.app.demo) {
+        if let Some(mins) = saver_snapshot.editable_policy().filter(|_| !f.app.demo).map(|p| p.minutes(on_ac)) {
             out.push(choice(
                 key, label, note, value, mins == 0,
                 mins >= *display_ergonomics::saver::PRESETS.last().expect("nonempty presets"),
-                idle_minute_menu(
+                bind_idle_minute_review(idle_minute_menu(
                     &display_ergonomics::saver::PRESETS, mins, format_saver_mins,
                     move |bp, f, ctx, change| {
-                        if !power_edit_origin_current(bp, f, ctx, visit, wake) { return; }
+                        if !power_edit_origin_current(bp, f, ctx, visit, wake)
+                            || !ChargeGate::idle_choice_current(ctx, idle_scope) { return; }
                         let Some(next) = saver_choice(mins, change) else { return; };
                         if next != mins && claim_power_edit_frame(ctx) {
                             display_ergonomics::saver::update(ctx, saver_snapshot, on_ac, next);
                         }
                     },
-                ),
+                ), idle_scope, saver_snapshot.revision),
             ));
         } else {
             // Keep the original control shape while the private preference
@@ -818,7 +843,6 @@ pub(super) fn power_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
             publish_sleep_preference(&mut bp.settings.power_sleep_policy, proposed, ctx);
         }),
     ));
-    let mut charge_gate = ChargeGate::capture(ctx, visit);
     append_idle_policy_readback(&mut out, prefs.sleep, f, ctx, &mut charge_gate);
     if let Some(reason) = ctx.data(|d| d.get_temp::<String>(Id::unique(SLEEP_SAVE_ERROR))) {
         out.push(Row::Info {
@@ -1692,6 +1716,84 @@ mod w16_charge_pref_tests{
                 assert_eq!(idle_minute_change(presets, &shown, Pick(shown.len())), None);
                 assert_eq!(idle_minute_change(presets, &shown, Step(-1)), Some(Step(-1)));
             }
+        }
+    }
+
+    #[test]
+    fn w52_power_idle_picker_keeps_back_origin_and_retires_same_label_old_source() {
+        use super::super::dropdowns::{capture_settings_dropdown, restore_listed_choice, route_listed_setting_row};
+        use crate::bigpicture::Press;
+
+        let ctx = egui::Context::default();
+        ctx.options_mut(|opts| opts.max_passes = 1.try_into().unwrap());
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(960.0, 490.0));
+        let source = Id::unique(("bp-set-row", POWER, "power-ac-saver"));
+        let title = "Start the screen saver after this period of inactivity while connected to external power";
+        let mut bp = BigPicture::default();
+        bp.open_settings_at(POWER, 0.0);
+        apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
+        bp.sync_skin_with_ctx(&ctx);
+        let ac = ChargeScope {
+            visit: bp.page_focus_epoch, wake: 3, input: None,
+            power: ChargePowerStamp { revision: 1, source: Some(IdlePowerSource::Ac) },
+        };
+        let battery = ChargeScope {
+            power: ChargePowerStamp { revision: 2, source: Some(IdlePowerSource::Battery) },
+            ..ac
+        };
+        let replug = ChargeScope { power: ChargePowerStamp { revision: 3, ..ac.power }, ..ac };
+        let mut time = 0.0;
+        let mut drive = |bp: &mut BigPicture, scope, revision, open, mut presses: Vec<(Press, bool)>| {
+            time += 0.25;
+            let mut outcome = None;
+            let mut output = ctx.run_ui(egui::RawInput {
+                focused: true, screen_rect: Some(screen), time: Some(time), ..Default::default()
+            }, |ui| {
+                let input = capture_settings_dropdown(bp, &ctx, &mut presses, true, true);
+                assert!(open || (input.blocks_background && presses.is_empty()));
+                let step = bind_idle_minute_review(idle_minute_menu(
+                    &display_ergonomics::saver::PRESETS, 5,
+                    |mins| format!("{mins} minutes before starting the screensaver while connected to external power"),
+                    |_, _, _, _| panic!("fixture must not persist preferences"),
+                ), scope, revision);
+                route_listed_setting_row(bp, &ctx, source, title, "5 minutes", true, open, step);
+                if let Some((section, row, pick)) =
+                    bp.settings.listed_dropdown.draw(ui, screen, 1.5, &input, None)
+                {
+                    assert_eq!((section, row), (POWER, source));
+                    restore_listed_choice(bp, section, row);
+                    outcome = Some(pick.is_some());
+                }
+            });
+            output.textures_delta.clear();
+            outcome
+        };
+
+        assert_eq!(drive(&mut bp, ac, 4, true, vec![]), None);
+        assert_eq!(drive(&mut bp, ac, 4, false, vec![]), None);
+        assert!(bp.settings.listed_dropdown.is_open());
+        bp.focus.current = None;
+        assert_eq!(drive(&mut bp, ac, 4, false, vec![(Press::B, false), (Press::A, false)]), None);
+        assert!(!bp.settings.listed_dropdown.is_open());
+        assert_eq!((bp.focus.current, bp.settings.last_focus), (Some(source), Some(source)));
+
+        // A fresh reviewed choice still returns a pick (without running its effect).
+        assert_eq!(drive(&mut bp, ac, 4, true, vec![]), None);
+        assert_eq!(drive(&mut bp, ac, 4, false, vec![]), None);
+        assert_eq!(drive(&mut bp, ac, 4, false, vec![(Press::Move(Dir::Down), false)]), None);
+        assert_eq!(drive(&mut bp, ac, 4, false, vec![(Press::A, false)]), Some(true));
+        assert!(!bp.settings.listed_dropdown.is_open());
+
+        for (current, revision) in [
+            (battery, 4), (replug, 4), (ChargeScope { wake: 4, ..ac }, 4), (ac, 5),
+        ] {
+            assert_eq!(drive(&mut bp, ac, 4, true, vec![]), None);
+            assert_eq!(drive(&mut bp, ac, 4, false, vec![]), None);
+            assert_eq!(drive(&mut bp, ac, 4, false, vec![(Press::Move(Dir::Down), false)]), None);
+            bp.focus.current = None;
+            assert_eq!(drive(&mut bp, current, revision, false, vec![(Press::A, false)]), Some(false));
+            assert!(!bp.settings.listed_dropdown.is_open());
+            assert_eq!((bp.focus.current, bp.settings.last_focus), (Some(source), Some(source)));
         }
     }
 
