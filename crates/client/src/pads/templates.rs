@@ -1198,9 +1198,12 @@ pub struct PersonalTemplate {
     pub content: PersonalContent,
 }
 fn canonical_personal_document(raw: &str) -> Option<crate::LayoutDocument> {
+    // Keep the same unique-root rule as the authenticated Current reader.
+    // The canonical encoder deliberately preserves duplicate VDF keys.
     let doc = crate::LayoutDocument::parse(raw).ok()?;
-    (doc.write() == raw && doc.mappings().str("controller_type")
-        .is_some_and(|kind| !kind.trim().is_empty())).then_some(doc)
+    crate::input_config::current::unique_root(raw).ok()?;
+    (doc.write() == raw && crate::input_config::current::declared_controller_kind(&doc)
+        .ok().flatten().is_some()).then_some(doc)
 }
 impl PersonalTemplate {
     pub fn document(&self) -> Option<crate::LayoutDocument> {
@@ -1209,8 +1212,9 @@ impl PersonalTemplate {
         let candidate = canonical_personal_document(raw)?;
         // Never infer a device adaptation or silently translate opaque actions,
         // duplicate keys, chords, layers, or another controller's mapping.
-        (original.mappings().str("controller_type") == candidate.mappings().str("controller_type"))
-            .then_some(candidate)
+        let original_kind = crate::input_config::current::declared_controller_kind(&original).ok()??;
+        let candidate_kind = crate::input_config::current::declared_controller_kind(&candidate).ok()??;
+        (original_kind == candidate_kind).then_some(candidate)
     }
     fn valid(&self) -> bool {
         self.id != 0 && self.revision != 0 && self.scope.valid()
@@ -1393,6 +1397,43 @@ mod tests {
         assert_eq!(reopened.records, vec![newer.clone(), other.clone()]);
         store.delete(&scope, &newer).unwrap();
         assert_eq!(store.records, vec![other]);
+    }
+
+    #[test]
+    fn w52_personal_document_does_not_accept_same_name_or_ambiguous_controller_identity() {
+        let scope = PersonalScope { owner: 7, app: 42,
+            device: PersonalDevice { id: "fixture-a".into(), backend: "SDL3".into(), vendor: 1, product: 2 } };
+        let encode = |body: &str| {
+            let text = format!(r#""controller_mappings" {{ "title" "Same" {body} }}"#);
+            crate::LayoutDocument::parse(&text).unwrap().write()
+        };
+        let valid = encode(r#""controller_type" "controller_xboxone" "opaque" "a" "opaque" "b""#);
+        let origin = PersonalOrigin { choice: crate::BindingChoice::Auto, revision: 13, document: valid.clone() };
+        let mut store = PersonalStore::default();
+        let saved = store.save(&scope, None, origin.clone(), PersonalContent::Document(valid.clone())).unwrap();
+        assert_eq!(saved.document().unwrap().write(), valid);
+        let before = store.clone();
+        let duplicate_root = crate::LayoutDocument::parse(&format!(
+            r#"{valid} "CONTROLLER_MAPPINGS" {{ "title" "Same" "controller_type" "controller_ps5" }}"#,
+        )).unwrap().write();
+        for candidate in [
+            duplicate_root,
+            encode(r#""controller_type" "controller_ps5""#),
+            encode(r#""controller_type" "controller_xboxone" "CONTROLLER_TYPE" "controller_ps5""#),
+            encode(r#""controller_type" "controller_xboxone" "controller_type" "controller_xboxone""#),
+            encode(""),
+        ] {
+            assert_eq!(store.save(&scope, Some(&saved), origin.clone(), PersonalContent::Document(candidate)),
+                Err(PersonalFailure::Invalid));
+            assert_eq!(store, before);
+        }
+        let ambiguous_origin = PersonalOrigin {
+            document: encode(r#""controller_type" "controller_xboxone" "controller_type" "controller_ps5""#),
+            ..origin
+        };
+        assert_eq!(store.save(&scope, Some(&saved), ambiguous_origin, PersonalContent::Document(valid)),
+            Err(PersonalFailure::Invalid));
+        assert_eq!(store, before);
     }
 
     #[test]
