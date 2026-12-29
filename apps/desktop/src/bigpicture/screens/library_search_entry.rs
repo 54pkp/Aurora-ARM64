@@ -4712,6 +4712,8 @@ mod search_idle_count_tests {
 #[cfg(test)]
 mod re5_search_geometry_tests {
     use super::*;
+    // The IME/cover regressions share the existing real search Visit fixture.
+    use super::tests::w19_friend_visit;
 
     #[test]
     fn re5_search_exact_css_grid_and_tabs() {
