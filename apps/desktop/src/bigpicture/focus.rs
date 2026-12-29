@@ -398,11 +398,20 @@ impl Focus {
         // ordinary contact quarantine that would swallow the next fresh down.
         self.pointer_contact_quarantined = ordinary_quarantine && contact_down;
         self.pointer_quarantine_frame = block_pointer.then_some(frame);
+        let prior_registration = !self.drawer_pointer_blocked || self.pointer_registration_only;
         self.drawer_pointer_blocked = replay || self.pointer_return_fence || cancel_blocks_pointer
             || (block_pointer && (contact_down || contact_edge));
-        self.pointer_registration_only = !ordinary_quarantine
-            && !self.paused && !self.restoring && ui.is_enabled() && ui.is_visible()
-            && if replay { self.pointer_registration_only } else { cancel_blocks_pointer };
+        // Egui replaces its hit registry at every pass, including a discarded
+        // paint. Keep the final active pass's real clipped geometry registered
+        // for the next fresh contact, but never expose a Response on replay.
+        // Explicit suppression/cover by a different owner is still binding.
+        self.pointer_registration_only = !self.paused && ui.is_enabled() && ui.is_visible()
+            && if replay {
+                prior_registration && !self.pointer_return_fence && !self.pointer_contact_quarantined
+                    && (!self.restoring || (!contact_down && !contact_edge))
+            } else {
+                !ordinary_quarantine && !self.restoring && cancel_blocks_pointer
+            };
         if block_pointer && (contact_down || contact_edge) {
             self.press = false;
         }
@@ -1860,6 +1869,93 @@ mod tests {
             }
             assert_eq!(focus.current, Some(b));
         }).textures_delta.clear();
+    }
+
+    #[test]
+    fn w51_final_discarded_focus_paint_keeps_fresh_tap_without_replaying_confirm() {
+        use egui::{Event, Modifiers, PointerButton, pos2, vec2};
+        for restore in [false, true] {
+            let ctx = egui::Context::default();
+            ctx.options_mut(|opts| opts.max_passes = std::num::NonZeroUsize::new(2).unwrap());
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 300.0));
+            let rect = Rect::from_min_size(pos2(20.0, 30.0), vec2(170.0, 50.0));
+            let id = Id::new("w51-returned-focus");
+            let mut focus = Focus { current: Some(id), ..Default::default() };
+            let raw = |time, events| egui::RawInput {
+                screen_rect: Some(screen), time: Some(time), events, ..Default::default()
+            };
+            let edge = |pressed| Event::PointerButton {
+                pos: rect.center(), button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+            };
+            ctx.run_ui(raw(1.0, vec![]), |ui| {
+                focus.begin(ui, None, false);
+                focus.item(ui, id, rect, screen, Place::Page);
+            }).textures_delta.clear();
+            if restore {
+                focus.pause_frame();
+                ctx.run_ui(raw(2.0, vec![]), |_ui| {}).textures_delta.clear();
+            }
+            let mut passes = 0;
+            let mut activated = 0;
+            // Actual two-pass frame, including neutral return from a covering
+            // modal. Repeating a pad confirm cannot activate the row again.
+            ctx.run_ui(raw(3.0, vec![]), |ui| {
+                focus.begin(ui, None, true);
+                let hit = focus.item(ui, id, rect, screen, Place::Page);
+                activated += usize::from(hit.activated);
+                if passes == 0 {
+                    ui.ctx().request_discard("synthetic final focus repaint");
+                } else {
+                    assert!(!hit.activated);
+                    assert!(hit.response.is_none(), "paint-only pass cannot expose a response");
+                    assert!(focus.pointer_registration_only, "active final geometry must be registered");
+                }
+                passes += 1;
+            }).textures_delta.clear();
+            assert_eq!(passes, 2);
+            assert_eq!(activated, usize::from(!restore));
+            assert_eq!(focus.current, Some(id));
+            // The very next genuine down must hit that final pass's widget;
+            // an extra neutral paint would conceal the missing registration.
+            ctx.run_ui(raw(4.0, vec![Event::PointerMoved(rect.center()), edge(true)]), |ui| {
+                focus.begin(ui, None, false);
+                let hit = focus.item(ui, id, rect, screen, Place::Page);
+                assert!(!hit.activated);
+                assert!(hit.response.is_some_and(|r| r.is_pointer_button_down_on()));
+            }).textures_delta.clear();
+            ctx.run_ui(raw(4.1, vec![edge(false)]), |ui| {
+                focus.begin(ui, None, false);
+                let hit = focus.item(ui, id, rect, screen, Place::Page);
+                assert!(hit.activated, "first new contact after repaint owns exactly one action");
+                assert!(!focus.take_press());
+            }).textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn w51_repeated_paint_does_not_override_explicit_pointer_owner_suppression() {
+        let ctx = egui::Context::default();
+        ctx.options_mut(|opts| opts.max_passes = std::num::NonZeroUsize::new(2).unwrap());
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 300.0));
+        let rect = Rect::from_min_size(egui::pos2(20.0, 30.0), egui::vec2(170.0, 50.0));
+        let id = Id::new("w51-blocked-owner");
+        let mut focus = Focus { current: Some(id), ..Default::default() };
+        let mut passes = 0;
+        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            focus.begin(ui, None, false);
+            if passes == 0 {
+                // A scroll gesture or foreground owner suppresses generic
+                // focus interaction in the original paint.
+                focus.suppress_drawer_pointer();
+                ui.ctx().request_discard("synthetic blocked focus repaint");
+            }
+            let hit = focus.item(ui, id, rect, screen, Place::Page);
+            assert!(!hit.activated && hit.response.is_none());
+            assert!(!focus.pointer_registration_only);
+            passes += 1;
+        }).textures_delta.clear();
+        assert_eq!(passes, 2);
+        assert_eq!(focus.current, Some(id));
     }
 
     #[test]
