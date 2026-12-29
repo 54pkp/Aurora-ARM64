@@ -100,6 +100,10 @@ pub fn with_store<R>(app: &mut SteamApp, actions: &mut Vec<Action>, f: impl FnOn
 }
 
 pub fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, pos: f32) -> f32 {
+    if !bp.stack.iter().any(|page| matches!(page, Page::DiscoveryQueue(_))) {
+        let key = discovery_queue_anchor_key(ui.ctx());
+        ui.ctx().data_mut(|data| data.remove::<DiscoveryQueueAnchors>(key));
+    }
     chat_invites::retire_group_surfaces(bp, ui, f);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     dynamic_filter_editor::retire_elsewhere(bp, ui, f);
@@ -12732,6 +12736,136 @@ fn notifications(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f
 
 // ---------- Store ----------
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum DiscoveryQueueScope {
+    Demo,
+    Live {
+        owner: model::SteamId,
+        login: u64,
+        connection: Option<u64>,
+        country: String,
+    },
+}
+
+impl DiscoveryQueueScope {
+    fn capture(state: &client::State) -> Option<Self> {
+        if state.account == "demo" {
+            return Some(Self::Demo);
+        }
+        (state.steam_id != 0
+            && state.launch_epoch != 0
+            && state.online()
+            && state.phase == client::state::Phase::LoggedIn)
+            .then(|| Self::Live {
+                owner: state.steam_id,
+                login: state.launch_epoch,
+                connection: state.connection_attempt,
+                country: state.country.trim().to_ascii_uppercase(),
+            })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DiscoveryQueuePublication {
+    Empty,
+    FirstCard(Id),
+}
+
+#[derive(Clone)]
+struct DiscoveryQueueAnchor {
+    visit: u64,
+    scope: Option<DiscoveryQueueScope>,
+    publication: Option<DiscoveryQueuePublication>,
+    reset_pending: bool,
+}
+
+impl DiscoveryQueueAnchor {
+    fn new(
+        visit: u64,
+        scope: Option<DiscoveryQueueScope>,
+        publication: Option<DiscoveryQueuePublication>,
+    ) -> Self {
+        Self { visit, scope, publication, reset_pending: false }
+    }
+
+    fn observe(
+        &mut self,
+        visit: u64,
+        fresh_open: bool,
+        scope: Option<DiscoveryQueueScope>,
+        publication: Option<DiscoveryQueuePublication>,
+    ) -> bool {
+        if self.visit != visit && fresh_open {
+            // A fresh push (e.g. an explicit discovery/N link) offers its own index.
+            *self = Self::new(visit, scope, publication);
+            return false;
+        }
+        self.visit = visit;
+        self.reset_pending |= self.publication.is_some() && self.scope != scope;
+        self.scope = scope;
+        if let Some(publication) = publication {
+            self.reset_pending |= self.publication.is_some_and(|old| old != publication);
+            self.publication = Some(publication);
+            return std::mem::take(&mut self.reset_pending);
+        }
+        // Keep the invalidated anchor through Loading/Error. Changing visit here
+        // would retire the Store's in-flight read just before it can publish.
+        false
+    }
+}
+
+type DiscoveryQueueAnchors = std::collections::BTreeMap<usize, DiscoveryQueueAnchor>;
+
+fn discovery_queue_anchor_key(ctx: &egui::Context) -> Id {
+    Id::new(("bp-discovery-page-anchors", ctx.viewport_id()))
+}
+
+fn observe_discovery_queue_anchor(
+    bp: &BigPicture,
+    ctx: &egui::Context,
+    scope: Option<DiscoveryQueueScope>,
+    publication: Option<DiscoveryQueuePublication>,
+) -> bool {
+    let key = discovery_queue_anchor_key(ctx);
+    let depth = bp.stack.len() - 1;
+    ctx.data_mut(|data| {
+        let mut anchors = data.get_temp::<DiscoveryQueueAnchors>(key).unwrap_or_default();
+        anchors.retain(|&i, _| matches!(bp.stack.get(i), Some(Page::DiscoveryQueue(_))));
+        let reset = match anchors.get_mut(&depth) {
+            Some(anchor) => anchor.observe(bp.page_focus_epoch, bp.slide > 0.0, scope, publication),
+            None => {
+                anchors.insert(depth, DiscoveryQueueAnchor::new(bp.page_focus_epoch, scope, publication));
+                false
+            }
+        };
+        data.insert_temp(key, anchors);
+        reset
+    })
+}
+
+fn reset_discovery_queue_page(bp: &mut BigPicture, now: f64) {
+    let old_key = bp.page_state_key();
+    bp.memory.remove(&old_key);
+    let prefix = format!("{old_key}/");
+    bp.scroll.retain(|key, _| !key.starts_with(&prefix));
+    bp.focus.take_press();
+    bp.replace_top(Page::DiscoveryQueue(0), now);
+}
+
+fn restart_discovery_queue_page(bp: &mut BigPicture, ctx: &egui::Context, now: f64) -> u64 {
+    reset_discovery_queue_page(bp, now);
+    let key = discovery_queue_anchor_key(ctx);
+    let depth = bp.stack.len() - 1;
+    ctx.data_mut(|data| {
+        if let Some(mut anchors) = data.get_temp::<DiscoveryQueueAnchors>(key) {
+            anchors.remove(&depth);
+            data.insert_temp(key, anchors);
+        }
+    });
+    ctx.request_repaint();
+    bp.page_focus_epoch
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum DiscoveryQueueView {
     Unavailable,
@@ -12777,12 +12911,31 @@ fn discovery_queue_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f3
     let mut y = top + 16.0 * s;
     let steam_skin = paint_steam_viewport_bg(ui, f, top);
 
-    let (state, card, entered) = with_store(f.app, f.actions, |st, cx| {
+    let scope = DiscoveryQueueScope::capture(&f.app.state);
+    let (state, publication, card, entered) = with_store(f.app, f.actions, |st, cx| {
         let entered = st.bp_discovery_enter_visit(bp.page_focus_epoch);
         let state = st.bp_discovery_state(cx);
-        (Some(state), st.bp_discovery_card(pos), entered)
+        let first = st.bp_discovery_card(0);
+        let publication = match state.as_ref() {
+            Some(Ok(ids)) if ids.is_empty() => Some(DiscoveryQueuePublication::Empty),
+            // Existing first-card identity includes the Store's queue instance,
+            // but not the transient visit/action lease (or the selected index).
+            Some(Ok(_)) => first.map(|card| {
+                DiscoveryQueuePublication::FirstCard(card.focus_id("bp-dq-page-anchor"))
+            }),
+            _ => None,
+        };
+        let card = if pos == 0 { first } else { st.bp_discovery_card(pos) };
+        (Some(state), publication, card, entered)
     })
-    .unwrap_or((None, None, false));
+    .unwrap_or((None, None, None, false));
+    if observe_discovery_queue_anchor(bp, ui.ctx(), scope, publication) {
+        // Don't render/activate a stale offset or its "queue completed" screen.
+        // A repaint shows the already-published queue on the new first page.
+        reset_discovery_queue_page(bp, f.now);
+        ui.ctx().request_repaint();
+        return y - top + 120.0 * s;
+    }
     let (id, total) = match discovery_queue_view(state, pos) {
         DiscoveryQueueView::Item { id, total } => (id, total),
         DiscoveryQueueView::Error(err) => {
@@ -12838,8 +12991,13 @@ fn discovery_queue_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f3
             bp.preferred = Some(restart_id);
             let (r, hit) = button(bp, ui, f, restart_id, pos2(left, y), 0.0, Some(icons::REFRESH), t!("Start another queue"), Kind::Primary, None);
             if hit.activated {
-                with_store(f.app, f.actions, |st, cx| st.bp_discovery_ask(cx, true));
-                bp.replace_top(Page::DiscoveryQueue(0), f.now);
+                let visit = restart_discovery_queue_page(bp, ui.ctx(), f.now);
+                with_store(f.app, f.actions, |st, cx| {
+                    // Start the explicit rebuild in the new visit, not the one
+                    // the next paint would retire before its reply could land.
+                    st.bp_discovery_enter_visit(visit);
+                    st.bp_discovery_ask(cx, true);
+                });
                 return y - top + 120.0 * s;
             }
             let (_, back_hit) = button(bp, ui, f, Id::unique("bp-dq-done-back"), pos2(r.right() + 20.0 * s, y), 0.0, Some(icons::ARROW_LEFT), t!("Back"), Kind::Secondary, None);
@@ -25420,6 +25578,86 @@ mod store_and_market_bp_tests {
         assert_eq!(discovery_queue_view(Some(Some(Ok(vec![]))), 0), DiscoveryQueueView::Empty);
         assert_eq!(discovery_queue_view(Some(Some(Ok(vec![42]))), 0), DiscoveryQueueView::Item { id: 42, total: 1 });
         assert_eq!(discovery_queue_view(Some(Some(Ok(vec![42]))), 1), DiscoveryQueueView::Completed);
+    }
+
+    #[test]
+    fn discovery_queue_anchor_resets_for_scope_and_publication_changes() {
+        use super::{DiscoveryQueueAnchor, DiscoveryQueuePublication, DiscoveryQueueScope};
+        let live = |owner, login, connection, country: &str| Some(DiscoveryQueueScope::Live {
+            owner, login, connection: Some(connection), country: country.into(),
+        });
+        let original = live(1, 7, 2, "US");
+        let same = Some(DiscoveryQueuePublication::FirstCard(Id::new("original queue")));
+        let replaced = Some(DiscoveryQueuePublication::FirstCard(Id::new("replacement queue")));
+
+        for new_scope in [live(9, 7, 2, "US"), live(1, 8, 2, "US"),
+            live(1, 7, 3, "US"), live(1, 7, 2, "JP"), Some(DiscoveryQueueScope::Demo)]
+        {
+            let mut anchor = DiscoveryQueueAnchor::new(1, original.clone(), same);
+            // Scope invalidation survives Loading without requesting another visit.
+            assert!(!anchor.observe(1, false, new_scope.clone(), None));
+            assert!(anchor.observe(1, false, new_scope.clone(), same));
+            assert!(!anchor.observe(2, false, new_scope, same));
+        }
+        let mut anchor = DiscoveryQueueAnchor::new(1, original.clone(), same);
+        assert!(!anchor.observe(1, false, None, None));
+        assert!(!anchor.observe(1, false, original.clone(), None));
+        assert!(anchor.observe(1, false, original.clone(), same));
+        let mut anchor = DiscoveryQueueAnchor::new(1, original.clone(), same);
+        assert!(anchor.observe(1, false, original.clone(), replaced));
+        assert!(anchor.observe(2, false, original.clone(), Some(DiscoveryQueuePublication::Empty)));
+        // A deliberate fresh deep link is not inherited from the previous visit.
+        // Its first queue is allowed to arrive after starting offline.
+        assert!(!anchor.observe(3, true, None, None));
+        assert!(!anchor.observe(3, false, original, same));
+    }
+
+    #[test]
+    fn discovery_queue_same_back_preserves_but_replacement_retires_exact_anchor() {
+        use super::{DiscoveryQueuePublication, DiscoveryQueueScope,
+            observe_discovery_queue_anchor, open_discovery_store_app, reset_discovery_queue_page,
+            restart_discovery_queue_page};
+        let mut bp = BigPicture::default();
+        let ctx = egui::Context::default();
+        let scope = Some(DiscoveryQueueScope::Demo);
+        let before = Some(DiscoveryQueuePublication::FirstCard(Id::new(("fixture", 1, 42))));
+        let after = Some(DiscoveryQueuePublication::FirstCard(Id::new(("fixture", 2, 42))));
+        let home = Id::new("discovery fixture entry");
+        let details = Id::new("discovery fixture details");
+        bp.active = true;
+        bp.switch_tab(Tab::Store, 1.0, true);
+        bp.focus.current = Some(home);
+        bp.open(Page::DiscoveryQueue(0), 2.0);
+        assert!(!observe_discovery_queue_anchor(&bp, &ctx, scope.clone(), before));
+        bp.replace_top(Page::DiscoveryQueue(2), 3.0);
+        assert!(!observe_discovery_queue_anchor(&bp, &ctx, scope.clone(), before));
+        bp.scroller("page").pos = 250.0;
+        bp.scroller("page").target = 265.0;
+
+        open_discovery_store_app(&mut bp, 42, details, 4.0, || {});
+        bp.back(5.0);
+        assert!(!observe_discovery_queue_anchor(&bp, &ctx, scope.clone(), before));
+        assert_eq!(bp.page(), Page::DiscoveryQueue(2));
+        assert_eq!(bp.focus.current, Some(details));
+        assert_eq!((bp.scroller("page").pos, bp.scroller("page").target), (250.0, 265.0));
+
+        open_discovery_store_app(&mut bp, 42, details, 6.0, || {});
+        bp.back(7.0);
+        assert!(observe_discovery_queue_anchor(&bp, &ctx, scope.clone(), after));
+        reset_discovery_queue_page(&mut bp, 7.0);
+        assert_eq!(bp.page(), Page::DiscoveryQueue(0));
+        assert_eq!(bp.focus.current, None);
+        assert_eq!((bp.scroller("page").pos, bp.scroller("page").target), (0.0, 0.0));
+        assert!(!observe_discovery_queue_anchor(&bp, &ctx, scope.clone(), after));
+        let old_visit = bp.page_focus_epoch;
+        let rebuild_visit = restart_discovery_queue_page(&mut bp, &ctx, 7.5);
+        assert_ne!(rebuild_visit, old_visit);
+        assert_eq!(rebuild_visit, bp.page_focus_epoch);
+        assert!(!observe_discovery_queue_anchor(&bp, &ctx, scope.clone(), None));
+        assert!(!observe_discovery_queue_anchor(&bp, &ctx, scope, before));
+        bp.back(8.0);
+        assert_eq!(bp.page(), Page::Tab(Tab::Store));
+        assert_eq!(bp.focus.current, Some(home));
     }
 
     #[test]
