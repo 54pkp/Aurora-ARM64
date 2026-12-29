@@ -185,9 +185,9 @@ fn steam_achievement_galley(
     painter.layout_job(job)
 }
 
-/// Keep the ordinary Steam card unchanged for a title that fits. If it does
-/// not, extend only this card on the stack's free side, using the actual two
-/// title rows and the shared painter for the badge, tag, description and pose.
+/// Keep ordinary Steam cards unchanged when both lines fit. For an elided
+/// title or description, reuse the shared card, badge and pose and reserve
+/// measured room for up to two lines of each in their own bands.
 fn paint_expanded_steam_achievement(
     painter: &egui::Painter, placement: ToastPlacement,
     spec: &crate::bigpicture::steam_skin_overlay::SteamToastSpec, reduced_motion: bool,
@@ -201,41 +201,69 @@ fn paint_expanded_steam_achievement(
     }
     let (tag, title, subtitle) = spec.resolved_copy();
     let (left, width) = steam_achievement_text_lane(nominal);
-    let font = w::font_bold(15.0);
-    let single = steam_achievement_galley(painter, &title, font.clone(), width, 1);
-    if !single.elided {
+    let title_font = w::font_bold(15.0);
+    let subtitle_font = w::font(12.0);
+    let single_title = steam_achievement_galley(painter, &title, title_font.clone(), width, 1);
+    let single_subtitle = steam_achievement_galley(painter, &subtitle, subtitle_font.clone(), width, 1);
+    if !single_title.elided && !single_subtitle.elided {
         return None;
     }
-    let title = steam_achievement_galley(painter, &title, font, width, 2);
-    if title.rows.len() != 2 {
-        return None;
-    }
+    let expanded = |single: &egui::Galley, text: &str, font| {
+        let galley = single.elided.then(|| steam_achievement_galley(painter, text, font, width, 2))?;
+        (galley.rows.len() == 2).then_some(galley)
+    };
+    let long_title = expanded(&single_title, &title, title_font);
+    let long_subtitle = expanded(&single_subtitle, &subtitle, subtitle_font);
     let tag = steam_achievement_galley(painter, tag, w::font_semibold(11.0), width, 1);
-    let subtitle = steam_achievement_galley(painter, &subtitle, w::font(12.0), width, 1);
-    // Shared bands are centered at 22%, 50%, 78%. Reserve enough measured
-    // height to separate both neighbors without reducing title size.
-    let adjacent_h = tag.size().y.max(subtitle.size().y);
-    let needed_h = ((title.size().y + adjacent_h) * 0.5 + 3.0) / 0.28;
-    let height = needed_h.ceil().max(nominal.height());
-    if height > room {
-        return None;
-    }
+    // If both do not fit the available height, prefer preserving the existing
+    // two-line title. Only paint a second subtitle row when its ink is safe.
+    let (wrapped_title, wrapped_subtitle, height) = [
+        (long_title.as_ref(), long_subtitle.as_ref()),
+        (long_title.as_ref(), None),
+        (None, long_subtitle.as_ref()),
+    ].into_iter().find_map(|(title, subtitle)| {
+        if title.is_none() && subtitle.is_none() {
+            return None;
+        }
+        let title_h = title.unwrap_or(&single_title).size().y;
+        let subtitle_h = subtitle.unwrap_or(&single_subtitle).size().y;
+        // Centers of the shared title/subtitle are at 50%/78%. Leave room
+        // between bands, and below the subtitle, without shrinking any font.
+        let height = (((title_h + tag.size().y.max(subtitle_h)) * 0.5 + 3.0) / 0.28)
+            .max((subtitle_h * 0.5 + 3.0) / 0.22)
+            .ceil()
+            .max(nominal.height());
+        (height <= room).then_some((title, subtitle, height))
+    })?;
     let top = if placement.anchor.y() == Align::Min { nominal.top() } else { nominal.bottom() - height };
     let resting = Rect::from_min_size(egui::pos2(nominal.left(), top), vec2(nominal.width(), height));
     let pose = skin::SteamToastPose::for_frame(painter.ctx(), spec.elapsed_ms, spec.duration_ms, placement.anchor, reduced_motion)?;
     let mut base = spec.clone();
-    if let skin::SteamToastKind::AchievementUnlock { title, .. } = &mut base.kind {
-        title.clear(); // The shared card paints every element except our measured title.
+    if let skin::SteamToastKind::AchievementUnlock { title, description, .. } = &mut base.kind {
+        if wrapped_title.is_some() {
+            title.clear();
+        }
+        if wrapped_subtitle.is_some() {
+            description.clear();
+        }
     }
     if let Some(visible) = skin::paint_steam_toast_at(
         painter, viewport, &base, placement.anchor, reduced_motion, resting,
     ) {
-        let y = resting.center().y - title.size().y * 0.5;
-        let origin = egui::pos2(left + pose.dx, y) - title.rect.min.to_vec2();
-        painter.with_clip_rect(visible).galley(origin, title, skin::COLOR_TEXT_PRIMARY.gamma_multiply(pose.alpha));
+        let clipped = painter.with_clip_rect(visible);
+        for (wrapped, band, color) in [
+            (wrapped_title, 0.50, skin::COLOR_TEXT_PRIMARY),
+            (wrapped_subtitle, 0.78, skin::COLOR_TEXT_SECONDARY),
+        ] {
+            if let Some(galley) = wrapped {
+                let y = resting.top() + band * height - galley.size().y * 0.5;
+                let origin = egui::pos2(left + pose.dx, y) - galley.rect.min.to_vec2();
+                clipped.galley(origin, galley.clone(), color.gamma_multiply(pose.alpha));
+            }
+        }
     }
-    // Reserve this same resting footprint throughout the entry/exit, including
-    // a clipped first frame, so neighboring ordinary HUD cards cannot overlap.
+    // Reserve the full resting footprint during entry and exit, including a
+    // clipped first frame, so neighboring HUD cards cannot overlap.
     Some(resting)
 }
 
@@ -1052,6 +1080,69 @@ mod tests {
                 Shape::Text(t) if t.galley.job.text == icons::TROPHY
                     && reserved.contains_rect(shape.shape.visual_bounding_rect()))),
                 "the fallback badge is painted inside the card without an icon source");
+        }
+    }
+
+    #[test]
+    fn w51_steam_achievement_long_description_has_its_own_safe_band() {
+        use crate::bigpicture::steam_skin_overlay as skin;
+        use egui::{FontDefinitions, FontFamily, Shape};
+
+        let description = "Explore the ancient fortress, recover the hidden map from the highest tower, and return before the gates close for the night.";
+        for (scale, title) in [
+            (1.0_f32, "Fortress"),
+            (1.25, "Fortress"),
+            (1.42, "Fortress"),
+            (1.5, "Une réussite inattendue au-delà des montagnes et des anciennes forteresses"),
+        ] {
+            let ctx = egui::Context::default();
+            let mut fonts = FontDefinitions::default();
+            let mut fallback = fonts.families[&FontFamily::Proportional].clone();
+            let icon_font = "w51-notification-icons";
+            fonts.font_data.insert(icon_font.into(), std::sync::Arc::new(egui::FontData::from_static(
+                include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../crates/ui/assets/Phosphor.ttf")),
+            )));
+            fallback.push(icon_font.into());
+            for family in ["semibold", "bold"] {
+                fonts.families.insert(FontFamily::Name(family.into()), fallback.clone());
+            }
+            ctx.set_fonts(fonts);
+            super::super::sync_overlay_active_skin_ctx(&ctx, true);
+            let theme = Theme::aurora();
+            let mut notices = Notifications::default();
+            notices.start(7);
+            notices.enqueue_stored(7, &[Achievement {
+                name: title.into(), description: description.into(), ..Default::default()
+            }]);
+            let _ = notices.advance(Instant::now(), true);
+            notices.active.as_mut().unwrap().until = Instant::now() + Duration::from_secs(3);
+
+            let screen = Rect::from_min_size(egui::pos2(23.0, 31.0), vec2(400.0, 400.0) / scale);
+            let placement = ToastPlacement::new(screen, Align2::RIGHT_BOTTOM, true);
+            let mut occupied = None;
+            let mut result = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), ..Default::default()
+            }, |ui| {
+                occupied = notices.show_at(ui.ctx(), &theme, placement, true);
+            });
+            result.textures_delta.clear();
+
+            let reserved = occupied.expect("visible achievement footprint");
+            assert!(reserved.height() > skin::TOAST_HEIGHT);
+            assert!(placement.bounds.contains_rect(reserved));
+            let find_text = |copy: &str| result.shapes.iter().find_map(|shape| match &shape.shape {
+                Shape::Text(t) if t.galley.job.text == copy => Some((
+                    shape.shape.visual_bounding_rect(), shape.clip_rect, t.galley.rows.len(),
+                )),
+                _ => None,
+            }).expect("visible achievement text");
+            let (title_ink, _, title_rows) = find_text(title);
+            let (body_ink, clip, body_rows) = find_text(description);
+            assert_eq!(title_rows, if scale == 1.5 { 2 } else { 1 });
+            assert_eq!(body_rows, 2);
+            assert!(title_ink.bottom() <= body_ink.top());
+            assert!(body_ink.is_positive() && clip.expand(0.5).contains_rect(body_ink));
+            assert!(placement.after(Some(reserved)).bounds.bottom() <= reserved.top() - 8.0);
         }
     }
 
