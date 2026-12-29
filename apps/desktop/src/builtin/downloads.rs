@@ -290,6 +290,7 @@ pub(crate) struct NativeThroughputHistory {
     peak: Option<u64>,
     current: Option<(std::time::Instant, u64, u64)>,
     last_link_boundary: Option<std::time::Instant>,
+    last_pause_boundary: Option<std::time::Instant>,
     break_before_next: bool,
     paused: bool,
 }
@@ -333,16 +334,43 @@ impl NativeThroughputHistory {
         Some(now.checked_duration_since(origin)?.as_secs_f64().round() as u64)
     }
 
+    fn precedes_latest(&self, now: std::time::Instant) -> bool {
+        self.last_link_boundary.is_some_and(|boundary| now < boundary)
+            || self.last_pause_boundary.is_some_and(|boundary| now < boundary)
+            || self.current.is_some_and(|(old, _, _)| now < old)
+    }
+
+    fn begin_resume(&mut self, now: std::time::Instant) {
+        // Paused RE-8 can still show the same worker's genuine older history.
+        // Resuming starts a new graph and peak interval, even for that worker.
+        // The policy transition itself does not certify any new I/O.
+        self.origin = None;
+        self.samples.clear();
+        self.peak = None;
+        self.current = None;
+        self.last_pause_boundary = Some(now);
+        self.break_before_next = false;
+        self.paused = false;
+    }
+
     pub(crate) fn record(&mut self, now: std::time::Instant, rates: (u64, u64), paused: bool) {
-        if self.last_link_boundary.is_some_and(|boundary| now < boundary)
-            || self.current.is_some_and(|(old, _, _)| now < old) { return; }
+        if self.precedes_latest(now) { return; }
+        // A raw Download tick may be the first proof of resume; an intervening
+        // Held publication is not guaranteed, including within the same frame.
+        if self.paused && !paused {
+            self.begin_resume(now);
+        } else if paused && !self.paused {
+            self.last_pause_boundary = Some(now);
+        }
         let origin = *self.origin.get_or_insert(now);
         let Some(second) = Self::second(origin, now) else { return };
         if self.samples.back().is_some_and(|old| second < old.second) { return; }
         let (net, disk) = if paused { (0, 0) } else { rates };
         self.paused = paused;
         self.current = Some((now, net, disk));
-        self.peak = Some(self.peak.map_or(net, |old| old.max(net)));
+        if !paused {
+            self.peak = Some(self.peak.map_or(net, |old| old.max(net)));
+        }
         let mut break_before = std::mem::take(&mut self.break_before_next);
         if self.samples.back().is_some_and(|old| old.second == second) {
             // A second is replaced by its newest observation, but a later
@@ -357,8 +385,7 @@ impl NativeThroughputHistory {
     }
 
     fn link_boundary(&mut self, now: std::time::Instant) {
-        if self.last_link_boundary.is_some_and(|boundary| now < boundary)
-            || self.current.is_some_and(|(old, _, _)| now < old) { return; }
+        if self.precedes_latest(now) { return; }
         // Keep only history that the already-admitted worker actually
         // produced. Neither the event itself nor its cached status is a tick.
         self.last_link_boundary = Some(now);
@@ -367,12 +394,11 @@ impl NativeThroughputHistory {
     }
 
     /// The actor may publish a held pause before the ticker's paused bit.
-    /// A resumed old rate is not evidence of resumed I/O; wait for a real
-    /// new event, retaining only the historical bucket(s) already observed.
+    /// Keep aged, same-worker samples while paused, not as the next interval.
     fn pause_boundary(&mut self, now: std::time::Instant, paused: bool) {
-        if paused == self.paused { return; }
+        if paused == self.paused || self.precedes_latest(now) { return; }
         if paused { self.record(now, (0, 0), true); }
-        else { self.paused = false; self.current = None; }
+        else { self.begin_resume(now); }
     }
 
     fn fresh_sample(&self, now: std::time::Instant) -> Option<(std::time::Instant, u64, u64)> {
@@ -383,6 +409,11 @@ impl NativeThroughputHistory {
     }
 
     pub(crate) fn view(&self, now: std::time::Instant, paused: bool) -> NativeThroughputView {
+        if self.paused && !paused {
+            // A newer UI snapshot cannot turn the paused timeline into a
+            // resumed one before either admitted source crosses the boundary.
+            return NativeThroughputView::default();
+        }
         let rates = if paused {
             Some((0, 0)) // current worker's explicitly observed policy
         } else {
@@ -625,10 +656,16 @@ mod capsule_tests {
         assert_eq!((paused.net[4], paused.disk[4]), (0.0, 0.0));
         assert!(paused.net[5..].iter().all(|n| n.is_nan()));
         assert_eq!(paused.rates, Some((0, 0)));
+        assert_eq!(paused.peak, Some(80));
         history.pause_boundary(at(24100), false);
-        assert_eq!(history.view(at(24100), false).rates, None);
-        history.record(at(25000), (80, 25), false);
-        assert_eq!(history.view(at(25000), false).rates, Some((80, 25)));
+        let awaiting = history.view(at(24100), false);
+        assert_eq!((awaiting.rates, awaiting.peak), (None, None));
+        assert!(awaiting.net.is_empty() && awaiting.disk.is_empty());
+        history.record(at(25000), (17, 25), false);
+        let resumed = history.view(at(25000), false);
+        assert_eq!((resumed.rates, resumed.peak), (Some((17, 25)), Some(17)));
+        assert_eq!(resumed.net, vec![17.0]);
+        assert_eq!(resumed.disk.values, vec![25.0]);
         assert_eq!(history.view(at(28000), false).rates, None);
         assert!(history.view(at(146000), false).net.is_empty());
 
@@ -642,6 +679,44 @@ mod capsule_tests {
         evidence.graph.record(at(25000), (80, 25), false);
         evidence.set_scope((7, 4));
         assert_eq!(evidence.graph.view(at(26000), false).rates, None);
+    }
+
+    #[test]
+    fn w52_pause_to_resume_tick_does_not_inherit_the_old_graph_even_in_the_same_bucket() {
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut history = NativeThroughputHistory::default();
+        history.record(at(0), (900, 150), false);
+        history.record(at(220), (1000, 850), true); // a paused tick is only zero
+        let paused = history.view(at(220), true);
+        assert_eq!((paused.rates, paused.peak), (Some((0, 0)), Some(900)));
+        assert_eq!(paused.net, vec![0.0]);
+        assert!(history.view(at(220), false).net.is_empty());
+
+        // The next admitted source may be Download, not a Held event.
+        history.record(at(220), (24, 100), false);
+        history.record(at(219), (2000, 999), false);
+        let resumed = history.view(at(220), false);
+        assert_eq!((resumed.rates, resumed.peak), (Some((24, 100)), Some(24)));
+        assert_eq!(resumed.net, vec![24.0]);
+        assert_eq!(resumed.disk.values, vec![100.0]);
+
+        history.pause_boundary(at(230), true);
+        history.pause_boundary(at(240), false);
+        history.record(at(239), (3000, 999), false); // closed epoch still fences events
+        let awaiting = history.view(at(240), false);
+        assert_eq!((awaiting.rates, awaiting.peak), (None, None));
+        assert!(awaiting.net.is_empty());
+        history.record(at(240), (0, 64), false);
+        let disk_only = history.view(at(240), false);
+        assert_eq!((disk_only.rates, disk_only.peak), (Some((0, 64)), Some(0)));
+        assert_eq!(disk_only.net, vec![0.0]);
+        assert_eq!(disk_only.disk.values, vec![64.0]);
+
+        let mut never_started = NativeThroughputHistory::default();
+        never_started.pause_boundary(at(0), true);
+        assert_eq!(never_started.view(at(0), true).peak, None);
     }
 
     #[test]
