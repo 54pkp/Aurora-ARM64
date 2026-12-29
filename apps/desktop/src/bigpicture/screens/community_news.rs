@@ -18,7 +18,8 @@ pub(crate) enum View {
     Headlines(AppId),
     // Freeze the selected text once. A late cache replacement must not
     // replace the article under the reader or cause a reparse per frame.
-    Article { app: AppId, gid: u64, title: Arc<str>, text: Arc<str>, alternate: Option<Arc<str>>, revealed: bool,
+    // The inactive title/body are a pair from this same frozen snapshot.
+    Article { app: AppId, gid: u64, title: Arc<str>, text: Arc<str>, alternate: Option<(Arc<str>, Arc<str>)>, revealed: bool,
         login: u64, news_scope: u64, language: Arc<str> },
 }
 
@@ -43,16 +44,26 @@ impl View {
     }
 
     fn article(app: AppId, gid: u64, news: &News, login: u64, news_scope: u64, language: &str) -> Self {
+        let (hidden_title, shown_title) = article_title_versions(&news.title, true);
+        let title: Arc<str> = hidden_title.into();
         let doc = rich::parse(bounded(&news.contents, 32 * 1024));
-        let (text, spoilers) = body(&doc.blocks, &doc.links, false);
-        let alternate = spoilers.then(|| Arc::from(body(&doc.blocks, &doc.links, true).0));
-        Self::Article { app, gid, title: article_title(&news.title).into(), text: text.into(), alternate, revealed: false,
+        let (hidden_text, body_spoilers) = body(&doc.blocks, &doc.links, false);
+        let text: Arc<str> = hidden_text.into();
+        // The existing alternate.is_some() footer and A action cover spoilers
+        // in either section. Share the unchanged section rather than reparse
+        // the source on toggle; both sections always switch together.
+        let alternate = (shown_title.is_some() || body_spoilers).then(|| (
+            shown_title.map(Arc::from).unwrap_or_else(|| title.clone()),
+            if body_spoilers { body(&doc.blocks, &doc.links, true).0.into() } else { text.clone() },
+        ));
+        Self::Article { app, gid, title, text, alternate, revealed: false,
             login, news_scope, language: language.into() }
     }
 
     pub(crate) fn toggle(&mut self) {
-        if let Self::Article { text, alternate: Some(other), revealed, .. } = self {
-            std::mem::swap(text, other);
+        if let Self::Article { title, text, alternate: Some((other_title, other_text)), revealed, .. } = self {
+            std::mem::swap(title, other_title);
+            std::mem::swap(text, other_text);
             *revealed = !*revealed;
         }
     }
@@ -264,13 +275,24 @@ fn region_denied(cached: Option<&Result<Vec<News>, String>>) -> bool {
 }
 
 fn article_title(raw: &str) -> String {
+    // The headline list always projects the concealed title, regardless of
+    // any reader state. It does not even construct a revealed version.
+    article_title_versions(raw, false).0
+}
+
+fn article_title_versions(raw: &str, prepare_reveal: bool) -> (String, Option<String>) {
     let src = bounded(raw, 1024);
     // The full reader scrolls. A row-preview character limit must not
     // discard the end of the actual article title.
     if !src.contains(['<', '[']) {
-        return clean_article_heading(src);
+        return (clean_article_heading(src), None);
     }
-    clean_article_heading(&body(&rich::parse(src).blocks, &[], false).0)
+    let doc = rich::parse(src);
+    // Headings remain plain text without link destinations, as before.
+    let (hidden, spoilers) = body(&doc.blocks, &[], false);
+    let revealed = (prepare_reveal && spoilers)
+        .then(|| clean_article_heading(&body(&doc.blocks, &[], true).0));
+    (clean_article_heading(&hidden), revealed)
 }
 
 fn safe_body_char(c: char) -> bool {
@@ -1732,7 +1754,7 @@ mod tests {
         let (article, hidden) = body(&blocks, &[], false);
         assert!(hidden);
         let mut view = View::Article { app: 12, gid: 99, login: 1, news_scope: 2, language: "english".into(), title: "a".into(), text: article.clone().into(),
-            alternate: Some(body(&blocks, &[], true).0.into()), revealed: false };
+            alternate: Some(("a".into(), body(&blocks, &[], true).0.into())), revealed: false };
         let anchor = view.key();
         view.toggle();
         assert_eq!(view.key(), anchor);
@@ -1743,6 +1765,148 @@ mod tests {
         assert!(article.contains(&"界".repeat(550)));
         assert_eq!(article.matches(t!("Spoiler")).count(), 1);
         assert!(!article.contains("private") && !article.contains("hidden") && !article.contains("target"));
+    }
+
+    #[test]
+    fn w52_news_title_only_spoiler_enables_existing_toggle_and_keeps_list_concealed() {
+        let news = News {
+            title: "Update [spoiler]Title secret[/spoiler] End".into(),
+            contents: "Public body".into(),
+            ..Default::default()
+        };
+        let hidden = format!("Update [{}] End", t!("Spoiler"));
+        let mut view = View::article(12, 99, &news, 1, 2, "english");
+        let View::Article { title, text, alternate: Some((shown_title, shown_body)), revealed: false, .. } = &view else { panic!() };
+        assert_eq!(title.as_ref(), hidden.as_str());
+        assert_eq!(shown_title.as_ref(), "Update Title secret End");
+        assert_eq!(text.as_ref(), "Public body");
+        assert!(Arc::ptr_eq(text, shown_body));
+        let key = view.key();
+        view.toggle();
+        assert!(matches!(&view, View::Article { title, text, revealed: true, .. }
+            if title.as_ref() == "Update Title secret End" && text.as_ref() == "Public body"));
+        assert_eq!(view.key(), key);
+        assert_eq!(sanitize_title(&article_title(&news.title)), sanitize_title(&hidden));
+        assert!(!sanitize_title(&article_title(&news.title)).contains("Title secret"));
+    }
+
+    #[test]
+    fn w52_news_body_only_spoiler_keeps_title_and_toggles_body() {
+        let news = News {
+            title: "[b]Public heading[/b]".into(),
+            contents: "Patch [spoiler]Body secret[/spoiler] Tail".into(),
+            ..Default::default()
+        };
+        let hidden = format!("Patch [{}] Tail", t!("Spoiler"));
+        let mut view = View::article(12, 99, &news, 1, 2, "english");
+        let View::Article { title, text, alternate: Some((shown_title, shown_body)), revealed: false, .. } = &view else { panic!() };
+        assert_eq!(title.as_ref(), "Public heading");
+        assert!(Arc::ptr_eq(title, shown_title));
+        assert_eq!(text.as_ref(), hidden.as_str());
+        assert_eq!(shown_body.as_ref(), "Patch Body secret Tail");
+        view.toggle();
+        assert!(matches!(&view, View::Article { title, text, revealed: true, .. }
+            if title.as_ref() == "Public heading" && text.as_ref() == "Patch Body secret Tail"));
+    }
+
+    #[test]
+    fn w52_news_title_and_body_reveal_as_one_frozen_article() {
+        let mut news = News {
+            title: "Start [spoiler]Title secret[/spoiler] End".into(),
+            contents: "Start [spoiler]Body secret[/spoiler] Tail".into(),
+            ..Default::default()
+        };
+        let mut view = View::article(12, 99, &news, 3, 4, "english");
+        let hidden_title = format!("Start [{}] End", t!("Spoiler"));
+        let hidden_body = format!("Start [{}] Tail", t!("Spoiler"));
+        assert!(matches!(&view, View::Article { title, text, alternate: Some(_), revealed: false, .. }
+            if title.as_ref() == hidden_title.as_str() && text.as_ref() == hidden_body.as_str()));
+        // Both variants belong to the opened receipt, not a later cache value.
+        news.title = "Replacement heading".into();
+        news.contents = "Replacement body".into();
+        view.toggle();
+        assert!(matches!(&view, View::Article { app: 12, gid: 99, login: 3, news_scope: 4, language, title, text, revealed: true, .. }
+            if language.as_ref() == "english" && title.as_ref() == "Start Title secret End" &&
+                text.as_ref() == "Start Body secret Tail"));
+        view.toggle();
+        assert!(matches!(&view, View::Article { title, text, revealed: false, .. }
+            if title.as_ref() == hidden_title.as_str() && text.as_ref() == hidden_body.as_str()));
+    }
+
+    #[test]
+    fn w52_news_rehide_restores_exact_pair_and_return_opener() {
+        let news = News {
+            title: "[spoiler]Secret heading[/spoiler]".into(),
+            contents: "[spoiler]Secret body[/spoiler]".into(),
+            ..Default::default()
+        };
+        let hidden = View::article(12, 99, &news, 1, 2, "english");
+        let mut view = hidden.clone();
+        view.toggle();
+        assert_ne!(view, hidden);
+        view.toggle();
+        assert_eq!(view, hidden);
+        view.toggle();
+        let mut bp = BigPicture::default();
+        let list = Page::CommunityNews(7, View::Headlines(12));
+        bp.open(list.clone(), 1.0);
+        let opener = post_row_id(7, 12, 99);
+        bp.focus.current = Some(opener);
+        bp.scroller("page").pos = 180.0;
+        bp.open(Page::CommunityNews(7, view), 2.0);
+        bp.back(3.0);
+        assert_eq!(bp.page(), list);
+        assert_eq!(bp.focus.current, Some(opener));
+        assert_eq!(bp.scroller("page").pos, 180.0);
+        assert_eq!(View::article(12, 99, &news, 1, 2, "english"), hidden);
+        // A plain article has no alternate, so A remains a no-op.
+        let ordinary = View::article(12, 100, &News { title: "Public".into(),
+            contents: "Public body".into(), ..Default::default() }, 1, 2, "english");
+        assert!(matches!(&ordinary, View::Article { alternate: None, revealed: false, .. }));
+        let mut ordinary_toggled = ordinary.clone();
+        ordinary_toggled.toggle();
+        assert_eq!(ordinary_toggled, ordinary);
+    }
+
+    #[test]
+    fn w52_news_title_only_reveal_preserves_same_body_at_settled_end() {
+        let news = News {
+            title: format!("[spoiler]{}[/spoiler]", "Long headline ".repeat(25)),
+            contents: "Readable article body ".repeat(100) + "Final line",
+            ..Default::default()
+        };
+        let mut article = View::article(12, 99, &news, 1, 2, "english");
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 400.0));
+        let mut exercised = false;
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let scope = Id::new(article.key());
+            let draw = |view: &View, frame| {
+                let View::Article { title, text, .. } = view else { panic!() };
+                let title_g = reader_galley(ui.painter(), title.as_ref(), egui::FontId::proportional(30.0), Color32::WHITE, 250.0);
+                let body_g = reader_galley(ui.painter(), text.as_ref(), egui::FontId::proportional(20.0), Color32::WHITE, 250.0);
+                let mut flow = ArticleFlow::new(scope, frame);
+                let body_start = title_g.size().y + 24.0;
+                let height = body_start + body_g.size().y + 36.0;
+                flow.text(scope.with("title"), 0.0, title_g);
+                flow.text(scope.with("body"), body_start, body_g);
+                flow.set_view_end(height, 320.0);
+                flow
+            };
+            let old = draw(&article, 1);
+            article.toggle();
+            let revealed = draw(&article, 2);
+            let old_end = old.scroll_end.unwrap();
+            let shown_end = revealed.scroll_end.unwrap();
+            assert!(old_end > 0.0 && shown_end > old_end);
+            assert_eq!(revealed.reflow_scroll(&old, old_end, old_end), Some((shown_end, shown_end)));
+            article.toggle();
+            let hidden = draw(&article, 3);
+            assert_eq!(hidden.reflow_scroll(&revealed, shown_end, shown_end), Some((old_end, old_end)));
+            exercised = true;
+        });
+        out.textures_delta.clear();
+        assert!(exercised);
     }
 
     #[test]
