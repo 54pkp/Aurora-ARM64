@@ -3496,9 +3496,23 @@ mod popup_policy_tests {
         }));
         let old = model::Notification { id: 21, kind: 5, ..Default::default() };
         let fresh = model::Notification { id: 22, kind: 5, ..Default::default() };
+        // w32_group_fixture already owns a real online, nonzero login epoch.
+        // The authenticated reducer now rejects legacy unstamped snapshots
+        // for that scope. Use the actor's live-ticket, ordered snapshot form.
+        let ticket = std::sync::Arc::new(());
+        let snapshot = |owner, login_epoch, refresh, items: Vec<model::Notification>| {
+            client::Event::NotificationSnapshot {
+                owner, login_epoch, refresh, ticket: std::sync::Arc::downgrade(&ticket),
+                data: model::Notifications { unread: items.len() as u32, items, ..Default::default() },
+            }
+        };
         state.apply(&client::Event::Notifications(model::Notifications {
             unread: 1, items: vec![old.clone()], ..Default::default()
         }));
+        assert!(!state.has_notification(old.id), "legacy payload cannot replace the authenticated inbox");
+        state.apply(&snapshot(7, 1, 1, vec![old.clone()]));
+        assert!(state.has_notification(old.id), "first genuine inbox snapshot must be installed");
+        assert!(!state.has_notification(fresh.id));
         let arrive = [old, fresh];
         let before_start = compute(&state, false);
         assert!(before_start.allows(voice) && before_start.achievements);
@@ -3510,7 +3524,11 @@ mod popup_policy_tests {
         let started = compute(&state, true);
         assert!(!started.steam && !started.allows(voice) && !started.achievements);
         let paused = w32_group_message(8, 10, 10, 1);
+        let before_group = super::group_message_count(&state, &paused).expect("joined readable current room");
         assert!(!w32_consume_group(&mut state, &paused, started, false, false));
+        let suppressed = super::group_message_count(&state, &paused).expect("same current room");
+        assert_eq!(suppressed.scope, before_group.scope);
+        assert_eq!(suppressed.count, before_group.count + 1, "DND suppresses the popup, not insertion");
         assert!(super::unseen_notification_previews(&arrive, &state, started, &[], 0.0).next().is_none());
         state.apply(&client::Event::GameStopped { app_id: 99 });
         assert!(state.playing.is_some());
@@ -3524,13 +3542,21 @@ mod popup_policy_tests {
         assert!(stopped.steam && stopped.allows(voice) && stopped.achievements);
         assert!(!w32_consume_group(&mut state, &paused, stopped, false, false),
             "DND-suppressed insertion cannot be replayed on game exit");
+        assert_eq!(super::group_message_count(&state, &paused), Some(suppressed));
         assert!(w32_consume_group(&mut state, &w32_group_message(8, 10, 11, 1), stopped, false, false));
+        // A foreign owner, old epoch or repeated refresh is not new inbox
+        // history and cannot prematurely make the new arrival look seen.
+        for stale in [snapshot(8, 1, 2, arrive.to_vec()), snapshot(7, 99, 2, arrive.to_vec()),
+            snapshot(7, 1, 1, arrive.to_vec())] {
+            state.apply(&stale);
+            assert!(state.has_notification(21));
+            assert!(!state.has_notification(22));
+        }
         assert_eq!(super::unseen_notification_previews(&arrive, &state, stopped, &[], 0.0)
             .map(|n| n.id).collect::<Vec<_>>(), [22]);
         // Once the inbox updates, the very same arrived record isn't unseen.
-        state.apply(&client::Event::Notifications(model::Notifications {
-            unread: 2, items: arrive.to_vec(), ..Default::default()
-        }));
+        state.apply(&snapshot(7, 1, 2, arrive.to_vec()));
+        assert!(state.has_notification(21) && state.has_notification(22));
         assert!(super::unseen_notification_previews(&arrive, &state, stopped, &[], 0.0).next().is_none());
         state.apply(&client::Event::GameStarted { app_id: 8 });
         let restarted = compute(&state, false);
