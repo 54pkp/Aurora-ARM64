@@ -4511,6 +4511,11 @@ fn draw_capsule_grid(
     // changes the card's input rectangle, focus clock or 550 ms capsule settle.
     let ready = material.as_ref().map(|(_, unit, _, owner, glow, rect)| (*owner, glow.id(), *rect, *unit));
     paint_ready_library_glow(ui.painter(), ready, input.now, input.motion.is_some() && !input.reduced_motion);
+    // Source evidence is borrowed once from the current album grid's actual
+    // near-screen registration. Use input.shelf (not layout_shelf) so narrow
+    // or searched albums keep their real disk route. Both paint passes share
+    // this index; ordinary game/collection paint never builds one.
+    let album_index=album_index_for_visible(input.shelf,&model.games,visible_cells.iter().map(|(i,_,_)|*i));
     // Pass 1: Paint ALL unfocused `2:3` capsules first.
     let mut focused_entry: Option<usize> = None;
     for (entry_idx, &(item_idx, rect, ref hit)) in visible_cells.iter().enumerate() {
@@ -4521,7 +4526,7 @@ fn draw_capsule_grid(
         let item = &model.games[item_idx];
         let spread = backdrop.for_card(rect, clip);
         let shown = paint_shelf_or_capsule(
-            input.shelf, input.game_art, ui, rect, rect, item, hit,
+            input.shelf, album_index.as_ref(), input.game_art, ui, rect, rect, item, hit,
             LibraryPosterPaint {
                 spread, quiet_portrait_edge: quiet_portrait_edge && !item.soundtrack,
             },
@@ -4594,7 +4599,7 @@ fn draw_capsule_grid(
                 inside_pixel_cover_input(resting, clip, hit.glow, reduced_motion, ppp)
             } else { resting };
             paint_shelf_or_capsule(
-                input.shelf, input.game_art, ui, resting, rect, item, hit,
+                input.shelf, album_index.as_ref(), input.game_art, ui, resting, rect, item, hit,
                 LibraryPosterPaint {
                     spread, quiet_portrait_edge: quiet_portrait_edge && !item.soundtrack,
                 },
@@ -5069,15 +5074,22 @@ struct LibraryPosterPaint {
     quiet_portrait_edge: bool,
 }
 
+fn album_index_for_visible<'a>(scene:Option<gap15::Reference<'a>>,games:&[LibraryCapsuleItem],
+    visible:impl IntoIterator<Item=usize>)->Option<gap15::AlbumInstallIndex<'a>>{
+    let scene=scene.filter(|r|r.grid.album)?;
+    Some(gap15::AlbumInstallIndex::for_grid(scene,visible.into_iter().filter_map(|index|
+        games.get(index).filter(|item|item.soundtrack).map(|item|item.app_id))))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_shelf_or_capsule(
-    scene: Option<gap15::Reference<'_>>, game_art: Option<gap15::PortraitArt<'_>>, ui: &Ui,
+    scene: Option<gap15::Reference<'_>>, album_index:Option<&gap15::AlbumInstallIndex<'_>>, game_art: Option<gap15::PortraitArt<'_>>, ui: &Ui,
     base_rect: Rect, paint_rect: Rect, item: &LibraryCapsuleItem, hit: &Hit,
     poster: LibraryPosterPaint, style: SpCapsuleStyle, s: f32, idle: bool,
     portrait_lookup: Option<&gap15::CardArtLookup>,
 ) -> Rect {
     if let Some(scene) = scene.filter(|r| r.grid.album && item.soundtrack) {
-        let lookup = gap15::album_cover_lookup(ui, scene, item.app_id, base_rect);
+        let lookup = gap15::album_cover_lookup(ui, scene, album_index, item.app_id, base_rect);
         let urls: Vec<&str> = lookup.urls.iter().map(String::as_str).collect();
         let account = game_art.map_or(0, |(_, _, acc)| acc);
         let meta = primitives::CapsuleCoverMeta {
@@ -12240,6 +12252,28 @@ mod tests {
             }
         });
         out.textures_delta.clear();
+    }
+
+    #[test]
+    fn w52_album_install_index_only_current_visible_soundtracks_not_ordinary_grid(){
+        let rt=tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let model=sample_model(LibraryTab::Soundtracks);
+        let proto=model.games[0].clone();
+        let games=vec![
+            LibraryCapsuleItem{app_id:44,soundtrack:true,..proto.clone()},
+            LibraryCapsuleItem{app_id:55,soundtrack:true,..proto.clone()},
+            LibraryCapsuleItem{app_id:77,soundtrack:false,..proto.clone()},
+            LibraryCapsuleItem{app_id:88,soundtrack:true,..proto},
+        ];
+        let grid=gap15::Gallery::fit(1920.,1.,true).unwrap();
+        let scene=gap15::Reference{grid,steam_root:std::path::Path::new("synthetic"),runtime:rt.handle(),installed:&[]};
+        let index=album_index_for_visible(Some(scene),&games,[0,1,2,0]).unwrap();
+        assert_eq!(index.indexed_ids(),vec![44,55],"exclude ordinary, duplicate, and offscreen rows");
+        let ordinary=gap15::Reference{grid:gap15::Gallery::fit(1920.,1.,false).unwrap(),..scene};
+        let inspected=std::cell::Cell::new(0);
+        assert!(album_index_for_visible(Some(ordinary),&games,[0,1].into_iter().inspect(|_|inspected.set(inspected.get()+1))).is_none());
+        assert!(album_index_for_visible(None,&games,[0,1].into_iter().inspect(|_|inspected.set(inspected.get()+1))).is_none());
+        assert_eq!(inspected.get(),0,"ordinary gallery must not build or enumerate needed album IDs");
     }
 
     #[test]

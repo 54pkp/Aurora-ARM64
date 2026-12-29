@@ -1098,8 +1098,12 @@ pub(in super::super) fn hero_urls(
     Vec::new()
 }
 
-// No raw installed or cache path enters the loader URI. This source key
-// retires a changed same-App install witness, not just a changed AppID.
+// No raw installed or cache path enters the loader URI. Keep the original
+// same-App witness order and fingerprint exactly, including an empty bucket.
+fn album_key_from_witness(root:&Path,app:model::AppId,lang:&str,witness:u64)->Id {
+    Id::new(("aurora-library-album-source",root,app,lang,witness))
+}
+#[cfg(test)]
 fn album_source_key(root: &Path, app: model::AppId, lang: &str, installs: &[model::InstalledGame]) -> Id {
     use std::hash::{Hash,Hasher};
     let mut witness = std::collections::hash_map::DefaultHasher::new();
@@ -1107,7 +1111,68 @@ fn album_source_key(root: &Path, app: model::AppId, lang: &str, installs: &[mode
         row.library.hash(&mut witness);
         row.install_dir.hash(&mut witness);
     }
-    Id::new(("aurora-library-album-source",root,app,lang,witness.finish()))
+    album_key_from_witness(root,app,lang,witness.finish())
+}
+
+#[derive(Default)]
+struct AlbumInstallBucket<'a> {
+    rows:Vec<&'a model::InstalledGame>,
+    witness:std::collections::hash_map::DefaultHasher,
+}
+impl AlbumInstallBucket<'_> {
+    fn key(&self,root:&Path,app:model::AppId,lang:&str)->Id{
+        use std::hash::Hasher;
+        album_key_from_witness(root,app,lang,self.witness.finish())
+    }
+    // Only the admitted worker may take owned copies. The grid itself retains
+    // no owned installation records, and a hot/negative hit never clones.
+    fn owned_rows(&self)->Vec<model::InstalledGame>{
+        self.rows.iter().map(|&row|(*row).clone()).collect()
+    }
+}
+
+/// Borrowed only for one actual album grid paint; never in egui data, a
+/// worker, or another frame. Needed IDs without installs get a real empty
+/// bucket. Unrequested IDs are not permission to run a new disk worker.
+pub(super) struct AlbumInstallIndex<'a> {
+    root:&'a Path,
+    source:&'a [model::InstalledGame],
+    language:&'static str,
+    buckets:std::collections::HashMap<model::AppId,AlbumInstallBucket<'a>>,
+}
+impl<'a> AlbumInstallIndex<'a> {
+    pub(super) fn for_grid(scene:Reference<'a>,needed:impl IntoIterator<Item=model::AppId>)->Self{
+        Self::build(scene,steam_artwork_language(),needed,||{})
+    }
+    fn build(scene:Reference<'a>,language:&'static str,needed:impl IntoIterator<Item=model::AppId>,
+        mut visited:impl FnMut())->Self {
+        use std::hash::Hash;
+        let mut buckets:std::collections::HashMap<_,AlbumInstallBucket<'a>>=needed.into_iter()
+            .map(|app|(app,AlbumInstallBucket::default())).collect();
+        // Exactly one pass, in original install table order, irrespective of
+        // duplicate visible cards or a hot artwork cache. No scan if no cards.
+        if !buckets.is_empty(){
+            for row in scene.installed {
+                visited();
+                if let Some(bucket)=buckets.get_mut(&row.app_id){
+                    row.library.hash(&mut bucket.witness);
+                    row.install_dir.hash(&mut bucket.witness);
+                    bucket.rows.push(row);
+                }
+            }
+        }
+        Self{root:scene.steam_root,source:scene.installed,language,buckets}
+    }
+    fn bucket(&self,scene:Reference<'_>,app:model::AppId)->Option<&AlbumInstallBucket<'a>> {
+        if !scene.grid.album || self.root!=scene.steam_root || !std::ptr::eq(self.source,scene.installed)
+            || self.language!=steam_artwork_language(){return None;}
+        self.buckets.get(&app)
+    }
+    #[cfg(test)]
+    pub(super) fn indexed_ids(&self)->Vec<model::AppId>{
+        let mut ids:Vec<_>=self.buckets.keys().copied().collect();
+        ids.sort_unstable();ids
+    }
 }
 
 fn complete_album_source(loader: &LocalGameArtBytes, key: Id, ticket: u64, now: Instant,
@@ -1125,12 +1190,21 @@ fn complete_album_source(loader: &LocalGameArtBytes, key: Id, ticket: u64, now: 
 pub(super) fn album_cover_lookup(
     ui: &Ui,
     scene: Reference<'_>,
+    index: Option<&AlbumInstallIndex<'_>>,
     id: model::AppId,
     rect: Rect,
 ) -> CardArtLookup {
     let (root, runtime): ArtRoot<'_> = (scene.steam_root, scene.runtime);
     let lang = steam_artwork_language();
-    let source = album_source_key(root,id,lang,scene.installed);
+    let Some(bucket)=index.and_then(|index|index.bucket(scene,id))else{
+        // Missing the current grid index is unknown, not an empty installation
+        // witness. In particular never reuse the previous card's cached source.
+        let source=Id::new(("aurora-library-album-unindexed",root,id,lang));
+        return if !scene.grid.album || !root.is_absolute() || id==0 {
+            CardArtLookup::checked(source,Vec::new())
+        }else{CardArtLookup::waiting(source)};
+    };
+    let source = bucket.key(root,id,lang);
     if !scene.grid.album || !root.is_absolute() || id == 0 {
         return CardArtLookup::checked(source, Vec::new());
     }
@@ -1164,7 +1238,7 @@ pub(super) fn album_cover_lookup(
     };
     let Some(ticket)=loader.3.begin(key,Instant::now()) else{return CardArtLookup::waiting(source);};
     let root = root.to_owned();
-    let installs: Vec<_> = scene.installed.iter().filter(|g| g.app_id == id).cloned().collect();
+    let installs = bucket.owned_rows();
     let ctx = ui.ctx().clone();
     runtime.spawn_blocking(move || {
         let bytes = read_album_source(&root,id,&installs,lang);
@@ -1177,6 +1251,99 @@ pub(super) fn album_cover_lookup(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn w52_album_install_index_single_scan_order_empty_move_and_locale(){
+        use super::*;
+        use std::cell::Cell;
+        let rt=tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let grid=Gallery::fit(1920.,1.,true).unwrap();
+        let root=Path::new("synthetic-root");
+        let rows:Vec<_>=(0..5000u32).map(|i|model::InstalledGame{
+            app_id:if i%263==0{44}else{100+i%997},
+            name:format!("synthetic {i}"),
+            install_dir:std::path::PathBuf::from(format!("library-{}/steamapps/music/album-{i}",i%3)),
+            library:std::path::PathBuf::from(format!("library-{}",i%3)),
+            size_on_disk:0,last_updated:None,last_update_bytes:None,last_played:None,playtime_minutes:None,
+            state:model::InstallState::Installed
+        }).collect();
+        let scene=Reference{grid,steam_root:root,installed:&rows,runtime:rt.handle()};
+        let visits=Cell::new(0usize);
+        let needed=[44,100,101,1099,44,100,1099];
+        let lang=steam_artwork_language();
+        let index=AlbumInstallIndex::build(scene,lang,needed,||visits.set(visits.get()+1));
+        assert_eq!(visits.get(),5000,"one scan of actual supplied installation rows");
+        assert_eq!(index.indexed_ids(),vec![44,100,101,1099]);
+        assert!(index.buckets[&1099].rows.is_empty(),"confirmed no current copy is an explicit empty bucket");
+        assert!(!index.buckets.contains_key(&999),"never copy unneeded AppIds");
+        let original:Vec<_>=rows.iter().filter(|r|r.app_id==44).collect();
+        let bucket=index.bucket(scene,44).unwrap();
+        assert_eq!(bucket.rows.len(),original.len());assert!(bucket.rows.len()>1);
+        assert!(bucket.rows.iter().zip(&original).all(|(&current,&prior)|std::ptr::eq(current,prior)),
+            "all same-App copies retained, original order, borrowed not cloned");
+        let worker=bucket.owned_rows();
+        assert_eq!(worker.len(),original.len());
+        for (cloned,prior) in worker.iter().zip(original){assert_eq!(cloned.install_dir,prior.install_dir);assert_eq!(cloned.library,prior.library);}
+        // Duplicate visible cards and both paint passes use prehashed same-App witnesses.
+        let visible=[44,100,101,1099];
+        for _ in 0..24{
+            for id in visible{
+                let current=index.bucket(scene,id).unwrap();
+                assert_eq!(current.key(root,id,lang),album_source_key(root,id,lang,&rows));
+            }
+        }
+        assert_eq!(visits.get(),5000,"zero additional full-table scan at repeated lookup");
+        assert!(index.bucket(scene,999).is_none(),"unindexed differs from confirmed absent");
+        let mut changed=rows.clone();
+        changed[0].install_dir=std::path::PathBuf::from("other-library/steamapps/music/moved");
+        let next_scene=Reference{installed:&changed,..scene};
+        assert!(index.bucket(next_scene,44).is_none(),"never reuse a prior grid/snapshot");
+        let next_visits=Cell::new(0usize);
+        let next=AlbumInstallIndex::build(next_scene,lang,[44],||next_visits.set(next_visits.get()+1));
+        assert_eq!(next_visits.get(),5000);
+        assert_ne!(next.bucket(next_scene,44).unwrap().key(root,44,lang),bucket.key(root,44,lang));
+        let removed:Vec<_>=rows.iter().filter(|r|r.app_id!=44).cloned().collect();
+        let removed_scene=Reference{installed:&removed,..scene};
+        let removed=AlbumInstallIndex::build(removed_scene,lang,[44],||{});
+        let empty=removed.bucket(removed_scene,44).unwrap();
+        assert!(empty.rows.is_empty());
+        assert_eq!(empty.key(root,44,lang),album_source_key(root,44,lang,&[]));
+        assert_ne!(empty.key(root,44,lang),bucket.key(root,44,lang));
+        let lang2=if lang=="english"{"french"}else{"english"};
+        let changed_language=AlbumInstallIndex::build(scene,lang2,[44],||{});
+        assert_ne!(changed_language.buckets[&44].key(root,44,lang2),bucket.key(root,44,lang));
+        assert!(changed_language.bucket(scene,44).is_none());
+        let other_root=Path::new("synthetic-other-root");
+        assert!(index.bucket(Reference{steam_root:other_root,..scene},44).is_none());
+        assert_ne!(bucket.key(other_root,44,lang),bucket.key(root,44,lang));
+        let no_cards=Cell::new(0);
+        let none=AlbumInstallIndex::build(scene,lang,[],||no_cards.set(no_cards.get()+1));
+        assert_eq!(no_cards.get(),0);assert!(none.buckets.is_empty());
+    }
+
+    #[test]
+    fn w52_album_install_index_unrequested_or_clipped_never_admits_worker(){
+        use super::*;
+        let temp=tempfile::tempdir().unwrap();
+        let rt=tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let grid=Gallery::fit(1920.,1.,true).unwrap();
+        let scene=Reference{grid,steam_root:temp.path(),installed:&[],runtime:rt.handle()};
+        let index=AlbumInstallIndex::for_grid(scene,[44]);
+        let ctx=egui::Context::default();
+        let mut output=ctx.run_ui(Default::default(),|ui|{
+            let rect=ui.clip_rect();
+            let missing=album_cover_lookup(ui,scene,Some(&index),45,rect);
+            assert!(missing.pending.is_pending() && missing.urls.is_empty());
+            let clipped=Rect::from_min_size(rect.max+egui::vec2(100.,100.),egui::vec2(20.,20.));
+            let known=album_cover_lookup(ui,scene,Some(&index),44,clipped);
+            assert!(known.pending.is_pending() && known.urls.is_empty());
+            assert_ne!(missing.pending.source(),known.pending.source());
+            assert_eq!(known.pending.source(),album_source_key(temp.path(),44,steam_artwork_language(),&[]));
+            assert!(ui.data(|d|d.get_temp::<Arc<LocalGameArtBytes>>(Id::new("steam-local-game-art-loader"))).is_none(),
+                "no loader, permit, clone or worker before valid current visible lookup");
+        });
+        output.textures_delta.clear();
+    }
+
     #[test]
     fn w52_album_verified_bytes_load_ready_then_refetch_after_both_evictions() {
         use super::*;
@@ -1202,7 +1369,9 @@ mod tests {
             let (mut lookup,mut loader) = (None,None);
             let mut output = ctx.run_ui(Default::default(),|ui|{
                 let rect=Rect::from_min_size(ui.clip_rect().min,egui::vec2(200.,200.));
-                lookup=Some(album_cover_lookup(ui,Reference{grid,steam_root:root,installed:&[],runtime:rt.handle()},44,rect));
+                let scene=Reference{grid,steam_root:root,installed:&[],runtime:rt.handle()};
+                let index=AlbumInstallIndex::for_grid(scene,[44]);
+                lookup=Some(album_cover_lookup(ui,scene,Some(&index),44,rect));
                 loader=Some(local_game_art_loader(ui));
             });
             output.textures_delta.clear();
@@ -1246,6 +1415,13 @@ mod tests {
             }
         };
         texture_ready(&uri);
+        let admitted=loader.3.0.lock().next;
+        for _ in 0..8{
+            let (hit,again)=frame_lookup();
+            assert_eq!(hit.urls,vec![uri.clone()]);
+            assert!(!hit.pending.is_pending());
+            assert_eq!(again.3.0.lock().next,admitted,"hot exact album never starts another worker");
+        }
         loader.0.lock().clear(); // Evict compressed bytes only.
         assert_eq!(frame_lookup().0.urls,vec![uri.clone()],"resident texture remains valid");
         ctx.forget_image(&uri); // Then evict the actual texture/decoder state.
