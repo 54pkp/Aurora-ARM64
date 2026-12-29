@@ -327,6 +327,19 @@ fn pump(conn:&Connection,queue:&mut EventQueue<Wire>,state:&mut Wire)->io::Resul
     state.settle()
 }
 
+/// The detached worker owns this guard from its entry until the end of
+/// its body, including early Err and unwinding. ROOT heartbeat touches
+/// cannot revive its Shared; a later worker will own a different Arc.
+struct WorkerRetirement<'a>(&'a Shared);
+impl Drop for WorkerRetirement<'_> {
+    fn drop(&mut self) { self.0.retire(); }
+}
+
+fn retire_on_worker_exit(shared: &Shared, body: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+    let _retirement = WorkerRetirement(shared);
+    body()
+}
+
 struct Worker {
     shared:Arc<Shared>,
     commands:mpsc::SyncSender<Motion>,
@@ -337,8 +350,7 @@ impl Worker {
         let (commands,incoming)=mpsc::sync_channel(1);
         let work=shared.clone();
         thread::Builder::new().name("odin-game-input".into()).spawn(move||{
-            let _=run(key,&work,incoming);
-            work.retire();
+            let _=retire_on_worker_exit(&work, || run(key,&work,incoming));
         })?;
         Ok(Self{shared,commands})
     }
@@ -429,6 +441,15 @@ impl Observer{
     fn retire_worker(&mut self){
         if let Some(worker)=&self.worker{worker.shared.retire();}
         self.active=None;self.worker=None;self.used_serial=0;self.next=Instant::now()+RETRY;
+    }
+    fn retry_due(&self, now: Instant) -> bool { now >= self.next }
+    fn retire_dead_worker(&mut self, now: Instant) -> bool {
+        if self.worker.as_ref().is_some_and(|w| !w.shared.live(now)) {
+            self.retire_worker();
+            true
+        } else {
+            false
+        }
     }
 }
 fn observer()->&'static Mutex<Observer>{
@@ -642,11 +663,11 @@ pub(crate) fn poll_readback(owner:u64,login_epoch:u64,app_id:u32,playing_revisio
     let Ok(mut guard)=observer().lock() else{return Availability::MissingTarget.into();};
     let state = &mut *guard;
     if state.key!=Some(key){state.reset();state.key=Some(key);}
-    if state.worker.as_ref().is_some_and(|w|!w.shared.live(Instant::now())){
-        state.retire_worker();return Availability::MissingTarget.into();
+    if state.retire_dead_worker(Instant::now()){
+        return Availability::MissingTarget.into();
     }
     if state.worker.is_none(){
-        if Instant::now()<state.next{return Availability::MissingTarget.into();}
+        if !state.retry_due(Instant::now()){return Availability::MissingTarget.into();}
         state.next=Instant::now()+RETRY;
         match Worker::spawn(key){
             Ok(worker)=>{state.worker=Some(worker);return Availability::Checking.into();}
@@ -736,6 +757,104 @@ fn poll_gyro(
 mod tests{
     use super::*;
     fn target()->Target{Target{epoch:4,surface:7,seat:3,instance:"fixture".into()}}
+
+    #[test]
+    fn w52_observer_worker_exit_retires_even_on_error_or_unwind() {
+        // Exercise the entry guard used by Worker::spawn without opening a
+        // Wayland connection or enumerating a device.
+        for outcome in [Ok(()), Err(invalid())] {
+            let shared = Shared::new();
+            let now = Instant::now();
+            shared.publish(Some(FocusReceipt { target: target(), serial: 1, sent_at: now }));
+            assert!(shared.current(now).is_some());
+            let expected_ok = outcome.is_ok();
+            assert_eq!(retire_on_worker_exit(&shared, || outcome).is_ok(), expected_ok);
+            shared.touch();
+            assert!(!shared.live(Instant::now()));
+            assert!(shared.current(Instant::now()).is_none());
+        }
+
+        let shared = Shared::new();
+        shared.publish(Some(FocusReceipt { target: target(), serial: 1, sent_at: Instant::now() }));
+        // Retirement must invalidate atomically even when the metadata can't
+        // be removed immediately. Keep the guard outside the caught unwind.
+        let focus = shared.focus.lock().unwrap();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            retire_on_worker_exit(&shared, || panic!("synthetic observer unwind"))
+        }));
+        assert!(result.is_err());
+        assert!(focus.is_some()); // try_lock did not wait or mutate the held metadata
+        shared.touch();
+        assert!(!shared.live(Instant::now()));
+        drop(focus);
+        assert!(shared.current(Instant::now()).is_none());
+    }
+
+    #[test]
+    fn w52_observer_unwind_fences_late_receipts_and_allows_fresh_worker_after_retry() {
+        let key = Key::new(41, 7, 42, 12).unwrap();
+        let scope = (41, 7, 42, 12);
+        let old = Arc::new(Shared::new());
+        let (tx, old_rx) = mpsc::sync_channel(1);
+        let mut state = Observer::new();
+        state.key = Some(key);
+        state.worker = Some(Worker { shared: old.clone(), commands: tx });
+        state.used_serial = 7;
+        let ticket = FocusReceipt { target: target(), serial: 7, sent_at: Instant::now() };
+        old.publish(Some(ticket.clone()));
+        let proof = ForegroundProof::verified(key, Some(key), old.clone(), ticket.clone(), Instant::now()).unwrap();
+        assert!(proof.matches(scope));
+        assert!(!state.retire_dead_worker(Instant::now()));
+
+        let (reply, _receipt) = mpsc::sync_channel(1);
+        // Long synthetic deadline isolates the retirement check from ordinary
+        // expiry; no real motion sender/transport is ever created.
+        let motion = Motion { target: target(), dx: 1, dy: -2,
+            deadline: Instant::now() + Duration::from_secs(1),
+            gate: Arc::new(AtomicBool::new(true)), reply };
+        assert!(motion.allowed(&old, Instant::now()));
+        state.worker.as_ref().unwrap().commands.try_send(motion).ok().unwrap();
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            retire_on_worker_exit(&old, || panic!("synthetic observer unwind"))
+        }));
+        assert!(result.is_err());
+        old.touch(); // ROOT still holding the old Worker until next poll
+        let mut pending = PendingMove { motion: old_rx.try_recv().unwrap(), seq: 9, ack: None };
+        assert!(pending.accept_ack(4, 9, 1));
+        assert!(!pending.motion.allowed(&old, Instant::now()));
+        old.publish(Some(FocusReceipt { serial: 8, sent_at: Instant::now(), ..ticket.clone() }));
+        assert!(!proof.matches(scope));
+        assert!(old.current(Instant::now()).is_none());
+
+        let before = Instant::now();
+        assert!(state.retire_dead_worker(before)); // same admission branch used by poll_readback
+        assert!(state.worker.is_none());
+        assert!(state.active.is_none());
+        assert_eq!(state.key, Some(key));
+        assert_eq!(state.used_serial, 0);
+        assert!(state.next >= before + RETRY);
+        assert!(state.next <= Instant::now() + RETRY);
+        assert!(!state.retry_due(state.next - Duration::from_nanos(1)));
+        assert!(state.retry_due(state.next));
+        assert!(!state.retire_dead_worker(Instant::now())); // no repeated retirement
+
+        // Simulate the original retry reaching its new worker, without a
+        // thread/device. A fresh Arc and queue have no old ticket or motion;
+        // a new observation can begin again at serial 1 for the same game.
+        let fresh = Arc::new(Shared::new());
+        let (tx, fresh_rx) = mpsc::sync_channel(1);
+        state.worker = Some(Worker { shared: fresh.clone(), commands: tx });
+        assert!(fresh.current(Instant::now()).is_none());
+        assert!(matches!(fresh_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        let fresh_ticket = FocusReceipt { target: target(), serial: 1, sent_at: Instant::now() };
+        fresh.publish(Some(fresh_ticket.clone()));
+        assert!(fresh_ticket.serial > state.used_serial);
+        let current = ForegroundProof::verified(key, state.key, fresh, fresh_ticket, Instant::now()).unwrap();
+        assert!(current.matches(scope));
+        assert!(!proof.matches(scope));
+    }
+
     #[test]
     fn w52_cursor_only_explicit_current_lease_source_is_known() {
         use serde_json::{json, Value};
