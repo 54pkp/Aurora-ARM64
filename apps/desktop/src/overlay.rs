@@ -551,13 +551,18 @@ mod menu_tests {
     }
 }
 
+/// The consumed ticket can only be compared inside this module. Callers of
+/// an informational prompt never get back the raw command witness.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StopReadbackIdentity<T>(T);
+
 /// Snapshot the producer's exact launch identity when a Stop review opens.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum GameStopReview<T = client::StopReviewTicket> {
     Legacy,
     Reviewed(T),
     /// An informational native Exit prompt never carries command authority.
-    Informational { submitted: bool },
+    Informational { submitted: bool, receipt: Option<StopReadbackIdentity<T>> },
 }
 
 impl<T: Copy + Eq> GameStopReview<T> {
@@ -584,8 +589,10 @@ impl<T: Copy + Eq> GameStopReview<T> {
         if !self.matches_route(required, live) { return None; }
         match *self {
             Self::Legacy => Some(Self::Legacy), // caller consumes legacy prompt
-            original @ Self::Reviewed(_) => {
-                *self = Self::Informational { submitted: true };
+            original @ Self::Reviewed(ticket) => {
+                // Keep an observation-only identity for the receipt. This
+                // variant still has no command authority after consumption.
+                *self = Self::Informational { submitted: true, receipt: Some(StopReadbackIdentity(ticket)) };
                 Some(original)
             }
             Self::Informational { .. } => None,
@@ -601,19 +608,51 @@ impl GameStopReview {
     }
 
     pub(crate) fn status_text(state: &client::State, app: AppId, submitted: bool) -> &'static str {
-        use client::GameExitStatus::*;
-        match state.game_exit_status(app) {
-            Available if submitted => t!("Exit request sent; not yet confirmed."),
-            Available => t!("Normal exit is available."),
-            Closing => t!("Exiting game..."),
-            Rejected => t!("Exit request was refused. Exit from inside the game."),
-            Failed => t!("Could not close the game. Exit from inside the game."),
-            Unavailable => t!("Exit from inside the game."),
-        }
+        stop_status_label(state.game_exit_status(app), submitted, false, false)
     }
 
     pub(crate) fn information(self) -> Option<bool> {
-        match self { Self::Informational { submitted } => Some(submitted), _ => None }
+        match self { Self::Informational { submitted, .. } => Some(submitted), _ => None }
+    }
+
+    // A status receipt is not a command. The state accessor validates the
+    // owner, launch epoch, app and playing revision for this exact actor
+    // outcome; an Available ticket wins over any retained stale outcome.
+    fn current_exit_outcome(state: &client::State, app: AppId)
+        -> Option<(client::StopReviewTicket, client::GameExitStatus)>
+    {
+        use client::GameExitStatus::{Closing, Failed, Rejected};
+        let status = state.game_exit_status(app);
+        let (ticket, revision, reported) = state.stop_review_outcome?;
+        (revision == state.playing_revision && reported == status
+            && matches!(status, Closing | Failed | Rejected)).then_some((ticket, status))
+    }
+
+    /// Read-only display projection shared by the two existing Exit reviews.
+    /// Only time spent observing a current actor Closing receipt counts; a
+    /// click or a locally dispatched command cannot start the timer.
+    pub(crate) fn status_text_in(
+        ctx: &egui::Context, state: &client::State, app: AppId, route: Option<Self>,
+        epochs: (u64, u64), compact: bool,
+    ) -> &'static str {
+        let status = state.game_exit_status(app);
+        let outcome = Self::current_exit_outcome(state, app).map(|(ticket, _)| ticket);
+        let stamp = OverlayStopStamp::current(state, epochs);
+        let key = closing_binding(status, outcome, stamp, app);
+        let id = egui::Id::unique(("native-exit-closing-observation", ctx.viewport_id()));
+        let remaining = ctx.data_mut(|data| {
+            let mut observed = data.get_temp::<StopClosingClock<client::StopReviewTicket>>(id);
+            let remaining = observe_stop_closing(&mut observed, key, Instant::now());
+            if let Some(observed) = observed { data.insert_temp(id, observed); }
+            else { data.remove::<StopClosingClock<client::StopReviewTicket>>(id); }
+            remaining
+        });
+        if let Some(remaining) = remaining.filter(|time| !time.is_zero()) {
+            ctx.request_repaint_after(remaining);
+        }
+        let (shown, submitted) = status_for_stop_route(status, outcome, route);
+        stop_status_label(shown, submitted,
+            remaining.is_some_and(|time| time.is_zero()), compact)
     }
 
     pub(crate) fn capture(state: &client::State, app: AppId) -> Option<Self> {
@@ -622,7 +661,9 @@ impl GameStopReview {
 
     pub(crate) fn capture_with_info(state: &client::State, app: AppId) -> Option<Self> {
         Self::capture(state, app).or_else(|| (Self::native_ticket_required(state, app)
-            && state.playing == Some(app)).then_some(Self::Informational { submitted: false }))
+            && state.playing == Some(app)).then(|| Self::Informational {
+                submitted: false, receipt: Self::current_exit_outcome(state, app).map(|(ticket, _)| StopReadbackIdentity(ticket)),
+            }))
     }
 
     pub(crate) fn is_current(self, state: &client::State, app: AppId) -> bool {
@@ -661,6 +702,76 @@ impl OverlayStopStamp {
     fn current(state: &client::State, (login, instance): (u64, u64)) -> Self {
         Self { owner: state.steam_id, launch: state.launch_epoch, playing: state.playing,
             revision: state.playing_revision, login, instance }
+    }
+}
+
+// First observation time, not the age of the game or the dispatch time.
+const EXIT_CLOSING_UNCONFIRMED_AFTER: Duration = Duration::from_secs(60);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StopClosingBinding<T> {
+    ticket: T,
+    stamp: OverlayStopStamp,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct StopClosingClock<T> {
+    binding: StopClosingBinding<T>,
+    first: Instant,
+}
+
+fn closing_binding<T: Copy + Eq>(
+    status: client::GameExitStatus, outcome: Option<T>, stamp: OverlayStopStamp, app: AppId,
+) -> Option<StopClosingBinding<T>> {
+    if status != client::GameExitStatus::Closing || app == 0 || stamp.playing != Some(app)
+        || stamp.owner == 0 || stamp.launch == 0 || stamp.revision == 0
+        || stamp.login == 0 || stamp.instance == 0
+    { return None; }
+    Some(StopClosingBinding { ticket: outcome?, stamp })
+}
+
+fn observe_stop_closing<T: Copy + Eq>(
+    clock: &mut Option<StopClosingClock<T>>, binding: Option<StopClosingBinding<T>>, now: Instant,
+) -> Option<Duration> {
+    let Some(binding) = binding else { *clock = None; return None; };
+    // Different exact ticket/session and a synthetic backwards time each
+    // start a fresh observation. No wall clock or UI frame count is used.
+    let first = clock.as_ref().filter(|value| value.binding == binding && now >= value.first)
+        .map_or(now, |value| value.first);
+    *clock = Some(StopClosingClock { binding, first });
+    Some(EXIT_CLOSING_UNCONFIRMED_AFTER.saturating_sub(now.saturating_duration_since(first)))
+}
+
+fn status_for_stop_route<T: Copy + Eq>(
+    status: client::GameExitStatus, outcome: Option<T>, route: Option<GameStopReview<T>>,
+) -> (client::GameExitStatus, bool) {
+    use client::GameExitStatus::{Available, Unavailable};
+    match route {
+        Some(GameStopReview::Informational { submitted, receipt: Some(original) })
+            if outcome != Some(original.0) =>
+        {
+            // Never relabel a different ticket's Closing/failed receipt as
+            // the originally consumed action.
+            (if submitted { Available } else { Unavailable }, submitted)
+        }
+        Some(GameStopReview::Informational { submitted, .. }) => (status, submitted),
+        _ => (status, false),
+    }
+}
+
+fn stop_status_label(
+    status: client::GameExitStatus, submitted: bool, unconfirmed: bool, compact: bool,
+) -> &'static str {
+    use client::GameExitStatus::*;
+    match status {
+        Available if submitted => t!("Exit request sent; not yet confirmed."),
+        Available => t!("Normal exit is available."),
+        Closing if unconfirmed && compact => t!("Exit request sent; not yet confirmed."),
+        Closing if unconfirmed => t!("Exit not yet confirmed. The game may still be running."),
+        Closing => t!("Exiting game..."),
+        Rejected => t!("Exit request was refused. Exit from inside the game."),
+        Failed => t!("Could not close the game. Exit from inside the game."),
+        Unavailable => t!("Exit from inside the game."),
     }
 }
 
@@ -5651,8 +5762,9 @@ fn confirm_stop_frame(
         return false;
     }
     let Some(prompt) = app.overlay.confirm_stop.as_mut() else { return false };
-    if let Some(submitted) = prompt.route.information() {
-        let explanation = GameStopReview::status_text(&app.state, prompt.game.0, submitted);
+    if prompt.route.information().is_some() {
+        let explanation = GameStopReview::status_text_in(ctx, &app.state, prompt.game.0,
+            Some(prompt.route), (stamp.login, stamp.instance), false);
         let primary = ctx.current_pass_index() == 0 && !ctx.will_discard();
         let first = prompt.first_frame.is_none();
         let opened = *prompt.first_frame.get_or_insert(frame);
@@ -5672,7 +5784,9 @@ fn confirm_stop_frame(
             }).inner;
         if exit || matches!(key, Some(ConfirmStopInput::Back))
             || (ready && (clicked || matches!(key, Some(ConfirmStopInput::Accept)))) {
-            app.overlay.confirm_stop = None;
+            // The same original Exit row owns the return focus; this is
+            // only Back, never another stop attempt.
+            let _ = app.overlay.handle_confirm_stop(ConfirmStopInput::Back, stamp, &app.state);
             ctx.data_mut(|d| d.insert_temp(confirm_stop_dismiss_id(ctx), frame));
         }
         ctx.request_repaint();
@@ -8193,13 +8307,13 @@ mod overlay_return_tests {
         assert!(legacy.matches_route(false, None));
         assert!(!legacy.matches_route(true, None));
         assert!(!legacy.matches_route(false, Some(49)));
-        let unavailable = Route::Informational { submitted: false };
-        let sent = Route::Informational { submitted: true };
+        let unavailable = Route::Informational { submitted: false, receipt: None };
+        let sent = Route::Informational { submitted: true, receipt: Some(StopReadbackIdentity(48)) };
         assert!(unavailable.matches_route(true, None));
         assert!(sent.matches_route(true, Some(49)));
         assert!(!sent.matches_route(false, None));
         let state = client::State::default();
-        assert!(GameStopReview::Informational { submitted: true }.command(&state, 48).is_none());
+        assert!(GameStopReview::Informational { submitted: true, receipt: None }.command(&state, 48).is_none());
     }
 
     #[test]
@@ -8213,11 +8327,11 @@ mod overlay_return_tests {
         assert_eq!(reviewed.take_dispatch(true, Some(49)), None); // same app, new launch
         assert_eq!(reviewed, Route::Reviewed(48));
         assert_eq!(reviewed.take_dispatch(true, Some(48)), Some(Route::Reviewed(48)));
-        assert_eq!(reviewed, Route::Informational { submitted: true });
+        assert_eq!(reviewed, Route::Informational { submitted: true, receipt: Some(StopReadbackIdentity(48)) });
         for live in [Some(48), Some(49), None] {
             assert_eq!(reviewed.take_dispatch(true, live), None);
         }
-        let mut unverified = Route::Informational { submitted: false };
+        let mut unverified = Route::Informational { submitted: false, receipt: None };
         assert_eq!(unverified.take_dispatch(true, Some(48)), None);
         let mut legacy = Route::capture_route(false, None).unwrap();
         assert_eq!(legacy.take_dispatch(true, None), None);
@@ -8227,6 +8341,89 @@ mod overlay_return_tests {
         assert_eq!(state.playing, Some(570));
         assert_eq!(state.game_exit_status(570), client::GameExitStatus::Unavailable);
         assert_ne!(GameStopReview::status_text(&state, 570, true), t!("Exiting game..."));
+    }
+
+    #[test]
+    fn w52_exit_closing_clock_requires_current_actor_ticket_and_exact_monotonic_identity() {
+        use client::GameExitStatus::*;
+        let start = Instant::now();
+        let stamp = OverlayStopStamp::current(&fixture_stop_state(), (3, 4));
+        let a = closing_binding(Closing, Some(48_u64), stamp, 570).unwrap();
+        let mut clock = None;
+        // No dispatch or missing actor outcome can start the observation.
+        assert_eq!(closing_binding(Closing, None::<u64>, stamp, 570), None);
+        for status in [Available, Unavailable, Rejected, Failed] {
+            assert_eq!(closing_binding(status, Some(48_u64), stamp, 570), None);
+        }
+        assert_eq!(observe_stop_closing(&mut clock, None, start), None);
+        assert_eq!(observe_stop_closing(&mut clock, Some(a), start), Some(Duration::from_secs(60)));
+        let just_before = start + Duration::from_millis(59_999);
+        assert_eq!(observe_stop_closing(&mut clock, Some(a), just_before), Some(Duration::from_millis(1)));
+        assert_eq!(observe_stop_closing(&mut clock, Some(a), just_before), Some(Duration::from_millis(1)));
+        assert_eq!(observe_stop_closing(&mut clock, Some(a), start + Duration::from_secs(60)), Some(Duration::ZERO));
+        assert_eq!(observe_stop_closing(&mut clock, Some(a), start + Duration::from_secs(120)), Some(Duration::ZERO));
+
+        let changed = [
+            StopClosingBinding { ticket: 49, stamp },
+            StopClosingBinding { ticket: 48, stamp: OverlayStopStamp { owner: 8, ..stamp } },
+            StopClosingBinding { ticket: 48, stamp: OverlayStopStamp { launch: 10, ..stamp } },
+            StopClosingBinding { ticket: 48, stamp: OverlayStopStamp { revision: 2, ..stamp } },
+            StopClosingBinding { ticket: 48, stamp: OverlayStopStamp { login: 4, ..stamp } },
+            StopClosingBinding { ticket: 48, stamp: OverlayStopStamp { instance: 5, ..stamp } },
+            StopClosingBinding { ticket: 48, stamp: OverlayStopStamp { playing: Some(571), ..stamp } },
+        ];
+        for binding in changed {
+            let mut clock = Some(StopClosingClock { binding: a, first: start });
+            assert_eq!(observe_stop_closing(&mut clock, Some(binding), start + Duration::from_secs(121)),
+                Some(Duration::from_secs(60)));
+            assert_eq!(observe_stop_closing(&mut clock, Some(a), start + Duration::from_secs(122)),
+                Some(Duration::from_secs(60)), "an observed replacement cannot resurrect the old wait");
+        }
+        for invalid in [
+            OverlayStopStamp { owner: 0, ..stamp }, OverlayStopStamp { launch: 0, ..stamp },
+            OverlayStopStamp { revision: 0, ..stamp }, OverlayStopStamp { login: 0, ..stamp },
+            OverlayStopStamp { instance: 0, ..stamp }, OverlayStopStamp { playing: None, ..stamp },
+        ] {
+            assert_eq!(closing_binding(Closing, Some(48_u64), invalid, 570), None);
+        }
+        // A true lifecycle loss is no longer a Closing projection, even if
+        // an old local ticket remained. Failure/refusal is not a timeout.
+        for status in [Failed, Rejected, Unavailable] {
+            let mut clock = Some(StopClosingClock { binding: a, first: start });
+            let none = closing_binding(status, Some(48_u64), stamp, 570);
+            assert_eq!(observe_stop_closing(&mut clock, none, start + Duration::from_secs(180)), None);
+            assert!(clock.is_none());
+        }
+        let mut reversed = Some(StopClosingClock { binding: a, first: start + Duration::from_secs(5) });
+        assert_eq!(observe_stop_closing(&mut reversed, Some(a), start), Some(Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn w52_exit_closing_unconfirmed_is_read_only_and_terminal_receipts_have_priority() {
+        use client::GameExitStatus::*;
+        type Route = GameStopReview<u64>;
+        let mut route = Route::capture_route(true, Some(48)).unwrap();
+        assert_eq!(route.take_dispatch(true, Some(48)), Some(Route::Reviewed(48)));
+        assert_eq!(route, Route::Informational { submitted: true, receipt: Some(StopReadbackIdentity(48)) });
+        for status in [Closing, Rejected, Failed] {
+            assert_eq!(status_for_stop_route(status, Some(48), Some(route)), (status, true));
+            assert_eq!(status_for_stop_route(status, Some(49), Some(route)), (Available, true));
+        }
+        assert_eq!(status_for_stop_route(Unavailable, None, Some(route)), (Available, true));
+        let info = Route::Informational { submitted: false, receipt: Some(StopReadbackIdentity(48)) };
+        assert_eq!(status_for_stop_route(Closing, Some(49), Some(info)), (Unavailable, false));
+        assert_eq!(stop_status_label(Closing, true, false, false), t!("Exiting game..."));
+        assert_eq!(stop_status_label(Closing, true, true, false),
+            t!("Exit not yet confirmed. The game may still be running."));
+        assert_eq!(stop_status_label(Closing, true, true, true), t!("Exit request sent; not yet confirmed."));
+        assert_eq!(stop_status_label(Failed, true, true, false),
+            t!("Could not close the game. Exit from inside the game."));
+        assert_eq!(stop_status_label(Rejected, true, true, false),
+            t!("Exit request was refused. Exit from inside the game."));
+        assert_eq!(stop_status_label(Unavailable, false, true, false), t!("Exit from inside the game."));
+        for live in [Some(48), Some(49), None] {
+            assert_eq!(route.take_dispatch(true, live), None, "no elapsed time reopens authority");
+        }
     }
 
     #[test]

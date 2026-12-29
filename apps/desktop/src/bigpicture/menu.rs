@@ -1479,6 +1479,9 @@ impl Menu {
             View::ConfirmStop(id) if self.stop_from_running_menu => {
                 (View::RunningGame(id), Some(menu_id("stop")))
             }
+            // The other drawer-owned Stop entry is the Main Stop row.
+            // Detail and chord-owned sources already return directly above.
+            View::ConfirmStop(_) if self.stop_review.is_some() => (default_parent, Some(menu_id("stop"))),
             View::ConfirmSystem(action) => {
                 let parent = if self.steam_power_origin == SteamPowerOrigin::InlineConfirmation {
                     View::Power
@@ -3136,14 +3139,14 @@ pub(super) fn show_with_picture_scale(
             open_style: false,
         };
         let mut action = match menu.view {
-            View::Main => main_rows(&mut rows, &f.app.state),
+            View::Main => main_rows(&mut rows, &f.app.state, f.app.qam_identity_epochs()),
             View::Power => power_rows(&mut rows, bp.is_windowed(), bp.in_game(), &power, desktop_target.is_some()),
             View::SystemPower => system_power_rows(&mut rows, &power),
             view => confirm_rows(
                 &mut rows,
                 f,
                 view,
-                menu.stop_review.and_then(|r| r.route.information()),
+                menu.stop_review.map(|r| r.route),
                 download,
                 ready && dir.is_none(),
                 press.then_some(previous).flatten(),
@@ -3706,7 +3709,7 @@ enum MenuAction {
     Quit,
 }
 
-fn main_rows(rows: &mut DrawerRows<'_>, state: &client::State) -> Option<MenuAction> {
+fn main_rows(rows: &mut DrawerRows<'_>, state: &client::State, epochs: (u64, u64)) -> Option<MenuAction> {
     let mut action = None;
     if let Some(id) = state.playing {
         running_game(rows, state, id);
@@ -3715,7 +3718,7 @@ fn main_rows(rows: &mut DrawerRows<'_>, state: &client::State) -> Option<MenuAct
         }
         let label = if GameStopReview::native_ticket_required(state, id) {
             if state.game_exit_status(id) == client::GameExitStatus::Available { t!("Stop game") }
-            else { GameStopReview::status_text(state, id, false) }
+            else { GameStopReview::status_text_in(rows.ui.ctx(), state, id, None, epochs, true) }
         } else { t!("Stop game") };
         if rows.menu_button(menu_id("stop"), icons::STOP, label, "", true) {
             action = Some(MenuAction::View(View::ConfirmStop(id)));
@@ -4051,10 +4054,11 @@ fn system_power_rows(rows: &mut DrawerRows<'_>, power: &PowerStatus) -> Option<M
 }
 
 fn confirm_rows(
-    rows: &mut DrawerRows<'_>, f: &Frame<'_>, view: View, stop_information: Option<bool>,
+    rows: &mut DrawerRows<'_>, f: &Frame<'_>, view: View, stop_route: Option<GameStopReview>,
     download: Option<AppId>, ready: bool, pressed: Option<Id>,
     power: &PowerStatus,
 ) -> Option<MenuAction> {
+    let stop_information = stop_route.and_then(GameStopReview::information);
     let (title, label, icon, action) = match view {
         View::ConfirmDesktop => (t!("Switch to Desktop"), t!("Switch to Desktop"), icons::DESKTOP, MenuAction::ManagedDesktop),
         View::ConfirmLeave { .. } => (t!("Exit Big Picture?"), t!("Exit Big Picture"), icons::DESKTOP, MenuAction::Leave),
@@ -4084,7 +4088,8 @@ fn confirm_rows(
         (View::ConfirmStop(id), _) => {
             rows.note(&game_name(&f.app.state, id));
             if GameStopReview::native_ticket_required(&f.app.state, id) {
-                rows.note(GameStopReview::status_text(&f.app.state, id, stop_information.unwrap_or(false)));
+                rows.note(GameStopReview::status_text_in(rows.ui.ctx(), &f.app.state, id,
+                    stop_route, f.app.qam_identity_epochs(), false));
             }
         },
         (View::ConfirmSignOut, _) => {
@@ -4119,8 +4124,10 @@ fn confirm_rows(
     if view == View::ConfirmQuit {
         rows.note(t!("Quitting Aurora may also end this game mode session."));
     }
-    let cancel = rows.menu_button(menu_id("cancel"), icons::BACK, t!("Cancel"), "", false);
-    if matches!(view, View::ConfirmStop(_)) && stop_information.is_some() {
+    let read_only_stop = matches!(view, View::ConfirmStop(_)) && stop_information.is_some();
+    let cancel = rows.menu_button(menu_id("cancel"), icons::BACK,
+        if read_only_stop { t!("Back") } else { t!("Cancel") }, "", false);
+    if read_only_stop {
         return cancel.then_some(MenuAction::Cancel);
     }
     let id = view.confirm_id()?;
@@ -4958,8 +4965,8 @@ fn show_steam_modal(
                 (View::ConfirmStop(id), _) => {
                     body_lines.push(game_name(&f.app.state, id));
                     if GameStopReview::native_ticket_required(&f.app.state, id) {
-                        body_lines.push(GameStopReview::status_text(&f.app.state, id,
-                            menu.stop_review.and_then(|r| r.route.information()).unwrap_or(false)).to_owned());
+                        body_lines.push(GameStopReview::status_text_in(ui.ctx(), &f.app.state, id,
+                            menu.stop_review.map(|r| r.route), f.app.qam_identity_epochs(), false).to_owned());
                     }
                 },
                 (View::ConfirmSignOut, _) => {
@@ -5904,7 +5911,7 @@ fn offline_pad_reaches_settings_and_game_details() {
                     s, active, place: Place::Page, open_style: false,
                 };
                 let picked = match menu.view {
-                    View::Main => main_rows(&mut rows, state),
+                    View::Main => main_rows(&mut rows, state, (1, 1)),
                     View::Power => power_rows(&mut rows, false, false, &power, false),
                     _ => panic!("unexpected confirmation"),
                 };
@@ -6035,6 +6042,46 @@ mod power_tests {
             route, from_detail: false, force_quit: None,
             opened: 0.0, opened_frame: 0, presented: Some(1),
         });
+    }
+
+    #[test]
+    fn w52_read_only_stop_back_returns_the_exact_source_not_a_new_stop_intent() {
+        let mut state = client::State::default();
+        state.steam_id = 7;
+        state.account = "exit-fixture".into();
+        state.phase = client::state::Phase::LoggedIn;
+        state.launch_epoch = 9;
+        state.playing = Some(42);
+        state.playing_revision = 1;
+        for source in [View::Main, View::RunningGame(42)] {
+            let mut menu = Menu::new(0.0);
+            menu.set_view(source);
+            menu.focus.current = Some(menu_id("stop"));
+            menu.set_view(View::ConfirmStop(42));
+            seed_stop_route(&mut menu, &state);
+            menu.stop_review.as_mut().unwrap().route =
+                GameStopReview::Informational { submitted: true, receipt: None };
+            assert!(menu.leave_to_parent());
+            assert_eq!(menu.view, source);
+            assert_eq!(menu.focus.current, Some(menu_id("stop")));
+            assert!(menu.stop_review.is_none());
+            assert!(menu.confirmed_stop(42, &state, 120.0, true).is_none());
+        }
+        // Detail never invents a running pane; drawer teardown retains the
+        // actual captured source focus for the existing parent restore path.
+        let mut menu = Menu::new(0.0);
+        let origin = menu_id("synthetic-detail-origin");
+        menu.capture_parent_focus(Some(origin));
+        menu.set_view(View::ConfirmStop(42));
+        seed_stop_route(&mut menu, &state);
+        let review = menu.stop_review.as_mut().unwrap();
+        review.from_detail = true;
+        review.route = GameStopReview::Informational { submitted: true, receipt: None };
+        assert!(menu.leave_to_parent());
+        assert!(menu.closing.is_some());
+        assert_eq!(menu.parent_focus, Some(origin));
+        assert!(menu.stop_review.is_none());
+        assert!(menu.confirmed_stop(42, &state, 120.0, true).is_none());
     }
 
     #[test]
