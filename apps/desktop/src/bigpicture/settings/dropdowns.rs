@@ -1451,11 +1451,87 @@ pub(super) fn consume_listed_back(bp: &mut BigPicture) -> bool {
     }
 }
 
+// Only Downloads' actual region row uses an empty listed model as a
+// passive selector shape. A single *unselected* Automatic entry is still
+// a real change when reverting a valid saved manual policy.
+fn download_region_has_choice(menu: Option<&ChoiceOptions>) -> bool {
+    menu.is_some_and(|options| options.entries.iter().enumerate()
+        .any(|(index,_)|Some(index) != options.selected))
+}
+
+fn download_region_row_id() -> Id {
+    Id::unique(("bp-set-row",DOWNLOADS,"dl-region"))
+}
+
+#[derive(Clone,Copy)]
+struct DownloadRegionRetirement { frame: u64, pointer: bool }
+
+fn download_region_retirement_key(ctx: &egui::Context) -> Id {
+    Id::unique(("download-region-retired",ctx.viewport_id()))
+}
+
+fn retire_download_region_row(picker: &mut ListedDropdown, ctx: &egui::Context) {
+    let id=download_region_row_id();
+    picker.retire_row(DOWNLOADS,id);
+    if picker.opened.as_ref().is_some_and(|(origin,_)|
+        (origin.section,origin.row)==(DOWNLOADS,id)) {
+        // Close immediately: even another pass receiving a fresh catalogue
+        // must not revive the old option gesture or its cancel-only overlay.
+        let _ = picker.close(ctx);
+    }
+    let frame=ctx.cumulative_frame_nr();
+    let pointer=ctx.input(|i|i.pointer.primary_pressed() || i.pointer.primary_down()
+        || i.pointer.primary_released());
+    let key=download_region_retirement_key(ctx);
+    let lease_key=Id::unique(("w21-settings-body-pointer",ctx.viewport_id()));
+    ctx.data_mut(|data|{
+        if data.get_temp::<W21BodyPointer>(lease_key).is_some_and(|lease|lease.id==id) {
+            data.remove::<W21BodyPointer>(lease_key);
+        }
+        data.insert_temp(key,DownloadRegionRetirement{frame,pointer});
+    });
+}
+
+fn download_region_recovery_ready(ctx: &egui::Context) -> bool {
+    let frame=ctx.cumulative_frame_nr();
+    let (pressed,down,released)=ctx.input(|i|(i.pointer.primary_pressed(),
+        i.pointer.primary_down(),i.pointer.primary_released()));
+    let key=download_region_retirement_key(ctx);
+    ctx.data_mut(|data|{
+        let Some(mut retired)=data.get_temp::<DownloadRegionRetirement>(key) else {return true;};
+        if retired.frame==frame {return false;}
+        if retired.pointer && (pressed || down || released) {
+            // Discard the old release as well as its original press. Keep a
+            // frame fence if another egui pass observes the same event batch.
+            retired.frame=frame;
+            retired.pointer=down;
+            data.insert_temp(key,retired);
+            return false;
+        }
+        data.remove::<DownloadRegionRetirement>(key);
+        true
+    })
+}
+
+fn download_region_route_ready(picker: &mut ListedDropdown,ctx: &egui::Context,
+    section: usize,id: Id,menu: Option<&ChoiceOptions>) -> bool {
+    if section != DOWNLOADS || id != download_region_row_id() {return true;}
+    if !download_region_has_choice(menu) {
+        retire_download_region_row(picker,ctx);
+        return false;
+    }
+    download_region_recovery_ready(ctx)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn route_listed_setting_row(
     bp: &mut BigPicture, ctx: &egui::Context, id: Id, title: &str, value: &str,
     visible: bool, activated: bool, step: StepAct,
 ) {
+    let section = bp.settings.section;
+    if !download_region_route_ready(&mut bp.settings.listed_dropdown,ctx,section,id,step.menu.as_ref()) {
+        return;
+    }
     if !visible || !listed_dropdown_root(bp) {
         return;
     }
@@ -1464,7 +1540,6 @@ pub(super) fn route_listed_setting_row(
     if !open && !bp.settings.listed_dropdown.is_open() {
         return;
     }
-    let section = bp.settings.section;
     let Some(options) = step.menu.clone() else {
         bp.settings.listed_dropdown.retire_row(section, id);
         return;
@@ -3403,6 +3478,18 @@ impl W21BodyInput {
 }
 
 
+// Exact option identity includes the provider's current owner/session/visit
+// key. A changed catalogue cannot receive an older pointer's release.
+#[allow(clippy::too_many_arguments)]
+fn download_region_activation(body:&W21BodyInput,ui:&Ui,id:Id,hit:&Hit,row:Rect,selector:Rect,
+    visit:u64,menu:Option<&ChoiceOptions>) -> W21BodyActivation {
+    if !download_region_has_choice(menu) || !download_region_recovery_ready(ui.ctx()) {
+        return W21BodyActivation::None;
+    }
+    let scope=menu.map(|menu|Id::new(("download-region-source",visit,&menu.entries,menu.selected)));
+    body.activate_scoped(ui,id,hit,row,Some(selector),body.clip,scope)
+}
+
 // The recording header is painted through this exact additional row/UI clip.
 // Keep every other shared body activation and its original geometry unchanged.
 fn recording_radio_activation(body: &W21BodyInput, ui: &Ui, id: Id, hit: &Hit,
@@ -3554,6 +3641,130 @@ mod w21_settings_body_tests {
 
     fn confirm_hit() -> Hit {
         Hit { focused: true, activated: true, glow: 1.0, response: None }
+    }
+
+    #[test]
+    fn w52_download_region_empty_readback_never_opens_and_manual_can_return_to_automatic() {
+        use crate::builtin::downloads::RegionProbeStatus;
+        let ctx=egui::Context::default();
+        let id=download_region_row_id();
+        let other=Id::unique(("bp-set-row",DOWNLOADS,"dl-speed"));
+        let clip=r(0.,0.,400.,200.);
+        let row=r(20.,20.,360.,60.);
+        let selector=r(220.,30.,140.,40.);
+        let empty=ChoiceOptions{entries:vec![],selected:None};
+        let auto=ChoiceOptions{entries:vec![("session-17:3:auto".into(),"Automatic".into())],selected:None};
+        let measured=ChoiceOptions{entries:vec![("session-17:3:auto".into(),"Automatic".into()),
+            ("session-17:3:41".into(),"Measured region".into())],selected:Some(0)};
+        assert!(!download_region_has_choice(None));
+        assert!(!download_region_has_choice(Some(&empty)));
+        assert!(!download_region_has_choice(Some(&ChoiceOptions{selected:Some(0),..auto.clone()})));
+        assert!(download_region_has_choice(Some(&auto)));
+        assert!(download_region_has_choice(Some(&measured)));
+
+        let mut picker=ListedDropdown::default();
+        for status in [RegionProbeStatus::AwaitingReceipt,RegionProbeStatus::Empty,RegionProbeStatus::Offline] {
+            ctx.run_ui(egui::RawInput{screen_rect:Some(clip),..Default::default()},|ui|{
+                let body=input(clip,false,None);
+                assert!(!download_region_route_ready(&mut picker,ui.ctx(),DOWNLOADS,id,Some(&empty)));
+                assert!(!picker.is_open() && picker.fresh.is_none());
+                assert!(download_region_activation(&body,ui,id,&confirm_hit(),row,selector,3,Some(&empty))
+                    == W21BodyActivation::None);
+                assert!(!download_region_route_ready(&mut picker,ui.ctx(),DOWNLOADS,id,Some(&measured)),
+                    "a receipt in the same retired frame cannot replay A");
+                // Exact region-only branch must not affect other empty
+                // selector shapes or battery policy.
+                assert!(download_region_route_ready(&mut picker,ui.ctx(),DOWNLOADS,other,Some(&empty)));
+                assert!(download_region_route_ready(&mut picker,ui.ctx(),DISPLAY,id,Some(&empty)));
+                paint_settings_dropdown_box_impl(ui.painter(),selector,status.label(),false,1.0,false,None,true);
+                assert!(ui.ctx().data(|d|d.get_temp::<(egui::ViewportId,u64)>(
+                    Id::unique("w21-settings-body-confirm"))).is_none());
+            }).textures_delta.clear();
+        }
+        // A fresh current provider's sole *unselected* automatic choice is
+        // valid for saved manual, and measured alternatives are valid too.
+        ctx.run_ui(egui::RawInput{screen_rect:Some(clip),..Default::default()},|ui|{
+            let body=input(clip,false,None);
+            assert!(download_region_route_ready(&mut picker,ui.ctx(),DOWNLOADS,id,Some(&auto)));
+            let activation=download_region_activation(&body,ui,id,&confirm_hit(),row,selector,3,Some(&auto));
+            assert!(activation==W21BodyActivation::Confirm);
+            let step=StepAct{menu:Some(auto.clone()),run:Box::new(|_,_,_,_|panic!("synthetic callback must not run"))};
+            let origin=ListedChoiceOrigin{section:DOWNLOADS,row:id,title:"Download region".into(),
+                value:"Stored manual".into(),options:auto.clone()};
+            picker.route_row(ui.ctx(),origin,step,true);
+            assert!(picker.is_open() && picker.fresh.is_some());
+        }).textures_delta.clear();
+        // Revocation while the old specific picker is open closes it before
+        // a second pass or an old A can reach the prior immutable options.
+        ctx.run_ui(egui::RawInput{screen_rect:Some(clip),..Default::default()},|ui|{
+            assert!(!download_region_route_ready(&mut picker,ui.ctx(),DOWNLOADS,id,Some(&empty)));
+            assert!(!picker.is_open() && picker.fresh.is_none() && picker.closed_this_frame(ui.ctx()));
+            assert!(!download_region_route_ready(&mut picker,ui.ctx(),DOWNLOADS,id,Some(&measured)));
+            assert!(picker.draw(ui,clip,1.,&SettingsDropdownFrame{confirm:true,..Default::default()},None).is_none());
+        }).textures_delta.clear();
+        ctx.run_ui(egui::RawInput{screen_rect:Some(clip),..Default::default()},|ui|{
+            assert!(download_region_route_ready(&mut picker,ui.ctx(),DOWNLOADS,id,Some(&measured)));
+            let step=StepAct{menu:Some(measured.clone()),run:Box::new(|_,_,_,_|panic!("synthetic callback"))};
+            picker.route_row(ui.ctx(),ListedChoiceOrigin{section:DOWNLOADS,row:other,title:"Other row".into(),
+                value:"Automatic".into(),options:measured.clone()},step,true);
+            assert!(!download_region_route_ready(&mut picker,ui.ctx(),DOWNLOADS,id,Some(&empty)));
+            assert!(picker.is_open() && picker.fresh.is_some(),"unrelated picker must remain live");
+        }).textures_delta.clear();
+    }
+
+    #[test]
+    fn w52_download_region_pointer_release_cannot_cross_empty_or_replaced_receipt() {
+        let ctx=egui::Context::default();
+        let id=download_region_row_id();
+        let clip=r(0.,0.,400.,200.);
+        let row=r(20.,20.,360.,60.);
+        let selector=r(220.,30.,140.,40.);
+        let point=selector.center();
+        let event=|pressed|egui::Event::PointerButton{pos:point,pressed,
+            button:egui::PointerButton::Primary,modifiers:egui::Modifiers::NONE};
+        let menu=|epoch|ChoiceOptions{entries:vec![(format!("session-{epoch}:auto"),"Automatic".into()),
+            (format!("session-{epoch}:41"),"Measured".into())],selected:Some(0)};
+        let mut focus=Focus::default();
+        focus.current=Some(id);
+        let mut picker=ListedDropdown::default();
+        let mut accepted=Vec::new();
+        // Live down, invalid while held, old release on the fresh receipt;
+        // then the fresh independent click. A second transition remains
+        // ready but changes the provider option scope between down/up.
+        for (events,ready,epoch) in [
+            (vec![],true,3),
+            (vec![egui::Event::PointerMoved(point),event(true)],true,3),
+            (vec![],false,3),
+            (vec![event(false)],true,3),
+            (vec![],true,3),
+            (vec![event(true)],true,3),
+            (vec![event(false)],true,3),
+            (vec![event(true)],true,3),
+            (vec![event(false)],true,4),
+        ] {
+            ctx.run_ui(egui::RawInput{screen_rect:Some(clip),events,..Default::default()},|ui|{
+                let body=input(clip,false,None);
+                let menu=menu(epoch);
+                focus.begin(ui,None,false);
+                if !ready {
+                    assert!(!download_region_route_ready(&mut picker,ui.ctx(),DOWNLOADS,id,
+                        Some(&ChoiceOptions{entries:vec![],selected:None})));
+                    let lease_key=Id::unique(("w21-settings-body-pointer",ui.ctx().viewport_id()));
+                    assert!(ui.ctx().data(|d|d.get_temp::<W21BodyPointer>(lease_key)).is_none());
+                    accepted.push(false);
+                } else if download_region_recovery_ready(ui.ctx()) {
+                    let hit=body.focus_item(&mut focus,ui,id,row,clip);
+                    accepted.push(download_region_activation(&body,ui,id,&hit,row,selector,epoch,Some(&menu))
+                        == W21BodyActivation::Pointer);
+                } else {
+                    // Production also withholds hit/focus registration for
+                    // this fenced recovery pass.
+                    accepted.push(false);
+                }
+                focus.end(&[id],id);
+            }).textures_delta.clear();
+        }
+        assert_eq!(accepted,[false,false,false,false,false,false,true,false,false]);
     }
 
     #[test]
@@ -4039,6 +4250,10 @@ pub(super) fn draw_choice(
     let ChoicePresentation { reference, gap_style, gap2_system, skin_overlay, steam_skin, steam_launcher,
         section, x, width, control_scale, row_gap, row_clip, s, dir, field_label_font, field_note_font } = appearance;
     let ChoiceEntry { key, label, note, value, at_start, at_end, slider_fraction, wide_slider, step } = entry;
+    let download_region = steam_skin && section == DOWNLOADS && key == "dl-region";
+    let unavailable_download_region = download_region && !download_region_has_choice(step.menu.as_ref());
+    let blocked_download_region = unavailable_download_region
+        || (download_region && !download_region_recovery_ready(child.ctx()));
     let q = child.painter();
     let mut picked_step = None;
     use W21BodyActivation as Activation;
@@ -4263,7 +4478,7 @@ pub(super) fn draw_choice(
         return (y, picked_step);
     }
     let predicted_focus =
-        steam_skin && bp.focus.current == Some(Id::unique(("bp-set-row", section, key.as_str())));
+        steam_skin && !blocked_download_region && bp.focus.current == Some(Id::unique(("bp-set-row", section, key.as_str())));
     let choice_colors = |focused: bool| -> (Color32, Color32, Color32, Color32) {
         if steam_skin {
             let primary = steam_skin_settings::COLOR_SETTING_LABEL;
@@ -4305,7 +4520,7 @@ pub(super) fn draw_choice(
             .and_then(|index|menu.entries.get(index))).map(|(_,label)|label.clone())).flatten();
     let unavailable_appearance_filter = section == ACCESSIBILITY && key == "disp-acc-colorblind"
         && at_start && at_end && step.menu.is_none();
-    let dropdown = position_row || theme_row || listed_row || unavailable_mode || unavailable_appearance_filter;
+    let dropdown = position_row || theme_row || listed_row || unavailable_mode || unavailable_appearance_filter || blocked_download_region;
     let launcher_theme_row = theme_row && steam_launcher;
     let compact_refresh = settings_compact_display_refresh(
         steam_launcher && section == DISPLAY, listed_row || unavailable_mode, &key,
@@ -4398,7 +4613,25 @@ pub(super) fn draw_choice(
     }
     let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
     y += h + row_gap;
-    let (id, hit, shown) = register_row(bp, &key, r);
+    let (id, hit, shown) = if blocked_download_region {
+        // Same measured row and short backend reason, but no focus stop,
+        // pointer hit, action, or false highlighted selector. Keep the
+        // existing form-field privacy protection even while passive.
+        if unavailable_download_region {
+            retire_download_region_row(&mut bp.settings.listed_dropdown,child.ctx());
+        }
+        if bp.settings.pending_step.is_some_and(|(target,_)|target == download_region_row_id()) {
+            bp.settings.pending_step=None;
+        }
+        steam_skin_settings::paint_settings_field_card(q,r,false,s);
+        if steam_launcher && child.is_visible() {
+            crate::shell::protect_visible_form_field(child.ctx(),
+                Some(r.intersect(row_clip).intersect(q.clip_rect())),None);
+        }
+        (download_region_row_id(),Hit{focused:false,activated:false,glow:0.0,response:None},r)
+    } else {
+        register_row(bp, &key, r)
+    };
     if steam_skin && hit.focused != predicted_focus {
         let (lc, nc, vc, fc) = choice_colors(hit.focused);
         label_col = lc;
@@ -4431,6 +4664,8 @@ pub(super) fn draw_choice(
         };
         if let Some((face, clip)) = reader_face.as_ref().zip(reader_clip) {
             face.paint(q, selector, clip, hit.focused);
+        } else if blocked_download_region {
+            paint_settings_dropdown_box_impl(q,selector,&value,false,layout.paint_scale,false,None,true);
         } else if unavailable_mode || unavailable_appearance_filter {
             let mut faded = q.clone();
             faded.multiply_opacity(0.45);
@@ -4485,7 +4720,11 @@ pub(super) fn draw_choice(
             y = band.bottom() + row_gap;
         }
         let visible = r.intersect(reader_clip.unwrap_or(row_clip)).is_positive();
-        let activation = if let Some((face, clip)) = reader_face.as_ref().zip(reader_clip) {
+        let activation = if blocked_download_region {
+            Activation::None
+        } else if download_region {
+            download_region_activation(body_input,child,id,&hit,r,selector,bp.page_focus_epoch,step.menu.as_ref())
+        } else if let Some((face, clip)) = reader_face.as_ref().zip(reader_clip) {
             let font_size = face.galley.job.sections.first().map_or(0.0, |section| section.format.font_id.size);
             let scope = reader_language_pointer_scope(bp.page_focus_epoch, &value, selector, clip,
                 font_size, child.ctx().pixels_per_point());
@@ -4495,7 +4734,7 @@ pub(super) fn draw_choice(
         };
         let activated = activation != Activation::None;
         let was_open = settings_dropdown_open(bp);
-        if unavailable_appearance_filter
+        if blocked_download_region || unavailable_appearance_filter
             || (unavailable_mode && (key == "disp-refresh-rate" || key.starts_with("disp-rotation-"))) {
             // Pending/readback-invalid can arrive on a second pass of this same
             // frame. Retire the exact old source before it can consume A/touch.
