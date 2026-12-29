@@ -17888,6 +17888,10 @@ impl Online {
             report.errors.push((String::new(), "The selected installed copy changed during Steam Cloud work.".into()));
         }
         let cancelled = choice.as_ref().is_some_and(|ticket| ticket.revoked());
+        // Inspect the original operation, not the filtered launch below. A
+        // superseded launch, write, or delete's follow-up scan is not Check.
+        let initial_conflict_check = then_launch.is_none() && choice.is_none()
+            && matches!(&work, CloudWork::Sync(Mode::Check, ..));
         let launch = then_launch.filter(|_| !cancelled && turn == Some(self.cloud_turn) && !self.running.contains_key(&app_id));
         let changed = matches!(work, CloudWork::Upload | CloudWork::Sync(Mode::Sync | Mode::Upload, ..));
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -17956,12 +17960,24 @@ impl Online {
         let scoped_report = source.map(|source| Event::CloudSourceRead {
             source, read, request: request.as_ref().map(|(_, request)| *request), report: report.clone(),
         });
+        let conflict_notice = (initial_conflict_check && copy_current && !cancelled
+            && permit.valid() && self.link == Link::Online && !failed && conflict
+            && !changed_review && report.finished != 0 && report.uploaded == 0
+            && report.downloaded == 0 && origin.is_none())
+            .then(|| report.review.clone()).flatten();
         sink(Event::CloudReport { report, held_launch: launch.clone().filter(|_| origin.is_some()) });
         sink(Event::CloudQuotaReadFinished { owner, epoch: login_epoch, app_id, read, limit });
         if let Some(scoped_report) = scoped_report {
             sink(scoped_report);
         } else if let Some((source, request)) = request {
             sink(Event::CloudSourceReadRejected { source, request, busy: false });
+        }
+        if let Some(review) = conflict_notice && permit.valid() {
+            // FIFO follows the paired terminal report and quota read (even
+            // when the limit is unknown). No file names or raw errors travel.
+            sink(Event::CloudInitialConflictCheck {
+                owner, epoch: login_epoch, app_id, read, review,
+            });
         }
         if let Some(scope) = origin {
             sink(Event::LaunchScoped { scope, outcome: crate::LaunchOutcome::HeldCloudReview });

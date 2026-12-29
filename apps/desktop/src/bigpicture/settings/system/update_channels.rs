@@ -324,6 +324,7 @@ impl UpdateState {
             Some((previous, _)) if previous != epoch => {
                 self.badge_wake = Some((epoch, Some(now)));
                 self.native.retire_steam_channel(now);
+                self.native.retire_installed_os(now);
             }
             _ => {}
         }
@@ -483,11 +484,7 @@ fn channel_label(channel: Channel) -> &'static str {
 
 fn lookup_note(lookup: Lookup) -> &'static str {
     match lookup {
-        Lookup::NoOsAdapter => steam_system_text(
-            "No authenticated OS update reader connected", "Aucun lecteur de mise à jour du système authentifié",
-            "No hay lector autenticado de actualizaciones del sistema", "Нет подключенного доверенного системного обновления",
-            "尚未接通受信的系统更新读取端",
-        ),
+        Lookup::NoOsAdapter => os_lookup_note(lookup),
         Lookup::ManualArchive => steam_system_text(
             "Manual archive only; no verified release feed", "Archive manuelle uniquement ; aucun flux vérifié",
             "Solo archivo manual; no hay fuente verificada", "Только ручной архив; нет проверенного источника выпусков",
@@ -533,6 +530,67 @@ fn lookup_note(lookup: Lookup) -> &'static str {
     }
 }
 
+// The official System primary face should describe what the person can
+// actually learn, not the transport, key, provider implementation or IPC.
+fn os_lookup_note(lookup: Lookup) -> &'static str {
+    os_lookup_note_for(i18n::language(), lookup)
+}
+fn os_lookup_note_for(lang: i18n::Lang, lookup: Lookup) -> &'static str {
+    match lookup {
+        Lookup::NoOsAdapter | Lookup::ManualArchive => steam_system_text_for(lang,
+            "System update checks are temporarily unavailable",
+            "Vérification des mises à jour système temporairement indisponible",
+            "No se pueden comprobar las actualizaciones del sistema ahora",
+            "Проверка обновлений ОС временно недоступна",
+            "暂时无法检查系统更新",
+        ),
+        Lookup::MissingTrust | Lookup::Invalid => steam_system_text_for(lang,
+            "Could not verify system update status",
+            "Impossible de vérifier l’état des mises à jour système",
+            "No se pudo verificar el estado de las actualizaciones del sistema",
+            "Не удалось подтвердить состояние обновлений ОС",
+            "无法验证系统更新状态",
+        ),
+        Lookup::ProviderGone => steam_system_text_for(lang,
+            "System update service unavailable",
+            "Service de mise à jour du système indisponible",
+            "Servicio de actualización del sistema no disponible",
+            "Служба обновлений ОС недоступна",
+            "系统更新服务不可用",
+        ),
+        Lookup::Checking => steam_system_text_for(lang,
+            "Checking system update status…", "Vérification de l’état des mises à jour…",
+            "Consultando el estado de las actualizaciones…", "Проверка состояния обновлений ОС…",
+            "正在检查系统更新状态…",
+        ),
+        Lookup::Refused => steam_system_text_for(lang,
+            "Could not check for system updates",
+            "Impossible de rechercher les mises à jour système",
+            "No se pudieron comprobar las actualizaciones del sistema",
+            "Не удалось проверить обновления ОС", "无法检查系统更新",
+        ),
+        Lookup::TimedOut => steam_system_text_for(lang,
+            "System update check timed out", "Délai de vérification des mises à jour dépassé",
+            "Se agotó el tiempo para comprobar las actualizaciones", "Истекло время проверки обновлений",
+            "系统更新检查超时",
+        ),
+        Lookup::Expired => steam_system_text_for(lang,
+            "Update status expired. Check again.", "État des mises à jour expiré. Revérifiez.",
+            "El estado de actualización caducó. Comprueba de nuevo.",
+            "Сведения об обновлениях устарели. Проверьте снова.", "更新状态已过期，请重新检查。",
+        ),
+        Lookup::Platform | Lookup::Paused => i18n::tr_for_language(lang, "Unavailable"),
+        Lookup::WaitingForReader => steam_system_text_for(lang,
+            "Waiting for the previous status check to finish",
+            "En attente de la fin de la vérification précédente",
+            "Esperando a que termine la comprobación anterior",
+            "Ожидание завершения предыдущей проверки",
+            "正在等待上一次状态检查结束",
+        ),
+        Lookup::Ready => "",
+    }
+}
+
 fn channel_row(
     shared: &Shared, target: Target, epoch: u64, status: Option<ManagedStatus>, lookup: Lookup, now: Instant,
 ) -> Row {
@@ -541,9 +599,12 @@ fn channel_row(
     let choices = status.as_ref().map(|s| s.allowed_choices(now)).unwrap_or_default();
     let selected = choices.iter().position(|value| *value == current);
     let locked = selected.is_none();
+    let lookup_summary = if target == Target::Os {
+        os_lookup_note(if lookup == Lookup::Ready && status.is_none() { Lookup::Invalid } else { lookup })
+    } else { lookup_note(lookup) };
     let note = match &status {
-        _ if matches!(lookup, Lookup::Checking | Lookup::WaitingForReader) => lookup_note(lookup),
-        None => lookup_note(lookup),
+        _ if matches!(lookup, Lookup::Checking | Lookup::WaitingForReader) => lookup_summary,
+        None => lookup_summary,
         Some(_) if locked => steam_system_text(
             "Channel status or choices unavailable", "État ou choix du canal indisponibles",
             "Estado u opciones del canal no disponibles", "Канал или список недоступен",
@@ -854,12 +915,59 @@ fn verified_candidate_label() -> &'static str {
     )
 }
 
-fn no_verified_candidate() -> &'static str {
-    steam_system_text(
-        "No verified update candidate", "Aucun candidat de mise à jour vérifié",
-        "No hay una actualización candidata verificada", "Нет проверенного кандидата обновления",
-        "没有已验证的更新候选版本",
+fn os_available_update_label() -> &'static str {
+    os_available_update_label_for(i18n::language())
+}
+fn os_available_update_label_for(lang: i18n::Lang) -> &'static str {
+    steam_system_text_for(lang,
+        "Update available:", "Mise à jour disponible :", "Actualización disponible:",
+        "Доступно обновление:", "有可用更新：",
     )
+}
+
+fn no_verified_candidate() -> &'static str {
+    no_verified_candidate_for(i18n::language())
+}
+fn no_verified_candidate_for(lang: i18n::Lang) -> &'static str {
+    // A live, verified source reported no candidate. This is NOT evidence
+    // that an online check just happened or that the installed version is
+    // the latest public release.
+    steam_system_text_for(lang,
+        "No update reported", "Aucune mise à jour signalée",
+        "No se notificaron actualizaciones", "Доступные обновления не указаны",
+        "当前未报告可用更新",
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OsUpdateReadout<'a> {
+    Checking(Lookup),
+    Available(&'a ManagedStatus, &'a str),
+    NoUpdateReported,
+    Unavailable(Lookup),
+}
+
+fn os_update_readout(status: Option<&ManagedStatus>, lookup: Lookup, now: Instant) -> OsUpdateReadout<'_> {
+    use OsUpdateReadout::*;
+    if matches!(lookup, Lookup::Checking | Lookup::WaitingForReader) {
+        return Checking(lookup);
+    }
+    if lookup != Lookup::Ready { return Unavailable(lookup); }
+    let Some(status) = status.filter(|status| status.belongs_to(Target::Os)) else {
+        return Unavailable(Lookup::Invalid);
+    };
+    if status.current.seen > now || status.candidate.seen > now {
+        return Unavailable(Lookup::Invalid);
+    }
+    if !status.live(now) || status.current.read(now).is_none() || status.candidate.read(now).is_none() {
+        return Unavailable(Lookup::Expired);
+    }
+    if status.current(now).is_none() { return Unavailable(Lookup::Invalid); }
+    match status.candidate.read(now) {
+        Some(Some(version)) if valid_version(version) => Available(status, version),
+        Some(None) => NoUpdateReported,
+        _ => Unavailable(Lookup::Invalid),
+    }
 }
 
 fn software_update_status_label() -> &'static str {
@@ -890,12 +998,11 @@ fn managed_recheck_row(state: &Shared, target: Target, epoch: u64, lookup: Looku
 fn os_update_rows(state: &Shared, now: Instant, status: Option<&ManagedStatus>,
     epoch: u64, lookup: Lookup, retry: bool) -> Vec<Row>
 {
-    let candidate = status.filter(|status| lookup == Lookup::Ready && status.belongs_to(Target::Os))
-        .and_then(|status| Some((status, status.candidate(now)?.to_owned())));
-    if let Some((reviewed, version)) = candidate {
+    let readout = os_update_readout(status, lookup, now);
+    if let OsUpdateReadout::Available(reviewed, version) = readout {
         let preview = state.clone();
         let snapshot = (*reviewed).clone();
-        let proposed = version.clone();
+        let proposed = version.to_owned();
         return vec![
             action_row(OS_REVIEW_ROW, icons::REFRESH, t!("Preview|update channel"),
                 act(move |bp, f, ctx| {
@@ -908,24 +1015,32 @@ fn os_update_rows(state: &Shared, now: Instant, status: Option<&ManagedStatus>,
                     }
                     ctx.request_repaint();
                 })),
-            info(verified_candidate_label(), version),
+            info(os_available_update_label(), version),
         ];
     }
-    let primary = if matches!(lookup, Lookup::Checking | Lookup::WaitingForReader) {
+    let primary = if matches!(readout, OsUpdateReadout::Checking(_)) {
         info(t!("Software Updates"), t!("Checking"))
     } else if retry {
-        let action = if matches!(lookup, Lookup::Ready | Lookup::NoOsAdapter) {
+        // Preserve the official check control where a matching read is
+        // possible, including discovery after the OS source was absent.
+        // It re-reads only the configured source; it never starts a service,
+        // claims an online check or falls through to the Aurora cache.
+        let action = if matches!(readout, OsUpdateReadout::NoUpdateReported
+            | OsUpdateReadout::Unavailable(Lookup::NoOsAdapter)) {
             t!("Check for updates")
-        } else {
-            t!("Retry")
-        };
+        } else { t!("Retry") };
         managed_recheck_row(state, Target::Os, epoch, lookup, OS_CHECK_ROW, action)
     } else {
+        // Existing renderer recognizes this as the disabled native face.
+        // The reason row explicitly explains why no action can be used.
         info(t!("Software Updates"), t!("Check for updates"))
     };
-    let reason = lookup_note(lookup);
-    vec![primary, info(software_update_status_label(),
-        if reason.is_empty() { no_verified_candidate() } else { reason })]
+    let reason = match readout {
+        OsUpdateReadout::Checking(phase) | OsUpdateReadout::Unavailable(phase) => os_lookup_note(phase),
+        OsUpdateReadout::NoUpdateReported => no_verified_candidate(),
+        OsUpdateReadout::Available(..) => unreachable!("candidate covered above"),
+    };
+    vec![primary, info(software_update_status_label(), reason)]
 }
 
 fn project_rows(state: &Shared, now: Instant, projection: RowProjection) -> UpdateRows {
@@ -941,13 +1056,14 @@ fn project_rows(state: &Shared, now: Instant, projection: RowProjection) -> Upda
         ],
         maintenance: vec![channel_row(state, Target::Client, client_epoch, client.clone(), client_lookup, now)],
     };
-    if let Some(installed) = installed_os {
-        // Do not label an installed version as an available update or attach
-        // a preview/action to these observational fields.
-        out.maintenance.push(info(installed_os_version_label(), installed.version));
-        if let Some(image) = installed.image {
-            out.maintenance.push(info(booted_os_image_label(), image.reference));
-        }
+    // Show the actual passive version beside update status even when the
+    // signed reader is absent. Keep one stable non-interactive row; neither
+    // an installed version nor an unknown value can turn into a candidate,
+    // a check timestamp, an enabled action or an up-to-date claim.
+    out.updates.push(info(installed_os_version_label(),
+        installed_os.as_ref().map_or_else(|| t!("Unknown").to_owned(), |installed| installed.version.clone())));
+    if let Some(image) = installed_os.and_then(|installed| installed.image) {
+        out.maintenance.push(info(booted_os_image_label(), image.reference));
     }
     // Aurora's own read/update controls belong only to its separate
     // maintenance group. The OS control is already in the primary row above.
@@ -963,7 +1079,7 @@ fn project_rows(state: &Shared, now: Instant, projection: RowProjection) -> Upda
             client_lookup, "sys-client-update-read-retry", &label));
     }
     for (target, epoch, snapshot) in [(Target::Os, os_epoch, os), (Target::Client, client_epoch, client)] {
-        if let Some(status) = snapshot.as_ref().filter(|value| value.live(now)) {
+        if let Some(status) = snapshot.as_ref().filter(|value| value.belongs_to(target) && value.live(now)) {
             if let Some(deployment) = &status.deployment {
                 out.maintenance.push(info(&format!("{} · {}", target.label(), t!("Version")), deployment));
             }
@@ -1150,7 +1266,7 @@ mod tests {
         let rows = os_update_rows(&shared, now, Some(&candidate), 7, Lookup::Ready, true);
         button(&rows[0], OS_REVIEW_ROW, t!("Preview|update channel"));
         assert!(matches!(&rows[1], Row::Info { label, value }
-            if label == verified_candidate_label() && value == "0.8.1-rc1"));
+            if label == os_available_update_label() && value == "0.8.1-rc1"));
         assert_eq!(rows.len(), 2);
 
         let mut no_candidate = candidate.clone();
@@ -1161,15 +1277,15 @@ mod tests {
         let rows = os_update_rows(&shared, now, Some(&candidate), 7, Lookup::Checking, false);
         assert!(matches!(&rows[0], Row::Info { label, value }
             if label == t!("Software Updates") && value == t!("Checking")));
-        assert!(matches!(&rows[1], Row::Info { value, .. } if value == lookup_note(Lookup::Checking)));
+        assert!(matches!(&rows[1], Row::Info { value, .. } if value == os_lookup_note(Lookup::Checking)));
         assert!(!rows.iter().any(|row| matches!(row, Row::Button { .. })));
 
         let rows = os_update_rows(&shared, now, None, 8, Lookup::TimedOut, true);
         button(&rows[0], OS_CHECK_ROW, t!("Retry"));
-        assert!(matches!(&rows[1], Row::Info { value, .. } if value == lookup_note(Lookup::TimedOut)));
+        assert!(matches!(&rows[1], Row::Info { value, .. } if value == os_lookup_note(Lookup::TimedOut)));
         let rows = os_update_rows(&shared, now, None, 8, Lookup::NoOsAdapter, true);
         button(&rows[0], OS_CHECK_ROW, t!("Check for updates"));
-        assert!(matches!(&rows[1], Row::Info { value, .. } if value == lookup_note(Lookup::NoOsAdapter)));
+        assert!(matches!(&rows[1], Row::Info { value, .. } if value == os_lookup_note(Lookup::NoOsAdapter)));
         let rows = os_update_rows(&shared, now, None, 8, Lookup::Platform, false);
         assert!(matches!(&rows[0], Row::Info { label, value }
             if label == t!("Software Updates") && value == t!("Check for updates")));
@@ -1177,11 +1293,93 @@ mod tests {
 
         let foreign = status(Target::Client, now);
         let rows = os_update_rows(&shared, now, Some(&foreign), 9, Lookup::Ready, true);
-        button(&rows[0], OS_CHECK_ROW, t!("Check for updates"));
+        button(&rows[0], OS_CHECK_ROW, t!("Retry"));
+        assert!(matches!(&rows[1], Row::Info { value, .. } if value == os_lookup_note(Lookup::Invalid)));
         let rows = os_update_rows(&shared, candidate.expires, Some(&candidate), 9, Lookup::Expired, true);
         button(&rows[0], OS_CHECK_ROW, t!("Retry"));
         assert!(rows.iter().all(|row| !matches!(row, Row::Button { key, .. } if key == OS_REVIEW_ROW)));
         assert!(shared.lock().unwrap().preview.is_none(), "projection never executes any action");
+    }
+
+    #[test]
+    fn w52_system_update_readout_partitions_live_candidate_no_report_and_missing_proof() {
+        use OsUpdateReadout::*;
+        let now=Instant::now();
+        let os=status(Target::Os,now);
+        let client=status(Target::Client,now);
+        assert_eq!(os_update_readout(Some(&os),Lookup::Ready,now),Available(&os,"0.8.1-rc1"));
+        let mut none=os.clone();
+        none.candidate.value=None;
+        assert_eq!(os_update_readout(Some(&none),Lookup::Ready,now),NoUpdateReported);
+        for phase in [Lookup::Checking,Lookup::WaitingForReader] {
+            assert_eq!(os_update_readout(Some(&os),phase,now),Checking(phase));
+        }
+        for phase in [Lookup::NoOsAdapter,Lookup::ProviderGone,Lookup::Refused,
+                      Lookup::MissingTrust,Lookup::Invalid,Lookup::TimedOut,Lookup::Expired] {
+            assert_eq!(os_update_readout(Some(&os),phase,now),Unavailable(phase));
+        }
+        assert_eq!(os_update_readout(None,Lookup::Ready,now),Unavailable(Lookup::Invalid));
+        assert_eq!(os_update_readout(Some(&client),Lookup::Ready,now),Unavailable(Lookup::Invalid));
+        assert_eq!(os_update_readout(Some(&os),Lookup::Ready,os.expires),Unavailable(Lookup::Expired));
+        assert_eq!(os_update_readout(Some(&none),Lookup::Ready,none.expires),Unavailable(Lookup::Expired));
+        let mut stale=os.clone();
+        stale.expires += Duration::from_secs(1);
+        stale.current.seen += Duration::from_secs(1);
+        let later=now+CACHE_MAX_AGE;
+        assert_eq!(os_update_readout(Some(&stale),Lookup::Ready,later),Unavailable(Lookup::Expired));
+        assert_eq!(os_update_readout(Some(&stale),Lookup::Ready,now),Unavailable(Lookup::Invalid));
+        let mut malformed=os.clone();
+        malformed.candidate.value=Some("bad version".into());
+        assert_eq!(os_update_readout(Some(&malformed),Lookup::Ready,now),Unavailable(Lookup::Invalid));
+        let mut unknown=os.clone();
+        unknown.current.value=Some(Channel::Unknown);
+        assert_eq!(os_update_readout(Some(&unknown),Lookup::Ready,now),Unavailable(Lookup::Invalid));
+        let fresh=status(Target::Os,later);
+        assert_eq!(os_update_readout(Some(&fresh),Lookup::Ready,later),Available(&fresh,"0.8.1-rc1"));
+    }
+
+    #[test]
+    fn w52_system_update_installed_cache_steam_and_aurora_never_make_os_candidate() {
+        let now=Instant::now();
+        let state=Shared::default();
+        let installed=InstalledOs { version:"44.fixture".into(), image:None };
+        let aurora=status(Target::Client,now);
+        for phase in [Lookup::NoOsAdapter,Lookup::Checking,Lookup::TimedOut,Lookup::Expired] {
+            let groups=project_rows(&state,now,RowProjection {
+                installed_os:Some(installed.clone()), steam_channel:Some(SteamClientChannel::Stable),
+                os:None, client:Some(aurora.clone()), os_epoch:4, client_epoch:9,
+                os_lookup:phase, client_lookup:Lookup::Ready, retry_os:phase!=Lookup::Checking,
+                retry_client:true, cache:"9.9.9 fixture (unverified)".into(),
+                running:None, seen_request:0, preview:None, resolution:None,
+            });
+            assert!(matches!(&groups.updates[1],Row::Info{value,..} if value==os_lookup_note(phase)));
+            assert!(matches!(&groups.updates[2],Row::Info{label,value}
+                if label==installed_os_version_label() && value==&installed.version));
+            assert!(!groups.updates.iter().any(|row|matches!(row,Row::Button{key,..} if key==OS_REVIEW_ROW)));
+            assert!(!groups.updates.iter().any(|row|matches!(row,Row::Info{label,value}
+                if label==os_available_update_label() || value.contains("9.9.9") || value=="0.8.1-rc1")));
+            assert!(matches!(&groups.beta[1],Row::Choice{value,step,..}
+                if value=="Steam Stable" && step.menu.is_none()));
+            assert!(groups.maintenance.iter().any(|row|matches!(row,Row::Button{key,..} if key=="sys-client-review-release")));
+        }
+        assert!(state.lock().unwrap().preview.is_none());
+    }
+
+    #[test]
+    fn w52_system_update_reasons_are_distinct_and_translated_without_global_language_change() {
+        let phases=[Lookup::NoOsAdapter,Lookup::Invalid,Lookup::ProviderGone,Lookup::Checking,
+                    Lookup::Refused,Lookup::TimedOut,Lookup::Expired,Lookup::WaitingForReader];
+        for lang in i18n::Lang::ALL {
+            let notes=phases.map(|phase| os_lookup_note_for(lang,phase));
+            assert!(notes.iter().all(|note| !note.is_empty()));
+            assert_eq!(notes.iter().collect::<std::collections::BTreeSet<_>>().len(),notes.len());
+            assert_ne!(no_verified_candidate_for(lang),os_available_update_label_for(lang));
+            if lang!=i18n::Lang::English {
+                assert!(notes.iter().zip(phases).all(|(note,phase)| *note!=os_lookup_note_for(i18n::Lang::English,phase)));
+                assert_ne!(no_verified_candidate_for(lang),no_verified_candidate_for(i18n::Lang::English));
+                assert_ne!(os_available_update_label_for(lang),os_available_update_label_for(i18n::Lang::English));
+            }
+        }
     }
 
     #[test]
@@ -1210,7 +1408,7 @@ mod tests {
         });
         assert!(matches!(&groups.updates[0], Row::Info { value, .. } if value == t!("Checking")));
         assert!(matches!(&groups.updates[1], Row::Info { value, .. }
-            if value == lookup_note(Lookup::WaitingForReader)));
+            if value == os_lookup_note(Lookup::WaitingForReader)));
         assert!(!groups.maintenance.iter().any(|row|
             matches!(row, Row::Button { key, .. } if key == "sys-client-review-release")));
     }
@@ -1235,12 +1433,14 @@ mod tests {
         assert!(matches!(&groups.beta[0], Row::Choice { key, value, at_start: true, at_end: true, step, .. } if key == OS_ROW && value == "testing" && step.menu.is_none()));
         assert!(matches!(&groups.beta[1], Row::Choice { key, step, .. }
             if key == "sys-steam-update-channel" && step.menu.is_none()));
-        assert!(groups.maintenance.iter().any(|row| matches!(row, Row::Info { label, value }
-            if label == installed_os_version_label() && value == &observed.version)));
+        assert!(matches!(&groups.updates[2], Row::Info { label, value }
+            if label == installed_os_version_label() && value == &observed.version));
+        assert!(!groups.maintenance.iter().any(|row| matches!(row, Row::Info { label, .. }
+            if label == installed_os_version_label())));
         assert!(groups.maintenance.iter().any(|row| matches!(row, Row::Info { label, value }
             if label == booted_os_image_label() && value == "ghcr.io/armada-os/armada:testing")));
         assert!(!groups.updates.iter().any(|row| matches!(row, Row::Button { key, .. } if key == OS_REVIEW_ROW)));
-        assert!(matches!(&groups.updates[1], Row::Info { value, .. } if value == lookup_note(Lookup::NoOsAdapter)));
+        assert!(matches!(&groups.updates[1], Row::Info { value, .. } if value == os_lookup_note(Lookup::NoOsAdapter)));
         assert!(state.lock().unwrap().preview.is_none());
     }
 

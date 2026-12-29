@@ -2562,6 +2562,9 @@ pub enum Event {
     /// Result of a Steam Cloud sync. `held_launch` is set when the game
     /// wasn't started because of conflicts (its launch arguments).
     CloudReport { report: model::CloudReport, held_launch: Option<LaunchArgs> },
+    /// Read-only, non-launch Check produced this exact actionable conflict.
+    /// Presentation only: never authorizes a write, a choice, or a launch.
+    CloudInitialConflictCheck { owner: SteamId, epoch: u64, app_id: AppId, read: u64, review: Arc<()> },
     /// Independently signed worker result, including an empty successful list.
     CloudSourceRead { source: CloudReportSource, read: u64, request: Option<u64>, report: model::CloudReport },
     /// The selected read did not yield a verified result for this copy.

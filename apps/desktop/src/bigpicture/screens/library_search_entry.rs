@@ -520,6 +520,9 @@ struct FriendSearchHit {
     status: String,
     avatar_url: String,
     accent: Color32,
+    // Typed matching already uses these same current persona fields. Keep
+    // them only in the ephemeral admitted hit for relevance, not in Visit.
+    rank_aliases: Vec<String>,
 }
 
 enum UnifiedCard<'a> {
@@ -547,6 +550,96 @@ impl UnifiedCard<'_> {
                 .map(|key| FocusAnchor::Friend { key, slot }),
         }
     }
+}
+
+/// One admitted snapshot drives both the typed All grid and its count.
+struct AllProjection<'a> {
+    cards: Vec<UnifiedCard<'a>>,
+    // Number of distinct current *visible* Store app rows, including proven
+    // overlaps with local games/tools. No unreturned page is guessed.
+    store_visible: usize,
+}
+
+impl<'a> AllProjection<'a> {
+    fn collect(
+        library: Option<&'a LibraryPartition>, shortcuts: &'a [ShortcutRow],
+        friends: &'a [FriendSearchHit], store: &'a [store::Item],
+    ) -> Self {
+        let mut cards = Vec::new();
+        let mut seen_apps = HashSet::with_capacity(library.map_or(0, |p| p.hits.len()));
+        for (id, title) in library.into_iter().flat_map(|p| p.group(&p.games)) {
+            if id != 0 && seen_apps.insert(id) {
+                cards.push(UnifiedCard::Library { id, title, source: Source::Library });
+            }
+        }
+        // Shortcut keys and SteamIDs are different identity domains, even
+        // when their numbers or display names equal a Steam AppID.
+        cards.extend(shortcuts.iter().map(UnifiedCard::Shortcut));
+        let mut seen_friends = HashSet::new();
+        cards.extend(friends.iter().filter(|fr| seen_friends.insert(fr.steam_id))
+            .map(UnifiedCard::Friend));
+        let mut store_seen = HashSet::new();
+        for item in store {
+            if item.app_id == 0 || !store_seen.insert(item.app_id) {
+                continue;
+            }
+            // Retain the local copy's native action/identity for an exact
+            // same-AppID overlap, including a matching local tool.
+            if !library.is_some_and(|p| p.tool_ids.contains(&item.app_id))
+                && seen_apps.insert(item.app_id)
+            {
+                cards.push(UnifiedCard::Store(item));
+            }
+        }
+        for (id, title) in library.into_iter().flat_map(|p| p.group(&p.tools)) {
+            if id != 0 && seen_apps.insert(id) {
+                cards.push(UnifiedCard::Library { id, title, source: Source::Library });
+            }
+        }
+        Self { cards, store_visible: store_seen.len() }
+    }
+
+    /// The displayed count is the known visible union plus the part of the
+    /// authoritative Store total not represented by current visible rows.
+    /// A known duplicate is counted once; unseen overlap is never subtracted.
+    /// Partial positive evidence remains useful; only all-complete zero is zero.
+    fn display_count(&self, store_total: Option<usize>, complete_sources: bool) -> Option<usize> {
+        let extra = store_total.map_or(0, |total| total.saturating_sub(self.store_visible));
+        let total = self.cards.len().saturating_add(extra);
+        (total > 0 || (complete_sources && store_total == Some(0))).then_some(total)
+    }
+
+    fn rank(&mut self, query: &str, library: Option<&LibraryPartition>, store: &[store::Item]) {
+        if query.trim().is_empty() || self.cards.len() < 2 { return; }
+        let installed: HashSet<_> = library.into_iter().flat_map(|p| p.hits.iter())
+            .filter_map(|(id, _, installed)| installed.then_some(*id)).collect();
+        // A visible same-AppID Store title is a proven alias of the retained
+        // local app; no alias crosses source types or a hidden/unseen row.
+        let store_aliases: BTreeMap<_, _> = store.iter()
+            .map(|item| (item.app_id, item.name.as_str())).collect();
+        let order = {
+            let rows: Vec<_> = self.cards.iter().map(|card| match card {
+                UnifiedCard::Library { id, title, .. } =>
+                    (*title, store_aliases.get(id).copied().into_iter().collect(),
+                     installed.contains(id)),
+                UnifiedCard::Shortcut(row) => (row.name.as_str(), Vec::new(), false),
+                UnifiedCard::Friend(fr) => (fr.name.as_str(),
+                    fr.rank_aliases.iter().map(String::as_str).collect(), false),
+                UnifiedCard::Store(item) => (item.name.as_str(), Vec::new(), false),
+                // More/Next are appended only after relevance ranking.
+                UnifiedCard::GoToStore(_) | UnifiedCard::ContinueStore(_, _) =>
+                    ("", Vec::new(), false),
+            }).collect();
+            crate::bigpicture::search_rank::ranked_admitted_indices(query, &rows)
+        };
+        reorder_admitted(&mut self.cards, order);
+    }
+}
+
+fn reorder_admitted<T>(rows: &mut Vec<T>, order: Vec<usize>) {
+    let mut indexed: Vec<_> = std::mem::take(rows).into_iter().map(Some).collect();
+    debug_assert_eq!(indexed.len(), order.len());
+    rows.extend(order.into_iter().map(|i| indexed[i].take().expect("unique admitted rank ordinal")));
 }
 
 #[derive(Clone)]
@@ -1457,7 +1550,18 @@ fn ordered_motion_witness<T: std::hash::Hash>(rows: impl ExactSizeIterator<Item 
 }
 
 fn search_friends(state: &client::State, raw_query: &str) -> Vec<FriendSearchHit> {
-    search_friend_rows(state, raw_query, false)
+    let mut hits = search_friend_rows(state, raw_query, false);
+    // The provider's equal-name order can come from a hash map. Resolve
+    // same-name peers by the complete SteamID before the typed ranker.
+    hits.sort_by(|a, b| crate::bigpicture::search_rank::cmp_normalized(&a.name, &b.name)
+        .then_with(|| a.name.cmp(&b.name)).then_with(|| a.steam_id.cmp(&b.steam_id)));
+    let order = {
+        let rows: Vec<_> = hits.iter().map(|fr| (fr.name.as_str(),
+            fr.rank_aliases.iter().map(String::as_str).collect(), false)).collect();
+        crate::bigpicture::search_rank::ranked_admitted_indices(raw_query, &rows)
+    };
+    reorder_admitted(&mut hits, order);
+    hits
 }
 
 fn search_friend_rows(state: &client::State, raw_query: &str, allow_idle: bool) -> Vec<FriendSearchHit> {
@@ -1493,6 +1597,11 @@ fn search_friend_rows(state: &client::State, raw_query: &str, allow_idle: bool) 
                 status: crate::shell::status_text(state, &fr),
                 avatar_url: model::art::avatar_full(fr.avatar_hash.as_deref()),
                 accent,
+                rank_aliases: if q.is_empty() { Vec::new() } else {
+                    std::iter::once(fr.name.as_str())
+                        .chain(fr.nickname.as_deref()).chain(fr.game_name.as_deref())
+                        .filter(|name| !name.is_empty()).map(str::to_owned).collect()
+                },
             }
         })
         .collect()
@@ -2719,11 +2828,28 @@ impl Entry {
                 None
             };
 
-        let pill_counts = search_pill_counts(
+        let store_items: &[store::Item] = match store_rows.as_ref() {
+            Some(Projection::Ready(items) | Projection::Partial(items, _)) => items.as_slice(),
+            _ => &[],
+        };
+        let shortcuts = shortcut_rows.as_deref().unwrap_or_default();
+        // Blank search keeps its existing lightweight cached counts and
+        // idle sort. A typed All projection is assembled from this pass's
+        // already-admitted rows, even while another tab is selected.
+        let mut typed_all = (!query_empty).then(||
+            AllProjection::collect(lib_partition.as_deref(), shortcuts, &friend_hits, store_items));
+        let mut pill_counts = search_pill_counts(
             query_empty,
             || read_idle_counts(&self.owner, ui, f, shortcut_count),
             || self.ext.filtered_counts(&self.visit, store_poll_current),
         );
+        let current_store_total = pill_counts[3];
+        if let Some(all) = typed_all.as_ref() {
+            let complete_sources = matches!(&lib_rows, Projection::Ready(_) | Projection::Empty)
+                && shortcut_count.is_some() && friend_count.is_some()
+                && matches!(store_rows.as_ref(), Some(Projection::Ready(_) | Projection::Empty));
+            pill_counts[0] = all.display_count(current_store_total, complete_sources);
+        }
         let pill_font = w::font_bold(12.0 * s);
         let p = ui.painter().clone();
         // Same QA-only paint gate as the Home/Library cover probe; no extra
@@ -2828,8 +2954,13 @@ impl Entry {
                 self.visit.key(Source::Store, 0), self.visit.store_continue(),
                 store_motion_witness(store_rows.as_ref(), self.visit.pill_count(Scope::Store), |item| item.app_id),
                 self.ext.library_paint_generation,
-                ordered_motion_witness(friend_hits.iter().map(|friend| friend.steam_id)),
-                shortcut_rows.as_deref().map(|rows| ordered_motion_witness(rows.iter().map(|row| row.key))),
+                // Relevance can change without an ID changing. Bind a tab
+                // transition's outgoing paint to the actual rank inputs.
+                ordered_motion_witness(store_items.iter().map(|item| (item.app_id, item.name.as_str()))),
+                ordered_motion_witness(friend_hits.iter().map(|friend|
+                    (friend.steam_id, friend.name.as_str(), &friend.rank_aliases))),
+                shortcut_rows.as_deref().map(|rows| ordered_motion_witness(rows.iter().map(|row|
+                    (row.key, row.name.as_str())))),
                 ordered_motion_witness(hidden_hits.iter().map(|(id, _, _)| *id))))));
         let interrupt = bp.focus.moved
             || bp.focus.current.is_some_and(|id| bp.focus.controller_press_on(id))
@@ -2888,7 +3019,13 @@ impl Entry {
             };
             let store_awaits_submit = matches!(store_rows.as_ref(), Some(Projection::AwaitingSubmit));
             let store_source_state = if query_empty { All::Empty } else {
-                store_rows.as_ref().map_or(All::Unknown, All::from_projection)
+                // A capped/filtered current page may contain no visible
+                // rows even when its full count is positive or unknown.
+                // Only a proven zero may certify the typed All empty state.
+                match store_rows.as_ref() {
+                    Some(Projection::Empty) if current_store_total != Some(0) => All::Unknown,
+                    other => other.map_or(All::Unknown, All::from_projection),
+                }
             };
             let aggregate = projection::all_sources_state([library_source, friends_source, store_source_state]);
             // A current signed-in offline owner is different from a missing
@@ -2897,39 +3034,16 @@ impl Entry {
             let friends_offline = !friend_ready && self.owner.current_offline();
             let all_offline = friends_offline || store_offline;
 
-            let store_items: &[store::Item] = match store_rows.as_ref() {
-                Some(Projection::Ready(items) | Projection::Partial(items, _)) => items.as_slice(),
-                _ => &[],
-            };
-
             // 4. Build unified continuous card list for the active tab (zero stacked split sections in `All`).
             let mut cards: Vec<UnifiedCard<'_>> = Vec::new();
             let lib_games = lib_partition.as_deref().into_iter().flat_map(|p| p.group(&p.games));
             let lib_tools = lib_partition.as_deref().into_iter().flat_map(|p| p.group(&p.tools));
-            let shortcuts = shortcut_rows.as_deref().unwrap_or_default();
             match self.ext.tab {
                 SearchTab::All => {
-                    let mut seen_apps = HashSet::with_capacity(lib_count.unwrap_or(0));
-                    for (id, title) in lib_games {
-                        seen_apps.insert(id);
-                        cards.push(UnifiedCard::Library { id, title, source: Source::Library });
-                    }
-                    cards.extend(shortcuts.iter().map(UnifiedCard::Shortcut));
-                    for fr in &friend_hits {
-                        cards.push(UnifiedCard::Friend(fr));
-                    }
-                    for item in store_items {
-                        if !lib_partition.as_ref().is_some_and(|p| p.tool_ids.contains(&item.app_id))
-                            && seen_apps.insert(item.app_id)
-                        {
-                            cards.push(UnifiedCard::Store(item));
-                        }
-                    }
-                    for (id, title) in lib_tools {
-                        if seen_apps.insert(id) {
-                            cards.push(UnifiedCard::Library { id, title, source: Source::Library });
-                        }
-                    }
+                    let mut all = typed_all.take().unwrap_or_else(||
+                        AllProjection::collect(lib_partition.as_deref(), shortcuts, &friend_hits, store_items));
+                    all.rank(&query, lib_partition.as_deref(), store_items);
+                    cards = all.cards;
                 }
                 SearchTab::Library => {
                     for (id, title) in lib_games {
@@ -4336,8 +4450,92 @@ mod tests {
     fn w19_friend(id: u64) -> FriendSearchHit {
         FriendSearchHit {
             steam_id: id, name: "Same Name".into(), status: String::new(),
-            avatar_url: String::new(), accent: Color32::GRAY,
+            avatar_url: String::new(), accent: Color32::GRAY, rank_aliases: Vec::new(),
         }
+    }
+
+    #[test]
+    fn w52_all_rank_count_uses_current_typed_identity_union_and_known_store_overlap() {
+        let hits = Projection::Ready(Arc::new(vec![
+            (10, "Side Alpha".into(), false),
+            (12, "Tool Alpha".into(), true),
+            (10, "Duplicate row".into(), false),
+        ]));
+        let key = LibraryPartitionKey { account: 42, login_epoch: 1, generation: 1,
+            apps_revision: 1, catalog_complete: true };
+        let lib = LibraryPartition::current(&mut None, key, &hits, |id, _| id == 12).unwrap();
+        let shortcuts = [ShortcutRow { key: Id::new(10u32), name: "Alpha".into(),
+            running: false, custom_cover: None }];
+        let mut friend = w19_friend(10);
+        friend.name = "Friend".into();
+        friend.rank_aliases = vec!["Alpha".into()];
+        let friends = [friend];
+        let item = |id, name: &str| store::Item { app_id: id, name: name.into(),
+            header: String::new(), large: None, price: Default::default(), windows: false };
+        let store = [item(10, "Alpha"), item(11, "Alpha"), item(12, "Tool Alpha")];
+        let mut all = AllProjection::collect(Some(&lib), &shortcuts, &friends, &store);
+        assert_eq!(all.store_visible, 3);
+        assert_eq!(all.cards.len(), 5);
+        assert_eq!(all.display_count(Some(3), false), Some(5)); // complete union, not raw sum 7
+        assert_eq!(all.display_count(Some(81), false), Some(83)); // no unseen duplicate deduction
+        assert_eq!(all.display_count(None, false), Some(5)); // unknown Store total, visible positive proof
+        assert_eq!(all.display_count(Some(0), false), Some(5)); // inconsistent total does not erase real rows
+        // Idle retains original source order; exact Store alias ranks the
+        // duplicate's local *identity*, not a new Store activation.
+        all.rank("", Some(&lib), &store);
+        assert!(matches!(all.cards[0], UnifiedCard::Library { id: 10, .. }));
+        all.rank("alpha", Some(&lib), &store);
+        assert!(matches!(all.cards[0], UnifiedCard::Shortcut(_)));
+        assert!(matches!(all.cards[1], UnifiedCard::Store(item) if item.app_id == 11));
+        assert!(matches!(all.cards[2], UnifiedCard::Friend(fr) if fr.steam_id == 10));
+        assert!(matches!(all.cards[3], UnifiedCard::Library { id: 10, .. }));
+        assert!(matches!(all.cards[4], UnifiedCard::Library { id: 12, .. }));
+        assert_eq!(all.display_count(Some(3), false), Some(5));
+
+        let empty = AllProjection::collect(None, &[], &[], &[]);
+        assert_eq!(empty.display_count(None, false), None);
+        assert_eq!(empty.display_count(None, true), None); // absent server count is still unknown
+        assert_eq!(empty.display_count(Some(0), false), None);
+        assert_eq!(empty.display_count(Some(0), true), Some(0));
+        assert_eq!(empty.display_count(Some(19), false), Some(19));
+    }
+
+    #[test]
+    fn w52_all_async_exact_insertion_keeps_old_identity_and_invalidates_old_paint() {
+        let hits = Projection::Ready(Arc::new(vec![(10, "Side Alpha".into(), false)]));
+        let key = LibraryPartitionKey { account: 42, login_epoch: 1, generation: 1,
+            apps_revision: 1, catalog_complete: true };
+        let lib = LibraryPartition::current(&mut None, key, &hits, |_, _| false).unwrap();
+        let (mut visit, who) = w19_friend_visit(42);
+        visit.sync(who, "alpha", 2, 1, false);
+        let previous = AllProjection::collect(Some(&lib), &[], &[], &[]);
+        let old = previous.cards[0].retained_grid_anchor(&visit, 0).unwrap();
+        let stamp = GridFocusStamp { tab: SearchTab::All, anchor: old, slot: 0 };
+        let store = [store::Item { app_id: 11, name: "Alpha".into(), header: String::new(),
+            large: None, price: Default::default(), windows: false }];
+        let mut next = AllProjection::collect(Some(&lib), &[], &[], &store);
+        next.rank("alpha", Some(&lib), &store);
+        let newcomer = next.cards[0].retained_grid_anchor(&visit, 0).unwrap();
+        assert_ne!(old, newcomer);
+        assert_eq!(next.cards[1].retained_grid_anchor(&visit, 1), Some(old));
+        let anchors = next.cards.iter().enumerate().filter_map(|(slot, card)|
+            card.retained_grid_anchor(&visit, slot).map(|anchor| (slot, anchor)));
+        assert_eq!(grid_focus_change(Some(stamp), SearchTab::All, Some(focus_id(old)), anchors),
+            GridFocusChange::Reveal(old));
+
+        // The actual activation paint requires both exact current identity
+        // and its old geometry. A newly inserted card cannot inherit A.
+        let grid = re5_grid_layout(0.0, 0.0, 2, 1.0);
+        let old_rect = grid.cards[0].container;
+        let moved_rect = grid.cards[1].container;
+        let paint = SearchCardPaint { frame: 1, visit: 1, tab: SearchTab::All,
+            clip: Rect::from_min_size(pos2(0.0, 0.0), vec2(1353.0, 250.0)),
+            scale: 1.0f32.to_bits(), pad_tap: None,
+            cards: vec![PaintedCard { anchor: old.into(), rect: old_rect,
+                focused_since: Some(std::time::Instant::now()), contact: None }] };
+        assert!(paint.shown(old, old_rect).is_some());
+        assert!(paint.shown(newcomer, old_rect).is_none());
+        assert!(paint.shown(old, moved_rect).is_none());
     }
 
     pub(super) fn w19_friend_visit(account: u64) -> (Visit, Owner) {

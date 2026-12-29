@@ -57,6 +57,58 @@ pub(crate) fn ranked_shortcut_indices<'a>(
 }
 
 
+/// Rank the already admitted cross-source rows without using any real AppID,
+/// SteamID or shortcut key as a ranker's alias index. The shared library
+/// ranker supplies the same literal/Unicode/acronym/Pinyin tiers; an unscored
+/// provider row stays in its original fallback order and is not filtered out.
+/// This is entirely a projection of the supplied snapshot.
+pub(crate) fn ranked_admitted_indices<'a>(
+    raw: &str, rows: &'a [(&'a str, Vec<&'a str>, bool)],
+) -> Vec<usize> {
+    if raw.trim().is_empty() || rows.len() > u32::MAX as usize {
+        return (0..rows.len()).collect();
+    }
+    let mut ranked: Vec<_> = rows.iter().enumerate()
+        .map(|(index, (title, _, installed))| (index as u32, *title, *installed, index))
+        .collect();
+    rank_filtered_entries_with_aliases(raw, &mut ranked,
+        |r| (r.0, r.1, r.2, 0), |ordinal| rows[ordinal as usize].1.as_slice());
+    ranked.into_iter().map(|(_, _, _, index)| index).collect()
+}
+
+#[cfg(test)]
+mod admitted_rank_tests {
+    use super::*;
+
+    #[test]
+    fn typed_admitted_rank_keeps_literal_alias_and_provider_fallback_order() {
+        let rows = vec![
+            ("Side Alpha", vec![], false),
+            ("Alpha", vec![], false),
+            ("Alpha Guide", vec![], false),
+            ("Friend", vec!["Alpha"], false),
+            ("Provider Z", vec![], false),
+            ("Provider A", vec![], false),
+            ("Alpha", vec![], true),
+        ];
+        assert_eq!(ranked_admitted_indices("alpha", &rows), [6, 1, 3, 2, 0, 4, 5]);
+        assert_eq!(ranked_admitted_indices(" ", &rows), [0, 1, 2, 3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn admitted_alias_rank_reuses_pinyin_and_kana_without_filtering_provider_rows() {
+        let rows = vec![
+            ("Plain A", vec!["\u{591c}\u{4e4b}\u{661f}\u{6d77}"], false),
+            ("Plain B", vec!["\u{661f}\u{6d77}\u{5192}\u{9669}"], false),
+            ("XH Classic", vec![], false),
+        ];
+        assert_eq!(ranked_admitted_indices("xh", &rows), [2, 1, 0]);
+        let kana = vec![("Other", vec![], false), ("\u{304b}\u{3099}", vec![], false),
+            ("\u{304c}\u{304f}", vec![], false)];
+        assert_eq!(ranked_admitted_indices("\u{304c}", &kana), [1, 2, 0]);
+    }
+}
+
 #[cfg(test)]
 use model::AppId;
 

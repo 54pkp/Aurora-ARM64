@@ -14843,12 +14843,25 @@ mod tests {
         assert_eq!(model.steamos_filter, SteamOsFilter::All);
         assert_eq!(drawer.draft_for(&model).unwrap().steamos_filter, SteamOsFilter::Compatible);
         settle(&mut drawer, &model);
-        seek(&mut drawer, &model, drawer_scope_id(InstallScope::InstalledLocal), Dir::Down);
+        // The live centered sheet now has a real explicit Status group.
+        // Enter by fresh A, then walk its enabled children; the default All
+        // scope is below Installed in this group's measured reading order.
+        seek(&mut drawer, &model, gap16_filter::Group::Status.id(), Dir::Down);
+        settle(&mut drawer, &model);
+        assert!(!drawer.handle_press(Press::A, clock.get()));
+        assert_eq!(frame(&mut drawer, &model, 0.05), (None, false, vec![]));
+        assert_eq!(drawer.gap16.edit, Some(gap16_filter::Group::Status));
+        seek(&mut drawer, &model, drawer_scope_id(InstallScope::InstalledLocal), Dir::Up);
         settle(&mut drawer, &model);
         assert!(!drawer.handle_press(Press::A, clock.get()));
         assert_eq!(frame(&mut drawer, &model, 0.05), (None, false, vec![]));
         assert_eq!(model.install_scope, InstallScope::All);
         assert_eq!(drawer.draft_for(&model).unwrap().install_scope, InstallScope::InstalledLocal);
+        settle(&mut drawer, &model);
+        assert!(!drawer.handle_press(Press::B, clock.get()));
+        assert_eq!(frame(&mut drawer, &model, 0.05), (None, false, vec![]));
+        assert_eq!(drawer.focus.current, Some(gap16_filter::Group::Status.id()));
+        assert_eq!(drawer.gap16.edit, None);
         settle(&mut drawer, &model);
         seek(&mut drawer, &model, Id::unique("bp-filter-cancel"), Dir::Down);
         assert!(!drawer.handle_press(Press::Move(Dir::Right), clock.get()));

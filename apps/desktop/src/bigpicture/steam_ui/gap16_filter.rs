@@ -163,6 +163,13 @@ struct FilterDrawerInput {
 }
 
 impl FilterDrawerInput {
+    // A layer transition may reuse the same physical row and ID, but its
+    // previous paint did not witness the new layer or its pointer contact.
+    fn retire_layer(&mut self) {
+        self.prior.clear();
+        self.painted.clear();
+    }
+
     fn begin(&mut self, frame: u64, active: bool, selection: &FilterValues) {
         if !active {
             *self = Self::default();
@@ -270,6 +277,21 @@ impl Navigation {
             self.choice_order[*group as usize]
                 .extend(rows.iter().filter(|row| row.action.is_some()).map(|row| row.id));
         }
+    }
+
+    // Group children remain registered for independent visible pointer hits.
+    // Only the explicit layer participates in controller reading order.
+    fn pad_skips(edit: Option<Group>, groups: &[(Group, Vec<Choice>)], id: Id) -> bool {
+        match edit {
+            Some(group) => !groups.iter().any(|(key, rows)| *key == group
+                && rows.iter().any(|row| row.id == id && row.action.is_some())),
+            None => Self::choice_group(groups, id).is_some(),
+        }
+    }
+
+    fn choice_group(groups: &[(Group, Vec<Choice>)], id: Id) -> Option<Group> {
+        groups.iter().find_map(|(group, rows)|
+            rows.iter().any(|row| row.id == id).then_some(*group))
     }
 
     fn choice_anchor(&self, group: Group, rows: &[Choice]) -> Option<Id> {
@@ -1752,18 +1774,30 @@ pub(super) fn draw_centered_live(state:&mut LibraryFilterDrawerState,ui:&mut Ui,
     // A dynamic option can disappear on refresh. Recover only a stable
     // surviving neighbor from the preceding observed choice order, not a new
     // occupant of its position. A recovered focus never claims this pass's A.
-    if first_pass && active && let Some(group)=state.gap16.edit {
-        let current=state.focus.current;
-        if !groups.iter().any(|(g, rows)| *g==group && rows.iter()
-            .any(|row| row.action.is_some() && Some(row.id)==current)) {
-            let target = groups.iter().find(|(g, _)| *g == group)
-                .and_then(|(_, rows)| current.and_then(|id| state.gap16.observed_neighbor(group, id, rows)))
-                .unwrap_or_else(|| group.id());
-            state.gap16.edit=None;
-            state.focus.current=Some(target);
-            state.focus.by_pointer=false;
-            state.gap16.reveal=Some(target);
-            blocked=true;
+    if first_pass && active {
+        if let Some(group) = state.gap16.edit {
+            let current = state.focus.current;
+            if !current.is_some_and(|id| !Navigation::pad_skips(Some(group), &groups, id)) {
+                let neighbor = groups.iter().find(|(g, _)| *g == group)
+                    .and_then(|(_, rows)| current.and_then(|id| state.gap16.observed_neighbor(group, id, rows)));
+                let target = neighbor.unwrap_or_else(|| group.id());
+                // A surviving old key is still a member of this entered
+                // group. If none survives, return to the actual group header.
+                if neighbor.is_none() {
+                    state.gap16.edit = None;
+                    state.gap16.live_input.retire_layer();
+                }
+                state.focus.current = Some(target);
+                state.focus.by_pointer = false;
+                state.gap16.reveal = Some(target);
+                blocked = true;
+            }
+        } else if let Some(group) = state.focus.current.and_then(|id| Navigation::choice_group(&groups, id)) {
+            // A retained pointer hover or fallback cannot admit a child to
+            // the outer pad layer or lend its old A to the group header.
+            state.focus.current = Some(group.id());
+            state.gap16.reveal = Some(group.id());
+            blocked = true;
         }
     }
     let current = state.focus.current;
@@ -1800,8 +1834,10 @@ pub(super) fn draw_centered_live(state:&mut LibraryFilterDrawerState,ui:&mut Ui,
         blocked=true;
     }
     blocked |= reconcile;
+    let edit = state.gap16.edit;
     state.focus.begin_drawer(&body,dir.filter(|_|!blocked),
-        !blocked&&!scroll_in_motion&&!manual_wheel&&raw_dir.is_none()&&press,|_|false,false);
+        !blocked&&!scroll_in_motion&&!manual_wheel&&raw_dir.is_none()&&press,
+        |id| Navigation::pad_skips(edit, &groups, id), false);
     if manual_wheel || reconcile {
         // Keep clipped hit geometry registered for the next fresh tap,
         // but do not let this frame claim a click or its focus cue.
@@ -1822,6 +1858,7 @@ pub(super) fn draw_centered_live(state:&mut LibraryFilterDrawerState,ui:&mut Ui,
     // Directions still navigate while revealing a target; an old A/pointer
     // edge must not authorize a partially animated tail or facet.
     blocked |= scroll_in_motion || manual_wheel;
+    let pad_current = state.focus.current;
     let scroll=state.scroll.pos.max(0.0);
     let start=viewport.top()-scroll;
     let mut y=start+12.0*s;
@@ -1830,6 +1867,7 @@ pub(super) fn draw_centered_live(state:&mut LibraryFilterDrawerState,ui:&mut Ui,
     let normal=if high{Color32::WHITE}else{INK};
     let mut action=None;
     let mut enter_group=None;
+    let mut chosen_group=None;
     let lang = i18n::language();
     let text_width = filter_intro_width(viewport, s);
     let title = t!("Library filters|library-filter");
@@ -1907,9 +1945,11 @@ pub(super) fn draw_centered_live(state:&mut LibraryFilterDrawerState,ui:&mut Ui,
         let heights: Vec<_>=rows.iter().map(|row|checkbox_height(&paintp,viewport,row_h,s,row)).collect();
         let h=header_h+heights.iter().map(|h|*h+2.0*s).sum::<f32>()+8.0*s;
         let panel_group=Rect::from_min_size(pos2(viewport.left(),y),vec2(viewport.width(),h));
-        paintp.rect_filled(panel_group,CornerRadius::ZERO,SpPalette::GREYNEUTRAL_6);
-        let heading=Rect::from_min_size(panel_group.min,vec2(panel_group.width(),header_h));
         let group_id = group.id();
+        let within = edit == Some(*group) || state.focus.current == Some(group_id);
+        paintp.rect_filled(panel_group,CornerRadius::ZERO,
+            if within { FOCUS } else { SpPalette::GREYNEUTRAL_6 });
+        let heading=Rect::from_min_size(panel_group.min,vec2(panel_group.width(),header_h));
         let (_, activate_group) = state.gap16.live_input.control(&body, &mut state.focus, group_id,
             heading, viewport, blocked, |focus| Some(button(&body, focus, group_id, heading, viewport, group.title())));
         let group_focused = state.focus.current == Some(group_id);
@@ -1923,6 +1963,9 @@ pub(super) fn draw_centered_live(state:&mut LibraryFilterDrawerState,ui:&mut Ui,
         for (row,h) in rows.iter().zip(heights) {
             if draw_checkbox(state,&body,&paintp,viewport,y,h,s,normal,row,blocked)&&action.is_none(){
                 action=row.action.clone();
+                // Actual accepted contact on a visible child, or A in the
+                // admitted group, not mere pointer hover or traversal.
+                chosen_group=Some((*group,row.id));
             }
             y+=h+2.0*s;
         }
@@ -2005,6 +2048,7 @@ pub(super) fn draw_centered_live(state:&mut LibraryFilterDrawerState,ui:&mut Ui,
         return (Some(LibraryAction::SaveDynamic { draft }), false);
     }
     if toggle_advanced {
+        state.gap16.edit=None;
         state.gap16.advanced=!state.gap16.advanced;
         state.focus.current=Some(deck_options_id());
         state.focus.by_pointer=false;
@@ -2018,6 +2062,19 @@ pub(super) fn draw_centered_live(state:&mut LibraryFilterDrawerState,ui:&mut Ui,
         state.gap16.reveal=Some(id);
         action=None;
         ui.ctx().request_repaint();
+    } else if let Some((group,id))=chosen_group {
+        // A real pointer selection can enter this group directly. It stages
+        // only the activated child; hovering does not enter any group.
+        state.gap16.edit=Some(group);
+        state.focus.current=Some(id);
+    } else if action.is_some() {
+        // Independent explicit pointer actions (radio, Deck, Clear) stay
+        // reachable; they leave the entered group rather than trap focus.
+        state.gap16.edit=None;
+    }
+    if edit != state.gap16.edit {
+        state.gap16.live_input.retire_layer();
+        ui.ctx().request_repaint();
     }
 
     // A focused Apply which became clean through a simultaneous refresh/
@@ -2027,15 +2084,31 @@ pub(super) fn draw_centered_live(state:&mut LibraryFilterDrawerState,ui:&mut Ui,
         state.focus.by_pointer=false;
     }
     state.focus.end(&[first,cancel_id()],cancel_id());
+    if first_pass && active {
+        if let Some(group)=state.gap16.edit {
+            // Hovering a different visible control does not move pad focus
+            // out of an explicitly entered group. Only a real activation
+            // above or the existing B handler may change the layer.
+            if !state.focus.current.is_some_and(|id| !Navigation::pad_skips(Some(group), &groups, id)) {
+                let target = pad_current.filter(|id| !Navigation::pad_skips(Some(group), &groups, *id));
+                state.focus.current=target.or(Some(group.id()));
+                if target.is_none() {
+                    state.gap16.edit=None;
+                    state.gap16.live_input.retire_layer();
+                }
+                state.focus.by_pointer=false;
+            }
+            if let Some(id)=state.focus.current.filter(|id| !Navigation::pad_skips(Some(group), &groups, *id)) {
+                state.gap16.anchors[group as usize]=Some(id);
+            }
+        } else if let Some(group)=state.focus.current.and_then(|id| Navigation::choice_group(&groups,id)) {
+            // Keep direct child contact available but restore the logical
+            // outer target after an unaccepted contact or hover.
+            state.focus.current=Some(group.id());
+        }
+        state.gap16.remember_choices(&groups);
+    }
     let current=state.focus.current;
-    state.gap16.edit=groups.iter().find_map(|(group,rows)| {
-        let id=current?;
-        rows.iter().any(|row| row.id==id && row.action.is_some()).then_some((*group,id))
-    }).map(|(group,id)| {
-        state.gap16.anchors[group as usize]=Some(id);
-        group
-    });
-    if first_pass && active { state.gap16.remember_choices(&groups); }
     let focused_content=state.focus.focused().and_then(|(r,_)|
         current.map(|id|(id,r.top()-viewport.top()+scroll)));
     let shift=state.gap16.anchor_shift(focused_content);
@@ -2431,6 +2504,167 @@ mod w40_library_filter_tests {
         }
     }
 
+    #[test]
+    fn w52_filter_pad_outer_groups_inner_children_and_back_keep_one_draft() {
+        for scale in [1.0, 1.25, 1.42, 1.5] {
+            let ctx = egui::Context::default();
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 900.0));
+            let mut m = model(LibraryTab::Installed, "");
+            m.available_tags = (0..24).map(|i| format!("Synthetic {i:02} {}", "long genre ".repeat(8))).collect();
+            let mut drawer = LibraryFilterDrawerState::new(1.0);
+            drawer.bind_scope(m.filter_scope.unwrap());
+            let clock = std::cell::Cell::new(1.0);
+            let frame = |drawer: &mut LibraryFilterDrawerState| {
+                let now=clock.get()+0.10;
+                clock.set(now);
+                let mut step=(None,false);
+                let mut out=ctx.run_ui(egui::RawInput {
+                    screen_rect:Some(screen), time:Some(now), focused:true, ..Default::default()
+                }, |ui| {
+                    let pass=ui.ctx().cumulative_pass_nr();
+                    ui.data_mut(|d| d.insert_temp(Id::unique("bp-library-dialog-pass"),(pass,false)));
+                    step=draw_centered_live(drawer,ui,screen,scale,&m);
+                });
+                out.textures_delta.clear();
+                assert_eq!(step,(None,false),"navigation and checkbox staging must not emit a host write");
+                out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Rect(rect)
+                    if rect.fill==FOCUS && rect.rect.height()>100.0*scale))
+            };
+            let go=|drawer:&mut LibraryFilterDrawerState, press:Press| {
+                assert!(!drawer.handle_press(press,clock.get()));
+                frame(drawer)
+            };
+            let settle=|drawer:&mut LibraryFilterDrawerState| {
+                let mut stable=0;
+                for _ in 0..96 {
+                    frame(drawer);
+                    let painted=drawer.focus.current.is_some_and(|id| drawer.gap16.live_input.painted.contains_key(&id));
+                    if painted && (drawer.scroll.pos-drawer.scroll.target).abs()<=0.5 {stable+=1;} else {stable=0;}
+                    if stable>=2 {return;}
+                }
+                panic!("the real current control must be revealed and painted twice");
+            };
+            frame(&mut drawer);
+            assert_eq!(drawer.focus.current,Some(steamos_filter_id(SteamOsFilter::All)));
+            for target in [deck_options_id(),Group::Mode.id(),Group::Status.id()] {
+                go(&mut drawer,Press::Move(Dir::Down));
+                assert_eq!(drawer.focus.current,Some(target),"outer moves skip all group children");
+                assert_eq!(drawer.gap16.edit,None);
+            }
+            go(&mut drawer,Press::Move(Dir::Up));
+            assert_eq!(drawer.focus.current,Some(Group::Mode.id()));
+            settle(&mut drawer);
+            assert!(frame(&mut drawer),"the outer group has a full focus-within paint");
+            let single=Id::unique(("gap16-category",2_u32));
+            let multi=Id::unique(("gap16-category",1_u32));
+            go(&mut drawer,Press::A);
+            assert_eq!(drawer.gap16.edit,Some(Group::Mode));
+            assert_eq!(drawer.focus.current,Some(single));
+            assert!(!drawer.draft_dirty(),"entry A is not the first checkbox action");
+            // No same-frame or immediately following stale activation can
+            // use the outer sheet's previous child receipt.
+            go(&mut drawer,Press::A);
+            assert!(!drawer.draft_dirty());
+            settle(&mut drawer);
+            assert!(frame(&mut drawer),"entered group retains full focus-within paint");
+            go(&mut drawer,Press::A);
+            assert!(drawer.draft_for_live(&m,None).unwrap().gap16_facets.categories.contains(&2));
+            go(&mut drawer,Press::Move(Dir::Down));
+            assert_eq!(drawer.focus.current,Some(multi));
+            settle(&mut drawer);
+            go(&mut drawer,Press::A);
+            let staged=drawer.draft_for_live(&m,None).unwrap();
+            assert!(staged.gap16_facets.categories.contains(&2) && staged.gap16_facets.categories.contains(&1));
+            for _ in 0..6 {go(&mut drawer,Press::Move(Dir::Down));}
+            assert_eq!(drawer.focus.current,Some(Id::unique(("gap16-category",24_u32))));
+            assert_eq!(drawer.gap16.edit,Some(Group::Mode),"inner boundary never advances to Status");
+            assert_eq!(drawer.draft_for_live(&m,None),Some(staged.clone()));
+            assert!(!drawer.handle_press(Press::B,clock.get()));
+            assert!(!drawer.handle_press(Press::A,clock.get()),"same-frame A is retired by existing B");
+            frame(&mut drawer);
+            settle(&mut drawer);
+            assert_eq!(drawer.focus.current,Some(Group::Mode.id()));
+            assert_eq!(drawer.gap16.edit,None);
+            go(&mut drawer,Press::Move(Dir::Down));
+            assert_eq!(drawer.focus.current,Some(Group::Status.id()),"B then Down cannot reenter Mode");
+            settle(&mut drawer);
+            go(&mut drawer,Press::A);
+            assert_eq!(drawer.gap16.edit,Some(Group::Status));
+            assert_ne!(drawer.focus.current,Some(drawer_scope_id(InstallScope::InstalledLocal)),"implicit Installed row is disabled");
+            for _ in 0..6 {
+                go(&mut drawer,Press::Move(Dir::Down));
+                assert_ne!(drawer.focus.current,Some(drawer_scope_id(InstallScope::InstalledLocal)));
+                assert_eq!(drawer.gap16.edit,Some(Group::Status));
+            }
+            assert_eq!(drawer.draft_for_live(&m,None),Some(staged.clone()));
+            assert!(!drawer.handle_press(Press::B,clock.get()));
+            frame(&mut drawer);
+            settle(&mut drawer);
+            for group in [Group::Hardware,Group::Features,Group::Language,Group::Genre] {
+                go(&mut drawer,Press::Move(Dir::Down));
+                assert_eq!(drawer.focus.current,Some(group.id()));
+            }
+            settle(&mut drawer);
+            go(&mut drawer,Press::A);
+            let first=drawer.focus.current;
+            for _ in 0..12 {go(&mut drawer,Press::Move(Dir::Down));}
+            assert_ne!(drawer.focus.current,first);
+            assert_eq!(drawer.gap16.edit,Some(Group::Genre));
+            settle(&mut drawer);
+            let current=drawer.focus.current.unwrap();
+            assert!(drawer.gap16.live_input.painted.contains_key(&current),"long group scroll reveals the real child");
+            assert_eq!(drawer.draft_for_live(&m,None),Some(staged));
+            assert!(drawer.handle_press(Press::X,clock.get()));
+            assert!(!drawer.draft_dirty());
+            assert!(m.gap16_facets.categories.is_empty(),"X discards all staged changes");
+        }
+    }
+
+    #[test]
+    fn w52_filter_direct_visible_touch_enters_only_on_accepted_release() {
+        let ctx=egui::Context::default();
+        let screen=Rect::from_min_size(Pos2::ZERO,vec2(1920.0,1400.0));
+        let m=model(LibraryTab::AllGames,"");
+        let mut drawer=LibraryFilterDrawerState::new(1.0);
+        drawer.bind_scope(m.filter_scope.unwrap());
+        let clock=std::cell::Cell::new(1.0);
+        let frame=|drawer:&mut LibraryFilterDrawerState,events:Vec<egui::Event>| {
+            let now=clock.get()+0.25;
+            clock.set(now);
+            let mut step=(None,false);
+            let mut out=ctx.run_ui(egui::RawInput {screen_rect:Some(screen),focused:true,time:Some(now),events,..Default::default()},|ui|{
+                step=draw_centered_live(drawer,ui,screen,1.0,&m);
+            });
+            out.textures_delta.clear();
+            assert_eq!(step,(None,false));
+        };
+        frame(&mut drawer,vec![]);
+        for _ in 0..4 {frame(&mut drawer,vec![]);}
+        let id=Id::unique(("gap16-category",2_u32));
+        let point=drawer.gap16.live_input.painted.get(&id).expect("independent visible Mode child").0.rect.center();
+        let edge=|pressed| vec![egui::Event::PointerMoved(point),egui::Event::PointerButton {
+            pos:point,button:egui::PointerButton::Primary,pressed,modifiers:egui::Modifiers::NONE }];
+        frame(&mut drawer,vec![egui::Event::PointerMoved(point)]);
+        assert_eq!(drawer.gap16.edit,None,"hover cannot enter the child layer");
+        assert!(!drawer.draft_dirty());
+        frame(&mut drawer,edge(true));
+        assert!(!drawer.draft_dirty(),"down is not a selection");
+        frame(&mut drawer,edge(false));
+        assert_eq!(drawer.gap16.edit,Some(Group::Mode));
+        assert_eq!(drawer.focus.current,Some(id));
+        assert!(drawer.draft_for_live(&m,None).unwrap().gap16_facets.categories.contains(&2));
+        frame(&mut drawer,vec![]);
+        frame(&mut drawer,vec![]);
+        assert!(drawer.draft_for_live(&m,None).unwrap().gap16_facets.categories.contains(&2),"the release cannot replay");
+        assert!(!drawer.handle_press(Press::B,clock.get()));
+        frame(&mut drawer,vec![]);
+        assert_eq!(drawer.gap16.edit,None);
+        assert_eq!(drawer.focus.current,Some(Group::Mode.id()));
+        assert!(drawer.draft_dirty());
+        assert!(drawer.handle_press(Press::X,clock.get()));
+        assert!(!drawer.draft_dirty());
+    }
+
     fn draw_catalog_refresh_frame(
         ctx: &egui::Context, drawer: &mut LibraryFilterDrawerState, m: &LibraryModel,
         screen: Rect, scale: f32, now: &mut f64,
@@ -2470,8 +2704,17 @@ mod w40_library_filter_tests {
             let draft = drawer.draft_for_live(&m, None).unwrap();
 
             let picked_id = drawer_tag_id(picked);
-            drawer.focus.current = Some(picked_id);
+            // This fixture starts at the explicit group header and enters
+            // its selected draft tag using the real visible A path.
+            drawer.focus.current = Some(Group::Genre.id());
+            for _ in 0..3 {
+                drawer.scroll.pos = drawer.scroll.target;
+                frame(&mut drawer, &m);
+            }
+            assert!(drawer.gap16.live_input.painted.contains_key(&Group::Genre.id()));
+            assert!(!drawer.handle_press(Press::A, 1.9));
             frame(&mut drawer, &m);
+            assert_eq!(drawer.focus.current, Some(picked_id));
             assert_eq!(drawer.gap16.edit, Some(Group::Genre));
             m.available_tags.swap(1, 2);
 

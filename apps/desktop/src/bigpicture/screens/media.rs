@@ -2078,16 +2078,16 @@ impl CloudGalleryQuery {
         )
     }
 
-    fn available<'a>(&self, hub: &'a client::hub::Cache)
-        -> (Vec<&'a client::hub::FileEntry>, Option<(u32, String)>)
+    fn available_pages<'a>(&self, hub: &'a client::hub::Cache)
+        -> (Vec<&'a client::hub::FilePage>, Option<(u32, String)>)
     {
         let per_page = u64::from(client::hub::USER_PAGE);
         let mut last = MEDIA_CLOUD_PAGE_LIMIT;
-        let mut entries = Vec::new();
+        let mut pages = Vec::new();
         for number in 1..=MEDIA_CLOUD_PAGE_LIMIT {
             if number > last { break; }
             let key = self.key(number);
-            let Some(result) = hub.files.get(&key) else { return (entries, Some((number, key))); };
+            let Some(result) = hub.files.get(&key) else { return (pages, Some((number, key))); };
             let Ok(page) = result else { break; };
             // The server total describes pre-filtered page positions. An empty
             // filtered page does not mean EOF; never count our deduplicated rows.
@@ -2095,18 +2095,27 @@ impl CloudGalleryQuery {
                 .clamp(1, u64::from(MEDIA_CLOUD_PAGE_LIMIT)) as u32;
             if number > limit || page.items.len() > per_page as usize { break; }
             last = last.min(limit);
-            entries.extend(&page.items);
+            pages.push(page);
         }
-        (entries, None)
+        (pages, None)
+    }
+
+    #[cfg(test)]
+    fn available<'a>(&self, hub: &'a client::hub::Cache)
+        -> (Vec<&'a client::hub::FileEntry>, Option<(u32, String)>)
+    {
+        let (pages, next) = self.available_pages(hub);
+        (pages.into_iter().flat_map(|page| page.items.iter()).collect(), next)
     }
 
     fn current_shot(&self, hub: &client::hub::Cache, shot: &CloudShot) -> bool {
         let key = self.key(1);
         if key != shot.key { return false; }
-        let (items, _) = self.available(hub);
-        // A conflict on any loaded page retires even an already-open viewer.
+        let (pages, _) = self.available_pages(hub);
+        // Do not authorize a viewer from a sort cache. A conflict on any
+        // loaded page retires even an already-open viewer.
         unique_cloud_shots(&key, self.owner, self.filter.app_id,
-            items.into_iter().filter(|item| item.id == shot.file_id))
+            pages.into_iter().flat_map(|page| page.items.iter()).filter(|item| item.id == shot.file_id))
             .iter().any(|current| current == shot)
     }
 }
@@ -2179,8 +2188,8 @@ fn unique_cloud_shots<'a>(key: &str, owner: u64, scope: AppId,
     records.into_values().flatten().collect()
 }
 
-fn merged_cloud_shots<'a>(key: &str, owner: u64, scope: AppId, album: Option<&Album>,
-    items: impl IntoIterator<Item = &'a client::hub::FileEntry>, sort: SortOrder)
+fn pair_cloud_shots<'a>(key: &str, owner: u64, scope: AppId, album: Option<&Album>,
+    items: impl IntoIterator<Item = &'a client::hub::FileEntry>)
     -> (Vec<CloudShot>, std::collections::HashSet<usize>)
 {
     let mut matched_local = std::collections::HashSet::new();
@@ -2217,6 +2226,17 @@ fn merged_cloud_shots<'a>(key: &str, owner: u64, scope: AppId, album: Option<&Al
             } else { true }
         });
     }
+    (shots, matched_local)
+}
+
+// Preserve the old cloud-only order as a comparison oracle for offline
+// tests. The shelf's mixed comparator already orders every published ID.
+#[cfg(test)]
+fn merged_cloud_shots<'a>(key: &str, owner: u64, scope: AppId, album: Option<&Album>,
+    items: impl IntoIterator<Item = &'a client::hub::FileEntry>, sort: SortOrder)
+    -> (Vec<CloudShot>, std::collections::HashSet<usize>)
+{
+    let (mut shots, matched_local) = pair_cloud_shots(key, owner, scope, album, items);
     shots.sort_by(|a, b| {
         let tie = || a.file_id.cmp(&b.file_id);
         match sort {
@@ -2373,20 +2393,26 @@ fn steam_row_sort_name<'a>(row: &'a SteamMediaRow, album: Option<&'a Album>) -> 
     }
 }
 
+fn compare_steam_rows(a: &SteamMediaRow, b: &SteamMediaRow, album: Option<&Album>, order: SortOrder)
+    -> std::cmp::Ordering
+{
+    compare_media(order, (a.modified, steam_row_sort_name(a, album)),
+        (b.modified, steam_row_sort_name(b, album)))
+        .then_with(|| match (&a.cloud, &b.cloud) {
+            (None, None) => a.index.cmp(&b.index),
+            (Some(a), Some(b)) => a.file_id.cmp(&b.file_id),
+            (None, Some(_)) => std::cmp::Ordering::Less,
+            (Some(_), None) => std::cmp::Ordering::Greater,
+        })
+}
+
+#[cfg(test)]
 fn ordered_steam_rows<'a>(local: &'a [SteamMediaRow], cloud: &'a [SteamMediaRow],
-    album: Option<&Album>, order: SortOrder) -> Vec<&'a SteamMediaRow> {
+    album: Option<&Album>, order: SortOrder) -> Vec<&'a SteamMediaRow>
+{
     let mut rows: Vec<_> = local.iter().chain(cloud).collect();
-    // The scanner already orders the local album. Do not re-sort it every frame
-    // when there is no cloud result. Never use a display position as a file ID.
     if !cloud.is_empty() {
-        rows.sort_by(|a, b| compare_media(order,
-            (a.modified, steam_row_sort_name(a, album)), (b.modified, steam_row_sort_name(b, album)))
-            .then_with(|| match (&a.cloud, &b.cloud) {
-                (None, None) => a.index.cmp(&b.index),
-                (Some(a), Some(b)) => a.file_id.cmp(&b.file_id),
-                (None, Some(_)) => std::cmp::Ordering::Less,
-                (Some(_), None) => std::cmp::Ordering::Greater,
-            }));
+        rows.sort_by(|a, b| compare_steam_rows(a, b, album, order));
     }
     rows
 }
@@ -4225,6 +4251,161 @@ impl MediaPagePaint {
             && self.filter.total_matching == count
     }
 }
+#[derive(PartialEq, Eq)]
+struct CloudProjectionKey {
+    scope: MediaD01Scope,
+    query: String,
+    tab: MediaTab,
+    sort: SortOrder,
+}
+
+// Hub's eviction recency is not a revision. Compare the exact record inputs
+// against the currently admitted pages, without cloning them on a cache hit.
+struct CloudEntryWitness {
+    creator: u64,
+    app_id: AppId,
+    file_id: u64,
+    created: u64,
+    updated: u64,
+    size: u64,
+    mature: bool,
+    spoiler: bool,
+    title: String,
+    preview: Option<String>,
+    image: Option<String>,
+}
+
+impl CloudEntryWitness {
+    fn capture(item: &client::hub::FileEntry) -> Self {
+        Self {
+            creator: item.creator, app_id: item.app_id, file_id: item.id,
+            created: item.created, updated: item.updated, size: item.size,
+            mature: item.mature, spoiler: item.spoiler, title: item.title.clone(),
+            preview: item.preview.clone(), image: item.image.clone(),
+        }
+    }
+
+    fn matches(&self, item: &client::hub::FileEntry) -> bool {
+        self.creator == item.creator && self.app_id == item.app_id && self.file_id == item.id
+            && self.created == item.created && self.updated == item.updated && self.size == item.size
+            && self.mature == item.mature && self.spoiler == item.spoiler
+            && self.title == item.title && self.preview == item.preview && self.image == item.image
+    }
+}
+
+struct CloudPageWitness {
+    total: u64,
+    items: Vec<CloudEntryWitness>,
+}
+
+impl CloudPageWitness {
+    fn capture(page: &client::hub::FilePage) -> Self {
+        Self { total: page.total, items: page.items.iter().map(CloudEntryWitness::capture).collect() }
+    }
+
+    fn matches(&self, page: &client::hub::FilePage) -> bool {
+        self.total == page.total && self.items.len() == page.items.len()
+            && self.items.iter().zip(&page.items).all(|(prior, live)| prior.matches(live))
+    }
+}
+
+#[derive(Clone, Copy)]
+enum SteamShelfIndex { Local(usize), Cloud(usize) }
+
+impl SteamShelfIndex {
+    fn row<'a>(self, local: &'a [SteamMediaRow], cloud: &'a [SteamMediaRow]) -> &'a SteamMediaRow {
+        match self {
+            Self::Local(pos) => &local[pos],
+            Self::Cloud(pos) => &cloud[pos],
+        }
+    }
+}
+
+struct CloudShelfRows {
+    cloud: Vec<SteamMediaRow>,
+    order: Vec<SteamShelfIndex>,
+}
+
+impl CloudShelfRows {
+    fn rows<'a>(&'a self, local: &'a [SteamMediaRow]) -> impl Iterator<Item = &'a SteamMediaRow> {
+        self.order.iter().map(move |position| position.row(local, &self.cloud))
+    }
+}
+
+struct CloudProjectionSnapshot {
+    key: CloudProjectionKey,
+    // An immutable local paint publication; receiving/clearing an Album
+    // retires page_paint. Weak holds the publication identity without keeping
+    // private local paths, thumbnails, or directory authority alive.
+    local: std::sync::Weak<MediaPagePaint>,
+    pages: Vec<CloudPageWitness>,
+    game_names: std::collections::HashMap<AppId, Option<String>>,
+    shelf: Option<Arc<CloudShelfRows>>,
+}
+
+#[derive(Default)]
+struct CloudGalleryProjection {
+    snapshot: Option<CloudProjectionSnapshot>,
+    #[cfg(test)]
+    sort_passes: usize,
+}
+
+impl CloudGalleryProjection {
+    fn clear(&mut self) { self.snapshot = None; }
+
+    fn project<'n>(&mut self, key: CloudProjectionKey, pages: &[&client::hub::FilePage],
+        local: &Arc<MediaPagePaint>, album: Option<&Album>, game_name: impl Fn(AppId) -> Option<&'n str>)
+        -> Option<Arc<CloudShelfRows>>
+    {
+        if !key.scope.online || !matches!(key.tab, MediaTab::All | MediaTab::Screenshots)
+            || pages.iter().all(|page| page.items.is_empty()) {
+            self.clear();
+            return None;
+        }
+        let local_identity = Arc::downgrade(local);
+        if let Some(hit) = &self.snapshot
+            && hit.key == key && hit.local.ptr_eq(&local_identity)
+            && hit.pages.len() == pages.len()
+            && hit.pages.iter().zip(pages).all(|(old, live)| old.matches(live))
+            && hit.game_names.iter().all(|(&id, name)| game_name(id) == name.as_deref())
+        {
+            return hit.shelf.clone();
+        }
+
+        let (shots, _) = pair_cloud_shots(&key.query, key.scope.owner, key.scope.game, album,
+            pages.iter().flat_map(|page| page.items.iter()));
+        let mut game_names = std::collections::HashMap::<AppId, Option<String>>::new();
+        let cloud: Vec<_> = shots.into_iter().map(|shot| {
+            let modified = SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(shot.created))
+                .unwrap_or(SystemTime::UNIX_EPOCH);
+            let name = game_names.entry(shot.app_id).or_insert_with(|| game_name(shot.app_id).map(str::to_owned));
+            let view = MediaItemView { title: shot.title.clone(),
+                game_name: name.clone().unwrap_or_else(|| format!("App #{}", shot.app_id)),
+                timestamp: String::new(), local_only: false };
+            SteamMediaRow { app_id: Some(shot.app_id), modified, view,
+                cloud: Some(shot), thumb: None, recording_duration: None, index: 0 }
+        }).collect();
+        let shelf = if cloud.is_empty() {
+            // The scanner already orders the local-only shelf.
+            None
+        } else {
+            let mut order: Vec<_> = (0..local.rows.len()).map(SteamShelfIndex::Local)
+                .chain((0..cloud.len()).map(SteamShelfIndex::Cloud)).collect();
+            order.sort_by(|a, b| compare_steam_rows(a.row(&local.rows, &cloud),
+                b.row(&local.rows, &cloud), album, key.sort));
+            #[cfg(test)]
+            { self.sort_passes += 1; }
+            Some(Arc::new(CloudShelfRows { cloud, order }))
+        };
+        self.snapshot = Some(CloudProjectionSnapshot {
+            key, local: local_identity,
+            pages: pages.iter().map(|page| CloudPageWitness::capture(page)).collect(),
+            game_names, shelf: shelf.clone(),
+        });
+        shelf
+    }
+}
+
 fn cached_media_caption(ui: &Ui, slot: &'static str, version: Id, make: impl FnOnce() -> String) -> Arc<str> {
     let id = Id::unique(slot);
     if let Some((_, hit)) = ui.ctx().data(|d| d.get_temp::<(Id, Arc<str>)>(id)).filter(|(k, _)| *k == version) {
@@ -4320,6 +4501,7 @@ pub(in crate::bigpicture) struct Gallery {
     pending_playback: Option<PendingPlayback>,
     local_player: Option<player::Session>,
     cloud_asked: Option<String>,
+    cloud_projection: CloudGalleryProjection,
     cloud_fullscreen: Option<CloudShot>,
     pub(in crate::bigpicture) step: i8,
 }
@@ -4934,11 +5116,13 @@ impl Gallery {
             && self.matches_login(app.state.steam_id, id, &app.local.steam_root, app.state.launch_epoch)
     }
 
+    fn cloud_gallery_authorized(&self, app: &SteamApp, same: bool) -> bool {
+        same && !self.shared && !app.demo && app.state.online() && app.state.steam_id as u32 != 0
+            && matches!(self.tab, MediaTab::All | MediaTab::Screenshots)
+    }
+
     fn cloud_query(&self, app: &SteamApp, id: AppId, same: bool) -> Option<CloudGalleryQuery> {
-        if !(same && !self.shared && !app.demo && app.state.online() && app.state.steam_id as u32 != 0
-            && matches!(self.tab, MediaTab::All | MediaTab::Screenshots)) {
-            return None;
-        }
+        if !self.cloud_gallery_authorized(app, same) { return None; }
         Some(CloudGalleryQuery {
             owner: app.state.steam_id,
             filter: client::hub::UserFilter { app_id: id, ..Default::default() },
@@ -4972,6 +5156,7 @@ impl Gallery {
         self.asset_return_pending = false;
         self.steam_shelf_return = None;
         self.fullscreen = true;
+        self.cloud_projection.clear();
         self.cloud_fullscreen = None;
         self.steam_cloud_return = None;
         self.focus_before_fullscreen = Some(origin);
@@ -5664,6 +5849,7 @@ impl Gallery {
             || self.trim.is_some()
             || self.steam_overlay.is_some();
         self.fullscreen = false;
+        self.cloud_projection.clear();
         self.cloud_fullscreen = None;
         self.steam_cloud_return = None;
         self.filter_dropdown_open = false;
@@ -5829,6 +6015,7 @@ impl Gallery {
             sort_changed = true;
         }
         if tab_changed || sort_changed {
+            self.cloud_projection.clear();
             // A prior scan must not override a more recent controller choice.
             self.pending = None;
             self.pending_focus_clip = None;
@@ -6288,11 +6475,15 @@ fn native_replay_page_valid(bp: &BigPicture, f: &Frame, ctx: &egui::Context, id:
 }
 
 pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -> f32 {
-    if bp.media.storage_visit.is_some() { return storage_media_page(bp,ui,f,id); }
+    if bp.media.storage_visit.is_some() {
+        bp.media.cloud_projection.clear();
+        return storage_media_page(bp,ui,f,id);
+    }
     let gallery = &mut bp.media;
-    if gallery.preview_visit.replace(bp.page_focus_epoch).is_some_and(|old| old != bp.page_focus_epoch)
-        && !gallery.pending_trim_focus && gallery.explicit_replay.is_none()
-    {
+    let visit_changed = gallery.preview_visit.replace(bp.page_focus_epoch)
+        .is_some_and(|old| old != bp.page_focus_epoch);
+    if visit_changed { gallery.cloud_projection.clear(); }
+    if visit_changed && !gallery.pending_trim_focus && gallery.explicit_replay.is_none() {
         gallery.pending = None;
         gallery.pending_passive_scan = false;
         gallery.pending_recording_focus = false;
@@ -6320,6 +6511,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
     let area = f.view.shrink2(vec2(f.pad, 12.0 * f.s));
     let steam_skin = is_steam_skin(ui.ctx());
     let same = bp.media.same_scope(f.app, id);
+    if !steam_skin || !bp.media.cloud_gallery_authorized(f.app, same) {
+        bp.media.cloud_projection.clear();
+    }
     if !same {
         bp.media.reset_for_scope_change(&mut bp.focus);
     } else {
@@ -8001,6 +8195,12 @@ fn cancel_media_recording_review(app: &mut SteamApp) {
     }
 }
 
+fn known_steam_media_game_name(app: &SteamApp, id: AppId) -> Option<&str> {
+    if id == 0 { return Some(t!("All Games")); }
+    app.state.app_name(id)
+        .or_else(|| app.local.games.iter().find(|g| g.app_id == id).map(|g| g.name.as_str()))
+}
+
 fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: Rect, same: bool) -> f32 {
     use super::super::steam_skin::SpPalette;
 
@@ -8049,24 +8249,9 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
     // Align with `tb1d1.media.grid` / `tb1d1.media.list`: deep `#0E141B` SteamOS canvas.
     p.rect_filled(area, egui::CornerRadius::ZERO, SpPalette::GREYNEUTRAL_2);
 
-    let resolve_game_name = |app_id: AppId| -> String {
-        if app_id == 0 {
-            return t!("All Games").to_owned();
-        }
-        f.app
-            .state
-            .app_name(app_id)
-            .or_else(|| {
-                f.app
-                    .local
-                    .games
-                    .iter()
-                    .find(|g| g.app_id == app_id)
-                    .map(|g| g.name.as_str())
-            })
-            .map(str::to_owned)
-            .unwrap_or_else(|| format!("App #{app_id}"))
-    };
+    let known_name = |app_id| known_steam_media_game_name(f.app, app_id);
+    let resolve_game_name = |app_id| known_name(app_id).map(str::to_owned)
+        .unwrap_or_else(|| format!("App #{app_id}"));
     let game_title = resolve_game_name(id);
     let total_shots = bp.media.album.as_ref().filter(|_| same).map_or(0, |a| a.names.len());
     let active_idx = bp
@@ -8075,8 +8260,8 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
         .as_ref()
         .map_or(0, |a| a.at.min(a.names.len().saturating_sub(1)));
     let page = bp.media.page_paint(same, id, &game_title, steam_album_window(total_shots), total_shots);
-    let (cloud_rows, _matched_local) = if let Some(query) = bp.media.cloud_query(f.app, id, same) {
-        let (entries, next) = query.available(&f.app.state.hub);
+    let shelf = if let Some(query) = bp.media.cloud_query(f.app, id, same) {
+        let (pages, next) = query.available_pages(&f.app.state.hub);
         if bp.media.cloud_asked.as_ref().is_some_and(|key| f.app.state.hub.files.contains_key(key)) {
             bp.media.cloud_asked = None;
         }
@@ -8091,22 +8276,20 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
                 language: query.language.clone(),
             }));
         }
-        merged_cloud_shots(&query.key(1), query.owner, id, bp.media.album.as_ref().filter(|_| same),
-            entries, bp.media.sort)
+        bp.media.cloud_projection.project(CloudProjectionKey {
+            scope, query: query.key(1), tab: bp.media.tab, sort: bp.media.sort,
+        }, &pages, &page, bp.media.album.as_ref().filter(|_| same), &known_name)
     } else {
         bp.media.cloud_asked = None;
-        Default::default()
+        bp.media.cloud_projection.clear();
+        None
     };
-    let mut cloud_items = Vec::new();
-    for shot in cloud_rows {
-        let modified = SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(shot.created))
-            .unwrap_or(SystemTime::UNIX_EPOCH);
-        let view = MediaItemView { title: shot.title.clone(), game_name: resolve_game_name(shot.app_id),
-            timestamp: String::new(), local_only: false };
-        cloud_items.push(SteamMediaRow { app_id: Some(shot.app_id), modified, view,
-            cloud: Some(shot), thumb: None, recording_duration: None, index: 0 });
-    }
-    let page_items = ordered_steam_rows(&page.rows, &cloud_items, bp.media.album.as_ref().filter(|_| same), bp.media.sort);
+    // The order contains positions only into these live, immutable inputs.
+    // All existing focus/reveal and file actions still use their original IDs.
+    let page_items: Vec<_> = match shelf.as_deref() {
+        Some(shelf) => shelf.rows(&page.rows).collect(),
+        None => page.rows.iter().collect(),
+    };
     let pad_x = (steam_skin_views::MEDIA_GRID_PAD_X_CSS * scale).min(area.width() * 0.12);
     let view_mode = bp.media.view_mode;
     let viewport_top = match view_mode {
@@ -10626,6 +10809,177 @@ mod tests {
         result: Result<client::hub::FilePage, String>)
     {
         hub.apply(&client::hub::Response::Files { key: query.key(number), result });
+    }
+
+    fn cloud_projection_local_fixture(count: usize) -> Arc<MediaPagePaint> {
+        let rows = (0..count).map(|index| SteamMediaRow {
+            app_id: Some(42), cloud: None, thumb: None, recording_duration: None, index,
+            modified: SystemTime::UNIX_EPOCH + Duration::from_secs(12000 + (index % 9) as u64),
+            view: MediaItemView {
+                title: if index % 2 == 0 { "card.PNG".into() } else { "écran.png".into() },
+                game_name: "Fixture".into(), timestamp: String::new(), local_only: true,
+            },
+        }).collect();
+        Arc::new(MediaPagePaint {
+            id: 42, name: "Fixture".into(), window: steam_album_window(count),
+            tab: MediaTab::All, lang: i18n::language(), valid_album: count != 0, shared: false,
+            rows, filter: MediaFilterState {
+                selected_game: Some("Fixture".into()), dropdown_open: false, total_matching: count,
+            },
+        })
+    }
+
+    fn cloud_projection_test_key(query: &CloudGalleryQuery, sort: SortOrder) -> CloudProjectionKey {
+        CloudProjectionKey {
+            scope: MediaD01Scope { owner: query.owner, login: 1, visit: 2, online: true,
+                game: query.filter.app_id },
+            query: query.key(1), tab: MediaTab::All, sort,
+        }
+    }
+
+    #[test]
+    fn w52_cloud_projection_sorts_thousand_mixed_rows_once_per_snapshot() {
+        let owner = 76561197960265729;
+        let query = CloudGalleryQuery { owner, filter: client::hub::UserFilter { app_id: 42,
+            ..Default::default() }, language: "english".into() };
+        let mut hub = client::hub::Cache::default();
+        let per_page = u64::from(client::hub::USER_PAGE);
+        let total = per_page * u64::from(MEDIA_CLOUD_PAGE_LIMIT);
+        let local = cloud_projection_local_fixture(1000 - total as usize);
+        for number in 1..=MEDIA_CLOUD_PAGE_LIMIT {
+            let from = (u64::from(number) - 1) * per_page;
+            let items = (from..from + per_page).map(|i| {
+                let mut item = cloud_fixture(i + 1, 42, owner);
+                item.title = ["card.PNG", "card.png", "écran.png"][(i % 3) as usize].into();
+                item.created = 12000 + i % 9;
+                item
+            }).collect();
+            publish_cloud_page(&mut hub, &query, number,
+                Ok(client::hub::FilePage { total, items }));
+        }
+        let (pages, next) = query.available_pages(&hub);
+        assert!(next.is_none());
+        assert_eq!(pages.len(), MEDIA_CLOUD_PAGE_LIMIT as usize);
+        let mut cached = CloudGalleryProjection::default();
+        for (index, sort) in [SortOrder::Newest, SortOrder::Oldest, SortOrder::Name].into_iter().enumerate() {
+            let (shots, _) = merged_cloud_shots(&query.key(1), owner, 42, None,
+                pages.iter().flat_map(|p| p.items.iter()), sort);
+            let baseline: Vec<_> = shots.into_iter().map(|shot| SteamMediaRow {
+                modified: SystemTime::UNIX_EPOCH + Duration::from_secs(shot.created),
+                view: MediaItemView { title: shot.title.clone(), game_name: "Fixture".into(),
+                    timestamp: String::new(), local_only: false },
+                app_id: Some(42), cloud: Some(shot), thumb: None, recording_duration: None, index: 0,
+            }).collect();
+            let expected: Vec<_> = ordered_steam_rows(&local.rows, &baseline, None, sort)
+                .into_iter().map(SteamMediaRow::focus_id).collect();
+            let first = cached.project(cloud_projection_test_key(&query, sort), &pages, &local,
+                None, |_| Some("Fixture")).unwrap();
+            assert_eq!(expected.len(), 1000);
+            assert_eq!(cached.sort_passes, index + 1);
+            for _ in 0..32 {
+                let hit = cached.project(cloud_projection_test_key(&query, sort), &pages, &local,
+                    None, |_| Some("Fixture")).unwrap();
+                assert!(Arc::ptr_eq(&first, &hit));
+                assert!(hit.rows(&local.rows).map(SteamMediaRow::focus_id).eq(expected.iter().copied()));
+                assert_eq!(cached.sort_passes, index + 1);
+            }
+        }
+    }
+
+    #[test]
+    fn w52_cloud_projection_requires_exact_live_content_and_clears_after_revocation() {
+        let owner = 76561197960265729;
+        let query = CloudGalleryQuery { owner, filter: client::hub::UserFilter { app_id: 42,
+            ..Default::default() }, language: "english".into() };
+        let mut hub = client::hub::Cache::default();
+        let first = cloud_fixture(4, 42, owner);
+        let frozen = CloudShot::from_entry(&query.key(1), owner, 42, &first).unwrap();
+        let original = client::hub::FilePage { total: 2, items: vec![first, cloud_fixture(8, 42, owner)] };
+        publish_cloud_page(&mut hub, &query, 1, Ok(original.clone()));
+        let local = cloud_projection_local_fixture(2);
+        let mut cached = CloudGalleryProjection::default();
+        let project = |cached: &mut CloudGalleryProjection, hub: &client::hub::Cache,
+            key, page: &Arc<MediaPagePaint>, name: &'static str| {
+            let (pages, _) = query.available_pages(hub);
+            cached.project(key, &pages, page, None, |_| Some(name))
+        };
+        let key = || cloud_projection_test_key(&query, SortOrder::Name);
+        let before = project(&mut cached, &hub, key(), &local, "Before").unwrap();
+        // Same content from a new cache value is a hit; no pointer is used to
+        // accept a cloud payload, and a same-length in-place change must miss.
+        publish_cloud_page(&mut hub, &query, 1, Ok(original));
+        assert!(Arc::ptr_eq(&before, &project(&mut cached, &hub, key(), &local, "Before").unwrap()));
+        let edits: [fn(&mut client::hub::FileEntry); 7] = [
+            |i| i.image = Some("https://steamuserimages-a.akamaihd.net/ugc/1/next.png".into()),
+            |i| i.title = "new!.png".into(),
+            |i| i.created += 1,
+            |i| i.size += 1,
+            |i| i.updated += 1,
+            |i| i.spoiler = true,
+            |i| i.mature = true,
+        ];
+        let mut last = before;
+        for (index, edit) in edits.into_iter().enumerate() {
+            edit(&mut hub.files.get_mut(&query.key(1)).unwrap().as_mut().unwrap().items[0]);
+            let next = project(&mut cached, &hub, key(), &local, "Before").unwrap();
+            assert!(!Arc::ptr_eq(&last, &next));
+            assert_eq!(cached.sort_passes, index + 2);
+            assert_eq!(next.cloud.len(), 2);
+            assert!(!query.current_shot(&hub, &frozen), "a sorted row is not viewer authority");
+            last = next;
+        }
+        let renamed = project(&mut cached, &hub, key(), &local, "After").unwrap();
+        assert!(!Arc::ptr_eq(&last, &renamed));
+        assert!(renamed.cloud.iter().all(|row| row.view.game_name == "After"));
+        let mut reopened = key();
+        reopened.scope.login += 1;
+        reopened.scope.visit += 1;
+        assert!(!Arc::ptr_eq(&renamed, &project(&mut cached, &hub, reopened, &local, "After").unwrap()));
+        // A retained second page cannot resurrect invalidated first-page rows.
+        publish_cloud_page(&mut hub, &query, 2, Ok(client::hub::FilePage {
+            total: 60, items: vec![cloud_fixture(34, 42, owner)] }));
+        publish_cloud_page(&mut hub, &query, 1, Err("revoked".into()));
+        assert!(project(&mut cached, &hub, key(), &local, "After").is_none());
+        assert!(cached.snapshot.is_none());
+        let mut offline = key();
+        offline.scope.online = false;
+        assert!(project(&mut cached, &hub, offline, &local, "After").is_none());
+        assert!(cached.snapshot.is_none());
+    }
+
+    #[test]
+    fn w52_cloud_projection_rejoins_local_publication_without_retargeting_focus() {
+        let owner = 76561197960265729;
+        let query = CloudGalleryQuery { owner, filter: client::hub::UserFilter { app_id: 42,
+            ..Default::default() }, language: "english".into() };
+        let source = client::hub::FilePage { total: 2, items: vec![cloud_fixture(1, 42, owner),
+            cloud_fixture(2, 42, owner + 1)] };
+        let mut album = Album {
+            dir: None, path: PathBuf::from("/synthetic/screenshots"), game_shots: Vec::new(),
+            recordings_dir: None, recordings_path: None, names: vec!["shot.png".into()],
+            thumb_stamps: vec![None], modified: vec![SystemTime::UNIX_EPOCH + Duration::from_secs(12345)],
+            sizes: vec![320], durations: vec![None], sources: vec![EntrySource::Primary], at: 0,
+            label: "Fixture".into(), inspected: None, selected_id: None,
+        };
+        let mut cached = CloudGalleryProjection::default();
+        let local = cloud_projection_local_fixture(1);
+        let key = || cloud_projection_test_key(&query, SortOrder::Name);
+        let shelf = cached.project(key(), &[&source], &local, Some(&album), |_| None).unwrap();
+        let vanished = shelf.cloud[0].focus_id();
+        assert_eq!(shelf.rows(&local.rows).count(), 2);
+        assert_eq!(shelf.cloud[0].cloud.as_ref().unwrap().file_id, 1);
+        // Same path, name, and length of local inventory, different published
+        // snapshot. The exact same-title local counterpart now wins pairing.
+        album.sizes[0] = 321;
+        let new_local = cloud_projection_local_fixture(1);
+        assert!(cached.project(key(), &[&source], &new_local, Some(&album), |_| None).is_none());
+        let rows: Vec<_> = new_local.rows.iter().collect();
+        let plan = MediaShelfReturn { tile: Some(vanished), fraction: Some(0.3), visit: Some(2) };
+        assert_eq!(plan.resolve(&rows, false), (steam_shelf_neutral_focus(false), None, None));
+        assert_eq!(rows[0].focus_id(), local.rows[0].focus_id());
+        assert_eq!(cached.sort_passes, 1);
+        cached.clear();
+        assert!(cached.snapshot.is_none());
     }
 
     #[test]
