@@ -519,27 +519,6 @@ jobs:
           mkdir -m 700 "$box"
           cp "$name.tar.gz" "$name.tar.gz.sha256" "$box/"
           python3 -I -B ../tools/odin3-bundle-check/check.py --sandbox "$box" --allow-ci-guests
-      - name: Check the Decky bridge against an in-memory Loader and build the ARM64 test
-        env:
-          CARGO_BUILD_JOBS: "3"
-        run: |
-          tool=tools/odin3-decky-host-check
-          sh -n "$tool/start-host"
-          node --check "$tool/src/probe.mjs"
-          python3 -I -B "$tool/test_check.py"
-          cargo --config "patch.crates-io.epaint.path='$GITHUB_WORKSPACE/vendor/epaint'" fetch --locked --manifest-path "$tool/Cargo.toml" --target aarch64-unknown-linux-gnu
-          python3 -I -B "$tool/check.py" \
-            --host dist/Aurora-Linux-aarch64/libexec/decky \
-            --out "$RUNNER_TEMP/odin3-decky-check"
-      - name: Upload the independent Decky test for handheld validation
-        uses: actions/upload-artifact@v7
-        id: qa3
-        with:
-          name: Odin3-Decky-Host-Check
-          path: |
-            ${{ runner.temp }}/odin3-decky-check/odin3-host-check.tar.gz
-            ${{ runner.temp }}/odin3-decky-check/odin3-host-check.tar.gz.sha256
-          if-no-files-found: error
       - name: Verify the demo window without a Steam account
         if: github.event_name == 'workflow_dispatch' && inputs.virtual_displays
         env:
@@ -639,6 +618,29 @@ jobs:
           path: |
             ${{ runner.temp }}/odin3-play-scope/odin3_play_scope
             ${{ runner.temp }}/odin3-play-scope/odin3_play_scope.sha256
+          if-no-files-found: error
+      # Run the independent Decky QA pair last. Failure still fails this job
+      # and excludes formal reuse, without suppressing verified Aurora/Play QA.
+      - name: Check the Decky bridge against an in-memory Loader and build the ARM64 test
+        env:
+          CARGO_BUILD_JOBS: "3"
+        run: |
+          tool=tools/odin3-decky-host-check
+          sh -n "$tool/start-host"
+          node --check "$tool/src/probe.mjs"
+          python3 -I -B "$tool/test_check.py"
+          cargo --config "patch.crates-io.epaint.path='$GITHUB_WORKSPACE/vendor/epaint'" fetch --locked --manifest-path "$tool/Cargo.toml" --target aarch64-unknown-linux-gnu
+          python3 -I -B "$tool/check.py" \
+            --host dist/Aurora-Linux-aarch64/libexec/decky \
+            --out "$RUNNER_TEMP/odin3-decky-check"
+      - name: Upload the independent Decky test for handheld validation
+        uses: actions/upload-artifact@v7
+        id: qa3
+        with:
+          name: Odin3-Decky-Host-Check
+          path: |
+            ${{ runner.temp }}/odin3-decky-check/odin3-host-check.tar.gz
+            ${{ runner.temp }}/odin3-decky-check/odin3-host-check.tar.gz.sha256
           if-no-files-found: error
 
   linux-arm64-tests:
