@@ -505,6 +505,98 @@ impl QamMixerTicket {
     }
 }
 
+const QAM_PULSE_ROUTE_VALID: Duration = Duration::from_secs(6);
+const QAM_PULSE_ROUTE_RECHECK: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct QamPulseSink {
+    identity: audio_mixer::SettingsAudioTarget,
+    active_port: Option<String>,
+    selectable_ports: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+struct QamPulseRoute {
+    peer: String,
+    server: audio_mixer::SettingsAudioServer,
+    epoch: u64,
+    sampled_at: Instant,
+    current: Target,
+    sinks: Vec<QamPulseSink>,
+}
+
+impl QamPulseRoute {
+    fn fresh(&self, now: Instant) -> bool {
+        now.checked_duration_since(self.sampled_at).is_some_and(|age| age < QAM_PULSE_ROUTE_VALID)
+    }
+
+    fn same_identity(&self, newer: &Self) -> bool {
+        self.peer == newer.peer && self.server == newer.server && self.epoch == newer.epoch
+            && self.current == newer.current && self.sinks == newer.sinks
+            && self.fresh(newer.sampled_at)
+    }
+
+    fn endpoint(&self, target: &Target) -> Option<&QamPulseSink> {
+        let (name, index, port) = match target {
+            Target::Pulse { name, index } => (name, index, None),
+            Target::PulsePort { name, index, port } => (name, index, Some(port)),
+            Target::Wire { .. } => return None,
+        };
+        self.sinks.iter().find(|sink| sink.identity.name == *name
+            && sink.identity.index == *index
+            && match port {
+                Some(port) => sink.selectable_ports.contains(port) || (target == &self.current
+                    && sink.active_port.as_ref() == Some(port)),
+                None => sink.active_port.is_none() && sink.selectable_ports.is_empty(),
+            })
+    }
+
+    fn switch(&self, from: &Target, to: &Target, now: Instant) -> Option<QamPulseSwitch> {
+        if from == to || &self.current != from || !self.fresh(now) {
+            return None;
+        }
+        let source = self.endpoint(from)?;
+        let destination = self.endpoint(to)?;
+        let destination_port = match to {
+            Target::PulsePort { port, .. } if destination.selectable_ports.contains(port) => Some(port.clone()),
+            Target::Pulse { .. } => None,
+            _ => return None,
+        };
+        Some(QamPulseSwitch {
+            peer: self.peer.clone(),
+            server: self.server,
+            epoch: self.epoch,
+            sampled_at: self.sampled_at,
+            source: source.identity.clone(),
+            destination: destination.identity.clone(),
+            from: from.clone(),
+            to: to.clone(),
+            previous_destination_port: destination.active_port.clone(),
+            destination_port,
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+struct QamPulseSwitch {
+    peer: String,
+    server: audio_mixer::SettingsAudioServer,
+    epoch: u64,
+    sampled_at: Instant,
+    source: audio_mixer::SettingsAudioTarget,
+    destination: audio_mixer::SettingsAudioTarget,
+    from: Target,
+    to: Target,
+    previous_destination_port: Option<String>,
+    destination_port: Option<String>,
+}
+
+impl QamPulseSwitch {
+    fn live(&self, now: Instant) -> bool {
+        now.checked_duration_since(self.sampled_at).is_some_and(|age| age < QAM_PULSE_ROUTE_VALID)
+    }
+}
+
 /// The QAM master route is separate from microphone and app-stream receipts.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct QamOutputReceipt {
@@ -520,18 +612,20 @@ struct QamOutputTicket {
     route: Arc<std::sync::atomic::AtomicBool>,
     deadline: Instant,
     before: Option<(u16, bool)>,
+    pulse_switch: Option<QamPulseSwitch>,
 }
 
 impl QamOutputTicket {
     fn live(&self, now: Instant) -> bool {
         now < self.deadline && self.invocation.load(Ordering::Acquire)
             && self.route.load(Ordering::Acquire)
+            && self.pulse_switch.as_ref().is_none_or(|switch| switch.live(now))
     }
 
     fn outcome(&self, now: Instant, ok: bool, readback: Option<&Audio>) -> QamOutputOutcome {
         if !self.invocation.load(Ordering::Acquire) || !self.route.load(Ordering::Acquire) {
             QamOutputOutcome::Stale
-        } else if now < self.deadline && ok && readback.is_some_and(|a| {
+        } else if self.live(now) && ok && readback.is_some_and(|a| {
             a.current.target == self.key.to.target
                 && (self.key.from == self.key.to || a.outputs.iter().any(|o| o.target == self.key.to.target))
         }) {
@@ -1176,6 +1270,7 @@ struct Job {
     read_levels: bool,
     read_audio: bool,
     read_settings_output: bool,
+    qam_pulse_invocation: Option<u64>,
     read_radios: bool,
     read_mixer: bool,
     read_wifi: bool,
@@ -1260,6 +1355,14 @@ trait Backend {
     fn audio(&mut self) -> Option<Audio>;
     fn settings_audio_read(&mut self) -> (Option<Audio>,Option<SettingsOutputWitness>) {
         (self.audio(),None)
+    }
+    fn qam_pulse_read(&mut self) -> (Option<Audio>, Option<QamPulseRoute>) {
+        (self.audio(), None)
+    }
+    fn commit_qam_pulse_switch(
+        &mut self, _switch: &QamPulseSwitch, _allowed: &dyn Fn() -> bool,
+    ) -> (Option<Audio>, bool) {
+        (self.audio(), false)
     }
     fn set_volume(&mut self, target: &Target, value: u8) -> bool;
     fn set_mute(&mut self, target: &Target, value: bool) -> bool;
@@ -1358,6 +1461,7 @@ trait Backend {
 struct Report {
     audio: Option<Audio>,
     settings_output: Option<SettingsOutputWitness>,
+    qam_pulse: Option<QamPulseRoute>,
     light: Option<Light>,
     radios: Option<Radios>,
     mixer: Option<MixerSnapshot>,
@@ -1530,6 +1634,11 @@ fn adjust_audio_with_standby<B: Backend>(
     allowed: &dyn Fn() -> bool,
     read_standby: impl Fn(&mut B, &Target) -> Option<(u16, bool)>,
 ) -> (Option<Audio>, bool) {
+    if let Request::QamOutput { ticket, .. } = request
+        && let Some(switch) = ticket.pulse_switch.as_ref()
+    {
+        return backend.commit_qam_pulse_switch(switch, allowed);
+    }
     let Some(before) = backend.audio() else { return (None, false) };
     if !allowed() || !request.valid_for(&before, require_muted) {
         return (Some(before), false);
@@ -2044,6 +2153,7 @@ impl<E: host::Executor> OnboardRadioExec<E> {
 impl<E: host::Executor> host::Executor for OnboardRadioExec<E> {
     fn begin(&mut self, deadline: Instant) { self.inner.begin(deadline); }
     fn track_output_policy(&self) -> bool { self.inner.track_output_policy() }
+    fn qam_pulse_peer(&self) -> Option<(String, u64, u64)> { self.inner.qam_pulse_peer() }
     fn invalidate_radio_cache(&mut self) { self.inner.invalidate_radio_cache(); }
     fn sleep_settle(&mut self, t: Duration) { self.inner.sleep_settle(t); }
     fn ssh_env_active(&self) -> bool { self.inner.ssh_env_active() }
@@ -2257,11 +2367,25 @@ fn execute_with_audio<B: Backend>(backend: &mut B, job: &Job, running: impl Fn()
                 Request::QamOutput { ticket, .. } => ticket.live(Instant::now()),
                 _ => true,
             };
+        let scoped_pulse = if let Request::QamOutput { ticket, .. } = req {
+            ticket.pulse_switch.as_ref().map(|switch| {
+                ticket.deadline.min(switch.sampled_at + QAM_PULSE_ROUTE_VALID)
+            })
+        } else { None };
+        if let Some(until) = scoped_pulse {
+            backend.begin(until.min(queued + Duration::from_secs(2)));
+        }
         let (audio, ok) = apply_audio(backend, req, job.require_muted, &audio_fresh);
+        if scoped_pulse.is_some() {
+            // Keep the original unrelated mixer/mic and radio budgets.
+            backend.begin(started + Duration::from_secs(3));
+        }
         report.audio = audio;
         report.audio_error = !ok;
     } else if job.read_settings_output && job.read_audio && !job.read_levels {
         (report.audio,report.settings_output)=backend.settings_audio_read();
+    } else if job.read_audio && job.qam_pulse_invocation.is_some() {
+        (report.audio, report.qam_pulse) = backend.qam_pulse_read();
     } else if job.read_audio || job.read_levels {
         report.audio = backend.audio();
     }
@@ -2497,6 +2621,7 @@ struct State {
     qam_mixer_receipt: Option<QamMixerReceipt>,
     qam_audio_owner: Option<(AudioScope, Arc<std::sync::atomic::AtomicBool>)>,
     qam_route_generation: u64,
+    qam_pulse_attempt_at: Option<Instant>,
     qam_output_receipt: Option<QamOutputReceipt>,
     network_details_at: Option<Instant>,
     unplug_guard: HeadphoneUnplugGuard,
@@ -3070,6 +3195,12 @@ impl State {
         self.active.network_generation = self.network_generation;
         self.active.independent_health = self.health_live_enabled;
         self.active.bind_mixer_visit(self.qam_audio_owner.as_ref());
+        if self.active.read_audio && !self.active.read_settings_output
+            && self.qam_audio_owner.as_ref().is_some_and(|(_, lease)| lease.load(Ordering::Acquire))
+        {
+            self.active.qam_pulse_invocation = Some(self.qam_invocation_generation);
+            self.qam_pulse_attempt_at = Some(Instant::now());
+        }
         (self.active.clone(), self.audio_gen, self.light_gen)
     }
 
@@ -3338,7 +3469,25 @@ impl State {
                 self.settings_output_generation=self.settings_output_generation.wrapping_add(1);
                 self.qam_mic_absence_floor = Some(now);
             }
-            if !same_route {
+            let observed_qam = job.qam_pulse_invocation == Some(self.qam_invocation_generation)
+                && self.qam_audio_owner.as_ref().is_some_and(|(_, lease)| lease.load(Ordering::Acquire));
+            let qam = report.qam_pulse.take().filter(|proof| {
+                proof.fresh(now) && proof.epoch == host::settings_output_epoch()
+                    && actual.as_ref().is_some_and(|audio| audio.current.target == proof.current)
+            });
+            let changed_qam_identity = observed_qam && match (self.report.qam_pulse.as_ref(), qam.as_ref()) {
+                (Some(old), Some(new)) => !old.same_identity(new),
+                (None, None) => false,
+                _ => true,
+            };
+            // Unauthenticated fast readback may refresh levels, never the
+            // route witness. A visible route change retires it immediately.
+            if observed_qam {
+                self.report.qam_pulse = qam;
+            } else if !same_route || job.audio.is_some() {
+                self.report.qam_pulse = None;
+            }
+            if !same_route || changed_qam_identity {
                 self.qam_route_generation = self.qam_route_generation.wrapping_add(1);
                 for pending in [&self.queued, &self.active, &self.active_fast] {
                     if let Some(Request::QamOutput { ticket, .. }) = &pending.audio {
@@ -3511,6 +3660,8 @@ impl State {
         self.qam_invocation_generation = self.qam_invocation_generation.wrapping_add(1);
         self.qam_mixer_receipt = None;
         self.qam_output_receipt = None;
+        self.report.qam_pulse = None;
+        self.qam_pulse_attempt_at = None;
         self.qam_audio_owner = scope;
     }
 
@@ -3683,6 +3834,27 @@ impl State {
             .any(|job| matches!(job.audio, Some(Request::QamOutput { .. })))
     }
 
+    fn admit_qam_switch(
+        &mut self, expect_route: u64, output: &Output, next: &Output, now: Instant,
+    ) -> Result<QamOutputKey, QamOutputOutcome> {
+        if [&self.queued, &self.active, &self.active_fast].iter().any(|j| j.audio.is_some()) {
+            return Err(QamOutputOutcome::Pending);
+        }
+        // Only the explicit Apply may originate a live port switch. A
+        // fallback that has no local peer/daemon/serial proof stays read-only.
+        let Some(witness) = self.report.qam_pulse.as_ref()
+            .filter(|proof| proof.epoch == host::settings_output_epoch())
+            .and_then(|proof| proof.switch(&output.target, &next.target, now)) else {
+                return Err(QamOutputOutcome::Stale);
+            };
+        let action = Request::Switch { from: output.target.clone(), to: next.target.clone() };
+        let key = self.admit_qam_output(expect_route, output, next, None, action, now)?;
+        if let Some(Request::QamOutput { ticket, .. }) = &mut self.queued.audio {
+            ticket.pulse_switch = Some(witness);
+        }
+        Ok(key)
+    }
+
     fn admit_qam_output(
         &mut self, expect_route: u64, output: &Output, next: &Output,
         before: Option<(u16, bool)>, action: Request, now: Instant,
@@ -3717,7 +3889,7 @@ impl State {
             ticket: QamOutputTicket {
                 key: key.clone(), invocation: Arc::clone(lease),
                 route: Arc::new(std::sync::atomic::AtomicBool::new(true)),
-                deadline: now + Duration::from_secs(2), before,
+                deadline: now + Duration::from_secs(2), before, pulse_switch: None,
             },
             action: Box::new(action),
         });
@@ -4465,13 +4637,19 @@ impl SystemMonitor {
             s.queue_sysfs_snapshot(want_audio, now);
             s.queue_wifi_live(now);
             s.queue_health_live(now);
+            let qam_probe_due = s.qam_audio_owner.as_ref()
+                .is_some_and(|(_, lease)| lease.load(Ordering::Acquire))
+                && s.qam_pulse_attempt_at.is_none_or(|at| now.saturating_duration_since(at) >= QAM_PULSE_ROUTE_RECHECK)
+                && s.report.qam_pulse.as_ref().is_none_or(|proof| !proof.fresh(now)
+                    || proof.epoch != host::settings_output_epoch()
+                    || now.saturating_duration_since(proof.sampled_at) >= Duration::from_secs(4));
             if want_audio
                 && !s.active.read_audio
                 && !s.active.read_levels && !s.active_fast.read_levels && !s.queued.read_levels
                 && s.active.audio.is_none()
                 && s.active_fast.audio.is_none()
                 && (s.audio_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(4))
-                    || s.audio_retry.is_some_and(|at| now >= at))
+                    || s.audio_retry.is_some_and(|at| now >= at) || qam_probe_due)
             {
                 s.queued.read_audio = true;
                 s.audio_retry = None;
@@ -5104,8 +5282,7 @@ impl SystemMonitor {
         if current.target == next.target { return Err(QamOutputOutcome::Stale); }
         let mut result = Err(QamOutputOutcome::Stale);
         self.update(Some(ctx), |s| {
-            let action = Request::Switch { from: current.target.clone(), to: next.target.clone() };
-            result = s.admit_qam_output(route, current, next, None, action, Instant::now());
+            result = s.admit_qam_switch(route, current, next, Instant::now());
         });
         result
     }
