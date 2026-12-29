@@ -556,6 +556,13 @@ impl ProfileStore {
                         profile: self.global,
                     },
                 );
+                // Off is a separate switch. Copy its resume setting once, when
+                // this scope forks; later global edits must not follow the game.
+                if self.global.fps_limit == FpsLimit::Off
+                    && let Some(fps) = self.remembered_fps(None)
+                {
+                    self.last_game_fps.insert(app_id, fps);
+                }
                 true
             }
         } else if let Some(entry) = self.per_game.get_mut(&app_id) {
@@ -2835,4 +2842,35 @@ fn w12_off_cap_round_trip_is_scope_local() {
     assert_eq!(saved.remembered_fps(Some(11)), None);
     assert_eq!(saved.remembered_fps(None), Some(FpsLimit::Fps60));
     assert_eq!(saved.remembered_fps(Some(22)), Some(FpsLimit::Fps90));
+}
+
+#[cfg(test)]
+#[test]
+fn w52_new_disabled_game_inherits_the_resume_cap_once() {
+    let mut store = ProfileStore::default();
+    let game = Some(42);
+    assert!(store.update_active(None, |p| p.fps_limit = FpsLimit::Fps40));
+    assert!(store.update_active(None, |p| p.fps_limit = FpsLimit::Off));
+    assert!(store.set_per_game_enabled(42, true));
+    assert_eq!(store.active_profile(game).fps_limit, FpsLimit::Off);
+    assert_eq!(store.remembered_fps(game), Some(FpsLimit::Fps40));
+
+    // Simulate leaving the game profile, changing the global cap, and
+    // reopening from a serialized snapshot. No disk, renderer or device.
+    assert!(store.set_per_game_enabled(42, false));
+    assert!(store.update_active(game, |p| p.fps_limit = FpsLimit::Fps120));
+    assert!(store.update_active(game, |p| p.fps_limit = FpsLimit::Off));
+    let mut reopened: ProfileStore = serde_json::from_slice(&serde_json::to_vec(&store).unwrap()).unwrap();
+    reopened.sanitize();
+    assert!(reopened.set_per_game_enabled(42, true));
+    let game_resume = reopened.remembered_fps(game).unwrap();
+    assert_eq!(game_resume, FpsLimit::Fps40);
+    assert!(reopened.update_active(game, |p| p.fps_limit = game_resume));
+    assert_eq!(reopened.active_profile(game).fps_limit, FpsLimit::Fps40);
+    assert_eq!(reopened.active_profile(None).fps_limit, FpsLimit::Off);
+    assert_eq!(reopened.remembered_fps(None), Some(FpsLimit::Fps120));
+    // Explicitly resetting the independent game still forgets its cap.
+    assert!(reopened.reset_active(game));
+    assert_eq!(reopened.remembered_fps(game), None);
+    assert_eq!(reopened.remembered_fps(None), Some(FpsLimit::Fps120));
 }
