@@ -230,7 +230,7 @@ mod tests {
         let mut ledger = KeyLedger::default();
         let mut events = Vec::new();
         let mut own_window = true;
-        let mut step = |ledger: &mut KeyLedger, wanted, focus| ledger.project(&wanted, |key, down| {
+        let mut step = |ledger: &mut KeyLedger, wanted: BTreeSet<Button>, focus: bool| ledger.project(&wanted, |key, down| {
             if !focus { return false; }
             events.push((key, down));
             true

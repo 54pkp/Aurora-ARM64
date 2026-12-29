@@ -7239,3 +7239,8 @@
 "Return to the game to save a replay" = "Вернитесь в игру, чтобы сохранить повтор"
 "Visit Help Site" = "Перейти на сайт поддержки"
 "With background recording authorized and the game fully unobscured, press Guide + Select to save a clip." = "Если фоновая запись разрешена и игра ничем не закрыта, нажмите Guide + Select, чтобы сохранить клип."
+"For the next authorization, retain up to {min} minutes for replay." = "При следующем разрешении на запись для повтора будет сохраняться до {min} мин. видео."
+"Records only the game you authorize, not the desktop." = "Записывается только та игра, запись которой вы разрешили, а не рабочий стол."
+"Save up to 30 seconds of available footage" = "Сохранить до 30 секунд доступной записи"
+"Start and stop recording the authorized game yourself. Saved clips stay on this device." = "Управляйте началом и остановкой записи игры, на которую вы дали разрешение. Сохранённые клипы остаются на этом устройстве."
+"This game will not be recorded." = "Эта игра не будет записываться."

@@ -6,6 +6,7 @@ use crate::bigpicture::{
     osk_prefs::quick_chat::{self as prefs, QuickSet},
 };
 use std::sync::{Arc, Mutex};
+use ::ui::Theme;
 
 const KEYS: [&str; 8] = [
     "osk-quick-chat-1", "osk-quick-chat-2", "osk-quick-chat-3", "osk-quick-chat-4",
@@ -849,7 +850,10 @@ mod tests {
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(640.0, 360.0));
         let body = Rect::from_min_max(screen.min, pos2(screen.right(), screen.bottom() - 62.0));
         let scale = 1.42 * 1.5;
-        let theme = Theme::default();
+        let theme = Theme {
+            text_faint: Color32::from_rgb(183, 127, 69),
+            ..Theme::default()
+        };
         let letter = Id::unique(("bp-osk-k", 1usize, 3usize)); // e
         let value = format!("{}e\u{301}\u{1f469}\u{200d}\u{1f4bb}\u{5c3e}", "\u{5408}".repeat(245));
         assert!(valid_phrase(&value));
@@ -865,7 +869,7 @@ mod tests {
             keyboard.sync_target(field_id(7), &value);
             keyboard.caret = value.chars().count();
 
-            let render = |now, state: &mut osk::OskState, nav, expect_settled, top, scale| {
+            let render = |now: f64, state: &mut osk::OskState, nav: osk::OskInput, expect_settled: bool, top: bool, scale: f32| {
                 let mut first = true;
                 let mut boxes = None;
                 let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(now),
@@ -917,6 +921,16 @@ mod tests {
                             shape.clip_rect == region && matches!(&shape.shape, egui::Shape::Text(_))),
                             "each actually painted text shape has its own disjoint clip");
                     }
+                    assert!(output.shapes.iter().any(|shape| {
+                        if shape.clip_rect != layout.label { return false; }
+                        let egui::Shape::Text(label) = &shape.shape else { return false; };
+                        if label.galley.job.text != "Synthetic option 8" { return false; }
+                        let color = label.override_text_color.unwrap_or_else(|| {
+                            let color = label.galley.job.sections[0].format.color;
+                            if color == Color32::PLACEHOLDER { label.fallback_color } else { color }
+                        });
+                        color == theme.text_faint
+                    }), "the original shared UI Theme supplies the actual public option label ink");
                     assert!(output.shapes.iter().any(|shape| shape.clip_rect == layout.field
                         && matches!(&shape.shape, egui::Shape::Rect(_))), "selection stays within the field clip");
                     assert!(output.shapes.iter().any(|shape| shape.clip_rect == layout.field
