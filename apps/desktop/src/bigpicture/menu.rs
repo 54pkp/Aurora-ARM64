@@ -1703,6 +1703,7 @@ impl Menu {
         idle_grid: Option<steam_ui::main_menu::IdleLauncherGrid>,
         chrome_body: Option<Rect>,
         scope: steam_ui::main_menu::MainMenuScope,
+        accessibility_high_contrast: bool,
     ) -> Option<steam_ui::main_menu::MainMenuTarget> {
         ui.input(|i| self.keyboard(now, &i.raw.events));
         let (mut dir, mut press) = self.take_navigation(active);
@@ -1726,7 +1727,7 @@ impl Menu {
             &mut self.focus, &mut self.scroll, &mut self.main_menu_selection, scope,
             ui, screen, s, extent, stick, stick_input, active, is_ingame,
             matches!(self.view, View::RunningGame(_) | View::RunningShortcut(_)),
-            model, shortcut, idle_grid, chrome_body,
+            model, shortcut, idle_grid, chrome_body, accessibility_high_contrast,
         );
         if active && outside && self.dismiss_outside(now) {
             ui.ctx().request_repaint();
@@ -2836,10 +2837,14 @@ pub(super) fn show_with_picture_scale(
     let _owned_cues = super::nav_sound::mute_generic_focus_cues(ui.ctx());
     let action = if steam_skin {
         let is_ingame_drawer = bp.surface == super::PictureSurface::Drawer;
-        let standard_launcher = bp.surface == super::PictureSurface::Launcher && {
+        // The same persisted Interface accessibility value used by QAM.
+        // Read once from the actual Settings cache, not Decky/FPS style keys.
+        let (accessibility_high_contrast, accessibility_text_scale) = {
             let acc = bp.settings.ensure_accessibility_loaded();
-            !acc.high_contrast && acc.ui_text_scale_pct == 100
+            (acc.high_contrast, acc.ui_text_scale_pct)
         };
+        let standard_launcher = bp.surface == super::PictureSurface::Launcher
+            && !accessibility_high_contrast && accessibility_text_scale == 100;
         let full_screen = ui.max_rect();
         let (overlay_screen, overlay_scale, overlay_picture_scale) = steam_launcher_overlay_layout(
             full_screen,
@@ -2907,6 +2912,7 @@ pub(super) fn show_with_picture_scale(
                     playing_revision: f.app.state.playing_revision,
                     page: bp.page_focus_epoch,
                 },
+                accessibility_high_contrast,
             )
                 .map(|target| map_main_menu_target(target, &f.app.state))
         } else {
@@ -5780,7 +5786,7 @@ mod power_tests {
             };
             let active = menu.closing.is_none();
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-                assert_eq!(menu.draw_steam_main(ui, drawer_screen, 1.0, extent, now, active, false, &model, None, None, None, Default::default()), None);
+                assert_eq!(menu.draw_steam_main(ui, drawer_screen, 1.0, extent, now, active, false, &model, None, None, None, Default::default(), false), None);
             });
             out.textures_delta.clear();
             assert!(!out.shapes.is_empty());
@@ -6630,7 +6636,7 @@ mod power_tests {
         ctx.run_ui(egui::RawInput {
             screen_rect: Some(screen), events, ..Default::default()
         }, |ui| {
-            picked = menu.draw_steam_main(ui, screen, scale, extent, 2.0, active, true, model, None, None, None, scope);
+            picked = menu.draw_steam_main(ui, screen, scale, extent, 2.0, active, true, model, None, None, None, scope, false);
         }).textures_delta.clear();
         picked
     }
@@ -6768,7 +6774,7 @@ mod power_tests {
             let active = !std::mem::take(&mut menu.cancelled) && menu.closing.is_none();
             let mut selected = None;
             ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-                selected = menu.draw_steam_main(ui, screen, 1.0, 1.0, 2.0, active, true, &model, None, None, None, Default::default());
+                selected = menu.draw_steam_main(ui, screen, 1.0, 1.0, 2.0, active, true, &model, None, None, None, Default::default(), false);
             }).textures_delta.clear();
             selected
         };
