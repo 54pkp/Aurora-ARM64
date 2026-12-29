@@ -750,6 +750,28 @@ mod graph {
         port_serials: [u64; 2],
     }
 
+    pub(super) struct CheckedLinks {
+        pub(super) serials: [u64; 2],
+        both_active: bool,
+    }
+
+    impl CheckedLinks {
+        pub(super) fn require_active(&self, pinned: [u64; 2]) -> io::Result<()> {
+            if self.serials != pinned {
+                return Err(denied("game audio route generation changed"));
+            }
+            if !self.both_active {
+                // Paused is valid while installing the private links, but
+                // cannot prove continuity of an authorized PCM stream.
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "isolated stereo game audio links are paused",
+                ));
+            }
+            Ok(())
+        }
+    }
+
     pub(super) struct Graph(Vec<Value>);
 
     fn num(v: &Value) -> Option<u64> {
@@ -926,8 +948,9 @@ mod graph {
             source: Ports,
             dest: Ports,
             required: usize,
-        ) -> io::Result<[u64; 2]> {
+        ) -> io::Result<CheckedLinks> {
             let mut verified = [0; 2];
+            let mut both_active = required == 2;
             for link in self.0.iter().filter(|e| kind(e, "Link")) {
                 let info = &link["info"];
                 let input_port = id(&info["input-port-id"]);
@@ -943,17 +966,19 @@ mod graph {
                     .iter()
                     .position(|port| Some(*port) == input_port)
                     .ok_or_else(|| denied("unexpected link on private receiver"))?;
+                let state = info["state"].as_str();
                 if index >= required
                     || verified[index] != 0
                     || id(&info["input-node-id"]) != Some(dest.node)
                     || id(&info["output-node-id"]) != Some(source.node)
                     || output_port != Some(source.ids[index])
                     || serial(&props(link)["object.serial"]).is_none()
-                    || !matches!(info["state"].as_str(), Some("active" | "paused"))
+                    || !matches!(state, Some("active" | "paused"))
                 {
                     return Err(denied("private receiver linked to another stream"));
                 }
                 verified[index] = serial(&props(link)["object.serial"]).unwrap_or(0);
+                both_active &= state == Some("active");
             }
             if verified.into_iter().filter(|v| *v != 0).count() != required
                 || (required == 2 && verified[0] == verified[1])
@@ -963,7 +988,10 @@ mod graph {
                     "private stereo links incomplete",
                 ));
             }
-            Ok(verified)
+            Ok(CheckedLinks {
+                serials: verified,
+                both_active,
+            })
         }
     }
 }
@@ -1233,10 +1261,11 @@ mod linux {
                     let g = graph(grant, self.uid)?;
                     if g.playback(grant.owner.pid, self.uid, self.pulse.serial)? != self.source
                         || g.receiver(self.pid, self.uid, &self.name)? != self.dest
-                        || g.check_links(self.source, self.dest, 2)? != self.links
                     {
                         return Err(denied("game audio route generation changed"));
                     }
+                    g.check_links(self.source, self.dest, 2)?
+                        .require_active(self.links)?;
                     authorized(grant)
                 },
             )
@@ -1296,7 +1325,7 @@ mod linux {
         {
             return Err(denied("game audio ports changed during linking"));
         }
-        let links = g.check_links(source, dest, 2)?;
+        let links = g.check_links(source, dest, 2)?.serials;
         let route = Route {
             uid,
             pid,
@@ -1306,10 +1335,25 @@ mod linux {
             dest,
             links,
         };
-        // Discovery and link installation alone do not grant a PCM proof.
-        // Start a complete, same-route check once both links exist.
-        let sample = route.check(grant)?;
-        Ok((route, sample))
+        // Link installation can precede PipeWire activation. Wait only before
+        // the first proof, and only on the pinned route. The live monitor
+        // treats a later pause as terminal instead of reusing buffered PCM.
+        loop {
+            match route.check(grant) {
+                Ok(sample) => return Ok((route, sample)),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    let remaining = until.saturating_duration_since(Instant::now());
+                    if remaining <= VERIFY_INTERVAL {
+                        return Err(error);
+                    }
+                    thread::sleep(VERIFY_INTERVAL);
+                    if Instant::now() >= until {
+                        return Err(error);
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
     }
 
     pub(super) fn delivery_time(grant: &Admission) -> io::Result<u64> {
@@ -1962,7 +2006,7 @@ mod tests {
         let g = graph_from(&entries);
         let src = g.playback(42, 1000, 110).unwrap();
         let dst = g.receiver(64, 1000, "isolated").unwrap();
-        let links = g.check_links(src, dst, 2).unwrap();
+        let links = g.check_links(src, dst, 2).unwrap().serials;
         assert_eq!(links, [240, 250]);
         assert!(g.check_links(src, dst, 0).is_err());
         entries[5]["info"]["props"]["node.autoconnect"] = json!(true);
@@ -1975,11 +2019,61 @@ mod tests {
         entries[8]["info"]["output-port-id"] = json!(12);
         entries[8]["info"]["props"]["object.serial"] = json!(241);
         assert_ne!(
-            graph_from(&entries).check_links(src, dst, 2).unwrap(),
+            graph_from(&entries).check_links(src, dst, 2).unwrap().serials,
             links
         );
         entries[2]["info"]["props"]["object.serial"] = json!(999);
         assert_ne!(graph_from(&entries).playback(42, 1000, 110).unwrap(), src);
+    }
+
+    #[test]
+    fn w51_recording_audio_observed_link_pause_retires_pending_pcm() {
+        const START: u64 = 5_000_000_000;
+        for channel in [8usize, 9] {
+            let mut entries = fixture();
+            let graph = graph_from(&entries);
+            let src = graph.playback(42, 1000, 110).unwrap();
+            let dst = graph.receiver(64, 1000, "isolated").unwrap();
+            let pinned = graph.check_links(src, dst, 2).unwrap().serials;
+            let probe = |entries: &[Value], time| {
+                evidence::sample_route(
+                    || Ok(time),
+                    || Ok(()),
+                    || graph_from(entries).check_links(src, dst, 2)?.require_active(pinned),
+                )
+            };
+            let receipt = RecordingAudioReceipt::confirm(
+                &Scope(1, 7, 8, "test-output"),
+                2,
+                owner(),
+                true,
+                Arc::new(|| true),
+            )
+            .unwrap();
+            let grant = &receipt.0;
+            evidence::publish(grant, probe(&entries, START).unwrap(), || Ok(START)).unwrap();
+
+            let mut pending = vec![0x35; CHUNK_BYTES];
+            assert!(delivery::verify(grant, || Ok(()), || Ok(START + 20_000_000)).is_ok());
+            entries[channel]["info"]["state"] = json!("paused");
+            assert_eq!(
+                graph_from(&entries).check_links(src, dst, 2).unwrap().serials,
+                pinned
+            );
+            let observed = START + 40_000_000;
+            assert!(!evidence::refresh(grant, || probe(&entries, observed), || Ok(observed)));
+            assert!(delivery::validate_pcm(&mut pending, || {
+                delivery::verify(grant, || Ok(()), || Ok(observed))
+            })
+            .is_err());
+            assert!(pending.iter().all(|byte| *byte == 0));
+
+            entries[channel]["info"]["state"] = json!("active");
+            let resumed = observed + 20_000_000;
+            let later = probe(&entries, resumed).unwrap();
+            assert!(evidence::publish(grant, later, || Ok(resumed)).is_err());
+            assert!(!grant.current(2));
+        }
     }
 
     #[test]
