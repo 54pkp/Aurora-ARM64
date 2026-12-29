@@ -11113,16 +11113,147 @@ pub(super) enum QamOutputOutcome {
     Unconfirmed,
 }
 
+// The badge is an ephemeral UI number. A transport name, serial, port string
+// or list index must never become the label or the command's routing key.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn qam_friendly_output_label(raw: &str, fallback: &str) -> String {
+    let label: String = raw.chars().filter(|c| {
+        !c.is_control() && !matches!(*c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    }).take(96).collect();
+    let label = label.trim();
+    let lower = label.to_ascii_lowercase();
+    let raw_identifier = lower.starts_with("alsa_") || lower.starts_with("bluez_")
+        || lower.starts_with("wire:") || lower.starts_with("analog-output-")
+        || lower.starts_with("iec958-") || lower.contains("serial:")
+        || lower.contains("serial number") || lower.contains("s/n:")
+        || lower.contains('\\') || lower.contains("://")
+        || lower.split_whitespace().any(|part| part.len() > 1 && part.contains('/'))
+        || lower.as_bytes().windows(17).any(|w| {
+            matches!(w[2], b':' | b'-' | b'_' | b' ')
+                && w.iter().enumerate().all(|(i, c)| {
+                    if i % 3 == 2 { *c == w[2] } else { c.is_ascii_hexdigit() }
+                })
+        })
+        || lower.split(|c: char| !c.is_ascii_alphanumeric()).any(|part| {
+            part.len() >= 12 && part.bytes().all(|c| c.is_ascii_hexdigit())
+        });
+    if label.is_empty() || raw_identifier { fallback.to_owned() } else { label.to_owned() }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+struct QamOutputFace<T> {
+    output: T,
+    name: String,
+    ordinal: usize,
+    shares_name: bool,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+struct QamOutputFaces<T> {
+    entries: Vec<QamOutputFace<T>>,
+    next: usize,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl<T> Default for QamOutputFaces<T> {
+    fn default() -> Self { Self { entries: Vec::new(), next: 0 } }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl<T: Clone + Eq> QamOutputFaces<T> {
+    fn update(
+        &mut self, outputs: &[T], same_key: impl Fn(&T, &T) -> bool, label: impl Fn(&T) -> String,
+    ) -> bool {
+        if self.entries.len() == outputs.len()
+            && self.entries.iter().zip(outputs).all(|(old, new)| &old.output == new)
+        {
+            return true;
+        }
+        let mut next = self.next;
+        let mut entries: Vec<QamOutputFace<T>> = Vec::with_capacity(outputs.len());
+        let mut counts = std::collections::BTreeMap::new();
+        let name_key = |name: &str| name.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+        for output in outputs {
+            if entries.iter().any(|item| same_key(&item.output, output)) {
+                // The provider has not established which uniquely keyed row this is.
+                self.entries.clear();
+                return false;
+            }
+            let ordinal = if let Some(old) = self.entries.iter().find(|item| same_key(&item.output, output)) {
+                old.ordinal
+            } else if let Some(n) = next.checked_add(1) {
+                next = n;
+                n
+            } else {
+                self.entries.clear();
+                return false;
+            };
+            let name = label(output);
+            *counts.entry(name_key(&name)).or_insert(0_usize) += 1;
+            entries.push(QamOutputFace { output: output.clone(), name, ordinal, shares_name: false });
+        }
+        for entry in &mut entries {
+            entry.shares_name = counts[&name_key(&entry.name)] > 1;
+        }
+        self.entries = entries;
+        self.next = next;
+        true
+    }
+
+    fn find(&self, output: &T) -> Option<&QamOutputFace<T>> {
+        self.entries.iter().find(|entry| &entry.output == output)
+    }
+
+    fn max_ordinal(&self) -> Option<usize> {
+        (self.entries.len() > 1).then(|| self.entries.iter().map(|item| item.ordinal).max()).flatten()
+    }
+}
+
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 #[derive(Default)]
 struct QamOutputUi {
     preview: Option<super::system::Output>,
     painted: Option<(quick_settings::QuickSettingsDragScope, u64, Rect, u64)>,
     receipt: Option<QamOutputKey>,
+    label_scope: Option<quick_settings::QuickSettingsDragScope>,
+    label_witness: Option<(u64, u64, bool)>,
+    faces: QamOutputFaces<super::system::Output>,
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 impl QamOutputUi {
+
+    fn sync_output_labels(
+        &mut self,
+        scope: Option<quick_settings::QuickSettingsDragScope>,
+        witness: (u64, u64, bool),
+        outputs: &[super::system::Output],
+    ) -> bool {
+        // Scale/row geometry still invalidate confirmation in observe(), but
+        // do not renumber devices while this drawer visit remains the same.
+        let scope = scope.map(|s| quick_settings::QuickSettingsDragScope {
+            pixels_per_point: 0, bounds: Rect::NOTHING, ..s
+        });
+        let previous = self.label_witness.replace(witness);
+        if self.label_scope != scope || previous != Some(witness) {
+            self.cancel_preview();
+            if self.label_scope != scope
+                || previous.is_some_and(|old| old.0 == witness.0)
+            {
+                // A hidden provider-identity change can retain the legacy key.
+                self.faces = QamOutputFaces::default();
+            }
+            self.label_scope = scope;
+        }
+        if scope.is_none() {
+            self.faces = QamOutputFaces::default();
+            return false;
+        }
+        self.faces.update(outputs, |a, b| a.target == b.target, |output| {
+            qam_friendly_output_label(&output.label, t!("Audio Output"))
+        })
+    }
+
     fn cancel_preview(&mut self) -> bool {
         self.painted = None;
         self.preview.take().is_some()
@@ -11199,6 +11330,87 @@ fn w28_qam_output_requires_pair_of_visible_frames_separate_confirm_and_b_cancels
     assert!(qam.observe(view(2, 7)));
     assert_eq!(qam.choose(&old, &inventory, 0, true), Some(new));
     assert!(!qam.observe(None), "offscreen/covered row cannot retain proof");
+}
+
+#[test]
+fn w52_qam_labels_use_exact_target_and_survive_reordering_without_reusing_old_numbers() {
+    #[derive(Clone, PartialEq, Eq)]
+    struct FakeOutput(&'static str, &'static str);
+    let a = FakeOutput("sinkA/speaker", " Studio Monitor ");
+    let b = FakeOutput("sinkA/jack", "studio   MONITOR");
+    let c = FakeOutput("sinkB/hdmi", "STUDIO MONITOR");
+    let d = FakeOutput("sinkA/reconnected-different-port", "Studio Monitor");
+    let mut faces = QamOutputFaces::default();
+    let key_eq = |x: &FakeOutput, y: &FakeOutput| x.0 == y.0;
+    let label = |item: &FakeOutput| qam_friendly_output_label(item.1, "Audio Output");
+    assert!(faces.update(&[a.clone(), b.clone(), c.clone()], key_eq, label));
+    for (ordinal, item) in [(1, &a), (2, &b), (3, &c)] {
+        let face = faces.find(item).unwrap();
+        assert_eq!(face.ordinal, ordinal);
+        assert!(face.shares_name);
+        assert!(!face.name.contains(item.0));
+    }
+    assert!(faces.update(&[c.clone(), a.clone(), b.clone()], key_eq, label));
+    assert_eq!(faces.find(&a).unwrap().ordinal, 1);
+    assert_eq!(faces.find(&b).unwrap().ordinal, 2);
+    assert_eq!(faces.find(&c).unwrap().ordinal, 3);
+    assert!(faces.update(&[d.clone(), c.clone(), a.clone()], key_eq, label));
+    assert!(faces.find(&b).is_none());
+    assert_eq!(faces.find(&d).unwrap().ordinal, 4);
+    assert_eq!(faces.max_ordinal(), Some(4));
+    assert!(!faces.update(&[a.clone(), FakeOutput(a.0, "Alias for same key")], key_eq, label));
+    assert!(faces.find(&a).is_none(), "ambiguous true key must not retain a presentation");
+}
+
+#[test]
+fn w52_qam_route_badge_never_adds_a_raw_route_and_raw_label_uses_generic_fallback() {
+    for raw in [
+        "alsa_output.fake_audio.analog-stereo", "bluez_sink.12_34_56_78_9A_BC",
+        "Audio 12:34:56:78:9A:BC", "mac 12-34-56-78-9a-bc", "Device 123456789ABC",
+        "USB serial: ABC1234", r"Audio D:\audio\secret", "Audio /run/user/path",
+        "wire:9:10:Fake", "https://example.invalid/my-endpoint", "",
+    ] {
+        assert_eq!(qam_friendly_output_label(raw, "Audio Output"), "Audio Output");
+    }
+    assert_eq!(qam_friendly_output_label("HDMI / DisplayPort", "Audio Output"), "HDMI / DisplayPort");
+    assert_eq!(qam_friendly_output_label(" Studio Monitor ", "Audio Output"), "Studio Monitor");
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
+#[test]
+fn w52_qam_label_witness_retires_preview_even_when_legacy_output_labels_and_keys_match() {
+    use super::system::{Output, Target};
+    let port = |port: &str| Output {
+        target: Target::PulsePort { name: "fake".into(), index: 3, port: port.into() },
+        label: "Studio Monitor".into(),
+    };
+    let a = port("speaker");
+    let b = port("jack");
+    let inventory = [a.clone(), b.clone()];
+    let rect = Rect::from_min_size(pos2(30.0, 40.0), vec2(330.0, 80.0));
+    let scope = quick_settings::QuickSettingsDragScope {
+        account: 1, login: 2, launch_epoch: 3, game: Some(4), launch_revision: 5,
+        drawer: 6, visit: 7, page_visit: 8, configure: None,
+        viewport: egui::ViewportId::ROOT, pixels_per_point: 1.42_f32.to_bits(), bounds: rect,
+    };
+    let mut qam = QamOutputUi::default();
+    assert!(qam.sync_output_labels(Some(scope), (1, 2, true), &inventory));
+    assert!(!qam.observe(Some((scope, 1, rect, 1))));
+    assert!(qam.observe(Some((scope, 1, rect, 2))));
+    assert_eq!(qam.choose(&a, &inventory, 1, false), None);
+    assert_eq!(qam.faces.find(qam.preview.as_ref().unwrap()).unwrap().ordinal, 2);
+    assert_eq!(qam.faces.find(&a).unwrap().ordinal, 1);
+
+    assert!(qam.sync_output_labels(Some(scope), (1, 3, true), &inventory));
+    assert!(qam.preview.is_none(), "serial/peer witness changed despite equal legacy labels");
+    assert!(!qam.observe(Some((scope, 1, rect, 3))));
+    assert!(qam.observe(Some((scope, 1, rect, 4))));
+    assert_eq!(qam.choose(&a, &inventory, 1, false), None);
+    assert_eq!(qam.choose(&a, &inventory, 0, true), Some(b), "confirm uses the original port key");
+    assert!(qam.sync_output_labels(Some(scope), (1, 3, true), &inventory));
+    assert_eq!(qam.choose(&a, &inventory, 1, false), None);
+    assert!(qam.sync_output_labels(Some(scope), (1, 3, false), &inventory));
+    assert!(qam.preview.is_none(), "loss of the existing read-only witness retires review");
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -11289,6 +11501,13 @@ fn steam_qam_output_row(
     let current = c.current.as_ref().filter(|_| !f.app.demo && !c.loading && !c.unavailable).cloned();
     let route = c.qam_output_generation();
     let (rect, whole) = qam_output_geometry(rows);
+    let strip = whole.and_then(|_| quick_settings::OutputRouteLabelLine::new(rect, rows.s));
+    let scoped_inventory = if current.is_some() { c.outputs.as_slice() } else { &[] };
+    let label_witness = (route, c.settings_output_generation(), c.settings_output_lease().is_some());
+    let labelled = qam.sync_output_labels(scope, label_witness, scoped_inventory);
+    let presentation_ready = labelled && strip.as_ref().is_some_and(|strip| {
+        qam.faces.max_ordinal().is_some_and(|max| strip.badge_fits(rows.ui.painter(), max))
+    });
     let item = qa_id("system-output");
     let focused_before = rows.focus.current == Some(item);
     let candidates = c.outputs.len() > 1
@@ -11297,15 +11516,24 @@ fn steam_qam_output_row(
     let busy = c.pending_audio || c.switching;
     // Keep scroll/focus registration through readback, but only complete,
     // visible, idle frames can grant direction, preview, or confirmation.
-    let ready = focusable && !busy && whole.is_some() && !ctx.will_discard();
+    let ready = focusable && !busy && presentation_ready && !ctx.will_discard();
     let palette = SteamSkinPalette::steam_deck_dark();
-    let hit = qam_output_contact(rows, item, rect, whole, focusable, busy || ctx.will_discard());
+    let hit = qam_output_contact(rows, item, rect, whole, focusable, !ready);
     let focused = hit.as_ref().is_some_and(|h| h.focused);
     let stable = qam.observe(scope.filter(|_| ready && focused).map(|s| {
         (s, route, rect, ctx.cumulative_frame_nr())
     }));
+    // Keep the focus ID; only the pointer press proof carries the pictured
+    // endpoint and witness. An old finger release cannot confirm a new face.
+    let pictured = qam.preview.as_ref().or(current.as_ref())
+        .and_then(|output| qam.faces.find(output)).map(|face| face.ordinal);
+    let contact_scope = scope.map(|s| (
+        (s.account, s.login, s.launch_epoch, s.game, s.launch_revision),
+        (s.drawer, s.visit, s.page_visit, s.configure, s.viewport, s.pixels_per_point),
+    ));
+    let contact_id = item.with((label_witness, contact_scope, pictured));
     let pointer_ok = super::steam_ui::qam::activity::audio_output_pointer_allows(
-        rows.ui, item, whole.unwrap_or(Rect::NOTHING), ready,
+        rows.ui, contact_id, whole.unwrap_or(Rect::NOTHING), ready,
         hit.as_ref().and_then(|hit| hit.response.as_ref()),
     );
     let mut consumed = false;
@@ -11332,7 +11560,7 @@ fn steam_qam_output_row(
     // review candidate. A pending or failed command cannot publish that candidate.
     if let Some(visible) = whole {
         let selected = qam.preview.as_ref().or(current.as_ref());
-        let name = selected.map_or(t!("Unknown"), |output| output.label.as_str());
+        let face = selected.and_then(|output| qam.faces.find(output));
         let title = if qam.preview.is_some() { t!("Apply output") } else { t!("Default output") };
         let inset = (26.0 * rows.s).min(rect.height() * 0.33);
         let y = rect.top() + inset;
@@ -11351,10 +11579,21 @@ fn steam_qam_output_row(
         }
         paint::line(&p, pos2(rect.center().x, y), Align2::CENTER_CENTER, title,
             w::font_semibold((20.0 * rows.s).min(rect.height() * 0.29)), fg, width);
-        paint::line(&p, pos2(rect.center().x, rect.bottom() - inset), Align2::CENTER_CENTER,
-            name, w::font((16.0 * rows.s).min(rect.height() * 0.26)), sub,
-            (rect.width() - 20.0 * rows.s).max(1.0));
+        if let Some(strip) = strip.as_ref() {
+            if let Some(face) = face {
+                let ordinal = presentation_ready.then_some(face.ordinal);
+                let _ = strip.draw(&p, &face.name, ordinal, face.shares_name, sub);
+            } else {
+                let label = selected.map_or_else(|| t!("Unknown").to_owned(), |output| {
+                    qam_friendly_output_label(&output.label, t!("Audio Output"))
+                });
+                let _ = strip.draw(&p, &label, None, false, sub);
+            }
+        }
         if qam.preview.is_some() { rows.note(t!("Confirm to switch. Back cancels.")); }
+        else if candidates && !presentation_ready {
+            rows.note(&format!("{}  {} > {}", t!("Output selection unavailable."), t!("Settings"), t!("Audio")));
+        }
     }
 
     if let Some(outcome) = qam.receipt.as_ref().and_then(|key| c.qam_output_outcome(key)) {

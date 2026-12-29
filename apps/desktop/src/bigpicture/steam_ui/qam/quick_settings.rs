@@ -1815,6 +1815,105 @@ pub(crate) fn draw_scoped_quick_settings_sections(
     (layout.end, intent)
 }
 
+/// Only the descriptive part can ellipsize. The entire number must be
+/// drawable in the same fully visible QAM row before it can route input.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(in crate::bigpicture) struct OutputRouteLabelLine {
+    center: egui::Pos2,
+    width: f32,
+    font: egui::FontId,
+    badge_font: egui::FontId,
+    gap: f32,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl OutputRouteLabelLine {
+    pub(in crate::bigpicture) fn new(row: Rect, scale: f32) -> Option<Self> {
+        if !row.is_positive() || !row.is_finite() || !scale.is_finite() || scale <= 0.0 {
+            return None;
+        }
+        let width = row.width() - 20.0 * scale;
+        let size = (16.0 * scale).min(row.height() * 0.26);
+        let y = row.bottom() - (26.0 * scale).min(row.height() * 0.33);
+        (width >= 1.0 && size >= 1.0).then(|| Self {
+            center: egui::pos2(row.center().x, y),
+            width,
+            font: w::font(size),
+            badge_font: egui::FontId::monospace(size),
+            gap: 6.0 * scale,
+        })
+    }
+
+    pub(in crate::bigpicture) fn badge_fits(&self, painter: &egui::Painter, ordinal: usize) -> bool {
+        // Monospaced digits: the maximum live ordinal is the widest (or equal).
+        paint::text_width(painter, &format!("#{ordinal}"), self.badge_font.clone()) + 1.0 <= self.width
+    }
+
+    pub(in crate::bigpicture) fn draw(
+        &self, painter: &egui::Painter, name: &str, ordinal: Option<usize>,
+        shares_name: bool, color: egui::Color32,
+    ) -> Option<Rect> {
+        let ordinal = ordinal.filter(|_| shares_name
+            || paint::text_width(painter, name, self.font.clone()) > self.width);
+        let Some(ordinal) = ordinal else {
+            paint::line(painter, self.center, egui::Align2::CENTER_CENTER,
+                name, self.font.clone(), color, self.width);
+            return None;
+        };
+        if !self.badge_fits(painter, ordinal) { return None; }
+        let badge = format!("#{ordinal}");
+        let badge_width = paint::text_width(painter, &badge, self.badge_font.clone());
+        let name_width = self.width - badge_width - self.gap - 1.0;
+        let description = (name_width > paint::text_width(painter, "…", self.font.clone()))
+            .then(|| paint::layout_line(painter, name, self.font.clone(), color, name_width));
+        let suffix_width = description.as_ref().map_or(0.0, |g| g.size().x + self.gap);
+        let at = egui::pos2(self.center.x - (badge_width + suffix_width) / 2.0, self.center.y);
+        let badge_rect = paint::line(painter, at, egui::Align2::LEFT_CENTER, &badge,
+            self.badge_font.clone(), color, badge_width + 1.0);
+        if let Some(galley) = description {
+            paint::line_galley(painter, egui::pos2(at.x + badge_width + self.gap, at.y),
+                egui::Align2::LEFT_CENTER, name, galley, color);
+        }
+        Some(badge_rect)
+    }
+}
+
+#[test]
+fn w52_output_badge_stays_inside_actual_row_at_nominal_narrow_and_auto_scales() {
+    let ctx = egui::Context::default();
+    let screen = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(450.0, 310.0));
+    let long = "Same long common prefix stretching beyond this audio column ".repeat(4);
+    for scale in [1.0, 1.25, 1.5, 1.42] {
+        let row = Rect::from_min_size(egui::pos2(20.0, 20.0), egui::vec2(86.0, 80.0));
+        let line = OutputRouteLabelLine::new(row, scale).unwrap();
+        let mut badges = Vec::new();
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            badges.clear();
+            let p = ui.painter().with_clip_rect(row);
+            for (ordinal, duplicate, name) in [(1, true, "Monitor"), (2, true, "Monitor"),
+                (12, false, long.as_str()), (23, true, long.as_str())] {
+                assert!(line.badge_fits(&p, ordinal));
+                let badge = line.draw(&p, name, Some(ordinal), duplicate, egui::Color32::WHITE).unwrap();
+                assert!(row.shrink2(egui::vec2(10.0 * scale - 1.0, 0.0)).contains_rect(badge));
+                badges.push(badge);
+            }
+            assert!(line.draw(&p, "TV", Some(3), false, egui::Color32::WHITE).is_none());
+            let tiny = Rect::from_min_size(row.min, egui::vec2(20.0 * scale + 3.0, row.height()));
+            let tiny_line = OutputRouteLabelLine::new(tiny, scale).unwrap();
+            assert!(!tiny_line.badge_fits(&p, 12));
+            assert!(tiny_line.draw(&p, &long, Some(12), true, egui::Color32::WHITE).is_none());
+        });
+        out.textures_delta.clear();
+        assert_eq!(badges.len(), 4);
+        for num in ["#1", "#2", "#12", "#23"] {
+            assert!(out.shapes.iter().any(|shape| {
+                shape.clip_rect == row && matches!(&shape.shape, egui::Shape::Text(text)
+                    if text.galley.job.text == num && !text.galley.elided)
+            }), "expected independently painted {num} at scale {scale}");
+        }
+    }
+}
+
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::bigpicture) enum RecordingIntent {
