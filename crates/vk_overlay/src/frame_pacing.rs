@@ -460,6 +460,17 @@ pub(crate) fn install_permit(permit: FramePacingPermit) -> FramePacingAdmission 
     admission
 }
 
+/// A heartbeat may renew the control-plane deadline, but it may not create
+/// a pacing lease or revive one that the local clock/source already retired.
+pub(crate) fn heartbeat_current(permit: FramePacingPermit) -> bool {
+    let mut state = PACER.lock();
+    state.sync_connection(connection());
+    if state.observe_clock(ClockSample::now()) {
+        PACER.changed.notify_all();
+    }
+    state.matching_lease(permit)
+}
+
 pub(crate) fn revoke_permit(connection_generation: u64) {
     let mut state = PACER.lock();
     state.sync_connection(connection());

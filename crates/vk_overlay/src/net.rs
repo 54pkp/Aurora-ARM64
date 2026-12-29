@@ -221,6 +221,22 @@ fn half_permit(t: Ticket, local: u64) -> crate::half_rate::HalfRatePermit {
     }
 }
 
+fn renew_frame_pacing_heartbeat(
+    seen: &mut Instant,
+    now: Instant,
+    native_current: impl FnOnce() -> bool,
+) -> bool {
+    // The existing poll uses a two-second window. Do not let an expired
+    // heartbeat reset its own timestamp while that poll is stalled.
+    if !now.checked_duration_since(*seen).is_some_and(|age| age <= Duration::from_secs(2))
+        || !native_current()
+    {
+        return false;
+    }
+    *seen = now;
+    true
+}
+
 fn half_lease_fresh(seen: Instant, now: Instant) -> bool {
     now.checked_duration_since(seen).is_some_and(|age| age <= Duration::from_secs(2))
 }
@@ -1184,11 +1200,26 @@ impl Shared {
             Lane::HalfRate => s.half,
             Lane::FramePacing => s.pacing,
         };
+        let local = s.local;
         if let Some(old) = s.slots[i].as_mut() {
             if old.wire == t && old.target == target && target != 0 {
-                // A late repeat cannot resurrect an expired half-rate lease
-                // between polls. The next poll retires it; a new grant needs a new ID.
-                if lane != Lane::HalfRate || half_lease_fresh(old.seen, now) {
+                if lane == Lane::FramePacing {
+                    let renewed = renew_frame_pacing_heartbeat(&mut old.seen, now, || {
+                        crate::frame_pacing::heartbeat_current(crate::frame_pacing::FramePacingPermit {
+                            connection_generation: local,
+                            launch_generation: t.launch_generation,
+                            output_generation: t.output_generation,
+                            request_id: t.request_id,
+                            chain_generation: t.chain_generation,
+                            target_fps: target,
+                        })
+                    });
+                    if !renewed {
+                        retire(&mut s, Lane::FramePacing);
+                        self.send(FromGame::RenderReply(t, Reply::Admission(Lane::FramePacing, Ack::Rejected)));
+                    }
+                } else if lane != Lane::HalfRate || half_lease_fresh(old.seen, now) {
+                    // The existing HalfRate renewal and poll contract is unchanged.
                     old.seen = now;
                 }
                 return;
@@ -2091,6 +2122,22 @@ mod tests {
         }
         assert_eq!(window.observe((2, 11), now + Duration::from_secs(5), true), None);
         assert_eq!(window.last.unwrap().sequence, 2);
+    }
+
+    #[test]
+    fn w52_expired_frame_pacing_heartbeat_cannot_push_back_control_deadline() {
+        let now = Instant::now();
+        let mut seen = now;
+        let expired = now + Duration::from_secs(2) + Duration::from_nanos(1);
+        assert!(!renew_frame_pacing_heartbeat(&mut seen, expired, || panic!("stale heartbeat must not consult native")));
+        assert_eq!(seen, now);
+        let on_boundary = now + Duration::from_secs(2);
+        assert!(!renew_frame_pacing_heartbeat(&mut seen, on_boundary, || false));
+        assert_eq!(seen, now); // Source or clock already retired the native permit.
+        assert!(renew_frame_pacing_heartbeat(&mut seen, on_boundary, || true));
+        assert_eq!(seen, on_boundary);
+        assert!(!renew_frame_pacing_heartbeat(&mut seen, now, || panic!("backward clock cannot renew")));
+        assert_eq!(seen, on_boundary);
     }
 
     #[test]
