@@ -5,6 +5,8 @@ mod gyro_scope;
 mod community_browse;
 mod action_set_editor;
 mod personal_save;
+mod axis_controls;
+use axis_controls::DeadzoneReadback;
 #[path = "gap11_r5.rs"]
 mod gap11;
 use super::{BigPicture, Frame, Page, heading, paint, summary_caption, template_mode_label};
@@ -272,6 +274,8 @@ struct GameControllerConfig {
     extended_buttons_enabled: bool,
     gyro_behavior: GyroBehaviorMode,
     stick_deadzone_pct: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stick_deadzone_override_pct: Option<u8>,
     trigger_curve: TriggerCurvePreset,
     back_paddles: BackPaddleBindings,
     r5_program: Option<R5Program>,
@@ -297,6 +301,7 @@ impl Default for GameControllerConfig {
             extended_buttons_enabled: true,
             gyro_behavior: GyroBehaviorMode::Inherit,
             stick_deadzone_pct: 10,
+            stick_deadzone_override_pct: None,
             trigger_curve: TriggerCurvePreset::Linear,
             back_paddles: BackPaddleBindings::default(),
             r5_program: None,
@@ -359,18 +364,31 @@ impl GameControllerConfig {
 
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 struct GameControllerConfigStore {
     schema_version: u32,
     games: BTreeMap<AppId, GameControllerConfig>,
+    // A fallback after a failed strict read is not verified absence.
+    #[serde(skip)]
+    readback_failed: bool,
 }
+
+// Readback availability is transient and does not change the persisted
+// document equality used by the existing unrelated CAS writers.
+impl PartialEq for GameControllerConfigStore {
+    fn eq(&self, other: &Self) -> bool {
+        self.schema_version == other.schema_version && self.games == other.games
+    }
+}
+impl Eq for GameControllerConfigStore {}
 
 impl Default for GameControllerConfigStore {
     fn default() -> Self {
         Self {
             schema_version: CONTROLLER_CONFIG_SCHEMA_VERSION,
             games: BTreeMap::new(),
+            readback_failed: false,
         }
     }
 }
@@ -1350,12 +1368,15 @@ fn read_controller_config_strict(path:&Path)->std::io::Result<GameControllerConf
     if store.schema_version!=CONTROLLER_CONFIG_SCHEMA_VERSION || store.games.contains_key(&0) {return Err(bad());}
     if store.games.iter().any(|(app,cfg)|!NativeBindingGroup::validate(*app,&cfg.native_bindings)
         || !NativeAxisGroup::validate(*app,&cfg.native_axes)
-        || !client::pads::RearProgramGroup::validate(*app, &cfg.rear_program_groups)) { return Err(bad()); }
+        || !client::pads::RearProgramGroup::validate(*app, &cfg.rear_program_groups)
+        || cfg.stick_deadzone_override_pct.is_some_and(|pct| pct > 50)) { return Err(bad()); }
     for cfg in store.games.values_mut() { cfg.radial_menu.normalized(); cfg.touch_menu.normalized(); }
     Ok(store)
 }
 fn load_controller_config_from_path(path:&Path)->GameControllerConfigStore {
-    read_controller_config_strict(path).unwrap_or_default()
+    read_controller_config_strict(path).unwrap_or_else(|_| GameControllerConfigStore {
+        readback_failed: true, ..Default::default()
+    })
 }
 fn save_controller_config_to_path(
     path: &Path,
@@ -1464,6 +1485,38 @@ pub(super) fn saved_view_config(app_id:AppId)->Option<super::controller_view::Vi
         if current!=saved{return None;}
     }
     (revision==client::preferences_revision()).then_some(saved)
+}
+
+// Paint only the existing in-memory readback, never stat or parse on a frame.
+fn saved_stick_deadzone(app: AppId) -> DeadzoneReadback {
+    CONTROLLER_CONFIG_STORE.get().and_then(|store| store.try_lock().ok())
+        .map_or(DeadzoneReadback::Unavailable, |store| axis_controls::deadzone_readback(&store, app))
+}
+
+fn saved_trigger_curve_label(app: AppId) -> String {
+    let Some(store) = CONTROLLER_CONFIG_STORE.get().and_then(|s| s.try_lock().ok()) else {
+        return t!("Unavailable").into();
+    };
+    if store.readback_failed { return t!("Unavailable").into(); }
+    store.games.get(&app).filter(|cfg| !cfg.action_set_only)
+        .map_or_else(|| t!("Inherit"), |cfg| cfg.trigger_curve.label()).into()
+}
+
+fn save_stick_deadzone(app: AppId, expected: &GameControllerConfig,
+    shown: DeadzoneReadback, pct: u8) -> bool {
+    let Ok(mut store) = controller_config_store().try_lock() else { return false; };
+    let Some(next) = axis_controls::stick_deadzone_edit(&store, app, expected, shown, pct) else {
+        return false;
+    };
+    let path = controller_config_path();
+    if commit_controller_config_at(&path, &store, &next).is_err() {
+        // Do not present the older value as a fresh readback after corruption
+        // or a different writer. All other fields and their gates stay intact.
+        store.readback_failed = true;
+        return false;
+    }
+    *store = next;
+    axis_controls::deadzone_readback(&store, app) == DeadzoneReadback::Explicit(pct)
 }
 
 fn controller_config(app_id: AppId) -> GameControllerConfig {
@@ -1753,6 +1806,7 @@ fn build_steam_controller_spec(
     steam_input_enabled: bool,
     cfg: &GameControllerConfig,
     action_sets: Option<&ActionSetContext>,
+    deadzone: DeadzoneReadback,
 ) -> (ControllerLayoutSummarySpec, Vec<(ControllerBindingSection, SteamRowAction)>) {
     let mut rows = Vec::new();
     let mut actions = Vec::new();
@@ -1805,7 +1859,7 @@ fn build_steam_controller_spec(
         ControllerBindingSection::Joysticks,
         "LS/RS",
         t!("Stick deadzone"),
-        format!("{}%", cfg.stick_deadzone_pct),
+        deadzone.label(),
         Some(t!("Cycle").to_owned()),
     ));
     actions.push((ControllerBindingSection::Joysticks, SteamRowAction::CycleStickDeadzone));
@@ -3128,6 +3182,8 @@ struct ConfigReview {
     revision:u64, expected:GameControllerConfig, devices:Vec<CalDevice>,
     document:Option<LayoutDocument>, sets:Option<ActionSetContext>,
     virtual_pref:Option<game_input::VirtualReviewSnapshot>,
+    deadzone:DeadzoneReadback,
+    trigger_committed:bool,
 }
 fn device_roster()->Option<Vec<CalDevice>> {
     let snap=client::poll_controllers();
@@ -3221,7 +3277,20 @@ impl ConfigReview {
         let document=if matches!(kind,ReviewKind::ActionSet|ReviewKind::DpadMode|ReviewKind::Axis(_)) || (kind==ReviewKind::Gyro && client::STANDALONE_ARM) { selected_action_document(bp, f, scope,saved) } else { client::binding_document(saved,&f.app.local.steam_root,model::account_id(scope.owner),scope.game) };
         let sets=matches!(kind,ReviewKind::ActionSet).then(||ActionSetContext::read_for(bp, f, scope,saved,endpoint)).flatten();
         if client::app_binding(scope.game)!=*saved || client::ActionSetSummary::selection_revision(scope.game)!=revision {return None;}
-        let expected=controller_config(scope.game);
+        let (expected, deadzone, trigger_committed) = if matches!(kind, ReviewKind::Deadzone | ReviewKind::Trigger) {
+            let mut store = controller_config_store().try_lock().ok()?;
+            // Only an explicit reopen can retry an unavailable read; no
+            // render-tick file I/O or optimistic recovery.
+            if store.readback_failed {
+                *store = read_controller_config_strict(&controller_config_path()).ok()?;
+            }
+            let shown = axis_controls::deadzone_readback(&store, scope.game);
+            if shown == DeadzoneReadback::Unavailable { return None; }
+            let trigger_committed = store.games.get(&scope.game).is_some_and(|cfg| !cfg.action_set_only);
+            (store.get(scope.game), shown, trigger_committed)
+        } else {
+            (controller_config(scope.game), DeadzoneReadback::Unavailable, false)
+        };
         let native_scope=if kind.menu().is_some() || matches!(kind,ReviewKind::Native(..)|ReviewKind::DpadMode|ReviewKind::Axis(_)) {Some(native_ui_scope(bp,f,scope,saved,&expected,&devices,endpoint)?)}else{None};
         if kind.menu().is_some() && (endpoint.is_none() || native_scope.as_ref()?.get("scope_version")?.as_u64()!=Some(2)){return None;}
         let virtual_pref=if matches!(kind,ReviewKind::Target|ReviewKind::Face) {
@@ -3229,7 +3298,7 @@ impl ConfigReview {
         }else{None};
         if route_review && native_epochs!=(f.app.state.launch_epoch,f.app.qam_identity_epochs().0,client::preferences_revision()){return None;}
         Some(Self{kind,origin,scope,saved:saved.clone(),revision,expected,devices,document,sets,native_scope,endpoint:endpoint.cloned(),axis_ticket:None,
-            native_epochs,virtual_pref})
+            native_epochs,virtual_pref,deadzone,trigger_committed})
     }
     fn options(&self)->(&'static str,Vec<String>,usize) {
         let c=&self.expected;
@@ -3237,7 +3306,7 @@ impl ConfigReview {
         match self.kind {
             ReviewKind::Native(source,gear)=>{
                 let picked=native_saved_target(c,self.native_scope.as_ref(),source);
-                let mut labels=vec![format!("{}: {}",t!("Use layout default"),source.inherited_label())];
+                let mut labels=vec![format!("{}: {}",t!("Use layout default"),axis_controls::command_inherited_label(source))];
                 labels.extend(NativeTarget::CHOICES.iter().map(|t|if *t==NativeTarget::Unbound {
                     t!("Clear this source binding").into()
                 }else{t.label().to_owned()}));
@@ -3256,9 +3325,10 @@ impl ConfigReview {
             }
             ReviewKind::Trigger=>{
                 let vals=[TriggerCurvePreset::Linear,TriggerCurvePreset::Relaxed,TriggerCurvePreset::Aggressive,TriggerCurvePreset::HairTrigger];
-                (t!("Trigger response curve"),vals.iter().map(|v|v.label().into()).collect(),vals.iter().position(|v|*v==c.trigger_curve).unwrap_or(usize::MAX))
+                (t!("Trigger response curve"),vals.iter().map(|v|v.label().into()).collect(),
+                    if self.trigger_committed { vals.iter().position(|v|*v==c.trigger_curve).unwrap_or(usize::MAX) } else { usize::MAX })
             }
-            ReviewKind::Deadzone=>(t!("Stick deadzone"),STICK_DEADZONES.iter().map(|v|format!("{v}%")).collect(),STICK_DEADZONES.iter().position(|v|*v==c.stick_deadzone_pct).unwrap_or(usize::MAX)),
+            ReviewKind::Deadzone=>(t!("Stick deadzone"),STICK_DEADZONES.iter().map(|v|format!("{v}%")).collect(),self.deadzone.selected()),
             ReviewKind::Gyro=>{
                 if let Some(ticket)=self.axis_ticket.as_ref(){
                     let labels=gyro_scope::choices(ticket).into_iter().map(|(label,_)|label).collect();
@@ -3438,9 +3508,15 @@ impl ConfigReview {
             let Some(choice)=virtual_review_choice(self.kind,index) else{return false;};
             return game_input::commit_virtual_review(scope.game,expected,choice);
         }
+        if self.kind == ReviewKind::Deadzone {
+            if self.native_epochs != (f.app.state.launch_epoch,f.app.qam_identity_epochs().0,client::preferences_revision()) { return false; }
+            return save_stick_deadzone(scope.game,&self.expected,self.deadzone,STICK_DEADZONES[index]);
+        }
+        if self.kind == ReviewKind::Trigger && self.expected.action_set_only && !self.trigger_committed
+            && [TriggerCurvePreset::Linear,TriggerCurvePreset::Relaxed,TriggerCurvePreset::Aggressive,TriggerCurvePreset::HairTrigger][index] == self.expected.trigger_curve
+        { return false; } // No actual legacy curve override would be written.
         update_controller_config(scope.game,&self.expected,|cfg|match self.kind {
             ReviewKind::Trigger=>cfg.trigger_curve=[TriggerCurvePreset::Linear,TriggerCurvePreset::Relaxed,TriggerCurvePreset::Aggressive,TriggerCurvePreset::HairTrigger][index],
-            ReviewKind::Deadzone=>cfg.stick_deadzone_pct=STICK_DEADZONES[index],
             ReviewKind::Gyro=>cfg.gyro_behavior=GyroBehaviorMode::CHOICES[index],
             ReviewKind::Paddle(slot)=>{if let Some(v)=[&mut cfg.back_paddles.l4,&mut cfg.back_paddles.r4,&mut cfg.back_paddles.l5,&mut cfg.back_paddles.r5].get_mut(slot){**v=PADDLE_ACTIONS[index].into();}},
             _=>{},
@@ -6435,7 +6511,7 @@ fn draw_steam_configurator_editor(
     let endpoint_available=selected_endpoint(&snapshot,picker.native_endpoint.as_ref()).is_some();
     let native_row=|bp:&mut BigPicture,picker:&mut Picker,y:&mut f32,index:usize,ic:Icon,label:&str| {
         let Some((source,_))=native_card(active_tab,index,false) else{return false;};
-        if native_identity.is_none() && client::STANDALONE_ARM{
+        if native_identity.is_none() && (client::STANDALONE_ARM || active_tab == Tab::Triggers){
             let card=layout.card_rect(*y,cfg_paint::EDITOR_CARD_H_CSS);
             let reason=if !endpoint_available{
                 t!("Select controller")
@@ -6444,10 +6520,8 @@ fn draw_steam_configurator_editor(
             *y+=card_h+card_gap;return false;
         }
         let program=native_saved_program(cfg,native_identity.as_ref(),source);
-        let command_label=program.map(|p|format!("{} ({})",t!("Commands"),p.commands.len()));
-        let value=command_label.as_deref().unwrap_or_else(||native_saved_target(cfg,native_identity.as_ref(),source).map_or_else(
-            ||source.inherited_label(),NativeTarget::label));
-        let (primary,gear)=paint_binding_icon(bp,y,index,ic,label,value,false);
+        let value=axis_controls::command_label(source, native_saved_target(cfg,native_identity.as_ref(),source), program);
+        let (primary,gear)=paint_binding_icon(bp,y,index,ic,label,&value,false);
         if (primary || gear) && !bp.focus.moved {
             let Some((_,origin))=native_card(active_tab,index,gear) else{return false;};
             picker.open_config_review(ReviewKind::Native(source,gear),origin,bp,f,scope,saved);
@@ -6669,26 +6743,36 @@ fn draw_steam_configurator_editor(
             }
         }
         Tab::Triggers => {
-            y = cfg_paint::paint_editor_section_heading(&body_painter, &layout, y, t!("Trigger Behavior"));
-            if paint_dropdown(bp, &mut y, 0, t!("Trigger response curve"), cfg.trigger_curve.label()) {
-                picker.open_config_review(ReviewKind::Trigger,ReviewOrigin::Card(tab_idx,"drop",0),bp,f,scope,saved);
-                ui.ctx().request_repaint();
-            }
-            for (idx, (ic, lbl)) in [
-                (Icon::Glyph(SteamGlyph::Lt), t!("Left Trigger Full Pull")),
-                (Icon::TriggerSoftLeft, t!("Left Trigger Soft Pull")),
-                (Icon::Glyph(SteamGlyph::Rt), t!("Right Trigger Full Pull")),
-                (Icon::TriggerSoftRight, t!("Right Trigger Soft Pull")),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                if native_row(bp,picker,&mut y,idx,ic,lbl) {return view.height();}
+            let curve_label = saved_trigger_curve_label(id);
+            let shared_curve = format!("{} (LT/RT)", t!("Trigger response curve"));
+            for (side, group) in axis_controls::TRIGGER_GROUPS.into_iter().enumerate() {
+                if side != 0 { y += section_gap; }
+                y = cfg_paint::paint_editor_section_heading(&body_painter, &layout, y, group.axis);
+                // One existing shared response curve, not two independent mode
+                // settings. Both entries edit the same saved preference.
+                if paint_dropdown(bp, &mut y, side, &shared_curve, &curve_label) {
+                    picker.open_config_review(ReviewKind::Trigger,ReviewOrigin::Card(tab_idx,"drop",side),bp,f,scope,saved);
+                    ui.ctx().request_repaint();return view.height();
+                }
+                let (full_icon, soft_icon, full, soft) = if group.right {
+                    (Icon::Glyph(SteamGlyph::Rt), Icon::TriggerSoftRight, t!("Right Trigger Full Pull"), t!("Right Trigger Soft Pull"))
+                } else {
+                    (Icon::Glyph(SteamGlyph::Lt), Icon::TriggerSoftLeft, t!("Left Trigger Full Pull"), t!("Left Trigger Soft Pull"))
+                };
+                for (idx, icon, name) in [(group.full,full_icon,full),(group.soft,soft_icon,soft)] {
+                    if native_row(bp,picker,&mut y,idx,icon,name) { return view.height(); }
+                }
+                // Actual continuous native axis is independent of the click
+                // commands. A read-only fact, not an unsupported dropdown.
+                let card = layout.card_rect(y,cfg_paint::EDITOR_CARD_H_CSS);
+                axis_controls::paint_trigger_axis(&body_painter,card,cs,group.axis,
+                    endpoint_available && native_identity.is_some(), f.t.text_dim);
+                y += card_h + card_gap;
             }
         }
         Tab::Joysticks => {
             y = cfg_paint::paint_editor_section_heading(&body_painter, &layout, y, t!("Thumbsticks"));
-            let dz_label = format!("{}%", cfg.stick_deadzone_pct);
+            let dz_label = saved_stick_deadzone(id).label();
             if paint_dropdown(bp, &mut y, 0, t!("Stick deadzone"), &dz_label) {
                 picker.open_config_review(ReviewKind::Deadzone,ReviewOrigin::Card(tab_idx,"drop",0),bp,f,scope,saved);
                 ui.ctx().request_repaint();
@@ -10930,7 +11014,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                         target_row_value,
                         active_face,
                         steam_input_enabled,
-                        &rear_cfg, action_sets.map(|d|&d.context),
+                        &rear_cfg, action_sets.map(|d|&d.context), saved_stick_deadzone(id),
                     );
                     if let Some(reason)=action_reason{
                         if let Some((index,_))=row_actions.iter().enumerate().find(|(_,(_,action))|matches!(action,SteamRowAction::CycleActionSet)){
@@ -11462,7 +11546,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                     }
                     y += step;
 
-                    let deadzone_val = format!("{}%", cfg.stick_deadzone_pct);
+                    let deadzone_val = saved_stick_deadzone(id).label();
                     let deadzone_hit = layout_action_row(
                         bp,
                         ui,
@@ -14570,7 +14654,7 @@ mod tests {
                 .to_owned(),
             FaceButtonLayout::NintendoABXY,
             true,
-            &cfg, None,
+            &cfg, None, DeadzoneReadback::Explicit(15),
         );
         assert!(!spec.gyro_supported);
         assert_eq!(spec.binding_rows.len(), actions.len());
@@ -14869,7 +14953,7 @@ mod w11_checked_controller_tests {
         let mut picker=Picker{view:View::ConfigChoice,config_review:Some(ConfigReview{
             kind:ReviewKind::Target,origin,scope,saved:BindingChoice::Auto,revision:0,expected:Default::default(),
             devices:vec![],document:None,sets:None,native_scope:None,endpoint:None,axis_ticket:None,
-            native_epochs:(0,0,0),virtual_pref:None,
+            native_epochs:(0,0,0),virtual_pref:None,deadzone:DeadzoneReadback::Unavailable,trigger_committed:false,
         }),..Default::default()};
         assert!(picker.back());
         assert!(picker.config_review.is_none() && picker.view==View::Browse);
@@ -14902,7 +14986,7 @@ mod w25_native_card_tests {
                     let mut p=Picker{view:View::ConfigChoice, config_review:Some(ConfigReview{
                         kind:ReviewKind::Native(s,gear),origin,scope:visit,saved:BindingChoice::Auto,revision:0,
                         expected:Default::default(),devices:vec![],document:None,sets:None,native_scope:None,endpoint:None,axis_ticket:None,native_epochs:(0,0,0),
-                        virtual_pref:None}),..Default::default()};
+                        virtual_pref:None,deadzone:DeadzoneReadback::Unavailable,trigger_committed:false}),..Default::default()};
                     assert!(p.back() && p.view==View::Browse);
                     assert!(p.config_review.is_none()); // Back retires the review, not just its view.
                     assert_eq!(p.config_return.unwrap().id(visit,9),origin.id(visit,9));
@@ -14943,7 +15027,7 @@ mod w25_native_card_tests {
         let mut picker=Picker{view:View::ConfigChoice,config_review:Some(ConfigReview{
             kind:ReviewKind::DpadMode,origin,scope:visit,saved:BindingChoice::Auto,revision:0,
             expected:Default::default(),devices:vec![],document:None,sets:None,native_scope:None,endpoint:None,
-            axis_ticket:None,native_epochs:(0,0,0),virtual_pref:None
+            axis_ticket:None,native_epochs:(0,0,0),virtual_pref:None,deadzone:DeadzoneReadback::Unavailable,trigger_committed:false
         }),..Default::default()};
         assert!(picker.back());
         assert_eq!(picker.config_return.unwrap().id(visit,10),origin.id(visit,10));
