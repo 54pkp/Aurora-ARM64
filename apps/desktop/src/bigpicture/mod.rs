@@ -1493,6 +1493,8 @@ pub struct BigPicture {
     save30_witness: Option<Save30Witness>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     manual_transition_toast: Option<ManualTransitionToast>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    capture_failure_toast: Option<CaptureFailureToast>,
     /// One real Guide+B producer ticket, bound to the originating game/page.
     force_quit: Option<menu::ForceQuitAdmission>,
     /// Live Big Picture visual skin switcher (`AuroraDefault` <-> `SteamGameMode`).
@@ -6087,7 +6089,7 @@ fn trigger_scoped_replay(app: &mut SteamApp, now: f64, uncovered: bool, queued: 
         // Existing real authorization, active manager scope and 30s save
         // admission are still the sole authority. A stamp is not a grant.
         if let Err(reason) = request_recording_control_inner(app, RecordingSurface::Hotkey,
-            RecordingUiAction::SaveRecent, Some(&queued.target.scope), false) {
+            RecordingUiAction::SaveRecent, Some((&queued.target.scope, queued.queued_at)), false) {
             app.toast(now, t!("Recording"), i18n::tr(reason));
         }
     }
@@ -6126,6 +6128,31 @@ fn w37_replay_queue_rejects_owner_cover_output_and_repeated_edge() {
     assert!(q.admit(&fresh, Some(&a), t0 + Duration::from_millis(301)));
     let stale = q.stamp(t0 + Duration::from_millis(500)).unwrap();
     assert!(!q.admit(&stale, Some(&a), t0 + Duration::from_secs(2)));
+}
+
+#[test]
+fn w52_replay_press_time_survives_800ms_delivery_and_rejects_new_epoch() {
+    use std::time::Duration;
+    let t = Instant::now();
+    let old = ReplayQueueTarget {
+        scope: RecordingScope { account: 1, app_id: 2, session: 3, output: "synthetic".into() },
+        launch_epoch: 4, login_generation: 5, game_instance: 6,
+    };
+    let mut queue = ReplayQueueOwner::default();
+    queue.publish(Some(old.clone()));
+    let press = queue.stamp(t).unwrap();
+    let delivered = t + Duration::from_millis(800);
+    assert!(queue.admit(&press, Some(&old), delivered));
+    assert_eq!(press.queued_at, t);
+    let mut next = old.clone();
+    next.scope.session += 1;
+    next.game_instance += 1;
+    queue.publish(Some(next.clone()));
+    assert!(!queue.admit(&press, Some(&next), delivered));
+    let stale = queue.stamp(t).unwrap();
+    assert!(!queue.admit(&stale, Some(&next), t + Duration::from_millis(1001)));
+    let future = queue.stamp(delivered).unwrap();
+    assert!(!queue.admit(&future, Some(&next), t));
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -6595,6 +6622,59 @@ fn retire_manual_transition_toast(app: &mut SteamApp) {
     }
 }
 
+// Unlike a global generic notification, this projection belongs to one
+// observed output and login epoch. It creates no save or retry authority.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+struct CaptureFailureToast {
+    scope: RecordingScope,
+    login_epoch: u64,
+    title: &'static str,
+    body: String,
+    until: f64,
+}
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl CaptureFailureToast {
+    fn current(&self, scope: Option<&RecordingScope>, login_epoch: u64, now: f64) -> bool {
+        scope == Some(&self.scope) && login_epoch != 0 && login_epoch == self.login_epoch
+            && now.is_finite() && now < self.until
+    }
+
+    fn is_queued_card(&self, toast: &crate::app::Toast) -> bool {
+        toast.is_feedback() && !toast.is_screenshot() && toast.replay_feedback_key().is_none()
+            && toast.title == self.title && toast.body == self.body && toast.until == self.until
+    }
+}
+#[test]
+fn w52_capture_failure_card_cannot_cross_owner_output_or_login_epoch() {
+    let scope = RecordingScope { account: 1, app_id: 2, session: 3, output: "synthetic".into() };
+    let card = CaptureFailureToast { scope: scope.clone(), login_epoch: 4,
+        title: "Recording", body: "synthetic failure".into(), until: 9.0 };
+    assert!(card.current(Some(&scope), 4, 5.0));
+    assert!(!card.current(Some(&scope), 5, 5.0));
+    assert!(!card.current(Some(&scope), 4, 9.0));
+    assert!(!card.current(None, 4, 5.0));
+    let mut replacement = scope.clone();
+    replacement.account += 1;
+    assert!(!card.current(Some(&replacement), 4, 5.0));
+    replacement = scope.clone();
+    replacement.session += 1;
+    assert!(!card.current(Some(&replacement), 4, 5.0));
+    replacement = scope.clone();
+    replacement.output = "other".into();
+    assert!(!card.current(Some(&replacement), 4, 5.0));
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn retire_capture_failure_toast(app: &mut SteamApp) {
+    if let Some(card) = app.bigpicture.capture_failure_toast.take() {
+        // This failure is appended after the other notices from the same
+        // root poll. Retire one matching card, not other feedback.
+        if let Some(index) = app.toasts.iter().rposition(|toast| card.is_queued_card(toast)) {
+            app.toasts.remove(index);
+        }
+    }
+}
+
 /// Called once by App root after applying runtime events and input state.
 /// This is the only destructive consumer of recording terminal receipts.
 /// Returns whether ROOT needs a follow-up recording tick.
@@ -6602,7 +6682,11 @@ pub(crate) fn poll_recording_receipts(app: &mut SteamApp, now: f64) -> bool {
     app.bigpicture.power.publish_review_scope(current_power_review_scope(app));
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     { app.bigpicture.save30_witness = None; }
-    if app.demo { return false; }
+    if app.demo {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        retire_capture_failure_toast(app);
+        return false;
+    }
     let current_owner = signed_recording_owner(app);
     let launch = recording_identity(app);
     let boundary = app.recording_ui.bind_session(current_owner, app.state.launch_epoch, launch);
@@ -6692,7 +6776,10 @@ pub(crate) fn poll_recording_receipts(app: &mut SteamApp, now: f64) -> bool {
             // This is a one-shot, not a desired-state toggle. A failed grant or
             // early exit never resumes or retries capture without another review.
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            retire_manual_transition_toast(app);
+            {
+                retire_manual_transition_toast(app);
+                retire_capture_failure_toast(app);
+            }
             let audio = take_property_recording_audio(&scope, mode);
             let started_unix_secs = system::recording::now_unix_secs();
             let result = match audio {
@@ -6733,11 +6820,37 @@ pub(crate) fn poll_recording_receipts(app: &mut SteamApp, now: f64) -> bool {
                 notices.push((t!("Recording"), t!("Recording scope changed or expired").to_owned(), None));
             }
         }
-        let active_scope = manager.active_scope().filter(|s| Some(recording_scope_identity(s)) == launch);
-        if active_scope.is_some() && let Some(reason) = manager.reconcile_early_exit()
+        // Exit and asynchronous startup failure must be reconciled before
+        // computing the active badge. An exited child cannot prove activity.
+        let failure_scope = app.recording_ui.target(launch).filter(|target| !hard
+            && launch.is_some_and(|(owner, _, _)| app.recording_ui.matches_session(owner, app.state.launch_epoch, launch))
+            && (uncovered && observed.as_ref() == Some(*target) || covered && ordinary_menu)).cloned();
+        let failure = manager.reconcile_current_capture_exit(failure_scope.as_ref().filter(|_| uncovered));
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let mut capture_failure_notice = None;
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
-            notices.push((t!("Recording"), i18n::tr(reason).to_owned(), None));
+            let epoch = app.state.launch_epoch;
+            if app.bigpicture.capture_failure_toast.as_ref().is_some_and(|card|
+                !card.current(failure_scope.as_ref(), epoch, now)) {
+                retire_capture_failure_toast(app);
+            }
+            if let (Some(reason), Some(scope)) = (failure, failure_scope)
+                && now.is_finite() && epoch != 0
+            {
+                retire_capture_failure_toast(app);
+                let card = CaptureFailureToast {
+                    scope, login_epoch: epoch, title: t!("Recording"),
+                    body: i18n::tr(reason).to_owned(),
+                    until: now + f64::from(crate::app::Toast::DURATION_MS) / 1000.0,
+                };
+                capture_failure_notice = Some((card.title, card.body.clone(), None));
+                app.bigpicture.capture_failure_toast = Some(card);
+            }
         }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let _ = failure;
+        let active_scope = manager.active_scope().filter(|s| Some(recording_scope_identity(s)) == launch);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
             let epoch = app.state.launch_epoch;
@@ -6823,6 +6936,8 @@ pub(crate) fn poll_recording_receipts(app: &mut SteamApp, now: f64) -> bool {
                 scope, frame_time: now, login_generation: app.state.launch_epoch, observed_at: instant,
             });
         }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if let Some(notice) = capture_failure_notice { notices.push(notice); }
         (notices, mode, saving_before_drain)
     };
     for (title, body, replay_key) in notices {
@@ -7498,10 +7613,10 @@ pub(super) fn request_qam_covered_replay(app: &mut SteamApp, bp: &BigPicture,
 }
 
 fn request_recording_control_inner(app: &mut SteamApp, surface: RecordingSurface,
-    action: RecordingUiAction, replay_scope: Option<&RecordingScope>,
+    action: RecordingUiAction, replay: Option<(&RecordingScope, Instant)>,
     admitted_qam_scene: bool) -> Result<(), &'static str>
 {
-    request_recording_control_observed(app, surface, action, replay_scope, admitted_qam_scene, None)
+    request_recording_control_observed(app, surface, action, replay, admitted_qam_scene, None)
 }
 
 /// Carries only the native QAM row's admitted StopAndSave intent. The root
@@ -7523,7 +7638,7 @@ fn manual_stop_witness_current(
 }
 
 fn request_recording_control_observed(app: &mut SteamApp, surface: RecordingSurface,
-    action: RecordingUiAction, replay_scope: Option<&RecordingScope>, admitted_qam_scene: bool,
+    action: RecordingUiAction, replay: Option<(&RecordingScope, Instant)>, admitted_qam_scene: bool,
     explicit_manual_stop: Option<(&RecordingScope, u64)>) -> Result<(), &'static str>
 {
     if surface == RecordingSurface::RunningMenu && action != RecordingUiAction::SaveRecent {
@@ -7589,7 +7704,7 @@ fn request_recording_control_observed(app: &mut SteamApp, surface: RecordingSurf
             Ok(())
         }
         RecordingUiAction::SaveCoveredReplay(ticket) if mode == RecordingMode::Background
-            && surface == RecordingSurface::QuickAccess && admitted_qam_scene && replay_scope.is_none()
+            && surface == RecordingSurface::QuickAccess && admitted_qam_scene && replay.is_none()
             && !property_pending && !app.recording_private_surface() =>
         {
             let scope = app.recording_ui.replay_scope_for_ticket(launch, ticket, instant)
@@ -7649,15 +7764,20 @@ fn request_recording_control_observed(app: &mut SteamApp, surface: RecordingSurf
                 return Err("Replay save is busy");
             }
             if surface != RecordingSurface::Hotkey
-                || cfg!(all(target_os = "linux", target_arch = "aarch64")) && replay_scope.is_none()
+                || cfg!(all(target_os = "linux", target_arch = "aarch64")) && replay.is_none()
             {
                 return Err("No authorized saved replay is available");
             }
             // Only a current, uncovered game admits a new background save.
             let scope = live_replay_scope(launch, manager.active_scope(), manager.running_scope().as_ref())
-                .filter(|scope| replay_scope.is_none_or(|expected| expected == scope))
+                .filter(|scope| replay.is_none_or(|(expected, _)| expected == scope))
                 .ok_or("Recording scope changed or expired")?;
-            let admission = manager.save_recent_clip_scoped(&scope, 30)?;
+            // The original native edge is not the later UI consumption time.
+            let admission = if let Some((_, pressed_at)) = replay {
+                manager.save_recent_clip_scoped_at(&scope, 30, pressed_at)?
+            } else {
+                manager.save_recent_clip_scoped(&scope, 30)?
+            };
             app.recording_ui.record_recent_admission(admission.scope, admission.job_id, false);
             Ok(())
         }
