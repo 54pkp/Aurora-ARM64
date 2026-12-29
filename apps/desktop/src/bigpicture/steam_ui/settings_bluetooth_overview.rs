@@ -91,17 +91,21 @@ pub(super) fn project(
     let Some(cache_remaining) = remaining(CACHE_TTL) else {
         return DeviceOverview::default();
     };
+    let rfkill_blocked =
+        crate::bigpicture::system::bluez_manager::find_bluetooth_rfkill(&cached.rfkill)
+            .is_some_and(|e| e.soft_blocked || e.hard_blocked);
     if !cached.available {
+        // A failed BlueZ snapshot does not revoke an independent, fresh
+        // onboard rfkill observation. Match the root's blocked recovery
+        // state, but do not infer device counts from the missing snapshot.
         return DeviceOverview {
-            radio: CachedRadio::Unavailable,
+            radio: if rfkill_blocked { CachedRadio::Blocked } else { CachedRadio::Unavailable },
             repaint_in: Some(cache_remaining),
             ..Default::default()
         };
     }
 
-    let blocked = cached.adapter.hard_blocked
-        || crate::bigpicture::system::bluez_manager::find_bluetooth_rfkill(&cached.rfkill)
-            .is_some_and(|e| e.soft_blocked || e.hard_blocked);
+    let blocked = cached.adapter.hard_blocked || rfkill_blocked;
     #[cfg(any(test, target_os = "linux"))]
     let blocked = blocked || cached.adapter.soft_blocked;
     let radio = if blocked {
@@ -382,6 +386,51 @@ mod tests {
         assert_eq!(project(Some(&cache), now).radio, CachedRadio::Unknown);
         cache.1.sampled_at = None;
         assert_eq!(project(Some(&cache), now).connected, None);
+    }
+
+    #[test]
+    fn w50_cached_bluetooth_preserves_verified_block_on_bluez_failure() {
+        use super::super::super::system::bluez_manager::{
+            apply_bluetooth_rfkill, parse_rfkill_list,
+        };
+        let now = Instant::now();
+        let mut cache = publication(now);
+        cache.1.available = false;
+        for (observed, expected) in [
+            ("0: hci0: Bluetooth\n\tSoft blocked: yes\n\tHard blocked: no", CachedRadio::Blocked),
+            ("0: hci0: Bluetooth\n\tSoft blocked: no\n\tHard blocked: yes", CachedRadio::Blocked),
+            ("0: hci0: Bluetooth\n\tSoft blocked: no\n\tHard blocked: no", CachedRadio::Unavailable),
+            ("1: phy0: WLAN\n\tSoft blocked: yes\n\tHard blocked: yes", CachedRadio::Unavailable),
+            ("1: hci1: Bluetooth\n\tSoft blocked: yes\n\tHard blocked: yes", CachedRadio::Unavailable),
+            ("", CachedRadio::Unavailable),
+        ] {
+            // Same independent observations as the failed BlueZ probe:
+            // default adapter, then rfkill merge. Retained synthetic device
+            // rows are deliberately untrusted while availability is false.
+            cache.1.adapter = Default::default();
+            cache.1.rfkill = parse_rfkill_list(observed);
+            apply_bluetooth_rfkill(&mut cache.1.adapter, &cache.1.rfkill);
+            assert_eq!(
+                project(Some(&cache), now),
+                DeviceOverview {
+                    radio: expected,
+                    repaint_in: Some(CACHE_TTL),
+                    ..Default::default()
+                },
+                "{observed:?}",
+            );
+            assert_eq!(
+                project(Some(&cache), now + CACHE_TTL),
+                DeviceOverview::default(),
+                "no stale block or device count",
+            );
+        }
+        // Even two otherwise valid entries cannot prove the onboard
+        // controller's identity when both claim its name.
+        cache.1.adapter = Default::default();
+        cache.1.rfkill = parse_rfkill_list("0: hci0: Bluetooth\n\tSoft blocked: yes\n\tHard blocked: no\n1: hci0: Bluetooth\n\tSoft blocked: no\n\tHard blocked: yes");
+        apply_bluetooth_rfkill(&mut cache.1.adapter, &cache.1.rfkill);
+        assert_eq!(project(Some(&cache), now).radio, CachedRadio::Unavailable);
     }
 
     #[test]
