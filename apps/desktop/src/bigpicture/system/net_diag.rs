@@ -914,7 +914,13 @@ pub(super) fn project_ethernet(
                     Ok(std::net::IpAddr::V6(_)) => witness.ip6.is_some(),
                     Err(_) => false,
                 });
-                routes.push(scoped);
+                // Keep the route claim separate from the address/config payload.
+                // A competing default with incomplete IP data still prevents
+                // choosing the wrong port as the sole default.
+                let claims_default = witness.default4 || witness.default6;
+                let has_default_config = (witness.default4 && witness.ip4.is_some())
+                    || (witness.default6 && witness.ip6.is_some());
+                routes.push((scoped, claims_default, has_default_config));
                 if witness.connectivity == [1, 1] { NoInternet } else { Connected }
             }
             (40..=99, true, _) => Connecting,
@@ -938,11 +944,21 @@ pub(super) fn project_ethernet(
     } else {
         Unknown
     };
-    Some(EthernetReadback {
-        status,
-        // Do not build a synthetic route from multiple activated ports.
-        routes: if routes.len() == 1 { routes.pop() } else { None },
-    })
+    let routes = if routes.len() == 1 {
+        // The Ethernet section also shows one local-only link, without
+        // suggesting a default gateway when that family lacks a witness.
+        routes.pop().map(|(routes, _, _)| routes)
+    } else {
+        // Other active ports (e.g. a local LAN) must not hide one verified
+        // default port. Split-family or competing defaults cannot identify a
+        // single port. Never combine addresses/DNS from different leases.
+        let mut defaults = routes.into_iter().filter(|(_, claims, _)| *claims);
+        match (defaults.next(), defaults.next()) {
+            (Some((routes, _, true)), None) => Some(routes),
+            _ => None,
+        }
+    };
+    Some(EthernetReadback { status, routes })
 }
 
 #[cfg(test)]
@@ -1004,6 +1020,82 @@ mod w49_ethernet_projection_tests {
         let unplugged = project_ethernet(sample, vec![witness(false, [4, 4])]).unwrap();
         assert_eq!(unplugged.status, EthernetStatus::Disconnected);
         assert!(unplugged.routes.is_none());
+    }
+
+    fn multihomed_samples() -> Vec<EthernetSample> {
+        let usb = WIRED
+            .replace("eth-fixture", "usb-fixture")
+            .replace("Devices/5", "Devices/6")
+            .replace("ActiveConnection/8", "ActiveConnection/12")
+            .replace("192.0.2.", "198.51.100.")
+            .replace("2001:db8::", "2001:db8:1::")
+            .replace("fe80::1", "fe80::2");
+        ethernet_samples(&format!("{WIFI}{WIRED}{usb}")).unwrap()
+    }
+
+    #[test]
+    fn w52_ethernet_details_follow_the_unique_default_on_multihomed_reads() {
+        let samples = multihomed_samples();
+        let mut eth = witness(true, [4, 4]);
+        let mut usb = witness(true, [4, 4]);
+        usb.default4 = false;
+        usb.ip4 = Some("/org/freedesktop/NetworkManager/IP4Config/11".into());
+        usb.ip6 = Some("/org/freedesktop/NetworkManager/IP6Config/21".into());
+
+        let ready = project_ethernet(samples.clone(), vec![eth.clone(), usb.clone()]).unwrap();
+        assert_eq!(ready.status, EthernetStatus::Connected);
+        let routes = ready.routes.unwrap();
+        assert_eq!(routes.ipv4, "192.0.2.10/24");
+        assert_eq!(routes.gateway4, "192.0.2.1");
+        assert_eq!(routes.gateway6, None);
+        assert_eq!(routes.dns, ["192.0.2.53", "2001:db8::53"]);
+
+        // IPv6 may own the default via the other port; order is immaterial.
+        eth.default4 = false;
+        usb.default6 = true;
+        let mut reversed = samples.clone();
+        reversed.reverse();
+        let moved = project_ethernet(reversed, vec![usb, eth]).unwrap().routes.unwrap();
+        assert_eq!(moved.ipv4, "198.51.100.10/24");
+        assert!(moved.gateway4.is_empty());
+        assert_eq!(moved.ipv6, Some(("2001:db8:1::2".parse().unwrap(), 64)));
+        assert_eq!(moved.gateway6, Some("fe80::2".parse().unwrap()));
+        assert_eq!(moved.dns, ["198.51.100.53", "2001:db8:1::53"]);
+    }
+
+    #[test]
+    fn w52_ethernet_details_never_merge_defaults_or_revive_a_retired_port() {
+        let samples = multihomed_samples();
+        let mut default4 = witness(true, [4, 4]);
+        let mut local = witness(true, [4, 4]);
+        local.default4 = false;
+        let mut default6 = local.clone();
+        default6.default6 = true;
+        let mut incomplete = default4.clone();
+        incomplete.ip4 = None;
+
+        // No default, different v4/v6 owners, two v4 claimants, and an
+        // unverifiable sole default must not project an arbitrary interface.
+        for pair in [
+            [local.clone(), local.clone()],
+            [default4.clone(), default6],
+            [default4.clone(), incomplete.clone()],
+            [incomplete, local.clone()],
+        ] {
+            let result = project_ethernet(samples.clone(), Vec::from(pair)).unwrap();
+            assert_eq!(result.status, EthernetStatus::Connected);
+            assert_eq!(result.routes, None);
+        }
+
+        // Loss of carrier defeats the older activation and its default flag.
+        default4.carrier = false;
+        let remaining = project_ethernet(samples, vec![default4, local]).unwrap();
+        assert_eq!(remaining.status, EthernetStatus::Connected);
+        let routes = remaining.routes.unwrap();
+        assert_eq!(routes.ipv4, "198.51.100.10/24");
+        assert!(routes.gateway4.is_empty());
+        assert_eq!(routes.gateway6, None);
+        assert_eq!(routes.dns, ["198.51.100.53", "2001:db8:1::53"]);
     }
 
     #[test]
