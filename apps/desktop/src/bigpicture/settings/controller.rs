@@ -198,10 +198,13 @@ fn device_detail_visit(ctx: &egui::Context) -> Option<DeviceDetailVisit> {
     ctx.data(|data| data.get_temp(device_detail_visit_id()))
 }
 
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn device_pulse_visit_id() -> Id { Id::unique("bp-controller-device-pulse-visit") }
 
-#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn retire_device_pulse(ctx: &egui::Context) {
+    ctx.data_mut(|data| data.remove::<u64>(device_pulse_visit_id()));
+    pad_test::ProbeAddress::clear(ctx);
+}
+
 fn pulse_belongs_to_visit(presented: Option<u64>, visit: Option<u64>) -> bool {
     presented.is_some() && presented == visit
 }
@@ -384,13 +387,9 @@ fn open_device_detail(bp: &mut BigPicture, ctx: &egui::Context, endpoint: &pad_d
             nonce: next_device_visit(),
         };
         pad_details::reconcile_device_preferences(ctx, scope, &snapshot.controllers);
-        if native_source_required() {
-            // The probe tally identifies the descriptor, not its new visit.
-            // Retire old UI feedback before another same-ID reader opens.
-            pad_test::ProbeAddress::reconcile(ctx, &[]);
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            ctx.data_mut(|data| data.remove::<u64>(device_pulse_visit_id()));
-        }
+        // A new detail visit cannot claim the earlier visit's ticket,
+        // including when they selected the same physical descriptor.
+        retire_device_pulse(ctx);
         ctx.data_mut(|data| {
             data.remove::<AliasDraft>(alias_draft_id());
             data.insert_temp(device_detail_visit_id(), visit);
@@ -426,6 +425,7 @@ fn retain_selected_detail_visit(bp: &mut BigPicture, ctx: &egui::Context,
     if selected && visit.scope == scope {
         return;
     }
+    retire_device_pulse(ctx);
     if selected {
         visit.lost = true;
         if let Some(device) = bp.settings.controller_calibration_parent.as_mut()
@@ -449,8 +449,6 @@ fn retain_selected_detail_visit(bp: &mut BigPicture, ctx: &egui::Context,
     ctx.data_mut(|data| {
         data.remove::<DeviceDetailVisit>(device_detail_visit_id());
         data.remove::<AliasDraft>(alias_draft_id());
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        data.remove::<u64>(device_pulse_visit_id());
     });
 }
 
@@ -746,7 +744,8 @@ fn controller_root_rows(bp: &mut BigPicture, ctx: &egui::Context, steam_skin: bo
             continue;
         }
         device_cards.push(pad_details::device(ctx, index, &devices.controllers, &cfg.families));
-        if pad.has_rumble && cal.rumble_enabled && pad_details::addressable(&devices.controllers, pad) {
+        if cal.rumble_enabled && pad_details::addressable(&devices.controllers, pad)
+            && client::pads::haptics::diagnostic_pulse_allowed(pad) {
             let address = pad_test::ProbeAddress::from(pad);
             device_cards.push(Row::Button {
                 key: format!("ctrl-rumble-{}", pad.id),
@@ -945,7 +944,13 @@ fn personalization_rows(owner: &DeviceDetailVisit, target: pad_details::DevicePr
     let bound = owner.clone();
     rows.push(toggle("ctrl-detail-identify-allowed", t!("Allow identification vibration"),
         t!("Also requires the global rumble setting and this controller's capability."), pref.allow_identify,
-        act(move |bp, f, ctx| { edit_pref(bp, f, ctx, &bound, &target, |p| p.allow_identify = !p.allow_identify); })));
+        act(move |bp, f, ctx| {
+            if edit_pref(bp, f, ctx, &bound, &target, |p| p.allow_identify = !p.allow_identify)
+                && !pad_details::device_preference(ctx, &target).allow_identify
+            {
+                retire_device_pulse(ctx);
+            }
+        })));
     rows
 }
 
@@ -1139,11 +1144,16 @@ fn device_detail_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -
     let scope = preference_scope(f);
     pad_details::reconcile_device_preferences(ctx, scope, &snapshot.controllers);
     let mut rows = vec![panel_button(DEVICE_BACK, icons::CARET_LEFT, t!("Back to Controller"),
-        act(|bp, _, _| { back_hub(bp); }))];
+        act(|bp, _, ctx| {
+            if back_hub(bp) && bp.settings.controller_hub.as_ref().is_none_or(|hub| hub.pane != HubPane::Details) {
+                retire_device_pulse(ctx);
+            }
+        }))];
     let Some(index) = bp.settings.controller_hub.as_mut()
         .and_then(|hub| hub.device.as_mut())
         .and_then(|device| device.observe(&snapshot.controllers))
     else {
+        retire_device_pulse(ctx);
         observe_device_return(ctx, &snapshot.controllers, false);
         ctx.data_mut(|data| {
             data.remove::<AliasDraft>(alias_draft_id());
@@ -1167,6 +1177,7 @@ fn device_detail_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -
     let observed = visit.as_ref().map_or(!native_source_required(), |owner| owner.scope == scope
         && owner.resolve_current(&snapshot.controllers).is_some_and(|resolved| std::ptr::eq(resolved, pad)));
     if !observe_device_return(ctx, &snapshot.controllers, observed) {
+        retire_device_pulse(ctx);
         if let Some(device) = bp.settings.controller_hub.as_mut().and_then(|hub| hub.device.as_mut()) {
             device.retire();
         }
@@ -1206,8 +1217,13 @@ fn device_detail_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -
     }
     let identify_allowed = visit.as_ref().and_then(|_| pad_details::scoped_preference_target(ctx, pad, &snapshot.controllers))
         .is_none_or(|target| pad_details::device_preference(ctx, &target).allow_identify);
-    if pad.has_rumble && cfg.calibration.rumble_enabled && identify_allowed {
+    if identify_allowed && pad_details::addressable(&snapshot.controllers, pad)
+        && client::pads::haptics::diagnostic_pulse_allowed(pad)
+    {
         let address = pad_test::ProbeAddress::from(pad);
+        let receipt_is_current = (!native_source_required() && visit.is_none()) || pulse_belongs_to_visit(
+            ctx.data(|data| data.get_temp::<u64>(device_pulse_visit_id())), visit.as_ref().map(|owner| owner.nonce));
+        let receipt = receipt_is_current.then(|| address.feedback(ctx)).flatten();
         let label = address.annotate(ctx, t!("Test a short vibration pulse").into());
         let owner = visit.clone();
         let instance = bp.settings.controller_hub.as_ref().and_then(|hub| hub.device.clone());
@@ -1231,46 +1247,31 @@ fn device_detail_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -
                 } else {
                     device_detail_visit(ctx).is_none()
                 };
-                if pad.has_rumble && permitted && client::controller_settings().calibration.rumble_enabled {
-                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                    let before = client::pads::diagnostic_pulse_feedback(&pad.id);
-                    address.request(ctx);
-                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                    if native_source_required() {
-                        // The backend status API is ID keyed. Only accept a
-                        // fresh Requested transition from this admitted visit,
-                        // never the previous reader's cached receipt.
-                        use client::pads::haptics::PulseFeedback;
-                        if before != Some(PulseFeedback::Requested)
-                            && client::pads::diagnostic_pulse_feedback(&pad.id) == Some(PulseFeedback::Requested)
-                            && let Some(owner) = owner.as_ref()
-                        {
-                            ctx.data_mut(|data| data.insert_temp(device_pulse_visit_id(), owner.nonce));
-                        }
-                    }
+                if permitted && address.request(ctx) && let Some(owner) = owner.as_ref() {
+                    // Admission returns this exact scoped ticket, even if a
+                    // reader completes it before the following repaint.
+                    ctx.data_mut(|data| data.insert_temp(device_pulse_visit_id(), owner.nonce));
                 }
             })));
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        if (!native_source_required() || pulse_belongs_to_visit(
-            ctx.data(|data| data.get_temp::<u64>(device_pulse_visit_id())), visit.as_ref().map(|owner| owner.nonce)))
-            && let Some(result) = client::pads::diagnostic_pulse_feedback(&pad.id)
-        {
-            use client::pads::haptics::PulseFeedback;
+        if let Some(result) = receipt {
             rows.push(Row::Info {
                 label: t!("Vibration test").into(),
-                value: match result {
-                    PulseFeedback::Requested => t!("Pulse requested"),
-                    PulseFeedback::DriverAccepted => t!("Driver accepted the pulse; confirm vibration by touch."),
-                    PulseFeedback::NotDelivered => t!("Pulse not delivered"),
-                }.into(),
+                value: pad_test::ProbeReceipt::Feedback(result).label().into(),
             });
         }
     } else {
+        retire_device_pulse(ctx);
         rows.push(Row::Info {
             label: t!("Vibration test").into(),
-            value: if !pad.has_rumble { pad_test::ProbeReceipt::NoEndpoint.label() }
-                else if !identify_allowed { t!("Identification vibration is disabled for this controller") }
-                else { t!("Game rumble is disabled") }.into(),
+            value: if !pad.has_rumble || !pad_details::addressable(&snapshot.controllers, pad) {
+                pad_test::ProbeReceipt::NoEndpoint.label()
+            } else if !identify_allowed {
+                t!("Identification vibration is disabled for this controller")
+            } else if !cfg.calibration.rumble_enabled {
+                t!("Game rumble is disabled")
+            } else {
+                pad_test::ProbeReceipt::Disabled.label()
+            }.into(),
         });
     }
     rows.push(controller_toggle("ctrl-rumble", t!("Game rumble"), cfg.calibration.rumble_enabled,
@@ -1493,8 +1494,11 @@ fn commit_controller_row(
     f: &mut Frame, ctx: &egui::Context, before: &client::ControllerSettings,
     next: client::ControllerSettings, gate: impl FnMut() -> bool,
 ) {
+    let disables_rumble = before.calibration.rumble_enabled && !next.calibration.rumble_enabled;
     if crate::app::commit_controller_preferences(before, next, gate).is_err() {
         f.actions.push(Action::Toast(t!("Could not confirm saved calibration. Check the controller and try again.").into()));
+    } else if disables_rumble {
+        retire_device_pulse(ctx);
     }
     ctx.request_repaint();
 }
