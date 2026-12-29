@@ -777,18 +777,20 @@ fn confirm_footer(card_top: f32, card_bottom: f32, padding: f32, button_h: f32) 
     (bottom - h, h)
 }
 
-// Preserve the full button row on compact viewports without spending the
-// whole remaining height on dialog padding. Only reduce spacing, never the
-// scale of the title, disclosure, or actions.
-fn standard_confirm_insets(
-    screen_height: f32,
-    scale: f32,
+// Preserve the full button row and a complete disclosure line. Spend the
+// most compact views' decorative outer/inner spacing, not text or controls.
+fn confirm_card_height_limit(height: f32, scale: f32, minimum_review_height: f32) -> f32 {
+    let margin = (16.0 * scale).min(((height - minimum_review_height) * 0.5).max(0.0));
+    height - 2.0 * margin
+}
+
+fn confirm_review_insets(
+    max_card_height: f32,
     padding: f32,
     footer_gap: f32,
     button_height: f32,
     line_height: f32,
 ) -> (f32, f32) {
-    let max_card_height = (screen_height - 32.0 * scale).max(1.0);
     let budget = (max_card_height - button_height - line_height).max(0.0);
     let ideal = 2.0 * padding + footer_gap;
     let fit = (budget / ideal.max(1.0)).min(1.0);
@@ -1549,6 +1551,26 @@ fn take_confirm_wheel(ui: &Ui, clip: Rect, scale: f32) -> f32 {
     })
 }
 
+// The caller's viewport can include an inset sibling or the parent drawing
+// behind the modal. Only lay out against the actual content/clip intersection
+// and, when already measured by its owning paint pass, the live keyboard.
+fn confirm_aperture(ui: &Ui, screen: Rect, scale: f32) -> Rect {
+    let bounds = screen.intersect(ui.clip_rect()).intersect(ui.ctx().content_rect());
+    let Some(keyboard) = super::super::osk::painted_keyboard_rect(ui.ctx()) else {
+        return bounds;
+    };
+    let occupied = bounds.intersect(keyboard);
+    let half = confirm_card_width(bounds, scale) * 0.5;
+    if !occupied.is_positive() || occupied.right() <= bounds.center().x - half
+        || occupied.left() >= bounds.center().x + half
+    {
+        return bounds;
+    }
+    let above = Rect::from_min_max(bounds.min, pos2(bounds.right(), occupied.top()));
+    let below = Rect::from_min_max(pos2(bounds.left(), occupied.bottom()), bounds.max);
+    if above.height() >= below.height() { above } else { below }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_confirm_modal_with_style(
     ui: &mut Ui,
@@ -1585,7 +1607,13 @@ fn draw_confirm_modal_with_style(
         &mut disabled
     } else { ui };
     let uninstall = presentation == ConfirmPresentation::Uninstall;
-    let card_w = confirm_card_width(screen, s);
+    let aperture = confirm_aperture(ui, screen, s);
+    if !primitives::rect_is_finite(aperture) || aperture.width() < 1.0 || aperture.height() < 1.0 {
+        focus.take_press();
+        focus.pause_frame();
+        return SpConfirmOutcome::dismissed(false);
+    }
+    let card_w = confirm_card_width(aperture, s);
     // The owner's screen can exclude the footer. CSS vw/vh use the whole viewport.
     let css_pad = confirm_card_padding(ui.ctx().content_rect().size(), card_w, s);
     let pad_x = css_pad.x + CONFIRM_CARD_BORDER * s;
@@ -1625,18 +1653,15 @@ fn draw_confirm_modal_with_style(
     } else {
         modal_button_height(s).max(48.0 * s)
     };
-    let (pad_y, button_gap_y) = if uninstall {
-        (pad_y, button_gap_y)
-    } else {
-        // A short card still needs one complete line above its fixed footer.
-        // Measure against the larger title font, not the total wrapped text.
-        let line_height = ui.fonts_mut(|fonts| {
-            fonts.row_height(&w::font_bold(SpTypography::PAGE_TITLE * s))
-        }).max(30.0 * s);
-        standard_confirm_insets(screen.height(), s, pad_y, button_gap_y, btn_h, line_height)
-    };
+    // A short card still needs one whole line above its fixed footer.
+    // Measure the row font, not the total wrapped title height.
+    let line_height = ui.fonts_mut(|fonts| {
+        fonts.row_height(&w::font_bold(SpTypography::PAGE_TITLE * s))
+    }).max(30.0 * s);
+    let max_card_h = confirm_card_height_limit(aperture.height(), s, btn_h + line_height);
+    let (pad_y, button_gap_y) = confirm_review_insets(max_card_h, pad_y, button_gap_y, btn_h, line_height);
     let content_h = pad_y + title_h + 12.0 * s + body_h + warning_h + button_gap_y + btn_h + pad_y;
-    let card = centered_card(screen, card_w, content_h, s);
+    let card = Rect::from_center_size(aperture.center(), vec2(card_w, content_h.min(max_card_h)));
 
     // The D01 shell owns the entire backdrop: a same-frame blur followed by
     // one 85% veil. Never darken the captured background a second time.
@@ -1648,8 +1673,8 @@ fn draw_confirm_modal_with_style(
     let review_id = Id::new((spec.cancel_id, spec.confirm_id, spec.title.as_str(),
         spec.body_lines.as_slice(), spec.warning_callout.as_deref(), spec.destructive, uninstall,
         review_scope, spec.cancel_label.as_str(), spec.confirm_label.as_str(), spec.confirm_icon));
-    let (card, chrome, entrance) = zoo::paint_d01_entrance_gated(
-        ui, screen, card, s, active, review_id, true, extent,
+    let (card, chrome, entrance) = zoo::paint_d01_entrance_in(
+        ui, screen, aperture, card, s, active, review_id, true, extent,
     );
     // The host may still paint an exit frame. Unconditionally drain its
     // foreground press before registering any outgoing controls as actionable.
@@ -1662,10 +1687,14 @@ fn draw_confirm_modal_with_style(
         exit_ui.disable();
         &mut exit_ui
     } else { ui };
-    let clip = card.intersect(screen).intersect(ui.clip_rect());
+    let clip = card.intersect(aperture);
     let (button_y, visible_button_h) = confirm_footer(card.top(), card.bottom(), pad_y, btn_h);
     let body_bottom = (button_y - button_gap_y).max(clip.top());
     let body_clip = clip.intersect(Rect::from_min_max(clip.min, pos2(clip.right(), body_bottom)));
+    // A genuinely too short surface still keeps the negative route, but
+    // must not arm an affirmative action on an unreadable presentation.
+    let review_fits = visible_button_h + 0.01 >= btn_h
+        && body_clip.height() - pad_y + 0.01 >= line_height;
     let body_at_rest_bottom = card.top() + pad_y + title_h + 12.0 * s + body_h + warning_h;
     let max_body_offset = if body_clip.is_positive() {
         (body_at_rest_bottom - body_clip.bottom()).max(0.0)
@@ -1695,7 +1724,7 @@ fn draw_confirm_modal_with_style(
     let touch_review = if uninstall { review_scope } else { active.then_some(review_id) };
     let touch = touch_review.map_or_else(UninstallTouchSample::default, |review| {
         read_review_touch(ui, UninstallTouchView {
-            review, disclosure: review_id, body_clip, viewport: screen, scale: s,
+            review, disclosure: review_id, body_clip, viewport: aperture, scale: s,
             pixels_per_point: ui.ctx().pixels_per_point(),
         }, active && entrance.confirmation_allowed() && max_body_offset > 0.0, uninstall)
     });
@@ -1746,6 +1775,10 @@ fn draw_confirm_modal_with_style(
     // A body touch or replaced disclosure owns its outgoing pointer frame.
     // Keep drawing and registering the real controller geometry for next frame.
     let input_blocked = touch.block_activation || replaced;
+    // Standard button chrome uses the Ui painter; fence it too, without
+    // narrowing the host backdrop or leaving a different clip to the caller.
+    let host_clip = ui.clip_rect();
+    ui.set_clip_rect(aperture);
     let outcome = paint_cancel_confirm_pair(
         ui,
         focus,
@@ -1759,11 +1792,12 @@ fn draw_confirm_modal_with_style(
         spec.destructive,
         active,
         // Reading a disclosure cannot also spend an affirmative edge.
-        entrance.confirmation_allowed() && !input_blocked && !reading,
+        entrance.confirmation_allowed() && review_fits && !input_blocked && !reading,
         s,
         presentation,
         input_blocked,
     );
+    ui.set_clip_rect(host_clip);
     if !active {
         // Keep this frame's button geometry for next-frame directional
         // navigation, but remove it from the live focus graph and pause so
@@ -4262,7 +4296,7 @@ pub(crate) mod zoo {
     pub(crate) fn paint_d01_entrance(
         ui: &Ui, screen: Rect, card: Rect, scale: f32, active: bool, identity: Id, _allow_motion: bool,
     ) -> (Rect,primitives::SpModalChrome,D01EntrancePaint) {
-        let (chrome,_)=paint_d01_shell_inner(ui,screen,card,1.0,scale,active,Some(identity));
+        let (chrome,_)=paint_d01_shell_inner(ui,screen,screen,card,1.0,scale,active,Some(identity));
         // No fade, presentation observer or animation wake on an unadapted
         // caller: the only safe behavior is the fully visible baseline.
         (card,chrome,D01EntrancePaint{fade:None,presentation:None,confirm_ready:false,input_owned:active})
@@ -4276,6 +4310,17 @@ pub(crate) mod zoo {
         ui: &Ui, screen: Rect, card: Rect, scale: f32, active: bool, identity: Id,
         allow_motion: bool, backdrop_extent: f32,
     ) -> (Rect,primitives::SpModalChrome,D01EntrancePaint) {
+        paint_d01_entrance_in(ui, screen, screen, card, scale, active, identity, allow_motion, backdrop_extent)
+    }
+
+    /// Preserve the host backdrop; only the card, its entrance motion and its
+    /// outside hit strips use the real action aperture.
+    #[track_caller]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn paint_d01_entrance_in(
+        ui: &Ui, screen: Rect, aperture: Rect, card: Rect, scale: f32, active: bool,
+        identity: Id, allow_motion: bool, backdrop_extent: f32,
+    ) -> (Rect,primitives::SpModalChrome,D01EntrancePaint) {
         let location=std::panic::Location::caller();
         let ctx=ui.ctx();
         let clock=Id::new(("d01-entrance", location.file(), location.line(), ctx.viewport_id(), ui.layer_id()));
@@ -4288,7 +4333,7 @@ pub(crate) mod zoo {
             d.insert_temp(extent_key,next.0);
             next
         });
-        let identity=d01_geometry_identity(identity,screen,card,ui.clip_rect(),scale,ctx.pixels_per_point());
+        let identity=d01_geometry_identity(identity,screen,card,ui.clip_rect().intersect(aperture),scale,ctx.pixels_per_point());
         let input_owned=active && !extent.closing && ui.is_enabled() && ui.is_visible()
             && crate::bigpicture::handoff::focused(ctx);
         let presentable=input_owned && ui.is_rect_visible(card)
@@ -4323,9 +4368,9 @@ pub(crate) mod zoo {
         });
         // Translate the actual card so controls, pointer hit testing and focus
         // registration follow its visual position; do not re-run the modal.
-        let dy=(50.0*primitives::sanitize_scale(scale)*(1.0-alpha)).min((screen.bottom()-card.bottom()).max(0.0));
+        let dy=(50.0*primitives::sanitize_scale(scale)*(1.0-alpha)).min((aperture.bottom()-card.bottom()).max(0.0));
         let card=card.translate(vec2(0.0,dy));
-        let (chrome,card_start)=paint_d01_shell_inner(ui,screen,card,backdrop_extent,scale,input_owned,Some(identity));
+        let (chrome,card_start)=paint_d01_shell_inner(ui,screen,aperture,card,backdrop_extent,scale,input_owned,Some(identity));
         let has_card=card_start.is_some();
         let fade=if !visit.settled {
             ctx.request_repaint_after(std::time::Duration::from_secs_f64(
@@ -4350,11 +4395,12 @@ pub(crate) mod zoo {
         scale: f32,
         active: bool,
     ) -> primitives::SpModalChrome {
-        paint_d01_shell_inner(ui,screen,card,extent,scale,active,None).0
+        paint_d01_shell_inner(ui,screen,screen,card,extent,scale,active,None).0
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn paint_d01_shell_inner(
-        ui: &Ui, screen: Rect, card: Rect, extent: f32, scale: f32, active: bool, outside_identity: Option<Id>,
+        ui: &Ui, screen: Rect, aperture: Rect, card: Rect, extent: f32, scale: f32, active: bool, outside_identity: Option<Id>,
     ) -> (primitives::SpModalChrome,Option<(egui::layers::ShapeIdx,ShapeEnd)>) {
         if !primitives::rect_is_finite(screen) || !primitives::rect_is_finite(card) {
             return (primitives::SpModalChrome {
@@ -4385,6 +4431,7 @@ pub(crate) mod zoo {
         let mut dismissed_outside = false;
         if active {
             for (idx, strip) in strips.into_iter().enumerate() {
+                let strip = strip.intersect(aperture);
                 if strip.is_positive()
                     && ui
                         .interact(
@@ -4404,6 +4451,7 @@ pub(crate) mod zoo {
             }
         }
 
+        let p = p.with_clip_rect(aperture);
         let card_start = ui.ctx().graphics_mut(|g|g.entry(ui.layer_id()).next_idx());
         let cr = scale_radius(MODAL_DIALOG_RADIUS_CSS, s);
         let drop = Shadow {
@@ -5815,6 +5863,115 @@ mod tests {
                     assert!(scroll.pos > 0.0 && scroll.target == scroll.pos);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn w52_compact_confirm_uses_live_clip_and_keyboard_without_cropping_actions() {
+        for scale in [0.85, 1.0, 1.15, 1.25, 1.5] {
+            for presentation in [ConfirmPresentation::Standard, ConfirmPresentation::Uninstall] {
+                for keyboard_at_top in [None, Some(false), Some(true)] {
+                    let ctx = egui::Context::default();
+                    crate::bigpicture::paint::set_reduced_motion_ctx(&ctx, true);
+                    let screen = Rect::from_min_size(Pos2::ZERO, vec2(620.0, 450.0));
+                    let box_height = 116.0 * scale;
+                    let left = screen.left() + 18.0;
+                    let right = screen.right() - 22.0;
+                    let live = match keyboard_at_top {
+                        Some(true) => Rect::from_min_max(
+                            pos2(left, screen.bottom() - box_height), pos2(right, screen.bottom()),
+                        ),
+                        _ => Rect::from_min_max(pos2(left, screen.top()), pos2(right, screen.top() + box_height)),
+                    };
+                    let owner_clip = if keyboard_at_top.is_some() {
+                        Rect::from_min_max(pos2(left, screen.top()), pos2(right, screen.bottom()))
+                    } else { live };
+                    let keyboard = keyboard_at_top.map(|top| {
+                        if top {
+                            Rect::from_min_max(screen.min, pos2(screen.right(), live.top()))
+                        } else {
+                            Rect::from_min_max(pos2(screen.left(), live.bottom()), screen.max)
+                        }
+                    });
+                    let mut spec = restart_confirm_spec();
+                    spec.title = "Review device and path".to_owned();
+                    let path = format!("synthetic/{}/END-E52", "long-\u{5317}\u{7ad9}-".repeat(100));
+                    let error = "Test device E-27: finish".to_owned();
+                    spec.body_lines = vec![path, error.clone()];
+                    spec.warning_callout = None;
+                    let mut focus = Focus::default();
+                    let mut scroll = Scroller::default();
+                    let mut footer = None;
+                    for (frame, delta) in [0.0, 20_000.0, 0.0].into_iter().enumerate() {
+                        let mut out = ctx.run_ui(egui::RawInput {
+                            screen_rect: Some(screen), focused: true, ..Default::default()
+                        }, |ui| {
+                            ui.set_clip_rect(owner_clip);
+                            if let Some(keyboard) = keyboard {
+                                crate::bigpicture::osk::reserve_keyboard_rect(ui.ctx(), keyboard);
+                            }
+                            focus.begin(ui, None, false);
+                            let hit = draw_confirm_modal_with_style(
+                                ui, &mut focus, &mut scroll, screen, scale, 1.0, delta, true,
+                                &spec, presentation, Some(Id::new("synthetic reviewed copy")),
+                            );
+                            assert!(!hit.cancel_activated && !hit.confirm_activated);
+                            assert_eq!(focus.current, Some(spec.cancel_id));
+                            let cancel = ui.ctx().read_response(spec.cancel_id).expect("live cancel");
+                            let action = ui.ctx().read_response(spec.confirm_id).expect("live action");
+                            assert!(live.contains_rect(cancel.rect) && live.contains_rect(action.rect));
+                            assert!(cancel.rect.right() <= action.rect.left());
+                            assert_eq!(cancel.interact_rect, cancel.rect);
+                            assert_eq!(action.interact_rect, action.rect);
+                            let pair = (cancel.rect, action.rect);
+                            assert_eq!(*footer.get_or_insert(pair), pair);
+                        });
+                        out.textures_delta.clear();
+                        let sought = if frame == 0 { "REVIEW DEVICE AND PATH" } else { error.as_str() };
+                        let (text, clip) = out.shapes.iter().find_map(|shape| match &shape.shape {
+                            egui::Shape::Text(text) if text.galley.job.text.as_str() == sought =>
+                                Some((text, shape.clip_rect)),
+                            _ => None
+                        }).expect("production disclosure text");
+                        let bottom = text.pos.y + text.galley.size().y;
+                        assert!(text.pos.y >= clip.top() - 1.0 && bottom <= clip.bottom() + 1.0,
+                            "complete disclosure line at {scale}, frame {frame}");
+                        assert!(live.contains_rect(clip) && clip.bottom() <= footer.unwrap().0.top());
+                        assert!(!text.galley.elided);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w52_unreadable_confirm_consumes_affirmative_and_preserves_cancel() {
+        let ctx = egui::Context::default();
+        crate::bigpicture::paint::set_reduced_motion_ctx(&ctx, true);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(620.0, 450.0));
+        let short = Rect::from_min_size(screen.min, vec2(620.0, 80.0));
+        let mut focus = Focus::default();
+        let mut scroll = Scroller::default();
+        let mut spec = restart_confirm_spec();
+        spec.body_lines = vec!["synthetic warning E-52".repeat(80)];
+        for (bounds, focused, press, cancel, confirm) in [
+            (short, spec.confirm_id, false, false, false),
+            (short, spec.confirm_id, true, false, false),
+            (short, spec.cancel_id, true, true, false),
+            (screen, spec.confirm_id, true, false, false), // new geometry has not been reviewed
+            (screen, spec.confirm_id, false, false, false),
+            (screen, spec.confirm_id, true, false, true),
+        ] {
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), focused: true, ..Default::default()
+            }, |ui| {
+                ui.set_clip_rect(bounds);
+                focus.current = Some(focused);
+                focus.begin(ui, None, press);
+                let hit = draw_confirm_modal(ui, &mut focus, &mut scroll, screen, 1.5, 1.0, 0.0, true, &spec);
+                assert_eq!((hit.cancel_activated, hit.confirm_activated), (cancel, confirm));
+            });
+            out.textures_delta.clear();
         }
     }
 
