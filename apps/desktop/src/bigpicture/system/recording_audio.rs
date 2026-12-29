@@ -121,6 +121,9 @@ mod evidence {
         {
             true
         } else {
+            if grant.current(grant.epoch) {
+                grant.source_fence.retire(true);
+            }
             grant.stop("isolated game audio route changed, expired or went offline");
             false
         }
@@ -144,6 +147,7 @@ mod delivery {
         let sampled = grant.route_evidence.load();
         let now = clock()?;
         if !evidence::fresh(sampled, now) {
+            grant.source_fence.retire(true);
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "game audio graph observation expired",
@@ -471,6 +475,46 @@ mod playback_process {
 #[derive(Clone)]
 pub(crate) struct RecordingAudioReceipt(Arc<Admission>);
 
+// A hard failure observed on the authorized source cannot turn into a normal
+// Stop merely because the owner revokes consent before the PCM worker notices.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum PcmSourceState {
+    #[default]
+    Current,
+    Stopped,
+    Lost,
+}
+
+#[derive(Default)]
+struct PcmSourceFence(Mutex<PcmSourceState>);
+
+impl PcmSourceFence {
+    fn retire(&self, lost: bool) {
+        if let Ok(mut state) = self.0.lock()
+            && *state == PcmSourceState::Current
+        {
+            *state = if lost { PcmSourceState::Lost } else { PcmSourceState::Stopped };
+        }
+    }
+
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    fn lost(&self) -> bool {
+        self.0.lock().map_or(true, |state| *state == PcmSourceState::Lost)
+    }
+
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    fn submit<T>(&self, already_admitted: bool, write: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+        // Only an in-flight private, nonblocking write or its watermark may
+        // run under this gate; it never owns a probe/read or a join.
+        let state = self.0.lock().map_err(|_| invalid("game PCM source fence unavailable"))?;
+        match *state {
+            PcmSourceState::Lost => Err(invalid("game PCM source generation was lost")),
+            PcmSourceState::Stopped if !already_admitted => Err(io::ErrorKind::Interrupted.into()),
+            _ => write(),
+        }
+    }
+}
+
 struct Admission {
     key: Key,
     epoch: u64,
@@ -478,6 +522,7 @@ struct Admission {
     still_current: Arc<dyn Fn() -> bool + Send + Sync>,
     used: AtomicBool,
     stopped: AtomicBool,
+    source_fence: PcmSourceFence,
     fault: Mutex<Option<&'static str>>,
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64", target_endian = "little")))]
     route_evidence: evidence::Published,
@@ -502,6 +547,9 @@ impl Admission {
     }
 
     fn stop(&self, reason: &'static str) {
+        // Retire before closing the private receiver. Its expected shutdown
+        // must not be confused with a previously observed generation loss.
+        self.source_fence.retire(false);
         #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64", target_endian = "little")))]
         self.route_evidence.retire();
         self.stopped.store(true, Ordering::Release);
@@ -550,6 +598,7 @@ impl RecordingAudioReceipt {
             still_current,
             used: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
+            source_fence: PcmSourceFence::default(),
             fault: Mutex::new(None),
             #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64", target_endian = "little")))]
             route_evidence: evidence::Published::default(),
@@ -718,8 +767,24 @@ impl GameAudio {
         }
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(super) fn submit_if_source_unbroken<T>(
+        &self,
+        already_admitted: bool,
+        write: impl FnOnce() -> io::Result<T>,
+    ) -> io::Result<T> {
+        self.grant.source_fence.submit(already_admitted, write)
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(super) fn source_lost(&self) -> bool {
+        self.grant.source_fence.lost()
+    }
+
     pub(crate) fn revoke(&mut self) {
         self.grant.stop("game audio revoked by recording owner");
+        #[cfg(all(target_os = "linux", target_arch = "aarch64", target_endian = "little"))]
+        self.backend.join_monitor();
     }
 }
 
@@ -1148,7 +1213,7 @@ mod linux {
         if !grant.current(grant.epoch) {
             return Err(grant.error());
         }
-        grant.owner.verify_live()?;
+        grant.owner.verify_live().inspect_err(|_| grant.source_fence.retire(true))?;
         if !grant.current(grant.epoch) {
             return Err(grant.error());
         }
@@ -1247,25 +1312,32 @@ mod linux {
     }
 
     impl Route {
-        fn check(&self, grant: &Admission) -> io::Result<evidence::Sample> {
+        fn check(&self, grant: &Admission, monitoring: bool) -> io::Result<evidence::Sample> {
             evidence::sample_route(
                 || current_mono_ns(grant),
                 || {
                     authorized(grant)?;
                     if pulse(grant, self.uid)? != self.pulse {
+                        if monitoring { grant.source_fence.retire(true); }
                         return Err(denied("game playback evidence changed"));
                     }
                     Ok(())
                 },
                 || {
                     let g = graph(grant, self.uid)?;
-                    if g.playback(grant.owner.pid, self.uid, self.pulse.serial)? != self.source
-                        || g.receiver(self.pid, self.uid, &self.name)? != self.dest
-                    {
-                        return Err(denied("game audio route generation changed"));
-                    }
-                    g.check_links(self.source, self.dest, 2)?
-                        .require_active(self.links)?;
+                    let prove_same_route = || -> io::Result<()> {
+                        if g.playback(grant.owner.pid, self.uid, self.pulse.serial)? != self.source
+                            || g.receiver(self.pid, self.uid, &self.name)? != self.dest
+                        {
+                            return Err(denied("game audio route generation changed"));
+                        }
+                        g.check_links(self.source, self.dest, 2)?.require_active(self.links)
+                    };
+                    prove_same_route().inspect_err(|_| {
+                        // This is an observed contradiction in a complete
+                        // snapshot, not a probe cancelled by an ordinary Stop.
+                        if monitoring { grant.source_fence.retire(true); }
+                    })?;
                     authorized(grant)
                 },
             )
@@ -1339,7 +1411,7 @@ mod linux {
         // the first proof, and only on the pinned route. The live monitor
         // treats a later pause as terminal instead of reusing buffered PCM.
         loop {
-            match route.check(grant) {
+            match route.check(grant, false) {
                 Ok(sample) => return Ok((route, sample)),
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                     let remaining = until.saturating_duration_since(Instant::now());
@@ -1366,10 +1438,11 @@ mod linux {
                     .lock()
                     .map_err(|_| io::Error::other("isolated receiver slot unavailable"))?;
                 let ended = match slot.as_mut() {
-                    Some(child) => child.try_wait()?.is_some(),
+                    Some(child) => child.try_wait().inspect_err(|_| grant.source_fence.retire(true))?.is_some(),
                     None => true,
                 };
                 if ended {
+                    grant.source_fence.retire(true);
                     // A closed producer can leave previously buffered PCM.
                     // Never obtain or forward it after producer loss.
                     return Err(io::Error::new(
@@ -1385,6 +1458,7 @@ mod linux {
 
     pub(super) struct Backend {
         clock: SampleClock,
+        monitor: Option<thread::JoinHandle<()>>,
     }
 
     impl Backend {
@@ -1500,17 +1574,17 @@ mod linux {
             // reason to timestamp that proof again.
             evidence::publish(&grant, sample, || current_mono_ns(&grant))?;
             let monitor_grant = grant.clone();
-            thread::Builder::new()
+            let monitor = thread::Builder::new()
                 .name("recording-game-audio-watch".into())
                 .spawn(move || {
                     while monitor_grant.current(monitor_grant.epoch) {
-                        thread::sleep(VERIFY_INTERVAL);
+                        thread::park_timeout(VERIFY_INTERVAL);
                         if !monitor_grant.current(monitor_grant.epoch) {
                             break;
                         }
                         if !evidence::refresh(
                             &monitor_grant,
-                            || route.check(&monitor_grant),
+                            || route.check(&monitor_grant, true),
                             || current_mono_ns(&monitor_grant),
                         ) {
                             return;
@@ -1518,7 +1592,16 @@ mod linux {
                     }
                     monitor_grant.stop("game audio no longer authorized");
                 })?;
-            Ok(Self { clock })
+            Ok(Self { clock, monitor: Some(monitor) })
+        }
+
+        pub(super) fn join_monitor(&mut self) {
+            if let Some(monitor) = self.monitor.take() {
+                // Wake idle observation promptly; in-flight probes cancel on
+                // the retired grant and reap their own child and pipe reader.
+                monitor.thread().unpark();
+                let _ = monitor.join();
+            }
         }
 
         pub(super) fn next(
@@ -1535,10 +1618,13 @@ mod linux {
                     .pcm
                     .lock()
                     .map_err(|_| denied("receiver buffer unavailable"))?
-                    .take_packet()?;
+                    .take_packet()
+                    .inspect_err(|_| grant.source_fence.retire(true))?;
                 if let Some(mut pcm) = packet {
                     let now = delivery::validate_pcm(&mut pcm, || delivery_time(grant))?;
-                    return self.clock.packet(grant.epoch, now, pcm).map(Some);
+                    return self.clock.packet(grant.epoch, now, pcm)
+                        .inspect_err(|_| grant.source_fence.retire(true))
+                        .map(Some);
                 }
                 thread::sleep(
                     deadline
@@ -2027,6 +2113,25 @@ mod tests {
     }
 
     #[test]
+    fn w52_recording_audio_only_ordinary_stop_can_drain_an_admitted_block() {
+        let ordinary = PcmSourceFence::default();
+        ordinary.submit(false, || Ok(())).unwrap();
+        ordinary.retire(false);
+        assert!(ordinary.submit(false, || -> io::Result<()> { panic!("stopped receiver admits no new bytes") }).is_err());
+        ordinary.retire(true); // normal receiver teardown is not retroactive loss
+        assert!(!ordinary.lost());
+        ordinary.submit(true, || Ok(())).unwrap();
+
+        let replaced = PcmSourceFence::default();
+        replaced.retire(true);
+        replaced.retire(false); // racing ordinary cover cannot clear observed loss
+        assert!(replaced.lost());
+        for already_admitted in [false, true] {
+            assert!(replaced.submit(already_admitted, || -> io::Result<()> { panic!("lost route reaches mux") }).is_err());
+        }
+    }
+
+    #[test]
     fn w51_recording_audio_observed_link_pause_retires_pending_pcm() {
         const START: u64 = 5_000_000_000;
         for channel in [8usize, 9] {
@@ -2062,6 +2167,11 @@ mod tests {
             );
             let observed = START + 40_000_000;
             assert!(!evidence::refresh(grant, || probe(&entries, observed), || Ok(observed)));
+            receipt.revoke(); // an ordinary stop arrives after the known graph fault
+            assert!(grant.source_fence.lost());
+            assert!(grant.source_fence.submit(true, || -> io::Result<()> {
+                panic!("same already-admitted PCM must not drain a known lost route")
+            }).is_err());
             assert!(delivery::validate_pcm(&mut pending, || {
                 delivery::verify(grant, || Ok(()), || Ok(observed))
             })
