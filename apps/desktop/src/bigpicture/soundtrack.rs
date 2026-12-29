@@ -111,6 +111,10 @@ struct Active {
     token: u64,
     view: Option<(Snapshot, Instant)>,
     pending: Option<PendingTransport>,
+    // A manual skip rejected before any player replacement. Only a new
+    // positive readback from that same generation can release its wait.
+    #[cfg(any(target_os = "linux", test))]
+    rejected_skip: Option<(PendingTransport, Instant)>,
     #[cfg(target_os = "linux")]
     child: Option<transport::Revoker>,
 }
@@ -122,6 +126,8 @@ impl Active {
             token,
             view: None,
             pending: None,
+            #[cfg(any(target_os = "linux", test))]
+            rejected_skip: None,
             #[cfg(target_os = "linux")]
             child: None,
         }
@@ -215,6 +221,64 @@ impl Active {
             return false;
         }
         pending.started_at = Some(now);
+        true
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn skip_ticket_current(&self, token: u64, grant: &Grant, ticket: PendingTransport, now: Instant) -> bool {
+        self.token == token && &self.grant == grant
+            && self.pending == Some(ticket) && self.rejected_skip.is_none()
+            && matches!(ticket.action, Transport::Next | Transport::Previous)
+            && ticket.started_at.is_some_and(|started| now >= started)
+            && now.checked_duration_since(self.grant_seen_at).is_some_and(|age| age <= FRESH)
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn skip_preflight_current(&self, token: u64, grant: &Grant, ticket: PendingTransport, now: Instant) -> bool {
+        self.skip_ticket_current(token, grant, ticket, now)
+            && now.checked_duration_since(ticket.queued_at).is_some_and(|age| age <= FRESH)
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn reject_skip_preflight(&mut self, token: u64, grant: &Grant, ticket: PendingTransport, now: Instant) -> bool {
+        // This is a refusal, not a confirmation or a new command. It may
+        // happen after the queued deadline, but never under an expired grant.
+        if !self.skip_ticket_current(token, grant, ticket, now) {
+            return false;
+        }
+        self.view = None;
+        self.rejected_skip = Some((ticket, now));
+        true
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn worker_readback(&mut self, token: u64, grant: &Grant, view: Option<Snapshot>, seen: Instant) -> bool {
+        if self.token != token || &self.grant != grant {
+            return false;
+        }
+        if let Some((ticket, rejected_at)) = self.rejected_skip {
+            if self.pending != Some(ticket)
+                || !seen.checked_duration_since(self.grant_seen_at).is_some_and(|age| age <= FRESH)
+            {
+                return false;
+            }
+            // No timeout, old cached snapshot or absent readback releases
+            // the failed skip. The old player must prove its own current state.
+            if !view.as_ref().is_some_and(|v| v.app_id == grant.app_id
+                && v.generation == ticket.generation && seen > rejected_at)
+            {
+                self.view = None;
+                return true;
+            }
+            self.rejected_skip = None;
+            self.pending = None;
+        }
+        self.view = view.map(|view| (view, seen));
+        if self.pending.is_some_and(|pending| {
+            self.view.as_ref().is_some_and(|(view, at)| pending.is_confirmed(view, *at))
+        }) {
+            self.pending = None;
+        }
         true
     }
 }
@@ -681,6 +745,107 @@ mod tests {
             assert_eq!(active.published_view(deadline), Some(&view)); // Still unpaused/paused, respectively.
             assert!(active.pending.is_none());
         }
+    }
+
+    #[test]
+    fn w52_refused_skip_releases_only_original_new_readback_and_never_confirms_switch() {
+        let grant = Grant {
+            owner: 1, epoch: 2, catalog_turn: 3, app_id: 4,
+            root: "synthetic".into(), installed: (1, None, None),
+        };
+        for action in [Transport::Previous, Transport::Next] {
+            for paused in [false, true] {
+                let mut active = Active::new(grant.clone(), 5);
+                let start = active.grant_seen_at;
+                let view = Snapshot {
+                    app_id: 4, title: "Fixture".into(), paused,
+                    can_previous: true, can_next: true, generation: 6,
+                };
+                active.view = Some((view.clone(), start));
+                active.pending = Some(PendingTransport {
+                    generation: 6, action, queued_at: start, started_at: None,
+                });
+                assert!(active.begin_pending(6, action, start));
+                let ticket = active.pending.unwrap();
+                let expiry = start + FRESH + Duration::from_millis(1);
+                active.grant_seen_at = expiry; // UI grant can refresh; the press cannot.
+                assert!(!active.skip_preflight_current(5, &grant, ticket, expiry));
+                assert!(active.reject_skip_preflight(5, &grant, ticket, expiry));
+                assert!(!active.reject_skip_preflight(5, &grant, ticket, expiry));
+                assert!(active.published_view(expiry).is_none());
+                assert!(active.worker_readback(5, &grant, Some(view.clone()), expiry));
+                assert!(active.published_view(expiry).is_none()); // Not a new poll.
+                let later = expiry + Duration::from_millis(1);
+                assert!(active.worker_readback(5, &grant, None, later));
+                assert!(active.published_view(later).is_none());
+                assert!(active.worker_readback(5, &grant, Some(Snapshot {
+                    generation: 7, ..view.clone()
+                }), later));
+                assert!(active.published_view(later).is_none());
+                assert!(!active.worker_readback(7, &grant, Some(view.clone()), later));
+                assert!(!active.worker_readback(5, &Grant { epoch: 9, ..grant.clone() }, Some(view.clone()), later));
+                assert_eq!(active.pending, Some(ticket));
+                assert!(active.worker_readback(5, &grant, Some(view.clone()), later));
+                assert_eq!(active.published_view(later), Some(&view));
+                assert!(active.pending.is_none());
+                assert!(active.rejected_skip.is_none());
+                assert!(!ticket.is_confirmed(&view, later));
+                assert!(!active.skip_ticket_current(5, &grant, ticket, later));
+                // Same-generation actions may enter only after that actual readback.
+                assert!(admitted(active.published_view(later).unwrap(), 6, action));
+            }
+        }
+    }
+
+    #[test]
+    fn w52_skip_handoff_checks_original_ticket_and_grant_not_new_poll_deadline() {
+        let grant = Grant {
+            owner: 1, epoch: 2, catalog_turn: 3, app_id: 4,
+            root: "synthetic".into(), installed: (1, None, None),
+        };
+        let mut active = Active::new(grant.clone(), 5);
+        let start = active.grant_seen_at;
+        active.view = Some((Snapshot {
+            app_id: 4, title: "Fixture".into(), paused: false, can_previous: true,
+            can_next: true, generation: 6,
+        }, start));
+        active.pending = Some(PendingTransport {
+            generation: 6, action: Transport::Next, queued_at: start, started_at: None,
+        });
+        assert!(active.begin_pending(6, Transport::Next, start));
+        let ticket = active.pending.unwrap();
+        assert!(active.skip_preflight_current(5, &grant, ticket, start + FRESH));
+        assert!(!active.skip_preflight_current(9, &grant, ticket, start));
+        for wrong in [
+            Grant { owner: 9, ..grant.clone() },
+            Grant { catalog_turn: 9, ..grant.clone() },
+            Grant { root: "other".into(), ..grant.clone() },
+        ] {
+            assert!(!active.skip_preflight_current(5, &wrong, ticket, start));
+            assert!(!active.reject_skip_preflight(5, &wrong, ticket, start));
+        }
+        for wrong in [
+            PendingTransport { generation: 7, ..ticket },
+            PendingTransport { action: Transport::Previous, ..ticket },
+            PendingTransport { queued_at: start + Duration::from_nanos(1), ..ticket },
+        ] {
+            assert!(!active.skip_preflight_current(5, &grant, wrong, start + FRESH));
+            assert!(!active.reject_skip_preflight(5, &grant, wrong, start));
+        }
+        let later = start + FRESH + Duration::from_millis(1);
+        assert!(!active.reject_skip_preflight(5, &grant, ticket, later)); // Grant stale.
+        active.grant_seen_at = later;
+        assert!(!active.skip_preflight_current(5, &grant, ticket, later));
+        assert!(active.skip_ticket_current(5, &grant, ticket, later)); // Already admitted cold readback.
+        // Failure after real handoff must not use the preflight-only refusal entry.
+        let next = Snapshot {
+            app_id: 4, title: "Fixture next".into(), paused: false,
+            can_previous: true, can_next: false, generation: 7,
+        };
+        assert!(active.worker_readback(5, &grant, Some(next.clone()), later));
+        assert_eq!(active.published_view(later), Some(&next));
+        assert!(active.pending.is_none());
+        assert!(!active.reject_skip_preflight(5, &grant, ticket, later));
     }
 
     #[test]
