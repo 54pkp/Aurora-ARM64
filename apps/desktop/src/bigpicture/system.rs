@@ -17,7 +17,12 @@ mod controls;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 mod telemetry;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-pub use controls::{Backlight, Output, RadioError, RadioState, SystemMonitor};
+pub use controls::{Backlight, Output, RadioState, SystemMonitor};
+// Radio outcomes are pure data: portable QAM tests do not need the device worker.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+mod radio_error;
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub use radio_error::RadioError;
 // QAM reads the existing snapshot type; keep the controls implementation
 // private instead of exposing all of its device-control entry points.
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
