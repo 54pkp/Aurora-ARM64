@@ -911,11 +911,51 @@ impl RemoteKey {
                 .contains(&(session.server_ip.swap_bytes(), port))
     }
 
+    fn same_generation(&self, peer: &Self) -> bool {
+        self.ufrag == peer.ufrag && self.fingerprint == peer.fingerprint
+    }
+
     fn same_transport(&self, peer: &Self, session: Session) -> bool {
-        self.ufrag == peer.ufrag
-            && self.fingerprint == peer.fingerprint
+        self.same_generation(peer)
             && self.contains_server(session)
             && peer.contains_server(session)
+    }
+}
+
+// Remote updates can precede either the authenticated SDP answer or the
+// SessionConnected notice. Store only bounded parsed projection + transport
+// key, never raw SDP/ICE password; it cannot authorize an engine or a roster.
+const MAX_EARLY_REMOTE_UPDATES: usize = 16;
+const MAX_EARLY_REMOTE_DESCRIPTION_BYTES: usize = 64 * 1024;
+const MAX_EARLY_REMOTE_STREAMS: usize = 1024;
+const MAX_EARLY_REMOTE_ENDPOINTS: usize = 64;
+const MAX_EARLY_REMOTE_KEY_BYTES: usize = 512;
+
+#[derive(PartialEq, Eq)]
+struct RemoteUpdate {
+    key: RemoteKey,
+    kind: String,
+    version: u64,
+    streams: Vec<(u32, u32)>,
+}
+
+impl RemoteUpdate {
+    fn parse(raw: &str, version: u64, streams: Vec<(u32, u32)>, unconfirmed: bool) -> Option<Self> {
+        // Bound the temporary pre-confirmation parse as well as its retained
+        // projections. The established live notification path is unchanged.
+        if unconfirmed && (raw.len() > MAX_EARLY_REMOTE_DESCRIPTION_BYTES
+            || streams.len() > MAX_EARLY_REMOTE_STREAMS) { return None; }
+        let description = Description::from_json(raw).ok()?;
+        if !matches!(description.kind.as_str(), "offer" | "answer") { return None; }
+        let key = RemoteKey::from_description(&description)?;
+        Some(Self { key, kind: description.kind, version, streams })
+    }
+
+    fn bounded(&self) -> bool {
+        self.key.ufrag.len() <= MAX_EARLY_REMOTE_KEY_BYTES
+            && self.key.fingerprint.len() <= MAX_EARLY_REMOTE_KEY_BYTES
+            && self.key.endpoints.len() <= MAX_EARLY_REMOTE_ENDPOINTS
+            && self.streams.len() <= MAX_EARLY_REMOTE_STREAMS
     }
 }
 
@@ -924,11 +964,72 @@ struct Transport {
     ssrc: u32,
     remote: Option<RemoteKey>,
     early: Option<Session>,
+    pending_remote: VecDeque<RemoteUpdate>,
+    early_remote_retired: bool,
     confirmed: Option<Session>,
     engine_connected: bool,
 }
 
 impl Transport {
+    fn bind_answer(&mut self, key: RemoteKey) {
+        // A previously queued unbound/stale update cannot take the place of
+        // an answer's actual ICE generation. Do not decide by version until
+        // the selected server endpoint is independently confirmed.
+        self.pending_remote.retain(|update| key.same_generation(&update.key));
+        self.remote = Some(key);
+    }
+
+    fn queue_remote(&mut self, update: RemoteUpdate) {
+        if self.confirmed.is_some() || self.early_remote_retired
+            || self.remote.as_ref().is_some_and(|key| !key.same_generation(&update.key))
+            || self.pending_remote.contains(&update) {
+            return;
+        }
+        if !update.bounded() || self.pending_remote.len() >= MAX_EARLY_REMOTE_UPDATES {
+            // A newer complete roster might have been lost at the cap.
+            // Fail closed for this temporary window rather than replay a
+            // known-incomplete prefix or evict a candidate using unbound keys.
+            self.retire_early_remote();
+            return;
+        }
+        // Keep arrival order; never select an unbound high version.
+        // Exact retransmissions before any ACK need only one replay.
+        self.pending_remote.push_back(update);
+    }
+
+    fn retire_early_remote(&mut self) {
+        if self.confirmed.is_none() {
+            self.pending_remote.clear();
+            // A previously received version must not be replayed after an
+            // intervening real leave/loss or be reminted by a retransmit
+            // before confirmation. Resume only the ordinary live path.
+            self.early_remote_retired = true;
+        }
+    }
+
+    fn take_confirmed_remote(&mut self, call: VoiceCallScope) -> VecDeque<RemoteUpdate> {
+        if self.scope != call || self.confirmed.is_none() || self.remote.is_none() {
+            return VecDeque::new();
+        }
+        std::mem::take(&mut self.pending_remote)
+    }
+
+    fn verified_remote_notice(&self, call: VoiceCallScope, update: RemoteUpdate) -> Option<Notice> {
+        if self.scope != call { return None; }
+        let (Some(remote), Some(connected)) = (&self.remote, self.confirmed) else { return None };
+        if !matches!(update.kind.as_str(), "offer" | "answer")
+            || !remote.same_transport(&update.key, connected) {
+            return None;
+        }
+        Some(Notice::Remote {
+            kind: update.kind,
+            version: update.version,
+            streams: update.streams.into_iter().filter(|(ssrc, account)| {
+                *ssrc != 0 && *account != 0 && *ssrc != self.ssrc
+            }).collect(),
+        })
+    }
+
     fn session_notice(&mut self, n: Session) -> Option<Session> {
         if self.confirmed.is_some()
             || n.ssrc == 0
@@ -1951,8 +2052,7 @@ impl Runner {
         if answer.kind != "answer" {
             return Err("Unexpected Steam voice description".into());
         }
-        t.remote =
-            Some(RemoteKey::from_description(&answer).ok_or("Unidentified Steam voice endpoint")?);
+        let remote = RemoteKey::from_description(&answer).ok_or("Unidentified Steam voice endpoint")?;
         link.apply_answer(&answer)?;
         let config = EngineConfig {
             input: machine.settings.input.clone(),
@@ -2000,12 +2100,16 @@ impl Runner {
                 return Err("Voice room membership changed".into());
             }
         }
+        // Only a successful setup pins the answer. Do not mark confirmed
+        // before the reducer receives SessionConnected: another queued wire
+        // offer could otherwise be reduced without a session to acknowledge.
+        t.bind_answer(remote);
         if let Some(early) = t.early.take()
-            && let Some(session) = t.session_notice(early)
+            && t.remote.as_ref().is_some_and(|remote| remote.contains_server(early))
         {
             let _ = tx.send(Msg::ForCall(
                 call,
-                Input::Notice(Notice::SessionConnected(session)),
+                Input::Notice(Notice::SessionConnected(early)),
             ));
         }
         Ok(())
@@ -2338,6 +2442,8 @@ impl Runner {
                         ssrc: link.ssrc(),
                         remote: None,
                         early: None,
+                        pending_remote: VecDeque::new(),
+                        early_remote_retired: false,
                         confirmed: None,
                         engine_connected: false,
                     });
@@ -2801,15 +2907,17 @@ impl Runner {
             if device.pending.as_ref().is_some_and(|(ticket, _)| *ticket == receipt.ticket) {
                 device.pending = None;
             }
-            if device.receipt.as_ref().is_none_or(|old| old.ticket.request <= receipt.ticket.request) {
+            if device.receipt.as_ref().is_none_or(|old| old.ticket.session != receipt.ticket.session
+                || old.ticket.request <= receipt.ticket.request) {
                 device.receipt = Some(receipt.clone());
             }
         }
-        // A worker reply may arrive after a later settings operation. It can
-        // settle its own field but cannot replace the newer visible receipt.
-        if matches!(&receipt.change, VoiceSettingsChange::PersonGain { .. } | VoiceSettingsChange::PersonMute { .. })
-            && readback.receipt.as_ref().is_some_and(|newer|
-                newer.ticket.session == receipt.ticket.session && newer.ticket.request > receipt.ticket.request) {
+        // A worker reply may arrive after a later settings operation. First
+        // settle its own endpoint readback, but *every* field (including
+        // device and processing edits) must preserve the newer public receipt
+        // within this authenticated session. Request IDs are session-scoped.
+        if readback.receipt.as_ref().is_some_and(|newer|
+            newer.ticket.session == receipt.ticket.session && newer.ticket.request > receipt.ticket.request) {
             return;
         }
         readback.receipt = Some(receipt);
@@ -3137,6 +3245,43 @@ impl Runner {
         }
     }
 
+    // Both ordinary wire updates and delayed updates use this exact original
+    // transport check and reducer/ACK path. Never manufacture a scoped notice
+    // from a pending key alone; recheck the selected server on every replay.
+    fn apply_remote_update(&mut self, machine: &mut Machine, call: VoiceCallScope, update: RemoteUpdate) {
+        if !self.is_current(machine, call.session) || machine.call_scope() != Some(call) {
+            return;
+        }
+        let Some(notice) = self.transport.as_ref()
+            .and_then(|transport| transport.verified_remote_notice(call, update)) else { return };
+        let actions = machine.handle_call(call, Input::Notice(notice));
+        self.actions(actions, machine);
+    }
+
+    fn accept_session_connected(&mut self, machine: &mut Machine, call: VoiceCallScope, candidate: Session) {
+        if !self.is_current(machine, call.session) || machine.call_scope() != Some(call) {
+            return;
+        }
+        let Some(confirmed) = self.transport.as_mut().filter(|transport| transport.scope == call)
+            .and_then(|transport| transport.session_notice(candidate)) else { return };
+        // Preserve the existing join/report dispatch: reducer establishes the
+        // actual connected session first, then pending offers may ACK through
+        // the same handler as an on-time notification.
+        let actions = machine.handle_call(call, Input::Notice(Notice::SessionConnected(confirmed)));
+        self.actions(actions, machine);
+        if !self.is_current(machine, call.session) || machine.call_scope() != Some(call) {
+            return;
+        }
+        let updates = self.transport.as_mut()
+            .map(|transport| transport.take_confirmed_remote(call)).unwrap_or_default();
+        for update in updates {
+            // The actor normally rechecks the room lease before each wire
+            // notice. Give each delayed delivery that same fence as well.
+            self.end_unauthorized_room(machine);
+            self.apply_remote_update(machine, call, update);
+        }
+    }
+
     fn notice(&mut self, machine: &mut Machine, session: VoiceSessionScope, notice: Wire) {
         let call = machine.call_scope();
         let notice = match notice {
@@ -3145,47 +3290,26 @@ impl Runner {
                 version,
                 streams,
             } => {
-                let Some(t) = self.transport.as_ref().filter(|t| Some(t.scope) == call) else {
-                    return;
-                };
-                let (Some(remote), Some(connected)) = (&t.remote, t.confirmed) else {
-                    return;
-                };
-                let Ok(description) = Description::from_json(&description) else {
-                    return;
-                };
-                let Some(update) = RemoteKey::from_description(&description) else {
-                    return;
-                };
-                if !matches!(description.kind.as_str(), "offer" | "answer")
-                    || !remote.same_transport(&update, connected)
-                {
+                let Some(t) = self.transport.as_mut().filter(|t|
+                    Some(t.scope) == call && t.scope.session == session) else { return };
+                let unconfirmed = t.confirmed.is_none();
+                if unconfirmed && (description.len() > MAX_EARLY_REMOTE_DESCRIPTION_BYTES
+                    || streams.len() > MAX_EARLY_REMOTE_STREAMS) {
+                    t.retire_early_remote();
                     return;
                 }
-                let actions = machine.handle_call(
-                    t.scope,
-                    Input::Notice(Notice::Remote {
-                        kind: description.kind,
-                        version,
-                        streams: streams
-                            .into_iter()
-                            .filter(|(ssrc, account)| {
-                                *ssrc != 0 && *account != 0 && *ssrc != t.ssrc
-                            })
-                            .collect(),
-                    }),
-                );
-                self.actions(actions, machine);
+                let Some(update) = RemoteUpdate::parse(&description, version, streams, unconfirmed) else { return };
+                if unconfirmed {
+                    t.queue_remote(update);
+                } else {
+                    let scope = t.scope;
+                    self.apply_remote_update(machine, scope, update);
+                }
                 return;
             }
             Wire::Call(Notice::SessionConnected(candidate)) => {
-                let Some(t) = self.transport.as_mut().filter(|t| Some(t.scope) == call) else {
-                    return;
-                };
-                if let Some(confirmed) = t.session_notice(candidate) {
-                    let actions = machine
-                        .handle_call(t.scope, Input::Notice(Notice::SessionConnected(confirmed)));
-                    self.actions(actions, machine);
+                if let Some(call) = call.filter(|call| call.session == session) {
+                    self.accept_session_connected(machine, call, candidate);
                 }
                 return;
             }
@@ -3224,6 +3348,18 @@ impl Runner {
             Wire::Call(Notice::UserLeft { voice_chat, user }) if user == session.account => {
                 let Some(ended) = self.terminal_chat_notice(voice_chat) else { return };
                 ended
+            }
+            Wire::Call(Notice::UserLeft { voice_chat, user }) => {
+                // A reducer leave fence for the exact current chat must not
+                // be cleared by a description seen *before* that leave.
+                // Don't rewrite a roster (which might hide an SSRC conflict);
+                // retire only its unconfirmed replay window.
+                if user != 0 && self.voice_chat == Some(voice_chat)
+                    && let Some(t) = self.transport.as_mut().filter(|t| Some(t.scope) == call
+                        && t.scope.session == session) {
+                    t.retire_early_remote();
+                }
+                Notice::UserLeft { voice_chat, user }
             }
             Wire::Call(notice) => notice,
         };
@@ -3285,6 +3421,13 @@ impl Runner {
         if !self.is_current(machine, call.session) || machine.call_scope() != Some(call) {
             return;
         }
+        // The early SessionConnected queued by start_engine is still only a
+        // candidate. Validate and reduce it here in the same confirmed path
+        // as the direct wire notice; stale or duplicate candidates do nothing.
+        if let Input::Notice(Notice::SessionConnected(candidate)) = &input {
+            self.accept_session_connected(machine, call, *candidate);
+            return;
+        }
         // A successful setup/report reply queued just before the connection
         // closed is not evidence of a live call when the actor consumes it.
         if matches!(&input, Input::Reply(Reply::Offer(Ok(_)) | Reply::Reported(Ok(()))))
@@ -3311,6 +3454,9 @@ impl Runner {
                 }
             }
             Input::Engine(voice::EngineEvent::MediaLost) => {
+                if let Some(t) = self.transport.as_mut().filter(|t| t.scope == call) {
+                    t.retire_early_remote();
+                }
                 self.capture.revoke(|scope| scope == call);
                 self.capture_ticket = None;
                 self.clear_input_capture(machine);
@@ -3883,13 +4029,31 @@ mod tests {
         let session = VoiceSessionScope { account: 1, epoch: 2 };
         let (mut machine, call) = w52_synthetic_voice_room(session);
         let newer = VoiceSettingsTicket { session, call: Some(call), request: 12, revision: 3 };
-        let mut receipt = VoiceSettingsReceipt { ticket: newer, change: VoiceSettingsChange::OutputGain(0.0),
+        let newest = VoiceSettingsReceipt { ticket: newer, change: VoiceSettingsChange::PushToTalk(true),
             outcome: VoiceSettingsOutcome::Applied };
-        Runner::remember_settings_receipt(&mut machine, receipt.clone());
-        receipt.ticket.request -= 1;
-        receipt.change = VoiceSettingsChange::PersonMute { who: 12, stream_revision: 2, muted: true };
-        Runner::remember_settings_receipt(&mut machine, receipt);
-        assert_eq!(machine.settings.readback.receipt.unwrap().ticket, newer);
+        Runner::remember_settings_receipt(&mut machine, newest.clone());
+        let old = VoiceSettingsTicket { request: 11, ..newer };
+        for change in [
+            VoiceSettingsChange::PersonMute { who: 12, stream_revision: 2, muted: true },
+            VoiceSettingsChange::PersonGain { who: 12, stream_revision: 2, gain: 0.5 },
+            VoiceSettingsChange::Input(Some("fixture-mic".into())),
+            VoiceSettingsChange::Output(Some("fixture-speaker".into())),
+            VoiceSettingsChange::NoiseGate { level: model::voice::VoiceGateLevel::Medium, capture: Some(6) },
+            VoiceSettingsChange::AutoGain { enabled: false, capture: Some(6) },
+        ] {
+            for outcome in [VoiceSettingsOutcome::Applied, VoiceSettingsOutcome::Unavailable, VoiceSettingsOutcome::Stale] {
+                Runner::remember_settings_receipt(&mut machine, VoiceSettingsReceipt {
+                    ticket: old, change: change.clone(), outcome,
+                });
+                assert_eq!(machine.settings.readback.receipt.as_ref(), Some(&newest));
+            }
+        }
+        // A later operation still publishes normally; this is not a gate on
+        // accepting/workers completing their own independent settings fields.
+        let later = VoiceSettingsReceipt { ticket: VoiceSettingsTicket { request: 13, ..newer },
+            change: VoiceSettingsChange::OutputGain(0.0), outcome: VoiceSettingsOutcome::Applied };
+        Runner::remember_settings_receipt(&mut machine, later.clone());
+        assert_eq!(machine.settings.readback.receipt.as_ref(), Some(&later));
     }
 
     #[test]
@@ -4825,16 +4989,34 @@ mod tests {
         m.settings.readback.output_device.verified_route = Some((call, "a".into()));
         m.settings.readback.output_device.pending = Some((ticket(1), Some("b".into())));
         m.settings.readback.input_device.pending = Some((ticket(2), Some("c".into())));
+        let newer = VoiceSettingsReceipt { ticket: ticket(12), change: VoiceSettingsChange::PushToTalk(true),
+            outcome: VoiceSettingsOutcome::Applied };
+        Runner::remember_settings_receipt(&mut m, newer.clone());
         Runner::remember_settings_receipt(&mut m, VoiceSettingsReceipt { ticket: ticket(1),
             change: VoiceSettingsChange::Output(Some("b".into())), outcome: VoiceSettingsOutcome::Unavailable });
         assert_eq!(m.settings.output.as_deref(), Some("a"));
         assert!(m.settings.readback.output_device.pending.is_none());
         assert_eq!(m.settings.readback.output_device.verified_route, Some((call, "a".into())));
         assert_eq!(m.settings.readback.input_device.pending.as_ref().map(|(ticket, _)| ticket.request), Some(2));
+        assert_eq!(m.settings.readback.receipt.as_ref(), Some(&newer), "slow output cannot hide settled PTT");
         Runner::remember_settings_receipt(&mut m, VoiceSettingsReceipt { ticket: ticket(2),
             change: VoiceSettingsChange::Input(Some("c".into())), outcome: VoiceSettingsOutcome::Applied });
         assert_eq!(m.settings.readback.output_device.receipt.as_ref().map(|r| r.outcome),
             Some(VoiceSettingsOutcome::Unavailable));
+        assert!(m.settings.readback.input_device.pending.is_none());
+        assert_eq!(m.settings.readback.input_device.receipt.as_ref().map(|r| r.ticket), Some(ticket(2)));
+        assert_eq!(m.settings.readback.receipt.as_ref(), Some(&newer));
+        // Another slow response must not retire a replacement pending route
+        // or overwrite the newer per-direction and public receipts.
+        let next = VoiceSettingsReceipt { ticket: ticket(13), change: VoiceSettingsChange::Output(Some("d".into())),
+            outcome: VoiceSettingsOutcome::Applied };
+        Runner::remember_settings_receipt(&mut m, next.clone());
+        m.settings.readback.output_device.pending = Some((ticket(14), Some("e".into())));
+        Runner::remember_settings_receipt(&mut m, VoiceSettingsReceipt { ticket: ticket(1),
+            change: VoiceSettingsChange::Output(Some("b".into())), outcome: VoiceSettingsOutcome::Unavailable });
+        assert_eq!(m.settings.readback.output_device.pending.as_ref().map(|(t, _)| *t), Some(ticket(14)));
+        assert_eq!(m.settings.readback.output_device.receipt.as_ref(), Some(&next));
+        assert_eq!(m.settings.readback.receipt.as_ref(), Some(&next));
     }
 
     #[test]
@@ -5179,9 +5361,185 @@ mod tests {
             ssrc: 99,
             remote: None,
             early: None,
+            pending_remote: VecDeque::new(),
+            early_remote_retired: false,
             confirmed: None,
             engine_connected: false,
         }
+    }
+
+    // Synthetic SDP only; these fixtures never construct a Link or Engine,
+    // execute a reducer action, contact Steam or open an audio device.
+    fn early_remote_fixture(ufrag: &str, port: u16, kind: &str, version: u64, streams: Vec<(u32, u32)>)
+        -> RemoteUpdate {
+        let fingerprint = ["AB"; 32].join(":");
+        let sdp = format!("v=0\r\nm=audio {port} UDP/TLS/RTP/SAVPF 111\r\na=ice-ufrag:{ufrag}\r\na=ice-pwd:fixture-only\r\na=fingerprint:sha-256 {fingerprint}\r\na=setup:passive\r\na=candidate:1 1 udp 2130706431 192.0.2.12 {port} typ host\r\na=rtpmap:111 opus/48000/2\r\n");
+        let raw = serde_json::json!({"type": kind, "sdp": sdp}).to_string();
+        RemoteUpdate::parse(&raw, version, streams, true).expect("synthetic remote description")
+    }
+
+    fn early_remote_session(t: &Transport) -> Session {
+        let ip = u32::from(Ipv4Addr::new(192, 0, 2, 12));
+        Session { ssrc: t.ssrc, client_ip: ip, client_port: 32000,
+            server_ip: ip, server_port: 2000 }
+    }
+
+    #[test]
+    fn w52_remote_description_order_before_answer_and_connection_keeps_roster_and_ack() {
+        let owner = VoiceSessionScope { account: model::account_to_steam_id(1), epoch: 9 };
+        let mut machine = Machine::new(owner.account, VoiceSettings::default());
+        machine.bind_session(owner);
+        machine.handle_session(owner, Input::Op(VoiceOp::JoinRoom { group: 10, room: 3 }));
+        let call = machine.call_scope().unwrap();
+        let mut t = room_generation();
+        t.scope = call;
+        let n = early_remote_session(&t);
+        let streams = vec![(500, 2), (t.ssrc, 3), (0, 4), (600, 0)];
+        t.queue_remote(early_remote_fixture("pinned", 2000, "offer", 7, streams.clone()));
+        assert!(t.take_confirmed_remote(call).is_empty());
+        assert!(machine.receive_members().is_empty());
+        assert!(t.session_notice(n).is_none());
+        assert_eq!(t.early, Some(n));
+
+        // Actual answer arrives after both wire messages. No early marking of
+        // confirmed: the candidate goes through the connected handler next.
+        t.bind_answer(early_remote_fixture("pinned", 2000, "answer", 0, vec![]).key);
+        machine.handle_call(call, Input::Reply(Reply::Offer(Ok("fixture".into()))));
+        machine.handle_call(call, Input::Engine(voice::EngineEvent::Connected));
+        assert!(t.confirmed.is_none());
+        assert!(t.take_confirmed_remote(call).is_empty());
+        let candidate = t.early.take().unwrap();
+        let confirmed = t.session_notice(candidate).unwrap();
+        assert_eq!(machine.handle_call(call, Input::Notice(Notice::SessionConnected(confirmed))),
+            vec![Action::JoinRoom { group: 10, room: 3 }]);
+        let queued = t.take_confirmed_remote(call);
+        assert_eq!(queued.len(), 1);
+        let mut actions = Vec::new();
+        for update in queued {
+            let notice = t.verified_remote_notice(call, update).unwrap();
+            actions.extend(machine.handle_call(call, Input::Notice(notice)));
+        }
+        assert!(actions.contains(&Action::Acknowledge { version: 7, session: n }));
+        assert!(actions.contains(&Action::RefreshReceive));
+        // A roster alone is not admission, an engine grant or microphone consent.
+        assert!(machine.receive_members().is_empty());
+        machine.handle_call(call, Input::Reply(Reply::Joined(Ok(77))));
+        assert!(machine.handle_call(call, Input::Reply(Reply::Reported(Ok(()))))
+            .contains(&Action::RefreshReceive));
+        let members = machine.receive_members();
+        assert_eq!(members.len(), 1);
+        assert_eq!((members[0].who, members[0].ssrc), (model::account_to_steam_id(2), 500));
+        assert!(machine.muted() && !machine.microphone_authorized());
+        assert!(t.take_confirmed_remote(call).is_empty());
+        assert!(t.session_notice(n).is_none());
+    }
+
+    #[test]
+    fn w52_remote_description_order_duplicate_and_older_version_follow_original_reducer() {
+        let owner = VoiceSessionScope { account: model::account_to_steam_id(1), epoch: 9 };
+        let (mut machine, call) = w52_synthetic_voice_room(owner);
+        let mut t = room_generation();
+        t.scope = call;
+        // Use the same session as that fixture; key is synthetic and carries
+        // its exact server address so the real ACK remains equal to the fixture.
+        let n = Session { ssrc: 9, client_ip: 1, client_port: 2, server_ip: 3, server_port: 4 };
+        t.ssrc = n.ssrc;
+        let mk = |version, pairs| RemoteUpdate {
+            key: RemoteKey { ufrag: "synthetic".into(), fingerprint: "fixture".into(),
+                endpoints: [(n.server_ip, n.server_port as u16)].into() },
+            kind: "offer".into(), version, streams: pairs,
+        };
+        t.bind_answer(mk(0, vec![]).key);
+        t.queue_remote(mk(7, vec![(500, 2)]));
+        t.queue_remote(mk(7, vec![(500, 2)])); // exact early retransmission
+        t.queue_remote(mk(6, vec![(600, 3)])); // older version after new
+        t.queue_remote(mk(7, vec![(700, 3)])); // same version, changed body
+        assert_eq!(t.pending_remote.len(), 3);
+        assert_eq!(t.session_notice(n), Some(n));
+        let mut acks = Vec::new();
+        for update in t.take_confirmed_remote(call) {
+            let notice = t.verified_remote_notice(call, update).unwrap();
+            acks.extend(machine.handle_call(call, Input::Notice(notice)).into_iter()
+                .filter(|action| matches!(action, Action::Acknowledge { .. })));
+        }
+        assert_eq!(acks, vec![Action::Acknowledge { version: 7, session: n }; 2]);
+        assert_eq!(machine.receive_members().iter().map(|r| r.ssrc).collect::<Vec<_>>(), vec![500]);
+        // An established live retransmission still gets its original ACK,
+        // never another roster mutation.
+        let retry = t.verified_remote_notice(call, mk(7, vec![(777, 3)])).unwrap();
+        assert_eq!(machine.handle_call(call, Input::Notice(retry)),
+            vec![Action::Acknowledge { version: 7, session: n }]);
+        assert_eq!(machine.receive_members().iter().map(|r| r.ssrc).collect::<Vec<_>>(), vec![500]);
+    }
+
+    #[test]
+    fn w52_remote_description_order_rechecks_generation_endpoint_capacity_and_old_scope() {
+        let mut t = room_generation();
+        let call = t.scope;
+        let n = early_remote_session(&t);
+        t.queue_remote(early_remote_fixture("stale", 2000, "offer", 999, vec![(999, 2)]));
+        t.queue_remote(early_remote_fixture("pinned", 2010, "offer", 998, vec![(998, 2)]));
+        t.queue_remote(early_remote_fixture("pinned", 2000, "offer", 1, vec![(500, 2)]));
+        t.bind_answer(early_remote_fixture("pinned", 2000, "answer", 0, vec![]).key);
+        assert_eq!(t.pending_remote.len(), 2, "old ICE generation cannot occupy the pinned queue");
+        assert!(t.session_notice(Session { ssrc: n.ssrc + 1, ..n }).is_none());
+        assert!(t.session_notice(Session { server_port: 2010, ..n }).is_none());
+        assert!(t.take_confirmed_remote(call).is_empty());
+        assert_eq!(t.session_notice(n), Some(n));
+        let old = VoiceCallScope { generation: call.generation - 1, ..call };
+        let reauth = VoiceCallScope { session: VoiceSessionScope { epoch: call.session.epoch + 1, ..call.session }, ..call };
+        assert!(t.take_confirmed_remote(old).is_empty() && t.take_confirmed_remote(reauth).is_empty());
+        let accepted: Vec<_> = t.take_confirmed_remote(call).into_iter()
+            .filter_map(|u| t.verified_remote_notice(call, u)).collect();
+        assert!(matches!(accepted.as_slice(), [Notice::Remote { version: 1, .. }]));
+        assert!(t.take_confirmed_remote(call).is_empty());
+        assert!(t.verified_remote_notice(reauth, early_remote_fixture("pinned", 2000, "offer", 2, vec![])).is_none());
+
+        let mut fresh = room_generation();
+        fresh.scope = reauth;
+        assert!(fresh.pending_remote.is_empty());
+        for version in 0..MAX_EARLY_REMOTE_UPDATES as u64 {
+            fresh.queue_remote(early_remote_fixture("pinned", 2000, "offer", version, vec![]));
+        }
+        assert_eq!(fresh.pending_remote.len(), MAX_EARLY_REMOTE_UPDATES);
+        assert_eq!(fresh.pending_remote.front().unwrap().version, 0);
+        fresh.queue_remote(early_remote_fixture("pinned", 2000, "offer", 0, vec![]));
+        assert_eq!(fresh.pending_remote.len(), MAX_EARLY_REMOTE_UPDATES, "duplicate is not overflow");
+        fresh.queue_remote(early_remote_fixture("pinned", 2000, "offer", MAX_EARLY_REMOTE_UPDATES as u64, vec![]));
+        assert!(fresh.pending_remote.is_empty() && fresh.early_remote_retired, "do not replay an incomplete prefix");
+        let oversized = "x".repeat(MAX_EARLY_REMOTE_DESCRIPTION_BYTES + 1);
+        assert!(RemoteUpdate::parse(&oversized, 0, vec![], true).is_none());
+        let mut too_many = early_remote_fixture("pinned", 2000, "offer", 0, vec![]);
+        too_many.streams = vec![(500, 2); MAX_EARLY_REMOTE_STREAMS + 1];
+        let mut empty = room_generation();
+        empty.queue_remote(too_many);
+        assert!(empty.pending_remote.is_empty() && empty.early_remote_retired);
+    }
+
+    #[test]
+    fn w52_remote_description_order_intervening_member_leave_retires_only_unconfirmed_replay() {
+        let owner = VoiceSessionScope { account: model::account_to_steam_id(1), epoch: 9 };
+        let (mut machine, call) = w52_synthetic_voice_room(owner);
+        let (mut runner, _rx, _) = offline_friend_runner(owner.epoch);
+        runner.voice_chat = Some(77);
+        let mut t = room_generation();
+        t.scope = call;
+        t.queue_remote(early_remote_fixture("pinned", 2000, "offer", 1, vec![(500, 2)]));
+        runner.transport = Some(t);
+        let peer = model::account_to_steam_id(2);
+        runner.notice(&mut machine, owner, Wire::Call(Notice::UserLeft { voice_chat: 78, user: peer }));
+        assert_eq!(runner.transport.as_ref().unwrap().pending_remote.len(), 1, "unrelated chat cannot clear");
+        runner.notice(&mut machine, owner, Wire::Call(Notice::UserLeft { voice_chat: 77, user: peer }));
+        let t = runner.transport.as_mut().unwrap();
+        assert!(t.pending_remote.is_empty() && t.early_remote_retired);
+        t.queue_remote(early_remote_fixture("pinned", 2000, "offer", 1, vec![(500, 2)]));
+        assert!(t.pending_remote.is_empty(), "a pre-confirm retransmission must not cross the leave fence");
+        t.bind_answer(early_remote_fixture("pinned", 2000, "answer", 0, vec![]).key);
+        let n = early_remote_session(t);
+        assert_eq!(t.session_notice(n), Some(n));
+        assert!(t.take_confirmed_remote(call).is_empty());
+        // Established notices use the unchanged current-transport validator.
+        assert!(t.verified_remote_notice(call, early_remote_fixture("pinned", 2000, "offer", 2, vec![])).is_some());
     }
 
     #[test]
