@@ -673,13 +673,23 @@ fn re5_header_layout_with_activity(
     // Preserve the real reason's minimum and the same last-resort compression
     // at extreme widths; the old stock geometry is unchanged with no reason.
     let status_space = (allocation_space - reason_floor).max(0.0);
-    let compression = ((status_space - status_minimum) / (status_ideal - status_minimum).max(0.001)).clamp(0.0, 1.0);
+    // A measured long clock gets the first portion of genuine surplus;
+    // clickable and passive floors remain untouched. At stock width the
+    // final widths are exactly the old ideal widths. Never reduce an
+    // otherwise fitting cluster for the connection reason (W50 contract).
+    let surplus = (status_space-status_minimum).max(0.0);
+    let long_clock = activity.clock_ink_width.filter(|w| w.is_finite() && *w + 20.0*nominal > 86.0*nominal);
+    let clock_extra = long_clock.map_or(0.0, |w|
+        ((w*0.65 + 12.0*nominal).min(desired[12])-floors[12]).max(0.0)).min(surplus);
+    let compression = ((surplus-clock_extra) / (status_ideal-status_minimum-clock_extra).max(0.001))
+        .clamp(0.0,1.0);
     let reduced = (allocation_space / minimum.max(0.001)).min(1.0);
     let reason_extra = (status_space - status_ideal).max(0.0).min(reason_desired - reason_floor);
     let reason_cell_width = (reason_floor + reason_extra) * reduced;
     let cells: [f32; 16] = std::array::from_fn(|i| {
         if !shown[i] { return 0.0; }
-        (floors[i] + (desired[i] - floors[i]) * compression) * reduced
+        let priority = if i == 12 { clock_extra } else { 0.0 };
+        (floors[i] + priority + (desired[i] - floors[i] - priority) * compression) * reduced
     });
     let css = nominal.min(cells[10] / widths[10]);
     let mut x = bar.right() - margin;
@@ -1145,6 +1155,18 @@ fn paint_top_bar_with_radio(
     home_marks: Option<(HomeTopMarks, bool)>,
     wifi: HeaderWifi,
 ) {
+    paint_top_bar_with_radio_and_full(p, layout, state, appearance, home_marks, wifi, false);
+}
+
+fn paint_top_bar_with_radio_and_full(
+    p: &Painter,
+    layout: &TopBarLayout,
+    state: &TopBarState<'_>,
+    appearance: impl Into<ChromeAppearance>,
+    home_marks: Option<(HomeTopMarks, bool)>,
+    wifi: HeaderWifi,
+    battery_full: bool,
+) {
     let appearance = appearance.into();
     let odin = appearance.page;
     if !primitives::rect_is_finite(layout.bar_rect) {
@@ -1309,20 +1331,20 @@ fn paint_top_bar_with_radio(
     }
 
     // 8. Optional Host Battery (25.5×22 CSS SVG, 0 wattage / 0 % text).
-    if let (Some(bat_rect), Some(pct)) = (layout.battery_rect, state.battery_percent)
+    if let (Some(bat_rect), Some(pct)) = (layout.battery_rect, state.battery_percent.filter(|pct|*pct<=100))
         && bat_rect.is_positive()
     {
         let p = p.with_clip_rect(bat_rect);
         if layout.live.is_some_and(|c| c.battery_text) {
             let icon_w = (30.0 * s).min(bat_rect.width() * 0.52);
             let icon = Rect::from_min_size(bat_rect.min, vec2(icon_w, bat_rect.height()));
-            paint_battery_indicator(&p.with_clip_rect(icon), icon, pct, state.battery_charging, s);
+            paint_battery_indicator_observed(&p.with_clip_rect(icon), icon, pct, state.battery_charging, battery_full, s);
             let inner = Rect::from_min_max(pos2(icon.right(), bat_rect.top()), bat_rect.max);
-            let text = format!("{}%", pct.min(100));
+            let text = format!("{pct}%");
             paint_complete_header_text(&p, inner, &text, w::font_medium(14.0 * s),
                 SpPalette::HIGH_EMPHASIS, false);
         } else {
-            paint_battery_indicator(&p, bat_rect, pct, state.battery_charging, s);
+            paint_battery_indicator_observed(&p, bat_rect, pct, state.battery_charging, battery_full, s);
         }
     }
 
@@ -1581,8 +1603,7 @@ fn paint_complete_header_text(
     for _ in 0..4 {
         if font.size < 1.0 || !font.size.is_finite() { return false; }
         let galley = p.layout_no_wrap(text.to_owned(), font.clone(), ink);
-        let logical = Rect::from_min_size(Pos2::ZERO, galley.size());
-        let bounds = if galley.mesh_bounds.is_positive() { logical.union(galley.mesh_bounds) } else { logical };
+        let bounds = primitives::chrome_galley_bounds(&galley);
         if bounds.width() <= cell.width() && bounds.height() <= cell.height() {
             let origin = if leading {
                 cell.left_center() - bounds.left_center().to_vec2()
@@ -1673,6 +1694,7 @@ fn paint_download_capsule(
     focused: bool,
     s: f32,
 ) {
+    if !primitives::rect_is_finite(rect) { return; }
     let r_sm = primitives::corner_radius(SpMetrics::RADIUS_SM * s);
     let (bg, fg) = if focused {
         (SpPalette::FOCUS_BG, SpPalette::FOCUS_INK)
@@ -1711,12 +1733,15 @@ fn paint_download_capsule(
             }
         }
     };
-    let Some((fraction, label)) = progress else {
+    // A phase can be real even when its latest totals are not. Do not
+    // clamp a malformed value into a convincing 0/100% or show its label.
+    let Some((fraction, label)) = progress.filter(|(fraction,label)|
+        fraction.is_finite() && (0.0..=1.0).contains(fraction) && !label.is_empty()) else {
         paint_complete_header_text(p, rect, icon, w::font(13.0 * s),
             if focused { fg } else { ink }, false);
         return;
     };
-    let frac = fraction.clamp(0.0, 1.0);
+    let frac = fraction;
     if !focused && frac > 0.005 {
         let fill_rect = Rect::from_min_size(rect.min, vec2(rect.width() * frac, rect.height()));
         p.with_clip_rect(fill_rect)
@@ -1840,7 +1865,8 @@ fn paint_recording_indicator(p: &Painter, rect: Rect, s: f32, state: HeaderRecor
 }
 
 fn paint_bluetooth_icon(p: &Painter, rect: Rect, s: f32, ink: Color32) {
-    let stroke = Stroke::new((1.5 * s).clamp(1.0, 2.5), ink);
+    let Some(s) = primitives::fit_chrome_unit(rect,s,vec2(16.0,20.0)) else {return;};
+    let stroke = Stroke::new((1.5*s).clamp(1.0,2.5).min(rect.width().min(rect.height())/8.0),ink);
     let cx = rect.center().x;
     let cy = rect.center().y;
     let top = rect.top() + 2.5 * s;
@@ -1865,18 +1891,22 @@ fn paint_status_wifi(p: &Painter, rect: Rect, signal: Option<u8>, s: f32) {
 }
 
 fn paint_header_wifi(p: &Painter, rect: Rect, wifi: HeaderWifi, s: f32) {
-    paint_status_wifi(p, rect, wifi.strength(), s);
-    if !matches!(wifi, HeaderWifi::Connected(None) | HeaderWifi::Connecting) || !rect.is_positive() {
+    if !primitives::rect_is_finite(rect) {return;}
+    if !matches!(wifi, HeaderWifi::Connected(None) | HeaderWifi::Connecting) {
+        paint_status_wifi(p,rect,wifi.strength(),s);
         return;
     }
-    // The dim fan means signal strength is unknown. A separate compact
-    // check indicates confirmed association without claiming even one bar;
-    // an open ring indicates a real connecting observation, never success.
-    let unit = s.min(rect.width() / 30.0).min(rect.height() / 24.0);
-    if !unit.is_finite() || unit <= 0.0 { return; }
-    let center = rect.center() + vec2(10.0 * unit, 4.0 * unit);
-    let p = p.with_clip_rect(rect.intersect(p.clip_rect()));
-    let stroke = Stroke::new((1.25 * unit).max(0.7), SpPalette::HIGH_EMPHASIS);
+    // The dim fan and distinct association/connecting mark own separate
+    // portions of the actual cell. They cannot overwrite each other when
+    // several real neighboring header statuses compress the cluster.
+    let split = rect.left()+rect.width()*0.69;
+    let fan=Rect::from_min_max(rect.min,pos2(split,rect.bottom()));
+    let marker=Rect::from_min_max(pos2(split,rect.top()),rect.max);
+    paint_status_wifi(&p.with_clip_rect(fan),fan,None,s);
+    let Some(unit)=primitives::fit_chrome_unit(marker,s,vec2(9.0,9.0)) else {return;};
+    let center=marker.center()+vec2(0.0,unit*1.0);
+    let p=p.with_clip_rect(marker.intersect(p.clip_rect()));
+    let stroke=Stroke::new((1.25*unit).min(marker.width().min(marker.height())/6.0),SpPalette::HIGH_EMPHASIS);
     if wifi == HeaderWifi::Connecting {
         p.circle_stroke(center, 2.8 * unit, Stroke::new(stroke.width, SpPalette::FIELD_LABEL));
     } else {
@@ -1889,7 +1919,8 @@ fn paint_odin_wifi_icon(p: &Painter, rect: Rect, strength: Option<u8>, s: f32) {
     // Measured SteamOS 18×18 CSS Wi-Fi quarter-circle fan (21×21px @ 1.42x):
     // flush bottom-left quarter-circle wedge + 3 concentric 90° arcs. Keep the
     // disconnect slash on Some(0) and never infer connectivity from the skin.
-    let span = (15.0 * s).min(rect.width().min(rect.height()) * 0.84);
+    let Some(s)=primitives::fit_chrome_unit(rect,s,vec2(18.0,18.0)) else {return;};
+    let span = (15.0*s).min(rect.width().min(rect.height())*0.84);
     let corner = rect.center() + vec2(-span * 0.49, span * 0.53);
     let known_strength = strength.map_or(0, |level| level.min(4));
     let ink = |level| if level <= known_strength {
@@ -1897,9 +1928,11 @@ fn paint_odin_wifi_icon(p: &Painter, rect: Rect, strength: Option<u8>, s: f32) {
     } else {
         SpPalette::GREYNEUTRAL_11.gamma_multiply(0.35)
     };
-    let sw = (2.10 * s).clamp(1.2, 3.3);
+    // With a very small cell a fixed pixel stroke/fill would clip an
+    // arc and misrepresent the measured strength.
+    let sw = (2.10*s).min(3.3);
     // Level 1: solid 90° quarter-circle wedge flush with the bottom-left corner.
-    let wedge_r = (span * 0.255).max(1.5);
+    let wedge_r = span*0.255;
     let mut wedge = egui::Mesh::default();
     let wedge_color = ink(1);
     wedge.colored_vertex(corner, wedge_color);
@@ -1932,7 +1965,14 @@ fn paint_odin_wifi_icon(p: &Painter, rect: Rect, strength: Option<u8>, s: f32) {
 }
 
 fn paint_battery_indicator(p: &Painter, rect: Rect, percent: u8, charging: bool, s: f32) {
-    let pct = percent.min(100);
+    paint_battery_indicator_observed(p, rect, percent, charging, false, s);
+}
+
+fn paint_battery_indicator_observed(
+    p: &Painter, rect: Rect, percent: u8, charging: bool, full: bool, s: f32,
+) {
+    if percent > 100 { return; } // a missing/inconsistent measurement is not full
+    let pct = percent;
     let fill_color = if charging {
         SpPalette::PLAY_GREEN
     } else if pct <= 10 {
@@ -1945,8 +1985,7 @@ fn paint_battery_indicator(p: &Painter, rect: Rect, percent: u8, charging: bool,
     // Measured SteamOS SVG: 25.5×22 CSS px (34×21px crisp sharp-corner white shell
     // + 3.5×7px right cap + 2px dark inner air gap at 1.42x). Solid `#59BF40` green
     // inner fill + crisp white charging lightning bolt; ZERO % or wattage text.
-    let u = s.min(rect.width() / 28.0).min(rect.height() / 16.5);
-    if u <= 0.0 { return; }
+    let Some(u)=primitives::fit_chrome_unit(rect,s,vec2(28.0,16.5)) else {return;};
     let center = rect.center();
     let body = Rect::from_center_size(center - vec2(1.40 * u, 0.0), vec2(23.7, 14.8) * u);
     let outline = if charging || pct > 20 {
@@ -1957,7 +1996,7 @@ fn paint_battery_indicator(p: &Painter, rect: Rect, percent: u8, charging: bool,
     p.rect_stroke(
         body,
         CornerRadius::ZERO,
-        Stroke::new((1.85 * u).max(1.0), outline),
+        Stroke::new((1.85*u).max(1.0).min(body.height()*0.20),outline),
         StrokeKind::Inside,
     );
     let cap = Rect::from_center_size(pos2(body.right() + 1.25 * u, center.y), vec2(2.5, 5.0) * u);
@@ -1970,6 +2009,12 @@ fn paint_battery_indicator(p: &Painter, rect: Rect, percent: u8, charging: bool,
     if charging {
         let q = |x, y| body.center() + vec2(x, y) * u;
         let ink = SpPalette::HIGH_EMPHASIS;
+        if full {
+            let pen = Stroke::new(1.8 * u, ink);
+            p.line_segment([q(-3.6, 0.0), q(-1.0, 2.6)], pen);
+            p.line_segment([q(-1.0, 2.6), q(3.8, -3.0)], pen);
+            return;
+        }
         let mut bolt = egui::Mesh::default();
         for xy in [(1.4, -4.2), (-2.9, 0.6), (-0.4, 0.6), (-1.4, 4.2), (2.9, -0.6), (0.4, -0.6)] {
             bolt.colored_vertex(q(xy.0, xy.1), ink);
@@ -2417,16 +2462,12 @@ fn paint_footer_chrome_with_text(
     // but not those margins. Measure the actual ink in that case as well.
     let half_item = (SpMetrics::FOOTER_GLYPH_HEIGHT * 0.5 + 5.0) * s;
     let fits_height = cy - half_item >= inner.top() && cy + half_item <= inner.bottom();
-    let scaled_label = |label: &str| {
-        ((text_factor > 1.0 || !fits_height) && !label.is_empty())
-            .then(|| p.layout_job(footer_label_job(label, s, text_factor.max(1.0))))
-    };
-    let label_galleys: Vec<_> = ordered.iter().map(|i| scaled_label(i.label)).collect();
+    let label_galleys: Vec<_> = ordered.iter().map(|i| (!i.label.is_empty())
+        .then(||p.layout_job(footer_label_job(i.label,s,text_factor.max(1.0))))).collect();
     let measures: Vec<_> = ordered.iter().zip(&label_galleys).map(|(i, galley)| {
-        let width = |label: &str| glyphs::measure_prompt_item_inset(
-            p, glyph_for(i), label, family, s, item_inset);
-        let min = width("");
-        let natural = galley.as_ref().map_or_else(|| width(i.label), |g| min + 8.0 * s + g.size().x);
+        let min = glyphs::measure_prompt_item_inset(p,glyph_for(i),"",family,s,item_inset);
+        let natural = galley.as_ref().map_or(min,|g|
+            min+8.0*s+primitives::chrome_galley_bounds(g).width());
         let face = matches!(glyph_for(i), SteamGlyph::FaceConfirm | SteamGlyph::FaceBack
             | SteamGlyph::KeyCap("Enter" | "Esc" | "Escape" | "Return"));
         (min, natural, face)
@@ -2439,7 +2480,9 @@ fn paint_footer_chrome_with_text(
         let cell = clipped.with_clip_rect(clipped.clip_rect().intersect(slot));
         let style = style_for(item);
         let glyph = glyph_for(item);
-        let (visual, legible) = if fits_height && galley.is_none() && natural <= slot.width()+0.01 {
+        let stock_label = text_factor <= 1.0 && galley.as_ref().is_none_or(|g|
+            Rect::from_min_size(Pos2::ZERO,g.size()).contains_rect(primitives::chrome_galley_bounds(g)));
+        let (visual, legible) = if fits_height && stock_label && natural <= slot.width()+0.01 {
             (glyphs::paint_prompt_item_inset(&cell,pos2(slot.left(),cy),glyph,item.label,family,style,s,item_inset), true)
         } else {
             let glyph_height = (SpMetrics::FOOTER_GLYPH_HEIGHT * s).min(slot.height());
@@ -2454,15 +2497,29 @@ fn paint_footer_chrome_with_text(
             } else if natural <= slot.width()+0.01 && galley.is_some() {
                 galley
             } else {
-                let mut job = footer_label_job(item.label, s, text_factor.max(1.0));
-                job.wrap.max_width = label_room;
-                job.wrap.max_rows = 1;
-                job.wrap.break_anywhere = true;
-                job.wrap.overflow_character = Some('…');
-                Some(cell.layout_job(job))
+                let mut job = footer_label_job(item.label,s,text_factor.max(1.0));
+                job.wrap.max_width=label_room;
+                job.wrap.max_rows=1;
+                job.wrap.break_anywhere=true;
+                job.wrap.overflow_character=Some('…');
+                let mut g=cell.layout_job(job.clone());
+                // Actual glyph ink can protrude from the line's logical
+                // width. Refit the contextual prefix without reducing the
+                // accessibility text size or inventing an active hit.
+                for _ in 0..2 {
+                    let excess=primitives::chrome_galley_bounds(&g).width()-label_room;
+                    if excess <= 0.01 {break;}
+                    job.wrap.max_width=(job.wrap.max_width-excess-0.01).max(0.0);
+                    g=cell.layout_job(job.clone());
+                }
+                Some(g)
             };
-            let label_rect = galley.as_ref().map(|g|
-                Align2::LEFT_CENTER.anchor_size(pos2(tx, cy), g.size()));
+            let label_pair=galley.as_ref().map(|g| {
+                let bounds=primitives::chrome_galley_bounds(g);
+                let origin=pos2(tx,cy)-bounds.left_center().to_vec2();
+                (origin,bounds.translate(origin.to_vec2()))
+            });
+            let label_rect=label_pair.map(|(_,bounds)|bounds);
             let ink = label_rect.map_or(gr, |r| gr.union(r));
             let visual = ink.expand2(vec2(item_inset * s, 5.0 * s)).intersect(slot);
             let clip = cell.clip_rect().expand(0.01);
@@ -2478,8 +2535,8 @@ fn paint_footer_chrome_with_text(
                     && label_rect.is_some_and(|r| r.is_positive() && clip.contains_rect(r))));
             if item.flashed { cell.rect_filled(visual, flash_radius, SpPalette::SURFACE_TRANSLUCENT_15); }
             glyphs::paint_glyph(&cell, gr, glyph, family, style, s);
-            if let (Some(g), Some(r)) = (galley, label_rect) {
-                cell.galley(r.min, g, SpPalette::HIGH_EMPHASIS);
+            if let (Some(g),Some((origin,_)))=(galley,label_pair) {
+                cell.galley(origin,g,SpPalette::HIGH_EMPHASIS);
             }
             (visual, legible)
         };
@@ -2568,11 +2625,24 @@ mod footer_flow {
         if n == 0 || !w.is_finite() || w <= 0.0 {
             return vec![];
         }
-        let gap = gap.max(0.0).min(w / (3.0 * n as f32));
-        let room = w - gap * n.saturating_sub(1) as f32;
-        let min_sum = measures.iter().map(|m| m.0).sum::<f32>();
-        let glyph_ratio = (room / min_sum.max(f32::EPSILON)).min(1.0);
-        let text_room = (room - min_sum).max(0.0);
+        if measures.iter().any(|&(min,natural,_)|!min.is_finite() || !natural.is_finite()
+            || min<=0.0 || natural<min) {return vec![];}
+        let stock_gap=gap.max(0.0).min(w/(3.0*n as f32));
+        let min_sum=measures.iter().map(|m|m.0).sum::<f32>();
+        let gap_count=n.saturating_sub(1) as f32;
+        let critical=measures.iter().filter(|m|m.2).map(|m| m.1-m.0).sum::<f32>();
+        let preferred=critical+measures.iter().filter(|m|!m.2)
+            .map(|m|(m.1-m.0).min(m.0*1.25)).sum::<f32>();
+        // Give up avoidable decorative gaps before shrinking real
+        // keycaps. Preserve measured stock geometry whenever it fits.
+        let gap=if gap_count>0.0 && min_sum+preferred+stock_gap*gap_count>w {
+            let glyph_gap=((w-min_sum)/gap_count).max(0.0);
+            let compact_gap=((w-min_sum-preferred)/gap_count).max(stock_gap*0.25);
+            stock_gap.min(compact_gap).min(glyph_gap)
+        } else {stock_gap};
+        let room=w-gap*gap_count;
+        let glyph_ratio=(room/min_sum.max(f32::EPSILON)).min(1.0);
+        let text_room=(room-min_sum).max(0.0);
         let portions = |min: f32, natural: f32| {
             let extra = (natural - min).max(0.0);
             let prefix = extra.min(min * 1.25);
@@ -2581,19 +2651,22 @@ mod footer_flow {
         let mut prefix_sum = 0.0;
         let mut priority_sum = 0.0;
         let mut other_sum = 0.0;
-        for &(min, natural, face) in measures {
-            let (prefix, rest) = portions(min, natural);
-            prefix_sum += prefix;
-            if face { priority_sum += rest; } else { other_sum += rest; }
+        for &(min,natural,face) in measures {
+            let (prefix,rest)=portions(min,natural);
+            if face {priority_sum+=prefix+rest;} else {prefix_sum+=prefix;other_sum+=rest;}
         }
-        let ratio = |room: f32, need: f32| (room / need.max(f32::EPSILON)).clamp(0.0, 1.0);
-        let prefix_fit = ratio(text_room, prefix_sum);
-        let after_prefix = (text_room - prefix_sum).max(0.0);
-        let priority_fit = ratio(after_prefix, priority_sum);
-        let other_fit = ratio((after_prefix - priority_sum).max(0.0), other_sum);
-        let widths: Vec<f32> = measures.iter().map(|&(min, natural, face)| {
-            let (prefix, rest) = portions(min, natural);
-            min * glyph_ratio + prefix * prefix_fit + rest * if face { priority_fit } else { other_fit }
+        let ratio=|room:f32,need:f32|(room/need.max(f32::EPSILON)).clamp(0.0,1.0);
+        // Confirm/Back are the actual navigation actions. Retain their real
+        // full labels before distributing optional long contextual copy; all
+        // hints still retain their own ordered glyph and original index.
+        let priority_fit=ratio(text_room,priority_sum);
+        let after_priority=(text_room-priority_sum).max(0.0);
+        let prefix_fit=ratio(after_priority,prefix_sum);
+        let other_fit=ratio((after_priority-prefix_sum).max(0.0),other_sum);
+        let widths:Vec<f32>=measures.iter().map(|&(min,natural,face)|{
+            let (prefix,rest)=portions(min,natural);
+            min*glyph_ratio+if face {(prefix+rest)*priority_fit}
+                else {prefix*prefix_fit+rest*other_fit}
         }).collect();
         let left = left.min(n);
         let rw = widths[left..].iter().sum::<f32>() + gap * n.saturating_sub(left + 1) as f32;
@@ -2636,6 +2709,17 @@ mod footer_flow {
             assert!(fitted_slots(true, true, 400.0, |_| (90.0, 400.0)).is_none());
             assert_eq!(unit(f32::NAN, 64.0, 44.0), None);
         }
+        #[test]
+        fn w52_compact_footer_keeps_full_confirm_back_before_optional_copy() {
+            let m = [(35.0,140.0,false), (40.0,300.0,false),
+                (24.0,55.0,true), (24.0,54.0,true)];
+            let r = legend(200.0,16.0,&m,2);
+            assert!(r.windows(2).all(|pair| pair[0].1 <= pair[1].0));
+            assert!(r.iter().zip(m).all(|(&(a,b),(min,_,_))| b-a >= min-0.01));
+            assert!((r[2].1-r[2].0-55.0).abs()<0.01);
+            assert!((r[3].1-r[3].0-54.0).abs()<0.01);
+        }
+
         #[test]
         fn every_localized_hint_keeps_its_own_target_on_overflow() {
             let m = [
@@ -2738,6 +2822,51 @@ mod chrome_footer_material_tests {
                 assert!(shape.clip_rect.expand(0.51).contains_rect(text.visual_bounding_rect()),
                     "clipped {label:?} at width {width} scale {scale}");
             }
+        }
+    }
+
+    #[test]
+    fn w52_observed_full_differs_from_charging_unplugged_and_invalid_amount() {
+        let bounds=Rect::from_min_size(Pos2::ZERO,vec2(400.0,200.0));
+        let ctx=egui::Context::default();
+        super::install_chrome_footer_test_fonts(&ctx);
+        for cell_size in [vec2(8.0,9.0), vec2(42.0,30.0)] {
+            let cell=Rect::from_min_size(pos2(20.0,20.0),cell_size);
+            for (pct,charging,full,checks,bolts) in [
+                (80,true,true,2,0), (100,true,false,0,1),
+                (100,false,true,0,0), (101,true,true,0,0),
+            ] {
+                let mut out=ctx.run_ui(egui::RawInput { screen_rect:Some(bounds), ..Default::default() }, |ui| {
+                    let p=ui.painter().with_clip_rect(cell);
+                    paint_battery_indicator_observed(&p,cell,pct,charging,full,1.5);
+                });
+                out.textures_delta.clear();
+                let shapes=out.shapes.iter().filter(|shape|shape.clip_rect==cell).collect::<Vec<_>>();
+                assert_eq!(shapes.iter().filter(|shape|matches!(&shape.shape,
+                    egui::Shape::LineSegment { points, stroke } if stroke.color==SpPalette::HIGH_EMPHASIS
+                        && points.iter().all(|&point|cell.contains(point)))).count(),checks);
+                assert_eq!(shapes.iter().filter(|shape|matches!(&shape.shape,
+                    egui::Shape::Mesh(m) if m.vertices.len()==6
+                        && m.vertices.iter().all(|v|cell.contains(v.pos)))).count(),bolts);
+                assert!(shapes.iter().all(|shape|!matches!(&shape.shape,
+                    egui::Shape::Rect(r) if !cell.contains_rect(r.rect))));
+                assert_eq!(shapes.is_empty(),pct>100);
+            }
+        }
+        let cell=Rect::from_min_size(pos2(20.0,10.0),vec2(130.0,42.0));
+        for value in [f32::NAN,-0.2,1.5] {
+            let mut out=ctx.run_ui(egui::RawInput {screen_rect:Some(bounds), ..Default::default()}, |ui| {
+                paint_download_capsule(ui.painter(),cell,
+                    HeaderDownload::Task{phase:CapsulePhase::Network,progress:Some((value,"BAD%"))},false,1.0);
+            });
+            out.textures_delta.clear();
+            let rendered=out.shapes.iter().filter_map(|shape|match &shape.shape{
+                egui::Shape::Text(t)=>Some(t.galley.job.text.as_str()),_=>None
+            }).collect::<Vec<_>>();
+            assert!(rendered.contains(&icons::DOWNLOAD));
+            assert!(!rendered.contains(&"BAD%"));
+            assert!(!out.shapes.iter().any(|shape|matches!(&shape.shape,
+                egui::Shape::Circle(c) if c.fill==SpPalette::BLUE_10)));
         }
     }
 

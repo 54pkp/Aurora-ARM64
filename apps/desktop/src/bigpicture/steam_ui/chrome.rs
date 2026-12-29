@@ -2251,7 +2251,11 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     };
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let bluetooth = HeaderBluetooth::Hidden;
-    let battery_percent = bp.sys_status.battery_percent;
+    let battery_percent = bp.sys_status.battery_percent.filter(|pct| *pct <= 100);
+    #[cfg(all(target_os="linux",target_arch="aarch64"))]
+    let battery_full = bp.sys_status.header_battery_full();
+    #[cfg(not(all(target_os="linux",target_arch="aarch64")))]
+    let battery_full = false;
     let battery_text = super::super::system::power::show_battery_percentage();
     let high_contrast = chrome_high_contrast(bp);
     let standard_chrome_s = standard_launcher_chrome_scale(bp, ui, screen, s, steam_skin, high_contrast);
@@ -2796,7 +2800,7 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         );
     }
 
-    paint_top_bar_with_radio(&p, &paint_layout, &state, appearance, None, header_wifi);
+    paint_top_bar_with_radio_and_full(&p, &paint_layout, &state, appearance, None, header_wifi, battery_full);
     if launcher_root && ui.is_visible() && !suppressed {
         let mut header = paint_layout.bar_rect;
         if paint_layout.search_rect.is_positive() {
