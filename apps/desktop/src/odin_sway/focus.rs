@@ -1676,6 +1676,11 @@ fn menu_scene_on(
     }
     let (v, process, n, xid) = game?;
     if !std::ptr::eq(unique_game_workspace(tree, v)?, ws) { return None; }
+    if n["shell"] == "xdg_shell" && exact_native_view(tree, v).is_none_or(|exact|
+        exact.workspace != Some(workspace) || !std::ptr::eq(exact.node, n))
+    {
+        return None;
+    }
     // Bind the inactive focus path rather than assuming that a visible tile
     // is the remembered seat target. Reject missing/branched child IDs.
     let mut parent = tree;
@@ -1712,6 +1717,82 @@ fn menu_scene_on(
     let result = MenuFullscreen { game: v, process, home, workspace, xid, path };
     known.is_none_or(|old| old == &result).then_some(result)
 }
+/// A native toplevel is an addressable leaf, not merely a node whose label or
+/// geometry looks like the game. Count all occurrences of the command ID,
+/// including structural nodes; a hidden workspace and an explicit popup
+/// cannot witness either an input target or a focus transfer.
+pub(super) struct NativeTreeView<'a> {
+    pub(super) node: &'a Value,
+    pub(super) workspace: Option<u64>,
+}
+
+pub(super) fn exact_native_view(tree: &Value, view: View) -> Option<NativeTreeView<'_>> {
+    let mut pending = vec![(tree, None)];
+    let mut found = None;
+    let mut workspace_ids = std::collections::HashSet::new();
+    let mut ambiguous_workspaces = std::collections::HashSet::new();
+    while let Some((node, parent)) = pending.pop() {
+        let workspace = if node["type"] == "workspace" {
+            if let Some(id) = node["id"].as_u64()
+                && !workspace_ids.insert(id) { ambiguous_workspaces.insert(id); }
+            Some(node)
+        } else { parent };
+        if node["id"].as_u64() == Some(view.id) {
+            if found.is_some() || View::from(node) != Some(view)
+                || !matches!(node["type"].as_str(), Some("con" | "floating_con"))
+                || node["shell"] != "xdg_shell" || node["sticky"] == true
+                || node["scratchpad_state"].as_str().is_some_and(|s| s != "none")
+                || is_transient_or_placeholder_focus(node)
+            {
+                return None;
+            }
+            let workspace = match workspace {
+                Some(ws) if ws["name"] != "__i3_scratch" && ws["visible"] != false =>
+                    Some(ws["id"].as_u64().filter(|&id| id != 0)?),
+                Some(_) => return None,
+                None => None,
+            };
+            found = Some(NativeTreeView { node, workspace });
+        }
+        for key in ["nodes", "floating_nodes"] {
+            pending.extend(node[key].as_array().into_iter().flatten().map(|child| (child, workspace)));
+        }
+    }
+    found.filter(|scene| scene.workspace.is_none_or(|id| !ambiguous_workspaces.contains(&id)))
+}
+
+pub(super) fn focused_native_view(tree: &Value) -> Option<(View, NativeTreeView<'_>)> {
+    let mut pending = vec![tree];
+    let mut selected = None;
+    while let Some(node) = pending.pop() {
+        if node["focused"] == true && node["type"] != "workspace"
+            && (matches!(node["type"].as_str(), Some("con" | "floating_con"))
+                || node["shell"].is_string() || node["pid"].is_number() || node["window"].is_number())
+        {
+            if selected.replace(node).is_some() { return None; }
+        }
+        for key in ["nodes", "floating_nodes"] {
+            pending.extend(node[key].as_array().into_iter().flatten());
+        }
+    }
+    let node = selected?;
+    let view = View::from(node)?;
+    let exact = exact_native_view(tree, view)?;
+    (std::ptr::eq(node, exact.node) && node["visible"] != false).then_some((view, exact))
+}
+
+pub(super) fn native_return_from_home(tree: &Value, target: View, launcher: u32) -> Option<(View, u64)> {
+    let exact = exact_native_view(tree, target)?;
+    let (home, current) = focused_native_view(tree)?;
+    let workspace = exact.workspace?;
+    if current.workspace != Some(workspace) || home.pid != launcher
+        || current.node["type"] != "con" || current.node["app_id"] != "SteamInRust"
+    {
+        return None;
+    }
+    Some((home, workspace))
+}
+
 /// Match the active live Main game view in one verified Aurora launch scope
 /// independently of tree order, visibility, and fullscreen state.
 ///
@@ -1720,12 +1801,12 @@ fn menu_scene_on(
 /// while foreign-scope ambiguity, duplicate IDs, transient dialogs, <=1x1
 /// placeholders, <44px helpers, small/portrait floating windows, and console
 /// helpers (`conhost.exe`/`wineconsole.exe`) are strictly rejected.
-fn find_game_focus_view(
+fn find_game_focus_candidate(
     tree: &Value,
     launcher_pid: u32,
     app_id: Option<u32>,
     mut identify: impl FnMut(u32) -> Option<Process>,
-) -> Option<View> {
+) -> Option<(View, &Value, Process, usize)> {
     if tree["type"] != "root" || !tree["nodes"].is_array() {
         return None;
     }
@@ -1735,7 +1816,8 @@ fn find_game_focus_view(
     let mut seen_ids = std::collections::HashSet::new();
     let mut candidates = 0;
     let mut matched_scope: Option<String> = None;
-    let mut best: Option<((bool, bool, bool, bool, u64, u64), View)> = None;
+    let mut owned_windows = 0;
+    let mut best: Option<((bool, bool, bool, bool, u64, u64), View, &Value, Process)> = None;
     while let Some(node) = nodes.pop() {
         for key in ["nodes", "floating_nodes"] {
             nodes.extend(node[key].as_array().into_iter().flatten());
@@ -1831,6 +1913,7 @@ fn find_game_focus_view(
         } else {
             matched_scope = Some(process.scope.clone());
         }
+        owned_windows += 1;
         let rank = (
             node["fullscreen_mode"] == 1,
             node["focused"] == true,
@@ -1839,11 +1922,18 @@ fn find_game_focus_view(
             w.saturating_mul(h),
             view.id,
         );
-        if best.is_none_or(|(best_rank, _)| rank > best_rank) {
-            best = Some((rank, view));
+        if best.as_ref().is_none_or(|(best_rank, ..)| rank > *best_rank) {
+            best = Some((rank, view, node, process.clone()));
         }
     }
-    best.map(|(_, view)| view)
+    best.map(|(_, view, node, process)| (view, node, process, owned_windows))
+}
+
+#[cfg(test)]
+fn find_game_focus_view(
+    tree: &Value, launcher: u32, app: Option<u32>, identify: impl FnMut(u32) -> Option<Process>,
+) -> Option<View> {
+    find_game_focus_candidate(tree, launcher, app, identify).map(|(view, ..)| view)
 }
 
 const FOCUS_RUN_COMMAND: u32 = 0;
@@ -1852,17 +1942,47 @@ const FOCUS_GET_TREE: u32 = 4;
 fn restore_game_focus(
     launcher_pid: u32,
     app_id: Option<u32>,
-    identify: impl FnMut(u32) -> Option<Process>,
+    mut identify: impl FnMut(u32) -> Option<Process>,
     mut request: impl FnMut(u32, &[u8]) -> Option<Value>,
 ) -> bool {
     let Some(tree) = request(FOCUS_GET_TREE, &[]) else {
         return false;
     };
-    let Some(view) = find_game_focus_view(&tree, launcher_pid, app_id, identify) else {
-        return false;
-    };
+    let Some((view, node, process, owned_windows)) =
+        find_game_focus_candidate(&tree, launcher_pid, app_id, &mut identify)
+    else { return false; };
+    let native = node["shell"] == "xdg_shell";
+    if native {
+        // Unmapping a layer may already return the seat to this exact game.
+        // If not, only our current Home may hand it back, and only when there
+        // is exactly one owned Main. Never pick an alternate after a popup
+        // disappears or a same-title sibling is selected.
+        if process.started == 0 { return false; }
+        if focused_native_view(&tree).is_some_and(|(active, _)| active == view) { return true; }
+        if owned_windows != 1 { return false; }
+        let Some(anchor) = native_return_from_home(&tree, view, launcher_pid) else { return false; };
+        let Some(next) = request(FOCUS_GET_TREE, &[]) else { return false; };
+        let Some((current, current_node, current_process, count)) =
+            find_game_focus_candidate(&next, launcher_pid, app_id, &mut identify)
+        else { return false; };
+        if current != view || current_node["shell"] != "xdg_shell" || current_process != process {
+            return false;
+        }
+        if focused_native_view(&next).is_some_and(|(active, scene)| active == view && scene.workspace == Some(anchor.1)) {
+            return true;
+        }
+        if count != 1 || native_return_from_home(&next, view, launcher_pid) != Some(anchor) {
+            return false;
+        }
+    }
     let command = format!("[con_id={} pid={}] focus", view.id, view.pid);
-    request(FOCUS_RUN_COMMAND, command.as_bytes()).is_some_and(|reply| reply[0]["success"] == true)
+    request(FOCUS_RUN_COMMAND, command.as_bytes()).is_some_and(|reply| {
+        if native {
+            reply.as_array().is_some_and(|rows| rows.len() == 1 && rows[0]["success"] == true)
+        } else {
+            reply[0]["success"] == true
+        }
+    })
 }
 
 /// Restore the unique Sway game view using its numeric container and PID.
@@ -2277,7 +2397,7 @@ mod robustness_tests {
     }
 
     #[test]
-    fn restore_focus_trace_targets_windowed_native_game_not_unrelated_fullscreen_window() {
+    fn restore_focus_traces_native_home_handoff_and_never_displaces_another_active_window() {
         const APP_ID: u32 = 70300;
         let native = json!({
             "id": 201, "pid": 8123, "type": "con", "shell": "xdg_shell",
@@ -2294,15 +2414,23 @@ mod robustness_tests {
             9001 => Some(Process::test_game("app.slice/app-aurora-game42-57.scope", 2)),
             _ => None,
         };
-        for nodes in [[native.clone(), unrelated.clone()], [unrelated.clone(), native.clone()]] {
-            let tree = json!({"type":"root","nodes":[{"type":"workspace","nodes":nodes}]});
+        let home = json!({"id":11,"pid":APP,"type":"con","shell":"xdg_shell","focused":true,
+            "visible":true,"app_id":"SteamInRust"});
+        let inactive = { let mut w = unrelated.clone(); w["focused"] = false.into(); w };
+        for nodes in [vec![home.clone(), native.clone(), inactive.clone()],
+                      vec![inactive.clone(), native.clone(), home.clone()]] {
+            let tree = json!({"type":"root","nodes":[{"type":"workspace","id":10,"nodes":nodes}]});
             let (ok, trace) = restore_trace(&tree, Some(APP_ID), live_process);
             assert!(ok);
             assert_eq!(trace, [
-                (FOCUS_GET_TREE, String::new()),
+                (FOCUS_GET_TREE, String::new()), (FOCUS_GET_TREE, String::new()),
                 (FOCUS_RUN_COMMAND, "[con_id=201 pid=8123] focus".to_owned())
             ]);
         }
+        let other_active = json!({"type":"root","nodes":[{"type":"workspace","id":10,
+            "nodes":[native.clone(),unrelated.clone()]}]});
+        assert_eq!(restore_trace(&other_active, Some(APP_ID), live_process),
+            (false, vec![(FOCUS_GET_TREE, String::new())]));
         // A same-scope fullscreen sibling Main window (multi-window launcher +
         // game child) deterministically selects the active fullscreen surface
         // regardless of tree order, while foreign-scope ambiguity (app_id=None
@@ -2315,10 +2443,8 @@ mod robustness_tests {
             let tree = json!({"type":"root","nodes":nodes});
             let (ok, trace) = restore_trace(&tree, Some(APP_ID), live_process);
             assert!(ok);
-            assert_eq!(trace, [
-                (FOCUS_GET_TREE, String::new()),
-                (FOCUS_RUN_COMMAND, "[con_id=202 pid=8123] focus".to_owned())
-            ]);
+            // Already on the exact current game; no command is necessary.
+            assert_eq!(trace, [(FOCUS_GET_TREE, String::new())]);
         }
         let foreign_ambiguous = json!({"type":"root","nodes":[{"type":"workspace","nodes":[native, unrelated.clone()]}]});
         let (ok, trace) = restore_trace(&foreign_ambiguous, None, live_process);
@@ -2333,6 +2459,60 @@ mod robustness_tests {
         let (ok, trace) = restore_trace(&tree, Some(APP_ID), live_process);
         assert!(!ok);
         assert_eq!(trace, [(FOCUS_GET_TREE, String::new())]);
+    }
+
+    #[test]
+    fn native_return_aborts_on_popup_focus_container_replacement_or_owner_change() {
+        let home = json!({"id":11,"pid":APP,"type":"con","shell":"xdg_shell","focused":true,
+            "visible":true,"app_id":"SteamInRust"});
+        let game = json!({"id":12,"pid":8123,"type":"con","shell":"xdg_shell",
+            "visible":true,"fullscreen_mode":0,"app_id":"steam_app_42","name":"Same title",
+            "rect":{"x":0,"y":0,"width":1920,"height":1080}});
+        let tree = |nodes, floats| json!({"type":"root","nodes":[{"type":"workspace",
+            "id":10,"visible":true,"nodes":nodes,"floating_nodes":floats}]});
+        let initial = tree(vec![home.clone(), game.clone()], vec![]);
+        let mut popup = game.clone();
+        popup["id"] = 18.into();
+        popup["focused"] = true.into();
+        popup["xdg_role"] = "xdg_popup".into();
+        let mut no_home = home.clone();
+        no_home["focused"] = false.into();
+        let mut replacement = game.clone();
+        replacement["id"] = 13.into();
+        let mut other_home = home.clone();
+        other_home["id"] = 14.into();
+        let cases = [
+            (tree(vec![no_home.clone(), game.clone()], vec![popup.clone()]), initial.clone(), [1, 1], false, 1),
+            (initial.clone(), tree(vec![no_home, game.clone()], vec![popup]), [1, 1], false, 2),
+            (initial.clone(), tree(vec![home.clone(), replacement.clone()], vec![]), [1, 1], false, 2),
+            (initial.clone(), initial.clone(), [1, 2], false, 2),
+            (initial.clone(), tree(vec![other_home, game.clone()], vec![]), [1, 1], false, 2),
+            (tree(vec![home.clone(), game.clone(), replacement], vec![]), initial.clone(), [1, 1], false, 1),
+            (tree(vec![home, game.clone(), json!({"type":"con","id":12})], vec![]), initial.clone(), [1, 1], false, 1),
+            (initial.clone(), initial, [1, 1], true, 2),
+        ];
+        for (first, last, stamps, want, gets) in cases {
+            let mut samples = [first, last].into_iter();
+            let mut owners = stamps.into_iter();
+            let mut trace = Vec::new();
+            let ok = restore_game_focus(APP, Some(42), |pid| {
+                assert_eq!(pid, 8123);
+                Some(Process::test_game("app.slice/app-aurora-game42-57.scope", owners.next()?))
+            }, |kind, payload| {
+                trace.push(kind);
+                match kind {
+                    FOCUS_GET_TREE => samples.next(),
+                    FOCUS_RUN_COMMAND => {
+                        assert_eq!(payload, b"[con_id=12 pid=8123] focus");
+                        Some(json!([{"success":true}]))
+                    }
+                    _ => panic!("unexpected request"),
+                }
+            });
+            assert_eq!(ok, want);
+            assert_eq!(trace.iter().filter(|&&kind| kind == FOCUS_GET_TREE).count(), gets);
+            assert_eq!(trace.iter().filter(|&&kind| kind == FOCUS_RUN_COMMAND).count(), if want { 1 } else { 0 });
+        }
     }
 
     #[test]
@@ -2403,10 +2583,14 @@ mod robustness_tests {
                 (vec![external.clone(), foreign.clone()], None),
                 (vec![own.clone(), external.clone()], Some("[con_id=31 pid=301] focus")),
             ] {
-                let tree = json!({"type":"root","nodes":nodes});
+                let mut nodes = nodes;
+                nodes.push(json!({"id":11,"pid":APP,"type":"con","shell":"xdg_shell",
+                    "focused":true,"visible":true,"app_id":"SteamInRust"}));
+                let tree = json!({"type":"root","nodes":[{"type":"workspace","id":10,"nodes":nodes}]});
                 let (ok, trace) = restore_trace(&tree, Some(42), identify_fixture);
                 let mut wanted = vec![(FOCUS_GET_TREE, String::new())];
                 if let Some(expected) = expected {
+                    wanted.push((FOCUS_GET_TREE, String::new()));
                     wanted.push((FOCUS_RUN_COMMAND, expected.to_owned()));
                 }
                 assert_eq!(ok, expected.is_some());
@@ -2419,12 +2603,14 @@ mod robustness_tests {
     fn restore_focus_does_not_retarget_after_sway_rejects_or_loses_the_command() {
         let tree = json!({
             "type": "root",
-            "nodes": [
+            "nodes": [{"type":"workspace","id":10,"nodes":[
+                {"id":11,"pid":APP,"type":"con","shell":"xdg_shell","focused":true,
+                 "visible":true,"app_id":"SteamInRust"},
                 {"id": 41, "pid": 401, "type": "con", "shell": "xdg_shell",
                  "app_id": "VVVVVV", "fullscreen_mode": 0},
                 {"id": 99, "pid": 999, "type": "con", "shell": "xdg_shell",
                  "app_id": "OtherWindow", "fullscreen_mode": 1}
-            ]
+            ]}]
         });
         let live_process = |pid| match pid {
             401 => Some(Process::test_game("app.slice/app-aurora-game70300-57.scope", 1)),
@@ -2443,7 +2629,7 @@ mod robustness_tests {
             });
             assert!(!ok);
             assert_eq!(trace, [
-                (FOCUS_GET_TREE, String::new()),
+                (FOCUS_GET_TREE, String::new()), (FOCUS_GET_TREE, String::new()),
                 (FOCUS_RUN_COMMAND, "[con_id=41 pid=401] focus".to_owned())
             ]);
         }
