@@ -174,7 +174,16 @@ pub fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, pos: f32) -> f32 {
         Page::Chat(id) => chat_page(bp, ui, f, top, id),
         Page::Voice(scope, route) => {
             if super::steam_ui::voice_session(&f.app.state) != Some(scope) || f.app.demo {
-                return chat_history::unavailable(bp, ui, f, top);
+                let mut unavailable_top = top;
+                if !f.app.demo && let super::steam_ui::VoiceRoute::Group(group) = route
+                    && let Some(stage) = group_voice::transport_stage(&f.app.state, scope, group)
+                {
+                    // Preserve the previous unavailable/Back owner and
+                    // cleanup, with a passive actual transport-state title.
+                    // No cached room or voice action is rendered here.
+                    heading(ui, f, &mut unavailable_top, stage);
+                }
+                return chat_history::unavailable(bp, ui, f, unavailable_top) + unavailable_top - top;
             }
             let mut content_top = top;
             if let Some((other, label)) = super::steam_ui::voice_companion_route(&f.app.state, route) {
@@ -22584,14 +22593,26 @@ fn friends(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
 }
 
 fn group_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: model::GroupChatId) -> f32 {
-    let Some(group) = f.app.state.chat_groups.get(&id) else {
+    let voice = group_voice::entry(&f.app.state, &f.app.client, id);
+    let Some(group) = f.app.state.chat_groups.get(&id).filter(|group| group.id == id) else {
+        // The group may vanish while an exact scoped call is still active.
+        // Keep only its safety-navigation entry; never fabricate group rows.
+        if let Some(entry) = voice {
+            let mut y = top + 16.0 * f.s;
+            heading(ui, f, &mut y, t!("Voice channels"));
+            let rect = Rect::from_min_size(pos2(f.view.left()+f.pad,y),
+                vec2((f.view.width()-2.0*f.pad).max(1.0), (52.0*f.s).max(paint::MIN_HIT_TARGET_PX)));
+            let interactive = ui.is_enabled() && super::handoff::focused(ui.ctx())
+                && !ui.ctx().will_discard() && bp.page() == Page::Group(id);
+            voice_entry(bp, ui, f, Id::unique("bp-group-voice"), rect,
+                super::steam_ui::VoiceRoute::Group(id), None, entry.subtitle.as_deref(), interactive, f.s);
+            return (rect.bottom()-top+20.0*f.s).max(f.view.height());
+        }
         return chat_history::unavailable(bp, ui, f, top);
     };
     let name = f.app.state.group_display_name(group);
-    let has_voice = group.voice_channels().next().is_some();
-    let voice_members = super::steam_ui::voice_room_member_count(group);
-    let voice_subtitle = (voice_members > 0 && super::steam_ui::voice_session(&f.app.state).is_some())
-        .then(|| t!("{n} in voice channels", n = voice_members));
+    let has_voice = voice.is_some();
+    let voice_subtitle = voice.as_ref().and_then(|entry| entry.subtitle.as_deref());
     let channels: Vec<_> = group.text_channels().map(|c| {
         let mut label = c.name.clone();
         if bp.drafts.has(ChatTarget::Group(id, c.id)) {
@@ -22626,8 +22647,10 @@ fn group_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: mod
         let clip = ui.clip_rect();
         if has_voice {
             let rect = Rect::from_min_size(pos2(left,y), vec2(width,row_h));
+            let interactive = ui.is_enabled() && super::handoff::focused(ui.ctx())
+                && !ui.ctx().will_discard() && bp.page() == Page::Group(id);
             if voice_entry(bp, ui, f, Id::unique("bp-group-voice"), rect,
-                super::steam_ui::VoiceRoute::Group(id), None, voice_subtitle.as_deref(), ui.is_enabled(), s)
+                super::steam_ui::VoiceRoute::Group(id), None, voice_subtitle, interactive, s)
             { return rect.bottom()-top; }
             y = rect.bottom()+4.0*s;
         }
@@ -22653,8 +22676,10 @@ fn group_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: mod
     }
     if has_voice {
         let rect = Rect::from_min_size(pos2(left,y), vec2((f.view.width()-2.0*f.pad).max(1.0), (52.0*s).max(paint::MIN_HIT_TARGET_PX)));
+        let interactive = ui.is_enabled() && super::handoff::focused(ui.ctx())
+            && !ui.ctx().will_discard() && bp.page() == Page::Group(id);
         if voice_entry(bp, ui, f, Id::unique("bp-group-voice"), rect,
-            super::steam_ui::VoiceRoute::Group(id), None, voice_subtitle.as_deref(), ui.is_enabled(), s)
+            super::steam_ui::VoiceRoute::Group(id), None, voice_subtitle, interactive, s)
         { return rect.bottom()-top; }
         y = rect.bottom()+6.0*s;
     }
@@ -23610,17 +23635,19 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
     let voice_route = match target {
         ChatTarget::Friend(id) if f.app.state.friends.get(&id) == Some(&model::Relationship::Friend)
             || super::steam_ui::voice_route_available(&f.app.state, super::steam_ui::VoiceRoute::Friends(Some(id))) =>
-            Some(super::steam_ui::VoiceRoute::Friends(Some(id))),
-        ChatTarget::Group(group, _) if f.app.state.chat_groups.get(&group)
-            .is_some_and(|g| g.voice_channels().next().is_some()) =>
-            Some(super::steam_ui::VoiceRoute::Group(group)),
+            Some((super::steam_ui::VoiceRoute::Friends(Some(id)), None)),
+        ChatTarget::Group(group, _) => group_voice::entry(&f.app.state, &f.app.client, group)
+            .map(|entry| (super::steam_ui::VoiceRoute::Group(group), entry.subtitle)),
         _ => None,
     };
-    if let Some(route) = voice_route {
+    if let Some((route, subtitle)) = voice_route {
         let rect = Rect::from_min_size(pos2(left,head_bottom), vec2((right-left).max(1.0), (48.0*s).max(paint::MIN_HIT_TARGET_PX)));
         if steam_skin { p.rect_filled(rect, egui::CornerRadius::ZERO, super::steam_skin::SpPalette::GREYNEUTRAL_4); }
-        if bp.page() == Page::Chat(target) && voice_entry(bp, ui, f, Id::unique("bp-chat-voice"), rect, route, None, None,
-            chat_interactive && !bp.chat_keys && !bp.chat_emoticon_picker, s)
+        let interactive = chat_interactive && !bp.chat_keys && !bp.chat_emoticon_picker
+            && (!matches!(route, super::steam_ui::VoiceRoute::Group(_))
+                || (super::handoff::focused(ui.ctx()) && !ui.ctx().will_discard()));
+        if bp.page() == Page::Chat(target) && voice_entry(bp, ui, f, Id::unique("bp-chat-voice"), rect, route, None, subtitle.as_deref(),
+            interactive, s)
         { return f.view.height(); }
         head_bottom = rect.bottom()+4.0*s;
     }
