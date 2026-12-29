@@ -3,7 +3,7 @@
 use egui::{Align2,Color32,Context,Rect,Sense,Ui};
 use std::sync::mpsc::{Receiver, SyncSender, TryRecvError};
 use tokio::runtime::Handle;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 // A retained texture is not evidence that the playback clock is advancing.
 // Autoplay has no user-controlled pause. A stuck player must release ROOT.
@@ -20,13 +20,18 @@ impl PlaybackClock {
         }
         now.saturating_duration_since(*at)>=super::LOAD_LIMIT
     }
+
+    fn remaining(&self, now: Instant) -> Option<Duration> {
+        self.last.map(|(last, _)| super::LOAD_LIMIT.saturating_sub(now.saturating_duration_since(last)))
+    }
 }
 
 pub(super) enum Progress {Waiting,Playing,Ended,Failed}
 pub(super) struct Movie {
     probe:Option<Receiver<bool>>,
     player:Option<video::Player>,
-    shown:bool,
+    // A decoder texture alone is not proof that this cover displayed anything.
+    presented: bool,
     clock:PlaybackClock,
 }
 
@@ -49,8 +54,12 @@ pub(super) fn source(url:&str)->Option<video::Source> {
 
 impl Movie {
     #[cfg(test)]
-    pub(super) fn synthetic(shown:bool)->Self {
-        Self {probe:None,player:None,shown,clock:PlaybackClock::default()}
+    pub(super) fn synthetic(presented: bool) -> Self {
+        let mut movie = Self { probe: None, player: None, presented: false, clock: PlaybackClock::default() };
+        if presented {
+            movie.record_painted_frame(Instant::now());
+        }
+        movie
     }
 
     pub(super) fn probe(rt:&Handle,ctx:&Context)->Self {
@@ -61,9 +70,20 @@ impl Movie {
                 repaint.request_repaint_of(egui::ViewportId::ROOT);
             });
         });
-        Self {probe:Some(rx),player:None,shown:false,clock:PlaybackClock::default()}
+        Self {probe:Some(rx),player:None,presented:false,clock:PlaybackClock::default()}
     }
-    pub(super) fn has_frame(&self)->bool {self.shown}
+
+    pub(super) fn record_painted_frame(&mut self, now: Instant) {
+        self.presented = true;
+        self.clock.last.get_or_insert((now, -1.0));
+    }
+
+    pub(super) fn has_presented_frame(&self) -> bool { self.presented }
+
+    pub(super) fn stall_remaining(&self, now: Instant) -> Option<Duration> {
+        self.clock.remaining(now)
+    }
+
     pub(super) fn advance(&mut self,rt:&Handle,ctx:&Context,url:&str,muted:bool)->Progress {
         if self.player.is_none() {
             let Some(rx)=&self.probe else {return Progress::Failed;};
@@ -81,19 +101,28 @@ impl Movie {
         let p=self.player.as_mut().unwrap();
         p.set_muted(muted);
         p.poll(ctx);
-        let visible=p.texture().is_some();
-        self.shown|=visible;
-        let position=(visible && matches!(p.status(),video::Status::Playing)).then(||p.position());
-        let stalled=self.shown && self.clock.stalled(Instant::now(),position);
-        match p.status() {
-            video::Status::Failed=>Progress::Failed,
-            video::Status::Ended=>if self.shown {Progress::Ended}else{Progress::Failed},
-            _ if stalled=>Progress::Failed,
-            video::Status::Playing if visible=>Progress::Playing,
-            _=>Progress::Waiting,
+        let status = p.status();
+        let decoded = p.texture().is_some();
+        let position = (decoded && matches!(status, video::Status::Playing)).then(|| p.position());
+        self.sample(status, decoded, position, Instant::now())
+    }
+
+    fn sample(&mut self, status: video::Status, decoded: bool, position: Option<f64>, now: Instant) -> Progress {
+        let stalled = self.presented && self.clock.stalled(now, position);
+        match status {
+            video::Status::Failed => Progress::Failed,
+            // poll can mint its first texture and report EOF in the same poll.
+            // The caller returns before drawing that texture, so recover as
+            // an unseen movie rather than counting it as played.
+            video::Status::Ended if self.presented => Progress::Ended,
+            video::Status::Ended => Progress::Failed,
+            _ if stalled => Progress::Failed,
+            video::Status::Playing if decoded => Progress::Playing,
+            _ => Progress::Waiting,
         }
     }
-    fn texture(&self)->Option<(egui::TextureId,egui::Vec2)> {
+
+    pub(super) fn texture(&self)->Option<(egui::TextureId,egui::Vec2)> {
         self.player.as_ref()?.texture()
     }
 }
@@ -151,20 +180,23 @@ impl Cover {
         ui.interact(back, id, Sense::click()).clicked()
     }
 
-    pub(super) fn paint(self, scale: f32, movie: Option<&Movie>) {
+    pub(super) fn paint(self, scale: f32, movie: Option<(egui::TextureId, egui::Vec2)>) -> bool {
         let Self { painter: p, view, back, label } = self;
         p.rect_filled(view, 0.0, Color32::BLACK);
-        if let Some((texture, size)) = movie.and_then(Movie::texture)
+        let presented = if let Some((texture, size)) = movie
             && let Some(rect) = fitted(view, size)
         {
             p.image(texture, rect, Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)), Color32::WHITE);
+            true
         } else {
             p.text(view.center(), Align2::CENTER_CENTER, i18n::t!("Loading…"),
                 egui::FontId::proportional(22.0 * scale), Color32::WHITE);
-        }
+            false
+        };
         p.rect_filled(back, 4.0 * scale, Color32::from_black_alpha(180));
         let start = back.center() - label.size() * 0.5;
         p.with_clip_rect(back).galley(start, label, Color32::WHITE);
+        presented
     }
 }
 
@@ -195,6 +227,52 @@ mod tests {
         assert!(!clock.stalled(t+limit,None));
         assert!(clock.stalled(t+limit+limit/2,Some(1.0)));
         assert!(clock.stalled(t+limit*2,Some(f64::NAN)));
+    }
+
+    #[test]
+    fn w52_start_intro_eof_with_first_texture_is_not_a_painted_frame() {
+        let at = Instant::now();
+        let mut movie = Movie::synthetic(false);
+        assert!(matches!(movie.sample(video::Status::Loading, true, None, at), Progress::Waiting));
+        assert!(!movie.has_presented_frame());
+        assert!(matches!(movie.sample(video::Status::Ended, true, None, at), Progress::Failed));
+        assert!(!movie.has_presented_frame());
+        assert_eq!(movie.stall_remaining(at), None);
+
+        movie.record_painted_frame(at);
+        assert!(matches!(movie.sample(video::Status::Ended, true, None, at), Progress::Ended));
+    }
+
+    #[test]
+    fn w52_start_intro_static_picture_wakes_at_the_stall_deadline() {
+        let at = Instant::now();
+        let limit = super::super::LOAD_LIMIT;
+        let mut movie = Movie::synthetic(false);
+        movie.record_painted_frame(at);
+        assert_eq!(movie.stall_remaining(at), Some(limit));
+        assert!(matches!(movie.sample(video::Status::Playing, true, Some(0.5), at + limit / 2), Progress::Playing));
+        assert_eq!(movie.stall_remaining(at + limit), Some(limit / 2));
+        assert!(matches!(
+            movie.sample(video::Status::Paused, true, None, at + limit + limit / 2),
+            Progress::Failed
+        ));
+    }
+
+    #[test]
+    fn w52_start_intro_cover_records_only_valid_painted_texture() {
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 640.0));
+        let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+        Context::default().run_ui(input, |ui| {
+            assert!(!Cover::layout(ui, screen, 1.0).unwrap().paint(1.0, None));
+            assert!(!Cover::layout(ui, screen, 1.0).unwrap().paint(
+                1.0,
+                Some((egui::TextureId::User(42), egui::vec2(0.0, 720.0))),
+            ));
+            assert!(Cover::layout(ui, screen, 1.0).unwrap().paint(
+                1.0,
+                Some((egui::TextureId::User(42), egui::vec2(1280.0, 720.0))),
+            ));
+        }).textures_delta.clear();
     }
 
     #[test]
