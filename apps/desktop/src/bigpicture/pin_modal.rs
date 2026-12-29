@@ -2184,27 +2184,36 @@ fn pin_footer_galley(
         job.halign = egui::Align::Center;
         job
     };
-    let fit = |text: &str| {
-        let mut size = (16.0 * scale).max(10.0);
-        loop {
-            let galley = p.layout_job(job(text, size));
-            if galley.size().y <= rect.height() && galley.size().x <= rect.width() + 0.5 {
-                return Some(galley);
-            }
-            if size <= 8.0 {
-                return None;
-            }
-            size = (size * 0.88).max(8.0);
-        }
+    let fits = |galley: &egui::Galley| {
+        galley.size().y <= rect.height() && galley.size().x <= rect.width() + 0.5
     };
-    // The actionable label wins over a secondary shortcut in a compact strip.
-    fit(&format!("{label}\n{hint}"))
-        .or_else(|| fit(label))
-        .unwrap_or_else(|| {
+    let mut size = (16.0 * scale).max(10.0);
+    loop {
+        let action = p.layout_job(job(label, size));
+        if fits(&action) {
+            if hint.is_empty() {
+                return action;
+            }
+            // Keep the recovery action readable first. A shortcut is helpful,
+            // but must not force an otherwise full-size label down to tiny
+            // type on the clipped/short surface. Allow one ordinary fitting
+            // step, rather than shrinking both lines all the way to the floor.
+            let combined = format!("{label}\n{hint}");
+            for combined_size in [size, (size * 0.88).max(8.0)] {
+                let galley = p.layout_job(job(&combined, combined_size));
+                if fits(&galley) {
+                    return galley;
+                }
+            }
+            return action;
+        }
+        if size <= 8.0 {
             let mut compact = job(label, 8.0);
             compact.wrap.max_rows = 1;
-            p.layout_job(compact)
-        })
+            return p.layout_job(compact);
+        }
+        size = (size * 0.88).max(8.0);
+    }
 }
 
 fn paint_pin_footer(ui: &Ui, rect: Rect, label: &str, hint: &str, scale: f32, ink: Color32) {
@@ -3343,6 +3352,31 @@ mod tests {
             let galley = pin_footer_galley(ui.painter(), text, label, hint, 2.07, Color32::WHITE);
             assert_eq!(galley.text(), label);
             assert!(galley.size().y <= text.height() && galley.size().x <= text.width());
+        });
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn w51_pin_footer_keeps_primary_label_legible_on_a_short_scaled_strip() {
+        let ctx = egui::Context::default();
+        let surface = Rect::from_min_size(pos2(0.0, 0.0), vec2(420.0, 180.0));
+        let mut output = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(surface), ..Default::default()
+        }, |ui| {
+            for scale in [1.42, 1.5, 2.07] {
+                let short = Rect::from_min_size(surface.min, vec2(160.0, 24.0));
+                let roomy = Rect::from_min_size(surface.min, vec2(300.0, 110.0));
+                let label = "Cancel";
+                let hint = "B / Esc";
+                let action = pin_footer_galley(ui.painter(), short, label, hint, scale, Color32::WHITE);
+                let alone = pin_footer_galley(ui.painter(), short, label, "", scale, Color32::WHITE);
+                assert_eq!(action.text(), label);
+                assert_eq!(action.size(), alone.size(), "hint must not shrink the action");
+                assert!(action.size().x <= short.width() + 0.5 && action.size().y <= short.height());
+                let full = pin_footer_galley(ui.painter(), roomy, label, hint, scale, Color32::WHITE);
+                assert_eq!(full.text(), "Cancel\nB / Esc");
+                assert!(full.size().x <= roomy.width() + 0.5 && full.size().y <= roomy.height());
+            }
         });
         output.textures_delta.clear();
     }
