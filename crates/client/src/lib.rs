@@ -3520,7 +3520,12 @@ impl HomeFriendThreadVisit {
     pub fn target(&self) -> &feed::FriendStatusThread { &self.target }
 }
 
-pub struct HomeFriendThreadRequest {
+/// Clones of the public command share this one move-only work item. Claim
+/// the entire request (not just its reply) before accepting or rejecting it.
+#[derive(Clone)]
+pub struct HomeFriendThreadRequest(Arc<std::sync::Mutex<Option<ClaimedHomeFriendThreadRequest>>>);
+
+pub(crate) struct ClaimedHomeFriendThreadRequest {
     pub(crate) target: feed::FriendStatusThread,
     pub(crate) cursor: Option<feed::FriendThreadCursor>,
     pub(crate) family_id: u64,
@@ -3543,6 +3548,24 @@ impl HomeFriendThreadAccess {
 }
 
 impl HomeFriendThreadRequest {
+    fn new(request: ClaimedHomeFriendThreadRequest) -> Self {
+        Self(Arc::new(std::sync::Mutex::new(Some(request))))
+    }
+
+    /// A queue rejection also consumes the shared item. A clone of an
+    /// already-running request must not send Unknown into that live attempt.
+    pub(crate) fn claim_for_slot(self, occupied: bool) -> Option<ClaimedHomeFriendThreadRequest> {
+        let request = self.0.lock().ok()?.take()?;
+        if occupied {
+            request.send(HomeFriendThreadReply::Unknown);
+            None
+        } else {
+            Some(request)
+        }
+    }
+}
+
+impl ClaimedHomeFriendThreadRequest {
     pub(crate) fn current(&self) -> impl Fn() -> bool + Send + Sync + 'static {
         let (valid, attempt) = (self.valid.clone(), self.attempt);
         move || valid.upgrade().is_some_and(|lease| {
@@ -3580,6 +3603,184 @@ impl Drop for HomeFriendThreadPending {
         if let Some(lease) = self.valid.upgrade() {
             let _ = lease.active.compare_exchange(self.attempt, 0, Ordering::AcqRel, Ordering::Acquire);
         }
+    }
+}
+
+#[cfg(test)]
+mod home_friend_thread_claim_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn visit() -> HomeFriendThreadVisit {
+        let viewer = model::account_to_steam_id(21);
+        let actor = model::account_to_steam_id(22);
+        let mut state = State::default();
+        state.phase = state::Phase::LoggedIn;
+        state.steam_id = viewer;
+        state.friends.insert(actor, model::Relationship::Friend);
+        let post = model::detail_social::AppUserNewsEvent {
+            app_id: 42, actor, time: 101,
+            kind: model::detail_social::AppUserNewsKind::UserStatus("synthetic".into()),
+        };
+        let target = feed::FriendStatusThread::from_native_post(feed::FriendThreadView {
+            viewer, login_generation: 2, link_generation: 2,
+            access_generation: 4, reader_visit: 5, language: "english".into(),
+        }, &state, &post).unwrap();
+        // Fixture only: test the real enqueue/claim/pending path without a
+        // running actor, a CM connection or a real account/family lookup.
+        HomeFriendThreadVisit {
+            target, family_id: 2,
+            lease: Arc::new(HomeFriendThreadLease {
+                refreshed: std::sync::Mutex::new(std::time::Instant::now()),
+                active: std::sync::atomic::AtomicU64::new(0),
+            }),
+        }
+    }
+
+    fn engine() -> (Client, mpsc::UnboundedReceiver<session::Queued>) {
+        let (custom_tx, _custom_rx) = mpsc::unbounded_channel();
+        let (tx, rx) = mpsc::unbounded_channel();
+        (Client { tx: ClientTx::Engine(tx, session::CloudInbox::default()),
+            ..Client::from_sender(custom_tx) }, rx)
+    }
+
+    fn enqueue(client: &Client, visit: &HomeFriendThreadVisit, wakes: &Arc<AtomicUsize>)
+        -> HomeFriendThreadPending {
+        let wakes = wakes.clone();
+        client.try_read_home_friend_thread(visit, None, move || {
+            wakes.fetch_add(1, Ordering::Relaxed);
+        }).unwrap()
+    }
+
+    fn queued(rx: &mut mpsc::UnboundedReceiver<session::Queued>) -> HomeFriendThreadRequest {
+        let queued = rx.try_recv().unwrap();
+        // Exercise the actual public Command::clone, not a fixture substitute.
+        let Command::ReadHomeFriendThread(request) = Command::clone(queued.transfer_parts().0) else {
+            panic!("wrong home-thread command");
+        };
+        request
+    }
+
+    #[test]
+    fn w52_home_thread_command_clones_claim_once_and_reply_once() {
+        let (client, mut rx) = engine();
+        let visit = visit();
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let mut pending = enqueue(&client, &visit, &wakes);
+        let request = queued(&mut rx);
+        let duplicate = request.clone();
+        let winners: Vec<_> = std::thread::scope(|scope| {
+            let start = Arc::new(std::sync::Barrier::new(4));
+            let workers: Vec<_> = (0..4).map(|_| {
+                let (start, request) = (start.clone(), request.clone());
+                scope.spawn(move || {
+                    start.wait();
+                    request.claim_for_slot(false)
+                })
+            }).collect();
+            workers.into_iter().filter_map(|task| task.join().unwrap()).collect()
+        });
+        assert_eq!(winners.len(), 1);
+        assert!(duplicate.claim_for_slot(true).is_none());
+        assert!(request.claim_for_slot(false).is_none());
+        assert!(pending.poll().is_none(), "duplicate rejection must not consume the live reply");
+        winners.into_iter().next().unwrap().send(HomeFriendThreadReply::Unknown);
+        assert!(matches!(pending.poll(), Some(HomeFriendThreadReply::Unknown)));
+        assert_eq!(wakes.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn w52_home_thread_distinct_busy_reject_claims_only_its_own_reply() {
+        let (client, mut rx) = engine();
+        let first = visit();
+        let second = visit();
+        let wakes_a = Arc::new(AtomicUsize::new(0));
+        let wakes_b = Arc::new(AtomicUsize::new(0));
+        let mut a = enqueue(&client, &first, &wakes_a);
+        let ra = queued(&mut rx);
+        let active = ra.clone().claim_for_slot(false).unwrap();
+        assert!(ra.claim_for_slot(true).is_none());
+        let mut b = enqueue(&client, &second, &wakes_b);
+        let rb = queued(&mut rx);
+        assert!(rb.clone().claim_for_slot(true).is_none());
+        assert!(rb.claim_for_slot(false).is_none(), "busy rejection cannot be replayed after free");
+        assert!(matches!(b.poll(), Some(HomeFriendThreadReply::Unknown)));
+        assert_eq!(wakes_b.load(Ordering::Relaxed), 1);
+        assert!(a.poll().is_none());
+        active.send(HomeFriendThreadReply::Unknown);
+        assert!(matches!(a.poll(), Some(HomeFriendThreadReply::Unknown)));
+        assert_eq!(wakes_a.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn w52_home_thread_stale_drop_and_new_attempt_keep_single_weak_scope() {
+        let (client, mut rx) = engine();
+        let visit = visit();
+        let old_wakes = Arc::new(AtomicUsize::new(0));
+        let pending = enqueue(&client, &visit, &old_wakes);
+        let old_attempt = pending.attempt();
+        let old = queued(&mut rx);
+        let claim = old.clone().claim_for_slot(false).unwrap();
+        assert_eq!(claim.attempt, old_attempt);
+        let current = claim.current();
+        assert!(current());
+        // Expiry is independent of clone ownership; retained clones can't
+        // warm the visit, and the next explicit attempt has a different id.
+        *visit.lease.refreshed.lock().unwrap() =
+            std::time::Instant::now() - std::time::Duration::from_secs(3);
+        assert!(!current());
+        drop(pending);
+        assert_eq!(visit.lease.active.load(Ordering::Acquire), 0);
+        *visit.lease.refreshed.lock().unwrap() = std::time::Instant::now();
+        let new_wakes = Arc::new(AtomicUsize::new(0));
+        let mut next = enqueue(&client, &visit, &new_wakes);
+        assert_ne!(old_attempt, next.attempt());
+        assert!(!current());
+        assert!(old.claim_for_slot(false).is_none());
+        claim.send(HomeFriendThreadReply::Unknown); // receiver cancelled
+        assert_eq!(old_wakes.load(Ordering::Relaxed), 0);
+        let new = queued(&mut rx).claim_for_slot(false).unwrap();
+        let new_current = new.current();
+        assert!(new_current());
+        drop(visit); // only weak references on the request and pending
+        assert!(!new_current());
+        new.send(HomeFriendThreadReply::Unknown);
+        assert!(matches!(next.poll(), Some(HomeFriendThreadReply::Unknown)));
+        assert_eq!(new_wakes.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn w52_home_thread_unclaimed_drop_and_closed_queue_release_pending() {
+        let (client, mut rx) = engine();
+        let visit = visit();
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let mut pending = enqueue(&client, &visit, &wakes);
+        let request = queued(&mut rx);
+        let clone = request.clone();
+        drop(request);
+        assert!(pending.poll().is_none());
+        drop(clone);
+        assert!(matches!(pending.poll(), Some(HomeFriendThreadReply::Unknown)));
+        assert_eq!(wakes.load(Ordering::Relaxed), 0);
+        drop(pending);
+        assert_eq!(visit.lease.active.load(Ordering::Acquire), 0);
+        // The queued item can still be taken after cancellation, but its
+        // original Weak/attempt cannot authorize a request or wake UI.
+        let cancelled = enqueue(&client, &visit, &wakes);
+        let stale = queued(&mut rx);
+        let duplicate = stale.clone();
+        drop(cancelled);
+        let claimed = stale.claim_for_slot(false).unwrap();
+        assert!(!(claimed.current())());
+        assert!(duplicate.claim_for_slot(true).is_none());
+        claimed.send(HomeFriendThreadReply::Unknown);
+        assert_eq!(wakes.load(Ordering::Relaxed), 0);
+        assert_eq!(visit.lease.active.load(Ordering::Acquire), 0);
+        drop(rx);
+        assert!(client.try_read_home_friend_thread(&visit, None, || {
+            panic!("closed queue must not wake")
+        }).is_none());
+        assert_eq!(visit.lease.active.load(Ordering::Acquire), 0);
     }
 }
 
@@ -3751,10 +3952,10 @@ impl Client {
         let (reply, recv) = tokio::sync::oneshot::channel();
         let valid = Arc::downgrade(&visit.lease);
         let pending = HomeFriendThreadPending { attempt, recv, valid: valid.clone() };
-        let request = HomeFriendThreadRequest {
+        let request = HomeFriendThreadRequest::new(ClaimedHomeFriendThreadRequest {
             target: visit.target.clone(), cursor, family_id: visit.family_id,
             attempt, valid, reply, wake: Arc::new(wake),
-        };
+        });
         tx.send(session::Queued::new(Command::ReadHomeFriendThread(request), inbox)).ok()?;
         Some(pending)
     }

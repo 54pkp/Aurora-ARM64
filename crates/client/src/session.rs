@@ -6545,21 +6545,21 @@ fn w52_home_thread_family_requires_positive_adult_and_retires_old_receipts() {
 }
 
 struct HomeThreadRead {
-    request: crate::HomeFriendThreadRequest,
+    request: crate::ClaimedHomeFriendThreadRequest,
     generation: u64,
     access: crate::HomeFriendThreadAccess,
     task: std::pin::Pin<Box<dyn Future<Output=crate::feed::FriendThreadReceipt> + Send>>,
 }
 
 impl HomeThreadRead {
-    fn live(request: &crate::HomeFriendThreadRequest, st: &Online) -> bool {
+    fn live(request: &crate::ClaimedHomeFriendThreadRequest, st: &Online) -> bool {
         st.live_social() && st.account != "demo" && st.voice.friends_ready
             && request.target.home_transport(st.me, st.launch_epoch)
                 .is_some_and(|friend| st.friends.get(&friend) == Some(&Relationship::Friend))
             && (request.current())()
     }
 
-    fn start(request: crate::HomeFriendThreadRequest, st: &Online) -> Option<Self> {
+    fn start(request: crate::ClaimedHomeFriendThreadRequest, st: &Online) -> Option<Self> {
         let Some(access) = st.home_thread_family.permit(request.family_id).filter(|p| p.is_current())
             .filter(|_| Self::live(&request, st)) else {
                 request.send(crate::HomeFriendThreadReply::Unknown);
@@ -12371,10 +12371,8 @@ async fn online(
                     if st.live_social() { tokio::spawn(crate::detail_social::load_news(conn.clone(),st.me,app_id,language,chat_sink.clone())); }
                 }
                 Some(Command::ReadHomeFriendThread(request)) => {
-                    if home_thread_read.is_none() {
-                        home_thread_read = HomeThreadRead::start(request, &st);
-                    } else {
-                        request.send(crate::HomeFriendThreadReply::Unknown);
+                    if let Some(claimed) = request.claim_for_slot(home_thread_read.is_some()) {
+                        home_thread_read = HomeThreadRead::start(claimed, &st);
                     }
                 }
                 Some(Command::PostStatusScoped(request)) => status_posts.submit(request, &st),
