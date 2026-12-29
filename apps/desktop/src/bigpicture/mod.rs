@@ -1316,6 +1316,9 @@ pub struct BigPicture {
     quick_access: Option<quick_access::QuickAccess>,
     // One return ticket for a Settings visit explicitly entered from QAM.
     qam_return_section: Option<quick_access::Section>,
+    // Only the exact original Bluetooth Settings child visit may recall a
+    // typed source row. Parent section return itself keeps its old contract.
+    qam_bluetooth_return: Option<(Page, usize, u64, quick_access::BluetoothQamRecall)>,
     qam_voice_return: Option<QamVoiceReturn>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     managed_game_hud_profile: quick_access::ManagedHudProfile,
@@ -1640,6 +1643,7 @@ impl BigPicture {
             self.truncate_pages(0);
         }
         self.qam_return_section = None;
+        self.qam_bluetooth_return = None;
         self.menu = None;
         self.quick_access = None;
         self.game_gear_menu = None;
@@ -1788,6 +1792,7 @@ impl BigPicture {
     pub fn open_menu(&mut self, now: f64) {
         self.force_quit = None;
         self.qam_return_section = None;
+        self.qam_bluetooth_return = None;
         self.qam_voice_return = None;
         self.close_m3_overlays();
         self.support_pending = None;
@@ -2123,6 +2128,7 @@ impl BigPicture {
             | client::Event::GameStarted { .. })
         {
             self.qam_return_section = None;
+            self.qam_bluetooth_return = None;
         }
         #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
         if matches!(event, client::Event::Link(_) | client::Event::LoggedOut { .. }
@@ -2286,6 +2292,7 @@ impl BigPicture {
         // The stack may contain account-specific search, media or installation pages.
         // Leave video_on intact until the screen dispatcher stops the player.
         self.qam_return_section = None;
+        self.qam_bluetooth_return = None;
         self.truncate_pages(0);
         self.support_pending = None;
         self.store_handoff = None;
@@ -2775,6 +2782,7 @@ impl BigPicture {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         crate::odin_sway::nested::invalidate(true);
         self.qam_return_section = None;
+        self.qam_bluetooth_return = None;
         self.clear_controller_property_returns();
         self.gap6_keyboard_active = false;
         #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -3922,6 +3930,7 @@ impl BigPicture {
         }
         if self.qam_return_section.is_some() && !self.stack.contains(&Page::Settings) {
             self.qam_return_section = None;
+            self.qam_bluetooth_return = None;
         }
         self.arrive(now, 0.0);
     }
@@ -4046,6 +4055,8 @@ impl BigPicture {
             self.remember();
             self.retire_news_entries_from(self.stack.len() - 1);
             let running_pop=self.running_controller_return.as_ref().is_some_and(|origin|origin.root_child_current(self));
+            let qam_bluetooth_child_visit = self.page_focus_epoch;
+            let qam_bluetooth_section = self.settings.is_section(settings::BLUETOOTH);
             let popped = self.stack.pop();
             let running_restore=if running_pop {
                 self.running_controller_return.take().filter(|origin|
@@ -4068,11 +4079,18 @@ impl BigPicture {
                 .map(|origin|(origin,self.page_focus_epoch));
             if matches!(popped, Some(Page::Settings))
                 && !matches!(self.stack.last(), Some(Page::Settings))
-                && let Some(section) = self.qam_return_section.take()
-                && self.can_restore_qam()
             {
-                self.quick_access = Some(quick_access::QuickAccess::new(now, section));
-                self.apply_focus_event(focus_arbitrator::FocusEvent::OpenRightQam);
+                let recall = self.qam_bluetooth_return.take().filter(|(parent, depth, child_visit, _)|
+                    qam_bluetooth_section && *child_visit == qam_bluetooth_child_visit
+                        && *depth == self.stack.len() && parent == &self.page());
+                if let Some(section) = self.qam_return_section.take() && self.can_restore_qam() {
+                    let mut drawer = quick_access::QuickAccess::new(now, section);
+                    if section == quick_access::Section::System && let Some((_, _, _, recall)) = recall {
+                        drawer.arm_bluetooth_recall(recall);
+                    }
+                    self.quick_access = Some(drawer);
+                    self.apply_focus_event(focus_arbitrator::FocusEvent::OpenRightQam);
+                }
             }
         } else if self.in_game() {
             self.active = false;
@@ -4112,6 +4130,7 @@ impl BigPicture {
         self.remember();
         let slide = if tab.index() >= self.tab.index() { 1.0 } else { -1.0 };
         self.qam_return_section = None;
+        self.qam_bluetooth_return = None;
         self.truncate_pages(0);
         self.tab = tab;
         if tab == Tab::Home {
@@ -4171,11 +4190,30 @@ impl BigPicture {
             // PIN-gated navigation did not create a Settings visit.
             return;
         }
+        self.qam_bluetooth_return = None;
         self.qam_return_section = (!self.in_game() && self.playback == Playback::Idle).then_some(return_qam);
         self.quick_access = None;
         if self.focus_arbitrator.active_layer() == focus_arbitrator::ForegroundLayer::RightQam {
             self.apply_focus_event(focus_arbitrator::FocusEvent::CloseTopOverlay);
         }
+    }
+
+    fn open_bluetooth_settings_from_qam(&mut self, recall: quick_access::BluetoothQamRecall, now: f64) -> bool {
+        // Only the already eligible launcher Settings route has a proven B
+        // return. The existing Settings helper remains the sole PIN gate.
+        if !self.active || self.in_game() || self.playback != Playback::Idle
+            || recall.scope.page_visit != self.page_focus_epoch
+            || recall.scope.account == 0 || recall.scope.login == 0 || recall.scope.launch_epoch == 0
+            || recall.scope.game.is_some() || !recall.scroll.is_finite() || recall.scroll < 0.0
+        { return false; }
+        let parent = self.page();
+        let depth = self.stack.len();
+        self.open_settings_from_qam(settings::BLUETOOTH, quick_access::Section::System, now);
+        if self.stack.len() != depth + 1 || self.page() != Page::Settings
+            || self.qam_return_section != Some(quick_access::Section::System)
+        { return false; }
+        self.qam_bluetooth_return = Some((parent, depth, self.page_focus_epoch, recall));
+        true
     }
 
     fn recording_drawer_blocked(&self) -> bool {
@@ -4216,6 +4254,7 @@ impl BigPicture {
         let launched = self.playback == Playback::Idle && target != Playback::Idle;
         if launched {
             self.qam_return_section = None;
+            self.qam_bluetooth_return = None;
         }
         self.playback = target;
         launched
@@ -14225,6 +14264,53 @@ mod guide_tests {
             bp.open_settings_at(settings::CONTROLLER, 6.0);
             bp.back(7.0);
             assert!(bp.quick_access.is_none());
+        }
+    }
+
+    #[test]
+    fn w52_bluetooth_settings_back_recalls_only_exact_original_child_and_row() {
+        use quick_access::{BluetoothQamRecall, Section};
+        use steam_ui::qam::quick_settings::{BluetoothSettingsEntry, QuickSettingsDragScope};
+        use focus_arbitrator::{FocusEvent, ForegroundLayer};
+        for entry in [BluetoothSettingsEntry::AddDevice, BluetoothSettingsEntry::Options] {
+            for boundary in 0..3 {
+                let mut bp = BigPicture { active: true, ..Default::default() };
+                bp.bind_chat_account(1);
+                bp.open(Page::Game(570), 0.0);
+                bp.quick_access = Some(quick_access::QuickAccess::new(1.0, Section::System));
+                bp.apply_focus_event(FocusEvent::OpenRightQam);
+                let recall = BluetoothQamRecall { entry, scroll: 72.0, scope: QuickSettingsDragScope {
+                    account: 1, login: 2, launch_epoch: 3, game: None, launch_revision: 0,
+                    drawer: 4, visit: 5, page_visit: bp.page_focus_epoch, configure: None,
+                    viewport: egui::ViewportId::ROOT, pixels_per_point: 1.0f32.to_bits(),
+                    bounds: Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(440.0, 800.0)),
+                } };
+                let stale = BluetoothQamRecall { scope: QuickSettingsDragScope {
+                    page_visit: recall.scope.page_visit.wrapping_add(1), ..recall.scope
+                }, ..recall };
+                assert!(!bp.open_bluetooth_settings_from_qam(stale, 1.5));
+                assert_eq!(bp.page(), Page::Game(570));
+                assert!(bp.open_bluetooth_settings_from_qam(recall, 2.0));
+                assert_eq!(bp.page(), Page::Settings);
+                assert!(bp.settings.is_section(settings::BLUETOOTH));
+                assert!(bp.quick_access.is_none());
+                if boundary == 1 {
+                    bp.open(Page::Settings, 2.5);
+                    bp.back(2.6);
+                    assert_eq!(bp.page(), Page::Settings);
+                } else if boundary == 2 {
+                    bp.bind_chat_account(2);
+                    assert!(bp.qam_bluetooth_return.is_none() && bp.qam_return_section.is_none());
+                    continue;
+                }
+                bp.back(3.0);
+                assert_eq!(bp.page(), Page::Game(570));
+                assert_eq!(bp.focus_arbitrator.active_layer(), ForegroundLayer::RightQam);
+                let drawer = bp.quick_access.as_ref().unwrap();
+                assert_eq!(drawer.section, Section::System);
+                assert_eq!(drawer.pending_bluetooth_recall(), (boundary == 0).then_some(recall));
+                assert!(bp.qam_bluetooth_return.is_none() && bp.qam_return_section.is_none());
+            }
         }
     }
 

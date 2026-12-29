@@ -176,8 +176,38 @@ pub(crate) enum QuickSettingsSectionIntent {
     ToggleAirplaneMode(bool),
     ToggleWifi(bool),
     ToggleBluetooth(bool),
+    OpenBluetoothSettings(BluetoothSettingsEntry),
     ToggleNightMode,
     ToggleAutoScaleUi,
+}
+
+/// Two different, real navigation controls; neither is a radio command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BluetoothSettingsEntry { AddDevice, Options }
+
+impl BluetoothSettingsEntry {
+    pub(crate) fn id(self) -> Id {
+        row_id(match self { Self::AddDevice => "bluetooth-add-device", Self::Options => "bluetooth-options" })
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self { Self::AddDevice => t!("Add Device"), Self::Options => t!("Options") }
+    }
+
+    fn icon(self) -> &'static str {
+        match self { Self::AddDevice => icons::PLUS, Self::Options => icons::GEAR }
+    }
+
+    pub(crate) fn from_id(id: Id) -> Option<Self> {
+        [Self::AddDevice, Self::Options].into_iter().find(|entry| entry.id() == id)
+    }
+}
+
+pub(crate) fn bluetooth_navigation_visible(
+    model: &QuickSettingsSectionsModel, availability: QuickSettingsAvailability,
+) -> bool {
+    availability.bluetooth_navigation_available && availability.bluetooth_disabled.is_none()
+        && model.bluetooth_enabled == Some(true)
 }
 
 /// Build the switch from native radio readback, never AP association or an
@@ -261,12 +291,145 @@ pub(crate) struct QuickSettingsAvailability {
     pub airplane_disabled: Option<&'static str>,
     pub wifi_disabled: Option<&'static str>,
     pub bluetooth_disabled: Option<&'static str>,
+    // The host must separately prove the live, permitted Settings route;
+    // a fixture or generic radio projection alone is not route authority.
+    pub bluetooth_navigation_available: bool,
     pub brightness_disabled: Option<&'static str>,
     pub microphone_disabled: Option<&'static str>,
     /// Readback from the same physical source as the displayed gain; not a write credential.
     pub microphone_muted: Option<bool>,
     pub night_mode_disabled: Option<&'static str>,
     pub auto_scale_disabled: Option<&'static str>,
+}
+
+#[test]
+fn w52_bluetooth_navigation_is_confirmed_on_only_and_keeps_real_stock_neighbors() {
+    let mut model = QuickSettingsSectionsModel {
+        brightness_pct: Some(40), can_set_brightness: true, volume_pct: Some(50),
+        volume_muted: false, can_set_volume: true, microphone_pct: Some(30),
+        airplane_mode: Some(false), wifi_enabled: Some(true), bluetooth_enabled: Some(true),
+        night_mode: Some(false), auto_scale_ui: Some(false),
+    };
+    let available = QuickSettingsAvailability { bluetooth_navigation_available: true, ..Default::default() };
+    for scale in [1.0, 1.25, 1.42, 1.5] {
+        let pane = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(440.0, 1050.0));
+        let span = panel_paint::qam_content_span(pane, scale);
+        for on in [None, Some(false), Some(true)] {
+            model.bluetooth_enabled = on;
+            for reason in [None, Some("Busy"), Some("Unavailable")] {
+                for route in [false, true] {
+                    let availability = QuickSettingsAvailability {
+                        bluetooth_disabled: reason, bluetooth_navigation_available: route, ..available
+                    };
+                    let expected = on == Some(true) && reason.is_none() && route;
+                    let layout = QuickRowsLayout::new(pane, span, pane.top(), scale, &model, availability);
+                    assert_eq!(layout.rows[8].is_some(), expected);
+                    assert_eq!(layout.rows[9].is_some(), expected);
+                    assert!(layout.rows[5].is_some(), "the original Bluetooth switch remains in its stock slot");
+                    if expected {
+                        let [add, options] = [BluetoothSettingsEntry::AddDevice, BluetoothSettingsEntry::Options];
+                        let bt = row_id("system-bluetooth");
+                        assert_eq!(layout.neighbor(bt, Dir::Down, pane).map(|r| r.id), Some(add.id()));
+                        assert_eq!(layout.neighbor(add.id(), Dir::Down, pane).map(|r| r.id), Some(options.id()));
+                        assert_eq!(layout.neighbor(options.id(), Dir::Down, pane).map(|r| r.id), Some(row_id("night-mode")));
+                        assert_eq!(layout.neighbor(options.id(), Dir::Up, pane).map(|r| r.id), Some(add.id()));
+                        assert!(layout.rows[5].unwrap().rect.bottom() <= layout.rows[8].unwrap().rect.top());
+                        assert!(layout.rows[8].unwrap().rect.bottom() <= layout.rows[9].unwrap().rect.top());
+                        assert!(layout.rows[9].unwrap().rect.bottom() <= layout.rows[6].unwrap().rect.top());
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn w52_bluetooth_nav_real_paint_requires_current_whole_row_and_same_contact() {
+    use egui::{Event, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
+    let model = QuickSettingsSectionsModel {
+        brightness_pct: Some(40), can_set_brightness: true, volume_pct: Some(50),
+        volume_muted: false, can_set_volume: true, microphone_pct: Some(30),
+        airplane_mode: Some(false), wifi_enabled: Some(true), bluetooth_enabled: Some(true),
+        night_mode: Some(false), auto_scale_ui: Some(false),
+    };
+    let availability = QuickSettingsAvailability { bluetooth_navigation_available: true, ..Default::default() };
+    for scale in [1.0, 1.42, 1.5] {
+        for entry in [BluetoothSettingsEntry::AddDevice, BluetoothSettingsEntry::Options] {
+            let ctx = egui::Context::default();
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1200.0));
+            let pane = Rect::from_min_size(egui::pos2(300.0, 100.0), egui::vec2(440.0, 1000.0));
+            let span = panel_paint::qam_content_span(pane, scale);
+            let layout = QuickRowsLayout::new(pane, span, pane.top(), scale, &model, availability);
+            let rect = layout.rows.iter().flatten().find(|r| r.id == entry.id()).unwrap().rect;
+            assert!(pane.contains_rect(rect));
+            let pos = rect.center();
+            let mut focus = Focus::default();
+            let mut now = 1.0;
+            let mut frame = |focus: &mut Focus, visit: u64, active: bool, press: bool,
+                on: Option<bool>, viewport: Rect, events: Vec<Event>| {
+                now += 0.1;
+                let mut got = None;
+                let current = QuickSettingsSectionsModel { bluetooth_enabled: on, ..model };
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(now),
+                    events, ..Default::default() }, |ui| {
+                    focus.begin(ui, None, press);
+                    let drag = QuickSettingsDragTargets { scope: Some(QuickSettingsDragScope {
+                        account: 1, login: 2, launch_epoch: 3, game: None, launch_revision: 0,
+                        drawer: 4, visit, page_visit: 5, configure: Some(6),
+                        viewport: ui.ctx().viewport_id(), pixels_per_point: ui.ctx().pixels_per_point().to_bits(),
+                        bounds: viewport,
+                    }), ..Default::default() };
+                    got = draw_scoped_quick_settings_sections(ui, focus, None, 0, pane, viewport,
+                        pane.top(), scale, active, false, Place::Page, &current, availability, drag).1;
+                    focus.end(&[row_id("system-bluetooth")], row_id("system-bluetooth"));
+                });
+                out.textures_delta.clear();
+                got
+            };
+            let edge = |finger, down| vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton { pos, button: PointerButton::Primary, pressed: down, modifiers: Modifiers::NONE },
+                Event::Touch { device_id: TouchDeviceId(1), id: TouchId(finger),
+                    phase: if down { TouchPhase::Start } else { TouchPhase::End }, pos, force: None },
+            ];
+            assert_eq!(frame(&mut focus, 7, true, false, Some(true), pane, vec![]), None);
+            assert!(focus.exists(entry.id()), "actual current navigation row must be registered");
+            focus.current = Some(entry.id());
+            assert_eq!(frame(&mut focus, 7, true, true, Some(true), pane, vec![]),
+                Some(QuickSettingsSectionIntent::OpenBluetoothSettings(entry)));
+            assert_eq!(frame(&mut focus, 7, true, false, Some(true), pane, vec![]), None);
+            assert_eq!(frame(&mut focus, 7, true, false, Some(true), pane, edge(1, true)), None);
+            assert_eq!(frame(&mut focus, 7, true, false, Some(true), pane, edge(1, false)),
+                Some(QuickSettingsSectionIntent::OpenBluetoothSettings(entry)));
+            for (new_visit, covered, on, wrong_finger, clipped) in [
+                (8, false, Some(true), false, false), (7, true, Some(true), false, false),
+                (7, false, None, false, false), (7, false, Some(true), true, false),
+                (7, false, Some(true), false, true),
+            ] {
+                assert_eq!(frame(&mut focus, 7, true, false, Some(true), pane, vec![]), None);
+                assert_eq!(frame(&mut focus, 7, true, false, Some(true), pane, edge(2, true)), None);
+                let view = if clipped { Rect::from_min_max(pane.min, egui::pos2(pane.right(), rect.center().y)) } else { pane };
+                assert_eq!(frame(&mut focus, new_visit, !covered, false, on, view,
+                    edge(if wrong_finger { 3 } else { 2 }, false)), None);
+                if covered || on.is_none() || clipped { assert!(!focus.exists(entry.id())); }
+                if wrong_finger {
+                    // Retire the synthetic original contact before the next
+                    // independent gesture; this is not an activation edge.
+                    assert_eq!(frame(&mut focus, 7, true, false, Some(true), pane, vec![
+                        Event::Touch { device_id: TouchDeviceId(1), id: TouchId(2),
+                            phase: TouchPhase::Cancel, pos, force: None },
+                        Event::PointerGone,
+                    ]), None);
+                }
+            }
+            // The switch's established A still emits only its original toggle,
+            // not the new Settings navigation.
+            assert_eq!(frame(&mut focus, 7, true, false, Some(true), pane, vec![]), None);
+            focus.current = Some(row_id("system-bluetooth"));
+            assert_eq!(frame(&mut focus, 7, true, true, Some(true), pane, vec![]),
+                Some(QuickSettingsSectionIntent::ToggleBluetooth(false)));
+        }
+    }
 }
 
 fn microphone_icon(muted: Option<bool>) -> QamRowIcon {
@@ -591,10 +754,14 @@ fn new_level_motion(events: &[egui::Event], contact: QamContact, previous: egui:
     })
 }
 
-const QUICK_ROWS: [&str; 8] = [
+const QUICK_ROWS: [&str; 10] = [
     "brightness", "volume", "microphone", "system-airplane", "system-wifi",
     "system-bluetooth", "night-mode", "auto-scale-ui",
+    "bluetooth-add-device", "bluetooth-options",
 ];
+// Keep the eight stable row indexes and put the conditional entries exactly
+// after the Bluetooth switch in real vertical paint/traversal order.
+const QUICK_ROW_ORDER: [usize; 10] = [0, 1, 2, 3, 4, 5, 8, 9, 6, 7];
 
 #[derive(Clone, Copy)]
 struct QuickRow {
@@ -682,7 +849,7 @@ fn quick_reason_galley(p: &egui::Painter, span: egui::Rangef, s: f32, text: &str
 
 struct QuickRowsLayout {
     headers: [Rect; 4],
-    rows: [Option<QuickRow>; 8],
+    rows: [Option<QuickRow>; 10],
     notes: Vec<(Rect, std::sync::Arc<egui::Galley>)>,
     end: f32,
 }
@@ -706,11 +873,14 @@ impl QuickRowsLayout {
             model.bluetooth_enabled.is_some() && availability.bluetooth_disabled.is_none(),
             model.night_mode.is_some() && availability.night_mode_disabled.is_none(),
             model.auto_scale_ui.is_some() && availability.auto_scale_disabled.is_none(),
+            bluetooth_navigation_visible(model, availability),
+            bluetooth_navigation_visible(model, availability),
         ];
         let mut headers = [Rect::NOTHING; 4];
-        let mut rows = [None; 8];
+        let mut rows = [None; 10];
         let mut notes = Vec::new();
-        for (section, (range, group)) in [0..1, 1..3, 3..7, 7..8]
+        for (section, (range, group)) in [&QUICK_ROW_ORDER[..1], &QUICK_ROW_ORDER[1..3],
+            &QUICK_ROW_ORDER[3..9], &QUICK_ROW_ORDER[9..]]
             .into_iter().zip(reason_notes).enumerate()
         {
             let header = Rect::from_min_max(
@@ -719,8 +889,9 @@ impl QuickRowsLayout {
             );
             headers[section] = header;
             y = header.bottom() + panel_paint::SECTION_HEADER_GAP_CSS * s;
-            for index in range {
+            for &index in range {
                 if index == 2 && model.microphone_pct.is_none() { continue; }
+                if index >= 8 && !enabled[index] { continue; }
                 let height = if index < 3 { panel_paint::SLIDER_ROW_HEIGHT_CSS }
                     else { panel_paint::TOGGLE_ROW_HEIGHT_CSS };
                 let rect = Rect::from_min_max(
@@ -757,18 +928,19 @@ impl QuickRowsLayout {
         // The host registers this real first extension card even while
         // scrolling. Returning from it must resolve the stock neighbour
         // before the visible-list fallback, which omits a clipped Auto row.
+        let ordered = QUICK_ROW_ORDER.map(|index| self.rows[index]);
         if dir == Dir::Up && from == row_id("system-output") {
-            return self.rows.iter().rev().flatten().copied().find(|r| can_reveal(*r));
+            return ordered.iter().rev().flatten().copied().find(|r| can_reveal(*r));
         }
-        let index = self.rows.iter().position(|r| r.is_some_and(|r| r.id == from && r.enabled))?;
+        let index = ordered.iter().position(|r| r.is_some_and(|r| r.id == from && r.enabled))?;
         match dir {
-            Dir::Up => self.rows[..index].iter().rev().flatten().copied().find(|r| can_reveal(*r)),
-            Dir::Down => self.rows[index + 1..].iter().flatten().copied().find(|r| can_reveal(*r)),
+            Dir::Up => ordered[..index].iter().rev().flatten().copied().find(|r| can_reveal(*r)),
+            Dir::Down => ordered[index + 1..].iter().flatten().copied().find(|r| can_reveal(*r)),
             _ => None,
         }
     }
 
-    fn enabled_mask(&self) -> u8 {
+    fn enabled_mask(&self) -> u16 {
         self.rows.iter().enumerate().fold(0, |mask, (i, row)|
             mask | if row.is_some_and(|r| r.enabled) { 1 << i } else { 0 })
     }
@@ -804,6 +976,11 @@ fn current_row_reveal_pass(ctx: &egui::Context) -> Option<RowRevealPass> {
     let key = row_reveal_key(ctx, "pass");
     let pass = ctx.cumulative_pass_nr();
     ctx.data(|d| d.get_temp::<RowRevealPass>(key)).filter(|value| value.pass == pass)
+}
+
+pub(crate) fn current_navigation_scroll(ctx: &egui::Context) -> Option<f32> {
+    current_row_reveal_pass(ctx).filter(|p| p.scroll_pos.is_finite() && p.scroll_pos >= 0.0)
+        .map(|p| p.scroll_pos)
 }
 
 /// Keep the stock first page intact. The real Aurora audio device controls
@@ -857,7 +1034,7 @@ struct RevealScope {
     pane: Rect,
     clip: Rect,
     scale_bits: u32,
-    available: u8,
+    available: u16,
 }
 
 #[derive(Clone, Copy)]
@@ -1386,6 +1563,81 @@ pub(crate) fn draw_scoped_quick_settings_sections(
             && hit.is_some_and(|h| h.activated)).map(|on| !on)
     };
 
+    // Bluetooth navigation is intentionally not a toggle/step. Require the
+    // exact previously fully drawn action row in the current owner before
+    // either a fresh controller A or the same-contact click may navigate.
+    let draw_bluetooth_navigation = |index: usize, entry: BluetoothSettingsEntry, focus: &mut Focus| -> bool {
+        let key = ui.id().with(entry.id()).with("qam-bt-navigation");
+        let previous = take_quick_toggle_press(ui.ctx(), key.with("press"));
+        let row = layout.rows[index];
+        let visible = row.and_then(|row| rail::visible_whole_row(row.rect, viewport, ui_clip, allow_partial_bottom));
+        let target = row.zip(visible).filter(|(row, visible)| row.enabled && active
+            && ui.opacity() >= 0.99 && visible.contains_rect(row.rect) && clip.contains_rect(row.rect)
+            && drag_scope.is_some() && !manual_scroll
+            && super::super::super::handoff::focused(ui.ctx()))
+            .map(|(row, _)| QuickToggleTarget { scope: drag_scope, face: row.rect, readback: true });
+        let prior_target = observe_target(ui.ctx(), key.with("paint"), frame, target);
+        let Some((QuickRow { id, rect, .. }, visible)) = row.zip(visible) else { return false; };
+        let stable = target.is_some() && prior_target == Some(target);
+        let prior = previous.filter(|p| stable && p.scope == drag_scope && p.rect == rect
+            && p.readback && (p.frame == frame || p.frame.checked_add(1) == Some(frame)));
+        let contains = |pos| rect.contains(pos);
+        let (contact, release_matches) = ui.input(|i| {
+            let events = &i.raw.events;
+            if !stable || (pointer_pressed && pointer_released) || events.iter().any(|event| match event {
+                egui::Event::WindowFocused(false) => true,
+                egui::Event::Touch { phase: egui::TouchPhase::Move, pos, .. } => !contains(*pos),
+                _ => false,
+            }) { return (None, false); }
+            let contact = if pointer_pressed {
+                drag_contact(events, None, true, contains)
+            } else if pointer_released {
+                prior.map(|p| p.contact)
+            } else {
+                drag_contact(events, prior.map(|p| p.contact), false, contains)
+            };
+            let released = pointer_released && contact.is_some_and(|c| toggle_release_matches(events, c, rect));
+            (contact, released)
+        });
+        if target.is_some() && landing == Some(id) { focus.redirect_direction(id); }
+        let hit_clip = if pointer_released && !release_matches { Rect::NOTHING }
+            else { visible.intersect(clip) };
+        let hit = target.is_some().then(|| focus.item(ui, id, rect, hit_clip, place));
+        if stable && pointer_down && pointer_pos.is_some_and(contains)
+            && let Some(contact) = contact
+            && (prior.is_some() && !pointer_pressed
+                || hit.as_ref().and_then(|h| h.response.as_ref())
+                    .is_some_and(|r| r.is_pointer_button_down_on()))
+        {
+            ui.ctx().data_mut(|data| data.insert_temp(key.with("press"), QuickTogglePress {
+                scope: drag_scope, rect, readback: true, contact, frame,
+            }));
+        }
+        let focused = hit.as_ref().is_some_and(|h| h.focused);
+        if focused { focus.hide_ring(); }
+        let p = ui.painter().with_clip_rect(visible);
+        let font = w::font_medium(15.0 * s);
+        let palette = SteamSkinPalette::steam_deck_dark();
+        let label = entry.label();
+        if compact_navigation(rect.width(), paint::text_width(&p, label, font.clone()),
+            paint::text_width(&p, icons::CARET_RIGHT, w::font_medium(14.0 * s)), s)
+        {
+            steam_skin_panels::paint_qam_field_surface(&p, rect, focused, s);
+            let inset = (8.0 * s).min(rect.width() * 0.1);
+            let cell = Rect::from_min_size(egui::pos2(rect.left() + inset, rect.top()),
+                egui::vec2((rect.width() - 2.0 * inset).max(1.0), rect.height()));
+            super::super::chrome::paint_cell_label(&p, cell, label, font, palette.text_primary);
+        } else {
+            steam_skin_panels::paint_qam_action_row(&p, rect, entry.icon(), label, icons::CARET_RIGHT,
+                focused, false, s, &palette);
+        }
+        // A controller A cannot borrow a held/starting pointer. A valid
+        // release is the sole pointer-owned activation in this batch.
+        let pointer_batch = pointer_pressed || pointer_down || pointer_released;
+        stable && (!pointer_batch || (!pointer_pressed && !pointer_down && release_matches))
+            && hit.is_some_and(|h| h.activated)
+    };
+
     // 1. 亮度
     // Keep the stock section headings, even when a capability is unavailable.
     // Readback reasons are measured in the shared scroll body, not ellipsized
@@ -1477,6 +1729,13 @@ pub(crate) fn draw_scoped_quick_settings_sections(
     ) && intent.is_none()
     {
         intent = Some(Intent::ToggleBluetooth(next));
+    }
+    // Paint both siblings even when a prior control owns this frame. Only
+    // the first admitted intent can leave the drawer.
+    for (index, entry) in [(8, BluetoothSettingsEntry::AddDevice), (9, BluetoothSettingsEntry::Options)] {
+        if draw_bluetooth_navigation(index, entry, focus) && intent.is_none() {
+            intent = Some(Intent::OpenBluetoothSettings(entry));
+        }
     }
     if draw_toggle(
         6,
