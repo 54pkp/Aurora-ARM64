@@ -37,7 +37,7 @@ pub(crate) mod remote_play;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub(crate) mod odin;
 mod osk;
-#[cfg(target_os = "linux")]
+#[cfg(any(test, target_os = "linux"))]
 mod osk_draft_text;
 pub(crate) mod osk_prefs;
 #[cfg(any(test, target_os = "linux"))]
