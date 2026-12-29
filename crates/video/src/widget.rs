@@ -4,6 +4,7 @@
 
 use crate::{Player, Status};
 use egui::{Align2, Color32, CornerRadius, Id, Key, Pos2, Rect, Sense, Ui, pos2, vec2};
+use std::sync::atomic::{AtomicU64, Ordering};
 use i18n::t;
 use ui::{Theme, widgets as w};
 
@@ -18,19 +19,129 @@ const GEAR: &str = "\u{E272}";
 const REPLAY: &str = "\u{E036}";
 const CHECK: &str = "\u{E182}";
 
+// A replaced Player can reuse both the same egui scope and numeric decode
+// epoch. A process-local non-reused identity also retires its pointer receipt.
+static NEXT_WIDGET: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Copy, PartialEq)]
+struct SeekScope {
+    view: Id,
+    epoch: u64,
+    bar: Rect,
+    duration: f64,
+}
+
+#[derive(Clone, Copy)]
+struct SeekDrag {
+    scope: SeekScope,
+    target: f64,
+}
+
 /// Per-player UI state.
-#[derive(Default)]
 pub(crate) struct UiState {
+    instance: u64,
     /// When the pointer last moved over the player.
     moved: f64,
     last_pointer: Option<Pos2>,
     /// Seek position while dragging the bar.
-    drag: Option<f64>,
+    drag: Option<SeekDrag>,
     menu: bool,
     /// When this player was first shown.
     shown: Option<f64>,
     fs_logged: bool,
     fs_focused: bool,
+}
+
+impl Default for UiState {
+    fn default() -> Self {
+        let instance = NEXT_WIDGET.fetch_update(Ordering::Relaxed, Ordering::Relaxed,
+            |id| id.checked_add(1)).expect("Video widget identity exhausted");
+        Self {
+            instance, moved: 0.0, last_pointer: None, drag: None, menu: false,
+            shown: None, fs_logged: false, fs_focused: false,
+        }
+    }
+}
+
+impl UiState {
+    fn seek_gesture(&mut self, scope: SeekScope, live: bool, pressed: bool,
+        held: bool, released: bool, target: Option<f64>) -> Option<f64>
+    {
+        if !live || !scope.bar.is_positive() || !scope.bar.is_finite()
+            || !scope.duration.is_finite() || scope.duration <= 0.0 {
+            self.drag = None;
+            return None;
+        }
+        if self.drag.is_some_and(|d| d.scope != scope) { self.drag = None; }
+        let target = target.filter(|t| t.is_finite()).map(|t| t.clamp(0.0, scope.duration));
+        // An observed held pointer or a release alone cannot originate a seek.
+        // Require this widget's explicit press, including a same-frame tap.
+        if pressed {
+            self.drag = target.map(|target| SeekDrag { scope, target });
+        }
+        if let Some(drag) = self.drag.as_mut() && (held || released) && let Some(target) = target {
+            drag.target = target;
+        }
+        if released { return self.drag.take().map(|d| d.target); }
+        if !held { self.drag = None; }
+        None
+    }
+}
+
+fn input_live(ui: &Ui) -> bool {
+    ui.is_enabled() && ui.is_visible() && ui.ctx().current_pass_index() == 0
+        && !ui.ctx().will_discard() && ui.input(|i| {
+            i.raw.focused && i.viewport().focused != Some(false)
+                && i.viewport().minimized != Some(true)
+                && !i.raw.events.iter().any(|event| matches!(event,
+                    egui::Event::WindowFocused(false) |
+                    egui::Event::Touch { phase: egui::TouchPhase::Cancel, .. }))
+        })
+}
+
+fn widget_id(ui: &Ui, player: &Player, fullscreen: bool) -> Id {
+    ui.scope_id().with(("video", player.ui.instance, ui.ctx().viewport_id(), fullscreen))
+}
+
+fn seek_bar_rect(rect: Rect, fullscreen: bool) -> Rect {
+    let pad = if fullscreen { 24.0 } else { 12.0 };
+    Rect::from_min_max(pos2(rect.left() + pad, rect.bottom() - 46.0),
+        pos2(rect.right() - pad, rect.bottom() - 32.0))
+}
+
+// Like Player::seek, but compare the drag/keyboard witness while taking the
+// actual seek lock. Checking then calling the generic seek would leave a
+// decoder-initiated epoch transition between the check and publication.
+fn seek_from_widget(p: &mut Player, epoch: u64, duration: f64, requested: f64) -> bool {
+    let selection = p.sh.local.as_ref().and_then(|c| c.selection_bounds());
+    let local = p.sh.local.is_some();
+    let mut st = p.sh.lock();
+    if st.epoch != epoch || p.sh.stopped() || st.error.is_some() || st.epoch == u64::MAX
+        || st.duration.to_bits() != duration.to_bits() || !duration.is_finite()
+        || duration <= 0.0 || !requested.is_finite() {
+        return false;
+    }
+    let t = if let Some(bounds) = selection {
+        let Some(target) = bounds.target_seconds(requested) else { return false; };
+        target
+    } else if local {
+        let Some(target) = st.ordinary_local_target(requested) else { return false; };
+        target
+    } else { requested.clamp(0.0, duration) };
+    // Seeking from EOF positions the picture. Do not carry a terminal
+    // status into a subsequent Play, which would restart at zero instead.
+    if p.status == Status::Ended { st.paused = true; }
+    st.restart(t);
+    if local { st.target = t; st.clock = t; }
+    let paused = st.paused;
+    p.sh.epoch.store(st.epoch, Ordering::Release);
+    drop(st);
+    p.status = if paused { Status::Loading } else { Status::Buffering };
+    p.ended_flag = false;
+    p.pos = t;
+    p.sh.notify();
+    p.sh.repaint();
+    true
 }
 
 /// What happened this frame.
@@ -75,7 +186,7 @@ pub fn show(ui: &mut Ui, t: &Theme, rect: Rect, p: &mut Player, poster: &str, ti
         }
         ui.painter().rect_filled(rect, t.corner(), Color32::from_black_alpha(150));
         ui.painter().text(rect.center(), Align2::CENTER_CENTER, t!("Playing in full screen"), w::font(14.0), Color32::from_white_alpha(220));
-        let back = ui.interact(rect, ui.scope_id().with("video-fs-back"), Sense::click());
+        let back = ui.interact(rect, ui.scope_id().with(("video-fs-back", p.ui.instance)), Sense::click());
         if back.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
             p.fullscreen = false;
         }
@@ -97,7 +208,8 @@ pub fn show(ui: &mut Ui, t: &Theme, rect: Rect, p: &mut Player, poster: &str, ti
         ctx.request_repaint_after_for(std::time::Duration::from_millis(100), egui::ViewportId::ROOT);
         let mut shown = Shown::default();
         let mut close = false;
-        ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("video-fullscreen"), builder, |ui, _| {
+        let viewport = egui::ViewportId::from_hash_of(("video-fullscreen", p.ui.instance));
+        ctx.show_viewport_immediate(viewport, builder, |ui, _| {
             if !p.ui.fs_focused {
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
                 p.ui.fs_focused = true;
@@ -116,6 +228,7 @@ pub fn show(ui: &mut Ui, t: &Theme, rect: Rect, p: &mut Player, poster: &str, ti
         }
         return shown;
     }
+    p.ui.fs_focused = false;
     draw(ui, t, rect, p, poster, false)
 }
 
@@ -148,23 +261,32 @@ fn draw(ui: &mut Ui, t: &Theme, rect: Rect, p: &mut Player, poster: &str, fullsc
     p.set_display_width((rect.width() * ctx.pixels_per_point() * 1.25) as u32);
     p.poll(&ctx);
     let status = p.status();
+    let id = widget_id(ui, p, fullscreen);
+    let live = input_live(ui) && !p.sh.stopped() && status != Status::Failed;
+    let epoch = p.sh.epoch();
+    if !live || p.ui.drag.is_some_and(|d| d.scope.view != id || d.scope.epoch != epoch) {
+        p.ui.drag = None;
+    }
     let first_shown = *p.ui.shown.get_or_insert(now);
 
     // Picture, letterboxed; the poster until the first frame.
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, radius, Color32::BLACK);
-    match p.texture() {
+    // A previous decode epoch's texture may still be allocated; that is not
+    // permission to paint it under a new widget/seek witness.
+    let painted_epoch = p.shown_epoch;
+    let picture = match p.texture().filter(|_| !p.sh.stopped() && painted_epoch == p.sh.epoch()) {
         Some((id, size)) if size.x > 0.0 && size.y > 0.0 => {
             let s = (rect.width() / size.x).min(rect.height() / size.y);
             let r = Rect::from_center_size(rect.center(), size * s);
-            painter.add(egui::epaint::RectShape::filled(r, if r.width() >= rect.width() - 1.0 { radius } else { CornerRadius::ZERO }, Color32::WHITE).with_texture(id, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0))));
+            Some(painter.add(egui::epaint::RectShape::filled(r, if r.width() >= rect.width() - 1.0 { radius } else { CornerRadius::ZERO }, Color32::WHITE).with_texture(id, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)))))
         }
         _ => {
             w::paint_cover(ui, rect, poster, radius);
+            None
         }
-    }
+    };
 
-    let id = ui.scope_id().with(("video", fullscreen));
     let area = ui.interact(rect, id, Sense::click());
     let hovered = ui.rect_contains_pointer(rect);
     let pointer = ctx.input(|i| i.pointer.hover_pos());
@@ -182,7 +304,7 @@ fn draw(ui: &mut Ui, t: &Theme, rect: Rect, p: &mut Player, poster: &str, fullsc
     }
 
     // Keyboard, when hovered or full screen.
-    if hovered || fullscreen {
+    if live && (hovered || fullscreen) {
         let (space, m, f, left, right) = ctx.input(|i| (i.key_pressed(Key::Space), i.key_pressed(Key::M), i.key_pressed(Key::F), i.key_pressed(Key::ArrowLeft), i.key_pressed(Key::ArrowRight)));
         let typing = ctx.memory(|m| m.focused().is_some());
         if !typing {
@@ -199,7 +321,9 @@ fn draw(ui: &mut Ui, t: &Theme, rect: Rect, p: &mut Player, poster: &str, fullsc
             }
             if left || right {
                 let d = if left { -5.0 } else { 5.0 };
-                p.seek((p.position() + d).max(0.0));
+                let target = (p.position() + d).max(0.0);
+                let duration = p.duration();
+                let _ = seek_from_widget(p, epoch, duration, target);
             }
         }
     }
@@ -220,11 +344,13 @@ fn draw(ui: &mut Ui, t: &Theme, rect: Rect, p: &mut Player, poster: &str, fullsc
         painter.text(rect.center() + vec2(0.0, 12.0), Align2::CENTER_CENTER, msg, w::font(11.5), Color32::from_white_alpha(160));
     }
 
-    let out = Shown { ended: p.take_ended() };
-    if area.clicked() {
+    // Do not let a scrub release click the background play/replay surface.
+    let scrub_contact = p.ui.drag.is_some() || area.interact_pointer_pos()
+        .is_some_and(|pos| seek_bar_rect(rect, fullscreen).contains(pos));
+    if live && !scrub_contact && area.clicked() {
         p.toggle();
     }
-    if area.double_clicked() {
+    if live && !scrub_contact && area.double_clicked() {
         p.fullscreen = !fullscreen;
     }
 
@@ -243,8 +369,21 @@ fn draw(ui: &mut Ui, t: &Theme, rect: Rect, p: &mut Player, poster: &str, fullsc
 
     if show_controls && status != Status::Failed {
         controls(ui, t, rect, p, fullscreen, id);
+    } else {
+        p.ui.drag = None;
     }
-    out
+    // The user may have begun/committed a scrub on the same frame as EOF.
+    // Do not auto-advance to the next source while an owned gesture is pending;
+    // a committed seek has already retired the previous ended receipt.
+    if p.sh.stopped() || painted_epoch != p.sh.epoch() {
+        // A same-frame seek/quality switch/replay invalidated the earlier
+        // paint, even though its texture was current before input handling.
+        if let Some(idx) = picture { painter.set(idx, egui::Shape::Noop); }
+        let _ = p.take_ended();
+        Shown::default()
+    } else {
+        Shown { ended: p.ui.drag.is_none() && p.take_ended() }
+    }
 }
 
 fn unmute(ctx: &egui::Context, p: &mut Player) {
@@ -286,22 +425,28 @@ fn controls(ui: &mut Ui, t: &Theme, rect: Rect, p: &mut Player, fullscreen: bool
 
     // Seek bar with the buffered range.
     let dur = p.duration();
-    let bar = Rect::from_min_max(pos2(rect.left() + pad, rect.bottom() - 46.0), pos2(rect.right() - pad, rect.bottom() - 32.0));
-    let seek = ui.interact(bar, id.with("seek"), Sense::click_and_drag());
-    let frac_at = |x: f32| ((x - bar.left()) / bar.width()).clamp(0.0, 1.0) as f64;
-    if dur > 0.0 {
-        if let Some(pos) = seek.interact_pointer_pos() {
-            if seek.dragged() || seek.is_pointer_button_down_on() {
-                p.ui.drag = Some(frac_at(pos.x) * dur);
-            }
-        }
-        if seek.drag_stopped() || seek.clicked() {
-            if let Some(tgt) = p.ui.drag.take().or_else(|| seek.interact_pointer_pos().map(|q| frac_at(q.x) * dur)) {
-                p.seek(tgt);
-            }
-        }
+    let bar = seek_bar_rect(rect, fullscreen);
+    if !bar.is_finite() || !bar.is_positive() {
+        p.ui.drag = None;
+        return;
     }
-    let shown_pos = p.ui.drag.unwrap_or(p.position());
+    let epoch = p.sh.epoch();
+    let scope = SeekScope { view: id, epoch, bar, duration: dur };
+    let seek = ui.interact(bar, id.with(("seek", epoch)), Sense::click_and_drag());
+    let frac_at = |x: f32| ((x - bar.left()) / bar.width()).clamp(0.0, 1.0) as f64;
+    let (pressed, down, released) = ui.input(|i| (
+        i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.primary_released(),
+    ));
+    let pressed = pressed && (seek.is_pointer_button_down_on() || seek.clicked());
+    let held = down && (seek.dragged() || seek.is_pointer_button_down_on());
+    let released = released && (seek.drag_stopped() || seek.clicked());
+    let target = seek.interact_pointer_pos().map(|q| frac_at(q.x) * dur);
+    let live = input_live(ui) && !p.sh.stopped() && status != Status::Failed
+        && ui.clip_rect().contains_rect(bar);
+    if let Some(target) = p.ui.seek_gesture(scope, live, pressed, held, released, target) {
+        let _ = seek_from_widget(p, epoch, dur, target);
+    }
+    let shown_pos = p.ui.drag.map_or(p.position(), |d| d.target);
     let thick = if seek.hovered() || p.ui.drag.is_some() { 6.0 } else { 4.0 };
     let line = Rect::from_center_size(bar.center(), vec2(bar.width(), thick));
     let x_of = |s: f64| line.left() + line.width() * if dur > 0.0 { (s / dur).clamp(0.0, 1.0) as f32 } else { 0.0 };
@@ -312,10 +457,12 @@ fn controls(ui: &mut Ui, t: &Theme, rect: Rect, p: &mut Player, fullscreen: bool
     if seek.hovered() || p.ui.drag.is_some() {
         painter.circle_filled(pos2(x_of(shown_pos), line.center().y), 7.0, Color32::WHITE);
         if let Some(h) = seek.hover_pos().or(seek.interact_pointer_pos()) {
-            if dur > 0.0 {
+            if dur > 0.0 && dur.is_finite() && h.x.is_finite() {
                 let s = time(frac_at(h.x) * dur);
                 let g = painter.layout_no_wrap(s, w::font(12.0), Color32::WHITE);
-                let r = Rect::from_center_size(pos2(h.x.clamp(bar.left() + 24.0, bar.right() - 24.0), bar.top() - 14.0), g.size() + vec2(12.0, 6.0));
+                let hint_x = if bar.width() <= 48.0 { bar.center().x }
+                    else { h.x.clamp(bar.left() + 24.0, bar.right() - 24.0) };
+                let r = Rect::from_center_size(pos2(hint_x, bar.top() - 14.0), g.size() + vec2(12.0, 6.0));
                 painter.rect_filled(r, CornerRadius::same(4), Color32::from_black_alpha(200));
                 painter.galley(r.min + vec2(6.0, 3.0), g, Color32::WHITE);
             }
@@ -430,5 +577,81 @@ fn controls(ui: &mut Ui, t: &Theme, rect: Rect, p: &mut Player, fullscreen: bool
                 p.ui.menu = false;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod seek_epoch_tests {
+    use super::*;
+
+    fn scope(instance: u64, epoch: u64) -> SeekScope {
+        SeekScope {
+            view: Id::new(("synthetic-video", instance)), epoch,
+            bar: Rect::from_min_size(pos2(0.0, 0.0), vec2(150.0, 14.0)), duration: 8.0,
+        }
+    }
+
+    #[test]
+    fn w52_widget_seek_gesture_retires_on_source_epoch_focus_or_geometry_change() {
+        let mut ui = UiState::default();
+        let first = scope(ui.instance, 1);
+        for changed in [
+            scope(ui.instance + 1, 1),
+            scope(ui.instance, 2),
+            SeekScope { bar: first.bar.translate(vec2(1.0, 0.0)), ..first },
+            SeekScope { duration: 7.0, ..first },
+        ] {
+            assert_eq!(ui.seek_gesture(first, true, true, true, false, Some(4.0)), None);
+            assert!(ui.drag.is_some());
+            assert_eq!(ui.seek_gesture(changed, true, false, true, false, Some(5.0)), None);
+            assert!(ui.drag.is_none());
+            assert_eq!(ui.seek_gesture(changed, true, false, false, true, Some(8.0)), None);
+        }
+        assert_eq!(ui.seek_gesture(first, true, true, true, false, Some(3.0)), None);
+        assert_eq!(ui.seek_gesture(first, false, false, true, false, Some(6.0)), None);
+        assert_eq!(ui.seek_gesture(first, true, false, false, true, Some(8.0)), None);
+        assert_eq!(ui.seek_gesture(first, true, true, true, false, Some(3.0)), None);
+        assert_eq!(ui.seek_gesture(first, true, false, true, false, Some(7.5)), None);
+        assert_eq!(ui.seek_gesture(first, true, false, false, true, Some(9.0)), Some(8.0));
+        assert!(ui.drag.is_none());
+        assert_eq!(ui.seek_gesture(first, true, false, false, true, Some(1.0)), None);
+        assert_eq!(ui.seek_gesture(first, true, true, false, true, Some(6.0)), Some(6.0));
+    }
+
+    #[test]
+    fn w52_widget_seek_commit_checks_live_actual_player_epoch_and_retires_ended() {
+        let ctx = egui::Context::default();
+        let sh = Player::new_shared(&ctx, Default::default(), None);
+        let mut old = Player::from_shared(sh.clone(), None);
+        let mut fresh = Player::from_shared(Player::new_shared(&ctx, Default::default(), None), None);
+        assert_ne!(old.ui.instance, fresh.ui.instance);
+        {
+            let mut st = sh.lock();
+            st.duration = 8.0;
+            st.paused = false;
+        }
+        old.status = Status::Ended;
+        old.ended_flag = true;
+        let prior = sh.epoch();
+        assert!(seek_from_widget(&mut old, prior, 8.0, 8.0));
+        assert!(!old.take_ended());
+        assert!(old.is_paused() && old.status() == Status::Loading);
+        let tail = sh.lock().target;
+        assert!((tail - 7.95).abs() < 1e-9);
+        old.play();
+        assert_eq!(sh.lock().target, tail); // must not replay from zero
+        let current = sh.epoch();
+        assert_ne!(prior, current);
+        assert!(!seek_from_widget(&mut old, prior, 8.0, 2.0));
+        assert!(!seek_from_widget(&mut old, current, 7.0, 2.0));
+        assert_eq!(sh.epoch(), current);
+        assert!(seek_from_widget(&mut old, current, 8.0, 4.0));
+        assert_eq!(sh.lock().target, 4.0);
+        assert_eq!(fresh.sh.epoch(), 0);
+        sh.stop.store(true, Ordering::Release);
+        assert!(!seek_from_widget(&mut old, sh.epoch(), 8.0, 1.0));
+        fresh.sh.lock().duration = 8.0;
+        let fresh_epoch = fresh.sh.epoch();
+        assert!(seek_from_widget(&mut fresh, fresh_epoch, 8.0, 1.0));
     }
 }
