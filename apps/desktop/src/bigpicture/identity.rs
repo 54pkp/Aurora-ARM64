@@ -37,6 +37,9 @@ struct FamilyProjection {
     status: AppFamilyStatus,
     scope: Option<family::FamilyGuardScope>,
     display_fresh: bool,
+    // The same fresh report that supplies the display deadline. Catalogue
+    // ownership alone is not a witness that the named copy is occupied.
+    occupancy: Option<family::CopyOccupancy>,
 }
 
 impl FamilyProjection {
@@ -65,9 +68,13 @@ impl FamilyProjection {
     }
 }
 
-fn display_remaining(state: &State, app: AppId) -> Option<Duration> {
+fn display_occupancy(state: &State, app: AppId) -> Option<(family::CopyOccupancy, Duration)> {
     connected_family(state)?;
-    family::copy_occupancy_with_lifetime(state, app).map(|(_, remaining)| remaining)
+    family::copy_occupancy_with_lifetime(state, app)
+}
+
+fn display_remaining(state: &State, app: AppId) -> Option<Duration> {
+    display_occupancy(state, app).map(|(_, remaining)| remaining)
 }
 
 pub(super) fn family_display_deadline(state: &State, app: AppId) -> Option<Instant> {
@@ -76,11 +83,14 @@ pub(super) fn family_display_deadline(state: &State, app: AppId) -> Option<Insta
 }
 
 fn display_projection(state: &State, app: AppId) -> (FamilyProjection, Option<Instant>) {
-    let deadline = family_display_deadline(state, app);
+    let observed_at = Instant::now();
+    let report = display_occupancy(state, app);
+    let deadline = report.as_ref().and_then(|(_, remaining)| observed_at.checked_add(*remaining));
     (FamilyProjection {
         status: family::inspect(state, app),
         scope: connected_family(state),
         display_fresh: deadline.is_some(),
+        occupancy: report.map(|(occupancy, _)| occupancy),
     }, deadline)
 }
 
@@ -217,6 +227,35 @@ fn report_source_current(state: &State, view: &FamilyProjection) -> bool {
             if busy_copy_kind(state,&view.status,*lender) == BusyCopyKind::Unverified)
 }
 
+/// One shared title for a full-pool conflict. Only a fresh, exact single
+/// copy with an exact holder in the verified occupancy can claim whose
+/// copy is occupied. The reducer already resolves owner=0 when the trusted
+/// catalogue has precisely one copy; honor that proof, never infer it here.
+fn all_copies_busy_title(state: &State, view: &FamilyProjection,
+    lender: Option<SteamId>, active_players: &[SteamId], total_copies: usize) -> &'static str
+{
+    if !view.current_report() { return t!("Copy availability unknown"); }
+    if total_copies != 1 { return t!("All family copies in use"); }
+    let generic = t!("Family copy in use");
+    let Some(me) = viewer(state).filter(|id| *id != 0) else { return generic; };
+    let Some(owner) = lender.filter(|id| *id != 0) else { return generic; };
+    let [holder] = active_players else { return generic; };
+    let Some(occupancy) = view.occupancy.as_ref() else { return generic; };
+    if *holder == 0 || *holder == me || view.status.source != CopySource::Sole(owner)
+        || !occupancy.matches_owners(&[owner]) || occupancy.in_use_by_others() != 1
+        || occupancy.reported_holder(owner) != Some(*holder)
+    {
+        return generic;
+    }
+    match &view.status.ownership {
+        Ownership::Owned { family_copies: 1, .. } if owner == me => t!("Your copy is in use"),
+        Ownership::Borrowed { lender: Some(borrowed), owners, preferred_selected: false }
+            if owner != me && *borrowed == owner && owners.as_slice() == &[owner] =>
+            t!("Borrowed copy in use"),
+        _ => generic,
+    }
+}
+
 fn project_conflict(state: &State, view: &FamilyProjection) -> Option<ConflictNotice> {
     if !view.scoped_report() { return None; }
     let status = &view.status;
@@ -230,14 +269,8 @@ fn project_conflict(state: &State, view: &FamilyProjection) -> Option<ConflictNo
         });
     }
     Some(match conflict {
-        LenderConflict::AllCopiesInUse { active_players, total_copies, .. } => {
-            let title = if *total_copies > 1 {
-                t!("All family copies in use").to_string()
-            } else if status.is_borrowed() {
-                t!("Borrowed copy in use").to_string()
-            } else {
-                t!("Family copy in use").to_string()
-            };
+        LenderConflict::AllCopiesInUse { lender, active_players, total_copies } => {
+            let title = all_copies_busy_title(state, view, *lender, active_players, *total_copies).to_owned();
             let detail = match active_players.as_slice() {
                 [player] => t!("{member} is currently playing this game.", member = label(state, *player)),
                 players => {
@@ -420,8 +453,8 @@ fn project_family_detail(
                 else { format!("{title} \u{00b7} {}: {free_copies}/{total_copies}", free_copies_label()) };
             (occupancy, Some(review))
         },
-        Availability::Conflict(LenderConflict::AllCopiesInUse { .. }) if current_report =>
-            (t!("All family copies in use").into(), Some(review)),
+        Availability::Conflict(LenderConflict::AllCopiesInUse { lender, active_players, total_copies }) if current_report =>
+            (all_copies_busy_title(state, view, *lender, active_players, *total_copies).into(), Some(review)),
         // Even an expired conflict keeps the existing negative remedy; neither
         // a holder nor the old count may be described as current.
         Availability::Conflict(_) if view.scoped_report() =>
@@ -557,6 +590,97 @@ mod tests {
         s.apply(&Event::Link(Link::Offline));
         assert!(display_remaining(&s, 10).is_none());
         assert!(!family_note(&s, 10).contains("#8"));
+    }
+
+    #[test]
+    fn w52_sole_owned_and_borrowed_full_pool_share_the_exact_proven_title() {
+        use crate::builtin::library::{family_launch_block, FamilyLaunchBlock};
+        for (owner, title) in [(7, t!("Your copy is in use")), (8, t!("Borrowed copy in use"))] {
+            let mut s = view(|f| f.shared[0].owners = vec![owner]);
+            report(&mut s, vec![FamilyPlayingMember { member: 8, owner }]);
+            let mut projected = projection(&s, 10);
+            assert!(projected.current_report());
+            assert_eq!(projected.occupancy.as_ref().unwrap().reported_holder(owner), Some(8));
+            let notice = project_conflict(&s, &projected).unwrap();
+            assert_eq!(notice.title, title);
+            assert!(notice.blocked);
+            assert!(project_family_note(&s, &projected).contains(title));
+            let detail = project_family_detail(&s, 10, &mut FamilyRecheck::default(), &projected).unwrap();
+            assert_eq!(detail.occupancy, notice.title);
+            assert_eq!(detail.remedy, Some(FamilyRemedy::NoAction));
+            assert!(!detail.review_available);
+            assert_eq!(detail.needs_family, owner != 7);
+            assert_eq!(family_launch_block(&s, 10), Some(FamilyLaunchBlock::AllCopiesInUse));
+
+            // The exact same catalogue/negative launch block without a
+            // fresh occupancy witness cannot name a copy as current.
+            projected.display_fresh = false;
+            let stale = project_conflict(&s, &projected).unwrap();
+            assert!(stale.blocked);
+            assert_eq!(stale.title, t!("Copy availability unknown"));
+            assert_eq!(stale.detail, t!("Copy use not verified"));
+            let detail = project_family_detail(&s, 10, &mut FamilyRecheck::default(), &projected).unwrap();
+            assert_eq!(detail.occupancy, stale.title);
+            assert_eq!(detail.remedy, Some(FamilyRemedy::NoAction));
+
+            s.apply(&Event::Link(Link::Offline));
+            assert!(conflict_notice(&s, 10).is_none());
+            let detail = family_detail(&s, 10, &mut FamilyRecheck::default()).unwrap();
+            assert!(!detail.occupancy.contains(title));
+            assert!(!detail.review_available);
+        }
+    }
+
+    #[test]
+    fn w52_full_pool_without_exact_holder_or_with_spare_catalogue_copies_stays_generic() {
+        use crate::builtin::library::{family_launch_block, FamilyLaunchBlock};
+        for (owner, title) in [(7, t!("Your copy is in use")), (8, t!("Borrowed copy in use"))] {
+            let mut s = view(|f| f.shared[0].owners = vec![owner]);
+            // The original validated reducer resolves owner=0 against a
+            // uniquely listed copy. Honor that exact normalized holder.
+            report(&mut s, vec![FamilyPlayingMember { member: 8, owner: 0 }]);
+            let mut projected = projection(&s, 10);
+            assert!(projected.current_report());
+            assert_eq!(projected.occupancy.as_ref().unwrap().reported_holder(owner), Some(8));
+            assert_eq!(project_conflict(&s, &projected).unwrap().title, title);
+            // Deliberately strip the projection's fresh attribution witness:
+            // catalogue + required lender alone must not supply that title.
+            projected.occupancy = None;
+            let notice = project_conflict(&s, &projected).unwrap();
+            assert_eq!(notice.title, t!("Family copy in use"));
+            assert!(notice.blocked);
+            let detail = project_family_detail(&s, 10, &mut FamilyRecheck::default(), &projected).unwrap();
+            assert_eq!(detail.occupancy, notice.title);
+            assert_eq!(detail.remedy, Some(FamilyRemedy::NoAction));
+            assert_eq!(family_launch_block(&s, 10), Some(FamilyLaunchBlock::AllCopiesInUse));
+        }
+        let mut s = view(|f| {
+            f.members.push(FamilyMember { steam_id: 9, role: FamilyRole::Adult, ..Default::default() });
+            f.shared[0].owners = vec![7, 8];
+        });
+        report(&mut s, vec![FamilyPlayingMember { member:8, owner:7 }, FamilyPlayingMember {member:9, owner:8}]);
+        let projected = projection(&s, 10);
+        assert!(projected.current_report());
+        let notice = project_conflict(&s, &projected).unwrap();
+        assert!(notice.blocked);
+        assert_eq!(notice.title, t!("All family copies in use"));
+        let detail = project_family_detail(&s, 10, &mut FamilyRecheck::default(), &projected).unwrap();
+        assert_eq!(detail.occupancy, notice.title);
+        assert_eq!(detail.remedy, Some(FamilyRemedy::ReviewCopies));
+        assert_eq!(family_launch_block(&s, 10), Some(FamilyLaunchBlock::AllCopiesInUse));
+
+        // A real occupied single copy but contradictory required-lender
+        // metadata must not acquire the owned/borrowed-specific title.
+        let mut s = view(|_| {});
+        report(&mut s, vec![FamilyPlayingMember { member:8, owner:8 }]);
+        let mut projected=projection(&s, 10);
+        projected.status.availability=Availability::Conflict(LenderConflict::AllCopiesInUse {
+            lender:Some(7),active_players:vec![8],total_copies:1,
+        });
+        let notice=project_conflict(&s,&projected).unwrap();
+        assert!(notice.blocked);
+        assert_eq!(notice.title,t!("Family copy in use"));
+        assert_eq!(project_family_detail(&s,10,&mut FamilyRecheck::default(),&projected).unwrap().occupancy,notice.title);
     }
 
     #[test]
