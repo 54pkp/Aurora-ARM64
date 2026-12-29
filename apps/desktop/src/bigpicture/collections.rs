@@ -2780,7 +2780,8 @@ pub(crate) fn resolve_collection_set(owner: SteamId, members: &BTreeSet<Member>,
 /// cannot re-evaluate. Sort controls the presentation, never membership.
 pub(crate) fn dynamic_rule(filter: &LibraryFilterState) -> Result<local::FacetRule,Error> {
     if filter.deck_verified_only || filter.deck_playable_or_verified || filter.controller_full
-        || filter.steamos != SteamOsFilter::All || filter.ready_only || filter.genre_tag.is_some()
+        || filter.steamos != SteamOsFilter::All || filter.ready_only
+        || filter.genre_tag.as_deref().is_some_and(|tag| !tag.trim().is_empty())
         || filter.extra.played.is_some() { return Err(Error::Stale); }
     let install = match filter.install_scope {
         LibraryInstallScope::All => BTreeSet::new(),
@@ -2788,8 +2789,10 @@ pub(crate) fn dynamic_rule(filter: &LibraryFilterState) -> Result<local::FacetRu
         LibraryInstallScope::NotInstalled => BTreeSet::from([local::FacetInstall::NotInstalled]),
         LibraryInstallScope::InstalledRemote => return Err(Error::Stale),
     };
-    local::FacetRule::new(filter.extra.categories.iter().copied().collect(),install,
-        filter.extra.language.iter().cloned().collect())
+    // Persist the actual Library AND predicate, never upgrade saved V1 rules.
+    // Empty UI placeholders are inactive; an entirely empty rule still fails.
+    local::FacetRule::new_library(filter.extra.categories.iter().copied().collect(),install,
+        filter.extra.language.iter().filter(|s| !s.trim().is_empty()).cloned().collect())
 }
 
 /// Supply the current owner's same-login folder result (None until ready).
@@ -4342,16 +4345,26 @@ mod tests {
         filter.extra.language=Some("schinese".into());
         filter.install_scope=LibraryInstallScope::InstalledLocal;
         let rule=dynamic_rule(&filter).unwrap();
-        let mk=|id,cat,lang:&str| CollectionCatalogRow { owner:41,login:4,
+        let mk=|id,categories:Vec<u32>,lang:&str| CollectionCatalogRow { owner:41,login:4,
             member:Member::Steam(id),title:format!("Game {id}"), route:CollectionMemberRoute::Steam(id),
-            facts:local::FacetFacts {categories:vec![cat],languages:vec![lang.into()],..Default::default()} };
-        let mut rows=vec![mk(7,2,"schinese"),mk(8,3,"english"),mk(9,3,"japanese")];
+            facts:local::FacetFacts {categories,languages:vec![lang.into()],..Default::default()} };
+        let mut rows=vec![mk(7,vec![2,3]," SCHINESE "),mk(8,vec![3],"english"),
+            mk(9,vec![2,3],"japanese"),mk(10,vec![2],"schinese")];
+        assert!(filter.extra.catalog_matches(&rows[0].facts.categories,&rows[0].facts.languages));
+        assert!(!filter.extra.catalog_matches(&rows[3].facts.categories,&rows[3].facts.languages));
         assert!(project_catalog(41,&rule,&rows).is_err()); // no FolderCheck receipt
         bind_dynamic_install(&mut rows,41,|_|(Some(true),None));
         assert_eq!(project_catalog(41,&rule,&rows).unwrap(),[Member::Steam(7)].into());
         rows[2].facts.languages=vec!["schinese".into()];
         bind_dynamic_install(&mut rows,41,|id|(Some(id!=7),None));
         assert_eq!(project_catalog(41,&rule,&rows).unwrap(),[Member::Steam(9)].into());
+        // The same actual Native filter and saved dynamic preview use AND;
+        // a partial match with no install receipt cannot block the result.
+        rows[3].facts.installed_local=None;
+        assert_eq!(project_catalog(41,&rule,&rows).unwrap(),[Member::Steam(9)].into());
+        let present=rows.iter().filter(|r| filter.extra.catalog_matches(&r.facts.categories,&r.facts.languages)
+            && r.facts.installed_local==Some(true)).map(|r|r.member.clone()).collect::<BTreeSet<_>>();
+        assert_eq!(project_catalog(41,&rule,&rows).unwrap(),present);
         assert_eq!(project_catalog(42,&rule,&rows),Err(Error::Account));
         rows[2].login=5;
         assert_eq!(project_catalog(41,&rule,&rows),Err(Error::Stale));
@@ -4359,6 +4372,17 @@ mod tests {
         assert!(dynamic_rule(&filter).is_err());
         filter.ready_only=false;filter.install_scope=LibraryInstallScope::InstalledRemote;
         assert!(dynamic_rule(&filter).is_err());
+        // Empty placeholder fields differ from an explicit all-categories
+        // selection. Neither silently becomes a match-everything rule.
+        let mut empty=LibraryFilterState::default();
+        empty.extra.language=Some("   ".into());
+        empty.genre_tag=Some(" ".into());
+        assert!(dynamic_rule(&empty).is_err());
+        empty.extra.categories=vec![2,3];
+        let all=dynamic_rule(&empty).unwrap();
+        rows[2].login=4;
+        assert_eq!(project_catalog(41,&all,&rows).unwrap(),[Member::Steam(7),Member::Steam(9)].into());
+        assert!(project_catalog(41,&all,&[]).unwrap().is_empty());
     }
     #[test]
     fn w29_collection_resolver_never_falls_back_to_reused_number_or_title() {
