@@ -136,10 +136,21 @@ pub(crate) enum HeaderDownload<'a> {
     Task { phase: CapsulePhase, progress: Option<(f32, &'a str)> },
 }
 
+/// Pure painter state; the native adapter is responsible for account/login
+/// and paired cloud evidence. Never infer success or synthesize a status.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HeaderCloud { Hidden, Syncing, Conflict, Failed }
+
+impl HeaderCloud {
+    fn is_visible(self) -> bool { self != Self::Hidden }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HeaderRecording {
     Stopped,
     Recording,
+    /// Healthy current background capture with an actual closed replay interval.
+    BackgroundReplay,
     /// Valid current capture ticket, but the actual nonblocking readback is unavailable.
     Checking,
 }
@@ -1491,23 +1502,66 @@ fn paint_complete_header_text(
     // An unfit numeric run is not a partial or ellipsized reading.
 }
 
-/// Current activity cells are painter-only: no fabricated progress, success,
-/// focus target or capture authorization. Both use a neutral bounded pulse
-/// while genuinely active and visible, with a steady reduced-motion variant.
-fn paint_header_activity_badges(p: &Painter, layout: &TopBarLayout, now: f64, animate: bool) -> bool {
+fn paint_cloud_warning(p:&Painter, rect:Rect, s:f32, cloud:HeaderCloud, high_contrast:bool) {
+    let r=(8.0*s).min(rect.width().min(rect.height())*0.38);
+    if !r.is_finite() || r < 1.0 { return; }
+    let c=rect.center();
+    let pt=|x:f32,y:f32|c+vec2(x*r,y*r);
+    let ink=if high_contrast {SpPalette::HIGH_EMPHASIS} else {
+        match cloud {HeaderCloud::Conflict=>SpPalette::AMBER,HeaderCloud::Failed=>SpPalette::DANGER,
+            _=>return}
+    };
+    let stroke=Stroke::new((1.5*s).min(r*0.25),ink);
+    let p=p.with_clip_rect(rect);
+    match cloud {
+        HeaderCloud::Conflict => {
+            // Diamond with opposing arrows: two incompatible copies.
+            for (a,b) in [(pt(0.,-1.),pt(1.,0.)),(pt(1.,0.),pt(0.,1.)),
+                (pt(0.,1.),pt(-1.,0.)),(pt(-1.,0.),pt(0.,-1.)),
+                (pt(-0.53,-0.19),pt(0.46,-0.19)),(pt(0.17,-0.43),pt(0.46,-0.19)),
+                (pt(0.46,-0.19),pt(0.17,0.04)),(pt(0.53,0.22),pt(-0.46,0.22)),
+                (pt(-0.17,-0.01),pt(-0.46,0.22)),(pt(-0.46,0.22),pt(-0.17,0.46))]
+            { p.line_segment([a,b],stroke); }
+        }
+        HeaderCloud::Failed => {
+            // Triangle and exclamation, distinct even in monochrome.
+            for (a,b) in [(pt(0.,-0.98),pt(0.95,0.75)),(pt(0.95,0.75),pt(-0.95,0.75)),
+                (pt(-0.95,0.75),pt(0.,-0.98)),(pt(0.,-0.38),pt(0.,0.16))]
+            { p.line_segment([a,b],stroke); }
+            p.circle_filled(pt(0.,0.46), (0.12*r).max(stroke.width*0.45), ink);
+        }
+        _=>{}
+    }
+}
+
+/// Current status cells are painter-only. Only genuinely pending sync/save
+/// cells pulse; persistent cloud warnings never enqueue animation or claim success.
+fn paint_header_activity_badges(p: &Painter, layout: &TopBarLayout, cloud:HeaderCloud,
+    recording_save:bool, now: f64, animate: bool, high_contrast:bool) -> bool {
     let Some(cells) = layout.live else { return false; };
-    let mut shown = false;
+    let mut pending_visible = false;
     let factor = if animate && now.is_finite() {
         (0.82 + 0.18 * (now.rem_euclid(1.5) * std::f64::consts::TAU / 1.5).cos()) as f32
     } else { 1.0 };
-    for (rect, glyph) in [(cells.cloud_sync, icons::REFRESH), (cells.recording_save, icons::CLOCK)] {
-        let Some(rect) = rect.and_then(|r| header_clipped_cell(r, p.clip_rect().intersect(layout.bar_rect)))
-            .filter(|r| r.is_positive()) else { continue; };
-        let ink = SpPalette::HIGH_EMPHASIS.gamma_multiply(factor);
-        paint_complete_header_text(p, rect, glyph, w::font(16.0 * layout.status_unit), ink, false);
-        shown = true;
+    let clip=p.clip_rect().intersect(layout.bar_rect);
+    let cell=|r:Option<Rect>|r.and_then(|r|header_clipped_cell(r,clip)).filter(|r|r.is_positive());
+    let ink = SpPalette::HIGH_EMPHASIS.gamma_multiply(factor);
+    if let Some(rect)=cell(cells.cloud_sync) {
+        match cloud {
+            HeaderCloud::Syncing => {
+                paint_complete_header_text(p,rect,icons::REFRESH,w::font(16.0*layout.status_unit),ink,false);
+                pending_visible=true;
+            }
+            HeaderCloud::Conflict | HeaderCloud::Failed =>
+                paint_cloud_warning(p,rect,layout.status_unit,cloud,high_contrast),
+            HeaderCloud::Hidden => {}
+        }
     }
-    shown
+    if recording_save && let Some(rect)=cell(cells.recording_save) {
+        paint_complete_header_text(p,rect,icons::CLOCK,w::font(16.0*layout.status_unit),ink,false);
+        pending_visible=true;
+    }
+    pending_visible
 }
 
 fn paint_download_capsule(
@@ -1525,6 +1579,11 @@ fn paint_download_capsule(
     };
     p.rect_filled(rect, r_sm, bg);
 
+    // The capsule has genuine phase/byte totals but no live rate field.
+    // A tiny steady task marker is not an invented speed or throughput sample.
+    let network_mark = matches!(progress, HeaderDownload::Task {
+        phase:CapsulePhase::Network, progress:Some((fraction,_))
+    } if fraction.is_finite() && (0.0..=1.0).contains(&fraction));
     let (icon, ink, progress) = match progress {
         #[cfg(test)]
         HeaderDownload::Measured { fraction, label } => (icons::DOWNLOAD, SpPalette::BLUE_8, Some((fraction, label))),
@@ -1581,6 +1640,11 @@ fn paint_download_capsule(
         if focused { fg } else { ink }, true);
     paint_complete_header_text(p, number_rect, label,
         w::font_bold((SpTypography::BADGE_TINY + 1.5) * s), fg, true);
+    if network_mark && rect.width() >= 36.0*s && rect.height() >= 16.0*s {
+        let r=(1.65*s).min(rect.height()*0.085);
+        p.with_clip_rect(rect).circle_filled(rect.min+vec2(4.0*s,4.0*s),r,
+            if focused { fg } else { SpPalette::BLUE_10 });
+    }
 }
 
 fn paint_bell_cell(p: &Painter, rect: Rect, unread: usize, focused: bool, s: f32) {
@@ -1645,6 +1709,21 @@ fn paint_recording_indicator(p: &Painter, rect: Rect, s: f32, state: HeaderRecor
         HeaderRecording::Recording => {
             p.circle_filled(c, outer_r, SpPalette::DESTRUCTIVE_RED.gamma_multiply(0.35));
             p.circle_filled(c, inner_r, SpPalette::DESTRUCTIVE_RED);
+        }
+        HeaderRecording::BackgroundReplay => {
+            // Closed replay is independently witnessed. A circular arrow is
+            // visibly different from the solid manual red recording dot.
+            let ink=SpPalette::BLUE_10;
+            let r=outer_r*0.8;
+            let sw=Stroke::new((1.45*s).min(r*0.35),ink);
+            let pt=|a:f32|c+vec2(a.cos(),a.sin())*r;
+            for step in 0..9 {
+                let a=-0.65+step as f32*0.58;
+                p.line_segment([pt(a),pt(a+0.58)],sw);
+            }
+            let tip=pt(-0.65);
+            p.line_segment([tip,tip+vec2(-r*0.6,-r*0.06)],sw);
+            p.line_segment([tip,tip+vec2(-r*0.1,r*0.56)],sw);
         }
         HeaderRecording::Checking => {
             // Neutral, steady hollow indicator; never reuse the real capture's
@@ -2570,6 +2649,47 @@ mod chrome_footer_material_tests {
                 }
                 assert_eq!(rendered.contains(&"42%"), shows_amount && supplied.is_some(),
                     "phase {phase:?} must never invent or retain an inappropriate amount");
+                assert_eq!(out.shapes.iter().any(|s| matches!(&s.shape,
+                    egui::Shape::Circle(c) if c.fill == SpPalette::BLUE_10)),
+                    phase == CapsulePhase::Network && supplied.is_some(),
+                    "only a current network task with measured amount owns the static micro mark");
+            }
+        }
+    }
+
+    #[test]
+    fn w50_header_static_warning_and_replay_shapes_have_distinct_bounded_ink() {
+        let ctx=egui::Context::default();
+        super::install_chrome_footer_test_fonts(&ctx);
+        for scale in [1.0,1.25,1.5] {
+            for width in [380.0,1280.0] {
+                let screen=Rect::from_min_size(pos2(9.,11.),vec2(width,400.));
+                let l=re5_header_layout_with_activity(screen,scale,Re5Left::Icon,
+                    Re5Indicators {recording:true,..Default::default()},false,None,
+                    Re5Activity {cloud_sync:true,..Default::default()});
+                let cloud_rect=l.live.unwrap().cloud_sync.unwrap();
+                let rec_rect=l.recording_rect.unwrap();
+                assert!(l.bar_rect.contains_rect(cloud_rect) && l.bar_rect.contains_rect(rec_rect));
+                assert!(cloud_rect.right()<=rec_rect.left());
+                for (cloud,high_contrast,ink) in [
+                    (HeaderCloud::Conflict,false,SpPalette::AMBER),
+                    (HeaderCloud::Failed,false,SpPalette::DANGER),
+                    (HeaderCloud::Conflict,true,SpPalette::HIGH_EMPHASIS),
+                    (HeaderCloud::Failed,true,SpPalette::HIGH_EMPHASIS),
+                ] {
+                    let mut out=ctx.run_ui(egui::RawInput {screen_rect:Some(screen),..Default::default()},|ui| {
+                        assert!(!paint_header_activity_badges(ui.painter(),&l,cloud,false,1.,true,high_contrast));
+                        paint_recording_indicator(&ui.painter().with_clip_rect(rec_rect),rec_rect,
+                            l.status_unit,HeaderRecording::BackgroundReplay);
+                    });
+                    out.textures_delta.clear();
+                    assert!(out.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::LineSegment {stroke,..}
+                        if stroke.color==ink && cloud_rect.expand(0.01).contains_rect(s.clip_rect))));
+                    assert!(out.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::LineSegment {stroke,..}
+                        if stroke.color==SpPalette::BLUE_10 && rec_rect.expand(0.01).contains_rect(s.clip_rect))));
+                    assert!(!out.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Circle(c)
+                        if c.fill==SpPalette::DESTRUCTIVE_RED)));
+                }
             }
         }
     }
