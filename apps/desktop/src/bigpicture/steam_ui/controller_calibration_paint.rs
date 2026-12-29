@@ -219,10 +219,13 @@ pub(crate) fn paint_calibration_footer_prompts(
     select_label: &str,
     back_label: &str,
 ) {
+    if !primitives::rect_is_finite(view) || !view.is_positive() { return; }
     let s = primitives::sanitize_scale(scale);
-    let bar_h = CALIBRATION_FOOTER_H_CSS * s;
+    let bar_h = (CALIBRATION_FOOTER_H_CSS * s).min(view.height());
     let bar = Rect::from_min_max(pos2(view.left(), view.bottom() - bar_h), view.max);
 
+    let clipped = p.with_clip_rect(p.clip_rect().intersect(bar));
+    let p = &clipped;
     let g_size = 25.0 * s;
     let cy = bar.top() + 20.5 * s;
     let label_job = |text: &str| {
@@ -251,7 +254,7 @@ pub(crate) fn paint_calibration_footer_prompts(
     let required=entries.iter().filter(|(_,label)|!label.is_empty())
         .map(|(_,label)|g_size+8.0*s+label_job(label).size().x).sum::<f32>()
         +16.0*s*count.saturating_sub(1) as f32+62.0*s;
-    if required>bar.width() && count>0 {
+    if (required > bar.width() || bar.height() < CALIBRATION_FOOTER_H_CSS * s) && count > 0 {
         // Each glyph and its translated text stay inside one nonoverlapping
         // footer slot, rather than left and right groups crossing at 150%.
         let pad=(8.0*s).min(bar.width()*0.04);
@@ -491,6 +494,11 @@ pub(crate) fn paint_stick_deadzone_gauge(
     // A partial/nonfinite sample has no valid position. Keep measured
     // deadzone rings, not a manufactured centered stick.
     if !sx.is_finite() || !sy.is_finite() { return; }
+    // Even finite sensor faults can overflow hypot and project to (0, 0).
+    // Scale both components together first to preserve their direction.
+    let peak = sx.abs().max(sy.abs()).max(1.0);
+    sx /= peak;
+    sy /= peak;
     let mag = sx.hypot(sy);
     if mag > 1.0 {
         sx /= mag;
@@ -530,7 +538,8 @@ fn paint_cal_text_box(p:&Painter, rect:Rect, align:Align2, text:&str, font:egui:
 
 fn slider_adaptive_css(width:f32,s:f32)->(f32,f32) {
     let css=width/s;
-    if css<300.0 { (20.0,72.0) }
+    if css < 240.0 { (48.0, 104.0) }
+    else if css<300.0 { (20.0,72.0) }
     else if css<550.0 { (12.0,48.0) }
     else if css<720.0 { (0.0,24.0) }
     else { (0.0,0.0) }
@@ -559,31 +568,28 @@ pub(crate) fn paint_calibration_slider_card(
     let bg = if focused { SpPalette::SETTINGS_FOCUS_END } else { SpPalette::GREYNEUTRAL_6 };
     p.rect_filled(card, primitives::corner_radius(2.0 * s), bg);
 
-    let pad = 12.0 * s;
+    let pad = (12.0 * s).min(card.width() * 0.25);
     let inner_left = card.left() + pad;
     let inner_right = card.right() - pad;
-    let inner_w = (inner_right - inner_left).max(1.0);
+    let inner_w = (inner_right - inner_left).max(0.0);
     let label_ink = if focused { SpPalette::HIGH_EMPHASIS } else { SpPalette::FIELD_LABEL };
 
     // Top header row: label left, numeric readout right (`y = card.top + 12 CSS`)
     let readout = deadzone_raw.to_string();
-    if extra_track>0.0 {
-        let slot=Rect::from_min_max(pos2(inner_left,card.top()+pad-1.2*s),
-            pos2((inner_right-72.0*s).max(inner_left+1.0),card.top()+(35.0+extra_track)*s));
-        paint_cal_text_box(p,slot,Align2::LEFT_TOP,title,w::font(16.0*s),label_ink);
-    } else {
-        paint::line(p,pos2(inner_left,card.top()+pad-1.2*s),Align2::LEFT_TOP,title,
-            w::font(16.0*s),label_ink,(inner_w-72.0*s).max(1.0));
-    }
-    paint::line(
-        p,
-        pos2(inner_right, card.top() + pad + 0.5 * s),
-        Align2::RIGHT_TOP,
-        &readout,
-        w::font(16.0 * s),
-        label_ink,
-        72.0 * s,
+    // The host can cover the top-right 132 CSS with an unavailable badge.
+    // On very narrow panes keep the entire heading below that row.
+    let stacked = card.width() < 240.0 * s;
+    let title_rect = Rect::from_min_max(
+        pos2(inner_left, card.top() + if stacked { 37.0 } else { 10.8 } * s),
+        pos2(if stacked { inner_right } else { inner_right - 124.0 * s },
+            card.top() + (35.0 + extra_track) * s),
     );
+    let value_rect = Rect::from_min_max(
+        pos2((inner_right - 72.0 * s).max(inner_left), card.top() + 12.5 * s),
+        pos2(inner_right, card.top() + 35.0 * s),
+    );
+    paint_cal_text_box(p, title_rect, Align2::LEFT_TOP, title, w::font(16.0 * s), label_ink);
+    paint_cal_text_box(p, value_rect, Align2::RIGHT_TOP, &readout, w::font(16.0 * s), label_ink);
 
     // Full-width slider track (`983 × 6 CSS`, `r = 3 CSS`, `y = card.top + 51 CSS`)
     let track_h = CALIBRATION_SLIDER_TRACK_H_CSS * s;
@@ -602,7 +608,7 @@ pub(crate) fn paint_calibration_slider_card(
     }
 
     // Default-value inverted triangle (`13.4 × 5.0 CSS #8B929A`) directly above default tick
-    let tri_w = CALIBRATION_DEFAULT_TRIANGLE_W_CSS * s;
+    let tri_w = (CALIBRATION_DEFAULT_TRIANGLE_W_CSS * s).min(2.0 * pad);
     let tri_h = CALIBRATION_DEFAULT_TRIANGLE_H_CSS * s;
     let def_x = track.left() + track.width() * default_frac;
     let tri_tip_y = track.center().y - 13.2 * s;
@@ -614,7 +620,7 @@ pub(crate) fn paint_calibration_slider_card(
     p.add(Shape::convex_polygon(triangle, CALIBRATION_DEFAULT_TRIANGLE_COLOR, Stroke::NONE));
 
     // Circular handle (`24 × 24 CSS`, `#FFFFFF`, `0 0 5px rgba(0,0,0,0.35)` rim)
-    let thumb_r = (CALIBRATION_SLIDER_THUMB_D_CSS * 0.5) * s;
+    let thumb_r = (CALIBRATION_SLIDER_THUMB_D_CSS * 0.5 * s).min(pad);
     let thumb_center = pos2(track.left() + fill_w, track.center().y);
     p.circle_filled(thumb_center, thumb_r + 0.6 * s, SpPalette::SHADOW_SUBTLE);
     p.circle_filled(thumb_center, thumb_r, SpPalette::FOCUS_BG);
@@ -658,7 +664,7 @@ impl CalibrationPageLayout {
         let rail = Rect::from_min_max(view.min, pos2(split_x, view.bottom()));
         let pane = Rect::from_min_max(pos2(split_x, view.top()), view.max);
         let pad_x = (38.0 * s).min(pane.width() * 0.15);
-        let max_fit_w = (pane.width() - pad_x - (pad_x - 1.5 * s).max(0.0)).max(1.0);
+        let max_fit_w = (pane.width() - pad_x - (pad_x - 1.5 * s).max(0.0)).max(0.0);
         let card_w = (CALIBRATION_SLIDER_CARD_W_CSS * s).min(max_fit_w);
         let content_x = pane.left() + pad_x;
         let stage_x_css = match side {
@@ -760,17 +766,14 @@ pub(crate) fn paint_calibration_page(
             }
         }
         let ink = if active { SpPalette::HIGH_EMPHASIS } else { SpPalette::GREYNEUTRAL_12 };
-        let label_x = row.left() + if active { 30.0 * s } else { 32.5 * s };
+        let inset = (if active { 30.0 } else { 32.5 } * s).min(row.width() * 0.15);
+        let label_x = row.left() + inset;
         let tab_font = if active { w::font(17.4 * s) } else { w::font(16.0 * s) };
-        paint::line(
-            &p,
-            pos2(label_x, row.center().y - 1.4 * s),
-            Align2::LEFT_CENTER,
-            label,
-            tab_font,
-            ink,
-            (row.right() - label_x - 16.0 * s).max(1.0),
+        let label_rect = Rect::from_min_max(
+            pos2(label_x, row.top()),
+            pos2(row.right() - (16.0 * s).min(row.width() * 0.08), row.bottom() - 2.8 * s),
         );
+        paint_cal_text_box(&p, label_rect, Align2::LEFT_CENTER, label, tab_font, ink);
     }
 
     paint_stick_deadzone_gauge(&p, &gauge, active_side, deadzone_raw, stick_xy);
@@ -1172,6 +1175,48 @@ mod tests {
             assert!(gauge.stage.contains_rect(Rect::from_center_size(gauge.center,
                 vec2(gauge.outer_radius*2.0,gauge.outer_radius*2.0))));
         }
+    }
+
+    #[test]
+    fn w51_narrow_calibration_title_clears_unavailable_badge_at_each_scale() {
+        let ctx = egui::Context::default();
+        for s in [0.75, 1.0, 1.25, 1.5, 2.0] {
+            let view = Rect::from_min_size(pos2(17.0, 11.0), vec2(480.0, 1450.0));
+            let card = CalibrationPageLayout::compute(view, s).slider_card;
+            let badge = Rect::from_min_max(
+                pos2(card.right() - 132.0 * s, card.top() + 8.0 * s),
+                pos2(card.right() - 10.0 * s, card.top() + 36.0 * s),
+            );
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
+                let track = paint_calibration_slider_card(ui.painter(), card, s, "Deadzone heading",
+                    "Adjust the deadzone", 16384, 4915, CALIBRATION_SLIDER_MAX_RAW, true);
+                assert!(card.contains_rect(track));
+                assert!((track.left() - card.left() - 12.0 * s).abs() < 0.01);
+                assert!((track.right() - card.right() + 12.0 * s).abs() < 0.01);
+            });
+            out.textures_delta.clear();
+            let title = out.shapes.iter().find(|sh| matches!(&sh.shape, Shape::Text(t)
+                if t.galley.text() == "Deadzone heading")).expect("painted heading");
+            assert!(!title.clip_rect.intersects(badge));
+            assert!(card.contains_rect(title.clip_rect));
+        }
+    }
+
+    #[test]
+    fn w51_extreme_finite_diagonal_stays_on_the_outer_ring() {
+        let ctx = egui::Context::default();
+        let stage = Rect::from_min_size(Pos2::ZERO, vec2(428.0, 309.0));
+        let gauge = StickDeadzoneGaugeLayout::compute(stage, StickCalibrationSide::Left, 1.0);
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(stage), ..Default::default() }, |ui| {
+            paint_stick_deadzone_gauge(ui.painter(), &gauge, StickCalibrationSide::Left, 0, (f32::MAX, -f32::MAX));
+        });
+        out.textures_delta.clear();
+        let dot = out.shapes.iter().find_map(|sh| match &sh.shape {
+            Shape::Circle(c) if c.fill == CALIBRATION_DOT_FILL => Some(c.center - gauge.center),
+            _ => None,
+        }).expect("live marker");
+        assert!(dot.x > 0.0 && dot.y < 0.0);
+        assert!((dot.length() + gauge.dot_radius - gauge.outer_radius).abs() < 0.01);
     }
 
     #[test]
