@@ -519,6 +519,7 @@ fn finish(mut streams: Vec<Stream>, info: &Info) -> R<Movie> {
     let mut movie = Movie::default();
     let video_only = streams.len() == 1 && streams[0].track.is_video();
     for mut s in streams.drain(..) {
+        let is_video = s.track.is_video();
         let last = s.track.samples.last_mut().ok_or(BAD)?;
         if last.duration == 0 {
             if let Some(duration) = s.default_us {
@@ -536,7 +537,7 @@ fn finish(mut streams: Vec<Stream>, info: &Info) -> R<Movie> {
                 .ok()
                 .filter(|v| *v != 0)
                 .ok_or("Local Matroska has no terminal packet duration")?;
-            } else if !s.track.is_video() {
+            } else if !is_video {
                 return Err("Local Matroska has no terminal packet duration");
             }
             // In A/V media Segment Duration has no video-track provenance.
@@ -1357,6 +1358,41 @@ mod tests {
                         assert_eq!(win.movie.video().unwrap().samples.len(), 1);
                         assert_eq!(win.movie.video().unwrap().samples[0].dts, 112_000);
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w52_m16f_finish_preserves_terminal_classification_in_either_track_order() {
+        let audio = silent_aac();
+        let full = mk(Case {
+            audio: Some((&[0x11, 0x90], &audio)),
+            audio_tail_delta: Some(72),
+            ..Case::default()
+        });
+        // Isolate the two finish branches from the ordinary AAC parser,
+        // which supplies a known access-unit duration.
+        for reverse in [false, true] {
+            for audio_proven in [false, true] {
+                let mut streams: Vec<_> = parse(&full, || true).unwrap().tracks.into_iter()
+                    .map(|mut track| {
+                        let default_us = (!track.is_video() && audio_proven).then_some(21_333);
+                        track.samples.last_mut().unwrap().duration = 0;
+                        Stream { track, default_us }
+                    }).collect();
+                if reverse { streams.reverse(); }
+                let result = finish(streams, &Info { scale_ns: 1_000_000, end_us: Some(222_000) });
+                if audio_proven {
+                    let movie = result.unwrap();
+                    let video = movie.video().unwrap();
+                    let audio = movie.audio().unwrap();
+                    assert_eq!(video.duration, 112_000);
+                    assert_eq!(video.samples.last().unwrap().duration, 0);
+                    assert_eq!(audio.duration, 221_333);
+                    assert_eq!(audio.samples.last().unwrap().duration, 21_333);
+                } else {
+                    assert_eq!(result.unwrap_err(), "Local Matroska has no terminal packet duration");
                 }
             }
         }
