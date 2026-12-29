@@ -1082,6 +1082,31 @@ fn property_language_readout(access: PropertyLanguageAccess, saved: &str, instal
     format!("{} / {state}", property_language_label(saved))
 }
 
+fn property_language_compact_caption(
+    access: PropertyLanguageAccess, saved: &str, installed: Option<&str>, available: Option<bool>,
+) -> String {
+    if access == PropertyLanguageAccess::Select && saved.trim().is_empty()
+        && let Some(code) = installed.and_then(client::game_language::canonical_token)
+    {
+        return game_language::label(&code).to_owned();
+    }
+    property_language_readout(access, saved, installed, available)
+}
+
+#[test]
+fn w50_property_language_compact_caption_does_not_invent_a_policy_or_effective_language() {
+    let select = PropertyLanguageAccess::Select;
+    let installed = Some("schinese");
+    assert_eq!(property_language_compact_caption(select, "", installed, None), game_language::label("schinese"));
+    let detailed = property_language_readout(select, "", installed, None);
+    assert!(detailed.contains(t!("Keep game language")) && detailed.contains(game_language::label("schinese")));
+    assert_eq!(property_language_compact_caption(select, "", None, None), t!("Keep game language"));
+    assert!(property_language_compact_caption(select, "english", installed, Some(true)).contains(t!("Pending")));
+    assert!(property_language_compact_caption(select, "french", installed, Some(false)).contains(t!("Unavailable")));
+    assert_eq!(property_language_compact_caption(PropertyLanguageAccess::ReadOnly, "", installed, None),
+        game_language::label("schinese"));
+}
+
 #[cfg(test)]
 #[test]
 fn w11_property_language_separates_follow_pending_and_install_receipt() {
@@ -2953,6 +2978,9 @@ struct PropertiesDropdownSession {
     opened_frame: u64,
     input: PropertiesDropdownInput,
     preference_key: Option<Id>,
+    // Resolution's real extra supported modes share the same owner/visit
+    // ticket. Entering/leaving the sub-list never performs a save.
+    resolution_more: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -2969,7 +2997,7 @@ impl PropertiesDropdownSession {
             && (kind != PropertiesDropdownKind::Resolution || cfg!(target_os = "linux")))
             .then_some(Self {
                 scope, kind, last_frame: frame, opened_frame: frame,
-                input: PropertiesDropdownInput::default(), preference_key: None,
+                input: PropertiesDropdownInput::default(), preference_key: None, resolution_more: false,
             })
     }
 
@@ -4080,6 +4108,77 @@ fn resolution_choices(current: Option<&str>) -> Vec<&str> {
     choices
 }
 
+// Group only the already admitted runtime modes. The native public menu
+// presents matching, fitting ratios in descending size with other modes in
+// More options. An unknown output has no basis for that classification.
+fn resolution_picker_groups(current: Option<&str>, output: Option<(u32, u32)>, inherited: Option<(u32, u32)>)
+    -> (Vec<&str>, Vec<&str>)
+{
+    let all = resolution_choices(current);
+    let dimensions = |mode: &str| {
+        let (w,h)=mode.split_once('x')?;
+        let (w,h)=(w.parse::<u32>().ok()?,h.parse::<u32>().ok()?);
+        (w>0 && h>0 && w<=16384 && h<=16384).then_some((w,h))
+    };
+    let mut main = vec!["Native","Default"];
+    let mut sizes = Vec::new();
+    let mut extra = Vec::new();
+    let verified = output.filter(|&(w,h)| w>0 && h>0);
+    for choice in all.into_iter().filter(|&m| !matches!(m,"Native"|"Default")) {
+        let common = match (verified, dimensions(choice)) {
+            (None, _) => true, // do not label unseen geometry as a recommendation
+            (Some((ow,oh)), Some((w,h))) =>
+                Some((w,h)) == inherited || (w,h)==(ow,oh)
+                    || (choice != "960x540" && w<=ow && h<=oh
+                        && ((f64::from(w)/f64::from(h))/(f64::from(ow)/f64::from(oh))-1.0).abs()<=0.025),
+            _ => false,
+        };
+        if common { sizes.push(choice); } else { extra.push(choice); }
+    }
+    sizes.sort_by_key(|m| std::cmp::Reverse(dimensions(m).unwrap_or((0,0))));
+    main.extend(sizes);
+    extra.sort_by_key(|m| std::cmp::Reverse(dimensions(m).unwrap_or((0,0))));
+    (main,extra)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResolutionPickerChoice<'a> { Value(&'a str), Navigate(bool) }
+
+fn resolution_picker_choice<'a>(modes: &[&'a str], idx: usize, more: Option<bool>) -> Option<ResolutionPickerChoice<'a>> {
+    if idx == modes.len() {
+        return more.map(ResolutionPickerChoice::Navigate);
+    }
+    modes.get(idx).map(|mode| ResolutionPickerChoice::Value(*mode))
+}
+
+#[test]
+fn w50_resolution_picker_navigation_is_not_a_preference_even_at_cancel_boundary() {
+    let (main, more) = resolution_picker_groups(None, Some((1920,1080)), None);
+    assert_eq!(resolution_picker_choice(&main, 0, Some(true)), Some(ResolutionPickerChoice::Value("Native")));
+    assert_eq!(resolution_picker_choice(&main, 1, Some(true)), Some(ResolutionPickerChoice::Value("Default")));
+    assert_eq!(resolution_picker_choice(&main, main.len(), Some(true)), Some(ResolutionPickerChoice::Navigate(true)));
+    assert_eq!(resolution_picker_choice(&more, more.len(), Some(false)), Some(ResolutionPickerChoice::Navigate(false)));
+    assert_eq!(resolution_picker_choice(&main, main.len()+1, Some(true)), None);
+    assert_eq!(resolution_picker_choice(&more, more.len()+1, Some(false)), None);
+}
+
+#[test]
+fn w50_resolution_picker_groups_only_actual_supported_modes_and_retains_legacy_choice() {
+    let (main, more) = resolution_picker_groups(Some("1680x1050"), Some((1920,1080)), None);
+    assert_eq!(main, ["Native","Default","1920x1080","1600x900","1280x720","1024x576","800x450","640x360"]);
+    assert!(more.contains(&"1280x800") && more.contains(&"960x540") && more.contains(&"1680x1050"));
+    let mut all = main.into_iter().chain(more).collect::<Vec<_>>();
+    let mut expected = resolution_choices(Some("1680x1050"));
+    all.sort_unstable(); expected.sort_unstable();
+    assert_eq!(all,expected);
+    let (unknown, other) = resolution_picker_groups(None, None, None);
+    assert_eq!(unknown.len(), resolution_choices(None).len());
+    assert!(other.is_empty());
+    let (main, _) = resolution_picker_groups(None, Some((1280,800)), Some((1600,900)));
+    assert!(main.contains(&"1280x800") && main.contains(&"1600x900"));
+    assert!(!main.contains(&"1920x1080"));
+}
+
 fn property_global_background_downloads(f: &mut Frame<'_>) -> Option<bool> {
     let app = &mut *f.app;
     let env = extensions::Env {
@@ -4259,6 +4358,25 @@ fn property_managed_resolution_hint(saved: Result<Option<PropertyResolutionLimit
 }
 
 #[cfg(any(test, target_os = "linux"))]
+fn property_resolution_caption_hint(status: &str, help: bool, keyboard: bool, no_saved_cap: bool) -> String {
+    if !help { return status.to_owned(); }
+    let hint = format!("{} · {}", if keyboard { "F4" } else { "Y" }, t!("Learn more"));
+    if no_saved_cap && status == t!("No game resolution cap saved.") { hint }
+    else { format!("{status} · {hint}") }
+}
+
+#[test]
+fn w50_property_resolution_help_uses_only_current_input_hint_and_keeps_actual_failure() {
+    let no_cap = t!("No game resolution cap saved.");
+    let failed = t!("Game resolution request rejected.");
+    assert_eq!(property_resolution_caption_hint(no_cap, true, false, true), format!("Y · {}", t!("Learn more")));
+    assert_eq!(property_resolution_caption_hint(no_cap, true, true, true), format!("F4 · {}", t!("Learn more")));
+    assert!(property_resolution_caption_hint(failed, true, false, true).contains(failed));
+    assert!(property_resolution_caption_hint(failed, true, true, true).contains(failed));
+    assert_eq!(property_resolution_caption_hint(failed, false, false, false), failed);
+}
+
+#[cfg(any(test, target_os = "linux"))]
 fn resolution_hint(mode: &str, direct: bool) -> Option<&'static str> {
     if !direct { return Some(t!("Requires Gamescope at launch")); }
     (!matches!(mode, "Default" | "Native")).then(|| t!("Saved, not applied. Adjust in-game."))
@@ -4311,7 +4429,6 @@ fn w23_resolution_current_scope_pending_applied_rejected_and_preferences() {
     assert_eq!(property_resolution_scope(7, 8, 42, Some(42), 0), None);
 }
 
-#[cfg(any(test, target_os = "linux"))]
 fn property_resolution_readout(mode: &str, physical_mode: Option<(u32, u32)>) -> String {
     match (mode, physical_mode) {
         ("Default", Some((width, height))) if width > 0 && height > 0 => {
@@ -4319,6 +4436,26 @@ fn property_resolution_readout(mode: &str, physical_mode: Option<(u32, u32)>) ->
         }
         _ => resolution_label(mode).to_owned(),
     }
+}
+
+fn property_resolution_caption(mode: &str, inherited: Option<(u32,u32)>, physical: Option<(u32,u32)>) -> String {
+    if mode == "Native" && let Some((w,h)) = physical.filter(|&(w,h)| w>0 && h>0) {
+        return format!("{} ({w}×{h})", resolution_label(mode));
+    }
+    // An explicit global game cap takes precedence over the output mode.
+    // Default with no cap may describe the verified output, never a buffer.
+    property_resolution_readout(mode, inherited.or(physical))
+}
+
+#[test]
+fn w50_property_resolution_caption_matches_actual_inherited_cap_and_native_output() {
+    let capped=property_resolution_caption("Default", Some((1280,720)), Some((1920,1080)));
+    assert!(capped.contains("1280×720") && !capped.contains("1920×1080"));
+    let native=property_resolution_caption("Native", Some((1280,720)), Some((1920,1080)));
+    assert!(native.contains("1920×1080") && !native.contains("1280×720"));
+    assert_eq!(property_resolution_caption("Default",None,None),resolution_label("Default"));
+    assert_eq!(property_resolution_caption("Native",None,None),resolution_label("Native"));
+    assert_eq!(property_resolution_caption("800x450",Some((1280,720)),Some((1920,1080))),"800x450");
 }
 
 /// Probe only the verified live native output's post-transform physical axes.
@@ -5382,13 +5519,16 @@ struct PropertyLanguageHit {
 /// One real focus/click target for the existing Game Language selector.
 /// The inner selection well is decorative; the caller alone owns opening and applying language.
 fn paint_property_language(
-    ui: &Ui, focus: &mut Focus, id: Id, rect: Rect, clip: Rect, value: &str, s: f32,
+    ui: &Ui, focus: &mut Focus, id: Id, rect: Rect, clip: Rect, value: &str, detail: Option<&str>, s: f32,
 ) -> PropertyLanguageHit {
     let hit = focus.item(ui, id, rect, clip, Place::Page);
     record_qa_focus_label(id, rect, clip, hit.focused, t!("Language"));
     let primary_clicked = hit.response.as_ref().is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
     if let Some(response) = hit.response {
-        response.on_hover_cursor(egui::CursorIcon::PointingHand);
+        let description = detail.unwrap_or(value);
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(),
+            format!("{}: {description}", t!("Language"))));
+        response.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(description);
     }
     let clip = rect.intersect(clip);
     let p = ui.painter().with_clip_rect(clip);
@@ -5433,14 +5573,14 @@ fn paint_property_language(
 
 #[allow(clippy::too_many_arguments)]
 fn paint_property_language_entry(
-    ui: &Ui, focus: &mut Focus, id: Id, rect: Rect, clip: Rect, value: &str, s: f32,
+    ui: &Ui, focus: &mut Focus, id: Id, rect: Rect, clip: Rect, value: &str, detail: Option<&str>, s: f32,
     access: PropertyLanguageAccess,
     activation_ready: bool,
 ) -> bool {
     match access {
         PropertyLanguageAccess::Select => {
             let already_focused = focus.current == Some(id);
-            let hit = paint_property_language(ui, focus, id, rect, clip, value, s);
+            let hit = paint_property_language(ui, focus, id, rect, clip, value, detail, s);
             // Focus.item can change focus during registration (entering the
             // body, pointer move, or revealing a scrolling row). Inspect the
             // actual post-registration movement, not just the old flag.
@@ -7049,7 +7189,31 @@ fn draw_properties_inner(
         let dd_kind = sheet.kind;
         let resolution_cfg = (dd_kind == PropertiesDropdownKind::Resolution).then(|| client::runtime_config::get(id));
         let resolution_value = resolution_cfg.as_ref().and_then(|cfg| cfg.resolution_override.as_deref());
-        let choices = if resolution_cfg.is_some() { resolution_choices(resolution_value) } else { Vec::new() };
+        let inherited_resolution = f.app.prefs.display_resolution.game_max.dimensions();
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let resolution_output = (resolution_cfg.is_some() && client::odin_sway_direct_resolution())
+            .then(|| property_preference_epoch(dropdown_owner, f.app.state.steam_id, f.app.state.launch_epoch))
+            .flatten().and_then(|epoch| property_current_output_mode(ui.ctx(), f, Id::new((
+                id, dropdown_owner, Some(epoch), bp.page_focus_epoch, bp.page_since.to_bits()))));
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let resolution_output = None;
+        let (choices, resolution_more_item) = if resolution_cfg.is_some() && steam_launcher {
+            let (main, more) = resolution_picker_groups(resolution_value, resolution_output, inherited_resolution);
+            if sheet.resolution_more && !more.is_empty() { (more, Some(false)) }
+            else {
+                if sheet.resolution_more {
+                    sheet.resolution_more = false;
+                    sheet.input = PropertiesDropdownInput::default();
+                }
+                (main, (!more.is_empty()).then_some(true))
+            }
+        } else if resolution_cfg.is_some() { (resolution_choices(resolution_value), None) }
+        else { (Vec::new(), None) };
+        let mut resolution_labels = choices.iter().map(|mode|
+            property_resolution_caption(mode, inherited_resolution, resolution_output)).collect::<Vec<_>>();
+        if let Some(enter) = resolution_more_item {
+            resolution_labels.push(if enter { t!("More options") } else { t!("Back") }.into());
+        }
         // A picker may lose its options, owner or installation between frames.
         // Fail closed rather than applying an index from the previous catalog.
         let (language_codes, language_selected) = if dd_kind == PropertiesDropdownKind::Language {
@@ -7076,8 +7240,8 @@ fn draw_properties_inner(
                 (t!("Language"), labels, language_selected)
             }
             PropertiesDropdownKind::Resolution => (
-                t!("Maximum game resolution"), choices.iter().map(|m| resolution_label(m)).collect(),
-                choices.iter().position(|&m| Some(m) == resolution_value).unwrap_or(0),
+                t!("Maximum game resolution"), resolution_labels.iter().map(String::as_str).collect(),
+                choices.iter().position(|&m| m == resolution_value.unwrap_or("Default")).unwrap_or(usize::MAX),
             ),
             PropertiesDropdownKind::AutoUpdate => (
                 t!("Automatic updates"),
@@ -7114,6 +7278,7 @@ fn draw_properties_inner(
         let signature = Id::new(("properties-dropdown-options", sheet.scope, dd_kind,
             dd_title, &options, selected, &choices, &language_codes,
             resolution_cfg.as_ref().map(display_preference_value),
+            (sheet.resolution_more, resolution_more_item),
             (dd_kind == PropertiesDropdownKind::Language).then(|| (
                 snap.language.as_str(), installed_language.as_deref(),
                 snap.branch.as_str(), &bp.manage.installed_build,
@@ -7190,6 +7355,7 @@ fn draw_properties_inner(
                 && (!dd_kind.requires_preference_key() || language_write_ready) =>
             {
                 let mode = idx as u8;
+                let mut keep_open = false;
                 match dd_kind {
                     PropertiesDropdownKind::Language => {
                         if idx == language_codes.len() {
@@ -7207,8 +7373,20 @@ fn draw_properties_inner(
                         }
                     }
                     PropertiesDropdownKind::Resolution => {
-                        if let (Some(&choice), Some(displayed)) = (choices.get(idx), resolution_cfg.as_ref()) {
-                            commit_display_preference(ui, f, id, displayed, DisplayPreferenceEdit::Resolution(choice));
+                        match resolution_picker_choice(&choices, idx, resolution_more_item) {
+                            Some(ResolutionPickerChoice::Navigate(enter)) => {
+                                sheet.resolution_more = enter;
+                                sheet.input = PropertiesDropdownInput::default();
+                                bp.focus.take_press();
+                                ui.ctx().request_repaint();
+                                keep_open = true;
+                            }
+                            Some(ResolutionPickerChoice::Value(choice)) => {
+                                if let Some(displayed) = resolution_cfg.as_ref() {
+                                    commit_display_preference(ui, f, id, displayed, DisplayPreferenceEdit::Resolution(choice));
+                                }
+                            }
+                            None => {}
                         }
                     }
                     PropertiesDropdownKind::AutoUpdate => {
@@ -7244,7 +7422,7 @@ fn draw_properties_inner(
                         }
                     }
                 }
-                dismiss = true;
+                dismiss = !keep_open;
             }
             // A stale first/changed-view A or pointer release is not a choice.
             SpDropdownOutcome::Selected(_) => {}
@@ -7287,7 +7465,9 @@ fn draw_properties_inner(
     let language_app = owned.as_ref().filter(|_| properties_owner.is_some());
     let mut language_access = property_language_access(language_app, has_manage_snapshot,
         &snap.language, installed_language.is_some());
-    if !language_write_ready && language_access == PropertyLanguageAccess::Select {
+    if (!language_write_ready || property_preference_key(bp, ui, id,
+        properties_owner, &f.app.state, has_inline_confirm).is_none())
+        && language_access == PropertyLanguageAccess::Select {
         language_access = PropertyLanguageAccess::ReadOnly;
     }
     let show_language = language_access != PropertyLanguageAccess::Hidden;
@@ -7422,7 +7602,7 @@ fn draw_properties_inner(
     let calibrated = candidate && (chrome::launcher_detail_high_contrast(bp, ui, verified) == Some(false)
         || (own_draft && !bp.settings.ensure_accessibility_loaded().high_contrast));
     let form = general_fold::Fold { left, top, width, s: unit };
-    // The secondary heading action stays reachable, but is not the entry row.
+    // The existing secondary action stays reachable after the official form.
     let enter_controls = bp.focus.take_first_page_entry();
     let mut expanded = ui.ctx().data(|d| d.get_temp::<bool>(advanced_key)).unwrap_or(false);
     let overlay_id = Id::unique(("bp-manage-overlay", id));
@@ -7446,20 +7626,9 @@ fn draw_properties_inner(
         });
         ui.ctx().request_repaint();
     }
-    if calibrated && bp.manage.launch.is_none() {
-        if general_fold::advanced(ui, &mut bp.focus, clip, form.rect(Band::Title), advanced_key, expanded, unit) {
-            expanded = !expanded;
-            ui.ctx().data_mut(|d| {
-                d.insert_temp(advanced_key, expanded);
-                d.insert_temp(file_controls_key, expanded);
-            });
-            ui.ctx().request_repaint();
-        }
-        record_qa_focus_label(advanced_key, form.rect(Band::Title), clip,
-            bp.focus.current == Some(advanced_key), if expanded { t!("General") } else { t!("More options") });
-    }
     bp.focus.set_first_page_entry(enter_controls);
     let compact = calibrated && !expanded;
+    let mut compact_extra_h = 0.0;
     let (fold_language, form_below_language) = properties_language_band(form, language_access);
     let odin_body = profile == RailProfile::OdinWide;
     let hit_floor = if odin_body && ppp.is_finite() && ppp > 0.0 {
@@ -7569,10 +7738,12 @@ fn draw_properties_inner(
             };
             if let Some(rect) = lang_rect {
                 let status = property_language_readout(language_access, &snap.language, installed_language.as_deref(), language_available);
+                let caption = if compact { property_language_compact_caption(language_access, &snap.language,
+                    installed_language.as_deref(), language_available) } else { status.clone() };
                 let ready = property_language_row_ready(ui.ctx(), language_scope, rect, clip, &mut drawn.language);
                 let gesture = begin_complete_property_row(ui, &mut bp.focus, language_row, rect, clip, language_scope);
                 let activated = paint_property_language_entry(
-                    ui, &mut bp.focus, language_row, rect, clip, &status, s, language_access, ready,
+                    ui, &mut bp.focus, language_row, rect, clip, &caption, Some(&status), s, language_access, ready,
                 );
                 if gesture.accept(ui, language_row, activated) {
                     drawn.language = false;
@@ -7594,7 +7765,7 @@ fn draw_properties_inner(
                 let mode = cfg.as_ref().and_then(|cfg| cfg.resolution_override.as_deref()).unwrap_or("Default");
                 let direct = client::odin_sway_direct_resolution();
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                let physical_mode = (direct && read_epoch.is_some() && mode == "Default")
+                let physical_mode = (direct && read_epoch.is_some())
                     .then(|| property_current_output_mode(
                         ui.ctx(), f, Id::new((id, properties_owner, read_epoch,
                             bp.page_focus_epoch, bp.page_since.to_bits())),
@@ -7603,7 +7774,7 @@ fn draw_properties_inner(
                 #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                 let physical_mode = None;
                 let value = cfg.as_ref().map_or_else(|| t!("Not verified").to_owned(),
-                    |_| property_resolution_readout(mode, physical_mode));
+                    |_| property_resolution_caption(mode, f.app.prefs.display_resolution.game_max.dimensions(), physical_mode));
                 let saved = cfg.as_ref().map_or(Ok(None), |cfg|
                     property_resolution_saved_limit(mode, f.app.prefs.display_resolution.game_max,
                         cfg.apply_resolution_to_internal));
@@ -7625,9 +7796,10 @@ fn draw_properties_inner(
                 let managed_hint = (direct && read_epoch.is_some())
                     .then(|| property_managed_resolution_hint(saved, playing == Some(id), frozen, managed));
                 let read_help = managed_hint.is_some() && property_view_clear(bp, ui, id, has_inline_confirm);
+                let keyboard_hint = bp.gap6_keyboard_hints(f.app.prefs.bigpicture_hints);
                 let hint_text = managed_hint.as_ref().map(|status| {
-                    if read_help { format!("{status} | {}", t!("Press Y or F4 to learn more")) }
-                    else { status.clone() }
+                    property_resolution_caption_hint(status, read_help, keyboard_hint,
+                        compact && saved == Ok(None) && playing != Some(id))
                 }).or_else(|| read_epoch.and_then(|_| resolution_hint(mode, direct)).map(str::to_owned));
                 let hint = hint_text.as_deref();
                 let resolution_id = Id::unique(("bp-manage-resolution", id));
@@ -8521,6 +8693,32 @@ fn draw_properties_inner(
                     + 12.0 * s;
             }
 
+            // The native General heading is not a desktop-specific options
+            // control. Keep the same real expansion/close action after the
+            // actual body, including its scroll extent and focus identity.
+            if calibrated && bp.manage.launch.is_none() {
+                let bottom = if compact { form.rect(Band::Launch).bottom() } else { y };
+                let advanced_h = (32.0 * unit).max(paint::MIN_HIT_TARGET_PX);
+                let heading = Rect::from_min_size(pos2(left, bottom + 10.0 * unit), vec2(width, advanced_h));
+                if general_fold::advanced(ui, &mut bp.focus, clip, heading, advanced_key, expanded, unit) {
+                    ui.ctx().data_mut(|d| {
+                        d.insert_temp(advanced_key, !expanded);
+                        d.insert_temp(file_controls_key, !expanded);
+                    });
+                    bp.focus.take_press();
+                    bp.focus.redirect_direction(overlay_id);
+                    ui.ctx().request_repaint();
+                }
+                // Same actual right-aligned button geometry as general_fold::advanced.
+                let hit_width = (112.0 * unit).min(heading.width() * 0.32);
+                let button = Rect::from_center_size(
+                    pos2(heading.right() - hit_width * 0.5, heading.center().y), vec2(hit_width, advanced_h));
+                record_qa_focus_label(advanced_key, button, clip,
+                    bp.focus.current == Some(advanced_key), if expanded { t!("General") } else { t!("More options") });
+                if compact {
+                    compact_extra_h = (heading.bottom() + 12.0 * unit - (form.top + form.height())).max(0.0);
+                } else { y = heading.bottom() + 12.0 * unit; }
+            }
         }
         GamePropertiesTab::Compatibility => {
             // Official `SteamGameMode` Compatibility tab (`tb1d2.properties.compatibility.png`):
@@ -9355,7 +9553,7 @@ fn draw_properties_inner(
     let content_height = if compact {
         let frame = ui.ctx().cumulative_frame_nr();
         ui.ctx().data_mut(|d| d.insert_temp(reveal_key, (frame, 62.0 * unit)));
-        (form.height() + form_below_language.top - form.top).max(orig_view.height())
+        (form.height() + form_below_language.top - form.top + compact_extra_h).max(orig_view.height())
     } else if active_tab == GamePropertiesTab::InstalledFiles {
         let tail = manage::action_tail(s);
         if let Some(focused) = bp.focus.current.or(bp.preferred)
@@ -10553,7 +10751,7 @@ mod tests {
                         let row=|y| Rect::from_min_size(pos2(left,y),vec2(width,56.0));
                         let clip=layout.content_rect;
                         assert!(!paint_properties_card_toggle(ui,&mut focus,overlay,row(100.0),clip,rows[0].1,None,true,1.0));
-                        assert!(!paint_property_language_entry(ui,&mut focus,language,row(170.0),clip,"English",1.0,PropertyLanguageAccess::Select,true));
+                        assert!(!paint_property_language_entry(ui,&mut focus,language,row(170.0),clip,"English",None,1.0,PropertyLanguageAccess::Select,true));
                         assert!(!paint_properties_card_dropdown(ui,&mut focus,resolution,row(280.0),clip,rows[2].1,None,"Default",1.0));
                         assert!(!paint_properties_card_toggle(ui,&mut focus,cloud,row(540.0),clip,rows[3].1,None,true,1.0));
                         assert!(!paint_properties_card_action(ui,&mut focus,refresh,row(790.0),clip,rows[4].1,None,Some(t!("Refresh")),false,1.0));
@@ -12208,7 +12406,7 @@ mod tests {
             for (i, events) in [vec![], vec![egui::Event::PointerMoved(at), pointer(true)], vec![pointer(false)]].into_iter().enumerate() {
                 let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(bounds), time: Some(i as f64 / 60.0), events, ..Default::default() }, |ui| {
                     focus.begin(ui, None, false);
-                    let hit = paint_property_language(ui, &mut focus, id, row, bounds, "English", s);
+                    let hit = paint_property_language(ui, &mut focus, id, row, bounds, "English", None, s);
                     assert_eq!(hit.activated, i == 2);
                     assert_eq!(hit.primary_clicked, i == 2);
                     assert_eq!(ui.ctx().read_response(id).unwrap().interact_rect, row);
@@ -12236,7 +12434,7 @@ mod tests {
             egui::RawInput { screen_rect: Some(screen), ..Default::default() },
             |ui| {
                 focus.begin(ui, None, false);
-                assert!(!paint_property_language(ui, &mut focus, id, row, screen, "English", s).activated);
+                assert!(!paint_property_language(ui, &mut focus, id, row, screen, "English", None, s).activated);
                 assert_eq!(ui.ctx().read_response(id).unwrap().interact_rect, row);
             },
         );
@@ -12617,7 +12815,7 @@ mod tests {
             // without relaxing the platform gate on opening Resolution.
             let sheet = PropertiesDropdownSession {
                 scope, kind, last_frame: frame, opened_frame: frame,
-                input: PropertiesDropdownInput::default(), preference_key,
+                input: PropertiesDropdownInput::default(), preference_key, resolution_more: false,
             };
             assert!(sheet.preference_current(preference_key));
             assert!(!sheet.preference_current(None));
@@ -12724,7 +12922,7 @@ mod tests {
                     );
                     let activated = match menu {
                         Menu::Language => paint_property_language_entry(
-                            ui, &mut bp.focus, opener, row, layout.content_rect, "Installed",
+                            ui, &mut bp.focus, opener, row, layout.content_rect, "Installed", None,
                             scale, PropertyLanguageAccess::Select, true,
                         ),
                         _ => paint_properties_card_dropdown(
@@ -14158,7 +14356,7 @@ mod tests {
             ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 focus.begin(ui, None, true);
                 let action = paint_property_language_entry(ui, &mut focus, row, rect, screen,
-                    "fixture", 1.0, access, true);
+                    "fixture", None, 1.0, access, true);
                 assert_eq!(focus.exists(row), expected == Select);
                 if expected != Select {
                     assert!(!action, "an unavailable or read-only row cannot open the native selector");
@@ -14332,7 +14530,7 @@ mod tests {
                 assert_eq!(property_language_row_ready(&ctx, candidate, rect, clip, &mut painted), ready);
                 assert_eq!(painted, candidate.is_some() && rect.intersect(clip).is_positive());
                 let opened = paint_property_language_entry(ui, &mut focus, row, rect, clip,
-                    "Fixture", 1.0, PropertyLanguageAccess::Select, ready);
+                    "Fixture", None, 1.0, PropertyLanguageAccess::Select, ready);
                 assert_eq!(opened, expected_open);
             }).textures_delta.clear();
         }
@@ -14401,7 +14599,7 @@ mod tests {
                 assert_eq!(ready, expected_ready);
                 assert_eq!(property_language_row_ready(&ctx, scope, rect, screen, &mut painted), ready);
                 let opened = paint_property_language_entry(ui, &mut focus, row, rect, screen,
-                    "Fixture", 1.0, PropertyLanguageAccess::Select, ready);
+                    "Fixture", None, 1.0, PropertyLanguageAccess::Select, ready);
                 assert_eq!(opened, expected_open, "frame {i}");
             }).textures_delta.clear();
         }
@@ -14439,7 +14637,7 @@ mod tests {
             assert!(!focus.moved);
             focus.set_first_page_entry(true);
             assert!(!paint_property_language_entry(ui, &mut focus, row, rect, screen,
-                "Fixture", 1.0, PropertyLanguageAccess::Select, true));
+                "Fixture", None, 1.0, PropertyLanguageAccess::Select, true));
             assert_eq!(focus.current, Some(row));
             assert!(focus.moved);
             assert!(!focus.take_press());
