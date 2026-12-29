@@ -1452,6 +1452,7 @@ pub struct BigPicture {
     pub(crate) steam_detail_tab: steam_ui::detail::DetailTab,
     // A non-cloneable client feedback lease, scoped to this actual detail visit.
     detail_compat_feedback: Option<steam_ui::compat_feedback::DetailVisit>,
+    properties_compat_feedback: Option<steam_ui::compat_feedback::PropertiesVisit>,
     /// Active `⚙` Gear Context Menu overlay on Game Detail (synced with `FocusArbitratorState`).
     pub(crate) game_gear_menu: Option<steam_ui::game_menus::GameGearMenuState>,
     /// Exclusive Steam Library overlay: `X` Filter Drawer or `☰` Sort By dialog.

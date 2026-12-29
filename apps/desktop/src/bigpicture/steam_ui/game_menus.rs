@@ -139,17 +139,21 @@ impl GamePropertiesTab {
 }
 
 /// The regular-game rail does not change with language choices or local performance profiles.
+#[cfg(test)]
 fn visible_property_tabs(has_dlc: bool, has_workshop: bool) -> &'static [GamePropertiesTab] {
-    static TABS: std::sync::OnceLock<[Vec<GamePropertiesTab>; 4]> = std::sync::OnceLock::new();
+    visible_property_tabs_for_capabilities(has_dlc, has_workshop, false)
+}
+fn visible_property_tabs_for_capabilities(has_dlc: bool, has_workshop: bool, feedback: bool) -> &'static [GamePropertiesTab] {
+    static TABS: std::sync::OnceLock<[Vec<GamePropertiesTab>; 8]> = std::sync::OnceLock::new();
     &TABS.get_or_init(|| std::array::from_fn(|mask| {
         GamePropertiesTab::ROUTES.into_iter().filter(|tab| match tab {
             GamePropertiesTab::Dlc => mask & 1 != 0,
             GamePropertiesTab::Workshop => mask & 2 != 0,
-            // Native shortcuts and Deck feedback need separate, authenticated capabilities.
-            GamePropertiesTab::Shortcut | GamePropertiesTab::Feedback => false,
+            GamePropertiesTab::Shortcut => false, // the native shortcut route is separate
+            GamePropertiesTab::Feedback => mask & 4 != 0,
             _ => true,
         }).collect()
-    }))[has_dlc as usize | ((has_workshop as usize) << 1)]
+    }))[has_dlc as usize | ((has_workshop as usize) << 1) | ((feedback as usize) << 2)]
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -7258,6 +7262,8 @@ pub(crate) fn draw_properties(
     if !drawn.dropdown || !same_page {
         retire_properties_dropdown(ui.ctx());
     }
+    if drawn.feedback && same_page { super::compat_feedback::finish_properties(bp, ui, f); }
+    else { super::compat_feedback::pause_properties(bp); }
     // Also disarm on early returns (empty, read-only or modal bodies): chrome
     // rendered later in the host must not consume this page's Right press.
     bp.focus.set_first_page_entry(false);
@@ -7271,6 +7277,7 @@ struct PropertiesDrawn {
     performance: bool,
     language: bool,
     dropdown: bool,
+    feedback: bool,
 }
 
 fn draw_properties_inner(
@@ -8115,7 +8122,11 @@ fn draw_properties_inner(
         cfg!(target_os = "linux") && !client::odin_sway_direct_resolution()
             && std::env::var_os("AURORA_ISOLATED_PROBE").as_deref() != Some(std::ffi::OsStr::new("1"))
     }).map(|owner| (owner, id, bp.page_since.to_bits()));
-    let tabs = visible_property_tabs(show_dlc, show_workshop);
+    let feedback_clear = steam_launcher && property_view_clear(bp, ui, id, has_inline_confirm)
+        && !private_beta_input_fenced(ui.ctx());
+    let show_feedback = super::compat_feedback::prepare_properties(bp, ui, f, id, feedback_clear);
+    drawn.feedback = feedback_clear;
+    let tabs = visible_property_tabs_for_capabilities(show_dlc, show_workshop, show_feedback);
     let focus_rebased = reconcile_property_focus(
         &mut bp.focus, &mut bp.manage.property_tab, tabs, language_row, language_access,
     );
@@ -8154,6 +8165,7 @@ fn draw_properties_inner(
             || f.lb || f.lt || f.rb || f.rt);
     bp.focus.set_first_page_entry(enter_body);
     let parent_first = ui.ctx().graphics(|g| g.get(ui.layer_id()).map_or(0, |l| l.next_idx().0));
+    let mut feedback_reopen = false;
     // Paint the capability-filtered pinned left rail (`Place::Bar`).
     if let Some(selected_tab) = paint_properties_left_rail(
         ui,
@@ -8166,6 +8178,9 @@ fn draw_properties_inner(
         (props_rail_scale, frame_s),
         profile,
     ) {
+        // When the selected tab is unchanged, the rail reports only actual
+        // activation, not a directional focus preview.
+        feedback_reopen = selected_tab == GamePropertiesTab::Feedback && selected_tab == bp.manage.property_tab;
         if selected_tab != bp.manage.property_tab || enter_body {
             bp.manage.property_tab = selected_tab;
             ui.ctx().request_repaint();
@@ -8177,6 +8192,7 @@ fn draw_properties_inner(
         bp.focus.set_first_page_entry(false);
     }
     let active_tab = bp.manage.property_tab;
+    super::compat_feedback::properties_tab(bp, ui, f, active_tab == GamePropertiesTab::Feedback, feedback_reopen);
     bp.preferred = Some(active_tab.id());
     let language_scope = if active_tab == GamePropertiesTab::General
         && language_access == PropertyLanguageAccess::Select
@@ -10078,9 +10094,12 @@ fn draw_properties_inner(
                 }
             }
         }
-        GamePropertiesTab::Shortcut | GamePropertiesTab::Feedback => {
-            // Do not bridge native shortcut properties or generic Support as a
-            // substitute for a route whose backend/type is not proven.
+        GamePropertiesTab::Feedback => {
+            let area = Rect::from_min_size(pos2(left, y), vec2(width, 1.0));
+            y += super::compat_feedback::paint_properties(bp, ui, f, id, area, clip, s);
+        }
+        GamePropertiesTab::Shortcut => {
+            // The separate native shortcut route is never synthesized here.
             if odin_body {
                 paint_properties_card_info(
                     ui, Rect::from_min_size(pos2(left, y), vec2(width, card_single_h)),
@@ -15637,12 +15656,13 @@ mod tests {
         let ctx = egui::Context::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
         let layout = compute_properties_layout(screen, 1.0);
-        for mask in 0..4 {
-            let tabs = visible_property_tabs(mask & 1 != 0, mask & 2 != 0);
+        for mask in 0..8 {
+            let tabs = visible_property_tabs_for_capabilities(mask & 1 != 0, mask & 2 != 0, mask & 4 != 0);
             let expected = |tab| match tab {
                 Dlc => mask & 1 != 0,
                 Workshop => mask & 2 != 0,
-                Shortcut | Feedback => false,
+                Feedback => mask & 4 != 0,
+                Shortcut => false,
                 _ => true,
             };
             let mut focus = Focus::default();
