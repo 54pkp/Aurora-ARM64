@@ -36,24 +36,32 @@ fn sanitize_draft(text: &str) -> std::borrow::Cow<'_, str> {
         return std::borrow::Cow::Borrowed(text);
     }
     let mut out = String::with_capacity(text.len().min(MAX_DRAFT_CHARS.saturating_mul(4)));
-    let mut count = 0usize;
-    let mut chars = text.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if count >= MAX_DRAFT_CHARS {
-            break;
-        }
-        if matches!(ch, '\r' | '\u{2028}' | '\u{2029}') {
-            if ch == '\r' && chars.peek() == Some(&'\n') {
-                chars.next();
-            }
-            out.push('\n');
-            count += 1;
-        } else if !is_disallowed_control(ch) {
-            out.push(ch);
-            count += 1;
-        }
-    }
+    out.extend(normalized_draft_chars(text).map(|(_, ch)| ch));
     std::borrow::Cow::Owned(out)
+}
+
+/// Emit each retained scalar with the raw caret offset just after it. CRLF
+/// contributes once at CR, so a caret on either side of LF maps to one break.
+fn normalized_draft_chars(text: &str) -> impl Iterator<Item = (usize, char)> + '_ {
+    let mut chars = text.chars().enumerate().peekable();
+    std::iter::from_fn(move || {
+        while let Some((index, ch)) = chars.next() {
+            if matches!(ch, '\r' | '\u{2028}' | '\u{2029}') {
+                if ch == '\r' && chars.peek().is_some_and(|&(_, next)| next == '\n') {
+                    chars.next();
+                }
+                return Some((index + 1, '\n'));
+            }
+            if !is_disallowed_control(ch) {
+                return Some((index + 1, ch));
+            }
+        }
+        None
+    }).take(MAX_DRAFT_CHARS)
+}
+
+fn normalized_draft_caret(text: &str, caret: usize) -> usize {
+    normalized_draft_chars(text).take_while(|&(end, _)| end <= caret).count()
 }
 
 /// The composer and the picker share the OSK scalar/cluster boundaries, while
@@ -298,6 +306,16 @@ struct ReaderView {
     online: bool,
 }
 
+// Same-frame editing hint only. Keep bounded scalar offsets, not an extra
+// copy of the draft, and never hand them to another reader or text revision.
+struct SanitizedCaret {
+    reader: ReaderView,
+    viewport: egui::ViewportId,
+    frame: u64,
+    revision: u64,
+    raw_ends: Vec<usize>,
+}
+
 // Kept only in the authenticated, visit-local editor; never persisted as a
 // preference, exposed via Debug, or used as a Send receipt.
 struct QuickPicker {
@@ -494,6 +512,7 @@ pub(super) struct Drafts {
     rejected: bool,
     saved: Vec<(DraftKey, String, bool, Option<String>, Option<DraftProblem>, Option<DraftCaret>)>,
     caret: Option<DraftCaret>,
+    sanitized_caret: Option<SanitizedCaret>,
     tracked: Vec<TrackedSend>,
     wake: Option<egui::Context>,
     navigation_blocked: bool,
@@ -604,6 +623,7 @@ impl Drafts {
         }
         self.quick_picker = None;
         self.quick_undo = None;
+        self.sanitized_caret = None;
         // Pre-paint input and a late release from the old reader can both
         // land in the boundary frame. Neither is a fresh send or restore.
         self.cancel_confirmation();
@@ -923,6 +943,23 @@ impl Drafts {
         self.remember_caret_mark(target, DraftCaret::new(text, caret));
     }
 
+    /// Before remembering the visible caret, translate the physical editor's
+    /// pre-sanitization offset exactly once in the same live reader and frame.
+    pub(super) fn take_sanitized_caret(
+        &mut self, target: ChatTarget, viewport: egui::ViewportId, frame: u64, raw_caret: usize,
+    ) -> Option<usize> {
+        let map = self.sanitized_caret.take()?;
+        if self.owner == 0 || self.target != Some(target) || map.reader.target != target
+            || map.reader.owner != self.owner || self.reader != Some(map.reader)
+            || map.viewport != viewport || map.frame != frame || self.suspended.is_some() || self.navigation_blocked
+            || self.system_preedit || map.revision != DraftCaret::revision(&self.text)
+        {
+            return None;
+        }
+        let caret = map.raw_ends.partition_point(|&end| end <= raw_caret);
+        Some(snap_draft_caret(&self.text, caret))
+    }
+
     pub(super) fn composer_caret(&self, target: ChatTarget) -> usize {
         self.caret.filter(|_| self.owner != 0 && self.target == Some(target))
             .and_then(|mark| mark.for_text(&self.text))
@@ -951,6 +988,7 @@ impl Drafts {
 
     pub(super) fn suspend(&mut self, caret: usize) {
         self.cancel_confirmation();
+        self.sanitized_caret = None;
         self.reader_needs_paint |= self.reader.take().is_some(); // A reappearing room needs a new visible reader.
         self.emoticon_search = Default::default();
         self.quick_picker = None;
@@ -959,8 +997,7 @@ impl Drafts {
         if self.owner != 0 && self.target.is_some() && self.suspended.is_none() {
             // Measure the same prefix after normalization (e.g., CRLF becomes
             // one scalar) before snapping to the committed token/cluster.
-            let byte = super::osk::char_to_byte(&self.text, caret);
-            let normalized = sanitize_draft(&self.text[..byte]).chars().count();
+            let normalized = normalized_draft_caret(&self.text, caret);
             sanitize_in_place(&mut self.text);
             let caret = snap_draft_caret(&self.text, normalized);
             self.suspended = Some((std::mem::take(&mut self.text), caret));
@@ -1025,6 +1062,7 @@ impl Drafts {
         }
         // Repeated render/select of the current target is not navigation.
         // Any actual transition (even a refused one) retires old confirmation.
+        self.sanitized_caret = None;
         self.quick_picker = None;
         self.quick_undo = None;
         self.cancel_confirmation();
@@ -1072,9 +1110,14 @@ impl Drafts {
             Some((text, rejected, problem.or(load_problem), caret))
         }).unwrap_or_else(|| (recovered.unwrap_or_default(), false, load_problem, None));
         let mut old = std::mem::replace(&mut self.text, restored);
-        let prior_caret = std::mem::replace(&mut self.caret, caret);
+        let mut prior_caret = std::mem::replace(&mut self.caret, caret);
         let was_rejected = std::mem::replace(&mut self.rejected, rejected);
-        sanitize_in_place(&mut old);
+        if let std::borrow::Cow::Owned(clean) = sanitize_draft(&old) {
+            prior_caret = prior_caret.filter(|mark| mark.revision == DraftCaret::revision(&old))
+                .map(|mark| DraftCaret::new(&clean, snap_draft_caret(
+                    &clean, normalized_draft_caret(&old, mark.scalar))));
+            old = clean;
+        }
         if let Some(key) = self.target
             && has_visible_content(&old)
         {
@@ -1118,8 +1161,19 @@ impl Drafts {
             self.cancel_confirmation();
             return;
         }
-        if self.suspended.is_none() {
-            sanitize_in_place(&mut self.text);
+        if self.suspended.is_none()
+            && let std::borrow::Cow::Owned(clean) = sanitize_draft(&self.text)
+        {
+            self.sanitized_caret = self.reader.zip(self.wake.as_ref())
+                .filter(|(view, _)| view.target == target && view.owner == self.owner && view.online == online)
+                .map(|(reader, ctx)| SanitizedCaret {
+                    reader,
+                    viewport: ctx.viewport_id(),
+                    frame: ctx.cumulative_frame_nr(),
+                    revision: DraftCaret::revision(&clean),
+                    raw_ends: normalized_draft_chars(&self.text).map(|(end, _)| end).collect(),
+                });
+            self.text = clean;
         }
         if self.quick_undo.as_ref().is_some_and(|undo| undo.after != self.text) {
             self.quick_undo = None;
@@ -1251,6 +1305,79 @@ pub(super) fn caught_up(
 mod tests {
     use super::*;
     use ChatTarget::{Friend, Group};
+
+    #[test]
+    fn w52_chat_sanitizes_paste_before_remembering_the_visible_caret() {
+        let target = Friend(2);
+        let room = Group(3, 4);
+        let mut d = Drafts::default();
+        d.bind(1);
+        assert!(d.try_select(Some(target)));
+        let ctx = egui::Context::default();
+        let frame = ctx.cumulative_frame_nr();
+        let view = ReaderView { target, owner: 1, login: 5, epoch: 6, visit: 7, online: true };
+        d.wake = Some(ctx);
+        d.observe_reader_frame(view, frame, false);
+        d.text = "甲乙丙".into();
+        let mut keyboard = super::super::osk::OskState::default();
+        keyboard.caret = 1;
+        assert!(super::super::osk::insert_text_at_caret(
+            &mut keyboard, &mut d.text, "中\u{200b}", None, false));
+        assert_eq!(keyboard.caret, 3);
+        d.render_connected(target, true);
+        assert_eq!(d.text, "甲中乙丙");
+        let caret = d.take_sanitized_caret(target, egui::ViewportId::ROOT, frame, keyboard.caret).unwrap();
+        assert_eq!(caret, 2);
+        assert_eq!(d.take_sanitized_caret(target, egui::ViewportId::ROOT, frame, caret), None);
+        keyboard.caret = caret;
+        assert!(super::super::osk::insert_text_at_caret(&mut keyboard, &mut d.text, "🎮", None, false));
+        assert_eq!(d.text, "甲中🎮乙丙");
+        d.remember_caret(target, keyboard.caret);
+        assert!(d.try_select(Some(room)));
+        assert!(d.text.is_empty());
+        assert!(d.try_select(Some(target)));
+        assert_eq!((d.text.as_str(), d.composer_caret(target)), ("甲中🎮乙丙", 3));
+    }
+
+    #[test]
+    fn w52_chat_caret_map_cannot_cross_visit_frame_or_revision() {
+        let target = Group(3, 4);
+        let mut d = Drafts::default();
+        d.bind(1);
+        d.select(Some(target));
+        let ctx = egui::Context::default();
+        let frame = ctx.cumulative_frame_nr();
+        let view = ReaderView { target, owner: 1, login: 5, epoch: 6, visit: 7, online: true };
+        d.wake = Some(ctx);
+        d.observe_reader_frame(view, frame, false);
+        d.text = "甲\u{202e}中乙".into();
+        d.render_connected(target, true);
+        assert_eq!(d.take_sanitized_caret(target, egui::ViewportId::ROOT, frame + 1, 3), None);
+
+        d.text = "甲\u{202e}中乙".into();
+        d.render_connected(target, true);
+        d.text = "甲同乙".into();
+        assert_eq!(d.take_sanitized_caret(target, egui::ViewportId::ROOT, frame, 3), None);
+
+        d.text = "甲\u{202e}中乙".into();
+        d.render_connected(target, true);
+        d.observe_reader_frame(ReaderView { visit: 8, ..view }, frame, false);
+        assert_eq!(d.take_sanitized_caret(target, egui::ViewportId::ROOT, frame, 3), None);
+        assert_eq!(d.text, "甲中乙");
+    }
+
+    #[test]
+    fn w52_park_keeps_normalized_multiline_group_draft_caret() {
+        let room = Group(3, 4);
+        let mut d = Drafts::default();
+        d.bind(1);
+        d.select(Some(room));
+        d.text = "甲\r\n\u{200b}乙丙".into();
+        d.remember_caret(room, 4);
+        assert!(d.try_select(Some(Friend(2))));
+        assert!(d.try_select(Some(room)));
+        assert_eq!((d.text.as_str(), d.composer_caret(room)), ("甲\n乙丙", 2));
+    }
 
     #[test]
     fn w47_parked_caret_tracks_exact_friend_group_and_draft_revision() {
