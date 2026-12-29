@@ -48,7 +48,14 @@ struct NewsSnapshot {
 }
 
 impl NewsSnapshot {
-    fn new(read: EventRead, generation: u64, now: Instant, unix: u64) -> Self {
+    fn new(mut read: EventRead, generation: u64, now: Instant, unix: u64) -> Self {
+        // The upstream rtime32_start_time is decoded into u64. A malformed
+        // value outside its uint32 contract must not rank as a future post
+        // in Home/Detail. Keep the verified body/GID for the direct reader,
+        // but use the existing zero/unknown timestamp sentinel.
+        for event in &mut read.events {
+            if u32::try_from(event.time).is_err() { event.time = 0; }
+        }
         let ttl = read.next_boundary.map_or(NEWS_TTL,
             |edge| NEWS_TTL.min(Duration::from_secs(edge.saturating_sub(unix))));
         Self {
@@ -335,6 +342,10 @@ pub fn date(unix: u64) -> String {
     ui::date(unix)
 }
 
+fn event_date(unix: u64) -> String {
+    if unix == 0 || u32::try_from(unix).is_err() { "—".into() } else { date(unix) }
+}
+
 fn display_title<'a>(title: &'a str, fallback: &'a str) -> &'a str {
     let trimmed = title.trim();
     if trimmed.is_empty() { fallback } else { trimmed }
@@ -357,16 +368,20 @@ impl Library {
         if !self.news_language.is_empty() {
             // A row number in a different localized feed may identify a different post.
             self.reader = None;
-            if let Some(ctx) = &self.egui { ctx.data_mut(|d| d.remove::<(AppId, usize, String)>(reader_anchor_id())); }
         }
         self.news_language = language;
         // Old workers retain only their detached slot, including after A -> B -> A.
-        if !self.events.is_empty() {
-            self.events.clear();
-            if let Some(ctx) = &self.egui {
-                ctx.data_mut(|d| d.get_temp_mut_or_default::<NewsRequests>(news_requests_id()).events.clear());
-                ctx.request_repaint();
-            }
+        // The frame witness and pending queue must retire even if the last
+        // event slot has already been evicted. Otherwise a same-frame
+        // A -> B -> A can revive the first A's ordinal/title binding.
+        self.events.clear();
+        if let Some(ctx) = &self.egui {
+            ctx.data_mut(|d| {
+                d.remove::<(AppId, usize, String)>(reader_anchor_id());
+                d.remove::<NewsFrameReads>(news_reads_id());
+                d.get_temp_mut_or_default::<NewsRequests>(news_requests_id()).events.clear();
+            });
+            ctx.request_repaint();
         }
     }
 
@@ -587,7 +602,10 @@ impl Library {
         });
         if changed {
             self.reader = None;
-            ctx.data_mut(|d| d.remove::<(AppId, usize, String)>(reader_anchor_id()));
+            ctx.data_mut(|d| {
+                d.remove::<(AppId, usize, String)>(reader_anchor_id());
+                d.remove::<NewsFrameReads>(news_reads_id());
+            });
             self.events.clear();
             self.players.clear();
             ctx.request_repaint();
@@ -711,7 +729,7 @@ impl Library {
                 ui.ctx().request_repaint();
                 break;
             }
-            ui.label(w::caption_text(&t, &date(e.time)));
+            ui.label(w::caption_text(&t, &event_date(e.time)));
             ui.add_space(4.0);
             let clickable = unique_reader_index(&events, &e.gid) == Some(index);
             let size = vec2(ui.available_width(), 160.0);
@@ -843,12 +861,12 @@ impl Library {
                     ui.horizontal(|ui| {
                         ui.label(w::text_bold(i18n::tr_dyn(e.kind.label()).to_uppercase(), 11.5, kind_color(t, e.kind)));
                         ui.label(w::caption_text(&t, t!("PUBLISHED")));
-                        ui.label(w::text(date(e.time), 12.0, t.text_faint));
+                        ui.label(w::text(event_date(e.time), 12.0, t.text_faint));
                     });
                     ui.add(egui::Label::new(w::text_bold(display_title(&e.title, &i18n::tr_dyn(e.kind.label())), 24.0, t.accent)).wrap());
                 });
                 c.add_space(10.0);
-                egui::ScrollArea::vertical().id_salt(("reader", app, e.gid.as_str())).auto_shrink([false, false]).show(&mut c, |ui| {
+                egui::ScrollArea::vertical().id_salt(("reader", self.news_language, app, e.gid.as_str())).auto_shrink([false, false]).show(&mut c, |ui| {
                     let wdt = ui.available_width() - 20.0;
                     if let Some(h) = &e.header {
                         let hgt = wdt * 0.3;
@@ -1207,6 +1225,46 @@ fn news_locale_switch_retires_pending_slots_and_reader() {
     lib.events.insert(3, EventsSlot::default());
     *zh.lock().unwrap() = EventState::ready(vec![]);
     assert!(matches!(lib.events[&3].lock().unwrap().phase, EventPhase::Queued(1)));
+}
+
+#[test]
+fn w52_news_scope_roundtrip_retires_frame_witness_even_without_event_slots() {
+    let ctx = egui::Context::default();
+    let mut lib = Library { egui: Some(ctx.clone()), ..Default::default() };
+    lib.bind_news_language("french");
+    let frame = ctx.cumulative_frame_nr();
+    let mut reads = NewsFrameReads { frame, language: "french", ..Default::default() };
+    reads.remember(42, EventState::ready(vec![sample_news_event("41", "Old title", 100)]));
+    ctx.data_mut(|d| d.insert_temp(news_reads_id(), reads));
+    assert_eq!(lib.frame_reader_gid(&ctx, 42, 0).as_deref(), Some("41"));
+    assert!(lib.events.is_empty(), "frame data may outlive an evicted slot");
+    lib.bind_news_language("schinese");
+    lib.bind_news_language("french");
+    assert_eq!(lib.frame_reader_gid(&ctx, 42, 0), None);
+    // A failing or delayed first publication cannot authorize an old title.
+    let same_gid = EventState::ready(vec![sample_news_event("41", "New title", 101)]);
+    let mut reads = NewsFrameReads { frame, language: "french", ..Default::default() };
+    reads.remember(42, same_gid);
+    ctx.data_mut(|d| d.insert_temp(news_reads_id(), reads));
+    assert_eq!(lib.frame_reader_gid(&ctx, 42, 0).as_deref(), Some("41"));
+}
+
+#[test]
+fn w52_news_bad_rtime32_is_unknown_not_a_future_rank_or_epoch_date() {
+    let events = vec![
+        sample_news_event("1", "Same title", u64::MAX),
+        sample_news_event("2", "Same title", 100),
+        sample_news_event("3", "Same title", u64::from(u32::MAX)),
+        sample_news_event("4", "Unknown", 0),
+    ];
+    let state = EventState::ready(events);
+    let rows = state.current().unwrap();
+    assert_eq!(rows.iter().map(|e| e.time).collect::<Vec<_>>(), vec![0, 100, u64::from(u32::MAX), 0]);
+    assert_eq!(rows.iter().map(|e| e.gid.as_str()).collect::<Vec<_>>(), vec!["1", "2", "3", "4"]);
+    assert_eq!(unique_reader_index(&rows, "1"), Some(0), "body and GID are not lost");
+    assert_eq!(event_date(0), "—");
+    assert_eq!(event_date(u64::MAX), "—");
+    assert_eq!(event_date(100), date(100));
 }
 
 #[test]
