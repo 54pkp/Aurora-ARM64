@@ -7683,7 +7683,9 @@ version = "1.0.0-rc7"
 name = "voice"
 version = "1.0.0-rc7"
 dependencies = [
+ "cc",
  "opusic-sys",
+ "pkg-config",
  "serde_json",
  "str0m",
  "tracing",

@@ -17,6 +17,10 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle, ThreadId};
 use std::time::{Duration, Instant};
 
+#[cfg(any(all(target_os = "linux", aurora_pipewire_native), test))]
+#[path = "linux/native_output.rs"]
+mod native_output;
+
 const FRAME_BYTES: usize = FRAME * size_of::<i16>(); // capture: mono
 const PLAYBACK_BYTES: usize = FRAME * 2 * size_of::<i16>(); // output: interleaved FL,FR
 static SILENT_PLAYBACK: [u8; PLAYBACK_BYTES] = [0; PLAYBACK_BYTES];
@@ -364,8 +368,15 @@ impl Graph {
     /// or a link to any other endpoint is a hard fault even if another link
     /// still appears active.
     fn stream_linked(&self, chosen: &Endpoint, pid: u32) -> Result<Option<(u64, u64)>, String> {
+        self.stream_linked_at(chosen, pid, None)
+    }
+
+    // In-process SDK output shares the application PID. Its own official
+    // stream node ID is required, not just some other stream of that PID.
+    fn stream_linked_at(&self, chosen: &Endpoint, pid: u32, exact_node: Option<u64>) -> Result<Option<(u64, u64)>, String> {
         let mut streams = self.streams.iter().filter(|stream| {
             stream.direction == chosen.direction
+                && exact_node.is_none_or(|node| stream.node == node)
                 && self.clients.iter().any(|&(id, peer)| id == stream.client && peer == u64::from(pid))
                 && self.clients.iter().filter(|&&(id, _)| id == stream.client).count() == 1
         });
@@ -1380,6 +1391,15 @@ pub fn open_output_candidate(device: Option<&str>, pull: Pull, cancelled: &Atomi
     open(Direction::Output, device, None, Pump::Playback(pull), Some(cancelled))
 }
 
+/// Only the engine's actual call output may get a clock-capable source.
+/// Ringer, local monitor and ordinary playback retain the existing path.
+pub(super) fn open_call_output_candidate(device: Option<&str>, pull: Pull, cancelled: &AtomicBool) -> Result<Box<dyn Stream>, String> {
+    #[cfg(all(target_os = "linux", aurora_pipewire_native))]
+    { native_output::open(device, pull, cancelled) }
+    #[cfg(not(all(target_os = "linux", aurora_pipewire_native)))]
+    { open(Direction::Output, device, None, Pump::Playback(pull), Some(cancelled)) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1618,6 +1638,30 @@ mod tests {
             "props":{"media.class":"Stream/Input/Audio","client.id":41,"object.serial":23}}}));
         let graph=Graph::parse(&serde_json::to_vec(&entries).unwrap()).unwrap();
         assert!(graph.pick(Direction::Output,None).is_err());
+    }
+
+    #[test]
+    fn w52_native_output_exact_own_node_rejects_other_same_pid_and_replacement() {
+        use serde_json::json;
+        let mut entries:Vec<Value>=serde_json::from_slice(GRAPH).unwrap();
+        entries.extend([
+            json!({"id":31,"type":"PipeWire:Interface:Client","info":{"props":{"pipewire.sec.pid":9001}}}),
+            json!({"id":32,"type":"PipeWire:Interface:Node","info":{"state":"running","props":{"media.class":"Stream/Output/Audio","client.id":31,"object.serial":700}}}),
+            json!({"id":33,"type":"PipeWire:Interface:Link","info":{"output-node-id":32,"input-node-id":13,"state":"active"}}),
+            json!({"id":42,"type":"PipeWire:Interface:Node","info":{"state":"running","props":{"media.class":"Stream/Output/Audio","client.id":31,"object.serial":701}}}),
+            json!({"id":43,"type":"PipeWire:Interface:Link","info":{"output-node-id":42,"input-node-id":13,"state":"active"}}),
+        ]);
+        let graph=Graph::parse(&serde_json::to_vec(&entries).unwrap()).unwrap();
+        let chosen=graph.pick(Direction::Output,None).unwrap();
+        assert!(graph.stream_linked(chosen,9001).is_err());
+        assert_eq!(graph.stream_linked_at(chosen,9001,Some(32)).unwrap(),Some((32,700)));
+        assert_eq!(graph.stream_linked_at(chosen,9002,Some(32)).unwrap(),None);
+        assert_eq!(graph.stream_linked_at(chosen,9001,Some(99)).unwrap(),None);
+        entries.retain(|e|e["id"]!=Value::from(32) && e["id"]!=Value::from(33));
+        let graph=Graph::parse(&serde_json::to_vec(&entries).unwrap()).unwrap();
+        let chosen=graph.pick(Direction::Output,None).unwrap();
+        assert_eq!(graph.stream_linked_at(chosen,9001,Some(32)).unwrap(),None);
+        assert_eq!(graph.stream_linked_at(chosen,9001,Some(42)).unwrap(),Some((42,701)));
     }
 
     #[test]
