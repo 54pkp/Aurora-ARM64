@@ -598,6 +598,11 @@ fn request(target: super::ChatTarget) -> client::Command {
     }
 }
 
+fn retire_pending_url(ctx: &egui::Context, target: super::ChatTarget) {
+    // Do not read or transfer the old message or URL out of its visit.
+    ctx.data_mut(|d| d.remove::<Option<String>>(super::Id::unique(("bp-chat-pending-url", target))));
+}
+
 pub(super) fn unavailable(bp: &mut super::BigPicture, ui: &super::Ui, f: &super::Frame, top: f32) -> f32 {
     use super::{Id, compact_row, icons, pos2, vec2};
     use i18n::t;
@@ -618,6 +623,11 @@ pub(super) fn unavailable(bp: &mut super::BigPicture, ui: &super::Ui, f: &super:
         history.interrupt(visit_scope, was_reading);
         d.insert_temp(history_key, history);
     });
+    // Reading-position continuity does not authorize a previous visit's
+    // pending link confirmation after the conversation became unavailable.
+    if let Some(target) = bp.page().chat_target() {
+        retire_pending_url(ui.ctx(), target);
+    }
     bp.chat_for = None;
     bp.chat_keys = false;
     bp.chat_emoticon_picker = false;
@@ -878,10 +888,10 @@ pub(super) fn header(
         .data(|d| d.get_temp::<History>(key))
         .unwrap_or_default();
     let changed_scope = history.bind_scope(visit_scope);
-    if changed_scope {
-        // The URL-confirmation overlay is keyed by target outside this module.
-        // A stale account/room must never supply the next reader's URL prompt.
-        ui.ctx().data_mut(|d| d.remove::<Option<String>>(Id::unique(("bp-chat-pending-url", target))));
+    if changed_scope || opened {
+        // The overlay is keyed by target outside this module, not by visit.
+        // A same-target reopen after an interruption also retires its prompt.
+        retire_pending_url(ui.ctx(), target);
         bp.drafts.cancel_confirmation();
     }
     if history.take_reading_position(visit_scope, opened) {
@@ -1120,6 +1130,22 @@ pub(super) fn header(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w51_retire_pending_link_is_scoped_to_the_interrupted_conversation() {
+        use super::super::{ChatTarget, Id};
+        let a = ChatTarget::Friend(91);
+        let b = ChatTarget::Group(92, 93);
+        let key = |target| Id::unique(("bp-chat-pending-url", target));
+        let ctx = egui::Context::default();
+        ctx.data_mut(|d| {
+            d.insert_temp(key(a), Some(String::from("synthetic-a")));
+            d.insert_temp(key(b), Some(String::from("synthetic-b")));
+        });
+        retire_pending_url(&ctx, a);
+        assert!(ctx.data(|d| d.get_temp::<Option<String>>(key(a))).is_none());
+        assert_eq!(ctx.data(|d| d.get_temp::<Option<String>>(key(b))), Some(Some(String::from("synthetic-b"))));
+    }
 
     #[test]
     fn c02_08_chat_drafts_and_history_isolate_strictly_across_account_switch() {
