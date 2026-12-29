@@ -959,25 +959,30 @@ fn measured_refresh(f: &Frame<'_>) -> Option<u32> {
 #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
 fn measured_refresh(_: &Frame<'_>) -> Option<u32> { None }
 
-pub(super) fn perf_state_snapshot(prefs: &crate::app::Prefs, refresh_mhz: Option<u32>) -> Value {
-    let overlay_level: u8 = match prefs.fps_counter {
-        crate::builtin::settings::FpsCorner::Off => 0,
-        _ => 1,
-    };
+pub(super) fn perf_state_snapshot(prefs: &crate::app::Prefs, refresh_mhz: Option<u32>, hud_level: Option<u8>) -> Value {
     let mut out = json!({
         "bFpsLimitEnabled": prefs.cap_fps,
-        "nOverlayLevel": overlay_level,
         "bAllowTearing": false,
     });
     insert_measured_refresh(&mut out, refresh_mhz);
-    out
+    perf_level_snapshot(Some(&out), hud_level)
 }
 
-pub(super) fn audio_state_snapshot(prefs: &crate::app::Prefs) -> Value {
-    json!({
-        "bMuted": false,
-        "bUiNavSounds": prefs.ui_nav_sounds,
-    })
+// Keep the independent measured refresh, limit and tearing facts when the
+// lightweight packet changes (or revokes) just the scoped HUD configuration.
+pub(super) fn perf_level_snapshot(previous: Option<&Value>, hud_level: Option<u8>) -> Value {
+    let mut out = previous.and_then(Value::as_object).cloned().unwrap_or_default();
+    out.remove("nOverlayLevel");
+    if let Some(level) = hud_level.filter(|level| *level <= 4) {
+        out.insert("nOverlayLevel".to_owned(), json!(level));
+    }
+    Value::Object(out)
+}
+
+pub(super) fn audio_state_snapshot(prefs: &crate::app::Prefs, muted: Option<bool>) -> Value {
+    let mut out = json!({ "bUiNavSounds": prefs.ui_nav_sounds });
+    if let Some(muted) = muted { out["bMuted"] = json!(muted); }
+    out
 }
 
 pub(super) fn display_state_snapshot(screen_val: &Value, brightness: Option<f32>, refresh_mhz: Option<u32>) -> Value {
@@ -1046,7 +1051,7 @@ pub(super) fn live_playback(f: &mut Frame<'_>) -> Playback {
     }
 }
 
-fn attach_live_telemetry(data: &mut Value, f: &Frame<'_>, screen_val: &Value) {
+fn attach_live_telemetry(data: &mut Value, f: &Frame<'_>, screen_val: &Value, live: super::LiveState) {
     let (battery, brightness) = cached_sysfs_telemetry_async(f.app._rt.handle());
     let refresh_mhz = measured_refresh(f);
     let (downloads, downloads_paused) = downloads_snapshot(&f.app.state);
@@ -1059,8 +1064,8 @@ fn attach_live_telemetry(data: &mut Value, f: &Frame<'_>, screen_val: &Value) {
             "displayState".to_owned(),
             display_state_snapshot(screen_val, brightness, refresh_mhz),
         );
-        obj.insert("audioState".to_owned(), audio_state_snapshot(&f.app.prefs));
-        obj.insert("perfState".to_owned(), perf_state_snapshot(&f.app.prefs, refresh_mhz));
+        obj.insert("audioState".to_owned(), audio_state_snapshot(&f.app.prefs, live.muted));
+        obj.insert("perfState".to_owned(), perf_state_snapshot(&f.app.prefs, refresh_mhz, live.hud_level));
         obj.insert("systemInfo".to_owned(), system_info_snapshot());
         obj.insert("downloads".to_owned(), downloads);
         obj.insert("downloadsPaused".to_owned(), Value::Bool(downloads_paused));
@@ -1070,7 +1075,7 @@ fn attach_live_telemetry(data: &mut Value, f: &Frame<'_>, screen_val: &Value) {
 
 /// Build a lightweight live telemetry + running-game snapshot for incremental
 /// `"update"` diffs inside `Host::drain_ui_actions`.
-pub(super) fn live_telemetry_snapshot(f: &mut Frame<'_>, playback: Playback) -> Value {
+pub(super) fn live_telemetry_snapshot(f: &mut Frame<'_>, playback: Playback, live: super::LiveState) -> Value {
     let content = f.view.size();
     let scale = f.s;
     let mut data = screens::with_library(f.app, &mut Vec::new(), |lib, ctx| {
@@ -1099,7 +1104,7 @@ pub(super) fn live_telemetry_snapshot(f: &mut Frame<'_>, playback: Playback) -> 
     });
     let scr = data.get("screen").cloned().unwrap_or_else(|| json!({}));
     publish_standard_context(&mut data);
-    attach_live_telemetry(&mut data, f, &scr);
+    attach_live_telemetry(&mut data, f, &scr, live);
     data
 }
 
@@ -1237,7 +1242,7 @@ pub(super) fn p08_catalog(
     }).flatten()
 }
 
-pub(super) fn snapshot(f: &mut Frame<'_>, playback: Playback, detail: Option<u32>) -> Value {
+pub(super) fn snapshot(f: &mut Frame<'_>, playback: Playback, detail: Option<u32>, live: super::LiveState) -> Value {
     let content = f.view.size();
     let scale = f.s;
     let account = account_snapshot(&f.app.state);
@@ -1259,7 +1264,7 @@ pub(super) fn snapshot(f: &mut Frame<'_>, playback: Playback, detail: Option<u32
     }
     let scr = data.get("screen").cloned().unwrap_or_else(|| json!({}));
     publish_standard_context(&mut data);
-    attach_live_telemetry(&mut data, f, &scr);
+    attach_live_telemetry(&mut data, f, &scr, live);
     data
 }
 
@@ -2866,7 +2871,7 @@ mod tests {
             (None, None), (Some(0), None), (Some(u32::MAX), None),
             (Some(59_940), Some(json!(59.94))), (Some(120_000), Some(json!(120))),
         ] {
-            for v in [display_state_snapshot(&json!({}), None, mhz), perf_state_snapshot(&prefs, mhz)] {
+            for v in [display_state_snapshot(&json!({}), None, mhz), perf_state_snapshot(&prefs, mhz, None)] {
                 assert_eq!(v.get("nRefreshRateHz"), expected.as_ref());
             }
         }
