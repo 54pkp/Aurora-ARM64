@@ -9,7 +9,7 @@ use hardware_info::UpdateChannel as Channel;
 mod managed;
 mod providers;
 use managed::{Lookup, Readbacks};
-use providers::{InstalledOs, NativePort};
+use providers::{InstalledOs, NativePort, SteamClientChannel};
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 const CACHE_MAX_AGE: Duration = Duration::from_secs(300);
@@ -321,7 +321,10 @@ impl UpdateState {
         let epoch = current_wake_epoch();
         match self.badge_wake {
             None => self.badge_wake = Some((epoch, None)),
-            Some((previous, _)) if previous != epoch => self.badge_wake = Some((epoch, Some(now))),
+            Some((previous, _)) if previous != epoch => {
+                self.badge_wake = Some((epoch, Some(now)));
+                self.native.retire_steam_channel(now);
+            }
             _ => {}
         }
         self.managed.drive_native(&mut self.native, now);
@@ -611,21 +614,27 @@ fn booted_os_image_label() -> &'static str {
     )
 }
 
-fn steam_client_channel_row() -> Row {
-    // Neither the signed Aurora release feed nor the Armada system reader
-    // can speak for Steam. Keep a separate inactive choice row with a reason,
-    // rather than inventing a channel or executable options.
+fn steam_client_channel_row(chosen: Option<SteamClientChannel>) -> Row {
+    // Selection only: no running version, eligible choices, update
+    // availability, current build or authority to change the channel.
     let label = steam_system_text(
         "Steam client update channel", "Canal de mise à jour du client Steam",
         "Canal de actualización del cliente de Steam", "Канал обновлений клиента Steam",
         "Steam 客户端更新通道",
     );
-    let reason = steam_system_text(
-        "No Steam client update reader connected", "Aucun lecteur de mises à jour Steam connecté",
-        "No hay lector de actualizaciones de Steam conectado", "Нет подключённого источника обновлений Steam",
-        "未接通 Steam 客户端更新读取端",
-    );
-    choice("sys-steam-update-channel", label, reason, t!("Unknown").into(), true, true, step_act(|_, _, _, _| {}))
+    let (value, reason) = match chosen {
+        Some(SteamClientChannel::Stable) => ("Steam Stable", steam_system_text(
+            "Selected channel · read only", "Canal sélectionné · lecture seule",
+            "Canal seleccionado · solo lectura", "Выбранный канал · только чтение",
+            "已选择通道 · 只读",
+        )),
+        None => (t!("Unknown"), steam_system_text(
+            "Steam channel not verified", "Canal Steam non vérifié",
+            "Canal de Steam no verificado", "Канал Steam не подтверждён",
+            "Steam 通道未核实",
+        )),
+    };
+    choice("sys-steam-update-channel", label, reason, value.into(), true, true, step_act(|_, _, _, _| {}))
 }
 
 fn cache_value(state: &UpdateState, now: Instant) -> String {
@@ -741,6 +750,7 @@ pub(super) struct UpdateRows {
 
 struct RowProjection {
     installed_os: Option<InstalledOs>,
+    steam_channel: Option<SteamClientChannel>,
     os: Option<ManagedStatus>,
     client: Option<ManagedStatus>,
     os_epoch: u64,
@@ -772,7 +782,7 @@ pub(super) fn rows(ctx: &egui::Context) -> UpdateRows {
         state.cached_badge_deadline(now, current_wake_epoch())
     });
     let now = Instant::now();
-    let (installed_os, os, client, os_epoch, client_epoch, os_lookup, client_lookup,
+    let (installed_os, steam_channel, os, client, os_epoch, client_epoch, os_lookup, client_lookup,
         retry_os, retry_client, managed_wake, cache, running, seen_request, preview, resolution) = {
         let mut value = lock(&state);
         let frame = ctx.cumulative_frame_nr();
@@ -785,6 +795,7 @@ pub(super) fn rows(ctx: &egui::Context) -> UpdateRows {
         if focused { value.refresh_managed(now); }
         (
             value.native.installed_os(now).cloned(),
+            value.native.steam_client_channel(now),
             value.status(Target::Os).cloned(),
             value.status(Target::Client).cloned(),
             value.catalog_epoch(Target::Os),
@@ -825,7 +836,7 @@ pub(super) fn rows(ctx: &egui::Context) -> UpdateRows {
         }
     }
     project_rows(&state, now, RowProjection {
-        installed_os, os, client, os_epoch, client_epoch, os_lookup, client_lookup, retry_os, retry_client,
+        installed_os, steam_channel, os, client, os_epoch, client_epoch, os_lookup, client_lookup, retry_os, retry_client,
         cache, running, seen_request, preview, resolution,
     })
 }
@@ -919,14 +930,14 @@ fn os_update_rows(state: &Shared, now: Instant, status: Option<&ManagedStatus>,
 
 fn project_rows(state: &Shared, now: Instant, projection: RowProjection) -> UpdateRows {
     let RowProjection {
-        installed_os, os, client, os_epoch, client_epoch, os_lookup, client_lookup, retry_os, retry_client,
+        installed_os, steam_channel, os, client, os_epoch, client_epoch, os_lookup, client_lookup, retry_os, retry_client,
         cache, running, seen_request, preview, resolution,
     } = projection;
     let mut out = UpdateRows {
         updates: os_update_rows(state, now, os.as_ref(), os_epoch, os_lookup, retry_os),
         beta: vec![
             os_channel_row(state, os_epoch, os.clone(), os_lookup, installed_os.as_ref(), now),
-            steam_client_channel_row(),
+            steam_client_channel_row(steam_channel),
         ],
         maintenance: vec![channel_row(state, Target::Client, client_epoch, client.clone(), client_lookup, now)],
     };
@@ -1025,7 +1036,7 @@ fn project_rows(state: &Shared, now: Instant, projection: RowProjection) -> Upda
 #[cfg(test)]
 pub(super) fn unavailable_fixture_rows() -> UpdateRows {
     project_rows(&Shared::default(), Instant::now(), RowProjection {
-        installed_os: None, os: None, client: None, os_epoch: 1, client_epoch: 2,
+        installed_os: None, steam_channel: None, os: None, client: None, os_epoch: 1, client_epoch: 2,
         os_lookup: Lookup::NoOsAdapter, client_lookup: Lookup::ManualArchive,
         retry_os: true, retry_client: true, cache: t!("Unknown").into(),
         running: None, seen_request: 0, preview: None, resolution: None,
@@ -1088,7 +1099,7 @@ mod tests {
         ] {
             let reviewed = if target == Target::Os { os.clone() } else { client.clone() };
             let groups = project_rows(&state, now, RowProjection {
-                installed_os: None,
+                installed_os: None, steam_channel: None,
                 os: Some(os.clone()), client: Some(client.clone()), os_epoch: 7, client_epoch: 9,
                 os_lookup: Lookup::Ready, client_lookup: Lookup::Ready,
                 retry_os: true, retry_client: true, cache: t!("Unknown").into(),
@@ -1192,7 +1203,7 @@ mod tests {
         assert!(matches!(ready, Row::Choice { step, .. } if step.menu.is_some()));
 
         let groups = project_rows(&shared, now, RowProjection {
-            installed_os: None, os: None, client: Some(client), os_epoch: 0, client_epoch: 8,
+            installed_os: None, steam_channel: None, os: None, client: Some(client), os_epoch: 0, client_epoch: 8,
             os_lookup: Lookup::WaitingForReader, client_lookup: Lookup::Checking,
             retry_os: false, retry_client: false, cache: t!("Unknown").into(),
             running: None, seen_request: 0, preview: None, resolution: None,
@@ -1215,7 +1226,7 @@ mod tests {
             }),
         };
         let groups = project_rows(&state, now, RowProjection {
-            installed_os: Some(observed.clone()),
+            installed_os: Some(observed.clone()), steam_channel: None,
             os: None, client: None, os_epoch: 0, client_epoch: 0,
             os_lookup: Lookup::NoOsAdapter, client_lookup: Lookup::ManualArchive,
             retry_os: true, retry_client: true, cache: t!("Unknown").into(),
@@ -1231,6 +1242,29 @@ mod tests {
         assert!(!groups.updates.iter().any(|row| matches!(row, Row::Button { key, .. } if key == OS_REVIEW_ROW)));
         assert!(matches!(&groups.updates[1], Row::Info { value, .. } if value == lookup_note(Lookup::NoOsAdapter)));
         assert!(state.lock().unwrap().preview.is_none());
+    }
+
+    #[test]
+    fn w52_steam_selected_channel_never_becomes_os_or_aurora_update_authority() {
+        let now = Instant::now();
+        let state = Shared::default();
+        let os = status(Target::Os, now);
+        for steam_channel in [None, Some(SteamClientChannel::Stable)] {
+            let out = project_rows(&state, now, RowProjection {
+                installed_os: None, steam_channel, os: Some(os.clone()), client: None,
+                os_epoch: 1, client_epoch: 2, os_lookup: Lookup::Ready, client_lookup: Lookup::ManualArchive,
+                retry_os: true, retry_client: false, cache: t!("Unknown").into(),
+                running: None, seen_request: 0, preview: None, resolution: None,
+            });
+            assert!(matches!(&out.beta[0], Row::Choice { key, value, step, .. } if key == OS_ROW
+                && value == channel_label(Channel::Beta) && step.menu.is_some()));
+            let expected = if steam_channel.is_some() { "Steam Stable" } else { t!("Unknown") };
+            assert!(matches!(&out.beta[1], Row::Choice { key, value, step, at_start: true, at_end: true, .. }
+                if key == "sys-steam-update-channel" && value == expected && step.menu.is_none()));
+            assert!(matches!(&out.maintenance[0], Row::Choice { key, step, .. }
+                if key == CLIENT_ROW && step.menu.is_none()));
+            assert!(state.lock().unwrap().preview.is_none());
+        }
     }
 
     #[test]
@@ -1411,7 +1445,7 @@ mod tests {
         let row = channel_row(&shared, Target::Client, 0, None, Lookup::ManualArchive, Instant::now());
         assert!(matches!(row, Row::Choice { key, at_start: true, at_end: true, step, .. }
             if key == CLIENT_ROW && step.menu.is_none()));
-        assert!(matches!(steam_client_channel_row(), Row::Choice { key, at_start: true, at_end: true, step, .. }
+        assert!(matches!(steam_client_channel_row(None), Row::Choice { key, at_start: true, at_end: true, step, .. }
             if key == "sys-steam-update-channel" && step.menu.is_none()));
     }
 

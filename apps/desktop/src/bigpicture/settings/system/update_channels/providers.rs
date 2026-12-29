@@ -7,6 +7,55 @@ use std::time::{Duration, Instant};
 const PROBE_INTERVAL: Duration = Duration::from_secs(1);
 const UNAVAILABLE_INTERVAL: Duration = Duration::from_secs(5);
 const INSTALLED_OS_MAX_AGE: Duration = Duration::from_secs(20);
+// The package marker is a local selection, not a signed provider receipt.
+// Piggyback only on the existing Client worker, and at most once per interval.
+const STEAM_CHANNEL_INTERVAL: Duration = Duration::from_secs(3);
+const STEAM_CHANNEL_MAX_AGE: Duration = Duration::from_secs(7);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SteamClientChannel { Stable }
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn confirmed_steam_channel(marker: &[u8], pair_regular: [bool; 2]) -> Option<SteamClientChannel> {
+    // Only the observed native ARM64 marker and named matching pair are
+    // proven. No substring, trim, filename inference or guessed beta mapping.
+    (marker == b"steamdeck_stable" && pair_regular == [true, true])
+        .then_some(SteamClientChannel::Stable)
+}
+
+#[derive(Default)]
+struct SteamReadback {
+    generation: u64,
+    due: Option<Instant>,
+    chosen: Option<Observation<SteamClientChannel>>,
+}
+impl SteamReadback {
+    fn begin(&mut self, now: Instant) -> Option<u64> {
+        if self.generation == u64::MAX || self.due.is_some_and(|due| now < due) { return None; }
+        self.due = now.checked_add(STEAM_CHANNEL_INTERVAL);
+        Some(self.generation)
+    }
+    fn finish(&mut self, generation: Option<u64>, started: Instant, now: Instant,
+              value: Option<SteamClientChannel>) {
+        if generation != Some(self.generation) || self.generation == u64::MAX { return; }
+        self.chosen = if super::fresh(now, started, STEAM_CHANNEL_MAX_AGE) {
+            value.map(|value| Observation { seen: started, value })
+        } else { None };
+    }
+    fn retire(&mut self) {
+        self.generation = self.generation.saturating_add(1);
+        self.chosen = None;
+        self.due = None;
+    }
+    fn chosen(&self, now: Instant) -> Option<SteamClientChannel> {
+        let observed = self.chosen.as_ref()?;
+        super::fresh(now, observed.seen, STEAM_CHANNEL_MAX_AGE).then_some(observed.value)
+    }
+    fn next_expiry(&self, now: Instant) -> Option<Duration> {
+        self.chosen.as_ref()?.seen.checked_add(STEAM_CHANNEL_MAX_AGE)?
+            .checked_duration_since(now).filter(|left| !left.is_zero())
+    }
+}
 
 /// Facts observed from the running system, never a managed update receipt.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -154,12 +203,15 @@ struct Verified {
 struct Inspection {
     signed: Result<Verified, Lookup>,
     installed_os: Option<InstalledOs>,
+    steam_channel: Option<SteamClientChannel>,
 }
 
 #[derive(Default)]
 struct Source {
     verified: Option<Verified>,
     installed_os: Option<Observation<InstalledOs>>,
+    steam: SteamReadback,
+    steam_scan: Option<u64>,
     absent: Option<Lookup>,
     scan: Option<(Instant, Receiver<Inspection>)>,
     retired_scan: bool,
@@ -212,6 +264,7 @@ impl Source {
     fn retire(&mut self) {
         self.verified = None;
         self.installed_os = None;
+        self.steam.retire();
         self.request = None;
         self.reply = None;
         self.due = None;
@@ -233,7 +286,9 @@ impl Source {
             match rx.try_recv() {
                 Ok(result) => {
                     let predated = self.request.as_ref().is_some_and(|ticket| *start < ticket.issued);
-                    let expired = now.saturating_duration_since(*start) >= TIMEOUT;
+                    let started = *start;
+                    let expired = now.saturating_duration_since(started) >= TIMEOUT;
+                    let steam_generation = self.steam_scan.take();
                     self.scan = None;
                     if std::mem::take(&mut self.retired_scan) {
                         self.due = Some(now);
@@ -243,6 +298,10 @@ impl Source {
                         self.installed_os = if !expired && target == Target::Os {
                             result.installed_os.map(|value| Observation { seen: now, value })
                         } else { None };
+                        if target == Target::Client {
+                            self.steam.finish(steam_generation, started, now,
+                                if expired { None } else { result.steam_channel });
+                        }
                         self.finish_scan(if expired { Err(Lookup::TimedOut) } else { result.signed }, now);
                         if let Some(ticket) = delayed
                             && self.verified.as_ref().is_some_and(|v| v.peer == ticket.peer)
@@ -253,11 +312,14 @@ impl Source {
                     }
                 }
                 Err(TryRecvError::Disconnected) => {
+                    let started = *start;
+                    let steam_generation = self.steam_scan.take();
                     self.scan = None;
                     if std::mem::take(&mut self.retired_scan) {
                         self.due = Some(now);
                     } else {
                         self.installed_os = None;
+                        self.steam.finish(steam_generation, started, now, None);
                         self.finish_scan(Err(Lookup::Refused), now);
                     }
                 }
@@ -268,6 +330,8 @@ impl Source {
                         // Leave the receiver attached until the one worker exits;
                         // repeated retries cannot fan out blocked workers.
                         self.installed_os = None;
+                        let started = *start;
+                        self.steam.finish(self.steam_scan.take(), started, now, None);
                         self.finish_scan(Err(Lookup::TimedOut), now);
                     }
                 }
@@ -286,16 +350,22 @@ impl Source {
     #[cfg(all(target_os = "linux", target_arch = "aarch64", not(test)))]
     fn start_scan(&mut self, target: Target, now: Instant) {
         let (tx, rx) = std::sync::mpsc::channel();
+        let steam_generation = (target == Target::Client).then(|| self.steam.begin(now)).flatten();
         if std::thread::Builder::new().name(format!("aurora-read-provider-{}", target.index()))
             .spawn(move || {
                 let installed_os = (target == Target::Os).then(linux::inspect_installed).flatten();
-                let _ = tx.send(Inspection { signed: linux::inspect(target), installed_os });
+                let signed = linux::inspect(target);
+                let steam_channel = steam_generation.is_some()
+                    .then(steam_package::inspect).flatten();
+                let _ = tx.send(Inspection { signed, installed_os, steam_channel });
             }).is_ok()
         {
             self.scan = Some((now, rx));
+            self.steam_scan = steam_generation;
             if self.verified.is_none() { self.absent = Some(Lookup::Checking); }
         } else {
             self.installed_os = None;
+            self.steam.finish(steam_generation, now, now, None);
             self.finish_scan(Err(Lookup::Refused), now);
         }
     }
@@ -337,6 +407,18 @@ impl NativePort {
         super::fresh(now, observed.seen, INSTALLED_OS_MAX_AGE).then_some(&observed.value)
     }
 
+    pub(super) fn steam_client_channel(&self, now: Instant) -> Option<SteamClientChannel> {
+        self.sources[Target::Client.index()].steam.chosen(now)
+    }
+
+    pub(super) fn retire_steam_channel(&mut self, now: Instant) {
+        let source = &mut self.sources[Target::Client.index()];
+        // Do not invalidate or replace the signed OS/Aurora readback. A
+        // pending package read from before wake cannot publish in the new visit.
+        source.steam.retire();
+        if source.scan.is_none() { source.due = Some(now); }
+    }
+
     pub(super) fn still_observed(&self, target: Target, status: &ManagedStatus) -> bool {
         self.sources[target.index()].verified.as_ref().is_some_and(|v| {
             v.peer == status.peer && v.revision == status.revision
@@ -366,7 +448,8 @@ impl NativePort {
     }
 
     pub(super) fn next_wake(&self, now: Instant) -> Option<Duration> {
-        self.sources.iter().filter_map(|source| source.next_wake(now)).min()
+        self.sources.iter().filter_map(|source| source.next_wake(now))
+            .chain(self.sources[Target::Client.index()].steam.next_expiry(now)).min()
     }
 }
 
@@ -456,7 +539,7 @@ mod lifecycle_tests {
         port.refresh(retry + Duration::from_millis(200));
         assert_eq!(port.pending_phase(target), Some(Lookup::WaitingForReader));
         assert_eq!(port.sources[target.index()].scan.as_ref().map(|(start, _)| *start), Some(now));
-        tx.send(Inspection { signed: Err(Lookup::Invalid), installed_os: None }).map_err(|_| ()).unwrap();
+        tx.send(Inspection { signed: Err(Lookup::Invalid), installed_os: None, steam_channel: None }).map_err(|_| ()).unwrap();
         port.refresh(retry + Duration::from_millis(400));
         assert_eq!(port.pending_phase(target), None);
         let source = &port.sources[target.index()];
@@ -480,12 +563,83 @@ mod lifecycle_tests {
                 deployment: "fixture".into(), source: "fixture".into(),
             }),
             installed_os: Some(InstalledOs { version: "fixture".into(), image: None }),
+            steam_channel: None,
         }).map_err(|_| ()).unwrap();
         port.refresh(now + Duration::from_millis(20));
         let source = &port.sources[target.index()];
         assert_eq!(source.absent, Some(Lookup::Paused));
         assert!(source.verified.is_none() && source.reply.is_none());
         assert!(port.installed_os(now + Duration::from_millis(20)).is_none());
+    }
+
+    #[test]
+    fn w52_steam_channel_marker_requires_exact_supported_selection_and_pair() {
+        let marker = b"steamdeck_stable";
+        assert_eq!(confirmed_steam_channel(marker, [true, true]), Some(SteamClientChannel::Stable));
+        for bytes in [b"".as_slice(), b"steamdeck_beta", b"steamdeck_stable\n", b"steam_stable",
+                      b"xsteamdeck_stable", b"STEAMDECK_STABLE"] {
+            assert_eq!(confirmed_steam_channel(bytes, [true, true]), None);
+        }
+        for pair in [[false, true], [true, false], [false, false]] {
+            assert_eq!(confirmed_steam_channel(marker, pair), None);
+        }
+    }
+
+    #[test]
+    fn w52_steam_channel_short_age_and_switch_revoke_not_os_reader() {
+        let now = Instant::now();
+        let mut port = NativePort::default();
+        let os = Target::Os.index();
+        let client = Target::Client.index();
+        port.sources[os].installed_os = Some(Observation {
+            seen: now, value: InstalledOs { version: "fixture-os".into(), image: None },
+        });
+        let initial_generation = port.sources[client].steam.begin(now);
+        assert!(initial_generation.is_some());
+        assert_eq!(port.sources[client].steam.begin(now + STEAM_CHANNEL_INTERVAL - Duration::from_millis(1)), None);
+        port.sources[client].steam.finish(initial_generation, now, now + Duration::from_millis(20), Some(SteamClientChannel::Stable));
+        assert_eq!(port.steam_client_channel(now + STEAM_CHANNEL_MAX_AGE - Duration::from_millis(1)), Some(SteamClientChannel::Stable));
+        assert_eq!(port.steam_client_channel(now + STEAM_CHANNEL_MAX_AGE), None);
+        assert_eq!(port.steam_client_channel(now - Duration::from_millis(1)), None);
+        let next = now + STEAM_CHANNEL_INTERVAL;
+        let same_gen = port.sources[client].steam.begin(next);
+        // Read failed (missing, changed selection, or permission denied).
+        port.sources[client].steam.finish(same_gen, next, next, None);
+        assert_eq!(port.steam_client_channel(next), None);
+
+        // Feed a real Source::refresh receiver result, not an OS/Aurora
+        // receipt. A wake invalidates the already issued Steam read only.
+        let started = next + STEAM_CHANNEL_INTERVAL;
+        let old_gen = port.sources[client].steam.begin(started);
+        let (tx, rx) = std::sync::mpsc::channel();
+        port.sources[client].scan = Some((started, rx));
+        port.sources[client].steam_scan = old_gen;
+        port.retire_steam_channel(started + Duration::from_millis(1));
+        tx.send(Inspection {
+            signed: Err(Lookup::ManualArchive), installed_os: None,
+            steam_channel: Some(SteamClientChannel::Stable),
+        }).ok().unwrap();
+        let after = started + Duration::from_millis(2);
+        port.refresh(after);
+        assert_eq!(port.steam_client_channel(after), None);
+        assert_eq!(port.installed_os(after).unwrap().version, "fixture-os");
+        assert!(port.take_readback(Target::Client).is_none());
+
+        let fresh_gen = port.sources[client].steam.begin(after);
+        assert_ne!(fresh_gen, old_gen);
+        let (tx, rx) = std::sync::mpsc::channel();
+        port.sources[client].scan = Some((after, rx));
+        port.sources[client].steam_scan = fresh_gen;
+        tx.send(Inspection {
+            signed: Err(Lookup::ManualArchive), installed_os: None,
+            steam_channel: Some(SteamClientChannel::Stable),
+        }).ok().unwrap();
+        port.refresh(after + Duration::from_millis(1));
+        assert_eq!(port.steam_client_channel(after + Duration::from_millis(1)), Some(SteamClientChannel::Stable));
+        assert!(port.take_readback(Target::Client).is_none());
+        assert_eq!(port.installed_os(after).unwrap().version, "fixture-os");
+        port.suspend();
+        assert!(port.steam_client_channel(after + Duration::from_millis(2)).is_none());
     }
 
     #[test]
@@ -498,6 +652,7 @@ mod lifecycle_tests {
         tx.send(Inspection {
             signed: Err(Lookup::NoOsAdapter),
             installed_os: Some(InstalledOs { version: "44".into(), image: None }),
+            steam_channel: None,
         }).map_err(|_| ()).unwrap();
         port.refresh(now + Duration::from_millis(20));
         assert_eq!(port.installed_os(now + Duration::from_millis(20)).unwrap().version, "44");
@@ -506,6 +661,143 @@ mod lifecycle_tests {
         assert!(port.installed_os(now + Duration::from_secs(21)).is_none());
         port.suspend();
         assert!(port.installed_os(now + Duration::from_millis(21)).is_none());
+    }
+}
+
+// No update action, directory enumeration, manifest contents, account
+// configuration or network. Resolve the same Steam root as the actual client.
+#[cfg(all(target_os = "linux", any(target_arch = "aarch64", test)))]
+mod steam_package {
+    use super::*;
+    use std::ffi::CStr;
+    use std::fs::{File, Metadata, OpenOptions};
+    use std::io::{self, Read};
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::path::Path;
+
+    const MARKER_LIMIT: u64 = 96;
+    const INSTALLED: &CStr = c"steam_client_steamdeck_stable_linuxarm64.installed";
+    const MANIFEST: &CStr = c"steam_client_steamdeck_stable_linuxarm64.manifest";
+
+    fn open_at(parent: &File, name: &CStr, flags: i32) -> io::Result<File> {
+        // Fixed relative names, descriptor-pinned parent. No creation or
+        // write flags. Pair paths use O_PATH, so contents are never opened.
+        let fd = unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(), flags | libc::O_CLOEXEC) };
+        if fd < 0 { return Err(io::Error::last_os_error()); }
+        Ok(unsafe { File::from_raw_fd(fd) })
+    }
+    fn open_root(root: &Path) -> io::Result<File> {
+        // The existing root selector may return a legitimate Steam root
+        // alias. Pin its resolved directory; package and marker never follow.
+        if !root.is_absolute() { return Err(io::ErrorKind::InvalidInput.into()); }
+        OpenOptions::new().read(true).custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC).open(root)
+    }
+    fn package(root: &File) -> io::Result<File> {
+        open_at(root, c"package", libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW)
+    }
+    type Stamp = (u64, u64, u64, u32, i64, i64, i64, i64);
+    fn stamp(meta: &Metadata) -> Stamp {
+        (meta.dev(), meta.ino(), meta.len(), meta.mode(), meta.mtime(), meta.mtime_nsec(),
+            meta.ctime(), meta.ctime_nsec())
+    }
+    fn regular_stamp(dir: &File, name: &CStr) -> io::Result<Stamp> {
+        let meta = open_at(dir, name, libc::O_PATH | libc::O_NOFOLLOW)?.metadata()?;
+        if !meta.is_file() { return Err(io::ErrorKind::InvalidData.into()); }
+        Ok(stamp(&meta))
+    }
+    fn same_directory(a: &File, b: &File) -> io::Result<bool> {
+        let (a, b) = (a.metadata()?, b.metadata()?);
+        Ok(a.is_dir() && b.is_dir() && a.dev() == b.dev() && a.ino() == b.ino())
+    }
+
+    fn open_beta(dir: &File) -> io::Result<File> {
+        // First pin and check the regular inode without opening a FIFO or
+        // device for reading. Reopen only this process's pinned descriptor.
+        let pinned = open_at(dir, c"beta", libc::O_PATH | libc::O_NOFOLLOW)?;
+        let meta = pinned.metadata()?;
+        if !meta.is_file() || meta.len() > MARKER_LIMIT { return Err(io::ErrorKind::InvalidData.into()); }
+        let beta = OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(format!("/proc/self/fd/{}", pinned.as_raw_fd()))?;
+        if stamp(&beta.metadata()?) != stamp(&meta) { return Err(io::ErrorKind::InvalidData.into()); }
+        Ok(beta)
+    }
+    fn read_selected(root_path: &Path) -> Option<SteamClientChannel> {
+        read_selected_with(root_path, open_beta)
+    }
+    fn read_selected_with(root_path: &Path, open_marker: impl FnOnce(&File) -> io::Result<File>)
+        -> Option<SteamClientChannel>
+    {
+        let root = open_root(root_path).ok()?;
+        // Match the real root rule; do not accept a package-only arbitrary path.
+        let _steamapps = open_at(&root, c"steamapps", libc::O_PATH | libc::O_DIRECTORY).ok()?;
+        let dir = package(&root).ok()?;
+        let beta = open_marker(&dir).ok()?;
+        let before = beta.metadata().ok()?;
+        if !before.is_file() || before.len() > MARKER_LIMIT { return None; }
+        let mut marker = Vec::new();
+        (&beta).take(MARKER_LIMIT).read_to_end(&mut marker).ok()?;
+        if marker.len() as u64 != before.len() || stamp(&beta.metadata().ok()?) != stamp(&before) {
+            return None;
+        }
+        // Exact whitelist before even looking at two specifically named files.
+        confirmed_steam_channel(&marker, [true, true])?;
+        let installed = regular_stamp(&dir, INSTALLED).ok()?;
+        let manifest = regular_stamp(&dir, MANIFEST).ok()?;
+        // Reject replacement or a mixed observation, including same-name
+        // symlink substitution, rather than applying the prior selection.
+        if regular_stamp(&dir, c"beta").ok()? != stamp(&before)
+            || regular_stamp(&dir, INSTALLED).ok()? != installed
+            || regular_stamp(&dir, MANIFEST).ok()? != manifest
+            || !same_directory(&dir, &package(&root).ok()?).ok()?
+            || !same_directory(&root, &open_root(root_path).ok()?).ok()?
+        { return None; }
+        confirmed_steam_channel(&marker, [true, true])
+    }
+    #[cfg(all(target_arch = "aarch64", not(test)))]
+    pub(super) fn inspect() -> Option<SteamClientChannel> {
+        if client::store::preview_root().is_some() || client::store::qa_transfers_active() { return None; }
+        let root = local::find_steam_root()?;
+        let channel = read_selected(&root)?;
+        (local::find_steam_root().as_ref() == Some(&root)).then_some(channel)
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn w52_steam_channel_reads_only_exact_regular_package_evidence() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let package = root.join("package");
+        fs::create_dir(root.join("steamapps")).unwrap();
+        fs::create_dir(&package).unwrap();
+        let beta = package.join("beta");
+        let installed = package.join(INSTALLED.to_str().unwrap());
+        let manifest = package.join(MANIFEST.to_str().unwrap());
+        fs::write(&installed, b"synthetic").unwrap();
+        fs::write(&manifest, b"synthetic").unwrap();
+        assert_eq!(read_selected(root), None); // paired filenames alone are not evidence
+        for value in [b"".as_slice(), b"steamdeck_stable\n", b"steamdeck_beta",
+            b"xsteamdeck_stable", &[b'x'; 97]] {
+            fs::write(&beta, value).unwrap();
+            assert_eq!(read_selected(root), None);
+        }
+        fs::write(&beta, b"steamdeck_stable").unwrap();
+        assert_eq!(read_selected(root), Some(SteamClientChannel::Stable));
+        assert_eq!(read_selected_with(root, |_| Err(io::ErrorKind::PermissionDenied.into())), None);
+        fs::remove_file(&manifest).unwrap();
+        assert_eq!(read_selected(root), None);
+        symlink(&installed, &manifest).unwrap();
+        assert_eq!(read_selected(root), None);
+        fs::remove_file(&manifest).unwrap();
+        fs::write(&manifest, b"synthetic").unwrap();
+        fs::remove_file(&beta).unwrap();
+        symlink(&installed, &beta).unwrap();
+        assert_eq!(read_selected(root), None);
+        fs::remove_file(&beta).unwrap();
+        fs::create_dir(&beta).unwrap();
+        assert_eq!(read_selected(root), None);
     }
 }
 
