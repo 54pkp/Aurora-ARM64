@@ -37,7 +37,7 @@ use ui::{Theme, icons, widgets as w};
 
 use super::super::focus::{Dir, Focus, Hit, Place, Scroller, ease};
 use super::super::gap8::CollectionGrid;
-use super::super::input::Press;
+use super::super::input::{ButtonHintMode, Press};
 use super::super::menu;
 use super::super::osk;
 use super::super::paint::{self, GlyphFamily};
@@ -2301,6 +2301,46 @@ impl LibraryTabScrollMemory {
     }
 }
 
+/// Resolve the inline shortcut only for the verified current Library visit.
+fn library_filter_hint_family(
+    painted_scope: Option<FilterScope>,
+    live_scope: Option<FilterScope>,
+    preference: ButtonHintMode,
+    contextual_keyboard: bool,
+    active_family: GlyphFamily,
+) -> Option<GlyphFamily> {
+    let scope = live_scope.filter(|scope| scope.owner != 0)?;
+    if painted_scope != Some(scope) {
+        return None;
+    }
+    match preference {
+        ButtonHintMode::Keyboard => Some(GlyphFamily::Keyboard),
+        ButtonHintMode::Auto if contextual_keyboard => Some(GlyphFamily::Keyboard),
+        ButtonHintMode::Auto | ButtonHintMode::Controller => {
+            (active_family != GlyphFamily::Keyboard).then_some(active_family)
+        }
+    }
+}
+
+fn publish_library_filter_hint(
+    ui: &Ui,
+    model: &LibraryModel,
+    live_scope: Option<FilterScope>,
+    preference: ButtonHintMode,
+    contextual_keyboard: bool,
+    active_family: GlyphFamily,
+) {
+    let family = library_filter_hint_family(
+        model.filter_scope, live_scope, preference, contextual_keyboard, active_family,
+    );
+    // The existing publisher removes its viewport receipt on false/Keyboard.
+    // Revoke it even on a repeat paint rather than leave a preceding pass ready.
+    gap16_filter::publish_filter_hint(
+        ui, model, family == Some(GlyphFamily::Keyboard),
+        family.unwrap_or(GlyphFamily::Keyboard),
+    );
+}
+
 /// Authoritative SteamOS Game Mode Library renderer invoked from `screens::library_tab()`.
 /// Returns `(total_content_height, Option<LibraryAction>)`.
 pub(crate) fn draw(
@@ -2328,11 +2368,9 @@ pub(crate) fn draw(
         return (0.0, Some(LibraryAction::SelectTab(LibraryTab::AllGames)));
     }
     let create_program = std::cell::Cell::new(false);
-    let pad_mode = bp.effective_pad_mode(f.app.prefs.bigpicture_hints);
+    let hint_preference = f.app.prefs.bigpicture_hints;
+    let pad_mode = bp.effective_pad_mode(hint_preference);
     let glyph_family = bp.active_glyph_family(pad_mode);
-    // Exact live filter scope and device hints, including the covered Library
-    // paint under its own drawer; no input or main-grid layout is changed.
-    gap16_filter::publish_filter_hint(ui, model, bp.gap6_keyboard_hints(f.app.prefs.bigpicture_hints), glyph_family);
     let reduced_motion =
         f.app.prefs.bigpicture_instant_menus || paint::is_reduced_motion_ctx(ui.ctx());
     let other_overlay = bp.in_game() || bp.menu.is_some() || bp.quick_access.is_some()
@@ -2342,6 +2380,20 @@ pub(crate) fn draw(
     let covered = other_overlay || bp.library_filter_drawer.is_some()
         || !ui.is_enabled() || ui.opacity() < 0.99;
     let steam_layout = bp.is_steam_skin();
+    // Only the live Library may supply the inline hint. Its own drawer can
+    // disable the background without invalidating the same visit's paint.
+    let live_hint_scope = if steam_layout && !other_overlay && bp.active && !f.app.demo
+        && !f.app.exiting && ui.is_visible()
+        && bp.page() == super::super::Page::Tab(super::super::Tab::Library)
+    {
+        super::super::identity::viewer(&f.app.state).map(|owner| FilterScope {
+            owner, visit: bp.page_since.to_bits(), epoch: bp.page_focus_epoch,
+        })
+    } else { None };
+    publish_library_filter_hint(
+        ui, model, live_hint_scope, hint_preference, bp.gap6_keyboard_hints(hint_preference),
+        glyph_family,
+    );
     let live_collection_scope = if steam_layout && !covered && bp.active && !f.app.demo
         && ui.is_visible() && ui.ctx().viewport_id() == egui::ViewportId::ROOT
         && bp.page() == super::super::Page::Tab(super::super::Tab::Library)
@@ -8207,6 +8259,134 @@ mod tests {
         flat.into_iter().cloned().collect()
     }
 
+
+
+    #[test]
+    fn w52_library_filter_hint_mode_preserves_the_controller_family() {
+        let live = FilterScope { owner: 7, visit: 11, epoch: 13 };
+        let choose = |preference, keyboard_edge, family| {
+            library_filter_hint_family(Some(live), Some(live), preference, keyboard_edge, family)
+        };
+        for family in [GlyphFamily::Xbox, GlyphFamily::Nintendo, GlyphFamily::PlayStation,
+            GlyphFamily::SteamDeck]
+        {
+            for keyboard_edge in [false, true] {
+                assert_eq!(choose(ButtonHintMode::Keyboard, keyboard_edge, family),
+                    Some(GlyphFamily::Keyboard));
+                assert_eq!(choose(ButtonHintMode::Controller, keyboard_edge, family), Some(family));
+                assert_eq!(choose(ButtonHintMode::Auto, keyboard_edge, family),
+                    Some(if keyboard_edge { GlyphFamily::Keyboard } else { family }));
+            }
+        }
+        assert_eq!(choose(ButtonHintMode::Keyboard, false, GlyphFamily::Keyboard),
+            Some(GlyphFamily::Keyboard), "pad-opened forced Keyboard is not a missing hint");
+        assert_eq!(choose(ButtonHintMode::Auto, false, GlyphFamily::Keyboard), None,
+            "a keyboard-shaped default without a real contextual edge is not proof in Auto");
+
+        for stale in [None, Some(FilterScope { owner: 8, ..live }),
+            Some(FilterScope { visit: 12, ..live }), Some(FilterScope { epoch: 14, ..live })]
+        {
+            for preference in ButtonHintMode::ALL {
+                assert_eq!(library_filter_hint_family(
+                    stale, Some(live), preference, true, GlyphFamily::SteamDeck,
+                ), None);
+            }
+        }
+        let invalid = Some(FilterScope { owner: 0, ..live });
+        assert_eq!(library_filter_hint_family(
+            invalid, invalid, ButtonHintMode::Keyboard, true, GlyphFamily::Keyboard,
+        ), None);
+    }
+
+    fn w52_filter_hint_draw_frame(
+        ctx: &egui::Context,
+        state: &mut LibraryFilterDrawerState,
+        model: &LibraryModel,
+        publish: impl Fn(&Ui),
+    ) -> ((Option<LibraryAction>, bool), bool, bool) {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let mut outcome = (None, false);
+        let mut out = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(screen), focused: true, ..Default::default()
+        }, |ui| {
+            // A front Library drawer leaves its window enabled while disabling
+            // the underlying Library's hit targets. Use that actual paint split.
+            let background = ui.new_child(egui::UiBuilder::new().max_rect(screen).disabled());
+            publish(&background);
+            outcome = draw_library_overlay(state, ui, screen, 1.0, 0.0, model, true);
+        });
+        out.textures_delta.clear();
+        let mut inline = false;
+        let mut f3 = false;
+        for clipped in &out.shapes {
+            let mut flat = Vec::new();
+            collect_shapes(&clipped.shape, &mut flat);
+            for shape in flat {
+                if let Shape::Text(text) = shape
+                    && clipped.clip_rect.intersects(Rect::from_min_size(text.pos, text.galley.size()))
+                {
+                    inline |= text.galley.text().contains('\u{fffc}');
+                    f3 |= text.galley.text() == "F3";
+                }
+            }
+        }
+        (outcome, inline, f3)
+    }
+
+    #[test]
+    fn w52_library_filter_hint_draws_inline_f3_for_pad_open_and_retains_auto_edges() {
+        use ButtonHintMode::{Auto, Controller, Keyboard};
+        let ctx = egui::Context::default();
+        let model = sample_model(LibraryTab::AllGames);
+        let mut drawer = LibraryFilterDrawerState::new(0.0);
+        for (preference, keyboard_edge, family, inline, f3) in [
+            (Keyboard, false, GlyphFamily::Keyboard, true, true),
+            (Keyboard, true, GlyphFamily::Keyboard, true, true),
+            (Controller, true, GlyphFamily::SteamDeck, true, false),
+            (Auto, false, GlyphFamily::SteamDeck, true, false),
+            (Auto, true, GlyphFamily::SteamDeck, true, true),
+            (Auto, false, GlyphFamily::SteamDeck, true, false),
+            (Auto, false, GlyphFamily::Keyboard, false, false),
+        ] {
+            assert_eq!(w52_filter_hint_draw_frame(&ctx, &mut drawer, &model, |ui| {
+                publish_library_filter_hint(ui, &model, model.filter_scope, preference,
+                    keyboard_edge, family);
+            }), ((None, false), inline, f3),
+                "display must not activate an action: {preference:?}, keyboard_edge={keyboard_edge}, {family:?}");
+        }
+    }
+
+    #[test]
+    fn w52_library_filter_hint_is_revoked_on_obstruction_or_stale_frame_and_tab() {
+        let ctx = egui::Context::default();
+        let model = sample_model(LibraryTab::AllGames);
+        let scope = model.filter_scope;
+        let mut drawer = LibraryFilterDrawerState::new(0.0);
+        let publish = |ui: &Ui| publish_library_filter_hint(
+            ui, &model, scope, ButtonHintMode::Keyboard, false, GlyphFamily::Keyboard,
+        );
+        assert_eq!(w52_filter_hint_draw_frame(&ctx, &mut drawer, &model, publish),
+            ((None, false), true, true));
+        assert_eq!(w52_filter_hint_draw_frame(&ctx, &mut drawer, &model, |_| {}),
+            ((None, false), false, false), "a missing current paint cannot reuse a receipt");
+        assert_eq!(w52_filter_hint_draw_frame(&ctx, &mut drawer, &model, |ui| {
+            publish(ui);
+            // A later pass without a valid foreground Library must revoke the
+            // receipt even though it still sees the exact retained model.
+            publish_library_filter_hint(
+                ui, &model, None, ButtonHintMode::Keyboard, false, GlyphFamily::Keyboard,
+            );
+        }), ((None, false), false, false));
+        assert_eq!(w52_filter_hint_draw_frame(&ctx, &mut drawer, &model, publish),
+            ((None, false), true, true));
+
+        let switched = sample_model(LibraryTab::Installed);
+        assert_eq!(switched.filter_scope, scope);
+        assert_eq!(w52_filter_hint_draw_frame(&ctx, &mut drawer, &switched, |ui| {
+            publish_library_filter_hint(ui, &switched, scope, ButtonHintMode::Keyboard,
+                false, GlyphFamily::Keyboard);
+        }), ((None, true), false, false), "an old drawer retires even within the same page visit");
+    }
 
     fn backplate_frame(view: Rect, tab_top: f32, scale: f32, high_contrast: bool, clip: Rect) -> Vec<egui::epaint::ClippedShape> {
         let ctx = egui::Context::default();
