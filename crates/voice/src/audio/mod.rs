@@ -69,6 +69,31 @@ pub type OnFrame = Box<dyn FnMut(&[f32]) + Send>;
 pub type Pull = Box<dyn FnMut(&mut [f32]) + Send>;
 
 use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+use std::time::{Duration, Instant, SystemTime};
+
+/// A local discontinuity witness, not a device timestamp. Monotonic time
+/// bounds normal operation; a second clock catches suspend platforms where
+/// Instant pauses. A large clock correction also retires queued media rather
+/// than pretending the pre/post-change age is known.
+#[derive(Clone, Copy)]
+pub(crate) struct PcmTime {
+    pub(crate) monotonic: Instant,
+    pub(crate) wall: SystemTime,
+}
+
+impl PcmTime {
+    pub(crate) fn now() -> Self {
+        Self { monotonic: Instant::now(), wall: SystemTime::now() }
+    }
+
+    pub(crate) fn exceeds(self, last: Self, limit: Duration) -> bool {
+        // A supervisor may sample its clock before a newer transfer wins
+        // the shared lock; that is not a backwards wall-clock correction.
+        self.monotonic >= last.monotonic
+            && (self.monotonic.saturating_duration_since(last.monotonic) >= limit
+                || self.wall.duration_since(last.wall).unwrap_or_else(|backward| backward.duration()) >= limit)
+    }
+}
 
 pub(crate) fn output_cancelled(cancelled: &AtomicBool) -> Result<(), String> {
     if cancelled.load(Ordering::Acquire) {
@@ -167,6 +192,9 @@ pub trait Backend: Send + Sync {
     /// Only call from an engine with current explicit capture permission.
     fn open_input(&self, device: Option<&str>, on_frame: OnFrame) -> Result<Box<dyn Stream>, String>;
     fn open_output(&self, device: Option<&str>, pull: Pull) -> Result<Box<dyn Stream>, String>;
+    /// The backend can prove a fresh playback route and cancel a pending
+    /// receive-only open. Never enables recovery for capture or legacy stubs.
+    fn can_recover_output(&self) -> bool { false }
     /// Open receive-only audio away from the transport/capture worker.
     fn open_output_candidate(&self, device: Option<&str>, pull: Pull, cancelled: &AtomicBool) -> Result<Box<dyn Stream>, String> {
         output_cancelled(cancelled)?;
@@ -199,6 +227,8 @@ impl Backend for System {
     fn open_output(&self, device: Option<&str>, pull: Pull) -> Result<Box<dyn Stream>, String> {
         platform::open_output(device, pull)
     }
+
+    fn can_recover_output(&self) -> bool { cfg!(target_os = "linux") }
 
     fn open_output_candidate(&self, device: Option<&str>, pull: Pull, cancelled: &AtomicBool) -> Result<Box<dyn Stream>, String> {
         #[cfg(target_os = "linux")]

@@ -30,7 +30,7 @@
 //! alone can never open input. The client binds each Engine to one authorized
 //! account/connection epoch/call target+generation before granting capture.
 
-use crate::audio::{Backend, DeviceRoute, OutputRetirement, Pull, Stream, System};
+use crate::audio::{Backend, DeviceRoute, OutputRetirement, PcmTime, Pull, Stream, System};
 use crate::codec::{Encoder, FRAME};
 use crate::link::{Link, LinkEvent};
 use crate::mix::Mixer;
@@ -52,6 +52,12 @@ const QUEUE_FRAMES: usize = 2;
 // A bounded frame count is not a latency bound when the worker is stalled.
 // Match the native PipeWire continuity budget at this independent queue edge.
 const CAPTURE_QUEUE_MAX_AGE: Duration = Duration::from_millis(250);
+const OUTPUT_RETRY_DELAYS: [Duration; 3] = [
+    Duration::from_millis(200),
+    Duration::from_millis(600),
+    Duration::from_secs(2),
+];
+const OUTPUT_RETRY_REARM: Duration = Duration::from_secs(8);
 pub const ME: u32 = 0;
 
 #[derive(Debug, Clone)]
@@ -705,7 +711,7 @@ impl Engine {
         if output.stopped { return; }
         output.latest_request = output.latest_request.wrapping_add(1);
         let generation = output.latest_request;
-        let _ = self.control.send(Control::Output(OutputRequest { generation, request, device }));
+        let _ = self.control.send(Control::Output(OutputRequest { generation, request, device, recovery: false }));
     }
 }
 
@@ -740,16 +746,16 @@ impl LiveCapture {
 }
 
 struct CapturedFrame {
-    captured_at: Instant,
+    captured_at: PcmTime,
     pcm: [f32; FRAME],
 }
 
-fn next_fresh_capture(frames: &Receiver<CapturedFrame>, now: Instant) -> Option<CapturedFrame> {
+fn next_fresh_capture(frames: &Receiver<CapturedFrame>, now: PcmTime) -> Option<CapturedFrame> {
     // The caller still holds the admission gate; never drain beyond capacity
     // or catch up by transmitting multiple frames in one transport poll.
     for _ in 0..QUEUE_FRAMES {
         let frame = frames.try_recv().ok()?;
-        if now.saturating_duration_since(frame.captured_at) < CAPTURE_QUEUE_MAX_AGE {
+        if !now.exceeds(frame.captured_at, CAPTURE_QUEUE_MAX_AGE) {
             return Some(frame);
         }
     }
@@ -772,7 +778,7 @@ fn open_mic(backend: &dyn Backend, device: Option<&str>, expected: Option<&Devic
         // generation data. Wrong frame lengths / non-finite samples are dropped.
         let Ok(gate) = shared.gate.try_lock() else { return; };
         if shared.retired.load(Ordering::Acquire) || gate.current() != Some(permit) || pcm.len() != FRAME { return; }
-        let captured_at = Instant::now();
+        let captured_at = PcmTime::now();
         let mut frame = [0f32; FRAME];
         for (dst, v) in frame.iter_mut().zip(pcm) {
             *dst = if v.is_finite() { v.clamp(-1.0, 1.0) } else { 0.0 };
@@ -845,11 +851,14 @@ struct OutputRequest {
     generation: u64,
     request: Option<u64>,
     device: Option<String>,
+    recovery: bool,
 }
 
 impl OutputRequest {
     fn report(self, result: Result<Option<DeviceRoute>, String>, on_event: &OnEvent) {
-        if let Some(request) = self.request {
+        // A recovered route retains the original selection identity for
+        // readback; it is not a new settings request or its acknowledgement.
+        if !self.recovery && let Some(request) = self.request {
             on_event(EngineEvent::OutputDeviceApplied { request, selection: self.device, result });
         }
     }
@@ -932,6 +941,51 @@ impl Drop for OpeningOutput {
     }
 }
 
+/// Retry only an output selection that was proved and activated. Every
+/// restart is a fresh silent candidate under the existing generation gate.
+struct OutputRecovery {
+    generation: u64,
+    request: Option<u64>,
+    device: Option<String>,
+    attempts: usize,
+    not_before: Option<Instant>,
+    active_since: Option<Instant>,
+}
+
+impl OutputRecovery {
+    fn new(request: &OutputRequest, now: Instant) -> Self {
+        Self {
+            generation: request.generation,
+            request: request.request,
+            device: request.device.clone(),
+            attempts: 0,
+            not_before: None,
+            active_since: Some(now),
+        }
+    }
+
+    fn schedule(&mut self, now: Instant) {
+        // A briefly live pipe does not reset the retry budget when it flaps.
+        if self.active_since.take().is_some_and(|at| now.saturating_duration_since(at) >= OUTPUT_RETRY_REARM) {
+            self.attempts = 0;
+        }
+        self.not_before = OUTPUT_RETRY_DELAYS.get(self.attempts).map(|delay| now + *delay);
+    }
+
+    fn reserve(&mut self, gate: &mut OutputGate, now: Instant) -> Option<OutputRequest> {
+        if gate.stopped || !gate.media_online || gate.active.is_some()
+            || gate.latest_request != self.generation || now < self.not_before? {
+            return None;
+        }
+        let generation = self.generation.checked_add(1)?;
+        gate.latest_request = generation;
+        self.generation = generation;
+        self.attempts += 1;
+        self.not_before = None;
+        Some(OutputRequest { generation, request: self.request, device: self.device.clone(), recovery: true })
+    }
+}
+
 #[derive(Default)]
 struct OutputSwitch {
     changed: Option<OnOutputChanged>,
@@ -939,10 +993,15 @@ struct OutputSwitch {
     pending: Option<OutputRequest>,
     opening: Option<OpeningOutput>,
     unavailable_reported: bool,
+    recovers_output: bool,
+    recovery: Option<OutputRecovery>,
 }
 
 impl OutputSwitch {
     fn enqueue(&mut self, request: OutputRequest, on_event: &OnEvent) {
+        // A newer user choice supersedes this old selection's retry plan,
+        // even if the new proposal ultimately cannot be opened.
+        self.recovery = None;
         if let Some(previous) = self.pending.replace(request) {
             previous.report(Err("speaker selection superseded".into()), on_event);
         }
@@ -962,8 +1021,16 @@ impl OutputSwitch {
                 .then(|| "confirmed speaker route is no longer available".to_owned())
         });
         if let Some(error) = fault {
+            let generation = active.generation;
             self.retire(shared);
+            self.schedule_recovery(generation);
             self.no_speakers(error, on_event);
+        }
+    }
+
+    fn schedule_recovery(&mut self, generation: u64) {
+        if let Some(recovery) = &mut self.recovery && recovery.generation == generation {
+            recovery.schedule(Instant::now());
         }
     }
 
@@ -993,6 +1060,12 @@ impl OutputSwitch {
             request.report(Err("speaker selection superseded".into()), on_event);
             return;
         }
+        if request.recovery && !gate.media_online {
+            drop(gate);
+            drop(prepared);
+            self.schedule_recovery(request.generation);
+            return;
+        }
         let result = match prepared {
             Ok(candidate) if candidate.generation==request.generation
                 && candidate.stream.failure().is_none() && candidate.stream.route().as_ref() == Some(&candidate.route) => {
@@ -1010,6 +1083,14 @@ impl OutputSwitch {
                 let old = self.active.replace(candidate);
                 drop(gate);
                 self.unavailable_reported = false;
+                let now = Instant::now();
+                if request.recovery {
+                    if let Some(recovery) = &mut self.recovery {
+                        recovery.active_since = Some(now);
+                    }
+                } else if self.recovers_output {
+                    self.recovery = Some(OutputRecovery::new(&request, now));
+                }
                 if let Some(changed) = &self.changed { changed(); }
                 drop(old);
                 Ok(Some(route))
@@ -1024,6 +1105,9 @@ impl OutputSwitch {
                 // audio only when the active stream is really absent/invalid.
                 self.retire_if_invalid(shared, on_event);
                 self.no_speakers(error.clone(), on_event);
+                if request.recovery {
+                    self.schedule_recovery(request.generation);
+                }
                 Err(error)
             }
         };
@@ -1032,12 +1116,13 @@ impl OutputSwitch {
 
     fn poll(&mut self, backend: &Arc<dyn Backend>, shared: &Arc<Shared>, on_event: &OnEvent) {
         self.retire_if_invalid(shared, on_event);
-        let latest = {
+        let (latest, online) = {
             let gate = shared.output.lock().unwrap_or_else(|p| p.into_inner());
-            (!gate.stopped).then_some(gate.latest_request)
+            ((!gate.stopped).then_some(gate.latest_request), gate.media_online)
         };
         if let Some(opening) = &self.opening {
-            if opening.request.as_ref().is_some_and(|request| Some(request.generation) != latest) {
+            if opening.request.as_ref().is_some_and(|request|
+                Some(request.generation) != latest || (request.recovery && !online)) {
                 opening.cancelled.store(true, Ordering::Release);
             }
             let ready = match opening.result.try_recv() {
@@ -1045,22 +1130,39 @@ impl OutputSwitch {
                 Err(mpsc::TryRecvError::Disconnected) => Some(Err("speaker selection worker stopped".into())),
                 Err(mpsc::TryRecvError::Empty) => None,
             };
-            if let Some(result) = ready {
+            if let Some(mut result) = ready {
                 let mut opening = self.opening.take().expect("polled opening");
                 let request = opening.request.take().expect("opening request");
+                if request.recovery && opening.cancelled.load(Ordering::Acquire) {
+                    // Even if transport came back before the worker returned,
+                    // a cancelled candidate cannot own the new media epoch.
+                    result = Err("voice output recovery was interrupted".into());
+                }
                 drop(opening);
                 self.finish(request, result, shared, on_event);
             }
         }
         // Bounded one in-flight proposal, native cancellation releases the old
         // candidate quickly. Never try an intermediate request once superseded.
-        if self.opening.is_none() && let Some(request) = self.pending.take() {
-            if Some(request.generation) != latest {
-                request.report(Err("speaker selection superseded".into()), on_event);
-            } else {
-                match OpeningOutput::begin(request, backend.clone(), shared.clone()) {
-                    Ok(opening) => self.opening = Some(opening),
-                    Err((request, error)) => self.finish(request, Err(error), shared, on_event),
+        if self.opening.is_none() {
+            let request = self.pending.take().or_else(|| {
+                let mut gate = shared.output.lock().unwrap_or_else(|p| p.into_inner());
+                if shared.retired.load(Ordering::Acquire) { return None; }
+                self.recovery.as_mut()?.reserve(&mut gate, Instant::now())
+            });
+            if let Some(request) = request {
+                let current = {
+                    let gate = shared.output.lock().unwrap_or_else(|p| p.into_inner());
+                    !gate.stopped && gate.latest_request == request.generation
+                        && !shared.retired.load(Ordering::Acquire)
+                };
+                if current {
+                    match OpeningOutput::begin(request, backend.clone(), shared.clone()) {
+                        Ok(opening) => self.opening = Some(opening),
+                        Err((request, error)) => self.finish(request, Err(error), shared, on_event),
+                    }
+                } else {
+                    request.report(Err("speaker selection superseded".into()), on_event);
                 }
             }
         }
@@ -1138,7 +1240,8 @@ fn run(mut transport: Box<dyn Transport>, config: EngineConfig, backend: Box<dyn
     let backend: Arc<dyn Backend> = Arc::from(backend);
     let mut speakers = OutputSwitch {
         changed,
-        pending: Some(OutputRequest { generation: 0, request: None, device: config.output }),
+        pending: Some(OutputRequest { generation: 0, request: None, device: config.output, recovery: false }),
+        recovers_output: backend.can_recover_output(),
         ..OutputSwitch::default()
     };
     let started = Instant::now();
@@ -1315,7 +1418,7 @@ fn run(mut transport: Box<dyn Transport>, config: EngineConfig, backend: Box<dyn
                         return Ok(());
                     }
                     if Some(c.permit) == permitted
-                        && let Some(frame) = next_fresh_capture(&c.frames, Instant::now())
+                        && let Some(frame) = next_fresh_capture(&c.frames, PcmTime::now())
                     {
                         transport_epoch = permitted;
                         sender.frame(&frame.pcm, transport.as_mut())?;
@@ -1383,6 +1486,12 @@ fn run(mut transport: Box<dyn Transport>, config: EngineConfig, backend: Box<dyn
                     if lost_at.is_some() { continue; }
                     lost_at = Some(Instant::now());
                     shared.output.lock().unwrap_or_else(|p| p.into_inner()).media_online = false;
+                    // Lost and Back can be delivered together, before the next
+                    // output poll sees the offline gate. Cancel at the edge.
+                    if let Some(opening) = &speakers.opening
+                        && opening.request.as_ref().is_some_and(|request| request.recovery) {
+                        opening.cancelled.store(true, Ordering::Release);
+                    }
                     // No implicit consent survives a transport loss, even if ICE
                     // later recovers. Release input + queued speech at this edge.
                     let was_granted = {
@@ -1479,15 +1588,16 @@ mod tests {
     #[test]
     fn w52_capture_queue_never_replays_pcm_after_worker_stall() {
         let (tx, frames) = mpsc::sync_channel(QUEUE_FRAMES);
-        let start = Instant::now();
-        let resumed = start + CAPTURE_QUEUE_MAX_AGE + Duration::from_millis(20);
+        let start = PcmTime::now();
+        let at = |offset| PcmTime { monotonic: start.monotonic + offset, wall: start.wall + offset };
+        let resumed = at(CAPTURE_QUEUE_MAX_AGE + Duration::from_millis(20));
         let enqueue = |captured_at, sample| {
             tx.try_send(CapturedFrame { captured_at, pcm: [sample; FRAME] }).is_ok()
         };
 
         // A two-frame FIFO can stay full of old PCM while input keeps coming.
         assert!(enqueue(start, 0.25));
-        assert!(enqueue(start + Duration::from_millis(20), 0.5));
+        assert!(enqueue(at(Duration::from_millis(20)), 0.5));
         assert!(!enqueue(resumed, 0.75));
         assert!(next_fresh_capture(&frames, resumed).is_none());
 
@@ -1498,6 +1608,11 @@ mod tests {
         let next = next_fresh_capture(&frames, resumed).unwrap();
         assert_eq!(next.pcm, [0.75; FRAME]);
         assert!(next_fresh_capture(&frames, resumed).is_none());
+
+        // The OS can pause its monotonic clock while voice PCM is queued.
+        assert!(enqueue(resumed, 0.25));
+        let sleep = PcmTime { monotonic: resumed.monotonic, wall: resumed.wall + CAPTURE_QUEUE_MAX_AGE };
+        assert!(next_fresh_capture(&frames, sleep).is_none());
     }
 
     // Test seams model a queue that deliberately holds unsent encoded media.
@@ -1528,6 +1643,7 @@ mod tests {
         callbacks: Mutex<Vec<OnFrame>>,
         pulls: Mutex<Vec<Pull>>,
         output_lives: Mutex<Vec<Arc<AtomicBool>>>,
+        recover_output: bool,
         injection: Mutex<Option<(usize, ControlSender<()>)>>,
     }
     struct FakeRing {
@@ -1568,6 +1684,7 @@ mod tests {
         fn drop(&mut self) { if self.input { self.state.closes.fetch_add(1, Ordering::SeqCst); } }
     }
     impl Backend for FakeAudio {
+        fn can_recover_output(&self) -> bool { self.0.recover_output }
         fn resolve_input(&self, id: Option<&str>) -> Result<Option<DeviceRoute>, String> {
             let serial = self.0.input_serial.load(Ordering::SeqCst);
             Ok((serial != 0).then(|| DeviceRoute { id: id.unwrap_or("fake-default").to_owned(), serial, instance: 7 }))
@@ -1689,7 +1806,12 @@ mod tests {
         engine_bound_observing(config, scope, None)
     }
     fn engine_bound_observing(config:EngineConfig, scope: Option<ptt::PadCall>, changed: Option<OnOutputChanged>)->(Engine,Arc<FakeState>,Receiver<EngineEvent>) {
-        let fixture=Arc::new(FakeState::default());
+        engine_with_output_recovery(config, scope, changed, false)
+    }
+
+    fn engine_with_output_recovery(config: EngineConfig, scope: Option<ptt::PadCall>,
+        changed: Option<OnOutputChanged>, recover_output: bool) -> (Engine, Arc<FakeState>, Receiver<EngineEvent>) {
+        let fixture = Arc::new(FakeState { recover_output, ..FakeState::default() });
         fixture.events.lock().unwrap().push(LinkEvent::Connected);
         let (tx,rx)=mpsc::channel();
         let e=Engine::start_bound(Box::new(FakeTransport(fixture.clone())),config,
@@ -2208,6 +2330,79 @@ mod tests {
         assert_eq!(f.opens.load(Ordering::SeqCst),0);
         e.retire_call();
         assert!(current().is_none());
+    }
+
+    #[test]
+    fn w52_voice_resume_output_retry_is_bounded_and_yields_to_new_choice() {
+        let now = Instant::now();
+        let initial = OutputRequest { generation: 3, request: Some(4), device: Some("speaker-A".into()), recovery: false };
+        let mut recovery = OutputRecovery::new(&initial, now);
+        let mut gate = OutputGate { latest_request: 3, ..OutputGate::default() };
+        recovery.schedule(now);
+        assert!(recovery.reserve(&mut gate, now + OUTPUT_RETRY_DELAYS[0]).is_none());
+        gate.media_online = true;
+        assert!(recovery.reserve(&mut gate, now).is_none());
+        let mut fault_at = now;
+        for (i, delay) in OUTPUT_RETRY_DELAYS.into_iter().enumerate() {
+            let request = recovery.reserve(&mut gate, fault_at + delay).unwrap();
+            assert_eq!(request.generation, 4 + i as u64);
+            assert_eq!(request.request, Some(4));
+            assert_eq!(request.device.as_deref(), Some("speaker-A"));
+            assert!(request.recovery);
+            fault_at += delay;
+            recovery.schedule(fault_at);
+        }
+        assert!(recovery.reserve(&mut gate, fault_at + OUTPUT_RETRY_REARM).is_none());
+
+        recovery.active_since = Some(fault_at);
+        let stable_loss = fault_at + OUTPUT_RETRY_REARM;
+        recovery.schedule(stable_loss);
+        assert_eq!(recovery.attempts, 0);
+        // A new explicit selection supersedes the old recovery even if queued.
+        gate.latest_request += 1;
+        assert!(recovery.reserve(&mut gate, stable_loss + OUTPUT_RETRY_DELAYS[0]).is_none());
+    }
+
+    #[test]
+    fn w52_voice_resume_rebinds_only_output_without_replaying_old_pcm_or_granting_mic() {
+        let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        let (e, f, events) = engine_with_output_recovery(EngineConfig::default(), None, None, true);
+        wait_for(|| w17_active(&e) == Some(0));
+        e.set_output_device_scoped(77, Some("speaker-A".into()));
+        let original = loop {
+            match events.recv_timeout(Duration::from_secs(5)).unwrap() {
+                EngineEvent::OutputDeviceApplied { request: 77, result: Ok(Some(route)), .. } => break route,
+                EngineEvent::OutputDeviceApplied { request: 77, .. } => panic!("original speaker selection failed"),
+                _ => {}
+            }
+        };
+        assert_eq!(original.id, "speaker-A");
+        w17_seed_output(&e);
+        authorize(&e);
+        wait_for(|| f.callbacks.lock().unwrap().len() == 1);
+        pending_frame(&f, 0);
+
+        f.output_lives.lock().unwrap()[1].store(false, Ordering::Release);
+        loop {
+            if matches!(events.recv_timeout(Duration::from_secs(5)).unwrap(), EngineEvent::NoSpeakers(_)) { break; }
+        }
+        e.revoke_microphone();
+        assert_eq!(f.queue.load(Ordering::SeqCst), 0, "revocation purges staged capture");
+        f.hold.store(false, Ordering::SeqCst);
+        assert_eq!(w17_sample_output(&f, 1), [0.0; FRAME]);
+        wait_for(|| w17_active(&e) == Some(2));
+        let recovered = e.with_active_output(|request, route| (request, route.clone())).unwrap();
+        assert_eq!(recovered.0, Some(77));
+        assert_eq!(recovered.1.id, original.id);
+        assert_ne!(recovered.1.serial, original.serial);
+        assert_eq!(w17_sample_output(&f, 2), [0.0; FRAME], "old speaker PCM must not survive wake");
+        assert!(!events.try_iter().any(|event| matches!(event, EngineEvent::OutputDeviceApplied { .. })));
+        inject(&f, 0);
+        settle();
+        assert_eq!(f.opens.load(Ordering::SeqCst), 1, "output recovery never reopens the revoked mic");
+        assert_eq!(f.wire.load(Ordering::SeqCst), 0, "no retired callback can send");
+        e.retire_call();
+        assert!(e.with_active_output(|_, _| ()).is_none());
     }
 
     #[test]
