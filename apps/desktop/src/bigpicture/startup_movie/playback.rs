@@ -3,12 +3,31 @@
 use egui::{Align2,Color32,Context,Rect,Sense,Ui};
 use std::sync::mpsc::{Receiver,TryRecvError};
 use tokio::runtime::Handle;
+use std::time::Instant;
+
+// A retained texture is not evidence that the playback clock is advancing.
+// Autoplay has no user-controlled pause. A stuck player must release ROOT.
+#[derive(Default)]
+struct PlaybackClock {
+    last:Option<(Instant,f64)>,
+}
+impl PlaybackClock {
+    fn stalled(&mut self,now:Instant,position:Option<f64>)->bool {
+        let (at,high)=self.last.get_or_insert((now,-1.0));
+        if let Some(value)=position.filter(|v|v.is_finite() && *v>*high) {
+            *at=now;
+            *high=value;
+        }
+        now.saturating_duration_since(*at)>=super::LOAD_LIMIT
+    }
+}
 
 pub(super) enum Progress {Waiting,Playing,Ended,Failed}
 pub(super) struct Movie {
     probe:Option<Receiver<bool>>,
     player:Option<video::Player>,
     shown:bool,
+    clock:PlaybackClock,
 }
 
 /// Called after the original owned item, login epoch and AppID checks, both
@@ -22,6 +41,11 @@ pub(super) fn source(url:&str)->Option<video::Source> {
 }
 
 impl Movie {
+    #[cfg(test)]
+    pub(super) fn synthetic(shown:bool)->Self {
+        Self {probe:None,player:None,shown,clock:PlaybackClock::default()}
+    }
+
     pub(super) fn probe(rt:&Handle,ctx:&Context)->Self {
         let (tx,rx)=std::sync::mpsc::sync_channel(1);
         let repaint=ctx.clone();
@@ -29,7 +53,7 @@ impl Movie {
             let _=tx.send(video::supported());
             repaint.request_repaint();
         });
-        Self {probe:Some(rx),player:None,shown:false}
+        Self {probe:Some(rx),player:None,shown:false,clock:PlaybackClock::default()}
     }
     pub(super) fn has_frame(&self)->bool {self.shown}
     pub(super) fn advance(&mut self,rt:&Handle,ctx:&Context,url:&str,muted:bool)->Progress {
@@ -49,11 +73,15 @@ impl Movie {
         let p=self.player.as_mut().unwrap();
         p.set_muted(muted);
         p.poll(ctx);
-        if p.texture().is_some(){self.shown=true;}
+        let visible=p.texture().is_some();
+        self.shown|=visible;
+        let position=(visible && matches!(p.status(),video::Status::Playing)).then(||p.position());
+        let stalled=self.shown && self.clock.stalled(Instant::now(),position);
         match p.status() {
             video::Status::Failed=>Progress::Failed,
             video::Status::Ended=>if self.shown {Progress::Ended}else{Progress::Failed},
-            video::Status::Playing if self.shown=>Progress::Playing,
+            _ if stalled=>Progress::Failed,
+            video::Status::Playing if visible=>Progress::Playing,
             _=>Progress::Waiting,
         }
     }
@@ -63,32 +91,71 @@ impl Movie {
 }
 
 fn fitted(view:Rect,size:egui::Vec2)->Option<Rect> {
-    if !view.is_positive() || !size.x.is_finite() || !size.y.is_finite() || size.x<=0.0 || size.y<=0.0 {return None;}
+    if !view.is_finite() || !view.is_positive() || !size.x.is_finite() || !size.y.is_finite() || size.x<=0.0 || size.y<=0.0 {return None;}
     let factor=(view.width()/size.x).min(view.height()/size.y);
     (factor.is_finite() && factor>0.0).then(||Rect::from_center_size(view.center(),size*factor))
 }
 
-pub(super) fn paint(ui:&mut Ui,screen:Rect,movie:Option<&Movie>,interactive:bool)->bool {
-    let p=ui.painter().with_clip_rect(screen);
-    p.rect_filled(screen,0.0,Color32::BLACK);
-    if let Some((texture,size))=movie.and_then(Movie::texture) {
-        if let Some(rect)=fitted(screen,size) {
-            p.image(texture,rect,Rect::from_min_max(egui::Pos2::ZERO,egui::pos2(1.0,1.0)),Color32::WHITE);
-        }
+fn back_rect(view:Rect,label_width:f32)->Rect {
+    let inset=16.0_f32.min(view.width()*0.05).min(view.height()*0.05);
+    let inner=view.shrink(inset);
+    let size=egui::vec2((label_width+24.0).max(140.0).min(inner.width()),40.0_f32.min(inner.height()));
+    Rect::from_min_size(inner.right_bottom()-size,size)
+}
+
+pub(super) fn paint(ui:&mut Ui,screen:Rect,movie:Option<&Movie>,attempt:Option<Instant>)->bool {
+    let view=screen.intersect(ui.clip_rect());
+    if !view.is_finite() || !view.is_positive() {return false;}
+    let p=ui.painter().with_clip_rect(view);
+    let font=egui::FontId::proportional(17.0);
+    let label=p.layout_no_wrap(format!("B / Esc  {}",i18n::t!("Back")),font,Color32::WHITE);
+    let back=back_rect(view,label.size().x);
+    if let Some(at)=attempt {
+        let id=ui.id().with(("startup-movie-back",at,
+            [back.min,back.max].map(|p|(p.x.to_bits(),p.y.to_bits()))));
+        // The same pass immediately draws the underlying page on skip.
+        // Do not paint an opaque cover on top of that transition.
+        if ui.interact(back,id,Sense::click()).clicked() {return true;}
+    }
+    p.rect_filled(view,0.0,Color32::BLACK);
+    if let Some((texture,size))=movie.and_then(Movie::texture)
+        && let Some(rect)=fitted(view,size)
+    {
+        p.image(texture,rect,Rect::from_min_max(egui::Pos2::ZERO,egui::pos2(1.0,1.0)),Color32::WHITE);
     } else {
-        p.text(screen.center(),Align2::CENTER_CENTER,i18n::t!("Loading…"),
+        p.text(view.center(),Align2::CENTER_CENTER,i18n::t!("Loading…"),
             egui::FontId::proportional(22.0),Color32::WHITE);
     }
-    let back=Rect::from_min_size(screen.right_bottom()-egui::vec2(156.0,56.0),egui::vec2(140.0,40.0));
     p.rect_filled(back,4.0,Color32::from_black_alpha(180));
-    p.text(back.center(),Align2::CENTER_CENTER,format!("B / Esc  {}",i18n::t!("Back")),
-        egui::FontId::proportional(17.0),Color32::WHITE);
-    interactive && ui.interact(back,ui.id().with("startup-movie-back"),Sense::click()).clicked()
+    let start=back.center()-label.size()*0.5;
+    p.with_clip_rect(back).galley(start,label,Color32::WHITE);
+    false
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn w51_stalled_movie_releases_cover_even_with_cached_texture() {
+        let t=Instant::now();
+        let limit=super::super::LOAD_LIMIT;
+        let mut clock=PlaybackClock::default();
+        assert!(!clock.stalled(t,Some(0.0)));
+        assert!(!clock.stalled(t+limit/2,Some(1.0)));
+        assert!(!clock.stalled(t+limit,None));
+        assert!(clock.stalled(t+limit+limit/2,Some(1.0)));
+        assert!(clock.stalled(t+limit*2,Some(f64::NAN)));
+    }
+
+    #[test]
+    fn w51_skip_stays_inside_the_visible_viewport() {
+        for (w,h) in [(1920.0,1080.0),(128.0,64.0),(96.0,36.0)] {
+            let view=Rect::from_min_size(egui::pos2(35.,56.),egui::vec2(w,h));
+            let back=back_rect(view,260.0);
+            assert!(view.contains_rect(back) && back.is_positive());
+        }
+    }
+
     #[test]
     fn w49_movies_use_real_aspect_containment_not_stretched_geometry() {
         let screen=Rect::from_min_size(egui::pos2(0.,0.),egui::vec2(1920.,1080.));

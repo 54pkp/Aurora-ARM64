@@ -131,7 +131,9 @@ impl EntryGate {
         now
     }
     fn confirmed_wake(&mut self) {
-        self.wake=self.last_safe.take();
+        // Duplicate notifications before the next root frame must not
+        // erase an already validated wake ticket.
+        if let Some(scope)=self.last_safe.take() {self.wake=Some(scope);}
     }
     fn take_wake(&mut self,scope:Scope)->bool { self.wake.take()==Some(scope) }
     fn retire(&mut self) { self.last_safe=None;self.wake=None; }
@@ -145,6 +147,19 @@ struct Attempt {
     preview:Option<Preview>,
     selected:Option<Choice>,
     player:Option<playback::Movie>,
+}
+
+impl Attempt {
+    fn current(&self,scope:Scope,prefs:Prefs,visit:Option<u64>)->bool {
+        self.scope==scope && if let Cause::Preview(id)=self.cause {
+            prefs.owner==scope.owner && prefs.id==id
+                && self.preview.as_ref().is_some_and(|ticket|Some(ticket.visit)==visit)
+        } else { self.prefs==prefs }
+    }
+
+    fn expired(&self,elapsed:Duration)->bool {
+        elapsed>=PLAY_LIMIT || (elapsed>=LOAD_LIMIT && !self.player.as_ref().is_some_and(|p|p.has_frame()))
+    }
 }
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -201,12 +216,13 @@ impl Runtime {
     pub(super) fn prepare(&mut self,app:&SteamApp,ctx:&Context,safe:bool,preview_visit:Option<u64>)->bool {
         let scope=Scope::live(app);
         if ctx.current_pass_index()!=0 || ctx.will_discard() {
-            let current=safe && scope.is_some() && self.active.as_ref().is_some_and(|a|
-                Some(a.scope)==scope && a.preview.as_ref().is_none_or(|preview|
-                    Some(preview.visit)==preview_visit && app.state.owned_startup_movies()
-                        .is_some_and(|items|choice_still_owned(items,&preview.choice)))
-                    && a.selected.as_ref().is_none_or(|choice|
-                    app.state.owned_startup_movies().is_some_and(|items|choice_still_owned(items,choice))));
+            let current=safe && self.active.as_ref().is_some_and(|a|{
+                let owned=|choice:&Choice|app.state.owned_startup_movies()
+                    .is_some_and(|items|choice_still_owned(items,choice));
+                scope.is_some_and(|s|a.current(s,Prefs::from_app(app),preview_visit))
+                    && a.preview.as_ref().is_none_or(|preview|owned(&preview.choice))
+                    && a.selected.as_ref().is_none_or(owned)
+            });
             if !current && self.active.is_some(){self.retire(ctx);}
             return current;
         }
@@ -226,10 +242,7 @@ impl Runtime {
         let preview=take_preview(ctx,scope,last,preview_visit);
         let wake=self.gate.take_wake(scope);
         if let Some(a)=&self.active {
-            let valid=a.scope==scope && if a.cause.preview() {
-                a.preview.as_ref().is_some_and(|preview|Some(preview.visit)==preview_visit)
-            } else {a.prefs==prefs};
-            if !valid {
+            if !a.current(scope,prefs,preview_visit) {
                 self.active=None;
                 self.suppress_legacy=true;
                 return false;
@@ -237,7 +250,10 @@ impl Runtime {
             // No replacement or replay of a current movie on another request.
             return true;
         }
-        let cause=if let Some(preview)=&preview {Cause::Preview(preview.choice.id)}
+        let cause=if let Some(preview)=&preview {
+                if prefs.owner!=scope.owner || prefs.id!=preview.choice.id {return false;}
+                Cause::Preview(preview.choice.id)
+            }
             else if launch {Cause::Launch}
             else if wake && prefs.resume {Cause::Wake}
             else {return false;};
@@ -260,13 +276,12 @@ impl Runtime {
     }
 
     fn finish(&mut self,fallback:bool)->FrameResult {
-        let preview=self.active.take().is_some_and(|a|a.cause.preview());
-        if fallback {
-            if preview {FrameResult::PreviewFailed}
-            else {
-                self.suppress_legacy=false;
-                FrameResult::RestartIntro
-            }
+        let Some(attempt)=self.active.take() else {return FrameResult::Pass;};
+        if fallback && attempt.cause.preview() {return FrameResult::PreviewFailed;}
+        // Never restart the logo after a visible movie has already run.
+        if fallback && !attempt.player.as_ref().is_some_and(|p|p.has_frame()) {
+            self.suppress_legacy=false;
+            FrameResult::RestartIntro
         } else {
             FrameResult::Completed
         }
@@ -276,7 +291,7 @@ impl Runtime {
         let ctx=ui.ctx().clone();
         if self.active.is_none(){return FrameResult::Pass;}
         if ctx.current_pass_index()!=0 || ctx.will_discard() {
-            playback::paint(ui,screen,self.active.as_ref().and_then(|a|a.player.as_ref()),false);
+            playback::paint(ui,screen,self.active.as_ref().and_then(|a|a.player.as_ref()),None);
             return FrameResult::Covered;
         }
         if cancel {return self.finish(false);}
@@ -285,10 +300,8 @@ impl Runtime {
             return self.finish(true);
         }
         let elapsed=a.at.elapsed();
-        if elapsed>=PLAY_LIMIT {
-            let fallback=!a.player.as_ref().is_some_and(|p|p.has_frame());
-            return self.finish(fallback);
-        }
+        // Enforce the budget before a late catalog/probe can open a decoder.
+        if a.expired(elapsed) {return self.finish(true);}
         // The renderer may not use a stale list after logout, reconnect or a
         // changed owned-item response. Never retain or read a user movie URI
         // from preference text; only the actor's current checked collection.
@@ -310,7 +323,7 @@ impl Runtime {
                 // first use. Probe once on a worker before constructing Player.
                 a.player=Some(playback::Movie::probe(app._rt.handle(),&ctx));
             } else {
-                if a.cause.preview() || elapsed>=LOAD_LIMIT {return self.finish(true);}
+                if a.cause.preview() {return self.finish(true);}
                 if !a.requested {
                     a.requested=true;
                     app.client.send(client::Command::LoadProfileEdit { language:i18n::language().steam_name().to_owned() });
@@ -323,11 +336,10 @@ impl Runtime {
             match player.advance(app._rt.handle(),&ctx,&choice.url,muted) {
                 playback::Progress::Failed=>return self.finish(true),
                 playback::Progress::Ended=>return self.finish(false),
-                playback::Progress::Waiting if elapsed>=LOAD_LIMIT && !player.has_frame()=>return self.finish(true),
                 _=>{}
             }
         }
-        if playback::paint(ui,screen,self.active.as_ref().and_then(|a|a.player.as_ref()),true) {
+        if playback::paint(ui,screen,a.player.as_ref(),Some(a.at)) {
             return self.finish(false);
         }
         ctx.request_repaint_after(Duration::from_millis(16));
@@ -391,6 +403,54 @@ mod tests {
     }
 
     #[test]
+    fn w51_startup_failure_skip_hide_and_leave_retire_the_attempt_once() {
+        let ctx=Context::default();
+        let scope=Scope{owner:12,epoch:4};
+        let make=|shown|Runtime {
+            active:Some(Attempt{scope,cause:Cause::Launch,
+                prefs:Prefs{owner:12,id:9,shuffle:false,resume:false},
+                at:Instant::now(),requested:true,preview:None,selected:None,
+                player:Some(playback::Movie::synthetic(shown))}),
+            suppress_legacy:true,
+            ..Default::default()
+        };
+        let mut loading=make(false);
+        assert_eq!(loading.finish(true),FrameResult::RestartIntro);
+        assert!(loading.legacy_intro());
+        let mut visible=make(true);
+        assert_eq!(visible.finish(true),FrameResult::Completed);
+        assert!(!visible.legacy_intro());
+        let mut skip=make(false);
+        assert_eq!(skip.finish(false),FrameResult::Completed);
+        assert!(!skip.legacy_intro());
+        let mut hidden=make(true);
+        hidden.hide(&ctx);
+        assert!(hidden.active.is_none() && !hidden.legacy_intro());
+        let mut leaving=make(true);
+        leaving.gate.arm();
+        leaving.leave(&ctx);
+        assert!(leaving.active.is_none() && !leaving.gate.consume_launch(true));
+    }
+
+    #[test]
+    fn w51_preview_rechecks_selection_and_expires_before_late_probe() {
+        let scope=Scope{owner:12,epoch:4};
+        let prefs=Prefs{owner:12,id:9,shuffle:false,resume:false};
+        let preview=Preview{scope,visit:8,choice:Choice{id:9,app_id:10,url:"fixture".into()},frame:4};
+        let attempt=Attempt{scope,prefs,cause:Cause::Preview(9),at:Instant::now(),requested:false,
+            preview:Some(preview),selected:None,player:None};
+        assert!(attempt.current(scope,prefs,Some(8)));
+        assert!(!attempt.current(scope,Prefs{id:5,..prefs},Some(8)));
+        assert!(!attempt.current(scope,Prefs{owner:13,..prefs},Some(8)));
+        assert!(!attempt.current(scope,prefs,Some(9)));
+        assert!(!attempt.expired(LOAD_LIMIT-Duration::from_millis(1)));
+        assert!(attempt.expired(LOAD_LIMIT));
+        let mut runtime=Runtime{active:Some(attempt),..Default::default()};
+        assert_eq!(runtime.finish(true),FrameResult::PreviewFailed);
+        assert_eq!(runtime.finish(true),FrameResult::Pass);
+    }
+
+    #[test]
     fn w49_launch_once_and_confirmed_wake_does_not_cross_login() {
         let old=Scope { owner:1,epoch:2 };
         let new=Scope { owner:1,epoch:3 };
@@ -399,7 +459,7 @@ mod tests {
         gate.arm();assert!(!gate.consume_launch(true));
         gate.last_safe=Some(old);gate.confirmed_wake();
         assert!(!gate.take_wake(new));assert!(!gate.take_wake(old));
-        gate.last_safe=Some(new);gate.confirmed_wake();
+        gate.last_safe=Some(new);gate.confirmed_wake();gate.confirmed_wake();
         assert!(gate.take_wake(new));assert!(!gate.take_wake(new));
         gate.last_safe=Some(new);gate.retire();gate.confirmed_wake();assert!(!gate.take_wake(new));
     }

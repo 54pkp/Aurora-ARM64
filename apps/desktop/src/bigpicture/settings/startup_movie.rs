@@ -244,8 +244,15 @@ impl Selection {
         }
         let mut next = self.effective(owner, catalog);
         match intent {
-            Change::Choose(None) => next.id = 0,
-            Change::Choose(Some(item)) if catalog.admits(item) => next.id = item.id,
+            // A direct selection must actually win over the random picker.
+            Change::Choose(None) => {
+                next.id = 0;
+                next.shuffle = false;
+            }
+            Change::Choose(Some(item)) if catalog.admits(item) => {
+                next.id = item.id;
+                next.shuffle = false;
+            }
             Change::Shuffle(value) if catalog.has_playable() => next.shuffle = *value,
             Change::Resume(value) if next.id != 0 || next.shuffle => next.resume = *value,
             _ => return None,
@@ -654,6 +661,14 @@ mod tests {
             original
                 .next(11, &Catalog::default(), &Change::Choose(Some(item.clone())))
                 .is_none()
+        );
+        assert_eq!(
+            original.next(11, &catalog, &Change::Choose(None)),
+            Some(Selection { owner: 11, ..Default::default() })
+        );
+        assert_eq!(
+            original.next(11, &catalog, &Change::Choose(Some(item.clone()))),
+            Some(Selection { shuffle: false, ..original })
         );
         let updated = MovieIdentity {
             url: "https://fixture.invalid/replacement.mp4".into(),
