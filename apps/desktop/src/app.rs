@@ -2127,6 +2127,10 @@ impl ReplayFeedbackKey {
         state.online() && state.playing.is_none() && self.still_visible(state, covered)
     }
 
+    fn already_delivered(self, latest: Option<Self>, queued: &[Toast]) -> bool {
+        latest == Some(self) || queued.iter().any(|toast| toast.replay_feedback_key() == Some(self))
+    }
+
     fn agrees_with(self, asset: &crate::bigpicture::system::recording::RecordingAssetReceipt) -> bool {
         self.account != 0 && self.app_id != 0 && self.session != 0
             && self.launch_epoch != 0 && self.job_id != 0
@@ -2173,6 +2177,7 @@ pub(crate) struct ReplayNavigationProof {
 #[derive(Clone, Copy)]
 enum ToastKind {
     Feedback,
+    Screenshot { saved: bool },
     ReplayFeedback(ReplayFeedbackKey),
     Voice(crate::bigpicture::steam_ui::VoiceNoticeKey),
     DownloadComplete,
@@ -2203,6 +2208,8 @@ pub(crate) struct PopupPolicy {
     sound: bool,
     pub(crate) achievements: bool,
     pub(crate) screenshots: bool,
+    screenshot_sound: bool,
+    replay_sound: bool,
     pub(crate) hide_chat_previews: bool,
     pub(crate) corner: crate::bigpicture::system::notif_rules::ToastCorner,
 }
@@ -2224,6 +2231,8 @@ impl PopupPolicy {
             sound: !quiet,
             achievements: steam && !quiet,
             screenshots: true,
+            screenshot_sound: !quiet,
+            replay_sound: steam && !quiet,
             hide_chat_previews: false,
             corner: crate::bigpicture::system::notif_rules::ToastCorner::BottomRight,
         }
@@ -2274,6 +2283,10 @@ impl PopupPolicy {
             sound,
             achievements,
             screenshots,
+            screenshot_sound: !quiet && rules.allows_sound(NotificationCategory::ScreenshotSaved, in_game),
+            // No recording category exists. A verified save keeps its explicit
+            // result but its single cue obeys the shared notification gates.
+            replay_sound: steam_allowed && rules.play_popup_sounds,
             hide_chat_previews: hide_chat_previews || rules.hide_chat_previews,
             corner: rules.corner,
         }
@@ -2296,7 +2309,8 @@ impl PopupPolicy {
 
     fn allows(self, kind: ToastKind) -> bool {
         match kind {
-            ToastKind::Feedback | ToastKind::ReplayFeedback(_) => true,
+            ToastKind::Screenshot { saved: true } => self.screenshots,
+            ToastKind::Screenshot { saved: false } | ToastKind::Feedback | ToastKind::ReplayFeedback(_) => true,
             ToastKind::Voice(_)=>self.chat,
             ToastKind::DownloadComplete => self.download_complete,
             ToastKind::Chat => self.chat,
@@ -2310,7 +2324,9 @@ impl PopupPolicy {
 
     fn allows_sound(self, kind: ToastKind) -> bool {
         match kind {
-            ToastKind::Feedback | ToastKind::ReplayFeedback(_) | ToastKind::Voice(_)=>false,
+            ToastKind::Screenshot { saved } => saved && self.screenshot_sound,
+            ToastKind::ReplayFeedback(_) => self.replay_sound,
+            ToastKind::Feedback | ToastKind::Voice(_) => false,
             ToastKind::DownloadComplete => self.download_sound,
             ToastKind::Chat => self.chat_sound,
             ToastKind::FriendPresence(notice) => self.friend_presentation(notice.kind).sound,
@@ -2469,12 +2485,16 @@ impl Toast {
         if hide_chat_previews && matches!(self.kind, ToastKind::Chat | ToastKind::Steam(13, _)) {
             (i18n::tr_dyn("New chat messages"), String::new())
         } else {
-            (self.title.clone(), self.body.clone())
+            (self.title.clone(), if hide_chat_previews && self.is_screenshot() { String::new() } else { self.body.clone() })
         }
     }
 
+    pub(crate) fn is_screenshot(&self) -> bool {
+        matches!(self.kind, ToastKind::Screenshot { .. })
+    }
+
     pub(crate) fn is_feedback(&self) -> bool {
-        matches!(self.kind, ToastKind::Feedback | ToastKind::ReplayFeedback(_))
+        matches!(self.kind, ToastKind::Feedback | ToastKind::Screenshot { .. } | ToastKind::ReplayFeedback(_))
     }
 
     pub(crate) fn replay_feedback_key(&self) -> Option<ReplayFeedbackKey> {
@@ -2482,6 +2502,18 @@ impl Toast {
             ToastKind::ReplayFeedback(key) => Some(key),
             _ => None,
         }
+    }
+
+    fn refresh_visible(queue: &mut Vec<Self>, policy: PopupPolicy, newly_private: bool, screenshots_allowed: bool) {
+        queue.retain_mut(|toast| {
+            if toast.is_screenshot() {
+                if !screenshots_allowed { return false; }
+                // A hidden source or error detail must never reappear when
+                // privacy is lifted during this card's original lifetime.
+                if policy.hide_chat_previews { toast.body.clear(); }
+            }
+            toast.keep(policy, newly_private)
+        });
     }
 
     fn keep(&self, policy: PopupPolicy, privacy_enabled_now: bool) -> bool {
@@ -2492,6 +2524,11 @@ impl Toast {
     #[cfg(test)]
     pub(crate) fn chat_for_test(title: impl Into<String>, body: impl Into<String>, until: f64) -> Self {
         Self { kind: ToastKind::Chat, title: title.into(), body: body.into(), until }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn saved_screenshot_for_test(title: &str, body: &str, until: f64) -> Self {
+        Self { kind: ToastKind::Screenshot { saved: true }, title: title.into(), body: body.into(), until }
     }
 
     #[cfg(test)]
@@ -3091,6 +3128,77 @@ mod popup_policy_tests {
             assert!(!hidden.keep(PopupPolicy::new(true, true, true), false));
             assert_eq!(hidden.keep(PopupPolicy::new(false, true, false), false), matches!(kind, ToastKind::Chat));
         }
+    }
+
+    #[test]
+    fn w52_screenshot_feedback_withdraws_by_source_and_never_restores_detail() {
+        let mut policy = PopupPolicy::new(false, true, true);
+        let mut queue = vec![
+            Toast::saved_screenshot_for_test("Result", "Fixture", 7.0),
+            Toast::feedback_for_test("Result", "Fixture", 8.0),
+            Toast::saved_screenshot_for_test("Result", "Fixture", 9.0),
+            Toast::preview(ToastKind::Screenshot { saved: false }, 1.0, false,
+                || ("Failure".into(), "Fixture error".into())),
+        ];
+        crate::shell::coalesce_feedback(&mut queue, 2.0);
+        assert_eq!(queue.len(), 3);
+        assert_eq!(queue[0].until, 7.0);
+        assert!(queue[0].is_feedback() && queue[0].display_parts(true).1.is_empty());
+        assert_eq!(queue[1].display_parts(true).1, "Fixture");
+        policy.hide_chat_previews = true;
+        Toast::refresh_visible(&mut queue, policy, false, true);
+        policy.hide_chat_previews = false;
+        Toast::refresh_visible(&mut queue, policy, false, true);
+        assert!(queue[0].body.is_empty() && queue[2].body.is_empty());
+        assert_eq!(queue[0].until, 7.0);
+        policy.screenshots = false;
+        Toast::refresh_visible(&mut queue, policy, false, true);
+        assert_eq!(queue.len(), 2);
+        assert_eq!(queue[0].body, "Fixture");
+        assert_eq!(queue[1].title, "Failure");
+        policy.screenshots = true;
+        Toast::refresh_visible(&mut queue, policy, false, true);
+        assert_eq!(queue.len(), 2);
+        queue.push(Toast::saved_screenshot_for_test("New", "Source", 10.0));
+        Toast::refresh_visible(&mut queue, policy, false, false);
+        assert_eq!(queue.len(), 1);
+        assert!(!queue[0].is_screenshot());
+    }
+
+    #[test]
+    fn w52_verified_replay_uses_master_sound_without_inheriting_screenshot_switches() {
+        use super::NotificationEffect::{Popup, Sound};
+        use crate::bigpicture::system::notif_rules::{NotificationCategory::ScreenshotSaved, NotificationPolicy};
+        let mut rules = NotificationPolicy::default();
+        rules.play_popup_sounds = true;
+        rules.do_not_disturb = false;
+        rules.auto_dnd_in_game = false;
+        let key = ReplayFeedbackKey::new(11, 22, 33, 44, 55);
+        let replay = ToastKind::ReplayFeedback(key);
+        let shot = ToastKind::Screenshot { saved: true };
+        let policy = |rules: &NotificationPolicy| PopupPolicy::from_flags_and_rules(false, true, true, false, true, rules);
+        let audible = audible_notification();
+        rules.rules.get_mut(&ScreenshotSaved).unwrap().show_toast = false;
+        assert_eq!(notification_effects(policy(&rules), shot, audible), [Sound]);
+        rules.rules.get_mut(&ScreenshotSaved).unwrap().play_sound = false;
+        assert!(notification_effects(policy(&rules), shot, audible).is_empty());
+        assert_eq!(notification_effects(policy(&rules), replay, audible), [Popup, Sound]);
+        for muted in [
+            crate::bigpicture::nav_sound::PlaybackPolicy { system_muted: true, ..audible },
+            crate::bigpicture::nav_sound::PlaybackPolicy { volume_percent: Some(0), ..audible },
+            crate::bigpicture::nav_sound::PlaybackPolicy { ui_nav_sounds: false, ..audible },
+        ] {
+            assert_eq!(notification_effects(policy(&rules), replay, muted), [Popup]);
+        }
+        rules.play_popup_sounds = false;
+        assert_eq!(notification_effects(policy(&rules), replay, audible), [Popup]);
+        rules.play_popup_sounds = true;
+        rules.auto_dnd_in_game = true;
+        assert_eq!(notification_effects(policy(&rules), replay, audible), [Popup]);
+        let queued = [Toast::replay_feedback_for_test(key, "Saved", "3000 ms", 5.0)];
+        assert!(key.already_delivered(None, &queued));
+        assert!(key.already_delivered(Some(key), &[]));
+        assert!(!ReplayFeedbackKey::new(11, 22, 33, 44, 56).already_delivered(Some(key), &queued));
     }
 
     #[test]
@@ -5277,14 +5385,45 @@ impl SteamApp {
         self.push_toast(ToastKind::Feedback, now, title, body);
     }
 
+    fn screenshot_feedback_allowed(&self) -> bool {
+        !self.demo && !self.exiting && !self.login.cancelling && self.login.signing_in.is_none()
+            && notification_owner(&self.state).is_some() && client::ingame::parent_screenshot_allowed()
+    }
+
+    pub(crate) fn toast_screenshot_result(&mut self, now: f64, saved: bool, detail: &str) {
+        if !self.screenshot_feedback_allowed() { return; }
+        let policy = self.refresh_popups();
+        let title = if saved { i18n::t!("Screenshot saved") } else { i18n::t!("Couldn't save screenshot") };
+        let body = if policy.hide_chat_previews { "" } else { detail };
+        self.deliver_media_feedback(policy, ToastKind::Screenshot { saved }, now, title, body);
+    }
+
+    fn deliver_media_feedback(&mut self, policy: PopupPolicy, kind: ToastKind, now: f64,
+        title: &str, body: &str)
+    {
+        let playback = self.notification_playback_policy();
+        policy.dispatch_notification(kind, playback, |effect| match effect {
+            NotificationEffect::Popup => self.push_toast(kind, now, title, body),
+            NotificationEffect::Sound => {
+                use crate::bigpicture::nav_sound::{self, Cue};
+                nav_sound::play_with_policy(Cue::Confirm, playback);
+            }
+        });
+    }
+
     pub(crate) fn toast_verified_replay(&mut self, now: f64, key: ReplayFeedbackKey,
         asset: crate::bigpicture::system::recording::RecordingAssetReceipt,
-        title: impl Into<String>, body: impl Into<String>) {
-        if !key.agrees_with(&asset) { return; }
+        title: impl AsRef<str>, body: impl AsRef<str>) {
+        if !key.agrees_with(&asset) || !self.state.online()
+            || !key.still_visible(&self.state, self.replay_feedback_covered()) { return; }
+        // The terminal cursor owns delivery. Also reject an already queued
+        // key here, before any sound or deadline can be repeated.
+        if key.already_delivered(self.replay_navigation.as_ref().map(|proof| proof.key), &self.toasts) { return; }
+        let policy = self.refresh_popups();
         // The passive toast keeps its independent original TTL. Only the
         // latest proven save can supply a dedicated local Media navigation row.
         self.replay_navigation = Some(ReplayNavigationProof { key, asset });
-        self.push_toast(ToastKind::ReplayFeedback(key), now, title, body);
+        self.deliver_media_feedback(policy, ToastKind::ReplayFeedback(key), now, title.as_ref(), body.as_ref());
     }
 
     // This is a pure in-memory read; the Gallery's existing worker must
@@ -5317,12 +5456,16 @@ impl SteamApp {
         }
     }
 
-    fn retire_replay_feedback(&mut self) {
-        let covered = self.demo || self.exiting || self.login.cancelling
+    fn replay_feedback_covered(&self) -> bool {
+        self.demo || self.exiting || self.login.cancelling
             || self.login.signing_in.is_some() || self.recording_private_surface()
             || self.bigpicture.is_lock_screen_active() || self.bigpicture.pin_modal_open()
             || self.bigpicture.osk_open() || self.bigpicture.cloud_conflict.is_open()
-            || self.bigpicture.launch_dialog || self.bigpicture.activate_product.is_open();
+            || self.bigpicture.launch_dialog || self.bigpicture.activate_product.is_open()
+    }
+
+    fn retire_replay_feedback(&mut self) {
+        let covered = self.replay_feedback_covered();
         let state = &self.state;
         crate::bigpicture::ReplayExitNotice::retire_if_blocked(&mut self.replay_exit_notice, state, covered);
         self.toasts.retain(|toast| {
@@ -5371,7 +5514,8 @@ impl SteamApp {
         // Remove already visible details before either renderer reads the queue.
         let newly_private = policy.hide_chat_previews && !self.prefs.hide_chat_previews;
         self.prefs.hide_chat_previews = policy.hide_chat_previews;
-        self.toasts.retain(|t| t.keep(policy, newly_private));
+        let screenshots_allowed = self.screenshot_feedback_allowed();
+        Toast::refresh_visible(&mut self.toasts, policy, newly_private, screenshots_allowed);
         self.overlay.set_achievement_quiet(!policy.achievements);
         policy
     }
@@ -9304,7 +9448,11 @@ impl eframe::App for SteamApp {
             }
             // The independent native toast host reads the queue before the
             // launcher paints; retire cards after this pass's actions too.
-            self.retire_replay_feedback();
+            if self.toasts.iter().any(Toast::is_screenshot) {
+                self.refresh_popups();
+            } else {
+                self.retire_replay_feedback();
+            }
         }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {

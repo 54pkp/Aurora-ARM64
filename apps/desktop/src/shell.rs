@@ -1815,7 +1815,7 @@ pub(crate) fn coalesce_feedback(toasts: &mut Vec<crate::app::Toast>, now: f64) {
             // Match the verified receipt, never localized text or duration.
             replay_seen.insert(key)
         } else {
-            !toast.is_feedback() || seen.insert((toast.title.clone(), toast.body.clone()))
+            !toast.is_feedback() || seen.insert((toast.is_screenshot(), toast.title.clone(), toast.body.clone()))
         }
     });
 }
