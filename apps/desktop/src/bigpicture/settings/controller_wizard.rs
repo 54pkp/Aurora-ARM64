@@ -154,7 +154,7 @@ impl MotionCapture {
     }
 
     #[cfg(test)]
-    fn publish(
+    pub(super) fn publish(
         &mut self, report: Option<client::pads::GyroReportStamp>, rate: [f32; 3], now: std::time::Instant,
     ) {
         self.publish_scoped(report, true, rate, now);
