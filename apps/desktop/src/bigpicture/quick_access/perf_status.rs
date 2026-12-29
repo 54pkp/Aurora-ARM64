@@ -2742,7 +2742,8 @@ impl Panel {
             }
         }
         let decky_text = format_decky_summary(view.decky);
-        let battery_source = if active && diagnostic_allowed && super::is_steam_skin(&ctx) {
+        let battery_source = if active && diagnostic_allowed && super::is_steam_skin(&ctx)
+            && steam_battery_hero(&view.battery).shows_full() {
             if steam_battery {
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 { Some(FullBatterySource::NativeSystem) }
@@ -3053,6 +3054,8 @@ fn w19_qam_steam_battery_controls_then_telemetry_and_default_keeps_its_order() {
         let theme = ui::Theme::daylight();
         let mut profile_calls = 0;
         let mut draws = 0;
+        let sampled = FullBatterySource::Snapshot(Instant::now());
+        let mut battery_proof = FullBatteryHit::default();
         let mut out = ctx.run_ui(
             egui::RawInput { screen_rect: Some(screen), ..Default::default() },
             |ui| {
@@ -3063,7 +3066,8 @@ fn w19_qam_steam_battery_controls_then_telemetry_and_default_keeps_its_order() {
                     span: Rangef::new(1380.4, 1889.6), y: 224.51, s: 1.495, active: true,
                     place: Place::Page, open_style: true,
                 };
-                render_performance_heading(&mut rows, &battery, &battery_text, None, None, |rows| {
+                render_performance_heading(&mut rows, &battery, &battery_text, None,
+                    (skin == ActiveSkin::SteamGameMode).then_some((&mut battery_proof, sampled)), |rows| {
                     profile_calls += 1;
                     let change = super::perf_profile::profile_notch_slider(
                         rows, super::Step { item: None, delta: 0 },
@@ -3136,12 +3140,17 @@ fn w52_native_battery_eta_and_hud_slider_keep_distinct_bounds_at_user_scales() {
         let mut raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
         raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(dpr);
         let mut rail = Rect::NOTHING;
+        let mut battery_bounds = Rect::NOTHING;
         let mut out = ctx.run_ui(raw, |ui| {
             focus.begin(ui, None, false);
             let mut rows = DrawerRows {
                 ui, theme: &theme, focus: &mut focus, clip: viewport,
                 span, y: 100.0, s, active: true, place: Place::Page, open_style: true,
             };
+            // This 6% discharging hero is now an explicitly passive view, not
+            // a no-op focus target. Retain the same painted row bounds.
+            battery_bounds = Rect::from_min_size(pos2(rows.span.min, rows.y),
+                vec2(rows.span.span(), NATIVE_BATTERY_ROW_HEIGHT * rows.s));
             render_performance_heading(&mut rows, &battery, &detail, Some(note), None, |rows| {
                 // The native live host uses the measured HUD row and returned
                 // rail, not the old generic notch fixture's fixed height.
@@ -3163,7 +3172,9 @@ fn w52_native_battery_eta_and_hud_slider_keep_distinct_bounds_at_user_scales() {
         });
         out.textures_delta.clear();
         let rect = |key| ctx.read_response(qa_id(key)).expect(key).interact_rect;
-        let battery_hit = rect("perf-battery");
+        assert!(ctx.read_response(qa_id("perf-battery")).is_none(),
+            "a discharging battery must not steal focus or register a click");
+        assert!(battery_bounds.is_positive() && viewport.contains_rect(battery_bounds));
         let hud_hit = rect("perf-profile-overlay");
         let eta = out.shapes.iter().find_map(|entry| match &entry.shape {
             egui::Shape::Text(text) if text.galley.text() == note => Some((entry.clip_rect, text)),
@@ -3173,7 +3184,7 @@ fn w52_native_battery_eta_and_hud_slider_keep_distinct_bounds_at_user_scales() {
         assert!(!eta.1.galley.elided, "elided ETA: {dpr} {note}");
         assert!(viewport.contains_rect(eta_bounds) && eta.0.contains_rect(eta_bounds),
             "clipped ETA: {dpr} {eta_bounds:?} {note}");
-        assert!(battery_hit.bottom() <= eta_bounds.top() && eta_bounds.bottom() < hud_hit.top(),
+        assert!(battery_bounds.bottom() <= eta_bounds.top() && eta_bounds.bottom() < hud_hit.top(),
             "energy line overlaps battery or HUD hit: {dpr} {note}");
         let hud_title = out.shapes.iter().find_map(|entry| match &entry.shape {
             egui::Shape::Text(text) if text.galley.text() == title => Some(text),
@@ -3186,7 +3197,7 @@ fn w52_native_battery_eta_and_hud_slider_keep_distinct_bounds_at_user_scales() {
         assert!(eta_bounds.bottom() < title_bounds.top() && title_bounds.bottom() < rail.top(),
             "battery ETA, native HUD title and rail must remain separate: {dpr}");
         assert!(out.shapes.iter().any(|entry| matches!(&entry.shape, egui::Shape::Text(text)
-            if text.galley.text() == "6%" && battery_hit.contains_rect(
+            if text.galley.text() == "6%" && battery_bounds.contains_rect(
                 text.galley.mesh_bounds.translate(text.pos.to_vec2())))));
     }
 }
@@ -3238,41 +3249,190 @@ fn w52_native_battery_eta_narrow_200_percent_keeps_every_line_and_reserves_ink()
         "following row starts only after all ETA ink plus the existing gap");
 }
 
+const NATIVE_BATTERY_ROW_HEIGHT: f32 = 66.0;
+
 fn render_battery_hero(
     rows: &mut DrawerRows<'_>, battery: &BatteryTelemetry, detail: &str,
     battery_input: Option<(&mut FullBatteryHit, FullBatterySource)>,
 ) -> bool {
+    use super::super::steam_skin_panels::{QAM_CONTENT_PAD_X, paint_qam_focused_surface};
     use super::super::steam_ui::qam::performance::draw_battery_hero;
-    let rect = rows.next_rect(66.0);
-    let clip = if rows.active { rows.clip } else { egui::Rect::NOTHING };
-    let hit = rows.focus.item(rows.ui, qa_id("perf-battery"), rect, clip, rows.place);
+    let rect = rows.next_rect(NATIVE_BATTERY_ROW_HEIGHT);
+    let ancestor = rows.clip.intersect(rows.ui.clip_rect()).intersect(rows.ui.painter().clip_rect());
     let model = steam_battery_hero(battery);
-    let ancestor = clip.intersect(rows.ui.clip_rect()).intersect(rows.ui.painter().clip_rect());
-    let can_open = battery_input.is_some() && model.shows_full() && rows.active
-        && rows.ui.is_visible() && rows.ui.is_enabled() && !rows.ui.ctx().will_discard()
-        && rect.is_finite() && rect.is_positive() && ancestor.contains_rect(rect);
+    // The native full-battery button spans the field but its icon/text keep
+    // the existing content inset. Clamp decorative horizontal bleed to the
+    // actual pane; partial vertical geometry is never an actionable button.
+    let bleed = QAM_CONTENT_PAD_X * rows.s;
+    let field = egui::Rect::from_min_max(
+        pos2((rect.left() - bleed).max(ancestor.left()), rect.top()),
+        pos2((rect.right() + bleed).min(ancestor.right()), rect.bottom()),
+    );
+    // The official row is focusable only when it has a real detail action.
+    // Full is supported by our scoped readback. Slow-charger status has no
+    // trustworthy provider here, so do not invent an action for it (or for
+    // 100%, missing, faulted, discharging, or stale readings).
+    let action = battery_input.is_some() && model.shows_full()
+        && field.is_finite() && field.is_positive();
+    let can_open = action && rows.active && rows.ui.is_visible() && rows.ui.is_enabled()
+        && !rows.ui.ctx().will_discard() && ancestor.contains_rect(field)
+        && rect.is_finite() && rect.is_positive() && field.contains_rect(rect);
+    if !action {
+        if let Some((proof, _)) = battery_input { *proof = FullBatteryHit::default(); }
+        // Preserve the passive measured hover information without supplying
+        // a clickable or gamepad-focusable no-op row.
+        let visible = rect.intersect(ancestor);
+        if rows.active && rows.ui.is_visible() && visible.is_positive() {
+            let _ = rows.ui.interact(visible, qa_id("perf-battery").with("passive-hover"),
+                egui::Sense::hover()).on_hover_text(detail);
+        }
+        draw_battery_hero(rows.ui, rect, rows.clip, rows.s, false, &model);
+        return false;
+    }
+    let hit = rows.focus.item(rows.ui, qa_id("perf-battery"), field,
+        if can_open { ancestor } else { egui::Rect::NOTHING }, rows.place);
     let pointer_click = hit.response.as_ref().is_some_and(|response| response.clicked());
     if let Some(response) = hit.response {
-        let response = if can_open {
-            response.on_hover_cursor(egui::CursorIcon::PointingHand)
-        } else {
-            response
-        };
-        let _ = response.on_hover_text(detail);
+        let _ = response.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(detail);
     }
-    draw_battery_hero(rows.ui, rect, rows.clip, rows.s, hit.focused, &model);
+    if hit.focused && field.intersect(ancestor).is_positive() {
+        paint_qam_focused_surface(&rows.ui.painter().with_clip_rect(ancestor), field,
+            egui::CornerRadius::ZERO, rows.s);
+    }
+    draw_battery_hero(rows.ui, rect, rows.clip, rows.s, false, &model);
     let Some((proof, source)) = battery_input else { return false; };
-    // Focus still makes the actual activation decision. Observe a down only
-    // to deny stale contact release across a different visible readout.
+    // Focus still owns actual activation. The same presented full-width
+    // target is used for touch admission, and a state change retires it.
     let (fresh_down, held) = rows.ui.input(|input| {
         let fresh_down = input.events.iter().any(|event| matches!(event,
             egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, .. }
-            if rect.contains(*pos)));
+            if field.contains(*pos)));
         (fresh_down, input.pointer.primary_down())
     });
     let ctx = rows.ui.ctx();
-    proof.admit(can_open.then_some(FullBatteryHitKey { source, viewport: ctx.viewport_id(), rect }),
+    proof.admit(can_open.then_some(FullBatteryHitKey { source, viewport: ctx.viewport_id(), rect: field }),
         ctx.cumulative_frame_nr(), fresh_down, held, pointer_click, hit.activated)
+}
+
+#[cfg(test)]
+#[test]
+fn w52_native_battery_view_focus_and_touch_follow_the_full_width_action() {
+    use crate::bigpicture::{focus::{Focus, Place}, steam_skin_switch::ActiveSkin};
+    use crate::bigpicture::steam_skin_panels::QAM_CONTENT_PAD_X;
+    use egui::{Event, Id, Modifiers, PointerButton, Rangef, Rect};
+
+    let panel = Rect::from_min_max(pos2(1350.0, 50.0), pos2(1920.0, 950.0));
+    let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
+    let full = BatteryTelemetry { percent: Some(100), state: ChargeState::Full,
+        ac: Some(true), ..Default::default() };
+    let charging = BatteryTelemetry { state: ChargeState::Charging, ..full.clone() };
+    let fault = BatteryTelemetry { fault: true, ..full.clone() };
+    let low = BatteryTelemetry { percent: Some(6), state: ChargeState::Discharging,
+        ..Default::default() };
+    let source = FullBatterySource::Snapshot(Instant::now());
+    let next_source = match source {
+        FullBatterySource::Snapshot(at) => FullBatterySource::Snapshot(at + Duration::from_millis(10)),
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        FullBatterySource::NativeSystem => unreachable!(),
+    };
+    let hero = qa_id("perf-battery");
+    let hud = qa_id("perf-profile-overlay");
+
+    // Each fixture exercises the actual painter and focus registration.
+    // Container gutters must be part of the real button in every scale.
+    for s in [1.0, 1.42, 2.13, 2.84] {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
+        let theme = ui::Theme::daylight();
+        let mut focus = Focus::default();
+        let mut proof = FullBatteryHit::default();
+        let mut tick = 0_u64;
+        let inset = QAM_CONTENT_PAD_X * s;
+        let span = Rangef::new(panel.left() + inset, panel.right() - inset);
+        let row = Rect::from_min_size(pos2(span.min, 100.0), vec2(span.span(), NATIVE_BATTERY_ROW_HEIGHT * s));
+        let full_field = Rect::from_min_max(pos2(panel.left(), row.top()), pos2(panel.right(), row.bottom()));
+        let label = super::super::steam_ui::qam::performance::battery_full_label();
+        let gutter = pos2(panel.left() + 2.0, full_field.center().y);
+        assert!(!row.contains(gutter) && full_field.contains(gutter));
+
+        let mut frame = |battery: &BatteryTelemetry, source: Option<FullBatterySource>,
+            clip: Rect, press: bool, events: Vec<Event>, focus_hero: bool| {
+            tick += 1;
+            let mut result = (false, false, false, None);
+            let mut raw = egui::RawInput {
+                screen_rect: Some(screen), time: Some(tick as f64 * 0.05), events, ..Default::default()
+            };
+            raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(1.42);
+            let mut out = ctx.run_ui(raw, |ui| {
+                if focus_hero { focus.current = Some(hero); }
+                focus.begin(ui, None, press);
+                let mut rows = DrawerRows {
+                    ui, theme: &theme, focus: &mut focus, clip, span, y: 100.0, s,
+                    active: true, place: Place::Page, open_style: true,
+                };
+                let text = format_battery_summary_for(battery, true);
+                let open = render_battery_hero(&mut rows, battery, &text,
+                    source.map(|source| (&mut proof, source)));
+                let next = rows.next_rect(40.0);
+                let hud_hit = rows.focus.item(rows.ui, hud, next, clip, rows.place);
+                let registered = rows.focus.exists(hero);
+                rows.focus.end(&[hero, hud], hud);
+                result = (open, registered, hud_hit.activated, rows.focus.current);
+            });
+            out.textures_delta.clear();
+
+            if result.1 && clip == panel {
+                let actual = ctx.read_response(hero).expect("actionable native hero").interact_rect;
+                assert!((actual.left() - full_field.left()).abs() < 0.01
+                    && (actual.right() - full_field.right()).abs() < 0.01
+                    && (actual.top() - full_field.top()).abs() < 0.01
+                    && (actual.bottom() - full_field.bottom()).abs() < 0.01,
+                    "real native detail hit is the full field at scale {s}: {actual:?}");
+                let value = out.shapes.iter().find_map(|entry| match &entry.shape {
+                    egui::Shape::Text(text) if text.galley.text() == label => Some((entry.clip_rect, text)),
+                    _ => None,
+                }).expect("complete full-battery label");
+                let ink = value.1.galley.mesh_bounds.translate(value.1.pos.to_vec2());
+                assert!(!value.1.galley.elided && row.contains_rect(ink)
+                    && value.0.contains_rect(ink), "scaled full label at {s}");
+            }
+            result
+        };
+        let tap = |pressed| vec![Event::PointerMoved(gutter),
+            Event::PointerButton { pos: gutter, button: PointerButton::Primary,
+                pressed, modifiers: Modifiers::NONE }];
+
+        // A fresh visible gamepad selection opens the real full-battery
+        // route; merely presenting or moving focus does not.
+        assert_eq!(frame(&full, Some(source), panel, false, vec![], false), (false, true, false, Some(hero)));
+        assert_eq!(frame(&full, Some(source), panel, true, vec![], false), (true, true, false, Some(hero)));
+        // The official full-field gutter is now usable by touch, rather
+        // than only the inner text/icon lane.
+        assert!(!frame(&full, Some(source), panel, false, tap(true), false).0);
+        assert!(frame(&full, Some(source), panel, false, tap(false), false).0);
+        assert!(!frame(&full, Some(source), panel, false, tap(true), false).0);
+        assert!(!frame(&full, Some(next_source), panel, false, tap(false), false).0,
+            "release from a retired snapshot must not open");
+        assert!(!frame(&full, Some(next_source), panel, false, tap(true), false).0);
+        assert!(frame(&full, Some(next_source), panel, false, tap(false), false).0,
+            "a new same-snapshot contact remains available");
+
+        // Do not promote 100% while charging, real low/faulted status or
+        // an unowned full-looking value to a clickable information button.
+        for (battery, owner) in [(&charging, Some(next_source)), (&fault, Some(next_source)),
+            (&low, Some(next_source)), (&full, None)] {
+            let previous = frame(&full, Some(next_source), panel, false, vec![], true);
+            assert!(!previous.0);
+            let passive = frame(battery, owner, panel, true, vec![], false);
+            assert!(!passive.0 && !passive.1 && !passive.2 && passive.3 == Some(hud),
+                "passive row neither steals focus nor transfers an old confirmation");
+        }
+
+        let cut = Rect::from_min_max(pos2(panel.left(), full_field.center().y), panel.right_bottom());
+        assert!(!frame(&full, Some(next_source), cut, true, vec![], true).0,
+            "partially clipped logical focus cannot open details");
+    }
 }
 
 #[cfg(test)]
