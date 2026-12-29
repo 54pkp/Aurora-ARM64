@@ -7,6 +7,43 @@ mod broadcasts;
 pub(crate) mod community_news;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 mod feed_thread;
+
+// ROOT ownership hooks are inert on platforms that never have the native
+// Home status reader. Do not expose other Home feed pages as thread editors.
+pub(super) fn home_thread_page(bp:&BigPicture)->bool {
+    #[cfg(all(target_os="linux",target_arch="aarch64"))]
+    {feed_thread::owns_page(bp)}
+    #[cfg(not(all(target_os="linux",target_arch="aarch64")))]
+    {let _=bp;false}
+}
+pub(super) fn home_thread_editor_open(ctx:&egui::Context)->bool {
+    #[cfg(all(target_os="linux",target_arch="aarch64"))]
+    {feed_thread::editor_open(ctx)}
+    #[cfg(not(all(target_os="linux",target_arch="aarch64")))]
+    {let _=ctx;false}
+}
+pub(super) fn home_thread_private(ctx:&egui::Context)->bool {
+    #[cfg(all(target_os="linux",target_arch="aarch64"))]
+    {feed_thread::private_surface(ctx)}
+    #[cfg(not(all(target_os="linux",target_arch="aarch64")))]
+    {let _=ctx;false}
+}
+pub(super) fn capture_home_thread_editor(bp:&mut BigPicture,ctx:&egui::Context,app:&crate::app::SteamApp,
+    presses:&mut Vec<(super::input::Press,bool)>,allowed:bool)
+{
+    #[cfg(all(target_os="linux",target_arch="aarch64"))]
+    feed_thread::capture_editor(bp,ctx,app,presses,allowed);
+    #[cfg(not(all(target_os="linux",target_arch="aarch64")))]
+    let _=(bp,ctx,app,presses,allowed);
+}
+pub(super) fn consume_home_thread_back(bp:&mut BigPicture, ctx:&egui::Context, app:&crate::app::SteamApp,
+    from_keys:bool)->Option<super::steam_ui::detail::FriendOverflowBack>
+{
+    #[cfg(all(target_os="linux",target_arch="aarch64"))]
+    {feed_thread::consume_back(bp,ctx,app,from_keys)}
+    #[cfg(not(all(target_os="linux",target_arch="aarch64")))]
+    {let _=(bp,ctx,app,from_keys);None}
+}
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub(super) mod hub_reader;
 pub(super) mod library_search;

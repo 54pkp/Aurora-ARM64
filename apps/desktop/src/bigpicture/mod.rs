@@ -10217,6 +10217,7 @@ impl BigPicture {
             || settings::quick_chat_host::private_surface(self, ctx)
             || input::menu_chords::modal_fenced(ctx)
             || steam_ui::detail::status_reader_editor_open(ctx)
+            || screens::home_thread_private(ctx)
     }
 
     fn observe_reader_privacy(&self, ctx: &egui::Context, app: &SteamApp) {
@@ -10380,8 +10381,10 @@ impl BigPicture {
         let pin_open = self.pin_modal.is_some();
         // A sensitive owner present at the start of this paint may close on
         // this very input edge; never speak its underlying pre-reveal frame.
+        let home_thread_private_at_start=screens::home_thread_private(&ctx);
+        if home_thread_private_at_start {crate::overlay::revoke_pending_screenshot();}
         let speech_sensitive_at_start = self.reader_sensitive_cover(&ctx) || app.launch_popup.is_some()
-            || steam_ui::detail::status_reader_editor_open(&ctx);
+            || steam_ui::detail::status_reader_editor_open(&ctx) || home_thread_private_at_start;
         self.observe_reader_privacy(&ctx, app);
         // A sensitive owner can close midway through a pass. Require the
         // same public launcher page on both sides of all input handling.
@@ -10590,6 +10593,7 @@ impl BigPicture {
                 && !drawer_open && !conflict_open && !pin_open && !self.launch_dialog
         };
         let detail_editor_owned = steam_ui::detail::status_reader_editor_open(&ctx);
+        let home_thread_editor_owned = screens::home_thread_editor_open(&ctx);
         let chinese_ui = i18n::language() == i18n::Lang::SimplifiedChinese;
         let ordinary_chat_pinyin = typing && !activate_open && !local_keyboard
             && !app.demo && !app.exiting && self.launcher_chat_pinyin(&app.state, &ctx, &page);
@@ -10778,7 +10782,7 @@ impl BigPicture {
         // Require a B already in the real pad queue, not a synthesized hint.
         let physical_note_back = self.queued.iter().any(|p| *p == Press::B);
         let raw_recording_a = raw_a_count == 1 && self.pointer_hint.is_none()
-            && !detail_editor_owned && !typing && !private_beta_fenced && !embedded_typing && !family_owns_input && !menu_fenced;
+            && !detail_editor_owned && !home_thread_editor_owned && !typing && !private_beta_fenced && !embedded_typing && !family_owns_input && !menu_fenced;
         // Revalidate the actual host immediately before keyboard routing:
         // a private Settings row alone is not a live editor, and a cover or
         // ROOT return pass must not inherit an old draft's Home edge.
@@ -10822,12 +10826,12 @@ impl BigPicture {
                 }
                 quick_access::web_input_guard::KeyboardRouteMode::Normal => {
                     self.drain_presses(input::keyboard_root(
-                        &ctx, typing || local_keyboard || private_beta_owned || quick_chat_owned || detail_editor_owned, quick_chat_home), now)
+                        &ctx, typing || local_keyboard || private_beta_owned || quick_chat_owned || detail_editor_owned || home_thread_editor_owned, quick_chat_home), now)
                 }
             };
             #[cfg(not(target_os = "linux"))]
             let presses = self.drain_presses(input::keyboard_root(
-                &ctx, typing || local_keyboard || private_beta_owned || quick_chat_owned || detail_editor_owned, quick_chat_home), now);
+                &ctx, typing || local_keyboard || private_beta_owned || quick_chat_owned || detail_editor_owned || home_thread_editor_owned, quick_chat_home), now);
             presses
         };
         if let Some(shortcut)=menu_shortcut {
@@ -10846,6 +10850,12 @@ impl BigPicture {
             && !self.launch_modal_owns_input() && !menu_fenced && !family_owns_input
             && !embedded_typing && !private_beta_owned && !private_beta_fenced && !quick_chat_owned;
         steam_ui::detail::capture_status_reader_editor(self,&ctx,app,&mut presses,detail_editor_allowed);
+        screens::capture_home_thread_editor(self,&ctx,app,&mut presses,detail_editor_allowed&&!detail_editor_owned);
+        // Even a draft that closed on this edge cannot hand a capture key to
+        // its revealed underlying page. The actual Home action uses no capture.
+        if home_thread_private_at_start || screens::home_thread_private(&ctx) {
+            presses.retain(|(p,_)|!matches!(p,Press::Screenshot|Press::SaveClip));
+        }
         settings::quick_chat_host::route_root(self,&ctx,&mut presses);
         if quick_chat_home && (!settings::quick_chat::is_editing(self, &ctx)
             || settings::quick_chat::preedit_back_this_frame(self, &ctx))
@@ -11012,7 +11022,8 @@ impl BigPicture {
             }));
         }
         isolate_force_quit_opening(&mut presses);
-        let native_reader = self.is_steam_skin() && !self.in_game() && direct_reader_page(&page);
+        let native_reader = self.is_steam_skin() && !self.in_game()
+            && (direct_reader_page(&page) || screens::home_thread_page(self));
         let native_hidden = self.is_steam_skin() && !self.in_game() && matches!(page, Page::HiddenGames(_));
         // The hidden card list accepts only one fresh confirm/options edge.
         // A direction or X/Y filter/sort in the same batch cannot open a new card.
@@ -11380,6 +11391,30 @@ impl BigPicture {
                             ctx.request_repaint();
                             // The exact old drawer becomes interactive only in a later pass.
                             return;
+                        }
+                        // The current Home status thread owns its draft/review
+                        // Back before the ordinary page pop. Unengaged Home
+                        // threads keep the existing exact Home origin return.
+                        if ((physical_note_back && !from_keys) || from_keys)
+                            && steam_launcher && self.active && screens::home_thread_page(self)
+                            && !reader_cover_at_start && !private_beta_owned && !private_beta_fenced
+                            && !typing && !top_input.pointer && !top_input.unsettled
+                            && !settings_dropdown_frame.blocks_background && !view_layout_frame
+                            && !self.chat_input_blocked && handoff::focused(&ctx)
+                            && self.focus_arbitrator.active_layer() == focus_arbitrator::ForegroundLayer::LauncherBase
+                            && self.page_focus_frame_current(&page,input_page_epoch)
+                            && !ctx.input(|i|i.pointer.any_down()||i.pointer.any_pressed()||i.pointer.any_released())
+                            && let Some(back)=screens::consume_home_thread_back(self,&ctx,app,from_keys)
+                        {
+                            press=false; dir=None; submit=false;
+                            (x,y,lt,rt,lb,rb,start)=(false,false,false,false,false,false,false);
+                            stick_scroll=0.0;
+                            if let steam_ui::detail::FriendOverflowBack::Collapsed(row)=back {
+                                self.focus.current=Some(row); self.focus.by_pointer=false;
+                                nav_sound::play_with_policy(nav_sound::Cue::Back,nav_sounds);
+                                ctx.request_repaint();
+                            }
+                            break;
                         }
                         // Read-only Activity friend disclosure owns a real
                         // Back only with the same uncovered live page and
