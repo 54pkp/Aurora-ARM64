@@ -786,6 +786,21 @@ pub(super) fn lower_navigation_fixture_ids(scope: ReadOnlyVisit, selection: View
     )
 }
 
+/// Publish only the visible paint of this read-only view. The shell has one
+/// same-pass controller footprint, so every measured callout contributes:
+/// shifting the notice away from A/B must not land it on the next card.
+fn protect_view_binding_paint(ui: &Ui, bounds: impl IntoIterator<Item = Rect>, clip: Rect) {
+    if !ui.is_visible() || ui.opacity() <= 0.0 || !paint::is_steam_skin_ctx(ui.ctx()) {
+        return;
+    }
+    for bounds in bounds {
+        let visible = bounds.intersect(clip).intersect(ui.clip_rect());
+        if visible.is_finite() && visible.is_positive() {
+            crate::shell::protect_visible_controller_row(ui.ctx(), visible);
+        }
+    }
+}
+
 /// Column height follows actual wrapped galleys; nothing can enter a
 /// neighbour lane. The complete focusable binding list below remains intact.
 fn paint_deck_lines(ui: &Ui, p: &egui::Painter, x: f32, top: f32, width: f32, s: f32,
@@ -834,28 +849,20 @@ fn paint_deck_lines(ui: &Ui, p: &egui::Painter, x: f32, top: f32, width: f32, s:
         let label_rect = paint::line_galley(
             &clipped, pos2(label_x, y + height * 0.5), align, &row.text, text, ink,
         );
-        if let Some(key) = row.key {
+        let key_rect = row.key.map(|key| {
             let cap_x = if align_right { x + width - cap } else { x };
             let key_rect = Rect::from_min_size(pos2(cap_x, y + (height - cap) * 0.5), vec2(cap, cap));
             deck_key(&clipped, key_rect, key, s);
-            if matches!(key, DeckKey::Glyph(SteamGlyph::FaceX | SteamGlyph::FaceY))
-                && ui.is_visible() && ui.opacity() > 0.0 && paint::is_steam_skin_ctx(ui.ctx())
-            {
-                // The shell consumes paint from this viewport and pass, not
-                // focus registration: even an unresolved layout paints X/Y.
-                let visible = if focused {
-                    // DiagramFocus painted the entire background with the UI clip.
-                    row_rect.intersect(ui.clip_rect())
-                } else {
-                    [key_rect, label_rect].into_iter()
-                        .map(|bounds| bounds.intersect(clipped.clip_rect()))
-                        .filter(|bounds| bounds.is_finite() && bounds.is_positive())
-                        .fold(Rect::NOTHING, |span, bounds| span.union(bounds))
-                };
-                if visible.is_finite() && visible.is_positive() {
-                    crate::shell::protect_visible_controller_row(ui.ctx(), visible);
-                }
-            }
+            key_rect
+        });
+        if focused {
+            // DiagramFocus painted the entire background with the UI clip.
+            protect_view_binding_paint(ui, [row_rect], ui.clip_rect());
+        } else {
+            // A keyless heading and every visible wrapped label have real
+            // geometry, even when their source is unresolved or unassigned.
+            protect_view_binding_paint(ui, std::iter::once(label_rect).chain(key_rect),
+                clipped.clip_rect());
         }
         y += height + (5.0 * s).max(2.0);
     }
@@ -1210,7 +1217,10 @@ pub(super) fn draw_selected(
             SpPalette::GREYNEUTRAL_12
         };
         let galley = cfg_paint::summary_text(p, &row.text, max_w, size, color);
-        paint::line_galley(p, text_pos, egui::Align2::LEFT_TOP, &row.text, galley, color);
+        let label_rect = paint::line_galley(p, text_pos, egui::Align2::LEFT_TOP, &row.text, galley, color);
+        // The full binding list can be scrolled into the same corner. Do not
+        // trade the diagram collision for another visible description.
+        protect_view_binding_paint(ui, [if focused_steam { rect } else { label_rect }], p.clip_rect());
         y = rect.bottom() + 4.0 * s;
     }
     (y - top, None)
@@ -1805,7 +1815,7 @@ mod tests {
     }
 
     #[test]
-    fn w52_view_only_toast_protects_painted_xy_and_retires_the_witness() {
+    fn w52_view_only_toast_protects_all_painted_callouts_and_retires_the_witness() {
         let group = DocumentGroup {
             title: "Synthetic".into(),
             is_layer: Some(false),
@@ -1815,65 +1825,170 @@ mod tests {
                 (Control::B, "button_b", "W52-b-label"),
                 (Control::X, "button_x", "W52-x-label"),
                 (Control::Y, "button_y", "W52-y-label"),
+                (Control::RB, "right_bumper", "W52-neighbour-side"),
+                (Control::RightStickUp, "right_stick_up", "W52-neighbour-stick"),
+                (Control::Gyro, "gyro", "W52-neighbour-gyro"),
             ].into_iter().map(|(control, input, label)| DocumentBinding {
                 source: "button_diamond".into(),
                 input: input.into(),
                 control: Some(control),
-                label: label.into(),
+                label: if control == Control::A {
+                    format!("{label} {} W52-wrapped-end", "Long synthetic binding ".repeat(8))
+                } else { label.into() },
             }).collect(),
         };
 
-        for scale in [1.0, 1.25, 1.42, 1.5] {
+        for scale in [1.0, 1.15, 1.25, 1.42, 1.5] {
+            for width in [1120.0, 620.0] {
+                let ctx = egui::Context::default();
+                ui::install_fonts(&ctx);
+                ctx.data_mut(|d| {
+                    d.insert_temp(
+                        Id::unique("aurora_active_skin"),
+                        crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode,
+                    );
+                });
+                let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 2400.0));
+                let diagram = Rect::from_min_size(pos2(20.0, 20.0), vec2(width, 350.0));
+                let frame = |clip: Rect, show_diagram: bool, group: Option<&DocumentGroup>| {
+                    let mut witness = None;
+                    let mut output = ctx.run_ui(
+                        egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                        |ui| {
+                            ui.set_clip_rect(ui.clip_rect().intersect(clip));
+                            if show_diagram {
+                                paint_handheld_diagram(ui, diagram, scale, group);
+                            }
+                            witness = crate::shell::painted_controller_notice_row(ui.ctx());
+                        },
+                    );
+                    output.textures_delta.clear();
+                    (witness, std::mem::take(&mut output.shapes))
+                };
+                let (witness, shapes) = frame(screen, true, Some(&group));
+                let label = |needle: &str| {
+                    shapes.iter().find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(text) if text.galley.text().contains(needle) => {
+                            let bounds = text.galley.rect.translate(text.pos.to_vec2()).intersect(shape.clip_rect);
+                            bounds.is_positive().then_some(bounds)
+                        }
+                        _ => None,
+                    }).expect("the actual painter must draw the visible synthetic label")
+                };
+                let x = label("W52-x-label");
+                let y = label("W52-y-label");
+                let a = label("W52-a-label");
+                let b = label("W52-b-label");
+                let painted = witness.expect("visible callouts publish same-pass paint");
+                for caption in [
+                    t!("Face Buttons"), t!("D-Pad"), t!("Left Stick"),
+                    t!("Right Stick"), t!("Gyro"), t!("Left Trackpad"), t!("Right Trackpad"),
+                    "W52-a-label", "W52-wrapped-end", "W52-b-label", "W52-x-label", "W52-y-label",
+                    "W52-neighbour-side", "W52-neighbour-stick", "W52-neighbour-gyro",
+                ] {
+                    assert!(painted.expand(0.5).contains_rect(label(caption)),
+                            "unprotected visible callout {caption}, {scale} / {width}");
+                }
+                // The long binding actually wraps. A toast covering A or the
+                // upper fragment of B (uiw47) cannot pass the collision test.
+                assert!(a.height() > 16.0 * scale && painted.intersects(a) && painted.intersects(b));
+                assert!(painted.left() < a.left(), "the left key/callout ink is protected too");
+                let partial_clip = Rect::from_min_max(screen.min, pos2(screen.right(), x.center().y));
+                let partial = frame(partial_clip, true, Some(&group)).0
+                    .expect("the visible fragment of X still matters");
+                assert!(partial_clip.contains_rect(partial) && partial.intersects(x) && !partial.intersects(y));
+                assert!((partial.bottom() - partial_clip.bottom()).abs() < 0.01);
+                let hidden = Rect::from_min_max(screen.min, pos2(screen.right(), painted.top() - 1.0));
+                assert!(frame(hidden, true, Some(&group)).0.is_none(), "offscreen paint is not a reservation");
+
+                let (unknown, unknown_shapes) = frame(screen, true, None);
+                let unknown = unknown.expect("unresolved callouts still paint");
+                let mut unknown_count = 0;
+                let mut face_heading = false;
+                for shape in &unknown_shapes {
+                    if let egui::Shape::Text(text) = &shape.shape {
+                        if text.galley.text() == t!("Unknown") || text.galley.text() == t!("Face Buttons") {
+                            let bounds = text.galley.rect.translate(text.pos.to_vec2()).intersect(shape.clip_rect);
+                            if bounds.is_positive() {
+                                assert!(unknown.expand(0.5).contains_rect(bounds));
+                                unknown_count += usize::from(text.galley.text() == t!("Unknown"));
+                                face_heading |= text.galley.text() == t!("Face Buttons");
+                            }
+                        }
+                    }
+                }
+                assert!(unknown_count >= 4 && face_heading);
+                assert!(frame(screen, false, None).0.is_none(), "another pass without the page must be clear");
+            }
+        }
+    }
+
+    #[test]
+    fn w52_view_only_toast_protects_scrolled_binding_descriptions_and_back_retires() {
+        let doc = LayoutDocument::parse(W26_LAYOUT).unwrap();
+        let cfg = ViewConfig {
+            radial_menu: ViewMenu { enabled: true,
+                slots: vec!["W52 measured long radial binding description".into()] },
+            touch_menu: ViewMenu::default(),
+        };
+        let scope = visit();
+        let choice = BindingChoice::Auto;
+        let snapshot = ViewLayoutSnapshot::from_resolved_snapshot(
+            scope, "Fixture", &choice, Some(&doc), None, None, Some(&cfg), "en",
+        ).unwrap();
+        for scale in [1.15, 1.5] {
             let ctx = egui::Context::default();
             ui::install_fonts(&ctx);
             ctx.data_mut(|d| {
-                d.insert_temp(
-                    Id::unique("aurora_active_skin"),
-                    crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode,
-                );
+                d.insert_temp(Id::unique("aurora_active_skin"),
+                    crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode);
             });
-            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 1600.0));
-            let diagram = Rect::from_min_size(pos2(20.0, 20.0), vec2(1120.0, 350.0));
-            let frame = |clip: Rect, show_diagram: bool| {
-                let mut witness = None;
-                let mut output = ctx.run_ui(
-                    egui::RawInput { screen_rect: Some(screen), ..Default::default() },
-                    |ui| {
-                        ui.set_clip_rect(ui.clip_rect().intersect(clip));
-                        if show_diagram {
-                            paint_handheld_diagram(ui, diagram, scale, Some(&group));
-                        }
-                        witness = crate::shell::painted_controller_notice_row(ui.ctx());
-                    },
-                );
-                output.textures_delta.clear();
-                (witness, std::mem::take(&mut output.shapes))
-            };
-            let (witness, shapes) = frame(screen, true);
-            let label = |needle: &str| {
-                shapes.iter().find_map(|shape| match &shape.shape {
-                    egui::Shape::Text(text) if text.galley.text().contains(needle) => {
-                        Some(text.galley.rect.translate(text.pos.to_vec2()).intersect(shape.clip_rect))
-                    }
-                    _ => None,
-                }).expect("the actual Face Buttons painter must draw the synthetic label")
-            };
-            let b = label("W52-b-label");
-            let x = label("W52-x-label");
-            let y = label("W52-y-label");
-            let painted = witness.expect("visible X/Y must publish same-pass paint");
-            assert!(painted.expand(0.5).contains_rect(x) && painted.expand(0.5).contains_rect(y));
-            assert!(!painted.intersects(b) && painted.right() <= x.right().max(y.right()) + 0.5);
-
-            let partial_clip = Rect::from_min_max(screen.min, pos2(screen.right(), x.center().y));
-            let partial = frame(partial_clip, true).0.expect("the visible fragment of X still matters");
-            assert!(partial_clip.contains_rect(partial) && partial.intersects(x) && !partial.intersects(y));
-            assert!((partial.bottom() - partial_clip.bottom()).abs() < 0.01);
-
-            let hidden = Rect::from_min_max(screen.min, pos2(screen.right(), painted.top() - 1.0));
-            assert!(frame(hidden, true).0.is_none(), "offscreen geometry is not a reservation");
-            assert!(frame(screen, true).0.is_some());
-            assert!(frame(screen, false).0.is_none(), "another pass without the page must be clear");
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 2400.0));
+            let mut focus = Focus::default();
+            let mut witness = None;
+            let mut output = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), ..Default::default()
+            }, |ui| {
+                focus.begin(ui, None, false);
+                assert_eq!(draw_selected(ui, &mut focus, 20.0, 0.0, 860.0, scale,
+                    scope, &snapshot, &choice, ViewSelection::default(), false, true).1, None);
+                witness = crate::shell::painted_controller_notice_row(ui.ctx());
+            });
+            output.textures_delta.clear();
+            let binding = output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text().contains("W52 measured long radial binding description") =>
+                    Some(text.galley.rect.translate(text.pos.to_vec2()).intersect(shape.clip_rect)),
+                _ => None,
+            }).expect("measured saved description must paint");
+            assert!(binding.is_positive() && witness.unwrap().expand(0.5).contains_rect(binding));
+            // Simulate the viewport after scrolling: only the middle of this
+            // description is visible, not the earlier diagram or heading.
+            let scroll_clip = Rect::from_min_max(pos2(screen.left(), binding.top() + 1.0),
+                pos2(screen.right(), binding.center().y));
+            assert!(scroll_clip.is_positive());
+            let mut clipped_witness = None;
+            let mut clipped = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), ..Default::default()
+            }, |ui| {
+                ui.set_clip_rect(ui.clip_rect().intersect(scroll_clip));
+                focus.begin(ui, None, false);
+                assert_eq!(draw_selected(ui, &mut focus, 20.0, 0.0, 860.0, scale,
+                    scope, &snapshot, &choice, ViewSelection::default(), false, true).1, None);
+                clipped_witness = crate::shell::painted_controller_notice_row(ui.ctx());
+            });
+            clipped.textures_delta.clear();
+            let footprint = clipped_witness.expect("the visible description fragment is protected");
+            assert!(scroll_clip.contains_rect(footprint)
+                && footprint.expand(0.5).contains_rect(binding.intersect(scroll_clip)));
+            let mut leave = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), ..Default::default()
+            }, |ui| {
+                assert_eq!(draw_selected(ui, &mut focus, 20.0, 0.0, 860.0, scale,
+                    scope, &snapshot, &choice, ViewSelection::default(), true, true).1,
+                    Some(ViewLayoutIntent::Back));
+                assert!(crate::shell::painted_controller_notice_row(ui.ctx()).is_none());
+            });
+            leave.textures_delta.clear();
         }
     }
 
