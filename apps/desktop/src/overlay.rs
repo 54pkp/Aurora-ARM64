@@ -2117,6 +2117,107 @@ fn plan_manual_action_toggle(
     }
 }
 
+/// A successful read belongs to one account, game and launch, never merely a
+/// visible panel. A failed read is a known, non-editable state, not an empty doc.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct OverlayNotesScope {
+    owner: u64,
+    app: AppId,
+    launch: Instant,
+}
+
+impl OverlayNotesScope {
+    fn current(owner: u64, game: Option<(AppId, Instant)>) -> Option<Self> {
+        let (app, launch) = game?;
+        (owner != 0 && app != 0).then_some(Self { owner, app, launch })
+    }
+}
+
+#[derive(Default)]
+struct OverlayNotes {
+    scope: Option<OverlayNotesScope>,
+    doc: Option<local::notes::GameNotes>,
+    text: String,
+    status: Option<(String, bool)>,
+    dirty: Option<Instant>,
+    retry: Option<OverlayNotesScope>,
+}
+
+impl OverlayNotes {
+    fn ready(&self, current: Option<OverlayNotesScope>) -> bool {
+        current.is_some_and(|scope| {
+            self.scope == Some(scope)
+                && self.doc.as_ref().is_some_and(|doc| {
+                    doc.steam_id == scope.owner && doc.app_id == scope.app
+                })
+        })
+    }
+
+    fn request_retry(&mut self) {
+        if self.doc.is_none() {
+            // An old button or row only grants a retry of the failed read it
+            // represented. A new account/game/launch cannot inherit this ticket.
+            self.retry = self.scope;
+        }
+    }
+
+    /// Runs only when the real Notes panel is visible. Failed reads are cached
+    /// as failures until a fresh Retry or Notes selection, not every frame.
+    /// Returns true when editor focus/undo identity must be retired.
+    fn sync_with(
+        &mut self,
+        current: Option<OverlayNotesScope>,
+        active: bool,
+        read: impl FnOnce(OverlayNotesScope) -> local::notes::Result<(local::notes::GameNotes, String)>,
+    ) -> bool {
+        let retired = self.scope.is_some() && self.scope != current;
+        if retired {
+            *self = Self::default();
+        }
+        let retry = self.retry.take();
+        let Some(scope) = current.filter(|_| active) else { return retired };
+        if self.scope == Some(scope) && (self.ready(current) || retry != Some(scope)) {
+            return retired;
+        }
+        // A genuine empty file is Ok with the store's own draft witness.
+        // Never manufacture a detached document from an error.
+        *self = Self { scope: Some(scope), ..Self::default() };
+        match read(scope) {
+            Ok((doc, text)) if doc.steam_id == scope.owner && doc.app_id == scope.app => {
+                self.doc = Some(doc);
+                self.text = text;
+            }
+            Ok(_) => tracing::warn!("local notes read returned a mismatched identity"),
+            Err(err) => tracing::warn!("failed to load local notes for app {}: {err}", scope.app),
+        }
+        true
+    }
+
+    fn mark_edited(&mut self, current: Option<OverlayNotesScope>, now: Instant) {
+        if self.ready(current) {
+            self.dirty = Some(now);
+            self.status = None;
+        }
+    }
+
+    fn flush_with(
+        &mut self,
+        save: impl FnOnce(&mut local::notes::GameNotes, &str) -> local::notes::Result<()>,
+    ) {
+        if self.dirty.take().is_none() || !self.ready(self.scope) {
+            return;
+        }
+        let Some(doc) = self.doc.as_mut() else { return };
+        match save(doc, &self.text) {
+            Ok(()) => self.status = Some((t!("Saved to local notes").into(), false)),
+            Err(err) => {
+                tracing::warn!("failed to save local notes for app {}: {err}", doc.app_id);
+                self.status = Some((t!("Failed to save notes").into(), true));
+            }
+        }
+    }
+}
+
 pub struct Overlay {
     pub open: bool,
     /// Keep the panels open while the standalone window is hidden on Alt+Tab.
@@ -2138,7 +2239,7 @@ pub struct Overlay {
     chat_with: Option<crate::builtin::group_chat::ChatTarget>,
     group_ui: crate::builtin::group_chat::GroupUiState,
     input: crate::builtin::community::ChatInputs<model::SteamId>,
-    notes: String,
+    notes: OverlayNotes,
     search: String,
     show_offline: bool,
     panels: session_isolation::PanelScope,
@@ -2222,18 +2323,9 @@ pub struct Overlay {
     /// Cross-thread queue of Odin overlay/drawer actions received via Sway IPC.
     #[cfg(target_os = "linux")]
     sway_odin_presses: Arc<std::sync::Mutex<Vec<crate::bigpicture::input::Press>>>,
-    /// App ID whose notes are currently loaded, and debounce timestamp for saving.
-    notes_app: Option<AppId>,
-    /// Account SteamID64 whose notes are currently loaded (0 when no account is active).
-    notes_steam_id: u64,
-    /// Backing `GameNotes` document from `local::notes::NotesStore` for `(notes_steam_id, notes_app)`.
-    notes_doc: Option<local::notes::GameNotes>,
-    /// Localized status feedback for the notes editor (`Some((message, is_error))`).
-    notes_status: Option<(String, bool)>,
     // Notes and pasted links share game/account boundaries. TextEdit keeps
     // focus and undo state separately from the cleared backing strings.
     editor_epoch: u64,
-    notes_dirty: Option<Instant>,
     /// Whether Aurora's live controller layout bridge is active for the running game.
     /// Last layout source confirmed applied by the game bridge.
     controller_bridge: ControllerBridgeStatus,
@@ -2324,7 +2416,7 @@ impl Overlay {
             chat_with: None,
             group_ui: Default::default(),
             input: Default::default(),
-            notes: String::new(),
+            notes: OverlayNotes::default(),
             search: String::new(),
             show_offline: false,
             panels: session_isolation::PanelScope::new(),
@@ -2377,12 +2469,7 @@ impl Overlay {
             sway_retired: Default::default(),
             #[cfg(target_os = "linux")]
             sway_odin_presses: Arc::new(std::sync::Mutex::new(Vec::new())),
-            notes_app: None,
-            notes_steam_id: 0,
-            notes_doc: None,
-            notes_status: None,
             editor_epoch: 0,
-            notes_dirty: None,
             controller_bridge: ControllerBridgeStatus::default(),
             timer: OverlayTimerState::new(),
             guide_bookmarks: GuideBookmarkStore::load_default(),
@@ -2567,12 +2654,7 @@ impl Overlay {
         self.shot_pressed.store(false, Ordering::Relaxed);
         self.last_toast_sig.clear();
         self.last_achievement_visible = false;
-        self.notes_app = None;
-        self.notes_steam_id = 0;
-        self.notes_doc = None;
-        self.notes_status = None;
-        self.notes_dirty = None;
-        self.notes.clear();
+        self.notes = OverlayNotes::default();
         // A matching route may have arrived just before GameStarted. Do not
         // carry another game's route or receipt into this game.
         self.controller_bridge.begin_game(app_id);
@@ -2708,12 +2790,7 @@ impl Overlay {
         self.retire_game_tools();
         self.chat_with = None;
         self.group_ui = Default::default();
-        self.notes_app = None;
-        self.notes_steam_id = 0;
-        self.notes_doc = None;
-        self.notes_status = None;
-        self.notes_dirty = None;
-        self.notes.clear();
+        self.notes = OverlayNotes::default();
         self.show_chord_sheet = false;
         self.steam_drawer_focus = crate::bigpicture::steam_skin_overlay::OverlayFocusTarget::ResumeGame;
         self.controller_bridge = ControllerBridgeStatus::default();
@@ -2753,70 +2830,25 @@ impl Overlay {
         self.achievement_notifications.enqueue_stored(app_id, achievements);
     }
 
-    fn ensure_notes_loaded(&mut self, steam_id: u64, app_id: AppId) {
-        if app_id == 0 || steam_id == 0 {
-            if self.notes_app.is_some() || self.notes_steam_id != 0 || self.notes_doc.is_some() {
-                self.flush_notes();
-                self.notes_app = None;
-                self.notes_steam_id = 0;
-                self.notes_doc = None;
-                self.notes_status = None;
-                self.notes_dirty = None;
-                self.notes.clear();
-                self.editor_epoch = self.editor_epoch.wrapping_add(1);
-            }
-            return;
+    fn ensure_notes_loaded(&mut self, current: Option<OverlayNotesScope>, active: bool) {
+        // Retain the existing scoped flush-before-retirement contract for a
+        // valid old draft. An error has no document and can never save.
+        if self.notes.scope.is_some() && self.notes.scope != current {
+            self.flush_notes();
         }
-        if self.notes_app == Some(app_id)
-            && self.notes_steam_id == steam_id
-            && self.notes_doc.is_some()
-        {
-            return;
-        }
-        self.flush_notes();
-        self.editor_epoch = self.editor_epoch.wrapping_add(1);
-        self.notes_app = Some(app_id);
-        self.notes_steam_id = steam_id;
-        self.notes_dirty = None;
-        self.notes_status = None;
-        match local::notes::NotesStore::default_store()
-            .and_then(|store| load_notes_from_store(&store, steam_id, app_id))
-        {
-            Ok((doc, text)) => {
-                self.notes_doc = Some(doc);
-                self.notes = text;
-            }
-            Err(err) => {
-                tracing::warn!("failed to load local notes for app {app_id}: {err}");
-                self.notes_doc = Some(local::notes::GameNotes::empty(steam_id, app_id));
-                self.notes.clear();
-            }
+        if self.notes.sync_with(current, active, |scope| {
+            local::notes::NotesStore::default_store()
+                .and_then(|store| load_notes_from_store(&store, scope.owner, scope.app))
+        }) {
+            self.editor_epoch = self.editor_epoch.wrapping_add(1);
         }
     }
 
     fn flush_notes(&mut self) {
-        if self.notes_dirty.take().is_none() {
-            return;
-        }
-        let Some(app_id) = self.notes_app else { return };
-        if self.notes_steam_id == 0 {
-            return;
-        }
-        let steam_id = self.notes_steam_id;
-        let doc = self
-            .notes_doc
-            .get_or_insert_with(|| local::notes::GameNotes::empty(steam_id, app_id));
-        match local::notes::NotesStore::default_store()
-            .and_then(|store| save_notes_to_store(&store, doc, &self.notes))
-        {
-            Ok(()) => {
-                self.notes_status = Some((t!("Saved to local notes").into(), false));
-            }
-            Err(err) => {
-                tracing::warn!("failed to save local notes for app {app_id}: {err}");
-                self.notes_status = Some((t!("Failed to save notes").into(), true));
-            }
-        }
+        self.notes.flush_with(|doc, text| {
+            local::notes::NotesStore::default_store()
+                .and_then(|store| save_notes_to_store(&store, doc, text))
+        });
     }
 
     fn take_hotkey(&self) -> bool {
@@ -2967,10 +2999,16 @@ impl Overlay {
     }
 
     fn show_panel(&mut self, win: Win) {
+        if win == Win::Notes {
+            self.notes.request_retry();
+        }
         self.panels.show_panel(win);
     }
 
     fn close_panel(&mut self, win: Win) {
+        if win == Win::Notes {
+            self.notes.retry = None;
+        }
         self.panels.close_panel(win);
     }
 
@@ -3351,12 +3389,7 @@ impl Overlay {
         self.last_achievement_visible = false;
         // Preserve the running game, hotkeys, and controller routing while isolating
         // per-account notes and overlay panel state.
-        self.notes_app = None;
-        self.notes_steam_id = 0;
-        self.notes_doc = None;
-        self.notes_status = None;
-        self.notes_dirty = None;
-        self.notes.clear();
+        self.notes = OverlayNotes::default();
         self.show_chord_sheet = false;
         self.steam_drawer_focus = crate::bigpicture::steam_skin_overlay::OverlayFocusTarget::ResumeGame;
         self.chat_with = None;
@@ -5262,7 +5295,7 @@ pub fn logic(app: &mut SteamApp, ctx: &egui::Context) {
     #[cfg(target_os = "linux")]
     app.overlay.ensure_sway_ipc_listener(ctx, &app._rt);
     // A closed/suspended overlay may never draw another content frame.
-    if app.overlay.notes_dirty.is_some() && (!app.overlay.is_visible() || !app.overlay.win(Win::Notes).open) {
+    if app.overlay.notes.dirty.is_some() && (!app.overlay.is_visible() || !app.overlay.win(Win::Notes).open) {
         app.overlay.flush_notes();
     }
     let links = std::mem::take(&mut app.overlay.pending_steam_links);
@@ -6094,7 +6127,7 @@ fn content(
     if active && ctx.embed_viewports() {
         software_cursor(&ctx);
     }
-    if app.overlay.notes_dirty.is_some_and(|at| at.elapsed() >= std::time::Duration::from_secs(1)) {
+    if app.overlay.notes.dirty.is_some_and(|at| at.elapsed() >= std::time::Duration::from_secs(1)) {
         app.overlay.flush_notes();
     }
     let mut links = Vec::new();
@@ -6252,6 +6285,13 @@ fn top_strip(app: &mut SteamApp, ui: &mut Ui, t: &Theme, steam_skin: bool) {
         if strip_button(m, t, icon, label, on, badge, cell).clicked() {
             let s = app.overlay.win_mut(win);
             s.open = !s.open;
+            if win == Win::Notes {
+                if on {
+                    app.overlay.notes.retry = None;
+                } else {
+                    app.overlay.notes.request_retry();
+                }
+            }
         }
     };
     if game.is_some() {
@@ -7455,34 +7495,54 @@ fn save_notes_to_store(
 }
 
 fn notes_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme) {
+    let current = OverlayNotesScope::current(app.state.steam_id, app.overlay.game);
+    // Retire old ownership even while the panel is closed. The actual new
+    // read is deferred to its foreground panel, never a hidden-frame load.
+    if app.overlay.notes.scope.is_some() && app.overlay.notes.scope != current {
+        app.overlay.ensure_notes_loaded(current, false);
+    }
     let Some((id, _)) = app.overlay.game else { return };
-    app.overlay.ensure_notes_loaded(app.state.steam_id, id);
     let screen = ctx.content_rect();
     let pos = pos2(520.0, (screen.bottom() - 460.0).max(STRIP + 80.0));
     ov_window(app, ctx, t, Win::Notes, &t!("Notes"), pos, vec2(360.0, 420.0), |app, ui| {
-        if let Some((status, is_err)) = &app.overlay.notes_status {
+        let active = app.overlay.is_visible() && ui.is_enabled();
+        app.overlay.ensure_notes_loaded(current, active);
+        if !app.overlay.notes.ready(current) {
+            // No editable widget, empty-state claim, or autosave before a
+            // successful read. Failed foreground reads can be retried by
+            // touch/mouse or by reselecting Notes in the game drawer (A).
+            if current.is_none() || app.overlay.notes.scope != current {
+                ui.label(w::text(t!("Unavailable"), 12.0, t.text_dim));
+            } else {
+                ui.label(w::text(t!("Failed to load notes"), 12.0, t.danger));
+                if active && ui.button(t!("Retry")).clicked() {
+                    app.overlay.notes.request_retry();
+                    ui.ctx().request_repaint();
+                }
+            }
+            return;
+        }
+        if let Some((status, is_err)) = &app.overlay.notes.status {
             ui.label(w::text(status, 12.0, if *is_err { t.danger } else { t.play }));
-        } else if app.overlay.notes.trim().is_empty() {
+        } else if app.overlay.notes.text.trim().is_empty() {
             ui.label(w::text(t!("No notes for this game yet"), 12.0, t.text_dim));
         } else {
             ui.label(w::text(t!("Jot things down while you play. Saved automatically for this game."), 12.0, t.text_dim));
         }
         ui.add_space(6.0);
         let size = ui.available_size();
-        let active = app.overlay.is_visible();
         let editor = egui::Id::unique(("overlay-notes", app.state.steam_id, id, app.overlay.editor_epoch));
         if !active {
             ui.memory_mut(|m| m.surrender_focus(editor));
         }
-        let edit = egui::TextEdit::multiline(&mut app.overlay.notes)
+        let edit = egui::TextEdit::multiline(&mut app.overlay.notes.text)
             .id(editor)
             .interactive(active)
             .hint_text(t!("No notes for this game yet"))
             .font(w::font(14.0));
         let response = ui.add_sized(size, edit);
         if active && response.with_edit_menu().changed() {
-            app.overlay.notes_dirty = Some(Instant::now());
-            app.overlay.notes_status = None;
+            app.overlay.notes.mark_edited(current, Instant::now());
         }
     });
 }
@@ -9161,6 +9221,115 @@ mod overlay_page_tests {
         std::fs::write(&path, b"{not-json").unwrap();
         let recovered = GuideBookmarkStore::load_from_path(&path);
         assert!(recovered.for_app(570).is_empty());
+    }
+
+    fn synthetic_overlay_note_read(
+        scope: OverlayNotesScope,
+        text: &str,
+    ) -> local::notes::Result<(local::notes::GameNotes, String)> {
+        Ok((local::notes::GameNotes::empty(scope.owner, scope.app), text.into()))
+    }
+
+    #[test]
+    fn w52_overlay_notes_failed_read_is_not_empty_or_writable_until_explicit_retry() {
+        let now = Instant::now();
+        let current = OverlayNotesScope::current(101, Some((42, now)));
+        let mut notes = OverlayNotes::default();
+        assert!(notes.sync_with(current, true, |_| Err(local::notes::NotesError::UnavailableRoot)));
+        assert!(!notes.ready(current));
+        assert!(notes.doc.is_none());
+        assert!(notes.text.is_empty());
+        notes.mark_edited(current, now);
+        assert!(notes.dirty.is_none());
+        // Even a stale dirty flag cannot manufacture a backing document.
+        notes.dirty = Some(now);
+        notes.flush_with(|_, _| panic!("failed read must not save"));
+        assert!(notes.dirty.is_none());
+        assert!(!notes.sync_with(current, true, |_| panic!("no per-frame retry")));
+        notes.request_retry();
+        assert!(notes.sync_with(current, true, |scope| synthetic_overlay_note_read(scope, "preserved")));
+        assert!(notes.ready(current));
+        assert_eq!(notes.text, "preserved");
+        notes.mark_edited(current, now);
+        assert_eq!(notes.dirty, Some(now));
+        let mut saves = 0;
+        notes.flush_with(|doc, text| {
+            saves += 1;
+            assert_eq!((doc.steam_id, doc.app_id, text), (101, 42, "preserved"));
+            Ok(())
+        });
+        notes.request_retry();
+        assert!(!notes.sync_with(current, true, |_| panic!("ready draft must not re-read")));
+        notes.flush_with(|_, _| panic!("debounce flush is one-shot"));
+        assert_eq!(saves, 1);
+    }
+
+    #[test]
+    fn w52_overlay_notes_genuine_empty_is_editable_and_passive_does_not_read() {
+        let now = Instant::now();
+        let current = OverlayNotesScope::current(101, Some((42, now)));
+        let mut notes = OverlayNotes::default();
+        assert!(!notes.sync_with(current, false, |_| panic!("passive pane must not load")));
+        assert!(!notes.ready(current));
+        assert!(notes.sync_with(current, true, |scope| synthetic_overlay_note_read(scope, "")));
+        assert!(notes.ready(current));
+        assert!(notes.text.is_empty());
+        notes.mark_edited(current, now);
+        assert_eq!(notes.dirty, Some(now));
+    }
+
+    #[test]
+    fn w52_overlay_notes_old_retry_and_text_retire_on_account_game_and_launch_changes() {
+        let now = Instant::now();
+        let old = OverlayNotesScope::current(101, Some((42, now)));
+        for new in [
+            None,
+            OverlayNotesScope::current(102, Some((42, now))),
+            OverlayNotesScope::current(101, Some((43, now))),
+            OverlayNotesScope::current(101, Some((42, now + std::time::Duration::from_secs(1)))),
+        ] {
+            let mut notes = OverlayNotes::default();
+            notes.sync_with(old, true, |_| Err(local::notes::NotesError::UnavailableRoot));
+            notes.request_retry();
+            assert!(notes.sync_with(new, false, |_| panic!("retired retry must not read")));
+            assert!(!notes.ready(old));
+            assert!(notes.retry.is_none());
+            assert!(notes.doc.is_none());
+            assert!(notes.dirty.is_none());
+            if new.is_some() {
+                assert!(notes.sync_with(new, true, |scope| {
+                    assert_eq!(Some(scope), new);
+                    synthetic_overlay_note_read(scope, "new scope")
+                }));
+                assert_eq!(notes.text, "new scope");
+                assert!(notes.ready(new));
+                assert!(!notes.ready(old));
+                assert!(notes.sync_with(None, true, |_| panic!("no owner must not read")));
+                assert!(notes.text.is_empty());
+                assert!(notes.doc.is_none());
+                // Re-entry after loss is a fresh read, even to the same game.
+                assert!(notes.sync_with(old, true, |scope| synthetic_overlay_note_read(scope, "returned")));
+                assert_eq!(notes.text, "returned");
+            }
+        }
+    }
+
+    #[test]
+    fn w52_overlay_notes_wrong_owner_or_game_readback_is_not_admitted() {
+        let now = Instant::now();
+        let current = OverlayNotesScope::current(101, Some((42, now)));
+        let mut notes = OverlayNotes::default();
+        assert!(notes.sync_with(current, true, |scope| {
+            synthetic_overlay_note_read(OverlayNotesScope { owner: 102, ..scope }, "foreign")
+        }));
+        assert!(!notes.ready(current));
+        assert!(notes.text.is_empty());
+        notes.request_retry();
+        assert!(notes.sync_with(current, true, |scope| {
+            synthetic_overlay_note_read(OverlayNotesScope { app: 43, ..scope }, "foreign")
+        }));
+        assert!(!notes.ready(current));
+        assert!(notes.text.is_empty());
     }
 
     #[test]
