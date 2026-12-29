@@ -4991,6 +4991,7 @@ fn steam_power_confirmation_back_returns_to_original_row_without_changing_aurora
 fn integrated_confirmation_back_keeps_power_and_running_game_parents_separate() {
     let id = 440;
     let restart = PowerAction::Restart;
+    let ctx = egui::Context::default();
     let mut menu = Menu::new(0.0);
     menu.nav_sounds = false;
     for (origin, prompt, steam_skin, parent, row) in [
@@ -5003,6 +5004,29 @@ fn integrated_confirmation_back_keeps_power_and_running_game_parents_separate() 
         menu.open_action_view(prompt, steam_skin);
         assert_eq!(menu.focus.current, Some(menu_id("cancel")));
         assert!(menu.input(&[(Press::B, false)], 1.0) == Outcome::None);
+        assert_eq!(menu.view, parent);
+        assert_eq!(menu.focus.current, Some(row));
+        if parent == View::RunningGame(id) {
+            // A second edge in the same batch must not close the restored card.
+            assert!(menu.input(&[(Press::B, false)], 1.0) == Outcome::None);
+            assert_eq!(menu.view, parent);
+            assert_eq!(menu.focus.current, Some(row));
+        }
+
+        // The shared drawer consumes cancellation on the parent draw, before
+        // the next independent confirmation can own any input.
+        let cancelled = menu.take_frame_cancellation();
+        assert!(cancelled);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let (down, released) = ui.input(|i| (
+                i.pointer.primary_down(), i.pointer.button_released(egui::PointerButton::Primary),
+            ));
+            let blocked = menu.pointer_quarantined(down, released);
+            let (dir, press) = menu.take_navigation(!cancelled && !blocked);
+            assert!(dir.is_none() && !press);
+            menu.focus.begin_drawer(ui, dir, press, |_| false, true);
+        });
+        output.textures_delta.clear();
         assert_eq!(menu.view, parent);
         assert_eq!(menu.focus.current, Some(row));
     }
