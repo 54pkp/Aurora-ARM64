@@ -9,7 +9,7 @@
 use super::{BigPicture, Frame, Id, Rect, Ui, pos2, vec2, steam_views_scale};
 use crate::bigpicture::steam_ui::primitives::sp_row_action;
 use crate::bigpicture::steam_skin::SpPalette;
-use crate::bigpicture::focus::Place;
+use crate::bigpicture::focus::{Focus, Place};
 use crate::bigpicture::{Page, steam_ui::VoiceRoute};
 use crate::bigpicture::paint;
 use i18n::t;
@@ -1293,6 +1293,23 @@ impl MemberGainLayout {
     }
 }
 
+// Register only the existing logical focus while an exact operation is inert.
+// The disabled child cannot consume pointer input, and this branch never
+// records a VoiceGate paint/contact witness that could authorize a later retry.
+fn keep_voice_readout_focus(focus: &mut Focus, ui: &mut Ui, id: Id, rect: Rect, clip: Rect) -> bool {
+    if focus.current != Some(id) || !ui.is_enabled() || !ui.is_visible() {
+        return false;
+    }
+    let mut readout = ui.new_child(egui::UiBuilder::new().id_salt(("voice-readout", id)).max_rect(rect));
+    readout.disable();
+    readout.set_clip_rect(clip.intersect(ui.clip_rect()));
+    focus.item(&readout, id, rect, clip, Place::Page).focused
+}
+
+fn leave_row_id(scope: VoiceCallScope, visit: u64) -> Id {
+    voice_id((scope, visit, "leave"))
+}
+
 struct Panel {
     left: f32,
     width: f32,
@@ -1412,13 +1429,22 @@ impl Panel {
         ui.painter().with_clip_rect(self.clip).galley(pos2(self.left, y), galley, color);
     }
 
-    fn card(&mut self, bp: &mut BigPicture, ui: &Ui, id: Id, title: &str,
+    fn card(&mut self, bp: &mut BigPicture, ui: &mut Ui, id: Id, title: &str,
         detail: Option<&str>, value: Option<&str>, danger: bool, enabled: bool) -> bool {
+        self.card_with_readout_focus(bp, ui, id, title, detail, value, danger, enabled, false)
+    }
+
+    fn card_with_readout_focus(&mut self, bp: &mut BigPicture, ui: &mut Ui, id: Id, title: &str,
+        detail: Option<&str>, value: Option<&str>, danger: bool, enabled: bool,
+        retain_current: bool) -> bool {
         let text = VoiceCardLayout::new(ui, self.width, self.clip.height(), self.scale, title, detail, value);
         let rect = Rect::from_min_size(pos2(self.left, self.y), vec2(self.width, text.height));
         self.y += text.height + 5.0 * self.scale;
-        if !enabled || !ui.is_enabled() || self.input_blocked || rect.width() < paint::MIN_HIT_TARGET_PX {
-            text.paint(ui, rect, self.clip, false, false, danger);
+        let fits = rect.width() >= paint::MIN_HIT_TARGET_PX;
+        if !enabled || !ui.is_enabled() || self.input_blocked || !fits {
+            let focused = retain_current && fits
+                && keep_voice_readout_focus(&mut bp.focus, ui, id, action_hit_rect(rect), self.clip);
+            text.paint(ui, rect, self.clip, false, focused, danger);
             return false;
         }
 
@@ -2144,13 +2170,19 @@ fn render_call_safety(bp: &mut BigPicture, ui: &Ui, f: &Frame, panel: &mut Panel
     let keyboard_open = ui.ctx().memory(|memory| memory.areas().is_visible(&keyboard));
     let enabled = controls.session == Some(scope.session) && controls.pending.is_none()
         && controls.intent.is_none() && !keyboard_open && !ui.ctx().will_discard();
-    let leave_id = voice_id((scope, "leave"));
+    let leave_id = leave_row_id(scope, controls.visit);
     let leaving = controls.requests.leaving.filter(|(call, _)| *call == scope);
+    let rejected = controls.requests.leave_rejected == Some(scope);
     let leave_label = leaving.map(|(_, since)| request_label(f.now, since));
-    if panel.card(bp, ui, leave_id, t!("Leave voice chat"), None, leave_label, true, enabled && leaving.is_none()) {
+    // A receipt transition still fences every activation for the current
+    // frame. Keep the current Leave position through waiting and that fence;
+    // another visit or call generation cannot adopt it.
+    let retain_current = enabled && controls.device_picker.is_none() && (leaving.is_some() || rejected);
+    if panel.card_with_readout_focus(bp, ui, leave_id, t!("Leave voice chat"), None, leave_label,
+        true, enabled && leaving.is_none(), retain_current) {
         controls.choose(Intent::Scoped(scope, VoiceOp::Leave));
     }
-    if controls.requests.leave_rejected == Some(scope) {
+    if rejected {
         panel.text(ui, t!("Voice request rejected. Check the current session and retry."), false);
     }
     if let Some(label) = leave_label {
@@ -2438,7 +2470,7 @@ fn device_route_feedback<'a>(state: &State, session: VoiceSessionScope, input: b
     DeviceRouteFeedback { status, selection, selection_available, problem, receipt }
 }
 
-fn device_row(bp: &mut BigPicture, ui: &Ui, panel: &mut Panel, controls: &mut Controls,
+fn device_row(bp: &mut BigPicture, ui: &mut Ui, panel: &mut Panel, controls: &mut Controls,
     state: &State, input: bool, list: &[AudioDevice], enabled: bool) {
     let Some(session) = controls.session else { return };
     let options = devices(list);
@@ -4831,6 +4863,42 @@ mod tests {
         assert!(requests.reconcile(&state));
         assert!(requests.ordinary_ready());
         assert!(route(&state, session, Intent::Confirmed(Confirm::JoinRoom(other)), |_| true).is_none());
+    }
+
+    #[test]
+    fn w52_voice_pending_leave_preserves_current_focus_but_never_arms_retry() {
+        let ctx = egui::Context::default();
+        let call = scope(7, 3, 9);
+        let leave = leave_row_id(call, 11);
+        let other_visit = leave_row_id(call, 12);
+        let replacement = leave_row_id(VoiceCallScope { generation: 10, ..call }, 11);
+        let fallback = Id::new("voice-fallback");
+        let mut focus = Focus::default();
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            focus.begin(ui, None, true);
+            focus.current = Some(leave);
+            let rect = Rect::from_min_size(ui.min_rect().min, vec2(260.0, 70.0));
+            let clip = ui.clip_rect();
+            let _ = focus.item(ui, fallback, rect.translate(vec2(0.0, 74.0)), clip, Place::Page);
+            assert!(!keep_voice_readout_focus(&mut focus, ui, replacement, rect, clip));
+            assert!(!keep_voice_readout_focus(&mut focus, ui, other_visit, rect, clip));
+            assert!(!focus.exists(replacement) && !focus.exists(other_visit));
+            assert!(keep_voice_readout_focus(&mut focus, ui, leave, rect, clip));
+            assert!(focus.exists(leave));
+            assert!(!focus.end(&[fallback], fallback));
+            assert_eq!(focus.current, Some(leave));
+            assert!(!focus.controller_press_on(leave));
+        });
+
+        let surface = VoiceSurface { visit: 11, call: Some(call), ..w26_surface() };
+        let waiting = VoiceGate::new(None, surface, 20, true, false);
+        // The readout registered navigation only, not a press/release proof.
+        let mut receipt = VoiceGate::new(Some(waiting.next), surface, 21, true, false);
+        let proof = receipt.observe(leave, w26_paint(), &[], false);
+        assert!(!receipt.permit(&proof, false, false));
+        let mut settled = VoiceGate::new(Some(receipt.next), surface, 22, true, false);
+        let proof = settled.observe(leave, w26_paint(), &[], false);
+        assert!(settled.permit(&proof, false, false));
     }
 
     #[test]
