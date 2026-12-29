@@ -16,6 +16,115 @@ const IMAGE_PREVIEW_FPS: f32 = 24.0;
 struct ChatLightbox {
     url: String,
     label: Option<String>,
+    group: Option<GroupMediaWitness>,
+}
+
+/// A private room's preview admission is tied to the actually painted view.
+/// Do not put owner, room or message data in egui's Debug ID cache.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct GroupPreviewScope {
+    pub owner: u64,
+    pub login: u64,
+    pub group: u64,
+    pub room: u64,
+    pub viewport: egui::ViewportId,
+}
+
+impl std::fmt::Debug for GroupPreviewScope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("GroupPreviewScope(REDACTED)")
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) struct GroupPreviewVisit {
+    scope: GroupPreviewScope,
+    generation: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GroupMediaWitness {
+    visit: GroupPreviewVisit,
+    message: egui::Id,
+}
+
+#[derive(Clone, Default)]
+struct GroupPreviewState {
+    visit: Option<GroupPreviewVisit>,
+    generation: u64,
+    paint: Option<(u64, u64)>,
+    presented: HashSet<(egui::Id, String)>,
+    revealed: HashSet<(egui::Id, String)>,
+}
+
+impl GroupPreviewState {
+    fn observe(&mut self, scope: Option<GroupPreviewScope>, frame: u64, pass: u64) -> Option<GroupPreviewVisit> {
+        let continuous = self.paint.is_some_and(|(old, _)| old == frame || old.checked_add(1) == Some(frame));
+        if scope.is_none() || !continuous || self.visit.map(|v| v.scope) != scope {
+            self.presented.clear();
+            self.revealed.clear();
+            self.visit = None;
+            if let Some(scope) = scope && let Some(generation) = self.generation.checked_add(1) {
+                self.generation = generation;
+                self.visit = Some(GroupPreviewVisit { scope, generation });
+            }
+        }
+        if self.paint != Some((frame, pass)) { self.presented.clear(); }
+        self.paint = Some((frame, pass));
+        self.visit
+    }
+
+    fn current(&self, witness: GroupMediaWitness, paint: (u64, u64), url: &str) -> bool {
+        self.visit == Some(witness.visit) && self.paint == Some(paint)
+            && self.presented.contains(&(witness.message, url.to_owned()))
+    }
+}
+
+fn group_preview_key(viewport: egui::ViewportId) -> egui::Id {
+    egui::Id::unique(("group-chat-preview", viewport))
+}
+
+fn preview_paint(ctx: &egui::Context) -> (u64, u64) {
+    (ctx.cumulative_frame_nr(), ctx.cumulative_pass_nr())
+}
+
+pub(super) fn observe_group_preview(ctx: &egui::Context, scope: Option<GroupPreviewScope>) -> Option<GroupPreviewVisit> {
+    let viewport = ctx.viewport_id();
+    let key = group_preview_key(viewport);
+    let (frame, pass) = preview_paint(ctx);
+    let scope = scope.filter(|s| s.viewport == viewport && s.owner != 0 && s.login != 0
+        && s.group != 0 && s.room != 0);
+    ctx.data_mut(|d| {
+        d.get_temp_mut_or_default::<GroupPreviewState>(key).observe(scope, frame, pass)
+    })
+}
+
+fn present_group_image(ctx: &egui::Context, witness: GroupMediaWitness, url: &str) -> bool {
+    let key = group_preview_key(ctx.viewport_id());
+    let paint = preview_paint(ctx);
+    ctx.data_mut(|d| {
+        let state = d.get_temp_mut_or_default::<GroupPreviewState>(key);
+        if state.visit != Some(witness.visit) || state.paint != Some(paint) { return false; }
+        state.presented.insert((witness.message, url.to_owned()));
+        state.revealed.contains(&(witness.message, url.to_owned()))
+    })
+}
+
+fn group_image_current(ctx: &egui::Context, witness: GroupMediaWitness, url: &str) -> bool {
+    let key = group_preview_key(ctx.viewport_id());
+    let paint = preview_paint(ctx);
+    ctx.data_mut(|d| d.get_temp_mut_or_default::<GroupPreviewState>(key).current(witness, paint, url))
+}
+
+fn reveal_group_image(ctx: &egui::Context, witness: GroupMediaWitness, url: &str) {
+    let key = group_preview_key(ctx.viewport_id());
+    let paint = preview_paint(ctx);
+    ctx.data_mut(|d| {
+        let state = d.get_temp_mut_or_default::<GroupPreviewState>(key);
+        if state.current(witness, paint, url) {
+            state.revealed.insert((witness.message, url.to_owned()));
+        }
+    });
 }
 
 // egui records Debug representations of ID inputs in debug builds.
@@ -56,6 +165,7 @@ pub(crate) fn clear_account_ui(ctx: &egui::Context) {
     ctx.data_mut(|data| {
         // The main and detached Friends windows share an egui context.
         data.remove_by_type::<Option<ChatLightbox>>();
+        data.remove_by_type::<GroupPreviewState>();
         data.remove::<HashSet<String>>(revealed_id());
         data.remove_by_type::<super::group_chat::PendingInvite>();
         // Attachments and pickers have one temporary key per scope and recipient.
@@ -213,7 +323,14 @@ pub fn collect_urls(text: &str, media: &[ChatMedia]) -> Vec<String> {
 
 fn open_lightbox(ctx: &egui::Context, url: String, label: Option<String>) {
     let id = lightbox_id(ctx.viewport_id());
-    ctx.data_mut(|d| d.insert_temp(id, Some(ChatLightbox { url, label })));
+    ctx.data_mut(|d| d.insert_temp(id, Some(ChatLightbox { url, label, group: None })));
+}
+
+fn open_group_lightbox(ctx: &egui::Context, witness: GroupMediaWitness, url: String, label: Option<String>) {
+    if group_image_current(ctx, witness, &url) {
+        let id = lightbox_id(ctx.viewport_id());
+        ctx.data_mut(|d| d.insert_temp(id, Some(ChatLightbox { url, label, group: Some(witness) })));
+    }
 }
 
 fn media_context_menu(resp: egui::Response, url: &str) {
@@ -265,7 +382,7 @@ pub fn render_message_text(
                 links::open_http(&url);
             }
         }
-        let id = ui.make_persistent_id(("chat-steam-text", text));
+        let id = ui.make_persistent_id(("chat-steam-text", invite_tag(text)));
         return ui.interact(inner.response.rect, id, Sense::click());
     }
 
@@ -388,6 +505,15 @@ pub fn context_menu_items(ui: &mut Ui, _t: &Theme, text: &str, media: &[ChatMedi
 /// Render inline media previews (trusted images, click-to-load external images,
 /// YouTube video cards, and masked `[url=...]` link chips) below message text.
 pub fn render_media(ui: &mut Ui, t: &Theme, text: &str, media: &[ChatMedia]) {
+    render_media_with_scope(ui, t, text, media, None);
+}
+
+pub(super) fn render_group_media(ui: &mut Ui, t: &Theme, text: &str, media: &[ChatMedia],
+    visit: GroupPreviewVisit, message: egui::Id) {
+    render_media_with_scope(ui, t, text, media, Some(GroupMediaWitness { visit, message }));
+}
+
+fn render_media_with_scope(ui: &mut Ui, t: &Theme, text: &str, media: &[ChatMedia], group: Option<GroupMediaWitness>) {
     if media.is_empty() {
         return;
     }
@@ -409,7 +535,15 @@ pub fn render_media(ui: &mut Ui, t: &Theme, text: &str, media: &[ChatMedia]) {
             ChatMediaKind::Image if model::chat::is_sticker_resource_url(&m.url) => {},
             ChatMediaKind::Image => {
                 ui.add_space(4.0);
-                if m.trusted || revealed.contains(&m.url) {
+                let revealed_here = if let Some(witness) = group {
+                    present_group_image(ui.ctx(), witness, &m.url)
+                } else {
+                    revealed.contains(&m.url)
+                };
+                if group.is_some_and(|witness| !group_image_current(ui.ctx(), witness, &m.url)) {
+                    continue;
+                }
+                if m.trusted || revealed_here {
                     let width = ui.available_width().clamp(1.0, 320.0);
                     let sized = sized_images::inline_url(&m.url, width, 240.0, ppp);
                     let r = w::picture_fit_width(ui, t, &sized, width, 240.0, IMAGE_PREVIEW_FPS);
@@ -419,7 +553,11 @@ pub fn render_media(ui: &mut Ui, t: &Theme, text: &str, media: &[ChatMedia]) {
                         .on_hover_text(&m.url)
                         .clicked();
                     if clicked {
-                        open_lightbox(ui.ctx(), m.url.clone(), m.label.clone());
+                        if let Some(witness) = group {
+                            open_group_lightbox(ui.ctx(), witness, m.url.clone(), m.label.clone());
+                        } else {
+                            open_lightbox(ui.ctx(), m.url.clone(), m.label.clone());
+                        }
                     }
                     media_context_menu(r, &m.url);
                 } else {
@@ -440,11 +578,15 @@ pub fn render_media(ui: &mut Ui, t: &Theme, text: &str, media: &[ChatMedia]) {
                                     ui.add(egui::Label::new(w::text_medium(host, 13.0, t.text)).truncate());
                                     ui.horizontal_wrapped(|ui| {
                                         if w::button(ui, t, None, t!("Load image"), w::Kind::Secondary, w::Size::Sm).clicked() {
-                                            ui.ctx().data_mut(|d| {
-                                                let mut set = d.get_temp::<HashSet<String>>(revealed_id()).unwrap_or_default();
-                                                set.insert(m.url.clone());
-                                                d.insert_temp(revealed_id(), set);
-                                            });
+                                            if let Some(witness) = group {
+                                                reveal_group_image(ui.ctx(), witness, &m.url);
+                                            } else {
+                                                ui.ctx().data_mut(|d| {
+                                                    let mut set = d.get_temp::<HashSet<String>>(revealed_id()).unwrap_or_default();
+                                                    set.insert(m.url.clone());
+                                                    d.insert_temp(revealed_id(), set);
+                                                });
+                                            }
                                         }
                                         if w::button(ui, t, Some(icons::EXTERNAL), t!("Open in browser"), w::Kind::Ghost, w::Size::Sm).clicked() {
                                             links::open_http(&m.url);
@@ -517,7 +659,8 @@ pub fn render_media(ui: &mut Ui, t: &Theme, text: &str, media: &[ChatMedia]) {
 
 pub(super) fn lightbox_open(ctx: &egui::Context) -> bool {
     let id = lightbox_id(ctx.viewport_id());
-    ctx.data(|d| d.get_temp::<Option<ChatLightbox>>(id)).flatten().is_some()
+    ctx.data(|d| d.get_temp::<Option<ChatLightbox>>(id)).flatten()
+        .is_some_and(|lb| lb.group.is_none_or(|witness| group_image_current(ctx, witness, &lb.url)))
 }
 
 fn lightbox_card_size(screen: egui::Vec2) -> egui::Vec2 {
@@ -537,6 +680,12 @@ pub fn show_lightbox(ctx: &egui::Context, t: &Theme) {
     else {
         return;
     };
+    if lb.group.is_some_and(|witness| !group_image_current(ctx, witness, &lb.url)) {
+        // The prior view was left, the room was revoked, or the source
+        // message is gone. Never paint/fetch/copy/open its stale preview.
+        ctx.data_mut(|d| d.remove::<Option<ChatLightbox>>(id));
+        return;
+    }
     if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape))
         || links::validate_http_url(&lb.url).is_none()
     {
@@ -630,7 +779,7 @@ mod tests {
         let ctx = egui::Context::default();
         let root = lightbox_id(egui::ViewportId::ROOT);
         let friends = lightbox_id(egui::ViewportId::from_hash_of("friends-window"));
-        let sample = ChatLightbox { url: "fixture".into(), label: None };
+        let sample = ChatLightbox { url: "fixture".into(), label: None, group: None };
         ctx.data_mut(|d| d.insert_temp(friends, Some(sample.clone())));
         assert!(ctx.data(|d| d.get_temp::<Option<ChatLightbox>>(root)).is_none());
         ctx.data_mut(|d| d.insert_temp(root, Some(sample)));
@@ -638,6 +787,63 @@ mod tests {
         for id in [root, friends] {
             assert!(ctx.data(|d| d.get_temp::<Option<ChatLightbox>>(id)).is_none());
         }
+    }
+
+    #[test]
+    fn w52_access_chat_group_preview_reveal_is_exact_room_visit_message_and_current_paint() {
+        let scope = GroupPreviewScope { owner: 7, login: 9, group: 42, room: 2, viewport: egui::ViewportId::ROOT };
+        let mut state = GroupPreviewState::default();
+        let first = state.observe(Some(scope), 1, 1).unwrap();
+        let a = egui::Id::new("fixture-a");
+        let b = egui::Id::new("fixture-b");
+        let url = "https://example.invalid/synthetic.png";
+        let witness = GroupMediaWitness { visit: first, message: a };
+        state.presented.insert((a, url.into()));
+        state.revealed.insert((a, url.into()));
+        assert!(state.current(witness, (1,1), url));
+        assert!(!state.current(GroupMediaWitness { message: b, ..witness }, (1,1), url));
+        assert!(!state.revealed.contains(&(b,url.into())));
+        assert_eq!(state.observe(Some(scope), 1, 2), Some(first));
+        assert!(!state.current(witness, (1,2), url));
+        // Deleted or absent source is not presented in the new pass.
+        assert_eq!(state.observe(Some(scope), 2, 3), Some(first));
+        assert!(!state.current(witness, (2,3), url));
+        let changed = state.observe(Some(GroupPreviewScope {room: 3, ..scope}), 2, 4).unwrap();
+        assert_ne!(changed, first);
+        assert!(state.revealed.is_empty());
+        assert!(!state.current(witness, (2,4), url));
+        let reopened = state.observe(Some(scope), 4, 5).unwrap();
+        assert_ne!(reopened, first);
+        assert!(state.revealed.is_empty());
+        assert!(state.observe(None, 4, 6).is_none());
+        assert!(!state.current(witness, (4,6), url));
+    }
+
+    #[test]
+    fn w52_access_chat_leaving_group_closes_scoped_lightbox_before_any_media_draw() {
+        let ctx = egui::Context::default();
+        let t = Theme::default();
+        let scope = GroupPreviewScope {owner: 7, login: 9, group: 42, room: 2, viewport: egui::ViewportId::ROOT};
+        let url = "https://example.invalid/group-fixture.png";
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let visit = observe_group_preview(ui.ctx(), Some(scope)).unwrap();
+            let witness = GroupMediaWitness {visit, message: egui::Id::new("fixture-msg")};
+            assert!(!present_group_image(ui.ctx(), witness, url));
+            reveal_group_image(ui.ctx(), witness, url);
+            assert!(present_group_image(ui.ctx(), witness, url));
+            open_group_lightbox(ui.ctx(), witness, url.into(), None);
+            assert!(lightbox_open(ui.ctx()));
+            // No lightbox paint or network: only state/receipt setup.
+        });
+        out.textures_delta.clear();
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            // The group view did not repaint. The actual lightbox entry
+            // must retire before it can request any image or link action.
+            show_lightbox(ui.ctx(), &t);
+            assert!(!lightbox_open(ui.ctx()));
+            assert!(ui.ctx().data(|d| d.get_temp::<Option<ChatLightbox>>(lightbox_id(ui.ctx().viewport_id()))).is_none());
+        });
+        out.textures_delta.clear();
     }
 
     #[test]
