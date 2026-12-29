@@ -73,7 +73,15 @@ jobs:
           test "$(uname -m)" = aarch64
           unset WAYLAND_DISPLAY WAYLAND_SOCKET SWAYSOCK DISPLAY WLR_ODIN_DSI_HDR WLR_ODIN_DSI_NATIVE_HDR ARMADA_HDR_NITS
           repo="$GITHUB_WORKSPACE"
-          test "$(git -C "$repo" rev-parse HEAD)" = "$GITHUB_SHA"
+          # The container's checkout action trusts this path only with its
+          # temporary HOME. Require the actual current physical checkout here,
+          # then scope the ownership exception to this one immutable HEAD read.
+          [[ "$repo" == /* && -d "$repo" && ! -L "$repo" ]]
+          test "$(pwd -P)" = "$repo"
+          test -e "$repo/.git"
+          test ! -L "$repo/.git"
+          actual_head="$(git -c safe.directory="$repo" -C "$repo" rev-parse HEAD)"
+          test "$actual_head" = "$GITHUB_SHA"
           scratch="$(mktemp -d "$RUNNER_TEMP/w52-live-dsi.XXXXXX")"
           prefix="$scratch/private"
           pack="$repo/packaging/odin3/experiments"
