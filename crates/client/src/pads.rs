@@ -31,6 +31,14 @@ impl NativeEndpoint {
         value
     }
 }
+// A physical connection without a current IMU source is useful only to
+// retain a previously selected programme's denial. It is never a gyro
+// producer identity and must not be passed to scoped_gyro_route.
+fn gyro_denial_endpoint(source:Option<&NativeEndpoint>,physical:Option<&NativeEndpoint>)
+    ->Option<serde_json::Value>{
+    source.or(physical).map(NativeEndpoint::identity)
+}
+
 #[cfg(test)]
 pub(crate) fn cursor_fixture_endpoint(generation:u32)->NativeEndpoint {
     NativeEndpoint{id:format!("fixture-{generation}"),generation,vendor:1,product:2,epoch:"fixture".into(),gyro_source:None}
@@ -2129,6 +2137,35 @@ fn gyro_with_scoped_gate(config:Option<gyro::GyroConfig>,gate:Option<ScopedGyroG
         gyro::GyroBehavior::AsRightStick if !output.allows(ScopedGyroMode::AsRightStick)=>None,
         _=>Some(config),
     }
+}
+
+#[test]
+fn w52_gyro_provenance_denial_uses_physical_endpoint_without_grant_or_gate(){
+    use gyro::{GyroActivation,GyroBehavior,GyroConfig};
+    let physical=NativeEndpoint{id:"sdl-9-101#hw=3132".into(),generation:101,
+        vendor:1,product:2,epoch:"fixture".into(),gyro_source:None};
+    let mut source=physical.clone();source.gyro_source=Some("sdl3:4".into());
+    assert_eq!(gyro_denial_endpoint(Some(&source),Some(&physical)),Some(source.identity()));
+    let observed=gyro_denial_endpoint(None,Some(&physical)).unwrap();
+    assert_eq!(observed,physical.identity());
+    assert!(observed.get("gyro_source").is_none());
+    assert!(gyro_denial_endpoint(None,None).is_none());
+    let other=NativeEndpoint{generation:102,id:"sdl-9-102#hw=3132".into(),..physical.clone()};
+    assert_ne!(gyro_denial_endpoint(None,Some(&physical)),gyro_denial_endpoint(None,Some(&other)));
+    let global=GyroConfig{behavior:GyroBehavior::AsMouse,activation:GyroActivation::AlwaysOn,..Default::default()};
+    let caps=GyroActivationCapabilities::default();
+    // The denial path has neither a positive output config nor old hold
+    // state. No input or output is opened by these pure value assertions.
+    assert!(gyro_with_scoped_gate(effective_scoped_gyro_config(false,global,None,None),
+        None,caps,GyroOutputCapability::RelativeOnly).is_none());
+    assert!(gyro_with_scoped_gate(effective_scoped_gyro_config(true,global,None,Some(ScopedGyroMode::Off)),
+        None,caps,GyroOutputCapability::RelativeOnly).is_none());
+    assert!(gyro_with_scoped_gate(effective_scoped_gyro_config(true,global,None,None),
+        None,caps,GyroOutputCapability::RelativeOnly).is_some());
+    let explicit=ScopedGyroGate{activation:GyroActivation::ButtonHold,button_mask:0x0200};
+    let confirmed=gyro_with_scoped_gate(effective_scoped_gyro_config(true,global,None,Some(ScopedGyroMode::AsMouse)),
+        Some(explicit),caps,GyroOutputCapability::RelativeOnly).unwrap();
+    assert_eq!((confirmed.activation,confirmed.activation_button_mask),(GyroActivation::ButtonHold,0x0200));
 }
 
 #[test]
@@ -7412,8 +7449,10 @@ mod platform {
                         pair.aux.imu.as_ref().filter(|imu|imu.clock.is_some()).map(|imu|format!("odin:{}",imu.generation))
                     })
                 }else{None};
+                let gyro_connection_endpoint=super::unique_native_endpoint(
+                    &gyro_candidates,&device_id,Some(o.launcher_id));
                 let gyro_mode_endpoint=source_id.and_then(|source|{
-                    let mut endpoint=super::unique_native_endpoint(&gyro_candidates,&device_id,Some(o.launcher_id))?.clone();
+                    let mut endpoint=gyro_connection_endpoint?.clone();
                     endpoint.gyro_source=Some(source);Some(endpoint)
                 });
                 // Same producer eligibility as want_vpad, even at an idle
@@ -7451,7 +7490,8 @@ mod platform {
                 }
                 let scoped_tuning=scoped_gyro.as_ref().and_then(|r|r.tuning);
                 let has_unproven_set=crate::STANDALONE_ARM && scoped_gyro.is_none()
-                    && crate::input_config::has_scoped_gyro_set(game_id,gyro_mode_endpoint.as_ref().map(|e|e.identity()).as_ref());
+                    && crate::input_config::has_scoped_gyro_set(game_id,
+                        super::gyro_denial_endpoint(gyro_mode_endpoint.as_ref(),gyro_connection_endpoint).as_ref());
                 let gyro_config=super::gyro_with_scoped_gate(
                     super::effective_scoped_gyro_config(pad_cal.gyro_enabled && !has_unproven_set,
                         gyro_config,game_cfg.as_ref(),scoped_tuning.map(|t|t.gyro_mode)),

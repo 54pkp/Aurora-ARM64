@@ -2432,10 +2432,15 @@ impl NativeAxisGroup{
     }
     pub fn set(app:AppId,groups:&mut Vec<Self>,scope:&serde_json::Value,expected:ScopedAxisTuning,next:ScopedAxisTuning)->bool{
         if !next.valid() || Self::desired(app,groups,scope)!=Some(expected){return false;}
+        // An explicit exact-source Inherit can confirm a changed IMU route.
+        // Keep this otherwise-default marker only where an older source has
+        // a same-set program; absence alone is not a new source selection.
+        let confirm_inherit = scope.get("gyro_set_version").and_then(|v|v.as_u64())==Some(1)
+            && previous_gyro_set_source(groups,scope);
         let mut candidate=groups.clone();
         if let Some(pos)=candidate.iter().position(|g|&g.scope==scope){
-            if next==ScopedAxisTuning::default(){candidate.remove(pos);}else{candidate[pos].tuning=next;}
-        }else if next!=ScopedAxisTuning::default(){candidate.push(Self{scope:scope.clone(),tuning:next});}
+            if next==ScopedAxisTuning::default() && !confirm_inherit {candidate.remove(pos);}else{candidate[pos].tuning=next;}
+        }else if next!=ScopedAxisTuning::default() || confirm_inherit {candidate.push(Self{scope:scope.clone(),tuning:next});}
         if !Self::validate(app,&candidate){return false;}*groups=candidate;true
     }
     fn from_entry(app:AppId,entry:&serde_json::Value)->Option<Vec<Self>>{
@@ -3343,18 +3348,99 @@ pub(crate) fn scoped_native_route(app:AppId,device:&serde_json::Value)->Option<N
     route.menus=menus;
     Some(route)
 }
+// Denial only. The producer can add/remove an Odin companion or Deck UHID
+// proof-generation suffix without opening a new SDL connection. Accept only
+// its structured SDL instance/serial and known suffix forms; keep the complete
+// hardware token, connection serial, endpoint epoch, vendor and product.
+// Never use this comparison for a binding, sample, calibration or permission.
+fn gyro_denial_connection_id(id:&str,generation:u64)->Option<(&str,Option<&str>)>{
+    let mut parts=id.split('#');
+    let connection=parts.next()?;
+    let (instance,serial)=connection.strip_prefix("sdl-")?.split_once('-')?;
+    let _instance=instance.parse::<u32>().ok()?;
+    if u64::from(serial.parse::<u32>().ok()?)!=generation || generation==0{return None;}
+    let mut hardware=None;
+    let mut lease=false;
+    for part in parts{
+        if let Some(token)=part.strip_prefix("hw="){
+            if hardware.is_some() || token.is_empty() || token.len()>512 || token.len()%2!=0
+                || !token.bytes().all(|b|b.is_ascii_hexdigit()){return None;}
+            hardware=Some(token);
+        }else if part=="ip=odin-0" || part.strip_prefix("ip=odin-uhid-")
+            .and_then(|g|g.parse::<u32>().ok()).is_some_and(|g|g!=0){
+            if lease{return None;}lease=true;
+        }else{return None;}
+    }
+    Some((connection,hardware))
+}
+
+fn same_gyro_denial_device(a:&serde_json::Value,b:&serde_json::Value)->bool{
+    if !valid_native_endpoint(a) || !valid_native_endpoint(b){return false;}
+    let (Some(a),Some(b))=(a.as_object(),b.as_object()) else{return false;};
+    let stable=|k:&str|k!="gyro_source" && k!="id";
+    if a.iter().filter(|(k,_)|stable(k)).count()!=b.iter().filter(|(k,_)|stable(k)).count()
+        || !a.iter().filter(|(k,_)|stable(k)).all(|(k,v)|b.get(k)==Some(v)){return false;}
+    let (Some(aid),Some(bid),Some(generation))=(a.get("id").and_then(|v|v.as_str()),
+        b.get("id").and_then(|v|v.as_str()),a.get("generation").and_then(|v|v.as_u64()))
+        else{return false;};
+    aid==bid || gyro_denial_connection_id(aid,generation)
+        .is_some_and(|identity|gyro_denial_connection_id(bid,generation)==Some(identity))
+}
+
+// All non-device identity fields remain exact (account/login, game, copy,
+// layout, choice and, for a selected programme, set name and index).
+fn same_gyro_denial_scope(a:&serde_json::Value,b:&serde_json::Value)->bool{
+    let (Some(a),Some(b))=(a.as_object(),b.as_object()) else{return false;};
+    a.len()==b.len() && a.iter().filter(|(k,_)|k.as_str()!="device").all(|(k,v)|b.get(k)==Some(v))
+        && a.get("device").zip(b.get("device")).is_some_and(|(a,b)|same_gyro_denial_device(a,b))
+}
+
+fn previous_gyro_set_source(groups:&[NativeAxisGroup],selected:&serde_json::Value)->bool{
+    groups.iter().any(|g|g.scope!=*selected
+        && g.scope.get("gyro_set_version").and_then(|v|v.as_u64())==Some(1)
+        && same_gyro_denial_scope(&g.scope,selected))
+}
+fn any_gyro_set_for_connection(groups:&[NativeAxisGroup],base:&serde_json::Value)->bool{
+    groups.iter().any(|g|g.scope.get("gyro_set_version").and_then(|v|v.as_u64())==Some(1)
+        && gyro_device_scope(&g.scope).is_some_and(|old|same_gyro_denial_scope(&old,base)))
+}
+fn exact_gyro_set_for_source(groups:&[NativeAxisGroup],base:&serde_json::Value)->bool{
+    groups.iter().any(|g|g.scope.get("gyro_set_version").is_some()
+        && gyro_device_scope(&g.scope).as_ref()==Some(base))
+}
+fn scoped_gyro_set_requires_route(groups:&[NativeAxisGroup],base:&serde_json::Value,
+    selected:Option<&serde_json::Value>)->bool{
+    exact_gyro_set_for_source(groups,base) || match selected {
+        Some(scope)=>previous_gyro_set_source(groups,scope),
+        None=>any_gyro_set_for_connection(groups,base),
+    }
+}
+// A missing authenticated publication cannot establish an owner or a set.
+// A previously seen programme on the exact stable connection is then only
+// a temporary denial; a fresh current publication narrows it to full scope.
+fn gyro_set_denial_without_publication(groups:&[NativeAxisGroup],device:Option<&serde_json::Value>)->bool{
+    groups.iter().any(|group|group.scope.get("gyro_set_version").is_some()
+        && device.is_none_or(|d|group.scope.get("device").is_some_and(|old|same_gyro_denial_device(old,d))))
+}
+
 /// Merge only the same exact selected gyro set over the old device-only
-/// choice. An unverified set with a known per-set program is explicitly Off,
-/// not the global AlwaysOn default. No authority is given to layers.
+/// choice. An unverified set or source with a known per-set program is
+/// explicitly Off, not the global AlwaysOn default. No authority to layers.
 fn gyro_route_tuning(groups:&[NativeAxisGroup],base:&serde_json::Value,
     selected:Option<&serde_json::Value>)->Option<ScopedAxisTuning>{
     let inherited=groups.iter().find(|g|g.scope==*base).map(|g|g.tuning).unwrap_or_default();
-    let same_set_program=groups.iter().any(|g|g.scope.get("gyro_set_version").is_some()
-        && gyro_device_scope(&g.scope).as_ref()==Some(base));
-    if selected.is_none() && same_set_program {
+    let same_set_program=exact_gyro_set_for_source(groups,base);
+    let scoped=selected.and_then(|scope|groups.iter().find(|g|g.scope==*scope)).map(|g|g.tuning);
+    let unconfirmed = match selected {
+        None => same_set_program || any_gyro_set_for_connection(groups,base),
+        Some(scope) => scoped.is_none() && previous_gyro_set_source(groups,scope),
+    };
+    if unconfirmed {
+        // Use only a fresh denial projection; old gates, tuning, samples and
+        // positive rights are deliberately absent. An exact current write
+        // (including an explicit Inherit marker) can supersede the denial.
         return Some(ScopedAxisTuning{gyro_mode:GyroBehaviorMode::Off,..Default::default()});
     }
-    let scoped=selected.and_then(|scope|groups.iter().find(|g|g.scope==*scope)).map(|g|g.tuning);
     let mut tuning=scoped.unwrap_or_default();
     if tuning.gyro_mode==GyroBehaviorMode::Inherit {tuning.gyro_mode=inherited.gyro_mode;}
     (same_set_program || tuning.gyro_mode!=GyroBehaviorMode::Inherit || tuning.gyro_gate.is_some()).then_some(tuning)
@@ -3379,9 +3465,27 @@ pub(crate) fn scoped_gyro_route(app:AppId,device:&serde_json::Value)->Option<Nat
 /// remains compatible for files that have no such program.
 pub(crate) fn has_scoped_gyro_set(app:AppId,device:Option<&serde_json::Value>)->bool {
     if app==0{return false;}
-    game_config_cache().lock().map_or(true,|g|g.invalid_gyro_sets.contains(&app) || g.native_axes.get(&app).is_some_and(|groups|
-        groups.iter().any(|group|group.scope.get("gyro_set_version").is_some()
-            && device.is_none_or(|d|group.scope.get("device")==Some(d)))))
+    let current=current_action_publication(app);
+    game_config_cache().lock().map_or(true,|g|{
+        if g.invalid_gyro_sets.contains(&app){return true;}
+        let Some(groups)=g.native_axes.get(&app) else{return false;};
+        if let Some((current,device))=current.as_ref().zip(device)
+            && let Some(base)=scoped_native_base(current.launch.key.owner,current.launch.key.login_epoch,app,
+                &current.proof.choice,&current.proof.digest,&current.proof.install_dir,device)
+        {
+            let selected=selected_gyro_scope(&base,&current.proof.document,&current.proof.sets,
+                g.identities.get(&app).map(Vec::as_slice).unwrap_or_default());
+            // Current authenticated publication narrows denial to its exact
+            // full stable scope, even when the physical source has no IMU
+            // proof this frame. A different valid selected set is independent.
+            return scoped_gyro_set_requires_route(groups,&base,selected.as_ref());
+        }
+        // No authenticated publication: uncertainty is not permission to
+        // resurrect a prior selected programme as global. Narrow this
+        // temporary denial by known physical connection when available; do
+        // not infer account, layout, selected set, or any positive tuning.
+        gyro_set_denial_without_publication(groups,device)
+    })
 }
 
 
@@ -3412,6 +3516,90 @@ fn w52_scoped_gyro_set_modes_and_gate_are_independent_and_inherit_only_exact_dev
     assert!(NativeAxisGroup::set(42,&mut groups,&a,av,default));
     assert_eq!(gyro_route_tuning(&groups,&base,Some(&a)),Some(inherited));
     assert!(NativeAxisGroup::validate(42,&groups));
+}
+
+#[test]
+fn w52_gyro_changed_source_is_denial_only_until_exact_reselection(){
+    use crate::pads::gyro::GyroActivation;
+    let owner=76561197960265729;
+    let device=serde_json::json!({"id":"sdl-9-101#ip=odin-uhid-3#hw=3132","backend":"SDL3",
+        "vendor":1,"product":2,"generation":101,"epoch":"fixture","gyro_source":"sdl3:3"});
+    let base=scoped_native_base(owner,1,42,&BindingChoice::Auto,&"a".repeat(64),
+        Path::new("fixture-copy"),&device).unwrap();
+    let set=|base:&serde_json::Value,name:&str,index:u64|{
+        let mut scope=base.clone();scope["gyro_set_version"]=1.into();scope["set"]=name.into();
+        scope["index"]=index.into();scope
+    };
+    let old=set(&base,"A",0);
+    let mut new_base=base.clone();
+    new_base["device"]["id"]="sdl-9-101#ip=odin-uhid-4#hw=3132".into();
+    new_base["device"]["gyro_source"]="sdl3:4".into();
+    let new=set(&new_base,"A",0);
+    let mut missing=new_base.clone();
+    missing["device"]["id"]="sdl-9-101#hw=3132".into();
+    missing["device"].as_object_mut().unwrap().remove("gyro_source");
+    let default=ScopedAxisTuning::default();
+    let off=ScopedAxisTuning{gyro_mode:GyroBehaviorMode::Off,..default};
+    let hold=ScopedAxisTuning{gyro_mode:GyroBehaviorMode::AsMouse,
+        gyro_gate:Some(ScopedGyroGate{activation:GyroActivation::ButtonHold,button_mask:0x0200}),..default};
+    for original in [off,hold]{
+        let mut groups=vec![];
+        assert!(NativeAxisGroup::set(42,&mut groups,&old,default,original));
+        assert_eq!(gyro_route_tuning(&groups,&base,Some(&old)),Some(original));
+        assert!(scoped_gyro_set_requires_route(&groups,&missing,None));
+        assert!(gyro_set_denial_without_publication(&groups,missing.get("device")));
+        assert!(gyro_set_denial_without_publication(&groups,new_base.get("device")));
+        let mut different=missing["device"].clone();different["generation"]=102.into();
+        assert!(!gyro_set_denial_without_publication(&groups,Some(&different)));
+        assert_eq!(gyro_route_tuning(&groups,&new_base,None),Some(off));
+        assert_eq!(gyro_route_tuning(&groups,&new_base,Some(&new)),Some(off));
+        assert!(scoped_gyro_set_requires_route(&groups,&new_base,Some(&new)));
+        assert_eq!(gyro_route_tuning(&groups,&new_base,Some(&set(&new_base,"B",1))),None);
+        assert!(!scoped_gyro_set_requires_route(&groups,&new_base,Some(&set(&new_base,"B",1))));
+        for (field,value) in [
+            ("owner",serde_json::json!(owner+1)),("login_epoch",serde_json::json!(2)),
+            ("game",serde_json::json!(43)),("layout_sha256",serde_json::json!("b".repeat(64))),
+            ("copy_sha256",serde_json::json!("c".repeat(64))),
+        ]{
+            let mut other=new_base.clone();other[field]=value;
+            assert!(gyro_route_tuning(&groups,&other,Some(&set(&other,"A",0))).is_none());
+        }
+        for (field,value) in [
+            ("id",serde_json::json!("sdl-10-101#ip=odin-uhid-4#hw=3132")),
+            ("id",serde_json::json!("sdl-9-101#ip=odin-uhid-4#hw=3133")),
+            ("generation",serde_json::json!(102)),("epoch",serde_json::json!("next")),
+            ("vendor",serde_json::json!(3)),("product",serde_json::json!(4)),
+            ("id",serde_json::json!("sdl-9-101#ip=spoof-4#hw=3132")),
+        ]{
+            let mut other=new_base.clone();other["device"][field]=value;
+            assert!(gyro_route_tuning(&groups,&other,Some(&set(&other,"A",0))).is_none());
+        }
+        // The existing compare/write path can explicitly choose Inherit
+        // even if the new scope's desired value was already default.
+        let mut inherit_confirmation=groups.clone();
+        assert!(NativeAxisGroup::set(42,&mut inherit_confirmation,&new,default,default));
+        assert_eq!(gyro_route_tuning(&inherit_confirmation,&new_base,Some(&new)),Some(default));
+        assert!(inherit_confirmation.iter().any(|g|g.scope==new && g.tuning==default));
+        let never=set(&new_base,"C",2);
+        assert!(NativeAxisGroup::set(42,&mut inherit_confirmation,&never,default,default));
+        assert!(!inherit_confirmation.iter().any(|g|g.scope==never));
+        // Readback of a new explicit choice is the only positive path.
+        assert!(NativeAxisGroup::set(42,&mut groups,&new,default,hold));
+        assert_eq!(gyro_route_tuning(&groups,&new_base,Some(&new)),Some(hold));
+        // An explicitly confirmed Inherit remains an exact-source marker,
+        // distinct from a never-selected default; old hold is not copied.
+        assert!(NativeAxisGroup::set(42,&mut groups,&new,hold,default));
+        assert!(groups.iter().any(|g|g.scope==new && g.tuning==default));
+        assert_eq!(gyro_route_tuning(&groups,&new_base,Some(&new)),Some(default));
+        assert_eq!(NativeAxisGroup::desired(42,&groups,&old),Some(original));
+    }
+    assert_eq!(gyro_route_tuning(&[],&new_base,Some(&new)),None);
+    assert!(!scoped_gyro_set_requires_route(&[],&missing,None));
+    // Independent evdev IMU generation: same exact connection id, new token.
+    let mut evdev=base.clone();
+    evdev["device"]["gyro_source"]="odin:83".into();
+    let groups=vec![NativeAxisGroup{scope:old,tuning:hold}];
+    assert_eq!(gyro_route_tuning(&groups,&evdev,Some(&set(&evdev,"A",0))),Some(off));
 }
 
 #[test]
