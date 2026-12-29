@@ -1046,6 +1046,7 @@ pub struct Menu {
     focus: Focus,
     scroll: Scroller,
     opened: f64,
+    slide: DrawerOpen,
     closing: Option<f64>,
     dir: Option<Dir>,
     press: bool,
@@ -1106,6 +1107,7 @@ impl Menu {
             focus,
             scroll: Scroller::default(),
             opened: now,
+            slide: DrawerOpen::new(now),
             closing: None,
             dir: None,
             press: false,
@@ -1114,6 +1116,34 @@ impl Menu {
             main_menu_selection: steam_ui::main_menu::MainMenuSelection::default(),
             nav_sounds: true,
         }
+    }
+
+    pub(super) fn open_from(previous: Option<Self>, now: f64, steam_skin: bool) -> Self {
+        let mut next = Self::new(now);
+        if let Some(previous) = previous && let Some(closed_at) = previous.closing {
+            next.slide = previous.slide.reverse_close(now, closed_at, Self::slide_secs(steam_skin));
+            // Reopen the Main view, not a dismissed review/child. The covered
+            // page still owns its original restore anchor until a real close.
+            if !previous.navigated && previous.settings_power_origin.is_none() {
+                next.parent_focus = previous.parent_focus;
+            }
+            next.fence_after_back(true);
+        }
+        next
+    }
+
+    pub(super) fn wants_guide_reopen(&self, presses: &[(Press, bool)]) -> bool {
+        self.closing.is_some()
+            && presses.iter().any(|(p, _)| *p == Press::Guide)
+            && !presses.iter().any(|(p, _)| *p == Press::ToggleOsk)
+    }
+
+    fn slide_secs(steam_skin: bool) -> f32 {
+        if steam_skin { SpMotion::MAIN_MENU_SLIDE_SECS } else { OPEN_SECS }
+    }
+
+    fn position(&self, now: f64, steam_skin: bool, instant: bool) -> Option<(f32, bool)> {
+        self.slide.position(now, self.closing, Self::slide_secs(steam_skin), instant)
     }
 
     fn capture_parent_focus(&mut self, current: Option<Id>) {
@@ -2763,11 +2793,10 @@ pub(super) fn show_with_picture_scale(
     };
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let can_switch_windows = false;
-    let open_secs = if steam_skin { SpMotion::MAIN_MENU_SLIDE_SECS } else { OPEN_SECS };
     let immediate=menu_motion_immediate(ui.ctx(),f.app.prefs.bigpicture_instant_menus);
     let frame=ui.ctx().cumulative_frame_nr();
     ui.ctx().data_mut(|d|d.insert_temp(Id::unique("w16-menu-motion"),(frame,immediate)));
-    let Some((e, animating)) = drawer_position(now, menu.opened, menu.closing, open_secs, immediate) else {
+    let Some((e, animating)) = menu.position(now, steam_skin, immediate) else {
         menu.restore_parent_focus(&mut bp.focus.current);
         ui.ctx().request_repaint();
         return;
@@ -2987,7 +3016,7 @@ pub(super) fn show_with_picture_scale(
         }
     } else {
         let (panel, outside) = drawer_panel_on_edge(ui, &t, screen, width, s, e, "bp-menu", DrawerEdge::Left);
-        if focused && outside && menu.dismiss_outside(now) {
+        if active && outside && menu.dismiss_outside(now) {
             ui.ctx().request_repaint();
         }
         let pad = (28.0 * s).min(width * 0.12);
@@ -4131,24 +4160,52 @@ fn menu_motion_immediate(ctx:&egui::Context,instant:bool)->bool{
     instant||paint::is_reduced_motion_ctx(ctx)
 }
 
-/// None releases the layer without waiting for another animation frame.
-/// Immediate mode still goes through the normal confirm/back navigation.
-pub(super) fn drawer_position(now: f64, opened: f64, closing: Option<f64>, secs: f32, instant: bool) -> Option<(f32, bool)> {
-    let duration = super::motion_duration(secs, instant);
-    if duration <= 0.0 {
-        return closing.is_none().then_some((1.0, false));
-    }
-    let animating = now - closing.unwrap_or(opened) < f64::from(duration);
-    if closing.is_some() && !animating {
-        return None;
-    }
-    let extent = drawer_extent(now, opened, closing, duration);
-    Some((extent, animating))
+/// One normalized extent drives both the drawer edge and its backdrop.
+#[derive(Clone, Copy)]
+pub(super) struct DrawerOpen {
+    at: f64,
+    from: f32,
 }
 
+impl DrawerOpen {
+    pub(super) fn new(at: f64) -> Self {
+        Self { at, from: 0.0 }
+    }
+
+    pub(super) fn reverse_close(self, now: f64, closed_at: f64, secs: f32) -> Self {
+        let from = self.position(now, Some(closed_at), secs, false).map_or(0.0, |(extent, _)| extent);
+        Self { at: now, from }
+    }
+
+    /// None releases the layer; immediate mode has no animation tail.
+    pub(super) fn position(self, now: f64, closing: Option<f64>, secs: f32, instant: bool) -> Option<(f32, bool)> {
+        let duration = super::motion_duration(secs, instant);
+        if duration <= 0.0 {
+            return closing.is_none().then_some((1.0, false));
+        }
+        let animating = (closing.is_some() || self.from < 1.0)
+            && now - closing.unwrap_or(self.at) < f64::from(duration);
+        if closing.is_some() && !animating {
+            return None;
+        }
+        Some((self.extent(now, closing, duration), animating))
+    }
+
+    fn extent(self, now: f64, closing: Option<f64>, secs: f32) -> f32 {
+        let progress = ease(((closing.unwrap_or(now) - self.at) as f32) / secs);
+        let open = self.from + (1.0 - self.from) * progress;
+        open * closing.map_or(1.0, |at| 1.0 - ease((now - at) as f32 / secs))
+    }
+}
+
+#[cfg(test)]
+fn drawer_position(now: f64, opened: f64, closing: Option<f64>, secs: f32, instant: bool) -> Option<(f32, bool)> {
+    DrawerOpen::new(opened).position(now, closing, secs, instant)
+}
+
+#[cfg(test)]
 fn drawer_extent(now: f64, opened: f64, closing: Option<f64>, secs: f32) -> f32 {
-    let open = ease(((closing.unwrap_or(now) - opened) as f32) / secs);
-    open * closing.map_or(1.0, |at| 1.0 - ease((now - at) as f32 / secs))
+    DrawerOpen::new(opened).extent(now, closing, secs)
 }
 
 // The in-game layer covers the entire output. Stop keeping it mapped for
@@ -5375,6 +5432,65 @@ mod tests {
         assert!(menu.closing.is_none());
         menu.input(&[(Press::B, false)], 2.0);
         assert!(menu.closing.is_some());
+    }
+
+    #[test]
+    fn w52_guide_reopen_keeps_edge_scrim_and_parent_b_until_fresh_paint() {
+        let ctx = egui::Context::default();
+        let theme = Theme::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+        let origin = Id::unique("w52-guide-page");
+        let paint = |extent: f32| {
+            let mut panel = Rect::NOTHING;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                panel = drawer_panel_on_edge(ui, &theme, screen, 400.0, 1.0, extent, "w52-guide", DrawerEdge::Left).0;
+            });
+            out.textures_delta.clear(); // No renderer consumes this synthetic frame.
+            let alpha = Color32::from_black_alpha((150.0 * extent) as u8);
+            assert!(out.shapes.iter().any(|item| {
+                matches!(&item.shape, egui::Shape::Rect(shape) if shape.rect == screen && shape.fill == alpha)
+            }));
+            panel
+        };
+
+        let mut bp = BigPicture::default();
+        bp.focus.current = Some(origin);
+        bp.open_menu(1.0);
+        let secs = f64::from(Menu::slide_secs(true));
+        let now = 2.0 + secs * 0.24;
+        let guide = [(Press::Guide, false), (Press::B, false), (Press::A, false)];
+        let prior = bp.menu.as_mut().unwrap();
+        prior.capture_parent_focus(Some(origin));
+        prior.input_steam_launcher(&[(Press::Guide, false)], 2.0);
+        assert_eq!(prior.closing, Some(2.0));
+        let (before, animating) = prior.position(now, true, false).unwrap();
+        assert!(animating && (0.0..1.0).contains(&before));
+        assert!(prior.wants_guide_reopen(&guide));
+        assert!(!prior.wants_guide_reopen(&[(Press::B, false), (Press::Start, false)]));
+        assert!(!prior.wants_guide_reopen(&[(Press::Guide, false), (Press::ToggleOsk, false)]));
+
+        bp.open_menu(now);
+        assert_eq!(bp.focus.current, Some(origin));
+        let next = bp.menu.as_mut().unwrap();
+        let (after, animating) = next.position(now, true, false).unwrap();
+        assert!(animating);
+        assert_eq!(before, after, "the reversal begins at the sampled closing extent");
+        assert_eq!(paint(before), paint(after), "the edge and scrim use the same extent");
+        assert!(next.position(now + secs * 0.2, true, false).unwrap().0 > after);
+        assert_eq!(next.position(now + secs + 0.01, true, false), Some((1.0, false)));
+        assert_eq!(next.position(now, true, true), Some((1.0, false)));
+        next.input(&[(Press::B, false)], now);
+        next.input(&[(Press::A, false), (Press::Start, false)], now);
+        assert!(next.closing.is_none() && !next.press && next.view == View::Main);
+        assert!(next.take_frame_cancellation(), "the first paint is still fenced");
+        assert!(next.pointer_quarantined(false, true), "a pointer release from the old view is not a click");
+        assert!(!next.pointer_quarantined(false, false));
+        next.input(&[(Press::B, false)], now + 0.02);
+        assert!(next.closing.is_some(), "a fresh Back closes, not goes to the covered page");
+        assert!(next.position(now + secs + 0.1, true, false).is_none());
+        let mut restored = None;
+        next.restore_parent_focus(&mut restored);
+        assert_eq!(restored, Some(origin));
     }
 
     #[test]

@@ -2554,6 +2554,15 @@ impl Drawer {
                 }
                 let before = native_drawer_side(bp.menu.is_some(), bp.quick_access.is_some());
                 match press {
+                    Press::Guide if drawer_focus && bp.menu.as_ref()
+                        .is_some_and(|menu| menu.wants_guide_reopen(&[(press, keyboard)])) =>
+                    {
+                        // Preserve the physical Guide edge over the same mapped layer.
+                        // Genuine Back and Start still take the existing menu path.
+                        bp.open_menu(now);
+                        play_drawer_cue_once(&mut open_cued, nav_sound::Cue::Confirm, policy, nav_sound::play_with_policy);
+                        ui.ctx().request_repaint();
+                    }
                     Press::Guide | Press::Start if bp.menu.is_none() => {
                         let opened = drawer_open_timestamp(now, instant_menus);
                         bp.open_menu(opened);
