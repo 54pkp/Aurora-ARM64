@@ -4186,6 +4186,38 @@ pub(crate) mod zoo {
     }
 
     #[test]
+    fn w52_egui_take_d01_retires_changed_geometry_during_exit() {
+        let ctx = egui::Context::default();
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        crate::bigpicture::paint::set_reduced_motion_ctx(&ctx, true);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(620.0, 390.0));
+        let card = Rect::from_center_size(screen.center(), vec2(310.0, 144.0));
+        let moved = card.translate(vec2(8.0, 0.0));
+        let identity = Id::new("synthetic d01 exit");
+        let sample = |time, rect, extent| {
+            let mut owned = false;
+            let mut ready = false;
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), time: Some(time), focused: true, ..Default::default()
+            }, |ui| {
+                let (_, _, guard) =
+                    paint_d01_entrance_gated(ui, screen, rect, 1.0, true, identity, true, extent);
+                owned = guard.accepts_input();
+                ready = guard.confirmation_allowed();
+            });
+            out.textures_delta.clear();
+            (owned, ready, ctx.data(|data| data.count::<EntranceVisit>()))
+        };
+
+        assert_eq!(sample(1.0, card, 1.0), (true, false, 1));
+        assert_eq!(sample(1.02, card, 0.75), (false, false, 1), "same card keeps its exit pose");
+        assert_eq!(sample(1.04, moved, 0.5), (false, false, 0), "changed geometry drops the old clock");
+        assert_eq!(sample(1.06, moved, 0.4), (false, false, 0), "missing clock stays absent");
+        assert_eq!(sample(1.08, moved, 1.0), (true, false, 1), "reopen starts a fresh review");
+        assert_eq!(sample(1.10, moved, 1.0), (true, true, 1));
+    }
+
+    #[test]
     fn w42_d01_only_last_active_modal_receives_completed_review() {
         let ctx=egui::Context::default();
         crate::bigpicture::paint::set_reduced_motion_ctx(&ctx,true);
@@ -4538,7 +4570,7 @@ pub(crate) mod zoo {
             if let Some(visit) = visit {
                 d.insert_temp(clock, visit);
             } else {
-                d.remove_temp::<EntranceVisit>(clock);
+                d.remove::<EntranceVisit>(clock);
             }
             let presented=presentable && visit.is_some_and(|v| v.settled) && backdrop_extent.is_finite()
                 && backdrop_extent>=1.0 && now.is_finite();

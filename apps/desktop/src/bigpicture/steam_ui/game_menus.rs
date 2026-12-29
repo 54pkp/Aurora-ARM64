@@ -3925,7 +3925,8 @@ pub(crate) fn remember_gear_move_back(
     {
         let return_to = GearMoveBack { source, app: ticket.app, account: ticket.account,
             visit: (bp.page_focus_epoch, bp.page_since.to_bits()), viewport: ctx.viewport_id(), seen: None };
-        ctx.data_mut(|data| data.insert_temp(GearMoveBack::key(ctx), return_to));
+        let key = GearMoveBack::key(ctx);
+        ctx.data_mut(|data| data.insert_temp(key, return_to));
     }
 }
 
@@ -3963,13 +3964,21 @@ fn restore_gear_move_back(
     // own B before optionally returning to the original Gear action row.
     let frame = ctx.cumulative_frame_nr();
     let visit = (bp.page_focus_epoch, bp.page_since.to_bits());
-    if ctx.data(|d| d.get_temp::<InstalledBackReceipt>(installed_back_key(ctx)))
-        .is_some_and(|receipt| installed_back_current(receipt, scope.owner, scope.app, visit, frame))
-    {
+    let inner_key = installed_back_key(ctx);
+    let key = GearMoveBack::key(ctx);
+    let Some(destination) = ctx.data_mut(|data| {
+        if data.get_temp::<InstalledBackReceipt>(inner_key).is_some_and(|receipt|
+            installed_back_current(receipt, scope.owner, scope.app, visit, frame))
+        {
+            return None;
+        }
+        // Take only the stored destination; no default can represent a real visit.
+        let destination = data.get_temp::<GearMoveBack>(key);
+        data.remove::<GearMoveBack>(key);
+        destination
+    }) else {
         return false;
-    }
-    let Some(destination) = ctx.data_mut(|data| data.remove_temp::<GearMoveBack>(GearMoveBack::key(ctx)))
-    else { return false };
+    };
     if destination.account.0 != scope.owner || !destination.current_page(bp, ctx)
         || !destination.seen.is_some_and(|seen| performance_contiguous(seen, frame))
     {
@@ -12987,20 +12996,25 @@ mod tests {
         let back = GearMoveBack { source: Page::Game(app), app, account: (42, 2, 1), visit,
             viewport: ctx.viewport_id(), seen: Some(frame) };
         let key = GearMoveBack::key(&ctx);
+        let inner_key = installed_back_key(&ctx);
+        assert!(!restore_gear_move_back(&mut bp, &ctx, Some(42)), "no ticket cannot restore");
         ctx.data_mut(|d| {
             d.insert_temp(key, GearMoveBack { visit: (visit.0.wrapping_add(1), visit.1), ..back.clone() });
         });
         assert!(!restore_gear_move_back(&mut bp, &ctx, Some(42)));
         assert_eq!(bp.page(), Page::GameManage(app));
+        assert!(ctx.data(|d| d.get_temp::<GearMoveBack>(key)).is_none(), "stale ticket is retired");
         ctx.data_mut(|d| {
             d.insert_temp(key, back);
-            d.insert_temp(installed_back_key(&ctx), InstalledBackReceipt {
+            d.insert_temp(inner_key, InstalledBackReceipt {
                 app, owner: 42, visit, frame, opener: Id::unique("fixture-inner-picker"),
             });
         });
         assert!(!restore_gear_move_back(&mut bp, &ctx, Some(42)), "inner picker keeps priority");
-        assert!(take_installed_back_receipt(&ctx, installed_back_key(&ctx)).is_some());
+        assert!(ctx.data(|d| d.get_temp::<GearMoveBack>(key)).is_some());
+        assert!(take_installed_back_receipt(&ctx, inner_key).is_some());
         assert!(restore_gear_move_back(&mut bp, &ctx, Some(42)));
+        assert!(ctx.data(|d| d.get_temp::<GearMoveBack>(key)).is_none(), "valid ticket is consumed once");
         assert_eq!(bp.page(), Page::Game(app));
         let menu = bp.game_gear_menu.as_mut().unwrap();
         assert_eq!(menu.view, GearMenuView::Manage);
