@@ -1801,6 +1801,39 @@ mod card_activation_tests {
     }
 
     #[test]
+    fn w52_availability_reveals_exact_local_row_and_retires_if_only_old_slot_survives() {
+        let online = Owner {
+            account: 7, language: "schinese", country: Some("CN".into()),
+            online: true, demo: false, store_allowed: true,
+        };
+        let offline = Owner { online: false, ..online.clone() };
+        let mut visit = Visit::default();
+        visit.sync(online, "xing", 1, 1, false);
+        let prior = FocusAnchor::Row(visit.key(Source::Library, 42));
+        visit.remember_focus(prior);
+        let (_, _, anchor) = visit.sync_with_local_focus(offline, "xing", 1, 1, false, Some(prior));
+        let anchor = anchor.expect("exact local focus needs a fresh paint key");
+        let stamp = GridFocusStamp { tab: SearchTab::All, anchor, slot: 9 };
+        let old_slot_occupant = FocusAnchor::Row(visit.key(Source::Library, 43));
+        let same_app_other_source = FocusAnchor::Row(visit.key(Source::Store, 42));
+        let focus = Some(focus_id(anchor));
+
+        assert_eq!(
+            grid_focus_change(Some(stamp), SearchTab::All, focus, [(9, old_slot_occupant), (2, anchor)]),
+            GridFocusChange::Reveal(anchor),
+        );
+        assert_eq!(
+            grid_focus_change(Some(stamp), SearchTab::All, focus, [(9, old_slot_occupant), (2, same_app_other_source)]),
+            GridFocusChange::Retire,
+        );
+        assert_eq!(
+            grid_focus_change(Some(stamp), SearchTab::Store, focus, [(2, anchor)]),
+            GridFocusChange::Unchanged,
+            "an old tab's focus operation cannot retarget the current tab",
+        );
+    }
+
+    #[test]
     fn w39_search_store_more_reorders_then_retires_on_blank_or_replaced_response() {
         let mut visit = visit();
         visit.observe_store(true, &Projection::<()>::Ready(()));
@@ -1913,12 +1946,20 @@ impl Entry {
             ctx.request_repaint();
         }
         let editor_fenced = composing || ime_fenced;
-        let (changed, return_from_result) = visit.sync(
+        let focused_grid = ext.grid_focus.filter(|stamp| {
+            ui.is_enabled()
+                && !bp.search_osk_open
+                && !editor_fenced
+                && stamp.tab == ext.tab
+                && bp.focus.current == Some(focus_id(stamp.anchor))
+        });
+        let (changed, return_from_result, retained_local) = visit.sync_with_local_focus(
             owner.clone(),
             bp.query.trim(),
             bp.query_changed.to_bits(),
             bp.page_since.to_bits(),
             bp.slide < 0.0,
+            focused_grid.map(|stamp| stamp.anchor),
         );
         if visit.scope != ext.tab.projection_scope() {
             ext.tab = SearchTab::All;
@@ -1928,9 +1969,19 @@ impl Entry {
             ext.clear_counts();
             *bp.scroller("global-library-hits") = Default::default();
             *bp.scroller("global-store-hits") = Default::default();
-            *bp.scroller("page") = Default::default();
+            // Preserve the scroller only for a still-selected local result.
+            // The current grid resolves its new key before registering input;
+            // a disappeared row retires to the selected pill, never its slot.
+            ext.grid_focus = focused_grid.zip(retained_local).map(|(prior, anchor)| {
+                GridFocusStamp { anchor, ..prior }
+            });
+            if ext.grid_focus.is_none() {
+                *bp.scroller("page") = Default::default();
+            }
             bp.focus.current = Some(if bp.search_osk_open {
                 top_search_id()
+            } else if let Some(stamp) = ext.grid_focus {
+                focus_id(stamp.anchor)
             } else {
                 tab_focus_id(ext.tab)
             });
