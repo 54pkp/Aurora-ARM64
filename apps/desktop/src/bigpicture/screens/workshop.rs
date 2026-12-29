@@ -689,6 +689,29 @@ fn format_detail_header(id: u64, state: &str, name: &str) -> String {
     if name.is_empty() { format!("#{id} · {state}") } else { format!("#{id} · {state}  {name}") }
 }
 
+/// Detail identity, status and size must remain readable even if a bounded
+/// workshop title wraps beyond three lines at compact/high UI scale. Generic
+/// captions stay capped; the selected item's actual header grows the page.
+fn workshop_detail_header_layout(
+    p: &egui::Painter, width: f32, scale: f32, text: &str, color: egui::Color32,
+) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple(text.to_owned(), w::font(19.0 * scale), color, width.max(1.0));
+    job.wrap.break_anywhere = true;
+    p.layout_job(job)
+}
+
+fn subscription_action_display(observed: Option<bool>, pending_subscribe: Option<bool>) -> (bool, &'static str) {
+    // A live detail or list reply may independently observe the new state
+    // before the exact mutation receipt. The disabled in-flight control must
+    // describe the requested attempt, not invert it based on that readback.
+    match pending_subscribe {
+        Some(true) => (false, t!("Subscribing…")),
+        Some(false) => (true, t!("Unsubscribing…")),
+        None if observed == Some(true) => (true, t!("Unsubscribe")),
+        None => (false, t!("Subscribe")),
+    }
+}
+
 fn format_bytes(bytes: u64) -> String {
     const KB: u64 = 1024;
     const MB: u64 = 1024 * KB;
@@ -2627,7 +2650,11 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
             if !size_str.is_empty() {
                 header.push_str(&format!(" · {size_str}"));
             }
-            caption(ui, f, &mut y, &header);
+            let color = if f.is_steam_skin() { SpPalette::GREYNEUTRAL_12 } else { f.t.text_dim };
+            let galley = workshop_detail_header_layout(ui.painter(), rw, s, &header, color);
+            let height = galley.size().y;
+            ui.painter().galley(pos2(x, y), galley, color);
+            y += height + 14.0 * s;
             // The native detail supplies an author ID, not a public name.
             // Only project a matching persona already read for this login.
             if creator != 0 {
@@ -2656,25 +2683,15 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
         {
             let target = UnsubscribeTarget { owner, app, item: id };
             let sub_btn_id = subscription_row(target);
-            let pending = detail.is_some_and(|r| r.pending.is_some());
-            let available = mutation_ready && !pending && bp.workshop.actionable_item(app, id);
-            let (btn_icon, btn_label, btn_kind, is_unsub) = if sub_state == Some(true) {
-                (
-                    Some(icons::MINUS),
-                    t!("Unsubscribe"),
-                    if available { paint::Kind::Danger } else { paint::Kind::Muted },
-                    true,
-                )
+            let pending = detail.and_then(|r| r.pending).map(|ticket| ticket.subscribe);
+            let available = mutation_ready && pending.is_none() && bp.workshop.actionable_item(app, id);
+            let (is_unsub, btn_label) = subscription_action_display(sub_state, pending);
+            let (btn_icon, btn_kind) = if is_unsub {
+                (Some(icons::MINUS), if available { paint::Kind::Danger } else { paint::Kind::Muted })
             } else {
-                (
-                    Some(icons::PLUS),
-                    t!("Subscribe"),
-                    if available { paint::Kind::Play } else { paint::Kind::Muted },
-                    false,
-                )
+                (Some(icons::PLUS), if available { paint::Kind::Play } else { paint::Kind::Muted })
             };
             let qa_action = if is_unsub { QaAction::Unsubscribe } else { QaAction::Subscribe };
-            let btn_label = if pending { if is_unsub { t!("Unsubscribing…") } else { t!("Subscribing…") } } else { btn_label };
             let controller = bp.recording_fresh_a && bp.focus.controller_press_on(sub_btn_id) && !bp.focus.moved;
             let (slot, hit) = workshop_pill(bp, ui, &f.t, s, sub_btn_id, pos2(x, y), rw, btn_icon, btn_label, btn_kind, qa_action);
             y += slot.height() + (14.0 * s).max(8.0);
@@ -4740,6 +4757,36 @@ mod tests {
             assert_ne!(catalog_row_id(41,11,WorkshopTab::Subscribed,74),catalog_row_id(41,11,WorkshopTab::Subscribed,75));
         });
         output.textures_delta.clear();
+    }
+
+    #[test]
+    fn w51_detail_header_retains_bounded_long_identity_status_and_size_at_every_scale() {
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            // A real sanitized 96-character title with no whitespace forces
+            // the compact high-scale header to exceed the former 3-line cap.
+            let name = title(&"W".repeat(120));
+            assert_eq!(name.chars().count(), 96);
+            let header = format!("{} · 1.2 GB", format_detail_header(74, "Subscription unknown", &name));
+            for scale in [1.0, 1.25, 1.42, 1.5] {
+                let galley = workshop_detail_header_layout(ui.painter(), 240.0, scale, &header, egui::Color32::WHITE);
+                assert!(galley.rows.len() > 3);
+                assert!(galley.size().x <= 241.0);
+                assert!(galley.size().y.is_finite() && galley.size().y > 3.0 * 19.0 * scale);
+            }
+        });
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn w51_subscription_action_describes_exact_pending_direction_not_interleaved_readback() {
+        for observed in [None, Some(false), Some(true)] {
+            assert_eq!(subscription_action_display(observed, Some(true)), (false, t!("Subscribing…")));
+            assert_eq!(subscription_action_display(observed, Some(false)), (true, t!("Unsubscribing…")));
+        }
+        assert_eq!(subscription_action_display(Some(true), None), (true, t!("Unsubscribe")));
+        assert_eq!(subscription_action_display(Some(false), None), (false, t!("Subscribe")));
+        assert_eq!(subscription_action_display(None, None), (false, t!("Subscribe")));
     }
 
     #[test]
