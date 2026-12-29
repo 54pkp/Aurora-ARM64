@@ -2283,6 +2283,14 @@ fn notice_header_inset(viewport: Rect, header: Option<Rect>, hint: Option<f32>, 
         .or_else(|| hint.filter(|n| n.is_finite() && *n >= 0.0))
 }
 
+fn notice_in_requested_half(viewport: Rect, rect: Rect, side: egui::Align) -> bool {
+    match side {
+        egui::Align::Min => rect.center().y < viewport.center().y,
+        egui::Align::Max => rect.center().y > viewport.center().y,
+        egui::Align::Center => true,
+    }
+}
+
 fn protected_notice_slot(
     viewport: egui::Rect,
     lower: f32,
@@ -2290,11 +2298,14 @@ fn protected_notice_slot(
     preferred: egui::Rect,
     blocked: &[egui::Rect],
     gap: f32,
+    required_side: Option<egui::Align>,
 ) -> Option<egui::Rect> {
     use egui::{Rect, pos2};
     let safe = Rect::from_min_max(pos2(viewport.left() + 4.0, leading_floor),
         pos2(viewport.right() - 4.0, lower));
-    if !safe.is_positive() || preferred.width() > safe.width() || preferred.height() > safe.height() {
+    if !safe.is_finite() || !safe.is_positive() || !preferred.is_finite()
+        || !preferred.is_positive() || !gap.is_finite() || gap < 0.0
+        || preferred.width() > safe.width() || preferred.height() > safe.height() {
         return None;
     }
     let pin = |x: f32, y: f32| Rect::from_min_size(pos2(
@@ -2304,12 +2315,21 @@ fn protected_notice_slot(
     let first = pin(preferred.left(), preferred.top());
     let blocked: Vec<_> = blocked.iter().copied().filter(|r| r.is_finite() && r.is_positive())
         .map(|r| r.expand(gap)).filter(|r| r.intersects(safe)).collect();
-    let clear = |r: Rect| blocked.iter().all(|b| !r.shrink(0.01).intersects(*b));
+    let clear = |r: Rect| required_side.is_none_or(|side| notice_in_requested_half(viewport, r, side))
+        && blocked.iter().all(|b| !r.shrink(0.01).intersects(*b));
     if clear(first) { return Some(first); }
     // Split the usable bounds at the actual obstacles. The closest clear
     // position can require both axes, not just moving out of one row.
     let mut xs = vec![first.left(), safe.left(), safe.right() - preferred.width()];
     let mut ys = vec![first.top(), safe.top(), safe.bottom() - preferred.height()];
+    // The requested half adds a valid search boundary, not a smaller clip or
+    // an artificial obstacle. The complete card may cross the midpoint.
+    let mid = viewport.center().y - preferred.height() * 0.5;
+    match required_side {
+        Some(egui::Align::Min) => ys.push(pin(first.left(), mid - 0.02).top()),
+        Some(egui::Align::Max) => ys.push(pin(first.left(), mid + 0.02).top()),
+        _ => {}
+    }
     for r in &blocked {
         xs.extend([pin(r.left() - preferred.width(), first.top()).left(), pin(r.right(), first.top()).left()]);
         ys.extend([pin(first.left(), r.top() - preferred.height()).top(), pin(first.left(), r.bottom()).top()]);
@@ -2398,6 +2418,18 @@ fn full_hud_notice_slot(viewport: Rect, preferred: Rect, hud: Rect, gap: f32) ->
         && slot.width() + 0.01 >= preferred.width()
         && slot.height() + 0.01 >= preferred.height()
         && !slot.shrink(0.01).intersects(hud.expand(gap))).then_some(slot)
+}
+
+fn corner_hud_notice_slot(
+    viewport: Rect, lower: f32, floor: f32, preferred: Rect, hud: Rect, gap: f32, side: egui::Align,
+) -> Option<Rect> {
+    let limit = Rect::from_min_max(egui::pos2(viewport.left(), floor), egui::pos2(viewport.right(), lower));
+    if limit.contains_rect(preferred) && !preferred.intersects(hud.expand(gap)) {
+        return Some(preferred);
+    }
+    let fit = |side| protected_notice_slot(viewport, lower, floor, preferred, &[hud], gap, side);
+    fit(Some(side)).or_else(|| fit(None))
+        .or_else(|| full_hud_notice_slot(limit, preferred, hud, gap))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2565,6 +2597,23 @@ fn controller_notice_key(viewport: egui::ViewportId) -> egui::Id {
     egui::Id::unique(("w50-protected-controller-row", viewport))
 }
 
+/// The actual help button and either painted shoulder hint are independent:
+/// neither their intervening gap nor the lower gyro/binding rows is occupied.
+#[derive(Clone, Copy, Hash)]
+pub(crate) enum ControllerNoticeTop {
+    Help,
+    LeftShoulder,
+    RightShoulder,
+}
+
+impl ControllerNoticeTop {
+    const ALL: [Self; 3] = [Self::Help, Self::LeftShoulder, Self::RightShoulder];
+}
+
+fn controller_top_notice_key(viewport: egui::ViewportId, control: ControllerNoticeTop) -> egui::Id {
+    egui::Id::unique(("w52-protected-controller-top", viewport, control))
+}
+
 /// egui may remove a dead non-root viewport and later reuse its ID, resetting
 /// both counters while the Context's typed data survives. Retire only the
 /// incoming viewport's receipts at the actual start of every pass (including
@@ -2579,12 +2628,14 @@ impl egui::plugin::Plugin for ToastPaintLifecycle {
     fn input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
         let qam = qam_panel_key(input.viewport_id);
         let controller = controller_notice_key(input.viewport_id);
+        let controller_top = ControllerNoticeTop::ALL.map(|control| controller_top_notice_key(input.viewport_id, control));
         let storage = storage_capacity_key(input.viewport_id);
         let header = notice_header_key(input.viewport_id);
         let form = notice_form_key(input.viewport_id);
         ctx.data_mut(|data| {
             data.remove::<ToastPaintFootprint>(qam);
             data.remove::<ToastPaintFootprint>(controller);
+            for key in controller_top { data.remove::<ToastPaintFootprint>(key); }
             data.remove::<ToastStorageCapacity>(storage);
             data.remove::<ToastPaintFootprint>(header);
             data.remove::<ToastFormFootprint>(form);
@@ -2690,6 +2741,15 @@ pub(crate) fn painted_controller_notice_row(ctx: &egui::Context) -> Option<Rect>
     current_toast_paint_rect(ctx, controller_notice_key(ctx.viewport_id()))
 }
 
+pub(crate) fn protect_visible_controller_top(ctx: &egui::Context, control: ControllerNoticeTop, clipped: Rect) {
+    reserve_toast_paint_rect(ctx, controller_top_notice_key(ctx.viewport_id(), control), clipped);
+}
+
+fn painted_controller_notice_top(ctx: &egui::Context) -> [Option<Rect>; 3] {
+    let viewport = ctx.viewport_id();
+    ControllerNoticeTop::ALL.map(|control| current_toast_paint_rect(ctx, controller_top_notice_key(viewport, control)))
+}
+
 /// A single ROOT System switch, registered only by its actual clipped paint.
 /// ROOT cannot be recreated as a child viewport; the existing frame/pass
 /// stamp retires this receipt whenever the row is not painted again.
@@ -2709,12 +2769,12 @@ fn w52_clock_toggle_avoidance_uses_existing_notice_solver() {
     let viewport = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1920.0, 1080.0));
     let preferred = Rect::from_min_max(egui::pos2(1134.0, 854.0), egui::pos2(1878.0, 950.0));
     let visible = Rect::from_min_max(egui::pos2(1791.0, 877.0), egui::pos2(1845.0, 910.0));
-    let clear = protected_notice_slot(viewport, 994.0, 452.0, preferred, &[visible], 8.0)
+    let clear = protected_notice_slot(viewport, 994.0, 452.0, preferred, &[visible], 8.0, None)
         .expect("visible clock toggle has a clear notice slot");
     assert_eq!(clear.size(), preferred.size());
     assert!(!clear.shrink(0.01).intersects(visible.expand(8.0)));
     assert!(viewport.contains_rect(clear) && clear.bottom() <= 994.0);
-    assert_eq!(protected_notice_slot(viewport, 994.0, 452.0, preferred, &[], 8.0), Some(preferred));
+    assert_eq!(protected_notice_slot(viewport, 994.0, 452.0, preferred, &[], 8.0, None), Some(preferred));
 }
 
 /// Actual clipped, nonempty amount ink from the shared storage row painter.
@@ -2874,6 +2934,25 @@ fn w36b_visible_toast_timer_chooses_one_deadline_and_clamps() {
     assert_eq!(toast_expiry_delay([101.].into_iter(), 1.0), Some(Duration::from_secs(60)));
 }
 
+fn measured_toast_stack(
+    ctx: &egui::Context, viewport: Rect, v: &ToastVisuals,
+    toasts: &[crate::app::Toast], count: usize, hide_chat_previews: bool,
+) -> Rect {
+    let height = ctx.fonts_mut(|fonts| {
+        toasts.iter().rev().take(count).map(|toast| {
+            let (title, body) = toast.display_parts(hide_chat_previews);
+            let title_h = fonts.layout(title, w::font_semibold(v.title_size), v.text, v.width).size().y;
+            let body_h = if body.is_empty() { 0.0 } else {
+                fonts.layout(body, w::font(v.body_size), v.text_dim, v.width).size().y + 4.0
+            };
+            title_h + body_h + f32::from(v.margin.top) + f32::from(v.margin.bottom) + v.card_gap + 6.0
+        }).sum::<f32>()
+    });
+    let outer_w = v.width + f32::from(v.margin.left) + f32::from(v.margin.right) + 4.0;
+    let anchor = v.anchor.pos_in_rect(&viewport) + v.anchor_offset;
+    v.anchor.anchor_size(anchor, vec2(outer_w, height))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_toasts(
     toasts: &mut Vec<crate::app::Toast>,
@@ -2929,6 +3008,7 @@ fn render_toasts(
         .filter(|rect| rect.is_finite() && rect.is_positive());
     let qam = steam_skin.then(|| painted_qam_panel_rect(ctx)).flatten();
     let controller = steam_skin.then(|| painted_controller_notice_row(ctx)).flatten();
+    let controller_top = if steam_skin { painted_controller_notice_top(ctx) } else { [None; 3] };
     let clock = steam_skin.then(|| painted_clock_toggle(ctx)).flatten();
     let storage = if steam_skin { painted_storage_capacity_rects(ctx) } else { Vec::new() };
     let form = steam_skin.then(|| painted_notice_form(ctx)).flatten();
@@ -2937,36 +3017,32 @@ fn render_toasts(
     let focused = chrome.and_then(|c| c.focused).map(|r| r.intersect(viewport))
         .filter(|r| r.is_finite() && r.is_positive());
     let base_scoped = protected || notice.is_some() || keyboard.is_some() || qam.is_some();
-    let preferred_stack = |v: &ToastVisuals, count| {
-        let height = ctx.fonts_mut(|fonts| {
-            toasts.iter().rev().take(count).map(|toast| {
-                let (title, body) = toast.display_parts(hide_chat_previews);
-                let title_h = fonts.layout(title, w::font_semibold(v.title_size), v.text, v.width).size().y;
-                let body_h = if body.is_empty() { 0.0 } else {
-                    fonts.layout(body, w::font(v.body_size), v.text_dim, v.width).size().y + 4.0
-                };
-                title_h + body_h + f32::from(v.margin.top) + f32::from(v.margin.bottom) + v.card_gap + 6.0
-            }).sum::<f32>()
-        });
-        let outer_w = v.width + f32::from(v.margin.left) + f32::from(v.margin.right) + 4.0;
-        let anchor = v.anchor.pos_in_rect(&viewport) + v.anchor_offset;
-        v.anchor.anchor_size(anchor, vec2(outer_w, height))
-    };
+    let preferred_stack = |v: &ToastVisuals, count|
+        measured_toast_stack(ctx, viewport, v, toasts, count, hide_chat_previews);
     let anchor = v.anchor;
     let notice_pose = |toast: &crate::app::Toast| steam_notice_elapsed_ms(toast, now)
         .and_then(|elapsed| crate::bigpicture::steam_skin_overlay::SteamToastPose::for_frame(
             ctx, elapsed, crate::app::Toast::DURATION_MS, anchor, reduced));
-    let motion = (!base_scoped && (controller.is_some() || clock.is_some() || !storage.is_empty()
+    // Use the same actual complete HUD-fit prefix for the row collision
+    // prediction and final paint, rather than predicting a displaced stack
+    // with another nearest-slot policy.
+    let hud_fit = if !base_scoped {
+        hud.and_then(|hud| (1..=4.min(toasts.len())).rev().find_map(|n| {
+            corner_hud_notice_slot(viewport, limit_bottom,
+                keyboard_top_floor.max(viewport.top() + header_inset.unwrap_or(0.0)),
+                preferred_stack(&v, n), hud, v.card_gap, anchor.y()).map(|slot| (n, slot))
+        }))
+    } else { None };
+    let motion = (!base_scoped && (controller.is_some() || controller_top.iter().any(Option::is_some)
+        || clock.is_some() || !storage.is_empty()
         || form_first.is_some() || !switches.is_empty() || focused.is_some())).then(|| {
-        let preferred = preferred_stack(&v, 4);
-        let limit = Rect::from_min_max(viewport.min, egui::pos2(viewport.right(), limit_bottom));
-        let placed = hud.and_then(|hud| avoid_level_hud(limit, preferred, hud, v.card_gap))
-            .unwrap_or(preferred);
+        let placed = hud_fit.map(|(_, slot)| slot).unwrap_or_else(|| preferred_stack(&v, 4));
         toasts.iter().rev().take(4).filter_map(notice_pose)
             .fold(placed, |bounds, pose| bounds.union(placed.translate(vec2(pose.dx, 0.0))))
             .expand(v.card_gap)
     });
-    let row_collision = motion.is_some_and(|motion| controller.into_iter().chain(clock)
+    let row_collision = motion.is_some_and(|motion| controller.into_iter()
+        .chain(controller_top.iter().copied().flatten()).chain(clock)
         .chain(form_first).chain(focused).chain(switches.iter().copied()).any(|row| motion.intersects(row)));
     let storage_collision = motion.is_some_and(|motion| storage.iter().any(|rect| motion.intersects(*rect)));
     let scoped_slot = base_scoped || row_collision || storage_collision;
@@ -2979,20 +3055,26 @@ fn render_toasts(
     if scoped_slot {
         let leading_floor = (viewport.top() + header_inset.unwrap_or(4.0)).max(keyboard_top_floor);
         let blocked: Vec<_> = hud.into_iter().chain(notice).chain(focused).chain(keyboard)
-            .chain(qam).chain(controller).chain(clock).chain(form_first)
+            .chain(qam).chain(controller).chain(controller_top.iter().copied().flatten())
+            .chain(clock).chain(form_first)
             .chain(switches.iter().copied()).chain(storage.iter().copied()).collect();
         let slot_viewport = match qam {
             Some(panel) => qam_notice_left_region(viewport, panel, v.card_gap),
             None => Some(viewport),
         };
         if let Some(slot_viewport) = slot_viewport {
-            let fit = |visual: &ToastVisuals| {
+            let fit = |visual: &ToastVisuals, required_side| {
                 let preferred = preferred_stack(visual, count).translate(offset);
                 protected_notice_slot(slot_viewport, limit_bottom, leading_floor,
-                    preferred, &blocked, visual.card_gap)
+                    preferred, &blocked, visual.card_gap, required_side)
             };
-            moved = fit(&v);
-            if moved.is_none() && (!storage.is_empty() || protected) {
+            let side = Some(v.anchor.y());
+            moved = fit(&v, side);
+            // A nearer opposite-half slot must not prevent a same-half full
+            // card, including a genuinely remeasured narrower version.
+            let mut fallback = moved.is_none().then(|| fit(&v, None).map(|slot| (v, slot))).flatten();
+            if moved.is_none() && (!storage.is_empty() || protected
+                || controller_top.iter().any(Option::is_some)) {
                 // Preserve the complete label/body and font sizes: try a
                 // bounded set of narrower cards, re-measuring at each width.
                 let padding = f32::from(v.margin.left) + f32::from(v.margin.right) + 4.0;
@@ -3002,32 +3084,43 @@ fn render_toasts(
                 let right = slot_viewport.right()
                     - storage.iter().map(|r| r.right()).fold(slot_viewport.left(), f32::max)
                     - v.card_gap - 4.0 - padding;
-                let mut widths = [left, right, v.width * 0.75, v.width * 0.5, min_width];
+                // The actual edge of a first row, switch or help button
+                // can leave almost a full-width column. Measure that width
+                // instead of jumping directly to the generic half-width.
+                let mut edges = blocked.iter().flat_map(|r| [
+                    r.left() - slot_viewport.left() - v.card_gap - 4.0 - padding,
+                    slot_viewport.right() - r.right() - v.card_gap - 4.0 - padding,
+                ]).filter(|w| w.is_finite() && *w >= min_width && *w < v.width).collect::<Vec<_>>();
+                edges.sort_by(|a,b| b.total_cmp(a));
+                edges.dedup();
+                edges.truncate(12);
+                let mut widths = vec![left, right, v.width * 0.75, v.width * 0.5, min_width];
+                widths.extend(edges);
                 widths.sort_by(|a, b| b.total_cmp(a));
+                widths.dedup();
                 for width in widths {
                     if width < min_width || width >= v.width { continue; }
                     let mut trial = v;
                     trial.width = width;
-                    if let Some(clear) = fit(&trial) {
+                    if let Some(clear) = fit(&trial, side) {
                         v = trial;
                         moved = Some(clear);
                         break;
                     }
+                    if fallback.is_none() {
+                        fallback = fit(&trial, None).map(|slot| (trial, slot));
+                    }
                 }
             }
+            if moved.is_none() && let Some((visual, clear)) = fallback {
+                v = visual;
+                moved = Some(clear);
+            }
         }
-    } else if let Some(hud) = hud {
-        let limit = Rect::from_min_max(
-            egui::pos2(viewport.left(), keyboard_top_floor.max(viewport.top() + header_inset.unwrap_or(0.0))),
-            egui::pos2(viewport.right(), limit_bottom));
-        // Keep a measured newest-first prefix of complete cards. When the
-        // old full stack exceeds available room, do not clip the last card
-        // just because its starting y is inside that shortened slot.
-        let fit = (1..=count.min(toasts.len())).rev().find_map(|n| {
-            full_hud_notice_slot(limit, preferred_stack(&v, n), hud, v.card_gap)
-                .map(|slot| (n, slot))
-        });
-        if let Some((n, slot)) = fit {
+    } else if hud.is_some() {
+        // Keep the measured newest-first prefix of complete cards, with the
+        // same corner priority used for protected forms and controller rows.
+        if let Some((n, slot)) = hud_fit {
             count = n;
             moved = Some(slot);
         } else {
@@ -3110,6 +3203,42 @@ fn render_toasts(
 
 #[cfg(test)]
 #[test]
+fn w52_notice_corner_prefers_complete_requested_half_before_nearer_opposite() {
+    let view = Rect::from_min_size(egui::Pos2::ZERO, vec2(1600.0, 1000.0));
+    let rect = |l, t, r, b| Rect::from_min_max(egui::pos2(l, t), egui::pos2(r, b));
+    let preferred = rect(1080.0, 88.0, 1580.0, 268.0);
+    let crowd = rect(800.0, 88.0, 1600.0, 500.0);
+    let old = protected_notice_slot(view, 932.0, 88.0, preferred, &[crowd], 8.0, None).unwrap();
+    let upper = protected_notice_slot(view, 932.0, 88.0, preferred, &[crowd], 8.0, Some(egui::Align::Min)).unwrap();
+    assert_eq!(old.min, egui::pos2(1080.0, 508.0));
+    assert_eq!(upper.min, egui::pos2(292.0, 88.0));
+    assert_eq!(upper.size(), preferred.size());
+    assert!(notice_in_requested_half(view, upper, egui::Align::Min));
+    assert!(upper.left() >= 4.0 && upper.top() >= 88.0 && !upper.shrink(0.01).intersects(crowd.expand(8.0)));
+    assert_eq!(corner_hud_notice_slot(view, 932.0, 88.0, preferred, crowd, 8.0, egui::Align::Min), Some(upper));
+
+    // Reflect the exact obstacle geometry: a bottom choice must not jump to
+    // the upper half solely because the vertical displacement is shorter.
+    let reflect = |r: Rect| rect(r.left(), 1000.0-r.bottom(), r.right(), 1000.0-r.top());
+    let bottom = reflect(preferred);
+    let lower_crowd = reflect(crowd);
+    let lower = protected_notice_slot(view, 912.0, 68.0, bottom, &[lower_crowd], 8.0, Some(egui::Align::Max)).unwrap();
+    assert_eq!(lower, reflect(upper));
+    assert!(notice_in_requested_half(view, lower, egui::Align::Max));
+    assert_eq!(corner_hud_notice_slot(view, 912.0, 68.0, bottom, lower_crowd, 8.0, egui::Align::Max), Some(lower));
+
+    // Genuine crowding: all of the upper half is occupied. An opposite-side
+    // whole card is still valid; a full cover is not a drawing permission.
+    let no_upper = rect(0.0, 0.0, 1600.0, 500.0);
+    assert!(protected_notice_slot(view, 932.0, 88.0, preferred, &[no_upper], 8.0, Some(egui::Align::Min)).is_none());
+    let fallback = protected_notice_slot(view, 932.0, 88.0, preferred, &[no_upper], 8.0, None).unwrap();
+    assert_eq!(fallback.size(), preferred.size());
+    assert!(fallback.top() >= 508.0 && fallback.bottom() <= 932.0);
+    assert!(protected_notice_slot(view, 932.0, 88.0, preferred, &[view], 8.0, None).is_none());
+}
+
+#[cfg(test)]
+#[test]
 fn w52_global_toast_corner_uses_actual_header_first_row_switch_and_hud() {
     use crate::app::Toast;
     use crate::bigpicture::system::notif_rules::ToastCorner::{self, BottomLeft, BottomRight, TopLeft, TopRight};
@@ -3133,6 +3262,8 @@ fn w52_global_toast_corner_uses_actual_header_first_row_switch_and_hud() {
         let focus_id = egui::Id::unique("w52-synthetic-toast-form-focus");
         let mut draft = String::new();
         let mut frame = |now: f64, cover: bool| {
+            let mut measured = Rect::NOTHING;
+            let mut pixels_per_point = 0.0;
             let mut out = ctx.run_ui(egui::RawInput {
                 screen_rect: Some(screen), time: Some(now), ..Default::default()
             }, |ui| {
@@ -3151,6 +3282,15 @@ fn w52_global_toast_corner_uses_actual_header_first_row_switch_and_hud() {
                 let stamp = painted_notice_form(ui.ctx()).unwrap();
                 assert_eq!(stamp.first, Some(first_row));
                 assert_eq!(stamp.switches, vec![other_switch]);
+                let viewport = ui.ctx().content_rect();
+                let lower = (viewport.bottom() - 48.0).min(footer.top() - 8.0);
+                let inset = notice_header_inset(viewport, Some(header), Some(40.0), 8.0 * scale);
+                let mut visual = ToastVisuals::compute(&theme, viewport.width(),
+                    48.0_f32.max(viewport.bottom() - lower), scale, true, corner, inset);
+                visual.title_size *= steam_notice_text_factor(ui.ctx());
+                visual.body_size *= steam_notice_text_factor(ui.ctx());
+                measured = measured_toast_stack(ui.ctx(), viewport, &visual, &cards, 1, true);
+                pixels_per_point = ui.ctx().pixels_per_point();
                 render_toasts(&mut cards, ui.ctx(), &theme, 48.0, scale, true, true, true,
                     corner, now, cover.then_some(screen));
                 assert_eq!(ui.ctx().memory(|m| m.focused()), Some(focus_id));
@@ -3177,14 +3317,17 @@ fn w52_global_toast_corner_uses_actual_header_first_row_switch_and_hud() {
                 }
             }
             out.textures_delta.clear();
-            seen_title.filter(|_| seen_body)
+            seen_title.filter(|_| seen_body).map(|clip| (clip, measured, pixels_per_point))
         };
         let _ = frame(0.5, false);
-        let clip = frame(1.0, false).expect("a complete clear slot must be painted");
+        let (clip, measured, ppp) = frame(1.0, false).expect("a complete clear slot must be painted");
+        assert!(measured.is_finite() && measured.is_positive() && ppp.is_finite() && ppp > 0.0);
         if matches!(corner, TopLeft | TopRight) {
-            assert!(clip.center().y < screen.center().y, "upper choice is not forced to bottom");
+            assert!(clip.center().y < screen.center().y,
+                "upper choice is not forced to bottom: scale={scale}, ppp={ppp}, corner={corner:?}, measured={measured:?}, clip={clip:?}");
         } else {
-            assert!(clip.center().y > screen.center().y, "explicit bottom choice stays nearest bottom");
+            assert!(clip.center().y > screen.center().y,
+                "explicit bottom choice stays nearest bottom: scale={scale}, ppp={ppp}, corner={corner:?}, measured={measured:?}, clip={clip:?}");
         }
         assert!(frame(2.0, true).is_none()); // no room; never draw above a full cover
         assert!(frame(3.0, false).is_some());
@@ -3212,9 +3355,16 @@ fn w52_notice_header_form_footprints_follow_current_viewport_pass() {
         let mut out = ctx.run_ui(raw, |ui| {
             assert!(painted_launcher_notice_header(ui.ctx()).is_none());
             assert!(painted_notice_form(ui.ctx()).is_none());
+            assert_eq!(painted_controller_notice_top(ui.ctx()), [None; 3]);
             if paint {
                 set_launcher_notice_header(ui.ctx(), header);
                 protect_visible_form_field(ui.ctx(), Some(row), Some(row));
+                let left = Rect::from_min_max(egui::pos2(20.0, 84.0), egui::pos2(64.0, 120.0));
+                let right = Rect::from_min_max(egui::pos2(896.0, 84.0), egui::pos2(940.0, 120.0));
+                protect_visible_controller_top(ui.ctx(), ControllerNoticeTop::LeftShoulder, left);
+                protect_visible_controller_top(ui.ctx(), ControllerNoticeTop::RightShoulder, right);
+                protect_visible_controller_top(ui.ctx(), ControllerNoticeTop::Help, Rect::NOTHING);
+                assert_eq!(painted_controller_notice_top(ui.ctx()), [None, Some(left), Some(right)]);
                 protect_visible_form_field(ui.ctx(), Some(Rect::NOTHING), Some(Rect::NOTHING));
                 assert_eq!(painted_launcher_notice_header(ui.ctx()), Some(header));
                 let f = painted_notice_form(ui.ctx()).unwrap();
@@ -3443,6 +3593,83 @@ fn w50_controller_protected_painted_row_avoids_toast_without_focus_or_deadline_c
     let _ = frame(3.5, None);
     assert_eq!(frame(4.0, None).expect("row gone restores original").0, original);
     assert!(frame(5.0, None).is_none());
+    assert!(cards.is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn w52_controller_top_notice_avoids_help_and_both_hints_without_union_or_new_focus() {
+    use crate::app::Toast;
+    use crate::bigpicture::system::notif_rules::ToastCorner;
+    let ctx = egui::Context::default();
+    ui::install_fonts(&ctx);
+    let theme = Theme::default();
+    let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1920.0, 1080.0));
+    let rect = |l,t,r,b| Rect::from_min_max(egui::pos2(l,t), egui::pos2(r,b));
+    let header = rect(0.0, 0.0, 1920.0, 60.0);
+    let help = rect(1472.0, 71.0, 1529.0, 114.0);
+    let left = rect(36.0, 94.0, 84.0, 126.0);
+    let right = rect(1840.0, 94.0, 1888.0, 126.0);
+    let lower = rect(1050.0, 760.0, 1900.0, 844.0);
+    let footer = rect(0.0, 1010.0, 1920.0, 1080.0);
+    let title = "W52 synthetic controller top";
+    let body = "Complete status remains visible";
+    let mut cards = vec![Toast::feedback_for_test(title, body, 5.0)];
+    let mut frame = |now, protected| {
+        let mut out = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(screen), time: Some(now), ..Default::default()
+        }, |ui| {
+            let ctx = ui.ctx();
+            assert_eq!(painted_controller_notice_top(ctx), [None; 3]);
+            assert_eq!(painted_controller_notice_row(ctx), None);
+            set_launcher_notice_header(ctx, header);
+            set_steam_chrome_footprint(ctx, footer, 1.0, None, false);
+            if protected {
+                protect_visible_controller_top(ctx, ControllerNoticeTop::Help, help);
+                protect_visible_controller_top(ctx, ControllerNoticeTop::LeftShoulder, left);
+                protect_visible_controller_top(ctx, ControllerNoticeTop::RightShoulder, right);
+                protect_visible_controller_row(ctx, lower);
+                assert_eq!(painted_controller_notice_top(ctx), [Some(help), Some(left), Some(right)]);
+                assert_eq!(painted_controller_notice_row(ctx), Some(lower));
+            }
+            let before = ctx.memory(|mem| mem.focused());
+            render_toasts(&mut cards, ctx, &theme, 48.0, 1.42, true, true, true,
+                ToastCorner::TopRight, now, None);
+            assert_eq!(ctx.memory(|mem| mem.focused()), before);
+        });
+        let mut seen_title = None;
+        let mut seen_body = false;
+        for shape in &out.shapes {
+            if let egui::Shape::Text(text) = &shape.shape {
+                if text.galley.job.text == title || text.galley.job.text == body {
+                    assert!(!text.galley.elided);
+                    assert!(shape.clip_rect.expand(0.01).contains_rect(text.galley.mesh_bounds.translate(text.pos.to_vec2())));
+                    if protected {
+                        for blocked in [help, left, right, lower, header, footer] {
+                            assert!(!shape.clip_rect.shrink(0.01).intersects(blocked));
+                        }
+                    }
+                    if text.galley.job.text == title {
+                        seen_title = Some((text.pos, shape.clip_rect));
+                    } else { seen_body = true; }
+                }
+            }
+        }
+        out.textures_delta.clear();
+        seen_title.filter(|_| seen_body)
+    };
+    let _ = frame(0.5, false);
+    let original = frame(1.0, false).expect("original top corner").0;
+    let (moved, clip) = frame(2.0, true).expect("whole card avoids independent real controller regions");
+    assert_ne!(moved, original);
+    assert!(clip.center().y < screen.center().y);
+    // The giant union would cover this entire chosen slot; only real
+    // rectangles are obstacles, so the usable gaps remain available.
+    assert!(clip.intersects(help.union(left).union(right).union(lower)));
+    let _ = frame(3.0, false);
+    assert_eq!(frame(4.0, false).expect("original corner restored").0, original);
+    assert!(frame(5.0, false).is_none());
+    drop(frame);
     assert!(cards.is_empty());
 }
 
@@ -3689,10 +3916,10 @@ fn w12_properties_notice_does_not_cover_leading_rows_footer_or_hud() {
     let viewport = Rect::from_min_size(pos2(34.0, 19.0), vec2(900.0, 550.0));
     let focus = Rect::from_min_max(pos2(560.0, 393.0), pos2(885.0, 465.0));
     let preferred = Rect::from_min_size(pos2(600.0, 420.0), vec2(300.0, 80.0));
-    let shown = protected_notice_slot(viewport, 520.0, 250.0, preferred, &[focus], 8.0).unwrap();
+    let shown = protected_notice_slot(viewport, 520.0, 250.0, preferred, &[focus], 8.0, None).unwrap();
     assert!(shown.top() >= 250.0 && shown.bottom() <= 520.0);
     assert!(!shown.intersects(focus));
-    assert!(protected_notice_slot(viewport, 290.0, 250.0, preferred, &[], 8.0).is_none());
+    assert!(protected_notice_slot(viewport, 290.0, 250.0, preferred, &[], 8.0, None).is_none());
     let header = Rect::from_min_max(viewport.min, pos2(viewport.right(), viewport.top() + 74.0));
     let inset = notice_header_inset(viewport, Some(header), Some(40.0), 8.0).unwrap();
     assert_eq!(inset, 82.0);
