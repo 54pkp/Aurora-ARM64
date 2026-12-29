@@ -71,7 +71,7 @@ struct CueState {
 impl CueState {
     fn activate(&self, handle: OutputRetirement) -> bool {
         let mut live = self.retirement.lock().unwrap_or_else(|p| p.into_inner());
-        if self.cancelled.load(Ordering::Acquire) || live.is_some() {
+        if self.cancelled.load(Ordering::Acquire) || live.is_some() || !handle.is_live() {
             handle.retire();
             return false;
         }
