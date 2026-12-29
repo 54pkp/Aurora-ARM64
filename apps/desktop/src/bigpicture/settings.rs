@@ -426,6 +426,9 @@ pub struct SettingsState {
     root_rendered: bool,
     /// Last focused row index in the right pane for focus recovery on reflow.
     last_row_index: Option<usize>,
+    // Actual read-only download app rows from the prior projection. Their
+    // semantic identities must never be replaced by a positional fallback.
+    download_readout_rows: Vec<Id>,
     // A manual scroll may leave focus offscreen until the next navigation.
     nav_paused: Option<Id>,
     rows_paused: Option<Id>,
@@ -619,6 +622,19 @@ fn act(f: impl FnOnce(&mut BigPicture, &mut Frame, &egui::Context) + 'static) ->
     Act::Effect(Box::new(f))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct DownloadReadoutKey {
+    owner: model::SteamId,
+    login_epoch: u64,
+    app: model::AppId,
+}
+
+impl DownloadReadoutKey {
+    fn focus_id(self) -> Id {
+        Id::unique(("bp-download-readout", self))
+    }
+}
+
 enum Row {
     Toggle {
         key: String,
@@ -648,6 +664,12 @@ enum Row {
         act: Act,
     },
     Info {
+        label: String,
+        value: String,
+    },
+    // Read-only, already-admitted queue row. There is intentionally no Act.
+    DownloadReadout {
+        identity: DownloadReadoutKey,
         label: String,
         value: String,
     },

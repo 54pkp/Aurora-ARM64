@@ -1237,6 +1237,7 @@ fn m5_bluetooth_overview_host_painter_drains_inherited_probe_without_inventing_o
         available: true,
         devices: vec![bluez_manager::BluetoothDeviceInfo {
             mac: "02:00:00:00:00:11".into(), name: "Synthetic hidden Bluetooth identity".into(),
+            kind: bluez_manager::BluetoothDeviceKind::Generic,
             paired: true, connected: true, rssi: Some(-47), battery_pct: Some(99),
         }],
         ..Default::default()

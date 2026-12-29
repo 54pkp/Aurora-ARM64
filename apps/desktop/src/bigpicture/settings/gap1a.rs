@@ -380,6 +380,71 @@ impl Reference {
     }
 }
 
+// The live download row owns two independent measured text blocks. Unlike
+// generic disclosures, neither block may erase observed metrics by line caps.
+// Callers use this exact height for paint, focus, clipping and reveal.
+pub(super) struct QueueReadoutLayout {
+    pub(super) rect: Rect,
+    title: std::sync::Arc<egui::Galley>,
+    value: std::sync::Arc<egui::Galley>,
+    inset: f32,
+    gap: f32,
+}
+
+impl QueueReadoutLayout {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn measure(
+        p: &Painter, at: egui::Pos2, width: f32, label: &str, value: &str,
+        label_font: egui::FontId, value_font: egui::FontId,
+        inset: f32, vertical: f32, gap: f32, minimum: f32,
+    ) -> Self {
+        let inset = inset.min(width * 0.20);
+        let room = (width - 2.0 * inset).max(1.0);
+        let title = layout_wrapped(p, label, label_font, Color32::PLACEHOLDER, room, usize::MAX);
+        let value = layout_wrapped(p, value, value_font, Color32::PLACEHOLDER, room, usize::MAX);
+        let h = (title.size().y + gap + value.size().y + 2.0 * vertical).max(minimum);
+        Self { rect: Rect::from_min_size(at, vec2(width, h)), title, value, inset, gap }
+    }
+
+    pub(super) fn paint(&self, p: &Painter, ink: Color32, dim: Color32) {
+        let p = p.with_clip_rect(self.rect.intersect(p.clip_rect()));
+        let x = self.rect.left() + self.inset;
+        let stack = self.title.size().y + self.gap + self.value.size().y;
+        let y = self.rect.center().y - stack * 0.5;
+        p.galley(pos2(x, y), self.title.clone(), ink);
+        p.galley(pos2(x, y + self.title.size().y + self.gap), self.value.clone(), dim);
+    }
+}
+
+#[test]
+fn w50_queue_readout_two_measured_blocks_include_each_observed_line() {
+    let ctx = egui::Context::default();
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        for scale in [1.0, 1.25, 1.5] {
+            for width in [180.0, 500.0] {
+                let layout = QueueReadoutLayout::measure(ui.painter(), pos2(12.0, 24.0), width,
+                    "#41 | An extensive localized title for the exact current application",
+                    "Downloading
+25 / 100
+Network 1 MiB/s
+Disk 17 MiB/s
+42 minutes left
+An unusually long separately observed phase",
+                    egui::FontId::proportional(16.0 * scale), egui::FontId::proportional(12.0 * scale),
+                    12.0 * scale, 10.0 * scale, 4.0 * scale, 48.0 * scale);
+                assert!(layout.value.rows.len() >= 6);
+                assert!(layout.rect.height() >= layout.title.size().y + layout.gap + layout.value.size().y);
+                assert!(layout.title.size().x <= width);
+                assert!(layout.value.size().x <= width);
+                layout.paint(ui.painter(), Color32::WHITE, Color32::LIGHT_GRAY);
+                let following = layout.rect.bottom() + 6.0 * scale;
+                assert!(following > layout.rect.bottom());
+            }
+        }
+    });
+    out.textures_delta.clear();
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Group {
     Family,

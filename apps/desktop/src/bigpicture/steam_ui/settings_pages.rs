@@ -776,10 +776,38 @@ fn layout_rail_rows_with_gaps(
 fn row_key(row: &Row) -> Option<&str> {
     match row {
         Row::Toggle { key, .. } | Row::Choice { key, .. } | Row::Button { key, .. } => Some(key),
-        Row::Info { .. } | Row::StorageTabs { .. } | Row::StorageBar { .. } | Row::ColorPreview { .. } => None,
+        Row::Info { .. } | Row::DownloadReadout { .. } | Row::StorageTabs { .. } | Row::StorageBar { .. } | Row::ColorPreview { .. } => None,
         #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
         Row::SystemGroupHeading { .. } => None,
     }
+}
+
+// An old geometric direction cannot choose a replacement app when the
+// current queue projection reorders, filters, or removes its former row.
+// Some(None) means return to the actual Downloads rail, never an index.
+fn download_readout_correction(
+    prior: &[egui::Id], current: &[egui::Id], selected: Option<egui::Id>,
+) -> Option<Option<egui::Id>> {
+    let selected = selected.filter(|id| prior.contains(id))?;
+    (prior != current).then(|| current.contains(&selected).then_some(selected))
+}
+
+#[test]
+fn w50_queue_focus_reorder_remove_and_owner_replacement_never_use_an_index() {
+    let app = |owner, login_epoch, app| host::DownloadReadoutKey { owner, login_epoch, app }.focus_id();
+    let a = app(5, 17, 41);
+    let b = app(5, 17, 42);
+    let replacement = app(6, 17, 41);
+    let next_login = app(5, 18, 41);
+    let prior = [a,b];
+    assert_eq!(download_readout_correction(&prior, &[b,a], Some(a)), Some(Some(a)));
+    assert_eq!(download_readout_correction(&prior, &[b], Some(a)), Some(None));
+    assert_eq!(download_readout_correction(&prior, &[replacement,b], Some(a)), Some(None));
+    assert_eq!(download_readout_correction(&prior, &[next_login], Some(a)), Some(None));
+    assert_eq!(download_readout_correction(&prior, &[], Some(a)), Some(None));
+    assert_eq!(download_readout_correction(&prior, &prior, Some(a)), None);
+    // An existing settings control or an explicit rail return is untouched.
+    assert_eq!(download_readout_correction(&prior, &[b], Some(egui::Id::new("rail"))), None);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2359,6 +2387,52 @@ mod row_renderer {
         assert!(!handle(&mut slot, 81, 3, true, true, false, true)); // exact once
     }
 
+    // The audio Field uses a 48 CSS px rail card. Keep the inset rail
+    // and the optional wrapped unavailable reason in separate vertical bands.
+    fn audio_slider_layout(origin: egui::Pos2, width: f32, u: f32, reason_h: f32) -> (Rect, Rect, egui::Pos2, Rect) {
+        let rail_h = (48.0 * u).max(paint::MIN_HIT_TARGET_PX);
+        let left = (44.0 * u).min(width * 0.40);
+        let right = (12.0 * u).min(width * 0.18);
+        let reason_top = origin.y + rail_h;
+        let extra = if reason_h > 0.0 { reason_h + 8.0 * u } else { 0.0 };
+        let card = Rect::from_min_size(origin, vec2(width, rail_h + extra));
+        let track = Rect::from_min_max(origin + vec2(left, 0.0),
+            pos2(card.right() - right, reason_top));
+        let icon = origin + vec2(left * 0.5, rail_h * 0.5);
+        let reason = Rect::from_min_size(pos2(origin.x + right, reason_top),
+            vec2((width - 2.0 * right).max(1.0), reason_h));
+        (card, track, icon, reason)
+    }
+
+    #[test]
+    fn w50_audio_card_measures_reason_below_the_same_inset_hit_track() {
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for u in [1.0, 1.25, 1.5] {
+                let origin = pos2(20.0, 30.0);
+                let width = 240.0;
+                let (plain, track, icon, room) = audio_slider_layout(origin, width, u, 0.0);
+                assert_eq!(plain.height(), (48.0 * u).max(paint::MIN_HIT_TARGET_PX));
+                assert!(track.right() < plain.right() && icon.x < track.left());
+                let reason = layout_wrapped(ui.painter(),
+                    "A localized long unavailable reason must remain readable without covering the rail or touching another setting.",
+                    egui::FontId::proportional(12.0 * u), Color32::WHITE, room.width(), usize::MAX);
+                assert!(reason.rows.len() > 1);
+                let (card, same_track, same_icon, reason_rect) =
+                    audio_slider_layout(origin, width, u, reason.size().y);
+                assert_eq!(same_track, track);
+                assert_eq!(same_icon, icon);
+                assert!(card.contains_rect(reason_rect) && reason_rect.top() >= track.bottom());
+                assert!(card.height() > plain.height());
+                assert!(!track.contains(reason_rect.center()));
+                let clip = card;
+                assert_eq!(super::audio_footer_steps(true, Some(50), 100, false, false, track, clip), (true, true));
+                assert_eq!(super::audio_footer_steps(false, Some(50), 100, false, false, track, clip), (false, false));
+            }
+        });
+        out.textures_delta.clear();
+    }
+
     fn paint_audio_mic(p: &egui::Painter, c: egui::Pos2, u: f32, ink: Color32) {
         let stroke = egui::Stroke::new(1.5 * u, ink);
         p.rect_filled(Rect::from_center_size(c - vec2(0., 3.*u), vec2(6.*u, 12.*u)), paint::radius(3.*u), ink);
@@ -3056,7 +3130,65 @@ mod row_renderer {
                         // The next live field starts directly at the group's lower edge.
                         y = r.bottom();
                     }
+                    Row::DownloadReadout { identity, label, value } => {
+                        // Both skin/layout paths use the same actual app/owner identity
+                        // and a single measured rectangle for drawing, focus and reveal.
+                        let id = identity.focus_id();
+                        let reference = gap_style.filter(|_| gap8_downloads);
+                        let status_s = if calibrated { row_scale } else { s };
+                        let (inset, vertical, gap, minimum) = if let Some(style) = reference {
+                            (34.0 * style.unit, 22.0 * style.unit, 5.0 * style.unit, 120.0 * style.unit)
+                        } else if steam_skin {
+                            (steam_skin_settings::settings_field_inset(width, status_s),
+                             10.0 * status_s, 4.0 * status_s,
+                             (46.0 * status_s).max(steam_skin_settings::MIN_TOUCH_TARGET_PX))
+                        } else {
+                            (16.0 * s, 10.0 * s, 4.0 * s, 76.0 * s)
+                        };
+                        let layout = gap1a::QueueReadoutLayout::measure(&q, pos2(x,y), width, &label, &value,
+                            field_label_font.clone(), field_note_font.clone(), inset, vertical, gap, minimum);
+                        let r = layout.rect;
+                        let bounds = (id, r.top() - row_top, r.bottom() - row_top);
+                        let row_idx = rendered_rows.len();
+                        rendered_rows.push(bounds);
+                        first_row.get_or_insert(bounds);
+                        let hit = body_input.focus_item(&mut bp.focus, &child, id, r, row_clip);
+                        let p = q.with_clip_rect(q.clip_rect().intersect(row_clip));
+                        let (ink, dim) = if let Some(style) = reference {
+                            p.rect_filled(r, paint::radius(5.0 * style.unit),
+                                if hit.focused { Color32::from_rgb(60,64,70) } else { Color32::from_rgb(35,38,46) });
+                            if hit.focused {
+                                p.rect_stroke(r, paint::radius(5.0 * style.unit),
+                                    egui::Stroke::new(2.0 * style.unit, Color32::from_gray(180)), egui::StrokeKind::Inside);
+                            }
+                            (if hit.focused { Color32::WHITE } else { Color32::from_rgb(220,222,223) },
+                             Color32::from_rgb(159,169,180))
+                        } else if steam_skin {
+                            steam_skin_settings::paint_settings_field_card(&p, r, hit.focused, status_s);
+                            (if hit.focused { SpPalette::HIGH_EMPHASIS } else { steam_skin_settings::COLOR_SETTING_LABEL },
+                             steam_skin_settings::COLOR_SETTING_SECONDARY)
+                        } else {
+                            p.rect_filled(r, paint::radius(14.0 * s), f.t.surface.gamma_multiply(0.55));
+                            if hit.focused { bp.focus.ring_around_clipped(r, 14.0 * s, row_clip); }
+                            (f.t.text, f.t.text_dim)
+                        };
+                        layout.paint(&p, ink, dim);
+                        if hit.focused {
+                            bp.settings.last_row_index = Some(row_idx);
+                            reveal = Some(bounds);
+                        }
+                        // Read-only: registering a row never creates an Act.
+                        y = r.bottom() + row_gap;
+                    }
                     Row::Info { label, value } => {
+                        if steam_skin && steam_launcher && section == BLUETOOTH
+                            && system::bluetooth_group_heading(&label, &value)
+                        {
+                            // A presentation-only group header is not registered
+                            // as a body row and cannot gain focus or dispatch.
+                            paint_calibrated_subheader(&mut y, &label, false);
+                            continue;
+                        }
                         if steam_skin && steam_launcher && section==SYSTEM && label==t!("Software Updates")
                             && (value==t!("Checking")||value==t!("Check for updates"))
                         {
@@ -3667,21 +3799,21 @@ mod row_renderer {
                             && matches!(key.as_str(), "audio-master-volume" | "audio-mic-gain")
                         {
                             let u = control_scale;
-                            let card = Rect::from_min_size(pos2(x, y), vec2(width, (35.0*u).max(paint::MIN_HIT_TARGET_PX)));
+                            let ink = if audio.enabled { SpPalette::HIGH_EMPHASIS } else { SpPalette::GREYNEUTRAL_12 };
+                            let (_, _, _, reason_room) = audio_slider_layout(pos2(x, y), width, u, 0.0);
+                            let reason = (!audio.enabled && !note.is_empty()).then(|| layout_wrapped(
+                                &q, &note, field_note_font.clone(), ink, reason_room.width(), usize::MAX));
+                            let (card, track, icon, reason_rect) = audio_slider_layout(pos2(x, y), width, u,
+                                reason.as_ref().map_or(0.0, |g| g.size().y));
                             y = card.bottom() + row_gap;
                             let (id, hit, shown) = register_row(bp, &child, &mut rendered_rows,
                                 &mut first_row, &mut reveal, &key, card, paint::qa_choice_label(&label).unwrap_or(""));
                             let p = q.with_clip_rect(shown.intersect(row_clip));
-                            let inset = (44.0*u).min(width * 0.40);
-                            let icon = pos2(shown.left() + inset * 0.50, shown.center().y);
-                            let ink = if audio.enabled { SpPalette::HIGH_EMPHASIS } else { SpPalette::GREYNEUTRAL_12 };
                             if key == "audio-mic-gain" {
                                 paint_audio_mic(&p, icon, u, ink);
                             } else {
                                 paint_audio_speaker(&p, icon, u, ink);
                             }
-                            let track = Rect::from_min_max(pos2(shown.left() + inset, shown.top()),
-                                pos2(shown.right(), shown.bottom()));
                             let visible = shown.intersect(row_clip);
                             let touch = track.intersect(visible);
                             let allowed = audio.enabled && !skin_overlay && child.is_enabled() && touch.is_positive()
@@ -3722,13 +3854,8 @@ mod row_renderer {
                             );
                             super::publish_audio_footer(child.ctx(), id, bp.page_focus_epoch,
                                 bp.page_since.to_bits(), track, actual_clip, steps);
-                            if !audio.enabled && !note.is_empty() {
-                                let badge = layout_wrapped(&p, &note, field_note_font.clone(), ink,
-                                    (track.width()-20.0*u).max(1.), 1);
-                                let badge_r = Align2::RIGHT_CENTER.anchor_size(
-                                    pos2(track.right()-8.0*u, track.center().y), badge.size() + vec2(12.0*u, 2.0*u));
-                                p.rect_filled(badge_r, paint::radius(2.*u), Color32::from_rgb(36, 39, 46));
-                                p.galley(badge_r.min + vec2(6.*u, 1.*u), badge, ink);
+                            if let Some(reason) = reason {
+                                p.galley(reason_rect.min, reason, ink);
                             }
                             let (pos, pressed, down, released) = child.input(|i| (
                                 i.pointer.interact_pos(), i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.primary_released(),
@@ -4941,6 +5068,11 @@ mod categories {
                 return rows;
             }
             if bp.settings.section == BLUETOOTH {
+                // A confirmed normal off already explains itself via the
+                // controls. Retain Refresh and every exceptional entry.
+                if !bp.in_game() && system::bluetooth_quiet_off_rows(&rows) {
+                    return rows;
+                }
                 rows.insert(0, Row::Button {
                     key: bluetooth_overview::ENTRY_KEY.into(),
                     icon: icons::INFO,
@@ -5715,6 +5847,41 @@ mod columns {
             let gap18_inventory = reference.is_some() && controller_inventory && bp.settings.input_test.is_none();
             let gap18_advanced = gap18_inventory && bp.settings.gap18_advanced_parent.is_some();
             let list_rows = if gap18_inventory { gap18_inventory::project(list_rows, gap18_advanced) } else { list_rows };
+            // A prior queue app can survive reordered rows and both renderer
+            // layouts, but a removed or different-login app cannot transfer
+            // its old directional/confirm edge to a replacement.
+            let mut queue_focus_retargeted = false;
+            if bp.settings.section == DOWNLOADS && steam_skin && steam_launcher
+                && !mixed_section && !skin_overlay
+            {
+                let next = list_rows.iter().filter_map(|row| match row {
+                    Row::DownloadReadout { identity, .. } => Some(identity.focus_id()),
+                    _ => None,
+                }).collect::<Vec<_>>();
+                let prior = &bp.settings.download_readout_rows;
+                let current = bp.focus.current;
+                let in_body = current.is_some_and(|id| !is_nav(Some(id)) && !is_tab(Some(id))
+                    && !crate::bigpicture::is_bar_id(id));
+                let selected = was.filter(|id| prior.contains(id)).or(current);
+                if column_move == SettingsColumnMove::Stay && in_body
+                    && let Some(target) = super::download_readout_correction(prior, &next, selected)
+                {
+                    queue_focus_retargeted = true;
+                    bp.focus.take_press();
+                    bp.settings.last_row_index = None;
+                    bp.settings.rows_paused = None;
+                    bp.settings.pending_step = None;
+                    if let Some(id) = target {
+                        bp.focus.redirect_direction(id);
+                        bp.settings.last_focus = Some(id);
+                    } else {
+                        focus_current_section_rail(bp);
+                    }
+                }
+                bp.settings.download_readout_rows = next;
+            } else if bp.settings.section != DOWNLOADS || !steam_skin || !steam_launcher {
+                bp.settings.download_readout_rows.clear();
+            }
             // Resolve the projected Controller roster before stale previous
             // geometry or a cached row index can admit a same-frame action.
             let mut controller_focus=None;
@@ -5887,10 +6054,10 @@ mod columns {
             let body_input = dropdowns::W21BodyInput {
                 native: steam_skin,
                 active: !mixed_section && !skin_overlay && ui.is_enabled()
-                    && !controller_block_input && !storage_block_input
+                    && !controller_block_input && !storage_block_input && !queue_focus_retargeted
                     && matches!(bp.page(), Page::Settings) && crate::bigpicture::handoff::focused(ctx),
                 scrolling,
-                direction: if storage_block_input { None } else { dir },
+                direction: if storage_block_input || queue_focus_retargeted { None } else { dir },
                 clip: area.intersect(ui.clip_rect()),
                 reveal: std::cell::Cell::new(None),
             };
@@ -5901,7 +6068,7 @@ mod columns {
                     reference: body_reference, gap_style, gap_group, gap2, gap2_system, gap7_screen, gap8_downloads, gap1b_cards,
                     gap19_security, download_unit, controller_inventory, visible_controller_cards, gap18_inventory,
                     gap18_advanced, security_grouped, security_more_open, security_more_id, skin_overlay,
-                    dir: if storage_block_input { None } else { dir },
+                    dir: if storage_block_input || queue_focus_retargeted { None } else { dir },
                 }.render(bp, ui, f, list_rows, &body_input);
             if steam_skin {
                 bp.settings.pending_step = None;
@@ -6002,7 +6169,7 @@ mod columns {
             // Leading info rows can fill the entire viewport. Reveal the first
             // actionable row before stepping the scroller, including on A / Right.
             let mut entry = first_row.filter(|_| (enter_rows || into_rows)
-                && !controller_retargeted && !storage_retargeted && !storage_block_input);
+                && !controller_retargeted && !storage_retargeted && !storage_block_input && !queue_focus_retargeted);
             // User explicitly entered Notifications' body. A previously
             // focused real account cell is restored only for this login and
             // when current rows actually contain it; never submit on return.
@@ -6046,13 +6213,13 @@ mod columns {
                 bp.settings.last_row_index = rendered_rows.iter().position(|(row,_,_)|*row==id);
             }
             let activated_row = picked.is_some() || picked_step.is_some();
-            let manual = !storage_block_input
+            let manual = !storage_block_input && !queue_focus_retargeted
                 && (wheel != 0.0 || f.stick_scroll != 0.0 || f.lt || f.rt || bp.focus.by_pointer);
             let reveal = Self::follow_row(
                 &mut bp.settings.rows_paused,
                 entry.or(reveal),
                 entry.is_none() && !activated_row && reveal_only.is_none() && manual,
-                entry.is_some() || storage_retargeted
+                entry.is_some() || storage_retargeted || queue_focus_retargeted
                     || (dir.is_some() && !controller_block_input && !storage_block_input)
                     || activated_row || reveal_only.is_some(),
             );
@@ -6291,6 +6458,7 @@ mod page_session {
             self.reset_themes_navigation();
             self.last_focus = None;
             self.last_row_index = None;
+            self.download_readout_rows.clear();
             self.root_row_ids.clear();
             self.root_rendered = false;
             self.nav_paused = None;

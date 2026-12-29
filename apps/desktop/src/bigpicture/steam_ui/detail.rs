@@ -235,6 +235,7 @@ struct Re5Activity {
     avatar: Option<String>,
     // UTF-8 boundary at the actual localized game-name argument.
     inline_game_at: Option<usize>,
+    user_status: bool,
 }
 
 #[derive(Default)]
@@ -697,6 +698,7 @@ fn re5_social(state: &client::State, app_id: AppId) -> Re5Social {
         let (title, inline_game_at) = activity_row_title(&n.kind, name, game, n.time);
         result.activity.push(Re5Activity {
             target, time: n.time, avatar, inline_game_at,
+            user_status: matches!(&n.kind, AppUserNewsKind::UserStatus(_)),
             item: DetailActivityItem {
                 title, subtitle: activity_date(n.time, now), open_news_index: None,
                 news_focus: None, event_time: None, image: None,
@@ -4463,6 +4465,94 @@ fn re5_tab_edge_shoulders(p: &Painter, strip: Rect, view: Rect, clip: Rect, fami
 }
 
 
+/// Preserve the complete supplied status text on the Activity page. The
+/// profile action does not open a post reader, so truncation would lose it.
+fn activity_status_galley(ui: &Ui, title: &str, width: f32, s: f32) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple(title.to_owned(), w::font(15.0 * s),
+        Color32::PLACEHOLDER, (width - 24.0 * s).max(1.0));
+    job.wrap.break_anywhere = true;
+    ui.painter().layout_job(job)
+}
+
+fn activity_status_needs_wrap(ui: &Ui, title: &str, width: f32, s: f32, avatar: bool) -> bool {
+    let hint_width = paint::text_width(ui.painter(), t!("Open profile"),
+        w::font(SpTypography::ACTIVITY_META * s)) + 12.0 * s;
+    let available = (width - 24.0 * s - hint_width - if avatar { 42.0 * s } else { 0.0 }).max(1.0);
+    title.contains('\n') || paint::text_width(ui.painter(), title, w::font(15.0 * s)) > available
+}
+
+fn activity_status_read_id(app: AppId, visit: u64, target: DetailActivityTarget, index: usize) -> Id {
+    private_ui_id(("detail-activity-status-read", app, visit, target, index))
+}
+
+/// A long status has one real profile opener and as many non-activating
+/// reading stops as the measured body needs. No body-sized fake button whose
+/// full hit can never fit between the pinned tabs and footer.
+#[allow(clippy::too_many_arguments)]
+fn draw_long_activity_status(
+    bp: &mut BigPicture, ui: &Ui, app: AppId, target: DetailActivityTarget,
+    area: Rect, clip: Rect, title: &str, avatar: Option<&str>, s: f32,
+    intent: Option<DetailNavIntent>, interactive: bool,
+) -> (f32, bool) {
+    let galley = activity_status_galley(ui, title, area.width(), s);
+    let hint = t!("Open profile");
+    let mut hint_job = egui::text::LayoutJob::simple(hint.to_owned(),
+        w::font(SpTypography::ACTIVITY_META * s), Color32::PLACEHOLDER,
+        (area.width() - 24.0 * s - if avatar.is_some() { 42.0 * s } else { 0.0 }).max(1.0));
+    hint_job.wrap.break_anywhere = true;
+    let hint_galley = ui.painter().layout_job(hint_job);
+    let header_h = if intent.is_some() {
+        (44.0 * s).max(paint::MIN_HIT_TARGET_PX).max(hint_galley.size().y + 16.0 * s)
+    } else { 0.0 };
+    let header = Rect::from_min_size(area.min, vec2(area.width(), header_h));
+    let body_top = area.top() + header_h + 12.0 * s;
+    let body_height = galley.size().y.max(1.0);
+    let height = header_h + body_height + 24.0 * s;
+    let card = Rect::from_min_size(area.min, vec2(area.width(), height));
+
+    let hit = intent.map(|intent| detail_nav_row(bp, ui, intent, header, clip, interactive));
+    let focused = hit.as_ref().is_some_and(|(hit, _)| hit.focused);
+    let glow = hit.as_ref().map_or(0.0, |(hit, _)| hit.glow);
+    let opened = hit.as_ref().is_some_and(|(_, open)| *open);
+    if card.intersects(clip) {
+        let p = ui.painter().with_clip_rect(clip.intersect(card));
+        let ink = paint_detail_activity_event_surface(&p, card, focused, glow);
+        if header_h > 0.0 {
+            if let Some(url) = avatar {
+                let photo = Rect::from_center_size(pos2(header.left() + 28.0 * s, header.center().y),
+                    vec2(32.0 * s, 32.0 * s));
+                if photo.intersects(clip) && let Some(tex) = w::cover_texture_first(ui, photo, &[url]) {
+                    p.image(tex.id, photo, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
+                }
+            }
+            // The only actionable header remains the same scoped profile
+            // opener. No status content is included in QA/debug metadata.
+            let pos = pos2(header.right() - 12.0 * s - hint_galley.size().x,
+                header.center().y - hint_galley.size().y * 0.5);
+            p.galley(pos, hint_galley, ink);
+        }
+        p.galley(pos2(area.left() + 12.0 * s, body_top), galley, ink);
+    }
+    // Fixed slices depend on text/scale, not the moving sticky clip. A long
+    // body can be read to the bottom using D-pad without issuing a profile
+    // action, including when its entire height exceeds today's viewport.
+    let slice = (64.0 * s).max(paint::MIN_HIT_TARGET_PX);
+    let mut offset = 0.0;
+    let mut index = 0;
+    while offset < body_height {
+        let h = (body_height - offset).min(slice);
+        let id = activity_status_read_id(app, bp.page_focus_epoch, target, index);
+        let r = Rect::from_min_size(pos2(area.left(), body_top + offset), vec2(area.width(), h));
+        if bp.focus.current == Some(id) { bp.focus.take_press(); }
+        if bp.focus.item(ui, id, r, Rect::NOTHING, super::super::focus::Place::Page).focused {
+            bp.focus.hide_ring();
+        }
+        offset += slice;
+        index += 1;
+    }
+    (height, opened)
+}
+
 // Register geometric reading stops, not fake buttons. The D-pad can reveal
 // them using normal page focus; there is no pointer hit, A action or ring.
 fn register_activity_read_stop(
@@ -4620,9 +4710,9 @@ fn draw_activity_tab_observed(
     // Focus::item clips pointer interaction only; Page scrolling then reveals the focused row.
     let mut timeline:Vec<_>=model.activities.iter().map(|item| {
         let time = item.event_time;
-        (false, item, time, None::<&str>, None, None)
+        (false, item, time, None::<&str>, None, None, false)
     }).chain(social.into_iter().flat_map(|s|s.activity.iter()).map(|r| {
-        (true, &r.item, Some(r.time), r.avatar.as_deref(), r.inline_game_at, Some(r.target))
+        (true, &r.item, Some(r.time), r.avatar.as_deref(), r.inline_game_at, Some(r.target), r.user_status)
     })).collect();
     if social.is_some(){
         timeline.sort_by(|a,b| {
@@ -4677,7 +4767,7 @@ fn draw_activity_tab_observed(
     let mut previous_news = None;
     let mut last_native_date:Option<String>=None;
     let now=activity_now();
-    for (idx, (from_friend, item, time, avatar, inline_game_at, target)) in timeline.into_iter().enumerate() {
+    for (idx, (from_friend, item, time, avatar, inline_game_at, target, user_status)) in timeline.into_iter().enumerate() {
         let intent = navigation.scope.zip(target).map(|(scope, target)| DetailNavIntent {
             scope, target: DetailNavTarget::Activity(target),
         });
@@ -4709,6 +4799,18 @@ fn draw_activity_tab_observed(
                 y=hdr.bottom()+4.0*s;
             }
             last_native_date=sub.map(str::to_owned);
+        }
+        if user_status && let Some(target) = target
+            && activity_status_needs_wrap(ui, &item.title, width, s, avatar.is_some())
+        {
+            let (h, open) = draw_long_activity_status(bp, ui, model.app_id, target,
+                Rect::from_min_size(pos2(left, y), vec2(width, 1.0)), clip,
+                &item.title, avatar, s, intent, navigation.interactive);
+            if open && action.is_none() && auxiliary.is_none() && let Some(intent) = intent {
+                *auxiliary = Some(DetailAuxiliary::Navigate(intent));
+            }
+            y += h + 12.0 * s;
+            continue;
         }
         if let (Some(news_idx), Some(news_focus)) = (item.open_news_index, item.news_focus_id(model.app_id, idx)) {
             if gap2 && let Some(url) = item.image.as_deref().filter(|url| !url.is_empty()) {
@@ -6149,6 +6251,42 @@ mod tests {
     }
 
     #[test]
+    fn w50_status_keyboard_back_restores_exact_opener_without_post_or_cross_app_draft() {
+        let scope = status_fixture(Some(12));
+        let page = Page::Game(12);
+        let mut bp = BigPicture::default();
+        bp.stack.push(page.clone());
+        bp.page_focus_epoch = scope.visit;
+        bp.steam_detail_tab = DetailTab::Activity;
+        assert!(bp.open_status_draft(scope));
+        let original = bp.status_osk_target(&page).expect("status keyboard");
+        bp.detail_status.as_mut().unwrap().text = "synthetic draft".into();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = client::Client::from_sender(tx);
+        let ctx = egui::Context::default();
+        let effect = crate::bigpicture::apply_field_overlay_action(
+            &mut bp, &page, crate::bigpicture::osk::OverlayAction::Hide,
+            &ctx, scope.owner, &client, 300.0,
+        ).unwrap();
+        assert!(effect.hide && !effect.submitted);
+        assert_eq!(bp.focus.current, Some(status_editor_id(12)));
+        assert!(bp.status_osk_target(&page).is_none());
+        let d = bp.detail_status.as_ref().expect("hidden, not posted");
+        assert_eq!(d.text, "synthetic draft");
+        assert!(!d.can_confirm() && !d.editing && bp.status_intent.is_none());
+        assert!(rx.try_recv().is_err());
+
+        bp.park_status_draft();
+        let other = StatusScope { app_id: Some(13), visit: scope.visit + 1, ..scope };
+        bp.stack.push(Page::Game(13));
+        bp.page_focus_epoch = other.visit;
+        assert!(bp.open_status_draft(other));
+        assert!(bp.detail_status.as_ref().unwrap().text.is_empty());
+        assert_ne!(bp.status_osk_target(&Page::Game(13)), Some(original));
+        assert_eq!(bp.focus.current, Some(status_editor_id(13)));
+    }
+
+    #[test]
     fn w38_status_rejected_needs_fresh_edit_review_and_explicit_retry() {
         let scope = status_fixture(Some(12));
         let mut draft = DetailStatusDraft::new(scope, 5);
@@ -6249,6 +6387,59 @@ mod tests {
                 assert_eq!(bp.status_intent.is_some_and(|intent|
                     intent.scope == scope && intent.action == StatusAction::Open), expected);
             }
+        }
+    }
+
+    #[test]
+    fn w50_long_activity_status_reading_reaches_footer_without_profile_activation() {
+        use super::super::super::focus::{Place, Scroller};
+        let app = 42;
+        let scope = DetailNavScope {
+            owner: 101, epoch: 7, app, visit: 8, arrived: 0,
+            tab: DetailTab::Activity, language: detail_language(),
+        };
+        let target = DetailActivityTarget { actor: 102, event: Id::new("synthetic-long-status") };
+        let intent = DetailNavIntent { scope, target: DetailNavTarget::Activity(target) };
+        let text = "Synthetic long status text with a readable tail. ".repeat(19);
+        for s in [1.0, 1.25, 1.5] {
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(640.0, 360.0));
+            let clip = Rect::from_min_max(pos2(0.0, 64.0), pos2(640.0, 308.0));
+            let area = Rect::from_min_size(pos2(24.0, 76.0), vec2(300.0, 1.0));
+            let mut bp = BigPicture::default();
+            bp.page_focus_epoch = scope.visit;
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), focused: true, ..Default::default()
+            }, |ui| {
+                ui.set_clip_rect(clip);
+                assert!(activity_status_needs_wrap(ui, &text, area.width(), s, false));
+                let galley = activity_status_galley(ui, &text, area.width(), s);
+                assert!(!galley.elided && galley.job.text == text);
+                let slice = (64.0 * s).max(paint::MIN_HIT_TARGET_PX);
+                let count = (galley.size().y.max(1.0) / slice).ceil() as usize;
+                assert!(count > 1);
+                let last = activity_status_read_id(app, scope.visit, target, count - 1);
+                bp.focus.current = Some(last);
+                bp.focus.begin(ui, None, true);
+                let (height, opened) = draw_long_activity_status(&mut bp, ui, app, target,
+                    area, clip, &text, None, s, Some(intent), true);
+                assert!(!opened);
+                assert!(bp.focus.exists(scope.focus_id(intent.target)));
+                let (r, Place::Page) = bp.focus.focused().expect("last reading stop")
+                    else { panic!("reading stop is on the page") };
+                let g = DetailReveal { app, pass: ui.ctx().cumulative_pass_nr(),
+                    viewport: ui.ctx().viewport_id(), epoch: scope.visit, foreground: clip,
+                    body: clip, pinned_body_top: clip.top(), pinned: true,
+                    painted_scroll: 0.0, scale: s };
+                let mut scroll = Scroller::default();
+                g.reveal(&mut scroll, last, r);
+                scroll.clamp(height + area.top() - clip.top() + 36.0 * s, clip.height());
+                assert!(scroll.target > 0.0);
+                assert!(clip.expand(0.1).contains_rect(r.translate(vec2(0.0, -scroll.target))));
+                assert_ne!(last, activity_status_read_id(app, scope.visit + 1, target, count - 1));
+            });
+            out.textures_delta.clear();
         }
     }
 
