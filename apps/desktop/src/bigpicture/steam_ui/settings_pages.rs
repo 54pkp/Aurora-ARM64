@@ -290,6 +290,18 @@ fn global_recording_mode_index(mode: crate::bigpicture::system::recording::Recor
     GLOBAL_RECORDING_MODES.iter().position(|&item| item == mode).expect("all recording modes")
 }
 
+fn commit_presented_recording_mode(
+    change: host::ChoiceChange,
+    shown: RecordingMode,
+    current: RecordingMode,
+    persist: impl FnOnce(RecordingMode) -> std::io::Result<RecordingMode>,
+) -> std::io::Result<bool> {
+    if shown != current {
+        return Err(std::io::Error::other(t!("Recording state changed")));
+    }
+    persist_recording_mode_choice(change, current, persist)
+}
+
 /// A mode choice first commits the global preference. Selecting the same
 /// value does not touch persistence, capture or the current review.
 fn persist_recording_mode_choice(
@@ -1032,6 +1044,16 @@ mod tests {
         assert!(steam_recording_parameter_visible(Manual,Some("rec-max-storage")));
         assert!(!steam_recording_parameter_visible(Manual,Some("rec-buffer-min")));
         assert!(steam_recording_parameter_visible(Manual,None));
+    }
+
+    #[test]
+    fn w52_stale_mode_card_neither_commits_nor_revokes_the_live_review() {
+        use crate::bigpicture::system::recording::RecordingMode::*;
+        for (shown, current) in [(Manual, Off), (Background, Manual), (Off, Background)] {
+            let result = commit_presented_recording_mode(host::ChoiceChange::Pick(2), shown, current,
+                |_| panic!("stale mode card must not write"));
+            assert!(finish_recording_mode_choice(result, || panic!("preserve review")).is_some());
+        }
     }
 
     #[test]
@@ -5043,7 +5065,7 @@ mod categories {
                         let result = {
                             let mut manager = RecordingManager::global().lock().unwrap_or_else(|e| e.into_inner());
                             let mut config = manager.config().clone();
-                            super::persist_recording_mode_choice(change, config.mode, |next| {
+                            super::commit_presented_recording_mode(change, global_mode, config.mode, |next| {
                                 config.mode = next;
                                 manager.update_config(config)?;
                                 Ok(manager.config().mode)
@@ -5097,6 +5119,14 @@ mod categories {
                     RecentRecordingState::Failed { reason } => reason.message().into(),
                 };
                 rows.push(Row::Info { label: t!("Recording status").into(), value });
+            }
+            if global_mode != RecordingMode::Off
+                && let Some((label, instruction)) =
+                    crate::bigpicture::settings::recording_property_input::recording_replay_instruction(
+                        control.app_id, mode, control.state.as_ref(), control.recent.as_ref(),
+                    )
+            {
+                rows.push(Row::Info { label: label.into(), value: instruction.into() });
             }
             let lease = visit.lease;
             let discard = visit.discard_review;
