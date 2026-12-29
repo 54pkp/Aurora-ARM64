@@ -873,7 +873,13 @@ fn parse_pulse_streams(raw: &str, require_channels: bool) -> PulseStreamSample {
         // independently mutable application. Keep its identity claims for
         // ambiguity accounting even though it can never publish controls.
         let internal = mono::auxiliary_outlet(node_name.flatten(), node_group.flatten());
-        let mut observed_volume = (!internal && volume_fields == 1
+        // An invalid/conflicting process claim may keep a row in the inventory,
+        // but its levels cannot be published as evidence for an app.
+        let level_identity_ok = !internal
+            && secure_pid != Some(None)
+            && (secure_pid.is_some() || client_pid != Some(None));
+        let observed_mute = level_identity_ok.then_some(muted.flatten()).flatten();
+        let mut observed_volume = (level_identity_ok && volume_fields == 1
             && volume_buf.split(|c: char| c.is_whitespace() || c == ',' || c == '/')
                 .filter_map(|token| token.strip_suffix('%'))
                 .all(|pct| pct.parse::<u32>().is_ok()))
@@ -916,7 +922,7 @@ fn parse_pulse_streams(raw: &str, require_channels: bool) -> PulseStreamSample {
                     process_pid: secure_pid.unwrap_or_else(|| client_pid.flatten()),
                     secure_pid: trusted_pid.filter(|pid| *pid != 0),
                     observed_gain: observed_volume.is_some(),
-                    observed_mute: muted.flatten().filter(|_| !internal),
+                    observed_mute,
                     track_owner: None,
                 }),
             // Keep the legacy data shape for existing consumers; native
@@ -1560,14 +1566,16 @@ pub struct HeadphoneUnplugGuard {
     // The shared worker may be busy. Only this observation may hand its cap to Controls.
     pub(super) speaker_needs_cap: bool,
     fallback: Option<Fallback>,
-    // A busy one-slot worker is not a successful restore. Hold only this
-    // exact observed output/epoch, and for no longer than the worker lease.
+    // Hold a busy-worker retry only within the original observation's grace.
+    // The instant is the first observation, not the last retry.
     pending_restore: Option<(std::time::Instant, ReplugPlan)>,
     lifetime: std::sync::Arc<()>,
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 impl HeadphoneUnplugGuard {
+    const RESTORE_GRACE: std::time::Duration = std::time::Duration::from_millis(1500);
+
     /// Observe the currently active default output device.
     ///
     /// Returns `Some(ArgvCommand)` to mute built-in speakers when:
@@ -1583,7 +1591,14 @@ impl HeadphoneUnplugGuard {
         auto_mute_on_unplug: bool,
     ) -> Option<ArgvCommand> {
         self.speaker_needs_cap = false;
-        let output = current?;
+        let Some(output) = current else {
+            // An unknown default breaks the route lease. Keep the last
+            // personal device for speaker protection, never to replay a restore.
+            self.pending_restore = None;
+            self.fallback = None;
+            self.lifetime = std::sync::Arc::new(());
+            return None;
+        };
         #[cfg(all(target_os = "linux", target_arch = "aarch64", not(test)))]
         let (key, epoch) = Self::host_witness(output);
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64", not(test))))]
@@ -1591,9 +1606,9 @@ impl HeadphoneUnplugGuard {
         let now = std::time::Instant::now();
         let retry = self.take_pending_restore(output, &key, epoch, now);
         let was_personal = self.personal.is_some();
-        let (action, deadline) = match (self.transition(output, &key, epoch, auto_mute_on_unplug), retry) {
-            (Some(action), _) => (Some(action), now + std::time::Duration::from_millis(1500)),
-            (None, Some((until, plan))) => (Some(HotplugAction::Restore(plan)), until),
+        let (action, observed_at) = match (self.transition(output, &key, epoch, auto_mute_on_unplug), retry) {
+            (Some(action), _) => (Some(action), now),
+            (None, Some((observed_at, plan))) => (Some(HotplugAction::Restore(plan)), observed_at),
             (None, None) => (None, now),
         };
         #[cfg(all(target_os = "linux", target_arch = "aarch64", not(test)))]
@@ -1617,7 +1632,7 @@ impl HeadphoneUnplugGuard {
             return None;
         }
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64", not(test))))]
-        let _ = (was_personal, deadline);
+        let _ = (was_personal, observed_at);
         match action? {
             HotplugAction::Mute(command) => {
                 #[cfg(all(target_os = "linux", target_arch = "aarch64", not(test)))]
@@ -1630,7 +1645,7 @@ impl HeadphoneUnplugGuard {
             HotplugAction::Restore(plan) => {
                 #[cfg(all(target_os = "linux", target_arch = "aarch64", not(test)))]
                 if !Self::queue_hotplug(HotplugWork::Personal(plan.clone()), std::sync::Arc::downgrade(&self.lifetime)) {
-                    self.pending_restore = Some((deadline, plan));
+                    self.pending_restore = Some((observed_at, plan));
                 }
                 #[cfg(not(all(target_os = "linux", target_arch = "aarch64", not(test))))]
                 let _ = plan;
@@ -1641,8 +1656,9 @@ impl HeadphoneUnplugGuard {
 
     fn take_pending_restore(&mut self, output: &AudioOutputDevice, key: &str, epoch: u64,
         now: std::time::Instant) -> Option<(std::time::Instant, ReplugPlan)> {
-        self.pending_restore.take().filter(|(until, plan)| {
-            now < *until && output.is_default && !key.is_empty() && plan.personal_key == key
+        self.pending_restore.take().filter(|(observed_at, plan)| {
+            now.checked_duration_since(*observed_at).is_some_and(|age| age < Self::RESTORE_GRACE)
+                && output.is_default && !key.is_empty() && plan.personal_key == key
                 && plan.write_epoch == epoch && &plan.observed == output
         })
     }
@@ -1987,7 +2003,7 @@ Clients
     fn busy_worker_reoffers_only_fresh_unchanged_personal_output_once() {
         use std::time::{Duration, Instant};
         let now = Instant::now();
-        let until = now + Duration::from_secs(1);
+        let until = now + HeadphoneUnplugGuard::RESTORE_GRACE;
         let device = AudioOutputDevice { id: "bluez_output.headset".into(), friendly_name: "BT".into(),
             device_kind: AudioDeviceKind::BluetoothA2dp, volume_pct: 62, muted: true,
             is_default: true, bluetooth_codec: None };
@@ -1995,13 +2011,24 @@ Clients
         previously.muted = false;
         let plan = ReplugPlan { personal_key: "serial:12".into(), speaker_key: "speaker".into(),
             previous: previously, observed: device.clone(), write_epoch: 4, protected: true };
-        let guard = || HeadphoneUnplugGuard { pending_restore: Some((until, plan.clone())), ..Default::default() };
+        let guard = || HeadphoneUnplugGuard { pending_restore: Some((now, plan.clone())), ..Default::default() };
         let mut active = guard();
         assert!(active.take_pending_restore(&device, "serial:12", 4, now).is_some());
         assert!(active.take_pending_restore(&device, "serial:12", 4, now).is_none());
         assert!(guard().take_pending_restore(&device, "serial:11", 4, now).is_none());
         assert!(guard().take_pending_restore(&device, "serial:12", 5, now).is_none());
         assert!(guard().take_pending_restore(&device, "serial:12", 4, until).is_none());
+        assert!(guard().take_pending_restore(&device, "serial:12", 4, now - Duration::from_millis(1)).is_none());
+        let mut retry = guard();
+        let before_end = until - Duration::from_millis(1);
+        retry.pending_restore = retry.take_pending_restore(&device, "serial:12", 4, before_end);
+        assert!(retry.pending_restore.is_some());
+        assert!(retry.take_pending_restore(&device, "serial:12", 4, until).is_none(), "retry must not extend grace");
+        let mut unknown = guard();
+        let old_lease = std::sync::Arc::downgrade(&unknown.lifetime);
+        assert!(unknown.observe_active_output(None, true).is_none());
+        assert!(old_lease.upgrade().is_none());
+        assert!(unknown.take_pending_restore(&device, "serial:12", 4, before_end).is_none());
         let mut user_changed = device.clone();
         user_changed.volume_pct = 0;
         assert!(guard().take_pending_restore(&user_changed, "serial:12", 4, now).is_none());
@@ -2199,6 +2226,7 @@ pub(in crate::bigpicture) struct SettingsAudioTarget {
     pub(in crate::bigpicture) kind: SettingsAudioKind,
     pub(in crate::bigpicture) index: u32,
     pub(in crate::bigpicture) serial: u64,
+    // Endpoint/card: native name. Stream: internal route key, never an argv target.
     pub(in crate::bigpicture) name: String,
 }
 
@@ -2250,13 +2278,24 @@ impl SettingsAudioSnapshot {
     }
 
     fn matching(&self, target: &SettingsAudioTarget) -> Option<&SettingsAudioNode> {
-        if self.server != target.server {
+        if self.server != target.server || target.serial == 0 || target.index == u32::MAX {
             return None;
         }
         let mut rows = self.nodes.iter().filter(|row| row.target.kind == target.kind
             && (row.target.index == target.index || row.target.serial == target.serial));
         let first = rows.next()?;
         (&first.target == target && rows.next().is_none()).then_some(first)
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn matches_level_target(&self, target: &SettingsAudioTarget) -> bool {
+        match target.kind {
+            SettingsAudioKind::Stream => target.name.starts_with(SETTINGS_STREAM_ROUTE_PREFIX),
+            SettingsAudioKind::Output | SettingsAudioKind::Input => {
+                self.current(target.kind).is_some_and(|current| &current.target == target)
+            }
+            SettingsAudioKind::Card => false,
+        }
     }
 }
 
@@ -2281,6 +2320,23 @@ fn settings_audio_serial(value: &serde_json::Value) -> Option<u64> {
 }
 
 #[cfg(any(target_os = "linux", test))]
+const SETTINGS_STREAM_ROUTE_PREFIX: &str = "pulse-stream/";
+
+#[cfg(any(target_os = "linux", test))]
+fn settings_stream_route_key(row: &serde_json::Value, props: &serde_json::Value) -> Option<String> {
+    // These belong to the same native sink-input row. Client index and the
+    // security PID are identity, not a label, and do not attest kernel birth.
+    let bound_index = |key: &str| u32::try_from(row[key].as_u64()?).ok().filter(|n| *n != u32::MAX);
+    let sink = bound_index("sink")?;
+    let client = bound_index("client")?;
+    let secure_pid = match props.get("pipewire.sec.pid") {
+        None => 0,
+        Some(pid) => u32::try_from(settings_audio_serial(pid)?).ok().filter(|pid| *pid > 1)?,
+    };
+    Some(format!("{SETTINGS_STREAM_ROUTE_PREFIX}{sink}/{client}/{secure_pid}"))
+}
+
+#[cfg(any(target_os = "linux", test))]
 pub(in crate::bigpicture) fn settings_audio_nodes(
     raw: &str,
     kind: SettingsAudioKind,
@@ -2293,8 +2349,9 @@ pub(in crate::bigpicture) fn settings_audio_nodes(
     }
     let values = serde_json::from_str::<Vec<serde_json::Value>>(raw).ok()?;
     let mut result = Vec::new();
-    let mut auxiliary_indices = std::collections::BTreeSet::new();
-    let mut auxiliary_serials = std::collections::BTreeSet::new();
+    use std::collections::BTreeSet;
+    let (mut seen_indices, mut seen_serials) = (BTreeSet::new(), BTreeSet::new());
+    let (mut ambiguous_indices, mut ambiguous_serials) = (BTreeSet::new(), BTreeSet::new());
     for row in values {
         let props = row.get("properties").unwrap_or(&serde_json::Value::Null);
         let name = row["name"].as_str().unwrap_or("");
@@ -2309,11 +2366,18 @@ pub(in crate::bigpicture) fn settings_audio_nodes(
         // Retain unknown rows for presentation. Serial zero will never authorize
         // a write, including when the server exposes an app's name but no volume.
         let serial = props.get("object.serial").and_then(settings_audio_serial).unwrap_or(0);
-        if kind == SettingsAudioKind::Stream && mono::auxiliary_outlet(prop("node.name"), prop("node.group")) {
-            auxiliary_indices.insert(index);
-            if serial != 0 { auxiliary_serials.insert(serial); }
-            continue;
-        }
+        let target_name = if kind == SettingsAudioKind::Stream {
+            // Count even omitted or incomplete rows before admitting any
+            // readback. A loopback or restarted app can claim the same ID.
+            if !seen_indices.insert(index) { ambiguous_indices.insert(index); }
+            if serial != 0 && !seen_serials.insert(serial) { ambiguous_serials.insert(serial); }
+            if mono::auxiliary_outlet(prop("node.name"), prop("node.group")) {
+                continue;
+            }
+            settings_stream_route_key(&row, props).unwrap_or_default()
+        } else {
+            name.to_owned()
+        };
         let label = [row["description"].as_str(), prop("application.name"), prop("media.name"),
             prop("device.description"), row["name"].as_str()].into_iter().flatten()
             .find(|text| !text.trim().is_empty()).unwrap_or("").chars()
@@ -2340,17 +2404,23 @@ pub(in crate::bigpicture) fn settings_audio_nodes(
         let active_profile = row["active_profile"].as_str()
             .or_else(|| row["active_profile"]["name"].as_str()).map(str::to_owned);
         result.push(SettingsAudioNode {
-            target: SettingsAudioTarget { server, kind, index, serial, name: name.to_owned() },
+            target: SettingsAudioTarget { server, kind, index, serial, name: target_name },
             label, volume, mute: row["mute"].as_bool(),
             is_default: !name.is_empty() && default == Some(name), active_profile, profiles,
         });
     }
-    // Do not let a torn auxiliary/game pair publish a fresh mute or gain by
-    // making its duplicate ID look unique. Unrelated app rows keep their levels.
-    for node in &mut result {
-        if auxiliary_indices.contains(&node.target.index) || auxiliary_serials.contains(&node.target.serial) {
-            node.volume = None;
-            node.mute = None;
+    if kind == SettingsAudioKind::Stream {
+        // Keep labels but never publish an unverifiable mute/gain or reuse an
+        // old control key. Other tracks retain their independently read levels.
+        for node in &mut result {
+            let target = &mut node.target;
+            if target.serial == 0 || target.name.is_empty()
+                || ambiguous_indices.contains(&target.index) || ambiguous_serials.contains(&target.serial)
+            {
+                target.name.clear();
+                node.volume = None;
+                node.mute = None;
+            }
         }
     }
     Some(result)
@@ -2610,15 +2680,11 @@ impl SettingsAudioRequest {
         use SettingsAudioEdit::*;
         use SettingsAudioKind::*;
         let row = snapshot.matching(&self.target)?;
-        if row.target.serial == 0 {
-            return None;
-        }
         let index = row.target.index.to_string();
-        let checked_default = |kind| snapshot.current(kind).is_some_and(|current| current.target == self.target);
         let args = match (&self.edit, self.target.kind) {
             (Gain { was, to, muted }, kind @ (Output | Input | Stream))
                 if was != to && *to <= MAX_VOLUME_PCT && row.volume == Some(*was)
-                    && row.mute == Some(*muted) && (kind == Stream || checked_default(kind)) =>
+                    && row.mute == Some(*muted) && snapshot.matches_level_target(&self.target) =>
             {
                 let verb = match kind {
                     Output => "set-sink-volume",
@@ -2630,7 +2696,7 @@ impl SettingsAudioRequest {
             }
             (Mute { was, to }, kind @ (Input | Stream))
                 if was != to && row.mute == Some(*was)
-                    && (kind == Stream || *to && checked_default(Input)) =>
+                    && (kind == Stream || *to) && snapshot.matches_level_target(&self.target) =>
             {
                 let verb = if kind == Input { "set-source-mute" } else { "set-sink-input-mute" };
                 vec![verb.to_owned(), index, if *to { "1" } else { "0" }.to_owned()]
@@ -2683,10 +2749,12 @@ impl SettingsAudioRequest {
         }
         let Some(row) = snapshot.matching(&self.target) else { return false; };
         match &self.edit {
-            SettingsAudioEdit::Gain { to, muted, .. } => row.volume == Some(*to) && row.mute == Some(*muted)
-                && (self.target.kind == SettingsAudioKind::Stream || row.is_default),
-            SettingsAudioEdit::Mute { to, .. } => row.mute == Some(*to)
-                && (self.target.kind == SettingsAudioKind::Stream || row.is_default),
+            SettingsAudioEdit::Gain { was, to, muted } => was != to && *to <= MAX_VOLUME_PCT
+                && row.volume == Some(*to) && row.mute == Some(*muted)
+                && snapshot.matches_level_target(&self.target),
+            SettingsAudioEdit::Mute { was, to } => was != to && row.mute == Some(*to)
+                && (self.target.kind == SettingsAudioKind::Stream || self.target.kind == SettingsAudioKind::Input && *to)
+                && snapshot.matches_level_target(&self.target),
             SettingsAudioEdit::Pin { policy, ceiling, input_mute, .. } => row.is_default
                 && snapshot.current(self.target.kind).is_some_and(|node| node.target == self.target)
                 && snapshot.policy.as_ref().is_some_and(|after| policy.pin_receipt(after, &row.target))
@@ -3019,7 +3087,7 @@ mod w47_pulse_track_tests {
         let group = "aurora.accessibility.mono.313-4";
         let name = format!("{group}.out");
         let jsonrow = |index:u32, serial:u64, node:&str, group:&str, muted:bool| serde_json::json!({
-            "index":index,"mute":muted,"description":"Aurora Mono Audio",
+            "index":index,"sink":9,"client":31,"mute":muted,"description":"Aurora Mono Audio",
             "volume":{"front-left":{"value_percent":"25%"},"front-right":{"value_percent":"75%"}},
             "properties":{"object.serial":serial,"node.name":node,"node.group":group}
         });
@@ -3133,6 +3201,178 @@ mod w47_pulse_track_tests {
             PulseTrackOwner { sink_serial: 91, ..owner },
         ] {
             assert!(!bound.same_track(PulseStreamReceipt { track_owner: Some(changed), ..bound }));
+        }
+    }
+}
+
+#[cfg(test)]
+mod w52_device_volume_grace_tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    const SERVER: SettingsAudioServer = SettingsAudioServer {
+        cookie: 7,
+        socket_device: 1,
+        socket_inode: 2,
+    };
+
+    fn stream(index: u32, serial: u64, sink: u32, client: u32, pid: u32) -> Value {
+        json!({
+            "index": index, "sink": sink, "client": client, "mute": false,
+            "volume": {"mono": {"value_percent": "50%"}},
+            "properties": {
+                "application.name": "Player", "object.serial": serial, "pipewire.sec.pid": pid,
+            },
+        })
+    }
+
+    fn snapshot(rows: &[Value], server: SettingsAudioServer) -> SettingsAudioSnapshot {
+        SettingsAudioSnapshot {
+            server,
+            nodes: settings_audio_nodes(
+                &serde_json::to_string(rows).unwrap(), SettingsAudioKind::Stream, server, None,
+            ).unwrap(),
+            captures_idle: None,
+            policy: None,
+        }
+    }
+
+    #[test]
+    fn w52_device_grace_pending_levels_never_rebind_after_exit_or_route_change() {
+        let a = stream(40, 74, 9, 31, 19);
+        let b = stream(41, 75, 9, 32, 20);
+        let before = snapshot(&[a.clone(), b.clone()], SERVER);
+        let target = before.nodes[0].target.clone();
+        let gain = SettingsAudioRequest {
+            target: target.clone(),
+            edit: SettingsAudioEdit::Gain { was: 50, to: 60, muted: false },
+        };
+        let mute = SettingsAudioRequest {
+            target,
+            edit: SettingsAudioEdit::Mute { was: false, to: true },
+        };
+        assert_eq!(gain.command_if_fresh(&before).unwrap(), ["set-sink-input-volume", "40", "60%"]);
+        assert_eq!(mute.command_if_fresh(&before).unwrap(), ["set-sink-input-mute", "40", "1"]);
+        assert!(!gain.confirmed(&before) && !mute.confirmed(&before));
+
+        let routes = [
+            a.clone(),
+            stream(40, 76, 9, 31, 19), // stream index recycled
+            stream(40, 74, 17, 31, 19), // same stream now on other route
+            stream(40, 74, 9, 33, 19), // replaced native client
+            stream(40, 74, 9, 31, 29), // different process claim
+        ];
+        for (index, row) in routes.into_iter().enumerate() {
+            let fresh = index == 0;
+            let unchanged_levels = snapshot(&[row.clone(), b.clone()], SERVER);
+            assert_eq!(gain.command_if_fresh(&unchanged_levels).is_some(), fresh);
+            assert_eq!(mute.command_if_fresh(&unchanged_levels).is_some(), fresh);
+            let mut louder = row.clone();
+            louder["volume"]["mono"]["value_percent"] = json!("60%");
+            let mut muted = row;
+            muted["mute"] = json!(true);
+            assert_eq!(gain.confirmed(&snapshot(&[louder, b.clone()], SERVER)), fresh);
+            assert_eq!(mute.confirmed(&snapshot(&[muted, b.clone()], SERVER)), fresh);
+        }
+        let gone = snapshot(&[b], SERVER);
+        assert!(mute.command_if_fresh(&gone).is_none() && !mute.confirmed(&gone));
+        assert!(gain.command_if_fresh(&gone).is_none() && !gain.confirmed(&gone));
+        let restarted = snapshot(&[a], SettingsAudioServer { socket_inode: 3, ..SERVER });
+        assert!(mute.command_if_fresh(&restarted).is_none());
+        assert!(gain.command_if_fresh(&restarted).is_none());
+    }
+
+    #[test]
+    fn w52_device_grace_ambiguous_or_incomplete_rows_do_not_display_old_mute() {
+        let a = stream(40, 74, 9, 31, 19);
+        let sibling = stream(41, 75, 9, 32, 20);
+        let before = snapshot(&[a.clone()], SERVER);
+        let request = SettingsAudioRequest {
+            target: before.nodes[0].target.clone(),
+            edit: SettingsAudioEdit::Mute { was: false, to: true },
+        };
+        let mut incomplete = a.clone();
+        incomplete["sink"] = json!(u32::MAX);
+        incomplete["mute"] = json!(true);
+        let mut invalid_pid = a.clone();
+        invalid_pid["properties"]["pipewire.sec.pid"] = json!("invalid");
+        for rows in [
+            vec![a.clone(), stream(40, 76, 17, 33, 29)],
+            vec![stream(42, 74, 17, 33, 29), a.clone()],
+            vec![incomplete],
+            vec![invalid_pid],
+        ] {
+            let count = rows.len();
+            let mut rows = rows;
+            rows.push(sibling.clone());
+            let current = snapshot(&rows, SERVER);
+            assert_eq!(current.nodes.len(), rows.len());
+            assert!(current.nodes[..count].iter().all(|row|
+                row.volume.is_none() && row.mute.is_none() && row.target.name.is_empty()));
+            assert_eq!((current.nodes[count].volume, current.nodes[count].mute), (Some(50), Some(false)));
+            assert!(request.command_if_fresh(&current).is_none());
+            assert!(!request.confirmed(&current));
+        }
+    }
+
+    #[test]
+    fn w52_device_grace_default_readback_rejects_torn_or_replaced_selection() {
+        let raw = r#"[
+            {"index":9,"name":"internal-output","mute":false,"properties":{"object.serial":100},
+             "volume":{"mono":{"value_percent":"50%"}}},
+            {"index":17,"name":"usb-output","mute":false,"properties":{"object.serial":101},
+             "volume":{"mono":{"value_percent":"50%"}}}
+        ]"#;
+        let output = SettingsAudioKind::Output;
+        let parse = |default| SettingsAudioSnapshot {
+            server: SERVER,
+            nodes: settings_audio_nodes(raw, output, SERVER, default).unwrap(),
+            captures_idle: None,
+            policy: None,
+        };
+        let exact = parse(Some("internal-output"));
+        let request = SettingsAudioRequest {
+            target: exact.current(output).unwrap().target.clone(),
+            edit: SettingsAudioEdit::Gain { was: 50, to: 60, muted: false },
+        };
+        assert_eq!(request.command_if_fresh(&exact).unwrap(), ["set-sink-volume", "9", "60%"]);
+        let switched = parse(Some("usb-output"));
+        assert!(request.command_if_fresh(&switched).is_none());
+        let mut after = exact.clone();
+        after.nodes[0].volume = Some(60);
+        assert!(request.confirmed(&after));
+        let mut rebound = after.clone();
+        rebound.nodes[0].target.serial += 2;
+        assert!(!request.confirmed(&rebound));
+        let mut ambiguous = exact.clone();
+        ambiguous.nodes[1].is_default = true;
+        assert!(request.command_if_fresh(&ambiguous).is_none());
+        after.nodes[1].is_default = true;
+        assert!(!request.confirmed(&after));
+    }
+
+    #[test]
+    fn w52_device_grace_conflicting_process_levels_remain_unknown() {
+        let input = |id, serial, process: &str| format!(
+            "Sink Input #{id}\nSink: 9\nMute: yes\nChannel Map: mono\n\
+             Volume: mono: 32768 / 50% / 0 dB\nProperties:\n\
+             \t\tapplication.name = \"Player\"\n\t\tobject.serial = \"{serial}\"\n{process}\n"
+        );
+        let clean = input(41, 75, "\t\tpipewire.sec.pid = \"20\"");
+        for process in [
+            "\t\tpipewire.sec.pid = \"19\"\n\t\tpipewire.sec.pid = \"29\"",
+            "\t\tapplication.process.id = \"19\"\n\t\tapplication.process.id = \"29\"",
+        ] {
+            let raw = format!("{}{}", input(40, 74, process), clean);
+            let sample = parse_pulse_stream_sample(&raw);
+            let ambiguous = &sample.streams[0];
+            assert!(ambiguous.pulse_receipt.is_some(), "identity still competes");
+            assert!(ambiguous.observed_pulse_mute().is_none());
+            assert!(ambiguous.observed_pulse_volume().is_none());
+            assert!(!sample.gains.contains_key("40"));
+            assert_eq!(sample.streams[1].observed_pulse_mute(), Some(true));
+            assert_eq!(sample.streams[1].observed_pulse_volume(), Some(50));
+            assert!(sample.gains.contains_key("41"));
         }
     }
 }
