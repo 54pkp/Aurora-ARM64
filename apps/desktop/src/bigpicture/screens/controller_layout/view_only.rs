@@ -6,8 +6,8 @@ mod view_device;
 
 use super::{ViewConfig, ViewMenu, ViewVisit, paint, w};
 use super::SavedGyroView;
-use client::pads::{ScopedGyroMode, ScopedGyroGate};
-use client::pads::gyro::{GyroActivation, activation_buttons};
+use client::pads::ScopedGyroMode;
+use super::gyro_scope::activation_label;
 use crate::bigpicture::{
     focus::{Focus, Place},
     steam_skin::SpPalette,
@@ -323,18 +323,6 @@ fn gyro_mode_caption(mode:ScopedGyroMode)->&'static str{
     }
 }
 
-fn gyro_activation_caption(gate:Option<ScopedGyroGate>)->String{
-    match gate {
-        None=>t!("Inherit").into(),
-        Some(g) if g.activation==GyroActivation::ButtonHold=>{
-            let button=activation_buttons().iter().find(|(_,mask)|*mask==g.button_mask)
-                .map(|(name,_)|i18n::tr(name)).unwrap_or(t!("Unknown"));
-            format!("{}: {}",t!("Button Hold"),button)
-        }
-        Some(g)=>i18n::tr(g.activation.label()).into(),
-    }
-}
-
 impl ViewLayoutSnapshot {
     /// Capture the game's existing Aurora template, Steam Input choice and
     /// game-controller settings separately. A saved/locally readable layout
@@ -595,7 +583,7 @@ impl ViewLayoutSnapshot {
                 format!("{} · {}",t!("Inherit"),inherited)
             }else{gyro_mode_caption(stored_mode).into()};
             rows.push(Row{text:format!("{}: {}",t!("Gyro behavior"),mode),section:false});
-            rows.push(Row{text:format!("{}: {}",t!("Activation"),gyro_activation_caption(direct.and_then(|t|t.gyro_gate))),section:false});
+            rows.push(Row{text:format!("{}: {}",t!("Activation"),activation_label(direct.and_then(|t|t.gyro_gate))),section:false});
         }
         rows
     }
@@ -2412,13 +2400,21 @@ mod tests {
             "gyro_set_version":1,"index":0,"set":"A"
         }),direct,inherited);
         let selection=ViewSelection::default();
-        let local=client::pads::ScopedAxisTuning{gyro_mode:ScopedGyroMode::AsRightStick,..Default::default()};
+        let local = client::pads::ScopedAxisTuning {
+            gyro_mode: ScopedGyroMode::AsRightStick,
+            gyro_gate: Some(serde_json::from_value(serde_json::json!({
+                "activation": "StickTouch",
+                "button_mask": 0
+            })).unwrap()),
+            ..Default::default()
+        };
         snap.set_gyro_readback(Some(make(Some(local),None)));
         let rows=snap.gyro_readback_rows(scope, selection);
         assert_eq!(rows[0].text,format!("{} · {}",t!("Gyro"),t!("Source layout")));
         assert_eq!(rows[1].text,"mouse");
         assert_eq!(rows[2].text,format!("{} · {}",t!("Gyro"),t!("Local override (saved)")));
         assert!(rows.iter().any(|row|row.text.contains(t!("As Right Stick"))));
+        assert_eq!(rows.last().unwrap().text, format!("{}: {}", t!("Activation"), t!("Trackpad Touch")));
         assert_eq!(snap.gyro_readback_rows(scope,ViewSelection{group:1,..selection}).last().unwrap().text,t!("Unavailable"));
         let wrong=ReadOnlyVisit{visit:ViewVisit{owner:scope.visit.owner+1,..scope.visit},..scope};
         assert_eq!(snap.gyro_readback_rows(wrong,selection).last().unwrap().text,t!("Unavailable"));
