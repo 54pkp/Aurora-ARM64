@@ -12397,23 +12397,56 @@ fn w36_qam_recording_action_cannot_rebind_same_toggle_row() {
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+type QamReplaySpendKey = (QamRecordingSession, std::time::Instant);
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 #[derive(Default)]
 struct QamCoveredReplayGesture {
     gate: QamPresentedGate<QamRecordingButtonKey>,
     pointer: Option<QamRecordingButtonKey>,
     focused: Option<(QamRecordingButtonKey, u64)>,
-    spent: Option<(QamRecordingSession, std::time::Instant)>,
+    accepted: Option<QamReplaySpendKey>,
+    spent: Option<QamReplaySpendKey>,
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 impl QamCoveredReplayGesture {
+    fn can_accept(&self, key: Option<QamReplaySpendKey>) -> bool {
+        key.is_some() && self.accepted.is_none() && self.spent != key
+    }
+
+    fn begin_dispatch(&mut self, key: QamReplaySpendKey) -> bool {
+        if self.accepted != Some(key) || self.spent == Some(key) { return false; }
+        self.spent = Some(key);
+        self.retire_presentation();
+        true
+    }
+
+    // Caller must prove the exact original source is still in its source
+    // slot, not merely see Err or a fresh, unrelated offer.
+    fn release_proven_no_dispatch(&mut self, key: QamReplaySpendKey) {
+        if self.spent == Some(key) {
+            self.spent = None;
+            self.retire_presentation();
+        }
+    }
+
     fn retire_presentation(&mut self) {
         self.gate = QamPresentedGate::default();
         self.pointer = None;
         self.focused = None;
+        self.accepted = None;
         // Closing/reopening or an absent offer is not a new sealed ticket.
         // Keep the exact consumed session/ticket fenced independently of paint.
     }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn qam_covered_replay_source_witness(scope: &RecordingScope)
+    -> Option<super::system::recording::CoveredReplaySourceWitness>
+{
+    let manager = super::system::recording::RecordingManager::try_global()?.try_lock().ok()?;
+    manager.covered_replay_source_witness(scope)
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -12449,7 +12482,7 @@ fn draw_qam_covered_replay_row(
     });
     let spend_key = key.as_ref().map(|key| (key.session, ticket));
     let enabled = eligible && savable_ms > 0 && rows.active && rows.ui.is_enabled() && !ctx.will_discard()
-        && spend_key.is_some() && gesture.spent != spend_key;
+        && gesture.can_accept(spend_key);
     let interactive = enabled && full.is_some() && rows.ui.is_visible();
     let armed = gesture.gate.observe(
         if interactive { key.clone() } else { None }, frame);
@@ -12488,7 +12521,7 @@ fn draw_qam_covered_replay_row(
     let accept = pointer_ok || pad_ok;
     if accept {
         gesture.gate.spend(frame);
-        gesture.spent = spend_key;
+        gesture.accepted = spend_key;
     } else if gesture.gate.presented(frame, interactive, !pointer_busy && !activated)
         || interactive && !armed && (released || activated)
     {
@@ -12968,11 +13001,13 @@ impl SteamQamRecording {
         if let Some((_, _, _, why)) = self.replay_notice.as_ref() { draw_qam_recording_note(rows,i18n::tr(*why)); }
         if let Some((_, _, _, why)) = self.notice.as_ref() { draw_qam_recording_note(rows,i18n::tr(*why)); }
         if manual_ui_consumed {
+            self.replay.retire_presentation();
             rows.focus.take_press();
             ctx.request_repaint();
             return true;
         }
         if let Some(intent) = intent {
+            let mut replay_dispatch = None;
             if let RecordingUiAction::SaveCoveredReplay(ticket) = intent {
                 // Re-observe rather than promoting the displayed snapshot or
                 // a stale pointer/controller edge to a current save authority.
@@ -12985,13 +13020,29 @@ impl SteamQamRecording {
                     && current_session == session && current_target == target.as_ref();
                 if qam_covered_replay_ticket(&current, current_game) != Some(ticket)
                     || current.savable_ms != control.savable_ms {
-                    self.replay.gate = QamPresentedGate::default();
-                    self.replay.pointer = None;
-                    self.replay.focused = None;
+                    // This input did not reach ROOT; discard its input edge,
+                    // not the still-unconsumed source ticket.
+                    self.replay.retire_presentation();
                     self.replay_notice = session.map(|shown| (shown, ticket, info.recent, "Recording scope changed or expired"));
                     ctx.request_repaint();
                     return true;
                 }
+                let Some((shown, scope, witness)) = current_session.zip(current_target)
+                    .and_then(|(shown, scope)| qam_covered_replay_source_witness(scope)
+                        .map(|witness| (shown, scope.clone(), witness)))
+                else {
+                    // No ROOT call has happened; do not consume the ticket.
+                    self.replay.retire_presentation();
+                    self.replay_notice = session.map(|shown| (shown, ticket, info.recent, "Recording scope changed or expired"));
+                    ctx.request_repaint();
+                    return true;
+                };
+                if !self.replay.begin_dispatch((shown, ticket)) {
+                    self.replay.retire_presentation();
+                    ctx.request_repaint();
+                    return true;
+                }
+                replay_dispatch = Some((shown, scope, witness));
             }
             if matches!(intent, RecordingUiAction::SaveManual(_) | RecordingUiAction::DiscardManual(_)) {
                 // Revalidate the sealed original output/game/ticket immediately
@@ -13055,6 +13106,20 @@ impl SteamQamRecording {
                     if matches!(intent, RecordingUiAction::SaveManual(_) | RecordingUiAction::DiscardManual(_)) {
                         self.manual.error = Some(reason);
                     } else if let RecordingUiAction::SaveCoveredReplay(ticket) = intent {
+                        // An error alone is ambiguous. Only the exact current
+                        // session/ticket AND the same retained manager source
+                        // prove that the request never crossed the handoff.
+                        if let Some((shown, scope, before)) = replay_dispatch.as_ref() {
+                            let current = qam_recording_session(f.app);
+                            let same = current == Some(*shown)
+                                && f.app.recording_ui.replay_scope_for_ticket(
+                                    current.map(|(launch, _)| launch), ticket, std::time::Instant::now()) == Some(scope)
+                                && qam_covered_replay_source_witness(scope)
+                                    .is_some_and(|after| before.same_source(&after));
+                            if same {
+                                self.replay.release_proven_no_dispatch((*shown, ticket));
+                            }
+                        }
                         self.replay_notice = session.map(|shown| (shown, ticket, info.recent, reason));
                     } else {
                         self.notice = target.map(|scope| (scope, f.app.state.launch_epoch, info.recent, reason));
@@ -13330,6 +13395,22 @@ fn w50_qam_covered_replay_row_scroll_reveal_and_replaced_touch_are_not_save() {
     assert!(!frame(&mut gesture,&mut focus,first,bounds,true,vec![]), "reveal A is not save");
     assert!(!frame(&mut gesture,&mut focus,first,bounds,false,vec![]));
     assert!(frame(&mut gesture,&mut focus,first,bounds,true,vec![]), "fresh focused A");
+    let first_key = (((17,42,5),11),first);
+    // A pre-dispatch re-observation refusal retires the input, not the offer.
+    assert!(gesture.spent.is_none());
+    gesture.retire_presentation();
+    assert!(!frame(&mut gesture,&mut focus,first,bounds,true,vec![]), "held A cannot retry");
+    assert!(!frame(&mut gesture,&mut focus,first,bounds,false,vec![]));
+    assert!(frame(&mut gesture,&mut focus,first,bounds,true,vec![]), "fresh A can retry");
+    assert!(gesture.begin_dispatch(first_key));
+    // Simulate the positive retained-original-source proof after ROOT's Err.
+    gesture.release_proven_no_dispatch(first_key);
+    assert!(!frame(&mut gesture,&mut focus,first,bounds,true,vec![]), "positive proof still needs release");
+    assert!(!frame(&mut gesture,&mut focus,first,bounds,false,vec![]));
+    assert!(frame(&mut gesture,&mut focus,first,bounds,true,vec![]));
+    assert!(gesture.begin_dispatch(first_key));
+    // Missing/ambiguous proof or actual source handoff is permanently spent.
+    gesture.release_proven_no_dispatch((((17,42,6),11),first));
     assert!(!frame(&mut gesture,&mut focus,first,bounds,true,vec![]), "same ticket spent locally");
     gesture.retire_presentation();
     assert!(!frame(&mut gesture,&mut focus,first,bounds,false,vec![]));
@@ -13343,6 +13424,7 @@ fn w50_qam_covered_replay_row_scroll_reveal_and_replaced_touch_are_not_save() {
     assert!(!frame(&mut gesture,&mut focus,third,bounds,false,vec![]));
     assert!(!frame(&mut gesture,&mut focus,third,bounds,false,vec![egui::Event::PointerMoved(pos),pointer(true)]));
     assert!(frame(&mut gesture,&mut focus,third,bounds,false,vec![pointer(false)]), "new exact touch");
+    assert!(gesture.begin_dispatch((((17,42,5),11),third)));
     assert!(!frame(&mut gesture,&mut focus,third,bounds,true,vec![]));
 }
 

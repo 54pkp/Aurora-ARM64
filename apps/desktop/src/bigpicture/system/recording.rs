@@ -1102,6 +1102,15 @@ impl AsyncSaveStatus {
         })
     }
 
+    fn check_replay_admission(&self, scope: &RecordingScope, ticket: &ReplayReadTicket,
+        permit: &PublicationPermit) -> Result<(), &'static str>
+    {
+        if !permit.valid() { return Err("Recording publication authorization revoked"); }
+        if self.replay_interval_pending(scope, ticket) { return Err(REPLAY_SEGMENT_REQUESTED); }
+        if self.in_flight >= 2 { return Err("Replay save is busy"); }
+        Ok(())
+    }
+
     fn revoke_replays_for_scope(&self, scope: &RecordingScope) {
         // An explicit stop may arrive after ordinary cover already fenced the
         // capture source. Retire only that scope's admitted replay readers,
@@ -1742,6 +1751,38 @@ struct CoveredReplayOffer {
     audio: bool,
     permit: PublicationPermit,
     source: Option<(ReplayReadLease, Arc<tempfile::TempDir>)>,
+}
+
+// A weak witness observes the precise unconsumed offer; it cannot prolong a
+// replay reader, restore a taken source, or authorize an export.
+#[cfg(any(target_os="linux",test))]
+pub(crate) struct CoveredReplaySourceWitness {
+    scope: RecordingScope,
+    expires: Instant,
+    ticket: std::sync::Weak<ReplayReadTicket>,
+}
+
+#[cfg(any(target_os="linux",test))]
+impl CoveredReplaySourceWitness {
+    fn retained(scope: &RecordingScope, expires: Instant, ticket: Option<&Arc<ReplayReadTicket>>)
+        -> Option<Self>
+    {
+        Some(Self { scope: scope.clone(), expires, ticket: Arc::downgrade(ticket?) })
+    }
+
+    pub(crate) fn same_source(&self, other: &Self) -> bool {
+        self.scope == other.scope && self.expires == other.expires
+            && self.ticket.ptr_eq(&other.ticket)
+    }
+}
+
+#[cfg(target_os="linux")]
+struct PreparedReplayExport {
+    ffmpeg: PathBuf,
+    probe: PathBuf,
+    encoder: VideoEncoder,
+    dir: PathBuf,
+    quota: PublicationQuota,
 }
 
 #[cfg(any(target_os="linux",test))]
@@ -4710,17 +4751,48 @@ impl RecordingManager {
         { let _=scope;None }
     }
 
+    #[cfg(target_os="linux")]
+    pub(crate) fn covered_replay_source_witness(&self, scope: &RecordingScope)
+        -> Option<CoveredReplaySourceWitness>
+    {
+        let offer = self.cover_offer.as_ref()?;
+        if &offer.scope != scope || self.covered_replay_scope() != Some(scope)
+            || self.observed.is_some() || self.capture_scope.is_some() || self.background_armed
+            || self.config.mode == RecordingMode::Off || self.config.mode != offer.configured_mode
+            || !offer.permit.not_expired()
+        {
+            return None;
+        }
+        // The source still being in its sole original slot proves that no
+        // handoff took it. Do not infer this from the wording of an error.
+        let retained = offer.source.as_ref().and_then(|(read, _)| read.ticket.as_ref());
+        CoveredReplaySourceWitness::retained(scope, offer.expires, retained)
+    }
+
     pub(crate) fn save_covered_replay_scoped(&mut self,scope:&RecordingScope,duration_secs:u32)
         ->Result<RecordingSaveAdmission,&'static str> {
         #[cfg(target_os="linux")]
         {
             if duration_secs==0 {return Err("Empty replay interval");}
             self.covered_replay_offer_ms(scope).ok_or("No current sealed replay offer")?;
+            let offer=self.cover_offer.as_ref().ok_or("No current sealed replay offer")?;
+            let (read, _) = offer.source.as_ref().ok_or("Sealed replay offer already consumed")?;
+            let ticket = read.ticket.as_ref().ok_or("No live replay read ticket")?;
+            let (audio,limits,permit)=(offer.audio,(offer.ceiling,offer.budget),offer.permit.clone());
+            // Capability/cache and budget refusals are not dispatches. Keep
+            // the sole source in the offer until these checks succeed.
+            let prepared = self.prepare_replay_export(limits)?;
+            {
+                let status = self.async_save.try_lock().map_err(|_| "Replay save is busy")?;
+                status.check_replay_admission(scope, ticket, &permit)?;
+            }
+            self.covered_replay_offer_ms(scope).ok_or("No current sealed replay offer")?;
             let offer=self.cover_offer.as_mut().ok_or("No current sealed replay offer")?;
             let (mut read,directory)=offer.source.take().ok_or("Sealed replay offer already consumed")?;
+            // From this point a source was handed off; even an error must not
+            // resurrect it. The final admission and publisher recheck below.
             read.restrict_cover_tail(duration_secs)?;
-            let (audio,limits,permit)=(offer.audio,(offer.ceiling,offer.budget),offer.permit.clone());
-            self.enqueue_replay(scope,read,directory,audio,limits,permit)
+            self.enqueue_prepared_replay(scope,read,directory,audio,permit,prepared)
         }
         #[cfg(not(target_os="linux"))]
         {let _=(scope,duration_secs);Err(unavailable_reason())}
@@ -4852,7 +4924,12 @@ impl RecordingManager {
     #[cfg(target_os="linux")]
     fn enqueue_replay(&mut self,scope:&RecordingScope,read:ReplayReadLease,directory:Arc<tempfile::TempDir>,
         expected_audio:bool, limits:(u64,u64), permit:PublicationPermit)->Result<RecordingSaveAdmission,&'static str>{
-        let ticket = read.ticket.clone().ok_or("No live replay read ticket")?;
+        read.ticket.as_ref().ok_or("No live replay read ticket")?;
+        let prepared = self.prepare_replay_export(limits)?;
+        self.enqueue_prepared_replay(scope, read, directory, expected_audio, permit, prepared)
+    }
+    #[cfg(target_os="linux")]
+    fn prepare_replay_export(&self, limits: (u64,u64)) -> Result<PreparedReplayExport, &'static str> {
         let (caps, probe) = match &self.backend_override {
             Some(caps) => (caps.clone(), find_executable_in_path("ffprobe")
                 .ok_or("Replay duration validation requires ffprobe")?),
@@ -4868,7 +4945,19 @@ impl RecordingManager {
         let quota=self.publication_quota(&dir,limits.0,limits.1);
         // No disk inventory on the admission/UI lane. The worker checks
         // available capacity before encoding and the exact size at publish.
-        if quota.admitted_clip==0{return Err("Recording storage limit reached");}
+        if quota.admitted_clip==0 || quota.admitted_total==0 {
+            return Err("Recording storage limit reached");
+        }
+        Ok(PreparedReplayExport { ffmpeg, probe, encoder, dir, quota })
+    }
+
+    #[cfg(target_os="linux")]
+    fn enqueue_prepared_replay(&mut self, scope: &RecordingScope, read: ReplayReadLease,
+        directory: Arc<tempfile::TempDir>, expected_audio: bool, permit: PublicationPermit,
+        prepared: PreparedReplayExport) -> Result<RecordingSaveAdmission, &'static str>
+    {
+        let ticket = read.ticket.clone().ok_or("No live replay read ticket")?;
+        let PreparedReplayExport { ffmpeg, probe, encoder, dir, quota } = prepared;
         let expected=unique_clip_path(&dir,"aurora_replay",scope.app_id,now_unix_secs());
         let job_id=next_recording_save_job();
         let admission=RecordingSaveAdmission{job_id,expected_path:expected.clone(),scope:scope.clone()};
@@ -4876,9 +4965,7 @@ impl RecordingManager {
         let worker_scope=scope.clone();let worker_path=expected.clone();
         {
             let mut status=shared.lock().unwrap_or_else(|e|e.into_inner());
-            if !permit.valid(){return Err("Recording publication authorization revoked");}
-            if status.replay_interval_pending(scope, &ticket) { return Err(REPLAY_SEGMENT_REQUESTED); }
-            if status.in_flight>=2{return Err("Replay save is busy");}
+            status.check_replay_admission(scope, &ticket, &permit)?;
             status.in_flight+=1;status.scoped_pending.insert(job_id,scope.clone());
             status.save_permits.insert(job_id,permit.clone());
             status.replay_reads.insert(job_id,ticket);
@@ -10787,4 +10874,48 @@ mod w16_recording_readback_fixtures {
         cancelled.store(true,Ordering::Release);
         assert!(checked_trim_publication(temp.path(),&scope,9,&path,&cancelled).is_none());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn w52_covered_replay_retry_requires_exact_retained_source_and_admission_budget() {
+    let now = Instant::now();
+    let expires = now + Duration::from_secs(15);
+    let scope = RecordingScope { account: 1, app_id: 2, session: 3, output: "fixture".into() };
+    let make_ticket = || Arc::new(ReplayReadTicket {
+        source: std::sync::Weak::new(), begin: 0, end: 30_000,
+        deadline: OnceLock::from(expires), seal: Mutex::new(None),
+    });
+    let ticket = make_ticket();
+    let replacement = make_ticket();
+    let witness = |scope: RecordingScope, expires, ticket: &Arc<ReplayReadTicket>| {
+        CoveredReplaySourceWitness::retained(&scope, expires, Some(ticket)).unwrap()
+    };
+    let original = witness(scope.clone(), expires, &ticket);
+    assert!(original.same_source(&witness(scope.clone(), expires, &ticket)));
+    assert!(!original.same_source(&witness(scope.clone(), expires, &replacement)));
+    let mut other = scope.clone(); other.session += 1;
+    assert!(!original.same_source(&witness(other, expires, &ticket)));
+    assert!(!original.same_source(&witness(scope.clone(), expires + Duration::from_secs(1), &ticket)));
+    let permit = PublicationPermit::new();
+    let mut status = AsyncSaveStatus { in_flight: 2, ..Default::default() };
+    assert_eq!(status.check_replay_admission(&scope, &ticket, &permit), Err("Replay save is busy"));
+    assert!(status.replay_reads.is_empty() && status.scoped_pending.is_empty());
+    // A still-retained source is positive evidence even if preparation was
+    // refused; an absent source after handoff is never retriable, including
+    // a worker which retains the ticket alive but later returns Err.
+    let mut retained = Some(ticket.clone());
+    assert!(original.same_source(&CoveredReplaySourceWitness::retained(
+        &scope, expires, retained.as_ref()).unwrap()));
+    status.in_flight = 1;
+    assert_eq!(status.check_replay_admission(&scope, &ticket, &permit), Ok(()));
+    let _handed_off = retained.take().unwrap();
+    assert!(CoveredReplaySourceWitness::retained(&scope, expires, retained.as_ref()).is_none());
+    status.replay_reads.insert(9, ticket.clone());
+    status.scoped_pending.insert(9, scope.clone());
+    assert_eq!(status.check_replay_admission(&scope, &ticket, &permit), Err(REPLAY_SEGMENT_REQUESTED));
+    status.replay_reads.clear();
+    status.scoped_pending.clear();
+    permit.revoke();
+    assert_eq!(status.check_replay_admission(&scope, &ticket, &permit), Err("Recording publication authorization revoked"));
 }
