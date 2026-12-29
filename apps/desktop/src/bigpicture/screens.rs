@@ -5406,6 +5406,17 @@ impl NewsRetryOffer {
 fn news_status_focus_store() -> Id { Id::new("bp-open-article-status-focus") }
 fn news_retry_offer_store() -> Id { Id::new("bp-open-article-retry-offer") }
 
+// egui 0.37's remove_temp requires Default. A saved focus/visit cannot be
+// fabricated: copy the real temporary tuple and retire it in the same lock.
+fn take_news_status_focus(ctx: &egui::Context, visit: Id) -> Option<NewsStatusFocus> {
+    ctx.data_mut(|d| {
+        d.remove::<NewsRetryOffer>(news_retry_offer_store());
+        let saved = d.get_temp::<NewsStatusFocus>(news_status_focus_store());
+        d.remove::<NewsStatusFocus>(news_status_focus_store());
+        saved
+    }).filter(|saved| saved.visit == visit)
+}
+
 fn news_retry_reader_active(bp: &BigPicture, ui: &Ui, f: &Frame) -> bool {
     ui.is_enabled() && ui.is_visible() && ui.ctx().current_pass_index() == 0
         && !ui.ctx().will_discard() && !f.app.exiting && !bp.launch_dialog
@@ -5463,6 +5474,33 @@ fn news_reader_status(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, column: Rect,
         (rect, compact_row(bp, &body_ui, f, retry_id, rect, icons::REFRESH, t!("Retry"), ""))
     };
     super::recording_full_rect(rect, area).then_some((rect, hit.activated))
+}
+
+#[test]
+fn w52_news_status_focus_consumes_only_real_current_visit_and_retry_offer() {
+    let ctx = egui::Context::default();
+    let visit = Id::new("fixture-article-visit");
+    let other = Id::new("fixture-other-visit");
+    let prior = Some(Id::new("fixture-prior-focus"));
+    assert!(take_news_status_focus(&ctx, visit).is_none());
+    let publish = |saved_visit| ctx.data_mut(|d| {
+        d.insert_temp(news_status_focus_store(), NewsStatusFocus { visit: saved_visit, prior,
+            by_pointer: true, scroll_pos: 324.5 });
+        d.insert_temp(news_retry_offer_store(), NewsRetryOffer { id: Id::new("fixture-retry"),
+            frame: 7, rect: Rect::from_min_size(pos2(10.0, 20.0), vec2(80.0, 24.0)) });
+    });
+    publish(other);
+    assert!(take_news_status_focus(&ctx, visit).is_none());
+    assert!(ctx.data(|d| d.get_temp::<NewsStatusFocus>(news_status_focus_store())).is_none());
+    assert!(ctx.data(|d| d.get_temp::<NewsRetryOffer>(news_retry_offer_store())).is_none());
+    publish(visit);
+    let saved = take_news_status_focus(&ctx, visit).unwrap();
+    assert_eq!(saved.visit, visit);
+    assert_eq!(saved.prior, prior);
+    assert!(saved.by_pointer);
+    assert_eq!(saved.scroll_pos, 324.5);
+    assert!(take_news_status_focus(&ctx, visit).is_none());
+    assert!(ctx.data(|d| d.get_temp::<NewsRetryOffer>(news_retry_offer_store())).is_none());
 }
 
 #[test]
@@ -5596,10 +5634,7 @@ fn news_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
         return 420.0 * s;
     };
     if active {
-        let saved = ui.ctx().data_mut(|d| {
-            d.remove::<NewsRetryOffer>(news_retry_offer_store());
-            d.remove_temp::<NewsStatusFocus>(news_status_focus_store())
-        }).filter(|saved| saved.visit == status_visit);
+        let saved = take_news_status_focus(ui.ctx(), status_visit);
         if let Some(saved) = saved {
             bp.focus.current = saved.prior;
             bp.focus.by_pointer = saved.by_pointer;
@@ -21364,13 +21399,13 @@ mod re5_download_tests {
     fn w52_storage_pause_notice_measures_full_reason_without_covering_progress_or_controls() {
         use super::super::steam_skin_views as ssv;
         let ctx = egui::Context::default();
-        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1200.0));
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1920.0, 1200.0));
         let reason = "Storage: The selected library changed. Choose the library again. ".repeat(3);
         let mut fallback_seen = false;
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             for s in [1.0, 1.25, 1.42, 1.5] {
                 for width in [1920.0, 1280.0, 640.0, 260.0] {
-                    let top = Rect::from_min_size(Pos2::ZERO, vec2(width, ssv::DOWNLOADS_BANNER_HEIGHT_CSS * s));
+                    let top = Rect::from_min_size(egui::Pos2::ZERO, vec2(width, ssv::DOWNLOADS_BANNER_HEIGHT_CSS * s));
                     let layout = ssv::layout_downloads_active_top_section(top, false, false, true, true, s);
                     let first_y = re5_download_first_section_y(top.top(), s);
                     let notice = re5_storage_pause_notice(ui.painter(), &layout, &reason, s,
@@ -27018,13 +27053,26 @@ mod store_and_market_bp_tests {
     #[test]
     fn n02_store_handoff_confirm_defaults_cancel_and_invalidates_on_currency_or_offline() {
         use super::{StoreReview, store_cancel_focus};
-        let before = StoreReview { owner: 1, country: "US".into(), currency: Some(1), ticket: std::sync::Arc::new(()) };
+        // CartCheckout has no product-source witness; product handoffs do.
+        assert!(StoreHandoff::CartCheckout.product_source().is_none());
+        let before = StoreReview { owner: 1, country: "US".into(), currency: Some(1),
+            ticket: std::sync::Arc::new(()), product_catalog: None };
         assert_eq!(store_cancel_focus(StoreHandoff::CartCheckout), egui::Id::unique(("bp-store-handoff-cancel", StoreHandoff::CartCheckout)));
         assert!(before.current(Some(&before.clone())));
         assert!(!before.current(None));
         assert!(!before.current(Some(&StoreReview { currency: Some(3), ..before.clone() })));
         assert!(!before.current(Some(&StoreReview { owner: 2, ..before.clone() })));
         assert!(!before.current(Some(&StoreReview { ticket: std::sync::Arc::new(()), ..before.clone() })));
+        // Exercise all three actual product catalog witness fields without
+        // constructing a real cart, license, account or purchase.
+        assert!(StoreHandoff::StoreAppPurchase(42).product_source().is_some());
+        let product = StoreReview { product_catalog: Some((17, Some(12), 9)), ..before.clone() };
+        assert!(product.current(Some(&product.clone())));
+        assert!(!product.current(Some(&before)));
+        for catalog in [Some((18, Some(12), 9)), Some((17, Some(13), 9)),
+            Some((17, None, 9)), Some((17, Some(12), 10)), None] {
+            assert!(!product.current(Some(&StoreReview { product_catalog: catalog, ..product.clone() })));
+        }
     }
 
     #[test]

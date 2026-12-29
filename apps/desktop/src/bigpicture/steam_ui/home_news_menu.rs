@@ -214,7 +214,7 @@ fn back_matches(state: &State, current: Option<&Scope>, frame: u64) -> bool {
 
 pub(in crate::bigpicture) fn consume_back(bp: &mut BigPicture, ctx: &egui::Context, app: &SteamApp) -> bool {
     let id = state_id(ctx);
-    let Some(mut state) = ctx.data_mut(|d| d.remove_temp::<State>(id)) else { return false; };
+    let Some(mut state) = ctx.data_mut(|d| take_home_temp::<State>(d, id)) else { return false; };
     if !super::super::super::handoff::focused(ctx)
         || !back_matches(&state, scope(bp, app).as_ref(), ctx.cumulative_frame_nr()) { return false; }
     let menu = state.menu.take().expect("checked menu");
@@ -235,7 +235,7 @@ pub(super) fn begin(bp: &mut BigPicture, ui: &Ui, f: &Frame, model: &HomeModel, 
     let frame = ctx.cumulative_frame_nr();
     let current = scope(bp, f.app).filter(|s| model.show_whats_new && model.active_tab == HomeTab::WhatsNew
         && home_art_interaction_allowed(bp, ui) && live.is_some_and(|live| live_matches(s, live)));
-    let previous = ctx.data_mut(|d| d.remove_temp::<State>(id));
+    let previous = ctx.data_mut(|d| take_home_temp::<State>(d, id));
     let Some(current) = current else {
         if let Some(menu) = previous.and_then(|s| s.menu) {
             if bp.page() == Page::Tab(Tab::Home) && bp.steam_home_tab == HomeTab::WhatsNew
@@ -313,7 +313,7 @@ pub(super) fn offer(bp: &mut BigPicture, ui: &Ui, live: Option<&HomeNewsLive>,
     let rail = *bp.scroller("steam-home-news");
     let opened = ui.ctx().data_mut(|d| {
         let id = state_id(ui.ctx());
-        let Some(mut state) = d.remove_temp::<State>(id) else { return false; };
+        let Some(mut state) = take_home_temp::<State>(d, id) else { return false; };
         let mut opened = false;
         if state.frame == frame && state.menu.is_none() && !state.retired {
             let previous = state.prior.contains(&witness);
@@ -370,7 +370,7 @@ pub(super) fn restore_row(bp: &mut BigPicture, ui: &Ui, left: f32, top: f32, wid
     if active && complete && home_art_interaction_allowed(bp, ui) && ctx.current_pass_index() == 0 && !ctx.will_discard() {
         ctx.data_mut(|d| {
             let id = state_id(ctx);
-            if let Some(mut s) = d.remove_temp::<State>(id) {
+            if let Some(mut s) = take_home_temp::<State>(d, id) {
                 s.restore = Some((rect, s.frame));
                 if hit.as_ref().is_some_and(|h| h.activated) && s.previous_restore == Some(rect) && (!controller || s.fresh) {
                     s.pending = Some(PendingEdit { scope: s.scope.clone(), edit: Edit::RestoreAll, expected: value, order: None });
@@ -386,7 +386,7 @@ pub(super) fn restore_row(bp: &mut BigPicture, ui: &Ui, left: f32, top: f32, wid
 pub(super) fn draw_menu(bp: &mut BigPicture, ui: &Ui, f: &Frame, model: &HomeModel) -> Option<HomeAction> {
     let ctx = ui.ctx();
     let id = state_id(ctx);
-    let mut state = ctx.data_mut(|d| d.remove_temp::<State>(id))?;
+    let mut state = ctx.data_mut(|d| take_home_temp::<State>(d, id))?;
     let Some(mut menu) = state.menu.take() else {
         ctx.data_mut(|d| d.insert_temp(id, state)); return None;
     };
@@ -488,7 +488,7 @@ pub(super) fn draw_menu(bp: &mut BigPicture, ui: &Ui, f: &Frame, model: &HomeMod
 pub(super) fn commit_pending(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, model: &HomeModel) {
     let ctx = ui.ctx();
     let id = state_id(ctx);
-    let Some(mut state) = ctx.data_mut(|d| d.remove_temp::<State>(id)) else { return; };
+    let Some(mut state) = ctx.data_mut(|d| take_home_temp::<State>(d, id)) else { return; };
     if let Some(pending) = state.pending.take() {
         if scope(bp, f.app).as_ref() == Some(&pending.scope) && pending.scope == state.scope
             && home_art_interaction_allowed(bp, ui) && ctx.current_pass_index() == 0 && !ctx.will_discard()
@@ -575,6 +575,39 @@ mod tests {
         assert_eq!(card_key(&live, &card), Some(key));
         live.scope_valid = false;
         assert!(card_key(&live, &card).is_none());
+    }
+
+    #[test]
+    fn m17f_home_news_menu_take_preserves_real_witness_and_retirement() {
+        let ctx = egui::Context::default();
+        let id = state_id(&ctx);
+        let scope = Scope { owner: 42, login: 1, launch: 2, visit: 3, country: "us".into(), language: "english" };
+        let rect = Rect::from_min_size(pos2(2.0, 4.0), vec2(128.0, 96.0));
+        let witness = Witness { key: NewsKey(7, "fixture-a".into()), id: Id::unique("fixture-news"), order: 0, index: 1, rect };
+        let expected = Arc::new(Hidden::empty(scope.owner));
+        ctx.data_mut(|d| {
+            assert!(take_home_temp::<State>(d, id).is_none());
+            let mut state = State::new(scope.clone(), 12, Preference { root: PathBuf::new(), value: Some(expected.clone()) });
+            state.prior.push(witness.clone());
+            state.pending = Some(PendingEdit { scope: scope.clone(), edit: Edit::Hide(witness.key.clone()),
+                expected: expected.clone(), order: Some(0) });
+            state.menu = Some(Menu { card: witness.clone(), selection: 0, opened: 11, painted: 12,
+                painted_rect: Some(rect), page_scroll: Scroller::default(), rail_scroll: Scroller::default() });
+            state.retired = true;
+            let prior_allocation = state.prior.as_ptr();
+            d.insert_temp(id, state);
+            let state = take_home_temp::<State>(d, id).unwrap();
+            assert_eq!(state.prior.as_ptr(), prior_allocation); // one-shot move, not a feed clone
+            assert!(state.retired && state.prior.contains(&witness));
+            assert!(back_matches(&state, Some(&scope), 13));
+            assert!(!back_matches(&state, None, 13));
+            assert!(Arc::ptr_eq(state.prefs.value.as_ref().unwrap(), &expected));
+            assert!(Arc::ptr_eq(&state.pending.as_ref().unwrap().expected, &expected));
+            assert!(take_home_temp::<State>(d, id).is_none());
+            d.insert_temp(id, state);
+            assert!(take_home_temp::<State>(d, id).is_some());
+            assert!(take_home_temp::<State>(d, id).is_none());
+        });
     }
 
     #[test]

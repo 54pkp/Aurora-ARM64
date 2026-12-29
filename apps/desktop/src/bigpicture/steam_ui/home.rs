@@ -806,6 +806,16 @@ impl HomePaneVisit {
     }
 }
 
+// The pinned egui 0.37 typed remove_temp API requires Default. Home's
+// visit/probe/menu state is real evidence, not a defaultable UI preference.
+// Move the exact temporary value out by its typed raw key, without cloning
+// the menu's accumulated rows or inventing a visit when none was published.
+// A missing/mismatched type is no witness, just as get_temp would report.
+fn take_home_temp<T: 'static + Send + Sync>(data: &mut egui::util::id_type_map::IdTypeMap, id: Id) -> Option<T> {
+    let value = data.remove_temp_raw(egui::util::id_type_map::RawKey::new::<T>(id))?;
+    value.downcast::<T>().ok().map(|value| *value)
+}
+
 fn home_pane_visit_key(ctx: &egui::Context) -> Id {
     Id::unique(("steam-home-pane-visit", ctx.viewport_id()))
 }
@@ -893,8 +903,8 @@ fn home_pane_finish_body(
     let key = home_pane_visit_key(ctx);
     let probe_key = home_pane_probe_key(ctx);
     let (visit, probe) = ctx.data_mut(|d| (
-        d.remove_temp::<HomePaneVisit>(key),
-        d.remove_temp::<HomePaneProbe>(probe_key),
+        take_home_temp::<HomePaneVisit>(d, key),
+        take_home_temp::<HomePaneProbe>(d, probe_key),
     ));
     let Some(mut visit) = visit else { return; };
     if visit.frame != ctx.cumulative_frame_nr() || visit.tab != model.active_tab
@@ -1017,6 +1027,42 @@ mod home_pane_visit_tests {
 
     fn anchor(id: &'static str, gap: f32) -> HomePaneAnchor {
         HomePaneAnchor { id: Id::new(id), gap, panel_scale: 1.0 }
+    }
+
+    #[test]
+    fn m17f_home_temporary_visit_and_probe_take_once_without_default() {
+        let ctx = egui::Context::default();
+        let key = home_pane_visit_key(&ctx);
+        let probe_key = home_pane_probe_key(&ctx);
+        let scope = scope();
+        let saved = anchor("real-home-anchor", 24.0);
+        let row = Rect::from_min_size(pos2(6.0, 12.0), vec2(80.0, 20.0));
+        ctx.data_mut(|d| {
+            assert!(take_home_temp::<HomePaneVisit>(d, key).is_none());
+            assert!(take_home_temp::<HomePaneProbe>(d, probe_key).is_none());
+            let mut visit = HomePaneVisit::new(scope, HomeTab::WhatsNew, 10);
+            visit.remember(Some(saved));
+            visit.remember(Some(saved));
+            visit.switch(HomeTab::Friends);
+            d.insert_temp(key, visit);
+            let probe = HomePaneProbe { id: saved.id, count: 1, row: Some(row) };
+            d.insert_temp(probe_key, probe);
+            d.insert_temp(key, 33u64); // unrelated type under exactly that Id
+            let taken = take_home_temp::<HomePaneVisit>(d, key).unwrap();
+            assert!(taken.scope == scope); // same equality, no artificial Debug on scope
+            assert_eq!(taken.frame, 10);
+            assert!(taken.slots[0] == Some(saved));
+            assert!(taken.requested == Some(HomeTab::Friends));
+            let observed = take_home_temp::<HomePaneProbe>(d, probe_key).unwrap();
+            assert_eq!(observed.id, saved.id);
+            assert_eq!(observed.count, 1);
+            assert_eq!(observed.row, Some(row));
+            assert!(take_home_temp::<HomePaneVisit>(d, key).is_none());
+            assert!(take_home_temp::<HomePaneProbe>(d, probe_key).is_none());
+            assert_eq!(d.get_temp::<u64>(key), Some(33));
+            d.insert_temp(key, taken);
+            assert!(d.get_temp::<HomePaneVisit>(key).is_some());
+        });
     }
 
     #[test]
@@ -2159,7 +2205,7 @@ pub(crate) fn draw(
     ui.ctx().data_mut(|d| {
         d.remove::<HomePaneProbe>(probe_key);
         if let Some(scope) = pane_scope {
-            let mut visit = d.remove_temp::<HomePaneVisit>(key)
+            let mut visit = take_home_temp::<HomePaneVisit>(d, key)
                 .unwrap_or_else(|| HomePaneVisit::new(scope, model.active_tab, frame));
             visit.observe(scope, model.active_tab, frame, f.now);
             d.insert_temp(key, visit);
