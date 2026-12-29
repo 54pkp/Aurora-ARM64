@@ -1539,6 +1539,11 @@ impl State {
                     crate::pics::artwork_language,
                 );
                 self.apps = Some(apps.iter().map(|a| (a.app_id, a.clone())).collect());
+                // A withdrawn app/capability retires the exact visit ticket now,
+                // even if the catalog recovers before Properties paints again.
+                if self.properties_quota.as_ref().is_some_and(|obs| !self.properties_quota_allowed(obs.ticket.app)) {
+                    self.retire_properties_quota();
+                }
             }
             Event::Friends(list) => {
                 let next=list.iter().copied().collect();
@@ -5787,6 +5792,24 @@ mod w44_properties_quota_tests {
         assert_eq!(s.properties_quota_status(10, v), Some(Ready(zero)));
         assert_eq!(zero.available(), Some(0));
         assert!(s.begin_properties_quota(10, v, true).is_none());
+    }
+
+    #[test]
+    fn w52_properties_quota_catalog_withdrawal_cannot_revive_a_visit() {
+        let mut s = fixture();
+        let visit = (1, 2);
+        let old = s.begin_properties_quota(10, visit, false).unwrap();
+        let catalog: Vec<_> = s.apps.as_ref().unwrap().values().cloned().collect();
+        // Neither event needs an intervening painter call to retire the ticket.
+        s.apply(&Event::Apps(Vec::new()));
+        s.apply(&Event::Apps(catalog));
+        assert!(!old.current(7, 20));
+        let new = s.begin_properties_quota(10, visit, false).unwrap();
+        let result = Some(Q { used: Some(3), limit: Some(8) });
+        s.apply(&Event::PropertiesQuotaResult { ticket: old, result });
+        assert_eq!(s.properties_quota_status(10, visit), Some(Pending));
+        s.apply(&Event::PropertiesQuotaResult { ticket: new, result });
+        assert_eq!(s.properties_quota_status(10, visit), Some(Ready(result.unwrap())));
     }
 
     #[test]
