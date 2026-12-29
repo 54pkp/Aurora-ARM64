@@ -2858,6 +2858,12 @@ impl BigPicture {
 
     pub(crate) fn close_osk(&mut self) -> bool {
         self.chat_emoticon_picker = false;
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if !self.activate_product.is_open() && !self.pin_modal_open()
+            && !self.cloud_conflict.is_open() && !self.launch_dialog
+            && collections::close_account_create_keyboard(self) {
+            return true;
+        }
         if self.osk_open() {
             self.osk.reset_focus();
         }
@@ -3546,6 +3552,14 @@ impl BigPicture {
     }
 
     pub(crate) fn back(&mut self, now: f64) {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if !self.activate_product.is_open() && !self.pin_modal_open()
+            && !self.cloud_conflict.is_open() && !self.launch_dialog
+            && self.menu.is_none() && self.quick_access.is_none()
+            && self.game_gear_menu.is_none() && self.library_filter_drawer.is_none()
+            && collections::close_account_create_keyboard(self) {
+            return;
+        }
         #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
         if screens::controller_view::handle_direct_back(self)
             || screens::controller_templates_preview::handle_direct_back(self)
@@ -7925,11 +7939,20 @@ impl BigPicture {
         } else { None };
         let chat = matches!(page, Page::Chat(_));
         let native_chat_back = chat && self.is_steam_skin();
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let collection_page = self.is_steam_skin() && !self.in_game()
+            && matches!(page, Page::DeviceCollections(..) | Page::LocalCollections(..));
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let collection_page = false;
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let collection_keyboard = collections::account_create_keyboard_open(self);
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let collection_keyboard = false;
         // Controller B is already a button edge. Physical Esc repeats must
         // not become subsequent Back edges, even after the tray is gone.
         let escape_hold = Id::unique("bp-chat-escape-hold");
         let was_escape_held = ctx.data(|d| d.get_temp::<bool>(escape_hold)).unwrap_or(false);
-        if native_chat_back || was_escape_held {
+        if native_chat_back || collection_page || was_escape_held {
             let held = ctx.input_mut(|i| {
                 i.events.retain(|e| !Self::is_chat_escape_repeat(e));
                 i.key_down(egui::Key::Escape)
@@ -7989,7 +8012,7 @@ impl BigPicture {
         // reduce-motion changed before the next paint. A pointer/key gesture
         // which began under that pose stays retired through its release.
         let top_input_owner = !private_beta_fenced && self.is_steam_skin() && !self.in_game()
-            && !drawer_open && !osk_active && !conflict_open && !activate_open && !pin_open
+            && !drawer_open && !osk_active && !collection_keyboard && !conflict_open && !activate_open && !pin_open
             && !self.launch_dialog && !self.guide_chord_sheet && self.shortcut_picker.is_none();
         let top_unsettled = top_input_owner && self.top_level_motion.input_unsettled(
             self.page_focus_epoch, now - self.page_since, !reduced_motion && top_level_route(&page),
@@ -8107,7 +8130,7 @@ impl BigPicture {
             && !self.is_lock_screen_active() && !self.guide_chord_sheet
             && !quick_chat_owned && !settings::quick_chat_host::private_surface(self,&ctx)
             && !private_beta_fenced && !private_beta_owned && !family_owns_input
-            && !embedded_typing && !typing && !self.osk_open()
+            && !embedded_typing && !typing && !collection_keyboard && !self.osk_open()
             && !restoring_running_controller && menu_web_normal)
             .then(|| crate::app::ScreenshotUiScope::current(&app.state)).flatten();
         let menu_edit_scope = menu_owner.filter(|_| !drawer_open && page == Page::Settings
@@ -8171,11 +8194,11 @@ impl BigPicture {
                     p
                 }
                 quick_access::web_input_guard::KeyboardRouteMode::Normal => {
-                    self.drain_pad_and_keys(&ctx, typing || private_beta_owned || quick_chat_owned)
+                    self.drain_pad_and_keys(&ctx, typing || collection_keyboard || private_beta_owned || quick_chat_owned)
                 }
             };
             #[cfg(not(target_os = "linux"))]
-            let presses = self.drain_pad_and_keys(&ctx, typing || private_beta_owned || quick_chat_owned);
+            let presses = self.drain_pad_and_keys(&ctx, typing || collection_keyboard || private_beta_owned || quick_chat_owned);
             presses
         };
         if let Some(shortcut)=menu_shortcut {
@@ -8283,6 +8306,28 @@ impl BigPicture {
         }
         // A simultaneous B always belongs to the current top surface. It
         // cannot also activate an A, move a selection or open a second layer.
+        let collection_frame_key = Id::unique("bp-collection-back-frame");
+        let frame = ctx.cumulative_frame_nr();
+        let replay_collection_back = ctx.data(|d| d.get_temp::<u64>(collection_frame_key)) == Some(frame);
+        let collection_owns_back = collection_page && !app.exiting && !drawer_open && !conflict_open
+            && !activate_open && !pin_open && !self.launch_dialog && !self.launch_modal_owns_input()
+            && !self.guide_chord_sheet && !private_beta_fenced && self.shortcut_picker.is_none();
+        if collection_owns_back && !handoff::focused(&ctx) {
+            presses.retain(|(p, _)| *p != Press::B);
+        }
+        let fresh_collection_back = Self::w41_chat_back_batch(&mut presses, collection_owns_back, replay_collection_back);
+        if fresh_collection_back {
+            ctx.data_mut(|d| d.insert_temp(collection_frame_key, frame));
+        }
+        let collection_back_frame = replay_collection_back || fresh_collection_back;
+        let collection_pointer_key = Id::unique("bp-collection-back-pointer-drain");
+        let collection_pointer_fenced = collection_back_frame
+            || ctx.data(|d| d.get_temp::<bool>(collection_pointer_key)).unwrap_or(false);
+        if collection_pointer_fenced {
+            ctx.stop_dragging();
+            let down = ctx.input(|i| i.pointer.any_down());
+            ctx.data_mut(|d| d.insert_temp(collection_pointer_key, down));
+        }
         let replay_chat_back = Self::chat_back_frame(&ctx);
         let fresh_chat_back = Self::w41_chat_back_batch(&mut presses, native_chat_back, replay_chat_back);
         if fresh_chat_back {
@@ -8302,13 +8347,13 @@ impl BigPicture {
             let down = ctx.input(|i| i.pointer.any_down());
             ctx.data_mut(|d| d.insert_temp(pointer_key, down));
         }
-        if chat_pointer_fenced || chat_back_frame {
+        if chat_pointer_fenced || chat_back_frame || collection_pointer_fenced || collection_back_frame {
             // Retire raw events from the old surface along with the mapped
             // batch; an in-flight pointer owns its release but not new keys.
             ctx.input_mut(|i| i.events.retain(|e| match e {
-                egui::Event::PointerButton { .. } | egui::Event::Touch { .. } => !chat_pointer_fenced,
+                egui::Event::PointerButton { .. } | egui::Event::Touch { .. } => !chat_pointer_fenced && !collection_pointer_fenced,
                 egui::Event::Ime(_) | egui::Event::Text(_) | egui::Event::Paste(_)
-                | egui::Event::Copy | egui::Event::Cut | egui::Event::Key { .. } => !chat_back_frame,
+                | egui::Event::Copy | egui::Event::Cut | egui::Event::Key { .. } => !chat_back_frame && !collection_back_frame,
                 _ => true,
             }));
         }
@@ -8577,6 +8622,18 @@ impl BigPicture {
                         } else {
                             nav_sound::play_with_policy(nav_sound::Cue::Confirm, nav_sounds);
                         }
+                    }
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    Press::B if collections::queue_account_create_keyboard_back(self, &ctx) => {
+                        // The real local OSK consumes this edge on its own paint
+                        // (including pinyin/popup/extra-page cancellation).
+                        press = false;
+                        dir = None;
+                        submit = false;
+                        (x, y, lt, rt, lb, rb, start) = (false, false, false, false, false, false, false);
+                        stick_scroll = 0.0;
+                        ctx.request_repaint();
+                        break;
                     }
                     Press::B if self.detail_status.is_some() && handoff::focused(&ctx)
                         && self.cancel_status_draft() => {
@@ -9062,7 +9119,7 @@ impl BigPicture {
             scope
         };
         let mut content=paint::faded(ui,screen,if steam_skin {1.0} else {e.max(0.0)});
-        if chat_pointer_fenced {
+        if chat_pointer_fenced || collection_pointer_fenced {
             // Still register exact restored token geometry, without arming
             // clicks or giving a moving pointer the just-restored focus.
             self.focus.suppress_drawer_pointer();
@@ -10445,6 +10502,8 @@ impl BigPicture {
             }
         };
         let osk_open = self.osk_open();
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let osk_open = osk_open || collections::account_create_keyboard_open(self);
         let back = if pin_open && self.pin_controller.as_ref().is_some_and(|ctrl| ctrl.mandatory_required()) {
             t!("Clear")
         } else if conflict_open || pin_open {
