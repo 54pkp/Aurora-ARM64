@@ -6414,6 +6414,8 @@ mod tests {
             hud_timer: Default::default(),
             hud_wake: None,
             last_notice_state: None,
+            replay_notice_pending: None,
+            replay_notice_visible: None,
             events: Vec::new(),
             keys: Vec::new(),
             unbridged_presses: Vec::new(),
@@ -6442,6 +6444,13 @@ mod tests {
             last_label: None,
             damage: damage::Damage::default(),
         }
+    }
+
+    #[test]
+    fn m13k_test_drawer_starts_without_replay_notice() {
+        let drawer = test_drawer(None);
+        assert!(drawer.replay_notice_pending.is_none());
+        assert!(drawer.replay_notice_visible.is_none());
     }
 
     struct W42aGuard<'a>(&'a std::cell::Cell<u8>);
