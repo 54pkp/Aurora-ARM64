@@ -79,6 +79,34 @@ mod tests {
     }
 
     #[test]
+    fn w52_retired_decode_error_cannot_fail_a_successor_seek() {
+        use std::sync::atomic::Ordering;
+        let sh = crate::Player::new_shared(&egui::Context::default(), Default::default(), None);
+        let mut st = sh.lock();
+        st.duration = 8.0;
+        st.restart(1.25);
+        sh.epoch.store(st.epoch, Ordering::Release);
+        st.restart(6.0);
+        let newest = st.epoch;
+        sh.epoch.store(newest, Ordering::Release);
+        drop(st);
+
+        for retired in 0..newest {
+            // A codec call entered in an older epoch and returned an error
+            // only after the latest user seek took the state lock.
+            assert!(super::decode_epoch_result::<()>(&sh, retired,
+                Err("retired synthetic codec result".into())).unwrap().is_none());
+            assert!(!sh.stopped() && sh.lock().error.is_none());
+        }
+        assert_eq!(sh.lock().target, 6.0);
+        assert_eq!(super::decode_epoch_result(&sh, newest, Ok(6)), Ok(Some(6)));
+        assert_eq!(super::decode_epoch_result::<()>(&sh, newest, Err("current failure".into())),
+            Err("current failure".into()));
+        assert!(sh.stopped());
+        assert_eq!(sh.lock().error.as_deref(), Some("current failure"));
+    }
+
+    #[test]
     fn w52_first_tail_seek_uses_verified_pts_before_any_eos() {
         use crate::mp4::{Track, Codec, Sample};
         let mut track = Track::local_index(1, 1_000_000,
@@ -651,6 +679,26 @@ fn restart_terminal_picture(sh: &Shared, epoch: u64, target: i64, tail: (i64,i64
     Ok(Some(next))
 }
 
+// Applying an error is a publication, just like queuing a decoded frame.
+// Holding the seek mutex while checking and publishing prevents a codec
+// call that finished after retirement from stopping the successor epoch.
+fn decode_epoch_result<T>(sh: &Shared, epoch: u64, result: Result<T, String>) -> Result<Option<T>, String> {
+    let error = match result {
+        Ok(value) => return Ok(Some(value)),
+        Err(error) => error,
+    };
+    let mut st = sh.lock();
+    if st.epoch != epoch || sh.stopped() { return Ok(None); }
+    st.error.get_or_insert_with(|| error.clone());
+    sh.stop.store(true, std::sync::atomic::Ordering::Release);
+    drop(st);
+    tracing::warn!("managed local video decode failed");
+    if let Some(control) = &sh.local { control.signal_cancel(); }
+    sh.notify();
+    sh.repaint();
+    Err(error)
+}
+
 fn video(sh:&Shared,t:&Track,b:&[u8],spans:&[(i64,i64)])->Result<(),String>{
     let mut dec=codec::Decoder::h264().map_err(|e|e.to_string())?;
     let selection = sh.local.as_ref().and_then(|c| c.selection_bounds());
@@ -662,15 +710,21 @@ fn video(sh:&Shared,t:&Track,b:&[u8],spans:&[(i64,i64)])->Result<(),String>{
             (st.epoch,target,selection.is_none() && retry_epoch!=Some(st.epoch) && terminal_target(&st,target))
         };
         let start=seek_start(t,target);
-        dec.flush().map_err(|e|e.to_string())?;
-        let mut read=decode_video_epoch(sh,epoch,t,b,spans,target,start,selection,terminal,&mut dec)?;
+        if decode_epoch_result(sh, epoch, dec.flush().map_err(|e| e.to_string()))?.is_none() {
+            continue;
+        }
+        let decoded = decode_video_epoch(sh,epoch,t,b,spans,target,start,selection,terminal,&mut dec);
+        let Some(mut read) = decode_epoch_result(sh, epoch, decoded)? else { continue; };
         if terminal && !read.presented && current(sh,epoch) {
             // An open/reordered GOP may need the immediately preceding
             // verified keyframe. At most one extra pass of the same bounded
             // source; never retry a codec error, cancellation or unknown file.
             if let Some(previous)=previous_keyframe(t,start) {
-                dec.flush().map_err(|e|e.to_string())?;
-                let prior=decode_video_epoch(sh,epoch,t,b,spans,target,previous,selection,terminal,&mut dec)?;
+                if decode_epoch_result(sh, epoch, dec.flush().map_err(|e| e.to_string()))?.is_none() {
+                    continue;
+                }
+                let decoded = decode_video_epoch(sh,epoch,t,b,spans,target,previous,selection,terminal,&mut dec);
+                let Some(prior) = decode_epoch_result(sh, epoch, decoded)? else { continue; };
                 if prior.presented {
                     read=prior;
                 } else if prior.tail.is_some_and(|candidate| read.tail.is_none_or(|old| candidate.0>old.0)) {
@@ -679,7 +733,9 @@ fn video(sh:&Shared,t:&Track,b:&[u8],spans:&[(i64,i64)])->Result<(),String>{
             }
             if !read.presented && current(sh,epoch) {
                 if let Some(tail)=read.tail {
-                    if let Some(next)=restart_terminal_picture(sh,epoch,target,tail)? {
+                    let retry = restart_terminal_picture(sh,epoch,target,tail);
+                    let Some(retry) = decode_epoch_result(sh, epoch, retry)? else { continue; };
+                    if let Some(next) = retry {
                         retry_epoch=Some(next);
                         continue;
                     }
@@ -688,7 +744,9 @@ fn video(sh:&Shared,t:&Track,b:&[u8],spans:&[(i64,i64)])->Result<(),String>{
         }
         if current(sh,epoch) {
             if selection.is_some_and(|bounds| read.covered != bounds.end_us) {
-                return Err("Decoded selection ended before verified picture coverage".into());
+                let _ = decode_epoch_result::<()>(sh, epoch,
+                    Err("Decoded selection ended before verified picture coverage".into()))?;
+                continue;
             }
             let mut st=sh.lock();
             if st.epoch==epoch {st.video_eos=true;}
