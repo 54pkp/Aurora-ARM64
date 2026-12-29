@@ -544,6 +544,7 @@ pub enum QamRowIcon {
     VolumeSpeaker,
     VolumeMuted,
     Microphone,
+    MicrophoneMuted,
     Airplane,
     Wifi,
     Bluetooth,
@@ -736,7 +737,7 @@ pub fn paint_row_icon(p: &Painter, center: Pos2, size: f32, icon: QamRowIcon, in
                 }
             }
         }
-        QamRowIcon::Microphone => {
+        QamRowIcon::Microphone | QamRowIcon::MicrophoneMuted => {
             // Fuller capsule head + wider U cradle + crisp stem & foot (1523..1542 x 410..435).
             p.rect_filled(
                 Rect::from_min_max(at(-3.3, -8.8), at(3.3, 1.4)),
@@ -753,6 +754,11 @@ pub fn paint_row_icon(p: &Painter, center: Pos2, size: f32, icon: QamRowIcon, in
             p.line(arc, cradle);
             p.line_segment([at(0.0, 5.2), at(0.0, 8.4)], cradle);
             p.line_segment([at(-3.6, 8.4), at(3.6, 8.4)], cradle);
+            if icon == QamRowIcon::MicrophoneMuted {
+                let mark = Stroke::new(1.7 * u, ink);
+                p.line_segment([at(4.4, -8.4), at(8.8, -4.0)], mark);
+                p.line_segment([at(8.8, -8.4), at(4.4, -4.0)], mark);
+            }
         }
         QamRowIcon::Airplane => {
             // Sleek horizontal jet pointing right with swept-back main wings & upper tail fin.

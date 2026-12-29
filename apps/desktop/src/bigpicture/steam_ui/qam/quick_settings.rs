@@ -263,8 +263,28 @@ pub(crate) struct QuickSettingsAvailability {
     pub bluetooth_disabled: Option<&'static str>,
     pub brightness_disabled: Option<&'static str>,
     pub microphone_disabled: Option<&'static str>,
+    /// Readback from the same physical source as the displayed gain; not a write credential.
+    pub microphone_muted: Option<bool>,
     pub night_mode_disabled: Option<&'static str>,
     pub auto_scale_disabled: Option<&'static str>,
+}
+
+fn microphone_icon(muted: Option<bool>) -> QamRowIcon {
+    if muted == Some(true) { QamRowIcon::MicrophoneMuted }
+    else { QamRowIcon::Microphone }
+}
+
+#[test]
+fn w52_qam_mic_mute_marker_preserves_gain_geometry_at_150_percent() {
+    let row = Rect::from_min_max(egui::pos2(120.0, 200.0), egui::pos2(540.0, 272.0));
+    let span = egui::Rangef::new(144.0, 516.0);
+    assert_eq!(microphone_icon(None), QamRowIcon::Microphone);
+    assert_eq!(microphone_icon(Some(false)), QamRowIcon::Microphone);
+    assert_eq!(microphone_icon(Some(true)), QamRowIcon::MicrophoneMuted);
+    let normal = panel_paint::qam_slider_geometry(row, span, microphone_icon(Some(false)), 1.5);
+    let muted = panel_paint::qam_slider_geometry(row, span, microphone_icon(Some(true)), 1.5);
+    assert!(normal.is_adjustable());
+    assert_eq!(normal, muted, "mute decorates the glyph, never the gain rail");
 }
 
 /// An input lease describes what was actually drawn, not what the worker's
@@ -1406,7 +1426,7 @@ pub(crate) fn draw_scoped_quick_settings_sections(
         && let Some(next) = draw_slider(
             2,
             focus,
-            QamRowIcon::Microphone,
+            microphone_icon(availability.microphone_muted),
             Some(mic_pct),
             0,
             availability.microphone_disabled.is_none(),

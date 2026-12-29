@@ -570,12 +570,47 @@ fn mic_mute_intent(
     });
     let pointer_owns_frame = down || pressed || released;
     let focused_before = rows.focus.current == Some(item);
-    let next = qa_toggle(
-        rows, if pointer_owns_frame { Step { item: None, delta: 0 } } else { step }, item,
-        if muted { icons::SPEAKER_X } else { icons::SPEAKER_HIGH },
-        t!("Microphone mute"), muted,
-    );
-    let response = ctx.read_response(item);
+    let switch_step = if pointer_owns_frame { Step { item: None, delta: 0 } } else { step };
+    let icon = if muted { icons::SPEAKER_X } else { icons::SPEAKER_HIGH };
+    let label = t!("Microphone mute");
+    let (next, response, whole_live) = if super::is_steam_skin(&ctx) {
+        let nominal = super::steam_qam_switch_rect(rows, item, icon, label);
+        // The stock asymmetric inset lets the decorative bleed extend past the
+        // pane. Fit it to the layout's X bounds, not the moving paint/hit clip.
+        let pane = rows.ui.max_rect();
+        let rect = egui::Rect::from_min_max(
+            pos2(nominal.left().max(pane.left()), nominal.top()),
+            pos2(nominal.right().min(pane.right()), nominal.bottom()),
+        );
+        let viewport = rows.clip.intersect(rows.ui.clip_rect());
+        let whole = super::super::steam_ui::qam::rail::complete_activity_row(rect, viewport);
+        let live = whole.is_some() && rows.active && rows.ui.is_enabled()
+            && rows.ui.is_visible() && !ctx.will_discard();
+        if live { rows.focus.mark_steppable(item); }
+        // Register the logical row even when clipped. Hidden A only requests
+        // the ordinary focus reveal; it cannot hit a neighboring switch.
+        let clip = if live { viewport } else { egui::Rect::NOTHING };
+        let hit = rows.focus.item(rows.ui, item, rect, clip, rows.place);
+        if whole.is_some() {
+            let painter = rows.ui.painter().with_clip_rect(viewport);
+            super::paint_steam_sp_toggle_row(
+                &painter, rect, item, icon, label, muted, hit.focused, rows.s,
+                &SteamSkinPalette::steam_deck_dark(),
+            );
+        } else if hit.focused {
+            rows.focus.hide_ring();
+        }
+        let delta = if live { switch_step.for_item(item, hit.activated) } else { 0 };
+        let next = match delta {
+            0 => None,
+            d if d > 1 => Some(!muted),
+            d => (muted != (d > 0)).then_some(d > 0),
+        };
+        (next, hit.response, live)
+    } else {
+        let next = qa_toggle(rows, switch_step, item, icon, label, muted);
+        (next, ctx.read_response(item), true)
+    };
     let clicked = response.as_ref().is_some_and(|r| r.clicked());
     let pointer = MicPointer {
         down, pressed, released,
@@ -585,7 +620,8 @@ fn mic_mute_intent(
         }),
         clicked,
     };
-    let eligible = write_ready && rows.active && rows.ui.is_enabled();
+    // An interrupted/clipped contact is retired even when there is no hit.
+    let eligible = write_ready && rows.active && rows.ui.is_enabled() && whole_live;
     let pointer_action = gate.pointer_action(item, eligible, pointer);
     // Hover cannot redirect the previous controller focus, and pointer presses
     // cannot inherit a controller step (including mixed press/release frames).
@@ -1695,6 +1731,83 @@ mod tests {
             }).textures_delta.clear();
             assert_eq!(intent, expected, "mock frame {i}");
             assert_eq!(focus.current, Some(item), "mock frame {i}");
+        }
+    }
+
+    #[test]
+    fn w52_qam_native_mic_mute_requires_full_row_at_150_percent() {
+        use super::super::super::{focus::{Focus, Place}, steam_skin_switch::ActiveSkin};
+        use egui::{Event, Modifiers, PointerButton, RawInput, Rect, TouchDeviceId, TouchId, TouchPhase};
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        ctx.data_mut(|d| d.insert_temp(egui::Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
+        let screen = Rect::from_min_max(pos2(0.0, 0.0), pos2(800.0, 520.0));
+        let pane = Rect::from_min_max(pos2(180.0, 0.0), pos2(640.0, 520.0));
+        let bottom_clip = Rect::from_min_max(pane.min, pos2(pane.right(), 174.0));
+        let right_clip = Rect::from_min_max(pane.min, pos2(pane.right() - 6.0, pane.bottom()));
+        let pos = pos2(410.0, 156.0);
+        let span = super::super::super::steam_ui::qam::panel_paint::qam_content_span(pane, 1.5);
+        assert!(span.max + 16.0 * 1.5 > pane.right(), "fixture uses the real asymmetric inset");
+        let theme = ui::Theme::daylight();
+        let mut focus = Focus::default();
+        let mut gate = MicMuteGate::default();
+        let sample = w19_mic_sample("wire:17:81:fixture", false);
+        let item = sample.item;
+        focus.current = Some(item);
+        let contact = |down| vec![
+            Event::Touch {
+                device_id: TouchDeviceId(1), id: TouchId(1),
+                phase: if down { TouchPhase::Start } else { TouchPhase::End }, pos, force: None,
+            },
+            Event::PointerMoved(pos),
+            Event::PointerButton { pos, button: PointerButton::Primary, pressed: down, modifiers: Modifiers::NONE },
+        ];
+        // Both the drawer clip and the underlying Ui clip can cut the real row.
+        for (i, (drawer_cut, ui_clip, a, events, expected, held)) in [
+            (false, pane, false, vec![], None, false),
+            (true, pane, true, vec![], None, false),         // drawer bottom
+            (false, bottom_clip, true, vec![], None, false), // Ui bottom
+            (false, right_clip, true, vec![], None, false),  // genuine side clip, not legal ink bleed
+            (false, pane, true, vec![], Some(true), false),
+            (false, pane, false, contact(true), None, true),
+            (true, pane, false, vec![], None, false), // clipping retires this contact
+            (false, pane, false, contact(false), None, false),
+            (false, pane, false, contact(true), None, true),
+            (false, pane, false, contact(false), Some(true), false),
+            (false, pane, false, vec![], None, false),
+        ].into_iter().enumerate() {
+            let mut actual = None;
+            ctx.run_ui(RawInput {
+                screen_rect: Some(screen), time: Some(1.0 + 0.1 * i as f64), events,
+                ..Default::default()
+            }, |ui| {
+                let mut body = ui.new_child(egui::UiBuilder::new().max_rect(pane));
+                body.set_clip_rect(ui_clip);
+                let ready = gate.observe(body.ctx().cumulative_frame_nr(), sample);
+                focus.begin(&body, None, a);
+                let mut rows = DrawerRows {
+                    ui: &body, theme: &theme, focus: &mut focus,
+                    clip: if drawer_cut { bottom_clip } else { pane },
+                    span, y: 120.0, s: 1.5,
+                    active: true, place: Place::Page, open_style: true,
+                };
+                actual = mic_mute_intent(&mut rows, Step { item: Some(item), delta: 0 }, &mut gate, item, false, ready);
+                let (row, _) = rows.focus.focused().expect("clipped row keeps logical focus");
+                assert!(pane.contains_rect(row) && row.contains(pos));
+                assert_eq!(row.right(), pane.right());
+                assert!(bottom_clip.contains(row.center()) && !bottom_clip.contains_rect(row));
+                assert!(right_clip.contains(row.center()) && !right_clip.contains_rect(row));
+                if (drawer_cut || ui_clip != pane) && a {
+                    assert!(rows.focus.moved, "clipped A requests reveal");
+                }
+                let neighbor = qa_id("w52-qam-mic-neighbor");
+                let next = rows.next_rect(48.0);
+                assert!(!rows.focus.item(rows.ui, neighbor, next, rows.clip, Place::Page).activated);
+                rows.focus.end(&[neighbor], neighbor);
+            }).textures_delta.clear();
+            assert_eq!(actual, expected, "frame {i}");
+            assert_eq!(gate.pointer, held.then_some(item), "contact lifetime in frame {i}");
+            assert_eq!(focus.current, Some(item), "focus in frame {i}");
         }
     }
 
