@@ -6,7 +6,7 @@
 //!   caret/clipboard editing, and dual-trackpad reticle projection.
 
 use super::focus::{Dir, Focus, Place};
-use super::osk_prefs::{OskInputLanguage, OskPositionMode, OskPreferences, OskThemePreset};
+use super::osk_prefs::{OskInputLanguage, OskPositionMode, OskPositionSurface, OskPreferences, OskThemePreset};
 use super::paint;
 use super::steam_skin::SpOskPalette;
 use super::steam_skin_osk::{self, OskSkinColors};
@@ -37,9 +37,6 @@ mod draft_integration_tests;
 
 const OSK_PREFS_CTX_KEY: &str = "aurora_osk_prefs";
 
-#[cfg(not(test))]
-static STARTUP_OSK_PREFS: std::sync::OnceLock<OskPreferences> = std::sync::OnceLock::new();
-
 fn startup_osk_prefs() -> OskPreferences {
     #[cfg(test)]
     {
@@ -47,9 +44,9 @@ fn startup_osk_prefs() -> OskPreferences {
     }
     #[cfg(not(test))]
     {
-        STARTUP_OSK_PREFS
-            .get_or_init(OskPreferences::load_or_default)
-            .clone()
+        // Only a new unbound context reaches this path. Do not pin the first
+        // process-wide snapshot across subsequently reopened keyboard surfaces.
+        OskPreferences::load_or_default()
     }
 }
 
@@ -1025,6 +1022,7 @@ pub struct OskState {
     alias_overlay_edit: Option<AliasOverlayEdit>,
     pub theme_preset: OskThemePreset,
     prefs: OskPreferences,
+    position_surface: OskPositionSurface,
     prefs_initialized: bool,
     last_ctx_prefs: Option<OskPreferences>,
     pub ctrl: bool,
@@ -1138,6 +1136,7 @@ impl Default for OskState {
             alias_overlay_edit: None,
             theme_preset: OskThemePreset::default(),
             prefs: OskPreferences::default(),
+            position_surface: OskPositionSurface::Desktop,
             prefs_initialized: false,
             last_ctx_prefs: None,
             ctrl: false,
@@ -1213,7 +1212,11 @@ impl OskState {
     }
 
     pub(super) fn game_draft() -> Self {
-        Self { cancel_owner: true, ..Self::local_draft() }
+        Self {
+            cancel_owner: true,
+            position_surface: OskPositionSurface::GameOverlay,
+            ..Self::local_draft()
+        }
     }
 
     pub(super) fn owned_game_layer_draft() -> Self {
@@ -1603,25 +1606,46 @@ impl OskState {
         let prefs = prefs.sanitized();
         // Layout/trackpad remapping invalidates a held key and its old hit map.
         // Cosmetic changes (opacity/haptics) do not interrupt normal holds.
+        let layout_selected = !self.prefs_initialized || self.prefs.current_layout != prefs.current_layout;
         if self.prefs_initialized
-            && (self.prefs.position != prefs.position
+            && (self.position_mode() != prefs.position_for(self.position_surface)
                 || self.prefs.scale_pct != prefs.scale_pct
                 || self.theme_preset != prefs.theme
                 || self.prefs.trackpad_sensitivity_pct != prefs.trackpad_sensitivity_pct
-                || self.prefs.enabled_languages != prefs.enabled_languages)
+                || self.prefs.enabled_languages != prefs.enabled_languages
+                || layout_selected)
         {
+            self.trigger_click.retire(self.touchpads);
             self.discard_presses();
             self.cancel_confirm();
-            self.last_caps.clear();
+            self.reanchor_layout_navigation(self.focus.current);
         }
         self.theme_preset = prefs.theme;
         self.hover_haptics = prefs.key_hover_haptics;
         self.prefs = prefs;
         self.prefs_initialized = true;
         let cycle = self.allowed_layout_cycle();
-        if !cycle.contains(&self.current_language()) {
+        let selected = if layout_selected { self.prefs.selected_layout_for_field(self.chinese_layout) } else { None };
+        let next = selected.or_else(|| (!cycle.contains(&self.current_language())).then_some(cycle[0]));
+        if let Some(next) = next.filter(|&layout| layout != self.current_language()) {
             self.cancel_preedit();
-            self.set_active_layout(cycle[0]);
+            self.set_active_layout(next);
+            self.reanchor_layout_navigation(None);
+        }
+    }
+
+    fn position_mode(&self) -> OskPositionMode {
+        self.prefs.position_for(self.position_surface)
+    }
+
+    // The saved default belongs to a fresh visit. Globe is local to the
+    // active visit and is never written back by a sensitive field.
+    fn apply_saved_visit_layout(&mut self) -> bool {
+        if let Some(layout) = self.prefs.selected_layout_for_field(self.chinese_layout) {
+            self.set_active_layout(layout);
+            true
+        } else {
+            false
         }
     }
 
@@ -1752,6 +1776,7 @@ impl OskState {
         if allowed != self.chinese_layout {
             self.reset_edit_state();
             self.chinese_layout = allowed;
+            if self.apply_saved_visit_layout() { return; }
             let pinyin_in_prefs = !self.prefs_initialized
                 || self.prefs.enabled_languages.contains(&OskInputLanguage::ZhCnPinyin);
             if allowed && prefer_pinyin && pinyin_in_prefs {
@@ -1875,6 +1900,7 @@ impl OskState {
             self.focus = Focus::default();
             self.last_caps.clear();
             self.active_target = Some(target_id);
+            self.apply_saved_visit_layout();
             self.caret = len;
             self.reveal_pending = true;
         } else {
@@ -2066,6 +2092,7 @@ impl OskState {
         self.clear_emoji_recent();
         self.emoji_learning = false;
         self.reset_edit_state();
+        self.apply_saved_visit_layout();
         self.emoji_mode = false;
         self.extended_popup = None;
         self.focus.current = None;
@@ -3593,7 +3620,7 @@ pub fn dock_at_top(state: &OskState, screen: Rect) -> bool {
             return frac >= 0.5;
         }
     }
-    match state.prefs.position {
+    match state.position_mode() {
         OskPositionMode::DockTop => true,
         OskPositionMode::DockBottom => false,
         OskPositionMode::AutoAvoidFocus => {
@@ -3683,7 +3710,7 @@ impl SteamOskGeometry {
     fn dock_top(self, screen: Rect, state: &OskState) -> bool {
         let preferred = dock_at_top(state, screen);
         let field = state.avoid_rect.or_else(|| {
-            (state.prefs.position == OskPositionMode::AutoAvoidFocus).then_some(state.field_rect).flatten()
+            (state.position_mode() == OskPositionMode::AutoAvoidFocus).then_some(state.field_rect).flatten()
         });
         self.dock_top_avoiding(screen, preferred, field)
     }
@@ -3691,7 +3718,7 @@ impl SteamOskGeometry {
     /// Launcher Search owns its original current header field. Ignore any
     /// retired external draft avoid rect rather than letting it change dock.
     fn search_dock_top(self, screen: Rect, state: &OskState, anchor: Rect) -> bool {
-        match state.prefs.position {
+        match state.position_mode() {
             OskPositionMode::DockTop => true,
             OskPositionMode::DockBottom => false,
             OskPositionMode::AutoAvoidFocus => self.dock_top_avoiding(screen,
@@ -15334,4 +15361,62 @@ fn w19_nav_policy_osk_same_frame_and_local_silence() {
         all_cues.extend(cues);
     }
     assert_eq!(all_cues, vec![Cue::Back]);
+}
+
+
+#[cfg(test)]
+mod w52_osk_position_visit_tests {
+    use super::*;
+
+    #[test]
+    fn w52_saved_layout_is_each_new_owner_default_not_a_per_frame_override() {
+        use OskInputLanguage::{EnUsQwerty as En, RuRu as Ru, ZhCnPinyin as Zh};
+        let saved = OskPreferences { enabled_languages: vec![Ru, Zh, En], current_layout: Some(Ru), ..Default::default() };
+        let mut osk = OskState::default();
+        osk.allow_pinyin(true);
+        osk.apply_preferences(saved.clone());
+        let first = Id::unique("w52-synthetic-first-owner");
+        osk.sync_target(first, "");
+        assert_eq!(osk.current_language(), Ru);
+        osk.switch_layout();
+        assert_eq!(osk.current_language(), Zh);
+        osk.apply_preferences(saved.clone());
+        osk.sync_target(first, "");
+        assert_eq!(osk.current_language(), Zh);
+        osk.sync_target(Id::unique("w52-synthetic-replacement-owner"), "");
+        assert_eq!(osk.current_language(), Ru);
+        osk.switch_layout();
+        osk.reset_focus();
+        assert_eq!(osk.current_language(), Ru);
+        let mut protected = OskState::local_draft();
+        protected.allow_pinyin(false);
+        let protected_prefs = OskPreferences { current_layout: Some(Zh), ..saved };
+        protected.apply_preferences(protected_prefs.clone());
+        assert_eq!(protected.current_language(), Ru);
+        assert!(!protected.composing());
+        assert_eq!(protected_prefs.current_layout, Some(Zh));
+    }
+
+    #[test]
+    fn w52_desktop_and_game_positions_remain_distinct_at_high_scale_unless_field_avoidance_owns() {
+        use OskPositionMode::{DockBottom, DockTop};
+        let prefs = OskPreferences {
+            position: DockTop, overlay_position: Some(DockBottom), ..Default::default()
+        };
+        let mut desktop = OskState::default();
+        let mut overlay = OskState::owned_game_layer_draft();
+        desktop.apply_preferences(prefs.clone());
+        overlay.apply_preferences(prefs);
+        for (width, height) in [(1920.0, 1080.0), (1280.0, 800.0), (1024.0, 720.0)] {
+            let bounds = Rect::from_min_size(Pos2::ZERO, vec2(width, height));
+            for scale in [1.0, 1.25, 1.5] {
+                overlay.avoid_rect = None;
+                assert!(SteamOskGeometry::measure(scale, &desktop).dock_top(bounds, &desktop));
+                assert!(!SteamOskGeometry::measure(scale, &overlay).dock_top(bounds, &overlay));
+                overlay.avoid_rect = Some(Rect::from_min_size(pos2(width / 3.0, height - 50.0), vec2(width / 3.0, 24.0)));
+                assert!(SteamOskGeometry::measure(scale, &overlay).dock_top(bounds, &overlay));
+                assert_eq!(overlay.position_mode(), DockBottom);
+            }
+        }
+    }
 }

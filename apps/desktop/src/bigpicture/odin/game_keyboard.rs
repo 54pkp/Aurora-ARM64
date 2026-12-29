@@ -9,7 +9,7 @@ use super::super::{
     Press, is_steam_skin_ctx,
     osk::{self, OskInput, OskState},
     osk_draft_text::DraftTextInput,
-    osk_prefs::{OskInputLanguage, OskPreferences, OskThemePreset},
+    osk_prefs::{OskInputLanguage, OskPositionSurface, OskPreferences, OskThemePreset},
     paint,
     steam_skin_osk::OskSkinColors,
 };
@@ -253,6 +253,7 @@ impl OskPrefsCache {
                 .ok()
                 .and_then(|m| m.modified().ok());
             if let Some(cached) = &self.cached
+                && self.last_applied.is_some()
                 && mtime == self.last_mtime
             {
                 return cached.clone();
@@ -847,12 +848,15 @@ impl Editor {
 
     fn sync_osk_preferences(&mut self, ctx: &egui::Context) -> bool {
         let prefs = self.prefs_cache.resolve(ctx);
-        let languages_changed = self.prefs_cache.last_applied.as_ref()
-            .is_some_and(|old| old.enabled_languages != prefs.enabled_languages);
+        let input_geometry_changed = self.prefs_cache.last_applied.as_ref().is_some_and(|old|
+            old.enabled_languages != prefs.enabled_languages
+                || old.current_layout != prefs.current_layout
+                || old.position_for(OskPositionSurface::GameOverlay) != prefs.position_for(OskPositionSurface::GameOverlay));
         let allow_pinyin = !self.is_password() && self.status != Status::Protected
             && prefs.enabled_languages.contains(&OskInputLanguage::ZhCnPinyin);
-        // Install a changed language list before deciding whether this field
-        // can compose; otherwise enabling Pinyin live can consult yesterday's list.
+        // Close the protected admission gate first. Enabling composition
+        // happens only after installing the new verified language set.
+        if !allow_pinyin { self.osk.allow_pinyin(false); }
         if self.prefs_cache.last_applied.as_ref() != Some(&prefs) {
             // Layout/pref transitions retire the predecessor's captured cap.
             self.cancel_touch = None;
@@ -860,8 +864,8 @@ impl Editor {
             self.prefs_cache.last_applied = Some(prefs.clone());
             self.osk.apply_preferences(prefs);
         }
-        self.osk.allow_pinyin(allow_pinyin);
-        languages_changed
+        if allow_pinyin { self.osk.allow_pinyin(true); }
+        input_geometry_changed
     }
 
     fn cancel(&mut self) {
@@ -1260,8 +1264,8 @@ impl Editor {
             return;
         }
         let composing_before_refresh = native && self.osk.composing();
-        let languages_changed = self.sync_osk_preferences(ui.ctx());
-        let retired = native && (languages_changed
+        let input_geometry_changed = self.sync_osk_preferences(ui.ctx());
+        let retired = native && (input_geometry_changed
             || self.retired_native_frame == Some(ui.ctx().cumulative_frame_nr()));
         if retired {
             // Removing Pinyin can cancel "choose a word" before an old RT
@@ -4263,6 +4267,38 @@ mod tests {
         isolated_ctx.data_mut(|d| d.insert_temp(Id::unique(OSK_PREFS_CTX_KEY), en_only));
         editor.sync_osk_preferences(&isolated_ctx);
         assert!(editor.osk.demo_composition().is_none());
+    }
+
+    #[test]
+    fn w52_new_game_visit_uses_its_overlay_preference_and_retires_old_position_input() {
+        use crate::bigpicture::osk_prefs::OskPositionMode::{DockBottom, DockTop};
+        let isolated = egui::Context::default();
+        let mut prefs = OskPreferences {
+            position: DockTop, overlay_position: Some(DockBottom),
+            enabled_languages: vec![OskInputLanguage::EnUsQwerty, OskInputLanguage::RuRu],
+            current_layout: Some(OskInputLanguage::RuRu), ..Default::default()
+        };
+        let mut editor = Editor::for_game_layer();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
+        let key = Id::unique(OSK_PREFS_CTX_KEY);
+        isolated.data_mut(|data| data.insert_temp(key, prefs.clone()));
+        assert!(!editor.sync_osk_preferences(&isolated));
+        assert_eq!(editor.qa_language(), "RuRu");
+        assert!(!osk::dock_at_top(&editor.osk, screen));
+
+        prefs.position = DockBottom;
+        isolated.data_mut(|data| data.insert_temp(key, prefs.clone()));
+        assert!(!editor.sync_osk_preferences(&isolated), "desktop position does not move this game");
+        prefs.overlay_position = Some(DockTop);
+        isolated.data_mut(|data| data.insert_temp(key, prefs.clone()));
+        assert!(editor.sync_osk_preferences(&isolated), "retire old game cap coordinates before input dispatch");
+        assert!(osk::dock_at_top(&editor.osk, screen));
+        let mut reopened = Editor::for_game_layer();
+        let next_ctx = egui::Context::default();
+        next_ctx.data_mut(|data| data.insert_temp(key, prefs));
+        assert!(!reopened.sync_osk_preferences(&next_ctx));
+        assert!(osk::dock_at_top(&reopened.osk, screen));
+        assert_eq!(reopened.qa_language(), "RuRu");
     }
 
     #[test]
