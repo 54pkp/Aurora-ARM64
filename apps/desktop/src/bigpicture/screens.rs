@@ -12946,12 +12946,69 @@ fn w30_notification_witness_retires_reordered_rows_and_accounts() {
     assert!(!super::recording_full_rect(rect, clip.intersect(Rect::from_min_size(pos2(0.0,0.0),vec2(400.0,70.0)))));
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct NotificationPageOpenAttempt {
+    owner: model::SteamId,
+    epoch: u64,
+    refresh: u64,
+    visit: u64,
+    tab: usize,
+    id: Id,
+}
+
+impl NotificationPageOpenAttempt {
+    fn current(state: &client::State, visit: u64, tab: usize, id: Id) -> Self {
+        Self { owner: state.steam_id, epoch: state.launch_epoch,
+            refresh: state.notification_refresh, visit, tab, id }
+    }
+}
+
+fn notification_page_open_cache(ui: &Ui) -> Id {
+    Id::unique(("bp-notification-open-failed", ui.ctx().viewport_id()))
+}
+
+fn notification_page_open(
+    ui: &Ui, state: &client::State, notice: &model::Notification, actions: &mut Vec<Action>,
+    attempt: NotificationPageOpenAttempt,
+) -> bool {
+    let accepted = crate::shell::open_notification(ui.ctx(), state, notice, actions);
+    let cache = notification_page_open_cache(ui);
+    ui.ctx().data_mut(|d| {
+        if accepted {
+            d.remove::<NotificationPageOpenAttempt>(cache);
+        } else {
+            d.insert_temp(cache, attempt);
+        }
+    });
+    ui.ctx().request_repaint();
+    accepted
+}
+
+fn notification_page_row_age(
+    ui: &Ui, state: &client::State, notice: &model::Notification, attempt: NotificationPageOpenAttempt,
+) -> String {
+    let open_failed = ui.ctx().data(|d|
+        d.get_temp::<NotificationPageOpenAttempt>(notification_page_open_cache(ui)) == Some(attempt));
+    let note = if open_failed {
+        Some(t!("Notifications unavailable"))
+    } else {
+        crate::shell::notification_read_note(state.notification_read_status(Some(notice.id)))
+    };
+    let age = ui::ago(notice.time);
+    match note {
+        Some(note) => format!("{note} · {age}"),
+        None => age,
+    }
+}
+
 fn notifications(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
+    use client::NotificationReadStatus as Read;
     let s = f.s;
     let steam_skin = is_steam_skin(ui.ctx());
     let mut mark_read: Option<Option<u64>> = None;
     let mut consumed = false;
     let data = f.app.state.notifications.as_ref();
+    let mark_status = f.app.state.notification_read_status(None);
 
     if steam_skin {
         use super::steam_skin::{SpMetrics, SpPalette, SpTypography};
@@ -13006,8 +13063,8 @@ fn notifications(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f
             bp.settings.open_at(super::settings::NOTIFICATIONS);
             bp.open(Page::Settings, f.now);
         }
-        if data.is_some_and(|d| d.unread > 0) && !f.app.demo && f.app.state.notification_live() {
-            let mark_label = t!("Mark all as read");
+        if !f.app.demo && crate::shell::notification_read_ready(mark_status) {
+            let mark_label = if mark_status == Read::Failed { t!("Retry") } else { t!("Mark all as read") };
             let mark_w = (paint::text_width(ui.painter(), mark_label, w::font_bold(SpTypography::FIELD_LABEL * vs)) + 52.0 * vs)
                 .max(150.0 * vs)
                 .min((width - set_rect.width() - 12.0 * vs).max(80.0 * vs));
@@ -13021,6 +13078,10 @@ fn notifications(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f
             }
         }
         y = set_rect.bottom() + 16.0 * vs;
+        if let Some(note) = crate::shell::notification_read_note(mark_status) {
+            paint::line(ui.painter(), pos2(left, y), Align2::LEFT_TOP, note, w::font(13.0 * vs), SpPalette::GREYNEUTRAL_11, width);
+            y += 22.0 * vs;
+        }
 
         let rad = paint::radius(SpMetrics::RADIUS_SM * vs);
         if let Some(d) = data {
@@ -13081,6 +13142,7 @@ fn notifications(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f
             for (idx, n) in filtered {
                 let unique = n.id != 0 && data.is_some_and(|d| d.items.iter().filter(|other| other.id == n.id).count() == 1);
                 let id = notification_row_focus(n.id, idx, unique);
+                let attempt = NotificationPageOpenAttempt::current(&f.app.state, bp.page_focus_epoch, active_tab, id);
                 let row_h = (72.0 * vs).max(paint::MIN_HIT_TARGET_PX);
                 let rect = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
                 let before = bp.focus.controller_press_on(id);
@@ -13112,16 +13174,16 @@ fn notifications(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f
                     let x = pic.right() + 14.0 * vs;
                     let text_w = (rect.right() - x - 28.0 * vs).max(40.0);
                     paint::wrapped(painter, pos2(x, rect.top() + 10.0 * vs), &label, w::font_medium(15.5 * vs), row_fg, text_w, 2);
-                    paint::line(painter, pos2(x, rect.bottom() - 10.0 * vs), Align2::LEFT_BOTTOM, &ui::ago(n.time), w::font(12.5 * vs), time_fg, text_w);
+                    paint::line(painter, pos2(x, rect.bottom() - 10.0 * vs), Align2::LEFT_BOTTOM, &notification_page_row_age(ui, &f.app.state, n, attempt), w::font(12.5 * vs), time_fg, text_w);
                     if !n.read {
                         painter.circle_filled(rect.right_center() - vec2(14.0 * vs, 0.0), 4.0 * vs, SpPalette::BLUE_8);
                     }
                 }
                 if notification_activate(bp, ui, f, active_tab, id, rect, clip, before, &hit, unique, &mut consumed) {
-                    if !n.read && !f.app.demo {
+                    let accepted = notification_page_open(ui, &f.app.state, n, f.actions, attempt);
+                    if !f.app.demo && crate::shell::notification_read_after_open(accepted, f.app.state.notification_read_status(Some(n.id))) {
                         mark_read = Some(Some(n.id));
                     }
-                    crate::shell::open_notification(ui.ctx(), &f.app.state, n, f.actions);
                 }
                 y = rect.bottom() + 4.0 * vs;
             }
@@ -13131,9 +13193,8 @@ fn notifications(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f
             y += 30.0 * vs;
         }
         if let Some(target) = mark_read {
-            if let Some(cmd) = f.app.state.mark_notification_read(target) {
-                f.app.client.send(cmd);
-            }
+            let _ = f.app.client.request_notification_read(&mut f.app.state, target);
+            ui.ctx().request_repaint();
         }
         return y - top + 24.0 * vs;
     }
@@ -13148,17 +13209,22 @@ fn notifications(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f
         bp.settings.open_at(super::settings::NOTIFICATIONS);
         bp.open(Page::Settings, f.now);
     }
-    if data.is_some_and(|data| data.unread > 0) && !f.app.demo && f.app.state.notification_live() {
+    if !f.app.demo && crate::shell::notification_read_ready(mark_status) {
         let mark_id = Id::unique("bp-notifications-mark-all");
         let before = bp.focus.controller_press_on(mark_id);
+        let mark_label = if mark_status == Read::Failed { t!("Retry") } else { t!("Mark all as read") };
         let (mark_rect, read) = button(bp, ui, f, mark_id, pos2(r.right() + 20.0 * s, y), 0.0,
-            Some(icons::CHECK), t!("Mark all as read"), Kind::Secondary, None);
+            Some(icons::CHECK), mark_label, Kind::Secondary, None);
         if notification_activate(bp, ui, f, 2, mark_id, mark_rect, ui.clip_rect(), before, &read, true, &mut consumed) {
             mark_read = Some(None);
         }
     }
     y += 96.0 * s;
     let width = (f.view.width() - 2.0 * f.pad).min(1100.0 * s);
+    if let Some(note) = crate::shell::notification_read_note(mark_status) {
+        paint::line(ui.painter(), pos2(left, y), Align2::LEFT_TOP, note, w::font(14.0 * s), f.t.text_dim, width.max(1.0));
+        y += 24.0 * s;
+    }
     if let Some(d) = data {
         let mut summary = Vec::new();
         if d.pending_gifts > 0 {
@@ -13195,6 +13261,7 @@ fn notifications(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f
         for (idx, n) in data.items.iter().take(40).enumerate() {
             let unique = n.id != 0 && data.items.iter().filter(|other| other.id == n.id).count() == 1;
             let id = notification_row_focus(n.id, idx, unique);
+            let attempt = NotificationPageOpenAttempt::current(&f.app.state, bp.page_focus_epoch, 2, id);
             let rect = Rect::from_min_size(pos2(left, y), vec2(width, 84.0 * s));
             let before = bp.focus.controller_press_on(id);
             let hit = bp.focus.item(ui, id, rect, ui.clip_rect(), Place::Page);
@@ -13208,7 +13275,7 @@ fn notifications(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f
                 let x = pic.right() + 18.0 * s;
                 let text_w = (rect.right() - x - 34.0 * s).max(40.0);
                 paint::wrapped(painter, pos2(x, rect.top() + 14.0 * s), &label, w::font_medium(20.0 * s), color, text_w, 2);
-                paint::line(painter, pos2(x, rect.bottom() - 12.0 * s), Align2::LEFT_BOTTOM, &ui::ago(n.time), w::font(15.5 * s), f.t.text_faint, text_w);
+                paint::line(painter, pos2(x, rect.bottom() - 12.0 * s), Align2::LEFT_BOTTOM, &notification_page_row_age(ui, &f.app.state, n, attempt), w::font(15.5 * s), f.t.text_faint, text_w);
                 if !n.read {
                     painter.circle_filled(rect.right_center() - vec2(18.0 * s, 0.0), 5.0 * s, f.t.accent);
                 }
@@ -13217,10 +13284,10 @@ fn notifications(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f
                 bp.focus.ring_around(rect, 12.0 * s);
             }
             if notification_activate(bp, ui, f, 2, id, rect, ui.clip_rect(), before, &hit, unique, &mut consumed) {
-                if !n.read && !f.app.demo {
+                let accepted = notification_page_open(ui, &f.app.state, n, f.actions, attempt);
+                if !f.app.demo && crate::shell::notification_read_after_open(accepted, f.app.state.notification_read_status(Some(n.id))) {
                     mark_read = Some(Some(n.id));
                 }
-                crate::shell::open_notification(ui.ctx(), &f.app.state, n, f.actions);
             }
             y += 96.0 * s;
         }
@@ -13230,11 +13297,27 @@ fn notifications(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f
         y += 34.0 * s;
     }
     if let Some(target) = mark_read {
-        if let Some(cmd) = f.app.state.mark_notification_read(target) {
-            f.app.client.send(cmd);
-        }
+        let _ = f.app.client.request_notification_read(&mut f.app.state, target);
+        ui.ctx().request_repaint();
     }
     y - top + 24.0 * s
+}
+
+#[cfg(test)]
+#[test]
+fn w52_notification_page_open_failure_is_local_to_same_attempt() {
+    let mut state = client::State::default();
+    state.steam_id = 41;
+    state.launch_epoch = 7;
+    state.notification_refresh = 2;
+    let id = notification_row_focus(61, 0, true);
+    let attempt = NotificationPageOpenAttempt::current(&state, 9, 0, id);
+    assert_eq!(attempt, NotificationPageOpenAttempt::current(&state, 9, 0, id));
+    assert_ne!(attempt, NotificationPageOpenAttempt::current(&state, 10, 0, id));
+    assert_ne!(attempt, NotificationPageOpenAttempt::current(&state, 9, 1, id));
+    assert_ne!(attempt, NotificationPageOpenAttempt::current(&state, 9, 0, notification_row_focus(62, 0, true)));
+    state.notification_refresh += 1;
+    assert_ne!(attempt, NotificationPageOpenAttempt::current(&state, 9, 0, id));
 }
 
 // ---------- Store ----------

@@ -778,22 +778,242 @@ pub(crate) fn notification_picture_scaled(ui: &Ui, t: &Theme, state: &client::St
     p.text(c, Align2::CENTER_CENTER, icon, w::font(10.5 * s), if n.read { t.text_dim } else { t.on_accent });
 }
 
-/// The bell: Steam notifications with an unread badge.
-fn notifications_button(app: &mut SteamApp, ui: &mut Ui, t: &Theme, actions: &mut Vec<Action>) {
-    let Some(data) = app.state.notifications.clone() else { return };
-    let waiting = data.pending_gifts + data.pending_friends + data.confirmations;
-    let badge = (data.unread + waiting) as usize;
-    let r = w::icon_button_sized(ui, t, icons::BELL, t!("Notifications"), false, badge, CTRL);
-    if let Some(target) = notifications_popup_inner(app, &r, t, &data, actions) {
-        let _ = app.client.request_notification_read(&mut app.state, target);
+/// Only an action actually admitted by the existing native/web receiver may
+/// have a companion read. Explicit Mark all does not depend on a row open.
+pub(crate) fn notification_read_after_open(accepted: bool, status: client::NotificationReadStatus) -> bool {
+    accepted && notification_read_ready(status)
+}
+
+pub(crate) fn notification_read_ready(status: client::NotificationReadStatus) -> bool {
+    use client::NotificationReadStatus as Read;
+    matches!(status, Read::Unread | Read::Failed)
+}
+
+pub(crate) fn notification_read_note(status: client::NotificationReadStatus) -> Option<&'static str> {
+    use client::NotificationReadStatus as Read;
+    match status {
+        Read::Pending => Some(t!("Pending")),
+        Read::Failed => Some(t!("Readback unavailable")),
+        _ => None,
     }
 }
 
-pub(crate) fn notifications_popup(app: &SteamApp, r: &egui::Response, t: &Theme, data: &model::Notifications, actions: &mut Vec<Action>) {
-    if let Some(target) = notifications_popup_inner(app, r, t, data, actions) {
-        if let Some(cmd) = app.state.notification_read(target) {
-            app.client.send(cmd);
+#[derive(Clone)]
+struct BellScope {
+    owner: u64,
+    epoch: u64,
+    refresh: u64,
+    ticket: Option<std::sync::Weak<()>>,
+}
+
+impl BellScope {
+    fn capture(state: &client::State, demo: bool) -> Option<Self> {
+        let ticket = if demo && state.account == "demo" && state.phase == client::state::Phase::LoggedIn {
+            // The existing demo may show native navigation, never a real read.
+            None
+        } else if !demo && state.notification_live() && state.launch_epoch != 0 && state.notification_refresh != 0 {
+            Some(state.notification_access.clone()?)
+        } else {
+            return None;
+        };
+        Some(Self { owner: state.steam_id, epoch: state.launch_epoch, refresh: state.notification_refresh, ticket })
+    }
+
+    fn same(&self, other: &Self) -> bool {
+        self.owner == other.owner && self.epoch == other.epoch && self.refresh == other.refresh
+            && match (&self.ticket, &other.ticket) {
+                (Some(a), Some(b)) => a.ptr_eq(b) && b.strong_count() != 0,
+                (None, None) => true,
+                _ => false,
+            }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum BellKey {
+    MarkAll,
+    Summary(i32),
+    Notice(u64),
+}
+
+fn bell_notice_key(data: &model::Notifications, id: u64) -> Option<BellKey> {
+    (id != 0 && data.items.iter().filter(|other| other.id == id).take(2).count() == 1)
+        .then_some(BellKey::Notice(id))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BellContact {
+    Mouse,
+    Touch(egui::TouchDeviceId, egui::TouchId),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct BellDown {
+    contact: BellContact,
+    at: egui::Pos2,
+}
+
+fn bell_contact_edges(
+    events: &[egui::Event], rect: Rect, prior: Option<BellDown>, stable: bool,
+) -> (Option<BellDown>, bool) {
+    use egui::{Event, PointerButton, TouchPhase};
+    if !stable {
+        return (None, false);
+    }
+    let touch = prior.is_some_and(|p| matches!(p.contact, BellContact::Touch(..)))
+        || events.iter().any(|e| matches!(e, Event::Touch { .. }));
+    let mut down = prior;
+    let mut released = false;
+    let within = |p: BellDown, pos| rect.contains(pos) && p.at.distance(pos) <= 12.0;
+    for event in events {
+        match *event {
+            Event::WindowFocused(false) => return (None, false),
+            Event::Touch { device_id, id, phase, pos, .. } => {
+                let contact = BellContact::Touch(device_id, id);
+                match phase {
+                    TouchPhase::Start if down.is_none() && !released && rect.contains(pos) => {
+                        down = Some(BellDown { contact, at: pos });
+                    }
+                    TouchPhase::Move if down.is_some_and(|p| p.contact == contact && within(p, pos)) => {}
+                    TouchPhase::End if !released && down.is_some_and(|p| p.contact == contact && within(p, pos)) => {
+                        down = None;
+                        released = true;
+                    }
+                    _ => return (None, false),
+                }
+            }
+            Event::PointerButton { button: PointerButton::Primary, pressed, pos, .. } if !touch => {
+                if pressed && down.is_none() && !released && rect.contains(pos) {
+                    down = Some(BellDown { contact: BellContact::Mouse, at: pos });
+                } else if !pressed && !released && down.is_some_and(|p| within(p, pos)) {
+                    down = None;
+                    released = true;
+                } else {
+                    return (None, false);
+                }
+            }
+            Event::PointerMoved(pos) if !touch && down.is_some_and(|p| !within(p, pos)) => return (None, false),
+            Event::PointerGone if !touch && down.is_some() => return (None, false),
+            _ => {}
         }
+    }
+    (down, released)
+}
+
+#[derive(Clone, Copy)]
+struct BellRowWitness {
+    key: BellKey,
+    rect: Rect,
+    clip: Rect,
+    focused: bool,
+    down: Option<BellDown>,
+}
+
+impl BellRowWitness {
+    fn continues(self, key: BellKey, rect: Rect, clip: Rect) -> bool {
+        self.key == key && self.rect == rect && self.clip == clip
+    }
+}
+
+#[derive(Clone)]
+struct BellHistory {
+    frame: u64,
+    visit: u64,
+    scope: BellScope,
+    rows: Vec<BellRowWitness>,
+    open_failed: Option<BellKey>,
+}
+
+impl BellHistory {
+    fn continues(&self, frame: u64, scope: &BellScope, toggle: bool) -> bool {
+        !toggle && self.frame.checked_add(1) == Some(frame) && self.scope.same(scope)
+    }
+}
+
+fn bell_full_rect(rect: Rect, clip: Rect) -> bool {
+    [rect.min.x, rect.min.y, rect.max.x, rect.max.y, clip.min.x, clip.min.y, clip.max.x, clip.max.y]
+        .into_iter().all(f32::is_finite)
+        && rect.is_positive() && clip.is_positive() && clip.contains_rect(rect)
+}
+
+struct BellFrame {
+    prior: Option<BellHistory>,
+    next: Option<BellHistory>,
+    consumed: bool,
+}
+
+impl BellFrame {
+    fn new(frame: u64, scope: Option<BellScope>, prior: Option<BellHistory>, toggle: bool) -> Self {
+        let prior = prior.filter(|last| scope.as_ref().is_some_and(|scope| last.continues(frame, scope, toggle)));
+        let next = scope.map(|scope| BellHistory {
+            frame,
+            visit: prior.as_ref().map_or(frame, |last| last.visit),
+            scope,
+            rows: Vec::new(),
+            open_failed: prior.as_ref().and_then(|last| last.open_failed),
+        });
+        Self { prior, next, consumed: false }
+    }
+
+    fn visit(&self) -> u64 {
+        self.next.as_ref().map_or(0, |next| next.visit)
+    }
+
+    fn open_failed(&self, key: BellKey) -> bool {
+        self.next.as_ref().is_some_and(|next| next.open_failed == Some(key))
+    }
+
+    fn note_open(&mut self, key: BellKey, accepted: bool) {
+        if let Some(next) = &mut self.next {
+            next.open_failed = (!accepted).then_some(key);
+        }
+    }
+
+    fn activate(&mut self, ui: &Ui, key: BellKey, response: &egui::Response) -> bool {
+        let Some(next) = &mut self.next else { return false };
+        let rect = response.rect;
+        let clip = ui.clip_rect().intersect(ui.ctx().content_rect());
+        if !ui.is_enabled() || !ui.is_visible() || ui.opacity() < 0.99
+            || ui.ctx().will_discard() || !response.enabled() || response.interact_rect != rect || !bell_full_rect(rect, clip) {
+            return false;
+        }
+        let old = self.prior.as_ref()
+            .and_then(|last| last.rows.iter().find(|w| w.continues(key, rect, clip)));
+        let (down, released, keyboard_ok) = ui.input(|i| {
+            let (down, released) = bell_contact_edges(&i.events, rect, old.and_then(|w| w.down), old.is_some());
+            let pointer = i.pointer.primary_down() || i.pointer.primary_pressed() || i.pointer.primary_released()
+                || i.events.iter().any(|e| matches!(e, egui::Event::Touch { .. }));
+            let stale_key = i.events.iter().any(|e| matches!(e,
+                egui::Event::Key { key: egui::Key::Enter | egui::Key::Space, repeat: true, .. }
+                | egui::Event::WindowFocused(false)));
+            (down, released, !pointer && !stale_key)
+        });
+        let pointer_click = response.clicked_by(egui::PointerButton::Primary);
+        let focused = response.has_focus();
+        let keyboard_click = response.clicked() && !pointer_click && keyboard_ok && focused && old.is_some_and(|w| w.focused);
+        let accept = !self.consumed && ((pointer_click && released) || keyboard_click);
+        next.rows.push(BellRowWitness { key, rect, clip, focused, down });
+        self.consumed |= accept;
+        accept
+    }
+}
+
+/// The bell: Steam notifications with an unread badge.
+fn notifications_button(app: &mut SteamApp, ui: &mut Ui, t: &Theme, actions: &mut Vec<Action>) {
+    let Some(data) = app.state.notifications.as_ref() else { return };
+    let waiting = data.pending_gifts + data.pending_friends + data.confirmations;
+    let badge = (data.unread + waiting) as usize;
+    let r = w::icon_button_sized(ui, t, icons::BELL, t!("Notifications"), false, badge, CTRL);
+    notifications_popup(app, &r, t, actions);
+}
+
+pub(crate) fn notifications_popup(app: &mut SteamApp, r: &egui::Response, t: &Theme, actions: &mut Vec<Action>) {
+    let Some(data) = app.state.notifications.as_ref() else { return };
+    if let Some(target) = notifications_popup_inner(app, r, t, data, actions) {
+        // Records Pending only if the engine actually admits the read; the
+        // inbox badge always comes from the later authoritative readback.
+        let _ = app.client.request_notification_read(&mut app.state, target);
+        r.ctx.request_repaint();
     }
 }
 
@@ -804,26 +1024,42 @@ fn notifications_popup_inner(
     data: &model::Notifications,
     actions: &mut Vec<Action>,
 ) -> Option<Option<u64>> {
+    use client::NotificationReadStatus as Read;
+    let ctx = &r.ctx;
+    let cache = egui::Id::new(("desktop-bell-history", ctx.viewport_id(), r.id));
+    let first = ctx.current_pass_index() == 0 && !ctx.will_discard();
+    let window_focused = ctx.input(|i| i.raw.focused && i.viewport().focused != Some(false) && i.viewport().minimized != Some(true));
+    let scope = if first && window_focused && r.enabled() && !app.exiting {
+        BellScope::capture(&app.state, app.demo)
+    } else {
+        None
+    };
+    let prior = ctx.data(|d| d.get_temp::<BellHistory>(cache));
+    let mut frame = BellFrame::new(ctx.cumulative_frame_nr(), scope, prior, r.clicked());
+    let row_ids = cache.with(frame.visit());
     let mut read_request: Option<Option<u64>> = None;
-    egui::Popup::from_toggle_button_response(r).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).width(380.0).show(|ui| {
+    let mut open = None;
+    let shown = egui::Popup::from_toggle_button_response(r).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).width(380.0).show(|ui| {
         ui.with_layout(Layout::top_down(Align::Min), |ui| {
             ui.horizontal(|ui| {
                 ui.label(w::text_bold(t!("Notifications"), 16.0, t.text));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    use client::NotificationReadStatus as Read;
-                    match app.state.notification_read_status(None) {
-                        Read::Unread | Read::Failed => {
-                            let failed = app.state.notification_read_status(None) == Read::Failed;
-                            let link = ui.link(w::text(t!("Mark all as read"), 12.5, t.accent));
-                            let link = if failed { link.on_hover_text(t!("Retry")) } else { link };
-                            if link.clicked() { read_request = Some(None); }
+                    let status = app.state.notification_read_status(None);
+                    if notification_read_ready(status) {
+                        let label = if status == Read::Failed { t!("Retry") } else { t!("Mark all as read") };
+                        let link = ui.push_id(row_ids.with(BellKey::MarkAll), |ui| ui.link(w::text(label, 12.5, t.accent))).inner;
+                        let link = if status == Read::Failed { link.on_hover_text(t!("Readback unavailable")) } else { link };
+                        if frame.activate(ui, BellKey::MarkAll, &link) { read_request = Some(None); }
+                        if status == Read::Failed {
+                            ui.label(w::text(t!("Readback unavailable"), 11.5, t.text_dim));
                         }
-                        Read::Pending => { ui.label(w::text(t!("Pending"), 12.5, t.text_dim)); }
-                        _ => {}
+                    } else if let Some(note) = notification_read_note(status) {
+                        ui.label(w::text(note, 12.5, t.text_dim));
                     }
                 });
             });
-            // Things waiting for you, like the summary rows in Steam's bell.
+            // Summary rows remain local to their existing gift/friend/security
+            // targets. They have a kind identity but never a read ID.
             let mut summary = Vec::new();
             if data.pending_gifts > 0 {
                 summary.push((icons::GIFT, t!("{n} gifts waiting for you", n = data.pending_gifts), 2));
@@ -835,9 +1071,15 @@ fn notifications_popup_inner(
                 summary.push((icons::SHIELD, t!("{n} confirmations waiting in the Steam Mobile app", n = data.confirmations), 26));
             }
             for (icon, text, kind) in summary {
-                if ui.add(egui::Button::new(w::text_semibold(format!("{icon}  {text}"), 13.0, t.accent)).frame(false)).clicked() {
-                    let row = model::Notification { kind, ..Default::default() };
-                    open_notification(ui.ctx(), &app.state, &row, actions);
+                let key = BellKey::Summary(kind);
+                let resp = ui.push_id(row_ids.with(key), |ui| {
+                    ui.add(egui::Button::new(w::text_semibold(format!("{icon}  {text}"), 13.0, t.accent)).frame(false))
+                }).inner;
+                if frame.activate(ui, key, &resp) {
+                    open = Some(key);
+                }
+                if frame.open_failed(key) {
+                    ui.label(w::text(t!("Notifications unavailable"), 11.5, t.text_dim));
                 }
             }
             ui.separator();
@@ -847,46 +1089,90 @@ fn notifications_popup_inner(
             }
             egui::ScrollArea::vertical().max_height(440.0).show(ui, |ui| {
                 let private = app.prefs.hide_chat_previews;
-                for n in data.items.iter().take(40) {
+                for (idx, n) in data.items.iter().take(40).enumerate() {
+                    let key = bell_notice_key(data, n.id);
                     let (icon, text) = notification_preview_text(&app.state, n, private);
-                    // Up to two lines of text, then the time.
-                    let mut job = egui::text::LayoutJob::simple(text.clone(), w::font_medium(13.0), if n.read { t.text_dim } else { t.text }, ui.available_width() - 86.0);
+                    // Up to two lines of text, then authoritative read status/time.
+                    let width = ui.available_width().max(1.0);
+                    let mut job = egui::text::LayoutJob::simple(text.clone(), w::font_medium(13.0), if n.read { t.text_dim } else { t.text }, (width - 86.0).max(1.0));
                     job.wrap.max_rows = 2;
                     job.wrap.overflow_character = Some('…');
                     let galley = ui.painter().layout_job(job);
                     let h = (galley.size().y + 34.0).max(58.0);
-                    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::click());
+                    let (_, rect) = ui.allocate_space(vec2(width, h));
+                    let resp = if let Some(key) = key {
+                        ui.interact(rect, row_ids.with(key), Sense::click())
+                    } else {
+                        ui.interact(rect, row_ids.with(("inert", idx)), Sense::hover())
+                    };
                     if resp.hovered() {
                         ui.painter().rect_filled(rect, t.corner_small(), t.surface_hover);
                     }
+                    let status = app.state.notification_read_status(Some(n.id));
+                    if let Some(key) = key {
+                        if frame.activate(ui, key, &resp) {
+                            open = Some(key);
+                        }
+                        resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(text);
+                    }
+                    let note = if key.is_some_and(|k| frame.open_failed(k)) {
+                        Some(t!("Notifications unavailable"))
+                    } else if key.is_some() {
+                        notification_read_note(status)
+                    } else {
+                        None
+                    };
+                    let age = ui::ago(n.time);
+                    let age = match note { Some(note) => format!("{note} · {age}"), None => age };
                     let color = if n.read { t.text_dim } else { t.text };
                     notification_picture(ui, t, &app.state, n, icon, Rect::from_min_size(rect.min + vec2(6.0, 7.0), vec2(44.0, 44.0)), private);
                     let p = ui.painter();
                     let text_h = galley.size().y;
                     p.galley(egui::pos2(rect.left() + 60.0, rect.top() + 9.0), galley, color);
-                    p.text(egui::pos2(rect.left() + 60.0, rect.top() + 14.0 + text_h), Align2::LEFT_TOP, ui::ago(n.time), w::font(11.5), t.text_faint);
+                    p.text(egui::pos2(rect.left() + 60.0, rect.top() + 14.0 + text_h), Align2::LEFT_TOP, age, w::font(11.5), t.text_faint);
                     if !n.read {
                         p.circle_filled(egui::pos2(rect.right() - 12.0, rect.center().y), 4.0, t.accent);
-                    }
-                    use client::NotificationReadStatus as Read;
-                    let status = app.state.notification_read_status(Some(n.id));
-                    let detail = match status {
-                        Read::Pending => format!("{text}\n{}", t!("Pending")),
-                        Read::Failed => format!("{text}\n{}", t!("Retry")),
-                        _ => text.clone(),
-                    };
-                    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(detail).clicked() {
-                        if matches!(status, Read::Unread | Read::Failed) {
-                            read_request = Some(Some(n.id));
-                        }
-                        if open_notification(ui.ctx(), &app.state, n, actions) {
-                            egui::Popup::close_all(ui.ctx());
-                        }
                     }
                 }
             });
         });
     });
+    let keep = first && shown.is_some() && !ctx.will_discard();
+    // Resolve a single witnessed intent after the popup's final geometry, not
+    // while iterating mutable row ordinals or in a discarded layout pass.
+    if keep {
+        match open {
+            Some(key @ BellKey::Notice(id)) if bell_notice_key(data, id) == Some(key) => {
+                if let Some(n) = data.items.iter().find(|n| n.id == id) {
+                    let accepted = open_notification(ctx, &app.state, n, actions);
+                    let status = app.state.notification_read_status(Some(id));
+                    if !app.demo && notification_read_after_open(accepted, status) {
+                        read_request = Some(Some(id));
+                    }
+                    frame.note_open(key, accepted);
+                    if accepted { egui::Popup::close_all(ctx); }
+                    ctx.request_repaint();
+                }
+            }
+            Some(key @ BellKey::Summary(kind)) => {
+                let row = model::Notification { kind, ..Default::default() };
+                frame.note_open(key, open_notification(ctx, &app.state, &row, actions));
+                ctx.request_repaint();
+            }
+            _ => {}
+        }
+    } else {
+        read_request = None;
+    }
+    if first {
+        ctx.data_mut(|d| {
+            if let Some(next) = frame.next.filter(|_| keep) {
+                d.insert_temp(cache, next);
+            } else {
+                d.remove::<BellHistory>(cache);
+            }
+        });
+    }
     read_request
 }
 
@@ -3446,6 +3732,89 @@ mod tests {
         let me = Persona { steam_id: state.steam_id, state: PersonaState::Invisible, ..Default::default() };
         assert_eq!(status_text(&state, &me), i18n::tr_dyn(PersonaState::Invisible.label()));
         assert_eq!(status_color(&theme, &me), theme.text_faint);
+    }
+
+    #[test]
+    fn w52_bell_contact_is_same_unique_visible_typed_row() {
+        let row = Rect::from_min_size(egui::pos2(25.0, 35.0), vec2(220.0, 60.0));
+        let clip = Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(400.0, 240.0));
+        let key = BellKey::Notice(41);
+        let at = row.center();
+        let pointer = |pressed, pos| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        };
+        let (down, early) = bell_contact_edges(&[pointer(true, at)], row, None, true);
+        assert!(down.is_some() && !early);
+        let w = BellRowWitness {key, rect: row, clip, focused: false, down};
+        assert!(bell_full_rect(row, clip) && w.continues(key, row, clip));
+        assert_eq!(bell_contact_edges(&[pointer(false, at)], row, w.down, true), (None, true));
+        assert!(!w.continues(BellKey::Notice(43), row, clip));
+        assert!(!w.continues(key, row.translate(vec2(0.0, 60.0)), clip));
+        let clipped = clip.intersect(Rect::from_min_max(clip.min, egui::pos2(400.0, 80.0)));
+        assert!(!bell_full_rect(row, clipped));
+        assert!(!w.continues(key, row, clipped));
+        assert_eq!(bell_contact_edges(&[pointer(false, at)], row, None, false), (None, false));
+        assert_eq!(bell_contact_edges(&[egui::Event::PointerMoved(at + vec2(16.0, 0.0)), pointer(false, at)], row, down, true), (None, false));
+        assert_eq!(bell_contact_edges(&[egui::Event::WindowFocused(false), pointer(false, at)], row, down, true), (None, false));
+
+        let mut inbox = model::Notifications::default();
+        let n = model::Notification { id: 41, ..Default::default() };
+        inbox.items.push(n.clone());
+        assert_eq!(bell_notice_key(&inbox, 41), Some(key));
+        inbox.items.push(n);
+        assert_eq!(bell_notice_key(&inbox, 41), None);
+        assert_eq!(bell_notice_key(&inbox, 0), None);
+    }
+
+    #[test]
+    fn w52_bell_touch_witness_cannot_turn_drag_or_another_finger_into_open() {
+        let row = Rect::from_min_size(egui::pos2(15.0, 18.0), vec2(220.0, 55.0));
+        let pos = row.center();
+        let touch = |phase, id, pos| egui::Event::Touch {
+            device_id: egui::TouchDeviceId(8), id: egui::TouchId(id), phase, pos, force: None,
+        };
+        let mouse = egui::Event::PointerButton {pos, button: egui::PointerButton::Primary,
+            pressed: false, modifiers: egui::Modifiers::NONE };
+        use egui::TouchPhase::{Cancel, End, Move, Start};
+        let (down, _) = bell_contact_edges(&[touch(Start, 7, pos)], row, None, true);
+        assert!(down.is_some());
+        assert_eq!(bell_contact_edges(&[touch(End, 7, pos), mouse.clone()], row, down, true), (None, true));
+        assert_eq!(bell_contact_edges(&[mouse], row, down, true), (down, false));
+        assert_eq!(bell_contact_edges(&[touch(End, 9, pos)], row, down, true), (None, false));
+        assert_eq!(bell_contact_edges(&[touch(Cancel, 7, pos)], row, down, true), (None, false));
+        assert_eq!(bell_contact_edges(&[touch(Move, 7, pos + vec2(0.0, 14.0)), touch(End, 7, pos)], row, down, true), (None, false));
+        assert_eq!(bell_contact_edges(&[touch(End, 7, pos), touch(End, 7, pos)], row, down, true), (None, false));
+    }
+
+    #[test]
+    fn w52_bell_popup_visit_drops_old_ticket_and_geometry() {
+        let ticket = std::sync::Arc::new(());
+        let new_ticket = std::sync::Arc::new(());
+        let scope = BellScope { owner: 7, epoch: 12, refresh: 81, ticket: Some(std::sync::Arc::downgrade(&ticket)) };
+        let history = BellHistory { frame: 9, visit: 6, scope: scope.clone(), rows: vec![], open_failed: Some(BellKey::Notice(41)) };
+        assert!(history.continues(10, &scope, false));
+        assert!(!history.continues(10, &scope, true));
+        assert!(!history.continues(11, &scope, false));
+        assert!(!history.continues(10, &BellScope { owner: 8, ..scope.clone() }, false));
+        assert!(!history.continues(10, &BellScope { epoch: 13, ..scope.clone() }, false));
+        assert!(!history.continues(10, &BellScope { refresh: 82, ..scope.clone() }, false));
+        assert!(!history.continues(10, &BellScope { ticket: Some(std::sync::Arc::downgrade(&new_ticket)), ..scope.clone() }, false));
+        let reopened = BellFrame::new(10, Some(scope.clone()), Some(history.clone()), true);
+        assert_eq!(reopened.visit(), 10);
+        assert!(!reopened.open_failed(BellKey::Notice(41)));
+        drop(ticket);
+        assert!(!history.continues(10, &scope, false));
+    }
+
+    #[test]
+    fn w52_bell_receipt_matrix_is_independent_of_explicit_read() {
+        use client::NotificationReadStatus as Read;
+        for (status, ready) in [(Read::Unread, true), (Read::Failed, true),
+            (Read::Pending, false), (Read::Read, false), (Read::Unknown, false)] {
+            assert_eq!(notification_read_ready(status), ready);
+            assert!(!notification_read_after_open(false, status));
+            assert_eq!(notification_read_after_open(true, status), ready);
+        }
     }
 
     #[test]

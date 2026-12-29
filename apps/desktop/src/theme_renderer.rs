@@ -642,7 +642,7 @@ fn render_shell_node(rctx: &mut ShellRenderCtx<'_, '_, '_>, ui: &mut Ui, node: &
             ui.painter().rect_filled(rect, radius, bg);
             ui.painter().text(rect.center(), Align2::CENTER_CENTER, icons::BELL, w::font((sz * 0.56).clamp(11.0, 16.0)), fg);
             let r = resp.on_hover_text(t!("Notifications")).on_hover_cursor(egui::CursorIcon::PointingHand);
-            crate::shell::notifications_popup(rctx.app, &r, &t, data, rctx.actions);
+            crate::shell::notifications_popup(rctx.app, &r, &t, rctx.actions);
         }
 
         Node::FriendsButton { icon, size, style } => {
@@ -1999,4 +1999,12 @@ mod tests {
         assert!(lib_node_visible(&shown, &shelf));
         assert!(lib_node_visible(&shown, &news_band));
     }
+}
+
+// Type-check the precise handoff from this theme node to the same mutable
+// backend admission entry used by the ordinary desktop bell.
+#[cfg(test)]
+#[test]
+fn w52_theme_bell_has_same_readback_entry_as_desktop() {
+    let _: fn(&mut SteamApp, &egui::Response, &Theme, &mut Vec<Action>) = crate::shell::notifications_popup;
 }
