@@ -6074,6 +6074,7 @@ pub struct CleanupTarget {
     pub bytes: u64,
     pub file_count: usize,
     pub is_dir: bool,
+    review: Option<std::sync::Arc<CleanupReview>>,
 }
 
 /// Preview of a scoped per-game cleanup. Must be explicitly confirmed before any file is touched.
@@ -6097,67 +6098,328 @@ pub struct CleanupReport {
     pub removed_files: usize,
 }
 
-fn measure_real_tree(path: &Path) -> Result<(u64, usize), String> {
-    let meta = fs::symlink_metadata(path)
-        .map_err(|e| format!("could not inspect {}: {e}", path.display()))?;
-    if crate::is_symlink_or_reparse(&meta) {
-        return Ok((0, 1));
-    }
-    if meta.is_file() {
-        return Ok((meta.len(), 1));
-    }
-    if !meta.is_dir() {
-        return Ok((0, 0));
-    }
-    let mut bytes = 0u64;
-    let mut files = 0usize;
-    let entries = fs::read_dir(path)
-        .map_err(|e| format!("could not read directory {}: {e}", path.display()))?;
-    for entry in entries {
-        let entry = entry.map_err(|e| format!("could not read entry in {}: {e}", path.display()))?;
-        let child = entry.path();
-        let (b, f) = measure_real_tree(&child)?;
-        bytes = bytes.saturating_add(b);
-        files = files.saturating_add(f);
-    }
-    Ok((bytes, files))
+// Each public row holds the same immutable review; the public summary fields are
+// never sufficient authority to remove a freshly enumerated tree.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CleanupId(u64, [u8; 16]);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CleanupKind {
+    File,
+    Directory,
+    Link,
 }
 
-fn remove_real_tree(path: &Path) -> Result<(), String> {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(format!("could not inspect {}: {e}", path.display())),
-    };
-    if crate::is_symlink_or_reparse(&meta) {
-        return crate::unlink_symlink_or_junction(path, &meta)
-            .map_err(|e| format!("could not unlink {}: {e}", path.display()));
+#[derive(Clone, PartialEq, Eq)]
+struct CleanupStamp {
+    id: CleanupId,
+    kind: CleanupKind,
+    // No contribution from a directory entry or from a link's referent.
+    bytes: u64,
+    modified: SystemTime,
+    #[cfg(unix)]
+    changed: (i64, i64),
+    #[cfg(windows)]
+    created: u64,
+    link: Option<PathBuf>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct CleanupEntry {
+    path: PathBuf,
+    stamp: CleanupStamp,
+    children: Vec<CleanupEntry>,
+}
+
+#[derive(PartialEq, Eq)]
+struct CleanupReview {
+    app_id: AppId,
+    scope: CleanupScope,
+    root: PathBuf,
+    canonical: PathBuf,
+    roots: [CleanupId; 3],
+    retained: std::collections::BTreeMap<PathBuf, CleanupId>,
+    preserved: std::collections::BTreeMap<PathBuf, (CleanupId, CleanupKind, Option<PathBuf>)>,
+    targets: Vec<CleanupEntry>,
+}
+
+impl std::fmt::Debug for CleanupReview {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Do not expose the private inventory (names or link destinations) to a Debug log.
+        f.debug_struct("CleanupReview").finish_non_exhaustive()
     }
-    if meta.is_file() {
-        return fs::remove_file(path)
-            .map_err(|e| format!("could not remove file {}: {e}", path.display()));
+}
+
+fn cleanup_changed() -> String {
+    "The cleanup contents changed. Open a new preview before confirming.".into()
+}
+
+fn cleanup_io(e: impl std::fmt::Display) -> String {
+    format!("Could not safely inspect or clean the selected contents: {e}")
+}
+
+struct CleanupObject {
+    meta: fs::Metadata,
+    #[cfg(any(windows, all(target_os = "linux", target_arch = "aarch64")))]
+    handle: fs::File,
+}
+
+impl CleanupObject {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn from_handle(handle: fs::File) -> Result<Self, String> {
+        let meta = handle.metadata().map_err(cleanup_io)?;
+        Ok(Self { meta, handle })
     }
-    if meta.is_dir() {
-        let entries = fs::read_dir(path)
-            .map_err(|e| format!("could not read directory {}: {e}", path.display()))?;
-        for entry in entries {
-            let entry = entry.map_err(|e| format!("could not read entry in {}: {e}", path.display()))?;
-            remove_real_tree(&entry.path())?;
+
+    #[cfg(windows)]
+    fn open(path: &Path) -> Result<Self, String> {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Metadata-only, don't follow the final reparse point; keep ancestor
+        // directory handles open without share-delete while using their names.
+        let handle = fs::OpenOptions::new()
+            .access_mode(0x80)
+            .share_mode(0x3)
+            .custom_flags(0x0220_0000)
+            .open(path)
+            .map_err(cleanup_io)?;
+        let meta = handle.metadata().map_err(cleanup_io)?;
+        Ok(Self { meta, handle })
+    }
+
+    #[cfg(not(any(windows, all(target_os = "linux", target_arch = "aarch64"))))]
+    fn open(path: &Path) -> Result<Self, String> {
+        Ok(Self { meta: fs::symlink_metadata(path).map_err(cleanup_io)? })
+    }
+
+    fn identity(&self) -> Result<CleanupId, String> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let mut file = [0; 16];
+            file[..8].copy_from_slice(&self.meta.ino().to_le_bytes());
+            Ok(CleanupId(self.meta.dev(), file))
         }
-        fs::remove_dir(path)
-            .map_err(|e| format!("could not remove directory {}: {e}", path.display()))?;
+        #[cfg(windows)]
+        {
+            use std::ffi::c_void;
+            use std::os::windows::io::AsRawHandle;
+
+            #[repr(C)]
+            struct FileIdInfo {
+                volume: u64,
+                file: [u8; 16],
+            }
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn GetFileInformationByHandleEx(
+                    file: *mut c_void,
+                    class: i32,
+                    info: *mut c_void,
+                    size: u32,
+                ) -> i32;
+            }
+            let mut info = FileIdInfo { volume: 0, file: [0; 16] };
+            // SAFETY: a live file handle and a writable, ABI-sized FILE_ID_INFO.
+            let ok = unsafe {
+                GetFileInformationByHandleEx(
+                    self.handle.as_raw_handle(),
+                    18, // FileIdInfo
+                    std::ptr::from_mut(&mut info).cast(),
+                    std::mem::size_of::<FileIdInfo>() as u32,
+                )
+            };
+            if ok == 0 {
+                return Err(cleanup_io(std::io::Error::last_os_error()));
+            }
+            if info.file == [0; 16] {
+                return Err("Could not verify a stable cleanup object identity.".into());
+            }
+            Ok(CleanupId(info.volume, info.file))
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            Err("Cleanup object identity is unavailable on this platform.".into())
+        }
     }
-    Ok(())
+
+    fn kind(&self) -> Result<CleanupKind, String> {
+        if crate::is_symlink_or_reparse(&self.meta) {
+            Ok(CleanupKind::Link)
+        } else if self.meta.is_dir() {
+            Ok(CleanupKind::Directory)
+        } else if self.meta.is_file() {
+            Ok(CleanupKind::File)
+        } else {
+            Err("Cleanup entry is not a regular file, directory or link.".into())
+        }
+    }
+
+    fn stamp(&self, path: &Path) -> Result<CleanupStamp, String> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        #[cfg(windows)]
+        use std::os::windows::fs::MetadataExt;
+
+        let kind = self.kind()?;
+        let link = if kind == CleanupKind::Link {
+            // Read the link value itself; never read the referent's metadata or children.
+            Some(fs::read_link(path).map_err(cleanup_io)?)
+        } else {
+            None
+        };
+        Ok(CleanupStamp {
+            id: self.identity()?,
+            kind,
+            bytes: if kind == CleanupKind::File { self.meta.len() } else { 0 },
+            modified: self.meta.modified().map_err(cleanup_io)?,
+            #[cfg(unix)]
+            changed: (self.meta.ctime(), self.meta.ctime_nsec()),
+            #[cfg(windows)]
+            created: self.meta.creation_time(),
+            link,
+        })
+    }
 }
 
-fn is_compat_save_guard(root: &Path, candidate: &Path) -> bool {
-    let pfx = root.join("pfx");
-    let drive_c = pfx.join("drive_c");
-    let users = drive_c.join("users");
-    candidate == pfx
-        || candidate == drive_c
-        || candidate == users
-        || candidate.starts_with(&users)
+struct CleanupDirectory {
+    logical: PathBuf,
+    path: PathBuf,
+    object: CleanupObject,
+}
+
+impl CleanupDirectory {
+    fn new(logical: PathBuf, path: PathBuf, object: CleanupObject) -> Result<Self, String> {
+        if object.kind()? != CleanupKind::Directory {
+            return Err(cleanup_changed());
+        }
+        Ok(Self { logical, path, object })
+    }
+
+    fn open_named(path: &Path) -> Result<CleanupObject, String> {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            use rustix::fs::{CWD, Mode, OFlags, ResolveFlags, openat2};
+            CleanupObject::from_handle(openat2(
+                CWD, path,
+                OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+                ResolveFlags::NO_SYMLINKS,
+            ).map_err(cleanup_io)?.into())
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        {
+            CleanupObject::open(path)
+        }
+    }
+
+    fn anchor(logical: &Path, canonical: PathBuf) -> Result<Self, String> {
+        let object = Self::open_named(&canonical)?;
+        Self::new(logical.to_path_buf(), canonical, object)
+    }
+
+    fn verify_named(&self) -> Result<(), String> {
+        // A pinned directory must still be reachable at its reviewed path.
+        // Linux's descriptor-relative operations alone would otherwise operate
+        // on its old inode even after an ancestor was renamed out of scope.
+        let live = Self::open_named(&self.path)?;
+        if live.kind()? != CleanupKind::Directory || live.identity()? != self.object.identity()? {
+            return Err(cleanup_changed());
+        }
+        Ok(())
+    }
+
+    fn io_path(&self) -> PathBuf {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            use std::os::fd::AsRawFd;
+            PathBuf::from(format!("/proc/self/fd/{}", self.object.handle.as_raw_fd()))
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        {
+            self.path.clone()
+        }
+    }
+
+    fn child(&self, name: &std::ffi::OsStr) -> Result<(PathBuf, CleanupObject), String> {
+        let mut parts = Path::new(name).components();
+        if !matches!((parts.next(), parts.next()), (Some(Component::Normal(n)), None) if n == name) {
+            return Err(cleanup_changed());
+        }
+        self.verify_named()?;
+        let path = self.io_path().join(name);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let object = {
+            use rustix::fs::{Mode, OFlags, ResolveFlags, openat2};
+            CleanupObject::from_handle(openat2(
+                &self.object.handle, name,
+                OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+                ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
+            ).map_err(cleanup_io)?.into())?
+        };
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let object = CleanupObject::open(&path)?;
+        if object.identity()?.0 != self.object.identity()?.0 {
+            return Err(cleanup_changed());
+        }
+        Ok((path, object))
+    }
+
+    fn dir(&self, name: &std::ffi::OsStr) -> Result<Self, String> {
+        let (_, object) = self.child(name)?;
+        Self::new(self.logical.join(name), self.path.join(name), object)
+    }
+
+    fn names(&self) -> Result<Vec<std::ffi::OsString>, String> {
+        self.verify_named()?;
+        let mut names = fs::read_dir(self.io_path())
+            .map_err(cleanup_io)?
+            .map(|e| e.map(|e| e.file_name()).map_err(cleanup_io))
+            .collect::<Result<Vec<_>, _>>()?;
+        names.sort();
+        Ok(names)
+    }
+}
+
+fn capture_cleanup_entry(
+    parent: &CleanupDirectory,
+    name: &std::ffi::OsStr,
+    nested: bool,
+    depth: usize,
+) -> Result<CleanupEntry, String> {
+    if depth > 128 {
+        return Err("Cleanup tree is too deeply nested to review safely.".into());
+    }
+    let (path, object) = parent.child(name)?;
+    let stamp = object.stamp(&path)?;
+    if stamp.kind == CleanupKind::Link && !nested {
+        return Err("Refusing a link as a cleanup target.".into());
+    }
+    let logical = parent.logical.join(name);
+    let mut children = Vec::new();
+    if stamp.kind == CleanupKind::Directory {
+        let dir = CleanupDirectory::new(logical.clone(), parent.path.join(name), object)?;
+        for name in dir.names()? {
+            children.push(capture_cleanup_entry(&dir, &name, true, depth + 1)?);
+        }
+    }
+    let (path, live) = parent.child(name)?;
+    if live.stamp(&path)? != stamp {
+        return Err(cleanup_changed());
+    }
+    Ok(CleanupEntry { path: logical, stamp, children })
+}
+
+impl CleanupEntry {
+    fn totals(&self) -> (u64, usize) {
+        self.children.iter().fold(
+            (self.stamp.bytes, (self.stamp.kind != CleanupKind::Directory) as usize),
+            |(bytes, files), child| {
+                let (b, f) = child.totals();
+                (bytes.saturating_add(b), files.saturating_add(f))
+            },
+        )
+    }
 }
 
 fn validate_cleanup_root(root: &Path, scope: CleanupScope, app_id: AppId) -> Result<PathBuf, String> {
@@ -6194,29 +6456,108 @@ fn validate_cleanup_root(root: &Path, scope: CleanupScope, app_id: AppId) -> Res
     Ok(canon_root)
 }
 
-fn collect_cleanup_target(path: &Path, canon_root: &Path) -> Result<CleanupTarget, String> {
-    ensure_safe_input_path(path, "cleanup entry")?;
-    let meta = fs::symlink_metadata(path)
-        .map_err(|e| format!("could not inspect {}: {e}", path.display()))?;
-    if crate::is_symlink_or_reparse(&meta) {
-        return Err(format!("refusing cleanup: {} is a symlink", path.display()));
+fn open_cleanup_roots(
+    root: &Path,
+    scope: CleanupScope,
+    app_id: AppId,
+) -> Result<(PathBuf, [CleanupDirectory; 3]), String> {
+    let canonical = validate_cleanup_root(root, scope, app_id)?;
+    let bucket = root.parent().ok_or_else(cleanup_changed)?;
+    let steamapps = bucket.parent().ok_or_else(cleanup_changed)?;
+    let canonical_apps = canonical.parent().and_then(Path::parent).ok_or_else(cleanup_changed)?;
+    let apps = CleanupDirectory::anchor(steamapps, canonical_apps.to_path_buf())?;
+    let bucket = apps.dir(bucket.file_name().ok_or_else(cleanup_changed)?)?;
+    let app = bucket.dir(root.file_name().ok_or_else(cleanup_changed)?)?;
+    Ok((canonical, [apps, bucket, app]))
+}
+
+fn cleanup_root_ids(roots: &[CleanupDirectory; 3]) -> Result<[CleanupId; 3], String> {
+    Ok([
+        roots[0].object.identity()?,
+        roots[1].object.identity()?,
+        roots[2].object.identity()?,
+    ])
+}
+
+fn collect_cleanup_tier(
+    dir: &CleanupDirectory,
+    depth: usize,
+    review: &mut CleanupReview,
+) -> Result<(), String> {
+    let reserved = match depth {
+        0 => "pfx",
+        1 => "drive_c",
+        _ => "users",
+    };
+    for name in dir.names()? {
+        if review.scope == CleanupScope::CompatPrefix
+            && name.to_str().is_some_and(|s| s.eq_ignore_ascii_case(reserved))
+        {
+            if depth == 2 {
+                let (path, object) = dir.child(&name)?;
+                let stamp = object.stamp(&path)?;
+                // Preserve this entry without enumerating or opening anything below it.
+                review.preserved.insert(dir.logical.join(&name), (stamp.id, stamp.kind, stamp.link));
+            } else {
+                if name != reserved {
+                    // A case-folded alias must not be removed as an ordinary tree.
+                    return Err("Refusing cleanup: unexpected spelling of a protected prefix directory.".into());
+                }
+                let child = dir.dir(&name)?;
+                review.retained.insert(child.logical.clone(), child.object.identity()?);
+                collect_cleanup_tier(&child, depth + 1, review)?;
+            }
+        } else {
+            review.targets.push(capture_cleanup_entry(dir, &name, false, 0)?);
+        }
     }
-    let canon = path.canonicalize()
-        .map_err(|e| format!("could not resolve {}: {e}", path.display()))?;
-    if canon == canon_root || !canon.starts_with(canon_root) {
-        return Err(format!("refusing cleanup: {} escapes {}", path.display(), canon_root.display()));
+    Ok(())
+}
+
+fn capture_cleanup_review(root: &Path, scope: CleanupScope, app_id: AppId) -> Result<CleanupReview, String> {
+    let (canonical, roots) = open_cleanup_roots(root, scope, app_id)?;
+    let mut review = CleanupReview {
+        app_id,
+        scope,
+        root: root.to_path_buf(),
+        canonical,
+        roots: cleanup_root_ids(&roots)?,
+        retained: Default::default(),
+        preserved: Default::default(),
+        targets: Vec::new(),
+    };
+    collect_cleanup_tier(&roots[2], 0, &mut review)?;
+    review.targets.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(review)
+}
+
+impl CleanupReview {
+    fn matches_summary(&self, plan: &CleanupPlan, proof: &std::sync::Arc<Self>) -> bool {
+        if self.app_id != plan.app_id || self.scope != plan.scope || self.root != plan.root
+            || self.preserved.keys().ne(plan.preserved_paths.iter())
+            || self.targets.len() != plan.targets.len()
+        {
+            return false;
+        }
+        let mut totals = (0u64, 0usize);
+        for (entry, shown) in self.targets.iter().zip(&plan.targets) {
+            let (bytes, files) = entry.totals();
+            if !shown.review.as_ref().is_some_and(|r| std::sync::Arc::ptr_eq(r, proof))
+                || shown.path != entry.path
+                || shown.is_dir != (entry.stamp.kind == CleanupKind::Directory)
+                || shown.bytes != bytes || shown.file_count != files
+            {
+                return false;
+            }
+            totals.0 = totals.0.saturating_add(bytes);
+            totals.1 = totals.1.saturating_add(files);
+        }
+        totals == (plan.total_bytes, plan.total_files)
     }
-    let (bytes, file_count) = measure_real_tree(path)?;
-    Ok(CleanupTarget {
-        path: path.to_path_buf(),
-        bytes,
-        file_count,
-        is_dir: meta.is_dir(),
-    })
 }
 
 /// Build a read-only preview plan for scoped shader-cache or compat-prefix cleanup.
-/// Touches zero files on disk.
+/// Reads metadata only; never modifies a file or traverses a preserved users directory.
 pub fn plan_cleanup(game: &InstalledGame, scope: CleanupScope) -> Result<CleanupPlan, String> {
     if game.app_id == 0 {
         return Err("refusing cleanup: invalid app id 0".into());
@@ -6228,12 +6569,7 @@ pub fn plan_cleanup(game: &InstalledGame, scope: CleanupScope) -> Result<Cleanup
     ensure_safe_input_path(&game.library, "source library")?;
     ensure_safe_input_path(&game.install_dir, "install folder")?;
 
-    let root = game
-        .library
-        .join("steamapps")
-        .join(scope.bucket_name())
-        .join(game.app_id.to_string());
-
+    let root = game.library.join("steamapps").join(scope.bucket_name()).join(game.app_id.to_string());
     let mut plan = CleanupPlan {
         app_id: game.app_id,
         scope,
@@ -6243,128 +6579,141 @@ pub fn plan_cleanup(game: &InstalledGame, scope: CleanupScope) -> Result<Cleanup
         total_files: 0,
         preserved_paths: Vec::new(),
     };
-
     match fs::symlink_metadata(&root) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(plan),
-        Err(e) => return Err(format!("could not inspect {}: {e}", root.display())),
+        Err(e) => return Err(cleanup_io(e)),
         Ok(_) => {}
     }
-
-    let canon_root = validate_cleanup_root(&root, scope, game.app_id)?;
-    let entries = fs::read_dir(&root)
-        .map_err(|e| format!("could not read {}: {e}", root.display()))?;
-
-    for entry in entries {
-        let entry = entry.map_err(|e| format!("could not read entry in {}: {e}", root.display()))?;
-        let path = entry.path();
-        let name = entry.file_name();
-        if scope == CleanupScope::CompatPrefix && name == "pfx" {
-            let pfx_meta = fs::symlink_metadata(&path)
-                .map_err(|e| format!("could not inspect {}: {e}", path.display()))?;
-            if crate::is_symlink_or_reparse(&pfx_meta) || !pfx_meta.is_dir() {
-                return Err(format!("refusing cleanup: {} is not a real directory", path.display()));
-            }
-            for pfx_entry in fs::read_dir(&path)
-                .map_err(|e| format!("could not read {}: {e}", path.display()))?
-            {
-                let pfx_entry = pfx_entry.map_err(|e| format!("could not read entry in {}: {e}", path.display()))?;
-                let pfx_child = pfx_entry.path();
-                if pfx_entry.file_name() == "drive_c" {
-                    let dc_meta = fs::symlink_metadata(&pfx_child)
-                        .map_err(|e| format!("could not inspect {}: {e}", pfx_child.display()))?;
-                    if crate::is_symlink_or_reparse(&dc_meta) || !dc_meta.is_dir() {
-                        return Err(format!("refusing cleanup: {} is not a real directory", pfx_child.display()));
-                    }
-                    for dc_entry in fs::read_dir(&pfx_child)
-                        .map_err(|e| format!("could not read {}: {e}", pfx_child.display()))?
-                    {
-                        let dc_entry = dc_entry.map_err(|e| format!("could not read entry in {}: {e}", pfx_child.display()))?;
-                        let dc_child = dc_entry.path();
-                        if dc_entry.file_name().to_string_lossy().eq_ignore_ascii_case("users") {
-                            plan.preserved_paths.push(dc_child);
-                            continue;
-                        }
-                        plan.targets.push(collect_cleanup_target(&dc_child, &canon_root)?);
-                    }
-                    continue;
-                }
-                plan.targets.push(collect_cleanup_target(&pfx_child, &canon_root)?);
-            }
-            continue;
-        }
-        plan.targets.push(collect_cleanup_target(&path, &canon_root)?);
+    let review = std::sync::Arc::new(capture_cleanup_review(&root, scope, game.app_id)?);
+    plan.preserved_paths = review.preserved.keys().cloned().collect();
+    for entry in &review.targets {
+        let (bytes, file_count) = entry.totals();
+        plan.targets.push(CleanupTarget {
+            path: entry.path.clone(),
+            bytes,
+            file_count,
+            is_dir: entry.stamp.kind == CleanupKind::Directory,
+            review: Some(review.clone()),
+        });
+        plan.total_bytes = plan.total_bytes.saturating_add(bytes);
+        plan.total_files = plan.total_files.saturating_add(file_count);
     }
-
-    plan.targets.sort_by(|a, b| a.path.cmp(&b.path));
-    plan.preserved_paths.sort();
-    plan.total_bytes = plan.targets.iter().fold(0u64, |acc, t| acc.saturating_add(t.bytes));
-    plan.total_files = plan.targets.iter().fold(0usize, |acc, t| acc.saturating_add(t.file_count));
     Ok(plan)
 }
 
-/// Execute a previously previewed [`CleanupPlan`].
-/// Passing `confirmed = false` cancels immediately and touches zero files.
+fn cleanup_entry_name(entry: &CleanupEntry) -> Result<&std::ffi::OsStr, String> {
+    entry.path.file_name().ok_or_else(cleanup_changed)
+}
+
+// Delete only the previewed member names. In particular, never recursively
+// enumerate a live tree to decide what new paths to remove. All fresh reads in
+// this function are solely for rechecking the preflighted review.
+fn remove_previewed_entry(parent: &CleanupDirectory, entry: &CleanupEntry) -> Result<(), String> {
+    let name = cleanup_entry_name(entry)?;
+    if entry.path.parent() != Some(parent.logical.as_path()) {
+        return Err(cleanup_changed());
+    }
+    let (path, object) = parent.child(name)?;
+    if object.stamp(&path)? != entry.stamp {
+        return Err(cleanup_changed());
+    }
+    if entry.stamp.kind == CleanupKind::Directory {
+        let dir = CleanupDirectory::new(entry.path.clone(), parent.path.join(name), object)?;
+        let expected_names = entry.children.iter().map(cleanup_entry_name).collect::<Result<Vec<_>, _>>()?;
+        if dir.names()?.iter().map(|n| n.as_os_str()).ne(expected_names) {
+            return Err(cleanup_changed());
+        }
+        for child in &entry.children {
+            remove_previewed_entry(&dir, child)?;
+        }
+        // Removing members changes the directory timestamps. Its identity must
+        // still be exact; a non-empty directory is never removed recursively.
+        drop(dir);
+        let (path, live) = parent.child(name)?;
+        if live.kind()? != CleanupKind::Directory || live.identity()? != entry.stamp.id {
+            return Err(cleanup_changed());
+        }
+        drop(live);
+        fs::remove_dir(&path).map_err(cleanup_io)
+    } else {
+        let meta = object.meta.clone();
+        drop(object);
+        match entry.stamp.kind {
+            CleanupKind::Link => crate::unlink_symlink_or_junction(&path, &meta),
+            CleanupKind::File => fs::remove_file(&path),
+            CleanupKind::Directory => unreachable!(),
+        }.map_err(cleanup_io)
+    }
+}
+
+/// Execute a previously previewed plan. Cancellation neither scans nor deletes.
+/// Every target and preserved boundary is revalidated before the first mutation.
+/// This is not a filesystem transaction; a concurrent mutation or I/O failure
+/// once removal has begun can stop remaining work, and never yields a success receipt.
 pub fn execute_cleanup(plan: &CleanupPlan, confirmed: bool) -> Result<CleanupReport, String> {
     if !confirmed {
-        return Ok(CleanupReport {
-            cancelled: true,
-            ..Default::default()
-        });
+        return Ok(CleanupReport { cancelled: true, ..Default::default() });
     }
-    if plan.targets.is_empty() {
+    let Some(first) = plan.targets.first() else {
         return Ok(CleanupReport::default());
+    };
+    let proof = first.review.as_ref().ok_or_else(cleanup_changed)?;
+    if !proof.matches_summary(plan, proof)
+        || &capture_cleanup_review(&plan.root, plan.scope, plan.app_id).map_err(|_| cleanup_changed())? != proof.as_ref()
+    {
+        return Err(cleanup_changed());
     }
 
-    let canon_root = validate_cleanup_root(&plan.root, plan.scope, plan.app_id)?;
     let mut report = CleanupReport::default();
-
-    for target in &plan.targets {
-        ensure_safe_input_path(&target.path, "cleanup target")?;
-        if target.path == plan.root || !target.path.starts_with(&plan.root) {
-            return Err(format!(
-                "refusing cleanup: {} is outside {}",
-                target.path.display(),
-                plan.root.display()
-            ));
+    for target in &proof.targets {
+        let (canonical, roots) = open_cleanup_roots(&plan.root, plan.scope, plan.app_id)?;
+        if canonical != proof.canonical || cleanup_root_ids(&roots)? != proof.roots {
+            return Err(cleanup_changed());
         }
-        if plan.scope == CleanupScope::CompatPrefix && is_compat_save_guard(&plan.root, &target.path) {
-            return Err(format!(
-                "refusing cleanup: {} is a protected prefix save path",
-                target.path.display()
-            ));
+        let rel_parent = target.path.parent().ok_or_else(cleanup_changed)?
+            .strip_prefix(&proof.root).map_err(|_| cleanup_changed())?;
+        let mut chain = Vec::new();
+        for component in rel_parent.components() {
+            let Component::Normal(name) = component else { return Err(cleanup_changed()) };
+            let child = chain.last().unwrap_or(&roots[2]).dir(name)?;
+            if proof.retained.get(&child.logical) != Some(&child.object.identity()?) {
+                return Err(cleanup_changed());
+            }
+            chain.push(child);
         }
-        let meta = match fs::symlink_metadata(&target.path) {
-            Ok(m) => m,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(format!("could not inspect {}: {e}", target.path.display())),
-        };
-        if crate::is_symlink_or_reparse(&meta) {
-            return Err(format!("refusing cleanup: {} is a symlink", target.path.display()));
+        let parent = chain.last().unwrap_or(&roots[2]);
+        let name = cleanup_entry_name(target)?;
+        if &capture_cleanup_entry(parent, name, false, 0).map_err(|_| cleanup_changed())? != target {
+            return Err(cleanup_changed());
         }
-        let canon_target = target.path.canonicalize()
-            .map_err(|e| format!("could not resolve {}: {e}", target.path.display()))?;
-        if canon_target == canon_root || !canon_target.starts_with(&canon_root) {
-            return Err(format!(
-                "refusing cleanup: {} escapes {}",
-                target.path.display(),
-                plan.root.display()
-            ));
-        }
-        remove_real_tree(&target.path)?;
+        remove_previewed_entry(parent, target)?;
+        let (bytes, files) = target.totals();
         report.removed_paths.push(target.path.clone());
-        report.freed_bytes = report.freed_bytes.saturating_add(target.bytes);
-        report.removed_files = report.removed_files.saturating_add(target.file_count);
+        report.freed_bytes = report.freed_bytes.saturating_add(bytes);
+        report.removed_files = report.removed_files.saturating_add(files);
     }
 
-    // Remove the empty app-scoped root directory only when nothing is preserved inside it.
-    if plan.preserved_paths.is_empty() {
-        if let Ok(mut entries) = fs::read_dir(&plan.root) {
-            if entries.next().is_none() {
-                let _ = fs::remove_dir(&plan.root);
+    // Keep the existing optional empty-root cleanup, but never remove a replacement.
+    if proof.preserved.is_empty() {
+        if let Ok((canonical, roots)) = open_cleanup_roots(&plan.root, plan.scope, plan.app_id) {
+            if canonical == proof.canonical && cleanup_root_ids(&roots)? == proof.roots
+                && roots[2].names().is_ok_and(|entries| entries.is_empty())
+            {
+                let [_apps, bucket, app] = roots;
+                drop(app);
+                if let Some(name) = plan.root.file_name() {
+                    if let Ok((path, object)) = bucket.child(name) {
+                        if object.kind().ok() == Some(CleanupKind::Directory)
+                            && object.identity().ok() == Some(proof.roots[2])
+                        {
+                            drop(object);
+                            let _ = fs::remove_dir(path); // empty only, never recursive
+                        }
+                    }
+                }
             }
         }
     }
-
     Ok(report)
 }
 
@@ -6530,7 +6879,7 @@ mod scoped_cleanup_tests {
             app_id: 620,
             scope: CleanupScope::CompatPrefix,
             root: prefix.clone(),
-            targets: vec![CleanupTarget { path: users_dir, bytes: 13, file_count: 1, is_dir: true }],
+            targets: vec![CleanupTarget { path: users_dir, bytes: 13, file_count: 1, is_dir: true, review: None }],
             total_bytes: 13,
             total_files: 1,
             preserved_paths: vec![],
@@ -6559,12 +6908,82 @@ mod scoped_cleanup_tests {
                 bytes: 1,
                 file_count: 1,
                 is_dir: false,
+                review: None,
             }],
             total_bytes: 1,
             total_files: 1,
             preserved_paths: vec![],
         };
         assert!(execute_cleanup(&forged, true).is_err());
+    }
+
+    fn changed_cleanup_fixture(label: &str) -> (TestDir, InstalledGame, PathBuf) {
+        let tmp = TestDir::new(label);
+        let game = sample_game(&tmp.path().join("SteamLibrary"), 620);
+        let root = game.library.join("steamapps").join("shadercache").join("620");
+        fs::create_dir_all(root.join("z-cache")).unwrap();
+        fs::create_dir_all(&game.install_dir).unwrap();
+        fs::write(root.join("a-first"), b"first").unwrap();
+        fs::write(root.join("z-cache").join("old"), b"data").unwrap();
+        (tmp, game, root)
+    }
+
+    #[test]
+    fn cleanup_rejects_same_size_rename_before_removing_any_target() {
+        let (_tmp, game, root) = changed_cleanup_fixture("rename");
+        let plan = plan_cleanup(&game, CleanupScope::ShaderCache).unwrap();
+        let old = root.join("z-cache").join("old");
+        let renamed = root.join("z-cache").join("new");
+        fs::rename(&old, &renamed).unwrap();
+        let fresh = plan_cleanup(&game, CleanupScope::ShaderCache).unwrap();
+        assert_eq!((fresh.total_bytes, fresh.total_files), (plan.total_bytes, plan.total_files));
+        assert_eq!(execute_cleanup(&plan, true).unwrap_err(), cleanup_changed());
+        assert_eq!(fs::read(root.join("a-first")).unwrap(), b"first");
+        assert_eq!(fs::read(renamed).unwrap(), b"data");
+    }
+
+    #[test]
+    fn cleanup_rejects_added_members_and_cancel_has_no_release_receipt() {
+        let (_tmp, game, root) = changed_cleanup_fixture("added");
+        let plan = plan_cleanup(&game, CleanupScope::ShaderCache).unwrap();
+        let added = root.join("z-cache").join("after-preview");
+        fs::write(&added, b"new").unwrap();
+        let cancelled = execute_cleanup(&plan, false).unwrap();
+        assert!(cancelled.cancelled && cancelled.removed_paths.is_empty());
+        assert_eq!((cancelled.freed_bytes, cancelled.removed_files), (0, 0));
+        assert_eq!(execute_cleanup(&plan, true).unwrap_err(), cleanup_changed());
+        assert_eq!(fs::read(root.join("a-first")).unwrap(), b"first");
+        assert_eq!(fs::read(added).unwrap(), b"new");
+    }
+
+    #[test]
+    fn cleanup_rejects_same_path_same_size_identity_replacement() {
+        let (tmp, game, root) = changed_cleanup_fixture("replacement");
+        let plan = plan_cleanup(&game, CleanupScope::ShaderCache).unwrap();
+        let old = root.join("z-cache").join("old");
+        let retired = tmp.path().join("original-inode");
+        // Keep the original object allocated, so identity cannot be reused.
+        fs::rename(&old, &retired).unwrap();
+        fs::write(&old, b"data").unwrap();
+        assert_eq!(execute_cleanup(&plan, true).unwrap_err(), cleanup_changed());
+        assert_eq!(fs::read(root.join("a-first")).unwrap(), b"first");
+        assert_eq!(fs::read(old).unwrap(), b"data");
+        assert_eq!(fs::read(retired).unwrap(), b"data");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_rejects_link_substitution_without_following_it() {
+        let (tmp, game, root) = changed_cleanup_fixture("link");
+        let plan = plan_cleanup(&game, CleanupScope::ShaderCache).unwrap();
+        let original = root.join("z-cache").join("old");
+        let outside = tmp.path().join("keep");
+        fs::rename(&original, &outside).unwrap();
+        std::os::unix::fs::symlink(&outside, &original).unwrap();
+        assert_eq!(execute_cleanup(&plan, true).unwrap_err(), cleanup_changed());
+        assert!(fs::symlink_metadata(original).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read(root.join("a-first")).unwrap(), b"first");
+        assert_eq!(fs::read(outside).unwrap(), b"data");
     }
 
     #[test]
