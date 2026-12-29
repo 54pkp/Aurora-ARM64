@@ -7,6 +7,8 @@ use client::download::{TransferActivity, TransferAmount, TransferPause, Transfer
 use model::{AppId, DownloadPhase as Phase, DownloadStatus};
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+use crate::bigpicture::screens::download_queue::{observed_wire_rate, qualify_transfer_rates};
 
 /// Confirmed worker settings and real local policy readback are separate
 /// from transfer state and from successful disk persistence.
@@ -96,7 +98,7 @@ fn current_worker_readback(
     mode: SnapshotMode,
     fresh_rates: impl FnOnce(&crate::builtin::downloads::NativeTransfer) -> Option<(u64, u64)>,
 ) -> Option<TransferReadback> {
-    let mut sample = exact_worker_readback(frame, owner, epoch)?;
+    let sample = exact_worker_readback(frame, owner, epoch)?;
     let expected = (sample.network_bps, sample.disk_bps);
     // Same-job cached amounts and a pause reason remain useful after the
     // graph's last real tick expires or the worker has not yet republished
@@ -108,29 +110,7 @@ fn current_worker_readback(
     } else {
         None
     };
-    if rates != Some(expected) {
-        sample.network_bps = 0;
-        sample.disk_bps = 0;
-        sample.eta_seconds = None;
-    }
-    Some(sample)
-}
-
-#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-fn observed_wire_rate(
-    bytes_per_sec: u64,
-    show_bits: bool,
-    regular: impl FnOnce(u64) -> String,
-) -> String {
-    // Same lower-unit boundary as the native download capsule. A positive
-    // measured transfer must not be displayed as rounded zero Mbps.
-    if show_bits && (1..=6_250).contains(&bytes_per_sec) {
-        let bits = bytes_per_sec * 8;
-        if bits >= 1000 { format!("{:.1} Kbps", bits as f64 / 1000.0) }
-        else { format!("{bits} bps") }
-    } else {
-        regular(bytes_per_sec)
-    }
+    Some(qualify_transfer_rates(sample, rates))
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
