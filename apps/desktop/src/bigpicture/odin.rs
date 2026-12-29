@@ -3287,7 +3287,8 @@ impl NoticeClock {
     }
 }
 
-#[cfg(test)]
+// The native QAM gate and its clock regression share ROOT's deadline
+// calculation in the production ARM64 module, not a test-only adapter.
 fn notice_elapsed(until: f64, now: f64) -> Option<u32> {
     crate::shell::steam_notice_elapsed_deadline(until, now)
 }
@@ -6234,6 +6235,26 @@ mod tests {
         assert!(!should_show_ingame_toast_layer(true, Playback::Steam(553420), false, false, false, false, false, true, false));
         assert!(!should_show_ingame_toast_layer(true, Playback::Steam(553420), false, false, false, true, true, false, false));
         assert!(!should_show_ingame_toast_layer(false, Playback::Steam(553420), false, false, false, true, true, true, false));
+    }
+
+    #[test]
+    fn native_notice_elapsed_shares_root_deadline_and_rejects_invalid_clock() {
+        let until = 105.0;
+        for (now, expected) in [
+            (99.5, None),
+            (100.0, Some(0)),
+            (100.5, Some(500)),
+            (104.5, Some(4500)),
+            (105.0, None),
+            (105.5, None),
+            (f64::NAN, None),
+            (f64::INFINITY, None),
+        ] {
+            assert_eq!(notice_elapsed(until, now), expected);
+            assert_eq!(notice_elapsed(until, now),
+                crate::shell::steam_notice_elapsed_deadline(until, now));
+        }
+        assert_eq!(notice_elapsed(f64::NAN, 100.0), None);
     }
 
     #[test]
