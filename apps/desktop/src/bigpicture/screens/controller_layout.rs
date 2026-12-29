@@ -32,7 +32,7 @@ use client::pads::action_layers::{
     ActionBinding, ActionLayer, ActionLayerEngine, ActionSet, ActivatorKind, R5BankOverride, R5Button, R5Press, R5Program, RearPrograms,
 };
 use client::pads::emulation::FaceButtonLayout;
-use client::pads::{NativeBindingGroup,NativeMenuPage,NativeMenuBinding,NativeSource,NativeTarget,NativeEndpoint,NativeAxisGroup,ScopedAxisTuning,NativeDpadMode,ScopedGyroMode};
+use client::pads::{NativeBindingGroup,NativeMenuPage,NativeMenuBinding,NativeSource,NativeTarget,NativeEndpoint,NativeAxisGroup,ScopedAxisTuning,NativeDpadMode,ScopedGyroMode,NativeTouchMode};
 use client::pads::{NativeCommandEdit, NativeCommandProgram};
 mod command_editor;
 use client::pads::templates::{self, ControllerTemplateId, GameControllerLayout, PersonalScope,
@@ -2739,7 +2739,7 @@ fn gap4_touch_change(store: &mut templates::GameControllerLayoutStore, id: AppId
 }
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-enum ReviewKind { Native(NativeSource,bool),Axis(AxisField),Stick(StickField),DpadMode,Target,Face,Trigger,Deadzone,Gyro,Paddle(usize),RadialCount,TouchCount,RadialSlot(usize),TouchSlot(usize),MenuSource(NativeMenuPage),ActionSet }
+enum ReviewKind { Native(NativeSource,bool),Axis(AxisField),Stick(StickField),TouchMode(usize),DpadMode,Target,Face,Trigger,Deadzone,Gyro,Paddle(usize),RadialCount,TouchCount,RadialSlot(usize),TouchSlot(usize),MenuSource(NativeMenuPage),ActionSet }
 
 impl ReviewKind {
     fn menu(self)->Option<NativeMenuPage>{
@@ -3122,6 +3122,10 @@ fn scoped_gyro_saved(cfg:&GameControllerConfig,id:AppId,identity:Option<&serde_j
 
 fn native_card(tab:cfg_paint::ConfiguratorNavTab,idx:usize,gear:bool)->Option<(NativeSource,ReviewOrigin)> {
     use cfg_paint::ConfiguratorNavTab as Tab;
+    if tab==Tab::Trackpads && (60..=65).contains(&idx){
+        let nav=Tab::ALL.iter().position(|&t|t==tab)?;
+        return Some((NativeSource::SINGLE[idx-60],ReviewOrigin::Card(nav,if gear{"igear"}else{"iprim"},idx)));
+    }
     let source=match (tab,idx) {
         (Tab::Triggers,0..=3)=>idx,(Tab::Joysticks,0..=3)=>4+idx,
         (Tab::Trackpads,0..=5)=>8+idx,(Tab::Trackpads,30..=35)=>14+(idx-30),_=>return None,
@@ -3246,9 +3250,26 @@ fn selectable_gyro_endpoints(snap:&client::DetectionSnapshot)->Vec<(NativeEndpoi
     out
 }
 fn axis_pad_capable(endpoint:&NativeEndpoint)->bool{
-    let snapshot=client::poll_controllers();
-    snapshot.controllers.iter().filter(|pad|pad.vendor_id==0x28de && matches!(pad.product_id,0x1205|0x12f0)
-        && client::pads::native_edit_endpoint(pad).as_ref()==Some(endpoint)).count()==1
+    client::pads::native_touch_capabilities(endpoint).is_some_and(|caps|caps.paired&&caps.contact[1])
+}
+fn native_touch_source_current(endpoint:Option<&NativeEndpoint>,source:NativeSource)->bool{
+    if (source as u8)<8{return true;}
+    if !client::STANDALONE_ARM{return !source.is_single_pad();}
+    endpoint.and_then(client::pads::native_touch_capabilities).is_some_and(|caps|caps.supports(source))
+}
+fn touch_mode_choices(side:usize)->&'static [NativeTouchMode]{
+    use NativeTouchMode::*;
+    if side==1{&[Inherit,Directions,RightStick]}else{&[Inherit,Directions]}
+}
+fn touch_mode_label(mode:NativeTouchMode)->&'static str{
+    match mode{
+        NativeTouchMode::Inherit=>t!("Use layout default"),
+        NativeTouchMode::Directions=>t!("D-Pad"),
+        NativeTouchMode::RightStick=>t!("As Joystick"),
+    }
+}
+fn touch_mode_title(side:usize)->&'static str{
+    match side{0=>t!("Left trackpad behavior"),1=>t!("Right trackpad behavior"),_=>t!("Trackpad behavior")}
 }
 fn selected_gyro_endpoint(snap:&client::DetectionSnapshot,selected:Option<&NativeEndpoint>)->Option<NativeEndpoint>{
     match client::pads::gyro_overview(snap,selected){
@@ -3280,7 +3301,8 @@ impl ConfigReview {
         let resolved=if route_review {selected_endpoint(&snapshot,endpoint)}else{endpoint.cloned()};
         if route_review && endpoint.is_some() && resolved.as_ref()!=endpoint{return None;}
         let endpoint=resolved.as_ref();
-        let document=if matches!(kind,ReviewKind::ActionSet|ReviewKind::DpadMode|ReviewKind::Axis(_)|ReviewKind::Stick(_)) || (kind==ReviewKind::Gyro && client::STANDALONE_ARM) { selected_action_document(bp, f, scope,saved) } else { client::binding_document(saved,&f.app.local.steam_root,model::account_id(scope.owner),scope.game) };
+        if let ReviewKind::Native(source,_)=kind && !native_touch_source_current(endpoint,source){return None;}
+        let document=if matches!(kind,ReviewKind::ActionSet|ReviewKind::DpadMode|ReviewKind::Axis(_)|ReviewKind::Stick(_)|ReviewKind::TouchMode(_)) || (kind==ReviewKind::Gyro && client::STANDALONE_ARM) { selected_action_document(bp, f, scope,saved) } else { client::binding_document(saved,&f.app.local.steam_root,model::account_id(scope.owner),scope.game) };
         let sets=matches!(kind,ReviewKind::ActionSet).then(||ActionSetContext::read_for(bp, f, scope,saved,endpoint)).flatten();
         if client::app_binding(scope.game)!=*saved || client::ActionSetSummary::selection_revision(scope.game)!=revision {return None;}
         let (expected, deadzone, trigger_committed) = if matches!(kind, ReviewKind::Deadzone | ReviewKind::Trigger) {
@@ -3297,7 +3319,7 @@ impl ConfigReview {
         } else {
             (controller_config(scope.game), DeadzoneReadback::Unavailable, false)
         };
-        let native_scope=if kind.menu().is_some() || matches!(kind,ReviewKind::Native(..)|ReviewKind::DpadMode|ReviewKind::Axis(_)|ReviewKind::Stick(_)) {Some(native_ui_scope(bp,f,scope,saved,&expected,&devices,endpoint)?)}else{None};
+        let native_scope=if kind.menu().is_some() || matches!(kind,ReviewKind::Native(..)|ReviewKind::DpadMode|ReviewKind::Axis(_)|ReviewKind::Stick(_)|ReviewKind::TouchMode(_)) {Some(native_ui_scope(bp,f,scope,saved,&expected,&devices,endpoint)?)}else{None};
         if kind.menu().is_some() && (endpoint.is_none() || native_scope.as_ref()?.get("scope_version")?.as_u64()!=Some(2)){return None;}
         let virtual_pref=if matches!(kind,ReviewKind::Target|ReviewKind::Face) {
             Some(game_input::virtual_review_snapshot(scope.game)?)
@@ -3327,6 +3349,12 @@ impl ConfigReview {
             ReviewKind::Stick(field)=>{
                 let Some(ticket)=self.axis_ticket.as_ref()else{return (field.title(),vec![],usize::MAX);};
                 let (labels,index)=field.options(ticket.tuning);(field.title(),labels,index)
+            }
+            ReviewKind::TouchMode(side)=>{
+                let modes=touch_mode_choices(side);
+                let picked=self.axis_ticket.as_ref().and_then(|ticket|ticket.tuning.touch_modes.get(side));
+                (touch_mode_title(side),modes.iter().map(|&mode|touch_mode_label(mode).to_owned()).collect(),
+                    picked.and_then(|v|modes.iter().position(|m|m==v)).unwrap_or(usize::MAX))
             }
             ReviewKind::DpadMode=>{
                 let picked=self.axis_ticket.as_ref().map(|ticket|ticket.tuning.dpad_mode);
@@ -3441,6 +3469,7 @@ impl ConfigReview {
         let snapshot=client::poll_controllers();
         let endpoint=selected_endpoint(&snapshot,selected);
         endpoint.is_some() && endpoint==self.endpoint
+            && matches!(self.kind,ReviewKind::Native(source,_) if native_touch_source_current(endpoint.as_ref(),source))
             && snapshot.controllers.iter().map(CalDevice::from_pad).collect::<Option<Vec<_>>>().as_ref()==Some(&self.devices)
             && self.native_scope.as_ref().is_some_and(|s|s.get("scope_version").and_then(|v|v.as_u64())==Some(2))
     }
@@ -3461,7 +3490,7 @@ impl ConfigReview {
         if self.scope!=scope || visit(bp,f,scope.game)!=Some(scope) || self.saved!=*saved || f.app.state.steam_id!=scope.owner || overview_busy(f,scope.game)
             || client::app_binding(scope.game)!=*saved || client::ActionSetSummary::selection_revision(scope.game)!=self.revision
             || device_roster().as_ref()!=Some(&self.devices)
-            || (if matches!(self.kind,ReviewKind::ActionSet|ReviewKind::DpadMode|ReviewKind::Axis(_)|ReviewKind::Stick(_)) || (self.kind==ReviewKind::Gyro && client::STANDALONE_ARM) { selected_action_document(bp, f, scope,saved) } else { client::binding_document(saved,&f.app.local.steam_root,model::account_id(scope.owner),scope.game) })!=self.document
+            || (if matches!(self.kind,ReviewKind::ActionSet|ReviewKind::DpadMode|ReviewKind::Axis(_)|ReviewKind::Stick(_)|ReviewKind::TouchMode(_)) || (self.kind==ReviewKind::Gyro && client::STANDALONE_ARM) { selected_action_document(bp, f, scope,saved) } else { client::binding_document(saved,&f.app.local.steam_root,model::account_id(scope.owner),scope.game) })!=self.document
             || controller_config(scope.game)!=self.expected { return false; }
         let (_,options,_)=self.options(); if index>=options.len(){return false;}
         if let Some(page)=self.kind.menu() {
@@ -3480,6 +3509,7 @@ impl ConfigReview {
         }
         if let ReviewKind::Native(source,_) = self.kind {
             let Some(identity)=self.native_scope.as_ref() else{return false;};
+            if !native_touch_source_current(self.endpoint.as_ref(),source){return false;}
             if self.native_epochs!=(f.app.state.launch_epoch,f.app.qam_identity_epochs().0,client::preferences_revision()) ||
                 native_ui_scope(bp,f,scope,saved,&self.expected,&self.devices,self.endpoint.as_ref()).as_ref()!=Some(identity){return false;}
             return save_native_target(scope.game,&self.expected,identity,source,index.checked_sub(1).and_then(|i|NativeTarget::CHOICES.get(i)).copied());
@@ -3495,6 +3525,16 @@ impl ConfigReview {
             if !client::STANDALONE_ARM || self.native_epochs!=(f.app.state.launch_epoch,f.app.qam_identity_epochs().0,client::preferences_revision()){return false;}
             let Some(ticket)=self.axis_ticket.as_ref().filter(|t|!t.gyro)else{return false;};
             let Some(next)=field.next(ticket.tuning,index)else{return false;};
+            return scoped_axis_tuning_compare_write(bp,ui,f,scope.game,selected,ticket,next);
+        }
+        if let ReviewKind::TouchMode(side)=self.kind{
+            if !client::STANDALONE_ARM || self.native_epochs!=(f.app.state.launch_epoch,f.app.qam_identity_epochs().0,client::preferences_revision()){return false;}
+            let Some(ticket)=self.axis_ticket.as_ref().filter(|t|!t.gyro)else{return false;};
+            if !client::pads::native_touch_capabilities(&ticket.endpoint).is_some_and(|caps|caps.supports_mode(side)){return false;}
+            let Some(&mode)=touch_mode_choices(side).get(index)else{return false;};
+            let mut next=ticket.tuning;
+            let Some(slot)=next.touch_modes.get_mut(side)else{return false;};
+            *slot=mode;
             return scoped_axis_tuning_compare_write(bp,ui,f,scope.game,selected,ticket,next);
         }
         if self.kind==ReviewKind::DpadMode {
@@ -4413,6 +4453,17 @@ impl Picker {
         let Some(ticket)=scoped_axis_tuning_read(bp,ui,f,scope.game,self.native_endpoint.as_ref())else{self.record_controller_save(false);return;};
         if axis_paint_proof(ticket.visit,&ticket.scope,&ticket.endpoint,ticket.stamp,ticket.tuning)!=Some(paint_proof){self.record_controller_save(false);return;}
         let Some(mut review)=ConfigReview::capture(ReviewKind::Stick(field),origin,scope,saved,bp,f,Some(&ticket.endpoint))else{self.record_controller_save(false);return;};
+        if review.expected!=ticket.expected || review.native_scope.as_ref()!=Some(&ticket.scope){self.record_controller_save(false);return;}
+        review.axis_ticket=Some(ticket);self.switch(View::ConfigChoice);self.config_review=Some(review);
+    }
+    fn open_touch_mode_review(&mut self,side:usize,origin:ReviewOrigin,bp:&BigPicture,ui:&Ui,f:&Frame,scope:Visit,saved:&BindingChoice,paint_proof:Id){
+        if self.view!=View::Browse || !client::STANDALONE_ARM || !axis_review_surface_ready(bp,ui){return;}
+        let Some(ticket)=scoped_axis_tuning_read(bp,ui,f,scope.game,self.native_endpoint.as_ref())else{self.record_controller_save(false);return;};
+        if !client::pads::native_touch_capabilities(&ticket.endpoint).is_some_and(|caps|caps.supports_mode(side))
+            || axis_paint_proof(ticket.visit,&ticket.scope,&ticket.endpoint,ticket.stamp,ticket.tuning)!=Some(paint_proof){
+            self.record_controller_save(false);return;
+        }
+        let Some(mut review)=ConfigReview::capture(ReviewKind::TouchMode(side),origin,scope,saved,bp,f,Some(&ticket.endpoint))else{self.record_controller_save(false);return;};
         if review.expected!=ticket.expected || review.native_scope.as_ref()!=Some(&ticket.scope){self.record_controller_save(false);return;}
         review.axis_ticket=Some(ticket);self.switch(View::ConfigChoice);self.config_review=Some(review);
     }
@@ -6463,7 +6514,7 @@ fn draw_steam_configurator_editor(
     let paint_binding_icon_card = |bp: &mut BigPicture,
                                   card: Rect,
                                   idx: usize,
-                                  icon: Icon,
+                                  icon: Option<Icon>,
                                   label: &str,
                                   val: &str,
                                   is_dropdown: bool|
@@ -6488,7 +6539,7 @@ fn draw_steam_configurator_editor(
             State::Normal
         };
         cfg_paint::paint_binding_row_card_icon(
-            &body_painter, card, cs, row_focused, Some(icon), family, label, val, is_dropdown, p_state, g_state,
+            &body_painter, card, cs, row_focused, icon, family, label, val, is_dropdown, p_state, g_state,
         );
         let enabled = ready && !bp.focus.moved;
         exclusive_card_activation(
@@ -6533,20 +6584,30 @@ fn draw_steam_configurator_editor(
     let native_identity=if matches!(active_tab,Tab::Triggers|Tab::Joysticks|Tab::Trackpads|Tab::VirtualMenus) {
         picker.native_paint_scope(bp,ui,f,scope,saved,cfg)
     }else{None};
-    let endpoint_available=selected_endpoint(&snapshot,picker.native_endpoint.as_ref()).is_some();
+    let native_selected=selected_endpoint(&snapshot,picker.native_endpoint.as_ref());
+    let endpoint_available=native_selected.is_some();
+    let native_touch_caps=native_selected.as_ref().and_then(client::pads::native_touch_capabilities);
     let native_row=|bp:&mut BigPicture,picker:&mut Picker,y:&mut f32,index:usize,ic:Icon,label:&str| {
         let Some((source,_))=native_card(active_tab,index,false) else{return false;};
-        if native_identity.is_none() && (client::STANDALONE_ARM || active_tab == Tab::Triggers){
+        // Generic single-surface rows intentionally have no side glyph:
+        // the painter exposes only left/right pad icons.
+        let icon=(!source.is_single_pad()).then_some(ic);
+        let unsupported=client::STANDALONE_ARM && active_tab==Tab::Trackpads
+            && !native_touch_caps.is_some_and(|caps|caps.supports(source));
+        if unsupported || native_identity.is_none() && (client::STANDALONE_ARM || active_tab == Tab::Triggers){
             let card=layout.card_rect(*y,cfg_paint::EDITOR_CARD_H_CSS);
             let reason=if !endpoint_available{
                 t!("Select controller")
-            }else{t!("Source layout unavailable")};
-            cfg_paint::paint_binding_row_card_icon(&body_painter,card,cs,false,Some(ic),family,label,reason,false,State::Disabled,State::Disabled);
+            }else if unsupported{t!("Unavailable")}else{t!("Source layout unavailable")};
+            for key in [row_key("igear",index),row_key("iprim",index)]{
+                if bp.focus.current==Some(key){bp.focus.take_press();bp.focus.current=None;bp.focus.moved=true;}
+            }
+            cfg_paint::paint_binding_row_card_icon(&body_painter,card,cs,false,icon,family,label,reason,false,State::Disabled,State::Disabled);
             *y+=card_h+card_gap;return false;
         }
         let program=native_saved_program(cfg,native_identity.as_ref(),source);
         let value=axis_controls::command_label(source, native_saved_target(cfg,native_identity.as_ref(),source), program);
-        let (primary,gear)=paint_binding_icon(bp,y,index,ic,label,&value,false);
+        let (primary,gear)=paint_binding_icon(bp,y,index,icon,label,&value,false);
         if (primary || gear) && !bp.focus.moved {
             let Some((_,origin))=native_card(active_tab,index,gear) else{return false;};
             picker.open_config_review(ReviewKind::Native(source,gear),origin,bp,f,scope,saved);
@@ -6701,7 +6762,7 @@ fn draw_steam_configurator_editor(
                     bp,
                     card,
                     key.card(),
-                    Icon::BackPaddle(lbl),
+                    Some(Icon::BackPaddle(lbl)),
                     lbl,
                     preset_action_label(val),
                     false,
@@ -6758,7 +6819,7 @@ fn draw_steam_configurator_editor(
                     y += card_h + card_gap;
                     continue;
                 }
-                let (primary, gear) = paint_binding_icon(bp, &mut y, idx, ic, lbl, &dpad.bindings[idx], false);
+                let (primary, gear) = paint_binding_icon(bp, &mut y, idx, Some(ic), lbl, &dpad.bindings[idx], false);
                 if (primary || gear) && !bp.focus.moved {
                     picker.open_key_checked(DPAD_KEYS[idx], gear, saved, &f.app.local.steam_root, scope,
                         display.ready().map(|ctx| &ctx.document));
@@ -6860,6 +6921,56 @@ fn draw_steam_configurator_editor(
             }
         }
         Tab::Trackpads => {
+            if client::STANDALONE_ARM {
+                let caps=native_touch_caps.unwrap_or_default();
+                let sides: &[usize]=if caps.single{&[2]}else if caps.paired{&[1,0]}else{&[]};
+                if sides.is_empty(){
+                    y=cfg_paint::paint_editor_section_heading(&body_painter,&layout,y,t!("Trackpads"));
+                    let card=layout.card_rect(y,cfg_paint::EDITOR_CARD_H_CSS);
+                    cfg_paint::paint_standalone_dropdown_row(&body_painter,card,cs,false,t!("Trackpad behavior"),
+                        if endpoint_available{t!("Unavailable")}else{t!("Select controller")},State::Disabled);
+                    y+=card_h+card_gap;
+                }
+                for &side in sides{
+                    let heading=match side{0=>t!("Left Trackpad"),1=>t!("Right Trackpad"),_=>t!("Trackpad")};
+                    y=cfg_paint::paint_editor_section_heading(&body_painter,&layout,y,heading);
+                    let index=80+side;
+                    let card=layout.card_rect(y,cfg_paint::EDITOR_CARD_H_CSS);
+                    let control=cfg_paint::BindingRowControlLayout::compute(card,cs).standalone_dropdown;
+                    let row_id=row_key("drop",index);
+                    let available=axis_state.tuning.filter(|_|caps.supports_mode(side));
+                    if available.is_none() && bp.focus.current==Some(row_id){
+                        bp.focus.take_press();bp.focus.current=None;bp.focus.moved=true;
+                    }
+                    let hit=available.map(|_|bp.focus.item(ui,row_id,control,body_clip,Place::Page));
+                    let focused=hit.as_ref().is_some_and(|h|h.focused);
+                    if focused{bp.focus.hide_ring();}
+                    cfg_paint::paint_standalone_dropdown_row(&body_painter,card,cs,focused,touch_mode_title(side),
+                        available.map_or(t!("Unavailable"),|t|touch_mode_label(t.touch_modes[side])),
+                        if available.is_none(){State::Disabled}else if focused{State::Focused}else{State::Normal});
+                    y+=card_h+card_gap;
+                    if let (Some(hit),Some(proof))=(hit.as_ref(),axis_state.proof)
+                        && !bp.focus.moved && personal_action_ready(ui,f,ready,hit,control){
+                        picker.open_touch_mode_review(side,ReviewOrigin::Card(tab_idx,"drop",index),bp,ui,f,scope,saved,proof);
+                        ui.ctx().request_repaint();return view.height();
+                    }
+                    if side==1 && (axis_row(bp,picker,&mut y,72,AxisField::PadGain)||axis_row(bp,picker,&mut y,73,AxisField::PadInvert)){
+                        return view.height();
+                    }
+                    let (offset,labels,icons)=match side{
+                        0=>(0,[t!("Left Trackpad Click"),t!("Left Trackpad Touch"),t!("Left Trackpad Up"),t!("Left Trackpad Down"),t!("Left Trackpad Left"),t!("Left Trackpad Right")],
+                            [Icon::TrackpadClickLeft,Icon::TrackpadTouchLeft,Icon::TrackpadUp(true),Icon::TrackpadDown(true),Icon::TrackpadLeft(true),Icon::TrackpadRight(true)]),
+                        1=>(30,[t!("Right Trackpad Click"),t!("Right Trackpad Touch"),t!("Right Trackpad Up"),t!("Right Trackpad Down"),t!("Right Trackpad Left"),t!("Right Trackpad Right")],
+                            [Icon::TrackpadClickRight,Icon::TrackpadTouchRight,Icon::TrackpadUp(false),Icon::TrackpadDown(false),Icon::TrackpadLeft(false),Icon::TrackpadRight(false)]),
+                        _=>(60,[t!("Trackpad Click"),t!("Trackpad Touch"),t!("Trackpad Up"),t!("Trackpad Down"),t!("Trackpad Left"),t!("Trackpad Right")],
+                            [Icon::TrackpadClickLeft,Icon::TrackpadTouchLeft,Icon::TrackpadUp(true),Icon::TrackpadDown(true),Icon::TrackpadLeft(true),Icon::TrackpadRight(true)]),
+                    };
+                    for (i,(label,icon)) in labels.into_iter().zip(icons).enumerate(){
+                        if native_row(bp,picker,&mut y,offset+i,icon,label){return view.height();}
+                    }
+                    y+=section_gap;
+                }
+            }else{
             y = cfg_paint::paint_editor_section_heading(&body_painter, &layout, y, t!("Left Trackpad"));
             for (idx, (ic, lbl)) in [
                 (Icon::TrackpadClickLeft, t!("Left Trackpad Click")),
@@ -6876,9 +6987,6 @@ fn draw_steam_configurator_editor(
             }
             y += section_gap;
             y = cfg_paint::paint_editor_section_heading(&body_painter, &layout, y, t!("Right Trackpad"));
-            if client::STANDALONE_ARM {
-                if axis_row(bp,picker,&mut y,72,AxisField::PadGain) || axis_row(bp,picker,&mut y,73,AxisField::PadInvert){return view.height();}
-            }
             if let Some(pad) = gap4_touch_binding(active_tpl_layout) {
                 let sens = pad
                     .sensitivity_percent
@@ -6910,6 +7018,7 @@ fn draw_steam_configurator_editor(
             .enumerate()
             {
                 if native_row(bp,picker,&mut y,idx + 30,ic,lbl) {return view.height();}
+            }
             }
         }
         Tab::Gyro => {
@@ -9930,13 +10039,18 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
             return Some(f.view.height());
         }
         if let Some(review)=picker.config_review.as_ref() {
-            if matches!(review.kind,ReviewKind::Axis(_)|ReviewKind::Stick(_)){
+            if client::STANDALONE_ARM && matches!(review.kind,ReviewKind::Native(source,_) if (source as u8)>=8
+                && !native_touch_source_current(review.endpoint.as_ref(),source)){
+                picker.back();bp.focus.take_press();bp.focus.moved=true;ui.ctx().request_repaint();bp.settings.layout=picker;return Some(f.view.height());
+            }
+            if matches!(review.kind,ReviewKind::Axis(_)|ReviewKind::Stick(_)|ReviewKind::TouchMode(_)){
                 let pad_required=matches!(review.kind,ReviewKind::Axis(field) if field.is_pad());
                 let snapshot=client::poll_controllers();
                 let observed=selected_endpoint(&snapshot,picker.native_endpoint.as_ref());
                 let roster=snapshot.controllers.iter().map(CalDevice::from_pad).collect::<Option<Vec<_>>>();
                 let current=review.axis_ticket.as_ref().is_some_and(|ticket|
                     observed.as_ref()==Some(&ticket.endpoint) && (!pad_required||axis_pad_capable(&ticket.endpoint))
+                    && (!matches!(review.kind,ReviewKind::TouchMode(side) if !client::pads::native_touch_capabilities(&ticket.endpoint).is_some_and(|caps|caps.supports_mode(side))))
                     && roster.as_ref()==Some(&review.devices) && !overview_busy(f,id)
                     && ticket.stamp==(f.app.state.launch_epoch,f.app.qam_identity_epochs().0,client::preferences_revision(),
                         client::ActionSetSummary::selection_revision(id)));
@@ -9979,7 +10093,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                 return Some(f.view.height());
             }
             let (title,mut labels,mut selected)=review.options();
-            let is_axis=matches!(review.kind,ReviewKind::Axis(_)|ReviewKind::Stick(_));
+            let is_axis=matches!(review.kind,ReviewKind::Axis(_)|ReviewKind::Stick(_)|ReviewKind::TouchMode(_));
             let proposed=picker.overview_axis_proposal;
             if let (ReviewKind::Axis(field),Some(index),Some(ticket))=(review.kind,proposed,review.axis_ticket.as_ref()){
                 let Some(next)=field.next(ticket.tuning,index)else{
@@ -9993,6 +10107,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                 let observed=selected_endpoint(&snapshot,picker.native_endpoint.as_ref());
                 let roster=snapshot.controllers.iter().map(CalDevice::from_pad).collect::<Option<Vec<_>>>();
                 let current=observed==review.endpoint && roster.as_ref()==Some(&review.devices)
+                    && native_touch_source_current(observed.as_ref(),source)
                     && (picker.native_endpoint.is_none() || observed.is_some())
                     && review.native_epochs==(f.app.state.launch_epoch,f.app.qam_identity_epochs().0,client::preferences_revision());
                 let device=if current{cal_device_for_endpoint(&snapshot,observed.as_ref(),picker.native_endpoint.is_none())}else{None};
@@ -10002,12 +10117,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                     else if device.is_none(){t!("Controller unavailable")}
                     else if matches!(source,NativeSource::LeftStickTouch|NativeSource::RightStickTouch) {
                         t!("Layout only: this input backend has no independent stick-touch signal.")
-                    } else if matches!(source,NativeSource::LeftPadClick|NativeSource::LeftPadTouch|NativeSource::LeftPadUp|
-                        NativeSource::LeftPadDown|NativeSource::LeftPadLeft|NativeSource::LeftPadRight|
-                        NativeSource::RightPadClick|NativeSource::RightPadTouch|NativeSource::RightPadUp|
-                        NativeSource::RightPadDown|NativeSource::RightPadLeft|NativeSource::RightPadRight) &&
-                        device.as_ref().is_some_and(|p|p.vendor!=0x28de || !matches!(p.product,0x1205|0x12f0)) {
-                        t!("Layout only: this controller does not expose a verified left/right trackpad pair.")
+                    } else if !native_touch_source_current(observed.as_ref(),source) {
+                        t!("Unavailable")
                     } else if device.as_ref().is_some_and(|p|p.backend!="SDL3") {t!("Layout only: this device has no SDL output route.")}
                     else {t!("Saved layout does not confirm output. No current virtual pad write observed.")};
                 paint::wrapped(ui.painter(),f.view.left_top()+vec2(f.pad,12.0*s),reason,
@@ -10018,7 +10129,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                     t!("Saved for this controller and game copy; output is not confirmed."),
                     w::font(16.0*s),f.t.text_dim,(f.view.width()-2.0*f.pad).max(1.0),3);
             }
-            if matches!(review.kind,ReviewKind::Axis(_)|ReviewKind::Stick(_)){
+            if matches!(review.kind,ReviewKind::Axis(_)|ReviewKind::Stick(_)|ReviewKind::TouchMode(_)){
                 paint::wrapped(ui.painter(),f.view.left_top()+vec2(f.pad,12.0*s),
                     t!("Saved for this controller and game copy; output is not confirmed."),
                     w::font(16.0*s),f.t.text_dim,(f.view.width()-2.0*f.pad).max(1.0),3);
@@ -15490,4 +15601,18 @@ mod ui_w14_calibration_route_tests {
         assert!(picker.gyro_calibration_error.is_none());
         assert!(!picker.return_to_entry);
     }
+}
+
+#[test]
+fn w52_touch_sources_side_free_card_and_saved_mode_choices(){
+    use cfg_paint::ConfiguratorNavTab as Tab;
+    assert_eq!(native_card(Tab::Trackpads,60,false).unwrap().0,NativeSource::SinglePadClick);
+    assert_eq!(native_card(Tab::Trackpads,65,true).unwrap().0,NativeSource::SinglePadRight);
+    assert_eq!(native_card(Tab::Trackpads,0,false).unwrap().0,NativeSource::LeftPadClick);
+    assert_eq!(native_card(Tab::Trackpads,30,false).unwrap().0,NativeSource::RightPadClick);
+    assert!(native_card(Tab::Trackpads,66,false).is_none());
+    assert!(!touch_mode_choices(0).contains(&NativeTouchMode::RightStick));
+    assert!(touch_mode_choices(1).contains(&NativeTouchMode::RightStick));
+    assert!(!touch_mode_choices(2).contains(&NativeTouchMode::RightStick));
+    assert_eq!(ScopedAxisTuning::default().touch_modes,[NativeTouchMode::Inherit;3]);
 }
