@@ -1722,6 +1722,15 @@ impl OskState {
         std::mem::take(&mut self.reveal_pending).then_some(rect)
     }
 
+    // Closing or reopening this same composer keyboard resets only keyboard
+    // focus and transient input, not a committed selection in its own draft.
+    pub(super) fn reset_chat_focus(&mut self, target: Id) {
+        let selected_all = self.active_target == Some(target) && self.selected_all && !self.composing();
+        self.reset_focus();
+        self.cancel_confirm();
+        self.selected_all = selected_all;
+    }
+
     /// Clear transient focus so opening the overlay starts at the center home key.
     pub fn reset_focus(&mut self) {
         self.trigger_click.retire(self.touchpads);

@@ -299,6 +299,28 @@ struct DraftKey {
     target: ChatTarget,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ChatOverlay {
+    Keyboard,
+    Emoticons,
+}
+
+struct ChatOverlayOpener {
+    key: DraftKey,
+    visit: u64,
+    overlay: ChatOverlay,
+    focus: egui::Id,
+}
+
+pub(super) fn restore_overlay_focus(bp: &mut super::BigPicture, target: ChatTarget, overlay: ChatOverlay) {
+    let focus = bp.drafts.take_overlay_opener(target, bp.page_focus_epoch, overlay)
+        .unwrap_or_else(super::screens::chat_input_id);
+    // Restoration is not activation of the original row.
+    let _ = bp.focus.take_press();
+    bp.focus.redirect_direction(focus);
+    bp.preferred = Some(focus);
+}
+
 fn receipt_target(target: ChatTarget) -> ReceiptTarget {
     match target {
         ChatTarget::Friend(friend) => ReceiptTarget::Friend(friend),
@@ -506,6 +528,7 @@ impl EmoticonSearch {
 #[derive(Default)]
 pub(super) struct Drafts {
     pub(super) emoticon_search: EmoticonSearch,
+    overlay_opener: Option<ChatOverlayOpener>,
     // Last visible picker pass; retain a one-frame tail to swallow the
     // release or IME batch when an overlay closes before it can repaint.
     emoticon_input: Option<(egui::Context, u64)>,
@@ -547,6 +570,21 @@ pub(super) struct Drafts {
 
 impl Drafts {
     fn key(&self, target: ChatTarget) -> DraftKey { DraftKey { owner: self.owner, target } }
+
+    pub(super) fn remember_overlay_opener(
+        &mut self, target: ChatTarget, visit: u64, overlay: ChatOverlay, focus: Option<egui::Id>,
+    ) {
+        let key = self.key(target);
+        self.overlay_opener = focus.map(|focus| ChatOverlayOpener { key, visit, overlay, focus });
+    }
+
+    pub(super) fn take_overlay_opener(
+        &mut self, target: ChatTarget, visit: u64, overlay: ChatOverlay,
+    ) -> Option<egui::Id> {
+        let opener = self.overlay_opener.take()?;
+        (opener.key == self.key(target) && opener.visit == visit && opener.overlay == overlay
+            && self.suspended.is_none()).then_some(opener.focus)
+    }
 
     /// True when an existing identity lost the view. No old scope or send confirmation is restored.
     pub(super) fn bind(&mut self, owner: SteamId) -> bool {
@@ -1005,6 +1043,7 @@ impl Drafts {
         self.cancel_confirmation();
         self.sanitized_caret = None;
         self.reader_needs_paint |= self.reader.take().is_some(); // A reappearing room needs a new visible reader.
+        self.overlay_opener = None;
         self.emoticon_search = Default::default();
         self.quick_picker = None;
         self.quick_undo = None;
@@ -1139,6 +1178,7 @@ impl Drafts {
             self.saved.push((self.key(key), old, was_rejected, prior_seen, prior_problem, prior_caret));
         }
         self.target = next;
+        self.overlay_opener = None;
         self.emoticon_search = Default::default();
         self.checkpoint_problem = problem;
         true
@@ -1320,6 +1360,62 @@ pub(super) fn caught_up(
 mod tests {
     use super::*;
     use ChatTarget::{Friend, Group};
+
+    #[test]
+    fn w52_chat_overlay_back_restores_opener_without_editing_or_sending() {
+        use super::super::{BigPicture, Page, screens};
+        for target in [Friend(2), Group(3, 4)] {
+            let mut bp = BigPicture::default();
+            bp.stack.push(Page::Chat(target));
+            bp.drafts.owner = 1;
+            bp.drafts.target = Some(target);
+            let draft = "合成中文 English 👩‍👩‍👧‍👧";
+            let editor = egui::Id::unique(("bp-osk-chat", target));
+            bp.drafts.text = draft.into();
+            bp.osk.sync_target(editor, draft);
+            bp.osk.caret = 2;
+            bp.osk.selected_all = true;
+            let history = screens::chat_history_id();
+            bp.focus.current = Some(history);
+            assert!(bp.toggle_osk());
+            assert!(bp.chat_keys && bp.osk.selected_all);
+            assert!(bp.close_osk());
+            assert!(!bp.chat_keys);
+            assert_eq!(bp.focus.current, Some(history));
+
+            let picker = egui::Id::unique("synthetic-picker-opener");
+            bp.drafts.remember_overlay_opener(target, bp.page_focus_epoch, ChatOverlay::Emoticons, Some(picker));
+            bp.chat_emoticon_picker = true;
+            bp.back(2.0);
+            assert_eq!(bp.page(), Page::Chat(target));
+            assert!(!bp.chat_emoticon_picker);
+            assert_eq!(bp.focus.current, Some(picker));
+            assert_eq!(bp.drafts.text, draft);
+            assert_eq!(bp.osk.caret, 2);
+            assert!(bp.osk.selected_all);
+            assert!(bp.drafts.pending.is_none());
+        }
+    }
+
+    #[test]
+    fn w52_chat_overlay_focus_cannot_escape_its_account_target_kind_or_visit() {
+        let origin = egui::Id::unique("synthetic-origin");
+        let mut draft = Drafts { owner: 1, ..Default::default() };
+        for (owner, target, visit, overlay) in [
+            (2, Friend(2), 7, ChatOverlay::Emoticons),
+            (1, Group(3, 4), 7, ChatOverlay::Emoticons),
+            (1, Friend(2), 8, ChatOverlay::Emoticons),
+            (1, Friend(2), 7, ChatOverlay::Keyboard),
+        ] {
+            draft.owner = 1;
+            draft.remember_overlay_opener(Friend(2), 7, ChatOverlay::Emoticons, Some(origin));
+            draft.owner = owner;
+            assert_eq!(draft.take_overlay_opener(target, visit, overlay), None);
+        }
+        draft.remember_overlay_opener(Friend(2), 7, ChatOverlay::Emoticons, Some(origin));
+        assert_eq!(draft.take_overlay_opener(Friend(2), 7, ChatOverlay::Emoticons), Some(origin));
+        assert_eq!(draft.take_overlay_opener(Friend(2), 7, ChatOverlay::Emoticons), None);
+    }
 
     #[test]
     fn w52_chat_physical_paste_respects_conversation_caret_and_submit_fence() {

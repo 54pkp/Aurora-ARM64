@@ -23764,11 +23764,19 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
         let caret_col = if steam_skin { chat_history::STEAM_ACCENT_BLUE } else { f.t.accent };
         p.vline(caret.right() + 3.0 * s, (caret.top() + 3.0 * s)..=(caret.bottom() - 3.0 * s), egui::Stroke::new(3.0 * s, caret_col.gamma_multiply(blink)));
     }
-    if chat_interactive && (hit.activated || (!bp.chat_keys && f.x)) {
+    if first_pass && chat_interactive && !bp.chat_keys && (hit.activated || f.x) {
+        use super::chat_drafts::ChatOverlay;
+        let opener = if bp.chat_emoticon_picker && !hit.activated {
+            bp.drafts.take_overlay_opener(target, bp.page_focus_epoch, ChatOverlay::Emoticons)
+        } else {
+            bp.focus.current
+        };
+        bp.drafts.remember_overlay_opener(target, bp.page_focus_epoch, ChatOverlay::Keyboard, opener);
         bp.chat_emoticon_picker = false;
         bp.chat_keys = true;
-        bp.osk.reset_focus();
-        bp.focus.current = Some(input_id);
+        bp.osk.reset_chat_focus(Id::unique(("bp-osk-chat", target)));
+        let _ = bp.focus.take_press();
+        bp.focus.redirect_direction(input_id);
     }
     let empty_box = !connected || bp.drafts.text.trim().is_empty();
     let (emo_hit, send_hit) = if steam_skin {
@@ -23901,13 +23909,18 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
         (eh, sh)
     };
     let chat_interactive = chat_interactive && !bp.drafts.quick_chat_open();
-    if chat_interactive && (emo_hit.activated || (!bp.chat_keys && f.y)) {
+    if first_pass && chat_interactive && (emo_hit.activated || (!bp.chat_keys && f.y)) {
+        use super::chat_drafts::{ChatOverlay, restore_overlay_focus};
         bp.chat_emoticon_picker = !bp.chat_emoticon_picker;
         if bp.chat_emoticon_picker {
+            let opener = if bp.chat_keys {
+                bp.drafts.take_overlay_opener(target, bp.page_focus_epoch, ChatOverlay::Keyboard)
+            } else { bp.focus.current };
+            bp.drafts.remember_overlay_opener(target, bp.page_focus_epoch, ChatOverlay::Emoticons, opener);
             bp.chat_keys = false;
-            bp.focus.current = Some(chat_emoticons::first_item_id());
+            bp.focus.redirect_direction(chat_emoticons::first_item_id());
         } else {
-            bp.focus.current = Some(input_id);
+            restore_overlay_focus(bp, target, ChatOverlay::Emoticons);
         }
         ui.ctx().request_repaint();
     }

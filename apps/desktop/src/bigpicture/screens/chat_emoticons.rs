@@ -1019,9 +1019,12 @@ pub(super) fn draw_tray(
                     && frame.checked_sub(c.frame).is_some_and(|gap| gap <= 1)
                     && bp.focus.current.is_some_and(|id| tray_owns_focus(c, id)));
             if active {
+                use super::super::chat_drafts::{ChatOverlay, restore_overlay_focus};
                 bp.chat_emoticon_picker = false;
                 if owned_focus {
-                    return_to_composer(bp);
+                    restore_overlay_focus(bp, target, ChatOverlay::Emoticons);
+                } else {
+                    let _ = bp.drafts.take_overlay_opener(target, bp.page_focus_epoch, ChatOverlay::Emoticons);
                 }
             }
         }
@@ -1460,6 +1463,10 @@ pub(super) fn draw_tray(
         keyboard.selected_all = bp.osk.selected_all;
         if insert_token(&mut keyboard, &mut projected, token) {
             bp.drafts.remember_picker_caret(target, &projected, keyboard.caret);
+            // Accepted tokens return to the composer, while dismissing the
+            // tray without a token returns to its actual opener.
+            let _ = bp.drafts.take_overlay_opener(target, bp.page_focus_epoch,
+                super::super::chat_drafts::ChatOverlay::Emoticons);
             return_to_composer(bp);
         }
     }

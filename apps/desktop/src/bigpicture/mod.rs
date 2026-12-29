@@ -3207,7 +3207,11 @@ impl BigPicture {
             return true;
         }
         if self.osk_open() {
-            self.osk.reset_focus();
+            if let Page::Chat(target) = self.page() && self.chat_keys && !self.activate_product.is_open() {
+                self.osk.reset_chat_focus(Id::unique(("bp-osk-chat", target)));
+            } else {
+                self.osk.reset_focus();
+            }
         }
         let closed = if self.activate_product.is_open() {
             self.activate_product.close_osk()
@@ -3216,9 +3220,9 @@ impl BigPicture {
             if page == Page::Search && self.search_osk_open {
                 self.search_osk_open = false;
                 true
-            } else if matches!(page, Page::Chat(_)) && self.chat_keys {
+            } else if let Page::Chat(target) = page && self.chat_keys {
                 self.chat_keys = false;
-                self.focus.current = Some(screens::chat_input_id());
+                chat_drafts::restore_overlay_focus(self, target, chat_drafts::ChatOverlay::Keyboard);
                 true
             } else if page.library_field() && self.library_search_open {
                 self.library_search_open = false;
@@ -3244,6 +3248,11 @@ impl BigPicture {
     }
 
     pub(crate) fn toggle_osk(&mut self) -> bool {
+        let chat_opener = self.page().chat_target().and_then(|target| {
+            if self.chat_emoticon_picker && !self.chat_keys {
+                self.drafts.take_overlay_opener(target, self.page_focus_epoch, chat_drafts::ChatOverlay::Emoticons)
+            } else { self.focus.current }
+        });
         self.chat_emoticon_picker = false;
         if self.close_osk() {
             return true;
@@ -3263,9 +3272,11 @@ impl BigPicture {
                     self.osk.reset_focus();
                     true
                 }
-                Page::Chat(_) => {
+                Page::Chat(target) => {
+                    self.drafts.remember_overlay_opener(target, self.page_focus_epoch,
+                        chat_drafts::ChatOverlay::Keyboard, chat_opener);
                     self.chat_keys = true;
-                    self.osk.reset_focus();
+                    self.osk.reset_chat_focus(Id::unique(("bp-osk-chat", target)));
                     true
                 }
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -3966,7 +3977,11 @@ impl BigPicture {
             } else {
                 self.chat_emoticon_picker = false;
                 self.drafts.emoticon_search = Default::default();
-                self.focus.redirect_direction(screens::chat_input_id());
+                if let Page::Chat(target) = self.page() && !self.drafts.quick_chat_open() {
+                    chat_drafts::restore_overlay_focus(self, target, chat_drafts::ChatOverlay::Emoticons);
+                } else {
+                    self.focus.redirect_direction(screens::chat_input_id());
+                }
             }
             return;
         }

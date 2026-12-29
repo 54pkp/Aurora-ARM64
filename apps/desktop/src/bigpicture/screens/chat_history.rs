@@ -467,6 +467,7 @@ struct History {
     prepend: Option<PrependPosition>,
     reading: Option<ReadingPosition>,
     interrupted_reading: bool,
+    painted_head: Option<u64>,
 }
 
 type Cursor = (u32, u32);
@@ -629,6 +630,16 @@ enum Step {
 }
 
 impl History {
+    fn head_painted(&self, frame: u64) -> bool {
+        self.painted_head.and_then(|seen| frame.checked_sub(seen)).is_some_and(|age| age <= 1)
+    }
+
+    fn record_head(&mut self, frame: u64, at_head: bool) -> bool {
+        let changed = at_head != self.head_painted(frame);
+        self.painted_head = at_head.then_some(frame);
+        changed
+    }
+
     fn begin_prepend(&mut self, before: Cursor, now: Instant) {
         self.older = Some((before, now));
         self.prepend = Some(PrependPosition::Waiting([None; 4]));
@@ -865,13 +876,26 @@ pub(super) fn record_prepend(
     if ctx.will_discard() { return; }
     let visible = bp.chat_visible(target, ctx) && super::super::handoff::focused(ctx)
         && ui.opacity() >= 0.99;
+    let clip = transcript_clip(ui, area);
+    // chat_edges tells navigation what the animation targets, not what was
+    // painted. The header runs before this pass, and a covered/short viewport
+    // can skip the transcript entirely. Only an actual adjacent head paint
+    // is allowed to expose Older, including a first page that fits entirely.
+    if matches!(target, super::ChatTarget::Group(..)) {
+        let at_head = visible && ui.is_enabled() && !bp.chat_keys && !bp.chat_emoticon_picker
+            && bp.chat_edges.0 && pos.is_finite() && pos.abs() <= 0.5
+            && clip.is_some_and(|(top, _)| top <= 0.5);
+        if history.record_head(ctx.cumulative_frame_nr(), at_head) {
+            ctx.request_repaint();
+        }
+    }
     // Existing short-page prepend still captures a head row even when all
     // messages fit. Ordinary reading anchors, however, never own tail mode.
     let waiting = matches!(history.prepend, Some(PrependPosition::Waiting(_)));
     let anchors = if !visible || (following && (overflow || !waiting)) {
         [None; 4]
     } else {
-        transcript_clip(ui, area).and_then(|clip|
+        clip.and_then(|clip|
             Some(visible_anchors(laid_reader_rows(bp, &f.app.state, target)?.into_iter(), pos, clip)))
             .unwrap_or_default()
     };
@@ -1283,7 +1307,8 @@ pub(super) fn header(
             // messages in view instead of following the newly extended tail.
             bp.chat_follow = false;
         }
-        let show_older = bp.chat_edges.0 && matches!(earlier, Earlier::Available(_));
+        let show_older = !fresh_view && bp.chat_edges.0 && history.head_painted(ui.ctx().cumulative_frame_nr())
+            && !bp.chat_keys && !bp.chat_emoticon_picker && matches!(earlier, Earlier::Available(_));
         let refresh = step == Step::Ready;
         for (older, shown) in [(false, refresh), (true, show_older)] {
             if !shown {
@@ -1349,7 +1374,10 @@ pub(super) fn header(
             };
             right = at.x - 16.0 * s;
             if hit.activated && !fresh_view && ui.ctx().current_pass_index() == 0
+                && !ui.ctx().will_discard() && ui.is_enabled()
+                && !super::BigPicture::chat_back_frame(ui.ctx())
                 && !bp.focus.moved && !bp.chat_keys && !bp.chat_emoticon_picker && !bp.osk.composing()
+                && !f.x && !f.y && (!older || bp.chat_nudge == 0.0)
                 && bp.chat_visible(target, ui.ctx()) && super::super::handoff::focused(ui.ctx())
             {
                 if older {
@@ -1583,6 +1611,28 @@ mod tests {
         assert_eq!(oldest_cursor(3, 4, &first), None);
         first.time = 0;
         assert_eq!(oldest_cursor(3, 4, &first), None);
+    }
+
+    #[test]
+    fn w52_history_head_requires_a_recent_paint_on_the_same_visit() {
+        let mut history = History::default();
+        let room = super::super::Id::unique("synthetic-room");
+        assert!(history.bind_scope(room));
+        assert!(!history.head_painted(10));
+        // The nudge can target zero while the painted viewport is still moving.
+        assert!(!history.record_head(10, false));
+        assert!(!history.head_painted(11));
+        assert!(history.record_head(11, true));
+        assert!(history.head_painted(12));
+        assert!(!history.record_head(12, true));
+        // No transcript after a covered frame: the previous head is stale.
+        assert!(!history.head_painted(14));
+        assert!(history.record_head(14, true));
+        assert!(history.record_head(15, false));
+        assert!(!history.head_painted(16));
+        assert!(history.record_head(16, true));
+        assert!(history.bind_scope(room.with("other-visit")));
+        assert!(!history.head_painted(17));
     }
 
     #[test]

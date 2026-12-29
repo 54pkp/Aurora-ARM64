@@ -1299,26 +1299,32 @@ fn picture(
     color: Color32,
     kind: PictureFallback,
 ) -> Option<egui::Response> {
-    match w::image_state(ui, url) {
-        w::ImageState::Missing => match kind {
-            PictureFallback::EmojiGlyph => {
-                let (r, resp) = ui.allocate_exact_size(vec2(side, side), Sense::hover());
-                paint_picture_fallback(ui, r, fallback, size, color, kind);
-                Some(resp)
-            }
-            PictureFallback::MediaBadge => {
-                ui.label(w::text(fallback, size, color));
-                None
-            }
-        },
-        _ => {
-            let (r, resp) = ui.allocate_exact_size(vec2(side, side), Sense::hover());
-            if !w::paint_contain(ui, r, url, Align2::CENTER_CENTER) {
-                paint_picture_fallback(ui, r, fallback, size, color, kind);
-            }
-            Some(resp)
-        }
+    let state = w::image_state(ui, url);
+    let (r, resp) = picture_slot(ui, url, side, fallback, (size, color), kind, state)?;
+    if state == w::ImageState::Missing || !w::paint_contain(ui, r, url, Align2::CENTER_CENTER) {
+        paint_picture_fallback(ui, r, fallback, size, color, kind);
     }
+    Some(resp)
+}
+
+// The message layout reserves the same square for a Steam emoticon before
+// and after the asset resolves. A permanent miss is still a labeled badge,
+// never an inline text widget with a different wrap position. Keep the
+// existing permanent sticker fallback separate.
+fn picture_slot(
+    ui: &mut Ui, url: &str, side: f32, fallback: &str, text: (f32, Color32),
+    kind: PictureFallback, state: w::ImageState,
+) -> Option<(egui::Rect, egui::Response)> {
+    let emoticon = url.starts_with(EMOTICON) || url.starts_with(EMOTICON_LARGE);
+    if state == w::ImageState::Missing && kind == PictureFallback::MediaBadge && !emoticon {
+        ui.label(w::text(fallback, text.0, text.1));
+        return None;
+    }
+    let (r, resp) = ui.allocate_exact_size(vec2(side, side), Sense::hover());
+    if emoticon {
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, ui.is_enabled(), fallback));
+    }
+    Some((r, resp))
 }
 
 fn paint_picture_fallback(
@@ -1600,6 +1606,41 @@ mod tests {
         });
         assert!(!out.shapes.is_empty());
         out.textures_delta.clear();
+    }
+
+    #[test]
+    fn w52_emoticon_slot_geometry_does_not_change_when_pixels_disappear() {
+        // Do not install a loader: these are synthetic image-state values,
+        // with no remote requests and no real chat transcript.
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        let label = ":synthetic_very_long_emoticon:";
+        for scale in [0.72, 1.0, 1.42, 1.5] {
+            let size: f32 = 22.0 * scale;
+            let side = (size * 1.35).round();
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(164.0 * scale, 320.0 * scale));
+            let mut positions = Vec::new();
+            for state in [w::ImageState::Loading, w::ImageState::Ready, w::ImageState::Missing] {
+                let mut measured = None;
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
+                        ui.label("合成中文 English");
+                        let (slot, _) = picture_slot(ui, &emoticon_url("synthetic_very_long_emoticon", side > 40.0),
+                            side, label, (size, Color32::WHITE), PictureFallback::MediaBadge, state).unwrap();
+                        if state != w::ImageState::Ready {
+                            paint_picture_fallback(ui, slot, label, size, Color32::WHITE, PictureFallback::MediaBadge);
+                        }
+                        let next = ui.label("👩‍👩‍👧‍👧 continuation").rect;
+                        assert!((slot.width() - side).abs() < 0.01 && (slot.height() - side).abs() < 0.01);
+                        measured = Some((slot, next));
+                    });
+                });
+                out.textures_delta.clear();
+                positions.push(measured.unwrap());
+            }
+            assert_eq!(positions, vec![positions[0]; 3]);
+        }
     }
 
     #[test]
