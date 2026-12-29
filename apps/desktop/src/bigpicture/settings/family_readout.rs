@@ -12,6 +12,7 @@ use super::{Row};
 const MAX_AGE: Duration = Duration::from_secs(120);
 const MAX_TITLES: usize = 16;
 const MANUAL_RETRY: Duration = Duration::from_secs(5);
+const MANUAL_RETRY_DEADLINE: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy)]
 pub(crate) struct FamilyReceiptStamp {
@@ -31,6 +32,22 @@ pub(super) struct FamilyReadout {
     last_refresh: Option<(SteamId, u64, FamilyReceiptStamp)>,
     // Reason only: never keep or expose the expired roster or copy data.
     expired_receipt: Option<(SteamId, u64)>,
+    retry: Option<ManualRetry>,
+}
+
+#[derive(Clone, Copy)]
+struct ManualRetry {
+    owner: SteamId,
+    epoch: u64,
+    requested: FamilyReceiptStamp,
+    timed_out: bool,
+}
+
+impl ManualRetry {
+    fn wait(&self, now: FamilyReceiptStamp) -> Option<Duration> {
+        if self.timed_out { return None; }
+        wait_left(self.requested, now, MANUAL_RETRY_DEADLINE)
+    }
 }
 
 struct Receipt {
@@ -122,9 +139,27 @@ impl FamilyReadout {
         self.receipt = None;
         self.last_refresh = None;
         self.expired_receipt = None;
+        self.retry = None;
+    }
+
+    fn update_retry(&mut self, state: &State, now: FamilyReceiptStamp) {
+        let Some(retry) = &mut self.retry else { return };
+        if active_account(state) != Some(retry.owner) || state.launch_epoch != retry.epoch {
+            self.retry = None;
+        } else if retry.wait(now).is_none() {
+            // Once timed out, a subsequent backward clock correction cannot
+            // resurrect the in-flight display or admit a late result.
+            retry.timed_out = true;
+        }
     }
 
     pub(super) fn manual_wait(&self, owner: SteamId, now: FamilyReceiptStamp) -> Option<Duration> {
+        if let Some(wait) = self.retry
+            .filter(|retry| retry.owner == owner)
+            .and_then(|retry| retry.wait(now))
+        {
+            return Some(wait);
+        }
         let (who, _, at) = self.last_refresh?;
         if who != owner { return None; }
         wait_left(at, now, MANUAL_RETRY)
@@ -133,14 +168,26 @@ impl FamilyReadout {
     /// Dispatch a real LoadFamily only for the same online, non-demo account.
     /// Passive redraws cannot flood a failed request; the user may retry sooner.
     pub(super) fn begin_refresh(&mut self, state: &State, now: FamilyReceiptStamp, manual: bool) -> bool {
+        self.update_retry(state, now);
         let Some(owner) = active_account(state) else { return false };
         let has_current = self.current(state, now).is_some();
-        if !manual && has_current { return false; }
+        if (!manual && has_current) || self.retry.is_some_and(|retry| !retry.timed_out) {
+            return false;
+        }
         let interval = if manual { MANUAL_RETRY } else { MAX_AGE };
         if self.last_refresh.is_some_and(|(who, epoch, at)| who == owner && epoch == state.launch_epoch
             && wait_left(at, now, interval).is_some()) {
             return false;
         }
+        let retry = manual && (state.family.as_ref().is_some_and(Result::is_err)
+            || self.expired_receipt == Some((owner, state.launch_epoch))
+            || self.retry.is_some_and(|retry| retry.timed_out));
+        // The Settings caller submits LoadFamily synchronously when this
+        // admission returns true. The command exposes no queue receipt or
+        // per-request ID; this describes a bounded wait for the readout only.
+        self.retry = retry.then_some(ManualRetry {
+            owner, epoch: state.launch_epoch, requested: now, timed_out: false,
+        });
         // While LoadFamily is in flight, the prior roster and its named or
         // counted copy activity are not the result of this refresh. This
         // retires only the settings readout, not the client's launch evidence.
@@ -156,6 +203,7 @@ impl FamilyReadout {
         &mut self, state: &State, event: &Event, received: Option<FamilyReceiptStamp>, now: FamilyReceiptStamp,
     ) {
         let me = active_account(state);
+        self.update_retry(state, now);
         // LaunchEpoch retires State.family even when the account and link
         // stay the same. A prior request must not throttle its replacement.
         if self.last_refresh.is_some_and(|(owner, epoch, _)| Some(owner) != me || epoch != state.launch_epoch) {
@@ -188,6 +236,18 @@ impl FamilyReadout {
         if let Event::Family { steam_id, result } = event
             && Some(*steam_id) == me
         {
+            if let Some(retry) = self.retry {
+                // Only a fresh, ordered reply for the current account/session
+                // can finish the wait. Ignore earlier, unstamped and late
+                // events; none can restore an earlier readout.
+                if retry.timed_out || !received.is_some_and(|stamp| {
+                    stamp.monotonic > retry.requested.monotonic && remaining(stamp, now).is_some()
+                }) {
+                    return;
+                }
+                self.retry = None;
+                self.expired_receipt = None;
+            }
             // New failures, missing stamps and unverified content must not
             // fall back to a previously valid receipt or disk cache.
             self.receipt = received
@@ -210,6 +270,16 @@ impl FamilyReadout {
     }
 
     pub(super) fn rows(&mut self, ctx: &egui::Context, state: &State, now: FamilyReceiptStamp) -> Vec<Row> {
+        self.update_retry(state, now);
+        if let Some(retry) = self.retry {
+            let status = if let Some(left) = retry.wait(now) {
+                ctx.request_repaint_after(left);
+                t!("Loading")
+            } else {
+                t!("request timed out")
+            };
+            return vec![info(t!("Family data"), status)];
+        }
         let occupancy_state = self.receipt.as_ref().and_then(|receipt| receipt.occupancy_scope.as_ref())
             .filter(|scope| family_guard_scope(state).as_ref() == Some(*scope))
             .map(|_| (state, ctx));
@@ -848,6 +918,52 @@ mod tests {
     }
 
     #[test]
+    fn w52_family_manual_retry_shows_loading_before_only_current_ordered_readout() {
+        let ctx = egui::Context::default();
+        let at = FamilyReceiptStamp::now();
+        let failed = advance(at, Duration::from_secs(1));
+        let requested = advance(at, MANUAL_RETRY);
+        let during = advance(requested, Duration::from_secs(1));
+        let done = advance(during, Duration::from_secs(1));
+        let mut state = State::default();
+        let mut page = FamilyReadout::default();
+        let read = |page: &mut FamilyReadout, state: &State, now| {
+            english(|| page.rows(&ctx, state, now))
+        };
+        let single = |value: &str| vec![("Family data".to_owned(), value.to_owned())];
+        let outcome = || Event::Family { steam_id: 7, result: Err("fixture failure".into()) };
+        let roster = |steam_id, title| Event::Family { steam_id, result: Ok(fixture(title, steam_id)) };
+
+        apply(&mut page, &mut state, login(7), None, at);
+        apply(&mut page, &mut state, Event::Link(Link::Online), None, at);
+        assert!(page.begin_refresh(&state, at, false));
+        apply(&mut page, &mut state, roster(7, "Old fixture"), Some(at), at);
+        assert!(read(&mut page, &state, at).iter().any(|(label, _)| label == "Old fixture"));
+        apply(&mut page, &mut state, outcome(), Some(failed), failed);
+        assert!(!page.begin_refresh(&state, failed, true));
+        assert_eq!(read(&mut page, &state, failed), single("Could not verify your Steam Family."));
+
+        assert!(page.begin_refresh(&state, requested, true));
+        assert_eq!(read(&mut page, &state, requested), single("Loading"));
+        for (event, stamp) in [
+            (outcome(), Some(failed)),
+            (roster(7, "Old fixture"), Some(at)),
+            (roster(7, "Tied timestamp"), Some(requested)),
+            (roster(7, "Unstamped fixture"), None),
+            (roster(8, "Other owner"), Some(during)),
+        ] {
+            apply(&mut page, &mut state, event, stamp, during);
+            assert_eq!(read(&mut page, &state, during), single("Loading"));
+            assert!(page.receipt.is_none());
+        }
+        apply(&mut page, &mut state, roster(7, "Current fixture"), Some(done), done);
+        let rows = read(&mut page, &state, done);
+        assert!(rows.iter().any(|(label, _)| label == "Current fixture"));
+        assert!(rows.iter().all(|(label, _)| label != "Old fixture" && label != "Unstamped fixture"));
+        assert!(page.retry.is_none());
+    }
+
+    #[test]
     fn w52_family_old_roster_cannot_reappear_after_viewer_leaves_or_deletes() {
         let ctx = egui::Context::default();
         let at = FamilyReceiptStamp::now();
@@ -919,6 +1035,38 @@ mod tests {
         assert!(!page.begin_refresh(&state, advance(woke, MAX_AGE), true));
         let rollback = FamilyReceiptStamp { monotonic: woke.monotonic + MANUAL_RETRY, wall: at.wall };
         assert_eq!(page.manual_wait(7, rollback), None);
+    }
+
+    #[test]
+    fn w52_family_manual_retry_retires_on_offline_or_epoch_change() {
+        let ctx = egui::Context::default();
+        let at = FamilyReceiptStamp::now();
+        let later = advance(at, Duration::from_secs(1));
+        for (event, status) in [
+            (Event::Link(Link::Offline), "Connect to Steam to manage your family."),
+            (Event::LaunchEpoch { owner: 7, epoch: 2 }, "Not verified for this session"),
+        ] {
+            let mut state = State::default();
+            let mut page = FamilyReadout::default();
+            apply(&mut page, &mut state, login(7), None, at);
+            apply(&mut page, &mut state, Event::Link(Link::Online), None, at);
+            apply(&mut page, &mut state, Event::LaunchEpoch { owner: 7, epoch: 1 }, None, at);
+            apply(&mut page, &mut state, Event::Family {
+                steam_id: 7, result: Err("fixture failure".into()),
+            }, Some(at), at);
+            assert!(page.begin_refresh(&state, at, true));
+            assert_eq!(english(|| page.rows(&ctx, &state, at)),
+                vec![("Family data".to_owned(), "Loading".to_owned())]);
+
+            // The page validates owner/link/epoch even before it observes
+            // the corresponding ordered transition notification.
+            state.apply(&event);
+            assert_eq!(english(|| page.rows(&ctx, &state, later)),
+                vec![("Family data".to_owned(), status.to_owned())]);
+            assert!(page.retry.is_none() && page.receipt.is_none());
+            page.observe(&state, &event, None, later);
+            assert!(page.manual_wait(7, later).is_none());
+        }
     }
 
     #[test]
@@ -1052,6 +1200,46 @@ mod tests {
         apply(&mut page, &mut state, login(8), None, later);
         apply(&mut page, &mut state, Event::Link(Link::Online), None, later);
         assert_eq!(read(&mut page, &state, later), single("Not verified for this session"));
+    }
+
+    #[test]
+    fn w52_family_manual_retry_deadline_is_sticky_and_accepts_a_new_retry() {
+        let ctx = egui::Context::default();
+        let at = FamilyReceiptStamp::now();
+        let requested = advance(at, MAX_AGE);
+        let before = advance(requested, MANUAL_RETRY_DEADLINE - Duration::from_secs(1));
+        let deadline = FamilyReceiptStamp { wall: requested.wall + MANUAL_RETRY_DEADLINE, ..before };
+        let mut state = State::default();
+        let mut page = FamilyReadout::default();
+        let read = |page: &mut FamilyReadout, state: &State, now| {
+            english(|| page.rows(&ctx, state, now))
+        };
+        let single = |value: &str| vec![("Family data".to_owned(), value.to_owned())];
+        let roster = || Event::Family { steam_id: 7, result: Ok(fixture("Old fixture", 7)) };
+
+        apply(&mut page, &mut state, login(7), None, at);
+        apply(&mut page, &mut state, Event::Link(Link::Online), None, at);
+        apply(&mut page, &mut state, roster(), Some(at), at);
+        assert_eq!(read(&mut page, &state, requested),
+            single("Family data expired. Refresh Steam Family to check again."));
+        assert!(page.begin_refresh(&state, requested, true));
+        assert_eq!(read(&mut page, &state, before), single("Loading"));
+        assert!(!page.begin_refresh(&state, before, true), "do not stack retries in this visit");
+        assert_eq!(page.manual_wait(7, before), Some(Duration::from_secs(1)));
+
+        apply(&mut page, &mut state, roster(), Some(deadline), deadline);
+        assert_eq!(read(&mut page, &state, deadline), single("request timed out"));
+        assert_eq!(read(&mut page, &state, before), single("request timed out"),
+            "a wall clock correction must not resurrect the loading phase");
+        assert!(page.receipt.is_none() && page.manual_wait(7, deadline).is_none());
+        assert!(page.begin_refresh(&state, deadline, true));
+        assert_eq!(read(&mut page, &state, deadline), single("Loading"));
+        let after = advance(deadline, Duration::from_secs(1));
+        apply(&mut page, &mut state, Event::Family {
+            steam_id: 7, result: Err("current failure".into()),
+        }, Some(after), after);
+        assert_eq!(read(&mut page, &state, after), single("Could not verify your Steam Family."));
+        assert!(page.retry.is_none() && page.receipt.is_none());
     }
 
     #[test]
