@@ -9888,12 +9888,13 @@ impl BigPicture {
                 dir = None;
             }
         }
-        let drawer_open = self.menu.is_some()
+        let other_drawer_open = self.menu.is_some()
             || self.quick_access.is_some()
-            || self.game_gear_menu.is_some()
-            || self.library_filter_drawer.is_some();
-        let mut overlay_blocks_bg = drawer_open || osk_active || conflict_open || activate_open || pin_open
+            || self.game_gear_menu.is_some();
+        let drawer_open = other_drawer_open || self.library_filter_drawer.is_some();
+        let other_cover_blocks_bg = other_drawer_open || osk_active || conflict_open || activate_open || pin_open
             || settings_dropdown_frame.blocks_background || reader_frame_covered;
+        let mut overlay_blocks_bg = other_cover_blocks_bg || self.library_filter_drawer.is_some();
         // A single viewer consumer arbitrates controller, pointer and wheel.
         // Never mutate the page index here or let old-page input open a shot.
         self.shot_step = None;
@@ -10071,7 +10072,10 @@ impl BigPicture {
             self.focus.suppress_drawer_pointer();
         }
         if overlay_blocks_bg {
-            content.disable();
+            let ordinary_library = steam_skin && !other_cover_blocks_bg
+                && self.library_filter_drawer.is_some() && !app.demo && !app.exiting
+                && !self.settings.ensure_accessibility_loaded().high_contrast;
+            self.disable_covered_launcher_body(&mut content, other_cover_blocks_bg, ordinary_library);
         } else if top_block_body || restoring_controller_parent {
             disable_top_level_ui(&mut content);
         } else if chat_back_frame && content.is_enabled() {
@@ -11876,6 +11880,27 @@ fn top_level_activation(press: Press) -> bool {
         | Press::Start | Press::ToggleOsk)
 }
 
+impl BigPicture {
+    // Library's own centered Steam sort/filter overlay paints the official
+    // 85% veil over the current page. Freeze its input as before, but don't
+    // pre-attenuate the same source in egui before the backdrop samples it.
+    // Keep the disabled-paint treatment for other, nested and legacy covers.
+    fn disable_covered_launcher_body(&self, ui: &mut Ui, other_cover: bool, ordinary_library: bool) {
+        if ordinary_library && !other_cover && self.active && self.is_steam_skin() && !self.in_game()
+            && ui.ctx().viewport_id() == egui::ViewportId::ROOT
+            && matches!(self.page(), Page::Tab(Tab::Library)) && self.library_filter_drawer.is_some()
+            && self.menu.is_none() && self.quick_access.is_none() && self.game_gear_menu.is_none()
+            && !self.pin_modal_open() && !self.cloud_conflict.is_open() && !self.activate_product.is_open()
+            && !self.launch_dialog && !self.guide_chord_sheet && self.shortcut_picker.is_none()
+            && !self.is_lock_screen_active() && !self.osk_open()
+        {
+            disable_top_level_ui(ui);
+        } else {
+            ui.disable();
+        }
+    }
+}
+
 fn disable_top_level_ui(ui: &mut Ui) {
     let opacity = ui.opacity();
     ui.disable();
@@ -12102,6 +12127,127 @@ fn w112_top_level_mt01_disabled_body_prevents_focus_and_pointer_activation() {
             focus.end(&[id], id);
         });
         result.textures_delta.clear();
+    }
+}
+
+#[test]
+fn w52_library_veil_keeps_the_live_disabled_source_color_without_extra_dim_on_reopen() {
+    use steam_ui::{library::LibraryFilterDrawerState, modal_backdrop_paint};
+    let ctx = egui::Context::default();
+    let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(420.0, 240.0));
+    let body = screen.shrink2(vec2(12.0, 24.0));
+    let card = Rect::from_min_size(pos2(22.0, 34.0), vec2(74.0, 106.0));
+    let sheet = Rect::from_center_size(body.center(), vec2(96.0, 108.0));
+    let source_ink = Color32::from_rgb(232, 124, 76);
+    let sheet_ink = Color32::from_rgb(61, 73, 89);
+    let saved = Id::new("w52-library-veil-saved-focus");
+    let other = Id::new("w52-library-veil-other-card");
+    let direct = Id::new("w52-library-veil-direct-click");
+    let mut bp = BigPicture { active: true, tab: Tab::Library, ..Default::default() };
+    bp.focus.current = Some(saved);
+    let dim = Color32::from_black_alpha(217);
+    let click = |pressed| egui::Event::PointerButton {
+        pos: card.center(), button: egui::PointerButton::Primary,
+        pressed, modifiers: egui::Modifiers::NONE,
+    };
+    let wheel = || egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, -80.0),
+        phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Unknown,
+        modifiers: egui::Modifiers::NONE,
+    };
+
+    // Same context, actual egui shapes and input. In particular do not
+    // simulate the old blanket disabled state in the Library owner's test.
+    // (drawer: none/sort/filter, other cover, ordinary, nested, legacy,
+    //   authored opacity, keep source opacity, real raw pointer/wheel events)
+    for (drawer, other_cover, ordinary, nested, legacy, fade, keep, events) in [
+        (0, false, true, false, false, 1.0, true, vec![]),
+        (1, false, true, false, false, 1.0, true, vec![egui::Event::PointerMoved(card.center()), click(true), wheel()]),
+        (1, false, true, false, false, 1.0, true, vec![click(false), wheel()]),
+        (1, false, true, false, false, 0.6, true, vec![]),
+        (2, false, true, false, false, 1.0, true, vec![click(true), wheel()]),
+        (2, true, true, false, false, 1.0, false, vec![click(false)]),
+        (2, false, true, true, false, 1.0, false, vec![]),
+        (2, false, false, false, false, 1.0, false, vec![]),
+        (2, false, true, false, true, 1.0, false, vec![]),
+        (2, false, true, false, false, 1.0, true, vec![]),
+        (0, false, true, false, false, 1.0, true, vec![]),
+        (1, false, true, false, false, 1.0, true, vec![]),
+        (0, false, true, false, false, 1.0, true, vec![]),
+    ] {
+        bp.library_filter_drawer = match drawer {
+            1 => Some(LibraryFilterDrawerState::sort_menu(0.0)),
+            2 => Some(LibraryFilterDrawerState::new(0.0)),
+            _ => None,
+        };
+        bp.launch_dialog = nested;
+        bp.skin.set_skin(if legacy {
+            steam_skin_switch::ActiveSkin::AuroraDefault
+        } else {
+            steam_skin_switch::ActiveSkin::SteamGameMode
+        });
+        let covered = drawer != 0 || other_cover;
+        let own_veil = drawer != 0 && !other_cover && !nested;
+        let want_marker = own_veil && ordinary && !legacy;
+        let mut source_alpha = 0;
+        let mut out = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(screen), events, ..Default::default()
+        }, |ui| {
+            ui.set_clip_rect(screen);
+            let mut content = paint::faded(ui, body, fade);
+            content.set_clip_rect(body);
+            let authored = content.opacity();
+            if covered {
+                // Even a pending controller confirm is retired; pointer
+                // geometry may paint but no focus response or click is live.
+                bp.focus.begin(ui, None, true);
+                bp.focus.pause_frame();
+                bp.disable_covered_launcher_body(&mut content, other_cover, ordinary);
+                assert!(!content.is_enabled());
+                let hit = bp.focus.item(&content, other, card, body, Place::Page);
+                assert!(!hit.activated && hit.response.is_none());
+                assert!(!bp.focus.controller_press_on(saved));
+                assert_eq!(bp.focus.current, Some(saved));
+                let direct = content.interact(card, direct, egui::Sense::click_and_drag());
+                assert!(!direct.clicked() && !direct.dragged() && !direct.hovered());
+            }
+            let expected = if keep { authored } else { authored * content.visuals().disabled_alpha() };
+            assert!((content.opacity() - expected).abs() < 0.001);
+            source_alpha = (255.0 * expected).round() as u8;
+            content.painter().rect_filled(card, 0.0, source_ink);
+            if own_veil {
+                let p = ui.painter().with_clip_rect(body);
+                if want_marker {
+                    modal_backdrop_paint::paint_dialog_backdrop(&p, body, 1.0, 1.0,
+                        |blur| Some(std::sync::Arc::new(blur)));
+                } else {
+                    modal_backdrop_paint::paint_power_backdrop(&p, body, 0.0, 1.0, |_| None);
+                }
+                p.rect_filled(sheet, 0.0, sheet_ink);
+            }
+        });
+        out.textures_delta.clear();
+        let mut order = Vec::new();
+        for entry in &out.shapes {
+            match &entry.shape {
+                egui::Shape::Rect(r) if r.rect == card => {
+                    assert!((i16::from(r.fill.a()) - i16::from(source_alpha)).abs() <= 1);
+                    if keep && fade == 1.0 { assert_eq!(r.fill, source_ink); }
+                    order.push(0);
+                }
+                egui::Shape::Callback(marker) if marker.rect == body => {
+                    let blur = marker.callback.downcast_ref::<modal_backdrop_paint::BackdropBlur>().unwrap();
+                    assert!((blur.sigma_points() - 3.0).abs() < 0.001);
+                    assert!(blur.kernel(1.0).unwrap().preserve_destination_alpha);
+                    order.push(1);
+                }
+                egui::Shape::Rect(r) if r.rect == body && r.fill == dim => order.push(2),
+                egui::Shape::Rect(r) if r.rect == sheet && r.fill == sheet_ink => order.push(3),
+                _ => (),
+            }
+        }
+        assert_eq!(order, if want_marker { vec![0, 1, 2, 3] }
+            else if own_veil { vec![0, 2, 3] } else { vec![0] });
     }
 }
 
