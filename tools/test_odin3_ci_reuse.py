@@ -94,6 +94,22 @@ def zipped(name, data):
     return buffer.getvalue()
 
 
+def synthetic_x64():
+    # Complete nonsecret runtime fields, not this machine's environment.
+    return {
+        "role": ci.X64_ROLE, "source": {"sha": "c" * 40, "tree": "b" * 40, "workflow": ci.FLOW},
+        "ImageOS": "ubuntu24", "ImageVersion": "20261129.29.1",
+        "RUNNER_OS": "Linux", "RUNNER_ARCH": "X64",
+        "RUSTFLAGS": "-C link-arg=-Wl,-z,nodelete", "RUSTUP_TOOLCHAIN": None,
+        "CARGO_PROFILE_RELEASE_LTO": "off", "CARGO_PROFILE_RELEASE_OPT_LEVEL": "2",
+        "CARGO_PROFILE_RELEASE_CODEGEN_UNITS": "16", "CARGO_PROFILE_DEV_DEBUG_ASSERTIONS": None,
+        "CARGO_PROFILE_TEST_DEBUG_ASSERTIONS": None,
+        "rustc": "rustc 1.101.0", "cargo": "cargo 1.101.0", "rustup": "x86_64-unknown-linux-gnu",
+        "packages": ["sample-dev 1.0 amd64 ii"], "cc": "cc synthetic 1", "ld": "ld synthetic 1",
+        "actions": {"actions/checkout@v7": "a" * 64},
+    }
+
+
 class LocalGitHub(ci.GitHub):
     """Data only: real archive-digest code via a local, synthetic stdout pipe."""
     def __init__(self):
@@ -128,6 +144,7 @@ class LocalGitHub(ci.GitHub):
                       GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_RUN_ID="120", SOURCE_ACTOR_ID="42",
                       SOURCE_INPUTS='{"virtual_displays":"false"}',
                       SOURCE_RUNTIME=ci.compact({r: hashlib.sha256(r.encode()).hexdigest() for r in ci.ROLES}),
+                      SOURCE_X64_COMPONENTS=ci.compact(ci.x64_components(synthetic_x64())),
                       SOURCE_ARTIFACTS=ci.compact({a["name"]: str(a["id"]) + ":" + a["digest"][7:] for a in self.archives}))
         self.manifest = ci.pack(self.c, self.e)
         add(999, ci.RECEIPT, zipped("provenance.json", ci.compact(self.manifest).encode()))
@@ -166,6 +183,7 @@ class Promotion(unittest.TestCase):
         p = self.source.lookup()
         self.assertEqual(p["run_id"], 120)
         self.assertEqual(p["runtime"], self.source.manifest["runtime"])
+        self.assertEqual(p["runtime_x64_components"], self.source.manifest["runtime_x64_components"])
         self.assertEqual(set(p["artifacts"]), set(ci.ARTIFACTS) | {ci.RECEIPT})
         for n in ci.ARTIFACTS:
             self.assertEqual(p["artifacts"][n], self.source.manifest["artifacts"][n])
@@ -273,10 +291,62 @@ class Promotion(unittest.TestCase):
             with patch.dict(src.manifest, edit), self.assertRaises(ci.Ineligible):
                 ci.verify_manifest(src.manifest, src.c, src.r, archives)
         original = src.manifest["runtime"]
-        ci.same_runtime(original, original.copy())
+        components = src.manifest["runtime_x64_components"]
+        ci.same_runtime(original, original.copy(), components, components.copy())
         for replacement in ({}, dict(original, **{ci.ROLES[0]:"b"*64}), dict(original, unexpected="f"*64)):
             with self.assertRaises(ci.Ineligible):
-                ci.same_runtime(original, replacement)
+                ci.same_runtime(original, replacement, components, components)
+        for malformed in (None, {}, dict(components, unknown="a"*64), dict(components, source="invalid")):
+            with patch.dict(src.manifest, runtime_x64_components=malformed), self.assertRaises(ci.Ineligible):
+                ci.verify_manifest(src.manifest, src.c, src.r, archives)
+            with self.assertRaises(ci.Ineligible):
+                ci.same_runtime(original, original, components, malformed)
+        with patch.dict(src.e, SOURCE_X64_COMPONENTS="{}"), self.assertRaises(ci.Ineligible):
+            ci.pack(src.c, src.e)
+
+    def test_x64_component_differences_are_classified_and_never_reuse(self):
+        data = synthetic_x64()
+        hashes = {r: ci.digest(r.encode()) for r in ci.ROLES}
+        hashes[ci.X64_ROLE] = ci.digest(ci.compact(data).encode())
+        components = ci.x64_components(data)
+        ci.same_runtime(hashes, hashes.copy(), components, ci.x64_components(copy.deepcopy(data)))
+        for key, changed, expected in [
+            ("source", dict(data["source"], tree="e" * 40), "source"),
+            ("ImageVersion", "20261130.1", "runner"),
+            ("RUSTFLAGS", "synthetic-private-marker", "config"),
+            ("rustup", "aarch64-unknown-linux-gnu", "rust_toolchain"),
+            ("rustc", "rustc synthetic changed", "rust_toolchain"),
+            ("packages", ["sample-dev 2.0 amd64 ii"], "packages"),
+            ("cc", "cc synthetic 2", "native_tools"),
+            ("actions", {"actions/checkout@v7": "b" * 64}, "actions"),
+        ]:
+            with self.subTest(key=key):
+                new = dict(data, **{key: changed})
+                new_components = ci.x64_components(new)
+                new_hashes = dict(hashes, **{ci.X64_ROLE: ci.digest(ci.compact(new).encode())})
+                self.assertNotEqual(hashes, new_hashes)
+                self.assertEqual([n for n in components if components[n] != new_components[n]], [expected])
+                with self.assertRaisesRegex(ci.Ineligible, "roles=steamclient-linux-x64; x64 components=" + expected) as error:
+                    ci.same_runtime(hashes, new_hashes, components, new_components)
+                self.assertNotIn("synthetic-private-marker", str(error.exception))
+                self.assertNotIn(new_hashes[ci.X64_ROLE], str(error.exception))
+        # Diagnostic equality cannot override the complete original digest.
+        with self.assertRaisesRegex(ci.Ineligible, "x64 components=unresolved"):
+            ci.same_runtime(hashes, dict(hashes, **{ci.X64_ROLE: "f"*64}), components, components)
+        # Sidecar disagreement cannot trust a claimed matching aggregate either.
+        with self.assertRaises(ci.Ineligible):
+            ci.same_runtime(hashes, hashes, components, dict(components, config="e"*64))
+        with self.assertRaises(ci.Ineligible):
+            ci.x64_components(dict(data, omitted_future_field="unknown"))
+
+    def test_x64_runtime_output_keeps_original_aggregate(self):
+        data = synthetic_x64()
+        with patch.dict(os.environ, GITHUB_EVENT_NAME="push"), patch.object(ci, "runtime", return_value=data), patch.object(ci, "output") as out:
+            ci.main(["runtime", ci.X64_ROLE])
+        self.assertEqual(out.call_args_list, [
+            unittest.mock.call("x64_components", ci.compact(ci.x64_components(data))),
+            unittest.mock.call("identity", ci.digest(ci.compact(data).encode())),
+        ])
 
     def test_workflow_keeps_full_fallback_and_matching_nonbuilding_probes(self):
         t = self.source.workflow
@@ -292,6 +362,43 @@ class Promotion(unittest.TestCase):
             self.assertIn("needs.promotion-decision.outputs.reuse != 'true'",ci.section(t,r))
 
 
+    def test_x64_producer_probe_measure_same_actual_build_inputs(self):
+        t = self.source.workflow
+        producer = ci.section(t, ci.X64_ROLE)
+        probe = ci.section(t, "promotion-probe-" + ci.X64_ROLE)
+        def environment(body):
+            return body.split("    env:\n", 1)[1].split("    outputs:\n", 1)[0]
+        self.assertEqual(environment(producer), environment(probe))
+        self.assertIn('RUSTFLAGS: "-C link-arg=-Wl,-z,nodelete"', environment(producer))
+        def before_capture(body):
+            return body.split("    steps:\n", 1)[1].split("      - name:", 2)[:2]
+        self.assertEqual(before_capture(producer), before_capture(probe))
+        self.assertIn("runs-on: ubuntu-24.04", producer)
+        self.assertIn("runs-on: ubuntu-24.04", probe)
+        build = producer.split("      - name: Build odin-standalone Linux x86_64 steamclient.so\n", 1)[1].split("      - ", 1)[0]
+        self.assertNotIn("RUSTFLAGS:", build)  # actual build inherits measured job env
+        self.assertIn("cargo build --release --locked --lib -p steamclient --no-default-features --features odin-standalone", build)
+        self.assertIn("SOURCE_X64_COMPONENTS:", ci.section(t, "promotion-record"))
+        self.assertIn("CURRENT_X64_COMPONENTS:", ci.section(t, "promotion-decision"))
+        for body in (producer, probe):
+            self.assertIn("outputs.x64_components", body)
+            self.assertIn("tools/odin3_ci_reuse.py runtime steamclient-linux-x64", body)
+
+    def test_x64_mismatch_decision_never_enables_reuse_or_contacts_api(self):
+        src = self.source
+        proof = src.lookup()
+        current = dict(proof["runtime"], **{ci.X64_ROLE: "f"*64})
+        components = dict(proof["runtime_x64_components"], packages="e"*64)
+        e = {"SOURCE_PROOF": ci.compact(proof), "CURRENT_RUNTIME": ci.compact(current),
+             "CURRENT_X64_COMPONENTS": ci.compact(components),
+             "GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/" + ci.MAIN}
+        with patch.dict(os.environ, e), patch.object(ci, "local_context", return_value=src.c), \
+             patch.object(ci, "GitHub") as remote, patch.object(ci, "output") as out:
+            with self.assertRaisesRegex(ci.Ineligible, "x64 components=packages"):
+                ci.main(["decide"])
+            remote.assert_not_called()
+            out.assert_not_called()
+
     def test_mainline_receipt_links_original_ids_without_new_artifacts(self):
         from unittest.mock import mock_open
         src = self.source
@@ -301,6 +408,7 @@ class Promotion(unittest.TestCase):
             def now(cls, tz=None):
                 return src.now
         expected_env = {"SOURCE_PROOF": ci.compact(proof), "CURRENT_RUNTIME": ci.compact(proof["runtime"]),
+                        "CURRENT_X64_COMPONENTS": ci.compact(proof["runtime_x64_components"]),
                         "GITHUB_EVENT_NAME":"push", "GITHUB_REF":"refs/heads/"+ci.MAIN, "GITHUB_STEP_SUMMARY":"unused", "GITHUB_RUN_ID":"222"}
         writer = mock_open()
         with patch.dict(os.environ, expected_env), patch.object(ci,"local_context",return_value=src.c), \

@@ -172,8 +172,10 @@ jobs:
       CARGO_PROFILE_RELEASE_LTO: "off"
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
       CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
+      RUSTFLAGS: "-C link-arg=-Wl,-z,nodelete"
     outputs:
       identity: ${{ steps.producer.outputs.identity }}
+      x64_components: ${{ steps.producer.outputs.x64_components }}
       qa1: ${{ steps.qa1.outputs.artifact-id }}:${{ steps.qa1.outputs.artifact-digest }}
     steps:
       - uses: actions/checkout@v7
@@ -192,8 +194,6 @@ jobs:
           cache-on-failure: true
           key: steamclient-linux-x64
       - name: Build odin-standalone Linux x86_64 steamclient.so
-        env:
-          RUSTFLAGS: "-C link-arg=-Wl,-z,nodelete"
         run: cargo build --release --locked --lib -p steamclient --no-default-features --features odin-standalone
       - name: Verify Linux x86_64 ELF headers, exports, and stage steamclient.so
         run: |
@@ -990,8 +990,10 @@ jobs:
       CARGO_PROFILE_RELEASE_LTO: "off"
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
       CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
+      RUSTFLAGS: "-C link-arg=-Wl,-z,nodelete"
     outputs:
       identity: ${{ steps.probe.outputs.identity }}
+      x64_components: ${{ steps.probe.outputs.x64_components }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -1120,6 +1122,7 @@ jobs:
           SOURCE_PROOF: ${{ needs.promotion-source.outputs.proof }}
           CURRENT_RUNTIME: >-
             {"steamclient-guest":"${{ needs.promotion-probe-steamclient-guest.outputs.identity }}","steamclient-linux-x64":"${{ needs.promotion-probe-steamclient-linux-x64.outputs.identity }}","linux-arm64":"${{ needs.promotion-probe-linux-arm64.outputs.identity }}","linux-arm64-tests":"${{ needs.promotion-probe-linux-arm64-tests.outputs.identity }}"}
+          CURRENT_X64_COMPONENTS: ${{ needs.promotion-probe-steamclient-linux-x64.outputs.x64_components }}
         run: python3 -I -B tools/odin3_ci_reuse.py decide
 
   promotion-record:
@@ -1145,6 +1148,7 @@ jobs:
           SOURCE_INPUTS: ${{ toJSON(github.event.inputs) }}
           SOURCE_RUNTIME: >-
             {"steamclient-guest":"${{ needs.steamclient-guest.outputs.identity }}","steamclient-linux-x64":"${{ needs.steamclient-linux-x64.outputs.identity }}","linux-arm64":"${{ needs.linux-arm64.outputs.identity }}","linux-arm64-tests":"${{ needs.linux-arm64-tests.outputs.identity }}"}
+          SOURCE_X64_COMPONENTS: ${{ needs.steamclient-linux-x64.outputs.x64_components }}
           SOURCE_ARTIFACTS: >-
             {"odin3-steamclient-guest":"${{ needs.steamclient-guest.outputs.qa0 }}","odin3-steamclient-linux-x64":"${{ needs.steamclient-linux-x64.outputs.qa1 }}","Aurora-Linux-aarch64":"${{ needs.linux-arm64.outputs.qa2 }}","Odin3-Decky-Host-Check":"${{ needs.linux-arm64.outputs.qa3 }}","Odin3-Play-Scope":"${{ needs.linux-arm64.outputs.qa4 }}"}
         run: python3 -I -B tools/odin3_ci_reuse.py record
