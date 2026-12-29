@@ -1891,6 +1891,150 @@ pub(super) struct NativeQamWindowScope {
     launch_epoch: u64,
     wake: u64,
     viewport: egui::ViewportId,
+    game: Option<ManagedHudSession>,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum NativeQamBinding {
+    Stock,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    Backlight(u64, super::system::Backlight),
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    Output(u64, super::system::Output),
+    #[cfg(test)]
+    Device(u64),
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Debug, PartialEq)]
+struct NativeQamBookmark {
+    id: Id,
+    binding: NativeQamBinding,
+    // Relative position within the space where this whole row is visible.
+    // Never persist pixels, old render geometry, a gesture, or an edit.
+    position: f32,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct NativeQamNavigation {
+    tab: SteamRailTab,
+    row: Option<(ManagedHudSession, NativeQamBookmark)>,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+struct NativeQamRecall {
+    tab: SteamRailTab,
+    game: ManagedHudSession,
+    bookmark: NativeQamBookmark,
+    staged: bool,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum NativeQamPlacement {
+    Focus(Id),
+    Scroll(f32),
+    Default,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl NativeQamRecall {
+    fn placement(&self, section: &mut SectionState, ctx: &egui::Context,
+        binding: Option<&NativeQamBinding>, clip: Rect, viewport: Rect, height: f32,
+    ) -> NativeQamPlacement {
+        let id = self.bookmark.id;
+        // Look up the logical target in this pass without changing what the
+        // renderer has focused or attempting to activate it.
+        let previous = section.focus.current.replace(id);
+        let visible = section.focus.reader_visible_focus(ctx) == Some(id);
+        let recorded = section.focus.focused();
+        section.focus.current = previous;
+        let Some((row, Place::Page)) = recorded else { return NativeQamPlacement::Default };
+        let Some(target) = binding.and_then(|binding|
+            self.bookmark.target(binding, row, clip, viewport, height, section.scroll.pos))
+        else { return NativeQamPlacement::Default };
+        let same_position = (target - section.scroll.pos).abs() <= 0.25;
+        if visible && same_position {
+            NativeQamPlacement::Focus(id)
+        } else if !self.staged && !same_position {
+            NativeQamPlacement::Scroll(target)
+        } else {
+            NativeQamPlacement::Default
+        }
+    }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn native_qam_stock_row(tab: SteamRailTab, id: Id) -> bool {
+    let stock: &[&str] = match tab {
+        SteamRailTab::Settings => &["night-mode", "auto-scale-ui"],
+        SteamRailTab::Performance => &[
+            "perf-profile-overlay", "perf-profile-fps-limit", "perf-profile-fps-disabled",
+            "perf-profile-tearing", "perf-profile-half-rate-shading", "perf-profile-refresh",
+            "perf-profile-integer-filter", "perf-profile-scaling", "perf-profile-sharpness",
+            "perf-launcher-hud",
+        ],
+        _ => &[],
+    };
+    stock.iter().any(|key| qa_id(key) == id)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn native_qam_row_binding(tab: SteamRailTab, id: Id, bp: &BigPicture) -> Option<NativeQamBinding> {
+    if tab == SteamRailTab::Settings {
+        let system = &bp.sys_status;
+        let controls = &system.controls;
+        if id == qa_id("brightness") {
+            if controls.pending_light { return None; }
+            let (generation, endpoint) = super::system::display_ergonomics::handheld_backlight_endpoint(system)?;
+            return (generation != 0).then_some(NativeQamBinding::Backlight(generation, endpoint));
+        }
+        if id == qa_id("volume") {
+            controls.qam_output_levels()?;
+            let generation = controls.qam_output_generation();
+            let endpoint = controls.qam_audio_endpoint()?;
+            let output = controls.current.as_ref().filter(|output| &output.target == endpoint)?;
+            return (generation != 0).then(|| NativeQamBinding::Output(generation, output.clone()));
+        }
+    }
+    native_qam_stock_row(tab, id).then_some(NativeQamBinding::Stock)
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl NativeQamBookmark {
+    fn capture(id: Id, binding: NativeQamBinding, row: Rect, clip: Rect) -> Option<Self> {
+        if !row.is_finite() || !row.is_positive() || !clip.is_finite() || !clip.contains_rect(row) {
+            return None;
+        }
+        let free = clip.height() - row.height();
+        let position = if free > 0.0 {
+            ((row.top() - clip.top()) / free).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        Some(Self { id, binding, position })
+    }
+
+    fn target(&self, binding: &NativeQamBinding, row: Rect, clip: Rect, view: Rect,
+        height: f32, scroll: f32) -> Option<f32>
+    {
+        if binding != &self.binding || !row.is_finite() || !row.is_positive()
+            || !clip.is_finite() || !clip.is_positive() || !view.is_finite() || !view.contains_rect(clip)
+            || !height.is_finite() || height <= 0.0 || !scroll.is_finite() || scroll < 0.0
+            || !self.position.is_finite() || !(0.0..=1.0).contains(&self.position)
+            || row.left() < clip.left() || row.right() > clip.right()
+        {
+            return None;
+        }
+        let free = clip.height() - row.height();
+        if free < 0.0 { return None; }
+        let row_top = row.top() - clip.top() + scroll;
+        let min = (row.bottom() - clip.bottom() + scroll).max(0.0);
+        let max = row_top.min((height - view.height()).max(0.0));
+        (min <= max).then(|| (row_top - self.position * free).clamp(min, max))
+    }
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -1903,29 +2047,41 @@ impl NativeQamWindowScope {
             && state.phase == client::state::Phase::LoggedIn && state.steam_id != 0
             && state.launch_epoch != 0 && login != 0)
             .then_some(Self { owner: state.steam_id, login, launch_epoch: state.launch_epoch,
-                wake: current_wake_epoch(), viewport: ctx.viewport_id() })
+                wake: current_wake_epoch(), viewport: ctx.viewport_id(),
+                game: ManagedHudSession::current(app, app.bigpicture.playback) })
     }
 
     fn key(ctx: &egui::Context) -> Id {
-        Id::new("aurora.native-qam.last-tab").with(ctx.viewport_id())
+        Id::new("aurora.native-qam.navigation").with(ctx.viewport_id())
     }
 
-    pub(super) fn recall(ctx: &egui::Context, current: Option<Self>) -> Option<SteamRailTab> {
-        // The key is local to the ROOT window's egui context, not any warm
-        // native drawer context. A new window has no old tab memory.
+    pub(super) fn retire(ctx: &egui::Context, current: Option<Self>) {
+        // The closed-drawer path compares only the copyable scope. It does
+        // not clone the last row or ask a provider about the device.
         let key = Self::key(ctx);
         ctx.data_mut(|data| {
-            let last = data.get_temp::<(Self, SteamRailTab)>(key)?;
-            if current == Some(last.0) { Some(last.1) } else {
-                data.remove::<(Self, SteamRailTab)>(key);
-                None
+            let scope = key.with("scope");
+            if data.get_temp::<Self>(scope).is_some_and(|last| Some(last) != current) {
+                data.remove::<Self>(scope);
+                data.remove::<NativeQamNavigation>(key);
             }
-        })
+        });
     }
 
-    pub(super) fn remember(self, ctx: &egui::Context, tab: SteamRailTab) {
+    pub(super) fn recall(ctx: &egui::Context, current: Option<Self>) -> Option<NativeQamNavigation> {
+        // ROOT owns this in-memory hint. It cannot transfer to the warm
+        // native drawer context or to another root window.
+        Self::retire(ctx, current);
+        ctx.data(|data| data.get_temp::<NativeQamNavigation>(Self::key(ctx)))
+    }
+
+    pub(super) fn remember(self, ctx: &egui::Context, mut nav: NativeQamNavigation) {
+        nav.row = nav.row.filter(|(game, _)| self.game == Some(*game));
         let key = Self::key(ctx);
-        ctx.data_mut(|data| data.insert_temp(key, (self, tab)));
+        ctx.data_mut(|data| {
+            data.insert_temp(key.with("scope"), self);
+            data.insert_temp(key, nav);
+        });
     }
 }
 
@@ -1977,10 +2133,10 @@ fn w38_native_qam_remembers_only_the_rail_tab_in_the_current_root_window() {
     let root = egui::Context::default();
     let other_window = egui::Context::default();
     let scope = NativeQamWindowScope {
-        owner: 7, login: 3, launch_epoch: 8, wake: 1, viewport: egui::ViewportId::ROOT,
+        owner: 7, login: 3, launch_epoch: 8, wake: 1, viewport: egui::ViewportId::ROOT, game: None,
     };
-    scope.remember(&root, SteamRailTab::Help);
-    assert_eq!(NativeQamWindowScope::recall(&root, Some(scope)), Some(SteamRailTab::Help));
+    scope.remember(&root, NativeQamNavigation { tab: SteamRailTab::Help, row: None });
+    assert_eq!(NativeQamWindowScope::recall(&root, Some(scope)).map(|nav| nav.tab), Some(SteamRailTab::Help));
     assert_eq!(NativeQamWindowScope::recall(&other_window, Some(scope)), None);
     let mut fresh = QuickAccess::new(1.0, Section::System);
     fresh.steam_mode = true;
@@ -1990,6 +2146,158 @@ fn w38_native_qam_remembers_only_the_rail_tab_in_the_current_root_window() {
     assert_eq!(fresh.help_state.scroll.pos, 0.0);
     assert_eq!(NativeQamWindowScope::recall(&root, Some(NativeQamWindowScope { login: 4, ..scope })), None);
     assert_eq!(NativeQamWindowScope::recall(&root, Some(scope)), None);
+}
+
+#[cfg(test)]
+fn w52_qam_recall_game() -> ManagedHudSession {
+    ManagedHudSession { owner: 7, launch_epoch: 8, login: 3, app: 42,
+        playing_revision: 4, game_instance: 5, wake: 1 }
+}
+
+#[test]
+fn w52_native_qam_recall_is_ephemeral_and_retires_on_scope_change() {
+    let root = egui::Context::default();
+    let other = egui::Context::default();
+    let game = w52_qam_recall_game();
+    let scope = NativeQamWindowScope {
+        owner: game.owner, login: game.login, launch_epoch: game.launch_epoch, wake: game.wake,
+        viewport: egui::ViewportId::ROOT, game: Some(game),
+    };
+    let nav = NativeQamNavigation { tab: SteamRailTab::Settings,
+        row: Some((game, NativeQamBookmark { id: qa_id("volume"),
+            binding: NativeQamBinding::Device(71), position: 0.4 })) };
+    for stale in [
+        NativeQamWindowScope { owner: 9, ..scope },
+        NativeQamWindowScope { login: 9, ..scope },
+        NativeQamWindowScope { launch_epoch: 9, ..scope },
+        NativeQamWindowScope { wake: 9, ..scope },
+        NativeQamWindowScope { viewport: egui::ViewportId::from_hash_of("other"), ..scope },
+        NativeQamWindowScope { game: None, ..scope },
+        NativeQamWindowScope { game: Some(ManagedHudSession { app: 43, ..game }), ..scope },
+        NativeQamWindowScope { game: Some(ManagedHudSession { playing_revision: 9, ..game }), ..scope },
+        NativeQamWindowScope { game: Some(ManagedHudSession { game_instance: 9, ..game }), ..scope },
+    ] {
+        scope.remember(&root, nav.clone());
+        assert_eq!(NativeQamWindowScope::recall(&root, Some(scope)), Some(nav.clone()));
+        assert_eq!(NativeQamWindowScope::recall(&other, Some(scope)), None);
+        NativeQamWindowScope::retire(&root, Some(stale));
+        assert_eq!(NativeQamWindowScope::recall(&root, Some(scope)), None);
+    }
+    NativeQamWindowScope { game: None, ..scope }.remember(&root, nav);
+    assert!(NativeQamWindowScope::recall(&root, Some(NativeQamWindowScope { game: None, ..scope }))
+        .unwrap().row.is_none());
+}
+
+#[test]
+fn w52_native_qam_recall_places_only_live_registered_rows_at_100_to_150_percent() {
+    let id = qa_id("perf-profile-overlay");
+    let other = qa_id("perf-profile-reset");
+    let tab = SteamRailTab::Performance;
+    assert!(native_qam_stock_row(tab, id));
+    for excluded in [other, qa_id("perf-profile-per-game"), qa_id("perf-manual-gpu-takeover"),
+        qa_id("perf-battery"), qa_id("perf-diagnostics"), qa_id("system-output")]
+    {
+        assert!(!native_qam_stock_row(tab, excluded));
+    }
+    assert!(!native_qam_stock_row(SteamRailTab::Settings, id));
+    for scale in [1.0, 1.1, 1.25, 1.4, 1.5] {
+        let ctx = egui::Context::default();
+        let view = Rect::from_min_size(pos2(0.0, 20.0), vec2(200.0 * scale, 180.0 * scale));
+        let height = 700.0 * scale;
+        let rect = Rect::from_min_size(pos2(10.0, view.top() + 360.0 * scale),
+            vec2(100.0 * scale, 30.0 * scale));
+        let device = NativeQamBinding::Device(7);
+        let wrong_device = NativeQamBinding::Device(8);
+        let old = rect.translate(vec2(0.0, -300.0 * scale));
+        let bookmark = NativeQamBookmark::capture(id, device.clone(), old, view).unwrap();
+        let mut recall = NativeQamRecall { tab, game: w52_qam_recall_game(), bookmark, staged: false };
+        let mut section = SectionState::default();
+        for (registered, duplicate, binding, want_focus) in [
+            (true, false, Some(&device), false),
+            (true, false, Some(&device), true),
+            (true, false, Some(&wrong_device), false),
+            (true, true, Some(&device), false),
+            (false, false, Some(&device), false),
+        ] {
+            let mut output = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 800.0))),
+                ..Default::default()
+            }, |ui| {
+                section.focus.begin_drawer(ui, None, false, |_| false, false);
+                section.focus.retire_drawer_pointer_for_repaint();
+                let row = rect.translate(vec2(0.0, -section.scroll.pos));
+                if registered {
+                    let hit = section.focus.item(ui, id, row, view, Place::Page);
+                    assert!(!hit.activated && hit.response.is_none());
+                }
+                if duplicate {
+                    section.focus.item(ui, id, row, view, Place::Page);
+                }
+                let original = section.focus.current;
+                let placement = recall.placement(&mut section, ui.ctx(), binding, view, view, height);
+                assert_eq!(section.focus.current, original, "probe does not publish focus");
+                if !recall.staged {
+                    let NativeQamPlacement::Scroll(target) = placement else { panic!("requires current geometry") };
+                    assert!((target - 300.0 * scale).abs() <= 0.25);
+                    section.scroll.pos = target;
+                    section.scroll.target = target;
+                    recall.staged = true;
+                } else if want_focus {
+                    assert_eq!(placement, NativeQamPlacement::Focus(id));
+                } else {
+                    assert_eq!(placement, NativeQamPlacement::Default);
+                }
+            });
+            output.textures_delta.clear(); // Layout/input fixture has no texture renderer.
+        }
+        let too_short = Rect::from_min_size(view.min, vec2(view.width(), 8.0));
+        assert_eq!(recall.bookmark.target(&device, old, too_short, view, height, 0.0), None);
+    }
+}
+
+#[test]
+fn w52_native_qam_recall_toggle_reversal_retires_pending_confirm_and_old_release() {
+    let mut drawer = QuickAccess::new(1.0, Section::System);
+    drawer.steam_mode = true;
+    assert!(drawer.native_recall.is_none() && drawer.pending_sound.is_none());
+    let game = w52_qam_recall_game();
+    let nav = NativeQamNavigation { tab: SteamRailTab::Performance,
+        row: Some((game, NativeQamBookmark { id: qa_id("perf-profile-overlay"),
+            binding: NativeQamBinding::Stock, position: 0.4 })) };
+    for step in 0..3 {
+        let t = 2.0 + f64::from(step);
+        let previous = drawer.instance;
+        drawer.sections[Section::System.index()].scroll.pos = 99.0;
+        drawer.close(t);
+        drawer.reopening_input = false; // a neutral paint has already settled
+        assert!(drawer.reverse_native_close(t + 0.05, Some(nav.clone())));
+        assert_ne!(drawer.instance, previous);
+        assert_eq!(drawer.active_steam_tab(), SteamRailTab::Performance);
+        assert_eq!(drawer.sections[Section::System.index()].scroll.pos, 0.0);
+        assert!(matches!(drawer.pending_sound, Some(Cue::Confirm)));
+        drawer.input(&[(Press::A, false), (Press::Move(Dir::Down), false)], t + 0.06);
+        assert!(!drawer.pending.press && drawer.pending.dir.is_none());
+        let ctx = egui::Context::default();
+        let p = pos2(30.0, 30.0);
+        for pressed in [true, false] {
+            let mut out = ctx.run_ui(egui::RawInput {
+                events: vec![egui::Event::PointerButton { pos: p,
+                    button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::default() }],
+                ..Default::default()
+            }, |ui| {
+                assert!(drawer.fence_reopen_paint(ui.ctx()));
+                let mut focus = Focus::default();
+                focus.begin_drawer(ui, None, false, |_| false, false);
+                focus.suppress_drawer_pointer();
+                let rect = Rect::from_min_size(pos2(10.0, 10.0), vec2(80.0, 80.0));
+                let hit = focus.item(ui, qa_id("perf-profile-overlay"), rect, rect, Place::Page);
+                assert!(!hit.activated && hit.response.is_none());
+            });
+            out.textures_delta.clear();
+        }
+        assert!(drawer.reopening_input);
+        assert!(!drawer.pending.press);
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2436,6 +2744,8 @@ pub struct QuickAccess {
     slide: DrawerOpen,
     closing: Option<f64>,
     reopening_input: bool,
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    native_recall: Option<NativeQamRecall>,
     pending: PendingInput,
     // Block the return frame, including pointer clicks on the underlying list.
     protect_decky: bool,
@@ -2563,6 +2873,8 @@ impl QuickAccess {
             slide: DrawerOpen::new(now),
             closing: None,
             reopening_input: false,
+            #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+            native_recall: None,
             pending: PendingInput::default(),
             protect_decky: false,
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -2634,6 +2946,7 @@ impl QuickAccess {
     pub fn close(&mut self, now: f64) {
         #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
         {
+            self.native_recall = None;
             self.steam_recording.manual.clear_input();
             self.steam_recording.replay.retire_presentation();
             self.steam_recording.replay_notice = None;
@@ -3047,6 +3360,32 @@ impl QuickAccess {
         }
     }
 
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    pub(super) fn restore_native_navigation(&mut self, nav: NativeQamNavigation) {
+        if !self.steam_mode || !self.steam_rail_tabs().contains(&nav.tab) { return; }
+        self.restore_native_tab(nav.tab);
+        if let Some((game, bookmark)) = nav.row {
+            self.native_recall = Some(NativeQamRecall { tab: nav.tab, game, bookmark, staged: false });
+            self.reopening_input = true;
+        }
+    }
+
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    pub(super) fn reverse_native_close(&mut self, now: f64, navigation: Option<NativeQamNavigation>) -> bool {
+        let Some(closed_at) = self.closing else { return false };
+        if self.reopening_input { return false; }
+        // A reversal preserves only the slide and its normal open cue. Never
+        // reuse the retiring drawer's submenu, pointer capture, or authority.
+        let mut fresh = Self::new(now, Section::System);
+        fresh.steam_mode = true;
+        fresh.slide = self.slide.reverse_close(now, closed_at, OPEN_SECS);
+        if let Some(nav) = navigation { fresh.restore_native_navigation(nav); }
+        fresh.reopening_input = true;
+        fresh.pending_sound = Some(Cue::Confirm);
+        *self = fresh;
+        true
+    }
+
     fn apply_steam_rail_selection(&mut self, action: SteamRailActivation) -> bool {
         let tab = action.tab;
         let changed = self.active_steam_tab() != tab || self.active_focus().current != Some(tab.tab_id());
@@ -3319,6 +3658,15 @@ impl QuickAccess {
     }
 
     pub fn input(&mut self, presses: &[(Press, bool)], now: f64) {
+        #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+        if self.native_recall.is_some() {
+            // Odin delivers edges one at a time, including old confirm and
+            // directional repeats. Only a fresh dismiss can cross this fence.
+            if presses.iter().any(|&(press, _)| matches!(press, Press::QuickAccess | Press::B)) {
+                self.close(now);
+            }
+            return;
+        }
         if self.reopening_input {
             return;
         }
@@ -4670,7 +5018,7 @@ impl NativeQamPaintScope {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) struct NativeQamPaint {
     scope: NativeQamPaintScope,
     pub(super) picture_scale: f32,
@@ -4679,10 +5027,12 @@ pub(super) struct NativeQamPaint {
     body: Rect,
     footer: Rect,
     readback: bool,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    navigation: Option<NativeQamNavigation>,
 }
 
 impl NativeQamPaint {
-    pub(super) fn footer_for(self, ctx: &egui::Context) -> Option<(Rect, f32)> {
+    pub(super) fn footer_for(&self, ctx: &egui::Context) -> Option<(Rect, f32)> {
         // Animation may still need the shared footer even after the drawer
         // has begun closing. Never carry this geometry into another pass.
         (self.scope.viewport == ctx.viewport_id() && self.scope.pass == ctx.cumulative_pass_nr())
@@ -4690,11 +5040,11 @@ impl NativeQamPaint {
     }
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    pub(super) fn visible_tab(self, ctx: &egui::Context, bp: &BigPicture) -> Option<SteamRailTab> {
-        self.can_publish(ctx, bp).then_some(self.scope.tab)
+    pub(super) fn visible_navigation(&self, ctx: &egui::Context, bp: &BigPicture) -> Option<NativeQamNavigation> {
+        self.can_publish(ctx, bp).then(|| self.navigation.clone()).flatten()
     }
 
-    pub(super) fn can_publish(self, ctx: &egui::Context, bp: &BigPicture) -> bool {
+    pub(super) fn can_publish(&self, ctx: &egui::Context, bp: &BigPicture) -> bool {
         self.readback && self.body.is_positive() && !ctx.will_discard()
             && bp.active && bp.surface == super::PictureSurface::Drawer
             && native_qam_uncovered(bp, ctx)
@@ -4765,6 +5115,8 @@ fn w21_native_qam_footer_witness_rejects_another_pass_or_viewport() {
         picture_scale: 1.90, control_scale: 1.846, text_scale_pct: 130,
         body: Rect::from_min_max(pos2(1260.0, 80.0), pos2(1920.0, 980.0)),
         footer, readback: true,
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        navigation: None,
     };
     assert_eq!(paint.footer_for(&ctx), Some((footer, 1.846)));
     paint.scope.pass = paint.scope.pass.wrapping_add(1);
@@ -5077,13 +5429,17 @@ fn show_with_geometry(
         let (panel, clicked) = drawer_panel(ui, &theme, screen, width, s, e, "bp-qa");
         (panel, clicked, panel)
     };
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let native_recalling = drawer.native_recall.is_some();
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let native_recalling = false;
     let preset_owns_frame = drawer.preset_owns_input();
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let native_web_body_shield = drawer_surface && drawer.native_web_body_shield;
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let native_web_body_shield = false;
     let reopening = drawer.fence_reopen_paint(ui.ctx());
-    if outside && !reopening && !preset_owns_frame && !native_web_body_shield
+    if outside && !reopening && !native_recalling && !preset_owns_frame && !native_web_body_shield
         && !drawer.pending.perf_battery_back && drawer.dismiss_outside(now, focused, editing)
     {
         if let Some(cue) = drawer.pending_sound.take() {
@@ -5141,13 +5497,25 @@ fn show_with_geometry(
         &mut drawer.sections[active_section.index()]
     };
     let mut input = std::mem::take(&mut drawer.pending);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if drawer.native_recall.as_ref().is_some_and(|recall|
+        !steam_skin || !drawer_surface || !bp.active || !native_qam_uncovered(bp, ui.ctx())
+            || hud_scope != Some(recall.game) || active_steam_tab != recall.tab)
+    {
+        drawer.native_recall = None;
+        drawer.reopening_input = true;
+        section.scroll = Scroller::default();
+        section.focus.current = None;
+        ui.ctx().request_repaint();
+    }
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     let active = active && !input.recording_back;
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     if input.recording_back { ui.ctx().request_repaint(); }
-    if body_input_blocked || !scoped_input_active {
+    if body_input_blocked || !scoped_input_active || native_recalling {
         input.suppress_body_actions();
     }
+    input.block_activate |= native_recalling;
     // The Press tuple's bool identifies the keyboard source, not repeat.
     // Suppress repeated raw confirm keys without suppressing navigation.
     let (repeat_confirm, fresh_confirm) = ui.input(|i| {
@@ -5215,6 +5583,9 @@ fn show_with_geometry(
             active,
         },
     );
+    if native_recalling {
+        section.focus.retire_drawer_pointer_for_repaint();
+    }
     let outer_clip = steam_layout.map_or(screen, |l| l.bounds);
     let header_clip = steam_layout.map_or_else(|| panel.intersect(outer_clip), |l| l.visible_panel());
     let mut header_ui = clipped_child(ui, panel, header_clip);
@@ -5362,7 +5733,7 @@ fn show_with_geometry(
     let mut body_ui = clipped_child(ui, viewport, body_clip);
     let wheel_in_body = body_ui.rect_contains_pointer(viewport.intersect(body_ui.clip_rect()))
         && body_ui.input(|i| i.smooth_scroll_delta.y != 0.0);
-    let manual_scroll = input.stick != 0.0 || wheel_in_body;
+    let manual_scroll = !native_recalling && (input.stick != 0.0 || wheel_in_body);
     let mut pending_row_reveal = None;
     let mut revealed_row_focused = false;
     let body_active = qam_body_input_active(&mut body_ui, active, body_input_blocked || !scoped_input_active);
@@ -5559,7 +5930,7 @@ fn show_with_geometry(
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                         &mut drawer.qam_radio,
                         drawer.instance, drawer.visit, login,
-                        input_clear,
+                        input_clear, native_recalling,
                         &mut system_action_admitted,
                         &mut pending_row_reveal,
                         &mut revealed_row_focused,
@@ -5605,7 +5976,7 @@ fn show_with_geometry(
                     ))
                     .with((playing, perf_app, f.app.state.playing_revision, game_instance))
                     .with((s.to_bits(), ppp.to_bits()));
-                    let settled = rows.active && !animating && modal_clear
+                    let settled = rows.active && !animating && modal_clear && !native_recalling
                         && bp.shortcut_picker.is_none() && !f.app.exiting && !preset_owns_frame
                         && drawer.tab_motion.slide.is_none() && !manual_scroll
                         && section.scroll.pos == section.scroll.target
@@ -5848,7 +6219,45 @@ fn show_with_geometry(
             section.focus.focused(),
         );
     }
-    let did_reveal = steam_skin && body_active && !close && !manual_scroll && !ui.ctx().will_discard()
+    // End-of-body proof comes from the actual focus registry, not a list of
+    // expected rows or the previous screen. Only one bounded reveal is tried.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let native_navigation_ready = drawer_surface && steam_skin && body_active && source_active
+        && !close && !animating && !editing && !ui.is_sizing_pass() && ui.opacity() >= 0.99
+        && drawer.tab_motion.slide.is_none() && body_clip.is_finite() && body_clip.is_positive()
+        && body_ui.is_rect_visible(body_clip) && motion_epoch == bp.page_focus_epoch;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if native_navigation_ready && let Some(mut recall) = drawer.native_recall.take() {
+        let stable = hud_scope == Some(recall.game)
+            && ManagedHudSession::current(f.app, bp.playback) == Some(recall.game)
+            && active_steam_tab == recall.tab;
+        let neutral = ui.input(|i| !i.pointer.any_down() && !i.pointer.any_pressed() && !i.pointer.any_released());
+        let binding = (stable && neutral)
+            .then(|| native_qam_row_binding(recall.tab, recall.bookmark.id, bp)).flatten();
+        match recall.placement(section, ui.ctx(), binding.as_ref(), body_clip, viewport, height) {
+            NativeQamPlacement::Focus(id) => {
+                section.focus.current = Some(id);
+                section.focus.by_pointer = false;
+                section.steam_manual_row = Some(id);
+            }
+            NativeQamPlacement::Scroll(target) => {
+                section.scroll.pos = target;
+                section.scroll.target = target;
+                recall.staged = true;
+                drawer.native_recall = Some(recall);
+            }
+            NativeQamPlacement::Default => {
+                // Row disappeared, changed device, no longer fits or could
+                // not be uniquely registered after relayout. Use stock entry.
+                section.focus.current = None;
+                section.scroll = Scroller::default();
+                section.steam_manual_row = None;
+                drawer.reopening_input |= !neutral;
+            }
+        }
+        ui.ctx().request_repaint();
+    }
+    let did_reveal = steam_skin && body_active && !close && !manual_scroll && !native_recalling && !ui.ctx().will_discard()
         && pending_row_reveal.is_some_and(|(_id, row)| {
             let target = section.scroll.target;
             let accepted = section.reveal_pending_steam_row(viewport, height, s, row);
@@ -5893,7 +6302,7 @@ fn show_with_geometry(
     };
     if initial_assigned {
         ui.ctx().request_repaint();
-    } else if prev_focus.is_some() && section.focus.current != prev_focus
+    } else if !native_recalling && prev_focus.is_some() && section.focus.current != prev_focus
         && (input.dir.is_some() || revealed_row_focused)
     {
         play_sound(body_ui.ctx(), bp, f, Cue::FocusMove);
@@ -5905,7 +6314,18 @@ fn show_with_geometry(
     }
     let footer = take_steam_footer(body_ui.ctx());
     let sticky_header = take_steam_sticky_header(body_ui.ctx());
-    if steam_skin && body_active && !close && !did_reveal {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let native_bookmark = (native_navigation_ready && !native_recalling
+        && !drawer.perf_profile.diagnostics_open() && drawer.battery_details.is_none()
+        && !drawer.perf_profile.preset_preview.is_open() && drawer.qam_output.preview.is_none()
+        && drawer.steam_recording.manual.review.is_none()).then(|| {
+        let game = hud_scope.filter(|game| ManagedHudSession::current(f.app, bp.playback) == Some(*game))?;
+        let id = section.focus.reader_visible_focus(ui.ctx())?;
+        let (row, Place::Page) = section.focus.focused()? else { return None };
+        let binding = native_qam_row_binding(active_steam_tab, id, bp)?;
+        NativeQamBookmark::capture(id, binding, row, body_clip).map(|bookmark| (game, bookmark))
+    }).flatten();
+    if steam_skin && body_active && !close && !did_reveal && !native_recalling {
         section.reveal_steam_row_with_sticky_header(
             viewport,
             height,
@@ -5922,7 +6342,7 @@ fn show_with_geometry(
         viewport,
         height,
         input.stick * 44.0 * s,
-        body_active && !close,
+        body_active && !close && !native_recalling,
         !did_reveal && !(steam_skin && sticky_header.is_some()),
     );
     if steam_skin && active_steam_tab == SteamRailTab::Performance {
@@ -6102,6 +6522,8 @@ fn show_with_geometry(
         Some(NativeQamPaint {
             scope, picture_scale: f.s, text_scale_pct: ui_text_scale_pct, control_scale: s,
             body, footer,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            navigation: (!native_recalling).then_some(NativeQamNavigation { tab: scope.tab, row: native_bookmark }),
             readback: focused && modal_clear && !animating && !editing && !close && !f.app.exiting
                 && !drawer.preset_owns_input() && !drawer.report.owns_input()
                 && !drawer.body_input_gate.blocked() && !ui.is_sizing_pass() && ui.opacity() >= 0.99
@@ -10210,6 +10632,7 @@ fn steam_quick_settings_rows(
     drawer_visit: u64,
     login: u64,
     input_clear: bool,
+    navigation_only: bool,
     action_admitted: &mut bool,
     pending_row_reveal: &mut Option<(Id, Rect)>,
     revealed_row_focused: &mut bool,
@@ -10450,7 +10873,7 @@ fn steam_quick_settings_rows(
     };
     let native = bp.in_game();
     let configure = super::qam_visible_configure_generation(&ctx, native);
-    let drag_scope = (input_clear && !f.app.demo && !f.app.exiting && login != 0
+    let drag_scope = (input_clear && !navigation_only && !f.app.demo && !f.app.exiting && login != 0
         && f.app.state.steam_id != 0 && f.app.state.launch_epoch != 0
         && f.app.state.launching.is_none()
         && (!native || configure.is_some())
@@ -10509,6 +10932,7 @@ fn steam_quick_settings_rows(
     *pending_row_reveal=quick_settings::take_row_reveal(&ctx);
     let revealing=pending_row_reveal.is_some() || *revealed_row_focused;
     if revealing { rows.focus.take_press(); }
+    if navigation_only { *action_admitted = true; }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     {
         if !f.app.demo && !f.app.exiting {
