@@ -1711,6 +1711,67 @@ pub(crate) struct GearHostModel {
     pub receipt: GearHostReceipt,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GearStorageAction { Browse, Move, Choose }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GearStorageHold { Running, Downloading, Busy }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct GearStorageCopy {
+    pub(crate) app: AppId,
+    pub(crate) root: std::path::PathBuf,
+    pub(crate) dir: std::path::PathBuf,
+    state: model::InstallState,
+    updated: Option<u64>,
+    size: u64,
+}
+
+impl From<&model::InstalledGame> for GearStorageCopy {
+    fn from(game: &model::InstalledGame) -> Self {
+        Self { app: game.app_id, root: game.library.clone(), dir: game.install_dir.clone(),
+            state: game.state, updated: game.last_updated, size: game.size_on_disk }
+    }
+}
+
+/// Visible and live storage views must agree exactly, not just by label,
+/// rectangle, path or an AppID. The same proof also travels with the input.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct GearStorageView<V> {
+    pub(crate) account: (model::SteamId, u64, u64),
+    pub(crate) app: AppId,
+    pub(crate) visit: (u64, u64),
+    pub(crate) access: (u8, bool),
+    pub(crate) revision: (u64, u64, u64),
+    pub(crate) selected: Option<GearStorageCopy>,
+    pub(crate) candidates: Vec<GearStorageCopy>,
+    pub(crate) volumes: Vec<(std::path::PathBuf, V)>,
+    pub(crate) browse: bool,
+    pub(crate) move_install: bool,
+    pub(crate) choose: bool,
+    pub(crate) move_hold: Option<GearStorageHold>,
+}
+
+impl<V: Eq> GearStorageView<V> {
+    fn permits(&self, action: GearStorageAction) -> bool {
+        match action {
+            GearStorageAction::Browse => self.browse,
+            GearStorageAction::Move => self.move_install && self.move_hold.is_none(),
+            GearStorageAction::Choose => self.choose,
+        }
+    }
+
+    pub(crate) fn accepts(&self, action: GearStorageAction, live: &Self) -> bool {
+        self.permits(action) && self == live
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(crate) type GearStorageVolume = local::odin_storage::LibraryId;
+#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+pub(crate) type GearStorageVolume = ();
+pub(crate) type GearStorageTicket = std::sync::Arc<GearStorageView<GearStorageVolume>>;
+
 /// Read-only context model for the `⚙` Gear Context Menu.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct GameGearMenuModel {
@@ -1720,6 +1781,7 @@ pub(crate) struct GameGearMenuModel {
     pub gap6_keyboard_play: Option<bool>,
     /// Steam host projection only; native shortcuts keep their own menu and owner.
     pub host: Option<GearHostModel>,
+    pub storage: Option<GearStorageTicket>,
     pub app_id: AppId,
     pub title: String,
     pub is_soundtrack: bool,
@@ -1751,6 +1813,7 @@ pub(crate) enum GameGearAction {
     BrowseLocalFiles(AppId),
     OpenMoveInstall(AppId),
     OpenChooseInstalledCopy(AppId),
+    NativeStorage(GearStorageAction, GearStorageTicket),
     ToggleHidden(AppId),
     TogglePrivate(AppId),
     OpenControllerLayout(AppId),
@@ -1773,6 +1836,8 @@ pub(crate) struct GearMenuRowSpec {
     steam_key: Option<String>,
     local_collection_intent: Option<(u64, bool)>,
     host_intent: Option<(GearHostAction, GearHostReceipt)>,
+    storage_intent: Option<(GearStorageAction, GearStorageTicket)>,
+    unavailable: bool,
 }
 
 /// Build the exact Gear Menu rows for `(model, view)`, enforcing strict Soundtrack safety
@@ -1904,7 +1969,8 @@ fn gear_rows_for_language(
                         (GearHostAction::Uninstall, host.receipt.clone()));
                     rows.push(uninstall);
                 }
-                rows.push(gear_row("browse", t!("Browse local files", @lang language)));
+                rows.push(gear_storage_row(model, GearStorageAction::Browse, "browse",
+                    t!("Browse local files", @lang language), language));
             }
             if model.can_open_controller {
                 rows.push(gear_row("controller", t!("Controller layout", @lang language)));
@@ -1913,10 +1979,12 @@ fn gear_rows_for_language(
             }
             // Keep functional Aurora-specific operations after the core Steam actions.
             if model.installed && model.can_move_install {
-                rows.push(gear_row("move", t!("Move install folder", @lang language)));
+                rows.push(gear_storage_row(model, GearStorageAction::Move, "move",
+                    t!("Move install folder", @lang language), language));
             }
             if model.has_multiple_copies {
-                rows.push(gear_row("choose_copy", t!("Choose an installed copy", @lang language)));
+                rows.push(gear_storage_row(model, GearStorageAction::Choose, "choose_copy",
+                    t!("Choose an installed copy", @lang language), language));
             }
             rows.push(back());
             rows
@@ -1966,7 +2034,31 @@ fn gear_row(key: &'static str, label: &str) -> GearMenuRowSpec {
     GearMenuRowSpec {
         key, label: label.to_owned(), has_submenu: false, danger: false, checked: None,
         steam_key: None, local_collection_intent: None, host_intent: None,
+        storage_intent: None, unavailable: false,
     }
+}
+
+fn gear_storage_row(
+    model: &GameGearMenuModel, action: GearStorageAction, key: &'static str, label: &str,
+    language: i18n::Lang,
+) -> GearMenuRowSpec {
+    let mut row = gear_row(key, label);
+    if let Some(ticket) = &model.storage {
+        if ticket.permits(action) {
+            row.storage_intent = Some((action, ticket.clone()));
+        } else {
+            row.unavailable = true;
+            let reason = match (action, ticket.move_hold) {
+                (GearStorageAction::Move, Some(GearStorageHold::Running)) =>
+                    t!("Available when no game is running", @lang language),
+                (GearStorageAction::Move, Some(GearStorageHold::Downloading)) => t!("Downloading", @lang language),
+                (GearStorageAction::Move, Some(GearStorageHold::Busy)) => t!("Busy", @lang language),
+                _ => t!("Unavailable", @lang language),
+            };
+            row.label = format!("{label} · {reason}");
+        }
+    }
+    row
 }
 
 fn gear_submenu(key: &'static str, label: &str) -> GearMenuRowSpec {
@@ -1999,6 +2091,14 @@ fn gear_rendered_row_id(
     } else {
         gear_row_id(model.app_id, view, row.key, ordinal)
     }
+}
+
+fn gear_storage_selection_retired(
+    app: AppId, view: GearMenuView, current: Option<Id>, rows: &[GearMenuRowSpec],
+) -> bool {
+    view == GearMenuView::Manage && ["browse", "move", "choose_copy"].into_iter().any(|key|
+        current == Some(gear_row_id(app, view, key, 0))
+            && !rows.iter().any(|row| row.key == key && !row.unavailable))
 }
 
 fn gear_collection_selection_retired(
@@ -2440,6 +2540,12 @@ pub(crate) fn draw_gear_menu(
     let row_id = |row: &GearMenuRowSpec, idx| gear_rendered_row_id(model, view, row, idx);
     let viewport = modal_chrome.content_rect;
     let body_clip = viewport.intersect(bounds).intersect(ui.clip_rect()).intersect(ui.ctx().content_rect());
+    if gear_storage_selection_retired(model.app_id, view, state.focus.current, rows) {
+        state.retire_input();
+        state.focus.clear_page_geometry();
+        state.focus.current = Some(gear_row_id(model.app_id, view, "back", 0));
+        state.focus.by_pointer = false;
+    }
     // A preselected row on first layout (e.g. restoring Manage) may be past
     // the native three-row aperture. Set its initial scroll before hit-testing
     // and painting. On subsequent frames a clipped A still only reveals the row.
@@ -2505,7 +2611,7 @@ pub(crate) fn draw_gear_menu(
     let observed_login = state.login.filter(|(owner, epoch)| *owner == model.steam_account && *epoch != 0);
     let prior_tap = state.input_guard.tap.take();
     let mut next_tap = None;
-    let focusable = |row: &GearMenuRowSpec| row.key != "host_launch_status";
+    let focusable = |row: &GearMenuRowSpec| row.key != "host_launch_status" && !row.unavailable;
     if !rows.iter().enumerate().any(|(i, row)| focusable(row)
         && Some(row_id(row, i)) == state.focus.current)
     {
@@ -2729,6 +2835,12 @@ pub(crate) fn draw_gear_menu(
         if !input_retired && activated && rect.intersect(body_clip).is_positive()
             && emitted_action.is_none() && !close_menu && submenu_push.is_none() && !pop_submenu {
             match row.key {
+                _ if row.storage_intent.is_some() => {
+                    if let Some((action, ticket)) = &row.storage_intent {
+                        emitted_action = Some(GameGearAction::NativeStorage(*action, ticket.clone()));
+                        close_menu = true;
+                    }
+                }
                 _ if row.host_intent.is_some() => {
                     if let Some((action, receipt)) = &row.host_intent {
                         if *action == GearHostAction::Uninstall {
@@ -2907,7 +3019,7 @@ pub(crate) fn draw_gear_menu(
         && state.view == GearMenuView::Root && !state.focus.moved && !animating
         && let Some(visit) = qa_tool_properties::gear_scope(ui.ctx(), state.opened_at) {
         if let Some(nav) = tool_nav { nav.finish(&body_ui, &state.focus); }
-        // The gear model has no selected library identity: emit no install claims here.
+        // A native storage ticket is not an Installed Files verification; emit no install claims here.
         qa_tool_properties::stage(ui, &state.focus, visit, qa_tool_properties::Phase::Gear, None, None);
     }
     (emitted_action, close_menu)
@@ -3776,14 +3888,120 @@ fn retire_properties_dropdown(ctx: &egui::Context) {
     ctx.data_mut(|d| d.remove::<PropertiesDropdownSession>(properties_dropdown_key()));
 }
 
+/// Navigation only: the originating Gear row may be focused again, but its
+/// storage ticket and inputs are not transferred to the reopened menu.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone)]
+struct GearMoveBack {
+    source: Page,
+    app: AppId,
+    account: (model::SteamId, u64, u64),
+    visit: (u64, u64),
+    viewport: egui::ViewportId,
+    seen: Option<u64>,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl GearMoveBack {
+    fn key(ctx: &egui::Context) -> Id { Id::unique(("gear-move-back", ctx.viewport_id())) }
+
+    fn parent(bp: &BigPicture) -> Page {
+        bp.stack.iter().rev().nth(1).cloned().unwrap_or(Page::Tab(bp.tab))
+    }
+
+    fn current_page(&self, bp: &BigPicture, ctx: &egui::Context) -> bool {
+        bp.page() == Page::GameManage(self.app) && Self::parent(bp) == self.source
+            && (bp.page_focus_epoch, bp.page_since.to_bits()) == self.visit
+            && ctx.viewport_id() == self.viewport
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(crate) fn remember_gear_move_back(
+    bp: &BigPicture, ctx: &egui::Context, source: Page, ticket: &GearStorageTicket,
+) {
+    if bp.page() == Page::GameManage(ticket.app) && GearMoveBack::parent(bp) == source
+        && source != bp.page()
+    {
+        let return_to = GearMoveBack { source, app: ticket.app, account: ticket.account,
+            visit: (bp.page_focus_epoch, bp.page_since.to_bits()), viewport: ctx.viewport_id(), seen: None };
+        ctx.data_mut(|data| data.insert_temp(GearMoveBack::key(ctx), return_to));
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn observe_gear_move_back(bp: &BigPicture, ui: &Ui, f: &Frame) {
+    let ctx = ui.ctx();
+    let key = GearMoveBack::key(ctx);
+    let account = crate::offline_ui::session_owner(&f.app.state).map(|owner|
+        (owner, f.app.qam_identity_epochs().0, f.app.state.launch_epoch));
+    let Some(mut destination) = ctx.data(|data| data.get_temp::<GearMoveBack>(key)) else { return };
+    if !destination.current_page(bp, ctx) || Some(destination.account) != account
+        || f.app.demo || f.app.exiting
+    {
+        ctx.data_mut(|data| data.remove::<GearMoveBack>(key));
+    } else {
+        destination.seen = (ui.is_enabled() && !ctx.will_discard() && !gear_move_back_covered(bp)
+            && properties_back_scope(bp, account.map(|a| a.0)).is_some()).then(|| ctx.cumulative_frame_nr());
+        ctx.data_mut(|data| data.insert_temp(key, destination));
+    }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn gear_move_back_covered(bp: &BigPicture) -> bool {
+    bp.pin_modal_open() || bp.is_lock_screen_active() || bp.cloud_conflict.is_open()
+        || bp.activate_product.is_open() || bp.shortcut_picker.is_some() || bp.guide_chord_sheet
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn restore_gear_move_back(
+    bp: &mut BigPicture, ctx: &egui::Context, viewer: Option<model::SteamId>,
+) -> bool {
+    if gear_move_back_covered(bp) { return false; }
+    let Some(scope) = properties_back_scope(bp, viewer) else { return false };
+    // Let the most recently painted Installed Files inner picker handle its
+    // own B before optionally returning to the original Gear action row.
+    let frame = ctx.cumulative_frame_nr();
+    let visit = (bp.page_focus_epoch, bp.page_since.to_bits());
+    if ctx.data(|d| d.get_temp::<InstalledBackReceipt>(installed_back_key(ctx)))
+        .is_some_and(|receipt| installed_back_current(receipt, scope.owner, scope.app, visit, frame))
+    {
+        return false;
+    }
+    let Some(destination) = ctx.data_mut(|data| data.remove_temp::<GearMoveBack>(GearMoveBack::key(ctx)))
+    else { return false };
+    if destination.account.0 != scope.owner || !destination.current_page(bp, ctx)
+        || !destination.seen.is_some_and(|seen| performance_contiguous(seen, frame))
+    {
+        return false;
+    }
+    let now = ctx.input(|input| input.time);
+    bp.back(now);
+    if bp.page() != destination.source { return true; }
+    bp.open_game_gear_menu(destination.app, now);
+    let Some(menu) = bp.game_gear_menu.as_mut() else { return true };
+    menu.push_submenu(GearMenuView::Manage,
+        gear_row_id(destination.app, GearMenuView::Root, "manage", 0));
+    menu.focus.current = Some(gear_row_id(destination.app, GearMenuView::Manage, "move", 0));
+    bp.focus.take_press();
+    ctx.request_repaint();
+    true
+}
+
 /// ROOT's keyboard Back before the Properties page is popped. The physical
 /// controller path still handles its own modal priorities before the dropdown.
 pub(crate) fn dismiss_properties_dropdown_on_back(
     bp: &mut BigPicture, ctx: &egui::Context, viewer: Option<model::SteamId>,
 ) -> bool {
-    dismiss_device_preferences_escape(bp, ctx, viewer)
+    if dismiss_device_preferences_escape(bp, ctx, viewer)
         || dismiss_ordinary_properties_dropdown_on_back(bp, ctx, viewer)
         || dismiss_compat_picker_on_back(bp, ctx, viewer)
+    { return true; }
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    if restore_gear_move_back(bp, ctx, viewer) {
+        return true;
+    }
+    false
 }
 
 fn properties_back_scope(bp: &BigPicture, viewer: Option<model::SteamId>) -> Option<PropertiesDropdownScope> {
@@ -7024,6 +7242,8 @@ pub(crate) fn draw_properties(
     // Every return, including soundtrack and modal early exits, must retire
     // old readouts/entrances that this draw did not actually paint.
     let same_page = bp.page() == Page::GameManage(id);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    observe_gear_move_back(bp, ui, f);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     if let Some((clip, busy, activated)) = drawn.verify && client::session::qa_verify::enabled() {
         let row = visible_verify_focus(ui, &bp.focus, id, clip, busy, activated, same_page && !bp.in_game());
@@ -12452,6 +12672,7 @@ mod tests {
             detail_gear: false,
             gap6_keyboard_play: None,
             host: None,
+            storage: None,
             app_id: if is_soundtrack { 9900 } else { 440 },
             title: if is_soundtrack {
                 "Portal 2 Soundtrack".to_owned()
@@ -12479,6 +12700,152 @@ mod tests {
             steam_static_rows: vec![],
             steam_read_only_collections: vec!["Valve Classics".to_owned()],
         }
+    }
+
+    fn synthetic_gear_storage<V>(app: AppId) -> GearStorageView<V> {
+        let copy = GearStorageCopy {
+            app, root: "/fixture/Library".into(), dir: "/fixture/Library/steamapps/common/Title".into(),
+            state: model::InstallState::Installed, updated: Some(3), size: 47,
+        };
+        GearStorageView { account: (42, 2, 1), app, visit: (17, 21), access: (0, false),
+            revision: (14, 15, 16), selected: Some(copy.clone()), candidates: vec![copy], volumes: vec![],
+            browse: true, move_install: true, choose: true, move_hold: None }
+    }
+
+    #[test]
+    fn w52_gear_storage_ticket_rejects_same_path_remount_and_scope_changes() {
+        use GearStorageAction as A;
+        let mut original = synthetic_gear_storage::<u64>(440);
+        let root = original.selected.as_ref().unwrap().root.clone();
+        original.volumes = vec![(root, 23), ("/fixture/Other".into(), 29)];
+        let mut remount = original.clone();
+        remount.volumes[0].1 += 1; // exactly the same labels, paths and installation
+        let mut destination = original.clone();
+        destination.volumes[1].1 += 1;
+        let mut owner = original.clone();
+        owner.account.0 += 1;
+        let mut login = original.clone();
+        login.account.1 += 1;
+        let mut launch_epoch = original.clone();
+        launch_epoch.account.2 += 1;
+        let mut revision = original.clone();
+        revision.revision.0 += 1;
+        let mut overlay = original.clone();
+        overlay.access.1 = true;
+        let mut visit = original.clone();
+        visit.visit.0 += 1;
+        let mut app = original.clone();
+        app.app += 1;
+        let mut roster = original.clone();
+        roster.candidates.clear();
+        let mut copy = original.clone();
+        copy.selected.as_mut().unwrap().dir = "/fixture/Library/steamapps/common/Other".into();
+        for action in [A::Browse, A::Move, A::Choose] {
+            assert!(original.accepts(action, &original));
+            for changed in [&remount, &destination, &owner, &login, &launch_epoch, &revision,
+                            &overlay, &visit, &app, &roster, &copy]
+            {
+                assert!(!original.accepts(action, changed));
+            }
+        }
+        let mut busy = original.clone();
+        busy.move_hold = Some(GearStorageHold::Busy);
+        assert!(!busy.accepts(A::Move, &busy));
+        assert!(busy.accepts(A::Browse, &busy));
+    }
+
+    #[test]
+    fn w52_gear_storage_row_retires_same_geometry_pad_and_touch() {
+        let mut old = sample_game_gear_model(false, true);
+        let proof = synthetic_gear_storage::<GearStorageVolume>(old.app_id);
+        old.storage = Some(std::sync::Arc::new(proof.clone()));
+        let mut updated = old.clone();
+        updated.storage = Some(std::sync::Arc::new(GearStorageView {
+            revision: (proof.revision.0 + 1, proof.revision.1, proof.revision.2), ..proof.clone()
+        }));
+        let view = GearMenuView::Manage;
+        let browse = gear_row_id(old.app_id, view, "browse", 0);
+        let old_row = build_gear_menu_rows(&old, view).into_iter().find(|row| row.key == "browse").unwrap();
+        let new_row = build_gear_menu_rows(&updated, view).into_iter().find(|row| row.key == "browse").unwrap();
+        assert_eq!(old_row.label, new_row.label);
+        assert_ne!(old_row, new_row);
+        let rect = Rect::from_min_size(pos2(40.0, 40.0), vec2(260.0, 55.0));
+        let witness = GearRowWitness { owner: old.steam_account, epoch: 1, app: old.app_id,
+            view, visit: 1, id: browse, row: old_row, rect, clip: rect.expand(1.0) };
+        let mut guard = GearInputGuard::default();
+        guard.begin(1);
+        guard.observed.push(witness.clone());
+        guard.begin(2);
+        assert!(guard.continuous(&witness)); // eligibility shared by A and touch
+        assert!(!guard.continuous(&GearRowWitness { row: new_row, ..witness }));
+
+        let ctx = egui::Context::default();
+        paint::set_reduced_motion_ctx(&ctx, true);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let mut state = w29_gear_fixture(&old, view, "browse");
+        let mut now = 1.0;
+        let mut frame = |state: &mut GameGearMenuState, model: &GameGearMenuModel, press: bool| {
+            now += 0.1;
+            if press { assert!(!state.handle_press(Press::A, now)); }
+            let mut result = (None, false);
+            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(now), ..Default::default() },
+                |ui| { result = draw_gear_menu(state, ui, screen, 1.5, now, 0.0, model); })
+                .textures_delta.clear();
+            result
+        };
+        assert_eq!(frame(&mut state, &old, false), (None, false));
+        assert_eq!(frame(&mut state, &old, false), (None, false));
+        assert_eq!(state.focus.current, Some(browse));
+        assert_eq!(frame(&mut state, &updated, true), (None, false));
+        assert!(!state.take_accepted_confirm());
+        assert_eq!(frame(&mut state, &updated, false), (None, false));
+        assert_eq!(frame(&mut state, &updated, true),
+            (Some(GameGearAction::NativeStorage(GearStorageAction::Browse, updated.storage.clone().unwrap())), true));
+        assert!(state.take_accepted_confirm());
+
+        let mut blocked = old;
+        blocked.storage = Some(std::sync::Arc::new(GearStorageView { move_hold: Some(GearStorageHold::Running), ..proof }));
+        let rows = build_gear_menu_rows(&blocked, view);
+        let row = rows.iter().find(|row| row.key == "move").unwrap();
+        assert!(row.unavailable && row.storage_intent.is_none());
+        let move_id = gear_row_id(blocked.app_id, view, "move", 0);
+        assert!(gear_storage_selection_retired(blocked.app_id, view, Some(move_id), &rows));
+    }
+
+    #[test]
+    fn w52_gear_storage_back_is_focus_only_after_dynamic_properties() {
+        let ctx = egui::Context::default();
+        let app = 440;
+        let mut bp = BigPicture::new(&ctx);
+        bp.stack = vec![Page::Game(app), Page::GameManage(app)];
+        bp.manage.property_tab = GamePropertiesTab::Compatibility;
+        let visit = (bp.page_focus_epoch, bp.page_since.to_bits());
+        let frame = ctx.cumulative_frame_nr();
+        let back = GearMoveBack { source: Page::Game(app), app, account: (42, 2, 1), visit,
+            viewport: ctx.viewport_id(), seen: Some(frame) };
+        let key = GearMoveBack::key(&ctx);
+        ctx.data_mut(|d| {
+            d.insert_temp(key, GearMoveBack { visit: (visit.0.wrapping_add(1), visit.1), ..back.clone() });
+        });
+        assert!(!restore_gear_move_back(&mut bp, &ctx, Some(42)));
+        assert_eq!(bp.page(), Page::GameManage(app));
+        ctx.data_mut(|d| {
+            d.insert_temp(key, back);
+            d.insert_temp(installed_back_key(&ctx), InstalledBackReceipt {
+                app, owner: 42, visit, frame, opener: Id::unique("fixture-inner-picker"),
+            });
+        });
+        assert!(!restore_gear_move_back(&mut bp, &ctx, Some(42)), "inner picker keeps priority");
+        assert!(take_installed_back_receipt(&ctx, installed_back_key(&ctx)).is_some());
+        assert!(restore_gear_move_back(&mut bp, &ctx, Some(42)));
+        assert_eq!(bp.page(), Page::Game(app));
+        let menu = bp.game_gear_menu.as_mut().unwrap();
+        assert_eq!(menu.view, GearMenuView::Manage);
+        assert_eq!(menu.focus.current, Some(gear_row_id(app, GearMenuView::Manage, "move", 0)));
+        assert!(!menu.pending_press);
+        assert!(menu.input_guard.previous.is_empty());
+        assert!(!menu.handle_press(Press::B, 3.0));
+        assert_eq!(menu.focus.current, Some(gear_row_id(app, GearMenuView::Root, "manage", 0)));
     }
 
     #[test]

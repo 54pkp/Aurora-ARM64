@@ -10484,38 +10484,78 @@ fn gear_native_storage_rows(selected_live: bool, primary: bool, other_live_libra
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn gear_current_native_storage(
-    bp: &BigPicture, f: &Frame, id: AppId, selected: Option<&model::InstalledGame>,
-) -> (GearNativeStorageRows, Option<local::odin_storage::LibraryId>) {
-    if f.app.demo || f.app.exiting || crate::offline_ui::session_owner(&f.app.state).is_none() {
-        return (gear_native_storage_rows(false,false,false,false,0),None);
+    bp: &mut BigPicture, f: &mut Frame, id: AppId, selected: Option<&model::InstalledGame>,
+) -> Option<super::steam_ui::game_menus::GearStorageTicket> {
+    use super::steam_ui::game_menus::{GearStorageCopy, GearStorageHold, GearStorageView};
+    let state = &f.app.state;
+    let owner = crate::offline_ui::session_owner(state)?;
+    let login = f.app.qam_identity_epochs().0;
+    let access = (bp.surface as u8, f.app.overlay.ingame.is_some());
+    if f.app.demo || f.app.exiting || id == 0 || login == 0 || state.launch_epoch == 0
+        || !bp.is_steam_skin() || bp.menu.is_some() || bp.quick_access.is_some() || bp.osk_open()
+        || bp.pin_modal_open() || bp.is_lock_screen_active() || bp.cloud_conflict.is_open()
+        || bp.launch_dialog || bp.activate_product.is_open() || bp.shortcut_picker.is_some()
+        || bp.library_filter_drawer.is_some() || bp.guide_chord_sheet
+    {
+        return None;
     }
+
+    let running = bp.in_game() || state.playing.is_some() || state.launching.is_some();
+    let held = state.download_held(id);
+    let downloading = state.download_queue.contains(&id) || state.downloads.get(&id).is_some_and(|row|
+        !matches!(row.phase, model::DownloadPhase::Done | model::DownloadPhase::Failed));
+    let account = (owner, login, state.launch_epoch);
+    let revision = (f.app.local_rev, bp.library_cache_rev, state.playing_revision);
     let local = &f.app.local;
-    let mounted = |root: &std::path::PathBuf| {
-        if local.libraries.contains(root) && !local.incomplete_scans.contains(root) {
-            local::odin_storage::scanned_library(root).ok()
-        } else {
-            None
-        }
+    let mut volumes: Vec<_> = local.libraries.iter()
+        .filter(|root| !local.incomplete_scans.contains(root))
+        .filter_map(|root| local::odin_storage::scanned_library(root).ok().map(|v| (root.clone(), v)))
+        .collect();
+    volumes.sort_by(|a, b| a.0.cmp(&b.0));
+    volumes.dedup_by(|a, b| a.0 == b.0);
+    let mut candidates: Vec<_> = local::odin_verify::manual_targets(id, &local.installations)
+        .filter(|game| volumes.iter().any(|(root, _)| root == &game.library))
+        .map(GearStorageCopy::from).collect();
+    candidates.sort_by(|a, b| (&a.root, &a.dir).cmp(&(&b.root, &b.dir)));
+    let selected = selected.filter(|game| game.app_id == id).map(GearStorageCopy::from);
+    let selected_live = selected.as_ref().is_some_and(|copy| candidates.contains(copy));
+    let primary = selected_live && selected.as_ref().is_some_and(|copy|
+        local.games.iter().any(|game| game.app_id == id && GearStorageCopy::from(game) == *copy));
+    let other_library = primary && selected.as_ref().is_some_and(|copy|
+        volumes.iter().any(|(root, _)| root != &copy.root));
+    let rows = gear_native_storage_rows(selected_live, primary, other_library, bp.slot.active(id), candidates.len());
+
+    let busy = held || with_library(f.app, f.actions, |lib, cx| lib.is_app_busy(cx, id)).unwrap_or(true);
+    let move_hold = if running { Some(GearStorageHold::Running) }
+        else if downloading { Some(GearStorageHold::Downloading) }
+        else if busy { Some(GearStorageHold::Busy) } else { None };
+    Some(std::sync::Arc::new(GearStorageView {
+        account, app: id, visit: (bp.page_focus_epoch, bp.page_since.to_bits()), access, revision,
+        selected, candidates, volumes, browse: rows.browse, move_install: rows.move_install,
+        choose: rows.choose, move_hold,
+    }))
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn gear_native_storage_ready(
+    ticket: &super::steam_ui::game_menus::GearStorageTicket,
+    action: super::steam_ui::game_menus::GearStorageAction,
+) -> bool {
+    use super::steam_ui::game_menus::GearStorageAction as A;
+    let copy_live = |copy: &super::steam_ui::game_menus::GearStorageCopy| {
+        ticket.volumes.iter().find(|(root, _)| root == &copy.root)
+            .is_some_and(|(_, volume)| volume.check_launch(&copy.dir).is_ok())
     };
-    let same_copy = |a: &model::InstalledGame, b: &model::InstalledGame| {
-        a.app_id==b.app_id && a.library==b.library && a.install_dir==b.install_dir
-            && a.state==b.state && a.last_updated==b.last_updated && a.size_on_disk==b.size_on_disk
-    };
-    let mut ready_copies = 0;
-    let mut source = None;
-    for row in local::odin_verify::manual_targets(id, &local.installations) {
-        if let Some(volume) = mounted(&row.library) {
-            ready_copies += 1;
-            if selected.is_some_and(|selection| same_copy(row,selection)) {
-                source = Some(volume);
-            }
-        }
+    if ticket.candidates.is_empty() || !ticket.candidates.iter().all(copy_live) {
+        return false;
     }
-    let primary = source.is_some() && selected.is_some_and(|selection|
-        local.games.iter().any(|row| same_copy(row,selection)));
-    let other_live_library = primary && selected.is_some_and(|selection|
-        local.libraries.iter().any(|root| root!=&selection.library && mounted(root).is_some()));
-    (gear_native_storage_rows(source.is_some(),primary,other_live_library,bp.slot.active(id),ready_copies),source)
+    match action {
+        A::Browse => ticket.selected.as_ref().is_some_and(|copy| ticket.candidates.contains(copy)),
+        A::Move => ticket.selected.as_ref().is_some_and(|copy|
+            ticket.candidates.contains(copy) && ticket.volumes.iter().filter(|(root, _)| root != &copy.root)
+                .all(|(root, volume)| local::odin_storage::recheck(root, Some(volume)).is_ok())),
+        A::Choose => true,
+    }
 }
 
 #[test]
@@ -10576,9 +10616,15 @@ pub(crate) fn build_gear_menu_model(
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let has_multiple_copies = false;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let (installed, can_move_install, has_multiple_copies) = if bp.is_steam_skin() && !is_soundtrack {
-        let (rows, _) = gear_current_native_storage(bp,f,id,copy.as_ref());
-        (rows.browse, rows.move_install, rows.choose)
+    let native = bp.is_steam_skin() && !is_soundtrack;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let storage = if native { gear_current_native_storage(bp, f, id, copy.as_ref()) } else { None };
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let storage = None;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let (installed, can_move_install, has_multiple_copies) = if native {
+        storage.as_ref().map_or((false, false, false), |proof|
+            (proof.browse, proof.move_install, proof.choose))
     } else { (installed, can_move_install, has_multiple_copies) };
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -10613,6 +10659,7 @@ pub(crate) fn build_gear_menu_model(
             && !bp.gap6_keyboard_hints(f.app.prefs.bigpicture_hints),
         gap6_keyboard_play: None,
         host,
+        storage,
         app_id: id,
         title,
         is_soundtrack,
@@ -10725,21 +10772,46 @@ pub(crate) fn apply_gear_menu_action(
             #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
             let _ = id;
         }
-        GameGearAction::BrowseLocalFiles(id) => {
+        GameGearAction::NativeStorage(action, ticket) => {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            if bp.is_steam_skin() && !is_soundtrack_app(&f.app.state, &f.app.local, id) {
-                let copy = bp.installation(f.app,id);
-                let (rows, volume) = gear_current_native_storage(bp,f,id,copy);
-                if let Some((game, volume)) = copy.zip(volume).filter(|_| rows.browse)
-                    && volume.check_launch(&game.install_dir).is_ok()
+            {
+                use super::steam_ui::game_menus::GearStorageAction as S;
+                let id = ticket.app;
+                if is_soundtrack_app(&f.app.state, &f.app.local, id) { return; }
+                let copy = bp.installation(f.app, id).cloned();
+                let live = gear_current_native_storage(bp, f, id, copy.as_ref());
+                if !live.as_ref().is_some_and(|live| ticket.accepts(action, live))
+                    || !gear_native_storage_ready(&ticket, action)
                 {
-                    local::open_folder(&game.install_dir);
-                } else {
                     f.actions.push(Action::Toast(t!("Drive unavailable").into()));
+                    return;
                 }
-                return;
+                match action {
+                    S::Browse => if let Some(copy) = &ticket.selected { local::open_folder(&copy.dir); },
+                    S::Move => {
+                        // Enter the live Installed Files route. The independent
+                        // destination picker still requires its own reviewed target.
+                        let source = bp.page();
+                        bp.manage.property_tab = GamePropertiesTab::InstalledFiles;
+                        bp.open(Page::GameManage(id), f.now);
+                        super::steam_ui::game_menus::remember_gear_move_back(bp, ui.ctx(), source, &ticket);
+                    }
+                    S::Choose => {
+                        // Resume explicit copy selection, never adopt a survivor.
+                        bp.slot.retire();
+                        bp.focus.pause_frame();
+                        bp.focus.current = None;
+                    }
+                }
             }
-            let dir = if is_soundtrack_app(&f.app.state, &f.app.local, id) {
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            let _ = (action, ticket);
+        }
+        GameGearAction::BrowseLocalFiles(id) => {
+            let soundtrack = is_soundtrack_app(&f.app.state, &f.app.local, id);
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if bp.is_steam_skin() && !soundtrack { return; }
+            let dir = if soundtrack {
                 music_copy(&f.app.state, &f.app.local, id).map(|g| g.install_dir)
             } else {
                 bp.installation(f.app, id).map(|g| g.install_dir.clone())
@@ -10749,28 +10821,16 @@ pub(crate) fn apply_gear_menu_action(
             }
         }
         GameGearAction::OpenMoveInstall(id) => {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if bp.is_steam_skin() { return; }
             if !is_soundtrack_app(&f.app.state, &f.app.local, id) {
-                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                if bp.is_steam_skin() {
-                    let copy = bp.installation(f.app,id);
-                    let (rows, volume) = gear_current_native_storage(bp,f,id,copy);
-                    if !rows.move_install || !copy.zip(volume).is_some_and(|(game,volume)|
-                        volume.check_launch(&game.install_dir).is_ok())
-                    {
-                        f.actions.push(Action::Toast(t!("Drive unavailable").into()));
-                        return;
-                    }
-                }
                 bp.manage.property_tab = GamePropertiesTab::InstalledFiles;
                 bp.open(Page::GameManage(id), f.now);
             }
         }
         GameGearAction::OpenChooseInstalledCopy(id) => {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            if bp.slot.active(id) {
-                if bp.is_steam_skin() && !gear_current_native_storage(bp,f,id,bp.installation(f.app,id)).0.choose {
-                    return;
-                }
+            if !bp.is_steam_skin() && bp.slot.active(id) {
                 bp.slot.retire();
                 bp.focus.pause_frame();
                 bp.focus.current = None;
