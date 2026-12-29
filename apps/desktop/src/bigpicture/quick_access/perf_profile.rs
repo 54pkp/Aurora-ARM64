@@ -6448,8 +6448,8 @@ fn view_mode_button(rows: &mut DrawerRows<'_>, label: &str) -> bool {
         ctx.data_mut(|d| d.insert_temp(key, ViewModeActivation { frame: Some(frame), pointer: None }));
         return false;
     };
-    let visible_clip = rows.clip.intersect(rows.ui.clip_rect());
-    let active = rows.active && rows.ui.is_enabled();
+    let visible_clip = performance::view_mode_button_clip(rows.ui, rows.clip);
+    let active = rows.active && rows.ui.is_enabled() && rows.ui.is_visible() && !ctx.will_discard();
     let hit_clip = if active { visible_clip } else { egui::Rect::NOTHING };
     let controller = rows.focus.controller_press_on(id);
     let hit = rows.focus.item(rows.ui, id, face, hit_clip, rows.place);
@@ -6737,17 +6737,22 @@ fn w30_perf_launch_help_is_explicit_complete_and_scope_bound() {
 #[test]
 fn w17_view_mode_real_focus_uses_face_and_consumes_one_activation() {
     use super::super::{focus::Place, steam_ui::qam::performance};
-    for s in [0.85_f32, 1.0, 1.5] {
+    for (s,left,right) in [
+        (0.85_f32,210.0,370.0), (1.0,210.0,370.0), (1.5,210.0,370.0),
+        (1.3396226,1432.8774414,1791.2264404),
+        (1.42,1518.8499756,1899.4099121), (1.4375,1518.8499756,1904.0999756),
+    ] {
         let ctx = egui::Context::default();
         ui::install_fonts(&ctx);
         paint::set_reduced_motion_ctx(&ctx, true);
-        let screen = egui::Rect::from_min_size(pos2(0., 0.), vec2(800., 600.));
+        let screen = egui::Rect::from_min_size(pos2(0., 0.), vec2(1920., 1080.));
         let theme = ui::Theme::daylight();
         let mut focus = super::super::focus::Focus::default();
         let id = qa_id("perf-advanced-view");
         focus.current = Some(id);
+        // Exact live fractional x endpoints, not center-derived size.
         // Keep the native 60-point allocation separate from its 40-point input face.
-        let row = egui::Rect::from_min_size(pos2(210., 160.), vec2(160., 60. * s));
+        let row = egui::Rect::from_min_max(pos2(left,160.),pos2(right,160. + 60. * s));
         let face = performance::view_mode_button_face(row, s).unwrap();
         let mut basic = false;
         let mut now = 0.0;
@@ -6773,6 +6778,7 @@ fn w17_view_mode_real_focus_uses_face_and_consumes_one_activation() {
                 let (registered, place) = rows.focus.focused().unwrap();
                 assert!((registered.top() - face.top()).abs() < 0.001);
                 assert!((registered.bottom() - face.bottom()).abs() < 0.001);
+                assert_eq!((registered.left(), registered.right()), (face.left(),face.right()));
                 assert_eq!(place, Place::Page);
                 performance_settings_title(&mut rows);
                 assert_eq!(rows.focus.current, Some(id));

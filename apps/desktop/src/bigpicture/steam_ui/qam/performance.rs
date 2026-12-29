@@ -212,10 +212,28 @@ const VIEW_MODE_FACE_HEIGHT: f32 = 40.0;
 /// The same rect is used for focus, pointer/touch clipping and painting.
 /// Offscreen faces remain navigable by the host, never by a larger hit row.
 pub(crate) fn view_mode_button_face(row: Rect, scale: f32) -> Option<Rect> {
-    if !primitives::rect_is_finite(row) || !row.is_positive() { return None; }
+    if !primitives::rect_is_finite(row) || !row.is_positive()
+        || !row.width().is_finite() || !row.height().is_finite() { return None; }
     let s = primitives::sanitize_scale(scale);
     let height = (VIEW_MODE_FACE_HEIGHT * s).min(row.height());
-    Some(Rect::from_center_size(row.center(), egui::vec2(row.width(), height)))
+    // Do not reconstruct the original x bounds from center +/- width/2:
+    // at real fractional-scale drawer coordinates that is one ULP wider
+    // on either side and the strict painter would reject the entire face.
+    let top = (row.top() + (row.height() - height) * 0.5).clamp(row.top(), row.bottom());
+    let bottom = (top + height).min(row.bottom());
+    let face = Rect::from_min_max(pos2(row.left(), top), pos2(row.right(), bottom));
+    (face.is_positive() && row.contains_rect(face)).then_some(face)
+}
+
+/// All callers use the same ancestor as the painter, including a narrower
+/// surface painter clip. This never expands an invisible face's hit region.
+pub(crate) fn view_mode_button_clip(ui: &Ui, clip: Rect) -> Rect {
+    let ancestor = clip.intersect(ui.clip_rect()).intersect(ui.painter().clip_rect());
+    if primitives::rect_is_finite(ancestor) && ancestor.is_positive() {
+        ancestor
+    } else {
+        Rect::NOTHING
+    }
 }
 
 /// The mode switch owns no state; the host retains the stable focus item.
@@ -224,9 +242,9 @@ pub(crate) fn draw_view_mode_button(
     ui: &Ui, row: Rect, face: Rect, clip: Rect, scale: f32, focused: bool,
     label: &str, advanced_body: bool,
 ) {
-    let ancestor = clip.intersect(ui.clip_rect()).intersect(ui.painter().clip_rect());
+    let ancestor = view_mode_button_clip(ui, clip);
     if !primitives::rect_is_finite(row) || !row.is_positive()
-        || !primitives::rect_is_finite(face) || !row.contains_rect(face)
+        || !primitives::rect_is_finite(face) || !face.is_positive() || !row.contains_rect(face)
         || !ancestor.is_positive()
     { return; }
     let s = primitives::sanitize_scale(scale);
@@ -1210,27 +1228,80 @@ mod tests {
         let ctx = egui::Context::default();
         ui::install_fonts(&ctx);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1100.0, 720.0));
-        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-            for s in [1.0_f32, 1.25, 1.42, 1.5] {
-                for width in [128.0, 280.0, 380.0] {
-                    let row = Rect::from_min_size(pos2(80.0, 60.0), vec2(width * s, 76.0 * s));
-                    let ticks = ["Off", "1", "2", "3", "4"];
-                    let track = paint_hud_overlay_slider(ui.painter(), row, "Overlay level", "Off",
+        for s in [1.0_f32, 1.25, 1.42, 1.4375, 1.5] {
+            for (width, title, force_wrap) in [
+                (128.0, "Overlay level", false), (280.0, "Overlay level", false),
+                (380.0, "Overlay level", false), (128.0, "Performance overlay level", true),
+            ] {
+                let ticks = ["Off", "1", "2", "3", "4"];
+                let mut row = Rect::NOTHING;
+                let mut track = Rect::NOTHING;
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    // The native host now measures the full title before
+                    // allocation (ae4242326); a fixed 76-point fixture was
+                    // the old intentionally single-line contract.
+                    let height = hud_overlay_row_height(ui.painter(), width * s, s, title);
+                    row = Rect::from_min_size(pos2(80.0, 60.0), vec2(width * s, height * s));
+                    track = paint_hud_overlay_slider(ui.painter(), row, title, "Off",
                         0.0, &ticks, false, s, None);
                     assert!(row.contains_rect(track) && track.is_positive());
-                    assert!(track.center().y < row.top() + 46.0 * s,
+                    let (left, right) = performance_rail_insets(row.width(), s);
+                    let measured = measure_paired_header(ui.painter(), row.width() - left - right, s, title, "");
+                    let single_line = ui.painter().fonts_mut(|fonts| fonts.row_height(&w::font(16.0 * s)));
+                    let extra_title = (measured.title.size().y - single_line).max(0.0);
+                    assert!(!measured.title.elided);
+                    if force_wrap {
+                        assert!(measured.stacked && measured.title.rows.len() > 1 && height > 76.0);
+                    }
+                    if measured.title.rows.len() == 1 {
+                        // Preserve the original compact raised-rail assertion.
+                        assert!(track.center().y < row.top() + 46.0 * s);
+                    }
+                    // The old raised threshold still holds relative to the
+                    // title's *actual* extra ink, not an arbitrary taller row.
+                    assert!(track.center().y - extra_title < row.top() + 46.0 * s,
                         "live HUD rail should no longer sink to the old row-bottom anchor");
+                    assert!(row.top() + measured.title_y + measured.title.size().y
+                        < track.center().y - 12.0 * s);
+                    assert!((track.center().y - row.top() - measured.rail_y).abs() < 0.001);
                     for i in 0..5 {
                         let x = track.left() + track.width() * i as f32 / 4.0;
                         assert!(row.contains(pos2(x, track.center().y)));
                     }
-                    let hidden = ui.painter().with_clip_rect(row.translate(vec2(0.0, 100.0 * s)));
-                    assert_eq!(paint_hud_overlay_slider(&hidden, row, "Overlay level", "Off",
+                    let hidden = ui.painter().with_clip_rect(row.translate(vec2(0.0, row.height() + s)));
+                    assert_eq!(paint_hud_overlay_slider(&hidden, row, title, "Off",
                         0.0, &ticks, false, s, None), Rect::NOTHING);
+                    let cut = Rect::from_min_max(pos2(row.left(), track.center().y - s), row.max);
+                    assert_eq!(paint_hud_overlay_slider(&ui.painter().with_clip_rect(cut), row, title, "Off",
+                        0.0, &ticks, false, s, None), Rect::NOTHING);
+                });
+                out.textures_delta.clear();
+                let painted_title = out.shapes.iter().any(|shape| match &shape.shape {
+                    Shape::Text(t) if t.galley.text() == title => {
+                        let ink = t.galley.rect.translate(t.pos.to_vec2());
+                        !t.galley.elided && shape.clip_rect.expand(0.01).contains_rect(ink)
+                            && ink.bottom() < track.center().y - 12.0 * s
+                    }
+                    _ => false,
+                });
+                assert!(painted_title, "allocated title must be painted completely above the rail");
+                let rail = out.shapes.iter().find_map(|shape| match &shape.shape {
+                    Shape::Rect(r) if r.fill == SpPalette::SLIDER_TRACK_UNFILLED
+                        && (r.rect.height() - 6.0*s).abs() < 0.001
+                        && (r.rect.center().y - track.center().y).abs() < 0.001
+                        => Some(r.rect),
+                    _ => None,
+                }).expect("real full rail at the five-stop centers");
+                assert!((track.left() - rail.left() - 12.0*s).abs() < 0.001);
+                assert!((rail.right() - track.right() - 12.0*s).abs() < 0.001);
+                if width >= 280.0 {
+                    for tick in ticks {
+                        assert!(out.shapes.iter().any(|shape| matches!(&shape.shape,
+                            Shape::Text(t) if t.galley.text() == tick && !t.galley.elided)));
+                    }
                 }
             }
-        });
-        out.textures_delta.clear();
+        }
     }
 
     #[test]
@@ -1485,6 +1556,51 @@ mod tests {
             assert!(!visible.contains(pos2(face.center().x, face.bottom() - s)));
         }
         assert!(view_mode_button_face(Rect::NOTHING, 1.0).is_none());
+    }
+
+    #[test]
+    fn w51_mode_switch_face_preserves_exact_fractional_drawer_bounds_and_paints() {
+        // Both row bounds were reproduced from the actual native rail chain.
+        // The old center-based width exceeds the real row by one ULP.
+        for (s, left, right, overflow) in [
+            (1.3396226_f32, 1432.8774414_f32, 1791.2264404_f32, 1),
+            (1.42_f32, 1518.8499756_f32, 1899.4099121_f32, -1),
+            (1.4375_f32, 1518.8499756_f32, 1904.0999756_f32, 0),
+        ] {
+            let row = Rect::from_min_max(pos2(left, 320.0), pos2(right, 320.0 + VIEW_MODE_ROW_HEIGHT*s));
+            let old = Rect::from_center_size(row.center(), vec2(row.width(), VIEW_MODE_FACE_HEIGHT*s));
+            if overflow > 0 { assert!(old.right() > row.right()); }
+            if overflow < 0 { assert!(old.left() < row.left()); }
+            let face = view_mode_button_face(row, s).unwrap();
+            assert_eq!((face.left(),face.right()), (row.left(),row.right()));
+            assert!(face.is_positive() && row.contains_rect(face));
+            assert!((face.height() - 40.0*s).abs() < 0.001);
+            assert!(!face.contains(pos2(face.center().x, row.top() + s)));
+            assert!(!face.contains(pos2(face.center().x, row.bottom() - s)));
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+            for (label, advanced) in [("Basic View", true), ("Advanced View", false)] {
+                let cut = Rect::from_min_max(screen.min, pos2(screen.right(), face.center().y));
+                for (clip, surface_clip) in [(screen,screen), (cut,screen), (screen,cut)] {
+                    let mut expected = Rect::NOTHING;
+                    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                        ui.set_clip_rect(ui.clip_rect().intersect(surface_clip));
+                        let ancestor = view_mode_button_clip(ui, clip);
+                        assert_eq!(ancestor, clip.intersect(ui.clip_rect()).intersect(ui.painter().clip_rect()));
+                        expected = face.intersect(ancestor);
+                        assert!(expected.is_positive());
+                        draw_view_mode_button(ui,row,face,clip,s,false,label,advanced);
+                    });
+                    out.textures_delta.clear();
+                    let painted = out.shapes.iter().find_map(|shape| match &shape.shape {
+                        Shape::Rect(r) if r.rect == face => Some(shape.clip_rect),
+                        _ => None,
+                    }).expect("the real face must never disappear at fractional coordinates");
+                    assert_eq!(painted, expected, "paint and exact visible hit use identical face clip");
+                }
+            }
+        }
     }
 
     #[test]
