@@ -1,4 +1,4 @@
-use super::{NightPass, Receipt, Scope, coefficients, receipt, receipt_key, safe_wake};
+use super::{NightPass, Receipt, Scope, coefficients, receipt, receipt_key, retire_root_night, safe_output};
 use eframe::{egui_glow::CallbackFn, glow::{self, HasContext}};
 use egui::{Color32, Context, PaintCallback, PaintCallbackInfo, Shape, epaint::ClippedShape};
 use std::{cell::RefCell, sync::{Arc, Mutex, Weak, atomic::{AtomicBool, Ordering}}};
@@ -19,14 +19,22 @@ impl egui::plugin::Plugin for FinalPass {
 
     fn output_hook(&mut self, ctx: &Context, output: &mut egui::FullOutput) {
         let Some((scope, night, fallback)) = self.0.take() else { return };
-        let ready = Scope::current(ctx) == Some(scope) && scope.ppp == output.pixels_per_point;
-        scope.append(ctx, output, night, fallback, ready, super::super::live_tier2_alpha(fallback[3]));
+        if !scope.admits_output(ctx, Scope::current(ctx), output.pixels_per_point) {
+            if scope.is_offered(ctx) {
+                // Even the legacy rectangle belonged to the old target.
+                // Let the next ROOT pass choose its own route and coverage.
+                retire_root_night(ctx);
+                ctx.request_repaint();
+            }
+            return;
+        }
+        scope.append(ctx, output, night, fallback, super::super::live_tier2_alpha(fallback[3]));
     }
 }
 
 impl Scope {
     fn append(self, ctx: &Context, output: &mut egui::FullOutput, night: Option<NightPass>,
-        [r,g,b,_]: [u8;4], ready: bool, safe_alpha: Option<u8>) {
+        [r,g,b,_]: [u8;4], safe_alpha: Option<u8>) {
         let scope = self;
         let screen = scope.screen;
         let old = receipt(ctx, scope);
@@ -34,29 +42,26 @@ impl Scope {
         // the program cache, Context, settings or another frame's callbacks.
         let source = Arc::new(Mutex::new(None));
         if night.is_some() {
-            if ready {
-                let source = Arc::clone(&source);
-                let captured = AtomicBool::new(false);
-                let capture_ctx = ctx.clone();
-                output.shapes.push(ClippedShape::new(screen, Shape::Callback(PaintCallback {
-                    rect: screen,
-                    callback: Arc::new(CallbackFn::new(move |info, painter| {
-                        if !captured.swap(true, Ordering::Relaxed)
-                            && Scope::current(&capture_ctx).is_some_and(|now| now.follows(scope))
-                            && let Ok(mut slot) = source.lock()
-                            && let Some(target) = Target::current(painter.gl(), &info, scope)
-                        {
-                            *slot = target.capture(painter.gl());
-                        }
-                    })),
-                })));
-            }
+            let capture_source = Arc::clone(&source);
+            let captured = AtomicBool::new(false);
+            let capture_ctx = ctx.clone();
+            output.shapes.push(ClippedShape::new(screen, Shape::Callback(PaintCallback {
+                rect: screen,
+                callback: Arc::new(CallbackFn::new(move |info, painter| {
+                    if !captured.swap(true, Ordering::Relaxed)
+                        && scope.admits_draw(&capture_ctx, Scope::current(&capture_ctx))
+                        && let Ok(mut slot) = capture_source.lock()
+                        && let Some(target) = Target::current(painter.gl(), &info, scope)
+                    {
+                        *slot = target.capture(painter.gl());
+                    }
+                })),
+            })));
             if let Some(alpha) = safe_alpha {
                 output.shapes.push(ClippedShape::new(screen, Shape::rect_filled(
                     screen, 0.0, Color32::from_rgba_unmultiplied(r,g,b,alpha))));
             }
         }
-        if !ready { return; }
         let ctx = ctx.clone();
         let consumed = AtomicBool::new(false);
         output.shapes.push(ClippedShape::new(screen, Shape::Callback(PaintCallback {
@@ -65,13 +70,13 @@ impl Scope {
                 if consumed.swap(true, Ordering::Relaxed) { return; }
                 let gl = painter.gl();
                 let image = source.lock().ok().and_then(|mut slot| slot.take());
-                let current = Scope::current(&ctx).is_some_and(|now| now.follows(scope));
+                let current = scope.admits_draw(&ctx, Scope::current(&ctx));
                 let target = current.then(|| Target::current(gl, &info, scope)).flatten();
                 let program = target.and_then(|_| program(gl));
                 let success = match (night, target, program, image) {
                     (None, Some(_), Some(_), None) => true, // Settings capability check only.
                     (Some(grade), Some(target), Some(program), Some((from, texture)))
-                        if from == target && safe_wake() == Some(scope.wake) =>
+                        if from == target && safe_output() == Some(scope.output) =>
                             draw(gl, program, texture, grade),
                     _ => false,
                 };
@@ -92,7 +97,7 @@ impl Scope {
 fn w52_night_orders_gpu_copy_before_legacy_fallback_and_replacement_only_once() {
     let ctx = Context::default();
     let scope = Scope { frame: 0, screen: egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(80.0,60.0)),
-        ppp: 1.0, wake: 1 };
+        ppp: 1.0, output: (1, None) };
     let night = NightPass { tint: Default::default(), strength: 0.7, base: [0;4] };
     let mut offer = FinalPass::default();
     for _ in 0..2 {
@@ -101,20 +106,27 @@ fn w52_night_orders_gpu_copy_before_legacy_fallback_and_replacement_only_once() 
     let (_, grade, fallback) = offer.0.take().unwrap();
     assert!(offer.0.is_none());
     let mut output = egui::FullOutput::default();
-    scope.append(&ctx, &mut output, grade, fallback, true, Some(60));
+    scope.append(&ctx, &mut output, grade, fallback, Some(60));
     let kinds = |out: &egui::FullOutput| out.shapes.iter().map(|s| match s.shape {
         Shape::Callback(_) => 'C', Shape::Rect(_) => 'R', _ => '?',
     }).collect::<String>();
     assert_eq!(kinds(&output), "CRC");
     output.shapes.clear();
-    scope.append(&ctx, &mut output, None, fallback, true, Some(60));
+    scope.append(&ctx, &mut output, None, fallback, Some(60));
     assert_eq!(kinds(&output), "C");
     output.shapes.clear();
-    scope.append(&ctx, &mut output, grade, fallback, false, Some(60));
-    assert_eq!(kinds(&output), "R");
+    scope.append(&ctx, &mut output, grade, fallback, None);
+    assert_eq!(kinds(&output), "CC");
     output.shapes.clear();
-    scope.append(&ctx, &mut output, grade, fallback, false, None);
+
+    // A still-queued but retired offer appends neither legacy nor GPU work.
+    use egui::plugin::Plugin as _;
+    scope.offer(&ctx);
+    offer.queue(scope, grade, fallback);
+    retire_root_night(&ctx);
+    offer.output_hook(&ctx, &mut output);
     assert!(output.shapes.is_empty());
+    assert!(offer.0.is_none());
     output.textures_delta.clear();
 }
 

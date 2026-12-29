@@ -80,6 +80,22 @@ pub(crate) fn scoped_color_feedback_for_wake(
     (crate::odin_resume::recovery::global_wake_epoch() == wake).then_some(receipt)
 }
 
+/// Stable parts of the broker's observed output readback. An output flip is
+/// not a lease and does not prove which application pixels were presented.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ColorOutputIdentity {
+    node: u64,
+    activation: u64,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn color_output_identity(sample: &crate::odin_sway::feedback::LiveDisplayFeedback) -> Option<ColorOutputIdentity> {
+    sample.output_flip.map(|flip| ColorOutputIdentity {
+        node: flip.output_node,
+        activation: flip.activation,
+    })
+}
+
 /// Overrides compositor hardware-CTM support in tests.
 #[cfg(test)]
 pub(crate) fn set_live_compositor_supports_ctm(supported: bool) {
@@ -1064,24 +1080,27 @@ pub(super) mod native_drawer {
         Qam,
     }
 
-    /// The output state of the retained native drawable. No flip counter is
-    /// included: an equivalent fresh compositor receipt is not a visual change.
+    /// The output state of the retained native drawable. Do not key on the
+    /// flip serial: equivalent flips refresh evidence, not the drawable.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(in crate::bigpicture) struct PaintOutput {
         wake: u64,
         evidence: Option<tint_guard::ScopedOutput>,
+        output: Option<ColorOutputIdentity>,
     }
 
     impl PaintOutput {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         pub(in crate::bigpicture) fn capture() -> Self {
             let wake = crate::odin_resume::recovery::global_wake_epoch();
-            let evidence = scoped_color_feedback_for_wake(wake).map(|sample| tint_guard::ScopedOutput {
+            let sample = scoped_color_feedback_for_wake(wake);
+            let evidence = sample.map(|sample| tint_guard::ScopedOutput {
                 managed: sample.managed,
                 hdr: sample.hdr,
                 direct_scanout: sample.direct_scanout,
             });
-            Self { wake, evidence }
+            let output = sample.as_ref().and_then(color_output_identity);
+            Self { wake, evidence, output }
         }
 
         pub(in crate::bigpicture) fn observe(last: &mut Option<Self>, current: Option<Self>) -> bool {
@@ -1396,10 +1415,20 @@ pub(super) mod native_drawer {
         #[test]
         fn w48_retained_drawable_repaints_on_revocation_and_fresh_coverage() {
             let known = known_composited_sdr();
-            let sdr = PaintOutput { wake: 7, evidence: Some(known) };
+            let output = ColorOutputIdentity { node: 10, activation: 100 };
+            let sdr = PaintOutput { wake: 7, evidence: Some(known), output: Some(output) };
+            let different_output = PaintOutput {
+                output: Some(ColorOutputIdentity { node: 11, activation: 101 }),
+                ..sdr
+            };
+            let new_activation = PaintOutput {
+                output: Some(ColorOutputIdentity { activation: 102, ..output }),
+                ..sdr
+            };
+            let no_output_identity = PaintOutput { output: None, ..sdr };
             let expired = PaintOutput {
                 evidence: Some(tint_guard::ScopedOutput { hdr: None, direct_scanout: None, ..known }),
-                ..sdr
+                ..no_output_identity
             };
             let hdr = PaintOutput {
                 evidence: Some(tint_guard::ScopedOutput { hdr: Some(true), ..known }),
@@ -1410,6 +1439,11 @@ pub(super) mod native_drawer {
             for (next, changed) in [
                 (Some(sdr), true),
                 (Some(sdr), false), // equivalent fresh broker evidence
+                (Some(different_output), true), // equal SDR flags/wake, different output
+                (Some(new_activation), true), // same physical node after reactivation
+                (Some(no_output_identity), true),
+                (Some(no_output_identity), false), // no identity is not a new flip
+                (Some(sdr), true),
                 (Some(expired), true),
                 (Some(expired), false),
                 (Some(hdr), true),
