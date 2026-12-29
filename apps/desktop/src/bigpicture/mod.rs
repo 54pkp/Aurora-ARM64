@@ -10198,6 +10198,7 @@ impl BigPicture {
         self.reader_sensitive_cover(ctx) || app.launch_popup.is_some()
             || settings::quick_chat_host::private_surface(self, ctx)
             || input::menu_chords::modal_fenced(ctx)
+            || steam_ui::detail::status_reader_editor_open(ctx)
     }
 
     fn observe_reader_privacy(&self, ctx: &egui::Context, app: &SteamApp) {
@@ -10355,7 +10356,8 @@ impl BigPicture {
         let pin_open = self.pin_modal.is_some();
         // A sensitive owner present at the start of this paint may close on
         // this very input edge; never speak its underlying pre-reveal frame.
-        let speech_sensitive_at_start = self.reader_sensitive_cover(&ctx) || app.launch_popup.is_some();
+        let speech_sensitive_at_start = self.reader_sensitive_cover(&ctx) || app.launch_popup.is_some()
+            || steam_ui::detail::status_reader_editor_open(&ctx);
         self.observe_reader_privacy(&ctx, app);
         // A sensitive owner can close midway through a pass. Require the
         // same public launcher page on both sides of all input handling.
@@ -10563,6 +10565,7 @@ impl BigPicture {
                 || status_typing || achievement_typing)
                 && !drawer_open && !conflict_open && !pin_open && !self.launch_dialog
         };
+        let detail_editor_owned = steam_ui::detail::status_reader_editor_open(&ctx);
         let chinese_ui = i18n::language() == i18n::Lang::SimplifiedChinese;
         let ordinary_chat_pinyin = typing && !activate_open && !local_keyboard
             && !app.demo && !app.exiting && self.launcher_chat_pinyin(&app.state, &ctx, &page);
@@ -10751,7 +10754,7 @@ impl BigPicture {
         // Require a B already in the real pad queue, not a synthesized hint.
         let physical_note_back = self.queued.iter().any(|p| *p == Press::B);
         let raw_recording_a = raw_a_count == 1 && self.pointer_hint.is_none()
-            && !typing && !private_beta_fenced && !embedded_typing && !family_owns_input && !menu_fenced;
+            && !detail_editor_owned && !typing && !private_beta_fenced && !embedded_typing && !family_owns_input && !menu_fenced;
         // Revalidate the actual host immediately before keyboard routing:
         // a private Settings row alone is not a live editor, and a cover or
         // ROOT return pass must not inherit an old draft's Home edge.
@@ -10795,12 +10798,12 @@ impl BigPicture {
                 }
                 quick_access::web_input_guard::KeyboardRouteMode::Normal => {
                     self.drain_presses(input::keyboard_root(
-                        &ctx, typing || local_keyboard || private_beta_owned || quick_chat_owned, quick_chat_home), now)
+                        &ctx, typing || local_keyboard || private_beta_owned || quick_chat_owned || detail_editor_owned, quick_chat_home), now)
                 }
             };
             #[cfg(not(target_os = "linux"))]
             let presses = self.drain_presses(input::keyboard_root(
-                &ctx, typing || local_keyboard || private_beta_owned || quick_chat_owned, quick_chat_home), now);
+                &ctx, typing || local_keyboard || private_beta_owned || quick_chat_owned || detail_editor_owned, quick_chat_home), now);
             presses
         };
         if let Some(shortcut)=menu_shortcut {
@@ -10814,6 +10817,11 @@ impl BigPicture {
             presses.clear();
             retire_root_return_events(&ctx);
         }
+        let detail_editor_allowed = !root_return_replay && !drawer_open && !osk_active
+            && !conflict_open && !activate_open && !pin_open && !self.launch_dialog
+            && !self.launch_modal_owns_input() && !menu_fenced && !family_owns_input
+            && !embedded_typing && !private_beta_owned && !private_beta_fenced && !quick_chat_owned;
+        steam_ui::detail::capture_status_reader_editor(self,&ctx,app,&mut presses,detail_editor_allowed);
         settings::quick_chat_host::route_root(self,&ctx,&mut presses);
         if quick_chat_home && (!settings::quick_chat::is_editing(self, &ctx)
             || settings::quick_chat::preedit_back_this_frame(self, &ctx))
