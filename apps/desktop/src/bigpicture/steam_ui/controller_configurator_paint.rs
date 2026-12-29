@@ -1623,17 +1623,23 @@ pub(crate) struct BindingRowControlLayout {
 impl BindingRowControlLayout {
     pub(crate) fn compute(card: Rect, scale: f32) -> Self {
         let s = primitives::sanitize_scale(scale);
-        let pad = EDITOR_CARD_PAD_CSS * s;
-        let control_h = (CONTROL_H_CSS * s).min((card.height() - 4.0 * s).max(1.0));
+        let pad = (EDITOR_CARD_PAD_CSS * s).min(card.width().max(0.0) * 0.15);
+        let control_h = (CONTROL_H_CSS * s).min((card.height() - 4.0 * s).max(0.0));
         let cy = card.center().y;
         let right_edge = card.right() - pad;
 
-        let available=(card.width()-2.0*pad).max(1.0);
-        let gap=(BINDING_GEAR_GAP_CSS*s).min(available*0.12);
-        let gear_w=(GEAR_BTN_SIZE_CSS*s).min((available-gap)*0.4).max(1.0);
-        let binding_w=(BINDING_BTN_W_CSS*s).min((available-gear_w-gap).max(1.0));
-        let dropdown_w=(STANDALONE_DROPDOWN_W_CSS*s).min(available);
-        let action_w=(INLINE_ACTION_BTN_W_CSS*s).min(available);
+        let available = (card.width() - 2.0 * pad).max(0.0);
+        // The reference 250 CSS group is exact whenever it fits with a
+        // readable left lane. On a compact/high-scale pane it must not eat
+        // the glyph, label and their gap. This same geometry also feeds the
+        // production focus and touch rectangles.
+        let label_reserve = (100.0 * s).min(available * 0.44);
+        let control_budget = (available - label_reserve).max(0.0);
+        let gap = (BINDING_GEAR_GAP_CSS * s).min(control_budget * 0.12);
+        let gear_w = (GEAR_BTN_SIZE_CSS * s).min((control_budget - gap) * 0.4);
+        let binding_w = (BINDING_BTN_W_CSS * s).min((control_budget - gear_w - gap).max(0.0));
+        let dropdown_w = (STANDALONE_DROPDOWN_W_CSS * s).min(control_budget);
+        let action_w = (INLINE_ACTION_BTN_W_CSS * s).min(control_budget);
 
         let gear_btn = Rect::from_min_size(
             pos2(right_edge - gear_w, cy - control_h * 0.5),
@@ -1698,8 +1704,14 @@ pub(crate) fn paint_control_plate(
     ink
 }
 
+fn chevron_scale(rect: Rect, scale: f32) -> f32 {
+    primitives::sanitize_scale(scale).min(rect.width().max(0.0) / 72.0)
+        .min(rect.height().max(0.0) / 24.0)
+}
+
 fn paint_down_chevron(p: &Painter, rect: Rect, ink: Color32, scale: f32) {
-    let s = primitives::sanitize_scale(scale);
+    let s = chevron_scale(rect, scale);
+    if s <= 0.0 { return; }
     let w = 13.4 * s;
     let h = 7.0 * s;
     let cx = rect.right() - 18.3 * s - w * 0.5;
@@ -1995,9 +2007,11 @@ fn paint_binding_value(
 ) {
     let s = primitives::sanitize_scale(scale);
     let (left_pad, right_pad, align) = if dropdown {
-        (16.0 * s, 36.0 * s, Align2::LEFT_CENTER)
+        ((16.0 * s).min(control.width() * 0.25),
+            36.0 * chevron_scale(control, s), Align2::LEFT_CENTER)
     } else {
-        (12.0 * s, 12.0 * s, Align2::CENTER_CENTER)
+        let pad = (12.0 * s).min(control.width() * 0.2);
+        (pad, pad, Align2::CENTER_CENTER)
     };
     let bounds = Rect::from_min_max(
         pos2(control.left() + left_pad, control.top()),
@@ -2026,6 +2040,37 @@ fn paint_binding_value(
     }
 }
 
+// Field captions can wrap inside their own lane just like long bindings.
+// Preserve the short official text baseline, but never draw over a control.
+fn paint_editor_caption(p: &Painter, bounds: Rect, scale: f32, label: &str, ink: Color32) {
+    if !bounds.is_positive() || label.is_empty() { return; }
+    let s = primitives::sanitize_scale(scale);
+    let p = p.with_clip_rect(p.clip_rect().intersect(bounds));
+    let font = w::font(16.0 * s);
+    let anchor = bounds.left_center() - vec2(0.0, 1.4 * s);
+    if paint::text_width(&p, label, font.clone()) <= bounds.width() {
+        paint::line(&p, anchor, Align2::LEFT_CENTER, label, font, ink, bounds.width());
+        return;
+    }
+    let mut job = LayoutJob::simple(label.to_owned(), w::font(14.0 * s), ink, bounds.width());
+    job.wrap.break_anywhere = true;
+    job.wrap.max_rows = 2;
+    job.wrap.overflow_character = Some('…');
+    let galley = p.layout_job(job);
+    if galley.size().y <= bounds.height() {
+        paint::line_galley(&p, bounds.left_center(), Align2::LEFT_CENTER, label, galley, ink);
+    } else {
+        paint::line(&p, anchor, Align2::LEFT_CENTER, label, font, ink, bounds.width());
+    }
+}
+
+fn paint_editor_gear(p: &Painter, rect: Rect, scale: f32, ink: Color32, hole: Color32) {
+    let side = (21.0 * scale).min(rect.width() * 0.7).min(rect.height() * 0.7);
+    if side > 0.0 {
+        paint_solid_gear_icon(p, rect.center(), side, ink, hole);
+    }
+}
+
 /// Paint one standard `1007 × 64 CSS` Configurator binding row accepting a rich
 /// `ConfiguratorIcon` (directional D-pad, trigger full/soft pull, stick touch, trackpad click/touch/dir).
 #[allow(clippy::too_many_arguments)]
@@ -2047,33 +2092,31 @@ pub(crate) fn paint_binding_row_card_icon(
     let card_bg = if row_focused { CARD_FOCUSED_BG } else { CARD_IDLE_BG };
     p.rect_filled(controls.card, primitives::corner_radius(EDITOR_CARD_RADIUS_CSS * s), card_bg);
 
-    let pad = EDITOR_CARD_PAD_CSS * s;
+    let pad = (EDITOR_CARD_PAD_CSS * s).min(card.width().max(0.0) * 0.15);
     let mut left_x = card.left() + pad;
     if let Some(ic) = icon {
-        let g_side = ROW_GLYPH_SIZE_CSS * s;
-        let g_rect = Rect::from_min_size(
-            pos2(left_x, card.center().y - g_side * 0.5),
-            vec2(g_side, g_side),
-        );
-        paint_configurator_icon(p, g_rect, ic, family, false, s);
-        left_x = g_rect.right() + ROW_GLYPH_LABEL_GAP_CSS * s;
+        let g_side = (ROW_GLYPH_SIZE_CSS * s)
+            .min((controls.label_max_right - left_x).max(0.0)).min(card.height().max(0.0));
+        if g_side > 0.0 {
+            let g_rect = Rect::from_min_size(
+                pos2(left_x, card.center().y - g_side * 0.5),
+                vec2(g_side, g_side),
+            );
+            let glyph_painter = p.with_clip_rect(p.clip_rect().intersect(
+                Rect::from_min_max(card.min, pos2(controls.label_max_right, card.bottom()))));
+            paint_configurator_icon(&glyph_painter, g_rect, ic, family, false, s);
+            left_x = g_rect.right() + ROW_GLYPH_LABEL_GAP_CSS * s;
+        }
     }
     if !row_label.is_empty() {
-        let label_w = (controls.label_max_right - left_x).max(1.0);
+        let bounds = Rect::from_min_max(pos2(left_x, card.top()+4.0*s),
+            pos2(controls.label_max_right, card.bottom()-4.0*s));
         let label_ink = if row_focused {
             SpPalette::HIGH_EMPHASIS
         } else {
             SpPalette::FIELD_LABEL
         };
-        paint::line(
-            p,
-            pos2(left_x, card.center().y - 1.4 * s),
-            Align2::LEFT_CENTER,
-            row_label,
-            w::font(16.0 * s),
-            label_ink,
-            label_w,
-        );
+        paint_editor_caption(p, bounds, s, row_label, label_ink);
     }
 
     // Primary 200 × 40 CSS binding button or behavior dropdown
@@ -2091,7 +2134,7 @@ pub(crate) fn paint_binding_row_card_icon(
         ControlVisualState::Unbound => Color32::from_rgb(0x33, 0x36, 0x3E),
         ControlVisualState::Normal => Color32::from_rgb(0x44, 0x46, 0x4D),
     };
-    paint_solid_gear_icon(p, controls.gear_btn.center(), 21.0 * s, gear_ink, gear_hole_bg);
+    paint_editor_gear(p, controls.gear_btn, s, gear_ink, gear_hole_bg);
 
     controls
 }
@@ -2118,15 +2161,9 @@ pub(crate) fn paint_standalone_dropdown_row(
     } else {
         SpPalette::FIELD_LABEL
     };
-    paint::line(
-        p,
-        pos2(card.left() + pad, card.center().y - 1.4 * s),
-        Align2::LEFT_CENTER,
-        row_label,
-        w::font(16.0 * s),
-        label_ink,
-        (controls.standalone_dropdown.left() - card.left() - 2.0 * pad).max(1.0),
-    );
+    let bounds = Rect::from_min_max(pos2(card.left()+pad, card.top()+4.0*s),
+        pos2(controls.standalone_dropdown.left()-pad, card.bottom()-4.0*s));
+    paint_editor_caption(p, bounds, s, row_label, label_ink);
 
     let ink = paint_control_plate(p, controls.standalone_dropdown, dropdown_state, s);
     paint_binding_value(p, controls.standalone_dropdown, s, dropdown_label, ink, true);
@@ -2157,27 +2194,13 @@ pub(crate) fn paint_inline_action_row(
         } else {
             SpPalette::FIELD_LABEL
         };
-        paint::line(
-            p,
-            pos2(card.left() + pad, card.center().y - 1.4 * s),
-            Align2::LEFT_CENTER,
-            row_label,
-            w::font(16.0 * s),
-            label_ink,
-            (controls.inline_action_btn.left() - card.left() - 2.0 * pad).max(1.0),
-        );
+        let bounds = Rect::from_min_max(pos2(card.left()+pad, card.top()+4.0*s),
+            pos2(controls.inline_action_btn.left()-pad, card.bottom()-4.0*s));
+        paint_editor_caption(p, bounds, s, row_label, label_ink);
     }
 
     let ink = paint_control_plate(p, controls.inline_action_btn, button_state, s);
-    paint::line(
-        p,
-        controls.inline_action_btn.center() - vec2(0.0, 1.4 * s),
-        Align2::CENTER_CENTER,
-        button_label,
-        w::font(16.0 * s),
-        ink,
-        (controls.inline_action_btn.width() - 24.0 * s).max(1.0),
-    );
+    paint_binding_value(p, controls.inline_action_btn, s, button_label, ink, false);
     controls
 }
 
@@ -2251,7 +2274,7 @@ pub(crate) fn paint_actionset_row_card(
         ControlVisualState::Unbound => Color32::from_rgb(0x33, 0x36, 0x3E),
         ControlVisualState::Normal => Color32::from_rgb(0x44, 0x46, 0x4D),
     };
-    paint_solid_gear_icon(p, controls.gear_btn.center(), 21.0 * s, gear_ink, gear_hole_bg);
+    paint_editor_gear(p, controls.gear_btn, s, gear_ink, gear_hole_bg);
     controls
 }
 
@@ -2269,15 +2292,7 @@ pub(crate) fn paint_actionset_dual_buttons(
     let (left, right) = layout.actionset_dual_button_rects(y);
     for (rect, label, state) in [(left, left_label, left_state), (right, right_label, right_state)] {
         let ink = paint_control_plate(p, rect, state, s);
-        paint::line(
-            p,
-            rect.center() - vec2(0.0, 1.4 * s),
-            Align2::CENTER_CENTER,
-            label,
-            w::font(16.0 * s),
-            ink,
-            (rect.width() - 24.0 * s).max(1.0),
-        );
+        paint_binding_value(p, rect, s, label, ink, false);
     }
     (left, right)
 }
@@ -2698,6 +2713,60 @@ pub(crate) fn paint_choose_config_page_in_view(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w51_compact_editor_reserves_caption_lane_and_uses_exact_control_hit_rects() {
+        let ctx = egui::Context::default();
+        let caption = "Synthetic long field caption";
+        let value = "Synthetic-binding-command-long";
+        let gyro = "Synthetic gyro behavior caption";
+        let action = "Synthetic calibration button";
+        for width in [720.0, 800.0] {
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 480.0));
+            for s in [1.0, 1.25, 1.42, 1.5] {
+                let shell = EditorShellLayout::compute(screen, s);
+                let card = shell.card_rect(shell.first_content_y(), EDITOR_CARD_H_CSS);
+                let other = card.translate(vec2(0.0, card.height()+EDITOR_CARD_GAP_CSS*s));
+                let third = other.translate(vec2(0.0, card.height()+EDITOR_CARD_GAP_CSS*s));
+                let expected = BindingRowControlLayout::compute(card, s);
+                let expected_drop = BindingRowControlLayout::compute(other, s);
+                let expected_action = BindingRowControlLayout::compute(third, s);
+                let glyph_right = card.left() + (EDITOR_CARD_PAD_CSS + ROW_GLYPH_SIZE_CSS + ROW_GLYPH_LABEL_GAP_CSS) * s;
+                // Old geometry at 150% puts the binding hit rectangle over
+                // the glyph lane and consumes the standalone dropdown label.
+                assert!(expected.label_max_right > glyph_right + 12.0*s);
+                assert!(expected_drop.standalone_dropdown.left() > other.left()+50.0*s);
+                assert!(expected_action.inline_action_btn.left() > third.left()+50.0*s);
+                assert!(card.contains_rect(expected.primary_btn));
+                assert!(card.contains_rect(expected.gear_btn));
+                assert!(!expected.primary_btn.intersect(expected.gear_btn).is_positive());
+                assert!(expected.primary_btn.width() >= paint::MIN_HIT_TARGET_PX);
+                assert!(expected.gear_btn.width()+0.1 >= GEAR_BTN_SIZE_CSS*s);
+                assert!(other.contains_rect(expected_drop.standalone_dropdown));
+                assert!(third.contains_rect(expected_action.inline_action_btn));
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect:Some(screen), ..Default::default() }, |ui| {
+                    let actual = paint_binding_row_card_icon(ui.painter(), card, s, true,
+                        Some(ConfiguratorIcon::DpadUp), paint::GlyphFamily::Xbox, caption, value, true,
+                        ControlVisualState::Focused, ControlVisualState::Normal);
+                    assert_eq!(actual, expected);
+                    assert_eq!(paint_standalone_dropdown_row(ui.painter(), other, s, false, gyro,
+                        "Mouse", ControlVisualState::Normal), expected_drop);
+                    assert_eq!(paint_inline_action_row(ui.painter(), third, s, false, "Calibrate", action,
+                        ControlVisualState::Normal), expected_action);
+                });
+                out.textures_delta.clear();
+                let text_clip = |label:&str| out.shapes.iter().find_map(|shape|
+                    match &shape.shape {
+                        Shape::Text(t) if t.galley.job.text == label => Some(shape.clip_rect),
+                        _ => None,
+                    }).expect("caption/command paint");
+                assert!(text_clip(caption).right() <= expected.primary_btn.left());
+                assert!(expected.primary_btn.contains_rect(text_clip(value)));
+                assert!(text_clip(gyro).right() <= expected_drop.standalone_dropdown.left());
+                assert!(expected_action.inline_action_btn.contains_rect(text_clip(action)));
+            }
+        }
+    }
 
     #[test]
     fn w36_long_binding_uses_bounded_two_line_control_without_changing_hit_geometry() {

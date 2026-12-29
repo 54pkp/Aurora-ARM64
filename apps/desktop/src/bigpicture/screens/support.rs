@@ -186,6 +186,16 @@ fn stack_badge(width: f32, label_px: f32, badge_px: f32, scale: f32) -> bool {
     badge_px > 0.0 && width < label_px + badge_px + 92.0 * scale
 }
 
+fn support_hit(focus: &mut super::super::focus::Focus, ui: &Ui, id: Id, rect: Rect) -> Hit {
+    // A scrolled-off row still participates in controller navigation. A
+    // clipped browser/copy action can only reveal itself, never dispatch.
+    let full = rect.is_positive() && rect.is_finite() && ui.clip_rect().contains_rect(rect)
+        && ui.is_visible() && !ui.is_sizing_pass() && !ui.ctx().will_discard();
+    let mut hit = focus.item(ui, id, rect, if full { ui.clip_rect() } else { Rect::NOTHING }, Place::Page);
+    hit.activated &= full;
+    hit
+}
+
 fn support_row(
     bp: &mut BigPicture,
     ui: &Ui,
@@ -200,7 +210,7 @@ fn support_row(
         return compact_row(bp, ui, f, id, rect, icon, label, badge);
     }
     let s = f.s;
-    let hit = bp.focus.item(ui, id, rect, ui.clip_rect(), Place::Page);
+    let hit = support_hit(&mut bp.focus, ui, id, rect);
     suppress_outer_ring_if_steam(bp, true, hit.focused);
     let p = ui.painter();
     let r = paint::radius(2.0 * s);
@@ -232,7 +242,9 @@ fn support_row(
     let badge_w = if badge.is_empty() {
         0.0
     } else {
-        let max_badge_w = (rect.width() * 0.35).max(1.0);
+        // stack_badge already reserved the measured label. A fixed 35%
+        // cap could still truncate the external-browser disclosure.
+        let max_badge_w = (rect.width() - label_width - 88.0 * s).max(1.0);
         let bw = paint::text_width(p, badge, w::font_semibold(15.0 * s)).min(max_badge_w);
         paint::line(
             p,
@@ -534,6 +546,25 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, owner:
 mod tests {
     use super::*;
     use crate::bigpicture::input::Press;
+
+    #[test]
+    fn w51_support_requires_full_row_before_open_or_copy() {
+        let ctx = egui::Context::default();
+        let mut focus = super::super::super::focus::Focus::default();
+        let id = support_key((7, Some(42)), "open");
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(480.0, 300.0));
+        for (y, expected) in [(280.0, false), (340.0, false), (100.0, true)] {
+            let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                focus.current = Some(id);
+                focus.begin(ui, None, true);
+                let rect = Rect::from_min_size(pos2(40.0, y), vec2(400.0, 93.0));
+                let hit = support_hit(&mut focus, ui, id, rect);
+                assert!(hit.focused);
+                assert_eq!(hit.activated, expected);
+                assert_eq!(focus.focused(), Some((rect, Place::Page)));
+            });
+        }
+    }
 
     #[test]
     fn w27_support_layout_gives_long_badges_a_second_lane() {

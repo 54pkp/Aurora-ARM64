@@ -238,6 +238,25 @@ fn fresh_report_enter(event: &Event) -> bool {
     } if modifiers.is_none())
 }
 
+// Reserve the resting shell even during the keyboard slide. The input
+// belongs to this editor, while the underlying report still shows the
+// last committed draft. Never store the live buffer in QA labels or IDs.
+fn draft_band(screen: Rect, height: f32, top: bool, scale: f32) -> Option<Rect> {
+    if !screen.is_finite() || !screen.is_positive() || !height.is_finite() || height <= 0.0 {
+        return None;
+    }
+    let h = (88.0 * scale).min(screen.height() - height);
+    if h < 12.0 { return None; }
+    let y = if top { screen.top() + height } else { screen.bottom() - height - h };
+    Some(Rect::from_min_size(egui::pos2(screen.left(), y), egui::vec2(screen.width(), h)))
+}
+
+fn draft_origin(inner: Rect, cursor: Rect, text_height: f32) -> egui::Pos2 {
+    let overflow = (text_height - inner.height()).max(0.0);
+    let scroll = (cursor.center().y - inner.height() * 0.5).clamp(0.0, overflow);
+    egui::pos2(inner.left(), inner.top() - scroll)
+}
+
 struct Editor {
     text: String,
     keyboard: osk::OskState,
@@ -336,6 +355,31 @@ impl Editor {
         !multiline_paste && enter
     }
 
+    fn paint_draft(&self, ui: &Ui, band: Rect, s: f32, theme: &ui::Theme) {
+        let band = band.intersect(ui.clip_rect());
+        if band.width() < 20.0 || band.height() < 12.0 { return; }
+        let p = ui.painter().with_clip_rect(band);
+        p.rect_filled(band, 0.0, theme.raised);
+        let inner = band.shrink2(egui::vec2((16.0 * s).min(band.width() * 0.1), (6.0 * s).min(band.height() * 0.12)));
+        let font = ui::widgets::font((18.0 * s).min(inner.height() * 0.68));
+        let p = p.with_clip_rect(inner);
+        if self.text.is_empty() {
+            osk::paint_single_line_field(&p, inner, "", i18n::t!("Edit report"), font, theme,
+                ui.input(|i| i.time), true, 0, false);
+            return;
+        }
+        let galley = p.layout(self.text.clone(), font, theme.text, inner.width());
+        let caret = self.keyboard.caret.min(self.text.chars().count());
+        let cursor = galley.pos_from_cursor(egui::text::CCursor::new(caret));
+        let origin = draft_origin(inner, cursor, galley.size().y);
+        if self.keyboard.selected_all {
+            p.rect_filled(Rect::from_min_size(origin, galley.size()), 0.0, theme.accent.gamma_multiply(0.35));
+        }
+        p.galley(origin, galley, theme.text);
+        let x = (origin.x + cursor.left()).clamp(inner.left() + 1.0, inner.right() - 1.0);
+        p.vline(x, (origin.y + cursor.top())..=(origin.y + cursor.bottom()), egui::Stroke::new(2.0, theme.accent));
+    }
+
     fn frame(&mut self, ui: &Ui, screen: Rect, s: f32, theme: &ui::Theme, now: f64) -> Option<bool> {
         if self.cancel { return Some(false); }
         let frame = ui.ctx().cumulative_frame_nr();
@@ -353,6 +397,12 @@ impl Editor {
             // or a later same-frame Enter cannot commit the edited field;
             // the shared OSK still admits its genuine Cancel gesture.
             self.keyboard.reserve_physical_draft_frame(ui.ctx());
+        }
+        let top = osk::overlay_dock_at_top_for_ctx(ui.ctx(), screen, s, &self.keyboard);
+        let height = osk::overlay_height_for_ctx(ui.ctx(), screen, s, &self.keyboard);
+        // Extended-key popups must paint above the draft.
+        if let Some(band) = draft_band(screen, height, top, s) {
+            self.paint_draft(ui, band, s, theme);
         }
         let actions = osk::draw_overlay(&mut self.keyboard, ui, theme, s, screen, now, i18n::t!("Done"), input);
         // The first draw may see an old pointer release (including on another
@@ -388,6 +438,33 @@ mod tests {
     }
     fn release(key: Key) -> Event {
         Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers: egui::Modifiers::NONE }
+    }
+
+    #[test]
+    fn w51_live_report_caret_stays_outside_both_keyboard_docks() {
+        let ctx = Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(egui::pos2(31.0, 17.0), egui::vec2(640.0, 420.0));
+        let text = "Step one\n設定とヘルプ\n".repeat(35);
+        let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            for scale in [1.0, 1.42, 2.0] {
+                for top in [false, true] {
+                    let height = screen.height() - 44.0;
+                    let band = draft_band(screen, height, top, scale).unwrap();
+                    assert!(screen.contains_rect(band));
+                    if top { assert!(band.top() >= screen.top() + height); }
+                    else { assert!(band.bottom() <= screen.bottom() - height); }
+                    let inner = band.shrink(5.0);
+                    let galley = ui.painter().layout(text.clone(), ui::widgets::font(18.0), egui::Color32::WHITE, inner.width());
+                    for caret in [0, 120, text.chars().count()] {
+                        let cursor = galley.pos_from_cursor(egui::text::CCursor::new(caret));
+                        let origin = draft_origin(inner, cursor, galley.size().y);
+                        assert!((inner.top()..=inner.bottom()).contains(&(origin.y + cursor.center().y)));
+                    }
+                }
+            }
+        });
+        assert!(draft_band(screen, screen.height(), false, 2.0).is_none());
     }
 
     #[test]
@@ -563,6 +640,9 @@ mod tests {
         confirm(&mut f, 1);
         let old = f.begin_send(4, Some(Service(8))).unwrap();
         assert_eq!(f.stage, Stage::Sending);
+        assert!(f.begin_send(4, Some(Service(8))).is_none());
+        assert!(f.begin_send(5, Some(Service(8))).is_none());
+        assert_eq!(f.request, Some(old));
         assert!(f.terminal(old, Err(())));
         assert_eq!(f.stage, Stage::Failed);
         f.retry();

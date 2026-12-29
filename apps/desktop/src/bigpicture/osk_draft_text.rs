@@ -13,6 +13,8 @@ pub(super) struct DraftTextInput {
     // on a later accepted frame. Do not confuse it with new literal text.
     retired_preedit: bool,
     ime_owns_backspace: bool,
+    // Repeats belong to the draft that received the original down edge.
+    draft_backspace_down: bool,
 }
 
 impl DraftTextInput {
@@ -29,6 +31,9 @@ impl DraftTextInput {
         }
         let replay = self.frame == Some(frame);
         if !replay {
+            if frame.checked_sub(1) != self.frame {
+                self.draft_backspace_down = false;
+            }
             self.frame = Some(frame);
             self.inhibits_confirmation = self.platform_preedit;
             self.ime_owns_backspace = self.platform_preedit;
@@ -106,15 +111,27 @@ impl DraftTextInput {
                 }
                 false
             });
-            // If the platform IME already handled Backspace, do not let the
-            // same key erase committed draft text or a separate OSK spelling.
-            if self.inhibits_confirmation || self.ime_owns_backspace {
-                input.events.retain(|event| match event {
-                    Event::Key { key: Key::Enter, .. } => !self.inhibits_confirmation,
-                    Event::Key { key: Key::Backspace, .. } => !self.ime_owns_backspace,
-                    _ => true,
-                });
+            // The IME can finish while Backspace is still held. A repeat
+            // after commit/cancel must not start deleting the committed text,
+            // including when the window has already opened another draft.
+            let editable = accept && !self.ime_owns_backspace;
+            if !editable {
+                self.draft_backspace_down = false;
             }
+            input.events.retain(|event| match event {
+                Event::Key { key: Key::Enter, .. } => !self.inhibits_confirmation,
+                Event::Key { key: Key::Backspace, pressed, repeat, .. } => {
+                    if !editable || replay {
+                        return false;
+                    }
+                    if *pressed && *repeat {
+                        return self.draft_backspace_down;
+                    }
+                    self.draft_backspace_down = *pressed;
+                    true
+                }
+                _ => true,
+            });
         });
         ctx.data_mut(|data| data.insert_temp(pending,self.platform_preedit || self.retired_preedit));
         (text, self.inhibits_confirmation)
@@ -199,6 +216,32 @@ mod tests {
             (String::new(), true, Vec::new()));
         assert_eq!(run(&mut state, &ctx, vec![down.clone(), up.clone()], true),
             (String::new(), false, vec![down, up]));
+    }
+
+    #[test]
+    fn w51_held_ime_backspace_cannot_erase_a_commit_or_cross_drafts() {
+        let ctx = Context::default();
+        let mut state = DraftTextInput::default();
+        let down = backspace(true, false);
+        let up = backspace(false, false);
+        let repeat = backspace(true, true);
+        let _ = run(&mut state, &ctx, vec![preedit("ni"), down.clone()], true);
+        let commit = Event::Ime(ImeEvent::Commit("你你👩‍💻".into()));
+        assert_eq!(run(&mut state, &ctx, vec![commit], true),
+            ("你你👩‍💻".into(), true, vec![]));
+        assert_eq!(run(&mut state, &ctx, vec![repeat.clone()], true).2, vec![]);
+        let _ = run(&mut state, &ctx, vec![up.clone()], true);
+        assert_eq!(run(&mut state, &ctx, vec![down.clone()], true).2, vec![down.clone()]);
+        assert_eq!(run(&mut state, &ctx, vec![repeat.clone()], true).2, vec![repeat.clone()]);
+        ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
+        assert!(run(&mut state, &ctx, vec![repeat.clone()], true).2.is_empty());
+        let _ = run(&mut state, &ctx, vec![up.clone(), down.clone()], true);
+        let _ = run(&mut state, &ctx, vec![], false);
+        assert_eq!(run(&mut state, &ctx, vec![repeat.clone()], true).2, vec![]);
+        let mut next = DraftTextInput::default();
+        assert_eq!(run(&mut next, &ctx, vec![repeat], true).2, vec![]);
+        let _ = run(&mut next, &ctx, vec![up], true);
+        assert_eq!(run(&mut next, &ctx, vec![down.clone()], true).2, vec![down]);
     }
 
     #[test]

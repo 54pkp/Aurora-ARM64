@@ -227,11 +227,11 @@ pub(crate) fn draw_action(
     } else {
         rows.theme.text_faint
     };
-    let measure = |medium, ink| {
+    let measure = |medium, ink, size| {
         let font = if medium {
-            w::font_medium(style.font)
+            w::font_medium(size)
         } else {
-            w::font(style.font)
+            w::font(size)
         };
         let mut job =
             egui::text::LayoutJob::simple(title.to_owned(), font, ink, label_width);
@@ -240,15 +240,24 @@ pub(crate) fn draw_action(
         job.wrap.overflow_character = None;
         rows.ui.painter().layout_job(job)
     };
-    let normal_label = measure(high_contrast, normal_ink);
-    let focused_label = enabled.then(|| measure(style.emphasize_focus, SpPalette::FOCUS_INK));
-    // Reserve the maximum of both layouts so receiving focus cannot move
-    // the button under a finger or cause the drawer to chase a new row height.
-    let label_h = normal_label
-        .size()
-        .y
-        .max(focused_label.as_ref().map_or(0.0, |g| g.size().y));
-    let height = style.min_height.max(label_h + 2.0 * style.pad_y);
+    // Scroll cannot reveal a button taller than the whole viewport. Fit
+    // both weights together, without using the current visible slice of the
+    // row (which would make its geometry change while scrolling).
+    let layout = |size| {
+        let normal = measure(high_contrast, normal_ink, size);
+        let focused = enabled.then(|| measure(style.emphasize_focus, SpPalette::FOCUS_INK, size));
+        let h = normal.size().y.max(focused.as_ref().map_or(0.0, |g| g.size().y));
+        (normal, focused, style.min_height.max(h + 2.0 * style.pad_y))
+    };
+    let mut labels = layout(style.font);
+    if clip.is_positive() && clip.height() >= style.min_height && labels.2 > clip.height() {
+        for ratio in [0.9, 0.8, 0.7, 0.6, 0.5] {
+            let size = (style.font * ratio).max(14.0).min(style.font);
+            labels = layout(size);
+            if labels.2 <= clip.height() || size <= 14.0 { break; }
+        }
+    }
+    let (normal_label, focused_label, height) = labels;
     let rect = Rect::from_min_max(
         pos2(rows.span.min, rows.y),
         pos2(rows.span.max, rows.y + height),
@@ -483,6 +492,37 @@ mod tests {
             Shape::Text(g) => g.galley.job.text == text,
             Shape::Vec(children) => children.iter().any(|child| has_text(child, text)),
             _ => false,
+        }
+    }
+
+    #[test]
+    fn w51_help_report_action_fits_a_short_view_without_slice_reflow() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(185.0, 170.0));
+        let theme = ui::Theme::daylight();
+        let id = Id::unique("report-action");
+        let mut focus = Focus::default();
+        for title in ["Review your report before submitting", "送信する前にレポートを確認する", "提交前请先检查反馈内容"] {
+            let mut first = None;
+            for y in [0.0, 140.0] {
+                let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
+                    focus.current = Some(id);
+                    focus.begin(ui, None, false);
+                    let mut rows = super::super::DrawerRows {
+                        ui, theme: &theme, focus: &mut focus, clip: view, span: view.x_range(),
+                        y, s: 2.25, active: true, place: Place::Page, open_style: true,
+                    };
+                    let style = ActionStyle { min_height: 90.0, gap: 20.0, font: 36.0, pad_x: 15.0,
+                        pad_y: 10.0, radius: 2.0, emphasize_focus: true };
+                    let (activated, full) = draw_action(&mut rows, id, title, true, style);
+                    assert!(!activated);
+                    assert_eq!(full, y == 0.0);
+                    let height = rows.y - y - style.gap;
+                    assert!(height >= style.min_height && height <= view.height());
+                    assert!((height - *first.get_or_insert(height)).abs() < 0.001);
+                });
+            }
         }
     }
 

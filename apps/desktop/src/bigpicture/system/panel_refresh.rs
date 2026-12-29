@@ -683,13 +683,20 @@ pub(crate) fn parse_sway_get_outputs_refresh(
 }
 
 #[cfg(any(test, target_os = "linux"))]
+pub(super) fn unique_active_sway_output<'a>(outputs: &'a [Value], name: &str) -> Option<&'a Value> {
+    // Count all records before testing activity: a stale inactive twin still
+    // makes the connector ambiguous. Older Sway replies can omit power.
+    let mut matching = outputs.iter().filter(|out| out["name"].as_str() == Some(name));
+    let out = matching.next()?;
+    (matching.next().is_none() && out["active"].as_bool() == Some(true)
+        && out.get("power").is_none_or(|power| power.as_bool() == Some(true)))
+        .then_some(out)
+}
+
+#[cfg(any(test, target_os = "linux"))]
 fn parse_sway_get_outputs_mhz(raw: &str, output_name: &str) -> Option<u32> {
     let root: Value = serde_json::from_str(raw).ok()?;
-    let outputs = root.as_array()?;
-    let mut matching = outputs.iter().filter(|out| out["name"].as_str() == Some(output_name));
-    let out = matching.next()?;
-    if matching.next().is_some() || out["active"].as_bool() != Some(true)
-        || out["power"].as_bool() == Some(false) { return None; }
+    let out = unique_active_sway_output(root.as_array()?, output_name)?;
     let mode = out["current_mode"].as_object()?;
     if output_name == ODIN3_SWAY_OUTPUT &&
         (mode.get("width")?.as_u64()? != u64::from(ODIN3_NATIVE_WIDTH)
@@ -1651,6 +1658,20 @@ mod tests {
             live_60: None,
         };
         assert_eq!(all_none.format_timing_summary(), None);
+    }
+
+    #[test]
+    fn w51_panel_readback_rejects_invalid_power_and_inactive_twins() {
+        let panel = serde_json::json!({"name":"DSI-1","active":true,
+            "current_mode":{"width":1080,"height":1920,"refresh":120088}});
+        let parse = |rows: Value| parse_sway_get_outputs_mhz(&rows.to_string(), ODIN3_SWAY_OUTPUT);
+        assert_eq!(parse(serde_json::json!([panel, {"name":"DP-1","active":true}])), Some(120088));
+        assert_eq!(parse(serde_json::json!([panel, {"name":"DSI-1","active":false}])), None);
+        for power in [Value::Null, Value::Bool(false), Value::String("false".into())] {
+            let mut invalid = panel.clone();
+            invalid["power"] = power;
+            assert_eq!(parse(serde_json::json!([invalid])), None);
+        }
     }
 
     #[test]

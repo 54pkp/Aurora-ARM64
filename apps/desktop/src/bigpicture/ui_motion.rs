@@ -19,6 +19,39 @@ pub const CARD_SCALE_FOCUSED: f32 = 1.04;
 
 const RECT_EPSILON_PX: f32 = 0.25;
 
+/// Identity of the existing native resume/input monitor, not a new clock or
+/// route. A window can resume with no intervening paint and a still-valid
+/// page id; old translated ink and pointer fences must not cross that edge.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct TabMotionBoundary {
+    wake: u64,
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    input: Option<crate::odin_resume::InputStamp>,
+}
+
+pub(super) fn tab_motion_boundary(ctx: &egui::Context) -> (TabMotionBoundary, bool) {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let wake = crate::odin_resume::recovery::global_wake_epoch();
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let wake = 0;
+    tab_motion_boundary_at(ctx, wake)
+}
+
+pub(super) fn tab_motion_boundary_at(ctx: &egui::Context, wake: u64) -> (TabMotionBoundary, bool) {
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    {
+        let input = ctx.data(|d| d.get_temp::<crate::odin_resume::Input>(egui::Id::NULL));
+        let stamp = input.as_ref().map(crate::odin_resume::Input::stamp);
+        // The read-only stamp already belongs to the native input owner.
+        // Never keep a motion source while that owner is preparing/retired.
+        let blocked = input.as_ref().zip(stamp)
+            .is_some_and(|(input, stamp)| !input.accepts(stamp));
+        (TabMotionBoundary { wake, input: stamp }, blocked)
+    }
+    #[cfg(not(any(test, all(target_os = "linux", target_arch = "aarch64"))))]
+    { let _ = ctx; (TabMotionBoundary { wake }, false) }
+}
+
 /// Clamp a frame delta time strictly into `0.0..=0.05` seconds.
 ///
 /// Non-finite (`NaN`, `±inf`) and negative inputs safely clamp to `0.0`.

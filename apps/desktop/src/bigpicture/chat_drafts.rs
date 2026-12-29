@@ -936,8 +936,14 @@ impl Drafts {
             && self.reader.is_none_or(|view| view.owner == state.steam_id && self.target == Some(view.target)
                 && state.phase == client::state::Phase::LoggedIn && view.epoch == state.launch_epoch)
             && !self.navigation_blocked && match self.target {
-            Some(ChatTarget::Group(group, room)) => state.chat_groups.get(&group)
-                .and_then(|g| g.channel(room)).is_some_and(|ch| !ch.voice_allowed),
+            Some(ChatTarget::Group(group, room)) => group != 0 && room != 0
+                && state.chat_groups.get(&group).filter(|g| g.id == group).is_some_and(|g| {
+                    // During a roster refresh duplicate/conflicting channel IDs
+                    // are not one authenticated text draft. Never use first-row
+                    // wins while the picker or physical editor owns input.
+                    let mut live = g.rooms.iter().filter(|ch| ch.id == room);
+                    live.next().is_some_and(|ch| !ch.voice_allowed) && live.next().is_none()
+                }),
             Some(ChatTarget::Friend(_)) => true,
             None => false,
         }
@@ -2056,6 +2062,20 @@ mod tests {
             ..Default::default()
         });
         assert!(d.accepts_editor_input(&state));
+        // An exact group ID and only one matching text channel are required
+        // for the same captured draft, including picker insert/caret edits.
+        state.chat_groups.get_mut(&3).unwrap().rooms.push(model::ChatRoomChannel {
+            id: 4, voice_allowed: true, ..Default::default()
+        });
+        assert!(!d.accepts_picker_owner(&state));
+        assert!(!d.accepts_editor_input(&state));
+        state.chat_groups.get_mut(&3).unwrap().rooms[1].voice_allowed = false;
+        assert!(!d.accepts_picker_owner(&state));
+        state.chat_groups.get_mut(&3).unwrap().rooms.pop();
+        state.chat_groups.get_mut(&3).unwrap().id = 6;
+        assert!(!d.accepts_picker_owner(&state));
+        state.chat_groups.get_mut(&3).unwrap().id = 3;
+        assert!(d.accepts_picker_owner(&state));
         state.chat_groups.get_mut(&3).unwrap().rooms[0].voice_allowed = true;
         assert!(!d.accepts_editor_input(&state));
         d.suspend(0);
