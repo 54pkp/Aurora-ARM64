@@ -685,6 +685,7 @@ impl TrackReceipt {
 #[derive(Default)]
 pub(super) struct Panel {
     preview: Option<(Output, Output)>,
+    output_press: Option<egui::Rect>,
     app_volume: super::app_volume_target::Gate,
     mixer: super::app_volume_target::Mixer,
     mixer_open: bool,
@@ -1103,7 +1104,70 @@ impl Panel {
     }
 
     pub(super) fn cancel(&mut self) -> bool {
+        self.output_press = None;
         self.preview.take().is_some()
+    }
+
+    fn output_choice(
+        &mut self, rows: &mut DrawerRows<'_>, rect: egui::Rect, step: Step,
+        current: &Output, outputs: &[Output], ready: bool,
+    ) -> (super::super::focus::Hit, bool, Option<Output>) {
+        let item = qa_id("system-output");
+        if rows.focus.current != Some(item) {
+            self.preview = None;
+        }
+        let ctx = rows.ui.ctx().clone();
+        let viewport = rows.clip.intersect(rows.ui.clip_rect());
+        let whole = super::super::steam_ui::qam::rail::complete_activity_row(rect, viewport).is_some();
+        let active = rows.active;
+        let live = whole && active && ready && rows.ui.is_enabled() && rows.ui.is_visible() && !ctx.will_discard();
+        // Keep the logical row and its natural height for controller reveal,
+        // but a partial row cannot expose a pointer response or authorize A.
+        rows.active = live;
+        let (hit, steam_skin) = qa_tile(rows, item, rect);
+        rows.active = active;
+        if !live {
+            self.cancel();
+            return (hit, steam_skin, None);
+        }
+
+        let (down, pressed, released, pos) = ctx.input(|i| {
+            let p = &i.pointer;
+            (p.primary_down(), p.primary_pressed(), p.primary_released(), p.interact_pos())
+        });
+        let (delta, confirm) = if down || pressed || released {
+            let response = hit.response.as_ref();
+            let owns_row = response.is_some_and(|r| {
+                (r.is_pointer_button_down_on() || r.clicked()) && pos.is_some_and(|p| rect.contains(p))
+            });
+            if pressed {
+                self.output_press = owns_row.then_some(rect);
+            }
+            if released {
+                let armed = self.output_press.take() == Some(rect);
+                let pos = response.filter(|r| r.clicked()).and_then(|r| r.interact_pointer_pos())
+                    .filter(|p| rect.contains(*p));
+                // A release after clipping never inherits the revealed row,
+                // even if egui still recognizes the original contact.
+                let Some(pos) = pos.filter(|_| armed) else { return (hit, steam_skin, None) };
+                let delta = if pos.x > rect.right() - 52.0 * rows.s { 1 }
+                    else if pos.x < rect.left() + 52.0 * rows.s { -1 } else { 0 };
+                (delta, true)
+            } else {
+                if !owns_row || self.output_press != Some(rect) {
+                    self.output_press = None;
+                }
+                return (hit, steam_skin, None);
+            }
+        } else {
+            self.output_press = None;
+            if !Self::directed_at(rows, step, "system-output") {
+                return (hit, steam_skin, None);
+            }
+            (step.delta, hit.activated)
+        };
+        let next = self.choose(current, outputs, delta, confirm);
+        (hit, steam_skin, next)
     }
 
     // One step previews a stable identity. Only a separate confirmation
@@ -1414,46 +1478,22 @@ impl Panel {
             rows.note(t!("Checking changes…"));
         }
         if let Some(output) = &controls.current {
-            let item = qa_id("system-output");
-            if !rows.active || rows.focus.current != Some(item) || controls.pending_audio || controls.switching {
-                self.cancel();
-            }
             // Keep the focus target registered during readback. Otherwise
             // Focus::end moves the controller back to the first status tile.
             if controls.outputs.len() > 1 {
                 // Register the full tile, including both the title and selected device.
                 let rect = rows.next_rect(super::OUTPUT_CHOICE_HEIGHT);
-                let (hit, steam_skin) = qa_tile(rows, item, rect);
+                let ready = same_output && !controls.switching && !controls.pending_audio;
+                let (hit, steam_skin, next) = self.output_choice(rows, rect, step, output, &controls.outputs, ready);
+                if let Some(next) = next {
+                    play_sound(rows.ui.ctx(), bp, f, Cue::Confirm);
+                    bp.system.switch_output(output, &next, &ctx);
+                    ctx.request_repaint();
+                }
                 let s = rows.s;
                 let title_fg = if steam_skin && hit.focused { palette.focus_text } else { rows.theme.text };
                 let sub_fg = if steam_skin && hit.focused { palette.focus_subtext } else { rows.theme.text_dim };
-                let name_y = rect.bottom() - 26.0 * s;
-                let name_at = pos2(rect.center().x, name_y);
-                // Scrolling the selected name out of view revokes confirmation,
-                // even if the focus ID survives a layout change.
-                if !rows.clip.contains(name_at) {
-                    self.cancel();
-                } else if same_output && rows.active && !controls.switching && !controls.pending_audio {
-                    let mut delta = if step.item == Some(item) { step.delta } else { 0 };
-                    if let Some(pos) =
-                        hit.response.as_ref().filter(|r| r.clicked()).and_then(|r| r.interact_pointer_pos())
-                    {
-                        if pos.x < rect.left() + 52.0 * s {
-                            delta = -1;
-                        }
-                        if pos.x > rect.right() - 52.0 * s {
-                            delta = 1;
-                        }
-                    }
-                    if (delta != 0 || hit.activated)
-                        && Self::directed_at(rows, step, "system-output")
-                        && let Some(next) = self.choose(output, &controls.outputs, delta, hit.activated)
-                    {
-                        play_sound(rows.ui.ctx(), bp, f, Cue::Confirm);
-                        bp.system.switch_output(output, &next, &ctx);
-                        ctx.request_repaint();
-                    }
-                }
+                let name_at = pos2(rect.center().x, rect.bottom() - 26.0 * s);
                 let text = if self.preview.is_some() { t!("Apply output") } else { t!("Default output") };
                 let p = rows.ui.painter();
                 let title_y = rect.top() + 26.0 * s;
@@ -2169,6 +2209,91 @@ mod tests {
         assert!(p.preview.is_none());
         assert_eq!(p.choose(&c, &[a.clone(), b.clone()], 1, false), None);
         assert!(p.preview.is_none());
+    }
+
+    #[test]
+    fn w52_output_choice_loses_clipped_preview_and_requires_fresh_touch_or_a() {
+        use super::super::super::{focus::{Focus, Place}, steam_skin_switch::ActiveSkin};
+        use egui::{Event, Modifiers, PointerButton, RawInput, Rect, TouchDeviceId, TouchId, TouchPhase};
+
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        ctx.data_mut(|d| d.insert_temp(egui::Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
+        let screen = Rect::from_min_max(pos2(0.0, 0.0), pos2(800.0, 520.0));
+        let pane = Rect::from_min_max(pos2(180.0, 60.0), pos2(700.0, 445.0));
+        let span = super::super::super::steam_ui::qam::panel_paint::qam_content_span(pane, 1.5);
+        let y = 110.0;
+        let row = Rect::from_min_size(pos2(span.min, y), egui::vec2(span.span(), super::super::OUTPUT_CHOICE_HEIGHT * 1.5));
+        let pos = row.center();
+        let name_at = pos2(pos.x, row.bottom() - 26.0 * 1.5);
+        let cut_top = Rect::from_min_max(pos2(pane.left(), y + 44.0 * 1.5), pane.max);
+        let cut_side = Rect::from_min_max(pane.min, pos2(row.right() - 6.0, pane.bottom()));
+        assert!(cut_top.contains(name_at) && !cut_top.contains_rect(row));
+        assert!(cut_side.contains(name_at) && !cut_side.contains_rect(row));
+        let theme = ui::Theme::daylight();
+        let item = qa_id("system-output");
+        let mut focus = Focus::default();
+        focus.current = Some(item);
+        let mut panel = Panel::default();
+        let a = output(1);
+        let b = output(2);
+        let choices = [a.clone(), b.clone()];
+        let contact = |down| vec![
+            Event::Touch { device_id: TouchDeviceId(1), id: TouchId(1),
+                phase: if down { TouchPhase::Start } else { TouchPhase::End }, pos, force: None },
+            Event::PointerMoved(pos),
+            Event::PointerButton { pos, button: PointerButton::Primary, pressed: down, modifiers: Modifiers::NONE },
+        ];
+        // Drive the same focus registration and selection reducer as show().
+        // The switch result is the sole intent that may reach the audio worker.
+        for (i, (drawer_clip, ui_clip, press, delta, events, preview, switch)) in [
+            (pane, pane, false, 0, vec![], false, false),
+            (cut_top, pane, false, 1, vec![], false, false),
+            (pane, pane, false, 1, vec![], true, false),
+            (cut_top, pane, true, 0, vec![], false, false),
+            (pane, pane, false, 1, vec![], true, false),
+            (pane, cut_side, true, 0, vec![], false, false),
+            (cut_top, pane, false, 0, contact(true), false, false),
+            (pane, pane, false, 0, contact(false), false, false),
+            (pane, pane, false, 1, vec![], true, false),
+            (pane, pane, false, 0, contact(true), true, false),
+            (cut_top, pane, false, 0, vec![], false, false),
+            (pane, pane, false, 0, contact(false), false, false),
+            (pane, pane, false, 0, contact(true), false, false),
+            (pane, pane, false, 0, contact(false), true, false),
+            (pane, pane, false, 0, contact(true), true, false),
+            (pane, pane, false, 0, contact(false), false, true),
+            (pane, pane, true, 0, vec![], true, false),
+            (pane, pane, true, 0, vec![], false, true),
+        ].into_iter().enumerate() {
+            let mut next = None;
+            let mut out = ctx.run_ui(RawInput {
+                screen_rect: Some(screen), time: Some(1.0 + 0.2 * i as f64), events,
+                ..Default::default()
+            }, |ui| {
+                let mut body = ui.new_child(egui::UiBuilder::new().max_rect(pane));
+                body.set_clip_rect(ui_clip);
+                focus.begin(&body, None, press);
+                let mut rows = DrawerRows {
+                    ui: &body, theme: &theme, focus: &mut focus, clip: drawer_clip,
+                    span, y, s: 1.5, active: true, place: Place::Page, open_style: true,
+                };
+                let actual = rows.next_rect(super::super::OUTPUT_CHOICE_HEIGHT);
+                assert_eq!(actual, row);
+                let (hit, _, chosen) = panel.output_choice(&mut rows, actual, Step { item: Some(item), delta }, &a, &choices, true);
+                next = chosen;
+                assert_eq!(rows.focus.focused().map(|(r, _)| r), Some(row), "logical row in frame {i}");
+                if drawer_clip != pane || ui_clip != pane {
+                    assert!(hit.response.is_none(), "partial pointer hit in frame {i}");
+                    if press { assert!(rows.focus.moved, "clipped A still reveals frame {i}"); }
+                }
+                rows.focus.end(&[item], item);
+            });
+            out.textures_delta.clear();
+            assert_eq!(focus.current, Some(item), "focus in frame {i}");
+            assert_eq!(panel.preview.is_some(), preview, "preview in frame {i}");
+            assert_eq!(next.as_ref(), switch.then_some(&b), "write intent in frame {i}");
+        }
     }
 
     #[test]
