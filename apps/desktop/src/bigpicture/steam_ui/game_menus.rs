@@ -3219,7 +3219,7 @@ impl PropertiesDropdownKind {
     }
 
     fn requires_preference_key(self) -> bool {
-        matches!(self, Self::Language | Self::Resolution | Self::SteamInput)
+        matches!(self, Self::Language | Self::Resolution | Self::SteamInput | Self::AutoUpdate)
     }
 
     fn origin(self, app: AppId) -> Id {
@@ -3251,6 +3251,7 @@ struct PropertiesDropdownSession {
     preference_key: Option<Id>,
     back: Option<PropertiesPickerReturn>,
     steam_input_review: Option<SteamInputReview>,
+    auto_update_expected: Option<u8>,
     // Resolution's real extra supported modes share the same owner/visit
     // ticket. Entering/leaving the sub-list never performs a save.
     resolution_more: bool,
@@ -3271,13 +3272,18 @@ impl PropertiesDropdownSession {
             .then_some(Self {
                 scope, kind, last_frame: frame, opened_frame: frame,
                 input: PropertiesDropdownInput::default(), preference_key: None, back: None,
-                steam_input_review: None, resolution_more: false,
+                steam_input_review: None, auto_update_expected: None, resolution_more: false,
             })
     }
 
     fn preference_current(&self, live_key: Option<Id>) -> bool {
         !self.kind.requires_preference_key()
             || self.preference_key.is_some() && self.preference_key == live_key
+    }
+
+    fn auto_review_current(&self, live: Option<u8>) -> bool {
+        self.kind != PropertiesDropdownKind::AutoUpdate
+            || self.auto_update_expected.is_some() && self.auto_update_expected == live
     }
 
     fn current(&self, live: Option<PropertiesDropdownScope>, frame: u64) -> bool {
@@ -4789,6 +4795,97 @@ fn property_global_background_downloads(f: &mut Frame<'_>) -> Option<bool> {
     })
 }
 
+/// A single registered, visible property row, bound to its exact page visit,
+/// account/login, load revision and displayed boolean. The row's existing
+/// focus activation is necessary but not sufficient for a side effect.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PropertyHiddenLease {
+    key: Id,
+    review: crate::builtin::library::PropertyHiddenReview,
+    rect: Rect,
+    first_frame: u64,
+    last_frame: u64,
+    pointer_armed: bool,
+    consumed: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct PropertyHiddenInput {
+    down: bool,
+    pointer_activity: bool,
+    press: Option<Pos2>,
+    release: Option<Pos2>,
+    pos: Option<Pos2>,
+    cancel: bool,
+}
+
+fn property_hidden_lease(previous: Option<PropertyHiddenLease>,
+    witness: Option<(Id, crate::builtin::library::PropertyHiddenReview, Rect)>,
+    frame: u64, input: PropertyHiddenInput, activated: bool,
+) -> (Option<PropertyHiddenLease>, bool) {
+    let Some((key, review, rect)) = witness.filter(|(_,r,rect)|
+        r.writable && rect.is_positive() && primitives::rect_is_finite(*rect))
+        .filter(|_| !input.cancel) else { return (None,false); };
+    let prior = previous.filter(|p| p.key == key && p.review == review && p.rect == rect
+        && frame >= p.last_frame && frame.saturating_sub(p.last_frame) <= 1);
+    let mut next = prior.unwrap_or(PropertyHiddenLease { key, review, rect, first_frame: frame,
+        last_frame: frame, pointer_armed:false, consumed:None });
+    next.last_frame=frame;
+    let ready=next.first_frame<frame && next.consumed!=Some(frame)
+        && previous.is_none_or(|p|p.consumed!=Some(frame));
+    if let Some(pos)=input.press {
+        next.pointer_armed=ready && rect.contains(pos);
+    }
+    if input.down && input.pos.is_none_or(|pos|!rect.contains(pos)) {
+        next.pointer_armed=false;
+    }
+    let pointer_event = input.pointer_activity || input.down || input.press.is_some() || input.release.is_some();
+    let pointer_ok = input.release.is_some_and(|pos| rect.contains(pos) && next.pointer_armed);
+    let accept=ready && activated && (!pointer_event || pointer_ok);
+    if input.release.is_some() || !input.down || accept { next.pointer_armed=false; }
+    if accept { next.consumed=Some(frame); }
+    (Some(next),accept)
+}
+
+#[test]
+fn w52_hidden_property_lease_requires_live_visible_same_row_and_fresh_release() {
+    use crate::builtin::library::PropertyHiddenReview;
+    let key=Id::new((7_u64,42_u32,1_u64));
+    let review=PropertyHiddenReview{owner:7,login:10,app:42,revision:8,hidden:false,writable:true};
+    let rect=Rect::from_min_size(pos2(20.0,20.0),vec2(240.0,55.0));
+    let inside=rect.center();
+    let outside=pos2(5.0,5.0);
+    let witness=Some((key,review,rect));
+    let neutral=PropertyHiddenInput::default();
+    let (first,accepted)=property_hidden_lease(None,witness,1,neutral,true);
+    assert!(!accepted,"first paint cannot activate");
+    let (armed,accepted)=property_hidden_lease(first,witness,2,PropertyHiddenInput{
+        down:true,press:Some(inside),pos:Some(inside),..neutral},false);
+    assert!(!accepted);
+    let release=PropertyHiddenInput{release:Some(inside),pos:Some(inside),..neutral};
+    let (used,accepted)=property_hidden_lease(armed,witness,3,release,true);
+    assert!(accepted);
+    assert!(!property_hidden_lease(used,witness,3,release,true).1,"same frame duplicate");
+    for invalid in [
+        Some((Id::new((8_u64,42_u32,1_u64)),review,rect)),
+        Some((key,PropertyHiddenReview{login:11,..review},rect)),
+        Some((key,PropertyHiddenReview{revision:9,..review},rect)),
+        Some((key,PropertyHiddenReview{hidden:true,..review},rect)),
+        Some((key,PropertyHiddenReview{writable:false,..review},rect)),
+        Some((key,review,rect.translate(vec2(0.0,7.0)))),
+        None,
+    ] {
+        assert!(!property_hidden_lease(armed,invalid,3,release,true).1);
+    }
+    assert!(!property_hidden_lease(armed,witness,4,release,true).1,"missing paint");
+    assert!(!property_hidden_lease(armed,witness,3,
+        PropertyHiddenInput{release:Some(outside),..neutral},true).1);
+    assert!(!property_hidden_lease(armed,witness,3,
+        PropertyHiddenInput{cancel:true,..release},true).1);
+    let (restored,_)=property_hidden_lease(None,witness,5,neutral,false);
+    assert!(property_hidden_lease(restored,witness,6,neutral,true).1,"fresh controller A");
+}
+
 fn property_update_policy_label(
     mode: u8, global: Option<bool>, enabled: &'static str, disabled: &'static str,
     explicit: impl FnOnce(u8) -> &'static str,
@@ -4814,7 +4911,39 @@ fn w13_properties_inherited_update_policy_reports_real_global_or_unknown() {
     assert_eq!(property_update_policy_label(2, Some(true), "allow", "pause", |_| "override"), ("override", None));
 }
 
-/// Keep the selector checkmark and its displayed label consistent for old/corrupt records.
+// UI order follows the actual four choices, not legacy persisted indices.
+const AUTO_UPDATE_MODES: [u8; 4] = [0, 1, 3, 2];
+
+fn auto_update_choice(mode: u8) -> usize {
+    AUTO_UPDATE_MODES.iter().position(|&v| v == mode).unwrap_or(usize::MAX)
+}
+
+#[test]
+fn w52_auto_update_choices_distinguish_inheritance_and_explicit_normal() {
+    for (index, mode) in AUTO_UPDATE_MODES.into_iter().enumerate() {
+        assert_eq!(auto_update_choice(mode), index);
+        assert_eq!(AUTO_UPDATE_MODES.get(index),Some(&mode));
+        assert_eq!(property_update_policy_label(mode,Some(false),"allow","pause",
+            manage::auto_update_label).0, if mode==0 {"pause"} else {manage::auto_update_label(mode)});
+    }
+    assert_eq!(auto_update_choice(255),usize::MAX);
+    assert_eq!(manage::auto_update_label(255),t!("Unavailable"));
+    assert_ne!(manage::auto_update_label(0),manage::auto_update_label(3));
+    assert!(AUTO_UPDATE_MODES.get(4).is_none());
+}
+
+#[test]
+fn w52_auto_update_picker_retires_on_changed_or_unavailable_old_value() {
+    let scope=PropertiesDropdownScope{owner:7,app:42,visit:1,tab:GamePropertiesTab::Updates};
+    let mut sheet=PropertiesDropdownSession::new(scope,PropertiesDropdownKind::AutoUpdate,1).unwrap();
+    assert!(!sheet.auto_review_current(Some(0)));
+    sheet.auto_update_expected=Some(3);
+    assert!(sheet.auto_review_current(Some(3)));
+    assert!(!sheet.auto_review_current(Some(2)));
+    assert!(!sheet.auto_review_current(None));
+}
+
+/// Keep the independent three-state background policy consistent.
 fn normalize_update_policy(mode: u8) -> u8 {
     match mode { 0..=2 => mode, _ => 0 }
 }
@@ -7565,6 +7694,10 @@ fn draw_properties_inner(
             && owned.as_ref().is_some_and(|app| app.app_id == id && !app.is_dlc())
     });
 
+    let auto_update_review = if bp.manage.property_tab == GamePropertiesTab::Updates {
+        dropdown_owner.and_then(|owner| with_library(f.app,f.actions,|lib,cx|
+            lib.game_auto_update_review(cx.state,owner,id)).flatten())
+    } else {None};
     let pending_focus_key = uninstall_pending_focus_key(id);
     let uninstall_review_key = uninstall_review_key(id);
     let uninstall_scroll_key = uninstall_scroll_key(id);
@@ -7915,6 +8048,7 @@ fn draw_properties_inner(
     );
     if dropdown_session.is_some_and(|sheet| !sheet.current(live_scope, frame)
         || !sheet.preference_current(preference_key)
+        || !sheet.auto_review_current(auto_update_review)
         || (sheet.kind.requires_idle() && (!language_write_ready || !has_manage_snapshot)))
     {
         retire_properties_dropdown(ui.ctx());
@@ -8019,12 +8153,8 @@ fn draw_properties_inner(
             ),
             PropertiesDropdownKind::AutoUpdate => (
                 t!("Automatic updates"),
-                vec![
-                    t!("Use the global setting"),
-                    manage::auto_update_label(1),
-                    manage::auto_update_label(2),
-                ],
-                usize::from(normalize_update_policy(snap.auto_update)),
+                AUTO_UPDATE_MODES.into_iter().map(manage::auto_update_label).collect(),
+                auto_update_review.map_or(usize::MAX,auto_update_choice),
             ),
             PropertiesDropdownKind::BackgroundDownloads => (
                 t!("Background downloads"),
@@ -8047,6 +8177,7 @@ fn draw_properties_inner(
         };
         // Option IDs in the shared painter derive from title/index; bind
         // activation to the exact live choices instead, including selection.
+        let focused_selected = if dd_kind==PropertiesDropdownKind::AutoUpdate && selected==usize::MAX {0}else{selected};
         let signature = Id::new(("properties-dropdown-options", sheet.scope, dd_kind,
             dd_title, &options, selected, &choices, &language_codes,
             resolution_cfg.as_ref().map(display_preference_value),
@@ -8080,7 +8211,7 @@ fn draw_properties_inner(
             let controller = if on_cancel && ready {
                 None
             } else {
-                prepare_properties_dropdown_input(&mut bp.focus, dd_title, options.len(), selected, ready, reset)
+                prepare_properties_dropdown_input(&mut bp.focus, dd_title, options.len(), focused_selected, ready, reset)
             };
             if !ready && !down { ui.ctx().request_repaint(); }
             let outcome = if steam_launcher {
@@ -8105,7 +8236,7 @@ fn draw_properties_inner(
                     if !ready || matches!(outcome, SpDropdownOutcome::Selected(_)) =>
                 {
                     sheet.input.block_activation(frame);
-                    if restore_properties_dropdown_selection(&mut bp.focus, dd_title, options.len(), selected) {
+                    if restore_properties_dropdown_selection(&mut bp.focus, dd_title, options.len(), focused_selected) {
                         ui.ctx().request_repaint();
                     }
                     SpDropdownOutcome::Open
@@ -8162,8 +8293,14 @@ fn draw_properties_inner(
                         }
                     }
                     PropertiesDropdownKind::AutoUpdate => {
-                        if mode != snap.auto_update {
-                            with_library(f.app, f.actions, |lib, _| lib.set_game_auto_update(id, mode));
+                        if let (Some(&desired),Some(expected)) = (AUTO_UPDATE_MODES.get(idx),sheet.auto_update_expected)
+                            && desired != expected && auto_update_review==Some(expected)
+                            && !ui.ctx().will_discard()
+                        {
+                            with_library(f.app, f.actions, |lib, cx| {
+                                lib.compare_game_auto_update(cx.state, sheet.scope.owner,
+                                    id, expected, desired)
+                            });
                         }
                     }
                     PropertiesDropdownKind::BackgroundDownloads => {
@@ -9660,9 +9797,9 @@ fn draw_properties_inner(
             }
         }
         GamePropertiesTab::Updates => {
-            let auto_mode = normalize_update_policy(snap.auto_update);
+            let auto_mode = auto_update_review.unwrap_or(u8::MAX);
             let background_mode = normalize_update_policy(snap.background);
-            let global_auto = if auto_mode == 0 && has_manage_snapshot {
+            let global_auto = if auto_update_review.is_some() && has_manage_snapshot {
                 let flags = f.app.shared_flags();
                 let enabled = flags.lock().unwrap_or_else(|e| e.into_inner()).auto_updates;
                 Some(enabled)
@@ -9677,13 +9814,18 @@ fn draw_properties_inner(
             let (auto_label, auto_source) = property_update_policy_label(
                 auto_mode, global_auto, t!("Automatic updates"), t!("Only update when I launch it"), manage::auto_update_label,
             );
+            // Keep the selected explicit policy visible. Global master
+            // admission still pauses actual automatic transfers on Odin.
+            let auto_source = if matches!(auto_mode,2|3) && global_auto==Some(false) {
+                Some(t!("Paused"))
+            } else {auto_source};
             let (background_label, background_source) = property_update_policy_label(
                 background_mode, global_background, t!("Allow downloads while playing"),
                 t!("Pause background downloads while playing"), manage::background_dl_label,
             );
             let auto_id = Id::unique(("bp-manage-auto-upd", id));
             let background_id = Id::unique(("bp-manage-bg-dl", id));
-            let policy_block = if !has_manage_snapshot || dropdown_owner.is_none() {
+            let policy_block = if !has_manage_snapshot || dropdown_owner.is_none() || auto_update_review.is_none() {
                 Some(t!("Unavailable"))
             } else if !language_write_ready {
                 Some(t!("Busy"))
@@ -10267,25 +10409,78 @@ fn draw_properties_inner(
             }
 
             let hide_id = Id::unique(("bp-manage-hidden", id));
-            bp.preferred = Some(hide_id);
-            let hide_act = if odin_body {
-                let r = Rect::from_min_size(pos2(left, y), vec2(width, card_detail_h));
-                y += card_detail_h + card_gap;
-                paint_properties_card_toggle(
-                    ui, &mut bp.focus, hide_id, r, clip,
-                    t!("Hide this game"), None, snap.hidden, s,
-                )
+            let hide_h = if odin_body { card_detail_h } else { row_h };
+            let r = Rect::from_min_size(pos2(left,y),vec2(width,hide_h));
+            y += hide_h + if odin_body { card_gap } else { 0.0 };
+            let hide_review = properties_owner.and_then(|owner|
+                with_library(f.app, f.actions, |lib,cx|
+                    lib.property_hidden_review(cx.state,owner,id)).flatten());
+            let hide_scope = property_preference_key(bp,ui,id,properties_owner,
+                &f.app.state,has_inline_confirm);
+            let hide_active = hide_review.is_some_and(|review|review.writable)
+                && hide_scope.is_some() && ui.is_visible() && ui.opacity()>=0.99
+                && bp.active && !ui.ctx().will_discard();
+            let lease_key = Id::unique("bp-property-hidden-current-lease");
+            let previous = ui.ctx().data(|d|d.get_temp::<PropertyHiddenLease>(lease_key));
+            let input = ui.input(|i| {
+                let mut press=None;
+                let mut release=None;
+                for event in &i.events {
+                    if let egui::Event::PointerButton {pos,button:egui::PointerButton::Primary,pressed,..}=event {
+                        if *pressed {press=Some(*pos);} else {release=Some(*pos);}
+                    }
+                }
+                PropertyHiddenInput {down:i.pointer.primary_down(),press,release,
+                    pointer_activity:i.pointer.primary_pressed() || i.pointer.primary_released(),
+                    pos:i.pointer.interact_pos(),
+                    cancel:i.key_pressed(egui::Key::Escape) || i.events.iter()
+                        .any(|e|matches!(e,egui::Event::WindowFocused(false)))}
+            });
+            let visible = r.is_positive() && primitives::rect_is_finite(r)
+                && clip.intersect(ui.clip_rect()).contains_rect(r);
+            let hide_act = if hide_active {
+                bp.preferred=Some(hide_id);
+                let known=hide_review.unwrap().hidden;
+                if odin_body {
+                    paint_properties_card_toggle(ui,&mut bp.focus,hide_id,r,clip,
+                        t!("Hide this game"),None,known,s)
+                } else {
+                    primitives::sp_row_toggle(ui,&mut bp.focus,hide_id,r,clip,
+                        t!("Hide this game"),None,known,s).activated
+                }
             } else {
-                let r = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
-                y += row_h;
-                primitives::sp_row_toggle(
-                    ui, &mut bp.focus, hide_id, r, clip,
-                    t!("Hide this game"), None, snap.hidden, s,
-                ).activated
+                // A missing provider is an unknown switch, not a false
+                // endpoint. A known busy readback stays visibly known.
+                if property_view_clear(bp,ui,id,has_inline_confirm) && bp.focus.current==Some(hide_id) {
+                    bp.focus.take_press();
+                    bp.focus.current=Some(GamePropertiesTab::Privacy.id());
+                    bp.focus.by_pointer=false;
+                    bp.preferred=Some(GamePropertiesTab::Privacy.id());
+                }
+                paint_properties_card_toggle_mode(ui,&mut bp.focus,hide_id,r,clip,
+                    t!("Hide this game"),Some(if hide_review.is_some() {t!("Busy")}else{t!("Unavailable")}),
+                    hide_review.map(|review|review.hidden),false,s);
+                false
             };
-            if hide_act {
-                with_library(f.app, f.actions, |lib, cx| lib.toggle_hidden(cx, id));
-                bp.library_cache_rev = bp.library_cache_rev.wrapping_add(1);
+            let witness = if hide_active && visible && !ui.ctx().will_discard() {
+                hide_scope.zip(hide_review).map(|(key,review)|(key,review,r))
+            } else {None};
+            let (next,accepted)=property_hidden_lease(previous,witness,frame,input,hide_act);
+            ui.ctx().data_mut(|d| {
+                if let Some(next)=next {d.insert_temp(lease_key,next);}
+                else {d.remove::<PropertyHiddenLease>(lease_key);}
+            });
+            if accepted && !ui.ctx().will_discard()
+                && let (Some(key),Some(review))=(hide_scope,hide_review)
+                && property_preference_key(bp,ui,id,identity::viewer(&f.app.state),
+                    &f.app.state,has_inline_confirm)==Some(key)
+                && with_library(f.app,f.actions,|lib,cx|
+                    lib.set_property_hidden(cx,review,!review.hidden)).unwrap_or(false)
+            {
+                // Only an observed successful local compare/set/readback
+                // invalidates the library projection (not an attempted click).
+                bp.library_cache_rev=bp.library_cache_rev.wrapping_add(1);
+                ui.ctx().request_repaint();
             }
 
             let private = if f.app.demo || id == 0 { None } else {
@@ -10375,6 +10570,9 @@ fn draw_properties_inner(
         }
         let scope = live_scope?;
         let mut sheet = PropertiesDropdownSession::new(scope, kind, frame)?;
+        if kind == PropertiesDropdownKind::AutoUpdate {
+            sheet.auto_update_expected=Some(auto_update_review?);
+        }
         if kind == PropertiesDropdownKind::SteamInput {
             let review = opening_steam_input?;
             if !review.current(current_steam_input_review(id)) {
@@ -14187,7 +14385,7 @@ mod tests {
             let sheet = PropertiesDropdownSession {
                 scope, kind, last_frame: frame, opened_frame: frame,
                 input: PropertiesDropdownInput::default(), preference_key, resolution_more: false,
-                steam_input_review: None,
+                steam_input_review: None, auto_update_expected: None,
                 back: Some(PropertiesPickerReturn::capture(&bp, &ctx, scope, 1, kind.origin(42))),
             };
             assert!(sheet.preference_current(preference_key));
