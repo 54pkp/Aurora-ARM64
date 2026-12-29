@@ -483,6 +483,60 @@ pub(super) mod odin_game {
         wake: u64,
     }
 
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    struct Visit {
+        game: Game,
+        epochs: (u64, u64),
+        wake: u64,
+    }
+
+    impl Visit {
+        fn scope(self, generation: u64) -> Scope {
+            Scope { game: self.game, generation, epochs: self.epochs, wake: self.wake }
+        }
+    }
+
+    // Identification can keep a truthful status in the current visit, but only
+    // the current producer generation can offer the existing scoped editor.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum GameMotionRoute { Unrelated, Withdrawn, Native(u64) }
+
+    fn game_motion_route(
+        visit: Visit,
+        previous: Option<Visit>,
+        identified: bool,
+        generation: Option<u64>,
+    ) -> GameMotionRoute {
+        if let Some(generation) = generation.filter(|g| *g != 0) {
+            GameMotionRoute::Native(generation)
+        } else if identified || previous == Some(visit) {
+            GameMotionRoute::Withdrawn
+        } else {
+            GameMotionRoute::Unrelated
+        }
+    }
+
+    fn game_motion_rows(
+        route: GameMotionRoute,
+        editor_rows: impl FnOnce(u64) -> Vec<Row>,
+    ) -> Option<Vec<Row>> {
+        let mut rows = match route {
+            GameMotionRoute::Unrelated => return None,
+            GameMotionRoute::Withdrawn => vec![Row::Info {
+                label: t!("Odin gyro as mouse").into(),
+                value: t!("Input unavailable").into(),
+            }],
+            GameMotionRoute::Native(generation) => editor_rows(generation),
+        };
+        // Activity-test bias is not a receipt from the game-output lane. In
+        // particular, its successful readback must not arm or label this game.
+        rows.insert(1.min(rows.len()), Row::Info {
+            label: t!("Gyro calibration").into(),
+            value: t!("Game mouse calibration unavailable. Input test only.").into(),
+        });
+        Some(rows)
+    }
+
     #[derive(Clone, Copy, PartialEq, Debug)]
     struct Editor {
         scope: Scope,
@@ -650,7 +704,7 @@ pub(super) mod odin_game {
         }
     }
 
-    fn scope(bp: &BigPicture, f: &Frame, ctx: &Context) -> Option<Scope> {
+    fn surface_visit(bp: &BigPicture, f: &Frame) -> Option<Visit> {
         if !client::STANDALONE_ARM || !bp.active || bp.page() != Page::Settings
             || bp.settings.section != CONTROLLER || !bp.is_steam_skin()
             || f.app.state.launching.is_some() { return None; }
@@ -660,24 +714,87 @@ pub(super) mod odin_game {
         if !cfg.families.generic || !cfg.calibration.gyro_enabled { return None; }
         let state = &f.app.state;
         let id = state.playing.filter(|&id| id != 0 && bp.playback == Playback::Steam(id))?;
+        Some(Visit { game: (state.steam_id, state.launch_epoch, id, state.playing_revision),
+            epochs: f.app.qam_identity_epochs(), wake: super::super::system::current_wake_epoch() })
+    }
+
+    fn observed_reader(ctx: &Context) -> (bool, Option<u64>) {
         ctx.request_repaint_after(Duration::from_millis(150));
-        let _ = client::pads::odin_gyro_status();
-        let generation = client::pads::odin_gyro_generation().filter(|g| *g != 0)?;
-        Some(Scope { game: (state.steam_id, state.launch_epoch, id, state.playing_revision),
-            generation, epochs: f.app.qam_identity_epochs(), wake: super::super::system::current_wake_epoch() })
+        let identified = client::pads::odin_gyro_status().is_some();
+        (identified, client::pads::odin_gyro_generation().filter(|g| *g != 0))
+    }
+
+    fn scope(bp: &BigPicture, f: &Frame, ctx: &Context) -> Option<Scope> {
+        let visit = surface_visit(bp, f)?;
+        Some(visit.scope(observed_reader(ctx).1?))
     }
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     pub(in crate::bigpicture::settings) fn insert(bp: &BigPicture, f: &Frame, ctx: &Context, rows: &mut Vec<Row>) {
-        let Some(scope) = scope(bp, f, ctx) else { return; };
-        let live = client::pads::odin_gyro_game_enabled(scope.generation, scope.game);
-        let available = client::pads::odin_gyro_game_available(scope.generation, scope.game);
-        let editor = Editor::read(ctx, scope, live, client::pads::gyro_config);
+        let visit_key = Id::new("odin-game-gyro-observed-visit");
+        let Some(visit) = surface_visit(bp, f) else {
+            ctx.data_mut(|data| data.remove::<Visit>(visit_key));
+            return;
+        };
         let Some(at) = rows.iter().position(|row| matches!(row, Row::Choice { key, .. } if key == "ctrl-gyro-sens"))
             else { return; };
-        // Replace only this route's legacy global sensor gain. The managed
-        // mouse uses GyroConfig's multiplier, not PadCalibration's.
-        rows.splice(at..=at, editor.rows(available));
+        let (identified, generation) = observed_reader(ctx);
+        let previous = ctx.data(|data| data.get_temp::<Visit>(visit_key));
+        let route = game_motion_route(visit, previous, identified, generation);
+        let Some(scoped) = game_motion_rows(route, |generation| {
+            let scope = visit.scope(generation);
+            let live = client::pads::odin_gyro_game_enabled(scope.generation, scope.game);
+            let available = client::pads::odin_gyro_game_available(scope.generation, scope.game);
+            Editor::read(ctx, scope, live, client::pads::gyro_config).rows(available)
+        }) else {
+            ctx.data_mut(|data| data.remove::<Visit>(visit_key));
+            return;
+        };
+        ctx.data_mut(|data| data.insert_temp(visit_key, visit));
+        // A retired reader must not restore a global gain control in a
+        // current dedicated game visit. Unrelated controllers keep that row.
+        rows.splice(at..=at, scoped);
+    }
+
+    #[test]
+    fn w52_odin_game_gyro_retirement_keeps_read_only_game_status_not_global_gain() {
+        let visit = Visit { game: (1, 2, 3, 4), epochs: (6, 7), wake: 8 };
+        let other_visits = [
+            Visit { game: (9, 2, 3, 4), ..visit },
+            Visit { game: (1, 2, 3, 9), ..visit },
+            Visit { epochs: (6, 10), ..visit },
+            Visit { wake: 11, ..visit },
+        ];
+        let native = game_motion_route(visit, None, true, Some(5));
+        assert_eq!(native, GameMotionRoute::Native(5));
+        let rows = game_motion_rows(native, |generation| {
+            assert_eq!(generation, 5);
+            Editor::read(&Context::default(), visit.scope(generation), None, GyroConfig::default)
+                .rows(true)
+        }).unwrap();
+        assert!(matches!(&rows[0], Row::Toggle { on: false, .. }));
+        assert!(matches!(&rows[1], Row::Info { label, value }
+            if label == t!("Gyro calibration")
+                && value == t!("Game mouse calibration unavailable. Input test only.")));
+        assert!(rows.iter().any(|row| matches!(row, Row::Choice { key, .. }
+            if key.starts_with("ctrl-odin-gyro-gain-"))));
+        assert!(rows.iter().any(|row| matches!(row, Row::Choice { key, .. }
+            if key.starts_with("ctrl-odin-gyro-deadzone-"))));
+
+        for (previous, identified, generation) in [
+            (Some(visit), false, None), (None, true, None), (Some(visit), false, Some(0)),
+        ] {
+            let route = game_motion_route(visit, previous, identified, generation);
+            assert_eq!(route, GameMotionRoute::Withdrawn);
+            let rows = game_motion_rows(route, |_| panic!("withdrawn motion has no editor")).unwrap();
+            assert!(matches!(rows.as_slice(), [Row::Info { value, .. }, Row::Info { .. }]
+                if value == t!("Input unavailable")));
+        }
+        for other in other_visits {
+            let route = game_motion_route(other, Some(visit), false, None);
+            assert_eq!(route, GameMotionRoute::Unrelated);
+            assert!(game_motion_rows(route, |_| panic!("unrelated settings are untouched")).is_none());
+        }
     }
 
     #[test]
