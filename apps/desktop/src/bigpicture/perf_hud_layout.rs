@@ -615,6 +615,9 @@ fn sanitize_temp_c(value: Option<f32>) -> Option<f32> {
 
 pub(crate) fn format_fps(fps: Option<f32>) -> String {
     match sanitize_non_negative(fps, 9999.0) {
+        // The layer reports milliframes per second. A slow positive sample
+        // must remain distinguishable from a measured stop and a missing rate.
+        Some(v) if v > 0.0 && v < 1.0 => v.to_string(),
         Some(v) => format!("{}", v.round() as u32),
         None => MISSING_METRIC.to_string(),
     }
@@ -628,8 +631,8 @@ pub(crate) fn format_frametime_ms(ms: Option<f32>) -> String {
 }
 
 pub(crate) fn format_percent(pct: Option<f32>) -> String {
-    match sanitize_non_negative(pct, 1000.0) {
-        Some(v) => format!("{}%", v.clamp(0.0, 100.0).round() as u32),
+    match sanitize_non_negative(pct, 100.0) {
+        Some(v) => format!("{}%", v.round() as u32),
         None => MISSING_METRIC.to_string(),
     }
 }
@@ -843,7 +846,6 @@ fn layout_with_pack(
 
     let native_fps = sanitize_non_negative(rates.native_fps, 9999.0);
     let framegen_fps = sanitize_non_negative(rates.framegen_output_fps, 9999.0);
-    let frametime_ms = snapshot.sanitized_frametime_ms();
     // The native layer and waiting/revoked hook scopes can have no admitted
     // intervals. Do not reserve a blank graph at the expense of real units.
     let has_frametime_history = !snapshot.frametime_history.is_empty();
@@ -859,25 +861,24 @@ fn layout_with_pack(
         };
         HudSegment::new(label, format_fps(Some(fg)), MetricTone::Accent)
     });
-    let estimated = frametime_ms.is_none() && window_interval_ms.is_some();
-    let ft_display = format_frametime_ms(frametime_ms.or(window_interval_ms));
-    let ft_seg = HudSegment::new(
-        l.frametime,
-        if estimated { format!("≈{ft_display}") } else { ft_display },
-        if estimated || frametime_ms.is_some() { MetricTone::Normal } else { MetricTone::Muted },
-    );
-    let cpu_temp = super::system::SystemStatus::valid_hud_host_temperature(snapshot.cpu_temp_c);
-    let gpu_temp = super::system::SystemStatus::valid_hud_host_temperature(snapshot.gpu_temp_c);
-    let cpu_seg = HudSegment::new(
-        l.cpu,
-        format_proc_metric(snapshot.cpu_percent, cpu_temp),
-        temp_tone(cpu_temp),
-    );
-    let gpu_seg = HudSegment::new(
-        l.gpu,
-        format_proc_metric(snapshot.gpu_percent, gpu_temp),
-        temp_tone(gpu_temp),
-    );
+    // L1 never paints intervals or host metrics. Build these only on the
+    // levels that consume them, including when every sensor is missing.
+    let ft_seg = || {
+        let frametime_ms = snapshot.sanitized_frametime_ms();
+        let estimated = frametime_ms.is_none() && window_interval_ms.is_some();
+        let display = format_frametime_ms(frametime_ms.or(window_interval_ms));
+        HudSegment::new(
+            l.frametime,
+            if estimated { format!("≈{display}") } else { display },
+            if estimated || frametime_ms.is_some() { MetricTone::Normal } else { MetricTone::Muted },
+        )
+    };
+    let processor = |label, percent, temp| {
+        let temp = super::system::SystemStatus::valid_hud_host_temperature(temp);
+        HudSegment::new(label, format_proc_metric(percent, temp), temp_tone(temp))
+    };
+    let cpu_seg = || processor(l.cpu, snapshot.cpu_percent, snapshot.cpu_temp_c);
+    let gpu_seg = || processor(l.gpu, snapshot.gpu_percent, snapshot.gpu_temp_c);
 
     let counter = || HudSegment::new(label_for!(locale.lang(), t!("Generated frames")),
         rates.generated_frames.map_or_else(|| MISSING_METRIC.to_owned(), |v| v.to_string()),
@@ -891,7 +892,8 @@ fn layout_with_pack(
     let (rows, panel_rect, content_rect, sparkline_rect) = match level {
         PerfOverlayLevel::Off => return None,
         PerfOverlayLevel::FpsOnly => {
-            let mut segs = vec![native_seg];
+            let mut segs = Vec::with_capacity(3);
+            segs.push(native_seg);
             if let Some(fg) = framegen_seg { segs.push(fg); }
             // Keep the native-only pill unchanged. When a layer or a plane
             // is measured, show the independent panel state, never infer it.
@@ -905,16 +907,17 @@ fn layout_with_pack(
             (vec![HudRow { segments: segs }], panel, content, None)
         }
         PerfOverlayLevel::HorizontalBar => {
-            let mut segs = vec![native_seg];
+            let mut segs = Vec::with_capacity(7);
+            segs.push(native_seg);
             if let Some(fg) = framegen_seg {
                 segs.push(fg);
             }
             if framegen_fps.is_some() || rates.direct_scanout.is_some() {
                 segs.push(scanout());
             }
-            segs.push(ft_seg);
-            segs.push(cpu_seg);
-            segs.push(gpu_seg);
+            segs.push(ft_seg());
+            segs.push(cpu_seg());
+            segs.push(gpu_seg());
             segs.push(HudSegment::new(
                 l.battery,
                 format_battery_compact(snapshot, pack),
@@ -937,15 +940,15 @@ fn layout_with_pack(
             (vec![HudRow { segments: segs }], panel, content, spark_rect)
         }
         PerfOverlayLevel::DetailVertical => {
-            let mut rows = Vec::with_capacity(7);
-            rows.push(HudRow::pair(native_seg, ft_seg));
+            let mut rows = Vec::with_capacity(8);
+            rows.push(HudRow::pair(native_seg, ft_seg()));
             rows.push(HudRow::single(framegen_seg.unwrap_or_else(|| HudSegment::new(
                 label_for!(locale.lang(), t!("Output FPS")), MISSING_METRIC.to_owned(), MetricTone::Muted))));
             rows.push(HudRow::single(scanout()));
             rows.push(HudRow::single(counter()));
             rows.push(HudRow::single(upscale()));
-            rows.push(HudRow::single(cpu_seg));
-            rows.push(HudRow::single(gpu_seg));
+            rows.push(HudRow::single(cpu_seg()));
+            rows.push(HudRow::single(gpu_seg()));
             rows.push(HudRow::single(HudSegment::new(
                 l.battery,
                 format_battery_full(snapshot, pack, locale),
@@ -962,8 +965,8 @@ fn layout_with_pack(
             (rows, panel, content, spark_rect)
         }
         PerfOverlayLevel::FullVertical => {
-            let mut rows = Vec::with_capacity(11);
-            rows.push(HudRow::pair(native_seg, ft_seg));
+            let mut rows = Vec::with_capacity(12);
+            rows.push(HudRow::pair(native_seg, ft_seg()));
             rows.push(HudRow::single(framegen_seg.unwrap_or_else(|| HudSegment::new(
                 label_for!(locale.lang(), t!("Output FPS")), MISSING_METRIC.to_owned(), MetricTone::Muted))));
             rows.push(HudRow::single(scanout()));
@@ -982,8 +985,8 @@ fn layout_with_pack(
                     MetricTone::Normal
                 },
             )));
-            rows.push(HudRow::single(cpu_seg));
-            rows.push(HudRow::single(gpu_seg));
+            rows.push(HudRow::single(cpu_seg()));
+            rows.push(HudRow::single(gpu_seg()));
             rows.push(HudRow::single(HudSegment::new(
                 l.ram,
                 format_memory_mib(snapshot.ram_used_mib, snapshot.ram_total_mib),
@@ -1174,7 +1177,8 @@ fn paint_perf_hud_with_observation(
     let live: Option<PackReadout> = None;
     // A display-only approximate FT never feeds the L4 range/plot. Actual
     // successful-present data, if available, wins over this scalar estimate.
-    let estimate = estimate_interval.then(|| window_interval_ms(rates.native_fps)).flatten();
+    let estimate = (estimate_interval && level != PerfOverlayLevel::FpsOnly)
+        .then(|| window_interval_ms(rates.native_fps)).flatten();
     let viewport = ctx.content_rect();
     let mut layout = layout_with_pack(
         level, snapshot, live.unwrap_or(snapshot.pack), viewport, corner, locale, rates, estimate,
@@ -1231,14 +1235,30 @@ fn reflow_hud_rows(ctx: &egui::Context, layout: &mut PerfHudLayout, viewport: Re
     // Give an individual complete metric first claim on the available width.
     // A side graph must not force its labels/readings to shrink even when the
     // same viewport can fit them whole. Free-form text still uses ellipsis.
-    let widest = ctx.fonts_mut(|fonts| {
-        layout.rows.iter().flat_map(|row| &row.segments).map(|seg| {
-            let label_w = if seg.label.is_empty() { 0.0 } else {
-                fonts.layout_no_wrap(seg.label.clone(), font.clone(), HUD_LABEL_COLOR).size().x + label_gap
-            };
-            let value = if seg.text_value { "…" } else { &seg.value };
-            label_w + fonts.layout_no_wrap(value.to_owned(), font.clone(), seg.tone.color()).size().x
-        }).fold(0.0_f32, f32::max)
+    // Most panels already fit. Measure the longest row alongside the
+    // widest metric so fitting rows need no second measurement or rebuild.
+    let (widest, longest_row) = ctx.fonts_mut(|fonts| {
+        let mut width = |text: &str, color| {
+            fonts.layout_no_wrap(text.to_owned(), font.clone(), color).size().x
+        };
+        let separator = if bar { width("|", HUD_SEPARATOR_COLOR) } else { 0.0 };
+        let mut widest = 0.0_f32;
+        let mut longest = 0.0_f32;
+        for row in &layout.rows {
+            let mut used = 0.0;
+            for (index, seg) in row.segments.iter().enumerate() {
+                let label = if seg.label.is_empty() { 0.0 } else {
+                    width(&seg.label, HUD_LABEL_COLOR) + label_gap
+                };
+                let value = if seg.text_value { "…" } else { &seg.value };
+                let size = label + width(value, seg.tone.color());
+                widest = widest.max(size);
+                if index > 0 { used += group_gap + separator; }
+                used += size;
+            }
+            longest = longest.max(used);
+        }
+        (widest, longest)
     });
     let needed_width = widest + 2.0;
     if bar && had_plot && needed_width > hud_text_rect(layout).width() {
@@ -1256,6 +1276,9 @@ fn reflow_hud_rows(ctx: &egui::Context, layout: &mut PerfHudLayout, viewport: Re
     }
 
     let room = (hud_text_rect(layout).width() - 1.0).max(0.0);
+    if !layout.bar_plot_below && (longest_row <= room || layout.rows.iter().all(|r| r.segments.len() <= 1)) {
+        return;
+    }
     let mut rows = Vec::with_capacity(layout.rows.len());
     let old_rows = layout.rows.len();
     ctx.fonts_mut(|fonts| {
@@ -2416,6 +2439,60 @@ mod tests {
             },
         );
         frame_output.textures_delta.clear();
+    }
+
+    #[test]
+    fn w51_hud_slow_receipt_and_sensor_loss_repaint_at_fractional_origins() {
+        assert_eq!(format_fps(Some(0.001)), "0.001");
+        assert_eq!(format_fps(Some(0.0)), "0");
+        assert_eq!(format_fps(None), MISSING_METRIC);
+        assert_eq!(format_percent(Some(100.0)), "100%");
+        assert_eq!(format_percent(Some(101.0)), MISSING_METRIC);
+        let ctx = egui::Context::default();
+        let receipt = HudObservation {
+            launch: (7, 3), native_mfps: Some(250), output_mfps: Some(750),
+            generated: None, direct: Some(false), upscale: Default::default(),
+        };
+        for dpi in [1.0_f32, 1.25, 1.5, 1.42] {
+            for level in PerfOverlayLevel::ALL.into_iter().filter(|l| l.is_visible()) {
+                for present in [true, false] {
+                    let mut snap = PerfHudSnapshot::default();
+                    let viewport = if present {
+                        snap.push_frametime(4000.0);
+                        snap.cpu_percent = Some(101.0);
+                        snap.cpu_temp_c = Some(67.0);
+                        snap.gpu_percent = Some(0.0);
+                        Rect::from_min_size(pos2(-12.25, 7.625), vec2(800.0, 480.0) / dpi)
+                    } else {
+                        Rect::from_min_size(pos2(9.125, -5.25), vec2(1920.0, 1080.0) / dpi)
+                    };
+                    let mut raw = egui::RawInput { screen_rect: Some(viewport), ..Default::default() };
+                    raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(dpi);
+                    let out = ctx.run_ui(raw, |ui| {
+                        let layout = paint_perf_hud_with_observation(ui.ctx(), level, &snap,
+                            HudCorner::BottomRight, HudLocale::En, present.then_some(receipt), true).unwrap();
+                        assert!(viewport.contains_rect(layout.panel_rect));
+                        assert_eq!(layout.sparkline_rect.is_some(), present && level != PerfOverlayLevel::FpsOnly);
+                    });
+                    let texts: Vec<_> = out.shapes.iter().filter_map(|shape| {
+                        if let Shape::Text(text) = &shape.shape {
+                            let ink = text.galley.rect.translate(text.pos.to_vec2());
+                            assert!(shape.clip_rect.expand(1.0).contains_rect(ink), "{level:?} {dpi} {ink:?}");
+                            Some(text.galley.text())
+                        } else { None }
+                    }).collect();
+                    assert_eq!(texts.contains(&"0.25"), present, "{texts:?}");
+                    assert_eq!(texts.contains(&"0.75"), present, "{texts:?}");
+                    if level != PerfOverlayLevel::FpsOnly {
+                        assert_eq!(texts.contains(&"4000.0 ms"), present, "{texts:?}");
+                        for (label, measured) in [("CPU", "-- 67°C"), ("GPU", "0% --")] {
+                            let expected = if present { measured } else { "-- --" };
+                            assert!(texts.windows(2).any(|pair| pair == [label, expected]), "{texts:?}");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
