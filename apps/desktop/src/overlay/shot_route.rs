@@ -197,6 +197,24 @@ impl Route {
         true
     }
 
+    /// Retire expired authority. True means ROOT must show "unavailable"
+    /// rather than relying on the ordinary save worker to report the result.
+    fn expire(&mut self, now: Instant) -> bool {
+        if let Some(ticket) = self.pending && self.pending(now).is_none() {
+            self.finish(ticket);
+            return true;
+        }
+        if let Some((ticket, _, expires, path)) = self.active.as_ref() && now >= *expires {
+            let (ticket, path) = (*ticket, *path);
+            self.finish(ticket);
+            // Native jobs already have a scoped CaptureWorker. Its receipt
+            // drain reports success, failure or timeout once even after route
+            // expiry. Public receipts instead require a still-live Route.
+            return !matches!(path, ActivePath::Native);
+        }
+        false
+    }
+
     fn finish(&mut self, ticket: Ticket) {
         if self.pending == Some(ticket) { self.pending = None; }
         if self.active.as_ref().is_some_and(|(active, _, _, _)| *active == ticket) {
@@ -281,17 +299,7 @@ pub(super) fn admit_pad_stamp(stamp: PadStamp, now: Instant) -> bool {
     try_route().is_some_and(|mut r|r.admit(stamp,now))
 }
 pub(super) fn expire(now: Instant) -> bool {
-    let Some(mut r)=try_route()else{return false;};
-    if let Some(ticket) = r.pending && r.pending(now).is_none() {
-        r.finish(ticket);
-        return true;
-    }
-    if let Some((ticket, _, expires, _)) = r.active.as_ref() && now >= *expires {
-        let ticket = *ticket;
-        r.finish(ticket);
-        return true;
-    }
-    false
+    try_route().is_some_and(|mut r| r.expire(now))
 }
 pub(super) fn pending(now: Instant) -> Option<Ticket> {
     try_route()?.pending(now)
@@ -550,6 +558,67 @@ mod tests {
         assert!(!route.public_saving_allowed(ticket,proof(),t+ROOT_TTL));
         assert!(route.refresh_public(ticket,&scope(),proof(),t+ROOT_TTL));
         assert!(route.public_saving_allowed(ticket,proof(),t+ROOT_TTL));
+    }
+
+    #[test]
+    fn w51_native_route_expiry_leaves_terminal_feedback_to_the_save_worker() {
+        let t = Instant::now();
+        let expires = t + CAPTURE_TTL;
+        let mut route = Route::default();
+        route.publish(Some(identity()), t);
+        assert!(route.request(t));
+        let ticket = route.pending(t).unwrap();
+        assert!(route.begin(ticket, scope(), t));
+        let mut now = t + ROOT_TICK;
+        while now < expires {
+            route.publish(Some(identity()), now);
+            now += ROOT_TICK;
+        }
+        let before = expires - Duration::from_millis(1);
+        assert!(!route.expire(before));
+        assert!(route.allowed(ticket, &scope(), before));
+
+        assert!(!route.expire(expires)); // No competing ROOT failure toast.
+        assert!(route.active.is_none());
+        assert!(!route.allowed(ticket, &scope(), expires));
+        assert!(route.request(expires));
+        let next = route.pending(expires).unwrap();
+        route.finish(ticket); // A late old worker cannot clear the retry.
+        assert_eq!(route.pending(expires), Some(next));
+    }
+
+    #[test]
+    fn w51_pending_and_public_expiry_still_request_one_root_notice() {
+        let t = Instant::now();
+        let mut pending = Route::default();
+        pending.publish(Some(identity()), t);
+        assert!(pending.request(t));
+        let mut now = t + ROOT_TICK;
+        while now < t + REQUEST_TTL {
+            pending.publish(Some(identity()), now);
+            now += ROOT_TICK;
+        }
+        assert!(pending.expire(t + REQUEST_TTL));
+        assert!(!pending.expire(t + REQUEST_TTL));
+
+        for saving in [false, true] {
+            let mut public = Route::default();
+            public.publish(Some(public_identity()), t);
+            assert!(public.request(t));
+            let ticket = public.pending(t).unwrap();
+            assert!(public.begin_public(ticket, scope(), proof(), t));
+            if saving {
+                assert!(public.accept_public(ticket, &scope(), proof(), t));
+            }
+            let mut now = t + ROOT_TICK;
+            while now < t + CAPTURE_TTL {
+                public.publish(Some(public_identity()), now);
+                assert!(public.refresh_public(ticket, &scope(), proof(), now));
+                now += ROOT_TICK;
+            }
+            assert!(public.expire(t + CAPTURE_TTL));
+            assert!(!public.expire(t + CAPTURE_TTL));
+        }
     }
 
     #[test]
