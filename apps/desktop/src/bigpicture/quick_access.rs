@@ -1597,6 +1597,14 @@ fn take_steam_sticky_header(ctx: &egui::Context) -> Option<StickyDeckyHeader> {
 }
 
 impl SectionState {
+    fn finish_performance_view(&mut self, was_basic: bool, basic: bool) {
+        // The per-game switch above this button is added/removed on the next
+        // paint. A manual offset for the old face must not suppress its reveal.
+        if was_basic != basic && self.focus.current == Some(qa_id("perf-advanced-view")) {
+            self.steam_manual_row = None;
+        }
+    }
+
     fn reveal_pending_steam_row(&mut self, viewport: Rect, height: f32, scale: f32, row: Rect) -> bool {
         let view = viewport.height();
         if !viewport.is_finite() || !viewport.is_positive() || !height.is_finite()
@@ -4485,6 +4493,57 @@ fn w21_qam_reveal_uses_content_coords_and_stays_clamped() {
     assert_eq!(section.scroll.target, 200.0);
 }
 
+#[cfg(test)]
+#[test]
+fn w52_performance_view_reflows_after_manual_scroll_without_losing_the_button() {
+    use super::steam_ui::qam::performance::{VIEW_MODE_ROW_HEIGHT, view_mode_button_face};
+    let id = qa_id("perf-advanced-view");
+    for s in [1.0, 1.42, 1.5] {
+        let ctx = egui::Context::default();
+        paint::set_reduced_motion_ctx(&ctx, true);
+        let view = Rect::from_min_size(pos2(40.0, 80.0), vec2(280.0 * s, 160.0 * s));
+        let mut state = SectionState::default();
+        state.focus.current = Some(id);
+        state.scroll.pos = 140.0 * s;
+        state.scroll.target = state.scroll.pos;
+        for frame in 0..5 {
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                let manual = frame == 0;
+                let basic = frame < 3;
+                let switched = frame == 2;
+                let page = clipped_child(ui, view, view);
+                state.focus.begin_drawer(&page, None, switched, |_| false, false);
+                let top = view.top() - state.scroll.pos;
+                // The per-game switch occupies 48 CSS px above the same face
+                // only after the accepted Basic -> Advanced action repaints.
+                let y = top + if basic { 246.0 } else { 294.0 } * s;
+                let row = Rect::from_min_size(pos2(view.left(), y), vec2(view.width(), VIEW_MODE_ROW_HEIGHT * s));
+                let face = view_mode_button_face(row, s).unwrap();
+                let hit = state.focus.item(&page, id, face, view, Place::Page);
+                assert!(hit.focused);
+                assert_eq!(hit.activated, switched);
+                state.focus.end(&[id], id);
+                let height = if basic { 360.0 } else { 720.0 } * s;
+                state.reveal_steam_row(view, height, s, manual, None);
+                state.scroll.follow_drawer(&state.focus, view, manual);
+                state.scroll.clamp(height, view.height());
+                state.scroll.step(&page);
+                state.finish_performance_view(basic, basic && !switched);
+                if basic {
+                    assert!(view.contains_rect(face));
+                    assert_eq!(state.scroll.pos, 140.0 * s, "keep the user's offset on the old layout");
+                } else if frame == 3 {
+                    assert!(face.bottom() > view.bottom());
+                } else {
+                    assert!(view.contains_rect(face));
+                    assert!(face.bottom() <= view.bottom() - STEAM_QAM_FADE * s);
+                }
+            });
+            out.textures_delta.clear();
+        }
+    }
+}
+
 pub(super) fn show(
     bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect, launcher: LauncherQamFrame,
 ) {
@@ -4739,6 +4798,7 @@ fn show_with_geometry(
     let active_rail_tabs = drawer.steam_rail_tabs();
     let active_rail_ids = visible_rail_ids(active_rail_tabs.len());
     let active_steam_tab = drawer.active_steam_tab();
+    let was_basic = drawer.perf_profile.steam_basic_view();
     let help_active = drawer.help_active;
     let active_section = drawer.section;
     let body_input_blocked = steam_skin && drawer.body_input_gate.blocked();
@@ -4959,8 +5019,10 @@ fn show_with_geometry(
         s,
         steam_skin,
     );
+    let launcher_performance = launcher.is_some() && playing.is_none()
+        && active_steam_tab == SteamRailTab::Performance;
     if let Some(layout) = steam_layout {
-        viewport.max.y = viewport.max.y.min(layout.viewport.bottom()).max(viewport.top());
+        viewport = steam_body_viewport(viewport, layout, launcher_performance);
     }
     let body_top = viewport.top();
     let body_clip = viewport.intersect(outer_clip);
@@ -5435,7 +5497,9 @@ fn show_with_geometry(
             }
         }
     }
-    if steam_skin {
+    // The stock Performance top view previews the next switch up to the
+    // footer edge. Keep the normal fade once the user scrolls.
+    if steam_skin && !(launcher_performance && section.scroll.pos <= 0.0) {
         paint_steam_qam_scroll_fades(
             body_ui.painter(),
             viewport,
@@ -5523,6 +5587,9 @@ fn show_with_geometry(
         body_active && !close,
         !did_reveal && !(steam_skin && sticky_header.is_some()),
     );
+    if steam_skin && active_steam_tab == SteamRailTab::Performance {
+        section.finish_performance_view(was_basic, drawer.perf_profile.steam_basic_view());
+    }
     // In Steam Game Mode, rows render white-fill/dark-ink focus directly; suppress Aurora's accent ring.
     if !steam_skin {
         section.focus.paint_ring(ui, &theme, s, 12.0 * s, body_clip);
@@ -8921,6 +8988,17 @@ fn qam_body_viewport(
         pos2(content_pane.right(), body_bottom),
     );
     (viewport, pinned)
+}
+
+fn steam_body_viewport(mut body: Rect, layout: rail::QamLayout, launcher_performance: bool) -> Rect {
+    // ROOT already removed the footer from the launcher pane. Performance
+    // keeps its safe clearance in the scroll tail and focus reveal margin.
+    body.max.y = if launcher_performance {
+        layout.content_pane.bottom()
+    } else {
+        body.bottom().min(layout.viewport.bottom())
+    }.max(body.top());
+    body
 }
 
 fn qam_viewport_bottom(steam: bool, bottom: f32, banner: f32, body: f32, s: f32) -> f32 {
@@ -15314,6 +15392,81 @@ fn last_output_and_scheduler_controls_clear_the_steam_drawer_fade() {
             assert!((view.bottom() - (pane_bottom - 12.0 * s)).abs() < 0.001);
             assert_eq!(qam_viewport_bottom(false, pane_bottom, view.top(), view.top(), s),
                 pane_bottom - default_qam_footer(pane_bottom - view.top(), s));
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w52_launcher_performance_previews_gpu_above_footer_and_reveals_whole_switch_on_down() {
+    use super::steam_skin_switch::ActiveSkin;
+    let full = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
+    let body = Rect::from_min_max(pos2(0.0, 57.0), pos2(1920.0, 1021.0));
+    for (auto_view, pct) in [(true, 100), (false, 100), (true, 150)] {
+        let (layout, s) = rail::LauncherQamFrame { full, body, picture_scale: 1.5, auto_view }
+            .layout(1.0, pct, false, 1.0);
+        let (base, _) = qam_body_viewport(layout.content_pane, body.bottom(), layout.viewport.top(), 0.0, s, true);
+        assert_eq!(steam_body_viewport(base, layout, false), layout.viewport);
+        let view = steam_body_viewport(base, layout, true);
+        assert_eq!(view.bottom(), body.bottom());
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
+        paint::set_reduced_motion_ctx(&ctx, true);
+        let theme = Theme::daylight();
+        let gpu = qa_id("perf-manual-gpu");
+        let previous = qa_id("perf-profile-tearing");
+        let mut drawer = QuickAccess::new(0.0, Section::Performance);
+        let state = &mut drawer.sections[Section::Performance.index()];
+        state.focus.current = Some(previous);
+        for frame in 0..3 {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(full), ..Default::default() }, |ui| {
+                let page = clipped_child(ui, view, view);
+                state.focus.begin_drawer(&page, (frame == 1).then_some(Dir::Down), false, |_| false, false);
+                let origin = view.top() - state.scroll.pos;
+                // M3 starts the GPU field 853 physical pixels below the body origin
+                // at 1.42x. The disabled half-rate field precedes it without a stop.
+                let y = origin + 601.0 * s;
+                let prior = Rect::from_min_size(pos2(view.left(), y - 84.0 * s), vec2(view.width(), 42.0 * s));
+                state.focus.item(&page, previous, prior, view, Place::Page);
+                let pad = steam_skin_panels::QAM_CONTENT_PAD_X * s;
+                let mut rows = DrawerRows {
+                    ui: &page, theme: &theme, focus: &mut state.focus, clip: view,
+                    span: Rangef::new(view.left() + pad, view.right() - pad), y, s,
+                    active: true, place: Place::Page, open_style: true,
+                };
+                assert_eq!(qa_toggle(&mut rows, Step { item: None, delta: 0 }, gpu,
+                    icons::CLOCK, "手动 GPU 频率", false), None);
+                let height = rows.y - origin + STEAM_QAM_BOTTOM_SPACE * s;
+                if frame == 0 && auto_view && pct == 100 {
+                    let center = (y + rows.y) * 0.5;
+                    assert!(layout.viewport.bottom() < center && center < view.bottom());
+                    assert!(rows.y > view.bottom());
+                }
+                state.focus.end(&[previous], previous);
+                if frame > 0 {
+                    assert_eq!(state.focus.current, Some(gpu));
+                    state.reveal_steam_row(view, height, s, false, None);
+                    scroll_body(&page, &state.focus, &mut state.scroll, view, height, 0.0, true);
+                }
+                if frame == 2 {
+                    let row = state.focus.focused().unwrap().0;
+                    assert!(row.top() >= view.top());
+                    assert!(row.bottom() <= view.bottom() - STEAM_QAM_FADE * s);
+                }
+            });
+            out.textures_delta.clear();
+            if frame == 2 || (frame == 0 && auto_view && pct == 100) {
+                let (ink, clip) = out.shapes.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text() == "手动 GPU 频率" =>
+                        Some((shape.shape.visual_bounding_rect(), shape.clip_rect)),
+                    _ => None,
+                }).expect("GPU label painted");
+                assert!(clip.bottom() <= body.bottom() && clip.contains(ink.center()));
+                if frame == 2 {
+                    assert!(view.contains_rect(ink));
+                }
+            }
         }
     }
 }
