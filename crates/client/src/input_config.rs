@@ -18,6 +18,7 @@ use vdf::controller::MAX_BYTES;
 mod storage;
 mod cursor_sets;
 mod title_handoff;
+mod action_set_editor;
 pub(crate) mod community;
 pub(crate) mod current;
 pub use community::{CommunityCursor, CommunityDownload, CommunityLayout, CommunityPage, LayoutRequest};
@@ -1820,6 +1821,30 @@ fn summarize_layout_document(doc: &LayoutDocument) -> (String, Vec<ActionSetSumm
                                 total_actions += acts.len();
                                 bindings.push((source.to_string(), input_name.clone(), acts.clone()));
                             }
+                        }
+                    }
+                }
+                // Read only validated private ordinary overrides; raw imported
+                // group/activator labels remain unchanged if not editable.
+                let layer_parent=if is_layer {doc.editable_action_layers().ok().and_then(|rows|rows.into_iter()
+                    .find(|(key,_,_)|key==&name).map(|(_,_,parent)|parent))}else{Some(name.clone())};
+                if let Some(parent)=layer_parent {
+                    for control in [Control::A,Control::B,Control::X,Control::Y,Control::LB,Control::RB] {
+                        let Ok(Some(output))=doc.authored_ordinary_binding(&parent,is_layer.then_some(name.as_str()),control) else {continue;};
+                        let (src,input)=control.steam();
+                        let mut removed_bindings=0;
+                        let mut removed_actions=0;
+                        bindings.retain(|(s,i,labels)| {
+                            let replace=s==src&&i==input;
+                            if replace {removed_bindings+=1;removed_actions+=labels.len();}
+                            !replace
+                        });
+                        total_bindings=total_bindings.saturating_sub(removed_bindings);
+                        total_actions=total_actions.saturating_sub(removed_actions);
+                        if bindings.len()<MAX_SUMMARY_BINDINGS_PER_SET && total_bindings<MAX_SUMMARY_TOTAL_BINDINGS
+                            && total_actions<MAX_SUMMARY_TOTAL_ACTIONS {
+                            bindings.push((src.to_owned(),input.to_owned(),vec![output.display_label()]));
+                            total_bindings+=1;total_actions+=1;
                         }
                     }
                 }

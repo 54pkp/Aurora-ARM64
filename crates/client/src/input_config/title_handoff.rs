@@ -14,7 +14,9 @@ impl ActionSetSummary {
         let old_digest = layout_sha256(old);
         let new_digest = layout_sha256(new);
         let mut expected = old.clone();
-        expected.rename_action_set(key, title)?;
+        if let Some((_,_,parent))=old.editable_action_layers()?.into_iter().find(|(id,_,_)|id==key){
+            expected.rename_authored_layer(&parent,key,title)?;
+        }else{expected.rename_action_set(key,title)?;}
         if &expected != new || old_base.get("layout_sha256").and_then(|v| v.as_str()) != Some(old_digest.as_str())
             || new_base.get("layout_sha256").and_then(|v| v.as_str()) != Some(new_digest.as_str())
         { return Err("not a title-only edit"); }
@@ -41,8 +43,7 @@ impl ActionSetSummary {
             // silently hidden or copied to a guessed device.
             let related = groups.iter().any(|g| !g.entries.is_empty()
                 && ["account", "game", "choice", "layout_sha256"].iter()
-                    .all(|k| g.scope.get(*k) == old_base.get(*k))
-                && old_base.get("device").is_none_or(|d| g.scope.get("device") == Some(d)));
+                    .all(|k| g.scope.get(*k) == old_base.get(*k)));
             return if related { Err("native binding endpoint not verified") } else { Ok(groups.to_vec()) };
         }
         let mut scopes = vec![(old_base.clone(), new_base.clone())];
@@ -105,6 +106,11 @@ mod tests {
         assert_eq!(next[2].scope, expected);
         assert_eq!(next[2].entries, original.entries);
         assert!(next[2].menus.is_empty());
+        let mut no_endpoint=a.clone();
+        no_endpoint.as_object_mut().unwrap().remove("device");
+        let mut later_no_endpoint=no_endpoint.clone();
+        later_no_endpoint["layout_sha256"]=layout_sha256(&new).into();
+        assert!(ActionSetSummary::title_rename_native_groups(app,&key,"Drive",&old,&new,&no_endpoint,&later_no_endpoint,&groups).is_err());
         let mut conflict = groups.clone();
         conflict.push(next[2].clone());
         assert!(ActionSetSummary::title_rename_native_groups(app,&key,"Drive",&old,&new,&a,&b,&conflict).is_err());

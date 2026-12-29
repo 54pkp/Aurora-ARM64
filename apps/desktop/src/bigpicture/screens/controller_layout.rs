@@ -3,6 +3,7 @@
 mod gap10_press;
 mod gyro_scope;
 mod community_browse;
+mod action_set_editor;
 #[path = "gap11_r5.rs"]
 mod gap11;
 use super::{BigPicture, Frame, Page, heading, paint, summary_caption, template_mode_label};
@@ -787,7 +788,7 @@ impl ActionSetContext {
 // An action-set edit is tied to one exact private document, not an index,
 // R5 command, imported layout or merely displayed action-set name.
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum PrivateSetOperation { Add, Rename(String), LegacyStartup }
+enum PrivateSetOperation { Add, Rename(String), LegacyStartup, Author(action_set_editor::Operation) }
 
 fn private_set_rows(ctx: &ActionSetContext) -> Option<Vec<(String, String)>> {
     matches!(ctx.choice, BindingChoice::Custom(_))
@@ -800,12 +801,18 @@ fn private_set_title_ok(rows: &[(String, String)], op: &PrivateSetOperation, tit
         && match op {
             PrivateSetOperation::Add => true,
             PrivateSetOperation::Rename(key) => rows.iter().filter(|(id, _)| id == key).count() == 1,
-            PrivateSetOperation::LegacyStartup => false,
+            PrivateSetOperation::LegacyStartup | PrivateSetOperation::Author(_) => false,
         }
         && !rows.iter().any(|(key, existing)| {
             !matches!(op, PrivateSetOperation::Rename(target) if target == key)
                 && existing.eq_ignore_ascii_case(title)
         })
+}
+
+fn private_set_draft_valid(ctx:&ActionSetContext,op:&PrivateSetOperation,draft:&str)->bool{
+    if let PrivateSetOperation::Author(author)=op{
+        matches!(ctx.choice,BindingChoice::Custom(_)) && author.edit(&mut ctx.document.clone(),draft).is_ok()
+    }else{private_set_rows(ctx).is_some_and(|rows|private_set_title_ok(&rows,op,draft))}
 }
 
 fn private_set_surface(bp: &BigPicture, ui: &Ui, f: &Frame, scope: Visit) -> bool {
@@ -859,6 +866,7 @@ enum PrivateSetResult {
     Rejected,
     Unconfirmed,
     Saved { key: String, selected: bool },
+    AuthorSaved,
 }
 
 fn private_set_apply(edit: &PrivateSetEdit, bp: &BigPicture, ui: &Ui, f: &Frame,
@@ -866,7 +874,7 @@ fn private_set_apply(edit: &PrivateSetEdit, bp: &BigPicture, ui: &Ui, f: &Frame,
     if !private_set_surface(bp, ui, f, scope)
         || ui.ctx().current_pass_index() != 0 || ui.ctx().will_discard()
         || display_key(bp, f, scope, saved, endpoint).as_ref() != Some(&edit.proof)
-        || !private_set_rows(&edit.source).is_some_and(|rows| private_set_title_ok(&rows, &edit.op, &edit.draft))
+        || !private_set_draft_valid(&edit.source,&edit.op,&edit.draft)
     { return PrivateSetResult::Rejected; }
     let Some(current) = ActionSetContext::read_for(bp, f, scope, saved, endpoint) else {
         return PrivateSetResult::Rejected;
@@ -876,10 +884,26 @@ fn private_set_apply(edit: &PrivateSetEdit, bp: &BigPicture, ui: &Ui, f: &Frame,
     { return PrivateSetResult::Rejected; }
     // Capture and read the old native bank before the title CAS. A planned
     // new scope is not a receipt: it must match the later independent read.
-    let title_handoff = if let PrivateSetOperation::Rename(key) = &edit.op {
+    let author_before=matches!(&edit.op,PrivateSetOperation::Author(_)).then(||controller_config(scope.game));
+    let author_selected=author_before.as_ref().and_then(|cfg|current.selected(cfg))
+        .and_then(|i|current.sets.get(i)).map(|set|set.name.clone());
+    let author_plan=if let PrivateSetOperation::Author(author)=&edit.op{
+        let mut draft=current.document.clone();
+        let Ok(key)=author.edit(&mut draft,&edit.draft) else {return PrivateSetResult::Rejected;};
+        Some((draft,key))
+    }else{None};
+    let rename_key=match &edit.op{
+        PrivateSetOperation::Rename(key)=>Some(key.as_str()),
+        PrivateSetOperation::Author(author)=>author.rename_key(),
+        _=>None,
+    };
+    let title_handoff = if let Some(key)=rename_key {
         use sha2::{Digest, Sha256};
-        let mut draft = current.document.clone();
-        if draft.rename_action_set(key, &edit.draft).is_err() { return PrivateSetResult::Rejected; }
+        let draft=if let Some((draft,_))=&author_plan{draft.clone()}else{
+            let mut draft=current.document.clone();
+            if draft.rename_action_set(key,&edit.draft).is_err(){return PrivateSetResult::Rejected;}
+            draft
+        };
         let mut prospective = current.scope.clone();
         prospective["layout_sha256"] = format!("{:x}", Sha256::digest(draft.write().as_bytes())).into();
         let store = controller_config_store().lock().unwrap_or_else(|e| e.into_inner());
@@ -902,11 +926,12 @@ fn private_set_apply(edit: &PrivateSetEdit, bp: &BigPicture, ui: &Ui, f: &Frame,
         PrivateSetOperation::Rename(key) => client::ActionSetSummary::rename_custom_set(account, scope.game,
             current.revision, &current.choice, &current.digest, key, &edit.draft),
         PrivateSetOperation::LegacyStartup => return PrivateSetResult::Rejected,
+        PrivateSetOperation::Author(author)=>author.commit(&current,account,scope.game,&edit.draft),
     };
     let Ok((revision, digest, key)) = result else { return PrivateSetResult::Rejected; };
     // The transaction has returned, so never silently resubmit after a missing
     // readback. A revision/digest receipt alone does not claim the selected set.
-    if matches!(&edit.op, PrivateSetOperation::Rename(expected) if expected != &key)
+    if rename_key.is_some_and(|expected|expected!=key.as_str())
         || !private_set_surface(bp, ui, f, scope)
         || !display_key(bp, f, scope, saved, endpoint).as_ref()
             .is_some_and(|now| private_set_same_domain(&edit.proof, now) && now.revision == revision)
@@ -914,14 +939,20 @@ fn private_set_apply(edit: &PrivateSetEdit, bp: &BigPicture, ui: &Ui, f: &Frame,
     let Some(readback) = ActionSetContext::read_for(bp, f, scope, saved, endpoint) else {
         return PrivateSetResult::Unconfirmed;
     };
-    let Some(index) = private_set_receipt_index(&readback, revision, &digest, &key, &edit.draft) else {
-        return PrivateSetResult::Unconfirmed;
+    let base_index=if let Some((draft,planned_key))=author_plan{
+        if readback.document!=draft || readback.revision!=revision || readback.digest!=digest || planned_key!=key{
+            return PrivateSetResult::Unconfirmed;
+        }
+        None
+    }else{
+        let Some(index)=private_set_receipt_index(&readback,revision,&digest,&key,&edit.draft) else {return PrivateSetResult::Unconfirmed;};
+        Some(index)
     };
     if !display_key(bp, f, scope, saved, endpoint).as_ref()
         .is_some_and(|now| private_set_same_domain(&edit.proof, now) && now.revision == revision)
     { return PrivateSetResult::Unconfirmed; }
     if let Some((before, draft, prospective, groups)) = title_handoff {
-        let PrivateSetOperation::Rename(renamed) = &edit.op else { return PrivateSetResult::Unconfirmed; };
+        let Some(renamed)=rename_key else {return PrivateSetResult::Unconfirmed;};
         if readback.document != draft || readback.scope != prospective
             || client::ActionSetSummary::title_rename_native_groups(scope.game,renamed,&edit.draft,
                 &current.document,&readback.document,&current.scope,&readback.scope,
@@ -934,6 +965,22 @@ fn private_set_apply(edit: &PrivateSetEdit, bp: &BigPicture, ui: &Ui, f: &Frame,
             !save_native_edit(scope.game,&before,|bank| { *bank = groups; true })
         { return PrivateSetResult::Unconfirmed; }
     }
+    let Some(index)=base_index else{
+        // A document digest change must not silently make a selected
+        // non-default base fall back to Default. Rebind only the previously
+        // selected exact stable key, never activate the authored layer.
+        if let Some(name)=author_selected{
+            let Some(before)=author_before else{return PrivateSetResult::Unconfirmed;};
+            let now=controller_config(scope.game);
+            if now.action_set_scope!=before.action_set_scope || now.action_set_history!=before.action_set_history
+                || now.active_action_set!=before.active_action_set{return PrivateSetResult::Unconfirmed;}
+            let mut indices=readback.sets.iter().enumerate().filter(|(i,s)|s.name==name&&readback.selectable(*i));
+            let Some((index,_))=indices.next() else{return PrivateSetResult::Unconfirmed;};
+            if indices.next().is_some() || !private_set_surface(bp,ui,f,scope)
+                || !save_real_action_set(bp,f,scope,saved,&readback,index){return PrivateSetResult::Unconfirmed;}
+        }
+        return PrivateSetResult::AuthorSaved;
+    };
     let selected = private_set_surface(bp, ui, f, scope)
         && save_real_action_set(bp, f, scope, saved, &readback, index);
     PrivateSetResult::Saved { key, selected }
@@ -4202,13 +4249,14 @@ impl Picker {
                 title.clone()
             }
             PrivateSetOperation::LegacyStartup => String::new(),
+            PrivateSetOperation::Author(author)=>{let Some(draft)=author.draft(&source.document)else{return;};draft},
         };
         let startup_choice = source.document.custom_legacy_startup_set().map(str::to_owned);
         self.switch(View::PrivateActionSetEdit);
         self.private_set_status = None;
         self.private_set_return = None;
         let field = Id::unique(("bp-private-action-set-name", scope.owner, scope.game, scope.opened, self.epoch));
-        let keyboard = (op != PrivateSetOperation::LegacyStartup).then(|| {
+        let keyboard = (op != PrivateSetOperation::LegacyStartup && !matches!(&op,PrivateSetOperation::Author(author) if !author.starts_keyboard())).then(|| {
             let mut keyboard = crate::bigpicture::osk::OskState::game_draft();
             keyboard.sync_target(field, &draft);
             keyboard.reset_focus();
@@ -6526,6 +6574,10 @@ fn draw_steam_configurator_editor(
             let shown_set = shown.ready().filter(|_| source_agrees).and_then(|ctx| ctx.selected(cfg)
                 .and_then(|index| ctx.sets.get(index).map(|set| (ctx, set))));
             let non_base = shown_set.is_some_and(|(ctx, set)| !selected_set_is_base(&ctx.document, &set.name));
+            if matches!(&picker.private_set_return,Some(PrivateSetOperation::Author(action_set_editor::Operation::Ordinary{layer:None,..})))
+                && let Some(message)=picker.private_set_status{
+                y=cfg_paint::paint_editor_section_heading(&body_painter,&layout,y,message);
+            }
             for (idx, (glyph, label)) in [
                 (SteamGlyph::FaceConfirm, t!("A Button")), (SteamGlyph::FaceBack, t!("B Button")),
                 (SteamGlyph::FaceX, t!("X Button")), (SteamGlyph::FaceY, t!("Y Button")),
@@ -6559,6 +6611,26 @@ fn draw_steam_configurator_editor(
                                     .filter(|v| !v.is_empty()).unwrap_or_else(|| t!("Default").to_owned())
                             })
                     });
+                if non_base && source_agrees && matches!(saved,BindingChoice::Custom(_))
+                    && let Some((ctx,set))=shown_set
+                    && ctx.document.authored_ordinary_binding(&set.name,None,control).is_ok()
+                    && private_set_surface(bp,ui,f,scope)
+                {
+                    let op=PrivateSetOperation::Author(action_set_editor::Operation::Ordinary{
+                        parent:set.name.clone(),layer:None,control});
+                    if picker.private_set_return.as_ref()==Some(&op){
+                        picker.private_set_return=None;
+                        restore_template_focus(bp,row_key("prim",idx));
+                    }
+                    let (primary,gear)=paint_binding_glyph(bp,&mut y,idx,Some(glyph),label,&value,false);
+                    if (primary||gear)&&!bp.focus.moved{
+                        picker.open_private_set(bp,ui,f,scope,saved,ctx,op);
+                        if picker.view==View::PrivateActionSetEdit{
+                            ui.ctx().request_repaint();return view.height();
+                        }
+                    }
+                    continue;
+                }
                 if !source_agrees || non_base || shoulder_source.is_none()
                     || (BUMPER_KEYS.contains(&control) && shoulder_source.as_ref().is_some_and(|doc| doc.has_native_control(control))) {
                     let card = layout.card_rect(y, cfg_paint::EDITOR_CARD_H_CSS);
@@ -6966,25 +7038,43 @@ fn draw_steam_configurator_editor(
             }
             let can_manage = private_rows.is_some() && private_set_surface(bp, ui, f, scope);
             let manage_rows = private_rows.as_ref().map(|rows| rows.iter().map(|(key, title)|
-                (PrivateSetOperation::Rename(key.clone()), summary_caption(title))).collect::<Vec<_>>()).unwrap_or_default();
-            let operations = std::iter::once((PrivateSetOperation::Add, t!("Add Action Set").to_owned()))
-                .chain(manage_rows);
-            for (i, (op, label)) in operations.enumerate() {
+                (PrivateSetOperation::Rename(key.clone()), summary_caption(title),true)).collect::<Vec<_>>()).unwrap_or_default();
+            let author_rows=action_sets.map(action_set_editor::rows).unwrap_or_default().into_iter()
+                .map(|(op,label,enabled)|(PrivateSetOperation::Author(op),label,enabled));
+            let operations = std::iter::once((PrivateSetOperation::Add, t!("Add Action Set").to_owned(),true))
+                .chain(manage_rows).chain(author_rows);
+            for (i, (op, label, enabled)) in operations.enumerate() {
                 if i > 0 && !can_manage { break; }
-                let card = layout.card_rect(y, cfg_paint::EDITOR_CARD_H_CSS);
+                let base_card = layout.card_rect(y, cfg_paint::EDITOR_CARD_H_CSS);
+                // Keep established base rows unchanged; new scoped rows use
+                // the actual inline label lane rather than the gear lane.
+                let height=if matches!(&op,PrivateSetOperation::Author(_)){
+                    let controls=cfg_paint::BindingRowControlLayout::compute(base_card,cs);
+                    let width=(controls.inline_action_btn.left()-base_card.left()-2.0*cfg_paint::EDITOR_CARD_PAD_CSS*cs).max(1.0);
+                    let text=cfg_paint::summary_text(&body_painter,&label,width,14.0*cs,f.t.text);
+                    base_card.height().max(text.size().y.min(2.0*18.0*cs)+8.0*cs)
+                }else{base_card.height()};
+                let card=Rect::from_min_size(base_card.min,vec2(base_card.width(),height));
                 let controls = cfg_paint::BindingRowControlLayout::compute(card, cs);
-                let action_id = row_key("private-set", i);
+                let action_id = if let PrivateSetOperation::Author(author)=&op{
+                    Id::unique(("bp-private-author", scope.owner,id,scope.opened,epoch,author.stable_id()))
+                }else{row_key("private-set",i)};
                 if can_manage && picker.private_set_return.as_ref() == Some(&op) {
                     picker.private_set_return = None;
                     restore_template_focus(bp, action_id);
                 }
-                let hit = can_manage.then(|| bp.focus.item(ui, action_id, controls.inline_action_btn, body_clip, Place::Page));
+                let hit = (can_manage&&enabled).then(|| bp.focus.item(ui, action_id, controls.inline_action_btn, body_clip, Place::Page));
                 let focused = hit.as_ref().is_some_and(|hit| hit.focused);
                 if focused { bp.focus.hide_ring(); }
-                let caption = if i == 0 { t!("Add Action Set") } else { t!("Rename Action Set") };
-                let state = if !can_manage { State::Disabled } else if focused { State::Focused } else { State::Normal };
+                let caption = match &op{
+                    PrivateSetOperation::Add=>t!("Add Action Set"),
+                    PrivateSetOperation::Rename(_)=>t!("Rename Action Set"),
+                    PrivateSetOperation::Author(author) if enabled=>author.label(),
+                    _=>t!("Unavailable"),
+                };
+                let state = if !can_manage||!enabled { State::Disabled } else if focused { State::Focused } else { State::Normal };
                 cfg_paint::paint_inline_action_row(&body_painter, card, cs, focused, &label, caption, state);
-                y += card_h + card_gap;
+                y += card.height() + card_gap;
                 if let Some(hit) = hit
                     && !bp.focus.moved
                     && editor_hit_ready(ui, f, ready, &hit, controls.inline_action_btn, body_clip)
@@ -9499,12 +9589,75 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
             bp.settings.layout = picker;
             return Some((y-top+24.0*s).max(f.view.height()));
         }
+        if let PrivateSetOperation::Author(author)=&edit.op && !author.starts_keyboard(){
+            enum Intent { Choose(String), Save, Cancel }
+            heading(ui,f,&mut y,author.label());
+            note(ui,f,&mut y,&author.target_label(&edit.source.document));
+            note(ui,f,&mut y,t!("Changes only the saved layout, not the running action set."));
+            if let Some(error)=edit.failure{note(ui,f,&mut y,error);}
+            let can_confirm=ready && ui.ctx().cumulative_frame_nr()>edit.confirm_after
+                && ui.ctx().current_pass_index()==0 && !ui.ctx().will_discard();
+            let mut intent=gap9::FrameChoice::Empty;
+            if matches!(author,action_set_editor::Operation::Ordinary{..}){
+                for (i,(choice,caption)) in action_set_editor::choices().into_iter().enumerate(){
+                    let caption=if choice==edit.draft{format!("{}: {caption}",t!("Selected"))}else{caption};
+                    let target=rect(y);
+                    let hit=layout_action_row(bp,ui,f,key(720+i),target,icons::CONTROLLER,&caption,"");
+                    if !bp.focus.moved && personal_action_ready(ui,f,can_confirm,&hit,target){intent.offer(Intent::Choose(choice));}
+                    y+=step;
+                }
+            }else{note(ui,f,&mut y,t!("This deletes only this local action layer."));}
+            let cancel_rect=rect(y);
+            let cancel=layout_action_row(bp,ui,f,key(703),cancel_rect,icons::CARET_LEFT,t!("Cancel"),"");
+            if !bp.focus.moved && personal_action_ready(ui,f,can_confirm,&cancel,cancel_rect){intent.offer(Intent::Cancel);}
+            y+=step;
+            if private_set_draft_valid(&edit.source,&edit.op,&edit.draft){
+                let save_rect=rect(y);
+                let save=layout_action_row(bp,ui,f,key(704),save_rect,icons::CHECK,
+                    if matches!(author,action_set_editor::Operation::DeleteLayer{..}){t!("Delete")}else{t!("Save")},"");
+                if !bp.focus.moved && personal_action_ready(ui,f,can_confirm,&save,save_rect){intent.offer(Intent::Save);}
+                y+=step;
+            }else{note(ui,f,&mut y,if matches!(author,action_set_editor::Operation::DeleteLayer{..}){
+                t!("Layer is referenced or contains unsupported data.")
+            }else{t!("Unavailable")});}
+            let action=if ui.input(|i|i.key_pressed(egui::Key::Escape)){Some(Intent::Cancel)}else{intent.unique()};
+            let acted=action.is_some();
+            let mut finish=false;
+            let mut deletion_may_have_committed=false;
+            match action{
+                Some(Intent::Choose(choice))=>{edit.draft=choice;edit.failure=None;}
+                Some(Intent::Cancel)=>finish=true,
+                Some(Intent::Save)=>match personal_guard(input.as_ref(),wake,||Some(private_set_apply(
+                    &edit,bp,ui,f,scope,&saved,picker.native_endpoint.as_ref()))).unwrap_or(PrivateSetResult::Rejected){
+                    PrivateSetResult::AuthorSaved=>{picker.private_set_status=Some(t!("Saved"));finish=true;deletion_may_have_committed=true;}
+                    PrivateSetResult::Unconfirmed=>{picker.private_set_status=Some(t!("Action set change not confirmed."));finish=true;deletion_may_have_committed=true;}
+                    _=>edit.failure=Some(t!("Settings changed or could not be saved. Go back and reopen.")),
+                },
+                None=>{}
+            }
+            if acted{edit.confirm_after=ui.ctx().cumulative_frame_nr();bp.focus.take_press();bp.focus.moved=true;ui.ctx().request_repaint();}
+            if finish{
+                picker.switch(View::Browse);
+                picker.private_set_return=Some(match edit.op{
+                    PrivateSetOperation::Author(action_set_editor::Operation::DeleteLayer{parent,..}) if deletion_may_have_committed=>
+                        PrivateSetOperation::Author(action_set_editor::Operation::AddLayer{parent}),
+                    op=>op,
+                });
+            }else{picker.private_set_edit=Some(edit);}
+            bp.bg_want=Some(id);bp.settings.layout=picker;
+            return Some((y-top+24.0*s).max(f.view.height()));
+        }
         let title = match &edit.op {
             PrivateSetOperation::Add => t!("Add Action Set"),
             PrivateSetOperation::Rename(_) => t!("Rename Action Set"),
             PrivateSetOperation::LegacyStartup => unreachable!("dedicated startup editor"),
+            PrivateSetOperation::Author(author)=>author.label(),
         };
         heading(ui, f, &mut y, title);
+        if let PrivateSetOperation::Author(author)=&edit.op{
+            note(ui,f,&mut y,&author.target_label(&edit.source.document));
+        }
+        let field_label=if matches!(&edit.op,PrivateSetOperation::Author(_)){t!("Action layer name")}else{t!("Action set name")};
         if let Some(error) = edit.failure { note(ui, f, &mut y, error); }
         note(ui, f, &mut y, &edit.draft);
         let field = rect(y);
@@ -9518,7 +9671,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
         } else if let Some(mut keyboard) = edit.keyboard.take() {
             // Only this volatile name draft receives raw keyboard and OSK
             // actions. Submit reaches a separate confirmation frame.
-            cfg_paint::paint_inline_action_row(ui.painter(), field, s, false, t!("Action set name"), &edit.draft,
+            cfg_paint::paint_inline_action_row(ui.painter(), field, s, false, field_label, &edit.draft,
                 cfg_paint::ControlVisualState::Normal);
             keyboard.field_rect = Some(field);
             if can_confirm {
@@ -9550,7 +9703,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                 ui.ctx().request_repaint();
             } else { edit.keyboard = Some(keyboard); }
         } else {
-            let again = layout_action_row(bp, ui, f, key(702), field, icons::CONTROLLER, t!("Action set name"), &edit.draft);
+            let again = layout_action_row(bp, ui, f, key(702), field, icons::CONTROLLER, field_label, &edit.draft);
             let cancel_rect = rect(y);
             let cancel = layout_action_row(bp, ui, f, key(703), cancel_rect, icons::CARET_LEFT, t!("Cancel"), "");
             y += step;
@@ -9570,7 +9723,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                 bp.focus.moved = true;
                 ui.ctx().request_repaint();
             } else if personal_action_ready(ui, f, can_confirm, &save, save_rect) {
-                if !private_set_rows(&edit.source).is_some_and(|rows| private_set_title_ok(&rows, &edit.op, &edit.draft)) {
+                if !private_set_draft_valid(&edit.source,&edit.op,&edit.draft) {
                     edit.failure = Some(t!("Invalid or duplicate action-set title"));
                 } else {
                     let result = personal_guard(input.as_ref(), wake, || Some(private_set_apply(
@@ -9583,6 +9736,10 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                         PrivateSetResult::Unconfirmed => {
                             picker.private_set_status = Some(t!("Action set change not confirmed."));
                             finish = Some(true);
+                        }
+                        PrivateSetResult::AuthorSaved => {
+                            picker.private_set_status=Some(t!("Saved"));
+                            finish=Some(true);
                         }
                         PrivateSetResult::Saved { key, selected } => {
                             picker.private_set_status = Some(if selected { t!("Action set saved.") }
