@@ -112,22 +112,34 @@ pub(super) fn reference_room(width: f32, height: f32, ppp: f32, unit: f32) -> bo
         && width >= 760.0*unit && height >= 360.0*unit && width >= height
 }
 
+pub(super) fn advanced_rect(heading: Rect, s: f32) -> Rect {
+    let width = (112.0 * s).min(heading.width() * 0.32);
+    Rect::from_center_size(
+        pos2(heading.right() - width * 0.5, heading.center().y),
+        vec2(width, heading.height()),
+    )
+}
+
 pub(super) fn advanced(
     ui: &Ui,
     focus: &mut Focus,
     clip: Rect,
-    heading: Rect,
+    rect: Rect,
     id: Id,
     expanded: bool,
     s: f32,
 ) -> bool {
-    // A discoverable secondary route, *above* the form. No extra Down stop after Launch options.
-    let w = (112.0 * s).min(heading.width() * 0.32);
-    let rect = Rect::from_center_size(
-        pos2(heading.right() - w * 0.5, heading.center().y),
-        vec2(w, (32.0 * s).max(paint::MIN_HIT_TARGET_PX)),
-    );
-    let h = focus.item(ui, id, rect, clip, Place::Page);
+    let clip = clip.intersect(ui.clip_rect());
+    let whole = complete_row_clip(rect, clip);
+    // Keep the full logical row for D-pad and Scroller::reveal, but don't
+    // paint, hit-test or activate a fragment at the top/bottom of the pane.
+    let h = focus.item(ui, id, rect, if whole { clip } else { Rect::NOTHING }, Place::Page);
+    if !whole {
+        if h.focused {
+            focus.hide_ring();
+        }
+        return false;
+    }
     if h.focused {
         focus.ring_around_clipped(rect, 2.0 * s, clip);
     }
@@ -147,7 +159,7 @@ pub(super) fn advanced(
         } else {
             SpPalette::GREYNEUTRAL_11
         },
-        w - 6.0 * s,
+        (rect.width() - 10.0 * s).max(1.0),
     );
     h.activated
 }
@@ -515,6 +527,54 @@ mod tests {
             assert!((actual - expected).abs() < 2.0, "{actual} != {expected}");
         }
     }
+    #[test]
+    fn w52_properties_fold_reveals_the_whole_row_before_accepting_input() {
+        for s in [1.0, 1.25, 1.42, 1.5] {
+            let ctx = egui::Context::default();
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 680.0));
+            let pane = Rect::from_min_max(pos2(200.0, 40.0), pos2(970.0, 620.0));
+            let height = (32.0_f32 * s).max(paint::MIN_HIT_TARGET_PX);
+            let heading = Rect::from_min_size(pos2(220.0, pane.bottom() - 7.0), vec2(700.0, height));
+            let row = advanced_rect(heading, s);
+            let id = Id::new("w52-general-disclosure");
+            let scope = Id::new("same-synthetic-properties-visit");
+            let mut focus = Focus::default();
+            let mut scroll = Scroller::default();
+            let mut draw = |row: Rect, press: bool, events: Vec<egui::Event>| {
+                let mut activated = false;
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events,
+                    ..Default::default() }, |ui| {
+                    focus.current = Some(id);
+                    focus.begin(ui, None, press);
+                    activated = guarded_complete_property_row(ui, &mut focus, id, row, pane, Some(scope),
+                        |ui, focus| advanced(ui, focus, pane, row, id, false, s));
+                    assert_eq!(focus.focused(), Some((row, Place::Page)));
+                    assert_eq!(ui.ctx().read_response(id).is_some(), pane.contains_rect(row));
+                });
+                let painted = out.shapes.iter().any(|shape| matches!(&shape.shape,
+                    egui::Shape::Text(t) if t.galley.job.text == t!("More options")));
+                assert_eq!(painted, pane.contains_rect(row));
+                out.textures_delta.clear();
+                activated
+            };
+            let at = pos2(row.center().x, pane.bottom() - 4.0);
+            let pointer = |pressed| egui::Event::PointerButton { pos: at, pressed,
+                button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE };
+            assert!(!draw(row, true, vec![]));
+            assert!(!draw(row, false, vec![egui::Event::PointerMoved(at), pointer(true)]));
+            // Simulate the host settling the reveal for the focused Page row,
+            // including the real tail reservation in the compact content.
+            let start = row.top() - pane.top();
+            scroll.reveal(start, start + row.height(), pane.height(), 62.0 * s);
+            scroll.clamp(start + row.height() + 12.0 * s, pane.height());
+            let revealed = row.translate(vec2(0.0, -scroll.target));
+            assert!(scroll.target > 0.0 && pane.contains_rect(revealed));
+            assert!(!draw(revealed, false, vec![pointer(false)]), "never replay the clipped press");
+            assert!(!draw(revealed, false, vec![])); // complete, neutral presentation
+            assert!(draw(revealed, true, vec![]), "fresh A on the full row");
+        }
+    }
+
     #[test]
     fn m12_general_resolution_keeps_full_localized_value_and_one_real_hit() {
         for s in [1.0, 1.25, 1.42, 1.5] {
