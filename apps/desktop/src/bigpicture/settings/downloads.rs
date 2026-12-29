@@ -4401,6 +4401,8 @@ fn append_eject_row(out: &mut Vec<Row>, receipt: Instant, entry: &StorageEntry, 
             ctx.data_mut(|d| d.insert_temp(Id::unique(EJECT_TICKET), EjectReview {
                 receipt, root: root.clone(), mount: mount.clone(), identity: identity.to_owned(),
             }));
+            bp.settings.eject_back_pending = false;
+            ctx.data_mut(|d| d.remove::<EjectModalView>(eject_view_id()));
             bp.settings.eject_confirm = Some(EjectConfirmState {
                 drive_id: storage_details::entry_key(&root), drive_label: label, mount_point: mount,
                 kind, focus_confirm: false, error: None,
@@ -4408,6 +4410,328 @@ fn append_eject_row(out: &mut Vec<Row>, receipt: Instant, entry: &StorageEntry, 
         }),
     });
 }
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct EjectViewGeometry {
+    bounds: Rect,
+    body: Rect,
+    cancel: Rect,
+    confirm: Rect,
+    text_scale: f32,
+    pixels_per_point: f32,
+    content_height: f32,
+}
+
+struct EjectModalLayout {
+    card: Rect,
+    geometry: EjectViewGeometry,
+    body: Vec<std::sync::Arc<egui::Galley>>,
+    footer: [std::sync::Arc<egui::Galley>; 2],
+    gap: f32,
+}
+
+fn eject_modal_layout(
+    p: &egui::Painter,
+    bounds: Rect,
+    s: f32,
+    text_scale: f32,
+    title: &str,
+    label: &str,
+    path: &str,
+    error: Option<&str>,
+    actions: [&str; 2],
+) -> Option<EjectModalLayout> {
+    if !bounds.is_finite() || !bounds.is_positive() {
+        return None;
+    }
+    let card_max = bounds.shrink2(vec2(
+        (24.0 * s).min(bounds.width() * 0.05),
+        (24.0 * s).min(bounds.height() * 0.05),
+    ));
+    let width = card_max.width().min(540.0 * s);
+    let side = (28.0 * s).min(width * 0.07);
+    let gap = (10.0 * s).min(card_max.height() * 0.05).min(width * 0.05);
+    let pad_y = (24.0 * s).min(card_max.height() * 0.08);
+    let inner_w = width - 2.0 * side;
+    let track_w = (8.0 * s).min(inner_w * 0.05);
+    let font = |size, strong| {
+        if strong { w::font_bold(size * s * text_scale) } else { w::font(size * s * text_scale) }
+    };
+    let galley = |value, font, max_width| {
+        storage_details::storage_text_galley(p, value, font, max_width)
+    };
+    let text_width = inner_w - track_w - gap;
+    if text_width < 1.0 {
+        return None;
+    }
+    // Keep those three facts independent: an error never replaces the label
+    // or exact path. The full title and metadata share one scroll clip.
+    let mut body = vec![
+        galley(title, font(24.0, true), text_width),
+        galley(label, font(19.0, false), text_width),
+        galley(path, font(19.0, false), text_width),
+    ];
+    if let Some(error) = error {
+        body.push(galley(error, font(19.0, false), text_width));
+    }
+    let content_height = body.iter().map(|g| g.size().y).sum::<f32>()
+        + gap * body.len().saturating_sub(1) as f32;
+    let cell_pad = (9.0 * s).min(inner_w * 0.04);
+    let pair_w = (inner_w - gap) * 0.5;
+    let measure_actions = |width, pixels| {
+        actions.map(|label| galley(label, w::font_semibold(pixels), width - 2.0 * cell_pad))
+    };
+    let action_size = 20.0 * s * text_scale;
+    let pair = measure_actions(pair_w, action_size);
+    let row_height = |g: &egui::Galley| (46.0 * s).max(g.size().y + 2.0 * gap);
+    let pair_h = row_height(&pair[0]).max(row_height(&pair[1]));
+    let fits = |g: &[std::sync::Arc<egui::Galley>; 2], w: f32| {
+        g.iter().all(|g| g.size().x <= (w - 2.0 * cell_pad).max(1.0))
+    };
+    let room = card_max.height() - 2.0 * pad_y - gap;
+    let body_floor = (30.0 * s).min(room * 0.16).max(1.0);
+    let (stack, mut footer, mut first_h, mut second_h, mut footer_h) = if !fits(&pair, pair_w) || pair.iter().any(|g| g.rows.len() > 1) {
+        let stack = measure_actions(inner_w, action_size);
+        let first_h = row_height(&stack[0]);
+        let second_h = row_height(&stack[1]);
+        let total = first_h + gap + second_h;
+        if fits(&stack, inner_w) && total + body_floor <= room {
+            (true, stack, first_h, second_h, total)
+        } else {
+            (false, pair, pair_h, pair_h, pair_h)
+        }
+    } else {
+        (false, pair, pair_h, pair_h, pair_h)
+    };
+    if !stack && (!fits(&footer, pair_w) || footer_h + body_floor > room) {
+        // Only in exceptionally tight viewports, fit the short action words.
+        // Do not shrink, clip or abbreviate the reviewed identity and error.
+        for fraction in [0.9, 0.8, 0.7, 0.6, 0.55] {
+            let compact = measure_actions(pair_w, action_size * fraction);
+            let h = row_height(&compact[0]).max(row_height(&compact[1]));
+            if fits(&compact, pair_w) && h + body_floor <= room {
+                footer = compact;
+                (first_h, second_h, footer_h) = (h, h, h);
+                break;
+            }
+        }
+    }
+    if !fits(&footer, if stack { inner_w } else { pair_w }) || footer_h + body_floor > room {
+        // A viewport too small to paint both controls fully is not actionable.
+        return None;
+    }
+    let height = (content_height + gap + footer_h + 2.0 * pad_y)
+        .max((250.0 * s).min(card_max.height()))
+        .min(card_max.height());
+    let card = Rect::from_center_size(card_max.center(), vec2(width, height));
+    let left = card.left() + side;
+    let footer_top = card.bottom() - pad_y - footer_h;
+    let cell_width = if stack { inner_w } else { pair_w };
+    let cancel = Rect::from_min_size(pos2(left, footer_top), vec2(cell_width, first_h));
+    let confirm = Rect::from_min_size(
+        if stack { pos2(left, cancel.bottom() + gap) } else { pos2(cancel.right() + gap, footer_top) },
+        vec2(cell_width, second_h),
+    );
+    let body_clip = Rect::from_min_max(
+        pos2(left, card.top() + pad_y), pos2(left + inner_w, footer_top - gap),
+    );
+    Some(EjectModalLayout {
+        card, body, footer, gap,
+        geometry: EjectViewGeometry {
+            bounds, body: body_clip, cancel, confirm, text_scale,
+            pixels_per_point: p.ctx().pixels_per_point(), content_height,
+        },
+    })
+}
+
+#[derive(Clone, Default)]
+struct EjectModalView {
+    geometry: Option<EjectViewGeometry>,
+    blocked_frame: Option<u64>,
+    retired_pointer: bool,
+    retired_submit_key: bool,
+    offset: f32,
+}
+
+impl EjectModalView {
+    fn admit(
+        &mut self, geometry: Option<EjectViewGeometry>, frame: u64,
+        pointer_down: bool, pointer_edge: bool, submit_key: bool,
+    ) -> bool {
+        if self.geometry != geometry {
+            self.geometry = geometry;
+            self.blocked_frame = Some(frame);
+            self.retired_pointer |= pointer_down || pointer_edge;
+            self.retired_submit_key |= submit_key;
+            // After a reflow, start at the same full identity, not an old
+            // error-scrolled pixel offset now referring to a different line.
+            self.offset = 0.0;
+        }
+        let old_edge = self.retired_pointer || self.retired_submit_key;
+        self.retired_pointer &= pointer_down || pointer_edge;
+        self.retired_submit_key &= submit_key;
+        geometry.is_some() && self.blocked_frame != Some(frame) && !old_edge
+    }
+}
+
+fn eject_view_id() -> Id { Id::unique("bp-storage-eject-view") }
+
+fn restore_eject_opener(bp: &mut BigPicture, drive_id: &str) {
+    let key = format!("{drive_id}-eject");
+    let origin = Id::unique(("bp-set-row", STORAGE, key.as_str()));
+    bp.focus.redirect_direction(origin);
+    bp.settings.last_focus = Some(origin);
+    bp.settings.rows_paused = Some(origin);
+    bp.preferred = Some(origin);
+}
+
+fn dismiss_eject_view(bp: &mut BigPicture, ui: &Ui, drive_id: &str) {
+    ui.ctx().data_mut(|d| {
+        d.remove::<EjectReview>(Id::unique(EJECT_TICKET));
+        d.remove::<EjectModalView>(eject_view_id());
+    });
+    bp.focus.take_press();
+    bp.focus.retire_drawer_pointer_for_repaint();
+    restore_eject_opener(bp, drive_id);
+    ui.ctx().request_repaint();
+}
+
+fn consume_eject_view_back(bp: &mut BigPicture, ui: &Ui, drive_id: &str) -> bool {
+    let reserved = std::mem::take(&mut bp.settings.eject_back_pending);
+    let escape = ui.is_enabled()
+        && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+    if !reserved && !escape {
+        return false;
+    }
+    dismiss_eject_view(bp, ui, drive_id);
+    true
+}
+
+
+
+#[cfg(test)]
+mod eject_view_tests {
+    use super::*;
+
+    #[test]
+    fn w52_eject_measures_full_identity_and_error_with_a_fixed_footer() {
+        let samples = [
+            ("Eject removable drive", "Same volume", "The drive is still in use. ".repeat(14), ["Cancel", "Eject"]),
+            ("弹出可移动驱动器", "同名扩展储存卷", "此可移动存储卷仍有应用在使用，请先关闭。".repeat(12), ["取消", "弹出"]),
+            ("Извлечь съёмный диск", "Одинаковое имя", "Приложение всё ещё использует этот диск. ".repeat(12), ["Отмена", "Извлечь"]),
+            ("Éjecter le périphérique amovible", "Même volume", "Une application utilise encore ce volume amovible. ".repeat(12), ["Annuler", "Éjecter"]),
+            ("Expulsar unidad extraíble", "Mismo volumen", "Una aplicación todavía utiliza esta unidad extraíble. ".repeat(12), ["Cancelar", "Expulsar"]),
+        ];
+        let context = egui::Context::default();
+        ui::install_fonts(&context);
+        for (title, label, failure, buttons) in samples {
+            for scale in [1.0, 1.25, 1.42, 1.5] {
+                for size in [vec2(1024.0, 576.0), vec2(360.0, 220.0), vec2(248.0, 184.0)] {
+                    let bounds = Rect::from_min_size(pos2(13.0, 21.0), size);
+                    let paths = [
+                        format!("/fixture/{}/same-name-A", "x".repeat(240)),
+                        format!("/fixture/{}/same-name-B", "x".repeat(240)),
+                    ];
+                    let mut out = context.run_ui(
+                        egui::RawInput { screen_rect: Some(bounds), focused: true, ..Default::default() },
+                        |ui| for path in &paths {
+                            let layout = eject_modal_layout(
+                                ui.painter(), bounds, scale, scale, title, label, path, Some(&failure), buttons,
+                            ).expect("complete footer at these scaled viewport sizes");
+                            let g = layout.geometry;
+                            assert!(bounds.contains_rect(layout.card));
+                            assert!(layout.card.contains_rect(g.body));
+                            assert!(layout.card.contains_rect(g.cancel) && layout.card.contains_rect(g.confirm));
+                            assert!(g.cancel.top() >= g.body.bottom() && g.confirm.top() >= g.body.bottom());
+                            assert!(!g.cancel.intersect(g.confirm).is_positive());
+                            for (row, full) in layout.body.iter().zip([title, label, path.as_str(), failure.as_str()]) {
+                                assert_eq!(row.job.text, full);
+                                assert!(!row.elided);
+                                assert!(row.size().x <= g.body.width());
+                            }
+                            assert!(layout.body[2].rows.len() > 1 && layout.body[3].rows.len() > 1);
+                            let last_h = layout.body.last().unwrap().size().y;
+                            assert!(g.content_height >= last_h);
+                            // Clamp at the bottom: the final error baseline
+                            // becomes visible without moving either action.
+                            let bottom = g.body.top() - (g.content_height - g.body.height()).max(0.0) + g.content_height;
+                            assert!(bottom <= g.body.bottom() + 0.01);
+                            for (row, button) in layout.footer.iter().zip([g.cancel, g.confirm]) {
+                                assert!(!row.elided && row.size().x <= button.width() && row.size().y <= button.height());
+                            }
+                        },
+                    );
+                    out.textures_delta.clear();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w52_eject_reflow_retires_the_old_contact_and_submit_across_passes() {
+        let r = Rect::from_min_size(pos2(0.0, 0.0), vec2(232.0, 160.0));
+        let base = EjectViewGeometry {
+            bounds: r, body: r, cancel: r, confirm: r, text_scale: 1.0,
+            pixels_per_point: 1.0, content_height: 410.0,
+        };
+        let moved = EjectViewGeometry { text_scale: 1.5, ..base };
+        let mut state = EjectModalView::default();
+        assert!(!state.admit(Some(base), 1, false, false, false));
+        assert!(!state.admit(Some(base), 1, false, false, false));
+        assert!(state.admit(Some(base), 2, false, false, false));
+        state.offset = 370.0;
+        assert!(!state.admit(Some(moved), 3, true, true, true));
+        assert_eq!(state.offset, 0.0);
+        assert!(!state.admit(Some(moved), 4, true, false, true));
+        assert!(!state.admit(Some(moved), 5, false, true, true));
+        assert!(!state.admit(Some(moved), 6, false, false, false));
+        assert!(state.admit(Some(moved), 7, true, true, false));
+        assert!(!state.admit(None, 8, true, false, false));
+        assert!(!state.admit(Some(base), 9, false, true, false));
+    }
+
+    #[test]
+    fn w52_eject_controller_back_clears_preview_and_returns_to_exact_opener() {
+        let mut bp = BigPicture::default();
+        bp.stack.push(Page::Settings);
+        bp.settings.open_at(STORAGE);
+        let mount = PathBuf::from("/fixture/not-a-real-volume");
+        bp.settings.eject_confirm = Some(EjectConfirmState {
+            drive_id: "fixture-right".into(), drive_label: "same-name".into(), mount_point: mount.clone(),
+            kind: local::storage_ops::StorageDriveKind::ExternalUsb, focus_confirm: true, error: None,
+        });
+        bp.focus.current = Some(Id::unique("bp-set-eject-confirm"));
+        let ctx = egui::Context::default();
+        let ticket_id = Id::unique(EJECT_TICKET);
+        ctx.data_mut(|d| {
+            d.insert_temp(ticket_id, EjectReview {
+                receipt: Instant::now(), root: mount.clone(), mount: mount.clone(), identity: "synthetic".into(),
+            });
+            d.insert_temp(eject_view_id(), EjectModalView::default());
+        });
+        // Drive the real Back owner; this exercises no mount or eject branch.
+        assert!(consume_active_settings_back(&mut bp));
+        assert!(consume_active_settings_back(&mut bp)); // duplicate coalesces in the same pending bit
+        assert_eq!(bp.page(), Page::Settings);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            if let Some(modal) = bp.settings.eject_confirm.take() {
+                assert!(consume_eject_view_back(&mut bp, ui, &modal.drive_id));
+            }
+            assert!(!bp.settings.eject_back_pending);
+        });
+        out.textures_delta.clear();
+        let exact = Id::unique(("bp-set-row", STORAGE, "fixture-right-eject"));
+        assert_eq!(bp.focus.current, Some(exact));
+        assert_eq!(bp.settings.last_focus, Some(exact));
+        assert_eq!(bp.preferred, Some(exact));
+        assert_eq!(bp.settings.rows_paused, Some(exact));
+        assert_eq!(bp.page(), Page::Settings);
+        assert!(bp.settings.eject_confirm.is_none());
+        assert!(ctx.data(|d| d.get_temp::<EjectReview>(ticket_id)).is_none());
+        assert!(ctx.data(|d| d.get_temp::<EjectModalView>(eject_view_id())).is_none());
+    }
+}
+
 
 pub(super) fn show_eject_confirm_modal(
     bp: &mut BigPicture,
@@ -4421,48 +4745,100 @@ pub(super) fn show_eject_confirm_modal(
     let Some(mut modal) = bp.settings.eject_confirm.take() else {
         return false;
     };
-    let s = f.s;
+    use super::super::steam_ui::settings_paint;
     let screen = ui.ctx().content_rect();
-    let p = ui.painter().clone();
-    p.rect_filled(screen, CornerRadius::ZERO, Color32::from_black_alpha(175));
+    let bounds = screen.intersect(ui.clip_rect());
+    let p = ui.painter().with_clip_rect(bounds);
+    if bounds.is_finite() && bounds.is_positive() {
+        p.rect_filled(bounds, CornerRadius::ZERO, Color32::from_black_alpha(175));
+    }
+    if consume_eject_view_back(bp, ui, &modal.drive_id) {
+        return true;
+    }
 
-    let card_w = (540.0 * s).min(screen.width() - 48.0 * s);
-    let card_h = (250.0 * s).min(screen.height() - 48.0 * s);
-    let card = Rect::from_center_size(screen.center(), vec2(card_w, card_h));
+    let s = primitives::sanitize_scale(f.s);
+    let text_scale = settings_paint::text_scale_factor(settings_paint::native_text_scale_pct(ui.ctx()));
     let bg = if steam_skin { steam_skin_settings::COLOR_CONTENT_BG } else { f.t.surface };
     let text_col = if steam_skin { steam_skin_settings::COLOR_TEXT_PRIMARY } else { f.t.text };
     let dim_col = if steam_skin { steam_skin_settings::COLOR_TEXT_SECONDARY } else { f.t.text_dim };
     let radius = if steam_skin { CornerRadius::same(4) } else { paint::radius(14.0 * s) };
-    p.rect_filled(card, radius, bg);
-    p.rect_stroke(card, radius, egui::Stroke::new(1.5, f.t.border), egui::StrokeKind::Inside);
-
-    let title_pos = pos2(card.left() + 28.0 * s, card.top() + 24.0 * s);
-    paint::line(
-        &p,
-        title_pos,
-        Align2::LEFT_TOP,
-        t!("Eject removable drive"),
-        w::font_bold(24.0 * s),
-        text_col,
-        card.width() - 56.0 * s,
+    let path = modal.mount_point.to_string_lossy();
+    // The model retains its original reviewed label. Remove the legacy
+    // appended path only in the view so it can be displayed in its own row.
+    let path_suffix = format!(" ({path})");
+    let label = modal.drive_label.strip_suffix(path_suffix.as_str()).unwrap_or(&modal.drive_label);
+    let layout = eject_modal_layout(
+        &p, bounds, s, text_scale, t!("Eject removable drive"), label, &path,
+        modal.error.as_deref(), [t!("Cancel"), t!("Eject")],
     );
-    let body = modal.error.as_deref().unwrap_or(modal.drive_label.as_str());
-    let body_col = if modal.error.is_some() { f.t.danger } else { dim_col };
-    paint::line(
-        &p,
-        pos2(card.left() + 28.0 * s, card.top() + 72.0 * s),
-        Align2::LEFT_TOP,
-        body,
-        w::font(19.0 * s),
-        body_col,
-        card.width() - 56.0 * s,
-    );
-
-    let btn_w = (card.width() - 72.0 * s) * 0.5;
-    let btn_h = 54.0 * s;
-    let btn_y = card.bottom() - btn_h - 24.0 * s;
-    let cancel_rect = Rect::from_min_size(pos2(card.left() + 28.0 * s, btn_y), vec2(btn_w, btn_h));
-    let confirm_rect = Rect::from_min_size(pos2(cancel_rect.right() + 16.0 * s, btn_y), vec2(btn_w, btn_h));
+    let view_id = eject_view_id();
+    let mut view = ui.ctx().data(|d| d.get_temp::<EjectModalView>(view_id)).unwrap_or_default();
+    let frame = ui.ctx().cumulative_frame_nr();
+    let (pointer_down, pointer_edge, submit_key) = ui.input(|i| {
+        let primary = egui::PointerButton::Primary;
+        (i.pointer.button_down(primary), i.pointer.button_pressed(primary) || i.pointer.button_released(primary),
+            i.key_down(egui::Key::Enter) || i.key_down(egui::Key::Space))
+    });
+    let actionable = view.admit(layout.as_ref().map(|l| l.geometry), frame, pointer_down, pointer_edge, submit_key);
+    if !actionable {
+        // Retire the old edge while still registering the fresh geometry
+        // for the next independent physical press.
+        bp.focus.take_press();
+        bp.focus.retire_drawer_pointer_for_repaint();
+    }
+    let Some(layout) = layout else {
+        ui.ctx().data_mut(|d| d.insert_temp(view_id, view));
+        bp.settings.eject_confirm = Some(modal);
+        return true;
+    };
+    let geo = layout.geometry;
+    p.rect_filled(layout.card, radius, bg);
+    p.rect_stroke(layout.card, radius, egui::Stroke::new(1.5, f.t.border), egui::StrokeKind::Inside);
+    let max_offset = (geo.content_height - geo.body.height()).max(0.0);
+    let drag = (max_offset > 0.0 && ui.is_enabled()).then(||
+        ui.interact(geo.body, view_id.with("body"), egui::Sense::drag()));
+    if max_offset > 0.0 && actionable && ui.is_enabled() {
+        let wheel = if ui.rect_contains_pointer(geo.body) {
+            ui.input_mut(|i| std::mem::take(&mut i.smooth_scroll_delta.y))
+        } else { 0.0 };
+        let page = ui.input_mut(|i| {
+            let modifiers = egui::Modifiers::NONE;
+            let down = i.consume_key(modifiers, egui::Key::PageDown);
+            let up = i.consume_key(modifiers, egui::Key::PageUp);
+            ((if down { 1.0 } else { 0.0 }) - (if up { 1.0 } else { 0.0 })) * geo.body.height() * 0.85
+        });
+        let drag = drag.map_or(0.0, |response| response.drag_delta().y);
+        let delta = f.stick_scroll - wheel + page - drag;
+        if delta.is_finite() {
+            view.offset = (view.offset + delta).clamp(0.0, max_offset);
+        }
+    }
+    view.offset = view.offset.clamp(0.0, max_offset);
+    let body_painter = p.with_clip_rect(geo.body);
+    let mut y = geo.body.top() - view.offset;
+    for (index, row) in layout.body.into_iter().enumerate() {
+        let h = row.size().y;
+        let color = match index {
+            0 => text_col,
+            3 => f.t.danger,
+            _ => dim_col,
+        };
+        if y < geo.body.bottom() && y + h > geo.body.top() {
+            body_painter.galley(pos2(geo.body.left(), y), row, color);
+        }
+        y += h + layout.gap;
+    }
+    if max_offset > 0.0 {
+        let h = geo.body.height();
+        let thumb = (h * h / geo.content_height).max(8.0 * s).min(h);
+        let y = geo.body.top() + (h - thumb) * view.offset / max_offset;
+        let w = (3.0 * s).min(geo.body.width() * 0.03);
+        p.rect_filled(
+            Rect::from_min_size(pos2(geo.body.right() - w, y), vec2(w, thumb)),
+            CornerRadius::same(2), dim_col,
+        );
+    }
+    ui.ctx().data_mut(|d| d.insert_temp(view_id, view));
 
     let cancel_id = Id::unique("bp-set-eject-cancel");
     let confirm_id = Id::unique("bp-set-eject-confirm");
@@ -4470,37 +4846,28 @@ pub(super) fn show_eject_confirm_modal(
         bp.focus.current = Some(if modal.focus_confirm { confirm_id } else { cancel_id });
     }
     bp.preferred = Some(cancel_id);
-
-    let cancel_hit = bp.focus.item(ui, cancel_id, cancel_rect, screen, Place::Bar);
-    let confirm_hit = bp.focus.item(ui, confirm_id, confirm_rect, screen, Place::Bar);
+    let cancel_hit = bp.focus.item(ui, cancel_id, geo.cancel, bounds, Place::Bar);
+    let confirm_hit = bp.focus.item(ui, confirm_id, geo.confirm, bounds, Place::Bar);
     modal.focus_confirm = confirm_hit.focused;
 
     let cancel_fill = if cancel_hit.focused { f.t.accent } else { f.t.surface_hover };
     let confirm_fill = if confirm_hit.focused { f.t.danger } else { f.t.surface_hover };
-    p.rect_filled(cancel_rect, radius, cancel_fill);
-    p.rect_filled(confirm_rect, radius, confirm_fill);
-    p.text(
-        cancel_rect.center(),
-        Align2::CENTER_CENTER,
-        t!("Cancel"),
-        w::font_semibold(20.0 * s),
-        if cancel_hit.focused { f.t.on_accent } else { text_col },
-    );
-    p.text(
-        confirm_rect.center(),
-        Align2::CENTER_CENTER,
-        t!("Eject"),
-        w::font_semibold(20.0 * s),
-        if confirm_hit.focused { Color32::WHITE } else { f.t.danger },
-    );
+    p.rect_filled(geo.cancel, radius, cancel_fill);
+    p.rect_filled(geo.confirm, radius, confirm_fill);
+    let [cancel_label, confirm_label] = layout.footer;
+    let center_text = |rect: Rect, galley: std::sync::Arc<egui::Galley>, color| {
+        p.galley(rect.center() - galley.size() * 0.5, galley, color);
+    };
+    center_text(geo.cancel, cancel_label, if cancel_hit.focused { f.t.on_accent } else { text_col });
+    center_text(geo.confirm, confirm_label, if confirm_hit.focused { Color32::WHITE } else { f.t.danger });
 
-    let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
     let ticket_key = Id::unique(EJECT_TICKET);
-    if esc || cancel_hit.activated {
-        ui.ctx().data_mut(|d| d.remove::<EjectReview>(ticket_key));
+    if actionable && cancel_hit.activated {
+        dismiss_eject_view(bp, ui, &modal.drive_id);
         return true;
     }
-    if confirm_hit.activated {
+    if actionable && confirm_hit.activated {
+
         let ticket = ui.ctx().data(|d| d.get_temp::<EjectReview>(ticket_key));
         ui.ctx().data_mut(|d| d.remove::<EjectReview>(ticket_key));
         let Some(ticket) = ticket.filter(|ticket| ticket.mount == modal.mount_point) else {
