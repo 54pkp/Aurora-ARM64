@@ -8996,7 +8996,9 @@ mod tests {
         paint::set_reduced_motion_ctx(&ctx, true);
 
         let mut action = None;
-        let secondary_target = bp.focus.current.filter(|id| [
+        // Scoped tabs use the same preceding-frame admission as the icons,
+        // including on the compact (non-launcher) surface.
+        let secondary_target = bp.focus.current.filter(|id| DetailTab::ALL.iter().any(|tab| tab.id() == *id) || [
             detail_gear_id(model.app_id), detail_controller_id(model.app_id),
             detail_favorite_id(model.app_id), detail_stop_id(model.app_id),
         ].contains(id));
@@ -9711,6 +9713,67 @@ mod tests {
         assert!(!g.observe(5, None, false, false, false, false, false, true));
         assert!(!g.observe(6, Some(binding), false, false, false, false, false, true));
         assert!(g.observe(7, Some(binding), false, false, false, false, false, true));
+    }
+
+    #[test]
+    fn w52_game_info_requires_presentation_and_a_complete_touch_to_enter_and_return() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let view = Rect::from_min_max(pos2(0.0, 40.0), pos2(1280.0, 680.0));
+        for steam_launcher in [false, true] {
+            let ctx = egui::Context::default();
+            ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+            if steam_launcher { ui::install_fonts(&ctx); }
+            paint::set_reduced_motion_ctx(&ctx, true);
+            let mut bp = BigPicture::default();
+            bp.focus.current = Some(DetailTab::GameInfo.id());
+            let mut model = sample_game_model(DetailTab::Activity);
+            let mut frame = |active: DetailTab, target: DetailTab, events, press| {
+                model.active_tab = active;
+                let mut result = (None, Rect::NOTHING, None);
+                ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), focused: true, events, ..Default::default()
+                }, |ui| {
+                    ui.set_clip_rect(view);
+                    bp.recording_fresh_a = press;
+                    bp.focus.begin(ui, None, press);
+                    result.0 = draw_inner(&mut bp, ui, DetailDrawInput {
+                        view, top: view.top(), scale: 1.0, lb: false, rb: false, start: false,
+                        glyph_family: GlyphFamily::SteamDeck, logo_anchor: None,
+                        interface_high_contrast: steam_launcher.then_some(false),
+                        steam_launcher, standard_text_scale: false, steam_art: None,
+                        store_shots: Vec::new(), social: None, share: None, family: None,
+                        primary_scope: None,
+                        secondary_scope: Some(Id::new(("detail-action-row-fixture", model.app_id))),
+                    }, &model).1;
+                    result.1 = ui.ctx().read_response(target.id()).expect("visible tab").interact_rect;
+                    result.2 = bp.focus.current;
+                }).textures_delta.clear();
+                assert!(result.1.is_positive() && view.contains_rect(result.1));
+                result
+            };
+            use DetailTab::{Activity, GameInfo};
+            assert_eq!(frame(Activity, GameInfo, vec![], true).0, None, "no first-frame A");
+            for (active, target) in [(Activity, GameInfo), (GameInfo, Activity)] {
+                let (idle, rect, _) = frame(active, target, vec![], false);
+                assert_eq!(idle, None);
+                let pos = rect.center();
+                let edge = |pressed| vec![
+                    egui::Event::Touch {
+                        device_id: egui::TouchDeviceId(1), id: egui::TouchId(1), pos, force: None,
+                        phase: if pressed { egui::TouchPhase::Start } else { egui::TouchPhase::End },
+                    },
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+                    },
+                ];
+                assert_eq!(frame(active, target, edge(true), false).0, None);
+                let (action, _, focus) = frame(active, target, edge(false), false);
+                assert_eq!(action, Some(GameDetailAction::SelectTab(target)));
+                assert_eq!(focus, Some(target.id()));
+            }
+            assert_eq!(frame(Activity, GameInfo, vec![], false).0, None);
+        }
     }
 
     #[test]
