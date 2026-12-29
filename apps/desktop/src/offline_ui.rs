@@ -1235,9 +1235,7 @@ pub(crate) struct PlayHistory {
 // Match the localconfig selected by LocalState::load. Installed files remain device-wide.
 pub(crate) fn owns_local_history(state: &client::State, accounts: &[model::LocalAccount]) -> bool {
     let Some(current) = session_owner(state) else { return false };
-    let mut marked = accounts.iter().filter(|a| a.most_recent);
-    let owner = marked.next().or(accounts.first());
-    marked.next().is_none() && owner.is_some_and(|a| a.steam_id == current)
+    local::selected_local_history_owner(accounts) == Some(current)
 }
 
 pub(crate) fn personal_games<'a>(state: &client::State, local: &'a local::LocalState) -> &'a [model::InstalledGame] {
@@ -1282,18 +1280,36 @@ pub(crate) fn indexed_play_history(
     local: Option<&model::InstalledGame>,
     remote: Option<&model::PlayerGame>,
 ) -> PlayHistory {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .ok().map(|time| time.as_secs());
+    indexed_play_history_at(state, id, local, remote, now)
+}
+
+fn indexed_play_history_at(
+    state: &client::State,
+    id: model::AppId,
+    local: Option<&model::InstalledGame>,
+    remote: Option<&model::PlayerGame>,
+    now: Option<u64>,
+) -> PlayHistory {
     if session_owner(state).is_none() || id == 0 {
         return PlayHistory::default();
     }
     let remote = remote.filter(|g| g.app_id == id);
     let local = local.filter(|g| g.app_id == id);
     let base = remote.map(|g| g.playtime_minutes).or_else(|| local.and_then(|g| g.playtime_minutes));
-    let last = remote.and_then(|g| g.last_played).or_else(|| local.and_then(|g| g.last_played)).filter(|t| *t != 0);
+    let remote_last = remote.and_then(|g| g.last_played);
+    let local_last = local.and_then(|g| g.last_played);
+    let last = client::offline::latest_personal_last_played(remote_last, local_last, now);
+    // A contradictory future/clock-unverified time is unknown, not evidence
+    // that the game was never played. Duration arithmetic remains independent.
+    let unverified_date = [remote_last, local_last].into_iter().flatten()
+        .any(|date| date > 0 && local::valid_personal_last_played(Some(date), now).is_none());
     // The reported part can already be in the account total. Never add it again.
     let (total, pending) = state.offline_playtime.get(&id).copied().unwrap_or_default();
     let extra = pending.min(total) / 60;
     let minutes = base.or((extra > 0).then_some(0)).map(|n| n.saturating_add(extra));
-    let never = minutes == Some(0) && last.is_none() && total == 0 && state.playing != Some(id);
+    let never = minutes == Some(0) && last.is_none() && !unverified_date && total == 0 && state.playing != Some(id);
     PlayHistory { minutes, last, never }
 }
 
@@ -1358,6 +1374,47 @@ mod play_history_tests {
         assert!(label(&s).contains("7.7"), "{}", label(&s));
         s.apply(&Event::OfflinePlaytime(vec![(7, 3600, 1800)]));
         assert!(label(&s).contains("8.2"), "{}", label(&s));
+    }
+
+    #[test]
+    fn w52_personal_history_latest_date_and_offline_minutes_are_independent() {
+        let mut s = State::default();
+        s.apply(&Event::LoggedIn { steam_id: 1, account: "fixture".into() });
+        let mut local = model::InstalledGame {
+            app_id: 7, name: String::new(), install_dir: Default::default(), library: Default::default(),
+            size_on_disk: 0, last_updated: None, last_update_bytes: None, last_played: Some(300),
+            playtime_minutes: Some(900), state: model::InstallState::Installed,
+        };
+        let mut remote = model::PlayerGame { app_id: 7, playtime_minutes: 50, last_played: Some(100), ..Default::default() };
+        s.apply(&Event::OfflinePlaytime(vec![(7, 600, 125)]));
+        let h = super::indexed_play_history_at(&s, 7, Some(&local), Some(&remote), Some(400));
+        assert_eq!((h.minutes, h.last, h.never), (Some(52), Some(300), false));
+        remote.last_played = Some(350);
+        assert_eq!(super::indexed_play_history_at(&s, 7, Some(&local), Some(&remote), Some(400)).last, Some(350));
+        local.last_played = Some(u64::MAX);
+        assert_eq!(super::indexed_play_history_at(&s, 7, Some(&local), Some(&remote), Some(400)).last, Some(350));
+        remote.last_played = Some(401);
+        let h = super::indexed_play_history_at(&s, 7, Some(&local), Some(&remote), Some(400));
+        assert_eq!((h.minutes, h.last), (Some(52), None));
+        local.app_id = 8;
+        remote.app_id = 8;
+        assert_eq!(super::indexed_play_history_at(&s, 7, Some(&local), Some(&remote), Some(400)).last, None);
+        let h = super::indexed_play_history_at(&s, 7, None, None, Some(400));
+        assert_eq!((h.minutes, h.last), (Some(2), None));
+    }
+
+    #[test]
+    fn w52_personal_history_zero_unknown_and_invalid_date_are_distinct() {
+        let mut s = State::default();
+        s.apply(&Event::LoggedIn { steam_id: 1, account: "fixture".into() });
+        let zero = model::PlayerGame { app_id: 7, playtime_minutes: 0, last_played: Some(0), ..Default::default() };
+        assert_eq!(super::indexed_play_history_at(&s, 7, None, None, Some(400)), Default::default());
+        assert_eq!(super::indexed_play_history_at(&s, 7, None, Some(&zero), Some(400)), super::PlayHistory { minutes: Some(0), last: None, never: true });
+        let future = model::PlayerGame { last_played: Some(401), ..zero };
+        assert_eq!(super::indexed_play_history_at(&s, 7, None, Some(&future), Some(400)), super::PlayHistory { minutes: Some(0), last: None, never: false });
+        // A missing wall clock cannot turn a known positive raw date into Never.
+        let h = super::indexed_play_history_at(&s, 7, None, Some(&future), None);
+        assert_eq!((h.minutes, h.last, h.never), (Some(0), None, false));
     }
 
     #[test]
