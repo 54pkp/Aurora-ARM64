@@ -1117,16 +1117,17 @@ pub fn paint_qam_slider_row(
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct QuickSliderGeometry {
     track: Rect,
+    ink_bounds: Rect,
     thumb_r: f32,
     travel_min: f32,
     travel_max: f32,
 }
 
 impl QuickSliderGeometry {
-    fn new(track: Rect, thumb_r: f32) -> Self {
+    fn new(track: Rect, thumb_r: f32, ink_bounds: Rect) -> Self {
         let travel_min = (track.left() + thumb_r).min(track.center().x);
         let travel_max = (track.right() - thumb_r).max(travel_min);
-        Self { track, thumb_r, travel_min, travel_max }
+        Self { track, ink_bounds, thumb_r, travel_min, travel_max }
     }
 
     fn thumb_center(self, fraction: f32) -> Pos2 {
@@ -1146,26 +1147,38 @@ impl QuickSliderGeometry {
 
     fn resting_hit_band(self) -> Rect {
         Rect::from_center_size(self.track.center(), vec2(self.track.width(), 2.0 * self.thumb_r))
+            .intersect(self.ink_bounds)
+    }
+
+    fn knob_radius(self, center: Pos2, knob_scale: f32) -> f32 {
+        (self.thumb_r * knob_scale).max(0.0).min(circle_room(self.ink_bounds, center))
     }
 
     pub(super) fn pointer_bounds(self, fraction: f32, knob_scale: f32) -> Rect {
         if !self.is_adjustable() || !fraction.is_finite() {
             return Rect::NOTHING;
         }
-        self.resting_hit_band().union(Rect::from_center_size(
-            self.thumb_center(fraction), vec2(1.0, 1.0) * (2.0 * self.thumb_r * knob_scale),
-        ))
+        let center = self.thumb_center(fraction.clamp(0.0, 1.0));
+        let diameter = 2.0 * self.knob_radius(center, knob_scale);
+        self.resting_hit_band().union(Rect::from_center_size(center, vec2(diameter, diameter)))
+            .intersect(self.ink_bounds)
     }
 
     pub(super) fn contains(self, pos: Pos2, fraction: f32, knob_scale: f32) -> bool {
-        if !self.is_adjustable() || !fraction.is_finite() {
+        if !self.is_adjustable() || !fraction.is_finite() || !self.ink_bounds.contains(pos) {
             return false;
         }
-        let ink_r = self.thumb_r * knob_scale;
-        self.resting_hit_band().contains(pos)
-            || (pos - self.thumb_center(fraction)).length_sq() <= ink_r * ink_r
+        let center = self.thumb_center(fraction.clamp(0.0, 1.0));
+        let ink_r = self.knob_radius(center, knob_scale);
+        self.resting_hit_band().contains(pos) || (pos - center).length_sq() <= ink_r * ink_r
     }
 }
+
+fn circle_room(rect: Rect, center: Pos2) -> f32 {
+    (center.x - rect.left()).min(rect.right() - center.x)
+        .min(center.y - rect.top()).min(rect.bottom() - center.y).max(0.0)
+}
+
 /// Preserve the reference slider in normal drawers. In a narrowed drawer,
 /// fit the icon column and thumb before deriving travel from the real rail.
 /// Paint, pointer hit testing and controller stepping use this one geometry.
@@ -1174,7 +1187,7 @@ pub(super) fn qam_slider_geometry(
 ) -> QuickSliderGeometry {
     let s = sanitize_scale(scale);
     if !row.is_positive() || !rect_is_finite(row) || !span.min.is_finite() || !span.max.is_finite() {
-        return QuickSliderGeometry::new(Rect::ZERO, 0.0);
+        return QuickSliderGeometry::new(Rect::ZERO, 0.0, Rect::ZERO);
     }
     let left = span.min.clamp(row.left(), row.right());
     let right_gap = (12.0 * s).min(row.width() * 0.12);
@@ -1190,7 +1203,15 @@ pub(super) fn qam_slider_geometry(
     let thumb = (SLIDER_HANDLE_DIAMETER_CSS * 0.5 * s)
         .min(track.width() * 0.25)
         .min(row.height() * 0.32);
-    QuickSliderGeometry::new(track, thumb)
+    // The lane allows the stock pop to extend beyond the track, but never
+    // into the neighboring icon or out of the logical row. Do not fit against
+    // the moving viewport clip: scrolling must not change travel or hit size.
+    let icon_w = (20.0 * s).min((track.left() - left) * (2.0 / 3.0));
+    let ink_bounds = Rect::from_min_max(
+        pos2(if icon == QamRowIcon::None { row.left() } else { left + icon_w }, row.top()),
+        row.max,
+    );
+    QuickSliderGeometry::new(track, thumb, ink_bounds)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1209,24 +1230,29 @@ pub(super) fn paint_qam_slider_row_at_scale(
     let measured = fraction.is_finite();
     let frac = if measured { fraction.clamp(0.0, 1.0) } else { 0.0 };
     let clip = row_rect.intersect(p.clip_rect());
-    if focused && clip.is_positive() {
-        p.with_clip_rect(clip).rect_filled(row_rect, corner_radius(2.0 * s), QamPalette::SURFACE_15);
+    let geometry = qam_slider_geometry(row_rect, content_span_x, icon, s);
+    if !clip.is_positive() {
+        return geometry;
+    }
+    let row_paint = p.with_clip_rect(clip);
+    if focused {
+        row_paint.rect_filled(row_rect, corner_radius(2.0 * s), QamPalette::SURFACE_15);
     }
     let cy = row_rect.center().y;
     let icon_color = if focused { QamPalette::WHITE } else { QamPalette::SLIDER_ICON_INK };
     let icon_bg = if focused { Color32::from_rgb(50, 55, 61) } else { QamPalette::PANEL_BG };
-    let geometry = qam_slider_geometry(row_rect, content_span_x, icon, s);
     let track = geometry.track;
     if icon != QamRowIcon::None {
         let start = content_span_x.min.max(row_rect.left());
         let size = (20.0 * s).min((track.left() - start) * (2.0 / 3.0));
         if size > 0.0 {
-            paint_row_icon(p, pos2(start + size * 0.5, cy), size, icon, icon_color, icon_bg);
+            paint_row_icon(&row_paint, pos2(start + size * 0.5, cy), size, icon, icon_color, icon_bg);
         }
     }
+    let rail_paint = row_paint.with_clip_rect(clip.intersect(geometry.ink_bounds));
     let r = corner_radius(track.height() * 0.5);
     if track.is_positive() {
-        p.rect_filled(track, r, QamPalette::SURFACE_15);
+        rail_paint.rect_filled(track, r, QamPalette::SURFACE_15);
     }
     if !measured || !geometry.is_adjustable() {
         // A retained rail explains geometry only; it certifies no zero value or knob.
@@ -1238,14 +1264,17 @@ pub(super) fn paint_qam_slider_row_at_scale(
     if frac > 0.001 {
         let active_right = if frac >= 0.999 { track.right() } else { thumb.x };
         let active = Rect::from_min_max(track.min, pos2(active_right.max(track.left()), track.bottom()));
-        p.rect_filled(active, r, QamPalette::ACCENT_BLUE);
+        rail_paint.rect_filled(active, r, QamPalette::ACCENT_BLUE);
     }
-    let ink_r = geometry.thumb_r * knob_scale;
-    if focused {
-        p.circle_stroke(thumb, ink_r + 2.0 * s, Stroke::new(3.0 * s, QamPalette::SURFACE_15));
+    let ink_r = geometry.knob_radius(thumb, knob_scale);
+    let room = circle_room(geometry.ink_bounds, thumb);
+    let ring_width = (3.0 * s).min((room - ink_r).max(0.0));
+    if focused && ring_width > 0.0 {
+        let ring_r = (ink_r + 2.0 * s).min(room - ring_width * 0.5);
+        rail_paint.circle_stroke(thumb, ring_r, Stroke::new(ring_width, QamPalette::SURFACE_15));
     }
-    p.circle_filled(thumb, ink_r + 1.0 * s, QamPalette::HANDLE_SHADOW);
-    p.circle_filled(thumb, ink_r, QamPalette::WHITE);
+    rail_paint.circle_filled(thumb, (ink_r + s).min(room), QamPalette::HANDLE_SHADOW);
+    rail_paint.circle_filled(thumb, ink_r, QamPalette::WHITE);
 
     if show_separator {
         paint_row_separator(p, content_span_x, row_rect.bottom(), s);
@@ -1479,42 +1508,56 @@ fn paint_qam_toggle_row_with_icon_slot(
 
     let ink = if focused { QamPalette::WHITE } else { QamPalette::FIELD_LABEL_INK };
     let icon_bg = if focused { QamPalette::FOCUS_ROW_BG } else { QamPalette::PANEL_BG };
-    let mut text_x = content_span_x.min;
-    if icon != QamRowIcon::None {
-        let icon_cx = content_span_x.min + (icon_slot_w_css * 0.5) * s;
-        paint_row_icon(&sp, pos2(icon_cx, cy), 20.0 * s, icon, ink, icon_bg);
+    let mut text_x = content_span_x.min.max(row_rect.left());
+    let before_toggle = (toggle_rect.left() - text_x).max(0.0);
+    let copy_end = toggle_rect.left() - (12.0 * s).min(before_toggle * 0.20);
+    let copy_clip = clip.intersect(Rect::from_min_max(
+        pos2(text_x, row_rect.top()), pos2(copy_end, row_rect.bottom()),
+    ));
+    let copy = sp.with_clip_rect(copy_clip);
+    // Surrender the optional icon before it crowds the actual caption or switch.
+    if icon != QamRowIcon::None && copy_end - text_x >= (text_offset_css + 12.0) * s {
+        let icon_cx = text_x + (icon_slot_w_css * 0.5) * s;
+        paint_row_icon(&copy, pos2(icon_cx, cy), 20.0 * s, icon, ink, icon_bg);
         text_x += text_offset_css * s;
     }
     // DOM JSON (`qam.performance.scrolled-bottom.layout.json` node 75): label column max width is
     // `214 CSS px` (`290 - 64 - 12`), ensuring `在 Steam 内显示性能叠加界面` wraps cleanly before the pill.
-    let max_label_w = (toggle_rect.left() - 12.0 * s - text_x).min(214.0 * s).max(1.0);
-    let mut job = egui::text::LayoutJob::default();
-    job.wrap.max_width = max_label_w;
-    job.wrap.max_rows = 2;
-    job.wrap.overflow_character = Some('\u{2026}');
-    job.append(
-        label,
-        0.0,
-        egui::text::TextFormat {
-            font_id: font_regular(16.0 * s),
-            color: ink,
-            line_height: if multiline_row { Some(21.4 * s) } else { None },
-            ..Default::default()
-        },
-    );
-    let galley = sp.layout_job(job);
-    let text_y = if multiline_row {
-        row_rect.top() + 7.9 * s
-    } else {
-        cy - galley.size().y * 0.5 - 1.1 * s
-    };
-    sp.galley(pos2(text_x, text_y), galley, ink);
+    if copy_clip.is_positive() && copy_end > text_x {
+        let mut job = egui::text::LayoutJob::default();
+        job.wrap.max_width = (copy_end - text_x).min(214.0 * s);
+        job.wrap.max_rows = 2;
+        job.wrap.overflow_character = Some('\u{2026}');
+        job.append(
+            label,
+            0.0,
+            egui::text::TextFormat {
+                font_id: font_regular(16.0 * s),
+                color: ink,
+                line_height: if multiline_row { Some(21.4 * s) } else { None },
+                ..Default::default()
+            },
+        );
+        let galley = copy.layout_job(job);
+        let text_y = if multiline_row {
+            row_rect.top() + 7.9 * s
+        } else {
+            cy - galley.size().y * 0.5 - 1.1 * s
+        };
+        copy.galley(pos2(text_x, text_y), galley, ink);
+    }
 
+    let thumb_lane = Rect::from_min_max(pos2(copy_end, row_rect.top()), row_rect.max);
     // Focused toggle outer halo (`sp.css:19:27655`: 132% height, 120% width, `#8b929a`).
     if focused {
-        let halo_w = toggle_w * 1.20;
-        let halo_h = toggle_h * 1.32;
-        let halo = Rect::from_center_size(toggle_rect.center(), vec2(halo_w, halo_h));
+        let center = toggle_rect.center();
+        let halo_w = (toggle_w * 1.20).min(
+            2.0 * (center.x - thumb_lane.left()).min(thumb_lane.right() - center.x),
+        );
+        let halo_h = (toggle_h * 1.32).min(
+            2.0 * (center.y - thumb_lane.top()).min(thumb_lane.bottom() - center.y),
+        );
+        let halo = Rect::from_center_size(center, vec2(halo_w, halo_h));
         sp.rect_filled(halo, corner_radius(halo_h * 0.5), QamPalette::RAIL_ICON_IDLE);
     }
 
@@ -1546,17 +1589,29 @@ fn paint_qam_toggle_row_with_icon_slot(
     let thumb_x = if thumb == 0.0 { toggle_rect.left() + thumb_r }
         else if thumb == 1.0 { toggle_rect.right() - thumb_r }
         else { toggle_rect.left() + thumb_r + thumb * (toggle_rect.width() - 2.0 * thumb_r) };
+    // Allow the existing spring overshoot wherever it fits, but do not paint
+    // a sheared knob or move the real hit face in compressed rows.
+    let radius_budget = (thumb_lane.width() * 0.5)
+        .min(cy - thumb_lane.top()).min(thumb_lane.bottom() - cy).max(0.0);
+    let fit_thumb_x = |x: f32, radius: f32| {
+        let lo = thumb_lane.left() + radius;
+        x.clamp(lo, (thumb_lane.right() - radius).max(lo))
+    };
     if focused {
         // Focused toggle thumb expands to `25×26 CSS` with `1.41 CSS` `#67707b` border (`/zoo/toggles`).
-        let focus_r = thumb_r + 1.5 * s;
-        let focus_x = thumb_x + (0.5 - rail) * s;
-        sp.circle_filled(pos2(focus_x, cy), focus_r + 0.8 * s, QamPalette::HANDLE_SHADOW);
+        let focus_r = (thumb_r + 1.5 * s).min(radius_budget);
+        let shadow_r = (focus_r + 0.8 * s).min(radius_budget);
+        let focus_x = fit_thumb_x(thumb_x + (0.5 - rail) * s, shadow_r);
+        sp.circle_filled(pos2(focus_x, cy), shadow_r, QamPalette::HANDLE_SHADOW);
         sp.circle_filled(pos2(focus_x, cy), focus_r, QamPalette::WHITE);
-        sp.circle_stroke(
-            pos2(focus_x, cy),
-            focus_r - 0.7 * s,
-            Stroke::new((1.4 * s).max(1.0), QamPalette::TOGGLE_FOCUS_BORDER),
-        );
+        let border = (1.4 * s).max(1.0).min(focus_r);
+        if border > 0.0 {
+            sp.circle_stroke(
+                pos2(focus_x, cy),
+                (focus_r - 0.7 * s).clamp(border * 0.5, focus_r - border * 0.5),
+                Stroke::new(border, QamPalette::TOGGLE_FOCUS_BORDER),
+            );
+        }
     } else {
         // Subtle inner drop shadow clipped inside track (zero outer halo or heavy band).
         let shadow_dx = if rail == 1.0 { -0.4 * s } else if rail == 0.0 { 0.3 * s } else { (0.3 - 0.7 * rail) * s };
@@ -1565,7 +1620,8 @@ fn paint_qam_toggle_row_with_icon_slot(
             thumb_r,
             Color32::from_rgba_unmultiplied(0, 0, 0, 28),
         );
-        sp.circle_filled(pos2(thumb_x, cy), thumb_r, QamPalette::WHITE);
+        let thumb_r = thumb_r.min(radius_budget);
+        sp.circle_filled(pos2(fit_thumb_x(thumb_x, thumb_r), cy), thumb_r, QamPalette::WHITE);
     }
 
     if show_separator && !focused {
@@ -3316,6 +3372,107 @@ mod tests {
     }
 
     #[test]
+    fn w52_qam_slider_pop_paints_and_hits_within_one_logical_lane() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(pos2(32.0, 14.0), vec2(800.0, 600.0));
+        for s in [0.85_f32, 1.0, 1.25, 1.42, 1.5] {
+            for units in [24.0, 68.0, 300.0] {
+                let row = Rect::from_min_size(pos2(80.5, 42.25),
+                    vec2(units * s, SLIDER_ROW_HEIGHT_CSS * s));
+                let span = qam_content_span(row, s);
+                let icon = QamRowIcon::VolumeSpeaker;
+                let g = qam_slider_geometry(row, span, icon, s);
+                assert!(g.is_adjustable() && g.ink_bounds.contains_rect(g.track));
+                for fraction in [0.0_f32, 1.0] {
+                    let center = g.thumb_center(fraction);
+                    let pop_r = g.knob_radius(center, 1.4);
+                    let pop = Rect::from_center_size(center, vec2(pop_r * 2.0, pop_r * 2.0));
+                    assert!(g.ink_bounds.expand(0.001).contains_rect(pop));
+                    assert!(g.ink_bounds.expand(0.001).contains_rect(g.pointer_bounds(fraction, 1.4)));
+                    assert!(!g.contains(pos2(g.ink_bounds.left() - 0.1, center.y), fraction, 1.4));
+                    assert!((g.fraction_at(center.x) - fraction).abs() < 0.001);
+                    if units == 300.0 {
+                        assert!((pop_r - 12.0 * s * 1.4).abs() < 0.001, "stock focus pop");
+                    }
+                    // Simulate a row crossing the ancestor viewport during a
+                    // slide/scroll. Clipping the painter cannot resize controls.
+                    let clip = Rect::from_min_max(
+                        row.min + vec2(0.2 * row.width(), 2.0 * s), row.max,
+                    );
+                    let mut output = ctx.run_ui(
+                        egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                        |ui| assert_eq!(
+                            paint_qam_slider_row_at_scale(&ui.painter().with_clip_rect(clip),
+                                row, span, icon, fraction, true, false, s, 1.4),
+                            g,
+                        ),
+                    );
+                    output.textures_delta.clear();
+                    assert!(output.shapes.iter().any(|clipped| {
+                        matches!(&clipped.shape, Shape::Circle(c)
+                            if c.fill == QamPalette::WHITE && c.center == center
+                                && (c.radius - pop_r).abs() < 0.001)
+                            && clipped.clip_rect == clip.intersect(g.ink_bounds)
+                    }), "the knob and its hit stay on the measured lane");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w52_qam_compact_switch_keeps_copy_and_overshoot_out_of_its_neighbor() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(pos2(32.0, 14.0), vec2(800.0, 600.0));
+        let label = "Wireless power saving on this exceptionally small panel";
+        for s in [0.85_f32, 1.0, 1.25, 1.42, 1.5] {
+            for units in [24.0, 68.0, 300.0] {
+                let row = Rect::from_min_size(pos2(81.5, 116.25),
+                    vec2(units * s, TOGGLE_ROW_HEIGHT_CSS * s));
+                let span = qam_content_span(row, s);
+                let face = qam_toggle_pill(row, span, s);
+                let copy_width = (face.left() - span.min).max(0.0);
+                let copy_end = face.left() - (12.0 * s).min(copy_width * 0.20);
+                let lane = Rect::from_min_max(pos2(copy_end, row.top()), row.max);
+                for (on, thumb, rail) in [(false, -0.25, 0.0), (true, 1.25, 1.0)] {
+                    let mut output = ctx.run_ui(
+                        egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                        |ui| paint_qam_toggle_row_sampled(
+                            ui.painter(), row, span, QamRowIcon::NightMode, label, on,
+                            true, false, s, Some((thumb, rail)),
+                        ),
+                    );
+                    output.textures_delta.clear();
+                    let mut has_copy = false;
+                    let mut has_face = false;
+                    let mut has_thumb = false;
+                    for clipped in &output.shapes {
+                        match &clipped.shape {
+                            Shape::Text(t) if t.galley.text().starts_with("Wireless") => {
+                                has_copy = true;
+                                assert!(clipped.clip_rect.right() <= face.left() + 0.001);
+                            }
+                            Shape::Rect(r) if r.rect == face => has_face = true,
+                            Shape::Circle(c) if c.fill == QamPalette::WHITE
+                                && lane.contains(c.center) =>
+                            {
+                                has_thumb = true;
+                                assert!(lane.expand(0.001).contains_rect(Rect::from_center_size(
+                                    c.center, vec2(c.radius * 2.0, c.radius * 2.0),
+                                )));
+                            }
+                            _ => {}
+                        }
+                    }
+                    assert!(has_face && has_thumb);
+                    if units == 300.0 {
+                        assert!(has_copy, "ordinary width retains the caption");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn w41_qam_unknown_night_mode_keeps_pill_without_either_thumb() {
         let ctx = egui::Context::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 600.0));
@@ -3416,7 +3573,7 @@ mod tests {
     fn w37_quick_slider_hits_the_painted_pop_at_125_and_150_percent() {
         for s in [1.42 * 1.25, 1.42 * 1.50] {
             let track = Rect::from_min_size(pos2(501.0, 248.0), egui::vec2(202.0 * s, 6.3 * s));
-            let geometry = QuickSliderGeometry::new(track, 12.0 * s);
+            let geometry = QuickSliderGeometry::new(track, 12.0 * s, track.expand(24.0 * s));
             for fraction in [0.0, 0.5, 1.0] {
                 let center = geometry.thumb_center(fraction);
                 let popped_ink = center + egui::vec2(0.0, 15.0 * s);
@@ -3427,7 +3584,7 @@ mod tests {
             }
             // A narrow collapsed rail does not manufacture a writable slider.
             let narrow = Rect::from_min_size(track.min, egui::vec2(10.0 * s, track.height()));
-            let collapsed = QuickSliderGeometry::new(narrow, 12.0 * s);
+            let collapsed = QuickSliderGeometry::new(narrow, 12.0 * s, track.expand(24.0 * s));
             assert!(!collapsed.contains(narrow.center(), 0.5, 1.4));
         }
     }
