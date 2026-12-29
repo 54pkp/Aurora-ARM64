@@ -33,6 +33,7 @@ struct NativeControl {
     probe_high_water: u64,
     tearing: TearingLane,
     tearing_offered: bool,
+    half_rate_observer: bool,
 }
 
 /// One native, reversible endpoint. A lease is not evidence; only the
@@ -1336,7 +1337,18 @@ impl Shared {
                 pacing,
                 tearing,
             });
+            if s.half_rate_observer {
+                self.send(FromGame::HalfRateReadback { connection: s.host, chain, ticket: None,
+                    reason: crate::half_rate::readback(chain, None) });
+            }
             s.last_offer = Some(now);
+        }
+        if s.half_rate_observer && let Some(v) = s.slots[0] {
+            let permit = half_permit(v.wire, local);
+            if half_lease_current(&s, v.wire, local, now) && crate::half_rate::permit_live(permit) {
+                self.send(FromGame::HalfRateReadback { connection: s.host, chain, ticket: Some(v.wire),
+                    reason: crate::half_rate::readback(chain, Some(permit)) });
+            }
         }
         self.queue_public_ready(&s,now);
         // Bound wire traffic: publish only the newest validated receipt per
@@ -1697,6 +1709,16 @@ fn start_client() {
                     // change or revoke. Do not publish that retired receipt.
                     if let FromGame::RenderReply(t, Reply::Shaded { .. }) = &msg
                         && !shared().half_receipt_current(*t, writer_generation, crate::half_rate::permit_live) { continue; }
+                    if let FromGame::HalfRateReadback { connection, chain, ticket, reason } = &msg {
+                        // The writer may lag behind a revoke or WSI replacement.
+                        let current = shared().control.lock().is_ok_and(|s| s.half_rate_observer
+                            && s.local == writer_generation && s.host == *connection && s.chain == *chain);
+                        if !current || !shared().current_half_chain(writer_generation, *chain)
+                            || ticket.is_some_and(|t| !shared().half_receipt_current(t, writer_generation, crate::half_rate::permit_live))
+                            || crate::half_rate::readback(*chain, ticket.map(|t| half_permit(t, writer_generation))) != *reason {
+                            continue;
+                        }
+                    }
                     match &msg {
                         FromGame::PublicShotReady{connection,chain} => {
                             if !shared().begin_public_ready(writer_generation,*connection,*chain) {continue;}
@@ -1755,6 +1777,13 @@ fn start_client() {
                         shared().set_open_local(open);
                     }
                     ToGame::Config { overlay_mods, overlay_vk, shot_mods, shot_vk } => {
+                        if let Some(host) = crate::wire::half_rate_observer_opt_in(&body) {
+                            if let Ok(mut s) = shared().control.lock()
+                                && s.host == host && s.local != 0 && s.local == shared().connection_generation() {
+                                s.half_rate_observer = true;
+                            }
+                            continue;
+                        }
                         shared().set_hotkeys(overlay_mods, overlay_vk, shot_mods, shot_vk);
                         shared().public_config(&body);
                     }
