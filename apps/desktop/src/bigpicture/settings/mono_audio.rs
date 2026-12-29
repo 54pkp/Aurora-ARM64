@@ -1,6 +1,8 @@
 //! Launcher-owned, receipt-driven Mono Audio settings row.
 use super::*;
-use crate::bigpicture::system::audio_mixer::mono::{MonoController, MonoSnapshot};
+use crate::bigpicture::system::audio_mixer::mono::{MonoController, MonoFailure, MonoSnapshot};
+
+type Observed = MonoSnapshot;
 
 const ROW_KEY: &str = "disp-acc-mono-audio";
 
@@ -27,19 +29,6 @@ impl Visit {
             && ctx.current_pass_index() == 0 && crate::bigpicture::handoff::focused(ctx)
             && bp.w21_settings_body_confirm_scope()
             && bp.focus.current == Some(Id::unique(("bp-set-row", ACCESSIBILITY, ROW_KEY)))
-    }
-}
-
-/// These are READBACK flags, never the requested preference.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct Observed {
-    enabled: bool,
-    pending: bool,
-    failed: bool,
-}
-impl From<MonoSnapshot> for Observed {
-    fn from(value: MonoSnapshot) -> Self {
-        Self { enabled: value.enabled, pending: value.pending, failed: value.failed }
     }
 }
 
@@ -110,9 +99,20 @@ fn description(actual: Observed, supported: bool, active_visit: bool) -> String 
     let note = t!("Combine all channels into one audio channel that plays on all speakers.");
     let status = if !supported || !active_visit { Some(t!("Unavailable").to_owned()) }
         else if actual.pending { Some(t!("Pending").to_owned()) }
-        else if actual.failed { Some(format!("{} · {}", t!("Failed"), t!("Try again"))) }
-        else { None };
+        else { match actual.failure {
+            Some(MonoFailure::Activation) => Some(format!("{} · {}", t!("Failed"), t!("Try again"))),
+            Some(MonoFailure::Readback | MonoFailure::Cleanup) => Some(t!("Readback unavailable").to_owned()),
+            None => None,
+        } };
     status.map_or_else(|| note.to_owned(), |status| format!("{note} · {status}"))
+}
+
+fn readback_repaint(actual: Observed) -> Option<std::time::Duration> {
+    if actual.pending {
+        Some(std::time::Duration::from_millis(100))
+    } else {
+        actual.enabled.then_some(std::time::Duration::from_millis(400))
+    }
 }
 
 pub(super) fn row(bp: &mut BigPicture, ctx: &egui::Context) -> Row {
@@ -122,15 +122,18 @@ pub(super) fn row(bp: &mut BigPicture, ctx: &egui::Context) -> Row {
     let (down, edge) = ctx.input(|i| (i.pointer.primary_down(),
         i.pointer.primary_pressed() || i.pointer.primary_released()));
     let panel = &mut bp.settings.mono_audio;
-    let actual = Observed::from(panel.controller.snapshot());
+    let actual = panel.controller.snapshot();
     let shown = panel.edge.present(visit.filter(|_| supported), frame, actual, down, edge);
     let enabled = shown.is_some_and(|shown| !shown.blocked && !shown.actual.pending);
-    // A pending worker receipt needs repaint on this page, not a permanent
-    // system poll or a wake loop after Back. A new visit also needs one fresh
-    // neutral frame to replace previous geometry/action receipts.
-    if actual.pending && visit.is_some() && supported {
-        ctx.request_repaint_after(std::time::Duration::from_millis(100));
-    } else if shown.is_some_and(|shown| shown.blocked) && !down {
+    // An idle page must retire a checked switch when the worker loses the
+    // route. Repaint from shared readback only while this visit is visible and
+    // the route is confirmed or settling; don't start a system poll.
+    if supported && visit.is_some() {
+        if let Some(delay) = readback_repaint(actual) {
+            ctx.request_repaint_after(delay);
+        }
+    }
+    if shown.is_some_and(|shown| shown.blocked) && !actual.pending && !down {
         ctx.request_repaint();
     }
     toggle_enabled(ROW_KEY, t!("Mono Audio"), &description(actual, supported, visit.is_some()),
@@ -139,9 +142,9 @@ pub(super) fn row(bp: &mut BigPicture, ctx: &egui::Context) -> Row {
             let admitted = native_supported() && shown.frame == ctx.cumulative_frame_nr()
                 && shown.visit.current(bp, f, ctx);
             let panel = &mut bp.settings.mono_audio;
-            let live = Observed::from(panel.controller.snapshot());
+            let live = panel.controller.snapshot();
             if let Some(desired) = panel.edge.accept(shown, live, admitted) {
-                panel.controller.request(desired);
+                panel.controller.request_if_current(live, desired);
             }
             // Repaint only from real receipt, no speculative checkmark.
             ctx.request_repaint();
@@ -168,7 +171,7 @@ mod tests {
         let busy = gate.present(Some(visit()), 3, pending, false, false).unwrap();
         assert!(!busy.actual.enabled);
         assert_eq!(gate.accept(busy, pending, true), None);
-        let failed = Observed { failed: true, ..off };
+        let failed = Observed { failure: Some(MonoFailure::Activation), ..off };
         let transition = gate.present(Some(visit()), 4, failed, false, false).unwrap();
         assert_eq!(gate.accept(transition, failed, true), None);
         let retry = gate.present(Some(visit()), 5, failed, false, false).unwrap();
@@ -210,4 +213,26 @@ mod tests {
         let fresh = gate.present(Some(changed_visit), 16, actual, false, false).unwrap();
         assert_eq!(gate.accept(fresh, actual, true), Some(false));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn w52_mono_visible_confirmed_switch_repaints_and_rejects_equal_looking_new_route() {
+    use std::time::Duration;
+    let on = Observed { enabled: true, input_epoch: 7, ..Default::default() };
+    let replacement = Observed { input_epoch: 8, ..on };
+    let off = Observed::default();
+    assert_eq!(readback_repaint(on), Some(Duration::from_millis(400)));
+    assert_eq!(readback_repaint(Observed { pending: true, ..off }), Some(Duration::from_millis(100)));
+    assert_eq!(readback_repaint(off), None);
+    let mut gate = EdgeFence::default();
+    let visit = Visit { viewport: egui::ViewportId::ROOT, visit: 1, opened: 2 };
+    gate.present(Some(visit), 1, on, false, false);
+    let old = gate.present(Some(visit), 2, on, true, true).unwrap();
+    assert_eq!(gate.accept(old, replacement, true), None);
+    let release = gate.present(Some(visit), 3, replacement, false, true).unwrap();
+    assert_eq!(gate.accept(release, replacement, true), None);
+    gate.present(Some(visit), 4, replacement, false, false);
+    let new = gate.present(Some(visit), 5, replacement, false, false).unwrap();
+    assert_eq!(gate.accept(new, replacement, true), Some(false));
 }
