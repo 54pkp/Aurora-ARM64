@@ -601,6 +601,25 @@ fn detail_failure_label(failure: WorkshopItemFailure) -> &'static str {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SyncFailure {
+    Check,
+    Incomplete,
+    Partial,
+}
+
+impl SyncFailure {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Check => t!("Last Workshop check failed."),
+            // Reports omit up-to-date items, so no downloads does not mean
+            // that every subscription failed.
+            Self::Incomplete => t!("Workshop sync did not complete."),
+            Self::Partial => t!("Some Workshop items failed to sync."),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct History {
     local_inventory: LocalInventoryCache,
@@ -609,7 +628,7 @@ pub(crate) struct History {
     language: &'static str,
     disconnected: bool,
     items: ReadCache<u64, Record, 96>,
-    errors: ReadCache<AppId, bool, 32>,
+    sync_failures: ReadCache<AppId, SyncFailure, 32>,
     blocked: ReadCache<(AppId, u64), WorkshopItemFailure, 96>,
     list_anchor: Option<ListAnchor>,
     catalog_return: Option<(WorkshopTab, u32, ListAnchor)>,
@@ -1812,10 +1831,18 @@ impl History {
             Event::WorkshopSync { app_id, result } if *app_id != 0 => {
                 self.local_inventory.invalidate(*app_id);
                 self.sync_in_flight.remove(app_id);
-                if result.is_err() {
-                    self.errors.insert(*app_id, true);
+                // A successful RPC can still report missing or failed items.
+                // Keep only a scoped outcome, never a title or backend error.
+                let failure = match result {
+                    Err(_) => Some(SyncFailure::Check),
+                    Ok(report) if report.failed.is_empty() => None,
+                    Ok(report) if report.downloaded.is_empty() => Some(SyncFailure::Incomplete),
+                    Ok(_) => Some(SyncFailure::Partial),
+                };
+                if let Some(failure) = failure {
+                    self.sync_failures.insert(*app_id, failure);
                 } else {
-                    self.errors.retain(|id, _| id != app_id);
+                    self.sync_failures.retain(|id, _| id != app_id);
                 }
                 if let Ok(report) = result {
                     // Reports omit unchanged items. They do not prove a subscription
@@ -1840,8 +1867,12 @@ impl History {
         }
     }
 
+    fn sync_notice(&self, app: AppId) -> Option<&'static str> {
+        self.sync_failures.get(&app).copied().map(SyncFailure::label)
+    }
+
     pub(crate) fn has(&self, app: AppId) -> bool {
-        app != 0 && (self.errors.get(&app) == Some(&true) || self.items.values().any(|r| r.app == app))
+        app != 0 && (self.sync_failures.get(&app).is_some() || self.items.values().any(|r| r.app == app))
     }
 
     fn allows(&self, demo: bool, session_owner: SteamId, page_owner: SteamId, app: AppId) -> bool {
@@ -3181,8 +3212,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
     if let Some(notice) = connection_notice(&f.app.state.link) {
         caption(ui, f, &mut y, notice);
     }
-    if bp.workshop.errors.get(&app) == Some(&true) {
-        caption(ui, f, &mut y, t!("Last Workshop check failed."));
+    if let Some(notice) = bp.workshop.sync_notice(app) {
+        caption(ui, f, &mut y, notice);
     }
 
     // This local inventory is not a subscription list. Bind it to the
@@ -4666,6 +4697,23 @@ mod tests {
         h.event(&Event::WorkshopSync { app_id: 11, result: Err("synthetic".into()) });
         assert!(!h.sync_in_flight.contains(&11));
         assert!(h.sync_in_flight.contains(&12));
+        h.event(&Event::WorkshopSync { app_id: 11, result: Ok(client::workshop::Report {
+            downloaded: vec![(9, "unpublished title".into())],
+            failed: vec![(8, "private title".into(), "private error".into())],
+        }) });
+        assert_eq!(h.sync_notice(11), Some(t!("Some Workshop items failed to sync.")));
+        assert_eq!(h.sync_notice(12), None, "another game's partial completion is not visible");
+        assert!(h.sync_in_flight.contains(&12));
+        assert!(h.sub_receipt.loading());
+        h.event(&Event::WorkshopSync { app_id: 12, result: Ok(client::workshop::Report {
+            downloaded: vec![], failed: vec![(91, "hidden title".into(), "hidden error".into())],
+        }) });
+        assert!(!h.sync_in_flight.contains(&12));
+        assert_eq!(h.sync_notice(12), Some(t!("Workshop sync did not complete.")));
+        h.event(&Event::WorkshopSync { app_id: 11, result: Ok(client::workshop::Report::default()) });
+        assert_eq!(h.sync_notice(11), None);
+        assert_eq!(h.sync_notice(12), Some(t!("Workshop sync did not complete.")),
+            "another game's clean completion cannot clear this notice");
         h.event(&search_test_result(request_id, 81));
         assert_eq!(h.sub_receipt.shown_page(), Some(1));
         assert_eq!(h.sub_items[0].id, 81);
@@ -4780,7 +4828,7 @@ mod tests {
         h.event(&Event::WorkshopUnsubscribed {file_id: 7, result: Ok(())});
         h.event(&Event::WorkshopSync {app_id: 11, result: Err("stale".into())});
         assert_eq!(h.detail(11, 7).unwrap().subscription(), Some(true));
-        assert!(h.errors.get(&11).is_none());
+        assert!(h.sync_failures.get(&11).is_none());
         h.event(&Event::Link(client::Link::Online));
         assert!(h.allocate_req() > req);
         assert!(h.track_command(target, Command::UnsubscribeWorkshopAndDeleteLocal {
@@ -5464,10 +5512,29 @@ mod tests {
         assert_eq!(row.subscription(), None);
         assert_eq!(row.download, Some(true));
         assert_eq!(history.items.get(&8).unwrap().download, Some(false));
+        assert_eq!(history.sync_notice(11), Some(t!("Some Workshop items failed to sync.")));
+        history.sync_in_flight.insert(11); // Existing explicit Sync now action.
+        assert_eq!(history.sync_notice(11), Some(t!("Some Workshop items failed to sync.")),
+            "starting a retry does not count as success");
         history.event(&Event::WorkshopSync { app_id: 11, result: Err("offline".into()) });
-        assert_eq!(history.errors.get(&11), Some(&true));
+        assert_eq!(history.sync_failures.get(&11), Some(&SyncFailure::Check));
+        assert_eq!(history.sync_notice(11), Some(t!("Last Workshop check failed.")));
         history.event(&Event::WorkshopSubscribed { file_id: 8, result: Ok(()) });
         assert_eq!(history.items.get(&8).unwrap().subscription(), None, "legacy broadcast cannot prove an account mutation");
+        history.event(&Event::WorkshopSync { app_id: 11, result: Ok(client::workshop::Report {
+            downloaded: vec![], failed: vec![(8, "private title".into(), "private error".into())],
+        }) });
+        assert_eq!(history.sync_notice(11), Some(t!("Workshop sync did not complete.")));
+        history.event(&Event::WorkshopSync { app_id: 11, result: Ok(client::workshop::Report::default()) });
+        assert_eq!(history.sync_notice(11), None);
+        assert_eq!(history.items.get(&8).unwrap().download, Some(false),
+            "an unchanged/omitted item gains no new transfer evidence");
+        history.event(&Event::WorkshopSync { app_id: 11, result: Ok(client::workshop::Report {
+            downloaded: vec![], failed: vec![(8, "private title".into(), "private error".into())],
+        }) });
+        history.bind(42);
+        assert_eq!(history.sync_notice(11), None, "account switch clears feedback");
+        assert!(history.detail(11, 8).is_none());
         history.bind(0);
         assert!(!history.has(11));
     }
