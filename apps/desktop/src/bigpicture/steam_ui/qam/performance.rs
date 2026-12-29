@@ -372,7 +372,15 @@ pub(crate) fn draw_view_mode_button(
     let p = ui.painter().with_clip_rect(visible);
     let palette = SteamSkinPalette::steam_deck_dark();
     p.rect_filled(face, radius, if focused { palette.focus_fill } else { palette.value_pill_bg });
-    let ink = if focused { egui::Color32::from_rgb(23, 27, 32) } else { SpPalette::HIGH_EMPHASIS };
+    // The QAM secondary DialogButton uses the neutral field ink when idle
+    // and neutral-6 ink on its white focus face. Preserve explicit high
+    // contrast, and keep text metrics, activation and the existing shadow.
+    let high_contrast = ui.ctx().data(|d| {
+        d.get_temp::<bool>(egui::Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false)
+    });
+    let ink = if focused { SpPalette::GREYNEUTRAL_6 }
+        else if high_contrast { SpPalette::HIGH_EMPHASIS }
+        else { SpPalette::FIELD_LABEL };
     let galley = paint::layout_line(&p, label, w::font_medium(SpTypography::FIELD_LABEL * s),
         ink, (face.width() - 12.0 * s).max(1.0));
     let text = Align2::CENTER_CENTER.anchor_size(face.center(), galley.size());
@@ -1785,6 +1793,101 @@ mod tests {
                         _ => None,
                     }).expect("the real face must never disappear at fractional coordinates");
                     assert_eq!(painted, expected, "paint and exact visible hit use identical face clip");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w52_performance_mode_label_preserves_reference_inks_and_focus_face() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 750.0));
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        for s in [1.0_f32, 1.25, 1.42, 1.5] {
+            for advanced in [false, true] {
+                let label = if advanced { t!("Basic View") } else { t!("Advanced View") };
+                let row = Rect::from_min_size(pos2(30.0, 60.0), vec2(268.0 * s, VIEW_MODE_ROW_HEIGHT * s));
+                let face = view_mode_button_face(row, s).unwrap();
+                let mut prior_size = None;
+                for (focused, contrast, expected) in [
+                    (false, false, Color32::from_rgb(220, 222, 223)),
+                    (true, false, Color32::from_rgb(35, 38, 46)),
+                    (false, true, Color32::WHITE),
+                    (true, true, Color32::from_rgb(35, 38, 46)),
+                ] {
+                    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("aurora_decky_live_high_contrast"), contrast));
+                        draw_view_mode_button(ui, row, face, screen, s, focused, label, advanced);
+                        assert_eq!(take_view_mode_label(ui, face, true), focused.then_some(label));
+                    });
+                    out.textures_delta.clear();
+                    let mut text = out.shapes.iter().filter_map(|draw| match &draw.shape {
+                        Shape::Text(t) if t.galley.text() == label => Some((t, draw.clip_rect)),
+                        _ => None,
+                    });
+                    let (caption, clip) = text.next().expect("painted mode caption");
+                    assert!(text.next().is_none());
+                    assert_eq!(caption.fallback_color, expected);
+                    assert_eq!(clip, face);
+                    assert!(!caption.galley.elided);
+                    let size = caption.galley.size();
+                    if let Some(prior) = prior_size { assert_eq!(size, prior); }
+                    prior_size = Some(size);
+                    assert!((face.height() - 40.0 * s).abs() < 0.01);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w52_performance_stock_glyph_distinguishes_available_off_on_focus_and_unknown() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 750.0));
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let palette = SteamSkinPalette::steam_deck_dark();
+        for s in [1.0_f32, 1.25, 1.42, 1.5] {
+            let width = 299.0 * s;
+            let rect = Rect::from_min_size(pos2(40.0, 60.0), vec2(width, 60.0 * s));
+            let columns = stock_performance_toggle_columns(width, s, true);
+            let slot = columns.icon.expect("stock field has an icon lane");
+            let lane = Rect::from_min_max(pos2(rect.left() + slot.min, rect.top()),
+                pos2(rect.left() + slot.max, rect.bottom()));
+            for (on, focused, unavailable) in [
+                (false, false, false), (true, false, false),
+                (false, true, false), (true, true, false),
+                (false, false, true),
+            ] {
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    if unavailable {
+                        let row = DisabledToggleRow::measure(ui.painter(), width, s, icons::CHART_BAR,
+                            "Disable Frame Limit", "Unavailable");
+                        row.paint(ui.painter(), rect, icons::CHART_BAR, None, 1.0);
+                    } else {
+                        paint_stock_performance_toggle(ui.painter(), rect, icons::CHART_BAR,
+                            "Disable Frame Limit", on, focused, s, &palette);
+                    }
+                });
+                out.textures_delta.clear();
+                // The real FrameLimit painter contributes four narrow
+                // 13-CSS-high bars, all clipped to the same dedicated lane.
+                let bars: Vec<_> = out.shapes.iter().filter_map(|draw| match &draw.shape {
+                    Shape::Rect(r) if lane.contains_rect(r.rect)
+                        && (r.rect.height() - 13.0 * s).abs() < 0.01
+                        && r.rect.width() <= 6.0 * s => Some((r.fill, draw.clip_rect)),
+                    _ => None,
+                }).collect();
+                assert_eq!(bars.len(), 4);
+                for (ink, clip) in bars {
+                    assert!(lane.contains_rect(clip));
+                    if unavailable {
+                        assert!(ink.a() < 255, "unavailable glyph must be visibly dim");
+                    } else {
+                        assert_eq!(ink, if focused { Color32::WHITE } else { Color32::from_rgb(220, 222, 223) });
+                    }
+                }
+                if unavailable {
+                    assert!(!out.shapes.iter().any(|draw| matches!(&draw.shape,
+                        Shape::Circle(c) if c.radius >= 6.0 * s)));
                 }
             }
         }
