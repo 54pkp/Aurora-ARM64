@@ -6967,8 +6967,11 @@ fn draw_library_options(
     let clip = shell.content_rect.intersect(ui.clip_rect());
     if !clip.is_positive() { return (None, false); }
     let row_h = (clip.height() / entries.len() as f32).min(48.0 * s);
-    let dir = state.dir.take();
-    let activate = std::mem::take(&mut state.press) && dir.is_none() && state.focus.current.is_some();
+    // This is a single-column list, not a compact chip strip. A horizontal
+    // edge must not wrap into an adjacent row or turn a paired A into a tap.
+    let input_dir = state.dir.take();
+    let dir = input_dir.filter(|dir| matches!(dir, Dir::Up | Dir::Down));
+    let activate = std::mem::take(&mut state.press) && input_dir.is_none() && state.focus.current.is_some();
     state.focus.begin_drawer(ui, dir, activate, |_| false, true);
     let key = Id::unique("bp-steam-library-options");
     let mut selected = None;
@@ -11438,6 +11441,11 @@ mod tests {
         assert!(!menu.handle_press(Press::A, 1.0));
         let (action, close, _) = w07_sort_frame(&ctx, &mut menu, screen, 1.0, &model, vec![]);
         assert_eq!((action, close), (None, false), "no activation on the opening frame");
+        assert!(!menu.handle_press(Press::Move(Dir::Right), 1.1));
+        assert!(!menu.handle_press(Press::A, 1.1));
+        let (action, close, _) = w07_sort_frame(&ctx, &mut menu, screen, 1.0, &model, vec![]);
+        assert_eq!((action, close), (None, false), "ignored horizontal edge cannot unmask paired A");
+        assert_eq!(menu.focus.current, Some(Id::unique("bp-steam-library-options").with(0usize)));
         assert!(!menu.handle_press(Press::A, 1.2));
         let (action, close, _) = w07_sort_frame(&ctx, &mut menu, screen, 1.0, &model, vec![]);
         assert_eq!((action, close), (Some(LibraryAction::OpenSearch), true));
@@ -13167,12 +13175,17 @@ mod tests {
             });
             cues
         };
-        for mut drawer in [LibraryFilterDrawerState::sort_menu(0.0), LibraryFilterDrawerState::options_menu(0.0)] {
+        for (mut drawer, first) in [
+            (LibraryFilterDrawerState::sort_menu(0.0), sort_menu_id(LibrarySortMode::Title)),
+            (LibraryFilterDrawerState::options_menu(0.0), Id::unique("bp-steam-library-options").with(0usize)),
+        ] {
             assert!(frame(&mut drawer, None).is_empty());
             let initial = drawer.focus.current.unwrap();
+            assert_eq!(initial, first, "first rendered row");
             for dir in [Dir::Left, Dir::Right] {
-                assert!(frame(&mut drawer, Some(Press::Move(dir))).is_empty());
+                assert!(frame(&mut drawer, Some(Press::Move(dir))).is_empty(), "{first:?} {dir:?}");
                 assert_eq!(drawer.focus.current, Some(initial));
+                assert_eq!(drawer.focus.last_dir, None, "horizontal edge must not enter list focus");
             }
             assert_eq!(frame(&mut drawer, Some(Press::Move(Dir::Down))), [Cue::FocusMove]);
             assert_ne!(drawer.focus.current, Some(initial));
