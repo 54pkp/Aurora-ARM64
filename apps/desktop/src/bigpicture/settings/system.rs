@@ -3255,11 +3255,26 @@ fn bluetooth_focus_destination(current: Id, old: &BtPresentedVisit, new: &BtPres
 }
 
 #[derive(Clone)]
+enum BtParkedFocus {
+    Row(BtPresentedRow),
+    Pair(BtPresentedRow, std::sync::Arc<bluez_manager::BtPairSession>),
+}
+
+impl BtParkedFocus {
+    fn current(&self) -> Option<&BtPresentedRow> {
+        match self {
+            Self::Row(row) => Some(row),
+            Self::Pair(row, session) => (!session.target_retired()).then_some(row),
+        }
+    }
+}
+
+#[derive(Clone)]
 struct BtPublication {
     visit: BtPresentedVisit,
     frame: u64,
     // Focus only. Never register the previous ticket as an action.
-    parked: Option<BtPresentedRow>,
+    parked: Option<BtParkedFocus>,
 }
 
 // Focus only: a Forget row can retain its owner after a link-state change.
@@ -3344,13 +3359,13 @@ fn publish_bluetooth_rows(bp: &mut BigPicture, ctx: &egui::Context, visit: BtPre
         {
             if current == refresh && bp.settings.last_focus == Some(refresh) {
                 if waiting {
-                    parked = previous.parked;
-                } else if let Some(origin) = previous.parked {
-                    resumed = resumed_bluetooth_focus(&origin, &visit.rows);
+                    parked = previous.parked.filter(|park| park.current().is_some());
+                } else if let Some(origin) = previous.parked.as_ref().and_then(BtParkedFocus::current) {
+                    resumed = resumed_bluetooth_focus(origin, &visit.rows);
                 }
             } else if waiting {
                 let mut origins = old.rows.iter().filter(|r| r.id() == current && !matches!(r, BtPresentedRow::Scan(_)));
-                parked = origins.next().filter(|_| origins.next().is_none()).cloned();
+                parked = origins.next().filter(|_| origins.next().is_none()).cloned().map(BtParkedFocus::Row);
             } else {
                 resumed = refreshed_bluetooth_device_focus(current, &old.rows, &visit.rows);
             }
@@ -6446,7 +6461,7 @@ fn spawn_bt_job(
                             target = Some(bluez_manager::native::pair_device_with_agent(name, session.clone(), ctx.clone(), expected).await?);
                         } else {
                             if pair.as_ref().is_some_and(|s| !s.active()) { return Err("Pairing canceled".into()); }
-                            bluez_manager::native::bound_device_action(&bus, name, &cmd, expected).await?;
+                            bluez_manager::native::bound_device_action(&bus, name, &cmd, expected, pair.as_deref()).await?;
                         }
                     } else {
                         bluez_manager::native::device_action(&bus, name, &cmd).await?;
@@ -6478,6 +6493,9 @@ fn bt_pair_return_origin(bp: &BigPicture,
     session: &std::sync::Arc<bluez_manager::BtPairSession>, scope: Option<RadioSettingsVisit>,
     now: Instant) -> Id
 {
+    if session.target_retired() {
+        return bt_forget_refresh_origin();
+    }
     bp.settings.bt_pair_origin.as_ref()
         .filter(|origin| origin.owns_session(session) && origin.current_parent(bp)
             && scope.is_none_or(|current| current == origin.scope))
@@ -6538,7 +6556,8 @@ fn restore_closed_bt_pair(
         bound.owns_session(session) && bound.current_parent(bp) && bound.scope == scope)
     else { return false; };
     let refresh = bt_forget_refresh_origin();
-    let known = bound.return_id(bp.settings.bt_cache.as_ref(), now);
+    let retired = session.target_retired();
+    let known = if retired { refresh } else { bound.return_id(bp.settings.bt_cache.as_ref(), now) };
     if !shown && (bp.focus.last_dir.is_some()
         || !bp.focus.current.is_some_and(|id| id == bound.ticket.id() || (known != refresh && id == known)))
     {
@@ -6559,7 +6578,12 @@ fn restore_closed_bt_pair(
     rows.retain(|row| matches!(row, BtPresentedRow::Device(ticket)
         if known != refresh && row.id() == known && bound.same_object(ticket)));
     let origin = if rows.len() == 1 { known } else { rows.clear(); refresh };
-    let parked = Some(BtPresentedRow::Device(bound.ticket.clone()));
+    // A display prompt can close before the operation ends. Keep its actual
+    // session on this focus-only ticket so a later fallible event also revokes
+    // any already-parked return to an identical replacement.
+    let parked = (!retired).then(|| BtParkedFocus::Pair(
+        BtPresentedRow::Device(bound.ticket.clone()), session.clone(),
+    ));
     ctx.data_mut(|d| d.insert_temp(key, BtPublication {
         visit: BtPresentedVisit { scope, rows },
         frame: ctx.cumulative_frame_nr(),
@@ -8560,7 +8584,8 @@ mod wave8_settings_tests {
         next.mode = BtRowAction::for_device(true, false);
         assert_ne!(old.id(), next.id());
 
-        for case in ["same", "gone", "duplicate", "replaced", "controller", "stale", "other_scope", "moved"] {
+        for case in ["same", "gone", "duplicate", "replaced", "controller", "stale", "other_scope", "moved",
+            "retired_before_close", "retired_after_parking"] {
             let ctx = egui::Context::default();
             let mut bp = BigPicture::default();
             bp.open_settings_at(BLUETOOTH, 0.0);
@@ -8568,7 +8593,11 @@ mod wave8_settings_tests {
                 owner: Some(7), login_epoch: 2, online: true };
             let session = BtPairSession::new(old.target.mac.clone(), "fixture".into());
             bp.settings.bt_pair_origin = Some(BtPairOrigin::new(old.clone(), scope, &session));
-            session.cancel(); // Worker failure before a prompt was ever drawn.
+            if case == "retired_before_close" {
+                session.retire_target();
+            } else if case != "retired_after_parking" {
+                session.cancel(); // Worker failure before a prompt was ever drawn.
+            }
             let return_from = if case == "moved" { Id::unique("another-bluetooth-row") } else { old.id() };
             restore_modal_origin(&mut bp, return_from);
 
@@ -8588,6 +8617,9 @@ mod wave8_settings_tests {
                 publish_bluetooth_rows(&mut bp, &ctx, BtPresentedVisit { scope, rows: vec![] }, true);
             });
             waiting.textures_delta.clear();
+            if case == "retired_after_parking" {
+                session.retire_target();
+            }
 
             let mut other = next.clone();
             other.target.mac = "02:00:00:00:00:03".into();
