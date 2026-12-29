@@ -78,6 +78,20 @@ pub fn standard_launcher_footer_height(screen: Rect, css_scale: f32) -> f32 {
     base.min(max_h).max(0.0)
 }
 
+// Independent stock-relative text sizing: it never replaces root view scale.
+fn header_text_factor(factor: f32) -> f32 {
+    if factor.is_finite() { factor.clamp(1.0, 1.5) } else { 1.0 }
+}
+
+fn header_height_with_text(screen: Rect, scale: f32, factor: f32) -> f32 {
+    let base = header_height(screen, scale);
+    let factor = header_text_factor(factor);
+    if factor <= 1.0 || !primitives::rect_is_finite(screen) || !screen.is_positive() {
+        return base;
+    }
+    (base + 18.0 * primitives::sanitize_scale(scale) * (factor - 1.0)).min(screen.height() * 0.25)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub(crate) enum UserPresence {
     #[default]
@@ -559,6 +573,7 @@ struct Re5Indicators {
 struct Re5Cells {
     left: Re5Left,
     nominal_unit: f32,
+    text_factor: f32,
     controller: Option<Rect>, settings: Option<Rect>,
     support: Option<Rect>, chat: Option<Rect>, party: Option<Rect>, avatar_hit: Option<Rect>, battery_text: bool,
     reason: Option<Rect>, cloud_sync: Option<Rect>, recording_save: Option<Rect>,
@@ -571,6 +586,23 @@ struct Re5Activity {
     cloud_sync: bool,
     recording_save: bool,
     clock_ink_width: Option<f32>,
+}
+
+// Additional desired text widths, not new indicators or action targets.
+#[derive(Clone, Copy, Debug, Default)]
+struct Re5TextSizing {
+    factor: f32,
+    battery_ink_width: Option<f32>,
+    download_ink_width: Option<f32>,
+}
+
+fn header_label_unit(layout: &TopBarLayout, legacy_unit: f32) -> f32 {
+    layout.live.filter(|live| live.text_factor > 1.0)
+        .map_or(legacy_unit, |live| live.nominal_unit * live.text_factor)
+}
+
+fn header_reason_font(unit: f32, height: f32) -> FontId {
+    w::font((18.0 * unit).max(1.0).min(height * 0.70))
 }
 
 /// Allocate from the trailing edge in reverse presentation order. Do not leave a stub
@@ -607,16 +639,26 @@ fn re5_header_nominal_unit(scale: f32, bar_height: f32) -> f32 {
     primitives::sanitize_scale(scale).min(bar_height / RE5_AVATAR_SIDE)
 }
 
+#[cfg(test)]
 fn re5_header_layout_with_activity(
     screen: Rect, scale: f32, left: Re5Left, flags: Re5Indicators, battery_text: bool,
     reason_width: Option<f32>, activity: Re5Activity,
 ) -> TopBarLayout {
+    re5_header_layout_with_text(screen, scale, left, flags, battery_text, reason_width,
+        activity, Re5TextSizing::default())
+}
+
+fn re5_header_layout_with_text(
+    screen: Rect, scale: f32, left: Re5Left, flags: Re5Indicators, battery_text: bool,
+    reason_width: Option<f32>, activity: Re5Activity, text: Re5TextSizing,
+) -> TopBarLayout {
     let s = primitives::sanitize_scale(scale);
+    let factor = header_text_factor(text.factor);
     let mut out = TopBarLayout { live:None,status_unit:s,bar_rect:Rect::NOTHING,search_rect:Rect::NOTHING,
         download_rect:None,bell_rect:Rect::NOTHING,recording_rect:None,bt_rect:None,
         wifi_rect:Rect::NOTHING,battery_rect:None,clock_rect:Rect::NOTHING,avatar_rect:Rect::NOTHING };
     if !primitives::rect_is_finite(screen) || !screen.is_positive() { return out; }
-    let bar = Rect::from_min_size(screen.min, vec2(screen.width(),header_height(screen,s)));
+    let bar = Rect::from_min_size(screen.min, vec2(screen.width(),header_height_with_text(screen,s,factor)));
     if !bar.is_positive() { return out; }
     out.bar_rect = bar;
 
@@ -632,6 +674,16 @@ fn re5_header_layout_with_activity(
     let margin = (20.0 * nominal).min(bar.width() * 0.08);
     let space = (bar.width() - margin).max(0.0);
     let mut desired = widths.map(|w| w * nominal);
+    if factor > 1.0 {
+        // Numeric labels get space for measured ink without enlarging all
+        // status icons. Width pressure continues through the shared allocator.
+        if battery_text && let Some(ink) = text.battery_ink_width.filter(|w| w.is_finite() && *w > 0.0) {
+            desired[11] = desired[11].max((ink + 32.0 * nominal).min(150.0 * nominal));
+        }
+        if flags.download && let Some(ink) = text.download_ink_width.filter(|w| w.is_finite() && *w > 0.0) {
+            desired[2] = desired[2].max((ink + 30.0 * nominal).min(136.0 * nominal));
+        }
+    }
     // Normal stock clock geometry stays 86 CSS px. A genuinely longer
     // localized clock gets space for its measured ink and both insets before
     // the smallest status cells or text need compression. Bound extreme input.
@@ -788,7 +840,7 @@ fn re5_header_layout_with_activity(
         _ => Rect::from_min_max(bar.min, pos2(x.min(bar.left()+1069.5*css).max(bar.left()),bar.bottom())),
     };
     out.status_unit = css;
-    out.live = Some(Re5Cells { left, nominal_unit: nominal, controller, settings, support, chat, party,
+    out.live = Some(Re5Cells { left, nominal_unit: nominal, text_factor: factor, controller, settings, support, chat, party,
         avatar_hit, battery_text, reason, cloud_sync, recording_save });
     out
 }
@@ -1225,6 +1277,7 @@ fn paint_top_bar_with_radio_and_full(
     }
     let s = layout.status_unit;
     let native_unit = layout.live.map_or(s, |live| live.nominal_unit);
+    let text_unit = header_label_unit(layout, s);
     // This route is encoded only for uncovered Settings. Older snapshot
     // callers supplied a generic opaque flag before native chrome unified.
     let opaque = state.opaque && odin != Some(PageChrome::Settings);
@@ -1263,8 +1316,8 @@ fn paint_top_bar_with_radio_and_full(
             Re5Left::Expanded => {
                 // sp.css UniversalSearch has a transparent resting wrapper; the
                 // header owns the backdrop. Never composite a second black wash.
-                paint_search_bar(p, layout.search_rect, appearance.search_page_input || state.search_focused,
-                    state.search_placeholder, None, s, false, appearance);
+                paint_search_bar_with_text(p, layout.search_rect, appearance.search_page_input || state.search_focused,
+                    state.search_placeholder, None, s, text_unit, false, appearance);
             }
             Re5Left::ControllerTitle => {
                 if let (Some(label), Some(cell)) =
@@ -1272,7 +1325,7 @@ fn paint_top_bar_with_radio_and_full(
                         .and_then(|r| header_clipped_cell(r, p.clip_rect().intersect(layout.bar_rect))))
                 {
                     paint::line(&p.with_clip_rect(cell), cell.left_center(), Align2::LEFT_CENTER,
-                        label, w::font_medium(16.0 * s), SpPalette::HIGH_EMPHASIS, cell.width());
+                        label, w::font_medium(16.0 * text_unit), SpPalette::HIGH_EMPHASIS, cell.width());
                 }
             }
             Re5Left::Title | Re5Left::Browser => {
@@ -1283,7 +1336,7 @@ fn paint_top_bar_with_radio_and_full(
                     && let Some(cell) = header_clipped_cell(text, p.clip_rect().intersect(layout.bar_rect))
                 {
                     paint::line(&p.with_clip_rect(cell), cell.left_center(), Align2::LEFT_CENTER,
-                        label, w::font_medium(16.0 * s), SpPalette::HIGH_EMPHASIS, cell.width());
+                        label, w::font_medium(16.0 * text_unit), SpPalette::HIGH_EMPHASIS, cell.width());
                 }
             }
             Re5Left::Hidden => {}
@@ -1345,7 +1398,7 @@ fn paint_top_bar_with_radio_and_full(
     if let (Some(dl_rect), Some(progress)) = (layout.download_rect, state.download_summary)
         && dl_rect.is_positive()
     {
-        paint_download_capsule(&p.with_clip_rect(dl_rect), dl_rect, progress, state.download_focused, s);
+        paint_download_capsule_with_text(&p.with_clip_rect(dl_rect), dl_rect, progress, state.download_focused, s, text_unit);
     }
 
     // 4. The unread marker stays within the same cell as its bell and hit.
@@ -1393,7 +1446,7 @@ fn paint_top_bar_with_radio_and_full(
             paint_battery_indicator_observed(&p.with_clip_rect(icon), icon, pct, state.battery_charging, battery_full, s);
             let inner = Rect::from_min_max(pos2(icon.right(), bat_rect.top()), bat_rect.max);
             let text = format!("{pct}%");
-            paint_complete_header_text(&p, inner, &text, w::font_medium(14.0 * s),
+            paint_complete_header_text(&p, inner, &text, w::font_medium(14.0 * text_unit),
                 SpPalette::HIGH_EMPHASIS, false);
         } else {
             paint_battery_indicator_observed(&p, bat_rect, pct, state.battery_charging, battery_full, s);
@@ -1406,7 +1459,8 @@ fn paint_top_bar_with_radio_and_full(
         let cell = layout.clock_rect;
         let pad_x = (10.0 * home_css_unit(native_unit)).min(cell.width() * 0.18);
         let inner = cell.shrink2(vec2(pad_x, 0.0));
-        let font = w::font_medium(16.0 * if layout.live.is_some() { native_unit } else { home_css_unit(s) });
+        let unit = if layout.live.is_some() { header_label_unit(layout, native_unit) } else { home_css_unit(s) };
+        let font = w::font_medium(16.0 * unit);
         paint_complete_header_text(p, inner, state.clock_text, font, SpPalette::HIGH_EMPHASIS, false);
     }
 
@@ -1474,9 +1528,9 @@ fn search_text_clip(p: &Painter, rect: Rect, text_x: f32, s: f32) -> Rect {
 }
 
 fn search_query_ink(
-    p: &Painter, rect: Rect, text_x: f32, s: f32, query: &str, caret: usize,
+    p: &Painter, rect: Rect, text_x: f32, s: f32, text: f32, query: &str, caret: usize,
 ) -> (std::sync::Arc<egui::Galley>, Pos2, f32) {
-    let galley = p.layout_no_wrap(query.to_owned(), w::font_medium(SpTypography::HEADER_SEARCH * s),
+    let galley = p.layout_no_wrap(query.to_owned(), w::font_medium(SpTypography::HEADER_SEARCH * text),
         SpPalette::FOCUS_INK);
     let cursor = egui::text::CCursor::new(caret.min(query.chars().count()));
     let prefix_w = galley.pos_from_cursor(cursor).min.x;
@@ -1492,11 +1546,20 @@ fn expanded_search_editor_clip(p: &Painter, rect: Rect, s: f32) -> Rect {
     search_text_clip(p, rect, rect.left() + 40.0 * home_css_unit(s), s)
 }
 
-fn expanded_search_editor_caret(
-    p: &Painter, rect: Rect, s: f32, query: &str, caret: usize, at: Pos2,
+fn search_label_unit(rect: Rect, s: f32, text: f32) -> f32 {
+    // A top-docked OSK can relocate the editor to a smaller field. Fit
+    // the font to that field in BOTH shaping and pointer-to-caret.
+    if text <= s { text } else {
+        text.min(rect.height().max(0.0) / (SpTypography::HEADER_SEARCH * 1.36))
+    }
+}
+
+fn expanded_search_editor_caret_with_text(
+    p: &Painter, rect: Rect, s: f32, text: f32, query: &str, caret: usize, at: Pos2,
 ) -> usize {
     if query.is_empty() { return 0; }
-    let (galley, origin, _) = search_query_ink(p, rect, rect.left() + 40.0 * home_css_unit(s), s, query, caret);
+    let text = search_label_unit(rect, s, text);
+    let (galley, origin, _) = search_query_ink(p, rect, rect.left() + 40.0 * home_css_unit(s), s, text, query, caret);
     launcher_caret::launcher_caret_from_paint(query, &galley, origin, at)
 }
 
@@ -1510,7 +1573,15 @@ fn paint_search_bar(
     home_edge: bool,
     appearance: ChromeAppearance,
 ) {
+    paint_search_bar_with_text(p, rect, focused, placeholder, page_title, s, s, home_edge, appearance);
+}
+
+fn paint_search_bar_with_text(
+    p: &Painter, rect: Rect, focused: bool, placeholder: &str, page_title: Option<&str>,
+    s: f32, text: f32, home_edge: bool, appearance: ChromeAppearance,
+) {
     if !rect.is_finite() || !rect.is_positive() { return; }
+    let text = search_label_unit(rect, s, text);
     let inline_library = appearance.expanded_search;
     let r_sm = primitives::corner_radius(SpMetrics::RADIUS_SM * s);
     let cy = rect.center().y;
@@ -1542,7 +1613,7 @@ fn paint_search_bar(
         p.text(icon_pos, Align2::LEFT_CENTER, icons::SEARCH, icon_font, SpPalette::FOCUS_INK);
         let text_x = rect.left() + text_inset * u;
         let max_w = (rect.right() - text_x - 10.0 * s).max(1.0);
-        let font_size = SpTypography::HEADER_SEARCH * s;
+        let font_size = SpTypography::HEADER_SEARCH * text;
         let font = w::font_medium(font_size);
         if appearance.search_page_input {
             let text_clip = search_text_clip(p, rect, text_x, s);
@@ -1550,7 +1621,7 @@ fn paint_search_bar(
             let tp = p.with_clip_rect(text_clip);
             if appearance.search_has_query {
                 let (galley, text_pos, prefix_w) =
-                    search_query_ink(&tp, rect, text_x, s, placeholder, appearance.search_caret);
+                    search_query_ink(&tp, rect, text_x, s, text, placeholder, appearance.search_caret);
                 if appearance.search_selected_all && galley.size().x > 0.0 {
                     let sel = Rect::from_min_size(
                         pos2(text_pos.x, cy - font_size * 0.68),
@@ -1570,7 +1641,7 @@ fn paint_search_bar(
             } else {
                 if inline_library {
                     // The input's 2 CSS px side padding follows its 40px wrapper inset.
-                    paint_steam_search_placeholder(&tp, text_clip, text_x + 2.0 * s, placeholder, s, SpPalette::GREYNEUTRAL_10);
+                    paint_steam_search_placeholder(&tp, text_clip, text_x + 2.0 * s, placeholder, text, SpPalette::GREYNEUTRAL_10);
                 } else {
                     paint::line(
                         &tp, pos2(text_x, cy), Align2::LEFT_CENTER, placeholder,
@@ -1586,7 +1657,7 @@ fn paint_search_bar(
                 }
             }
         } else if inline_library {
-            paint_steam_search_placeholder(p, rect, text_x + 2.0 * s, placeholder, s, SpPalette::GREYNEUTRAL_11);
+            paint_steam_search_placeholder(p, rect, text_x + 2.0 * s, placeholder, text, SpPalette::GREYNEUTRAL_11);
         } else {
             paint::line(
                 p,
@@ -1616,11 +1687,11 @@ fn paint_search_bar(
             // Typed input is not placeholder ink.
             paint::line(
                 &clipped, pos2(x, cy), Align2::LEFT_CENTER, placeholder,
-                w::font_medium(SpTypography::HEADER_SEARCH * s), SpPalette::HIGH_EMPHASIS,
+                w::font_medium(SpTypography::HEADER_SEARCH * text), SpPalette::HIGH_EMPHASIS,
                 (rect.right() - x).max(1.0),
             );
         } else {
-            paint_steam_search_placeholder(&clipped, rect, x, placeholder, s, SpPalette::GREYNEUTRAL_11);
+            paint_steam_search_placeholder(&clipped, rect, x, placeholder, text, SpPalette::GREYNEUTRAL_11);
         }
     } else {
         if let Some(title) = page_title
@@ -1632,7 +1703,7 @@ fn paint_search_bar(
                 pos2(rect.left(), cy),
                 Align2::LEFT_CENTER,
                 title,
-                w::font_semibold(SpTypography::HEADER_SEARCH * s),
+                w::font_semibold(SpTypography::HEADER_SEARCH * text),
                 SpPalette::FIELD_LABEL,
                 max_w,
             );
@@ -1744,12 +1815,19 @@ fn paint_header_activity_badges(p: &Painter, layout: &TopBarLayout, cloud:Header
     pending_visible
 }
 
+#[cfg(test)]
 fn paint_download_capsule(
     p: &Painter,
     rect: Rect,
     progress: HeaderDownload<'_>,
     focused: bool,
     s: f32,
+) {
+    paint_download_capsule_with_text(p, rect, progress, focused, s, s);
+}
+
+fn paint_download_capsule_with_text(
+    p: &Painter, rect: Rect, progress: HeaderDownload<'_>, focused: bool, s: f32, text: f32,
 ) {
     if !primitives::rect_is_finite(rect) { return; }
     let r_sm = primitives::corner_radius(SpMetrics::RADIUS_SM * s);
@@ -1823,7 +1901,7 @@ fn paint_download_capsule(
     paint_complete_header_text(p, icon_rect, icon, w::font(13.0 * s),
         if focused { fg } else { ink }, true);
     paint_complete_header_text(p, number_rect, label,
-        w::font_bold((SpTypography::BADGE_TINY + 1.5) * s), fg, true);
+        w::font_bold((SpTypography::BADGE_TINY + 1.5) * text), fg, true);
     if network_mark && rect.width() >= 36.0*s && rect.height() >= 16.0*s {
         let r=(1.65*s).min(rect.height()*0.085);
         p.with_clip_rect(rect).circle_filled(rect.min+vec2(4.0*s,4.0*s),r,

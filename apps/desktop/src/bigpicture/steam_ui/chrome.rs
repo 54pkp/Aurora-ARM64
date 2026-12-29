@@ -563,6 +563,25 @@ fn header_reason_width(ctx: &egui::Context, group: SteamHeaderGroup, label: Opti
             w::font(18.0 * scale), SpPalette::HIGH_EMPHASIS).size().x) + 20.0 * scale)
 }
 
+fn scaled_header_reason_width(
+    ctx: &egui::Context, group: SteamHeaderGroup, label: Option<&str>,
+    scale: f32, nominal: f32, text: f32, bar_height: f32,
+) -> Option<f32> {
+    if text <= 1.0 {
+        return header_reason_width(ctx, group, label, scale);
+    }
+    if matches!(group, SteamHeaderGroup::OverlaySuppressed { .. } | SteamHeaderGroup::Hidden) {
+        return None;
+    }
+    label.filter(|label| !label.is_empty()).map(|label| {
+        let font = header_reason_font(nominal * text, bar_height);
+        ctx.fonts_mut(|fonts| {
+            let g = fonts.layout_no_wrap(label.to_owned(), font, SpPalette::HIGH_EMPHASIS);
+            primitives::chrome_galley_bounds(&g).width()
+        }) + 20.0 * nominal
+    })
+}
+
 fn steam_connection_badge(p: &Painter, layout: &TopBarLayout, text: &str)
     -> Option<(Rect,std::sync::Arc<egui::Galley>)> {
     let cell = layout.live.and_then(|cells| cells.reason)?;
@@ -571,7 +590,7 @@ fn steam_connection_badge(p: &Painter, layout: &TopBarLayout, text: &str)
     let s = layout.status_unit;
     let horizontal = (5.0 * s).min(cell.width() * 0.10);
     let vertical = (2.0 * s).min(cell.height() * 0.10);
-    let font = w::font((18.0 * s).max(1.0).min(cell.height() * 0.70));
+    let font = header_reason_font(header_label_unit(layout, s), cell.height());
     let ink = SpPalette::HIGH_EMPHASIS;
     let available = (cell.width() - 4.0 * horizontal).max(0.0);
     if available <= 0.0 { return None; }
@@ -1023,19 +1042,28 @@ pub(crate) fn reserved_header_height(
     }
     let steam_skin = bp.is_steam_skin();
     let high_contrast = chrome_high_contrast(bp);
-    let chrome_s = standard_launcher_chrome_scale(bp, ui, screen, scale, steam_skin, high_contrast)
-        .unwrap_or(scale);
-    header_height(screen, chrome_s)
+    let standard = standard_launcher_chrome_scale(bp, ui, screen, scale, steam_skin, high_contrast);
+    let text = launcher_header_text_factor(ui.ctx(), standard);
+    header_height_with_text(screen, standard.unwrap_or(scale), text)
 }
 
 /// The launcher text selector is not the hosted view multiplier and must
 /// not be applied again to QAM, Decky, the game-side drawer, or the OSK.
-fn launcher_footer_text_factor(bp: &mut BigPicture) -> f32 {
+fn launcher_footer_text_factor(bp: &mut BigPicture, ctx: &egui::Context) -> f32 {
     if bp.in_game() || bp.quick_access.is_some() || bp.osk_open() {
         1.0
     } else {
-        bp.settings.ensure_accessibility_loaded().ui_text_scale_factor()
+        root_launcher_geometry(ctx).map_or_else(
+            || bp.settings.ensure_accessibility_loaded().ui_text_scale_factor(),
+            |root| root.text_factor,
+        )
     }
+}
+
+fn launcher_header_text_factor(ctx: &egui::Context, standard: Option<f32>) -> f32 {
+    // Only the normal root launcher takes this new independent input.
+    // Other skins, in-game chrome and high contrast retain their prior path.
+    standard.and_then(|_| root_launcher_geometry(ctx)).map_or(1.0, |root| root.text_factor)
 }
 
 fn launcher_footer_view_scale(
@@ -1043,7 +1071,7 @@ fn launcher_footer_view_scale(
 ) -> Option<f32> {
     (steam_skin && !high_contrast && !bp.in_game() && ui.ctx().viewport_id() == egui::ViewportId::ROOT)
         .then(|| {
-            root_launcher_geometry_scale(ui.ctx())
+            root_launcher_geometry(ui.ctx()).map(|root| root.scale)
                 .unwrap_or_else(|| steam_launcher_css_scale(screen, scale, ui.ctx().pixels_per_point()))
         })
 }
@@ -1052,6 +1080,7 @@ fn launcher_footer_view_scale(
 struct RootLauncherGeometry {
     pass: u64,
     scale: f32,
+    text_factor: f32,
 }
 
 fn root_launcher_geometry_scale_value(
@@ -1082,18 +1111,31 @@ fn root_launcher_geometry_id() -> Id {
     Id::unique("root-launcher-chrome-geometry")
 }
 
+#[cfg(test)]
 pub(in crate::bigpicture) fn publish_root_launcher_geometry(
     ctx: &egui::Context,
     screen: Rect,
     mode: Option<super::super::system::display_ergonomics::ViewScalePreference>,
     picture: f32,
 ) {
+    publish_root_launcher_geometry_with_text(ctx, screen, mode, picture, 1.0);
+}
+
+pub(in crate::bigpicture) fn publish_root_launcher_geometry_with_text(
+    ctx: &egui::Context,
+    screen: Rect,
+    mode: Option<super::super::system::display_ergonomics::ViewScalePreference>,
+    picture: f32,
+    text_factor: f32,
+) {
     if ctx.viewport_id() != egui::ViewportId::ROOT {
         return;
     }
     let geometry = mode
         .and_then(|mode| root_launcher_geometry_scale_value(screen, ctx.pixels_per_point(), mode, picture))
-        .map(|scale| RootLauncherGeometry { pass: ctx.cumulative_pass_nr(), scale });
+        .map(|scale| RootLauncherGeometry {
+            pass: ctx.cumulative_pass_nr(), scale, text_factor: header_text_factor(text_factor),
+        });
     ctx.data_mut(|d| {
         let key = root_launcher_geometry_id();
         if let Some(geometry) = geometry {
@@ -1104,14 +1146,20 @@ pub(in crate::bigpicture) fn publish_root_launcher_geometry(
     });
 }
 
-pub(in crate::bigpicture) fn root_launcher_geometry_scale(ctx: &egui::Context) -> Option<f32> {
+fn root_launcher_geometry(ctx: &egui::Context) -> Option<RootLauncherGeometry> {
     if ctx.viewport_id() != egui::ViewportId::ROOT {
         return None;
     }
     let pass = ctx.cumulative_pass_nr();
     ctx.data(|d| d.get_temp::<RootLauncherGeometry>(root_launcher_geometry_id()))
         .filter(|geometry| geometry.pass == pass)
-        .map(|geometry| geometry.scale)
+}
+
+pub(in crate::bigpicture) fn root_launcher_geometry_scale(ctx: &egui::Context) -> Option<f32> {
+    // Historical body/menu/controller consumers use this public projection.
+    // At non-stock text they previously received no root geometry. Keep that
+    // unrelated density contract; only the two chrome bands use the full snapshot.
+    root_launcher_geometry(ctx).filter(|root| root.text_factor <= 1.0).map(|root| root.scale)
 }
 
 
@@ -1317,7 +1365,7 @@ pub(crate) fn reserved_footer_height(
     let standard = launcher_footer_view_scale(bp, ui, screen, scale, steam_skin, high_contrast);
     let base = standard.map_or_else(|| footer_height(screen, scale),
         |css| standard_launcher_footer_height(screen, css));
-    let text_factor = launcher_footer_text_factor(bp);
+    let text_factor = launcher_footer_text_factor(bp, ui.ctx());
     if text_factor <= 1.0 || !primitives::rect_is_finite(screen) || !screen.is_positive() {
         base
     } else {
@@ -1628,15 +1676,16 @@ fn standard_launcher_chrome_scale(
     steam_skin: bool,
     high_contrast: bool,
 ) -> Option<f32> {
-    (steam_skin
-        && !high_contrast
-        && !bp.in_game()
-        && ui.ctx().viewport_id() == egui::ViewportId::ROOT
-        && bp.settings.ensure_accessibility_loaded().ui_text_scale_pct == 100)
-        .then(|| {
-            root_launcher_geometry_scale(ui.ctx())
-                .unwrap_or_else(|| steam_launcher_css_scale(screen, scale, ui.ctx().pixels_per_point()))
-        })
+    if !steam_skin || high_contrast || bp.in_game() || ui.ctx().viewport_id() != egui::ViewportId::ROOT {
+        return None;
+    }
+    if let Some(root) = root_launcher_geometry(ui.ctx()) {
+        return Some(root.scale);
+    }
+    // No same-pass committed root witness: keep the previous fallback, not
+    // an invented Auto or manual geometry for an unavailable preference.
+    (bp.settings.ensure_accessibility_loaded().ui_text_scale_pct == 100)
+        .then(|| steam_launcher_css_scale(screen, scale, ui.ctx().pixels_per_point()))
 }
 
 fn overlay_shows_menu_prompt(bp: &BigPicture, group: SteamHeaderGroup, high_contrast: bool) -> bool {
@@ -2415,6 +2464,7 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     let high_contrast = chrome_high_contrast(bp);
     let standard_chrome_s = standard_launcher_chrome_scale(bp, ui, screen, s, steam_skin, high_contrast);
     let chrome_s = standard_chrome_s.unwrap_or(s);
+    let text_factor = launcher_header_text_factor(ui.ctx(), standard_chrome_s);
     // Measure the exact same current reading before layout, then reuse that
     // owned reading for this frame's paint even if focus changes its route.
     let clock_text = if !bp.in_game() && !high_contrast && steam_skin {
@@ -2481,23 +2531,39 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     ).or_else(|| launcher_controller_overview_title(
         &route_page, initial_group, launcher_root, &bp.focus,
     ));
+    let download_amount = dl_summary.and_then(|summary| summary.amount)
+        .and_then(|(done, total)| observed_download_fraction(done, total))
+        .map(|(fraction, percent)| (fraction, format!("{percent}%")));
     let frame_layout = |page: &Page, group, overview_title: Option<&str>| {
-        let reason_width = header_reason_width(&frame_ctx, group, shell_label.as_deref(), chrome_s);
+        let bar_height = header_height_with_text(screen, chrome_s, text_factor);
+        let nominal = re5_header_nominal_unit(chrome_s, bar_height);
+        let text_unit = nominal * text_factor;
+        let reason_width = scaled_header_reason_width(
+            &frame_ctx, group, shell_label.as_deref(), chrome_s, nominal, text_factor, bar_height,
+        );
         let left = if overview_title.is_some() {
             Re5Left::ControllerTitle
         } else {
             re5_left(page, group, signed_in, false, None)
         };
-        let nominal = re5_header_nominal_unit(chrome_s, header_height(screen, chrome_s));
-        let clock_ink_width = (!clock_text.is_empty() && nominal.is_finite() && nominal > 0.0).then(||
-            frame_ctx.fonts_mut(|fonts| {
-                let g = fonts.layout_no_wrap(clock_text.clone(), w::font_medium(16.0 * nominal), SpPalette::HIGH_EMPHASIS);
-                primitives::chrome_galley_bounds(&g).width()
-            }));
-        let mut l = re5_header_layout_with_activity(
+        let ink_width = |label: String, font: FontId| frame_ctx.fonts_mut(|fonts| {
+            let g = fonts.layout_no_wrap(label, font, SpPalette::HIGH_EMPHASIS);
+            primitives::chrome_galley_bounds(&g).width()
+        });
+        let clock_ink_width = (!clock_text.is_empty() && text_unit.is_finite() && text_unit > 0.0)
+            .then(|| ink_width(clock_text.clone(), w::font_medium(16.0 * text_unit)));
+        let battery_ink_width = (text_factor > 1.0 && battery_text)
+            .then(|| battery_percent.map(|pct| ink_width(format!("{pct}%"), w::font_medium(14.0 * text_unit))))
+            .flatten();
+        let download_ink_width = (text_factor > 1.0 && dl_summary.is_some_and(|d|
+            matches!(d.phase, CapsulePhase::Network | CapsulePhase::Disk)))
+            .then(|| download_amount.as_ref().map(|(_, label)| ink_width(label.clone(),
+                w::font_bold((SpTypography::BADGE_TINY + 1.5) * text_unit)))).flatten();
+        let mut l = re5_header_layout_with_text(
             screen, chrome_s, left,
             Re5Indicators {download:flags.download && *page!=Page::Tab(Tab::Downloads),..flags},
-            battery_text, reason_width, Re5Activity { cloud_sync, recording_save, clock_ink_width });
+            battery_text, reason_width, Re5Activity { cloud_sync, recording_save, clock_ink_width },
+            Re5TextSizing { factor: text_factor, battery_ink_width, download_ink_width });
         re5_enter_rail(&frame_ctx,&mut l,page,frame_time);
         l
     };
@@ -2837,7 +2903,10 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
             // Parent chrome remains disabled: this one path only moves the
             // existing ordinary editor's caret, and never invokes top_search_hit.
             if let Some(at) = bp.osk.launcher_caret_release(ui, scope, &bp.query, clip, scale, f.now) {
-                let caret = expanded_search_editor_caret(ui.painter(), rect, scale, &bp.query, bp.osk.caret, at);
+                let text_scale = header_label_unit(&paint_layout, scale);
+                let caret = expanded_search_editor_caret_with_text(
+                    ui.painter(), rect, scale, text_scale, &bp.query, bp.osk.caret, at,
+                );
                 bp.osk.apply_launcher_caret(ui.ctx(), caret);
             }
         }
@@ -2918,9 +2987,6 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     };
 
     let presence = connected_presence(f.app.state.link, presence);
-    let download_amount = dl_summary.and_then(|summary| summary.amount)
-        .and_then(|(done, total)| observed_download_fraction(done, total))
-        .map(|(fraction, percent)| (fraction, format!("{percent}%")));
     let download_summary = dl_summary.map(|summary| HeaderDownload::Task {
         phase: summary.phase,
         progress: download_amount.as_ref().map(|(fraction, label)| (*fraction, label.as_str())),
@@ -2969,6 +3035,7 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         // Extend Settings' left rail (#2B2D33) and right pane (#1A1C21) cleanly to y=0
         // across the unified reserved header band (zero 17px `full_top_band` seam).
         let rail_scale = standard_chrome_s
+            .filter(|_| text_factor <= 1.0)
             .and_then(|_| {
                 super::settings_paint::launcher_shell_metrics(
                     screen,
@@ -3644,7 +3711,7 @@ fn draw_footer_items_with_menu_cap(
     let bar_h = reserved_footer_height(bp, ui, screen, s);
     let bar_rect = launcher_footer_rect(screen, bar_h);
     if !bar_rect.is_positive() { return; }
-    let text_factor = launcher_footer_text_factor(bp);
+    let text_factor = launcher_footer_text_factor(bp, ui.ctx());
     publish_footer_footprint(bp, ui, bar_rect, text_factor);
     let presentation = FooterInputPresentation::capture(pad_mode, steam_skin, || {
         (
@@ -6843,6 +6910,161 @@ mod tests {
             assert_eq!(root_launcher_geometry_scale(ui.ctx()), None);
             assert_eq!(standard_launcher_chrome_scale(&mut bp, ui, screen, 1.15, true, false), Some(1.15));
         }).textures_delta.clear();
+    }
+
+    #[test]
+    fn w52_root_chrome_text_keeps_auto_and_manual_same_pass_geometry() {
+        use crate::bigpicture::{steam_skin_switch::ActiveSkin, system::display_ergonomics::ViewScalePreference::{Auto, Manual}};
+        let mut bp = BigPicture::default();
+        bp.skin.set_skin(ActiveSkin::SteamGameMode);
+        for ppp in [1.0_f32, 1.42] {
+            let ctx = egui::Context::default();
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0 / ppp, 1080.0 / ppp));
+            for (mode, picture, expected) in [
+                (Auto { restore: 1.0 }, 1.0 / ppp, 1.42 / ppp),
+                (Manual(1.0), 1.0 / ppp, 1.0 / ppp),
+                (Manual(1.15), 1.15 / ppp, 1.15 / ppp),
+                (Manual(1.25), 1.25 / ppp, 1.25 / ppp),
+                (Manual(1.5), 1.5 / ppp, 1.5 / ppp),
+            ] {
+                let mut previous = None;
+                for text in [1.0_f32, 1.1, 1.15, 1.25, 1.5] {
+                    let mut raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+                    raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(ppp);
+                    ctx.run_ui(raw, |ui| {
+                        // One root snapshot, even when the painted page changes
+                        // and the page-private Home multiplier changes with it.
+                        publish_root_launcher_geometry_with_text(ui.ctx(), screen, Some(mode), picture, text);
+                        let mut heights = None;
+                        for (page, page_scale) in [(Page::Tab(Tab::Home), picture * (5.0 / 6.0)),
+                                                   (Page::Settings, picture)] {
+                            bp.stack = vec![page];
+                            let chrome = standard_launcher_chrome_scale(&mut bp, ui, screen, page_scale, true, false);
+                            assert!((chrome.unwrap() - expected).abs() < 1.0e-4);
+                            assert_eq!(launcher_footer_view_scale(&bp, ui, screen, page_scale, true, false), chrome);
+                            assert_eq!(launcher_header_text_factor(ui.ctx(), chrome), text);
+                            assert_eq!(launcher_footer_text_factor(&mut bp, ui.ctx()), text);
+                            let top = reserved_header_height(&mut bp, ui, screen, page_scale, false);
+                            let bottom = reserved_footer_height(&mut bp, ui, screen, page_scale);
+                            assert!((top - header_height_with_text(screen, expected, text)).abs() < 1.0e-3);
+                            assert!((bottom - (standard_launcher_footer_height(screen, expected)
+                                + 18.0 * expected * (text - 1.0))).abs() < 1.0e-3);
+                            if let Some((old_top, old_bottom)) = heights {
+                                assert_eq!((top, bottom), (old_top, old_bottom));
+                            }
+                            heights = Some((top, bottom));
+                            assert!(standard_launcher_chrome_scale(&mut bp, ui, screen, page_scale, true, true).is_none());
+                            assert_eq!(launcher_header_text_factor(ui.ctx(), None), 1.0);
+                        }
+                        // Do not change the existing non-stock body/menu projection.
+                        assert_eq!(root_launcher_geometry_scale(ui.ctx()).is_some(), text == 1.0);
+                        let (top, bottom) = heights.unwrap();
+                        if let Some((old_top, old_bottom)) = previous {
+                            assert!(top > old_top && bottom > old_bottom);
+                        }
+                        previous = Some((top, bottom));
+                    }).textures_delta.clear();
+                }
+            }
+            let mut raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+            raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(ppp);
+            ctx.run_ui(raw, |ui| {
+                assert!(root_launcher_geometry(ui.ctx()).is_none());
+                assert_eq!(launcher_header_text_factor(ui.ctx(), Some(1.0)), 1.0);
+            }).textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn w52_root_chrome_text_full_status_layout_and_numeric_ink() {
+        let ctx = egui::Context::default();
+        install_chrome_footer_test_fonts(&ctx);
+        let flags = Re5Indicators {controller:true, download:true, settings:true, support:true,
+            bell:true, chat:true, recording:true, party:true, bluetooth:true, battery:true, avatar:true};
+        let reason = "A deliberately long synthetic offline status that must not cover any of the actual status cells";
+        let group = SteamHeaderGroup::for_route(&Page::Tab(Tab::Home));
+        for (width, scale) in [(420.0,1.5),(720.0,1.42),(1353.5,1.25),(1920.0,1.0),(1920.0,1.15)] {
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(width,720.0));
+            for factor in [1.0_f32,1.1,1.15,1.25,1.5] {
+                let mut expected_wide_font = None;
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    let height = header_height_with_text(screen, scale, factor);
+                    let nominal = re5_header_nominal_unit(scale,height);
+                    let unit = nominal * factor;
+                    let width_of = |text: &str, font: FontId| {
+                        let g = ui.painter().layout_no_wrap(text.to_owned(), font, SpPalette::HIGH_EMPHASIS);
+                        primitives::chrome_galley_bounds(&g).width()
+                    };
+                    let a = Re5Activity { cloud_sync: true, recording_save: true,
+                        clock_ink_width: Some(width_of("11:59 PM",w::font_medium(16.0*unit))) };
+                    let text = Re5TextSizing { factor,
+                        battery_ink_width: Some(width_of("100%",w::font_medium(14.0*unit))),
+                        download_ink_width: Some(width_of("42%",w::font_bold((SpTypography::BADGE_TINY+1.5)*unit))) };
+                    let reason_w = scaled_header_reason_width(ui.ctx(),group,Some(reason),scale,nominal,factor,height);
+                    let l = re5_header_layout_with_text(screen,scale,Re5Left::Icon,flags,true,reason_w,a,text);
+                    if factor == 1.0 {
+                        assert_eq!(l,re5_header_layout_with_activity(screen,scale,Re5Left::Icon,flags,true,reason_w,a));
+                    }
+                    let cells = l.live.unwrap();
+                    assert_eq!(l.bar_rect.height(),height);
+                    assert_eq!(cells.text_factor,factor);
+                    assert_eq!(header_label_unit(&l,nominal),unit);
+                    let rects = [Some(l.search_rect), cells.reason, cells.controller, l.download_rect,
+                        cells.cloud_sync, cells.settings, cells.support, Some(l.bell_rect), cells.chat,
+                        cells.recording_save,l.recording_rect,cells.party,l.bt_rect,Some(l.wifi_rect),
+                        l.battery_rect,Some(l.clock_rect),cells.avatar_hit];
+                    let rects: Vec<_> = rects.into_iter().flatten().collect();
+                    assert_eq!(rects.len(),17);
+                    for (i,r) in rects.iter().enumerate() {
+                        assert!(r.is_positive() && l.bar_rect.contains_rect(*r));
+                        assert!(rects[..i].iter().all(|other| !r.intersect(*other).is_positive()));
+                    }
+                    assert!(scaled_header_reason_width(ui.ctx(), SteamHeaderGroup::Hidden, Some(reason),
+                        scale, nominal, factor, height).is_none());
+                    let (badge,galley) = steam_connection_badge(ui.painter(),&l,reason).unwrap();
+                    assert!(cells.reason.unwrap().contains_rect(badge));
+                    assert_eq!(galley.rows.len(),1);
+                    let mut state = sample_top_state();
+                    state.clock_text = "11:59 PM";
+                    state.battery_percent = Some(100);
+                    paint_top_bar_with_home_marks(ui.painter(),&l,&state,ChromeAppearance::from(None),None);
+                    paint_steam_connection_reason(ui.painter(),&l,reason);
+                    if width >= 1920.0 {
+                        // The unconstrained clock starts at the exact measured size,
+                        // and the stock font size is not used for increased text.
+                        expected_wide_font = Some((16.0*unit,l.clock_rect));
+                    }
+                });
+                out.textures_delta.clear();
+                if let Some((font,cell)) = expected_wide_font {
+                    assert!(out.shapes.iter().any(|shape| matches!(&shape.shape,egui::Shape::Text(t)
+                        if t.galley.job.text=="11:59 PM" && cell.contains_rect(shape.clip_rect)
+                        && (t.galley.job.sections[0].format.font_id.size-font).abs()<0.001)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w52_root_chrome_text_search_caret_uses_the_painted_font_and_clip() {
+        let ctx = egui::Context::default();
+        install_chrome_footer_test_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(900.0,500.0));
+        for height in [38.0,64.0] {
+            let field = Rect::from_min_size(pos2(20.0,20.0),vec2(500.0,height));
+            ctx.run_ui(egui::RawInput {screen_rect:Some(screen),..Default::default()},|ui| {
+                let s = 1.15;
+                for text in [s,s*1.1,s*1.5] {
+                    let fitted = search_label_unit(field,s,text);
+                    let x = field.left()+40.0*home_css_unit(s);
+                    let (galley,origin,_) = search_query_ink(ui.painter(),field,x,s,fitted,"SCALE",2);
+                    let cursor = galley.pos_from_cursor(egui::text::CCursor::new(2));
+                    let at = origin+vec2(cursor.min.x,cursor.center().y);
+                    assert!(expanded_search_editor_clip(ui.painter(),field,s).contains(at));
+                    assert_eq!(expanded_search_editor_caret_with_text(ui.painter(),field,s,text,"SCALE",2,at),2);
+                }
+            }).textures_delta.clear();
+        }
     }
 
     #[test]
