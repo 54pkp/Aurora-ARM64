@@ -637,7 +637,8 @@ pub fn group_view(
     // History and posting are separate real group role grants. Do not
     // request or reveal cached history when only chat permission survives.
     let media_visit = super::chat_render::observe_group_preview(ui.ctx(),
-        perms.can_view_history.then(|| widget_scope(ui, state, group_id, active_chat_id)));
+        (perms.can_view_history && group_online(state) && session_ready(state))
+            .then(|| widget_scope(ui, state, group_id, active_chat_id)));
     let scope = perms.can_chat.then(|| AttachmentScope::current(state, group_id, active_chat_id, ui.ctx().viewport_id())).flatten();
     ui_state.attachments.observe(scope, frame);
     let channel = (group_id, active_chat_id);
@@ -1105,8 +1106,9 @@ fn group_message_body(
             }
             // A pending local row has no server ordinal. Retain its text,
             // but never assign durable group image consent to that draft.
-            if let Some(visit) = media_visit.filter(|_| m.ordinal != 0) {
-                super::chat_render::render_group_media(ui, t, &m.text, &m.media, visit, message_id);
+            if perms.can_view_history && session_ready(state) && m.group_id == g.id
+                && m.chat_id == chat_id && m.ordinal != 0 {
+                super::chat_render::render_group_media(ui, t, &m.text, &m.media, media_visit, message_id, current_wire);
             }
             if let Some(inv) = &m.invite {
                 let mut join = None;

@@ -563,6 +563,9 @@ mod attachment_review_tests {
 pub fn chat_body(ui: &mut Ui, t: &Theme, state: &State, client: &impl Sender, friend: SteamId, input: &mut String, height: f32, in_overlay: bool) -> Option<Action> {
     let empty = Vec::new();
     let msgs = state.chats.get(&friend).unwrap_or(&empty);
+    let visit = super::chat_render::observe_direct_preview(ui.ctx(), state.steam_id, state.launch_epoch,
+        friend, state.online() && state.phase == client::state::Phase::LoggedIn
+            && crate::offline_ui::session_owner(state) == Some(state.steam_id));
     let mut join = None;
     // The messages get exactly what the composer (measured last frame)
     // leaves, so the whole thing never needs more than `height`. Inside a
@@ -584,7 +587,17 @@ pub fn chat_body(ui: &mut Ui, t: &Theme, state: &State, client: &impl Sender, fr
             }
             let mut last: Option<(SteamId, u64)> = None;
             // Nothing to show (e.g. markup we don't draw): skip it.
-            for m in msgs.iter().filter(|m| !m.text.is_empty() || !m.media.is_empty() || m.invite.is_some() || m.group_invite.is_some()) {
+            for (index, m) in msgs.iter().enumerate().filter(|(_, m)| !m.text.is_empty() || !m.media.is_empty() || m.invite.is_some() || m.group_invite.is_some()) {
+                // Hash private message identity without feeding raw data to
+                // egui's debug-ID cache.
+                use std::hash::{BuildHasher, Hash, Hasher, RandomState};
+                static HASHER: std::sync::LazyLock<RandomState> = std::sync::LazyLock::new(RandomState::new);
+                let mut hash = HASHER.build_hasher();
+                (index, m.from, m.time, &m.text).hash(&mut hash);
+                for item in &m.media {
+                    (item.kind as u8, &item.url, &item.label, item.trusted).hash(&mut hash);
+                }
+                let message_id = egui::Id::new(("direct-preview", hash.finish()));
                 let new_group = last.is_none_or(|(from, time)| from != m.from || m.time.saturating_sub(time) > 300);
                 if new_group {
                     ui.add_space(10.0);
@@ -592,11 +605,11 @@ pub fn chat_body(ui: &mut Ui, t: &Theme, state: &State, client: &impl Sender, fr
                     let name = if p.name.is_empty() { t!("You").to_string() } else { p.name };
                     let color = if m.from == state.steam_id { t.accent } else { t.text };
                     chat_message_group(ui, t, p.avatar_hash.as_deref(), (name, color, m.time), |ui| {
-                        message(ui, t, state, client, m, &mut join);
+                        message(ui, t, state, client, m, &mut join, visit, message_id);
                     });
                 } else {
                     chat_message_continuation(ui, |ui| {
-                        message(ui, t, state, client, m, &mut join);
+                        message(ui, t, state, client, m, &mut join, visit, message_id);
                     });
                 }
                 last = Some((m.from, m.time));
@@ -686,12 +699,13 @@ pub(super) fn chat_message_continuation(ui: &mut Ui, body: impl FnOnce(&mut Ui))
 }
 
 /// One message: its text, media previews, plus any game invite or group chat invite card.
-fn message(ui: &mut Ui, t: &Theme, state: &State, client: &impl Sender, m: &model::ChatMessage, join: &mut Option<Action>) {
+fn message(ui: &mut Ui, t: &Theme, state: &State, client: &impl Sender, m: &model::ChatMessage, join: &mut Option<Action>,
+    visit: Option<super::chat_render::GroupPreviewVisit>, message_id: egui::Id) {
     if !m.text.is_empty() && !(m.invite.is_some() && m.text.contains("steam://run/")) {
         let resp = super::chat_render::render_message_text(ui, t, &m.text, &m.media, t.text);
         resp.context_menu(|ui| super::chat_render::context_menu_items(ui, t, &m.text, &m.media));
     }
-    super::chat_render::render_media(ui, t, &m.text, &m.media);
+    super::chat_render::render_direct_media(ui, t, &m.text, &m.media, visit, message_id);
     if m.text.is_empty() && !m.media.is_empty() {
         let (_, filler) = ui.allocate_exact_size(vec2(1.0, 1.0), Sense::click());
         filler.context_menu(|ui| super::chat_render::context_menu_items(ui, t, &m.text, &m.media));

@@ -154,6 +154,7 @@ pub fn show(app: &mut SteamApp, ctx: &egui::Context, actions: &mut Vec<Action>) 
 }
 
 fn viewport_ui(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
+    crate::builtin::chat_render::sync_inline_policy(ui.ctx(), app.prefs.chat_inline_policy());
     if ui.input(|i| i.viewport().close_requested()) {
         app.friends_window.open = false;
     }
