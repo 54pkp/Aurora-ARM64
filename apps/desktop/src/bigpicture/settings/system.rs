@@ -7554,7 +7554,10 @@ mod uiw06_system_controls {
         assert!(heading(SystemGroup::BetaParticipation) < os && os < steam && steam < heading(SystemGroup::Clock));
         assert_eq!(clock + 1, zone);
         assert!(zone < heading(SystemGroup::Maintenance) && heading(SystemGroup::Maintenance) < client);
-        assert!(client < position("sys-os-update-read-retry"));
+        let primary = position("sys-os-update-read-retry");
+        assert_eq!(primary, heading(SystemGroup::Updates) + 1);
+        assert!(primary < heading(SystemGroup::BetaParticipation));
+        assert!(matches!(&rows[primary], Row::Button { label, .. } if label == t!("Check for updates")));
         assert!(client < position("sys-client-update-read-retry"));
         assert!(client < heading(SystemGroup::Device));
         assert!(matches!(&rows[steam], Row::Choice {step, value, note, at_start:true, at_end:true, ..}

@@ -787,54 +787,118 @@ pub(super) fn rows(ctx: &egui::Context) -> UpdateRows {
     })
 }
 
+// This is the primary Software Updates field in the official Updates group.
+// Button labels are its right-side action text; an Info variant is genuinely
+// noninteractive while the read is pending or temporarily unavailable.
+const OS_CHECK_ROW: &str = "sys-os-update-read-retry";
+const OS_REVIEW_ROW: &str = "sys-os-review-release";
+
+fn verified_candidate_label() -> &'static str {
+    steam_system_text(
+        "Verified candidate", "Candidat vérifié", "Candidato verificado",
+        "Проверенный кандидат", "已验证候选版本",
+    )
+}
+
+fn no_verified_candidate() -> &'static str {
+    steam_system_text(
+        "No verified update candidate", "Aucun candidat de mise à jour vérifié",
+        "No hay una actualización candidata verificada", "Нет проверенного кандидата обновления",
+        "没有已验证的更新候选版本",
+    )
+}
+
+fn software_update_status_label() -> &'static str {
+    steam_system_text(
+        "Software update status", "État des mises à jour", "Estado de actualización",
+        "Состояние обновления", "软件更新状态",
+    )
+}
+
+fn managed_recheck_row(state: &Shared, target: Target, epoch: u64, lookup: Lookup,
+    key: &str, label: &str) -> Row
+{
+    let state = state.clone();
+    action_row(key, icons::REFRESH, label, act(move |bp, f, ctx| {
+        if !can_act(bp, f, ctx) { return; }
+        let mut model = lock(&state);
+        let now = Instant::now();
+        model.refresh_managed(now);
+        if model.catalog_epoch(target) == epoch && model.lookup(target) == lookup {
+            // recheck_managed re-evaluates native.can_recheck, so a newly
+            // pending read or superseded contact must not get another request.
+            model.recheck_managed(target, now);
+        }
+        ctx.request_repaint();
+    }))
+}
+
+fn os_update_rows(state: &Shared, now: Instant, status: Option<&ManagedStatus>,
+    epoch: u64, lookup: Lookup, retry: bool) -> Vec<Row>
+{
+    let candidate = status.filter(|status| lookup == Lookup::Ready && status.belongs_to(Target::Os))
+        .and_then(|status| Some((status, status.candidate(now)?.to_owned())));
+    if let Some((reviewed, version)) = candidate {
+        let preview = state.clone();
+        let snapshot = (*reviewed).clone();
+        let proposed = version.clone();
+        return vec![
+            action_row(OS_REVIEW_ROW, icons::REFRESH, t!("Preview|update channel"),
+                act(move |bp, f, ctx| {
+                    if !can_act(bp, f, ctx) { return; }
+                    let mut model = lock(&preview);
+                    let now = Instant::now();
+                    model.refresh_managed(now);
+                    if model.catalog_epoch(Target::Os) == epoch && model.lookup(Target::Os) == Lookup::Ready {
+                        model.preview(Target::Os, &snapshot, Operation::Apply(proposed), now);
+                    }
+                    ctx.request_repaint();
+                })),
+            info(verified_candidate_label(), version),
+        ];
+    }
+    let primary = if lookup == Lookup::Checking {
+        info(t!("Software Updates"), t!("Checking"))
+    } else if retry {
+        let action = if matches!(lookup, Lookup::Ready | Lookup::NoOsAdapter) {
+            t!("Check for updates")
+        } else {
+            t!("Retry")
+        };
+        managed_recheck_row(state, Target::Os, epoch, lookup, OS_CHECK_ROW, action)
+    } else {
+        info(t!("Software Updates"), t!("Check for updates"))
+    };
+    let reason = lookup_note(lookup);
+    vec![primary, info(software_update_status_label(),
+        if reason.is_empty() { no_verified_candidate() } else { reason })]
+}
+
 fn project_rows(state: &Shared, now: Instant, projection: RowProjection) -> UpdateRows {
     let RowProjection {
         os, client, os_epoch, client_epoch, os_lookup, client_lookup, retry_os, retry_client,
         cache, running, seen_request, preview, resolution,
     } = projection;
     let mut out = UpdateRows {
-        updates: vec![info(t!("Software Updates"), t!("Managed separately by the OS; Aurora never installs or reboots"))],
+        updates: os_update_rows(state, now, os.as_ref(), os_epoch, os_lookup, retry_os),
         beta: vec![
             channel_row(state, Target::Os, os_epoch, os.clone(), os_lookup, now),
             steam_client_channel_row(),
         ],
         maintenance: vec![channel_row(state, Target::Client, client_epoch, client.clone(), client_lookup, now)],
     };
-    // A missing or unconfirmed candidate is not "up to date". The real OS
-    // readback supplies this status; keep the verified candidate/review path below.
-    if os.as_ref().and_then(|status| status.candidate(now)).is_none() {
-        let reason = lookup_note(os_lookup);
-        let value = if reason.is_empty() {
-            steam_system_text("No verified update candidate", "Aucun candidat de mise à jour vérifié",
-                "No hay una actualización candidata verificada", "Нет проверенного кандидата обновления", "没有已验证的更新候选版本")
-        } else { reason };
-        out.updates.push(info(steam_system_text("Software update status", "État des mises à jour",
-            "Estado de actualización", "Состояние обновления", "软件更新状态"), value));
-    }
-    for (target, epoch, lookup, retry) in [
-        (Target::Os, os_epoch, os_lookup, retry_os),
-        (Target::Client, client_epoch, client_lookup, retry_client),
-    ] {
-        if !retry { continue; }
-        let key = match target { Target::Os => "sys-os-update-read-retry", Target::Client => "sys-client-update-read-retry" };
-        let state = state.clone();
-        let action = if lookup == Lookup::Ready {
+    // Aurora's own read/update controls belong only to its separate
+    // maintenance group. The OS control is already in the primary row above.
+    if retry_client {
+        let action = if client_lookup == Lookup::Ready {
             steam_system_text(
                 "Recheck status", "Revérifier l’état", "Volver a comprobar el estado",
                 "Проверить состояние снова", "重新检查状态",
             )
         } else { t!("Retry") };
-        let label = format!("{} · {action}", target.label());
-        out.maintenance.push(action_row(key, icons::REFRESH, &label, act(move |bp, f, ctx| {
-            if !can_act(bp, f, ctx) { return; }
-            let mut model = lock(&state);
-            let now = Instant::now();
-            model.refresh_managed(now);
-            if model.catalog_epoch(target) == epoch && model.lookup(target) == lookup {
-                model.recheck_managed(target, now);
-            }
-            ctx.request_repaint();
-        })));
+        let label = format!("{} · {action}", Target::Client.label());
+        out.maintenance.push(managed_recheck_row(state, Target::Client, client_epoch,
+            client_lookup, "sys-client-update-read-retry", &label));
     }
     for (target, epoch, snapshot) in [(Target::Os, os_epoch, os), (Target::Client, client_epoch, client)] {
         if let Some(status) = snapshot.as_ref().filter(|value| value.live(now)) {
@@ -845,19 +909,16 @@ fn project_rows(state: &Shared, now: Instant, projection: RowProjection) -> Upda
                 out.maintenance.push(info(&format!("{} · {}", target.label(), t!("Build source")), source));
             }
         }
-        if let Some(reviewed) = snapshot
+        // The OS's live candidate/review is already represented by its
+        // single primary row. Preserve Aurora's independent maintenance path.
+        if target == Target::Client
+            && let Some(reviewed) = snapshot
             && let Some(version) = reviewed.candidate(now).map(str::to_owned)
         {
-            let candidate = steam_system_text(
-                "Verified candidate", "Candidat vérifié", "Candidato verificado",
-                "Проверенный кандидат", "已验证候选版本",
-            );
-            let group = match target { Target::Os => &mut out.updates, Target::Client => &mut out.maintenance };
-            group.push(info(&format!("{} · {candidate}", target.label()), version.clone()));
+            out.maintenance.push(info(&format!("{} · {}", target.label(), verified_candidate_label()), version.clone()));
             let preview = state.clone();
-            let key = match target { Target::Os => "sys-os-review-release", Target::Client => "sys-client-review-release" };
             let label = format!("{} · {}", target.label(), t!("Preview|update channel"));
-            group.push(action_row(key, icons::REFRESH, &label,
+            out.maintenance.push(action_row("sys-client-review-release", icons::REFRESH, &label,
                 act(move |bp, f, ctx| {
                     if !can_act(bp, f, ctx) { return; }
                     let mut model = lock(&preview);
@@ -992,7 +1053,8 @@ mod tests {
                 assert_eq!(grouped.iter().flatten().filter(|seen| **seen == key).count(), 1);
                 assert!(grouped[expected_group].contains(&key));
             }
-            assert!(grouped[2].contains(&"sys-os-update-read-retry"));
+            assert_eq!(grouped[0][0], OS_REVIEW_ROW);
+            assert!(!grouped.iter().flatten().any(|key| *key == OS_CHECK_ROW));
             assert!(grouped[2].contains(&"sys-client-update-read-retry"));
             let all: Vec<_> = grouped.iter().flatten().copied().collect();
             assert_eq!(all.iter().collect::<std::collections::BTreeSet<_>>().len(), all.len());
@@ -1007,8 +1069,56 @@ mod tests {
         }
 
         let unavailable = unavailable_fixture_rows();
-        assert!(!keys(&unavailable.updates).contains(&"sys-os-review-release"));
+        assert!(!keys(&unavailable.updates).contains(&OS_REVIEW_ROW));
+        assert_eq!(keys(&unavailable.updates), [OS_CHECK_ROW]);
+        assert!(!keys(&unavailable.maintenance).contains(&OS_CHECK_ROW));
         assert!(!keys(&unavailable.maintenance).contains(&"sys-client-review-release"));
+    }
+
+    #[test]
+    fn w50_os_primary_rechecks_or_reviews_only_the_current_readback() {
+        let now = Instant::now();
+        let shared = Shared::default();
+        let candidate = status(Target::Os, now);
+        let button = |row: &Row, wanted_key: &str, wanted_label: &str| {
+            assert!(matches!(row, Row::Button { key, label, act: Act::Effect(_), .. }
+                if key == wanted_key && label == wanted_label));
+        };
+        let rows = os_update_rows(&shared, now, Some(&candidate), 7, Lookup::Ready, true);
+        button(&rows[0], OS_REVIEW_ROW, t!("Preview|update channel"));
+        assert!(matches!(&rows[1], Row::Info { label, value }
+            if label == verified_candidate_label() && value == "0.8.1-rc1"));
+        assert_eq!(rows.len(), 2);
+
+        let mut no_candidate = candidate.clone();
+        no_candidate.candidate.value = None;
+        let rows = os_update_rows(&shared, now, Some(&no_candidate), 7, Lookup::Ready, true);
+        button(&rows[0], OS_CHECK_ROW, t!("Check for updates"));
+        assert!(matches!(&rows[1], Row::Info { value, .. } if value == no_verified_candidate()));
+        let rows = os_update_rows(&shared, now, Some(&candidate), 7, Lookup::Checking, false);
+        assert!(matches!(&rows[0], Row::Info { label, value }
+            if label == t!("Software Updates") && value == t!("Checking")));
+        assert!(matches!(&rows[1], Row::Info { value, .. } if value == lookup_note(Lookup::Checking)));
+        assert!(!rows.iter().any(|row| matches!(row, Row::Button { .. })));
+
+        let rows = os_update_rows(&shared, now, None, 8, Lookup::TimedOut, true);
+        button(&rows[0], OS_CHECK_ROW, t!("Retry"));
+        assert!(matches!(&rows[1], Row::Info { value, .. } if value == lookup_note(Lookup::TimedOut)));
+        let rows = os_update_rows(&shared, now, None, 8, Lookup::NoOsAdapter, true);
+        button(&rows[0], OS_CHECK_ROW, t!("Check for updates"));
+        assert!(matches!(&rows[1], Row::Info { value, .. } if value == lookup_note(Lookup::NoOsAdapter)));
+        let rows = os_update_rows(&shared, now, None, 8, Lookup::Platform, false);
+        assert!(matches!(&rows[0], Row::Info { label, value }
+            if label == t!("Software Updates") && value == t!("Check for updates")));
+        assert!(!rows.iter().any(|row| matches!(row, Row::Button { .. })));
+
+        let foreign = status(Target::Client, now);
+        let rows = os_update_rows(&shared, now, Some(&foreign), 9, Lookup::Ready, true);
+        button(&rows[0], OS_CHECK_ROW, t!("Check for updates"));
+        let rows = os_update_rows(&shared, candidate.expires, Some(&candidate), 9, Lookup::Expired, true);
+        button(&rows[0], OS_CHECK_ROW, t!("Retry"));
+        assert!(rows.iter().all(|row| !matches!(row, Row::Button { key, .. } if key == OS_REVIEW_ROW)));
+        assert!(shared.lock().unwrap().preview.is_none(), "projection never executes any action");
     }
 
     #[test]
