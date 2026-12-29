@@ -636,9 +636,16 @@ impl LegacyRoute {
     }
 }
 
+#[derive(Clone)]
+struct LocalCursorRoute {
+    seat: LegacySeat, serial: u64, until: Instant, route: LegacyRoute, delivered: bool,
+}
+
 #[derive(Default)]
 struct LegacyState {
     default_route: LegacyRoute,
+    cursor: Option<LocalCursorRoute>,
+    cursor_projection: [Option<(u64, Pad)>; 4],
     routes: BTreeMap<LegacySeat, LegacyRoute>,
     gates: [LegacyHoldGate; 4],
     packets: [Option<PacketHistory>; 4],
@@ -651,6 +658,44 @@ impl LegacyState {
     fn route(&self, seat: LegacySeat) -> &LegacyRoute {
         self.routes.get(&seat).unwrap_or(&self.default_route)
     }
+}
+
+// The normal map/layers are never replaced. The transient route affects
+// only controller-to-controller mapping for one positively identified seat;
+// no synthetic keyboard/mouse route, global input, or Steam API state changes.
+impl LegacyState {
+    fn local_cursor(&self, seat: LegacySeat, now: Instant) -> Option<&LocalCursorRoute> {
+        self.cursor.as_ref().filter(|x|x.seat==seat && now<x.until)
+    }
+    fn set_local_cursor(&mut self, seat: LegacySeat, serial:u64, until:Instant, now:Instant,
+        map:impl FnOnce()->Option<LegacyMap>) -> bool {
+        // A refused or expired update must not leave the previous policy armed.
+        if !matches!(seat,LegacySeat::Shared{slot,device_id,connection} if slot<4 && device_id!=0 && connection!=0)
+            || serial==0 || until<=now || self.route(seat).has_keyboard {
+            self.cursor=None; return false;
+        }
+        if let Some(previous)=self.cursor.as_mut().filter(|x|x.seat==seat && x.serial==serial && now<x.until){
+            previous.until=until;return true;
+        }
+        self.cursor=None;
+        let Some(map)=map() else{return false;};
+        if *self.route(seat).map==map || !map.0.values().flatten().all(|output|
+            matches!(output,vdf::controller::Output::Pad(_)|vdf::controller::Output::Unassigned)){return false;}
+        let Some(generation)=self.next_route_generation.checked_add(1) else{return false;};
+        self.next_route_generation=generation;
+        self.cursor=Some(LocalCursorRoute{seat,serial,until,route:LegacyRoute::new(map,generation),delivered:false});
+        true
+    }
+}
+pub(crate) fn set_cursor_route(seat:LegacySeat, serial:u64, until:Instant, map:impl FnOnce()->Option<LegacyMap>) -> bool {
+    let mut s=LEGACY.lock().unwrap_or_else(|e|e.into_inner());
+    s.set_local_cursor(seat,serial,until,Instant::now(),map)
+}
+pub(crate) fn clear_cursor_route() { if let Ok(mut s)=LEGACY.lock(){s.cursor=None;} }
+pub(crate) fn pop_cursor_delivery(seat:LegacySeat)->Option<u64>{
+    let mut s=LEGACY.lock().ok()?;
+    let x=s.cursor.as_mut().filter(|x|x.seat==seat && x.until>Instant::now())?;
+    std::mem::take(&mut x.delivered).then_some(x.serial)
 }
 
 /// The route is tied to the physical connection, not a gamepad index or
@@ -739,6 +784,8 @@ static LEGACY: LazyLock<Mutex<LegacyState>> = LazyLock::new(|| Mutex::new(Legacy
 
 pub(crate) fn publish_legacy_maps(default: LegacyMap, maps: BTreeMap<LegacySeat, LegacyMap>, layout_changed: bool) -> Option<u64> {
     let mut state = LEGACY.lock().unwrap_or_else(|e| e.into_inner());
+    state.cursor=None;
+    state.cursor_projection=[None;4];
     let unchanged = *state.default_route.map == default && state.routes.len() == maps.len()
         && maps.iter().all(|(seat, map)| state.routes.get(seat).is_some_and(|r| r.map.as_ref() == map));
     if layout_changed || !unchanged {
@@ -840,9 +887,13 @@ fn translated(index: usize, sample: Sample, family: u8, source: LegacySeat, focu
     }
     let mut state = LEGACY.lock().unwrap_or_else(|e| e.into_inner());
     let previous = state.packets[index].filter(|entry| entry.source == source);
-    let route = state.route(source).clone();
+    let ordinary = state.route(source).clone();
+    let cursor = focus.and_then(|_|state.local_cursor(source, Instant::now())).cloned();
+    let route = cursor.as_ref().map_or_else(||ordinary.clone(), |c|c.route.clone());
     let scope = focus.map(|w| (source, route.generation, w));
     let filtered = state.gates[index].filter(scope, &route.map, sample);
+    state.cursor_projection[index]=cursor.as_ref().map(|c|(c.serial,
+        if ordinary.map.0.is_empty(){filtered.pad}else{legacy::remap(filtered,&ordinary.map)}));
     let mut reported = if focus.is_some() && !route.map.0.is_empty() {
         legacy::remap(filtered, &route.map)
     } else {
@@ -1049,13 +1100,25 @@ fn serve_get_state_with_shared<'slot>(
                 LegacySeat::Shared { connection, .. } => slot.rumble_generation() != connection,
                 _ => true,
             };
-            let neutral = !XINPUT_ENABLED.load(Ordering::Acquire) || crate::overlay::is_open()
+            let cursor_projection = route_guard.as_mut().and_then(|state|state.cursor_projection[i as usize].take());
+            // The checked seat/lease must survive until the actual output boundary.
+            let expired=cursor_projection.is_some_and(|(serial,_)|!route_guard.as_ref().is_some_and(|s|
+                s.local_cursor(source,Instant::now()).is_some_and(|x|x.serial==serial)));
+            let neutral = expired || !XINPUT_ENABLED.load(Ordering::Acquire) || crate::overlay::is_open()
                 || stale_connection || (focus.is_some() && legacy_focus() != focus);
             if neutral && let Some(state) = route_guard.as_mut() {
                 state.gates[i as usize].revoke();
             }
             apply_neutral_and_packet(i as usize, &mut p, neutral);
             unsafe { out.write_unaligned(p) };
+            if !neutral && let (Some((serial,mut ordinary)),Some(state))=(cursor_projection,route_guard.as_mut()) {
+                ordinary.packet=p.packet;
+                if !ex { ordinary.buttons &= !GUIDE; }
+                if ordinary!=p && slot.rumble_generation()==match source {LegacySeat::Shared{connection,..}=>connection,_=>0}
+                    && let Some(route)=state.cursor.as_mut().filter(|x|x.seat==source && x.serial==serial && Instant::now()<x.until) {
+                    route.delivered=true;
+                }
+            }
             drop(route_guard);
             if let Some(observation) = prepare_legacy_observation(source, map_generation, sample.pad, p, ex, neutral) {
                 record_legacy_delivery(slot, observation);

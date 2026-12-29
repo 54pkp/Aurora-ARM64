@@ -586,6 +586,7 @@ pub(super) struct GameMenu {
     managed_probe_failed: bool,
     managed_hook_bound: bool,
     gyro_observer: bool,
+    cursor_sampler: crate::odin_sway::game_input::CursorSampler,
     game_scaling: game_scaling::Controller,
     native_scaling_context: Option<(u64, u64, u32, u64)>,
     native_scaling_drawer: Option<(u64, Context)>,
@@ -4225,6 +4226,8 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
         }
         None
     };
+    app.bigpicture.odin.cursor_sampler.sync(&app._rt, owned.zip(hud_foreground.as_ref())
+        .filter(|_|odin_session_active()));
     let foreground_live = || owned.is_some_and(|scope|
         hud_foreground.as_ref().is_some_and(|proof| proof.matches(scope)));
     let hook_bound = owned.is_some_and(|(_, _, app_id, _)|

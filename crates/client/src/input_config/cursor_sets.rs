@@ -151,11 +151,200 @@ impl CustomCursorOptions {
     }
 }
 
+type CursorScope=(u64,u64,AppId,u64);
+type CursorReader=std::sync::Arc<dyn Fn()->Option<(bool,Duration)>+Send+Sync>;
+#[derive(Clone,PartialEq,Eq)]
+struct RouteKey {
+    owner:u64, login:u64, app:AppId, instance:u64, pid:u32, rev:u64, digest:String,
+    endpoint:NativeEndpoint, slot:u8, connection:u32,
+}
+struct CursorDemand { route:RouteKey, launch:Weak<StagedActionLaunch>, seen:Instant, options:CursorActionSets }
+struct Sample { scope:CursorScope, peer:(u32,u64), target:(u32,u32,u32), lifetime:Arc<()>, read:CursorReader }
+struct Offer { route:RouteKey, scope:CursorScope, peer:(u32,u64), target:(u32,u32,u32), lifetime:Arc<()>,
+    side:bool, key:String, id:u64, end:Instant, delivered:bool }
+#[derive(Default)]
+struct LocalCursor { next:u64, demand:Option<CursorDemand>, sample:Option<Sample>, offer:Option<Offer> }
+fn cursor_runtime()->&'static Mutex<LocalCursor>{
+    static BOOK:OnceLock<Mutex<LocalCursor>>=OnceLock::new(); BOOK.get_or_init(Default::default)
+}
+impl LocalCursor{
+    fn clear_sample(&mut self){self.sample=None;self.offer=None;}
+    fn answer(&mut self,route:&RouteKey,delivered:Option<u64>,now:Instant)->Option<crate::ipc::protocol::CursorSetPolicy>{
+        let result=self.current_policy(route,delivered,now);
+        if result.is_none(){self.offer=None;}
+        result
+    }
+    fn current_policy(&mut self,route:&RouteKey,delivered:Option<u64>,now:Instant)->Option<crate::ipc::protocol::CursorSetPolicy>{
+        let demand=self.demand.as_ref()?;
+        let sample=self.sample.as_ref()?;
+        if demand.route!=*route || sample.scope.0!=route.owner || sample.scope.1!=route.login ||
+            sample.scope.2!=route.app || sample.scope.3==0 || sample.peer.0!=route.pid ||
+            sample.peer.1==0 || sample.target.0==0 || sample.target.1==0 || sample.target.2==0{return None;}
+        let (side,remaining)=(sample.read)()?;
+        let ms=u8::try_from(remaining.as_millis().min(45)).ok().filter(|n|*n>0)?;
+        let key=demand.options.target(if side{CursorVisibility::Visible}else{CursorVisibility::Hidden})?;
+        if key.is_empty() || key.len()>128 || key.chars().any(char::is_control){return None;}
+        let end=now.checked_add(Duration::from_millis(u64::from(ms)))?;
+        let same=self.offer.as_ref().is_some_and(|o|o.route==*route && o.scope==sample.scope && o.peer==sample.peer
+            && o.target==sample.target && Arc::ptr_eq(&o.lifetime,&sample.lifetime) && o.side==side && o.key==key && now<o.end);
+        if !same{
+            self.next=self.next.checked_add(1)?;
+            self.offer=Some(Offer{route:route.clone(),scope:sample.scope,peer:sample.peer,target:sample.target,
+                lifetime:sample.lifetime.clone(),side,key:key.to_owned(),id:self.next,end,delivered:false});
+        }
+        let o=self.offer.as_mut()?;
+        if same && delivered==Some(o.id){o.delivered=true;}
+        o.end=end;
+        Some(crate::ipc::protocol::CursorSetPolicy{serial:o.id,visible:side,key:o.key.clone(),remaining_ms:ms})
+    }
+}
+impl ActionSetSummary {
+    /// Cheap demand test for the existing bare-game compositor owner. No I/O.
+    pub fn local_cursor_wanted(owner:u64,login:u64,app:AppId)->bool{
+        cursor_runtime().try_lock().ok().is_some_and(|b|b.demand.as_ref().is_some_and(|d|
+            (d.route.owner,d.route.login,d.route.app)==(owner,login,app) &&
+            fresh(d.seen,Instant::now(),Duration::from_millis(300)) &&
+            d.launch.upgrade().is_some_and(|l|l.live.load(Acquire))))
+    }
+    pub fn clear_local_cursor_sample(){if let Ok(mut b)=cursor_runtime().lock(){b.clear_sample();}}
+    /// The callback rechecks the original compositor query, focus, and deadline
+    /// on every use. Publishing a sample grants neither motion nor a readback.
+    pub fn publish_local_cursor_sample(scope:(u64,u64,AppId,u64),peer:(u32,u64),target:(u32,u32,u32),
+        lifetime:Arc<()>,read:Arc<dyn Fn()->Option<(bool,Duration)>+Send+Sync>){
+        let Ok(mut b)=cursor_runtime().lock() else{return;};
+        if !b.demand.as_ref().is_some_and(|d|(d.route.owner,d.route.login,d.route.app,d.route.pid)==
+            (scope.0,scope.1,scope.2,peer.0)) || read().is_none(){b.clear_sample();return;}
+        b.sample=Some(Sample{scope,peer,target,lifetime,read});
+    }
+    /// UI truth: None means no current attributable, actually delivered local
+    /// map. This is never Native Steam Input state or a saved layout selection.
+    pub fn local_cursor_mapping_readback(owner:u64,login:u64,app:AppId,playing:u64,endpoint:&NativeEndpoint,
+        revision:u64,digest:&str)->Option<String>{
+        let b=cursor_runtime().try_lock().ok()?;let o=b.offer.as_ref()?;let d=b.demand.as_ref()?;
+        let s=b.sample.as_ref()?;
+        if !o.delivered || o.scope!=(owner,login,app,playing) || &o.route.endpoint!=endpoint || o.route.rev!=revision ||
+            o.route.digest!=digest || d.route!=o.route || o.end<=Instant::now() || s.scope!=o.scope || s.target!=o.target ||
+            s.peer!=o.peer || !Arc::ptr_eq(&s.lifetime,&o.lifetime) || (s.read)()?.0!=o.side{return None;}
+        let l=d.launch.upgrade()?;let p=l.proof.upgrade()?;
+        if !l.live.load(Acquire) || l.key.instance!=d.route.instance || selection(app)!=(p.revision,p.choice.clone())
+            || crate::pads::cursor_route_endpoint(endpoint.generation(),o.route.slot,o.route.connection).as_ref()!=Some(endpoint){return None;}
+        Some(o.key.clone())
+    }
+}
+impl LaunchLayout {
+    /// Called only inside the actor's ORIGINAL action_ipc_layout(app,token,pid)
+    /// gate. The two launch namespaces are not equated: the compositor's PID &
+    /// birth/playing revision and this already tracked launch PID must agree.
+    pub(crate) fn cursor_set_exchange(&self,owner:u64,login:u64,app:AppId,token:&str,instance:u64,pid:u32,
+        q:&crate::ipc::protocol::CursorSetExchange)->Option<crate::ipc::protocol::CursorSetPolicy>{
+        if pid<=1 || !q.valid() || instance!=q.instance{return None;}
+        let (original,digest)=self.action_observation_context(owner,login,app,token,instance,q.revision)?;
+        let proof=self.candidate()?;let launch=self.action_launch.as_ref()?;
+        if original!=instance || digest!=q.digest || !matches!(&proof.choice,BindingChoice::Custom(_)){return None;}
+        let endpoint=crate::pads::cursor_route_endpoint(q.device,q.slot,q.connection)?;
+        let route=RouteKey{owner,login,app,instance,pid,rev:q.revision,digest,endpoint,slot:q.slot,connection:q.connection};
+        let now=Instant::now();let mut b=cursor_runtime().lock().ok()?;
+        if !b.demand.as_ref().is_some_and(|d|d.route==route && d.launch.ptr_eq(&Arc::downgrade(launch)) &&
+            fresh(d.seen,now,Duration::from_millis(300))){
+            b.clear_sample();b.demand=None;
+            let options=proof.document.cursor_action_sets().ok()?;
+            if options.visible.is_none() && options.hidden.is_none(){return None;}
+            b.demand=Some(CursorDemand{route:route.clone(),launch:Arc::downgrade(launch),seen:now,options});
+        }
+        b.demand.as_mut()?.seen=now;
+        b.answer(&route,q.delivered,now)
+    }
+}
+
 #[cfg(test)]
 mod w52_cursor_scope_tests {
     use super::*;
     use std::cell::{Cell, RefCell};
     use CursorVisibility::{Hidden, Visible};
+
+    // No client, filesystem, socket, device, or global receipt is needed.
+    fn route_fixture(now:Instant)->(RouteKey,LocalCursor) {
+        let route=RouteKey { owner:1,login:2,app:3,instance:40,pid:100,rev:5,digest:"a".repeat(64),
+            endpoint:crate::pads::cursor_fixture_endpoint(9),slot:0,connection:10 };
+        let sample=Sample { scope:(1,2,3,4), peer:(100,200), target:(7,8,9),lifetime:Arc::new(()),
+            read:Arc::new(||Some((true,Duration::from_millis(25)))) };
+        let demand=CursorDemand {route:route.clone(),launch:Weak::new(),seen:now,
+            options:CursorActionSets{visible:Some("visible".into()),hidden:Some("hidden".into())}};
+        (route,LocalCursor{demand:Some(demand),sample:Some(sample),..Default::default()})
+    }
+
+    #[test]
+    fn w52_cursor_policy_requires_matching_delivery_and_distinguishes_hidden_from_unknown() {
+        let now=Instant::now();
+        let (r,mut b)=route_fixture(now);
+        let visible=b.answer(&r,None,now).unwrap();
+        assert_eq!((visible.visible,visible.key.as_str(),visible.remaining_ms),(true,"visible",25));
+        assert!(!b.offer.as_ref().unwrap().delivered);
+        assert_eq!(b.answer(&r,Some(visible.serial),now).unwrap().serial,visible.serial);
+        assert!(b.offer.as_ref().unwrap().delivered);
+        b.sample.as_mut().unwrap().read=Arc::new(||Some((false,Duration::from_millis(100))));
+        let hidden=b.answer(&r,Some(visible.serial),now).unwrap();
+        assert_eq!((hidden.visible,hidden.key.as_str(),hidden.remaining_ms),(false,"hidden",45));
+        assert_ne!(hidden.serial,visible.serial);
+        assert!(!b.offer.as_ref().unwrap().delivered);
+        b.sample.as_mut().unwrap().read=Arc::new(||None);
+        assert!(b.answer(&r,Some(hidden.serial),now).is_none());
+        assert!(b.offer.is_none());  // Unknown is never a Hidden observation.
+        b.sample.as_mut().unwrap().read=Arc::new(||Some((false,Duration::from_nanos(999_999))));
+        assert!(b.answer(&r,None,now).is_none());
+        b.demand.as_mut().unwrap().options.hidden=None;
+        b.sample.as_mut().unwrap().read=Arc::new(||Some((false,Duration::from_millis(5))));
+        assert!(b.answer(&r,None,now).is_none()); // Unset is not the visible/default map.
+    }
+
+    #[test]
+    fn w52_cursor_ack_cannot_cross_a_launch_seat_endpoint_or_layout_generation() {
+        let now=Instant::now();
+        let (r,mut b)=route_fixture(now);
+        let id=b.answer(&r,None,now).unwrap().serial;
+        b.sample.as_mut().unwrap().scope.3+=1;
+        let new=b.answer(&r,Some(id),now).unwrap().serial;
+        assert_ne!(id,new);assert!(!b.offer.as_ref().unwrap().delivered);
+        b.sample.as_mut().unwrap().target.2+=1;
+        let next=b.answer(&r,Some(new),now).unwrap().serial;
+        assert_ne!(new,next);assert!(!b.offer.as_ref().unwrap().delivered);
+        b.sample.as_mut().unwrap().lifetime=Arc::new(());
+        let last=b.answer(&r,Some(next),now).unwrap().serial;
+        assert_ne!(next,last);assert!(!b.offer.as_ref().unwrap().delivered);
+        let after=now.checked_add(Duration::from_millis(25)).unwrap();
+        assert_ne!(b.answer(&r,Some(last),after).unwrap().serial,last);
+        assert!(!b.offer.as_ref().unwrap().delivered);
+        for other in [RouteKey{owner:10,..r.clone()},RouteKey{login:20,..r.clone()},RouteKey{app:30,..r.clone()},
+            RouteKey{instance:41,..r.clone()},RouteKey{rev:6,..r.clone()},RouteKey{digest:"b".repeat(64),..r.clone()},
+            RouteKey{endpoint:crate::pads::cursor_fixture_endpoint(11),..r.clone()},RouteKey{connection:11,..r.clone()}] {
+            assert!(b.answer(&other,Some(last),after).is_none());
+            assert!(b.offer.is_none());
+        }
+        b.sample.as_mut().unwrap().peer.0+=1;
+        assert!(b.answer(&r,None,after).is_none());
+        b.clear_sample();
+        assert!(b.answer(&r,None,after).is_none());
+    }
+
+    #[test]
+    fn w52_cursor_exchange_rejects_bad_identity_and_charges_guest_transit_to_deadline() {
+        use crate::ipc::protocol::{CursorSetExchange as Query,CursorSetPolicy as Policy};
+        let q=Query{instance:3,revision:0,digest:"a".repeat(64),device:7,slot:0,connection:8,delivered:None};
+        assert!(q.valid());
+        for bad in [Query{instance:0,..q.clone()},Query{slot:4,..q.clone()},Query{connection:0,..q.clone()},
+            Query{device:0,..q.clone()},Query{digest:"g".repeat(64),..q.clone()},Query{delivered:Some(0),..q.clone()}]{
+            assert!(!bad.valid());
+        }
+        let sent=Instant::now();
+        let end=sent.checked_add(Duration::from_millis(45)).unwrap();
+        let good=Policy{serial:2,visible:true,key:"base".into(),remaining_ms:45};
+        assert_eq!(good.until(sent,sent),Some(end));
+        assert!(good.until(sent,end).is_none());assert!(good.until(end,sent).is_none());
+        for bad in [Policy{serial:0,..good.clone()},Policy{key:String::new(),..good.clone()},
+            Policy{key:"a\nb".into(),..good.clone()},Policy{remaining_ms:46,..good.clone()}]{
+            assert!(bad.until(sent,sent).is_none());
+        }
+    }
 
     struct Memory {
         raw: RefCell<String>,

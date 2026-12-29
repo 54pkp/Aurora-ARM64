@@ -31,6 +31,10 @@ impl NativeEndpoint {
         value
     }
 }
+#[cfg(test)]
+pub(crate) fn cursor_fixture_endpoint(generation:u32)->NativeEndpoint {
+    NativeEndpoint{id:format!("fixture-{generation}"),generation,vendor:1,product:2,epoch:"fixture".into(),gyro_source:None}
+}
 type NativeEndpointSnapshot=(ActionDeviceInstant,Vec<NativeEndpoint>);
 static NATIVE_ENDPOINTS:OnceLock<Mutex<NativeEndpointSnapshot>>=OnceLock::new();
 // Capability facts are parallel to the existing exact IMU roster, not
@@ -151,6 +155,20 @@ pub(crate) fn native_action_generation(device: &serde_json::Value) -> Option<(u3
     (endpoint.identity() == *device).then_some((generation, since))
 }
 
+/// Cursor auto-selection has no multi-seat chooser. Accept only the sole
+/// fresh native SDL generation AND its independently published shared route.
+/// A detached, anonymous, additional or reused endpoint is not a fallback.
+pub(crate) fn cursor_route_endpoint(device:u32, slot:u8, connection:u32)->Option<NativeEndpoint>{
+    if device==0 || slot>=4 || !action_input_legacy_route_is_current(device,slot,connection){return None;}
+    let endpoint={
+        let snapshot=NATIVE_ENDPOINTS.get()?.try_lock().ok()?;
+        if snapshot.0.elapsed()>ActionDeviceDuration::from_millis(250){return None;}
+        let [one]=snapshot.1.as_slice() else{return None;};
+        unique_native_endpoint(&snapshot.1,&one.id,Some(device))?.clone()
+    };
+    let (generation,_)=native_action_generation(&endpoint.identity())?;
+    (generation==device && action_input_legacy_route_is_current(device,slot,connection)).then_some(endpoint)
+}
 /// Build a persisted route identity only against the same fresh exact endpoint.
 /// The editor additionally verifies current authenticated owner/copy/document.
 pub fn scoped_native_editor_scope(owner:u64,login:u64,app:AppId,choice:&crate::BindingChoice,

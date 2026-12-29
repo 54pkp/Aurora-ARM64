@@ -99,12 +99,14 @@ struct Shared {
     heartbeat_ns:AtomicU64,
     focus:Mutex<Option<FocusReceipt>>,
     cursor_peer: OnceLock<ManagedPeer>,
+    cursor_process: OnceLock<(u32,u64)>,
+    cursor_lifetime: Arc<()>,
     cursor_query: AtomicU64,
 }
 impl Shared {
     fn new()->Self{Self{live:AtomicBool::new(true),root_generation:ROOT_REVOCATION.load(Acquire),
         started:Instant::now(),heartbeat_ns:AtomicU64::new(0),focus:Mutex::new(None),
-        cursor_peer: OnceLock::new(), cursor_query: AtomicU64::new(0)}}
+        cursor_peer: OnceLock::new(),cursor_process:OnceLock::new(),cursor_lifetime:Arc::new(()), cursor_query: AtomicU64::new(0)}}
     fn ns(&self,now:Instant)->Option<u64>{u64::try_from(now.checked_duration_since(self.started)?.as_nanos()).ok()}
     fn live(&self,now:Instant)->bool{
         let last=self.heartbeat_ns.load(Acquire);
@@ -358,6 +360,7 @@ fn run(key:Key,shared:&Arc<Shared>,incoming:mpsc::Receiver<Motion>)->io::Result<
     // Compare the exact original compositor lifetime again on the optional
     // read-only IPC path. The Wayland object remains the sole motion owner.
     let _ = shared.cursor_peer.set(peer);
+    let _ = shared.cursor_process.set((pid,candidate.scene.started));
     let conn=Connection::from_socket(socket).map_err(|_|invalid())?;
     let mut queue=conn.new_event_queue::<Wire>();
     let handle=queue.handle();
@@ -562,6 +565,52 @@ impl ForegroundProof {
         let sample = GameCursorSample { foreground: self.clone(), query, sent_at, source };
         (ManagedPeer::current().as_ref() == Some(peer) && sample.source(scope).is_some())
             .then_some(sample)
+    }
+}
+
+/// Exactly one bounded, demand-driven read off the paint thread. Losing the
+/// owning root makes the captured publication fail even if an old task wakes.
+#[derive(Default)]
+pub(crate) struct CursorSampler {
+    active:Option<(u64,u64,u32,u64)>, epoch:Arc<AtomicU64>,
+    job:Option<tokio::task::JoinHandle<()>>, next:Option<Instant>,
+}
+impl CursorSampler {
+    pub(crate) fn sync(&mut self, rt:&tokio::runtime::Runtime,
+        live:Option<((u64,u64,u32,u64),&ForegroundProof)>) {
+        let live=live.filter(|(k,proof)|proof.matches(*k) &&
+            client::ActionSetSummary::local_cursor_wanted(k.0,k.1,k.2));
+        let key=live.map(|(k,_)|k);
+        if key!=self.active{
+            if self.epoch.fetch_update(AcqRel,Acquire,|x|x.checked_add(1)).is_err(){return;}
+            self.active=key;self.next=None;client::ActionSetSummary::clear_local_cursor_sample();
+        }
+        let Some((scope,proof))=live else{return;};
+        let now=Instant::now();
+        if self.job.as_ref().is_some_and(|j|!j.is_finished()) || self.next.is_some_and(|n|now<n){return;}
+        self.next=now.checked_add(Duration::from_millis(30));
+        let active=self.epoch.clone();let epoch=active.load(Acquire);let origin=proof.clone();
+        self.job=Some(rt.spawn(async move{
+            let Some(sample)=origin.read_game_cursor(scope).await else{return;};
+            let Some(&peer)=origin.shared.cursor_process.get() else{return;};
+            if active.load(Acquire)!=epoch || !client::Client::verify_managed_launch_process(
+                scope.0,scope.1,scope.2,scope.3,peer.0,peer.1) || sample.source(scope).is_none(){return;}
+            let t=&origin.ticket.target;let target=(t.epoch,t.surface,t.seat);
+            let life=origin.shared.cursor_lifetime.clone();
+            let read=Arc::new(move||{
+                if active.load(Acquire)!=epoch{return None;}
+                let seen=sample.source(scope)?;
+                let left=sample.sent_at.checked_add(OBSERVE_DEADLINE)?.checked_duration_since(Instant::now())?;
+                Some((seen.requested_visible(),left))
+            });
+            client::ActionSetSummary::publish_local_cursor_sample(scope,peer,target,life,read);
+        }));
+    }
+}
+impl Drop for CursorSampler {
+    fn drop(&mut self){
+        let _=self.epoch.fetch_update(AcqRel,Acquire,|x|x.checked_add(1));
+        if self.active.is_some(){client::ActionSetSummary::clear_local_cursor_sample();}
     }
 }
 
