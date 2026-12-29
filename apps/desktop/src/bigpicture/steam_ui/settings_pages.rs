@@ -7052,7 +7052,7 @@ mod categories {
                     if steam_launcher { super::in_game::append_rows(bp, f, ctx, &mut rows); }
                     rows
                 },
-                APPEARANCE => notifications::appearance_rows(bp, f),
+                APPEARANCE => notifications::appearance_rows(bp, f, ctx),
                 ACCOUNT => account::account_rows(bp, f, ctx, flags, steam_launcher),
                 #[cfg(target_os = "linux")]
                 COMPATIBILITY => notifications::compatibility_rows(bp, f, ctx),
@@ -7064,7 +7064,7 @@ mod categories {
                 INTERNET => system::internet_rows(bp, f, ctx),
                 POWER => power::power_rows(bp, f, ctx),
                 SECURITY => family_pin_rows(bp, "sec-pin"),
-                KEYBOARD => notifications::keyboard_rows(bp, ctx),
+                KEYBOARD => notifications::keyboard_rows(bp, f, ctx),
                 GAME_RECORDING if steam_skin => Self::recording_steam_rows(bp, f, ctx),
                 GAME_RECORDING => Self::scoped_recording_rows(bp, f, ctx).0,
                 _ => account::general_rows(bp, f, flags),
