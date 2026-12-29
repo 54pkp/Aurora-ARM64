@@ -1277,9 +1277,16 @@ fn paint_perf_hud_with_observation(
     // measurement. Reuse the Odin background refresh; never read sysfs in a frame.
     #[cfg(all(target_os = "linux", target_arch = "aarch64", not(test)))]
     let live = (level >= PerfOverlayLevel::HorizontalBar && snapshot.pack == PackReadout::default())
-        .then(super::system::SystemStatus::latest_pack_readout).flatten();
+        .then(super::system::SystemStatus::latest_hud_pack_readout).flatten();
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64", not(test))))]
-    let live: Option<PackReadout> = None;
+    let live: Option<(PackReadout, std::time::Duration)> = None;
+    // A resident HUD must withdraw an expired numeric sample even when
+    // there is no input or a subsequent worker result. This is a one-shot
+    // repaint at the original ticket boundary, not a telemetry poll.
+    if let Some((pack, remaining)) = live.filter(|(pack, _)| *pack != PackReadout::default()) {
+        let _ = pack;
+        ctx.request_repaint_after(remaining);
+    }
     // A display-only approximate FT never feeds the L4 range/plot. Actual
     // successful-present data, if available, wins over this scalar estimate.
     let estimate = (estimate_interval && level != PerfOverlayLevel::FpsOnly)
@@ -1287,7 +1294,8 @@ fn paint_perf_hud_with_observation(
     let native = native_passive_hud_paint(ctx);
     let viewport = native.map_or_else(|| ctx.content_rect(), |scope| ctx.content_rect().intersect(scope.clip));
     let mut layout = layout_with_pack(
-        level, snapshot, live.unwrap_or(snapshot.pack), viewport, corner, locale, rates, estimate,
+        level, snapshot, live.map(|(pack, _)| pack).unwrap_or(snapshot.pack),
+        viewport, corner, locale, rates, estimate,
     )?;
     reflow_hud_rows(ctx, &mut layout, viewport, corner);
     if let Some(scope) = native {
