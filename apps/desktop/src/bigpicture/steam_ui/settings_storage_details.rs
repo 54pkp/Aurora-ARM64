@@ -911,6 +911,86 @@ impl RootSortLayout {
     }
 }
 
+pub(super) fn clear_root_capacity(ctx: &egui::Context) {
+    let id = root_capacity_id(ctx);
+    ctx.data_mut(|data| data.remove::<RootCapacity>(id));
+}
+
+// First paint uses only observed capacity and recorded current inventory.
+// Missing auxiliary categories remain unknown, not zero. No copy action or
+// sort menu is admitted from this incomplete receipt.
+pub(super) fn append_first_observed_rows(out: &mut Vec<super::Row>, ctx: &egui::Context,
+    selected: &VolumeKey, entry: &StorageEntry)
+{
+    use super::Row;
+    clear_root_capacity(ctx);
+    if selected.root != entry.path { return; }
+    let Some((free, total)) = observed_capacity(entry) else { return };
+    let values = [None, None, None, None, None, Some(free)];
+    store_root_capacity(ctx, RootCapacity {
+        volume: selected.clone(), frame: ctx.cumulative_frame_nr(), pass: ctx.cumulative_pass_nr(),
+        values, total,
+    });
+    let description = usage_labels().into_iter().zip(values).map(|(label, size)| {
+        let size = size.map(ui::bytes).unwrap_or_else(|| t!("Unknown").into());
+        format!("{label} {size}")
+    }).collect::<Vec<_>>().join(" · ");
+    out.push(Row::StorageBar { label: entry.path.display().to_string(), detail: description,
+        // The Steam root painter anchors measured free at the far end via
+        // RootCapacity; legacy fallback must not place an unknown gap as free.
+        segments: Vec::new() });
+    out.push(Row::Info { label: t!("Items").into(), value: t!("Scanning…").into() });
+    let mut games = storage_top_apps::first_volume_games(entry);
+    storage_top_apps::sort_volume_games(&mut games, storage_top_apps::RootOrder::Largest);
+    for game in games {
+        out.push(Row::Info { label: game.name,
+            value: format!("{} · {}", t!("Size on disk"), storage_top_apps::recorded_bytes_label(game.bytes)) });
+    }
+}
+
+#[test]
+fn w50_first_volume_paints_measured_free_and_passive_base_list_only() {
+    use super::Row;
+    let now = Instant::now();
+    let root = PathBuf::from("/fixture/volume");
+    let key = VolumeKey { root: root.clone(), receipt: now, mount: MountInstance {
+        canonical: root.clone(), dev: 1, inode: 2, mount: "fixture".into(),
+    }};
+    let copy = CachedCopy { app_id: 9, name: "Fixture app".into(), base_bytes: 10,
+        install_dir: root.join("steamapps/common/fixture") };
+    let entry = StorageEntry {
+        path: root.clone(), free_bytes: Some(40), summary: Default::default(),
+        breakdown: local::storage_breakdown::LibraryStorageBreakdown {
+            library: root, free_space_bytes: Some(40), ..Default::default()
+        },
+        per_game: std::collections::BTreeMap::from([(9, local::storage_breakdown::PerGameStorageBreakdown {
+            app_id: 9, shader_cache_bytes: 1000, ..Default::default()
+        })]),
+        cached_copies: vec![copy.clone(), copy], orphaned: Default::default(),
+        mount_summary: hardware_info::StorageMountSummary { total_bytes: 100,
+            available_bytes: 40, ..Default::default() },
+        verified_removable_mount: None,
+    };
+    let ctx = egui::Context::default();
+    let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut rows = Vec::new();
+        append_first_observed_rows(&mut rows, ui.ctx(), &key, &entry);
+        let capacity = root_capacity(ui.ctx(), &key).expect("first measured capacity");
+        assert_eq!(capacity.values, [None, None, None, None, None, Some(40)]);
+        assert_eq!(capacity.total, Some(100));
+        assert!(matches!(rows.first(), Some(Row::StorageBar { segments, .. }) if segments.is_empty()));
+        assert_eq!(rows.len(), 3, "one bar, pending marker and one deduplicated passive copy");
+        assert!(matches!(&rows[2], Row::Info { label, value } if label == "Fixture app"
+            && value.contains(ui::bytes(10).as_str())));
+        assert!(rows.iter().all(|r| !matches!(r, Row::Button{..} | Row::Choice{..})));
+        let mut wrong = key.clone();
+        wrong.root = PathBuf::from("/fixture/replacement");
+        append_first_observed_rows(&mut Vec::new(), ui.ctx(), &wrong, &entry);
+        assert!(root_capacity(ui.ctx(), &key).is_none(), "wrong selected root retires same-pass paint");
+    });
+    output.textures_delta.clear();
+}
+
 pub(super) fn append_observed_rows(
     out: &mut Vec<super::Row>, ctx: &egui::Context, selected: &ReadOnlyLibrarySelection,
     snapshot: VolumeSnapshot<'_>,
@@ -922,8 +1002,7 @@ pub(super) fn append_observed_rows(
     // A new projection replaces the preceding capacity witness even when
     // the selected volume is unavailable or lacks an attested mount. Do not
     // leave a same-pass bar for the previous view behind.
-    let capacity_id = root_capacity_id(ctx);
-    ctx.data_mut(|data| data.remove::<RootCapacity>(capacity_id));
+    clear_root_capacity(ctx);
     let path = selected.root();
     let entry = match observed_volume(selected, snapshot) {
         Ok(entry) => entry,

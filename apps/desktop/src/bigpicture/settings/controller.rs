@@ -118,16 +118,60 @@ fn odin_diagnostic_rows(bp: &BigPicture, devices: &client::DetectionSnapshot, ct
     rows
 }
 
+// Only the native managed Wayland path needs this additional producer proof.
+// Transport labels and pad display names are intentionally not authority.
+fn native_source_required() -> bool {
+    cfg!(all(target_os = "linux", target_arch = "aarch64"))
+        && std::env::var("AURORA_ODIN_SESSION").as_deref() == Ok("1")
+        && std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DetailSourceStamp {
+    generation: Option<u32>,
+    native: Option<client::pads::NativeEndpoint>,
+    wake: u64,
+}
+impl DetailSourceStamp {
+    // The native endpoint API is a passive current-reader observation, not a
+    // binding/edit operation. Its process epoch also detects restarted handles.
+    fn capture(pad: &client::DetectedController) -> Self {
+        if !native_source_required() {
+            return Self { generation: None, native: None, wake: 0 };
+        }
+        Self {
+            generation: client::ActionSetSummary::input_action_device_generation(&pad.id).filter(|g| *g != 0),
+            native: client::pads::native_edit_endpoint(pad),
+            wake: current_wake_epoch(),
+        }
+    }
+    fn proven(&self) -> bool { self.generation.is_some() || self.native.is_some() }
+    fn matches(&self, current: &Self, required: bool) -> bool {
+        !required || (self.proven() && self == current)
+    }
+    fn current(&self, pad: &client::DetectedController) -> bool {
+        !native_source_required() || self.matches(&Self::capture(pad), true)
+    }
+}
+
 // The controller child/back lifecycle already owns the Steam settings pane.
 // A temporary visit binds that lifecycle to one endpoint, not the first
 // controller in the current list or the desktop Controller settings page.
 #[derive(Clone, PartialEq, Eq)]
 struct DeviceDetailVisit {
     endpoint: pad_details::DetailEndpoint,
+    source: DetailSourceStamp,
     name: String,
     lost: bool,
     scope: Option<pad_details::DevicePreferenceScope>,
     nonce: u64,
+}
+
+impl DeviceDetailVisit {
+    fn resolve_current<'a>(&self, pads: &'a [client::DetectedController]) -> Option<&'a client::DetectedController> {
+        let pad = self.endpoint.resolve(pads)?;
+        (!self.lost && self.source.current(pad)).then_some(pad)
+    }
 }
 
 fn preference_scope(f: &Frame) -> Option<pad_details::DevicePreferenceScope> {
@@ -149,6 +193,14 @@ fn device_detail_visit(ctx: &egui::Context) -> Option<DeviceDetailVisit> {
     ctx.data(|data| data.get_temp(device_detail_visit_id()))
 }
 
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn device_pulse_visit_id() -> Id { Id::unique("bp-controller-device-pulse-visit") }
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn pulse_belongs_to_visit(presented: Option<u64>, visit: Option<u64>) -> bool {
+    presented.is_some() && presented == visit
+}
+
 // Separate the direct Details host from the ordinary Tests panel.  A visible
 // row key is a focus target, not permission to substitute another connection.
 #[derive(Clone, PartialEq, Eq)]
@@ -159,24 +211,30 @@ pub(super) struct DeviceDetailTestVisit {
 
 impl DeviceDetailTestVisit {
     pub(super) fn matches_host(&self, bp: &BigPicture, ctx: &egui::Context) -> bool {
+        let matches_device = |hub: &ControllerHub| hub.pane == HubPane::Details
+            && hub.device.as_ref().is_some_and(|device| device.row_key() == self.owner.endpoint.card_key());
+        let direct = bp.settings.controller_calibration_parent.is_none()
+            && bp.settings.controller_hub.as_ref().is_some_and(matches_device);
+        let selected = (native_source_required() || cfg!(test))
+            && bp.settings.controller_calibration_parent.as_ref().is_some_and(|parent|
+                parent.panel == ControllerPanel::Tests && parent.return_hub.as_ref().is_some_and(matches_device));
         controller_calibration_scope(bp)
             && !bp.is_surface_pin_restricted(crate::bigpicture::system::family_pin::RestrictedSurface::Settings)
-            && bp.settings.controller_calibration_parent.is_none()
             && bp.settings.gap18_advanced_parent.is_none()
             && !self.owner.lost
             && device_detail_visit(ctx).as_ref() == Some(&self.owner)
-            && bp.settings.controller_hub.as_ref().filter(|hub| hub.pane == HubPane::Details)
-                .and_then(|hub| hub.device.as_ref())
-                .is_some_and(|device| device.row_key() == self.owner.endpoint.card_key())
+            && (direct || selected)
     }
 
     pub(super) fn matches_generation(&self, id: &str, generation: impl FnOnce(&str) -> Option<u32>) -> bool {
-        self.generation.is_none_or(|expected| generation(id) == Some(expected))
+        (!native_source_required() || (self.owner.source.wake == current_wake_epoch()
+            && self.generation.is_some()))
+            && self.generation.is_none_or(|expected| generation(id) == Some(expected))
     }
 
     pub(super) fn resolve<'a>(&self, pads: &'a [client::DetectedController],
                               generation: impl FnOnce(&str) -> Option<u32>) -> Option<&'a client::DetectedController> {
-        let pad = self.owner.endpoint.resolve(pads)?;
+        let pad = self.owner.resolve_current(pads)?;
         self.matches_generation(&pad.id, generation).then_some(pad)
     }
 
@@ -189,7 +247,14 @@ impl DeviceDetailTestVisit {
             if let Some(device) = bp.settings.controller_hub.as_mut().and_then(|hub| hub.device.as_mut()) {
                 device.retire();
             }
-            focus_device_detail(bp, DEVICE_BACK, Some(0));
+            if let Some(device) = bp.settings.controller_calibration_parent.as_mut()
+                .and_then(|parent| parent.return_hub.as_mut()).and_then(|hub| hub.device.as_mut()) {
+                device.retire();
+            }
+            let back = if current_controller_panel(bp) == Some(ControllerPanel::Tests) {
+                CONTROLLER_CALIBRATION_BACK
+            } else { DEVICE_BACK };
+            focus_device_detail(bp, back, Some(0));
         } else {
             focus_device_detail(bp, &self.owner.endpoint.input_key(), None);
         }
@@ -204,7 +269,7 @@ fn focus_device_detail(bp: &mut BigPicture, key: &str, index: Option<usize>) {
 }
 
 fn detail_return_key(visit: &DeviceDetailVisit, pads: &[client::DetectedController]) -> String {
-    if !visit.lost && visit.endpoint.resolve(pads).is_some() {
+    if visit.resolve_current(pads).is_some() {
         visit.endpoint.card_key()
     } else {
         "ctrl-refresh".into()
@@ -288,7 +353,7 @@ fn restore_live_device_anchor(bp: &mut BigPicture, anchor: &mut DeviceReturnAnch
 }
 
 fn open_device_detail(bp: &mut BigPicture, ctx: &egui::Context, endpoint: &pad_details::DetailEndpoint,
-    scope: Option<pad_details::DevicePreferenceScope>) {
+    source: &DetailSourceStamp, scope: Option<pad_details::DevicePreferenceScope>) {
     if !controller_calibration_scope(bp) || bp.settings.gap18_advanced_parent.is_some()
         || bp.settings.controller_calibration_parent.is_some() || bp.settings.controller_hub.is_some()
         || bp.settings.input_test.is_some()
@@ -296,9 +361,9 @@ fn open_device_detail(bp: &mut BigPicture, ctx: &egui::Context, endpoint: &pad_d
         return;
     }
     let snapshot = client::poll_controllers();
-    let Some(pad) = endpoint.resolve(&snapshot.controllers) else {
+    let Some(pad) = endpoint.resolve(&snapshot.controllers).filter(|pad| source.current(pad)) else {
         bp.settings.controller_cache = None;
-        focus_device_detail(bp, "ctrl-refresh", None);
+        focus_device_detail(bp, if native_source_required() { gap18_inventory::ADD } else { "ctrl-refresh" }, None);
         ctx.request_repaint();
         return;
     };
@@ -307,12 +372,20 @@ fn open_device_detail(bp: &mut BigPicture, ctx: &egui::Context, endpoint: &pad_d
         remember_device_return(bp, ctx, &snapshot.controllers);
         let visit = DeviceDetailVisit {
             endpoint: endpoint.clone(),
+            source: source.clone(),
             name: pad_details::controller_label(pad),
             lost: false,
             scope,
             nonce: next_device_visit(),
         };
         pad_details::reconcile_device_preferences(ctx, scope, &snapshot.controllers);
+        if native_source_required() {
+            // The probe tally identifies the descriptor, not its new visit.
+            // Retire old UI feedback before another same-ID reader opens.
+            pad_test::ProbeAddress::reconcile(ctx, &[]);
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            ctx.data_mut(|data| data.remove::<u64>(device_pulse_visit_id()));
+        }
         ctx.data_mut(|data| {
             data.remove::<AliasDraft>(alias_draft_id());
             data.insert_temp(device_detail_visit_id(), visit);
@@ -328,7 +401,7 @@ fn device_detail_is_live(bp: &BigPicture, ctx: &egui::Context, owner: &DeviceDet
     on_detail && !owner.lost && controller_calibration_scope(bp)
         && bp.settings.input_test.is_none()
         && device_detail_visit(ctx).as_ref() == Some(owner)
-        && owner.endpoint.resolve(&client::poll_controllers().controllers).is_some()
+        && owner.resolve_current(&client::poll_controllers().controllers).is_some()
 }
 
 fn endpoint_detail_rows(bp: &mut BigPicture, ctx: &egui::Context, mut visit: DeviceDetailVisit) -> Vec<Row> {
@@ -337,7 +410,7 @@ fn endpoint_detail_rows(bp: &mut BigPicture, ctx: &egui::Context, mut visit: Dev
     let snapshot = client::poll_controllers();
     let mut rows = vec![panel_button(CONTROLLER_CALIBRATION_BACK, icons::CARET_LEFT,
         t!("Back to Controller"), Act::BackControllerCalibration)];
-    if let Some(pad) = (!visit.lost).then(|| visit.endpoint.resolve(&snapshot.controllers)).flatten() {
+    if let Some(pad) = visit.resolve_current(&snapshot.controllers) {
         rows.splice(..0, pad_details::detail_readout(pad));
         pad_test::ProbeAddress::reconcile(ctx, &snapshot.controllers);
         rows.extend(device_calibration_preference_rows(&visit, pad, &snapshot.controllers, &client::controller_settings()));
@@ -403,7 +476,7 @@ pub(super) fn controller_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Co
         {
             let snapshot = client::poll_controllers();
             let valid = device_detail_visit(ctx).is_none_or(|visit| !visit.lost
-                && visit.scope == preference_scope(f) && visit.endpoint.resolve(&snapshot.controllers).is_some());
+                && visit.scope == preference_scope(f) && visit.resolve_current(&snapshot.controllers).is_some());
             restore_live_device_anchor(bp, &mut anchor, &snapshot.controllers, valid,
                 client::ActionSetSummary::input_action_device_generation);
             bp.settings.controller_cache = Some((Instant::now(), snapshot.clone()));
@@ -670,8 +743,11 @@ fn controller_root_rows(bp: &mut BigPicture, ctx: &egui::Context, steam_skin: bo
         if steam_skin && controller_calibration_scope(bp) {
             let label = format!("#{} · {}", index + 1, pad_details::controller_label(pad));
             device_cards.push(match pad_details::DetailEndpoint::select(&devices.controllers, pad) {
-                Some(endpoint) => panel_button(&endpoint.card_key(), icons::CONTROLLER, &label,
-                    act(move |bp, f, ctx| open_device_detail(bp, ctx, &endpoint, preference_scope(f)))),
+                Some(endpoint) => {
+                    let source = DetailSourceStamp::capture(pad);
+                    panel_button(&endpoint.card_key(), icons::CONTROLLER, &label,
+                        act(move |bp, f, ctx| open_device_detail(bp, ctx, &endpoint, &source, preference_scope(f))))
+                },
                 None => Row::Info {
                     label,
                     value: if pad_details::indexed_detail_backend(pad) {
@@ -812,8 +888,12 @@ fn personalized_inventory_card(ctx: &egui::Context, pad: &client::DetectedContro
         if other.id == pad.id { ordinal = same_count; }
     }
     let label = if same_count > 1 { format!("#{ordinal} · {label}") } else { label };
+    let source = DetailSourceStamp::capture(pad);
+    if native_source_required() && !source.proven() {
+        return Row::Info { label, value: t!("Input unavailable").into() };
+    }
     panel_button(&instance.row_key(), icons::CONTROLLER, &label, act(move |bp, f, ctx| {
-        open_device_detail(bp, ctx, &endpoint, preference_scope(f));
+        open_device_detail(bp, ctx, &endpoint, &source, preference_scope(f));
     }))
 }
 
@@ -822,7 +902,7 @@ fn alias_authorized(bp: &BigPicture, f: &Frame, ctx: &egui::Context, visit: &Dev
     let scope = preference_scope(f)?;
     if visit.scope != Some(scope) || !device_detail_is_live(bp, ctx, visit) { return None; }
     let live = client::poll_controllers();
-    let pad = visit.endpoint.resolve(&live.controllers)?;
+    let pad = visit.resolve_current(&live.controllers)?;
     pad_details::reconcile_device_preferences(ctx, Some(scope), &live.controllers);
     (pad_details::scoped_preference_target(ctx, pad, &live.controllers).as_ref() == Some(target)).then_some(scope)
 }
@@ -1017,7 +1097,8 @@ pub(super) fn detail_test_fixture(
     let instance = pad_details::ControllerInstance::current(&snapshot.controllers, pad).unwrap();
     assert!(begin_device_details(bp, instance, snapshot));
     let owner = DeviceDetailVisit {
-        endpoint, name: pad_details::controller_label(pad), lost: false, scope: None, nonce: next_device_visit(),
+        endpoint, source: DetailSourceStamp { generation, native: None, wake: current_wake_epoch() },
+        name: pad_details::controller_label(pad), lost: false, scope: None, nonce: next_device_visit(),
     };
     ctx.data_mut(|data| data.insert_temp(device_detail_visit_id(), owner.clone()));
     let visit = DeviceDetailTestVisit { owner, generation };
@@ -1090,8 +1171,8 @@ fn device_detail_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -
     let pad = &snapshot.controllers[index];
     let cfg = client::controller_settings();
     let mut visit = device_detail_visit(ctx);
-    let observed = visit.as_ref().is_none_or(|owner| !owner.lost && owner.scope == scope
-        && owner.endpoint.resolve(&snapshot.controllers).is_some());
+    let observed = visit.as_ref().map_or(!native_source_required(), |owner| owner.scope == scope
+        && owner.resolve_current(&snapshot.controllers).is_some_and(|resolved| std::ptr::eq(resolved, pad)));
     if !observe_device_return(ctx, &snapshot.controllers, observed) {
         if let Some(device) = bp.settings.controller_hub.as_mut().and_then(|hub| hub.device.as_mut()) {
             device.retire();
@@ -1149,7 +1230,7 @@ fn device_detail_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -
                 let pad = &live.controllers[index];
                 let permitted = if let Some(owner) = owner.as_ref() {
                     if owner.scope != preference_scope(f) || !device_detail_is_live(bp, ctx, owner)
-                        || !owner.endpoint.resolve(&live.controllers).is_some_and(|endpoint| std::ptr::eq(endpoint, pad))
+                        || !owner.resolve_current(&live.controllers).is_some_and(|endpoint| std::ptr::eq(endpoint, pad))
                     { return; }
                     pad_details::reconcile_device_preferences(ctx, owner.scope, &live.controllers);
                     pad_details::scoped_preference_target(ctx, pad, &live.controllers)
@@ -1158,11 +1239,29 @@ fn device_detail_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -
                     device_detail_visit(ctx).is_none()
                 };
                 if pad.has_rumble && permitted && client::controller_settings().calibration.rumble_enabled {
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    let before = client::pads::diagnostic_pulse_feedback(&pad.id);
                     address.request(ctx);
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    if native_source_required() {
+                        // The backend status API is ID keyed. Only accept a
+                        // fresh Requested transition from this admitted visit,
+                        // never the previous reader's cached receipt.
+                        use client::pads::haptics::PulseFeedback;
+                        if before != Some(PulseFeedback::Requested)
+                            && client::pads::diagnostic_pulse_feedback(&pad.id) == Some(PulseFeedback::Requested)
+                            && let Some(owner) = owner.as_ref()
+                        {
+                            ctx.data_mut(|data| data.insert_temp(device_pulse_visit_id(), owner.nonce));
+                        }
+                    }
                 }
             })));
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        if let Some(result) = client::pads::diagnostic_pulse_feedback(&pad.id) {
+        if (!native_source_required() || pulse_belongs_to_visit(
+            ctx.data(|data| data.get_temp::<u64>(device_pulse_visit_id())), visit.as_ref().map(|owner| owner.nonce)))
+            && let Some(result) = client::pads::diagnostic_pulse_feedback(&pad.id)
+        {
             use client::pads::haptics::PulseFeedback;
             rows.push(Row::Info {
                 label: t!("Vibration test").into(),
@@ -1188,17 +1287,21 @@ fn device_detail_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -
         rows.extend(device_calibration_preference_rows(owner, pad, &snapshot.controllers, &cfg));
         let input = owner.endpoint.input_key();
         if controller_calibration_scope(bp)
-            && owner.endpoint.resolve(&snapshot.controllers).is_some_and(|resolved| std::ptr::eq(resolved, pad)) {
+            && owner.resolve_current(&snapshot.controllers).is_some_and(|resolved| std::ptr::eq(resolved, pad))
+            && (!native_source_required() || owner.source.generation.is_some()) {
             let owner = owner.clone();
             let request = pad_test::TestRequest::for_detail(pad, DeviceDetailTestVisit {
                 owner: owner.clone(),
-                generation: client::ActionSetSummary::input_action_device_generation(&pad.id),
+                generation: if native_source_required() { owner.source.generation }
+                    else { client::ActionSetSummary::input_action_device_generation(&pad.id) },
             });
             rows.push(panel_button(&input, icons::CONTROLLER, t!("Test Device Inputs"), act(move |bp, f, ctx| {
                 if owner.scope == preference_scope(f) {
                     pad_test::activate(bp, request, ctx, f.app.prefs.bigpicture_swap_ab, f.app._rt.handle());
                 }
             })));
+        } else if native_source_required() {
+            rows.push(Row::Info { label: t!("Test Device Inputs").into(), value: t!("Input unavailable").into() });
         }
     }
     rows.push(panel_button(DEVICE_CALIBRATION, icons::CONTROLLER, controller_calibration_title(),
@@ -1220,7 +1323,7 @@ fn device_detail_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -
                 };
                 if let Some(owner) = visit.as_ref() {
                     if owner.scope != preference_scope(f) || !device_detail_is_live(bp, ctx, owner)
-                        || !owner.endpoint.resolve(&live.controllers)
+                        || !owner.resolve_current(&live.controllers)
                             .is_some_and(|endpoint| std::ptr::eq(endpoint, &live.controllers[index])) { return; }
                 } else if device_detail_visit(ctx).is_some() { return; }
                 open_device_calibration(bp);
@@ -1257,7 +1360,7 @@ fn live_calibration_target(bp: &BigPicture, f: &Frame, ctx: &egui::Context,
     if owner.scope.is_none() || owner.scope != preference_scope(f)
         || !device_detail_is_live(bp,ctx,owner) { return false; }
     let live = client::poll_controllers();
-    owner.endpoint.resolve(&live.controllers).and_then(|pad|
+    owner.resolve_current(&live.controllers).and_then(|pad|
         unique_calibration_target(pad, &live.controllers, current_wake_epoch(), client::ActionSetSummary::input_action_device_generation))
         .as_ref() == Some(target)
 }
@@ -1541,7 +1644,7 @@ pub(super) fn controller_panel_rows(bp: &mut BigPicture, ctx: &egui::Context, pa
             if let Some(device) = selected {
                 let mut owner = device_detail_visit(ctx);
                 let observed = device.observe(&devices.controllers).is_some()
-                    && owner.as_ref().is_none_or(|visit| !visit.lost && visit.endpoint.resolve(&devices.controllers).is_some());
+                    && owner.as_ref().map_or(!native_source_required(), |visit| visit.resolve_current(&devices.controllers).is_some());
                 let valid = observe_device_return(ctx, &devices.controllers, observed);
                 if !valid {
                     device.retire();
@@ -1553,8 +1656,26 @@ pub(super) fn controller_panel_rows(bp: &mut BigPicture, ctx: &egui::Context, pa
                 let key = valid.then(|| device.input_key());
                 // Build the exact real input actions from the entire roster;
                 // reducing the roster first would hide ambiguity/capabilities.
-                let tests = key.map(|key| selected_calibration_inputs(pad_test::device_rows(
+                let mut tests = key.map(|key| selected_calibration_inputs(pad_test::device_rows(
                     bp, &devices, pad_test::TestOrigin::CalibrationReadOnly), &key)).unwrap_or_default();
+                if native_source_required() {
+                    // Give the existing reader the original Details visit so
+                    // it never uses the generic composite substitution path.
+                    let exact = owner.as_ref().and_then(|visit| {
+                        let generation = visit.source.generation?;
+                        let pad = visit.resolve_current(&devices.controllers)?;
+                        Some((pad, DeviceDetailTestVisit { owner: visit.clone(), generation: Some(generation) }))
+                    });
+                    tests = match exact {
+                        Some((pad, visit)) => tests.into_iter().map(|row| match row {
+                            Row::Button { key, icon, label, danger, checked, .. } =>
+                                Row::Button { key, icon, label, danger, checked,
+                                    act: Act::TestController(pad_test::TestRequest::for_detail(pad, visit.clone())) },
+                            other => other,
+                        }).collect(),
+                        None => Vec::new(),
+                    };
+                }
                 ctx.request_repaint_after(std::time::Duration::from_millis(250));
                 return calibration_rows_with_inputs(tests);
             }
@@ -1975,6 +2096,43 @@ mod ui_w06_settings_controller {
     }
 
     #[test]
+    fn w50_native_detail_source_requires_the_painted_generation_and_wake() {
+        let stamp = |generation, wake| DetailSourceStamp { generation, native: None, wake };
+        let first = stamp(Some(7), 11);
+        assert!(first.matches(&stamp(Some(7), 11), true));
+        assert!(!first.matches(&stamp(Some(8), 11), true)); // same ID/model, new connection
+        assert!(!first.matches(&stamp(Some(7), 12), true)); // new wake
+        assert!(!first.matches(&stamp(None, 11), true)); // producer no longer knows
+        assert!(!stamp(None, 11).matches(&stamp(None, 11), true));
+        assert!(!stamp(None, 11).matches(&first, true)); // do not adopt later generation
+        assert!(first.matches(&stamp(Some(8), 12), false)); // native-only change
+        assert!(!pulse_belongs_to_visit(Some(10), Some(11)));
+        assert!(!pulse_belongs_to_visit(None, None));
+        assert!(pulse_belongs_to_visit(Some(11), Some(11)));
+    }
+
+    #[test]
+    fn w50_selected_calibration_reader_keeps_detail_host_and_retires_back_to_safe_row() {
+        let ctx = egui::Context::default();
+        let mut bp = fixture_page();
+        let snapshot = client::DetectionSnapshot { controllers: vec![fixture_pad("a"), fixture_pad("b")],
+            ..Default::default() };
+        bp.settings.controller_cache = Some((Instant::now(), snapshot.clone()));
+        let (_, visit) = detail_test_fixture(&mut bp, &ctx, &snapshot, &snapshot.controllers[1], Some(17));
+        assert!(visit.matches_host(&bp, &ctx));
+        assert!(open_device_calibration(&mut bp));
+        assert!(visit.matches_host(&bp, &ctx), "selected reader retains the exact Details visit");
+        visit.restore_focus(&mut bp, &ctx, false);
+        assert_eq!(bp.focus.current, Some(controller_calibration_row_id(&visit.owner.endpoint.input_key())));
+        visit.restore_focus(&mut bp, &ctx, true);
+        assert_eq!(bp.focus.current, Some(controller_calibration_row_id(CONTROLLER_CALIBRATION_BACK)));
+        assert!(!visit.matches_host(&bp, &ctx), "lost visit may not re-arm after a matching ID returns");
+        assert!(close_controller_calibration(&mut bp));
+        apply_controller_calibration_transition(&mut bp);
+        assert_eq!(bp.focus.current, Some(controller_calibration_row_id(gap18_inventory::ADD)));
+    }
+
+    #[test]
     fn ui_w13_details_calibration_back_targets_instance_not_same_name_or_old_index() {
         let mut bp = fixture_page();
         let mut snapshot = client::DetectionSnapshot::default();
@@ -2114,6 +2272,7 @@ mod ui_w06_settings_controller {
         };
         let mut visit = DeviceDetailVisit {
             endpoint: pad_details::DetailEndpoint::select(std::slice::from_ref(&pad), &pad).unwrap(),
+            source: DetailSourceStamp { generation: None, native: None, wake: current_wake_epoch() },
             name: pad.name.clone(),
             lost: false,
             scope: None,
