@@ -1127,35 +1127,149 @@ pub(crate) fn plan_post_wake_refresh_reassert(
     (live != Some(expected)).then_some(expected)
 }
 
-/// Parse `pactl list short sink-inputs` output (`<id>\t<sink_id>\t...`) and return
-/// sink-input IDs that are not routed to `default_sink_id` (or all active inputs when
-/// `default_sink_id` is unknown) so post-wake recovery can re-route orphaned streams.
+/// A complete short-list observation, not a preference for the default sink.
+/// If any inventory row is malformed, absence from that list is not proof.
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-pub(crate) fn parse_pactl_sink_inputs_to_recover(
-    default_sink_id: Option<u32>,
-    pactl_short_list: &str,
-) -> Vec<u32> {
-    let mut out = Vec::new();
-    for line in pactl_short_list.lines() {
-        let mut cols = line.split_whitespace();
-        let Some(id) = cols.next().and_then(|s| s.parse::<u32>().ok()) else {
-            continue;
-        };
-        let sink_id = cols.next().and_then(|s| s.parse::<u32>().ok());
-        let needs_move = match (default_sink_id, sink_id) {
-            (Some(def), Some(cur)) => cur != def,
-            _ => true,
-        };
-        if needs_move {
-            out.push(id);
-        }
-    }
-    out
+#[derive(Debug, PartialEq, Eq)]
+struct PactlAudioSnapshot {
+    default_id: u32,
+    default_name: String,
+    sinks: std::collections::BTreeMap<u32, String>,
+    inputs: std::collections::BTreeMap<u32, PactlSinkInput>,
 }
 
-/// Best-effort post-wake PipeWire / PulseAudio sink unsuspend & orphaned sink-input
-/// re-routing (`pactl suspend-sink @DEFAULT_SINK@ 0` + `move-sink-input`).
-/// Pure argv commands, zero shell interpolation, zero DPMS toggles.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Debug, PartialEq, Eq)]
+struct PactlSinkInput {
+    sink_id: u32,
+    client_id: Option<u32>,
+    driver: String,
+    sample_spec: String,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn pactl_short_index(value: &str) -> Option<u32> {
+    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    // PA_INVALID_INDEX cannot identify an original device or a client.
+    value.parse::<u32>().ok().filter(|&id| id != u32::MAX)
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn pactl_short_columns(line: &str) -> Option<[&str; 5]> {
+    // The short-form lists have five tab-separated fields; the sample spec
+    // itself includes spaces. Truncated/ambiguous rows cannot certify absence.
+    let mut parts = line.split('\t');
+    let cols = [parts.next()?, parts.next()?, parts.next()?, parts.next()?, parts.next()?];
+    (parts.next().is_none()
+        && cols.iter().all(|p| !p.trim().is_empty() && !p.chars().any(char::is_control)))
+        .then_some(cols)
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn pactl_default_name(text: &str) -> Option<&str> {
+    let mut lines = text.lines();
+    let name = lines.next()?;
+    (!name.is_empty() && lines.next().is_none()
+        && !name.chars().any(|c| c.is_control() || c.is_whitespace())).then_some(name)
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn parse_pactl_audio_snapshot(
+    default_sink: Option<&str>,
+    sinks_short: &str,
+    inputs_short: &str,
+) -> Option<PactlAudioSnapshot> {
+    let default_name = pactl_default_name(default_sink?)?;
+    let mut sinks = std::collections::BTreeMap::new();
+    let mut names = std::collections::BTreeSet::new();
+    for line in sinks_short.lines() {
+        let [id, name, _driver, _sample_spec, state] = pactl_short_columns(line)?;
+        let id = pactl_short_index(id)?;
+        // A suspended sink is still a present route. Do not call it lost.
+        if !matches!(state, "RUNNING" | "IDLE" | "SUSPENDED")
+            || name.chars().any(char::is_whitespace)
+            || !names.insert(name)
+            || sinks.insert(id, name.to_owned()).is_some()
+        {
+            return None;
+        }
+    }
+    let default_id = sinks.iter().find_map(|(&id, name)| (name == default_name).then_some(id))?;
+
+    let mut inputs = std::collections::BTreeMap::new();
+    for line in inputs_short.lines() {
+        let [id, sink, client, driver, sample_spec] = pactl_short_columns(line)?;
+        // Internal streams may have no client. That is not a corrupt
+        // inventory, but it gives no stable owner witness for a move.
+        let client_id = if matches!(client, "-" | "4294967295") {
+            None
+        } else {
+            Some(pactl_short_index(client)?)
+        };
+        let input = PactlSinkInput {
+            sink_id: pactl_short_index(sink)?,
+            client_id,
+            driver: driver.to_owned(),
+            sample_spec: sample_spec.to_owned(),
+        };
+        if inputs.insert(pactl_short_index(id)?, input).is_some() {
+            return None;
+        }
+    }
+    Some(PactlAudioSnapshot { default_id, default_name: default_name.to_owned(), sinks, inputs })
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl PactlAudioSnapshot {
+    fn has_orphan(&self, input_id: u32) -> bool {
+        self.inputs.get(&input_id).is_some_and(|input| {
+            input.client_id.is_some() && !self.sinks.contains_key(&input.sink_id)
+        })
+    }
+}
+
+/// Double-confirm the same input/route and the same present default target.
+/// An intentional non-default route is never an orphan merely because it
+/// differs from the default. A changed route or client is a new observation,
+/// not permission to move the successor stream.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn confirm_pactl_orphan_move(
+    before: &PactlAudioSnapshot,
+    fresh: &PactlAudioSnapshot,
+    input_id: u32,
+) -> Option<u32> {
+    (before.default_id == fresh.default_id
+        && before.default_name == fresh.default_name
+        && before.has_orphan(input_id)
+        && fresh.has_orphan(input_id)
+        && before.inputs.get(&input_id) == fresh.inputs.get(&input_id))
+        .then_some(fresh.default_id)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn observe_pactl_audio() -> Option<PactlAudioSnapshot> {
+    fn read(args: &[&str]) -> Option<String> {
+        std::process::Command::new("pactl")
+            .args(args)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+    }
+    let default = read(&["get-default-sink"])?;
+    let inputs = read(&["list", "short", "sink-inputs"])?;
+    let sinks = read(&["list", "short", "sinks"])?;
+    // The default must also survive the observation itself.
+    if pactl_default_name(&read(&["get-default-sink"])?)? != pactl_default_name(&default)? {
+        return None;
+    }
+    parse_pactl_audio_snapshot(Some(&default), &sinks, &inputs)
+}
+
+/// Best-effort post-wake PipeWire / PulseAudio default sink unsuspend plus
+/// strictly proven orphan recovery. Pure argv, no shell/DPMS.
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn reconcile_pipewire_audio_post_wake_linux() -> usize {
     use std::process::Command;
@@ -1164,45 +1278,24 @@ fn reconcile_pipewire_audio_post_wake_linux() -> usize {
         .args(["suspend-sink", "@DEFAULT_SINK@", "0"])
         .status();
 
-    let default_sink_name = Command::new("pactl")
-        .args(["get-default-sink"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .and_then(|o| String::from_utf8(o.stdout).ok())
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty() && !s.chars().any(char::is_control));
-
-    let default_sink_id = default_sink_name.as_deref().and_then(|name| {
-        let out = Command::new("pactl")
-            .args(["list", "short", "sinks"])
-            .output()
-            .ok()
-            .filter(|o| o.status.success())?;
-        let text = String::from_utf8(out.stdout).ok()?;
-        text.lines().find_map(|line| {
-            let mut cols = line.split_whitespace();
-            let id = cols.next()?.parse::<u32>().ok()?;
-            let sink_name = cols.next()?;
-            (sink_name == name).then_some(id)
-        })
-    });
-
-    let Some(inputs_out) = Command::new("pactl")
-        .args(["list", "short", "sink-inputs"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .and_then(|o| String::from_utf8(o.stdout).ok())
-    else {
+    let Some(before) = observe_pactl_audio() else {
         return 0;
     };
-
-    let target_sink = default_sink_name.as_deref().unwrap_or("@DEFAULT_SINK@");
     let mut moved = 0usize;
-    for input_id in parse_pactl_sink_inputs_to_recover(default_sink_id, &inputs_out) {
+    for &input_id in before.inputs.keys() {
+        if !before.has_orphan(input_id) {
+            continue;
+        }
+        // Re-read all evidence for each candidate immediately before the
+        // move, rather than applying one stale batch of decisions.
+        let Some(fresh) = observe_pactl_audio() else {
+            break;
+        };
+        let Some(target_id) = confirm_pactl_orphan_move(&before, &fresh, input_id) else {
+            continue;
+        };
         if Command::new("pactl")
-            .args(["move-sink-input", &input_id.to_string(), target_sink])
+            .args(["move-sink-input", &input_id.to_string(), &target_id.to_string()])
             .status()
             .is_ok_and(|s| s.success())
         {
@@ -3071,10 +3164,80 @@ mod tests {
             plan_post_wake_refresh_reassert(OdinRefreshRate::Hz60, None),
             Some(OdinRefreshRate::Hz60)
         );
+    }
 
-        // PipeWire post-wake orphaned sink-input parser.
-        let sample = "42\t55\t12\tPipeWire\tfloat32le 2ch 48000Hz\n43\t99\t13\tPipeWire\tfloat32le 2ch 48000Hz\n";
-        assert_eq!(parse_pactl_sink_inputs_to_recover(Some(55), sample), vec![43]);
-        assert_eq!(parse_pactl_sink_inputs_to_recover(None, sample), vec![42, 43]);
+    const AUDIO_SPEAKERS: &str = "55\tspeakers\tPipeWire\tfloat32le 2ch 48000Hz\tRUNNING\n";
+    const AUDIO_HEADSET: &str = "99\theadset\tPipeWire\tfloat32le 2ch 48000Hz\tSUSPENDED\n";
+    const AUDIO_INPUTS: &str = "42\t55\t12\tPipeWire\tfloat32le 2ch 48000Hz\n43\t99\t13\tPipeWire\tfloat32le 2ch 48000Hz\n";
+
+    fn audio_snapshot(sinks: &str, inputs: &str) -> PactlAudioSnapshot {
+        parse_pactl_audio_snapshot(Some("speakers\n"), sinks, inputs).unwrap()
+    }
+
+    #[test]
+    fn w52_resume_audio_preserves_valid_dual_routes_and_requires_two_proofs_of_loss() {
+        let both = [AUDIO_SPEAKERS, AUDIO_HEADSET].concat();
+        let dual = audio_snapshot(&both, AUDIO_INPUTS);
+        let orphan = audio_snapshot(AUDIO_SPEAKERS, AUDIO_INPUTS);
+        // Intentional headset routing remains valid even if its sink sleeps.
+        for input in [42, 43] {
+            assert_eq!(confirm_pactl_orphan_move(&dual, &dual, input), None);
+            assert_eq!(confirm_pactl_orphan_move(&dual, &orphan, input), None);
+            assert_eq!(confirm_pactl_orphan_move(&orphan, &dual, input), None);
+        }
+        assert_eq!(confirm_pactl_orphan_move(&orphan, &orphan, 42), None);
+        assert_eq!(confirm_pactl_orphan_move(&orphan, &orphan, 43), Some(55));
+    }
+
+    #[test]
+    fn w52_resume_audio_rechecks_input_route_client_and_default_target() {
+        let before = audio_snapshot(AUDIO_SPEAKERS, AUDIO_INPUTS);
+        for input in [
+            "43\t55\t13\tPipeWire\tfloat32le 2ch 48000Hz\n", // user picked default
+            "43\t98\t13\tPipeWire\tfloat32le 2ch 48000Hz\n", // different lost device
+            "43\t99\t14\tPipeWire\tfloat32le 2ch 48000Hz\n", // recycled input/client
+            "43\t99\t13\tPipeWire\ts16le 2ch 48000Hz\n",    // changed input
+            "43\t99\t-\tPipeWire\tfloat32le 2ch 48000Hz\n",  // unknown client
+            "",                                            // stream ended
+        ] {
+            let fresh = audio_snapshot(AUDIO_SPEAKERS, input);
+            assert_eq!(confirm_pactl_orphan_move(&before, &fresh, 43), None);
+        }
+        let recreated = audio_snapshot(
+            "56\tspeakers\tPipeWire\tfloat32le 2ch 48000Hz\tRUNNING\n", AUDIO_INPUTS);
+        let changed = parse_pactl_audio_snapshot(
+            Some("headset"), "55\theadset\tPipeWire\tfloat32le 2ch 48000Hz\tIDLE\n",
+            AUDIO_INPUTS).unwrap();
+        assert_eq!(confirm_pactl_orphan_move(&before, &recreated, 43), None);
+        assert_eq!(confirm_pactl_orphan_move(&before, &changed, 43), None);
+    }
+
+    #[test]
+    fn w52_resume_audio_unknown_default_and_corrupt_lists_never_certify_absence() {
+        for default in [None, Some(""), Some("missing"), Some("speakers\nheadset"),
+            Some(" speakers "), Some("speakers\n\n")] {
+            assert!(parse_pactl_audio_snapshot(default, AUDIO_SPEAKERS, AUDIO_INPUTS).is_none());
+        }
+        for invalid in [
+            format!("{AUDIO_SPEAKERS}broken\n"),
+            format!("{AUDIO_SPEAKERS}99\theadset\tPipeWire\n"),
+            format!("{AUDIO_SPEAKERS}99\tspeakers\tPipeWire\tfloat32le 2ch 48000Hz\tIDLE\n"),
+            format!("{AUDIO_SPEAKERS}55\theadset\tPipeWire\tfloat32le 2ch 48000Hz\tIDLE\n"),
+        ] {
+            assert!(parse_pactl_audio_snapshot(Some("speakers"), &invalid, AUDIO_INPUTS).is_none());
+        }
+        for invalid in [
+            format!("{AUDIO_INPUTS}44\tbroken\t13\tPipeWire\tfloat32le 2ch 48000Hz\n"),
+            format!("{AUDIO_INPUTS}43\t99\t13\tPipeWire\tfloat32le 2ch 48000Hz\n"),
+            "43\t4294967295\t13\tPipeWire\tfloat32le 2ch 48000Hz\n".into(),
+            "43\t99\n".into(),
+        ] {
+            assert!(parse_pactl_audio_snapshot(Some("speakers"), AUDIO_SPEAKERS, &invalid).is_none());
+        }
+        for client in ["-", "4294967295"] {
+            let input = format!("43\t99\t{client}\tPipeWire\tfloat32le 2ch 48000Hz\n");
+            let unknown_client = audio_snapshot(AUDIO_SPEAKERS, &input);
+            assert_eq!(confirm_pactl_orphan_move(&unknown_client, &unknown_client, 43), None);
+        }
     }
 }
