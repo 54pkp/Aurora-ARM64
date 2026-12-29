@@ -7054,21 +7054,52 @@ fn w52_profile_avatar_motion_witness_retires_on_same_account_and_transport_loss(
     state.apply(&Event::LaunchEpoch{owner:11,epoch:7});
     state.apply(&Event::Link(crate::Link::Online));
     state.apply(&profile);
+    assert!(state.profiles.get(&22).is_some());
     assert_eq!(state.current_profile_avatar_motion(22),Some((Some("fixture-avatar"),Some("fixture-frame"))));
     assert!(state.current_profile_avatar_motion(23).is_none());
     state.apply(&Event::Link(crate::Link::Offline));
-    assert!(state.profiles.get(&22).is_some());
+    assert!(state.profiles.get(&22).is_none()); // retire_private_social clears the ordinary cache
+    assert!(state.avatar_motion_identity.is_none());
+    assert!(state.avatar_motion_profiles.is_empty());
     assert!(state.current_profile_avatar_motion(22).is_none());
-    state.apply(&profile); // a pre-boundary late delivery cannot authorize motion off-line
+
+    // A retired production transport cannot enqueue its old Profile event
+    // after Offline (the LoginEvents sink is closed before that Link event).
+    // With no new read, Online alone revives neither ordinary cache nor motion.
     state.apply(&Event::Link(crate::Link::Online));
+    assert!(state.profiles.get(&22).is_none());
+    assert!(state.current_profile_avatar_motion(22).is_none());
+    state.apply(&Event::Link(crate::Link::Offline));
+
+    // Deliberately bypass that actor gate with a raw reducer event. The
+    // legacy cache accepts it; its metadata must never become a motion proof.
+    state.apply(&profile);
+    assert!(state.profiles.get(&22).is_some());
+    assert!(state.avatar_motion_profiles.is_empty());
+    assert!(state.current_profile_avatar_motion(22).is_none());
+    state.apply(&Event::Link(crate::Link::Online));
+    assert!(state.current_profile_avatar_motion(22).is_none());
+    state.apply(&Event::LaunchEpoch{owner:11,epoch:7}); // retired/duplicate epoch
+    assert!(state.avatar_motion_identity.is_none());
     assert!(state.current_profile_avatar_motion(22).is_none());
     state.apply(&Event::LoggedIn{steam_id:11,account:"fixture".into()});
     state.apply(&profile); // no fresh epoch, even the same account
+    assert!(state.avatar_motion_profiles.is_empty());
     assert!(state.current_profile_avatar_motion(22).is_none());
     state.apply(&Event::LaunchEpoch{owner:11,epoch:8});
+    assert_eq!(state.avatar_motion_identity,Some((11,8)));
+    assert!(state.avatar_motion_profiles.is_empty());
     assert!(state.current_profile_avatar_motion(22).is_none());
-    state.apply(&profile);
-    assert_eq!(state.current_profile_avatar_motion(22),Some((Some("fixture-avatar"),Some("fixture-frame"))));
+    let fresh_profile=Event::Profile(ProfileInfo {
+        steam_id: 22, animated_avatar: Some("fresh-avatar".into()), avatar_frame: Some("fresh-frame".into()),
+        ..Default::default()
+    });
+    state.apply(&fresh_profile);
+    assert_eq!(state.current_profile_avatar_motion(22),Some((Some("fresh-avatar"),Some("fresh-frame"))));
+    assert!(state.current_profile_avatar_motion(23).is_none());
     state.apply(&Event::LoggedIn{steam_id:33,account:"other".into()});
+    assert!(state.profiles.get(&22).is_none());
+    assert!(state.avatar_motion_identity.is_none());
+    assert!(state.avatar_motion_profiles.is_empty());
     assert!(state.current_profile_avatar_motion(22).is_none());
 }
