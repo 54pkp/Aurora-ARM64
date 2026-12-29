@@ -3300,11 +3300,13 @@ mod notif_persist_tests {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("corner.json");
         let mut policy = notif_rules::NotificationPolicy::default();
-        assert_eq!(policy.corner, BottomRight);
+        assert_eq!(policy.corner, TopRight);
         assert_eq!(TOAST_CORNERS, [BottomRight, TopRight, BottomLeft, TopLeft]);
         assert_eq!(toast_corner_label(TopLeft), t!("Top left"));
 
         for (change, expected) in [
+            (ChoiceChange::Step(-1), BottomRight),
+            (ChoiceChange::Step(-1), BottomRight), // Start of the row, no wrap.
             (ChoiceChange::Step(1), TopRight),
             (ChoiceChange::Step(1), BottomLeft),
             (ChoiceChange::Step(1), TopLeft),
@@ -3351,7 +3353,7 @@ mod notif_persist_tests {
         let blocked = blocker.join("policy.json");
         let mut policy = notif_rules::NotificationPolicy::default();
         let old = policy.clone();
-        let change = |p: &mut notif_rules::NotificationPolicy| p.corner = notif_rules::ToastCorner::TopRight;
+        let change = |p: &mut notif_rules::NotificationPolicy| p.corner = notif_rules::ToastCorner::BottomRight;
         NOTIF_FILE_STATE.set((NotifRead::Corrupt, None));
         let feedback = apply_notif_change(&mut policy, change, |p| save_notif_policy_to_path(&blocked, p));
         assert!(matches!(feedback, Some(Action::Toast(text)) if !text.is_empty()));
@@ -3360,7 +3362,7 @@ mod notif_persist_tests {
 
         let good = dir.path().join("policy.json");
         assert!(apply_notif_change(&mut policy, change, |p| save_notif_policy_to_path(&good, p)).is_none());
-        assert_eq!(policy.corner, notif_rules::ToastCorner::TopRight);
+        assert_eq!(policy.corner, notif_rules::ToastCorner::BottomRight);
         assert_eq!(NOTIF_FILE_STATE.get(), (NotifRead::Saved, None));
         assert_eq!(load_notif_policy_from_path(&good).unwrap(), policy);
     }

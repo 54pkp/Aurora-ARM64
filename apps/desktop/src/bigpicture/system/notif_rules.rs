@@ -101,8 +101,8 @@ impl FeedbackPriority {
 /// Screen corner where Game Mode notification toasts are anchored.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ToastCorner {
-    #[default]
     BottomRight,
+    #[default]
     TopRight,
     BottomLeft,
     TopLeft,
@@ -613,7 +613,7 @@ pub struct NotificationPolicy {
     pub hide_chat_previews: bool,
     /// Defaults to `true` so low-battery safety warnings still surface during DND.
     pub critical_battery_bypasses_dnd: bool,
-    /// Toast anchor corner (defaults to `ToastCorner::BottomRight` matching SteamOS).
+    /// New or missing preference defaults to TopRight; explicit saved corners are unchanged.
     pub corner: ToastCorner,
     /// Per-category toast, sound, and in-game visibility overrides.
     pub rules: BTreeMap<NotificationCategory, CategoryNotifRule>,
@@ -630,7 +630,7 @@ impl Default for NotificationPolicy {
             play_popup_sounds: true,
             hide_chat_previews: false,
             critical_battery_bypasses_dnd: true,
-            corner: ToastCorner::BottomRight,
+            corner: ToastCorner::default(),
             rules: default_rules(),
             app_rules: BTreeMap::new(),
         }
@@ -2499,7 +2499,8 @@ mod tests {
         assert!(!policy.auto_dnd_in_game);
         assert!(!policy.hide_chat_previews);
         assert!(policy.critical_battery_bypasses_dnd);
-        assert_eq!(policy.corner, ToastCorner::BottomRight);
+        assert_eq!(policy.corner, ToastCorner::TopRight);
+        assert_eq!(ToastCorner::default(), ToastCorner::TopRight);
         assert_eq!(policy.rules.len(), NotificationCategory::ALL.len());
     }
 
@@ -2534,7 +2535,10 @@ mod tests {
         assert_eq!(from_empty, NotificationPolicy::default());
         assert!(from_empty.play_popup_sounds);
         assert!(from_empty.critical_battery_bypasses_dnd);
-        assert_eq!(from_empty.corner, ToastCorner::BottomRight);
+        assert_eq!(from_empty.corner, ToastCorner::TopRight);
+        let partial: NotificationPolicy = serde_json::from_str(r#"{"auto_dnd_in_game":true}"#).unwrap();
+        assert!(partial.auto_dnd_in_game);
+        assert_eq!(partial.corner, ToastCorner::TopRight);
     }
 
     #[test]
@@ -2642,7 +2646,7 @@ mod tests {
         std::fs::write(&other, b"{").unwrap();
         let changed = cache.get(&other);
         assert!(changed.hide_chat_previews && changed.do_not_disturb);
-        assert_eq!(changed.corner, ToastCorner::BottomRight);
+        assert_eq!(changed.corner, ToastCorner::TopRight);
         let first_use = dir.path().join("first-use.json");
         assert_eq!(cache.get(&first_use), NotificationPolicy::default());
         std::fs::write(&first_use, b"{").unwrap();
@@ -2711,13 +2715,24 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("notif_rules.json");
         assert_eq!(load_policy_from_path(&path), NotificationPolicy::default());
+        assert_eq!(load_policy_from_path(&path).corner, ToastCorner::TopRight);
+        assert!(!path.exists(), "a default read must not create a policy");
 
         let mut custom = NotificationPolicy::default();
         custom.auto_dnd_in_game = true;
-        custom.corner = ToastCorner::BottomLeft;
-        std::fs::write(&path, serde_json::to_string(&custom).unwrap()).unwrap();
+        for corner in [ToastCorner::BottomLeft, ToastCorner::BottomRight, ToastCorner::TopLeft, ToastCorner::TopRight] {
+            custom.corner = corner;
+            let original = serde_json::to_vec(&custom).unwrap();
+            std::fs::write(&path, &original).unwrap();
+            assert_eq!(load_policy_from_path(&path), custom);
+            assert_eq!(std::fs::read(&path).unwrap(), original, "explicit stored corner must not migrate");
+        }
+        let partial = br#"{"auto_dnd_in_game":true}"#;
+        std::fs::write(&path, partial).unwrap();
         let loaded = load_policy_from_path(&path);
-        assert_eq!(loaded, custom);
+        assert!(loaded.auto_dnd_in_game);
+        assert_eq!(loaded.corner, ToastCorner::TopRight);
+        assert_eq!(std::fs::read(&path).unwrap(), partial);
     }
 }
 
