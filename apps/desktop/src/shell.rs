@@ -2084,8 +2084,11 @@ pub fn toasts(
         let localized = crate::builtin::library::format_generic_io_error(&message);
         app.toast(now, localized, "");
     }
+    // A page link failure above may have added feedback. Only then can an
+    // actually empty stack skip the policy read and remaining paint work.
+    let Some(corner) = toast_corner_if_present(&app.toasts,
+        crate::bigpicture::system::notif_rules::live_policy_corner) else { return; };
     let hide_chat_previews = app.prefs.hide_chat_previews;
-    let corner = crate::bigpicture::system::notif_rules::live_policy().corner;
     let t = app.prefs.theme.clone();
     let reduced = steam_skin && !app.toasts.is_empty()
         && crate::bigpicture::steam_skin_overlay::toast_reduced_motion(&mut app.bigpicture, &app.prefs);
@@ -2102,6 +2105,31 @@ pub fn toasts(
         now,
         notice_rect,
     );
+}
+
+fn toast_corner_if_present(toasts: &[crate::app::Toast],
+    read: impl FnOnce() -> crate::bigpicture::system::notif_rules::ToastCorner)
+    -> Option<crate::bigpicture::system::notif_rules::ToastCorner>
+{
+    (!toasts.is_empty()).then(read)
+}
+
+#[cfg(test)]
+#[test]
+fn w52_empty_toast_stack_skips_policy_lookup_until_feedback_exists() {
+    use crate::bigpicture::system::notif_rules::ToastCorner;
+    let calls = std::cell::Cell::new(0);
+    let read = || { calls.set(calls.get() + 1); ToastCorner::BottomLeft };
+    let mut cards = Vec::new();
+    for _ in 0..120 {
+        assert_eq!(toast_corner_if_present(&cards, read), None);
+    }
+    assert_eq!(calls.get(), 0);
+    // A synthetic feedback row (including one produced by a link error) must
+    // still request the current corner before painting.
+    cards.push(crate::app::Toast::feedback_for_test("Fixture", "", 10.0));
+    assert_eq!(toast_corner_if_present(&cards, read), Some(ToastCorner::BottomLeft));
+    assert_eq!(calls.get(), 1);
 }
 
 fn toast_top_inset_key(ctx: &egui::Context) -> egui::Id {
