@@ -30,7 +30,7 @@
 //! alone can never open input. The client binds each Engine to one authorized
 //! account/connection epoch/call target+generation before granting capture.
 
-use crate::audio::{Backend, DeviceRoute, OutputRetirement, PcmTime, Pull, Stream, System};
+use crate::audio::{Backend, DeviceRoute, OutputRetirement, PcmTime, Pull, Stream, System, input_cancelled};
 use crate::codec::{Encoder, FRAME};
 use crate::input_processing::{InputProcessingConfig, InputProcessor};
 use crate::link::{Link, LinkEvent};
@@ -164,6 +164,8 @@ struct Gate {
     input: Option<String>,
     input_route: Option<DeviceRoute>,
     input_checked: bool,
+    input_selection: u64,
+    input_pending: bool,
     capture_context: Option<InputCaptureContext>,
     live_capture: Option<LiveCapture>,
 }
@@ -172,7 +174,8 @@ impl Gate {
         Self { stop: false, consent: false, pad_scope:None, joined: false, connected: false,
             muted: config.muted, generation: 1, consent_generation: 0,
             key: config.push_to_talk.clone(), input: config.input.clone(),
-            input_route: None, input_checked: false, capture_context: None, live_capture: None }
+            input_route: None, input_checked: false, input_selection: 0, input_pending: false,
+            capture_context: None, live_capture: None }
     }
     fn cut(&mut self) {
         self.generation = self.generation.wrapping_add(1);
@@ -181,7 +184,7 @@ impl Gate {
     fn permit(&self, key: ptt::KeyState) -> Option<Permit> {
         let binding_ok = !self.key.as_deref().is_some_and(|k|ptt::PAD_KEYS.contains(&k))
             || (self.pad_scope.is_some() && key.pad_call==self.pad_scope);
-        (binding_ok && !self.stop && self.consent && self.joined && self.connected && !self.muted && key.down)
+        (binding_ok && !self.stop && !self.input_pending && self.consent && self.joined && self.connected && !self.muted && key.down)
             .then_some(Permit { generation: self.generation, key_epoch: key.epoch })
     }
     fn current(&self) -> Option<Permit> {
@@ -218,7 +221,7 @@ enum Control {
     InputGain(f32),
     InputProcessing(InputProcessingConfig, Option<ProcessingReply>),
     VerifyMember(MemberMixReadback, Box<dyn FnOnce(bool) + Send>),
-    Input { request: Option<u64>, device: Option<String> },
+    Input { selection: u64, request: Option<u64>, device: Option<String> },
     Output(OutputRequest),
     Barrier(ControlSender<()>),
 }
@@ -651,9 +654,10 @@ impl Engine {
         Self { shared, control, transitions: Mutex::new(()), thread: Some(thread) }
     }
 
-    // Must hold transitions for policy/queue ordering. Closing methods do not
-    // return until the worker has destroyed the old Stream and PCM/codec queue,
-    // purged V5 or closed it. A dead worker disconnects the acknowledgement.
+    // Must hold transitions for policy/queue ordering. Closing methods wait
+    // for old committed capture/PCM/codec destruction and V5 purge or close.
+    // An uncommitted open is cancelled and kept sealed while its backend reaps;
+    // a dead worker disconnects the acknowledgement.
     fn barrier(&self) {
         if self.shared.retired.load(Ordering::Acquire) { return; }
         let (ack, receiver) = mpsc::channel();
@@ -725,7 +729,8 @@ impl Engine {
         }
     }
 
-    /// Stop now, including the physical input and any previously queued audio.
+    /// Stop media authority now, including committed input and queued audio.
+    /// A still-opening, sealed native candidate is cancelled and reaped separately.
     /// A new explicit grant, join, and unmute are needed before reopening.
     pub fn revoke_microphone(&self) {
         let _serial = self.transitions.lock().unwrap_or_else(|p| p.into_inner());
@@ -864,16 +869,20 @@ impl Engine {
 
     fn select_input(&self, request: Option<u64>, device: Option<String>) {
         let _serial = self.transitions.lock().unwrap_or_else(|p| p.into_inner());
-        {
+        let selection = {
             let mut gate = self.shared.gate.lock().unwrap_or_else(|p| p.into_inner());
+            if gate.stop || self.shared.retired.load(Ordering::Acquire) { return; }
             gate.revoke();
             self.shared.reset_key();
-        }
-        self.barrier();
-        if self.control.send(Control::Input { request, device }).is_ok() {
-            // No new grant can overtake the graph selection result.
-            self.barrier();
-        }
+            let Some(selection) = gate.input_selection.checked_add(1) else { return; };
+            gate.input_selection = selection;
+            gate.input_pending = true; // No grant can use a not-yet-resolved choice.
+            selection
+        };
+        self.barrier(); // purge old committed media before resolution
+        // A tagged result is delivered by the worker; the actor, including
+        // mute and leave transactions, need not wait for the native graph.
+        let _ = self.control.send(Control::Input { selection, request, device });
     }
 
     /// Small pure state updates only: no engine reentry, I/O or external locks.
@@ -957,12 +966,19 @@ struct Capture {
     frames: Receiver<CapturedFrame>,
     pinned_route: Option<DeviceRoute>,
     proof: Option<InputCaptureProof>,
+    armed: Arc<AtomicBool>,
 }
 fn open_mic(backend: &dyn Backend, device: Option<&str>, expected: Option<&DeviceRoute>,
-    shared: &Arc<Shared>, permit: Permit, consent_generation: u64) -> Result<Capture, String> {
+    shared: &Arc<Shared>, permit: Permit, consent_generation: u64,
+    cancelled: &AtomicBool) -> Result<Capture, String> {
     let (tx, frames) = mpsc::sync_channel(QUEUE_FRAMES);
+    let armed = Arc::new(AtomicBool::new(false));
+    let admit = armed.clone();
     let shared = Arc::clone(shared);
-    let stream = backend.open_input_pinned(device, expected, Box::new(move |pcm| {
+    let stream = backend.open_input_candidate(device, expected, Box::new(move |pcm| {
+        // Startup PCM never becomes a future frame, even if the eventual
+        // route/permission is accepted. Only the media worker arms the latch.
+        if !admit.load(Ordering::Acquire) { return; }
         // The real-time callback never waits on the network/UI or accepts old
         // generation data. Wrong frame lengths / non-finite samples are dropped.
         let Ok(gate) = shared.gate.try_lock() else { return; };
@@ -973,7 +989,7 @@ fn open_mic(backend: &dyn Backend, device: Option<&str>, expected: Option<&Devic
             *dst = if v.is_finite() { v.clamp(-1.0, 1.0) } else { 0.0 };
         }
         let _ = tx.try_send(CapturedFrame { captured_at, pcm: frame });
-    }))?;
+    }), cancelled)?;
     // A successful open or matching preference name is not a route receipt.
     // Check all three service identities on the actual running stream before
     // any captured frame can enter egress.
@@ -985,7 +1001,7 @@ fn open_mic(backend: &dyn Backend, device: Option<&str>, expected: Option<&Devic
     }
     if let Some(error) = stream.failure() { return Err(error); }
     Ok(Capture { permit, consent_generation, stream: Arc::new(Mutex::new(stream)),
-        frames, pinned_route: expected.cloned(), proof: None })
+        frames, pinned_route: expected.cloned(), proof: None, armed })
 }
 
 fn capture_fault(gate: &Gate, c: &Capture) -> Option<String> {
@@ -995,6 +1011,131 @@ fn capture_fault(gate: &Gate, c: &Capture) -> Option<String> {
         c.pinned_route.as_ref().filter(|p| stream.route().as_ref() != Some(*p))
             .map(|_| "The live microphone route changed; select and authorize it again".to_owned()))
 }
+// One input slot owns both non-capturing graph reads and capture opens.
+// The worker never waits for a backend while holding its gate, and an old
+// job's result cannot own a later selection, call, consent or PTT edge.
+#[derive(Clone)]
+struct InputLease {
+    selection: u64,
+    consent: u64,
+    context: Option<InputCaptureContext>,
+    device: Option<String>,
+    pin: Option<DeviceRoute>,
+}
+
+impl InputLease {
+    fn from_gate(gate: &Gate) -> Self {
+        Self { selection: gate.input_selection, consent: gate.consent_generation,
+            context: gate.capture_context, device: gate.input.clone(), pin: gate.input_route.clone() }
+    }
+    fn current(&self, gate: &Gate) -> bool {
+        !gate.input_pending && gate.consent && gate.joined && gate.connected
+            && self.selection == gate.input_selection && self.consent == gate.consent_generation
+            && self.context == gate.capture_context && self.device == gate.input
+            && self.pin == gate.input_route
+    }
+}
+
+#[derive(Clone)]
+enum InputJob {
+    Select { selection: u64, request: Option<u64>, device: Option<String> },
+    Resolve(InputLease),
+    Open(InputLease, Permit),
+}
+
+impl InputJob {
+    fn current(&self, gate: &Gate) -> bool {
+        !gate.stop && match self {
+            Self::Select { selection, .. } => gate.input_pending && *selection == gate.input_selection,
+            Self::Resolve(lease) => lease.current(gate) && !gate.input_checked,
+            Self::Open(lease, permit) => lease.current(gate) && gate.input_checked
+                && gate.current() == Some(*permit),
+        }
+    }
+    fn report_superseded(self, on_event: &OnEvent) {
+        if let Self::Select { request: Some(request), device, .. } = self {
+            on_event(EngineEvent::InputDeviceApplied { request, selection: device,
+                result: Err("microphone selection superseded".into()) });
+        }
+    }
+}
+
+enum PreparedInput {
+    Route(Option<DeviceRoute>),
+    Capture(Capture),
+}
+
+struct OpeningInput {
+    job: InputJob,
+    cancelled: Arc<AtomicBool>,
+    result: Receiver<Result<PreparedInput, String>>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl OpeningInput {
+    fn begin(job: InputJob, backend: Arc<dyn Backend>, shared: Arc<Shared>) -> Result<Self, String> {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancel = cancelled.clone();
+        let worker_job = job.clone();
+        let (tx, result) = mpsc::channel();
+        let worker = std::thread::Builder::new().name("voice-input-selection".into()).spawn(move || {
+            let prepared = (|| {
+                {
+                    let gate = shared.gate.lock().unwrap_or_else(|p| p.into_inner());
+                    if shared.retired.load(Ordering::Acquire) || !worker_job.current(&gate) {
+                        return Err("microphone selection or permission superseded".into());
+                    }
+                }
+                input_cancelled(&cancel)?;
+                let prepared = match worker_job {
+                    InputJob::Select { device, .. } => PreparedInput::Route(
+                        backend.resolve_input_candidate(device.as_deref(), &cancel)?),
+                    InputJob::Resolve(lease) => {
+                        let route = backend.resolve_input_candidate(lease.device.as_deref(), &cancel)?;
+                        if lease.pin.as_ref().is_some_and(|pin| route.as_ref() != Some(pin)) {
+                            return Err("The microphone route changed; select and authorize it again".into());
+                        }
+                        PreparedInput::Route(route)
+                    }
+                    InputJob::Open(lease, permit) => {
+                        if lease.context.is_some() && lease.pin.is_none() {
+                            return Err("No service-verified microphone route is available".into());
+                        }
+                        PreparedInput::Capture(open_mic(backend.as_ref(), lease.device.as_deref(),
+                            lease.pin.as_ref(), &shared, permit, lease.consent, &cancel)?)
+                    }
+                };
+                input_cancelled(&cancel)?;
+                Ok(prepared)
+            })();
+            // A cancelled native candidate is disposed here, not by an audio
+            // callback. An already delivered result is still rechecked by run.
+            let _ = tx.send(prepared);
+        }).map_err(|e| e.to_string())?;
+        Ok(Self { job, cancelled, result, worker: Some(worker) })
+    }
+
+    fn finished(&self) -> bool { self.worker.as_ref().is_some_and(|w| w.is_finished()) }
+
+    fn finish(mut self) -> (InputJob, Result<PreparedInput, String>, bool) {
+        // Only called after is_finished; never join a pending open in a poll.
+        if let Some(worker) = self.worker.take() { let _ = worker.join(); }
+        let result = self.result.try_recv().unwrap_or_else(|_| Err("microphone selection worker stopped".into()));
+        (self.job.clone(), result, self.cancelled.load(Ordering::Acquire))
+    }
+}
+
+impl Drop for OpeningInput {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+        if let Some(worker) = self.worker.take() {
+            // At engine teardown only: transport and all media authority have
+            // already been cut. The real backend observes cancellation.
+            let _ = worker.join();
+        }
+    }
+}
+
 /// A single current speaker generation and its exact nonblocking backend
 /// write-admission handle. They cannot be published or revoked separately.
 struct ActiveOutput {
@@ -1431,6 +1572,7 @@ fn clear_capture(capture: &mut Option<Capture>, sender: &mut AudioSender,
     transport_epoch: &mut Option<Permit>, transport: &mut dyn Transport) -> Result<Option<InputCaptureProof>, String>
 {
     let proof = capture.as_ref().and_then(|c| c.proof.clone());
+    if let Some(c) = capture.as_ref() { c.armed.store(false, Ordering::Release); }
     drop(capture.take());
     sender.clear();
     if transport_epoch.take().is_some() {
@@ -1449,6 +1591,9 @@ fn run(mut transport: Box<dyn Transport>, config: EngineConfig, backend: Box<dyn
     let mut capture: Option<Capture> = None;
     let mut transport_epoch = None;
     let backend: Arc<dyn Backend> = Arc::from(backend);
+    let mut pending_input: Option<InputJob> = None;
+    let mut opening_input: Option<OpeningInput> = None;
+    let mut input_ready = None;
     let mut speakers = OutputSwitch {
         changed,
         pending: Some(OutputRequest { generation: 0, request: None, device: config.output, recovery: false }),
@@ -1498,25 +1643,22 @@ fn run(mut transport: Box<dyn Transport>, config: EngineConfig, backend: Box<dyn
                     }
                 },
                 Control::VerifyMember(proof, reply) => reply(proof.read(&shared, || ()).is_some()),
-                Control::Input { request, device } => {
-                    let result = backend.resolve_input(device.as_deref());
-                    if let Ok(route) = &result {
-                        let mut gate = shared.gate.lock().unwrap_or_else(|p| p.into_inner());
-                        gate.input = device.clone();
-                        gate.input_route = route.clone();
-                        gate.input_checked = true;
-                    }
-                    if let Err(error) = &result { on_event(EngineEvent::NoMic(error.clone())); }
-                    if let Some(request) = request {
-                        on_event(EngineEvent::InputDeviceApplied { request, selection: device, result });
+                Control::Input { selection, request, device } => {
+                    if let Some(old) = pending_input.replace(InputJob::Select { selection, request, device }) {
+                        old.report_superseded(&on_event);
                     }
                 }
                 Control::Output(request) => speakers.enqueue(request, &on_event),
                 Control::Barrier(ack) => barriers.push(ack),
             }
         }
-        // The mutex excludes concurrent mute/revoke from an actual device open.
-        // The callback uses try_lock, so an open/drop that joins it cannot deadlock.
+        // Reap only a finished job before entering the media gate.
+        if opening_input.as_ref().is_some_and(OpeningInput::finished) {
+            input_ready = opening_input.take().map(OpeningInput::finish);
+        }
+        let mut next_input = None;
+        let mut stale_ready = None;
+        let mut selection_events = Vec::new();
         let mut mic_error = None;
         let mut capture_events = Vec::new();
         {
@@ -1540,76 +1682,144 @@ fn run(mut transport: Box<dyn Transport>, config: EngineConfig, backend: Box<dyn
                 }
             }
             if gate.stop || shared.retired.load(Ordering::Acquire) { break 'worker; }
-            // Pin the actual input for the explicit consent even while the
-            // PTT key is up. Later presses can't silently adopt a replacement
-            // node with the same saved name or a newly assigned default.
-            if gate.consent && gate.joined && gate.connected && !gate.input_checked {
-                let checked = backend.resolve_input(gate.input.as_deref()).and_then(|route| {
-                    if gate.input_route.as_ref().is_some_and(|pin| route.as_ref() != Some(pin)) {
-                        Err("The microphone route changed; select and authorize it again".into())
-                    } else { Ok(route) }
-                });
-                match checked {
-                    Ok(route) => { gate.input_route = route; gate.input_checked = true; }
-                    Err(error) => {
-                        mic_error = Some((gate.capture_context, error));
-                        gate.revoke(); shared.reset_key();
+            // Selection and grant pinning are non-capturing jobs in the same
+            // bounded slot. A stale job is cancelled, never joined here.
+            if let Some(opening) = &opening_input
+                && !opening.job.current(&gate) {
+                opening.cancelled.store(true, Ordering::Release);
+            }
+            if let Some((job, result, cancelled)) = input_ready.take() {
+                if cancelled || !job.current(&gate) {
+                    if let InputJob::Open(lease, _) = &job && lease.current(&gate) {
+                        // Recheck the *same* admitted pin after an interrupted
+                        // PTT open. Never adopt a replaced default silently.
+                        gate.input_checked = false;
+                    }
+                    if let InputJob::Select { request: Some(request), device, .. } = job {
+                        selection_events.push(EngineEvent::InputDeviceApplied { request, selection: device,
+                            result: Err("microphone selection superseded".into()) });
+                    }
+                    stale_ready = result.ok();
+                } else {
+                    match job {
+                        InputJob::Select { request, device, .. } => {
+                            let route = match result {
+                                Ok(PreparedInput::Route(route)) => Ok(route),
+                                Ok(other) => { stale_ready = Some(other); Err("invalid microphone selection result".into()) }
+                                Err(error) => Err(error),
+                            };
+                            gate.input_pending = false;
+                            if let Ok(route) = &route {
+                                gate.input = device.clone();
+                                gate.input_route = route.clone();
+                                gate.input_checked = true;
+                            } else if let Err(error) = &route {
+                                // A grant arriving during this failed transition
+                                // must not silently open the previous device.
+                                gate.input_checked = false;
+                                gate.revoke();
+                                shared.reset_key();
+                                selection_events.push(EngineEvent::NoMic(error.clone()));
+                            }
+                            if let Some(request) = request {
+                                selection_events.push(EngineEvent::InputDeviceApplied { request, selection: device, result: route });
+                            }
+                        }
+                        InputJob::Resolve(_) => {
+                            let route = match result {
+                                Ok(PreparedInput::Route(route)) => Ok(route),
+                                Ok(other) => { stale_ready = Some(other); Err("invalid microphone route result".into()) }
+                                Err(error) => Err(error),
+                            };
+                            match route {
+                                Ok(route) => { gate.input_route = route; gate.input_checked = true; }
+                                Err(error) => {
+                                    mic_error = Some((gate.capture_context, error));
+                                    gate.revoke(); shared.reset_key();
+                                }
+                            }
+                        }
+                        InputJob::Open(lease, permit) => {
+                            let mut candidate = None;
+                            let result = match result {
+                                Ok(PreparedInput::Capture(stream)) => {
+                                    let fault = capture_fault(&gate, &stream);
+                                    candidate = Some(stream);
+                                    match fault { Some(reason) => Err(reason), None => sender.begin() }
+                                }
+                                Ok(other) => { stale_ready = Some(other); Err("invalid microphone open result".into()) }
+                                Err(error) => Err(error),
+                            };
+                            let context = gate.capture_context;
+                            let mut fault = None;
+                            let key = gate.key.clone();
+                            {
+                                let _life = shared.life.lock().unwrap_or_else(|p| p.into_inner());
+                                ptt::with_key(key.as_deref(), |key| {
+                                    if shared.retired.load(Ordering::Acquire) || gate.permit(key) != Some(permit)
+                                        || !lease.current(&gate) {
+                                        if lease.current(&gate) { gate.input_checked = false; }
+                                        sender.clear();
+                                        return;
+                                    }
+                                    match result {
+                                        Ok(()) => {
+                                            let mut stream = candidate.take().expect("successful microphone candidate");
+                                            if let (Some(context), Some(route)) = (gate.capture_context, stream.pinned_route.clone()) {
+                                                let proof = InputCaptureProof { context, permission_generation: permit.generation,
+                                                    key_epoch: permit.key_epoch, route };
+                                                stream.proof = Some(proof.clone());
+                                                gate.live_capture = Some(LiveCapture { proof: proof.clone(), stream: Arc::downgrade(&stream.stream) });
+                                                capture_events.push(EngineEvent::InputCaptureOpened(proof));
+                                            }
+                                            // No queued startup PCM can cross this boundary.
+                                            stream.armed.store(true, Ordering::Release);
+                                            capture = Some(stream);
+                                        }
+                                        Err(error) => {
+                                            gate.revoke(); sender.clear();
+                                            fault = Some(error);
+                                        }
+                                    }
+                                });
+                            }
+                            if let Some(error) = fault {
+                                mic_error = Some((context, error));
+                                shared.reset_key();
+                            }
+                            if let Some(stream) = candidate { stale_ready = Some(PreparedInput::Capture(stream)); }
+                        }
                     }
                 }
             }
-            if !shared.retired.load(Ordering::Acquire)
-                && let Some(permit) = gate.current() && capture.is_none() {
-                let result = if gate.capture_context.is_some() && gate.input_route.is_none() {
-                    Err("No service-verified microphone route is available".into())
-                } else {
-                    sender.begin().and_then(|()| open_mic(backend.as_ref(), gate.input.as_deref(),
-                        gate.input_route.as_ref(), &shared, permit, gate.consent_generation))
-                };
-                match result {
-                    Ok(mut stream) if !shared.retired.load(Ordering::Acquire) && gate.current() == Some(permit) => {
-                        if let (Some(context), Some(route)) = (gate.capture_context, stream.pinned_route.clone()) {
-                            let proof = InputCaptureProof { context, permission_generation: permit.generation,
-                                key_epoch: permit.key_epoch, route };
-                            stream.proof = Some(proof.clone());
-                            gate.live_capture = Some(LiveCapture { proof: proof.clone(), stream: Arc::downgrade(&stream.stream) });
-                            capture_events.push(EngineEvent::InputCaptureOpened(proof));
-                        }
-                        capture = Some(stream);
+            if opening_input.is_none() && !shared.retired.load(Ordering::Acquire) {
+                if let Some(job) = pending_input.take() {
+                    if job.current(&gate) { next_input = Some(job); }
+                    else if let InputJob::Select { request: Some(request), device, .. } = job {
+                        selection_events.push(EngineEvent::InputDeviceApplied { request, selection: device,
+                            result: Err("microphone selection superseded".into()) });
                     }
-                    Ok(stream) => {
-                        // PTT may have retired while the blocking pinned open
-                        // completed. Never publish its proof or admit its PCM.
-                        drop(stream);
-                        sender.clear();
-                    }
-                    Err(e) => {
-                        let context = gate.capture_context;
-                        let key = gate.key.clone();
-                        // The native open can finish after release or rapid
-                        // repress. Just like a late success, its failure does
-                        // not own the replacement PTT epoch. Retain only the
-                        // same pinned route: the next poll must prove it again
-                        // before a new press can open any microphone.
-                        let fault_current = ptt::with_key(key.as_deref(), |key| {
-                            if shared.retired.load(Ordering::Acquire) {
-                                return false;
-                            }
-                            if gate.permit(key) != Some(permit) && gate.input_route.is_some() {
-                                gate.input_checked = false;
-                                return false;
-                            }
-                            gate.revoke();
-                            true
-                        });
-                        if fault_current {
-                            mic_error = Some((context, e));
-                            shared.reset_key();
-                        }
-                        sender.clear();
+                }
+                if next_input.is_none() && capture.is_none() && !gate.input_pending
+                    && gate.consent && gate.joined && gate.connected {
+                    let lease = InputLease::from_gate(&gate);
+                    if !gate.input_checked {
+                        next_input = Some(InputJob::Resolve(lease)); // pin even with PTT released
+                    } else if let Some(permit) = gate.current() {
+                        next_input = Some(InputJob::Open(lease, permit));
                     }
                 }
             }
         }
+        // Dispose an uncommitted late stream outside gate/lifetime locks.
+        drop(stale_ready);
+        if let Some(job) = next_input {
+            match OpeningInput::begin(job.clone(), backend.clone(), shared.clone()) {
+                Ok(opening) => opening_input = Some(opening),
+                Err(error) => input_ready = Some((job, Err(error), false)),
+            }
+        }
+        for event in selection_events { on_event(event); }
         for event in capture_events { on_event(event); }
         if let Some((context, reason)) = mic_error {
             on_event(match context {
@@ -1790,8 +2000,12 @@ fn run(mut transport: Box<dyn Transport>, config: EngineConfig, backend: Box<dyn
         }
     }
 
-    // Complete physical/transport teardown before releasing queued barriers,
-    // or notifying failure. Disconnect may happen concurrently with withdrawal.
+    // Stop pending native startup before retiring any committed stream.
+    if let Some(opening) = &opening_input {
+        opening.cancelled.store(true, Ordering::Release);
+    }
+    // Complete committed physical/transport teardown before releasing queued
+    // barriers. An uncommitted result has never owned media and is reaped below.
     {
         let mut gate = shared.gate.lock().unwrap_or_else(|p| p.into_inner());
         gate.revoke(); gate.connected = false; gate.stop = true;
@@ -1805,6 +2019,7 @@ fn run(mut transport: Box<dyn Transport>, config: EngineConfig, backend: Box<dyn
     // Drop the receiver before invoking external code so any waiting control
     // whose barrier was queued at shutdown cannot deadlock.
     drop(controls);
+    drop(opening_input); // cancelled native work is joined; no detached opener
     if let Some(proof) = retired_proof { on_event(EngineEvent::InputCaptureClosed(proof)); }
     // A retired generation cannot publish activity, even a late empty
     // snapshot. The scoped failure/leave paths clear the actor's call state.
@@ -1864,6 +2079,14 @@ mod tests {
     struct FakeState {
         opens: AtomicUsize,
         closes: AtomicUsize,
+        steps: AtomicUsize,
+        input_inflight: AtomicUsize,
+        input_peak: AtomicUsize,
+        precommit_pcm: AtomicBool,
+        block_input_resolve: AtomicBool,
+        release_input_resolve: AtomicBool,
+        resolve_entered: AtomicBool,
+        resolve_inflight: AtomicUsize,
         writes: AtomicUsize,
         wire: AtomicUsize,
         queue: AtomicUsize,
@@ -1895,6 +2118,10 @@ mod tests {
     struct FakeRing {
         peer: std::sync::Weak<FakeState>,
         packets: std::collections::VecDeque<LinkEvent>,
+    }
+    struct FakeInputFlight<'a>(&'a AtomicUsize);
+    impl Drop for FakeInputFlight<'_> {
+        fn drop(&mut self) { self.0.fetch_sub(1, Ordering::SeqCst); }
     }
     struct FakeAudio(Arc<FakeState>);
     struct FakeStream {
@@ -1932,6 +2159,16 @@ mod tests {
     impl Backend for FakeAudio {
         fn can_recover_output(&self) -> bool { self.0.recover_output }
         fn resolve_input(&self, id: Option<&str>) -> Result<Option<DeviceRoute>, String> {
+            if self.0.block_input_resolve.load(Ordering::SeqCst) {
+                self.0.resolve_inflight.fetch_add(1, Ordering::SeqCst);
+                let _flight = FakeInputFlight(&self.0.resolve_inflight);
+                self.0.resolve_entered.store(true, Ordering::SeqCst);
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while !self.0.release_input_resolve.load(Ordering::SeqCst) {
+                    if Instant::now() >= deadline { return Err("fake graph read timed out".into()); }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
             let serial = self.0.input_serial.load(Ordering::SeqCst);
             Ok((serial != 0).then(|| DeviceRoute { id: id.unwrap_or("fake-default").to_owned(), serial, instance: 7 }))
         }
@@ -1939,7 +2176,10 @@ mod tests {
             if self.resolve_input(id)?.as_ref() != pin { return Err("fake route was replaced".into()); }
             self.open_input(id, cb)
         }
-        fn open_input(&self,id:Option<&str>,cb:OnFrame) -> Result<Box<dyn Stream>,String> {
+        fn open_input(&self,id:Option<&str>,mut cb:OnFrame) -> Result<Box<dyn Stream>,String> {
+            let n = self.0.input_inflight.fetch_add(1, Ordering::SeqCst) + 1;
+            let _flight = FakeInputFlight(&self.0.input_inflight);
+            self.0.input_peak.fetch_max(n, Ordering::SeqCst);
             self.0.opens.fetch_add(1,Ordering::SeqCst);
             if self.0.input_failure.load(Ordering::SeqCst) { return Err("fake input failure".into()); }
             if self.0.block_input_open.load(Ordering::SeqCst) {
@@ -1953,6 +2193,8 @@ mod tests {
                     return Err("fake delayed old capture open failure".into());
                 }
             }
+            // Model the native readiness frame delivered before open returns.
+            if self.0.precommit_pcm.load(Ordering::SeqCst) { cb(&[0.25; FRAME]); }
             // Keep the callback so tests can deliberately deliver stale old-epoch PCM.
             self.0.callbacks.lock().unwrap().push(cb);
             let mut route = self.resolve_input(id)?;
@@ -1999,6 +2241,7 @@ mod tests {
         }
         fn expect_speakers(&mut self,_:&[u32]) {}
         fn step(&mut self,_:Duration,events:&mut Vec<LinkEvent>)->Result<(),String>{
+            self.0.steps.fetch_add(1, Ordering::SeqCst);
             events.append(&mut self.0.events.lock().unwrap());
             if !self.0.hold.load(Ordering::SeqCst) {
                 let count=self.0.queue.swap(0,Ordering::SeqCst);
@@ -2080,6 +2323,8 @@ mod tests {
         e.set_muted(false);
     }
     fn inject(f: &FakeState, index: usize) {
+        // Opens count attempted backend entry, not callback registration.
+        wait_for(|| f.callbacks.lock().unwrap().len() > index);
         let (ack, delivered) = mpsc::channel();
         assert!(f.injection.lock().unwrap().replace((index, ack)).is_none());
         delivered.recv_timeout(Duration::from_secs(5)).expect("fake capture callback delivered");
@@ -2095,8 +2340,17 @@ mod tests {
 
     fn pending_frame(f:&FakeState,index:usize) {
         f.hold.store(true,Ordering::SeqCst);
-        inject(f, index);
-        wait_for(|| f.queue.load(Ordering::SeqCst)>0);
+        // A callback may already exist but deliberately be sealed until the
+        // candidate commits. Continue driving fresh frames, with the original
+        // bounded assertion that actual staged audio must eventually exist.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            inject(f, index);
+            let step = f.steps.load(Ordering::SeqCst);
+            wait_for(|| f.steps.load(Ordering::SeqCst) > step);
+            if f.queue.load(Ordering::SeqCst) > 0 { return; }
+        }
+        panic!("bounded voice fixture did not stage an admitted frame");
     }
 
     fn proof_context(revision: u64) -> InputCaptureContext {
@@ -2219,6 +2473,135 @@ mod tests {
             assert_eq!(f.writes.load(Ordering::SeqCst), 0);
             assert_eq!(f.queue.load(Ordering::SeqCst), 0);
         }
+    }
+
+    #[test]
+    fn w52_blocked_input_open_does_not_freeze_transport_mute_or_leave() {
+        let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        let (e, f, events) = engine(EngineConfig {
+            push_to_talk: Some("F20".into()), ..Default::default()
+        });
+        f.input_serial.store(77, Ordering::SeqCst);
+        f.block_input_open.store(true, Ordering::SeqCst);
+        f.precommit_pcm.store(true, Ordering::SeqCst);
+        let context = proof_context(520);
+        authorize_proof(&e, context);
+        ptt::set_key("F20", true);
+        wait_for(|| f.input_open_entered.load(Ordering::SeqCst));
+        let steps = f.steps.load(Ordering::SeqCst);
+        wait_for(|| f.steps.load(Ordering::SeqCst) > steps + 2);
+        assert_eq!(f.input_inflight.load(Ordering::SeqCst), 1,
+            "the fake opener must still be blocked while transport advances");
+        let old_epoch = ptt::with_key(Some("F20"), |key| key.epoch);
+        ptt::set_key("F20", false);
+        e.set_muted(true); // barrier must not wait for this unopened candidate
+        assert_eq!(f.input_inflight.load(Ordering::SeqCst), 1);
+        assert_eq!((f.queue.load(Ordering::SeqCst), f.wire.load(Ordering::SeqCst)), (0, 0));
+        e.set_muted(false);
+        ptt::set_key("F20", true);
+        e.barrier();
+        assert_eq!(f.opens.load(Ordering::SeqCst), 1, "never start second while old open is pending");
+        f.release_input_open.store(true, Ordering::SeqCst);
+        let fresh = next_opened(&events);
+        assert_eq!(fresh.context, context);
+        assert_ne!(fresh.key_epoch, old_epoch);
+        assert!(e.input_capture_is_current(&fresh));
+        assert_eq!(f.input_peak.load(Ordering::SeqCst), 1);
+        assert_eq!(f.closes.load(Ordering::SeqCst), 1, "late native success disposed");
+        e.barrier();
+        assert_eq!(f.writes.load(Ordering::SeqCst), 0, "startup frame was never admitted");
+        inject(&f, 0); // old callback, including after replacement
+        e.barrier();
+        assert_eq!(f.writes.load(Ordering::SeqCst), 0);
+        pending_frame(&f, 1);
+        e.revoke_microphone();
+        assert!(!e.input_capture_is_current(&fresh));
+        assert_eq!(f.queue.load(Ordering::SeqCst), 0);
+        drop(e);
+
+        let (e, f, events) = engine(EngineConfig {
+            push_to_talk: Some("F20".into()), ..Default::default()
+        });
+        f.input_serial.store(77, Ordering::SeqCst);
+        f.block_input_open.store(true, Ordering::SeqCst);
+        f.precommit_pcm.store(true, Ordering::SeqCst);
+        authorize_proof(&e, proof_context(521));
+        ptt::set_key("F20", true);
+        wait_for(|| f.input_open_entered.load(Ordering::SeqCst));
+        e.set_transmit(false);
+        assert_eq!(f.input_inflight.load(Ordering::SeqCst), 1);
+        e.retire_call();
+        wait_for(|| f.closed.load(Ordering::SeqCst));
+        assert_eq!(f.input_inflight.load(Ordering::SeqCst), 1,
+            "retire transport before waiting for old candidate teardown");
+        f.release_input_open.store(true, Ordering::SeqCst);
+        drop(e);
+        assert_eq!(f.input_inflight.load(Ordering::SeqCst), 0);
+        assert_eq!(f.closes.load(Ordering::SeqCst), 1);
+        assert_eq!(f.opens.load(Ordering::SeqCst), 1);
+        assert!(!events.try_iter().any(|event| matches!(event, EngineEvent::InputCaptureOpened(_))));
+        assert_eq!(f.writes.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn w52_input_graph_read_leaves_media_and_selection_control_responsive() {
+        let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        let (e, f, events) = engine(EngineConfig::default());
+        f.input_serial.store(77, Ordering::SeqCst);
+        f.block_input_resolve.store(true, Ordering::SeqCst);
+        e.set_input_device_scoped(701, Some("old-choice".into()));
+        wait_for(|| f.resolve_entered.load(Ordering::SeqCst));
+        e.set_muted(true);
+        e.set_input_device_scoped(702, Some("new-choice".into()));
+        assert_eq!(f.resolve_inflight.load(Ordering::SeqCst), 1);
+        let steps = f.steps.load(Ordering::SeqCst);
+        wait_for(|| f.steps.load(Ordering::SeqCst) > steps + 2);
+        f.release_input_resolve.store(true, Ordering::SeqCst);
+        let mut superseded = false;
+        loop {
+            match events.recv_timeout(Duration::from_secs(5)).unwrap() {
+                EngineEvent::InputDeviceApplied { request: 701, result: Err(_), .. } => superseded = true,
+                EngineEvent::InputDeviceApplied { request: 701, result: Ok(_), .. } => panic!("stale selection applied"),
+                EngineEvent::InputDeviceApplied { request: 702, result: Ok(Some(route)), .. } => {
+                    assert_eq!(route.id, "new-choice");
+                    break;
+                }
+                EngineEvent::InputCaptureOpened(_) => panic!("selection must not open input"),
+                _ => {}
+            }
+        }
+        assert!(superseded);
+        assert_eq!(f.opens.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn w52_input_selection_supersedes_blocked_open_without_granting_capture() {
+        let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        let (e, f, events) = engine(EngineConfig::default());
+        f.input_serial.store(77, Ordering::SeqCst);
+        f.block_input_open.store(true, Ordering::SeqCst);
+        authorize_proof(&e, proof_context(522));
+        wait_for(|| f.input_open_entered.load(Ordering::SeqCst));
+        e.set_input_device_scoped(601, Some("old-choice".into()));
+        e.set_input_device_scoped(602, Some("new-choice".into()));
+        assert_eq!(f.input_inflight.load(Ordering::SeqCst), 1);
+        let steps = f.steps.load(Ordering::SeqCst);
+        wait_for(|| f.steps.load(Ordering::SeqCst) > steps + 2);
+        f.release_input_open.store(true, Ordering::SeqCst);
+        loop {
+            match events.recv_timeout(Duration::from_secs(5)).unwrap() {
+                EngineEvent::InputDeviceApplied { request: 602, result: Ok(Some(route)), .. } => {
+                    assert_eq!(route.id, "new-choice");
+                    break;
+                }
+                EngineEvent::InputCaptureOpened(_) => panic!("retired permission published a proof"),
+                _ => {}
+            }
+        }
+        e.barrier();
+        assert_eq!(f.opens.load(Ordering::SeqCst), 1);
+        assert_eq!(f.closes.load(Ordering::SeqCst), 1);
+        assert_eq!(f.writes.load(Ordering::SeqCst), 0);
     }
 
     #[test]
@@ -2607,6 +2990,7 @@ mod tests {
         assert_eq!(f.wire.load(Ordering::SeqCst),0);
         e.grant_microphone();
         wait_for(||f.opens.load(Ordering::SeqCst)==1);
+        pending_frame(&f, 0); // prove active capture, not just attempted entry
         e.set_muted(true);
         assert_eq!(f.closes.load(Ordering::SeqCst),1);
         drop(e);

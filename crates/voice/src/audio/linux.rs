@@ -1271,13 +1271,21 @@ fn supervise(
 }
 
 pub fn resolve_input(device: Option<&str>) -> Result<DeviceRoute, String> {
-    let graph = snapshot(&AtomicBool::new(false))?;
+    resolve_input_candidate(device, &AtomicBool::new(false))
+}
+
+pub fn resolve_input_candidate(device: Option<&str>, cancelled: &AtomicBool) -> Result<DeviceRoute, String> {
+    let graph = snapshot(cancelled)?;
+    super::input_cancelled(cancelled)?;
     graph.route(graph.pick(Direction::Input, device)?)
 }
 
 fn open(direction: Direction, requested: Option<&str>, expected: Option<&DeviceRoute>, pump: Pump, cancelled: Option<&AtomicBool>) -> Result<Box<dyn Stream>, String> {
     let signal = Arc::new(Signal::default());
     let cancel = cancelled.unwrap_or(&signal.stop);
+    let check_cancel = || if direction == Direction::Input {
+        super::input_cancelled(cancel)
+    } else { output_cancelled(cancel) };
     let graph = snapshot(cancel)?;
     let chosen = graph.pick(direction, requested)?.clone();
     let route = graph.route(&chosen)?;
@@ -1289,26 +1297,20 @@ fn open(direction: Direction, requested: Option<&str>, expected: Option<&DeviceR
     let follows_default = requested.is_none();
     let (ready_tx, ready_rx) = mpsc::sync_channel(1);
     let endpoint = chosen.clone();
-    if let Some(cancelled) = cancelled {
-        output_cancelled(cancelled)?;
-    }
+    check_cancel()?;
     let supervisor = thread::Builder::new().name(format!("voice-pw-{}", direction.label()))
         .spawn(move || supervise(chosen, actual, follows_default, pump, state, ready_tx))
         .map_err(|e| e.to_string())?;
     let mut stream = Running { route, chosen: endpoint, follows_default, link: None, signal: signal.clone(), supervisor: Some(supervisor) };
     let deadline = Instant::now() + STALL + DUMP_LIMIT + TICK;
     loop {
-        if let Some(cancelled) = cancelled {
-            output_cancelled(cancelled)?;
-        }
+        check_cancel()?;
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(format!("timed out opening PipeWire {}", direction.label()));
         }
         let receipt = ready_rx.recv_timeout(TICK.min(remaining));
-        if let Some(cancelled) = cancelled {
-            output_cancelled(cancelled)?;
-        }
+        check_cancel()?;
         match receipt {
             Ok(Ok(link)) => {
                 stream.require_live_route("PipeWire stream lost its route during setup")?;
@@ -1316,10 +1318,12 @@ fn open(direction: Direction, requested: Option<&str>, expected: Option<&DeviceR
                     // Direct output (like capture) has no later candidate
                     // commit hook. Recheck the complete current route before
                     // publishing an asynchronous ready notification as live.
-                    let proof = snapshot(&signal.stop).and_then(|graph| stream.check_live_graph(&graph, link));
+                    let proof = snapshot_until(|| signal.stopping() || cancel.load(Ordering::Acquire))
+                        .and_then(|graph| stream.check_live_graph(&graph, link));
                     stream.require_live_route("PipeWire stream stopped during confirmation")?;
                     proof?;
                 }
+                check_cancel()?;
                 stream.link = Some(link);
                 return Ok(Box::new(stream));
             }
@@ -1337,6 +1341,11 @@ pub fn open_input(device: Option<&str>, on_frame: OnFrame) -> Result<Box<dyn Str
 
 pub fn open_input_pinned(device: Option<&str>, pin: Option<&DeviceRoute>, on_frame: OnFrame) -> Result<Box<dyn Stream>, String> {
     open(Direction::Input, device, pin, Pump::Capture(on_frame), None)
+}
+
+pub fn open_input_candidate(device: Option<&str>, pin: Option<&DeviceRoute>, on_frame: OnFrame,
+    cancelled: &AtomicBool) -> Result<Box<dyn Stream>, String> {
+    open(Direction::Input, device, pin, Pump::Capture(on_frame), Some(cancelled))
 }
 
 pub fn open_output(device: Option<&str>, pull: Pull) -> Result<Box<dyn Stream>, String> {
