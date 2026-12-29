@@ -4874,7 +4874,7 @@ impl Library {
         self.prioritize_updates(&mut due);
         for (id, lib) in due {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            self.queue_install_as(ctx, id, Some(lib), String::new(), None, true);
+            self.queue_install_as(ctx, id, Some(lib), String::new(), None, true, None);
             #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
             self.queue_install(ctx, id, Some(lib));
         }
@@ -7701,8 +7701,8 @@ impl Library {
                             }
                         } else if let Some(o) = &owned {
                             let platform = client::download::default_platform(o);
-                            let size = install_depot_estimate(Some(o), platform)
-                                .total.filter(|&size| size > 0)
+                            let size = self.current_install_estimate(ctx, id, platform)
+                                .bytes().total.filter(|&size| size > 0)
                                 .map(|size| format!("≈ {}", ui::bytes(size)))
                                 .unwrap_or_else(|| t!("Unknown").to_owned());
                             w::stat(ui, t, t!("Download size"), &size);
@@ -8057,7 +8057,7 @@ impl Library {
     }
 
     fn queue_install(&mut self, ctx: &mut Ctx, id: AppId, library: Option<std::path::PathBuf>) {
-        self.queue_install_as(ctx, id, library, String::new(), #[cfg(all(target_os = "linux", target_arch = "aarch64"))] None, #[cfg(all(target_os = "linux", target_arch = "aarch64"))] false);
+        self.queue_install_as(ctx, id, library, String::new(), #[cfg(all(target_os = "linux", target_arch = "aarch64"))] None, #[cfg(all(target_os = "linux", target_arch = "aarch64"))] false, #[cfg(all(target_os = "linux", target_arch = "aarch64"))] None);
     }
 
     /// Every desktop "Install" entry goes through this guard: a soundtrack must
@@ -8075,6 +8075,7 @@ impl Library {
     fn queue_install_as(&mut self, ctx: &mut Ctx, id: AppId, library: Option<std::path::PathBuf>, platform: String,
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))] selection: Option<&install_storage::Picker>,
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))] automatic: bool,
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))] estimate_review: Option<&CurrentInstallEstimate>,
     ) -> bool {
         let s = self.games.get(&id).cloned().unwrap_or_default();
         if is_soundtrack_app(ctx, id) {
@@ -8099,6 +8100,15 @@ impl Library {
         let owned = ctx.state.apps.as_ref().and_then(|a| a.get(&id));
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let (language, branch) = game_download_preferences(&s.language, &s.branch, installed, owned);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if selection.is_some() {
+            let current=self.current_install_estimate(ctx,id,&platform);
+            if current.request.total.is_none() || estimate_review!=Some(&current)
+                || current.request.language!=language || current.request.branch!=branch {
+                ctx.toast(t!("The library changed. Review your selection and try again."));
+                return false;
+            }
+        }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if automatic {
             let next = owned.and_then(|app| client::download::auto_guard::Release::lookup(&branch, &app.branches));
@@ -8195,11 +8205,15 @@ impl Library {
             ctx.toast(soundtrack_notice());
             return;
         }
+        let account = self.account;
         let Some(dlg) = &mut self.install_dialog else { return };
         let id = dlg.app;
+        let settings = self.games.get(&id).cloned().unwrap_or_default();
         let name = ctx.state.app_name(id).unwrap_or_default().to_string();
         let mut go = false;
         let mut close = false;
+        #[cfg(all(target_os="linux",target_arch="aarch64"))]
+        let mut shown_estimate = CurrentInstallEstimate::default();
         ui::widgets::modal(ui.ctx(), egui::Id::unique(("install", id))).show(ui.ctx(), |ui| {
             ui.set_width(520.0);
             ui.horizontal(|ui| {
@@ -8273,7 +8287,10 @@ impl Library {
                 }
             }
             ui.add_space(8.0);
-            let estimate = dlg.size(ctx);
+            let current_estimate = dlg.size(ctx, account, &settings);
+            let estimate = current_estimate.bytes();
+            #[cfg(all(target_os="linux",target_arch="aarch64"))]
+            { shown_estimate=current_estimate; }
             if let Some(size) = estimate.total.filter(|&size| size > 0) {
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 ui.label(w::text(format!("{}   {}", t!("Estimated size"), ui::bytes(size)), 13.5, t.text));
@@ -8291,7 +8308,7 @@ impl Library {
             ui.add_space(14.0);
             ui.horizontal(|ui| {
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                ui.add_enabled_ui(dlg.picker.checked(&dlg.library).is_ok(), |ui| {
+                ui.add_enabled_ui(estimate.total.is_some() && dlg.picker.checked(&dlg.library).is_ok(), |ui| {
                     go = w::button(ui, t, Some(icons::DOWNLOAD), t!("Install"), w::Kind::Primary, w::Size::Md).clicked();
                 });
                 #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
@@ -8316,7 +8333,7 @@ impl Library {
                 ctx.toast(t!("The library changed. Review your selection and try again."));
                 return;
             }
-            if !self.install_selected(ctx, id, d.library.clone(), d.desktop, &d.platform, &d.picker) {
+            if !self.install_selected(ctx, id, d.library.clone(), d.desktop, &d.platform, &d.picker, &shown_estimate) {
                 d.picker.refresh(ui, ctx.state.steam_id, &ctx.local.steam_root, &ctx.local.libraries, &mut d.library, true);
                 self.install_dialog = Some(d);
             }
@@ -9879,8 +9896,10 @@ pub(crate) mod install_storage {
             if path.as_os_str().is_empty() {
                 return Err(t!("Choose an install location"));
             }
-            let probe = rows.iter().find(|(p, _)| p == path).ok_or_else(|| t!("This library is offline"))?;
-            let (id, space) = probe.1.as_ref().map_err(|e| message(*e))?;
+            let probe = rows.iter().find(|(p, _)| p == path).ok_or_else(|| t!("Target unavailable"))?;
+            let (id, space) = probe.1.as_ref().map_err(|e| if *e==StorageError::Unavailable {
+                t!("Target unavailable")
+            } else { message(*e) })?;
             if self.selected.as_ref() != Some(id) {
                 return Err(message(StorageError::LibraryChanged));
             }
@@ -9935,12 +9954,9 @@ impl InstallDialog {
         }
     }
 
-    /// Download size evidence of the chosen build (base game, no DLC).
-    fn size(&self, ctx: &Ctx) -> InstallDepotEstimate {
-        install_depot_estimate(
-            ctx.state.apps.as_ref().and_then(|apps| apps.get(&self.app)),
-            self.platform.as_str(),
-        )
+    /// Same request and current owner as the new-install worker.
+    fn size(&self, ctx: &Ctx, account: Option<model::SteamId>, settings: &GameSettings) -> CurrentInstallEstimate {
+        scoped_new_install_estimate(ctx, account, self.app, self.platform.as_str(), settings)
     }
 }
 
@@ -9952,6 +9968,51 @@ pub(crate) struct InstallDepotEstimate {
     pub(crate) total: Option<u64>,
 }
 
+/// Exact current catalog/request witness, including equal-byte manifest
+/// or entitlement changes. Never a download permission.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct CurrentInstallEstimate {
+    pub(crate) owner: model::SteamId,
+    pub(crate) login: u64,
+    pub(crate) app: AppId,
+    pub(crate) request: client::download::NewInstallEstimate,
+}
+
+impl CurrentInstallEstimate {
+    pub(crate) fn bytes(&self) -> InstallDepotEstimate {
+        InstallDepotEstimate { lower_bound: self.request.lower_bound, total: self.request.total }
+    }
+}
+
+fn scoped_new_install_estimate(ctx: &Ctx, account: Option<model::SteamId>, id: AppId,
+    platform: &str, settings: &GameSettings) -> CurrentInstallEstimate {
+    let state=ctx.state;
+    if state.steam_id==0 || account!=Some(state.steam_id) || state.launch_epoch==0
+        || state.phase!=client::state::Phase::LoggedIn || !state.online()
+        || ctx.local.games.iter().any(|g|g.app_id==id) {
+        return CurrentInstallEstimate::default();
+    }
+    #[cfg(all(target_os="linux",target_arch="aarch64"))]
+    if !state.held.catalog_ready { return CurrentInstallEstimate::default(); }
+    let Some(apps)=state.apps.as_ref() else { return CurrentInstallEstimate::default() };
+    let Some(app)=apps.get(&id).filter(|app|app.app_id==id && !app.is_dlc()) else {
+        return CurrentInstallEstimate::default();
+    };
+    // Resolve with the exact existing worker preferences; this is read-only.
+    let (language,branch)=game_download_preferences(&settings.language,&settings.branch,None,Some(app));
+    let req=client::download::InstallRequest {
+        app_id:id, library:Default::default(),
+        #[cfg(all(target_os="linux",target_arch="aarch64"))] target:None,
+        steam_root:Default::default(), branch,language,
+        skip_dlc:settings.disabled_dlc.iter().copied().collect(),
+        add_dlc:settings.enabled_dlc.iter().copied().collect(),platform:platform.into(),
+    };
+    let owned=apps.keys().copied().collect();
+    CurrentInstallEstimate { owner:state.steam_id,login:state.launch_epoch,app:id,
+        request:client::download::new_install_estimate(app,&owned,&req) }
+}
+
+#[cfg(test)]
 pub(crate) fn install_depot_estimate(
     app: Option<&model::OwnedApp>, platform: &str,
 ) -> InstallDepotEstimate {
@@ -13716,12 +13777,17 @@ pub(crate) struct InstallPlan {
 }
 
 impl Library {
+    pub(crate) fn current_install_estimate(&self, ctx: &Ctx, id: AppId, platform: &str) -> CurrentInstallEstimate {
+        let settings=self.games.get(&id).cloned().unwrap_or_default();
+        scoped_new_install_estimate(ctx,self.account,id,platform,&settings)
+    }
+
     pub(crate) fn install_plan(&self, ctx: &Ctx, id: AppId, platform: &str) -> InstallPlan {
         let mut d = InstallDialog::new(id, ctx);
         d.platform = platform.into();
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let libraries = d.libraries.iter().map(|l| (l.clone(), fs4_free(l).unwrap_or(0))).collect();
-        let size = d.size(ctx).lower_bound;
+        let size = self.current_install_estimate(ctx,id,platform).bytes().total.unwrap_or(0);
         InstallPlan {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             picker: d.picker,
@@ -13732,8 +13798,8 @@ impl Library {
     }
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    pub(crate) fn install_selected(&mut self, ctx: &mut Ctx, id: AppId, path: PathBuf, shortcut: bool, platform: &str, picker: &install_storage::Picker) -> bool {
-        if !self.queue_install_as(ctx, id, Some(path.clone()), platform.into(), Some(picker), false) {
+    pub(crate) fn install_selected(&mut self, ctx: &mut Ctx, id: AppId, path: PathBuf, shortcut: bool, platform: &str, picker: &install_storage::Picker, estimate: &CurrentInstallEstimate) -> bool {
+        if !self.queue_install_as(ctx, id, Some(path.clone()), platform.into(), Some(picker), false, Some(estimate)) {
             return false;
         }
         if shortcut {

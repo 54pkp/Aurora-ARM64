@@ -709,19 +709,43 @@ fn storage_row_from(
     } else {
         (Page::GameManage(id), Id::unique(("manage-recovery-storage", state.steam_id, id)))
     };
+    let returning = install && ui.ctx().current_pass_index()==0 && !ui.ctx().will_discard()
+        && ui.is_visible() && ui.is_enabled()
+        && bp.install_storage_return.as_ref().is_some_and(|origin|
+            origin.matches_parent(bp,state.steam_id,state.launch_epoch,id));
+    if returning {
+        // This is the newly registered recovery row, never its previous
+        // hit rectangle or a replayed A/touch. Reveal it and consume once.
+        bp.install_storage_return=None;
+        bp.focus.redirect_direction(key);
+        if !ui.clip_rect().intersect(f.view).contains_rect(rect) {
+            ui.scroll_to_rect(rect,None);
+        }
+    }
     let hit = super::steam_or_aurora_row(
         bp, ui, f, key, rect, icons::DRIVES, t!("Open storage settings"), "", false, false,
     );
     *y = rect.bottom() + 14.0 * f.s;
-    if !transfer_row_activated(hit.activated, ui.clip_rect().intersect(f.view), rect)
+    if returning || !transfer_row_activated(hit.activated, ui.clip_rect().intersect(f.view), rect)
         || !can_act_in(bp, ui, f, page)
     {
         return false;
     }
     let depth = bp.stack.len();
+    let parent = install.then(|| bp.stack.clone());
+    let tab = bp.tab;
     bp.focus.pause_frame();
     bp.open_settings_at(super::super::settings::STORAGE, f.now);
-    bp.stack.len() > depth && bp.page() == Page::Settings
+    let opened=bp.stack.len()==depth+1 && bp.page()==Page::Settings;
+    if opened && let Some(parent)=parent
+        && state.launch_epoch!=0 && bp.stack[..depth]==parent[..]
+        && bp.settings.is_section(super::super::settings::STORAGE) {
+        bp.install_storage_return=Some(super::super::InstallStorageReturn {
+            owner:state.steam_id,login:state.launch_epoch,app:id,parent,tab,origin:key,
+            child_visit:bp.page_focus_epoch,returned_visit:None,
+        });
+    }
+    opened
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]

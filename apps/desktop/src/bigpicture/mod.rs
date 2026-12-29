@@ -1260,6 +1260,83 @@ fn w52_launcher_achievement_moves_before_scrolling_and_never_defers_the_edge() {
     assert!(visit.confirm.is_none());
 }
 
+/// Exact direct child of an install visit, not a general Settings Back
+/// recall. The actual pop arms a new visit once; no old hit geometry survives.
+#[derive(Clone)]
+struct InstallStorageReturn {
+    owner: SteamId,
+    login: u64,
+    app: AppId,
+    parent: Vec<Page>,
+    tab: Tab,
+    origin: Id,
+    child_visit: u64,
+    returned_visit: Option<u64>,
+}
+
+impl InstallStorageReturn {
+    fn matches_child(&self, bp: &BigPicture) -> bool {
+        self.returned_visit.is_none() && self.child_visit == bp.page_focus_epoch
+            && self.tab == bp.tab && bp.stack.last() == Some(&Page::Settings)
+            && bp.stack.len() == self.parent.len()+1
+            && bp.stack[..self.parent.len()] == self.parent[..]
+            && self.parent.last() == Some(&Page::Install(self.app))
+            && bp.settings.is_section(settings::STORAGE)
+    }
+
+    fn matches_parent(&self, bp: &BigPicture, owner: SteamId, login: u64, app: AppId) -> bool {
+        self.owner != 0 && self.login != 0
+            && (self.owner,self.login,self.app)==(owner,login,app)
+            && self.returned_visit==Some(bp.page_focus_epoch)
+            && self.tab==bp.tab && self.parent==bp.stack
+            && bp.page()==Page::Install(app)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w52_install_storage_recovery_only_arms_actual_direct_pop() {
+    let mut bp=BigPicture::default();
+    bp.open(Page::Install(42),1.0);
+    let old=bp.page_focus_epoch;
+    let parent=bp.stack.clone();
+    bp.open_settings_at(settings::STORAGE,2.0);
+    assert_eq!(bp.page(),Page::Settings);
+    let ticket=InstallStorageReturn {owner:7,login:9,app:42,parent:parent.clone(),
+        tab:bp.tab,origin:Id::new("synthetic recovery"),child_visit:bp.page_focus_epoch,returned_visit:None};
+    assert!(ticket.matches_child(&bp));
+    bp.install_storage_return=Some(ticket.clone());
+    bp.back(3.0);
+    let pending=bp.install_storage_return.as_ref().expect("actual direct pop");
+    assert_ne!(bp.page_focus_epoch,old);
+    assert!(pending.matches_parent(&bp,7,9,42));
+    assert!(!pending.matches_parent(&bp,7,10,42));
+    assert!(!pending.matches_parent(&bp,8,9,42));
+    assert!(!pending.matches_parent(&bp,7,9,43));
+    bp.open(Page::Game(42),4.0);
+    assert!(bp.install_storage_return.is_none());
+
+    let mut bp=BigPicture::default();
+    bp.open(Page::Install(42),1.0);
+    bp.open_settings_at(settings::STORAGE,2.0);
+    let mut wrong=ticket.clone();
+    wrong.child_visit=bp.page_focus_epoch.wrapping_sub(1);
+    bp.install_storage_return=Some(wrong);
+    bp.back(3.0);
+    assert!(bp.install_storage_return.is_none());
+
+    let mut bp=BigPicture::default();
+    bp.open(Page::Install(42),1.0);
+    bp.open_settings_at(settings::STORAGE,2.0);
+    let mut nested=ticket;
+    nested.child_visit=bp.page_focus_epoch;
+    bp.install_storage_return=Some(nested);
+    bp.open(Page::Game(43),3.0);
+    bp.back(4.0);
+    bp.back(5.0);
+    assert!(bp.install_storage_return.is_none());
+}
+
 #[derive(Default)]
 pub struct BigPicture {
     editor_footer_ime: EditorFooterIme,
@@ -1401,6 +1478,7 @@ pub struct BigPicture {
     /// The install screen's choices: (game, library folder, desktop shortcut).
     install: Option<(AppId, std::path::PathBuf, bool, &'static str)>,
     pub(crate) install_plan_cache: Option<(AppId, &'static str, crate::builtin::library::InstallPlan)>,
+    install_storage_return: Option<InstallStorageReturn>,
     #[cfg(target_os = "linux")]
     pub(crate) compat_cache: Option<(AppId, Option<(bool, bool)>, Option<String>, Vec<(String, String)>)>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -3627,6 +3705,7 @@ impl BigPicture {
     fn arrive(&mut self, now: f64, slide: f32) {
         // Only the exact direct Media detail visit can restore its QAM row.
         self.qam_soundtrack_return = None;
+        self.install_storage_return = None;
         // Navigation has already installed the destination. Retire the
         // Settings Audio worker before any other paint or page transition
         // can leave a live old write ticket. In-page pickers never arrive.
@@ -4069,6 +4148,8 @@ impl BigPicture {
             let running_pop=self.running_controller_return.as_ref().is_some_and(|origin|origin.root_child_current(self));
             let qam_bluetooth_child_visit = self.page_focus_epoch;
             let qam_bluetooth_section = self.settings.is_section(settings::BLUETOOTH);
+            let install_storage_restore = self.install_storage_return.take()
+                .filter(|origin| origin.matches_child(self));
             let popped = self.stack.pop();
             let running_restore=if running_pop {
                 self.running_controller_return.take().filter(|origin|
@@ -4082,6 +4163,12 @@ impl BigPicture {
             self.controller_property_paint = None;
             self.controller_property_pending = None;
             self.arrive(now, -1.0);
+            self.install_storage_return = install_storage_restore.filter(|origin|
+                popped==Some(Page::Settings) && origin.parent==self.stack
+                    && self.page()==Page::Install(origin.app)).map(|mut origin| {
+                origin.returned_visit=Some(self.page_focus_epoch);
+                origin
+            });
             self.controller_property_pending = restore.map(|origin| ControllerPropertyPending {
                 origin, returned_visit: self.page_focus_epoch, refresh_waited: false,
             });
