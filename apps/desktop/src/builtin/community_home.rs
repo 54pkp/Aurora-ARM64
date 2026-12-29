@@ -1211,7 +1211,11 @@ impl CommunityHome {
         // Day pages, newest first, until we have the days asked for.
         let lang = i18n::language().steam_name().to_string();
         let mut posts: Vec<&Post> = mine.iter().collect();
-        let mut seen: HashSet<String> = mine.iter().map(post::key).collect();
+        // The parser already removes exact records inside each page.
+        // Across historical pages, only the same proven source event can
+        // be collapsed. An unknown event with identical text/time may
+        // represent a distinct record; post::masonry already separates repeats.
+        let mut seen = mine.iter().filter_map(Post::activity_record_identity).collect::<HashSet<_>>();
         let mut start = 0u64;
         let mut loading = false;
         let mut failed: Option<String> = None;
@@ -1231,14 +1235,15 @@ impl CommunityHome {
                     break;
                 }
                 Some(Ok(feed)) => {
-                    // Steam can list the same event on two days' pages: once here.
+                    // Keep the newest observed copy of a proven event,
+                    // preserve unknown occurrences rather than guessing.
                     for p in feed.posts.iter().filter(|p| self.friend_filter.keeps(p)) {
-                        if seen.insert(post::key(p)) {
+                        if p.activity_record_identity().is_none_or(|identity| seen.insert(identity)) {
                             posts.push(p);
                         }
                     }
                     shown_days += 1;
-                    if feed.next == 0 {
+                    if feed.next == 0 || (start != 0 && feed.next >= start) {
                         more = false;
                         break;
                     }
@@ -2043,6 +2048,47 @@ mod tests {
         assert!(!home.status.review_required(state.steam_id));
         home.status.text="check before retry ".into();home.status.changed();
         assert!(home.status.review_required(state.steam_id)); // whitespace cannot bypass review
+    }
+
+    #[test]
+    fn w52_history_record_identity_keeps_distinct_same_second_and_unknown_rows() {
+        let event = |id| Post {
+            kind: PostKind::Status, author: 8, time: 120,
+            action: "posted a status".into(), when: "12 Sep".into(),
+            text: "same caption".into(),
+            url: format!("https://steamcommunity.com/profiles/8/status/{id}"),
+            ..Default::default()
+        };
+        let newest = event(101);
+        let mut overlap = newest.clone();
+        overlap.comments = 9;
+        let different = event(102);
+        let unknown = Post { kind: PostKind::Screenshot, author: 8, time: 120,
+            text: "same screenshot event".into(), when: "12 Sep".into(),
+            url: "https://steamcommunity.com/sharedfiles/filedetails/?id=103".into(),
+            file_id: 103, ..Default::default() };
+        let unknown_again = unknown.clone();
+        assert!(newest.activity_record_identity().is_some());
+        assert_eq!(newest.activity_record_identity(), overlap.activity_record_identity());
+        assert_ne!(newest.activity_record_identity(), different.activity_record_identity());
+        assert!(unknown.activity_record_identity().is_none());
+        // Same source witness used by the history consumer, with no fallback
+        // to a content key. The real masonry ID allocator separates the
+        // remaining ambiguous occurrences instead of hiding one.
+        let mut rows = vec![&newest];
+        let mut seen = rows.iter().filter_map(|p| p.activity_record_identity()).collect::<HashSet<_>>();
+        for p in [&overlap, &different, &unknown, &unknown_again] {
+            if p.activity_record_identity().is_none_or(|identity| seen.insert(identity)) {
+                rows.push(p);
+            }
+        }
+        assert_eq!(rows.len(), 4);
+        assert!(std::ptr::eq(rows[0], &newest));
+        assert!(std::ptr::eq(rows[1], &different));
+        assert!(std::ptr::eq(rows[2], &unknown));
+        assert!(std::ptr::eq(rows[3], &unknown_again));
+        let ids = post::post_ids("w52-history-fixture", &rows);
+        assert_eq!(ids.iter().collect::<HashSet<_>>().len(), rows.len());
     }
 
     #[test]

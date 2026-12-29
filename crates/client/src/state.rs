@@ -3813,8 +3813,15 @@ fn dedup_notifications(notifications: &mut model::Notifications) {
         }
     }
 
+    // The reported aggregate can already count unique notifications, while
+    // legacy snapshots can count raw duplicate rows. Never deduct duplicates
+    // below the surviving distinct unread rows (nor invent a count above the
+    // original aggregate when those two sources disagree).
+    let observed_unread = u32::try_from(deduped.iter().filter(|n| !n.read).count())
+        .unwrap_or(u32::MAX);
     notifications.items = deduped;
-    notifications.unread = notifications.unread.saturating_sub(dropped_unread);
+    notifications.unread = notifications.unread.saturating_sub(dropped_unread)
+        .max(observed_unread.min(notifications.unread));
 }
 
 #[cfg(test)]
@@ -4100,6 +4107,73 @@ mod notification_tests {
         let data = state.notifications.as_ref().unwrap();
         assert_eq!(data.items.len(), 2);
         assert_eq!(data.unread, 2);
+    }
+
+    #[test]
+    fn w52_current_notification_badge_preserves_distinct_rows_across_history_refresh() {
+        use crate::hub::{HomeActivityTicket, Request, Response};
+        let mut state = State::default();
+        let owner = 42;
+        let login = Event::LoggedIn { steam_id: owner, account: "fixture".into() };
+        let ticket = Arc::new(());
+        state.apply(&Event::Link(crate::Link::Online));
+        state.apply(&login);
+        state.apply(&Event::LaunchEpoch { owner, epoch: 8 });
+        state.apply(&Event::Friends(vec![(8, Relationship::Friend)]));
+        let row = |id| Notification { id, time: 120, read: false, ..Default::default() };
+        let snapshot = |epoch, refresh, unread, items| Event::NotificationSnapshot {
+            owner, login_epoch: epoch, refresh, ticket: Arc::downgrade(&ticket),
+            data: Notifications { unread, items, ..Default::default() },
+        };
+        // A server aggregate already counting two unique same-second rows
+        // must not drop to one just because an overlapping row was repeated.
+        state.apply(&snapshot(8, 1, 2, vec![row(1), row(1), row(2)]));
+        assert_eq!(state.notification_badge(), 2);
+        assert_eq!(state.notifications.as_ref().unwrap().items.iter()
+            .map(|n| n.id).collect::<Vec<_>>(), vec![1, 2]);
+
+        let begin = |s: &mut State| {
+            let Request::ScopedHomeActivity(t) = s.hub.begin_home_activity(
+                owner, s.launch_epoch, "english", false).unwrap()
+            else { panic!("scoped Home activity") };
+            t
+        };
+        let answer = |t: &HomeActivityTicket| Event::Hub(Response::ScopedHomeActivity {
+            ticket: t.clone(), result: Ok(crate::feed::Feed {
+                posts: [101, 102].into_iter().map(|id| crate::feed::Post {
+                    kind: crate::feed::PostKind::Status, author: 8,
+                    url: format!("https://steamcommunity.com/profiles/8/status/{id}"),
+                    when: "12 Sep".into(), time: 120, ..Default::default()
+                }).collect(), next: 0,
+            }),
+        });
+        let old = begin(&mut state);
+        state.apply(&Event::Hub(Response::Activity {
+            start: 0, result: Ok(crate::feed::Feed { posts: vec![], next: 100 }),
+        }));
+        state.apply(&Event::Hub(Response::Activity { start: 100, result: Ok(Default::default()) }));
+        state.apply(&Event::Hub(Response::Activity {
+            start: 0, result: Ok(crate::feed::Feed { posts: vec![], next: 80 }),
+        }));
+        state.apply(&Event::Hub(Response::Activity { start: 100, result: Ok(Default::default()) }));
+        assert!(!state.hub.activity.contains_key(&100));
+        assert_eq!(state.notification_badge(), 2);
+        state.apply(&login);
+        state.apply(&Event::LaunchEpoch { owner, epoch: 9 });
+        state.apply(&Event::Friends(vec![(8, Relationship::Friend)]));
+        let current = begin(&mut state);
+        state.apply(&answer(&old));
+        assert!(state.hub.home_activity(owner, "english").is_none());
+        state.apply(&snapshot(8, 99, 0, vec![]));
+        state.apply(&snapshot(9, 1, 2, vec![row(1), row(1), row(2)]));
+        state.apply(&answer(&current));
+        let feed = state.hub.home_activity(owner, "english").unwrap().as_ref().unwrap();
+        assert_eq!(feed.posts.len(), 2);
+        assert_ne!(feed.posts[0].activity_record_identity(), feed.posts[1].activity_record_identity());
+        assert_eq!(state.notification_badge(), 2);
+        // Do not inflate a contradictory zero aggregate from duplicate rows.
+        state.apply(&snapshot(9, 2, 0, vec![row(1), row(1)]));
+        assert_eq!(state.notification_badge(), 0);
     }
 
     #[test]

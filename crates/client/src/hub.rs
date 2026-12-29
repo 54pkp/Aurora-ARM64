@@ -909,6 +909,36 @@ impl Cache {
         self.membership_receipts.get(ticket)
     }
 
+    // Historical community pages are a backwards chain, not an arbitrary
+    // set of timestamp buckets. Only the current head's reachable cursors
+    // may populate/prolong history. No timestamp is used as a post identity.
+    fn activity_chain(&self) -> std::collections::HashSet<u64> {
+        let mut chain = std::collections::HashSet::new();
+        let mut start = 0u64;
+        // Same bound as the actual ReadCache; malformed/cyclic or unknown
+        // cursor terminates and cannot cause an optimistic history read.
+        for _ in 0..64 {
+            if !chain.insert(start) { break; }
+            let Some(Ok(feed)) = self.activity.get(&start) else { break; };
+            let next = feed.next;
+            if next == 0 || (start != 0 && next >= start) { break; }
+            start = next;
+        }
+        chain
+    }
+
+    fn apply_activity_page(&mut self, start: u64, result: &Result<crate::feed::Feed, String>) {
+        // A late historical response belonging to an evicted/changed head
+        // path must not appear in the current feed (or the other read-only
+        // consumer that iterates cached announcements). The actor already
+        // rejects retired login events; do not manufacture a request ticket
+        // for the legacy Activity API which has none.
+        if start != 0 && !self.activity_chain().contains(&start) { return; }
+        self.activity.insert(start, result.clone());
+        let reachable = self.activity_chain();
+        self.activity.retain(|cursor, _| reachable.contains(cursor));
+    }
+
     pub fn home_activity(&self, owner: SteamId, language: &str) -> Option<&Result<crate::feed::Feed,String>> {
         let now=Instant::now();
         if self.home_activity.authority.is_some(){return self.home_activity.read(owner,language,now);}
@@ -1032,7 +1062,7 @@ impl Cache {
                 }
             }
             Response::Activity { start, result } => {
-                self.activity.insert(*start, result.clone());
+                self.apply_activity_page(*start, result);
             }
             Response::HomeActivity { owner, language, result } => {
                 // Compatibility for direct synthetic/demo cache population;
@@ -2846,6 +2876,38 @@ fn w30_home_activity_same_owner_relogin_retires_shared_publication_and_old_reque
     assert!(book.read(7,"english",now).is_none());
     book.complete(&current,&Ok(Default::default()),now);
     assert!(book.read(7,"english",now).unwrap().is_ok());
+}
+
+#[cfg(test)]
+#[test]
+fn w52_historical_activity_current_cursor_chain_retires_detached_pages() {
+    let page = |next, text: &str| Ok(crate::feed::Feed {
+        posts: vec![crate::feed::Post { text: text.into(), ..Default::default() }],
+        next,
+    });
+    let mut cache = Cache::default();
+    cache.apply_activity_page(100, &page(90, "unrequested tail"));
+    assert!(!cache.activity.contains_key(&100));
+    cache.apply_activity_page(0, &page(100, "head"));
+    cache.apply_activity_page(100, &page(90, "older"));
+    cache.apply_activity_page(90, &page(0, "oldest"));
+    assert_eq!(cache.activity.len(), 3);
+    // Refresh still references exactly the same known history.
+    cache.apply_activity_page(0, &page(100, "new head same chain"));
+    assert_eq!(cache.activity.len(), 3);
+    // A different head invalidates the disconnected old chain, including
+    // replies arriving late after refresh.
+    cache.apply_activity_page(0, &page(80, "new branch"));
+    assert_eq!(cache.activity.len(), 1);
+    cache.apply_activity_page(90, &page(0, "late old page"));
+    assert!(!cache.activity.contains_key(&90));
+    cache.apply_activity_page(80, &page(100, "invalid nondecreasing cursor"));
+    assert!(cache.activity.contains_key(&80));
+    cache.apply_activity_page(100, &page(0, "stale next"));
+    assert!(!cache.activity.contains_key(&100));
+    cache.apply_activity_page(0, &Ok(Default::default()));
+    assert_eq!(cache.activity.len(), 1);
+    assert!(cache.activity.get(&0).unwrap().as_ref().unwrap().posts.is_empty());
 }
 
 #[cfg(test)]
