@@ -766,11 +766,15 @@ pub(super) struct StopMoveReview {
     phase: MovePhase,
     visit: Visit,
     opened_frame: u64,
+    viewport: egui::ViewportId,
 }
 
 pub(super) enum Review {
     Start(StartMoveReview),
     Stop(StopMoveReview),
+    // Back dispatch has no current storage view. It requests a return;
+    // only the same visit's next paint may restore the exact Stop row.
+    StopReturn(StopMoveReview),
 }
 
 impl Review {
@@ -823,10 +827,27 @@ fn stop_visit(bp: &BigPicture, f: &Frame, ctx: &egui::Context, input: Option<&In
     }
 }
 
+fn move_scan_has_both_roots(
+    libraries: &[PathBuf], incomplete: &[PathBuf], source: &Path, requested: &Path, canonical: &Path,
+) -> bool {
+    libraries.iter().any(|root| root == source)
+        && libraries.iter().any(|root| root == requested)
+        && complete_pair(incomplete, source, requested)
+        && complete_pair(incomplete, source, canonical)
+}
+
+/// Shared presentation/Stop witness. This only uses local discovery, never a
+/// live disk probe; a worker alone can declare success or failure.
+pub(super) fn move_mounts_observed(f: &Frame, ticket: &MoveTicket) -> bool {
+    let volumes = ticket.selection();
+    move_scan_has_both_roots(
+        &f.app.local.libraries, &f.app.local.incomplete_scans, ticket.source_library(),
+        volumes.destination_requested(), volumes.destination(),
+    ) && ticket.mounts_current()
+}
+
 fn stop_scope(bp: &BigPicture, ui: &Ui, f: &Frame, id: AppId, snapshot: &MoveSnapshot) -> bool {
     let ticket = &snapshot.ticket;
-    let volumes = ticket.selection();
-    let incomplete = &f.app.local.incomplete_scans;
     ui.is_enabled()
         && f.is_steam_skin()
         && authenticated_move(f)
@@ -841,9 +862,7 @@ fn stop_scope(bp: &BigPicture, ui: &Ui, f: &Frame, id: AppId, snapshot: &MoveSna
         && snapshot.phase.can_cancel()
         && ticket.app() == id
         && ticket.matches_session(f.app.state.steam_id, f.app.state.launch_epoch)
-        && ticket.mounts_current()
-        && complete_pair(incomplete, ticket.source_library(), volumes.destination_requested())
-        && complete_pair(incomplete, ticket.source_library(), volumes.destination())
+        && move_mounts_observed(f, ticket)
         && bp.installation(f.app, id).is_some_and(|game| ticket.matches_source(game))
         && f.app.local.installations.iter().filter(|game| game.install_dir.as_path() == ticket.source_path()).count() == 1
         && !stop_already_sent(ui.ctx(), ticket, snapshot.phase)
@@ -871,6 +890,7 @@ pub(super) fn open_stop_review(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppI
         phase: snapshot.phase,
         visit,
         opened_frame: visit.frame,
+        viewport: ui.ctx().viewport_id(),
     }));
     super::enter_move_cancel(bp, keep);
     bp.manage.review_text_offset = 0.0;
@@ -884,6 +904,15 @@ fn stop_review_button(ticket: &MoveTicket, visit: Visit, opened_frame: u64, acti
 
 fn stop_return_focus(ticket: &MoveTicket, still_visible: bool) -> Option<Id> {
     still_visible.then(|| stop_row_id(ticket))
+}
+
+fn stop_return_current(
+    review: &StopMoveReview,
+    visit: Visit,
+    viewport: egui::ViewportId,
+    observed: Option<&MoveTicket>,
+) -> bool {
+    viewport == review.viewport && visit.follows(review.visit) && observed == Some(&review.ticket)
 }
 
 fn close_stop_review(bp: &mut BigPicture, ticket: &MoveTicket, still_visible: bool) {
@@ -913,7 +942,9 @@ fn show_stop_modal(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, m
         .filter(|snapshot| snapshot.ticket == review.ticket)
         .map(|snapshot| snapshot.phase);
     let viewport = f.view.intersect(ui.clip_rect());
-    if !visit.follows(review.visit) || observed != Some(review.phase) || !viewport.is_positive() {
+    if ctx.viewport_id() != review.viewport
+        || !visit.follows(review.visit) || observed != Some(review.phase) || !viewport.is_positive()
+    {
         close_stop_review(bp, &review.ticket, false);
         ctx.request_repaint();
         // Do not replay this frame's A/tap on an action behind the closed review.
@@ -1045,6 +1076,17 @@ fn stop_receipt_does_not_reenter_context_and_is_scoped_to_viewport_ticket_and_ph
     assert_eq!(stop_return_focus(&ticket, false), None);
     assert_ne!(stop_return_focus(&ticket, true), stop_return_focus(&replacement, true));
     assert_ne!(stop_return_focus(&ticket, true), stop_return_focus(&relogin, true));
+    let opened = Visit { account: 10, login_epoch: 3, page: 1.0, epoch: 3, frame: 5, wake: None };
+    let next = Visit { frame: 6, ..opened };
+    let review = StopMoveReview {
+        ticket: ticket.clone(), phase: Copying, visit: opened,
+        opened_frame: opened.frame, viewport: egui::ViewportId::ROOT,
+    };
+    assert!(stop_return_current(&review, next, egui::ViewportId::ROOT, Some(&ticket)));
+    assert!(!stop_return_current(&review, next, egui::ViewportId::ROOT, None));
+    assert!(!stop_return_current(&review, next, egui::ViewportId::ROOT, Some(&replacement)));
+    assert!(!stop_return_current(&review, next, egui::ViewportId::from_hash_of("different"), Some(&ticket)));
+    assert!(!stop_return_current(&review, Visit { frame: 7, ..next }, egui::ViewportId::ROOT, Some(&ticket)));
 
     fn frame(ctx: &egui::Context, viewport: egui::ViewportId, draw: impl FnOnce(&egui::Context)) {
         let mut raw = egui::RawInput { viewport_id: viewport, ..Default::default() };
@@ -1257,7 +1299,17 @@ impl BigPicture {
                 if review.ticket.app() != id || self.page_since != review.visit.page || self.page_focus_epoch != review.visit.epoch {
                     return false;
                 }
-                close_stop_review(self, &review.ticket, true);
+                close_stop_review(self, &review.ticket, false);
+                self.manage.review = Some(Review::StopReturn(review));
+                true
+            }
+            Review::StopReturn(review) => {
+                if review.ticket.app() != id || self.page_since != review.visit.page || self.page_focus_epoch != review.visit.epoch {
+                    return false;
+                }
+                self.manage.review = Some(Review::StopReturn(review));
+                self.focus.take_press();
+                self.focus.pause_frame();
                 true
             }
         }
@@ -1285,6 +1337,22 @@ fn fresh_confirmation(activated: bool, moved: bool, frame: u64, previous: u64) -
 // volume failed to parse. A cached LibraryId alone cannot prove ownership.
 fn complete_pair(incomplete: &[PathBuf], from: &Path, to: &Path) -> bool {
     !incomplete.iter().any(|root| root == from || root == to)
+}
+
+#[cfg(test)]
+#[test]
+fn w52_cross_device_move_requires_both_original_scan_roots() {
+    let source = Path::new("/fixture/source");
+    let dest = Path::new("/fixture/target-alias");
+    let canonical = Path::new("/fixture/target");
+    let both = [source.to_path_buf(), dest.to_path_buf(), "/fixture/other".into()];
+    assert!(move_scan_has_both_roots(&both, &[], source, dest, canonical));
+    assert!(!move_scan_has_both_roots(&both[1..], &[], source, dest, canonical));
+    assert!(!move_scan_has_both_roots(&both[..1], &[], source, dest, canonical));
+    for unread in [source, dest, canonical] {
+        assert!(!move_scan_has_both_roots(&both, &[unread.to_path_buf()], source, dest, canonical));
+    }
+    assert!(move_scan_has_both_roots(&both, &["/fixture/other".into()], source, dest, canonical));
 }
 
 // A local scan can remove the InstalledGame row entirely, so the normal move
@@ -2102,6 +2170,18 @@ pub(super) fn show_modal(
     f: &mut Frame,
     id: AppId,
 ) -> Option<f32> {
+    if matches!(bp.manage.review.as_ref(), Some(Review::StopReturn(_))) {
+        if ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard()
+            && let Some(Review::StopReturn(review)) = bp.manage.review.take()
+        {
+            let input = ui.ctx().data(|d| d.get_temp::<Input>(Id::NULL));
+            let visit = stop_visit(bp, f, ui.ctx(), input.as_ref());
+            let observed = stoppable_move(bp, ui, f, id).map(|snapshot| &snapshot.ticket);
+            let restore = stop_return_current(&review, visit, ui.ctx().viewport_id(), observed);
+            close_stop_review(bp, &review.ticket, restore);
+        }
+        return None;
+    }
     if matches!(bp.manage.review.as_ref(), Some(Review::Stop(_))) {
         if let Some(Review::Stop(review)) = bp.manage.review.take() {
             return Some(show_stop_modal(bp, ui, f, id, review));

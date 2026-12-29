@@ -213,6 +213,8 @@ fn observe_lifecycle(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Summary {
     Moving((u64, u64)),
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    MoveAwaitingStorage,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     MoveTerminal(local::manage::MovePhase, Option<local::odin_storage::StorageError>),
     BackingUp((u64, u64)),
@@ -296,7 +298,14 @@ impl Summary {
         Some(if frac.is_finite() { frac.clamp(0.0, 1.0) } else { 0.0 })
     }
 
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    fn with_move_storage(self, verified: bool) -> Self {
+        if matches!(self, Self::Moving(_)) && !verified { Self::MoveAwaitingStorage } else { self }
+    }
+
     fn opens_downloads(self) -> bool {
+        #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+        if matches!(self, Self::MoveAwaitingStorage) { return false; }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if matches!(self, Self::MoveTerminal(..)) { return false; }
         !matches!(self, Self::Moving(_) | Self::BackingUp(_) | Self::Restoring(_))
@@ -615,6 +624,12 @@ pub(super) fn show(
     let Some(summary) = summary else {
         return false;
     };
+    // Keep the underlying worker busy. Uncertain discovery only withdraws
+    // its displayed bytes and Stop affordance; it is not a worker failure,
+    // a cancelled move, or permission to offer a new install.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let summary = summary.with_move_storage(scoped_move.is_none_or(|snapshot|
+        snapshot.phase.is_terminal() || super::move_ui::move_mounts_observed(f, &snapshot.ticket)));
 
     let selected_copy = bp.installation(f.app, id);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -645,6 +660,8 @@ pub(super) fn show(
             .unwrap_or_else(|| t!("Moving game…")).to_owned(),
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         Summary::Moving(_) => t!("Moving game…").to_owned(),
+        #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+        Summary::MoveAwaitingStorage => t!("Move status pending. Check both libraries.").to_owned(),
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         Summary::MoveTerminal(phase, failure) => move_terminal_label(phase, failure),
         Summary::Transfer(key, _) => download
@@ -681,7 +698,7 @@ pub(super) fn show(
     if let Some(snapshot) = scoped_move {
         let ticket = &snapshot.ticket;
         let destination = ticket.selection().destination_requested();
-        if matches!(summary, Summary::Moving(_)) {
+        if matches!(summary, Summary::Moving(_) | Summary::MoveAwaitingStorage) {
             text = move_status_for_copy(text, ticket.source_path(), destination);
         } else if snapshot.phase.is_terminal() {
             let phase = move_phase_label(snapshot.phase);
@@ -874,6 +891,26 @@ mod tests {
         assert!(!moving.opens_downloads());
         assert_eq!(moving.bytes(), Some((10, 10)));
         assert_eq!(Summary::Moving((1, 0)).bytes(), None);
+    }
+
+    #[test]
+    fn w52_cross_device_move_withdraws_old_bytes_without_revealing_download_actions() {
+        let download = DownloadStatus { phase: DownloadPhase::Failed, ..Default::default() };
+        let active = Summary::Moving((16, 64));
+        assert_eq!(active.with_move_storage(true).bytes(), Some((16, 64)));
+        let pending = Summary::read(Some(active), Some(&download), None, None)
+            .unwrap().with_move_storage(false);
+        assert_eq!(pending, Summary::MoveAwaitingStorage);
+        assert_eq!(pending.bytes(), None);
+        assert_eq!(pending.progress_fraction(), None);
+        assert!(!pending.opens_downloads());
+        assert_eq!(Summary::Paused.with_move_storage(false), Summary::Paused);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        for phase in [local::manage::MovePhase::Cancelled, local::manage::MovePhase::Failed] {
+            let result = Summary::MoveTerminal(phase, None);
+            assert_eq!(result.with_move_storage(false), result);
+            assert!(!result.opens_downloads());
+        }
     }
 
     #[test]
