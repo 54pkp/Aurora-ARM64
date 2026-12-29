@@ -147,6 +147,38 @@ impl Active {
         true
     }
 
+    #[cfg(any(target_os = "linux", test))]
+    fn defer_album_end_for_skip(
+        &mut self,
+        token: u64,
+        grant: &Grant,
+        generation: u64,
+        now: Instant,
+    ) -> bool {
+        // A retiring player must never clear a replacement session.
+        if self.token != token {
+            return false;
+        }
+        let fresh = |when| now.checked_duration_since(when).is_some_and(|age| age <= FRESH);
+        let defer = &self.grant == grant
+            && fresh(self.grant_seen_at)
+            && self.pending.is_some_and(|p| {
+                p.generation == generation
+                    && p.started_at.is_none()
+                    && matches!(p.action, Transport::Next | Transport::Previous)
+                    && fresh(p.queued_at)
+                    && self.view.as_ref().is_some_and(|(v, seen)| {
+                        fresh(*seen) && admitted(v, generation, p.action)
+                    })
+            });
+        if !defer {
+            // Close admission for the ended track under the same lock, before
+            // advance rechecks the grant. No new command can enter the gap.
+            self.view = None;
+        }
+        defer
+    }
+
     // The internal view is the worker's admission proof. Do not publish it
     // while a different track/player or pause state is awaiting readback.
     fn published_view(&mut self, now: Instant) -> Option<&Snapshot> {
@@ -155,7 +187,9 @@ impl Active {
             return None;
         }
         if let Some(pending) = self.pending {
-            if !pending.is_confirmed(view, *seen) {
+            if !pending.is_confirmed(view, *seen)
+                && !pending.has_post_deadline_toggle_readback(view, *seen)
+            {
                 return None;
             }
             self.pending = None;
@@ -205,6 +239,17 @@ impl PendingTransport {
                 Transport::Next | Transport::Previous => view.generation > self.generation,
                 Transport::Stop => false,
             }
+    }
+
+    fn has_post_deadline_toggle_readback(self, view: &Snapshot, seen: Instant) -> bool {
+        // The serial worker has returned from Pause/Resume before polling this
+        // same track. After the deadline, release the wait using its actual
+        // state, never a guessed success. A skip still needs a new generation.
+        matches!(self.action, Transport::Pause | Transport::Resume)
+            && self.generation == view.generation
+            && self.started_at
+                .and_then(|started| seen.checked_duration_since(started))
+                .is_some_and(|elapsed| elapsed >= FRESH)
     }
 }
 type Shared = Arc<Mutex<Option<Active>>>;
@@ -446,6 +491,86 @@ mod tests {
     }
 
     #[test]
+    fn w52_album_eof_preserves_only_the_original_queued_skip() {
+        let grant = Grant {
+            owner: 1,
+            epoch: 2,
+            catalog_turn: 3,
+            app_id: 4,
+            root: "synthetic".into(),
+            installed: (1, None, None),
+        };
+        for (action, has_next, has_previous) in [
+            (Transport::Next, true, false),
+            (Transport::Previous, false, true), // Last track: no automatic successor.
+        ] {
+            let mut active = Active::new(grant.clone(), 5);
+            let now = active.grant_seen_at;
+            let view = Snapshot {
+                app_id: 4,
+                title: "Synthetic outgoing track".into(),
+                paused: false,
+                can_next: has_next,
+                can_previous: has_previous,
+                generation: 6,
+            };
+            active.view = Some((view, now));
+            let pending = PendingTransport {
+                generation: 6, action, queued_at: now, started_at: None,
+            };
+            active.pending = Some(pending);
+            assert!(active.defer_album_end_for_skip(5, &grant, 6, now));
+            assert_eq!(active.pending, Some(pending));
+            assert!(active.view.is_some()); // Proof only for the already queued worker command.
+            assert!(active.published_view(now).is_none());
+            assert!(active.begin_pending(6, action, now));
+            assert!(!active.begin_pending(6, action, now));
+        }
+
+        let mut active = Active::new(grant.clone(), 8);
+        let start = active.grant_seen_at;
+        let view = Snapshot {
+            app_id: 4,
+            title: "Synthetic transition".into(),
+            paused: false,
+            can_next: true,
+            can_previous: true,
+            generation: 9,
+        };
+        let pending = PendingTransport {
+            generation: 9, action: Transport::Previous, queued_at: start, started_at: None,
+        };
+        active.view = Some((view.clone(), start));
+        active.pending = Some(pending);
+        assert!(!active.defer_album_end_for_skip(5, &grant, 6, start));
+        assert!(active.view.is_some()); // Old retirement cannot hide a replacement.
+        let later = start + FRESH + Duration::from_millis(1);
+        active.grant_seen_at = later;
+        active.view = Some((view.clone(), later));
+        assert!(!active.defer_album_end_for_skip(8, &grant, 9, later)); // New polls cannot extend a press.
+        assert!(active.view.is_none());
+
+        for rejected in [
+            None,
+            Some(PendingTransport { action: Transport::Pause, ..pending }),
+            Some(PendingTransport { generation: 10, ..pending }),
+            Some(PendingTransport { started_at: Some(start), ..pending }),
+        ] {
+            active.grant_seen_at = start;
+            active.view = Some((view.clone(), start));
+            active.pending = rejected;
+            assert!(!active.defer_album_end_for_skip(8, &grant, 9, start));
+            assert!(active.view.is_none()); // No new admission after EOF classification.
+        }
+
+        active.view = Some((view, start));
+        active.pending = Some(pending);
+        let replaced_grant = Grant { catalog_turn: 7, ..grant };
+        assert!(!active.defer_album_end_for_skip(8, &replaced_grant, 9, start));
+        assert!(active.view.is_none());
+    }
+
+    #[test]
     fn w52_soundtrack_readback_retires_controls_while_transport_is_pending() {
         let grant = Grant {
             owner: 1, epoch: 1, catalog_turn: 1, app_id: 2,
@@ -519,6 +644,82 @@ mod tests {
         assert!(retired.is_none());
         assert!(Active::new(grant, 9).published_view(after).is_none());
     }
+    #[test]
+    fn w52_wrong_toggle_readback_releases_only_after_same_track_deadline() {
+        let grant = Grant {
+            owner: 1,
+            epoch: 2,
+            catalog_turn: 3,
+            app_id: 4,
+            root: "synthetic".into(),
+            installed: (1, None, None),
+        };
+        for (action, paused) in [(Transport::Pause, false), (Transport::Resume, true)] {
+            let mut active = Active::new(grant.clone(), 5);
+            let start = active.grant_seen_at;
+            let view = Snapshot {
+                app_id: 4,
+                title: "Current synthetic track".into(),
+                paused,
+                can_next: true,
+                can_previous: true,
+                generation: 6,
+            };
+            active.view = Some((view.clone(), start));
+            active.pending = Some(PendingTransport {
+                generation: 6, action, queued_at: start, started_at: None,
+            });
+            assert!(active.begin_pending(6, action, start));
+            let deadline = start + FRESH;
+            active.view = Some((view.clone(), deadline - Duration::from_millis(1)));
+            assert!(active.published_view(deadline).is_none()); // Old poll: clock alone proves nothing.
+            active.view = None;
+            assert!(active.published_view(deadline).is_none()); // No player truth.
+            active.view = Some((Snapshot { generation: 7, ..view.clone() }, deadline));
+            assert!(active.published_view(deadline).is_none()); // Different track.
+            active.view = Some((view.clone(), deadline));
+            assert_eq!(active.published_view(deadline), Some(&view)); // Still unpaused/paused, respectively.
+            assert!(active.pending.is_none());
+        }
+    }
+
+    #[test]
+    fn w52_skip_cannot_release_on_old_track_after_toggle_deadline() {
+        let grant = Grant {
+            owner: 1,
+            epoch: 2,
+            catalog_turn: 3,
+            app_id: 4,
+            root: "synthetic".into(),
+            installed: (1, None, None),
+        };
+        for action in [Transport::Next, Transport::Previous] {
+            let mut active = Active::new(grant.clone(), 5);
+            let start = active.grant_seen_at;
+            let view = Snapshot {
+                app_id: 4,
+                title: "Outgoing synthetic track".into(),
+                paused: false,
+                can_next: true,
+                can_previous: true,
+                generation: 6,
+            };
+            active.view = Some((view.clone(), start));
+            active.pending = Some(PendingTransport {
+                generation: 6, action, queued_at: start, started_at: None,
+            });
+            assert!(active.begin_pending(6, action, start));
+            let later = start + FRESH + Duration::from_millis(1);
+            active.view = Some((view.clone(), later));
+            assert!(active.published_view(later).is_none());
+            assert!(active.pending.is_some());
+            let next = Snapshot { generation: 7, ..view };
+            active.view = Some((next.clone(), later));
+            assert_eq!(active.published_view(later), Some(&next));
+            assert!(active.pending.is_none());
+        }
+    }
+
     #[test]
     fn w44_transport_is_bound_to_observed_track_and_buttons() {
         let view = Snapshot {
