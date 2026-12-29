@@ -962,6 +962,11 @@ impl EvdevReports {
 #[derive(Default)]
 pub(super) struct FreshSdlRates {
     high_water: [u64; 2],
+    // Equal timestamps are benign only when the actual sample agrees.
+    last_rate: [Option<[f32; 3]>; 2],
+    // The SDL reader passes the same receipt time for a whole drained queue.
+    // Remember its per-clock starting watermark, not just adjacent intervals.
+    delivery_start: [Option<(std::time::Instant, u64)>; 2],
     live: Option<(std::time::Instant, TimedRate)>,
     discontinuity: bool,
     clock_change: bool,
@@ -977,18 +982,35 @@ impl FreshSdlRates {
         };
         let prior = self.high_water[lane];
         if sample.ns <= prior {
-            // Identical reports are ordinary replay: never refresh their age.
-            // A reversal of the currently selected clock, however, retires
-            // the held absolute reading and every relative/calibration lease.
-            // Keep its high water so the reversal cannot revive old packets.
-            if sample.ns < prior && self.live.is_some_and(|(_, current)| current.clock == sample.clock) {
+            // Exact replay cannot refresh age. A duplicate timestamp with
+            // different rates is contradictory even if the reader has since
+            // selected another clock: do not keep projecting that delivery.
+            // A strict reversal of the current clock also retires the held
+            // reading, but a historical packet on an inactive clock does not.
+            let conflicting_duplicate = prior != 0 && sample.ns == prior
+                && self.last_rate[lane] != Some(sample.degrees_per_second);
+            let reversed_current = sample.ns < prior
+                && self.live.is_some_and(|(_, current)| current.clock == sample.clock);
+            if conflicting_duplicate || reversed_current {
                 self.discontinuity = true;
                 self.discard();
             }
             return false;
         }
         self.high_water[lane] = sample.ns;
-        if prior != 0 && std::time::Duration::from_nanos(sample.ns - prior) >= super::GYRO_REPORT_MAX_AGE {
+        self.last_rate[lane] = Some(sample.degrees_per_second);
+        let first_ns = match self.delivery_start[lane] {
+            Some((received, first)) if received == now => first,
+            // Include the preceding accepted watermark: this is also where
+            // the downstream relative integrator can start.
+            _ => if prior == 0 { sample.ns } else { prior },
+        };
+        self.delivery_start[lane] = Some((now, first_ns));
+        if std::time::Duration::from_nanos(sample.ns - first_ns) >= super::GYRO_REPORT_MAX_AGE {
+            // Individually short intervals can still represent a long queued
+            // backlog. Existing callers retire the output scope on this flag
+            // before using the freshly drained batch. The newest report may
+            // be a new anchor, never a replay of the whole old motion span.
             self.discontinuity = true;
         }
         if !sample.degrees_per_second.iter().all(|v| v.is_finite()) {
@@ -1592,6 +1614,118 @@ mod tests {
         lease.discard();
         assert!(!lease.accept(motion(99, MotionClock::Sdl, [3.; 3]), now));
         assert_eq!(lease.current(now), None);
+    }
+
+    #[test]
+    fn w51_sdl_duplicate_timestamp_requires_identical_rates_even_after_clock_switch() {
+        use std::time::{Duration, Instant};
+        let epoch = Instant::now();
+        let first = motion(40_000_000, MotionClock::SdlDevice, [1., -8., 0.]);
+        let second = motion(90_000_000, MotionClock::Sdl, [0., -30., 0.]);
+        let mut rates = FreshSdlRates::default();
+        assert!(rates.accept(first, epoch));
+        assert!(rates.accept(second, epoch));
+        assert!(rates.take_clock_change());
+        // An honest replay on either clock must not retire or renew the
+        // actual current report.
+        let later = epoch + Duration::from_millis(8);
+        assert!(!rates.accept(first, later));
+        assert!(!rates.accept(second, later));
+        assert!(!rates.take_discontinuity());
+        assert_eq!(rates.current_report(later).unwrap().1, epoch);
+        // Two different angular velocities cannot refer to the same sensor
+        // report. Invalidate even when the contradictory report's clock is
+        // no longer selected. The watermark survives so no replay reopens it.
+        let conflict = TimedRate { degrees_per_second: [1., 800., 0.], ..first };
+        assert!(!rates.accept(conflict, later));
+        assert!(rates.take_discontinuity());
+        assert!(rates.current(later).is_none());
+        assert!(!rates.accept(first, later));
+        assert!(!rates.accept(second, later));
+        assert!(rates.current(later).is_none());
+        let new = TimedRate { ns: second.ns + 8_000_000, ..second };
+        assert!(rates.accept(new, later));
+        assert_eq!(rates.current(later), Some(second.degrees_per_second));
+        assert!(!rates.take_discontinuity());
+        // A malformed same-clock repeated sample is not an innocent repeat.
+        let malformed = TimedRate { degrees_per_second: [0., f32::NAN, 0.], ..new };
+        assert!(!rates.accept(malformed, later));
+        assert!(rates.take_discontinuity());
+        assert!(rates.current(later).is_none());
+    }
+
+    #[test]
+    fn w51_sdl_one_drained_backlog_retires_live_output_without_losing_next_real_motion() {
+        use std::time::{Duration, Instant};
+        let epoch = Instant::now();
+        let held = GyroTriggerState { button_hold: true, ..Default::default() };
+        let released = GyroTriggerState::default();
+        for clock in [MotionClock::Sdl, MotionClock::SdlDevice] {
+            for behavior in [GyroBehavior::AsRightStick, GyroBehavior::AsLeftStick,
+                GyroBehavior::AsDpad, GyroBehavior::AsMouse] {
+                let cfg = GyroConfig { behavior, activation: GyroActivation::ButtonHold,
+                    activation_button_mask: 0x1000, ..mouse_cfg() };
+                let mut cache = FreshSdlRates::default();
+                let mut aim = AimStream::default();
+                aim.configure(42, Some(cfg), GyroBias::default());
+                let sample = |ms: u64| motion(ms * 1_000_000, clock, [0., -100., 0.]);
+                // Actual scope admission: acquisition cannot use its drained
+                // sample. Later live reports and the old healthy scope can.
+                assert!(cache.accept(sample(1), epoch));
+                assert!(!aim.admit_scoped_live(true, false, true, held));
+                let next = epoch + Duration::from_millis(8);
+                assert!(cache.accept(sample(9), next));
+                assert!(!cache.take_discontinuity());
+                assert!(aim.admit_scoped_live(true, true, true, held));
+                if behavior == GyroBehavior::AsMouse {
+                    assert!(aim.relative(sample(9), held).is_empty());
+                } else {
+                    assert!(aim.gamepad(cache.current(next), held).is_some());
+                }
+                // The SDL production pump gives every event in this poll the
+                // same receipt Instant. No adjacent delta is >=150ms, but
+                // their total relative to the existing 9ms anchor is 150ms.
+                let drained = next + Duration::from_millis(8);
+                for ms in [49, 99, 149, 159] {
+                    assert!(cache.accept(sample(ms), drained));
+                }
+                assert!(cache.take_discontinuity());
+                // The producer retires the scope before admitting or
+                // integrating the drained batch. A fresh newest sample is
+                // not permission to replay all the preceding old movement.
+                aim.retire_live();
+                assert!(!aim.admit_scoped_live(true, false, true, held));
+                assert!(cache.current(drained).is_some());
+                assert!(!aim.admit_scoped_live(true, true, false, held));
+                assert_eq!(aim.remainder, [0.0; 2]);
+                assert!(!aim.admit_scoped_live(true, true, false, released));
+                let next = drained + Duration::from_millis(8);
+                assert!(cache.accept(sample(167), next));
+                assert!(!cache.take_discontinuity());
+                assert!(!aim.admit_scoped_live(true, true, true, held));
+                let next = next + Duration::from_millis(8);
+                assert!(cache.accept(sample(175), next));
+                assert!(!cache.take_discontinuity());
+                assert!(aim.admit_scoped_live(true, true, true, held));
+                if behavior == GyroBehavior::AsMouse {
+                    assert!(aim.relative(sample(175), held).is_empty());
+                    assert_eq!(aim.relative(sample(185), held).dx, 1);
+                } else {
+                    let output = aim.gamepad(cache.current(next), held);
+                    assert!(matches!(output,
+                        Some(GyroOutput::RightStick { x, .. } | GyroOutput::LeftStick { x, .. }) if x > 0.0)
+                        || matches!(output, Some(GyroOutput::Dpad(d)) if d.right && !d.left));
+                }
+            }
+        }
+        // Distinct healthy deliveries do not accumulate a permanent backlog
+        // fence, including sustained motion far longer than the expiry limit.
+        let mut cache = FreshSdlRates::default();
+        for ms in (1..=401).step_by(8) {
+            let at = epoch + Duration::from_millis(ms);
+            assert!(cache.accept(motion(ms * 1_000_000, MotionClock::SdlDevice, [0.; 3]), at));
+            assert!(!cache.take_discontinuity());
+        }
     }
 
     #[test]
