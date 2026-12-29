@@ -700,6 +700,18 @@ fn reviewed_footer_target(
     selected.filter(|&key| presented == Some(key) && (outer_scroll || recheck_visible))
 }
 
+// The readable-row witness must describe the exact bytes that were painted.
+// The full catalog/request identity is independently retained by Seen::follow;
+// equal-size changes must still retire the old selection there.
+fn install_readable_presentation(
+    key: Id, title: &str, status: &str, row_width: f32, ms: f32,
+    estimate: &CurrentInstallEstimate, long: bool,
+) -> Id {
+    let bytes = estimate.bytes();
+    key.with(("install-readable", title, status,
+        row_width.to_bits(), ms.to_bits(), bytes.lower_bound, bytes.total, long))
+}
+
 type InstallVisit = (model::SteamId, u64, u64, AppId);
 
 #[derive(Clone, Copy)]
@@ -1349,8 +1361,8 @@ pub(crate) fn locations(
                     || lines.size().x > title_w || lines.mesh_bounds.right() > title_w);
                 let long = steam_skin && (status_spills || status_clips
                     || paint::text_width(ui.painter(), &title, title_font.clone()) > title_w);
-                let presentation = key.with(("install-readable", &title, &status,
-                    row_width.to_bits(), ms.to_bits(), estimate.total, long));
+                let presentation = install_readable_presentation(
+                    key, &title, &status, row_width, ms, &estimate, long);
                 if selected { current_presentation = Some(presentation); }
 
                 let row_h = if steam_skin { install_status_row_height(steam_row_h, ms, stack.as_deref()) } else { (62.0 * s).max(44.0) };
@@ -3474,6 +3486,29 @@ mod tests {
             assert_eq!(current.first, current.frame);
             assert_eq!(confirmation(Some(chosen), current.presented == Some(chosen), false, "windows"), Location::Review);
         }
+    }
+
+    #[test]
+    fn w52_install_readable_witness_uses_current_estimate_size_projection() {
+        let row = Id::unique("synthetic install readable row");
+        let presented = |estimate: &CurrentInstallEstimate| install_readable_presentation(
+            row, "Synthetic storage", "Synthetic status", 580.0, 1.42, estimate, true);
+        let mut known = CurrentInstallEstimate { owner: 7, login: 11, app: 42, ..Default::default() };
+        known.request.lower_bound = 64;
+        known.request.total = Some(64);
+        let mut unknown = known.clone();
+        unknown.request.total = None;
+        let mut larger_lower_bound = unknown.clone();
+        larger_lower_bound.request.lower_bound = 65;
+        let mut different_total = known.clone();
+        different_total.request.lower_bound = 128;
+        different_total.request.total = Some(128);
+        assert_eq!(presented(&known), presented(&known.clone()));
+        assert_ne!(presented(&known), presented(&unknown));
+        assert_ne!(presented(&known), presented(&different_total));
+        assert_ne!(presented(&unknown), presented(&larger_lower_bound));
+        // Equal-byte catalog identity is separately covered by the exact
+        // Seen estimate regression immediately below, not a display hash.
     }
 
     #[test]

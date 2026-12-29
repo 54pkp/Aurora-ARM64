@@ -322,9 +322,14 @@ impl super::Library {
         // Manifest readback at the explicit Apply edge, never a desired build
         // or an earlier cached value. The existing queue validates Target too.
         if &local::manage::installed_build(game) != installed_build { return false; }
+        // This is an explicit update of the exact existing copy, not a new
+        // installation picker. Its current build/manifest/volume evidence was
+        // checked above; a new-install estimate is neither available nor a
+        // substitute for that evidence.
         self.queue_install_as(ctx, id, Some(game.library.clone()), String::new(),
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))] None,
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))] false)
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))] false,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))] None)
     }
 
     pub(crate) fn update_controls(
