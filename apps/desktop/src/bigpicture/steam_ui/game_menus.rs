@@ -4846,7 +4846,8 @@ fn w194_compat_back_restores_the_real_opener_without_writing() {
     let mut state = manage::ManageState::default();
     state.gap5_tools = Some(manage::Gap5Tools { owner:7, id:42, path:None, current:None,
         properties_generation:1, initial_index:0,
-        options:vec![(None,"Automatic".into()),(Some("stub".into()),"Stub tool".into())], armed:false });
+        options:vec![(None,"Automatic".into()),(Some("stub".into()),"Stub tool".into())],
+        registrations: Vec::new(), armed:false });
     let mut focus = crate::bigpicture::focus::Focus::default();
     assert!(state.cancel_inline_confirm(&mut focus));
     assert!(state.gap5_tools.is_none() && focus.current == Some(Id::unique(("bp-manage-compat-tool",42u32))));
@@ -7488,17 +7489,22 @@ fn draw_properties_inner(
             ui.ctx().data_mut(|d| d.remove::<PropertiesPickerReturn>(compat_back_key));
             match outcome {
                 SpDropdownOutcome::Selected(i) if i < sheet.options.len() && Some(i) != selected => {
-                    // Re-check the displayed key, not just the row index, before any explicit save.
-                    let choice = &sheet.options[i].0;
+                    // Both controller and pointer selection come through this
+                    // one checked write with the registration shown at open.
+                    let choice = sheet.options[i].0.as_deref();
                     refresh_steam_compat_display(ui, bp, sheet.owner, id);
-                    let fresh = manage::gap5_tool_choices(bp,sheet.owner,id,installed.as_ref(),app,true);
-                    if compat_scope.as_ref().is_some_and(|scope| scope.copy.as_ref()
-                        .is_none_or(|(_, copy)| copy.still_current()))
-                        && client::runtime_config::get(id).compat_tool == sheet.current
-                        && sheet.selection_still_eligible(&fresh, choice.as_deref())
-                    {
-                        match client::runtime_config::set_compat_tool(id,choice.clone()) {
-                            Ok(saved) if saved.compat_tool.as_deref() == choice.as_deref() =>
+                    let mut fresh = manage::gap5_tool_choices(bp,sheet.owner,id,installed.as_ref(),app,true);
+                    fresh.properties_generation = compat_visit.generation;
+                    if sheet.selection_still_eligible(&fresh, choice) {
+                        let scope_is_current = || compat_scope.as_ref().is_some_and(|scope| {
+                            scope.app == id && scope.owner == f.app.state.steam_id
+                                && scope.epoch == f.app.state.launch_epoch
+                                && scope.copy.as_ref().is_none_or(|(_, copy)| copy.still_current())
+                        });
+                        match client::runtime_config::set_compat_tool_if_current_with_registration(
+                            id, sheet.current.as_deref(), choice, sheet.registration(choice), scope_is_current,
+                        ) {
+                            Ok(saved) if saved.compat_tool.as_deref() == choice =>
                                 manage::invalidate_gap5_choice(bp,id,installed.as_ref()),
                             Ok(_) => f.actions.push(extensions::Action::Toast(
                                 t!("The saved compatibility selection could not be verified.").into(),
@@ -12294,7 +12300,8 @@ mod tests {
                 ctx.data_mut(|d| d.insert_temp(key, back));
                 bp.manage.gap5_tools = Some(manage::Gap5Tools {
                     owner: 7, id: 42, path: None, current: None, properties_generation: 1,
-                    initial_index: 0, options: vec![(None, "Automatic".into())], armed: true,
+                    initial_index: 0, options: vec![(None, "Automatic".into())],
+                    registrations: Vec::new(), armed: true,
                 });
                 bp.focus.current = Some(row);
                 if wrong_visit { bp.page_focus_epoch = bp.page_focus_epoch.wrapping_add(1); }

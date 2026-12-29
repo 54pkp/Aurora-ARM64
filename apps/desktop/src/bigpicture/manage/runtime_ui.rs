@@ -27,7 +27,7 @@ use crate::bigpicture::steam_ui::game_menus::{
 #[cfg(target_os = "linux")]
 use super::{BigPicture, Frame, Page, compact_row, heading, paint};
 #[cfg(target_os = "linux")]
-use client::runtime_config;
+use client::runtime_config::{self, CompatToolRegistration};
 #[cfg(target_os = "linux")]
 use egui::{Align2, Id, Rect, Ui, pos2, vec2};
 #[cfg(target_os = "linux")]
@@ -74,6 +74,7 @@ struct MetadataProbe {
     override_tool: Option<String>,
     at: Instant,
     tools: Vec<DiscoveredTool>,
+    registrations: Vec<CompatToolRegistration>,
     default_display: Option<String>,
 }
 
@@ -132,13 +133,16 @@ impl Panel {
     #[cfg(target_os = "linux")]
     pub(super) fn metadata_tool_choices(
         &mut self, owner: model::SteamId, app: AppId, native: bool, windows: bool,
-    ) -> Vec<ToolOption> {
+    ) -> (Vec<ToolOption>, &[CompatToolRegistration]) {
         if !windows {
-            return tool_choices(native, false, None, &[]);
+            return (tool_choices(native, false, None, &[]), &[]);
         }
         self.refresh_metadata_probe(owner, app);
-        let Some(probe) = &self.metadata_probe else { return tool_choices(native, windows, None, &[]) };
-        tool_choices(native, windows, probe.default_display.as_deref(), &probe.tools)
+        let Some(probe) = &self.metadata_probe else {
+            return (tool_choices(native, windows, None, &[]), &[]);
+        };
+        (tool_choices(native, windows, probe.default_display.as_deref(), &probe.tools),
+            &probe.registrations)
     }
 
     #[cfg(target_os = "linux")]
@@ -162,16 +166,11 @@ impl Panel {
         if self.metadata_probe.as_ref().is_none_or(|probe| {
             probe.owner != owner || probe.app != app || probe.override_tool != override_tool || probe.at.elapsed() >= PROBE_TTL
         }) {
-            let tools = runtime_config::discovered_tools();
-            // This provider reads local discovery and Steam mapping metadata
-            // only; no synthetic executable path or architecture-by-name.
-            let resolved = runtime_config::inspect_default_compat_tool(app);
-            let default_display = resolved.and_then(|tool| {
-                (named_compat_tool_eligibility(&tools, &tool.name, HOST_NEEDS_ARM64) == Ok(&tool))
-                    .then_some(tool.display)
-            });
+            // Capture the choices and their witnesses together, without
+            // probing a fabricated installation path for a metadata-only app.
+            let (tools, registrations, default_display) = runtime_config::inspect_metadata_compat_tools(app);
             self.metadata_probe = Some(MetadataProbe {
-                owner, app, override_tool, at: Instant::now(), tools, default_display,
+                owner, app, override_tool, at: Instant::now(), tools, registrations, default_display,
             });
         }
     }
@@ -1449,6 +1448,7 @@ mod tests {
         GameRuntimeSnapshot {
             config,
             tools,
+            tool_registrations: Vec::new(),
             default_tool_display: default_tool_display.map(str::to_owned),
             has_native_build: true,
             has_windows_build: true,
