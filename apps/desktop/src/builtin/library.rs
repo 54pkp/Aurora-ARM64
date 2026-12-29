@@ -2289,6 +2289,13 @@ pub(crate) fn download_action_for_copy(
         .map(|d| MainAction::DownloadIssue { paused: d.paused, failed: true })
 }
 
+/// The primary controls only show a cloud wait for an authenticated, current
+/// begin for this app. The legacy busy latch can precede its login epoch;
+/// launch admission and cloud mutation guards are separate.
+pub(crate) fn shows_current_cloud_sync(state: &client::State, id: AppId) -> bool {
+    state.current_cloud_presentation(id) == Some(client::state::CurrentCloudPresentation::Syncing)
+}
+
 fn installed_action(state: &client::State, game: &InstalledGame, available: impl FnOnce() -> bool) -> MainAction {
     let id = game.app_id;
     if state.playing == Some(id) {
@@ -2297,7 +2304,7 @@ fn installed_action(state: &client::State, game: &InstalledGame, available: impl
         MainAction::Preparing
     } else if update_blocks_play(state, game, available) {
         MainAction::Update
-    } else if state.cloud_syncing.contains(&id) {
+    } else if shows_current_cloud_sync(state, id) {
         MainAction::Syncing
     } else {
         MainAction::Play
@@ -7233,8 +7240,8 @@ impl Library {
                                     ctx.send(Command::SkipShaderCompile { app_id: id });
                                 }
                             }
-                            Some(_) if ctx.state.cloud_syncing.contains(&id) => {
-                                // Like Steam: the game starts once its saves are in sync.
+                            Some(_) if shows_current_cloud_sync(ctx.state, id) => {
+                                // Only a current sync can replace the primary control.
                                 ui.add_enabled_ui(false, |ui| w::button(ui, t, Some(icons::CLOUD_CHECK), t!("Syncing Steam Cloud…"), w::Kind::Play, w::Size::Lg));
                                 ui.add(egui::Spinner::new().color(t.accent));
                             }
@@ -11388,6 +11395,117 @@ mod themed_library_tests {
         state.apply(&Event::GameStopped { app_id: 42 });
         assert_eq!(action(&state, &game), MainAction::Update);
         assert_eq!(installed_action(&state, &game, || false), MainAction::Play);
+    }
+
+    fn cloud_stage_fixture(app_id: AppId) -> InstalledGame {
+        InstalledGame {
+            app_id,
+            name: "Fixture".into(),
+            install_dir: "/fixture/game".into(),
+            library: "/fixture".into(),
+            size_on_disk: 0,
+            last_updated: None,
+            last_update_bytes: None,
+            last_played: None,
+            playtime_minutes: None,
+            state: model::InstallState::Installed,
+        }
+    }
+
+    #[test]
+    fn w52_cloud_cta_requires_the_current_authenticated_begin() {
+        use client::{Event, Link, State};
+
+        let mut state = State::default();
+        let game = cloud_stage_fixture(42);
+        let app_id = game.app_id;
+        let login = || Event::LoggedIn { steam_id: 7, account: "fixture".into() };
+        state.apply(&login());
+        state.apply(&Event::Link(Link::Online));
+        state.apply(&Event::CloudSyncing { app_id });
+        // Reproduce the real pre-epoch latch rather than merely an empty state.
+        assert!(state.cloud_syncing.contains(&app_id));
+        assert!(!shows_current_cloud_sync(&state, app_id));
+        assert_eq!(installed_action(&state, &game, || false), MainAction::Play);
+        state.launching = Some(app_id);
+        assert_eq!(installed_action(&state, &game, || false), MainAction::Preparing);
+        state.launching = None;
+
+        state.apply(&Event::LaunchEpoch { owner: 7, epoch: 9 });
+        state.cloud_syncing.insert(app_id); // current login, no matching begin
+        assert!(!shows_current_cloud_sync(&state, app_id));
+        assert_eq!(installed_action(&state, &game, || false), MainAction::Play);
+        state.apply(&Event::CloudSyncing { app_id });
+        assert!(shows_current_cloud_sync(&state, app_id));
+        assert_eq!(installed_action(&state, &game, || false), MainAction::Syncing);
+        assert_eq!(installed_action(&state, &game, || true), MainAction::Update);
+        state.playing = Some(app_id);
+        assert_eq!(installed_action(&state, &game, || false), MainAction::Running);
+        state.playing = None;
+
+        state.apply(&Event::Link(Link::Reconnecting { attempt: 1, retry_in: 2 }));
+        assert!(!shows_current_cloud_sync(&state, app_id));
+        assert_eq!(installed_action(&state, &game, || false), MainAction::Play);
+        state.apply(&Event::Link(Link::Online));
+        state.apply(&Event::CloudSyncing { app_id });
+        assert!(state.cloud_syncing.contains(&app_id));
+        assert!(!shows_current_cloud_sync(&state, app_id)); // transport alone does not re-arm
+        state.apply(&login());
+        state.apply(&Event::LaunchEpoch { owner: 7, epoch: 10 });
+        assert!(!shows_current_cloud_sync(&state, app_id));
+        state.apply(&Event::CloudSyncing { app_id });
+        assert!(shows_current_cloud_sync(&state, app_id));
+    }
+
+    #[test]
+    fn w52_cloud_cta_switches_apps_and_recovers_from_a_paired_failure() {
+        use client::{Event, Link, State};
+        use client::state::CurrentCloudPresentation::{Failed, Synchronized};
+
+        let mut state = State::default();
+        let a = cloud_stage_fixture(42);
+        let b = cloud_stage_fixture(43);
+        state.apply(&Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+        state.apply(&Event::LaunchEpoch { owner: 7, epoch: 9 });
+        state.apply(&Event::Link(Link::Online));
+
+        state.apply(&Event::CloudSyncing { app_id: a.app_id });
+        assert!(shows_current_cloud_sync(&state, a.app_id));
+        assert_eq!(installed_action(&state, &a, || false), MainAction::Syncing);
+        assert!(!shows_current_cloud_sync(&state, b.app_id));
+        assert_eq!(installed_action(&state, &b, || false), MainAction::Play);
+        assert_eq!(installed_action(&state, &a, || false), MainAction::Syncing);
+        state.apply(&Event::CloudSyncing { app_id: b.app_id });
+
+        state.apply(&Event::CloudReport {
+            report: model::CloudReport {
+                app_id: a.app_id,
+                finished: 10,
+                errors: vec![(String::new(), "Cloud read failed.".into())],
+                ..Default::default()
+            },
+            held_launch: None,
+        });
+        assert_eq!(state.current_cloud_presentation(a.app_id), Some(Failed));
+        assert!(!shows_current_cloud_sync(&state, a.app_id));
+        assert_eq!(installed_action(&state, &a, || false), MainAction::Play);
+        assert_eq!(installed_action(&state, &b, || false), MainAction::Syncing);
+
+        state.apply(&Event::CloudSyncing { app_id: a.app_id });
+        assert_eq!(installed_action(&state, &a, || false), MainAction::Syncing);
+        state.apply(&Event::CloudReport {
+            report: model::CloudReport {
+                app_id: a.app_id,
+                finished: 11,
+                up_to_date: 1,
+                ..Default::default()
+            },
+            held_launch: None,
+        });
+        assert_eq!(state.current_cloud_presentation(a.app_id), Some(Synchronized));
+        assert!(!shows_current_cloud_sync(&state, a.app_id));
+        assert_eq!(installed_action(&state, &a, || false), MainAction::Play);
+        assert_eq!(installed_action(&state, &b, || false), MainAction::Syncing);
     }
 
     #[test]
