@@ -16,6 +16,7 @@ struct Scope {
     owner: model::SteamId,
     login: u64,
     playing_revision: u64,
+    wake_epoch: u64,
     visit: u64,
     apps: u64,
     local: u64,
@@ -29,6 +30,7 @@ struct Scope {
 struct Saver {
     scope: Option<Scope>,
     eligible_since: Option<Instant>,
+    last_auto_sample: Option<(Instant, u64)>,
     started: Option<Instant>,
     slides: Option<slideshow::Slideshow>,
     exhausted: bool,
@@ -76,6 +78,29 @@ impl Saver {
         *self = Self { scope: current, eligible_since: Some(now), ..Self::default() };
     }
 
+    fn stable_for(&self, now: Instant) -> Duration {
+        self.eligible_since.and_then(|since| now.checked_duration_since(since))
+            .unwrap_or(Duration::ZERO)
+    }
+
+    fn automatic_interval_lost(&self, now: Instant, idle: u64, minutes: u16) -> bool {
+        // The platform activity clock may reset before ROOT sees (or after
+        // another layer consumes) a corresponding local input edge.
+        self.last_auto_sample.is_some_and(|(at, previous_idle)| now < at || idle < previous_idle)
+            || ((self.started.is_some() || self.slides.is_some())
+                && !automatic_due(minutes, idle, self.stable_for(now)))
+    }
+
+    fn retire_cover(&mut self, now: Instant) {
+        self.started = None;
+        self.slides = None;
+        self.eligible_since = Some(now);
+        self.last_auto_sample = None;
+        self.exhausted = false;
+        self.preview_armed = None;
+        self.wake = false;
+    }
+
     fn drain_wake(&mut self, frame: u64, now: Instant, busy: bool) -> bool {
         debug_assert!(self.fence.active);
         // Held/repeated wake and the neutral release interval are activity,
@@ -90,10 +115,30 @@ impl Saver {
 fn state_id() -> Id { Id::new("w49-root-cached-screen-saver") }
 fn preview_id() -> Id { Id::new("w49-root-cached-screen-saver-preview") }
 
+#[derive(Clone, Copy)]
+struct PreviewRequest {
+    frame: u64,
+    wake_epoch: u64,
+}
+
+impl PreviewRequest {
+    fn valid_at(self, frame: u64, wake_epoch: u64) -> bool {
+        self.wake_epoch == wake_epoch
+            && frame.checked_sub(self.frame).is_some_and(|age| (1..=2).contains(&age))
+    }
+}
+
+fn saver_wake_epoch() -> u64 {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    { crate::odin_resume::recovery::global_wake_epoch() }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    { 0 }
+}
+
 pub(crate) fn request_preview(ctx: &Context) {
     if ctx.viewport_id() != ViewportId::ROOT { return; }
-    let frame = ctx.cumulative_frame_nr();
-    ctx.data_mut(|d| d.insert_temp(preview_id(), frame));
+    let request = PreviewRequest { frame: ctx.cumulative_frame_nr(), wake_epoch: saver_wake_epoch() };
+    ctx.data_mut(|d| d.insert_temp(preview_id(), request));
     ctx.request_repaint();
 }
 
@@ -198,8 +243,9 @@ fn scope(app: &crate::app::SteamApp, ctx: &Context, kind: Kind) -> Option<Scope>
     let on_ac = bp.sys_status.on_ac_power()?;
     // A game can start and end between launcher draws. The actor's actual
     // play revision prevents an old eligible_since from spanning that gap.
+    // A full wake/reconnect cycle may finish before another ROOT draw.
     Some(Scope { owner, login: app.state.launch_epoch, playing_revision: app.state.playing_revision,
-        visit: bp.page_focus_epoch,
+        wake_epoch: saver_wake_epoch(), visit: bp.page_focus_epoch,
         apps: app.apps_rev, local: app.local_rev, library: bp.library_cache_rev, on_ac,
         minutes: super::system::display_ergonomics::saver_minutes(ctx, on_ac), kind })
 }
@@ -252,10 +298,13 @@ fn intercept_native(app: &mut crate::app::SteamApp, ui: &mut Ui) -> bool {
     let now = Instant::now();
     let frame = ctx.cumulative_frame_nr();
     let mut saver = ctx.data(|d| d.get_temp::<Saver>(state_id())).unwrap_or_default();
+    let wake_epoch = saver_wake_epoch();
     let preview = ctx.data_mut(|d| {
-        let token = d.get_temp::<u64>(preview_id());
-        if token.is_some_and(|f| frame > f) { d.remove::<u64>(preview_id()); }
-        token.is_some_and(|f| frame > f && frame - f <= 2)
+        let token = d.get_temp::<PreviewRequest>(preview_id());
+        if token.is_some_and(|t| t.frame != frame || t.wake_epoch != wake_epoch) {
+            d.remove::<PreviewRequest>(preview_id());
+        }
+        token.is_some_and(|t| t.valid_at(frame, wake_epoch))
     });
     let (edge, held) = inputs(&ctx);
     let idle = app.screensaver_idle_secs(now);
@@ -270,24 +319,26 @@ fn intercept_native(app: &mut crate::app::SteamApp, ui: &mut Ui) -> bool {
         app.bigpicture.poll_resume_pin_lock();
         app.bigpicture.sys_status = app.bigpicture.system.snapshot(false, Some(&ctx));
     }
-    let current = if ui.is_enabled() { scope(app, &ctx, kind) } else { None };
+    let current = if ui.is_enabled() {
+        scope(app, &ctx, kind).filter(|s| s.wake_epoch == wake_epoch)
+    } else { None };
     let queued = app.bigpicture.queued.iter().any(|p| ordinary(*p));
     let interaction = edge || held || queued || saver.wake;
     let timeout = saver.started.is_some_and(|t| kind == Kind::Preview
-        && now.saturating_duration_since(t) >= PREVIEW_LIMIT);
+        && now.checked_duration_since(t).is_none_or(|elapsed| elapsed >= PREVIEW_LIMIT));
     let scope_lost = saver.scope_lost(current);
+    let automatic_reset = !scope_lost && current.is_some_and(|s| s.kind == Kind::Automatic
+        && saver.automatic_interval_lost(now, idle, s.minutes));
 
-    if was_active && (scope_lost || interaction || timeout ||
-        (kind == Kind::Automatic && current.is_some_and(|s| idle < u64::from(s.minutes)*60))) {
-        // No restore into a different account, page, PIN or game. Original
-        // focus was not moved by the saver and remains on its owning page.
-        saver.started = None;
-        saver.slides = None;
-        saver.eligible_since = Some(now);
-        saver.exhausted = false;
-        saver.preview_armed = None;
-        if interaction { saver.fence.begin(); clear_wake_edges(&mut app.bigpicture, ui, true); }
-        saver.wake = false;
+    if automatic_reset || (was_active && (scope_lost || interaction || timeout)) {
+        // Pending art has the same idle authority as a painted cover, but
+        // only a cover that actually drew may consume a wake gesture.
+        // Focus remains on the original page; there is nothing to restore.
+        saver.retire_cover(now);
+        if was_active && interaction {
+            saver.fence.begin();
+            clear_wake_edges(&mut app.bigpicture, ui, true);
+        }
     }
     if saver.fence.active {
         let busy = edge || held || queued || saver.wake;
@@ -306,6 +357,9 @@ fn intercept_native(app: &mut crate::app::SteamApp, ui: &mut Ui) -> bool {
         ctx.data_mut(|d| d.insert_temp(state_id(), Saver::default()));
         return false;
     };
+    if current.kind == Kind::Automatic {
+        saver.last_auto_sample = Some((now, idle));
+    }
     if interaction && saver.started.is_none() {
         saver.eligible_since = Some(now);
         saver.exhausted = false;
@@ -316,10 +370,12 @@ fn intercept_native(app: &mut crate::app::SteamApp, ui: &mut Ui) -> bool {
         saver.slides = None;
         saver.preview_armed = Some(now);
     }
-    if saver.preview_armed.is_some_and(|t| now.saturating_duration_since(t) > Duration::from_secs(2)) {
+    if saver.preview_armed.is_some_and(|t| {
+        now.checked_duration_since(t).is_none_or(|elapsed| elapsed > Duration::from_secs(2))
+    }) {
         saver.preview_armed = None;
     }
-    let stable = saver.eligible_since.map_or(Duration::ZERO, |t| now.saturating_duration_since(t));
+    let stable = saver.stable_for(now);
     let ready = match current.kind {
         Kind::Automatic => automatic_due(current.minutes, idle, stable) && !interaction,
         Kind::Preview => (saver.preview_armed.is_some() || saver.slides.is_some()) && !interaction,
@@ -329,7 +385,8 @@ fn intercept_native(app: &mut crate::app::SteamApp, ui: &mut Ui) -> bool {
     if current.kind == Kind::Automatic {
         ctx.request_repaint_after(automatic_recheck(current.minutes, idle, stable));
     }
-    if saver.started.is_none() && saver.slides.is_none() && !ready {
+    if !ready && (current.kind == Kind::Automatic
+        || (saver.started.is_none() && saver.slides.is_none())) {
         if saver.preview_armed.is_some() { ctx.request_repaint_after(Duration::from_millis(50)); }
         ctx.data_mut(|d| d.insert_temp(state_id(), saver));
         return false;
@@ -390,7 +447,8 @@ mod tests {
     }
     #[test]
     fn w49_saver_scope_changes_revoke_previous_session_and_policy() {
-        let a = Scope { owner: 42, login: 1, playing_revision: 10, visit: 1, apps: 1, local: 1, library: 1,
+        let a = Scope { owner: 42, login: 1, playing_revision: 10, wake_epoch: 1, visit: 1,
+            apps: 1, local: 1, library: 1,
             on_ac: true, minutes: 5, kind: Kind::Automatic };
         assert_ne!(a, Scope { owner: 43, ..a });
         assert_ne!(a, Scope { login: 2, ..a });
@@ -407,7 +465,7 @@ mod tests {
     #[test]
     fn w52_saver_game_roundtrip_before_next_draw_restarts_real_eligible_window() {
         let now = Instant::now();
-        let a = Scope { owner: 42, login: 1, playing_revision: 10, visit: 1,
+        let a = Scope { owner: 42, login: 1, playing_revision: 10, wake_epoch: 1, visit: 1,
             apps: 1, local: 1, library: 1, on_ac: true, minutes: 5, kind: Kind::Automatic };
         let mut saver = Saver::default();
         saver.start_scope(Some(a), now);
@@ -420,6 +478,59 @@ mod tests {
         assert!(!saver.scope_lost(Some(after_game)));
         assert_eq!(saver.eligible_since, Some(returned));
         assert!(!automatic_due(after_game.minutes, 600, returned.duration_since(saver.eligible_since.unwrap())));
+    }
+
+    #[test]
+    fn w52_saver_pending_art_retires_on_activity_without_a_root_edge() {
+        let start = Instant::now();
+        let due = start + Duration::from_secs(60);
+        let mut saver = Saver {
+            eligible_since: Some(start),
+            last_auto_sample: Some((due, 60)),
+            slides: Some(slideshow::Slideshow::new(Vec::new(), due)),
+            ..Saver::default()
+        };
+        let next = due + Duration::from_millis(1);
+        assert!(saver.started.is_none() && saver.slides.is_some());
+        assert!(!saver.automatic_interval_lost(next, 60, 1));
+        assert!(saver.automatic_interval_lost(next, 0, 1), "app received unseen activity");
+        saver.retire_cover(next);
+        assert!(saver.slides.is_none() && saver.started.is_none());
+        assert!(!saver.fence.active, "unpainted art never owned the gesture");
+        assert!(!automatic_due(1, 60, saver.stable_for(next + Duration::from_secs(59))));
+        assert!(automatic_due(1, 60, saver.stable_for(next + Duration::from_secs(60))));
+    }
+
+    #[test]
+    fn w52_saver_rollbacks_and_consumed_wakes_restart_the_full_window() {
+        let start = Instant::now();
+        let later = start + Duration::from_secs(80);
+        let earlier = start + Duration::from_secs(70);
+        let scope = Scope { owner: 42, login: 1, playing_revision: 10, wake_epoch: 4,
+            visit: 1, apps: 1, local: 1, library: 1, on_ac: true, minutes: 1, kind: Kind::Automatic };
+        let mut saver = Saver::default();
+        saver.start_scope(Some(scope), start);
+        saver.last_auto_sample = Some((later, 70));
+        assert!(automatic_due(1, 70, saver.stable_for(earlier)), "old timer would already be due");
+        assert!(saver.automatic_interval_lost(earlier, 70, 1), "clock regressed");
+        saver.retire_cover(earlier);
+        assert_eq!(saver.stable_for(earlier), Duration::ZERO);
+        let after_wake = Scope { wake_epoch: 5, ..scope };
+        assert!(saver.scope_lost(Some(after_wake)), "pending sleep state can already be drained");
+        saver.start_scope(Some(after_wake), later);
+        assert!(!automatic_due(1, 300, saver.stable_for(later)));
+        assert!(automatic_due(1, 360, saver.stable_for(later + Duration::from_secs(60))));
+    }
+
+    #[test]
+    fn w52_saver_preview_is_only_next_two_frames_of_its_wake_epoch() {
+        let request = PreviewRequest { frame: 40, wake_epoch: 6 };
+        assert!(!request.valid_at(40, 6));
+        assert!(request.valid_at(41, 6));
+        assert!(request.valid_at(42, 6));
+        assert!(!request.valid_at(43, 6));
+        assert!(!request.valid_at(39, 6));
+        assert!(!request.valid_at(41, 7), "pre-wake preview cannot lay a cover after wake");
     }
 
     #[test]
