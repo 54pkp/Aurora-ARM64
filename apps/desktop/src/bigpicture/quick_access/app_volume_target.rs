@@ -1475,6 +1475,10 @@ impl Gate {
         );
         let binding = presentation.as_ref().filter(|_| usable && rows.active).cloned();
         let current = backend.is_pulse().then(|| stream.observed_pulse_volume()).flatten();
+        // A dedicated gain control has no mute authority. Present only the
+        // mute bit of the very stream admitted for this frame's gain row;
+        // a transient action budget must not hide a certified mute readback.
+        let dedicated_muted = !show_mute && dedicated_mute_confirmed(stream, backend, presentation.as_ref());
         let (pressed, down, released, pointer) = ctx.input(|i| {
             (
                 i.pointer.button_pressed(egui::PointerButton::Primary),
@@ -1510,7 +1514,7 @@ impl Gate {
             rows,
             level_step,
             &key,
-            super::icons::SPEAKER_HIGH,
+            if dedicated_muted { super::icons::SPEAKER_X } else { super::icons::SPEAKER_HIGH },
             name,
             current,
             0,
@@ -1524,6 +1528,12 @@ impl Gate {
         let gain_visible = gain_rect.is_some();
         if label_overflows {
             draw_track_overflow(rows, name);
+        }
+        if dedicated_muted {
+            // Not a control: no focus ID, response, action, or mute lease.
+            // Steam's generic per-app level has no leading glyph, so paint
+            // the mute icon here as well as retaining the actual gain.
+            draw_dedicated_mute_note(rows, name);
         }
         let mute = stream.observed_pulse_mute().filter(|_| backend.is_pulse());
         let mute_id = qa_id(&format!("{key}:mute"));
@@ -1685,6 +1695,53 @@ fn numbered_track_label(role: Option<&str>, name: &str, ordinal: usize, total: u
         Some(role) => format!("{ordinal}/{total} \u{00b7} {role} \u{00b7} {name}"),
         None => format!("{ordinal}/{total} \u{00b7} {name}"),
     }
+}
+
+/// The callers have already selected and checked presentation authority.
+/// Recheck the exact stream fingerprint rather than guessing from its label,
+/// gain, legacy Boolean, or a different stream in the same app's cohort.
+fn dedicated_mute_confirmed(
+    stream: &AppAudioStream,
+    backend: StreamBackend,
+    presentation: Option<&Binding>,
+) -> bool {
+    backend == StreamBackend::ObservedPulseSinkInput
+        && stream.observed_pulse_mute() == Some(true)
+        && presentation.is_some_and(|binding| {
+            !matches!(&binding.kind, BindingKind::Mixer)
+                && binding.kind.is_live()
+                && binding.owner.is_some()
+                && numeric_id(&stream.stream_id) == Some(binding.numeric_id)
+                && stream.stream_id == binding.numeric_id.to_string()
+                && stream.app_id == binding.app_id
+                && stream.app_name == binding.app_name
+                && stream.binary_name == binding.binary_name
+                && stream.pulse_receipt.is_some_and(|receipt| {
+                    receipt.same_track(binding.receipt) && receipt.secure_process().is_some()
+                })
+        })
+}
+
+fn draw_dedicated_mute_note(rows: &mut DrawerRows<'_>, name: &str) {
+    // Prefix status and the existing recovery route before a possibly long
+    // app label; the numbered name ties this note to the correct cohort row.
+    // Reserve only the actual text height; the clipped painter registers no hit.
+    let s = rows.s;
+    let p = rows.ui.painter().with_clip_rect(rows.clip.intersect(rows.ui.clip_rect()));
+    let color = rows.theme.text_dim;
+    let text = format!("{} · {} · {name}", super::t!("Muted"),
+        super::t!("Use the mixer to unmute."));
+    let mut job = egui::text::LayoutJob::simple(text, super::w::font(17.5 * s),
+        color, (rows.span.span() - 36.0 * s).max(1.0));
+    job.wrap.max_rows = 4;
+    job.wrap.break_anywhere = true;
+    job.wrap.overflow_character = Some('\u{2026}');
+    let galley = p.layout_job(job);
+    let height = galley.size().y.max(22.0 * s);
+    p.text(egui::pos2(rows.span.min + 4.0 * s, rows.y),
+        egui::Align2::LEFT_TOP, super::icons::SPEAKER_X, super::w::font(22.0 * s), color);
+    p.galley(egui::pos2(rows.span.min + 32.0 * s, rows.y), galley, color);
+    rows.y += height + 16.0 * s;
 }
 
 fn track_label_overflows(rows: &DrawerRows<'_>, name: &str, steam_skin: bool) -> bool {
@@ -3476,9 +3533,99 @@ mod tests {
     }
 
     #[test]
+    fn w52_dedicated_muted_cohort_paints_only_the_confirmed_stream_with_its_gain() {
+        let _witness = SyntheticLaunch::new(w52_observed_launch());
+        let first = w37_secure_game_track(41, 74, 19, 80).replace("Mute: no", "Mute: yes");
+        let second = w37_secure_game_track(42, 75, 19, 21).replace("Mute: no", "Mute: unknown");
+        let mut streams = w33_observed(&format!("{second}{first}"));
+        streams.iter_mut().find(|row| row.stream_id == "42").unwrap().muted = true;
+        let initial = w37_live_game(&streams);
+        let tracks = steam_cohort(42, initial).unwrap();
+        assert_eq!(tracks[0].app_name, tracks[1].app_name);
+        let name = numbered_track_label(Some(super::super::t!("Per-app volume")), &tracks[0].app_name, 1, 2);
+        let hint = format!("{} · {} · {name}", super::super::t!("Muted"),
+            super::super::t!("Use the mixer to unmute."));
+        let selected = select_bound(BindingKind::Steam(42), initial, tracks[0]).unwrap().row_id();
+
+        let ctx = egui::Context::default();
+        ctx.options_mut(|options| options.max_passes = 1.try_into().unwrap());
+        ui::install_fonts(&ctx);
+        assert!(super::super::is_steam_skin(&ctx));
+        let theme = Theme::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 960.0));
+        let mut focus = Focus::default();
+        let mut gate = Gate::default();
+
+        fn visible_text(shape: &egui::Shape, clip: Rect, result: &mut Vec<(String, String, Rect)>) {
+            match shape {
+                egui::Shape::Text(text) => {
+                    let bounds = text.galley.mesh_bounds.translate(text.pos.to_vec2());
+                    if bounds.is_positive() && clip.contains_rect(bounds) {
+                        let shown: String = text.galley.rows.iter()
+                            .flat_map(|row| row.row.glyphs.iter().map(|glyph| glyph.chr)).collect();
+                        result.push((text.galley.text().to_owned(), shown, bounds));
+                    }
+                }
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes { visible_text(shape, clip, result); }
+                }
+                _ => {}
+            }
+        }
+
+        let mut frame = |latest: Publication<'_>, delta: i32| {
+            let mut intent = None;
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                focus.current = Some(selected);
+                focus.begin(ui, None, false);
+                let mut rows = DrawerRows { ui, theme: &theme, focus: &mut focus, clip: screen,
+                    span: Rangef::new(160.0, 620.0), y: 90.0, s: 1.0,
+                    active: true, place: Place::Page, open_style: true };
+                intent = gate.draw(&mut rows, Step { item: Some(selected), delta }, Some(42),
+                    Some(latest), true, false);
+                rows.focus.end(&[selected], selected);
+            });
+            output.textures_delta.clear();
+            let rects = [41, 42].map(|id| {
+                let row = &gate.group_rows[&id];
+                assert!(row.mute_rect.is_none(), "dedicated status has no interactive mute row");
+                row.gain_rect.expect("original gain still actionable")
+            });
+            let mut painted = Vec::new();
+            for shape in &output.shapes {
+                visible_text(&shape.shape, screen.intersect(shape.clip_rect), &mut painted);
+            }
+            (intent, rects, painted)
+        };
+
+        let (neutral, rects, text) = frame(initial, 0);
+        assert!(neutral.is_none());
+        assert!(text.iter().any(|(label, shown, _)| label == "80%" && shown == "80%"));
+        assert!(text.iter().any(|(label, shown, _)| label == "21%" && shown == "21%"));
+        let note = text.iter().find(|(label, shown, _)| label == &hint
+            && shown.starts_with(super::super::t!("Muted"))).expect("visible same-track status");
+        assert!(note.2.top() >= rects[0].bottom() && note.2.bottom() <= rects[1].top());
+        let muted_icons: Vec<_> = text.iter().filter(|(job, shown, _)| {
+            job == icons::SPEAKER_X && shown == icons::SPEAKER_X
+        }).collect();
+        assert_eq!(muted_icons.len(), 1, "unknown twin is not evidence of a second mute");
+        assert!(muted_icons[0].2.top() >= rects[0].bottom() && muted_icons[0].2.bottom() <= rects[1].top());
+
+        let change = frame(initial, 1).0.expect("the mute readout does not remove gain authority");
+        assert_eq!(change.authorize(initial), Some(("41", TrackChange::Volume(85))));
+
+        let unverified = w33_observed(&format!("{}{}", first.replace("Mute: yes", "Mute: unknown"), second));
+        let (neutral, _, text) = frame(w37_live_game(&unverified), 0);
+        assert!(neutral.is_none());
+        assert!(!text.iter().any(|(label, _, _)| label == &hint || label == icons::SPEAKER_X),
+            "a later unknown observation must retire the read-only indication");
+        assert!(text.iter().any(|(label, shown, _)| label == "80%" && shown == "80%"));
+    }
+
+    #[test]
     fn w37_same_secure_game_birth_multiple_tracks_are_independent_and_focus_is_stable() {
         let _witness = SyntheticLaunch::new(w52_observed_launch());
-        let one = w37_secure_game_track(41, 74, 19, 38);
+        let one = w37_secure_game_track(41, 74, 19, 38).replace("Mute: no", "Mute: yes");
         let two = w37_secure_game_track(42, 75, 19, 21);
         let streams = w33_observed(&format!("{two}{one}"));
         let latest = w37_live_game(&streams);
@@ -3487,6 +3634,10 @@ mod tests {
         let second = select_bound(BindingKind::Steam(42), latest, tracks[1]).unwrap();
         let first = select_bound(BindingKind::Steam(42), latest, tracks[0]).unwrap();
         assert_ne!(first.row_id(), second.row_id());
+        assert!(dedicated_mute_confirmed(tracks[0], latest.backend, Some(&first)));
+        assert!(!dedicated_mute_confirmed(tracks[1], latest.backend, Some(&second)));
+        assert!(!dedicated_mute_confirmed(tracks[0], latest.backend, Some(&second)),
+            "the same app/name/process is not the same stream");
 
         let ctx = egui::Context::default();
         let mut focus = Focus::default();
@@ -3837,6 +3988,8 @@ mod tests {
         ];
         let mute_ids = bindings.each_ref().map(|binding| qa_id(&format!("{}:mute", binding.row_key())));
         assert_ne!(mute_ids[0], mute_ids[1]);
+        assert!(!dedicated_mute_confirmed(&streams[1], publication.backend, Some(&bindings[1])),
+            "the original independently actionable mixer row is not a dedicated badge");
         let ctx = egui::Context::default();
         ctx.options_mut(|options| options.max_passes = 1.try_into().unwrap());
         ui::install_fonts(&ctx);
@@ -4072,10 +4225,18 @@ mod tests {
         let neither = w33_observed(&raw.replace("38%", "unknown").replace("Mute: no", "Mute: unknown"));
         assert!(select_shortcut(&lease, w33_publication(&neither)).is_none());
         assert!(select_stream(None, w33_publication(&neither), &neither[0]).is_none());
-        let gain_only = w33_observed(&raw.replace("Mute: no", "Mute: unknown"));
+        let mut gain_only = w33_observed(&raw.replace("Mute: no", "Mute: unknown"));
+        gain_only[0].muted = true; // Legacy state alone is not an observed mute.
         let gain = select_shortcut(&lease, w33_publication(&gain_only)).unwrap();
         assert_eq!(gain_only[0].observed_pulse_volume(), Some(38));
         assert_eq!(gain_only[0].observed_pulse_mute(), None);
+        assert!(!dedicated_mute_confirmed(&gain_only[0], StreamBackend::ObservedPulseSinkInput, Some(&gain)));
+        let muted = w33_observed(&raw.replace("Mute: no", "Mute: yes"));
+        let muted_binding = select_shortcut(&lease, w33_publication(&muted)).unwrap();
+        assert_eq!(muted[0].observed_pulse_volume(), Some(38));
+        assert!(dedicated_mute_confirmed(&muted[0], StreamBackend::ObservedPulseSinkInput, Some(&muted_binding)));
+        assert!(!dedicated_mute_confirmed(&muted[0], StreamBackend::WirePlumberNode, Some(&muted_binding)));
+        assert!(!dedicated_mute_confirmed(&muted[0], StreamBackend::ObservedPulseSinkInput, None));
         let known = w33_observed(&raw);
         let binding = select_shortcut(&lease, w33_publication(&known)).unwrap();
         let dedicated_mute = Intent { binding: binding.clone(), visit: Arc::new(AtomicBool::new(true)),
