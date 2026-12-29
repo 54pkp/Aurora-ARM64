@@ -1071,6 +1071,14 @@ mod tests {
     }
 
     fn w28_still_fixture() -> (Context, std::sync::Arc<StillFixture>, [HomeCarouselCard; 3], [String; 3]) {
+        let (ctx, fixture, cards, urls, mut initial) = w28_still_fixture_with_textures();
+        initial.clear();
+        (ctx, fixture, cards, urls)
+    }
+
+    fn w28_still_fixture_with_textures() -> (
+        Context, std::sync::Arc<StillFixture>, [HomeCarouselCard; 3], [String; 3], egui::TexturesDelta,
+    ) {
         let ctx = Context::default();
         let fixture = std::sync::Arc::new(StillFixture::default());
         ctx.add_image_loader(fixture.clone());
@@ -1087,8 +1095,7 @@ mod tests {
                 *url = gap15::hero_urls(ui, None, card.app_id).remove(0);
             }
         });
-        output.textures_delta.clear();
-        (ctx, fixture, cards, urls)
+        (ctx, fixture, cards, urls, std::mem::take(&mut output.textures_delta))
     }
 
     fn w28_paint_stills(
@@ -1748,9 +1755,74 @@ mod tests {
         assert!(shown.is_empty());
     }
 
+    // Minimal in-memory renderer ledger: consume every ordered delta for one
+    // texture, require patches to update an allocated image inside its bounds,
+    // verify the draw's IDs, then retire the frees after painting.
+    fn apply_hero_texture_frame(
+        delta: &mut egui::TexturesDelta,
+        gpu: &mut std::collections::HashMap<egui::TextureId, [usize; 2]>,
+        drawn: &[(egui::TextureId, u8)],
+    ) {
+        let sets = std::mem::take(&mut delta.set);
+        let frees = std::mem::take(&mut delta.free);
+        for (id, deltas) in sets {
+            for update in deltas {
+                let size = update.image.size();
+                if let Some(pos) = update.pos {
+                    let bounds = gpu.get(&id).expect("partial update needs an allocated texture");
+                    for axis in 0..2 {
+                        assert!(pos[axis].checked_add(size[axis]).is_some_and(|end| end <= bounds[axis]),
+                            "partial update outside the allocated texture");
+                    }
+                } else {
+                    gpu.insert(id, size);
+                }
+            }
+        }
+        assert!(drawn.iter().all(|(id, _)| gpu.contains_key(id)));
+        for id in frees {
+            gpu.remove(&id);
+        }
+    }
+
+    #[test]
+    fn w52_hero_texture_frame_consumes_ordered_whole_patches_then_free() {
+        use egui::epaint::ImageDelta;
+        let id = egui::TextureId::Managed(71);
+        let options = egui::TextureOptions::LINEAR;
+        let image = |size| egui::ColorImage::filled(size, Color32::WHITE);
+        let mut gpu = std::collections::HashMap::new();
+        let mut delta = egui::TexturesDelta::default();
+        delta.push(id, ImageDelta::full(image([4, 4]), options));
+        delta.push(id, ImageDelta::partial([1, 1], image([2, 2]), options));
+        delta.push(id, ImageDelta::partial([3, 3], image([1, 1]), options));
+        apply_hero_texture_frame(&mut delta, &mut gpu, &[(id, 255)]);
+        assert_eq!(gpu.get(&id), Some(&[4, 4]));
+        assert!(delta.is_empty());
+        delta.push(id, ImageDelta::partial([0, 0], image([1, 1]), options));
+        delta.free(id);
+        apply_hero_texture_frame(&mut delta, &mut gpu, &[(id, 255)]);
+        assert!(!gpu.contains_key(&id), "draw happens before retirement");
+        assert!(delta.is_empty());
+    }
+
+    #[test]
+    #[should_panic(expected = "partial update outside the allocated texture")]
+    fn w52_hero_texture_frame_checks_later_patch_not_just_first_delta() {
+        use egui::epaint::ImageDelta;
+        let id = egui::TextureId::Managed(72);
+        let options = egui::TextureOptions::LINEAR;
+        let image = |size| egui::ColorImage::filled(size, Color32::WHITE);
+        let mut delta = egui::TexturesDelta::default();
+        delta.push(id, ImageDelta::full(image([4, 4]), options));
+        delta.push(id, ImageDelta::partial([1, 1], image([2, 2]), options));
+        delta.push(id, ImageDelta::partial([3, 3], image([2, 1]), options));
+        apply_hero_texture_frame(&mut delta, &mut std::collections::HashMap::new(), &[(id, 255)]);
+    }
+
     #[test]
     fn w52_hero_terminal_miss_reverse_recovers_only_leased_a_after_resume_and_resize() {
-        let (ctx, fixture, cards, urls) = w28_still_fixture();
+        let (ctx, fixture, cards, urls, mut initial) = w28_still_fixture_with_textures();
         let old_size = vec2(640.0, 320.0);
         let new_size = vec2(720.0, 360.0);
         let density = ctx.pixels_per_point();
@@ -1762,11 +1834,14 @@ mod tests {
         fixture.set(&larger_a, false);
 
         let mut backdrop = None;
-        let mut gpu = std::collections::HashSet::new();
+        let mut gpu = std::collections::HashMap::new();
+        // Seed the same simulated renderer with the actual initialization
+        // frame (including any font atlas) rather than inventing textures.
+        apply_hero_texture_frame(&mut initial, &mut gpu, &[]);
         let mut draw = |size, css, at, focus, foreground| {
             let rect = Rect::from_min_size(egui::Pos2::ZERO, size);
             let mut drawn = Vec::new();
-            let output = ctx.run_ui(egui::RawInput {
+            let mut output = ctx.run_ui(egui::RawInput {
                 screen_rect: Some(rect), time: Some(at), ..Default::default()
             }, |ui| {
                 ui.set_clip_rect(rect);
@@ -1779,16 +1854,9 @@ mod tests {
                     (mesh.texture_id, alpha)
                 }).collect();
             });
-            // Follow renderer order: apply sets, verify drawn mesh IDs, then free.
-            for (id, delta) in output.textures_delta.set {
-                if delta.pos.is_none() {
-                    gpu.insert(id);
-                }
-            }
-            assert!(drawn.iter().all(|(id, _)| gpu.contains(id)));
-            for id in output.textures_delta.free {
-                gpu.remove(&id);
-            }
+            // Follow renderer order: apply all ordered sets, verify drawn
+            // mesh IDs, then free. The delta is fully consumed before drop.
+            apply_hero_texture_frame(&mut output.textures_delta, &mut gpu, &drawn);
             (backdrop.clone(), drawn)
         };
 

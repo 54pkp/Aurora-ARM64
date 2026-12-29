@@ -1339,7 +1339,7 @@ mod tests {
             }))));
             let sample = |scene: &Scene, at: f64| {
                 let mut result = None;
-                let output = ctx.run_ui(egui::RawInput { time: Some(at), ..Default::default() }, |_| {
+                let mut output = ctx.run_ui(egui::RawInput { time: Some(at), ..Default::default() }, |_| {
                     let (uri, h) = render_state(&ctx, &state, scene.custom_paint(41, at, true)).unwrap().unwrap();
                     let slot = state.lock().unwrap();
                     let State::Ready(Some(asset)) = &*slot else { panic!("expected decoded A") };
@@ -1349,13 +1349,19 @@ mod tests {
                 });
                 let (art, index, pts) = result.unwrap();
                 let mut uploaded = false;
-                for (id, delta) in output.textures_delta.set {
-                    if id == art.texture.id {
-                        assert!(delta.pos.is_none());
-                        uploaded = true;
+                let sets = std::mem::take(&mut output.textures_delta.set);
+                let frees = std::mem::take(&mut output.textures_delta.free);
+                for (id, deltas) in sets {
+                    for delta in deltas {
+                        if id == art.texture.id {
+                            // The animated hero really replaces its full
+                            // image. Keep that original assertion per delta.
+                            assert!(delta.is_whole());
+                            uploaded = true;
+                        }
                     }
                 }
-                for id in output.textures_delta.free {
+                for id in frees {
                     assert_ne!(id, art.texture.id);
                 }
                 (art, index, pts, uploaded)
