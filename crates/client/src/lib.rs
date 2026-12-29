@@ -1521,6 +1521,8 @@ pub enum Command {
     WorkshopMutation(WorkshopMutationTicket),
     /// Independent authenticated Workshop favorite read/change, with single-use reply.
     WorkshopFavorite(workshop::FavoriteRequest),
+    /// Exact authenticated Workshop vote read or explicitly confirmed update.
+    WorkshopVote(workshop::VoteRequest),
     /// Check an installed game's files against Steam's manifests, shown on
     /// the Downloads page like Steam's "Verify integrity of game files".
     VerifyGame {
@@ -1966,6 +1968,7 @@ impl std::fmt::Debug for Command {
             Command::QueryNativeWorkshop { request_id, app_id, query_type, page, search, days, tags, .. } => f.debug_struct("QueryNativeWorkshop").field("request_id", request_id).field("app_id", app_id).field("query_type", query_type).field("page", page).field("search", search).field("days", days).field("tags", tags).finish(),
             Command::WorkshopMutation(ticket) => f.debug_struct("WorkshopMutation").field("app_id", &ticket.app_id).field("file_id", &ticket.file_id).field("subscribe", &ticket.subscribe).finish(),
             Command::WorkshopFavorite(_) => f.write_str("WorkshopFavorite"),
+            Command::WorkshopVote(_) => f.write_str("WorkshopVote"),
             Command::WorkshopSubscribe { app_id, file_id } => f.debug_struct("WorkshopSubscribe").field("app_id", app_id).field("file_id", file_id).finish(),
             Command::VerifyGame { game, steam_root, .. } => f.debug_struct("VerifyGame").field("game", game).field("steam_root", steam_root).finish(),
             Command::CancelVerify { app_id } => f.debug_struct("CancelVerify").field("app_id", app_id).finish(),

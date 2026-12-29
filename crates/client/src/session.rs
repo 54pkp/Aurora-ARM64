@@ -1842,7 +1842,7 @@ fn workshop_mutation_sink(ticket: crate::WorkshopMutationTicket, output: &Sink) 
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn workshop_change(command: &Command) -> bool {
-    matches!(command, Command::WorkshopFavorite(_) | Command::WorkshopMutation(_) | Command::WorkshopSubscribe { .. } | Command::UnsubscribeWorkshop { .. }
+    matches!(command, Command::WorkshopVote(_) | Command::WorkshopFavorite(_) | Command::WorkshopMutation(_) | Command::WorkshopSubscribe { .. } | Command::UnsubscribeWorkshop { .. }
         | Command::UnsubscribeWorkshopAndDeleteLocal { .. } | Command::SyncWorkshop { .. })
 }
 
@@ -2854,6 +2854,7 @@ impl Cmds {
                             continue;
                         }
                         Command::WorkshopFavorite(request) => { request.reject(); continue; }
+                        Command::WorkshopVote(request) => { request.reject(); continue; }
                         Command::DiscoveryPreferences { reply, .. } => {
                             reply.reject(discovery_preferences::EXPIRED);
                             continue;
@@ -4154,6 +4155,7 @@ pub(super) async fn run(rx: mpsc::UnboundedReceiver<Queued>, sink: Sink, cloud: 
                 continue;
             }
             Command::WorkshopFavorite(request) => { request.reject(); continue; }
+            Command::WorkshopVote(request) => { request.reject(); continue; }
             Command::DiscoveryPreferences { reply, .. } => {
                 reply.reject(discovery_preferences::EXPIRED);
                 continue;
@@ -5338,6 +5340,7 @@ async fn guard_flow(
                     return Ok(None);
                 }
                 Some(Command::WorkshopFavorite(request)) => { request.reject(); }
+                Some(Command::WorkshopVote(request)) => { request.reject(); }
                 Some(Command::DiscoveryPreferences { reply, .. }) => {
                     reply.reject(discovery_preferences::EXPIRED);
                 }
@@ -9859,6 +9862,11 @@ async fn online(
                         request.reject();
                     }
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                Some(Command::WorkshopVote(request))
+                    if issued <= st.workshop_since || st.link != Link::Online || st.me == 0 => {
+                        request.reject();
+                    }
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 Some(ref cmd) if workshop_change(cmd)
                     && (issued <= st.workshop_since || st.link != Link::Online || st.me == 0) => continue,
                 // Untagged text links, attachments and invitations also belong
@@ -11933,6 +11941,22 @@ async fn online(
                     if let Some((_, p)) = &st.active {
                         p.limit_kbps.store(crate::download::speed_limit_kbps(), std::sync::atomic::Ordering::Release);
                     }
+                }
+                Some(Command::WorkshopVote(request)) => {
+                    let Some((scope, op, reply)) = request.take() else { continue; };
+                    if !scope.current(st.me, st.launch_epoch, st.link == Link::Online)
+                        || !st.conn.is_logged_on() || st.conn.steam_id() != st.me
+                        || st.conn.is_closed() || reply.is_closed()
+                    {
+                        let _ = reply.send(Err(crate::workshop::VoteFailure::Unavailable));
+                        continue;
+                    }
+                    let source = std::sync::Arc::downgrade(&st.workshop_events);
+                    let conn = st.conn.clone();
+                    tokio::spawn(async move {
+                        crate::workshop::perform_vote(conn, scope, op, reply,
+                            move || source.strong_count() != 0).await;
+                    });
                 }
                 Some(Command::WorkshopFavorite(request)) => {
                     let Some((scope, op, reply)) = request.take() else { continue; };
