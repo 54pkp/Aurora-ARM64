@@ -126,6 +126,7 @@ impl ObservedRect {
 pub(super) struct GeometryWitness {
     output_id:u64,
     output_rect:ObservedRect,
+    output_mode_px:(u32,u32),
     output_scale_bits:u64,
     output_transform:String,
     container_rect:ObservedRect,
@@ -143,6 +144,10 @@ impl GeometryWitness {
             return None;
         }
         let output_rect = ObservedRect::parse(&output["rect"])?;
+        // Fractional scaling can give different physical modes the same
+        // rounded logical rectangle. Keep the physical raster in the lease
+        // without coupling capture eligibility to refresh-only changes.
+        let (mode_width,mode_height,_) = super::feedback::current_mode_fields(output)?;
         let scale = output["scale"].as_f64()?;
         if !scale.is_finite() || scale <= 0.0 { return None; }
         let transform = output["transform"].as_str()?;
@@ -169,7 +174,7 @@ impl GeometryWitness {
         if container_rect!=output_rect { return None; }
         Some(Self {
             output_id:tree_output["id"].as_u64().filter(|&id| id>0)?,
-            output_rect,output_scale_bits:scale.to_bits(),output_transform:transform.to_owned(),
+            output_rect,output_mode_px:(mode_width,mode_height),output_scale_bits:scale.to_bits(),output_transform:transform.to_owned(),
             container_rect,window_rect:ObservedRect::parse(&node["window_rect"])?,
             natural_geometry:ObservedRect::parse(&node["geometry"])?,
         })
@@ -178,7 +183,7 @@ impl GeometryWitness {
     #[cfg(test)]
     pub(super) fn synthetic() -> Self {
         let rect=ObservedRect { x:0,y:0,width:640,height:480 };
-        Self { output_id:1,output_rect:rect.clone(),output_scale_bits:1.0f64.to_bits(),output_transform:"normal".into(),
+        Self { output_id:1,output_rect:rect.clone(),output_mode_px:(640,480),output_scale_bits:1.0f64.to_bits(),output_transform:"normal".into(),
             container_rect:rect.clone(),window_rect:rect.clone(),natural_geometry:rect }
     }
 }
@@ -402,6 +407,24 @@ mod tests {
         let mut scaled=outputs.clone(); scaled[0]["scale"]=json!(1.5);
         let (same,changed)=observe(&tree,&scaled).unwrap();
         assert_eq!(base,same); assert_ne!(witness,changed);
+        let mut physical=scaled.clone();
+        physical[0]["current_mode"]=json!({"width":2880,"height":1620,"refresh":60000});
+        let (same,mode)=observe(&tree,&physical).unwrap();
+        assert_eq!(base,same);
+        assert_eq!(mode.output_mode_px,(2880,1620));
+        physical[0]["current_mode"]["width"]=json!(2881);
+        let (same,resized_mode)=observe(&tree,&physical).unwrap();
+        assert_eq!(base,same);
+        assert_eq!(mode.output_rect,resized_mode.output_rect);
+        assert_ne!(mode,resized_mode);
+        physical[0]["current_mode"]["refresh"]=json!(120000);
+        assert_eq!(resized_mode,observe(&tree,&physical).unwrap().1);
+        for bad in [json!(null),json!(0),json!(-1),json!(16385),json!("1620")] {
+            physical[0]["current_mode"]["height"]=bad;
+            assert!(observe(&tree,&physical).is_none());
+        }
+        physical[0]["current_mode"]=json!(null);
+        assert!(observe(&tree,&physical).is_none());
         let mut rotated=outputs.clone();rotated[0]["transform"]=json!("90");
         assert_ne!(witness,observe(&tree,&rotated).unwrap().1);
         let mut moved_tree=tree.clone();let mut moved_output=outputs.clone();
