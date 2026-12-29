@@ -5,6 +5,9 @@
 mod view_device;
 
 use super::{ViewConfig, ViewMenu, ViewVisit, paint, w};
+use super::SavedGyroView;
+use client::pads::{ScopedGyroMode, ScopedGyroGate};
+use client::pads::gyro::{GyroActivation, activation_buttons};
 use crate::bigpicture::{
     focus::{Focus, Place},
     steam_skin::SpPalette,
@@ -66,6 +69,9 @@ pub(super) struct ViewLayoutSnapshot {
     // Display provenance only for the authenticated resolved document; a
     // preview cache or a selected option alone cannot attest its source name.
     resolved_identity: Option<String>,
+    // Only authenticated document digest; never a cache/preview digest.
+    resolved_digest: Option<String>,
+    saved_gyro: Option<SavedGyroView>,
     // Actual parsed saved explicit source only. Never a resolved/runtime
     // receipt, and never a Desktop or Auto/Workshop substitution.
     preview_document: Option<DocumentView>,
@@ -117,6 +123,9 @@ struct DocumentView {
     kind: Option<SummaryDeviceKind>,
     controller_type: String,
     groups: Vec<DocumentGroup>,
+    // Machine preset names and positions, not localized titles. Synthetic
+    // override/mapping groups have no corresponding preset identity.
+    preset_keys: Vec<Option<(usize,String)>>,
     gamepad_groups: Vec<usize>,
     desktop_group: Option<usize>,
 }
@@ -177,6 +186,7 @@ impl DocumentView {
         let mut gamepad_groups = Vec::new();
         let (_, summaries) = client::parse_vdf_summary(&doc.write());
         let mut groups = Vec::new();
+        let mut preset_keys = Vec::new();
         for (index, preset) in mappings.iter().filter(|(key, _)| key.eq_ignore_ascii_case("preset"))
             .filter_map(|(_, value)| value.as_obj()).enumerate()
         {
@@ -246,6 +256,9 @@ impl DocumentView {
             } else {
                 gamepad_groups.push(group_index);
             }
+            preset_keys.push(summary.filter(|set|!set.is_layer && !name.is_empty()
+                && summaries.iter().filter(|other|other.name==name).count()==1)
+                .map(|_|(index,name.to_owned())));
             groups.push(DocumentGroup { title, is_layer: summary.map(|set| set.is_layer), mapping_uncertain, bindings });
         }
         // Overrides have their own stored scope, not an invented binding in
@@ -256,26 +269,35 @@ impl DocumentView {
         }).collect();
         if !overrides.is_empty() {
             gamepad_groups.push(groups.len());
+            preset_keys.push(None);
             groups.push(DocumentGroup { title: t!("Mappings").into(), is_layer: None, mapping_uncertain: false, bindings: overrides });
         }
         if groups.is_empty() {
             gamepad_groups.push(0);
+            preset_keys.push(None);
             groups.push(DocumentGroup { title: t!("Mappings").into(), is_layer: None, mapping_uncertain: false, bindings: Vec::new() });
         }
         let desktop_group = match desktop_candidates.as_slice() {
             [(index, true)] => Some(*index),
             _ => None,
         };
-        Self { kind, controller_type, groups, gamepad_groups, desktop_group }
+        Self { kind, controller_type, groups, preset_keys, gamepad_groups, desktop_group }
+    }
+
+    fn group_index(&self, selection:ViewSelection)->Option<usize>{
+        match selection.surface {
+            ViewSurface::Desktop if selection.group == 0 => self.desktop_group,
+            ViewSurface::Desktop => None,
+            ViewSurface::Gamepad => self.gamepad_groups.get(selection.group).copied(),
+        }
     }
 
     fn group(&self, selection: ViewSelection) -> Option<&DocumentGroup> {
-        let index = match selection.surface {
-            ViewSurface::Desktop if selection.group == 0 => self.desktop_group?,
-            ViewSurface::Desktop => return None,
-            ViewSurface::Gamepad => *self.gamepad_groups.get(selection.group)?,
-        };
-        self.groups.get(index)
+        self.groups.get(self.group_index(selection)?)
+    }
+
+    fn preset_key(&self,selection:ViewSelection)->Option<&(usize,String)>{
+        self.preset_keys.get(self.group_index(selection)?)?.as_ref()
     }
 
     fn group_count(&self, surface: ViewSurface) -> usize {
@@ -290,6 +312,27 @@ impl DocumentView {
 pub(super) fn explicit_preview_choice(choice: &BindingChoice) -> bool {
     use client::{BindingChoice::*, TemplateChoice};
     matches!(choice, Custom(_) | Community(_) | LocalFile(_) | Template(TemplateChoice::Installed(_)))
+}
+
+fn gyro_mode_caption(mode:ScopedGyroMode)->&'static str{
+    match mode {
+        ScopedGyroMode::Inherit=>t!("Inherit"),
+        ScopedGyroMode::Off=>t!("Off"),
+        ScopedGyroMode::AsMouse=>t!("As Mouse"),
+        ScopedGyroMode::AsRightStick=>t!("As Right Stick"),
+    }
+}
+
+fn gyro_activation_caption(gate:Option<ScopedGyroGate>)->String{
+    match gate {
+        None=>t!("Inherit").into(),
+        Some(g) if g.activation==GyroActivation::ButtonHold=>{
+            let button=activation_buttons().iter().find(|(_,mask)|*mask==g.button_mask)
+                .map(|(name,_)|i18n::tr(name)).unwrap_or(t!("Unknown"));
+            format!("{}: {}",t!("Button Hold"),button)
+        }
+        Some(g)=>i18n::tr(g.activation.label()).into(),
+    }
 }
 
 impl ViewLayoutSnapshot {
@@ -348,9 +391,13 @@ impl ViewLayoutSnapshot {
         let preview_identity = preview_source
             .map(|doc| doc.title().and_then(metadata_caption).map_or_else(
                 || selected_source.to_owned(), |name| format!("{selected_source} · {name}")));
+        let resolved_digest=resolved_document.map(|doc|{
+            use sha2::{Digest,Sha256};
+            format!("{:x}",Sha256::digest(doc.write().as_bytes()))
+        });
         let mut out = Self { key: scope.back_id(), wake: scope.wake, choice: saved_choice.clone(), rows: Vec::new(),
             details: Vec::new(), document: resolved_document.map(DocumentView::from_document), resolved_identity,
-            preview_document: preview_projection, preview_identity };
+            resolved_digest, saved_gyro:None, preview_document: preview_projection, preview_identity };
         out.section(format!("{} · {}", t!("Local layouts"), t!("Read-only")));
         out.row(if game_title.is_empty() { format!("#{id}") } else { format!("#{id} · {game_title}") });
 
@@ -508,6 +555,49 @@ impl ViewLayoutSnapshot {
         let count = self.group_count(selection);
         if count <= 1 { return selection; }
         ViewSelection { group: (selection.group as isize + delta).rem_euclid(count as isize) as usize, ..selection }
+    }
+
+    pub(super) fn set_gyro_readback(&mut self, readback:Option<SavedGyroView>){
+        self.saved_gyro=readback.filter(|_|self.resolved_digest.is_some());
+    }
+
+    /// Keep the actual source binding and Aurora's saved overlay distinct:
+    /// never alter the diagram's source commands, and never show another
+    /// preset's override merely because a caption or ordinal looks alike.
+    fn gyro_readback_rows(&self,scope:ReadOnlyVisit,selection:ViewSelection)->Vec<Row>{
+        if !client::STANDALONE_ARM && self.saved_gyro.is_none(){return vec![];}
+        let Some(digest)=self.resolved_digest.as_deref()else{return vec![]};
+        let Some(doc)=self.document.as_ref()else{return vec![]};
+        let Some((index,name))=doc.preset_key(selection)else{return vec![]};
+        let projection=self.saved_gyro.as_ref().filter(|projection|
+            projection.matches_preset(scope.visit.owner,scope.visit.game,&self.choice,digest,*index,name));
+        let Some(group)=doc.group(selection)else{return vec![]};
+        let mut labels:Vec<_>=group.bindings.iter().filter(|binding|binding.control==Some(Control::Gyro))
+            .map(|binding|if binding.input.is_empty(){binding.label.clone()}else{format!("{} · {}",binding.input,binding.label)}).collect();
+        if group.mapping_uncertain {labels.push(t!("Unknown").into());}
+        if labels.is_empty(){labels.push(t!("No binding").into());}
+        let mut rows=vec![
+            Row{text:format!("{} · {}",t!("Gyro"),t!("Source layout")),section:true},
+            Row{text:labels.join(" / "),section:false},
+            Row{text:format!("{} · {}",t!("Gyro"),t!("Local override (saved)")),section:true},
+        ];
+        let Some(projection)=projection else{
+            rows.push(Row{text:t!("Unavailable").into(),section:false});
+            return rows;
+        };
+        let direct=projection.direct;
+        let stored_mode=direct.map_or(ScopedGyroMode::Inherit,|t|t.gyro_mode);
+        if direct.is_none() && projection.inherited_device.is_none(){
+            rows.push(Row{text:t!("No saved override").into(),section:false});
+        }else{
+            let mode=if stored_mode==ScopedGyroMode::Inherit{
+                let inherited=projection.inherited_device.map(gyro_mode_caption).unwrap_or(t!("Follow global"));
+                format!("{} · {}",t!("Inherit"),inherited)
+            }else{gyro_mode_caption(stored_mode).into()};
+            rows.push(Row{text:format!("{}: {}",t!("Gyro behavior"),mode),section:false});
+            rows.push(Row{text:format!("{}: {}",t!("Activation"),gyro_activation_caption(direct.and_then(|t|t.gyro_gate))),section:false});
+        }
+        rows
     }
 
     fn row(&mut self, text: impl Into<String>) {
@@ -1185,6 +1275,9 @@ pub(super) fn draw_selected(
     if selection.surface==ViewSurface::Gamepad {
         selected_rows.extend(snapshot.details.iter().cloned());
     }
+    // Append only after existing source/detail rows so their focus IDs and
+    // Back/shoulder navigation remain stable. These are read-only text rows.
+    selected_rows.extend(snapshot.gyro_readback_rows(scope,selection));
     for (index, row) in selected_rows.iter().enumerate() {
         let size = (if row.section { 22.0 } else { 18.0 }) * s;
         let max_w = (width - 16.0 * s).max(1.0);
@@ -2299,6 +2392,48 @@ mod tests {
 
     fn visit() -> ReadOnlyVisit {
         ReadOnlyVisit { visit: ViewVisit { owner: 5, game: 42, opened: 19 }, wake: None, generation: 9 }
+    }
+
+    #[test]
+    fn w52_gyro_readback_separates_source_saved_and_unavailable_by_preset(){
+        let doc=LayoutDocument::parse(r#""controller_mappings" {
+            "controller_type" "controller_steamdeck"
+            "actions" { "A" { "title" "First" } "B" { "title" "Second" } }
+            "group" { "id" "0" "mode" "mouse" }
+            "preset" { "name" "A" "id" "0" "group_source_bindings" { "0" "gyro active" } }
+            "preset" { "name" "B" "id" "1" "group_source_bindings" { "0" "gyro active" } }
+        }"#).unwrap();
+        let scope=visit();
+        let choice=BindingChoice::Auto;
+        let mut snap=ViewLayoutSnapshot::from_resolved_snapshot(scope,"test",&choice,Some(&doc),None,None,None,"en").unwrap();
+        let digest=snap.resolved_digest.clone().unwrap();
+        let make=|direct,inherited|SavedGyroView::test_projection(serde_json::json!({
+            "owner":scope.visit.owner,"game":scope.visit.game,"choice":choice,"layout_sha256":digest,
+            "gyro_set_version":1,"index":0,"set":"A"
+        }),direct,inherited);
+        let selection=ViewSelection::default();
+        let local=client::pads::ScopedAxisTuning{gyro_mode:ScopedGyroMode::AsRightStick,..Default::default()};
+        snap.set_gyro_readback(Some(make(Some(local),None)));
+        let rows=snap.gyro_readback_rows(scope, selection);
+        assert_eq!(rows[0].text,format!("{} · {}",t!("Gyro"),t!("Source layout")));
+        assert_eq!(rows[1].text,"mouse");
+        assert_eq!(rows[2].text,format!("{} · {}",t!("Gyro"),t!("Local override (saved)")));
+        assert!(rows.iter().any(|row|row.text.contains(t!("As Right Stick"))));
+        assert_eq!(snap.gyro_readback_rows(scope,ViewSelection{group:1,..selection}).last().unwrap().text,t!("Unavailable"));
+        let wrong=ReadOnlyVisit{visit:ViewVisit{owner:scope.visit.owner+1,..scope.visit},..scope};
+        assert_eq!(snap.gyro_readback_rows(wrong,selection).last().unwrap().text,t!("Unavailable"));
+        snap.set_gyro_readback(Some(make(None,Some(ScopedGyroMode::AsMouse))));
+        assert!(snap.gyro_readback_rows(scope,selection).iter().any(|row|
+            row.text.contains(t!("Inherit")) && row.text.contains(t!("As Mouse"))));
+        snap.set_gyro_readback(Some(make(None,None)));
+        assert_eq!(snap.gyro_readback_rows(scope,selection).last().unwrap().text,t!("No saved override"));
+        let changed=LayoutDocument::parse(&doc.write().replace("\"mouse\"","\"joystick_move\"")).unwrap();
+        let mut fresh=ViewLayoutSnapshot::from_resolved_snapshot(scope,"test",&choice,Some(&changed),None,None,None,"en").unwrap();
+        fresh.set_gyro_readback(Some(make(Some(local),None)));
+        assert_eq!(fresh.gyro_readback_rows(scope,selection).last().unwrap().text,t!("Unavailable"));
+        let mut preview=ViewLayoutSnapshot::from_resolved_snapshot(scope,"test",&choice,None,Some(&doc),None,None,"en").unwrap();
+        preview.set_gyro_readback(Some(make(Some(local),None)));
+        assert!(preview.gyro_readback_rows(scope,selection).is_empty());
     }
 
     #[test]

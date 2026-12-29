@@ -33,6 +33,7 @@ use client::{BindingChoice, LayoutDocument};
 use egui::{CornerRadius, Id, Rect, Ui, pos2, vec2};
 use i18n::t;
 use model::AppId;
+use super::controller_view::{ResolvedGyroViewDocument,SavedGyroView};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Mutex, OnceLock};
@@ -2757,24 +2758,82 @@ fn gyro_ui_scope(bp:&BigPicture,f:&Frame,visit:Visit,saved:&BindingChoice,endpoi
         || client::app_binding(visit.game)!=*saved{return None;}
     gyro_scope::scope_for_document(identity,&doc,&controller_config(visit.game))
 }
-/// The View Layout successor can consume the exact original selected IMU
-/// identity plus saved tuning, never infer it from a layout caption.
-pub(super) fn gyro_saved_view_scope(bp:&BigPicture,f:&Frame,id:AppId)
-    ->Option<(serde_json::Value,ScopedAxisTuning)>{
+/// Read-only config snapshot for the existing bounded View Layout reader.
+/// Cold read never initializes the mutable editor store.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct SavedGyroViewConfig(GameControllerConfig);
+
+pub(super) fn saved_gyro_view_config(id:AppId)->Option<SavedGyroViewConfig>{
+    if id==0{return None;}
+    if let Some(store)=CONTROLLER_CONFIG_STORE.get(){
+        return store.try_lock().ok()?.games.get(&id).cloned().map(SavedGyroViewConfig);
+    }
+    let revision=client::preferences_revision();
+    let cold=read_controller_config_strict(&client::store::config_dir_for_read().join(CONTROLLER_CONFIG_FILENAME)).ok()?;
+    let cfg=cold.games.get(&id)?.clone();
+    if revision!=client::preferences_revision(){return None;}
+    if let Some(store)=CONTROLLER_CONFIG_STORE.get(){
+        if store.try_lock().ok()?.games.get(&id)!=Some(&cfg){return None;}
+    }
+    Some(SavedGyroViewConfig(cfg))
+}
+
+impl SavedGyroViewConfig {
+    fn still_current(&self,id:AppId)->bool{
+        // The read worker captured the cold existing file. If a live store
+        // was initialized since, it must still agree, never render its old
+        // snapshot over a changed or busy authoritative editor entry.
+        CONTROLLER_CONFIG_STORE.get().is_none_or(|store|
+            store.try_lock().ok().is_some_and(|guard|guard.games.get(&id)==Some(&self.0)))
+    }
+}
+
+fn saved_gyro_projection(id:AppId,cfg:&GameControllerConfig,scope:serde_json::Value)->Option<SavedGyroView>{
+    // Device-only legacy rows are inherited below, never mistaken for a
+    // selected base-set identity, and a missing row is not a saved Inherit.
+    if scope.get("gyro_set_version").and_then(|v|v.as_u64())!=Some(1){return None;}
+    NativeAxisGroup::desired(id,&cfg.native_axes,&scope)?;
+    let direct=cfg.native_axes.iter().find(|g|g.scope==scope).map(|g|g.tuning);
+    let base=client::pads::gyro_device_scope(&scope)?;
+    let inherited_device=cfg.native_axes.iter().find(|g|g.scope==base)
+        .map(|g|g.tuning.gyro_mode).filter(|mode|*mode!=ScopedGyroMode::Inherit);
+    Some(SavedGyroView{scope,direct,inherited_device})
+}
+
+/// Read only the same chosen endpoint, authenticated document and current
+/// real selected base set used by the edit path. A sole endpoint is accepted
+/// only by gyro_overview's existing unique proof; no first-device fallback.
+pub(super) fn gyro_saved_view_scope(bp:&BigPicture,f:&Frame,id:AppId,
+    source:&ResolvedGyroViewDocument,config:&SavedGyroViewConfig)->Option<SavedGyroView>{
+    if !client::STANDALONE_ARM || !f.app.state.online(){return None;}
     let visit=visit(bp,f,id)?;
     let saved=client::app_binding(id);
-    let endpoint=selected_gyro_endpoint(&client::poll_controllers(),bp.settings.layout.gyro_native_endpoint.as_ref())?;
-    let cfg=controller_config(id);
+    if !editable_key_source(&saved){return None;}
+    let install=super::controller_view::selected_installation(bp,f,id)?;
     let stamp=(f.app.state.launch_epoch,f.app.qam_identity_epochs().0,client::preferences_revision(),
         client::ActionSetSummary::selection_revision(id));
-    let identity=gyro_ui_scope(bp,f,visit,&saved,&endpoint)?;
-    let tuning=NativeAxisGroup::desired(id,&cfg.native_axes,&identity)?;
-    if controller_config(id)!=cfg || stamp!=(f.app.state.launch_epoch,f.app.qam_identity_epochs().0,
-        client::preferences_revision(),client::ActionSetSummary::selection_revision(id)){
+    let selected=bp.settings.layout.gyro_native_endpoint.as_ref();
+    let endpoint=selected_gyro_endpoint(&client::poll_controllers(),selected)?;
+    let base=client::pads::scoped_gyro_editor_scope(visit.owner,stamp.0,id,&saved,&source.digest,&install.path,&endpoint)?;
+    let cfg=&config.0;
+    let mut identities=cfg.action_set_history.clone();
+    if let Some(scope)=cfg.action_set_scope.as_ref().filter(|scope|!identities.contains(scope)){
+        identities.push(scope.clone());
+    }
+    let exact=client::pads::selected_gyro_scope(&base,&source.document,&source.sets,&identities)?;
+    let result=saved_gyro_projection(id,cfg,exact)?;
+    if !config.still_current(id) || stamp!=(f.app.state.launch_epoch,f.app.qam_identity_epochs().0,
+        client::preferences_revision(),client::ActionSetSummary::selection_revision(id))
+        || f.app.state.steam_id!=visit.owner || !f.app.state.online()
+        || client::app_binding(id)!=saved
+        || super::controller_view::selected_installation(bp,f,id).as_ref()!=Some(&install)
+        || selected_gyro_endpoint(&client::poll_controllers(),selected).as_ref()!=Some(&endpoint)
+        || client::pads::scoped_gyro_editor_scope(visit.owner,stamp.0,id,&saved,&source.digest,&install.path,&endpoint).as_ref()!=Some(&base){
         return None;
     }
-    Some((identity,tuning))
+    Some(result)
 }
+
 fn scoped_gyro_saved(cfg:&GameControllerConfig,id:AppId,identity:Option<&serde_json::Value>)->Option<GyroBehaviorMode>{
     let identity=identity?;
     identity.get("device")?.get("gyro_source")?.as_str()?;
@@ -13920,6 +13979,52 @@ mod w25_native_card_tests {
                 assert!(ctx.read_response(opener).is_none());
             }
         }
+    }
+
+    #[test]
+    fn w52_saved_gyro_view_exact_scope_explicit_inherited_and_absent(){
+        let doc=LayoutDocument::parse(r#""controller_mappings" {
+            "controller_type" "controller_steamdeck"
+            "actions" { "A" { "title" "First" } "B" { "title" "Second" } }
+            "preset" { "name" "A" "id" "0" }
+            "preset" { "name" "B" "id" "1" }
+        }"#).unwrap();
+        let source=ResolvedGyroViewDocument::new(&doc);
+        let owner=76561197960265729u64;
+        let base=serde_json::json!({"scope_version":2,"owner":owner,"login_epoch":9,"account":model::account_id(owner),
+            "game":42,"choice":BindingChoice::Auto,"layout_sha256":source.digest,"copy_sha256":"a".repeat(64),
+            "device":{"id":"fixture","backend":"SDL3","vendor":1,"product":2,"generation":7,"epoch":"fixture","gyro_source":"sdl3:7"}});
+        let mut physical=base.clone();
+        physical["device"].as_object_mut().unwrap().remove("gyro_source");
+        physical["set"]="A".into();physical["index"]=0.into();
+        let exact=client::pads::selected_gyro_scope(&base,&source.document,&source.sets,&[physical.clone()]).unwrap();
+        let default=ScopedAxisTuning::default();
+        let mut cfg=GameControllerConfig::default();
+        let absent=saved_gyro_projection(42,&cfg,exact.clone()).unwrap();
+        assert_eq!(absent.direct,None);
+        assert_eq!(absent.inherited_device,None);
+        let legacy=ScopedAxisTuning{gyro_mode:ScopedGyroMode::AsMouse,..default};
+        assert!(NativeAxisGroup::set(42,&mut cfg.native_axes,&base,default,legacy));
+        let inherited=saved_gyro_projection(42,&cfg,exact.clone()).unwrap();
+        assert_eq!(inherited.direct,None);
+        assert_eq!(inherited.inherited_device,Some(ScopedGyroMode::AsMouse));
+        let local=ScopedAxisTuning{gyro_mode:ScopedGyroMode::Off,..default};
+        assert!(NativeAxisGroup::set(42,&mut cfg.native_axes,&exact,default,local));
+        let current=saved_gyro_projection(42,&cfg,exact.clone()).unwrap();
+        assert_eq!(current.direct,Some(local));
+        assert!(current.matches_preset(owner,42,&BindingChoice::Auto,&source.digest,0,"A"));
+        assert!(!current.matches_preset(owner+1,42,&BindingChoice::Auto,&source.digest,0,"A"));
+        assert!(!current.matches_preset(owner,43,&BindingChoice::Auto,&source.digest,0,"A"));
+        assert!(!current.matches_preset(owner,42,&BindingChoice::Auto,&"f".repeat(64),0,"A"));
+        assert!(!current.matches_preset(owner,42,&BindingChoice::Auto,&source.digest,1,"B"));
+        for field in ["login_epoch","copy_sha256"] {
+            let mut changed=base.clone();
+            changed[field]=if field=="login_epoch"{10.into()}else{"b".repeat(64).into()};
+            assert!(client::pads::selected_gyro_scope(&changed,&source.document,&source.sets,&[physical.clone()]).is_none());
+        }
+        let mut changed=base.clone();changed["device"]["generation"]=8.into();
+        assert!(client::pads::selected_gyro_scope(&changed,&source.document,&source.sets,&[physical]).is_none());
+        assert!(saved_gyro_projection(42,&cfg,base).is_none());
     }
 
     #[test]
