@@ -680,17 +680,19 @@ fn status_invalidation_drops_sleep_time_snapshot_even_when_it_completes_late() {
 #[test]
 fn fallback_uses_only_fixed_files_and_discards_unusable_paths() {
     let mut script = Script::default();
-    script.push("/usr/bin/ls -1 -- /sys/class/power_supply", Some("../bad\n..\n.\npad\nBAT0\n"));
+    // A complete valid inventory is sorted before reading the bounded
+    // fixed attributes; the controller battery remains excluded.
+    script.push("/usr/bin/ls -1 -- /sys/class/power_supply", Some("pad\nBAT0\n"));
     for (name, field, value) in [
-        ("pad", "uevent", None),
-        ("pad", "type", Some("Battery")),
-        ("pad", "scope", Some("Device")),
         ("BAT0", "uevent", Some("")),
         ("BAT0", "type", Some("Battery\n")),
         ("BAT0", "scope", Some("System")),
         ("BAT0", "present", Some("1")),
         ("BAT0", "capacity", Some("64")),
         ("BAT0", "status", Some("Not charging\n")),
+        ("pad", "uevent", None),
+        ("pad", "type", Some("Battery")),
+        ("pad", "scope", Some("Device")),
     ] {
         script.push(&format!("/usr/bin/cat /sys/class/power_supply/{name}/{field}"), value);
     }
@@ -704,6 +706,39 @@ fn fallback_uses_only_fixed_files_and_discards_unusable_paths() {
     assert!(!status.battery_charging);
     assert_eq!(status.health.wifi, super::super::telemetry::Wifi::Unknown);
     assert!(worker.exec.0.is_empty());
+}
+
+#[test]
+fn fallback_rejects_incomplete_or_unsafe_inventory_before_any_attribute_read() {
+    use super::super::telemetry::{Battery, Wifi};
+
+    // The original mixed listing is still tested. An unusable entry means
+    // this is not a complete observation, even when other names are valid.
+    for names in [
+        "../bad\n..\n.\npad\nBAT0\n",
+        "BAT0\n../bad\n",
+        "pad\n.\n",
+        "pad\n..\n",
+        "BAT0\nBAT0\n",
+    ] {
+        let mut script = Script::default();
+        script.push("/usr/bin/ls -1 -- /sys/class/power_supply", Some(names));
+        // No cat of any entry, including BAT0 or pad. Script::command
+        // requires the exact next command, and rejects every unexpected one.
+        script.push("/usr/bin/nmcli --wait 1 --colors no -t -f TYPE,STATE device status", None);
+        script.push("rfkill -n -o TYPE,SOFT,HARD", None);
+        script.push("bluetoothctl show", None);
+        let mut worker = script.host();
+        let mut status = SystemStatus::default();
+        status.battery_percent = Some(64);
+        status.battery_charging = true;
+        worker.telemetry().apply(&mut status);
+        assert!(matches!(status.health.battery, Battery::Unknown));
+        assert_eq!(status.battery_percent, None);
+        assert!(!status.battery_charging);
+        assert_eq!(status.health.wifi, Wifi::Unknown);
+        assert!(worker.exec.0.is_empty());
+    }
 }
 
 #[test]
