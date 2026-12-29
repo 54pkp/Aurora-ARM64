@@ -68,6 +68,23 @@ fn is_active_download(d: &DownloadStatus) -> bool {
     )
 }
 
+// A verify is a separate operation; a pause receipt for this AppId only
+// describes its download worker, not verification or publication.
+fn is_paused_download(status: &DownloadStatus) -> bool {
+    status.paused && matches!(
+        status.phase,
+        DownloadPhase::Preparing | DownloadPhase::Checking | DownloadPhase::Downloading
+    )
+}
+
+fn transfer_activity(status: &DownloadStatus) -> &'static str {
+    if status.verifying() {
+        "Verifying files…"
+    } else {
+        crate::builtin::downloads::held_ui::activity(status)
+    }
+}
+
 /// The queue/held row or a worker can take ownership before the new job's
 /// first progress tick. A verification is independent of the download queue.
 pub(super) fn current_download(
@@ -96,7 +113,7 @@ pub(super) fn lifecycle_from_status(
             DownloadPhase::Verifying => TransferLifecycle::Active,
             DownloadPhase::Finishing => TransferLifecycle::Finishing,
             DownloadPhase::Preparing | DownloadPhase::Checking | DownloadPhase::Downloading => {
-                if d.paused {
+                if is_paused_download(d) {
                     TransferLifecycle::Paused
                 } else {
                     TransferLifecycle::Active
@@ -242,7 +259,7 @@ impl Summary {
             return storage;
         }
         if let Some(d) = download.filter(|d| is_active_download(d)) {
-            return Some(Self::Transfer(crate::builtin::downloads::held_ui::activity(d), d.shown()));
+            return Some(Self::Transfer(transfer_activity(d), d.shown()));
         }
         // A saved/queued request supersedes the previous session result.
         if let Some((reason, has_target)) = held {
@@ -307,6 +324,27 @@ fn receipt_location<'a>(
         Some(target) if Some(target) == selected => ReceiptLocation::CurrentOrAppWide,
         Some(target) => ReceiptLocation::Other(target),
         None => ReceiptLocation::Unknown,
+    }
+}
+
+fn transfer_receipt_label(location: ReceiptLocation<'_>, label: String, verifying: bool) -> String {
+    use i18n::t;
+
+    let scope = match location {
+        ReceiptLocation::CurrentOrAppWide => return label,
+        ReceiptLocation::Other(path) => {
+            t!("Another installation has a task in Downloads: {path}", path = path.display())
+        }
+        ReceiptLocation::Unknown => {
+            t!("Open Downloads to check which installation this task belongs to.").to_owned()
+        }
+    };
+    if verifying {
+        // Scope stays explicit, but don't erase the independently known
+        // verify phase. Copy-specific byte counters remain suppressed.
+        format!("{scope}\n{label}")
+    } else {
+        scope
     }
 }
 
@@ -382,7 +420,8 @@ fn storage_row_from(
         bp, ui, f, key, rect, icons::DRIVES, t!("Open storage settings"), "", false, false,
     );
     *y = rect.bottom() + 14.0 * f.s;
-    if !hit.activated || !can_act_in(bp, ui, f, page) || !recovery_row_visible(ui, f, rect)
+    if !transfer_row_activated(hit.activated, ui.clip_rect().intersect(f.view), rect)
+        || !can_act_in(bp, ui, f, page)
     {
         return false;
     }
@@ -511,8 +550,10 @@ fn transfer_status_galley(p: &egui::Painter, text: &str, font: egui::FontId, wid
     p.layout_job(job)
 }
 
-fn recovery_row_visible(ui: &egui::Ui, f: &super::Frame, rect: egui::Rect) -> bool {
-    rect.is_positive() && ui.clip_rect().intersect(f.view).contains_rect(rect)
+fn transfer_row_activated(activated: bool, clip: egui::Rect, rect: egui::Rect) -> bool {
+    // Focus registers offscreen/partially visible items for scrolling. Neither
+    // a button press nor a touch on a sliver can open a transfer review there.
+    activated && rect.is_positive() && clip.contains_rect(rect)
 }
 
 pub(super) fn downloads_recovery_id(
@@ -607,7 +648,7 @@ pub(super) fn show(
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         Summary::MoveTerminal(phase, failure) => move_terminal_label(phase, failure),
         Summary::Transfer(key, _) => download
-            .filter(|d| d.paused && d.phase != DownloadPhase::Finishing)
+            .filter(|d| is_paused_download(d))
             .and_then(|_| crate::builtin::downloads::held_ui::pause_error(&state.held, id))
             .unwrap_or_else(|| i18n::tr(key).to_owned()),
         Summary::Queued(n) => t!("Queued · position {n}", n = n),
@@ -633,15 +674,9 @@ pub(super) fn show(
             .map(crate::builtin::downloads::held_ui::failure_detail)
             .unwrap_or_else(|| t!("The last download did not finish.").to_owned()),
     };
-    match location {
-        ReceiptLocation::CurrentOrAppWide => {}
-        ReceiptLocation::Other(path) => {
-            text = t!("Another installation has a task in Downloads: {path}", path = path.display());
-        }
-        ReceiptLocation::Unknown => {
-            text = t!("Open Downloads to check which installation this task belongs to.").to_owned();
-        }
-    }
+    let verifying = matches!(summary, Summary::Transfer(..))
+        && download.is_some_and(DownloadStatus::verifying);
+    text = transfer_receipt_label(location, text, verifying);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     if let Some(snapshot) = scoped_move {
         let ticket = &snapshot.ticket;
@@ -703,7 +738,10 @@ pub(super) fn show(
             icons::X, t!("Stop move"), "", false, false,
         );
         *y = row.bottom() + 14.0 * s;
-        if hit.activated && can_act(bp, ui, f, id) && super::move_ui::open_stop_review(bp, ui, f, id) {
+        if transfer_row_activated(hit.activated, ui.clip_rect().intersect(f.view), row)
+            && can_act(bp, ui, f, id)
+            && super::move_ui::open_stop_review(bp, ui, f, id)
+        {
             return true;
         }
     }
@@ -724,16 +762,15 @@ pub(super) fn show(
         false,
     );
     *y = row.bottom() + 14.0 * s;
-    if hit.activated && can_act(bp, ui, f, id) && recovery_row_visible(ui, f, row)
+    if transfer_row_activated(hit.activated, ui.clip_rect().intersect(f.view), row)
+        && can_act(bp, ui, f, id)
         && open_downloads_recovery(bp, f.now)
     {
         return true;
     }
     let reason = held.filter(|_| matches!(summary, Summary::Review | Summary::PausedFailure))
         .map(|row| &row.reason);
-    let paused_on_drive = download.is_some_and(|d| d.paused && matches!(
-        d.phase, DownloadPhase::Preparing | DownloadPhase::Checking | DownloadPhase::Downloading
-    ))
+    let paused_on_drive = download.is_some_and(is_paused_download)
         && state.held.paused.is_some_and(|(app, _)| app == id);
     // Storage is a navigation-only escape for a real drive issue, even if
     // the affected copy disappeared while paused.
@@ -1152,4 +1189,66 @@ fn w50_transfer_failure_unbroken_reason_wraps_before_the_next_action() {
         }
     });
     out.textures_delta.clear();
+}
+
+#[cfg(test)]
+#[test]
+fn w52_move_verify_keeps_its_phase_beside_an_unscoped_receipt() {
+    use i18n::t;
+
+    let mut status = DownloadStatus {
+        phase: DownloadPhase::Verifying,
+        paused: true,
+        downloaded: 35,
+        download_total: 100,
+        disk_done: 60,
+        disk_total: 200,
+        ..Default::default()
+    };
+    assert!(!is_paused_download(&status));
+    assert_eq!(
+        Summary::read(None, Some(&status), Some((&Reason::Paused, true)), None),
+        Some(Summary::Transfer("Verifying files…", (60, 200))),
+    );
+    assert_eq!(lifecycle_from_status(Some(&status), true, false), TransferLifecycle::Active);
+
+    let selected = std::path::Path::new("/fixture/chosen/steamapps/common/Game");
+    let unknown = receipt_location(Some(selected), false, None);
+    let scope = t!("Open Downloads to check which installation this task belongs to.");
+    let phase = t!("Verifying files…");
+    assert_eq!(transfer_receipt_label(unknown, phase.to_owned(), true), format!("{scope}\n{phase}"));
+    assert_eq!(transfer_receipt_label(unknown, "fixture download error".to_owned(), false), scope);
+
+    status.phase = DownloadPhase::Finishing;
+    assert!(!is_paused_download(&status));
+    assert_eq!(transfer_activity(&status), "Finishing…");
+    status.phase = DownloadPhase::Downloading;
+    assert!(is_paused_download(&status));
+    assert_eq!(transfer_activity(&status), "Paused");
+}
+
+#[cfg(test)]
+#[test]
+fn w52_move_transfer_actions_wait_for_a_full_row_after_long_text() {
+    use egui::{Align2, FontId, Rect, pos2, vec2};
+
+    let context = egui::Context::default();
+    let path = format!("/fixture/{}/{}", "selected-volume".repeat(24), u64::MAX);
+    let label = format!("Moving game…\n{path}\n{} / {}", u64::MAX - 1, u64::MAX);
+    let _ = context.run_ui(Default::default(), |ui| {
+        for scale in [1.0, 1.42, 1.5] {
+            let width = 248.0;
+            let origin = pos2(10.0, 20.0);
+            let text = transfer_status_galley(ui.painter(), &label, FontId::proportional(21.0 * scale), width);
+            assert!(!text.elided && text.rows.len() > 3);
+            let row_top = Align2::LEFT_TOP.anchor_size(origin, text.size()).bottom() + 33.0 * scale;
+            let row = Rect::from_min_size(pos2(origin.x, row_top), vec2(width, (58.0 * scale).max(44.0)));
+            let clip = Rect::from_min_max(pos2(origin.x, row.top() - 100.0), pos2(row.right(), row.center().y));
+            assert!(clip.intersects(row));
+            assert!(!transfer_row_activated(true, clip, row));
+            let revealed = row.translate(vec2(0.0, -row.height()));
+            assert!(transfer_row_activated(true, clip, revealed));
+            assert!(!transfer_row_activated(false, clip, revealed));
+        }
+    });
 }
