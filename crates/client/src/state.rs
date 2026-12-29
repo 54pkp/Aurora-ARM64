@@ -105,6 +105,9 @@ pub struct State {
     pub cloud_syncing: std::collections::HashSet<AppId>,
     pub cloud_readout_turn: u64,
     pub cloud_readouts: HashMap<AppId, CloudReadoutStamp>,
+    // Display-only fence, keyed to the accepted per-app begin. Do not retire
+    // the underlying report, conflict choice, or queue/transfer authority.
+    cloud_remote_overlap_turns: HashMap<AppId, u64>,
     cloud_source_reads: HashMap<AppId, (crate::CloudReportSource, u64, Option<u64>, model::CloudReport)>,
     cloud_source_rejected: HashMap<AppId, (crate::CloudReportSource, u64, bool)>,
     properties_quota: Option<PropertiesQuotaObservation>,
@@ -540,6 +543,7 @@ impl State {
         self.cloud_syncing.clear();
         self.cloud.clear();
         self.cloud_readouts.clear();
+        self.cloud_remote_overlap_turns.clear();
         self.cloud_source_reads.clear();
         self.cloud_source_rejected.clear();
         self.cloud_review_origins.clear();
@@ -1314,6 +1318,10 @@ impl State {
                 self.cloud_readouts.insert(*app_id, CloudReadoutStamp { owner: self.steam_id,
                     epoch: self.launch_epoch, app_id: *app_id, turn: self.cloud_readout_turn,
                     finished: false, issue: None, quota_read: 0, quota_finished: false, quota_limit: None });
+                self.cloud_remote_overlap_turns.remove(app_id);
+                if self.fresh_other_device_playing() == Some((true, Some(*app_id))) {
+                    self.cloud_remote_overlap_turns.insert(*app_id, self.cloud_readout_turn);
+                }
             }
             Event::CloudQuotaReadStarted { owner, epoch, app_id, read } => {
                 if *owner != 0 && self.online() && self.phase == Phase::LoggedIn && self.steam_id == *owner
@@ -1994,6 +2002,13 @@ impl State {
             Event::OtherDevicePlaying { owner, epoch, blocked, app_id } => {
                 if self.online() && self.steam_id != 0 && self.steam_id == *owner && self.launch_epoch == *epoch {
                     self.other_device_playing = blocked.map(|value| (value, *app_id, std::time::Instant::now()));
+                    if *blocked == Some(true) && self.cloud_presentation_epoch_current()
+                        && let Some(app) = *app_id && app != 0
+                        && let Some(stamp) = self.cloud_readouts.get(&app)
+                            .filter(|stamp| stamp.app_id == app && self.cloud_stamp_current(stamp))
+                    {
+                        self.cloud_remote_overlap_turns.insert(app, stamp.turn);
+                    }
                 }
             }
             Event::GameLaunching { app_id } => {
@@ -2429,6 +2444,18 @@ impl State {
             && self.properties_quota_epoch == Some((self.steam_id, self.launch_epoch))
     }
 
+    fn cloud_success_turn_unretired(&self, stamp: &CloudReadoutStamp) -> bool {
+        self.cloud_remote_overlap_turns.get(&stamp.app_id).copied() != Some(stamp.turn)
+    }
+
+    /// Readout-only eligibility; the consumer still needs a real successful
+    /// result. No path, choice or I/O authority derives from this projection.
+    pub fn cloud_success_display_current(&self, stamp: &CloudReadoutStamp) -> bool {
+        self.cloud_presentation_epoch_current() && stamp.turn != 0
+            && self.cloud_readout_stamp(stamp.app_id).as_ref() == Some(stamp)
+            && self.cloud_success_turn_unretired(stamp)
+    }
+
     fn cloud_presentation_for_stamp(
         &self, app: AppId, stamp: &CloudReadoutStamp,
     ) -> Option<CurrentCloudPresentation> {
@@ -2464,7 +2491,7 @@ impl State {
         if !report.conflicts.is_empty() {
             Some(Conflict)
         } else if report.up_to_date > 0 || report.downloaded > 0 || report.uploaded > 0 {
-            Some(Synchronized)
+            self.cloud_success_turn_unretired(stamp).then_some(Synchronized)
         } else {
             None // a completed but empty/unknown read is not proof of sync
         }
@@ -5970,6 +5997,63 @@ mod w50_current_cloud_presentation_tests {
         finish(&mut s, success(42));
         s.cloud.insert(42, success(43)); // exact app match, not a foreign cached row
         assert_eq!(s.current_cloud_presentation(42), None);
+    }
+
+    #[test]
+    fn w52_remote_play_retires_only_the_proven_app_success_without_changing_cloud_reports() {
+        use CurrentCloudPresentation::*;
+        let mut state = State::default();
+        state.apply(&Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+        state.apply(&Event::LaunchEpoch { owner: 7, epoch: 3 });
+        state.apply(&Event::Link(crate::Link::Online));
+        let begin = |app_id| Event::CloudSyncing { app_id };
+        let finish = |app_id| Event::CloudReport { report: model::CloudReport {
+            app_id, finished: 100, up_to_date: 1, ..Default::default()
+        }, held_launch: None };
+        let remote = |owner, epoch, blocked, app_id| Event::OtherDevicePlaying {
+            owner, epoch, blocked: Some(blocked), app_id,
+        };
+        for app in [42, 73] {
+            state.apply(&begin(app));
+            state.apply(&finish(app));
+        }
+        let first = state.cloud_readout_stamp(42).unwrap();
+        for event in [remote(8, 3, true, Some(42)), remote(7, 2, true, Some(42)),
+            remote(7, 3, true, None), remote(7, 3, true, Some(0))]
+        {
+            state.apply(&event);
+            assert_eq!(state.current_cloud_presentation(42), Some(Synchronized));
+        }
+
+        state.apply(&remote(7, 3, true, Some(42)));
+        assert_eq!(state.current_cloud_presentation(42), None);
+        assert_eq!(state.cloud_readout_stamp(42), Some(first));
+        assert!(!state.cloud_success_display_current(&first));
+        assert_eq!(state.cloud.get(&42).unwrap().up_to_date, 1);
+        assert_eq!(state.current_cloud_presentation(73), Some(Synchronized));
+
+        state.apply(&begin(42));
+        assert_eq!(state.current_cloud_presentation(42), Some(Syncing));
+        state.apply(&remote(7, 3, false, Some(42)));
+        state.apply(&finish(42));
+        assert_eq!(state.current_cloud_presentation(42), None);
+        state.apply(&begin(42));
+        state.apply(&finish(42));
+        assert_eq!(state.current_cloud_presentation(42), Some(Synchronized));
+        assert!(state.cloud_success_display_current(&state.cloud_readout_stamp(42).unwrap()));
+
+        state.apply(&begin(42));
+        state.apply(&remote(7, 3, true, Some(42)));
+        state.apply(&Event::CloudReport { report: model::CloudReport {
+            app_id: 42, finished: 101,
+            conflicts: vec![model::CloudConflict { name: "fixture".into(), ..Default::default() }],
+            ..Default::default()
+        }, held_launch: None });
+        assert_eq!(state.current_cloud_presentation(42), Some(Conflict));
+        assert_eq!(state.header_cloud_presentation(), Some(Conflict));
+        state.apply(&Event::Link(crate::Link::Offline));
+        state.apply(&Event::Link(crate::Link::Online));
+        assert_eq!(state.current_cloud_presentation(42), None);
     }
 
     #[test]
