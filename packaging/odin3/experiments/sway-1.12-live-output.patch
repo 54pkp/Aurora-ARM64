@@ -278,3 +278,423 @@ new file mode 100644
 +	live->direct = direct ? ODIN_LIVE_DIRECT : ODIN_LIVE_COMPOSED;
 +}
 +#endif
+diff --git a/include/sway/game_scaling.h b/include/sway/game_scaling.h
+--- a/include/sway/game_scaling.h
++++ b/include/sway/game_scaling.h
+@@ -13,6 +13,9 @@
+ void odin_scaling_revoke(void);
+ void odin_scaling_revalidate(void);
+ void odin_scaling_prepare(struct sway_output *output);
++struct json_object;
++struct json_object *odin_series_json(struct sway_output *output);
++void odin_series_reset(struct sway_output *output);
+ bool odin_scaling_prepare_filter(struct sway_output *output);
+ bool odin_scaling_finish_filter(struct sway_output *output);
+ void odin_scaling_commit(struct sway_output *output, bool committed);
+diff --git a/include/sway/odin-present-series.h b/include/sway/odin-present-series.h
+new file mode 100644
+--- /dev/null
++++ b/include/sway/odin-present-series.h
+@@ -0,0 +1,118 @@
++/* Private, read-only successful game-frame history; separate from output v1. */
++#ifndef AURORA_ODIN_PRESENT_SERIES_H
++#define AURORA_ODIN_PRESENT_SERIES_H
++#include <stdbool.h>
++#include <stdint.h>
++
++#define ODIN_SERIES_CAP 120u
++#define ODIN_SERIES_TTL UINT64_C(2000000000)
++
++struct odin_series_stamp {
++	uint64_t source_seq, present_ns;
++	uint32_t commit_seq;
++};
++
++struct odin_series {
++	uint64_t epoch, activation, attached, consumed, queued, submitted_ns;
++	uint32_t commit_seq;
++	unsigned count, next;
++	bool building, sampled, direct, queued_direct;
++	struct odin_series_stamp frames[ODIN_SERIES_CAP];
++};
++
++static inline void odin_series_gap(struct odin_series *s, uint64_t activation) {
++	uint64_t epoch = s->epoch == UINT64_MAX ? UINT64_MAX : s->epoch + 1;
++	*s = (struct odin_series){ .epoch = epoch, .activation = activation };
++}
++
++static inline bool odin_series_fresh(uint64_t now, uint64_t stamp) {
++	return stamp && now >= stamp && now - stamp <= ODIN_SERIES_TTL;
++}
++
++static inline void odin_series_expire(struct odin_series *s, uint64_t now) {
++	if ((s->count && !odin_series_fresh(now,
++			s->frames[(s->next + ODIN_SERIES_CAP - 1) % ODIN_SERIES_CAP].present_ns)) ||
++			(s->queued && !odin_series_fresh(now, s->submitted_ns))) {
++		odin_series_gap(s, s->activation);
++	}
++}
++
++// The caller proves an explicit successful client buffer attachment. A newer
++// unsubmitted attachment means a skipped game frame, not a timing interval.
++static inline void odin_series_attach(struct odin_series *s, uint64_t now, bool good) {
++	odin_series_expire(s, now);
++	if (!good || !now || s->attached == UINT64_MAX ||
++			(s->attached > s->consumed && s->attached != s->queued)) {
++		odin_series_gap(s, s->activation);
++	}
++	if (good && now && s->epoch != UINT64_MAX) {
++		++s->attached;
++	}
++}
++
++static inline void odin_series_begin(struct odin_series *s, uint64_t now) {
++	odin_series_expire(s, now);
++	if (s->building) { // incomplete prior scene build
++		odin_series_gap(s, s->activation);
++	}
++	s->sampled = false;
++	s->building = s->epoch != UINT64_MAX && s->attached > s->consumed &&
++		s->attached != s->queued;
++}
++
++static inline void odin_series_sample(struct odin_series *s, bool direct, bool good) {
++	if (!s->building) return;
++	if (!good || s->sampled) { // wrong/ambiguous scene source
++		odin_series_gap(s, s->activation);
++		return;
++	}
++	s->sampled = true;
++	s->direct = direct;
++}
++
++static inline void odin_series_submit(struct odin_series *s, uint32_t seq,
++		uint64_t ns, bool good, bool direct) {
++	// Any newer output submit before the exact presentation callback is
++	// ambiguous. A HUD-only repaint can never create a new sample.
++	if (s->queued || !good || (s->building && (!s->sampled || s->direct != direct ||
++			!seq || !ns || s->attached != s->consumed + 1))) {
++		odin_series_gap(s, s->activation);
++		return;
++	}
++	if (!s->building) {
++		// The new game attachment was not included in this output commit.
++		if (s->attached > s->consumed) odin_series_gap(s, s->activation);
++		return;
++	}
++	s->queued = s->attached;
++	s->commit_seq = seq;
++	s->submitted_ns = ns;
++	s->queued_direct = s->direct;
++	s->building = s->sampled = false;
++}
++
++static inline void odin_series_complete(struct odin_series *s, uint32_t seq,
++		uint64_t ns, uint64_t now, bool good, bool zero_copy) {
++	if (!s->queued) return; // e.g. a HUD-only or state-only presentation
++	if (!good || s->commit_seq != seq || (s->queued_direct && !zero_copy) ||
++			!odin_series_fresh(now, ns) || !odin_series_fresh(now, s->submitted_ns) || ns < s->submitted_ns ||
++			(s->count && ns <= s->frames[(s->next + ODIN_SERIES_CAP - 1) %
++				ODIN_SERIES_CAP].present_ns)) {
++		odin_series_gap(s, s->activation);
++		return;
++	}
++	// Never join intervals across an expired predecessor.
++	if (s->count && !odin_series_fresh(now,
++			s->frames[(s->next + ODIN_SERIES_CAP - 1) % ODIN_SERIES_CAP].present_ns)) {
++		odin_series_gap(s, s->activation);
++		return;
++	}
++	s->frames[s->next] = (struct odin_series_stamp){
++		.source_seq = s->queued, .present_ns = ns, .commit_seq = seq,
++	};
++	s->next = (s->next + 1) % ODIN_SERIES_CAP;
++	if (s->count < ODIN_SERIES_CAP) ++s->count;
++	s->consumed = s->queued;
++	s->queued = s->submitted_ns = 0;
++}
++#endif
+diff --git a/sway/desktop/output.c b/sway/desktop/output.c
+--- a/sway/desktop/output.c
++++ b/sway/desktop/output.c
+@@ -285,12 +285,12 @@
+ }
+ 
+ void output_live_reset(struct sway_output *output) {
+-	// Global, not per connector: a destroyed/recreated output cannot reuse
+-	// a previous activation within this compositor. Monotonic clock also
+-	// distinguishes normal compositor restarts during the same boot.
++	// Global across connectors; monotonic time also distinguishes normal
++	// compositor restarts in this boot. Reset both independent histories.
+ 	static uint64_t last_activation;
+ 	last_activation = odin_live_next_activation(last_activation, live_output_now());
+ 	odin_live_reset(&output->odin_live, last_activation);
++	odin_series_reset(output);
+ }
+ 
+ static void handle_live_commit(struct wl_listener *listener, void *data) {
+diff --git a/sway/game_scaling.c b/sway/game_scaling.c
+--- a/sway/game_scaling.c
++++ b/sway/game_scaling.c
+@@ -3,6 +3,10 @@
+ #define _GNU_SOURCE
+ #endif
+ #include <limits.h>
++#include <time.h>
++#include <json.h>
++#include <wlr/backend/session.h>
++#include "sway/odin-present-series.h"
+ #include <math.h>
+ #include <poll.h>
+ #include <stdint.h>
+@@ -52,6 +56,9 @@
+ #define FILTER_LINEAR 1
+ #define FILTER_NEAREST 2
+ struct scaling {
++	struct odin_series history;
++	struct wl_listener history_present, history_active, history_session_destroy;
++	bool history_watch, history_exact_source;
+ 	struct wl_resource *resource;
+ 	struct sway_seat *seat;
+ 	struct sway_output *output;
+@@ -329,6 +336,162 @@
+ 	dst->x = (tw - dst->width) / 2; dst->y = (th - dst->height) / 2;
+ 	return true;
+ }
++// Read-only observation of the already authenticated, passive native root.
++static uint64_t series_ns(struct timespec t) {
++	if (t.tv_sec < 0 || t.tv_nsec < 0 || t.tv_nsec >= 1000000000L ||
++			(uint64_t)t.tv_sec > (UINT64_MAX - (uint64_t)t.tv_nsec) / 1000000000ull) return 0;
++	return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
++}
++static uint64_t series_now(void) {
++	struct timespec t;
++	return clock_gettime(CLOCK_MONOTONIC, &t) == 0 ? series_ns(t) : 0;
++}
++static void series_gap(struct scaling *in) {
++	odin_series_gap(&in->history, in->output ? in->output->odin_live.activation : 0);
++	in->history_exact_source = false;
++}
++void odin_series_reset(struct sway_output *output) {
++	if (active && active->output == output) series_gap(active);
++}
++static bool series_current(struct scaling *in) {
++	return in && active == in && in->epoch && !in->restoring &&
++		in->history_watch && server.session && server.session->active &&
++		!in->limit_pending && eligible(in) && geometry_same(in) &&
++		limit_connector(in) != 0 && in->output->odin_live.activation &&
++		in->history.activation == in->output->odin_live.activation &&
++		in->history.epoch != UINT64_MAX;
++}
++static bool series_root_buffer(struct scaling *in) {
++	struct wlr_client_buffer *imported = in->surface->buffer;
++	return imported && imported->texture && in->buffer->buffer == &imported->base;
++}
++static void series_attached(struct scaling *in) {
++	if (!series_current(in)) { series_gap(in); return; }
++	if (!(in->surface->current.committed & WLR_SURFACE_STATE_BUFFER)) return;
++	// Pinned wlroots surface_apply_damage: a successful in-place upload
++	// consumes current.buffer; a successful replacement retains that exact
++	// source. Failed import retains the old client buffer, which is not proof.
++	struct wlr_buffer *attached = in->surface->current.buffer;
++	struct wlr_client_buffer *imported = in->surface->buffer;
++	bool good = series_root_buffer(in) && (!attached || imported->source == attached) &&
++		pixman_region32_not_empty(&in->surface->buffer_damage);
++	odin_series_attach(&in->history, series_now(), good);
++	in->history_exact_source = good && attached && imported->source == attached;
++}
++static void series_build(struct scaling *in) {
++	if (!series_current(in)) { series_gap(in); return; }
++	odin_series_begin(&in->history, series_now());
++}
++static void series_sampled(struct scaling *in, struct wlr_scene_output_sample_event *event) {
++	if (!in->history.building) return;
++	// This signal is emitted from the actual scene render pass, or successful
++	// scene direct-scanout state construction. Merely being mapped doesn't count.
++	bool good = series_current(in) && series_root_buffer(in) &&
++		event->output == in->output->scene_output &&
++		in->buffer->primary_output == event->output &&
++		in->buffer->opacity > 0 &&
++		pixman_region32_not_empty(&in->buffer->node.WLR_PRIVATE.visible);
++	odin_series_sample(&in->history, event->direct_scanout, good);
++}
++static void series_output_commit(struct scaling *in, const struct wlr_output_event_commit *event) {
++	const struct wlr_output_state *state = event->state;
++	if (!series_current(in)) { series_gap(in); return; }
++	if (!(state->committed & WLR_OUTPUT_STATE_BUFFER)) {
++		if (in->history.queued || in->history.building || (state->committed & WLR_OUTPUT_STATE_LAYERS))
++			series_gap(in);
++		return;
++	}
++	struct sway_output *out = in->output;
++	bool direct = out->scene_output && out->scene_output->WLR_PRIVATE.prev_scanout;
++	// Direct scanout in pinned wlroots may unwrap the client buffer into
++	// its locked raw source. A texture updated in place does not prove
++	// that older raw source; admit raw only after an exact replacement.
++	bool same_direct = series_root_buffer(in) &&
++		(state->buffer == in->buffer->buffer ||
++			(in->history_exact_source && state->buffer == in->surface->buffer->source));
++	bool good = out->scene_output && event->output == out->wlr_output &&
++		out->live_submit_ns && event->output->commit_seq == out->live_submit_seq &&
++		state->buffer && state->buffer == out->live_submit_buffer &&
++		series_root_buffer(in) && (!direct || same_direct);
++	odin_series_submit(&in->history, event->output->commit_seq,
++		out->live_submit_ns, good, direct);
++}
++static void series_presented(struct wl_listener *listener, void *data) {
++	struct scaling *in = wl_container_of(listener, in, history_present);
++	const struct wlr_output_event_present *e = data;
++	if (!series_current(in)) { series_gap(in); return; }
++	const uint32_t hw = WLR_OUTPUT_PRESENT_HW_CLOCK | WLR_OUTPUT_PRESENT_HW_COMPLETION;
++	bool good = e->output == in->output->wlr_output &&
++		e->commit_seq == e->output->commit_seq && e->presented &&
++		(e->flags & hw) == hw;
++	odin_series_complete(&in->history, e->commit_seq, series_ns(e->when),
++		series_now(), good, (e->flags & WLR_OUTPUT_PRESENT_ZERO_COPY) != 0);
++}
++static void series_session_changed(struct wl_listener *listener, void *data) {
++	struct scaling *in = wl_container_of(listener, in, history_active);
++	(void)data;
++	series_gap(in); // even an off/on round trip retires prior evidence
++}
++static void series_unwatch(struct scaling *in) {
++	series_gap(in);
++	if (!in->history_watch) return;
++	in->history_watch = false;
++	wl_list_remove(&in->history_present.link);
++	wl_list_remove(&in->history_active.link);
++	wl_list_remove(&in->history_session_destroy.link);
++}
++static void series_session_destroyed(struct wl_listener *listener, void *data) {
++	struct scaling *in = wl_container_of(listener, in, history_session_destroy);
++	(void)data;
++	series_unwatch(in);
++}
++static void series_watch(struct scaling *in) {
++	series_gap(in); // no retrospective attribution of the initial buffer
++	if (!server.session || !limit_connector(in)) return;
++	in->history_present.notify = series_presented;
++	in->history_active.notify = series_session_changed;
++	in->history_session_destroy.notify = series_session_destroyed;
++	wl_signal_add(&in->output->wlr_output->events.present, &in->history_present);
++	wl_signal_add(&server.session->events.active, &in->history_active);
++	wl_signal_add(&server.session->events.destroy, &in->history_session_destroy);
++	in->history_watch = true;
++}
++struct json_object *odin_series_json(struct sway_output *output) {
++	struct scaling *in = active;
++	uint64_t now = series_now();
++	bool owner = in && in->output == output;
++	bool valid = owner && now && series_current(in) && series_root_buffer(in);
++	if (owner && !valid) series_gap(in);
++	if (valid) {
++		odin_series_expire(&in->history, now);
++		valid = in->history.epoch != UINT64_MAX && in->history.count != 0;
++	}
++	struct json_object *obj = json_object_new_object();
++	struct json_object *frames = json_object_new_array();
++	json_object_object_add(obj, "version", json_object_new_int(1));
++	json_object_object_add(obj, "valid", json_object_new_boolean(valid));
++	json_object_object_add(obj, "activation", json_object_new_uint64(output->odin_live.activation));
++	json_object_object_add(obj, "resource_epoch", json_object_new_uint64(valid ? in->epoch : 0));
++	json_object_object_add(obj, "output_generation", json_object_new_uint64(valid ? in->generation : 0));
++	json_object_object_add(obj, "series_epoch", json_object_new_uint64(valid ? in->history.epoch : 0));
++	json_object_object_add(obj, "ttl_ns", json_object_new_uint64(ODIN_SERIES_TTL));
++	if (valid) {
++		struct odin_series *s = &in->history;
++		for (unsigned i = 0; i < s->count; ++i) {
++			const struct odin_series_stamp *stamp =
++				&s->frames[(s->next + ODIN_SERIES_CAP - s->count + i) % ODIN_SERIES_CAP];
++			if (!odin_series_fresh(now, stamp->present_ns)) continue;
++			struct json_object *frame = json_object_new_object();
++			json_object_object_add(frame, "source_seq", json_object_new_uint64(stamp->source_seq));
++			json_object_object_add(frame, "commit_seq", json_object_new_uint64(stamp->commit_seq));
++			json_object_object_add(frame, "present_ns", json_object_new_uint64(stamp->present_ns));
++			json_object_array_add(frames, frame);
++		}
++	}
++	json_object_object_add(obj, "frames", frames);
++	return obj;
++}
++
+ static bool scaled(struct wlr_surface *s) {
+ 	return active && active->modified && active->surface == s;
+ }
+@@ -559,6 +722,7 @@
+ static void scaling_revoke_lease(struct scaling *in, uint32_t reason, bool notify) {
+ 	if (!in || !in->epoch || in->restoring) return;
+ 	in->restoring = true;
++	series_unwatch(in);
+ 	uint32_t epoch = in->epoch;
+ 	if (in->pending && notify) apply_rejected(in->resource, epoch, in->generation,
+ 		in->seq, in->mode, in->filtered, in->filter);
+@@ -665,6 +829,7 @@
+ static void surface_commit(struct wl_listener *l, void *data) {
+ 	struct scaling *in = wl_container_of(l, in, surface_commit);
+ 	odin_scaling_revalidate();
++	if (active == in) series_attached(in);
+ 	if (active == in && in->limit_pending) {
+ 		if (!limit_role(in) || !observe_limit_buffer(in) || !geometry_same(in))
+ 			scaling_revoke_lease(in, GEOMETRY, true);
+@@ -676,8 +841,9 @@
+ 	(void)data;
+ }
+ static void output_commit(struct wl_listener *l, void *data) {
+-	(void)l; (void)data;
++	struct scaling *in = wl_container_of(l, in, output_commit);
+ 	odin_scaling_revalidate();
++	if (active == in) series_output_commit(in, data);
+ }
+ // Match wlroots 0.20.2 scale_length (rounded endpoints), source box
+ // and buffer transform. Do not infer actual interpolation from a 1:1
+@@ -717,6 +883,7 @@
+ static void sampled(struct wl_listener *l, void *data) {
+ 	struct scaling *in = wl_container_of(l, in, sampled);
+ 	struct wlr_scene_output_sample_event *event = data;
++	if (in == active) series_sampled(in, event);
+ 	if (!(in == active && (in->pending || (in->limit_pending && in->limit_buffer_ready)) &&
+ 			event->output == in->output->scene_output)) return;
+ 	if (in->filtered) {
+@@ -739,6 +906,7 @@
+ // real output frame will build. Do not damage or modify other nodes.
+ bool odin_scaling_prepare_filter(struct sway_output *output) {
+ 	struct scaling *in = active;
++	if (in && in->output == output) series_build(in);
+ 	if (!in || in->output != output || !in->filtered) return true;
+ 	if (!eligible(in) || !geometry_same(in) || in->filter_frame || filter_build_epoch) {
+ 		scaling_revoke_lease(in, SCOPE_LOST, true); return false;
+@@ -773,6 +941,7 @@
+ static void ready(struct scaling *in);
+ void odin_scaling_commit(struct sway_output *output, bool committed) {
+ 	struct scaling *in = active;
++	if (in && in->output == output && !committed) series_gap(in);
+ 	if (!in || in->output != output || (!in->pending && !in->limit_pending)) return;
+ 	if (!committed) { scaling_revoke_lease(in, UNAVAILABLE, true); return; }
+ 	if (!in->sample || !eligible(in) || !geometry_same(in)) return;
+@@ -897,6 +1066,7 @@
+ 	in->owner_watch = wl_event_loop_add_fd(loop, in->owner_fd, WL_EVENT_READABLE, process_lost, in);
+ 	in->game_watch = wl_event_loop_add_fd(loop, in->game_fd, WL_EVENT_READABLE, process_lost, in);
+ 	if (!in->owner_watch || !in->game_watch || !live(in->owner_fd) || !live(in->game_fd)) goto reject;
++	series_watch(in);
+ 	ready(in);
+ 	return;
+ reject:
+diff --git a/sway/ipc-json.c b/sway/ipc-json.c
+--- a/sway/ipc-json.c
++++ b/sway/ipc-json.c
+@@ -12,6 +12,7 @@
+ #include "log.h"
+ #include "sway/config.h"
+ #include "sway/ipc-json.h"
++#include "sway/game_scaling.h"
+ #include "sway/server.h"
+ #include "sway/tree/container.h"
+ #include "sway/tree/view.h"
+@@ -344,6 +345,7 @@
+ 	json_object_object_add(evidence, "direct", valid ?
+ 		json_object_new_boolean(live->direct == ODIN_LIVE_DIRECT) : NULL);
+ 	json_object_object_add(object, "aurora_live_output", evidence);
++	json_object_object_add(object, "aurora_game_present_series", odin_series_json(output));
+ }
+ 
+ static void ipc_json_describe_enabled_output(struct sway_output *output,
