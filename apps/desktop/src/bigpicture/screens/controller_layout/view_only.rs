@@ -1452,16 +1452,44 @@ mod tests {
             }],
         };
         for scale in [1.0, 1.25, 1.5] {
-            for (width, wide) in [(1600.0, true), (310.0, false)] {
+            for (minimum_width, wide) in [(1600.0_f32, true), (310.0, false)] {
                 let ctx = egui::Context::default();
                 ui::install_fonts(&ctx);
-                let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(width + 80.0, 4000.0));
-                let area = Rect::from_min_size(pos2(25.0, 20.0), vec2(width, 200.0));
-                let output = ctx.run_ui(egui::RawInput {
+                let screen = Rect::from_min_size(pos2(0.0, 0.0),
+                    vec2(if wide { 4096.0 } else { minimum_width + 80.0 }, 4000.0));
+                let mut area = Rect::from_min_size(pos2(25.0, 20.0), vec2(minimum_width, 200.0));
+                let mut measured_group = 0.0_f32;
+                let mut output = ctx.run_ui(egui::RawInput {
                     screen_rect: Some(screen), ..Default::default()
                 }, |ui| {
+                    // The wide branch threshold alone doesn't guarantee blank
+                    // space before this particular measured group: at 1.5x a
+                    // 1600pt diagram has only 348pt of left label budget.
+                    // Measure the same font and complete strings as production,
+                    // then reserve a provably nonzero margin in the wide case.
+                    let font = w::font(16.0 * scale);
+                    measured_group = [t!("Left Trackpad"), label].into_iter()
+                        .map(|text| paint::text_width(ui.painter(), text, font.clone()))
+                        .fold(0.0, f32::max);
+                    if wide {
+                        // 0.2625 is half the area outside the 47.5% device;
+                        // 48*s covers the outer gap and keycap+text gap.
+                        let width = minimum_width.max(((measured_group + 48.0 * scale + 32.0) / 0.2625).ceil());
+                        area = Rect::from_min_size(area.min, vec2(width, area.height()));
+                    }
                     paint_handheld_diagram(ui, area, scale, Some(&group));
                 });
+                // The synthetic frame is inspected but never rendered. Discard
+                // its unconsumed texture uploads before any assertion/drop.
+                output.textures_delta.clear();
+                assert!(area.right() <= screen.right(), "fixture must fit in its viewport");
+                assert_eq!(area.width() >= 760.0 * scale, wide, "fixture must hit the real layout branch");
+                if wide {
+                    let side_w = (area.width() * 0.2625 - 16.0 * scale).max(1.0);
+                    let cap = (24.0 * scale).min(side_w * 0.26).max(1.0);
+                    let gap = (8.0 * scale).min(side_w * 0.07).max(1.0);
+                    assert!(side_w - cap - gap - measured_group > 10.0, "wide fixture must actually leave a group margin");
+                }
                 let text_rect = |value: &str| {
                     output.shapes.iter().find_map(|shape| match &shape.shape {
                         egui::Shape::Text(text) if text.galley.text() == value =>
@@ -1481,6 +1509,57 @@ mod tests {
                 } else {
                     assert!((heading.left() - area.left()).abs() < 0.75);
                     assert!(command.left() > heading.left());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w52_left_trackpad_long_binding_wraps_in_real_fixed_wide_and_narrow_lanes() {
+        let label = format!("{} END-OF-TRACKPAD-BINDING", "Synthetic trackpad command ".repeat(12));
+        let group = DocumentGroup {
+            title: "Synthetic layout".into(), is_layer: None,
+            bindings: vec![DocumentBinding {
+                source: "left_trackpad".into(), input: String::new(),
+                control: None, label: label.clone(),
+            }],
+        };
+        for scale in [1.0, 1.25, 1.5] {
+            for (width, wide) in [(1600.0, true), (310.0, false)] {
+                let ctx=egui::Context::default();
+                ui::install_fonts(&ctx);
+                let screen=Rect::from_min_size(pos2(0.0,0.0),vec2(width+80.0,4000.0));
+                let area=Rect::from_min_size(pos2(25.0,20.0),vec2(width,200.0));
+                let mut output=ctx.run_ui(egui::RawInput {
+                    screen_rect:Some(screen), ..Default::default()
+                }, |ui| { paint_handheld_diagram(ui,area,scale,Some(&group)); });
+                output.textures_delta.clear();
+                assert_eq!(area.width() >= 760.0*scale,wide);
+                let text_shape=|value:&str| output.shapes.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text()==value => Some((text,shape.clip_rect)),
+                    _=>None,
+                }).expect("the complete actual label must be painted");
+                let (heading,heading_clip)=text_shape(t!("Left Trackpad"));
+                let (command,command_clip)=text_shape(&label);
+                assert!(command.galley.rows.len()>1, "expected a wrapped long binding");
+                assert!(!command.galley.elided);
+                assert!(!heading.galley.elided);
+                let h=heading.galley.rect.translate(heading.pos.to_vec2());
+                let c=command.galley.rect.translate(command.pos.to_vec2());
+                assert!(h.bottom()<c.top());
+                for (r,clip) in [(h,heading_clip),(c,command_clip)] {
+                    assert!(r.left()>=area.left()-0.5 && r.right()<=area.right()+0.5);
+                    assert!(r.left()>=clip.left()-1.0 && r.right()<=clip.right()+1.0);
+                    assert!(r.top()>=clip.top()-1.0 && r.bottom()<=clip.bottom()+1.0);
+                }
+                if wide {
+                    // A long measured group may legitimately use the entire
+                    // lane. Still require its exact group-relative alignment.
+                    let expected_x=c.right()-h.width().max(c.width());
+                    assert!((h.left()-expected_x).abs()<0.75);
+                } else {
+                    assert!((h.left()-area.left()).abs()<0.75);
+                    assert!(c.left()>h.left());
                 }
             }
         }
