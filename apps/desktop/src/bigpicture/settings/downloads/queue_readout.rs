@@ -605,6 +605,9 @@ mod tests {
     }
 
     fn fixture_login(downloads: &mut Downloads, state: &mut client::State, owner: u64, epoch: u64) {
+        // State keeps a monotonic epoch floor across direct owner replacement.
+        // Invalid/stale receipts belong in explicit negative tests, not here.
+        assert!(epoch > state.launch_epoch);
         fixture_event(downloads, state, client::Event::LoggedIn {
             steam_id: owner, account: "fixture".into(),
         });
@@ -658,9 +661,85 @@ mod tests {
         state.download_queue = vec![42];
         assert_eq!(projected(&state), vec![second]);
         fixture_login(&mut downloads, &mut state, 5, 18);
-        assert_ne!(first, id(app_readout(&state, 41, t!("Queued"))));
-        fixture_login(&mut downloads, &mut state, 6, 17);
-        assert_ne!(first, id(app_readout(&state, 41, t!("Queued"))));
+        let relogin = id(app_readout(&state, 41, t!("Queued")));
+        assert_ne!(first, relogin);
+        for (owner, epoch) in [(5, 17), (5, 18), (6, 19)] {
+            fixture_event(&mut downloads, &mut state, client::Event::LaunchEpoch { owner, epoch });
+            assert_eq!((state.steam_id, state.launch_epoch), (5, 18));
+            assert_eq!(id(app_readout(&state, 41, t!("Queued"))), relogin);
+        }
+
+        // Hold app and numeric epoch equal in an independent, valid State:
+        // the owner component of the actual focus ID must itself differ.
+        let mut other = client::State::default();
+        let mut other_downloads = Downloads::new(Default::default());
+        fixture_login(&mut other_downloads, &mut other, 6, 17);
+        assert_ne!(first, id(app_readout(&other, 41, t!("Queued"))));
+
+        // Direct replacement in the live reducer does not rewind the epoch.
+        fixture_event(&mut downloads, &mut state, client::Event::LoggedIn {
+            steam_id: 6, account: "fixture".into(),
+        });
+        fixture_event(&mut downloads, &mut state, client::Event::LaunchEpoch { owner: 6, epoch: 17 });
+        assert_eq!((state.steam_id, state.launch_epoch), (6, 18));
+        fixture_event(&mut downloads, &mut state, client::Event::LaunchEpoch { owner: 6, epoch: 19 });
+        assert_eq!((state.steam_id, state.launch_epoch), (6, 19));
+        let replacement = id(app_readout(&state, 41, t!("Queued")));
+        assert_ne!(first, replacement);
+        assert_ne!(relogin, replacement);
+        for (owner, epoch) in [(5, 20), (6, 18), (6, 19)] {
+            fixture_event(&mut downloads, &mut state, client::Event::LaunchEpoch { owner, epoch });
+            assert_eq!((state.steam_id, state.launch_epoch), (6, 19));
+            assert_eq!(id(app_readout(&state, 41, t!("Unknown"))), replacement);
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn w51_queue_readout_focus_waits_for_new_scope_publication_and_ignores_old_epoch() {
+        let mut state = client::State::default();
+        let mut downloads = Downloads::new(Default::default());
+        let ids = |downloads: &Downloads, state: &client::State| {
+            super::read(downloads, state, false).into_iter().filter_map(|row| match row {
+                Row::DownloadReadout { identity, .. } => Some(identity.focus_id()),
+                Row::Info { .. } => None,
+                _ => panic!("native readout manufactured an action"),
+            }).collect::<Vec<_>>()
+        };
+        fixture_login(&mut downloads, &mut state, 5, 17);
+        fixture_held(&mut downloads, &mut state, true, false, false);
+        fixture_event(&mut downloads, &mut state, client::Event::DownloadQueue(vec![41, 42, 41]));
+        let first = ids(&downloads, &state);
+        assert_eq!(first.len(), 2);
+        assert_ne!(first[0], first[1]);
+        fixture_event(&mut downloads, &mut state, client::Event::DownloadQueue(vec![42, 41]));
+        assert_eq!(ids(&downloads, &state), vec![first[1], first[0]]);
+
+        // Same account replacement retires the provider's evidence even
+        // before the new epoch arrives, despite retained raw queue records.
+        fixture_event(&mut downloads, &mut state, client::Event::LoggedIn {
+            steam_id: 5, account: "fixture".into(),
+        });
+        assert!(ids(&downloads, &state).is_empty());
+        for (owner, epoch) in [(5, 16), (5, 17), (6, 18)] {
+            fixture_event(&mut downloads, &mut state, client::Event::LaunchEpoch { owner, epoch });
+            assert_eq!((state.steam_id, state.launch_epoch), (5, 17));
+            assert!(ids(&downloads, &state).is_empty());
+        }
+        fixture_event(&mut downloads, &mut state, client::Event::LaunchEpoch { owner: 5, epoch: 18 });
+        assert_eq!((state.steam_id, state.launch_epoch), (5, 18));
+        assert!(ids(&downloads, &state).is_empty());
+        fixture_held(&mut downloads, &mut state, true, false, false);
+        assert!(ids(&downloads, &state).is_empty());
+        fixture_event(&mut downloads, &mut state, client::Event::DownloadQueue(vec![41, 41]));
+        let updated = ids(&downloads, &state);
+        assert_eq!(updated.len(), 1);
+        assert_ne!(updated[0], first[0]);
+        for (owner, epoch) in [(5, 17), (5, 18), (6, 19)] {
+            fixture_event(&mut downloads, &mut state, client::Event::LaunchEpoch { owner, epoch });
+            assert_eq!((state.steam_id, state.launch_epoch), (5, 18));
+            assert_eq!(ids(&downloads, &state), updated);
+        }
     }
 
     #[test]
