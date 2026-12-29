@@ -809,3 +809,38 @@ fn w52_host_telemetry_publish_rejects_pre_wake_late_and_expired_reads() {
         assert!(!new.can_publish(None, new.started + max_age + Duration::from_nanos(1), 8, max_age));
     }
 }
+
+#[test]
+fn w52_hud_sensor_cache_keeps_zero_and_rejects_old_generations() {
+    let started = Instant::now();
+    let stamp = HostReadStamp { started, wake_epoch: 7 };
+    assert_eq!(single_hud_tachometer([Some("0\n")].into_iter()), Some(0));
+    assert_eq!(single_hud_tachometer(std::iter::empty()), None);
+    assert_eq!(single_hud_tachometer([Some("0"), None].into_iter()), None);
+    assert_eq!(single_hud_tachometer([Some("0"), Some("1700")].into_iter()), None);
+    for raw in ["", "-1", "NaN", "100001"] {
+        assert_eq!(single_hud_tachometer([Some(raw)].into_iter()), None);
+    }
+    let sample = HostHudSensorSample {
+        stamp,
+        readout: HudSensorReadout {
+            fan_rpm: single_hud_tachometer([Some("0")].into_iter()),
+            gpu_clock_hz: Some(501_125_000),
+        },
+    };
+    let before_expiry = started + HOST_HUD_SENSOR_MAX_AGE - Duration::from_millis(1);
+    assert_eq!(sample.at(before_expiry, 7), Some((sample.readout, Duration::from_millis(1))));
+    assert_eq!(sample.at(started + HOST_HUD_SENSOR_MAX_AGE, 7), None);
+    assert_eq!(sample.at(started, 8), None);
+
+    let next = HostReadStamp { started: started + Duration::from_millis(1), wake_epoch: 8 };
+    assert!(next.can_publish(Some(stamp), next.started, 8, HOST_HUD_SENSOR_MAX_AGE));
+    assert!(!stamp.can_publish(Some(next), next.started, 8, HOST_HUD_SENSOR_MAX_AGE));
+    let empty = HostHudSensorSample { stamp: next, readout: HudSensorReadout::default() };
+    assert_eq!(empty.at(next.started, 8).map(|(readout, _)| readout), Some(HudSensorReadout::default()));
+    let only_gpu = HostHudSensorSample {
+        stamp: next,
+        readout: HudSensorReadout { fan_rpm: None, gpu_clock_hz: Some(0) },
+    };
+    assert_eq!(only_gpu.at(next.started, 8).map(|(readout, _)| readout), Some(only_gpu.readout));
+}

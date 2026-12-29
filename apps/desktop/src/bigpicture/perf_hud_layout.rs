@@ -461,6 +461,13 @@ impl UpscaleReadout {
     }
 }
 
+/// Independent physical tachometer and measured devfreq readings, never targets.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct HudSensorReadout {
+    pub(crate) fan_rpm: Option<u32>,
+    pub(crate) gpu_clock_hz: Option<u64>,
+}
+
 /// Telemetry snapshot consumed by the Performance Overlay HUD.
 ///
 /// `native_fps` and `framegen_output_fps` are strictly separate fields and are never
@@ -495,6 +502,8 @@ pub(crate) struct PerfHudSnapshot {
     pub vram_used_mib: Option<u32>,
     /// Optional total VRAM in MiB.
     pub vram_total_mib: Option<u32>,
+    /// Optional scoped physical readings (empty is not measured zero).
+    pub host_sensors: Option<HudSensorReadout>,
     /// Battery charge percentage (`0.0..=100.0`).
     pub battery_percent: Option<f32>,
     /// Measured pack power, direction and temperature from the same refresh.
@@ -905,6 +914,22 @@ fn layout_with_pack(
     };
     let cpu_seg = || processor(l.cpu, rates.cpu_percent, snapshot.cpu_temp_c);
     let gpu_seg = || processor(l.gpu, rates.gpu_percent, snapshot.gpu_temp_c);
+    let sensor_row = || rates.host_sensors.map(|sensors| {
+        let fan = sensors.fan_rpm;
+        let gpu_clock = sensors.gpu_clock_hz;
+        let fan = HudSegment::new(
+            label_for!(locale.lang(), t!("Fan speed")),
+            fan.map_or_else(|| MISSING_METRIC.to_owned(), |rpm| format!("{rpm} RPM")),
+            if fan.is_some() { MetricTone::Normal } else { MetricTone::Muted },
+        ).stable_value_width("100000 RPM");
+        let clock = HudSegment::new(
+            label_for!(locale.lang(), t!("Measured GPU frequency")),
+            gpu_clock.map_or_else(|| MISSING_METRIC.to_owned(),
+                super::steam_ui::qam::performance::gpu_hz_label),
+            if gpu_clock.is_some() { MetricTone::Normal } else { MetricTone::Muted },
+        ).stable_value_width("9999.999999 MHz");
+        HudRow::pair(fan, clock)
+    });
 
     let counter = || HudSegment::new(label_for!(locale.lang(), t!("Generated frames")),
         rates.generated_frames.map_or_else(|| MISSING_METRIC.to_owned(), |v| v.to_string()),
@@ -975,6 +1000,7 @@ fn layout_with_pack(
             rows.push(HudRow::single(upscale()));
             rows.push(HudRow::single(cpu_seg()));
             rows.push(HudRow::single(gpu_seg()));
+            rows.extend(sensor_row());
             rows.push(HudRow::single(HudSegment::new(
                 l.battery,
                 format_battery_full(snapshot, pack, locale),
@@ -1013,6 +1039,7 @@ fn layout_with_pack(
             )));
             rows.push(HudRow::single(cpu_seg()));
             rows.push(HudRow::single(gpu_seg()));
+            rows.extend(sensor_row());
             rows.push(HudRow::single(HudSegment::new(
                 l.ram,
                 format_memory_mib(snapshot.ram_used_mib, snapshot.ram_total_mib),
@@ -1270,6 +1297,7 @@ struct HudRates {
     direct_scanout: Option<bool>,
     cpu_percent: Option<f32>,
     gpu_percent: Option<f32>,
+    host_sensors: Option<HudSensorReadout>,
 }
 
 impl HudRates {
@@ -1283,6 +1311,7 @@ impl HudRates {
                 direct_scanout: observed.direct,
                 cpu_percent: snapshot.cpu_percent,
                 gpu_percent: snapshot.gpu_percent,
+                host_sensors: snapshot.host_sensors,
             }
         } else {
             Self {
@@ -1293,6 +1322,7 @@ impl HudRates {
                 direct_scanout: snapshot.direct_scanout,
                 cpu_percent: snapshot.cpu_percent,
                 gpu_percent: snapshot.gpu_percent,
+                host_sensors: snapshot.host_sensors,
             }
         }
     }
@@ -1320,6 +1350,7 @@ fn paint_perf_hud_with_observation(
     corner: HudCorner, locale: HudLocale, observed: Option<HudObservation>, managed_game: bool,
 ) -> Option<PerfHudLayout> {
     if !level.is_visible() { return None; }
+    let native = native_passive_hud_paint(ctx);
     let rates = HudRates::from_snapshot(snapshot, observed);
     // Managed game snapshots populate temperature but leave utilization empty.
     // Project the existing physical-host worker's fresh cache for L2-L4, not
@@ -1327,6 +1358,23 @@ fn paint_perf_hud_with_observation(
     #[cfg(all(target_os = "linux", target_arch = "aarch64", not(test)))]
     let rates = if managed_game && level >= PerfOverlayLevel::HorizontalBar {
         rates.with_host_load(super::system::SystemStatus::cached_host_load())
+    } else {
+        rates
+    };
+    // L1 remains FPS-only and L2 keeps its compact CPU/GPU strip. Read the
+    // existing physical worker's cache only for the managed detail levels.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64", not(test)))]
+    let rates = if managed_game && level >= PerfOverlayLevel::DetailVertical {
+        let live = super::system::SystemStatus::cached_hud_sensors();
+        if native.is_none()
+            && let Some((readout, remaining)) = live
+            && (readout.fan_rpm.is_some() || readout.gpu_clock_hz.is_some())
+        {
+            // The native passive layer already samples while visible. Other
+            // consumers withdraw actual values at the original ticket expiry.
+            ctx.request_repaint_after(remaining);
+        }
+        HudRates { host_sensors: Some(live.map(|(readout, _)| readout).unwrap_or_default()), ..rates }
     } else {
         rates
     };
@@ -1348,7 +1396,6 @@ fn paint_perf_hud_with_observation(
     // successful-present data, if available, wins over this scalar estimate.
     let estimate = (managed_game && level != PerfOverlayLevel::FpsOnly)
         .then(|| window_interval_ms(rates.native_fps)).flatten();
-    let native = native_passive_hud_paint(ctx);
     let viewport = native.map_or_else(|| ctx.content_rect(), |scope| ctx.content_rect().intersect(scope.clip));
     let mut layout = layout_with_pack(
         level, snapshot, live.map(|(pack, _)| pack).unwrap_or(snapshot.pack),
@@ -1831,6 +1878,7 @@ mod tests {
             ram_total_mib: Some(16384),
             vram_used_mib: Some(3072),
             vram_total_mib: Some(8192),
+            host_sensors: None,
             battery_percent: Some(74.0),
             pack: PackReadout::new(Some(15_400), Some(342), Some(false), Some(false)),
             battery_eta_mins: Some(135),
@@ -2800,6 +2848,50 @@ mod tests {
                             "{level:?} at {factor}: {prev:?} -> {columns:?}");
                     }
                     previous = Some(columns);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w52_hud_measured_sensors_keep_zero_and_exact_units_on_first_reopen() {
+        let ctx = egui::Context::default();
+        for factor in [0.85_f32, 1.0, 1.25, 1.42, 1.5] {
+            let viewport = Rect::from_min_size(pos2(9.25, 12.5), vec2(480.0, 420.0) / factor);
+            for (level, fan, clock, expected_fan, expected_clock) in [
+                (PerfOverlayLevel::DetailVertical, Some(100_000), Some(501_125_000), Some("100000 RPM"), Some("501.125 MHz")),
+                (PerfOverlayLevel::Off, Some(100_000), Some(501_125_000), None, None),
+                (PerfOverlayLevel::FullVertical, None, None, Some(MISSING_METRIC), Some(MISSING_METRIC)),
+                (PerfOverlayLevel::DetailVertical, Some(0), Some(0), Some("0 RPM"), Some("0 MHz")),
+                (PerfOverlayLevel::FullVertical, None, Some(913_333_333), Some(MISSING_METRIC), Some("913.333333 MHz")),
+                (PerfOverlayLevel::FpsOnly, Some(0), Some(0), None, None),
+                (PerfOverlayLevel::HorizontalBar, Some(0), Some(0), None, None),
+            ] {
+                let mut snap = sample_snapshot();
+                snap.host_sensors = Some(HudSensorReadout { fan_rpm: fan, gpu_clock_hz: clock });
+                let mut output = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(viewport), ..Default::default()
+                }, |ui| {
+                    crate::shell::set_steam_chrome_footprint(ui.ctx(), viewport, factor, None, false);
+                    let _ = paint_perf_hud_with_observation(
+                        ui.ctx(), level, &snap, HudCorner::TopRight, HudLocale::En, None, true,
+                    );
+                });
+                output.textures_delta.clear();
+                let texts: Vec<_> = output.shapes.iter().filter_map(|shape| match &shape.shape {
+                    Shape::Text(text) => {
+                        let ink = text.visual_bounding_rect();
+                        assert!(shape.clip_rect.expand(1.0).contains_rect(ink), "{level:?} {ink:?}");
+                        Some(text.galley.text())
+                    }
+                    _ => None,
+                }).collect();
+                let readout = |label| texts.iter().position(|&text| text == label)
+                    .and_then(|index| texts.get(index + 1).copied());
+                assert_eq!(readout("Fan speed"), expected_fan, "{level:?} {factor}: {texts:?}");
+                assert_eq!(readout("Measured GPU frequency"), expected_clock, "{level:?} {factor}: {texts:?}");
+                if fan != Some(100_000) || level < PerfOverlayLevel::DetailVertical {
+                    assert!(!texts.contains(&"100000 RPM"), "{texts:?}");
                 }
             }
         }

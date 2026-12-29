@@ -2080,6 +2080,13 @@ fn gpu_devfreq_readback(bus: Option<(String, String)>) -> Option<GpuCapability> 
     found
 }
 
+/// Physical GPU clock only, using the same Adreno endpoint and inode/OPP
+/// witnesses as the control panel. No provider or manual-target query.
+#[cfg(all(target_os = "linux", target_arch = "aarch64", not(test)))]
+pub(crate) fn measured_hud_gpu_clock_hz() -> Option<u64> {
+    gpu_devfreq_readback(None)?.current_hz.filter(|&hz| hz <= u64::from(u16::MAX) * 1_000_000)
+}
+
 #[cfg(target_os = "linux")]
 fn read_gpu_capability() -> Option<GpuCapability> {
     read_managed_gpu().map(|(capability, _)| capability)
