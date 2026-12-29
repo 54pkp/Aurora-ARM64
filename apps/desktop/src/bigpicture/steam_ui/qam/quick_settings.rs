@@ -3087,6 +3087,41 @@ mod tests {
     }
 
     #[test]
+    fn w52_replay_help_scales_uses_real_multilingual_recording_button_measurement() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        for lang in [i18n::Lang::Russian, i18n::Lang::Spanish, i18n::Lang::French] {
+            crate::builtin::with_language(lang, || {
+                let title = t!("Allow video recording for this game");
+                let detail = t!("Manual recording stopped. Save or discard this recording.");
+                assert_ne!(detail, "Manual recording stopped. Save or discard this recording.");
+                let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    for s in [1.0, 1.25, 1.42, 1.5] {
+                        for width in [132.0, 260.0, 660.0] {
+                            let h = recording_button_height(ui.painter(), width, s, icons::PLAY, title, detail);
+                            assert!(h >= 48.0*s);
+                            if let Some((pad, icon, head, body)) =
+                                recording_button_stack(ui.painter(), width, s, icons::PLAY, title, detail)
+                            {
+                                assert_eq!(head.text(), title);
+                                assert_eq!(body.text(), detail);
+                                assert!(!head.elided && !body.elided);
+                                assert!(head.size().x <= width-2.0*pad-icon+0.5);
+                                assert!(body.size().x <= width-2.0*pad-icon+0.5);
+                                assert!(h >= head.size().y+body.size().y+22.0*s-0.01);
+                            } else {
+                                assert!(width > 132.0, "long actual catalog text must stack in the narrow drawer");
+                                assert_eq!(h, 48.0*s);
+                            }
+                        }
+                    }
+                });
+                out.textures_delta.clear();
+            });
+        }
+    }
+
+    #[test]
     fn w09_qam_recording_button_keeps_disabled_and_clipped_actions_inert() {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(640.0, 360.0));
         let button = Rect::from_min_size(Pos2::new(80.0, 120.0), vec2(380.0, 48.0));
