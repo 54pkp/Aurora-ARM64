@@ -3430,7 +3430,19 @@ fn apply_trackpad_sensitivity(coord: f32, sensitivity: f32) -> f32 {
     } else {
         1.0
     };
-    (0.5 + (coord.clamp(0.0, 1.0) - 0.5) * gain).clamp(0.0, 1.0)
+    let coord = coord.clamp(0.0, 1.0);
+    if gain < 1.0 {
+        // Absolute pad coordinates must always reach the whole assigned
+        // half, including its outer edge, shared center and the last row.
+        // Keep the selected low gain at the center, with a monotone ease
+        // toward the endpoints instead of shrinking the reachable area.
+        let d = 2.0 * coord - 1.0;
+        let mapped = d * (gain + (1.0 - gain) * d * d);
+        (0.5 + 0.5 * mapped).clamp(0.0, 1.0)
+    } else {
+        // Preserve the existing linear high-gain/clamp behavior exactly.
+        (0.5 + (coord - 0.5) * gain).clamp(0.0, 1.0)
+    }
 }
 
 fn project_trackpad_pos_with_sensitivity(
@@ -9736,6 +9748,178 @@ mod tests {
         assert!((l0.x - 100.0).abs() < 0.01 && (l0.y - 400.0).abs() < 0.01);
         assert!((l1.x - 650.0).abs() < 0.01 && (l1.y - 750.0).abs() < 0.01);
         assert!((r0.x - 550.0).abs() < 0.01 && (r1.x - 1100.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn w52_low_pad_gain_preserves_full_halves_center_corners_and_rows() {
+        for gain in [0.5_f32, 0.75, 1.0] {
+            assert_eq!(apply_trackpad_sensitivity(0.0, gain), 0.0);
+            assert_eq!(apply_trackpad_sensitivity(0.5, gain), 0.5);
+            assert_eq!(apply_trackpad_sensitivity(1.0, gain), 1.0);
+            let mut last = -1.0;
+            for step in 0..=1000 {
+                let u = step as f32 / 1000.0;
+                let now = apply_trackpad_sensitivity(u, gain);
+                assert!(now > last && (0.0..=1.0).contains(&now));
+                assert!((now + apply_trackpad_sensitivity(1.0 - u, gain) - 1.0).abs() < 0.000_001);
+                last = now;
+            }
+            let near_center = (apply_trackpad_sensitivity(0.501, gain) - 0.5) / 0.001;
+            assert!((near_center - gain).abs() < 0.001);
+            for height in [720.0, 800.0, 1080.0] {
+                for scale in [1.0, 1.42, 1.5] {
+                    let grid = Rect::from_min_size(pos2(35.0, height - 232.0 * scale),
+                        vec2(1000.0 * scale, 232.0 * scale));
+                    // Full left and right halves with their original center overlap.
+                    for pad in 0..2 {
+                        let (u0, u1) = if pad == 0 { (0.0, 0.55) } else { (0.45, 1.0) };
+                        for x in [0.0, 0.5, 1.0] {
+                            for y in [0.0, 0.5, 1.0] {
+                                let pos = project_trackpad_pos_with_sensitivity(grid, pad, x, y, gain);
+                                let expected = pos2(grid.left() + grid.width() * (u0 + (u1-u0)*x),
+                                    grid.top() + grid.height() * y);
+                                assert!(pos.distance(expected) < 0.001, "{gain} {pad} {x} {y}");
+                            }
+                        }
+                        // Even 50% reaches actual first and last row interiors
+                        // near the outer edges, without forcing a cap hit.
+                        for (x, y) in [(0.02, 0.02), (0.98, 0.02), (0.02, 0.98), (0.98, 0.98)] {
+                            let pos = project_trackpad_pos_with_sensitivity(grid, pad, x, y, gain);
+                            assert!(grid.contains(pos));
+                            let local_x = (pos.x-grid.left()-grid.width()*u0)/(grid.width()*(u1-u0));
+                            let local_y = (pos.y-grid.top())/grid.height();
+                            if x < 0.5 { assert!(local_x < 0.05); } else { assert!(local_x > 0.95); }
+                            if y < 0.5 { assert!(local_y < 44.0/232.0); }
+                            else { assert!(local_y > 188.0/232.0); }
+                        }
+                    }
+                }
+            }
+        }
+        for gain in [1.0_f32, 1.25, 1.5, 1.75, 2.0] {
+            for i in 0..=100 {
+                let u = i as f32 / 100.0;
+                assert_eq!(apply_trackpad_sensitivity(u, gain),
+                    (0.5 + (u-0.5)*gain).clamp(0.0,1.0));
+            }
+        }
+    }
+
+    // Invert only in the synthetic fixture to aim a raw pad sample at a
+    // measured real key. Neither the production hit map nor click path uses
+    // this test helper.
+    fn w52_pad_contact_at(grid: Rect, pad: usize, target: Pos2, gain: f32) -> Option<client::TouchpadFinger> {
+        let (u0,u1) = if pad == 0 {(0.0,0.55)} else {(0.45,1.0)};
+        let u = ((target.x-grid.left())/grid.width()-u0)/(u1-u0);
+        let v = (target.y-grid.top())/grid.height();
+        if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) { return None; }
+        let inverse = |t| {
+            let (mut lo,mut hi) = (0.0,1.0);
+            for _ in 0..25 {
+                let mid = (lo+hi)*0.5;
+                if apply_trackpad_sensitivity(mid,gain) < t { lo=mid; } else { hi=mid; }
+            }
+            (lo+hi)*0.5
+        };
+        Some(client::TouchpadFinger { down:true, click:false, x:inverse(u), y:inverse(v) })
+    }
+
+    #[test]
+    fn w52_low_pad_gain_exact_pinyin_emoji_gap_clip_and_invalid_contact() {
+        let grid = Rect::from_min_size(pos2(20.0,40.0), vec2(1000.0,232.0));
+        for gain in [0.5,0.75,1.0] {
+            for pad in 0..2 {
+                let left = if pad == 0 {grid.left()} else {grid.left()+0.45*grid.width()};
+                let face = Rect::from_min_size(pos2(left+8.0,grid.bottom()-30.0),vec2(42.0,25.0));
+                let caps = [
+                    RenderedCap { id:Id::unique(("w52-pad-range",pad,0)), rect:face,
+                        op: KeyOp::Candidate(0), secondary_op:None, secondary_label:None, extended_base:None },
+                    RenderedCap { id:Id::unique(("w52-pad-range",pad,1)), rect:face.translate(vec2(46.0,0.0)),
+                        op: KeyOp::EmojiItem(EMOJI_FACES[0]), secondary_op:None, secondary_label:None, extended_base:None },
+                ];
+                for cap in &caps {
+                    let contact = w52_pad_contact_at(grid,pad,cap.rect.center(),gain).unwrap();
+                    let hover = visible_trackpad_pos(grid,grid,pad,contact,gain).unwrap();
+                    let click = visible_trackpad_pos(grid,grid,pad,client::TouchpadFinger {click:true,..contact},gain).unwrap();
+                    assert_eq!(hover,click);
+                    assert_eq!(find_key_at(&caps,hover,true).map(|c|c.id),Some(cap.id));
+                    assert_eq!(find_key_at(&caps,click,true).map(|c|c.id),Some(cap.id));
+                    let clip = Rect::from_min_max(grid.min, pos2(grid.right(),face.top()-1.0));
+                    assert!(visible_trackpad_pos(grid,clip,pad,contact,gain).is_none());
+                    assert!(visible_trackpad_pos(grid,grid,pad,client::TouchpadFinger{x:f32::NAN,..contact},gain).is_none());
+                    assert!(visible_trackpad_pos(grid,grid,pad,client::TouchpadFinger{y:1.01,..contact},gain).is_none());
+                }
+                let gap = pos2(face.right()+2.0,face.center().y);
+                let contact = w52_pad_contact_at(grid,pad,gap,gain).unwrap();
+                let pos = visible_trackpad_pos(grid,grid,pad,contact,gain).unwrap();
+                assert!(find_key_at(&caps,pos,false).is_some());
+                assert!(find_key_at(&caps,pos,true).is_none(), "Pinyin/Emoji seam must never snap");
+            }
+        }
+    }
+
+    #[test]
+    fn w52_low_pad_gain_steam_pinyin_and_emoji_use_same_hover_and_activation() {
+        use super::super::input::Press;
+        let screen = Rect::from_min_size(Pos2::ZERO,vec2(1920.0,1080.0));
+        for pct in [50,75,100] {
+            for (pad,trigger) in [(0,false),(0,true),(1,false),(1,true)] {
+                for emoji in [false,true] {
+                    let ctx = m5_steam_context();
+                    let mut state = w41_steam_fixture();
+                    let mut prefs = state.prefs.clone();
+                    prefs.position = OskPositionMode::DockBottom;
+                    prefs.set_trackpad_sensitivity_pct(pct);
+                    prefs.trigger_clicks = true;
+                    state.apply_preferences(prefs);
+                    state.hover_haptics = false;
+                    if emoji { state.select_emoji_category(5); }
+                    else { preedit(&mut state,"a"); }
+                    let scale = 1.42;
+                    let frame = |state:&mut OskState,at,input| w41_steam_synthetic_frame(
+                        &ctx,state,scale,at,vec![],input).0;
+                    assert!(frame(&mut state,1.0,OskInput::default()).is_empty());
+                    assert!(frame(&mut state,1.35,OskInput::default()).is_empty());
+                    let g=SteamOskGeometry::measure(effective_steam_osk_scale(&ctx,screen,scale,&state),&state);
+                    let panel=g.panel(screen,dock_at_top(&state,screen));
+                    let left=panel.left()+g.scale;
+                    let grid=Rect::from_min_max(pos2(left,panel.top()+g.top),
+                        pos2(left+(panel.width()-4.0*g.scale).max(0.0),panel.bottom()-g.bottom));
+                    let items: Vec<(Id,Vec<OverlayAction>)> = if emoji {
+                        state.emoji_items().into_iter().map(|item|(item.id(),item.0.chars().map(OverlayAction::Char).collect())).collect()
+                    } else {
+                        state.pinyin.candidates().iter().enumerate().map(|(i,word)|
+                            (Id::unique(("bp-osk-pinyin",i+2)),word.chars().map(OverlayAction::Char).collect())).collect()
+                    };
+                    let gain=state.prefs.trackpad_sensitivity_factor();
+                    let mut reachable: Vec<_> = items.into_iter().filter_map(|(id,expected)| {
+                        let rect=state.last_caps.iter().find(|(key,_)|*key==id)?.1;
+                        let contact=w52_pad_contact_at(grid,pad,rect.center(),gain)?;
+                        Some((id,expected,contact,rect.center().x))
+                    }).collect();
+                    reachable.sort_by(|a,b| a.3.total_cmp(&b.3));
+                    let (id,expected,contact,_) = (if pad==0 {reachable.into_iter().next()} else {reachable.into_iter().last()})
+                        .expect("actual visible Pinyin/Emoji cap in each assigned half");
+                    assert!(!expected.is_empty());
+                    let mut pads=[client::TouchpadFinger::default();2];
+                    pads[pad]=contact;
+                    state.update_touchpads(pads,true);
+                    assert!(frame(&mut state,1.45,OskInput::default()).is_empty());
+                    assert_eq!(state.last_hovered_key[pad],Some(id),"hover must match real measured cap at {pct}%");
+                    let actual=if trigger {
+                        let mut input=OskInput::default();
+                        input.handle_press(if pad==0 {Press::Lt} else {Press::Rt},false);
+                        frame(&mut state,1.55,input)
+                    } else {
+                        w112_pad_tap(&mut state,pad,contact.x,contact.y);
+                        frame(&mut state,1.55,OskInput::default())
+                    };
+                    assert_eq!(actual,expected,"touchpad click/trigger must activate the exact highlighted cap at {pct}%");
+                    state.update_touchpads(Default::default(),true);
+                    assert!(frame(&mut state,1.65,OskInput::default()).is_empty());
+                }
+            }
+        }
     }
 
     #[test]
