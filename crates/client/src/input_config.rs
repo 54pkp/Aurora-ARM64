@@ -2201,6 +2201,8 @@ pub enum NativeSource {
     RightPadClick, RightPadTouch, RightPadUp, RightPadDown, RightPadLeft, RightPadRight,
     // Appended wire identities; a single surface is never a left/right pad.
     SinglePadClick, SinglePadTouch, SinglePadUp, SinglePadDown, SinglePadLeft, SinglePadRight,
+    // Physical outer-ring identities; never shift any old source slot.
+    LeftStickRing, RightStickRing,
 }
 impl NativeSource {
     pub const ROWS:[Self;20]=[Self::LtFull,Self::LtSoft,Self::RtFull,Self::RtSoft,
@@ -2209,8 +2211,10 @@ impl NativeSource {
         Self::RightPadClick,Self::RightPadTouch,Self::RightPadUp,Self::RightPadDown,Self::RightPadLeft,Self::RightPadRight];
     pub const SINGLE:[Self;6]=[Self::SinglePadClick,Self::SinglePadTouch,Self::SinglePadUp,
         Self::SinglePadDown,Self::SinglePadLeft,Self::SinglePadRight];
-    pub const COUNT:usize=26;
-    pub fn all()->impl Iterator<Item=Self>{Self::ROWS.into_iter().chain(Self::SINGLE)}
+    pub const RINGS:[Self;2]=[Self::LeftStickRing,Self::RightStickRing];
+    pub const COUNT:usize=28;
+    pub fn all()->impl Iterator<Item=Self>{Self::ROWS.into_iter().chain(Self::SINGLE).chain(Self::RINGS)}
+    pub fn is_stick_ring(self)->bool{Self::RINGS.contains(&self)}
     pub fn is_single_pad(self)->bool{Self::SINGLE.contains(&self)}
     pub fn bit(self)->u32 {1u32 << self as u8}
     pub fn inherited_label(self)->&'static str {
@@ -2274,7 +2278,7 @@ impl NativeBindingGroup {
             !g.is_empty() && g.entries.len() + g.commands.len() <= NativeSource::COUNT
                 // The existing program bank serialization still has a 20-program cap.
                 && g.commands.len() <= NativeSource::ROWS.len()
-                && (!g.entries.keys().chain(g.commands.keys()).any(|s|s.is_single_pad()) ||
+                && (!g.entries.keys().chain(g.commands.keys()).any(|s|s.is_single_pad() || s.is_stick_ring()) ||
                     (scoped_native_v2(app,s) && s.get("device").is_some_and(|d|d.get("gyro_source").is_none())))
                 && (g.commands.is_empty() || (scoped_native_v2(app,s)
                     && s.get("device").is_some_and(|d|d.get("gyro_source").is_none())))
@@ -5750,7 +5754,8 @@ fn w52_touch_sources_sparse_legacy_and_exact_scoped_readback(){
     assert!(json.get("touch_modes").is_none());
     assert_eq!(serde_json::from_value::<ScopedAxisTuning>(json).unwrap(),old);
     assert_eq!(NativeSource::ROWS.len(),20);
-    assert_eq!(NativeSource::all().count(),26);
+    assert_eq!(NativeSource::ROWS.into_iter().chain(NativeSource::SINGLE).count(),26);
+    assert_eq!(NativeSource::all().count(),28);
     assert_eq!(NativeSource::RightPadRight as u8,19);
     assert_eq!(NativeSource::SinglePadClick as u8,20);
     assert_eq!(NativeSource::SinglePadRight as u8,25);
@@ -5764,7 +5769,8 @@ fn w52_touch_sources_sparse_legacy_and_exact_scoped_readback(){
     for source in NativeSource::all(){
         assert!(NativeBindingGroup::set(42,&mut bindings,&scope,source,Some(NativeTarget::A)));
     }
-    assert_eq!(bindings[0].entries.len(),26);
+    assert_eq!(bindings[0].entries.len(),NativeSource::COUNT);
+    assert_eq!(bindings[0].entries.keys().filter(|s|!s.is_stick_ring()).count(),26);
     let raw=serde_json::to_string(&bindings).unwrap();
     assert_eq!(serde_json::from_str::<Vec<NativeBindingGroup>>(&raw).unwrap(),bindings);
     let mut axes=Vec::new();
@@ -5781,4 +5787,46 @@ fn w52_touch_sources_sparse_legacy_and_exact_scoped_readback(){
     assert!(!NativeAxisGroup::set(42,&mut axes,&scope,mode,invalid));
     assert!(NativeAxisGroup::set(42,&mut axes,&scope,mode,old));
     assert!(axes.is_empty());
+}
+
+
+#[cfg(test)]
+#[test]
+fn w52_stick_ring_wire_slots_preserve_old_sparse_bindings_and_scoped_commands(){
+    use NativeSource as S;
+    use NativeTarget as T;
+    assert_eq!(S::LeftStickRing as u8,26);
+    assert_eq!(S::RightStickRing as u8,27);
+    for (i, source) in S::all().enumerate() {
+        assert_eq!(source as usize,i);
+        assert_eq!(source.bit(),1u32<<i);
+    }
+    assert_eq!(S::COUNT,28);
+    let scope=serde_json::json!({"scope_version":2,"owner":7,"login_epoch":2,"account":7,
+        "game":42,"choice":BindingChoice::Auto,"layout_sha256":"b".repeat(64),"copy_sha256":"c".repeat(64),
+        "device":{"backend":"SDL3","id":"fixture","generation":3,"epoch":"fixture","vendor":1,"product":2}});
+    let mut legacy=scope.clone();legacy.as_object_mut().unwrap().remove("scope_version");
+    let mut groups=Vec::new();
+    assert!(NativeBindingGroup::set(42,&mut groups,&scope,S::SinglePadRight,Some(T::X)));
+    let old=groups.clone();
+    let old_wire=serde_json::to_string(&old).unwrap();
+    assert_eq!(serde_json::from_str::<Vec<NativeBindingGroup>>(&old_wire).unwrap(),old);
+    for source in S::RINGS {
+        assert!(!NativeBindingGroup::set(42,&mut groups,&legacy,source,Some(T::A)));
+    }
+    assert_eq!(groups,old);
+    assert!(NativeBindingGroup::set(42,&mut groups,&scope,S::LeftStickRing,Some(T::A)));
+    let program=NativeCommandProgram{commands:vec![NativeCommand{id:1,target:T::B,
+        activator:NativeActivator::Press,subcommands:vec![]}]};
+    assert!(NativeBindingGroup::set_commands(42,&mut groups,&scope,S::RightStickRing,
+        NativeCommandEdit::Program(program.clone())));
+    assert_eq!(groups[0].entries.get(&S::SinglePadRight),Some(&T::X));
+    assert_eq!(groups[0].entries.get(&S::LeftStickRing),Some(&T::A));
+    assert_eq!(groups[0].commands.get(&S::RightStickRing),Some(&program));
+    let wire=serde_json::to_string(&groups).unwrap();
+    assert!(wire.contains("left_stick_ring") && wire.contains("right_stick_ring"));
+    assert_eq!(serde_json::from_str::<Vec<NativeBindingGroup>>(&wire).unwrap(),groups);
+    assert!(NativeBindingGroup::set(42,&mut groups,&scope,S::LeftStickRing,None));
+    assert!(NativeBindingGroup::set_commands(42,&mut groups,&scope,S::RightStickRing,NativeCommandEdit::Inherit));
+    assert_eq!(groups,old);
 }

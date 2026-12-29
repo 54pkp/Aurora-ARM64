@@ -22,6 +22,7 @@ pub use crate::input_config::{NativeActivator, NativeCommand, NativeCommandBank,
     NativeCommandProgram, MAX_NATIVE_COMMANDS, MAX_NATIVE_SUBCOMMANDS};
 mod native_commands;
 mod trigger_stages;
+mod stick_ring;
 mod axis_controls;
 pub use crate::input_config::{NativeStickMode, NativeStickOptions, NativeStickSide, NativeTouchMode};
 /// Exact single connection, supplied by the native SDL producer. A slot/name
@@ -2823,6 +2824,7 @@ impl NativeMenuGate {
 struct NativeSourceGate {
     menu:NativeMenuGate,
     trigger_stages: trigger_stages::TriggerStages,
+    ring_gate: stick_ring::RingGate,
     lease: Option<((u64,u64,u64,u64),Option<u32>)>,
     scopes: Option<(serde_json::Value,Option<serde_json::Value>)>,
     admitted_sources: u32,
@@ -2907,6 +2909,21 @@ impl NativeSourceGate {
         // Retire only those command clocks while awaiting real release. The
         // caller separately preserves the existing native menu reservation.
         (native_source_sample(buttons,sample.outputs,pads,stick_touch),blocked)
+    }
+
+    fn sample_stick_rings(&mut self, route:Option<NativeProgramRoute<'_>>, raw:[i16;4],
+        effective:crate::vpad::VirtualPadState, menu:u8, now:ActionDeviceInstant)->(u32,u32) {
+        let Some((generation,device,scopes,entries,commands))=route else {
+            self.ring_gate=Default::default();
+            return (0,0);
+        };
+        let mapped=NativeSource::RINGS.into_iter()
+            .filter(|s|entries.contains_key(s)||commands.contains_key(s))
+            .fold(0,|bits,s|bits|s.bit());
+        let gap=self.last_sample.is_some_and(|at| now.checked_duration_since(at)
+            .is_none_or(|age| age > ActionDeviceDuration::from_millis(250)));
+        let boundary=self.route_identity_changed((generation,device),scopes) || gap;
+        self.ring_gate.sample(raw,[[effective.lx,effective.ly],[effective.rx,effective.ry]],mapped,menu,boundary)
     }
 
     fn project_programs(&mut self, route:Option<NativeProgramRoute<'_>>, physical:u32, reserved:u32,
@@ -8237,8 +8254,16 @@ mod platform {
                         let menu=o.native_source_gate.menu.project(menu_route,raw,menu_held,sticks,native_pads);
                         o.native_axis_gate.sticks.project(tune_route.and_then(|r|r.tuning.map(|t|(r.generation,t))),
                             sticks,&pad_cal,&ergo,game_deadzone,menu.sticks,&untuned_physical_base,&mut physical_base);
+                        // Use the same calibrated physical side before swapped, disabled,
+                        // touch or gyro output axes. A menu consumes that physical side
+                        // and its retired ring gesture cannot replay on menu release.
+                        let (rings,ring_blocked)=o.native_source_gate.sample_stick_rings(
+                            program_route,sticks,untuned_physical_base,menu.sticks,source_now);
+                        if ring_blocked!=0 {
+                            crate::input_config::revoke_native_source_receipts_mask(&device_id,ring_blocked);
+                        }
                         let mut native=o.native_source_gate.project_programs(program_route,
-                            raw,menu.reserved | trigger_blocked | touch_blocked,source_now);
+                            raw|rings,menu.reserved | trigger_blocked | touch_blocked | ring_blocked,source_now);
                         native.consumed_buttons|=menu.consumed;
                         let mut base=if native.consumed_buttons!=0 {
                             build_virtual_pad_state_with_deadzone(physical_buttons & !native.consumed_buttons,paddles,sticks,triggers,&pad_cal,&ergo,
@@ -11688,4 +11713,64 @@ mod tests {
             }
         }
     }
+}
+
+
+#[cfg(test)]
+#[test]
+fn w52_stick_ring_live_route_menu_gap_collision_and_receipt_gate(){
+    use NativeSource as S;
+    use NativeTarget as T;
+    let start=ActionDeviceInstant::now();
+    let at=|ms|start+ActionDeviceDuration::from_millis(ms);
+    let entries=std::collections::BTreeMap::from([(S::LeftStickRing,T::A)]);
+    let commands=NativeCommandBank::from([(S::RightStickRing,NativeCommandProgram{
+        commands:vec![NativeCommand{id:1,target:T::A,activator:NativeActivator::Press,subcommands:vec![]}],
+    })]);
+    let scope=serde_json::json!({"fixture":1});
+    let route=|generation|Some(((1,2,3,4),Some(generation),Some((&scope,None)),&entries,&commands));
+    let mut gate=NativeSourceGate::default();
+    let sample=|gate:&mut NativeSourceGate, route, raw:[i16;4], menu, ms|{
+        let [lx,ly,rx,ry]=raw;
+        let original=crate::vpad::VirtualPadState{lx,ly,rx,ry,..Default::default()};
+        let (levels,blocked)=gate.sample_stick_rings(route,raw,original,menu,at(ms));
+        let projected=gate.project_programs(route,levels,blocked,at(ms));
+        let mut actual=original;
+        projected.apply(&mut actual);
+        assert_eq!([actual.lx,actual.ly,actual.rx,actual.ry],raw);
+        actual
+    };
+    let pair=[30000,0,0,-30000];
+    assert_eq!(sample(&mut gate,route(7),pair,0,0).buttons,0); // held on entry
+    sample(&mut gate,route(7),[0;4],0,10);
+    gate.previous=Some(Default::default());
+    let both=sample(&mut gate,route(7),pair,0,20);
+    assert_eq!(both.buttons,T::A.mask());
+    let witnesses=gate.introduced_targets(Default::default(),both);
+    assert!(witnesses.iter().all(Option::is_none)); // shared target, no false receipt
+    gate.previous=Some(both);
+    assert_eq!(sample(&mut gate,route(7),pair,1,30).buttons,T::A.mask());
+    assert_eq!(sample(&mut gate,route(7),[30000,0,0,0],0,40).buttons,0);
+    sample(&mut gate,route(7),[0;4],0,50);
+    gate.previous=Some(Default::default());
+    let one=sample(&mut gate,route(7),[30000,0,0,0],0,60);
+    assert_eq!(one.buttons,T::A.mask());
+    assert_eq!(gate.introduced_targets(Default::default(),one)[S::LeftStickRing as usize],Some(T::A));
+    assert_eq!(gate.introduced_targets(one,one)[S::LeftStickRing as usize],None); // physical target already down
+    assert_eq!(sample(&mut gate,route(7),pair,0,400).buttons,0); // stale clock
+    assert_eq!(sample(&mut gate,route(8),pair,0,410).buttons,0);
+    assert_eq!(sample(&mut gate,None,pair,0,420).buttons,0);
+    assert_eq!(sample(&mut gate,route(8),pair,0,430).buttons,0);
+    sample(&mut gate,route(8),[0;4],0,440);
+    assert_eq!(sample(&mut gate,route(8),pair,0,450).buttons,T::A.mask());
+    // Existing production post-write failure retires the gate/receipt owner.
+    // Here a failed delivery cannot become a successful witness on re-entry.
+    gate=NativeSourceGate::default();
+    assert_eq!(sample(&mut gate,route(8),pair,0,460).buttons,0);
+    assert!(gate.introduced_targets(Default::default(),Default::default()).iter().all(Option::is_none));
+    let empty_entries=std::collections::BTreeMap::new();
+    let empty_commands=NativeCommandBank::new();
+    let unbound=Some(((1,2,3,4),Some(8),Some((&scope,None)),&empty_entries,&empty_commands));
+    assert_eq!(sample(&mut gate,unbound,[0;4],0,470).buttons,0);
+    assert_eq!(sample(&mut gate,unbound,pair,0,480).buttons,0);
 }

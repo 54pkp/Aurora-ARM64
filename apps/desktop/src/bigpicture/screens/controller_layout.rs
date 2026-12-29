@@ -3126,6 +3126,10 @@ fn native_card(tab:cfg_paint::ConfiguratorNavTab,idx:usize,gear:bool)->Option<(N
         let nav=Tab::ALL.iter().position(|&t|t==tab)?;
         return Some((NativeSource::SINGLE[idx-60],ReviewOrigin::Card(nav,if gear{"igear"}else{"iprim"},idx)));
     }
+    if tab==Tab::Joysticks && (4..=5).contains(&idx){
+        let nav=Tab::ALL.iter().position(|&t|t==tab)?;
+        return Some((NativeSource::RINGS[idx-4],ReviewOrigin::Card(nav,if gear{"igear"}else{"iprim"},idx)));
+    }
     let source=match (tab,idx) {
         (Tab::Triggers,0..=3)=>idx,(Tab::Joysticks,0..=3)=>4+idx,
         (Tab::Trackpads,0..=5)=>8+idx,(Tab::Trackpads,30..=35)=>14+(idx-30),_=>return None,
@@ -3253,6 +3257,7 @@ fn axis_pad_capable(endpoint:&NativeEndpoint)->bool{
     client::pads::native_touch_capabilities(endpoint).is_some_and(|caps|caps.paired&&caps.contact[1])
 }
 fn native_touch_source_current(endpoint:Option<&NativeEndpoint>,source:NativeSource)->bool{
+    if source.is_stick_ring(){return endpoint.is_some();}
     if (source as u8)<8{return true;}
     if !client::STANDALONE_ARM{return !source.is_single_pad();}
     endpoint.and_then(client::pads::native_touch_capabilities).is_some_and(|caps|caps.supports(source))
@@ -3320,7 +3325,8 @@ impl ConfigReview {
             (controller_config(scope.game), DeadzoneReadback::Unavailable, false)
         };
         let native_scope=if kind.menu().is_some() || matches!(kind,ReviewKind::Native(..)|ReviewKind::DpadMode|ReviewKind::Axis(_)|ReviewKind::Stick(_)|ReviewKind::TouchMode(_)) {Some(native_ui_scope(bp,f,scope,saved,&expected,&devices,endpoint)?)}else{None};
-        if kind.menu().is_some() && (endpoint.is_none() || native_scope.as_ref()?.get("scope_version")?.as_u64()!=Some(2)){return None;}
+        if (kind.menu().is_some() || matches!(kind,ReviewKind::Native(source,_) if source.is_stick_ring()))
+            && (endpoint.is_none() || native_scope.as_ref()?.get("scope_version")?.as_u64()!=Some(2)){return None;}
         let virtual_pref=if matches!(kind,ReviewKind::Target|ReviewKind::Face) {
             Some(game_input::virtual_review_snapshot(scope.game)?)
         }else{None};
@@ -6526,15 +6532,18 @@ fn draw_steam_configurator_editor(
         if row_focused {
             bp.focus.hide_ring();
         }
+        let ring_unbound=active_tab==Tab::Joysticks && (4..=5).contains(&idx) && val==t!("Add command");
         let p_state = if p_hit.focused {
             State::Focused
-        } else if val == "Unbound" || val.is_empty() {
+        } else if val == "Unbound" || val.is_empty() || ring_unbound {
             State::Unbound
         } else {
             State::Normal
         };
         let g_state = if g_hit.focused {
             State::Focused
+        } else if ring_unbound {
+            State::Unbound
         } else {
             State::Normal
         };
@@ -6591,10 +6600,12 @@ fn draw_steam_configurator_editor(
         let Some((source,_))=native_card(active_tab,index,false) else{return false;};
         // Generic single-surface rows intentionally have no side glyph:
         // the painter exposes only left/right pad icons.
-        let icon=(!source.is_single_pad()).then_some(ic);
+        let icon=(!source.is_single_pad() && !source.is_stick_ring()).then_some(ic);
         let unsupported=client::STANDALONE_ARM && active_tab==Tab::Trackpads
             && !native_touch_caps.is_some_and(|caps|caps.supports(source));
-        if unsupported || native_identity.is_none() && (client::STANDALONE_ARM || active_tab == Tab::Triggers){
+        let ring_unavailable=source.is_stick_ring() && (!endpoint_available
+            || native_identity.as_ref().and_then(|s|s.get("scope_version")).and_then(|v|v.as_u64())!=Some(2));
+        if unsupported || ring_unavailable || native_identity.is_none() && (client::STANDALONE_ARM || active_tab == Tab::Triggers){
             let card=layout.card_rect(*y,cfg_paint::EDITOR_CARD_H_CSS);
             let reason=if !endpoint_available{
                 t!("Select controller")
@@ -6606,7 +6617,10 @@ fn draw_steam_configurator_editor(
             *y+=card_h+card_gap;return false;
         }
         let program=native_saved_program(cfg,native_identity.as_ref(),source);
-        let value=axis_controls::command_label(source, native_saved_target(cfg,native_identity.as_ref(),source), program);
+        let target=native_saved_target(cfg,native_identity.as_ref(),source);
+        let value=if source.is_stick_ring() && target.is_none() && program.is_none(){
+            t!("Add command").into()
+        }else{axis_controls::command_label(source,target,program)};
         let (primary,gear)=paint_binding_icon(bp,y,index,icon,label,&value,false);
         if (primary || gear) && !bp.focus.moved {
             let Some((_,origin))=native_card(active_tab,index,gear) else{return false;};
@@ -6907,7 +6921,8 @@ fn draw_steam_configurator_editor(
                     (t!("Right Stick Click"),t!("Right Stick Touch"))
                 }else{(t!("Left Stick Click"),t!("Left Stick Touch"))};
                 if native_row(bp,picker,&mut y,idx,click,click_label)
-                    || native_row(bp,picker,&mut y,idx+1,touch,touch_label){return view.height();}
+                    || native_row(bp,picker,&mut y,idx+1,touch,touch_label)
+                    || native_row(bp,picker,&mut y,4+side.index(),touch,t!("Outer Ring Command")){return view.height();}
             }
             let dz_label = saved_stick_deadzone(id).label();
             if paint_dropdown(bp, &mut y, 0, t!("Stick deadzone"), &dz_label) {
@@ -15615,4 +15630,60 @@ fn w52_touch_sources_side_free_card_and_saved_mode_choices(){
     assert!(touch_mode_choices(1).contains(&NativeTouchMode::RightStick));
     assert!(!touch_mode_choices(2).contains(&NativeTouchMode::RightStick));
     assert_eq!(ScopedAxisTuning::default().touch_modes,[NativeTouchMode::Inherit;3]);
+}
+
+
+#[cfg(test)]
+#[test]
+fn w52_stick_ring_dual_card_focus_return_and_scaled_long_text(){
+    use cfg_paint::ConfiguratorNavTab as Tab;
+    use cfg_paint::ControlVisualState as State;
+    let visit=Visit{owner:7,game:42,opened:1};
+    let mut ids=std::collections::HashSet::new();
+    for idx in 0..6 {
+        for gear in [false,true] {
+            let (source,origin)=native_card(Tab::Joysticks,idx,gear).unwrap();
+            assert!(ids.insert(origin.id(visit,4)));
+            if idx>=4 {
+                assert_eq!(source,NativeSource::RINGS[idx-4]);
+                assert!(!native_touch_source_current(None,source));
+                let mut p=Picker{view:View::ConfigChoice,config_review:Some(ConfigReview{
+                    kind:ReviewKind::Native(source,gear),origin,scope:visit,saved:BindingChoice::Auto,revision:0,
+                    expected:Default::default(),devices:vec![],document:None,sets:None,native_scope:None,endpoint:None,axis_ticket:None,native_epochs:(0,0,0),
+                    virtual_pref:None,deadzone:DeadzoneReadback::Unavailable,trigger_committed:false}),..Default::default()};
+                assert!(p.back() && p.view==View::Browse);
+                assert!(p.config_review.is_none());
+                assert_eq!(p.config_return.unwrap().id(visit,9),origin.id(visit,9));
+                assert_ne!(origin.id(visit,4),origin.id(visit,9));
+            }
+        }
+    }
+    assert_eq!(ids.len(),12);
+    // The genuine card painter bounds a long translated label and command
+    // separately; the clipped portion never constitutes a full hit target.
+    for scale in [1.0,1.25,1.42,1.5] {
+        let ctx=egui::Context::default();
+        let screen=Rect::from_min_size(pos2(0.0,0.0),vec2(960.0,680.0));
+        let card=Rect::from_min_size(pos2(20.0,100.0),vec2(440.0*scale,64.0*scale));
+        let expected=cfg_paint::BindingRowControlLayout::compute(card,scale);
+        let caption="Outer ring command";
+        let command="MMMMMMMMMMMMMMMMMMMM";
+        let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+            let actual=cfg_paint::paint_binding_row_card_icon(ui.painter(),card,scale,true,None,
+                paint::GlyphFamily::Xbox,caption,command,false,State::Focused,State::Normal);
+            assert_eq!(actual,expected);
+            assert!(card.contains_rect(actual.primary_btn) && card.contains_rect(actual.gear_btn));
+            assert!(!actual.primary_btn.intersect(actual.gear_btn).is_positive());
+            let clip=Rect::from_min_max(card.min,pos2(card.right(),actual.primary_btn.center().y));
+            assert!(!editor_control_fully_visible(actual.primary_btn,clip,actual.primary_btn.intersect(clip)));
+            assert!(editor_control_fully_visible(actual.primary_btn,card,actual.primary_btn));
+        });
+        out.textures_delta.clear();
+        let text_clip=|label:&str|out.shapes.iter().find_map(|shape|match &shape.shape{
+            egui::Shape::Text(t) if t.galley.job.text==label=>Some(shape.clip_rect),
+            _=>None,
+        }).expect("ring row text paint");
+        assert!(text_clip(caption).right()<=expected.primary_btn.left());
+        assert!(expected.primary_btn.contains_rect(text_clip(command)));
+    }
 }
