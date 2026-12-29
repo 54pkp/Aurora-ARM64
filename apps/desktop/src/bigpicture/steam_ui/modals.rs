@@ -6104,9 +6104,14 @@ mod tests {
                 let mut initial_text_y = None;
                 let mut scrolled = false;
                 let mut wrapped = false;
+                // Area measures invisibly, then fades in. Give Consent a complete,
+                // fully opaque layout pass before checking its default focus.
+                let dt = 0.033;
+                let settled = f64::from(ctx.global_style().animation_time) + 3.0 * dt;
                 for frame in 0..14 {
+                    let time = if frame < 3 { frame as f64 * dt } else { settled + (frame - 3) as f64 * dt };
                     let mut raw = egui::RawInput {
-                        screen_rect: Some(screen), time: Some(frame as f64 * 0.033), ..Default::default()
+                        screen_rect: Some(screen), time: Some(time), ..Default::default()
                     };
                     raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(native);
                     if frame == 7 && let Some(point) = body_point {
@@ -6127,6 +6132,9 @@ mod tests {
                             "Exit the official Steam client?", &message, None, cancel, confirm, &mut input,
                         );
                         assert!(consent.decide_for_request(21, input, &modal, SpPalette::FOCUS_BG).is_none());
+                        if frame == 1 {
+                            assert!(!modal.inner.1.enabled(), "no consent during the native fade");
+                        }
                         if frame >= 4 {
                             assert!((ctx.pixels_per_point() - effective).abs() < 0.01);
                             assert!(modal.inner.0.enabled() && modal.inner.1.enabled());
