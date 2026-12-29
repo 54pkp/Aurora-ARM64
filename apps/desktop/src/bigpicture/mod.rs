@@ -5830,6 +5830,7 @@ fn hard_recording_boundary(owner: Option<u64>, launch: Option<RecordingIdentity>
 /// only do that once per actual transition, not on normal repeated frames.
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub(crate) fn fence_recording_inactive(app: &mut SteamApp) {
+    app.replay_exit_notice = None;
     crate::overlay::revoke_pending_screenshot();
     publish_replay_queue_target(None);
     let edge = hard_recording_boundary(signed_recording_owner(app), recording_identity(app), true);
@@ -5843,6 +5844,7 @@ pub(crate) fn fence_recording_inactive(app: &mut SteamApp) {
 /// Process boundary: immediately revoke grants, not just presentation state.
 /// Called for suspend, logout/game changes and exit, including no-draw paths.
 pub(crate) fn revoke_recording_ui(app: &mut SteamApp) {
+    app.replay_exit_notice = None;
     crate::overlay::revoke_pending_screenshot();
     soundtrack::revoke();
     app.bigpicture.power.publish_review_scope(None);
@@ -5854,7 +5856,9 @@ pub(crate) fn revoke_recording_ui(app: &mut SteamApp) {
 }
 
 pub(crate) fn revoke_capture_for_mode_change(app: &mut SteamApp) {
+    app.replay_exit_notice = None;
     clear_property_recording_review();
+    app.recording_ui.retire_pending_notice();
     // A remembered output is only a review candidate. Preserve it when the
     // user changes the capture mode while the game is already covered.
     app.recording_ui.cancel();
@@ -5889,6 +5893,7 @@ pub(crate) fn fence_recording_cover(app: &mut SteamApp, ordinary_menu: bool) {
         observe_recording_cover(&mut manager, &app.recording_ui, launch, now, true);
     } else {
         clear_property_recording_review();
+        app.replay_exit_notice = None;
         app.recording_ui.revoke();
         manager.clear_sealed_replay();
         manager.observe_running_scope(None);
@@ -5968,6 +5973,51 @@ fn drain_recording_save_receipts<Manager, Receipt>(
     saving_before_drain
 }
 
+// This one-use handoff carries no publication authority. The normal stop
+// still revokes capture, sealed replay and outstanding publication permits.
+pub(crate) struct ReplayExitNotice {
+    scope: RecordingScope,
+    job: u64,
+    epoch: u64,
+}
+
+impl ReplayExitNotice {
+    pub(crate) fn before_stop(app: &mut SteamApp) -> Option<Self> {
+        let launch = recording_identity(app)?;
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if recording_private_cover(app, &app.bigpicture) || app.bigpicture.is_shortcut_running() {
+            return None;
+        }
+        Self::take(&mut app.recording_ui, launch, app.state.launch_epoch)
+    }
+
+    fn take(ui: &mut crate::app::client_lifecycle::RecordingUiLifecycle,
+        launch: RecordingIdentity, epoch: u64) -> Option<Self>
+    {
+        let (scope, job) = ui.take_stop_notice(launch, epoch)?;
+        Some(Self { scope, job, epoch })
+    }
+
+    pub(crate) fn retire_if_blocked(slot: &mut Option<Self>, state: &client::State, private: bool) {
+        if slot.as_ref().is_some_and(|notice| !notice.current(state, private)) { *slot = None; }
+    }
+
+    pub(crate) fn current(&self, state: &client::State, private: bool) -> bool {
+        !private && state.online() && crate::app::ReplayFeedbackKey::same_exit(
+            state, self.scope.account, self.epoch, self.scope.session)
+    }
+
+    // Even a malformed or failed terminal for this job spends the handoff.
+    fn consume(slot: &mut Option<Self>, receipt: &system::recording::RecordingSaveReceipt) -> Option<u64> {
+        if slot.as_ref()?.job != receipt.job_id { return None; }
+        let notice = slot.take()?;
+        (receipt.scope.as_ref() == Some(&notice.scope)
+            && receipt.requested_app_id == Some(notice.scope.app_id)
+            && receipt.result.is_ok() && receipt.duration_ms.is_some_and(|ms| ms > 0))
+            .then_some(notice.epoch)
+    }
+}
+
 /// Called once by App root after applying runtime events and input state.
 /// This is the only destructive consumer of recording terminal receipts.
 /// Returns whether ROOT needs a follow-up recording tick.
@@ -5991,6 +6041,11 @@ pub(crate) fn poll_recording_receipts(app: &mut SteamApp, now: f64) -> bool {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     publish_replay_queue_target(uncovered.then(|| replay_queue_target(app)).flatten());
 
+    let exit_blocked = private || current_owner.is_none() || launch.is_some();
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let exit_blocked = exit_blocked || app.bigpicture.is_shortcut_running() || client::store::qa_transfers_active()
+        || app.resume.as_ref().is_some_and(|monitor| monitor.has_pending());
+    ReplayExitNotice::retire_if_blocked(&mut app.replay_exit_notice, &app.state, exit_blocked);
     let instant = Instant::now();
     let (notices, mode, saving_before_drain) = {
         let mut manager = RecordingManager::global().lock().unwrap_or_else(|e| e.into_inner());
@@ -6104,6 +6159,7 @@ pub(crate) fn poll_recording_receipts(app: &mut SteamApp, now: f64) -> bool {
             RecordingManager::is_saving,
             RecordingManager::take_completed_save_receipt,
             |manager, receipt| {
+                let exit_epoch = ReplayExitNotice::consume(&mut app.replay_exit_notice, &receipt);
                 let Some(scope) = receipt.scope.as_ref() else { return };
                 if Some(scope.account) != current_owner || scope.app_id == 0 || scope.session == 0
                     || scope.output.is_empty() || receipt.requested_app_id != Some(scope.app_id)
@@ -6127,23 +6183,25 @@ pub(crate) fn poll_recording_receipts(app: &mut SteamApp, now: f64) -> bool {
                 if verified.is_some() {
                     app.recording_ui.mark_published(scope.account, scope.app_id);
                 }
-                if recording_notice_current(launch, recording_scope_identity(scope), private, admitted) {
-                    match result {
-                        // Only the admitted, verified publication above mints a
-                        // replay key. Text-equivalent independent jobs are distinct.
-                        Ok(duration_ms) => {
+                let current = recording_notice_current(launch, recording_scope_identity(scope), private, admitted);
+                match (result, verified) {
+                    (Ok(duration_ms), Some(asset)) => {
+                        // Mint the success key only after the indexed file, hash,
+                        // duration, output and exact admission all matched.
+                        if let Some(epoch) = current.then_some(app.state.launch_epoch).or(exit_epoch) {
                             let key = crate::app::ReplayFeedbackKey::new(scope.account, scope.app_id,
-                                scope.session, app.state.launch_epoch, receipt.job_id);
-                            if let Some(asset) = verified {
-                                notices.push((t!("Clip saved locally"), format!("{duration_ms} ms"),
-                                    Some((key, asset.clone()))));
-                            }
+                                scope.session, epoch, receipt.job_id);
+                            notices.push((t!("Clip saved locally"), format!("{duration_ms} ms"),
+                                Some((key, asset.clone()))));
                         }
-                        Err(reason) => notices.push((t!("Recording"), reason.message().to_owned(), None)),
                     }
+                    (Err(reason), _) if current => notices.push((t!("Recording"), reason.message().to_owned(), None)),
+                    _ => {}
                 }
             },
         );
+        // No live worker and the FIFO is empty. Never retain an orphan.
+        if !saving_before_drain { app.replay_exit_notice = None; }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if uncovered && !hard && mode == RecordingMode::Background && !saving_before_drain
             && !app.recording_ui.recent_busy(launch)
@@ -6177,8 +6235,8 @@ pub(crate) fn poll_recording_receipts(app: &mut SteamApp, now: f64) -> bool {
     )
 }
 
-// The verified artifact may outlive its launch; its transient notice may not
-// cross the old launch/cover guard or a retired/nonmatching admitted job.
+// The live route (including failures) still requires an exact running launch.
+// No absent launch alone can imply an authorized exit handoff.
 fn recording_notice_current(
     launch: Option<RecordingIdentity>, original: RecordingIdentity, private: bool, admitted: bool,
 ) -> bool {
@@ -6196,6 +6254,91 @@ fn w39_recording_notice_never_follows_old_job_to_new_launch() {
     for other in [(12, 7, 13), (11, 8, 13), (11, 7, 14)] {
         assert!(!recording_notice_current(Some(other), original, false, true));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn w52_late_replay_handoff_spends_only_the_admitted_exit_job() {
+    use crate::app::client_lifecycle::RecordingUiLifecycle;
+    use system::recording::RecordingSaveReceipt;
+    let scope = RecordingScope { account: 11, app_id: 7, session: 13, output: "fixture".into() };
+    let launch = recording_scope_identity(&scope);
+    let pending = || {
+        let mut ui = RecordingUiLifecycle::default();
+        ui.bind_session(Some(11), 44, Some(launch));
+        ui.observe(&scope);
+        ui.record_recent_admission(scope.clone(), 55, false);
+        ui
+    };
+    let stopped = || {
+        let mut state = client::State::default();
+        state.phase = client::state::Phase::LoggedIn;
+        state.link = client::Link::Online;
+        state.steam_id = 11;
+        state.launch_epoch = 44;
+        state.playing = Some(7);
+        state.playing_revision = 13;
+        state.apply(&client::Event::GameStopped { app_id: 7 });
+        state
+    };
+    let mut ui = pending();
+    assert!(ReplayExitNotice::take(&mut ui, launch, 45).is_none());
+    let mut slot = ReplayExitNotice::take(&mut ui, launch, 44);
+    assert!(ReplayExitNotice::take(&mut ui, launch, 44).is_none());
+    ui.revoke();
+    ui.bind_session(Some(11), 44, None);
+    ReplayExitNotice::retire_if_blocked(&mut slot, &stopped(), false);
+    let receipt = RecordingSaveReceipt {
+        job_id: 55, scope: Some(scope.clone()), requested_app_id: Some(7),
+        expected_path: None, result: Ok("fixture.mkv".into()), duration_ms: Some(5300), recovery_path: None,
+    };
+    let other = RecordingSaveReceipt { job_id: 54, ..receipt.clone() };
+    assert_eq!(ReplayExitNotice::consume(&mut slot, &other), None);
+    assert_eq!(ReplayExitNotice::consume(&mut slot, &receipt), Some(44));
+    assert!(ui.terminal_once(11, 55));
+    assert!(!ui.terminal_once(11, 55));
+    assert_eq!(ReplayExitNotice::consume(&mut slot, &receipt), None);
+    assert!(recording_terminal_outcome(&receipt.result, None).is_err());
+    assert_eq!(recording_terminal_outcome(&receipt.result, Some(5300)), Ok(5300));
+
+    let fresh = || ReplayExitNotice::take(&mut pending(), launch, 44);
+    for bad in [
+        RecordingSaveReceipt { scope: None, ..receipt.clone() },
+        RecordingSaveReceipt { scope: Some(RecordingScope { output: "other".into(), ..scope.clone() }), ..receipt.clone() },
+        RecordingSaveReceipt { requested_app_id: None, ..receipt.clone() },
+        RecordingSaveReceipt { result: Err("unpublished"), ..receipt.clone() },
+        RecordingSaveReceipt { duration_ms: Some(0), ..receipt.clone() },
+    ] {
+        let mut slot = fresh();
+        assert_eq!(ReplayExitNotice::consume(&mut slot, &bad), None);
+        assert_eq!(ReplayExitNotice::consume(&mut slot, &receipt), None);
+    }
+    for boundary in 0..7 {
+        let mut state = stopped();
+        let mut slot = fresh();
+        match boundary {
+            0 => state.launch_epoch += 1,
+            1 => state.steam_id = 12,
+            2 => state.link = client::Link::Offline,
+            3 => state.launching = Some(8),
+            4 => { state.apply(&client::Event::GameStarted { app_id: 8 }); }
+            5 => {
+                state.apply(&client::Event::GameStarted { app_id: 7 });
+                state.apply(&client::Event::GameStopped { app_id: 7 });
+            }
+            _ => {} // private cover
+        }
+        ReplayExitNotice::retire_if_blocked(&mut slot, &state, boundary == 6);
+        ReplayExitNotice::retire_if_blocked(&mut slot, &stopped(), false);
+        assert_eq!(ReplayExitNotice::consume(&mut slot, &receipt), None);
+    }
+    let mut revoked = pending();
+    revoked.revoke();
+    revoked.observe(&scope);
+    assert!(ReplayExitNotice::take(&mut revoked, launch, 44).is_none());
+    let mut retired = pending();
+    retired.retire_pending_notice();
+    assert!(ReplayExitNotice::take(&mut retired, launch, 44).is_none());
 }
 
 fn recording_terminal_outcome(
@@ -6560,6 +6703,7 @@ fn request_recording_control_inner(app: &mut SteamApp, surface: RecordingSurface
             clear_property_recording_review();
             app.recording_ui.cancel();
             app.recording_ui.clear_seal();
+            app.recording_ui.retire_pending_notice();
             manager.clear_sealed_replay();
             if mode == RecordingMode::Manual {
                 let scope = active.ok_or("Recording scope changed")?;

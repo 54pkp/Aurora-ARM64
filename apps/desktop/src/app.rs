@@ -2135,7 +2135,15 @@ impl ReplayFeedbackKey {
             && !asset.scope.output.is_empty() && asset.duration_ms > 0
     }
 
-    // A terminal toast already proved before exit can finish its original
+    // The same immediate exit test serves both a queued card and a
+    // terminal that has not yet been verified. No asset key is minted here.
+    pub(crate) fn same_exit(state: &client::State, account: u64, epoch: u64, session: u64) -> bool {
+        notification_owner(state) == Some(account) && epoch != 0 && epoch == state.launch_epoch
+            && state.launching.is_none() && state.playing.is_none()
+            && session != 0 && state.playing_revision == session.wrapping_add(1)
+    }
+
+    // A verified terminal toast from this exact admission can finish its original
     // lifetime in the launcher. It must not migrate to a different launch,
     // including a restart of the same AppID, or survive a login boundary.
     fn still_visible(self, state: &client::State, covered: bool) -> bool {
@@ -2149,7 +2157,7 @@ impl ReplayFeedbackKey {
             && state.launching.is_none()
             && match state.playing {
                 Some(app_id) => app_id == self.app_id && state.playing_revision == self.session,
-                None => state.playing_revision == self.session.wrapping_add(1),
+                None => Self::same_exit(state, self.account, self.launch_epoch, self.session),
             }
     }
 }
@@ -4452,6 +4460,7 @@ pub struct SteamApp {
     pub ask_language: Option<i18n::Lang>,
     pub login: crate::login::LoginForm,
     pub toasts: Vec<Toast>,
+    pub(crate) replay_exit_notice: Option<crate::bigpicture::ReplayExitNotice>,
     replay_navigation: Option<ReplayNavigationProof>,
     friend_presence: FriendPresenceFeed,
     pub friend_filter: String,
@@ -5157,6 +5166,7 @@ impl SteamApp {
             ask_language,
             login: Default::default(),
             toasts: Vec::new(),
+            replay_exit_notice: None,
             replay_navigation: None,
             friend_presence: FriendPresenceFeed::default(),
             friend_filter: String::new(),
@@ -5314,6 +5324,7 @@ impl SteamApp {
             || self.bigpicture.osk_open() || self.bigpicture.cloud_conflict.is_open()
             || self.bigpicture.launch_dialog || self.bigpicture.activate_product.is_open();
         let state = &self.state;
+        crate::bigpicture::ReplayExitNotice::retire_if_blocked(&mut self.replay_exit_notice, state, covered);
         self.toasts.retain(|toast| {
             toast.replay_feedback_key().is_none_or(|key| key.still_visible(state, covered))
         });
@@ -5686,6 +5697,8 @@ impl SteamApp {
                 | Event::LoginFailed(_) | Event::ConnectionError { .. })
                 || matches!(&e, Event::Link(link) if *link != client::Link::Online) {
                 self.replay_navigation = None;
+                self.replay_exit_notice = None;
+                self.recording_ui.retire_pending_notice();
             }
             // Inbox's unseen check belongs to the pre-apply current
             // account. Recompute at this event, after earlier FIFO game/overlay
@@ -5717,6 +5730,8 @@ impl SteamApp {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             let prior_launch_epoch = self.state.launch_epoch;
             if matches!(&e, Event::GameLaunching { .. }) {
+                self.replay_exit_notice = None;
+                self.recording_ui.retire_pending_notice();
                 self.overlay.forget_ended_screenshot_launch();
             }
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -5749,6 +5764,13 @@ impl SteamApp {
             let direct_before = direct_message_count(&self.state, &e);
             let group_before = group_message_count(&self.state, &e);
             let admitted = login_source.as_ref().unwrap_or(&e);
+            // Only an actual matching stop may hand the pending notice to
+            // the launcher. A missing launch in a later poll is ambiguous.
+            let stop_notice = match admitted {
+                Event::GameStopped { app_id } if native_exit.is_none() && self.state.playing == Some(*app_id) =>
+                    crate::bigpicture::ReplayExitNotice::before_stop(self),
+                _ => None,
+            };
             self.state.apply(admitted);
             if matches!(&e, Event::Connecting | Event::ConnectionError { .. } | Event::LoggedIn { .. }
                 | Event::LoggedOut { .. } | Event::LoginCancelled | Event::LoginFailed(_)
@@ -5887,6 +5909,9 @@ impl SteamApp {
             }
             if prior_play_revision != self.state.playing_revision || login_changed {
                 if !self.demo { crate::bigpicture::revoke_recording_ui(self); }
+                if !login_changed {
+                    self.replay_exit_notice = stop_notice.filter(|notice| notice.current(&self.state, false));
+                }
             }
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             let render_scope_changed = prior_launch_epoch != self.state.launch_epoch
