@@ -700,6 +700,10 @@ impl StorageCopyLayout {
             g.paint(&p, rect.min, focused);
         }
         p.galley(total.min, self.total.clone(), ink);
+        if !self.total.job.text.trim().is_empty() {
+            let visible = self.total.mesh_bounds.translate(total.min.to_vec2()).intersect(p.clip_rect());
+            crate::shell::protect_visible_storage_capacity(p.ctx(), visible);
+        }
     }
 }
 
@@ -3365,6 +3369,45 @@ mod tests {
                 });
                 out.textures_delta.clear();
                 assert!(out.shapes.iter().any(|s| matches!(&s.shape,egui::Shape::Text(t) if t.galley.job.text == "184.39 GiB")));
+            }
+        }
+    }
+
+    #[test]
+    fn w52_storage_amount_publishes_only_actual_clipped_nonempty_paint() {
+        let ctx = egui::Context::default();
+        for scale in [1.0, 1.42, 1.5] {
+            for width in [984.0, 240.0] {
+                for amount in ["184.39 GiB", ""] {
+                    let mut out = ctx.run_ui(egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(1100.0, 900.0))),
+                        ..Default::default()
+                    }, |ui| {
+                        assert!(crate::shell::painted_storage_capacity_rects(ui.ctx()).is_empty());
+                        let layout = StorageCopyLayout::new(ui.painter(), width, scale, "Fixture", &[],
+                            amount, FontId::proportional(16.0 * scale), FontId::proportional(12.0 * scale));
+                        let row = Rect::from_min_size(pos2(20.0, 50.0), egui::vec2(width, layout.height));
+                        let (_, _, total) = layout.text_rects(row);
+                        let ink = layout.total.mesh_bounds.translate(total.min.to_vec2());
+                        let hidden = ui.painter().with_clip_rect(Rect::from_min_max(
+                            row.min, pos2(row.right(), row.top() + 0.1)));
+                        layout.paint_text(&hidden, row, false);
+                        assert!(crate::shell::painted_storage_capacity_rects(ui.ctx()).is_empty());
+                        if !amount.is_empty() {
+                            let clip = Rect::from_min_max(pos2(ink.center().x, row.top()), row.max);
+                            let partial = ui.painter().with_clip_rect(clip);
+                            layout.paint_text(&partial, row, true);
+                            let expected = ink.intersect(partial.clip_rect()).intersect(row)
+                                .intersect(ui.ctx().content_rect());
+                            assert!(expected.is_positive() && expected.width() < ink.width());
+                            assert_eq!(crate::shell::painted_storage_capacity_rects(ui.ctx()), vec![expected]);
+                        } else {
+                            layout.paint_text(ui.painter(), row, false);
+                            assert!(crate::shell::painted_storage_capacity_rects(ui.ctx()).is_empty());
+                        }
+                    });
+                    out.textures_delta.clear();
+                }
             }
         }
     }
