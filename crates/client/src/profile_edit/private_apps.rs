@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::future::Future;
 
-use model::{AppId, SteamId};
+use model::{AppId, OwnedApp, SteamId};
 use net::{Connection, Packet, emsg, eresult};
 use prost::Message;
 use proto::CMsgProtoBufHeader;
@@ -68,11 +68,72 @@ impl PrivateAppScope {
     pub fn app_id(&self) -> AppId {
         self.app_id
     }
+
+    pub(crate) fn login_epoch(&self) -> u64 { self.login_epoch }
+
     pub fn app_ids(&self) -> &[AppId] {
         &self.ids
     }
 }
 
+/// Exact current personal-catalogue selection, not a general library or
+/// install proof. This is deliberately not a public authorization token.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct PrivateAppSelection {
+    owner: SteamId,
+    login_epoch: u64,
+    ownership_revision: u64,
+    app_id: AppId,
+    owned_dlc: Vec<AppId>,
+}
+
+impl PrivateAppSelection {
+    pub(crate) fn from_catalog<'a>(
+        owner: SteamId, login_epoch: u64, ownership_revision: u64, app_id: AppId,
+        personal: &BTreeSet<AppId>, mut app: impl FnMut(AppId) -> Option<&'a OwnedApp>,
+    ) -> Option<Self> {
+        if owner == 0 || login_epoch == 0 || ownership_revision == 0
+            || app_id == 0 || i32::try_from(app_id).is_err() || !personal.contains(&app_id)
+        { return None; }
+        let game = app(app_id)?;
+        if game.app_id != app_id || !game.kind.eq_ignore_ascii_case("game") || game.parent.is_some() {
+            return None;
+        }
+        let mut owned_dlc = Vec::new();
+        // Only personal membership with an actual PICS child row can join
+        // this selection; a family/borrowed/catalog-only DLC is not ours.
+        for &id in personal {
+            let row = app(id)?;
+            if id == 0 || row.app_id != id { return None; }
+            if row.parent == Some(app_id) && row.kind.eq_ignore_ascii_case("dlc") {
+                if id == app_id || i32::try_from(id).is_err() { return None; }
+                owned_dlc.push(id);
+            }
+        }
+        // A personally owned DLC named by this game's depot but with a
+        // missing/conflicting child proof cannot silently become a smaller
+        // "exact" selection. Never infer the relationship from the depot.
+        if game.depots.iter().filter_map(|d| d.dlc_app).any(|id|
+            personal.contains(&id) && !owned_dlc.contains(&id)) { return None; }
+        Some(Self { owner, login_epoch, ownership_revision, app_id, owned_dlc })
+    }
+
+    pub(crate) fn app_id(&self) -> AppId { self.app_id }
+
+    pub(crate) fn scope(&self, connection_generation: u64) -> Option<PrivateAppScope> {
+        PrivateAppScope::from_owned_selection(self.owner, self.login_epoch,
+            connection_generation, self.ownership_revision, self.app_id, &self.owned_dlc).ok()
+    }
+
+    pub(crate) fn matches(&self, scope: &PrivateAppScope) -> bool {
+        self.owner == scope.owner && self.login_epoch == scope.login_epoch
+            && self.ownership_revision == scope.ownership_revision
+            && self.app_id == scope.app_id && scope.ids.first() == Some(&self.app_id)
+            && scope.ids.get(1..) == Some(self.owned_dlc.as_slice())
+    }
+}
+
+#[derive(Clone)]
 pub struct PrivateAppSnapshot {
     scope: PrivateAppScope,
     marked: BTreeSet<AppId>,
@@ -359,6 +420,13 @@ pub fn list_changed_hint(packet: &Packet, current_owner: SteamId) -> bool {
 }
 
 #[cfg(test)]
+pub(crate) fn fixture_snapshot(scope: PrivateAppScope, account_ids: &[i32]) -> PrivateAppSnapshot {
+    snapshot(scope, PrivateAppListPayload {
+        private_apps: Some(PrivateAppList { app_ids: account_ids.to_vec() }),
+    }).unwrap()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::{cell::Cell, future::ready};
@@ -386,6 +454,32 @@ mod tests {
             },
             body,
         }
+    }
+
+    #[test]
+    fn private_app_selection_requires_current_personal_game_and_exact_child_rows() {
+        use std::collections::BTreeMap;
+        let row = |app_id, kind: &str, parent| OwnedApp {
+            app_id, kind: kind.into(), parent, ..Default::default()
+        };
+        let mut catalog = BTreeMap::from([
+            (42, row(42, "game", None)), (80, row(80, "game", None)),
+            (100, row(100, "dlc", Some(42))), (101, row(101, "dlc", Some(42))),
+            (102, row(102, "dlc", Some(80))),
+        ]);
+        let personal = BTreeSet::from([42, 80, 100, 102]);
+        let pick = PrivateAppSelection::from_catalog(7, 10, 12, 42, &personal, |id| catalog.get(&id)).unwrap();
+        let proved = pick.scope(11).unwrap();
+        assert_eq!(proved.app_ids(), &[42, 100]);
+        assert!(pick.matches(&proved));
+        assert!(!pick.matches(&scope())); // other granted DLC is a different selection
+        assert!(!pick.matches(&PrivateAppScope::from_owned_selection(8, 10, 11, 12, 42, &[100]).unwrap()));
+        assert!(!pick.matches(&PrivateAppScope::from_owned_selection(7, 11, 11, 12, 42, &[100]).unwrap()));
+        assert!(!pick.matches(&PrivateAppScope::from_owned_selection(7, 10, 11, 13, 42, &[100]).unwrap()));
+        assert!(PrivateAppSelection::from_catalog(7, 10, 12, 101, &personal, |id| catalog.get(&id)).is_none());
+        assert!(PrivateAppSelection::from_catalog(7, 10, 12, 100, &personal, |id| catalog.get(&id)).is_none());
+        catalog.remove(&100);
+        assert!(PrivateAppSelection::from_catalog(7, 10, 12, 42, &personal, |id| catalog.get(&id)).is_none());
     }
 
     #[test]

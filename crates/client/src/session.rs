@@ -1031,6 +1031,7 @@ pub(super) mod beta_access;
 pub(super) use cloud_policy::Inbox as CloudInbox;
 mod login_events;
 pub(super) mod notifications;
+pub(super) mod private_apps;
 mod discovery_preferences;
 mod store_preferences;
 pub use store_preferences::compat_feedback as compatibility_feedback;
@@ -2851,6 +2852,7 @@ impl Cmds {
                             self.remember_login = remember;
                             continue;
                         }
+                        Command::PrivateApps(request) => { request.reject(); continue; }
                         Command::NotificationPreferences(request) => {
                             request.reject();
                             continue;
@@ -4153,6 +4155,7 @@ pub(super) async fn run(rx: mpsc::UnboundedReceiver<Queued>, sink: Sink, cloud: 
             // including device requests. A logged-in offline session handles
             // explicit account-independent device enumeration below.
             Command::Voice(_) | Command::VoiceScoped(..) | Command::VoiceSessionScoped(..) | Command::VoiceRoomJoinScoped(_) => continue,
+            Command::PrivateApps(request) => { request.reject(); continue; }
             Command::NotificationPreferences(request) => {
                 request.reject();
                 continue;
@@ -6507,6 +6510,7 @@ struct Online {
     download_settings_seen: [u64; 2],
     peer_content_settings: crate::peer_content::Gate,
     notification_preferences: notifications::Gate,
+    private_apps: private_apps::Gate,
     cloud_runs: HashMap<AppId, crate::cloud::ownership::Run>,
     cloud_reviews: HashMap<AppId, crate::cloud::Review>,
     cloud_turn: u64,
@@ -9053,6 +9057,7 @@ async fn online(
         download_settings_seen: [0; 2],
         peer_content_settings: Default::default(),
         notification_preferences: Default::default(),
+        private_apps: Default::default(),
         cloud_runs: HashMap::new(),
         cloud_reviews: HashMap::new(),
         launch_epoch: next_launch_epoch(),
@@ -9752,6 +9757,8 @@ async fn online(
     loop {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let mut copy_admission: Option<CopyAdmission> = None;
+        let private_scope = st.private_apps.selected_app().and_then(|app| st.private_app_scope(app));
+        st.private_apps.reconcile(private_scope.as_ref());
         let conn = st.conn.clone();
         #[cfg(target_os = "linux")]
         let mut issued = 0;
@@ -9776,6 +9783,10 @@ async fn online(
             result = st.peer_content_settings.next() => {
                 let live = st.live_social() && st.account != "demo";
                 st.peer_content_settings.complete(result, st.me, st.launch_epoch, st.generation, live);
+            }
+            result = st.private_apps.next() => {
+                let scope = st.private_apps.selected_app().and_then(|app| st.private_app_scope(app));
+                st.private_apps.complete(result, scope.as_ref());
             }
             result = st.notification_preferences.next() => {
                 let scope = st.notification_preferences_scope();
@@ -11518,6 +11529,10 @@ async fn online(
                         };
                         sink(scope.receipt(result));
                     });
+                }
+                Some(Command::PrivateApps(request)) => {
+                    let scope = st.private_app_scope(request.app_id());
+                    st.private_apps.submit(request, scope, &st.conn);
                 }
                 Some(Command::NotificationPreferences(request)) => {
                     let scope = st.notification_preferences_scope();
@@ -13695,7 +13710,11 @@ impl Online {
             }
             emsg::SERVICE_METHOD => {
                 let name = p.header.target_job_name().to_string();
-                if matches!(name.as_str(), "SteamNotificationClient.PreferencesUpdated#1" | "SteamNotificationClient.PreferencesUpdated") {
+                if self.live_social() && self.account != "demo"
+                    && crate::profile_edit::private_apps::list_changed_hint(&p, self.me)
+                {
+                    self.private_apps.changed_hint();
+                } else if matches!(name.as_str(), "SteamNotificationClient.PreferencesUpdated#1" | "SteamNotificationClient.PreferencesUpdated") {
                     let scope = self.notification_preferences_scope();
                     self.notification_preferences.preferences_updated(&p, scope, &self.conn);
                 } else if name.starts_with("SteamNotificationClient.NotificationsReceived") {
@@ -13810,6 +13829,22 @@ impl Online {
             other => sink(Event::Unhandled { emsg: other, name: emsg::name(other) }),
         }
         Ok(None)
+    }
+
+    fn private_app_scope(&self, app_id: AppId) -> Option<crate::profile_edit::private_apps::PrivateAppScope> {
+        if !self.live_social() || self.account == "demo" || !self.apps_fresh
+            || self.me == 0 || self.launch_epoch == 0 { return None; }
+        let (generation, license) = self.language_licenses.as_ref()?;
+        if *generation != self.generation || license.owner != self.me
+            || license.epoch != self.launch_epoch || license.turn == 0
+            || license.turn != self.catalog_retry.personal_turn { return None; }
+        let selection = crate::profile_edit::private_apps::PrivateAppSelection::from_catalog(
+            self.me, self.launch_epoch, license.turn, app_id, license.apps.as_deref()?,
+            |id| self.apps.get(&id),
+        )?;
+        // The existing transport generation starts at zero; the native
+        // scope reserves zero for unknown. This is a checked 1:1 encoding.
+        selection.scope(self.generation.checked_add(1)?)
     }
 
     fn notification_preferences_scope(&self) -> Option<notifications::Scope> {
@@ -17202,6 +17237,7 @@ impl Online {
                 self.download_settings_seen = [0; 2];
                 self.peer_content_settings.retire();
                 self.notification_preferences.retire();
+                self.private_apps.retire();
                 self.retire_manual_intent();
                 self.manual_catalog.retire();
                 self.apps_fresh=false;
@@ -17229,6 +17265,7 @@ impl Online {
     /// Games keep running; their time from now on is kept here.
     fn drop_connection(&mut self, sink: &Sink, next_link: Link) -> (mpsc::UnboundedSender<Packet>, net::connection::Events) {
         let offline_mode = next_link == Link::Offline;
+        self.private_apps.retire();
         self.inspection_epoch.retire();
         self.revoke_frozen_dlc(sink);
         for app in self.layout_authority.keys().copied().collect::<Vec<_>>() {
