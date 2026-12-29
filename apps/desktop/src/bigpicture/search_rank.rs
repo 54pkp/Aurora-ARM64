@@ -409,7 +409,7 @@ pub(crate) fn cmp_normalized(a: &str, b: &str) -> Ordering {
 }
 
 struct NormalizedChars<'a> {
-    chars: std::str::Chars<'a>,
+    chars: std::iter::Peekable<std::str::Chars<'a>>,
     lower: Option<std::char::ToLowercase>,
     emitted_any: bool,
     pending_space: bool,
@@ -418,7 +418,7 @@ struct NormalizedChars<'a> {
 impl<'a> NormalizedChars<'a> {
     #[inline]
     fn new(text: &'a str) -> Self {
-        Self { chars: text.chars(), lower: None, emitted_any: false, pending_space: false }
+        Self { chars: text.chars().peekable(), lower: None, emitted_any: false, pending_space: false }
     }
 }
 
@@ -434,8 +434,7 @@ impl Iterator for NormalizedChars<'_> {
             }
             self.lower = None;
         }
-        for raw_ch in self.chars.by_ref() {
-            let ch = fold_keyboard_char(raw_ch);
+        while let Some(ch) = next_keyboard_char(&mut self.chars) {
             if ch.is_whitespace() {
                 if self.emitted_any {
                     self.pending_space = true;
@@ -489,7 +488,7 @@ fn match_title(
     None
 }
 
-/// Fold full-width ASCII (`！..=～`) to ASCII, lowercase via Unicode case
+/// Compose adjacent canonical kana marks, fold full-width ASCII (`！..=～`) to ASCII, lowercase via Unicode case
 /// mapping, and collapse all whitespace runs to a single ASCII space into `out`.
 fn normalize_into(text: &str, out: &mut String) {
     out.clear();
@@ -511,8 +510,8 @@ fn normalize_into(text: &str, out: &mut String) {
         return;
     }
     let mut pending_space = false;
-    for raw_ch in text.chars() {
-        let ch = fold_keyboard_char(raw_ch);
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = next_keyboard_char(&mut chars) {
         if ch.is_whitespace() {
             if !out.is_empty() {
                 pending_space = true;
@@ -540,6 +539,44 @@ pub(crate) fn fold_keyboard_char(ch: char) -> char {
     }
 }
 
+/// Read one keyboard scalar shared by the filter, ranking and tie comparison.
+/// Never consume a mark without a canonical adjacent pair.
+#[inline]
+pub(crate) fn next_keyboard_char(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<char> {
+    let ch = chars.next()?;
+    if matches!(ch, 'う'..='ゝ' | 'ウ'..='ヽ')
+        && let Some(&mark) = chars.peek()
+        && let Some(composed) = compose_kana_mark(ch, mark)
+    {
+        let _ = chars.next();
+        return Some(composed);
+    }
+    Some(fold_keyboard_char(ch))
+}
+
+#[inline]
+fn compose_kana_mark(base: char, mark: char) -> Option<char> {
+    // Only the canonical pairs for COMBINING KATAKANA-HIRAGANA VOICED
+    // / SEMI-VOICED SOUND MARK. No width, script or accent removal.
+    let delta = match (base, mark) {
+        ('う', '\u{3099}') => return Some('ゔ'),
+        ('ウ', '\u{3099}') => return Some('ヴ'),
+        ('か' | 'き' | 'く' | 'け' | 'こ' |
+         'さ' | 'し' | 'す' | 'せ' | 'そ' |
+         'た' | 'ち' | 'つ' | 'て' | 'と' |
+         'は' | 'ひ' | 'ふ' | 'へ' | 'ほ' | 'ゝ' |
+         'カ' | 'キ' | 'ク' | 'ケ' | 'コ' |
+         'サ' | 'シ' | 'ス' | 'セ' | 'ソ' |
+         'タ' | 'チ' | 'ツ' | 'テ' | 'ト' |
+         'ハ' | 'ヒ' | 'フ' | 'ヘ' | 'ホ' | 'ヽ', '\u{3099}') => 1,
+        ('は' | 'ひ' | 'ふ' | 'へ' | 'ほ' |
+         'ハ' | 'ヒ' | 'フ' | 'ヘ' | 'ホ', '\u{309a}') => 2,
+        ('ワ'..='ヲ', '\u{3099}') => 8,
+        _ => return None,
+    };
+    char::from_u32(base as u32 + delta)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CharKind {
     Digit,
@@ -555,8 +592,8 @@ fn extract_words_into(raw: &str, words: &mut WordScratch) {
     let mut word_start = 0u32;
     let mut prev_kind: Option<CharKind> = None;
 
-    for raw_ch in raw.chars() {
-        let ch = fold_keyboard_char(raw_ch);
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = next_keyboard_char(&mut chars) {
         if !ch.is_alphanumeric() {
             let end = words.chars.len() as u32;
             if end > word_start {
@@ -758,6 +795,41 @@ mod tests {
             wukong.iter().map(|r| (r.candidate.app_id, r.tier)).collect::<Vec<_>>(),
             vec![(11, MatchTier::Prefix), (10, MatchTier::Substring)]
         );
+    }
+
+    #[test]
+    fn w52_kana_marks_share_exact_prefix_acronym_and_tie_normalization() {
+        let mut scratch = SearchScratch::default();
+        for (key, title) in [("ガ", "カ\u{3099}"), ("ぱ", "は\u{309a}")] {
+            assert_eq!(cmp_normalized(key, title), Ordering::Equal);
+            for (query, name) in [(key, title), (title, key)] {
+                let query = CompiledQuery::new(query);
+                assert_eq!(
+                    query.match_aliases("Other title", &[name], &mut scratch),
+                    Some(MatchTier::Exact)
+                );
+                assert_eq!(
+                    query.match_candidate(&format!("{name}後"), None, &mut scratch),
+                    Some(MatchTier::Prefix)
+                );
+            }
+        }
+
+        assert_eq!(
+            CompiledQuery::new("ガミ").match_aliases("カ\u{3099}メ・ミチ", &[], &mut scratch),
+            Some(MatchTier::Acronym)
+        );
+        for (plain, marked) in [("カ", "カ\u{3099}"), ("は", "は\u{309a}"), ("ば", "は\u{309a}")] {
+            assert_ne!(cmp_normalized(plain, marked), Ordering::Equal);
+            assert_eq!(CompiledQuery::new(plain).match_aliases(marked, &[], &mut scratch), None);
+        }
+        let orphan = CompiledQuery::new("\u{3099}");
+        assert_eq!(orphan.match_aliases("カ\u{3099}", &[], &mut scratch), None);
+        assert_eq!(
+            orphan.match_aliases("カ \u{3099}", &[], &mut scratch),
+            Some(MatchTier::Substring)
+        );
+        assert_eq!(cmp_normalized("ガ", "カ \u{3099}"), Ordering::Greater);
     }
 
     #[test]
