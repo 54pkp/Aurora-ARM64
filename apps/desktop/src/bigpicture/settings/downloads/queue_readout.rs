@@ -8,7 +8,7 @@ use model::{AppId, DownloadPhase as Phase, DownloadStatus};
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 use std::collections::{BTreeMap, BTreeSet};
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-use crate::bigpicture::screens::download_queue::{observed_wire_rate, qualify_transfer_rates};
+use super::download_rate::{observed_wire_rate, qualify_transfer_rates};
 
 /// Confirmed worker settings and real local policy readback are separate
 /// from transfer state and from successful disk persistence.
@@ -1106,6 +1106,22 @@ mod tests {
         let paused = transfer_readback(&status, true, Some(TransferPause::Gameplay));
         frame.current = Some(NativeTransfer { metrics: paused, ..worker });
         assert_eq!(current_worker_readback(&frame, 7, 12, ready, |_| panic!("paused rate sample")), Some(paused));
+    }
+
+    #[test]
+    fn w52_m12r_shared_rates_keep_paused_amounts_even_with_matching_stale_speeds() {
+        let status = DownloadStatus {
+            app_id: 41, phase: Phase::Downloading, downloaded: 30, download_total: 100,
+            disk_done: 20, disk_total: 100, speed: 123, disk_speed: 77, ..Default::default()
+        };
+        let active = transfer_readback(&status, true, None);
+        let rates = Some((123, 77));
+        assert_eq!(qualify_transfer_rates(active, rates), active);
+        let paused = TransferReadback { phase: TransferActivity::Paused(TransferPause::Storage), ..active };
+        assert_eq!(
+            qualify_transfer_rates(paused, rates),
+            TransferReadback { network_bps: 0, disk_bps: 0, eta_seconds: None, ..paused },
+        );
     }
 
     #[test]
