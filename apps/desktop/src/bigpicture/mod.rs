@@ -1304,6 +1304,7 @@ pub struct BigPicture {
     page_since: f64,
     slide: f32,
     top_level_motion: TopLevelMotion,
+    root_return_frame: Option<u64>,
     top_level_input: TopLevelInputFence,
     menu: Option<menu::Menu>,
     launch_menu_handoff: Option<LaunchMenuHandoff>,
@@ -1548,6 +1549,7 @@ impl BigPicture {
             },
             slide: 0.0,
             top_level_motion: TopLevelMotion::default(),
+            root_return_frame: None,
             top_level_input: TopLevelInputFence::default(),
             skin: steam_skin_switch::SteamSkinSwitcher::load_default(),
             pin_controller: Some(system::family_pin::PinLockController::load_from_disk(
@@ -1754,6 +1756,11 @@ impl BigPicture {
     pub(crate) fn close_m3_overlays(&mut self) {
         self.close_game_gear_menu();
         self.close_library_filter_drawer();
+    }
+
+    fn root_drawer_owner(&self) -> (bool, bool, bool, bool) {
+        (self.menu.is_some(), self.quick_access.is_some(),
+            self.game_gear_menu.is_some(), self.library_filter_drawer.is_some())
     }
 
     pub fn open_quick_access(&mut self, ctx: &egui::Context, section: quick_access::Section, now: f64) {
@@ -4005,7 +4012,8 @@ impl BigPicture {
         } else if self.in_game() {
             self.active = false;
         } else if self.tab != Tab::Home {
-            self.switch_tab(Tab::Home, now, true);
+            let restore_home = self.is_steam_skin();
+            let _ = self.try_switch_tab_with_return(Tab::Home, now, true, restore_home);
         } else {
             self.open_menu(now);
         }
@@ -4018,6 +4026,10 @@ impl BigPicture {
     }
 
     fn try_switch_tab(&mut self, tab: Tab, now: f64, take_focus: bool) -> bool {
+        self.try_switch_tab_with_return(tab, now, take_focus, false)
+    }
+
+    fn try_switch_tab_with_return(&mut self, tab: Tab, now: f64, take_focus: bool, restore_home: bool) -> bool {
         if tab == Tab::Store && self.gate_pin_surface(system::family_pin::RestrictedSurface::Store) {
             return false;
         }
@@ -4039,7 +4051,9 @@ impl BigPicture {
         self.tab = tab;
         if tab == Tab::Home {
             let home_key = format!("{}/page", Page::Tab(Tab::Home).key());
-            self.scroll.remove(&home_key);
+            // Explicit Home navigation retains its established reset. Back
+            // returns to the remembered Home, including the existing offset.
+            if !restore_home { self.scroll.remove(&home_key); }
             self.bar_hide = 0.0;
         }
         self.arrive(now, slide);
@@ -8542,6 +8556,9 @@ impl BigPicture {
         }
 
         // ---- input ----
+        let root_frame = ctx.cumulative_frame_nr();
+        let root_return_replay = self.root_return_frame == Some(root_frame);
+        let root_drawer_before = self.root_drawer_owner();
         let drawer_open = self.menu.is_some()
             || self.quick_access.is_some()
             || self.game_gear_menu.is_some()
@@ -8680,8 +8697,8 @@ impl BigPicture {
                 released: i.key_released(egui::Key::Enter) || i.key_released(egui::Key::Space),
             },
         ));
-        let top_input = self.top_level_input.observe(
-            ctx.cumulative_frame_nr(), top_unsettled, top_pointer, top_confirm_keys,
+        let mut top_input = self.top_level_input.observe(
+            root_frame, top_unsettled || root_return_replay, top_pointer, top_confirm_keys,
         );
         // Raw keyboard/pointer events have already reached egui's state.
         // Strip retired raw events as well as disabling the actual live
@@ -8863,6 +8880,12 @@ impl BigPicture {
             self.device=Device::Keyboard;
             self.flash=Some((shortcut,now));
         }
+        if root_return_replay {
+            // The previous pass of this frame already spent the navigation
+            // edge. Drain, but never replay the old batch into a second owner.
+            presses.clear();
+            retire_root_return_events(&ctx);
+        }
         settings::quick_chat_host::route_root(self,&ctx,&mut presses);
         if settings::quick_chat_host::private_surface(self,&ctx) {
             presses.retain(|(press,_)|!matches!(press,Press::Screenshot|Press::SaveClip));
@@ -8942,7 +8965,7 @@ impl BigPicture {
         // Settle on the first input edge, but do not reinterpret an A/click
         // aimed at the previous image as an action on the unseen new page.
         // Keep B/Back, Guide and QAM on their existing routing paths.
-        if top_input_owner && top_input.unsettled
+        if top_input_owner && top_input.unsettled && !root_return_replay
             && (!presses.is_empty() || top_pointer.any() || top_confirm_keys.any())
         {
             self.top_level_motion = TopLevelMotion::default();
@@ -9153,6 +9176,20 @@ impl BigPicture {
         let mut stick_scroll = 0.0f32;
         let mut osk_input = osk::OskInput::default();
         let steam_launcher = !self.in_game() && self.is_steam_skin();
+        let root_nav_eligible = steam_launcher && !typing && !osk_active && !conflict_open
+            && !activate_open && !pin_open && !self.launch_dialog && !self.launch_modal_owns_input()
+            && !self.guide_chord_sheet && !private_beta_fenced && !family_owns_input
+            && !settings_dropdown_frame.blocks_background && !view_layout_frame
+            && self.shortcut_picker.is_none() && handoff::focused(&ctx);
+        let start_is_page = self.should_route_start_to_page(&page);
+        let root_nav_edge = isolate_root_return_batch(&mut presses, root_nav_eligible,
+            root_return_replay, drawer_open, top_level_route(&page), start_is_page);
+        // Reopening the same closing drawer is still an ownership edge,
+        // even though its discriminant remains unchanged.
+        let root_drawer_reopening = root_nav_eligible
+            && (self.menu.as_ref().is_some_and(|m| m.wants_guide_reopen(&presses))
+                || self.quick_access.as_ref().is_some_and(|qa| qa.is_closing())
+                    && presses.iter().any(|(p, _)| *p == Press::QuickAccess));
         let mut restored_note_focus = None;
         if self.menu.is_some() {
             if presses.iter().any(|(p, _)| *p == Press::QuickAccess) {
@@ -9528,6 +9565,26 @@ impl BigPicture {
                 }
             }
         }
+        let root_drawer_changed = root_nav_eligible && root_drawer_before != self.root_drawer_owner();
+        let root_page_changed = self.page_focus_epoch != input_page_epoch
+            && (top_level_route(&page) || top_level_route(&self.page()));
+        let root_return_fenced = root_return_replay || (root_nav_eligible
+            && (root_nav_edge || root_drawer_changed || root_drawer_reopening || root_page_changed));
+        if root_return_fenced {
+            self.root_return_frame = Some(root_frame);
+            top_input = self.top_level_input.observe(root_frame, true, top_pointer, top_confirm_keys);
+            retire_root_return_events(&ctx);
+            self.pointer_hint = None;
+            self.handoff_tap = None;
+            // Preserve the destination's remembered position and logical focus.
+            // Neither stick/wheel nor any suffix may act on the exposed parent.
+            dir = None;
+            press = false;
+            submit = false;
+            (x, y, lt, rt, lb, rb, start) = (false, false, false, false, false, false, false);
+            stick_scroll = 0.0;
+            ctx.request_repaint();
+        }
         if submit {
             self.submitted = self.query.trim().to_string();
         }
@@ -9754,15 +9811,20 @@ impl BigPicture {
         // Steam TopLevelTransition paints the native page once at its real
         // input geometry. The optional outgoing picture contains no handlers.
         let top_elapsed=now-self.page_since;
+        let (top_boundary, top_boundary_blocked) = steam_ui::content_transition::tab_motion_boundary(&ctx);
         let top_enabled=steam_skin && self.active && !self.in_game() && !overlay_blocks_bg
             && !self.launch_dialog && self.game_gear_menu.is_none() && self.shortcut_picker.is_none()
             && !self.guide_chord_sheet && ui.is_enabled() && ui.is_visible() && ui.is_rect_visible(view)
             && handoff::focused(&ctx) && !reduced_motion && !app.exiting
             && !self.settings.ensure_accessibility_loaded().high_contrast
             && !steam_ui::modals::zoo::motion_low_power() && top_level_route(&self.page())
-            && !top_input.pointer && !top_input.confirm_keys && !top_pointer.any();
+            && !top_input.pointer && !top_input.confirm_keys && !top_pointer.any() && !top_boundary_blocked;
         let top_scope=top_enabled.then_some(TopLevelScope{
             owner:(app.state.steam_id,app.state.phase==client::state::Phase::LoggedIn),
+            login_epoch: app.state.launch_epoch,
+            text_pct: steam_ui::settings_paint::native_text_scale_pct(&ctx),
+            viewport: ctx.viewport_id(),
+            boundary: top_boundary,
             pane:view,pixels_per_point:ctx.pixels_per_point(),layer:ui.layer_id(),
         });
         self.top_level_motion.observe(top_scope,self.page_focus_epoch,ctx.cumulative_frame_nr(),top_elapsed);
@@ -9991,7 +10053,13 @@ impl BigPicture {
             .filter(|_| steam_skin && self.page_focus_frame_current(&painted_page, painted_focus_epoch));
         overlay_blocks_bg |= settings::settings_dropdown_visible(self);
         if let Some((start,live))=top_paint {
-            if overlay_blocks_bg || !self.active || self.launch_dialog
+            let (boundary, blocked) = steam_ui::content_transition::tab_motion_boundary(&ctx);
+            let current_domain = self.top_level_motion.scope.is_some_and(|scope|
+                scope.login_epoch == f.app.state.launch_epoch
+                    && scope.owner == (f.app.state.steam_id, f.app.state.phase == client::state::Phase::LoggedIn)
+                    && scope.text_pct == steam_ui::settings_paint::native_text_scale_pct(&ctx)
+                    && scope.viewport == ctx.viewport_id() && scope.boundary == boundary && !blocked);
+            if !current_domain || overlay_blocks_bg || !self.active || self.launch_dialog
                 || settings::quick_chat_host::private_surface(self,&ctx)
                 || !self.page_focus_frame_current(&painted_page,painted_focus_epoch) {
                 // A draw-time navigation or new cover retires old visuals.
@@ -10013,6 +10081,10 @@ impl BigPicture {
                     }
                     capture_top_level_paint(list.all_entries(), start.0, live.0, end, top_enter)
                 });
+                self.top_level_motion.painted_frame = Some(root_frame);
+                if ctx.will_discard() {
+                    self.top_level_motion.painted.clear();
+                }
                 if let Some(delay) = top_level_repaint_delay(self.top_level_motion.sliding, top_elapsed) {
                     ctx.request_repaint_after(delay);
                 }
@@ -10042,6 +10114,7 @@ impl BigPicture {
         let view_layout_transition = false;
         // Scroll the page: follow the focus, right-stick, or mouse wheel (only while no drawer/OSK blocks background).
         if !self.news_body_unavailable && !drawer_open && !view_layout_transition && !reader_frame_covered
+            && !root_return_fenced && !top_input.pointer
             && !steam_ui::game_menus::private_beta_input_fenced(&ctx)
             && !settings::quick_chat_host::fenced(&ctx)
             && self.page_focus_frame_current(&painted_page, painted_focus_epoch)
@@ -10132,7 +10205,7 @@ impl BigPicture {
                 disable_top_level_ui(&mut bar_ui);
             } else if overlay_blocks_bg {
                 bar_ui.disable();
-            } else if restoring_controller_parent || top_input.pointer
+            } else if restoring_controller_parent || top_input.pointer || root_return_fenced
                 || steam_ui::game_menus::private_beta_input_fenced(&ctx)
                 || settings::quick_chat_host::fenced(&ctx) {
                 // A held pointer can cross into the stationary chrome; do not
@@ -10189,14 +10262,16 @@ impl BigPicture {
         }
         let drawer_screen = Rect::from_min_max(screen.min, pos2(screen.right(), view.bottom().max(screen.top())));
         let modal_covers_drawers = self.pin_modal_open() || self.cloud_conflict.is_open() || self.launch_dialog || self.activate_product.is_open();
+        let root_drawer_fenced = root_drawer_changed || root_drawer_reopening || root_return_replay
+            || (steam_launcher && (top_input.pointer || top_input.confirm_keys));
         if !modal_covers_drawers && self.menu.is_some() {
-            let speech_menu_scope = (!speech_sensitive_at_start && !launch_menu_input.blocks_activation())
+            let speech_menu_scope = (!speech_sensitive_at_start && !launch_menu_input.blocks_activation() && !root_drawer_fenced)
                 .then(|| self.public_reader_scope(&ctx, f.app, focus::reader::Layer::Menu)).flatten();
             focus::reader::begin_layer(&ctx, speech_menu_scope);
             // Use the aperture reserved for the painted ROOT bars, not a
             // second header calculation on the already shortened drawer rect.
             let chrome_body = steam_ui::chrome::root_launcher_geometry_scale(&ctx).map(|_| view);
-            if launch_menu_input.blocks_activation() {
+            if launch_menu_input.blocks_activation() || root_drawer_fenced {
                 ui.scope(|ui| {
                     disable_top_level_ui(ui);
                     menu::show_with_picture_scale(self, ui, &mut f, drawer_screen, picture_scale, chrome_body);
@@ -10206,7 +10281,7 @@ impl BigPicture {
             }
         }
         if !modal_covers_drawers && self.quick_access.is_some() {
-            let speech_qam_scope = (!speech_sensitive_at_start && !launch_menu_input.blocks_activation())
+            let speech_qam_scope = (!speech_sensitive_at_start && !launch_menu_input.blocks_activation() && !root_drawer_fenced)
                 .then(|| self.public_reader_scope(&ctx, f.app, focus::reader::Layer::Qam)).flatten();
             focus::reader::begin_layer(&ctx, speech_qam_scope);
             // Once per process on the first native launcher QAM admission.
@@ -10239,7 +10314,7 @@ impl BigPicture {
                 picture_scale,
                 auto_view: root_view_scale.committed.is_some_and(|view| view.is_auto()),
             };
-            if launch_menu_input.blocks_activation() {
+            if launch_menu_input.blocks_activation() || root_drawer_fenced {
                 ui.scope(|ui| {
                     disable_top_level_ui(ui);
                     quick_access::show(self, ui, &mut f, drawer_screen, launcher_qam);
@@ -10542,7 +10617,7 @@ impl BigPicture {
         } else {
             self.osk.sync_owned_asset_view(None);
             let mut hint_ui = ui.new_child(egui::UiBuilder::new().max_rect(screen));
-            if top_input.pointer || private_beta_fenced || chat_pointer_fenced {
+            if top_input.pointer || root_return_fenced || private_beta_fenced || chat_pointer_fenced {
                 disable_top_level_ui(&mut hint_ui);
                 if private_beta_fenced { self.pointer_hint = None; }
             }
@@ -10586,6 +10661,19 @@ impl BigPicture {
         }
         if private_beta_fenced || chat_pointer_fenced || Self::chat_back_frame(&ctx) {
             self.pointer_hint = None;
+        }
+        // Draw-time chrome/menu navigation can retire the owner after the
+        // input dispatch above. A discarded/repeated pass must not reuse that
+        // prior surface's edge or carry its footer into the next frame.
+        if root_nav_eligible && ((self.page_focus_epoch != input_page_epoch
+                && (top_level_route(&page) || top_level_route(&self.page())))
+            || self.root_drawer_owner() != root_drawer_before)
+        {
+            self.root_return_frame = Some(root_frame);
+            let _ = self.top_level_input.observe(root_frame, true, top_pointer, top_confirm_keys);
+            retire_root_return_events(&ctx);
+            self.pointer_hint = None;
+            ctx.request_repaint();
         }
         if top_block_body && self.pointer_hint.is_some_and(top_level_activation) {
             // Footer/body synthesized activation is also a stale edge. Never
@@ -11479,6 +11567,10 @@ fn capture_top_level_paint<'a>(
 #[derive(Clone,Copy,PartialEq)]
 struct TopLevelScope {
     owner: (SteamId,bool),
+    login_epoch: u64,
+    text_pct: u8,
+    viewport: egui::ViewportId,
+    boundary: steam_ui::content_transition::TabMotionBoundary,
     pane: Rect,
     pixels_per_point: f32,
     layer: egui::LayerId,
@@ -11549,6 +11641,37 @@ impl TopLevelInputFence {
     }
 }
 
+// The opening/Back edge is routed through the same existing owner. Only
+// its stale suffix and logical re-pass are retired, not a fresh next-frame B.
+fn isolate_root_return_batch(
+    presses: &mut Vec<(Press, bool)>, eligible: bool, replay: bool,
+    drawer: bool, top_route: bool, start_is_page: bool,
+) -> bool {
+    if replay { presses.clear(); return false; }
+    if !eligible { return false; }
+    let edge = presses.iter().copied().find(|(p, _)| *p == Press::B && (drawer || top_route))
+        .or_else(|| {
+            if drawer { None } else {
+                presses.iter().copied().find(|(p, _)|
+                    matches!(p, Press::Guide | Press::QuickAccess) || (*p == Press::Start && !start_is_page))
+            }
+        });
+    if let Some(edge) = edge {
+        presses.clear();
+        presses.push(edge);
+        true
+    } else { false }
+}
+
+fn retire_root_return_events(ctx: &egui::Context) {
+    ctx.stop_dragging();
+    ctx.input_mut(|i| {
+        i.events.retain(|e| !matches!(e, egui::Event::PointerButton { .. }
+            | egui::Event::Touch { .. } | egui::Event::Key { .. } | egui::Event::MouseWheel { .. }));
+        i.smooth_scroll_delta = egui::Vec2::ZERO;
+    });
+}
+
 fn top_level_activation(press: Press) -> bool {
     matches!(press, Press::A | Press::X | Press::Y | Press::Lt | Press::Rt
         | Press::Start | Press::ToggleOsk)
@@ -11567,6 +11690,7 @@ struct TopLevelMotion {
     frame: u64,
     // One bounded last *displayed* paint, not a second execution of pages.
     painted: Vec<egui::epaint::ClippedShape>,
+    painted_frame: Option<u64>,
     outgoing: Vec<egui::epaint::ClippedShape>,
     sliding: bool,
 }
@@ -11583,6 +11707,12 @@ impl TopLevelMotion {
             *self=Self{scope,epoch,frame,..Self::default()};
             return;
         }
+        // A new egui pass in the same logical frame proves that its previous
+        // capture was discarded, even if the discard was requested after paint.
+        if self.painted_frame == Some(frame) {
+            self.painted.clear();
+            self.painted_frame = None;
+        }
         self.frame=frame;
         if self.epoch!=epoch {
             self.epoch=epoch;
@@ -11596,6 +11726,82 @@ impl TopLevelMotion {
             self.outgoing.clear();
         }
     }
+}
+
+#[test]
+fn w52_top_return_batch_retires_same_frame_suffix_and_keeps_fresh_back() {
+    let mut batch = vec![(Press::A, false), (Press::Guide, false), (Press::QuickAccess, false),
+        (Press::Move(Dir::Right), false)];
+    assert!(isolate_root_return_batch(&mut batch, true, false, false, true, true));
+    assert_eq!(batch, [(Press::Guide, false)]);
+    let mut batch = vec![(Press::A, false), (Press::B, true), (Press::B, false), (Press::QuickAccess, false)];
+    assert!(isolate_root_return_batch(&mut batch, true, false, true, true, false));
+    assert_eq!(batch, [(Press::B, true)]);
+    batch.extend([(Press::B, false), (Press::A, false)]);
+    assert!(!isolate_root_return_batch(&mut batch, true, true, false, true, true));
+    assert!(batch.is_empty(), "late same-frame pass cannot pop the restored page");
+    batch.push((Press::B, false));
+    assert!(isolate_root_return_batch(&mut batch, true, false, false, true, true));
+    assert_eq!(batch, [(Press::B, false)]);
+    let mut batch = vec![(Press::Start, false), (Press::A, false)];
+    let original = batch.clone();
+    assert!(!isolate_root_return_batch(&mut batch, true, false, false, true, true));
+    assert_eq!(batch, original, "page's real Options action is not Guide");
+    assert!(!isolate_root_return_batch(&mut batch, false, false, false, true, false));
+    assert_eq!(batch, original, "higher owner retains its own batch");
+}
+
+#[test]
+fn w52_top_return_home_back_restores_memory_without_changing_explicit_home_reset() {
+    let mut bp = BigPicture::default();
+    bp.skin.set_skin(steam_skin_switch::ActiveSkin::SteamGameMode);
+    bp.switch_tab(Tab::Library, 1.0, true);
+    let key = Page::Tab(Tab::Home).key();
+    let saved = Id::new("w52-home-restored-row");
+    bp.memory.insert(key.clone(), saved);
+    let scroll_key = format!("{key}/page");
+    let mut scroll = Scroller::default();
+    scroll.pos = 211.0; scroll.target = 228.0;
+    bp.scroll.insert(scroll_key.clone(), scroll);
+    bp.back(2.0);
+    assert_eq!(bp.page(), Page::Tab(Tab::Home));
+    assert_eq!(bp.focus.current, Some(saved));
+    assert_eq!(bp.scroll.get(&scroll_key).map(|sc| (sc.pos, sc.target)), Some((211.0, 228.0)));
+    bp.switch_tab(Tab::Library, 3.0, true);
+    bp.switch_tab(Tab::Home, 4.0, true);
+    assert!(!bp.scroll.contains_key(&scroll_key), "explicit Home retains its established reset");
+}
+
+#[test]
+fn w52_top_return_retargets_only_presented_ink_in_exact_login_and_text_scope() {
+    let ctx = egui::Context::default();
+    let pane = Rect::from_min_size(pos2(0.0, 0.0), vec2(100.0, 100.0));
+    let scope = TopLevelScope {
+        owner: (1, true), login_epoch: 1, text_pct: 100, viewport: egui::ViewportId::ROOT,
+        boundary: steam_ui::content_transition::tab_motion_boundary(&ctx).0,
+        pane, pixels_per_point: 1.0, layer: egui::LayerId::new(egui::Order::Middle, Id::new("w52-top-return")),
+    };
+    let ink = || vec![egui::epaint::ClippedShape::new(pane, egui::Shape::rect_filled(pane, 0.0, Color32::WHITE))];
+    let mut motion = TopLevelMotion::default();
+    motion.observe(Some(scope), 1, 10, 1.0);
+    motion.painted = ink();
+    motion.painted_frame = Some(10);
+    motion.observe(Some(scope), 2, 10, 0.0);
+    assert!(!motion.sliding && motion.outgoing.is_empty(), "discarded same-frame source is not presented");
+    motion.painted = ink();
+    motion.painted_frame = Some(10);
+    motion.observe(Some(scope), 3, 11, 0.0);
+    assert!(motion.sliding && motion.outgoing.len() == 1, "previous presented source remains valid");
+    motion.painted = ink();
+    motion.painted_frame = Some(11);
+    let scaled = TopLevelScope { text_pct: 150, ..scope };
+    motion.observe(Some(scaled), 4, 12, 0.0);
+    assert!(!motion.sliding && motion.outgoing.is_empty() && motion.painted.is_empty());
+    motion.painted = ink();
+    motion.painted_frame = Some(12);
+    let relogged = TopLevelScope { login_epoch: 2, ..scaled };
+    motion.observe(Some(relogged), 5, 13, 0.0);
+    assert!(!motion.sliding && motion.outgoing.is_empty() && motion.painted.is_empty());
 }
 
 #[test]
@@ -11719,7 +11925,7 @@ fn w113_top_level_mt01_pose_scope_and_terminal_repaint_gate() {
     assert!(!top_level_route(&Page::Settings));
     assert!(!top_level_route(&Page::Search));
     let pane=Rect::from_min_size(pos2(0.0,0.0),vec2(100.0,100.0));
-    let scope=TopLevelScope{owner:(1,true),pane,pixels_per_point:1.0,layer:egui::LayerId::new(egui::Order::Middle,Id::new("top-test"))};
+    let scope=TopLevelScope{owner:(1,true),login_epoch:1,text_pct:100,viewport:egui::ViewportId::ROOT,boundary:Default::default(),pane,pixels_per_point:1.0,layer:egui::LayerId::new(egui::Order::Middle,Id::new("top-test"))};
     let capture=||vec![egui::epaint::ClippedShape::new(pane,egui::Shape::rect_filled(pane,0.0,Color32::WHITE))];
     let mut motion=TopLevelMotion::default();
     motion.observe(Some(scope),1,1,1.0);
@@ -11749,8 +11955,8 @@ fn w113_top_level_mt01_pose_scope_and_terminal_repaint_gate() {
 fn w120_top_level_mt01_hidden_enter_does_not_evict_visible_outgoing_on_retarget() {
     let pane = Rect::from_min_size(pos2(0.0, 0.0), vec2(100.0, 100.0));
     let scope = TopLevelScope {
-        owner: (1, true),
-        pane,
+        owner: (1, true), login_epoch: 1, text_pct: 100, viewport: egui::ViewportId::ROOT,
+        boundary: Default::default(), pane,
         pixels_per_point: 1.0,
         layer: egui::LayerId::new(egui::Order::Middle, Id::new("mt01-busy-page")),
     };
