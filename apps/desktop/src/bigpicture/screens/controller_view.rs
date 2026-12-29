@@ -91,6 +91,7 @@ enum ReadState {
     Checking,
     Missing,
     Failed,
+    Preview,
     Ready,
 }
 
@@ -100,6 +101,7 @@ impl ReadState {
             Self::Checking => Some(i18n::t!("Checking layout")),
             Self::Missing => Some(i18n::t!("No source layout")),
             Self::Failed => Some(i18n::t!("Source layout unavailable")),
+            Self::Preview => None, // body explicitly labels the local parsed preview
             Self::Ready => None,
         }
     }
@@ -107,6 +109,7 @@ impl ReadState {
 
 struct ReadPayload {
     document: Result<Option<LayoutDocument>, ()>,
+    local_preview: Option<LayoutDocument>,
     template: Option<GameControllerLayout>,
     cfg: Option<ViewConfig>,
 }
@@ -178,7 +181,7 @@ impl ViewState {
         let payload = match flight.result.try_recv() {
             Ok(payload) => payload,
             Err(mpsc::TryRecvError::Empty) => return None,
-            Err(mpsc::TryRecvError::Disconnected) => ReadPayload { document: Err(()), template: None, cfg: None },
+            Err(mpsc::TryRecvError::Disconnected) => ReadPayload { document: Err(()), local_preview: None, template: None, cfg: None },
         };
         let flight = self.flight.take().expect("one outstanding view read");
         (!flight.retired.load(Ordering::Acquire)).then_some((flight.key, payload))
@@ -248,8 +251,7 @@ pub(super) fn remember_saved_configuration(
 pub(super) fn remember_parsed_document(
     bp: &mut BigPicture, origin: &ViewOrigin, choice: &BindingChoice, doc: &LayoutDocument,
 ) {
-    use client::{BindingChoice::*, TemplateChoice};
-    if matches!(choice, Custom(_) | Community(_) | LocalFile(_) | Template(TemplateChoice::Installed(_))) {
+    if view_only::explicit_preview_choice(choice) {
         bp.settings.layout_view.evidence(origin, choice).document = Some(doc.clone());
     }
 }
@@ -444,9 +446,10 @@ pub(in crate::bigpicture) fn capture(
             // A in the same normalized batch must not activate a newly
             // selected mapping or the parent editor.
             presses.clear();
-        } else if f6 || f7 {
-            // A physical surface-selection edge (including conflicting or
-            // already selected keys) cannot leak a simultaneous A.
+        } else if f6 || f7 || lb != rb {
+            // Even a no-op single shoulder at a selected surface boundary is
+            // a navigation edge, not permission to activate Back or another
+            // focused row. Existing opposite-pair handling stays unchanged.
             presses.clear();
         } else {
             let left = presses.iter().any(|(press, _)| *press == Press::Move(Dir::Left));
@@ -516,6 +519,15 @@ fn read_revision_current(origin: &ViewOrigin, choice: &BindingChoice) -> bool {
         && client::preferences_revision() == origin.preference_revision
 }
 
+fn may_read_local_preview(origin: &ViewOrigin, choice: &BindingChoice) -> bool {
+    // Never turn an online scoped reader failure into a fallback. Only a
+    // still-identified offline current UI visit may inspect its explicitly
+    // saved local/file-backed choice, with no authenticated cache or network.
+    !origin.online && origin.actor_login == 0 && origin.ui_login != 0
+        && origin.visit.owner != 0 && model::account_id(origin.visit.owner) != 0
+        && origin.visit.game != 0 && view_only::explicit_preview_choice(choice)
+}
+
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn spawn_read(key: ReadKey, wake: Context) -> Option<ReadFlight> {
     let task = key.clone();
@@ -532,14 +544,19 @@ fn spawn_read(key: ReadKey, wake: Context) -> Option<ReadFlight> {
             // This reader distinguishes absence from failure and is read-only.
             // Offline/unknown actor login cannot consume authenticated
             // inspection evidence; do not fall back to the lossy old reader.
-            let document = if origin.actor_login == 0 || !origin.online {
-                Err(())
-            } else {
+            let (document, local_preview) = if origin.actor_login != 0 && origin.online {
                 let install = origin.install.as_ref().map_or(std::path::Path::new(""), |selected| selected.path.as_path());
-                client::ActionSetSummary::selected_display_scoped(
+                (client::ActionSetSummary::selected_display_scoped(
                     &task.choice, &origin.root, origin.visit.owner, origin.actor_login, origin.visit.game, install,
-                ).map(|display| display.map(|(doc, _, _)| doc)).map_err(|_| ())
-            };
+                ).map(|display| display.map(|(doc, _, _)| doc)).map_err(|_| ()), None)
+            } else if may_read_local_preview(origin, &task.choice) {
+                // Existing direct explicit-local reader never uses a
+                // Workshop/Auto selection or authenticated inspection cache.
+                // Its Option cannot distinguish unreadable from absent, so
+                // None remains Failed, never an invented Missing receipt.
+                (Err(()), client::binding_document(&task.choice, &origin.root,
+                    model::account_id(origin.visit.owner), origin.visit.game))
+            } else { (Err(()), None) };
             if cancel.load(Ordering::Acquire) || !read_revision_current(origin, &task.choice) {
                 return None;
             }
@@ -560,8 +577,8 @@ fn spawn_read(key: ReadKey, wake: Context) -> Option<ReadFlight> {
             if cancel.load(Ordering::Acquire) || !read_revision_current(origin, &task.choice) {
                 return None;
             }
-            Some(ReadPayload { document, template, cfg })
-        })).unwrap_or(Some(ReadPayload { document: Err(()), template: None, cfg: None }));
+            Some(ReadPayload { document, local_preview, template, cfg })
+        })).unwrap_or(Some(ReadPayload { document: Err(()), local_preview: None, template: None, cfg: None }));
         if !cancel.load(Ordering::Acquire) {
             if let Some(payload) = payload {
                 let _ = send.try_send(payload);
@@ -581,21 +598,27 @@ fn publish_read(state: &mut ViewState, key: &ReadKey, payload: ReadPayload, ctx:
     let Some(view) = state.active.as_mut()
         .filter(|view| view.read == Some(ReadState::Checking) && view.read_key() == *key)
     else { return false; };
-    let (status, document) = match payload.document {
-        Ok(Some(doc)) => (ReadState::Ready, Some(doc)),
-        Ok(None) => (ReadState::Missing, None),
-        Err(()) => (ReadState::Failed, None),
+    let local_result = payload.document.is_err();
+    let authenticated = key.origin.online && key.origin.actor_login != 0;
+    let (mut status, document) = match payload.document {
+        Ok(Some(doc)) if authenticated => (ReadState::Ready, Some(doc)),
+        Ok(None) if authenticated => (ReadState::Missing, None),
+        _ => (ReadState::Failed, None),
     };
     let evidence = state.assets.as_ref().filter(|asset| asset.origin == key.origin && asset.choice == key.choice);
+    let local_preview = payload.local_preview.as_ref().filter(|_| local_result
+        && may_read_local_preview(&key.origin, &key.choice));
+    if local_preview.is_some() { status = ReadState::Preview; }
     let Some(snapshot) = ViewLayoutSnapshot::from_resolved_snapshot(
         view.scope, &view.title, &view.choice, document.as_ref(),
-        evidence.and_then(|asset| asset.document.as_ref()),
+        local_preview.or_else(|| evidence.and_then(|asset| asset.document.as_ref())),
         payload.template.as_ref(), payload.cfg.as_ref(),
         i18n::language().code(),
     ) else { view.read = Some(ReadState::Failed); return false; };
+    let same_group = view.snapshot.same_selected_group(&snapshot,view.selection);
     view.snapshot = snapshot;
     view.read = Some(status);
-    if view.selection.group >= view.snapshot.group_count(view.selection) {
+    if !same_group || view.selection.group >= view.snapshot.group_count(view.selection) {
         view.selection.group = 0;
     }
     // A newly laid out page cannot consume a pointer/A release registered
@@ -608,16 +631,25 @@ fn publish_read(state: &mut ViewState, key: &ReadKey, payload: ReadPayload, ctx:
 fn update_read(bp: &mut BigPicture, ctx: &Context) {
     if !owner_is_foreground(bp) || !handoff::focused(ctx) { return; }
     let state = &mut bp.settings.layout_view;
+    let mut reveal_new_group = false;
     // Consume a ready result before declaring timeout (e.g. a backgrounded
     // page may not have painted at the instant the worker finished).
     if let Some((key, payload)) = state.take_read() {
+        let previous=state.active.as_ref().map(|view|(view.snapshot.clone(),view.selection));
         if read_revision_current(&key.origin, &key.choice) && publish_read(state, &key, payload, ctx) {
             if let Some(view) = state.active.as_ref() {
-                if bp.focus.current.is_some_and(|id| id == view.scope.group_button(false) || id == view.scope.group_button(true))
-                    && view.snapshot.group_count(view.selection) <= 1
-                {
-                    bp.focus.current = Some(view.scope.surface_id(view.selection.surface));
-                    bp.focus.by_pointer = false;
+                reveal_new_group=previous.as_ref().is_some_and(|(snapshot, selection)|
+                    *selection!=view.selection || !snapshot.same_selected_group(&view.snapshot,*selection));
+                let focus = bp.focus.current;
+                let stable = focus==Some(view.scope.back_id())
+                    || focus==Some(view.scope.surface_id(ViewSurface::Gamepad))
+                    || focus==Some(view.scope.surface_id(ViewSurface::Desktop));
+                let retired_group_button=focus.is_some_and(|id|id==view.scope.group_button(false)
+                    || id==view.scope.group_button(true)) && view.snapshot.group_count(view.selection)<=1;
+                if (reveal_new_group && !stable) || retired_group_button {
+                    bp.focus.take_press();
+                    bp.focus.current=Some(view.scope.surface_id(view.selection.surface));
+                    bp.focus.by_pointer=false;
                 }
             }
             ctx.request_repaint();
@@ -639,6 +671,14 @@ fn update_read(bp: &mut BigPicture, ctx: &Context) {
     }
     if state.flight.is_some() && state.active.as_ref().is_some_and(|view| view.read == Some(ReadState::Checking)) {
         ctx.request_repaint_after(Duration::from_millis(100));
+    }
+    // Only a replaced selected group's geometry retires its internal scroll;
+    // identical readback and metadata-only changes retain it. B still
+    // restores the original parent scroll saved at begin().
+    if reveal_new_group {
+        let scroll=bp.scroller("page");
+        scroll.pos=0.0;
+        scroll.target=0.0;
     }
 }
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -1038,7 +1078,97 @@ mod tests {
     }
 
     fn synthetic_payload(document: Result<Option<LayoutDocument>, ()>) -> ReadPayload {
-        ReadPayload { document, template: None, cfg: None }
+        ReadPayload { document, local_preview: None, template: None, cfg: None }
+    }
+
+    #[test]
+    fn w50_view_offline_explicit_local_preview_is_scoped_and_never_resolved() {
+        let ctx=Context::default();
+        let (mut bp,mut origin)=virtual_host(&ctx,ActiveSkin::SteamGameMode);
+        origin.online=false;
+        origin.actor_login=0;
+        let choice=BindingChoice::LocalFile(PathBuf::from("synthetic-no-read.vdf"));
+        assert!(may_read_local_preview(&origin,&choice));
+        assert!(!may_read_local_preview(&origin,&BindingChoice::Auto));
+        assert!(!may_read_local_preview(&origin,&BindingChoice::Workshop(77)));
+        let mut online=origin.clone();online.online=true;online.actor_login=9;
+        assert!(!may_read_local_preview(&online,&choice));
+        let mut no_login=origin.clone();no_login.ui_login=0;
+        assert!(!may_read_local_preview(&no_login,&choice));
+
+        let raw=r#""controller_mappings" {
+            "controller_type" "controller_xboxone"
+            "group" { "id" "1" "mode" "four_buttons" "inputs" {
+                "button_a" { "activators" { "press" { "bindings" { "binding" "key_press VK_20" } } } }
+            } }
+            "group" { "id" "2" "mode" "four_buttons" "inputs" {
+                "button_b" { "activators" { "press" { "bindings" { "binding" "game_action second second_command" } } } }
+            } }
+            "preset" { "name" "first" "group_source_bindings" { "1" "button_diamond active" } }
+            "preset" { "name" "second" "group_source_bindings" { "2" "button_diamond active" } }
+        }"#;
+        let doc=LayoutDocument::parse(raw).unwrap();
+        let original=doc.write();
+        let mut start=ctx.run_ui(fixture_input(vec![]),|ui|{
+            assert!(begin(&mut bp,ui.ctx(),origin.clone(),&choice,"Fixture",None));
+            bp.settings.layout_view.active.as_mut().unwrap().read=Some(ReadState::Checking);
+        });
+        start.textures_delta.clear();
+        let key=bp.settings.layout_view.active.as_ref().unwrap().read_key();
+        let mut stale=key.clone();stale.origin.preference_revision+=1;
+        let payload=||ReadPayload{document:Err(()),local_preview:Some(doc.clone()),template:None,cfg:None};
+        let mut ready=ctx.run_ui(fixture_input(vec![]),|ui|{
+            assert!(!publish_read(&mut bp.settings.layout_view,&stale,payload(),ui.ctx()));
+            assert!(publish_read(&mut bp.settings.layout_view,&key,payload(),ui.ctx()));
+            let view=bp.settings.layout_view.active.as_ref().unwrap();
+            assert_eq!(view.read,Some(ReadState::Preview));
+            assert_eq!(view.snapshot.group_count(view.selection),2);
+            assert_eq!(view.snapshot.group_count(ViewSelection{surface:ViewSurface::Desktop,group:0}),0);
+        });
+        ready.textures_delta.clear();
+        let mut group=ctx.run_ui(fixture_input(vec![]),|ui|{
+            let mut batch=vec![(Press::Rb,false),(Press::A,false)];
+            assert!(capture(&mut bp,ui.ctx(),&mut batch,true) && batch.is_empty());
+            let view=bp.settings.layout_view.active.as_ref().unwrap();
+            assert_eq!(view.selection.group,1);
+            assert_eq!(bp.focus.current,Some(view.scope.group_button(true)));
+        });
+        group.textures_delta.clear();
+        // Explicit group/source replacement with a different real command
+        // at that reused index must retire the selected group to the first.
+        let changed=LayoutDocument::parse(&raw.replace("second_command","different_current")).unwrap();
+        let mut replaced=ctx.run_ui(fixture_input(vec![]),|ui|{
+            bp.settings.layout_view.active.as_mut().unwrap().read=Some(ReadState::Checking);
+            assert!(publish_read(&mut bp.settings.layout_view,&key,ReadPayload{
+                document:Err(()),local_preview:Some(changed.clone()),template:None,cfg:None,
+            },ui.ctx()));
+            assert_eq!(bp.settings.layout_view.active.as_ref().unwrap().selection.group,0);
+            bp.settings.layout_view.active.as_mut().unwrap().read=Some(ReadState::Checking);
+            assert!(publish_read(&mut bp.settings.layout_view,&key,synthetic_payload(Ok(Some(doc.clone()))),ui.ctx()));
+            assert_eq!(bp.settings.layout_view.active.as_ref().unwrap().read,Some(ReadState::Failed));
+            assert_eq!(bp.settings.layout_view.active.as_ref().unwrap().snapshot.group_count(ViewSelection::default()),0);
+        });
+        replaced.textures_delta.clear();
+        // A no-op RB on current Gamepad is still owned here and cannot
+        // activate the focused Back button with the simultaneous A.
+        let mut boundary=ctx.run_ui(fixture_input(vec![]),|ui|{
+            let scope=bp.settings.layout_view.active.as_ref().unwrap().scope;
+            bp.focus.current=Some(scope.back_id());
+            let mut batch=vec![(Press::Rb,false),(Press::A,false)];
+            assert!(capture(&mut bp,ui.ctx(),&mut batch,true) && batch.is_empty());
+            assert!(is_open(&bp));
+        });
+        boundary.textures_delta.clear();
+        let mut back=ctx.run_ui(fixture_input(vec![]),|ui|{
+            let mut batch=vec![(Press::A,false),(Press::Rb,false),(Press::B,false)];
+            assert!(capture(&mut bp,ui.ctx(),&mut batch,true) && batch.is_empty());
+            assert!(!is_open(&bp));
+            assert_eq!(bp.focus.current,Some(opener_id(42)));
+            let scroll=bp.scroller("page");
+            assert_eq!((scroll.pos,scroll.target),(28.0,40.0));
+        });
+        back.textures_delta.clear();
+        assert_eq!(doc.write(),original);
     }
 
     #[test]
@@ -1103,7 +1233,7 @@ mod tests {
         let expected = ViewLayoutSnapshot::from_resolved_snapshot(before.scope, &before.title, &choice,
             Some(&fresh), None, Some(&template), Some(&cfg), i18n::language().code()).unwrap();
         assert!(publish_read(state, &current, ReadPayload {
-            document: Ok(Some(fresh)), template: Some(template), cfg: Some(cfg),
+            document: Ok(Some(fresh)), local_preview: None, template: Some(template), cfg: Some(cfg),
         }, &ctx));
         let view = state.active.as_ref().unwrap();
         assert_eq!(view.snapshot, expected);

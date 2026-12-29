@@ -66,6 +66,10 @@ pub(super) struct ViewLayoutSnapshot {
     // Display provenance only for the authenticated resolved document; a
     // preview cache or a selected option alone cannot attest its source name.
     resolved_identity: Option<String>,
+    // Actual parsed saved explicit source only. Never a resolved/runtime
+    // receipt, and never a Desktop or Auto/Workshop substitution.
+    preview_document: Option<DocumentView>,
+    preview_identity: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -244,6 +248,12 @@ impl DocumentView {
     }
 }
 
+/// Same exact file-backed choices whose saved editor preview is eligible.
+pub(super) fn explicit_preview_choice(choice: &BindingChoice) -> bool {
+    use client::{BindingChoice::*, TemplateChoice};
+    matches!(choice, Custom(_) | Community(_) | LocalFile(_) | Template(TemplateChoice::Installed(_)))
+}
+
 impl ViewLayoutSnapshot {
     /// Capture the game's existing Aurora template, Steam Input choice and
     /// game-controller settings separately. A saved/locally readable layout
@@ -290,8 +300,17 @@ impl ViewLayoutSnapshot {
                 .map_or_else(|| selected_source.to_owned(),
                     |name| format!("{selected_source} · {name}"))
         });
+        let preview_source = preview_document.filter(|_| resolved_document.is_none()
+            && explicit_preview_choice(saved_choice));
+        let preview_projection = preview_source.map(DocumentView::from_document).filter(|preview|
+            preview.gamepad_groups.iter().any(|&idx| preview.groups.get(idx)
+                .is_some_and(|group| !group.bindings.is_empty())));
+        let preview_identity = preview_projection.as_ref().and_then(|_| preview_source)
+            .map(|doc| doc.title().and_then(metadata_caption).map_or_else(
+                || selected_source.to_owned(), |name| format!("{selected_source} · {name}")));
         let mut out = Self { key: scope.back_id(), wake: scope.wake, choice: saved_choice.clone(), rows: Vec::new(),
-            details: Vec::new(), document: resolved_document.map(DocumentView::from_document), resolved_identity };
+            details: Vec::new(), document: resolved_document.map(DocumentView::from_document), resolved_identity,
+            preview_document: preview_projection, preview_identity };
         out.section(format!("{} · {}", t!("Local layouts"), t!("Read-only")));
         out.row(if game_title.is_empty() { format!("#{id}") } else { format!("#{id} · {game_title}") });
 
@@ -363,7 +382,10 @@ impl ViewLayoutSnapshot {
             }
         }
 
-        if resolved_document.is_none() && local_doc.is_some() {
+        if resolved_document.is_none() && local_doc.is_some() && out.preview_document.is_none() {
+            // Unprojectable/legacy preview stays an explicitly labeled text
+            // fallback. A real selectable group uses its own command rows
+            // instead of flattening every other action set beneath it.
             out.details.push(Row { section: true, text: t!("Preview").into() });
             out.details.extend(out.rows[document_start..].iter().cloned());
         }
@@ -414,8 +436,21 @@ impl ViewLayoutSnapshot {
         self.key == current.back_id() && self.wake == current.wake && &self.choice == choice
     }
 
+    fn displayed_document(&self, selection: ViewSelection) -> Option<&DocumentView> {
+        self.document.as_ref().or_else(|| {
+            (selection.surface == ViewSurface::Gamepad).then_some(self.preview_document.as_ref()).flatten()
+        })
+    }
+
     pub(super) fn group_count(&self, selection: ViewSelection) -> usize {
-        self.document.as_ref().map_or(0, |doc| doc.group_count(selection.surface))
+        self.displayed_document(selection).map_or(0, |doc| doc.group_count(selection.surface))
+    }
+
+    pub(super) fn same_selected_group(&self, other: &Self, selection: ViewSelection) -> bool {
+        // Equality of the actual title/bindings/layer, not just a reused
+        // index. An asynchronous read may replace the preset list.
+        self.displayed_document(selection).and_then(|doc| doc.group(selection))
+            == other.displayed_document(selection).and_then(|doc| doc.group(selection))
     }
 
     pub(super) fn shoulder_target(&self, selection: ViewSelection, delta: isize) -> ViewSelection {
@@ -863,9 +898,15 @@ pub(super) fn draw_selected(
         }
     }
     y += pill_h+gap;
-    let doc = snapshot.document.as_ref();
+    let doc = snapshot.displayed_document(selection);
     let group = doc.and_then(|doc| doc.group(selection));
-    let status = if group.is_some() {
+    let preview = snapshot.document.is_none() && group.is_some();
+    let status = if preview {
+        let status = format!("{} · {} · {}", t!("Read-only"), t!("Preview"), super::layout_unresolved());
+        if let Some(identity)=snapshot.preview_identity.as_ref() {
+            format!("{status}\n{identity}")
+        } else { status }
+    } else if group.is_some() {
         let status = format!("{} · {}",t!("Read-only"),t!("Saved layout. Runtime bindings not verified."));
         if let Some(identity)=snapshot.resolved_identity.as_ref() {
             format!("{status}\n{identity}")
@@ -915,9 +956,16 @@ pub(super) fn draw_selected(
             let unknown = DocumentGroup { title: t!("Unknown").into(), is_layer: None, bindings: Vec::new() };
             paint_document_diagram(ui,diagram,s,SummaryDeviceKind::Xbox,&unknown)
         }
-        // No verified mapping/device: preserve the reference handheld key
-        // positions but show Unknown, never invent its actual hardware or
-        // borrow the game's bindings for Desktop.
+        // Valid bindings but no recognized device family: show the actual
+        // ordered command rows below, not an invented hardware silhouette
+        // whose Unknown callouts would contradict those real commands.
+        None if group.is_some() => {
+            let text = format!("{} · {}", t!("Controller"), t!("Unknown"));
+            paint::wrapped(p,pos2(left,y),&text,w::font(16.0*s),
+                SpPalette::GREYNEUTRAL_12,width,usize::MAX).bottom()
+        }
+        // No verified mapping/device: retain the reference handheld Unknown
+        // outline, never borrow Gamepad bindings for Desktop.
         _ => paint_handheld_diagram(ui,diagram,s,None),
     } + gap;
     let mut selected_rows: Vec<Row> = Vec::new();
@@ -1112,6 +1160,56 @@ mod tests {
         let unknown_view = DocumentView::from_document(&unknown);
         assert_eq!(unknown_view.kind, None);
         assert_eq!(unknown_view.groups, mapping.groups);
+    }
+
+    #[test]
+    fn w50_explicit_parsed_preview_shows_only_actual_selected_gamepad_group() {
+        let mut doc = LayoutDocument::parse(W26_LAYOUT).unwrap();
+        doc.set_title("Actual local preview fixture");
+        let original = doc.write();
+        let choice = BindingChoice::LocalFile(std::path::PathBuf::from("synthetic-not-read.vdf"));
+        let sheet = ViewLayoutSnapshot::from_snapshot(visit(),"Fixture",&choice,Some(&doc),None,None,"en").unwrap();
+        let first = ViewSelection::default();
+        let second = sheet.shoulder_target(first,1);
+        let desktop = ViewSelection { surface:ViewSurface::Desktop,group:0 };
+        assert!(sheet.document.is_none() && sheet.resolved_identity.is_none());
+        assert!(sheet.preview_identity.as_ref().unwrap().contains("Actual local preview fixture"));
+        assert_eq!(sheet.group_count(first),2);
+        assert_eq!(sheet.group_count(desktop),0);
+        assert_eq!(sheet.shoulder_target(second,-1),first);
+        assert_eq!(sheet.displayed_document(first).unwrap().group(first).unwrap().bindings[0].control,Some(Control::A));
+        assert_eq!(sheet.displayed_document(second).unwrap().group(second).unwrap().bindings[0].control,Some(Control::B));
+        assert!(!sheet.same_selected_group(&ViewLayoutSnapshot::from_snapshot(visit(),"Fixture",&choice,
+            Some(&LayoutDocument::automatic()),None,None,"en").unwrap(),second));
+
+        let screen = Rect::from_min_size(pos2(0.0,0.0),vec2(1000.0,720.0));
+        let ctx=egui::Context::default();
+        let mut focus=Focus::default();
+        for (selection,want,not_want) in [
+            (first,"First group","different_action"),
+            (second,"different_action","First group"),
+            (desktop,super::super::layout_unresolved(),"different_action"),
+        ] {
+            let mut output=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+                focus.begin(ui,None,false);
+                let (_,intent)=draw_selected(ui,&mut focus,16.0,0.0,960.0,1.25,visit(),&sheet,&choice,selection,false,true);
+                assert_eq!(intent,None);
+            });
+            output.textures_delta.clear();
+            let painted=|label:&str|output.shapes.iter().any(|shape|matches!(&shape.shape,
+                egui::Shape::Text(text) if text.galley.text().contains(label)));
+            assert!(painted(want));
+            assert!(!painted(not_want));
+            assert!(!painted(t!("Saved layout. Runtime bindings not verified.")));
+            assert_eq!(painted("Actual local preview fixture"),selection.surface==ViewSurface::Gamepad);
+            assert_eq!(painted(t!("Preview")),selection.surface==ViewSurface::Gamepad);
+        }
+        for disallowed in [BindingChoice::Auto,BindingChoice::Workshop(77)] {
+            let unknown=ViewLayoutSnapshot::from_snapshot(visit(),"Fixture",&disallowed,Some(&doc),None,None,"en").unwrap();
+            assert_eq!(unknown.group_count(first),0);
+            assert!(unknown.preview_document.is_none() && unknown.preview_identity.is_none());
+        }
+        assert_eq!(doc.write(),original);
     }
 
     #[test]
