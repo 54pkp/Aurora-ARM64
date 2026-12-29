@@ -23948,7 +23948,9 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
         }
     }
     let pad = 22.0 * s;
-    let wrap = (area.width() * 0.68).max(200.0 * s);
+    // At large UI scale a narrow transcript must still contain its bubble,
+    // including the actual text inset. Keep normal-width layout unchanged.
+    let wrap = chat_history::transcript_wrap_width(area.width(), pad, s);
     let sticker_wrap = wrap.min((area.width() - 2.0 * pad - 36.0 * s).max(1.0));
     let wrap_tenths = (wrap * 10.0).round() as i32;
     let font_tenths = (22.0 * s * 10.0).round() as i32;
@@ -24037,8 +24039,12 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
     let wheel = if ui.rect_contains_pointer(area) { ui.input(|i| i.smooth_scroll_delta.y) } else { 0.0 };
     let nudge = std::mem::take(&mut bp.chat_nudge);
     let mut follow = bp.chat_follow;
+    let motion = {
+        let sc = bp.scroller(&key);
+        (sc.target - sc.pos).abs() > 0.5
+    };
     let prepend = chat_history::restore_prepend(bp, ui, f, target, area,
-        follow || wheel != 0.0 || nudge != 0.0);
+        follow || wheel != 0.0 || nudge != 0.0 || motion);
     let sc = bp.scroller(&key);
     if let Some(offset) = prepend {
         sc.pos = offset;
@@ -24055,18 +24061,22 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
     }
     if follow {
         sc.target = max;
+        // A truly new conversation starts on its own tail, not a previously
+        // retained position. Same-visit unavailable recovery can mark follow
+        // false in header and therefore retains the old reader.
+        if opened { sc.pos = max; }
     }
     sc.clamp(total, view_h);
-    // Back at the bottom: new messages keep it there again.
-    if sc.target >= max - 1.0 {
-        follow = true;
-    }
+    // A short or replaced transcript can clamp an older reader to its
+    // temporary bottom. Only explicit input toward the tail re-arms follow.
+    let toward_tail = !messages.is_empty() && -wheel + nudge * 180.0 * s > 0.0;
+    follow = chat_history::follow_after_scroll(follow, toward_tail, sc.target, max);
     sc.step(ui);
     let pos = sc.pos;
     let edges = (sc.target <= 0.5, sc.target >= max - 0.5);
     bp.chat_follow = follow;
     bp.chat_edges = edges;
-    chat_history::record_prepend(bp, ui, f, target, area, pos, follow && max > 1.0);
+    chat_history::record_prepend(bp, ui, f, target, area, pos, follow, max > 1.0);
     // The scroll target may reach the bottom before the animated viewport does.
     let visible = connected && !f.app.demo && ui.opacity() >= 0.99 && edges.1 && bp.chat_visible(target, ui.ctx())
         && f.app.state.phase == client::state::Phase::LoggedIn;

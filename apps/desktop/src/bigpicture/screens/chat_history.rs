@@ -249,6 +249,13 @@ pub(super) fn transcript_rows(
     }).collect()
 }
 
+/// Bubble text width includes its two real body insets and transcript
+/// horizontal padding; normal-width geometry is unchanged.
+pub(super) fn transcript_wrap_width(area_width: f32, pad: f32, scale: f32) -> f32 {
+    (area_width * 0.68).max(200.0 * scale)
+        .min((area_width - 2.0 * pad - 36.0 * scale).max(1.0))
+}
+
 /// Add break opportunities only to the layout, not to the copyable text or URL.
 /// Ordinary prose uses word boundaries. Long unbroken IDs and CJK runs can wrap
 /// at any glyph instead of forcing a bubble wider than its viewport.
@@ -458,6 +465,7 @@ struct History {
     initial: Option<Cursor>,
     older: Option<(Cursor, Instant)>,
     prepend: Option<PrependPosition>,
+    reading: Option<ReadingPosition>,
     interrupted_reading: bool,
 }
 
@@ -480,6 +488,21 @@ struct VisibleAnchor {
 // Keep a small ordered set from the actual old viewport. A deletion or
 // an unconfirmed live echo must not discard the entire scroll position.
 type VisibleAnchors = [Option<VisibleAnchor>; 4];
+
+#[derive(Clone, Copy)]
+struct ReadingPosition {
+    frame: u64,
+    pos: f32,
+    anchors: VisibleAnchors,
+}
+
+// A viewport clamped to a short/replaced history is not a user request to
+// follow its tail. Only an already-following reader or an explicit movement
+// toward the current bottom can restore tail-following.
+pub(super) fn follow_after_scroll(follow: bool, toward_tail: bool, target: f32, max: f32) -> bool {
+    follow || (toward_tail && target.is_finite() && max.is_finite()
+        && max >= 0.0 && target >= max - 1.0)
+}
 
 #[derive(Clone, Copy)]
 enum PrependPosition {
@@ -529,6 +552,15 @@ fn relocated_scroll(
         let offset = row.top - clip.0 - inset;
         offset.is_finite().then_some(offset)
     })
+}
+
+fn relocated_reading(
+    rows: impl Iterator<Item = AnchorRow> + Clone, reading: ReadingPosition, clip: (f32, f32),
+) -> Option<f32> {
+    let offset = relocated_scroll(rows, reading.anchors, clip)?;
+    // Appending below an unchanged reader requires no scroll write. Do not
+    // continuously reset native scroller animation on unchanged geometry.
+    ((offset - reading.pos).abs() > 0.5).then_some(offset)
 }
 
 fn oldest_cursor(group: u64, room: u64, m: &model::GroupMessage) -> Option<Cursor> {
@@ -638,6 +670,24 @@ impl History {
         (frame == ready && !keep_input).then_some(anchors)
     }
 
+    fn remember_reading(&mut self, frame: u64, pos: f32, anchors: VisibleAnchors, following: bool) {
+        self.reading = (!following && pos.is_finite() && anchors.iter().any(Option::is_some))
+            .then_some(ReadingPosition { frame, pos, anchors });
+    }
+
+    fn take_reading(&mut self, frame: u64, keep_input: bool) -> Option<ReadingPosition> {
+        if keep_input {
+            self.reading = None;
+            return None;
+        }
+        // A same-frame second layout pass cannot spend a painted anchor;
+        // a gap must not reuse geometry from a no-longer visible reader.
+        let reading = self.reading?;
+        if reading.frame == frame { return None; }
+        self.reading = None;
+        (reading.frame.checked_add(1) == Some(frame)).then_some(reading)
+    }
+
     fn interrupt(&mut self, scope: Option<super::Id>, was_reading: bool) {
         let interrupted_reading = scope.is_some() && self.scope == scope
             && (self.interrupted_reading || was_reading);
@@ -724,22 +774,49 @@ fn visit_scope(bp: &super::BigPicture, f: &super::Frame, target: super::ChatTarg
     super::Id::unique((scope, bp.page_focus_epoch))
 }
 
-// Use exactly the same visible room sequence that the native transcript lays out.
-// Server order keys survive a prepend; vector indices and rendered text do not.
-fn laid_room_rows<'a>(
-    bp: &'a super::BigPicture, state: &'a client::State, target: super::ChatTarget,
-) -> Option<impl Iterator<Item = AnchorRow> + Clone + 'a> {
-    let super::ChatTarget::Group(group, room) = target else { return None; };
+// The caller has just validated/rebuilt its layout from this exact
+// projection, before any scrolling. Verify the entire row count and actual
+// time/direction correspondence; never zip a shorter or stale layout.
+fn laid_reader_rows(
+    bp: &super::BigPicture, state: &client::State, target: super::ChatTarget,
+) -> Option<Vec<AnchorRow>> {
     let layout = bp.chat_layout_cache.as_ref().filter(|layout| layout.target == target)?;
-    let messages = state.group_messages.get(&(group, room))?;
-    Some(messages.iter().filter(|m| super::chat_invites::visible(m)).zip(layout.laid.iter())
-        .map(move |(m, (top, size, _, _, time))| AnchorRow {
-            key: oldest_cursor(group, room, m)
-                .filter(|&(_, ordinal)| ordinal != 0 && *time == m.time)
-                .map(|id| (id, m.from)),
-            top: *top,
-            height: size.y,
-        }))
+    let mut rows = Vec::with_capacity(layout.laid.len());
+    let mut laid = layout.laid.iter();
+    match target {
+        super::ChatTarget::Group(group, room) => {
+            for m in state.group_messages.get(&(group, room))?.iter()
+                .filter(|m| super::chat_invites::visible(m)) {
+                let (top, size, mine, _, time) = laid.next()?;
+                if *time != m.time || *mine != (m.from == state.steam_id) { return None; }
+                let key = oldest_cursor(group, room, m)
+                    .filter(|&(_, ordinal)| ordinal != 0 && m.from != 0 && m.server_msg.is_none())
+                    .map(|id| (id, m.from));
+                rows.push(AnchorRow { key, top: *top, height: size.y });
+            }
+        }
+        super::ChatTarget::Friend(peer) => {
+            // Friend history has no server ordinal. Only a unique real
+            // (time, sender) is usable. Same-second same-sender twins are
+            // intentionally ambiguous, not resolved by body or array index.
+            for m in state.chats.get(&peer)?.iter() {
+                let (top, size, mine, _, time) = laid.next()?;
+                if *time != m.time || *mine != (m.from == state.steam_id) { return None; }
+                let key = friend_anchor_key(state.steam_id, peer, m.friend, m.from, m.time);
+                rows.push(AnchorRow { key, top: *top, height: size.y });
+            }
+        }
+    }
+    laid.next().is_none().then_some(rows)
+}
+
+fn friend_anchor_key(owner: model::SteamId, peer: model::SteamId, friend: model::SteamId,
+    from: model::SteamId, time: u64) -> Option<RowKey> {
+    if owner == 0 || peer == 0 || friend != peer || from == 0
+        || (from != owner && from != peer) || time == 0 {
+        return None;
+    }
+    Some(((u32::try_from(time).ok()?, 0), from))
 }
 
 fn transcript_clip(ui: &super::Ui, area: egui::Rect) -> Option<(f32, f32)> {
@@ -751,40 +828,55 @@ pub(super) fn restore_prepend(
     bp: &super::BigPicture, ui: &super::Ui, f: &super::Frame, target: super::ChatTarget,
     area: egui::Rect, keep_input: bool,
 ) -> Option<f32> {
-    if f.app.demo || !matches!(target, super::ChatTarget::Group(..)) { return None; }
+    if f.app.demo || !is_signed_in(&f.app.state) { return None; }
     let ctx = ui.ctx();
     let key = history_key(bp, ctx);
     let scope = visit_scope(bp, f, target);
     let frame = ctx.cumulative_frame_nr();
-    let anchor = ctx.data_mut(|d| {
+    let keep_input = keep_input || !bp.chat_visible(target, ctx)
+        || !super::super::handoff::focused(ctx) || ui.opacity() < 0.99;
+    let (prepend, reading) = ctx.data_mut(|d| {
         let mut history = d.get_temp::<History>(key).filter(|h| h.scope == Some(scope))?;
-        let anchor = history.take_prepend(frame, keep_input);
+        let prepend = history.take_prepend(frame, keep_input);
+        let reading = history.take_reading(frame, keep_input);
         d.insert_temp(key, history);
-        anchor
+        Some((prepend, reading))
     })?;
+    if prepend.is_none() && reading.is_none() { return None; }
     let clip = transcript_clip(ui, area)?;
-    relocated_scroll(laid_room_rows(bp, &f.app.state, target)?, anchor, clip)
+    let rows = laid_reader_rows(bp, &f.app.state, target)?;
+    if let Some(anchor) = prepend {
+        return relocated_scroll(rows.into_iter(), anchor, clip);
+    }
+    relocated_reading(rows.into_iter(), reading?, clip)
 }
 
 pub(super) fn record_prepend(
     bp: &super::BigPicture, ui: &super::Ui, f: &super::Frame, target: super::ChatTarget,
-    area: egui::Rect, pos: f32, follow_overflowing_tail: bool,
+    area: egui::Rect, pos: f32, following: bool, overflow: bool,
 ) {
-    if f.app.demo || !matches!(target, super::ChatTarget::Group(..)) { return; }
+    if f.app.demo || !is_signed_in(&f.app.state) { return; }
     let ctx = ui.ctx();
     let key = history_key(bp, ctx);
     let scope = visit_scope(bp, f, target);
     let Some(mut history) = ctx.data(|d| d.get_temp::<History>(key)).filter(|h|
-        h.scope == Some(scope) && matches!(h.prepend, Some(PrependPosition::Waiting(_))))
+        h.scope == Some(scope))
     else { return; };
-    let anchors = if follow_overflowing_tail {
+    if ctx.will_discard() { return; }
+    let visible = bp.chat_visible(target, ctx) && super::super::handoff::focused(ctx)
+        && ui.opacity() >= 0.99;
+    // Existing short-page prepend still captures a head row even when all
+    // messages fit. Ordinary reading anchors, however, never own tail mode.
+    let waiting = matches!(history.prepend, Some(PrependPosition::Waiting(_)));
+    let anchors = if !visible || (following && (overflow || !waiting)) {
         [None; 4]
     } else {
         transcript_clip(ui, area).and_then(|clip|
-            Some(visible_anchors(laid_room_rows(bp, &f.app.state, target)?, pos, clip)))
+            Some(visible_anchors(laid_reader_rows(bp, &f.app.state, target)?.into_iter(), pos, clip)))
             .unwrap_or_default()
     };
     history.remember_prepend(anchors);
+    history.remember_reading(ctx.cumulative_frame_nr(), pos, anchors, following);
     ctx.data_mut(|d| d.insert_temp(key, history));
 }
 
@@ -1081,6 +1173,9 @@ pub(super) fn header(
         .data(|d| d.get_temp::<History>(key))
         .unwrap_or_default();
     let changed_scope = history.bind_scope(visit_scope);
+    // Same-target account/login/visit replacement may have missed the root's
+    // opened flag. Its old reader must not keep the next visit in old history.
+    if changed_scope { bp.chat_follow = true; }
     if changed_scope || opened {
         // The overlay is keyed by target outside this module, not by visit.
         // A same-target reopen after an interruption also retires its prompt.
@@ -1182,7 +1277,8 @@ pub(super) fn header(
             right = bounds.left() - 16.0 * s;
         }
     } else {
-        if hold_prepend_head(fresh_view, online, bp.chat_edges.0, pending, cursor) {
+        if hold_prepend_head(fresh_view, online, bp.chat_edges.0,
+            pending.filter(|(_, at)| now.saturating_duration_since(*at) <= RETRY_AFTER), cursor) {
             // A short first page used to fit entirely. Keep the earlier
             // messages in view instead of following the newly extended tail.
             bp.chat_follow = false;
@@ -1580,6 +1676,84 @@ mod tests {
         let _ = history.earlier(now, &Step::Ready, Some(before), false);
         history.reconcile_prepend(true, pending, Some(before), now, 9);
         assert_eq!(history.take_prepend(9, false), None);
+    }
+
+    #[test]
+    fn w52_chat_tail_clamp_is_not_a_tail_request_and_explicit_down_can_rearm() {
+        assert!(!follow_after_scroll(false, false, 0.0, 0.0));
+        assert!(!follow_after_scroll(false, false, 70.0, 70.0));
+        assert!(!follow_after_scroll(false, false, 70.0, 400.0));
+        assert!(!follow_after_scroll(false, true, 70.0, 400.0));
+        assert!(follow_after_scroll(false, true, 400.0, 400.0));
+        assert!(follow_after_scroll(true, false, 400.0, 400.0));
+        assert!(!follow_after_scroll(false, true, f32::NAN, 400.0));
+    }
+
+    #[test]
+    fn w52_chat_tail_adjacent_visible_reader_relocates_only_if_layout_changed() {
+        let mut history = History::default();
+        let scope = super::super::Id::unique("synthetic-reader-a");
+        history.bind_scope(scope);
+        let row = |t, o, top, height| AnchorRow { key: Some(((t, o), 7)), top, height };
+        let a = row(30, 1, 10.0, 35.0);
+        let b = row(30, 2, 51.0, 55.0);
+        let c = row(31, 1, 112.0, 40.0);
+        let clip = (2.0, 94.0);
+        let anchors = visible_anchors([a, b, c].into_iter(), 54.0, clip);
+        history.remember_reading(20, 54.0, anchors, false);
+        assert!(history.take_reading(20, false).is_none(), "no same-frame consume");
+        let reading = history.take_reading(21, false).unwrap();
+        let unchanged_tail = [a, b, c, row(99, 1, 160.0, 20.0)];
+        assert_eq!(relocated_reading(unchanged_tail.into_iter(), reading, clip), None);
+        let relaid = [row(29, 1, 5.0, 75.0), row(30, 1, 90.0, 50.0),
+            row(30, 2, 150.0, 75.0), row(31, 1, 231.0, 40.0)];
+        assert_eq!(relocated_reading(relaid.into_iter(), reading, clip), Some(153.0));
+        assert!(history.take_reading(21, false).is_none(), "one active-frame consumption");
+
+        history.remember_reading(21, 54.0, anchors, false);
+        assert!(history.take_reading(22, true).is_none(), "explicit input/smoothing owns motion");
+        assert!(history.take_reading(22, false).is_none(), "never replay a suppressed anchor");
+        history.remember_reading(22, 54.0, anchors, true);
+        assert!(history.take_reading(23, false).is_none(), "tail owns its scroll");
+        history.remember_reading(24, 54.0, anchors, false);
+        assert!(history.take_reading(26, false).is_none(), "unpainted gap retires geometry");
+        history.remember_reading(26, 54.0, anchors, false);
+        assert!(history.bind_scope(super::super::Id::unique("synthetic-reader-b")));
+        assert!(history.take_reading(27, false).is_none(), "different friend/room/login has no old row");
+    }
+
+    #[test]
+    fn w52_chat_tail_friend_identity_rejects_same_second_twins_and_foreign_messages() {
+        let key = friend_anchor_key(1, 2, 2, 2, 30).unwrap();
+        assert_eq!(key, ((30, 0), 2));
+        assert_ne!(Some(key), friend_anchor_key(1, 2, 2, 1, 30));
+        for (friend, from, time) in [(3, 2, 30), (2, 3, 30), (2, 0, 30),
+            (2, 2, 0), (2, 2, u64::from(u32::MAX) + 1)] {
+            assert!(friend_anchor_key(1, 2, friend, from, time).is_none());
+        }
+        let twin_a = AnchorRow { key: Some(key), top: 30.0, height: 40.0 };
+        let twin_b = AnchorRow { key: Some(key), top: 75.0, height: 40.0 };
+        let neighbor = AnchorRow {
+            key: friend_anchor_key(1, 2, 2, 1, 31), top: 120.0, height: 40.0,
+        };
+        let anchors = visible_anchors([twin_a, twin_b, neighbor].into_iter(), 55.0, (2.0, 110.0));
+        assert_eq!(anchors[0].unwrap().row, neighbor.key.unwrap());
+        assert!(anchors[1..].iter().all(Option::is_none));
+        assert!(unique_anchor_row([twin_a, twin_b].into_iter(), key).is_none());
+    }
+
+    #[test]
+    fn w52_chat_tail_narrow_bubble_reserves_actual_horizontal_insets_at_scale() {
+        for scale in [1.0_f32, 1.25, 1.5] {
+            let pad = 22.0 * scale;
+            let normal = 600.0 * scale;
+            assert_eq!(transcript_wrap_width(normal, pad, scale), normal * 0.68);
+            let narrow = 235.0 * scale;
+            let wrap = transcript_wrap_width(narrow, pad, scale);
+            assert!(wrap > 0.0);
+            assert!(wrap + 36.0 * scale + 2.0 * pad <= narrow + 0.01);
+            assert!(wrap < 200.0 * scale);
+        }
     }
 
     #[test]
