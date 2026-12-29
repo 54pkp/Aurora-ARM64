@@ -221,6 +221,23 @@ mod w52_manual_transition_receipts {
     }
 
     #[test]
+    fn cover_or_ordinary_exit_does_not_complete_an_explicit_manual_stop() {
+        let scope = scope();
+        let permit = PublicationPermit::new();
+        let receipt = || ManualCaptureReceipt { audio: false, frames: Some(2) };
+        let (send, mut slot) = close_channel(17);
+        // Even with a positive native close, cover/ordinary exit has no observer.
+        record_explicit_manual_close(None, receipt(), &permit, Some(&scope), 17);
+        assert_eq!(PendingManualClose::take(&mut slot, Some(&scope), 5), None);
+        assert!(slot.is_some());
+        record_explicit_manual_close(Some(send.clone()), receipt(), &permit, Some(&scope), 17);
+        // A closed old generation cannot retroactively toast in the new one.
+        assert_eq!(PendingManualClose::take(&mut slot, Some(&scope), 6), None);
+        assert_eq!(PendingManualClose::take(&mut slot, Some(&scope), 5), None);
+        assert!(send.try_send(17).is_err());
+    }
+
+    #[test]
     fn only_explicit_authorized_native_positive_close_mints_stop_evidence() {
         let scope = scope();
         for (frames, current, expected, job) in [

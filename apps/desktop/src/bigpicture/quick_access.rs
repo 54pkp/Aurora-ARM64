@@ -11946,6 +11946,21 @@ struct QamRecordingButtonKey {
     rect: [u32; 4],
 }
 
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl QamRecordingButtonKey {
+    // Only the admitted, positively observed Manual row may carry a close
+    // witness. A generic revoke retains its original behavior.
+    fn manual_stop_witness(&self) -> Option<(&RecordingScope, u64)> {
+        let (identity, login) = self.session;
+        let scope = self.target.as_ref()?;
+        (self.action == super::RecordingUiAction::Revoke
+            && self.toggle == Some(QamRecordingToggle::StopAndSave)
+            && login != 0
+            && (scope.account, scope.app_id, scope.session) == identity)
+            .then_some((scope, login))
+    }
+}
+
 #[test]
 fn w36_qam_recording_action_cannot_rebind_same_toggle_row() {
     use super::RecordingUiAction::{Review, Revoke};
@@ -12399,6 +12414,7 @@ impl SteamQamRecording {
         rows.separator();
         section_caption(rows, true, &SteamSkinPalette::steam_deck_dark(), t!("Game Recording"));
         let mut intent = None;
+        let mut explicit_manual_stop = None;
         let mut manual_ui_consumed = false;
         let manual_current = self.manual.key.clone();
         // A real result is separate from the request admission. Never label
@@ -12504,10 +12520,13 @@ impl SteamQamRecording {
                 key.toggle = Some(toggle);
                 key
             });
+            let stop_witness = intent_key.as_ref().and_then(QamRecordingButtonKey::manual_stop_witness)
+                .map(|(scope, login)| (scope.clone(), login));
             let pressed = draw(rows, "recording-toggle", icon, label, &badge, eligible &&
                 (control.can_revoke || control.can_review && unavailable.is_none()),
                 &mut self.toggle, intent_key);
             if pressed {
+                explicit_manual_stop = stop_witness;
                 intent = Some(action);
             }
         }
@@ -12580,10 +12599,24 @@ impl SteamQamRecording {
                     return true;
                 }
             }
-            let result = match intent {
+            // Revalidate only the extra manual-close feedback. If the witness
+            // is no longer current this remains the original generic control.
+            let explicit_manual_stop = explicit_manual_stop.filter(|(scope, login)| {
+                let current = qam_recording_session(f.app);
+                eligible && page_epoch == bp.page_focus_epoch
+                    && !bp.recording_drawer_blocked() && !ctx.will_discard()
+                    && super::handoff::focused(&ctx)
+                    && !super::recording_private_cover(f.app, bp)
+                    && !super::settings::quick_chat_host::private_surface(bp, &ctx)
+                    && current == session && *login == f.app.state.launch_epoch
+                    && f.app.recording_ui.target(current.map(|(launch, _)| launch)) == Some(scope)
+            });
+            let result = match (intent, explicit_manual_stop.as_ref()) {
+                (RecordingUiAction::Revoke, Some((scope, login))) =>
+                    super::request_qam_stop_and_save(f.app, scope, *login),
                 // The real native draw temporarily owns BigPicture outside
                 // SteamApp. Only this fresh gesture has the live bp/ctx.
-                RecordingUiAction::SaveCoveredReplay(ticket) =>
+                (RecordingUiAction::SaveCoveredReplay(ticket), _) =>
                     super::request_qam_covered_replay(f.app, bp, &ctx, ticket),
                 _ => request_recording_control(f.app, surface, intent),
             };
@@ -12666,6 +12699,37 @@ fn w52_qam_recording_toggle_does_not_confuse_revoke_with_observed_stop() {
         assert_eq!(Toggle::RevokeWithoutReadback.label(), "Revoke recording permission");
         assert_eq!(Toggle::RevokeWhileSaving.label(), "Revoke recording permission");
     });
+}
+
+#[test]
+fn w52_only_stop_and_save_admits_an_exact_manual_close_witness() {
+    use self::QamRecordingToggle as Toggle;
+    use super::RecordingUiAction::{Review, Revoke};
+
+    let scope = RecordingScope { account: 17, app_id: 42, session: 5, output: "fixture".into() };
+    let mut key = QamRecordingButtonKey {
+        session: ((17, 42, 5), 11), target: Some(scope.clone()), action: Revoke,
+        toggle: None, replay_ms: None, review_flags: (false, false, false), drawer: 1, visit: 1,
+        page: 1, viewport: egui::ViewportId::ROOT, rect: [1, 2, 3, 4],
+    };
+    for toggle in [None, Some(Toggle::Start), Some(Toggle::Stop), Some(Toggle::RevokeWhileSaving),
+        Some(Toggle::RevokeWithoutReadback), Some(Toggle::RevokePermission)]
+    {
+        key.toggle = toggle;
+        assert_eq!(key.manual_stop_witness(), None);
+    }
+    key.toggle = Some(Toggle::StopAndSave);
+    assert_eq!(key.manual_stop_witness(), Some((&scope, 11)));
+    key.action = Review;
+    assert_eq!(key.manual_stop_witness(), None);
+    key.action = Revoke;
+    for wrong in [((18, 42, 5), 11), ((17, 43, 5), 11), ((17, 42, 6), 11), ((17, 42, 5), 0)] {
+        key.session = wrong;
+        assert_eq!(key.manual_stop_witness(), None);
+    }
+    key.session = ((17, 42, 5), 11);
+    key.target = None;
+    assert_eq!(key.manual_stop_witness(), None);
 }
 
 #[test]
