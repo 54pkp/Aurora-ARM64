@@ -1909,7 +1909,7 @@ pub(crate) fn set_level_hud_exclusion(ctx: &egui::Context, rect: Option<egui::Re
     });
 }
 
-fn level_hud_exclusion(ctx: &egui::Context) -> Option<egui::Rect> {
+pub(crate) fn level_hud_exclusion(ctx: &egui::Context) -> Option<egui::Rect> {
     let key = level_hud_key(ctx);
     let pass = ctx.cumulative_pass_nr();
     ctx.data(|d| d.get_temp::<(u64, egui::Rect)>(key))
@@ -1944,6 +1944,16 @@ fn avoid_level_hud(
     let (y, available) = if above >= below { (limit.top(), above) } else { (blocked.bottom(), below) };
     let x = pin(preferred.left(), y).x;
     Some(Rect::from_min_size(pos2(x, y), vec2(scale_safe.x, available.min(scale_safe.y))))
+}
+
+// A shortened clear band is evidence of available room, not permission to
+// paint a partially clipped card. The caller can try a shorter whole prefix.
+fn full_hud_notice_slot(viewport: Rect, preferred: Rect, hud: Rect, gap: f32) -> Option<Rect> {
+    let slot = avoid_level_hud(viewport, preferred, hud, gap).unwrap_or(preferred);
+    (slot.is_positive() && viewport.contains_rect(slot)
+        && slot.width() + 0.01 >= preferred.width()
+        && slot.height() + 0.01 >= preferred.height()
+        && !slot.shrink(0.01).intersects(hud.expand(gap))).then_some(slot)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2406,7 +2416,7 @@ fn render_toasts(
     let row_collision = motion.is_some_and(|motion| controller.is_some_and(|row| motion.intersects(row)));
     let storage_collision = motion.is_some_and(|motion| storage.iter().any(|rect| motion.intersects(*rect)));
     let scoped_slot = base_scoped || row_collision || storage_collision;
-    let count = if scoped_slot { 1 } else { 4 };
+    let mut count = if scoped_slot { 1 } else { 4 };
     // Solve the animated position once for all visible paint constraints.
     let scoped_motion = scoped_slot && (qam.is_some() || controller.is_some() || !storage.is_empty());
     let scoped_pose = scoped_motion.then(|| toasts.last()).flatten().and_then(notice_pose);
@@ -2461,11 +2471,25 @@ fn render_toasts(
             }
         }
     } else if let Some(hud) = hud {
-        let limit = Rect::from_min_max(viewport.min, egui::pos2(viewport.right(), limit_bottom));
-        moved = avoid_level_hud(limit, preferred_stack(&v, count), hud, v.card_gap);
+        let limit = Rect::from_min_max(
+            egui::pos2(viewport.left(), keyboard_top_floor),
+            egui::pos2(viewport.right(), limit_bottom));
+        // Keep a measured newest-first prefix of complete cards. When the
+        // old full stack exceeds available room, do not clip the last card
+        // just because its starting y is inside that shortened slot.
+        let fit = (1..=count.min(toasts.len())).rev().find_map(|n| {
+            full_hud_notice_slot(limit, preferred_stack(&v, n), hud, v.card_gap)
+                .map(|slot| (n, slot))
+        });
+        if let Some((n, slot)) = fit {
+            count = n;
+            moved = Some(slot);
+        } else {
+            count = 0;
+        }
     }
-    if scoped_slot && moved.is_none() {
-        if let Some(delay) = toast_expiry_delay(toasts.iter().rev().take(count).map(|toast| toast.until), now) {
+    if count == 0 || (scoped_slot && moved.is_none()) {
+        if let Some(delay) = toast_expiry_delay(toasts.iter().rev().take(if count == 0 { 4 } else { count }).map(|toast| toast.until), now) {
             ctx.request_repaint_after(delay);
         }
         return;
@@ -3667,6 +3691,24 @@ mod tests {
         assert!(bottom_left.anchor_offset.x > 0.0);
         assert!(bottom_left.anchor_offset.y < 0.0);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn w52_shell_hud_shortened_band_is_not_a_complete_card_slot() {
+    use egui::{Rect,pos2};
+    let viewport = Rect::from_min_size(pos2(3.0,5.0),vec2(380.0,420.0));
+    let hud = Rect::from_min_size(pos2(53.0,45.0),vec2(278.0,44.0));
+    let burst = Rect::from_min_size(pos2(8.0,61.0),vec2(358.0,370.0));
+    let truncated = avoid_level_hud(viewport,burst,hud,8.0).unwrap();
+    assert!(truncated.height()<burst.height());
+    assert!(full_hud_notice_slot(viewport,burst,hud,8.0).is_none());
+    // The newest complete prefix can use the room beneath the same HUD.
+    let card=Rect::from_min_size(burst.min,vec2(burst.width(),110.0));
+    let slot=full_hud_notice_slot(viewport,card,hud,8.0).unwrap();
+    assert_eq!(slot.size(),card.size());
+    assert!(viewport.contains_rect(slot) && !slot.shrink(0.01).intersects(hud.expand(8.0)));
+    assert!(slot.top()>=hud.bottom()+8.0);
 }
 
 #[cfg(test)]
