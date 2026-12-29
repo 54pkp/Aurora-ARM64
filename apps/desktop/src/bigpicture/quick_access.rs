@@ -14,7 +14,7 @@ use super::steam_ui::{primitives, qam::{self, Gap12, rail}};
 use super::steam_ui::qam::quick_settings::{self, QuickSettingsNavigation};
 use super::steam_ui::qam::performance::{DisabledSliderCaption, DisabledToggleRow, PerformanceReadout, ReadoutKind, draw_readout};
 use super::color_pass::{
-    ColorPreset, DISPLAY_TEMP_STEPS_K, VIBRANCY_MAX, VIBRANCY_MIN,
+    ColorPreset, DISPLAY_TEMP_STEPS_K, DISPLAY_VIBRANCY_STEPS,
 };
 use super::system::display_ergonomics::{NightControl, NightModeConfig};
 use super::system::recording::{RecordingMode, RecordingState};
@@ -12075,10 +12075,9 @@ fn performance_rows(
     let next_preset = if color_delta == 0 { s_cfg.preset }
         else { stepped(&ColorPreset::ALL, s_cfg.preset, color_delta) };
     // Both sliders are painted from the same confirmed snapshot as the preset.
-    let vib_notches = 16usize;
-    let vib_idx = (((s_cfg.vibrancy - VIBRANCY_MIN) / (VIBRANCY_MAX - VIBRANCY_MIN)) * (vib_notches - 1) as f32)
-        .round().clamp(0.0, (vib_notches - 1) as f32) as usize;
-    let vib_text = format!("{:.2}x", s_cfg.vibrancy);
+    let vib_notches = DISPLAY_VIBRANCY_STEPS.len();
+    let vib_idx = s_cfg.vibrancy_index();
+    let vib_text = format!("{:.2}×", s_cfg.for_controls().vibrancy);
     let next_vib = qa_notch_slider(
         rows, step, "display-color-vibrancy", icons::PALETTE, t!("Color vibrancy"), &vib_text,
         vib_notches, vib_idx, None, Some(color_revision),
@@ -12099,8 +12098,7 @@ fn performance_rows(
             (Some(preset), None, None) if bp.settings.edit_confirmed_color(ctx, f.actions, painted_color,
                 |color| color.apply_preset(preset)) => play_sound(ctx, bp, f, Cue::Confirm),
             (None, Some(idx), None) if bp.settings.edit_confirmed_color(ctx, f.actions, painted_color,
-                |color| color.set_vibrancy(VIBRANCY_MIN + (VIBRANCY_MAX - VIBRANCY_MIN)
-                    * (idx as f32 / (vib_notches - 1) as f32))) => play_sound(ctx, bp, f, Cue::FocusMove),
+                |color| color.set_vibrancy(DISPLAY_VIBRANCY_STEPS[idx])) => play_sound(ctx, bp, f, Cue::FocusMove),
             (None, None, Some(idx)) if bp.settings.edit_confirmed_color(ctx, f.actions, painted_color,
                 |color| color.set_temperature_k(DISPLAY_TEMP_STEPS_K[idx])) => play_sound(ctx, bp, f, Cue::FocusMove),
             _ => {}
