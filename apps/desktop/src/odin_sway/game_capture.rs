@@ -27,6 +27,7 @@ mod protocol {
 use protocol::aurora_game_capture_v1::{AuroraGameCaptureV1 as Capture, Event as Notice};
 
 const TICK: Duration = Duration::from_millis(20);
+const MAX_DRAIN_ROUNDS: usize = 16;
 const OBSERVE: Duration = Duration::from_millis(250);
 const LEASE: Duration = Duration::from_millis(650);
 const START_TIMEOUT: Duration = Duration::from_secs(2);
@@ -79,26 +80,47 @@ struct Meta {
     width: u32, height: u32, stride: u32, format: u32,
 }
 
+type FrameIdentity = (u64,u64,u64,u64);
+
+fn frame_follows(previous: Option<FrameIdentity>, next: FrameIdentity) -> bool {
+    let (epoch,seq,commit,pts)=next;
+    epoch!=0 && seq!=0 && commit!=0 && pts!=0 &&
+        previous.is_none_or(|(old_epoch,old_seq,old_commit,old_pts)|
+            epoch==old_epoch && seq>old_seq && commit>old_commit && pts>old_pts)
+}
+impl Meta {
+    fn identity(self) -> FrameIdentity { (self.epoch,self.seq,self.commit,self.pts_ns) }
+}
+
 #[derive(Default)]
 struct Sequence {
     last: Option<Meta>,
     outstanding: Option<u64>,
+    published: bool,
 }
 impl Sequence {
     fn admit(&mut self, eligible: Eligible, m: Meta) -> Option<u64> {
-        if m.epoch != eligible.epoch || m.seq == 0 || m.commit == 0
-            || m.pts_ns == 0 || m.width != eligible.width || m.height != eligible.height
+        if m.epoch != eligible.epoch || m.width != eligible.width || m.height != eligible.height
             || self.outstanding.is_some()
-            || self.last.is_some_and(|old| m.seq <= old.seq || m.commit <= old.commit || m.pts_ns <= old.pts_ns)
+            || !frame_follows(self.last.map(Meta::identity), m.identity())
         { return None; }
         let bytes = frame_size(m.width, m.height, m.stride, m.format)?;
         self.last = Some(m);
         self.outstanding = Some(m.seq);
+        self.published = false;
         Some(bytes)
     }
+    // Only a frame handed to the one consumer may earn a release. The worker
+    // sets this before its nonblocking send; an unsuccessful send retires it.
+    fn publish(&mut self, seq:u64)->bool {
+        if self.outstanding!=Some(seq) || self.published {return false;}
+        self.published=true;
+        true
+    }
     fn release(&mut self, seq: u64) -> bool {
-        if self.outstanding != Some(seq) { return false; }
+        if self.outstanding != Some(seq) || !self.published { return false; }
         self.outstanding = None;
+        self.published = false;
         true
     }
 }
@@ -147,8 +169,46 @@ pub(crate) struct RecordingAudioIntent {
     still_allowed: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
+// Shared ownership of the existing one-slot receiver lets the observer
+// revoke it without waiting for an encoder to drop its GameFrames wrapper.
+// Retirement never waits on the consumer's bounded recv_timeout: a contended
+// receiver rechecks the latched live flag immediately after that wait.
+#[derive(Default)]
+struct FrameInbox {
+    receiver: Mutex<Option<mpsc::Receiver<GameFrame>>>,
+}
+impl FrameInbox {
+    fn install(&self, live:&AtomicBool, receiver:mpsc::Receiver<GameFrame>) -> io::Result<()> {
+        let mut slot=self.receiver.lock().map_err(|_|invalid())?;
+        if !live.load(Ordering::Acquire) || slot.is_some(){return Err(invalid());}
+        *slot=Some(receiver);
+        if !live.load(Ordering::Acquire){*slot=None;return Err(invalid());}
+        Ok(())
+    }
+    fn retire(&self) {
+        use std::sync::TryLockError;
+        // Drop after releasing the lock; queued descriptors never release a
+        // producer slot during revocation (live was latched false first).
+        let old=match self.receiver.try_lock(){
+            Ok(mut slot)=>slot.take(),
+            Err(TryLockError::Poisoned(error))=>error.into_inner().take(),
+            Err(TryLockError::WouldBlock)=>None,
+        };
+        drop(old);
+    }
+    fn receive(&self, timeout:Duration)->Result<GameFrame,mpsc::RecvTimeoutError> {
+        let slot=self.receiver.lock().map_err(|_|mpsc::RecvTimeoutError::Disconnected)?;
+        slot.as_ref().ok_or(mpsc::RecvTimeoutError::Disconnected)?.recv_timeout(timeout)
+    }
+}
+fn retire_stream(live:&AtomicBool,inbox:&FrameInbox) {
+    live.store(false,Ordering::Release);
+    inbox.retire();
+}
+
 pub(super) struct Worker {
     live: Arc<AtomicBool>,
+    inbox: Arc<FrameInbox>,
     heartbeat: Arc<Mutex<Instant>>,
     observed: Arc<Mutex<Option<Observation>>>,
     claimed: AtomicBool,
@@ -159,19 +219,22 @@ impl Worker {
     pub(super) fn spawn(key: Key) -> io::Result<Self> {
         let (commands, incoming) = mpsc::channel();
         let live = Arc::new(AtomicBool::new(true));
+        let inbox = Arc::new(FrameInbox::default());
         let heartbeat = Arc::new(Mutex::new(Instant::now()));
         let observed = Arc::new(Mutex::new(None));
         let owner = Work {
-            key, live: live.clone(), heartbeat: heartbeat.clone(), observed: observed.clone(),
+            key, live: live.clone(), inbox:inbox.clone(), heartbeat: heartbeat.clone(), observed: observed.clone(),
             commands: commands.clone(), incoming,
         };
         thread::Builder::new().name("aurora-game-capture".into()).spawn(move || {
             let _ = owner.run();
         })?;
-        Ok(Self { live, heartbeat, observed, claimed: AtomicBool::new(false),
+        Ok(Self { live, inbox, heartbeat, observed, claimed: AtomicBool::new(false),
             audio_intended: AtomicBool::new(false), commands })
     }
-    pub(super) fn live(&self) -> bool { is_live(&self.live, &self.heartbeat) }
+    pub(super) fn live(&self) -> bool {
+        if is_live(&self.live,&self.heartbeat){true}else{self.inbox.retire();false}
+    }
     pub(super) fn touch(&self) {
         if self.live() {
             if let Ok(mut at) = self.heartbeat.lock() { *at = Instant::now(); }
@@ -179,9 +242,10 @@ impl Worker {
     }
     pub(super) fn scope(&self) -> Option<RecordingScope> {
         if !self.live() { return None; }
-        self.observed.lock().ok()?.as_ref().filter(|m| m.at.elapsed() <= LEASE).map(|m| m.scope.clone())
+        let scope=self.observed.lock().ok()?.as_ref().filter(|m| m.at.elapsed() <= LEASE).map(|m| m.scope.clone())?;
+        self.live().then_some(scope)
     }
-    pub(super) fn cancel(&self) { self.live.store(false, Ordering::Release); }
+    pub(super) fn cancel(&self) { retire_stream(&self.live,&self.inbox); }
     pub(super) fn cancel_for_resolution_change(&self,pid:u32,birth:u64)->bool {
         let Ok(observed)=self.observed.lock() else { self.cancel();return true; };
         if observed.as_ref().is_some_and(|o|o.candidate.scene.view.pid!=pid || o.candidate.scene.started!=birth) {
@@ -222,10 +286,12 @@ impl Worker {
         let binding = self.binding(scope)?;
         if self.claimed.swap(true, Ordering::AcqRel) { return Err(invalid()); }
         let (tx, rx) = mpsc::sync_channel(1);
-        if self.commands.send(Command::Start { epoch: binding.eligible.epoch, frames: tx }).is_err() {
+        if !binding.is_current() || self.inbox.install(&self.live,rx).is_err()
+            || !binding.is_current()
+            || self.commands.send(Command::Start { epoch: binding.eligible.epoch, frames: tx }).is_err() {
             self.cancel(); return Err(invalid());
         }
-        Ok(GameFrames { binding, frames: rx, delivered: None, audio_consumed: false })
+        Ok(GameFrames { binding, frames: self.inbox.clone(), delivered: None, audio_consumed: false })
     }
 }
 impl Drop for Worker { fn drop(&mut self) { self.cancel(); } }
@@ -261,8 +327,8 @@ pub(crate) fn open_game_snapshot_frames(scope: &RecordingScope) -> io::Result<Ga
 /// disconnect or invalid frame permanently retires this stream.
 pub(crate) struct GameFrames {
     binding: CaptureBinding,
-    frames: mpsc::Receiver<GameFrame>,
-    delivered: Option<(u64,u64,u64,u64)>,
+    frames: Arc<FrameInbox>,
+    delivered: Option<FrameIdentity>,
     audio_consumed: bool,
 }
 impl GameFrames {
@@ -270,7 +336,7 @@ impl GameFrames {
         if self.binding.is_current() { true }
         else { self.cancel(); false }
     }
-    pub(crate) fn cancel(&self) { self.binding.live.store(false, Ordering::Release); }
+    pub(crate) fn cancel(&self) { retire_stream(&self.binding.live,&self.frames); }
 
     /// Redeem only on the exact current immutable frame selected to start
     /// encoding. The transport's first delivered frame may have been released
@@ -302,19 +368,30 @@ impl GameFrames {
         loop {
             if !self.is_live() { self.cancel(); return Err(invalid()); }
             let remaining = end.saturating_duration_since(Instant::now());
-            match self.frames.recv_timeout(remaining.min(TICK)) {
-                Ok(frame) if self.is_live() && Arc::ptr_eq(&frame.live, &self.binding.live)
+            let received=self.frames.receive(remaining.min(TICK));
+            // A producer exit or revocation during this wait is not an ordinary
+            // empty timeout. Check the lease immediately before any valid
+            // delivery, or before returning a timeout, without extra hot-path
+            // observation copies or repeated lock acquisition for valid frames.
+            match received {
+                Ok(frame) if Arc::ptr_eq(&frame.live, &self.binding.live)
                     && frame.epoch == self.binding.eligible.epoch
                     && frame.width == self.binding.eligible.width && frame.height == self.binding.eligible.height
-                    && frame_size(frame.width,frame.height,frame.stride,frame.format).is_some() => {
+                    && frame_follows(self.delivered,frame.identity())
+                    && frame.file.is_some()
+                    && frame_size(frame.width,frame.height,frame.stride,frame.format).is_some()
+                    && self.is_live() => {
                     self.delivered = Some(frame.identity());
                     return Ok(Some(frame));
                 }
-                Ok(_) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                Ok(frame) => {self.cancel();frame.discard();return Err(invalid());}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
                     self.cancel(); return Err(invalid());
                 }
-                Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() >= end => return Ok(None),
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if !self.is_live(){return Err(invalid());}
+                    if Instant::now()>=end{return Ok(None);}
+                }
             }
         }
     }
@@ -333,6 +410,7 @@ impl GameSnapshot {
     pub(crate) fn wait_frame(&mut self, timeout: Duration) -> io::Result<bool> {
         if self.frame.is_some() {
             self.frames.cancel();
+            self.frame.take();
             return Err(invalid());
         }
         self.frame = self.frames.next_frame(timeout)?;
@@ -340,6 +418,7 @@ impl GameSnapshot {
     }
 
     pub(crate) fn frame(&self) -> Option<&GameFrame> {
+        if !self.is_live(){return None;}
         self.frame.as_ref()
     }
 }
@@ -361,23 +440,32 @@ pub(crate) struct GameFrame {
     pub(crate) height: u32,
     pub(crate) stride: u32,
     pub(crate) format: u32,
-    file: File,
+    file: Option<File>,
     commands: mpsc::Sender<Command>,
     live: Arc<AtomicBool>,
 }
 impl GameFrame {
-    fn identity(&self)->(u64,u64,u64,u64){ (self.epoch,self.seq,self.commit,self.pts_ns) }
-    pub(crate) fn file(&self) -> &File { &self.file }
+    fn identity(&self)->FrameIdentity{ (self.epoch,self.seq,self.commit,self.pts_ns) }
+    pub(crate) fn file(&self) -> &File { self.file.as_ref().expect("one owned immutable game descriptor") }
+    // An invalid/foreign or never published descriptor earns no acknowledgement,
+    // without changing a separate stream's liveness bit.
+    fn discard(mut self){drop(self.file.take());}
 }
 impl Drop for GameFrame {
     fn drop(&mut self) {
-        if self.live.load(Ordering::Acquire) { let _ = self.commands.send(Command::Release(self.seq)); }
+        // Close the exact descriptor BEFORE acknowledging its one producer
+        // slot. This moves/drops the File; no payload copy or FD clone.
+        let file=self.file.take();
+        let owned=file.is_some();
+        drop(file);
+        if owned && self.live.load(Ordering::Acquire) { let _ = self.commands.send(Command::Release(self.seq)); }
     }
 }
 
 struct Work {
     key: Key,
     live: Arc<AtomicBool>,
+    inbox:Arc<FrameInbox>,
     heartbeat: Arc<Mutex<Instant>>,
     observed: Arc<Mutex<Option<Observation>>>,
     commands: mpsc::Sender<Command>,
@@ -385,7 +473,7 @@ struct Work {
 }
 impl Drop for Work {
     fn drop(&mut self) {
-        self.live.store(false, Ordering::Release);
+        retire_stream(&self.live,&self.inbox);
         if let Ok(mut m) = self.observed.lock() { *m = None; }
     }
 }
@@ -407,6 +495,25 @@ impl State {
         self.live.store(false, Ordering::Release);
         self.pending = None;
         self.eligible = None;
+    }
+
+    fn publish(&mut self, sender:&mpsc::SyncSender<GameFrame>, frame:GameFrame)->io::Result<()>{
+        let exact=self.sequence.last.is_some_and(|m|m.identity()==frame.identity()
+            && (m.width,m.height,m.stride,m.format)==(frame.width,frame.height,frame.stride,frame.format));
+        if !self.live.load(Ordering::Acquire) || !Arc::ptr_eq(&self.live,&frame.live)
+            || !exact || frame.file.is_none() || !self.sequence.publish(frame.seq) {
+            self.revoke(); frame.discard(); return Err(invalid());
+        }
+        match sender.try_send(frame) {
+            Ok(())=>Ok(()),
+            Err(mpsc::TrySendError::Full(frame)|mpsc::TrySendError::Disconnected(frame))=>{
+                // Full/disconnected may return the frame in TrySendError.
+                // Retire BEFORE dropping it so an unexported frame never acks.
+                self.revoke();
+                frame.discard();
+                Err(invalid())
+            }
+        }
     }
 }
 impl Dispatch<wl_registry::WlRegistry, ()> for State {
@@ -460,25 +567,54 @@ impl Dispatch<Capture, ()> for State {
 // No unbounded roundtrip. Dispatch ALL received notices before a pending frame
 // may be exported to the encoder (including revoke in the same socket batch).
 fn pump(conn: &Connection, queue: &mut EventQueue<State>, state: &mut State) -> io::Result<()> {
-    queue.dispatch_pending(state).map_err(|_| invalid())?;
-    queue.flush().map_err(|_| invalid())?;
-    if !state.live.load(Ordering::Acquire) { return Err(invalid()); }
-    let Some(guard) = queue.prepare_read() else { return Ok(()); };
-    let mut poll = libc::pollfd { fd: conn.as_fd().as_raw_fd(), events: libc::POLLIN, revents: 0 };
-    // SAFETY: one valid live descriptor; bounded timeout.
-    let ready = unsafe { libc::poll(&mut poll, 1, TICK.as_millis() as i32) };
-    if ready < 0 {
-        let e = io::Error::last_os_error();
-        if e.kind() == io::ErrorKind::Interrupted { return Ok(()); }
-        return Err(e);
+    pump_ready(conn,queue,state,TICK)
+}
+
+fn poll_wait_ms(wait_allowed:bool,deadline:Instant,now:Instant)->i32 {
+    if !wait_allowed{return 0;}
+    deadline.saturating_duration_since(now).as_millis().min(TICK.as_millis()) as i32
+}
+
+fn pump_ready(conn:&Connection,queue:&mut EventQueue<State>,state:&mut State,wait:Duration)->io::Result<()>{
+    let deadline=Instant::now().checked_add(wait).ok_or_else(invalid)?;
+    let mut wait_allowed=!wait.is_zero();
+    for _ in 0..MAX_DRAIN_ROUNDS {
+        let dispatched=queue.dispatch_pending(state).map_err(|_|{state.revoke();invalid()})?;
+        if dispatched!=0 || state.pending.is_some(){wait_allowed=false;}
+        if !state.live.load(Ordering::Acquire){return Err(invalid());}
+        queue.flush().map_err(|_|{state.revoke();invalid()})?;
+        let Some(guard)=queue.prepare_read() else {
+            // The pinned API requires dispatch_pending before another read
+            // attempt: None is not proof that a pending frame is safe.
+            wait_allowed=false;
+            continue;
+        };
+        let mut poll=libc::pollfd{fd:conn.as_fd().as_raw_fd(),events:libc::POLLIN,revents:0};
+        let millis=poll_wait_ms(wait_allowed,deadline,Instant::now());
+        // SAFETY: one valid live descriptor, at most the remaining TICK.
+        let ready=unsafe{libc::poll(&mut poll,1,millis)};
+        if ready<0 {
+            let e=io::Error::last_os_error();
+            drop(guard);
+            // An interrupted wait is not an empty queue. Retry within this
+            // same bounded drain, never publish over a possible revoke.
+            if e.kind()==io::ErrorKind::Interrupted{continue;}
+            state.revoke(); return Err(e);
+        }
+        if ready==0 {
+            drop(guard);
+            if state.live.load(Ordering::Acquire){return Ok(());}
+            return Err(invalid());
+        }
+        if poll.revents!=libc::POLLIN{state.revoke();return Err(invalid());}
+        guard.read().map_err(|_|{state.revoke();invalid()})?;
+        // Drain every currently ready notice before handing a descriptor over.
+        // After a packet, or before export, do not wait another artificial
+        // TICK for a producer that cannot emit a second unacknowledged frame.
+        wait_allowed=false;
     }
-    if ready > 0 {
-        if poll.revents != libc::POLLIN { return Err(invalid()); }
-        guard.read().map_err(|_| invalid())?;
-        queue.dispatch_pending(state).map_err(|_| invalid())?;
-    }
-    if !state.live.load(Ordering::Acquire) { return Err(invalid()); }
-    Ok(())
+    state.revoke();
+    Err(invalid())
 }
 
 impl Work {
@@ -512,7 +648,7 @@ impl Work {
         }
         let eligible = s.eligible.ok_or_else(invalid)?;
         let same = |next: Option<VerifiedCandidate>| next.as_ref() == Some(candidate.as_ref());
-        if !same(rt.block_on(recording_scope::inspect_capture(self.key, &peer))) { return Err(invalid()); }
+        if !same(rt.block_on(recording_scope::inspect_capture(self.key, &peer))) { s.revoke(); return Err(invalid()); }
         pump(&conn, &mut queue, &mut s)?;
         let mut next = Instant::now();
         let mut frames = None;
@@ -520,7 +656,7 @@ impl Work {
         while is_live(&self.live, &self.heartbeat) {
             pump(&conn, &mut queue, &mut s)?;
             if Instant::now() >= next {
-                if !same(rt.block_on(recording_scope::inspect_capture(self.key, &peer))) { return Err(invalid()); }
+                if !same(rt.block_on(recording_scope::inspect_capture(self.key, &peer))) { s.revoke(); return Err(invalid()); }
                 pump(&conn, &mut queue, &mut s)?;
                 if !is_live(&self.live, &self.heartbeat) { break; }
                 let now = Instant::now();
@@ -534,7 +670,7 @@ impl Work {
                 if !is_live(&self.live, &self.heartbeat) { break; }
                 match command {
                     Command::Start { epoch, frames: tx } if !s.active && epoch == eligible.epoch => {
-                        if !same(rt.block_on(recording_scope::inspect_capture(self.key, &peer))) { return Err(invalid()); }
+                        if !same(rt.block_on(recording_scope::inspect_capture(self.key, &peer))) { s.revoke(); return Err(invalid()); }
                         pump(&conn, &mut queue, &mut s)?;
                         if !is_live(&self.live, &self.heartbeat) { break; }
                         let (hi, lo) = pair(epoch);
@@ -544,6 +680,7 @@ impl Work {
                         start_deadline = Some(Instant::now() + START_TIMEOUT);
                     }
                     Command::Release(seq) if s.active && s.sequence.release(seq) => {
+                        if !is_live(&self.live,&self.heartbeat){break;}
                         let (hi, lo) = pair(seq);
                         proxy.release(hi, lo);
                     }
@@ -552,11 +689,12 @@ impl Work {
             }
             if !is_live(&self.live, &self.heartbeat) { break; }
             if let Some((m, file)) = s.pending.take() {
-                // The next pump receives any queued revocation before exporting.
+                // Drain queued/currently readable revocations before export.
                 // Pending cannot be replaced: one exact unacknowledged sequence.
-                pump(&conn, &mut queue, &mut s)?;
+                // Do not add a speculative 20ms wait after each verified frame.
+                pump_ready(&conn,&mut queue,&mut s,Duration::ZERO)?;
                 if !is_live(&self.live, &self.heartbeat) { break; }
-                if start_deadline.is_some_and(|end| Instant::now() >= end) { return Err(invalid()); }
+                if start_deadline.is_some_and(|end| Instant::now() >= end) { s.revoke(); return Err(invalid()); }
                 // Do not export a pending immutable descriptor with an
                 // expired/superseded geometry observation, even while the
                 // UI heartbeat is live. This is a local lock check, not IPC
@@ -564,16 +702,17 @@ impl Work {
                 if !self.observed.lock().is_ok_and(|sample|sample.as_ref().is_some_and(|o|
                     o.at.elapsed()<=LEASE && o.scope==scope && o.eligible==eligible
                         && Arc::ptr_eq(&o.candidate,&candidate) && o.candidate.geometry.is_some())) {
-                    return Err(invalid());
+                    s.revoke(); return Err(invalid());
                 }
+                let Some(sender)=frames.as_ref() else {s.revoke();return Err(invalid());};
                 let frame = GameFrame { epoch: m.epoch, seq: m.seq, commit: m.commit,
                     pts_ns: m.pts_ns, width: m.width, height: m.height, stride: m.stride,
-                    format: m.format, file,
+                    format: m.format, file:Some(file),
                     commands: self.commands.clone(), live: self.live.clone() };
-                frames.as_ref().ok_or_else(invalid)?.try_send(frame).map_err(|_| invalid())?;
+                s.publish(sender,frame)?;
                 start_deadline = None;
             }
-            if start_deadline.is_some_and(|end| Instant::now() >= end) { return Err(invalid()); }
+            if start_deadline.is_some_and(|end| Instant::now() >= end) { s.revoke(); return Err(invalid()); }
         }
         // Disconnect also revokes; the explicit stop is best effort on local
         // cancellation, never reuses a revoked epoch.
@@ -600,7 +739,9 @@ mod tests {
         let mut s = Sequence::default();
         assert_eq!(s.admit(e, a), Some(1228800));
         assert!(s.admit(e, Meta { seq: 2, commit: 3, pts_ns: 4, ..a }).is_none());
-        assert!(!s.release(2)); assert!(s.release(1)); assert!(!s.release(1));
+        assert!(!s.release(2)); assert!(!s.release(1));
+        assert!(s.publish(1)); assert!(!s.publish(1));
+        assert!(s.release(1)); assert!(!s.release(1));
         for m in [a, Meta { epoch: 9, ..a }, Meta { seq: 2, commit: 2, pts_ns: 5, ..a },
             Meta { seq: 2, commit: 3, pts_ns: 3, ..a }, Meta { seq: 2, commit: 3, pts_ns: 5, width: 639, ..a },
             Meta { seq: 2, commit: 3, pts_ns: 5, format: 0, ..a },
@@ -656,7 +797,7 @@ mod tests {
     fn w41_capture_live_heartbeat_does_not_extend_retired_observation() {
         let (worker,scope)=fixture_worker();
         let (_tx,rx)=mpsc::sync_channel(1);
-        let mut frames=GameFrames { binding:worker.binding(&scope).unwrap(),frames:rx,delivered:None,audio_consumed:false };
+        let mut frames=GameFrames { binding:worker.binding(&scope).unwrap(),frames:fixture_inbox(rx),delivered:None,audio_consumed:false };
         assert!(frames.is_live());
         let now=Instant::now();
         worker.observed.lock().unwrap().as_mut().unwrap().at=now.checked_sub(LEASE+TICK).unwrap();
@@ -669,7 +810,7 @@ mod tests {
         assert!(!worker.live());
         let (worker,scope)=fixture_worker();
         let (_tx,rx)=mpsc::sync_channel(1);
-        let frames=GameFrames { binding:worker.binding(&scope).unwrap(),frames:rx,delivered:None,audio_consumed:false };
+        let frames=GameFrames { binding:worker.binding(&scope).unwrap(),frames:fixture_inbox(rx),delivered:None,audio_consumed:false };
         assert!(!worker.cancel_for_resolution_change(20,56));
         assert!(frames.is_live());
         assert!(worker.cancel_for_resolution_change(20,55));
@@ -693,16 +834,19 @@ mod tests {
         let observed = Arc::new(Mutex::new(Some(Observation { scope: scope.clone(),
             eligible: Eligible::new(m.epoch, m.width, m.height).unwrap(), candidate, at: now })));
         let (commands, _) = mpsc::channel();
-        (Worker { live, heartbeat, observed, claimed: AtomicBool::new(false),
+        (Worker { live, inbox:Arc::new(FrameInbox::default()), heartbeat, observed, claimed: AtomicBool::new(false),
             audio_intended: AtomicBool::new(false), commands }, scope)
     }
 
+    fn fixture_inbox(rx:mpsc::Receiver<GameFrame>)->Arc<FrameInbox>{
+        Arc::new(FrameInbox{receiver:Mutex::new(Some(rx))})
+    }
     fn fixture_frame(binding: &CaptureBinding) -> GameFrame {
         let m = meta();
         let (commands, _) = mpsc::channel();
         GameFrame { epoch: m.epoch, seq: m.seq, commit: m.commit, pts_ns: m.pts_ns,
             width: m.width, height: m.height, stride: m.stride, format: m.format,
-            file: synthetic_file(64, true), commands, live: binding.live.clone() }
+            file: Some(synthetic_file(64, true)), commands, live: binding.live.clone() }
     }
 
     #[test]
@@ -714,7 +858,7 @@ mod tests {
         let intent = worker.begin_audio_intent(&scope, Arc::new(|| true)).unwrap();
         assert!(worker.begin_audio_intent(&scope, Arc::new(|| true)).is_err());
         let (tx, frames) = mpsc::sync_channel(1);
-        let mut native = GameFrames { binding: worker.binding(&scope).unwrap(), frames,
+        let mut native = GameFrames { binding: worker.binding(&scope).unwrap(), frames:fixture_inbox(frames),
             delivered:None, audio_consumed:false };
         tx.send(fixture_frame(&native.binding)).unwrap();
         // Actual producer's first delivery is released for codec negotiation.
@@ -734,7 +878,7 @@ mod tests {
             let check = allowed.clone();
             let mut intent = worker.begin_audio_intent(&scope, Arc::new(move || check.load(Ordering::Acquire))).unwrap();
             let (tx, frames) = mpsc::sync_channel(1);
-            let mut native = GameFrames { binding: worker.binding(&scope).unwrap(), frames,
+            let mut native = GameFrames { binding: worker.binding(&scope).unwrap(), frames:fixture_inbox(frames),
                 delivered:None, audio_consumed:false };
             tx.send(fixture_frame(&native.binding)).unwrap();
             let mut frame = native.next_frame(TICK).unwrap().unwrap();
@@ -791,7 +935,7 @@ mod tests {
         let mut frame = fixture_frame(&snapshot.frames.binding);
         let bytes = frame_size(frame.width, frame.height, frame.stride, frame.format).unwrap();
         let sealed = synthetic_file(bytes, true);
-        frame.file = snapshot_file(readonly(&sealed), bytes).unwrap();
+        frame.file = Some(snapshot_file(readonly(&sealed), bytes).unwrap());
         frame.commands = worker.commands.clone();
         frames.send(frame).unwrap();
         assert!(snapshot.wait_frame(TICK).unwrap());
@@ -804,12 +948,149 @@ mod tests {
     }
 
     #[test]
+    fn w51_game_capture_revocation_closes_queued_single_slot_without_release() {
+        let (mut worker,scope)=fixture_worker();
+        let (commands,incoming)=mpsc::channel();
+        worker.commands=commands;
+        let mut consumer=worker.open(&scope).unwrap();
+        let Command::Start{frames:sender,..}=incoming.try_recv().unwrap() else {panic!("one start")};
+        let mut queued=fixture_frame(&consumer.binding);
+        queued.commands=worker.commands.clone();
+        sender.send(queued).unwrap();
+        worker.cancel();
+        // Revoking the observer closes the receiver immediately while the
+        // consumer object is still alive. No stale queued Release or delivery.
+        assert!(worker.inbox.receiver.lock().unwrap().is_none());
+        assert!(incoming.try_recv().is_err());
+        assert!(consumer.next_frame(Duration::ZERO).is_err());
+        let mut late=fixture_frame(&consumer.binding);
+        late.commands=worker.commands.clone();
+        assert!(matches!(sender.try_send(late),Err(mpsc::TrySendError::Disconnected(_))));
+        assert!(incoming.try_recv().is_err());
+    }
+
+    #[test]
+    fn w51_game_capture_one_successful_publication_releases_exactly_once_on_drop() {
+        let (worker,scope)=fixture_worker();
+        let binding=worker.binding(&scope).unwrap();
+        let (commands,incoming)=mpsc::channel();
+        let mut frame=fixture_frame(&binding);
+        frame.commands=commands;
+        let mut state=State{app:7,pid:20,global:None,proxy:None,registry_done:true,probed:true,
+            eligible:Some(binding.eligible),active:true,live:binding.live.clone(),
+            sequence:Sequence::default(),pending:None};
+        assert!(state.sequence.admit(binding.eligible,meta()).is_some());
+        let (sender,receiver)=mpsc::sync_channel(1);
+        state.publish(&sender,frame).unwrap();
+        assert!(incoming.try_recv().is_err());
+        let held=receiver.try_recv().unwrap();
+        assert!(incoming.try_recv().is_err());
+        let seq=held.seq;
+        drop(held);
+        assert!(matches!(incoming.try_recv(),Ok(Command::Release(n)) if n==seq));
+        assert!(state.sequence.release(seq));
+        assert!(!state.sequence.release(seq));
+        assert!(incoming.try_recv().is_err());
+    }
+
+    #[test]
+    fn w51_game_capture_pre_export_poll_has_no_artificial_wait() {
+        let now=Instant::now();
+        let end=now+TICK;
+        assert_eq!(poll_wait_ms(true,end,now),20);
+        assert_eq!(poll_wait_ms(true,end,now+Duration::from_millis(12)),8);
+        assert_eq!(poll_wait_ms(true,end,end+TICK),0);
+        assert_eq!(poll_wait_ms(false,end,now),0);
+    }
+
+    #[test]
+    fn w51_game_capture_failed_publication_never_releases_unexported_sequence() {
+        for disconnected in [false,true] {
+            let (worker,scope)=fixture_worker();
+            let binding=worker.binding(&scope).unwrap();
+            let (commands,incoming)=mpsc::channel();
+            let mut frame=fixture_frame(&binding);
+            frame.commands=commands;
+            let m=meta();
+            let mut state=State{app:7,pid:20,global:None,proxy:None,registry_done:true,probed:true,
+                eligible:Some(binding.eligible),active:true,live:binding.live.clone(),
+                sequence:Sequence::default(),pending:None};
+            assert!(state.sequence.admit(binding.eligible,m).is_some());
+            let (sender,receiver)=mpsc::sync_channel(0);
+            let _receiver=if disconnected {drop(receiver);None}else{Some(receiver)};
+            assert!(state.publish(&sender,frame).is_err());
+            assert!(!state.live.load(Ordering::Acquire));
+            assert!(state.eligible.is_none());
+            assert!(incoming.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn w51_game_capture_consumer_retires_old_epoch_order_and_dimensions() {
+        for invalid in [0,1,2,3,4,5] {
+            let (worker,scope)=fixture_worker();
+            let (tx,rx)=mpsc::sync_channel(1);
+            let mut stream=GameFrames{binding:worker.binding(&scope).unwrap(),frames:fixture_inbox(rx),
+                delivered:None,audio_consumed:false};
+            tx.send(fixture_frame(&stream.binding)).unwrap();
+            drop(stream.next_frame(TICK).unwrap().unwrap());
+            let mut frame=fixture_frame(&stream.binding);
+            frame.seq+=1;frame.commit+=1;frame.pts_ns+=37_000_000;
+            match invalid {
+                0=>frame.epoch+=1,
+                1=>frame.seq=0,
+                2=>frame.commit=2,
+                3=>frame.pts_ns=2,
+                4=>frame.width+=1,
+                _=>frame.height+=1,
+            }
+            tx.send(frame).unwrap();
+            assert!(stream.next_frame(TICK).is_err());
+            assert!(!worker.live());
+            assert!(stream.frames.receiver.lock().unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn w51_game_capture_foreign_descriptor_does_not_ack_or_revoke_other_stream(){
+        let (worker,scope)=fixture_worker();
+        let (other,other_scope)=fixture_worker();
+        let (tx,rx)=mpsc::sync_channel(1);
+        let mut stream=GameFrames{binding:worker.binding(&scope).unwrap(),frames:fixture_inbox(rx),
+            delivered:None,audio_consumed:false};
+        let (commands,incoming)=mpsc::channel();
+        let mut frame=fixture_frame(&other.binding(&other_scope).unwrap());
+        frame.commands=commands;
+        tx.send(frame).unwrap();
+        assert!(stream.next_frame(TICK).is_err());
+        assert!(!worker.live() && other.live());
+        assert!(incoming.try_recv().is_err());
+    }
+
+    #[test]
+    fn w51_game_capture_receiver_contention_never_blocks_revocation() {
+        let (worker,scope)=fixture_worker();
+        let (_tx,rx)=mpsc::sync_channel(1);
+        let mut stream=GameFrames{binding:worker.binding(&scope).unwrap(),frames:fixture_inbox(rx),
+            delivered:None,audio_consumed:false};
+        let inbox=stream.frames.clone();
+        let guard=inbox.receiver.lock().unwrap();
+        // Models a bounded receiver wait: retirement cannot wait for it,
+        // but the revocation bit is irreversible and the next check closes it.
+        retire_stream(&worker.live,&inbox);
+        assert!(!worker.live.load(Ordering::Acquire));
+        drop(guard);
+        assert!(stream.next_frame(Duration::ZERO).is_err());
+        assert!(inbox.receiver.lock().unwrap().is_none());
+    }
+
+    #[test]
     fn ui_w12_game_capture_cancel_and_timeout_are_irreversible() {
         let (worker, scope) = fixture_worker();
         let live = worker.live.clone();
         let heartbeat = worker.heartbeat.clone();
         let (_tx, rx) = mpsc::sync_channel(1);
-        let mut frames = GameFrames { binding: worker.binding(&scope).unwrap(), frames: rx,
+        let mut frames = GameFrames { binding: worker.binding(&scope).unwrap(), frames: fixture_inbox(rx),
             delivered:None, audio_consumed:false };
         assert!(frames.next_frame(Duration::ZERO).unwrap().is_none());
         *heartbeat.lock().unwrap() = Instant::now() - LEASE - TICK;
