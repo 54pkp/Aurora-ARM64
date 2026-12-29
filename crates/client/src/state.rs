@@ -2464,8 +2464,16 @@ impl State {
                     VoiceEvent::State(_) => {}
                     VoiceEvent::Settings(settings) if self.online() && self.voice_session_scope.is_some() => {
                         let prior = self.voice_settings.readback.duplex;
+                        let prior_persistence = self.voice_settings.readback.persistence;
                         self.voice_settings = settings.clone();
                         let rb = &mut self.voice_settings.readback;
+                        // Preserve independently the latest current actor's
+                        // storage feedback. Never overwrite legacy preference,
+                        // permission or device projections with this receipt.
+                        if let Some(session) = self.voice_session_scope {
+                            let incoming = if rb.session == Some(session) { rb.persistence } else { Default::default() };
+                            rb.persistence = incoming.merge_current(prior_persistence, session);
+                        }
                         // Only the independent duplex projection gets this
                         // stream floor; older Settings fields retain their
                         // existing behavior. None at a stream is a tombstone.
@@ -5664,6 +5672,52 @@ mod ui_w08_j1_voice_state_tests {
         st.apply(&Event::VoiceScope(None));
         st.apply(&Event::VoiceSessionScope(None));
         assert_eq!(st.voice_duplex_floor, 0);
+    }
+
+
+    #[test]
+    fn w52_voice_persistence_state_merges_only_current_actor_projection() {
+        use model::voice::VoicePersistField::*;
+        let mut st = State::default();
+        let scope = VoiceSessionScope { account: 7, epoch: 19 };
+        let next = VoiceSessionScope { account: 7, epoch: 20 };
+        st.apply(&login(7));
+        st.apply(&Event::Link(crate::Link::Online));
+        st.apply(&Event::VoiceSessionScope(Some(scope)));
+        let mut settings = model::voice::VoiceSettings::default();
+        settings.readback.session = Some(scope);
+        settings.readback.revision = 1;
+        settings.readback.persistence.stage(scope, InputGain, 1, 1);
+        let pending = settings.clone();
+        settings.readback.persistence.settle(scope, 1, 1, false);
+        let failed = settings.clone();
+        st.apply(&Event::Voice(VoiceEvent::Settings(failed.clone())));
+        assert!(st.voice_settings.readback.persistence.failed(scope, 1, InputGain));
+        st.apply(&Event::Voice(VoiceEvent::Settings(pending.clone())));
+        assert!(st.voice_settings.readback.persistence.failed(scope, 1, InputGain));
+        settings.readback.persistence.settle(scope, 1, 1, true);
+        st.apply(&Event::Voice(VoiceEvent::Settings(settings.clone())));
+        st.apply(&Event::Voice(VoiceEvent::Settings(failed.clone())));
+        assert!(!st.voice_settings.readback.persistence.failed(scope, 1, InputGain));
+        // Old settings behavior is unchanged; no persistence result confers a route.
+        assert!(st.voice_settings.readback.input_device.verified_route.is_none());
+
+        st.apply(&Event::VoiceSessionScope(None));
+        st.apply(&Event::VoiceSessionScope(Some(next)));
+        let mut fresh = model::voice::VoiceSettings::default();
+        fresh.readback.session = Some(next);
+        fresh.readback.revision = 1;
+        fresh.readback.persistence.stage(next, Output, 1, 1);
+        fresh.readback.persistence.settle(next, 1, 1, false);
+        st.apply(&Event::Voice(VoiceEvent::Settings(fresh.clone())));
+        st.apply(&Event::Voice(VoiceEvent::Settings(failed)));
+        assert!(!st.voice_settings.readback.persistence.failed(scope, 1, InputGain));
+        assert!(st.voice_settings.readback.persistence.failed(next, 1, Output));
+        st.apply(&Event::Voice(VoiceEvent::Settings(fresh)));
+        assert_eq!(st.voice_session_scope, Some(next));
+        assert!(st.voice_settings.readback.persistence.failed(next, 1, Output));
+        st.apply(&Event::VoiceSessionScope(None));
+        assert_eq!(st.voice_settings.readback.persistence, Default::default());
     }
 
     #[test]

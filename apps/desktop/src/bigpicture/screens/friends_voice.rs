@@ -17,7 +17,7 @@ use i18n::t;
 use model::{Relationship, SteamId};
 use super::group_voice::RoomMembership;
 use model::voice::{AudioDevice, Call, CallEnd, CallPhase, CallTarget, VoiceCallScope, VoiceInviteTicket, VoiceOp,
-    VoiceRoomTicket, VoiceSessionScope, VoiceSettingsChange, VoiceSettingsOutcome, VoiceSettingsTicket};
+    VoicePersistField, VoiceRoomTicket, VoiceSessionScope, VoiceSettingsChange, VoiceSettingsOutcome, VoiceSettingsTicket};
 use client::{Command, State};
 use client::voice::{LeaveReceipt, LeaveStatus, RoomJoinReceipt, RoomJoinStatus};
 use ui::widgets as w;
@@ -3318,6 +3318,20 @@ fn device_route_feedback<'a>(state: &State, session: VoiceSessionScope, input: b
     DeviceRouteFeedback { status, selection, selection_available, problem, receipt }
 }
 
+// Persistence feedback is independent of a verified live route, the
+// pending device request and the current settings-operation receipt.
+fn persistence_label(state: &State, session: VoiceSessionScope, field: VoicePersistField) -> Option<&'static str> {
+    let rb = &state.voice_settings.readback;
+    if session_scope(state) != Some(session) || rb.session != Some(session)
+        || (!call_slot_empty(state) && call_scope(state).is_none())
+        || !rb.persistence.failed(session, rb.revision, field) { return None; }
+    // Selection of a microphone does not certify an open capture stream.
+    Some(match field {
+        VoicePersistField::Input | VoicePersistField::Output => t!("Selected for this session; not saved."),
+        VoicePersistField::InputGain | VoicePersistField::OutputGain => t!("Applied this session; not saved."),
+    })
+}
+
 fn device_row(bp: &mut BigPicture, ui: &mut Ui, panel: &mut Panel, controls: &mut Controls,
     state: &State, input: bool, list: &[AudioDevice], enabled: bool) {
     let Some(session) = controls.session else { return };
@@ -3352,6 +3366,10 @@ fn device_row(bp: &mut BigPicture, ui: &mut Ui, panel: &mut Panel, controls: &mu
         Some(VoiceSettingsOutcome::Preference | VoiceSettingsOutcome::Applied | VoiceSettingsOutcome::SelectedForCapture) | None => None,
     };
     if let Some(label) = label { panel.text(ui, label, false); }
+    let field = if input { VoicePersistField::Input } else { VoicePersistField::Output };
+    if let Some(label) = persistence_label(state, session, field) {
+        panel.stage_text(ui, label, false);
+    }
 }
 
 fn device_option(panel: &mut Panel, bp: &mut BigPicture, ui: &Ui, rect: Rect, clip: Rect, id: Id,
@@ -3761,6 +3779,14 @@ fn settings(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, panel: &mut Panel, cont
                 enabled && scope_ready && if step > 0.0 { volume < 4.0 } else { volume > 0.0 }, press) {
                 controls.choose(Intent::Settings(press));
             }
+        }
+        let field = match target {
+            GainTarget::Input => VoicePersistField::InputGain,
+            GainTarget::Output => VoicePersistField::OutputGain,
+            _ => unreachable!("ordinary settings gain row"),
+        };
+        if let Some(label) = persistence_label(state, session, field) {
+            panel.stage_text(ui, label, false);
         }
     }
     processing_rows(bp, ui, panel, controls, state, baseline, enabled && scope_ready);
@@ -4322,6 +4348,58 @@ mod tests {
         state.voice.call.as_mut().unwrap().phase = CallPhase::Reconnecting;
         assert_eq!(read(&state, &old), t!("In voice chat"));
         assert_eq!(participant_sound_status(&state, state.voice.call.as_ref().unwrap(), &old), None);
+    }
+
+
+    #[test]
+    fn w52_voice_persistence_status_independent_and_wrapped_before_following_controls() {
+        use model::voice::VoicePersistField::*;
+        let (mut state, session, call) = w17_state(CallTarget::Friend(9));
+        state.voice_settings.readback.persistence.stage(session, Input, 4, 1);
+        state.voice_settings.readback.persistence.stage(session, OutputGain, 5, 2);
+        assert!(state.voice_settings.readback.persistence.settle(session, 2, 5, false));
+        let selected = persistence_label(&state, session, Input).unwrap();
+        let applied = persistence_label(&state, session, OutputGain).unwrap();
+        assert_eq!(selected, t!("Selected for this session; not saved."));
+        assert_eq!(applied, t!("Applied this session; not saved."));
+        assert!(persistence_label(&state, session, Output).is_none());
+        assert!(persistence_label(&state, session, InputGain).is_none());
+        let options = devices(&state.voice_devices.as_ref().unwrap().0);
+        assert_eq!(device_route_feedback(&state, session, true, &options).status, DeviceRouteStatus::SelectedUnverified);
+        state.voice_settings.readback.persistence.settle(session, 3, 5, true);
+        assert!(persistence_label(&state, session, Input).is_none());
+        assert!(persistence_label(&state, session, OutputGain).is_none());
+        state.voice_settings.readback.persistence.stage(session, Input, 6, 4);
+        state.voice_settings.readback.revision = 6;
+        state.voice_settings.readback.persistence.settle(session, 4, 6, false);
+        let next = VoiceSessionScope { account: session.account, epoch: session.epoch + 1 };
+        state.voice_session_scope = Some(next);
+        assert!(persistence_label(&state, next, Input).is_none());
+
+        // Actual stage_text measures complete text and advances following
+        // controls. Long localized reason does not create a focus target.
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for scale in [1.0, 1.42, 1.5] {
+                for width in [220.0, 360.0, 684.0] {
+                    let surface = VoiceSurface { view: View::Friend(9), visit: 1, session: Some(session),
+                        call: Some(call), call_presentation: Some((CallPhase::InCall, false)), review: None };
+                    let mut panel = Panel { reader_offer: None, left: 10.0, width, y: 20.0, scale,
+                        input_blocked: false, clip: Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 900.0)),
+                        gate: VoiceGate::new(None, surface, 1, true, false), touch_scroll: false, scroll_key: String::new() };
+                    for label in [selected, applied, "Cette preference est appliquee pour cette session, mais elle reste non enregistree."] {
+                        let y = panel.y;
+                        let galley = voice_wrapped_text(ui, label, w::font_medium(17.0 * scale), width, 8);
+                        assert!(!galley.elided && galley.size().x <= width + 1.0);
+                        panel.stage_text(ui, label, false);
+                        assert!(panel.y >= y + galley.size().y + 21.9 * scale);
+                        assert!(panel.y > y + 7.0 * scale + galley.size().y);
+                    }
+                    assert!(panel.gate.next.rows.is_empty());
+                }
+            }
+        });
+        output.textures_delta.clear();
     }
 
     #[test]

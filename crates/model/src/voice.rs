@@ -239,12 +239,113 @@ impl VoiceDuplexReadback {
     }
 }
 
+
+/// The ordinary preferences that are accepted into the current actor first
+/// and persisted later. No endpoint name, peer ID or device proof is stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VoicePersistField { Input, Output, InputGain, OutputGain }
+
+impl VoicePersistField {
+    fn index(self) -> usize { self as usize }
+    pub fn from_change(change: &VoiceSettingsChange) -> Option<Self> {
+        match change {
+            VoiceSettingsChange::Input(_) => Some(Self::Input),
+            VoiceSettingsChange::Output(_) => Some(Self::Output),
+            VoiceSettingsChange::InputGain(_) => Some(Self::InputGain),
+            VoiceSettingsChange::OutputGain(_) => Some(Self::OutputGain),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VoicePersistOutcome { Pending, Failed, Saved }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct VoicePersistEntry {
+    settings_revision: u64,
+    write_revision: u64,
+    outcome: VoicePersistOutcome,
+}
+
+/// A volatile, field-specific projection carried by the existing Settings
+/// event. Whole-file writes settle all covered accepted fields at once, but
+/// a pending replacement of one field cannot clear another field's failure.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VoicePersistenceReadback {
+    session: Option<VoiceSessionScope>,
+    serial: u64,
+    last_result: u64,
+    fields: [Option<VoicePersistEntry>; 4],
+}
+
+impl VoicePersistenceReadback {
+    pub fn stage(&mut self, session: VoiceSessionScope, field: VoicePersistField,
+        settings_revision: u64, write_revision: u64) {
+        if session.account == 0 || session.epoch == 0 || settings_revision == 0 || write_revision == 0 { return; }
+        if self.session != Some(session) {
+            *self = Self { session: Some(session), ..Self::default() };
+        }
+        let slot = &mut self.fields[field.index()];
+        if slot.is_some_and(|old| old.write_revision >= write_revision || old.settings_revision >= settings_revision) {
+            return;
+        }
+        let Some(serial) = self.serial.checked_add(1) else { return; };
+        *slot = Some(VoicePersistEntry { settings_revision, write_revision, outcome: VoicePersistOutcome::Pending });
+        self.serial = serial;
+    }
+
+    /// Returns whether the visible projection changed. Called only by the
+    /// actor from an eligible actual storage attempt, not a skipped write.
+    pub fn settle(&mut self, session: VoiceSessionScope, write_revision: u64,
+        settings_revision: u64, saved: bool) -> bool {
+        if self.session != Some(session) || write_revision == 0 || write_revision < self.last_result { return false; }
+        let Some(serial) = self.serial.checked_add(1) else { return false; };
+        let mut changed = false;
+        for entry in self.fields.iter_mut().flatten() {
+            if entry.write_revision > write_revision || entry.settings_revision > settings_revision
+                || entry.outcome == VoicePersistOutcome::Saved { continue; }
+            let outcome = if saved { VoicePersistOutcome::Saved } else { VoicePersistOutcome::Failed };
+            if entry.outcome != outcome {
+                entry.outcome = outcome;
+                changed = true;
+            }
+        }
+        if changed || write_revision > self.last_result {
+            self.last_result = write_revision;
+            self.serial = serial;
+            return true;
+        }
+        false
+    }
+
+    pub fn failed(&self, session: VoiceSessionScope, settings_revision: u64, field: VoicePersistField) -> bool {
+        self.session == Some(session) && session.account != 0 && session.epoch != 0
+            && self.fields[field.index()].is_some_and(|entry|
+                entry.settings_revision <= settings_revision && entry.outcome == VoicePersistOutcome::Failed)
+    }
+
+    /// Merge this projection alone. A delayed Settings snapshot or a retired
+    /// actor cannot undo a newer failure, replacement, or successful write.
+    pub fn merge_current(self, prior: Self, session: VoiceSessionScope) -> Self {
+        let incoming = (self.session == Some(session)).then_some(self);
+        let previous = (prior.session == Some(session)).then_some(prior);
+        match (incoming, previous) {
+            (Some(next), Some(old)) if next.serial <= old.serial => old,
+            (Some(next), _) => next,
+            (None, Some(old)) => old,
+            _ => Self::default(),
+        }
+    }
+}
+
 /// Actor readback travels with the existing Settings event, never on disk.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct VoiceSettingsReadback {
     pub session: Option<VoiceSessionScope>,
     pub revision: u64,
     pub receipt: Option<VoiceSettingsReceipt>,
+    pub persistence: VoicePersistenceReadback,
     /// Only the original actor/worker response may certify these preferences
     /// as configured in a particular engine. This does not certify capture.
     pub processing_applied: Option<(VoiceCallScope, u64, VoiceGateLevel, bool)>,
@@ -358,6 +459,47 @@ pub enum VoiceEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+
+    #[test]
+    fn w52_voice_persistence_scoped_projection_rejects_late_results_and_snapshots() {
+        use VoicePersistField::*;
+        let session = VoiceSessionScope { account: 7, epoch: 11 };
+        let next = VoiceSessionScope { account: 7, epoch: 12 };
+        let mut p = VoicePersistenceReadback::default();
+        p.stage(session, Input, 1, 1);
+        let pending = p;
+        assert!(p.settle(session, 1, 1, false));
+        let failed = p;
+        assert!(p.failed(session, 1, Input));
+        assert!(!p.failed(session, 0, Input));
+        assert!(!p.failed(next, 1, Input));
+        assert_eq!(pending.merge_current(failed, session), failed);
+        p.stage(session, Output, 2, 2);
+        assert!(p.failed(session, 2, Input));
+        assert!(!p.failed(session, 2, Output));
+        p.stage(session, Input, 3, 3);
+        assert!(!p.failed(session, 3, Input));
+        assert!(p.settle(session, 2, 2, false));
+        assert!(!p.failed(session, 3, Input));
+        assert!(p.failed(session, 3, Output));
+        assert!(p.settle(session, 3, 3, true));
+        assert!(!p.failed(session, 3, Input));
+        assert!(!p.failed(session, 3, Output));
+        assert!(!p.settle(session, 1, 1, false));
+        assert!(!p.settle(session, 3, 3, false));
+        assert_eq!(failed.merge_current(p, session), p);
+        assert_eq!(failed.merge_current(Default::default(), next), Default::default());
+        let mut replacement = VoicePersistenceReadback::default();
+        replacement.stage(next, InputGain, 1, 1);
+        assert!(!replacement.settle(session, 200, 200, false));
+        assert_eq!(p.merge_current(replacement, next), replacement);
+        let mut settings = VoiceSettings::default();
+        settings.readback.persistence = failed;
+        let bytes = serde_json::to_vec(&settings).unwrap();
+        let restored: VoiceSettings = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(restored.readback.persistence, Default::default());
+    }
 
     #[test]
     fn the_normal_volume_isnt_stored() {
