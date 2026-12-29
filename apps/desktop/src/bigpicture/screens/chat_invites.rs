@@ -174,6 +174,13 @@ fn group_text_channel(group: &model::ChatGroup, expected: u64, room: u64) -> boo
         && super::group_voice::unique_channel(group, room).is_some_and(|c| !c.voice_allowed)
 }
 
+// Both invitation routes act on an already received history row. The
+// current history role, not a cached same-number room, authorizes it.
+fn group_invite_history(group: &model::ChatGroup, expected: u64, room: u64, owner: SteamId) -> bool {
+    group_text_channel(group, expected, room)
+        && group.effective_permissions(model::steam_id_to_account(owner)).can_view_history
+}
+
 impl GroupInviteTicket {
     fn new(login: Option<GroupInviteLogin>, target: ChatTarget, from: SteamId, time: u64,
         ordinal: u32, index: usize, text: &str, reference: Option<&model::GroupInviteRef>) -> Option<Self>
@@ -211,7 +218,7 @@ impl GroupInviteTicket {
                     .then(|| Self::new(login, self.target, m.from, m.time, 0, self.index, &m.text, m.group_invite.as_ref())))
                 .flatten(),
             ChatTarget::Group(group, room) => state.chat_groups.get(&group)
-                .filter(|g| group_text_channel(g, group, room))
+                .filter(|g| group_invite_history(g, group, room, self.login.owner))
                 .and_then(|_| state.group_messages.get(&(group, room)))
                 .and_then(|v| {
                     let mut same_key = v.iter().filter(|m| (m.group_id, m.chat_id, m.time, m.ordinal)
@@ -278,9 +285,44 @@ enum GroupReviewPhase {
     Joining(ScopedGroupPending, model::GroupInviteInfo),
     Unknown,
     Confirmed(model::GroupInviteInfo),
+    ConfirmedRevoked,
 }
 #[derive(Clone)]
-struct GroupReview { ticket: GroupInviteTicket, at: std::time::Instant, phase: GroupReviewPhase }
+struct GroupReview {
+    ticket: GroupInviteTicket,
+    at: std::time::Instant,
+    phase: GroupReviewPhase,
+    destination_observed: bool,
+}
+impl GroupReview {
+    // A transiently missing/denied destination must not resurrect an old
+    // Resolve nonce or Open-group permission when that same number returns.
+    fn revalidate_destination(&mut self, state: &client::State, now: u64) -> bool {
+        match &self.phase {
+            GroupReviewPhase::Preview(info, _) => {
+                let member = GroupInviteUi::open_member(state, info);
+                if !GroupInviteUi::info_is_current(state, &self.ticket, info, now)
+                    || (self.destination_observed && !member) {
+                    self.phase = GroupReviewPhase::Denied;
+                    return true;
+                }
+                self.destination_observed |= member;
+            }
+            GroupReviewPhase::Confirmed(info) => {
+                let member = GroupInviteUi::open_member(state, info);
+                if !member && (self.destination_observed || state.chat_groups.contains_key(&info.group_id)) {
+                    // Keep the confirmed write outcome, but retire its local
+                    // navigation authority. Only a fresh read-only resolve.
+                    self.phase = GroupReviewPhase::ConfirmedRevoked;
+                    return true;
+                }
+                self.destination_observed |= member;
+            }
+            _ => {}
+        }
+        false
+    }
+}
 
 #[derive(Clone, Copy)]
 struct GroupPresentation {
@@ -398,6 +440,10 @@ impl GroupInviteUi {
                 }
                 _ => {}
             }
+            if review.revalidate_destination(&f.app.state, super::now_unix()) {
+                this.presented = None;
+                this.tap = super::chat_emoticons::VisibleTap::default();
+            }
             if let GroupReviewPhase::Preview(info, _) = &review.phase
                 && let Some(delay) = group_preview_expiry_delay(info.expires, super::now_unix())
             {
@@ -484,6 +530,7 @@ impl GroupInviteUi {
                 GroupReviewPhase::Denied => (1, t!("Invitation unavailable · Retry preview").into()),
                 GroupReviewPhase::Joining(_, _) => (0, t!("Join request pending").into()),
                 GroupReviewPhase::Unknown => (1, t!("Join not confirmed · Recheck membership").into()),
+                GroupReviewPhase::ConfirmedRevoked => (1, t!("Membership confirmed · Recheck group").into()),
                 GroupReviewPhase::Confirmed(info) => {
                     if Self::open_member(state, info) { (4, t!("Open group").into()) }
                     else { (1, t!("Membership confirmed · Recheck group").into()) }
@@ -545,7 +592,7 @@ impl GroupInviteUi {
                     ticket.reference.clone(), group_wake(ui.ctx()))
                     .and_then(|p| ScopedGroupPending::new(p, ticket.login, client::GroupOp::Resolve));
                 self.review = Some(GroupReview { ticket: ticket.clone(), at: std::time::Instant::now(),
-                    phase: pending.map(GroupReviewPhase::Waiting).unwrap_or(GroupReviewPhase::Denied) });
+                    destination_observed: false, phase: pending.map(GroupReviewPhase::Waiting).unwrap_or(GroupReviewPhase::Denied) });
             }
             3 | 4 => {
                 let Some(review) = self.review.as_mut().filter(|r| &r.ticket == ticket) else { return; };
@@ -706,6 +753,8 @@ struct ManageForm {
     phase: ManagePhase,
     first: u64,
     armed: Option<(Id,u64)>,
+    armed_rect: Option<(Id, Rect)>,
+    tap: super::chat_emoticons::VisibleTap,
     voice_layout: Option<VoiceManageLayout>,
     return_focus: Id,
     status: Option<&'static str>,
@@ -742,9 +791,47 @@ impl ManageForm {
         self.armed = None;
         ready && frame > self.first
     }
+    fn stable_hit(&mut self, key: Id, frame: u64, hit: ManageHit, ui: &Ui) -> bool {
+        if !hit.focused {
+            if self.armed_rect.is_some_and(|(id, _)| id == key) {
+                self.armed_rect = None;
+                self.tap = super::chat_emoticons::VisibleTap::default();
+            }
+            return self.stable(key, frame, false, false);
+        }
+        if self.armed_rect != Some((key, hit.rect)) {
+            self.armed = None;
+            self.tap = super::chat_emoticons::VisibleTap::default();
+        }
+        let released = self.tap.release(ui, &[(key, hit.rect)]);
+        let ready = self.stable(key, frame, true, hit.activated);
+        self.armed_rect = (!hit.activated).then_some((key, hit.rect));
+        ready && (!hit.pointer_click || released == Some(key))
+    }
+
     fn reset(&mut self, frame: u64) {
         self.first = frame;
         self.armed = None;
+        self.armed_rect = None;
+        self.tap = super::chat_emoticons::VisibleTap::default();
+    }
+
+    // Keep drafts local, but a disappeared/now-ineligible selected identity
+    // cannot remain a reviewed invitee when the same number reappears.
+    fn revalidate_selection(&mut self, state: &client::State, frame: u64) -> bool {
+        if !matches!(self.phase, ManagePhase::Edit | ManagePhase::Review(_)) { return false; }
+        let group = if let ManageKind::Invite(g) = self.kind { Some(g) } else { None };
+        let previous = self.selected.len();
+        let login = self.login;
+        self.selected.retain(|id| eligible_friend(state, login, group, *id));
+        let invalid_review = matches!(&self.phase, ManagePhase::Review(intent)
+            if !intent.valid(state, self.login) || self.intent().as_ref() != Some(intent));
+        if self.selected.len() != previous || invalid_review {
+            self.phase = ManagePhase::Edit;
+            self.status = Some(t!("Check the name, selected friends, and current permissions before review"));
+            self.reset(frame);
+            true
+        } else { false }
     }
     fn sync_voice_layout(&mut self, frame: u64, layout: VoiceManageLayout) {
         if matches!(self.kind, ManageKind::Voice(_)) && self.voice_layout != Some(layout) {
@@ -764,6 +851,8 @@ impl ManageForm {
         }
         self.keyboard = false;
         self.armed = None;
+        self.armed_rect = None;
+        self.tap = super::chat_emoticons::VisibleTap::default();
     }
     fn poll(&mut self, ctx: &egui::Context, frame: u64) {
         let ManagePhase::Pending(intent,pending,at) = &self.phase else {return;};
@@ -786,7 +875,30 @@ impl ManageForm {
     }
 }
 #[derive(Default, Clone)]
-struct ManageState { form: Option<ManageForm>, frame: Option<u64>, open: bool }
+struct ManageState {
+    form: Option<ManageForm>, frame: Option<u64>, open: bool,
+    entry_scope: Option<(GroupInviteLogin, GroupManagePlace, u64)>,
+    entry_paint: Option<(Id, Rect, u64)>,
+    entry_tap: super::chat_emoticons::VisibleTap,
+}
+impl ManageState {
+    fn reset_entry(&mut self) {
+        self.entry_paint = None;
+        self.entry_tap = super::chat_emoticons::VisibleTap::default();
+    }
+    fn entry_hit(&mut self, id: Id, frame: u64, hit: ManageHit, ui: &Ui) -> bool {
+        if !hit.focused {
+            if self.entry_paint.is_some_and(|(old, _, _)| old == id) { self.reset_entry(); }
+            return false;
+        }
+        let stable = self.entry_paint.is_some_and(|(old, rect, at)|
+            old == id && rect == hit.rect && at.checked_add(1) == Some(frame));
+        if !stable { self.entry_tap = super::chat_emoticons::VisibleTap::default(); }
+        let released = self.entry_tap.release(ui, &[(id, hit.rect)]);
+        self.entry_paint = (!hit.activated).then_some((id, hit.rect, frame));
+        stable && hit.activated && (!hit.pointer_click || released == Some(id))
+    }
+}
 
 fn manage_key() -> Id { Id::unique("bp-group-management") }
 fn manage_entry(place: GroupManagePlace, kind: ManageKind) -> Id {
@@ -805,13 +917,49 @@ pub(super) fn retire_group_surfaces(bp: &mut BigPicture, ui: &Ui, f: &Frame<'_>)
     let page = bp.page();
     let login = GroupInviteLogin::from_frame(f);
     if let Some(mut invites) = ui.ctx().data(|d| d.get_temp::<GroupInviteUi>(GroupInviteUi::key(bp.in_game()))) {
-        if invites.review.as_ref().is_some_and(|r| !matches!(&page, Page::Chat(t) if *t == r.ticket.target)
-            || login != Some(r.ticket.login)) {
-            invites.retire_review();
-            invites.frame = None;
-            invites.view = None;
-            invites.store(bp,ui);
+        let mut changed = false;
+        if let Some(review) = invites.review.as_mut() {
+            let same_view = matches!(&page, Page::Chat(t) if *t == review.ticket.target);
+            let same_login = login == Some(review.ticket.login);
+            let owned_focus = (0..=4).any(|phase| bp.focus.current == Some(review.ticket.widget_id(phase)));
+            let source_live = same_view && same_login && review.ticket.live(&f.app.state, login);
+            if !source_live {
+                if same_view && owned_focus {
+                    let history = same_login && match review.ticket.target {
+                        ChatTarget::Friend(_) => true,
+                        ChatTarget::Group(group, room) => f.app.state.chat_groups.get(&group)
+                            .is_some_and(|g| group_invite_history(g, group, room, review.ticket.login.owner)),
+                    };
+                    if history {
+                        restore_focus_after_invite(bp, true, None);
+                    } else {
+                        // No guessed composer/history target after permission
+                        // or login loss: let the current actual page reconcile.
+                        bp.focus.take_press();
+                        bp.focus.retire_drawer_pointer_for_repaint();
+                        bp.focus.current = None; bp.preferred = None;
+                        bp.focus.moved = true;
+                    }
+                }
+                invites.retire_review();
+                invites.frame = None;
+                invites.view = None;
+                changed = true;
+            } else if review.revalidate_destination(&f.app.state, super::now_unix()) {
+                if owned_focus {
+                    // Same still-visible message, new read-only Preview.
+                    let id = review.ticket.widget_id(1);
+                    bp.focus.take_press();
+                    bp.focus.retire_drawer_pointer_for_repaint();
+                    bp.focus.current = Some(id); bp.preferred = Some(id);
+                    bp.focus.by_pointer = false; bp.focus.moved = true;
+                }
+                invites.presented = None;
+                invites.tap = super::chat_emoticons::VisibleTap::default();
+                changed = true;
+            }
         }
+        if changed { invites.store(bp,ui); ui.ctx().request_repaint(); }
     }
     if let Some(mut state) = ui.ctx().data(|d| d.get_temp::<ManageState>(manage_key())) {
         if state.open && let Some(form) = state.form.as_mut() {
@@ -871,8 +1019,10 @@ fn voice_manage_galley(ui: &Ui, width: f32, scale: f32, text: &str, color: egui:
 fn voice_draft_label(name: &str) -> String {
     format!("{}: {}", t!("Channel name"), name)
 }
+#[derive(Clone, Copy)]
+struct ManageHit { focused: bool, activated: bool, pointer_click: bool, rect: Rect }
 fn manage_row(bp: &mut BigPicture, ui: &Ui, f: &Frame<'_>, id: Id, left: f32, y: &mut f32,
-    width: f32, s: f32, label: &str, detail: Option<&str>, enabled: bool) -> (bool,bool)
+    width: f32, s: f32, label: &str, detail: Option<&str>, enabled: bool) -> ManageHit
 {
     use super::super::steam_ui::primitives::sp_row_action;
     let h = (52.0*s).max(super::paint::MIN_HIT_TARGET_PX);
@@ -887,12 +1037,13 @@ fn manage_row(bp: &mut BigPicture, ui: &Ui, f: &Frame<'_>, id: Id, left: f32, y:
         if let Some(r) = &hit.response {
             r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button,true,label));
         }
-        return (complete && hit.focused, complete && hit.activated);
+        return ManageHit { focused: complete && hit.focused, activated: complete && hit.activated,
+            pointer_click: hit.response.as_ref().is_some_and(|r| r.clicked_by(egui::PointerButton::Primary)), rect };
     }
     ui.painter().rect_filled(rect,super::paint::radius(3.0*s),SpPalette::GREYNEUTRAL_6);
     super::paint::line(ui.painter(),pos2(rect.left()+12.0*s,rect.center().y),egui::Align2::LEFT_CENTER,
         label,super::w::font_medium(17.0*s),SpPalette::GREYNEUTRAL_11,(rect.width()-24.0*s).max(1.0));
-    (false,false)
+    ManageHit { focused: false, activated: false, pointer_click: false, rect }
 }
 
 fn kind_label(kind: ManageKind) -> &'static str { match kind {
@@ -944,6 +1095,11 @@ pub(super) fn group_management(bp: &mut BigPicture, ui: &Ui, f: &mut Frame<'_>,
     let active = active && ui.is_enabled() && super::super::handoff::focused(ui.ctx())
         && !scrolling && ui.opacity() >= 0.99 && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard();
     let mut state = ui.ctx().data(|d| d.get_temp::<ManageState>(manage_key())).unwrap_or_default();
+    let entry_scope = login.filter(|_| active).map(|login| (login, place, bp.page_focus_epoch));
+    if state.entry_scope != entry_scope || entry_scope.is_none() {
+        state.reset_entry();
+        state.entry_scope = entry_scope;
+    }
     if let Some(form) = state.form.as_mut() {
         if login != Some(form.login) || form.place != place || form.visit != bp.page_focus_epoch {
             form.retire();
@@ -954,6 +1110,25 @@ pub(super) fn group_management(bp: &mut BigPicture, ui: &Ui, f: &mut Frame<'_>,
     if state.open && !state.frame.is_some_and(|prev|prev==frame || prev.checked_add(1)==Some(frame)) {
         if let Some(form)=state.form.as_mut() {form.retire();}
         state.open=false;
+    }
+    // Permission/target loss retires unsubmitted review instead of allowing
+    // a same-number group to revive it later. Preserve uncertain writes as
+    // exact Result receipts; never automatically retry.
+    let lost_permission = state.open && state.form.as_ref().is_some_and(|form|
+        !matches!(form.phase, ManagePhase::Result(..)) && !manage_permitted(&f.app.state, form.login, form.kind));
+    if lost_permission {
+        if let Some(form) = state.form.as_mut() { form.retire(); }
+        if !state.form.as_ref().is_some_and(|form| matches!(form.phase, ManagePhase::Result(..))) {
+            state.form = None;
+        }
+        state.open = false;
+        state.reset_entry();
+        bp.osk.reset_focus();
+        bp.focus.take_press();
+        bp.focus.retire_drawer_pointer_for_repaint();
+        bp.focus.current = None; bp.preferred = None;
+        bp.focus.moved = true;
+        ui.ctx().request_repaint();
     }
     state.frame=Some(frame);
     if let GroupManagePlace::Voice(group) = place
@@ -973,22 +1148,23 @@ pub(super) fn group_management(bp: &mut BigPicture, ui: &Ui, f: &mut Frame<'_>,
             let existing=state.form.as_ref().is_some_and(|form|form.place==place && form.kind==kind
                 && matches!(form.phase,ManagePhase::Result(..)));
             let entry=manage_entry(place,kind);
-            let (focused,hit)=manage_row(bp,ui,f,entry,left,&mut y,width,s,
+            let hit=manage_row(bp,ui,f,entry,left,&mut y,width,s,
                 if existing {t!("Review previous group request")} else {kind_label(kind)},None,
                 active && (permitted || existing));
             if !permitted && !existing {
                 manage_note(ui,f,left,&mut y,width,s,t!("Unavailable: current group permission or login required"));
             }
-            if hit && focused && !bp.focus.moved && let Some(login)=login {
+            if state.entry_hit(entry,frame,hit,ui) && !bp.focus.moved && !lost_permission && let Some(login)=login {
                 if existing {
                     if let Some(form)=state.form.as_mut() {form.visit=bp.page_focus_epoch;form.reset(frame);}
                 } else if permitted {
                     state.form=Some(ManageForm {kind,login,place,visit:bp.page_focus_epoch,name:String::new(),
                         selected:vec![],page:0,keyboard:false,phase:ManagePhase::Edit,first:frame,armed:None,
-                        voice_layout:None,return_focus:entry,status:None,refreshed_unknown:false});
+                        armed_rect:None,tap:Default::default(),voice_layout:None,return_focus:entry,status:None,refreshed_unknown:false});
                 }
                 state.open=state.form.is_some();
                 if state.open {
+                    state.reset_entry();
                     if let Some(form)=state.form.as_ref() {bp.preferred=Some(form.key("cancel",0));}
                     ui.ctx().request_repaint();
                     break;
@@ -1001,7 +1177,15 @@ pub(super) fn group_management(bp: &mut BigPicture, ui: &Ui, f: &mut Frame<'_>,
         }
     }
     let Some(mut form)=state.form.take() else {return (y,false);};
-    if !active { form.armed = None; }
+    if !active { form.reset(frame); }
+    if form.revalidate_selection(&f.app.state, frame) {
+        let cancel = form.key("cancel",0);
+        bp.focus.take_press();
+        bp.focus.retire_drawer_pointer_for_repaint();
+        bp.focus.current = Some(cancel); bp.preferred = Some(cancel);
+        bp.focus.moved = true;
+        ui.ctx().request_repaint();
+    }
     form.sync_voice_layout(frame, VoiceManageLayout { clip: ui.clip_rect().intersect(f.view),
         origin: pos2(left, y), width, scale: s });
     form.poll(ui.ctx(),frame);
@@ -1047,12 +1231,12 @@ pub(super) fn group_management(bp: &mut BigPicture, ui: &Ui, f: &mut Frame<'_>,
                     } else {
                         format!("{}: {}", t!("Name"), form.name)
                     };
-                    let (focus,hit)=manage_row(bp,ui,f,name_id,left,&mut y,width,s,&label,Some(t!("Edit")),editable);
+                    let hit=manage_row(bp,ui,f,name_id,left,&mut y,width,s,&label,Some(t!("Edit")),editable);
                     if (matches!(form.kind,ManageKind::Voice(_)) || !form.name.trim().is_empty())
                         && !valid_group_name(form.name.trim()){
                         manage_note(ui,f,left,&mut y,width,s,t!("Enter a channel or group name of at most 100 characters"));
                     }
-                    if form.stable(name_id,frame,focus,hit) && !bp.focus.moved {
+                    if form.stable_hit(name_id,frame,hit,ui) && !bp.focus.moved {
                         form.keyboard=true;bp.osk.reset_focus();bp.focus.pause_frame();form.reset(frame);ui.ctx().request_repaint();
                     }
                 }
@@ -1069,9 +1253,9 @@ pub(super) fn group_management(bp: &mut BigPicture, ui: &Ui, f: &mut Frame<'_>,
                     for id in candidates.into_iter().skip(form.page*PAGE).take(PAGE) {
                         let key=form.key("friend",id);
                         let chosen=form.selected.contains(&id);
-                        let (focus,hit)=manage_row(bp,ui,f,key,left,&mut y,width,s,&friend_name(&f.app.state,id),
+                        let hit=manage_row(bp,ui,f,key,left,&mut y,width,s,&friend_name(&f.app.state,id),
                             Some(if chosen{t!("Selected")}else{t!("Select")}),editable);
-                        if form.stable(key,frame,focus,hit) && !bp.focus.moved {
+                        if form.stable_hit(key,frame,hit,ui) && !bp.focus.moved {
                             if chosen{form.selected.retain(|old|*old!=id);}
                             else if matches!(form.kind,ManageKind::Invite(_)){form.selected=vec![id];}
                             else if form.selected.len()<64{form.selected.push(id);}
@@ -1082,15 +1266,15 @@ pub(super) fn group_management(bp: &mut BigPicture, ui: &Ui, f: &mut Frame<'_>,
                     for (tag,label,can,next) in [("previous",t!("Previous"),form.page>0,form.page.saturating_sub(1)),
                         ("next",t!("Next"),form.page+1<pages,form.page+1)] {
                         let key=form.key(tag,0);
-                        let (focus,hit)=manage_row(bp,ui,f,key,left,&mut y,width,s,label,None,editable&&can);
-                        if form.stable(key,frame,focus,hit) && !bp.focus.moved {form.page=next;form.reset(frame);}
+                        let hit=manage_row(bp,ui,f,key,left,&mut y,width,s,label,None,editable&&can);
+                        if form.stable_hit(key,frame,hit,ui) && !bp.focus.moved {form.page=next;form.reset(frame);}
                     }
                 }
                 let review=form.key("review",0);
                 let intent=form.intent().filter(|i|i.valid(&f.app.state,form.login));
                 if intent.is_none(){manage_note(ui,f,left,&mut y,width,s,t!("Check the name, selected friends, and current permissions before review"));}
-                let (focus,hit)=manage_row(bp,ui,f,review,left,&mut y,width,s,t!("Review"),None,editable&&intent.is_some()&&!form.keyboard);
-                if !form.keyboard && form.stable(review,frame,focus,hit) && !bp.focus.moved
+                let hit=manage_row(bp,ui,f,review,left,&mut y,width,s,t!("Review"),None,editable&&intent.is_some()&&!form.keyboard);
+                if !form.keyboard && form.stable_hit(review,frame,hit,ui) && !bp.focus.moved
                     && let Some(intent)=intent {form.phase=ManagePhase::Review(intent);form.reset(frame);bp.preferred=Some(cancel_id);}
             }
             ManagePhase::Review(intent) => {
@@ -1100,9 +1284,9 @@ pub(super) fn group_management(bp: &mut BigPicture, ui: &Ui, f: &mut Frame<'_>,
                 intent.hash(&mut digest);
                 let key=form.key("confirm",digest.finish());
                 let same=form.intent().as_ref()==Some(&intent);
-                let (focus,hit)=manage_row(bp,ui,f,key,left,&mut y,width,s,kind_label(form.kind),
+                let hit=manage_row(bp,ui,f,key,left,&mut y,width,s,kind_label(form.kind),
                     Some(t!("Confirm")),editable&&same&&intent.valid(&f.app.state,form.login));
-                if form.stable(key,frame,focus,hit) && !bp.focus.moved {
+                if form.stable_hit(key,frame,hit,ui) && !bp.focus.moved {
                     if let Some(pending)=intent.dispatch(f,form.login,ui.ctx()) {
                         form.refreshed_unknown=false;
                         form.phase=ManagePhase::Pending(intent,pending,std::time::Instant::now());
@@ -1110,8 +1294,8 @@ pub(super) fn group_management(bp: &mut BigPicture, ui: &Ui, f: &mut Frame<'_>,
                     form.reset(frame);
                 }
                 let back=form.key("edit",0);
-                let (focus,hit)=manage_row(bp,ui,f,back,left,&mut y,width,s,t!("Edit"),None,active);
-                if form.stable(back,frame,focus,hit) && !bp.focus.moved {
+                let hit=manage_row(bp,ui,f,back,left,&mut y,width,s,t!("Edit"),None,active);
+                if form.stable_hit(back,frame,hit,ui) && !bp.focus.moved {
                     form.phase = ManagePhase::Edit;
                     form.reset(frame);
                     let opener = form.key("review", 0);
@@ -1148,8 +1332,8 @@ pub(super) fn group_management(bp: &mut BigPicture, ui: &Ui, f: &mut Frame<'_>,
                 };
                 manage_note(ui,f,left,&mut y,width,s,label);
                 let refresh=form.key("refresh",0);
-                let (focus,hit)=manage_row(bp,ui,f,refresh,left,&mut y,width,s,t!("Refresh groups"),None,active&&login==Some(form.login));
-                if form.stable(refresh,frame,focus,hit)&&!bp.focus.moved{
+                let hit=manage_row(bp,ui,f,refresh,left,&mut y,width,s,t!("Refresh groups"),None,active&&login==Some(form.login));
+                if form.stable_hit(refresh,frame,hit,ui)&&!bp.focus.moved{
                     f.app.client.send(client::Command::LoadChatGroups);form.refreshed_unknown=true;form.reset(frame);
                 }
                 if matches!(form.phase,ManagePhase::Result(_,ManageOutcome::Unknown)){
@@ -1157,9 +1341,9 @@ pub(super) fn group_management(bp: &mut BigPicture, ui: &Ui, f: &mut Frame<'_>,
                     // list can discard an unknown result. It sends no request
                     // and never retries the affected write.
                     let key=form.key("ack-unknown",0);
-                    let (focus,hit)=manage_row(bp,ui,f,key,left,&mut y,width,s,t!("I checked the result · Discard draft"),None,
+                    let hit=manage_row(bp,ui,f,key,left,&mut y,width,s,t!("I checked the result · Discard draft"),None,
                         active&&form.refreshed_unknown);
-                    if form.stable(key,frame,focus,hit)&&!bp.focus.moved {
+                    if form.stable_hit(key,frame,hit,ui)&&!bp.focus.moved {
                         state.open=false;
                         bp.focus.current=Some(form.return_focus);bp.preferred=Some(form.return_focus);
                         state.form=None;
@@ -1169,16 +1353,16 @@ pub(super) fn group_management(bp: &mut BigPicture, ui: &Ui, f: &mut Frame<'_>,
                 }
                 if let Some(gid)=open{
                     let key=form.key("open",gid);
-                    let (focus,hit)=manage_row(bp,ui,f,key,left,&mut y,width,s,t!("Open group"),None,active&&login==Some(form.login));
-                    if form.stable(key,frame,focus,hit)&&!bp.focus.moved{
+                    let hit=manage_row(bp,ui,f,key,left,&mut y,width,s,t!("Open group"),None,active&&login==Some(form.login));
+                    if form.stable_hit(key,frame,hit,ui)&&!bp.focus.moved{
                         bp.open(Page::Group(gid),f.now);state.open=false;
                     }
                 }
             }
         }
-        let (focus,hit)=manage_row(bp,ui,f,cancel_id,left,&mut y,width,s,
+        let hit=manage_row(bp,ui,f,cancel_id,left,&mut y,width,s,
             if matches!(form.phase,ManagePhase::Result(..)){t!("Close")}else{t!("Cancel")},None,active);
-        if form.stable(cancel_id,frame,focus,hit)&&!bp.focus.moved{
+        if form.stable_hit(cancel_id,frame,hit,ui)&&!bp.focus.moved{
             let keep=matches!(form.phase,ManagePhase::Pending(..) | ManagePhase::Result(_,ManageOutcome::Unknown));
             form.retire();
             bp.osk.reset_focus();
@@ -1189,7 +1373,10 @@ pub(super) fn group_management(bp: &mut BigPicture, ui: &Ui, f: &mut Frame<'_>,
             return(y,true);
         }
     }
-    if form.armed.is_some_and(|(id,_)|bp.focus.current!=Some(id)){form.armed=None;}
+    if form.armed.is_some_and(|(id,_)|bp.focus.current!=Some(id)) {
+        form.armed = None; form.armed_rect = None;
+        form.tap = super::chat_emoticons::VisibleTap::default();
+    }
     state.form=Some(form);
     ui.ctx().data_mut(|d|d.insert_temp(manage_key(),state));
     (y,true)
@@ -1299,7 +1486,8 @@ fn raw_tail(state: &client::State, target: ChatTarget) -> Option<(SteamId, u64, 
         ChatTarget::Group(group, room) => {
             let stored = state.chat_groups.get(&group)?;
             if room == 0 || group == 0 || stored.id != group { return None; }
-            let channel = stored.channel(room).filter(|c| !c.voice_allowed)?;
+            if !group_invite_history(stored, group, room, state.steam_id) { return None; }
+            let channel = super::group_voice::unique_channel(stored, room).filter(|c| !c.voice_allowed)?;
             let m = super::chat_history::newest_room_message(group, room,
                 state.group_messages.get(&(group, room))?)?;
             if !super::chat_history::group_history_current(
@@ -1765,7 +1953,12 @@ pub(super) fn shortcut(bp: &mut BigPicture, ui: &Ui, f: &Frame, target: ChatTarg
     let mut guard = ui.ctx().data(|d| d.get_temp::<InviteGuard>(guard_key(bp.in_game()))).unwrap_or_default();
     let account_scope = Id::unique(("bp-chat-invite-owner", state.steam_id));
     guard.bind_session(account_scope, logical_scope, scope);
-    let allowed = guard.allow(online, tail_id);
+    let source_allowed = match target {
+        ChatTarget::Friend(_) => true,
+        ChatTarget::Group(group, room) => state.chat_groups.get(&group)
+            .is_some_and(|g| group_invite_history(g, group, room, state.steam_id)),
+    };
+    let allowed = guard.allow(online && source_allowed, tail_id);
     let steam_skin = super::chat_history::is_steam_skin(ui.ctx());
     let url_open = steam_skin && ui.ctx().data(|d|
         d.get_temp::<Option<String>>(Id::unique(("bp-chat-pending-url", target))).flatten().is_some());
@@ -2144,7 +2337,7 @@ mod tests {
         let mut form = ManageForm {
             kind: ManageKind::Voice(3), login, place: GroupManagePlace::Voice(3), visit: 5,
             name: "fixture".into(), selected: vec![], page: 0, keyboard: false, phase: ManagePhase::Edit,
-            first: 1, armed: None, voice_layout: None,
+            first: 1, armed: None, armed_rect: None, tap: Default::default(), voice_layout: None,
             return_focus: Id::unique("fixture-entry"), status: None,
             refreshed_unknown: false,
         };
@@ -2194,6 +2387,102 @@ mod tests {
             }
         });
         out.textures_delta.clear();
+    }
+
+    #[test]
+    fn w52_invite_revoke_history_permission_and_destination_reappearance_require_fresh_preview() {
+        let (mut state, login, tickets) = group_ticket_fixture();
+        let ticket = &tickets[0];
+        assert!(ticket.live(&state, Some(login)));
+        let group = state.chat_groups.get_mut(&3).unwrap();
+        group.role_actions = vec![model::ChatRoleActions { role_id: 1, can_chat: true, ..Default::default() }];
+        group.default_role_id = 1;
+        assert!(!ticket.live(&state, Some(login)), "chat alone does not authorize the old history row");
+        state.chat_groups.get_mut(&3).unwrap().role_actions[0].can_view_history = true;
+        assert!(ticket.live(&state, Some(login)));
+        let info = model::GroupInviteInfo { key: ticket.reference.key(), group_id: 5, chat_id: 6,
+            name: "fixture".into(), avatar_url: None, member_count: 1, banned: false,
+            kick_expires: 0, expires: 20, already_member: true };
+        let destination = model::ChatGroup { id: 5, my_rank: 50,
+            rooms: vec![model::ChatRoomChannel { id: 6, ..Default::default() }], ..Default::default() };
+        state.chat_groups.insert(5, destination.clone());
+        let mut preview = GroupReview { ticket: ticket.clone(), at: std::time::Instant::now(),
+            phase: GroupReviewPhase::Preview(info.clone(), 99), destination_observed: false };
+        assert!(!preview.revalidate_destination(&state, 19) && preview.destination_observed);
+        state.chat_groups.remove(&5);
+        assert!(preview.revalidate_destination(&state, 19));
+        state.chat_groups.insert(5, destination.clone());
+        assert!(!preview.revalidate_destination(&state, 19));
+        assert!(matches!(preview.phase, GroupReviewPhase::Denied));
+        let mut confirmed = GroupReview { ticket: ticket.clone(), at: std::time::Instant::now(),
+            phase: GroupReviewPhase::Confirmed(info), destination_observed: false };
+        assert!(!confirmed.revalidate_destination(&state, 19) && confirmed.destination_observed);
+        state.chat_groups.remove(&5);
+        assert!(confirmed.revalidate_destination(&state, 19));
+        state.chat_groups.insert(5, destination);
+        assert!(!confirmed.revalidate_destination(&state, 19));
+        assert!(matches!(confirmed.phase, GroupReviewPhase::ConfirmedRevoked));
+    }
+
+    #[test]
+    fn w52_invite_revoke_manage_row_requires_current_geometry_and_physical_tap() {
+        let (_, login, _) = group_ticket_fixture();
+        let mut form = ManageForm { kind: ManageKind::Invite(3), login, place: GroupManagePlace::Group(3),
+            visit: 5, name: String::new(), selected: vec![2], page: 0, keyboard: false,
+            phase: ManagePhase::Edit, first: 0, armed: None, armed_rect: None,
+            tap: Default::default(), voice_layout: None, return_focus: Id::new("fixture-entry"),
+            status: None, refreshed_unknown: false };
+        let ctx = egui::Context::default();
+        let key = form.key("review", 0);
+        let rect = Rect::from_min_size(pos2(10.0, 10.0), vec2(160.0, 40.0));
+        let shifted = rect.translate(vec2(0.0, 60.0));
+        let mouse = |pressed| egui::Event::PointerButton {
+            pos: shifted.center(), button: egui::PointerButton::Primary, pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        // Synthetic input passes exercise the same arming code used by real
+        // row hit responses; do not execute the dispatch or read any data.
+        for (box_, activated, pointer_click, events, expected) in [
+            (rect, false, false, vec![], false),
+            (shifted, true, false, vec![], false), // old controller edge after reflow
+            (shifted, false, false, vec![], false),
+            (shifted, true, false, vec![], true), // fresh controller confirm
+            (shifted, false, false, vec![], false),
+            (shifted, true, true, vec![mouse(false)], false), // stale release only
+            (shifted, false, false, vec![mouse(true)], false),
+            (shifted, true, true, vec![mouse(false)], true),
+        ] {
+            let mut first = true;
+            let mut out = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                if !std::mem::take(&mut first) { return; }
+                let hit = ManageHit { focused: true, activated, pointer_click, rect: box_ };
+                assert_eq!(form.stable_hit(key, ui.ctx().cumulative_frame_nr(), hit, ui), expected);
+            });
+            out.textures_delta.clear();
+            assert!(!first);
+        }
+    }
+
+    #[test]
+    fn w52_invite_revoke_selected_friend_does_not_revive_same_number_review() {
+        let (mut state, login, _) = group_ticket_fixture();
+        state.chat_groups.get_mut(&3).unwrap().my_rank = 50;
+        state.friends.insert(2, Relationship::Friend);
+        let intent = ManageIntent::Invite { group: 3, friend: 2 };
+        assert!(intent.valid(&state, login));
+        let mut form = ManageForm { kind: ManageKind::Invite(3), login, place: GroupManagePlace::Group(3),
+            visit: 5, name: String::new(), selected: vec![2], page: 0, keyboard: false,
+            phase: ManagePhase::Review(intent), first: 1, armed: None, armed_rect: None,
+            tap: Default::default(), voice_layout: None, return_focus: Id::new("fixture-entry"),
+            status: None, refreshed_unknown: false };
+        let confirm = form.key("confirm", 1);
+        assert!(!form.stable(confirm, 2, true, false));
+        state.friends.remove(&2);
+        assert!(form.revalidate_selection(&state, 3));
+        assert!(form.selected.is_empty() && form.armed.is_none() && matches!(form.phase, ManagePhase::Edit));
+        state.friends.insert(2, Relationship::Friend);
+        assert!(!form.revalidate_selection(&state, 4));
+        assert!(form.intent().is_none() && !form.stable(confirm, 4, true, true));
     }
 
     #[test]
@@ -2335,7 +2624,7 @@ mod tests {
         let (_,login,_tickets)=group_ticket_fixture();
         let mut form=ManageForm{kind:ManageKind::Voice(3),login,place:GroupManagePlace::Group(3),visit:5,
             name:"voice".into(),selected:vec![],page:0,keyboard:false,phase:ManagePhase::Edit,first:1,
-            armed:None,voice_layout:None,return_focus:Id::unique("fixture-entry"),status:None,refreshed_unknown:false};
+            armed:None,armed_rect:None,tap:Default::default(),voice_layout:None,return_focus:Id::unique("fixture-entry"),status:None,refreshed_unknown:false};
         let before=form.intent().unwrap();
         let review=form.key("review",0);
         let confirm=form.key("confirm",1);
