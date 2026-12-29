@@ -236,9 +236,34 @@ pub struct SuggestionWindow {
     raw_apps: Vec<(AppId, AppId)>,
     decoded_apps: Vec<AppId>,
     raw_total: Option<u64>,
+    // Public app metadata from this ranked response only, no account data.
+    observed_tags: std::sync::Arc<std::collections::HashMap<AppId, Vec<u32>>>,
 }
 
 impl SearchPage {
+    /// Remove observed matches of the current account's exclusions locally.
+    /// A nonempty filter may not reuse the unfiltered server count. Top tags
+    /// are a bounded positive witness, never proof of a full server filter.
+    /// Returns whether any rows were withheld for missing/ambiguous evidence.
+    pub fn project_account_excluded_tags(&mut self, sorted_excluded: &[u32]) -> bool {
+        if sorted_excluded.is_empty() {
+            return false;
+        }
+        if !(self.items.is_empty() && self.store_total == Some(0)) {
+            self.store_total = None;
+        }
+        let witness = self.suggestion_window.as_ref().map(|window| &window.observed_tags);
+        let mut withheld_unknown = false;
+        self.items.retain(|item| match witness.and_then(|tags| tags.get(&item.app_id)) {
+            Some(ids) => !ids.iter().any(|id| sorted_excluded.binary_search(id).is_ok()),
+            None => {
+                withheld_unknown = true;
+                false
+            }
+        });
+        withheld_unknown
+    }
+
     /// Expand the actual bounded suggestion limit, never invent an offset.
     pub fn next_suggestion_limit(&self) -> Option<u32> {
         let window = self.suggestion_window.as_ref()?;
@@ -275,8 +300,16 @@ struct SuggestionsContext<'a> { language: &'a str, country_code: String }
 struct SuggestionsTypes { include_apps: bool, include_software: bool }
 #[derive(Serialize)]
 struct SuggestionsFilters<'a> { type_filters: SuggestionsTypes, content_descriptors_excluded: &'a [u32] }
+// Local official StoreItem loader's bounded top-tag request. Item tags are
+// public result metadata. Never put account exclusion IDs in the HTTP request.
+const SUGGESTION_TAG_LIMIT: usize = 20;
 #[derive(Serialize)]
-struct SuggestionsData { include_basic_info: bool, include_assets: bool, include_platforms: bool }
+struct SuggestionsData {
+    include_basic_info: bool,
+    include_assets: bool,
+    include_platforms: bool,
+    include_tag_count: usize,
+}
 #[derive(Serialize)]
 struct SuggestionsRequest<'a> {
     query_name: &'static str,
@@ -298,7 +331,10 @@ impl StoreClient {
             context: SuggestionsContext { language: &self.language, country_code: self.country.to_ascii_uppercase() },
             search_term: term, max_results: clamp_limit(limit),
             filters: SuggestionsFilters { type_filters: SuggestionsTypes { include_apps: true, include_software: true }, content_descriptors_excluded: excluded },
-            data_request: SuggestionsData { include_basic_info: true, include_assets: true, include_platforms: true },
+            data_request: SuggestionsData {
+                include_basic_info: true, include_assets: true, include_platforms: true,
+                include_tag_count: SUGGESTION_TAG_LIMIT,
+            },
             use_spellcheck: true, search_tags: true, search_creators: false,
         };
         Ok(self.http()?.get("https://api.steampowered.com/IStoreQueryService/SearchSuggestions/v1/")
@@ -325,6 +361,49 @@ impl StoreClient {
 }
 
 #[cfg(test)]
+#[test]
+fn w52_suggestion_tag_evidence_is_ranked_exact_app_and_local_only() {
+    let row = |id, tags| serde_json::json!({"id":id,"appid":id,"item_type":0,"name":"Fake","tags":tags});
+    let response = serde_json::json!({"response":{
+        "metadata":{"total_matching_records":200},
+        "store_items":[
+            row(9, serde_json::json!([{"tagid":7}])),
+            row(8, serde_json::json!([{"tagid":"11"}])),
+            row(7, serde_json::json!([])),
+            row(6, serde_json::Value::Null),
+            row(5, serde_json::json!([{"tagid":0}])),
+            row(4, serde_json::json!([{"tagid":11}])),
+            row(4, serde_json::json!([{"tagid":13}])),
+            {"id":3,"appid":2,"item_type":0,"name":"Conflict","tags":[{"tagid":7}]},
+            {"id":10,"appid":8,"item_type":1,"name":"Package","tags":[{"tagid":7}]}
+        ],
+        "ids":[{"tagid":8}]
+    }}).to_string();
+    let (page, _) = decode_suggestion_response(response.as_bytes(), 19).unwrap();
+    let ids = |page: &SearchPage| page.items.iter().map(|item| item.app_id).collect::<Vec<_>>();
+    let mut left = page.clone();
+    assert!(left.project_account_excluded_tags(&[7]));
+    assert_eq!(ids(&left), [8, 7]);
+    assert_eq!(left.store_total, None);
+    assert_eq!(left.next_suggestion_limit(), Some(38));
+    let mut same_size = page.clone();
+    assert!(same_size.project_account_excluded_tags(&[11]));
+    assert_eq!(ids(&same_size), [9, 7]);
+    let mut explicit_empty = page.clone();
+    assert!(!explicit_empty.project_account_excluded_tags(&[]));
+    assert_eq!(ids(&explicit_empty), ids(&page));
+    assert_eq!(explicit_empty.store_total, Some(200));
+
+    let client = StoreClient::default();
+    let request = client.suggestions_request("portal", 19, &[3, 4]).unwrap().build().unwrap();
+    let (_, input) = request.url().query_pairs().find(|(key, _)| key == "input_json").unwrap();
+    let input: serde_json::Value = serde_json::from_str(&input).unwrap();
+    assert_eq!(input["data_request"]["include_tag_count"], SUGGESTION_TAG_LIMIT);
+    assert_eq!(input["filters"]["content_descriptors_excluded"], serde_json::json!([3, 4]));
+    assert!(input["filters"].get("tagids_exclude").is_none());
+}
+
+#[cfg(test)]
 fn decode_suggestions(r: RawResponse) -> SearchPage {
     decode_suggestions_with_platforms(r).0
 }
@@ -341,14 +420,45 @@ fn decode_suggestion_window(r: RawResponse, requested: u32) -> SearchPlatformEvi
     // before PlatformCatalog projects the current platform entitlement.
     let raw_apps: Vec<_> = r.store_items.iter().filter(|item| item.item_type == 0)
         .map(|item| (item.id, item.appid)).collect();
+    let valid_window = requested > 0 && requested <= MAX_QUERY_COUNT && raw_apps.len() <= requested as usize;
+    let observed_tags = valid_window.then(|| suggestion_app_tags(&r.store_items));
     let (mut page, evidence) = decode_suggestions_with_platforms(r);
-    if requested > 0 && requested <= MAX_QUERY_COUNT && raw_apps.len() <= requested as usize {
+    if let Some(observed_tags) = observed_tags {
         page.suggestion_window = Some(SuggestionWindow {
             requested, raw_apps, decoded_apps: page.items.iter().map(|item| item.app_id).collect(),
-            raw_total: page.store_total,
+            raw_total: page.store_total, observed_tags: observed_tags.into(),
         });
     }
     (page, evidence)
+}
+
+fn suggestion_app_tags(rows: &[RawItem]) -> std::collections::HashMap<AppId, Vec<u32>> {
+    let mut by_app = std::collections::HashMap::new();
+    let mut seen = std::collections::HashSet::new();
+    for row in rows.iter().filter(|row| row.item_type == 0) {
+        let id = row.resolved_app_id();
+        if row.id != 0 && row.appid != 0 && row.id != row.appid {
+            // An inconsistent route identity cannot authorize either of its IDs.
+            for ambiguous in [row.id, row.appid] {
+                seen.insert(ambiguous);
+                by_app.remove(&ambiguous);
+            }
+            continue;
+        }
+        if !seen.insert(id) {
+            by_app.remove(&id);
+            continue;
+        }
+        if id == 0 || row.name.is_empty() || row.success.as_ref().is_some_and(|value| {
+            suggestion_numeric_id(value) != Some(1)
+        }) {
+            continue;
+        }
+        if let Some(ids) = &row.suggestion_tags {
+            by_app.insert(id, ids.clone());
+        }
+    }
+    by_app
 }
 
 fn decode_suggestions_with_platforms(mut r: RawResponse) -> SearchPlatformEvidence {
@@ -995,8 +1105,30 @@ struct RawItem {
     release: Option<RawRelease>,
     #[serde(default, deserialize_with = "vec_u32_string_or_num")]
     tagids: Vec<u32>,
+    success: Option<serde_json::Value>,
+    #[serde(default, rename = "tags", deserialize_with = "decode_suggestion_tags")]
+    suggestion_tags: Option<Vec<u32>>,
     is_free: Option<bool>,
     related_items: Option<RawRelated>,
+}
+
+fn suggestion_numeric_id(value: &serde_json::Value) -> Option<u32> {
+    value.as_u64().and_then(|value| u32::try_from(value).ok())
+        .or_else(|| value.as_str()?.parse::<u32>().ok())
+        .filter(|id| *id != 0)
+}
+
+fn decode_suggestion_tags<'de, D: serde::Deserializer<'de>>(d: D)
+    -> std::result::Result<Option<Vec<u32>>, D::Error>
+{
+    let value = serde_json::Value::deserialize(d)?;
+    Ok((|| {
+        let tags = value.as_array()?;
+        if tags.len() > SUGGESTION_TAG_LIMIT { return None; }
+        let mut seen = std::collections::HashSet::with_capacity(tags.len());
+        tags.iter().map(|tag| suggestion_numeric_id(tag.get("tagid")?)
+            .filter(|id| seen.insert(*id))).collect()
+    })())
 }
 
 impl RawItem {

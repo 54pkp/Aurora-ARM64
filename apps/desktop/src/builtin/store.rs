@@ -141,6 +141,7 @@ impl Drop for NativeSearchExtension {
 struct NativeSearchRead {
     query: String,
     excluded: Vec<u32>,
+    account_tags: Option<Arc<[u32]>>,
     slot: Shared<store::query::SearchPage>,
     worker: tokio::task::AbortHandle,
     drawn: bool,
@@ -207,8 +208,10 @@ impl NativeSearchRead {
                     self.extension_error = None;
                 }
                 Some(false) => {
-                    // A qualifying prefix without a new filtered app is not
-                    // another automatic request, even if metadata claims more.
+                    // The verified replacement may add tag evidence for an
+                    // existing app even without adding rows. Reproject the
+                    // current cards; do not spuriously reopen pagination.
+                    self.expanded = Some(page);
                     self.exhausted = true;
                     self.extension_error = None;
                 }
@@ -1284,6 +1287,26 @@ pub(crate) fn normalize_wishlist_rank_ids(app_ids: &[AppId]) -> Vec<AppId> {
     out
 }
 
+fn project_native_search_tags(
+    mut page: store::query::SearchPage, current_tags: Option<&[u32]>,
+) -> Result<store::query::SearchPage, String> {
+    let Some(tags) = current_tags else {
+        // No authenticated snapshot yet (or it retired). The existing
+        // public ranked results still pass descriptor and platform checks,
+        // but an unfiltered total is not a total for the account preference.
+        if !(page.store_total == Some(0) && page.items.is_empty()) {
+            page.store_total = None;
+        }
+        return Ok(page);
+    };
+    let withheld_unknown = page.project_account_excluded_tags(tags);
+    if withheld_unknown && page.items.is_empty() && page.next_suggestion_limit().is_none() {
+        // A missing metadata response is not a definitive empty search.
+        return Err("Store search tags are unavailable.".to_owned());
+    }
+    Ok(page)
+}
+
 /// What Big Picture reads from the store: the same data, cache and
 /// content filter as the store page.
 impl Store {
@@ -1313,14 +1336,16 @@ impl Store {
         if !self.sync_locale(ctx) {
             return None;
         }
+        let account_tags = self.native_search_tag_ids(ctx);
         let excluded = self.hidden.iter().copied().collect();
-        self.poll_native_search(query, excluded, |api, term, limit, filter| async move {
+        let result = self.poll_native_search(query, excluded, account_tags.clone(), |api, term, limit, filter| async move {
             api.search_suggestions(&term, limit, &filter).await
-        })
+        });
+        result.map(|page| page.and_then(|page| project_native_search_tags(page, account_tags.as_deref())))
     }
 
     fn poll_native_search<F>(
-        &mut self, query: &str, excluded: Vec<u32>,
+        &mut self, query: &str, excluded: Vec<u32>, account_tags: Option<Arc<[u32]>>,
         read: impl FnOnce(PlatformCatalog, String, u32, Vec<u32>) -> F,
     ) -> Option<Result<store::query::SearchPage, String>>
     where
@@ -1335,10 +1360,12 @@ impl Store {
             ));
             self.native_search_generation = self.native_search_generation.wrapping_add(1);
             self.native_search = Some(NativeSearchRead {
-                query: query.to_owned(), excluded, slot, worker, drawn: false, published: false,
-                generation: self.native_search_generation, revision: 0, expanded: None,
+                query: query.to_owned(), excluded, account_tags, slot, worker, drawn: false,
+                published: false, generation: self.native_search_generation, revision: 0, expanded: None,
                 extension: None, extension_error: None, exhausted: false,
             });
+        } else {
+            self.sync_native_search_account_tags(account_tags);
         }
         let current = self.native_search.as_mut()?;
         current.drawn = true;
@@ -1346,6 +1373,22 @@ impl Store {
         let result = current.result();
         current.published |= result.is_some();
         result
+    }
+
+    fn sync_native_search_account_tags(&mut self, tags: Option<Arc<[u32]>>) {
+        let Some(read) = self.native_search.as_mut() else { return; };
+        if read.account_tags == tags {
+            return;
+        }
+        // Compare the actual normalized set, not a count or a hash. Keep
+        // the current ranked public data for immediate reprojection; old
+        // continuation/actions cannot transfer to a different admission set.
+        read.account_tags = tags;
+        read.cancel_extension();
+        read.extension_error = None;
+        read.exhausted = false;
+        self.native_search_generation = self.native_search_generation.wrapping_add(1);
+        read.generation = self.native_search_generation;
     }
 
     pub(crate) fn native_search_next(&self) -> Option<NativeSearchNext> {
@@ -1368,6 +1411,8 @@ impl Store {
         if !ctx.state.online() || ctx.state.steam_id == 0 || !self.sync_locale(ctx) {
             return false;
         }
+        let account_tags = self.native_search_tag_ids(ctx);
+        self.sync_native_search_account_tags(account_tags);
         let excluded: Vec<_> = self.hidden.iter().copied().collect();
         self.begin_native_search_next(query, excluded, ticket, |api, term, limit, excluded| async move {
             api.search_suggestions(&term, limit, &excluded).await
@@ -3982,7 +4027,7 @@ mod tests {
     fn poll_synthetic_search(
         store: &mut super::Store, term: &str, excluded: Vec<u32>,
     ) -> Option<Result<store::query::SearchPage, String>> {
-        store.poll_native_search(term, excluded, |_, _, _, _| std::future::pending())
+        store.poll_native_search(term, excluded, None, |_, _, _, _| std::future::pending())
     }
 
     fn synthetic_search_page(total: u64) -> store::query::SearchPage {
@@ -4201,6 +4246,69 @@ mod tests {
     }
 
     #[test]
+    fn w52_native_store_tags_reproject_same_ranked_rows_and_retire_old_actions() {
+        let (_rt, mut store) = offline_store();
+        let response = serde_json::json!({"response":{"metadata":{"total_matching_records":200},
+            "store_items":[
+                {"id":17,"appid":17,"item_type":0,"name":"A","tags":[{"tagid":7}]},
+                {"id":18,"appid":18,"item_type":0,"name":"B","tags":[{"tagid":11}]},
+                {"id":19,"appid":19,"item_type":0,"name":"C","tags":[]}
+            ]}}).to_string();
+        let page = store::query::decode_suggestion_response(response.as_bytes(), 19).unwrap().0;
+        let ids = |page: &store::query::SearchPage| page.items.iter().map(|item| item.app_id).collect::<Vec<_>>();
+        let first_slot = seed_synthetic_search(&mut store, "portal", vec![3], page.clone());
+        assert!(poll_synthetic_search(&mut store, "portal", vec![3]).unwrap().is_ok());
+        assert_eq!(super::project_native_search_tags(page.clone(), None).unwrap().store_total, None);
+        assert_eq!(super::project_native_search_tags(page.clone(), Some(&[])).unwrap().store_total, Some(200));
+
+        store.sync_native_search_account_tags(Some(std::sync::Arc::from([7])));
+        let a = store.native_search_next().unwrap();
+        assert_eq!(ids(&super::project_native_search_tags(page.clone(), Some(&[7])).unwrap()), [18, 19]);
+        assert!(store.begin_native_search_next("portal", vec![3], a, |_, _, _, _| std::future::pending()));
+        let retired_slot = store.native_search.as_ref().unwrap().extension.as_ref().unwrap().slot.clone();
+
+        // Same count, different actual preference: no reuse or merged late page.
+        store.sync_native_search_account_tags(Some(std::sync::Arc::from([11])));
+        let b = store.native_search_next().unwrap();
+        assert_ne!(a.generation, b.generation);
+        assert_eq!(ids(&super::project_native_search_tags(page.clone(), Some(&[11])).unwrap()), [17, 19]);
+        assert!(store.native_search.as_ref().unwrap().extension.is_none());
+        *retired_slot.lock().unwrap() = super::Load::Ready(synthetic_search_page(999));
+
+        store.sync_native_search_account_tags(Some(std::sync::Arc::from([7])));
+        assert_ne!(store.native_search_next().unwrap().generation, a.generation);
+        assert!(!store.begin_native_search_next("portal", vec![3], a, |_, _, _, _| std::future::pending()));
+        assert!(std::sync::Arc::ptr_eq(&store.native_search.as_ref().unwrap().slot, &first_slot));
+        assert_eq!(ids(&super::project_native_search_tags(page, Some(&[7])).unwrap()), [18, 19]);
+    }
+
+    #[test]
+    fn w52_native_store_late_tag_evidence_retires_an_existing_candidate() {
+        let (_rt, mut store) = offline_store();
+        let page = |limit, tags| {
+            let wire = serde_json::json!({"response":{"metadata":{"total_matching_records":200},
+                "store_items":[{"id":17,"appid":17,"item_type":0,"name":"A","tags":tags}]
+            }}).to_string();
+            store::query::decode_suggestion_response(wire.as_bytes(), limit).unwrap().0
+        };
+        let no_match = page(19, serde_json::json!([{"tagid":11}]));
+        seed_synthetic_search(&mut store, "portal", vec![3], no_match.clone());
+        assert!(poll_synthetic_search(&mut store, "portal", vec![3]).is_some());
+        store.sync_native_search_account_tags(Some(std::sync::Arc::from([7])));
+        assert_eq!(super::project_native_search_tags(no_match, Some(&[7])).unwrap().items.len(), 1);
+        let ticket = store.native_search_next().unwrap();
+        assert!(store.begin_native_search_next("portal", vec![3], ticket, |_, _, _, _| std::future::pending()));
+        let read = store.native_search.as_mut().unwrap();
+        *read.extension.as_ref().unwrap().slot.lock().unwrap() =
+            super::Load::Ready(page(38, serde_json::json!([{"tagid":7}])));
+        read.poll_extension();
+        assert!(read.next().is_none(), "no fake pagination growth");
+        let replaced = super::project_native_search_tags(read.result().unwrap().unwrap(), Some(&[7])).unwrap();
+        assert!(replaced.items.is_empty());
+        assert_eq!(replaced.store_total, None);
+    }
+
+    #[test]
     fn native_search_keeps_total_and_retires_old_filter_or_query_generation() {
         let (_rt, mut store) = offline_store();
         let first = seed_synthetic_search(&mut store, "portal", vec![3, 4], synthetic_search_page(81));
@@ -4238,7 +4346,7 @@ mod tests {
             assert!(store.sync_locale_to("us".into()));
             let (started_tx, started_rx) = tokio::sync::oneshot::channel();
             let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-            assert!(store.poll_native_search("portal", vec![3], |_, term, limit, excluded| async move {
+            assert!(store.poll_native_search("portal", vec![3], None, |_, term, limit, excluded| async move {
                 assert_eq!((term.as_str(), limit, excluded.as_slice()), ("portal", 19, &[3][..]));
                 started_tx.send(()).unwrap();
                 reply_rx.await.map_err(|_| store::Error::OfflinePreview)
