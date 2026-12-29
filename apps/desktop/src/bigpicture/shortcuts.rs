@@ -3628,6 +3628,7 @@ fn sample_shortcut_visit(
     let front = shortcut_detail_active_pass(bp, ui, arg);
     if !bound.observe(sample.as_ref().map(|(_, target)| target), front) {
         if front && had_target {
+            retire_property_ime(ui.ctx());
             let owns_picker = bp.shortcut_picker.as_ref().is_some_and(|picker| {
                 picker.owner == bound.visit.owner && picker.cover_browser.as_ref()
                     .is_some_and(|browser| browser.target_key == bound.visit.key)
@@ -3673,6 +3674,7 @@ struct ShortcutPropertiesEditor {
     values: crate::builtin::library::ShortcutPropertyValues,
     keyboard: Option<usize>,
     keyboard_started: u64,
+    limit_rejected: bool,
     compatible: Vec<(Option<String>, String)>,
 }
 
@@ -3703,13 +3705,155 @@ fn keyboard_key(ctx: &egui::Context) -> Id {
 pub(super) fn property_keyboard(bp: &BigPicture, app: &crate::app::SteamApp, ctx: &egui::Context)
     -> Option<PropertyKeyboard>
 {
-    if !bp.active || bp.in_game() || app.demo || app.exiting
-        || !matches!(bp.stack.last(), Some(Page::Embedded(route, _)) if route == DETAIL_ROUTE)
-    { return None; }
     let key = keyboard_key(ctx);
-    let owner = ctx.data(|d| d.get_temp::<PropertyKeyboard>(key))?;
-    owner.matches(&bp.page(), bp.page_focus_epoch, super::identity::viewer(&app.state),
-        app.qam_identity_epochs().0, app.state.launch_epoch).then_some(owner)
+    let owner = ctx.data(|d| d.get_temp::<PropertyKeyboard>(key));
+    if bp.active && !bp.in_game() && !app.demo && !app.exiting
+        && matches!(bp.stack.last(), Some(Page::Embedded(route, _)) if route == DETAIL_ROUTE)
+        && let Some(owner) = owner.as_ref()
+        && owner.matches(&bp.page(), bp.page_focus_epoch, super::identity::viewer(&app.state),
+            app.qam_identity_epochs().0, app.state.launch_epoch) {
+        return Some(owner.clone());
+    }
+    if ctx.current_pass_index() == 0 && !ctx.will_discard() {
+        if owner.is_some() {
+            retire_property_ime(ctx);
+            ctx.data_mut(|d| {
+                d.remove::<PropertyKeyboard>(key);
+                d.remove::<Option<FieldInput>>(key.with("input"));
+            });
+        }
+        fence_retired_property_ime(ctx);
+    }
+    None
+}
+
+// Only ownership/IME booleans survive a local property field. Native preedit
+// text is never retained, displayed elsewhere or added to learned history.
+#[derive(Clone, Default)]
+struct PropertyImeScope {
+    owner: Option<PropertyKeyboard>,
+    composing: bool,
+    retired: bool,
+    frame: Option<u64>,
+}
+
+fn property_ime_key(ctx: &egui::Context) -> Id { keyboard_key(ctx).with("platform-ime") }
+
+fn retire_property_ime(ctx: &egui::Context) {
+    let key = property_ime_key(ctx);
+    ctx.data_mut(|d| {
+        let scope = d.get_temp_mut_or_default::<PropertyImeScope>(key);
+        scope.retired |= scope.composing;
+        scope.composing = false;
+        scope.owner = None;
+    });
+}
+
+// On the first ownerless frame, an outstanding old composition has no
+// right to a new page. Do not touch ordinary text or a new IME Enabled edge.
+fn fence_retired_property_ime(ctx: &egui::Context) {
+    use egui::{Event, ImeEvent};
+    let key = property_ime_key(ctx);
+    let Some(mut scope) = ctx.data(|d| d.get_temp::<PropertyImeScope>(key)) else { return; };
+    if !scope.retired || scope.owner.is_some() { return; }
+    ctx.input_mut(|input| input.events.retain(|event| {
+        if !scope.retired { return true; }
+        match event {
+            Event::Ime(ImeEvent::Enabled) => { scope.retired = false; true },
+            Event::Ime(ImeEvent::Commit(_) | ImeEvent::Disabled) => { scope.retired = false; false },
+            Event::Ime(_) => false,
+            _ => true,
+        }
+    }));
+    ctx.data_mut(|d| d.insert_temp(key, scope));
+}
+
+fn route_property_ime(ctx: &egui::Context, owner: &PropertyKeyboard, mut nav: super::osk::OskInput)
+    -> super::osk::OskInput {
+    use egui::{Event, ImeEvent, Key};
+    let key = property_ime_key(ctx);
+    let mut scope = ctx.data(|d| d.get_temp::<PropertyImeScope>(key)).unwrap_or_default();
+    if scope.owner.as_ref() != Some(owner) {
+        scope.retired |= scope.composing;
+        scope.composing = false;
+        scope.owner = Some(owner.clone());
+    }
+    let frame = ctx.cumulative_frame_nr();
+    let accept = super::handoff::focused(ctx) && ctx.current_pass_index() == 0
+        && !ctx.will_discard() && scope.frame != Some(frame);
+    scope.frame = Some(frame);
+    let mut owns_edit = scope.composing;
+    let mut cancel_native = false;
+    ctx.input_mut(|input| {
+        let native = scope.composing || input.events.iter().any(|event| matches!(event,
+            Event::Ime(ImeEvent::Preedit { text, .. }) if !text.is_empty()));
+        cancel_native = nav.back && native;
+        if !accept || cancel_native {
+            scope.retired |= native;
+            scope.composing = false;
+        }
+        let mut events = Vec::new();
+        for event in std::mem::take(&mut input.events) {
+            match event {
+                Event::Ime(ImeEvent::Enabled) => {
+                    if accept && !nav.back { scope.retired = false; scope.composing = false; }
+                    owns_edit = true;
+                }
+                Event::Ime(ImeEvent::Preedit { text, .. }) => {
+                    if accept && !nav.back && !scope.retired { scope.composing = !text.is_empty(); }
+                    owns_edit = true;
+                }
+                Event::Ime(ImeEvent::Commit(text)) => {
+                    let retired = scope.retired;
+                    scope.retired = false;
+                    scope.composing = false;
+                    owns_edit = true;
+                    if accept && !nav.back && !retired { events.push(Event::Text(text)); }
+                }
+                Event::Ime(ImeEvent::Disabled) => {
+                    owns_edit |= scope.composing || scope.retired;
+                    scope.composing = false; scope.retired = false;
+                }
+                Event::Ime(_) => { owns_edit = true; }
+                Event::Text(_) | Event::Paste(_) | Event::Copy | Event::Cut => {
+                    owns_edit = true;
+                    if accept && !nav.back { events.push(event); }
+                }
+                Event::Key { key: Key::Backspace, .. } if native || nav.back || !accept => {},
+                Event::Key { .. } if nav.back || !accept => {},
+                _ => events.push(event),
+            }
+        }
+        if owns_edit {
+            events.retain(|event| !matches!(event, Event::Key { key: Key::Enter, .. }));
+        }
+        input.events = events;
+    });
+    ctx.data_mut(|d| d.insert_temp(key, scope));
+    if cancel_native || !accept { return super::osk::OskInput::default(); }
+    if owns_edit && !nav.back {
+        // Root already mapped physical Enter/RT before this field's edit.
+        // A committed text/IME frame cannot also activate a keyboard cap.
+        nav.confirm = false; nav.rt = false; nav.lt = false;
+        nav.physical_triggers = [false; 2];
+    }
+    nav
+}
+
+const PROPERTY_TEXT_LIMIT: usize = 4096;
+
+// Do not truncate an existing long path or partially accept an oversized
+// insert. Reductions of an existing overlimit value remain editable; Save
+// separately rejects an explicitly modified value still over the limit.
+fn keep_property_edit(osk: &mut super::osk::OskState, text: &mut String,
+    before: String, caret: usize, selected_all: bool) -> bool {
+    if *text != before && text.chars().count() > PROPERTY_TEXT_LIMIT
+        && text.chars().count() >= before.chars().count() {
+        *text = before;
+        osk.caret = caret.min(text.chars().count());
+        osk.selected_all = selected_all;
+        false
+    } else { true }
 }
 
 type FieldInput = (PropertyKeyboard, u64, super::osk::OskInput);
@@ -3780,6 +3924,90 @@ mod property_keyboard_tests {
                 assert!(take_property_input(&ctx, &field).is_none());
             }
         }).textures_delta.clear();
+    }
+
+    #[test]
+    fn w52_shortcut_native_ime_cancel_late_commit_and_exact_same_frame_text() {
+        use egui::{Event, ImeEvent, Key, Modifiers};
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let field = owner();
+        let mut state = osk::OskState::default();
+        state.configure_private_field_pinyin(true, false);
+        let original = "  \"/synthetic/game path.exe\"  ".to_owned();
+        let mut draft = original.clone();
+        state.sync_target(field.visit.property_control(field.slot), &draft);
+        let inner = Rect::from_min_size(pos2(15.0, 20.0), vec2(150.0, 48.0));
+        let preedit = || Event::Ime(ImeEvent::Preedit { text: "ni".into(), active_range_chars: None });
+        let key = |key| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+        for (index, events, nav) in [
+            (0, vec![preedit()], osk::OskInput { confirm: true, ..Default::default() }),
+            (1, vec![Event::Text("OLD".into()), key(Key::Delete)], osk::OskInput { back: true, ..Default::default() }),
+            (2, vec![Event::Ime(ImeEvent::Commit("late".into())), key(Key::Enter)], osk::OskInput { rt: true, ..Default::default() }),
+            (3, vec![Event::Ime(ImeEvent::Enabled), preedit(), Event::Ime(ImeEvent::Commit("  \u{4f60}\u{597d} \"quote\"  ".into())), key(Key::Enter)],
+                osk::OskInput { rt: true, ..Default::default() }),
+        ] {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0,0.0),vec2(400.0,180.0))),
+                focused: true, events, ..Default::default() }, |ui| {
+                if ctx.current_pass_index() == 0 {
+                    let nav = route_property_ime(ui.ctx(), &field, nav);
+                    assert!(!nav.back && !nav.confirm && !nav.rt);
+                    let before = draft.clone(); let caret = state.caret; let selected = state.selected_all;
+                    osk::edit_physical_segment(&mut state, &mut draft, ui.ctx(), true, false, true, false);
+                    assert!(keep_property_edit(&mut state, &mut draft, before, caret, selected));
+                }
+                if index != 3 { assert_eq!(draft.as_bytes(), original.as_bytes()); }
+                else { assert_eq!(draft, format!("{original}  \u{4f60}\u{597d} \"quote\"  ")); }
+                state.selected_all = true;
+                osk::paint_single_line_field(ui.painter(), inner, &draft, "", ui::widgets::font(27.0),
+                    &ui::Theme::default(), 0.0, true, state.caret, state.selected_all);
+                state.selected_all = false;
+            });
+            out.textures_delta.clear();
+            let shape = out.shapes.iter().find_map(|entry| match &entry.shape {
+                egui::Shape::Text(text) if text.galley.job.text == draft => Some((entry.clip_rect, text)),
+                _ => None,
+            }).expect("current literal value painted in original field this frame");
+            assert!(!shape.1.galley.elided);
+            assert!(inner.expand2(vec2(4.0,2.0)).contains_rect(shape.0));
+        }
+    }
+
+    #[test]
+    fn w52_property_retired_composition_cannot_enter_next_owner_text() {
+        let ctx = egui::Context::default();
+        let field = owner();
+        ctx.run_ui(egui::RawInput { focused: true, events: vec![egui::Event::Ime(egui::ImeEvent::Preedit {
+            text: "old".into(), active_range_chars: None })], ..Default::default() }, |_| {
+            if ctx.current_pass_index() != 0 { return; }
+            route_property_ime(&ctx, &field, osk::OskInput::default());
+            retire_property_ime(&ctx);
+        }).textures_delta.clear();
+        ctx.run_ui(egui::RawInput { focused: true, events: vec![egui::Event::Ime(egui::ImeEvent::Commit("late".into())),
+            egui::Event::Text("fresh".into())], ..Default::default() }, |_| {
+            if ctx.current_pass_index() != 0 { return; }
+            fence_retired_property_ime(&ctx);
+            assert!(ctx.input(|i| !i.events.iter().any(|e| matches!(e, egui::Event::Ime(_)))));
+            assert!(ctx.input(|i| i.events.contains(&egui::Event::Text("fresh".into()))));
+        }).textures_delta.clear();
+    }
+
+    #[test]
+    fn w52_property_long_literal_open_and_rejected_edit_never_truncate_original() {
+        let mut state = osk::OskState::default();
+        let original = format!("  \"{}\"  ", "x".repeat(4100));
+        let mut draft = original.clone();
+        let caret = draft.chars().count(); state.caret = caret;
+        assert!(keep_property_edit(&mut state, &mut draft, original.clone(), caret, false));
+        assert_eq!(draft, original);
+        draft.push_str("  suffix");
+        assert!(!keep_property_edit(&mut state, &mut draft, original.clone(), caret, false));
+        assert_eq!(draft.as_bytes(), original.as_bytes());
+        assert_eq!(state.caret, caret);
+        let mut bounded = "x".repeat(PROPERTY_TEXT_LIMIT - 1);
+        let before = bounded.clone(); bounded.push_str("two");
+        assert!(!keep_property_edit(&mut state, &mut bounded, before.clone(), 2, true));
+        assert_eq!(bounded, before); assert_eq!(state.caret, 2); assert!(state.selected_all);
     }
 
     #[test]
@@ -3915,7 +4143,7 @@ fn shortcut_properties_page(
             }
             Some(ShortcutPropertiesEditor { visit: visit.clone(), page_epoch: bp.page_focus_epoch,
                 values: expected.values.clone(), expected, keyboard: None,
-                keyboard_started: 0, compatible })
+                keyboard_started: 0, limit_rejected: false, compatible })
         }
         _ => None,
     };
@@ -3929,6 +4157,7 @@ fn shortcut_properties_page(
     let (_, back) = button(bp, ui, f, back_id, pos2(left, y),
         0.0, Some(icons::CARET_LEFT), t!("Cancel"), Kind::Secondary, None);
     if back.activated && !keyboard_open && detail_input_allowed(bp, ui, f) {
+        retire_property_ime(ui.ctx());
         ui.ctx().data_mut(|d| d.remove::<ShortcutPropertiesEditor>(shortcut_properties_editor_id()));
         bp.back(f.now);
         return y - top + 72.0 * s;
@@ -3936,6 +4165,7 @@ fn shortcut_properties_page(
     if bp.focus.current.is_none() { bp.preferred = Some(back_id); }
     y += 85.0 * s;
     let Some(mut editor) = editor.take() else {
+        if bp.page() == visit.route("properties") { retire_property_ime(ui.ctx()); }
         ui.ctx().data_mut(|d| d.remove::<ShortcutPropertiesEditor>(shortcut_properties_editor_id()));
         let msg = if stale { "Shortcut changed. Reopen Properties." } else { t!("Running") };
         let r = paint::wrapped(ui.painter(), pos2(left, y), msg,
@@ -3947,6 +4177,35 @@ fn shortcut_properties_page(
         && shortcut_action_scope_open(bp, ui, f, &visit, "properties");
     let manual_scroll = ui.input(|i| shortcut_manual_scroll(f.stick_scroll, i));
     let settled = { let scroll = bp.scroller("page"); !manual_scroll && (scroll.pos - scroll.target).abs() < 0.5 };
+    let mut field_nav = None;
+    if let Some(slot) = editor.keyboard {
+        let field_id = editor_id(slot);
+        let owner = PropertyKeyboard { visit: visit.clone(), epoch: editor.page_epoch,
+            slot, opened: editor.keyboard_started };
+        let ready = ui.ctx().cumulative_frame_nr() > editor.keyboard_started
+            && !row.running && !editor.expected.plugin
+            && shortcut_action_scope_open(bp, ui, f, &visit, "properties");
+        if ready && let Some(nav) = take_property_input(ui.ctx(), &owner) {
+            let nav = route_property_ime(ui.ctx(), &owner, nav);
+            let text = shortcut_property_field(&mut editor.values, slot);
+            bp.osk.sync_target(field_id, text);
+            if !nav.back {
+                let before = text.clone();
+                let caret = bp.osk.caret;
+                let selected_all = bp.osk.selected_all;
+                super::osk::edit_physical_segment(&mut bp.osk, text, ui.ctx(), true, false, true, false);
+                if *text != before {
+                    editor.limit_rejected = !keep_property_edit(&mut bp.osk, text, before, caret, selected_all);
+                }
+            }
+            field_nav = Some(nav);
+        } else {
+            if ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard() {
+                retire_property_ime(ui.ctx());
+                bp.osk.discard_presses();
+            }
+        }
+    }
     let mut requested = None;
     for (slot, label) in [t!("Name"), t!("Target"), t!("Start in"), t!("Launch Options")].into_iter().enumerate() {
         let r = paint::wrapped(ui.painter(), pos2(left, y), label,
@@ -3954,9 +4213,17 @@ fn shortcut_properties_page(
         y = r.bottom() + 6.0 * s;
         let value = shortcut_property_field(&mut editor.values, slot);
         if editor.expected.plugin {
-            let r = paint::wrapped(ui.painter(), pos2(left, y), if value.is_empty() { "—" } else { value },
-                ui::widgets::font(17.0 * s), f.t.text_dim, width, usize::MAX);
-            y = r.bottom() + 22.0 * s;
+            let text = if value.is_empty() { "—" } else { value };
+            let mut job = egui::text::LayoutJob::simple(text.to_owned(),
+                ui::widgets::font(17.0 * s), f.t.text_dim, width);
+            job.wrap.max_rows = usize::MAX;
+            job.wrap.overflow_character = None;
+            let galley = ui.painter().layout_job(job);
+            let h = galley.size().y;
+            // Managed values stay read-only and absent from QA recording,
+            // just like editable field previews.
+            ui.painter().galley(pos2(left, y), galley, f.t.text_dim);
+            y += h + 22.0 * s;
         } else {
             let id = editor_id(slot);
             let rect = Rect::from_min_size(pos2(left, y), vec2(width, 58.0 * s));
@@ -4000,8 +4267,12 @@ fn shortcut_properties_page(
     let wanted = paint::pill_width(ui, true, t!("Save"), s);
     let controller_before = bp.focus.controller_press_on(id);
     let dirty = editor.values != editor.expected.values;
+    let too_long = [&editor.values.name, &editor.values.exe, &editor.values.start_dir, &editor.values.args]
+        .into_iter().zip([&editor.expected.values.name, &editor.expected.values.exe,
+            &editor.expected.values.start_dir, &editor.expected.values.args])
+        .any(|(value, old)| value != old && value.chars().count() > PROPERTY_TEXT_LIMIT);
     let (_, save) = button(bp, ui, f, id, at, 0.0, Some(icons::CHECK), t!("Save"),
-        if dirty { Kind::Primary } else { Kind::Muted }, None);
+        if dirty && !too_long { Kind::Primary } else { Kind::Muted }, None);
     // The previous frame must have painted this exact complete draft. Input-only
     // changes never commit on the same frame or via the OSK confirm key.
     let stamp: ShortcutActionStamp<(ShortcutPropertyDraft, ShortcutPropertyValues)> = ShortcutActionStamp {
@@ -4012,7 +4283,7 @@ fn shortcut_properties_page(
         clip: f.view.intersect(ui.clip_rect()).intersect(ui.ctx().content_rect()),
     };
     let apply = visible_shortcut_action(bp, ui, stamp, &save, controller_before, settled,
-        live && dirty && requested.is_none());
+        live && dirty && !too_long && requested.is_none());
     if apply {
         let result = with_library(f.app, f.actions, |lib, ctx| {
             active_shortcut_count(lib, ctx.state, visit.owner)?;
@@ -4045,39 +4316,47 @@ fn shortcut_properties_page(
             None => f.actions.push(Action::Toast(t!("No matching games").into())),
         }
     }
+    if editor.limit_rejected || too_long {
+        let warning = format!("{}: {PROPERTY_TEXT_LIMIT}", t!("Character limit"));
+        let r = paint::wrapped(ui.painter(), pos2(left, y + 76.0 * s), &warning,
+            ui::widgets::font(17.0 * s), f.t.text_dim, width, 2);
+        y = r.bottom() - 40.0 * s;
+    }
     if let Some(slot) = requested {
+        retire_property_ime(ui.ctx());
         editor.keyboard = Some(slot);
         editor.keyboard_started = ui.ctx().cumulative_frame_nr();
+        editor.limit_rejected = false;
         bp.osk.reset_focus();
+        bp.osk.sync_target(editor_id(slot), shortcut_property_field(&mut editor.values, slot));
         bp.focus.pause_frame();
     } else if let Some(slot) = editor.keyboard {
         let field_id = editor_id(slot);
-        let owner = PropertyKeyboard { visit: visit.clone(), epoch: editor.page_epoch,
-            slot, opened: editor.keyboard_started };
-        let ready = ui.ctx().cumulative_frame_nr() > editor.keyboard_started
-            && shortcut_action_scope_open(bp, ui, f, &visit, "properties");
         let text = shortcut_property_field(&mut editor.values, slot);
-        if ready {
-            let input = take_property_input(ui.ctx(), &owner);
-            let nav = input.unwrap_or_default();
-            bp.osk.sync_target(field_id, text);
-            if input.is_some() && !nav.back {
-                super::osk::edit_physical_segment(&mut bp.osk, text, ui.ctx(), true, false, true, false);
-            }
+        if let Some(nav) = field_nav {
             let screen = ui.ctx().content_rect();
             let mut close = false;
+            let before = text.clone();
+            let caret = bp.osk.caret;
+            let selected_all = bp.osk.selected_all;
+            // Treat the whole visible keyboard action batch as one literal edit;
+            // an oversized candidate or paste never silently loses its suffix.
             for action in super::osk::draw_overlay(&mut bp.osk, ui, &f.t, s, screen, f.now, t!("Done"), nav) {
-                let result = super::osk::apply_overlay_action(&mut bp.osk, text, action, Some(4096), false);
+                let result = super::osk::apply_overlay_action(&mut bp.osk, text, action, None, false);
                 if result.hide || result.submitted { close = true; break; }
             }
-            if text.chars().count() > 4096 { *text = text.chars().take(4096).collect(); }
+            if *text != before {
+                editor.limit_rejected = !keep_property_edit(&mut bp.osk, text, before, caret, selected_all);
+            }
             if close {
+                retire_property_ime(ui.ctx());
                 editor.keyboard = None;
                 bp.osk.reset_focus();
                 bp.focus.current = Some(field_id);
                 bp.focus.by_pointer = false;
+                bp.focus.pause_frame();
             }
-        } else { bp.osk.discard_presses(); }
+        }
         ui.ctx().request_repaint();
     }
     if let Some(slot) = editor.keyboard && bp.page() == visit.route("properties")
