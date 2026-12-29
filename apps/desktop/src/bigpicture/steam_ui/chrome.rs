@@ -417,7 +417,7 @@ fn re5_controller_alert(ctx: &egui::Context, app: &crate::app::SteamApp, active:
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SteamConnectionStatus {
-    NotSignedIn, Connecting, OfflineMode, Reconnecting, NetworkUnreachable,
+    NotSignedIn, Connecting, OfflineMode, CachedOffline, Reconnecting, NetworkUnreachable,
     ConnectionFailed, Online, Pending, OnlineSignInRequired, GoOnlineFailed,
 }
 
@@ -427,6 +427,7 @@ impl SteamConnectionStatus {
             Self::NotSignedIn => t!("Not connected"),
             Self::Connecting => t!("Connecting to Steam…"),
             Self::OfflineMode => t!("Offline mode"),
+            Self::CachedOffline => t!("Steam offline"),
             Self::Reconnecting => t!("Reconnecting…"),
             Self::NetworkUnreachable => t!("Network unreachable"),
             Self::ConnectionFailed => t!("Connection error"),
@@ -444,7 +445,7 @@ impl SteamConnectionStatus {
     fn settings_link(self, authenticated:bool) -> bool {
         // Navigate to the existing Internet view/review only. While a retry
         // is pending, the existing original button remains gated by its actor.
-        authenticated && matches!(self, Self::OfflineMode | Self::Reconnecting
+        authenticated && matches!(self, Self::OfflineMode | Self::CachedOffline | Self::Reconnecting
             | Self::Pending | Self::OnlineSignInRequired | Self::GoOnlineFailed)
     }
 }
@@ -478,6 +479,19 @@ fn steam_status_from_observations(
     Status::NotSignedIn
 }
 
+/// The offline link alone proves a local, non-retrying Steam session, not
+/// why it was entered. A protected one-time cached login (automatic or
+/// explicit) is not the persisted offline-mode preference. Avoid attributing
+/// a deliberate mode switch to a transport failure or cached startup.
+fn with_offline_presentation(status: SteamConnectionStatus, temporary_cache: bool,
+    persisted_offline_mode: bool) -> SteamConnectionStatus {
+    if status == SteamConnectionStatus::OfflineMode && (temporary_cache || !persisted_offline_mode) {
+        SteamConnectionStatus::CachedOffline
+    } else {
+        status
+    }
+}
+
 fn with_connection_activity(
     status: SteamConnectionStatus,
     activity: Option<quick_access::steam_offline_switch::ConnectionActivity>,
@@ -485,9 +499,9 @@ fn with_connection_activity(
     use SteamConnectionStatus as S;
     use quick_access::steam_offline_switch::ConnectionActivity as A;
     match (status, activity) {
-        (S::Online | S::OfflineMode, Some(A::Pending)) => S::Pending,
-        (S::OfflineMode, Some(A::AuthenticationRequired)) => S::OnlineSignInRequired,
-        (S::OfflineMode, Some(A::FailedStillOffline)) => S::GoOnlineFailed,
+        (S::Online | S::OfflineMode | S::CachedOffline, Some(A::Pending)) => S::Pending,
+        (S::OfflineMode | S::CachedOffline, Some(A::AuthenticationRequired)) => S::OnlineSignInRequired,
+        (S::OfflineMode | S::CachedOffline, Some(A::FailedStillOffline)) => S::GoOnlineFailed,
         // Neither a prior ticket nor a radio sample can override actual login or reconnect.
         _ => status,
     }
@@ -499,7 +513,11 @@ pub(crate) fn steam_connection_status(f:&Frame<'_>) -> SteamConnectionStatus {
     let error = (!login.cancelling && login.signing_in.is_none())
         .then(|| login.connection_error.as_ref().map(|card|card.message.as_str())).flatten();
     with_connection_activity(
-        steam_status_from_observations(&f.app.state, error),
+        with_offline_presentation(
+            steam_status_from_observations(&f.app.state, error),
+            login.offline_once == crate::login::OfflineOnce::Active,
+            f.app.prefs.wants_offline,
+        ),
         quick_access::steam_offline_switch::connection_activity(f),
     )
 }
@@ -1895,6 +1913,7 @@ fn draw_home_status_links(
     clip: Rect,
     pointer_at: Option<Pos2>,
     now: f64,
+    wifi: HeaderWifi,
 ) -> Option<(Id, Rect)> {
     let mut focused = None;
     for link in [HomeStatusLink::Wifi, HomeStatusLink::Battery] {
@@ -1902,7 +1921,20 @@ fn draw_home_status_links(
         let hit = bp.focus.item(ui, link.id(), visible, clip, Place::Bar);
         if let Some(resp) = &hit.response {
             let label = link.label();
-            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+            if link == HomeStatusLink::Wifi {
+                let reason = match wifi {
+                    HeaderWifi::Connected(_) => t!("Connected"),
+                    HeaderWifi::Connecting => t!("Connecting…"),
+                    HeaderWifi::Disconnected => t!("Disconnected"),
+                    HeaderWifi::Unknown => t!("Unknown"),
+                };
+                // Only a static, non-identifying radio state enters the
+                // tooltip/accessibility text. QA keeps the same navigation ID.
+                resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{label} · {reason}")));
+                resp.clone().on_hover_text(format!("{} · {reason}", t!("Wi-Fi")));
+            } else {
+                resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+            }
             super::super::qa_state::record_focus_label(link.id(), visible, label);
         }
         if hit.focused {
@@ -2170,6 +2202,16 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         quick_access::steam_offline_switch::observe_connection_receipt(f);
     }
     let steam_status=steam_connection_status(f);
+    // One passive frame snapshot for drawing and the existing Internet link;
+    // no Steam connectivity inference and no new hardware read.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let header_wifi = {
+        let (signal, disconnected) = bp.sys_status.header_wifi_readback();
+        let (associated, connecting) = bp.sys_status.header_wifi_association();
+        HeaderWifi::from_observation(associated, connecting, measured_wifi_strength(signal, disconnected))
+    };
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let header_wifi = HeaderWifi::Unknown;
     let shell_label = (!f.app.demo).then(|| select_header_reason(steam_status,
         || {
             #[cfg(all(target_os="linux",target_arch="aarch64"))]
@@ -2422,7 +2464,7 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     if !primary_down { gate.pointer = None; }
     ui.ctx().data_mut(|data| data.insert_temp(gate_id, gate));
     let status_focus = if register_right {
-        draw_home_status_links(bp, ui, &contacts, clip, pointer_at, f.now)
+        draw_home_status_links(bp, ui, &contacts, clip, pointer_at, f.now, header_wifi)
     } else {
         None
     };
@@ -2530,15 +2572,8 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         && !opaque && !suppressed && !focus_in_bar;
     let bg_opacity = if uncovered_settings || uncovered_library { 0.0 } else { raw_bg_opacity };
 
-    // A Steam login (including Ethernet) tells us nothing about the radio.
-    // Unknown stays unknown on pages and platforms without a measurement.
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let wifi_strength = {
-        let (signal,disconnected)=bp.sys_status.header_wifi_readback();
-        measured_wifi_strength(signal,disconnected)
-    };
-    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-    let wifi_strength = None;
+    // Keep the independently observed signal, never inferred from Steam.
+    let wifi_strength = header_wifi.strength();
 
     let me = f.app.state.me();
     let initials: String = me
@@ -2633,7 +2668,7 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         );
     }
 
-    paint_top_bar_with_home_marks(&p, &paint_layout, &state, appearance, None);
+    paint_top_bar_with_radio(&p, &paint_layout, &state, appearance, None, header_wifi);
     if launcher_root && ui.is_visible() && !suppressed {
         let mut header = paint_layout.bar_rect;
         if paint_layout.search_rect.is_positive() {
@@ -3572,7 +3607,7 @@ mod tests {
                                 i.pointer.interact_pos(),
                             ));
                             contacts.show(ui.ctx().cumulative_frame_nr(), (bp.page_focus_epoch, 0, 0), cells, pressed);
-                            draw_home_status_links(bp, ui, &contacts, clip, at, 1.0);
+                            draw_home_status_links(bp, ui, &contacts, clip, at, 1.0, HeaderWifi::Unknown);
                         });
                         out.textures_delta.clear();
                     };
@@ -3634,7 +3669,7 @@ mod tests {
                         assert!(cells.iter().all(Option::is_none));
                         let mut contacts = HeaderStatusGate::default();
                         contacts.show(ui.ctx().cumulative_frame_nr(), (bp.page_focus_epoch, 0, 0), cells, Some(pos));
-                        assert!(draw_home_status_links(&mut bp, ui, &contacts, clip, Some(pos), 1.0).is_none());
+                        assert!(draw_home_status_links(&mut bp, ui, &contacts, clip, Some(pos), 1.0, HeaderWifi::Unknown).is_none());
                     });
                     out.textures_delta.clear();
                 }
@@ -3875,6 +3910,40 @@ mod tests {
                     backdrop: SteamOverlayBackdrop::ModalPassThrough,
                 }
             );
+        }
+    }
+
+    #[test]
+    fn w50_wifi_association_state_never_invents_signal_or_steam_availability() {
+        use HeaderWifi as W;
+        for (association, connecting, signal, expected) in [
+            (Some(true), false, Some(3), W::Connected(Some(3))),
+            (Some(true), false, None, W::Connected(None)),
+            (Some(true), false, Some(0), W::Connected(None)),
+            (Some(false), false, Some(4), W::Disconnected),
+            (None, true, Some(4), W::Connecting),
+            (None, false, Some(4), W::Unknown),
+        ] {
+            assert_eq!(W::from_observation(association, connecting, signal), expected);
+        }
+        assert_eq!(W::Connected(None).strength(),None);
+        assert_eq!(W::Connecting.strength(),None);
+        assert_eq!(W::Unknown.strength(),None);
+        assert_eq!(W::Disconnected.strength(),Some(0));
+        let ctx=egui::Context::default();
+        let rect=Rect::from_min_size(pos2(100.0,10.0),vec2(60.0,48.0));
+        for (wifi, expected_shapes) in [(W::Unknown,4),(W::Connected(None),6),(W::Connecting,5),(W::Disconnected,5)] {
+            let mut out=ctx.run_ui(egui::RawInput::default(),|ui| {
+                paint_header_wifi(ui.painter(),rect,wifi,1.5);
+            });
+            // The actual fan is always a mesh plus three path arcs. The
+            // association marks are distinct, clipped, and add no signal bars.
+            let local: Vec<_> = out.shapes.iter().filter(|shape| {
+                let r=shape.shape.visual_bounding_rect();
+                r.is_positive() && rect.contains_rect(r)
+            }).collect();
+            assert_eq!(local.len(),expected_shapes);
+            out.textures_delta.clear();
         }
     }
 
@@ -6189,6 +6258,39 @@ mod tests {
         assert!(S::Reconnecting.settings_link(true));
         assert!(!S::Online.settings_link(true));
         assert!(!S::OfflineMode.settings_link(false));
+    }
+
+    #[test]
+    fn w50_header_cached_offline_is_not_a_persisted_mode_or_a_wireless_failure() {
+        use SteamConnectionStatus as S;
+        use quick_access::steam_offline_switch::ConnectionActivity as A;
+        let mut state = client::State::default();
+        state.phase = client::state::Phase::LoggedIn;
+        state.account = "fixture".into();
+        state.steam_id = 7;
+        state.link = client::Link::Offline;
+        let offline = steam_status_from_observations(&state, Some("old network is unreachable"));
+        assert_eq!(with_offline_presentation(offline, false, true), S::OfflineMode);
+        for (temporary, persisted) in [(true,false),(true,true),(false,false)] {
+            let cached = with_offline_presentation(offline, temporary, persisted);
+            assert_eq!(cached, S::CachedOffline);
+            assert_eq!(cached.label(), t!("Steam offline"));
+            assert!(cached.settings_link(true));
+            assert!(!cached.settings_link(false));
+            assert_eq!(with_connection_activity(cached, Some(A::Pending)), S::Pending);
+            assert_eq!(with_connection_activity(cached, Some(A::AuthenticationRequired)), S::OnlineSignInRequired);
+            assert_eq!(with_connection_activity(cached, Some(A::FailedStillOffline)), S::GoOnlineFailed);
+            assert_eq!(select_header_reason(cached, || panic!("radio cannot overwrite Steam state"), || None).as_deref(),
+                Some(cached.label()));
+        }
+        // No cause is inferred from a stale preference over the live link.
+        state.link = client::Link::Reconnecting { attempt: 2, retry_in: 3 };
+        assert_eq!(with_offline_presentation(steam_status_from_observations(&state,None), true, true), S::Reconnecting);
+        state.link = client::Link::Online;
+        assert_eq!(with_offline_presentation(steam_status_from_observations(&state,None), true, true), S::Online);
+        assert_eq!(measured_wifi_strength(Some(80), false), Some(4));
+        assert_eq!(measured_wifi_strength(Some(80), true), Some(0));
+        assert_eq!(measured_wifi_strength(None, false), None);
     }
 
     #[test]

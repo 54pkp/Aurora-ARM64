@@ -64,6 +64,18 @@ impl SystemStatus {
         }
     }
 
+    /// Read-only header association evidence, independent of signal strength.
+    /// The existing visible sample already clears stale/pending writes.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(crate) fn header_wifi_association(&self) -> (Option<bool>, bool) {
+        match self.visible_wifi_link() {
+            telemetry::Wifi::Connected => (Some(true), false),
+            telemetry::Wifi::Disconnected | telemetry::Wifi::Blocked | telemetry::Wifi::Unavailable => (Some(false), false),
+            telemetry::Wifi::Connecting => (None, true),
+            telemetry::Wifi::Unknown => (None, false),
+        }
+    }
+
     /// Distinguish affirmative link-down evidence from a pending/missing sample.
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     pub(crate) fn wifi_known_disconnected(&self) -> bool {
