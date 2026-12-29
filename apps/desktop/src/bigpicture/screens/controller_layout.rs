@@ -10125,14 +10125,24 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                     note(ui, f, &mut y, error);
                 }
                 let snapshot = bp.settings.observe_controllers(bp.pads, ui.ctx()).0;
-                let choices = layout_gyro_choices(snapshot);
+                let choices: Vec<_> = layout_gyro_choices(snapshot).into_iter().map(|choice| {
+                    let bias = choice.bias_readback(snapshot);
+                    (choice, bias)
+                }).collect();
                 if choices.is_empty() {
                     note(ui, f, &mut y, t!("No accessible motion controller"));
                 }
-                for choice in choices {
+                for (choice, bias) in choices {
                     if let Some(reason) = choice.unavailable.as_deref() {
                         note(ui, f, &mut y, &format!("{} · {reason}", choice.label));
                         continue;
+                    }
+                    // Reopening reads the current connection, not the last
+                    // page's outcome. Unknown is not uncalibrated.
+                    if let Some(readback) = bias.as_ref() {
+                        note(ui, f, &mut y, &format!("{} · {}", choice.label, readback.label()));
+                    } else {
+                        note(ui, f, &mut y, &format!("{} · {}", choice.label, t!("Gyro calibration is unavailable.")));
                     }
                     let target = layout_action_row(bp, ui, f, choice.focus_id(key(701)), rect(y),
                         icons::CONTROLLER, &choice.label, t!("Calibrate"));
@@ -10157,6 +10167,41 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                         }
                         ui.ctx().request_repaint();
                         break;
+                    }
+                    if let Some(readback) = bias.as_ref().filter(|r| r.can_clear()) {
+                        let mut clear_rect = rect(y);
+                        if f.is_steam_skin() && clear_rect.height() < paint::MIN_HIT_TARGET_PX {
+                            clear_rect.max.y = clear_rect.top() + paint::MIN_HIT_TARGET_PX;
+                        }
+                        let clear_key = readback.clear_focus_id(choice.focus_id(key(702)));
+                        let clear = layout_action_row(bp, ui, f, clear_key, clear_rect, icons::CONTROLLER,
+                            &choice.label, t!("Clear current connection gyro bias"));
+                        y += step;
+                        if ready && !bp.focus.moved && clear.activated && admitted
+                            && ui.is_visible() && ui.is_enabled() && ui.clip_rect().contains_rect(clear_rect)
+                            && ui.is_rect_visible(clear_rect) && !ui.ctx().will_discard()
+                            && super::super::handoff::focused(ui.ctx())
+                        {
+                            let result = choice.clear_bias(readback, |commit| match (input.as_ref(), wake) {
+                                (Some(source), Some(stamp)) => source.if_current(stamp, commit).unwrap_or(false),
+                                (None, None) => commit(),
+                                _ => false,
+                            });
+                            match result {
+                                Ok(()) => {
+                                    // Retire any old completed page session;
+                                    // the next frame reads the same live scope
+                                    // as uncalibrated, not calibrated zero.
+                                    picker.gyro_calibration = None;
+                                    picker.gyro_calibration_error = None;
+                                    bp.focus.current = Some(choice.focus_id(key(701)));
+                                    bp.focus.moved = true;
+                                }
+                                Err(reason) => picker.gyro_calibration_error = Some(reason),
+                            }
+                            ui.ctx().request_repaint();
+                            break;
+                        }
                     }
                 }
             }

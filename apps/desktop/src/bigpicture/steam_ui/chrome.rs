@@ -806,6 +806,7 @@ impl SteamHeaderGroup {
             // Group B (`rn` @ `sp.js:11106810`): Opaque `#000000` SteamWeb / Store / Community / Profile routes.
             Page::Tab(Tab::Store) => Self::OpaqueBlack { left: Native },
             Page::StoreApp(_)
+            | Page::StoreShelf(..)
             | Page::DiscoveryQueue(_)
             | Page::Cart
             | Page::Wishlist

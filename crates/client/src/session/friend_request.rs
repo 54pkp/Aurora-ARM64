@@ -1,0 +1,423 @@
+//! Scoped decisions over an authenticated friend's-list observation.
+//! No protocol I/O here: the owning actor admits and sends exactly once.
+use model::{Relationship, SteamId};
+use std::{collections::{HashMap, HashSet}, sync::{Arc, atomic::{AtomicBool, AtomicU8, Ordering}}, time::{Duration, Instant}};
+
+const DEADLINE: Duration = Duration::from_secs(20);
+const MAX_ATTEMPTS: usize = 64;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum FriendRequestDecision { Accept, Ignore, Cancel }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+enum Direction { Incoming, Outgoing }
+
+impl Direction {
+    fn from_relation(relation: Relationship) -> Option<Self> {
+        match relation {
+            Relationship::RequestRecipient => Some(Self::Incoming),
+            Relationship::RequestInitiator => Some(Self::Outgoing),
+            _ => None,
+        }
+    }
+
+    fn permits(self, decision: FriendRequestDecision) -> bool {
+        matches!((self, decision), (Self::Incoming, FriendRequestDecision::Accept | FriendRequestDecision::Ignore)
+            | (Self::Outgoing, FriendRequestDecision::Cancel))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub(crate) struct FriendRequestScope {
+    pub owner: SteamId,
+    pub login: u64,
+    pub generation: u64,
+}
+
+impl FriendRequestScope {
+    pub(crate) fn live(owner: SteamId, login: u64, generation: u64, live: bool) -> Option<Self> {
+        (owner != 0 && login != 0 && live).then_some(Self { owner, login, generation })
+    }
+}
+
+/// The exact direction and observation revision of one request, not merely
+/// its Steam ID. A same-number ABA retires this ticket.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub struct FriendRequestWitness {
+    scope: FriendRequestScope,
+    target: SteamId,
+    revision: u64,
+    direction: Direction,
+}
+
+impl FriendRequestWitness {
+    pub fn target(self) -> SteamId { self.target }
+    pub fn matches_login(self, owner: SteamId, login: u64) -> bool {
+        self.scope.owner == owner && self.scope.login == login
+    }
+
+    pub fn permits(self, decision: FriendRequestDecision) -> bool {
+        self.direction.permits(decision)
+    }
+
+    pub(crate) fn matches_relation(self, relation: Option<Relationship>) -> bool {
+        relation.and_then(Direction::from_relation) == Some(self.direction)
+    }
+}
+
+/// Published only by the authenticated actor after a full list; incremental
+/// messages replace observations for touched peers, including identical
+/// numbers. Raw cached Friends events do not grant this authority.
+#[derive(Clone)]
+pub struct FriendRequestRoster {
+    pub(crate) scope: FriendRequestScope,
+    pub(crate) revision: u64,
+    witnesses: HashMap<SteamId, FriendRequestWitness>,
+}
+
+impl std::fmt::Debug for FriendRequestRoster {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FriendRequestRoster").field("revision", &self.revision)
+            .field("request_count", &self.witnesses.len()).finish_non_exhaustive()
+    }
+}
+
+impl FriendRequestRoster {
+    pub(crate) fn witness(&self, target: SteamId) -> Option<FriendRequestWitness> {
+        self.witnesses.get(&target).copied()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum FriendRequestStatus {
+    Queued, Submitted, Confirmed, Rejected, TransportFailed, Unconfirmed,
+}
+
+impl FriendRequestStatus {
+    pub fn pending(self) -> bool { matches!(self, Self::Queued | Self::Submitted) }
+
+    fn load(value: u8) -> Self {
+        match value {
+            0 => Self::Queued, 1 => Self::Submitted, 2 => Self::Confirmed,
+            3 => Self::Rejected, 4 => Self::TransportFailed, _ => Self::Unconfirmed,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct FriendRequestReceipt {
+    witness: FriendRequestWitness,
+    decision: FriendRequestDecision,
+    deadline: Instant,
+    status: Arc<AtomicU8>,
+}
+
+impl FriendRequestReceipt {
+    pub fn witness(&self) -> FriendRequestWitness { self.witness }
+    pub fn decision(&self) -> FriendRequestDecision { self.decision }
+
+    fn observed(&self) -> FriendRequestStatus {
+        FriendRequestStatus::load(self.status.load(Ordering::Acquire))
+    }
+
+    pub fn status(&self) -> FriendRequestStatus {
+        let status = self.observed();
+        if status.pending() && Instant::now() >= self.deadline { FriendRequestStatus::Unconfirmed } else { status }
+    }
+
+    // Terminal receipts cannot be replaced by a duplicate or late readback.
+    fn set(&self, from: FriendRequestStatus, to: FriendRequestStatus) {
+        let _ = self.status.compare_exchange(from as u8, to as u8, Ordering::AcqRel, Ordering::Acquire);
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct FriendRequestAction {
+    receipt: FriendRequestReceipt,
+    claimed: Arc<AtomicBool>,
+}
+
+impl FriendRequestAction {
+    pub(crate) fn new(witness: FriendRequestWitness, decision: FriendRequestDecision, now: Instant)
+        -> (Self, FriendRequestReceipt)
+    {
+        let receipt = FriendRequestReceipt { witness, decision, deadline: now + DEADLINE,
+            status: Arc::new(AtomicU8::new(FriendRequestStatus::Queued as u8)) };
+        (Self { receipt: receipt.clone(), claimed: Arc::new(AtomicBool::new(false)) }, receipt)
+    }
+
+    pub(crate) fn witness(&self) -> FriendRequestWitness { self.receipt.witness }
+    pub(crate) fn decision(&self) -> FriendRequestDecision { self.receipt.decision }
+
+    fn claim(&self) -> bool {
+        !self.claimed.swap(true, Ordering::AcqRel)
+    }
+
+    pub(crate) fn reject(&self) {
+        self.receipt.set(FriendRequestStatus::Queued, FriendRequestStatus::Rejected);
+    }
+
+    pub(crate) fn submitted(&self, queued: bool) {
+        self.receipt.set(FriendRequestStatus::Queued,
+            if queued { FriendRequestStatus::Submitted } else { FriendRequestStatus::TransportFailed });
+    }
+}
+
+#[derive(Default)]
+pub(super) struct FriendRequestBook {
+    roster: Option<FriendRequestRoster>,
+    attempts: HashMap<SteamId, FriendRequestReceipt>,
+    next_revision: u64,
+}
+
+impl FriendRequestBook {
+    pub(super) fn retire(&mut self) {
+        self.roster = None;
+        for receipt in self.attempts.drain().map(|(_, r)| r) {
+            receipt.set(FriendRequestStatus::Submitted, FriendRequestStatus::Unconfirmed);
+            receipt.set(FriendRequestStatus::Queued, FriendRequestStatus::Rejected);
+        }
+    }
+
+    pub(super) fn waiting(&self) -> bool {
+        self.attempts.values().any(|r| r.observed().pending())
+    }
+
+    pub(super) fn expire(&mut self, now: Instant) {
+        for receipt in self.attempts.values().filter(|r| now >= r.deadline) {
+            receipt.set(FriendRequestStatus::Submitted, FriendRequestStatus::Unconfirmed);
+            receipt.set(FriendRequestStatus::Queued, FriendRequestStatus::Rejected);
+        }
+        self.prune();
+    }
+
+    fn prune(&mut self) {
+        self.attempts.retain(|id, receipt| receipt.observed().pending()
+            || self.roster.as_ref().and_then(|r| r.witness(*id)) == Some(receipt.witness));
+    }
+
+    pub(super) fn observe(&mut self, scope: Option<FriendRequestScope>, full: bool,
+        touched: &HashSet<SteamId>, friends: &HashMap<SteamId, Relationship>, now: Instant)
+        -> Option<FriendRequestRoster>
+    {
+        let Some(scope) = scope else { self.retire(); return None };
+        if self.roster.as_ref().map(|r| r.scope) != Some(scope) {
+            self.retire();
+            if !full { return None; }
+        }
+        self.expire(now);
+        let Some(revision) = self.next_revision.checked_add(1) else { self.retire(); return None };
+        self.next_revision = revision;
+        let mut roster = if full {
+            FriendRequestRoster { scope, revision, witnesses: HashMap::new() }
+        } else {
+            self.roster.take()?
+        };
+        roster.revision = revision;
+        // Each real observation of a peer creates a fresh direction witness.
+        // For incremental packets, untouched peers retain their previous one.
+        let ids: Vec<_> = if full { friends.keys().copied().collect() } else { touched.iter().copied().collect() };
+        for target in ids {
+            roster.witnesses.remove(&target);
+            if target != 0 && target != scope.owner
+                && let Some(direction) = friends.get(&target).copied().and_then(Direction::from_relation)
+            {
+                roster.witnesses.insert(target, FriendRequestWitness { scope, target, revision, direction });
+            }
+        }
+        for (&target, receipt) in &self.attempts {
+            if !(full || touched.contains(&target)) || receipt.observed() != FriendRequestStatus::Submitted { continue; }
+            let relation = friends.get(&target).copied();
+            if receipt.witness.matches_relation(relation) { continue; }
+            let confirmed = match receipt.decision {
+                FriendRequestDecision::Accept => relation == Some(Relationship::Friend),
+                FriendRequestDecision::Ignore | FriendRequestDecision::Cancel =>
+                    matches!(relation, None | Some(Relationship::None)),
+            };
+            // Only the later actual roster can confirm the requested terminal
+            // relationship. An unrelated/mismatched transition is not success.
+            receipt.set(FriendRequestStatus::Submitted,
+                if confirmed { FriendRequestStatus::Confirmed } else { FriendRequestStatus::Rejected });
+        }
+        self.roster = Some(roster.clone());
+        self.prune();
+        Some(roster)
+    }
+
+    pub(super) fn admit(&mut self, action: &FriendRequestAction, scope: Option<FriendRequestScope>,
+        friends: &HashMap<SteamId, Relationship>, now: Instant) -> bool
+    {
+        if !action.claim() { return false; }
+        self.expire(now);
+        let witness = action.witness();
+        let target = witness.target();
+        let allowed = now < action.receipt.deadline && scope == Some(witness.scope)
+            && witness.permits(action.decision()) && witness.matches_relation(friends.get(&target).copied())
+            && self.roster.as_ref().and_then(|r| r.witness(target)) == Some(witness)
+            && !self.attempts.contains_key(&target) && self.attempts.len() < MAX_ATTEMPTS;
+        if !allowed {
+            action.reject();
+            return false;
+        }
+        self.attempts.insert(target, action.receipt.clone());
+        true
+    }
+}
+
+impl Drop for FriendRequestBook { fn drop(&mut self) { self.retire(); } }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn scope(login: u64, generation: u64) -> Option<FriendRequestScope> {
+        FriendRequestScope::live(7, login, generation, true)
+    }
+    fn map(relation: Relationship) -> HashMap<SteamId, Relationship> { HashMap::from([(8, relation)]) }
+    fn full(book: &mut FriendRequestBook, relation: Relationship, now: Instant) -> FriendRequestWitness {
+        book.observe(scope(12, 0), true, &HashSet::new(), &map(relation), now).unwrap().witness(8).unwrap()
+    }
+
+    #[test]
+    fn friend_request_decision_aba_and_direction_never_remove_confirmed_friend() {
+        let now = Instant::now();
+        let mut book = FriendRequestBook::default();
+        let former = full(&mut book, Relationship::RequestRecipient, now);
+        let (ignore, receipt) = FriendRequestAction::new(former, FriendRequestDecision::Ignore, now);
+        let touched = HashSet::from([8]);
+        book.observe(scope(12, 0), false, &touched, &map(Relationship::Friend), now);
+        assert!(!book.admit(&ignore, scope(12, 0), &map(Relationship::Friend), now));
+        assert_eq!(receipt.observed(), FriendRequestStatus::Rejected);
+        book.observe(scope(12, 0), false, &touched, &map(Relationship::RequestRecipient), now);
+        let (old, _) = FriendRequestAction::new(former, FriendRequestDecision::Ignore, now);
+        assert!(!book.admit(&old, scope(12, 0), &map(Relationship::RequestRecipient), now));
+        let current = book.roster.as_ref().unwrap().witness(8).unwrap();
+        let (bad, _) = FriendRequestAction::new(current, FriendRequestDecision::Cancel, now);
+        assert!(!book.admit(&bad, scope(12, 0), &map(Relationship::RequestRecipient), now));
+    }
+
+    #[test]
+    fn friend_request_decision_submit_once_and_wait_for_real_matching_roster() {
+        let now = Instant::now();
+        let mut book = FriendRequestBook::default();
+        let w = full(&mut book, Relationship::RequestRecipient, now);
+        let (accept, receipt) = FriendRequestAction::new(w, FriendRequestDecision::Accept, now);
+        assert!(book.admit(&accept, scope(12, 0), &map(Relationship::RequestRecipient), now));
+        assert!(!book.admit(&accept.clone(), scope(12, 0), &map(Relationship::RequestRecipient), now));
+        assert_eq!(receipt.observed(), FriendRequestStatus::Queued);
+        accept.submitted(true);
+        assert_eq!(receipt.observed(), FriendRequestStatus::Submitted);
+        book.observe(scope(12, 0), false, &HashSet::from([9]), &map(Relationship::RequestRecipient), now);
+        assert_eq!(receipt.observed(), FriendRequestStatus::Submitted);
+        let (duplicate, _) = FriendRequestAction::new(w, FriendRequestDecision::Ignore, now);
+        assert!(!book.admit(&duplicate, scope(12, 0), &map(Relationship::RequestRecipient), now));
+        book.observe(scope(12, 0), false, &HashSet::from([8]), &map(Relationship::Friend), now);
+        assert_eq!(receipt.observed(), FriendRequestStatus::Confirmed);
+        accept.reject();
+        assert_eq!(receipt.observed(), FriendRequestStatus::Confirmed);
+    }
+
+    #[test]
+    fn friend_request_decision_failure_timeout_and_reconnect_never_retry_or_reconfirm() {
+        let now = Instant::now();
+        let mut book = FriendRequestBook::default();
+        assert!(book.observe(scope(12, 0), false, &HashSet::from([8]), &map(Relationship::RequestInitiator), now).is_none());
+        let w = full(&mut book, Relationship::RequestInitiator, now);
+        let (cancel, receipt) = FriendRequestAction::new(w, FriendRequestDecision::Cancel, now);
+        assert!(book.admit(&cancel, scope(12, 0), &map(Relationship::RequestInitiator), now));
+        cancel.submitted(false);
+        assert_eq!(receipt.observed(), FriendRequestStatus::TransportFailed);
+        let (same, _) = FriendRequestAction::new(w, FriendRequestDecision::Cancel, now);
+        assert!(!book.admit(&same, scope(12, 0), &map(Relationship::RequestInitiator), now));
+        let w = full(&mut book, Relationship::RequestInitiator, now);
+        let (fresh, pending) = FriendRequestAction::new(w, FriendRequestDecision::Cancel, now);
+        assert!(book.admit(&fresh, scope(12, 0), &map(Relationship::RequestInitiator), now));
+        fresh.submitted(true);
+        book.expire(now + DEADLINE);
+        book.observe(scope(12, 0), true, &HashSet::new(), &HashMap::new(), now + DEADLINE);
+        assert_eq!(pending.observed(), FriendRequestStatus::Unconfirmed);
+        book.retire();
+        book.observe(scope(13, 1), true, &HashSet::new(), &map(Relationship::RequestInitiator), now + DEADLINE);
+        let (old, _) = FriendRequestAction::new(w, FriendRequestDecision::Cancel, now + DEADLINE);
+        assert!(!book.admit(&old, scope(13, 1), &map(Relationship::RequestInitiator), now + DEADLINE));
+    }
+
+    #[test]
+    fn friend_request_decision_ignoring_then_friend_is_not_confirmed_and_cancel_needs_real_removal() {
+        let now = Instant::now();
+        let mut book = FriendRequestBook::default();
+        let w = full(&mut book, Relationship::RequestRecipient, now);
+        let (ignore, receipt) = FriendRequestAction::new(w, FriendRequestDecision::Ignore, now);
+        assert!(book.admit(&ignore, scope(12, 0), &map(Relationship::RequestRecipient), now));
+        ignore.submitted(true);
+        book.observe(scope(12, 0), true, &HashSet::new(), &map(Relationship::Friend), now);
+        assert_eq!(receipt.observed(), FriendRequestStatus::Rejected);
+        let w = full(&mut book, Relationship::RequestInitiator, now);
+        let (cancel, receipt) = FriendRequestAction::new(w, FriendRequestDecision::Cancel, now);
+        assert!(book.admit(&cancel, scope(12, 0), &map(Relationship::RequestInitiator), now));
+        cancel.submitted(true);
+        book.observe(scope(12, 0), false, &HashSet::from([9]), &map(Relationship::RequestInitiator), now);
+        assert_eq!(receipt.observed(), FriendRequestStatus::Submitted);
+        book.observe(scope(12, 0), false, &HashSet::from([8]), &HashMap::new(), now);
+        assert_eq!(receipt.observed(), FriendRequestStatus::Confirmed);
+        let w = full(&mut book, Relationship::RequestInitiator, now);
+        let (cancel, receipt) = FriendRequestAction::new(w, FriendRequestDecision::Cancel, now);
+        assert!(book.admit(&cancel, scope(12, 0), &map(Relationship::RequestInitiator), now));
+        cancel.submitted(true);
+        assert!(book.observe(None, true, &HashSet::new(), &HashMap::new(), now).is_none());
+        assert_eq!(receipt.observed(), FriendRequestStatus::Unconfirmed);
+        assert!(book.observe(scope(12, 0), false, &HashSet::from([8]), &HashMap::new(), now).is_none());
+    }
+
+    #[test]
+    fn friend_request_decision_state_rejects_raw_cache_late_roster_and_same_owner_relogin() {
+        use crate::{Event, Link, State};
+        let now = Instant::now();
+        let mut book = FriendRequestBook::default();
+        let mut state = State::default();
+        let login = Event::LoggedIn { steam_id: 7, account: "fixture".into() };
+        let incoming = Event::Friends(vec![(8, Relationship::RequestRecipient)]);
+        state.apply(&Event::Link(Link::Online));
+        state.apply(&login);
+        state.apply(&Event::LaunchEpoch { owner: 7, epoch: 12 });
+        state.apply(&incoming);
+        assert!(!state.friend_request_roster_ready());
+        assert!(state.friend_request_witness(8).is_none());
+        let old = book.observe(scope(12, 0), true, &HashSet::new(),
+            &map(Relationship::RequestRecipient), now).unwrap();
+        state.apply(&Event::FriendRequestRoster(old.clone()));
+        let first = state.friend_request_witness(8).unwrap();
+        assert!(first.permits(FriendRequestDecision::Accept));
+        assert!(!first.permits(FriendRequestDecision::Cancel));
+        state.apply(&Event::Friends(vec![(8, Relationship::Friend)]));
+        assert!(state.friend_request_witness(8).is_none());
+        state.apply(&incoming);
+        state.apply(&Event::FriendRequestRoster(old.clone()));
+        assert!(state.friend_request_witness(8).is_none());
+        let new = book.observe(scope(12, 0), true, &HashSet::new(),
+            &map(Relationship::RequestRecipient), now).unwrap();
+        state.apply(&Event::FriendRequestRoster(new.clone()));
+        assert_ne!(state.friend_request_witness(8), Some(first));
+        state.apply(&Event::FriendRequestRoster(old.clone()));
+        assert_eq!(state.friend_request_witness(8), new.witness(8));
+        state.apply(&login);
+        state.apply(&Event::FriendRequestRoster(new.clone()));
+        assert!(state.friend_request_witness(8).is_none());
+        state.apply(&Event::Link(Link::Offline));
+        state.apply(&Event::Link(Link::Online));
+        state.apply(&Event::LoggedOut { reason: "fixture".into() });
+        state.apply(&login);
+        state.apply(&Event::Link(Link::Online));
+        state.apply(&Event::LaunchEpoch { owner: 7, epoch: 12 });
+        state.apply(&incoming);
+        state.apply(&Event::FriendRequestRoster(new));
+        assert!(state.friend_request_witness(8).is_none());
+        state.apply(&Event::LaunchEpoch { owner: 7, epoch: 13 });
+        let fresh = book.observe(scope(13, 1), true, &HashSet::new(),
+            &map(Relationship::RequestRecipient), now).unwrap();
+        state.apply(&incoming);
+        state.apply(&Event::FriendRequestRoster(fresh));
+        assert!(state.friend_request_witness(8).is_some());
+        assert!(!state.friend_request_login_current(first));
+    }
+}

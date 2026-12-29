@@ -121,6 +121,8 @@ pub use launch::{LaunchArgs, LaunchMode, STEAM_DRM, HandoffFailureKind, HANDOFF_
 pub use launch::runtime_config::OrdinaryLaunchFault;
 pub use state::State;
 pub use session::compatibility_feedback;
+pub use session::friend_request::{FriendRequestAction, FriendRequestDecision, FriendRequestReceipt,
+    FriendRequestRoster, FriendRequestStatus, FriendRequestWitness};
 
 impl State {
     /// Both game Properties and Detail use an ephemeral, per-presentation inbox.
@@ -1321,6 +1323,8 @@ pub enum Command {
     AddFriend { steam_id: SteamId },
     /// Remove a friend, or ignore a friend request.
     RemoveFriend { steam_id: SteamId },
+    /// Decide one observed incoming/outgoing request, never a general friend removal.
+    DecideFriendRequest(FriendRequestAction),
     /// Set (or clear, with `None`) your nickname for someone.
     SetNickname { steam_id: SteamId, nickname: Option<String> },
     /// Block (or unblock) all communication with someone.
@@ -1877,6 +1881,7 @@ impl std::fmt::Debug for Command {
             Command::InviteToLobby { owner: _, app_id, lobby, friend } => f.debug_struct("InviteToLobby").field("app_id", app_id).field("lobby", lobby).field("friend", friend).finish(),
             Command::AddFriend { steam_id } => f.debug_struct("AddFriend").field("steam_id", steam_id).finish(),
             Command::RemoveFriend { steam_id } => f.debug_struct("RemoveFriend").field("steam_id", steam_id).finish(),
+            Command::DecideFriendRequest(_) => f.debug_struct("DecideFriendRequest").finish_non_exhaustive(),
             Command::SetNickname { steam_id, nickname } => f.debug_struct("SetNickname").field("steam_id", steam_id).field("nickname", nickname).finish(),
             Command::BlockFriend { steam_id, block } => f.debug_struct("BlockFriend").field("steam_id", steam_id).field("block", block).finish(),
             Command::QueryServer { addr } => f.debug_struct("QueryServer").field("addr", addr).finish(),
@@ -2545,6 +2550,8 @@ pub enum Event {
     Apps(Vec<OwnedApp>),
     /// Full friends list (replaces any earlier one).
     Friends(Vec<(SteamId, Relationship)>),
+    /// Authenticated request directions, independent of cached display data.
+    FriendRequestRoster(FriendRequestRoster),
     /// Personas whose details changed (friends and yourself).
     Personas(Vec<Persona>),
     /// Names of games outside your library (e.g. what friends are playing).
@@ -4209,6 +4216,18 @@ impl Client {
         Some(received)
     }
 
+    /// Queue admission is not actor submission or provider readback.
+    /// Custom/demo clients cannot admit this write.
+    pub fn try_friend_request_decision(&self, witness: FriendRequestWitness,
+        decision: FriendRequestDecision) -> Option<FriendRequestReceipt>
+    {
+        let ClientTx::Engine(tx, inbox) = &self.tx else { return None };
+        if !witness.permits(decision) { return None; }
+        let (action, receipt) = FriendRequestAction::new(witness, decision, std::time::Instant::now());
+        tx.send(session::Queued::new(Command::DecideFriendRequest(action), inbox)).ok()?;
+        Some(receipt)
+    }
+
     /// True means enqueued; the original ticket still needs a terminal receipt.
     pub fn try_sync_workshop(&self, ticket: workshop::SyncTicket) -> bool {
         ticket.is_manual() && ticket.copy().is_ok() && matches!(&self.tx, ClientTx::Engine(..))
@@ -4229,6 +4248,7 @@ impl Client {
         }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if matches!(&cmd, Command::ManualDownloadScoped(_)) { return; } // engine-owned manual API
+        if matches!(&cmd, Command::DecideFriendRequest(_)) { return; }
         if matches!(&cmd, Command::CheckAppBeta(_) | Command::PeerContentSettings(_) | Command::NotificationPreferences(_) | Command::PrivateApps(_)) { return; } // use deliberate scoped APIs above
         if matches!(&cmd, Command::LogOut | Command::CancelLogin | Command::LoginQr | Command::LoginSaved { .. }
             | Command::LoginPassword { .. } | Command::StartOffline { .. })

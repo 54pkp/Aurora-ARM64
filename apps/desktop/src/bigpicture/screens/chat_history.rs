@@ -33,16 +33,17 @@ pub(super) use crate::bigpicture::steam_skin_switch::is_steam_skin_ctx as is_ste
 /// (`#90ba3c` In-Game / `#57cbde` Online / `#898989` Offline) when `steam_skin`
 /// is active, or the untouched Aurora default theme color otherwise.
 pub(super) fn presence_accent_color(persona: &model::Persona, theme: &ui::Theme, steam_skin: bool) -> egui::Color32 {
+    if presence_hidden(persona) {
+        return if steam_skin { STEAM_FRIEND_OFFLINE } else { theme.text_faint };
+    }
     if !steam_skin {
         return crate::shell::status_color(theme, persona);
     }
-    if persona.in_game() {
-        STEAM_FRIEND_IN_GAME
-    } else if matches!(persona.state, model::PersonaState::Offline | model::PersonaState::Invisible) {
-        STEAM_FRIEND_OFFLINE
-    } else {
-        STEAM_FRIEND_ONLINE
-    }
+    if persona.in_game() { STEAM_FRIEND_IN_GAME } else { STEAM_FRIEND_ONLINE }
+}
+
+pub(super) fn presence_hidden(persona: &model::Persona) -> bool {
+    matches!(persona.state, model::PersonaState::Offline | model::PersonaState::Invisible)
 }
 
 /// Chat bubble fill color for incoming (`#242a34`) / outgoing (`#1a4b73`) messages

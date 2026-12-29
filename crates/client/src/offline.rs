@@ -946,6 +946,24 @@ pub fn playtime_totals(sessions: &[PlaySession]) -> Vec<(AppId, u64, u64)> {
     by_app.into_iter().map(|(a, (total, pending))| (a, total, pending)).collect()
 }
 
+/// Newest independently validated personal time. Callers first bind both
+/// candidates to the same current owner and app. Offline duration balances
+/// contain no timestamp evidence; never synthesize a date from their seconds.
+pub fn latest_personal_last_played(remote: Option<u64>, local: Option<u64>, now: Option<u64>) -> Option<u64> {
+    local::valid_personal_last_played(remote, now).max(local::valid_personal_last_played(local, now))
+}
+
+#[test]
+fn w52_latest_personal_played_uses_latest_valid_not_provider_priority() {
+    assert_eq!(latest_personal_last_played(Some(100), Some(300), Some(400)), Some(300));
+    assert_eq!(latest_personal_last_played(Some(300), Some(100), Some(400)), Some(300));
+    assert_eq!(latest_personal_last_played(Some(401), Some(300), Some(400)), Some(300));
+    assert_eq!(latest_personal_last_played(Some(100), Some(u64::MAX), Some(400)), Some(100));
+    assert_eq!(latest_personal_last_played(Some(0), None, Some(400)), None);
+    assert_eq!(latest_personal_last_played(Some(100), Some(300), None), None);
+    assert_eq!(latest_personal_last_played(Some(400), None, Some(400)), Some(400));
+}
+
 /// Combine remote Steam playtime with unreported offline sessions deterministically
 /// without double-counting sessions already reported to Steam.
 pub fn reconnect_playtime_minutes(

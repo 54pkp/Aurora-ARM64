@@ -20,6 +20,7 @@ use ui::{Theme, icons, widgets as w};
 
 #[path = "store_more.rs"]
 mod more;
+pub(crate) use more::{NativeShelf,NativeShelfScope,NativeShelfStamp,NativeShelfPage,NativeShelfStatus,NativeShelfAction};
 #[path = "store_discovery.rs"]
 mod discovery;
 #[path = "store_suggest.rs"]
@@ -540,6 +541,9 @@ pub struct Store {
     page_starts: Vec<u32>,
     page_filters: Option<store::query::Filters>,
     browse_price_scope: Option<more::BrowsePriceScope>,
+    native_shelf: Option<more::NativeShelfRead>,
+    native_shelf_access_generation: u64,
+    native_shelf_request_sequence: u64,
     query_view: Option<View>,
     query: Option<(store::query::Filters, u32, Shared<Arc<(Vec<store::query::QueryItem>, more::PageRest)>>)>,
     hide_owned: bool,
@@ -639,6 +643,9 @@ impl Store {
             page_starts: vec![0],
             page_filters: None,
             browse_price_scope: None,
+            native_shelf: None,
+            native_shelf_access_generation: 1,
+            native_shelf_request_sequence: 0,
             query_view: None,
             query: None,
             hide_owned: false,
@@ -692,6 +699,7 @@ impl Store {
             return;
         }
         self.api.selection = selection;
+        self.invalidate_native_shelf();
         self.home_platforms.retire();
         // Replace only affected slots. Old workers keep immutable old settings
         // and weak output slots, so A -> B -> A cannot revive the original A.
@@ -928,6 +936,7 @@ impl Store {
     fn sync_browse_price_scope(&mut self, scope: Option<more::BrowsePriceScope>) {
         if self.browse_price_scope != scope {
             self.browse_price_scope = scope;
+            self.invalidate_native_shelf();
             // Never carry a monetary ceiling into another wallet/market, or
             // leave its old worker attached to the new Browse view.
             if self.filters.max_price.take().is_some()
@@ -962,6 +971,7 @@ impl Store {
     }
 
     fn reset_locale_cache(&mut self) {
+        self.invalidate_native_shelf();
         self.home_platforms.retire();
         self.retire_points_context(false);
         self.bump_fetch_epoch();
@@ -1039,6 +1049,7 @@ impl Store {
         self.wish.pending = None;
         self.wish.cancel_edit();
         self.free_pending = None;
+        self.invalidate_native_shelf();
         self.bump_fetch_epoch();
         if self.front.as_ref().is_some_and(|slot|
             !matches!(&*slot.lock().unwrap(), Load::Ready(_)))
@@ -1736,6 +1747,9 @@ impl Extension for Store {
     fn on_event(&mut self, event: &client::Event, ctx: &mut Ctx) {
         self.online = ctx.state.online();
         self.sync_micro_scope(ctx.state);
+        if matches!(event,client::Event::Wallet{..}|client::Event::AccountInfo{..}) {
+            self.reconcile_native_shelf_market(ctx);
+        }
         if matches!(event, client::Event::Link(link) if *link != client::Link::Online) {
             self.cancel_transient_on_offline();
         } else if matches!(event, client::Event::LaunchEpoch { .. }) {
@@ -1790,6 +1804,7 @@ impl Extension for Store {
             | client::Event::ConnectionError { .. } | client::Event::LoginFailed(_)) {
             self.owned_source = None;
             self.owned.clear();
+            self.invalidate_native_shelf();
             self.detail_session = (ctx.state.steam_id, ctx.state.launch_epoch);
             self.allowed.clear();
             // Old detail workers only hold weak slot references. Retire their
@@ -2117,6 +2132,7 @@ impl Extension for Store {
                     self.hidden.insert(*id);
                 }
                 self.retire_native_search();
+                self.invalidate_native_shelf();
                 self.bump_cart_titles();
             }
         }
@@ -2160,6 +2176,7 @@ impl Extension for Store {
         }
         if self.hidden != excluded {
             self.retire_native_search();
+            self.invalidate_native_shelf();
         }
     }
 }
@@ -3886,6 +3903,7 @@ impl Store {
         if DESCRIPTORS.iter().any(|&(allowed, _)| id == allowed) {
             if !self.hidden.remove(&id) { self.hidden.insert(id); }
             self.retire_native_search();
+            self.invalidate_native_shelf();
             self.bump_cart_titles();
         }
     }

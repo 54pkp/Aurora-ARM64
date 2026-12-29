@@ -9,7 +9,7 @@ use std::sync::{
 
 /// Opaque grant for one observed controller and one live IMU source generation.
 /// A recycled UI slot, a same-model pad and a reopened IMU cannot reuse it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct GyroCalibrationScope {
     endpoint: Arc<str>,
     generation: u64,
@@ -67,6 +67,22 @@ impl GyroBiasBank {
         true
     }
 
+    fn clear_if_matches(&mut self, scope: &GyroCalibrationScope, expected: GyroBias) -> bool {
+        let Some((generation, stored)) = self.live.get_mut(&scope.endpoint) else {
+            return false;
+        };
+        // One bank lock compares the exact live source generation and the
+        // painted completed offset, including signed-zero bits. A completed
+        // zero bias is distinct from an uncalibrated reader.
+        if *generation != scope.generation || !expected.calibrated || !stored.calibrated
+            || !expected.offset_deg_s.iter().all(|value| value.is_finite())
+            || stored.offset_deg_s.map(f32::to_bits) != expected.offset_deg_s.map(f32::to_bits) {
+            return false;
+        }
+        *stored = GyroBias::default();
+        true
+    }
+
     fn close(&mut self, scope: &GyroCalibrationScope) {
         if self.read(scope).is_some() {
             self.live.remove(&scope.endpoint);
@@ -114,6 +130,15 @@ impl Drop for GyroEndpoint {
     }
 }
 
+impl GyroCalibrationScope {
+    /// Explicitly retire only the completed bias that was reviewed on this
+    /// live connection. No legacy/global write, source restart or fake zero
+    /// calibration; the caller must still verify the same scope's readback.
+    pub fn clear_if_matches(&self, expected: GyroBias) -> bool {
+        biases().clear_if_matches(self, expected)
+    }
+}
+
 /// Current scoped calibration; no fallback to an unbound/global legacy value.
 pub fn gyro_calibration_snapshot(endpoint: &str) -> Option<(GyroCalibrationScope, GyroBias)> {
     biases().snapshot(endpoint)
@@ -128,6 +153,36 @@ pub fn apply_gyro_calibration(scope: &GyroCalibrationScope, bias: GyroBias) -> b
 #[cfg(test)]
 mod scoped_gyro_tests {
     use super::*;
+
+    #[test]
+    fn w52_gyro_clear_is_atomic_on_live_generation_and_exact_completed_value() {
+        let mut bank = GyroBiasBank::default();
+        let a = bank.open("synthetic-a").unwrap();
+        let b = bank.open("synthetic-b").unwrap();
+        let zero = GyroBias { calibrated: true, offset_deg_s: [0.0; 3] };
+        let nonzero = GyroBias { calibrated: true, offset_deg_s: [0.2, -0.1, 0.3] };
+        assert!(!bank.clear_if_matches(&a, GyroBias::default()));
+        assert!(bank.apply(&a, zero));
+        assert!(bank.apply(&b, nonzero));
+        assert!(!bank.clear_if_matches(&a, GyroBias { offset_deg_s: [0.0, -0.0, 0.0], ..zero }));
+        assert!(bank.read(&a).unwrap().calibrated, "calibrated zero is not a cleared bias");
+        assert!(bank.clear_if_matches(&a, zero));
+        assert_eq!(bank.snapshot("synthetic-a"), Some((a.clone(), GyroBias::default())));
+        assert_eq!(bank.read(&b), Some(nonzero));
+        assert!(!bank.clear_if_matches(&a, zero));
+        assert!(bank.apply(&a, zero));
+        // Competing apply on this generation changes the exact prior value.
+        assert!(bank.apply(&a, nonzero));
+        assert!(!bank.clear_if_matches(&a, zero));
+        assert_eq!(bank.read(&a), Some(nonzero));
+        let successor = bank.open("synthetic-a").unwrap();
+        assert!(bank.apply(&successor, nonzero));
+        assert!(!bank.clear_if_matches(&a, nonzero), "same endpoint, new generation");
+        assert_eq!(bank.read(&successor), Some(nonzero));
+        assert_eq!(bank.read(&b), Some(nonzero));
+        bank.close(&successor);
+        assert!(!bank.clear_if_matches(&successor, nonzero));
+    }
 
     #[test]
     fn w09_k6_gyro_calibration_never_crosses_pad_or_source_generation() {

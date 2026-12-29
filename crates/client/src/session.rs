@@ -1342,6 +1342,7 @@ impl crate::Client {
 mod inventory_scope;
 mod review_scope;
 mod friend_join;
+pub(crate) mod friend_request;
 mod wishlist_sync;
 mod library;
 use wishlist_sync::Action as WishAction;
@@ -1722,18 +1723,27 @@ fn held_row_ready(
 // Its only dispatch signal is a successful durable enqueue: neither a rejected
 // ticket nor a persisted storage error can inadvertently pump a waiting job.
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+enum HeldCommit {
+    Saved,
+    Deferred,
+    Failed,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn handle_held_command(
     cmd: Command, held: &mut crate::download::held::Queue,
     queue: &mut std::collections::VecDeque<crate::download::InstallRequest>,
     apps: &HashMap<AppId, OwnedApp>, link: Link, fresh: bool, auto_downloads: bool, any_active: bool,
     manual: &mut HashSet<AppId>, live_owner: bool, occupied: impl Fn(AppId) -> bool,
+    mut admit: impl FnMut() -> bool,
     persist: impl FnOnce(&crate::download::held::Queue,
-        &std::collections::VecDeque<crate::download::InstallRequest>) -> std::io::Result<()>,
+        &std::collections::VecDeque<crate::download::InstallRequest>, bool) -> HeldCommit,
 ) -> bool {
     use crate::download::held::{Action, Reason};
     let Command::HeldDownload { ticket, visit, action } = cmd else { return false };
     if held.visit() != visit { return false; }
     let network = matches!(action, Action::Reconnect { .. });
+    if network && (!live_owner || !admit()) { return false; }
     let action = match action {
         Action::Reconnect { generation } if auto_downloads && !any_active && held.admits_reconnect(generation, ticket) => Action::Confirm,
         Action::Reconnect { .. } => return false,
@@ -1770,10 +1780,24 @@ fn handle_held_command(
         (*held, *queue) = old;
         return false;
     }
-    if persist(held, queue).is_err() {
+    // Target::check_reconnect ran inside resolve. The clock/settings may
+    // have changed while it checked the pinned storage identity. Roll back
+    // without consuming the ticket or treating time expiry as a storage error.
+    if network && !admit() {
         (*held, *queue) = old;
-        held.reject_commit(ticket);
         return false;
+    }
+    match persist(held, queue, network) {
+        HeldCommit::Saved => {}
+        HeldCommit::Deferred => {
+            (*held, *queue) = old;
+            return false;
+        }
+        HeldCommit::Failed => {
+            (*held, *queue) = old;
+            held.reject_commit(ticket);
+            return false;
+        }
     }
     held.unsaved = false;
     if let Some(id)=affected {
@@ -1855,7 +1879,12 @@ mod w44_held_entry_tests {
             let cmd = Command::HeldDownload { ticket, visit, action };
             let pump = handle_held_command(cmd, &mut self.held, &mut self.pending, &self.apps, self.link, self.fresh,
                 self.enabled, self.active, &mut self.manual, true, |id| storage_busy(&self.storage, id),
-                |held, queue| store::write_private(&self.path, &held.encode(None, false, queue)?));
+                || true,
+                |held, queue, _| {
+                    match held.encode(None, false, queue).and_then(|bytes| store::write_private(&self.path, &bytes)) {
+                        Ok(()) => HeldCommit::Saved, Err(_) => HeldCommit::Failed,
+                    }
+                });
             if pump { self.pumps += 1; }
             pump
         }
@@ -1893,6 +1922,49 @@ mod w44_held_entry_tests {
         let saved: Vec<InstallRequest> = serde_json::from_slice(&bytes).unwrap();
         assert_eq!((saved[0].library.as_path(), saved[0].branch.as_str()), (f.req.library.as_path(), "public"));
         assert_eq!(saved[0].target.as_ref().unwrap().folder(), "Fixture");
+    }
+
+    #[test]
+    fn w52_held_reconnect_rechecks_after_storage_and_before_durable_commit() {
+        use crate::download::{ScheduleWindow, LocalClockTime, ThrottlePolicy, schedule};
+        use std::cell::Cell;
+        let policy = ThrottlePolicy { allowed_window: Some(ScheduleWindow::from_hours(22, 6)), ..Default::default() };
+        for end_at_actor in [true, false] {
+            let mut f = Fixture::new();
+            let (generation, ticket) = f.late();
+            let visit = f.held.visit();
+            let checks = Cell::new(0);
+            let writes = Cell::new(0);
+            let pump = handle_held_command(
+                Command::HeldDownload { ticket, visit, action: Action::Reconnect { generation } },
+                &mut f.held, &mut f.pending, &f.apps, f.link, f.fresh, f.enabled, f.active, &mut f.manual,
+                true, |id| storage_busy(&f.storage, id),
+                || {
+                    let at = checks.get();
+                    checks.set(at + 1);
+                    schedule::allows(&policy, || Some(if end_at_actor && at > 0 {
+                        LocalClockTime::new(6,0) } else { LocalClockTime::new(5,59) }))
+                },
+                |_, _, network| {
+                    assert!(network);
+                    schedule::admit(&policy, || Some(LocalClockTime::new(6,0)), || {
+                        writes.set(writes.get() + 1);
+                        HeldCommit::Saved
+                    }).unwrap_or(HeldCommit::Deferred)
+                });
+            assert!(!pump && f.pending.is_empty() && f.manual.is_empty());
+            assert_eq!(checks.get(), 2);
+            assert_eq!(writes.get(), 0);
+            assert!(!f.path.exists());
+            assert!(f.held.admits_reconnect(generation, ticket));
+            assert!(!f.held.unsaved && f.held.rows.len() == 1);
+            // Same visit/generation and exact receipt remains spendable on
+            // a later permitted turn, never treated as a user confirmation.
+            assert!(f.retry(ticket, generation));
+            assert_eq!(f.pending.len(), 1);
+            assert!(f.manual.is_empty());
+            assert!(!f.retry(ticket, generation));
+        }
     }
 
     #[test]
@@ -6868,6 +6940,7 @@ struct Online {
     me: SteamId,
     account: String,
     friends: HashMap<SteamId, Relationship>,
+    friend_requests: friend_request::FriendRequestBook,
     personas: HashMap<SteamId, Persona>,
     apps: HashMap<AppId, OwnedApp>,
     playing: Option<AppId>,
@@ -6921,6 +6994,8 @@ struct Online {
     /// Install folders of games we started (for the upload after they close).
     launched_dirs: HashMap<AppId, std::path::PathBuf>,
     queue: std::collections::VecDeque<crate::download::InstallRequest>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    deferred_automatic: std::collections::VecDeque<crate::download::schedule::DeferredAutomatic>,
     language_licenses: Option<(u64,crate::CurrentCatalogLicense)>,
     frozen_dlc_seen: HashSet<(u64, u64)>,
     frozen_dlc_active: Option<ActiveFrozenDlc>,
@@ -9442,6 +9517,7 @@ async fn online(
         me,
         account: account.account_name.clone(),
         friends: HashMap::new(),
+        friend_requests: Default::default(),
         personas: HashMap::new(),
         apps: HashMap::new(),
         playing: None,
@@ -9487,6 +9563,8 @@ async fn online(
         cloud_report_read: 0,
         launched_dirs: HashMap::new(),
         queue: Default::default(),
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        deferred_automatic: Default::default(),
         language_licenses: None,
         frozen_dlc_seen: HashSet::new(),
         frozen_dlc_active: None,
@@ -9652,6 +9730,8 @@ async fn online(
     // Session serializes policy changes with pause/resume, disconnect and storage checks.
     let mut throttle_tick = tokio::time::interval(Duration::from_millis(500));
     throttle_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut friend_request_tick = tokio::time::interval(Duration::from_millis(500));
+    friend_request_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut integrity_tick = tokio::time::interval(Duration::from_millis(500));
     integrity_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     // Polled only while an approved batch has pending capabilities (never a new sweep).
@@ -11609,6 +11689,22 @@ async fn online(
                     st.load_history(friend, chat_sink);
                 }
                 Some(Command::LoadProfile { steam_id }) => st.load_profile(steam_id, chat_sink),
+                Some(Command::DecideFriendRequest(action)) => {
+                    let scope = st.friend_request_scope();
+                    let target = action.witness().target();
+                    // Revalidate exact live scope, current relation and observation.
+                    // No generic AddFriend/RemoveFriend command is used here.
+                    if st.friend_requests.admit(&action, scope, &st.friends, std::time::Instant::now()) {
+                        let submitted = match action.decision() {
+                            crate::FriendRequestDecision::Accept => st.conn.send(emsg::CLIENT_ADD_FRIEND,
+                                &CMsgClientAddFriend { steamid_to_add: Some(target), ..Default::default() }).is_ok(),
+                            crate::FriendRequestDecision::Ignore | crate::FriendRequestDecision::Cancel =>
+                                st.conn.send(emsg::CLIENT_REMOVE_FRIEND,
+                                    &CMsgClientRemoveFriend { friendid: Some(target) }).is_ok(),
+                        };
+                        action.submitted(submitted);
+                    }
+                }
                 Some(Command::AddFriend { steam_id }) => {
                     let _ = conn.send(emsg::CLIENT_ADD_FRIEND, &CMsgClientAddFriend { steamid_to_add: Some(steam_id), ..Default::default() });
                 }
@@ -12193,19 +12289,8 @@ async fn online(
                 }
                 Some(Command::ActivateKey { key }) => st.activate_key(key, sink),
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                Some(Command::AutoInstall(mut req)) => {
-                    let id = req.app_id;
-                    let latest = st.held.release(&req, st.apps.get(&id));
-                    if allow_new_automatic_work(st.auto_downloads, store::qa_transfers_active())
-                        && st.held.catalog_ready && !storage_busy(storage, id)
-                        && !st.held.skip_auto(id, latest.as_ref())
-                        && !st.active.as_ref().is_some_and(|a| a.0 == id) && !st.queue.iter().any(|r| r.app_id == id)
-                    {
-                        st.held.pin(&mut req, st.apps.get(&id));
-                        st.queue.push_back(req);
-                        st.pump(sink, &dl_tx);
-                        st.save_downloads(sink);
-                    }
+                Some(Command::AutoInstall(req)) => {
+                    st.offer_automatic(req, storage, sink, &dl_tx);
                 }
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 Some(Command::RetryQueueSave) => st.save_downloads(sink),
@@ -12220,12 +12305,35 @@ async fn online(
                         cmd,
                         Command::HeldDownload { action: crate::download::held::Action::Confirm, .. }
                     );
+                    let conn = &st.conn;
+                    let owner = st.me;
+                    let expected_visit = match &cmd {
+                        Command::HeldDownload { visit, .. } => *visit,
+                        _ => unreachable!("matched held command"),
+                    };
                     let pump = handle_held_command(cmd, &mut st.held, &mut st.queue, &st.apps,
                         st.link, st.apps_fresh, st.auto_downloads, st.active.is_some() || active_req.is_some(),
                         &mut st.manual_requests, live_owner,
                         |id| storage_busy(storage, id) || st.running.contains_key(&id) || st.verifying.contains_key(&id)
                             || st.active.as_ref().is_some_and(|a| a.0 == id),
-                        |held, queue| store::write_transfer(&path, &held.encode(active_req, paused, queue)?));
+                        crate::download::automatic_admission_now,
+                        |held, queue, network| {
+                            let Ok(bytes) = held.encode(active_req, paused, queue) else { return HeldCommit::Failed; };
+                            // Serialize the current policy through the final
+                            // durable write, after both storage checks and encoding.
+                            let result = if network {
+                                crate::download::with_automatic_admission(|| {
+                                    if held.visit() != expected_visit || conn.is_closed()
+                                        || !conn.is_logged_on() || conn.steam_id() != owner {
+                                        return HeldCommit::Deferred;
+                                    }
+                                    if store::write_transfer(&path, &bytes).is_ok() { HeldCommit::Saved }
+                                    else { HeldCommit::Failed }
+                                }).unwrap_or(HeldCommit::Deferred)
+                            } else if store::write_transfer(&path, &bytes).is_ok() { HeldCommit::Saved }
+                            else { HeldCommit::Failed };
+                            result
+                        });
                     if pump && live_owner && was_confirm
                         && let Some(id) = st.queue.back().map(|r| r.app_id).filter(|id| st.manual_requests.contains(id))
                     {
@@ -12330,6 +12438,8 @@ async fn online(
                                 st.free_tools.clicks.insert(req.app_id);
                                 st.manual_requests.insert(req.app_id);
                             }
+                            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                            st.deferred_automatic.retain(|entry| entry.request.app_id != req.app_id);
                             st.queue.push_back(req);
                         }
                         st.pump(sink, &dl_tx);
@@ -12885,13 +12995,19 @@ async fn online(
                     let _ = tx.send(CatalogReceipt { owner, turn, update: CatalogUpdate::Resolved(result) });
                 });
             }
-            _ = reconnect_tick.tick(), if st.reconnect_wake_enabled() => {
+            _ = reconnect_tick.tick(), if st.reconnect_wake_enabled() || st.has_deferred_automatic() => {
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 {
-                    st.held.prune_reconnect();
-                    if st.held.has_reconnect_wake() { st.publish_held(sink); }
+                    if st.reconnect_wake_enabled() {
+                        st.held.prune_reconnect();
+                        if st.held.has_reconnect_wake() { st.publish_held(sink); }
+                    }
+                    st.retry_deferred_automatic(storage, sink, &dl_tx);
                 }
             }
+            _ = friend_request_tick.tick(), if st.friend_requests.waiting() => {
+                st.friend_requests.expire(std::time::Instant::now());
+            },
             _ = integrity_tick.tick(), if !st.integrity_verifies.is_empty() => {
                 for work in st.integrity_verifies.values_mut() {
                     if work.ticket.matches_context(st.me, st.launch_epoch)
@@ -13933,10 +14049,21 @@ impl Online {
                     self.friends.clear();
                 }
                 let mut new_ids = Vec::new();
+                let mut friend_request_touched = HashSet::new();
+                let mut friend_request_roster_valid = true;
                 for f in &list.friends {
                     let id = f.ulfriendid();
+                    // The legacy display map remains unchanged. A missing
+                    // identity/relation or duplicate individual record must
+                    // not turn a defaulted None into a confirmed removal.
+                    if f.ulfriendid.is_none() || id == 0 {
+                        friend_request_roster_valid = false;
+                    }
                     if !is_individual(id) {
                         continue;
+                    }
+                    if f.efriendrelationship.is_none() || !friend_request_touched.insert(id) {
+                        friend_request_roster_valid = false;
                     }
                     let rel = Relationship::from_u32(f.efriendrelationship());
                     if rel == Relationship::None {
@@ -13967,6 +14094,12 @@ impl Online {
                     }
                 }
                 sink(Event::Friends(self.friends.iter().map(|(k, v)| (*k, *v)).collect()));
+                let scope = self.friend_request_scope().filter(|_| friend_request_roster_valid);
+                if let Some(roster) = self.friend_requests.observe(scope, !list.bincremental(),
+                    &friend_request_touched, &self.friends, std::time::Instant::now())
+                {
+                    sink(Event::FriendRequestRoster(roster));
+                }
                 self.cache_dirty = true;
                 if !new_ids.is_empty() {
                     self.conn.send(
@@ -14329,6 +14462,11 @@ impl Online {
         social_transport(self.link, self.me, self.conn.steam_id(), self.conn.is_logged_on() && !self.conn.is_closed())
     }
 
+    fn friend_request_scope(&self) -> Option<friend_request::FriendRequestScope> {
+        friend_request::FriendRequestScope::live(self.me, self.launch_epoch, self.generation,
+            self.live_social() && self.account != "demo")
+    }
+
     fn persona_logoff_scope(&self) -> Option<PersonaLogoffScope> {
         PersonaLogoffScope::current(self.me, self.launch_epoch, self.generation,
             self.live_social() && self.account != "demo", self.voice.friends_ready)
@@ -14491,7 +14629,7 @@ impl Online {
     }
 
     fn refresh_active_throttle(&mut self, sink: &Sink) {
-        let playing = self.download_gameplay();
+        let (playing, per_game) = crate::download::playing_gameplay_throttle(self.playing, &self.download_games);
         let Some((id, p)) = &self.active else { return };
         let id = *id;
         if !self.active_req.as_ref().is_some_and(|req| req.app_id == id)
@@ -14509,7 +14647,7 @@ impl Online {
             // received offline stays pending until its exact worker is eligible.
             let worker = self.sleep_worker();
             if self.link != Link::Online || !self.throttle.pending_wake_is_current(self.me, worker)
-                || !self.throttle.sleep_policy_allows(playing, crate::download::per_game_gameplay_throttle(id)) {
+                || !self.throttle.sleep_policy_allows(playing, per_game) {
                 return;
             }
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -14533,7 +14671,6 @@ impl Online {
         }
         let was_owned = self.throttle.owns_pause;
         let online = self.link == Link::Online;
-        let per_game = crate::download::per_game_gameplay_throttle(id);
         if self.throttle.apply(p, playing, per_game,
             self.auto_paused, online)
         {
@@ -14597,6 +14734,8 @@ impl Online {
     }
 
     fn cancel_download(&mut self, app_id: AppId, sink: &Sink) {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        self.deferred_automatic.retain(|entry| entry.request.app_id != app_id);
         if self.frozen_dlc_active.as_ref().is_some_and(|r| r.plan.app_id == app_id) {
             self.revoke_frozen_dlc(sink);
             return;
@@ -14861,6 +15000,136 @@ impl Online {
         self.save_downloads(sink);
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn automatic_scope(&self) -> crate::download::schedule::AdmissionScope {
+        crate::download::schedule::AdmissionScope {
+            owner: self.me, login_epoch: self.launch_epoch, generation: self.generation,
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn automatic_owner_live(&self) -> bool {
+        self.link == Link::Online && self.me != 0 && self.conn.steam_id() == self.me
+            && self.conn.is_logged_on() && !self.conn.is_closed()
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn automatic_in_queue(&self, id: AppId) -> bool {
+        self.active.as_ref().is_some_and(|a| a.0 == id)
+            || self.active_req.as_ref().is_some_and(|r| r.app_id == id)
+            || self.queue.iter().any(|r| r.app_id == id)
+    }
+
+    fn has_deferred_automatic(&self) -> bool {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        { !self.deferred_automatic.is_empty() }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        { false }
+    }
+
+    // The actual admission point, not a UI-discovery timestamp. A refused
+    // candidate remains unpinned in the caller, outside the durable queue.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn enqueue_automatic_now(&mut self, request: &mut Option<crate::download::InstallRequest>,
+        storage: &SharedStorageJobs) -> bool {
+        crate::download::with_automatic_admission(|| {
+            if !self.automatic_owner_live() || !allow_new_automatic_work(self.auto_downloads, store::qa_transfers_active()) {
+                return false;
+            }
+            let Some(id) = request.as_ref().map(|r| r.app_id) else { return false; };
+            if storage_busy(storage, id) || self.automatic_in_queue(id) { return false; }
+            let Some(mut req) = request.take() else { return false; };
+            self.held.pin(&mut req, self.apps.get(&id));
+            self.queue.push_back(req);
+            true
+        }).unwrap_or(false)
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn offer_automatic(&mut self, req: crate::download::InstallRequest, storage: &SharedStorageJobs,
+        sink: &Sink, done: &mpsc::UnboundedSender<DownloadTerminal>) {
+        use crate::download::schedule::DeferredAutomatic;
+        let id = req.app_id;
+        let latest = self.held.release(&req, self.apps.get(&id));
+        if !self.automatic_owner_live() || !allow_new_automatic_work(self.auto_downloads, store::qa_transfers_active())
+            || !self.apps_fresh || !self.held.catalog_ready || storage_busy(storage, id)
+            || self.held.skip_auto(id, latest.as_ref()) || self.automatic_in_queue(id) { return; }
+        if req.target.as_ref().and_then(|t| t.release.as_ref())
+            .is_some_and(|old| Some(old) != latest.as_ref()) { return; }
+        let scope = self.automatic_scope();
+        if self.deferred_automatic.iter().any(|entry| entry.request.app_id == id
+            && entry.release_current(scope, latest.as_ref())) {
+            // A same-release duplicate cannot replace the outstanding
+            // selection; try the original, exact candidate instead.
+            self.retry_deferred_automatic(storage, sink, done);
+            return;
+        }
+        let mut request = Some(req);
+        if self.enqueue_automatic_now(&mut request, storage) {
+            self.deferred_automatic.retain(|entry| entry.request.app_id != id);
+            self.pump(sink, done);
+            self.save_downloads(sink);
+        } else if let (Some(request), Some(release)) = (request, latest) {
+            // A wait is not a new verified release or target. Do not retain
+            // an unidentifiable legacy request, nor silently overwrite a pin.
+            if !request.target.as_ref().is_some_and(|t| t.release.as_ref().is_none_or(|old| old == &release)) {
+                return;
+            }
+            let candidate = DeferredAutomatic { scope, request, release };
+            // Keep original discovery order; a newly discovered release may
+            // supersede the same App's old candidate, but duplicates cannot
+            // replace the originally retained selection.
+            if let Some(index) = self.deferred_automatic.iter().position(|entry| entry.request.app_id == id) {
+                let old = &self.deferred_automatic[index];
+                if old.scope != scope || old.release != candidate.release {
+                    self.deferred_automatic[index] = candidate;
+                }
+            } else {
+                self.deferred_automatic.push_back(candidate);
+            }
+        }
+    }
+
+    // Reuse the ordinary 5-second reconnect wake only while some candidate
+    // exists. No new scan, app-wide auto retry, persisted deferred row or
+    // unqualified generation rebind.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn retry_deferred_automatic(&mut self, storage: &SharedStorageJobs,
+        sink: &Sink, done: &mpsc::UnboundedSender<DownloadTerminal>) {
+        let scope = self.automatic_scope();
+        let pending = std::mem::take(&mut self.deferred_automatic);
+        let mut admitted = false;
+        for mut entry in pending {
+            let id = entry.request.app_id;
+            if entry.scope != scope || scope.owner == 0 || self.automatic_in_queue(id) { continue; }
+            if !self.automatic_owner_live() || !self.apps_fresh || !self.held.catalog_ready {
+                self.deferred_automatic.push_back(entry);
+                continue;
+            }
+            let latest = self.held.release(&entry.request, self.apps.get(&id));
+            if !entry.release_current(scope, latest.as_ref()) || self.held.skip_auto(id, latest.as_ref()) {
+                continue;
+            }
+            if !allow_new_automatic_work(self.auto_downloads, store::qa_transfers_active()) || storage_busy(storage, id) {
+                self.deferred_automatic.push_back(entry);
+                continue;
+            }
+            // The owned selection is unchanged and the current catalog
+            // still confirms the exact release. Do not repin a new release.
+            let mut request = Some(entry.request);
+            if self.enqueue_automatic_now(&mut request, storage) {
+                admitted = true;
+            } else if let Some(request) = request {
+                entry.request = request;
+                self.deferred_automatic.push_back(entry);
+            }
+        }
+        if admitted {
+            self.pump(sink, done);
+            self.save_downloads(sink);
+        }
+    }
+
     /// Start the next queued download if nothing is running.
     fn pump(&mut self, sink: &Sink, done: &mpsc::UnboundedSender<DownloadTerminal>) {
         // The queue is reported after the next game leaves it, so the one
@@ -14970,6 +15239,8 @@ impl Online {
         self.free_tools.forget(app_id);
         let _manual=self.manual_requests.remove(&app_id) || frozen.is_some();
         self.manual_catalog.cancel(app_id);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        self.deferred_automatic.retain(|entry| entry.request.app_id != app_id);
         self.active_req = Some(req.clone());
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         self.save_downloads(sink);
@@ -17733,6 +18004,7 @@ impl Online {
             }
             if link!=Link::Online {
                 self.home_thread_family.retire();
+                self.friend_requests.retire();
                 self.network_privacy_login.retire();
                 self.retire_store_os(sink);
                 self.discovery_reads.retire();
@@ -17772,6 +18044,7 @@ impl Online {
     /// Games keep running; their time from now on is kept here.
     fn drop_connection(&mut self, sink: &Sink, next_link: Link) -> (mpsc::UnboundedSender<Packet>, net::connection::Events) {
         let offline_mode = next_link == Link::Offline;
+        self.friend_requests.retire();
         self.private_apps.retire();
         self.inspection_epoch.retire();
         self.revoke_frozen_dlc(sink);

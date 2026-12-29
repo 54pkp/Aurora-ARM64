@@ -566,6 +566,20 @@ pub(super) mod odin_game {
             }
         }
 
+        fn tuning_reason(self) -> Option<&'static str> {
+            match self {
+                Self::Disarmed | Self::Current(BiasState::Idle) => None,
+                Self::Current(BiasState::Waiting | BiasState::Moving | BiasState::Sampling { .. }) =>
+                    Some(t!("Cancel calibration before changing game gyro settings.")),
+                Self::Current(BiasState::Applied { .. }) =>
+                    Some(t!("Clear game gyro calibration before changing settings.")),
+                // An unavailable calibration does not itself disable an
+                // otherwise available configuration. The actual arm lock
+                // still refuses any surviving pending/applied request.
+                Self::Unavailable => None,
+            }
+        }
+
         fn button(self) -> Option<BiasButton> {
             match self {
                 Self::Disarmed | Self::Unavailable => None,
@@ -756,6 +770,27 @@ pub(super) mod odin_game {
             format!("ctrl-odin-gyro-{field}-{:x}", Id::new(self.scope).value())
         }
 
+        fn retire_tuning_input(self, bp: &mut BigPicture, ctx: &Context, visit: BiasVisit, card: BiasCard) {
+            if !self.armed || card.tuning_reason().is_none() { return; }
+            let Some(button) = card.button() else { return; };
+            let ids = ["activation", "button", "gain", "deadzone"]
+                .map(|field| controller::controller_calibration_row_id(&self.key(field)));
+            let owns = |id| ids.contains(&id);
+            let opened = bp.settings.listed_dropdown.opened.as_ref().is_some_and(|(origin, _)|
+                origin.section == CONTROLLER && owns(origin.row));
+            if opened { let _ = bp.settings.listed_dropdown.close(ctx); }
+            if opened || bp.focus.current.is_some_and(owns) || bp.settings.last_focus.is_some_and(owns)
+                || bp.settings.pending_step.is_some_and(|(id, _)| owns(id))
+            {
+                // A prior dropdown/touch or pending directional step cannot
+                // reappear after the real calibration expires or is cleared.
+                bp.focus.take_press();
+                bp.focus.suppress_drawer_pointer();
+                bp.settings.pending_step = None;
+                controller::focus_device_detail(bp, &visit.key(button), None);
+            }
+        }
+
         fn intent(self, edit: Option<GyroConfig>) -> Intent {
             match (self.armed, edit) {
                 (false, Some(_)) => Intent::StoreDraft,
@@ -767,8 +802,14 @@ pub(super) mod odin_game {
 
         fn choice<T: 'static + Copy + PartialEq, S: Into<String>>(
             self, field: &str, label: &str, current: T, shown: String,
-            options: Vec<(T, S)>, apply: fn(&mut GyroConfig, T),
+            options: Vec<(T, S)>, apply: fn(&mut GyroConfig, T), blocked: Option<&str>,
         ) -> Row {
+            if let Some(reason) = blocked {
+                // Preserve the real choice value/shape and explanation.
+                // Retire the old keyed dropdown and admit no new step/menu.
+                return choice(self.key(&format!("{field}-calibration-owned")), label, reason, shown, true, true,
+                    super::super::step_act(|_, _, _, _| {}));
+            }
             let selected = options.iter().position(|&(v, _)| v == current);
             let armed = self.armed;
             let (values, entries): (Vec<T>, Vec<(String, String)>) = options.into_iter().enumerate()
@@ -788,8 +829,9 @@ pub(super) mod odin_game {
                 }))
         }
 
-        fn rows(self, available: bool) -> Vec<Row> {
+        fn rows(self, available: bool, bias: BiasCard) -> Vec<Row> {
             let cfg = self.config;
+            let blocked = if self.armed { bias.tuning_reason() } else { None };
             let note = if !available { t!("Input unavailable") }
                 else if !valid(cfg) { t!("No activation button is assigned.") }
                 else { t!("Only for this game session. Mouse input requires the game to be in the foreground.") };
@@ -800,18 +842,18 @@ pub(super) mod odin_game {
                 self.choice("activation", t!("Gyro activation"), cfg.activation,
                     gyro_activation_name(cfg.activation).to_owned(),
                     MODES.into_iter().map(|m| (m, gyro_activation_name(m))).collect(),
-                    |cfg, mode| cfg.activation = mode),
+                    |cfg, mode| cfg.activation = mode, blocked),
             ];
             if cfg.activation == GyroActivation::ButtonHold {
                 let opts = buttons();
                 let label = opts[gyro_activation_button_index(&opts, cfg.activation_button_mask)].1;
                 rows.push(self.choice("button", t!("Button Hold"), cfg.activation_button_mask,
-                    label.to_owned(), opts, |cfg, mask| cfg.activation_button_mask = mask));
+                    label.to_owned(), opts, |cfg, mask| cfg.activation_button_mask = mask, blocked));
             }
             rows.push(self.choice("gain", t!("Gyro sensitivity"), cfg.sensitivity,
-                format!("{}×", cfg.sensitivity), numeric_options(&SENSITIVITY, cfg.sensitivity, "×"), |cfg, v| cfg.sensitivity = v));
+                format!("{}×", cfg.sensitivity), numeric_options(&SENSITIVITY, cfg.sensitivity, "×"), |cfg, v| cfg.sensitivity = v, blocked));
             rows.push(self.choice("deadzone", t!("Gyro deadzone"), cfg.deadzone_deg_s,
-                format!("{} °/s", cfg.deadzone_deg_s), numeric_options(&DEADZONE, cfg.deadzone_deg_s, " °/s"), |cfg, v| cfg.deadzone_deg_s = v));
+                format!("{} °/s", cfg.deadzone_deg_s), numeric_options(&DEADZONE, cfg.deadzone_deg_s, " °/s"), |cfg, v| cfg.deadzone_deg_s = v, blocked));
             rows
         }
 
@@ -823,6 +865,14 @@ pub(super) mod odin_game {
             let Scope { generation, game, .. } = self.scope;
             let now = odin_gyro_game_enabled(generation, game);
             if Self::read(ctx, self.scope, now, gyro_config) != self { return; }
+            if self.armed && edit.is_some()
+                && let Some(reason) = BiasCard::read(true, || game_bias(self.scope, BiasAction::Inspect)).tuning_reason()
+            {
+                // An old choice or popup cannot silently retire the current
+                // request. The explicit disable/cancel/clear path is separate.
+                f.actions.push(Action::Toast(reason.into()));
+                return;
+            }
             let config = edit.unwrap_or(self.config);
             match self.intent(edit) {
                 Intent::StoreDraft => {}
@@ -832,7 +882,12 @@ pub(super) mod odin_game {
                         || !odin_gyro_game_enable(generation, game, cfg)
                         || odin_gyro_game_enabled(generation, game) != Some(cfg)
                     {
-                        f.actions.push(Action::Toast(t!("Odin gyro could not be enabled for this game.").into()));
+                        // The backend may have observed Start between the
+                        // above Inspect and the locked configuration change.
+                        let reason = if self.armed && edit.is_some() {
+                            BiasCard::read(true, || game_bias(self.scope, BiasAction::Inspect)).tuning_reason()
+                        } else { None };
+                        f.actions.push(Action::Toast(reason.unwrap_or(t!("Odin gyro could not be enabled for this game.")).into()));
                         return;
                     }
                 }
@@ -907,11 +962,13 @@ pub(super) mod odin_game {
             let scope = visit.scope(generation);
             let live = client::pads::odin_gyro_game_enabled(scope.generation, scope.game);
             let available = client::pads::odin_gyro_game_available(scope.generation, scope.game);
-            let mut scoped = Editor::read(ctx, scope, live, client::pads::gyro_config).rows(available);
             // Read each render from the exact running game. Never retain an
             // Applied result when reopening settings revokes foreground.
             let card = BiasCard::read(live.is_some(), || game_bias(scope, BiasAction::Inspect));
+            let editor = Editor::read(ctx, scope, live, client::pads::gyro_config);
             let visit = BiasVisit { scope, page_epoch: bp.page_focus_epoch };
+            editor.retire_tuning_input(bp, ctx, visit, card);
+            let mut scoped = editor.rows(available, card);
             if let Some(button) = visit.insert_controls(&mut scoped, card)
                 && let Some(key) = visit.focus_successor(bp.focus.current, button)
             {
@@ -942,7 +999,7 @@ pub(super) mod odin_game {
         let rows = game_motion_rows(native, |generation| {
             assert_eq!(generation, 5);
             let scope = visit.scope(generation);
-            let mut rows = Editor::read(&Context::default(), scope, None, GyroConfig::default).rows(true);
+            let mut rows = Editor::read(&Context::default(), scope, None, GyroConfig::default).rows(true, BiasCard::Disarmed);
             let view = BiasVisit { scope, page_epoch: 9 };
             assert_eq!(view.insert_controls(&mut rows, BiasCard::Disarmed), None);
             rows
@@ -1067,12 +1124,12 @@ pub(super) mod odin_game {
             (BiasState::Waiting, BiasButton::Cancel),
             (BiasState::Applied { offset_deg_s: [0.1, 0.2, 0.3] }, BiasButton::Clear),
         ] {
-            let mut rows = editor.rows(true);
+            let mut rows = editor.rows(true, BiasCard::Current(state));
             assert_eq!(visit.insert_controls(&mut rows, BiasCard::Current(state)), Some(control));
             assert!(matches!(&rows[1], Row::Button { key, .. } if *key == visit.key(control)));
             assert!(matches!(&rows[2], Row::Info { label, .. } if label == t!("Gyro calibration")));
         }
-        let mut rows = editor.rows(true);
+        let mut rows = editor.rows(true, BiasCard::Unavailable);
         assert_eq!(visit.insert_controls(&mut rows, BiasCard::Unavailable), None);
         assert!(matches!(&rows[1], Row::Info { value, .. } if value == t!("Gyro calibration is unavailable.")));
         for (old, next) in [
@@ -1096,6 +1153,39 @@ pub(super) mod odin_game {
     }
 
     #[test]
+    fn w52_game_gyro_tuning_rows_keep_confirmed_values_and_explicit_calibration_control() {
+        let scope = Scope { game: (1, 2, 3, 4), generation: 5, epochs: (6, 7), wake: 8 };
+        let config = seed(GyroConfig::default());
+        let editor = Editor::read(&Context::default(), scope, Some(config), || panic!("live confirmed config"));
+        let visit = BiasVisit { scope, page_epoch: 9 };
+        for (state, button) in [
+            (BiasState::Waiting, BiasButton::Cancel),
+            (BiasState::Moving, BiasButton::Cancel),
+            (BiasState::Sampling { collected: 2, target: 10 }, BiasButton::Cancel),
+            (BiasState::Applied { offset_deg_s: [0.0; 3] }, BiasButton::Clear),
+        ] {
+            let card = BiasCard::Current(state);
+            let mut rows = editor.rows(true, card);
+            let reason = card.tuning_reason().expect("active calibration owns tuning");
+            for field in ["gain", "deadzone"] {
+                let expected = if field == "gain" { format!("{}×", config.sensitivity) }
+                    else { format!("{} °/s", config.deadzone_deg_s) };
+                assert!(rows.iter().any(|row| matches!(row, Row::Choice {
+                    key, note, at_start: true, at_end: true, value, step, ..
+                } if key == &editor.key(&format!("{field}-calibration-owned")) && note.as_str() == reason
+                    && value == &expected && step.menu.is_none())));
+                assert!(!rows.iter().any(|row| matches!(row, Row::Choice {key, ..} if key == &editor.key(field))));
+            }
+            assert_eq!(visit.insert_controls(&mut rows, card), Some(button));
+            assert!(matches!(rows[0], Row::Toggle { enabled: true, on: true, .. }));
+        }
+        let idle = editor.rows(true, BiasCard::Current(BiasState::Idle));
+        assert!(idle.iter().any(|r| matches!(r, Row::Choice { key, .. } if key == &editor.key("gain"))));
+        assert!(BiasCard::Unavailable.tuning_reason().is_none(),
+            "unavailable calibration cannot permanently disable normal tuning");
+    }
+
+    #[test]
     fn w52_odin_game_gyro_draft_is_not_a_grant_and_cannot_cross_connections_or_launches() {
         let ctx = Context::default();
         let scope = Scope { game: (1, 2, 3, 4), generation: 5, epochs: (6, 7), wake: 8 };
@@ -1105,7 +1195,7 @@ pub(super) mod odin_game {
         assert_eq!(editor.config.behavior, GyroBehavior::AsMouse);
         assert_eq!(editor.config.activation, GyroActivation::ButtonHold);
         assert!(!valid(editor.config));
-        assert!(matches!(editor.rows(true)[0], Row::Toggle { enabled: false, on: false, .. }));
+        assert!(matches!(editor.rows(true, BiasCard::Disarmed)[0], Row::Toggle { enabled: false, on: false, .. }));
         let edited = GyroConfig { activation_button_mask: 0x100, sensitivity: 1.1,
             deadzone_deg_s: 4.0, ..editor.config };
         assert_eq!(editor.intent(Some(edited)), Intent::StoreDraft);
@@ -1113,12 +1203,12 @@ pub(super) mod odin_game {
         let live = Editor::read(&ctx, scope, Some(edited), || panic!("live wins"));
         assert_eq!(live.intent(None), Intent::Disable);
         assert_eq!(live.intent(Some(editor.config)), Intent::Disable);
-        assert!(matches!(live.rows(false)[0], Row::Toggle { enabled: true, on: true, .. }));
+        assert!(matches!(live.rows(false, BiasCard::Current(BiasState::Idle))[0], Row::Toggle { enabled: true, on: true, .. }));
         ctx.data_mut(|d| d.insert_temp(draft_id(), live));
         let revoked = Editor::read(&ctx, scope, None, || panic!("keep tuning only"));
         assert!(!revoked.armed);
         assert_eq!(revoked.intent(None), Intent::Enable(edited));
-        assert!(matches!(revoked.rows(false)[0], Row::Toggle { enabled: false, on: false, .. }));
+        assert!(matches!(revoked.rows(false, BiasCard::Disarmed)[0], Row::Toggle { enabled: false, on: false, .. }));
         for other in [
             Scope { generation: 9, ..scope }, Scope { game: (1, 2, 3, 10), ..scope },
             Scope { game: (11, 2, 3, 4), ..scope }, Scope { epochs: (6, 12), ..scope },
@@ -1128,7 +1218,7 @@ pub(super) mod odin_game {
             assert_eq!(next.config, editor.config);
             assert_ne!(next.key("activation"), live.key("activation"));
         }
-        let rows = live.rows(true);
+        let rows = live.rows(true, BiasCard::Current(BiasState::Idle));
         for (row, count) in rows[1..].iter().zip([4, 7, 12, 12]) {
             let Row::Choice { step, .. } = row else { panic!("expected a selector") };
             let menu = step.menu.as_ref().unwrap();
@@ -2508,6 +2598,37 @@ pub(in crate::bigpicture) struct LayoutGyroChoice {
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone)]
+pub(in crate::bigpicture) struct LayoutGyroBiasReadback {
+    scope: GyroCalibrationScope,
+    bias: GyroBias,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl LayoutGyroBiasReadback {
+    pub(in crate::bigpicture) fn label(&self) -> String {
+        if self.bias.calibrated {
+            let [x, y, z] = self.bias.offset_deg_s;
+            format!("{} · {x:+.2}, {y:+.2}, {z:+.2} °/s", t!("Applied to the current connection"))
+        } else {
+            t!("No gyro bias is applied to this connection.").into()
+        }
+    }
+
+    pub(in crate::bigpicture) fn can_clear(&self) -> bool { self.bias.calibrated }
+
+    pub(in crate::bigpicture) fn clear_focus_id(&self, stem: Id) -> Id {
+        // A retained touch/confirm from a preceding bias or source can
+        // never be projected onto another Clear row after a repaint.
+        stem.with((&self.scope, self.bias.calibrated, self.bias.offset_deg_s.map(f32::to_bits)))
+    }
+
+    fn matches(&self, other: &Self) -> bool {
+        self.scope == other.scope && same_gyro_bias(self.bias, other.bias)
+    }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 impl LayoutGyroChoice {
     pub(in crate::bigpicture) fn focus_id(&self, stem: Id) -> Id {
         stem.with((self.device.id.as_str(), self.device.backend, self.device.vendor, self.device.product,
@@ -2518,6 +2639,45 @@ impl LayoutGyroChoice {
         devices.controllers.iter().find(|p| self.device.matches(p) && self.device.has_gyro == p.has_gyro
             && self.transport == p.connection && self.generation == reader_generation(&p.id)
             && addressable(&devices.controllers, p))
+    }
+
+    pub(in crate::bigpicture) fn bias_readback(&self, devices: &DetectionSnapshot) -> Option<LayoutGyroBiasReadback> {
+        let pad = self.selected(devices)?;
+        let eligible: Vec<_> = devices.controllers.iter().filter(|p| addressable(&devices.controllers, p)).collect();
+        wizard_motion_gate(pad, &eligible, configured_global_target()).ok()?;
+        // The existing live bank scope is the observed IMU/source generation.
+        // Reading or clearing a completed bias is not a new sample capture:
+        // stationary users must not lose this control between raw reports.
+        let (scope, bias) = gyro_calibration_snapshot(&pad.id)?;
+        if self.generation != reader_generation(&pad.id) || !bias.offset_deg_s.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        Some(LayoutGyroBiasReadback { scope, bias })
+    }
+
+    pub(in crate::bigpicture) fn clear_bias(
+        &self, expected: &LayoutGyroBiasReadback, authorize: impl FnOnce(&mut dyn FnMut() -> bool) -> bool,
+    ) -> Result<(), String> {
+        let unavailable = || t!("Gyro calibration is unavailable.").to_owned();
+        if !expected.can_clear() { return Err(unavailable()); }
+        // Reobserve the exact choice outside the wake lock, just as Start
+        // does. The short authorized write/readback below performs no
+        // subscription, restart, or fallback to an unrelated controller.
+        let snapshot = client::poll_controllers();
+        let readback = self.bias_readback(&snapshot).ok_or_else(unavailable)?;
+        if !expected.matches(&readback) { return Err(unavailable()); }
+        let mut attempted = false;
+        let mut verified = false;
+        let mut write = || {
+            if attempted { return false; }
+            attempted = true;
+            verified = self.generation == reader_generation(&self.device.id)
+                && verified_gyro_clear(expected.bias, || scoped_gyro_bias(&self.device.id, &expected.scope),
+                    || expected.scope.clear_if_matches(expected.bias));
+            verified
+        };
+        let accepted = authorize(&mut write);
+        if accepted && verified { Ok(()) } else { Err(unavailable()) }
     }
 }
 
@@ -2783,6 +2943,19 @@ fn scoped_gyro_bias(device: &str, scope: &GyroCalibrationScope) -> Option<GyroBi
     gyro_calibration_snapshot(device).filter(|(current, _)| current == scope).map(|(_, bias)| bias)
 }
 
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn same_gyro_bias(a: GyroBias, b: GyroBias) -> bool {
+    a.calibrated == b.calibrated && a.offset_deg_s.map(f32::to_bits) == b.offset_deg_s.map(f32::to_bits)
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn verified_gyro_clear(
+    expected: GyroBias, mut current: impl FnMut() -> Option<GyroBias>, clear: impl FnOnce() -> bool,
+) -> bool {
+    expected.calibrated && current().is_some_and(|actual| same_gyro_bias(actual, expected))
+        && clear() && current().is_some_and(|actual| same_gyro_bias(actual, GyroBias::default()))
+}
+
 /// A candidate in the local sampling accumulator is not an applied calibration.
 /// Require the previous live value, one authorized write, and exact readback.
 fn verified_gyro_candidate(
@@ -2790,6 +2963,28 @@ fn verified_gyro_candidate(
     apply: impl FnOnce() -> bool,
 ) -> bool {
     current() == Some(prior) && apply() && current() == Some(candidate)
+}
+
+#[cfg(test)]
+#[test]
+fn w52_layout_gyro_clear_reports_only_exact_same_bias_then_uncalibrated_readback() {
+    use std::cell::Cell;
+    let applied = GyroBias { calibrated: true, offset_deg_s: [0.0, -0.0, 0.0] };
+    let current = Cell::new(Some(applied));
+    let attempts = Cell::new(0);
+    let clear = || {
+        attempts.set(attempts.get() + 1);
+        current.set(Some(GyroBias::default()));
+        true
+    };
+    assert!(verified_gyro_clear(applied, || current.get(), clear));
+    assert_eq!(attempts.get(), 1);
+    assert!(!verified_gyro_clear(applied, || current.get(), || panic!("already cleared")));
+    current.set(Some(GyroBias { calibrated: true, offset_deg_s: [0.0; 3] }));
+    assert!(!verified_gyro_clear(applied, || current.get(), || panic!("signed zero changed")));
+    current.set(Some(applied));
+    assert!(!verified_gyro_clear(applied, || current.get(), || true), "a real clear readback is required");
+    assert!(!verified_gyro_clear(applied, || current.get(), || { current.set(None); true }), "retired scope is not a clear receipt");
 }
 
 fn finish_gyro_sample(calibrator: &mut GyroCalibrator, sample: Option<[f32; 3]>, cancel: bool) -> Option<GyroBias> {

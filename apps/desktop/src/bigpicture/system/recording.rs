@@ -11,6 +11,10 @@
 #[path = "recording_screencopy.rs"]
 mod screencopy;
 
+mod job_control;
+pub(crate) use job_control::SaveJobPhase;
+use job_control::{SaveJobControl, USER_CANCELLED};
+
 #[cfg(any(target_os = "linux", test))]
 mod recovery;
 #[cfg(target_os = "linux")]
@@ -1073,17 +1077,41 @@ pub(crate) struct RecordingSaveReceipt {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct PublicationPermit(Arc<Mutex<bool>>,Option<Instant>,Arc<OnceLock<Instant>>,Arc<std::sync::atomic::AtomicBool>);
+pub(crate) struct PublicationPermit(Arc<Mutex<bool>>,Option<Instant>,Arc<OnceLock<Instant>>,Arc<std::sync::atomic::AtomicBool>,Option<Arc<SaveJobControl>>);
 impl PublicationPermit {
     pub(crate) fn new()->Self{Self::through(None)}
     fn through(until:Option<Instant>)->Self{
-        Self(Arc::new(Mutex::new(true)),until,Arc::new(OnceLock::new()),Arc::new(std::sync::atomic::AtomicBool::new(false)))
+        Self(Arc::new(Mutex::new(true)),until,Arc::new(OnceLock::new()),Arc::new(std::sync::atomic::AtomicBool::new(false)),None)
+    }
+    fn for_managed_save(mut self) -> Self {
+        debug_assert!(self.4.is_none());
+        self.4 = Some(Arc::new(SaveJobControl::new()));
+        self
+    }
+    #[cfg(target_os = "linux")]
+    fn advance_save_job(&self, phase: SaveJobPhase) {
+        if let Some(job) = &self.4 { job.advances_to(phase); }
+    }
+    fn user_cancel_requested(&self) -> bool {
+        self.4.as_ref().is_some_and(|job| job.phase() == SaveJobPhase::Cancelling)
+    }
+    fn preserve_manual_private_source(&self, reason: &str) -> bool {
+        self.valid() || (self.not_expired()
+            && (self.user_cancel_requested() || reason == "Recording storage limit reached"))
+    }
+    fn try_cancel_save_job(&self) -> bool {
+        // This is the existing short one-shot permit mutex, never a worker I/O lock.
+        let Ok(open) = self.0.try_lock() else { return false; };
+        *open && self.not_expired()
+            && self.4.as_ref().is_some_and(|job| job.has_worker() && job.request_cancel())
     }
     pub(crate) fn revoke(&self){
         self.3.store(true,Ordering::Release);
         if let Ok(mut valid)=self.0.lock(){*valid=false;}
     }
-    pub(crate) fn valid(&self)->bool{self.0.lock().is_ok_and(|v|*v)&&self.not_expired()}
+    pub(crate) fn valid(&self)->bool{
+        self.0.lock().is_ok_and(|v|*v) && self.not_expired() && !self.user_cancel_requested()
+    }
     fn not_expired(&self)->bool{self.not_expired_at(Instant::now())}
     fn not_expired_at(&self, now: Instant) -> bool {
         !self.3.load(Ordering::Acquire) && self.1.is_none_or(|until| now < until) && self.2.get().is_none_or(|until| now < *until)
@@ -1093,7 +1121,8 @@ impl PublicationPermit {
         let Ok(mut valid) = self.0.lock() else { return false; };
         // The worker holds this same gate over its one-shot commit. Neither
         // a second cover nor a consumed/revoked permit can issue another right.
-        if *valid && now < deadline && self.not_expired_at(now) && self.2.set(deadline).is_ok() {
+        if *valid && now < deadline && self.not_expired_at(now) && !self.user_cancel_requested()
+            && self.2.set(deadline).is_ok() {
             return true;
         }
         *valid = false;
@@ -1109,6 +1138,9 @@ impl PublicationPermit {
     pub(crate) fn publish<T>(&self, action:impl FnOnce()->Result<T,&'static str>)->Result<T,&'static str>{
         let mut valid=self.0.lock().map_err(|_|"Recording publication authorization unavailable")?;
         if !*valid||!self.not_expired(){return Err("Recording publication authorization revoked");}
+        if self.4.as_ref().is_some_and(|job| !job.claim_publication()) {
+            return Err("Recording publication authorization revoked");
+        }
         *valid=false; // one-shot terminal claim, even if publication fails
         // The claim is the linearization point. No UI/cover revocation waits
         // on the worker's filesystem, digest, fsync or manifest readback.
@@ -1129,8 +1161,21 @@ struct AsyncSaveStatus {
     completed: std::collections::BTreeMap<u64, RecordingSaveReceipt>,
     scoped_pending: std::collections::BTreeMap<u64, RecordingScope>,
     save_permits: std::collections::BTreeMap<u64, PublicationPermit>,
+    // Only completed cancellation deliveries wait for their own actual worker exit.
+    cancel_exits: std::collections::BTreeMap<u64, Arc<SaveJobControl>>,
     #[cfg(any(target_os="linux",test))]
     replay_reads: std::collections::BTreeMap<u64, Arc<ReplayReadTicket>>,
+}
+
+impl AsyncSaveStatus {
+    fn delivery_ready(&self, job: u64) -> bool {
+        self.cancel_exits.get(&job).is_none_or(|worker| worker.worker_exited())
+    }
+
+    fn job_permit(&self, scope: &RecordingScope, job: u64) -> Option<&PublicationPermit> {
+        (job != 0 && self.scoped_pending.get(&job) == Some(scope))
+            .then(|| self.save_permits.get(&job)).flatten()
+    }
 }
 
 #[cfg(any(target_os="linux",test))]
@@ -1971,7 +2016,13 @@ impl ReplayReadLease{
         state.readers+=1;
         Ok(Self { ledger:self.ledger.clone(), begin, end:self.end, ticket:None, coverage:None, sealed:Some(selected) })
     }
+    #[cfg(test)]
     fn wait_closed(&self)->Result<Vec<ClosedReplaySegment>,&'static str>{
+        self.wait_closed_while(&|| true)
+    }
+
+    fn wait_closed_while(&self, current: &impl Fn() -> bool)->Result<Vec<ClosedReplaySegment>,&'static str>{
+        if !current() { return Err("Recording publication authorization revoked"); }
         #[cfg(test)]
         if let Some(frozen)=&self.sealed{return Ok(frozen.clone());}
         let ticket = self.ticket.as_ref().ok_or("No replay read ticket")?;
@@ -1979,13 +2030,18 @@ impl ReplayReadLease{
         let mut s=self.ledger.state.lock().unwrap_or_else(|e|e.into_inner());
         let until = *ticket.deadline.get_or_init(|| until);
         loop{
+            if !current() { return Err("Recording publication authorization revoked"); }
             if let Some(error)=s.error{return Err(error);}
             let now = Instant::now();
             if let Some(segments)=ticket.proved_segments(&s,now)?{return Ok(segments);}
             if s.ended||s.source_stopped{return Err("Capture ended before requested replay interval sealed");}
             let Some(remaining)=until.checked_duration_since(now) else{return Err("Timed out waiting for replay segment seal");};
-            let (next,timeout)=self.ledger.changed.wait_timeout(s,remaining).unwrap_or_else(|e|e.into_inner());
-            s=next;if timeout.timed_out(){return Err("Timed out waiting for replay segment seal");}
+            let (next,timeout)=self.ledger.changed.wait_timeout(s,remaining.min(Duration::from_millis(100)))
+                .unwrap_or_else(|e|e.into_inner());
+            s=next;
+            if timeout.timed_out() && Instant::now() >= until {
+                return Err("Timed out waiting for replay segment seal");
+            }
         }
     }
 }
@@ -3148,6 +3204,8 @@ impl PublicationQuota {
             || !saved_recording_name(target) || staged==target{
             return Err("Invalid recording publication destination");
         }
+        #[cfg(target_os = "linux")]
+        permit.advance_save_job(SaveJobPhase::WaitingToPublish);
         let lock=publication_root_lock(identity.lock_key())?;
         let _serial=lock.lock().map_err(|_|"Recording publication budget unavailable")?;
         // Locks are acquired only after encoding; both the current budget
@@ -3686,13 +3744,57 @@ impl RecordingManager {
         Some((state, readiness))
     }
 
+    // The caller has already validated ROOT's authenticated login/target.
+    // Repeat backend output freshness at both display and commit; neither API
+    // can extend a cover, mint publication authority or select another job.
+    fn qam_save_job_scope_current(&self, expected: &RecordingScope) -> bool {
+        if !expected.valid() { return false; }
+        let now = Instant::now();
+        if self.observed.as_ref().is_some_and(|(scope, seen)| scope == expected
+            && now.saturating_duration_since(*seen).as_millis() <= u128::from(CAPTURE_LEASE_MS)) {
+            return true;
+        }
+        #[cfg(target_os = "linux")]
+        if self.covered.as_ref().is_some_and(|cover| &cover.scope == expected && now < cover.expires) {
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn try_qam_save_job_phase(&self, scope: &RecordingScope, job: u64) -> Option<SaveJobPhase> {
+        if !self.qam_save_job_scope_current(scope) { return None; }
+        let status = self.async_save.try_lock().ok()?;
+        if status.cancel_exits.contains_key(&job) && status.completed.get(&job)
+            .is_some_and(|receipt| receipt.scope.as_ref() == Some(scope))
+        {
+            // ROOT has not yet drained this terminal; keep the in-progress
+            // presentation even if the worker just exited after queuing it.
+            return Some(SaveJobPhase::Cancelling);
+        }
+        let permit = status.job_permit(scope, job)?;
+        let worker = permit.4.as_ref().filter(|job| job.has_worker())?;
+        let phase = worker.phase();
+        if phase.can_cancel() && (!*permit.0.try_lock().ok()? || !permit.not_expired()) {
+            return None;
+        }
+        (phase != SaveJobPhase::Finished).then_some(phase)
+    }
+
+    pub(crate) fn try_cancel_qam_save_job(&self, scope: &RecordingScope, job: u64) -> bool {
+        if !self.qam_save_job_scope_current(scope) { return false; }
+        self.async_save.try_lock().is_ok_and(|status|
+            status.job_permit(scope, job).is_some_and(PublicationPermit::try_cancel_save_job))
+    }
+
     pub(crate) fn state_for_scope(&self, scope: &RecordingScope) -> RecordingState {
         if self.active_scope().as_ref()==Some(scope) { return self.state(); }
         if self.async_save.lock().is_ok_and(|s|s.scoped_pending.values().any(|v|v==scope)) { return RecordingState::Saving; }
         RecordingState::Idle
     }
     pub(crate) fn completed_save_receipts(&self, scope: &RecordingScope) -> Vec<RecordingSaveReceipt> {
-        self.async_save.lock().unwrap_or_else(|e|e.into_inner()).completed.values().filter(|r|r.scope.as_ref()==Some(scope)).cloned().collect()
+        let status = self.async_save.lock().unwrap_or_else(|e|e.into_inner());
+        status.completed.values().filter(|r|r.scope.as_ref()==Some(scope)
+            && status.delivery_ready(r.job_id)).cloned().collect()
     }
     /// Advisory gallery snapshot. Never wait for the recorder worker on paint.
     #[cfg(target_os = "linux")]
@@ -3705,7 +3807,9 @@ impl RecordingManager {
             .take(64).cloned().collect())
     }
     pub(crate) fn save_receipt(&self, scope: &RecordingScope, job_id: u64) -> Option<RecordingSaveReceipt> {
-        self.async_save.lock().unwrap_or_else(|e|e.into_inner()).completed.get(&job_id).filter(|r|r.scope.as_ref()==Some(scope)).cloned()
+        let status = self.async_save.lock().unwrap_or_else(|e|e.into_inner());
+        status.completed.get(&job_id).filter(|r|r.scope.as_ref()==Some(scope)
+            && status.delivery_ready(job_id)).cloned()
     }
     /// Owner is the currently authenticated account, never the view's profile.
     pub(crate) fn published_asset(&self,owner:u64,job_id:u64)->Option<RecordingAssetReceipt>{
@@ -4387,7 +4491,7 @@ impl RecordingManager {
     #[cfg(any(target_os = "linux", test))]
     pub(crate) fn is_saving(&self) -> bool {
         let guard = self.async_save.lock().unwrap_or_else(|e| e.into_inner());
-        guard.in_flight > 0
+        guard.in_flight > 0 || !guard.cancel_exits.is_empty()
     }
 
     /// Drain oldest *completed* job, retaining every completion independently of
@@ -4400,7 +4504,11 @@ impl RecordingManager {
     #[cfg(any(target_os = "linux", test))]
     pub(crate) fn take_completed_save_receipt(&mut self) -> Option<RecordingSaveReceipt> {
         self.sync_async_state();
-        self.async_save.lock().unwrap_or_else(|e| e.into_inner()).pending_delivery.pop_front()
+        let mut status = self.async_save.lock().unwrap_or_else(|e| e.into_inner());
+        let job = status.pending_delivery.front()?.job_id;
+        if !status.delivery_ready(job) { return None; }
+        status.cancel_exits.remove(&job);
+        status.pending_delivery.pop_front()
     }
 
     #[cfg(test)]
@@ -4711,7 +4819,9 @@ impl RecordingManager {
         let receipt_path = expected.clone();
         let job_id = next_recording_save_job();
         let permit=PublicationPermit::new();
+        let permit = if allow_publish && receipt_scope.is_some() { permit.for_managed_save() } else { permit };
         if !allow_publish{permit.revoke();}
+        let job_control = permit.4.clone();
         if let Some(scope)=receipt_scope.clone(){
             let mut s=async_save.lock().unwrap_or_else(|e|e.into_inner());
             s.scoped_pending.insert(job_id,scope);s.save_permits.insert(job_id,permit.clone());
@@ -4746,15 +4856,16 @@ impl RecordingManager {
                     }
                     #[cfg(not(target_os="linux"))]
                     Ok((path,ms))=>(Ok(Some(path)),Some(ms),None),
-                    Err(e)=>(Err(e),None,if allow_publish && (permit.valid()
-                        || (e=="Recording storage limit reached" && permit.not_expired())){
+                    Err(e)=>(Err(e),None,if allow_publish && permit.preserve_manual_private_source(e) {
                         preserve_capture_dir(staging_lease)
                     }else{None}),
                 };
                 record_scoped_save_receipt(&async_save,job_id,requested_app_id,receipt_path,worker_scope,result,ms,recovery);
             });
 
-        if spawn.is_err() {
+        if let Ok(thread) = spawn {
+            if let Some(control) = job_control { control.attach_worker(thread); }
+        } else {
             let remaining = {
                 let mut guard = self.async_save.lock().unwrap_or_else(|e| e.into_inner());
                 #[cfg(target_os = "linux")]
@@ -4998,7 +5109,8 @@ impl RecordingManager {
             let frozen=self.sealed_manual.take().ok_or("Manual recording was already consumed")?;
             let quota=self.publication_quota(&root,frozen.max_bytes,frozen.remaining);
             let recovery_lease=frozen.directory.clone();
-            let permit=PublicationPermit::through(Some(frozen.expires));
+            let permit=PublicationPermit::through(Some(frozen.expires)).for_managed_save();
+            let job_control=permit.4.clone();
             let admission=RecordingSaveAdmission{scope:scope.clone(),job_id:ticket,expected_path:frozen.output.clone()};
             let shared=self.async_save.clone();
             {
@@ -5008,6 +5120,7 @@ impl RecordingManager {
             let save_scope=scope.clone();let expected=admission.expected_path.clone();
             let spawned=std::thread::Builder::new().name("aurora-rec-cover-save".into()).spawn(move||{
                 let source_lease=frozen.directory;
+                permit.advance_save_job(SaveJobPhase::ClosingSource);
                 let result=(||{
                     let (stamp,receipt)=frozen.closed.join().map_err(|_|"Recording close worker failed")??;
                     if stamp!=TrimSourceStamp::read(&frozen.staging)?||stamp.len>frozen.remaining{
@@ -5018,15 +5131,16 @@ impl RecordingManager {
                 })();
                 let (path,ms,recovery)=match result {
                     Ok(clip)=>{drop(source_lease);checked_saved_result(clip,Some(&save_scope),ticket)}
-                    Err(reason)=>(Err(reason),None,if permit.valid()
-                        || (reason=="Recording storage limit reached" && permit.not_expired()){
+                    Err(reason)=>(Err(reason),None,if permit.preserve_manual_private_source(reason){
                         preserve_capture_dir(Some(source_lease))
                     }else{None}),
                 };
                 record_scoped_save_receipt(&shared,ticket,Some(save_scope.app_id),Some(expected),
                     Some(save_scope),path,ms,recovery);
             });
-            if spawned.is_err(){
+            if let Ok(thread) = spawned {
+                if let Some(control) = job_control { control.attach_worker(thread); }
+            } else {
                 record_scoped_save_receipt(&self.async_save,ticket,Some(scope.app_id),Some(admission.expected_path.clone()),
                     Some(scope.clone()),Err("Could not start recording save"),None,preserve_capture_dir(Some(recovery_lease)));
                 return Err("Could not start recording save");
@@ -5080,6 +5194,8 @@ impl RecordingManager {
         let expected=unique_clip_path(&dir,"aurora_replay",scope.app_id,now_unix_secs());
         let job_id=next_recording_save_job();
         let admission=RecordingSaveAdmission{job_id,expected_path:expected.clone(),scope:scope.clone()};
+        let permit=permit.for_managed_save();
+        let job_control=permit.4.clone();
         let shared=self.async_save.clone();let worker_shared=shared.clone();
         let worker_scope=scope.clone();let worker_path=expected.clone();
         {
@@ -5090,6 +5206,7 @@ impl RecordingManager {
             status.replay_reads.insert(job_id,ticket);
         }
         let spawn=std::thread::Builder::new().name("aurora-rec-scoped-tail".into()).spawn(move||{
+            permit.advance_save_job(SaveJobPhase::PreparingSource);
             // The real worker uses the cached selected pair and rechecks that
             // pair before touching an output. It cannot fall back to a new,
             // unverified encoder or verifier after admission.
@@ -5109,7 +5226,9 @@ impl RecordingManager {
             record_scoped_save_receipt(&worker_shared,job_id,Some(worker_scope.app_id),
                 Some(worker_path),Some(worker_scope),path,ms,recovery);
         });
-        if spawn.is_err(){
+        if let Ok(thread) = spawn {
+            if let Some(control) = job_control { control.attach_worker(thread); }
+        } else {
             record_scoped_save_receipt(&shared,job_id,Some(scope.app_id),Some(expected),Some(scope.clone()),
                 Err("Failed to spawn clip export worker"),None,None);
             return Err("Failed to spawn clip export worker");
@@ -5418,6 +5537,19 @@ fn record_scoped_save_receipt(
         (None, None) => {} // historical unscoped fixture
         _ => return,
     }
+    // A cancellation only wins before the existing publication claim. A
+    // normal failure, backend revoke or claimed save has its original receipt.
+    let cancelled = guard.save_permits.get(&job_id).and_then(|permit| permit.4.as_ref())
+        .filter(|control| control.finish()).cloned();
+    let already_diagnosed = result.as_ref().err().is_some_and(|reason| matches!(*reason,
+        "Recording destination volume is full" | "Recording destination filesystem quota exceeded"
+        | "Recording storage limit reached"));
+    let (result, duration_ms) = if let Some(control) = cancelled.filter(|_| result.is_err() && !already_diagnosed) {
+        guard.cancel_exits.insert(job_id, control);
+        (Err(USER_CANCELLED), None)
+    } else {
+        (result, duration_ms)
+    };
     #[cfg(any(target_os="linux",test))]
     let replay = guard.replay_reads.get(&job_id);
     // The production worker already verifies the asset before reporting.
@@ -5466,6 +5598,62 @@ fn record_scoped_save_receipt(
             guard.completed.insert(job_id,receipt.clone());guard.pending_delivery.push_back(receipt);
         }
     }
+}
+
+#[test]
+fn w52_save_job_scope_and_original_worker_gate_cancel_terminal_fifo() {
+    let scope = RecordingScope { account: 1, app_id: 2, session: 3, output: "DSI-1".into() };
+    let foreign = RecordingScope { output: "HDMI-A-1".into(), ..scope.clone() };
+    let first = PublicationPermit::new().for_managed_save();
+    let other = PublicationPermit::new().for_managed_save();
+    let mut status = AsyncSaveStatus { in_flight: 2, ..Default::default() };
+    status.scoped_pending.insert(7, scope.clone());
+    status.scoped_pending.insert(8, scope.clone());
+    status.save_permits.insert(7, first.clone());
+    status.save_permits.insert(8, other.clone());
+    assert!(status.job_permit(&foreign, 7).is_none());
+    assert!(status.job_permit(&scope, 0).is_none());
+    assert!(status.job_permit(&scope, 9).is_none());
+    let (done, barrier) = std::sync::mpsc::channel();
+    first.4.as_ref().unwrap().attach_worker(std::thread::spawn(move || { let _=barrier.recv(); }));
+    assert!(status.job_permit(&scope, 7).is_some_and(PublicationPermit::try_cancel_save_job));
+    assert!(!first.valid());
+    assert!(other.valid());
+    assert_eq!(first.publish(|| Ok(1)), Err("Recording publication authorization revoked"));
+    let state = Mutex::new(status);
+    record_scoped_save_receipt(&state,7,Some(2),None,Some(foreign),Err("Recording produced no video data"),None,None);
+    assert_eq!(state.lock().unwrap().in_flight, 2); // wrong output never retires job
+    record_scoped_save_receipt(&state,7,Some(2),None,Some(scope.clone()),Err("Recording produced no video data"),None,None);
+    {
+        let status = state.lock().unwrap();
+        assert_eq!(status.completed[&7].result, Err(USER_CANCELLED));
+        assert!(!status.delivery_ready(7));
+        assert!(status.job_permit(&scope, 8).is_some());
+    }
+    done.send(()).unwrap();
+}
+
+#[test]
+fn w52_save_job_claim_and_real_storage_failure_never_become_cancelled() {
+    let p = PublicationPermit::new().for_managed_save();
+    let job = p.4.as_ref().unwrap();
+    job.attach_worker(std::thread::spawn(|| {}));
+    assert_eq!(p.publish(|| { assert!(!p.try_cancel_save_job()); Ok(123) }), Ok(123));
+    assert_eq!(job.phase(), SaveJobPhase::Publishing);
+    assert!(!p.try_cancel_save_job());
+    assert!(p.publish(|| Ok(456)).is_err());
+    assert!(!job.finish());
+
+    let scope = RecordingScope { account: 1, app_id: 2, session: 3, output: "DSI-1".into() };
+    let p = PublicationPermit::new().for_managed_save();
+    p.4.as_ref().unwrap().attach_worker(std::thread::spawn(|| {}));
+    assert!(p.try_cancel_save_job());
+    let state = Mutex::new(AsyncSaveStatus { in_flight: 1, ..Default::default() });
+    state.lock().unwrap().scoped_pending.insert(9, scope.clone());
+    state.lock().unwrap().save_permits.insert(9, p);
+    record_scoped_save_receipt(&state,9,Some(2),None,Some(scope),
+        Err("Recording destination volume is full"),None,None);
+    assert_eq!(state.lock().unwrap().completed[&9].result, Err("Recording destination volume is full"));
 }
 
 #[cfg(target_os="linux")]
@@ -6901,7 +7089,7 @@ fn export_live_tail(ffmpeg:&Path,probe:&Path,encoder:VideoEncoder,encoder_key:Op
     let software_inventory=Arc::clone(&read.ledger.software_inventory);
     if !current() || !scope.valid() || job_id==0{return (Err("Recording publication authorization revoked"),None);}
     let Some(coverage)=read.coverage.take() else{return (Err("Replay source coverage unavailable"),None);};
-    let selected = match read.wait_closed() {
+    let selected = match read.wait_closed_while(&current) {
         Ok(segments) => segments,
         Err(reason) => return (Err(reason), None),
     };
@@ -7004,6 +7192,7 @@ fn export_live_tail(ffmpeg:&Path,probe:&Path,encoder:VideoEncoder,encoder_key:Op
         }else{encoder};
         // Avoid competing for the sole native hardware encoder; explicit failure
         // is preferable to interrupting capture or restarting to save a clip.
+        permit.advance_save_job(SaveJobPhase::WritingClip);
         let mut cmd=media_command(ffmpeg);
         cmd.args(["-nostdin","-n","-v","error","-xerror","-protocol_whitelist","file","-f","concat","-safe","1","-i"]).arg(&list)
             // Keep the native millisecond PTS grid, not the TS header's nominal
@@ -7019,6 +7208,7 @@ fn export_live_tail(ffmpeg:&Path,probe:&Path,encoder:VideoEncoder,encoder_key:Op
         if encoder_key.as_ref().is_some_and(|key| !key.still_current(ffmpeg)) {
             return Err("FFmpeg changed during replay export");
         }
+        permit.advance_save_job(SaveJobPhase::VerifyingClip);
         let stamp=TrimSourceStamp::read(&stage)?;
         let decoded=verify_video_decode(ffmpeg,probe,&stage,&current,true);
         if !current(){return Err("Recording publication authorization revoked");}
@@ -7066,7 +7256,8 @@ fn export_live_tail(ffmpeg:&Path,probe:&Path,encoder:VideoEncoder,encoder_key:Op
     // A hard scope/permission revocation must not retain a new private
     // recovery copy of that previous source. Keep recoverable failures only
     // while the already admitted publication authority has not been revoked.
-    let recovery=if result.is_err()&&copied&&permit.not_expired()&&wake_current(){Some(work.keep())}else{None};
+    let recovery=if result.is_err()&&copied&&permit.not_expired()&&!permit.user_cancel_requested()
+        &&wake_current(){Some(work.keep())}else{None};
     (result,recovery)
 }
 
@@ -7128,6 +7319,7 @@ fn finalize_manual_recording_with_permit(
     permit:&PublicationPermit,scope:Option<&RecordingScope>,job_id:u64,quota:Option<PublicationQuota>,
     close_observer: Option<std::sync::mpsc::SyncSender<u64>>,
 )->Result<PublishedClip,&'static str>{
+    permit.advance_save_job(SaveJobPhase::ClosingSource);
     let receipt=child.as_mut().ok_or("Recording produced no video data")?.close_manual()?;
     record_explicit_manual_close(close_observer, receipt, permit, scope, job_id);
     publish_closed_manual(receipt,staging,output,recordings_dir,ffmpeg,permit,scope,job_id,None,quota)
@@ -7155,6 +7347,7 @@ fn publish_closed_manual(receipt:ManualCaptureReceipt,staging:Option<PathBuf>,ou
     };
     // Both the direct stop and the sealed cover worker carry the same
     // completed native write count. A partial decode cannot be a fallback.
+    permit.advance_save_job(SaveJobPhase::PreparingSource);
     let current=||permit.valid();
     let (raw_ms,raw_frames)=verify_video_decode(&ffmpeg,&probe,&part,&current,true)
         .filter(|&(_,frames)| receipt.accepts_decode(frames))
@@ -7164,11 +7357,13 @@ fn publish_closed_manual(receipt:ManualCaptureReceipt,staging:Option<PathBuf>,ou
     let work=tempfile::Builder::new().prefix(".capture-export-").tempdir_in(&root)
         .map_err(|e| recording_io_reason(e, "Cannot create a private export directory"))?;
     let tmp=work.path().join("remux.mp4");
+    permit.advance_save_job(SaveJobPhase::WritingClip);
     let remux=bounded_media_output_while(media_command(&ffmpeg)
         .args(["-nostdin","-n","-v","error","-protocol_whitelist","file","-f","matroska","-i"]).arg(&part)
         .args(["-map","0:v:0","-map","0:a:0?","-c","copy","-movflags","+faststart"]).arg(&tmp),Duration::from_secs((raw_ms/1000+15).clamp(30,240)),&current).is_some();
     if TrimSourceStamp::read(&part)?!=stamp{return Err("Recording source changed during export");}
     if !current(){return Err("Recording publication authorization revoked");}
+    permit.advance_save_job(SaveJobPhase::VerifyingClip);
     if remux && encoded_game_audio(&probe,&tmp,&current)==Some(source_audio)
         && let Some((ms,frames))=verify_video_decode(&ffmpeg,&probe,&tmp,&current,true)
         && receipt.accepts_remux((raw_ms,raw_frames),(ms,frames))
@@ -10787,6 +10982,46 @@ mod w33_qam_readback_tests {
         let mut manager = RecordingManager::in_memory_for_test(config, caps);
         manager.observed = Some((scope.clone(), Instant::now()));
         (manager, scope)
+    }
+
+    #[test]
+    fn w52_save_job_readback_and_cancel_reject_wrong_scope_jobs_and_lock_contention() {
+        let (mut manager, scope) = fixture();
+        let p = PublicationPermit::new().for_managed_save();
+        let other = PublicationPermit::new().for_managed_save();
+        let (release, pending) = std::sync::mpsc::channel();
+        let managed = p.4.as_ref().unwrap();
+        managed.attach_worker(std::thread::spawn(move || { let _ = pending.recv(); }));
+        managed.advances_to(SaveJobPhase::WritingClip);
+        {
+            let mut jobs = manager.async_save.lock().unwrap();
+            jobs.scoped_pending.insert(3, scope.clone());
+            jobs.scoped_pending.insert(4, scope.clone());
+            jobs.save_permits.insert(3, p.clone());
+            jobs.save_permits.insert(4, other.clone());
+            assert_eq!(manager.try_qam_save_job_phase(&scope, 3), None);
+            assert!(!manager.try_cancel_qam_save_job(&scope, 3));
+        }
+        assert_eq!(manager.try_qam_save_job_phase(&scope, 3), Some(SaveJobPhase::WritingClip));
+        for wrong in [
+            RecordingScope { account: scope.account + 1, ..scope.clone() },
+            RecordingScope { app_id: scope.app_id + 1, ..scope.clone() },
+            RecordingScope { session: scope.session + 1, ..scope.clone() },
+            RecordingScope { output: "replacement".into(), ..scope.clone() },
+        ] {
+            assert_eq!(manager.try_qam_save_job_phase(&wrong, 3), None);
+            assert!(!manager.try_cancel_qam_save_job(&wrong, 3));
+        }
+        assert!(!manager.try_cancel_qam_save_job(&scope, 0));
+        assert!(!manager.try_cancel_qam_save_job(&scope, 4)); // never attached to a real worker
+        manager.observed = Some((scope.clone(), Instant::now() - Duration::from_secs(2)));
+        assert!(!manager.try_cancel_qam_save_job(&scope, 3));
+        manager.observed = Some((scope.clone(), Instant::now()));
+        assert!(manager.try_cancel_qam_save_job(&scope, 3));
+        assert_eq!(manager.try_qam_save_job_phase(&scope, 3), Some(SaveJobPhase::Cancelling));
+        assert!(!manager.try_cancel_qam_save_job(&scope, 3));
+        assert!(other.valid());
+        release.send(()).unwrap();
     }
 
     #[test]
