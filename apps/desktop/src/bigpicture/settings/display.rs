@@ -1,5 +1,6 @@
 //! Display, resolution, and color settings.
 use super::*;
+use color_pass::DISPLAY_VIBRANCY_STEPS;
 use super::system::{report_settings_save, save_settings_json};
 use display_ergonomics::{NightControl, NightWallTime};
 
@@ -139,6 +140,26 @@ fn output_mode_label(mode: dock_profile::DisplayMode) -> String {
     )
 }
 
+// The worker also returns a diagnostic when no external display exists.
+// Its detail remains available for troubleshooting, never as ordinary status.
+#[cfg(any(test, target_os = "linux"))]
+fn external_apply_notice(external: bool, expanded: bool, detail: &str, confirmed: bool) -> Option<String> {
+    if !external || detail.is_empty() { return None; }
+    let message = if saved_display::dock_save_failed(detail) {
+        Some(t!("Could not save the dock display profile."))
+    } else if !confirmed {
+        Some(t!("External display scale not confirmed"))
+    } else {
+        None
+    };
+    match (message, expanded) {
+        (Some(note), true) => Some(format!("{note}\n{detail}")),
+        (None, true) => Some(detail.to_owned()),
+        (Some(note), false) => Some(note.to_owned()),
+        (None, false) => None,
+    }
+}
+
 fn dock_plan_summary(plan: &dock_profile::ActiveOutputPlan) -> String {
     let (mode, connector, output) = match &plan.mode_state {
         dock_profile::DockMode::Handheld => (
@@ -256,7 +277,7 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
         f.actions.push(Action::Toast(message));
     }
     let color_paint = bp.settings.color_edit_witness();
-    let color_settings = color_paint.settings;
+    let color_settings = color_paint.settings.for_controls();
     let sampled_hdr = display_hdr_output_sample(ctx);
     let hdr_protected = bp.settings.display_hdr_protected();
     let hdr_notice = hdr_guard_notice(bp.settings.color_engine.hdr_guard)
@@ -267,7 +288,7 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
         .position(|p| *p == color_settings.preset)
         .unwrap_or(0);
     let preset_label = color_preset_label(color_settings.preset);
-    let vib_idx = nearest_f32_index(&DISPLAY_VIBRANCY_STEPS, color_settings.vibrancy);
+    let vib_idx = color_settings.vibrancy_index();
     let temp_k = color_settings.temperature_k;
     let temp_idx = color_pass::DISPLAY_TEMP_STEPS_K
         .iter()
@@ -434,7 +455,7 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
             vib_idx == 0,
             vib_idx + 1 >= DISPLAY_VIBRANCY_STEPS.len(),
             step_act(move |bp, f, ctx, delta| {
-                let next = step_f32(&DISPLAY_VIBRANCY_STEPS, color_paint.settings.vibrancy, delta);
+                let next = DISPLAY_VIBRANCY_STEPS[step_index(DISPLAY_VIBRANCY_STEPS.len(), vib_idx, delta, delta > 1)];
                 edit_color_from_settings(bp, f, ctx, color_paint, |color| color.set_vibrancy(next));
             }),
         ),
@@ -593,12 +614,6 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
             }),
         },
     ]);
-    #[cfg(target_os="linux")]
-    if !f.app.demo && dock_profile::live_dock_session() && !receipt.detail.is_empty() {
-        out.push(Row::Info {label:t!("External display apply status").into(), value:receipt.detail});
-        // Physical resolution has one exact native selector below; never
-        // feed the legacy rounded-Hz DockEdit::Mode path from Settings.
-    }
     #[cfg(target_os = "linux")]
     if !f.app.demo && !bp.in_game() && dock_profile::live_dock_session() {
         live_output_rows(&mut out, f, ctx);
@@ -622,6 +637,19 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
         && current_mode.as_ref().is_some_and(|mode| mode.connector == plan.connector_id)
         && matches!(&plan.mode_state, dock_profile::DockMode::Docked { connector_id }
             if connector_id == &plan.connector_id && dock_profile::is_external_connector_name(connector_id));
+    #[cfg(target_os = "linux")]
+    if !f.app.demo && dock_profile::live_dock_session() {
+        let external = if steam_skin && !bp.in_game() {
+            launcher_scope == LauncherOutputScope::External
+        } else {
+            plan.managed_image_connector().is_some()
+        };
+        if let Some(value) = external_apply_notice(external, bp.settings.display_color_expanded,
+            &receipt.detail, image_route_confirmed(&plan, &receipt))
+        {
+            out.push(Row::Info { label: t!("External display apply status").into(), value });
+        }
+    }
     if let Some(mode) = current_mode {
         let editable = steam_skin && mode_visible && !f.app.demo && !f.app.exiting && listed_dropdown_root(bp)
             && crate::bigpicture::handoff::focused(ctx) && !display_mode_preview_pending(bp);
@@ -1252,7 +1280,13 @@ fn steam_launcher_display_rows(rows: Vec<Row>, scale: Row, expanded: bool, sdr_e
             }
             Row::Choice { key, .. } if key.starts_with("disp-night-") => night.push(row),
             Row::Info { label, .. } if label == t!("Enable Night Mode Until Morning") => night.push(row),
-            Row::Info { label, .. } if label == t!("HDR Color Guard") || label == t!("Dock & External Display Profile") => {
+            Row::Info { label, .. } if label == t!("External display apply status") => {
+                if scope == LauncherOutputScope::External { advanced.push(row); }
+            }
+            Row::Info { label, .. } if label == t!("Dock & External Display Profile") => {
+                if expanded && dock_visible { advanced.push(row); }
+            }
+            Row::Info { label, .. } if label == t!("HDR Color Guard") => {
                 // Keep these diagnostic readouts available, but only in the
                 // expanded detail area, not ordinary Display's main content.
                 if expanded { advanced.push(row); }
@@ -1357,6 +1391,53 @@ mod w06_display_controls_tests {
 
     fn fixture_choice(key: &str) -> Row {
         choice(key, key, "", "value".into(), false, false, step_act(|_,_,_,_| {}))
+    }
+
+    #[test]
+    fn w52_external_status_requires_an_active_external_output_and_scopes_diagnostics() {
+        let detail = "Synthetic unverified output";
+        for scope in [LauncherOutputScope::InternalOnly, LauncherOutputScope::Unknown, LauncherOutputScope::External] {
+            let status = Row::Info { label: t!("External display apply status").into(), value: detail.into() };
+            let rows = steam_launcher_display_rows(vec![status], fixture_choice("disp-acc-text-scale"), true,
+                true, SettingsState::default().color_edit_witness(), current_wake_epoch(), 5, 7, 2, scope, false);
+            assert_eq!(rows.iter().any(|r| matches!(r, Row::Info { value, .. } if value == detail)),
+                scope == LauncherOutputScope::External);
+        }
+        for expanded in [true, false] {
+            assert_eq!(external_apply_notice(false, expanded, detail, false), None);
+            assert_eq!(external_apply_notice(false, expanded, "Synthetic; profile not saved: error", false), None);
+        }
+        assert_eq!(external_apply_notice(true, false, detail, true), None);
+        assert_eq!(external_apply_notice(true, false, detail, false).as_deref(),
+            Some(t!("External display scale not confirmed")));
+        assert_eq!(external_apply_notice(true, false, "Synthetic; profile not saved: error", false).as_deref(),
+            Some(t!("Could not save the dock display profile.")));
+        assert!(external_apply_notice(true, true, detail, false).unwrap().ends_with(detail));
+    }
+
+    #[test]
+    fn w52_schedule_pair_keeps_its_order_minutes_and_enabled_menu_only() {
+        for (schedule, editable) in [(false, true), (true, true), (true, false)] {
+            let time = |key: &str, hour: u8| choice(key, key, "help", night_hour_label(hour, 15),
+                !schedule || hour == 0, !schedule || hour == 23,
+                menu_step((0u8..24).map(|h| night_hour_label(h, 15)), Some(usize::from(hour)), |_,_,_,_| {}));
+            let rows = steam_launcher_display_rows(vec![time("disp-night-to", 0), time("disp-night-from", 23)],
+                fixture_choice("disp-acc-text-scale"), false, editable, SettingsState::default().color_edit_witness(),
+                current_wake_epoch(), 5, 7, 2, LauncherOutputScope::InternalOnly, false);
+            let start = rows.iter().position(|r| matches!(r, Row::Choice { key, .. } if key == "disp-night-from")).unwrap();
+            for (offset, name, hour) in [(0, "disp-night-from", 23), (1, "disp-night-to", 0)] {
+                let Row::Choice { key, value, step, at_start, at_end, .. } = &rows[start + offset] else { panic!() };
+                assert_eq!(key, name);
+                assert_eq!(value, &night_hour_label(hour, 15));
+                assert_eq!(*at_start && *at_end, !(schedule && editable));
+                assert_eq!(step.menu.is_some(), schedule && editable);
+                if let Some(menu) = &step.menu {
+                    assert_eq!(menu.entries.len(), 24);
+                    assert_eq!(menu.selected, Some(usize::from(hour)));
+                    assert_eq!(menu.entries[8].1, "08:15");
+                }
+            }
+        }
     }
 
     #[test]
@@ -3762,6 +3843,62 @@ fn display_color_parts_returns_io_failure_and_emits_one_toast() {
 }
 
 #[test]
+fn w52_builtin_vibrancy_notches_take_the_first_step_in_both_directions() {
+    use color_pass::{ColorPreset, DisplayColorSettings};
+    let steps = &DISPLAY_VIBRANCY_STEPS;
+    for (preset, value, left, right) in [
+        (ColorPreset::Srgb, 0.85, 0.80, 0.90),
+        (ColorPreset::Boosted, 1.15, 1.10, 1.20),
+        (ColorPreset::Native, 1.00, 0.95, 1.05),
+    ] {
+        let mut selected = DisplayColorSettings::default();
+        selected.apply_preset(preset);
+        let index = selected.vibrancy_index();
+        assert_eq!(selected.vibrancy, value);
+        assert_eq!(steps[index], value);
+        for (delta, expected) in [(-1, left), (1, right)] {
+            let next = ChoiceChange::Step(delta).index(steps.len(), index);
+            let mut edited = selected;
+            edited.set_vibrancy(steps[next]);
+            assert_eq!(edited.preset, ColorPreset::Custom);
+            assert_eq!(edited.vibrancy, expected);
+            assert_eq!(edited.vibrancy_index(), next);
+            assert_eq!(ChoiceChange::Pick(next).index(steps.len(), index), next);
+        }
+    }
+    for (index, &value) in steps.iter().enumerate() {
+        let mut custom = DisplayColorSettings::default();
+        custom.set_vibrancy(value);
+        assert_eq!(custom.vibrancy_index(), index);
+        let fraction = (value - 0.5) / 1.5;
+        assert_eq!((fraction * (steps.len() - 1) as f32).round() as usize, index);
+    }
+}
+
+#[test]
+fn w52_legacy_boosted_readout_preserves_storage_and_custom_across_drawer_reentry() {
+    use color_pass::ColorPreset;
+    COLOR_PREFERENCE_RECEIPT.set(None);
+    let mut legacy = DisplayColorPersist::default();
+    legacy.color_settings = serde_json::from_str(
+        r#"{"preset":"boosted","vibrancy":1.25,"temperature_k":6500,"custom_vibrancy":1.37,"custom_temperature_k":4150}"#,
+    ).unwrap();
+    publish_color_receipt(legacy);
+    let launcher = SettingsState::default();
+    let drawer = SettingsState::default();
+    assert_eq!(launcher.color_settings().vibrancy, 1.15);
+    let painted = drawer.color_edit_witness();
+    assert_eq!(painted.settings.for_controls(), launcher.color_settings());
+    assert_eq!(painted.settings.vibrancy, 1.25);
+    assert_eq!(launcher.committed_display_snapshot(), legacy);
+    let mut custom = painted.settings;
+    custom.apply_preset(ColorPreset::Custom);
+    assert_eq!((custom.vibrancy, custom.temperature_k), (1.37, 4150));
+    assert_eq!(drawer.committed_display_snapshot(), legacy);
+    COLOR_PREFERENCE_RECEIPT.set(None);
+}
+
+#[test]
 fn w40_two_color_surfaces_share_confirmed_result_and_refuse_old_replays() {
     use color_pass::ColorPreset;
     COLOR_PREFERENCE_RECEIPT.set(None);
@@ -3851,9 +3988,6 @@ fn w51_night_only_aba_retires_settings_and_qam_paint_on_the_same_global_revision
     COLOR_PREFERENCE_RECEIPT.set(None);
 }
 
-const DISPLAY_VIBRANCY_STEPS: [f32; 16] = [
-    0.5, 0.6, 0.7, 0.8, 0.9, 1.0, 1.1, 1.2, 1.3, 1.4, 1.5, 1.6, 1.7, 1.8, 1.9, 2.0,
-];
 const NIGHT_MODE_TEMP_STEPS_K: [u16; 9] = [2700, 3000, 3400, 3800, 4200, 4800, 5400, 6000, 6500];
 
 
@@ -3916,14 +4050,17 @@ impl SettingsState {
     }
 
     fn committed_display_snapshot(&self) -> DisplayColorPersist {
+        // Persist against the actual confirmed fields, never a display-only
+        // projection of an older built-in preset.
+        let receipt = self.color_edit_witness();
         DisplayColorPersist {
-            color_settings: self.color_settings().sanitized(),
-            night_mode: self.night_mode_config(),
+            color_settings: receipt.settings,
+            night_mode: receipt.night_mode,
         }
     }
 
     pub(in crate::bigpicture) fn color_settings(&self) -> color_pass::DisplayColorSettings {
-        current_color_receipt().map_or(self.color_engine.settings, |p| p.settings)
+        self.color_edit_witness().settings.for_controls()
     }
 
     pub(in crate::bigpicture) fn color_edit_witness(&self) -> ColorEditWitness {

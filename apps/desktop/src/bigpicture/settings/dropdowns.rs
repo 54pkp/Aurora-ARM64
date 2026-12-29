@@ -1854,16 +1854,18 @@ fn audio_route_face_galley(p: &Painter, bounds: Rect, value: &str, full: Option<
 }
 
 pub(super) fn paint_settings_dropdown_box(p: &egui::Painter, rect: Rect, value: &str, focused: bool, s: f32) {
-    paint_settings_dropdown_box_impl(p,rect,value,focused,s,false,None);
+    paint_settings_dropdown_box_impl(p,rect,value,focused,s,false,None,false);
 }
 
 fn paint_settings_dropdown_box_impl(p: &egui::Painter, rect: Rect, value: &str,
-    focused: bool, s: f32, audio_route: bool, full: Option<&str>)
+    focused: bool, s: f32, audio_route: bool, full: Option<&str>, disabled: bool)
 {
     if !rect.is_positive() {
         return;
     }
-    let (fill, ink) = if focused {
+    let (fill, ink) = if disabled {
+        (Color32::from_rgb(28, 30, 36), Color32::from_rgb(126, 128, 134))
+    } else if focused {
         (steam_skin_settings::COLOR_FOCUS_PILL, steam_skin_settings::COLOR_FOCUS_TEXT)
     } else {
         (steam_skin_settings::COLOR_SETTING_SELECTOR, steam_skin_settings::COLOR_SETTING_LABEL)
@@ -2657,6 +2659,91 @@ mod w21_settings_body_tests {
     }
 }
 
+struct NightTimePair {
+    band: Rect,
+    fields: [Rect; 2],
+    title: std::sync::Arc<egui::Galley>,
+    title_at: egui::Pos2,
+    separator: std::sync::Arc<egui::Galley>,
+    unit: f32,
+}
+
+// Both logical rows are emitted together by steam_launcher_display_rows.
+// Measure independently of the current hour so both passes agree about the
+// shared band, including at narrow widths where the title moves above it.
+fn night_time_pair(p: &egui::Painter, origin: egui::Pos2, width: f32, u: f32,
+    font: &egui::FontId, title: &str, between: &str) -> NightTimePair {
+    let ink = steam_skin_settings::COLOR_SETTING_LABEL;
+    let pad = (12.0 * u).min(width * 0.06);
+    let inner = (width - pad * 2.0).max(1.0);
+    let separator = p.layout_no_wrap(between.into(), font.clone(), ink);
+    let gap = (separator.size().x + 32.0 * u).min(inner * 0.28);
+    let clock = paint::text_width(p, "00:00", w::font(16.0 * u));
+    let ideal = (101.0 * u).max(clock + 54.0 * u);
+    let field_w = ideal.min((inner - gap) * 0.5);
+    let unit = u * (field_w / ideal).min(1.0);
+    let rail_w = field_w * 2.0 + gap;
+    let above = inner - rail_w < 150.0 * u;
+    let title_w = if above { inner } else { inner - rail_w - pad };
+    let title = layout_wrapped(p, title, font.clone(), ink, title_w, usize::MAX);
+    let field_h = (40.0 * u).max(separator.size().y);
+    let extra = if above { title.size().y + 8.0 * u } else { 0.0 };
+    let body_h = if above { field_h } else { field_h.max(title.size().y) };
+    let band = Rect::from_min_size(origin, vec2(width, body_h + extra + 2.0 * pad));
+    let center_y = band.top() + pad + extra + body_h * 0.5;
+    let title_at = pos2(origin.x + pad, if above { origin.y + pad } else { center_y - title.size().y * 0.5 });
+    let left = band.right() - pad - rail_w;
+    let fields = [left, left + field_w + gap].map(|x|
+        Rect::from_min_size(pos2(x, center_y - field_h * 0.5), vec2(field_w, field_h)));
+    NightTimePair { band, fields, title, title_at, separator, unit }
+}
+
+#[test]
+fn w52_night_time_pair_is_one_band_with_disjoint_faces_at_every_scale() {
+    egui::Context::default().run_ui(egui::RawInput::default(), |ui| {
+        for u in [1.0, 1.15, 1.3, 1.42, 1.5] {
+            for width in [280.0, 560.0, 1007.0 * u] {
+                let pair = night_time_pair(ui.painter(), pos2(15.0, 60.0), width, u,
+                    &egui::FontId::proportional(16.0 * u), "Automatically enable between", "to");
+                let [start, end] = pair.fields;
+                assert_eq!(start.top(), end.top());
+                assert!(start.right() < end.left());
+                assert!(pair.band.contains_rect(start) && pair.band.contains_rect(end));
+                let title = Rect::from_min_size(pair.title_at, pair.title.size());
+                assert!(!pair.title.elided && !title.intersects(start) && !title.intersects(end));
+                assert!(start.width() >= paint::MIN_HIT_TARGET_PX);
+                if width > 1000.0 {
+                    assert!((pair.band.height() - 64.0 * u).abs() < 0.01);
+                    assert!((end.height() - 40.0 * u).abs() < 0.01);
+                    assert!((pair.band.right() - end.right() - 12.0 * u).abs() < 0.01);
+                }
+                paint_settings_dropdown_box_impl(ui.painter(), start, "22:15", false, pair.unit, false, None, true);
+                paint_settings_dropdown_box(ui.painter(), end, "07:45", true, pair.unit);
+            }
+        }
+    }).textures_delta.clear();
+}
+
+#[test]
+fn w52_disabling_schedule_retires_only_the_matching_time_picker() {
+    let ctx = egui::Context::default();
+    let row = |key: &str| Id::unique(("bp-set-row", DISPLAY, key));
+    let start = row("disp-night-from");
+    let end = row("disp-night-to");
+    assert_ne!(start, end);
+    for (this, other) in [(start, end), (end, start)] {
+        let mut picker = ListedDropdown::default();
+        let step = menu_step(["00:15", "01:15"], Some(0), |_, _, _, _| panic!("disabled picker"));
+        let origin = ListedChoiceOrigin { section: DISPLAY, row: this, title: "time".into(),
+            value: "00:15".into(), options: step.menu.clone().unwrap() };
+        picker.route_row(&ctx, origin, step, true);
+        picker.retire_row(DISPLAY, other);
+        assert!(picker.fresh.is_some());
+        picker.retire_row(DISPLAY, this);
+        assert!(picker.fresh.is_none());
+    }
+}
+
 pub(super) fn draw_choice(
     bp: &mut BigPicture, f: &Frame, child: &Ui, mut y: f32,
     appearance: ChoicePresentation<'_>, entry: ChoiceEntry,
@@ -2670,6 +2757,47 @@ pub(super) fn draw_choice(
     let q = child.painter();
     let mut picked_step = None;
     use W21BodyActivation as Activation;
+    if steam_skin && steam_launcher && section == DISPLAY
+        && matches!(key.as_str(), "disp-night-from" | "disp-night-to")
+    {
+        let start = key == "disp-night-from";
+        let pair = night_time_pair(q, pos2(x, y), width, control_scale, field_label_font,
+            &i18n::steam_loc_or("#Settings_Display_AutoEnableBetween", t!("Night Mode Schedule")),
+            &i18n::steam_loc_or("#Settings_Display_AutoEnableBetween_And", t!("To")));
+        let [from, to] = pair.fields;
+        let selector = if start { from } else { to };
+        if start {
+            steam_skin_settings::paint_settings_field_card(q, pair.band, false, control_scale);
+            q.galley(pair.title_at, pair.title, steam_skin_settings::COLOR_SETTING_LABEL);
+            let gap = Rect::from_min_max(from.right_top(), to.left_bottom());
+            q.with_clip_rect(gap.intersect(q.clip_rect())).galley(
+                gap.center() - pair.separator.size() * 0.5, pair.separator, steam_skin_settings::COLOR_SETTING_LABEL);
+        } else {
+            y = pair.band.bottom() + row_gap;
+        }
+        // Disabling the schedule or entering HDR must retire an already
+        // open picker, without registering a hit, focus stop or step action.
+        if (at_start && at_end) || step.menu.is_none() {
+            bp.settings.listed_dropdown.retire_row(section, Id::unique(("bp-set-row", section, key.as_str())));
+            paint_settings_dropdown_box_impl(q, selector, &value, false, pair.unit, false, None, true);
+            return (y, None);
+        }
+        let target = selector.expand2(vec2(0.0,
+            (paint::MIN_HIT_TARGET_PX - selector.height()).max(0.0) * 0.5)).intersect(pair.band);
+        let (id, hit, _) = register_row(bp, &key, target);
+        // Left from the end time should move spatially to the start. Neither
+        // selector belongs to choice_ids, so directions never edit the hours.
+        if !start { bp.settings.choice_can_step_left.insert(id); }
+        paint_settings_dropdown_box(q, selector, &value, hit.focused, pair.unit);
+        let activation = body_input.activate(child, id, &hit, target, Some(selector));
+        let was_open = settings_dropdown_open(bp);
+        route_listed_setting_row(bp, child.ctx(), id, &label, &value,
+            selector.intersects(row_clip), activation != Activation::None, step);
+        if !was_open && settings_dropdown_open(bp) {
+            body_input.confirm(child.ctx(), activation);
+        }
+        return (y, None);
+    }
     // Steam launcher recording mode is a single mutually exclusive radio group,
     // not a dropdown plus a second set of choices. Preserve real option tokens.
     if steam_skin && section == GAME_RECORDING && key == "rec-mode"
@@ -2870,8 +2998,6 @@ pub(super) fn draw_choice(
     let position_row = steam_skin && key == osk_position_dropdown::ROW_KEY && osk_position_dropdown_root(bp);
     let theme_row = steam_skin && key == osk_position_dropdown::THEME_ROW_KEY && osk_position_dropdown_root(bp);
     let listed_row = steam_skin && step.menu.is_some() && listed_dropdown_root(bp);
-    let disabled_night_time = steam_launcher && section == DISPLAY && at_start && at_end
-        && matches!(key.as_str(), "disp-night-from" | "disp-night-to");
     let unavailable_mode = section==DISPLAY && (matches!(key.as_str(),"disp-resolution" | "disp-dock-mode" | "disp-refresh-rate")
         || key.starts_with("disp-rotation-")) && at_start && at_end && step.menu.is_none();
     let audio_route = steam_launcher && listed_row && audio_route_selector_key(section,&key);
@@ -2978,13 +3104,13 @@ pub(super) fn draw_choice(
         } else {
             settings_dropdown_box(shown, layout.paint_scale, cols)
         };
-        if disabled_night_time || unavailable_mode {
+        if unavailable_mode {
             let mut faded = q.clone();
             faded.multiply_opacity(0.45);
             paint_settings_dropdown_box(&faded, selector, &value, false, layout.paint_scale);
         } else if audio_route {
             paint_settings_dropdown_box_impl(q,selector,&value,hit.focused,layout.paint_scale,true,
-                hit.focused.then_some(audio_full.as_deref()).flatten());
+                hit.focused.then_some(audio_full.as_deref()).flatten(),false);
         } else {
             paint_settings_dropdown_box(q, selector, &value, hit.focused, layout.paint_scale);
         }
@@ -3017,7 +3143,7 @@ pub(super) fn draw_choice(
             // Pending/readback-invalid can arrive on a second pass of this same
             // frame. Retire the exact old source before it can consume A/touch.
             bp.settings.listed_dropdown.retire_row(section, id);
-        } else if listed_row && !disabled_night_time {
+        } else if listed_row {
             // Keep refreshing the already-open picker on its existing
             // origin; the new geometry gate controls opening only.
             route_listed_setting_row(bp, child.ctx(), id, &label, &value, visible, activated, step);

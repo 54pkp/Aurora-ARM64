@@ -96,6 +96,17 @@ pub const VIBRANCY_MIN: f32 = 0.5;
 pub const VIBRANCY_MAX: f32 = 2.0;
 /// Neutral vibrancy multiplier (identity).
 pub const VIBRANCY_DEFAULT: f32 = 1.0;
+const BOOSTED_VIBRANCY: f32 = 1.15;
+const SRGB_VIBRANCY: f32 = 0.85;
+
+/// Equal spacing keeps the painted fraction and a pointer pick inverses.
+/// Both built-in presets lie between the former 0.10 steps.
+pub(crate) const DISPLAY_VIBRANCY_STEPS: [f32; 31] = [
+    0.50, 0.55, 0.60, 0.65, 0.70, 0.75, 0.80, SRGB_VIBRANCY, 0.90, 0.95,
+    1.00, 1.05, 1.10, BOOSTED_VIBRANCY, 1.20, 1.25, 1.30, 1.35, 1.40, 1.45,
+    1.50, 1.55, 1.60, 1.65, 1.70, 1.75, 1.80, 1.85, 1.90, 1.95, 2.00,
+];
+
 
 /// Minimum allowed color temperature in Kelvin (warm / Night Mode target).
 pub const TEMPERATURE_MIN_K: u32 = 2700;
@@ -219,8 +230,8 @@ impl ColorPreset {
     pub(crate) const fn default_params(self) -> Option<(f32, u32)> {
         match self {
             Self::Native => Some((VIBRANCY_DEFAULT, TEMPERATURE_DEFAULT_K)),
-            Self::Srgb => Some((0.85, TEMPERATURE_DEFAULT_K)),
-            Self::Boosted => Some((1.25, TEMPERATURE_DEFAULT_K)),
+            Self::Srgb => Some((SRGB_VIBRANCY, TEMPERATURE_DEFAULT_K)),
+            Self::Boosted => Some((BOOSTED_VIBRANCY, TEMPERATURE_DEFAULT_K)),
             Self::Custom => None,
         }
     }
@@ -280,6 +291,26 @@ impl DisplayColorSettings {
         }
     }
 
+    /// Built-in gamut profiles ignore the stored vibrancy multiplier. Older
+    /// Boosted receipts carry 1.25, but the profile has always used 1.15.
+    /// Keep the original receipt intact for conflict checks and night-only edits.
+    pub(crate) fn for_controls(self) -> Self {
+        let mut shown = self.sanitized();
+        shown.vibrancy = match self.preset {
+            ColorPreset::Boosted => BOOSTED_VIBRANCY,
+            ColorPreset::Srgb => SRGB_VIBRANCY,
+            ColorPreset::Native | ColorPreset::Custom => shown.vibrancy,
+        };
+        shown
+    }
+
+    pub(crate) fn vibrancy_index(self) -> usize {
+        let value = self.for_controls().vibrancy;
+        DISPLAY_VIBRANCY_STEPS.iter().enumerate()
+            .min_by(|(_, a), (_, b)| (*a - value).abs().total_cmp(&(*b - value).abs()))
+            .map_or(0, |(idx, _)| idx)
+    }
+
     fn remember_custom(&mut self) {
         self.custom_vibrancy = Some(clamp_vibrancy(self.vibrancy));
         self.custom_temperature_k = Some(clamp_temperature_k(self.temperature_k));
@@ -291,12 +322,13 @@ impl DisplayColorSettings {
         if self.preset == ColorPreset::Custom {
             self.remember_custom();
         }
+        let previous = self.for_controls();
         self.preset = preset;
         if let Some((vib, temp)) = preset.default_params() {
             self.vibrancy = vib;
             self.temperature_k = temp;
         } else {
-            self.vibrancy = clamp_vibrancy(self.custom_vibrancy.unwrap_or(self.vibrancy));
+            self.vibrancy = clamp_vibrancy(self.custom_vibrancy.unwrap_or(previous.vibrancy));
             self.temperature_k = clamp_temperature_k(self.custom_temperature_k.unwrap_or(self.temperature_k));
             self.remember_custom();
         }
@@ -714,7 +746,7 @@ pub fn compute_ctm_3x3(params: &DisplayColorParams) -> [[f32; 3]; 3] {
     let profile_m = match p.color_profile {
         ColorGamutProfile::Native => IDENTITY_CTM,
         ColorGamutProfile::Srgb => SRGB_CLAMP_CTM,
-        ColorGamutProfile::Boosted => saturation_matrix(1.15),
+        ColorGamutProfile::Boosted => saturation_matrix(BOOSTED_VIBRANCY),
     };
 
     let sat_m = saturation_matrix(p.vibrancy);
@@ -820,8 +852,8 @@ pub fn evaluate_color_pipeline_for_scanout(
     let saturation_hint = {
         let profile_sat = match p.color_profile {
             ColorGamutProfile::Native => 1.0,
-            ColorGamutProfile::Srgb => 0.85,
-            ColorGamutProfile::Boosted => 1.15,
+            ColorGamutProfile::Srgb => SRGB_VIBRANCY,
+            ColorGamutProfile::Boosted => BOOSTED_VIBRANCY,
         };
         (p.vibrancy * profile_sat).clamp(0.4, 2.0)
     };
@@ -2063,6 +2095,26 @@ mod tests {
     }
 
     #[test]
+    fn w52_legacy_boosted_uses_the_existing_profile_once_before_and_after_a_temp_edit() {
+        let mut engine = DisplayColorEngine::default();
+        engine.settings = serde_json::from_str(
+            r#"{"preset":"boosted","vibrancy":1.25,"temperature_k":6500}"#,
+        ).unwrap();
+        let params = engine.to_pass_params(false, 0.0);
+        assert_eq!(params.vibrancy, 1.0);
+        assert_eq!(compute_ctm_3x3(&params), saturation_matrix(1.15));
+        assert_eq!(engine.settings.for_controls().vibrancy, 1.15);
+        engine.settings.set_temperature_k(6000);
+        let edited = engine.to_pass_params(false, 0.0);
+        assert_eq!(edited.color_profile, ColorGamutProfile::Native);
+        assert_eq!((edited.vibrancy, edited.temperature_k), (1.15, 6000));
+        engine.hdr_guard = HdrColorGuard::HDR_ACTIVE;
+        assert_eq!(engine.to_pass_params(false, 0.0), DisplayColorParams::default());
+        engine.hdr_guard = HdrColorGuard::SDR;
+        assert_eq!(engine.to_pass_params(false, 0.0), edited);
+    }
+
+    #[test]
     fn color_preset_to_pass_params_avoids_double_scaling() {
         let mut engine = DisplayColorEngine::default();
 
@@ -2080,7 +2132,7 @@ mod tests {
         assert_eq!(srgb_params.vibrancy, VIBRANCY_DEFAULT);
         assert_eq!(compute_ctm_3x3(&srgb_params), SRGB_CLAMP_CTM);
 
-        // Boosted preset -> ColorGamutProfile::Boosted with neutral 1.0 vibrancy (no 1.25 double-scaling).
+        // Boosted preset -> ColorGamutProfile::Boosted with neutral 1.0 vibrancy (no 1.15 double-scaling).
         engine.settings.apply_preset(ColorPreset::Boosted);
         assert_eq!(engine.settings.preset, ColorPreset::Boosted);
         let boosted_params = engine.to_pass_params(false, 0.0);
