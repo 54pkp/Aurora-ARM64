@@ -1000,42 +1000,11 @@ impl HostHudSensorSample {
 
 static HOST_HUD_SENSORS: Mutex<Option<HostHudSensorSample>> = Mutex::new(None);
 
-fn single_hud_tachometer<'a>(mut candidates: impl Iterator<Item = Option<&'a str>>) -> Option<u32> {
-    let raw = candidates.next()??;
-    if candidates.next().is_some() { return None; }
-    raw.trim().parse().ok().filter(|rpm| *rpm <= 100_000)
-}
-
-#[cfg(not(test))]
-fn read_hud_tachometer(line: impl Fn(&str) -> Option<String>) -> Option<u32> {
-    // Use only the observed hwmon tachometer ABI. The Power settings probe
-    // also inspects charge-limit configuration, which the HUD must not query.
-    let mut source = None;
-    for (index, entry) in std::fs::read_dir("/sys/class/hwmon").ok()?.take(65).enumerate() {
-        if index == 64 { return None; }
-        let entry = entry.ok()?;
-        let name = entry.file_name();
-        if !name.to_str().and_then(|s| s.strip_prefix("hwmon")).is_some_and(ascii_digits) {
-            continue;
-        }
-        let dir = entry.path().canonicalize().ok()?;
-        if !dir.starts_with("/sys/devices") { return None; }
-        for (index, channel) in std::fs::read_dir(&dir).ok()?.take(129).enumerate() {
-            if index == 128 { return None; }
-            let channel = channel.ok()?;
-            let name = channel.file_name();
-            let is_tachometer = name.to_str().and_then(|s| s.strip_prefix("fan"))
-                .and_then(|s| s.strip_suffix("_input"))
-                .filter(|n| ascii_digits(n)).and_then(|n| n.parse::<u16>().ok())
-                .is_some_and(|n| n > 0);
-            if is_tachometer && source.replace(channel.path()).is_some() {
-                return None;
-            }
-        }
+fn single_hud_tachometer(samples: &[u32], candidates: usize, complete: bool) -> Option<u32> {
+    match (samples, candidates, complete) {
+        ([rpm], 1, true) => Some(*rpm),
+        _ => None,
     }
-    let source = source?;
-    let raw = line(source.to_str()?);
-    single_hud_tachometer(std::iter::once(raw.as_deref()))
 }
 
 #[derive(Clone, Copy)]
@@ -1375,8 +1344,9 @@ fn update_host_load() {
     // Reuse the bounded read-only tachometer source in this existing physical
     // worker. An unsuccessful/ambiguous read replaces the old receipt too.
     let stamp = HostReadStamp::begin();
+    let fan = super::hardware_info::fan_sensor_readback();
     let readout = HudSensorReadout {
-        fan_rpm: read_hud_tachometer(line),
+        fan_rpm: single_hud_tachometer(&fan.rpms, fan.candidates, fan.complete),
         gpu_clock_hz: super::armada_power::measured_hud_gpu_clock_hz(),
     };
     let mut cached = HOST_HUD_SENSORS.lock().unwrap_or_else(|error| error.into_inner());
