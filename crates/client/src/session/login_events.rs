@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
 
 type RoomHistoryKey = (model::GroupChatId, model::ChatRoomId, Option<(u32, u32)>);
+type HistoryVisit = (model::GroupChatId, model::ChatRoomId, u64, u64);
 type MessageOrder = (u64, u32);
 type HistorySpan = (MessageOrder, MessageOrder);
 
@@ -20,6 +21,7 @@ struct CursorTurns {
 #[derive(Default)]
 struct HistoryTurns {
     owner_epoch: Option<(model::SteamId, u64)>,
+    visit: Option<HistoryVisit>,
     cursors: HashMap<RoomHistoryKey, CursorTurns>,
 }
 
@@ -125,14 +127,40 @@ impl LoginEvents {
         Self { live, history: Default::default(), events, chat }
     }
 
-    pub(super) fn group_history(
+    #[cfg(test)]
+    fn group_history(
         &self, owner: model::SteamId, epoch: u64, group: model::GroupChatId,
         room: model::ChatRoomId, before: Option<(u32, u32)>, order: u64,
     ) -> Option<Sink> {
+        self.group_history_turn(owner, epoch, group, room, before, order, None)
+    }
+
+    pub(super) fn scoped_group_history(
+        &self, owner: model::SteamId, epoch: u64, group: model::GroupChatId,
+        room: model::ChatRoomId, before: Option<(u32, u32)>, order: u64, visit: HistoryVisit,
+    ) -> Option<Sink> {
+        self.group_history_turn(owner, epoch, group, room, before, order, Some(visit))
+    }
+
+    fn group_history_turn(
+        &self, owner: model::SteamId, epoch: u64, group: model::GroupChatId,
+        room: model::ChatRoomId, before: Option<(u32, u32)>, order: u64, visit: Option<HistoryVisit>,
+    ) -> Option<Sink> {
         let scope = (owner, epoch);
         let key = (group, room, before);
-        if !self.history.lock().ok()?.issue(scope, key, order) {
-            return None;
+        {
+            let mut turns = self.history.lock().ok()?;
+            if turns.owner_epoch.is_some_and(|old| old != scope)
+                || visit.is_some_and(|(g, r, member, view)| (g, r) != (group, room) || member == 0 || view == 0) {
+                return None;
+            }
+            if turns.visit != visit {
+                // Old intervals/frontiers belong to that visit too. Do not let
+                // them suppress a valid disjoint/overlapping new-member page.
+                turns.cursors.clear();
+                turns.visit = visit;
+            }
+            if !turns.issue(scope, key, order) { return None; }
         }
         let history = self.history.clone();
         let sink = self.chat.clone();
@@ -153,7 +181,7 @@ impl LoginEvents {
             // Retry pending does not starve the original. After a newer reply
             // landed, admit only an older reply provably outside its coverage.
             // Older-page cursors are independent of recent refreshes.
-            if turns.deliver(scope, key, order, span) {
+            if turns.visit == visit && turns.deliver(scope, key, order, span) {
                 // Synchronous scoped enqueue under both gates; no await/I/O.
                 sink(event);
             }
@@ -372,6 +400,23 @@ mod tests {
         assert!(turns.deliver(scope, key, 2, span(26, 27)));
         assert!(!turns.deliver(scope, key, 1, None));
         assert!(!turns.deliver(scope, key, 3, span(10, 25)));
+    }
+
+    #[test]
+    fn w52_old_page_sink_cannot_consume_a_same_id_new_visit() {
+        let (output, rx) = recorder();
+        let transport = LoginEvents::new(&output);
+        let page = |more| Event::GroupHistory { group_id: 8, chat_id: 9, prepend: false, more, messages: vec![] };
+        let first = (8, 9, 2, 3);
+        let second = (8, 9, 5, 7);
+        let old = transport.scoped_group_history(11, 1, 8, 9, None, 4, first).unwrap();
+        let valid = transport.scoped_group_history(11, 1, 8, 9, None, 8, second).unwrap();
+        assert!(transport.scoped_group_history(12, 1, 8, 9, None, 9, first).is_none());
+        assert!(transport.scoped_group_history(11, 1, 8, 10, None, 9, second).is_none());
+        old(page(false));
+        assert!(rx.try_recv().is_err());
+        valid(page(true));
+        assert!(matches!(rx.try_recv(), Ok(Event::GroupHistory { more: true, .. })));
     }
 
     #[test]

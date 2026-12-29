@@ -23,6 +23,10 @@ pub struct ActiveGroups {
 struct GroupSubscriptions {
     interested: BTreeSet<GroupChatId>,
     voice_rooms: BTreeMap<GroupChatId, BTreeMap<ChatRoomId, u64>>,
+    history: BTreeMap<GroupChatId, TextHistoryRooms>,
+    history_barrier: BTreeMap<GroupChatId, u64>,
+    history_view: Option<(GroupChatId, ChatRoomId, u64)>,
+    history_view_order: u64,
     // Authenticated membership identity is distinct from a reused room ID.
     members: BTreeMap<GroupChatId, MemberEpoch>,
     revision: u64,
@@ -51,7 +55,119 @@ impl From<&ChatGroup> for MemberEpoch {
     }
 }
 
+// Never use a voice lease or an invitation/preview as text-history authority.
+// The join and room floors share the original pre-enqueue community clock.
+#[derive(Clone, PartialEq, Eq)]
+struct HistoryIdentity {
+    joined: u32,
+    rank: i32,
+    roles: BTreeSet<u64>,
+    default_role: u64,
+    grants: Vec<(u64, bool)>,
+}
+
+impl HistoryIdentity {
+    fn new(g: &ChatGroup) -> Self {
+        let mut grants: Vec<_> = g.role_actions.iter().map(|a| (a.role_id, a.can_view_history)).collect();
+        grants.sort_unstable();
+        Self { joined: g.time_joined, rank: g.my_rank, roles: g.my_role_ids.iter().copied().collect(),
+            default_role: g.default_role_id, grants }
+    }
+    fn header(&mut self, update: &ChatGroup) {
+        // Header-only updates carry no authenticated role assignment. Preserve
+        // the signed assignment, never substitute an invited/preview actor.
+        if update.default_role_id != 0 { self.default_role = update.default_role_id; }
+        if !update.role_actions.is_empty() {
+            self.grants = update.role_actions.iter().map(|a| (a.role_id, a.can_view_history)).collect();
+            self.grants.sort_unstable();
+        }
+    }
+    fn allows(&self) -> bool {
+        if self.joined == 0 || !matches!(self.rank, 20 | 30 | 40 | 50) { return false; }
+        if self.rank == 50 { return true; }
+        !self.grants.windows(2).any(|w| w[0].0 == w[1].0) && self.grants.iter().any(|(role, can)|
+            *role != 0 && *can && (self.roles.contains(role) || (self.roles.is_empty() && *role == self.default_role)))
+    }
+}
+
+pub(crate) fn confirmed_room_history(group: &ChatGroup, room: ChatRoomId) -> bool {
+    exact_room(group, room, false) && HistoryIdentity::new(group).allows()
+}
+
+pub(crate) fn readable_text_rooms(group: &ChatGroup) -> BTreeSet<ChatRoomId> {
+    if !HistoryIdentity::new(group).allows() { return BTreeSet::new(); }
+    unique_text_rooms(&group.rooms)
+}
+
+pub(crate) fn unique_text_rooms(rooms: &[ChatRoomChannel]) -> BTreeSet<ChatRoomId> {
+    let mut seen = BTreeSet::new();
+    let mut keep = BTreeSet::new();
+    for r in rooms {
+        if !seen.insert(r.id) { keep.remove(&r.id); }
+        else if r.id != 0 && !r.voice_allowed { keep.insert(r.id); }
+    }
+    keep
+}
+
+#[derive(Clone)]
+struct TextHistoryRooms {
+    detail_order: u64,
+    member: HistoryIdentity,
+    rooms: BTreeMap<ChatRoomId, u64>,
+}
+
+impl TextHistoryRooms {
+    fn replace(&mut self, rooms: &[ChatRoomChannel]) {
+        let old = std::mem::take(&mut self.rooms);
+        let mut seen = BTreeSet::new();
+        let floor = crate::session::community_order();
+        for room in rooms {
+            if !seen.insert(room.id) { self.rooms.remove(&room.id); continue; }
+            if room.id != 0 && !room.voice_allowed {
+                self.rooms.insert(room.id, old.get(&room.id).copied().unwrap_or(floor));
+            }
+        }
+    }
+    fn policy_changed(&mut self, member: HistoryIdentity) {
+        if member != self.member {
+            self.member = member;
+            let floor = crate::session::community_order();
+            self.rooms.values_mut().for_each(|v| *v = floor);
+        }
+    }
+}
+
+pub(crate) struct HistoryRead {
+    active: ActiveGroups,
+    group: GroupChatId,
+    room: ChatRoomId,
+    membership: u64,
+    view: u64,
+}
+
+impl HistoryRead {
+    pub(crate) fn turn(&self) -> (GroupChatId, ChatRoomId, u64, u64) {
+        (self.group, self.room, self.membership, self.view)
+    }
+
+    // No await or transport I/O under the roster lock. Removal, policy and
+    // view changes serialize against the synchronous page enqueue.
+    fn with_current(&self, f: impl FnOnce()) -> bool {
+        let Ok(state) = self.active.state.lock() else { return false };
+        if state.history_generation(self.group, self.room) != Some(self.membership)
+            || state.history_view != Some((self.group, self.room, self.view)) { return false; }
+        f();
+        true
+    }
+}
+
 impl GroupSubscriptions {
+    fn history_generation(&self, group: GroupChatId, room: ChatRoomId) -> Option<u64> {
+        let current = self.history.get(&group)?;
+        if self.retired || !current.member.allows() { return None; }
+        current.rooms.get(&room).copied()
+    }
+
     fn lease(&self, group: GroupChatId, room: ChatRoomId) -> Option<u64> {
         if self.retired { return None; }
         self.voice_rooms.get(&group)?.get(&room).copied()
@@ -74,7 +190,35 @@ impl Default for ActiveGroups {
     }
 }
 
+type HistoryViews = BTreeMap<(SteamId, u64), std::sync::Weak<Mutex<GroupSubscriptions>>>;
+
+fn history_views() -> &'static Mutex<HistoryViews> {
+    static VIEWS: std::sync::OnceLock<Mutex<HistoryViews>> = std::sync::OnceLock::new();
+    VIEWS.get_or_init(Default::default)
+}
+
+// The GUI receives owner+launch_epoch from its existing connection event.
+// This weak, transport-specific link can only retire an outstanding visit.
+// Never grant membership, expose rows, start a query, or bind by account alone.
+pub fn observe_history_navigation(owner: SteamId, epoch: u64, room: Option<(GroupChatId, ChatRoomId)>, revisit: bool) {
+    if owner == 0 || epoch == 0 { return; }
+    let state = history_views().lock().ok().and_then(|views| views.get(&(owner, epoch))?.upgrade());
+    let Some(state) = state else { return };
+    let Ok(mut s) = state.lock() else { return };
+    if s.retired || !revisit && s.history_view.map(|(g, r, _)| (g, r)) == room { return; }
+    let order = crate::session::community_order();
+    s.history_view_order = order;
+    s.history_view = room.filter(|(g, r)| *g != 0 && *r != 0).map(|(g, r)| (g, r, order));
+}
+
 impl ActiveGroups {
+    pub(crate) fn bind_history_view(&self, owner: SteamId, epoch: u64) {
+        if owner == 0 || epoch == 0 { return; }
+        if let Ok(mut views) = history_views().lock() {
+            views.retain(|_, old| old.strong_count() != 0);
+            views.insert((owner, epoch), Arc::downgrade(&self.state));
+        }
+    }
     pub(crate) fn observe_friends(&self, friends: &std::collections::HashMap<SteamId, model::Relationship>, complete: bool) {
         let mut s = self.state.lock().unwrap();
         if !s.retired && (complete || s.group_friends.is_some()) {
@@ -90,6 +234,68 @@ impl ActiveGroups {
             && (invitees.is_empty() || s.group_friends.as_ref().is_some_and(|f| invitees.iter().all(|id| f.contains(id))))
             && control.mark_write()
     }
+    pub(crate) fn history_request(&self, group: GroupChatId, room: ChatRoomId, order: u64) -> Option<HistoryRead> {
+        let mut s = self.state.lock().ok()?;
+        if s.retired || order == 0 || order <= s.history_view_order { return None; }
+        let membership = s.history_generation(group, room);
+        if membership.is_some_and(|born| order <= born) { return None; }
+        s.history_view_order = order;
+        if !s.history_view.is_some_and(|(g, r, _)| (g, r) == (group, room)) {
+            s.history_view = Some((group, room, order));
+        }
+        let membership = membership?;
+        let (_, _, view) = s.history_view?;
+        Some(HistoryRead { active: self.clone(), group, room, membership, view })
+    }
+    // A different group or a direct history selection can precede its first page.
+    pub(crate) fn history_left(&self, group: Option<GroupChatId>, order: u64) {
+        let mut s = self.state.lock().unwrap();
+        if order > s.history_view_order && s.history_view.is_some_and(|(g, _, _)| Some(g) != group) {
+            s.history_view_order = order;
+            s.history_view = None;
+        }
+    }
+
+    fn header_updated(&self, group: &ChatGroup) {
+        let mut s = self.state.lock().unwrap();
+        s.revision += 1;
+        if let Some(h) = s.history.get_mut(&group.id) {
+            let mut identity = h.member.clone();
+            identity.header(group);
+            h.policy_changed(identity);
+        }
+    }
+
+    fn retire_text_history(&self, group: GroupChatId) {
+        let mut s = self.state.lock().unwrap();
+        let revision = s.revision;
+        s.history_barrier.insert(group, revision);
+        s.history.remove(&group);
+    }
+
+    // A subscribed preview or a partial detail row may narrow an existing
+    // membership, but never creates one. Serialize detail with the UI event.
+    fn publish_details(&self, revision: u64, order: u64, me: SteamId, updates: Vec<ChatGroup>, sink: &Sink) -> bool {
+        let mut s = self.state.lock().unwrap();
+        if s.retired || s.revision != revision { return false; }
+        for group in updates {
+            if let Some(h) = s.history.get_mut(&group.id) {
+                if order <= h.detail_order { continue; }
+                h.detail_order = order;
+                let mut identity = h.member.clone();
+                identity.header(&group);
+                if let Some(mine) = group.members.iter().find(|m| m.steam_id == me) {
+                    identity.rank = mine.rank;
+                    identity.roles = mine.role_ids.iter().copied().collect();
+                }
+                h.policy_changed(identity);
+                h.replace(&group.rooms);
+            }
+            sink(Event::ChatGroupUpdated(group));
+        }
+        true
+    }
+
     /// Opening or previewing any group is not proof of membership.
     pub(crate) fn allows_voice(&self, group: GroupChatId, room: ChatRoomId) -> bool {
         self.voice_room_lease(group, room).is_some()
@@ -141,10 +347,17 @@ impl ActiveGroups {
         if state.retired { return; }
         state.retired = true;
         state.interested.clear();
+        state.history.clear();
+        state.history_barrier.clear();
         state.members.clear();
         state.voice_rooms.clear();
         state.group_friends = None;
         state.changed(&self.changed);
+        drop(state);
+        let here = Arc::downgrade(&self.state);
+        if let Ok(mut views) = history_views().lock() {
+            views.retain(|_, entry| !entry.ptr_eq(&here) && entry.strong_count() != 0);
+        }
     }
 
     // Enqueue while holding the same lock that retires membership. A
@@ -169,6 +382,7 @@ impl ActiveGroups {
         // Invalidate in-flight membership reads even if the group is new.
         state.revision += 1;
         let revision = state.revision;
+        if let Some(h) = state.history.get_mut(&group) { h.replace(rooms); }
         if let Some(existing) = state.voice_rooms.get_mut(&group) {
             *existing = voice_room_leases(rooms, Some(existing), revision);
             state.changed(&self.changed);
@@ -178,6 +392,7 @@ impl ActiveGroups {
     fn remove_voice_room(&self, group: GroupChatId, room: ChatRoomId) {
         let mut state = self.state.lock().unwrap();
         state.revision += 1;
+        if let Some(h) = state.history.get_mut(&group) { h.rooms.remove(&room); }
         if let Some(existing) = state.voice_rooms.get_mut(&group)
             && existing.remove(&room).is_some()
         {
@@ -188,6 +403,7 @@ impl ActiveGroups {
     fn clear_voice_rooms(&self) {
         let mut state = self.state.lock().unwrap();
         state.revision += 1;
+        state.history.clear();
         state.voice_rooms.clear();
         state.members.clear();
         state.changed(&self.changed);
@@ -220,7 +436,12 @@ fn active_snapshot(active: &ActiveGroups, extra: Option<GroupChatId>) -> Option<
     Some((guard.revision, guard.interested.iter().copied().collect()))
 }
 
+#[cfg(test)]
 fn replace_active(active: &ActiveGroups, revision: u64, groups: &[ChatGroup]) -> bool {
+    install_roster(active, revision, groups, &groups.iter().map(|g| g.id).collect())
+}
+
+fn install_roster(active: &ActiveGroups, revision: u64, groups: &[ChatGroup], history_ids: &BTreeSet<GroupChatId>) -> bool {
     let mut guard = active.state.lock().unwrap();
     if guard.retired || revision != guard.revision {
         return false;
@@ -228,12 +449,23 @@ fn replace_active(active: &ActiveGroups, revision: u64, groups: &[ChatGroup]) ->
     guard.interested = groups.iter().map(|g| g.id).filter(|id| *id != 0).collect();
     let old = std::mem::take(&mut guard.voice_rooms);
     let members = std::mem::take(&mut guard.members);
+    let mut histories = std::mem::take(&mut guard.history);
+    guard.history_barrier.retain(|_, floor| revision <= *floor);
     let mut seen = BTreeSet::new();
     for group in groups.iter().filter(|group| group.id != 0) {
         if !seen.insert(group.id) {
             guard.members.remove(&group.id);
+            guard.history.remove(&group.id);
             guard.voice_rooms.remove(&group.id);
             continue;
+        }
+        if history_ids.contains(&group.id) && !guard.history_barrier.contains_key(&group.id) && group.time_joined != 0 {
+            let identity = HistoryIdentity::new(group);
+            let mut entry = histories.remove(&group.id).unwrap_or_else(|| TextHistoryRooms {
+                member: identity.clone(), rooms: BTreeMap::new(), detail_order: 0 });
+            entry.policy_changed(identity);
+            entry.replace(&group.rooms);
+            guard.history.insert(group.id, entry);
         }
         let key = MemberEpoch::from(group);
         let previous = if members.get(&group.id) == Some(&key) { old.get(&group.id) } else { None };
@@ -248,6 +480,7 @@ fn remove_active(active: &ActiveGroups, id: GroupChatId) {
     let mut guard = active.state.lock().unwrap();
     guard.revision += 1;
     guard.interested.remove(&id);
+    guard.history.remove(&id);
     guard.voice_rooms.remove(&id);
     guard.members.remove(&id);
     guard.changed(&active.changed);
@@ -620,11 +853,15 @@ pub fn load_my_groups(conn: Connection, me: SteamId, active: ActiveGroups, sink:
         match r {
             Ok(r) => {
                 let mut groups = Vec::with_capacity(r.chat_room_groups.len());
+                let mut history_ids = BTreeSet::new();
                 let mut need_personas = HashSet::new();
                 for pair in &r.chat_room_groups {
                     let Some(summary) = &pair.group_summary else { continue };
                     if summary.disabled() || summary.chat_group_id() == 0 { continue; }
                     let g = group_from_summary(summary, pair.user_chat_group_state.as_ref());
+                    if pair.user_chat_group_state.as_ref().is_some_and(|u| u.chat_group_id() == g.id && u.time_joined() != 0) {
+                        history_ids.insert(g.id);
+                    }
                     need_personas.extend(g.top_members.iter().copied());
                     for ch in &g.rooms {
                         if ch.accountid_last_message != 0 {
@@ -634,7 +871,7 @@ pub fn load_my_groups(conn: Connection, me: SteamId, active: ActiveGroups, sink:
                     groups.push(g);
                 }
                 let ids: Vec<u64> = groups.iter().map(|g| g.id).collect();
-                if !group_transport_current(&conn, me) || !replace_active(&active, revision, &groups)
+                if !group_transport_current(&conn, me) || !install_roster(&active, revision, &groups, &history_ids)
                     || !active.publish_snapshot(revision, || sink(Event::ChatGroups(groups)))
                 {
                     return; // A newer membership read or a live revocation superseded this.
@@ -657,6 +894,7 @@ async fn activate_groups(
     if !group_transport_current(&conn, me) || !active.publish_snapshot(revision, || {}) {
         return;
     }
+    let detail_order = crate::session::community_order();
     let subscribed: BTreeSet<_> = all_ids.iter().copied().collect();
     let requested: BTreeSet<_> = data_ids.iter().copied().collect();
     let req = CChatRoomSetSessionActiveChatRoomGroupsRequest {
@@ -681,9 +919,7 @@ async fn activate_groups(
                 need_personas.extend(g.members.iter().map(|m| m.steam_id));
                 updates.push(g);
             }
-            if !group_transport_current(&conn, me) || !active.publish_snapshot(revision, || {
-                for group in updates { sink(Event::ChatGroupUpdated(group)); }
-            }) {
+            if !group_transport_current(&conn, me) || !active.publish_details(revision, detail_order, me, updates, &sink) {
                 return;
             }
             for gid in resp.virtualize_members_chat_group_ids.iter().filter(|gid| subscribed.contains(*gid)) {
@@ -713,9 +949,10 @@ pub fn load_group_state(conn: Connection, me: SteamId, group_id: GroupChatId, ac
     tokio::spawn(activate_groups(conn, me, active, revision, all_active, vec![group_id], sink));
 }
 
-pub fn load_history(conn: Connection, me: SteamId, group_id: GroupChatId, chat_id: ChatRoomId, before: Option<(u32, u32)>, sink: Sink) {
+pub(crate) fn load_history(conn: Connection, me: SteamId, read: HistoryRead, before: Option<(u32, u32)>, sink: Sink) {
+    let (group_id, chat_id) = (read.group, read.room);
     tokio::spawn(async move {
-        if group_id == 0 || chat_id == 0 || !group_transport_current(&conn, me) { return; }
+        if !read.with_current(|| {}) || !group_transport_current(&conn, me) { return; }
         let req = CChatRoomGetMessageHistoryRequest {
             chat_group_id: Some(group_id),
             chat_id: Some(chat_id),
@@ -730,14 +967,14 @@ pub fn load_history(conn: Connection, me: SteamId, group_id: GroupChatId, chat_i
                 let mut messages: Vec<GroupMessage> = r.messages.iter().map(|m| message_from_history(group_id, chat_id, m)).collect();
                 messages.sort_by_key(|m| (m.time, m.ordinal));
                 let senders: Vec<SteamId> = messages.iter().map(|m| m.from).collect();
-                sink(Event::GroupHistory {
+                let delivered = read.with_current(|| sink(Event::GroupHistory {
                     group_id,
                     chat_id,
                     prepend: before.is_some(),
                     more: r.more_available(),
                     messages,
-                });
-                request_personas(&conn, me, senders);
+                }));
+                if delivered { request_personas(&conn, me, senders); }
             }
             Err(e) => tracing::warn!("group chat history: {e}"),
         }
@@ -1483,6 +1720,9 @@ pub fn invite_friend(conn: Connection, group_id: GroupChatId, chat_id: Option<Ch
 }
 
 pub fn leave_group(conn: Connection, active: ActiveGroups, group_id: GroupChatId, sink: Sink) {
+    // A leave in progress is not an invitation to read more pages. A later
+    // authoritative roster can regrant after a rejected leave, on a new floor.
+    active.retire_text_history(group_id);
     tokio::spawn(async move {
         let req = CChatRoomLeaveChatRoomGroupRequest { chat_group_id: Some(group_id) };
         match conn.call::<_, CChatRoomLeaveChatRoomGroupResponse>("ChatRoom.LeaveChatRoomGroup#1", &req).await {
@@ -1827,9 +2067,9 @@ pub fn handle_notification(conn: &Connection, me: SteamId, active: &ActiveGroups
         let n: CChatRoomChatRoomHeaderStateNotification = p.body()?;
         if let Some(h) = &n.header_state {
             // Role-action/header changes invalidate a concurrent group-management read.
-            active.snapshot_revision();
             let mut g = ChatGroup { id: h.chat_group_id(), ..Default::default() };
             apply_header(&mut g, h);
+            active.header_updated(&g);
             sink(Event::GroupHeaderUpdated(g));
         }
     } else if name.starts_with("ChatRoomClient.NotifyChatRoomGroupRoomsChange") {
@@ -1853,6 +2093,9 @@ pub fn handle_notification(conn: &Connection, me: SteamId, active: &ActiveGroups
             remove_active(active, gid);
             sink(Event::ChatGroupRemoved(gid));
         } else if let Some(summary) = &n.group_summary {
+            // This notification is not the signed GetMy roster. Refetch below;
+            // no reply from the superseded policy may publish in that window.
+            active.retire_text_history(gid);
             let g = group_from_summary(summary, n.user_chat_group_state.as_ref());
             let ids = g.top_members.clone();
             sink(Event::ChatGroupUpdated(g));
@@ -1901,6 +2144,75 @@ pub fn handle_notification(conn: &Connection, me: SteamId, active: &ActiveGroups
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn w52_history_binds_queued_and_pending_reads_to_one_text_membership() {
+        let active = super::ActiveGroups::default();
+        let order = crate::session::community_order;
+        let mut g = model::ChatGroup { id: 4, time_joined: 10, my_rank: 20, default_role_id: 7,
+            role_actions: vec![model::ChatRoleActions { role_id: 7, can_chat: true, can_view_history: true, ..Default::default() }],
+            rooms: vec![model::ChatRoomChannel { id: 2, ..Default::default() },
+                model::ChatRoomChannel { id: 3, ..Default::default() },
+                model::ChatRoomChannel { id: 5, voice_allowed: true, ..Default::default() }], ..Default::default() };
+        let register = |g: &model::ChatGroup| {
+            assert!(super::replace_active(&active, active.snapshot_revision(), std::slice::from_ref(g)));
+        };
+        // A preview/unauthenticated roster row cannot establish a text ticket.
+        assert!(super::install_roster(&active, active.snapshot_revision(), &[g.clone()], &Default::default()));
+        assert!(active.history_request(4, 2, order()).is_none());
+        register(&g);
+        assert!(active.history_request(4, 5, order()).is_none()); // voice lease is not a text lease
+        let origin = (17, crate::session::community_order());
+        active.bind_history_view(origin.0, origin.1);
+        super::observe_history_navigation(origin.0, origin.1, Some((4, 2)), false);
+        let recent = active.history_request(4, 2, order()).unwrap();
+        super::observe_history_navigation(origin.0 + 1, origin.1, Some((4, 3)), false);
+        let older = active.history_request(4, 2, order()).unwrap();
+        register(&g); // unchanged authoritative roster preserves both independent cursor requests
+        let mut rows = Vec::new();
+        assert!(older.with_current(|| rows.push(1)));
+        assert!(recent.with_current(|| rows.push(2)));
+        let queued_old = order();
+        super::remove_active(&active, 4);
+        assert!(!older.with_current(|| rows.push(9)));
+        register(&g); // same connection, IDs, join timestamp, roles and cursor (ABA)
+        assert!(active.history_request(4, 2, queued_old).is_none());
+        assert!(!recent.with_current(|| rows.push(9)));
+        let current = active.history_request(4, 2, order()).unwrap();
+        let mut deny = g.clone();
+        deny.role_actions[0].can_view_history = false; // can_chat remains true
+        active.header_updated(&deny);
+        assert!(active.history_request(4, 2, order()).is_none());
+        active.header_updated(&g);
+        assert!(!current.with_current(|| rows.push(9)));
+        let home = active.history_request(4, 2, order()).unwrap();
+        let away = active.history_request(4, 3, order()).unwrap();
+        assert!(!home.with_current(|| rows.push(9)));
+        let back = active.history_request(4, 2, order()).unwrap();
+        assert!(!away.with_current(|| rows.push(9)));
+        assert!(!home.with_current(|| rows.push(9)));
+        assert!(back.with_current(|| rows.push(3)));
+        // Cached GUI visits produce no network request; still retire a pending
+        // callback even if the user returns to the original cached room.
+        super::observe_history_navigation(origin.0, origin.1, Some((4, 3)), false);
+        super::observe_history_navigation(origin.0, origin.1, Some((4, 2)), false);
+        assert!(!back.with_current(|| rows.push(9)));
+        let back = active.history_request(4, 2, order()).unwrap();
+        active.history_left(None, order()); // direct-message navigation
+        assert!(!back.with_current(|| rows.push(9)));
+        let old_room = active.history_request(4, 2, order()).unwrap();
+        let queued_room = order();
+        active.remove_voice_room(4, 2); // confirmed channel deletion
+        active.update_voice_rooms(4, &g.rooms);
+        assert!(active.history_request(4, 2, queued_room).is_none());
+        assert!(!old_room.with_current(|| rows.push(9)));
+        let current = active.history_request(4, 2, order()).unwrap();
+        active.retire(); // owner/transport swap is permanent
+        assert!(!current.with_current(|| rows.push(9)));
+        assert!(active.history_request(4, 2, order()).is_none());
+        assert_eq!(rows, vec![1, 2, 3]);
+        g.rooms.push(g.rooms[0].clone()); // ambiguous duplicate is not an addressable room
+        assert!(!super::confirmed_room_history(&g, 2));
+    }
     use super::*;
 
     #[test]

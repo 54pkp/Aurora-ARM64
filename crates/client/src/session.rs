@@ -2391,7 +2391,7 @@ mod scoped_status_window_tests {
     }
 }
 
-fn community_order() -> u64 {
+pub(crate) fn community_order() -> u64 {
     static ORDER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     ORDER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
@@ -2783,7 +2783,8 @@ impl Queued {
         Self {
             transaction_review: None,
             social_order: crate::chat_delivery::stamp(&command),
-            community_order: community_target(&command).is_some().then(community_order),
+            community_order: (community_target(&command).is_some()
+                || matches!(&command, Command::OpenChatGroup { .. } | Command::LoadHistory { .. })).then(community_order),
             voice_leave: None,
             voice_join: None,
             voice_order: matches!(&command, Command::Voice(_) | Command::VoiceScoped(..) | Command::VoiceSessionScoped(..)
@@ -9876,7 +9877,7 @@ async fn online(
                     current_community_request(order, community_floor, st.live_social(), Some(CommunityTarget::Viewer))) => {
                     request.control.revoke();
                 }
-                Some(ref cmd) if community_stamp.is_some_and(|order|
+                Some(ref cmd) if community_target(cmd).is_some() && community_stamp.is_some_and(|order|
                     !current_community_request(order, community_floor, st.live_social(), community_target(cmd))) => continue,
                 // A success may already have crossed the login boundary
                 // when the picker sends Cancel or another explicit selection.
@@ -11011,15 +11012,19 @@ async fn online(
                 }
                 Some(Command::SendChatAttachment { recipient, attachment }) => st.send_chat_attachment(recipient, attachment, chat_sink),
                 Some(Command::LoadChatGroups) => crate::chat_groups::load_my_groups(st.conn.clone(), st.me, st.active_groups.clone(), chat_sink.clone()),
-                Some(Command::OpenChatGroup { group_id }) => crate::chat_groups::load_group_state(st.conn.clone(), st.me, group_id, st.active_groups.clone(), chat_sink.clone()),
+                Some(Command::OpenChatGroup { group_id }) => {
+                    if let Some(order) = community_stamp { st.active_groups.history_left(Some(group_id), order); }
+                    crate::chat_groups::load_group_state(st.conn.clone(), st.me, group_id, st.active_groups.clone(), chat_sink.clone());
+                }
                 Some(Command::LoadGroupHistory { group_id, chat_id, before }) => {
                     if let Some(order) = community_stamp
                         && current_community_request(order, community_floor, st.live_social(),
                             Some(CommunityTarget::Room(group_id, chat_id)))
-                        && let Some(page) = st.profile_events.group_history(
-                            st.me, st.launch_epoch, group_id, chat_id, before, order)
+                        && let Some(read) = st.active_groups.history_request(group_id, chat_id, order)
+                        && let Some(page) = st.profile_events.scoped_group_history(
+                            st.me, st.launch_epoch, group_id, chat_id, before, order, read.turn())
                     {
-                        crate::chat_groups::load_history(st.conn.clone(), st.me, group_id, chat_id, before, page);
+                        crate::chat_groups::load_history(st.conn.clone(), st.me, read, before, page);
                     }
                 }
                 Some(Command::SendGroupMessage { group_id, chat_id, text }) => {
@@ -11101,7 +11106,10 @@ async fn online(
                     // chat message every client shows.
                     crate::ipc::lobby_invite(&st.conn, app_id, lobby, friend);
                 }
-                Some(Command::LoadHistory { friend }) => st.load_history(friend, chat_sink),
+                Some(Command::LoadHistory { friend }) => {
+                    if let Some(order) = community_stamp { st.active_groups.history_left(None, order); }
+                    st.load_history(friend, chat_sink);
+                }
                 Some(Command::LoadProfile { steam_id }) => st.load_profile(steam_id, chat_sink),
                 Some(Command::AddFriend { steam_id }) => {
                     let _ = conn.send(emsg::CLIENT_ADD_FRIEND, &CMsgClientAddFriend { steamid_to_add: Some(steam_id), ..Default::default() });
@@ -17341,6 +17349,7 @@ impl Online {
         self.active_groups.retire();
         self.active_groups = Default::default();
         if self.live_social() {
+            self.active_groups.bind_history_view(self.me, self.launch_epoch);
             self.voice.bind(self.conn.clone(), self.me, self.active_groups.clone(), sink);
         } else {
             self.voice.retire();
