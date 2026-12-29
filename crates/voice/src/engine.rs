@@ -294,9 +294,20 @@ fn member_output(shared: &Shared, out: &OutputGate, rx: &ReceivePolicy, call: pt
     out.active.as_ref().filter(|a| a.retirement.is_live()).map(|a| a.generation)
 }
 
+// A global version still describes each publication and every output cut.
+// For ingress only, the contiguous interval since this exact membership
+// and personal audio policy began is the narrower proof. Neither a reused
+// SSRC nor a mute/unmute ABA nor an output/transport ABA spans its old epoch.
+#[derive(Clone, Copy)]
+struct ReceiveEpoch {
+    identity_since: u64,
+    policy_since: u64,
+}
+
 struct ReceivePolicy {
     scope: Option<ptt::PadCall>,
     version: u64,
+    receive_epochs: HashMap<u32, ReceiveEpoch>,
     members: Vec<ReceiveMember>,
     output_ready: bool,
     mix: Mixer,
@@ -337,10 +348,21 @@ impl ReceivePolicy {
             o.same_stream(m)))
             .map(|m| m.ssrc).collect();
         self.mix.retain(&retained);
+        let mut epochs = HashMap::with_capacity(next.len());
         for m in &next {
+            let mut epoch = ReceiveEpoch { identity_since: self.version, policy_since: self.version };
+            if let Some(prior) = self.members.iter().find(|old| old.same_stream(m))
+                && let Some(previous) = self.receive_epochs.get(&m.ssrc) {
+                epoch = *previous;
+                if prior.muted != m.muted || (prior.gain == 0.0) != (m.gain == 0.0) {
+                    epoch.policy_since = self.version;
+                }
+            }
+            epochs.insert(m.ssrc, epoch);
             self.mix.set_gain(m.ssrc, m.gain);
             self.mix.set_muted(m.ssrc, m.muted);
         }
+        self.receive_epochs = epochs;
         self.members = next;
         exact
     }
@@ -352,20 +374,32 @@ impl ReceivePolicy {
         } else {
             self.mix.retain(&[]);
             self.members.clear();
+            self.receive_epochs.clear();
             false
+        }
+    }
+
+    fn cut_receive_epoch(&mut self) {
+        // Global discontinuities are deliberately stricter than a single
+        // member edit. No pre-boundary batch is relabeled, even when its
+        // SSRC and all roster fields are identical after recovery.
+        if self.bump_version() {
+            for epoch in self.receive_epochs.values_mut() {
+                *epoch = ReceiveEpoch { identity_since: self.version, policy_since: self.version };
+            }
         }
     }
 
     fn set_deaf(&mut self, deaf: bool) {
         let was_silent = self.mix.silenced();
         self.mix.set_deaf(deaf);
-        if self.mix.silenced() != was_silent { self.bump_version(); }
+        if self.mix.silenced() != was_silent { self.cut_receive_epoch(); }
     }
 
     fn set_master(&mut self, gain: f32) {
         let was_silent = self.mix.silenced();
         self.mix.set_master(gain);
-        if self.mix.silenced() != was_silent { self.bump_version(); }
+        if self.mix.silenced() != was_silent { self.cut_receive_epoch(); }
     }
 
     // Called while holding the confirmed output gate, in the same lock order
@@ -374,43 +408,55 @@ impl ReceivePolicy {
     fn activate_output(&mut self) {
         self.mix.clear_received_audio();
         self.output_ready = true;
-        self.bump_version();
+        self.cut_receive_epoch();
     }
 
     fn set_output_ready(&mut self, ready: bool) {
         if self.output_ready != ready {
             self.mix.clear_received_audio();
             self.output_ready = ready;
-            self.bump_version();
+            self.cut_receive_epoch();
         }
     }
 
     // One bounded transport step may return Lost, Back and Audio together.
     // No Audio in such a batch is provably post-recovery. Retire known
-    // sequence numbers only under that exact roster; never relabel a reused
-    // SSRC from a stale version. Future steps use a new receive version.
+    // sequence numbers only under each exact continuous identity; never
+    // relabel a reused SSRC from a stale version. All future steps must use
+    // the new global receive boundary.
     fn discard_boundary_batch(&mut self, version: u64, events: &[LinkEvent]) {
         self.mix.clear_received_audio();
-        if self.version == version {
-            for event in events {
-                if let LinkEvent::Audio { ssrc, seq, payload } = event
-                    && self.members.iter().any(|m| m.ssrc == *ssrc) {
-                    self.mix.discard_received_packet(*ssrc, *seq, payload);
-                }
+        for event in events {
+            if let LinkEvent::Audio { ssrc, seq, payload } = event
+                && self.identity_epoch(version, *ssrc).is_some() {
+                self.mix.discard_received_packet(*ssrc, *seq, payload);
             }
         }
-        self.bump_version();
+        self.cut_receive_epoch();
+    }
+
+    fn identity_epoch(&self, version: u64, ssrc: u32) -> Option<ReceiveEpoch> {
+        let epoch = *self.receive_epochs.get(&ssrc)?;
+        (version >= epoch.identity_since && version <= self.version
+            && self.members.iter().any(|m| m.ssrc == ssrc)).then_some(epoch)
     }
 
     fn admits(&self, version: u64, ssrc: u32) -> bool {
-        self.version == version && self.members.iter().any(|m| m.ssrc == ssrc && !m.muted && m.gain > 0.0)
+        self.identity_epoch(version, ssrc).is_some_and(|epoch| version >= epoch.policy_since)
+            && self.members.iter().any(|m| m.ssrc == ssrc && !m.muted && m.gain > 0.0)
     }
 
     fn receive(&mut self, version: u64, ssrc: u32, seq: u64, payload: &[u8]) -> bool {
-        // Reject an old version or unknown identity before even recording a
-        // floor. For a current muted/zero member, Mixer::push keeps just the
-        // sequence floor; it cannot queue/decode speech while inaudible.
-        if self.version != version || !self.members.iter().any(|m| m.ssrc == ssrc) {
+        // A step predating *this* incarnation or a global boundary must
+        // not even move the replacement stream's floor. Unchanged peers
+        // are still proven by their continuous interval, not a new policy
+        // imputed to a previous transport roster.
+        let Some(epoch) = self.identity_epoch(version, ssrc) else { return false; };
+        if version < epoch.policy_since {
+            // This exact continuous stream crossed a personal cut while the
+            // step was in flight (including mute->unmute ABA). Retire the
+            // old packet instead of admitting it under the new controls.
+            self.mix.retire_delayed_packet(ssrc, seq, payload);
             return false;
         }
         if !self.output_ready {
@@ -595,7 +641,7 @@ impl Engine {
     fn start_bound(transport: Box<dyn Transport>, config: EngineConfig, backend: Box<dyn Backend>, scope: Option<ptt::PadCall>, on_event: OnEvent, changed: Option<OnOutputChanged>) -> Self {
         let mut mixer = Mixer::new(config.output_gain);
         mixer.set_deaf(config.deaf);
-        let shared = Arc::new(Shared { gate: Mutex::new(Gate::new(&config)), receive: Mutex::new(ReceivePolicy { scope, version: 0, members: Vec::new(), output_ready: false, mix: mixer }), output: Mutex::new(OutputGate::default()), retired: AtomicBool::new(false), life: Mutex::new(()) });
+        let shared = Arc::new(Shared { gate: Mutex::new(Gate::new(&config)), receive: Mutex::new(ReceivePolicy { scope, version: 0, receive_epochs: HashMap::new(), members: Vec::new(), output_ready: false, mix: mixer }), output: Mutex::new(OutputGate::default()), retired: AtomicBool::new(false), life: Mutex::new(()) });
         Shared::claim_keys(&shared);
         let (control, controls) = mpsc::channel();
         let state = Arc::clone(&shared);
@@ -1581,7 +1627,8 @@ fn run(mut transport: Box<dyn Transport>, config: EngineConfig, backend: Box<dyn
         let mut late_closed = None;
         let mut late_error = None;
         // Stamp events with the policy under which the transport step started.
-        // A concurrent change invalidates the whole old batch, even on SSRC reuse.
+        // ReceivePolicy validates each SSRC's continuous membership and policy
+        // interval; a changed/reused SSRC is never attributed to the new one.
         let update = {
             let rx = shared.receive.lock().unwrap_or_else(|p| p.into_inner());
             (applied.as_ref().map(|a| a.0) != Some(rx.version)).then(|| (rx.version, rx.members.clone()))
@@ -3113,10 +3160,151 @@ mod tests {
 
     fn w40_receive_policy() -> (ReceivePolicy, ReceiveMember) {
         let member = ReceiveMember { who: 11, revision: 1, ssrc: 7, gain: 1.0, muted: false };
-        let mut rx = ReceivePolicy { scope: Some(proof_context(1).call), version: 0,
+        let mut rx = ReceivePolicy { scope: Some(proof_context(1).call), version: 0, receive_epochs: HashMap::new(),
             members: Vec::new(), output_ready: true, mix: Mixer::new(1.0) };
         rx.replace(vec![member]);
         (rx, member)
+    }
+
+    #[test]
+    fn w52_multi_receive_continuous_peer_survives_other_mute_leave_and_rejoin() {
+        let packet = w40_numeric_packet();
+        let (mut rx, a) = w40_receive_policy();
+        let b = ReceiveMember { who: 22, revision: 1, ssrc: 8, gain: 0.5, muted: false };
+        assert!(rx.replace(vec![a,b]));
+        let old = rx.version;
+        let (mut ref_b, _) = w40_receive_policy();
+        ref_b.replace(vec![b]);
+        // An actual batch began before A's mute, and A already owns queued
+        // speech. The synchronous personal cut clears that buffer; B's
+        // untouched authenticated stream may still consume its in-flight
+        // frames and must equal a B-only real mixer, not be silenced by A.
+        for seq in 1..5 { assert!(rx.receive(old, a.ssrc, seq, &packet)); }
+        assert!(rx.replace(vec![ReceiveMember { muted: true, ..a }, b]));
+        let mut heard = false;
+        for tick in 0..24_u64 {
+            let seq = 20 + tick;
+            assert!(!rx.receive(old, a.ssrc, seq, &packet));
+            assert!(rx.receive(old, b.ssrc, seq, &packet), "unchanged B's exact step survives a personal cut");
+            assert!(ref_b.receive(ref_b.version, b.ssrc, seq, &packet));
+            let mut out = [0.0; FRAME];
+            let mut expected = [0.0; FRAME];
+            let at = Instant::now();
+            // Pull synthetic memory only; both references use the same
+            // monotonic time, and actual receive() stamps each packet.
+            rx.mix.pull_at(&mut out, at);
+            ref_b.mix.pull_at(&mut expected, at);
+            assert_eq!(out, expected, "muted A must contribute no samples");
+            heard |= rms(&out) > 0.001;
+        }
+        assert!(heard, "the peer really played despite long silent A");
+        let muted_step = rx.version;
+        assert!(rx.replace(vec![a,b]));
+        // A packet from the muted poll arrives even after unmute. Retire
+        // its known sequence under the same membership, never mix it.
+        assert!(!rx.receive(muted_step, a.ssrc, 60, &packet));
+        for seq in [59,60] { rx.receive(rx.version, a.ssrc, seq, &packet); }
+        for seq in 44..48 {
+            assert!(rx.receive(old, b.ssrc, seq, &packet));
+            assert!(ref_b.receive(ref_b.version, b.ssrc, seq, &packet));
+        }
+        let mut out = [0.0; FRAME];
+        let mut expected = [0.0; FRAME];
+        let now = Instant::now();
+        rx.mix.pull_at(&mut out, now);
+        ref_b.mix.pull_at(&mut expected, now);
+        assert_eq!(out, expected, "late pre-unmute samples never join B");
+
+        assert!(rx.replace(vec![b]));
+        assert!(!rx.receive(old, a.ssrc, 10000, &packet));
+        let rejoined = ReceiveMember { revision: 2, gain: 0.25, ..a };
+        assert!(rx.replace(vec![rejoined,b]));
+        assert!(!rx.receive(old, a.ssrc, 10000, &packet));
+        assert!(!rx.receive(muted_step, a.ssrc, 10001, &packet));
+        assert!(rx.receive(old, b.ssrc, 48, &packet), "departure/rejoin of A never changes B's interval");
+        // New A has no old high watermark or predictor; compare with a
+        // fresh incarnation alone to avoid relying on sum order.
+        assert!(rx.replace(vec![rejoined]));
+        let (mut fresh, _) = w40_receive_policy();
+        fresh.replace(vec![rejoined]);
+        for seq in 1..6 {
+            assert!(rx.receive(rx.version, rejoined.ssrc, seq, &packet));
+            assert!(fresh.receive(fresh.version, rejoined.ssrc, seq, &packet));
+        }
+        let mut heard_new = false;
+        let at = Instant::now();
+        for _ in 0..3 {
+            rx.mix.pull_at(&mut out, at);
+            fresh.mix.pull_at(&mut expected, at);
+            assert_eq!(out, expected);
+            heard_new |= rms(&out) > 0.001;
+        }
+        assert!(heard_new, "replacement accepts only its fresh low sequence epoch");
+    }
+
+    #[test]
+    fn w52_receive_person_epoch_does_not_cross_global_or_replacement_boundary() {
+        let packet = w40_numeric_packet();
+        let (mut rx, a) = w40_receive_policy();
+        let b = ReceiveMember { who: 22, revision: 1, ssrc: 8, gain: 1.0, muted: false };
+        rx.replace(vec![a,b]);
+        let old = rx.version;
+        rx.replace(vec![ReceiveMember { gain: 0.0, ..a }, b]);
+        let zero = rx.version;
+        rx.replace(vec![a,b]);
+        assert!(!rx.receive(old, a.ssrc, 20, &packet));
+        assert!(!rx.receive(zero, a.ssrc, 21, &packet));
+        assert!(rx.receive(old, b.ssrc, 1, &packet));
+        // The stale muted-step sequence blocked even a current replay.
+        for seq in [20,21] { rx.receive(rx.version, a.ssrc, seq, &packet); }
+        // Replace A while the old transport step reports Lost/Back/audio.
+        // Its old sequence cannot set the new A floor, but unchanged B's
+        // identified boundary packets are permanently retired.
+        let step = rx.version;
+        let replacement = ReceiveMember { revision: 2, ..a };
+        rx.replace(vec![replacement,b]);
+        let events = vec![LinkEvent::Lost,
+            LinkEvent::Audio { ssrc: a.ssrc, seq: 500, payload: packet.clone() },
+            LinkEvent::Audio { ssrc: b.ssrc, seq: 500, payload: packet.clone() },
+            LinkEvent::Back];
+        rx.discard_boundary_batch(step, &events);
+        assert!(!rx.receive(step, b.ssrc, 501, &packet), "global cut invalidates even unchanged B");
+        let (mut fresh_a, _) = w40_receive_policy();
+        fresh_a.replace(vec![replacement]);
+        for seq in 1..5 {
+            assert!(rx.receive(rx.version, replacement.ssrc, seq, &packet));
+            assert!(fresh_a.receive(fresh_a.version, replacement.ssrc, seq, &packet));
+        }
+        for seq in [499,500] { rx.receive(rx.version, b.ssrc, seq, &packet); }
+        // New A is audible at fresh low sequences while B's old boundary
+        // packets produce exactly zero contribution.
+        let mut out = [0.0; FRAME];
+        let mut expected = [0.0; FRAME];
+        let mut heard = false;
+        for _ in 0..3 {
+            let now = Instant::now();
+            rx.mix.pull_at(&mut out, now);
+            fresh_a.mix.pull_at(&mut expected, now);
+            assert_eq!(out, expected);
+            heard |= rms(&out) > 0.001;
+        }
+        assert!(heard, "new A low sequence survived old mixed loss batch");
+        rx.replace(vec![b]);
+        rx.mix.pull(&mut out);
+        assert_eq!(out, [0.0; FRAME], "B's exact old boundary receipt cannot resurrect");
+        for seq in 501..505 { assert!(rx.receive(rx.version, b.ssrc, seq, &packet)); }
+        assert!((0..3).any(|_| { rx.mix.pull(&mut out); rms(&out) > 0.001 }));
+        let before = rx.version;
+        rx.set_deaf(true);
+        rx.set_deaf(false);
+        assert!(!rx.receive(before, b.ssrc, 505, &packet));
+        rx.mix.pull(&mut out);
+        assert_eq!(out, [0.0; FRAME]);
+        let before = rx.version;
+        rx.set_output_ready(false);
+        rx.activate_output();
+        assert!(!rx.receive(before, b.ssrc, 506, &packet));
+        assert!(!rx.receive(rx.version.saturating_add(1), b.ssrc, 507, &packet), "future stamp is never proof");
     }
 
     #[test]
@@ -3391,7 +3579,7 @@ mod tests {
         let config = EngineConfig::default();
         let shared = Arc::new(Shared {
             gate: Mutex::new(Gate::new(&config)),
-            receive: Mutex::new(ReceivePolicy { scope: None, version: 0, members: Vec::new(),
+            receive: Mutex::new(ReceivePolicy { scope: None, version: 0, receive_epochs: HashMap::new(), members: Vec::new(),
                 output_ready: false, mix: Mixer::new(1.0) }),
             output: Mutex::new(OutputGate::default()),
             retired: AtomicBool::new(false), life: Mutex::new(()),
@@ -3443,7 +3631,7 @@ mod tests {
         let call=proof_context(1).call;
         let shared=Arc::new(Shared{
             gate:Mutex::new(Gate::new(&config)),
-            receive:Mutex::new(ReceivePolicy{scope:Some(call),version:0,members:Vec::new(),output_ready:false,mix:Mixer::new(1.0)}),
+            receive:Mutex::new(ReceivePolicy{scope:Some(call),version:0,receive_epochs:HashMap::new(),members:Vec::new(),output_ready:false,mix:Mixer::new(1.0)}),
             output:Mutex::new(OutputGate::default()),retired:AtomicBool::new(false),life:Mutex::new(()),
         });
         let (live,handle)=fake_retirement();
@@ -3465,7 +3653,7 @@ mod tests {
 
     #[test]
     fn w31_scoped_talking_tracks_full_roster_same_ssrc_new_speaker_and_me(){
-        let mut rx=ReceivePolicy{scope:Some(proof_context(1).call),version:0,members:Vec::new(),output_ready:true,mix:Mixer::new(1.0)};
+        let mut rx=ReceivePolicy{scope:Some(proof_context(1).call),version:0,receive_epochs:HashMap::new(),members:Vec::new(),output_ready:true,mix:Mixer::new(1.0)};
         let stamp = |rx: &ReceivePolicy| TalkingGeneration {
             capture_generation: 1, key_epoch: 0, receive_revision: rx.version, capture_live: true,
         };

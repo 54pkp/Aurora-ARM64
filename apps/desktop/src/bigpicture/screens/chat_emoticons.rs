@@ -788,6 +788,7 @@ impl TrayHistory {
 struct TrayCursor {
     scope: Id,
     frame: u64,
+    layout: (TrayLayout, f32),
     tab: TrayTab,
     item: Option<PickerItem>,
     focus: Option<Id>,
@@ -817,7 +818,29 @@ fn tray_owns_focus(cursor: &TrayCursor, id: Id) -> bool {
     // The search editor deliberately has no painted buttons while editing.
     // Its scoped anchor still belongs to this tray when reflow hides the row.
     id == cursor.scope.with("emoticon-search") || id == cursor.scope.with("emoticon-clear")
+        // A tab still owns focus while the newly selected model awaits its
+        // first paint, but its old controls cannot authorize activation.
+        || TrayTab::ALL.iter().any(|&tab| id == tab_id(cursor.scope, tab))
         || cursor.painted.iter().any(|(key, _)| *key == id)
+}
+
+fn tray_direction_origin(
+    prior: Option<&TrayCursor>, frame: u64, from: Option<(Id, Place)>,
+) -> Option<Id> {
+    let prior = prior?;
+    let (id, Place::Page) = from? else { return None; };
+    (prior.frame.checked_add(1) == Some(frame)
+        && prior.focus == Some(id) && tray_owns_focus(prior, id)).then_some(id)
+}
+
+fn tray_direction_target(
+    controls: &[(Id, Rect)], scope: Id, origin: Id, intended: Id,
+    selected_cell: Option<Id>, tab: TrayTab,
+) -> Option<Id> {
+    let search = scope.with("emoticon-search");
+    let clear_to_search = (origin == scope.with("emoticon-clear")).then_some(search);
+    [Some(intended), Some(origin), clear_to_search, selected_cell, Some(search), Some(tab_id(scope, tab))]
+        .into_iter().flatten().find(|id| controls.iter().any(|(key, _)| key == id))
 }
 
 fn tray_reflow_focus(
@@ -1224,32 +1247,36 @@ pub(super) fn draw_tray(
         bp.focus.redirect_direction(id);
         bp.preferred = Some(id);
     }
-    let previous_focus = prior.as_ref().and_then(|c| c.focus);
-    if !shoulder && neutral_pass && fresh
-        && let Some(dir) = bp.focus.last_dir
-        && !bp.focus.by_pointer
+    // Global focus has already taken one geometric step on the old paint.
+    // Replace it only for an exact prior tray origin, even if the new filter
+    // is empty or the viewport can no longer fit the old search/grid row.
+    let direction = if neutral_pass && !shoulder && !bp.focus.by_pointer {
+        tray_direction_origin(prior.as_ref(), frame, bp.focus.direction_source())
+            .zip(bp.focus.last_dir)
+    } else { None };
+    let mut destination = direction.map(|(origin, _)| origin);
+    if let Some((origin, dir)) = direction
+        && fresh && prior.as_ref().is_some_and(|p| p.layout == (layout, s))
     {
-        if search && previous_focus.is_some_and(|id| id == search_id || id == clear_id) {
-            match dir {
-                Dir::Up => bp.focus.redirect_direction(tab_id(scope, tab)),
-                Dir::Down => {
-                    let next = selected.as_ref().map(|item| cell_id(scope, tab, item))
-                        .unwrap_or_else(|| tab_id(scope, tab));
-                    bp.focus.redirect_direction(next);
-                }
-                Dir::Left if previous_focus == Some(clear_id) => bp.focus.redirect_direction(search_id),
-                Dir::Right if previous_focus == Some(search_id) && !query.is_empty() =>
-                    bp.focus.redirect_direction(clear_id),
-                _ => {}
-            }
-        } else if let Some(focused_tab) = TrayTab::ALL.into_iter().find(|&t| previous_focus == Some(tab_id(scope, t))) {
+        // A changed projection is reveal-only: an old direction must not
+        // navigate the replacement item/index or use a newly computed column.
+        if search && (origin == search_id || origin == clear_id) {
+            destination = match dir {
+                Dir::Up => Some(tab_id(scope, tab)),
+                Dir::Down => Some(selected.as_ref().map_or_else(
+                    || tab_id(scope, tab), |item| cell_id(scope, tab, item))),
+                Dir::Left if origin == clear_id => Some(search_id),
+                Dir::Right if origin == search_id && !query.is_empty() => Some(clear_id),
+                _ => destination,
+            };
+        } else if let Some(focused_tab) = TrayTab::ALL.into_iter().find(|&t| origin == tab_id(scope, t)) {
             match dir {
                 Dir::Left | Dir::Right => {
                     tab = focused_tab.step(dir == Dir::Left);
                     items = history.items(tab, for_tab(tab));
                     selected = items.first().cloned();
                     index = 0;
-                    bp.focus.redirect_direction(tab_id(scope, tab));
+                    destination = Some(tab_id(scope, tab));
                 }
                 Dir::Down => {
                     if focused_tab != tab {
@@ -1259,25 +1286,25 @@ pub(super) fn draw_tray(
                         index = 0;
                     }
                     if search {
-                        bp.focus.redirect_direction(search_id);
+                        destination = Some(search_id);
                     } else if let Some(item) = &selected {
-                        bp.focus.redirect_direction(cell_id(scope, tab, item));
+                        destination = Some(cell_id(scope, tab, item));
                     }
                 }
                 Dir::Up => {
-                    if let Some(item) = &selected { bp.focus.redirect_direction(favorite_id(scope, item)); }
+                    if let Some(item) = &selected { destination = Some(favorite_id(scope, item)); }
                 }
             }
         } else if let Some(item) = &selected {
-            if previous_focus == Some(favorite_id(scope, item)) {
-                bp.focus.redirect_direction(tab_id(scope, tab));
-            } else if previous_focus == Some(cell_id(scope, tab, item)) {
+            if origin == favorite_id(scope, item) {
+                destination = Some(tab_id(scope, tab));
+            } else if origin == cell_id(scope, tab, item) {
                 if dir == Dir::Up && index < cols {
-                    bp.focus.redirect_direction(if search { search_id } else { tab_id(scope, tab) });
+                    destination = Some(if search { search_id } else { tab_id(scope, tab) });
                 } else if let Some(next) = tray_next(index, items.len(), cols, dir) {
                     index = next;
                     selected = items.get(index).cloned();
-                    if let Some(item) = &selected { bp.focus.redirect_direction(cell_id(scope, tab, item)); }
+                    destination = selected.as_ref().map(|item| cell_id(scope, tab, item));
                 }
             }
         }
@@ -1375,18 +1402,24 @@ pub(super) fn draw_tray(
             .chain(cell_rects.iter().map(|(id, rect, _)| (*id, *rect)))
             .filter(|(_, rect)| popup_fully_visible(*rect, clip)));
     }
+    let selected_cell = selected.as_ref().map(|item| cell_id(scope, tab, item));
+    let directed = direction.zip(destination).and_then(|((origin, _), intended)|
+        tray_direction_target(&controls, scope, origin, intended, selected_cell, tab));
+    if let Some(id) = directed {
+        let _ = bp.focus.take_press();
+        bp.focus.redirect_direction(id);
+    }
     let stable = prior.as_ref().filter(|p| p.frame.checked_add(1) == Some(frame)
-        && p.tab == tab && p.draft == draft && p.painted == controls);
+        && p.layout == (layout, s) && p.tab == tab && p.draft == draft && p.painted == controls);
     // A width/height/scale change or a vanished Clear button must not let
     // the global geometry fallback walk from this open tray to the composer.
     // This is restoration only; the old press/tap cannot act on the new row.
     let reflowed = if can_input && first_pass && !restored && !shoulder
-        && stable.is_none()
+        && directed.is_none() && stable.is_none()
         && (!bp.focus.by_pointer || prior.as_ref().is_some_and(|prev| bp.focus.current == prev.focus))
     {
         prior.as_ref().and_then(|prev| tray_reflow_focus(
-            prev, bp.focus.current, &controls,
-            selected.as_ref().map(|item| cell_id(scope, tab, item)), tab_id(scope, tab),
+            prev, bp.focus.current, &controls, selected_cell, tab_id(scope, tab),
         ))
     } else { None };
     if let Some(id) = reflowed {
@@ -1421,9 +1454,9 @@ pub(super) fn draw_tray(
         (id, rect, label, enabled, register(bp, id, rect))).collect::<Vec<_>>();
     let cells = cell_rects.into_iter().map(|(id, rect, item)| (id, rect, register(bp, id, rect), item))
         .collect::<Vec<_>>();
-    // A just-restored focus has priority. Otherwise, seal the focus of the
-    // exact native target after registration, not a later hover elsewhere.
-    if let Some(id) = restore_id.or(reflowed).or(native_target) {
+    // Seal the scoped navigation/restoration or exact native target after
+    // registration; a later hover cannot replace its focus in this frame.
+    if let Some(id) = restore_id.or(directed).or(reflowed).or(native_target) {
         bp.focus.redirect_direction(id);
     }
     let final_focus = browse.then_some(bp.focus.current).flatten();
@@ -1541,7 +1574,7 @@ pub(super) fn draw_tray(
         ui.ctx().data_mut(|d| {
             d.insert_temp(history_key, history);
             if active {
-                d.insert_temp(cache_key, TrayCursor { scope, frame, tab, item: selected,
+                d.insert_temp(cache_key, TrayCursor { scope, frame, layout: (layout, s), tab, item: selected,
                     focus: current_focus, painted: controls, draft, inventory_requested_at: requested_at, tap });
             } else {
                 d.remove::<TrayCursor>(cache_key);
@@ -2020,7 +2053,7 @@ mod tests {
         let id = cell_id(scope, TrayTab::All, &item);
         let rect = Rect::from_min_size(pos2(10.0, 20.0), vec2(60.0, 60.0));
         let draft = Id::unique("same-draft");
-        let old = TrayCursor { scope, frame: 10, tab: TrayTab::All, item: Some(item),
+        let old = TrayCursor { scope, frame: 10, layout: fixture_tray_layout(), tab: TrayTab::All, item: Some(item),
             focus: Some(id), painted: vec![(id, rect)], draft,
             tap: VisibleTap { armed: Some((id, rect, TapSource::Pointer)), ..Default::default() }, inventory_requested_at: Some(1.0) };
         assert!(exact_cell(opened_tray_cursor(Some(old.clone()), scope, 11, true, false).as_ref(),
@@ -2116,7 +2149,7 @@ mod tests {
         let rect = Rect::from_min_size(pos2(10.0, 20.0), vec2(50.0, 52.0));
         let draft = Id::new(("synthetic draft", 2));
         let cursor = TrayCursor {
-            scope, frame: 10, tab: TrayTab::All, item: Some(a.clone()), focus: Some(id),
+            scope, frame: 10, layout: fixture_tray_layout(), tab: TrayTab::All, item: Some(a.clone()), focus: Some(id),
             painted: vec![(id, rect)], draft, inventory_requested_at: None, tap: VisibleTap::default(),
         };
         assert!(exact_cell(Some(&cursor), 11, draft, id, rect));
@@ -2191,6 +2224,77 @@ mod tests {
         }
     }
 
+    fn fixture_tray_layout() -> (TrayLayout, f32) {
+        let bounds = Rect::from_min_size(Pos2::ZERO, vec2(620.0, 340.0));
+        (tray_layout(bounds, 1.0).unwrap(), 1.0)
+    }
+
+    #[test]
+    fn w52_emoji_empty_tab_and_reflow_never_use_the_parent_geometry_candidate() {
+        let scope = Id::new("synthetic-grid");
+        let (layout, scale) = fixture_tray_layout();
+        let empty = tab_id(scope, TrayTab::Favorites);
+        let next = tab_id(scope, TrayTab::Recent);
+        let old = TrayCursor { scope, frame: 10, layout: (layout, scale),
+            tab: TrayTab::Favorites, item: None, focus: Some(empty), painted: vec![],
+            draft: Id::new("synthetic-empty"), tap: VisibleTap::default(), inventory_requested_at: None };
+        let unrelated = Id::new("outside-tray");
+        assert_eq!(tray_direction_origin(Some(&old), 11, Some((empty, Place::Page))), Some(empty));
+        assert_eq!(tray_direction_origin(Some(&old), 11, Some((unrelated, Place::Page))), None);
+        assert_eq!(tray_direction_origin(Some(&old), 11, Some((empty, Place::Bar))), None);
+        assert_eq!(tray_direction_origin(Some(&old), 12, Some((empty, Place::Page))), None);
+        let rect = Rect::from_min_size(pos2(20.0, 30.0), vec2(80.0, 48.0));
+        let next_rect = rect.translate(vec2(100.0, 0.0));
+        let tabs = [(empty, rect), (next, next_rect)];
+        // Empty Up/Down stay on a real tab; an explicit tab hop remains live.
+        assert_eq!(tray_direction_target(&tabs, scope, empty, empty, None, old.tab), Some(empty));
+        assert_eq!(tray_direction_target(&tabs, scope, empty, next, None, TrayTab::Recent), Some(next));
+        let item = PickerItem::Emoticon { name: "fixture".into() };
+        let cell = cell_id(scope, old.tab, &item);
+        let moved_cell = rect.translate(vec2(0.0, 60.0));
+        let clear = scope.with("emoticon-clear");
+        let search = scope.with("emoticon-search");
+        let search_rect = rect.translate(vec2(0.0, 120.0));
+        // A disappearing Clear recovers to the real Search; without a search
+        // row, only the already painted selected cell may regain the focus.
+        assert_eq!(tray_direction_target(&[(empty, rect), (cell, moved_cell), (search, search_rect)],
+            scope, clear, clear, Some(cell), old.tab), Some(search));
+        assert_eq!(tray_direction_target(&[(empty, rect), (cell, moved_cell)],
+            scope, clear, clear, Some(cell), old.tab), Some(cell));
+        assert_eq!(tray_direction_target(&tabs, scope, clear, clear, Some(cell), old.tab), Some(empty));
+        assert!(!exact_cell(Some(&old), 11, old.draft, cell, moved_cell));
+    }
+
+    #[test]
+    fn w52_emoji_replacement_at_the_same_slot_never_inherits_the_touch() {
+        let scope = Id::new("synthetic-touch-grid");
+        let old_item = PickerItem::Emoticon { name: "fixture-old".into() };
+        let new_item = PickerItem::Emoticon { name: "fixture-new".into() };
+        let tab = TrayTab::All;
+        let (old, new) = (cell_id(scope, tab, &old_item), cell_id(scope, tab, &new_item));
+        assert_ne!(old, new);
+        let rect = Rect::from_min_size(pos2(20.0, 30.0), vec2(80.0, 48.0));
+        let at = rect.center();
+        let contact = |phase| egui::Event::Touch { device_id: egui::TouchDeviceId(3),
+            id: egui::TouchId(4), phase, pos: at, force: None };
+        let mut tap = VisibleTap::default();
+        assert_eq!(tap.events(&[(old, rect)], &[contact(egui::TouchPhase::Start)],
+            |p| p, true, Some(at)), None);
+        let draft = Id::new("synthetic-draft");
+        let old_draft = tray_input_stamp(draft, "", false, std::slice::from_ref(&old_item), true);
+        let new_draft = tray_input_stamp(draft, "", false, std::slice::from_ref(&new_item), true);
+        let previous = TrayCursor { scope, frame: 10, layout: fixture_tray_layout(), tab,
+            item: Some(old_item), focus: Some(old), painted: vec![(old, rect)], draft: old_draft,
+            tap, inventory_requested_at: None };
+        assert!(!exact_cell(Some(&previous), 11, new_draft, new, rect));
+        assert_eq!(tap.events(&[(new, rect)], &[contact(egui::TouchPhase::End)],
+            |p| p, false, None), None);
+        assert_eq!(tap.events(&[(new, rect)], &[contact(egui::TouchPhase::Start)],
+            |p| p, true, Some(at)), None);
+        assert_eq!(tap.events(&[(new, rect)], &[contact(egui::TouchPhase::End)],
+            |p| p, false, None), Some(new));
+    }
+
     #[test]
     fn w44_tray_reflow_restores_only_its_visible_scope_without_retargeting_a_press() {
         use super::super::super::{chat_drafts::EmoticonSearch, ChatTarget};
@@ -2208,7 +2312,7 @@ mod tests {
         let new_rect = old_rect.translate(vec2(0.0, 15.0));
         let draft = Id::new("synthetic multiline draft");
         let old = TrayCursor {
-            scope, frame: 17, tab: TrayTab::All, item: Some(pick),
+            scope, frame: 17, layout: fixture_tray_layout(), tab: TrayTab::All, item: Some(pick),
             focus: Some(clear), painted: vec![(search, old_rect), (clear, new_rect)],
             draft, tap: VisibleTap::default(), inventory_requested_at: None,
         };

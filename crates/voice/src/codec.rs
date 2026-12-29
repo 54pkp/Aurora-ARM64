@@ -273,6 +273,35 @@ mod tests {
         assert!(pcm.iter().all(|s| s.is_finite()));
     }
     #[test]
+    fn w52_voice_codec_continuous_pulse_and_silence_keep_frame_duration() {
+        let (mut e, mut reference, mut d) = (
+            Encoder::new().unwrap(), Encoder::new().unwrap(), Decoder::new().unwrap(),
+        );
+        let mut total = 0;
+        for f in 0..140 {
+            let mut pcm = [0.0; FRAME];
+            // Across consecutive 20 ms boundaries; original non-musical
+            // pulses, including saturation and a sustained silence/DTX phase.
+            if f < 4 || f >= 120 {
+                pcm[..16].fill(-1.5);
+                pcm[FRAME - 16..].fill(1.5);
+            }
+            let bounded = pcm.map(|v: f32| v.clamp(-1.0, 1.0));
+            let (mut p, mut r) = ([0u8; 500], [0u8; 500]);
+            let n = e.encode(&pcm, &mut p).unwrap();
+            let reference_n = reference.encode(&bounded, &mut r).unwrap();
+            assert_eq!(&p[..n], &r[..reference_n], "frame {f}: same bounded encoder input");
+            assert_eq!(packet_sample_count(&p[..n]), Some(FRAME), "frame {f}: RTP duration");
+            let mut decoded = [0f32; MAX_DECODED];
+            let samples = d.decode(&p[..n], &mut decoded).unwrap();
+            assert_eq!(samples, FRAME, "frame {f}: decoded duration");
+            assert!(decoded[..samples].iter().all(|v| v.is_finite() && v.abs() <= 1.0));
+            total += samples;
+        }
+        assert_eq!(total as u64 * 1000, 140 * 20 * u64::from(SAMPLE_RATE));
+    }
+
+    #[test]
     fn v6_codec_rejects_invalid_buffers_before_ffi() {
         let (mut e, mut d) = (Encoder::new().unwrap(), Decoder::new().unwrap());
         let mut p = [0u8; 500];

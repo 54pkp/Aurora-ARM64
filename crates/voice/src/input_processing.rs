@@ -35,8 +35,12 @@ pub struct InputProcessingConfig {
 
 // Twenty-millisecond blocks; measure once per frame, slew between samples.
 const HOLD_FRAMES: u8 = 3;
-const OPEN_STEP: f32 = 1.0 / (0.004 * SAMPLE_RATE as f32);
-const CLOSE_STEP: f32 = 1.0 / (0.035 * SAMPLE_RATE as f32);
+const OPEN_SAMPLES: u32 = SAMPLE_RATE * 4 / 1000;
+const CLOSE_SAMPLES: u32 = SAMPLE_RATE * 35 / 1000;
+// Use a common integer denominator for both ramps. Repeated floating-point
+// addition/subtraction leaves the gate shy of its endpoint at 192/1680
+// samples; the exact level also survives a mid-ramp direction reversal.
+const GATE_FULL: u32 = OPEN_SAMPLES * CLOSE_SAMPLES;
 const FLOOR: f32 = 0.008; // never lift quiet input below about -42 dBFS RMS
 const TARGET_RMS: f32 = 0.12;
 const MIN_GAIN: f32 = 0.25;
@@ -46,7 +50,7 @@ pub(crate) struct InputProcessor {
     config: InputProcessingConfig,
     gate_open: bool,
     hold: u8,
-    gate_amp: f32,
+    gate_level: u32,
     auto_gain: f32,
 }
 
@@ -56,7 +60,7 @@ impl Default for InputProcessor {
             config: InputProcessingConfig::default(),
             gate_open: false,
             hold: 0,
-            gate_amp: 1.0,
+            gate_level: GATE_FULL,
             auto_gain: 1.0,
         }
     }
@@ -67,7 +71,7 @@ impl InputProcessor {
         if self.config.noise_gate != config.noise_gate {
             self.gate_open = false;
             self.hold = 0;
-            self.gate_amp = if config.noise_gate == NoiseGateLevel::Off { 1.0 } else { 0.0 };
+            self.gate_level = if config.noise_gate == NoiseGateLevel::Off { GATE_FULL } else { 0 };
         }
         if self.config.auto_gain_control != config.auto_gain_control {
             self.auto_gain = 1.0;
@@ -79,7 +83,7 @@ impl InputProcessor {
     pub(crate) fn reset(&mut self) {
         self.gate_open = false;
         self.hold = 0;
-        self.gate_amp = if self.config.noise_gate == NoiseGateLevel::Off { 1.0 } else { 0.0 };
+        self.gate_level = if self.config.noise_gate == NoiseGateLevel::Off { GATE_FULL } else { 0 };
         self.auto_gain = 1.0;
     }
 
@@ -143,13 +147,14 @@ impl InputProcessor {
         };
         let delta = (end - start) / FRAME as f32;
         for (i, x) in samples.iter_mut().enumerate() {
-            self.gate_amp = if self.gate_open {
-                (self.gate_amp + OPEN_STEP).min(1.0)
+            self.gate_level = if self.gate_open {
+                (self.gate_level + CLOSE_SAMPLES).min(GATE_FULL)
             } else {
-                (self.gate_amp - CLOSE_STEP).max(0.0)
+                self.gate_level.saturating_sub(OPEN_SAMPLES)
             };
+            let gate_amp = self.gate_level as f32 / GATE_FULL as f32;
             let auto = start + (i + 1) as f32 * delta;
-            *x = (*x * self.gate_amp * auto * manual).clamp(-1.0, 1.0);
+            *x = (*x * gate_amp * auto * manual).clamp(-1.0, 1.0);
         }
     }
 }
@@ -215,6 +220,45 @@ mod tests {
         render(&mut p, quiet, 1.0);
         assert_eq!(render(&mut p, quiet, 1.0), [0.0; FRAME]);
         assert_eq!(render(&mut processor(High, true), speech(0.10), 0.25), [0.0; FRAME]);
+    }
+
+    #[test]
+    fn w52_voice_processing_exact_gate_sample_endpoints_and_reopen() {
+        let mut p = processor(NoiseGateLevel::Medium, false);
+        // Non-musical rectangular pulse and low-level DC witness: no audio
+        // fixture or device. The low witness makes the gate's tail measurable.
+        let pulse = [0.125; FRAME];
+        let quiet = [0.001; FRAME];
+        let attack = render(&mut p, pulse, 1.0);
+        let open = OPEN_SAMPLES as usize;
+        assert!(attack[open - 2] < pulse[0]);
+        assert_eq!(attack[open - 1], pulse[0]);
+        assert!(attack[open..].iter().all(|&v| v == pulse[0]));
+        for _ in 0..HOLD_FRAMES {
+            assert_eq!(render(&mut p, quiet, 1.0), quiet);
+        }
+        let first = render(&mut p, quiet, 1.0);
+        assert!(first[0] > first[FRAME - 1] && first[FRAME - 1] > 0.0);
+        let second = render(&mut p, quiet, 1.0);
+        let tail = CLOSE_SAMPLES as usize - FRAME;
+        assert!(second[tail - 2] > 0.0);
+        assert!(second[tail - 1..].iter().all(|&v| v == 0.0));
+
+        render(&mut p, pulse, 1.0);
+        for _ in 0..HOLD_FRAMES {
+            render(&mut p, quiet, 1.0);
+        }
+        render(&mut p, quiet, 1.0);
+        let level = p.gate_level;
+        assert_eq!(level, GATE_FULL - FRAME as u32 * OPEN_SAMPLES);
+        let reopened = render(&mut p, pulse, 1.0);
+        assert_eq!(reopened[0], pulse[0] * ((level + CLOSE_SAMPLES) as f32 / GATE_FULL as f32));
+        let remaining = (GATE_FULL - level).div_ceil(CLOSE_SAMPLES) as usize;
+        assert!(reopened[remaining - 2] < pulse[0]);
+        assert_eq!(reopened[remaining - 1], pulse[0]);
+        p.reset();
+        assert_eq!(p.gate_level, 0);
+        assert_eq!(render(&mut p, pulse, 1.0), attack);
     }
 
     #[test]

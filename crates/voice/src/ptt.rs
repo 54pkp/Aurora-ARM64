@@ -77,6 +77,31 @@ pub(crate) struct KeyState {
     pub(crate) pad_call: Option<PadCall>,
 }
 const UP: KeyState = KeyState { down: false, epoch: 0, pad_call:None };
+const RETIRED_EPOCH: u64 = u64::MAX;
+
+impl KeyState {
+    fn publish(&mut self, down: bool, pad_call: Option<PadCall>) -> bool {
+        if self.epoch == RETIRED_EPOCH {
+            return !down;
+        }
+        let pad_call = if down { pad_call } else { None };
+        if (self.down, self.pad_call) != (down, pad_call) {
+            let epoch = self.epoch.saturating_add(1);
+            // An exhausted key stays UP. Never recycle a capture epoch:
+            // the worker compares it with a previously queued permit.
+            *self = if epoch == RETIRED_EPOCH {
+                Self { epoch, ..UP }
+            } else {
+                Self { down, epoch, pad_call }
+            };
+        }
+        !down || self.down
+    }
+
+    fn retire(&mut self) {
+        *self = Self { epoch: self.epoch.saturating_add(1), ..UP };
+    }
+}
 
 struct Held {
     keys: [KeyState; KEYS.len()],
@@ -88,30 +113,23 @@ impl Held {
     const fn new() -> Self {
         Self { keys: [UP; KEYS.len()], pad_generation: 1, root_generation: 1, root_binding: None }
     }
-    fn set(&mut self, key: &str, down: bool) {
-        if let Some(i) = KEYS.iter().position(|name| *name == key) {
-            let v = &mut self.keys[i];
-            if v.down != down {
-                v.epoch = v.epoch.wrapping_add(1);
-                v.down = down;
-            }
-        }
+    fn set(&mut self, key: &str, down: bool) -> bool {
+        let Some(i) = KEYS.iter().position(|name| *name == key) else { return false; };
+        self.keys[i].publish(down, None)
     }
     // A UI-root scope change never invalidates the independent pad lease.
     fn retire_root(&mut self) {
-        self.root_generation = self.root_generation.wrapping_add(1);
+        self.root_generation = self.root_generation.saturating_add(1);
         self.root_binding = None;
         for (name, state) in KEYS.iter().zip(self.keys.iter_mut()) {
             if !PAD_KEYS.contains(name) {
-                state.epoch = state.epoch.wrapping_add(1);
-                state.down = false;
-                state.pad_call = None;
+                state.retire();
             }
         }
     }
 
     fn replace_root_binding(&mut self, generation: u64, key: Option<&str>) -> Option<u64> {
-        if self.root_generation != generation {
+        if self.root_generation != generation || generation == RETIRED_EPOCH {
             return None;
         }
         let binding = match key {
@@ -122,47 +140,46 @@ impl Held {
             None => None,
         };
         self.retire_root();
+        if self.root_generation == RETIRED_EPOCH {
+            return None;
+        }
         self.root_binding = binding;
         Some(self.root_generation)
     }
 
     fn publish_root(&mut self, generation: u64, key: &str, down: bool) -> bool {
-        if self.root_generation != generation || self.root_binding != Some(key) || !root_assignable(key) {
+        if self.root_generation != generation || generation == RETIRED_EPOCH
+            || self.root_binding != Some(key) || !root_assignable(key)
+        {
             return false;
         }
-        self.set(key, down);
-        true
+        self.set(key, down)
     }
 
     fn retire_pad(&mut self) {
-        self.pad_generation = self.pad_generation.wrapping_add(1);
+        self.pad_generation = self.pad_generation.saturating_add(1);
         for (name, state) in KEYS.iter().zip(self.keys.iter_mut()) {
             if PAD_KEYS.contains(name) {
                 // The retired lease owns neither an edge nor a call identity,
                 // even if a release was already observed before revocation.
-                state.epoch = state.epoch.wrapping_add(1);
-                state.down = false;
-                state.pad_call = None;
+                state.retire();
             }
         }
     }
 
     fn publish_pad(&mut self, generation:u64, call:PadCall, key:&str, down:bool) -> bool {
-        if self.pad_generation!=generation || !call.valid() || !PAD_KEYS.contains(&key) { return false; }
-        let Some(i)=KEYS.iter().position(|k|*k==key) else{return false};
-        let v = &mut self.keys[i]; let bound=down.then_some(call);
-        if v.down!=down || v.pad_call!=bound {v.epoch=v.epoch.wrapping_add(1);v.down=down;v.pad_call=bound;}
-        true
+        if self.pad_generation != generation || generation == RETIRED_EPOCH
+            || !call.valid() || !PAD_KEYS.contains(&key)
+        {
+            return false;
+        }
+        let Some(i) = KEYS.iter().position(|k| *k == key) else { return false; };
+        self.keys[i].publish(down, Some(call))
     }
 
     fn reset(&mut self) {
-        self.pad_generation = self.pad_generation.wrapping_add(1);
-        self.root_generation = self.root_generation.wrapping_add(1);
-        self.root_binding = None;
-        for v in &mut self.keys {
-            v.epoch = v.epoch.wrapping_add(1);
-            v.down = false; v.pad_call=None;
-        }
+        self.retire_root();
+        self.retire_pad();
     }
     fn state(&self, key: &str) -> KeyState {
         KEYS.iter().position(|name| *name == key).map_or(UP, |i| self.keys[i])
@@ -316,6 +333,137 @@ mod tests {
         h.reset();
         assert!(!h.state("Mouse4").down && !h.state("PadR3").down);
         assert!(h.state("PadR3").pad_call.is_none());
+    }
+
+    // Queue markers stand in for frame identities, never real PCM. Model only
+    // the key-side permit comparison at the engine's final send; the engine's
+    // fake transport tests cover actual buffer disposal and wire admission.
+    fn released_markers(held: &Held, key: &str, muted: bool, queued: &[(u64, u8)]) -> Vec<u8> {
+        let live = held.state(key);
+        queued.iter().filter_map(|&(epoch, marker)| {
+            (live.down && !muted && live.epoch == epoch).then_some(marker)
+        }).collect()
+    }
+
+    #[test]
+    fn w52_talk_release_queued_markers_need_the_current_key_edge() {
+        let mut held = Held::new();
+        let key = "Mouse4";
+        let generation = held.replace_root_binding(held.root_generation, Some(key)).unwrap();
+        assert!(held.publish_root(generation, key, true));
+        let first = held.state(key).epoch;
+        let buffered = [(first, 1), (first, 2)];
+        assert!(held.publish_root(generation, key, true));
+        assert_eq!(released_markers(&held, key, false, &buffered), vec![1, 2]);
+        assert!(released_markers(&held, key, true, &buffered).is_empty());
+
+        assert!(held.publish_root(generation, key, false));
+        assert!(released_markers(&held, key, false, &buffered).is_empty());
+        assert!(held.publish_root(generation, key, true));
+        let current = held.state(key).epoch;
+        assert_ne!(first, current);
+        let staged = [(first, 1), (current, 3), (first, 2)];
+        assert_eq!(released_markers(&held, key, false, &staged), vec![3]);
+
+        let focused_off = held.replace_root_binding(generation, None).unwrap();
+        assert!(!held.publish_root(generation, key, true));
+        assert!(released_markers(&held, key, false, &staged).is_empty());
+        let refocused = held.replace_root_binding(focused_off, Some(key)).unwrap();
+        assert!(held.publish_root(refocused, key, true));
+        assert!(released_markers(&held, key, false, &staged).is_empty());
+        let latest = [(held.state(key).epoch, 4)];
+        assert_eq!(released_markers(&held, key, false, &latest), vec![4]);
+        held.reset(); // cancellation retires both adapters
+        assert!(!held.publish_root(refocused, key, true));
+        assert!(released_markers(&held, key, false, &latest).is_empty());
+    }
+
+    #[test]
+    fn w52_talk_release_exhausted_key_cannot_reissue_an_old_epoch() {
+        let mut held = Held::new();
+        let root_key = "Mouse4";
+        let pad_key = "PadR3";
+        let call = PadCall { owner: 7, epoch: 8, generation: 9, target: PadTarget::Friend(42) };
+        let root = held.replace_root_binding(held.root_generation, Some(root_key)).unwrap();
+        let pad = held.pad_generation;
+        for key in [root_key, pad_key] {
+            let index = KEYS.iter().position(|name| *name == key).unwrap();
+            held.keys[index].epoch = u64::MAX - 3;
+        }
+        assert!(held.publish_root(root, root_key, true));
+        assert!(held.publish_pad(pad, call, pad_key, true));
+        let root_held = held.state(root_key);
+        let pad_held = held.state(pad_key);
+        assert_eq!(root_held.epoch, u64::MAX - 2);
+        assert_eq!(pad_held.epoch, root_held.epoch);
+        assert_eq!(pad_held.pad_call, Some(call));
+        assert!(held.publish_root(root, root_key, true));
+        assert!(held.publish_pad(pad, call, pad_key, true));
+        assert_eq!(held.state(root_key), root_held);
+        assert_eq!(held.state(pad_key), pad_held);
+        assert!(held.publish_root(root, root_key, false));
+        assert!(held.publish_pad(pad, call, pad_key, false));
+        assert_eq!(held.state(root_key).epoch, u64::MAX - 1);
+        assert_eq!(held.state(pad_key).epoch, u64::MAX - 1);
+
+        let terminal = KeyState { epoch: u64::MAX, ..UP };
+        for _ in 0..3 {
+            assert!(!held.publish_root(root, root_key, true));
+            assert!(!held.publish_pad(pad, call, pad_key, true));
+            assert_eq!(held.state(root_key), terminal);
+            assert_eq!(held.state(pad_key), terminal);
+        }
+        assert!(released_markers(&held, root_key, false, &[(root_held.epoch, 1), (1, 2)]).is_empty());
+        held.reset();
+        assert_eq!(held.state(root_key), terminal);
+        assert_eq!(held.state(pad_key), terminal);
+
+        // Also land exactly on exhaustion from a still-held key. The release
+        // succeeds and neither a queued last-frame marker nor a re-press does.
+        let mut at_release = Held::new();
+        let root = at_release.replace_root_binding(at_release.root_generation, Some(root_key)).unwrap();
+        let index = KEYS.iter().position(|name| *name == root_key).unwrap();
+        at_release.keys[index].epoch = u64::MAX - 2;
+        assert!(at_release.publish_root(root, root_key, true));
+        let last = at_release.state(root_key).epoch;
+        assert_eq!(last, u64::MAX - 1);
+        assert!(at_release.publish_root(root, root_key, false));
+        assert_eq!(at_release.state(root_key), terminal);
+        assert!(!at_release.publish_root(root, root_key, true));
+        assert!(released_markers(&at_release, root_key, false, &[(last, 3)]).is_empty());
+    }
+
+    #[test]
+    fn w52_talk_release_retired_adapter_generation_cannot_wrap_or_rebind() {
+        let mut held = Held::new();
+        let root_key = "Mouse4";
+        let pad_key = "PadR3";
+        let call = PadCall { owner: 7, epoch: 8, generation: 9, target: PadTarget::Friend(42) };
+        held.root_generation = u64::MAX - 2;
+        held.pad_generation = u64::MAX - 1;
+        let root = held.replace_root_binding(held.root_generation, Some(root_key)).unwrap();
+        let pad = held.pad_generation;
+        assert_eq!(root, u64::MAX - 1);
+        assert!(held.publish_root(root, root_key, true));
+        assert!(held.publish_pad(pad, call, pad_key, true));
+
+        assert_eq!(held.replace_root_binding(root, Some(root_key)), None);
+        assert!(!held.state(root_key).down);
+        assert!(held.state(pad_key).down);
+        held.retire_pad();
+        assert!(!held.state(pad_key).down);
+        assert!(held.state(pad_key).pad_call.is_none());
+
+        for _ in 0..2 {
+            held.reset();
+            assert_eq!(held.root_generation, u64::MAX);
+            assert_eq!(held.pad_generation, u64::MAX);
+            for stale in [0, 1, u64::MAX - 1, u64::MAX] {
+                assert_eq!(held.replace_root_binding(stale, Some(root_key)), None);
+                assert!(!held.publish_root(stale, root_key, true));
+                assert!(!held.publish_pad(stale, call, pad_key, true));
+            }
+        }
     }
 
     #[test]
