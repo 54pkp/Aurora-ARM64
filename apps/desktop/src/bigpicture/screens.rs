@@ -24637,7 +24637,10 @@ fn friends(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
                     let fr = f.app.state.personas.get(&sid);
                     let url = art::avatar_full(fr.and_then(|p| p.avatar_hash.as_deref()));
                     let inset = (2.5 * vs).max(1.5);
-                    let _ = w::paint_cover(ui, row.avatar_rect.shrink(inset), &url, egui::CornerRadius::ZERO);
+                    let rect = row.avatar_rect.shrink(inset);
+                    let current = bp.page() == Page::Tab(Tab::Friends) && active_tab == 0;
+                    let _ = paint_native_friend_avatar(bp, ui, f, Some(sid), rect, &url,
+                        egui::CornerRadius::ZERO, current);
                 }
                 sy += section.members.len() as f32 * pitch
                     + section.game_headings.len() as f32 * game_pitch + 12.0 * vs;
@@ -25120,6 +25123,86 @@ fn friend_offline_status(persona: &model::Persona, now: u64) -> String {
     } else {
         t!("Offline").to_owned()
     }
+}
+
+// Only item paths produced by the existing profile loader, and only from
+// the established cache-only loader: a missing GIF/WebP/APNG must not initiate
+// a bulk fetch while visiting Friends. Static art retains its original path.
+fn cached_friend_motion_uri(raw: &str) -> Option<String> {
+    let path = raw.strip_prefix("https://cdn.akamai.steamstatic.com/steamcommunity/public/images/")?;
+    if path.is_empty() || path.len() > 1024
+        || path.split('/').any(|part| part.is_empty() || part == "." || part == ".."
+            || !part.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')))
+    {
+        return None;
+    }
+    let (_, suffix) = path.rsplit_once('.')?;
+    if !["gif", "webp", "png", "apng"].iter().any(|ext| suffix.eq_ignore_ascii_case(ext)) {
+        return None;
+    }
+    Some(format!("{}{}", crate::image_cache::CACHED_ART_PREFIX, raw))
+}
+
+fn friend_motion_sources(
+    active: bool, reduced: bool, committed: bool, pending: bool, visible: bool,
+    subject: Option<model::SteamId>, profile: Option<(Option<&str>, Option<&str>)>,
+) -> (Option<String>, Option<String>) {
+    if !active || reduced || !committed || pending || !visible || !subject.is_some_and(|id| id != 0) {
+        return (None, None);
+    }
+    let (avatar, frame) = profile.unwrap_or((None, None));
+    (avatar.and_then(cached_friend_motion_uri), frame.and_then(cached_friend_motion_uri))
+}
+
+fn paint_native_friend_avatar(
+    bp: &BigPicture, ui: &Ui, f: &Frame, subject: Option<model::SteamId>,
+    rect: Rect, static_url: &str, radius: egui::CornerRadius, current: bool,
+) -> bool {
+    let (committed, pending, _) = f.app.prefs.friend_avatar_motion();
+    let active = current && bp.active && !bp.in_game() && ui.is_enabled()
+        && !f.app.demo && !f.app.exiting && super::handoff::focused(ui.ctx());
+    let visible = rect.is_positive() && ui.is_rect_visible(rect)
+        && ui.clip_rect().contains_rect(rect) && f.view.contains_rect(rect);
+    let reduced = f.app.prefs.bigpicture_instant_menus || paint::is_reduced_motion_ctx(ui.ctx());
+    let subject = subject.filter(|id| active && visible && committed && !pending && !reduced
+        && live_friend_owner(&f.app.state, *id).is_some()
+        && f.app.state.personas.get(id).is_some_and(|p| !chat_history::presence_hidden(p)));
+    let profile = subject.and_then(|id| f.app.state.current_profile_avatar_motion(id));
+    let (avatar, frame) = friend_motion_sources(active, reduced, committed, pending, visible, subject, profile);
+    let painted = avatar.as_deref().is_some_and(|url| w::paint_cover_animated(ui, rect, url, radius, 24.0))
+        || w::paint_cover(ui, rect, static_url, radius);
+    // Frame art is independent of animated avatar availability, but never
+    // overlays a missing base, a group icon, or another person's placeholder.
+    if painted && let Some(frame) = frame.as_deref() {
+        let _ = w::paint_contain_animated(ui, rect, frame, Align2::CENTER_CENTER, 24.0);
+    }
+    painted
+}
+
+#[cfg(test)]
+#[test]
+fn w52_native_friend_motion_cache_urls_and_visibility_fail_closed() {
+    let avatar = "https://cdn.akamai.steamstatic.com/steamcommunity/public/images/items/1/avatar.gif";
+    let frame = "https://cdn.akamai.steamstatic.com/steamcommunity/public/images/items/1/frame.png";
+    let both = friend_motion_sources(true, false, true, false, true, Some(2), Some((Some(avatar), Some(frame))));
+    assert_eq!(both.0, Some(format!("{}{}", crate::image_cache::CACHED_ART_PREFIX, avatar)));
+    assert!(both.1.is_some());
+    assert_eq!(friend_motion_sources(true,false,true,false,true,Some(2),Some((None,Some(frame)))), (None,both.1.clone()));
+    assert_eq!(friend_motion_sources(true,false,true,false,true,Some(2),Some((Some(avatar),None))), (both.0.clone(),None));
+    for (active,reduced,on,pending,visible,subject) in [
+        (false,false,true,false,true,Some(2)),
+        (true,true,true,false,true,Some(2)),
+        (true,false,false,false,true,Some(2)),
+        (true,false,true,true,true,Some(2)),
+        (true,false,true,false,false,Some(2)),
+        (true,false,true,false,true,None),
+    ] {
+        assert_eq!(friend_motion_sources(active,reduced,on,pending,visible,subject,Some((Some(avatar),Some(frame)))), (None,None));
+    }
+    assert_eq!(friend_motion_sources(true,false,true,false,true,Some(2),None),(None,None));
+    assert!(cached_friend_motion_uri("https://other.invalid/avatar.gif").is_none());
+    assert!(cached_friend_motion_uri("https://cdn.akamai.steamstatic.com/steamcommunity/public/images/../avatar.gif").is_none());
+    assert!(cached_friend_motion_uri("https://cdn.akamai.steamstatic.com/steamcommunity/public/images/avatar.gif?secret=x").is_none());
 }
 
 fn live_friend_owner(state: &client::State, recipient: model::SteamId) -> Option<model::SteamId> {
@@ -26253,7 +26336,9 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
             egui::Stroke::new((1.0 * s).max(1.0), super::steam_skin::SpPalette::FIELD_SEPARATOR),
         );
         let av_r = paint::radius(2.0 * s);
-        if !w::paint_cover(ui, av, &avatar, av_r) {
+        let subject = match target { ChatTarget::Friend(id) => Some(id), ChatTarget::Group(..) => None };
+        let current = bp.page() == Page::Chat(target) && notice_uncovered_at_start;
+        if !paint_native_friend_avatar(bp, ui, f, subject, av, &avatar, av_r, current) {
             p.rect_filled(av, av_r, super::steam_skin::SpPalette::GREYNEUTRAL_6);
         }
         p.rect_stroke(av, av_r, egui::Stroke::new((2.5 * s).max(1.5), color), egui::StrokeKind::Inside);
