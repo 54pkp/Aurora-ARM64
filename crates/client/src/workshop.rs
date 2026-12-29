@@ -15,6 +15,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+// The native session wires this bounded helper in the follow-up.
+#[allow(dead_code)]
+pub(crate) mod subscribed_search;
+
 const LEGACY_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_LEGACY_ITEM_BYTES: usize = 512 * 1024 * 1024;
 
@@ -82,13 +86,19 @@ struct SubscriptionScan {
 }
 impl SubscriptionScan {
     fn page(&mut self, r: CPublishedFileGetUserFilesResponse) -> Result<bool, &'static str> {
+        self.page_with_size(&r, SUBSCRIPTION_PAGE_SIZE)
+    }
+
+    fn page_with_size(
+        &mut self, r: &CPublishedFileGetUserFilesResponse, page_size: usize,
+    ) -> Result<bool, &'static str> {
         let total = r.total.ok_or(SUBSCRIPTION_INCOMPLETE)?;
         let got = r.publishedfiledetails.len();
         let next = self.ordered.len().checked_add(got).ok_or(SUBSCRIPTION_INCOMPLETE)?;
         let complete = next == total as usize;
         if self.total.is_some_and(|old| old != total)
-            || got > SUBSCRIPTION_PAGE_SIZE || next > total as usize
-            || (!complete && got != SUBSCRIPTION_PAGE_SIZE)
+            || got > page_size || next > total as usize
+            || (!complete && got != page_size)
         {
             return Err(SUBSCRIPTION_INCOMPLETE);
         }
@@ -106,7 +116,7 @@ impl SubscriptionScan {
         };
         let mut new_ids = HashSet::with_capacity(got);
         let mut order = Vec::with_capacity(got);
-        for detail in r.publishedfiledetails {
+        for detail in &r.publishedfiledetails {
             let id = detail.publishedfileid();
             if id == 0 || self.seen.contains(&id) || !new_ids.insert(id) {
                 return Err(SUBSCRIPTION_INCOMPLETE);
