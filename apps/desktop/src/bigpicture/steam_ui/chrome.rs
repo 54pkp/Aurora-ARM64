@@ -3085,6 +3085,31 @@ fn apply_settings_storage_footer(hints: &mut Vec<(Press, String)>, ticket: Optio
     }
 }
 
+// These exact range rows have Left/Right and pointer pick handlers but no
+// Select action. A/Enter on a not-yet-visible range only reveals it (see
+// settings/dropdowns.rs); don't advertise Select for the fully painted range.
+fn settings_scale_range_selected(bp: &BigPicture, ui: &Ui) -> bool {
+    if bp.in_game() || !ui.is_enabled() || !bp.w21_settings_body_confirm_scope()
+        || !super::super::handoff::focused(ui.ctx())
+        || super::settings_paint::settings_scale_readback(ui.ctx()).is_none()
+    {
+        return false;
+    }
+    let focus = bp.focus.reader_visible_focus(ui.ctx());
+    use super::super::settings::{ACCESSIBILITY, DISPLAY};
+    [DISPLAY, ACCESSIBILITY].into_iter().any(|section| {
+        bp.settings.is_section(section) && is_settings_scale_range_focus(section, focus)
+    })
+}
+
+fn is_settings_scale_range_focus(section: usize, focus: Option<Id>) -> bool {
+    use super::super::settings::{ACCESSIBILITY, DISPLAY};
+    // Interface uses the same key for a real picker, not the Display range.
+    (section == DISPLAY && focus == Some(Id::unique(("bp-set-row", section, "gen-scale"))))
+        || (matches!(section, DISPLAY | ACCESSIBILITY)
+            && focus == Some(Id::unique(("bp-set-row", section, "disp-acc-text-scale"))))
+}
+
 fn apply_settings_audio_footer(hints: &mut Vec<(Press, String)>, step: Option<(bool, bool)>) {
     let Some((left, right)) = step else { return; };
     let Some(index) = hints.iter().position(|(press, _)| *press == Press::A) else { return; };
@@ -3243,6 +3268,9 @@ pub(crate) fn draw_footer_bar(bp: &mut BigPicture, ui: &mut Ui, f: &Frame<'_>, s
     {
         apply_settings_audio_footer(&mut hints, bp.settings_audio_footer_adjust(ui.ctx()));
         apply_settings_storage_footer(&mut hints, storage_ticket);
+        if settings_scale_range_selected(bp, ui) {
+            hints.retain(|(press, _)| *press != Press::A);
+        }
     }
     if matches!(page, Page::Tab(Tab::Downloads)) && !bp.in_game() && !drawer_open && !modal_open
     {
@@ -3467,6 +3495,22 @@ pub(crate) fn draw_footer_items(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn w52_scale_footer_omits_select_only_for_the_native_range_rows() {
+        use super::super::super::settings::{ACCESSIBILITY, DISPLAY, INTERFACE};
+        use super::{is_settings_scale_range_focus, Id};
+        let focus = |section, key: &str| Some(Id::unique(("bp-set-row", section, key)));
+        assert!(is_settings_scale_range_focus(DISPLAY, focus(DISPLAY, "gen-scale")));
+        assert!(!is_settings_scale_range_focus(INTERFACE, focus(INTERFACE, "gen-scale")));
+        assert!(is_settings_scale_range_focus(DISPLAY, focus(DISPLAY, "disp-acc-text-scale")));
+        assert!(is_settings_scale_range_focus(ACCESSIBILITY, focus(ACCESSIBILITY, "disp-acc-text-scale")));
+        for focus in [None, focus(DISPLAY, "disp-auto-ui-scale"),
+            focus(DISPLAY, "disp-scale-save"), focus(DISPLAY, "disp-scale-cancel"),
+            focus(INTERFACE, "gen-scale")] {
+            assert!(!is_settings_scale_range_focus(DISPLAY, focus));
+        }
+    }
+
     #[test]
     fn w36_conflict_cover_keeps_live_status_but_does_not_borrow_page_footer_actions() {
         // A current cloud-review modal uses the same real OverlaySuppressed
