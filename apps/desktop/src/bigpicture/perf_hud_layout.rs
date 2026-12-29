@@ -1330,8 +1330,16 @@ struct HudRates {
 impl HudRates {
     fn from_snapshot(snapshot: &PerfHudSnapshot, observed: Option<HudObservation>) -> Self {
         if let Some(observed) = observed {
+            // With current LSFG output/counter evidence, a missing producer
+            // native rate is unknown. The hook counts successful API presents
+            // and cannot establish the pre-generation clock of this layer.
+            let native_fallback = if observed.output_mfps.is_none() && observed.generated.is_none() {
+                snapshot.native_fps
+            } else {
+                None
+            };
             Self {
-                native_fps: observed.native_mfps.map(|v| v as f32 / 1000.0).or(snapshot.native_fps),
+                native_fps: observed.native_mfps.map(|v| v as f32 / 1000.0).or(native_fallback),
                 framegen_output_fps: observed.output_mfps.map(|v| v as f32 / 1000.0),
                 generated_frames: observed.generated,
                 upscale: observed.upscale,
@@ -2185,6 +2193,82 @@ mod tests {
             assert!(window_interval_ms(stopped.native_fps).is_none());
         }).textures_delta.clear();
     }
+
+    #[test]
+    fn w52_lsfg_rotation_hud_keeps_clock_domains_and_notice_bounds_across_off() {
+        let mut snap = PerfHudSnapshot {
+            native_fps: Some(90.0), // independent hook accepted-present rate
+            ..Default::default()
+        };
+        snap.push_frametime(8.0);
+        snap.push_frametime(16.0);
+        let base = HudObservation {
+            launch: (7, 3),
+            native_mfps: None,
+            output_mfps: Some(29),
+            generated: None,
+            direct: Some(false),
+            upscale: Default::default(),
+        };
+        let live = HudObservation {
+            native_mfps: Some(41_000), output_mfps: Some(80_000),
+            generated: Some(u64::MAX), ..base
+        };
+        let paused = HudObservation { native_mfps: Some(0), output_mfps: Some(0), ..base };
+        let counter_only = HudObservation { output_mfps: None, generated: Some(0), ..base };
+        assert_eq!(HudRates::from_snapshot(&snap, Some(counter_only)).native_fps, None);
+        assert_eq!(HudRates::from_snapshot(&snap, None).native_fps, Some(90.0));
+        for factor in [1.0_f32, 1.25, 1.42, 1.5] {
+            let ctx = egui::Context::default();
+            let viewport = Rect::from_min_size(pos2(21.25, 14.5), vec2(930.0, 620.0));
+            for level in PerfOverlayLevel::ALL.into_iter().filter(|level| level.is_visible()) {
+                for (draw_level, sample, native, output) in [
+                    (level, live, "Native FPS 41", "FrameGen Out 80 FPS"),
+                    (level, paused, "Native FPS 0", "Output FPS 0"),
+                    (PerfOverlayLevel::Off, live, "", ""),
+                    (level, base, "Native FPS --", "Output FPS 0.029"),
+                ] {
+                    let mut raw = egui::RawInput { screen_rect: Some(viewport), ..Default::default() };
+                    raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(factor);
+                    let mut out = ctx.run_ui(raw, |ui| {
+                        let vp = ui.ctx().content_rect().intersect(ui.clip_rect());
+                        crate::shell::set_steam_chrome_footprint(ui.ctx(), vp, factor, None, false);
+                        let top = Rect::from_min_size(vp.min, vec2(190.0, 62.0));
+                        let bottom = Rect::from_min_max(vp.max - vec2(190.0, 114.0), vp.max);
+                        let layout = with_native_passive_hud_paint(ui, Some(top), Some(bottom), || {
+                            paint_perf_hud_with_observation(ui.ctx(), draw_level, &snap,
+                                HudCorner::BottomRight, HudLocale::En, Some(sample), true)
+                        });
+                        if !draw_level.is_visible() {
+                            assert!(layout.is_none());
+                            return;
+                        }
+                        let layout = layout.unwrap();
+                        let text = flat_text(&layout);
+                        assert!(text.contains(native) && text.contains(output), "{factor} {draw_level:?} {text}");
+                        assert!(!text.contains("Native FPS 90") && !text.contains('≈'), "{text}");
+                        assert_eq!(text.contains("FrameGen Out"), sample.generated.is_some());
+                        let margin = (14.0 * layout.scale).round().min(vp.width().min(vp.height()) * 0.25);
+                        assert!(hud_safe_viewport(vp, margin).expand(0.001).contains_rect(layout.panel_rect));
+                        assert!(!top.intersect(layout.panel_rect).is_positive());
+                        assert!(!bottom.intersect(layout.panel_rect).is_positive());
+                        if draw_level == PerfOverlayLevel::FullVertical {
+                            assert!(text.contains("FT Range 8.0/12.0/16.0 ms"), "{text}");
+                        }
+                    });
+                    for shape in &out.shapes {
+                        if let Shape::Text(text) = &shape.shape {
+                            assert!(shape.clip_rect.expand(1.0).contains_rect(text.visual_bounding_rect()));
+                        }
+                    }
+                    out.textures_delta.clear();
+                }
+            }
+        }
+        assert_eq!(snap.frametime_history.len(), 2);
+        assert_eq!(snap.sanitized_frametime_ms(), Some(16.0));
+    }
+
 
     #[test]
     fn w51_receipt_projection_keeps_real_history_and_clears_old_output() {

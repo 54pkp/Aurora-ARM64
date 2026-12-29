@@ -287,8 +287,12 @@ pub(super) fn parse_layer_report(raw: &[u8], launch: (model::AppId, u64)) -> Opt
     };
     let rate = |key: &str| {
         let fps = report.get(key)?.as_f64()?;
-        (fps.is_finite() && (0.0..=9999.0).contains(&fps))
-            .then(|| (fps * 1000.0).round() as u32)
+        (fps.is_finite() && (0.0..=9999.0).contains(&fps)).then(|| {
+            // The report uses millifps. Do not quantize a measured positive
+            // rate to the sentinel for an explicitly measured stop.
+            let mfps = (fps * 1000.0).round() as u32;
+            if fps > 0.0 { mfps.max(1) } else { 0 }
+        })
     };
     let fg = report.get("fg_active").and_then(|v| v.as_bool()) == Some(true);
     // A still-loaded layer can be passing frames through. Its output FPS
@@ -374,11 +378,32 @@ impl FrameGenSnapshot {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CounterScope {
+    launch: Launch,
+    legacy: bool,
+    sgsr: Option<bool>,
+    render: Option<(u32, u32)>,
+    output: Option<(u32, u32)>,
+}
+
+impl From<LayerReport> for CounterScope {
+    fn from(report: LayerReport) -> Self {
+        Self {
+            launch: report.launch,
+            legacy: report.legacy,
+            sgsr: report.sgsr_active,
+            render: report.render_size,
+            output: report.output_size,
+        }
+    }
+}
+
 /// Observation of distinct producer counter receipts within one live HUD/QAM
 /// scope, not a configuration toggle or a measured multiplier.
 #[derive(Clone, Copy, Default)]
 pub(super) struct QamCounterWindow {
-    last: Option<(Launch, std::time::SystemTime, u64)>,
+    last: Option<(CounterScope, std::time::SystemTime, u64)>,
     advancing: bool,
 }
 
@@ -386,33 +411,39 @@ impl QamCounterWindow {
     pub(super) fn observe(
         &mut self, sample: Option<(std::time::SystemTime, LayerReport)>,
     ) -> bool {
-        let Some((launch, stamp, count)) = sample.and_then(|(t, r)| {
+        let Some((scope, stamp, count)) = sample.and_then(|(t, r)| {
             // A paused source/output is not active generation, even if the
             // producer still has a cumulative positive count. Missing rates
             // remain missing; they are never a guessed multiple.
             if r.native_mfps == Some(0) || r.output_mfps == Some(0) {
                 return None;
             }
-            r.generated_count.map(|n| (r.launch, t, n))
+            r.generated_count.map(|n| (CounterScope::from(r), t, n))
         }) else {
             *self = Self::default();
             return false;
         };
-        if self.last.is_some_and(|(owner, _, _)| owner != launch) {
-            *self = Self::default();
-        }
-        if let Some((_, previous, total)) = self.last {
-            if stamp < previous || (stamp == previous && count != total) {
+        if let Some((old_scope, previous, total)) = self.last
+            && old_scope.launch == scope.launch
+        {
+            if stamp < previous || (stamp == previous && (old_scope != scope || total != count)) {
+                // Withdraw the current claim, but do not make the conflicting
+                // content a baseline for the next independently timed receipt.
                 self.advancing = false;
                 return false;
             }
             if stamp == previous {
                 return self.advancing;
             }
-            self.advancing = count > total
+            // A change in measured producer geometry/mode is a new baseline;
+            // the lifetime count may legitimately include the old mode.
+            self.advancing = old_scope == scope
+                && count > total
                 && stamp.duration_since(previous).is_ok_and(|gap| gap <= HUD_MAX_AGE);
+        } else {
+            self.advancing = false;
         }
-        self.last = Some((launch, stamp, count));
+        self.last = Some((scope, stamp, Some(count)));
         self.advancing
     }
 }
@@ -922,7 +953,12 @@ impl StandaloneHudSampler {
         -> (StandaloneMetrics, Option<LayerReport>, Option<std::time::Instant>)
     {
         let observed_until = self.observed.and_then(|value| value.expires(launch, now));
-        let sample = self.observed.and_then(|value| value.layer);
+        let sample = self.observed.and_then(|value| value.layer).filter(|(stamp, _)| {
+            // A launch revision is not an output/visibility revision. At a
+            // coincident wall stamp we cannot prove this sample followed the
+            // current scope, even if the AppID and launch still match.
+            self.scope_started.is_none_or(|since| *stamp > since)
+        });
         let layer = self.report_lifetime.read(sample, launch, now, wall, observed_until);
         let advancing = self.counter.observe(layer.and_then(|(report, _)|
             sample.map(|(stamp, _)| (stamp, report))));
@@ -1175,6 +1211,97 @@ mod standalone_tests {
     }
 
     #[test]
+    fn w52_lsfg_rotation_rebases_on_measured_mode_change_and_ambiguous_receipt() {
+        use std::time::{Duration, UNIX_EPOCH};
+        let anchor = UNIX_EPOCH + Duration::from_secs(100);
+        let base = LayerReport {
+            launch: (7, 3),
+            native_mfps: Some(40_000),
+            output_mfps: Some(80_000),
+            generated_count: Some(100),
+            sgsr_active: Some(true),
+            render_size: Some((1280, 720)),
+            output_size: Some((1920, 1080)),
+            ..Default::default()
+        };
+        for changed in [
+            LayerReport { render_size: Some((1600, 900)), ..base },
+            LayerReport { output_size: Some((2560, 1440)), ..base },
+            LayerReport { sgsr_active: Some(false), ..base },
+            LayerReport { output_size: None, ..base },
+            LayerReport { legacy: true, ..base },
+        ] {
+            let mut counter = QamCounterWindow::default();
+            let mut observe = |tick, total, report: LayerReport| {
+                counter.observe(Some((anchor + Duration::from_millis(tick),
+                    LayerReport { generated_count: Some(total), ..report })))
+            };
+            assert!(!observe(1, 100, base));
+            assert!(observe(2, 101, base));
+            assert!(!observe(3, 115, changed)); // new geometry, not a new FG claim
+            assert!(!observe(3, 115, changed)); // no new producer receipt
+            assert!(observe(4, 116, changed));
+            assert!(!observe(4, 117, changed));
+            assert!(!observe(4, 116, changed)); // cannot revive the disputed stamp
+            assert!(!observe(5, 116, changed)); // disputed count was not promoted
+            assert!(observe(6, 119, changed));
+            assert!(!observe(7, 120, base)); // returning also rotates
+            assert!(observe(8, 121, base));
+        }
+    }
+
+    #[test]
+    fn w52_lsfg_rotation_standalone_requires_sample_after_output_and_reopen_boundary() {
+        use std::time::{Duration, Instant, UNIX_EPOCH};
+        let base_time = UNIX_EPOCH + Duration::from_secs(100);
+        let mono = Instant::now();
+        let sec = Duration::from_secs(1);
+        let launch = (7, 2);
+        let mut sampler = StandaloneHudSampler::default();
+        let report = LayerReport { launch, native_mfps: Some(60_000),
+            output_mfps: Some(120_000), ..Default::default() };
+        let check = |sampler: &mut StandaloneHudSampler, stamp, tick, count| {
+            let at = mono + tick * sec;
+            sampler.observed = Some(Observed {
+                launch, at, direct: None,
+                layer: Some((base_time + stamp * sec,
+                    LayerReport { generated_count: Some(count), ..report })),
+            });
+            sampler.readout_at(launch, at, base_time + tick * sec).0
+        };
+        sampler.select_scope(Some(launch), Some(4), StandaloneRead::ReportOnly, base_time);
+        assert_eq!(check(&mut sampler, 0, 0, 100), StandaloneMetrics::default());
+        assert_eq!(check(&mut sampler, 1, 1, 101).generated, None);
+        assert_eq!(check(&mut sampler, 2, 2, 102).generated, Some(102));
+        sampler.select_scope(Some(launch), Some(5), StandaloneRead::ReportOnly, base_time + 3 * sec);
+        assert_eq!(check(&mut sampler, 2, 3, 102), StandaloneMetrics::default());
+        assert_eq!(check(&mut sampler, 3, 3, 103), StandaloneMetrics::default());
+        assert_eq!(check(&mut sampler, 4, 4, 104).output_fps, Some(120.0));
+        assert_eq!(check(&mut sampler, 4, 4, 104).generated, None);
+        assert_eq!(check(&mut sampler, 5, 5, 105).generated, Some(105));
+        sampler.hide();
+        sampler.select_scope(Some(launch), Some(5), StandaloneRead::ReportOnly, base_time + 6 * sec);
+        assert_eq!(check(&mut sampler, 6, 6, 106), StandaloneMetrics::default());
+        assert_eq!(check(&mut sampler, 7, 7, 107).generated, None);
+        assert_eq!(check(&mut sampler, 8, 8, 108).generated, Some(108));
+    }
+
+    #[test]
+    fn w52_lsfg_rotation_qam_slow_rate_does_not_echo_zero_or_unknown() {
+        for (raw, expected) in [
+            ("0.0004", "0.001"), ("0.017", "0.017"), ("0.05", "0.05"),
+            ("0.5", "0.5"), ("0.999", "0.999"), ("0", "0.0"), ("41.27", "41.3"),
+        ] {
+            let report = parse_layer_report(
+                format!(r#"{{"app_id":"7","launch_revision":2,"fg_active":true,"native_fps":{raw},"actual_gen_frames":0}}"#).as_bytes(),
+                (7, 2),
+            ).unwrap();
+            assert_eq!(layer_readouts(Some(report)), [expected, t!("Not measured"), "0"]);
+        }
+    }
+
+
+    #[test]
     fn w52_counter_window_rejects_explicit_pause_and_cross_launch_totals() {
         use std::time::{Duration, SystemTime};
         let stamp = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
@@ -1352,7 +1479,11 @@ pub(super) fn format_inventory(snapshot: &FrameGenSnapshot) -> Option<String> {
 pub(super) fn layer_readouts(report: Option<LayerReport>) -> [String; 3] {
     let r = report.unwrap_or_default();
     let missing = t!("Not measured");
-    let rate = |n: Option<u32>| n.map_or_else(|| missing.to_owned(), |v| format!("{:.1}", f64::from(v) / 1000.0));
+    let rate = |n: Option<u32>| match n {
+        None => missing.to_owned(),
+        Some(v @ 1..=999) => format!("0.{v:03}").trim_end_matches('0').to_owned(),
+        Some(v) => format!("{:.1}", f64::from(v) / 1000.0),
+    };
     [rate(r.native_mfps), rate(r.output_mfps),
         r.generated_count.map_or_else(|| missing.to_owned(), |v| v.to_string())]
 }
