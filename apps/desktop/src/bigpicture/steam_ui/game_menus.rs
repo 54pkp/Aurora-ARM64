@@ -49,6 +49,8 @@ use super::primitives::{self, SpButtonKind, SpDropdownOutcome};
 
 #[path = "game_menu_row_paint.rs"]
 mod game_menu_row_paint;
+#[cfg(test)]
+mod row_integration_tests;
 use game_menu_row_paint::{GearRowTone, paint_gear_context_chevron, paint_gear_row_face};
 
 #[path = "general_fold.rs"]

@@ -32,6 +32,8 @@ use steam_osk::layout_candidate_bar;
 use egui::{Align2, Color32, FontId, Id, Painter, Pos2, Rect, Stroke, StrokeKind, Ui, pos2, vec2};
 
 mod trigger_click;
+#[cfg(test)]
+mod draft_integration_tests;
 
 const OSK_PREFS_CTX_KEY: &str = "aurora_osk_prefs";
 
