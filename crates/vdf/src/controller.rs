@@ -793,6 +793,9 @@ impl LayoutDocument {
             let name = (1..=3*MAX_SETS+1).map(|n|format!("AuroraSet_{n}")).find(|s|
                 !presets.iter().any(|p|p.str("name").is_some_and(|n|n.eq_ignore_ascii_case(s)))
                     && !["actions","action_layers"].iter().any(|k|m.obj(k).is_some_and(|o|o.get(s).is_some()))
+                    // Do not resurrect a deleted target by recycling its generated key.
+                    && !m.obj(CURSOR_OPTIONS).is_some_and(|opts| [CursorVisibility::Visible, CursorVisibility::Hidden]
+                        .iter().any(|side| opts.str(side.field()).is_some_and(|old| old.eq_ignore_ascii_case(s))))
             ).ok_or("no free action-set key")?;
             let defs = edit_obj(m,"actions")?;
             defs.0.push((name.clone(),Value::Obj(Obj::default().with("title",title))));
@@ -833,6 +836,190 @@ impl LayoutDocument {
     }
 }
 
+
+
+/// Stable base-preset keys in this local document. Not the legacy startup
+/// selection, a Steam account setting, or evidence of a live controller switch.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CursorActionSets {
+    pub visible: Option<String>,
+    pub hidden: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CursorVisibility {
+    Visible,
+    Hidden,
+}
+impl CursorVisibility {
+    fn field(self) -> &'static str {
+        match self {
+            Self::Visible => "cursor_visible_action_set_key",
+            Self::Hidden => "cursor_hidden_action_set_key",
+        }
+    }
+}
+
+impl CursorActionSets {
+    pub fn target(&self, visibility: CursorVisibility) -> Option<&str> {
+        match visibility {
+            CursorVisibility::Visible => self.visible.as_deref(),
+            CursorVisibility::Hidden => self.hidden.as_deref(),
+        }
+    }
+}
+
+const CURSOR_OPTIONS: &str = "misc_action_set_settings";
+
+impl LayoutDocument {
+    /// Re-resolve against the current base sets. A removed target is inactive,
+    /// never mapped by title, preset position, layer name or default fallback.
+    /// Structurally ambiguous documents are rejected rather than normalized.
+    pub fn cursor_action_sets(&self) -> SetEditResult<CursorActionSets> {
+        let rows = self.editable_action_sets()?;
+        let Some(settings) = set_obj(self.mappings(), CURSOR_OPTIONS)? else {
+            return Ok(CursorActionSets::default());
+        };
+        let read = |side: CursorVisibility| -> SetEditResult<Option<String>> {
+            Ok(set_str(settings, side.field())?
+                .filter(|key| rows.iter().any(|(name, _)| name == *key))
+                .map(str::to_owned))
+        };
+        Ok(CursorActionSets {
+            visible: read(CursorVisibility::Visible)?,
+            hidden: read(CursorVisibility::Hidden)?,
+        })
+    }
+
+    /// Update one option only. None clears just its key. Preserve the sibling
+    /// (including an imported orphan), unrelated/duplicate vendor fields and
+    /// their order. Missing options in legacy documents require no migration.
+    pub fn set_cursor_action_set(
+        &mut self,
+        side: CursorVisibility,
+        key: Option<&str>,
+    ) -> SetEditResult<()> {
+        self.cursor_action_sets()?; // reject duplicate or ill-typed fields on either side
+        if let Some(key) = key {
+            if !self.editable_action_sets()?.iter().any(|(name, _)| name == key) {
+                return Err("unknown base action set");
+            }
+        }
+        let field = side.field();
+        let m = self.mappings();
+        let existing = set_obj(m, CURSOR_OPTIONS)?
+            .map(|settings| set_str(settings, field)).transpose()?.flatten();
+        if existing == key || (key.is_none() && existing == Some("")) { return Ok(()); }
+        self.with_set_edit(|m| {
+            let settings = edit_obj(m, CURSOR_OPTIONS)?;
+            if let Some(key) = key {
+                edit_text(settings, field, key);
+            } else {
+                settings.0.retain(|(name, _)| !name.eq_ignore_ascii_case(field));
+                if settings.0.is_empty() {
+                    m.0.retain(|(name, _)| !name.eq_ignore_ascii_case(CURSOR_OPTIONS));
+                }
+            }
+            Ok(())
+        })
+    }
+}
+
+
+#[cfg(test)]
+mod w52_cursor_action_set_tests {
+    use super::*;
+    use CursorVisibility::{Hidden, Visible};
+
+    // All documents in these tests are built in memory, never read from Steam.
+    const A: &str = r#""preset" { "id" "10" "name" "A" "vendor" "1" "vendor" "2" }"#;
+    const B: &str = r#""preset" { "id" "11" "name" "B" }"#;
+    fn fixture(presets: &[&str], options: &str) -> LayoutDocument {
+        let text = format!(r#""controller_mappings" {{
+            "actions" {{ "A" {{ "title" "Same label" }} "B" {{ "title" "Same label" }} }}
+            "action_layers" {{ "Layer" {{ "title" "Overlay" }} }}
+            "preset" {{ "id" "22" "name" "Layer" }}
+            {} {} "ext" "a" "ext" "b" }} "top_extension" {{ "x" "1" "x" "2" }}"#,
+            presets.join(" "), options);
+        LayoutDocument::parse(&text).unwrap()
+    }
+
+    #[test]
+    fn w52_cursor_sides_round_trip_without_touching_startup_or_vendor_data() {
+        let original = fixture(&[A,B],
+            r#""aurora_legacy_startup_set" "B" "misc_action_set_settings" { "vendor" "left" "vendor" "right" }"#);
+        let mut d = original.clone();
+        let legacy = d.legacy_map();
+        assert_eq!(d.cursor_action_sets().unwrap(), CursorActionSets::default());
+        d.set_cursor_action_set(Visible, Some("A")).unwrap();
+        assert_eq!(d.cursor_action_sets().unwrap().hidden, None);
+        d.set_cursor_action_set(Hidden, Some("B")).unwrap();
+        d = LayoutDocument::parse(&d.write()).unwrap();
+        assert_eq!(d.cursor_action_sets().unwrap().target(Visible), Some("A"));
+        assert_eq!(d.cursor_action_sets().unwrap().target(Hidden), Some("B"));
+        assert_eq!(d.custom_legacy_startup_set(),Some("B"));
+        assert_eq!(d.legacy_map(), legacy);
+        let unchanged = d.write();
+        for invalid in ["Same label", "0", "a", "Layer", "Missing", ""] {
+            assert!(d.set_cursor_action_set(Visible, Some(invalid)).is_err());
+            assert_eq!(d.write(),unchanged);
+        }
+        d.set_cursor_action_set(Visible, Some("B")).unwrap(); // both may select the same set
+        d.set_cursor_action_set(Hidden, None).unwrap();
+        assert_eq!(d.cursor_action_sets().unwrap().target(Visible), Some("B"));
+        d.set_cursor_action_set(Visible, None).unwrap();
+        assert_eq!(d,original); // all unknown ordered fields including duplicates restored
+    }
+
+    #[test]
+    fn w52_cursor_reorder_rename_delete_and_id_reuse_never_use_caption_or_index() {
+        let stored = r#""misc_action_set_settings" { "cursor_visible_action_set_key" "A" "cursor_hidden_action_set_key" "B" }"#;
+        let mut reordered = fixture(&[B,A], stored);
+        reordered.rename_action_set("A","Renamed").unwrap();
+        assert_eq!(reordered.cursor_action_sets().unwrap().target(Visible),Some("A"));
+        assert_eq!(reordered.cursor_action_sets().unwrap(),fixture(&[A,B],stored).cursor_action_sets().unwrap());
+        // Definition and equal caption survive, another preset even takes its numeric id.
+        let mut gone = fixture(&[B, r#""preset" { "id" "10" "name" "Replacement" }"#], stored);
+        assert_eq!(gone.cursor_action_sets().unwrap(),CursorActionSets{visible:None,hidden:Some("B".into())});
+        gone.set_cursor_action_set(Hidden, Some("Replacement")).unwrap();
+        assert_eq!(gone.mappings().obj(CURSOR_OPTIONS).unwrap().str(Visible.field()),Some("A"));
+        gone.set_cursor_action_set(Visible,None).unwrap();
+        assert_eq!(gone.cursor_action_sets().unwrap().target(Hidden),Some("Replacement"));
+        let mut orphan = fixture(&[B],r#""misc_action_set_settings" { "cursor_visible_action_set_key" "AuroraSet_1" }"#);
+        assert_ne!(orphan.add_action_set("New role").unwrap(),"AuroraSet_1");
+        assert_eq!(orphan.cursor_action_sets().unwrap().visible,None);
+    }
+
+    #[test]
+    fn w52_cursor_legacy_empty_and_ambiguous_documents_fail_without_mutation() {
+        let mut old = LayoutDocument::parse(r#""controller_mappings" { "preset" { "name" "Legacy" } }"#).unwrap();
+        let baseline = old.clone();
+        old.set_cursor_action_set(Visible,None).unwrap();
+        assert_eq!(old,baseline);
+        old.set_cursor_action_set(Visible,Some("Legacy")).unwrap();
+        old.set_cursor_action_set(Visible,None).unwrap();
+        assert_eq!(old,baseline); // last created option leaves no empty scaffolding
+        let mut empty = fixture(&[],r#""misc_action_set_settings" { "cursor_hidden_action_set_key" "" }"#);
+        let exact = empty.clone();
+        assert_eq!(empty.cursor_action_sets().unwrap(),CursorActionSets::default());
+        empty.set_cursor_action_set(Hidden,None).unwrap();
+        assert_eq!(empty,exact);
+        assert!(empty.set_cursor_action_set(Hidden,Some("A")).is_err());
+        for mut bad in [
+            fixture(&[A,r#""preset" { "id" "10" "name" "Other" }"#],""),
+            fixture(&[A,r#""preset" { "id" "11" "name" "a" }"#],""),
+            fixture(&[A],r#""misc_action_set_settings" {} "MISC_ACTION_SET_SETTINGS" {}"#),
+            fixture(&[A],r#""misc_action_set_settings" "legacy scalar""#),
+            fixture(&[A],r#""misc_action_set_settings" { "cursor_visible_action_set_key" "A" "CURSOR_VISIBLE_ACTION_SET_KEY" "A" }"#),
+            fixture(&[A],r#""misc_action_set_settings" { "cursor_hidden_action_set_key" {} }"#),
+        ] {
+            let bytes = bad.write();
+            assert!(bad.cursor_action_sets().is_err());
+            assert!(bad.set_cursor_action_set(Visible,Some("A")).is_err());
+            assert_eq!(bad.write(),bytes);
+        }
+    }
+}
 
 #[cfg(test)]
 mod w42_action_set_edit_tests {
