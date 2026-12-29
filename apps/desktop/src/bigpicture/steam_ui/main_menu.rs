@@ -814,7 +814,15 @@ pub(crate) fn draw_with_shortcut(
     } else if let Some(grid) = idle_grid {
         layout.bounds = grid.bounds;
     }
-    if !primitives::rect_is_finite(layout.bounds) {
+    // The child painter/Focus share an explicitly set clip. During an
+    // AppRunning transition or a clipped host viewport, never replace that
+    // parent aperture with a wider drawer rect: the final Exit row would look
+    // reachable in the child even where the host cannot present it. Compute
+    // the actual body and scroll range inside the same aperture instead.
+    if has_running {
+        layout.bounds = layout.bounds.intersect(ui.clip_rect());
+    }
+    if !primitives::rect_is_finite(layout.bounds) || !layout.bounds.is_positive() {
         selection.clear_presentation();
         return (None, false);
     }
@@ -1344,6 +1352,77 @@ mod tests {
             assert!(bounds.contains_rect(rect.unwrap()), "Exit clipped at scale {s}");
             assert_eq!(current, Some(main_menu_item_id("stop")));
             assert_eq!(act, Some(MainMenuTarget::ExitGame(42)));
+        }
+    }
+
+    #[test]
+    fn w51_running_exit_uses_clipped_offset_host_aperture_for_focus_and_touch() {
+        use crate::bigpicture::focus::Dir;
+        use egui::{Event, Modifiers, PointerButton};
+        let screen = Rect::from_min_size(pos2(37.0, 23.0), vec2(640.0, 360.0));
+        let host = Rect::from_min_max(screen.min + vec2(12.0, 9.0), screen.max - vec2(27.0, 52.0));
+        let game = MainMenuRunningGame {
+            app_id: 42, name: "Synthetic long game title for clipped viewport".repeat(3),
+            icon_uri: None, in_game: true, notes_available: true,
+            recording_available: true, recording: None, can_switch_windows: false,
+        };
+        let rows = build_running_game_rows(&game);
+        let model = MainMenuModel {
+            running_game: Some(game), ..sample_idle_model(MainMenuRoute::Home)
+        };
+        let scope = MainMenuScope { owner: 1, login: 2, playing_revision: 3, page: 4 };
+        let changed = MainMenuScope { playing_revision: 5, ..scope };
+        let key = main_menu_item_id("stop");
+        let click = |pos, pressed| Event::PointerButton {
+            pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+        };
+        for s in [1.0, 1.25, 1.5] {
+            let ctx = egui::Context::default();
+            let mut focus = Focus::default();
+            let mut scroll = Scroller::default();
+            let mut selection = MainMenuSelection::default();
+            let actual = compute_main_menu_bounds(screen, s, true).intersect(host);
+            let mut time = 0.0;
+            let mut frame = |dir, press, events, owner, extent| {
+                time += 1.0 / 30.0;
+                let mut target = None;
+                ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), time: Some(time), events, ..Default::default()
+                }, |ui| {
+                    ui.set_clip_rect(host);
+                    focus.begin_drawer(ui, dir, press, |_| false, true);
+                    target = draw(&mut focus, &mut scroll, &mut selection, owner, ui,
+                        screen, s, extent, 0.0, false, true, true, true, &model, None).0;
+                }).textures_delta.clear();
+                (target, focus.current, focus.focused().map(|(r, _)| r))
+            };
+            assert_eq!(frame(None, false, vec![], scope, 1.0).1, Some(rows[0].id));
+            for row in &rows[1..] {
+                let (target, focused, _) = frame(Some(Dir::Down), false, vec![], scope, 1.0);
+                assert_eq!(target, None);
+                assert_eq!(focused, Some(row.id));
+            }
+            for _ in 0..90 { frame(None, false, vec![], scope, 1.0); }
+            let (target, focused, rect) = frame(None, false, vec![], scope, 1.0);
+            assert_eq!(target, None);
+            assert_eq!(focused, Some(key));
+            let rect = rect.expect("real focused Exit row");
+            assert!(actual.contains_rect(rect), "Exit row escaped host aperture at {s}: {rect:?}");
+            let pos = rect.center();
+            assert_eq!(frame(None, false, vec![Event::PointerMoved(pos), click(pos, true)], scope, 1.0).0, None);
+            assert_eq!(frame(None, false, vec![click(pos, false)], changed, 1.0).0, None,
+                "stale release may not select a new launch");
+            assert_eq!(frame(None, true, vec![], changed, 0.95).0, None,
+                "moving drawer may not select the dangerous opener");
+            frame(None, false, vec![], changed, 1.0);
+            let (_, focused, rect) = frame(None, false, vec![], changed, 1.0);
+            assert_eq!(focused, Some(key));
+            let rect = rect.unwrap();
+            assert!(actual.contains_rect(rect));
+            let pos = rect.center();
+            assert_eq!(frame(None, false, vec![Event::PointerMoved(pos), click(pos, true)], changed, 1.0).0, None);
+            assert_eq!(frame(None, false, vec![click(pos, false)], changed, 1.0).0,
+                Some(MainMenuTarget::ExitGame(42)), "fresh touch opens the review, not a command");
         }
     }
 
