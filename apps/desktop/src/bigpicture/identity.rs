@@ -181,6 +181,42 @@ pub(super) fn conflict_notice(state: &State, app: AppId) -> Option<ConflictNotic
     project_conflict(state, &projection(state, app))
 }
 
+/// The actor's PreferredLenderBusy variant also covers an owned required
+/// copy. A saved preference is catalogue metadata, not a substitution for
+/// the viewer's own occupied copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BusyCopyKind { Own, Preferred, Unverified }
+
+fn busy_copy_kind(state: &State, status: &AppFamilyStatus, lender: SteamId) -> BusyCopyKind {
+    let Some(me) = viewer(state).filter(|id| *id != 0) else { return BusyCopyKind::Unverified; };
+    if lender == 0 { return BusyCopyKind::Unverified; }
+    match &status.ownership {
+        Ownership::Owned { family_copies, .. } if lender == me && *family_copies > 1 =>
+            BusyCopyKind::Own,
+        Ownership::Borrowed { lender: Some(selected), owners, preferred_selected: true }
+            if *selected == lender && lender != me && !owners.contains(&me)
+                && owners.contains(&lender) && status.source == CopySource::Preferred(lender) =>
+            BusyCopyKind::Preferred,
+        _ => BusyCopyKind::Unverified,
+    }
+}
+
+fn busy_copy_title(kind: BusyCopyKind) -> &'static str {
+    match kind {
+        BusyCopyKind::Own => t!("Your copy is in use"),
+        BusyCopyKind::Preferred => t!("Preferred copy in use"),
+        BusyCopyKind::Unverified => t!("Copy availability unknown"),
+    }
+}
+
+/// Keep catalogue attribution separate from an unproved required-copy
+/// conflict. Never use the selected-source metadata to invent who is busy.
+fn report_source_current(state: &State, view: &FamilyProjection) -> bool {
+    view.current_report() && !matches!(view.status.conflict(),
+        Some(LenderConflict::PreferredLenderBusy { lender, .. })
+            if busy_copy_kind(state,&view.status,*lender) == BusyCopyKind::Unverified)
+}
+
 fn project_conflict(state: &State, view: &FamilyProjection) -> Option<ConflictNotice> {
     if !view.scoped_report() { return None; }
     let status = &view.status;
@@ -212,8 +248,11 @@ fn project_conflict(state: &State, view: &FamilyProjection) -> Option<ConflictNo
             ConflictNotice { title, detail, blocked: true }
         }
         LenderConflict::PreferredLenderBusy { lender, active_player, free_copies, .. } => {
-            let title = t!("Preferred copy in use").to_string();
-            let detail = if active_player == lender {
+            let kind = busy_copy_kind(state,status,*lender);
+            let title = busy_copy_title(kind).to_owned();
+            let detail = if kind == BusyCopyKind::Unverified {
+                t!("Copy use not verified").to_owned()
+            } else if active_player == lender {
                 t!("{member}'s copy is in use. {n} other family copy available.", member = label(state, *lender), n = free_copies)
             } else {
                 t!("{player} is using {lender}'s copy. {n} other family copy available.", player = label(state, *active_player), lender = label(state, *lender), n = free_copies)
@@ -230,14 +269,15 @@ pub(super) fn family_note(state: &State, app: AppId) -> String {
 fn project_family_note(state: &State, view: &FamilyProjection) -> String {
     let Some(who) = current(state) else { return String::new() };
     let current_report = view.current_report();
+    let current_source = report_source_current(state,view);
     let note: String = match view.status.source {
         CopySource::Offline => t!("Family sharing cannot be checked offline.").into(),
         CopySource::Unknown => t!("Copy source unknown. Check Family in desktop settings.").into(),
         CopySource::NoFamily => t!("No family in the last Steam report.").into(),
         CopySource::Excluded => t!("Steam last listed this game as excluded from family sharing.").into(),
-        CopySource::Multiple if current_report => t!("Multiple family copies were listed. Preferred copy unknown.").into(),
-        CopySource::Sole(id) if current_report => t!("Last reported sole owner: {member}", member = label(state, id)),
-        CopySource::Preferred(id) if current_report => t!("Last reported preferred copy: {member}", member = label(state, id)),
+        CopySource::Multiple if current_source => t!("Multiple family copies were listed. Preferred copy unknown.").into(),
+        CopySource::Sole(id) if current_source => t!("Last reported sole owner: {member}", member = label(state, id)),
+        CopySource::Preferred(id) if current_source => t!("Last reported preferred copy: {member}", member = label(state, id)),
         CopySource::Multiple | CopySource::Sole(_) | CopySource::Preferred(_) => generic_family_source(),
     };
     if let Some(conflict) = project_conflict(state, view) {
@@ -359,9 +399,10 @@ fn project_family_detail(
     let review = if review_available { FamilyRemedy::ReviewCopies } else { FamilyRemedy::NoAction };
     // A membership source is not proof that the old selected lender remains
     // current while the exact per-app report is unknown or revoked.
+    let current_source = report_source_current(state,view);
     let source: String = match status.source {
-        CopySource::Sole(id) if borrowed && current_report => t!("Borrowed from {member}", member = label(state, id)),
-        CopySource::Preferred(id) if borrowed && current_report => t!("Last reported preferred copy: {member}", member = label(state, id)),
+        CopySource::Sole(id) if borrowed && current_source => t!("Borrowed from {member}", member = label(state, id)),
+        CopySource::Preferred(id) if borrowed && current_source => t!("Last reported preferred copy: {member}", member = label(state, id)),
         CopySource::Multiple | CopySource::Sole(_) | CopySource::Preferred(_) if borrowed =>
             generic_family_source(),
         CopySource::Excluded if needs_family => t!("Steam last listed this game as excluded from family sharing.").into(),
@@ -372,8 +413,13 @@ fn project_family_detail(
             if current_report && (borrowed || confirmed_owned) && (needs_family || *total_copies > 1) =>
             (format!("{}: {free_copies}/{total_copies}", free_copies_label()), None),
         Availability::Available { .. } if current_report && confirmed_owned => return None,
-        Availability::Conflict(LenderConflict::PreferredLenderBusy { free_copies, total_copies, .. }) if current_report =>
-            (format!("{} · {}: {free_copies}/{total_copies}", t!("Preferred copy in use"), free_copies_label()), Some(review)),
+        Availability::Conflict(LenderConflict::PreferredLenderBusy { lender, free_copies, total_copies, .. }) if current_report => {
+            let kind = busy_copy_kind(state,status,*lender);
+            let title = busy_copy_title(kind);
+            let occupancy = if kind == BusyCopyKind::Unverified { title.to_owned() }
+                else { format!("{title} \u{00b7} {}: {free_copies}/{total_copies}", free_copies_label()) };
+            (occupancy, Some(review))
+        },
         Availability::Conflict(LenderConflict::AllCopiesInUse { .. }) if current_report =>
             (t!("All family copies in use").into(), Some(review)),
         // Even an expired conflict keeps the existing negative remedy; neither
@@ -511,6 +557,71 @@ mod tests {
         s.apply(&Event::Link(Link::Offline));
         assert!(display_remaining(&s, 10).is_none());
         assert!(!family_note(&s, 10).contains("#8"));
+    }
+
+    #[test]
+    fn w52_owned_busy_required_copy_is_not_the_saved_preferred_relative() {
+        let mut s = view(|f| {
+            f.members.push(FamilyMember { steam_id: 9, role: FamilyRole::Adult, ..Default::default() });
+            f.shared[0].owners = vec![7,8];
+            f.preferred.push((10,8));
+        });
+        report(&mut s,vec![FamilyPlayingMember { member:9,owner:7 }]);
+        let projected=projection(&s,10);
+        assert!(projected.current_report());
+        assert!(matches!(&projected.status.ownership,Ownership::Owned { preferred_lender:Some(8),.. }));
+        assert!(matches!(projected.status.conflict(),
+            Some(LenderConflict::PreferredLenderBusy { lender:7,free_copies:1,total_copies:2,.. })));
+        assert_eq!(busy_copy_kind(&s,&projected.status,7),BusyCopyKind::Own);
+        assert_eq!(busy_copy_kind(&s,&projected.status,8),BusyCopyKind::Unverified);
+        let notice=project_conflict(&s,&projected).unwrap();
+        assert_eq!(notice.title,t!("Your copy is in use"));
+        assert_ne!(notice.title,t!("Preferred copy in use"));
+        assert!(!notice.blocked);
+        assert!(notice.detail.contains("#9") && notice.detail.contains("#7"));
+        assert!(!notice.detail.contains("#8"));
+        let note=project_family_note(&s,&projected);
+        assert!(note.contains(&notice.title));
+        assert!(!note.contains(t!("Preferred copy in use")));
+        let detail=project_family_detail(&s,10,&mut FamilyRecheck::default(),&projected).unwrap();
+        assert!(detail.occupancy.starts_with(&notice.title) && detail.occupancy.contains("1/2"));
+        assert_eq!(detail.remedy,Some(FamilyRemedy::ReviewCopies));
+        assert!(!detail.needs_family);
+    }
+
+    #[test]
+    fn w52_preferred_required_copy_keeps_label_only_with_exact_matching_evidence() {
+        let mut s=view(|f| {
+            f.members.push(FamilyMember { steam_id:9,role:FamilyRole::Adult,..Default::default() });
+            f.shared[0].owners=vec![8,9]; f.preferred.push((10,8));
+        });
+        report(&mut s,vec![FamilyPlayingMember {member:9,owner:8}]);
+        let mut projected=projection(&s,10);
+        assert!(projected.current_report());
+        assert_eq!(busy_copy_kind(&s,&projected.status,8),BusyCopyKind::Preferred);
+        let notice=project_conflict(&s,&projected).unwrap();
+        assert_eq!(notice.title,t!("Preferred copy in use"));
+        assert!(notice.detail.contains("#8") && notice.detail.contains("#9"));
+        assert!(!notice.blocked);
+        let detail=project_family_detail(&s,10,&mut FamilyRecheck::default(),&projected).unwrap();
+        assert!(detail.occupancy.starts_with(&notice.title) && detail.occupancy.contains("1/2"));
+        let remedy=detail.remedy;
+        // Deliberately contradictory synthetic attribution must not borrow the
+        // other saved preferred copy's label or reveal named people/counts.
+        projected.status.availability=Availability::Conflict(LenderConflict::PreferredLenderBusy {
+            lender:9,active_player:8,free_copies:1,total_copies:2,
+        });
+        assert_eq!(busy_copy_kind(&s,&projected.status,9),BusyCopyKind::Unverified);
+        let notice=project_conflict(&s,&projected).unwrap();
+        assert_eq!(notice.title,t!("Copy availability unknown"));
+        assert_eq!(notice.detail,t!("Copy use not verified"));
+        assert!(!notice.blocked);
+        let note=project_family_note(&s,&projected);
+        assert!(!note.contains("#8") && !note.contains("#9"));
+        let detail=project_family_detail(&s,10,&mut FamilyRecheck::default(),&projected).unwrap();
+        assert_eq!(detail.occupancy,t!("Copy availability unknown"));
+        assert_eq!(detail.remedy,remedy);
+        assert!(!detail.source.contains("#8") && !detail.source.contains("#9"));
     }
 
     #[test]

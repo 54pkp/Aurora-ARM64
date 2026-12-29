@@ -161,6 +161,14 @@ fn readout(key: &'static str, label: impl Into<Cow<'static, str>>, value: Option
     }
 }
 
+fn default_route_readouts(interfaces: [Option<&str>; 2]) -> [Readout; 2] {
+    let label = t!("Default route");
+    [
+        readout("default-iface4", route_label(label, "IPv4"), interfaces[0]),
+        readout("default-iface6", route_label(label, "IPv6"), interfaces[1]),
+    ]
+}
+
 fn route_label(interface: &str, label: &str) -> String {
     format!("{interface} · {label}")
 }
@@ -652,6 +660,28 @@ pub(super) fn draw_with_ipv6(
     ethernet: Option<&EthernetReadback>,
     wifi_rate_kbps: Option<u64>,
 ) -> BodyResult {
+    draw_with_default_route_interfaces(
+        ui, focus, clip, span, start_y, scale, active, place,
+        snapshot, ipv6, ethernet, wifi_rate_kbps, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_with_default_route_interfaces(
+    ui: &Ui,
+    focus: &mut Focus,
+    clip: Rect,
+    span: Rangef,
+    start_y: f32,
+    scale: f32,
+    active: bool,
+    place: Place,
+    snapshot: &CachedNetwork<'_>,
+    ipv6: Option<CachedIpv6>,
+    ethernet: Option<&EthernetReadback>,
+    wifi_rate_kbps: Option<u64>,
+    default_interfaces: Option<[Option<&str>; 2]>,
+) -> BodyResult {
     let s = primitives::sanitize_scale(scale);
     let clip = clip.intersect(ui.clip_rect());
     let active = active && ui.is_enabled();
@@ -680,7 +710,9 @@ pub(super) fn draw_with_ipv6(
     let extended = ipv6.map(|sample| project_ipv6(snapshot, sample));
     for readout in [status, ssid, ipv4, gateway].into_iter()
         .chain(extended.into_iter().flatten()).chain([dns, wifi_rate_readout(snapshot, wifi_rate_kbps)])
-        .chain(ethernet.into_iter().flat_map(ethernet_readouts)).chain([clock])
+        .chain(ethernet.into_iter().flat_map(ethernet_readouts))
+        .chain(default_interfaces.into_iter().flat_map(default_route_readouts))
+        .chain([clock])
     {
         let layout = ReadoutLayout::new(&p, span, s, readout.label.as_ref(), &readout.value);
         let min_h = if matches!(readout.key, "dns" | "clock" | "wired-dns") { 76.0 } else { 60.0 };
