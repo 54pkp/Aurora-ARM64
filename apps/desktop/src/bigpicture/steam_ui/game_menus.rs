@@ -87,6 +87,29 @@ pub(crate) enum GamePropertiesTab {
     Feedback,
 }
 
+// AppProperties_PrivacyPage has its own context, separate from account/profile
+// Privacy. This static caption does not depend on installed Steam UI assets.
+fn properties_privacy_label(lang: i18n::Lang) -> &'static str {
+    use i18n::Lang;
+    match lang {
+        Lang::English => "Privacy",
+        Lang::Russian => "Конфиденциальность",
+        Lang::French => "Confidentialité",
+        Lang::Spanish => "Privacidad",
+        Lang::SimplifiedChinese => "私密管理",
+    }
+}
+
+#[test]
+fn w52_properties_privacy_label_is_not_the_account_label() {
+    use i18n::Lang;
+    assert_eq!(
+        Lang::ALL.map(properties_privacy_label),
+        ["Privacy", "Confidentialité", "Privacidad", "Конфиденциальность", "私密管理"],
+    );
+    assert_eq!(t!("Privacy", @lang Lang::SimplifiedChinese), "隐私");
+}
+
 impl GamePropertiesTab {
     // Baseline regular-game rail, independently covered by existing geometry tests.
     #[cfg(test)]
@@ -122,7 +145,7 @@ impl GamePropertiesTab {
             Self::Dlc => t!("DLC"),
             Self::Workshop => t!("Workshop"),
             Self::GameRecording => t!("Game Recording"),
-            Self::Privacy => t!("Privacy"),
+            Self::Privacy => properties_privacy_label(i18n::language()),
             Self::Customization => t!("Customization"),
             Self::Shortcut => t!("Shortcut"),
             Self::Feedback => t!("Feedback"),
@@ -5301,22 +5324,20 @@ fn property_managed_resolution_hint(saved: Result<Option<PropertyResolutionLimit
 }
 
 #[cfg(any(test, target_os = "linux"))]
-fn property_resolution_caption_hint(status: &str, help: bool, keyboard: bool, no_saved_cap: bool) -> String {
-    if !help { return status.to_owned(); }
-    let hint = format!("{} · {}", if keyboard { "F4" } else { "Y" }, t!("Learn more"));
-    if no_saved_cap && status == t!("No game resolution cap saved.") { hint }
-    else { format!("{status} · {hint}") }
+fn property_resolution_caption_status(status: &str, help: bool, no_saved_cap: bool) -> Option<&str> {
+    // Only the verified idle/no-cap status is redundant with compact help.
+    (!help || !no_saved_cap || status != t!("No game resolution cap saved.")).then_some(status)
 }
 
 #[test]
 fn w50_property_resolution_help_uses_only_current_input_hint_and_keeps_actual_failure() {
     let no_cap = t!("No game resolution cap saved.");
     let failed = t!("Game resolution request rejected.");
-    assert_eq!(property_resolution_caption_hint(no_cap, true, false, true), format!("Y · {}", t!("Learn more")));
-    assert_eq!(property_resolution_caption_hint(no_cap, true, true, true), format!("F4 · {}", t!("Learn more")));
-    assert!(property_resolution_caption_hint(failed, true, false, true).contains(failed));
-    assert!(property_resolution_caption_hint(failed, true, true, true).contains(failed));
-    assert_eq!(property_resolution_caption_hint(failed, false, false, false), failed);
+    assert_eq!(property_resolution_caption_status(no_cap, true, true), None);
+    assert_eq!(property_resolution_caption_status(no_cap, true, false), Some(no_cap));
+    assert_eq!(property_resolution_caption_status(no_cap, false, true), Some(no_cap));
+    assert_eq!(property_resolution_caption_status(failed, true, true), Some(failed));
+    assert_eq!(property_resolution_caption_status(failed, false, false), Some(failed));
 }
 
 #[cfg(any(test, target_os = "linux"))]
@@ -6091,6 +6112,76 @@ fn paint_properties_card_toggle_mode(
         }
     }
     hit.activated
+}
+
+// Keep a short note in the existing toggle. If it would ellipsize, put the full
+// explanation below the original hit rect, in the same scrollable form.
+fn properties_local_privacy_note(
+    p: &egui::Painter,
+    row: Rect,
+    note: &str,
+    s: f32,
+    odin: bool,
+) -> Option<(Rect, std::sync::Arc<egui::Galley>)> {
+    let (pad, track, hit_outset) = if odin {
+        ((12.0 * s).min(row.width() * 0.08),
+            (SpMetrics::TOGGLE_WIDTH * s).min(row.width() * 0.25), 0.0)
+    } else {
+        let pad = 14.0 * s;
+        (pad, (SpMetrics::TOGGLE_WIDTH * s).min((row.width() - 2.0 * pad).max(0.0)),
+            ((paint::MIN_HIT_TARGET_PX - row.height()) * 0.5).max(0.0))
+    };
+    let inline_width = (row.width() - 2.0 * pad - track - 12.0 * s).max(1.0);
+    let font = w::font(SpTypography::FIELD_DESC * s);
+    if paint::text_width(p, note, font.clone()) <= inline_width {
+        return None;
+    }
+    let note_pad = pad.min(row.width() * 0.25);
+    let note_width = (row.width() - 2.0 * note_pad).max(1.0);
+    let mut job = egui::text::LayoutJob::simple(
+        note.to_owned(), font, SpPalette::GREYNEUTRAL_11, note_width,
+    );
+    job.wrap.break_anywhere = true;
+    let galley = p.layout_job(job);
+    let rect = Rect::from_min_size(
+        pos2(row.left() + note_pad, row.bottom() + hit_outset + 4.0 * s),
+        vec2(note_width, galley.size().y),
+    );
+    Some((rect, galley))
+}
+
+#[test]
+fn w52_properties_local_privacy_wraps_without_extending_the_toggle_hit() {
+    let ctx = egui::Context::default();
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 720.0));
+    let mut checked = 0;
+    let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+        |ui| {
+            for lang in i18n::Lang::ALL {
+                let note = t!("Aurora only. Steam account privacy is unchanged.", @lang lang);
+                for s in [1.0, 1.42, 1.5] {
+                    let natural = paint::text_width(ui.painter(), note, w::font(SpTypography::FIELD_DESC * s));
+                    let narrow = Rect::from_min_size(pos2(20.0, 80.0), vec2(natural * 0.58, 34.0 * s));
+                    let wide = Rect::from_min_size(narrow.min, vec2(natural + 120.0 * s, 64.0 * s));
+                    for odin in [false, true] {
+                        assert!(properties_local_privacy_note(ui.painter(), wide, note, s, odin).is_none());
+                        let (bounds, galley) = properties_local_privacy_note(ui.painter(), narrow, note, s, odin)
+                            .expect("a caption too long for the toggle stays readable");
+                        let hit_bottom = if odin { narrow.bottom() } else {
+                            narrow.center().y + narrow.height().max(paint::MIN_HIT_TARGET_PX) * 0.5
+                        };
+                        assert!(bounds.top() > hit_bottom);
+                        assert!(bounds.left() >= narrow.left() && bounds.right() <= narrow.right() + 0.01);
+                        assert!(galley.rows.len() > 1 && !galley.elided, "{lang:?} {s} {odin}");
+                        assert!(galley.size().x <= bounds.width() + 1.0);
+                        assert!((bounds.height() - galley.size().y).abs() < 0.01);
+                        checked += 1;
+                    }
+                }
+            }
+        });
+    output.textures_delta.clear();
+    assert_eq!(checked, 30);
 }
 
 /// SteamOS `tb1d2.properties.{compatibility,controller}` `64px` `#23262e` card with
@@ -9015,6 +9106,8 @@ fn draw_properties_inner(
     bp.focus.set_first_page_entry(enter_controls);
     let compact = calibrated && !expanded;
     let mut compact_extra_h = 0.0;
+    #[allow(unused_mut)] // The managed resolution caption is Linux-only.
+    let mut compact_resolution_h = 0.0;
     let (fold_language, form_below_language) = properties_language_band(form, language_access);
     let odin_body = profile == RailProfile::OdinWide;
     let hit_floor = if odin_body && ppp.is_finite() && ppp > 0.0 {
@@ -9155,7 +9248,8 @@ fn draw_properties_inner(
             }
             // Below the optional row, keep every cloud/launch child, OSK target
             // and scroll extent in the same translated coordinate space.
-            let form = form_below_language;
+            #[allow(unused_mut)] // Non-Linux hosts do not show the managed resolution row.
+            let mut form = form_below_language;
             let mut launch_form = form;
             let mut quota_layout_key = properties_quota_layout_key(quota_key, None);
 
@@ -9200,11 +9294,12 @@ fn draw_properties_inner(
                     .then(|| property_managed_resolution_hint(saved, playing == Some(id), frozen, managed));
                 let read_help = managed_hint.is_some() && property_view_clear(bp, ui, id, has_inline_confirm);
                 let keyboard_hint = bp.gap6_keyboard_hints(f.app.prefs.bigpicture_hints);
-                let hint_text = managed_hint.as_ref().map(|status| {
-                    property_resolution_caption_hint(status, read_help, keyboard_hint,
-                        compact && saved == Ok(None) && playing != Some(id))
-                }).or_else(|| read_epoch.and_then(|_| resolution_hint(mode, direct)).map(str::to_owned));
-                let hint = hint_text.as_deref();
+                let help_family = read_help.then(|| bp.active_glyph_family(!keyboard_hint));
+                let hint = match managed_hint.as_deref() {
+                    Some(status) => property_resolution_caption_status(status, read_help,
+                        compact && saved == Ok(None) && playing != Some(id)),
+                    None => read_epoch.and_then(|_| resolution_hint(mode, direct)),
+                };
                 let resolution_id = Id::unique(("bp-manage-resolution", id));
                 if !compact && odin_body {
                     y += 14.0 * s;
@@ -9241,29 +9336,39 @@ fn draw_properties_inner(
                 }
                 let resolution_input = preference_key.filter(|_| resolution_block.is_none() && clean_input && !resolution_help)
                     .map(|key| key.with((mode, cfg.as_ref().map(|value| value.apply_resolution_to_internal))));
+                let read_only_hint = resolution_block.map(|reason|
+                    hint.map_or_else(|| reason.to_owned(), |hint| format!("{hint} · {reason}")));
+                let status = read_only_hint.as_deref().or(hint);
+                let mut resolution_end = resolution_rect.bottom();
                 let resolution_hit = guarded_complete_property_row(ui, &mut bp.focus, resolution_id,
                     resolution_rect, clip, resolution_input, |ui, focus| {
-                    if let Some(reason) = resolution_block {
-                        let read_only_hint = hint.map_or_else(|| reason.to_owned(), |hint| format!("{hint} · {reason}"));
+                    if resolution_block.is_some() {
                         paint_readonly_property_preference(ui, focus, resolution_id, resolution_rect, clip,
                             read_help, |ui, focus| {
                                 if compact {
-                                    general_fold::resolution(ui, focus, resolution_id, resolution_rect, clip,
-                                        (&value, Some(&read_only_hint)), unit);
+                                    let (_, end) = general_fold::resolution(ui, focus, resolution_id, resolution_rect,
+                                        clip, (&value, status, help_family), unit);
+                                    resolution_end = end;
                                 } else {
                                     paint_properties_card_dropdown(ui, focus, resolution_id, resolution_rect, clip,
-                                        t!("Maximum game resolution"), Some(&read_only_hint), &value, s);
+                                        t!("Maximum game resolution"), None, &value, s);
                                 }
                             });
                         false
                     } else if compact {
-                        general_fold::resolution(ui, focus, resolution_id, resolution_rect, clip, (&value, hint), unit)
+                        let (activated, end) = general_fold::resolution(ui, focus, resolution_id, resolution_rect,
+                            clip, (&value, status, help_family), unit);
+                        resolution_end = end;
+                        activated
                     } else if odin_body {
                         paint_properties_card_dropdown(ui, focus, resolution_id,
-                            resolution_rect, clip, t!("Maximum game resolution"), hint, &value, s)
+                            resolution_rect, clip, t!("Maximum game resolution"), None, &value, s)
                     } else { primitives::sp_row_action(ui, focus, resolution_id,
-                        resolution_rect, clip, t!("Maximum game resolution"), hint, Some(&value), false, s).activated }
+                        resolution_rect, clip, t!("Maximum game resolution"), None, Some(&value), false, s).activated }
                 });
+                if !compact {
+                    resolution_end = general_fold::resolution_note(ui, clip, resolution_rect, status, help_family, s);
+                }
                 if resolution_block.is_none() || read_help {
                     record_qa_focus_label(resolution_id, resolution_rect, clip, bp.focus.current == Some(resolution_id),
                         t!("Maximum game resolution"));
@@ -9272,7 +9377,14 @@ fn draw_properties_inner(
                     active_dropdown = Some(PropertiesDropdownKind::Resolution);
                     ui.ctx().request_repaint();
                 }
-                y += res_h + if !compact && odin_body { card_gap } else { 0.0 };
+                let resolution_extra = (resolution_end - resolution_rect.bottom()).max(0.0);
+                if compact {
+                    // Visual reflow only: the existing cap choice still uses resolution_rect.
+                    compact_resolution_h = resolution_extra;
+                    form.top += resolution_extra;
+                    launch_form = form;
+                }
+                y += res_h + resolution_extra + if !compact && odin_body { card_gap } else { 0.0 };
                 let internal_id = Id::unique(("bp-manage-resolution-internal", id));
                 let int_h = if !compact && resolution_block.is_some() {
                     // Room for the disabled pill AND its short reason.
@@ -11033,7 +11145,7 @@ fn draw_properties_inner(
             } else {
             if !odin_body {
                 let hdr = Rect::from_min_size(pos2(left, y), vec2(width, 26.0 * s));
-                primitives::sp_section_header(ui.painter(), hdr, t!("Privacy"), s);
+                primitives::sp_section_header(ui.painter(), hdr, active_tab.label(), s);
                 y = hdr.bottom() + 4.0 * s;
             }
 
@@ -11122,29 +11234,43 @@ fn draw_properties_inner(
             };
             let priv_h = if odin_body { card_detail_h } else { row_h };
             let privacy_rect = Rect::from_min_size(pos2(left, y), vec2(width, priv_h));
+            let privacy_label = if steam_launcher { t!("Local privacy") } else { t!("Mark as private") };
+            let mut privacy_bottom = privacy_rect.bottom();
             if let Some(private) = private {
+                let note = t!("Aurora only. Steam account privacy is unchanged.");
+                let continuation = properties_local_privacy_note(ui.painter(), privacy_rect, note, s, odin_body);
+                let inline_note = continuation.is_none().then_some(note);
+                let local_privacy_id = Id::unique(("bp-game-private", id));
                 let priv_act = if odin_body {
                     paint_properties_card_toggle(
-                        ui, &mut bp.focus, Id::unique(("bp-game-private", id)), privacy_rect,
-                        clip, if steam_launcher { t!("Local privacy") } else { t!("Mark as private") },
-                        Some(t!("Aurora only. Steam account privacy is unchanged.")), private, s,
+                        ui, &mut bp.focus, local_privacy_id, privacy_rect, clip,
+                        privacy_label, inline_note, private, s,
                     )
                 } else {
                     primitives::sp_row_toggle(
-                        ui, &mut bp.focus, Id::unique(("bp-game-private", id)), privacy_rect,
-                        clip, if steam_launcher { t!("Local privacy") } else { t!("Mark as private") }, Some(t!("Aurora only. Steam account privacy is unchanged.")), private, s,
+                        ui, &mut bp.focus, local_privacy_id, privacy_rect, clip,
+                        privacy_label, inline_note, private, s,
                     ).activated
                 };
+                if let Some((bounds, galley)) = continuation {
+                    let visible = bounds.intersect(clip).intersect(ui.clip_rect());
+                    if visible.is_positive() {
+                        let p = ui.painter().with_clip_rect(visible);
+                        paint::line_galley(&p, bounds.left_top(), Align2::LEFT_TOP, note,
+                            galley, SpPalette::GREYNEUTRAL_11);
+                    }
+                    privacy_bottom = bounds.bottom() + 4.0 * s;
+                }
                 if priv_act {
                     with_library(f.app, f.actions, |lib, _| lib.toggle_game_private(id));
                     bp.library_cache_rev = bp.library_cache_rev.wrapping_add(1);
                 }
             } else if odin_body {
-                paint_properties_card_info(ui, privacy_rect, clip, if steam_launcher { t!("Local privacy") } else { t!("Mark as private") }, t!("Unavailable"), s);
+                paint_properties_card_info(ui, privacy_rect, clip, privacy_label, t!("Unavailable"), s);
             } else {
-                primitives::sp_row_info(ui.painter(), privacy_rect, if steam_launcher { t!("Local privacy") } else { t!("Mark as private") }, t!("Unavailable"), s);
+                primitives::sp_row_info(ui.painter(), privacy_rect, privacy_label, t!("Unavailable"), s);
             }
-            y += priv_h + if odin_body { card_gap } else { 0.0 };
+            y = privacy_bottom + if odin_body { card_gap } else { 0.0 };
 
             if property_link_policy::available(f.app.demo, f.app.state.steam_id, id, f.app.state.online()).1 {
                 let prof_act = if odin_body {
@@ -11263,7 +11389,7 @@ fn draw_properties_inner(
     let content_height = if compact {
         let frame = ui.ctx().cumulative_frame_nr();
         ui.ctx().data_mut(|d| d.insert_temp(reveal_key, (frame, 62.0 * unit)));
-        (form.height() + form_below_language.top - form.top + compact_extra_h).max(orig_view.height())
+        (form.height() + form_below_language.top - form.top + compact_resolution_h + compact_extra_h).max(orig_view.height())
     } else if active_tab == GamePropertiesTab::InstalledFiles {
         let tail = manage::action_tail(s);
         if let Some(focused) = bp.focus.current.or(bp.preferred)

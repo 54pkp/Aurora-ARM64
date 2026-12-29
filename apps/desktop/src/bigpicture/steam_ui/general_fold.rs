@@ -1,5 +1,6 @@
 //! General's ordinary Odin presentation. No samples, game IDs, saved values or input scripts.
 use super::*;
+use super::super::glyphs::{self, GlyphStyle, SteamGlyph};
 
 /// Logical section geometry (scales with the physical surface, not the screenshot number).
 /// Each band's origin is relative to the previous group; only the pane scrolls.
@@ -410,15 +411,99 @@ fn resolution_field(
     }
 }
 
+type ResolutionBadge = (SteamGlyph, SteamGlyphFamily, Vec2);
+
+struct ResolutionPrompt {
+    text: String,
+    galley: std::sync::Arc<egui::Galley>,
+    badge: Option<ResolutionBadge>,
+    text_dy: f32,
+    size: Vec2,
+}
+
+fn resolution_help_glyph(family: SteamGlyphFamily) -> SteamGlyph {
+    if family == SteamGlyphFamily::Keyboard {
+        SteamGlyph::KeyCap("F4")
+    } else {
+        SteamGlyph::from_press(Press::Y, family)
+    }
+}
+
+fn resolution_prompt(
+    p: &egui::Painter,
+    width: f32,
+    status: Option<&str>,
+    help: Option<(SteamGlyphFamily, &str)>,
+    s: f32,
+) -> Option<ResolutionPrompt> {
+    let gap = 5.0 * s;
+    let badge = help.and_then(|(family, _)| {
+        let glyph = resolution_help_glyph(family);
+        let h = 17.0 * s;
+        let w = glyphs::measure_glyph(p, glyph, family, h, s);
+        // Never draw a naked key or hide the status behind a clipped badge.
+        (w.is_finite() && w > 0.0 && width >= w + gap + 24.0 * s)
+            .then_some((glyph, family, vec2(w, h)))
+    });
+    let text = if let Some((_, learn)) = help.filter(|_| badge.is_some()) {
+        status.map_or_else(|| learn.to_owned(), |status| format!("{learn} · {status}"))
+    } else {
+        status?.to_owned()
+    };
+    let inset = badge.map_or(0.0, |(_, _, size)| size.x + gap);
+    let mut job = egui::text::LayoutJob::simple(
+        text.clone(), w::font(12.0 * s), SpPalette::GREYNEUTRAL_11, (width - inset).max(1.0),
+    );
+    job.wrap.break_anywhere = true;
+    let galley = p.layout_job(job);
+    let text_dy = badge.map_or(0.0, |(_, _, size)| {
+        galley.rows.first().map_or(0.0, |row| (size.y - row.rect().height()).max(0.0) * 0.5)
+    });
+    let text_h = text_dy + galley.size().y;
+    let size = vec2(inset + galley.size().x, badge.map_or(text_h, |(_, _, size)| size.y.max(text_h)));
+    Some(ResolutionPrompt { text, galley, badge, text_dy, size })
+}
+
+fn paint_resolution_prompt(p: &egui::Painter, at: Pos2, prompt: ResolutionPrompt, s: f32) {
+    let mut x = at.x;
+    if let Some((glyph, family, size)) = prompt.badge {
+        let row_h = prompt.galley.rows.first().map_or(size.y, |row| row.rect().height()).max(size.y);
+        let rect = Rect::from_center_size(pos2(x + size.x * 0.5, at.y + row_h * 0.5), size);
+        glyphs::paint_glyph(p, rect, glyph, family, GlyphStyle::FooterLight, s);
+        x += size.x + 5.0 * s;
+    }
+    paint::line_galley(p, pos2(x, at.y + prompt.text_dy), Align2::LEFT_TOP,
+        &prompt.text, prompt.galley, SpPalette::GREYNEUTRAL_11);
+}
+
+/// The read-only caption may use full pane width, but never grows the
+/// original choice button's hit target or changes its operation.
+pub(super) fn resolution_note(
+    ui: &Ui, clip: Rect, row: Rect, status: Option<&str>, family: Option<SteamGlyphFamily>, s: f32,
+) -> f32 {
+    let pad = (12.0 * s).min(row.width() * 0.10);
+    let width = (row.width() - 2.0 * pad).max(1.0);
+    let help = family.map(|family| (family, t!("Learn more")));
+    let Some(prompt) = resolution_prompt(ui.painter(), width, status, help, s) else { return row.bottom() };
+    let gap = 4.0 * s + ((paint::MIN_HIT_TARGET_PX - row.height()) * 0.5).max(0.0);
+    let bounds = Rect::from_min_size(pos2(row.left() + pad, row.bottom() + gap), vec2(width, prompt.size.y));
+    let visible = bounds.intersect(clip).intersect(ui.clip_rect());
+    if visible.is_positive() {
+        let p = ui.painter().with_clip_rect(visible);
+        paint_resolution_prompt(&p, bounds.left_top(), prompt, s);
+    }
+    bounds.bottom() + 4.0 * s
+}
+
 pub(super) fn resolution(
     ui: &Ui,
     focus: &mut Focus,
     id: Id,
     r: Rect,
     clip: Rect,
-    (value, hint): (&str, Option<&str>),
+    (value, status, family): (&str, Option<&str>, Option<SteamGlyphFamily>),
     s: f32,
-) -> bool {
+) -> (bool, f32) {
     let hit = body(ui, focus, id, r, clip);
     let p = ui.painter().with_clip_rect(clip.intersect(r));
     let color = if hit.focused {
@@ -427,7 +512,17 @@ pub(super) fn resolution(
         SpPalette::FIELD_LABEL
     };
     let label = t!("Maximum game resolution");
-    let field = resolution_field(&p, r, label, hint, value, color, s);
+    let help = family.map(|family| (family, t!("Learn more")));
+    let field = resolution_field(&p, r, label, status.or_else(|| help.map(|(_, learn)| learn)), value, color, s);
+    let hint_band = Rect::from_min_max(
+        pos2(field.label.left(), r.top() + 29.0 * s),
+        pos2(field.label.right(), r.bottom() - 3.0 * s),
+    );
+    let inline = resolution_prompt(&p, hint_band.width(), status, help, s).filter(|prompt| {
+        prompt.size.x <= hint_band.width() + 0.5 && prompt.size.y <= hint_band.height()
+            && (family.is_none() || prompt.badge.is_some())
+    });
+    let mut end = r.bottom();
     p.rect_filled(
         field.well,
         CornerRadius::ZERO,
@@ -441,23 +536,19 @@ pub(super) fn resolution(
     let x = field.label.left();
     paint::line(
         &label_p,
-        pos2(x, if hint.is_some() { r.center().y - 10.0 * s } else { r.center().y }),
+        pos2(x, if inline.is_some() { r.top() + 17.0 * s } else { r.center().y }),
         Align2::LEFT_CENTER,
         label,
         w::font(16.0 * s),
         SpPalette::FIELD_LABEL,
         field.label.width(),
     );
-    if let Some(hint) = hint {
-        paint::line(
-            &label_p,
-            pos2(x, r.center().y + 12.0 * s),
-            Align2::LEFT_CENTER,
-            hint,
-            w::font(12.0 * s),
-            SpPalette::GREYNEUTRAL_11,
-            field.label.width(),
-        );
+    if let Some(prompt) = inline {
+        let caption = label_p.with_clip_rect(label_p.clip_rect().intersect(hint_band));
+        let y = hint_band.center().y - prompt.size.y * 0.5;
+        paint_resolution_prompt(&caption, pos2(x, y), prompt, s);
+    } else if status.is_some() || family.is_some() {
+        end = resolution_note(ui, clip, r, status, family, s);
     }
     let value_p = p.with_clip_rect(p.clip_rect().intersect(field.value));
     paint::line_galley(
@@ -473,7 +564,7 @@ pub(super) fn resolution(
         color,
         Stroke::NONE,
     ));
-    hit.activated
+    (hit.activated, end)
 }
 
 pub(super) fn launch(
@@ -775,7 +866,7 @@ mod tests {
                             assert!(field.galley.size().x <= field.value.width() + 0.5
                                 && field.galley.size().y <= field.value.height() + 0.5, "{value} {s} {width}");
                             focus.begin(ui, None, false);
-                            assert_eq!(resolution(ui, &mut focus, id, r, screen, (value, Some(hint)), s), frame == 2);
+                            assert_eq!(resolution(ui, &mut focus, id, r, screen, (value, Some(hint), None), s).0, frame == 2);
                             assert_eq!(ui.ctx().read_response(id).unwrap().interact_rect, r);
                         });
                         output.textures_delta.clear();
@@ -786,6 +877,55 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn w52_resolution_prompt_uses_device_badge_and_preserves_wrapped_status() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 630.0));
+        let status = "Запрос разрешения игры отклонён. Не удалось подтвердить применение сохранённых настроек разрешения.";
+        let mut checked = 0;
+        let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            for s in [1.0, 1.42, 1.5] {
+                for family in [SteamGlyphFamily::Keyboard, SteamGlyphFamily::Xbox, SteamGlyphFamily::Nintendo,
+                    SteamGlyphFamily::PlayStation, SteamGlyphFamily::SteamDeck] {
+                    let help = Some((family, "Узнать больше"));
+                    let width = 182.0 * s;
+                    let prompt = resolution_prompt(ui.painter(), width, Some(status), help, s).unwrap();
+                    let (glyph, actual_family, glyph_size) = prompt.badge.unwrap();
+                    assert_eq!(actual_family, family);
+                    assert_eq!(glyph, if family == SteamGlyphFamily::Keyboard { SteamGlyph::KeyCap("F4") } else { SteamGlyph::FaceY });
+                    assert!(glyph_size.x > 0.0 && glyph_size.y > 0.0);
+                    assert!(!prompt.galley.elided && prompt.galley.rows.len() > 1);
+                    assert!(prompt.text.contains(status) && prompt.size.x <= width + 1.0);
+                    let passive = resolution_prompt(ui.painter(), width, Some(status), None, s).unwrap();
+                    assert!(passive.badge.is_none() && passive.text == status);
+                    let narrow = resolution_prompt(ui.painter(), 20.0 * s, Some(status), help, s).unwrap();
+                    assert!(narrow.badge.is_none() && narrow.text == status);
+                    checked += 1;
+                }
+            }
+        });
+        output.textures_delta.clear();
+        assert_eq!(checked, 15);
+    }
+
+    #[test]
+    fn w52_resolution_wrapped_note_keeps_original_choice_hit() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 700.0));
+        let r = Rect::from_min_size(pos2(20.0, 20.0), vec2(250.0, 97.5));
+        let id = Id::unique("w52-resolution-help-readout");
+        let mut focus = Focus::default();
+        let status = "Resolution request was rejected. The display mode is not verified. ".repeat(7);
+        let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            focus.begin(ui, None, false);
+            let (activated, end) = resolution(ui, &mut focus, id, r, screen,
+                ("Default", Some(&status), Some(SteamGlyphFamily::Keyboard)), 1.5);
+            assert!(!activated && end > r.bottom());
+            assert_eq!(ui.ctx().read_response(id).unwrap().interact_rect, r);
+        });
+        output.textures_delta.clear();
     }
 
     #[test]
