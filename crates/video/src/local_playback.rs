@@ -193,6 +193,98 @@ mod tests {
         assert!(super::presentation_timeline(&track,||true).is_none(),"ambiguous duplicate PTS");
     }
 
+    // A fake decoder call may finish synchronously after a user-thread
+    // seek (modelled here by advancing the real Shared clock in the call).
+    #[test]
+    fn w52_codec_calls_discard_stale_success_error_and_eof() {
+        use std::sync::atomic::Ordering;
+        let sh = crate::Player::new_shared(&egui::Context::default(), Default::default(), None);
+        let advance = |target| {
+            let mut st = sh.lock();
+            st.duration = 8.0;
+            st.restart(target);
+            sh.epoch.store(st.epoch, Ordering::Release);
+            st.epoch
+        };
+        let first = advance(1.0);
+        assert_eq!(super::codec_epoch_call(&sh, first, || {
+            advance(6.0);
+            Ok("late accepted AU")
+        }), Ok(None));
+        let second = sh.epoch();
+        assert_eq!(super::codec_epoch_call::<()>(&sh, second, || {
+            advance(0.5);
+            Err("late codec failure".into())
+        }), Ok(None));
+        let third = sh.epoch();
+        assert!(super::codec_epoch_call(&sh, third, || {
+            advance(4.0);
+            Ok(crate::local_codec::Receive::End)
+        }).unwrap().is_none());
+        let latest = sh.epoch();
+        assert_eq!(super::codec_epoch_call(&sh, latest, || Ok(42)), Ok(Some(42)));
+        assert_eq!(super::decode_epoch_result(&sh, third, Ok(42)), Ok(None));
+        assert_eq!(super::decode_epoch_result(&sh, latest, Ok(42)), Ok(Some(42)));
+        assert_eq!(sh.lock().target, 4.0);
+        assert!(!sh.stopped());
+        {
+            let st = sh.lock();
+            assert!(st.error.is_none() && !st.video_eos);
+        }
+        assert_eq!(super::codec_epoch_call::<()>(&sh, first, || panic!("retired call entered")), Ok(None));
+    }
+
+    #[test]
+    fn w52_seek_frames_and_pcm_eof_are_bound_to_current_epoch_and_source() {
+        use std::sync::atomic::Ordering;
+        let ctx = egui::Context::default();
+        let old = crate::Player::new_shared(&ctx, Default::default(), None);
+        let new = crate::Player::new_shared(&ctx, Default::default(), None);
+        // Distinct Shared values can have identical epochs and timestamps.
+        let seek = |sh: &crate::Shared, t| {
+            let mut st = sh.lock();
+            st.duration = 8.0;
+            st.restart(t);
+            st.audio = crate::Audio::Pending;
+            sh.epoch.store(st.epoch, Ordering::Release);
+            st.epoch
+        };
+        let frame = |pts, ink| crate::local_codec::VideoFrame {
+            pts_us: Some(pts), width: 1, height: 1, rgba: vec![ink, 0, 0, 255],
+        };
+        let e1 = seek(&old, 2.0);
+        let e2 = seek(&old, 7.0);
+        let e3 = seek(&old, 2.0);
+        let other = seek(&new, 2.0);
+        assert_eq!(e1, other);
+        super::picture(&old, e1, (2_000_000, 2_020_000), frame(2_000_000, 11)).unwrap();
+        super::picture(&old, e2, (7_000_000, 7_020_000), frame(7_000_000, 22)).unwrap();
+        super::ordinary_silent(&old, e2);
+        {
+            let st = old.lock();
+            assert!(st.frames.is_empty() && !st.audio_eos);
+        }
+        super::picture(&new, other, (2_000_000, 2_020_000), frame(2_000_000, 33)).unwrap();
+        super::picture(&old, e3, (2_000_000, 2_020_000), frame(2_000_000, 44)).unwrap();
+        super::ordinary_silent(&old, e3);
+        assert_eq!(old.lock().frames.front().unwrap().image.pixels[0].r(), 44);
+        assert_eq!(new.lock().frames.front().unwrap().image.pixels[0].r(), 33);
+        assert!(old.lock().audio_eos && !new.lock().audio_eos);
+        // A genuine current failure irrevocably closes only the old source.
+        assert!(super::decode_epoch_result::<()>(&old, e3, Err("current error".into())).is_err());
+        assert!(old.stopped());
+        assert!(!new.stopped() && new.lock().error.is_none());
+        // Fresh authorization/playback instance is independent of failed or
+        // later-returning old workers even when its numeric epoch is reused.
+        let reopened = crate::Player::new_shared(&ctx, Default::default(), None);
+        let e_reopened = seek(&reopened, 2.0);
+        assert_eq!(e_reopened, other);
+        assert_eq!(super::decode_epoch_result::<()>(&old, e3, Err("late old error".into())), Ok(None));
+        super::picture(&reopened, e_reopened, (2_000_000, 2_020_000), frame(2_000_000, 55)).unwrap();
+        assert_eq!(reopened.lock().frames.front().unwrap().image.pixels[0].r(), 55);
+        assert!(!reopened.stopped() && reopened.lock().error.is_none());
+    }
+
     #[test]
     fn w52_retired_decode_error_cannot_fail_a_successor_seek() {
         use std::sync::atomic::Ordering;
@@ -651,6 +743,19 @@ fn current(sh: &Shared, epoch: u64) -> bool {
     !sh.stopped() && sh.epoch() == epoch
 }
 
+// A backend call can block across a seek or replacement. Do not hold the
+// player lock in the codec, and discard BOTH late success (including EOF)
+// and late failures. Publication itself still rechecks under the state lock.
+fn codec_epoch_call<T>(sh: &Shared, epoch: u64, call: impl FnOnce() -> Result<T, String>)
+    -> Result<Option<T>, String>
+{
+    if !current(sh, epoch) { return Ok(None); }
+    let result = call();
+    let st = sh.lock();
+    if st.epoch != epoch || !current(sh, epoch) { return Ok(None); }
+    result.map(Some)
+}
+
 fn sample_bytes<'a>(sample: &mp4::Sample, bytes: &'a [u8]) -> Option<&'a [u8]> {
     (sample.size != 0 && sample.size <= MAX_ACCESS_UNIT)
         .then(|| bytes.get(sample.offset..sample.offset.checked_add(sample.size)?))?
@@ -764,14 +869,15 @@ fn run_epoch_from(
         };
         loop {
             if !current(sh,epoch) {return Ok(false);}
-            let sent=match item {
+            let Some(sent) = codec_epoch_call(sh, epoch, || match item {
                 Some((au,pts,dts))=>dec.submit(au,Some(pts),Some(dts)),
                 None=>dec.finish(),
-            }.map_err(|e|e.to_string())?;
+            }.map_err(|e|e.to_string()))? else { return Ok(false); };
             let mut drained=false;
             loop {
-                if !current(sh,epoch) {return Ok(false);}
-                match dec.receive().map_err(|e|e.to_string())? {
+                let Some(received) = codec_epoch_call(sh, epoch, || dec.receive().map_err(|e|e.to_string()))?
+                    else { return Ok(false); };
+                match received {
                     codec::Receive::Frame(f)=>{drained=true;if !output(f)? {return Ok(false);}}
                     codec::Receive::End if item.is_none()=>return Ok(true),
                     codec::Receive::End=>return Err("Premature end of local stream".into()),
@@ -1010,12 +1116,12 @@ impl crate::Player {
 // Holding the seek mutex while checking and publishing prevents a codec
 // call that finished after retirement from stopping the successor epoch.
 fn decode_epoch_result<T>(sh: &Shared, epoch: u64, result: Result<T, String>) -> Result<Option<T>, String> {
+    let mut st = sh.lock();
+    if st.epoch != epoch || !current(sh, epoch) { return Ok(None); }
     let error = match result {
         Ok(value) => return Ok(Some(value)),
         Err(error) => error,
     };
-    let mut st = sh.lock();
-    if st.epoch != epoch || sh.stopped() { return Ok(None); }
     st.error.get_or_insert_with(|| error.clone());
     sh.stop.store(true, std::sync::atomic::Ordering::Release);
     drop(st);
@@ -1060,18 +1166,30 @@ fn video(sh:&Shared,t:&Track,b:&[u8],spans:&[(i64,i64)],
         } else {
             retry_start.or(planned).unwrap_or_else(|| seek_start(t,target))
         };
-        if decode_epoch_result(sh, epoch, dec.flush().map_err(|e| e.to_string()))?.is_none() {
-            continue;
+        match codec_epoch_call(sh, epoch, || dec.flush().map_err(|e| e.to_string())) {
+            Ok(Some(())) => {}
+            Ok(None) => continue,
+            Err(error) => {
+                let _ = decode_epoch_result::<()>(sh, epoch, Err(error))?;
+                continue;
+            }
         }
         let decoded = decode_video_epoch(sh,epoch,t,b,spans,target,start,selection,&mut dec);
         let Some(read) = decode_epoch_result(sh, epoch, decoded)? else { continue; };
         if selection.is_none() && let Some(tail) = read.tail(start, plan) {
             let result = apply_presentable_tail(sh, epoch, target, tail,
                 !read.presented && planned.is_some() && retry_start.is_none());
-            let Some(next) = decode_epoch_result(sh, epoch, result)? else { continue; };
-            if let Some(next) = next {
-                retry = Some((next, start));
-                continue;
+            // Only the successful tail transition may intentionally advance
+            // its own epoch. Its decode predecessor is bound to that new
+            // epoch, never to a later user seek.
+            match result {
+                Ok(Some(next)) => {
+                    if current(sh, next) { retry = Some((next, start)); }
+                    continue;
+                }
+                other => {
+                    if decode_epoch_result(sh, epoch, other)?.is_none() { continue; }
+                }
             }
         }
         if current(sh,epoch) {
@@ -1081,7 +1199,8 @@ fn video(sh:&Shared,t:&Track,b:&[u8],spans:&[(i64,i64)],
                 continue;
             }
             let mut st=sh.lock();
-            if st.epoch==epoch {st.video_eos=true;}
+            if st.epoch != epoch || !current(sh, epoch) { continue; }
+            st.video_eos=true;
             drop(st);sh.notify();sh.repaint();epoch_end(sh,epoch);
         }
     }
@@ -1133,9 +1252,19 @@ pub(crate) fn play_verified(sh:&Arc<Shared>,movie:&mp4::Movie,bytes:&[u8],
 fn audio(sh:&Shared,t:&Track,b:&[u8])->Result<(),String>{
     let Codec::Aac{config,..}=&t.codec else{return Err("Unsupported local audio".into());};
     let mut dec=codec::Decoder::aac(config).map_err(|e|e.to_string())?;
+    // A failed stop/reset of a retired PCM sink is a device-path failure,
+    // not a picture failure in the newer epoch. Never start another sink
+    // on this worker after that failure; explicitly run later epochs silent.
+    let mut sink_usable = true;
     while !sh.stopped(){
         let selection = sh.local.as_ref().and_then(|c| c.selection_bounds());
         let (epoch,target)={let st=sh.lock();(st.epoch,(st.target*1e6).round() as i64)};
+        if !sink_usable {
+            if selection.is_some() { selection_silent(sh, epoch, true); }
+            else { ordinary_silent(sh, epoch); }
+            epoch_end(sh, epoch);
+            continue;
+        }
         if selection.is_some() && !sh.local.as_ref().is_some_and(|c| c.selection_audio_permitted(epoch,target)) {
             // A silent preview has a video clock, no PCM sink. Each new epoch
             // is silent unless the exact bounded start was explicitly granted.
@@ -1148,7 +1277,19 @@ fn audio(sh:&Shared,t:&Track,b:&[u8])->Result<(),String>{
             if st.epoch != epoch || !current(sh,epoch) {continue;}
             st.audio=crate::Audio::Pending;
         }
-        dec.flush().map_err(|e|e.to_string())?;
+        match codec_epoch_call(sh, epoch, || dec.flush().map_err(|e|e.to_string())) {
+            Ok(Some(())) => {}
+            Ok(None) => continue,
+            Err(error) => {
+                if selection.is_some() {
+                    selection_silent(sh, epoch, true);
+                    epoch_end(sh, epoch);
+                } else {
+                    let _ = decode_epoch_result::<()>(sh, epoch, Err(error))?;
+                }
+                continue;
+            }
+        }
         let mut sink=Pcm::new(target,selection);
         let result=run_epoch(sh,epoch,t,b,target,&mut dec,|f|match f {
             codec::Frame::Audio(f)=>sink.write_frame(sh,epoch,f),
@@ -1158,11 +1299,11 @@ fn audio(sh:&Shared,t:&Track,b:&[u8])->Result<(),String>{
         // Always stop, flush and drop this sink before any new epoch can
         // create another one or the joined worker can release its lease.
         let cleared=sink.clear_sink();
+        if cleared.is_err() { sink_usable = false; }
         if !current(sh,epoch) {
-            // Never open a newer sound sink after a failed old cleanup.
-            if cleared.is_err() && selection.is_some() && !sh.stopped() {
-                selection_silent(sh,sh.epoch(),true);
-            }
+            // Do not attach retired cleanup/error receipts to a new epoch.
+            // If the actual sink could not be cleared, the next iteration
+            // observes its own epoch and publishes the silent fallback.
             continue;
         }
         let result=result.and(cleared);
@@ -1170,14 +1311,9 @@ fn audio(sh:&Shared,t:&Track,b:&[u8])->Result<(),String>{
             // A valid audio track may have no complete samples in this range.
             selection_silent(sh, epoch, result.is_err() || sink.next==0);
         } else {
-            result?;
-            let mut st=sh.lock();
-            if st.epoch==epoch {
-                st.audio_eos=true;
-                // A short audio track must not freeze a longer video.
-                st.audio=crate::Audio::Off;st.running=false;
-            }
-            drop(st);sh.notify();sh.repaint();
+            if decode_epoch_result(sh, epoch, result)?.is_none() { continue; }
+            // A short audio track must not freeze a longer video.
+            ordinary_silent(sh, epoch);
         }
         epoch_end(sh,epoch);
     }
@@ -1189,11 +1325,24 @@ fn audio(_: &Shared,_: &Track,_: &[u8])->Result<(),String>{
     Err("Verified local codec is unavailable on this platform".into())
 }
 
+// Same-epoch PCM EOF / known-unavailable output continues the video clock
+// without inventing audible playback or reporting an old epoch's status.
+fn ordinary_silent(sh: &Shared, epoch: u64) {
+    let mut st = sh.lock();
+    if st.epoch != epoch || !current(sh, epoch) { return; }
+    st.audio_eos = true;
+    st.audio = crate::Audio::Off;
+    st.running = false;
+    drop(st);
+    sh.notify();
+    sh.repaint();
+}
+
 fn selection_silent(sh: &Shared, epoch: u64, failed: bool) {
     let Some(control) = &sh.local else { return; };
     let mut st = sh.lock();
     // Do not let a late old worker silently retire the newly granted epoch.
-    if st.epoch != epoch { return; }
+    if st.epoch != epoch || !current(sh, epoch) { return; }
     control.retire_selection_audio(epoch, failed);
     st.audio = crate::Audio::Off;
     st.audio_eos = true;

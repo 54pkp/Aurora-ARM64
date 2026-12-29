@@ -18,7 +18,50 @@ pub(super) fn is_link(meta: &Metadata) -> bool {
     meta.file_type().is_symlink()
 }
 
-fn bounded(file: File) -> io::Result<String> {
+// Directory descendants and basenames are opaque single components, never
+// another path. Validate them before any create/open/compare operation.
+fn component(name: &str) -> io::Result<()> {
+    use std::path::Component;
+    let mut parts = Path::new(name).components();
+    if !matches!(parts.next(), Some(Component::Normal(part)) if part == name)
+        || parts.next().is_some()
+        || name.contains(['/', '\\', ':', '\0'])
+        || name.ends_with(['.', ' '])
+    {
+        return Err(invalid("invalid controller layout path component"));
+    }
+    Ok(())
+}
+
+// Compare descriptors, not a cached path/mtime. Unix ctime also catches
+// in-place edits that restore the file's original mtime.
+fn same_snapshot(before: &Metadata, after: &Metadata) -> bool {
+    if !after.is_file() || is_link(after) || before.len() != after.len() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        before.dev() == after.dev()
+            && before.ino() == after.ino()
+            && before.mtime() == after.mtime()
+            && before.mtime_nsec() == after.mtime_nsec()
+            && before.ctime() == after.ctime()
+            && before.ctime_nsec() == after.ctime_nsec()
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        before.last_write_time() == after.last_write_time()
+            && before.creation_time() == after.creation_time()
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        matches!((before.modified(), after.modified()), (Ok(a), Ok(b)) if a == b)
+    }
+}
+
+fn bounded(file: &File) -> io::Result<String> {
     let meta = file.metadata()?;
     if !meta.is_file() || is_link(&meta) || meta.len() > MAX_BYTES as u64 {
         return Err(invalid("expected a regular controller layout of at most 4 MiB"));
@@ -27,6 +70,9 @@ fn bounded(file: File) -> io::Result<String> {
     file.take((MAX_BYTES + 1) as u64).read_to_end(&mut bytes)?;
     if bytes.len() > MAX_BYTES {
         return Err(invalid("controller layout exceeds 4 MiB"));
+    }
+    if bytes.len() as u64 != meta.len() || !same_snapshot(&meta, &file.metadata()?) {
+        return Err(invalid("controller layout changed while being read"));
     }
     String::from_utf8(bytes).map_err(|_| invalid("controller layout is not UTF-8"))
 }
@@ -42,9 +88,10 @@ pub(super) fn read_file(path: &Path) -> io::Result<String> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        open.custom_flags(0x00200000); // FILE_FLAG_OPEN_REPARSE_POINT
+        // A read must not race an in-place writer or path replacement.
+        open.custom_flags(0x00200000).share_mode(1); // FILE_FLAG_OPEN_REPARSE_POINT | FILE_SHARE_READ
     }
-    bounded(open.open(path)?)
+    bounded(&open.open(path)?)
 }
 
 /// Hold a directory handle throughout the read or commit. The roots are the
@@ -59,6 +106,9 @@ pub(super) struct Directory {
 
 impl Directory {
     pub fn open(root: &Path, parts: &[&str], create: bool) -> io::Result<Self> {
+        for part in parts {
+            component(part)?;
+        }
         if create {
             fs::create_dir_all(root)?;
         }
@@ -105,12 +155,19 @@ impl Directory {
         })
     }
 
+    #[cfg(unix)]
+    fn open_read(&self, name: &str) -> io::Result<File> {
+        component(name)?;
+        use rustix::fs::{Mode, OFlags, openat};
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        Ok(File::from(openat(&self.fd, name, flags, Mode::empty())?))
+    }
+
     pub fn read(&self, name: &str) -> io::Result<String> {
+        component(name)?;
         #[cfg(unix)]
         {
-            use rustix::fs::{Mode, OFlags, openat};
-            let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-            bounded(File::from(openat(&self.fd, name, flags, Mode::empty())?))
+            bounded(&self.open_read(name)?)
         }
         #[cfg(not(unix))]
         read_file(&self.path.join(name))
@@ -132,11 +189,12 @@ impl Directory {
     pub fn replace_checked(&self, name: &str, original: &str, bytes: &[u8]) -> io::Result<()> {
         // Serialize cooperating clients across processes, not only UI threads.
         // The claim disappears automatically; do not leave a stale lock on crash.
-        let _claim = self.replacement_claim(name)?;
-        self.commit_inner(name, bytes, Some(original), false)
+        let claim = self.replacement_claim(name)?;
+        self.commit_inner(name, bytes, Some((original, &claim)), false)
     }
 
     fn replacement_claim(&self, name: &str) -> io::Result<File> {
+        component(name)?;
         #[cfg(unix)]
         {
             use std::os::fd::AsRawFd;
@@ -163,14 +221,41 @@ impl Directory {
         { Err(io::Error::new(io::ErrorKind::Unsupported,"atomic custom layout edits unavailable")) }
     }
 
-    fn check_replace(&self, name: &str, original: &str, bytes: &[u8], staged: String) -> io::Result<()> {
-        if staged.as_bytes() != bytes || self.read(name)? != original {
-            return Err(invalid("staged layout differs or original changed before publish"));
+    fn check_replace(&self, name: &str, original: &str, claim: &File, bytes: &[u8], staged: String) -> io::Result<()> {
+        if staged.as_bytes() != bytes {
+            return Err(invalid("staged layout differs before publish"));
+        }
+        #[cfg(unix)]
+        {
+            // If the basename now refers to another inode, an advisory claim
+            // on the previous inode says nothing about its replacement.
+            let current = self.open_read(name)?;
+            let observed = current.metadata()?;
+            if !same_snapshot(&claim.metadata()?, &observed)
+                || bounded(&current)? != original
+                || !same_snapshot(&observed, &claim.metadata()?)
+            {
+                return Err(invalid("original controller layout changed before publish"));
+            }
+            // Reopen the basename immediately before publication as a final
+            // identity check. This is not an atomic compare-and-swap against
+            // processes that ignore the cooperative claim.
+            if !same_snapshot(&observed, &self.open_read(name)?.metadata()?) {
+                return Err(invalid("controller layout destination was replaced"));
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = claim; // Windows uses an exclusive sibling edit lock.
+            if self.read(name)? != original {
+                return Err(invalid("original controller layout changed before publish"));
+            }
         }
         Ok(())
     }
 
-    fn commit_inner(&self, name: &str, bytes: &[u8], expected: Option<&str>, create_only: bool) -> io::Result<()> {
+    fn commit_inner(&self, name: &str, bytes: &[u8], expected: Option<(&str, &File)>, create_only: bool) -> io::Result<()> {
+        component(name)?;
         if bytes.len() > MAX_BYTES {
             return Err(invalid("controller layout exceeds 4 MiB"));
         }
@@ -190,8 +275,8 @@ impl Directory {
                     Err(rustix::io::Errno::NOENT) => {}
                     _ => return Err(invalid("unsafe controller layout destination")),
                 }
-                if let Some(original) = expected {
-                    self.check_replace(name,original,bytes,self.read(&temp)?)?;
+                if let Some((original, claim)) = expected {
+                    self.check_replace(name,original,claim,bytes,self.read(&temp)?)?;
                 }
                 if create_only {
                     if self.read(&temp)?.as_bytes() != bytes {
@@ -225,8 +310,8 @@ impl Directory {
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                     _ => return Err(invalid("unsafe controller layout destination")),
                 }
-                if let Some(original) = expected {
-                    self.check_replace(name,original,bytes,read_file(&temp)?)?;
+                if let Some((original, claim)) = expected {
+                    self.check_replace(name,original,claim,bytes,read_file(&temp)?)?;
                 }
                 if create_only {
                     if read_file(&temp)?.as_bytes() != bytes {
@@ -262,6 +347,59 @@ fn lock_directory(path: &Path) -> io::Result<File> {
 #[cfg(all(test,any(unix,windows)))]
 mod w42_storage_tests {
     use super::*;
+    #[test]
+    fn w52_storage_component_rejects_scope_escape() {
+        for bad in ["", ".", "..", "../game2", "game1/../game2", "game2\\file.vdf",
+            "/game2", "C:other", "layout.vdf:alias", "layout.vdf.", "layout.vdf ", "bad\0name"] {
+            assert!(component(bad).is_err(), "{bad:?}");
+        }
+        for good in ["controller-bindings", "655", "42", "community", "same-id.vdf", "模板.vdf"] {
+            assert!(component(good).is_ok(), "{good:?}");
+        }
+    }
+
+    #[test]
+    fn w52_storage_same_template_name_isolated_and_bad_bytes_never_fallback() {
+        let root = tempfile::tempdir().unwrap();
+        let a = Directory::open(root.path(), &["controller-bindings", "655", "42", "community"], true).unwrap();
+        let b = Directory::open(root.path(), &["controller-bindings", "655", "43", "community"], true).unwrap();
+        a.commit_new("7.vdf", b"game A").unwrap();
+        assert!(b.read("7.vdf").is_err());
+        b.commit_new("7.vdf", b"game B").unwrap();
+        assert!(b.replace_checked("7.vdf", "game A", b"wrong").is_err());
+        assert_eq!(b.read("7.vdf").unwrap(), "game B");
+        assert_eq!(a.read("7.vdf").unwrap(), "game A");
+        assert!(b.read("../42/community/7.vdf").is_err());
+        assert!(b.commit_new("../7.vdf", b"bad").is_err());
+        // A corrupt stored byte sequence is an error, never an absent
+        // layout or a usable cached one from the preceding game.
+        fs::write(b.path.join("bad.vdf"), [0xff, 0xfe]).unwrap();
+        let err = b.read("bad.vdf").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(b.replace_checked("bad.vdf", "", b"new").is_err());
+        assert_eq!(fs::read(b.path.join("bad.vdf")).unwrap(), [0xff, 0xfe]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn w52_storage_symlink_descendant_and_same_bytes_replacement_rejected() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let a = Directory::open(root.path(), &["one"], true).unwrap();
+        a.commit_new("same.vdf", b"original").unwrap();
+        symlink(&a.path, root.path().join("other")).unwrap();
+        assert!(Directory::open(root.path(), &["other"], false).is_err());
+        assert!(Directory::open(root.path(), &["other"], true).is_err());
+        symlink(a.path.join("same.vdf"), a.path.join("alias.vdf")).unwrap();
+        assert!(a.read("alias.vdf").is_err());
+        let claim = a.replacement_claim("same.vdf").unwrap();
+        fs::rename(a.path.join("same.vdf"), a.path.join("old.vdf")).unwrap();
+        a.commit_new("same.vdf", b"original").unwrap();
+        assert!(a.check_replace("same.vdf", "original", &claim, b"new", "new".into()).is_err());
+        assert_eq!(a.read("same.vdf").unwrap(), "original");
+        assert_eq!(a.read("old.vdf").unwrap(), "original");
+    }
+
     #[test]
     fn w52_private_create_only_does_not_replace_a_newer_snapshot() {
         let root = tempfile::tempdir().unwrap();

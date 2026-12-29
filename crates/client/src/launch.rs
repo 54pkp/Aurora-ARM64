@@ -5962,21 +5962,140 @@ pub fn steam_settings_locked() -> Option<&'static str> {
     }
 }
 
-/// Cached reads of Steam's settings (the Settings page asks every frame).
-static SETTINGS_CACHE: Mutex<Option<(std::time::Instant, Vec<(SteamSetting, Option<bool>)>)>> = Mutex::new(None);
+/// The existing two-second cache stores one install-only preference snapshot,
+/// not a path-discovery result. Require live read access, canonical root and
+/// a reliable current file-generation stamp before using cached values.
+type SteamPreferences = local::steam_settings::Preferences;
+type SteamSettingsCache<Stamp = local::steam_settings::PreferenceStamp> =
+    Option<(PathBuf, Instant, Stamp, SteamPreferences)>;
+static SETTINGS_CACHE: Mutex<SteamSettingsCache> = Mutex::new(None);
+
+fn cached_steam_settings<Stamp: PartialEq, Source>(
+    cache: &mut SteamSettingsCache<Stamp>,
+    now: Instant,
+    discover: impl FnOnce() -> Option<PathBuf>,
+    open: impl FnOnce(&Path) -> Option<(Option<Stamp>, Source)>,
+    read: impl FnOnce(Source) -> Option<SteamPreferences>,
+) -> SteamPreferences {
+    let Some(root) = discover() else {
+        *cache = None;
+        return SteamPreferences::default();
+    };
+    // Even a hit opens the current config for read access. Do not infer
+    // readability from a prior successful operation or a metadata-only hit.
+    let Some((stamp, source)) = open(&root) else {
+        *cache = None;
+        return SteamPreferences::default();
+    };
+    if let Some((before, at, before_stamp, values)) = cache.as_ref()
+        && before == &root
+        && stamp.as_ref() == Some(before_stamp)
+        && now.checked_duration_since(*at).is_some_and(|age| age <= Duration::from_secs(2))
+    {
+        return *values;
+    }
+    let Some(values) = read(source) else {
+        *cache = None;
+        return SteamPreferences::default();
+    };
+    // A one-shot read with no authoritative stamp is useful only in this
+    // operation. Never cache it or use it to restore a retired receipt.
+    *cache = stamp.map(|stamp| (root, now, stamp, values));
+    values
+}
+
+/// One logical preference query. A caller rendering several rows should
+/// keep this result for that operation, not rediscover Steam for every row.
+/// Each subsequent operation resolves the canonical root again.
+pub fn steam_settings_snapshot() -> local::steam_settings::Preferences {
+    if STANDALONE_ARM {
+        return SteamPreferences::default();
+    }
+    let mut cache = SETTINGS_CACHE.lock().unwrap();
+    cached_steam_settings(
+        &mut cache, Instant::now(),
+        || local::find_steam_root().and_then(|root| std::fs::canonicalize(root).ok()),
+        |root| {
+            let source = local::steam_settings::open_preferences(root)?;
+            Some((source.stamp().cloned(), source))
+        },
+        local::steam_settings::PreferenceRead::read,
+    )
+}
 
 /// One of Steam's own settings, `None` without a Steam install.
 pub fn steam_setting(s: SteamSetting) -> Option<bool> {
-    if STANDALONE_ARM {
-        return None;
-    }
-    let mut cache = SETTINGS_CACHE.lock().unwrap();
-    if cache.as_ref().is_none_or(|(at, _)| at.elapsed() > Duration::from_secs(2)) {
-        let root = local::find_steam_root();
-        let all = [SteamSetting::DownloadsDuringGameplay, SteamSetting::ShaderPreCaching, SteamSetting::ShaderBackgroundProcessing];
-        *cache = Some((std::time::Instant::now(), all.iter().map(|&s| (s, root.as_deref().and_then(|r| local::steam_settings::get(r, s)))).collect()));
-    }
-    cache.as_ref().and_then(|(_, v)| v.iter().find(|(k, _)| *k == s)).and_then(|(_, v)| *v)
+    steam_settings_snapshot().get(s)
+}
+
+#[cfg(test)]
+#[test]
+fn w52_steam_pref_read_cache_never_crosses_resolved_install_root() {
+    // Anonymous synthetic roots/stamps and fake open/read; never discover
+    // Steam, execute reg.exe, open a path, or access an account.
+    use std::cell::Cell;
+    let a = PathBuf::from("synthetic-root-a");
+    let b = PathBuf::from("synthetic-root-b");
+    let now = Instant::now();
+    let mut cache: SteamSettingsCache<u64> = None;
+    let discovers = Cell::new(0);
+    let opens = Cell::new(0);
+    let reads = Cell::new(0);
+    let values_a = SteamPreferences {
+        downloads_during_gameplay: Some(false), shader_pre_caching: Some(true),
+        shader_background_processing: Some(false),
+    };
+    let values_b = SteamPreferences {
+        downloads_during_gameplay: Some(true), shader_pre_caching: Some(false),
+        shader_background_processing: None,
+    };
+    let query = |cache: &mut SteamSettingsCache<u64>, root: Option<PathBuf>, stamp: Option<u64>,
+        readable: bool, result: Option<SteamPreferences>, elapsed_ms| {
+        let expected_root = root.clone();
+        cached_steam_settings(cache, now + Duration::from_millis(elapsed_ms),
+            || { discovers.set(discovers.get() + 1); root },
+            |root| {
+                opens.set(opens.get() + 1);
+                assert_eq!(Some(root), expected_root.as_deref());
+                readable.then_some((stamp, result))
+            },
+            |result| { reads.set(reads.get() + 1); result })
+    };
+    let snapshot = query(&mut cache, Some(a.clone()), Some(1), true, Some(values_a), 0);
+    assert_eq!(snapshot.get(SteamSetting::DownloadsDuringGameplay), Some(false));
+    assert_eq!(snapshot.get(SteamSetting::ShaderPreCaching), Some(true));
+    assert_eq!(snapshot.get(SteamSetting::ShaderBackgroundProcessing), Some(false));
+    assert_eq!((discovers.get(), opens.get(), reads.get()), (1, 1, 1),
+        "three fields from one discovery, source probe and read/parse");
+    assert_eq!(query(&mut cache, Some(a.clone()), Some(1), true, Some(values_b), 100), values_a);
+    assert_eq!((discovers.get(), opens.get(), reads.get()), (2, 2, 1),
+        "one live-source validation per operation, no parse on bounded cache hit");
+    assert_eq!(query(&mut cache, Some(a.clone()), Some(2), true, Some(values_b), 200), values_b);
+    assert_eq!(reads.get(), 2, "a changed same-root file version must read despite TTL");
+    assert_eq!(query(&mut cache, Some(b.clone()), Some(2), true, Some(values_a), 300), values_a);
+    assert_eq!(reads.get(), 3, "a different root must read despite identical stamp");
+    assert_eq!(query(&mut cache, None, Some(2), true, Some(values_b), 400), SteamPreferences::default());
+    assert!(cache.is_none());
+    assert_eq!((opens.get(), reads.get()), (4, 3), "no root must not probe or borrow another install");
+    assert_eq!(query(&mut cache, Some(a.clone()), Some(2), true, Some(values_b), 500), values_b);
+    assert_eq!(reads.get(), 4, "returning to a previous root must not resurrect old cache");
+    assert_eq!(query(&mut cache, Some(a.clone()), Some(2), false, Some(values_a), 600), SteamPreferences::default());
+    assert!(cache.is_none());
+    assert_eq!(reads.get(), 4, "revoked read access invalidates even an unchanged stamp");
+    assert_eq!(query(&mut cache, Some(a.clone()), Some(2), true, Some(values_a), 700), values_a);
+    assert_eq!(reads.get(), 5);
+    assert_eq!(query(&mut cache, Some(a.clone()), None, true, Some(values_b), 800), values_b);
+    assert!(cache.is_none());
+    assert_eq!(query(&mut cache, Some(a.clone()), None, true, Some(values_a), 900), values_a);
+    assert!(cache.is_none());
+    assert_eq!(reads.get(), 7, "unknown stamp is one-shot, no reuse");
+    assert_eq!(query(&mut cache, Some(a.clone()), Some(3), true, None, 1000), SteamPreferences::default());
+    assert!(cache.is_none());
+    assert_eq!(query(&mut cache, Some(a.clone()), Some(3), true, Some(values_b), 1100), values_b);
+    assert_eq!(reads.get(), 9, "a changed-during-read failure cannot restore a cached value");
+    assert_eq!(query(&mut cache, Some(a.clone()), Some(3), true, Some(values_a), 3201), values_a);
+    assert_eq!(reads.get(), 10, "expired snapshot must re-read unchanged version");
+    assert_eq!((discovers.get(), opens.get()), (13, 12));
 }
 
 /// Change one of Steam's own settings (only while Steam isn't running).
