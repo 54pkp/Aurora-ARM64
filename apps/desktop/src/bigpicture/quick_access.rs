@@ -2482,7 +2482,7 @@ impl QuickAccess {
             self.mic_gain_request = None;
             self.qam_output = QamOutputUi::default();
             self.steam_recording.manual.clear_input();
-            self.steam_recording.replay = QamCoveredReplayGesture::default();
+            self.steam_recording.replay.retire_presentation();
             self.steam_recording.replay_notice = None;
             self.perf_status.leave();
             self.pending = PendingInput { block_activate: true, ..Default::default() };
@@ -2497,7 +2497,7 @@ impl QuickAccess {
         #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
         {
             self.steam_recording.manual.clear_input();
-            self.steam_recording.replay = QamCoveredReplayGesture::default();
+            self.steam_recording.replay.retire_presentation();
             self.steam_recording.replay_notice = None;
         }
         steam_offline_switch::cancel_surface(steam_offline_switch::Surface::QuickAccess);
@@ -10097,8 +10097,10 @@ fn manual_caption_size(p: &egui::Painter, width: f32, s: f32, label: &str) -> (f
     let inner = (width - 2.0*pad).max(1.0);
     let icon = (28.0*s).min(inner*0.23);
     let room = (inner - icon).max(1.0);
-    let galley = p.layout(label.to_owned(), w::font_medium(15.0*s), Color32::WHITE, room);
-    (pad, icon, galley)
+    let mut job = egui::text::LayoutJob::simple(label.to_owned(),w::font_medium(15.0*s),
+        Color32::PLACEHOLDER,room);
+    job.wrap.break_anywhere = true;
+    (pad, icon, p.layout_job(job))
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -10163,10 +10165,9 @@ fn draw_manual_recording_row(rows: &mut DrawerRows<'_>, manual: &mut QamManualUi
         paint::qa_record_control(&painter, rect, label);
         paint::line(&painter, pos2(rect.left()+pad, rect.center().y), Align2::LEFT_CENTER,
             icon, w::font(19.0*s), color, icon_w);
-        // Use the full measured caption with the host's normal/danger ink.
-        let galley = painter.layout(label.to_owned(), w::font_medium(15.0*s), color,
-            (rect.width()-2.0*pad-icon_w).max(1.0));
-        painter.galley(pos2(rect.left()+pad+icon_w, rect.center().y-galley.size().y*0.5), galley, color);
+        // Paint exactly the measured galley with the host's normal/danger ink.
+        paint::line_galley(&painter,pos2(rect.left()+pad+icon_w,rect.center().y),
+            Align2::LEFT_CENTER,label,galley,color);
     }
     allowed && (pointer_ok || pad_ok)
 }
@@ -10229,15 +10230,34 @@ fn qam_covered_replay_ticket(
     control.sealed_ticket
 }
 
+// This recording-specific passive status owns its measured full height.
+// DrawerRows::note caps at four rows; a genuine long refusal can otherwise
+// lose its decisive suffix above the next action.
+fn draw_qam_recording_note(rows: &mut DrawerRows<'_>, text: &str) {
+    let width = (rows.span.span()-8.0*rows.s).max(1.0);
+    let mut job = egui::text::LayoutJob::simple(text.to_owned(),w::font(17.5*rows.s),
+        egui::Color32::PLACEHOLDER,width);
+    job.wrap.break_anywhere = true;
+    let painter = rows.ui.painter().with_clip_rect(rows.clip.intersect(rows.ui.clip_rect()));
+    let galley = painter.layout_job(job);
+    rows.y = paint::line_galley(&painter,pos2(rows.span.min+4.0*rows.s,rows.y),
+        Align2::LEFT_TOP,text,galley,rows.theme.text_dim).bottom()+16.0*rows.s;
+}
+
+fn qam_clip_seconds(ms: u64) -> String {
+    let seconds = format!("{}.{:03}",ms/1000,ms%1000);
+    seconds.trim_end_matches('0').trim_end_matches('.').to_owned()
+}
+
 fn draw_qam_recording_receipt(rows: &mut DrawerRows<'_>, info: QamRecordingInfo) {
     use crate::app::client_lifecycle::RecentRecordingState;
     match info.recent {
-        Some(RecentRecordingState::Saving) => rows.note(t!("Saving recording clip…")),
+        Some(RecentRecordingState::Saving) => draw_qam_recording_note(rows,t!("Saving recording clip…")),
         Some(RecentRecordingState::Saved { duration_ms }) => {
-            let seconds = format!("{:.1}", duration_ms as f64 / 1000.0);
-            rows.note(&t!("Clip saved locally ({seconds}s)", seconds = seconds));
+            let seconds = qam_clip_seconds(duration_ms);
+            draw_qam_recording_note(rows,&t!("Clip saved locally ({seconds}s)", seconds = seconds));
         }
-        Some(RecentRecordingState::Failed { reason }) => rows.note(reason.message()),
+        Some(RecentRecordingState::Failed { reason }) => draw_qam_recording_note(rows,reason.message()),
         None => {}
     }
 }
@@ -10296,6 +10316,7 @@ struct QamRecordingButtonKey {
     session: QamRecordingSession,
     target: Option<RecordingScope>,
     action: super::RecordingUiAction,
+    replay_ms: Option<u64>,
     review_flags: (bool, bool, bool),
     drawer: u64,
     visit: u64,
@@ -10310,7 +10331,7 @@ fn w36_qam_recording_action_cannot_rebind_same_toggle_row() {
     let mut key = QamRecordingButtonKey {
         session: ((1, 2, 3), 4),
         target: Some(RecordingScope { account: 1, app_id: 2, session: 3, output: "test".into() }),
-        action: Review, review_flags: (false, false, false), drawer: 1, visit: 1,
+        action: Review, replay_ms: None, review_flags: (false, false, false), drawer: 1, visit: 1,
         page: 1, viewport: egui::ViewportId::ROOT, rect: [1, 2, 3, 4],
     };
     let mut gate = QamPresentedGate::default();
@@ -10340,14 +10361,34 @@ struct QamCoveredReplayGesture {
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl QamCoveredReplayGesture {
+    fn retire_presentation(&mut self) {
+        self.gate = QamPresentedGate::default();
+        self.pointer = None;
+        self.focused = None;
+        // Closing/reopening or an absent offer is not a new sealed ticket.
+        // Keep the exact consumed session/ticket fenced independently of paint.
+    }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn qam_covered_replay_label(ms: u64) -> String {
+    if ms >= 30_000 { return t!("Save last 30 seconds").to_owned(); }
+    let seconds = qam_clip_seconds(ms);
+    t!("Save last {seconds}s", seconds=seconds).to_string()
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 fn draw_qam_covered_replay_row(
     rows: &mut DrawerRows<'_>,
     gesture: &mut QamCoveredReplayGesture,
     key: Option<QamRecordingButtonKey>,
     ticket: std::time::Instant,
+    savable_ms: u64,
     eligible: bool,
 ) -> bool {
-    let label = t!("Save last 30 seconds");
+    let label = qam_covered_replay_label(savable_ms);
+    let label = label.as_str();
     let ctx = rows.ui.ctx().clone();
     let frame = ctx.cumulative_frame_nr();
     let s = rows.s;
@@ -10358,10 +10399,11 @@ fn draw_qam_covered_replay_row(
     let full = manual_whole_row(rect, rows.clip, rows.ui.clip_rect());
     let key = key.map(|mut key| {
         key.rect = [rect.left(), rect.top(), rect.right(), rect.bottom()].map(f32::to_bits);
+        key.replay_ms = Some(savable_ms);
         key
     });
     let spend_key = key.as_ref().map(|key| (key.session, ticket));
-    let enabled = eligible && rows.active && rows.ui.is_enabled() && !ctx.will_discard()
+    let enabled = eligible && savable_ms > 0 && rows.active && rows.ui.is_enabled() && !ctx.will_discard()
         && spend_key.is_some() && gesture.spent != spend_key;
     let interactive = enabled && full.is_some() && rows.ui.is_visible();
     let armed = gesture.gate.observe(
@@ -10421,10 +10463,8 @@ fn draw_qam_covered_replay_row(
         paint::qa_record_control(&painter, rect, label);
         paint::line(&painter, pos2(rect.left()+pad, rect.center().y), Align2::LEFT_CENTER,
             icons::DOWNLOAD, w::font(19.0*s), palette.text_primary, icon_w);
-        let body = painter.layout(label.to_owned(), w::font_medium(15.0*s), palette.text_primary,
-            (rect.width()-2.0*pad-icon_w).max(1.0));
-        painter.galley(pos2(rect.left()+pad+icon_w, rect.center().y-body.size().y*0.5), body,
-            palette.text_primary);
+        paint::line_galley(&painter,pos2(rect.left()+pad+icon_w,rect.center().y),
+            Align2::LEFT_CENTER,label,galley,palette.text_primary);
     }
     accept
 }
@@ -10443,6 +10483,17 @@ struct SteamQamRecording {
     manual: QamManualUi,
 }
 
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn register_qam_recording_reveal(rows: &mut DrawerRows<'_>, key: &'static str,
+    rect: Rect, eligible: bool, full: bool) {
+    if eligible && !full && rows.ui.is_enabled() && !rows.ui.ctx().will_discard() {
+        // Geometry for focus/scroll only. No visible hit, response or intent.
+        let hit = rows.focus.item(rows.ui,qa_id(key),rect,Rect::NOTHING,rows.place);
+        if hit.focused { rows.focus.hide_ring(); }
+        if hit.activated { rows.ui.ctx().request_repaint(); }
+    }
+}
+
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 impl SteamQamRecording {
     fn cancel_review(&mut self, app: &mut crate::app::SteamApp) {
@@ -10451,7 +10502,7 @@ impl SteamQamRecording {
         self.toggle = QamPresentedGate::default();
         self.cancel = QamPresentedGate::default();
         self.confirm = QamPresentedGate::default();
-        self.replay = QamCoveredReplayGesture::default();
+        self.replay.retire_presentation();
         self.replay_notice = None;
         if app.recording_ui.is_reviewing(crate::app::client_lifecycle::RecordingSurface::QuickAccess) {
             app.recording_ui.cancel_unconfirmed();
@@ -10484,6 +10535,8 @@ impl SteamQamRecording {
             session.is_some() && bp.in_game_normal_play());
         if self.replay_notice.as_ref().is_some_and(|(shown, ticket, prior, _)|
             Some(*shown) != session || *prior != info.recent
+                || control.mode != RecordingMode::Background || control.manual_ticket.is_some()
+                || control.reviewing || control.awaiting_return || control.review_elsewhere
                 || replay_ticket.is_some_and(|current| current != *ticket))
         {
             self.replay_notice = None;
@@ -10494,7 +10547,7 @@ impl SteamQamRecording {
         }
         let recording = matches!(&control.state, Some(RecordingState::Recording { .. }));
         let saving = info.recent == Some(RecentRecordingState::Saving);
-        let unavailable = if f.app.demo || f.app.exiting {
+        let mut unavailable = if f.app.demo || f.app.exiting {
             Some(t!("Unavailable"))
         } else if f.app.state.playing.is_none() {
             Some(t!("Start a game first"))
@@ -10523,12 +10576,17 @@ impl SteamQamRecording {
                 .filter(|(_, observed)| *observed == ticket)
                 .map(|(scope, _)| QamManualKey { scope: scope.clone(), ticket, login: f.app.state.launch_epoch,
                     drawer, visit, page: page_epoch, viewport: ctx.viewport_id() }));
+        if control.manual_ticket.is_some() && manual_key.is_none()
+            && !(control.reviewing || control.awaiting_return || control.review_elsewhere)
+            && unavailable.is_none() {
+            unavailable = Some(t!("Recording scope changed or expired"));
+        }
         self.manual.observe(manual_key, eligible, now);
         let ready_to_confirm = self.review.as_ref().is_some_and(|review| {
             target.as_ref().is_some_and(|scope| review.current(scope, page_epoch, frame, now))
         });
         let button_key = |action| session.map(|session| QamRecordingButtonKey {
-            session, target: target.clone(), action,
+            session, target: target.clone(), action, replay_ms: None,
             review_flags: (control.reviewing, control.awaiting_return, control.review_elsewhere),
             drawer, visit, page: page_epoch, viewport: ctx.viewport_id(), rect: [0; 4],
         });
@@ -10536,8 +10594,11 @@ impl SteamQamRecording {
             eligible: bool, gate: &mut QamPresentedGate<QamRecordingButtonKey>,
             mut intent: Option<QamRecordingButtonKey>) -> bool
         {
-            let rect = steam_qam_field_rect(rows, 48.0);
-            let full = rail::visible_whole_row(rect, rows.clip, rows.ui.clip_rect(), false).is_some();
+            let s = rows.s;
+            let width = rows.span.span()+2.0*steam_skin_panels::QAM_CONTENT_PAD_X*s;
+            let height = quick_settings::recording_button_height(rows.ui.painter(),width,s,icon,title,detail);
+            let rect = steam_qam_field_rect(rows, height/s);
+            let full = manual_whole_row(rect, rows.clip, rows.ui.clip_rect()).is_some();
             let ctx = rows.ui.ctx().clone();
             let frame = ctx.cumulative_frame_nr();
             let visible = eligible && full && rows.ui.is_enabled() && rows.ui.is_visible()
@@ -10546,9 +10607,12 @@ impl SteamQamRecording {
                 intent.rect = [rect.left(), rect.top(), rect.right(), rect.bottom()].map(f32::to_bits);
             }
             let armed = gate.observe(if visible { intent } else { None }, frame);
-            // Retain row ID/focus and consume clicks without transferring them.
+            // Offscreen eligible actions must still be discoverable with the
+            // D-pad. Register geometry only; an A to reveal it is discarded.
+            register_qam_recording_reveal(rows,key,rect,eligible,full);
+            // Only the completely visible action painter can emit a press.
             let pressed = quick_settings::draw_recording_button(rows.ui, rows.focus, rect, rows.clip,
-                rows.s, rows.place, key, icon, title, detail, eligible && full);
+                rows.s, rows.place, key, icon, title, detail, visible);
             if pressed && armed {
                 gate.spend(frame);
                 return true;
@@ -10594,11 +10658,11 @@ impl SteamQamRecording {
             self.toggle = QamPresentedGate::default();
             self.cancel = QamPresentedGate::default();
             self.confirm = QamPresentedGate::default();
-            rows.note(manual_text(ManualText::Stopped));
+            draw_qam_recording_note(rows,manual_text(ManualText::Stopped));
             if let Some(name) = f.app.state.app_name(manual.scope.app_id) { rows.note(name); }
-            if let Some(reason) = self.manual.error { rows.note(i18n::tr(reason)); }
+            if let Some(reason) = self.manual.error { draw_qam_recording_note(rows,i18n::tr(reason)); }
             if self.manual.review.is_some() {
-                rows.note(manual_text(ManualText::Confirm));
+                draw_qam_recording_note(rows,manual_text(ManualText::Confirm));
                 let cancel = draw_manual_recording_row(rows, &mut self.manual, QamManualRow::Cancel,
                     icons::X, t!("Cancel"), eligible, false, now);
                 let confirm = draw_manual_recording_row(rows, &mut self.manual, QamManualRow::ConfirmDiscard,
@@ -10641,32 +10705,32 @@ impl SteamQamRecording {
         }
         if manual_current.is_none() {
             if !saving {
-                if let Some(reason) = unavailable { rows.note(i18n::tr(reason)); }
+                if let Some(reason) = unavailable { draw_qam_recording_note(rows,i18n::tr(reason)); }
             }
-            if let Some(ticket) = replay_ticket {
+            if let (Some(ticket),Some(savable_ms)) = (replay_ticket,control.savable_ms) {
                 // Stable row/focus, but the presentation lease includes the
                 // exact ticket, session, scope, drawer visit and actual rect.
                 // The existing toggle/consent action wins any shared edge.
                 let action = RecordingUiAction::SaveCoveredReplay(ticket);
                 if draw_qam_covered_replay_row(rows, &mut self.replay, button_key(action),
-                    ticket, eligible && intent.is_none())
+                    ticket, savable_ms, eligible && intent.is_none())
                 {
                     intent = Some(action);
                 }
             } else {
-                self.replay = QamCoveredReplayGesture::default();
+                self.replay.retire_presentation();
                 if info.replay_help {
-                    if session.is_some() && bp.in_game_normal_play() {
-                        rows.note(t!("Unavailable"));
+                    if session.is_some() && bp.in_game_normal_play() && unavailable.is_none() {
+                        draw_qam_recording_note(rows,t!("No authorized review content"));
                     }
                     draw_qam_replay_help(rows, true);
                 }
             }
         } else {
-            self.replay = QamCoveredReplayGesture::default();
+            self.replay.retire_presentation();
         }
-        if let Some((_, _, _, why)) = self.replay_notice.as_ref() { rows.note(i18n::tr(*why)); }
-        if let Some((_, _, _, why)) = self.notice.as_ref() { rows.note(i18n::tr(*why)); }
+        if let Some((_, _, _, why)) = self.replay_notice.as_ref() { draw_qam_recording_note(rows,i18n::tr(*why)); }
+        if let Some((_, _, _, why)) = self.notice.as_ref() { draw_qam_recording_note(rows,i18n::tr(*why)); }
         if manual_ui_consumed {
             rows.focus.take_press();
             ctx.request_repaint();
@@ -10683,7 +10747,8 @@ impl SteamQamRecording {
                     && !bp.recording_drawer_blocked() && !ctx.will_discard()
                     && super::handoff::focused(&ctx) && page_epoch == bp.page_focus_epoch
                     && current_session == session && current_target == target.as_ref();
-                if qam_covered_replay_ticket(&current, current_game) != Some(ticket) {
+                if qam_covered_replay_ticket(&current, current_game) != Some(ticket)
+                    || current.savable_ms != control.savable_ms {
                     self.replay.gate = QamPresentedGate::default();
                     self.replay.pointer = None;
                     self.replay.focused = None;
@@ -10800,7 +10865,7 @@ fn w50_qam_covered_replay_requires_current_positive_exact_ticket_and_fresh_gestu
     let mut key = QamRecordingButtonKey {
         session: ((17, 42, 5), 11),
         target: Some(RecordingScope { account: 17, app_id: 42, session: 5, output: "fixture".into() }),
-        action: SaveCoveredReplay(ticket), review_flags: (false, false, false),
+        action: SaveCoveredReplay(ticket), replay_ms: Some(20_000), review_flags: (false, false, false),
         drawer: 2, visit: 3, page: 4, viewport: egui::ViewportId::ROOT, rect: [1, 2, 3, 4],
     };
     let mut gate = QamPresentedGate::default();
@@ -10823,6 +10888,66 @@ fn w50_qam_covered_replay_requires_current_positive_exact_ticket_and_fresh_gestu
     assert!(!gate.observe(Some(key), 16)); // re-enter requires new neutral paint
     control.sealed_ticket = None;
     assert_eq!(qam_covered_replay_ticket(&control, true), None);
+}
+
+#[test]
+fn w51_qam_recording_passive_reason_and_clipped_reveal_do_not_emit_action() {
+    let ctx = egui::Context::default();
+    ui::install_fonts(&ctx);
+    let bounds = Rect::from_min_size(pos2(0.0,0.0),vec2(800.0,620.0));
+    let theme = Theme::daylight();
+    for scale in [1.0_f32,1.42,1.5] {
+        let mut focus = Focus::default();
+        let key = "recording-confirm";
+        let id = qa_id(key);
+        focus.current = Some(id);
+        let mut out = ctx.run_ui(egui::RawInput {focused:true,screen_rect:Some(bounds),..Default::default()},|root| {
+            let child = clipped_child(root,bounds,bounds);
+            focus.begin(&child,None,true);
+            let mut rows = DrawerRows { ui:&child,theme:&theme,focus:&mut focus,clip:bounds,
+                span:Rangef::new(40.0,280.0),y:20.0,s:scale,active:true,place:Place::Page,open_style:true };
+            let reason = format!("{} exact failure suffix", "synthetic-refusal".repeat(25));
+            draw_qam_recording_note(&mut rows,&reason);
+            assert!(rows.y > 20.0+5.0*17.5*scale,"passive reason exceeds old four-row cap");
+            let rect = Rect::from_min_size(pos2(40.0,bounds.bottom()-10.0),vec2(240.0,48.0*scale));
+            assert!(manual_whole_row(rect,bounds,child.clip_rect()).is_none());
+            register_qam_recording_reveal(&mut rows,key,rect,true,false);
+            assert!(rows.focus.exists(id),"navigation geometry registered even when clipped");
+            assert!(rows.focus.moved,"first A is reveal only");
+            assert!(!quick_settings::draw_recording_button(rows.ui,rows.focus,rect,rows.clip,
+                scale,rows.place,key,icons::CHECK,"Confirm","",false));
+            let _ = rows.focus.end(&[id],id);
+        });
+        out.textures_delta.clear();
+    }
+}
+
+#[test]
+fn w51_qam_replay_label_and_lease_follow_actual_positive_sealed_length() {
+    crate::builtin::with_language(i18n::Lang::English, || {
+        assert_eq!(qam_covered_replay_label(20_000),"Save last 20s");
+        assert_eq!(qam_covered_replay_label(125),"Save last 0.125s");
+        assert_eq!(qam_clip_seconds(17),"0.017");
+        assert_eq!(qam_clip_seconds(21_000),"21");
+        assert_eq!(qam_covered_replay_label(30_000),"Save last 30 seconds");
+    });
+    let ticket = std::time::Instant::now();
+    let mut key = QamRecordingButtonKey {
+        session: ((17,42,5),11), target: None,
+        action: super::RecordingUiAction::SaveCoveredReplay(ticket),
+        replay_ms: Some(20_000), review_flags: (false,false,false), drawer:1,visit:2,page:3,
+        viewport: egui::ViewportId::ROOT,rect:[1,2,3,4],
+    };
+    let mut gate = QamPresentedGate::default();
+    assert!(!gate.observe(Some(key.clone()),1));
+    assert!(gate.presented(1,true,true));
+    assert!(gate.observe(Some(key.clone()),2));
+    key.replay_ms = Some(19_999);
+    assert!(!gate.observe(Some(key.clone()),2),"same ticket updated visible length must rearm");
+    assert!(!gate.presented(2,true,false));
+    assert!(!gate.observe(Some(key.clone()),3));
+    assert!(gate.presented(3,true,true));
+    assert!(gate.observe(Some(key),4));
 }
 
 #[test]
@@ -10852,10 +10977,10 @@ fn w50_qam_covered_replay_row_scroll_reveal_and_replaced_touch_are_not_save() {
             let key = QamRecordingButtonKey {
                 session: ((17,42,5),11),
                 target: Some(RecordingScope { account:17,app_id:42,session:5,output:"fixture".into() }),
-                action: SaveCoveredReplay(ticket), review_flags: (false,false,false),
+                action: SaveCoveredReplay(ticket), replay_ms: Some(20_000), review_flags: (false,false,false),
                 drawer: 1, visit: 2, page: 3, viewport: rows.ui.ctx().viewport_id(), rect: [0;4],
             };
-            result = draw_qam_covered_replay_row(&mut rows, gesture, Some(key), ticket, true);
+            result = draw_qam_covered_replay_row(&mut rows, gesture, Some(key), ticket, 20_000, true);
             let _ = rows.focus.end(&[], qa_id("test-fallback"));
         });
         out.textures_delta.clear();
@@ -10867,6 +10992,9 @@ fn w50_qam_covered_replay_row_scroll_reveal_and_replaced_touch_are_not_save() {
     assert!(!frame(&mut gesture,&mut focus,first,bounds,false,vec![]));
     assert!(frame(&mut gesture,&mut focus,first,bounds,true,vec![]), "fresh focused A");
     assert!(!frame(&mut gesture,&mut focus,first,bounds,true,vec![]), "same ticket spent locally");
+    gesture.retire_presentation();
+    assert!(!frame(&mut gesture,&mut focus,first,bounds,false,vec![]));
+    assert!(!frame(&mut gesture,&mut focus,first,bounds,true,vec![]), "absent offer/return never renews a consumed ticket");
     assert!(!frame(&mut gesture,&mut focus,second,bounds,false,vec![]));
     let pos = pos2(100.0,54.0);
     let pointer = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary,
