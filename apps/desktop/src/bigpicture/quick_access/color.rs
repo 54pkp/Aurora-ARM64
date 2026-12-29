@@ -81,8 +81,20 @@ impl Panel {
         self.demo = Some(demo);
     }
 
+    /// Before-menu receipt readiness is not a current output observation.
+    /// Keep the actual one-shot result for the explicitly historical note,
+    /// including a valid summary without frame counters.
+    pub(super) fn before_menu_ready(&self) -> bool {
+        self.summary.is_some()
+    }
+
     pub(super) fn summary(&self) -> Option<&OutputSummary> {
-        self.summary.as_ref()
+        // PerfStatus consumes this as current topology/refresh/HDR/scanout.
+        // The one-shot before-menu result carries no current output/wake
+        // generation witness after a mode/connector change in an open QAM.
+        // Real diagnostics use their independent current readbacks; only the
+        // isolated demo may project a recorded sample into the status row.
+        if self.demo == Some(true) { self.summary.as_ref() } else { None }
     }
 
     pub(super) fn report(&self) -> Option<&Report> {
@@ -110,8 +122,8 @@ impl Panel {
         // They can belong to a now-retired output. Never publish as live
         // HDR/scanout protection; only the scoped feedback broker may do so.
         self.snapshot = summary.as_ref().and_then(|s| s.view);
-        // The caller also feeds summary() into PerfStatus. Do not let that
-        // historical HDR flag overwrite its current output readout.
+        // Keep the raw historical receipt separate from live PerfStatus.
+        // Even within the old receipt, live HDR is not established.
         if self.demo != Some(true)
             && let Some(summary) = &mut summary
         {
@@ -301,11 +313,37 @@ mod tests {
         panel.enter(false);
         panel.record_before_menu(Some(summary_of("HDMI-A-1", true)));
         assert!(matches!(panel.snapshot, Some(View::Output { frames: 60, confirmed: 54 })));
-        assert_eq!(panel.summary().and_then(|s| s.hdr), None);
+        assert!(panel.before_menu_ready());
+        // No stale connector, refresh, scanout or HDR may flow into the
+        // separate current display status; the historical note still has it.
+        assert!(panel.summary().is_none());
         panel.record_before_menu(Some(summary_of("DSI-1", false)));
-        assert_eq!(panel.summary().and_then(|s| s.hdr), None);
+        assert!(panel.before_menu_ready() && panel.summary().is_none());
+        assert!(matches!(panel.snapshot, Some(View::Output { frames: 60, confirmed: 54 })));
         panel.record_before_menu(None);
+        assert!(!panel.before_menu_ready() && panel.snapshot.is_none() && panel.summary().is_none());
+    }
+
+    #[test]
+    fn w51_before_menu_receipt_without_counters_is_ready_but_never_live() {
+        let mut panel = Panel::default();
+        panel.enter(false);
+        let mut historical=summary_of("HDMI-A-1",true);
+        historical.view=None;
+        panel.record_before_menu(Some(historical.clone()));
+        assert!(panel.before_menu_ready());
         assert!(panel.snapshot.is_none() && panel.summary().is_none());
+
+        // A wake revokes readiness, and a recorded demo sample remains
+        // explicitly available to its own isolated telemetry surface.
+        panel.reset_for_wake(14);
+        assert!(!panel.before_menu_ready() && panel.summary().is_none());
+        panel.enter(true);
+        panel.record_before_menu(Some(historical.clone()));
+        assert!(panel.before_menu_ready());
+        assert_eq!(panel.summary(),Some(&historical));
+        panel.enter(false);
+        assert!(!panel.before_menu_ready() && panel.summary().is_none());
     }
 
     #[test]

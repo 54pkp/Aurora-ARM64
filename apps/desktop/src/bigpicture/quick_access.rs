@@ -5219,8 +5219,8 @@ fn show_with_geometry(
                     drawer.color.enter(f.app.demo);
                     if !defer_color_note {
                         drawer.color.before(&mut rows, f);
-                    } else if drawer.color.summary().is_none() {
-                        // before() owns both the once-per-menu receiver and its read-only note.
+                    } else if !drawer.color.before_menu_ready() {
+                        // before() owns the once-per-menu historical receipt and its read-only note.
                         // Drain the same receiver before taking LiveContext, without advancing
                         // interactive rows. Its requested guard prevents a second device query.
                         let sample_ui = clipped_child(ui, viewport, Rect::NOTHING);
@@ -5252,7 +5252,7 @@ fn show_with_geometry(
                     });
                 }
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                if color_visible && defer_color_note && !drawer.perf_profile.steam_basic_view() && drawer.color.summary().is_some() {
+                if color_visible && defer_color_note && !drawer.perf_profile.steam_basic_view() && drawer.color.before_menu_ready() {
                     drawer.color.before(&mut rows, f);
                 }
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
