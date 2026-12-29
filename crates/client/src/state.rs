@@ -244,6 +244,7 @@ pub struct State {
     /// `None` until PICS has answered.
     pub apps: Option<BTreeMap<AppId, OwnedApp>>,
     pub friends: HashMap<SteamId, Relationship>,
+    friend_groups: crate::friend_groups::ReadState,
     // Cached/raw Friends cannot authorize scoped decisions.
     friend_request_epoch: Option<(SteamId, u64)>,
     friend_request_epoch_floor: u64,
@@ -1047,11 +1048,13 @@ impl State {
         let Some(projected) = self.project_login_event(e) else { return; };
         let floor = self.connection_attempt_floor;
         let startup_floor = self.startup_movies_epoch_floor;
+        let friend_groups_floor = self.friend_groups.epoch_floor();
         let friend_request_floor = self.friend_request_epoch_floor;
         let notification_floor = self.notification_read_epoch_floor;
         let prior = self.connection_attempt;
         self.apply_projected(&projected);
         self.startup_movies_epoch_floor = self.startup_movies_epoch_floor.max(startup_floor);
+        self.friend_groups.preserve_floor(friend_groups_floor);
         self.friend_request_epoch_floor = self.friend_request_epoch_floor.max(friend_request_floor);
         self.notification_read_epoch_floor = self.notification_read_epoch_floor.max(notification_floor);
         // Reducer resets use State::default(); never reset the attempt floor.
@@ -1082,6 +1085,7 @@ impl State {
             self.card_sets.clear();
             self.retire_store_recs();
             self.retire_startup_movies();
+            self.friend_groups.retire();
             // Same-account login and loss of transport revoke the old Home
             // authority immediately. Online alone cannot rearm an old epoch.
             self.hub.retire_home_activity();
@@ -1699,6 +1703,10 @@ impl State {
                 }
             }
             Event::FriendRequestRoster(_) => {} // scoped witness applied above
+            Event::FriendGroupsRead(receipt) => {
+                let live=self.online() && self.phase==Phase::LoggedIn && self.account!="demo";
+                self.friend_groups.receive(receipt,self.steam_id,self.launch_epoch,live,&self.friends);
+            }
             Event::Friends(list) => {
                 let next=list.iter().copied().collect();
                 if self.friends!=next {
@@ -1707,6 +1715,7 @@ impl State {
                     self.hub.invalidate_home_activity();
                 }
                 self.friends=next;
+                self.friend_groups.prune(&self.friends);
             }
             Event::Personas(list) => {
                 for p in list {
@@ -2107,6 +2116,7 @@ impl State {
                     self.retire_properties_quota();
                     self.properties_quota_epoch = (*owner != 0 && self.account != "demo").then_some((*owner, *epoch));
                     self.launch_epoch = *epoch;
+                    self.friend_groups.retire();
                     // A new actor transport invalidates only this read cache,
                     // even if the owner and app/language are unchanged.
                     self.retire_detail_news();
@@ -3098,6 +3108,16 @@ impl State {
     /// matches. Recheck the live personal owner, login and exact DLC selection.
     pub fn private_app_readback_current(&self, readback: &crate::PrivateAppReadback) -> bool {
         self.private_app_selection(readback.app_id()).is_some_and(|selection| readback.matches_selection(&selection))
+    }
+
+    /// Confirmed received category table for this authenticated transport,
+    /// intersected with current accepted friends. None means unknown; callers
+    /// must keep the ordinary friend list visible, not substitute empty.
+    pub fn friend_groups_snapshot(&self)->Option<&crate::FriendGroupsSnapshot> {
+        self.friend_groups.current(self.steam_id,self.launch_epoch,
+            self.online() && self.phase==Phase::LoggedIn && self.account!="demo")
+            .filter(|snapshot|snapshot.classified_members().iter().all(|id|
+                self.friends.get(id)==Some(&Relationship::Friend)))
     }
 
     /// Connected to Steam (not offline mode, not reconnecting).

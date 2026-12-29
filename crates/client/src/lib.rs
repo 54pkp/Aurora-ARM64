@@ -77,6 +77,8 @@ pub mod family;
 pub mod chat_delivery;
 pub mod chat_policy;
 pub mod chat_groups;
+mod friend_groups;
+pub use friend_groups::{FriendGroup, FriendGroupsReceipt, FriendGroupsSnapshot};
 // MIT SteamInRust contributors (2026); source SteamInRust-MIT-voice@0d2061090d99a61d97d78e4ccf6a89ab32a0ffc8.
 pub mod voice;
 mod chat_attachments;
@@ -2562,6 +2564,8 @@ pub enum Event {
     Apps(Vec<OwnedApp>),
     /// Full friends list (replaces any earlier one).
     Friends(Vec<(SteamId, Relationship)>),
+    /// A receive-only category snapshot from an authenticated CM generation.
+    FriendGroupsRead(FriendGroupsReceipt),
     /// Authenticated request directions, independent of cached display data.
     FriendRequestRoster(FriendRequestRoster),
     /// Personas whose details changed (friends and yourself).
