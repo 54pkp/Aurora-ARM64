@@ -216,7 +216,20 @@ pub struct Settings {
     image_cache: ImageCacheState,
 }
 
+pub(crate) use super::settings_controller::{NativeCommunityScope, NativeCommunityPage, NativeCommunityStatus};
+
 impl Settings {
+    pub(crate) fn native_community_snapshot(&mut self, state: &client::State,
+        scope: NativeCommunityScope, visit: &std::sync::Arc<()>) -> Option<NativeCommunityPage> {
+        self.controller.native_community_snapshot(state, scope, visit)
+    }
+    pub(crate) fn native_community_request(&mut self, ctx: &Ctx, scope: NativeCommunityScope,
+        visit: &std::sync::Arc<()>, first: bool) -> bool {
+        if let Some(command) = self.controller.native_community_request(ctx.state, scope, visit, first) {
+            ctx.send(command);
+            true
+        } else { false }
+    }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     pub(crate) fn pending_auto_apply(&self, owner: model::SteamId, game: model::AppId) -> Option<client::LayoutRequest> {
         self.controller.pending_auto_apply(owner, game)
@@ -305,6 +318,7 @@ impl Extension for Settings {
             self.acct.reset_security();
         }
         self.controller.on_event(event);
+        self.controller.native_community_event(event, _ctx.state);
     }
 
     fn page(&mut self, page: &str, ui: &mut Ui, ctx: &mut Ctx) {
