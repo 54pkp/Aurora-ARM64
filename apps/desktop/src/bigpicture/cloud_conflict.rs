@@ -517,6 +517,29 @@ fn current_held_review(state: &client::State, scope: client::LaunchScope) -> Opt
     .then_some(report)
 }
 
+/// A same-app terminal launch failure is not the old held offer or a
+/// confirmation of its independently pending choice. A real normal choice
+/// can advance to a new Cloud turn; keep that watch only with the actor's
+/// exact ticket/accepted-turn binding. Otherwise retire presentation only,
+/// not the ticket or the actor's pending work.
+fn held_review_displaced_by_failure(
+    state: &client::State, origin: client::LaunchScope, report: &CloudReport,
+    watch: Option<&ChoiceWatch>,
+) -> bool {
+    let (Some(current), Some(outcome @ client::LaunchOutcome::CloudFailed(_))) =
+        (state.launch_scope, state.launch_outcome.as_ref()) else { return false; };
+    if current.owner != origin.owner || current.login_epoch != origin.login_epoch
+        || current.app_id != origin.app_id || current.turn < origin.turn
+        || !state.matches_applied_launch_outcome(&current, outcome)
+    { return false; }
+    // CloudFailed is not a new reviewed holder and AppID alone cannot bind it
+    // to this watch. A receipt on the exact accepted Cloud turn can.
+    !watch.is_some_and(|watch| watch.ticket.origin() == Some(origin)
+        && watch.ticket.matches_review_report(report)
+        && state.cloud_choice_accepted(&watch.ticket,
+            Some(client::LaunchScope { phase: client::LaunchPhase::Cloud, ..current }), watch.bypass))
+}
+
 /// The report capability and its exact origin must come from the current actor.
 pub(crate) fn verified_origin(state: &client::State, report: &CloudReport) -> Option<Option<client::LaunchScope>> {
     if state.steam_id == 0 || state.launch_epoch == 0 || !crate::offline_ui::cloud_live(state) { return None; }
@@ -849,6 +872,9 @@ impl ReviewSession {
 
     fn displaced_by_held_review(&self, state: &client::State) -> bool {
         let Some(old) = self.origin else { return false };
+        if held_review_displaced_by_failure(state, old, &self.report, self.watch.as_ref()) {
+            return true;
+        }
         // A rejected cancel is not an in-flight operation. Keep the failure
         // and Cancel only while this exact offer is still the actor's offer.
         if self.hold_cancel_rejected && self.watch.is_none() && self.hold_cancel.is_none()
@@ -1358,6 +1384,16 @@ impl ReviewModal {
         self.session = None;
     }
 
+    /// Same visibility/owner proof at synchronization and at the actual
+    /// renderer. This does not cancel/continue any launch or erase receipts.
+    fn retire_invalid_session(&mut self, state: &client::State, live: bool) {
+        if self.session.as_ref().is_some_and(|s| !live || state.steam_id == 0
+            || s.owner != state.steam_id
+            || (s.login_epoch != 0 && s.login_epoch != state.launch_epoch)
+            || s.displaced_by_held_review(state))
+        { self.close(); }
+    }
+
     pub(crate) fn take(&mut self) -> Option<ReviewSession> {
         self.session.take()
     }
@@ -1633,9 +1669,7 @@ pub(crate) fn sync_state(
     if !live {
         bp.cloud_conflict.unavailable_hold = None;
     }
-    if bp.cloud_conflict.session.as_ref().is_some_and(|s| !live || owner == 0 || s.owner != owner
-        || (s.login_epoch != 0 && s.login_epoch != epoch) || s.displaced_by_held_review(&app.state))
-    { bp.cloud_conflict.close(); }
+    bp.cloud_conflict.retire_invalid_session(&app.state, live);
 
     // Other existing manual entry points (e.g. Settings) must prove the
     // same worker copy before they can display or act on a generic report.
@@ -1753,6 +1787,12 @@ pub(crate) fn sync_state(
         // An old library presentation is not authority to re-open over a new
         // held turn. Active same-turn choice/cancel receipts remain separate.
         let pending = pending.filter(|(scope, report, _, watch, cancel_wait, _)| {
+            // Library may retain an actual older outstanding ticket; that
+            // is not permission to re-open it over an unrelated CloudFailed
+            // card. The independent receipt remains in Library/State.
+            if held_review_displaced_by_failure(&app.state, *scope, report, watch.as_ref()) {
+                return false;
+            }
             if watch.is_some() || cancel_wait.is_some() {
                 active_hold.is_none_or(|current| scope.same_turn(&current))
             } else {
@@ -2129,11 +2169,20 @@ pub(crate) fn show(
         if bp.cloud_conflict.is_open() { ui.ctx().request_repaint(); }
         return;
     }
+    let frame = ui.ctx().cumulative_frame_nr();
+    let live = (!f.app.demo || crate::demo::mock_cloud_active()) && crate::offline_ui::cloud_live(&f.app.state);
+    bp.cloud_conflict.retire_invalid_session(&f.app.state, live);
+    if bp.cloud_conflict.session.is_none() {
+        // If validity changed after sync_state, this frame still belongs to
+        // the retired modal. Drain both affirmative and Back input locally.
+        bp.cloud_conflict.finish_sync(true, frame);
+        ui.ctx().request_repaint();
+        return;
+    }
     if bp.cloud_conflict.session.as_ref().is_some_and(|s| !manual_copy_current(bp, f.app, s)) {
         bp.cloud_conflict.close();
         return;
     }
-    let frame = ui.ctx().cumulative_frame_nr();
     let window_focused = handoff::focused(ui.ctx()) && !bp.launch_dialog
         && !bp.is_lock_screen_active() && !f.app.exiting;
     let input_pass = ui.ctx().current_pass_index() == 0;
@@ -2623,7 +2672,8 @@ pub(crate) fn show(
                 && f.app.state.playing != Some(s.app_id) && f.app.state.launching != Some(s.app_id);
             let scoped = verified_origin(&f.app.state, &s.report) == Some(s.origin)
                 && s.login_epoch == f.app.state.launch_epoch;
-            let current = live && s.owner == f.app.state.steam_id && s.login_epoch == f.app.state.launch_epoch;
+            let current = live && s.owner == f.app.state.steam_id && s.login_epoch == f.app.state.launch_epoch
+                && !s.displaced_by_held_review(&f.app.state);
             if action == ConflictAction::Cancel { return current; }
             if !manual_copy_current(bp, f.app, s)
                 || s.manual_copy.as_ref().is_some_and(|(source, _, _)| !source.still_current()) {
@@ -2639,7 +2689,7 @@ pub(crate) fn show(
             } else {
                 f.app.state.cloud.get(&s.app_id)
             };
-            scoped && idle && s.admits_dispatch(action, f.app.state.steam_id, live, latest)
+            current && scoped && idle && s.admits_dispatch(action, f.app.state.steam_id, live, latest)
                 && s.origin.is_none_or(|origin| f.app.state.matches_applied_launch_outcome(
                     &origin, &client::LaunchOutcome::HeldCloudReview))
         }) {
@@ -5525,6 +5575,120 @@ mod tests {
             assert!(session.resolving.is_none() && session.selected_source().is_none());
             assert_eq!(session.click_control(Action(KeepLocalUpload), frame + 2), None);
             assert_eq!(session.selected_source(), Some(KeepLocalUpload));
+        }
+    }
+
+    #[test]
+    fn w52_cloud_failed_successor_only_keeps_the_exact_accepted_choice_watch() {
+        use client::{CloudChoiceStatus as S, CloudChoiceTicket, Event, LaunchOutcome as O,
+            LaunchPhase, LaunchScope};
+        let scope = LaunchScope { owner: 7, login_epoch: 9, app_id: 440, turn: 11, phase: LaunchPhase::Cloud };
+        let next = LaunchScope { turn: 12, ..scope };
+        let report = sample_report(true);
+        for bound in [false, true] {
+            let mut state = client::State::default();
+            state.apply(&Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+            state.apply(&Event::LaunchEpoch { owner: 7, epoch: 9 });
+            state.apply(&Event::Link(client::Link::Online));
+            state.apply(&Event::LaunchScoped { scope, outcome: O::Begun });
+            state.apply(&Event::CloudReviewOrigin { owner: 7, epoch: 9, app_id: 440,
+                report: report.review.clone().unwrap(), origin: Some(scope) });
+            state.apply(&Event::CloudReport { report: report.clone(),
+                held_launch: Some(client::LaunchArgs::user(String::new())) });
+            state.apply(&Event::LaunchScoped { scope, outcome: O::HeldCloudReview });
+            assert!(current_held_review(&state, scope).is_some());
+            let ticket = CloudChoiceTicket::prepare(7, 9, Some(scope), &report).unwrap();
+            let unrelated = CloudChoiceTicket::prepare(7, 9, Some(scope), &report).unwrap();
+            let mut session = ReviewSession::open(7, 440, "fixture/game".into(), report.clone(),
+                Some(client::LaunchArgs::user(String::new())), DriveLocation::Internal, 10);
+            session.origin = Some(scope);
+            session.login_epoch = 9;
+            session.watch = Some(ChoiceWatch::new(ticket.clone()));
+            let mut modal = ReviewModal::default();
+            modal.session = Some(session);
+            assert!(!held_review_displaced_by_failure(&state, scope, &report,
+                modal.session.as_ref().unwrap().watch.as_ref()));
+
+            // The same AppID and even the same old review token do not bind
+            // the successor. Only an actor acceptance for this exact ticket
+            // can keep this pending choice presentation on its own turn.
+            state.apply(&Event::LaunchScoped { scope: next, outcome: O::Begun });
+            let accepted = if bound { ticket.clone() } else { unrelated.clone() };
+            state.apply(&Event::CloudChoiceReceipt { ticket: accepted.clone(),
+                status: S::Accepted { scope: Some(next) } });
+            state.apply(&Event::LaunchScoped { scope: next, outcome: O::CloudFailed("fixture".into()) });
+            assert!(state.matches_applied_launch_outcome(&next, &O::CloudFailed("fixture".into())));
+            assert!(current_held_review(&state, scope).is_none());
+            // This is also the real no-reopen predicate for the Library
+            // pending record after a mode switch/reconnect.
+            assert_eq!(held_review_displaced_by_failure(&state, scope, &report,
+                modal.session.as_ref().unwrap().watch.as_ref()), !bound);
+            let had = modal.begin_sync(12);
+            modal.retire_invalid_session(&state, crate::offline_ui::cloud_live(&state));
+            modal.finish_sync(had, 12);
+            assert_eq!(modal.session.is_some(), bound);
+            if bound {
+                let session = modal.session.as_mut().unwrap();
+                assert!(session.watch.as_ref().unwrap().current(&state));
+                assert!(!session.can_apply(ConflictAction::PlayWithoutSyncing));
+                assert!(!session.can_apply(ConflictAction::UseCloudWithBackup));
+                session.watch.as_mut().unwrap().observe(&state);
+                assert!(session.watch.as_ref().unwrap().admitted());
+                assert!(session.watch.as_ref().unwrap().can_cancel());
+            } else {
+                assert!(modal.is_open(), "retired frame still owns queued input");
+                assert_eq!(modal.choose_frame_press(&[(Press::A, false), (Press::B, false)],
+                    12, || {}), None);
+                assert!(!modal.begin_sync(13));
+                assert!(!modal.is_open());
+            }
+            // Presentation retirement does not erase or reinterpret the
+            // independent actor acceptance, or issue any cloud/launch action.
+            assert!(state.cloud_choice_receipts.contains_key(&accepted.request_id()));
+        }
+    }
+
+    #[test]
+    fn w52_cloud_held_review_retires_offline_or_new_login_before_input() {
+        use ConflictAction::*;
+        use ReviewControl::*;
+        let scope = client::LaunchScope { owner: 7, login_epoch: 9, app_id: 440, turn: 11,
+            phase: client::LaunchPhase::Cloud };
+        for offline in [true, false] {
+            let report = sample_report(true);
+            let mut state = client::State::default();
+            state.apply(&client::Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+            state.apply(&client::Event::LaunchEpoch { owner: 7, epoch: 9 });
+            state.apply(&client::Event::Link(client::Link::Online));
+            state.launch_scope = Some(scope);
+            state.launch_outcome = Some(client::LaunchOutcome::HeldCloudReview);
+            state.cloud.insert(440, report.clone());
+            state.cloud_review_origins.insert(440, (report.review.clone().unwrap(), Some(scope)));
+            let mut modal = ReviewModal::default();
+            modal.sync_launch_hold(7, Some((440, "fixture/game".into(), report,
+                client::LaunchArgs::user(String::new()), DriveLocation::Internal)), 10);
+            let s = modal.session.as_mut().unwrap();
+            s.origin = Some(scope);
+            s.login_epoch = 9;
+            assert_eq!(s.click_control(Action(UseCloudWithBackup), 11), None);
+            assert_eq!(s.selected_source(), Some(UseCloudWithBackup));
+            s.set_focus(Action(PlayWithoutSyncing));
+            if offline {
+                state.apply(&client::Event::Link(client::Link::Offline));
+            } else {
+                state.apply(&client::Event::LaunchEpoch { owner: 7, epoch: 10 });
+            }
+            // Same helper runs both at sync and actual input renderer.
+            let had = modal.begin_sync(12);
+            modal.retire_invalid_session(&state, crate::offline_ui::cloud_live(&state));
+            modal.finish_sync(had, 12);
+            assert!(modal.session.is_none() && modal.is_open());
+            assert_eq!(modal.choose_frame_press(&[(Press::A, false), (Press::B, false)],
+                12, || {}), None);
+            assert_eq!(modal.choose_frame_press(&[(Press::B, false)], 12, || {}), None);
+            assert!(current_held_review(&state, scope).is_none());
+            assert!(!modal.begin_sync(13));
+            assert!(!modal.is_open());
         }
     }
 
