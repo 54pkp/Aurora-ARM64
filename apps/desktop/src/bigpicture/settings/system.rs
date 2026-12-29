@@ -4455,6 +4455,12 @@ pub(super) fn internet_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
         {
             bp.settings.wifi_card_attempt = None;
         }
+        let hide_host = f.app.demo || f.app.exiting;
+        let unsettled = hide_host || bp.sys_status.wifi_snapshot_unsettled();
+        let link = if hide_host { default_network_details::Wifi::Unknown }
+            else { bp.sys_status.visible_wifi_link() };
+        let (projection, readback) = scoped_default_network(link, unsettled, ctrl.scoped_wifi_readback());
+        let reachability = projection.reachability;
         if steam_launcher {
             use crate::bigpicture::system::{RadioError, RadioState};
             // Use confirmed radio state, not an SSID or optimistic write.
@@ -4502,16 +4508,12 @@ pub(super) fn internet_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
         } else if bp.is_steam_skin() {
             out.push(Row::Info { label: t!("Wi-Fi").into(), value: bp.sys_status.wifi_detail().into() });
         } else {
-            let hide_host = f.app.demo || f.app.exiting;
-            let unsettled = hide_host || bp.sys_status.wifi_snapshot_unsettled();
-            let link = if hide_host { default_network_details::Wifi::Unknown }
-                else { bp.sys_status.visible_wifi_link() };
-            let (projection, readback) = scoped_default_network(
-                link, unsettled, ctrl.scoped_wifi_readback(),
-            );
             let signal = readback.and_then(|group| group.ap.as_ref()).and_then(|ap| ap.signal);
             out.extend(default_network_readout_rows(projection, signal));
         }
+        // Distinct from the AP connection row and the Steam-account Internet
+        // row: this is the currently admitted Wi-Fi interface's own result.
+        out.push(wifi_reachability_row(reachability));
         if let Some(notice) = internet_wifi_notice(
             ctrl.radio_error == crate::bigpicture::system::RadioError::SshSessionActive,
             ctrl.wifi_status.as_deref(),
@@ -7520,6 +7522,19 @@ fn scoped_default_network(
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn wifi_reachability_title() -> String {
+    format!("{} · {}", t!("Wi-Fi"), t!("Internet"))
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn wifi_reachability_row(reachability: net_diag::WifiReachability) -> Row {
+    Row::Info {
+        label: wifi_reachability_title(),
+        value: default_network_details::wifi_reachability_label(reachability).into(),
+    }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 fn scoped_wifi_status(link: default_network_details::Wifi, ssid: Option<&str>, signal: Option<u8>) -> String {
     use default_network_details::Wifi;
     match link {
@@ -7655,6 +7670,8 @@ pub(super) fn draw_network_details_page(bp: &mut BigPicture, ui: &Ui, f: &Frame)
             };
             format!("{status} · {}: {proxy}", t!("Configured proxy"))
         } else { status };
+        let status = format!("{status} · {}: {}", wifi_reachability_title(),
+            default_network_details::wifi_reachability_label(projection.reachability));
         // Own the projected fields before the painter mutably takes BigPicture.
         let observed_ssid = projection.ssid.map(str::to_owned);
         let ipv4 = projection.ipv4.unwrap_or_default().to_owned();
@@ -7727,6 +7744,7 @@ mod w41_network_settings_tests {
             ap: Some(net_diag::WifiBroadcast { ssid: "Fixture Broadcast".into(), signal: Some(23) }),
             ipv6: net_diag::WifiIpv6Readback::default(),
             link_rate_kbps: Some(866_700),
+            reachability: net_diag::WifiReachability::Unknown,
         };
         let (ready, group) = scoped_default_network(Wifi::Connected, false, Some(&sample));
         let signal = group.unwrap().ap.as_ref().unwrap().signal;
@@ -7746,6 +7764,52 @@ mod w41_network_settings_tests {
     }
 
     #[test]
+    fn w52_wifi_reachability_row_uses_only_the_admitted_group() {
+        use net_diag::WifiReachability::*;
+        let mut group = net_diag::ScopedWifiReadback {
+            network: net_diag::WifiNetworkDetails {
+                detail: net_diag::WifiConnectionDetail {
+                    device: "wlan-fixture".into(), ip4_address: "192.0.2.34/24".into(),
+                    gateway: "192.0.2.1".into(), ..Default::default()
+                },
+                proxy: net_diag::HttpProxyState::Unknown,
+            },
+            ap: Some(net_diag::WifiBroadcast { ssid: "Fixture broadcast".into(), signal: Some(75) }),
+            ipv6: net_diag::WifiIpv6Readback::default(),
+            link_rate_kbps: Some(866_700),
+            reachability: Unknown,
+        };
+        for (value, label) in [
+            (Unknown, t!("Unknown")), (NoInternet, t!("No Internet access")),
+            (Portal, t!("Captive portal")), (Limited, t!("Limited Internet access")),
+            (Full, t!("Connected")),
+        ] {
+            group.reachability=value;
+            let (projection, admitted) = scoped_default_network(Wifi::Connected, false, Some(&group));
+            assert_eq!(projection.reachability, value);
+            assert_eq!(projection.ipv4, Some("192.0.2.34/24"));
+            assert!(admitted.is_some());
+            let Row::Info { label: title, value: displayed } = wifi_reachability_row(projection.reachability)
+            else { panic!("reachability is a non-action read-only row") };
+            assert_eq!(title, wifi_reachability_title());
+            assert_eq!(displayed,label);
+        }
+        for (link, pending, sample) in [
+            (Wifi::Connected, true, Some(&group)),
+            (Wifi::Disconnected, false, Some(&group)),
+            (Wifi::Connected, false, None),
+        ] {
+            let (projection, admitted) = scoped_default_network(link, pending, sample);
+            assert_eq!(projection.reachability, Unknown);
+            assert!(admitted.is_none());
+        }
+        group.network.detail.device.clear();
+        let (projection, admitted) = scoped_default_network(Wifi::Connected, false, Some(&group));
+        assert_eq!(projection.reachability, Unknown);
+        assert!(admitted.is_none());
+    }
+
+    #[test]
     fn w52_default_network_rejects_an_unadmitted_group_without_hiding_a_current_link() {
         let mut group = net_diag::ScopedWifiReadback {
             network: net_diag::WifiNetworkDetails {
@@ -7762,6 +7826,7 @@ mod w41_network_settings_tests {
                 gateway: None,
             },
             link_rate_kbps: Some(866_700),
+            reachability: net_diag::WifiReachability::Unknown,
         };
         let (ready, admitted) = scoped_default_network(Wifi::Connected, false, Some(&group));
         assert_eq!(ready.ssid, Some("Fixture broadcast"));

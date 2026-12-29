@@ -6193,7 +6193,7 @@ fn w49_ethernet_publication_expires_and_failure_retires_it_independently() {
 #[cfg(test)]
 mod w41_scoped_wifi_publication_tests {
     use super::*;
-    use super::super::net_diag::{HttpProxyState, WifiBroadcast, WifiIpv6Readback};
+    use super::super::net_diag::{HttpProxyState, WifiBroadcast, WifiIpv6Readback, WifiReachability};
 
     #[test]
     fn ap_and_both_families_expire_and_retire_as_one_receipt() {
@@ -6216,6 +6216,7 @@ mod w41_scoped_wifi_publication_tests {
                     gateway: Some("fe80::1".parse().unwrap()),
                 },
                 link_rate_kbps: Some(866_700),
+                reachability: WifiReachability::Portal,
             },
             NetworkObservation { generation: 1, at: now },
         ));
@@ -6224,6 +6225,7 @@ mod w41_scoped_wifi_publication_tests {
         assert_eq!(group.ap.as_ref().unwrap().signal, Some(0));
         assert!(group.ipv6.address.is_some());
         assert_eq!(group.link_rate_kbps, Some(866_700));
+        assert_eq!(group.reachability, WifiReachability::Portal);
         assert!(state.cached_at(now + WIFI_DETAIL_VALID).controls.scoped_wifi_readback().is_none());
         state.queued.wifi = Some(WifiRequest::DisconnectActive);
         assert!(state.cached_at(now).controls.scoped_wifi_readback().is_none());

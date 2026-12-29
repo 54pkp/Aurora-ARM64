@@ -429,6 +429,30 @@ pub(crate) struct WifiNetworkDetails {
     pub(crate) proxy: HttpProxyState,
 }
 
+/// NetworkManager's per-device, per-family reachability, not a transport
+/// route, saved Wi-Fi preference, or Steam session assertion.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum WifiReachability {
+    #[default]
+    Unknown,
+    NoInternet,
+    Portal,
+    Limited,
+    Full,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl WifiReachability {
+    fn classify(values: [Option<u8>; 2]) -> Self {
+        if values.contains(&Some(4)) { Self::Full }
+        else if values == [Some(1), Some(1)] { Self::NoInternet }
+        else if values.contains(&Some(2)) { Self::Portal }
+        else if values.contains(&Some(3)) { Self::Limited }
+        else { Self::Unknown }
+    }
+}
+
 /// Network Details reads AP and routes as one indivisible publication.
 /// The identity witness authorizes this sample but is kept on the worker.
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -439,6 +463,8 @@ pub(crate) struct ScopedWifiReadback {
     pub(crate) ipv6: WifiIpv6Readback,
     /// Negotiated device bitrate from the same witnessed association, in decimal kbit/s.
     pub(crate) link_rate_kbps: Option<u64>,
+    /// Same-interface, same-activation, before/after validated observation.
+    pub(crate) reachability: WifiReachability,
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -465,10 +491,29 @@ pub(super) struct WifiRouteWitness {
     pub(super) ip6: Option<String>,
     pub(super) default4: bool,
     pub(super) default6: bool,
+    pub(super) connectivity: [Option<u8>; 2],
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 impl WifiRouteWitness {
+    pub(super) fn same_routes(&self, closing: &Self) -> bool {
+        self.ap == closing.ap && self.ip4 == closing.ip4 && self.ip6 == closing.ip6
+            && self.default4 == closing.default4 && self.default6 == closing.default6
+    }
+
+    pub(super) fn stable_reachability(&self, closing: &Self) -> WifiReachability {
+        if self.ap.is_none() || !self.same_routes(closing) || self.connectivity != closing.connectivity {
+            return WifiReachability::Unknown;
+        }
+        // Positive reachability without the corresponding IP config object
+        // is contradictory. Do not borrow the other address family's proof.
+        let mut values = self.connectivity;
+        for (value, present) in values.iter_mut().zip([self.ip4.is_some(), self.ip6.is_some()]) {
+            if !present && matches!(*value, Some(2..=4)) { *value = None; }
+        }
+        WifiReachability::classify(values)
+    }
+
     pub(super) fn finish(
         &self,
         mut detail: WifiConnectionDetail,
@@ -500,6 +545,7 @@ impl WifiRouteWitness {
             ap: self.ap.as_ref().and(ap),
             ipv6,
             link_rate_kbps: None,
+            reachability: WifiReachability::Unknown,
         }
     }
 }
@@ -1500,13 +1546,12 @@ pub(crate) fn nmcli_wifi_readback_with_dns(
     });
     // A missing family is unknown, not "none". One fully connected family
     // rules out presenting the other family's "none" / limited as link-wide.
-    let full = s.connectivity.contains(&Some(4));
-    match s.connectivity {
-        [Some(1), Some(1)] => WifiLinkReadback::NoInternet(s.detail),
-        values if !full && values.contains(&Some(2)) => WifiLinkReadback::Portal(s.detail),
-        values if !full && values.contains(&Some(3)) => WifiLinkReadback::Limited(s.detail),
+    match WifiReachability::classify(s.connectivity) {
+        WifiReachability::NoInternet => WifiLinkReadback::NoInternet(s.detail),
+        WifiReachability::Portal => WifiLinkReadback::Portal(s.detail),
+        WifiReachability::Limited => WifiLinkReadback::Limited(s.detail),
         _ if scoped_failure => WifiLinkReadback::DnsLookupFailed(s.detail),
-        _ if full => WifiLinkReadback::Full(s.detail),
+        WifiReachability::Full => WifiLinkReadback::Full(s.detail),
         _ if s.detail.dns.is_empty() => WifiLinkReadback::NoDnsReported(s.detail),
         _ => WifiLinkReadback::Associated(s.detail),
     }

@@ -1751,8 +1751,17 @@ impl<E: Executor> Host<E> {
     fn wifi_route_witness(
         &mut self, owner: &str, link: &net_diag::WifiLinkIdentity,
     ) -> Option<net_diag::WifiRouteWitness> {
-        let config = self.nm_wifi_properties(owner, &link.device_path,
-            "org.freedesktop.NetworkManager.Device", &["ActiveConnection", "Ip4Config", "Ip6Config"])?;
+        // Add only properties to the existing local, owner-bound bracket.
+        // Older services without Connectivity properties must retain their
+        // proved routes/AP, with unknown (not no-Internet) reachability.
+        let interface = "org.freedesktop.NetworkManager.Device";
+        let (config, reachability_fields) = match self.nm_wifi_properties(owner, &link.device_path,
+            interface, &["ActiveConnection", "Ip4Config", "Ip6Config", "Ip4Connectivity", "Ip6Connectivity"])
+        {
+            Some(config) => (config, true),
+            None => (self.nm_wifi_properties(owner, &link.device_path,
+                interface, &["ActiveConnection", "Ip4Config", "Ip6Config"])?, false),
+        };
         let mut fields = config.lines();
         let activation = net_diag::decode_nm_object(fields.next()?,
             concat!("/org/freedesktop/NetworkManager/", "ActiveConnection/"))??;
@@ -1763,6 +1772,12 @@ impl<E: Executor> Host<E> {
             concat!("/org/freedesktop/NetworkManager/", "IP4Config/"))?.map(str::to_owned);
         let ip6 = net_diag::decode_nm_object(fields.next()?,
             concat!("/org/freedesktop/NetworkManager/", "IP6Config/"))?.map(str::to_owned);
+        let connectivity = if reachability_fields {
+            let parse = |field: Option<&str>| field.and_then(|raw| {
+                raw.trim().strip_prefix("u ")?.parse::<u8>().ok().filter(|code| (1..=4).contains(code))
+            });
+            [parse(fields.next()), parse(fields.next())]
+        } else { [None; 2] };
         if fields.next().is_some() { return None; }
         let ap = self.nm_wifi_properties(owner, &link.device_path,
             "org.freedesktop.NetworkManager.Device.Wireless", &["ActiveAccessPoint"])?;
@@ -1774,7 +1789,7 @@ impl<E: Executor> Host<E> {
         let default4 = net_diag::decode_nm_bool(defaults.next()?)?;
         let default6 = net_diag::decode_nm_bool(defaults.next()?)?;
         if defaults.next().is_some() { return None; }
-        Some(net_diag::WifiRouteWitness { ap, ip4, ip6, default4, default6 })
+        Some(net_diag::WifiRouteWitness { ap, ip4, ip6, default4, default6, connectivity })
     }
 
     fn read_bound_wifi_details(
@@ -1821,7 +1836,8 @@ impl<E: Executor> Host<E> {
                 net_diag::decode_nm_link_rate(&raw, false)
             });
             let proxy = self.read_profile_proxy_mode(owner, before);
-            if self.wifi_route_witness(owner, before).as_ref() != Some(&witness)
+            let closing = self.wifi_route_witness(owner, before)?;
+            if !witness.same_routes(&closing)
                 || self.exec.command("/usr/bin/nmcli", IDENTITY).as_deref()
                     .and_then(net_diag::active_wifi_identity).as_ref() != Some(before)
                 || self.nm_service_owner().as_deref() != Some(owner)
@@ -1830,6 +1846,9 @@ impl<E: Executor> Host<E> {
             }
             let mut group = witness.finish(routes, ipv6, proxy, ap);
             group.link_rate_kbps = link_rate_kbps;
+            // A reachability-only change invalidates that part, not the
+            // otherwise stable witnessed local association.
+            group.reachability = witness.stable_reachability(&closing);
             Some((group, observed_at))
         })();
         (detail, readback)
@@ -2615,7 +2634,8 @@ mod w41_bound_wifi_tests {
     const OWNER: &str = "/usr/bin/busctl --system --no-pager call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus GetNameOwner s org.freedesktop.NetworkManager";
     const IDENTITY: &str = "/usr/bin/nmcli --wait 2 --colors no -t -f GENERAL.DEVICE,GENERAL.TYPE,GENERAL.STATE,GENERAL.DBUS-PATH,GENERAL.CON-PATH device show";
     const ROUTES: &str = "/usr/bin/nmcli --wait 2 --colors no -t -f GENERAL.DEVICE,GENERAL.TYPE,GENERAL.STATE,GENERAL.DBUS-PATH,GENERAL.CON-PATH,GENERAL.CONNECTION,IP4.ADDRESS,IP4.GATEWAY,IP4.DNS,IP6.ADDRESS,IP6.GATEWAY,IP6.DNS device show";
-    const CONFIG: &str = "/usr/bin/busctl --system --no-pager get-property :1.22 /org/freedesktop/NetworkManager/Devices/4 org.freedesktop.NetworkManager.Device ActiveConnection Ip4Config Ip6Config";
+    const CONFIG: &str = "/usr/bin/busctl --system --no-pager get-property :1.22 /org/freedesktop/NetworkManager/Devices/4 org.freedesktop.NetworkManager.Device ActiveConnection Ip4Config Ip6Config Ip4Connectivity Ip6Connectivity";
+    const OLD_CONFIG: &str = "/usr/bin/busctl --system --no-pager get-property :1.22 /org/freedesktop/NetworkManager/Devices/4 org.freedesktop.NetworkManager.Device ActiveConnection Ip4Config Ip6Config";
     const ACTIVE_AP: &str = "/usr/bin/busctl --system --no-pager get-property :1.22 /org/freedesktop/NetworkManager/Devices/4 org.freedesktop.NetworkManager.Device.Wireless ActiveAccessPoint";
     const DEFAULTS: &str = "/usr/bin/busctl --system --no-pager get-property :1.22 /org/freedesktop/NetworkManager/ActiveConnection/9 org.freedesktop.NetworkManager.Connection.Active Default Default6";
     const AP: &str = "/usr/bin/busctl --system --no-pager get-property :1.22 /org/freedesktop/NetworkManager/AccessPoint/6 org.freedesktop.NetworkManager.AccessPoint Ssid Strength";
@@ -2712,7 +2732,7 @@ mod w41_bound_wifi_tests {
         let mut script = Stub::default();
         script.push(OWNER, "s \":1.22\"");
         script.push(IDENTITY, LINK);
-        script.push(CONFIG, DEVICE_CONFIG);
+        script.push(CONFIG, format!("{DEVICE_CONFIG}u 1\nu 4\n"));
         script.push(ACTIVE_AP, AP6);
         script.push(DEFAULTS, "b false\nb true\n");
         script.push(ROUTES, format!(
@@ -2721,7 +2741,7 @@ mod w41_bound_wifi_tests {
         script.push(AP, "ay 4 65 58 92 66\ny 0\n");
         script.push(BITRATE, "u 866700");
         script.0.push_back((UUID, None)); // Exact mode may independently be unknown.
-        script.push(CONFIG, DEVICE_CONFIG);
+        script.push(CONFIG, format!("{DEVICE_CONFIG}u 1\nu 4\n"));
         script.push(ACTIVE_AP, after_ap);
         script.push(DEFAULTS, format!("b false\nb {after_default6}\n"));
         if after_ap == AP6 && after_default6 {
@@ -2738,6 +2758,7 @@ mod w41_bound_wifi_tests {
         let (sample, _) = scoped.expect("stable documented fixture");
         assert_eq!(sample.ap.unwrap(), net_diag::WifiBroadcast { ssid: "A:\\B".to_owned(), signal: Some(0) });
         assert_eq!(sample.link_rate_kbps, Some(866_700));
+        assert_eq!(sample.reachability, net_diag::WifiReachability::Full);
         assert!(sample.network.detail.ssid.is_empty());
         assert!(sample.network.detail.ip4_address.is_empty());
         assert_eq!(sample.network.detail.dns, ["2001:db8::53"]);
@@ -2745,6 +2766,49 @@ mod w41_bound_wifi_tests {
         assert_eq!(sample.ipv6.address.unwrap().1, 64);
         assert_eq!(sample.ipv6.gateway.unwrap().to_string(), "fe80::1");
         assert!(host.exec.0.is_empty());
+    }
+
+    #[test]
+    fn w52_wifi_reachability_uses_only_same_owner_association_and_stable_family_read() {
+        use net_diag::WifiReachability::*;
+        for (first, closing, expected) in [
+            ("u 1\nu 4\n", "u 1\nu 4\n", Full),
+            ("u 1\nu 2\n", "u 1\nu 2\n", Portal),
+            ("u 1\nu 3\n", "u 1\nu 3\n", Limited),
+            ("u 1\nu 1\n", "u 1\nu 1\n", NoInternet),
+            ("u 1\nu 0\n", "u 1\nu 0\n", Unknown),
+            ("u 4\nu 0\n", "u 4\nu 0\n", Unknown), // no IPv4 config object
+            ("u 1\nu 4\n", "u 1\nu 2\n", Unknown),
+            ("u 1\ns bad\n", "u 1\ns bad\n", Unknown),
+        ] {
+            let mut host = fixture(AP6, true, Some("s \":1.22\""));
+            for ((_, reply), value) in host.exec.0.iter_mut().filter(|(command,_)| *command==CONFIG)
+                .zip([first, closing])
+            {
+                *reply=Some(format!("{DEVICE_CONFIG}{value}"));
+            }
+            let sample = host.read_bound_wifi_details().1.expect("stable association/route").0;
+            assert_eq!(sample.reachability, expected);
+            assert!(sample.ap.is_some() && sample.ipv6.address.is_some());
+            assert!(host.exec.0.is_empty());
+        }
+        // An older NM returns no extended property reply. The already
+        // supported local route query stays usable, without asserting access.
+        let mut old = fixture(AP6, true, Some("s \":1.22\""));
+        let mut script=VecDeque::new();
+        for (command, reply) in std::mem::take(&mut old.exec.0) {
+            if command==CONFIG {
+                script.push_back((CONFIG,None));
+                script.push_back((OLD_CONFIG,Some(DEVICE_CONFIG.to_owned())));
+            } else {
+                script.push_back((command,reply));
+            }
+        }
+        old.exec.0=script;
+        let sample=old.read_bound_wifi_details().1.expect("old local route receipt preserved").0;
+        assert_eq!(sample.reachability, Unknown);
+        assert!(sample.ap.is_some() && sample.ipv6.address.is_some());
+        assert!(old.exec.0.is_empty());
     }
 
     #[test]
