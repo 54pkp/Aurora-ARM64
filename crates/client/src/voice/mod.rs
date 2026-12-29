@@ -67,6 +67,70 @@ const MAX_SUPERSEDED: usize = 64;
 // Voice is re-created for each authenticated CM transport by J1.
 static NEXT_SESSION_EPOCH: AtomicU64 = AtomicU64::new(0);
 
+/// Local delivery only. Even a processed Leave is not a remote hangup
+/// receipt. Authoritative call state and the room/friend wire barriers
+/// continue to govern retirement and subsequent calls.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LeaveStatus {
+    Queued,
+    Rejected,
+    Processing,
+    Unconfirmed,
+    ProcessedLocally,
+}
+
+/// Every click has its own channel, including retries of the same generation.
+/// Only the non-cloneable delivery held by that command can publish to it.
+#[derive(Clone)]
+pub struct LeaveReceipt {
+    call: VoiceCallScope,
+    result: tokio::sync::watch::Receiver<LeaveStatus>,
+}
+
+impl PartialEq for LeaveReceipt {
+    fn eq(&self, other: &Self) -> bool {
+        self.call == other.call && self.result.same_channel(&other.result)
+    }
+}
+
+impl LeaveReceipt {
+    pub fn status_for(&self, call: VoiceCallScope) -> Option<LeaveStatus> {
+        if self.call != call { return None; }
+        // A closed channel before execution is a definite non-delivery.
+        // Once execution starts, loss of the actor remains unconfirmed.
+        let closed = self.result.has_changed().is_err();
+        let status = *self.result.borrow();
+        Some(match (closed, status) {
+            (true, LeaveStatus::Queued) => LeaveStatus::Rejected,
+            (true, LeaveStatus::Processing) => LeaveStatus::Unconfirmed,
+            _ => status,
+        })
+    }
+}
+
+pub(crate) struct LeaveDelivery {
+    pub(crate) call: VoiceCallScope,
+    result: tokio::sync::watch::Sender<LeaveStatus>,
+}
+
+impl LeaveDelivery {
+    pub(crate) fn new(call: VoiceCallScope) -> (Self, LeaveReceipt) {
+        let (result, rx) = tokio::sync::watch::channel(LeaveStatus::Queued);
+        (Self { call, result }, LeaveReceipt { call, result: rx })
+    }
+
+    fn process(self, machine: &mut Machine, leave: impl FnOnce(&mut Machine)) {
+        if machine.call_scope() != Some(self.call) { return; }
+        self.result.send_replace(LeaveStatus::Processing);
+        leave(machine);
+        self.result.send_replace(if machine.call_scope() == Some(self.call) {
+            LeaveStatus::Rejected
+        } else {
+            LeaveStatus::ProcessedLocally
+        });
+    }
+}
+
 enum Msg {
     Connection(Connection, VoiceSessionScope),
     Disconnected(VoiceSessionScope),
@@ -75,7 +139,7 @@ enum Msg {
     JoinRoom(VoiceRoomTicket),
     RejoinRoom(VoiceCallScope, u64, u64),
     Op(VoiceSessionScope, VoiceOp),
-    CallOp(VoiceCallScope, VoiceOp, u64),
+    CallOp(VoiceCallScope, VoiceOp, u64, Option<LeaveDelivery>),
     RevokeFriend(VoiceSessionScope, SteamId),
     RevokeRoom(VoiceSessionScope, u64, Option<u64>),
     Notice(VoiceSessionScope, Wire),
@@ -291,6 +355,14 @@ impl Voice {
     /// when handling the eventual command. Neither joining nor settings
     /// can grant microphone access.
     pub fn op_scoped(&self, call: VoiceCallScope, op: VoiceOp) {
+        self.op_scoped_with_leave(call, op, None);
+    }
+
+    pub(crate) fn op_scoped_with_leave(
+        &self, call: VoiceCallScope, op: VoiceOp, leave: Option<LeaveDelivery>,
+    ) {
+        if leave.as_ref().is_some_and(|delivery|
+            delivery.call != call || !matches!(op, VoiceOp::Leave)) { return; }
         let ingress = self.ingress.lock().unwrap();
         if matches!(
             op,
@@ -305,7 +377,7 @@ impl Voice {
             } else if matches!(op, VoiceOp::SetMuted(true)) {
                 self.capture.revoke(|active| active == call);
             }
-            let _ = self.tx.send(Msg::CallOp(call, op, self.capture.ticket()));
+            let _ = self.tx.send(Msg::CallOp(call, op, self.capture.ticket(), leave));
         }
     }
 
@@ -2984,7 +3056,7 @@ async fn run(
                 runner.end_unauthorized_room(&mut machine);
                 runner.op(&mut machine, scope, op);
             }
-            Msg::CallOp(call, op, ticket) if runner.is_current(&machine, call.session) => {
+            Msg::CallOp(call, op, ticket, leave) if runner.is_current(&machine, call.session) => {
                 runner.end_unauthorized_room(&mut machine);
                 if machine.call_scope() != Some(call) {
                     continue;
@@ -3008,6 +3080,8 @@ async fn run(
                         let actions = machine.grant_microphone(call);
                         runner.actions(actions, &machine);
                     }
+                } else if let Some(request) = leave {
+                    request.process(&mut machine, |m| runner.op(m, call.session, op));
                 } else {
                     runner.op(&mut machine, call.session, op);
                 }
@@ -3282,6 +3356,68 @@ mod tests {
         let runner = Runner::new(tx, sink, Arc::new(AtomicU64::new(epoch)),
             Arc::new(CaptureControl::default()));
         (runner, rx, seen)
+    }
+
+    #[test]
+    fn w52_leave_delivery_tracks_exact_click_and_local_machine_only() {
+        let session = VoiceSessionScope { account: 1, epoch: 2 };
+        let mut machine = Machine::new(session.account, VoiceSettings::default());
+        machine.bind_session(session);
+        machine.handle_session(session, Input::Op(VoiceOp::JoinRoom { group: 3, room: 4 }));
+        let call = machine.call_scope().unwrap();
+        let (old, first) = LeaveDelivery::new(call);
+        let (request, current) = LeaveDelivery::new(call);
+        assert!(first != current && current == current.clone());
+        drop(old);
+        assert_eq!(first.status_for(call), Some(LeaveStatus::Rejected));
+        assert_eq!(current.status_for(call), Some(LeaveStatus::Queued));
+        for foreign in [
+            VoiceCallScope { generation: call.generation + 1, ..call },
+            VoiceCallScope { session: VoiceSessionScope { epoch: 3, ..session }, ..call },
+            VoiceCallScope { target: CallTarget::Room { group: 3, room: 5 }, ..call },
+        ] {
+            assert_eq!(current.status_for(foreign), None);
+            let (stale, receipt) = LeaveDelivery::new(foreign);
+            stale.process(&mut machine, |_| panic!("stale leave executed"));
+            assert_eq!(receipt.status_for(foreign), Some(LeaveStatus::Rejected));
+        }
+        let (interrupted, unknown) = LeaveDelivery::new(call);
+        interrupted.result.send_replace(LeaveStatus::Processing);
+        drop(interrupted);
+        assert_eq!(unknown.status_for(call), Some(LeaveStatus::Unconfirmed));
+        let (noop, rejected) = LeaveDelivery::new(call);
+        noop.process(&mut machine, |_| {});
+        assert_eq!(rejected.status_for(call), Some(LeaveStatus::Rejected));
+        request.process(&mut machine, |m| {
+            assert_eq!(current.status_for(call), Some(LeaveStatus::Processing));
+            // Discard every effect. No service, media, or remote receipt.
+            m.handle_session(session, Input::Op(VoiceOp::Leave));
+        });
+        assert!(machine.call_scope().is_none());
+        assert_eq!(current.status_for(call), Some(LeaveStatus::ProcessedLocally));
+        assert_eq!(first.status_for(call), Some(LeaveStatus::Rejected));
+    }
+
+    #[test]
+    fn w52_leave_ingress_cuts_only_matching_capture_and_actor_drop_rejects() {
+        let session = VoiceSessionScope { account: 1, epoch: 2 };
+        let call = VoiceCallScope { session, generation: 5, target: CallTarget::Friend(9) };
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let actor = Voice { tx, ingress: Mutex::new(Ingress { session: Some(session), groups: None }),
+            epoch: Arc::new(AtomicU64::new(session.epoch)), capture: Arc::default() };
+        *actor.capture.current.lock().unwrap() = Some((call, Weak::new()));
+        let (wrong, receipt) = LeaveDelivery::new(VoiceCallScope { generation: 6, ..call });
+        actor.op_scoped_with_leave(call, VoiceOp::Leave, Some(wrong));
+        assert_eq!(receipt.status_for(receipt.call), Some(LeaveStatus::Rejected));
+        assert_eq!(actor.capture.ticket(), 0);
+        let (request, receipt) = LeaveDelivery::new(call);
+        actor.op_scoped_with_leave(call, VoiceOp::Leave, Some(request));
+        assert_eq!(actor.capture.ticket(), 1);
+        let msg = rx.try_recv().unwrap();
+        assert!(matches!(&msg, Msg::CallOp(scope, VoiceOp::Leave, 1, Some(_)) if *scope == call));
+        assert_eq!(receipt.status_for(call), Some(LeaveStatus::Queued));
+        drop(msg);
+        assert_eq!(receipt.status_for(call), Some(LeaveStatus::Rejected));
     }
 
     #[test]
