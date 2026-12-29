@@ -127,9 +127,9 @@ class LocalGitHub(ci.GitHub):
         self.runs = [self.r]
         self.perm = dict(user=actor.copy(), permission="write")
         self.workflow = WORKFLOW.read_text("utf-8")
-        self.jobs = [dict(name=role, run_id=120, head_sha=self.c["sha"], run_attempt=1, status="completed",
+        self.jobs = [dict(name=role, id=400+i, run_id=120, head_sha=self.c["sha"], run_attempt=1, status="completed",
                           conclusion="success", steps=[dict(name=n, status="completed", conclusion="skipped" if n in ci.OMIT else "success")
-                                                      for n in sorted(ci.formal(self.workflow, role))]) for role in ci.CHECKS]
+                                                      for n in sorted(ci.formal(self.workflow, role))]) for i, role in enumerate(ci.CHECKS)]
         self.files = {}
         self.archives = []
         def add(i, n, data):
@@ -462,6 +462,12 @@ class Promotion(unittest.TestCase):
                     ci.same_runtime(hashes, new_hashes, components, new_components)
                 self.assertNotIn("synthetic-private-marker", str(error.exception))
                 self.assertNotIn(new_hashes[ci.X64_ROLE], str(error.exception))
+                if expected == "packages":
+                    self.assertEqual(ci.promotion_kind(hashes, new_hashes, components, new_components), "arm-tests")
+                else:
+                    with self.assertRaises(ci.Ineligible):
+                        ci.promotion_kind(hashes, new_hashes, components, new_components)
+        self.assertEqual(ci.promotion_kind(hashes, hashes, components, components), "whole")
         # Diagnostic equality cannot override the complete original digest.
         with self.assertRaisesRegex(ci.Ineligible, "x64 components=unresolved"):
             ci.same_runtime(hashes, dict(hashes, **{ci.X64_ROLE: "f"*64}), components, components)
@@ -470,6 +476,18 @@ class Promotion(unittest.TestCase):
             ci.same_runtime(hashes, hashes, components, dict(components, config="e"*64))
         with self.assertRaises(ci.Ineligible):
             ci.x64_components(dict(data, omitted_future_field="unknown"))
+        packages = dict(components, packages="e"*64)
+        x64 = dict(hashes, **{ci.X64_ROLE: "f"*64})
+        for h, comp in [
+            (hashes, packages), (x64, components), (x64, dict(packages, config="d"*64)),
+            (dict(x64, **{ci.ARM_TESTS_ROLE:"c"*64}), packages),
+            (dict(x64, **{"linux-arm64":"c"*64}), packages),
+            (dict(x64, **{"steamclient-guest":"c"*64}), packages),
+            ({ci.ARM_TESTS_ROLE:hashes[ci.ARM_TESTS_ROLE]}, packages),
+            (x64, {}), (x64, dict(packages, extra="d"*64)), (x64, dict(packages, packages="bad")),
+        ]:
+            with self.subTest(h=h, comp=comp), self.assertRaises(ci.Ineligible):
+                ci.promotion_kind(hashes, h, components, comp)
 
     def test_x64_runtime_output_keeps_original_aggregate(self):
         data = synthetic_x64()
@@ -520,16 +538,173 @@ class Promotion(unittest.TestCase):
         src = self.source
         proof = src.lookup()
         current = dict(proof["runtime"], **{ci.X64_ROLE: "f"*64})
-        components = dict(proof["runtime_x64_components"], packages="e"*64)
+        # Every non-package mismatch still rejects before final API lookup.
+        components = dict(proof["runtime_x64_components"], config="e"*64)
         e = {"SOURCE_PROOF": ci.compact(proof), "CURRENT_RUNTIME": ci.compact(current),
              "CURRENT_X64_COMPONENTS": ci.compact(components),
              "GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/" + ci.MAIN}
         with patch.dict(os.environ, e), patch.object(ci, "local_context", return_value=src.c), \
              patch.object(ci, "GitHub") as remote, patch.object(ci, "output") as out:
-            with self.assertRaisesRegex(ci.Ineligible, "x64 components=packages"):
+            with self.assertRaisesRegex(ci.Ineligible, "x64 components=config"):
                 ci.main(["decide"])
             remote.assert_not_called()
             out.assert_not_called()
+
+    def split_env(self, proof):
+        return {"SOURCE_PROOF": ci.compact(proof),
+                "CURRENT_RUNTIME": ci.compact(dict(proof.get("runtime", {}), **{ci.X64_ROLE: "f"*64})),
+                "CURRENT_X64_COMPONENTS": ci.compact(dict(proof.get("runtime_x64_components", {}), packages="e"*64)),
+                "GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/" + ci.MAIN,
+                "GITHUB_STEP_SUMMARY": "unused", "GITHUB_RUN_ID": "222"}
+
+    def split_decision(self, proof, error=None, env=None, summary_error=False):
+        from unittest.mock import mock_open
+        src = self.source
+        class Frozen(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return src.now
+        e = self.split_env(proof)
+        if env:
+            e.update(env)
+        writer = mock_open()
+        if summary_error:
+            writer().write.side_effect = OSError("synthetic summary failure")
+        def publish(name, value):
+            self.assertTrue(writer().write.called)  # output is last
+        with patch.dict(os.environ, e), patch.object(ci, "local_context", return_value=src.c), \
+             patch.object(ci, "GitHub", return_value=src), patch.object(ci, "datetime", Frozen), \
+             patch.object(ci, "output", side_effect=publish) as out, patch("builtins.open", writer):
+            if error:
+                with self.assertRaises(error):
+                    ci.main(["decide"])
+                out.assert_not_called()
+                return
+            ci.main(["decide"])
+            out.assert_called_once_with("reuse_arm_tests", "true")
+            summary = writer().write.call_args[0][0]
+            self.assertIn("run 120, attempt 1", summary)
+            self.assertIn(f"/actions/runs/120/job/{proof['arm_tests_job_id']}", summary)
+            self.assertIn("Production roles and artifact validation run normally", summary)
+            self.assertNotIn("/artifacts/", summary)
+
+    def test_only_packages_can_reuse_independent_verified_arm_tests(self):
+        src = self.source
+        proof = src.lookup()
+        job = next(j for j in src.jobs if j["name"] == ci.ARM_TESTS_ROLE)
+        self.assertEqual(proof["arm_tests_job_id"], job["id"])
+        self.split_decision(proof)
+        # The original whole-reuse check still rejects this exact mismatch.
+        e = self.split_env(proof)
+        with self.assertRaisesRegex(ci.Ineligible, "x64 components=packages"):
+            ci.same_runtime(proof["runtime"], json.loads(e["CURRENT_RUNTIME"]),
+                            proof["runtime_x64_components"], json.loads(e["CURRENT_X64_COMPONENTS"]))
+
+    def test_partial_requires_all_source_roles_and_full_formal_test_job_again(self):
+        src = self.source
+        proof = src.lookup()  # original fully verified before a later fault
+        arm = next(j for j in src.jobs if j["name"] == ci.ARM_TESTS_ROLE)
+        other = next(j for j in src.jobs if j["name"] == "steamclient-linux-x64")
+        full = next(s for s in arm["steps"] if s["name"] == "Check shortcut launch, controller UI and local metadata on ARM64")
+        for target, change in [
+            (arm, {"id":arm["id"]+100}), (arm, {"conclusion":"failure"}),
+            (arm, {"run_attempt":2}), (arm, {"head_sha":"0"*40}),
+            (full, {"conclusion":"skipped"}), (full, {"conclusion":"failure"}),
+            (arm, {"steps":[s for s in arm["steps"] if s is not full]}),
+            (other, {"conclusion":"failure"}), (other, {"id":arm["id"]}),
+        ]:
+            with self.subTest(change=change), patch.dict(target, change):
+                self.split_decision(proof, ci.Ineligible)
+        with patch.object(src, "jobs", src.jobs+[arm.copy()]):
+            self.split_decision(proof, ci.Ineligible)
+
+    def test_partial_fails_closed_for_final_proof_manifest_and_inventory(self):
+        src = self.source
+        proof = src.lookup()
+        for key in ("arm_tests_job_id", "runtime_x64_components", "runtime", "artifacts"):
+            bad = dict(proof)
+            del bad[key]
+            with self.subTest(key=key):
+                self.split_decision(bad, (ci.Ineligible, KeyError))
+        incorrect = dict(proof, arm_tests_job_id=9999)
+        self.split_decision(incorrect, ci.Ineligible)
+        # A still identical ARM runtime cannot reuse an expired or changed
+        # source archive, a corrupt original provenance, or an invalid role.
+        art = src.archives[0]
+        for change in ({"expired":True}, {"digest":"sha256:"+"f"*64},
+                       {"expires_at":(src.now-timedelta(seconds=1)).isoformat()}):
+            with patch.dict(art, change):
+                self.split_decision(proof, ci.Ineligible)
+        manifest = src.files[999]
+        with patch.dict(src.files, {999:manifest[:-1]+bytes([manifest[-1]^1])}):
+            self.split_decision(proof, ci.Ineligible)
+        with patch.dict(src.r, created_at=(src.now-timedelta(hours=13)).isoformat()):
+            self.split_decision(proof, ci.Ineligible)
+        self.split_decision(proof, OSError, summary_error=True)
+
+    def test_partial_rechecks_inventory_after_job_and_manifest_and_keeps_whole_legacy_proof(self):
+        src = self.source
+        proof = src.lookup()
+        underlying = src.read
+        count = 0
+        def changed_after_final_role_check(path):
+            nonlocal count
+            value = underlying(path)
+            if path == "actions/runs/120/artifacts?per_page=100":
+                count += 1
+                if count == 2:  # final inventory, after the repeated job/manifest checks
+                    value = copy.deepcopy(value)
+                    value["artifacts"][0]["expired"] = True
+            return value
+        with patch.object(src, "read", side_effect=changed_after_final_role_check):
+            self.split_decision(proof, ci.Ineligible)
+        self.assertEqual(count, 2)
+        arm = next(j for j in src.jobs if j["name"] == ci.ARM_TESTS_ROLE)
+        original_id = arm.pop("id")
+        try:
+            legacy = src.lookup()  # prior whole-reuse proof still recognized
+            self.assertNotIn("arm_tests_job_id", legacy)
+            ci.same_runtime(legacy["runtime"], legacy["runtime"],
+                            legacy["runtime_x64_components"], legacy["runtime_x64_components"])
+            self.split_decision(legacy, ci.Ineligible)
+        finally:
+            arm["id"] = original_id
+
+    def test_partial_never_authorizes_preview_or_unknown_probe_and_only_gates_arm(self):
+        src = self.source
+        proof = src.lookup()
+        for e in [
+            {"GITHUB_EVENT_NAME":"workflow_dispatch", "GITHUB_REF":"refs/heads/qa/aurora-arm-tests-w52-check"},
+            {"GITHUB_REF":"refs/heads/other"},
+            {"CURRENT_RUNTIME":ci.compact(dict(proof["runtime"], **{ci.ARM_TESTS_ROLE:""}))},
+            {"CURRENT_X64_COMPONENTS":"{}"},
+        ]:
+            self.split_decision(proof, ci.Ineligible, env=e)
+        t = src.workflow
+        arm = ci.section(t, ci.ARM_TESTS_ROLE)
+        self.assertEqual(t.count("needs.promotion-decision.outputs.reuse_arm_tests"), 1)
+        self.assertIn("always() && !cancelled()", arm)
+        self.assertIn("needs.promotion-decision.outputs.reuse != 'true'", arm)
+        for gate in ("github.event_name != 'push'", "github.ref != 'refs/heads/codex/linux-arm64'",
+                     "github.run_attempt != '1'", "needs.promotion-decision.result != 'success'",
+                     "needs.promotion-decision.outputs.reuse_arm_tests != 'true'"):
+            self.assertIn(gate, arm)
+        decision = ci.section(t, "promotion-decision")
+        for role in ci.ROLES:
+            self.assertIn(f"needs.promotion-probe-{role}.result == 'success'", decision)
+            self.assertIn(f"needs.promotion-probe-{role}.outputs.identity", decision)
+        self.assertIn("reuse_arm_tests: ${{ steps.decide.outputs.reuse_arm_tests }}", decision)
+        for role in ("steamclient-guest-cache", "steamclient-guest", ci.X64_ROLE, "linux-arm64", "promotion-record"):
+            self.assertNotIn("reuse_arm_tests", ci.section(t, role))
+        ci.independent_arm_tests(t)
+        for changed in (arm.replace("needs: [promotion-decision]", "needs: [promotion-decision, steamclient-linux-x64]"),
+                        arm.replace("uses: actions/checkout@v7", "uses: actions/download-artifact@v7"),
+                        arm.replace("needs.promotion-decision.outputs.reuse", "needs.steamclient-linux-x64.outputs.reuse"),
+                        arm.replace("needs.promotion-decision.outputs.reuse", "needs['steamclient-linux-x64'].outputs.reuse"),
+                        arm.replace("uses: actions/checkout@v7", "uses: actions/checkout@v7\n      - uses: owner/unknown@v1 # unknown"),
+                        arm+"          echo odin3-steamclient-linux-x64\n"):
+            with self.assertRaises(ci.Ineligible):
+                ci.independent_arm_tests(t.replace(arm, changed))
 
     def test_mainline_receipt_links_original_ids_without_new_artifacts(self):
         from unittest.mock import mock_open
