@@ -712,6 +712,18 @@ impl SampleClock {
     }
 }
 
+// Read-only, tied to this specific audio admission, never an error from
+// command output or another game. No authority can be obtained from it.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(super) struct PlaybackLossReadback(Arc<Admission>);
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+impl PlaybackLossReadback {
+    pub(super) fn reason(&self) -> Option<&'static str> {
+        self.0.source_fence.observed_reason()
+    }
+}
+
 pub(crate) struct GameAudio {
     grant: Arc<Admission>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64", target_endian = "little"))]
@@ -753,6 +765,11 @@ pub(crate) fn open<S: RecordingAudioScope + ?Sized>(
 }
 
 impl GameAudio {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(super) fn playback_loss_readback(&self) -> PlaybackLossReadback {
+        PlaybackLossReadback(self.grant.clone())
+    }
+
     pub(crate) fn is_current(&self, epoch: u64) -> bool {
         if !self.grant.current(epoch) {
             self.grant.stop("game audio scope, capture epoch or wake generation changed");

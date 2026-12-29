@@ -1252,12 +1252,44 @@ fn pcm_feed_failed(partial: bool, proof_fault: bool, source_expected: bool) -> b
     partial || proof_fault || source_expected
 }
 
-struct PcmFeed { stop:Arc<AtomicBool>, state:Arc<AtomicU8>, worker:Option<JoinHandle<()>> }
+fn pcm_feed_failure(
+    failed: bool,
+    observed_reason: impl FnOnce() -> Option<&'static str>,
+) -> Option<io::Error> {
+    // Display evidence only after the original worker published failure.
+    // The static phrases carry no device, process, or command output.
+    failed.then(|| io::Error::other(
+        observed_reason().unwrap_or("game PCM stopped before authorization ended")
+    ))
+}
+
+#[test]
+fn w52_pcm_failure_reads_observed_reason_only_when_feed_has_failed() {
+    assert!(pcm_feed_failure(false, || panic!("live/ordinary stop must not report a failure")).is_none());
+    assert_eq!(
+        pcm_feed_failure(true, || Some("game playback is muted")).unwrap().to_string(),
+        "game playback is muted"
+    );
+    assert_eq!(
+        pcm_feed_failure(true, || Some("game playback changed audio output")).unwrap().to_string(),
+        "game playback changed audio output"
+    );
+    assert_eq!(
+        pcm_feed_failure(true, || None).unwrap().to_string(),
+        "game PCM stopped before authorization ended"
+    );
+}
+
+struct PcmFeed {
+    stop:Arc<AtomicBool>, state:Arc<AtomicU8>, worker:Option<JoinHandle<()>>,
+    playback_loss: recording_audio::PlaybackLossReadback,
+}
 impl PcmFeed {
     fn start(mut source:GameAudio,mut pipe:File,grant:CaptureGrant,game:GameStream,epoch:u64,
         clock:Arc<PcmVideoClock>,wake:WakeFence)->Result<Self>{
         let stop=Arc::new(AtomicBool::new(false));let flag=stop.clone();
         let state=Arc::new(AtomicU8::new(0));let status=state.clone();
+        let playback_loss=source.playback_loss_readback();
         let worker=thread::Builder::new().name("aurora-rec-game-pcm".into()).spawn(move||{
             let expected=||!flag.load(Ordering::Acquire)&&grant.valid()&&game.is_live();
             let current=|source:&GameAudio|expected()&&source.is_current(epoch);
@@ -1357,10 +1389,13 @@ impl PcmFeed {
                 tracing::warn!(kind=?e.kind(),"scoped game PCM stopped");
             }
         })?;
-        Ok(Self{stop,state,worker:Some(worker)})
+        Ok(Self{stop,state,worker:Some(worker),playback_loss})
     }
     fn ready(&self)->bool{self.state.load(Ordering::Acquire)==1}
     fn failed(&self)->bool{self.state.load(Ordering::Acquire)==2}
+    fn failure(&self)->Option<io::Error>{
+        pcm_feed_failure(self.failed(), || self.playback_loss.reason())
+    }
     fn finish(&mut self)->bool{
         self.stop.store(true,Ordering::Release);
         let joined=self.worker.take().is_none_or(|w|w.join().is_ok());
@@ -1438,7 +1473,7 @@ fn record(stop:Arc<AtomicBool>,path:&Path,video:RecordingVideo,target:Target,
         while !stop.load(Ordering::Acquire)&&grant.valid()&&game.is_live(){
             wake.ensure_current()?;
             if target.replay().is_some_and(|l|!l.healthy()){return Err(io::Error::other("replay close receipt timeline invalid"));}
-            if audio.as_ref().is_some_and(PcmFeed::failed){return Err(io::Error::other("game PCM stopped before authorization ended"));}
+            if let Some(error)=audio.as_ref().and_then(PcmFeed::failure){return Err(error);}
             if let Some(enc)=encoder.as_mut() {
                 let admitted=enc.live_ready()?;
                 if frames!=0&&admitted&&audio.as_ref().is_none_or(PcmFeed::ready){
