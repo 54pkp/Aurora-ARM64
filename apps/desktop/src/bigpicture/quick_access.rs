@@ -15344,22 +15344,21 @@ fn steam_notification_rows(
 #[test]
 fn m4_notifications_host_resolves_current_actor_index_permissions_and_summary() {
     use super::steam_ui::qam::activity::{ActivityAction as A, NotificationSummaryKind as K};
-    use client::state::Phase;
     let actor = 76561197965010010;
     let mut state = client::State::default();
-    state.steam_id = actor;
-    state.launch_epoch = 3;
-    state.phase = Phase::LoggedIn;
-    state.account = "synthetic-notification-fixture".to_owned();
-    state.link = client::Link::Online;
+    let login = client::Event::LoggedIn { steam_id: actor, account: "synthetic-notification-fixture".to_owned() };
+    state.apply(&client::Event::Link(client::Link::Online));
+    state.apply(&login);
     let ticket = std::sync::Arc::new(());
-    state.notification_access = Some(std::sync::Arc::downgrade(&ticket));
     let data = model::Notifications {
         unread: 1, pending_gifts: 1, pending_friends: 2, confirmations: 3,
         items: vec![model::Notification { id: 7, kind: 13, time: 2, ..Default::default() },
                     model::Notification { id: 8, read: true, time: 1, ..Default::default() }],
     };
-    state.notifications = Some(data.clone());
+    // Reproduce the legacy/cache access sequence before the actual
+    // authenticated epoch. Neither event can authorize a whole-inbox read.
+    state.apply(&client::Event::Notifications(data.clone()));
+    state.apply(&client::Event::NotificationAccess { owner: actor, ticket: std::sync::Arc::downgrade(&ticket) });
     assert!(state.notification_live());
     let row = A::OpenNotification { id: 7, index: 0 };
     let real = |id, index, mark_one| Some(QamNoticeEffect::OpenRow { id, index, mark_one });
@@ -15368,17 +15367,31 @@ fn m4_notifications_host_resolves_current_actor_index_permissions_and_summary() 
     assert_eq!(state.notification_read_status(Some(7)), client::NotificationReadStatus::Unknown);
     assert_eq!(qam_notice_effect(actor, &state, false, row), real(7, 0, false));
     assert_eq!(qam_notice_effect(actor, &state, false, A::MarkAllRead), None);
-    // Drive the same genuine current-owner snapshot event used by the actor.
+    // Drive the same genuine current-owner epoch/snapshot events as the actor.
+    state.apply(&client::Event::LaunchEpoch { owner: actor, epoch: 3 });
     state.apply(&client::Event::NotificationSnapshot {
         owner: actor, login_epoch: 3, refresh: 1,
         ticket: std::sync::Arc::downgrade(&ticket), data,
     });
     assert_eq!(state.notification_read_status(Some(7)), client::NotificationReadStatus::Unread);
+    // Even a live single-row snapshot is not a complete global unread proof.
+    assert_eq!(state.notification_read_status(None), client::NotificationReadStatus::Unknown);
+    assert_eq!(qam_notice_effect(actor, &state, false, A::MarkAllRead), None);
+    state.apply(&client::Event::NotificationReadCohort {
+        owner: actor, login_epoch: 3, refresh: 1,
+        ticket: std::sync::Arc::downgrade(&ticket), ids: vec![7],
+    });
     let scope = QamNotificationReadScope::capture(&state);
     assert!(scope.current(&state));
-    state.launch_epoch += 1;
-    assert!(!scope.current(&state));
-    state.launch_epoch -= 1;
+    let mut changed = state.clone();
+    changed.apply(&login);
+    changed.apply(&client::Event::LaunchEpoch { owner: actor, epoch: 4 });
+    assert!(!scope.current(&changed));
+    changed.apply(&client::Event::NotificationReadCohort {
+        owner: actor, login_epoch: 3, refresh: 1,
+        ticket: std::sync::Arc::downgrade(&ticket), ids: vec![7],
+    });
+    assert_eq!(qam_notice_effect(actor, &changed, false, A::MarkAllRead), None);
     assert_eq!(qam_notice_effect(actor, &state, false, row), real(7, 0, true));
     // Simulate only the accepted receipt event; no real client, network or mutation.
     let Some(client::Command::MarkNotificationsRead { read, .. }) = state.notification_read(Some(7)) else {
@@ -15412,14 +15425,54 @@ fn m4_notifications_host_resolves_current_actor_index_permissions_and_summary() 
         assert_eq!(qam_notice_effect(actor+1, &state, false, action), None);
     }
     {
-        let data = state.notifications.as_mut().unwrap();
-        data.items.swap(0, 1);
-        data.pending_friends = 0;
+        // Mark-all addresses only the old unread ID. A later real inbox
+        // publication containing a different unread row is not a failed all.
+        let mut arrived = state.clone();
+        let Some(client::Command::MarkNotificationsRead { read, ids, .. }) = arrived.notification_read(None) else {
+            panic!("complete initial cohort must admit Mark all");
+        };
+        assert!(read.frozen_all);
+        assert_eq!(ids, vec![7]);
+        arrived.apply(&client::Event::NotificationReadPending(read.clone()));
+        let next_ticket = std::sync::Arc::new(());
+        arrived.apply(&client::Event::NotificationSnapshot {
+            owner: actor, login_epoch: 3, refresh: 2, ticket: std::sync::Arc::downgrade(&next_ticket),
+            data: model::Notifications { unread: 1,
+                items: vec![model::Notification { id: 9, time: 3, ..Default::default() },
+                    model::Notification { id: 7, read: true, time: 2, ..Default::default() },
+                    model::Notification { id: 8, read: true, time: 1, ..Default::default() }],
+                ..Default::default() },
+        });
+        arrived.apply(&client::Event::NotificationReadCohort {
+            owner: actor, login_epoch: 3, refresh: 2, ticket: std::sync::Arc::downgrade(&next_ticket), ids: vec![9],
+        });
+        arrived.apply(&client::Event::NotificationReadReceipt { request: read, confirmed: true });
+        assert_eq!(arrived.notification_read_status(Some(7)), client::NotificationReadStatus::Read);
+        assert_eq!(arrived.notification_read_status(Some(9)), client::NotificationReadStatus::Unread);
+        assert_eq!(arrived.notification_read_status(None), client::NotificationReadStatus::Unread);
+        assert_eq!(qam_notice_effect(actor, &arrived, false, A::MarkAllRead), Some(QamNoticeEffect::MarkAll));
+        assert_eq!(arrived.notifications.as_ref().unwrap().unread, 1);
+        let Some(client::Command::MarkNotificationsRead { ids, .. }) = arrived.notification_read(None) else {
+            panic!("new unread cohort must be separately reviewable");
+        };
+        assert_eq!(ids, vec![9]);
     }
+    let new_ticket = std::sync::Arc::new(());
+    let mut reordered = state.notifications.as_ref().unwrap().clone();
+    reordered.items.iter_mut().find(|row| row.id == 8).unwrap().time = 3;
+    reordered.pending_friends = 0;
+    state.apply(&client::Event::NotificationSnapshot {
+        owner: actor, login_epoch: 3, refresh: 2, ticket: std::sync::Arc::downgrade(&new_ticket),
+        data: reordered,
+    });
+    state.apply(&client::Event::NotificationReadCohort {
+        owner: actor, login_epoch: 3, refresh: 2, ticket: std::sync::Arc::downgrade(&new_ticket), ids: vec![7],
+    });
     assert_eq!(qam_notice_effect(actor, &state, false, row), None);
     assert_eq!(qam_notice_effect(actor, &state, false, A::OpenSummary(K::FriendRequests)), None);
     let swapped = A::OpenNotification { id: 7, index: 1 };
     drop(ticket);
+    drop(new_ticket);
     assert_eq!(qam_notice_effect(actor, &state, false, swapped), real(7, 1, false));
     assert_eq!(qam_notice_effect(actor, &state, false, A::MarkAllRead), None);
     assert_eq!(state.notifications.as_ref().unwrap().unread, 1);

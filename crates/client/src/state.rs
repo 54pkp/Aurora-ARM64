@@ -162,6 +162,12 @@ pub struct State {
     #[doc(hidden)] pub notification_refresh: u64,
     #[doc(hidden)] pub notification_pending: Vec<crate::NotificationReadRequest>,
     #[doc(hidden)] pub notification_failed: Vec<crate::NotificationReadRequest>,
+    // Raw read evidence is kept apart from the display's deduplicated model.
+    notification_read_evidence: Option<crate::notification_receipt::NotificationReadEvidence>,
+    notification_read_cohort: Option<Vec<u64>>,
+    notification_read_high_water: u64,
+    notification_read_epoch: Option<(SteamId, u64)>,
+    notification_read_epoch_floor: u64,
     pub support_tickets: Option<Result<Vec<model::SupportTicket>, String>>,
     pub account_security: Option<Result<model::AccountSecurity, String>>,
     /// Purchase history loaded so far (pages appended).
@@ -964,9 +970,11 @@ impl State {
         let Some(projected) = self.project_login_event(e) else { return; };
         let floor = self.connection_attempt_floor;
         let startup_floor = self.startup_movies_epoch_floor;
+        let notification_floor = self.notification_read_epoch_floor;
         let prior = self.connection_attempt;
         self.apply_projected(&projected);
         self.startup_movies_epoch_floor = self.startup_movies_epoch_floor.max(startup_floor);
+        self.notification_read_epoch_floor = self.notification_read_epoch_floor.max(notification_floor);
         // Reducer resets use State::default(); never reset the attempt floor.
         self.connection_attempt_floor = self.connection_attempt_floor.max(floor);
         self.connection_attempt = match e {
@@ -1043,6 +1051,7 @@ impl State {
     fn apply_event(&mut self, e: &Event) {
         self.apply_cloud_pending_readout(e);
         self.apply_current_catalog_license(e);
+        if matches!(e, Event::ConnectionError { .. }) { self.retire_notification_reads(); }
         if matches!(e, Event::Connecting | Event::LoggedIn { .. } | Event::LoggedOut { .. }
             | Event::LoginCancelled | Event::LoginFailed(_) | Event::ConnectionError { .. })
         {
@@ -1450,14 +1459,27 @@ impl State {
                 if self.online() && self.phase == Phase::LoggedIn && self.account != "demo"
                     && *owner != 0 && *owner == self.steam_id && *login_epoch != 0
                     && *login_epoch == self.launch_epoch && *refresh > self.notification_refresh
+                    && self.notification_read_epoch == Some((*owner, *login_epoch))
                     && ticket.strong_count() != 0 {
+                    let evidence = crate::notification_receipt::NotificationReadEvidence::from_data(data);
+                    self.notification_read_cohort = None;
+                    self.notification_failed.retain(|request| !evidence.confirms(&request.ids));
+                    self.notification_read_evidence = Some(evidence);
                     let mut data = data.clone();
                     dedup_notifications(&mut data);
                     self.notification_refresh = *refresh;
                     self.notification_access = Some(ticket.clone());
-                    self.notification_failed.retain(|request| !request.confirmed_by(&data)
-                        && (request.ids.is_empty() || request.ids.iter().any(|id| data.items.iter().any(|n| n.id == *id))));
                     self.notifications = Some(data);
+                }
+            }
+            Event::NotificationReadCohort { owner, login_epoch, refresh, ticket, ids } => {
+                if self.notification_live() && *owner == self.steam_id && *login_epoch == self.launch_epoch
+                    && self.notification_read_epoch == Some((*owner, *login_epoch))
+                    && *refresh == self.notification_refresh && *refresh != 0
+                    && self.notification_access.as_ref().is_some_and(|current| std::sync::Weak::ptr_eq(current, ticket))
+                    && self.notification_read_evidence.as_ref().and_then(|e| e.exact_unread_ids()).as_ref() == Some(ids)
+                {
+                    self.notification_read_cohort = Some(ids.clone());
                 }
             }
             Event::NotificationReadPending(request) => self.note_notification_queued(request.clone()),
@@ -2004,6 +2026,10 @@ impl State {
                     self.retire_properties_quota();
                     self.properties_quota_epoch = (*owner != 0 && self.account != "demo").then_some((*owner, *epoch));
                     self.launch_epoch = *epoch;
+                    if *owner != 0 && self.account != "demo" && *epoch > self.notification_read_epoch_floor {
+                        self.notification_read_epoch_floor = *epoch;
+                        self.notification_read_epoch = Some((*owner, *epoch));
+                    }
                     self.retire_startup_movies();
                     if *owner != 0 && self.account != "demo" && *epoch > self.startup_movies_epoch_floor {
                         self.startup_movies_epoch_floor = *epoch;
@@ -2960,27 +2986,41 @@ impl State {
         self.notification_refresh = 0;
         self.notification_pending.clear();
         self.notification_failed.clear();
+        self.notification_read_evidence = None;
+        self.notification_read_cohort = None;
+        self.notification_read_high_water = 0;
+        self.notification_read_epoch = None;
     }
 
     pub fn notification_read_status(&self, id: Option<u64>) -> crate::NotificationReadStatus {
         use crate::NotificationReadStatus as R;
-        if !self.notification_live() || self.launch_epoch == 0 || self.notification_refresh == 0 {
+        if !self.notification_live() || self.launch_epoch == 0 || self.notification_refresh == 0
+            || self.notification_read_epoch != Some((self.steam_id, self.launch_epoch)) {
             return R::Unknown;
         }
-        let Some(data) = &self.notifications else { return R::Unknown; };
-        let unread = match id {
-            Some(id) if id != 0 && data.items.iter().any(|n| n.id == id) =>
-                data.items.iter().any(|n| n.id == id && !n.read),
-            None => data.unread != 0 || data.items.iter().any(|n| !n.read),
-            _ => return R::Unknown,
-        };
-        if !unread { return R::Read; }
-        if self.notification_pending.iter().any(|r| id.is_none() || r.covers(id)) { return R::Pending; }
-        if self.notification_failed.iter().any(|r| id.is_none() || r.covers(id)) { return R::Failed; }
+        let Some(evidence) = &self.notification_read_evidence else { return R::Unknown; };
+        if let Some(id) = id {
+            let Some(read) = evidence.read(id) else { return R::Unknown; };
+            if read { return R::Read; }
+            if self.notification_pending.iter().any(|r| r.covers(Some(id))) { return R::Pending; }
+            if self.notification_failed.iter().any(|r| r.covers(Some(id))) { return R::Failed; }
+            return R::Unread;
+        }
+        if !self.notification_pending.is_empty() { return R::Pending; }
+        let Some(cohort) = &self.notification_read_cohort else { return R::Unknown; };
+        if cohort.is_empty() {
+            // A disappeared old cohort is not evidence it was marked read.
+            if self.notification_failed.iter().any(|r| r.frozen_all && !evidence.confirms(&r.ids)) {
+                return R::Failed;
+            }
+            return R::Read;
+        }
+        // A failure of an old cohort cannot mark a newly arrived ID failed.
+        if self.notification_failed.iter().any(|r| evidence.any_unread(&r.ids)) { return R::Failed; }
         R::Unread
     }
 
-    /// Only an explicit "mark all" may produce an empty ID list.
+    /// Explicit Mark all freezes a complete, currently attested cohort.
     pub fn notification_read(&self, id: Option<u64>) -> Option<crate::Command> {
         use crate::NotificationReadStatus as R;
         if !matches!(self.notification_read_status(id), R::Unread | R::Failed) { return None; }
@@ -2988,9 +3028,15 @@ impl State {
         use std::sync::atomic::Ordering;
         let request = NEXT_READ.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1)).ok()? + 1;
         let ticket = self.notification_access.clone()?;
-        let ids: Vec<_> = id.into_iter().collect();
+        let frozen_all = id.is_none();
+        let ids = match id {
+            Some(id) => vec![id],
+            None => self.notification_read_cohort.clone()?,
+        };
+        if ids.is_empty() { return None; }
         let read = crate::NotificationReadRequest {
-            owner: self.steam_id, login_epoch: self.launch_epoch, request, refresh: self.notification_refresh, ids: ids.clone(),
+            owner: self.steam_id, login_epoch: self.launch_epoch, request,
+            refresh: self.notification_refresh, frozen_all, ids: ids.clone(),
         };
         Some(crate::Command::MarkNotificationsRead { ticket, ids, read })
     }
@@ -3001,27 +3047,52 @@ impl State {
         self.notification_read(id)
     }
 
+    fn notification_request_current(&self, request: &crate::NotificationReadRequest) -> bool {
+        self.signed_in_for_notifications() && request.identifies(self.steam_id, self.launch_epoch)
+            && self.notification_read_epoch == Some((self.steam_id, self.launch_epoch))
+            && request.refresh == self.notification_refresh
+            && (!request.frozen_all || self.notification_read_cohort.as_ref() == Some(&request.ids))
+            && self.notification_read_evidence.as_ref().is_some_and(|e|
+                request.ids.iter().all(|id| e.read(*id) == Some(false)))
+    }
+
     pub(crate) fn note_notification_queued(&mut self, request: crate::NotificationReadRequest) {
-        if !self.online() || !request.identifies(self.steam_id, self.launch_epoch)
-            || request.refresh != self.notification_refresh
+        if !self.notification_request_current(&request) || request.request <= self.notification_read_high_water
             || self.notification_pending.iter().any(|old| old.overlaps(&request)) { return; }
-        self.notification_failed.retain(|old| !old.overlaps(&request));
+        self.notification_read_high_water = request.request;
         self.notification_pending.push(request);
     }
 
+    pub(crate) fn note_notification_queue_failed(&mut self, request: crate::NotificationReadRequest) {
+        if !self.notification_request_current(&request) || request.request <= self.notification_read_high_water
+            || self.notification_pending.iter().any(|old| old.overlaps(&request)) { return; }
+        self.notification_read_high_water = request.request;
+        self.record_notification_failure(request);
+    }
+
+    fn record_notification_failure(&mut self, request: crate::NotificationReadRequest) {
+        // Keep failures of other IDs, but never let the same cohort accumulate
+        // duplicates. Bound retained history without mutating the badge.
+        self.notification_failed.retain(|old|
+            !old.ids.iter().all(|id| request.ids.contains(id)));
+        if self.notification_failed.len() >= 128 { self.notification_failed.remove(0); }
+        self.notification_failed.push(request);
+    }
+
     pub(crate) fn note_notification_receipt(&mut self, request: crate::NotificationReadRequest, confirmed: bool) {
-        if !self.online() || !request.identifies(self.steam_id, self.launch_epoch) { return; }
-        let pending = self.notification_pending.iter().position(|old| *old == request);
-        if let Some(i) = pending { self.notification_pending.remove(i); }
-        else if request.refresh != self.notification_refresh
-            || self.notification_pending.iter().any(|old| old.overlaps(&request))
-            || self.notification_failed.iter().any(|old| old.overlaps(&request) && old.request > request.request) { return; }
-        if confirmed && self.notifications.as_ref().is_some_and(|data| request.confirmed_by(data))
-            && self.notification_refresh > request.refresh {
-            self.notification_failed.retain(|old| !old.overlaps(&request));
-        } else if !self.notifications.as_ref().is_some_and(|data| request.confirmed_by(data)) {
-            self.notification_failed.retain(|old| !old.overlaps(&request));
-            self.notification_failed.push(request);
+        if !self.online() || !request.identifies(self.steam_id, self.launch_epoch)
+            || self.notification_read_epoch != Some((self.steam_id, self.launch_epoch)) { return; }
+        // Exact pending receipt only: a duplicate/late response cannot
+        // recreate a terminal request, fail new IDs or retire another one.
+        let Some(i) = self.notification_pending.iter().position(|old| *old == request) else { return; };
+        self.notification_pending.remove(i);
+        if confirmed {
+            // Confirmation came from actor's fresh exact raw-ID readback.
+            // It does not mutate the current inbox or badge.
+            self.notification_failed.retain(|old| !old.ids.iter().all(|id| request.ids.contains(id)));
+        } else if !self.notification_read_evidence.as_ref().is_some_and(|e|
+            self.notification_refresh > request.refresh && e.confirms(&request.ids)) {
+            self.record_notification_failure(request);
         }
     }
 
@@ -4367,13 +4438,17 @@ mod notification_tests {
         state.apply(&Event::Link(crate::Link::Online));
         state.apply(&Event::LoggedIn { steam_id: owner, account: "fixture".into() });
         state.apply(&Event::LaunchEpoch { owner, epoch: 8 });
-        let snap = |epoch, refresh, unread, read_ids: &[u64]| Event::NotificationSnapshot {
-            owner, login_epoch: epoch, refresh, ticket: Arc::downgrade(&ticket),
-            data: Notifications { unread, items: (1..=3).map(|id| Notification {
-                id, read: read_ids.contains(&id), ..Default::default()
-            }).collect(), ..Default::default() },
+        let snap = |state: &mut State, epoch, refresh, unread, read_ids: &[u64]| {
+            state.apply(&Event::NotificationSnapshot {
+                owner, login_epoch: epoch, refresh, ticket: Arc::downgrade(&ticket),
+                data: Notifications { unread, items: (1..=3).map(|id| Notification {
+                    id, read: read_ids.contains(&id), ..Default::default()
+                }).collect(), ..Default::default() },
+            });
+            state.apply(&Event::NotificationReadCohort { owner, login_epoch: epoch, refresh,
+                ticket: Arc::downgrade(&ticket), ids: (1..=3).filter(|id| !read_ids.contains(id)).collect() });
         };
-        state.apply(&snap(8, 1, 3, &[]));
+        snap(&mut state, 8, 1, 3, &[]);
         let Some(crate::Command::MarkNotificationsRead { read: first, .. }) = state.mark_notification_read(Some(2)) else { panic!() };
         state.note_notification_queued(first.clone());
         assert_eq!(state.notification_read_status(Some(2)), R::Pending);
@@ -4382,28 +4457,33 @@ mod notification_tests {
         let Some(crate::Command::MarkNotificationsRead { read: second, .. }) = state.notification_read(Some(1)) else { panic!() };
         state.note_notification_queued(second.clone());
         assert!(state.notification_read(None).is_none());
-        state.apply(&snap(8, 2, 2, &[2]));
+        snap(&mut state, 8, 2, 2, &[2]);
         state.apply(&Event::NotificationReadReceipt { request: first, confirmed: true });
         state.apply(&Event::NotificationReadReceipt { request: second, confirmed: false });
         assert_eq!(state.notification_read_status(Some(2)), R::Read);
         assert_eq!(state.notification_read_status(Some(1)), R::Failed);
         assert_eq!(state.notifications.as_ref().unwrap().unread, 2);
         let Some(crate::Command::MarkNotificationsRead { read: all, ids, .. }) = state.notification_read(None) else { panic!() };
-        assert!(ids.is_empty());
+        assert!(all.frozen_all);
+        assert_eq!(ids, vec![1,3]);
         state.note_notification_queued(all.clone());
-        state.apply(&snap(7, 99, 0, &[1,2,3]));
-        state.apply(&snap(8, 1, 0, &[1,2,3]));
+        snap(&mut state, 7, 99, 0, &[1,2,3]);
+        snap(&mut state, 8, 1, 0, &[1,2,3]);
         assert_eq!(state.notifications.as_ref().unwrap().unread, 2);
-        state.apply(&snap(8, 3, 0, &[1,2,3]));
+        snap(&mut state, 8, 3, 0, &[1,2,3]);
         state.apply(&Event::NotificationReadReceipt { request: all.clone(), confirmed: true });
         assert_eq!(state.notification_read_status(None), R::Read);
         state.apply(&Event::LoggedIn { steam_id: owner, account: "fixture".into() });
+        // The old capability can be alive in a reducer fixture; the new
+        // login must still reject stale snapshot/proof before its epoch.
+        snap(&mut state, 8, 4, 3, &[]);
+        assert_eq!(state.notification_read_status(None), R::Unknown);
         state.apply(&Event::LaunchEpoch { owner, epoch: 9 });
-        state.apply(&snap(8, 4, 3, &[]));
+        snap(&mut state, 8, 4, 3, &[]);
         state.apply(&Event::NotificationReadReceipt { request: all, confirmed: false });
         assert_eq!(state.notification_read_status(Some(1)), R::Unknown);
         assert!(state.notification_pending.is_empty());
-        state.apply(&snap(9, 1, 1, &[2,3]));
+        snap(&mut state, 9, 1, 1, &[2,3]);
         assert_eq!(state.notification_read_status(Some(1)), R::Unread);
         state.apply(&Event::Link(crate::Link::Offline));
         assert_eq!(state.notifications.as_ref().unwrap().unread, 1);

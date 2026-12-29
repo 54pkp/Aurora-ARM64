@@ -78,6 +78,7 @@ pub mod chat_groups;
 pub mod voice;
 mod chat_attachments;
 mod notify;
+mod notification_receipt;
 pub mod pads;
 pub(crate) mod vpad;
 
@@ -388,7 +389,9 @@ pub struct NotificationReadRequest {
     pub login_epoch: u64,
     pub request: u64,
     pub refresh: u64,
-    /// Empty only for an explicitly selected mark-all command.
+    /// Explicit Mark all freezes the entire attested unread cohort, even
+    /// if it contained only one item. No request may carry an empty ID list.
+    pub frozen_all: bool,
     pub ids: Vec<u64>,
 }
 
@@ -396,21 +399,18 @@ impl NotificationReadRequest {
     pub(crate) fn identifies(&self, owner: SteamId, login_epoch: u64) -> bool {
         owner != 0 && self.owner == owner && login_epoch != 0 && self.login_epoch == login_epoch
             && self.request != 0 && self.refresh != 0
+            && !self.ids.is_empty() && (self.frozen_all || self.ids.len() == 1)
             && self.ids.iter().all(|id| *id != 0)
+            && self.ids.windows(2).all(|pair| pair[0] < pair[1])
     }
     pub(crate) fn covers(&self, id: Option<u64>) -> bool {
-        self.ids.is_empty() || id.is_some_and(|id| self.ids.contains(&id))
+        id.map_or(self.frozen_all, |id| self.ids.contains(&id))
     }
     pub(crate) fn overlaps(&self, other: &Self) -> bool {
-        self.ids.is_empty() || other.ids.is_empty() || self.ids.iter().any(|id| other.ids.contains(id))
+        self.ids.iter().any(|id| other.ids.contains(id))
     }
     pub(crate) fn confirmed_by(&self, data: &model::Notifications) -> bool {
-        if self.ids.is_empty() {
-            data.unread == 0 && data.items.iter().all(|item| item.read)
-        } else {
-            self.ids.iter().all(|id| data.items.iter().any(|item| item.id == *id && item.read)
-                && !data.items.iter().any(|item| item.id == *id && !item.read))
-        }
+        notification_receipt::NotificationReadEvidence::from_data(data).confirms(&self.ids)
     }
 }
 
@@ -1476,7 +1476,7 @@ pub enum Command {
     NotificationPreferences(NotificationPreferencesRequest),
     #[doc(hidden)]
     PrivateApps(PrivateAppRequest),
-    /// Mark notifications as read (empty = all).
+    /// Mark only these explicitly observed notification IDs as read.
     MarkNotificationsRead { ticket: std::sync::Weak<()>, ids: Vec<u64>, read: NotificationReadRequest },
     /// Your Steam Support requests.
     LoadSupportTickets,
@@ -2761,6 +2761,10 @@ pub enum Event {
     /// One authoritative actor refresh with its revocable capability.
     NotificationSnapshot { owner: SteamId, login_epoch: u64, refresh: u64,
         ticket: std::sync::Weak<()>, data: model::Notifications },
+    /// A complete frozen unread cohort for exactly this published inbox.
+    /// Missing proof is not an empty cohort.
+    NotificationReadCohort { owner: SteamId, login_epoch: u64, refresh: u64,
+        ticket: std::sync::Weak<()>, ids: Vec<u64> },
     NotificationReadPending(NotificationReadRequest),
     NotificationReadReceipt { request: NotificationReadRequest, confirmed: bool },
     /// New notifications just arrived (for a toast).
@@ -4144,7 +4148,7 @@ impl Client {
             state.note_notification_queued(read);
             true
         } else {
-            state.note_notification_receipt(read, false);
+            state.note_notification_queue_failed(read);
             false
         }
     }

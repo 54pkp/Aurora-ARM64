@@ -5981,6 +5981,8 @@ enum CloudUpdate {
     },
 }
 
+type NotificationRefresh = (SteamId, u64, u64);
+
 // The session owns the refresh, including its post-mark delay. Dropping
 // the connection also drops the old job and the right to mark its items.
 #[derive(Default)]
@@ -5988,12 +5990,13 @@ struct Inbox {
     // Only this inbox owns the strong reference. Old UI snapshots and queued
     // commands cannot extend access past reconnect or a newer refresh.
     ticket: Option<std::sync::Arc<()>>,
-    pending: Option<std::pin::Pin<Box<dyn std::future::Future<Output = Option<model::Notifications>> + Send>>>,
+    pending: Option<std::pin::Pin<Box<dyn std::future::Future<
+        Output = (NotificationRefresh, Option<crate::notification_receipt::NotificationFetch>)> + Send>>>,
     not_before: Option<tokio::time::Instant>,
     refresh: u64,
     scheduled: Option<(SteamId, u64, u64)>,
     published: Option<(SteamId, u64, u64)>,
-    last: Option<model::Notifications>,
+    last: Option<crate::notification_receipt::NotificationFetch>,
     last_request: u64,
     reads: Vec<(crate::NotificationReadRequest, u64)>,
 }
@@ -6011,6 +6014,10 @@ impl Inbox {
         Some(refresh)
     }
 
+    fn read_in_flight(&self, read: &crate::NotificationReadRequest) -> bool {
+        self.reads.iter().any(|(pending, _)| pending == read)
+    }
+
     fn can_read(&mut self, ticket: &std::sync::Weak<()>, ids: &[u64],
         read: &crate::NotificationReadRequest, owner: SteamId, epoch: u64) -> bool {
         if !read.identifies(owner, epoch) || read.ids.as_slice() != ids || !self.accepts(ticket)
@@ -6018,38 +6025,52 @@ impl Inbox {
             || self.reads.iter().any(|(pending, _)| pending.overlaps(read)) {
             return false;
         }
-        let Some(data) = &self.last else { return false; };
-        let unread = if ids.is_empty() { data.unread != 0 || data.items.iter().any(|item| !item.read) }
-            else { ids.iter().all(|id| data.items.iter().any(|item| item.id == *id && !item.read))
-                && ids.iter().copied().collect::<HashSet<_>>().len() == ids.len() };
+        let Some(fetch) = &self.last else { return false; };
+        let evidence = crate::notification_receipt::NotificationReadEvidence::from_data(&fetch.data);
+        let unread = if read.frozen_all {
+            // Even a one-item all request must exactly cover the original
+            // explicitly counted, complete unread cohort.
+            fetch.frozen_ids().as_deref() == Some(ids)
+        } else {
+            ids.iter().all(|id| evidence.read(*id) == Some(false))
+        };
         if unread { self.last_request = read.request; }
         unread
     }
 
-    async fn next(&mut self) -> Option<model::Notifications> {
+    async fn next(&mut self) -> (NotificationRefresh, Option<crate::notification_receipt::NotificationFetch>) {
         match &mut self.pending {
             Some(job) => job.await,
             None => std::future::pending().await,
         }
     }
 
-    fn finish(&mut self, result: Option<model::Notifications>, owner: SteamId, epoch: u64, sink: &Sink) {
+    fn finish(&mut self, origin: NotificationRefresh,
+        result: Option<crate::notification_receipt::NotificationFetch>, owner: SteamId, epoch: u64, sink: &Sink)
+    {
+        // A superseded future must not consume the newer pending job, its
+        // settle window, snapshot capability, or outstanding read receipt.
+        if self.scheduled != Some(origin) || origin.0 != owner || origin.1 != epoch { return; }
+        let (_, _, refresh) = origin;
         self.pending = None;
         self.not_before = None;
-        let Some((origin, login, refresh)) = self.scheduled.take() else { return; };
-        if origin != owner || login != epoch { return; }
-        if let Some(data) = result.as_ref() {
+        self.scheduled = None;
+        if let Some(fetch) = result.as_ref() {
             let ticket = std::sync::Arc::new(());
             self.ticket = Some(ticket.clone());
-            self.last = Some(data.clone());
+            self.last = Some(fetch.clone());
             self.published = Some((owner, epoch, refresh));
             sink(Event::NotificationSnapshot { owner, login_epoch: epoch, refresh,
-                ticket: std::sync::Arc::downgrade(&ticket), data: data.clone() });
+                ticket: std::sync::Arc::downgrade(&ticket), data: fetch.data.clone() });
+            if let Some(ids) = fetch.frozen_ids() {
+                sink(Event::NotificationReadCohort { owner, login_epoch: epoch, refresh,
+                    ticket: std::sync::Arc::downgrade(&ticket), ids });
+            }
         }
         self.reads.retain(|(request, after)| {
             if refresh < *after { return true; }
             if request.identifies(owner, epoch) {
-                let confirmed = result.as_ref().is_some_and(|data| request.confirmed_by(data));
+                let confirmed = result.as_ref().is_some_and(|fetch| request.confirmed_by(&fetch.data));
                 sink(Event::NotificationReadReceipt { request: request.clone(), confirmed });
             }
             false
@@ -6064,16 +6085,19 @@ fn notification_read_cannot_follow_an_old_inbox() {
     let out: Sink = std::sync::Arc::new(move |e| tx.send(e).unwrap());
     let mut state = crate::State::default();
     let mut inbox = Inbox::default();
-    let snapshot = |read| model::Notifications {
-        unread: if read { 0 } else { 1 },
-        items: vec![model::Notification { id: 7, read, ..Default::default() }],
-        ..Default::default()
+    let snapshot = |read| crate::notification_receipt::NotificationFetch {
+        declared_unread: Some(if read { 0 } else { 1 }),
+        data: model::Notifications {
+            unread: if read { 0 } else { 1 },
+            items: vec![model::Notification { id: 7, read, ..Default::default() }],
+            ..Default::default()
+        },
     };
     state.apply(&Event::Link(Link::Online));
     state.apply(&Event::LoggedIn { steam_id: 1, account: "fixture".into() });
     state.apply(&Event::LaunchEpoch { owner: 1, epoch: 10 });
-    inbox.begin(1, 10).unwrap();
-    inbox.finish(Some(snapshot(false)), 1, 10, &out);
+    let first = inbox.begin(1, 10).unwrap();
+    inbox.finish((1, 10, first), Some(snapshot(false)), 1, 10, &out);
     for e in rx.try_iter() { state.apply(&e); }
     let Some(Command::MarkNotificationsRead { ticket, ids, read }) = state.notification_read(Some(7)) else { panic!() };
     assert!(inbox.can_read(&ticket, &ids, &read, 1, 10));
@@ -6081,7 +6105,7 @@ fn notification_read_cannot_follow_an_old_inbox() {
     state.note_notification_queued(read.clone());
     let after = inbox.begin(1, 10).unwrap();
     inbox.reads.push((read, after));
-    inbox.finish(None, 1, 10, &out);
+    inbox.finish((1, 10, after), None, 1, 10, &out);
     for e in rx.try_iter() { state.apply(&e); }
     assert_eq!(state.notifications.as_ref().unwrap().unread, 1);
     assert_eq!(state.notification_read_status(Some(7)), crate::NotificationReadStatus::Failed);
@@ -6090,7 +6114,7 @@ fn notification_read_cannot_follow_an_old_inbox() {
     state.note_notification_queued(read.clone());
     let after = inbox.begin(1, 10).unwrap();
     inbox.reads.push((read.clone(), after));
-    inbox.finish(Some(snapshot(true)), 1, 10, &out);
+    inbox.finish((1, 10, after), Some(snapshot(true)), 1, 10, &out);
     for e in rx.try_iter() { state.apply(&e); }
     assert_eq!(state.notification_read_status(Some(7)), crate::NotificationReadStatus::Read);
     assert_eq!(state.notifications.as_ref().unwrap().unread, 0);
@@ -6102,6 +6126,103 @@ fn notification_read_cannot_follow_an_old_inbox() {
     assert_eq!(state.notification_read_status(Some(7)), crate::NotificationReadStatus::Unknown);
     state.apply(&Event::Link(Link::Offline));
     assert!(state.notification_read(None).is_none());
+}
+
+#[test]
+fn frozen_notification_mark_all_never_reads_later_ids_and_ignores_superseded_fetches() {
+    use crate::{NotificationReadStatus as R, notification_receipt::NotificationFetch};
+    let (tx, rx) = std::sync::mpsc::channel();
+    let sink: Sink = std::sync::Arc::new(move |event| tx.send(event).unwrap());
+    let mut state = crate::State::default();
+    let mut inbox = Inbox::default();
+    let snapshot = |unread, rows: &[(u64,bool)]| NotificationFetch {
+        declared_unread: Some(unread),
+        data: model::Notifications { unread, items: rows.iter().map(|&(id,read)|
+            model::Notification { id, read, ..Default::default() }).collect(), ..Default::default() },
+    };
+    state.apply(&Event::Link(Link::Online));
+    state.apply(&Event::LoggedIn { steam_id: 1, account: "fixture".into() });
+    state.apply(&Event::LaunchEpoch { owner: 1, epoch: 10 });
+    let first = inbox.begin(1, 10).unwrap();
+    inbox.finish((1, 10, first), Some(snapshot(2, &[(42,false),(41,false)])), 1, 10, &sink);
+    for event in rx.try_iter() { state.apply(&event); }
+    let Some(Command::MarkNotificationsRead { ticket, ids, read }) = state.notification_read(None) else { panic!() };
+    assert!(read.frozen_all);
+    assert_eq!(ids, vec![41,42]);
+    let mut incomplete = read.clone();
+    incomplete.ids = vec![41];
+    assert!(!inbox.can_read(&ticket, &incomplete.ids, &incomplete, 1, 10));
+    assert!(inbox.can_read(&ticket, &ids, &read, 1, 10));
+    state.note_notification_queued(read.clone());
+    assert_eq!(state.notification_read_status(Some(41)), R::Pending);
+    assert_eq!(state.notifications.as_ref().unwrap().unread, 2);
+    let after = inbox.begin(1, 10).unwrap();
+    inbox.reads.push((read.clone(), after));
+    assert!(inbox.read_in_flight(&read));
+    let latest = inbox.begin(1, 10).unwrap();
+    // An old poll completing after a push must not consume the newer
+    // scheduled refresh or end the exact original read request.
+    inbox.finish((1, 10, after), Some(snapshot(0, &[(41,true),(42,true)])), 1, 10, &sink);
+    assert_eq!(inbox.scheduled, Some((1,10,latest)));
+    assert!(rx.try_recv().is_err());
+    inbox.finish((1, 10, latest), Some(snapshot(1, &[(43,false),(41,true),(42,true)])), 1, 10, &sink);
+    let mut confirmed = false;
+    for event in rx.try_iter() {
+        if let Event::NotificationReadReceipt { request, confirmed: yes } = &event {
+            assert_eq!(request, &read);
+            confirmed = *yes;
+        }
+        state.apply(&event);
+    }
+    assert!(confirmed);
+    assert_eq!(state.notification_read_status(Some(41)), R::Read);
+    assert_eq!(state.notification_read_status(Some(43)), R::Unread);
+    assert_eq!(state.notification_read_status(None), R::Unread);
+    assert_eq!(state.notifications.as_ref().unwrap().unread, 1);
+    state.apply(&Event::NotificationReadReceipt { request: read, confirmed: false });
+    assert_eq!(state.notification_read_status(None), R::Unread);
+    let Some(Command::MarkNotificationsRead { ids, read, .. }) = state.notification_read(None) else { panic!() };
+    assert!(read.frozen_all && ids == vec![43]);
+}
+
+#[test]
+fn frozen_notification_mark_all_missing_total_and_missing_readback_are_not_success() {
+    use crate::{NotificationReadStatus as R, notification_receipt::NotificationFetch};
+    let (tx, rx) = std::sync::mpsc::channel();
+    let sink: Sink = std::sync::Arc::new(move |event| tx.send(event).unwrap());
+    let mut state = crate::State::default();
+    let mut inbox = Inbox::default();
+    let snapshot = |declared_unread, unread, rows: &[(u64,bool)]| NotificationFetch {
+        declared_unread,
+        data: model::Notifications { unread, items: rows.iter().map(|&(id,read)|
+            model::Notification { id, read, ..Default::default() }).collect(), ..Default::default() },
+    };
+    state.apply(&Event::Link(Link::Online));
+    state.apply(&Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+    state.apply(&Event::LaunchEpoch { owner: 7, epoch: 12 });
+    let first = inbox.begin(7, 12).unwrap();
+    inbox.finish((7,12,first), Some(snapshot(None, 2, &[(41,false),(42,false)])), 7,12,&sink);
+    for event in rx.try_iter() { state.apply(&event); }
+    assert_eq!(state.notification_read_status(None), R::Unknown);
+    assert!(state.notification_read(None).is_none());
+    assert!(state.notification_read(Some(41)).is_some());
+    let second = inbox.begin(7,12).unwrap();
+    inbox.finish((7,12,second), Some(snapshot(Some(2),2,&[(41,false),(42,false)])), 7,12,&sink);
+    for event in rx.try_iter() { state.apply(&event); }
+    let Some(Command::MarkNotificationsRead { ticket, ids, read }) = state.notification_read(None) else { panic!() };
+    assert!(inbox.can_read(&ticket,&ids,&read,7,12));
+    state.note_notification_queued(read.clone());
+    let after = inbox.begin(7,12).unwrap();
+    inbox.reads.push((read.clone(),after));
+    inbox.finish((7,12,after), Some(snapshot(Some(0),0,&[(41,true)])),7,12,&sink);
+    for event in rx.try_iter() { state.apply(&event); }
+    assert_eq!(state.notification_read_status(None), R::Failed);
+    assert_eq!(state.notification_read_status(Some(42)), R::Unknown);
+    assert!(state.notification_read(None).is_none());
+    state.apply(&Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+    state.apply(&Event::LaunchEpoch { owner: 7, epoch: 13 });
+    state.apply(&Event::NotificationReadReceipt { request: read, confirmed: false });
+    assert_eq!(state.notification_read_status(None), R::Unknown);
 }
 
 
@@ -9967,7 +10088,7 @@ async fn online(
                 let scope = st.notification_preferences_scope();
                 st.notification_preferences.complete(result, scope, &st.conn);
             }
-            result = st.inbox.next() => st.inbox.finish(result, st.me, st.launch_epoch, sink),
+            (origin, result) = st.inbox.next() => st.inbox.finish(origin, result, st.me, st.launch_epoch, sink),
             Some((ticket, permit, result)) = quota_rx.recv() => {
                 if last_quota.as_ref().is_some_and(|latest| latest.same(&ticket))
                     && ticket.current(st.me, st.launch_epoch)
@@ -11745,9 +11866,16 @@ async fn online(
                 }
                 Some(Command::LoadNotifications) => st.load_notifications(),
                 Some(Command::MarkNotificationsRead { ticket, ids, read }) => {
-                    if st.link == Link::Online && st.inbox.can_read(&ticket, &ids, &read, st.me, st.launch_epoch) {
+                    // A clone of an outstanding command is not another
+                    // attempt and must not fail its own original receipt.
+                    if st.inbox.read_in_flight(&read) { continue; }
+                    if st.live_social() && st.account != "demo"
+                        && st.inbox.can_read(&ticket, &ids, &read, st.me, st.launch_epoch) {
                         st.mark_read(read, sink);
                     } else if read.identifies(st.me, st.launch_epoch) {
+                        // Legacy send callers also need a truthful terminal
+                        // for this admitted queue turn, not an orphan failure.
+                        sink(Event::NotificationReadPending(read.clone()));
                         sink(Event::NotificationReadReceipt { request: read, confirmed: false });
                     }
                 }
@@ -15509,30 +15637,36 @@ impl Online {
     }
 
     fn load_notifications(&mut self) {
-        if self.link != Link::Online { return; }
-        if self.inbox.begin(self.me, self.launch_epoch).is_none() { return; }
+        if !self.live_social() || self.account == "demo" { return; }
+        let Some(refresh) = self.inbox.begin(self.me, self.launch_epoch) else { return; };
+        let origin = (self.me, self.launch_epoch, refresh);
         let conn = self.conn.clone();
         let after = self.inbox.not_before;
         // A new refresh supersedes its predecessor, but a push cannot
         // bypass the server's post-mark settling interval.
         self.inbox.pending = Some(Box::pin(async move {
             if let Some(at) = after { tokio::time::sleep_until(at).await; }
-            Online::fetch_notifications(conn).await
+            (origin, Online::fetch_notifications(conn).await)
         }));
     }
 
-    async fn fetch_notifications(conn: Connection) -> Option<model::Notifications> {
+    async fn fetch_notifications(conn: Connection) -> Option<crate::notification_receipt::NotificationFetch> {
         let req = proto::webui::CSteamNotificationGetSteamNotificationsRequest { include_hidden: Some(false), include_read: Some(true), ..Default::default() };
         match conn.call::<_, proto::webui::CSteamNotificationGetSteamNotificationsResponse>("SteamNotification.GetSteamNotifications#1", &req).await {
             Ok(r) => {
                 let mut items: Vec<model::Notification> = r.notifications.iter().map(crate::notify::convert).collect();
                 items.sort_by_key(|n| std::cmp::Reverse(n.time));
-                Some(model::Notifications {
-                    unread: r.unread_count.unwrap_or_else(|| items.iter().filter(|n| !n.read).count() as u32),
-                    items,
-                    pending_gifts: r.pending_gift_count(),
-                    pending_friends: r.pending_friend_count(),
-                    confirmations: r.confirmation_count().max(0) as u32,
+                Some(crate::notification_receipt::NotificationFetch {
+                    // Preserve existing badge fallback, but never use it to
+                    // authorize a whole-inbox write.
+                    declared_unread: r.unread_count,
+                    data: model::Notifications {
+                        unread: r.unread_count.unwrap_or_else(|| items.iter().filter(|n| !n.read).count() as u32),
+                        items,
+                        pending_gifts: r.pending_gift_count(),
+                        pending_friends: r.pending_friend_count(),
+                        confirmations: r.confirmation_count().max(0) as u32,
+                    },
                 })
             }
             Err(e) => {
@@ -15543,8 +15677,12 @@ impl Online {
     }
 
     fn mark_read(&mut self, read: crate::NotificationReadRequest, sink: &Sink) {
+        // Actor reached this exact admitted request. Pending is not success,
+        // and remains observable if the transport submission fails.
+        sink(Event::NotificationReadPending(read.clone()));
         let req = proto::webui::CSteamNotificationMarkNotificationsReadNotification {
-            mark_all_read: Some(read.ids.is_empty()),
+            // Never give the provider a global mark, even for explicit Mark all.
+            mark_all_read: Some(false),
             notification_ids: read.ids.clone(),
             ..Default::default()
         };
@@ -15553,7 +15691,6 @@ impl Online {
             sink(Event::NotificationReadReceipt { request: read, confirmed: false });
             return;
         }
-        sink(Event::NotificationReadPending(read.clone()));
         // A post-mark refresh must start later than every pre-mark snapshot.
         self.inbox.not_before = Some(tokio::time::Instant::now() + Duration::from_millis(800));
         let before = self.inbox.refresh;
