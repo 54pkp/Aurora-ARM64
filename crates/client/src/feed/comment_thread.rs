@@ -1,0 +1,711 @@
+//! Read-only CM comments for a currently authorized, visible Friend Status.
+//!
+//! Local SteamUI protocol: UserNews UserStatus's eventtime is the same
+//! Player.GetPostedStatus postid and UserStatusPublished gidfeature. The
+//! author is the UserNews actor; a count, profile, or linked URL is not a grant.
+
+use model::{
+    AppId, SteamId,
+    detail_social::{AppUserNewsEvent, AppUserNewsKind},
+};
+use net::{Connection, Packet, emsg, eresult};
+use prost::Message;
+use proto::{CMsgProtoBufHeader, CPlayerGetPostedStatusRequest, CPlayerGetPostedStatusResponse};
+use std::{collections::HashSet, future::Future, time::Duration};
+
+const STATUS_THREAD: u32 = 15; // ECommentThreadTypeUserStatusPublished
+const THREAD_METHOD: &str = "Community.GetCommentThread#1";
+const POST_METHOD: &str = "Player.GetPostedStatus#1";
+const PAGE_SIZE: i32 = 16;
+const READ_TIMEOUT: Duration = Duration::from_secs(4);
+const MAX_REPLY_BYTES: usize = 1024 * 1024;
+const MAX_TEXT_CHARS: usize = 4000;
+
+/// Captured by the authorized reader owner. Rotate the access generation on
+/// loss of any required friendship/parental/privacy permission, the link
+/// generation on reconnection, and the visit on close/reopen or selection.
+#[derive(Clone, PartialEq, Eq)]
+pub struct FriendThreadView {
+    pub viewer: SteamId,
+    pub login_generation: u64,
+    pub link_generation: u64,
+    pub access_generation: u64,
+    pub reader_visit: u64,
+    pub language: String,
+}
+
+/// Same-account, same-visit status identity. Contains no post or comment text.
+#[derive(Clone, PartialEq, Eq)]
+pub struct FriendStatusThread {
+    view: FriendThreadView,
+    actor: SteamId,
+    post_id: u32,
+    app: AppId,
+}
+
+fn individual(id: SteamId) -> bool {
+    let account = model::steam_id_to_account(id);
+    account != 0 && model::account_to_steam_id(account) == id
+}
+
+/// A source-control identity is only a locator, not permission to read.
+/// Raw parsed fixtures have no authenticated feed owner/language binding.
+#[derive(Clone)]
+pub struct StatusThreadSource {
+    actor: SteamId,
+    post_id: u32,
+    app: AppId,
+    feed: Option<(SteamId, String)>,
+}
+
+impl std::fmt::Debug for StatusThreadSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("StatusThreadSource(..)")
+    }
+}
+
+impl StatusThreadSource {
+    pub(super) fn from_control(actor: SteamId, app: AppId, link: &str) -> Option<Self> {
+        // Verified numeric Steam Community status shape only, no URL fetch.
+        let path = link.strip_prefix("https://steamcommunity.com/profiles/")?;
+        let (owner, id) = path.split_once("/status/")?;
+        let id = id.strip_suffix('/').unwrap_or(id);
+        let post_id = u32::try_from(super::positive_id(id)?).ok()?;
+        if !individual(actor) || super::positive_id(owner)? != actor {
+            return None;
+        }
+        Some(Self { actor, post_id, app, feed: None })
+    }
+
+    pub(super) fn bind_feed(&mut self, viewer: SteamId, language: &str) {
+        if individual(viewer) && !language.is_empty() && language.len() <= 32 {
+            self.feed = Some((viewer, language.to_owned()));
+        }
+    }
+}
+
+fn accepted_friend(state: &crate::State, viewer: SteamId, actor: SteamId) -> bool {
+    state.phase == crate::state::Phase::LoggedIn && state.steam_id == viewer
+        && state.friends.get(&actor) == Some(&model::Relationship::Friend)
+}
+impl FriendStatusThread {
+    /// Only pass a currently visible native status from the authenticated
+    /// UserNews/readback path and the current logged-in State. Its accepted
+    /// friendship must match the author. The reader actor still owns visible
+    /// selection and current parental/privacy policy and must retire it.
+    pub fn from_native_post(
+        view: FriendThreadView,
+        state: &crate::State,
+        post: &AppUserNewsEvent,
+    ) -> Option<Self> {
+        if !matches!(&post.kind, AppUserNewsKind::UserStatus(text) if !text.trim().is_empty())
+            || post.app_id == 0
+            || !accepted_friend(state, view.viewer, post.actor)
+        {
+            return None;
+        }
+        Self::for_status(view, post.actor, post.time, post.app_id)
+    }
+
+    /// Alternative entry for an authenticated Friends Activity row with its
+    /// original unique status control and exact feed owner/language binding.
+    pub fn from_activity_post(
+        view: FriendThreadView,
+        state: &crate::State,
+        post: &super::Post,
+    ) -> Option<Self> {
+        if post.kind != super::PostKind::Status || !accepted_friend(state, view.viewer, post.author) {
+            return None;
+        }
+        let source = post.status_thread_source.as_ref()?;
+        let (viewer, language) = source.feed.as_ref()?;
+        if *viewer != view.viewer || language != &view.language
+            || post.author != source.actor || post.app_id != source.app
+            || StatusThreadSource::from_control(post.author, post.app_id, &post.url)?.post_id != source.post_id
+        {
+            return None;
+        }
+        Self::for_status(view, source.actor, u64::from(source.post_id), source.app)
+    }
+
+    fn for_status(
+        view: FriendThreadView, actor: SteamId, id: u64, app: AppId,
+    ) -> Option<Self> {
+        let post_id = u32::try_from(id).ok().filter(|id| *id != 0)?;
+        if !individual(view.viewer) || !individual(actor) || view.viewer == actor
+            || view.login_generation == 0 || view.link_generation == 0
+            || view.access_generation == 0 || view.reader_visit == 0 || view.language.is_empty()
+            || view.language.len() > 32
+            || !view.language.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+        {
+            return None;
+        }
+        Some(Self { view, actor, post_id, app })
+    }
+}
+
+/// Only a same-thread, validated page can mint an older-page cursor. The
+/// one-row overlap checks that the previous end did not shift under us.
+#[derive(Clone)]
+pub struct FriendThreadCursor {
+    owner: FriendStatusThread,
+    thread_id: u64,
+    total: i32,
+    start: i32,
+    overlap: u64,
+}
+
+pub struct FriendThreadComment {
+    pub id: u64,
+    pub author: SteamId,
+    pub timestamp: u32,
+    /// Untrusted text. Display literally (not as HTML, a URL, or a media action).
+    pub text: String,
+}
+
+pub struct FriendThreadPage {
+    pub comments: Vec<FriendThreadComment>,
+    /// True only for an exact, successful first page with explicit total zero.
+    /// A filtered page may have no rows but is not proof of an empty thread.
+    pub confirmed_empty: bool,
+    pub next: Option<FriendThreadCursor>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FriendThreadReadError {
+    /// No longer authorized, unavailable, or removed. Includes no server text.
+    Unavailable,
+    /// No exact successful receipt. Never treat as empty or automatically retry.
+    Unverified,
+    /// Paging window or cursor changed; the old page must not be appended.
+    PageChanged,
+    /// Retired account/transport/reader. This outcome is never delivered.
+    Retired,
+}
+
+pub struct FriendThreadReceipt {
+    owner: FriendStatusThread,
+    attempt: u64,
+    result: Result<FriendThreadPage, FriendThreadReadError>,
+}
+
+impl FriendThreadReceipt {
+    /// Apply only to the reader's newly sampled exact scope. No result or
+    /// error from a retired scope can be installed in the current reader.
+    pub fn into_current(
+        self,
+        current: Option<(&FriendStatusThread, u64)>,
+    ) -> Option<Result<FriendThreadPage, FriendThreadReadError>> {
+        if current != Some((&self.owner, self.attempt)) || matches!(&self.result, Err(FriendThreadReadError::Retired)) {
+            return None;
+        }
+        Some(self.result)
+    }
+}
+
+// Subset of the locally verified SteamUI protobuf. Do not decode deleted
+// lists, IP/user reaction metadata, or the server's write capability.
+#[derive(Clone, PartialEq, Message)]
+struct GetThread {
+    #[prost(fixed64, optional, tag = "1")]
+    steamid: Option<u64>,
+    #[prost(int32, optional, tag = "2")]
+    kind: Option<i32>,
+    #[prost(fixed64, optional, tag = "3")]
+    feature: Option<u64>,
+    #[prost(int32, optional, tag = "6")]
+    start: Option<i32>,
+    #[prost(int32, optional, tag = "7")]
+    count: Option<i32>,
+    #[prost(bool, optional, tag = "9")]
+    include_deleted: Option<bool>,
+    #[prost(bool, optional, tag = "12")]
+    oldest_first: Option<bool>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct WireComment {
+    #[prost(fixed64, optional, tag = "1")]
+    id: Option<u64>,
+    #[prost(fixed64, optional, tag = "2")]
+    author: Option<u64>,
+    #[prost(uint32, optional, tag = "3")]
+    timestamp: Option<u32>,
+    #[prost(string, optional, tag = "4")]
+    text: Option<String>,
+    #[prost(bool, optional, tag = "6")]
+    hidden: Option<bool>,
+    #[prost(bool, optional, tag = "7")]
+    hidden_by_user: Option<bool>,
+    #[prost(bool, optional, tag = "8")]
+    deleted: Option<bool>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct WirePage {
+    #[prost(message, repeated, tag = "1")]
+    comments: Vec<WireComment>,
+    #[prost(fixed64, optional, tag = "3")]
+    actor: Option<u64>,
+    #[prost(fixed64, optional, tag = "4")]
+    thread_id: Option<u64>,
+    #[prost(int32, optional, tag = "5")]
+    start: Option<i32>,
+    #[prost(int32, optional, tag = "6")]
+    count: Option<i32>,
+    #[prost(int32, optional, tag = "7")]
+    total: Option<i32>,
+    #[prost(uint32, optional, tag = "16")]
+    kind: Option<u32>,
+    #[prost(fixed64, optional, tag = "17")]
+    feature: Option<u64>,
+    #[prost(fixed64, optional, tag = "18")]
+    feature2: Option<u64>,
+}
+
+type Failure = FriendThreadReadError;
+
+fn thread_request(target: &FriendStatusThread, start: i32) -> GetThread {
+    GetThread {
+        steamid: Some(target.actor),
+        kind: Some(STATUS_THREAD as i32),
+        feature: Some(u64::from(target.post_id)),
+        start: Some(start),
+        count: Some(PAGE_SIZE),
+        include_deleted: Some(false),
+        oldest_first: Some(false),
+    }
+}
+
+fn verify_visible_status(
+    post: CPlayerGetPostedStatusResponse, target: &FriendStatusThread,
+) -> Result<(), Failure> {
+    if post.accountid != Some(model::steam_id_to_account(target.actor))
+        || post.postid != Some(u64::from(target.post_id))
+        || post.appid.unwrap_or(0) != target.app
+    {
+        return Err(Failure::Unverified);
+    }
+    if post.deleted == Some(true) {
+        return Err(Failure::Unavailable);
+    }
+    if post.status_text.is_none_or(|text| text.trim().is_empty()) {
+        return Err(Failure::Unverified);
+    }
+    Ok(())
+}
+
+fn result_error(code: i32) -> Failure {
+    match code {
+        // FileNotFound, AccessDenied, NotLoggedOn, Access/Session revocation, NoMatch.
+        9 | eresult::ACCESS_DENIED | 21 | eresult::EXPIRED | eresult::LOGGED_IN_ELSEWHERE
+        | eresult::LOGON_SESSION_REPLACED | 42 => Failure::Unavailable,
+        _ => Failure::Unverified,
+    }
+}
+
+fn decode_reply<T: Message + Default>(packet: Packet) -> Result<T, Failure> {
+    if packet.emsg != emsg::SERVICE_METHOD_RESPONSE {
+        return Err(Failure::Unverified);
+    }
+    let result = packet.header.eresult.ok_or(Failure::Unverified)?;
+    if result != eresult::OK {
+        return Err(result_error(result));
+    }
+    if packet.body.len() > MAX_REPLY_BYTES {
+        return Err(Failure::Unverified);
+    }
+    packet.body().map_err(|_| Failure::Unverified)
+}
+
+
+async fn cm_read<Req: Message, Resp: Message + Default>(
+    conn: &Connection,
+    viewer: SteamId,
+    method: &'static str,
+    req: &Req,
+) -> Result<Resp, Failure> {
+    // This primitive never asks Connection::call to choose its anonymous
+    // mode. The same authenticated CM connection supplies the session header.
+    if !conn.is_logged_on() || conn.is_closed() || conn.steam_id() != viewer {
+        return Err(Failure::Retired);
+    }
+    let header = CMsgProtoBufHeader { target_job_name: Some(method.into()), ..Default::default() };
+    let packet = tokio::time::timeout(READ_TIMEOUT, conn.request_with(
+        emsg::SERVICE_METHOD_CALL_FROM_CLIENT, header, req,
+    )).await.map_err(|_| Failure::Unverified)?.map_err(|_| Failure::Unverified)?;
+    decode_reply(packet)
+}
+
+fn checked_page(
+    target: &FriendStatusThread, cursor: Option<&FriendThreadCursor>, body: WirePage,
+) -> Result<FriendThreadPage, Failure> {
+    if body.actor != Some(target.actor)
+        || body.kind != Some(STATUS_THREAD)
+        || body.feature != Some(u64::from(target.post_id))
+        || !matches!(body.feature2, None | Some(0))
+    {
+        return Err(Failure::Unverified);
+    }
+    let thread_id = body.thread_id.filter(|id| *id != 0).ok_or(Failure::Unverified)?;
+    let actual_start = cursor.map_or(0, |page| page.start);
+    let total = body.total.filter(|total| *total >= 0).ok_or(Failure::Unverified)?;
+    if let Some(prior) = cursor {
+        if prior.owner != *target || thread_id != prior.thread_id || total != prior.total {
+            return Err(Failure::PageChanged);
+        }
+    }
+
+    let raw_len = i32::try_from(body.comments.len()).map_err(|_| Failure::Unverified)?;
+    let end = actual_start.checked_add(raw_len).ok_or(Failure::Unverified)?;
+    let count = body.count.ok_or(Failure::Unverified)?;
+    if body.start != Some(actual_start)
+        || actual_start < 0 || end > total || raw_len > PAGE_SIZE
+        || (count != raw_len && count != PAGE_SIZE)
+        || (count == PAGE_SIZE && raw_len != (total - actual_start).min(PAGE_SIZE))
+        || (raw_len == 0 && end < total)
+    {
+        return Err(Failure::Unverified);
+    }
+
+    let overlap = if cursor.is_some() { 1 } else { 0 };
+    if cursor.is_some() && raw_len <= 1 {
+        return Err(Failure::PageChanged);
+    }
+    let mut keys = HashSet::with_capacity(body.comments.len());
+    let mut comments = Vec::with_capacity(body.comments.len());
+    let mut last = None;
+    for (index, row) in body.comments.into_iter().enumerate() {
+        let id = row.id.filter(|id| *id != 0 && keys.insert(*id)).ok_or(Failure::Unverified)?;
+        last = Some(id);
+        if index < overlap {
+            if cursor.is_none_or(|prior| id != prior.overlap) {
+                return Err(Failure::PageChanged);
+            }
+            continue;
+        }
+        // Do not decode a privileged projection back into the renderer.
+        if row.hidden == Some(true) || row.hidden_by_user == Some(true) || row.deleted == Some(true) {
+            continue;
+        }
+        let text: String = row.text.ok_or(Failure::Unverified)?.chars()
+            .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+            .take(MAX_TEXT_CHARS).collect();
+        if text.trim().is_empty() {
+            return Err(Failure::Unverified);
+        }
+        comments.push(FriendThreadComment {
+            id,
+            author: row.author.filter(|id| individual(*id)).ok_or(Failure::Unverified)?,
+            timestamp: row.timestamp.filter(|t| *t != 0).ok_or(Failure::Unverified)?,
+            text,
+        });
+    }
+    let next = if end < total {
+        let start = end.checked_sub(1).ok_or(Failure::Unverified)?;
+        if cursor.is_some_and(|prior| start <= prior.start) {
+            return Err(Failure::PageChanged);
+        }
+        Some(FriendThreadCursor {
+            owner: target.clone(), thread_id, total, start,
+            overlap: last.ok_or(Failure::Unverified)?,
+        })
+    } else {
+        None
+    };
+    Ok(FriendThreadPage { comments, confirmed_empty: cursor.is_none() && total == 0, next })
+}
+
+async fn read_scoped<Check, Status, StatusFut, Thread, ThreadFut>(
+    target: &FriendStatusThread,
+    cursor: Option<&FriendThreadCursor>,
+    live: Check,
+    read_status: Status,
+    read_thread: Thread,
+) -> Result<FriendThreadPage, Failure>
+where
+    Check: Fn() -> bool,
+    Status: FnOnce(CPlayerGetPostedStatusRequest) -> StatusFut,
+    StatusFut: Future<Output = Result<CPlayerGetPostedStatusResponse, Failure>>,
+    Thread: FnOnce(GetThread) -> ThreadFut,
+    ThreadFut: Future<Output = Result<WirePage, Failure>>,
+{
+    if !live() {
+        return Err(Failure::Retired);
+    }
+    if cursor.is_some_and(|page| page.owner != *target) {
+        return Err(Failure::PageChanged);
+    }
+
+    // Access may have changed since the feed row was shown. Reuse the
+    // established readback for the exact actor/status before requesting text.
+    let post = read_status(CPlayerGetPostedStatusRequest {
+        steamid: Some(target.actor), postid: Some(u64::from(target.post_id)),
+    }).await;
+    if !live() {
+        return Err(Failure::Retired);
+    }
+    verify_visible_status(post?, target)?;
+    let start = cursor.map_or(0, |page| page.start);
+    if !live() {
+        return Err(Failure::Retired);
+    }
+    let body = read_thread(thread_request(target, start)).await;
+    if !live() {
+        return Err(Failure::Retired);
+    }
+    let result = checked_page(target, cursor, body?);
+    if !live() {
+        return Err(Failure::Retired);
+    }
+    result
+}
+
+/// Read one page over the actor's existing connection, off the paint path.
+/// The callback samples the current visible/authorized target and the active
+/// page attempt. Rotate the attempt for each new load. No retry or caching.
+pub async fn read_friend_status_thread(
+    conn: &Connection,
+    target: &FriendStatusThread,
+    cursor: Option<&FriendThreadCursor>,
+    attempt: u64,
+    current: impl Fn() -> Option<(FriendStatusThread, u64)>,
+) -> FriendThreadReceipt {
+    let viewer = target.view.viewer;
+    let live = || attempt != 0 && !conn.is_closed() && conn.is_logged_on() && conn.steam_id() == viewer
+        && current().is_some_and(|(owner, id)| owner == *target && id == attempt);
+    let result = read_scoped(target, cursor, live,
+        |req| async move { cm_read(conn, viewer, POST_METHOD, &req).await },
+        |req| async move { cm_read(conn, viewer, THREAD_METHOD, &req).await },
+    ).await;
+    FriendThreadReceipt { owner: target.clone(), attempt, result }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{cell::Cell, future::ready};
+
+    fn viewer() -> SteamId { model::account_to_steam_id(21) }
+    fn actor() -> SteamId { model::account_to_steam_id(22) }
+    fn view() -> FriendThreadView {
+        FriendThreadView {
+            viewer: viewer(), login_generation: 2, link_generation: 3,
+            access_generation: 4, reader_visit: 5, language: "english".into(),
+        }
+    }
+
+    fn post() -> AppUserNewsEvent {
+        AppUserNewsEvent {
+            app_id: 42, actor: actor(), time: 101, kind: AppUserNewsKind::UserStatus("fixture".into()),
+        }
+    }
+
+    fn signed_in() -> crate::State {
+        let mut state = crate::State::default();
+        state.phase = crate::state::Phase::LoggedIn;
+        state.steam_id = viewer();
+        state.friends.insert(actor(), model::Relationship::Friend);
+        state
+    }
+    fn target() -> FriendStatusThread {
+        FriendStatusThread::from_native_post(view(), &signed_in(), &post()).unwrap()
+    }
+
+    fn status() -> CPlayerGetPostedStatusResponse {
+        CPlayerGetPostedStatusResponse {
+            accountid: Some(model::steam_id_to_account(actor())), postid: Some(101),
+            status_text: Some("fixture post".into()), deleted: None, appid: Some(42),
+        }
+    }
+
+    fn row(id: u64) -> WireComment {
+        WireComment {
+            id: Some(id), author: Some(actor()), timestamp: Some(10),
+            text: Some("fixture reply".into()), ..Default::default()
+        }
+    }
+
+    fn page(start: i32, total: i32, rows: Vec<WireComment>) -> WirePage {
+        WirePage {
+            count: Some(rows.len() as i32), comments: rows, actor: Some(actor()), thread_id: Some(55),
+            start: Some(start), total: Some(total), kind: Some(STATUS_THREAD),
+            feature: Some(101), feature2: None,
+        }
+    }
+
+    #[test]
+    fn w52_friend_thread_needs_exact_visible_post_and_accepted_friend() {
+        assert!(FriendStatusThread::from_native_post(view(), &signed_in(), &post()).is_some());
+        let mut not_friend = signed_in();
+        not_friend.friends.clear();
+        assert!(FriendStatusThread::from_native_post(view(), &not_friend, &post()).is_none());
+        let mut logged_out = signed_in();
+        logged_out.phase = crate::state::Phase::LoggedOut;
+        assert!(FriendStatusThread::from_native_post(view(), &logged_out, &post()).is_none());
+        let mut wrong_account = signed_in();
+        wrong_account.steam_id = actor();
+        assert!(FriendStatusThread::from_native_post(view(), &wrong_account, &post()).is_none());
+        for disallowed in [
+            AppUserNewsEvent { actor: viewer(), ..post() },
+            AppUserNewsEvent { time: 0, ..post() },
+            AppUserNewsEvent { time: u64::from(u32::MAX) + 1, ..post() },
+            AppUserNewsEvent { kind: AppUserNewsKind::PostedAnnouncement, ..post() },
+        ] {
+            assert!(FriendStatusThread::from_native_post(view(), &signed_in(), &disallowed).is_none());
+        }
+        let mut v = view();
+        v.access_generation = 0;
+        assert!(FriendStatusThread::from_native_post(v, &signed_in(), &post()).is_none());
+
+        let mut web = super::super::Post {
+            kind: super::super::PostKind::Status, author: actor(), app_id: 42, comments: 11,
+            url: format!("https://steamcommunity.com/profiles/{}/status/101", actor()),
+            ..Default::default()
+        };
+        assert!(FriendStatusThread::from_activity_post(view(), &signed_in(), &web).is_none());
+        let mut s = StatusThreadSource::from_control(actor(), web.app_id, &web.url).unwrap();
+        web.status_thread_source = Some(s.clone());
+        assert!(FriendStatusThread::from_activity_post(view(), &signed_in(), &web).is_none());
+        s.bind_feed(viewer(), "english");
+        web.status_thread_source = Some(s);
+        assert!(FriendStatusThread::from_activity_post(view(), &signed_in(), &web).is_some());
+        let mut other = view();
+        other.language = "french".into();
+        assert!(FriendStatusThread::from_activity_post(other, &signed_in(), &web).is_none());
+        web.url = format!("https://steamcommunity.com/profiles/{}/status/102", actor());
+        assert!(FriendStatusThread::from_activity_post(view(), &signed_in(), &web).is_none());
+    }
+
+    #[test]
+    fn w52_friend_thread_exact_wire_and_explicit_cm_result() {
+        let req = thread_request(&target(), 0);
+        let mut expected = vec![0x09];
+        expected.extend(actor().to_le_bytes());
+        expected.extend([0x10, 15, 0x19]);
+        expected.extend(101u64.to_le_bytes());
+        expected.extend([0x30, 0, 0x38, 16, 0x48, 0, 0x60, 0]);
+        assert_eq!(req.encode_to_vec(), expected);
+        let reply = |emsg, result| Packet {
+            emsg, header: CMsgProtoBufHeader { eresult: result, ..Default::default() },
+            body: page(0, 0, vec![]).encode_to_vec(),
+        };
+        assert!(decode_reply::<WirePage>(reply(emsg::SERVICE_METHOD_RESPONSE, Some(eresult::OK))).is_ok());
+        assert!(matches!(decode_reply::<WirePage>(reply(emsg::SERVICE_METHOD_RESPONSE, None)), Err(Failure::Unverified)));
+        assert!(matches!(decode_reply::<WirePage>(reply(emsg::SERVICE_METHOD_RESPONSE, Some(eresult::ACCESS_DENIED))), Err(Failure::Unavailable)));
+        assert!(matches!(decode_reply::<WirePage>(reply(emsg::SERVICE_METHOD, Some(eresult::OK))), Err(Failure::Unverified)));
+    }
+
+    #[test]
+    fn w52_friend_thread_confirmed_zero_is_not_filtered_or_unknown() {
+        let exact = target();
+        assert!(checked_page(&exact, None, page(0, 0, vec![])).unwrap().confirmed_empty);
+        let stripped = checked_page(&exact, None, page(0, 3, vec![
+            WireComment { hidden: Some(true), ..row(1) },
+            WireComment { hidden_by_user: Some(true), ..row(2) },
+            WireComment { deleted: Some(true), ..row(3) },
+        ])).unwrap();
+        assert!(stripped.comments.is_empty());
+        assert!(!stripped.confirmed_empty);
+        for body in [
+            WirePage { total: None, ..page(0, 0, vec![]) },
+            WirePage { feature: Some(102), ..page(0, 0, vec![]) },
+            WirePage { feature2: Some(5), ..page(0, 0, vec![]) },
+            WirePage { thread_id: None, ..page(0, 0, vec![]) },
+            WirePage { kind: Some(10), ..page(0, 0, vec![]) },
+            WirePage { actor: Some(viewer()), ..page(0, 0, vec![]) },
+            page(0, 1, vec![]),
+            page(0, 2, vec![row(1), row(1)]),
+        ] {
+            assert!(matches!(checked_page(&exact, None, body), Err(Failure::Unverified)));
+        }
+    }
+
+    #[test]
+    fn w52_friend_thread_older_page_uses_raw_overlap_and_rejects_changed_thread() {
+        let exact = target();
+        let first = checked_page(&exact, None, page(0, 18, (1..=16).map(|id| {
+            WireComment { hidden: (id == 16).then_some(true), ..row(id) }
+        }).collect())).unwrap();
+        assert_eq!(first.comments.len(), 15);
+        let next = first.next.unwrap();
+        assert_eq!((next.start, next.overlap), (15, 16));
+        let later = checked_page(&exact, Some(&next), page(15, 18, vec![row(16), row(17), row(18)])).unwrap();
+        assert_eq!(later.comments.iter().map(|row| row.id).collect::<Vec<_>>(), vec![17, 18]);
+        assert!(later.next.is_none());
+        for changed in [
+            page(15, 18, vec![row(99), row(17), row(18)]),
+            page(15, 19, vec![row(16), row(17), row(18), row(19)]),
+            WirePage { thread_id: Some(56), ..page(15, 18, vec![row(16), row(17), row(18)]) },
+        ] {
+            assert!(matches!(checked_page(&exact, Some(&next), changed), Err(Failure::PageChanged)));
+        }
+    }
+
+    #[tokio::test]
+    async fn w52_friend_thread_scope_cuts_dispatch_and_late_body() {
+        let exact = target();
+        let live = Cell::new(false);
+        let calls = Cell::new((0, 0));
+        let status_rpc = |_: CPlayerGetPostedStatusRequest| {
+            calls.set((calls.get().0 + 1, calls.get().1)); ready(Ok(status()))
+        };
+        let thread_rpc = |_: GetThread| {
+            calls.set((calls.get().0, calls.get().1 + 1));
+            live.set(false); ready(Ok(page(0, 1, vec![row(1)])))
+        };
+        assert!(matches!(read_scoped(&exact, None, || live.get(), &status_rpc, &thread_rpc).await, Err(Failure::Retired)));
+        assert_eq!(calls.get(), (0, 0));
+
+        live.set(true);
+        let expires = |_: CPlayerGetPostedStatusRequest| {
+            calls.set((calls.get().0 + 1, calls.get().1));
+            live.set(false);
+            ready(Ok(status()))
+        };
+        assert!(matches!(read_scoped(&exact, None, || live.get(), expires, &thread_rpc).await, Err(Failure::Retired)));
+        assert_eq!(calls.get(), (1, 0));
+        live.set(true);
+        assert!(matches!(read_scoped(&exact, None, || live.get(), &status_rpc, &thread_rpc).await, Err(Failure::Retired)));
+        assert_eq!(calls.get(), (2, 1));
+    }
+
+    #[tokio::test]
+    async fn w52_friend_thread_revoked_post_or_wrong_cursor_sends_no_thread() {
+        let exact = target();
+        let count = Cell::new(0);
+        let thread = |_: GetThread| { count.set(count.get() + 1); ready(Ok(page(0, 0, vec![]))) };
+        let deleted = |_: CPlayerGetPostedStatusRequest| ready(Ok(CPlayerGetPostedStatusResponse { deleted: Some(true), ..status() }));
+        assert!(matches!(read_scoped(&exact, None, || true, deleted, &thread).await, Err(Failure::Unavailable)));
+        let wrong_post = |_: CPlayerGetPostedStatusRequest| ready(Ok(CPlayerGetPostedStatusResponse { postid: Some(102), ..status() }));
+        assert!(matches!(read_scoped(&exact, None, || true, wrong_post, &thread).await, Err(Failure::Unverified)));
+        let mut other = exact.clone();
+        other.view.reader_visit += 1;
+        let cursor = FriendThreadCursor { owner: other, thread_id: 55, start: 15, total: 18, overlap: 16 };
+        let precluded = |_: CPlayerGetPostedStatusRequest| -> std::future::Ready<Result<CPlayerGetPostedStatusResponse, Failure>> {
+            panic!("retired cursor must not send a status request")
+        };
+        assert!(matches!(read_scoped(&exact, Some(&cursor), || true, precluded, &thread).await, Err(Failure::PageChanged)));
+        assert_eq!(count.get(), 0);
+    }
+
+    #[test]
+    fn w52_friend_thread_receipt_disallows_reopen_and_old_attempt() {
+        let exact = target();
+        let receipt = || FriendThreadReceipt {
+            owner: exact.clone(), attempt: 7,
+            result: checked_page(&exact, None, page(0, 1, vec![row(1)])),
+        };
+        let mut other = exact.clone();
+        other.view.reader_visit += 1;
+        assert!(receipt().into_current(Some((&other, 7))).is_none());
+        assert!(receipt().into_current(Some((&exact, 8))).is_none());
+        other = exact.clone();
+        other.view.login_generation += 1;
+        assert!(receipt().into_current(Some((&other, 7))).is_none());
+        other = exact.clone();
+        other.view.access_generation += 1;
+        assert!(receipt().into_current(Some((&other, 7))).is_none());
+        assert_eq!(receipt().into_current(Some((&exact, 7))).unwrap().unwrap().comments[0].id, 1);
+    }
+}

@@ -8,6 +8,12 @@
 use crate::market::Web;
 pub use parse::{parse_activity, parse_explore};
 
+mod comment_thread;
+pub use comment_thread::{
+    FriendStatusThread, FriendThreadComment, FriendThreadCursor, FriendThreadPage,
+    FriendThreadReadError, FriendThreadReceipt, FriendThreadView, StatusThreadSource,
+    read_friend_status_thread,
+};
 mod parse;
 use model::SteamId;
 
@@ -81,6 +87,8 @@ pub struct Post {
     pub comments: u32,
     /// True when the source explicitly reported an exact count (including zero).
     pub comments_reported: bool,
+    /// Original activity status control; a candidate locator, never a grant.
+    pub status_thread_source: Option<StatusThreadSource>,
     pub views: u32,
     pub live: bool,
     /// The Workshop / screenshot id, when it's a shared file.
@@ -346,6 +354,14 @@ pub async fn activity(web: &Web, me: SteamId, start: u64, language: &str) -> Res
     url.query_pairs_mut().append_pair("l", language);
     let body = crate::market::page(web, url.as_str()).await?;
     let mut feed = parse_activity(&body)?;
+    // Retain the locator only for this authenticated activity owner.
+    if me != 0 && web.me == me && !web.session_id.is_empty() {
+        for post in &mut feed.posts {
+            if let Some(source) = &mut post.status_thread_source {
+                source.bind_feed(me, language);
+            }
+        }
+    }
     feed.next = older_cursor(start, feed.next);
     Ok(feed)
 }

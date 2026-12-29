@@ -1517,9 +1517,67 @@ pub(crate) struct GameGearMenuState {
     root_return_scroll: Scroller,
     pub(super) gap6_legend: bool,
     detail_legend: bool,
+    account_privacy: super::super::screens::account_privacy::Panel,
+    account_privacy_scope: Option<AccountPrivacyScope>,
+    account_privacy_projection: Option<(AccountPrivacyStatus, u64, bool)>,
+    account_privacy_read: Option<(AccountPrivacyScope, u64)>,
+    account_privacy_origin: Option<(u64, u64)>,
 }
 
 impl GameGearMenuState {
+    pub(crate) fn retire_account_privacy(&mut self) {
+        self.account_privacy.retire();
+        self.account_privacy_scope = None;
+        self.account_privacy_projection = None;
+        self.account_privacy_read = None;
+        self.account_privacy_origin = None;
+        self.input_guard.previous.retain(|w| w.row.key != "account_privacy");
+        self.input_guard.observed.retain(|w| w.row.key != "account_privacy");
+        if self.input_guard.tap.as_ref().is_some_and(|t| t.witness.row.key == "account_privacy") {
+            self.input_guard.tap = None;
+        }
+    }
+
+    /// Called only by the actual Gear overlay owner before painting.
+    /// No automatic Get on entering Manage; the guarded Privacy row sets
+    /// one request which this same still-visible visit may consume next.
+    pub(crate) fn sync_account_privacy(&mut self, bp: &BigPicture, ui: &Ui, f: &Frame,
+        model: &GameGearMenuModel) {
+        if self.view != GearMenuView::Manage || model.host.is_none() || model.is_soundtrack
+            || model.app_id != self.app_id || self.login_retired || !bp.is_steam_skin()
+            || bp.in_game() || !bp.active || f.app.demo || f.app.exiting
+            || bp.pin_modal_open() || bp.is_lock_screen_active() || bp.launch_dialog
+            || bp.menu.is_some() || bp.quick_access.is_some() || bp.osk_open()
+            || !ui.is_enabled() || !ui.is_visible() || ui.opacity() < 0.99
+            || !super::super::handoff::focused(ui.ctx()) || ui.ctx().will_discard() {
+            self.retire_account_privacy();
+            return;
+        }
+        let state = &f.app.state;
+        // An unavailable receipt is not a public game; it only projects a
+        // read-only reason. Actual actions require the live personal scope.
+        let origin = (bp.page_focus_epoch, bp.page_since.to_bits());
+        let scope = self.login.filter(|(owner, epoch)| *owner == state.steam_id
+            && *epoch == state.launch_epoch).map(|(owner, epoch)| AccountPrivacyScope {
+                owner, epoch, app: self.app_id,
+                visit: Id::new(("gear-account-privacy", self.visit, self.opened_at.to_bits(),
+                    origin, ui.ctx().viewport_id())),
+            }).filter(|scope| scope.current(state));
+        let frame = ui.ctx().cumulative_frame_nr();
+        self.account_privacy.enter(scope, frame);
+        self.account_privacy_scope = scope;
+        self.account_privacy_origin = scope.map(|_| origin);
+        if let Some((requested, revision)) = self.account_privacy_read.take()
+            && scope == Some(requested) && self.account_privacy.revision() == revision {
+            self.account_privacy.read(requested, &f.app.client, state);
+        }
+        let status = self.account_privacy.status(state);
+        self.account_privacy_projection = Some((status, self.account_privacy.revision(), scope.is_some()));
+        if self.account_privacy.waiting() {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+        }
+    }
+
     pub(super) fn footer_back_label(&self, language: i18n::Lang) -> &'static str {
         let fallback = if self.view == GearMenuView::Root {
             t!("Close", @lang language)
@@ -1551,6 +1609,11 @@ impl GameGearMenuState {
             root_return_scroll: Scroller::default(),
             gap6_legend: false,
             detail_legend: false,
+            account_privacy: Default::default(),
+            account_privacy_scope: None,
+            account_privacy_projection: None,
+            account_privacy_read: None,
+            account_privacy_origin: None,
         }
     }
 
@@ -1574,6 +1637,7 @@ impl GameGearMenuState {
     }
 
     fn retire_input(&mut self) {
+        self.retire_account_privacy();
         self.visit = self.visit.wrapping_add(1);
         self.input_guard = GearInputGuard::default();
         self.accepted_confirm = false;
@@ -1820,6 +1884,7 @@ pub(crate) enum GameGearAction {
     NativeStorage(GearStorageAction, GearStorageTicket),
     ToggleHidden(AppId),
     TogglePrivate(AppId),
+    OpenAccountPrivacy(AccountPrivacyScope, (u64, u64)),
     OpenControllerLayout(AppId),
     OpenUninstallConfirm(AppId),
     OpenProperties(AppId, GamePropertiesTab),
@@ -1841,6 +1906,7 @@ pub(crate) struct GearMenuRowSpec {
     local_collection_intent: Option<(u64, bool)>,
     host_intent: Option<(GearHostAction, GearHostReceipt)>,
     storage_intent: Option<(GearStorageAction, GearStorageTicket)>,
+    privacy_revision: Option<u64>,
     unavailable: bool,
 }
 
@@ -2038,7 +2104,7 @@ fn gear_row(key: &'static str, label: &str) -> GearMenuRowSpec {
     GearMenuRowSpec {
         key, label: label.to_owned(), has_submenu: false, danger: false, checked: None,
         steam_key: None, local_collection_intent: None, host_intent: None,
-        storage_intent: None, unavailable: false,
+        storage_intent: None, privacy_revision: None, unavailable: false,
     }
 }
 
@@ -2129,7 +2195,7 @@ fn gear_row_icon(key: &'static str, checked: Option<bool>) -> Option<&'static st
         "move" => Some(icons::DRIVES),
         "choose_copy" => Some(icons::COPY),
         "hide" => Some(if checked == Some(true) { icons::EYE } else { icons::EYE_SLASH }),
-        "private" => Some(icons::EYE_SLASH),
+        "private" | "account_privacy" => Some(icons::EYE_SLASH),
         "controller" => Some(icons::CONTROLLER),
         "developer" | "properties" => Some(icons::GEAR),
         "uninstall" => Some(icons::TRASH),
@@ -2148,8 +2214,8 @@ fn gear_gap_after(rows: &[GearMenuRowSpec], index: usize, view: GearMenuView) ->
     match view {
         GearMenuView::Root => matches!(next.key, "properties" | "cancel"),
         GearMenuView::Manage => matches!(next.key, "uninstall")
-            || (matches!(rows[index].key, "hide" | "private" | "uninstall")
-                && !matches!(next.key, "private" | "uninstall")),
+            || (matches!(rows[index].key, "hide" | "account_privacy" | "private" | "uninstall")
+                && !matches!(next.key, "account_privacy" | "private" | "uninstall")),
         GearMenuView::AddToCollection => rows[index].key == "back" || next.key == "manage_local_collections",
         GearMenuView::RemoveFromCollection | GearMenuView::Developer => next.key == "back",
     }
@@ -2177,7 +2243,7 @@ fn gear_manage_side_layout(
     // Do not promote an unrelated local action into the native aperture
     // when this game lacks private/install capability. Its row remains in
     // the same content and is reachable by scrolling or D-pad.
-    let core = children.iter().take_while(|row| matches!(row.key, "hide" | "private" | "uninstall")).count();
+    let core = children.iter().take_while(|row| matches!(row.key, "hide" | "account_privacy" | "private" | "uninstall")).count();
     if core == 0 { return None; }
     let core_gaps = (0..core.saturating_sub(1)).filter(|&i| gear_gap_after(children, i, GearMenuView::Manage)).count();
     let min_child_h = list.body_height(core, core_gaps);
@@ -2341,6 +2407,7 @@ fn paint_launcher_detail_gear_header_if_eligible(
 struct GearRowCache {
     model: GameGearMenuModel,
     language: i18n::Lang,
+    account_privacy: Option<(AccountPrivacyStatus, u64, bool)>,
     rows: Vec<GearMenuRowSpec>,
     gaps: Vec<bool>,
     groups: usize,
@@ -2365,17 +2432,37 @@ fn gear_header_title(
 }
 
 fn cached_gear_rows(ui: &Ui, model: &GameGearMenuModel, view: GearMenuView) -> std::sync::Arc<GearRowCache> {
+    cached_gear_rows_with_privacy(ui, model, view, None)
+}
+
+fn cached_gear_rows_with_privacy(ui: &Ui, model: &GameGearMenuModel, view: GearMenuView,
+    account_privacy: Option<(AccountPrivacyStatus, u64, bool)>) -> std::sync::Arc<GearRowCache> {
     let id = Id::unique(("sp-gear-row-model-v1", view as u8));
     let language = i18n::language();
-    if let Some(hit) = ui.ctx().data(|d| d.get_temp::<std::sync::Arc<GearRowCache>>(id))
-        .filter(|item| item.language == language && &item.model == model) {
+    // Real account readback is intentionally not stored in the generic
+    // egui row cache. Only the live Gear owner may retain that readback.
+    if account_privacy.is_none()
+        && let Some(hit) = ui.ctx().data(|d| d.get_temp::<std::sync::Arc<GearRowCache>>(id))
+        .filter(|item| item.language == language && &item.model == model && item.account_privacy.is_none()) {
         return hit;
     }
-    let rows = gear_rows_for_language(model, view, language);
+    let mut rows = gear_rows_for_language(model, view, language);
+    if let Some((status, revision, allowed)) = account_privacy.filter(|_| view == GearMenuView::Manage
+        && model.host.is_some() && !model.is_soundtrack) {
+        // Keep the existing Local-only private row and its identity. The new
+        // account row is a separate read/inspect route, never local mutation.
+        let mut row = gear_row("account_privacy", &format!("{}: {}",
+            t!("Steam game privacy", @lang language), status.label_for_lang(language)));
+        row.privacy_revision = Some(revision);
+        row.unavailable = !allowed || matches!(status, AccountPrivacyStatus::Loading | AccountPrivacyStatus::Applying);
+        row.has_submenu = allowed && matches!(status, AccountPrivacyStatus::Ready { .. });
+        let index = rows.iter().position(|r|r.key=="hide").map_or(0, |i| i + 1);
+        rows.insert(index, row);
+    }
     let gaps: Vec<_> = (0..rows.len()).map(|i| gear_gap_after(&rows, i, view)).collect();
     let groups = gaps.iter().filter(|g| **g).count();
-    let entry = std::sync::Arc::new(GearRowCache { model: model.clone(), language, rows, gaps, groups });
-    ui.ctx().data_mut(|d| d.insert_temp(id, entry.clone()));
+    let entry = std::sync::Arc::new(GearRowCache { model: model.clone(), language, account_privacy, rows, gaps, groups });
+    if account_privacy.is_none() { ui.ctx().data_mut(|d| d.insert_temp(id, entry.clone())); }
     entry
 }
 
@@ -2447,7 +2534,7 @@ pub(crate) fn draw_gear_menu(
     }
     let input_retired = state.submenu_back_frame == Some(frame);
     let view = state.view;
-    let current = cached_gear_rows(ui, model, view);
+    let current = cached_gear_rows_with_privacy(ui, model, view, state.account_privacy_projection);
     let rows = current.rows.as_slice();
     use super::modals::{FlatContextList, paint_flat_context_caption, paint_flat_context_gap};
     let mut list = FlatContextList::new(bounds, s);
@@ -2716,7 +2803,9 @@ pub(crate) fn draw_gear_menu(
                 Id::unique("aurora_nav_sound_policy"))) {
             super::super::nav_sound::play_with_policy(super::super::nav_sound::Cue::Confirm, policy);
         }
-        record_qa_focus_label(id, rect, body_clip, hit.focused, &row.label);
+        // Do not export current account privacy values in focus diagnostics.
+        record_qa_focus_label(id, rect, body_clip, hit.focused,
+            if row.key == "account_privacy" { t!("Steam game privacy") } else { &row.label });
         if hit.focused {
             state.focus.hide_ring();
         }
@@ -2915,6 +3004,24 @@ pub(crate) fn draw_gear_menu(
                 "private" => {
                     emitted_action = Some(GameGearAction::TogglePrivate(model.app_id));
                     close_menu = true;
+                }
+                "account_privacy" => {
+                    if let Some(scope) = state.account_privacy_scope
+                        && let Some((status, revision, true)) = state.account_privacy_projection
+                        && row.privacy_revision == Some(revision)
+                    {
+                        if matches!(status, AccountPrivacyStatus::Ready { .. }) {
+                            if let Some(origin) = state.account_privacy_origin {
+                                emitted_action = Some(GameGearAction::OpenAccountPrivacy(scope, origin));
+                                close_menu = true;
+                            }
+                        } else if !matches!(status, AccountPrivacyStatus::Loading | AccountPrivacyStatus::Applying) {
+                            // Only the same guarded row's accepted input can
+                            // start a fresh Get on the next actual owner frame.
+                            state.account_privacy_read = Some((scope, revision));
+                            ui.ctx().request_repaint();
+                        }
+                    }
                 }
                 "device_preferences" if !model.is_soundtrack && model.can_open_controller => {
                     let ctx = ui.ctx();
@@ -6693,6 +6800,137 @@ fn property_view_clear(bp: &BigPicture, ui: &Ui, id: AppId, inline_confirm: bool
         && !bp.launch_dialog && !bp.osk_open() && !inline_confirm && bp.manage.launch.is_none()
 }
 
+// Account privacy is a separate user-authorized route, never a local library flag.
+use super::super::screens::account_privacy::{Scope as AccountPrivacyScope, Status as AccountPrivacyStatus};
+
+fn account_privacy_scope(bp: &BigPicture, ui: &Ui, f: &Frame, id: AppId) -> Option<AccountPrivacyScope> {
+    let foreign_confirm = bp.manage.confirm_uninstall || bp.manage.cleanup_plan.is_some()
+        || bp.manage.beta_preview.is_some() || bp.manage.dlc_plan.is_some();
+    if !bp.active || !bp.is_steam_skin() || bp.in_game() || f.app.demo || f.app.exiting
+        || bp.manage.property_tab != GamePropertiesTab::Privacy || bp.pin_modal_open()
+        || bp.is_lock_screen_active() || bp.cloud_conflict.is_open() || bp.activate_product.is_open()
+        || !ui.is_visible() || ui.opacity() < 0.99 || ui.ctx().will_discard()
+        || !property_view_clear(bp, ui, id, foreign_confirm) {
+        return None;
+    }
+    let state = &f.app.state;
+    let owner = identity::viewer(state)?;
+    let scope = AccountPrivacyScope { owner, epoch: state.launch_epoch, app: id,
+        visit: property_preference_key(bp, ui, id, Some(owner), state, foreign_confirm)? };
+    scope.current(state).then_some(scope)
+}
+
+fn account_privacy_text(ui: &Ui, area: Rect, clip: Rect, text: &str, s: f32) -> f32 {
+    let pad = (12.0 * s).min(area.width() * 0.08);
+    let p = ui.painter().with_clip_rect(clip.intersect(ui.clip_rect()));
+    let galley = p.layout(text.to_owned(), w::font(16.0 * s), SpPalette::FIELD_LABEL,
+        (area.width() - 2.0 * pad).max(1.0));
+    let h = (galley.size().y + 2.0 * pad).max(44.0 * s);
+    let rect = Rect::from_min_size(area.min, vec2(area.width(), h));
+    p.rect_filled(rect, primitives::corner_radius(2.0 * s), SpPalette::GREYNEUTRAL_6);
+    p.galley(rect.min + vec2(pad, pad), galley, SpPalette::FIELD_LABEL);
+    h + 6.0 * s
+}
+
+fn account_privacy_action(ui: &mut Ui, focus: &mut Focus, row: Id, area: Rect, clip: Rect,
+    key: Option<Id>, label: &str, card: bool, s: f32) -> bool {
+    // Same complete visible-row gesture as other Properties actions. Paint
+    // the actual localized action, but keep its account-state-dependent text
+    // out of generic QA focus exports.
+    guarded_complete_property_row(ui, focus, row, area, clip, key, |ui, focus| {
+        let hit = focus.item(ui, row, area, clip, Place::Page);
+        record_qa_focus_label(row, area, clip, hit.focused, t!("Steam game privacy"));
+        if hit.focused { focus.hide_ring(); }
+        if let Some(response) = hit.response { response.on_hover_cursor(egui::CursorIcon::PointingHand); }
+        paint_properties_action_face(ui, area, clip, label, None, label, false, hit.focused, true, card, s);
+        hit.activated
+    })
+}
+
+fn paint_account_game_privacy(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId,
+    area: Rect, clip: Rect, s: f32, card: bool, scope: Option<AccountPrivacyScope>) -> f32 {
+    let frame = ui.ctx().cumulative_frame_nr();
+    let status = bp.manage.account_privacy.status(&f.app.state);
+    let revision = bp.manage.account_privacy.revision();
+    let key = scope.map(|scope| Id::new((scope, revision, status)));
+    let row_h = paint::row_height(SpMetrics::FIELD_ROW_HEIGHT, s).max(56.0 * s);
+    let gap = if card { 6.0 * s } else { 2.0 * s };
+    let row_at = |y| Rect::from_min_size(pos2(area.left(), y), vec2(area.width(), row_h));
+    let text_at = |y| Rect::from_min_size(pos2(area.left(), y), vec2(area.width(), 1.0));
+    let mut y = area.top();
+    let title = t!("Steam game privacy");
+    let heading = format!("{title}: {}", if scope.is_none() && !f.app.state.online() {
+        t!("Offline")
+    } else { status.label() });
+    y += account_privacy_text(ui, text_at(y), clip, &heading, s);
+    let action_id = Id::unique(("bp-steam-game-privacy", id));
+    let refresh_id = Id::unique(("bp-steam-game-privacy-refresh", id));
+    if let Some((desired, dlc, opener)) = bp.manage.account_privacy.review_details() {
+        let desired_label = if desired { t!("Mark as private") } else { t!("Unmark as private") };
+        let details = format!("{desired_label}\n{}\n{}: {dlc}",
+            t!("This changes the game and its owned DLC on your Steam account. Local Aurora privacy is unchanged."),
+            t!("Owned DLC"));
+        y += account_privacy_text(ui, text_at(y), clip, &details, s);
+        let cancel_id = Id::unique(("bp-steam-game-privacy-cancel", id));
+        let confirm_id = Id::unique(("bp-steam-game-privacy-confirm", id));
+        let cancel = account_privacy_action(ui, &mut bp.focus, cancel_id, row_at(y), clip,
+            key.map(|k| k.with("cancel")), t!("Cancel"), card, s);
+        y += row_h + gap;
+        let confirm = account_privacy_action(ui, &mut bp.focus, confirm_id, row_at(y), clip,
+            key.map(|k| k.with("confirm")), t!("Confirm"), card, s);
+        y += row_h + gap;
+        if cancel {
+            bp.manage.account_privacy.cancel_review();
+            bp.focus.take_press(); bp.focus.pause_frame();
+            bp.focus.current = Some(opener); bp.focus.by_pointer = false; bp.focus.moved = true;
+            bp.preferred = Some(opener);
+            ui.ctx().request_repaint();
+        } else if confirm {
+            let live = account_privacy_scope(bp, ui, f, id);
+            bp.manage.account_privacy.confirm(live, &f.app.state, &f.app.client, frame, revision);
+            bp.focus.take_press(); bp.focus.pause_frame();
+            bp.focus.current = Some(refresh_id); bp.focus.by_pointer = false; bp.focus.moved = true;
+            bp.preferred = Some(refresh_id);
+            ui.ctx().request_repaint();
+        }
+    } else if let (Some(scope), AccountPrivacyStatus::Ready { private, dlc, mixed }) = (scope, status) {
+        let count = format!("{}: {dlc}{}", t!("Owned DLC"),
+            if mixed { format!("\n{}", t!("Owned DLC privacy differs from the game.")) } else { String::new() });
+        y += account_privacy_text(ui, text_at(y), clip, &count, s);
+        let label = if private { t!("Unmark as private") } else { t!("Mark as private") };
+        let change = account_privacy_action(ui, &mut bp.focus, action_id, row_at(y), clip,
+            key.map(|k| k.with("review")), label, card, s);
+        y += row_h + gap;
+        let refresh = account_privacy_action(ui, &mut bp.focus, refresh_id, row_at(y), clip,
+            key.map(|k| k.with("refresh")), t!("Refresh"), card, s);
+        y += row_h + gap;
+        if change && account_privacy_scope(bp, ui, f, id) == Some(scope)
+            && bp.manage.account_privacy.begin_review(scope, &f.app.state, frame, action_id, !private) {
+            let cancel = Id::unique(("bp-steam-game-privacy-cancel", id));
+            bp.focus.take_press(); bp.focus.pause_frame();
+            bp.focus.current = Some(cancel); bp.focus.by_pointer = false; bp.focus.moved = true;
+            bp.preferred = Some(cancel);
+            ui.ctx().request_repaint();
+        } else if refresh && account_privacy_scope(bp, ui, f, id) == Some(scope) {
+            bp.manage.account_privacy.read(scope, &f.app.client, &f.app.state);
+        }
+    } else if let Some(scope) = scope.filter(|_| !bp.manage.account_privacy.waiting()) {
+        let refresh = account_privacy_action(ui, &mut bp.focus, refresh_id, row_at(y), clip,
+            key.map(|k| k.with("refresh")), t!("Refresh"), card, s);
+        y += row_h + gap;
+        if refresh && account_privacy_scope(bp, ui, f, id) == Some(scope) {
+            bp.manage.account_privacy.read(scope, &f.app.client, &f.app.state);
+        }
+    } else if scope.is_none() {
+        y += account_privacy_text(ui, text_at(y), clip,
+            t!("Steam game privacy requires current personal ownership and an online authorized session."), s);
+    }
+    if bp.manage.account_privacy.waiting() {
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+    }
+    y - area.top()
+}
+
 /// Strictly read-only Soundtrack Properties surface (ZERO Play/Install/Verify/Move/Compat/Controller/Uninstall).
 #[allow(clippy::too_many_arguments)]
 fn paint_soundtrack_readonly_properties(
@@ -7513,6 +7751,9 @@ pub(crate) fn draw_properties(
         let row = visible_verify_focus(ui, &bp.focus, id, clip, busy, activated, same_page && !bp.in_game());
         observe_verify_focus(ui.ctx(), row);
     }
+    if !drawn.account_privacy || !same_page {
+        bp.manage.account_privacy.enter(None, ui.ctx().cumulative_frame_nr());
+    }
     if !drawn.performance || !same_page {
         retire_property_performance(ui.ctx());
     }
@@ -7538,6 +7779,7 @@ struct PropertiesDrawn {
     language: bool,
     dropdown: bool,
     feedback: bool,
+    account_privacy: bool,
 }
 
 fn draw_properties_inner(
@@ -7657,6 +7899,18 @@ fn draw_properties_inner(
     }
     let controller_handoff =
         restore_properties_destination(ui.ctx(), bp, f.app.state.steam_id, id, fresh_visit);
+    let privacy_handoff = bp.manage.account_privacy_destination.take().is_some_and(|destination| {
+        destination == (f.app.state.steam_id, f.app.state.launch_epoch, id,
+            bp.page_since.to_bits(), bp.page_focus_epoch) && bp.page() == Page::GameManage(id)
+            && !f.app.demo && !f.app.exiting && bp.is_steam_skin() && !bp.in_game()
+            && !bp.is_lock_screen_active() && f.app.state.has_current_catalog_license(id)
+    });
+    if privacy_handoff {
+        bp.manage.property_tab = GamePropertiesTab::Privacy;
+        bp.focus.take_press();
+        bp.focus.pause_frame();
+        bp.focus.current = Some(GamePropertiesTab::Privacy.id());
+    }
     let family_scope = family_panel_scope(bp, &f.app.state, id);
     let family_handoff = take_family_review(ui.ctx(), bp, family_scope.as_ref());
     if family_handoff {
@@ -7851,8 +8105,14 @@ fn draw_properties_inner(
     ui.painter()
         .rect_filled(layout.content_rect, CornerRadius::ZERO, SpPalette::PROPERTIES_CONTENT_BG);
 
+    // Retire even a same-app review if its visit, owner, modal or authority
+    // is no longer the one actually painted. Its own confirmation is not a
+    // foreign modal; all existing inline confirmations still take priority.
+    let privacy_scope = account_privacy_scope(bp, ui, f, id);
+    bp.manage.account_privacy.enter(privacy_scope, ui.ctx().cumulative_frame_nr());
+    let _ = bp.manage.account_privacy.status(&f.app.state);
     // Keep the owning tab locked while a destructive inline confirmation is armed.
-    let has_inline_confirm = bp.manage.confirm_uninstall
+    let has_inline_confirm = bp.manage.account_privacy.reviewing() || bp.manage.confirm_uninstall
         || bp.manage.cleanup_plan.is_some()
         || bp.manage.beta_preview.is_some()
         || bp.manage.dlc_plan.is_some();
@@ -10402,6 +10662,24 @@ fn draw_properties_inner(
             }
         }
         GamePropertiesTab::Privacy => {
+            // An explicit account review is the sole content of this visit
+            // until Cancel or Confirm. It cannot fall through to local hide,
+            // profile privacy, or any other action.
+            let privacy_scope = account_privacy_scope(bp, ui, f, id);
+            drawn.account_privacy = privacy_scope.is_some();
+            bp.manage.account_privacy.enter(privacy_scope, frame);
+            if privacy_handoff && let Some(scope) = privacy_scope {
+                // The accepted Gear Privacy click explicitly asked to open
+                // this exact new visit; obtain a new Get, never carry its old
+                // readback/confirmation across closing the drawer.
+                bp.manage.account_privacy.read(scope, &f.app.client, &f.app.state);
+            }
+            let reviewing = bp.manage.account_privacy.reviewing();
+            if reviewing {
+                y += paint_account_game_privacy(bp, ui, f, id,
+                    Rect::from_min_size(pos2(left, y), vec2(width, 1.0)), clip,
+                    s, odin_body, privacy_scope);
+            } else {
             if !odin_body {
                 let hdr = Rect::from_min_size(pos2(left, y), vec2(width, 26.0 * s));
                 primitives::sp_section_header(ui.painter(), hdr, t!("Privacy"), s);
@@ -10483,6 +10761,11 @@ fn draw_properties_inner(
                 ui.ctx().request_repaint();
             }
 
+            if steam_launcher {
+                y += paint_account_game_privacy(bp, ui, f, id,
+                    Rect::from_min_size(pos2(left, y), vec2(width, 1.0)), clip,
+                    s, odin_body, privacy_scope);
+            }
             let private = if f.app.demo || id == 0 { None } else {
                 with_library(f.app, f.actions, |lib, _| lib.game_is_private(id))
             };
@@ -10492,13 +10775,13 @@ fn draw_properties_inner(
                 let priv_act = if odin_body {
                     paint_properties_card_toggle(
                         ui, &mut bp.focus, Id::unique(("bp-game-private", id)), privacy_rect,
-                        clip, t!("Mark as private"),
+                        clip, if steam_launcher { t!("Local privacy") } else { t!("Mark as private") },
                         Some(t!("Aurora only. Steam account privacy is unchanged.")), private, s,
                     )
                 } else {
                     primitives::sp_row_toggle(
                         ui, &mut bp.focus, Id::unique(("bp-game-private", id)), privacy_rect,
-                        clip, t!("Mark as private"), Some(t!("Aurora only. Steam account privacy is unchanged.")), private, s,
+                        clip, if steam_launcher { t!("Local privacy") } else { t!("Mark as private") }, Some(t!("Aurora only. Steam account privacy is unchanged.")), private, s,
                     ).activated
                 };
                 if priv_act {
@@ -10506,9 +10789,9 @@ fn draw_properties_inner(
                     bp.library_cache_rev = bp.library_cache_rev.wrapping_add(1);
                 }
             } else if odin_body {
-                paint_properties_card_info(ui, privacy_rect, clip, t!("Mark as private"), t!("Unavailable"), s);
+                paint_properties_card_info(ui, privacy_rect, clip, if steam_launcher { t!("Local privacy") } else { t!("Mark as private") }, t!("Unavailable"), s);
             } else {
-                primitives::sp_row_info(ui.painter(), privacy_rect, t!("Mark as private"), t!("Unavailable"), s);
+                primitives::sp_row_info(ui.painter(), privacy_rect, if steam_launcher { t!("Local privacy") } else { t!("Mark as private") }, t!("Unavailable"), s);
             }
             y += priv_h + if odin_body { card_gap } else { 0.0 };
 
@@ -10553,6 +10836,7 @@ fn draw_properties_inner(
                     s,
                 );
                 y += row_h;
+            }
             }
         }
 
@@ -15293,6 +15577,79 @@ mod tests {
         assert!(manage.take_accepted_confirm(), "one actual submenu entry receipt");
         assert!(!manage.take_accepted_confirm());
         assert_eq!(render(&mut manage, false), (None, false));
+    }
+
+    #[test]
+    fn w52_account_privacy_gear_has_separate_uncached_readback_and_local_flag() {
+        let mut model = sample_game_gear_model(false, true);
+        model.host = Some(GearHostModel {
+            state: GearHostState::Installed, primary: None, show_primary: false, can_uninstall: true,
+            receipt: GearHostReceipt { key: Id::new("privacy-fixture"),
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                volume: None },
+        });
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let view = GearMenuView::Manage;
+            let local = cached_gear_rows(ui, &model, view);
+            let private = local.rows.iter().find(|row| row.key == "private").unwrap().clone();
+            let read = cached_gear_rows_with_privacy(ui, &model, view,
+                Some((AccountPrivacyStatus::Ready { private: true, dlc: 2, mixed: true }, 7, true)));
+            let account = read.rows.iter().find(|row| row.key == "account_privacy").unwrap();
+            assert_eq!(account.privacy_revision, Some(7));
+            assert!(account.has_submenu && !account.unavailable);
+            assert!(account.checked.is_none()); // never borrow local toggle badge
+            assert_eq!(read.rows.iter().find(|row| row.key == "private"), Some(&private));
+            assert_eq!(private.checked, Some(false));
+            let expired = cached_gear_rows_with_privacy(ui, &model, view,
+                Some((AccountPrivacyStatus::Unavailable, 8, false)));
+            assert!(expired.rows.iter().find(|row| row.key == "account_privacy").unwrap().unavailable);
+            let cached = cached_gear_rows(ui, &model, view);
+            assert!(std::sync::Arc::ptr_eq(&local, &cached));
+            assert!(cached.rows.iter().all(|row| row.key != "account_privacy"));
+        }).textures_delta.clear();
+    }
+
+    #[test]
+    fn w52_account_privacy_gear_ready_route_needs_same_visible_accepted_edge_and_retires() {
+        let mut model = sample_game_gear_model(false, false);
+        model.host = Some(GearHostModel {
+            state: GearHostState::Unavailable, primary: None, show_primary: false, can_uninstall: false,
+            receipt: GearHostReceipt { key: Id::new("privacy-visible-fixture"),
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                volume: None },
+        });
+        let scope = AccountPrivacyScope { owner: model.steam_account, epoch: 1, app: model.app_id, visit: Id::new("fixture-visit") };
+        let origin = (23, 45);
+        let mut state = w29_gear_fixture(&model, GearMenuView::Manage, "account_privacy");
+        state.account_privacy_scope = Some(scope);
+        state.account_privacy_origin = Some(origin);
+        let status = AccountPrivacyStatus::Ready { private: false, dlc: 1, mixed: false };
+        state.account_privacy_projection = Some((status, 3, true));
+        let ctx = egui::Context::default();
+        paint::set_reduced_motion_ctx(&ctx, true);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let mut now = 1.0;
+        let mut render = |state: &mut GameGearMenuState, confirm: bool| {
+            now += 0.1;
+            if confirm { assert!(!state.handle_press(Press::A, now)); }
+            let mut result = (None, false);
+            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(now), ..Default::default() }, |ui| {
+                result = draw_gear_menu(state, ui, screen, 1.0, now, 0.0, &model);
+            }).textures_delta.clear();
+            result
+        };
+        assert_eq!(render(&mut state, true), (None, false)); // no opening-frame action
+        assert_eq!(render(&mut state, false), (None, false));
+        state.account_privacy_projection = Some((status, 4, true)); // same label, replacement proof
+        assert_eq!(render(&mut state, true), (None, false));
+        assert_eq!(render(&mut state, false), (None, false));
+        assert_eq!(render(&mut state, true), (Some(GameGearAction::OpenAccountPrivacy(scope, origin)), true));
+        state.observe_login(model.steam_account, 2);
+        assert!(state.account_privacy_scope.is_none());
+        assert!(state.account_privacy_projection.is_none());
+        assert!(state.account_privacy_read.is_none());
     }
 
     #[test]
