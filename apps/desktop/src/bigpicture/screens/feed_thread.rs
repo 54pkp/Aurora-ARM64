@@ -77,11 +77,13 @@ struct Reader {
 
 type Stored = Arc<Mutex<Reader>>;
 
-fn key(ctx: &Context) -> Id { Id::new(("native-home-status-reader", ctx.viewport_id())) }
+// Context::viewport_id takes the context lock; never call it from data/data_mut.
+fn key(viewport: egui::ViewportId) -> Id { Id::new(("native-home-status-reader", viewport)) }
 
 pub(super) fn retire_elsewhere(bp: &BigPicture, ctx: &Context) {
     if ctx.current_pass_index() == 0 && !ctx.will_discard() && Origin::of_page(bp).is_none() {
-        ctx.data_mut(|data| data.remove::<Stored>(key(ctx)));
+        let key = key(ctx.viewport_id());
+        ctx.data_mut(|data| data.remove::<Stored>(key));
     }
 }
 
@@ -108,7 +110,8 @@ pub(super) fn open(
     let Some(origin) = Origin::of_page(bp).filter(|p| p.owner == owner && p.event == event
         && p.object == object && p.launch == launch && p.login == login && p.language == language)
     else { return; };
-    ui.ctx().data_mut(|d| d.insert_temp(key(ui.ctx()), Arc::new(Mutex::new(Reader {
+    let key = key(ui.ctx().viewport_id());
+    ui.ctx().data_mut(|d| d.insert_temp(key, Arc::new(Mutex::new(Reader {
         origin, visit, stage: Stage::Initial, rows: Vec::new(), cursor: None, pending: None,
         access: None, revision: 0,
     }))));
@@ -189,8 +192,10 @@ pub(super) fn page(
         && bp.menu.is_none() && bp.quick_access.is_none() && !bp.launch_dialog
         && !super::super::reader_frame_marked(ui.ctx(), "covered")
         && super::super::handoff::focused(ui.ctx());
-    let saved = ui.ctx().data(|d| d.get_temp::<Stored>(key(ui.ctx())));
-    let screen = Id::new(("native-status-thread", event, origin.reader_epoch, ui.ctx().viewport_id()));
+    let viewport = ui.ctx().viewport_id();
+    let key = key(viewport);
+    let saved = ui.ctx().data(|d| d.get_temp::<Stored>(key));
+    let screen = Id::new(("native-status-thread", event, origin.reader_epoch, viewport));
     let Some(saved) = saved else {
         return status_thread::draw(bp, ui, f, top, screen, 0, Stage::Unavailable, &[], false, false).0;
     };
@@ -205,7 +210,7 @@ pub(super) fn page(
         if real_pass {
             origin.back_witness(ui.ctx(), false);
             bp.focus.take_press();
-            ui.ctx().data_mut(|d| d.remove::<Stored>(key(ui.ctx())));
+            ui.ctx().data_mut(|d| d.remove::<Stored>(key));
         }
         return status_thread::draw(bp, ui, f, top, screen, 0, Stage::Unavailable, &[], false, false).0;
     }
@@ -245,6 +250,68 @@ mod tests {
 
     fn comment(id: u64) -> FriendThreadComment {
         FriendThreadComment { id, author: 1, timestamp: 1, text: "fixture".into() }
+    }
+
+    #[test]
+    fn w52_home_status_empty_root_retire_completes_first_and_continuous_frames() {
+        // This is the actual pre-Home retirement path. Bound the harness wait
+        // so a regression to recursively locking Context cannot hang the suite.
+        let (done, completed) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let ctx = Context::default();
+            let bp = BigPicture::default();
+            assert!(Origin::of_page(&bp).is_none());
+            let mut frames = 0;
+            for _ in 0..4 {
+                ctx.run_ui(egui::RawInput::default(), |ui| {
+                    let ctx = ui.ctx();
+                    assert_eq!(ctx.viewport_id(), egui::ViewportId::ROOT);
+                    if ctx.current_pass_index() == 0 {
+                        assert!(!ctx.will_discard());
+                        assert!(ctx.data(|data| data.get_temp::<Stored>(
+                            key(egui::ViewportId::ROOT))).is_none());
+                        retire_elsewhere(&bp, ctx);
+                        assert!(ctx.data(|data| data.get_temp::<Stored>(
+                            key(egui::ViewportId::ROOT))).is_none());
+                        frames += 1;
+                    }
+                }).textures_delta.clear();
+            }
+            done.send(frames).unwrap();
+        });
+        assert_eq!(completed.recv_timeout(Duration::from_secs(15))
+            .expect("empty ROOT retirement must finish without recursively locking Context"), 4);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn w52_home_status_reader_key_isolates_actual_viewports() {
+        let ctx = Context::default();
+        let root = egui::ViewportId::ROOT;
+        let secondary = egui::ViewportId::from_hash_of("w52-home-status-reader-secondary");
+        let root_key = key(root);
+        let secondary_key = key(secondary);
+        assert_eq!(root_key, Id::new(("native-home-status-reader", root)));
+        assert_ne!(root_key, secondary_key);
+        // Test the storage namespace with anonymous markers, not a fabricated
+        // authorized Reader. Each actual viewport resolves its own key.
+        for (viewport, marker) in [(root, 1u32), (secondary, 2u32)] {
+            let mut raw = egui::RawInput { viewport_id: viewport, ..Default::default() };
+            if viewport != root {
+                raw.viewports.insert(viewport, egui::ViewportInfo {
+                    parent: Some(root), ..Default::default()
+                });
+            }
+            ctx.run_ui(raw, |ui| {
+                let actual = ui.ctx().viewport_id();
+                assert_eq!(actual, viewport);
+                let key = key(actual);
+                ui.ctx().data_mut(|data| data.insert_temp(key, marker));
+                assert_eq!(ui.ctx().data(|data| data.get_temp::<u32>(key)), Some(marker));
+            }).textures_delta.clear();
+        }
+        assert_eq!(ctx.data(|data| data.get_temp::<u32>(root_key)), Some(1));
+        assert_eq!(ctx.data(|data| data.get_temp::<u32>(secondary_key)), Some(2));
     }
 
     #[test]
