@@ -38,28 +38,40 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
+      arm_regression_preview: ${{ steps.arm_regression_preview.outputs.enabled }}
       candidate: ${{ steps.candidate.outputs.eligible }}
       hit: ${{ steps.lookup.outputs.cache-hit }}
       cache-key: ${{ steps.key.outputs.value }}
       linux-x64-hit: ${{ steps.lookup_linux_x64.outputs.cache-hit }}
       linux-x64-key: ${{ steps.key.outputs.linux_x64_value }}
     steps:
-      - uses: actions/checkout@v7
+      # startsWith is only a prefilter: Git branch refs are case-sensitive.
+      - id: arm_regression_preview
+        if: github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/qa/aurora-arm-tests-')
+        shell: bash
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF" == refs/heads/qa/aurora-arm-tests-* ]]; then
+            printf 'enabled=true\n' >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.arm_regression_preview.outputs.enabled != 'true'
+        uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Identify full-check integration dispatch
         id: candidate
-        if: github.event_name == 'workflow_dispatch'
+        if: steps.arm_regression_preview.outputs.enabled != 'true' && github.event_name == 'workflow_dispatch'
         env:
           SOURCE_INPUTS: ${{ toJSON(github.event.inputs) }}
         run: python3 -I -B tools/odin3_ci_reuse.py eligible
       - id: key
+        if: steps.arm_regression_preview.outputs.enabled != 'true'
         name: Compute odin-standalone guest cache keys
         run: |
           hash="${{ hashFiles('crates/steamclient/**', 'crates/vdf/**', 'Cargo.toml', 'Cargo.lock', 'tools/odin3_client.py') }}"
           echo "value=odin3-guest-dlls-v1-${hash}" >> "$GITHUB_OUTPUT"
           echo "linux_x64_value=odin3-linux-x64-so-v1-${hash}" >> "$GITHUB_OUTPUT"
       - id: lookup
+        if: steps.arm_regression_preview.outputs.enabled != 'true'
         name: Look up cached odin-standalone guest DLL pair
         uses: actions/cache/restore@v4
         with:
@@ -68,6 +80,7 @@ jobs:
           lookup-only: true
           enableCrossOsArchive: true
       - id: lookup_linux_x64
+        if: steps.arm_regression_preview.outputs.enabled != 'true'
         name: Look up cached odin-standalone Linux x86_64 steamclient.so
         uses: actions/cache/restore@v4
         with:
@@ -77,7 +90,7 @@ jobs:
 
   steamclient-guest:
     needs: [steamclient-guest-cache]
-    if: always() && !cancelled() && needs.steamclient-guest-cache.result == 'success' && (needs.steamclient-guest-cache.outputs.hit != 'true' || needs.steamclient-guest-cache.outputs.candidate == 'true')
+    if: always() && !cancelled() && needs.steamclient-guest-cache.result == 'success' && needs.steamclient-guest-cache.outputs.arm_regression_preview != 'true' && (needs.steamclient-guest-cache.outputs.hit != 'true' || needs.steamclient-guest-cache.outputs.candidate == 'true')
     runs-on: windows-latest
     timeout-minutes: 30
     env:
@@ -165,15 +178,17 @@ jobs:
 
   steamclient-linux-x64:
     needs: [steamclient-guest-cache]
-    if: always() && !cancelled() && needs.steamclient-guest-cache.result == 'success' && (needs.steamclient-guest-cache.outputs.linux-x64-hit != 'true' || needs.steamclient-guest-cache.outputs.candidate == 'true')
+    if: always() && !cancelled() && needs.steamclient-guest-cache.result == 'success' && needs.steamclient-guest-cache.outputs.arm_regression_preview != 'true' && (needs.steamclient-guest-cache.outputs.linux-x64-hit != 'true' || needs.steamclient-guest-cache.outputs.candidate == 'true')
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
       CARGO_PROFILE_RELEASE_LTO: "off"
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
       CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
+      RUSTFLAGS: "-C link-arg=-Wl,-z,nodelete"
     outputs:
       identity: ${{ steps.producer.outputs.identity }}
+      x64_components: ${{ steps.producer.outputs.x64_components }}
       qa1: ${{ steps.qa1.outputs.artifact-id }}:${{ steps.qa1.outputs.artifact-digest }}
     steps:
       - uses: actions/checkout@v7
@@ -192,8 +207,6 @@ jobs:
           cache-on-failure: true
           key: steamclient-linux-x64
       - name: Build odin-standalone Linux x86_64 steamclient.so
-        env:
-          RUSTFLAGS: "-C link-arg=-Wl,-z,nodelete"
         run: cargo build --release --locked --lib -p steamclient --no-default-features --features odin-standalone
       - name: Verify Linux x86_64 ELF headers, exports, and stage steamclient.so
         run: |
@@ -238,7 +251,7 @@ jobs:
 
   linux-arm64:
     needs: [steamclient-guest-cache, steamclient-guest, steamclient-linux-x64]
-    if: always() && !cancelled() && needs.steamclient-guest-cache.result == 'success' && (needs.steamclient-guest.result == 'success' || needs.steamclient-guest.result == 'skipped') && (needs.steamclient-linux-x64.result == 'success' || needs.steamclient-linux-x64.result == 'skipped')
+    if: always() && !cancelled() && needs.steamclient-guest-cache.result == 'success' && needs.steamclient-guest-cache.outputs.arm_regression_preview != 'true' && (needs.steamclient-guest.result == 'success' || needs.steamclient-guest.result == 'skipped') && (needs.steamclient-linux-x64.result == 'success' || needs.steamclient-linux-x64.result == 'skipped')
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     env:
@@ -659,7 +672,17 @@ jobs:
         id: producer
         if: github.event_name == 'workflow_dispatch' && startsWith(github.ref_name, 'int/aurora-')
         run: python -I -B tools/odin3_ci_reuse.py runtime linux-arm64-tests
-      - uses: Swatinem/rust-cache@v2
+      # Do not restore or save the shared Rust cache for a preview.
+      # startsWith is only a prefilter: Git branch refs are case-sensitive.
+      - id: arm_regression_preview
+        if: github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/qa/aurora-arm-tests-')
+        shell: bash
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF" == refs/heads/qa/aurora-arm-tests-* ]]; then
+            printf 'enabled=true\n' >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.arm_regression_preview.outputs.enabled != 'true'
+        uses: Swatinem/rust-cache@v2
         with:
           key: arm64-debug-tests-v2
           cache-on-failure: true
@@ -990,8 +1013,10 @@ jobs:
       CARGO_PROFILE_RELEASE_LTO: "off"
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
       CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
+      RUSTFLAGS: "-C link-arg=-Wl,-z,nodelete"
     outputs:
       identity: ${{ steps.probe.outputs.identity }}
+      x64_components: ${{ steps.probe.outputs.x64_components }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -1120,6 +1145,7 @@ jobs:
           SOURCE_PROOF: ${{ needs.promotion-source.outputs.proof }}
           CURRENT_RUNTIME: >-
             {"steamclient-guest":"${{ needs.promotion-probe-steamclient-guest.outputs.identity }}","steamclient-linux-x64":"${{ needs.promotion-probe-steamclient-linux-x64.outputs.identity }}","linux-arm64":"${{ needs.promotion-probe-linux-arm64.outputs.identity }}","linux-arm64-tests":"${{ needs.promotion-probe-linux-arm64-tests.outputs.identity }}"}
+          CURRENT_X64_COMPONENTS: ${{ needs.promotion-probe-steamclient-linux-x64.outputs.x64_components }}
         run: python3 -I -B tools/odin3_ci_reuse.py decide
 
   promotion-record:
@@ -1145,6 +1171,7 @@ jobs:
           SOURCE_INPUTS: ${{ toJSON(github.event.inputs) }}
           SOURCE_RUNTIME: >-
             {"steamclient-guest":"${{ needs.steamclient-guest.outputs.identity }}","steamclient-linux-x64":"${{ needs.steamclient-linux-x64.outputs.identity }}","linux-arm64":"${{ needs.linux-arm64.outputs.identity }}","linux-arm64-tests":"${{ needs.linux-arm64-tests.outputs.identity }}"}
+          SOURCE_X64_COMPONENTS: ${{ needs.steamclient-linux-x64.outputs.x64_components }}
           SOURCE_ARTIFACTS: >-
             {"odin3-steamclient-guest":"${{ needs.steamclient-guest.outputs.qa0 }}","odin3-steamclient-linux-x64":"${{ needs.steamclient-linux-x64.outputs.qa1 }}","Aurora-Linux-aarch64":"${{ needs.linux-arm64.outputs.qa2 }}","Odin3-Decky-Host-Check":"${{ needs.linux-arm64.outputs.qa3 }}","Odin3-Play-Scope":"${{ needs.linux-arm64.outputs.qa4 }}"}
         run: python3 -I -B tools/odin3_ci_reuse.py record

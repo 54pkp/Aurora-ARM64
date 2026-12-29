@@ -28,6 +28,21 @@ HEX = re.compile(r"[0-9a-f]{64}")
 BRANCH = re.compile(r"int/aurora-[A-Za-z0-9._-]+-w([1-9][0-9]*)-[A-Za-z0-9._-]+")
 MAX_AGE = timedelta(hours=12)
 
+# The x64 decomposition is diagnostic, never a substitute for the complete
+# runtime digest. Fixed categories prevent forwarding arbitrary input names.
+X64_ROLE = "steamclient-linux-x64"
+X64_COMPONENTS = {
+    "source": ("role", "source"),
+    "runner": ("ImageOS", "ImageVersion", "RUNNER_OS", "RUNNER_ARCH"),
+    "config": ("RUSTFLAGS", "RUSTUP_TOOLCHAIN", "CARGO_PROFILE_RELEASE_LTO",
+               "CARGO_PROFILE_RELEASE_OPT_LEVEL", "CARGO_PROFILE_RELEASE_CODEGEN_UNITS",
+               "CARGO_PROFILE_DEV_DEBUG_ASSERTIONS", "CARGO_PROFILE_TEST_DEBUG_ASSERTIONS"),
+    "rust_toolchain": ("rustc", "cargo", "rustup"),
+    "packages": ("packages",),
+    "native_tools": ("cc", "ld"),
+    "actions": ("actions",),
+}
+
 
 class Ineligible(Exception):
     """Expected fail-closed result; unchanged full workflow must run."""
@@ -156,7 +171,25 @@ def runtime(role):
         need(count, "empty action")
         resolved[use] = h.hexdigest()
     data["actions"] = resolved
-    return digest(compact(data).encode())
+    return data
+
+
+def x64_components(data):
+    # All fields in the complete digest must be classified. A future field
+    # cannot silently disappear from diagnostics; compare the raw aggregate too.
+    fields = {key for keys in X64_COMPONENTS.values() for key in keys}
+    need(data.get("role") == X64_ROLE and set(data) == fields,
+         "incomplete x64 runtime classification")
+    return {name: digest(compact({key: data[key] for key in keys}).encode())
+            for name, keys in X64_COMPONENTS.items()}
+
+
+def validate_x64_components(value):
+    need(type(value) is dict and set(value) == set(X64_COMPONENTS),
+         "missing or invalid x64 runtime component evidence")
+    for h in value.values():
+        sha256(h)
+    return value
 
 
 def local_context():
@@ -184,6 +217,7 @@ def pack(context, raw_env):
     need(set(hashes) == set(ROLES), "missing runtime")
     for h in hashes.values():
         sha256(h)
+    x64 = validate_x64_components(json.loads(e["SOURCE_X64_COMPONENTS"]))
     arts = json.loads(e["SOURCE_ARTIFACTS"])
     need(set(arts) == set(ARTIFACTS), "incomplete artifact set")
     records = {}
@@ -194,7 +228,7 @@ def pack(context, raw_env):
     need(len({x["id"] for x in records.values()}) == len(records), "duplicate artifact IDs")
     return dict(context, schema=1, run_id=ids(int(e["GITHUB_RUN_ID"])), actor_id=ids(int(e["SOURCE_ACTOR_ID"])),
                 attempt=1, event="workflow_dispatch", branch=branch, inputs={"virtual_displays": False},
-                runtime=hashes, artifacts=records)
+                runtime=hashes, runtime_x64_components=x64, artifacts=records)
 
 
 def collection(obj, key):
@@ -261,6 +295,7 @@ def verify_manifest(m, c, run, archives):
                      branch=run["head_branch"], inputs={"virtual_displays": False}).items():
         need(k in m and compact(m[k]) == compact(v), "incomplete or mismatched source identity: " + k)
     need(set(m["runtime"]) == set(ROLES) and all(sha256(h) for h in m["runtime"].values()), "invalid runtime evidence")
+    validate_x64_components(m.get("runtime_x64_components"))
     expected = {n: {k: archives[n][k] for k in ("id", "sha256")} for n in ARTIFACTS}
     need(compact(m["artifacts"]) == compact(expected), "upload outputs differ from archive ID/digest")
 
@@ -352,12 +387,26 @@ def lookup(api, c, now, workflow, current_id):
     for name in ARTIFACTS:
         api.archive(artifacts[name])
     need(latest()["id"] == rid and inventory() == artifacts, "source changed during verification")
-    return {"run_id": rid, "runtime": manifest["runtime"], "artifacts": {k: {"id": v["id"], "sha256": v["sha256"]} for k, v in artifacts.items()}}
+    return {"run_id": rid, "runtime": manifest["runtime"], "runtime_x64_components": manifest["runtime_x64_components"],
+            "artifacts": {k: {"id": v["id"], "sha256": v["sha256"]} for k, v in artifacts.items()}}
 
 
-def same_runtime(source, current):
-    need(set(current) == set(ROLES) and all(sha256(h) for h in current.values()) and source == current,
-         "resolved runtime/target/config differs")
+def same_runtime(source, current, source_x64, current_x64):
+    for values in (source, current):
+        need(type(values) is dict and set(values) == set(ROLES), "missing runtime evidence")
+        for h in values.values():
+            sha256(h)
+    validate_x64_components(source_x64)
+    validate_x64_components(current_x64)
+    roles = [role for role in ROLES if source[role] != current[role]]
+    components = [name for name in X64_COMPONENTS if source_x64[name] != current_x64[name]]
+    if roles or components:
+        # Only constant role/category names, never values, hashes, env keys
+        # or package/action payloads. Aggregate mismatch always denies reuse.
+        why = "resolved runtime/target/config differs; roles=" + (",".join(roles) or "none")
+        if X64_ROLE in roles or components:
+            why += "; x64 components=" + (",".join(components) or "unresolved")
+        raise Ineligible(why)
 
 
 def main(argv):
@@ -372,8 +421,10 @@ def main(argv):
     if mode == "runtime":
         if os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch":
             need(candidate(os.environ["GITHUB_REF_NAME"]), "not a candidate")
-        value = runtime(argv[1])
-        output("identity", value)
+        data = runtime(argv[1])
+        if argv[1] == X64_ROLE:
+            output("x64_components", compact(x64_components(data)))
+        output("identity", digest(compact(data).encode()))
         return
     c = local_context()
     if mode == "record":
@@ -388,7 +439,8 @@ def main(argv):
         need(os.environ["GITHUB_EVENT_NAME"] == "push" and os.environ["GITHUB_REF"] == "refs/heads/" + MAIN, "not a mainline push")
         p = json.loads(os.environ["SOURCE_PROOF"])
         now = json.loads(os.environ["CURRENT_RUNTIME"])
-        same_runtime(p["runtime"], now)
+        same_runtime(p["runtime"], now, p.get("runtime_x64_components"),
+                     json.loads(os.environ["CURRENT_X64_COMPONENTS"]))
         # At the final gate recheck the same run/attempt and expiry, after the runner probes.
         api = GitHub(c["repo"])
         meta = api.read("actions/workflows/linux-arm64.yml")
