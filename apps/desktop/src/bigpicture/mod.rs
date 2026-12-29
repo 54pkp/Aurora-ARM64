@@ -8459,14 +8459,19 @@ impl BigPicture {
         };
         let owns_launch_edit = !activate_open && launch_edit_scope.is_some();
         while typing && (!(owns_launch_edit || status_typing || achievement_typing) || handoff::focused(&ctx))
-            && (activate_open || !chat || self.drafts.accepts_editor_input(&app.state))
+            && (activate_open || !matches!(page, Page::Chat(target)
+                if !self.drafts.accepts_editor_input_for(&app.state, target)))
             && let Some(id) = typing_target_id(self, &page)
             && let Some((osk, field)) = split_osk_field(self, &page)
         {
             osk.sync_target(id, field);
-            let (edited, tab) = osk::edit_physical_segment(
-                osk, field, &ctx, osk_active || !field_focused, false, !activate_open, !activate_open && page == Page::ProfileEdit,
-            );
+            let (edited, tab) = match page {
+                Page::Chat(target) if !activate_open && id == Id::unique(("bp-osk-chat", target)) =>
+                    osk::edit_chat_physical(osk, field, &ctx, osk_active || !field_focused, target),
+                _ => osk::edit_physical_segment(
+                    osk, field, &ctx, osk_active || !field_focused, false, !activate_open, !activate_open && page == Page::ProfileEdit,
+                ),
+            };
             if edited {
                 if owns_launch_edit || status_typing || achievement_typing {
                     // The signed OSK helper fences the same-frame RT/Enter and
