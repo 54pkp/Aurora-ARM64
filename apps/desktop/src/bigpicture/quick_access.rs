@@ -1678,6 +1678,7 @@ struct PendingInput {
     // Consume the whole input drain while a Help detail goes back.
     help_back: bool,
     perf_help_back: bool,
+    perf_gpu_back: bool,
     perf_battery_back: bool,
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     recording_back: bool,
@@ -3714,7 +3715,7 @@ impl QuickAccess {
                 }
             }
         }
-        if self.pending.help_back || self.pending.perf_help_back || self.pending.perf_battery_back {
+        if self.pending.help_back || self.pending.perf_help_back || self.pending.perf_gpu_back || self.pending.perf_battery_back {
             if presses.iter().any(|&(p, _)| p == Press::QuickAccess) {
                 self.close(now);
             }
@@ -3915,6 +3916,18 @@ impl QuickAccess {
                     // Native dispatch can deliver the remaining edges in separate calls.
                     // Neither confirm nor another Back belongs to the collapsed surface.
                     self.pending = PendingInput { perf_help_back: true, block_activate: true, ..Default::default() };
+                    self.pending_sound = Some(Cue::Back);
+                    return;
+                }
+                Press::B if self.steam_mode && !self.help_active && self.section == Section::Performance
+                    && self.perf_profile.cancel_gpu_preview() =>
+                {
+                    if toggle { self.close(now); return; }
+                    let state = &mut self.sections[Section::Performance.index()];
+                    state.focus.current = Some(qa_id("perf-manual-gpu"));
+                    state.focus.by_pointer = false;
+                    state.steam_manual_row = None;
+                    self.pending = PendingInput { perf_gpu_back: true, block_activate: true, ..Default::default() };
                     self.pending_sound = Some(Cue::Back);
                     return;
                 }
@@ -5535,7 +5548,7 @@ fn show_with_geometry(
         (repeated, fresh)
     });
     if native_odin && repeat_confirm && !fresh_confirm { input.press = false; }
-    if input.preset_back || input.perf_help_back || input.perf_battery_back {
+    if input.preset_back || input.perf_help_back || input.perf_gpu_back || input.perf_battery_back {
         ui.ctx().request_repaint();
     }
     #[cfg(target_os = "linux")]
@@ -7443,6 +7456,8 @@ struct QamPerfEditFrame {
     color_rails: [Option<(Id, Rect, Rect)>; 2],
     gpu_proof: Option<perf_profile::GpuEditProof>,
     gpu_rail: Option<(Id, Rect, Rect)>,
+    // Painted mode and filter track, including the exact selected and admissible stops.
+    profile_rails: [Option<(Id, Rect, Rect, usize, u8)>; 2],
     half_rate_proof: Option<Id>,
 }
 
@@ -7466,7 +7481,7 @@ fn begin_qam_perf_edits(ctx: &egui::Context, owner: Id, viewport: Rect, input: Q
         gate.current = Some(QamPerfEditFrame {
             number, owner, profile: None, viewport, input, rows: Vec::new(),
             fps: None, fps_keys_owned: false, fps_pad_scope: None, fps_pad_hold: None,
-            color_revision: None, color_rails: [None; 2], gpu_proof: None, gpu_rail: None,
+            color_revision: None, color_rails: [None; 2], gpu_proof: None, gpu_rail: None, profile_rails: [None; 2],
             half_rate_proof: None,
         });
     });
@@ -7492,6 +7507,7 @@ fn qam_perf_edit_profile(
                 frame.fps_pad_hold = None;
                 frame.gpu_proof = None;
                 frame.gpu_rail = None;
+                frame.profile_rails = [None; 2];
                 frame.half_rate_proof = None;
                 frame.profile = profile;
             }
@@ -7532,7 +7548,7 @@ fn qam_perf_gpu_proof(ctx: &egui::Context, proof: perf_profile::GpuEditProof) {
 }
 
 fn is_gpu_perf_edit(item: Id) -> bool {
-    ["perf-manual-gpu", "perf-gpu-select-supported", "perf-gpu-mhz",
+    ["perf-manual-gpu", "perf-gpu-select-supported", "perf-gpu-confirm-supported", "perf-gpu-mhz",
         "perf-manual-gpu-takeover", "perf-manual-gpu-retry"]
         .into_iter().any(|key| item == qa_id(key))
 }
@@ -8160,18 +8176,7 @@ fn qa_steam_perf_notches(
     rows: &mut DrawerRows<'_>, step: Step, item: Id, label: &str,
     value: &str, fraction: f32, ticks: Option<&[&str]>,
 ) -> i32 {
-    let ticks = ticks.filter(|labels| {
-        let s = rows.s;
-        let bleed = steam_skin_panels::QAM_CONTENT_PAD_X * s;
-        let width = rows.span.span() + bleed * 2.0;
-        let stride = (width - 32.0 * s).max(0.0) / labels.len().saturating_sub(1).max(1) as f32;
-        let font = w::font_medium(10.0 * s);
-        width >= 180.0 * s && labels.iter().enumerate().all(|(i, text)| {
-            // The end labels are centered only 16pt from the clip edge.
-            let within_row = if i == 0 || i + 1 == labels.len() { 32.0 * s } else { 48.0 * s };
-            paint::text_width(rows.ui.painter(), text, font.clone()) <= (stride * 0.85).min(within_row)
-        })
-    });
+    let ticks = steam_perf_tick_labels(rows, ticks);
     let rect = steam_qam_field_rect(rows, if ticks.is_some() { 76.0 } else { 64.0 });
     let clip = if rows.active { rows.clip } else { Rect::NOTHING };
     rows.focus.mark_steppable(item);
@@ -8182,6 +8187,21 @@ fn qa_steam_perf_notches(
         (rows.active && rows.ui.is_enabled()).then_some(primitives::SpSliderFocus { id: item, animate: rect.intersects(rows.clip) }),
     );
     qa_value_step(rows, step, item, rect, &hit)
+}
+
+fn steam_perf_tick_labels<'a>(rows: &DrawerRows<'_>, ticks: Option<&'a [&'a str]>) -> Option<&'a [&'a str]> {
+    ticks.filter(|labels| {
+        let s = rows.s;
+        let bleed = steam_skin_panels::QAM_CONTENT_PAD_X * s;
+        let width = rows.span.span() + bleed * 2.0;
+        let stride = (width - 32.0 * s).max(0.0) / labels.len().saturating_sub(1).max(1) as f32;
+        let font = w::font_medium(10.0 * s);
+        width >= 180.0 * s && labels.iter().enumerate().all(|(i, text)| {
+            // The end labels are centered only 16pt from the clip edge.
+            let within_row = if i == 0 || i + 1 == labels.len() { 32.0 * s } else { 48.0 * s };
+            paint::text_width(rows.ui.painter(), text, font.clone()) <= (stride * 0.85).min(within_row)
+        })
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -8499,6 +8519,16 @@ fn qa_notch_slider_available(
     color_revision: Option<u64>,
     available: bool,
 ) -> Option<usize> {
+    qa_notch_slider_impl(rows, step, key, icon, label, value_text, notch_count,
+        selected_notch, tick_labels, color_revision, available, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn qa_notch_slider_impl(
+    rows: &mut DrawerRows<'_>, step: Step, key: &str, icon: &str, label: &str, value_text: &str,
+    notch_count: usize, selected_notch: usize, tick_labels: Option<&[&str]>, color_revision: Option<u64>,
+    available: bool, profile_allowed: Option<u8>,
+) -> Option<usize> {
     let count = notch_count.max(2);
     let selected = selected_notch.min(count - 1);
     let s = rows.s;
@@ -8582,6 +8612,9 @@ fn qa_notch_slider_available(
     if !(rows.active && visible.is_positive()) {
         return None;
     }
+    if steam_skin && let Some(allowed) = profile_allowed {
+        return qam_scoped_notch_rail(rows, step, item, visible, bar, hit.focused, None, Some(allowed), count, selected);
+    }
     if steam_skin && let Some(revision) = color_revision {
         return qam_color_rail_edit(rows, step, item, visible, bar, hit.focused, revision, count, selected);
     }
@@ -8643,6 +8676,27 @@ fn qam_scoped_notch_rail_edit(
     rows: &DrawerRows<'_>, step: Step, item: Id, visible: Rect, bar: Rect,
     focused: bool, color_revision: Option<u64>, count: usize, selected: usize,
 ) -> Option<usize> {
+    qam_scoped_notch_rail(rows, step, item, visible, bar, focused, color_revision, None, count, selected)
+}
+
+// A pointer names the painted stop, not the next enabled one. Left/right skip
+// disallowed stops in their direction; only explicit A may wrap.
+fn qam_profile_notch_target(count: usize, selected: usize, allowed: u8, pointer: Option<usize>, delta: i32) -> Option<usize> {
+    if !(2..=8).contains(&count) || selected >= count { return None; }
+    let enabled = |i: usize| i < count && allowed & (1u8 << i) != 0;
+    let next = if let Some(i) = pointer { enabled(i).then_some(i) }
+        else if delta > 1 { (1..=count).map(|n| (selected + n) % count).find(|&i| enabled(i)) }
+        else if delta > 0 { (selected + 1..count).find(|&i| enabled(i)) }
+        else if delta < 0 { (0..selected).rev().find(|&i| enabled(i)) }
+        else { None };
+    next.filter(|&i| i != selected)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn qam_scoped_notch_rail(
+    rows: &DrawerRows<'_>, step: Step, item: Id, visible: Rect, bar: Rect,
+    focused: bool, color_revision: Option<u64>, profile_allowed: Option<u8>, count: usize, selected: usize,
+) -> Option<usize> {
     let ctx = rows.ui.ctx();
     let clip = rows.clip.intersect(rows.ui.clip_rect()).intersect(visible);
     let grab = bar.expand2(vec2(12.0 * rows.s, 15.0 * rows.s)).intersect(clip);
@@ -8655,20 +8709,23 @@ fn qam_scoped_notch_rail_edit(
     let (number, owner, eligible, stable, touch, delta) = ctx.data_mut(|data| {
         let gate = data.get_temp_mut_or_default::<QamPerfEditGate>(qam_perf_edit_key());
         let frame = gate.current.as_mut()?;
-        let current_proof = color_revision.map_or_else(
+        let profile_paint = profile_allowed.map(|mask| (item, bar, visible, selected, mask));
+        let current_proof = if profile_paint.is_some() { frame.profile.is_some() } else { color_revision.map_or_else(
             || frame.gpu_proof.as_ref().is_some_and(perf_profile::GpuEditProof::writable),
             |revision| frame.color_revision == Some(revision),
-        );
+        ) };
         let eligible = rows.active && rows.ui.is_enabled() && frame.input.eligible && !discard
             && current_proof && grab.is_finite() && grab.is_positive()
             && bar.is_finite() && bar.is_positive();
         let stable = eligible && gate.previous.as_ref().is_some_and(|before| {
-            let same_proof = color_revision.map_or_else(
+            let same_proof = if profile_paint.is_some() {
+                before.profile_rails.contains(&profile_paint)
+            } else { color_revision.map_or_else(
                 || before.gpu_proof == frame.gpu_proof
                     && before.gpu_rail == Some((item, bar, visible)),
                 |revision| before.color_revision == Some(revision)
                     && before.color_rails.contains(&Some((item, bar, visible))),
-            );
+            ) };
             before.number.checked_add(1) == Some(frame.number)
                 && before.owner == frame.owner && before.profile == frame.profile
                 && before.viewport == frame.viewport && same_proof
@@ -8676,7 +8733,10 @@ fn qam_scoped_notch_rail_edit(
         });
         if eligible {
             frame.rows.push((item, grab));
-            if color_revision.is_none() { frame.gpu_rail = Some((item, bar, visible)); }
+            if let Some(paint) = profile_paint {
+                let lane = if item == qa_id("perf-profile-scaling-mode") { 0 } else { 1 };
+                frame.profile_rails[lane] = Some(paint);
+            } else if color_revision.is_none() { frame.gpu_rail = Some((item, bar, visible)); }
             else if let Some(slot) = frame.color_rails.iter_mut()
                 .find(|slot| slot.is_none() || slot.is_some_and(|(id, _, _)| id == item))
             {
@@ -8686,10 +8746,12 @@ fn qam_scoped_notch_rail_edit(
         let delta = if focused && frame.input.focus == Some(item) {
             step.for_item(item, frame.input.a)
         } else { 0 };
-        let owner = color_revision.map_or_else(
+        let owner = if let Some(mask) = profile_allowed {
+            frame.owner.with((frame.profile, item, "profile-rail", selected, mask))
+        } else { color_revision.map_or_else(
             || frame.owner.with((frame.profile, item, "gpu-rail")),
             |revision| frame.owner.with((frame.profile, item, revision)),
-        );
+        ) };
         Some((frame.number, owner, eligible,
             stable, frame.input.touch && !frame.input.a && delta == 0, delta))
     })?;
@@ -8700,9 +8762,12 @@ fn qam_scoped_notch_rail_edit(
     );
     let next = if released {
         let fraction = ((release?.x - bar.left()) / bar.width()).clamp(0.0, 1.0);
-        (fraction * (count - 1) as f32).round() as usize
+        let point = (fraction * (count - 1) as f32).round() as usize;
+        if let Some(allowed) = profile_allowed { qam_profile_notch_target(count, selected, allowed, Some(point), 0)? }
+        else { point }
     } else if stable && !down && release.is_none() && delta != 0 {
-        if delta > 1 { (selected + 1) % count }
+        if let Some(allowed) = profile_allowed { qam_profile_notch_target(count, selected, allowed, None, delta)? }
+        else if delta > 1 { (selected + 1) % count }
         else { (selected as i32 + delta.signum()).clamp(0, count as i32 - 1) as usize }
     } else {
         return None;
@@ -8716,6 +8781,24 @@ fn qam_scoped_notch_rail_edit(
         gate.used_frame = Some(number);
         Some(next)
     })
+}
+
+#[test]
+fn w52_profile_rail_pointer_and_direction_agree_and_reject_unavailable_stops() {
+    // Five official stops; pressing Right from the preceding stop must equal tapping it.
+    for target in 1..5 {
+        assert_eq!(qam_profile_notch_target(5, target - 1, 31, None, 1), Some(target));
+        assert_eq!(qam_profile_notch_target(5, 0, 31, Some(target), 0), Some(target));
+    }
+    assert_eq!(qam_profile_notch_target(5, 4, 31, None, 1), None);
+    assert_eq!(qam_profile_notch_target(5, 4, 31, None, 2), Some(0));
+    assert_eq!(qam_profile_notch_target(3, 0, 5, None, 1), Some(2));
+    assert_eq!(qam_profile_notch_target(3, 2, 5, None, -1), Some(0));
+    assert_eq!(qam_profile_notch_target(3, 0, 5, Some(1), 0), None);
+    assert_eq!(qam_profile_notch_target(3, 1, 5, None, 0), None);
+    assert_eq!(qam_profile_notch_target(3, 1, 5, None, 1), Some(2));
+    assert_eq!(qam_profile_notch_target(3, 1, 5, None, -1), Some(0));
+    assert_eq!(qam_profile_notch_target(3, 0, 7, Some(1), 0), Some(1));
 }
 
 #[test]
