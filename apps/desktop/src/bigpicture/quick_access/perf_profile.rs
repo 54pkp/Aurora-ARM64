@@ -10534,9 +10534,11 @@ mod tests {
         let old = egui::Id::new("fixture-live-not-clear");
         let clear = egui::Id::new("fixture-saved-clear");
         let replacement = egui::Id::new("fixture-next-verified-clear");
-        let frame = |visit, proof, live, a, events: Vec<Event>| {
+        // Like the live drawer, retain the observed primary down across paint
+        // frames. A fresh Focus on every release correctly rejects an orphan up.
+        let mut focus = Focus::default();
+        let mut frame = |visit, proof, live, a, events: Vec<Event>| {
             let theme = ui::Theme::daylight();
-            let mut focus = Focus::default();
             let mut result = false;
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(bounds), events, ..Default::default() }, |ui| {
                 focus.current = Some(item);
@@ -10573,6 +10575,13 @@ mod tests {
         assert!(!frame(2, replacement, false, false, vec![]));
         assert!(!frame(2, replacement, false, false, vec![Event::PointerMoved(pointer), button(true)]));
         assert!(frame(2, replacement, false, false, vec![button(false)]), "fresh same-proof contact");
+        assert!(!frame(2, replacement, false, false, vec![button(false)]), "orphan release cannot repeat edit");
+        assert!(!frame(2, replacement, false, false, vec![Event::PointerMoved(pointer), button(true)]));
+        let outside = pos2(bounds.right() - 1.0, bounds.bottom() - 1.0);
+        assert!(!frame(2, replacement, false, false, vec![Event::PointerMoved(outside),
+            Event::PointerMoved(pointer), button(false)]), "leaving the row revokes the contact even on return");
+        assert!(!frame(2, replacement, false, false, vec![Event::PointerMoved(pointer), button(true)]));
+        assert!(frame(2, replacement, false, false, vec![button(false)]), "next fresh contact remains usable");
     }
 
     #[test]
