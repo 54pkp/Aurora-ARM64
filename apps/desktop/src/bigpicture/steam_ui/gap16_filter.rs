@@ -1625,6 +1625,11 @@ pub(super) fn draw_centered_live(state:&mut LibraryFilterDrawerState,ui:&mut Ui,
     if !viewport.is_positive(){return (None,false);}
     let body=menu::clipped_child(ui,viewport,viewport);
     let paintp=body.painter().with_clip_rect(viewport);
+    // Input from the first wheel frame arrives before the scroller has
+    // diverged from its target. Retire a concurrent press/release now,
+    // including raw wheel input whose smooth delta was already consumed.
+    let manual_wheel = body.rect_contains_pointer(viewport.intersect(body.clip_rect()))
+        && body.input(library_vertical_wheel_active);
     let first_pass = ui.ctx().current_pass_index() == 0;
     let active = ui.is_enabled() && crate::bigpicture::handoff::focused(ui.ctx())
         && ui.is_visible() && ui.opacity() >= 0.99;
@@ -1684,7 +1689,7 @@ pub(super) fn draw_centered_live(state:&mut LibraryFilterDrawerState,ui:&mut Ui,
     if front && previously_front && !opening && !suppress_input
         && crate::bigpicture::input::take_footer_key(ui.ctx(),egui::Key::F3)
     {
-        let competing=press || raw_dir.is_some() || touch.blocks_tap || scroll_in_motion
+        let competing=press || raw_dir.is_some() || touch.blocks_tap || scroll_in_motion || manual_wheel
             || ui.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space)
                 || i.pointer.primary_down() || i.pointer.primary_pressed() || i.pointer.primary_released());
         // Mixed contact/confirmation and cancel must not apply a draft or
@@ -1696,7 +1701,12 @@ pub(super) fn draw_centered_live(state:&mut LibraryFilterDrawerState,ui:&mut Ui,
         blocked=true;
     }
     state.focus.begin_drawer(&body,dir.filter(|_|!blocked),
-        !blocked&&!scroll_in_motion&&raw_dir.is_none()&&press,|_|false,false);
+        !blocked&&!scroll_in_motion&&!manual_wheel&&raw_dir.is_none()&&press,|_|false,false);
+    if manual_wheel {
+        // Keep clipped hit geometry registered for the next fresh tap,
+        // but do not let this frame claim a click or its focus cue.
+        state.focus.retire_drawer_pointer_for_repaint();
+    }
     // The scroll tail is a two-button row. Override the tentative horizontal
     // move before any item consumes input, including when the tail is clipped.
     if !blocked && in_footer && matches!(raw_dir, Some(Dir::Left | Dir::Right)) {
@@ -1710,7 +1720,7 @@ pub(super) fn draw_centered_live(state:&mut LibraryFilterDrawerState,ui:&mut Ui,
     }
     // Directions still navigate while revealing a target; an old A/pointer
     // edge must not authorize a partially animated tail or facet.
-    blocked |= scroll_in_motion;
+    blocked |= scroll_in_motion || manual_wheel;
     let scroll=state.scroll.pos.max(0.0);
     let start=viewport.top()-scroll;
     let mut y=start+12.0*s;
@@ -1913,8 +1923,6 @@ pub(super) fn draw_centered_live(state:&mut LibraryFilterDrawerState,ui:&mut Ui,
     let shift=state.gap16.anchor_shift(focused_content);
     let content=(y-start).max(0.0);
     let reveal=state.gap16.reveal.take().filter(|id|Some(*id)==current);
-    let manual_wheel = body.rect_contains_pointer(viewport.intersect(body.clip_rect()))
-        && body.input(|i| i.smooth_scroll_delta.y != 0.0);
     let reflow = !touch.blocks_tap && !manual_wheel && shift.is_finite() && shift.abs()>0.5;
     // Choose one correction. follow_drawer already reveals the NEW content
     // location; then adding the same anchor shift overcorrects after late
@@ -2157,6 +2165,83 @@ mod w40_library_filter_tests {
         x_drawer.stage_filter(LibraryAction::SetInstallScope(InstallScope::InstalledLocal));
         assert!(x_drawer.handle_press(Press::X,3.0));
         assert!(!x_drawer.draft_dirty(),"controller X retains whole-draft discard");
+    }
+
+    #[test]
+    fn w52_filter_first_wheel_frame_does_not_confirm_or_discard() {
+        use egui::{Event, Key, Modifiers, MouseWheelSource, MouseWheelUnit, TouchPhase};
+
+        for scale in [1.0, 1.25, 1.42, 1.5] {
+            let ctx = egui::Context::default();
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 900.0));
+            let m = model(LibraryTab::AllGames, "");
+            let mut drawer = LibraryFilterDrawerState::new(1.0);
+            drawer.bind_scope(m.filter_scope.unwrap());
+
+            let mut now = 1.0;
+            let mut draw = |drawer: &mut LibraryFilterDrawerState, events: Vec<Event>| {
+                now += 0.1;
+                let mut result = (None, false);
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen), focused: true, time: Some(now), events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        let pass = ui.ctx().cumulative_pass_nr();
+                        ui.data_mut(|d| d.insert_temp(Id::unique("bp-library-dialog-pass"), (pass, false)));
+                        let step = draw_centered_live(drawer, ui, screen, scale, &m);
+                        if step.1 { result = step; }
+                    },
+                );
+                out.textures_delta.clear();
+                result
+            };
+
+            let option = steamos_filter_id(SteamOsFilter::Compatible);
+            assert_eq!(draw(&mut drawer, vec![]), (None, false));
+            drawer.focus.current = Some(option);
+            assert_eq!(draw(&mut drawer, vec![]), (None, false));
+            let point = drawer.focus.focused().expect("real radio geometry").0.center();
+            assert!(drawer.gap16.live_input.painted.contains_key(&option));
+            assert_eq!(drawer.scroll.pos, drawer.scroll.target);
+
+            let wheel = || Event::MouseWheel {
+                unit: MouseWheelUnit::Point, delta: vec2(0.0, -12.0),
+                phase: TouchPhase::Move, source: MouseWheelSource::Unknown,
+                modifiers: Modifiers::NONE,
+            };
+            assert!(!drawer.handle_press(Press::A, 1.2));
+            assert_eq!(draw(&mut drawer, vec![Event::PointerMoved(point), wheel()]), (None, false));
+            assert!(!drawer.draft_dirty(), "wheel and A must not select the pre-scroll row");
+            assert!(drawer.scroll.target > 0.0, "real wheel must still scroll");
+
+            // A later independent A still stages the original radio, but
+            // neither the scroll nor an old held A may authorize it.
+            for _ in 0..64 {
+                assert_eq!(draw(&mut drawer, vec![]), (None, false));
+                assert!(!drawer.draft_dirty());
+                if (drawer.scroll.pos - drawer.scroll.target).abs() <= 0.5
+                    && !ctx.input(library_vertical_wheel_active)
+                {
+                    break;
+                }
+            }
+            drawer.focus.current = Some(option);
+            assert_eq!(draw(&mut drawer, vec![]), (None, false));
+            assert_eq!(draw(&mut drawer, vec![]), (None, false));
+            assert!(!drawer.handle_press(Press::A, 2.0));
+            assert_eq!(draw(&mut drawer, vec![]), (None, false));
+            assert!(drawer.draft_dirty(), "fresh A after a settled paint still works");
+
+            let f3 = |pressed| Event::Key {
+                key: Key::F3, physical_key: Some(Key::F3), pressed, repeat: false,
+                modifiers: Modifiers::NONE,
+            };
+            assert_eq!(draw(&mut drawer, vec![wheel(), f3(true)]), (None, false));
+            assert!(drawer.draft_dirty(), "mixed wheel/F3 must not discard pending edits");
+            assert_eq!(m.steamos_filter, SteamOsFilter::All, "no action was applied");
+        }
     }
 
     #[test]
