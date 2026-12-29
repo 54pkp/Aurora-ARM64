@@ -173,14 +173,15 @@ const ALBUM_NAMES: [&str; 9] = [
 
 /// Select by intent, resolution, then lexical path, not OS enumeration order.
 /// Metadata-only probing is bounded; for huge directories still try common exact names.
-fn ranked_album(dir: &Path, hashed: bool) -> Option<std::path::PathBuf> {
-    if !plain_dir(dir) { return None; }
-    let mut entries = dir.read_dir().ok()?.take(257).flatten().map(|e| e.path()).collect::<Vec<_>>();
+fn ranked_album(dir: &Path, hashed: bool) -> Vec<std::path::PathBuf> {
+    if !plain_dir(dir) { return Vec::new(); }
+    let Ok(entries) = dir.read_dir() else { return Vec::new(); };
+    let mut entries = entries.take(257).flatten().map(|e| e.path()).collect::<Vec<_>>();
     if entries.len() == 257 {
-        if hashed { return None; }
+        if hashed { return Vec::new(); }
         entries = ALBUM_NAMES.iter().flat_map(|name| ART_EXTS.iter().map(move |ext| dir.join(format!("{name}.{ext}")))).collect();
     }
-    entries.into_iter().filter_map(|path| {
+    let mut ranked = entries.into_iter().filter_map(|path| {
         let ext = path.extension()?.to_str()?;
         if !ART_EXTS.iter().any(|e| e.eq_ignore_ascii_case(ext)) { return None; }
         let name = path.file_stem()?.to_str()?.to_ascii_lowercase();
@@ -190,15 +191,57 @@ fn ranked_album(dir: &Path, hashed: bool) -> Option<std::path::PathBuf> {
         } else {
             ALBUM_NAMES.iter().position(|&known| known == name)?
         };
-        let (w,h) = dimensions(&path)?;
+        let (w,h) = verified_album_dimensions(&path)?;
         let side = w.min(h);
-        if !(128..=4096).contains(&side) || w.max(h) > 4096
-            || u64::from(w)*u64::from(h)>4096*2160
-            || (hashed && (w != h || side < 256))
-            || w.abs_diff(h) > side / 8
-        { return None; }
+        if !valid_album_dimensions(w, h, hashed) { return None; }
         Some((priority, std::cmp::Reverse(side), path))
-    }).min().map(|(_,_,p)| p)
+    }).collect::<Vec<_>>();
+    ranked.sort_unstable();
+    ranked.into_iter().take(4).map(|(_,_,path)| path).collect()
+}
+
+// Album sources are often genuine 3000x3000 square artwork. Only this
+// purpose-specific worker may accept those pixels, and it publishes a
+// bounded thumbnail rather than the original full-size raster to egui.
+const ALBUM_MAX_SIDE: u32 = 4096;
+const ALBUM_THUMB_SIDE: u32 = 768;
+
+fn valid_album_dimensions(w: u32, h: u32, hashed: bool) -> bool {
+    let side = w.min(h);
+    (128..=ALBUM_MAX_SIDE).contains(&side) && w.max(h) <= ALBUM_MAX_SIDE
+        && (!hashed || (w == h && side >= 256)) && w.abs_diff(h) <= side / 8
+}
+
+#[derive(Clone, Copy)]
+enum AlbumSourceKind { Named, Hashed, Fallback(CachedArtwork) }
+
+fn album_thumbnail(bytes: &[u8], kind: AlbumSourceKind) -> Option<(Bytes, egui::Vec2)> {
+    if bytes.is_empty() || bytes.len() as u64 > LOCAL_ART_MAX_BYTES { return None; }
+    let (w,h) = static_art_dimensions(std::io::Cursor::new(bytes))?;
+    let valid = match kind {
+        AlbumSourceKind::Named => valid_album_dimensions(w,h,false),
+        AlbumSourceKind::Hashed => valid_album_dimensions(w,h,true),
+        AlbumSourceKind::Fallback(kind) => valid_game_art_size(kind,w,h),
+    };
+    if !valid { return None; }
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(if matches!(kind, AlbumSourceKind::Fallback(_)) { 8192 } else { ALBUM_MAX_SIDE });
+    limits.max_image_height = limits.max_image_width;
+    limits.max_alloc = Some(128 * 1024 * 1024);
+    reader.limits(limits);
+    let decoded = reader.decode().ok()?;
+    if (decoded.width(), decoded.height()) != (w,h) { return None; }
+    let thumbnail = if w.max(h) > ALBUM_THUMB_SIDE {
+        decoded.resize(ALBUM_THUMB_SIDE, ALBUM_THUMB_SIDE, image::imageops::FilterType::Triangle)
+    } else { decoded };
+    let (w,h) = (thumbnail.width(), thumbnail.height());
+    if w == 0 || h == 0 || w.max(h) > ALBUM_THUMB_SIDE { return None; }
+    let mut output = std::io::Cursor::new(Vec::new());
+    thumbnail.write_to(&mut output, image::ImageFormat::Png).ok()?;
+    let output = output.into_inner();
+    (output.len() as u64 <= LOCAL_ART_MAX_BYTES)
+        .then(|| (Bytes::from(output), egui::vec2(w as f32,h as f32)))
 }
 
 fn file_url(path: std::path::PathBuf) -> Option<String> {
@@ -207,19 +250,57 @@ fn file_url(path: std::path::PathBuf) -> Option<String> {
 
 /// Resolve only this soundtrack's album: explicit app-cache art, installed
 /// album art for a matching manifest, or the app's best hashed square.
-fn album_file(root: &Path, app_id: model::AppId, installs: &[model::InstalledGame]) -> Option<String> {
-    if app_id == 0 || !root.is_absolute() { return None; }
+/// Each tier has a bounded number of decode attempts so a malformed preferred
+/// candidate does not permanently hide the next valid cover or fallback.
+fn album_candidates(root: &Path, app_id: model::AppId, installs: &[model::InstalledGame])
+    -> Vec<(std::path::PathBuf, AlbumSourceKind)>
+{
+    if app_id == 0 || !root.is_absolute() { return Vec::new(); }
     let cached = library_cache(root).map(|p| p.join(app_id.to_string()));
-    cached.as_deref().and_then(|dir| ranked_album(dir, false))
-        .or_else(|| {
-            let mut dirs: Vec<_> = installs.iter()
-                .filter_map(|g| local::soundtrack::cover_directory(app_id, g)).collect();
-            dirs.sort();
-            dirs.dedup();
-            dirs.iter().find_map(|dir| ranked_album(dir, false))
-        })
-        .or_else(|| cached.as_deref().and_then(|dir| ranked_album(dir, true)))
-        .and_then(file_url)
+    let mut candidates = Vec::new();
+    if let Some(dir) = &cached {
+        candidates.extend(ranked_album(dir,false).into_iter().map(|path|(path,AlbumSourceKind::Named)));
+    }
+    let mut dirs: Vec<_> = installs.iter()
+        .filter_map(|g| local::soundtrack::cover_directory(app_id, g)).collect();
+    dirs.sort();
+    dirs.dedup();
+    candidates.extend(dirs.iter().flat_map(|dir| ranked_album(dir,false)).take(4)
+        .map(|path|(path,AlbumSourceKind::Named)));
+    if let Some(dir) = &cached {
+        candidates.extend(ranked_album(dir,true).into_iter().map(|path|(path,AlbumSourceKind::Hashed)));
+    }
+    candidates
+}
+
+#[cfg(test)]
+fn album_file(root: &Path, app_id: model::AppId, installs: &[model::InstalledGame]) -> Option<String> {
+    album_candidates(root,app_id,installs).into_iter().next().and_then(|(path,_)|file_url(path))
+}
+
+fn read_album_source(root: &Path, app: model::AppId, installs: &[model::InstalledGame], lang: &str)
+    -> Option<(Bytes,egui::Vec2)>
+{
+    let decode = |path: &Path, kind| {
+        let bytes = crate::local_art::read_verified_art_source(path, LOCAL_ART_MAX_BYTES)?;
+        album_thumbnail(&bytes,kind)
+    };
+    for (path,kind) in album_candidates(root,app,installs) {
+        if let Some(source) = decode(&path,kind) { return Some(source); }
+    }
+    // The ordinary existing same-App fallback probes retain their slot/locale
+    // restrictions. Only fully verified bytes, never the raw file URI, leave
+    // this worker. This also fixes cold-cache portrait/header fallback.
+    for capsule in [true,false] {
+        if let Some(path) = game_cache_file(root,app,capsule,lang)
+            .and_then(|uri|reqwest::Url::parse(&uri).ok()?.to_file_path().ok())
+        {
+            if let Some(source) = decode(&path,AlbumSourceKind::Fallback(CachedArtwork::for_game_card(capsule))) {
+                return Some(source);
+            }
+        }
+    }
+    None
 }
 
 pub(super) type ArtRoot<'a> = (&'a Path, &'a Handle);
@@ -256,10 +337,16 @@ impl CachedArtwork {
     }
 }
 
+fn verified_album_dimensions(path: &Path) -> Option<(u32,u32)> {
+    crate::local_art::verified_art_dimensions(path, LOCAL_ART_MAX_BYTES)
+}
+
 fn game_cache_file(root: &Path, app: model::AppId, capsule: bool, lang: &str) -> Option<String> {
     let kind = CachedArtwork::for_game_card(capsule);
     let catalog = model::art::catalog_paths_by_locale(app, kind.slot(), lang);
-    cached_game_file(root, app, kind, lang, &catalog)
+    // Album fallback uses the identical existing slot/locale resolver but
+    // even candidate header probes use pinned verified handles.
+    cached_game_file_with_reader(root,app,kind,lang,CachedCatalog::Ordered(&catalog),false,&[],verified_album_dimensions)
 }
 
 // Neither a suffix nor a PICS flag alone proves a denser source. When
@@ -269,7 +356,15 @@ fn game_cache_file(root: &Path, app: model::AppId, capsule: bool, lang: &str) ->
 fn valid_game_art_with_pixel_gain(
     path: std::path::PathBuf, kind: CachedArtwork, baseline: Option<(u32, u32)>, rejected: &[String],
 ) -> Option<String> {
-    let (w, h) = dimensions(&path)?;
+    valid_game_art_with_reader(path,kind,baseline,rejected,dimensions)
+}
+
+type ArtDimensions = fn(&Path) -> Option<(u32,u32)>;
+
+fn valid_game_art_with_reader(
+    path: std::path::PathBuf, kind: CachedArtwork, baseline: Option<(u32,u32)>, rejected: &[String], read: ArtDimensions,
+) -> Option<String> {
+    let (w, h) = read(&path)?;
     if baseline.is_some_and(|(bw, bh)| w <= bw || h <= bh) {
         return None;
     }
@@ -297,8 +392,15 @@ fn local_art_dimensions(uri: &str) -> Option<(u32, u32)> {
     dimensions(&path)
 }
 
+#[cfg(test)]
 fn exact_cached_game_art(
     dir: &Path, relative: &str, kind: CachedArtwork, baseline: Option<(u32, u32)>, rejected: &[String],
+) -> Option<String> {
+    exact_cached_art_with_reader(dir,relative,kind,baseline,rejected,dimensions)
+}
+
+fn exact_cached_art_with_reader(
+    dir: &Path, relative: &str, kind: CachedArtwork, baseline: Option<(u32, u32)>, rejected: &[String], read: ArtDimensions,
 ) -> Option<String> {
     if model::art::catalog_slot(relative) != Some(kind.slot()) { return None; }
     let mut parts = relative.split('/').peekable();
@@ -316,7 +418,7 @@ fn exact_cached_game_art(
             path.push(part);
         }
     }
-    valid_game_art_with_pixel_gain(path, kind, baseline, rejected)
+    valid_game_art_with_reader(path, kind, baseline, rejected,read)
 }
 
 fn custom_card_file(root: &Path, account: u32, app: model::AppId, kind: CachedArtwork, rejected: &[String]) -> Option<String> {
@@ -406,6 +508,14 @@ fn cached_game_file_with_density(
 fn cached_game_file_ordered(
     root: &Path, app: model::AppId, kind: CachedArtwork, lang: &str, catalog: CachedCatalog<'_>, prefer_2x: bool, rejected: &[String],
 ) -> Option<String> {
+    cached_game_file_with_reader(root,app,kind,lang,catalog,prefer_2x,rejected,dimensions)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cached_game_file_with_reader(
+    root: &Path, app: model::AppId, kind: CachedArtwork, lang: &str, catalog: CachedCatalog<'_>, prefer_2x: bool, rejected: &[String],
+    read: ArtDimensions,
+) -> Option<String> {
     if app == 0 || !root.is_absolute() { return None; }
     let cache = library_cache(root)?;
     let dir = cache.join(app.to_string());
@@ -413,7 +523,7 @@ fn cached_game_file_ordered(
     // The catalog is already scoped to this app and artwork slot.
     let exact = |paths: &[String], baseline: Option<(u32, u32)>| {
         if !safe_dir { return None; }
-        paths.iter().find_map(|relative| exact_cached_game_art(&dir, relative, kind, baseline, rejected))
+        paths.iter().find_map(|relative| exact_cached_art_with_reader(&dir, relative, kind, baseline, rejected,read))
     };
     let preferred_current = match catalog {
         CachedCatalog::Ordered(groups) => Some(&groups[0]),
@@ -444,7 +554,7 @@ fn cached_game_file_ordered(
         && lang.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
     let named = |language: &str, density: Option<bool>, baseline: Option<(u32, u32)>, other_tier: &[String]| {
         named_cached_game_art(
-            &cache, &dir, safe_dir, &hashes, app, kind, language, prefer_2x, density, baseline, other_tier, rejected,
+            &cache, &dir, safe_dir, &hashes, app, kind, language, prefer_2x, density, baseline, other_tier, rejected,read,
         )
     };
     let selected = match catalog {
@@ -499,12 +609,12 @@ fn cached_game_file_ordered(
             let generated = |filename: &str| {
                 let nested = if safe_dir {
                     std::iter::once(dir.as_path()).chain(hashes.iter().map(|p| p.as_path()))
-                        .find_map(|folder| valid_game_art_with_pixel_gain(folder.join(filename), kind, None, rejected))
+                        .find_map(|folder| valid_game_art_with_reader(folder.join(filename), kind, None, rejected,read))
                 } else {
                     None
                 };
                 nested.or_else(|| {
-                    valid_game_art_with_pixel_gain(cache.join(format!("{app}_{filename}")), kind, None, rejected)
+                    valid_game_art_with_reader(cache.join(format!("{app}_{filename}")), kind, None, rejected,read)
                 })
             };
             (localized && !lang.eq_ignore_ascii_case("english"))
@@ -535,7 +645,7 @@ fn declared_in_other_density(relative: &Path, other_tier: &[String]) -> bool {
 fn named_cached_game_art(
     cache: &Path, dir: &Path, safe_dir: bool, hashes: &[std::path::PathBuf],
     app: model::AppId, kind: CachedArtwork, lang: &str, prefer_2x: bool, only_density: Option<bool>,
-    baseline: Option<(u32, u32)>, other_tier: &[String], rejected: &[String],
+    baseline: Option<(u32, u32)>, other_tier: &[String], rejected: &[String], read: ArtDimensions,
 ) -> Option<String> {
     let suffix = if lang.is_empty() { String::new() } else { format!("_{lang}") };
     // Preserve the exact PICS candidates checked by the caller. For the
@@ -568,7 +678,7 @@ fn named_cached_game_art(
                     {
                         continue;
                     }
-                    if let Some(value) = valid_game_art_with_pixel_gain(path, kind, baseline, rejected) {
+                    if let Some(value) = valid_game_art_with_reader(path, kind, baseline, rejected,read) {
                         return Some(value);
                     }
                 }
@@ -577,13 +687,13 @@ fn named_cached_game_art(
         if matches!(kind, CachedArtwork::Hero) {
             deferred_flat.extend(filenames);
         } else if let Some(value) = filenames.iter().find_map(|name| {
-            valid_game_art_with_pixel_gain(cache.join(format!("{app}_{name}")), kind, baseline, rejected)
+            valid_game_art_with_reader(cache.join(format!("{app}_{name}")), kind, baseline, rejected,read)
         }) {
             return Some(value);
         }
     }
     deferred_flat.into_iter().find_map(|name| {
-        valid_game_art_with_pixel_gain(cache.join(format!("{app}_{name}")), kind, baseline, rejected)
+        valid_game_art_with_reader(cache.join(format!("{app}_{name}")), kind, baseline, rejected,read)
     })
 }
 
@@ -988,6 +1098,30 @@ pub(in super::super) fn hero_urls(
     Vec::new()
 }
 
+// No raw installed or cache path enters the loader URI. This source key
+// retires a changed same-App install witness, not just a changed AppID.
+fn album_source_key(root: &Path, app: model::AppId, lang: &str, installs: &[model::InstalledGame]) -> Id {
+    use std::hash::{Hash,Hasher};
+    let mut witness = std::collections::hash_map::DefaultHasher::new();
+    for row in installs.iter().filter(|row|row.app_id == app) {
+        row.library.hash(&mut witness);
+        row.install_dir.hash(&mut witness);
+    }
+    Id::new(("aurora-library-album-source",root,app,lang,witness.finish()))
+}
+
+fn complete_album_source(loader: &LocalGameArtBytes, key: Id, ticket: u64, now: Instant,
+    source: Option<(Bytes,egui::Vec2)>) -> bool
+{
+    loader.3.complete(key,ticket,now,||source.map(|source| {
+        // Versioned opaque URI prevents a previous failed decoder entry from
+        // poisoning a refetch after source and texture eviction.
+        let uri = format!("file:///aurora-album-art/{:016x}{ticket:016x}.png",key.value());
+        loader.insert(uri.clone(),source);
+        uri
+    }))
+}
+
 pub(super) fn album_cover_lookup(
     ui: &Ui,
     scene: Reference<'_>,
@@ -996,7 +1130,7 @@ pub(super) fn album_cover_lookup(
 ) -> CardArtLookup {
     let (root, runtime): ArtRoot<'_> = (scene.steam_root, scene.runtime);
     let lang = steam_artwork_language();
-    let source = card_art_source(Some(root), lang);
+    let source = album_source_key(root,id,lang,scene.installed);
     if !scene.grid.album || !root.is_absolute() || id == 0 {
         return CardArtLookup::checked(source, Vec::new());
     }
@@ -1004,12 +1138,20 @@ pub(super) fn album_cover_lookup(
         return CardArtLookup::waiting(source);
     }
     let loader=local_game_art_loader(ui);
-    let key = Id::new(("aurora-library-local-art", root, id, lang));
-    if let Some(state)=loader.3.get(key,Instant::now()){
-        return match state {
-            ArtProbe::Pending(_) => CardArtLookup::waiting(source),
-            ArtProbe::Checked(url) => CardArtLookup::checked(source, url.into_iter().collect()),
-        };
+    let key = source;
+    match loader.3.get(key,Instant::now()) {
+        Some(ArtProbe::Pending(_)) => return CardArtLookup::waiting(source),
+        Some(ArtProbe::Checked(Some(uri))) => {
+            if loader.contains(&uri) || matches!(ui.ctx().try_load_texture(
+                &uri,egui::TextureOptions::LINEAR,egui::load::SizeHint::default(),
+            ), Ok(egui::load::TexturePoll::Ready{..})) {
+                return CardArtLookup::checked(source,vec![uri]);
+            }
+            // Compressed LRU and texture both lost: start a fresh exact worker
+            // ticket. Pending must not masquerade as permanent missing art.
+        }
+        Some(ArtProbe::Checked(None)) => return CardArtLookup::checked(source,Vec::new()),
+        None => {}
     }
     let throttle = ui.data_mut(|d| {
         d.get_temp_mut_or_insert_with(Id::new("w196-gap15-art-workers"), || {
@@ -1025,10 +1167,8 @@ pub(super) fn album_cover_lookup(
     let installs: Vec<_> = scene.installed.iter().filter(|g| g.app_id == id).cloned().collect();
     let ctx = ui.ctx().clone();
     runtime.spawn_blocking(move || {
-        let url = album_file(&root, id, &installs)
-            .or_else(|| game_cache_file(&root, id, true, lang))
-            .or_else(|| game_cache_file(&root, id, false, lang));
-        loader.3.complete(key,ticket,Instant::now(),||url);
+        let bytes = read_album_source(&root,id,&installs,lang);
+        complete_album_source(&loader,key,ticket,Instant::now(),bytes);
         drop(permit);
         ctx.request_repaint();
     });
@@ -1037,6 +1177,139 @@ pub(super) fn album_cover_lookup(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn w52_album_verified_bytes_load_ready_then_refetch_after_both_evictions() {
+        use super::*;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let first = root.join("appcache/librarycache/44");
+        let other = root.join("appcache/librarycache/45");
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let path = first.join("album_cover.png");
+        let other_path = other.join("album_cover.png");
+        image::RgbImage::from_pixel(3000,3000,image::Rgb([17,34,51])).save(&path).unwrap();
+        image::RgbImage::from_pixel(256,256,image::Rgb([71,82,93])).save(&other_path).unwrap();
+        // No raw file loading: the same actual lookup worker must register
+        // opaque bytes before the egui texture loader can produce a texture.
+        let raw_uri = file_url(path).unwrap();
+        let other_raw_uri = file_url(other_path).unwrap();
+        let ctx = egui::Context::default();
+        egui_extras::install_image_loaders(&ctx);
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let grid = Gallery::fit(1920.,1.,true).unwrap();
+        let frame_lookup = ||{
+            let (mut lookup,mut loader) = (None,None);
+            let mut output = ctx.run_ui(Default::default(),|ui|{
+                let rect=Rect::from_min_size(ui.clip_rect().min,egui::vec2(200.,200.));
+                lookup=Some(album_cover_lookup(ui,Reference{grid,steam_root:root,installed:&[],runtime:rt.handle()},44,rect));
+                loader=Some(local_game_art_loader(ui));
+            });
+            output.textures_delta.clear();
+            (lookup.unwrap(),loader.unwrap())
+        };
+        let resolve = || {
+            let deadline=Instant::now()+Duration::from_secs(15);
+            loop {
+                let (lookup,loader)=frame_lookup();
+                if !lookup.pending.is_pending() {
+                    assert_eq!(lookup.urls.len(),1);
+                    break (lookup.urls[0].clone(),loader);
+                }
+                assert!(Instant::now()<deadline,"album source lookup timed out");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        assert!(ctx.try_load_bytes(&raw_uri).is_err());
+        let (uri,loader)=resolve();
+        assert!(uri.starts_with("file:///aurora-album-art/"));
+        assert!(!uri.contains("album_cover") && !uri.contains(&raw_uri));
+        assert!(ctx.try_load_bytes(&raw_uri).is_err() && ctx.try_load_bytes(&other_raw_uri).is_err());
+        assert!(matches!(ctx.try_load_bytes(&uri),Ok(BytesPoll::Ready{size:Some(size),..}) if size==egui::vec2(768.,768.)));
+        let texture_ready = |uri:&str| {
+            let deadline=Instant::now()+Duration::from_secs(8);
+            loop {
+                let mut ready=false;
+                let mut output=ctx.run_ui(Default::default(),|ui| {
+                    match ui.ctx().try_load_texture(uri,egui::TextureOptions::LINEAR,egui::load::SizeHint::default()).unwrap(){
+                        egui::load::TexturePoll::Ready{texture}=>{
+                            assert_eq!(texture.size,egui::vec2(768.,768.));
+                            ready=true;
+                        }
+                        egui::load::TexturePoll::Pending{..}=>{}
+                    }
+                });
+                output.textures_delta.clear();
+                if ready{break;}
+                assert!(Instant::now()<deadline,"album texture did not decode");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        texture_ready(&uri);
+        loader.0.lock().clear(); // Evict compressed bytes only.
+        assert_eq!(frame_lookup().0.urls,vec![uri.clone()],"resident texture remains valid");
+        ctx.forget_image(&uri); // Then evict the actual texture/decoder state.
+        assert!(ctx.try_load_bytes(&uri).is_err());
+        let (next,_)=resolve();
+        assert_ne!(next,uri,"fresh ticket must not reuse stale decoder result");
+        assert!(matches!(ctx.try_load_bytes(&next),Ok(BytesPoll::Ready{size:Some(size),..}) if size==egui::vec2(768.,768.)));
+        texture_ready(&next);
+        assert!(ctx.try_load_bytes(&uri).is_err());
+    }
+
+    #[test]
+    fn w52_album_read_scope_bounds_secondary_volume_and_stale_ticket() {
+        use super::*;
+        let temp=tempfile::tempdir().unwrap();
+        let root=temp.path().join("primary");
+        let secondary=temp.path().join("secondary");
+        let owned=secondary.join("steamapps/music/Synthetic Album");
+        let cache=root.join("appcache/librarycache/44");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::create_dir_all(&owned).unwrap();
+        let too_big=cache.join("album_cover.png");
+        std::fs::File::create(&too_big).unwrap().set_len(LOCAL_ART_MAX_BYTES+1).unwrap();
+        let corrupt=cache.join("albumcover.png");
+        std::fs::write(&corrupt,b"not an image").unwrap();
+        let cover=owned.join("cover.png");
+        image::RgbImage::new(350,340).save(&cover).unwrap();
+        let row=model::InstalledGame{app_id:44,name:"Synthetic".into(),install_dir:owned.clone(),
+            library:secondary.clone(),size_on_disk:0,last_updated:None,last_update_bytes:None,
+            last_played:None,playtime_minutes:None,state:model::InstallState::Installed};
+        let rows=[row.clone()];
+        assert!(crate::local_art::read_verified_art_source(&too_big,LOCAL_ART_MAX_BYTES).is_none());
+        assert!(crate::local_art::verified_art_dimensions(&corrupt,LOCAL_ART_MAX_BYTES).is_none());
+        assert!(album_thumbnail(b"not an image",AlbumSourceKind::Named).is_none());
+        assert!(!valid_album_dimensions(4097,4097,false));
+        assert!(valid_album_dimensions(3000,3000,true));
+        assert!(!valid_album_dimensions(350,340,true));
+        assert!(read_album_source(&root,45,&rows,"english").is_none(),"other AppID cannot borrow an installed cover");
+        assert!(read_album_source(&root,44,&[],"english").is_none(),"no manifest witness means no secondary read");
+        let source=read_album_source(&root,44,&rows,"english").unwrap();
+        assert_eq!(source.1,egui::vec2(350.,340.));
+        // Same AppID with a replaced install witness cannot retain prior art.
+        let mut moved=row.clone();moved.install_dir=secondary.join("steamapps/music/Moved");
+        assert_ne!(album_source_key(&root,44,"english",&rows),album_source_key(&root,44,"english",&[moved]));
+        let key=album_source_key(&root,44,"english",&rows);
+        let loader=LocalGameArtBytes::default();
+        let now=Instant::now();
+        let retired=loader.3.begin(key,now).unwrap();
+        loader.3.clear();
+        let current=loader.3.begin(key,now).unwrap();
+        assert!(!complete_album_source(&loader,key,retired,now,Some(source.clone())));
+        assert_eq!(loader.byte_size(),0);
+        assert!(complete_album_source(&loader,key,current,now,Some(source)));
+        let Some(ArtProbe::Checked(Some(uri)))=loader.3.get(key,now) else {panic!("current ticket did not publish")};
+        assert!(matches!(loader.load(&egui::Context::default(),&uri),
+            Ok(BytesPoll::Ready{size:Some(size),..}) if size==egui::vec2(350.,340.)));
+        assert!(loader.load(&egui::Context::default(),&file_url(cover).unwrap()).is_err());
+        // A same-App ordinary fallback is only accepted with its native
+        // orientation and the existing raw game-art dimensions restrictions.
+        image::RgbImage::new(300,450).save(cache.join("library_600x900.png")).unwrap();
+        assert_eq!(read_album_source(&root,44,&[],"english").unwrap().1,egui::vec2(300.,450.));
+        assert!(read_album_source(&root,45,&[],"english").is_none());
+    }
+
     #[test]
     fn w47_artwork_probe_bound_and_ticket_reject_late_publication() {
         use super::*;
