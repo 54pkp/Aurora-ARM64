@@ -257,6 +257,15 @@ impl Machine {
         }
     }
 
+    /// A room can still have an acknowledged membership during a media
+    /// outage. The UI then says Reconnecting, not InCall. Only the exact
+    /// current admitted call may take a pinned server move in either state.
+    pub(super) fn can_rejoin_room(&self, scope: VoiceCallScope) -> bool {
+        self.call_scope() == Some(scope)
+            && matches!(scope.target, CallTarget::Room { .. })
+            && self.active.as_ref().is_some_and(|active| active.joined)
+    }
+
     /// The actor must not bind a service chat ID before the reducer would
     /// accept that very receipt. A duplicate or wrong-stage reply can still
     /// carry the current turn's scope (the RPC generation alone is insufficient).
