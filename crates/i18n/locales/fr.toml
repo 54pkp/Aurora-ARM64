@@ -7064,3 +7064,5 @@
 "No gyro bias is applied to this game." = "Aucune correction du biais du gyroscope n’est appliquée à ce jeu."
 "Return to the game and keep the controller still. Calibration has 15 seconds from Start." = "Revenez au jeu et gardez la manette immobile. Vous avez 15 secondes dès le lancement de l’étalonnage."
 "The active account changed. Open this profile again." = "Le compte actif a changé. Rouvrez ce profil."
+"Image scale change was not confirmed. Check the current display." = "La modification de l’échelle de l’image n’a pas été confirmée. Vérifiez l’écran actuel."
+"Saved per external display for the current verified mode." = "Le réglage est enregistré séparément pour chaque écran externe dans le mode actuellement vérifié."
