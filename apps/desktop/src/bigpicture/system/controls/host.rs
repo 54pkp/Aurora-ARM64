@@ -1583,12 +1583,26 @@ impl<E: Executor> Host<E> {
         let before = net_diag::ethernet_samples(&self.exec.command("/usr/bin/nmcli", ROUTES)?)?;
         let proofs = before.iter().map(|sample| self.ethernet_witness(&owner, sample))
             .collect::<Option<Vec<_>>>()?;
-        let during = net_diag::ethernet_samples(&self.exec.command("/usr/bin/nmcli", ROUTES)?)?;
+        // Rates are separate optional evidence, bracketed by the same
+        // device/activation/carrier/route/service proofs as the address group.
+        // A missing property does not invalidate otherwise proven IP data.
+        let rates = before.iter().zip(&proofs).map(|(sample, proof)| {
+            if !proof.carrier || sample.state != 100 || sample.activation.is_none() {
+                return None;
+            }
+            let raw = self.nm_wifi_properties(&owner, &sample.device_path,
+                "org.freedesktop.NetworkManager.Device.Wired", &["Speed"])?;
+            net_diag::decode_nm_link_rate(&raw, true)
+        }).collect::<Vec<_>>();
+        let mut during = net_diag::ethernet_samples(&self.exec.command("/usr/bin/nmcli", ROUTES)?)?;
         if during != before || during.iter().zip(&proofs)
             .any(|(sample, proof)| self.ethernet_witness(&owner, sample).as_ref() != Some(proof))
             || self.nm_service_owner().as_deref() != Some(owner.as_str())
         {
             return None;
+        }
+        for (sample, rate) in during.iter_mut().zip(rates) {
+            sample.routes.link_rate_kbps = rate;
         }
         net_diag::project_ethernet(during, proofs)
     }
@@ -1658,6 +1672,13 @@ impl<E: Executor> Host<E> {
                 if fields.next().is_some() { return None; }
                 net_diag::decode_wifi_broadcast(ssid, strength)
             });
+            // An active AP object (not an SSID or AP advertised maximum)
+            // binds the negotiated Wireless.Bitrate to this association.
+            let link_rate_kbps = witness.ap.as_ref().and_then(|_| {
+                let raw = self.nm_wifi_properties(owner, &before.device_path,
+                    "org.freedesktop.NetworkManager.Device.Wireless", &["Bitrate"])?;
+                net_diag::decode_nm_link_rate(&raw, false)
+            });
             let proxy = self.read_profile_proxy_mode(owner, before);
             if self.wifi_route_witness(owner, before).as_ref() != Some(&witness)
                 || self.exec.command("/usr/bin/nmcli", IDENTITY).as_deref()
@@ -1666,7 +1687,9 @@ impl<E: Executor> Host<E> {
             {
                 return None;
             }
-            Some((witness.finish(routes, ipv6, proxy, ap), observed_at))
+            let mut group = witness.finish(routes, ipv6, proxy, ap);
+            group.link_rate_kbps = link_rate_kbps;
+            Some((group, observed_at))
         })();
         (detail, readback)
     }
@@ -2452,6 +2475,7 @@ mod w41_bound_wifi_tests {
     const ACTIVE_AP: &str = "/usr/bin/busctl --system --no-pager get-property :1.22 /org/freedesktop/NetworkManager/Devices/4 org.freedesktop.NetworkManager.Device.Wireless ActiveAccessPoint";
     const DEFAULTS: &str = "/usr/bin/busctl --system --no-pager get-property :1.22 /org/freedesktop/NetworkManager/ActiveConnection/9 org.freedesktop.NetworkManager.Connection.Active Default Default6";
     const AP: &str = "/usr/bin/busctl --system --no-pager get-property :1.22 /org/freedesktop/NetworkManager/AccessPoint/6 org.freedesktop.NetworkManager.AccessPoint Ssid Strength";
+    const BITRATE: &str = "/usr/bin/busctl --system --no-pager get-property :1.22 /org/freedesktop/NetworkManager/Devices/4 org.freedesktop.NetworkManager.Device.Wireless Bitrate";
     const UUID: &str = "/usr/bin/busctl --system --no-pager get-property :1.22 /org/freedesktop/NetworkManager/ActiveConnection/9 org.freedesktop.NetworkManager.Connection.Active Uuid";
 
     const LINK: &str = concat!(
@@ -2487,6 +2511,7 @@ mod w41_bound_wifi_tests {
     const ETH_QUERY: &str = "/usr/bin/nmcli --wait 1 --colors no -t -f GENERAL.DEVICE,GENERAL.TYPE,GENERAL.STATE,GENERAL.DBUS-PATH,GENERAL.CON-PATH,IP4.ADDRESS,IP4.GATEWAY,IP4.DNS,IP6.ADDRESS,IP6.GATEWAY,IP6.DNS device show";
     const ETH_CONFIG: &str = "/usr/bin/busctl --system --no-pager get-property :1.22 /org/freedesktop/NetworkManager/Devices/8 org.freedesktop.NetworkManager.Device DeviceType State ActiveConnection Ip4Config Ip6Config Ip4Connectivity Ip6Connectivity";
     const ETH_CARRIER: &str = "/usr/bin/busctl --system --no-pager get-property :1.22 /org/freedesktop/NetworkManager/Devices/8 org.freedesktop.NetworkManager.Device.Wired Carrier";
+    const ETH_SPEED: &str = "/usr/bin/busctl --system --no-pager get-property :1.22 /org/freedesktop/NetworkManager/Devices/8 org.freedesktop.NetworkManager.Device.Wired Speed";
     const ETH_DEFAULT: &str = "/usr/bin/busctl --system --no-pager get-property :1.22 /org/freedesktop/NetworkManager/ActiveConnection/14 org.freedesktop.NetworkManager.Connection.Active Default Default6";
     const ETH_DEVICE: &str = concat!(
         "GENERAL.DEVICE:eth-fixture\nGENERAL.TYPE:ethernet\nGENERAL.STATE:100 (connected)\n",
@@ -2515,6 +2540,7 @@ mod w41_bound_wifi_tests {
             script.push(ETH_CONFIG, ETH_WITNESS);
             script.push(ETH_CARRIER, "b true");
             script.push(ETH_DEFAULT, "b true\nb false\n");
+            script.push(ETH_SPEED, "u 2500");
             // Cables and routes have independent receipts; Wi-Fi disappearance
             // is irrelevant to the Ethernet bracket.
             script.push(ETH_QUERY, after.as_str());
@@ -2530,7 +2556,9 @@ mod w41_bound_wifi_tests {
             let result = host.read_bound_ethernet();
             assert_eq!(result.is_some(), accepted);
             if let Some(readback) = result {
-                assert_eq!(readback.routes.unwrap().gateway4, "192.0.2.1");
+                let routes = readback.routes.unwrap();
+                assert_eq!(routes.gateway4, "192.0.2.1");
+                assert_eq!(routes.link_rate_kbps, Some(2_500_000));
             }
             assert!(host.exec.0.is_empty());
         }
@@ -2547,6 +2575,7 @@ mod w41_bound_wifi_tests {
             "{LINK}GENERAL.CONNECTION:profile alias\nIP6.ADDRESS[1]:fe80::1234/64\nIP6.ADDRESS[2]:2001:db8::17/64\nIP6.GATEWAY:fe80::1\nIP6.DNS[1]:2001:db8::53\n"
         ));
         script.push(AP, "ay 4 65 58 92 66\ny 0\n");
+        script.push(BITRATE, "u 866700");
         script.0.push_back((UUID, None)); // Exact mode may independently be unknown.
         script.push(CONFIG, DEVICE_CONFIG);
         script.push(ACTIVE_AP, after_ap);
@@ -2564,6 +2593,7 @@ mod w41_bound_wifi_tests {
         let (_, scoped) = host.read_bound_wifi_details();
         let (sample, _) = scoped.expect("stable documented fixture");
         assert_eq!(sample.ap.unwrap(), net_diag::WifiBroadcast { ssid: "A:\\B".to_owned(), signal: Some(0) });
+        assert_eq!(sample.link_rate_kbps, Some(866_700));
         assert!(sample.network.detail.ssid.is_empty());
         assert!(sample.network.detail.ip4_address.is_empty());
         assert_eq!(sample.network.detail.dns, ["2001:db8::53"]);
@@ -2571,6 +2601,20 @@ mod w41_bound_wifi_tests {
         assert_eq!(sample.ipv6.address.unwrap().1, 64);
         assert_eq!(sample.ipv6.gateway.unwrap().to_string(), "fe80::1");
         assert!(host.exec.0.is_empty());
+    }
+
+    #[test]
+    fn w52_bound_wifi_missing_rate_preserves_routes_without_signal_fallback() {
+        for property in [None, Some("u 0".into()), Some("y 75".into())] {
+            let mut host = fixture(AP6, true, Some("s \":1.22\""));
+            host.exec.0.iter_mut().find(|(command, _)| *command == BITRATE).unwrap().1 = property;
+            let (_, scoped) = host.read_bound_wifi_details();
+            let sample = scoped.unwrap().0;
+            assert_eq!(sample.link_rate_kbps, None);
+            assert!(sample.ap.is_some());
+            assert!(sample.ipv6.address.is_some());
+            assert!(host.exec.0.is_empty());
+        }
     }
 
     #[test]
