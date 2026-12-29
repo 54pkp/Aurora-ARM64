@@ -29,7 +29,9 @@ impl TriggerClick {
                 // of any same-side trigger already queued for this frame.
                 self.retired_lift[idx] |= self.retired[idx];
                 self.retired[idx] = false;
-            } else if !accept {
+            } else if !accept || !valid_contact(finger) {
+                // Even when clicks are accepted, a malformed active sample owns
+                // that side's queued trigger until the neutral batch drains.
                 self.retired[idx] = true;
             }
             self.accepted[idx] = accept;
@@ -175,6 +177,61 @@ mod tests {
         gate.observe(contacts, true);
         assert_eq!(gate.plan((ViewportId::ROOT, 1), true, [true; 2], contacts),
             ([false; 2], [true; 2]));
+    }
+
+    #[test]
+    fn w52_invalid_contact_lift_quarantines_queued_rt_without_consuming_bare_lt() {
+        let valid = client::TouchpadFinger { down: true, x: 0.5, y: 0.5, click: false };
+        let neutral = [client::TouchpadFinger::default(); 2];
+        let frame = |n| (ViewportId::ROOT, n);
+        let invalid = [
+            client::TouchpadFinger { x: f32::NAN, ..valid },
+            client::TouchpadFinger { y: f32::INFINITY, ..valid },
+            client::TouchpadFinger { x: -0.01, ..valid },
+            client::TouchpadFinger { y: 1.01, ..valid },
+            client::TouchpadFinger { down: false, click: true, ..valid },
+        ];
+        for malformed in invalid {
+            let mut gate = TriggerClick::default();
+            gate.observe([neutral[0], malformed], true);
+            gate.observe(neutral, true);
+            // The RT edge belongs to the invalid contact, not legacy Submit.
+            // A simultaneous unclaimed LT still falls through to legacy Shift.
+            assert_eq!(gate.plan(frame(1), true, [true; 2], neutral),
+                ([false; 2], [false, true]), "{malformed_x:?}, {malformed_y:?}",
+                malformed_x = malformed.x, malformed_y = malformed.y);
+            assert_eq!(gate.plan(frame(1), false, [false, true], neutral),
+                ([false; 2], [false, true]));
+            assert_eq!(gate.plan(frame(2), true, [false, true], neutral),
+                ([false; 2], [false; 2]));
+        }
+    }
+
+    #[test]
+    fn w52_invalid_rt_cannot_borrow_same_batch_replacement_or_block_valid_lt() {
+        let left = client::TouchpadFinger { down: true, x: 0.0, y: 1.0, click: false };
+        let right = client::TouchpadFinger { x: 1.0, y: 0.0, ..left };
+        let invalid = client::TouchpadFinger { y: f32::NEG_INFINITY, ..right };
+        let neutral = client::TouchpadFinger::default();
+        let frame = |n| (ViewportId::ROOT, n);
+        let mut gate = TriggerClick::default();
+
+        gate.observe([left, invalid], true);
+        gate.observe([left, right], true); // Coordinates alone cannot rearm a hold.
+        assert_eq!(gate.plan(frame(1), true, [true; 2], [left, right]),
+            ([true, false], [true; 2]));
+        gate.observe([left, neutral], true);
+        gate.observe([left, right], true); // Old RT must not select this new cap.
+        assert_eq!(gate.plan(frame(2), true, [true; 2], [left, right]),
+            ([true, false], [true; 2]));
+        assert_eq!(gate.plan(frame(3), true, [false, true], [left, right]),
+            ([false, true], [false, true]));
+
+        gate.observe([left, invalid], true);
+        gate.observe([neutral; 2], true);
+        let _ = gate.plan(frame(4), true, [false; 2], [neutral; 2]);
+        assert_eq!(gate.plan(frame(5), true, [false, true], [neutral; 2]),
+            ([false; 2], [false; 2]));
     }
 
     #[test]
