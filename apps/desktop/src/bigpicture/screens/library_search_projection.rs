@@ -214,6 +214,44 @@ impl Visit {
         (changed, arrival_changed && back && !changed)
     }
 
+    /// Carry a paint-only local focus target across an availability change.
+    /// The old input key and all Store projection state still retire in sync;
+    /// only the current grid can attest that the re-keyed row still exists.
+    pub(super) fn sync_with_local_focus(
+        &mut self,
+        owner: Owner,
+        query: &str,
+        edit_epoch: u64,
+        arrival: u64,
+        back: bool,
+        focused: Option<FocusAnchor>,
+    ) -> (bool, bool, Option<FocusAnchor>) {
+        let local = focused.filter(|&anchor| {
+            self.focus_anchor == Some(anchor)
+                && self.anchor_current(anchor)
+                && self.arrival == Some(arrival)
+                && self.query == query
+                && self.edit_epoch == edit_epoch
+                && self.owner.as_ref().is_some_and(|old| {
+                    old != &owner
+                        && old.country == owner.country
+                        && old.keeps_category_for(&owner)
+                })
+                && matches!(
+                    anchor,
+                    FocusAnchor::Row(RowKey { source: Source::Library, .. })
+                        | FocusAnchor::Shortcut(_)
+                )
+        });
+        let (changed, returned) = self.sync(owner, query, edit_epoch, arrival, back);
+        let local = local.and_then(|anchor| match anchor {
+            FocusAnchor::Row(key) => Some(FocusAnchor::Row(self.key(Source::Library, key.app))),
+            FocusAnchor::Shortcut(key) => self.shortcut_key(key.key).map(FocusAnchor::Shortcut),
+            _ => None,
+        });
+        (changed, returned, local)
+    }
+
     pub(super) fn fresh_store_slot(&self) -> bool {
         !self.store_issued
     }
@@ -890,6 +928,83 @@ mod tests {
         }
         assert!(!Owner { account: 0, online: false, ..online.clone() }.current_offline());
         assert!(!Owner { demo: true, online: false, ..online }.current_offline());
+    }
+
+    #[test]
+    fn w52_availability_keeps_only_focused_local_identity_with_a_fresh_key() {
+        let online = owner(7, "schinese");
+        let offline = Owner { online: false, ..online.clone() };
+        let query = "星河 xing";
+        let mut view = Visit::default();
+        view.sync_session((7, 19));
+        view.sync(online.clone(), query, 1, 8, false);
+        let old_store = view.key(Source::Store, 42);
+        view.observe_store(true, &Projection::Ready(vec![42]));
+        view.set_source_count(Source::Store, Some(23));
+        let old_more = view.store_more_key().unwrap();
+        let old_row = view.key(Source::Library, 42);
+        let old_focus = FocusAnchor::Row(old_row);
+        view.remember_focus(old_focus);
+
+        let (changed, returned, new_focus) =
+            view.sync_with_local_focus(offline.clone(), query, 1, 8, false, Some(old_focus));
+        let new_row = view.key(Source::Library, 42);
+        assert_eq!((changed, returned, new_focus), (true, false, Some(FocusAnchor::Row(new_row))));
+        assert_ne!(old_row, new_row);
+        assert!(!view.current(old_row, &offline, query, 1));
+        assert!(!view.current(old_store, &offline, query, 1));
+        assert!(!view.more_current(old_more, &offline, query, 1));
+        assert!(view.focus_anchor().is_none(), "only a current paint can re-admit the focus key");
+        assert!(view.store_more_key().is_none());
+
+        let shortcut = egui::Id::new("w52-offline-shortcut");
+        let old_shortcut = view.shortcut_key(shortcut).unwrap();
+        let shortcut_focus = FocusAnchor::Shortcut(old_shortcut);
+        view.remember_focus(shortcut_focus);
+        let (_, _, new_focus) =
+            view.sync_with_local_focus(online.clone(), query, 1, 8, false, Some(shortcut_focus));
+        assert_eq!(new_focus, view.shortcut_key(shortcut).map(FocusAnchor::Shortcut));
+        assert!(!view.shortcut_current(old_shortcut, &online, query, 1));
+        assert_eq!(view.store_poll(&online, (7, 19), query, 1, query, false), Some(true));
+        assert!(!view.more_current(old_more, &online, query, 1));
+    }
+
+    #[test]
+    fn w52_focus_is_not_carried_across_edit_visit_owner_country_or_missing_focus() {
+        let online = Owner { country: Some("CN".into()), ..owner(7, "schinese") };
+        let offline = Owner { online: false, ..online.clone() };
+        let query = "xing he";
+        let mut view = Visit::default();
+        view.sync_session((7, 19));
+        view.sync(online, query, 1, 8, false);
+        let local = FocusAnchor::Row(view.key(Source::Library, 42));
+        view.remember_focus(local);
+
+        for (owner, q, edit, arrival, back, focused) in [
+            (offline.clone(), query, 1, 8, false, None),
+            (offline.clone(), "xing", 1, 8, false, Some(local)),
+            (offline.clone(), query, 2, 8, false, Some(local)),
+            (offline.clone(), query, 1, 9, false, Some(local)),
+            (offline.clone(), query, 1, 9, true, Some(local)),
+            (Owner { country: None, ..offline.clone() }, query, 1, 8, false, Some(local)),
+            (Owner { account: 8, ..offline.clone() }, query, 1, 8, false, Some(local)),
+            (Owner { language: "english", ..offline.clone() }, query, 1, 8, false, Some(local)),
+        ] {
+            assert_eq!(
+                view.clone().sync_with_local_focus(owner, q, edit, arrival, back, focused).2,
+                None,
+            );
+        }
+        let mut store_view = view.clone();
+        let store_focus = FocusAnchor::Row(store_view.key(Source::Store, 42));
+        store_view.remember_focus(store_focus);
+        assert_eq!(store_view.focus_anchor(), Some(store_focus));
+        assert!(store_view.sync_with_local_focus(
+            offline.clone(), query, 1, 8, false, Some(store_focus),
+        ).2.is_none());
+
+        assert!(view.sync_session((7, 20)));
+        assert!(view.sync_with_local_focus(offline, query, 1, 8, false, Some(local)).2.is_none());
     }
 
     #[test]
