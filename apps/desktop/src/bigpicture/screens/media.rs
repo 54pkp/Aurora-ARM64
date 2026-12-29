@@ -659,10 +659,50 @@ enum EntrySource {
     Recordings,
 }
 
+// Sorting keeps the established snapshots/keys; the displayed timestamp
+// has a separate provenance. A filename alone is not a recording receipt.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum MediaTime {
+    Recorded(u64),
+    Modified(u64),
+    CloudCreated(u64),
+    #[default]
+    Unknown,
+}
+
+impl MediaTime {
+    fn modified(value: Option<SystemTime>) -> Self {
+        value.and_then(|time| time.duration_since(SystemTime::UNIX_EPOCH).ok())
+            .map(|elapsed| elapsed.as_secs()).filter(|&secs| secs != 0)
+            .map(Self::Modified).unwrap_or_default()
+    }
+
+    fn recording(parsed: Option<u64>, owned: bool, file_time: Option<SystemTime>) -> Self {
+        // Only an already admitted exact managed publication gives its
+        // producer-assigned recording-name timestamp meaning. It is not a
+        // claim about the first decoded frame or the trim/export finish.
+        if let Some(secs) = parsed.filter(|&secs| secs != 0
+            && SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(secs)).is_some())
+            && owned
+        {
+            return Self::Recorded(secs);
+        }
+        Self::modified(file_time)
+    }
+
+    fn seconds(self) -> Option<u64> {
+        match self {
+            Self::Recorded(secs) | Self::Modified(secs) | Self::CloudCreated(secs) if secs != 0 => Some(secs),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct MediaEntry {
     thumb_stamp: Option<FileStamp>,
     modified: SystemTime,
+    display_time: MediaTime,
     name: std::ffi::OsString,
     size_bytes: u64,
     duration_ms: Option<u64>,
@@ -744,6 +784,7 @@ struct Album {
     names: Vec<std::ffi::OsString>,
     thumb_stamps: Vec<Option<FileStamp>>,
     modified: Vec<SystemTime>,
+    display_times: Vec<MediaTime>,
     sizes: Vec<u64>,
     durations: Vec<Option<u64>>,
     sources: Vec<EntrySource>,
@@ -1042,6 +1083,7 @@ fn scan_filtered_impl(
                     files.push(MediaEntry {
                         thumb_stamp: Some(thumb_stamp),
                         modified: meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+                        display_time: MediaTime::modified(meta.modified().ok()),
                         name, size_bytes: meta.len(), duration_ms: None,
                         source: EntrySource::GameShots(game_shots.len()),
                     });
@@ -1082,6 +1124,7 @@ fn scan_filtered_impl(
                 } else { None };
                 files.push(MediaEntry {
                     thumb_stamp, name, modified: meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+                    display_time: MediaTime::modified(meta.modified().ok()),
                     size_bytes: meta.len(), duration_ms, source: EntrySource::Primary,
                 });
             }
@@ -1153,6 +1196,7 @@ fn scan_filtered_impl(
                 files.push(MediaEntry {
                     thumb_stamp: entry_stamp(&entry.file_name(), &meta),
                     modified,
+                    display_time: MediaTime::recording(parsed_ts, publication.is_some(), meta.modified().ok()),
                     name,
                     size_bytes: meta.len(),
                     duration_ms,
@@ -1170,6 +1214,7 @@ fn scan_filtered_impl(
 
     sort_entries(&mut files, order);
     let modified = files.iter().map(|entry| entry.modified).collect();
+    let display_times = files.iter().map(|entry| entry.display_time).collect();
     let thumb_stamps = files.iter().map(|entry| entry.thumb_stamp).collect();
     let sizes = files.iter().map(|entry| entry.size_bytes).collect();
     let durations = files.iter().map(|entry| entry.duration_ms).collect();
@@ -1184,6 +1229,7 @@ fn scan_filtered_impl(
         names,
         thumb_stamps,
         modified,
+        display_times,
         sizes,
         durations,
         sources,
@@ -1696,7 +1742,7 @@ impl Album {
         { return None; }
         if let Some(i) = self.names.iter().enumerate().position(|(i, n)|
             self.sources[i] == EntrySource::Recordings && n.as_os_str() == name) {
-            self.names.remove(i); self.thumb_stamps.remove(i); self.modified.remove(i); self.sizes.remove(i);
+            self.names.remove(i); self.thumb_stamps.remove(i); self.modified.remove(i); self.display_times.remove(i); self.sizes.remove(i);
             self.durations.remove(i); self.sources.remove(i);
         }
         let i = self.names.iter().enumerate().position(|(i, n)|
@@ -1704,6 +1750,8 @@ impl Album {
             .unwrap_or(self.names.len());
         self.names.insert(i, name.to_os_string()); self.thumb_stamps.insert(i, Some(opened_stamp));
         self.modified.insert(i, modified);
+        // upsert_trim receives the already verified local publication stamp.
+        self.display_times.insert(i, MediaTime::recording(ts, true, meta.modified().ok()));
         self.sizes.insert(i, meta.len()); self.durations.insert(i, duration);
         self.sources.insert(i, EntrySource::Recordings);
         Some(())
@@ -1964,6 +2012,9 @@ impl Album {
                     self.names.remove(self.at);
                     self.thumb_stamps.remove(self.at);
                     self.modified.remove(self.at);
+                    if self.at < self.display_times.len() {
+                        self.display_times.remove(self.at);
+                    }
                     if self.at < self.sizes.len() {
                         self.sizes.remove(self.at);
                     }
@@ -2304,26 +2355,116 @@ fn civil_ymd_from_unix_days(days_since_epoch: i64) -> (i64, u32, u32) {
     (y + i64::from(m <= 2), m as u32, d as u32)
 }
 
-fn format_media_date_group(modified: SystemTime, now_unix: u64) -> String {
-    let ts = modified
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .ok()
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    if ts == 0 {
-        return t!("Never").to_owned();
+// Same native timezone policy as the date/time shown in the desktop:
+// ask libc about this exact instant (including historical DST), not the
+// current offset. If conversion fails, do not pass UTC off as local time.
+fn local_media_epoch(secs: u64) -> Option<i64> {
+    let clock = libc::time_t::try_from(secs).ok()?;
+    let mut local = std::mem::MaybeUninit::<libc::tm>::uninit();
+    // SAFETY: libc writes only this caller-owned tm on a non-null return.
+    let offset = unsafe {
+        if libc::localtime_r(&clock, local.as_mut_ptr()).is_null() { return None; }
+        local.assume_init().tm_gmtoff as i64
+    };
+    i64::try_from(secs).ok()?.checked_add(offset)
+}
+
+fn format_media_local_day(local: i64) -> String {
+    let (year, month, day) = civil_ymd_from_unix_days(local.div_euclid(86_400));
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+fn format_media_date_group(time: MediaTime, now_unix: u64, local: impl Fn(u64) -> Option<i64>) -> String {
+    let Some(secs) = time.seconds() else { return t!("Unknown").to_owned(); };
+    let Some(item) = local(secs) else { return t!("Unknown").to_owned(); };
+    // A future same-day value is an absolute date, never "Today".
+    if secs > now_unix {
+        return format_media_local_day(item);
     }
-    let today = now_unix / 86_400;
-    let item_day = ts / 86_400;
-    let diff = today.saturating_sub(item_day);
-    match diff {
-        0 => t!("Today").to_owned(),
-        1 => t!("Yesterday").to_owned(),
-        2..=30 => t!("{n} days ago", n = diff),
-        _ => {
-            let (year, month, day) = civil_ymd_from_unix_days(item_day as i64);
-            format!("{year:04}-{month:02}-{day:02}")
+    let Some(now) = local(now_unix) else { return format_media_local_day(item); };
+    match now.div_euclid(86_400).checked_sub(item.div_euclid(86_400)) {
+        Some(0) => t!("Today").to_owned(),
+        Some(1) => t!("Yesterday").to_owned(),
+        Some(diff @ 2..=30) => t!("{n} days ago", n = diff),
+        _ => format_media_local_day(item),
+    }
+}
+
+fn format_media_timestamp(time: MediaTime, local: impl Fn(u64) -> Option<i64>) -> String {
+    let label = match time {
+        MediaTime::Modified(_) => t!("Modified").to_owned(),
+        // Reuse translated labels, without claiming a frame capture time.
+        MediaTime::Recorded(_) => format!("{} · {}", t!("Game Recording"), t!("DATE")),
+        MediaTime::CloudCreated(_) | MediaTime::Unknown => t!("DATE").to_owned(),
+    };
+    let Some(epoch) = time.seconds().and_then(local) else {
+        return format!("{label}: {}", t!("Unknown"));
+    };
+    let wall = epoch.rem_euclid(86_400);
+    format!("{label}: {} {:02}:{:02}", format_media_local_day(epoch), wall / 3600, wall / 60 % 60)
+}
+
+fn media_row_time(row: &SteamMediaRow, album: Option<&Album>) -> MediaTime {
+    if let Some(shot) = &row.cloud {
+        return if shot.created == 0 { MediaTime::Unknown } else { MediaTime::CloudCreated(shot.created) };
+    }
+    album.and_then(|album| {
+        let key = row.thumb.as_ref()?;
+        // A stale cached row cannot acquire the replacement's date by index.
+        if album.thumb_stamps.get(row.index).copied().flatten() != Some(key.stamp)
+            || album.entry_path(row.index).as_ref() != Some(&key.path)
+        {
+            return None;
         }
+        album.display_times.get(row.index).copied()
+    }).unwrap_or_default()
+}
+
+// Presentation only: never use the filter caption or game display name as
+// identity. Local and cloud rows keep their original selection/ordering keys.
+fn media_row_game_name(row: &SteamMediaRow, resolve: impl Fn(AppId) -> String) -> String {
+    row.app_id.filter(|&id| id != 0).map(resolve)
+        .unwrap_or_else(|| t!("Unknown game").to_owned())
+}
+
+// Retain the established card, title, badge and hit geometry. Give the exact
+// game, duration/size and date independent bounded ink instead of one long
+// metadata string whose game title can eat the real readbacks.
+fn paint_media_list_identity_row(
+    p: &egui::Painter, layout: &steam_skin_views::MediaListRowLayout,
+    view: &MediaItemView, game_name: &str, dated: &str,
+    texture: Option<(egui::TextureId, [usize; 2])>, selected: bool, focused: bool, scale: f32,
+) {
+    let mut shell = view.clone();
+    if shell.title.is_empty() { shell.title = game_name.to_owned(); }
+    shell.game_name.clear();
+    // Keep timestamp: the shared painter also uses it for the original
+    // right-card blue duration/type readback. Clearing it would mislabel
+    // a recording as a screenshot.
+    steam_skin_views::paint_media_list_row(p, layout, &shell, texture, selected, focused, scale);
+    let s = if scale.is_finite() && scale > 0.0 { scale.clamp(0.5, 3.0) } else { 1.0 };
+    let card = layout.left_card;
+    let pad = (16.0 * s).min(card.width() * 0.15);
+    let title_bottom = card.top() + 14.0 * s + (card.height() * 0.45).max(20.0 * s);
+    let top = title_bottom.min(card.bottom());
+    let bottom = (card.bottom() - 4.0 * s).max(top);
+    let rect = Rect::from_min_max(pos2(card.left() + pad, top), pos2(card.right() - pad, bottom));
+    if !rect.is_positive() { return; }
+    // Replace only the old left metadata ink (right card, title, badge and
+    // selection frame were already painted). The inset excludes the frame.
+    let metadata = p.with_clip_rect(rect.intersect(p.clip_rect()));
+    let background = if selected && !focused { steam_skin_views::STEAM_SURFACE_HOVER }
+        else { steam_skin_views::MEDIA_LIST_CARD_BG };
+    metadata.rect_filled(rect, CornerRadius::ZERO, background);
+    let lines = [game_name, view.timestamp.as_str(), dated];
+    let count = lines.iter().filter(|line| !line.is_empty()).count().max(1);
+    let h = rect.height() / count as f32;
+    for (i, line) in lines.into_iter().filter(|line| !line.is_empty()).enumerate() {
+        let band = Rect::from_min_size(pos2(rect.left(), rect.top() + i as f32 * h), vec2(rect.width(), h));
+        steam_skin_views::fit_label(
+            &metadata, band, Align2::LEFT_CENTER, line, w::font_medium(13.0 * s),
+            steam_skin_views::STEAM_TEXT_MUTED,
+        );
     }
 }
 
@@ -2351,11 +2492,12 @@ fn build_steam_media_items(
             let timestamp = match recording_duration.as_deref() {
                 Some(duration) => {
                     let size = album.sizes.get(index).copied().unwrap_or(0);
+                    let duration = if duration.is_empty() { t!("Duration unknown") } else { duration };
                     if size > 0 {
-                        let duration = if duration.is_empty() { t!("Duration unknown") } else { duration };
                         format!("{duration} · {}", recording::format_size_bytes(size))
                     } else {
-                        t!("Game clips").to_owned()
+                        // A missing size cannot suppress a measured duration.
+                        duration.to_owned()
                     }
                 }
                 None => String::new(),
@@ -2369,7 +2511,11 @@ fn build_steam_media_items(
                 modified,
                 view: MediaItemView {
                     title: std::mem::take(titles.get_mut(index)?),
-                    game_name: game_name.to_owned(),
+                    game_name: if scope_id != 0 {
+                        game_name.to_owned()
+                    } else {
+                        app_id.map(|id| format!("App #{id}")).unwrap_or_else(|| t!("Unknown game").to_owned())
+                    },
                     timestamp,
                     local_only: true,
                 },
@@ -8250,7 +8396,7 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
     p.rect_filled(area, egui::CornerRadius::ZERO, SpPalette::GREYNEUTRAL_2);
 
     let known_name = |app_id| known_steam_media_game_name(f.app, app_id);
-    let resolve_game_name = |app_id| known_name(app_id).map(str::to_owned)
+    let resolve_game_name = |app_id| known_name(app_id).filter(|name| !name.trim().is_empty()).map(str::to_owned)
         .unwrap_or_else(|| format!("App #{app_id}"));
     let game_title = resolve_game_name(id);
     let total_shots = bp.media.album.as_ref().filter(|_| same).map_or(0, |a| a.names.len());
@@ -8406,11 +8552,8 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
         let mut last_game: Option<(Option<AppId>, String)> = None;
 
         for (row_idx, row) in page_items.iter().enumerate() {
-            let date_label = format_media_date_group(row.modified, now_unix);
-            let item_game = row
-                .app_id
-                .map(&resolve_game_name)
-                .unwrap_or_else(|| row.view.game_name.clone());
+            let date_label = format_media_date_group(media_row_time(row, bp.media.album.as_ref()), now_unix, local_media_epoch);
+            let item_game = media_row_game_name(row, &resolve_game_name);
             let date_changed = last_date.as_deref() != Some(date_label.as_str());
             if date_changed {
                 if last_date.is_some() {
@@ -8706,14 +8849,11 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
                                 || bp.media.visible_card_thumb(row, f.app, ui.ctx()),
                                 |shot| cloud_texture(ui.ctx(), shot.thumb_url())));
                             let tex = thumb.and_then(CardThumb::texture);
-                            steam_skin_views::paint_media_list_row(
-                                &grid_p,
-                                layout,
-                                &row.view,
-                                tex,
-                                row.cloud.is_none() && abs_idx == active_idx,
-                                tile_hit.focused,
-                                scale,
+                            let item_game = media_row_game_name(row, &resolve_game_name);
+                            let dated = format_media_timestamp(media_row_time(row, bp.media.album.as_ref()), local_media_epoch);
+                            paint_media_list_identity_row(
+                                &grid_p, layout, &row.view, &item_game, &dated, tex,
+                                row.cloud.is_none() && abs_idx == active_idx, tile_hit.focused, scale,
                             );
                             paint_card_status(&grid_p, layout.thumb_rect, thumb, scale);
                             if interact && requested_tab.is_none() && tile_hit.activated && !bp.focus.moved {
@@ -9976,7 +10116,7 @@ mod tests {
         let mut album = Album {
             dir: None, path: PathBuf::new(), game_shots: Vec::new(), recordings_dir: None,
             recordings_path: None, names: vec!["old".into(), "card".into()],
-            thumb_stamps: vec![None, Some(FileStamp(1, 2, 3, 4, 5, (0, 0)))], modified: Vec::new(),
+            thumb_stamps: vec![None, Some(FileStamp(1, 2, 3, 4, 5, (0, 0)))], modified: Vec::new(), display_times: vec![MediaTime::Unknown; 2],
             sizes: Vec::new(), durations: Vec::new(), sources: vec![EntrySource::Primary; 2],
             at: 1, label: String::new(), inspected: None, selected_id: None,
         };
@@ -9995,7 +10135,7 @@ mod tests {
             game_shots: Vec::new(), recordings_dir: None, recordings_path: None,
             names: vec!["a.mp4".into(), "b.mp4".into()],
             thumb_stamps: stamps.into_iter().map(Some).collect(),
-            modified: vec![SystemTime::UNIX_EPOCH; 2], sizes: vec![1, 1],
+            modified: vec![SystemTime::UNIX_EPOCH; 2], display_times: vec![MediaTime::Unknown; 2], sizes: vec![1, 1],
             durations: vec![Some(3000); 2], sources: vec![EntrySource::Primary; 2],
             at: 0, label: "a.mp4".into(), inspected: Some(stamps[0]),
             selected_id: Some(FileIdentity(stamps[0].0, stamps[0].1)),
@@ -10774,7 +10914,7 @@ mod tests {
             dir: None, path: PathBuf::from("/synthetic/screenshots"), game_shots: Vec::new(),
             recordings_dir: None, recordings_path: None, names: vec!["shot.png".into()],
             thumb_stamps: vec![None], modified: vec![SystemTime::UNIX_EPOCH + Duration::from_secs(12345)],
-            sizes: vec![321], durations: vec![None], sources: vec![EntrySource::Primary], at: 0,
+            display_times: vec![MediaTime::Modified(12345)], sizes: vec![321], durations: vec![None], sources: vec![EntrySource::Primary], at: 0,
             label: "Fixture".into(), inspected: None, selected_id: None,
         };
         let owner = 76561197960265729;
@@ -10958,7 +11098,7 @@ mod tests {
             dir: None, path: PathBuf::from("/synthetic/screenshots"), game_shots: Vec::new(),
             recordings_dir: None, recordings_path: None, names: vec!["shot.png".into()],
             thumb_stamps: vec![None], modified: vec![SystemTime::UNIX_EPOCH + Duration::from_secs(12345)],
-            sizes: vec![320], durations: vec![None], sources: vec![EntrySource::Primary], at: 0,
+            display_times: vec![MediaTime::Modified(12345)], sizes: vec![320], durations: vec![None], sources: vec![EntrySource::Primary], at: 0,
             label: "Fixture".into(), inspected: None, selected_id: None,
         };
         let mut cached = CloudGalleryProjection::default();
@@ -11265,12 +11405,131 @@ mod tests {
     }
 
     #[test]
+    fn w52_media_row_local_clock_and_provenance_are_explicit() {
+        let day = 86_400u64;
+        let mtime = SystemTime::UNIX_EPOCH + Duration::from_secs(20_500 * day + 15 * 3600);
+        let modified = MediaTime::modified(Some(mtime));
+        let ts = modified.seconds().unwrap();
+        assert_eq!(MediaTime::recording(Some(ts + 3600), false, Some(mtime)), modified);
+        assert_eq!(MediaTime::recording(Some(ts + 3600), true, Some(mtime)), MediaTime::Recorded(ts + 3600));
+        assert_eq!(MediaTime::recording(Some(0), true, Some(mtime)), modified);
+        assert_eq!(MediaTime::modified(None), MediaTime::Unknown);
+        assert_eq!(MediaTime::modified(Some(SystemTime::UNIX_EPOCH)), MediaTime::Unknown);
+        assert_eq!(MediaTime::modified(SystemTime::UNIX_EPOCH.checked_sub(Duration::from_secs(1))), MediaTime::Unknown);
+        let utc = |secs| i64::try_from(secs).ok();
+        let east = |secs| i64::try_from(secs).ok()?.checked_add(8 * 3600);
+        let west = |secs| i64::try_from(secs).ok()?.checked_sub(8 * 3600);
+        let now = ts + 2 * 3600;
+        crate::builtin::with_language(i18n::Lang::English, || {
+            assert_eq!(format_media_date_group(modified, now, utc), "Today");
+            assert_eq!(format_media_date_group(modified, now, east), "Yesterday");
+            assert_eq!(format_media_date_group(modified, now, west), "Today");
+            // Same-day future, next-day future, and missing timezone all
+            // decline today's relative label.
+            for clock in [now + 60, now + day] {
+                let label = format_media_date_group(MediaTime::Recorded(clock), now, utc);
+                assert_ne!(label, "Today");
+                assert!(label.contains('-'));
+            }
+            assert_eq!(format_media_date_group(MediaTime::Unknown, now, utc), "Unknown");
+            assert_eq!(format_media_date_group(modified, now, |_| None), "Unknown");
+            assert!(format_media_timestamp(modified, east).starts_with("Modified: "));
+            assert!(format_media_timestamp(modified, east).ends_with("23:00"));
+            assert!(format_media_timestamp(MediaTime::Recorded(ts), east).starts_with("Game Recording"));
+            assert!(!format_media_timestamp(MediaTime::CloudCreated(ts), east).starts_with("Modified"));
+            assert!(format_media_timestamp(MediaTime::Unknown, utc).ends_with("Unknown"));
+            // Distinct offsets on either side of DST are evaluated for the
+            // actual timestamp, not borrowed from the current instant.
+            let transition = |secs| i64::try_from(secs).ok()?.checked_add(if secs < now { 3600 } else { 7200 });
+            assert!(format_media_timestamp(modified, transition).ends_with("16:00"));
+            assert!(format_media_timestamp(MediaTime::Recorded(now), transition).ends_with("19:00"));
+        });
+    }
+
+    #[test]
+    fn w52_media_row_exact_game_and_time_never_adopt_filter_or_replacement() {
+        let mut row = synthetic_strip_row("same.png", 10, 0);
+        row.view.game_name = "All Games".into();
+        let resolve = |app| match app {
+            101 => "Exact first game".to_owned(),
+            202 => "Exact second game".to_owned(),
+            _ => format!("App #{app}"),
+        };
+        crate::builtin::with_language(i18n::Lang::English, || {
+            row.app_id = Some(101);
+            assert_eq!(media_row_game_name(&row, resolve), "Exact first game");
+            row.app_id = Some(202);
+            assert_eq!(media_row_game_name(&row, resolve), "Exact second game");
+            row.app_id = Some(999);
+            assert_eq!(media_row_game_name(&row, resolve), "App #999");
+            for id in [None, Some(0)] {
+                row.app_id = id;
+                assert_eq!(media_row_game_name(&row, resolve), "Unknown game");
+            }
+        });
+        // A copied title/index alone cannot attach cached local time to
+        // another row; the exact path and file stamp must still agree.
+        let temp = tempfile::tempdir().unwrap();
+        let a = FileStamp(1, 2, 1, 4, 5, (6, 7));
+        let b = FileStamp(1, 3, 1, 4, 5, (6, 7));
+        let mut album = w44_option_album(temp.path(), [a, b]);
+        album.display_times = vec![MediaTime::Modified(5), MediaTime::Recorded(9)];
+        let rows = build_steam_media_items(&album, "All Games", 0, steam_album_window(2), MediaTab::All);
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|r| r.view.game_name != "All Games"));
+        assert_eq!(media_row_time(&rows[0], Some(&album)), MediaTime::Modified(5));
+        assert_eq!(media_row_time(&rows[1], Some(&album)), MediaTime::Recorded(9));
+        album.thumb_stamps[0] = Some(b);
+        assert_eq!(media_row_time(&rows[0], Some(&album)), MediaTime::Unknown);
+        assert_eq!(media_row_time(&rows[1], Some(&album)), MediaTime::Recorded(9));
+        assert_eq!(media_row_time(&rows[1], None), MediaTime::Unknown);
+        assert_eq!(media_row_time(&row, Some(&album)), MediaTime::Unknown);
+    }
+
+    #[test]
+    fn w52_media_row_identity_metadata_preserves_clip_type_and_bounded_readbacks_at_scale() {
+        fn collect_text(shape: &egui::Shape, text: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(t) => text.push(t.galley.text().to_owned()),
+                egui::Shape::Vec(shapes) => for shape in shapes { collect_text(shape, text); },
+                _ => {}
+            }
+        }
+        crate::builtin::with_language(i18n::Lang::English, || {
+            for scale in [1.0_f32, 1.25, 1.5] {
+                let ctx = egui::Context::default();
+                ui::install_fonts(&ctx);
+                let screen = Rect::from_min_size(Pos2::ZERO, vec2(1100.0, 600.0));
+                let title = "Long synthetic recording title ".repeat(8);
+                let view = MediaItemView { title, game_name: "Wrong filter".into(),
+                    timestamp: "2:59 · 42 MB".into(), local_only: true };
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    let layout = steam_skin_views::layout_media_list_single_row(
+                        Rect::from_min_size(pos2(16.0, 16.0), vec2(1000.0, 123.0 * scale)), scale);
+                    paint_media_list_identity_row(
+                        ui.painter(), &layout, &view, "Exact game fixture",
+                        "Modified: 2026-12-28 23:30", None, true, false, scale,
+                    );
+                });
+                let mut text = Vec::new();
+                for shape in &out.shapes { collect_text(&shape.shape, &mut text); }
+                out.textures_delta.clear();
+                assert!(text.iter().any(|t| t.contains("Exact game fixture")));
+                assert!(text.iter().any(|t| t.contains("Modified: 2026-12-28 23:30")));
+                assert!(text.iter().any(|t| t.contains("2:59 · 42 MB")));
+                assert!(text.iter().all(|t| !t.contains("Wrong filter") && !t.contains("Screenshots")));
+            }
+        });
+    }
+
+    #[test]
     fn deterministic_sort_breaks_timestamp_and_case_ties_consistently() {
         let t1 = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
         let t2 = SystemTime::UNIX_EPOCH + Duration::from_secs(200);
         let entry = |secs: SystemTime, name: &str| MediaEntry {
             thumb_stamp: None,
             modified: secs,
+            display_time: MediaTime::modified(Some(secs)),
             name: name.into(),
             size_bytes: 0,
             duration_ms: None,
@@ -13937,10 +14196,11 @@ mod tests {
         let three_days = SystemTime::UNIX_EPOCH + Duration::from_secs(now - 3 * day);
         let older = SystemTime::UNIX_EPOCH + Duration::from_secs(now - 60 * day);
         crate::builtin::with_language(i18n::Lang::English, || {
-            assert_eq!(format_media_date_group(today, now), "Today");
-            assert_eq!(format_media_date_group(yesterday, now), "Yesterday");
-            assert_eq!(format_media_date_group(three_days, now), "3 days ago");
-            assert!(format_media_date_group(older, now).contains('-'));
+            let utc = |secs| i64::try_from(secs).ok();
+            assert_eq!(format_media_date_group(MediaTime::modified(Some(today)), now, utc), "Today");
+            assert_eq!(format_media_date_group(MediaTime::modified(Some(yesterday)), now, utc), "Yesterday");
+            assert_eq!(format_media_date_group(MediaTime::modified(Some(three_days)), now, utc), "3 days ago");
+            assert!(format_media_date_group(MediaTime::modified(Some(older)), now, utc).contains('-'));
         });
     }
 }
