@@ -254,6 +254,45 @@ pub enum MagnifierZoom {
     X3_0,
 }
 
+// Legacy accessibility files wrote X2_0 even when the fixed 1.5x lens
+// had never been adjusted. Keep that wire field intact. An explicit choice
+// lives alongside it, so an old automatic seed and a new 2x choice differ.
+const MAGNIFIER_OVERRIDE: &str = "magnifier_zoom_override_pct";
+pub(crate) const MAGNIFIER_ZOOM_STEPS: [u16; 3] = [150, 200, 300];
+
+impl MagnifierZoom {
+    fn from_pct(pct: u16) -> Option<Self> {
+        match pct {
+            150 => Some(Self::X1_5),
+            200 => Some(Self::X2_0),
+            300 => Some(Self::X3_0),
+            _ => None,
+        }
+    }
+
+    fn legacy_lens(self) -> Self {
+        match self {
+            Self::X2_0 => Self::X1_5,
+            other => other,
+        }
+    }
+}
+
+/// Read the same bounded choice in the launcher, overlay, and display row.
+/// Unknown future choices stay in the raw preferences on unrelated edits.
+pub(crate) fn effective_magnifier_zoom(prefs: &AccessibilityConfig) -> f32 {
+    let selection = prefs.opaque_fields.0.get(MAGNIFIER_OVERRIDE)
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|pct| u16::try_from(pct).ok())
+        .and_then(MagnifierZoom::from_pct)
+        .unwrap_or_else(|| prefs.magnifier_zoom.legacy_lens());
+    match selection {
+        MagnifierZoom::X1_5 => 1.5,
+        MagnifierZoom::X2_0 => 2.0,
+        MagnifierZoom::X3_0 => 3.0,
+    }
+}
+
 /// UI labels for the Steam Game Mode Accessibility settings screen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AccessibilityLabels {
@@ -339,6 +378,18 @@ impl Default for AccessibilityConfig {
 }
 
 impl AccessibilityConfig {
+
+    /// Apply only a supported slider stop to the candidate preferences.
+    /// Returning to the previous lens removes only our explicit override.
+    pub(crate) fn set_magnifier_zoom_pct(&mut self, pct: u16) -> bool {
+        let Some(zoom) = MagnifierZoom::from_pct(pct) else { return false; };
+        if zoom == self.magnifier_zoom.legacy_lens() {
+            self.opaque_fields.0.remove(MAGNIFIER_OVERRIDE);
+        } else {
+            self.opaque_fields.0.insert(MAGNIFIER_OVERRIDE.to_owned(), pct.into());
+        }
+        true
+    }
 
     /// Missing, malformed or legacy visual-hint data never grants speech.
     pub(crate) fn reader_settings(&self) -> ReaderSettings {
@@ -574,6 +625,80 @@ mod tests {
                 assert_eq!(view_scale_preference(&cfg, 1.0), Some(manual));
             }
         }
+    }
+
+    #[test]
+    fn w52_lens_legacy_and_explicit_two_x_have_distinct_reversible_wire_values() {
+        use super::super::display_ergonomics::merge_preference_fields;
+        use serde_json::json;
+
+        assert_eq!(effective_magnifier_zoom(&AccessibilityConfig::default()), 1.5);
+        assert_eq!(MAGNIFIER_ZOOM_STEPS, [150, 200, 300]);
+        for (seed, initial) in [
+            (json!({}), 150),
+            (json!({"magnifier_zoom":"1.5x"}), 150),
+            (json!({"magnifier_zoom":"2.0x"}), 150),
+            (json!({"magnifier_zoom":"3.0x"}), 300),
+        ] {
+            let mut raw = seed;
+            raw["ui_text_scale_pct"] = json!(125);
+            raw["ui_view_scale"] = json!({"auto":{"restore":1.5}});
+            raw[READER_SETTINGS_KEY] = json!({"enabled":false,"future":null});
+            raw["future_layout"] = json!([4,"fixture"]);
+            let original = raw.clone();
+            let mut live = AccessibilityConfig::from_json(&raw.to_string()).unwrap();
+            assert_eq!(effective_magnifier_zoom(&live), f32::from(initial) / 100.0);
+            for pct in [200, 300, 150, 200, initial] {
+                let mut desired = live.clone();
+                assert!(desired.set_magnifier_zoom_pct(pct));
+                // The production field merge must handle both insertion and
+                // removal, including a sparse file without a legacy field.
+                live = merge_preference_fields(&live, &desired, &live, &mut raw).unwrap();
+                assert_eq!(live, desired);
+                assert_eq!(raw.get("magnifier_zoom"), original.get("magnifier_zoom"));
+                let loaded = AccessibilityConfig::from_json(&raw.to_string()).unwrap();
+                assert_eq!(effective_magnifier_zoom(&loaded), f32::from(pct) / 100.0);
+                let mut untouched = raw.clone();
+                untouched.as_object_mut().unwrap().remove(MAGNIFIER_OVERRIDE);
+                assert_eq!(untouched, original);
+            }
+            assert_eq!(raw, original);
+        }
+    }
+
+    #[test]
+    fn w52_lens_rejects_unknown_stops_and_conflicting_edits_keeps_siblings() {
+        use super::super::display_ergonomics::merge_preference_fields;
+        use serde_json::json;
+
+        for value in [json!(65536 + 200), json!(-1), json!(180), json!("200"), json!({"future":2})] {
+            let mut cfg = AccessibilityConfig::from_json(&json!({(MAGNIFIER_OVERRIDE):value}).to_string()).unwrap();
+            assert_eq!(effective_magnifier_zoom(&cfg), 1.5);
+            let before = cfg.clone();
+            for bad in [0, 100, 149, 151, 199, 201, 250, 301, u16::MAX] {
+                assert!(!cfg.set_magnifier_zoom_pct(bad));
+                assert_eq!(cfg, before);
+            }
+            cfg.high_contrast = true;
+            let saved: serde_json::Value = serde_json::from_str(&cfg.to_json_pretty().unwrap()).unwrap();
+            assert_eq!(saved[MAGNIFIER_OVERRIDE], value);
+        }
+
+        let expected = AccessibilityConfig::default();
+        let mut desired = expected.clone();
+        assert!(desired.set_magnifier_zoom_pct(200));
+        let mut disk = expected.clone();
+        disk.reduced_motion = true;
+        let mut raw = serde_json::to_value(&disk).unwrap();
+        let merged = merge_preference_fields(&expected, &desired, &disk, &mut raw).unwrap();
+        assert!(merged.reduced_motion);
+        assert_eq!(effective_magnifier_zoom(&merged), 2.0);
+
+        assert!(disk.set_magnifier_zoom_pct(300));
+        let mut raw = serde_json::to_value(&disk).unwrap();
+        let conflict = merge_preference_fields(&expected, &desired, &disk, &mut raw).unwrap_err();
+        assert_eq!(conflict.kind(), std::io::ErrorKind::WouldBlock);
+        assert_eq!(raw, serde_json::to_value(&disk).unwrap());
     }
 
     #[test]
