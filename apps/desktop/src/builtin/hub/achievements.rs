@@ -3,7 +3,7 @@
 
 use super::{HubView, Io, View};
 use crate::bigpicture::{self as bp,RunningAchievementControl as AchControl,LauncherAchievementControl as PadControl};
-use crate::builtin::achievement_summary::{completion_stats, model_global_percent};
+use crate::builtin::achievement_summary::{achievement_rarity_number, completion_stats, model_global_percent};
 use client::Command;
 use client::hub::Request;
 use egui::{Align, Align2, CornerRadius, Layout, Rect, Sense, Ui, vec2};
@@ -702,7 +702,7 @@ fn detail_header(ui: &mut Ui, t: &Theme, app: AppId, name: &str,
                 let (done, all, pct, ratio) = completion_stats(done, all);
                 ui.add(egui::Label::new(w::text_semibold(
                     t!("{done} of {all} ({pct}%)", done=done, all=all,pct=pct), 14.0,t.text)).wrap());
-                w::progress(ui, t, ratio, ui.available_width());
+                achievement_progress(ui, t, ratio);
             } else {
                 ui.label(w::text(t!("Achievements"), 14.0, t.text_dim));
                 ui.label(w::text(t!("Unavailable"), 13.0, t.text_faint));
@@ -1035,8 +1035,33 @@ fn rarity_order(left: Option<f32>, right: Option<f32>) -> std::cmp::Ordering {
 }
 
 fn rarity_label(percent: f32) -> String {
-    let pct = if percent < 0.05 { "<0.1".to_owned() } else { format!("{percent:.1}") };
+    // Same decimal contract as the separately signed shared formatter. The
+    // current base may still contain its earlier implementation.
+    let number = achievement_rarity_number(percent);
+    let pct = if percent < 100.0 && number == "100.0" {
+        ">99.9".to_owned()
+    } else {
+        number
+    };
     t!("{pct}% of players", pct = pct)
+}
+
+/// A finite partial rate/count must leave at least one logical point of
+/// unfilled track (half for sub-two-point tracks). Full and zero are exact;
+/// the displayed numeric value and ordering remain the actual source values.
+fn achievement_paint_ratio(width: f32, ratio: f32) -> f32 {
+    if !width.is_finite() || width <= 0.0 || !ratio.is_finite() || ratio <= 0.0 {
+        0.0
+    } else if ratio >= 1.0 {
+        1.0
+    } else {
+        ratio.min((width - 1.0_f32.min(width * 0.5)) / width)
+    }
+}
+
+fn achievement_progress(ui: &mut Ui, t: &Theme, ratio: f32) {
+    let width = ui.available_width();
+    w::progress(ui, t, achievement_paint_ratio(width, ratio), width);
 }
 
 fn is_hidden_for_viewer(mine: &Achievement, other: Option<&Achievement>) -> bool {
@@ -1132,7 +1157,7 @@ fn summary(ui: &mut Ui, t: &Theme, avatar: &str, who: &str, done: usize, all: us
                     ui.label(w::text(t!("{done} of {all} ({pct}%)", done = done, all = all, pct = pct), 12.5, t.text_dim));
                 });
             });
-            w::progress(ui, t, ratio, ui.available_width());
+            achievement_progress(ui, t, ratio);
         });
     });
 }
@@ -1224,7 +1249,7 @@ fn row(
         let label_x = if let Some(percent) = percent.filter(|_| bar_w > 0.0) {
             let bar = Rect::from_min_size(egui::pos2(x, r.bottom() - 12.0), vec2(bar_w, 4.0));
             clip.rect_filled(bar, CornerRadius::same(2), t.raised);
-            clip.rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * (percent / 100.0), 4.0)), CornerRadius::same(2), t.accent.gamma_multiply(0.7));
+            clip.rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * achievement_paint_ratio(bar.width(), percent / 100.0), 4.0)), CornerRadius::same(2), t.accent.gamma_multiply(0.7));
             bar.right() + 8.0
         } else {
             x
@@ -1469,13 +1494,39 @@ mod tests {
         }
         assert_eq!(model_global_percent(12.5), Some(12.5));
         assert_eq!(model_global_percent(100.0), Some(100.0));
-        assert!(rarity_label(0.001).contains("<0.1"));
+        assert_eq!(rarity_label(0.001), t!("{pct}% of players", pct = "<0.1"));
+        assert_eq!(rarity_label(99.94), t!("{pct}% of players", pct = "99.9"));
+        assert_eq!(rarity_label(99.99), t!("{pct}% of players", pct = ">99.9"));
+        assert_eq!(rarity_label(100.0), t!("{pct}% of players", pct = "100.0"));
         assert!(rarity_order(Some(42.0), None).is_lt());
         let mut hidden = ach("Hidden", "hide.png", "", false, true);
         hidden.global_percent = 2.5;
         assert_eq!(visible_rarity(&hidden, None, true), None);
         hidden.unlocked = true;
         assert_eq!(visible_rarity(&hidden, None, true), Some(2.5));
+    }
+
+    #[test]
+    fn w52_near_full_rarity_and_counts_keep_an_unfilled_track() {
+        let high = f32::from_bits(100.0_f32.to_bits() - 1);
+        assert_eq!(rarity_label(high), t!("{pct}% of players", pct = ">99.9"));
+        assert!(rarity_order(Some(99.94), Some(99.99)).is_lt());
+        assert!(rarity_order(Some(99.99), Some(100.0)).is_lt());
+        let (_, _, count_pct, count_ratio) = completion_stats(199, 200);
+        assert_eq!(count_pct, 99);
+        for scale in [0.85, 1.0, 1.42, 1.5] {
+            for width in [32.0 * scale, 200.0 * scale] {
+                assert_eq!(achievement_paint_ratio(width, 1.0), 1.0);
+                assert_eq!(achievement_paint_ratio(width, 0.0), 0.0);
+                assert_eq!(achievement_paint_ratio(width, 0.0001), 0.0001);
+                for partial in [count_ratio, 99.99 / 100.0, high / 100.0] {
+                    assert!(width * achievement_paint_ratio(width, partial) <= width - 0.99);
+                }
+            }
+        }
+        assert_eq!(achievement_paint_ratio(1.0, 0.995), 0.5);
+        assert_eq!(achievement_paint_ratio(0.0, 0.995), 0.0);
+        assert_eq!(achievement_paint_ratio(f32::NAN, 0.995), 0.0);
     }
 
     #[test]

@@ -25,6 +25,7 @@ use egui::{
     Align2, Color32, CornerRadius, Id, Painter, Pos2, Rect, Stroke, StrokeKind, Ui, pos2, vec2,
 };
 use crate::app::SteamApp;
+use crate::builtin::achievement_summary::completion_stats;
 use crate::builtin::store::{StoreShot, StoreShotFeed};
 use i18n::t;
 use model::{AppId, LibraryLogoAnchor, SteamId, art};
@@ -4543,7 +4544,7 @@ fn paint_detail_facts(p: &Painter, stats_rect: Rect, entries: &[FactPaint], styl
             let round = primitives::corner_radius(h * 0.5);
             clipped.rect_filled(track, round, SpPalette::GREYNEUTRAL_8);
             if frac > 0.0 {
-                let fill = Rect::from_min_size(track.min, vec2(track.width() * frac, h));
+                let fill = Rect::from_min_size(track.min, vec2(achievement_fill_width(track.width(), frac, 0.0), h));
                 let color = if frac >= 1.0 { SpPalette::PLAY_GREEN } else { SpPalette::BLUE_8 };
                 clipped.rect_filled(fill, primitives::corner_radius(h.min(fill.width()) * 0.5), color);
             }
@@ -4615,8 +4616,21 @@ fn inline_achievement_progress(unlocked: usize, total: usize) -> Option<(usize, 
     if total == 0 {
         return None;
     }
-    let unlocked = unlocked.min(total);
-    Some((unlocked, unlocked as f32 / total as f32))
+    let (unlocked, _, _, ratio) = completion_stats(unlocked, total);
+    Some((unlocked, ratio))
+}
+
+/// Keep a visible unfilled end for genuinely incomplete progress even when
+/// the true deficit is smaller than a display point. Never change the count.
+fn achievement_fill_width(width: f32, fraction: f32, minimum_fill: f32) -> f32 {
+    if !fraction.is_finite() || !width.is_finite() || fraction <= 0.0 || width <= 0.0 {
+        return 0.0;
+    }
+    if fraction >= 1.0 {
+        return width;
+    }
+    let max_partial = width - 1.0_f32.min(width * 0.5);
+    (width * fraction).max(minimum_fill).min(max_partial)
 }
 
 /// Keep the count readable first. If the current column can't fit both,
@@ -5957,6 +5971,14 @@ fn achievement_summary_galleys(p: &Painter, width: f32, s: f32, title: &str, sum
     (wrapped(title), wrapped(summary), true)
 }
 
+fn detail_achievement_card_progress(unlocked: usize, total: usize) -> Option<(String, f32)> {
+    if total == 0 {
+        return None;
+    }
+    let (done, total, pct, ratio) = completion_stats(unlocked, total);
+    Some((format!("{done} / {total} ({pct}%)"), ratio))
+}
+
 fn draw_your_stuff_tab(
     bp: &mut BigPicture,
     ui: &Ui,
@@ -5992,15 +6014,15 @@ fn draw_your_stuff_tab(
     );
     y += header_h + header_gap;
 
-    if achievement.is_none_or(|view| view.keep_summary) && model.achievements_total > 0 {
+    if achievement.is_none_or(|view| view.keep_summary)
+        && let Some((summary_txt, frac)) = detail_achievement_card_progress(
+            model.achievements_unlocked, model.achievements_total,
+        )
+    {
         // Official tb1d1.detail.achievements.layout.json Nodes 17-20:
         // 70 CSS px translucent rgba(103,112,123,0.20) card, 12px bold #dcdedf summary,
         // and 8px pill track in rgb(61,68,80) (#3d4450) with #1a9fff / #59bf40 fill.
-        let unlocked = model.achievements_unlocked.min(model.achievements_total);
-        let frac = (unlocked as f32 / model.achievements_total as f32).clamp(0.0, 1.0);
-        let pct = (frac * 100.0).round() as u32;
         let title_txt = format!("{}  {}", icons::TROPHY, t!("Achievements"));
-        let summary_txt = format!("{unlocked} / {} ({pct}%)", model.achievements_total);
         let (title_galley, summary_galley, stacked) =
             achievement_summary_galleys(ui.painter(), width, s, &title_txt, &summary_txt);
         let bar_y = if stacked {
@@ -6031,7 +6053,7 @@ fn draw_your_stuff_tab(
         let bar_cr = primitives::corner_radius(bar_h * 0.5);
         p.rect_filled(bar_rect, bar_cr, SpPalette::GREYNEUTRAL_8);
         if frac > 0.0 {
-            let fill_w = (bar_rect.width() * frac).max(bar_h.min(bar_rect.width()));
+            let fill_w = achievement_fill_width(bar_rect.width(), frac, bar_h);
             let fill_col = if frac >= 1.0 {
                 SpPalette::PLAY_GREEN
             } else {
@@ -11543,6 +11565,34 @@ mod tests {
         assert_eq!(inline_achievement_progress(0, 2), Some((0, 0.0)));
         assert_eq!(inline_achievement_progress(1, 2), Some((1, 0.5)));
         assert_eq!(inline_achievement_progress(10, 2), Some((2, 1.0)));
+        assert_eq!(inline_achievement_progress(199, 200), Some((199, 0.995)));
+        let (done, ratio) = inline_achievement_progress(usize::MAX - 1, usize::MAX).unwrap();
+        assert_eq!(done, usize::MAX - 1);
+        assert!(ratio < 1.0);
+    }
+
+    #[test]
+    fn w52_achievement_card_counts_never_round_incomplete_to_full() {
+        assert_eq!(detail_achievement_card_progress(17, 0), None);
+        assert_eq!(detail_achievement_card_progress(0, 200), Some(("0 / 200 (0%)".into(), 0.0)));
+        assert_eq!(detail_achievement_card_progress(199, 200), Some(("199 / 200 (99%)".into(), 0.995)));
+        assert_eq!(detail_achievement_card_progress(200, 200), Some(("200 / 200 (100%)".into(), 1.0)));
+        assert_eq!(detail_achievement_card_progress(201, 200), Some(("200 / 200 (100%)".into(), 1.0)));
+        assert_eq!(detail_achievement_card_progress(1, 10_000).unwrap().0, "1 / 10000 (0%)");
+        let (label, ratio) = detail_achievement_card_progress(usize::MAX - 1, usize::MAX).unwrap();
+        assert_eq!(label, format!("{} / {} (99%)", usize::MAX - 1, usize::MAX));
+        assert!(ratio < 1.0);
+        for scale in [0.85, 1.0, 1.42, 1.5] {
+            let width = 64.0 * scale;
+            for minimum in [0.0, 8.0 * scale] {
+                assert_eq!(achievement_fill_width(width, 1.0, minimum), width);
+                assert_eq!(achievement_fill_width(width, 0.0, minimum), 0.0);
+                assert!(achievement_fill_width(width, 0.0001, minimum) > 0.0);
+                assert!(achievement_fill_width(width, 0.995, minimum) <= width - 1.0);
+                assert!(achievement_fill_width(width, ratio, minimum) <= width - 1.0);
+            }
+        }
+        assert_eq!(achievement_fill_width(1.0, 0.995, 8.0), 0.5);
     }
 
     #[test]
@@ -11565,6 +11615,8 @@ mod tests {
             (1, 2, 120.0, false, Some(0.5)),
             (0, 2, 120.0, false, Some(0.0)),
             (8, 2, 120.0, false, Some(1.0)),
+            (199, 200, 180.0, false, Some(0.995)),
+            (200, 200, 180.0, false, Some(1.0)),
             (150, 200, 60.0, false, None),
             (5, 0, 120.0, false, None),
             (1, 2, 120.0, true, None),
@@ -11602,7 +11654,13 @@ mod tests {
                 assert_eq!(fills.len(), (frac > 0.0) as usize);
                 if let [fill] = fills.as_slice() {
                     assert_eq!(fill.min, track.min);
-                    assert!((fill.width() - track.width() * frac).abs() < 0.001);
+                    if unlocked == 199 && total == 200 {
+                        assert!(green.is_empty());
+                        assert!(fill.width() <= track.width() - 0.99);
+                        assert!((fill.width() - (track.width() * frac).min(track.width() - 1.0)).abs() < 0.001);
+                    } else {
+                        assert!((fill.width() - track.width() * frac).abs() < 0.001);
+                    }
                 }
             } else {
                 assert!(blue.is_empty() && green.is_empty());
@@ -11721,17 +11779,20 @@ mod tests {
         let ctx = egui::Context::default();
         ui::install_fonts(&ctx);
         let title = "Достижения и полная коллекция";
-        let summary = "100000 / 999999 (10%)";
+        let near = detail_achievement_card_progress(999998, 999999).unwrap().0;
+        assert_eq!(near, "999998 / 999999 (99%)");
         let mut out = ctx.run_ui(Default::default(), |ui| {
-            for s in [1.0, 1.42, 1.5] {
-                let (a,b,stacked) = achievement_summary_galleys(ui.painter(), 180.0, s, title, summary);
-                assert!(stacked && !a.elided && !b.elided);
-                assert_eq!(a.text(), title);
-                assert_eq!(b.text(), summary);
-                assert!(a.size().x <= 180.0 - 28.0*s + 0.1);
-                assert!(b.size().x <= 180.0 - 28.0*s + 0.1);
-                let (_,_,stacked) = achievement_summary_galleys(ui.painter(), 1000.0, s, title, summary);
-                assert!(!stacked);
+            for summary in ["100000 / 999999 (10%)", near.as_str()] {
+                for s in [1.0, 1.42, 1.5] {
+                    let (a,b,stacked) = achievement_summary_galleys(ui.painter(), 180.0, s, title, summary);
+                    assert!(stacked && !a.elided && !b.elided);
+                    assert_eq!(a.text(), title);
+                    assert_eq!(b.text(), summary);
+                    assert!(a.size().x <= 180.0 - 28.0*s + 0.1);
+                    assert!(b.size().x <= 180.0 - 28.0*s + 0.1);
+                    let (_,_,stacked) = achievement_summary_galleys(ui.painter(), 1000.0, s, title, summary);
+                    assert!(!stacked);
+                }
             }
         });
         out.textures_delta.clear();
