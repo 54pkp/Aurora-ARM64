@@ -320,6 +320,42 @@ impl Plan {
         }
     }
 
+    fn activation_readback(
+        &self,
+        graph: Option<&Graph>,
+        pid: u32,
+        inlet: Option<&Node>,
+        outlet: Option<&Node>,
+        saw_inlet_default: &mut bool,
+    ) -> Readback {
+        let Some(graph) = graph else { return Readback::Unavailable };
+        let (Some(inlet), Some(outlet)) = (inlet, outlet) else { return Readback::Revoked };
+        if !self.same_policy(graph) || !self.same_target(graph)
+            || graph.owned(&self.inlet, "Audio/Sink", &self.group, pid).as_ref() != Some(inlet)
+            || graph.owned(&self.outlet, "Stream/Output/Audio", &self.group, pid).as_ref()
+                != Some(outlet)
+        {
+            return Readback::Revoked;
+        }
+        if graph.default != self.inlet {
+            // The exact previous default can still be visible before the
+            // permitted write propagates, not after our inlet was observed.
+            return if !*saw_inlet_default && graph.default == self.target.node.name {
+                Readback::Unavailable
+            } else {
+                Readback::Revoked
+            };
+        }
+        *saw_inlet_default = true;
+        if graph.pair(self, pid, &self.target).is_some() && graph.no_bypass(&self.target, outlet) {
+            Readback::Confirmed
+        } else {
+            // Same graph and owners; permit links to settle without reasserting
+            // the default. Only an exact, complete, unbypassed route can win.
+            Readback::Unavailable
+        }
+    }
+
     fn can_restore(&self, graph: &Graph, pid: u32, published: Option<&Node>) -> bool {
         self.same_policy(graph) && self.same_target(graph) && graph.default == self.inlet
             && graph.owned(&self.inlet,"Audio/Sink",&self.group,pid)
@@ -453,12 +489,23 @@ mod runtime {
                         self.outlet = Some(outlet);
                         if !current() { return false; }
                         if graph.default != self.plan.inlet && !set_default(&self.plan.inlet,current) { return false; }
-                        // Confirmation is a new observation after the write;
-                        // don't keep reasserting a default if policy chooses another.
+                        // Resample only in the original confirmation window.
+                        // A proved route change retires this attempt, rather
+                        // than allowing a later sample to revive its lease.
                         let confirm_until = Instant::now() + Duration::from_millis(1800);
-                        while current() && Instant::now() < confirm_until && self.alive() {
-                            if self.confirmed(current) { return true; }
-                            std::thread::sleep(Duration::from_millis(40));
+                        let confirm_current = || current() && Instant::now() < confirm_until;
+                        let mut saw_inlet_default = graph.default == self.plan.inlet;
+                        while confirm_current() && self.alive() {
+                            let observed = observe(&confirm_current);
+                            if !confirm_current() || !self.alive() { return false; }
+                            match self.plan.activation_readback(
+                                observed.as_ref(), pid, self.inlet.as_ref(), self.outlet.as_ref(),
+                                &mut saw_inlet_default,
+                            ) {
+                                Readback::Confirmed => return true,
+                                Readback::Revoked => return false,
+                                Readback::Unavailable => std::thread::sleep(Duration::from_millis(40)),
+                            }
                         }
                         return false;
                     }
@@ -467,10 +514,6 @@ mod runtime {
             }
             false
         }
-        fn confirmed(&mut self, current: &impl Fn() -> bool) -> bool {
-            self.readback(current) == Readback::Confirmed
-        }
-
         pub(crate) fn readback(&mut self, current: &impl Fn() -> bool) -> Readback {
             if !current() || !self.alive() {
                 return Readback::Revoked;
@@ -626,6 +669,70 @@ mod tests {
         rows[4]["info"]["props"]["object.serial"] = json!(500);
         let replaced = graph(&rows, &plan.inlet).unwrap();
         assert_eq!(classify(Some(&replaced)), Readback::Revoked);
+    }
+
+    #[test]
+    fn w52_mono_activation_waits_for_original_default_and_exact_links_only() {
+        let mut rows = graph_rows();
+        let original_name = "alsa_output.card.stereo";
+        let plan = Plan::new(&graph(&rows, original_name).unwrap(), "test").unwrap();
+        create(&mut rows, &plan);
+        let active = graph(&rows, &plan.inlet).unwrap();
+        let (inlet, outlet) = active.pair(&plan, 44, &plan.target).unwrap();
+        let mut saw_inlet = false;
+        let mut poll = |g| plan.activation_readback(g, 44, Some(&inlet), Some(&outlet), &mut saw_inlet);
+        let torn = graph(&rows, original_name);
+        assert!(torn.is_none());
+        assert_eq!(poll(torn.as_ref()), Readback::Unavailable);
+        let mut before = rows.clone();
+        before[2]["metadata"][0]["value"]["name"] = json!(original_name);
+        let before = graph(&before, original_name).unwrap();
+        assert_eq!(poll(Some(&before)), Readback::Unavailable);
+        assert_eq!(poll(Some(&before)), Readback::Unavailable); // duplicate observation
+        let mut settling = rows.clone();
+        settling.pop(); // Same owned endpoint/default, one playback link not ready.
+        let settling = graph(&settling, &plan.inlet).unwrap();
+        assert_eq!(poll(Some(&settling)), Readback::Unavailable);
+        assert_eq!(poll(Some(&before)), Readback::Revoked); // Reverted after inlet was observed.
+        let mut fresh_attempt = false;
+        assert_eq!(
+            plan.activation_readback(Some(&active), 44, Some(&inlet), Some(&outlet), &mut fresh_attempt),
+            Readback::Confirmed
+        );
+        assert!(fresh_attempt);
+    }
+
+    #[test]
+    fn w52_mono_activation_rejects_switched_default_and_bluetooth_replacement() {
+        let mut rows = graph_rows();
+        let bt_name = "bluez_output.fixture.stereo";
+        rows[2]["metadata"][0]["value"]["name"] = json!(bt_name);
+        rows[2]["metadata"][1]["value"]["name"] = json!(bt_name);
+        rows[3]["info"]["props"]["device.api"] = json!("bluez5");
+        rows[4]["info"]["props"]["node.name"] = json!(bt_name);
+        let plan = Plan::new(&graph(&rows, bt_name).unwrap(), "bt").unwrap();
+        create(&mut rows, &plan);
+        let active = graph(&rows, &plan.inlet).unwrap();
+        let (inlet, outlet) = active.pair(&plan, 44, &plan.target).unwrap();
+
+        let mut switched = rows.clone();
+        switched[2]["metadata"][0]["value"]["name"] = json!("other_output");
+        let switched = graph(&switched, "other_output").unwrap();
+        let mut unplugged = rows.clone();
+        unplugged.remove(4);
+        let unplugged = graph(&unplugged, &plan.inlet).unwrap();
+        let mut replugged = rows.clone();
+        replugged[3]["info"]["props"]["object.serial"] = json!(400);
+        let replugged = graph(&replugged, &plan.inlet).unwrap();
+
+        for observed in [&switched, &unplugged, &replugged] {
+            let mut saw_inlet = false;
+            assert_eq!(
+                plan.activation_readback(Some(observed), 44, Some(&inlet), Some(&outlet), &mut saw_inlet),
+                Readback::Revoked
+            );
+            assert!(!plan.can_restore(observed, 44, Some(&inlet)));
+        }
     }
 
     #[test]
