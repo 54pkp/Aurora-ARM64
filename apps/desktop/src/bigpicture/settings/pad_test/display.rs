@@ -201,7 +201,7 @@ fn format_motion_axis(v: f32) -> String {
     format!("{:+.1}", sanitize_motion(v))
 }
 
-fn device_subtitle(pad: &Device) -> (&str, String) {
+fn device_subtitle(pad: &Device) -> (String, String) {
     let backend = pad.backend.trim();
     let id = match (backend.is_empty(), pad.vendor == 0 && pad.product == 0) {
         (false, true) => backend.to_string(),
@@ -209,8 +209,22 @@ fn device_subtitle(pad: &Device) -> (&str, String) {
         (true, false) => format!("{:04X}:{:04X}", pad.vendor, pad.product),
         (true, true) => String::new(),
     };
-    let name = pad.name.trim();
-    (if name.is_empty() && id.is_empty() { t!("Unknown") } else { name }, id)
+    let name = super::super::pad_details::visible_device_name(&pad.name, &pad.id)
+        .unwrap_or_else(|| {
+            if pad.name.trim().is_empty() {
+                if id.is_empty() { t!("Unknown").into() } else { String::new() }
+            } else { t!("Controller").into() }
+        });
+    (name, id)
+}
+
+// The observer already proves and owns this exact bound device. Painting its
+// identity is not a new selection or a rebind. Retain the initially selected
+// label while awaiting input or displaying a disconnected notice.
+fn displayed_device<'a>(initial: &'a Device, view: &'a View) -> &'a Device {
+    view.bound.as_deref()
+        .filter(|_| !view.disconnected && view.live.is_some())
+        .unwrap_or(initial)
 }
 
 #[derive(Clone, Copy, Default)]
@@ -372,12 +386,12 @@ impl Canvas<'_> {
             // long name cannot elide the exact backend/vendor/product field.
             let meta_w = (paint::text_width(self.p, &meta, font.clone()) / self.s + 4.0)
                 .min(width * 0.55);
-            let name_w = (paint::text_width(self.p, name, font) / self.s + 2.0)
+            let name_w = (paint::text_width(self.p, &name, font) / self.s + 2.0)
                 .min(width - meta_w - gap);
             (name_w, left + name_w + gap, meta_w)
         };
         if name_w > 0.0 {
-            self.text(left, 88.0, name_w, Align2::LEFT_CENTER, name, self.text_dim_color(), 19.0);
+            self.text(left, 88.0, name_w, Align2::LEFT_CENTER, &name, self.text_dim_color(), 19.0);
         }
         if meta_w > 0.0 {
             self.text(meta_x, 88.0, meta_w, Align2::LEFT_CENTER, &meta, self.text_dim_color(), 19.0);
@@ -826,7 +840,7 @@ fn draw(
     d.p.rect_filled(screen, 0, d.bg_color());
     d.label_box(d.box_at(374.0, 43.0, 660.0, 56.0), Align2::LEFT_CENTER,
         t!("Controller input test"), text_col, 34.0);
-    d.device_header(pad, detail.is_some());
+    d.device_header(displayed_device(pad, view), detail.is_some());
     let picked = detail.and_then(|(section, _, capable, enabled)|
         d.detail_tabs(ui, section, !leaving && enabled, capable));
     let mut calibrate_clicked = false;
@@ -1263,16 +1277,85 @@ mod tests {
             product: 0x028e,
             has_gyro: false,
         };
-        assert_eq!(device_subtitle(&base), ("Odin 3", "SDL3  ·  045E:028E".to_owned()));
+        assert_eq!(device_subtitle(&base), ("Odin 3".to_owned(), "SDL3  ·  045E:028E".to_owned()));
 
         let no_vid = Device { vendor: 0, product: 0, ..base.clone() };
-        assert_eq!(device_subtitle(&no_vid), ("Odin 3", "SDL3".to_owned()));
+        assert_eq!(device_subtitle(&no_vid), ("Odin 3".to_owned(), "SDL3".to_owned()));
 
         let no_backend = Device { backend: "  ", ..base.clone() };
-        assert_eq!(device_subtitle(&no_backend), ("Odin 3", "045E:028E".to_owned()));
+        assert_eq!(device_subtitle(&no_backend), ("Odin 3".to_owned(), "045E:028E".to_owned()));
 
         let minimal = Device { name: "  ".into(), backend: "", vendor: 0, product: 0, ..base };
-        assert_eq!(device_subtitle(&minimal), (t!("Unknown"), String::new()));
+        assert_eq!(device_subtitle(&minimal), (t!("Unknown").to_owned(), String::new()));
+    }
+
+    #[test]
+    fn w52_player_info_header_uses_only_bound_observation_and_safe_name() {
+        let initial = Device { id: "old-fixture".into(), name: "Selected twin".into(),
+            backend: "SDL3", vendor: 0x045e, product: 0x028e, has_gyro: false };
+        let mut current = Device { id: "new-fixture".into(), name: "Selected twin".into(),
+            product: 0x1234, ..initial.clone() };
+        let view = View { bound: Some(std::sync::Arc::new(current.clone())),
+            live: Some(LiveInput::default()), ..Default::default() };
+        assert_eq!(displayed_device(&initial, &view).id, current.id);
+        assert_eq!(device_subtitle(displayed_device(&initial, &view)),
+            ("Selected twin".to_owned(), "SDL3  ·  045E:1234".to_owned()));
+        let waiting = View { live: None, ..view.clone() };
+        assert_eq!(displayed_device(&initial, &waiting).id, initial.id);
+        let disconnected = View { disconnected: true, ..view };
+        assert_eq!(displayed_device(&initial, &disconnected).id, initial.id);
+        current.name = current.id.clone();
+        assert_eq!(device_subtitle(&current).0, t!("Controller"));
+        current.name = "/sys/devices/fixture/input".into();
+        assert_eq!(device_subtitle(&current).0, t!("Controller"));
+        current.name = "\u{202e}Twin\tPad".into();
+        assert_eq!(device_subtitle(&current).0, "Twin Pad");
+        assert_eq!(current.id, "new-fixture");
+    }
+
+    #[test]
+    fn w52_player_info_rendered_identity_and_buttons_follow_current_read_only_sample() {
+        let initial = Device { id: "old-fixture".into(), name: "Twin".into(), backend: "SDL3",
+            vendor: 1, product: 2, has_gyro: false };
+        let bound = Device { id: "observed-fixture".into(), product: 3, ..initial.clone() };
+        let live = LiveInput { raw_buttons: 0x1000, ..Default::default() };
+        let mut tracking = super::super::details::Tracking::default();
+        let now = std::time::Instant::now();
+        tracking.ingest(&live, None, now, false);
+        let sample = tracking.sample(now).map(|(sample, _)| sample);
+        let view = View { bound: Some(std::sync::Arc::new(bound)),
+            live: Some(live), seen: Buttons(0x1000), ..Default::default() };
+        for zoom in [1.0_f32, 1.5] {
+            let ctx = test_context();
+            crate::bigpicture::steam_skin_switch::publish_active_skin(&ctx, ActiveSkin::SteamGameMode);
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0 / zoom, 720.0 / zoom));
+            let mut caps = (Rect::NOTHING, Rect::NOTHING);
+            let mut out = ctx.run_ui(RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let (_, at, s) = visual_canvas(ui.max_rect(), ui.clip_rect()).unwrap();
+                caps = (Rect::from_center_size(at + vec2(742.0, 329.0) * s, vec2(46.0, 44.0) * s),
+                    Rect::from_center_size(at + vec2(793.0, 279.0) * s, vec2(46.0, 44.0) * s));
+                draw_read_only(ui, &Theme::default(), zoom, &initial, &view,
+                    PadCalibration::default(), false, false, Section::General, sample, false, true);
+            });
+            out.textures_delta.clear();
+            let text = |expected| out.shapes.iter().any(|shape| matches!(&shape.shape,
+                egui::Shape::Text(t) if t.galley.job.text == expected));
+            assert!(text("SDL3  ·  0001:0003") && !text("SDL3  ·  0001:0002"));
+            assert!(out.shapes.iter().any(|shape| matches!(&shape.shape,
+                egui::Shape::Rect(r) if r.rect == caps.0 && r.fill == steam_skin_settings::COLOR_ACCENT)));
+            assert!(out.shapes.iter().any(|shape| matches!(&shape.shape,
+                egui::Shape::Rect(r) if r.rect == caps.1 && r.fill == steam_skin_settings::COLOR_RAIL_ACTIVE_IDLE)));
+            let disconnected = View { live: None, bound: None, disconnected: true, ..view.clone() };
+            let mut lost = ctx.run_ui(RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                draw_read_only(ui, &Theme::default(), zoom, &initial, &disconnected,
+                    PadCalibration::default(), false, false, Section::General, None, false, false);
+            });
+            lost.textures_delta.clear();
+            assert!(lost.shapes.iter().any(|shape| matches!(&shape.shape,
+                egui::Shape::Text(t) if t.galley.job.text == "SDL3  ·  0001:0002")));
+            assert!(!lost.shapes.iter().any(|shape| matches!(&shape.shape,
+                egui::Shape::Rect(r) if r.rect == caps.0 && r.fill == steam_skin_settings::COLOR_ACCENT)));
+        }
     }
 
     #[test]
