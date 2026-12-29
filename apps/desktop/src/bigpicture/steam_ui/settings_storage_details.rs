@@ -828,6 +828,14 @@ fn root_sort_option_key(volume: Option<&VolumeKey>, index: usize) -> String {
     volume.map_or_else(|| index.to_string(), |volume| format!("{:x}-{index}", volume.tab_id().value()))
 }
 
+fn root_sort_phase_option_key(volume: Option<&VolumeKey>, index: usize, retained: bool) -> String {
+    let mut key = root_sort_option_key(volume, index);
+    // Same physical mount keeps its navigation row, but a dropdown opened
+    // under live authority cannot be replayed against retained presentation.
+    if retained { key.push_str("-refresh"); }
+    key
+}
+
 pub(super) struct RootSortLayout {
     pub(super) control: Rect,
     count: Arc<Galley>,
@@ -996,6 +1004,20 @@ pub(super) fn append_observed_rows(
     snapshot: VolumeSnapshot<'_>,
     copy_row: fn(&StorageCopyRow) -> super::Act,
 ) -> bool {
+    append_observed_rows_phase(out, ctx, selected, snapshot, copy_row, false)
+}
+
+pub(super) fn append_retained_rows(
+    out: &mut Vec<super::Row>, ctx: &egui::Context, selected: &ReadOnlyLibrarySelection,
+    snapshot: VolumeSnapshot<'_>, copy_row: fn(&StorageCopyRow) -> super::Act,
+) -> bool {
+    append_observed_rows_phase(out, ctx, selected, snapshot, copy_row, true)
+}
+
+fn append_observed_rows_phase(
+    out: &mut Vec<super::Row>, ctx: &egui::Context, selected: &ReadOnlyLibrarySelection,
+    snapshot: VolumeSnapshot<'_>, copy_row: fn(&StorageCopyRow) -> super::Act, retained: bool,
+) -> bool {
     use super::{Row, choice, keyed_menu_step};
     use storage_top_apps::RootOrder;
 
@@ -1036,18 +1058,24 @@ pub(super) fn append_observed_rows(
     let key = sort_id(path).with(("root-order", selected.volume().map(|k| &k.mount)));
     let order = ctx.data(|d| d.get_temp::<RootOrder>(key)).unwrap_or_default();
     let count = view.games.len();
-    let title = format!("{} {count}", t!("Items"));
+    let title = if retained {
+        // The old cards are still useful to browse, but their per-copy
+        // actions remain unavailable until a fresh authoritative scan.
+        format!("{} {count} · {}", t!("Items"), t!("Scanning…"))
+    } else {
+        format!("{} {count}", t!("Items"))
+    };
     if count > 1 {
         // Focus survives a fresh scan of the same physical mount. The menu
         // receipt does not survive it (nor a same-path replacement).
         let volume = selected.volume().cloned();
         let row_key = volume.as_ref().map_or_else(|| entry_key(path) + "-sort", root_sort_row_key);
         let options = RootOrder::ALL.map(|option|
-            (root_sort_option_key(volume.as_ref(), option.index()), option.label().to_owned()));
+            (root_sort_phase_option_key(volume.as_ref(), option.index(), retained), option.label().to_owned()));
         out.push(choice(row_key, t!("Sort"), &title, order.label().into(),
             order.index() == 0, order.index() + 1 == RootOrder::ALL.len(),
             keyed_menu_step(options, Some(order.index()), move |bp, f, ctx, change| {
-                if volume.as_ref().is_some_and(|v| !super::downloads::storage_root_sort_current(bp, f, ctx, v)) {
+                if volume.as_ref().is_some_and(|v| !super::downloads::storage_root_sort_current(bp, f, ctx, v, retained)) {
                     return;
                 }
                 let index = change.index(RootOrder::ALL.len(), order.index());
@@ -2201,6 +2229,10 @@ mod tests {
         assert_ne!(root_sort_option_key(Some(&volume), 0), root_sort_option_key(Some(&fresh), 0));
         assert_ne!(root_sort_option_key(Some(&fresh), 0), root_sort_option_key(Some(&replacement), 0));
         assert_ne!(root_sort_option_key(Some(&fresh), 0), root_sort_option_key(Some(&fresh), 1));
+        assert_ne!(root_sort_phase_option_key(Some(&volume), 0, false),
+            root_sort_phase_option_key(Some(&volume), 0, true));
+        assert_ne!(root_sort_phase_option_key(Some(&volume), 0, true),
+            root_sort_phase_option_key(Some(&fresh), 0, true));
 
         let ctx = egui::Context::default();
         ctx.run_ui(egui::RawInput::default(), |ui| {
@@ -2538,6 +2570,12 @@ mod tests {
             assert!(!rows.iter().any(|row| matches!(row, super::super::Row::Button {
                 act: super::super::Act::InspectStorageCopy(copy), ..
             } if copy.app_id == 17)));
+
+            rows.clear();
+            assert!(append_retained_rows(&mut rows, ctx, &selected_b, ready(), copy_act));
+            assert!(rows.iter().any(|row| matches!(row, super::super::Row::Info { label, .. }
+                if label.contains(t!("Scanning…")))), "refresh status near item count, not below a long list");
+            assert_eq!(root_capacity(ctx, &key_b).unwrap().values[5], Some(20));
 
             rows.clear();
             assert!(!append_observed_rows(&mut rows, ctx, &selected_b, VolumeSnapshot::Scanning, copy_act));
