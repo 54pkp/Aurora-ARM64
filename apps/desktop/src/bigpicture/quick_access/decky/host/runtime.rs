@@ -8377,6 +8377,8 @@ mod tests {
             focused_review: None,
             session_sweep: None,
             failure: None,
+            renderer_recovery_focus_pending: false,
+            renderer_reconnect_sent: false,
             size: [400, 320],
             socket_warning: false,
             warning: false,

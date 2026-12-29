@@ -1167,7 +1167,7 @@ fn d0411_draw_stage_route_for_owner(
         } else {
             let blocked = protected_frame || std::mem::take(&mut page.suppress) || ctx.current_pass_index() != 0;
             let intent = if let Some(selected) = page.selected {
-                page.catalog.as_ref().and_then(|catalog| catalog.details(&mut rows, selected))
+                page.catalog.as_ref().and_then(|catalog| catalog.details(&mut rows, selected, None))
             } else {
                 controls::list(&mut rows, page.notice, page.refresh_error, page.catalog.as_ref(), true,
                     controls::UpdateCheckView { checking: false, failed: false, candidates: None },
