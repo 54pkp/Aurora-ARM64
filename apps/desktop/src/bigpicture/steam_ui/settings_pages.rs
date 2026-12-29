@@ -2620,6 +2620,9 @@ mod row_renderer {
             let storage_cards = if steam_skin && steam_launcher && section == STORAGE {
                 downloads::storage_copy_cards(bp, f, ui.ctx())
             } else { Default::default() };
+            let storage_first_cards = if steam_skin && steam_launcher && section == STORAGE {
+                downloads::storage_first_cards(bp, f, ui.ctx())
+            } else { Default::default() };
             // When Family's heading scrolls, it contributes to the same extent and
             // focus reveal coordinates as the real rows. No synthetic page offsets.
             let row_top = if header_scrolls { area.top() - pos } else { y };
@@ -2701,6 +2704,7 @@ mod row_renderer {
                 if steam_skin && !gap_group.is_some_and(|group| group.key() == key)
                     && !(section == STORAGE && key.starts_with(storage_details::ROOT_SORT_PREFIX))
                     && (!storage_cards.contains_key(&id) || hit.focused)
+                    && (!(section == STORAGE && storage_details::first_readout_key(key)) || hit.focused)
                 {
                     steam_skin_settings::paint_settings_field_card(&q, r, hit.focused, row_scale);
                 }
@@ -3181,6 +3185,34 @@ mod row_renderer {
                         y = r.bottom() + row_gap;
                     }
                     Row::Info { label, value } => {
+                        if steam_skin && steam_launcher && section == STORAGE
+                            && let Some(card) = storage_first_cards.get(&value).filter(|card|
+                                card.title == label && card.row_key() == value)
+                        {
+                            let layout = storage_details::StorageCopyLayout::new(&q, width, control_scale,
+                                &card.title, &card.details, &card.total, field_label_font.clone(), field_note_font.clone());
+                            let r = column.next(&mut y, layout.height, row_gap);
+                            let (id, hit, shown) = register_row(bp, &child, &mut rendered_rows,
+                                &mut first_row, &mut reveal, &value, &label);
+                            if id == card.row_id() && shown.intersect(row_clip).is_positive() {
+                                let p = q.with_clip_rect(shown.intersect(row_clip));
+                                let art = layout.art_rect(shown);
+                                if art.intersect(row_clip).is_positive() {
+                                    p.rect_filled(art, egui::CornerRadius::ZERO, SpPalette::GREYNEUTRAL_2);
+                                    let uri = model::art::header_for_locale(card.app_id, i18n::language().steam_name(), true);
+                                    w::paint_cover_state(&child, art, &uri, egui::CornerRadius::ZERO);
+                                }
+                                layout.paint_text(&p, shown, hit.focused);
+                            }
+                            // Focus-only observed readout. No Act, body dispatch,
+                            // per-copy footer capabilities, or operation ticket.
+                            continue;
+                        }
+                        let value = if section == STORAGE && storage_details::first_readout_key(&value) {
+                            // An absent/stale sidecar never exposes the opaque key,
+                            // borrows another card's art, or admits interaction.
+                            t!("Scanning…").to_owned()
+                        } else { value };
                         if steam_skin && steam_launcher && section == BLUETOOTH
                             && system::bluetooth_group_heading(&label, &value)
                         {
@@ -5977,7 +6009,9 @@ mod columns {
             if steam_skin && steam_launcher && bp.settings.section == STORAGE
                 && bp.settings.storage_detail_parent.is_none() && matches!(bp.page(), Page::Settings)
             {
-                let projected = storage_details::StorageRootFocusRows::from_rows(&list_rows);
+                let first_cards = downloads::storage_first_cards(bp, f, ctx);
+                let projected = storage_details::StorageRootFocusRows::from_rows(&list_rows)
+                    .with_first_readouts(&list_rows, &first_cards);
                 if root_owns_input && !mixed_section && !skin_overlay && ui.is_enabled()
                     && crate::bigpicture::handoff::focused(ctx)
                 {
