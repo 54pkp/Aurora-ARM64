@@ -1427,6 +1427,99 @@ mod managed_render_launch {
             && ticket() == Some(current)
     }
 
+    // A prior live lineage witness identifies one process, not its new parent
+    // after reparenting. The two owned handles must still independently attest
+    // the original launcher's clean exit and the same live descendant.
+    fn witnessed_peer_after_exit(
+        root: Process, peer: Process, pid: u32, birth: u64,
+        current_peer: Option<Process>, root_present: bool, clean_exit: bool, peer_live: bool,
+    ) -> bool {
+        pid > 1 && birth != 0 && pid != root.pid && peer.pid == pid && peer.birth == birth
+            && peer.uid == root.uid && !root_present && clean_exit && peer_live
+            && current_peer.is_some_and(|p| p.pid == pid && p.birth == birth && p.uid == peer.uid)
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[derive(Clone)]
+    struct PinnedLineage {
+        ticket: Ticket,
+        peer: Process,
+        handles: std::sync::Arc<(std::os::fd::OwnedFd, std::os::fd::OwnedFd)>,
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    impl PinnedLineage {
+        fn capture(ticket: Ticket, pid: u32, birth: u64) -> Option<Self> {
+            use std::sync::Arc;
+            if pid <= 1 || pid == ticket.root.pid || birth == 0 { return None; }
+            let peer = process(pid).filter(|p| p.birth == birth && p.uid == ticket.root.uid)?;
+            let root_fd = pin_process(ticket.root.pid)?;
+            let peer_fd = pin_process(pid)?;
+            // Pin before re-running the strict live proof; neither descriptor
+            // may have observed exit before we save this launch/peer pairing.
+            if !in_lineage(ticket.root, pid, birth, process)
+                || process(ticket.root.pid) != Some(ticket.root) || process(pid) != Some(peer)
+                || process_exited(&root_fd) != Some(false) || process_exited(&peer_fd) != Some(false)
+            {
+                return None;
+            }
+            Some(Self { ticket, peer, handles: Arc::new((root_fd, peer_fd)) })
+        }
+
+        fn matches(&self, ticket: Ticket, pid: u32, birth: u64) -> bool {
+            self.ticket == ticket && self.peer.pid == pid && self.peer.birth == birth
+        }
+
+        fn still_owns_after_exit(&self, pid: u32, birth: u64) -> bool {
+            let (root_fd, peer_fd) = self.handles.as_ref();
+            let clean_exit = process_exited(root_fd) == Some(true) && clean_process_exit(root_fd);
+            if !clean_exit { return false; }
+            witnessed_peer_after_exit(self.ticket.root, self.peer, pid, birth, process(pid),
+                process(self.ticket.root.pid).is_some(), clean_exit,
+                process_exited(peer_fd) == Some(false))
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn pin_process(pid: u32) -> Option<std::os::fd::OwnedFd> {
+        use std::os::fd::{FromRawFd, OwnedFd};
+        let pid = libc::pid_t::try_from(pid).ok().filter(|p| *p > 1)?;
+        // SAFETY: a positive PID and zero flags; success returns an owned fd.
+        let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0_u32) };
+        let fd = libc::c_int::try_from(raw).ok().filter(|fd| *fd >= 0)?;
+        // SAFETY: the successful syscall returned this fresh descriptor.
+        Some(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn process_exited(fd: &std::os::fd::OwnedFd) -> Option<bool> {
+        use std::os::fd::AsRawFd;
+        let mut event = libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        // SAFETY: one valid pollfd; zero timeout never waits for the process.
+        let count = unsafe { libc::poll(&mut event, 1, 0) };
+        match count {
+            0 if event.revents == 0 => Some(false),
+            1 if event.revents & (libc::POLLERR | libc::POLLNVAL) == 0
+                && event.revents & libc::POLLIN != 0 => Some(true),
+            _ => None,
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn clean_process_exit(fd: &std::os::fd::OwnedFd) -> bool {
+        use std::os::fd::AsRawFd;
+        let exit_mask = libc::PIDFD_INFO_EXIT as u64;
+        // SAFETY: the UAPI structure is integer fields; request only exit info.
+        let mut info: libc::pidfd_info = unsafe { std::mem::zeroed() };
+        info.mask = exit_mask;
+        info.exit_code = i32::MIN;
+        // SAFETY: the typed output buffer matches the ioctl and fd stays owned.
+        let rc = unsafe { libc::ioctl(fd.as_raw_fd(), libc::PIDFD_GET_INFO, std::ptr::addr_of_mut!(info)) };
+        // Linux wait status zero is a normal exit with code zero. No status,
+        // an unavailable ioctl, abnormal exit and a recycled PID cannot qualify.
+        rc == 0 && info.mask & exit_mask != 0 && info.exit_code == 0
+    }
+
     // Carries the exact submitted child, login and playing revision. A repeated
     // app/PID, a second config read or the game's environment cannot mint it.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1478,6 +1571,8 @@ mod managed_render_launch {
         pending: Option<Ticket>,
         active: Option<Ticket>,
         active_process_confirmed: bool,
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        observed_peers: Vec<PinnedLineage>,
         resolution_serial: u64,
         resolution_watch: Option<ResolutionWatch>,
     }
@@ -1485,7 +1580,10 @@ mod managed_render_launch {
     impl Book {
         const fn new() -> Self {
             Self { view: None, retired_session: None, issued: None, pending: None, active: None,
-                active_process_confirmed: false, resolution_serial: 0, resolution_watch: None }
+                active_process_confirmed: false,
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                observed_peers: Vec::new(),
+                resolution_serial: 0, resolution_watch: None }
         }
         fn forget_grant(&mut self) {
             if let Some(grant) = self.issued.take() {
@@ -1576,6 +1674,8 @@ mod managed_render_launch {
             self.active = self.active.filter(|ticket| after == Some(ticket.expected));
             self.active_process_confirmed &= self.active.is_some();
             self.clear_stale_resolution();
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            self.clear_stale_peers();
             self.view = after;
         }
         fn process_ticket(&self, scope: View) -> Option<Ticket> {
@@ -1600,6 +1700,14 @@ mod managed_render_launch {
             self.active = self.active.filter(not_same);
             self.active_process_confirmed &= self.active.is_some();
             self.clear_stale_resolution();
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            self.clear_stale_peers();
+        }
+
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        fn clear_stale_peers(&mut self) {
+            let active = self.active.filter(|_| self.active_process_confirmed);
+            self.observed_peers.retain(|w| Some(w.ticket) == active);
         }
 
         fn clear_stale_resolution(&mut self) {
@@ -2077,6 +2185,62 @@ mod managed_render_launch {
         }
 
         #[test]
+        fn w52_hud_root_keeps_only_the_previously_proved_live_peer_after_clean_exit() {
+            let root = identity(10, 3, 70, 100);
+            let peer = identity(12, 10, 90, 100);
+            let reparented = identity(12, 1, 90, 100);
+            let read = |pid| [root, peer].into_iter().find(|p| p.pid == pid);
+            assert!(in_lineage(root, peer.pid, peer.birth, read));
+            assert!(!in_lineage(root, reparented.pid, reparented.birth,
+                |pid| (pid == reparented.pid).then_some(reparented)));
+            assert!(witnessed_peer_after_exit(root, peer, peer.pid, peer.birth,
+                Some(reparented), false, true, true));
+            for not_current in [None, Some(identity(12, 1, 91, 100)), Some(identity(12, 1, 90, 101))] {
+                assert!(!witnessed_peer_after_exit(root, peer, peer.pid, peer.birth,
+                    not_current, false, true, true));
+            }
+            for (root_present, clean, live) in [(true, true, true), (false, false, true), (false, true, false)] {
+                assert!(!witnessed_peer_after_exit(root, peer, peer.pid, peer.birth,
+                    Some(reparented), root_present, clean, live));
+            }
+            let unobserved = identity(13, 1, 90, 100);
+            assert!(!witnessed_peer_after_exit(root, peer, unobserved.pid, unobserved.birth,
+                Some(unobserved), false, true, true));
+            assert!(!witnessed_peer_after_exit(root, root, root.pid, root.birth,
+                Some(root), false, true, true));
+        }
+
+        #[test]
+        fn w52_hud_root_retires_the_observation_scope_on_switch_exit_or_reconnect() {
+            let now = Instant::now();
+            let open = view(17, 30, None, 10);
+            let playing = view(17, 30, Some(7), 11);
+            let root = identity(10, 3, 70, 100);
+            for (next, reset, retire) in [
+                (Some(view(17, 30, Some(8), 12)), false, false),
+                (Some(view(17, 30, None, 12)), false, false),
+                (Some(playing), true, false),
+                (Some(playing), false, true),
+            ] {
+                let mut b = Book::new();
+                b.advance_at(open, Some(open), None, None, false, now);
+                let issued = grant(open, 7);
+                b.issue(&issued);
+                let mut cmd = Command::new("fixture-never-spawned");
+                super::super::bind_launch_generation(&mut cmd, 7, Some(&issued)).unwrap();
+                b.register_claimed(&issued, root, None, None, false, now);
+                b.advance_at(open, Some(playing), Some(7), None, false, now);
+                let admitted = b.process_ticket(playing).unwrap();
+                assert_eq!(admitted.root, root);
+                assert_eq!((admitted.policy, admitted.frame_limit), (None, None));
+                if retire { b.retire(root); } else {
+                    b.advance_at(playing, next, None, None, reset, now);
+                }
+                assert!(b.process_ticket(playing).is_none());
+            }
+        }
+
+        #[test]
         fn w19_render_launch_requires_live_same_uid_birth_and_strict_lineage() {
             let root = identity(10, 3, 7, 100);
             let middle = identity(11, 10, 8, 100);
@@ -2176,7 +2340,9 @@ mod managed_render_launch {
     pub(super) fn frame_limit_source(
         owner: u64, login: u64, app: AppId, revision: u64, pid: u32, birth: u64,
     ) -> Option<LaunchFrameLimitSource> {
-        verified_ticket(owner, login, app, revision, pid, birth)?.frame_limit
+        let scope = View { owner, login, playing: Some(app), revision };
+        verified_observation(scope, pid, birth)
+            .or_else(|| verified_ticket(owner, login, app, revision, pid, birth))?.frame_limit
     }
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -2189,7 +2355,42 @@ mod managed_render_launch {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     pub(super) fn verify_process(owner: u64, login: u64, app: AppId, revision: u64, pid: u32, birth: u64) -> bool {
         let scope = View { owner, login, playing: Some(app), revision };
-        verify_stable_process(|| BOOK.lock().ok()?.process_ticket(scope), pid, birth, process)
+        verified_observation(scope, pid, birth).is_some()
+    }
+
+    // Only audio identity and the advisory HUD source use a retained witness.
+    // The render/tearing/resolution authorization path still requires a live root.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn verified_observation(scope: View, pid: u32, birth: u64) -> Option<Ticket> {
+        if pid <= 1 || birth == 0 { return None; }
+        let (current, saved) = {
+            let b = BOOK.lock().ok()?;
+            let current = b.process_ticket(scope)?;
+            let saved = b.observed_peers.iter().find(|w| w.matches(current, pid, birth)).cloned();
+            (current, saved)
+        };
+        let current_ticket = || BOOK.lock().ok()?.process_ticket(scope).filter(|t| *t == current);
+        if verify_stable_process(current_ticket, pid, birth, process) {
+            let candidate = if saved.is_none() { PinnedLineage::capture(current, pid, birth) } else { None };
+            let mut b = BOOK.lock().ok()?;
+            if b.process_ticket(scope) != Some(current) { return None; }
+            if let Some(candidate) = candidate {
+                if !b.observed_peers.iter().any(|w| w.matches(current, pid, birth)) {
+                    // Hard limit on process handles retained for one launch.
+                    const MAX_OBSERVED_PEERS: usize = 8;
+                    if b.observed_peers.len() >= MAX_OBSERVED_PEERS {
+                        b.observed_peers.remove(0);
+                    }
+                    b.observed_peers.push(candidate);
+                }
+            }
+            return Some(current);
+        }
+        let saved = saved?;
+        if !saved.still_owns_after_exit(pid, birth) { return None; }
+        let b = BOOK.lock().ok()?;
+        (b.process_ticket(scope) == Some(current)
+            && b.observed_peers.iter().any(|w| w.matches(current, pid, birth))).then_some(current)
     }
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
