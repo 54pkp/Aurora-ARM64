@@ -1491,6 +1491,7 @@ pub(super) struct TestRequest {
     row_id: Id,
     origin: TestOrigin,
     detail_visit: Option<super::controller::DeviceDetailTestVisit>,
+    wizard_visit: Option<super::controller_wizard::WizardVisit>,
 }
 
 impl TestRequest {
@@ -1511,7 +1512,28 @@ impl TestRequest {
             row_id: Id::unique(("bp-set-row", CONTROLLER, key.as_str())),
             origin,
             detail_visit,
+            wizard_visit: None,
         }
+    }
+
+    fn current_wizard_visit(bp: &BigPicture, ctx: &Context) -> Option<super::controller_wizard::WizardVisit> {
+        super::controller_wizard::WizardVisit::capture(
+            current_controller_panel(bp), bp.page_focus_epoch,
+            super::system::current_wake_epoch(), ctx.viewport_id(),
+        )
+    }
+
+    pub(super) fn bind_wizard_visit(&mut self, bp: &BigPicture, ctx: &Context) -> bool {
+        if self.origin.pins_instance() {
+            self.wizard_visit = Self::current_wizard_visit(bp, ctx);
+        }
+        self.wizard_admitted(bp, ctx)
+    }
+
+    fn wizard_admitted(&self, bp: &BigPicture, ctx: &Context) -> bool {
+        !self.origin.pins_instance()
+            || (self.wizard_visit.is_some_and(|visit| visit.admits(self.origin, Self::current_wizard_visit(bp, ctx)))
+                && (!super::controller::native_source_required() || self.generation.is_some()))
     }
 
     pub(super) fn display_name(&self) -> &str {
@@ -1529,6 +1551,7 @@ fn activate_with(
     let from_calibration = request.origin != TestOrigin::ExistingRoot;
     if bp.settings.input_test.is_some() || !super::controller::controller_calibration_scope(bp)
         || bp.is_surface_pin_restricted(crate::bigpicture::system::family_pin::RestrictedSurface::Settings)
+        || !request.wizard_admitted(bp, ctx)
         || !match request.detail_visit.as_ref() {
             Some(visit) => request.origin == TestOrigin::CalibrationReadOnly && visit.matches_host(bp, ctx),
             None => request.origin.allows_panel(current_controller_panel(bp)),
@@ -2614,6 +2637,65 @@ mod selection_tests {
         });
         output.textures_delta.clear();
         assert!(bp.settings.input_test.is_none() && reader.lock().unwrap().retired);
+    }
+
+    #[test]
+    fn w52_dock_link_wizard_activation_fences_step_visit_and_same_name_replacement() {
+        use super::super::{ActiveSkin, apply_live_skin_with_path, ControllerPanel,
+            open_controller_panel, navigate_controller_panel};
+        use super::super::controller::close_controller_calibration;
+        let ctx = Context::default();
+        let mut bp = BigPicture::default();
+        bp.open_settings_at(CONTROLLER, 0.0);
+        apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
+        bp.sync_skin_with_ctx(&ctx);
+        assert!(open_controller_panel(&mut bp, ControllerPanel::WIZARD));
+        let first = detected("synthetic-dock-old", "Twin", "SDL3", 0);
+        let twin = detected("synthetic-dock-new", "Twin", "SDL3", 0);
+        let request_for = |pad: &DetectedController, bp: &BigPicture| {
+            let mut request = TestRequest::for_pad(pad, TestOrigin::WizardObserve, None);
+            request.bind_wizard_visit(bp, &ctx);
+            request
+        };
+        let old_left = request_for(&first, &bp);
+        assert!(navigate_controller_panel(&mut bp, true));
+        let focus = bp.focus.current;
+        assert!(!activate_with(&mut bp, &ctx, old_left,
+            || panic!("old left step must not read inventory"),
+            |_| panic!("old left step must not start a reader")));
+        assert_eq!(bp.focus.current, focus);
+        let old_right = request_for(&first, &bp);
+        assert!(navigate_controller_panel(&mut bp, false));
+        assert!(navigate_controller_panel(&mut bp, true));
+        assert!(!activate_with(&mut bp, &ctx, old_right,
+            || panic!("reopened right step must not read inventory"),
+            |_| panic!("prior visit must not start a reader")));
+        let fresh = request_for(&first, &bp);
+        assert!(fresh.wizard_visit.is_some_and(|visit|
+            visit.admits(fresh.origin, TestRequest::current_wizard_visit(&bp, &ctx))));
+        if !super::super::controller::native_source_required() {
+            // Only the exact selected input instance may activate; an
+            // equal-name replacement must yield refresh, not a new reader.
+            assert!(activate_with(&mut bp, &ctx, fresh,
+                || DetectionSnapshot { controllers: vec![twin.clone()], ..Default::default() },
+                |_| panic!("same name is not the original device")));
+            assert!(bp.settings.input_test.is_none());
+            assert_eq!(bp.focus.current, Some(Id::unique(("bp-set-row", CONTROLLER, "ctrl-refresh".to_string()))));
+            let explicit = request_for(&twin, &bp);
+            let row = explicit.row_id;
+            assert!(activate_with(&mut bp, &ctx, explicit,
+                || DetectionSnapshot { controllers: vec![twin, first], ..Default::default() },
+                |_| example()));
+            assert!(bp.settings.input_test.take().is_some());
+            assert_eq!(bp.focus.current, Some(row));
+        }
+        let prior = request_for(&detected("synthetic-reopen", "Pad", "SDL3", 0), &bp);
+        assert!(close_controller_calibration(&mut bp));
+        assert!(open_controller_panel(&mut bp, ControllerPanel::WIZARD));
+        assert!(navigate_controller_panel(&mut bp, true));
+        assert!(!activate_with(&mut bp, &ctx, prior,
+            || panic!("prior visit must not read inventory"),
+            |_| panic!("prior visit must not start reader")));
     }
 
     #[test]
