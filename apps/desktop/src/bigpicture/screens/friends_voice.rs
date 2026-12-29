@@ -575,6 +575,14 @@ impl MicrophoneReadiness {
     }
 }
 
+fn call_device_change_pending(state: &State, scope: VoiceCallScope, input: bool) -> bool {
+    let readback = &state.voice_settings.readback;
+    readback.session == Some(scope.session)
+        && readback.device(input).pending.as_ref().is_some_and(|(ticket, _)| {
+            ticket.session == scope.session && ticket.call == Some(scope)
+        })
+}
+
 fn microphone_readiness(state: &State, selected: VoiceCallScope) -> Option<MicrophoneReadiness> {
     let call = state.voice.call.as_ref()?;
     if !may_grant(selected.session, session_scope(state), selected, call_scope(state), call.phase, call.muted)
@@ -584,6 +592,12 @@ fn microphone_readiness(state: &State, selected: VoiceCallScope) -> Option<Micro
     let settings = &state.voice_settings;
     if !client::voice::ptt_config_valid(settings) {
         return Some(MicrophoneReadiness::UnsupportedKey);
+    }
+    // An accepted input change revokes capture before the actor publishes its
+    // pending Settings snapshot. The independent mute/capture update can lag.
+    // Do not let that older capture revision arm the review during the switch.
+    if call_device_change_pending(state, selected, true) {
+        return Some(MicrophoneReadiness::WaitingForCapture);
     }
     // State/Scope may arrive before the independent Settings event. This is
     // the actor's revision, not evidence of a device opening or failing.
@@ -598,6 +612,7 @@ fn microphone_permission_current(state: &State, scope: VoiceCallScope) -> bool {
     call_scope(state) == Some(scope) && target_allowed(state, scope.target)
         && state.voice.call.as_ref().is_some_and(|call| call.phase == CallPhase::InCall && !call.muted)
         && state.voice_settings.readback.session == Some(scope.session)
+        && !call_device_change_pending(state, scope, true)
         // Zero is a valid initial capture revision; this is permission, not
         // a verified live microphone stream.
         && state.voice_settings.readback.capture.is_some_and(|(owner, _)| owner == scope)
@@ -2333,8 +2348,7 @@ fn activity_route_current(state: &State, scope: VoiceCallScope, input: bool) -> 
     // The actor may retain the old route for rollback. A current in-flight
     // switch, even System default -> System default, is not proof that
     // this direction is active on the newly opened route.
-    if device.pending.as_ref().is_some_and(|(ticket, _)|
-        ticket.session == scope.session && ticket.call == Some(scope)) {
+    if call_device_change_pending(state, scope, input) {
         return false;
     }
     let selected = if input { &settings.input } else { &settings.output };
@@ -4444,6 +4458,68 @@ mod tests {
             assert!(call_in_view(&state, view).is_none());
             assert!(microphone_readiness(&state, scope).is_none());
             assert!(route(&state, session, Intent::Confirmed(review), |_| false).is_none());
+        }
+    }
+
+    #[test]
+    fn w52_voice_input_switch_retires_old_grant_before_muted_state_arrives() {
+        for target in [CallTarget::Friend(9), w36_room()] {
+            let (mut state, session, call, view) = w40_mic_state(target);
+            let ticket = VoiceSettingsTicket { session, call: Some(call), revision: 5, request: 2 };
+            let own = model::voice::Participant { steam_id: session.account, talking: true,
+                ..Default::default() };
+            let peer = model::voice::Participant { steam_id: 9, stream_revision: 4, talking: true,
+                ..Default::default() };
+            let label = |s: &State, p: &model::voice::Participant| {
+                participant_label(s, call, s.voice.call.as_ref().unwrap(), p)
+            };
+            state.voice.call.as_mut().unwrap().muted = false;
+            state.voice_settings.readback.capture = Some((call, 7));
+            state.voice_settings.readback.input_device.verified_route = Some((call, "a".into()));
+            state.voice_settings.readback.output_device.verified_route = Some((call, "a".into()));
+            assert!(microphone_permission_current(&state, call));
+            assert_eq!(label(&state, &own), t!("Talking"));
+            assert_eq!(label(&state, &peer), t!("Talking"));
+
+            // Speaker selection cannot invalidate local microphone permission.
+            state.voice_settings.readback.output_device.pending = Some((ticket, None));
+            assert!(microphone_permission_current(&state, call));
+            assert_eq!(label(&state, &own), t!("Talking"));
+            state.voice_settings.readback.output_device.pending = None;
+
+            // Actor-issued input pending precedes its independent muted State
+            // and new capture revision. It isn't an active input grant.
+            state.voice_settings.readback.input_device.verified_route = None;
+            state.voice_settings.readback.input_device.pending = Some((ticket, None));
+            assert!(!microphone_permission_current(&state, call));
+            assert_eq!(label(&state, &own), t!("In voice chat"));
+            assert_eq!(label(&state, &peer), t!("Talking"));
+
+            state.voice.call.as_mut().unwrap().muted = true;
+            let old = Confirm::Microphone(call, 7);
+            assert_eq!(microphone_readiness(&state, call), Some(MicrophoneReadiness::WaitingForCapture));
+            assert!(!confirm_allowed(&state, old, |_| false));
+            assert!(route_visible(&state, view, session, Intent::Confirmed(old), |_| false).is_none());
+            for action in [VoiceOp::Leave, VoiceOp::SetMuted(true)] {
+                assert!(route_visible(&state, view, session, Intent::Scoped(call, action), |_| false).is_some());
+            }
+
+            state.voice_settings.readback.input_device.pending = None;
+            state.voice_settings.readback.capture = Some((call, 8));
+            assert!(!microphone_permission_current(&state, call));
+            assert!(!confirm_allowed(&state, old, |_| false));
+            assert!(confirm_allowed(&state, Confirm::Microphone(call, 8), |_| false));
+
+            // A rejoin to the same friend/room cannot borrow the old capture
+            // proof, nor can an old pending ticket block the new call.
+            let replacement = VoiceCallScope { generation: call.generation + 1, ..call };
+            state.voice_call_scope = Some(replacement);
+            state.voice_settings.readback.input_device.pending = Some((ticket, None));
+            assert_eq!(microphone_readiness(&state, replacement), Some(MicrophoneReadiness::WaitingForCapture));
+            state.voice_settings.readback.capture = Some((replacement, 0));
+            assert_eq!(microphone_readiness(&state, replacement), Some(MicrophoneReadiness::Ready(0)));
+            assert!(!microphone_permission_current(&state, replacement));
+            assert!(route_visible(&state, view, session, Intent::Confirmed(old), |_| false).is_none());
         }
     }
 
