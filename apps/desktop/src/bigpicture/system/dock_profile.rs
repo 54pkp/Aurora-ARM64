@@ -1722,7 +1722,7 @@ mod tests {
             serde_json::json!([dp, stale]), serde_json::json!([stale, dp]),
             serde_json::json!([stale]), serde_json::json!([]),
         ] {
-            let probes = parse(outputs);
+            let probes = parse(outputs.clone());
             assert!(probes.is_empty());
             show_observed_dock_plan(&mut dock, &probes, Some(&outputs));
             assert_eq!(dock.active_plan, handheld);

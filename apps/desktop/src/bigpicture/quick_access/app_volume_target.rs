@@ -2549,8 +2549,7 @@ mod tests {
             // A self-reported process remains a mixer inventory row, but
             // only a secure server PID can admit the dedicated game control.
             assert!(select(Some(42),latest).is_none());
-            let secure=w33_observed(&format!("{}		pipewire.sec.pid = "19"
-",raw.as_str()));
+            let secure = w33_observed(&format!("{}\t\tpipewire.sec.pid = \"19\"\n", raw.as_str()));
             assert_eq!(select(Some(42),w37_live_game(&secure)).is_some(),gain.is_some());
             let chosen = select_stream(None, latest, &streams[0]);
             assert_eq!(chosen.is_some(), gain.is_some() || mute.is_some());
