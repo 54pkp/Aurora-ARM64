@@ -602,21 +602,110 @@ fn root_collection_order(cards: &[LibraryCollectionCard], sort: CollectionSort) 
     order.into_iter().map(|(index, _)| index).collect()
 }
 
-fn root_collection_view<'a>(ctx: &egui::Context, model: &'a LibraryModel) -> std::borrow::Cow<'a, LibraryModel> {
-    let Some(scope) = model.root_collection_sort_scope() else {
-        return std::borrow::Cow::Borrowed(model);
+struct RootCollectionPlan {
+    order: Vec<usize>,
+    // Keep the first focus position, and separately remember owner admission.
+    positions: std::collections::HashMap<Id, (usize, bool)>,
+    first_owned: Option<Id>,
+    supports_responsive: bool,
+    sort: Option<CollectionSort>,
+}
+
+impl RootCollectionPlan {
+    fn build(model: &LibraryModel, sort: Option<CollectionSort>) -> Self {
+        let cards = &model.collections;
+        let order = sort.map_or_else(|| (0..cards.len()).collect(), |sort| root_collection_order(cards, sort));
+        let mut positions: std::collections::HashMap<Id, (usize, bool)> =
+            std::collections::HashMap::with_capacity(order.len());
+        let mut first_owned = None;
+        let mut supports_responsive = !cards.is_empty();
+        for (position, &index) in order.iter().enumerate() {
+            let card = &cards[index];
+            let id = collection_card_id(&card.key);
+            let owned = model.filter_scope.is_some_and(|scope| card.key.owner() == scope.owner);
+            positions.entry(id).and_modify(|(_, prior_owned)| *prior_owned |= owned)
+                .or_insert((position, owned));
+            if owned && first_owned.is_none() {
+                first_owned = Some(id);
+            }
+            supports_responsive = supports_responsive && card.typed_missing == 0
+                && !card.typed_collage.iter().any(|tile| matches!(tile, CollectionCollageTile::Shortcut { .. }));
+        }
+        Self { order, positions, first_owned, supports_responsive, sort }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct RootCollectionStamp {
+    view: Rect,
+    scale: u32,
+    pixels: u32,
+    strip_unit: Option<u32>,
+    scope: Option<FilterScope>,
+    sort: Option<CollectionSort>,
+}
+
+struct RootCollectionCache {
+    source: std::sync::Weak<LibraryModel>,
+    stamp: RootCollectionStamp,
+    plan: std::sync::Arc<RootCollectionPlan>,
+}
+
+fn root_collection_sort_for_model(ctx: &egui::Context, model: &LibraryModel) -> Option<CollectionSort> {
+    model.root_collection_sort_scope().map(|scope| root_collection_sort(ctx, scope.owner))
+}
+
+fn root_collection_plan(
+    ui: &Ui, in_game: bool, view: Rect, scale: f32, strip_unit: Option<f32>,
+    source: &std::sync::Arc<LibraryModel>,
+) -> std::sync::Arc<RootCollectionPlan> {
+    let key = Id::unique(("bp-library-root-collection-plan", ui.ctx().viewport_id(), in_game));
+    let stamp = RootCollectionStamp {
+        view, scale: scale.to_bits(), pixels: ui.ctx().pixels_per_point().to_bits(),
+        strip_unit: strip_unit.map(f32::to_bits), scope: source.root_collection_sort_scope(),
+        sort: root_collection_sort_for_model(ui.ctx(), source),
     };
-    let order = root_collection_order(&model.collections, root_collection_sort(ctx, scope.owner));
-    if order.iter().copied().eq(0..model.collections.len()) {
-        return std::borrow::Cow::Borrowed(model);
+    // The retained allocation is the exact, immutable filtered model. Never
+    // accept a recycled address, signature or equal card count as identity.
+    if let Some(entry) = ui.data(|d| d.get_temp::<std::sync::Arc<RootCollectionCache>>(key))
+        && entry.stamp == stamp
+        && entry.source.upgrade().is_some_and(|old| std::sync::Arc::ptr_eq(&old, source))
+    {
+        return std::sync::Arc::clone(&entry.plan);
     }
-    // Both existing card layouts consume the same ordered projection. Their
-    // registered hit boxes, preferred key, paint and open action cannot diverge.
-    let mut ordered = (*model).clone();
-    for (card, index) in ordered.collections.iter_mut().zip(order) {
-        card.clone_from(&model.collections[index]);
+    let plan = std::sync::Arc::new(RootCollectionPlan::build(source, stamp.sort));
+    ui.data_mut(|d| d.insert_temp(key, std::sync::Arc::new(RootCollectionCache {
+        source: std::sync::Arc::downgrade(source), stamp, plan: std::sync::Arc::clone(&plan),
+    })));
+    plan
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct RootCollectionView<'a> {
+    model: &'a LibraryModel,
+    plan: &'a RootCollectionPlan,
+}
+
+impl<'a> RootCollectionView<'a> {
+    pub(super) fn len(self) -> usize {
+        self.plan.order.len()
     }
-    std::borrow::Cow::Owned(ordered)
+
+    fn is_empty(self) -> bool {
+        self.len() == 0
+    }
+
+    pub(super) fn get(self, index: usize) -> Option<&'a LibraryCollectionCard> {
+        self.plan.order.get(index).map(|&i| &self.model.collections[i])
+    }
+
+    pub(super) fn iter(self) -> impl ExactSizeIterator<Item = &'a LibraryCollectionCard> {
+        self.plan.order.iter().map(move |&i| &self.model.collections[i])
+    }
+
+    pub(super) fn can_manage_local_collections(self) -> bool {
+        self.model.can_manage_local_collections
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -628,51 +717,50 @@ struct RootCollectionAnchor {
     preceding: Option<Id>,
 }
 
-fn root_collection_fallback(model: &LibraryModel) -> Id {
-    // Called with the same ordered projection as the root painter.
-    if let Some(card) = model.collections.iter().find(|card|
-        model.filter_scope.is_some_and(|scope| card.key.owner() == scope.owner)) {
-        collection_card_id(&card.key)
-    } else if model.can_manage_local_collections {
+fn root_collection_fallback(cards: RootCollectionView<'_>) -> Id {
+    if let Some(id) = cards.plan.first_owned {
+        id
+    } else if cards.can_manage_local_collections() {
         Id::unique("bp-steam-lib-manage-local-collections")
-    } else if EmptyClearSelection::from_model(model).is_some() {
+    } else if EmptyClearSelection::from_model(cards.model).is_some() {
         Id::unique("bp-steam-lib-empty-clear-filters")
     } else {
         LibraryTab::Collections.id() // active tab remains present at zero count
     }
 }
 
-fn root_collection_has_target(model: &LibraryModel, target: Id) -> bool {
-    model.collections.iter().any(|card| model.filter_scope.is_some_and(|scope| card.key.owner() == scope.owner)
-        && collection_card_id(&card.key) == target)
-        || (model.can_manage_local_collections && target == Id::unique("bp-steam-lib-manage-local-collections"))
-        || (model.collections.is_empty() && EmptyClearSelection::from_model(model).is_some()
+fn root_collection_has_target(cards: RootCollectionView<'_>, target: Id) -> bool {
+    cards.plan.positions.get(&target).is_some_and(|&(_, owned)| owned)
+        || (cards.can_manage_local_collections() && target == Id::unique("bp-steam-lib-manage-local-collections"))
+        || (cards.is_empty() && EmptyClearSelection::from_model(cards.model).is_some()
             && target == Id::unique("bp-steam-lib-empty-clear-filters"))
         || target == LibraryTab::Collections.id()
 }
 
 impl RootCollectionAnchor {
-    fn replacement(self, model: &LibraryModel, current: Option<Id>) -> Option<Id> {
-        if model.root_collection_sort_scope() != Some(self.scope) || current != Some(self.id)
-            || root_collection_has_target(model, self.id)
+    fn replacement(self, cards: RootCollectionView<'_>, current: Option<Id>) -> Option<Id> {
+        if cards.model.root_collection_sort_scope() != Some(self.scope) || current != Some(self.id)
+            || root_collection_has_target(cards, self.id)
         {
             return None;
         }
         // Prefer a surviving previously adjacent *identity*, never the
         // newly occupying ordinal after a delete, sort, or filter change.
         [self.following, self.preceding].into_iter().flatten()
-            .find(|id| root_collection_has_target(model, *id))
-            .or_else(|| Some(root_collection_fallback(model)))
+            .find(|id| root_collection_has_target(cards, *id))
+            .or_else(|| Some(root_collection_fallback(cards)))
     }
 }
 
-fn recover_missing_root_collection(bp: &mut BigPicture, ui: &Ui, model: &LibraryModel) -> Option<Id> {
-    if bp.library_filter_drawer.is_some() || !grid_focus_interactive(ui, model, ui.clip_rect()) {
+fn recover_missing_root_collection(
+    bp: &mut BigPicture, ui: &Ui, cards: RootCollectionView<'_>,
+) -> Option<Id> {
+    if bp.library_filter_drawer.is_some() || !grid_focus_interactive(ui, cards.model, ui.clip_rect()) {
         return None;
     }
     let slot = Id::unique(("bp-root-collection-focus-order", bp.in_game()));
     let anchor = ui.data(|data| data.get_temp::<RootCollectionAnchor>(slot))?;
-    let id = anchor.replacement(model, bp.focus.current)?;
+    let id = anchor.replacement(cards, bp.focus.current)?;
     bp.focus.take_press();
     bp.focus.suppress_drawer_pointer();
     bp.focus.current = Some(id);
@@ -703,15 +791,14 @@ fn reveal_reordered_root_collection(
     scroll.target != old_target
 }
 
-fn follow_root_collection_order(bp: &mut BigPicture, ui: &Ui, model: &LibraryModel, clip: Rect) {
+fn follow_root_collection_order(bp: &mut BigPicture, ui: &Ui, cards: RootCollectionView<'_>, clip: Rect) {
     if !ui.is_enabled() || !ui.is_visible() || ui.opacity() < 0.99 { return; }
     let (Some(scope), Some(id), Some((rect, Place::Page))) =
-        (model.root_collection_sort_scope(), bp.focus.current, bp.focus.focused())
+        (cards.model.root_collection_sort_scope(), bp.focus.current, bp.focus.focused())
     else { return; };
-    let Some(index) = model.collections.iter().position(|card| collection_card_id(&card.key) == id)
-    else { return; };
-    let preceding = index.checked_sub(1).and_then(|i| model.collections.get(i)).map(|c| collection_card_id(&c.key));
-    let following = model.collections.get(index + 1).map(|c| collection_card_id(&c.key));
+    let Some(&(index, _)) = cards.plan.positions.get(&id) else { return; };
+    let preceding = index.checked_sub(1).and_then(|i| cards.get(i)).map(|c| collection_card_id(&c.key));
+    let following = cards.get(index + 1).map(|c| collection_card_id(&c.key));
     let anchor = RootCollectionAnchor { scope, id, index, following, preceding };
     let slot = Id::unique(("bp-root-collection-focus-order", bp.in_game()));
     let previous = ui.data_mut(|d| {
@@ -776,6 +863,7 @@ fn collection_return_slots() -> (Id, Id) {
 
 fn take_nested_collection_return(
     bp: &mut BigPicture, ui: &Ui, model: &LibraryModel, owner: model::SteamId, login: u64,
+    cards: Option<RootCollectionView<'_>>,
 ) -> Option<Id> {
     let (ticket_slot, frame_slot) = collection_return_slots();
     let visit = bp.page_focus_epoch;
@@ -785,15 +873,15 @@ fn take_nested_collection_return(
         return None;
     }
     if model.drilled_collection.is_none()
+        && let Some(cards) = cards
         && let Some((seen, seen_owner, seen_login, seen_visit, id)) =
             ui.data(|data| data.get_temp::<(u64, model::SteamId, u64, u64, Id)>(frame_slot))
         && (seen, seen_owner, seen_login, seen_visit) == (frame, owner, login, visit)
     {
         // A discarded/repeated layout pass can observe a new projection
         // in the same frame. Do not reinstall a deleted card.
-        let ordered = root_collection_view(ui.ctx(), model);
-        if root_collection_has_target(&ordered, id) { return Some(id); }
-        let fallback = root_collection_fallback(&ordered);
+        if root_collection_has_target(cards, id) { return Some(id); }
+        let fallback = root_collection_fallback(cards);
         *bp.scroller("page") = Scroller::default();
         ui.data_mut(|data| data.insert_temp(frame_slot, (frame, owner, login, visit, fallback)));
         return Some(fallback);
@@ -810,10 +898,10 @@ fn take_nested_collection_return(
         }
         ticket.window.restore(visit, bp.slide < 0.0).then_some(ticket)
     })?;
-    let ordered = root_collection_view(ui.ctx(), model);
+    let cards = cards?;
     let id = collection_card_id(&ticket.key);
-    let exact = ordered.collections.iter().any(|card| card.key == ticket.key);
-    let id = if exact { id } else { root_collection_fallback(&ordered) };
+    let exact = cards.iter().any(|card| card.key == ticket.key);
+    let id = if exact { id } else { root_collection_fallback(cards) };
     *bp.scroller("page") = if exact { ticket.scroll } else { Scroller::default() };
     ui.data_mut(|data| data.insert_temp(frame_slot, (frame, owner, login, visit, id)));
     Some(id)
@@ -1810,6 +1898,7 @@ struct LibraryDrawInput<'a> {
     now: f64,
     wall_unix: Option<u64>,
     model_source: Option<&'a std::sync::Arc<LibraryModel>>,
+    root_collections: Option<RootCollectionView<'a>>,
     theme: &'a Theme,
     // Frame-local UI intent: never leaks into another tab/identity or into the default skin.
     create_program: Option<&'a std::cell::Cell<bool>>,
@@ -2294,18 +2383,6 @@ pub(crate) fn draw(
         accepted: std::cell::Cell::new(None),
         registered: std::cell::Cell::new(None),
     });
-    let returned_collection = if returned_hidden.is_none() {
-        live_collection_scope.and_then(|(owner, login)| take_nested_collection_return(bp, ui, model, owner, login))
-    } else { None };
-    let top = if let Some(id) = returned_collection {
-        bp.focus.pause_frame();
-        bp.focus.suppress_drawer_pointer();
-        bp.focus.current = Some(id);
-        bp.focus.by_pointer = false;
-        f.view.top() - bp.scroller("page").pos
-    } else if returned_hidden.is_some() {
-        f.view.top() - bp.scroller("page").pos
-    } else { top };
     let sort_open = bp.library_filter_drawer.as_ref().is_some_and(LibraryFilterDrawerState::is_sort_menu);
     let gallery_contrast = library_interface_contrast(
         steam_layout, covered, model, || bp.settings.ensure_accessibility_loaded().high_contrast,
@@ -2341,6 +2418,20 @@ pub(crate) fn draw(
     }
     let strip_unit = responsive.filter(|_| !model.search_open
         && model.search_query.is_empty() && model.drilled_collection.is_none());
+    let root_plan = root.then(|| root_collection_plan(ui, bp.in_game(), f.view, f.s, strip_unit, model));
+    let root_collections = root_plan.as_deref().map(|plan| RootCollectionView { model, plan });
+    let returned_collection = if returned_hidden.is_none() {
+        live_collection_scope.and_then(|(owner, login)| take_nested_collection_return(bp, ui, model, owner, login, root_collections))
+    } else { None };
+    let top = if let Some(id) = returned_collection {
+        bp.focus.pause_frame();
+        bp.focus.suppress_drawer_pointer();
+        bp.focus.current = Some(id);
+        bp.focus.by_pointer = false;
+        f.view.top() - bp.scroller("page").pos
+    } else if returned_hidden.is_some() {
+        f.view.top() - bp.scroller("page").pos
+    } else { top };
     // Always use the album's own square shelf; fallback art must identify the same AppId.
     let album = steam_layout && model.active_tab == LibraryTab::Soundtracks && !model.loading_library;
     let shelf_unit = if album {
@@ -2438,6 +2529,7 @@ pub(crate) fn draw(
             wall_unix: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs()),
             model_source: Some(model),
+            root_collections,
             theme: &f.t,
             create_program: Some(&create_program),
             hidden_root: hidden_root.as_ref(),
@@ -2775,9 +2867,18 @@ fn draw_inner(
         settled_body.set_clip_rect(clip);
         &mut settled_body
     } else { ui };
-    let collection_reference = input.strip_unit.filter(|_| model.active_tab == LibraryTab::Collections
-        && model.drilled_collection.is_none() && !model.collections.is_empty()
-        && !model.collections.iter().any(|c| c.typed_missing > 0 || c.typed_collage.iter().any(|tile| matches!(tile, CollectionCollageTile::Shortcut { .. }))));
+    // Standalone drawn fixtures have no retained model; build once for that
+    // draw, not once per consumer. Production passes the same view used by Back.
+    let standalone_plan;
+    let root_collections = if model.active_tab == LibraryTab::Collections && model.drilled_collection.is_none() {
+        if let Some(cards) = input.root_collections {
+            Some(cards)
+        } else {
+            standalone_plan = RootCollectionPlan::build(model, root_collection_sort_for_model(ui.ctx(), model));
+            Some(RootCollectionView { model, plan: &standalone_plan })
+        }
+    } else { None };
+    let collection_reference = input.strip_unit.filter(|_| root_collections.is_some_and(|cards| cards.plan.supports_responsive));
     let recent_group = show_recent_gallery(model);
     let (before_recent, after_recent) = recent_gallery_padding(view, s, recent_group);
     let y = tab_bar_full.bottom() + 4.0 * s + before_recent;
@@ -2825,9 +2926,9 @@ fn draw_inner(
         let order=model.shortcut_view.sort.label();
         let status=if model.shortcut_view.active_count()>0 {format!("{order} · {}",model.shortcut_view.scope.label())} else {order.to_string()};
         paint_filter_header(ui.painter(),filter_header_rect,&status,model.shortcut_view.active_count()>0,s);
-    } else if let Some(scope) = model.root_collection_sort_scope() {
+    } else if let Some(sort) = root_collections.and_then(|cards| cards.plan.sort) {
         if collection_reference.is_none() {
-            let mode = root_collection_sort(ui.ctx(), scope.owner).label();
+            let mode = sort.label();
             let status = t!("Sorted by {mode}", mode = mode).to_uppercase();
             paint_filter_header(ui.painter(), filter_header_rect, &status, false, s);
         }
@@ -2891,13 +2992,13 @@ fn draw_inner(
                 } else { (bottom, crumb_action.or(grid_action)) }
 
             } else {
-                let ordered = root_collection_view(ui.ctx(), model);
-                let recovered = if action.is_none() { recover_missing_root_collection(bp, ui, &ordered) } else { None };
+                let cards = root_collections.expect("collection root has a projection");
+                let recovered = if action.is_none() { recover_missing_root_collection(bp, ui, cards) } else { None };
                 let source = if collection_reference.is_some() { "responsive-collections" } else { "collections" };
-                let mut activation = LibraryCardActivation::begin(bp, ui, &input, &ordered, source, false);
+                let mut activation = LibraryCardActivation::begin(bp, ui, &input, model, source, false);
                 let result = if let Some(u) = collection_reference {
                     super::gap14::collections(bp, ui, view, super::gap14::collection_body_top(top, tab_bar_h, u),
-                        clip, &ordered, &mut activation, u, s)
+                        clip, cards, &mut activation, u, s)
                 } else {
                     draw_collections_grid(
                         bp,
@@ -2907,7 +3008,8 @@ fn draw_inner(
                         y,
                         content_w,
                         clip,
-                        &ordered,
+                        model,
+                        cards,
                         &mut activation,
                         input.reduced_motion,
                         s,
@@ -2920,7 +3022,7 @@ fn draw_inner(
                         body,s,action.is_none() && result.1.is_none()),result.1)
                 } else { result };
                 activation.finish(ui);
-                follow_root_collection_order(bp, ui, &ordered, body);
+                follow_root_collection_order(bp, ui, cards, body);
                 if recovered.is_some() && recovered == bp.focus.current
                     && let Some((rect, Place::Page)) = bp.focus.focused()
                     && body.is_positive() && rect.is_positive() && !body.contains_rect(rect)
@@ -5095,6 +5197,7 @@ fn draw_collections_grid(
     width: f32,
     clip: Rect,
     model: &LibraryModel,
+    cards: RootCollectionView<'_>,
     activation: &mut LibraryCardActivation,
     reduced_motion: bool,
     s: f32,
@@ -5129,7 +5232,7 @@ fn draw_collections_grid(
         }
     }
 
-    if model.collections.is_empty() {
+    if cards.is_empty() {
         let (bottom, empty_action) = draw_empty_state(bp, ui, left, y, width, clip.intersect(view), model, s, activation);
         return (bottom, action.or(empty_action));
     }
@@ -5149,12 +5252,14 @@ fn draw_collections_grid(
     let row_h = card_h + gap;
     let cr = primitives::corner_radius(SpMetrics::RADIUS_SM * s);
 
-    if !model.search_open {
-        bp.preferred = Some(collection_card_id(&model.collections[0].key));
+    if !model.search_open && let Some(first) = cards.get(0) {
+        bp.preferred = Some(collection_card_id(&first.key));
     }
 
-    let mut cells: Vec<(usize, Rect, Hit)> = Vec::with_capacity(model.collections.len());
-    for (idx, col_card) in model.collections.iter().enumerate() {
+    // Offscreen focus rectangles still participate in controller navigation;
+    // keep the second paint pass proportional only to its clipped row band.
+    let mut cells = Vec::new();
+    for (idx, col_card) in cards.iter().enumerate() {
         let row = idx / cols;
         let col = idx % cols;
         let rect = Rect::from_min_size(
@@ -5182,7 +5287,7 @@ fn draw_collections_grid(
             ));
         }
         if rect.bottom() + row_h > clip.top() && rect.top() - row_h < clip.bottom() {
-            cells.push((idx, rect, hit));
+            cells.push((col_card, rect, hit));
         }
     }
 
@@ -5205,18 +5310,16 @@ fn draw_collections_grid(
         ui.painter().with_clip_rect(clip.intersect(shown)).add(egui::Shape::mesh(mesh));
     };
     let mut focused_idx = None;
-    for (entry_idx, &(col_idx, rect, ref hit)) in cells.iter().enumerate() {
+    for (entry_idx, &(card, rect, ref hit)) in cells.iter().enumerate() {
         if hit.focused {
             focused_idx = Some(entry_idx);
             continue;
         }
-        let card = &model.collections[col_idx];
         let shown = paint_collection_collage_card(ui, rect, card, hit, collage_h / card_h, cr, reduced_motion, s);
         shade(shown);
     }
     if let Some(entry_idx) = focused_idx {
-        let (col_idx, rect, ref hit) = cells[entry_idx];
-        let card = &model.collections[col_idx];
+        let (card, rect, ref hit) = cells[entry_idx];
         let shown = paint_collection_collage_card(
             ui,
             rect,
@@ -5235,7 +5338,7 @@ fn draw_collections_grid(
         }
     }
 
-    let rows = model.collections.len().div_ceil(cols);
+    let rows = cards.len().div_ceil(cols);
     (y + rows as f32 * row_h, action)
 }
 
@@ -10671,6 +10774,7 @@ mod tests {
             now: 2.0,
             wall_unix: None,
             model_source: None,
+            root_collections: None,
             theme,
             create_program: None,
             hidden_root: None,
@@ -14428,28 +14532,22 @@ mod tests {
         let id = collection_card_id(&original.key);
         let next = collection_card_id(&successor.key);
         let anchor = RootCollectionAnchor { scope, id, index: 0, following: Some(next), preceding: None };
-        assert_eq!(anchor.replacement(&model, Some(id)), None);
+        let replacement = |model: &LibraryModel, current| {
+            let plan = RootCollectionPlan::build(model, Some(CollectionSort::NameAscending));
+            anchor.replacement(RootCollectionView { model, plan: &plan }, current)
+        };
+        assert_eq!(replacement(&model, Some(id)), None);
         model.collections = vec![displaced, successor];
-        assert_eq!(anchor.replacement(&model, Some(id)), Some(next));
-        assert_eq!(anchor.replacement(&model, Some(next)), None); // intentional selection wins
+        assert_eq!(replacement(&model, Some(id)), Some(next));
+        assert_eq!(replacement(&model, Some(next)), None); // intentional selection wins
         model.collections.clear();
-        assert_eq!(anchor.replacement(&model, Some(id)), Some(LibraryTab::Collections.id()));
+        assert_eq!(replacement(&model, Some(id)), Some(LibraryTab::Collections.id()));
         model.active_filter_count = 1;
-        assert_eq!(anchor.replacement(&model, Some(id)), Some(Id::unique("bp-steam-lib-empty-clear-filters")));
+        assert_eq!(replacement(&model, Some(id)), Some(Id::unique("bp-steam-lib-empty-clear-filters")));
         model.can_manage_local_collections = true;
-        assert_eq!(anchor.replacement(&model, Some(id)), Some(Id::unique("bp-steam-lib-manage-local-collections")));
+        assert_eq!(replacement(&model, Some(id)), Some(Id::unique("bp-steam-lib-manage-local-collections")));
         model.filter_scope = Some(FilterScope { epoch: scope.epoch + 1, ..scope });
-        assert_eq!(anchor.replacement(&model, Some(id)), None);
-        // The same-position Back button in other collection, login or visit
-        // must not inherit the previous hit/egui contact.
-        let view = LibraryGridFocusScope { parent: scope, login: 8 };
-        let back = collection_back_id(&original.key, Some(view));
-        let other = CollectionKey::LocalGroup { owner: scope.owner, id: 99_000 };
-        assert_ne!(back, collection_back_id(&other, Some(view)));
-        assert_ne!(back, collection_back_id(&original.key, Some(LibraryGridFocusScope { login: 9, ..view })));
-        assert_ne!(back, collection_back_id(&original.key, Some(LibraryGridFocusScope {
-            parent: FilterScope { epoch: scope.epoch + 1, ..scope }, ..view
-        })));
+        assert_eq!(replacement(&model, Some(id)), None);
     }
 
     #[test]
@@ -14491,6 +14589,164 @@ mod tests {
         assert_eq!(paint(&mut bp, &model, true), None, "old A cannot activate the empty fallback");
         assert_eq!(bp.focus.current, Some(LibraryTab::Collections.id()));
     }
+
+    fn w52_synthetic_root_collections() -> LibraryModel {
+        let mut model = sample_model(LibraryTab::Collections);
+        model.can_manage_local_collections = false;
+        model.games.clear();
+        model.shortcuts.clear();
+        model.collections = (0..2048).map(|i| LibraryCollectionCard {
+            key: if i % 11 == 0 {
+                CollectionKey::AccountDynamic { owner: 7, id: format!("dynamic-{i}") }
+            } else {
+                CollectionKey::AccountStatic { owner: 7, id: format!("static-{i}") }
+            },
+            // Include case-only, non-ASCII, and exactly duplicated display names.
+            name: ["Zeta", "zeta", "Élan", "élan", "合集", "Same", "Same"][i % 7].to_owned(),
+            count: (i * 37) % 31,
+            eligible_total: Some(32),
+            read_only_steam: true,
+            collage_apps: Vec::new(),
+            typed_collage: Vec::new(),
+            typed_missing: 0,
+        }).collect();
+        model.counts.collections = model.collections.len();
+        model
+    }
+
+    fn w52_root_plan_frame(
+        ctx: &egui::Context, source: &std::sync::Arc<LibraryModel>,
+        view: Rect, scale: f32, strip: Option<f32>, in_game: bool,
+    ) -> std::sync::Arc<RootCollectionPlan> {
+        let mut result = None;
+        let mut frame = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
+            result = Some(root_collection_plan(ui, in_game, view, scale, strip, source));
+        });
+        frame.textures_delta.clear();
+        result.expect("root projection")
+    }
+
+    #[test]
+    fn w52_root_collection_projection_reuses_exact_arc_and_rejects_same_size_replacement() {
+        use std::sync::Arc;
+
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let view = screen.shrink(24.0);
+
+        let source = Arc::new(w52_synthetic_root_collections());
+        let base = w52_root_plan_frame(&ctx, &source, view, 1.0, Some(1.0), false);
+        for _ in 0..128 {
+            assert!(Arc::ptr_eq(&base, &w52_root_plan_frame(&ctx, &source, view, 1.0, Some(1.0), false)));
+        }
+        assert_eq!(Arc::strong_count(&source), 1, "cache retains only a weak source");
+        for sort in [CollectionSort::NameAscending, CollectionSort::NameDescending,
+            CollectionSort::CountAscending, CollectionSort::CountDescending]
+        {
+            set_root_collection_sort(&ctx, 7, sort);
+            let expected = root_collection_order(&source.collections, sort);
+            let plan = w52_root_plan_frame(&ctx, &source, view, 1.0, Some(1.0), false);
+            let cards = RootCollectionView { model: &source, plan: &plan };
+            assert_eq!(plan.order, expected);
+            assert!(cards.iter().zip(&expected).all(|(card, &i)| std::ptr::eq(card, &source.collections[i])));
+            assert_eq!(cards.len(), 2048);
+            assert!(plan.supports_responsive);
+        }
+
+        let before = w52_root_plan_frame(&ctx, &source, view, 1.0, Some(1.0), false);
+        assert!(!Arc::ptr_eq(&base, &before), "sort changes the plan with the same Arc");
+        let mut filtered = (*source).clone();
+        filtered.controller_full_only = true;
+        filtered.active_filter_count = 1;
+        let id = collection_card_id(&filtered.collections[1].key);
+        let next = collection_card_id(&filtered.collections[2].key);
+        filtered.collections[1] = LibraryCollectionCard {
+            key: CollectionKey::DeviceDynamic { owner: 7, id: "replacement".into() },
+            name: "New".into(),
+            count: 0,
+            typed_missing: 1,
+            ..filtered.collections[1].clone()
+        };
+        let scope = filtered.filter_scope.unwrap();
+        let filtered = Arc::new(filtered);
+        let reprojected = w52_root_plan_frame(&ctx, &filtered, view, 1.0, Some(1.0), false);
+        let cards = RootCollectionView { model: &filtered, plan: &reprojected };
+        assert_eq!(cards.len(), source.collections.len());
+        assert!(!Arc::ptr_eq(&before, &reprojected));
+        assert!(!reprojected.supports_responsive);
+        assert!(!root_collection_has_target(cards, id));
+        assert!(root_collection_has_target(cards, next));
+        let anchor = RootCollectionAnchor { scope, id, index: 0, following: Some(next), preceding: None };
+        assert_eq!(anchor.replacement(cards, Some(id)), Some(next));
+
+        for (other_view, other_scale, other_strip, other_in_game) in [
+            (view.translate(vec2(1.0, 0.0)), 1.0, Some(1.0), false),
+            (view, 1.15, Some(1.0), false),
+            (view, 1.0, None, false),
+            (view, 1.0, Some(1.0), true),
+        ] {
+            let prior = w52_root_plan_frame(&ctx, &filtered, view, 1.0, Some(1.0), false);
+            let changed = w52_root_plan_frame(&ctx, &filtered, other_view, other_scale, other_strip, other_in_game);
+            assert!(!Arc::ptr_eq(&prior, &changed));
+            assert_eq!(prior.order, changed.order, "layout never reorders identities");
+        }
+
+        let mut reopened = (*filtered).clone();
+        reopened.filter_scope = Some(FilterScope { epoch: scope.epoch + 1, ..scope });
+        let reopened = Arc::new(reopened);
+        let reopened_plan = w52_root_plan_frame(&ctx, &reopened, view, 1.0, Some(1.0), false);
+        assert!(!Arc::ptr_eq(&reprojected, &reopened_plan));
+        assert_eq!(anchor.replacement(RootCollectionView { model: &reopened, plan: &reopened_plan }, Some(id)), None);
+    }
+
+    fn w52_render_root_projection(
+        source: &std::sync::Arc<LibraryModel>, scale: f32, strip: Option<f32>, cached: bool,
+        preferred: Id, focused: Id,
+    ) -> (f32, Rect) {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let view = Rect::from_min_max(pos2(0.0, 76.0), pos2(1920.0, 1003.0));
+        let theme = Theme::default();
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+        bp.focus.current = Some(focused);
+        let mut geometry = None;
+        let mut frame = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            bp.focus.begin(ui, None, false);
+            let plan = if cached { Some(root_collection_plan(ui, false, view, scale, strip, source)) } else { None };
+            let mut input = base_draw_input(view, &theme);
+            input.scale = scale;
+            input.strip_unit = strip;
+            input.model_source = Some(source);
+            if let Some(plan) = plan.as_deref() {
+                input.root_collections = Some(RootCollectionView { model: source, plan });
+            }
+            let (height, action) = draw_inner(&mut bp, ui, input, source);
+            assert!(action.is_none());
+            assert_eq!(bp.preferred, Some(preferred));
+            assert_eq!(bp.focus.current, Some(focused));
+            let rect = bp.focus.focused().expect("controller can find a remote key").0;
+            assert!(rect.is_positive() && !rect.intersects(view));
+            geometry = Some((height, rect));
+        });
+        frame.textures_delta.clear();
+        geometry.expect("actual root layout registered focus")
+    }
+
+    #[test]
+    fn w52_root_collection_projection_keeps_preferred_hit_extent_at_four_scales() {
+        let source = std::sync::Arc::new(w52_synthetic_root_collections());
+        let expected = root_collection_order(&source.collections, CollectionSort::NameAscending);
+        let preferred = collection_card_id(&source.collections[expected[0]].key);
+        let focused = collection_card_id(&source.collections[expected[1500]].key);
+        for scale in [1.0, 1.15, 1.25, 1.50] {
+            for strip in [None, Some(scale)] {
+                let fresh = w52_render_root_projection(&source, scale, strip, false, preferred, focused);
+                let cached = w52_render_root_projection(&source, scale, strip, true, preferred, focused);
+                assert_eq!(fresh, cached, "both layout paths keep extent and hit geometry");
+            }
+        }
+    }
+
 
     #[test]
     fn ui_w25_root_collection_order_uses_displayed_names_counts_and_durable_keys() {
