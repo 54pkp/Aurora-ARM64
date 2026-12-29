@@ -4850,19 +4850,6 @@ async fn serve<'a>(
                                     continue;
                                 }
                             };
-                            let Some(home_root) = native_modal::resolve_home_root() else {
-                                reply(write, id, Err(t!("Aurora service unavailable"))).await?;
-                                continue;
-                            };
-                            let start_dir = if req.start_path.trim().is_empty() {
-                                Some(home_root.clone())
-                            } else {
-                                native_modal::validate_scoped_dir(&home_root, std::path::Path::new(&req.start_path))
-                            };
-                            let Some(current_dir) = start_dir else {
-                                reply(write, id, Err(t!("Permission denied"))).await?;
-                                continue;
-                            };
                             let Some(hub) = lookup_modal_hub(&client.ctx) else {
                                 reply(write, id, Err(t!("Aurora service unavailable"))).await?;
                                 continue;
@@ -4871,15 +4858,12 @@ async fn serve<'a>(
                                 reply(write, id, Err(t!("Too many outstanding calls"))).await?;
                                 continue;
                             }
-                            let entries = native_modal::list_scoped_entries(&home_root, &current_dir, &req);
                             let Some(rx) = hub.request(
                                 view_token,
                                 native_modal::NativeModalKind::FilePicker {
                                     plugin_name: plugin_name.to_owned(),
                                     req,
-                                    current_dir,
-                                    home_root,
-                                    entries,
+                                    picker: Default::default(),
                                 },
                             ) else {
                                 reply(write, id, Err(t!("Too many outstanding calls"))).await?;

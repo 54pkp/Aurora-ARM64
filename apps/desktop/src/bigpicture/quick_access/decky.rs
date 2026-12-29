@@ -3213,7 +3213,8 @@ pub(super) mod native_modal {
     use egui::Id;
     use i18n::t;
     use std::path::{Path, PathBuf};
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Mutex, OnceLock, mpsc, atomic::{AtomicBool, Ordering}};
+    use std::time::{Duration, Instant};
     use tokio::sync::oneshot;
     use ui::icons;
 
@@ -3234,13 +3235,503 @@ pub(super) mod native_modal {
         pub is_dir: bool,
     }
 
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct PickerDirectory {
+        path: PathBuf,
+        proof: decky_picker_contract::ObjectProof,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct PickerScope {
+        home: PickerDirectory,
+        root: PickerDirectory,
+        dir: PickerDirectory,
+    }
+
+    #[cfg(target_os = "linux")]
+    fn object_proof(path: &Path) -> Option<decky_picker_contract::ObjectProof> {
+        use std::os::{fd::AsRawFd, unix::fs::{MetadataExt, OpenOptionsExt}};
+        let before = std::fs::symlink_metadata(path).ok()?;
+        if !(before.is_dir() || before.is_file()) || before.file_type().is_symlink() { return None; }
+        let file = std::fs::OpenOptions::new().read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path).ok()?;
+        let meta = file.metadata().ok()?;
+        if (meta.dev(), meta.ino(), meta.is_dir(), meta.is_file())
+            != (before.dev(), before.ino(), before.is_dir(), before.is_file()) { return None; }
+        let fd = file.as_raw_fd();
+        if std::fs::read_link(format!("/proc/self/fd/{fd}")).ok()?.as_path() != path { return None; }
+        let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{fd}")).ok()?;
+        let mount = info.lines().find_map(|line| line.strip_prefix("mnt_id:")
+            .and_then(|value| value.trim().parse::<u64>().ok()))?;
+        if mount == 0 || meta.ino() == 0 { return None; }
+        let file_stamp = meta.is_file().then_some((meta.len(), meta.mtime(), meta.mtime_nsec(), meta.ctime(), meta.ctime_nsec()));
+        Some(decky_picker_contract::ObjectProof { mount, device: meta.dev(), inode: meta.ino(),
+            directory: meta.is_dir(), file_stamp })
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn object_proof(_path: &Path) -> Option<decky_picker_contract::ObjectProof> {
+        // Native Decky is Linux-only. Unknown identity must never authorize.
+        None
+    }
+
+    fn observe_picker_dir(home: &Path, path: &Path) -> Option<PickerDirectory> {
+        let canonical = validate_scoped_dir(home, path)?;
+        let proof = object_proof(&canonical)?;
+        proof.directory.then_some(PickerDirectory { path: canonical, proof })
+    }
+
+    fn observe_picker_root(home: &Path, path: &Path) -> Option<PickerDirectory> {
+        let root = observe_picker_dir(home, path)?;
+        if root.path != path { return None; }
+        if root.path != home {
+            // A remaining directory on the parent filesystem is not a
+            // removable provider. Compare the opened object's actual mount.
+            let table = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
+            if decky_picker_contract::mount_point_for(&table, root.proof.mount).as_deref() != Some(path) {
+                return None;
+            }
+        }
+        Some(root)
+    }
+
+    fn observe_picker_scope(home: &Path, dir: &Path) -> Option<PickerScope> {
+        let home = observe_picker_root(home, home)?;
+        let dir = observe_picker_dir(&home.path, dir)?;
+        let root_path = allowed_root_for(&home.path, &dir.path)?;
+        let root = observe_picker_root(&home.path, &root_path)?;
+        Some(PickerScope { home, root, dir })
+    }
+    impl PickerScope {
+        fn live(&self) -> bool {
+            observe_picker_scope(&self.home.path, &self.dir.path).as_ref() == Some(self)
+        }
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct ObservedPickerEntry {
+        entry: PickerEntry,
+        proof: decky_picker_contract::ObjectProof,
+    }
+
+    struct PickerSnapshot {
+        scope: PickerScope,
+        parent: Option<PickerDirectory>,
+        roots: Vec<PickerDirectory>,
+        entries: Vec<ObservedPickerEntry>,
+    }
+
+    #[derive(Clone)]
+    enum PickerSelection {
+        Folder,
+        File(ObservedPickerEntry),
+    }
+
+    #[derive(Clone)]
+    enum PickerWork {
+        Initial,
+        Navigate { from: PickerScope, destination: PickerDirectory },
+        Check(PickerScope),
+        Select { scope: PickerScope, selection: PickerSelection },
+    }
+
+    impl PickerWork {
+        fn check_only(&self) -> bool { matches!(self, Self::Check(_)) }
+    }
+
+    enum PickerReadback {
+        Loaded(Box<PickerSnapshot>, bool),
+        Roots(Vec<PickerDirectory>),
+        Selected { scope: PickerScope, path: PathBuf, at: Instant },
+        SelectionRejected(PickerScope),
+        Invalid,
+    }
+
+    struct PickerJob {
+        ticket: u64,
+        work: PickerWork,
+        req: services::FilePickerRequest,
+        cancelled: Arc<AtomicBool>,
+        reply: mpsc::SyncSender<(u64, PickerReadback)>,
+        ctx: egui::Context,
+    }
+
+    fn observed_picker_roots(home: &Path, cancelled: &AtomicBool) -> Vec<PickerDirectory> {
+        discover_removable_roots().into_iter()
+            .take_while(|_| !cancelled.load(Ordering::Relaxed))
+            .filter_map(|root| observe_picker_root(home, &root)).collect()
+    }
+
+    fn live_picker_selection(scope: &PickerScope, req: &services::FilePickerRequest,
+        selection: &PickerSelection) -> Option<PathBuf>
+    {
+        if !scope.live() { return None; }
+        let (path, expected) = match selection {
+            PickerSelection::Folder => {
+                let path = validate_picker_folder_selection(&scope.home.path, &scope.dir.path, req)?;
+                if path != scope.dir.path { return None; }
+                (path, scope.dir.proof)
+            }
+            PickerSelection::File(observed) => {
+                let path = validate_picker_file_selection(&scope.home.path, &scope.dir.path, req, &observed.entry)?;
+                (path, observed.proof)
+            }
+        };
+        if object_proof(&path) != Some(expected) || !scope.live() || object_proof(&path) != Some(expected) {
+            return None;
+        }
+        Some(path)
+    }
+
+    fn run_picker_job(job: &PickerJob) -> Option<PickerReadback> {
+        let cancelled = &job.cancelled;
+        if cancelled.load(Ordering::Relaxed) { return None; }
+        let mut stale_target = false;
+        let scope = match &job.work {
+            PickerWork::Initial => {
+                let Some(home) = resolve_home_root() else { return Some(PickerReadback::Invalid); };
+                let dir = if job.req.start_path.trim().is_empty() { home.as_path() }
+                    else { Path::new(&job.req.start_path) };
+                observe_picker_scope(&home, dir)
+            }
+            PickerWork::Navigate { from, destination } => {
+                if !from.live() { return Some(PickerReadback::Invalid); }
+                let next = observe_picker_scope(&from.home.path, &destination.path)
+                    .filter(|scope| scope.home == from.home && scope.dir == *destination);
+                if next.is_none() {
+                    // Never follow a stale target into its replacement. A
+                    // still-current old directory may be refreshed in place.
+                    stale_target = true;
+                }
+                next.or_else(|| from.live().then(|| from.clone()))
+            }
+            PickerWork::Check(scope) => {
+                if !scope.live() { return Some(PickerReadback::Invalid); }
+                let roots = observed_picker_roots(&scope.home.path, cancelled);
+                return Some(if scope.live() { PickerReadback::Roots(roots) } else { PickerReadback::Invalid });
+            }
+            PickerWork::Select { scope, selection } => {
+                let verified = live_picker_selection(scope, &job.req, selection);
+                if cancelled.load(Ordering::Relaxed) { return None; }
+                return Some(if let Some(path) = verified {
+                    PickerReadback::Selected { scope: scope.clone(), path, at: Instant::now() }
+                } else if scope.live() {
+                    PickerReadback::SelectionRejected(scope.clone())
+                } else { PickerReadback::Invalid });
+            }
+        };
+        let Some(scope) = scope else { return Some(PickerReadback::Invalid); };
+        let roots = observed_picker_roots(&scope.home.path, cancelled);
+        let parent = scope.dir.path.parent().filter(|p| scope.dir.path != scope.root.path && p.starts_with(&scope.root.path))
+            .and_then(|p| observe_picker_dir(&scope.home.path, p));
+        let Some(listed) = list_scoped_entries_cancellable(&scope.home.path, &scope.dir.path, &job.req, None,
+            || cancelled.load(Ordering::Relaxed)) else { return Some(PickerReadback::Invalid); };
+        let entries = listed.into_iter()
+            .take_while(|_| !cancelled.load(Ordering::Relaxed))
+            .filter_map(|entry| {
+                let proof = object_proof(&entry.path)?;
+                (proof.directory == entry.is_dir).then_some(ObservedPickerEntry { entry, proof })
+            }).collect();
+        if cancelled.load(Ordering::Relaxed) { return None; }
+        Some(if scope.live() {
+            PickerReadback::Loaded(Box::new(PickerSnapshot { scope, parent, roots, entries }), stale_target)
+        } else { PickerReadback::Invalid })
+    }
+
+    // A process-wide worker and one buffered job bound pending IO even if a
+    // filesystem call stalls. No new threads are created per frame or visit.
+    fn picker_worker() -> Option<&'static mpsc::SyncSender<PickerJob>> {
+        static WORKER: OnceLock<Option<mpsc::SyncSender<PickerJob>>> = OnceLock::new();
+        WORKER.get_or_init(|| {
+            let (tx, rx) = mpsc::sync_channel::<PickerJob>(1);
+            std::thread::Builder::new().name("decky-picker".into()).spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    if let Some(result) = run_picker_job(&job)
+                        && !job.cancelled.load(Ordering::Relaxed)
+                    {
+                        let _ = job.reply.try_send((job.ticket, result));
+                        job.ctx.request_repaint();
+                    }
+                }
+            }).ok()?;
+            Some(tx)
+        }).as_ref()
+    }
+
+    struct PendingPickerLoad {
+        check_only: bool,
+        cancelled: Arc<AtomicBool>,
+        receiver: mpsc::Receiver<(u64, PickerReadback)>,
+    }
+    impl Drop for PendingPickerLoad {
+        fn drop(&mut self) { self.cancelled.store(true, Ordering::Relaxed); }
+    }
+
+    pub(super) struct PickerLoad {
+        epoch: decky_picker_contract::PickerEpoch,
+        wanted: Option<PickerWork>,
+        pending: Option<PendingPickerLoad>,
+        snapshot: Option<Box<PickerSnapshot>>,
+        retry_at: Option<Instant>,
+        deadline: Option<Instant>,
+        failed: bool,
+        stale_target: bool,
+        selected: Option<(PathBuf, Instant)>,
+    }
+    impl Default for PickerLoad {
+        fn default() -> Self {
+            Self { epoch: Default::default(), wanted: Some(PickerWork::Initial), pending: None,
+                snapshot: None, retry_at: None, deadline: Some(Instant::now()+Duration::from_secs(15)),
+                failed: false, stale_target: false, selected: None }
+        }
+    }
+    impl PickerLoad {
+        fn request(&mut self, work: PickerWork) {
+            self.pending = None; // drop retires running/queued work
+            self.wanted = Some(work);
+            self.failed = false;
+            self.stale_target = false;
+            self.selected = None;
+            self.retry_at = None;
+            self.deadline = Some(Instant::now()+Duration::from_secs(15));
+        }
+        fn invalidate(&mut self) {
+            self.pending = None;
+            self.wanted = None;
+            self.snapshot = None;
+            self.retry_at = None;
+            self.deadline = None;
+            self.failed = true;
+            self.stale_target = false;
+            self.selected = None;
+        }
+        fn loading(&self) -> bool {
+            self.wanted.as_ref().is_some_and(|w| !w.check_only())
+                || self.pending.as_ref().is_some_and(|p| !p.check_only)
+        }
+        fn take_selected(&mut self, now: Instant) -> Option<PathBuf> {
+            let (path, at) = self.selected.take()?;
+            // A suspended, obscured or delayed view must not publish an old
+            // validation. A fresh explicit selection is required after expiry.
+            if now.checked_duration_since(at).is_some_and(|age| age <= Duration::from_millis(500)) {
+                Some(path)
+            } else {
+                self.stale_target = true;
+                None
+            }
+        }
+        // Returns actual changed geometry and whether this is a different
+        // directory identity (only the latter retires the page index).
+        fn poll(&mut self, req: &services::FilePickerRequest, ctx: &egui::Context) -> (bool, bool) {
+            let mut changed = false;
+            let mut new_dir = false;
+            // Logical deadline only: if a kernel read cannot be interrupted,
+            // retire its ticket and keep the worker bound; never spawn a replacement.
+            if self.deadline.is_some_and(|at| Instant::now() >= at) {
+                self.invalidate();
+                return (true, false);
+            }
+            if let Some(pending) = &self.pending {
+                match pending.receiver.try_recv() {
+                    Ok((ticket, result)) => {
+                        self.pending = None;
+                        self.deadline = None;
+                        if self.epoch.accepts(ticket) {
+                            match result {
+                                PickerReadback::Loaded(snapshot, stale_target) => {
+                                    new_dir = self.snapshot.as_ref().is_none_or(|old| old.scope != snapshot.scope);
+                                    changed = self.snapshot.as_ref().is_none_or(|old|
+                                        old.scope != snapshot.scope || old.parent != snapshot.parent
+                                        || old.roots != snapshot.roots || old.entries != snapshot.entries);
+                                    changed |= stale_target || self.stale_target;
+                                    self.snapshot = Some(snapshot);
+                                    self.failed = false;
+                                    self.stale_target = stale_target;
+                                    self.retry_at = Some(Instant::now() + Duration::from_secs(2));
+                                }
+                                PickerReadback::Roots(roots) => {
+                                    if let Some(snapshot) = self.snapshot.as_mut() {
+                                        changed = snapshot.roots != roots;
+                                        snapshot.roots = roots;
+                                        self.retry_at = Some(Instant::now() + Duration::from_secs(2));
+                                    }
+                                }
+                                PickerReadback::Selected { scope, path, at } => {
+                                    if self.snapshot.as_ref().is_some_and(|snapshot| snapshot.scope == scope) {
+                                        self.selected = Some((path, at));
+                                        self.retry_at = Some(Instant::now() + Duration::from_secs(2));
+                                    } else { self.invalidate(); }
+                                    changed = true;
+                                }
+                                PickerReadback::SelectionRejected(scope) => {
+                                    if self.snapshot.as_ref().is_some_and(|snapshot| snapshot.scope == scope) {
+                                        let destination = scope.dir.clone();
+                                        self.wanted = Some(PickerWork::Navigate { from: scope, destination });
+                                        self.deadline = Some(Instant::now()+Duration::from_secs(15));
+                                        self.stale_target = true;
+                                    } else { self.invalidate(); }
+                                    changed = true;
+                                }
+                                PickerReadback::Invalid => { self.invalidate(); changed = true; }
+                            }
+                        }
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => { self.invalidate(); changed = true; }
+                    Err(mpsc::TryRecvError::Empty) => (),
+                }
+            }
+            if self.pending.is_none() && self.wanted.is_none()
+                && self.retry_at.is_some_and(|at| Instant::now() >= at)
+                && let Some(snapshot) = self.snapshot.as_ref()
+            {
+                self.wanted = Some(PickerWork::Check(snapshot.scope.clone()));
+                self.deadline = Some(Instant::now()+Duration::from_secs(15));
+            }
+            if self.pending.is_none() && let Some(work) = self.wanted.take() {
+                let Some(ticket) = self.epoch.next() else { self.invalidate(); return (true, new_dir); };
+                let Some(worker) = picker_worker() else { self.invalidate(); return (true, new_dir); };
+                let check_only = work.check_only();
+                let cancelled = Arc::new(AtomicBool::new(false));
+                let (reply, receiver) = mpsc::sync_channel(1);
+                let job = PickerJob { ticket, work, req: req.clone(), cancelled: cancelled.clone(), reply, ctx: ctx.clone() };
+                match worker.try_send(job) {
+                    Ok(()) => self.pending = Some(PendingPickerLoad { check_only, cancelled, receiver }),
+                    Err(mpsc::TrySendError::Full(job)) => self.wanted = Some(job.work),
+                    Err(mpsc::TrySendError::Disconnected(_)) => { self.invalidate(); changed = true; }
+                }
+            }
+            if self.wanted.is_some() || self.pending.is_some() {
+                ctx.request_repaint_after(Duration::from_millis(100));
+            } else if let Some(at) = self.retry_at {
+                ctx.request_repaint_after(at.saturating_duration_since(Instant::now()));
+            }
+            (changed, new_dir)
+        }
+    }
+
+    #[cfg(test)]
+    mod picker_visit_tests {
+        use super::*;
+
+        fn directory(path: &str, mount: u64, inode: u64) -> PickerDirectory {
+            PickerDirectory { path: PathBuf::from(path), proof: decky_picker_contract::ObjectProof {
+                mount, device: 8, inode, directory: true, file_stamp: None,
+            } }
+        }
+        fn fixture(mount: u64, inode: u64) -> Box<PickerSnapshot> {
+            let home=directory("/fixture/home",1,1);
+            let root=directory("/mnt/same",mount,inode);
+            let dir=directory("/mnt/same/folder",mount,inode+1);
+            Box::new(PickerSnapshot {scope:PickerScope {home,root:root.clone(),dir},
+                parent:Some(root.clone()), roots:vec![root], entries:vec![]})
+        }
+        fn req() -> services::FilePickerRequest {
+            services::FilePickerRequest { selection_type:0,start_path:String::new(),
+                include_files:true,include_folders:true,valid_file_extensions:vec![],
+                file_regex:None,default_hidden:false,allow_all_files:true,max_depth:None }
+        }
+        fn injected(load:&mut PickerLoad, check:bool)
+            -> (u64, Arc<AtomicBool>, mpsc::SyncSender<(u64, PickerReadback)>)
+        {
+            let ticket=load.epoch.next().unwrap();
+            let cancelled=Arc::new(AtomicBool::new(false));
+            let (tx,receiver)=mpsc::sync_channel(1);
+            load.wanted=None;
+            load.deadline=Some(Instant::now()+Duration::from_secs(15));
+            load.pending=Some(PendingPickerLoad {check_only:check,cancelled:cancelled.clone(),receiver});
+            (ticket,cancelled,tx)
+        }
+        #[test]
+        fn w52_picker_slow_cancelled_visit_and_same_named_provider_readback() {
+            let ctx=egui::Context::default();
+            let req=req();
+            let mut load=PickerLoad::default();
+            let (old,old_cancel,old_reply)=injected(&mut load,false);
+            assert_eq!(load.poll(&req,&ctx),(false,false));
+            assert!(load.loading() && load.snapshot.is_none());
+            load.request(PickerWork::Initial);
+            assert!(old_cancel.load(Ordering::Relaxed));
+            assert!(old_reply.try_send((old,PickerReadback::Loaded(fixture(10,20),false))).is_err());
+            let (fresh,_,reply)=injected(&mut load,false);
+            assert!(!load.epoch.accepts(old));
+            reply.try_send((fresh,PickerReadback::Loaded(fixture(11,20),false))).ok().unwrap();
+            assert_eq!(load.poll(&req,&ctx),(true,true));
+            let current=load.snapshot.as_ref().unwrap().scope.clone();
+            assert_eq!(current.root.path,PathBuf::from("/mnt/same"));
+            assert_eq!(current.root.proof.mount,11);
+            let (check,_,reply)=injected(&mut load,true);
+            assert!(!load.loading());
+            reply.try_send((check,PickerReadback::Roots(vec![directory("/mnt/same",11,20)]))).ok().unwrap();
+            assert_eq!(load.poll(&req,&ctx),(false,false));
+            assert_eq!(load.snapshot.as_ref().unwrap().scope,current);
+            let (check,_,reply)=injected(&mut load,true);
+            reply.try_send((check,PickerReadback::Invalid)).ok().unwrap();
+            assert_eq!(load.poll(&req,&ctx),(true,false));
+            assert!(load.failed && load.snapshot.is_none());
+            let (late,flag,reply)=injected(&mut load,false);
+            load.deadline=Some(Instant::now());
+            assert_eq!(load.poll(&req,&ctx),(true,false));
+            assert!(flag.load(Ordering::Relaxed));
+            assert!(reply.try_send((late,PickerReadback::Loaded(fixture(11,20),false))).is_err());
+        }
+
+        #[test]
+        fn w52_picker_final_receipt_is_current_scoped_one_shot_and_expires() {
+            let ctx=egui::Context::default();
+            let mut load=PickerLoad::default();
+            let req=req();
+            let (ticket,_,reply)=injected(&mut load,false);
+            reply.try_send((ticket,PickerReadback::Loaded(fixture(10,20),false))).ok().unwrap();
+            assert_eq!(load.poll(&req,&ctx),(true,true));
+            let scope=load.snapshot.as_ref().unwrap().scope.clone();
+            let selected=scope.dir.path.join("synthetic");
+            let at=Instant::now();
+            let (ticket,_,reply)=injected(&mut load,false);
+            reply.try_send((ticket,PickerReadback::Selected {scope:scope.clone(),path:selected.clone(),at})).ok().unwrap();
+            assert!(load.poll(&req,&ctx).0);
+            assert_eq!(load.take_selected(at),Some(selected.clone()));
+            assert_eq!(load.take_selected(at),None);
+            let (ticket,_,reply)=injected(&mut load,false);
+            reply.try_send((ticket,PickerReadback::Selected {scope,path:selected,at})).ok().unwrap();
+            assert!(load.poll(&req,&ctx).0);
+            assert!(load.take_selected(at+Duration::from_millis(501)).is_none());
+            assert!(load.stale_target);
+        }
+
+        #[test]
+        fn w52_picker_return_parent_or_refresh_does_not_restore_old_directory_generation() {
+            let ctx=egui::Context::default();
+            let req=req();
+            let mut load=PickerLoad::default();
+            let (ticket,_,reply)=injected(&mut load,false);
+            reply.try_send((ticket,PickerReadback::Loaded(fixture(10,20),false))).ok().unwrap();
+            assert_eq!(load.poll(&req,&ctx),(true,true));
+            let old=load.snapshot.as_ref().unwrap().scope.clone();
+            let (ticket,_,reply)=injected(&mut load,false);
+            let mut parent=fixture(10,20);
+            parent.scope.dir=parent.scope.root.clone();
+            parent.parent=None;
+            reply.try_send((ticket,PickerReadback::Loaded(parent,false))).ok().unwrap();
+            assert_eq!(load.poll(&req,&ctx),(true,true));
+            let now=load.snapshot.as_ref().unwrap().scope.clone();
+            assert_eq!(now.dir,now.root);
+            assert_ne!(old.dir,now.dir);
+            let (ticket,_,reply)=injected(&mut load,false);
+            let mut refresh=fixture(10,20);
+            refresh.scope.dir=refresh.scope.root.clone();
+            refresh.parent=None;
+            reply.try_send((ticket,PickerReadback::Loaded(refresh,true))).ok().unwrap();
+            assert_eq!(load.poll(&req,&ctx),(true,false));
+            assert!(load.stale_target);
+            assert_eq!(load.snapshot.as_ref().unwrap().scope,now);
+        }
+    }
+
     pub(super) enum NativeModalKind {
         FilePicker {
             plugin_name: String,
             req: services::FilePickerRequest,
-            current_dir: PathBuf,
-            home_root: PathBuf,
-            entries: Vec<PickerEntry>,
+            picker: PickerLoad,
         },
         CollectionSync {
             plugin_name: String,
@@ -3378,6 +3869,11 @@ pub(super) mod native_modal {
         ) -> Option<Navigation> {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let state = &mut *guard;
+            if state.pending.as_ref().is_some_and(|p| p.reply.is_closed()) {
+                state.pending = None;
+                state.focused_view = None;
+                return None;
+            }
             let pending = state.pending.as_mut()?;
             if matches!(&pending.kind, NativeModalKind::FilePicker { .. }) {
                 // The WebKit contact must not receive an up after the native
@@ -3390,36 +3886,51 @@ pub(super) mod native_modal {
             }
 
             let mut resolved: Option<NativeModalOutcome> = None;
-            let mut navigate_dir: Option<PathBuf> = None;
+            let mut navigate_dir: Option<PickerDirectory> = None;
             let picker_page = &mut state.picker_page;
             let picker_visit = (pending.view_token, state.picker_visit);
             let picker_pointer = &mut state.picker_pointer;
 
             match &mut pending.kind {
-                NativeModalKind::FilePicker {
-                    plugin_name,
-                    req,
-                    current_dir,
-                    home_root,
-                    entries,
-                } => {
+                NativeModalKind::FilePicker { plugin_name, req, picker } => {
                     rows.heading(t!("Select file or folder"));
                     rows.note(plugin_name);
-                    rows.note(&current_dir.display().to_string());
-
-                    // Cancel-default button is ALWAYS rendered first and receives default focus.
+                    let (changed, new_dir) = picker.poll(req, rows.ui.ctx());
+                    if new_dir { *picker_page = 0; }
+                    // Publish path and rows from the same readback. Cancel
+                    // remains available even during an unresolved worker.
+                    if let Some(snapshot) = &picker.snapshot {
+                        rows.note(&snapshot.scope.dir.path.display().to_string());
+                    }
                     if modal_row_button(rows, qa_id(CANCEL_BUTTON_KEY), icons::BACK, t!("Cancel"), "", false) {
                         resolved = Some(NativeModalOutcome::Cancelled);
                     }
-
+                    if changed {
+                        // Cancel has priority even on delivery; every other
+                        // old confirm or contact is retired before new rows.
+                        rows.focus.take_press();
+                        rows.focus.suppress_drawer_pointer();
+                    }
+                    if !rows.active && picker.selected.take().is_some() {
+                        picker.stale_target = true;
+                    }
+                    if resolved.is_none() && rows.active
+                        && let Some(canonical) = picker.take_selected(Instant::now())
+                    {
+                        if let Some(path) = canonical.to_str() {
+                            let path = path.to_owned();
+                            resolved = Some(NativeModalOutcome::FilePicked { path: path.clone(), realpath: path });
+                        } else { picker.invalidate(); }
+                    }
                     let clip = rows.clip.intersect(rows.ui.clip_rect());
                     let geometry = [
                         clip.left(), clip.top(), clip.right(), clip.bottom(),
                         rows.span.min, rows.span.max, rows.y, rows.s,
                     ];
                     let frame = rows.ui.ctx().cumulative_frame_nr();
+                    let loading = picker.loading();
                     let stable_pointer = rows.ui.input(|i| {
-                        let scrolling = !rows.active
+                        let scrolling = changed || loading || !rows.active
                             || i.is_scrolling()
                             || i.smooth_scroll_delta.y != 0.0
                             || i.events.iter().any(|event| matches!(event,
@@ -3431,183 +3942,119 @@ pub(super) mod native_modal {
                         ));
                         picker_pointer.allows(frame, geometry, scrolling, i.pointer.primary_down(), primary_event)
                     });
-                    if !stable_pointer {
-                        // Keep all rows and controller focus registered. Only
-                        // pointer selection loses the held/moving-frame witness.
-                        rows.focus.suppress_drawer_pointer();
-                    }
-                    let active_root = allowed_root_for(home_root, current_dir)
-                        .unwrap_or_else(|| home_root.clone());
+                    if !stable_pointer { rows.focus.suppress_drawer_pointer(); }
+                    let may_act = resolved.is_none() && !changed && !loading && rows.active;
+                    let mut selection = None;
 
-                    if current_dir.as_path() != active_root.as_path()
-                        && let Some(parent) = current_dir.parent()
-                        && parent.starts_with(active_root.as_path())
-                        && modal_row_button(rows, qa_id("decky-picker-up").with((picker_visit, current_dir.as_path(), parent)), icons::ARROW_LEFT, "..", "", false)
-                        && resolved.is_none()
-                    {
-                        navigate_dir = Some(parent.to_path_buf());
-                    }
-
-                    // include_folders controls navigation, not the type returned to
-                    // a file request (e.g. Armada Store's APK import).
-                    let mut stale_selection = false;
-                    if decky_picker_contract::accepts_folder(req.selection_type)
-                        && modal_row_button(
-                            rows,
-                            qa_id("decky-picker-select-dir").with((picker_visit, current_dir.as_path())),
-                            icons::CHECK,
-                            t!("Select this folder"),
-                            current_dir
-                                .file_name()
-                                .and_then(|n| n.to_str())
-                                .unwrap_or("~"),
-                            false,
-                        )
-                        && resolved.is_none() && navigate_dir.is_none()
-                    {
-                        if let Some(canonical) = validate_picker_folder_selection(home_root, current_dir, req) {
-                            let path_str = canonical.to_str().expect("validated UTF-8").to_owned();
-                            resolved = Some(NativeModalOutcome::FilePicked {
-                                path: path_str.clone(),
-                                realpath: path_str,
-                            });
-                        } else {
-                            stale_selection = true;
-                        }
-                    }
-
-                    // Quick root switcher between $HOME and verified removable mounts (/run/media/*, /mnt/*).
-                    let removable_roots = discover_removable_roots();
-                    if !removable_roots.is_empty() {
-                        if current_dir.as_path() != home_root.as_path()
-                            && modal_row_button(
-                                rows,
-                                qa_id("decky-picker-root-home").with((picker_visit, home_root.as_path())),
-                                icons::FOLDER,
-                                t!("Home folder"),
-                                "~",
-                                false,
-                            )
-                            && resolved.is_none() && navigate_dir.is_none() && !stale_selection
+                    if loading { rows.note(t!("Loading…")); }
+                    if picker.stale_target { rows.note(t!("Unavailable")); }
+                    if picker.failed {
+                        rows.note(t!("Unavailable"));
+                        if modal_row_button(rows, qa_id("decky-picker-retry").with(picker_visit),
+                            icons::REFRESH, t!("Retry"), "", false) && may_act
                         {
-                            navigate_dir = Some(home_root.clone());
+                            // Explicit fresh visit; never silently adopt the
+                            // replacement at the same pathname.
+                            picker.request(PickerWork::Initial);
+                            *picker_page = 0;
+                            rows.ui.ctx().request_repaint();
                         }
-                        for root_path in &removable_roots {
-                            if current_dir.as_path() != root_path.as_path() {
-                                let label = root_path
-                                    .file_name()
-                                    .and_then(|n| n.to_str())
-                                    .unwrap_or("media");
-                                if modal_row_button(
-                                    rows,
-                                    qa_id("decky-picker-root-media").with((picker_visit, root_path.as_path())),
-                                    icons::FOLDER,
-                                    label,
-                                    &root_path.display().to_string(),
-                                    false,
-                                )
-                                    && resolved.is_none() && navigate_dir.is_none() && !stale_selection
+                    }
+                    if let Some(snapshot) = &picker.snapshot {
+                        let scope = &snapshot.scope;
+                        let home_root = &scope.home.path;
+                        let current_dir = &scope.dir.path;
+                        if let Some(parent) = &snapshot.parent
+                            && modal_row_button(rows, qa_id("decky-picker-up").with((picker_visit,
+                                current_dir.as_path(), parent.path.as_path(), parent.proof)),
+                                icons::ARROW_LEFT, "..", "", false)
+                            && may_act
+                        {
+                            navigate_dir = Some(parent.clone());
+                        }
+                        if decky_picker_contract::accepts_folder(req.selection_type)
+                            && modal_row_button(rows,
+                                qa_id("decky-picker-select-dir").with((picker_visit, current_dir.as_path(), scope.dir.proof)),
+                                icons::CHECK, t!("Select this folder"),
+                                current_dir.file_name().and_then(|n| n.to_str()).unwrap_or("~"), false)
+                            && may_act && navigate_dir.is_none()
+                        {
+                            // A separate current-ticket worker action repeats
+                            // all existing path/permission/object validation.
+                            selection = Some(PickerSelection::Folder);
+                        }
+                        let can_move = may_act && resolved.is_none() && selection.is_none();
+                        if !snapshot.roots.is_empty() || current_dir != home_root {
+                            if current_dir != home_root
+                                && modal_row_button(rows,
+                                    qa_id("decky-picker-root-home").with((picker_visit, home_root.as_path(), scope.home.proof)),
+                                    icons::FOLDER, t!("Home folder"), "~", false)
+                                && can_move && navigate_dir.is_none()
+                            {
+                                navigate_dir = Some(scope.home.clone());
+                            }
+                            for root in &snapshot.roots {
+                                if current_dir != &root.path
+                                    && modal_row_button(rows,
+                                        qa_id("decky-picker-root-media").with((picker_visit, root.path.as_path(), root.proof)),
+                                        icons::FOLDER, root.path.file_name().and_then(|n| n.to_str()).unwrap_or("media"),
+                                        &root.path.display().to_string(), false)
+                                    && can_move && navigate_dir.is_none()
                                 {
-                                    navigate_dir = Some(root_path.clone());
+                                    navigate_dir = Some(root.clone());
                                 }
                             }
                         }
-                    }
-
-                    let total_entries = entries.len();
-                    let total_pages = total_entries.div_ceil(PICKER_PAGE_SIZE).max(1);
-                    if *picker_page >= total_pages {
-                        *picker_page = total_pages.saturating_sub(1);
-                    }
-                    let start_idx = *picker_page * PICKER_PAGE_SIZE;
-                    let end_idx = (start_idx + PICKER_PAGE_SIZE).min(total_entries);
-                    let page_id = (picker_visit, current_dir.as_path(), *picker_page);
-                    let mut next_page = None;
-
-                    if total_pages > 1 {
-                        rows.note(&format!(
-                            "{} / {} ({total_entries})",
-                            *picker_page + 1,
-                            total_pages
-                        ));
-                        if *picker_page > 0
-                            && modal_row_button(
-                                rows,
-                                qa_id("decky-picker-prev").with(page_id),
-                                icons::ARROW_LEFT,
-                                t!("Previous page"),
-                                "",
-                                false,
-                            )
-                            && resolved.is_none() && navigate_dir.is_none() && !stale_selection
-                        {
-                            next_page = Some(picker_page.saturating_sub(1));
+                        let total_entries = snapshot.entries.len();
+                        let total_pages = total_entries.div_ceil(PICKER_PAGE_SIZE).max(1);
+                        *picker_page = (*picker_page).min(total_pages.saturating_sub(1));
+                        let start_idx = *picker_page * PICKER_PAGE_SIZE;
+                        let end_idx = (start_idx + PICKER_PAGE_SIZE).min(total_entries);
+                        let page_id = (picker_visit, current_dir.as_path(), scope.dir.proof, *picker_page);
+                        let mut next_page = None;
+                        if total_pages > 1 {
+                            rows.note(&format!("{} / {} ({total_entries})", *picker_page + 1, total_pages));
+                            if *picker_page > 0 && modal_row_button(rows,
+                                qa_id("decky-picker-prev").with(page_id), icons::ARROW_LEFT,
+                                t!("Previous page"), "", false)
+                                && can_move && navigate_dir.is_none()
+                            { next_page = Some(picker_page.saturating_sub(1)); }
+                            if *picker_page + 1 < total_pages && modal_row_button(rows,
+                                qa_id("decky-picker-next").with(page_id), icons::ARROW_RIGHT,
+                                t!("Next page"), "", false)
+                                && can_move && navigate_dir.is_none() && next_page.is_none()
+                            { next_page = Some(*picker_page + 1); }
                         }
-                        if *picker_page + 1 < total_pages
-                            && modal_row_button(
-                                rows,
-                                qa_id("decky-picker-next").with(page_id),
-                                icons::ARROW_RIGHT,
-                                t!("Next page"),
-                                "",
-                                false,
-                            )
-                            && resolved.is_none() && navigate_dir.is_none() && !stale_selection && next_page.is_none()
-                        {
-                            next_page = Some(*picker_page + 1);
-                        }
-                    }
-
-                    for entry in &entries[start_idx..end_idx] {
-                        let icon = if entry.is_dir { icons::FOLDER } else { icons::NOTE };
-                        // Position is not identity: an identical index can be
-                        // a different file after going up, down, or refreshing.
-                        let id = qa_id("decky-picker-entry").with((
-                            picker_visit, current_dir.as_path(), entry.path.as_path(), entry.is_dir,
-                        ));
-                        if modal_row_button(rows, id, icon, &entry.name, "", false)
-                            && resolved.is_none() && navigate_dir.is_none() && next_page.is_none() && !stale_selection
-                        {
-                            if entry.is_dir {
-                                // Always descend into subfolders (including folder-picker selection_type == 1).
-                                // Users confirm the active folder via "Select this folder".
-                                navigate_dir = Some(entry.path.clone());
-                            } else if let Some(canonical) =
-                                validate_picker_file_selection(home_root, current_dir, req, entry)
+                        for observed in &snapshot.entries[start_idx..end_idx] {
+                            let entry = &observed.entry;
+                            let icon = if entry.is_dir { icons::FOLDER } else { icons::NOTE };
+                            let id = qa_id("decky-picker-entry").with((picker_visit, current_dir.as_path(),
+                                scope.dir.proof, entry.path.as_path(), observed.proof));
+                            if modal_row_button(rows, id, icon, &entry.name, "", false)
+                                && can_move && resolved.is_none() && navigate_dir.is_none()
+                                && next_page.is_none() && selection.is_none()
                             {
-                                let path_str = canonical.to_str().expect("validated UTF-8").to_owned();
-                                resolved = Some(NativeModalOutcome::FilePicked {
-                                    path: path_str.clone(),
-                                    realpath: path_str,
-                                });
-                            } else {
-                                // A previously displayed file may have disappeared or
-                                // changed kind. Do not complete its old request.
-                                stale_selection = true;
+                                if entry.is_dir {
+                                    navigate_dir = Some(PickerDirectory { path: entry.path.clone(), proof: observed.proof });
+                                } else {
+                                    selection = Some(PickerSelection::File(observed.clone()));
+                                }
                             }
                         }
-                    }
-
-                    if let Some(page) = next_page {
-                        *picker_page = page;
-                        rows.ui.ctx().request_repaint();
-                    }
-                    if let Some(next_dir) = navigate_dir
-                        && let Some(valid_dir) = validate_scoped_dir(home_root, &next_dir)
-                    {
-                        *entries = list_scoped_entries(home_root, &valid_dir, req);
-                        *current_dir = valid_dir;
-                        *picker_page = 0;
-                        rows.ui.ctx().request_repaint();
-                    }
-                    if stale_selection && resolved.is_none() {
-                        *entries = validate_scoped_dir(home_root, current_dir)
-                            .map(|dir| list_scoped_entries(home_root, &dir, req))
-                            .unwrap_or_default();
-                        *picker_page = 0;
-                        rows.ui.ctx().request_repaint();
-                        // The same index may now identify a different file.
-                        return Some(Navigation::Focus(CANCEL_BUTTON_KEY));
+                        if let Some(page) = next_page {
+                            *picker_page = page;
+                            rows.ui.ctx().request_repaint();
+                        }
+                        let from = scope.clone();
+                        if let Some(selection) = selection {
+                            picker.request(PickerWork::Select { scope: from, selection });
+                            rows.ui.ctx().request_repaint();
+                        } else if let Some(destination) = navigate_dir.take() {
+                            // Revalidate in the same bounded worker; old
+                            // directory rows stay display-only during load.
+                            picker.request(PickerWork::Navigate { from, destination });
+                            rows.ui.ctx().request_repaint();
+                        }
                     }
                 }
                 // These legacy requests do not carry a stable shelf ID or enough
@@ -4474,16 +4921,21 @@ pub(super) mod native_modal {
     }
 
     pub(super) fn list_scoped_entries_with_extra_root(
-        home_root: &Path,
-        dir: &Path,
-        req: &services::FilePickerRequest,
-        extra_root: Option<&Path>,
+        home_root: &Path, dir: &Path, req: &services::FilePickerRequest, extra_root: Option<&Path>,
     ) -> Vec<PickerEntry> {
-        let Ok(read_dir) = std::fs::read_dir(dir) else {
-            return Vec::new();
-        };
+        list_scoped_entries_cancellable(home_root, dir, req, extra_root, || false).unwrap_or_default()
+    }
+
+    fn list_scoped_entries_cancellable(
+        home_root: &Path, dir: &Path, req: &services::FilePickerRequest, extra_root: Option<&Path>,
+        cancelled: impl Fn() -> bool,
+    ) -> Option<Vec<PickerEntry>> {
+        if cancelled() { return None; }
+        let read_dir = std::fs::read_dir(dir).ok()?;
         let mut entries = Vec::new();
-        for item in read_dir.flatten().take(MAX_PICKER_SCAN_ENTRIES) {
+        for item in read_dir.take(MAX_PICKER_SCAN_ENTRIES) {
+            if cancelled() { break; }
+            let Ok(item) = item else { continue; };
             let Ok(ft) = item.file_type() else {
                 continue;
             };
@@ -4534,7 +4986,7 @@ pub(super) mod native_modal {
                 .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
                 .then_with(|| a.name.cmp(&b.name))
         });
-        entries
+        (!cancelled()).then_some(entries)
     }
 
     pub(super) fn list_scoped_entries(
