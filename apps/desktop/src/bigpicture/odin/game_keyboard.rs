@@ -445,6 +445,11 @@ pub(super) struct Editor {
     physical: DraftTextInput,
     // egui may replay the same RawInput across layout passes.
     retired_native_frame: Option<u64>,
+    // A native viewport can lose keyboard focus before the text protocol
+    // reports a field change. Retire its held input and the first refocus
+    // frame (including repeated egui passes), without transferring a draft.
+    native_blurred: bool,
+    native_refocus_frame: Option<u64>,
     draft: String,
     status: Status,
     fallback: bool,
@@ -482,6 +487,8 @@ impl Editor {
             prefs_cache: OskPrefsCache::new(),
             physical: DraftTextInput::default(),
             retired_native_frame: None,
+            native_blurred: false,
+            native_refocus_frame: None,
             draft: String::new(),
             status: Status::Waiting,
             fallback: false,
@@ -541,6 +548,8 @@ impl Editor {
             prefs_cache: OskPrefsCache::new(),
             physical: DraftTextInput::default(),
             retired_native_frame: None,
+            native_blurred: false,
+            native_refocus_frame: None,
             draft,
             status: Status::Waiting,
             fallback: false,
@@ -730,6 +739,8 @@ impl Editor {
         self.osk.discard_presses();
         self.physical = DraftTextInput::default();
         self.retired_native_frame = None;
+        self.native_blurred = false;
+        self.native_refocus_frame = None;
         self.prefs_cache.last_applied = None;
         self.fallback = false;
         self.fallback_opened_at = None;
@@ -1173,12 +1184,40 @@ impl Editor {
             }
             return;
         }
+        // The active protocol field and the native layer's keyboard focus
+        // are independent witnesses. Retire blur before even Cancel can
+        // consume an old queued edge. Consult raw events too: another pass
+        // may have removed the WindowFocused(false) from processed events.
+        let frame = ui.ctx().cumulative_frame_nr();
+        if native && (!super::super::handoff::focused(ui.ctx())
+            || ui.input(|i| i.raw.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false)))))
+        {
+            self.native_blurred = true;
+            let had_preedit = self.osk.composing();
+            self.osk.accepts_input(ui.ctx());
+            self.osk.retire_for_physical_text();
+            if had_preedit { self.too_long = false; }
+            self.retire_native_frame(ui.ctx());
+            keys.clear();
+            return;
+        }
+        let refocus = native && (std::mem::take(&mut self.native_blurred)
+            || self.native_refocus_frame == Some(frame));
+        if refocus {
+            // Releases and queued presses can arrive together on regain.
+            // Keep the same local draft, but require a later frame for input.
+            self.native_refocus_frame = Some(frame);
+            self.retire_native_frame(ui.ctx());
+            keys.clear();
+            ui.ctx().request_repaint();
+        }
+
         // B dismisses the game-owned request, even during preedit, opening
         // animation or a transient empty layer configure. Do this before
         // candidate selection (RT may arrive in the same controller batch).
         // Manual Guide+X and recovered drafts use the same real game-layer
         // policy. Only an unbound editor keeps the local preedit behavior.
-        if self.osk.game_layer_back_cancels()
+        if !refocus && self.osk.game_layer_back_cancels()
             && (keys.iter().any(|key| matches!(key, Press::B | Press::Guide | Press::QuickAccess | Press::ToggleOsk))
                 || ui.input(|i| i.events.iter().any(osk::draft_escape_edge)))
         {
@@ -2901,6 +2940,76 @@ mod tests {
             w07_g11_draw(&ctx, &mut editor, screen, 1.8, vec![Press::Rt]);
             assert_eq!(editor.take_submission().and_then(|s| s.wayland_commit).as_deref(), Some("seed"));
             assert!(editor.take_submission().is_none());
+        }
+    }
+
+    #[test]
+    fn w51_native_blur_retires_held_cancel_and_refocus_frame() {
+        for final_cancel in [false, true] {
+            let (ctx, mut editor, screen) = w47_native_active_pinyin();
+            let cancel = ctx.read_response(Id::unique(("bp-osk-k", 4usize, 6usize)))
+                .expect("visible cancel cap").rect.center();
+            g11_frame_with_events(&ctx, &mut editor, screen, 1.3, vec![], g11_touch(cancel, true));
+            assert!(editor.cancel_touch.is_some());
+            let mut raw = egui::RawInput {
+                screen_rect: Some(screen), time: Some(1.4), focused: true,
+                events: vec![egui::Event::WindowFocused(false), egui::Event::WindowFocused(true),
+                    egui::Event::Text("stale".into()), w47_enter(true)],
+                ..Default::default()
+            };
+            raw.viewports.entry(egui::ViewportId::ROOT).or_default().focused = Some(true);
+            let _ = ctx.run_ui(raw, |ui| {
+                let mut stale = vec![Press::B, Press::Rt];
+                editor.frame(ui, screen, 1.0, &Theme::default(), 1.4, &mut stale);
+                assert!(stale.is_empty() && editor.native_blurred);
+                assert!(editor.cancel_touch.is_none() && !editor.osk.composing());
+                assert_eq!(editor.draft, "seed");
+                assert!(!editor.closed && editor.take_submission().is_none());
+
+                // Another pass may have consumed the processed blur event.
+                // Its original raw witness and lifecycle fence still win.
+                ui.ctx().input_mut(|i| {
+                    i.events.retain(|e| !matches!(e, egui::Event::WindowFocused(_)));
+                    i.events.push(w47_enter(true));
+                });
+                let mut replay = vec![Press::B, Press::Rt];
+                editor.frame(ui, screen, 1.0, &Theme::default(), 1.4, &mut replay);
+                assert!(replay.is_empty() && !editor.closed);
+                assert_eq!(editor.draft, "seed");
+            });
+
+            // The held predecessor releases after focus returns. Neither
+            // that edge, its racing RT/B, nor a terminal IME Commit may
+            // submit, edit or dismiss the replacement focused frame.
+            let mut events = g11_touch(cancel, false);
+            events.extend([egui::Event::Ime(egui::ImeEvent::Commit("late".into())), w47_enter(true)]);
+            let mut raw = egui::RawInput {
+                screen_rect: Some(screen), time: Some(1.6), focused: true, events,
+                ..Default::default()
+            };
+            raw.viewports.entry(egui::ViewportId::ROOT).or_default().focused = Some(true);
+            let _ = ctx.run_ui(raw, |ui| {
+                let mut stale = vec![Press::Rt, Press::B];
+                editor.frame(ui, screen, 1.0, &Theme::default(), 1.6, &mut stale);
+                assert!(stale.is_empty() && !editor.native_blurred);
+                assert_eq!(editor.draft, "seed");
+                assert!(!editor.closed && editor.take_submission().is_none());
+                ui.ctx().input_mut(|i| i.events.push(w47_enter(true)));
+                let mut replay = vec![Press::B, Press::Rt];
+                editor.frame(ui, screen, 1.0, &Theme::default(), 1.6, &mut replay);
+                assert!(replay.is_empty() && !editor.closed && editor.take_submission().is_none());
+            });
+            // Fresh later action retains the exact authorized owner. No
+            // physical or synthetic input ever leaves this test context.
+            if final_cancel {
+                w07_g11_draw(&ctx, &mut editor, screen, 1.8, vec![Press::B]);
+                assert!(editor.closed && editor.draft.is_empty());
+                assert!(editor.take_submission().is_none());
+            } else {
+                w07_g11_draw(&ctx, &mut editor, screen, 1.8, vec![Press::Rt]);
+                assert_eq!(editor.take_submission().and_then(|s| s.wayland_commit).as_deref(), Some("seed"));
+                assert!(editor.take_submission().is_none());
+            }
         }
     }
 
