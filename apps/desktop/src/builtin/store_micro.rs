@@ -9,14 +9,108 @@ use super::{Load, Store};
 use egui::{Color32, CornerRadius, Rect, Ui, pos2};
 use model::AppId;
 use std::collections::HashSet;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::oneshot;
+
+const PREFERENCES_REFRESH: Duration = Duration::from_secs(20);
+const PREFERENCES_AGE: Duration = Duration::from_secs(30);
+const PREFERENCES_TIMEOUT: Duration = Duration::from_secs(13);
+const PREFERENCES_POLL: Duration = Duration::from_millis(120);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Scope {
+    owner: model::SteamId,
+    epoch: u64,
+    connection: u64,
+}
+
+impl Scope {
+    fn current(state: &client::State) -> Option<Self> {
+        let owner = crate::offline_ui::session_owner(state)?;
+        let connection = state.connection_attempt.filter(|n| *n != 0)?;
+        (state.online() && state.launch_epoch != 0).then_some(Self {
+            owner,
+            epoch: state.launch_epoch,
+            connection,
+        })
+    }
+}
+
+struct Pending {
+    _lease: Arc<()>,
+    reply: oneshot::Receiver<Result<client::StoreAccountPreferences, String>>,
+    deadline: Instant,
+}
+
+/// Per-session, in-memory readback; navigation may stop a player without
+/// forgetting a fresh preference. No account or video operations in tests.
+#[derive(Default)]
+pub(super) struct Preferences {
+    scope: Option<Scope>,
+    pending: Option<Pending>,
+    observed: Option<(bool, Instant)>,
+    next_read: Option<Instant>,
+    wanted: bool,
+}
+
+impl Preferences {
+    fn sync(&mut self, scope: Option<Scope>) -> bool {
+        if self.scope == scope {
+            return false;
+        }
+        *self = Self { scope, ..Self::default() };
+        true
+    }
+
+    fn allows(&self, now: Instant) -> bool {
+        // Automatic playback is optional. Missing/ambiguous wire flags,
+        // failures and stale observations are not permission to start a clip.
+        self.observed.is_some_and(|(disabled, valid_until)| !disabled && now < valid_until)
+    }
+
+    fn read(&mut self, now: Instant) -> Option<client::Command> {
+        let scope = self.scope?;
+        if !self.wanted || self.pending.is_some() || self.next_read.is_some_and(|next| next > now) {
+            return None;
+        }
+        let lease = Arc::new(());
+        let (tx, reply) = oneshot::channel();
+        let request = Arc::downgrade(&lease);
+        self.pending = Some(Pending { _lease: lease, reply, deadline: now + PREFERENCES_TIMEOUT });
+        Some(client::Command::StoreAccountPreferences {
+            owner: scope.owner,
+            launch_epoch: scope.epoch,
+            request,
+            reply: client::StoreAccountPreferencesReply::new(tx),
+        })
+    }
+
+    fn poll(&mut self, now: Instant) -> bool {
+        let Some(pending) = &mut self.pending else { return false };
+        let observed = if now >= pending.deadline {
+            None
+        } else {
+            match pending.reply.try_recv() {
+                Ok(Ok(prefs)) => prefs.disable_microtrailers.map(|disabled| (disabled, now + PREFERENCES_AGE)),
+                Err(oneshot::error::TryRecvError::Empty) => return false,
+                Ok(Err(_)) | Err(oneshot::error::TryRecvError::Closed) => None,
+            }
+        };
+        self.pending = None;
+        self.observed = observed;
+        self.next_read = Some(now + PREFERENCES_REFRESH);
+        true
+    }
+}
 
 /// How long the pointer rests on a card before its clip starts (seconds).
-const DELAY: f64 = 0.45;
+const DELAY: Duration = Duration::from_millis(450);
 
 #[derive(Default)]
 pub(super) struct Micro {
     /// The card under the pointer, and since when.
-    hovered: Option<(AppId, f64)>,
+    hovered: Option<(AppId, egui::Id, egui::ViewportId, Instant)>,
     /// At most one active decoded clip at a time across the entire Store.
     player: Option<(AppId, video::Player)>,
     /// Clips that failed to decode or download this session (stay on static art).
@@ -25,21 +119,85 @@ pub(super) struct Micro {
     seen: bool,
 }
 
+impl Micro {
+    fn dwell(&mut self, id: AppId, card: egui::Id, viewport: egui::ViewportId, now: Instant) -> Duration {
+        self.seen = true;
+        let since = match self.hovered {
+            Some((old_id, old_card, old_viewport, since))
+                if (old_id, old_card, old_viewport) == (id, card, viewport) => since,
+            _ => {
+                self.player = None;
+                self.hovered = Some((id, card, viewport, now));
+                now
+            }
+        };
+        DELAY.saturating_sub(now.saturating_duration_since(since))
+    }
+
+    fn stop(&mut self) {
+        self.hovered = None;
+        self.player = None;
+        self.seen = false;
+    }
+}
+
 impl Store {
+    pub(super) fn sync_micro_scope(&mut self, state: &client::State) {
+        if self.micro_preferences.sync(Scope::current(state)) {
+            self.micro = Micro::default();
+        }
+    }
+
+    pub(super) fn tick_micro_preferences(&mut self, ctx: &extensions::Ctx<'_>) {
+        self.sync_micro_scope(ctx.state);
+        let now = Instant::now();
+        let preferences = &mut self.micro_preferences;
+        if preferences.poll(now) {
+            self.egui.request_repaint();
+        }
+        if !preferences.allows(now) {
+            self.micro.stop();
+        }
+        if let Some(cmd) = preferences.read(now) {
+            ctx.send(cmd);
+        }
+        if std::mem::take(&mut preferences.wanted) {
+            if let Some(pending) = &preferences.pending {
+                self.egui.request_repaint_after(PREFERENCES_POLL.min(pending.deadline.saturating_duration_since(now)));
+            } else if let Some(next) = preferences.next_read {
+                self.egui.request_repaint_after(next.saturating_duration_since(now));
+            }
+        }
+    }
+
+    /// Reuse the Store's single player for the native Store tab's visible card.
+    pub(crate) fn native_store_micro(&mut self, ctx: &extensions::Ctx<'_>, ui: &Ui, id: AppId,
+        card: egui::Id, img: Rect, corner: CornerRadius)
+    {
+        self.sync_micro_scope(ctx.state);
+        self.micro(ui, id, card, img, corner, true);
+    }
+
     /// Draw a hovering microtrailer over `img` when the pointer rests on card `id`.
-    pub(super) fn micro(&mut self, ui: &Ui, id: AppId, img: Rect, corner: CornerRadius, hovered: bool) {
-        if !hovered || !video::supported() || self.micro.failed.contains(&id) {
+    pub(super) fn micro(&mut self, ui: &Ui, id: AppId, card: egui::Id, img: Rect, corner: CornerRadius, hovered: bool) {
+        if !hovered || id == 0 || !ui.is_enabled() || !ui.is_visible() || !ui.is_rect_visible(img) || !video::supported()
+            || self.micro.failed.contains(&id) || self.micro_preferences.scope.is_none()
+            || crate::bigpicture::is_reduced_motion_ctx(ui.ctx()) || !crate::bigpicture::handoff::focused(ui.ctx())
+            || self.safe(id) != Some(true)
+        {
             return;
         }
-        let now = ui.input(|i| i.time);
-        self.micro.seen = true;
-        if self.micro.hovered.is_none_or(|(a, _)| a != id) {
-            self.micro.hovered = Some((id, now));
-            self.micro.player = None;
+        let now = Instant::now();
+        let preferences = &mut self.micro_preferences;
+        preferences.wanted = true;
+        preferences.poll(now);
+        if !preferences.allows(now) {
+            self.micro.stop();
+            return;
         }
-        let since = self.micro.hovered.map(|(_, t)| t).unwrap_or(now);
-        if now - since < DELAY {
-            ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(DELAY - (now - since) + 0.01));
+        let delay = self.micro.dwell(id, card, ui.ctx().viewport_id(), now);
+        if !delay.is_zero() {
+            ui.ctx().request_repaint_after(delay);
             return;
         }
         if self.micro.player.is_none() {
@@ -79,8 +237,90 @@ impl Store {
     /// Drop any clip whose card is no longer hovered.
     pub(super) fn micro_end_frame(&mut self) {
         if !std::mem::take(&mut self.micro.seen) {
-            self.micro.hovered = None;
-            self.micro.player = None;
+            self.micro.stop();
         }
+    }
+}
+
+#[cfg(test)]
+mod preference_tests {
+    use super::*;
+
+    fn scope(owner: u64, epoch: u64, connection: u64) -> Scope {
+        Scope { owner, epoch, connection }
+    }
+
+    // Inject only a synthetic response; this fixture never contacts Steam.
+    fn pending(prefs: &mut Preferences, now: Instant) -> oneshot::Sender<Result<client::StoreAccountPreferences, String>> {
+        let (tx, reply) = oneshot::channel();
+        prefs.pending = Some(Pending { _lease: Arc::new(()), reply, deadline: now + PREFERENCES_TIMEOUT });
+        tx
+    }
+
+    fn flag(disabled: Option<bool>) -> Result<client::StoreAccountPreferences, String> {
+        Ok(client::StoreAccountPreferences { disable_microtrailers: disabled, ..Default::default() })
+    }
+
+    #[test]
+    fn w52_microtrailer_dwell_is_kept_only_for_the_same_visible_card() {
+        let now = Instant::now();
+        let mut micro = Micro::default();
+        let first = egui::Id::new("featured");
+        let duplicate_app_card = egui::Id::new("discovery");
+        let viewport = egui::ViewportId::ROOT;
+        assert_eq!(micro.dwell(42, first, viewport, now), DELAY);
+        assert_eq!(micro.dwell(42, first, viewport, now + DELAY), Duration::ZERO);
+        assert_eq!(micro.dwell(42, duplicate_app_card, viewport, now + DELAY), DELAY);
+        micro.stop(); // Pointer/page/scope loss drops the old claim.
+        assert_eq!(micro.dwell(42, duplicate_app_card, viewport, now + DELAY * 2), DELAY);
+    }
+
+    #[test]
+    fn w52_microtrailers_require_current_readback_and_stop_on_explicit_disable() {
+        let now = Instant::now();
+        let mut prefs = Preferences::default();
+        prefs.sync(Some(scope(21, 4, 1)));
+        assert!(!prefs.allows(now));
+
+        assert!(pending(&mut prefs, now).send(flag(Some(false))).is_ok());
+        assert!(prefs.poll(now));
+        assert!(prefs.allows(now + PREFERENCES_AGE - Duration::from_millis(1)));
+        assert!(!prefs.allows(now + PREFERENCES_AGE));
+
+        let refresh = now + PREFERENCES_REFRESH;
+        assert!(pending(&mut prefs, refresh).send(flag(Some(true))).is_ok());
+        assert!(prefs.poll(refresh));
+        assert!(!prefs.allows(refresh));
+        assert!(pending(&mut prefs, refresh).send(flag(None)).is_ok());
+        assert!(prefs.poll(refresh));
+        assert!(!prefs.allows(refresh));
+        assert!(pending(&mut prefs, refresh).send(flag(Some(false))).is_ok());
+        assert!(prefs.poll(refresh + PREFERENCES_TIMEOUT));
+        assert!(!prefs.allows(refresh + PREFERENCES_TIMEOUT));
+    }
+
+    #[test]
+    fn w52_microtrailer_reads_are_deduplicated_and_retired_on_scope_change() {
+        let now = Instant::now();
+        let current = scope(21, 4, 1);
+        let mut prefs = Preferences::default();
+        assert!(prefs.sync(Some(current)));
+        assert!(prefs.read(now).is_none()); // No hovered, eligible card.
+        prefs.wanted = true;
+        let Some(client::Command::StoreAccountPreferences { owner: 21, launch_epoch: 4, request, .. }) = prefs.read(now)
+        else { panic!("expected one scoped read") };
+        assert_eq!(request.strong_count(), 1);
+        assert!(prefs.read(now).is_none());
+        assert!(prefs.poll(now + PREFERENCES_TIMEOUT));
+        assert!(prefs.read(now + PREFERENCES_TIMEOUT).is_none());
+
+        let old = pending(&mut prefs, now);
+        for next in [Some(scope(21, 4, 2)), Some(scope(22, 5, 2)), None, Some(current)] {
+            assert!(prefs.sync(next));
+            assert!(!prefs.wanted);
+            assert!(!prefs.allows(now));
+        }
+        assert!(old.send(flag(Some(false))).is_err());
+        assert_eq!(request.strong_count(), 0);
     }
 }

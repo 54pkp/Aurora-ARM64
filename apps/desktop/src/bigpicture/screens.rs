@@ -14378,13 +14378,31 @@ fn store_app_buy_label(details: Option<&store::Details>) -> String {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn store_tile(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, r: Rect, hit: &Hit, order: usize, item: &store::Item, shown: Option<bool>, large: bool) {
+fn store_tile(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, r: Rect, hit: &Hit, order: usize, item: &store::Item, shown: Option<bool>, large: bool) {
     let owned = f.app.state.apps.as_ref().is_some_and(|a| a.contains_key(&item.app_id));
     let price = store_tile_price(owned, &item.price);
     let color = if owned { f.t.online } else { f.t.text_dim };
     // Not checked against the content filter yet: a placeholder.
     let urls: Vec<&str> = if shown.is_none() { vec![] } else if large { item.large.as_deref().into_iter().chain(std::iter::once(item.header.as_str())).collect() } else { vec![item.header.as_str()] };
     let drawn = wide(bp, ui, f, r, hit, order, &urls, &item.name, &price, color);
+    // Keep the normal artwork, intro and focus keyline underneath. Only the
+    // actually hovered, current, content-approved card can lease the decoder.
+    if is_steam_skin(ui.ctx()) && bp.page() == Page::Tab(Tab::Store)
+        && !bp.in_game() && !bp.pin_modal_open() && !bp.is_lock_screen_active()
+        && !bp.is_surface_pin_restricted(super::system::family_pin::RestrictedSurface::Store)
+        && !f.app.demo && !f.app.exiting && shown == Some(true) && hit.focused && !hit.activated
+        && f.view.contains_rect(drawn) && ui.clip_rect().contains_rect(drawn)
+        && appear_motion(ui, bp, order, f.app.prefs.bigpicture_instant_menus).0 >= 1.0
+        && let Some(response) = hit.response.as_ref().filter(|response| response.hovered())
+    {
+        let edge = (2.0 * f.s).max(1.5);
+        let art = drawn.shrink(edge);
+        let corner = paint::radius((super::steam_skin::SpMetrics::RADIUS_SM * f.s - edge).max(0.0));
+        let card = response.id.with(("bp-store-preview", bp.page_focus_epoch));
+        if art.is_positive() {
+            with_store(f.app, f.actions, |st, cx| st.native_store_micro(cx, ui, item.app_id, card, art, corner));
+        }
+    }
     if let Some(discount) = store_tile_discount(owned, &item.price) {
         let steam_skin = is_steam_skin(ui.ctx());
         let badge = Rect::from_min_size(drawn.right_bottom() - vec2(84.0 * f.s, 40.0 * f.s), vec2(76.0 * f.s, 32.0 * f.s));
