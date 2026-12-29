@@ -1470,10 +1470,9 @@ fn paint_perf_hud_with_observation(
         level, snapshot, live.map(|(pack, _)| pack).unwrap_or(snapshot.pack),
         viewport, corner, locale, rates, estimate,
     )?;
-    // A genuine same-pass Steam chrome text setting is accessible to this
-    // painter. The isolated native game context has no such stamp: fall back
-    // to its own configured viewport rather than borrowing ROOT's old setting.
-    apply_hud_text_factor(&mut layout, viewport, corner, crate::shell::steam_notice_text_factor(ctx));
+    // Use this paint's passive text receipt or real ROOT chrome, not an old
+    // viewport or draft. Viewport/DPR scaling remains independent.
+    apply_hud_text_factor(&mut layout, viewport, corner, super::level_hud::passive_hud_text_factor(ctx));
     reflow_hud_rows(ctx, &mut layout, viewport, corner);
     if let Some(scope) = native {
         avoid_native_notice_bounds(&mut layout, viewport, scope.reserved);
@@ -1806,19 +1805,14 @@ fn paint_layout_contents(p: &Painter, layout: &PerfHudLayout, snapshot: &PerfHud
             let font = FontId::monospace(size);
             let separator = bar.then(|| clipped.layout_no_wrap("|".to_owned(), font.clone(), sep_color));
             let cy = text.top() + row_h * (idx as f32 + 0.5);
-            let mut x = text.left();
-            for (i, seg) in row.segments.iter().enumerate() {
-                if i > 0 {
-                    if let Some(g) = &separator {
-                        x += group_gap * 0.5;
-                        if x + hud_galley_bounds(g).width() <= text.right() && hud_galley_bounds(g).height() <= ink_h {
-                            paint_hud_galley(&clipped, x, cy, g.clone(), sep_color);
-                        }
-                        x += hud_galley_bounds(g).width() + group_gap * 0.5;
-                    } else {
-                        x += group_gap;
-                    }
-                }
+            let sep_width = separator.as_ref().map_or(0.0, |g| hud_galley_bounds(g).width());
+            let mut end = None;
+            for seg in &row.segments {
+                // Reserve group spacing speculatively. A segment that cannot
+                // paint its label and complete reading must not advance the
+                // row or leave a disconnected separator behind.
+                let sep_at = end.map(|x: f32| x + group_gap * 0.5);
+                let mut x = end.map_or(text.left(), |x| x + group_gap + sep_width);
                 let room = text.right() - x;
                 if room <= 0.0 {
                     break;
@@ -1868,6 +1862,11 @@ fn paint_layout_contents(p: &Painter, layout: &PerfHudLayout, snapshot: &PerfHud
                     // Do not paint an orphan number whose meaning is hidden.
                     continue;
                 }
+                if let (Some(at), Some(g)) = (sep_at, &separator) {
+                    if hud_galley_bounds(g).height() <= ink_h {
+                        paint_hud_galley(&clipped, at, cy, g.clone(), sep_color);
+                    }
+                }
                 if let Some(label) = label {
                     let label_w = hud_galley_bounds(&label).width();
                     paint_hud_galley(&clipped, x, cy, label, label_color);
@@ -1879,7 +1878,7 @@ fn paint_layout_contents(p: &Painter, layout: &PerfHudLayout, snapshot: &PerfHud
                     x + value_cell_width - width
                 };
                 paint_hud_galley(&clipped, value_x, cy, value, color);
-                x = value_x + width;
+                end = Some(value_x + width);
             }
         }
     }
@@ -3449,6 +3448,96 @@ mod tests {
             let critical_z = find(critical_fill, critical.unwrap());
             assert!(hud_z < notice_z && notice_z < critical_z,
                 "system and critical notices must be above the passive HUD even without spare geometry");
+            out.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn w52_passive_hud_uses_current_confirmed_scale_and_current_metrics() {
+        let ctx = egui::Context::default();
+        for ppp in [1.0_f32, 1.5] {
+            let viewport = Rect::from_min_size(pos2(7.125, 13.625), vec2(1440.0, 900.0) / ppp);
+            for (factor, clock, ft, expect_clock) in [
+                (Some(1.0), Some((1_200_125_000, 1_200_125_000)), Some(16.0), "1200.125 MHz"),
+                (Some(1.5), Some((300_000_000, 3_456_789_000)), Some(10_000.0), "300–3456.789 MHz"),
+                (None, None, Some(f32::INFINITY), MISSING_METRIC),
+                (Some(1.0), None, None, MISSING_METRIC),
+            ] {
+                let mut snap = sample_snapshot();
+                snap.host_sensors = Some(HudSensorReadout { cpu_clock_hz: clock, ..Default::default() });
+                snap.frametime_ms = ft;
+                let valid_ft = ft.filter(|v| valid_frametime(*v));
+                let expect_ft = format_frametime_ms(valid_ft);
+                for level in PerfOverlayLevel::ALL.into_iter().filter(|l| l.is_visible()) {
+                    let mut raw = egui::RawInput { screen_rect: Some(viewport), ..Default::default() };
+                    raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(ppp);
+                    let mut out = ctx.run_ui(raw, |ui| {
+                        let vp = ui.ctx().content_rect().intersect(ui.clip_rect());
+                        if let Some(factor) = factor {
+                            super::super::level_hud::publish_native_passive_text_factor(ui.ctx(), factor);
+                        }
+                        assert!(crate::shell::steam_footer_safe_rect(ui.ctx()).is_none());
+                        let layout = with_native_passive_hud_paint(ui, None, None, || {
+                            paint_perf_hud_with_observation(ui.ctx(), level, &snap, HudCorner::TopRight,
+                                HudLocale::En, None, false).unwrap()
+                        });
+                        let ordinary = compute_perf_hud_layout(level, &snap, vp, HudCorner::TopRight,
+                            HudLocale::En).unwrap();
+                        assert_eq!(layout.text_factor, factor.unwrap_or(1.0));
+                        assert_eq!(layout.font_size, ordinary.font_size * factor.unwrap_or(1.0));
+                        assert!(vp.expand(0.001).contains_rect(layout.panel_rect));
+                        let values = |label| layout.rows.iter().flat_map(|row| &row.segments)
+                            .find(|seg| seg.label == label).map(|seg| seg.value.as_str());
+                        assert_eq!(values("Measured CPU frequency"),
+                            (level >= PerfOverlayLevel::DetailVertical).then_some(expect_clock));
+                        assert_eq!(values(labels_for(HudLocale::En).frametime),
+                            (level != PerfOverlayLevel::FpsOnly).then_some(expect_ft.as_str()));
+                    });
+                    assert!((out.pixels_per_point - ppp).abs() < 0.001);
+                    let mut ink = Vec::new();
+                    for shape in &out.shapes {
+                        let Shape::Text(t) = &shape.shape else { continue };
+                        let origin = vec2((t.pos.x * ppp).round(), (t.pos.y * ppp).round()) / ppp;
+                        let bounds = t.galley.mesh_bounds.translate(origin);
+                        if bounds.is_positive() {
+                            assert!(shape.clip_rect.expand(0.002).contains_rect(bounds));
+                            assert!(ink.iter().all(|other: &Rect| !other.shrink(0.002).intersect(bounds).is_positive()));
+                            ink.push(bounds);
+                        }
+                    }
+                    assert!(!ink.is_empty());
+                    out.textures_delta.clear();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w52_compact_fitted_row_does_not_draw_a_separator_for_an_omitted_reading() {
+        let ctx = egui::Context::default();
+        let snap = sample_snapshot();
+        let viewport = Rect::from_min_size(pos2(0.0, 0.0), vec2(300.0, 240.0));
+        for ppp in [1.0_f32, 1.5] {
+            let mut raw = egui::RawInput { screen_rect: Some(viewport), ..Default::default() };
+            raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(ppp);
+            let mut out = ctx.run_ui(raw, |ui| {
+                let mut layout = compute_perf_hud_layout(PerfOverlayLevel::HorizontalBar, &snap,
+                    viewport, HudCorner::TopLeft, HudLocale::En).unwrap();
+                layout.panel_rect = Rect::from_min_size(pos2(7.25, 9.75), vec2(66.0, 42.0));
+                layout.content_rect = layout.panel_rect.shrink(3.0);
+                layout.sparkline_rect = None;
+                layout.rows = vec![HudRow { segments: vec![
+                    HudSegment::new("FPS", "60", MetricTone::Normal),
+                    HudSegment::new("Clock", "9999.999–9999.999 MHz", MetricTone::Normal),
+                    HudSegment::new("CPU", "8%", MetricTone::Normal),
+                ] }];
+                paint_layout_contents(ui.painter(), &layout, &snap);
+            });
+            let texts: Vec<_> = out.shapes.iter().filter_map(|shape| match &shape.shape {
+                Shape::Text(t) => Some(t.galley.text()),
+                _ => None,
+            }).collect();
+            assert_eq!(texts, ["FPS", "60", "|", "CPU", "8%"]);
             out.textures_delta.clear();
         }
     }
