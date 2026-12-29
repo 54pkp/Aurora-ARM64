@@ -217,6 +217,26 @@ impl<'a> Ctx<'a> {
     pub fn send(&self, cmd: Command) {
         self.client.send(cmd);
     }
+    /// Admit only the exact reviewed verification request for the current
+    /// login. Queue admission does not establish worker acceptance.
+    pub fn try_enqueue_verify_scoped(&self, request: client::IntegrityVerifyRequest) -> bool {
+        self.state.phase == client::state::Phase::LoggedIn
+            && self.state.account != "demo"
+            && self.state.integrity_verify_epoch == Some((self.state.steam_id, self.state.launch_epoch))
+            && request.matches_context(self.state.steam_id, self.state.launch_epoch)
+            && self.client.try_enqueue_verify_scoped(request)
+    }
+
+    /// A cancellation is only pending after the exact ticket is enqueued.
+    /// The existing actor still authorizes the request and reports its outcome.
+    pub fn try_enqueue_cancel_verify_scoped(&self, ticket: client::IntegrityVerifyTicket) -> bool {
+        self.state.phase == client::state::Phase::LoggedIn
+            && self.state.account != "demo"
+            && self.state.integrity_verify_epoch == Some((self.state.steam_id, self.state.launch_epoch))
+            && ticket.matches_context(self.state.steam_id, self.state.launch_epoch)
+            && self.client.try_enqueue_cancel_verify_scoped(ticket)
+    }
+
     /// Queue admission only. The matching worker event confirms a readback.
     pub fn try_download_settings(&self, request_id: u64, settings: client::DownloadSettings) -> bool {
         self.state.online()

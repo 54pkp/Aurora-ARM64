@@ -1239,14 +1239,24 @@ fn show_stop_modal(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, m
     } else if !scrolling && confirm.is_some_and(|hit| hit.response.is_some()
         && observed.is_some_and(|phase| stop_confirmed(hit.activated, bp.focus.moved, visit.frame, review.opened_frame, review.phase, phase)))
     {
+        let mut transport_failed = false;
         send_stop_once(&ctx, &review.ticket, review.phase, || {
-            let send = || f.app.client.send(Command::CancelMoveScoped { ticket: review.ticket.clone() });
+            let mut send = || {
+                let admitted = f.app.client.try_enqueue_cancel_move_scoped(review.ticket.clone());
+                transport_failed = !admitted;
+                admitted
+            };
             match (input, visit.wake) {
-                (Some(input), Some(stamp)) => input.if_current(stamp, send).is_some(),
-                (None, None) => { send(); true }
+                // Current input proves only the lease; propagate the actual
+                // transport result inside Option, including Some(false).
+                (Some(input), Some(stamp)) => input.if_current(stamp, send).unwrap_or(false),
+                (None, None) => send(),
                 _ => false,
             }
         });
+        if transport_failed {
+            f.app.toast(f.now, t!("Unavailable"), t!("The request could not be sent. Review the changes and try again."));
+        }
         close_stop_review(bp, &review.ticket,
             !stop_already_sent(&ctx, &review.ticket, review.phase));
         ctx.request_repaint();

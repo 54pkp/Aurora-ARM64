@@ -3601,6 +3601,27 @@ impl Client {
             && self.send_with_review(Command::LoadStoreRecommendations { ticket }, None)
     }
 
+    /// Enqueue the original reviewed integrity request on the real engine
+    /// channel. True is transport admission only, never actor acceptance,
+    /// progress or a terminal verification result.
+    pub fn try_enqueue_verify_scoped(&self, request: IntegrityVerifyRequest) -> bool {
+        matches!(&self.tx, ClientTx::Engine(..))
+            && self.send_with_review(Command::VerifyGameScoped { request }, None)
+    }
+
+    /// The exact accepted worker ticket is required; no AppID-only fallback.
+    /// True means the cancellation request entered the real actor transport.
+    pub fn try_enqueue_cancel_verify_scoped(&self, ticket: IntegrityVerifyTicket) -> bool {
+        matches!(&self.tx, ClientTx::Engine(..))
+            && self.send_with_review(Command::CancelVerifyScoped { ticket }, None)
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub fn try_enqueue_cancel_move_scoped(&self, ticket: odin_storage::MoveTicket) -> bool {
+        matches!(&self.tx, ClientTx::Engine(..))
+            && self.send_with_review(Command::CancelMoveScoped { ticket }, None)
+    }
+
     /// Try to enqueue one already-reviewed move on the engine channel.
     /// True means enqueued in the transport, never a MoveAccepted or a transfer start.
     /// Actor admission and the mover's existing scope and lock checks stay authoritative.
@@ -3893,6 +3914,39 @@ mod detail_social;
 mod w13_explicit_admission_tests {
     use super::*;
 
+    #[test]
+    fn w52_integrity_transport_admission_preserves_request_ticket_and_definite_rejection() {
+        let ticket = w28_integrity_fixture(10, 3, 42, 7, 9);
+        let request = ticket.request().clone();
+        let newer = w28_integrity_fixture(10, 4, 42, 8, 10);
+        let (custom_tx, mut custom_rx) = mpsc::unbounded_channel();
+        let custom = Client::from_sender(custom_tx);
+        assert!(!custom.try_enqueue_verify_scoped(request.clone()));
+        assert!(!custom.try_enqueue_cancel_verify_scoped(ticket.clone()));
+        assert!(matches!(custom_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+
+        // Real engine transport, but no actor/CM or local storage operation.
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let engine = Client { tx: ClientTx::Engine(tx, session::CloudInbox::default()), ..custom };
+        assert!(engine.try_enqueue_verify_scoped(request.clone()));
+        let queued = rx.try_recv().unwrap();
+        assert!(matches!(queued.transfer_parts().0,
+            Command::VerifyGameScoped { request: sent } if sent == &request));
+        assert!(engine.try_enqueue_cancel_verify_scoped(ticket.clone()));
+        let queued = rx.try_recv().unwrap();
+        assert!(matches!(queued.transfer_parts().0,
+            Command::CancelVerifyScoped { ticket: sent } if sent == &ticket));
+        assert!(matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+        // Neither transport result is an actor admission/terminal event, or
+        // a permit to silently rebind a request to the next login/worker.
+        let state = State::default();
+        assert!(state.integrity_verifies.is_empty());
+        rx.close();
+        assert!(!engine.try_enqueue_verify_scoped(newer.request().clone()));
+        assert!(!engine.try_enqueue_cancel_verify_scoped(newer));
+        assert!(rx.try_recv().is_err());
+    }
+
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     #[test]
     fn w34_reviewed_move_enqueue_is_not_actor_acceptance() {
@@ -3910,6 +3964,7 @@ mod w13_explicit_admission_tests {
         let (custom_tx, mut custom_rx) = mpsc::unbounded_channel();
         let custom = Client::from_sender(custom_tx);
         assert!(!custom.try_enqueue_reviewed_move(game.clone(), dest.clone(), selection.clone()));
+        assert!(!custom.try_enqueue_cancel_move_scoped(ticket.clone()));
         assert!(matches!(custom_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
         // The unrelated ordinary send keeps its existing behavior.
         custom.send(Command::MoveGame { game: game.clone(), dest_library: dest.clone(), selection: Ok(selection.clone()) });
@@ -3943,8 +3998,16 @@ mod w13_explicit_admission_tests {
         assert!(state.move_status(ticket.app()).is_none());
         state.apply(&Event::MoveAccepted(snapshot));
         assert_eq!(state.move_status(ticket.app()).unwrap().ticket, ticket);
+        let reviewed_phase = state.move_status(ticket.app()).unwrap().phase;
+        assert!(engine.try_enqueue_cancel_move_scoped(ticket.clone()));
+        let queued = rx.try_recv().unwrap();
+        assert!(matches!(queued.transfer_parts().0, Command::CancelMoveScoped { ticket: sent } if sent == &ticket));
+        // Queue success alone changes no worker phase.
+        assert_eq!(state.move_status(ticket.app()).unwrap().phase, reviewed_phase);
+        assert!(matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
 
         rx.close();
+        assert!(!engine.try_enqueue_cancel_move_scoped(ticket));
         assert!(!engine.try_enqueue_reviewed_move(game, dest, selection));
         assert!(rx.try_recv().is_err());
     }
