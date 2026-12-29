@@ -480,8 +480,7 @@ pub(crate) fn paint_emoji_unavailable(p: &Painter, rect: Rect, s: f32) {
 }
 
 pub(crate) fn paint_owned_asset_notice(p: &Painter, rect: Rect, s: f32, label: &str) {
-    let p = p.with_clip_rect(rect.intersect(p.clip_rect()));
-    p.text(rect.center(), Align2::CENTER_CENTER, label,
+    extra_paint::paint_osk_notice(p, rect, label,
         w::font_medium((16.0 * sanitize_scale(s)).clamp(12.0, 23.0)), Color32::from_white_alpha(184));
 }
 
@@ -1129,6 +1128,37 @@ mod tests {
             egui::Shape::Text(s) => s.galley.text() == target,
             egui::Shape::Vec(shapes) => shapes.iter().any(|shape| has_text(shape, target)),
             _ => false,
+        }
+    }
+
+    #[test]
+    fn w52_text_board_owned_notice_wraps_within_real_passive_grid() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let proportional = fonts.families[&egui::FontFamily::Proportional].clone();
+        fonts.families.insert(w::font_medium(16.0).family, proportional);
+        ctx.set_fonts(fonts);
+        let label = "Status: no locally available example content";
+        let mut rects = Vec::new();
+        let mut out = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(640.0, 480.0))),
+            ..Default::default()
+        }, |ui| {
+            for (i, scale) in [1.0_f32, 1.42, 1.5].into_iter().enumerate() {
+                let rect = Rect::from_min_size(pos2(20.37 + i as f32 * 190.0, 30.81),
+                    vec2(105.0 * scale, 98.0 * scale));
+                paint_owned_asset_notice(ui.painter(), rect, scale, label);
+                rects.push(rect);
+            }
+        });
+        out.textures_delta.clear();
+        for rect in rects {
+            assert!(out.shapes.iter().any(|shape| {
+                let egui::Shape::Text(t) = &shape.shape else { return false };
+                t.galley.job.text == label && !t.galley.elided && t.galley.rows.len() > 1
+                    && shape.clip_rect == rect
+                    && rect.contains_rect(t.galley.mesh_bounds.translate(t.pos.to_vec2()))
+            }), "passive notice must wrap its actual label inside the same grid");
         }
     }
 
