@@ -1,0 +1,455 @@
+//! Conditional, call-scoped controls for Steam Game Mode's Quick Access drawer.
+//! This panel is not a second voice admission or microphone-permission owner.
+
+use client::{Client, Command, State, voice::{LeaveReceipt, LeaveStatus}};
+use egui::{Id, Rect, Ui};
+use i18n::t;
+use ui::icons;
+use model::{
+    Relationship,
+    voice::{Call, CallPhase, CallTarget, VoiceCallScope, VoiceInviteTicket, VoiceOp},
+};
+
+use super::{DrawerRows, qa_caption, steam_qam_field_rect, steam_skin_panels, SteamSkinPalette};
+use crate::bigpicture::{focus::offer_reader_label, input, steam_ui::{self, VoiceRoute, primitives, qam::rail}};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum View {
+    Call(VoiceCallScope),
+    Incoming(Vec<VoiceInviteTicket>),
+}
+
+fn call(state: &State) -> Option<(&Call, VoiceCallScope)> {
+    let session = steam_ui::voice_session(state)?;
+    let call = state.voice.call.as_ref()?;
+    let scope = state.voice_call_scope?;
+    let valid_target = match scope.target {
+        CallTarget::Friend(peer) => peer != 0 && peer != session.account,
+        CallTarget::Room { group, room } => group != 0 && room != 0,
+    };
+    (scope.session == session && scope.generation != 0 && scope.target == call.target && valid_target)
+        .then_some((call, scope))
+}
+
+impl View {
+    pub(super) fn current(state: &State) -> Option<Self> {
+        let session = steam_ui::voice_session(state)?;
+        if let Some((_, scope)) = call(state) {
+            return Some(Self::Call(scope));
+        }
+        if state.voice.call.is_some() || state.voice_call_scope.is_some() {
+            return None; // An incomplete call publication isn't an empty call slot.
+        }
+        let mut by_peer = std::collections::BTreeMap::new();
+        for ticket in state.voice.incoming_tickets.iter().copied().filter(|ticket|
+            ticket.identifies(session) && state.friends.get(&ticket.peer) == Some(&Relationship::Friend))
+        {
+            // The existing review page is peer-scoped. Conflicting tickets for the
+            // same peer cannot both identify that page's exact current invitation.
+            by_peer.entry(ticket.peer).and_modify(|prior| {
+                if *prior != Some(ticket) { *prior = None; }
+            }).or_insert(Some(ticket));
+        }
+        let tickets: Vec<_> = by_peer.into_values().flatten().collect();
+        (!tickets.is_empty()).then_some(Self::Incoming(tickets))
+    }
+
+    pub(super) fn entry(&self) -> Option<Id> {
+        match self {
+            Self::Call(scope) => Some(Action::Mute(*scope).id()),
+            Self::Incoming(tickets) => tickets.first().map(|&ticket| Action::Review(ticket).id()),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum Action {
+    Mute(VoiceCallScope),
+    Leave(VoiceCallScope),
+    Review(VoiceInviteTicket),
+}
+
+#[derive(Debug)]
+enum Resolved {
+    Mute(VoiceCallScope),
+    Leave(VoiceCallScope),
+    Review(VoiceRoute),
+}
+
+impl Action {
+    fn id(self) -> Id { Id::new(("qam-current-voice-action", self)) }
+
+    fn resolve(self, state: &State) -> Option<Resolved> {
+        match (self, View::current(state)?) {
+            (Self::Mute(expected), View::Call(scope)) if expected == scope =>
+                Some(Resolved::Mute(scope)),
+            (Self::Leave(expected), View::Call(scope)) if expected == scope =>
+                Some(Resolved::Leave(scope)),
+            (Self::Review(expected), View::Incoming(tickets)) if tickets.contains(&expected) => {
+                let route = VoiceRoute::Friends(Some(expected.peer));
+                steam_ui::voice_route_available(state, route).then_some(Resolved::Review(route))
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn dispatch(self, client: &Client, state: &State, ui: &Ui, now: f64) -> Option<Effect> {
+        match self.resolve(state)? {
+            Resolved::Mute(scope) => {
+                input::reset_voice_ptt();
+                // One-way safety action: no SetMuted(false), Grant, Answer or Join.
+                client.send(Command::VoiceScoped(scope, VoiceOp::SetMuted(true)));
+                Some(Effect::Requested)
+            }
+            Resolved::Leave(scope) => {
+                if leave_feedback(ui, scope, now).is_some_and(|status| status.pending) {
+                    return None;
+                }
+                input::reset_voice_ptt();
+                let attempt = LeaveAttempt {
+                    scope, receipt: client.try_leave_voice_call(scope), since: now,
+                };
+                ui.ctx().data_mut(|d| d.insert_temp(leave_attempt_id(), attempt));
+                Some(Effect::Requested)
+            }
+            Resolved::Review(route) => Some(Effect::Review(route)),
+        }
+    }
+}
+
+pub(super) enum Effect { Requested, Review(VoiceRoute) }
+
+#[derive(Clone)]
+struct LeaveAttempt {
+    scope: VoiceCallScope,
+    receipt: Option<LeaveReceipt>,
+    since: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LeaveFeedback {
+    pending: bool,
+    label: &'static str,
+}
+
+fn leave_attempt_id() -> Id { Id::new("qam-voice-scoped-leave-attempt") }
+
+fn leave_label(status: LeaveStatus, since: f64, now: f64) -> LeaveFeedback {
+    match status {
+        LeaveStatus::Rejected => LeaveFeedback {
+            pending: false, label: t!("Voice request rejected. Check the current session and retry."),
+        },
+        LeaveStatus::Queued | LeaveStatus::Processing | LeaveStatus::ProcessedLocally
+            if now.is_finite() && since.is_finite() && (0.0..4.0).contains(&(now - since)) =>
+        {
+            LeaveFeedback { pending: true, label: t!("Waiting for confirmation") }
+        }
+        // The private receipt confirms local delivery only. Never label this
+        // "left" or release the same-call latch based on time alone.
+        _ => LeaveFeedback { pending: true, label: t!("Not confirmed") },
+    }
+}
+
+fn leave_feedback(ui: &Ui, scope: VoiceCallScope, now: f64) -> Option<LeaveFeedback> {
+    let (feedback, poll) = ui.ctx().data_mut(|d| {
+        let key = leave_attempt_id();
+        let attempt = d.get_temp::<LeaveAttempt>(key)?;
+        if attempt.scope != scope {
+            d.remove::<LeaveAttempt>(key);
+            return None;
+        }
+        let status = attempt.receipt.as_ref().and_then(|r| r.status_for(scope))
+            .unwrap_or(LeaveStatus::Rejected);
+        let poll = matches!(status, LeaveStatus::Queued | LeaveStatus::Processing)
+            || now - attempt.since < 4.0;
+        Some((leave_label(status, attempt.since, now), poll))
+    })?;
+    if poll { ui.ctx().request_repaint_after(std::time::Duration::from_secs(1)); }
+    Some(feedback)
+}
+
+#[derive(Clone, Copy)]
+struct Presentation {
+    id: Id,
+    owner: Id,
+    rect: Rect,
+    first: u64,
+    last: u64,
+    serial: u64,
+}
+
+#[derive(Default)]
+pub(super) struct Gestures {
+    shown: Vec<Presentation>,
+    serial: u64,
+}
+
+impl Gestures {
+    pub(super) fn retire(&mut self) { self.shown.clear(); }
+
+    fn observe(&mut self, id: Id, owner: Id, rect: Rect, frame: u64, visible: bool) -> Option<(Id, bool)> {
+        // One entry per actually visible row, at most the current call controls
+        // or the currently projected peer invitations. Never reuse press keys.
+        self.shown.retain(|row| frame >= row.last && frame.saturating_sub(row.last) <= 1);
+        let previous = self.shown.iter().position(|row| row.id == id);
+        if let Some(i) = previous {
+            let row = &mut self.shown[i];
+            if visible && row.owner == owner && row.rect == rect {
+                row.last = frame;
+                return Some((owner.with(("qam-call-press", row.serial)), frame > row.first));
+            }
+            self.shown.swap_remove(i);
+        }
+        if !visible { return None; }
+        self.serial = self.serial.checked_add(1)?;
+        self.shown.push(Presentation { id, owner, rect, first: frame, last: frame, serial: self.serial });
+        Some((owner.with(("qam-call-press", self.serial)), false))
+    }
+}
+
+fn action_row(
+    rows: &mut DrawerRows<'_>, gestures: &mut Gestures, owner: Id,
+    action: Action, label: &str, detail: &str, actionable: bool,
+    presented: bool, can_act: bool,
+) -> Option<Action> {
+    let id = action.id();
+    let rect = steam_qam_field_rect(rows, 48.0);
+    let clip = rows.clip.intersect(rows.ui.clip_rect());
+    let visible = rail::complete_activity_row(rect, clip).is_some() && rows.ui.is_rect_visible(rect);
+    let full = visible && actionable && rows.active && rows.ui.is_visible() && rows.ui.is_enabled()
+        && rows.ui.opacity() >= 0.99 && !rows.ui.is_sizing_pass() && !rows.ui.ctx().will_discard();
+    let hit = rows.focus.item(rows.ui, id, rect, if full { clip } else { Rect::NOTHING }, rows.place);
+    let p = rows.ui.painter().with_clip_rect(rect.intersect(clip));
+    steam_skin_panels::paint_qam_action_row(&p, rect, icons::CHAT, label, detail, hit.focused && full,
+        matches!(action, Action::Leave(_)) && actionable, rows.s, &SteamSkinPalette::steam_deck_dark());
+    if hit.focused && full {
+        let spoken = if detail.is_empty() { label.to_owned() } else { format!("{label}, {detail}") };
+        offer_reader_label(rows.ui.ctx(), id, true, &spoken);
+    }
+    let (press, previously_presented) =
+        gestures.observe(id, owner, rect, rows.ui.ctx().cumulative_frame_nr(), full && presented)?;
+    let clicked = hit.response.as_ref().is_some_and(|r| r.clicked());
+    let primary = hit.response.as_ref().is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
+    let down = hit.response.as_ref().is_some_and(|r| r.is_pointer_button_down_on());
+    let (pointer_ok, _) = primitives::visible_selection_pointer(
+        rows.ui, press, rect, clip, previously_presented && can_act, primary, down,
+    );
+    let repeated = rows.ui.input(|i| i.raw.events.iter().any(|event| matches!(event,
+        egui::Event::Key { key: egui::Key::Enter | egui::Key::Space, pressed: true, repeat: true, .. })));
+    (can_act && previously_presented && hit.activated && !repeated && rows.focus.last_dir.is_none()
+        && (!clicked || pointer_ok)).then_some(action)
+}
+
+fn phase_label(phase: CallPhase) -> &'static str {
+    match phase {
+        CallPhase::Connecting => t!("Connecting…"),
+        CallPhase::Ringing => t!("Ringing…"),
+        CallPhase::InCall => t!("In voice chat"),
+        CallPhase::Reconnecting => t!("Reconnecting audio…"),
+    }
+}
+
+fn call_name(state: &State, target: CallTarget) -> Option<String> {
+    match target {
+        CallTarget::Friend(peer) if state.friends.get(&peer) == Some(&Relationship::Friend) =>
+            Some(state.persona(peer).display_name()),
+        CallTarget::Room { group, room } => {
+            let group = state.chat_groups.get(&group).filter(|g| g.id == group)?;
+            let room = steam_ui::unique_group_voice_channels(group).find(|c| c.id == room)?;
+            let name = room.name.trim();
+            if name.is_empty() { return None; }
+            let group = group.name.trim();
+            Some(if group.is_empty() { name.to_owned() } else { format!("{group} · {name}") })
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn paint(
+    rows: &mut DrawerRows<'_>, gestures: &mut Gestures, owner: Id,
+    view: &View, state: &State, now: f64, presented: bool, can_act: bool,
+) -> Option<Action> {
+    match view {
+        View::Call(scope) => {
+            let (current, current_scope) = call(state)?;
+            if current_scope != *scope { return None; }
+            qa_caption(rows, phase_label(current.phase));
+            if let Some(name) = call_name(state, scope.target) {
+                qa_caption(rows, &name);
+            }
+            let muted = if current.muted { t!("Muted") } else { "" };
+            let mute = action_row(rows, gestures, owner, Action::Mute(*scope),
+                t!("Microphone mute"), muted, true, presented, can_act);
+            let feedback = leave_feedback(rows.ui, *scope, now);
+            let leave = action_row(rows, gestures, owner, Action::Leave(*scope),
+                t!("Leave voice chat"), "", !feedback.is_some_and(|status| status.pending), presented, can_act);
+            if let Some(status) = feedback { qa_caption(rows, status.label); }
+            mute.or(leave)
+        }
+        View::Incoming(tickets) => {
+            let mut selected = None;
+            for &ticket in tickets {
+                let name = state.persona(ticket.peer).display_name();
+                let picked = action_row(rows, gestures, owner, Action::Review(ticket),
+                    t!("Incoming voice call"), &name, true, presented, can_act);
+                if selected.is_none() { selected = picked; }
+            }
+            selected
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Event, Modifiers, PointerButton, RawInput, pos2, vec2};
+    use model::voice::VoiceSessionScope;
+
+    fn session() -> (State, VoiceSessionScope) {
+        let mut s = State::default();
+        s.steam_id = model::account_to_steam_id(1);
+        s.phase = client::state::Phase::LoggedIn;
+        s.link = client::Link::Online;
+        let session = VoiceSessionScope { account: s.steam_id, epoch: 7 };
+        s.voice_session_scope = Some(session);
+        (s, session)
+    }
+
+    fn with_call(s: &mut State, session: VoiceSessionScope, generation: u64, phase: CallPhase) -> VoiceCallScope {
+        let target = CallTarget::Room { group: 20, room: 31 };
+        let scope = VoiceCallScope { session, target, generation };
+        s.voice.call = Some(Call {
+            target, phase, people: vec![], muted: false, deaf: false,
+            mic_problem: None, speaker_problem: None,
+        });
+        s.voice_call_scope = Some(scope);
+        scope
+    }
+
+    #[test]
+    fn w52_voice_only_projects_current_calls_and_unambiguous_tickets() {
+        let (mut s, session) = session();
+        let peer = model::account_to_steam_id(2);
+        let ticket = VoiceInviteTicket { session, peer, voice_chat: 9, generation: 2 };
+        assert_eq!(View::current(&s), None);
+        s.friends.insert(peer, Relationship::Friend);
+        s.voice.incoming = vec![peer];
+        assert_eq!(View::current(&s), None, "a compatibility peer id is not a ticket");
+        let foreign = VoiceSessionScope { epoch: 6, ..session };
+        s.voice.incoming_tickets = vec![VoiceInviteTicket { session: foreign, ..ticket }];
+        assert!(Action::Review(ticket).resolve(&s).is_none());
+        s.voice.incoming_tickets.push(ticket);
+        assert!(matches!(Action::Review(ticket).resolve(&s),
+            Some(Resolved::Review(VoiceRoute::Friends(Some(id)))) if id == peer));
+        s.voice.incoming_tickets.push(ticket);
+        assert_eq!(View::current(&s), Some(View::Incoming(vec![ticket])));
+        let replacement = VoiceInviteTicket { voice_chat: 10, generation: 3, ..ticket };
+        s.voice.incoming_tickets.push(replacement);
+        assert_eq!(View::current(&s), None, "an ambiguous peer cannot open the wrong review");
+        s.voice.incoming_tickets = vec![replacement];
+        assert!(Action::Review(ticket).resolve(&s).is_none());
+        assert!(matches!(Action::Review(replacement).resolve(&s), Some(Resolved::Review(_))));
+        s.friends.remove(&peer);
+        assert_eq!(View::current(&s), None);
+
+        for phase in [CallPhase::Connecting, CallPhase::Ringing, CallPhase::InCall, CallPhase::Reconnecting] {
+            let scope = with_call(&mut s, session, 5, phase);
+            assert_eq!(View::current(&s), Some(View::Call(scope)));
+            assert!(matches!(Action::Mute(scope).resolve(&s), Some(Resolved::Mute(current)) if current == scope));
+            assert!(matches!(Action::Leave(scope).resolve(&s), Some(Resolved::Leave(current)) if current == scope));
+            assert!(Action::Review(replacement).resolve(&s).is_none());
+            s.voice.call.as_mut().unwrap().muted = true;
+            assert!(matches!(Action::Mute(scope).resolve(&s), Some(Resolved::Mute(current)) if current == scope),
+                "only the existing explicit revoke action remains, even on muted readback");
+        }
+
+        let previous = s.voice_call_scope.unwrap();
+        let newer = with_call(&mut s, session, 6, CallPhase::Reconnecting);
+        assert_ne!(newer, previous);
+        assert!(Action::Mute(previous).resolve(&s).is_none());
+        assert!(Action::Leave(previous).resolve(&s).is_none());
+        s.voice_call_scope = None;
+        assert_eq!(View::current(&s), None, "torn actor publication is not a current or empty slot");
+        let relogin = VoiceSessionScope { epoch: 8, ..session };
+        s.voice_session_scope = Some(relogin);
+        s.voice_call_scope = Some(newer);
+        assert_eq!(View::current(&s), None);
+        let fresh = with_call(&mut s, relogin, 1, CallPhase::InCall);
+        assert!(Action::Mute(newer).resolve(&s).is_none(), "same account, new transport epoch");
+        s.steam_id = model::account_to_steam_id(3);
+        assert!(Action::Leave(fresh).resolve(&s).is_none(), "old account's scoped call is read-only");
+    }
+
+    #[test]
+    fn w52_voice_full_row_press_is_bound_to_painted_call_and_view_at_both_scales() {
+        let (mut s, session) = session();
+        let old = with_call(&mut s, session, 10, CallPhase::InCall);
+        let next = with_call(&mut s, session, 11, CallPhase::Reconnecting);
+        for scale in [1.0, 1.5] {
+            let ctx = egui::Context::default();
+            let mut fonts = egui::FontDefinitions::default();
+            let roman = fonts.families[&egui::FontFamily::Proportional].clone();
+            fonts.families.insert(ui::widgets::font_medium(15.).family, roman);
+            ctx.set_fonts(fonts);
+            let bounds = Rect::from_min_size(pos2(0.0, 0.0), vec2(500.0, 300.0));
+            let point = pos2(140.0, 55.0 + 24.0 * scale);
+            let cursor = |pressed| Event::PointerButton { pos: point, button: PointerButton::Primary,
+                pressed, modifiers: Modifiers::NONE };
+            let down = || vec![Event::PointerMoved(point), cursor(true)];
+            let up = || vec![cursor(false)];
+            let mut gestures = Gestures::default();
+            let theme = super::super::Theme::default();
+            let mut frame = |owner, scope, full, a, events| {
+                let mut chosen = None;
+                let mut output = ctx.run_ui(RawInput { screen_rect: Some(bounds), focused: true,
+                    events, ..Default::default() }, |ui| {
+                    let action = Action::Leave(scope);
+                    let mut focus = crate::bigpicture::focus::Focus::default();
+                    focus.current = Some(action.id());
+                    focus.begin(ui, None, a);
+                    let clip = if full { bounds } else {
+                        Rect::from_min_max(bounds.min, pos2(bounds.right(), 78.0))
+                    };
+                    let mut rows = DrawerRows { ui, focus: &mut focus, theme: &theme,
+                        clip, span: egui::Rangef::new(52.0, 428.0), y: 55.0, s: scale,
+                        active: true, place: crate::bigpicture::focus::Place::Page, open_style: true };
+                    chosen = action_row(&mut rows, &mut gestures, Id::new(owner),
+                        action, "Leave voice chat", "", true, true, true);
+                });
+                output.textures_delta.clear();
+                chosen
+            };
+            assert_eq!(frame(1, old, true, true, vec![]), None, "carried A on entry");
+            assert_eq!(frame(1, old, true, true, vec![]), Some(Action::Leave(old)), "fresh controller");
+            assert_eq!(frame(1, old, true, false, down()), None, "touch press isn't execution");
+            assert_eq!(frame(1, next, true, false, up()), None, "same room with new call");
+            assert_eq!(frame(1, next, false, true, vec![]), None, "partially clipped row cannot respond");
+            assert_eq!(frame(1, next, true, false, vec![]), None);
+            assert_eq!(frame(1, next, true, false, down()), None);
+            assert_eq!(frame(2, next, true, false, up()), None, "new visit doesn't inherit touch");
+            assert_eq!(frame(2, next, true, false, down()), None);
+            assert_eq!(frame(2, next, true, false, up()), Some(Action::Leave(next)), "fresh same-row touch");
+        }
+    }
+
+    #[test]
+    fn w52_voice_local_leave_receipt_never_claims_remote_leave_or_moves_to_a_replacement() {
+        let (mut s, session) = session();
+        let old = with_call(&mut s, session, 10, CallPhase::InCall);
+        let replacement = with_call(&mut s, session, 11, CallPhase::InCall);
+        assert!(leave_label(LeaveStatus::Queued, 1., 1.2).pending);
+        assert!(leave_label(LeaveStatus::Unconfirmed, 1., 99.).pending);
+        assert!(!leave_label(LeaveStatus::Rejected, 1., 99.).pending);
+        assert_eq!(leave_label(LeaveStatus::ProcessedLocally, 1., 99.),
+            LeaveFeedback { pending: true, label: t!("Not confirmed") });
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(RawInput::default(), |ui| {
+            ui.ctx().data_mut(|d| d.insert_temp(leave_attempt_id(),
+                LeaveAttempt { scope: old, receipt: None, since: 0.0 }));
+            assert!(!leave_feedback(ui, old, 5.).unwrap().pending);
+            assert_eq!(leave_feedback(ui, replacement, 5.), None);
+            assert_eq!(leave_feedback(ui, old, 5.), None, "discarded receipt doesn't return");
+        });
+        output.textures_delta.clear();
+    }
+}

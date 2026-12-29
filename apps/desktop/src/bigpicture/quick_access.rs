@@ -40,6 +40,9 @@ use std::time::Duration;
 use std::time::Instant;
 use ui::{Theme, icons, widgets as w};
 
+#[path = "steam_ui/qam/voice.rs"]
+mod voice;
+
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 pub(super) mod app_volume_target;
 pub(crate) mod chord_bridge;
@@ -980,7 +983,7 @@ impl QamRailIconTween {
 }
 
 struct QamRailIconPaint<'a> {
-    tweens: &'a mut [Option<QamRailIconTween>; STEAM_RAIL_TABS.len()],
+    tweens: &'a mut [Option<QamRailIconTween>; STEAM_RAIL_TABS_WITH_VOICE.len()],
     frame: QamRailIconFrame,
     wake_after: Option<Duration>,
 }
@@ -1097,7 +1100,7 @@ impl QamTabMotion {
         }
         self.frame = frame;
         if let Some(previous) = self.tab.replace(tab).filter(|&old| old != tab) {
-            let rank = |tab| STEAM_RAIL_TABS.iter().position(|&item| item == tab);
+            let rank = |tab| STEAM_RAIL_TABS_WITH_VOICE.iter().position(|&item| item == tab);
             let down = if step == 0 { rank(tab) > rank(previous) } else { step > 0 };
             // Capture was the last *visible* paint, not the old tab's live
             // controls. Rapid retargets never restore a hidden, unfaded page.
@@ -1198,6 +1201,7 @@ pub(super) enum SteamRailTab {
     Performance,
     Media,
     Help,
+    Voice,
     #[cfg(target_os = "linux")]
     Decky,
 }
@@ -1209,6 +1213,16 @@ const STEAM_RAIL_TABS: &[SteamRailTab] = &[
     SteamRailTab::Performance,
     SteamRailTab::Media,
     SteamRailTab::Help,
+    #[cfg(target_os = "linux")]
+    SteamRailTab::Decky,
+];
+
+// Keep all existing stock positions in the sequence and Decky last. The
+// seventh tab on Windows or on a Decky-free host is Voice, only if offered.
+const STEAM_RAIL_TABS_WITH_VOICE: &[SteamRailTab] = &[
+    SteamRailTab::Notifications, SteamRailTab::Friends, SteamRailTab::Settings,
+    SteamRailTab::Performance, SteamRailTab::Media, SteamRailTab::Help,
+    SteamRailTab::Voice,
     #[cfg(target_os = "linux")]
     SteamRailTab::Decky,
 ];
@@ -1233,13 +1247,14 @@ impl SteamRailTab {
             Self::Settings => Some(Section::System),
             Self::Performance => Some(Section::Performance),
             Self::Media => Some(Section::Media),
-            Self::Help => None,
+            Self::Help | Self::Voice => None,
             #[cfg(target_os = "linux")]
             Self::Decky => Some(Section::Decky),
         }
     }
 
     fn tab_id(self) -> Id {
+        if self == Self::Voice { return qa_id("voice-rail"); }
         match self.section() {
             Some(sec) => qa_tab_id(sec),
             None => qa_help_tab_id(),
@@ -1256,6 +1271,7 @@ impl SteamRailTab {
             Self::Performance => Glyph::Performance,
             Self::Media => Glyph::Media,
             Self::Help => Glyph::Help,
+            Self::Voice => Glyph::Friends, // The live renderer uses the dedicated panel icon.
             #[cfg(target_os = "linux")]
             Self::Decky => Glyph::Decky,
         }
@@ -1270,6 +1286,7 @@ impl SteamRailTab {
             Self::Performance => Icon::Performance,
             Self::Media => Icon::Soundtrack,
             Self::Help => Icon::Help,
+            Self::Voice => Icon::Voice,
             #[cfg(target_os = "linux")]
             Self::Decky => Icon::Plugins,
         }
@@ -1283,6 +1300,7 @@ impl SteamRailTab {
             Self::Performance => t!("Performance"),
             Self::Media => t!("Soundtracks"),
             Self::Help => t!("Help"),
+            Self::Voice => t!("Voice chat"),
             #[cfg(target_os = "linux")]
             Self::Decky => t!("Decky"),
         }
@@ -1774,10 +1792,15 @@ static NEXT_DRAWER_INSTANCE: std::sync::atomic::AtomicU64 = std::sync::atomic::A
 pub(super) enum QaTabReport {
     Stock(Section),
     Help,
+    Voice,
 }
 impl std::fmt::Debug for QaTabReport {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self { Self::Stock(section) => std::fmt::Debug::fmt(section, f), Self::Help => f.write_str("Help") }
+        match self {
+            Self::Stock(section) => std::fmt::Debug::fmt(section, f),
+            Self::Help => f.write_str("Help"),
+            Self::Voice => f.write_str("Voice"),
+        }
     }
 }
 
@@ -2692,12 +2715,17 @@ pub struct QuickAccess {
     help_owner: Option<model::SteamId>,
     steam_mode: bool,
     tab_motion: QamTabMotion,
-    rail_icon_tweens: [Option<QamRailIconTween>; STEAM_RAIL_TABS.len()],
+    rail_icon_tweens: [Option<QamRailIconTween>; STEAM_RAIL_TABS_WITH_VOICE.len()],
     body_input_gate: QamBodyInputGate,
     scoped_input: QamPresentedGate<QamInputScope>,
     pending_sound: Option<Cue>,
     friend_cache: FriendRowsCache,
     voice_gesture: QamVoiceGesture,
+    voice_view: Option<voice::View>,
+    voice_active: bool,
+    voice_state: SectionState,
+    voice_controls: voice::Gestures,
+    voice_dispatch_frame: Option<(egui::ViewportId, u64)>,
     notification_preferences_open: bool,
     night_mode: NightModeConfig,
     #[cfg(target_os = "linux")]
@@ -2822,12 +2850,17 @@ impl QuickAccess {
             // Input can arrive before the first paint publishes a context skin.
             steam_mode: super::steam_skin_switch::ActiveSkin::default().is_steam_game_mode(),
             tab_motion: QamTabMotion::default(),
-            rail_icon_tweens: [None; STEAM_RAIL_TABS.len()],
+            rail_icon_tweens: [None; STEAM_RAIL_TABS_WITH_VOICE.len()],
             body_input_gate: QamBodyInputGate::default(),
             scoped_input: QamPresentedGate::default(),
             pending_sound: None,
             friend_cache: FriendRowsCache::default(),
             voice_gesture: QamVoiceGesture::default(),
+            voice_view: None,
+            voice_active: false,
+            voice_state: SectionState::default(),
+            voice_controls: voice::Gestures::default(),
+            voice_dispatch_frame: None,
             notification_preferences_open: false,
             night_mode: NightModeConfig::default(),
             #[cfg(target_os = "linux")]
@@ -2970,6 +3003,7 @@ impl QuickAccess {
         self.perf_profile.preset_preview.dismiss();
         self.perf_profile.dismiss_launch_help();
         self.reset_help_visit();
+        self.voice_controls.retire();
         if self.closing.is_none() {
             self.pending_sound = Some(Cue::Back);
         }
@@ -3050,25 +3084,43 @@ impl QuickAccess {
     }
 
     fn steam_rail_tabs(&self) -> &'static [SteamRailTab] {
-        #[cfg(target_os = "linux")]
-        {
-            if self.tabs.contains(&Section::Decky) {
-                STEAM_RAIL_TABS
-            } else {
-                &STEAM_RAIL_TABS[..STEAM_RAIL_TABS.len() - 1]
-            }
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
+        let tabs = if self.voice_view.is_some() {
+            STEAM_RAIL_TABS_WITH_VOICE
+        } else {
             STEAM_RAIL_TABS
+        };
+        #[cfg(target_os = "linux")]
+        if !self.tabs.contains(&Section::Decky) {
+            return &tabs[..tabs.len() - 1];
         }
+        tabs
     }
 
     fn active_steam_tab(&self) -> SteamRailTab {
-        if self.help_active {
+        if self.voice_active {
+            SteamRailTab::Voice
+        } else if self.help_active {
             SteamRailTab::Help
         } else {
             SteamRailTab::from_section(self.section)
+        }
+    }
+
+    fn sync_voice_view(&mut self, next: Option<voice::View>) {
+        if self.voice_view == next { return; }
+        let availability_changed = self.voice_view.is_some() != next.is_some();
+        self.voice_view = next;
+        self.voice_controls.retire();
+        // An outgoing animation must not replay a retired caller's contents.
+        self.tab_motion = QamTabMotion::default();
+        if availability_changed { self.rail_icon_tweens.fill(None); }
+        if self.voice_active {
+            // A replacement, logout or completed call never inherits the old
+            // body's controller focus, touch release, or outgoing animation.
+            self.select(Section::Friends);
+            self.active_focus_mut().current = Some(qa_tab_id(Section::Friends));
+            self.active_focus_mut().by_pointer = false;
+            self.block_navigation_activation();
         }
     }
 
@@ -3107,7 +3159,10 @@ impl QuickAccess {
 
     /// Read without changing focus, requesting input or waking any plugin.
     pub(super) fn qa_snapshot(&self) -> (QaTabReport,Option<Id>,Option<Rect>,Option<String>) {
-        let tab = self.active_steam_tab().section().map_or(QaTabReport::Help, QaTabReport::Stock);
+        let tab = match self.active_steam_tab() {
+            SteamRailTab::Voice => QaTabReport::Voice,
+            tab => tab.section().map_or(QaTabReport::Help, QaTabReport::Stock),
+        };
         if self.closing.is_some() {return (tab,None,None,None);}
         #[cfg(target_os="linux")]
         if !self.help_active && self.section==Section::Decky && self.decky.editing(){return (tab,None,None,None);}
@@ -3239,7 +3294,9 @@ impl QuickAccess {
     }
 
     pub(super) fn active_focus(&self) -> &Focus {
-        if self.help_active {
+        if self.voice_active {
+            &self.voice_state.focus
+        } else if self.help_active {
             &self.help_state.focus
         } else {
             &self.sections[self.section.index()].focus
@@ -3247,7 +3304,9 @@ impl QuickAccess {
     }
 
     fn active_focus_mut(&mut self) -> &mut Focus {
-        if self.help_active {
+        if self.voice_active {
+            &mut self.voice_state.focus
+        } else if self.help_active {
             &mut self.help_state.focus
         } else {
             &mut self.sections[self.section.index()].focus
@@ -3271,6 +3330,7 @@ impl QuickAccess {
         self.visit = self.visit.wrapping_add(1).max(1);
         self.report.leave();
         self.stop.0 = None;
+        if self.voice_active { self.voice_controls.retire(); }
         if self.help_active {
             self.reset_help_visit();
         }
@@ -3296,7 +3356,7 @@ impl QuickAccess {
     }
 
     pub(super) fn select(&mut self, section: Section) {
-        if self.section != section || self.help_active {
+        if self.section != section || self.help_active || self.voice_active {
             self.tab_motion.step_direction = 0;
             self.leave_current_section();
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -3307,6 +3367,7 @@ impl QuickAccess {
                 self.controls.reset_app_volume();
             }
             self.help_active = false;
+            self.voice_active = false;
             self.section = section;
             if self.steam_mode {
                 let tab = self.active_steam_tab();
@@ -3328,7 +3389,7 @@ impl QuickAccess {
     }
 
     fn select_steam_tab(&mut self, tab: SteamRailTab) {
-        if self.active_steam_tab() == tab {
+        if self.active_steam_tab() == tab || tab == SteamRailTab::Voice && self.voice_view.is_none() {
             return;
         }
         if let Some(section) = tab.section() {
@@ -3341,7 +3402,16 @@ impl QuickAccess {
                 self.controls.cancel();
                 self.controls.reset_app_volume();
             }
-            self.help_active = true;
+            self.voice_active = tab == SteamRailTab::Voice;
+            self.help_active = tab == SteamRailTab::Help;
+            if self.voice_active {
+                // Stock subsystem and B routing stay on an inert Friends base;
+                // the live call tab has its own focus and scroll registry.
+                self.section = Section::Friends;
+                self.voice_state = SectionState::default();
+                self.voice_state.focus.current = Some(tab.tab_id());
+                self.voice_controls.retire();
+            }
             self.body_input_gate.selected(tab);
             self.protect_decky = false;
             self.pending = PendingInput::default();
@@ -3439,6 +3509,7 @@ impl QuickAccess {
         self.visit = self.visit.saturating_add(1);
         self.stop.0 = None;
         self.closing = None;
+        self.voice_controls.retire();
         self.tab_motion = QamTabMotion::default();
         self.pending = PendingInput { block_activate: true, ..Default::default() };
         self.body_input_gate.selected(self.active_steam_tab());
@@ -4075,7 +4146,8 @@ fn qa_help_tab_id() -> Id {
 }
 
 fn is_qa_tab(id: Id) -> bool {
-    id == qa_help_tab_id() || id == qa_tab_id(Section::Media) || SECTIONS.iter().any(|&tab| qa_tab_id(tab) == id)
+    id == qa_help_tab_id() || id == qa_tab_id(Section::Media) || id == SteamRailTab::Voice.tab_id()
+        || SECTIONS.iter().any(|&tab| qa_tab_id(tab) == id)
 }
 
 fn steam_drawer_theme(base: &Theme, palette: &SteamSkinPalette) -> Theme {
@@ -4668,6 +4740,50 @@ fn only_the_frame_that_retires_a_root_drawer_wakes_background_focus() {
     assert_eq!(qam_close_settle_delay(false, true), None);
 }
 
+
+#[test]
+fn w52_qam_voice_tab_stays_conditional_and_keeps_stock_back_at_100_and_150() {
+    use model::voice::{CallTarget, VoiceCallScope, VoiceSessionScope};
+    let mut drawer = QuickAccess::new(0.0, Section::Friends);
+    drawer.steam_mode = true;
+    let stock = drawer.steam_rail_tabs().to_vec();
+    let tab = SteamRailTab::Voice;
+    assert!(!stock.contains(&tab));
+    drawer.select_steam_tab(tab);
+    assert_eq!(drawer.active_steam_tab(), SteamRailTab::Friends);
+    let session = VoiceSessionScope { account: model::account_to_steam_id(1), epoch: 7 };
+    let current = VoiceCallScope { session, generation: 9, target: CallTarget::Room {group: 20, room: 31} };
+    drawer.sync_voice_view(Some(voice::View::Call(current)));
+    let tabs = drawer.steam_rail_tabs();
+    assert_eq!(tabs.iter().copied().filter(|&t| t != tab).collect::<Vec<_>>(), stock);
+    #[cfg(target_os = "linux")]
+    if stock.contains(&SteamRailTab::Decky) {
+        assert_eq!(tabs.last(), Some(&SteamRailTab::Decky));
+    }
+    for pct in [100, 150] {
+        let screen = Rect::from_min_size(pos2(0., 0.), vec2(1920., 1080.));
+        let (layout, scale) = rail::compute_calibrated_qam_layout(screen, 1.0, 1.0, pct, false, 1., true);
+        let slots = rail::compute_calibrated_rail_slots(layout.rail_rect, tabs, scale);
+        assert_eq!(slots.len(), tabs.len());
+        assert!(slots.iter().all(|slot| slot.rect.is_positive() && layout.rail_rect.contains_rect(slot.rect)));
+        assert!(slots.windows(2).all(|pair| pair[0].rect.bottom() <= pair[1].rect.top() + 0.01));
+    }
+    drawer.select_steam_tab(tab);
+    assert_eq!(drawer.active_focus().current, Some(tab.tab_id()));
+    assert!(drawer.body_input_gate.blocked());
+    drawer.sync_voice_view(Some(voice::View::Call(VoiceCallScope { generation: 10, ..current })));
+    assert_eq!(drawer.active_steam_tab(), SteamRailTab::Friends);
+    assert_eq!(drawer.active_focus().current, Some(SteamRailTab::Friends.tab_id()));
+    assert!(!drawer.pending.press);
+    drawer.select_steam_tab(tab);
+    drawer.input(&[(Press::B, false)], 1.0);
+    assert!(drawer.closing.is_some());
+    assert!(drawer.voice_dispatch_frame.is_none());
+    drawer.sync_voice_view(None);
+    assert_eq!(drawer.steam_rail_tabs(), stock.as_slice());
+}
+
+#[cfg(test)]
 fn visible_rail_ids(count: usize) -> &'static [Id] {
     static IDS: std::sync::LazyLock<[Id; STEAM_RAIL_TABS.len()]> =
         std::sync::LazyLock::new(|| std::array::from_fn(|i| STEAM_RAIL_TABS[i].tab_id()));
@@ -5236,6 +5352,10 @@ fn show_with_geometry(
     let now = f.now;
     let steam_skin = is_steam_skin(ui.ctx());
     drawer.steam_mode = steam_skin;
+    let voice_view = (steam_skin && !f.app.demo && !f.app.exiting
+        && !f.app.login.cancelling && f.app.login.signing_in.is_none())
+        .then(|| voice::View::current(&f.app.state)).flatten();
+    drawer.sync_voice_view(voice_view);
     if !steam_skin || drawer.section != Section::Performance || drawer.help_active || drawer.closing.is_some() {
         input::paint_qam_fps_pad(ui.ctx(), None);
     }
@@ -5501,13 +5621,18 @@ fn show_with_geometry(
         |layout| layout.header_rect,
     );
     let active_rail_tabs = drawer.steam_rail_tabs();
-    let active_rail_ids = visible_rail_ids(active_rail_tabs.len());
+    let rail_ids: [Id; STEAM_RAIL_TABS_WITH_VOICE.len()] =
+        std::array::from_fn(|i| active_rail_tabs.get(i).map_or(SteamRailTab::Help.tab_id(), |tab| tab.tab_id()));
+    let active_rail_ids = &rail_ids[..active_rail_tabs.len()];
     let active_steam_tab = drawer.active_steam_tab();
     let was_basic = drawer.perf_profile.steam_basic_view();
     let help_active = drawer.help_active;
     let active_section = drawer.section;
     let body_input_blocked = steam_skin && drawer.body_input_gate.blocked();
-    let section = if help_active {
+    let voice_active = drawer.voice_active;
+    let section = if voice_active {
+        &mut drawer.voice_state
+    } else if help_active {
         &mut drawer.help_state
     } else {
         &mut drawer.sections[active_section.index()]
@@ -5578,10 +5703,14 @@ fn show_with_geometry(
     let preferred_entry = if steam_skin && active && !decky_subpage && input.dir == Some(Dir::Right)
         && section.focus.current.is_some_and(|id| active_rail_ids.contains(&id))
     {
-        help_focus.map_or_else(
-            || steam_rail_entry_candidates(active_section, help_active, playing),
-            |id| vec![id],
-        )
+        if voice_active {
+            drawer.voice_view.as_ref().and_then(voice::View::entry).into_iter().collect()
+        } else {
+            help_focus.map_or_else(
+                || steam_rail_entry_candidates(active_section, help_active, playing),
+                |id| vec![id],
+            )
+        }
     } else {
         Vec::new()
     };
@@ -5868,10 +5997,44 @@ fn show_with_geometry(
         })
     });
     let mut help_nav = None;
-    if help_active || active_section != Section::Friends {
+    if voice_active || help_active || active_section != Section::Friends {
         drawer.voice_gesture.revoke();
     }
-    close |= if help_active {
+    close |= if voice_active {
+        let ctx = rows.ui.ctx();
+        let configure = super::qam_visible_configure_generation(ctx, bp.in_game());
+        let frame = (ctx.viewport_id(), ctx.cumulative_frame_nr());
+        let presented = rows.active && source_active && modal_clear && !animating && !close
+            && !native_recalling && !editing && logged_in && login != 0
+            && !f.app.exiting && !bp.recording_drawer_blocked() && !ctx.will_discard()
+            && f.app.state.launch_epoch != 0 && f.app.state.launching.is_none()
+            && (playing.is_none() || f.app.state.playing_revision != 0 && game_instance != 0)
+            && (!bp.in_game() || configure.is_some());
+        // D-pad entry still registers and paints the destination's focus rows.
+        // Only carrying activation through the navigation/scroll edge is barred.
+        let can_act = presented && !input.block_activate && input.stick == 0.0
+            && drawer.voice_dispatch_frame != Some(frame);
+        let owner = rows.ui.id().with((drawer.instance, drawer.visit, bp.page_focus_epoch,
+            login, game_instance, wake_epoch, configure))
+            .with((frame.0, f.app.state.launch_epoch, playing, f.app.state.playing_revision,
+                ppp.to_bits(), s.to_bits()));
+        let action = drawer.voice_view.as_ref().and_then(|view|
+            voice::paint(&mut rows, &mut drawer.voice_controls, owner, view, &f.app.state, now,
+                presented, can_act));
+        if let Some(action) = action
+            && let Some(effect) = action.dispatch(&f.app.client, &f.app.state, rows.ui, now)
+        {
+            drawer.voice_dispatch_frame = Some(frame);
+            match effect {
+                voice::Effect::Requested => play_sound(rows.ui.ctx(), bp, f, Cue::Confirm),
+                voice::Effect::Review(route) => {
+                    voice_origin = bp.begin_qam_voice(&f.app.state, rows.ui.ctx(), route, now);
+                }
+            }
+            rows.ui.ctx().request_repaint();
+        }
+        voice_origin.is_some()
+    } else if help_active {
         help_nav = if matches!(&drawer.help_visit, HelpVisit::Report { .. }) {
             draw_scoped_help_report(
                 &mut rows,
@@ -6310,9 +6473,13 @@ fn show_with_geometry(
         if entered_empty && !preferred_entry.is_empty() {
             section.focus.end_drawer_entry(&preferred_entry, fallback_tab)
         } else {
-            let candidates = initial_host_focus_candidates(
-                active_section, help_active, playing, steam_skin.then_some(active_steam_tab),
-            );
+            let candidates = if voice_active {
+                vec![fallback_tab]
+            } else {
+                initial_host_focus_candidates(
+                    active_section, help_active, playing, steam_skin.then_some(active_steam_tab),
+                )
+            };
             section.focus.end(&candidates, fallback_tab)
         }
     };
@@ -6995,7 +7162,7 @@ fn draw_steam_header_and_rail_calibrated(
         if active && hit.focused && ui.is_enabled() && ui.is_visible() && !ui.ctx().will_discard()
             && clip.contains_rect(rect) && p.clip_rect().contains_rect(rect)
             && matches!(tab, SteamRailTab::Notifications | SteamRailTab::Friends | SteamRailTab::Settings
-                | SteamRailTab::Performance | SteamRailTab::Media | SteamRailTab::Help)
+                | SteamRailTab::Performance | SteamRailTab::Media | SteamRailTab::Help | SteamRailTab::Voice)
         {
             crate::bigpicture::focus::offer_reader_label(ui.ctx(), id, true, tab.title());
         }
