@@ -1,6 +1,6 @@
 //! Odin system controls. Only the worker is allowed to touch an audio or
 //! backlight backend. Cached requests are explicitly marked as unconfirmed.
-use super::super::quick_access::app_volume_target::{AudioScope, Intent, Publication, StreamBackend, TrackChange};
+use super::super::quick_access::app_volume_target::{AudioScope, Intent, Publication, PulsePriority, StreamBackend, TrackChange};
 use super::super::quick_access::{QamOutputKey, QamOutputOutcome};
 use super::audio_mixer::{
     self, AppAudioStream, AudioDeviceKind, AudioOutputDevice, AudioPrefsCache, AudioUiPrefs,
@@ -1154,6 +1154,7 @@ struct Job {
     qam_radio_id: Option<u64>,
     mixer: Option<MixerRequest>,
     qam_mixer_ticket: Option<QamMixerTicket>,
+    mixer_visit: Option<(AudioScope, Arc<std::sync::atomic::AtomicBool>)>,
     wifi: Option<WifiRequest>,
     wifi_join_ticket: Option<u64>,
     read_levels: bool,
@@ -1181,6 +1182,27 @@ struct Job {
 }
 
 impl Job {
+    fn bind_mixer_visit(&mut self, owner: Option<&(AudioScope, Arc<std::sync::atomic::AtomicBool>)>) {
+        // A closed drawer can leave a revoked lease in the shared state.
+        // Ordinary Settings / microphone refreshes must still publish then.
+        if self.read_mixer && self.mixer.is_none() {
+            self.mixer_visit = owner.filter(|(scope, lease)| {
+                scope.playing.is_some() && lease.load(Ordering::Acquire)
+            }).cloned();
+        }
+    }
+
+    fn mixer_priority(&self) -> Option<PulsePriority> {
+        if let Some(ticket) = &self.qam_mixer_ticket {
+            let QamMixerEndpoint::Track { id, original } = &ticket.receipt.endpoint else { return None };
+            return ticket.lease.load(Ordering::Acquire).then_some(PulsePriority::Confirm {
+                index: id.parse().ok()?, original: *original,
+            });
+        }
+        let (scope, visit) = self.mixer_visit.as_ref()?;
+        visit.load(Ordering::Acquire).then_some(PulsePriority::Playing(*scope))
+    }
+
     fn passive_read(&self) -> bool {
         self.audio.is_none() && self.light.is_none() && self.radio.is_none()
             && self.mixer.is_none() && self.wifi.is_none()
@@ -1247,6 +1269,9 @@ trait Backend {
     }
     fn mixer_snapshot(&mut self) -> MixerSnapshot {
         MixerSnapshot::default()
+    }
+    fn mixer_snapshot_for(&mut self, _priority: Option<PulsePriority>) -> MixerSnapshot {
+        self.mixer_snapshot()
     }
     fn set_qam_stream_volume(
         &mut self,
@@ -2285,7 +2310,7 @@ fn execute_with_audio<B: Backend>(backend: &mut B, job: &Job, running: impl Fn()
                 let sample_at = Instant::now();
                 let probe_deadline = sample_at + MIXER_PROBE_BUDGET;
                 backend.begin(if ticket.is_some() { deadline.min(probe_deadline) } else { probe_deadline });
-                let actual = backend.mixer_snapshot();
+                let actual = backend.mixer_snapshot_for(job.mixer_priority());
                 // In a signed QAM request, a late readback isn't even usable
                 // as a passive publication: its original request is no longer live.
                 if running() && (ticket.is_none() || fresh()) {
@@ -2302,7 +2327,7 @@ fn execute_with_audio<B: Backend>(backend: &mut B, job: &Job, running: impl Fn()
     } else if job.read_mixer && running() {
         let sample_at = Instant::now();
         backend.begin(sample_at + MIXER_PROBE_BUDGET);
-        report.mixer = Some(backend.mixer_snapshot());
+        report.mixer = Some(backend.mixer_snapshot_for(job.mixer_priority()));
         report.mixer_sampled_at = Some(sample_at);
     }
     if let Some(req) = &job.wifi {
@@ -2966,6 +2991,7 @@ impl State {
         self.network_generation = self.network_generation.saturating_add(1);
         self.active.network_generation = self.network_generation;
         self.active.independent_health = self.health_live_enabled;
+        self.active.bind_mixer_visit(self.qam_audio_owner.as_ref());
         self.active.clone()
     }
 
@@ -3024,6 +3050,7 @@ impl State {
         self.network_generation = self.network_generation.saturating_add(1);
         self.active.network_generation = self.network_generation;
         self.active.independent_health = self.health_live_enabled;
+        self.active.bind_mixer_visit(self.qam_audio_owner.as_ref());
         (self.active.clone(), self.audio_gen, self.light_gen)
     }
 
@@ -3475,6 +3502,9 @@ impl State {
         sampled_at: Option<Instant>,
         legacy_error: Option<bool>,
     ) {
+        if job.mixer_visit.as_ref().is_some_and(|(_, visit)| !visit.load(Ordering::Acquire)) {
+            return;
+        }
         if let Some(ticket) = &job.qam_mixer_ticket {
             let original = &ticket.receipt;
             if original.invocation_generation != self.qam_invocation_generation
@@ -6061,6 +6091,127 @@ fn w14_combo_uses_reachable_raw_step_without_reinterpreting_absolute_touch() {
     assert_eq!(light(0).step_level_target(Some(50), 1), None);
 }
 
+
+#[cfg(test)]
+mod w52_mixer_sampling_tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct Pulse {
+        lists: usize,
+        writes: usize,
+        probes: usize,
+        recycle: bool,
+        muted: bool,
+        raised: bool,
+    }
+
+    impl host::Executor for Pulse {
+        fn command(&mut self, tool: &str, args: &[&str]) -> Option<String> {
+            match (tool, args) {
+                ("pactl", ["info"]) => Some("Cookie: 1234:4567\n".into()),
+                ("pactl", ["list", "sinks"]) => Some("Sink #9\n\tobject.serial = \"500\"\n".into()),
+                ("pactl", ["list", "sink-inputs"]) => {
+                    self.lists += 1;
+                    let mut raw = String::new();
+                    // Two before and two after inventories plus the final
+                    // full read. Only that last read moves the selected node.
+                    if self.lists == 5 {
+                        for id in 100..116 {
+                            raw.push_str(&format!("Sink Input #{id}\nSink: 9\nMute: no\nProperties:\n\tapplication.name = \"Other\"\n\tapplication.process.id = \"{id}\"\n\tobject.serial = \"{id}\"\n"));
+                        }
+                    }
+                    let mute = if self.muted { "yes" } else { "no" };
+                    let gain = if self.raised { "32768 / 50%" } else { "16384 / 25%" };
+                    raw.push_str(&format!("Sink Input #41\nSink: 9\nMute: {mute}\nVolume: mono: {gain} / -1 dB\nProperties:\n\tapplication.name = \"Mixer\"\n\tapplication.process.id = \"19\"\n\tpipewire.sec.pid = \"19\"\n\tobject.serial = \"74\"\n"));
+                    Some(raw)
+                }
+                ("/usr/bin/cat", [path]) if path.starts_with("/proc/") && path.ends_with("/stat") => {
+                    self.probes += 1;
+                    let ticks = if self.recycle && self.lists == 5 { 901 } else { 732 };
+                    (*path == "/proc/19/stat").then(|| format!("19 (synthetic) S {}{ticks}\n", "0 ".repeat(18)))
+                }
+                ("pactl", ["set-sink-input-volume", "41", "32768"]) => {
+                    self.writes += 1;
+                    self.raised = true;
+                    Some(String::new())
+                }
+                ("pactl", ["set-sink-input-mute", "41", "1"]) => {
+                    self.writes += 1;
+                    self.muted = true;
+                    Some(String::new())
+                }
+                _ => None,
+            }
+        }
+    }
+
+    fn visit() -> (AudioScope, Arc<std::sync::atomic::AtomicBool>) {
+        (AudioScope { account: 17, login: 5, playing: Some(42), playing_revision: 8 },
+            Arc::new(std::sync::atomic::AtomicBool::new(true)))
+    }
+
+    #[test]
+    fn w52_mixer_confirmation_after_reorder_checks_birth_gain_and_mute() {
+        for change in [TrackChange::Volume(50), TrackChange::Mute { was: false, set: true }] {
+            for recycle in [false, true] {
+                let mut state = State::default();
+                let (scope, lease) = visit();
+                state.replace_qam_audio_invocation(Some((scope, lease)));
+                let mut backend = host::Host { exec: Pulse::default() };
+                let before = backend.mixer_snapshot();
+                let original = before.streams[0].pulse_receipt.unwrap();
+                let intent = Intent::mixer_probe_fixture(Publication {
+                    owner: Some(scope), backend: before.stream_backend.unwrap(), streams: &before.streams,
+                }, change);
+                backend.exec = Pulse { recycle, ..Default::default() };
+                let now = Instant::now();
+                assert!(state.admit_qam_mixer(
+                    MixerRequest::QamStreamVolume { intent, max_safe_volume_pct: 100 },
+                    QamMixerEndpoint::Track { id: "41".into(), original },
+                    change, (Some(25), Some(false)), now, now,
+                ).accepted_request_id().is_some());
+                let job = state.next_fast();
+                let report = execute(&mut backend, &job, || true);
+                assert_eq!((backend.exec.writes, backend.exec.lists, backend.exec.probes), (1, 5, 4 + 16));
+                assert_eq!(report.mixer.as_ref().unwrap().streams.len(), 17);
+                state.complete_fast(report);
+                let receipt = state.qam_mixer_receipt.unwrap();
+                if recycle {
+                    assert!(receipt.is_rejected_stale());
+                } else {
+                    let levels = if change == TrackChange::Volume(50) { (Some(50), Some(false)) }
+                        else { (Some(25), Some(true)) };
+                    assert_eq!(receipt.confirmed_levels(), Some(levels));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w52_mixer_old_passive_visit_cannot_publish_to_identical_reopen() {
+        let mut state = State::default();
+        state.replace_qam_audio_invocation(Some(visit()));
+        state.queued.read_mixer = true;
+        let (job, ag, lg) = state.next_slow();
+        assert_eq!(job.mixer_priority(), Some(PulsePriority::Playing(visit().0)));
+        let mut backend = host::Host { exec: Pulse::default() };
+        let report = execute(&mut backend, &job, || true);
+        assert!(report.mixer.is_some());
+        state.replace_qam_audio_invocation(Some(visit()));
+        assert_eq!(job.mixer_priority(), None);
+        state.complete_slow(report, ag, lg);
+        assert!(state.report.mixer.is_none());
+
+        // A revoked visit retained in shared state must not block ordinary reads.
+        state.qam_audio_owner.as_ref().unwrap().1.store(false, Ordering::Release);
+        state.queued.read_mixer = true;
+        let (next, ag, lg) = state.next_slow();
+        assert_eq!(next.mixer_priority(), None);
+        state.complete_slow(execute(&mut backend, &next, || true), ag, lg);
+        assert!(state.report.mixer.is_some());
+    }
+}
 
 #[cfg(test)]
 mod w28_qam_master_output_tests {
