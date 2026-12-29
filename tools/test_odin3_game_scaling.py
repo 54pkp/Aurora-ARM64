@@ -64,7 +64,7 @@ class Scaling(unittest.TestCase):
         self.assertIsNone(geometry(32768,1,1,32768,2))
     def test_wire_exact(self):
         i=ET.parse(EXP/"aurora-game-scaling-v1.xml").find("interface")
-        self.assertEqual(("aurora_game_scaling_v1","2"),(i.attrib["name"],i.attrib["version"]))
+        self.assertEqual(("aurora_game_scaling_v1","3"),(i.attrib["name"],i.attrib["version"]))
         expected={
             "destroy":[], "observe":["app_id","game_pid","launch_instance"],
             "apply":["epoch","output_generation","seq","mode"], "release":["epoch"],
@@ -72,16 +72,30 @@ class Scaling(unittest.TestCase):
             "result":["epoch","output_generation","seq","mode","status","src_x","src_y","src_width","src_height","dst_x","dst_y","dst_width","dst_height","commit"],
             "revoked":["epoch","reason"],"unavailable":["reason"],
             "set_limit":["epoch","output_generation","seq","width","height","allow_internal"],
-            "limit_result":["epoch","output_generation","seq","status","width","height","commit"]}
+            "limit_result":["epoch","output_generation","seq","status","width","height","commit"],
+            "apply_filtered":["epoch","output_generation","seq","mode","filter"],
+            "filtered_result":["epoch","output_generation","seq","mode","filter","status","configured_filter","sampled_filter","src_x","src_y","src_width","src_height","dst_x","dst_y","dst_width","dst_height","commit"]}
         self.assertEqual(expected,{e.attrib["name"]:[a.attrib["name"] for a in e.findall("arg")] for e in i if e.tag in ("request","event")})
         self.assertEqual([0,1,2,3,4],[int(e.attrib["value"]) for e in i.find("enum[@name='mode']")])
-        for tag,names in (("request", ["destroy","observe","apply","release","set_limit"]),
-                          ("event", ["ready","result","revoked","unavailable","limit_result"])):
+        # Request and event opcodes count independently. Compare all v1/v2
+        # arguments by name, type and version, not just their field counts.
+        for tag,names in (("request", ["destroy","observe","apply","release","set_limit","apply_filtered"]),
+                          ("event", ["ready","result","revoked","unavailable","limit_result","filtered_result"])):
             messages=i.findall(tag)
             self.assertEqual(names,[m.attrib["name"] for m in messages])
-            self.assertTrue(all("since" not in m.attrib for m in messages[:-1]))
-            self.assertEqual("2",messages[-1].attrib["since"])
-            self.assertTrue(all(a.attrib["type"]=="uint" for a in messages[-1].findall("arg")))
+            self.assertTrue(all("since" not in m.attrib for m in messages[:-2]))
+            self.assertEqual("2",messages[-2].attrib["since"])
+            self.assertEqual("3",messages[-1].attrib["since"])
+            self.assertTrue(all(a.attrib["type"]=="uint" for a in messages[-2].findall("arg")))
+            for message in messages:
+                for arg in message.findall("arg"):
+                    name=arg.attrib["name"]
+                    kind=("string" if name=="launch_instance" else
+                          "int" if name in ("src_x","src_y","dst_x","dst_y") else "uint")
+                    self.assertEqual(kind,arg.attrib["type"],(message.attrib["name"],name))
+        self.assertEqual("destructor",i.find("request[@name='destroy']").attrib["type"])
+        self.assertEqual([("native","0"),("linear","1"),("nearest","2")],
+                         [(e.attrib["name"],e.attrib["value"]) for e in i.find("enum[@name='filter']")])
         self.assertEqual([0,1],[int(e.attrib["value"]) for e in i.find("enum[@name='status']")])
     def test_scene_not_desktop(self):
         p=PATCH.read_text(encoding="utf8")
@@ -235,6 +249,152 @@ class Scaling(unittest.TestCase):
         # The result follows fresh geometry and the accepted output commit.
         part=p[p.index("void odin_scaling_commit"):p.index("static void ready(struct scaling *in) {")]
         self.assertLess(part.index("ready(in)"),part.index("aurora_game_scaling_v1_send_limit_result"))
+    def test_filtered_result_configured_is_not_sampled(self):
+        # Independent model: report a selected scene texture filter only
+        # after a same-lease, accepted commit with a fresh root sample.
+        # No output pixel claim, including direct scanout or 1:1 rendering.
+        def receipt(requested, native, scope, sample, direct, scaled, vulkan,
+                    commit, previous, changed=False):
+            if not (scope and sample and commit > previous) or changed:
+                return None
+            configured=requested or native
+            if configured not in (1,2):
+                return None
+            sampled=configured if not direct and scaled and vulkan else 0
+            return (configured,sampled,commit)
+        good=dict(requested=2,native=1,scope=True,sample=True,direct=False,
+                  scaled=True,vulkan=True,commit=12,previous=11)
+        self.assertEqual((2,2,12),receipt(**good))
+        self.assertEqual((1,1,12),receipt(**dict(good,requested=1)))
+        self.assertEqual((1,1,12),receipt(**dict(good,requested=0)))
+        for k,v in (("direct",True),("scaled",False),("vulkan",False)):
+            self.assertEqual((2,0,12),receipt(**dict(good,**{k:v})))
+        for k,v in (("scope",False),("sample",False),("commit",11),
+                    ("commit",0),("changed",True),("requested",3)):
+            self.assertIsNone(receipt(**dict(good,**{k:v})),k)
+
+    def test_filter_shared_ticket_and_restore_only_owned_value(self):
+        # One sequence covers original apply, v2 size and v3 filter.
+        # The overlay exists only inside the same scene build.
+        class Lease:
+            def __init__(self):
+                self.scope=(5,7)
+                self.seq=0
+                self.pending=None
+                self.filter=0
+                self.current=1
+                self.before=None
+                self.owned=None
+            def request(self,scope,seq,kind,value=0):
+                if scope != self.scope or seq != self.seq+1:
+                    return False
+                if self.pending:
+                    self.revoke()
+                    return False
+                self.seq=seq
+                if kind=="filtered" and value not in (0,1,2):
+                    return False
+                self.filter=value if kind=="filtered" else 0
+                self.pending=kind
+                return True
+            def begin(self):
+                self.before=self.current
+                self.owned=self.filter or self.current
+                self.current=self.owned
+            def finish(self):
+                if self.owned is None:
+                    return True
+                same=self.current==self.owned
+                if same:
+                    self.current=self.before
+                self.before=self.owned=None
+                return same
+            def revoke(self):
+                self.finish()
+                self.pending=None
+                self.scope=None
+                self.filter=0
+            def accepted(self):
+                self.pending=None
+        l=Lease()
+        self.assertFalse(l.request((5,8),1,"filtered",2))
+        self.assertTrue(l.request((5,7),1,"filtered",2))
+        self.assertFalse(l.request((5,7),1,"size")) # replay
+        l.begin()
+        self.assertEqual(2,l.current)
+        self.assertTrue(l.finish())
+        self.assertEqual(1,l.current)
+        l.accepted()
+        self.assertTrue(l.request((5,7),2,"size"))
+        self.assertEqual(0,l.filter)
+        l.accepted()
+        self.assertTrue(l.request((5,7),3,"filtered",1))
+        l.accepted()
+        self.assertTrue(l.request((5,7),4,"legacy"))
+        self.assertEqual(0,l.filter)
+        l.accepted()
+        self.assertTrue(l.request((5,7),5,"filtered",2))
+        l.begin()
+        self.assertFalse(l.request((5,7),6,"size")) # busy revokes
+        self.assertEqual(1,l.current)
+        self.assertIsNone(l.scope)
+        for reason in ("timeout","unmap","output change","owner loss"):
+            l=Lease()
+            self.assertTrue(l.request((5,7),1,"filtered",2))
+            l.begin()
+            l.revoke()
+            self.assertEqual(1,l.current,reason)
+            self.assertIsNone(l.scope)
+        l=Lease()
+        l.current=2 # native already nearest, restore would clobber external linear
+        self.assertTrue(l.request((5,7),1,"filtered",2))
+        l.begin()
+        l.current=1 # legitimate concurrent replacement, no replay
+        self.assertFalse(l.finish())
+        l.revoke()
+        self.assertEqual(1,l.current)
+
+    def test_filtered_production_hooks_and_scope(self):
+        p=PATCH.read_text(encoding="utf8")
+        c=self.game_scaling_c()
+        output=p.split("diff --git a/sway/desktop/output.c",1)[1].split("\ndiff --git ",1)[0]
+        self.assertLess(output.index("output_configure_scene(output,"),
+                        output.index("odin_scaling_prepare_filter(output)"))
+        self.assertLess(output.index("odin_scaling_prepare_filter(output)"),
+                        output.index("+\tbool built = wlr_scene_output_build_state"))
+        self.assertLess(output.index("wlr_scene_output_build_state(output->scene_output, &pending, &opts);"),
+                        output.index("odin_scaling_finish_filter(output)"))
+        self.assertLess(output.index("odin_scaling_finish_filter(output)"),
+                        output.index("if (!built || !filter_current)"))
+        self.assertLess(output.index("odin_scaling_finish_filter(output)"),
+                        output.index("wlr_output_commit_state(output->wlr_output, &pending)"))
+        for token in ("mode, false, FILTER_NATIVE", "mode, true, filter",
+                      "seq != in->seq + 1","in->pending || in->limit_pending",
+                      "in->output->scale_filter != in->output_filter",
+                      "root_buffer(in) == in->buffer", "geometry_same(in)",
+                      "filter_build_epoch = in->epoch",
+                      "in->generation == filter_build_generation",
+                      "in->buffer->filter_mode != in->filter_installed",
+                      "in->buffer->filter_mode = in->filter_previous",
+                      "in->buffer->filter_mode = in->filter_installed",
+                      "event->output == in->output->scene_output",
+                      "!event->direct_scanout && scaled_texture_sample(in)",
+                      "wlr_renderer_is_vk(output->renderer)", "scene->x != in->ox", "buffer->dst_width != in->dst.width",
+                      "w != source.width || h != source.height",
+                      "in->filter_configured != in->filter",
+                      "apply_rejected(in->resource", "stop_filter(in);",
+                      ".apply_filtered = apply_filtered",
+                      "&aurora_game_scaling_v1_interface, 3, NULL, bind_scaling"):
+            self.assertIn(token,c)
+        # Only the original active root field is temporarily written;
+        # no whole-output filter or direct-scanout control.
+        self.assertNotRegex(c,r"(?:->scale_filter|->direct_scanout)\s*=(?!=)")
+        self.assertEqual(2,c.count("in->buffer->filter_mode = "))
+        part=c[c.index("static void scaling_revoke_lease"):c.index("void odin_scaling_revoke")]
+        self.assertLess(part.index("stop_filter(in)"),part.index("in->buffer = NULL"))
+        part=c[c.index("static void set_limit("):c.index("static void release(")]
+        self.assertLess(part.index("stop_filter(in)"),part.index("wlr_xdg_toplevel_set_size(top, logical_w, logical_h)"))
+
     def test_packaging(self):
         y=(ROOT/".github/workflows/odin3-rotation.yml").read_text(encoding="utf8")
         self.assertLess(y.index('input-apply.log'),y.index('scaling-apply.log'))

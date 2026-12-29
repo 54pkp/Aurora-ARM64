@@ -772,7 +772,7 @@ diff --git a/sway/tree/output.c b/sway/tree/output.c
 diff --git a/sway/desktop/output.c b/sway/desktop/output.c
 --- a/sway/desktop/output.c
 +++ b/sway/desktop/output.c
-@@ -353,7 +353,8 @@
+@@ -356,7 +356,8 @@
  		return 0;
  	}
  
@@ -782,7 +782,7 @@ diff --git a/sway/desktop/output.c b/sway/desktop/output.c
  		pending.tearing_page_flip = true;
  
  		if (!wlr_output_test_state(output->wlr_output, &pending)) {
-@@ -368,10 +369,19 @@
+@@ -371,10 +372,19 @@
  		live_output_now() : 0;
  	output->live_submit_seq = output->wlr_output->commit_seq + 1;
  	output->live_submit_buffer = pending.buffer;
@@ -802,7 +802,7 @@ diff --git a/sway/desktop/output.c b/sway/desktop/output.c
  		// Sway and the private wlroots are pinned together. Only classify
  		// successful commits from this exact scene repaint.
  		odin_queue(&output->odin, output->wlr_output->commit_seq,
-@@ -506,6 +516,7 @@
+@@ -509,6 +519,7 @@
  }
  
  static void begin_destroy(struct sway_output *output) {
@@ -810,7 +810,7 @@ diff --git a/sway/desktop/output.c b/sway/desktop/output.c
  
  	wl_list_remove(&output->layout_destroy.link);
  	wl_list_remove(&output->destroy.link);
-@@ -561,6 +572,7 @@
+@@ -564,6 +575,7 @@
  			physical && (output_event->flags & flags) == flags,
  			(output_event->flags & WLR_OUTPUT_PRESENT_ZERO_COPY) != 0);
  	}

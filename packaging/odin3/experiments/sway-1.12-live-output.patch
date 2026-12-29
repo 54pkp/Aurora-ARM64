@@ -100,7 +100,7 @@
  static int output_repaint_timer_handler(void *data) {
  	struct sway_output *output = data;
  
-@@ -308,6 +363,11 @@
+@@ -311,6 +366,11 @@
  		}
  	}
  
@@ -112,7 +112,7 @@
  	if (!wlr_output_commit_state(output->wlr_output, &pending)) {
  		odin_scaling_commit(output, false);
  		sway_log(SWAY_ERROR, "Page-flip failed on output %s", output->wlr_output->name);
-@@ -318,6 +378,8 @@
+@@ -321,6 +381,8 @@
  			scene_output->WLR_PRIVATE.prev_scanout);
  		odin_scaling_commit(output, true);
  	}
@@ -121,7 +121,7 @@
  	wlr_output_state_finish(&pending);
  	return 0;
  }
-@@ -448,6 +510,8 @@
+@@ -451,6 +513,8 @@
  	wl_list_remove(&output->layout_destroy.link);
  	wl_list_remove(&output->destroy.link);
  	wl_list_remove(&output->present.link);
@@ -130,7 +130,7 @@
  	wl_list_remove(&output->frame.link);
  	wl_list_remove(&output->request_state.link);
  
-@@ -490,6 +554,13 @@
+@@ -493,6 +557,13 @@
  	physical = wlr_output_is_drm(output->wlr_output);
  #endif
  	const uint32_t flags = WLR_OUTPUT_PRESENT_HW_CLOCK | WLR_OUTPUT_PRESENT_HW_COMPLETION;
@@ -144,7 +144,7 @@
  	odin_complete(&output->odin, output_event->commit_seq,
  		(uint64_t)output_event->when.tv_sec * 1000000000ull + output_event->when.tv_nsec,
  		output->enabled && output_event->presented,
-@@ -610,6 +681,8 @@
+@@ -613,6 +684,8 @@
  	output->destroy.notify = handle_destroy;
  	wl_signal_add(&wlr_output->events.present, &output->present);
  	output->present.notify = handle_present;
