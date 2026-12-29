@@ -1530,7 +1530,7 @@ fn w50_system_language_picker_reveals_the_checked_long_name_and_back_keeps_the_r
 fn w51_audio_route_selector_uses_real_width_with_separate_caret_and_focus_readout() {
     let ctx=egui::Context::default();
     ui::install_fonts(&ctx);
-    let screen=Rect::from_min_size(Pos2::ZERO,vec2(960.0,540.0));
+    let screen=Rect::from_min_size(egui::Pos2::ZERO,vec2(960.0,540.0));
     for s in [1.0,1.25,1.5] {
         let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
             assert!(audio_route_selector_key(AUDIO,"audio-output-device"));
