@@ -5748,6 +5748,19 @@ pub(crate) fn set_game_recording_policy(app: &mut SteamApp, expected_owner: u64,
     // render, focus, startup, or observation.
     let path = game_recording_policy_path(expected_owner)?;
     if next != expected && app.state.playing == Some(app_id) {
+        // Use the same manager preflight as the global mode dropdown before
+        // the original hard revocation. A changed per-game preference can
+        // revoke even when its effective non-Off mode equals the old mode.
+        let launch = recording_identity(app).filter(|&launch|
+            app.recording_ui.matches_session(launch.0, app.state.launch_epoch, Some(launch)));
+        if next != GameRecordingPolicy::Disabled && let Some(launch) = launch {
+            let manager = RecordingManager::global().lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let global = manager.config().mode;
+            // An actual retained source is stronger than a possibly old
+            // preference. A stale Disabled value cannot bypass its preflight.
+            manager.preflight_non_off_mode_change(global, next.resolve(global), Some(launch))?;
+        }
         // Stop first even if the preference subsequently fails to persist.
         // A changed preference never continues/starts the old permission.
         revoke_capture_for_mode_change(app);
