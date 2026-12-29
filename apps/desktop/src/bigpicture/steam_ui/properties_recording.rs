@@ -3,6 +3,7 @@
                 RecordingPropertyInput, RecordingPropertyRow as Row, RecordingPropertyRows as Rows,
                 recording_property_presentation_scope, recording_property_presentation_is_current,
                 recording_property_stack, recording_property_info_layout, recording_property_exit_focus,
+                recording_replay_instruction,
                 recording_property_action_layout, recording_property_review_visible, RecordingPropertyActionLayout,
             };
             use super::super::settings::property_input::{
@@ -683,11 +684,11 @@
                     Some(RecentRecordingState::Saved{duration_ms})=>Some((t!("Clip saved"),format!("{duration_ms} ms"))),
                     Some(RecentRecordingState::Failed { reason }) =>
                         Some((t!("Recording save not confirmed"), reason.message().to_owned())),
-                    None if mode == RecordingMode::Background && active => Some((t!("Save recent clip"),
-                        t!("Return to the game and press Guide + Select to save a clip.").to_owned())),
                     _=>None,
                 };
-                if let Some((label,value))=recent{
+                let instruction = recording_replay_instruction(ctl.app_id, mode, state, ctl.recent.as_ref())
+                    .map(|(label, value)| (label, value.to_owned()));
+                for (label,value) in recent.into_iter().chain(instruction) {
                     if odin_body {
                         y = paint_recording_info(ui, y, label, &value);
                     } else {
