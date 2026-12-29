@@ -57,7 +57,7 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use voice::ring::Ringer;
 use voice::{Description, Engine, EngineConfig, Link};
-use voice::engine::{InputCaptureContext, InputCaptureProof, TalkingGeneration};
+use voice::engine::{InputCaptureContext, InputCaptureProof, MemberMixReadback, ReceiveMember, TalkingGeneration};
 
 const RING_TIMEOUT: Duration = Duration::from_secs(300);
 const SETUP_TIMEOUT: Duration = Duration::from_secs(25);
@@ -235,6 +235,7 @@ enum Msg {
     // A wake, not a historical endpoint or a Settings acknowledgement.
     OutputRouteChanged(VoiceCallScope, u64),
     ProcessingReadback(ProcessingStamp, Option<voice::engine::InputProcessingReadback>),
+    MemberReadback(VoiceSettingsTicket, u64, bool),
     // Room RPCs outlive the local call; only their originating scope may
     // settle the room fence, never the currently displayed call.
     FriendOpened(VoiceCallScope, FriendOpen, FriendResult),
@@ -989,6 +990,14 @@ impl RoomVisits {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ProcessingStamp { call: VoiceCallScope, setup: u64, capture: u64, serial: u64 }
 
+struct MemberEditRequest {
+    ticket: VoiceSettingsTicket,
+    setup: u64,
+    before: ReceiveMember,
+    change: VoiceSettingsChange,
+    proof: MemberMixReadback,
+}
+
 struct ProcessingRequest {
     stamp: ProcessingStamp,
     expected: voice::InputProcessingConfig,
@@ -1487,6 +1496,8 @@ struct Runner {
     processing_seq: u64,
     processing_request: Option<ProcessingRequest>,
     processing_proof: Option<(ProcessingStamp, voice::engine::InputProcessingReadback)>,
+    member_request: Option<MemberEditRequest>,
+    member_proof: Option<(VoiceSettingsTicket, u64, ReceiveMember, MemberMixReadback)>,
     tx: mpsc::UnboundedSender<Msg>,
     sink: Sink,
     groups: Option<ActiveGroups>,
@@ -1525,6 +1536,7 @@ impl Runner {
             capture_proof: None,
             engine_setup: 0,
             processing_seq: 0, processing_request: None, processing_proof: None,
+            member_request: None, member_proof: None,
             groups: None,
             room_lease: None,
             room_wire: RoomWire::default(),
@@ -1997,6 +2009,128 @@ impl Runner {
             ));
         }
         Ok(())
+    }
+
+    // Registration can be revoked before its queued notice. Use the existing
+    // room -> registered worker -> output -> receive lock order. No device I/O,
+    // network operation, wait for acknowledgement or persistence under a guard.
+    fn with_member_engine<R>(&self, call: VoiceCallScope, setup: u64, accept: impl FnOnce(&Engine) -> R) -> Option<R> {
+        let (owner, engine) = self.engine.as_ref()?;
+        if *owner != call || self.engine_setup != setup { return None; }
+        let apply = || {
+            let slot = self.capture.current.lock().unwrap();
+            if self.epoch.load(Ordering::Acquire) != call.session.epoch ||
+                !slot.as_ref().is_some_and(|(registered, weak)|
+                    *registered == call && weak.ptr_eq(&Arc::downgrade(engine))) { return None; }
+            Some(accept(engine))
+        };
+        if let CallTarget::Room { group, room } = call.target {
+            let mut result = None;
+            if self.room_lease.is_some_and(|(g, r, lease)| g == group && r == room
+                && self.groups.as_ref().is_some_and(|registry|
+                    registry.with_voice_lease(g, r, lease, || { result = apply(); }))) { result }
+            else { None }
+        } else { apply() }
+    }
+
+    fn member_origin(&self, machine: &Machine, ticket: VoiceSettingsTicket, setup: u64, member: ReceiveMember) -> bool {
+        ticket.call.is_some_and(|call| self.owns_engine_event(machine, call, setup)
+            && machine.settings.readback.session == Some(ticket.session)
+            && machine.participant_stream(call, member.who, member.revision) == Some(member.ssrc)
+            && !machine.deaf() && machine.settings.output_volume > 0.0
+            && !self.edits.devices.contains_key(&SettingsField::Output)
+            && self.conn.as_ref().is_some_and(|conn| voice_transport_live(conn, ticket.session)))
+    }
+
+    fn begin_member(&mut self, machine: &mut Machine, ticket: VoiceSettingsTicket, change: VoiceSettingsChange) {
+        use VoiceSettingsChange::*;
+        use VoiceSettingsOutcome::*;
+        let (who, revision) = match &change {
+            PersonGain { who, stream_revision, .. } | PersonMute { who, stream_revision, .. } =>
+                (*who, *stream_revision),
+            _ => return,
+        };
+        let Some(call) = ticket.call else { self.settings_receipt(machine, ticket, change, Stale); return; };
+        let Some(before) = machine.receive_members().into_iter().find(|m| m.who == who && m.revision == revision)
+            else { self.settings_receipt(machine, ticket, change, Stale); return; };
+        let setup = self.engine_setup;
+        if self.member_request.is_some() || !self.member_origin(machine, ticket, setup, before) {
+            self.settings_receipt(machine, ticket, change, Unavailable);
+            return;
+        }
+        let mut after = before;
+        match &change {
+            PersonGain { gain, .. } if gain.is_finite() && (0.0..=4.0).contains(gain) => {
+                // Use the original model's near-unity canonicalization for the
+                // worker and the preference. Do not publish or save this draft.
+                let mut draft = VoiceSettings::default();
+                draft.set_volume(who, *gain);
+                after.gain = draft.volume_of(who);
+            }
+            PersonMute { muted, .. } => after.muted = *muted,
+            _ => { self.settings_receipt(machine, ticket, change, Invalid); return; }
+        }
+        let tx = self.tx.clone();
+        let proof = self.with_member_engine(call, setup, |engine|
+            engine.change_member_tracked(Self::pad_call(call), before, after, move |verified| {
+                let _ = tx.send(Msg::MemberReadback(ticket, setup, verified));
+            })).flatten();
+        let Some(proof) = proof else { self.settings_receipt(machine, ticket, change, Unavailable); return; };
+        self.member_request = Some(MemberEditRequest { ticket, setup, before, change, proof });
+        let timer = self.tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let _ = timer.send(Msg::MemberReadback(ticket, setup, false));
+        });
+    }
+
+    fn settle_member(&mut self, machine: &mut Machine, ticket: VoiceSettingsTicket, setup: u64, verified: bool) {
+        if !self.member_request.as_ref().is_some_and(|r| r.ticket == ticket && r.setup == setup) { return; }
+        let r = self.member_request.take().unwrap();
+        let current = self.member_origin(machine, ticket, setup, r.before);
+        let accepted = verified && current && machine.settings.readback.revision < u64::MAX
+            && ticket.call.is_some_and(|call|
+            self.with_member_engine(call, setup, |e| r.proof.with_current(e, || {
+                match &r.change {
+                    VoiceSettingsChange::PersonGain { who, gain, .. } => machine.settings.set_volume(*who, *gain),
+                    VoiceSettingsChange::PersonMute { who, muted, .. } =>
+                        if *muted { machine.settings.people_muted.insert(*who); }
+                        else { machine.settings.people_muted.remove(who); },
+                    _ => unreachable!(),
+                }
+            })).flatten().is_some());
+        if !accepted {
+            r.proof.withdraw();
+            self.settings_receipt(machine, ticket, r.change, if current { VoiceSettingsOutcome::Unavailable }
+                else { VoiceSettingsOutcome::Stale });
+            return;
+        }
+        self.member_proof = Some((ticket, setup, r.before, r.proof));
+        self.accept_settings_field(machine, ticket, r.change, VoiceSettingsOutcome::Applied, Vec::new());
+    }
+
+    fn refresh_member_receipt(&mut self, machine: &mut Machine) -> bool {
+        if let Some(r) = &self.member_request {
+            let (ticket, setup) = (r.ticket, r.setup);
+            if !self.member_origin(machine, ticket, setup, r.before) ||
+                !ticket.call.is_some_and(|call| self.with_member_engine(call, setup,
+                    |e| r.proof.with_current(e, || ())).flatten().is_some()) {
+                self.settle_member(machine, ticket, setup, false);
+            }
+        }
+        let Some((ticket, setup, member, proof)) = &self.member_proof else { return false; };
+        if machine.settings.readback.receipt.as_ref().is_none_or(|r|
+            r.ticket != *ticket || r.outcome != VoiceSettingsOutcome::Applied) {
+            self.member_proof = None;
+            return false;
+        }
+        if self.member_origin(machine, *ticket, *setup, *member) && ticket.call.is_some_and(|call|
+            self.with_member_engine(call, *setup, |e| proof.with_current(e, || ())).flatten().is_some()) {
+            return false;
+        }
+        self.member_proof = None;
+        if let Some(r) = machine.settings.readback.receipt.as_mut() { r.outcome = VoiceSettingsOutcome::Stale; }
+        true
     }
 
     fn queue_processing(tx: &mpsc::UnboundedSender<Msg>, engine: &Engine, stamp: ProcessingStamp,
@@ -2528,6 +2662,7 @@ impl Runner {
         // Activation may precede Joined/Reported. Recheck on that transition,
         // on MediaBack and on route wakes using only live in-memory ownership.
         let output_changed = self.refresh_output_route(machine);
+        let member_changed = self.refresh_member_receipt(machine);
         if let Some(stamp) = self.processing_request.as_ref().map(|req| req.stamp)
             && !self.processing_origin(machine, stamp) {
             self.settle_processing(machine, stamp, None);
@@ -2578,7 +2713,7 @@ impl Runner {
                 route_changed = true;
             }
         }
-        if machine.settings.readback.capture != capture || route_changed || output_changed || processing_changed {
+        if machine.settings.readback.capture != capture || route_changed || output_changed || processing_changed || member_changed {
             machine.settings.readback.capture = capture;
             if machine.settings.readback.session.is_some() {
                 voice_event(&self.sink, VoiceEvent::Settings(machine.settings.clone()));
@@ -2669,6 +2804,13 @@ impl Runner {
             if device.receipt.as_ref().is_none_or(|old| old.ticket.request <= receipt.ticket.request) {
                 device.receipt = Some(receipt.clone());
             }
+        }
+        // A worker reply may arrive after a later settings operation. It can
+        // settle its own field but cannot replace the newer visible receipt.
+        if matches!(&receipt.change, VoiceSettingsChange::PersonGain { .. } | VoiceSettingsChange::PersonMute { .. })
+            && readback.receipt.as_ref().is_some_and(|newer|
+                newer.ticket.session == receipt.ticket.session && newer.ticket.request > receipt.ticket.request) {
+            return;
         }
         readback.receipt = Some(receipt);
     }
@@ -2830,26 +2972,9 @@ impl Runner {
                 machine.settings.push_to_talk_key = key.clone();
                 actions.push(Action::PushToTalk(enabled.then_some(key)));
             }
-            PersonGain { who, stream_revision, gain } => {
-                if ticket.call.and_then(|call| machine.participant_stream(call, *who, *stream_revision)).is_none() {
-                    self.settings_receipt(machine, ticket, change, Stale);
-                    return;
-                }
-                if !gain.is_finite() || !(0.0..=4.0).contains(gain) {
-                    self.settings_receipt(machine, ticket, change, Invalid);
-                    return;
-                }
-                machine.settings.set_volume(*who, *gain);
-                actions.push(Action::RefreshReceive);
-            }
-            PersonMute { who, stream_revision, muted } => {
-                if ticket.call.and_then(|call| machine.participant_stream(call, *who, *stream_revision)).is_none() {
-                    self.settings_receipt(machine, ticket, change, Stale);
-                    return;
-                }
-                if *muted { machine.settings.people_muted.insert(*who); }
-                else { machine.settings.people_muted.remove(who); }
-                actions.push(Action::RefreshReceive);
+            PersonGain { .. } | PersonMute { .. } => {
+                self.begin_member(machine, ticket, change);
+                return;
             }
         }
         let outcome = if ticket.call.is_none() { Preference } else { Applied };
@@ -3474,6 +3599,10 @@ async fn run(
                 runner.end_unauthorized_room(&mut machine);
                 runner.notice(&mut machine, scope, notice);
             }
+            Msg::MemberReadback(ticket, setup, verified) => {
+                runner.end_unauthorized_room(&mut machine);
+                runner.settle_member(&mut machine, ticket, setup, verified);
+            }
             Msg::ProcessingReadback(stamp, proof) => {
                 runner.end_unauthorized_room(&mut machine);
                 runner.settle_processing(&mut machine, stamp, proof);
@@ -3747,6 +3876,52 @@ mod tests {
         let runner = Runner::new(tx, sink, Arc::new(AtomicU64::new(epoch)),
             Arc::new(CaptureControl::default()));
         (runner, rx, seen)
+    }
+
+    #[test]
+    fn w52_delayed_member_receipt_does_not_replace_a_later_setting() {
+        let session = VoiceSessionScope { account: 1, epoch: 2 };
+        let (mut machine, call) = w52_synthetic_voice_room(session);
+        let newer = VoiceSettingsTicket { session, call: Some(call), request: 12, revision: 3 };
+        let mut receipt = VoiceSettingsReceipt { ticket: newer, change: VoiceSettingsChange::OutputGain(0.0),
+            outcome: VoiceSettingsOutcome::Applied };
+        Runner::remember_settings_receipt(&mut machine, receipt.clone());
+        receipt.ticket.request -= 1;
+        receipt.change = VoiceSettingsChange::PersonMute { who: 12, stream_revision: 2, muted: true };
+        Runner::remember_settings_receipt(&mut machine, receipt);
+        assert_eq!(machine.settings.readback.receipt.unwrap().ticket, newer);
+    }
+
+    #[test]
+    fn w52_member_roster_without_worker_never_publishes_or_saves_a_live_preference() {
+        let session = VoiceSessionScope { account: 1, epoch: 2 };
+        let (mut runner, _rx, _seen) = offline_friend_runner(session.epoch);
+        let (mut machine, call) = w52_synthetic_voice_room(session);
+        machine.settings.readback.session = Some(session);
+        machine.handle_call(call, Input::Notice(Notice::Remote {
+            kind: "answer".into(), version: 1, streams: vec![(500, 2), (501, 3)],
+        }));
+        let members = machine.receive_members();
+        let m = *members.iter().find(|m| m.ssrc == 500).unwrap();
+        let other = members.iter().find(|m| m.ssrc == 501).unwrap().who;
+        let baseline = machine.settings.readback.revision;
+        for (request, change) in [
+            (1, VoiceSettingsChange::PersonGain { who: m.who, stream_revision: m.revision, gain: 0.25 }),
+            (2, VoiceSettingsChange::PersonMute { who: m.who, stream_revision: m.revision, muted: true }),
+        ] {
+            let ticket = VoiceSettingsTicket { session, call: Some(call), request, revision: baseline };
+            runner.edit_settings(&mut machine, session, ticket, change);
+            let receipt = machine.settings.readback.receipt.as_ref().unwrap();
+            assert_eq!((receipt.ticket, &receipt.outcome), (ticket, &VoiceSettingsOutcome::Unavailable));
+            runner.settle_member(&mut machine, ticket, 999, true);
+            assert_eq!(machine.settings.readback.revision, baseline);
+            assert_eq!(machine.settings.volume_of(m.who), m.gain);
+            assert_eq!(machine.settings.muted_for_me(m.who), m.muted);
+            assert_eq!(machine.settings.volume_of(other), 1.0);
+            assert!(!machine.settings.muted_for_me(other));
+            assert!(runner.member_request.is_none() && runner.member_proof.is_none());
+            assert!(runner.settings_saves.dirty.is_none());
+        }
     }
 
     #[test]

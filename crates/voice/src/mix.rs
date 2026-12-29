@@ -24,6 +24,7 @@
 use crate::codec::{Decoder, FRAME, MAX_DECODED, MAX_PACKET_BYTES};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
+use std::sync::{Arc, Weak};
 
 const PREBUFFER: usize = 2;
 const MAX_QUEUE: usize = 15;
@@ -296,6 +297,9 @@ impl Speaker {
 pub struct Mixer {
     speakers: HashMap<u32, Speaker>,
     gains: HashMap<u32, f32>,
+    // Only tracked edits on an admitted stream allocate a witness. Mixer cuts
+    // retire the original witness even if identical values reappear later.
+    control_leases: HashMap<u32, Arc<()>>,
     muted: HashSet<u32>,
     master: f32,
     applied_master: f32,
@@ -346,12 +350,30 @@ impl Mixer {
     }
     pub fn set_gain(&mut self, ssrc: u32, gain: f32) {
         let g = sane_gain(gain);
+        if self.gains.get(&ssrc) != Some(&g) { self.control_leases.remove(&ssrc); }
         if self.gains.contains_key(&ssrc) || self.gains.len() < MAX_SPEAKERS {
             self.gains.insert(ssrc, g);
         }
         if let Some(s) = self.speakers.get_mut(&ssrc) {
             s.set_gain(g);
         }
+    }
+    /// Installed per-stream controls consumed by pull, not a desired roster.
+    /// A member that has not spoken yet still owns its configured gain; once
+    /// present, its Speaker must agree with the first-packet setting.
+    pub(crate) fn member_controls(&self, ssrc: u32) -> Option<(f32, bool)> {
+        let gain = *self.gains.get(&ssrc)?;
+        self.speakers.get(&ssrc).is_none_or(|speaker| speaker.gain == gain)
+            .then_some((gain, self.muted.contains(&ssrc)))
+    }
+    pub(crate) fn bind_member_controls(&mut self, ssrc: u32) -> Weak<()> {
+        let token = Arc::new(());
+        let lease = Arc::downgrade(&token);
+        self.control_leases.insert(ssrc, token);
+        lease
+    }
+    pub(crate) fn owns_member_controls(&self, ssrc: u32, lease: &Weak<()>) -> Option<bool> {
+        self.control_leases.get(&ssrc).map(|held| lease.ptr_eq(&Arc::downgrade(held)))
     }
     pub fn set_muted(&mut self, ssrc: u32, muted: bool) {
         let changed = if !muted {
@@ -362,6 +384,7 @@ impl Mixer {
             false
         };
         if changed {
+            self.control_leases.remove(&ssrc);
             if let Some(s) = self.speakers.get_mut(&ssrc) {
                 s.clear_pending_audio();
             }
@@ -369,6 +392,7 @@ impl Mixer {
     }
     /// A recovered transport must not play queued samples from before loss.
     pub fn clear_received_audio(&mut self) {
+        self.control_leases.clear();
         for speaker in self.speakers.values_mut() { speaker.clear_pending_audio(); }
     }
     pub(crate) fn silenced(&self) -> bool {
@@ -393,6 +417,7 @@ impl Mixer {
     pub fn retain(&mut self, ssrcs: &[u32]) {
         self.speakers.retain(|id, _| ssrcs.contains(id));
         self.gains.retain(|id, _| ssrcs.contains(id));
+        self.control_leases.retain(|id, _| ssrcs.contains(id));
         self.muted.retain(|id| ssrcs.contains(id));
     }
     /// Exact playback frame; incompatible backend shape is silent without advancing.

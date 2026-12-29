@@ -219,6 +219,7 @@ type ProcessingReply = Box<dyn FnOnce(InputProcessingReadback) + Send>;
 enum Control {
     InputGain(f32),
     InputProcessing(InputProcessingConfig, Option<ProcessingReply>),
+    VerifyMember(MemberMixReadback, Box<dyn FnOnce(bool) + Send>),
     Input { request: Option<u64>, device: Option<String> },
     Output(OutputRequest),
     Barrier(ControlSender<()>),
@@ -240,6 +241,61 @@ impl ReceiveMember {
     }
 }
 
+/// A receipt belongs to an exact output activation, worker and member mix
+/// incarnation. An unrelated participant's control is not part of its proof.
+#[derive(Clone)]
+pub struct MemberMixReadback {
+    owner: std::sync::Weak<Shared>,
+    call: ptt::PadCall,
+    output: u64,
+    lease: std::sync::Weak<()>,
+    before: ReceiveMember,
+    after: ReceiveMember,
+}
+
+impl MemberMixReadback {
+    fn read<R>(&self, shared: &Arc<Shared>, accept: impl FnOnce() -> R) -> Option<R> {
+        if !self.owner.ptr_eq(&Arc::downgrade(shared)) { return None; }
+        let out = shared.output.lock().unwrap_or_else(|p| p.into_inner());
+        let rx = shared.receive.lock().unwrap_or_else(|p| p.into_inner());
+        (member_output(shared, &out, &rx, self.call) == Some(self.output)
+            && rx.mix.owns_member_controls(self.after.ssrc, &self.lease) == Some(true)
+            && rx.has_member_controls(self.after)).then(accept)
+    }
+
+    /// Keep acceptance of the actor's small in-memory field under the same
+    /// fence as the worker's physical output. No external work in the closure.
+    pub fn with_current<R>(&self, engine: &Engine, accept: impl FnOnce() -> R) -> Option<R> {
+        self.read(&engine.shared, accept)
+    }
+
+    /// No queued worker mutation can run after this: the worker only reads.
+    /// Restore just the uncommitted field, only on the original worker and
+    /// member incarnation. Leave a newer roster, master and peers unchanged.
+    pub fn withdraw(&self) {
+        let Some(shared) = self.owner.upgrade() else { return; };
+        shared.revise_receive(|rx| {
+            if shared.retired.load(Ordering::Acquire) || rx.scope != Some(self.call)
+                || rx.mix.owns_member_controls(self.after.ssrc, &self.lease) == Some(false) { return; }
+            let mut members = rx.members.clone();
+            let Some(m) = members.iter_mut().find(|m| m.same_stream(&self.after)) else { return; };
+            if self.before.gain != self.after.gain && m.gain == self.after.gain {
+                m.gain = self.before.gain;
+            }
+            if self.before.muted != self.after.muted && m.muted == self.after.muted {
+                m.muted = self.before.muted;
+            }
+            rx.replace(members);
+        });
+    }
+}
+
+fn member_output(shared: &Shared, out: &OutputGate, rx: &ReceivePolicy, call: ptt::PadCall) -> Option<u64> {
+    if !call.valid() || rx.scope != Some(call) || shared.retired.load(Ordering::Acquire)
+        || !out.media_online || out.stopped || !rx.output_ready || rx.mix.silenced() { return None; }
+    out.active.as_ref().filter(|a| a.retirement.is_live()).map(|a| a.generation)
+}
+
 struct ReceivePolicy {
     scope: Option<ptt::PadCall>,
     version: u64,
@@ -251,20 +307,30 @@ struct ReceivePolicy {
 impl ReceivePolicy {
     // Synchronized with Mixer::push and the actual device pull. A replacement
     // cannot inherit old PCM, decoder state, gain or personal mute by SSRC.
-    fn replace(&mut self, mut next: Vec<ReceiveMember>) {
+    fn has_member_controls(&self, member: ReceiveMember) -> bool {
+        self.members.contains(&member)
+            && self.mix.member_controls(member.ssrc) == Some((member.gain, member.muted))
+    }
+
+    fn replace(&mut self, mut next: Vec<ReceiveMember>) -> bool {
+        let count = next.len();
         next.sort_unstable_by_key(|m| m.ssrc);
+        let mut exact = next.iter().all(|m|
+            m.gain.is_finite() && (0.0..=4.0).contains(&m.gain));
         // Mirror the mixer's 64-entry bound. Never admit a stream whose
         // controls could be silently refused by its bounded maps.
         if next.iter().any(|m| m.ssrc == 0 || m.who == 0 || m.revision == 0)
             || next.windows(2).any(|p| p[0].ssrc == p[1].ssrc) {
             next.clear();
+            exact = false;
         }
         let mut people = std::collections::HashSet::new();
-        if next.iter().any(|m| !people.insert(m.who)) { next.clear(); }
+        if next.iter().any(|m| !people.insert(m.who)) { next.clear(); exact = false; }
         next.truncate(64);
         for m in &mut next { m.gain = finite_gain(m.gain); }
-        if next == self.members { return; }
-        if !self.bump_version() { return; }
+        exact &= next.len() == count;
+        if next == self.members { return exact; }
+        if !self.bump_version() { return false; }
         // Keep the sequence floor of the SAME authenticated stream across
         // mute/zero gain. Mixer::set_muted/set_gain discard queued and decoded
         // audio synchronously. Dropping the Speaker here would also drop its
@@ -278,6 +344,7 @@ impl ReceivePolicy {
             self.mix.set_muted(m.ssrc, m.muted);
         }
         self.members = next;
+        exact
     }
 
     fn bump_version(&mut self) -> bool {
@@ -447,10 +514,14 @@ impl Shared {
     // synchronously invalidates PCM already returned by the old Pull, not
     // just the mixer queue. No backend calls that can open, block or join.
     fn revise_receive<R>(&self, edit: impl FnOnce(&mut ReceivePolicy) -> R) -> R {
+        self.revise_member_output(|_, rx| edit(rx))
+    }
+
+    fn revise_member_output<R>(&self, edit: impl FnOnce(&OutputGate, &mut ReceivePolicy) -> R) -> R {
         let output = self.output.lock().unwrap_or_else(|p| p.into_inner());
         let mut rx = self.receive.lock().unwrap_or_else(|p| p.into_inner());
         let before = rx.version;
-        let result = edit(&mut rx);
+        let result = edit(&output, &mut rx);
         if rx.version != before || before == u64::MAX {
             if let Some(active) = &output.active { active.retirement.discard_pcm(); }
         }
@@ -678,11 +749,36 @@ impl Engine {
             && self.control.send(Control::InputProcessing(config, Some(Box::new(reply)))).is_ok()
     }
 
+    /// Stage one exact field under the speaker-pull fence. The actor keeps
+    /// the preference unchanged until the original worker reads the installed
+    /// mixer controls and the actor rechecks that proof at its own turn.
+    pub fn change_member_tracked(&self, call: ptt::PadCall, before: ReceiveMember, after: ReceiveMember,
+        reply: impl FnOnce(bool) + Send + 'static) -> Option<MemberMixReadback> {
+        if !before.same_stream(&after) || !after.gain.is_finite() || !(0.0..=4.0).contains(&after.gain)
+            || (before.gain != after.gain && before.muted != after.muted) { return None; }
+        let proof = self.shared.revise_member_output(|out, rx| {
+            let output = member_output(&self.shared, out, rx, call)?;
+            if !rx.has_member_controls(before) { return None; }
+            let mut members = rx.members.clone();
+            *members.iter_mut().find(|m| m.same_stream(&before))? = after;
+            if !rx.replace(members) || !rx.has_member_controls(after) { return None; }
+            let lease = rx.mix.bind_member_controls(after.ssrc);
+            Some(MemberMixReadback { owner: Arc::downgrade(&self.shared), call, output, lease, before, after })
+        })?;
+        if self.control.send(Control::VerifyMember(proof.clone(), Box::new(reply))).is_err() {
+            proof.withdraw();
+            return None;
+        }
+        Some(proof)
+    }
+
+    /// True only for a fully installed membership policy, not an audible-output
+    /// receipt. Overflow, ambiguous identity or normalized gain cannot attest
+    /// the original request (even when its surviving subset is unchanged).
     pub fn set_receive_members(&self, call: ptt::PadCall, members: Vec<ReceiveMember>) -> bool {
         self.shared.revise_receive(|rx| {
             if self.shared.retired.load(Ordering::Acquire) || !call.valid() || rx.scope != Some(call) { return false; }
-            rx.replace(members);
-            true
+            rx.replace(members)
         })
     }
     // Compatibility for unscoped engines. Bare SSRCs can never change an
@@ -1357,6 +1453,7 @@ fn run(mut transport: Box<dyn Transport>, config: EngineConfig, backend: Box<dyn
                             installed: Arc::downgrade(installed) });
                     }
                 },
+                Control::VerifyMember(proof, reply) => reply(proof.read(&shared, || ()).is_some()),
                 Control::Input { request, device } => {
                     let result = backend.resolve_input(device.as_deref());
                     if let Ok(route) = &result {
@@ -3021,6 +3118,94 @@ mod tests {
             members: Vec::new(), output_ready: true, mix: Mixer::new(1.0) };
         rx.replace(vec![member]);
         (rx, member)
+    }
+
+    #[test]
+    fn w52_member_ack_binds_playback_worker_and_withdraws_only_one_live_field() {
+        let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        let call = proof_context(1).call;
+        let (e, fake, _) = engine_bound(EngineConfig::default(), Some(call));
+        wait_for(|| e.shared.revise_member_output(|out, rx| member_output(&e.shared, out, rx, call).is_some()));
+        let first = ReceiveMember { who: 11, ssrc: 7, revision: 1, gain: 1.0, muted: false };
+        let other = ReceiveMember { who: 12, ssrc: 8, revision: 2, gain: 0.5, muted: false };
+        assert!(e.set_receive_members(call, vec![first, other]));
+        let down = ReceiveMember { gain: 0.25, ..first };
+        let (tx, rx) = mpsc::channel();
+        let proof = e.change_member_tracked(call, first, down,
+            move |ok| { let _ = tx.send(ok); }).unwrap();
+        assert!(rx.recv_timeout(Duration::from_secs(2)).unwrap());
+        assert_eq!(proof.with_current(&e, || 25), Some(25));
+        let other = ReceiveMember { gain: 0.625, ..other };
+        assert!(e.set_receive_members(call, vec![down, other]));
+        assert_eq!(proof.with_current(&e, || 25), Some(25), "a peer's gain is independent");
+        // A delayed post-install ACK cannot authorize the reducer after
+        // disabling and re-enabling the output, even with the same pins.
+        e.set_deaf(true);
+        e.set_deaf(false);
+        assert!(proof.with_current(&e, || ()).is_none());
+        proof.withdraw();
+        {
+            let mut r = e.shared.receive.lock().unwrap();
+            assert!(r.has_member_controls(first) && r.has_member_controls(other));
+            let mut pcm = [1.0; FRAME];
+            r.mix.pull(&mut pcm);
+            assert_eq!(pcm, [0.0; FRAME]);
+        }
+
+        let mute = ReceiveMember { muted: true, ..first };
+        let (tx, rx) = mpsc::channel();
+        let mute_proof = e.change_member_tracked(call, first, mute,
+            move |ok| { let _ = tx.send(ok); }).unwrap();
+        assert!(rx.recv_timeout(Duration::from_secs(2)).unwrap());
+        assert_eq!(mute_proof.with_current(&e, || true), Some(true));
+        let rebound = ReceiveMember { revision: 3, gain: 0.75, muted: true, ..first };
+        assert!(e.set_receive_members(call, vec![other]));
+        assert!(e.set_receive_members(call, vec![rebound, other]));
+        assert!(mute_proof.with_current(&e, || ()).is_none());
+        mute_proof.withdraw();
+        assert!(e.shared.receive.lock().unwrap().has_member_controls(rebound));
+        assert!(e.shared.receive.lock().unwrap().has_member_controls(other));
+        let rejoined = ptt::PadCall { generation: call.generation + 1, ..call };
+        assert!(e.change_member_tracked(rejoined, rebound, ReceiveMember { muted: false, ..rebound },
+            |_| panic!("stale call acknowledged")).is_none());
+        e.set_output_gain(0.0);
+        assert!(e.change_member_tracked(call, rebound, ReceiveMember { muted: false, ..rebound },
+            |_| panic!("disabled output acknowledged")).is_none());
+        let (replacement, fresh, _) = engine_bound(EngineConfig::default(), Some(rejoined));
+        assert!(mute_proof.with_current(&replacement, || ()).is_none());
+        assert_eq!(fake.opens.load(Ordering::SeqCst) + fresh.opens.load(Ordering::SeqCst), 0);
+        assert_eq!(fake.writes.load(Ordering::SeqCst) + fresh.writes.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn w52_full_member_policy_cannot_ack_an_omitted_or_normalized_stream() {
+        let (mut rx, _) = w40_receive_policy();
+        let members: Vec<_> = (1..=65u32).map(|ssrc| ReceiveMember {
+            who: u64::from(ssrc), revision: 1, ssrc, gain: 0.75, muted: false,
+        }).collect();
+        assert!(!rx.replace(members.clone()));
+        assert_eq!(rx.members.as_slice(), &members[..64]);
+        let installed = rx.version;
+        assert!(!rx.replace(members));
+        assert_eq!(rx.version, installed);
+        assert!(!rx.admits(installed, 65));
+        let mut exact = rx.members.clone();
+        assert!(rx.replace(exact.clone()));
+        exact[0].gain = f32::NAN;
+        assert!(!rx.replace(exact));
+        assert_eq!(rx.members[0].gain, 0.0);
+        assert_eq!(rx.members[1].gain, 0.75);
+        let duplicate = rx.members[1];
+        assert!(!rx.replace(vec![duplicate, duplicate]));
+        assert!(rx.members.is_empty());
+        assert!(!rx.replace(vec![duplicate, duplicate]));
+        assert!(rx.replace(Vec::new()));
+        rx.version = u64::MAX;
+        assert!(!rx.replace(vec![duplicate]));
+        assert!(rx.members.is_empty());
+        let mut silence = [1.0; FRAME];
+        rx.mix.pull(&mut silence);
+        assert_eq!(silence, [0.0; FRAME]);
     }
 
     #[test]
