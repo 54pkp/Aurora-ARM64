@@ -786,13 +786,22 @@ fn local_notification_event_rows_observed(policy: &notif_rules::NotificationPoli
         local_notification_cell(policy, observation, readable, "notif-friend-ingame-while-playing",
             t!("Friend game start notifications while playing"), EventCategory::FriendInGame, Channel::WhilePlaying,
             t!("Steam notifications and Do Not Disturb still apply.")),
+        local_notification_cell(policy, observation, readable, NOTIFICATION_PAIR_KEYS[10][0],
+            &format!("{} · {}", t!("Chat room messages"), t!("Pop-ups")), EventCategory::ChatRoomMessage, Channel::Popup,
+            t!("The pop-up and quiet-mode settings still apply.")),
+        local_notification_cell(policy, observation, readable, NOTIFICATION_PAIR_KEYS[10][1],
+            &format!("{} · {}", t!("Chat room messages"), t!("Play sound")), EventCategory::ChatRoomMessage, Channel::Sound,
+            t!("Play a sound for incoming messages without showing their contents.")),
+        local_notification_cell(policy, observation, readable, NOTIFICATION_PAIR_KEYS[10][2],
+            &format!("{} · {}", t!("Chat room messages"), t!("While playing")), EventCategory::ChatRoomMessage,
+            Channel::WhilePlaying, save_while_playing_note(EventCategory::ChatRoomMessage)),
     ]);
     rows
 }
 
 
 /// Provider-backed event triplets in their exact displayed matrix order.
-pub(super) const NOTIFICATION_PAIR_KEYS: [[&str; 3]; 10] = [
+pub(super) const NOTIFICATION_PAIR_KEYS: [[&str; 3]; 11] = [
     ["notif-achievements", "notif-achievements-sound", "notif-achievements-ingame"],
     ["notif-controller-connected", "notif-controller-connected-sound", "notif-controller-connected-ingame"],
     ["notif-controller-disconnected", "notif-controller-disconnected-sound", "notif-controller-disconnected-ingame"],
@@ -803,6 +812,7 @@ pub(super) const NOTIFICATION_PAIR_KEYS: [[&str; 3]; 10] = [
     ["notif-friend-ingame", "notif-friend-ingame-sound", "notif-friend-ingame-while-playing"],
     ["notif-friend-online", "notif-friend-online-sound", "notif-friend-online-ingame"],
     ["notif-chat-message-toast", "notif-chat-message-sound", "notif-chat-message-ingame"],
+    ["notif-chat-room-toast", "notif-chat-room-sound", "notif-chat-room-ingame"],
 ];
 
 fn event_matrix_title(index: usize) -> &'static str {
@@ -817,6 +827,7 @@ fn event_matrix_title(index: usize) -> &'static str {
         7 => t!("Friend starts a game"),
         8 => t!("Friend online"),
         9 => t!("New chat messages"),
+        10 => t!("Chat room messages"),
         _ => unreachable!("validated event matrix index"),
     }
 }
@@ -874,9 +885,9 @@ pub(super) fn notification_matrix_layout(rows: Vec<Row>, paired: bool) -> (Vec<N
     let combined = start.and_then(|i| rows.get(i + 7)).is_some_and(|row|
         matches!(row, Row::Toggle { key, .. } if key == NOTIFICATION_PAIR_KEYS[3][0]));
     let (friends_heading, events): (usize, &[(usize, usize)]) = if combined {
-        (19, &[(0,1), (1,4), (3,7), (4,10), (5,13), (6,16), (7,26), (8,23), (9,20)])
+        (19, &[(0,1), (1,4), (3,7), (4,10), (5,13), (6,16), (7,26), (8,23), (9,20), (10,29)])
     } else {
-        (22, &[(0,1), (1,4), (2,7), (3,10), (4,13), (5,16), (6,19), (7,29), (8,26), (9,23)])
+        (22, &[(0,1), (1,4), (2,7), (3,10), (4,13), (5,16), (6,19), (7,29), (8,26), (9,23), (10,32)])
     };
     let block_len = 2 + events.len() * 3;
     let valid = paired && start.is_some_and(|start| {
@@ -1058,7 +1069,7 @@ fn persisted_notif_rows(
 
 // These are real locally editable categories, not account delivery targets
 // or per-game profiles. Keep option identity independent of translated text.
-const NOTIFICATION_PREVIEW_EVENTS: [(EventCategory, &str, fn() -> &'static str); 8] = [
+const NOTIFICATION_PREVIEW_EVENTS: [(EventCategory, &str, fn() -> &'static str); 9] = [
     (EventCategory::AchievementUnlocked, "achievement", || t!("Achievement unlocked")),
     (EventCategory::ControllerLowBattery, "controller-low-battery", || t!("Controller battery low")),
     (EventCategory::DownloadComplete, "download", || t!("Download complete")),
@@ -1067,6 +1078,7 @@ const NOTIFICATION_PREVIEW_EVENTS: [(EventCategory, &str, fn() -> &'static str);
     (EventCategory::ChatMessage, "chat", || t!("Direct chat messages")),
     (EventCategory::FriendOnline, "friend-online", || t!("Friend online")),
     (EventCategory::FriendInGame, "friend-ingame", || t!("Friend game start")),
+    (EventCategory::ChatRoomMessage, "chat-room", || t!("Chat room messages")),
 ];
 
 #[cfg(test)]
@@ -1099,6 +1111,7 @@ fn notification_preview_channels_for(
             flags.toast_messages && !flags.do_not_disturb && local_popup,
             flags.toast_messages && popup.steam && local_sound,
         ),
+        EventCategory::ChatRoomMessage => popup.room_notification_channels(),
         _ => (popup.steam && local_popup, popup.steam && local_sound),
     }
 }
@@ -1212,7 +1225,7 @@ fn notification_preview_rows(
             value: notification_rule_preview(policy, category, flags, in_game).into(),
         });
     }
-    if category == EventCategory::ChatMessage {
+    if matches!(category, EventCategory::ChatMessage | EventCategory::ChatRoomMessage) {
         rows.push(Row::Info {
             label: t!("Chat previews").into(),
             value: match policy {
@@ -2149,6 +2162,76 @@ mod notif_persist_tests {
     }
 
 
+
+    #[test]
+    fn w52_room_controls_project_two_stable_columns_and_the_same_narrow_actions() {
+        use crate::bigpicture::{focus::Dir, steam_ui::settings_paint::notification_matrix_geometry};
+        use EventCategory::{ChatMessage, ChatRoomMessage};
+        let mut policy = notif_rules::NotificationPolicy::default();
+        assert!(policy.toggle_cell(ChatMessage, Channel::Popup));
+        assert!(policy.toggle_cell(ChatRoomMessage, Channel::Sound));
+        let original = policy.clone();
+        let room_ids = NOTIFICATION_PAIR_KEYS[10];
+        let dm_ids = NOTIFICATION_PAIR_KEYS[9];
+        let paint_id = |key| egui::Id::unique(("bp-set-row", super::super::NOTIFICATIONS, key));
+
+        for scale in [1.0, 1.25, 1.42, 1.5] {
+            let rect = |width| egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 80.0 * scale));
+            let wide = notification_matrix_geometry(rect(900.0), scale).unwrap();
+            assert!(wide.label.right() <= wide.cells[0].left());
+            assert!(wide.cells[0].right() <= wide.cells[1].left());
+            let (rows, paired) = notification_matrix_layout(local_notification_event_rows(&policy), true);
+            assert!(paired);
+            let cells: Vec<_> = rows.iter().filter_map(|row| match row {
+                NotificationLayoutRow::Pair { popup, sound, .. } if [dm_ids[0], room_ids[0]].contains(&popup.key.as_str()) =>
+                    Some(((popup.key.as_str(), popup.on), (sound.key.as_str(), sound.on))),
+                _ => None,
+            }).collect();
+            assert_eq!(cells, [((dm_ids[0], false), (dm_ids[1], true)),
+                ((room_ids[0], true), (room_ids[1], true))]);
+            let rendered = [paint_id(dm_ids[0]), paint_id(dm_ids[1]), paint_id(room_ids[0]), paint_id(room_ids[1])];
+            use super::super::notification_matrix_neighbour as next;
+            assert_eq!(next(rendered[0], Dir::Down, &rendered), Some(rendered[2]));
+            assert_eq!(next(rendered[2], Dir::Right, &rendered), Some(rendered[3]));
+            assert_eq!(next(rendered[3], Dir::Up, &rendered), Some(rendered[1]));
+            assert!(next(rendered[0], Dir::Down, &rendered[..2]).is_none());
+            let narrow = notification_matrix_geometry(rect(90.0), scale).is_some();
+            assert!(!narrow);
+            let (rows, paired) = notification_matrix_layout(local_notification_event_rows(&policy), narrow);
+            assert!(!paired);
+            for key in room_ids {
+                assert!(rows.iter().any(|row| matches!(row,
+                    NotificationLayoutRow::Ordinary(Row::Toggle { key: actual, on: true, enabled: true, .. })
+                    if actual == key)));
+            }
+        }
+        assert_eq!(policy, original);
+        policy.play_popup_sounds = false;
+        let (rows, _) = notification_matrix_layout(local_notification_event_rows(&policy), true);
+        assert!(rows.iter().any(|row| matches!(row, NotificationLayoutRow::Pair { popup, sound, .. }
+            if popup.key == room_ids[0] && popup.on && popup.enabled
+                && sound.key == room_ids[1] && sound.on && !sound.enabled)));
+    }
+
+    #[test]
+    fn w52_room_preview_uses_real_shared_gates_without_borrowing_dm_values() {
+        use EventCategory::{ChatMessage, ChatRoomMessage};
+        let mut policy = notif_rules::NotificationPolicy::default();
+        let flags = AppFlags { toast_notifications: true, toast_messages: true, ..Default::default() };
+        assert_eq!(notification_preview_channels(&policy, ChatRoomMessage, flags, false), (true, false));
+        assert!(policy.toggle_cell(ChatMessage, Channel::Popup));
+        assert!(policy.toggle_cell(ChatRoomMessage, Channel::Sound));
+        assert_eq!(notification_preview_channels(&policy, ChatMessage, flags, false), (false, true));
+        assert_eq!(notification_preview_channels(&policy, ChatRoomMessage, flags, false), (true, true));
+        assert_eq!(notification_preview_channels(&policy, ChatRoomMessage,
+            AppFlags { toast_notifications: false, ..flags }, false), (true, false));
+        assert_eq!(notification_preview_channels(&policy, ChatRoomMessage,
+            AppFlags { do_not_disturb: true, ..flags }, false), (false, false));
+        assert!(policy.toggle_cell(ChatRoomMessage, Channel::WhilePlaying));
+        assert_eq!(notification_preview_channels(&policy, ChatRoomMessage, flags, true), (false, false));
+        assert_eq!(notification_preview_channels(&policy, ChatMessage, flags, true), (false, true));
+    }
+
     #[test]
     fn w46_notification_matrix_moves_every_real_cell_once_without_rewriting_policy() {
         fn cells(rows: &[Row]) -> std::collections::BTreeMap<String, (bool, bool, String)> {
@@ -2163,7 +2246,7 @@ mod notif_persist_tests {
             assert!(policy.toggle_cell(EventCategory::FriendOnline, Channel::Popup));
             let original = local_notification_event_rows(&policy);
             let expected = cells(&original);
-            assert_eq!(expected.len(),30);
+            assert_eq!(expected.len(), NOTIFICATION_PAIR_KEYS.len() * 3);
             let (projected, paired) = notification_matrix_layout(original,true);
             assert!(paired);
             let mut found = std::collections::BTreeMap::new();
@@ -2263,7 +2346,8 @@ mod notif_persist_tests {
             DownloadPlayingPopupReason::PolicyApplies, true);
         let (layout, paired) = notification_matrix_layout(project(true), true);
         assert!(paired);
-        assert_eq!(layout.iter().filter(|r| matches!(r, NotificationLayoutRow::Pair { .. })).count(), 9);
+        assert_eq!(layout.iter().filter(|r| matches!(r, NotificationLayoutRow::Pair { .. })).count(),
+            NOTIFICATION_PAIR_KEYS.len() - 1);
         let (popup, sound) = layout.iter().find_map(|row| match row {
             NotificationLayoutRow::Pair { popup, sound, .. } if popup.key == NOTIFICATION_PAIR_KEYS[1][0] =>
                 Some((popup, sound)),
@@ -2359,7 +2443,7 @@ mod notif_persist_tests {
             } else { None }
         }).collect::<Vec<_>>();
         let normal = cells(&local_notification_event_rows(&policy));
-        assert_eq!(normal.len(), 30);
+        assert_eq!(normal.len(), NOTIFICATION_PAIR_KEYS.len() * 3);
         for (key, expected) in [
             ("notif-friend-online", true), ("notif-friend-online-sound", false),
             ("notif-friend-online-ingame", true), ("notif-friend-ingame", true),
