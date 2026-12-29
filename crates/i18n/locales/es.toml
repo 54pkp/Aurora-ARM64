@@ -2498,6 +2498,8 @@
 "Automatically fall back to cached offline mode if no network is available." = "Cambiar automáticamente al modo sin conexión en caché si no hay red disponible."
 "A–Z" = "A–Z"
 "Battery" = "Batería"
+"When on battery and idle" = "En reposo con batería"
+"When plugged in and idle" = "En reposo con alimentación externa"
 "Battery {n}%" = "Batería {n} %"
 "Battery {n}% · Charging" = "Batería {n} % · Cargando"
 "Brightness" = "Brillo"

@@ -2149,6 +2149,48 @@ mod row_renderer {
     use super::{host::*, settings_paint::{self, RowColumn}};
     use crate::bigpicture::steam_skin::SpPalette;
 
+    // Keep the normal 36 CSS px band, allowing wrapped accessibility text
+    // to extend it. Its bottom is the origin of the actual focusable row.
+    fn power_heading_band(
+        painter: &egui::Painter, origin: egui::Pos2, width: f32, scale: f32,
+        text_scale: f32, first: bool, title: &str,
+    ) -> Rect {
+        let mut band = settings_paint::section_subheader_rect(origin, width, scale, first);
+        let font = settings_paint::with_text_scale(w::font_medium(16.0 * scale), text_scale);
+        let ink = SpPalette::FIELD_LABEL;
+        let galley = layout_wrapped(painter, title, font, ink, width, usize::MAX);
+        band.max.y = band.bottom().max(band.top() + galley.size().y + 8.0 * scale);
+        let top = band.center().y - 0.5 * (galley.size().y + scale);
+        painter.with_clip_rect(band.intersect(painter.clip_rect()))
+            .galley(pos2(band.left(), top), galley, ink);
+        band
+    }
+
+    #[test]
+    fn w52_power_group_bands_scroll_with_the_first_control_at_all_text_scales() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let unit = 1.42;
+            let long = "Idle timer settings ".repeat(5);
+            for text in [1.0, 1.25, 1.5] {
+                let band = |y, first, width, title: &str| power_heading_band(
+                    ui.painter(), pos2(438.0, y), width, unit, text, first, title,
+                );
+                let first = band(144.84, true, 1430.0, "Battery");
+                assert!((first.top() - 144.84).abs() < 0.01);
+                if text == 1.0 {
+                    assert!((first.bottom() - 195.96).abs() < 0.01);
+                }
+                let idle = band(370.0, false, 220.0, &long);
+                let scrolled = band(253.0, false, 220.0, &long);
+                assert!((idle.top() - 370.0 - 18.0 * unit).abs() < 0.01);
+                assert!(idle.height() > 36.0 * unit);
+                assert!((idle.bottom() - scrolled.bottom() - 117.0).abs() < 0.01);
+            }
+        });
+    }
+
     // Isolate Bluetooth text geometry from the common row renderer. The
     // action/status and measured battery cannot be swallowed by a long
     // device name; the same semantic button still owns every action.
@@ -3137,6 +3179,14 @@ mod row_renderer {
                         row_scale,
                     );
                     y = r.bottom();
+                }
+                // Advance the same cursor that supplies scroll height and
+                // focus bounds. Do not register the heading as an input row.
+                if steam_skin && steam_launcher && section == POWER
+                    && let Some(title) = power::power_group_heading(&row)
+                {
+                    y = power_heading_band(&q, pos2(x, y), width, row_scale, text, index == 0, title)
+                        .bottom();
                 }
                 // Scope headings are paint-only. Within the launcher Display list the
                 // existing row clip and scroll extent also contain their full height.

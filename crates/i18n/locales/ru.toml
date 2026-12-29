@@ -2607,6 +2607,8 @@
 "Automatically fall back to cached offline mode if no network is available." = "Автоматически переходить в автономный режим при отсутствии сети."
 "A–Z" = "А–Я"
 "Battery" = "Батарея"
+"When on battery and idle" = "Во время простоя при питании от батареи"
+"When plugged in and idle" = "Во время простоя при питании от сети"
 "Battery {n}%" = "Батарея {n}%"
 "Battery {n}% · Charging" = "Батарея {n}% · Зарядка"
 "Brightness" = "Яркость"

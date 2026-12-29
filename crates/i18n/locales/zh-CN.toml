@@ -2479,6 +2479,8 @@
 "Automatically fall back to cached offline mode if no network is available." = "网络不可用时自动使用本地缓存进入离线模式。"
 "A–Z" = "A–Z"
 "Battery" = "电池"
+"When on battery and idle" = "使用电池且空闲时"
+"When plugged in and idle" = "接入电源且空闲时"
 "Battery {n}%" = "电量 {n}%"
 "Battery {n}% · Charging" = "电量 {n}% · 充电中"
 "Brightness" = "亮度"
