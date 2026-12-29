@@ -169,6 +169,16 @@ impl LibraryId {
             && self.apps_device.is_some() && self.apps_device == other.apps_device
     }
 
+    /// A capacity domain is a live mount, not a root pathname or the rename
+    /// domain of an individual Btrfs subvolume. Never use this key for writes.
+    pub(crate) fn accounting_mount(&self) -> Option<(String, u64, Option<u64>, PathBuf)> {
+        (self.check_requested_location(&self.root).is_ok()
+            && !self.boot.is_empty() && self.mount != 0
+            && (self.can_restore() || (self.session_only && self.unique_mount.is_none()))
+            && self.apps_device.is_some())
+            .then(|| (self.boot.clone(), self.mount, self.unique_mount, self.mount_point.clone()))
+    }
+
     /// Kernels without unique mount IDs can recycle a legacy mount ID.
     /// Require an explicit selection on restoring persisted jobs in that case.
     pub fn can_restore(&self) -> bool {
@@ -216,6 +226,25 @@ fn rename_budget_and_language_target_require_the_reviewed_volume() {
     #[cfg(unix)]
     assert!(LibraryId { canonical: root.join("home/internal"), mount_point: root.into(), ..id }
         .check_requested_location(&lib).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn w52_accounting_mount_is_not_root_or_rename_domain() {
+    let root = Path::new(if cfg!(windows) { "X:/" } else { "/" }).join("run/media/Card");
+    let first = root.join("A");
+    let second = root.join("B");
+    let a = LibraryId { root: first.clone(), canonical: first, boot: "boot".into(),
+        mount: 20, unique_mount: Some(67), session_only: false, mount_point: root,
+        device: 17, root_inode: 1, apps_inode: 2, apps_device: Some(17) };
+    let b = LibraryId { root: second.clone(), canonical: second,
+        root_inode: 3, apps_inode: 4, apps_device: Some(87), ..a.clone() };
+    assert!(a.accounting_mount().is_some());
+    assert_eq!(a.accounting_mount(), b.accounting_mount());
+    assert!(!a.shares_rename_domain(&b));
+    assert_ne!(a.accounting_mount(), LibraryId { unique_mount: Some(68), ..b.clone() }.accounting_mount());
+    assert_ne!(a.accounting_mount(), LibraryId { boot: "other".into(), ..b.clone() }.accounting_mount());
+    assert_eq!(LibraryId { unique_mount: None, session_only: false, ..b }.accounting_mount(), None);
 }
 
 #[cfg(test)]
@@ -426,6 +455,49 @@ pub enum StorageError {
     SizeOverflow,
     #[error("Insufficient space: need {required} bytes, {available} available")]
     Insufficient { required: u64, available: u64 },
+}
+
+/// A single filesystem-capacity observation. Never infer total capacity from
+/// the sum of file lengths or count one mount's available bytes per library.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct VolumeCapacity {
+    pub total: u64,
+    pub available: u64,
+}
+
+impl VolumeCapacity {
+    pub fn measured(total: u64, available: u64) -> Option<Self> {
+        (total > 0 && available <= total).then_some(Self { total, available })
+    }
+
+    pub fn used(self) -> Option<u64> {
+        Self::measured(self.total, self.available)?;
+        self.total.checked_sub(self.available)
+    }
+
+    pub fn fraction(self, bytes: u64) -> Option<f32> {
+        Self::measured(self.total, self.available)?;
+        (bytes <= self.total).then_some((bytes as f64 / self.total as f64) as f32)
+    }
+
+    pub(crate) fn probe(path: &Path) -> Option<Self> {
+        let stat = fs4::statvfs(path).ok()?;
+        Self::measured(stat.total_space(), stat.available_space())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w52_volume_capacity_is_checked_and_never_borrows_a_file_total() {
+    assert!(VolumeCapacity::measured(0, 0).is_none());
+    assert!(VolumeCapacity::measured(10, 11).is_none());
+    let full = VolumeCapacity::measured(100, 0).unwrap();
+    assert_eq!(full.used(), Some(100));
+    assert_eq!(full.fraction(100), Some(1.0));
+    assert_eq!(full.fraction(101), None);
+    let partial = VolumeCapacity::measured(100, 25).unwrap();
+    assert_eq!(partial.used(), Some(75));
+    assert_eq!(VolumeCapacity { total: 0, available: 0 }.used(), None);
 }
 
 /// Available bytes for the process, not total free bytes (may include

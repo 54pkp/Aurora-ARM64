@@ -5,6 +5,7 @@
 //! `compatdata/*/pfx/dosdevices` links), and never substitutes a parent
 //! filesystem when a library path is unmounted.
 
+use crate::odin_storage::VolumeCapacity;
 use model::{AppId, InstalledGame};
 use serde::{Deserialize, Serialize};
 #[cfg(unix)]
@@ -38,33 +39,87 @@ pub struct LibraryStorageBreakdown {
     /// Local Workshop payloads under steamapps/workshop/content (not staging files).
     #[serde(default)]
     pub workshop_bytes: u64,
-    /// Available bytes on the filesystem backing `<library>`, or `None` if unmounted/unavailable.
+    /// Legacy gate: available bytes only when this library's classification
+    /// is authoritative. Independent volume capacity lives in the batch receipt.
     pub free_space_bytes: Option<u64>,
 }
 
+#[derive(Debug, Clone, Copy, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct VolumeCategoryTotals {
+    /// Unique, completed logical payload bytes. Not a per-file allocated
+    /// extent claim; incompatible sparse/compressed observations are unknown.
+    pub games: u64,
+    pub music: u64,
+    pub shaders: u64,
+    pub compatdata: u64,
+    pub workshop: u64,
+    pub dlc: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct VolumeStorageUsage {
+    pub capacity: Option<VolumeCapacity>,
+    pub categories: Option<VolumeCategoryTotals>,
+}
+
+impl VolumeStorageUsage {
+    /// Physical capacity is independent of file-category completeness.
+    pub fn category_fraction(self, bytes: u64) -> Option<f32> {
+        self.categories?;
+        let capacity = self.capacity?;
+        (bytes <= capacity.used()?).then(|| capacity.fraction(bytes)).flatten()
+    }
+}
+
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct VolumeAccountSnapshot {
+    /// Selected roots that belong to this single live capacity observation.
+    pub roots: Vec<PathBuf>,
+    pub usage: VolumeStorageUsage,
+    /// Alias/read errors mean per-root app attribution is not authoritative.
+    pub app_usage_complete: bool,
+}
+
+#[derive(Debug, Clone, Default, Eq, PartialEq)]
+pub struct StorageAccountingSnapshot {
+    /// Raw scoped library measurements, not additive capacity receipts.
+    pub libraries: Vec<LibraryDetailedStorage>,
+    /// Exactly one volume receipt per proven domain; unavailable roots retain
+    /// their own fallback library row, never inherit a different volume.
+    pub volumes: Vec<VolumeAccountSnapshot>,
+}
+
 impl LibraryStorageBreakdown {
+    /// Checked sum of the raw lower-bound observations, not physical usage.
+    pub fn checked_used_bytes(&self) -> Option<u64> {
+        [self.games_bytes, self.soundtracks_bytes, self.shader_cache_bytes,
+            self.compat_prefixes_bytes, self.workshop_bytes]
+            .into_iter().try_fold(0u64, u64::checked_add)
+    }
+
+    /// Historical accounted-content ratio only. This is not the fraction of
+    /// physical capacity; use VolumeStorageUsage::category_fraction for that.
+    pub fn checked_accounted_fraction(&self, bytes: u64) -> Option<f32> {
+        let total = self.checked_used_bytes()?.checked_add(self.free_space_bytes?)?;
+        (total > 0 && bytes <= total).then_some((bytes as f64 / total as f64) as f32)
+    }
     /// Sum of all accounted Steam content categories in this library.
     pub fn used_bytes(&self) -> u64 {
-        self.games_bytes
-            .saturating_add(self.soundtracks_bytes)
-            .saturating_add(self.shader_cache_bytes)
-            .saturating_add(self.compat_prefixes_bytes)
-            .saturating_add(self.workshop_bytes)
+        // Compatibility lower-bound accessor; callers doing accounting use
+        // the checked volume receipt, never this numeric overflow sentinel.
+        self.checked_used_bytes().unwrap_or(0)
     }
 
     /// Accounted Steam content plus available free space on the library volume.
     pub fn total_accounted_bytes(&self) -> u64 {
-        self.used_bytes().saturating_add(self.free_space_bytes.unwrap_or(0))
+        // Not a capacity probe. Preserve the historical convenience method,
+        // but never fabricate a sum on absent free space or overflow.
+        self.checked_used_bytes().and_then(|n| n.checked_add(self.free_space_bytes?)).unwrap_or(0)
     }
 
     /// Fraction of `total_accounted_bytes()` occupied by `bytes`, in `0.0..=1.0`.
     pub fn category_fraction(&self, bytes: u64) -> f32 {
-        let total = self.total_accounted_bytes();
-        if total == 0 {
-            0.0
-        } else {
-            (bytes as f64 / total as f64).clamp(0.0, 1.0) as f32
-        }
+        self.checked_accounted_fraction(bytes).unwrap_or(0.0)
     }
 }
 
@@ -73,8 +128,7 @@ impl LibraryStorageBreakdown {
 /// Missing category folders count as `0` bytes. Symlinks and Windows reparse
 /// points are never followed, including at `<library>` or `<library>/steamapps`.
 pub fn library_storage_breakdown(library: &Path) -> LibraryStorageBreakdown {
-    read_library_snapshot(library, |apps| measured_breakdown(library, apps, &[], None))
-        .unwrap_or_else(|| LibraryStorageBreakdown { library: library.to_owned(), ..Default::default() })
+    library_detailed_storage(library, &[]).breakdown
 }
 
 type AppDirectorySizes = Vec<(AppId, u64)>;
@@ -91,9 +145,11 @@ fn measured_breakdown(
     apps: &Path,
     installed: &[AppId],
     app_dirs: Option<&mut AuxiliaryAppDirectories>,
+    ledger: &mut AccountingLedger,
+    capacity: Option<VolumeCapacity>,
 ) -> LibraryStorageBreakdown {
     let common = apps.join("common");
-    let (games_bytes, dlc_bytes) = measure_games(&common, installed);
+    let (games_bytes, dlc_bytes) = measure_games(&common, installed, ledger);
     let (shader_dirs, compat_dirs, workshop_dirs) = match app_dirs {
         Some(dirs) => (
             Some(&mut dirs.shader_cache),
@@ -106,33 +162,37 @@ fn measured_breakdown(
         library: library.to_owned(),
         games_bytes,
         dlc_bytes,
-        soundtracks_bytes: dir_size_no_symlinks(&apps.join("music")),
-        shader_cache_bytes: measure_auxiliary_category(&apps.join("shadercache"), shader_dirs),
-        compat_prefixes_bytes: measure_auxiliary_category(&apps.join("compatdata"), compat_dirs),
+        soundtracks_bytes: measure_accounted_files(&apps.join("music"), 1, ledger, |_, _| {}),
+        shader_cache_bytes: measure_auxiliary_category(&apps.join("shadercache"), shader_dirs, 2, ledger),
+        compat_prefixes_bytes: measure_auxiliary_category(&apps.join("compatdata"), compat_dirs, 3, ledger),
         workshop_bytes: {
             let parent = apps.join("workshop");
-            // Checking just the final directory would cross a redirected parent.
+            // Missing workshop and deliberately excluded links are not a
+            // failed observation; unreadable/foreign parents are unknown.
             if is_real_dir(&parent) {
-                measure_auxiliary_category(&parent.join("content"), workshop_dirs)
+                measure_auxiliary_category(&parent.join("content"), workshop_dirs, 4, ledger)
             } else {
+                if !excluded_or_absent(&parent) { ledger.complete = false; }
                 0
             }
         },
-        free_space_bytes: fs4::available_space(apps).ok(),
+        free_space_bytes: capacity.map(|c| c.available),
+
     }
 }
 
 // Attribute the same file observations that produce the category total. Do
 // not start another walk at an App directory: that would not only resample
 // files, but also reset the depth limit and the directory-identity guard.
-fn measure_auxiliary_category(root: &Path, app_dirs: Option<&mut AppDirectorySizes>) -> u64 {
+fn measure_auxiliary_category(root: &Path, app_dirs: Option<&mut AppDirectorySizes>,
+    category: usize, ledger: &mut AccountingLedger) -> u64 {
     let Some(app_dirs) = app_dirs else {
-        return dir_size_no_symlinks(root);
+        return measure_accounted_files(root, category, ledger, |_, _| {});
     };
     // Keep separate physical directories with the same numeric ID (e.g. 2 and
     // 0002), preserving orphan directory counts and summing installed rows.
     let mut folders = std::collections::BTreeMap::<String, (AppId, u64)>::new();
-    let (total, _) = measure_files(root, |path, bytes| {
+    let total = measure_accounted_files(root, category, ledger, |path, bytes| {
         if bytes == 0 {
             // Empty or zero-byte-only directories did not produce an App row.
             return;
@@ -165,20 +225,20 @@ fn measure_auxiliary_category(root: &Path, app_dirs: Option<&mut AppDirectorySiz
 }
 
 #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-fn measure_games(common: &Path, _: &[AppId]) -> (u64, Option<u64>) {
-    (dir_size_no_symlinks(common), None)
+fn measure_games(common: &Path, _: &[AppId], ledger: &mut AccountingLedger) -> (u64, Option<u64>) {
+    (measure_accounted_files(common, 0, ledger, |_, _| {}), None)
 }
 
 // The native library scan already counts each file in common. Reconcile
 // explicit depot ownership against that same walk, never a second size scan.
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-fn measure_games(common: &Path, installed: &[AppId]) -> (u64, Option<u64>) {
+fn measure_games(common: &Path, installed: &[AppId], ledger: &mut AccountingLedger) -> (u64, Option<u64>) {
     use rustix::fs::{openat2, Mode, OFlags, ResolveFlags, CWD};
     use std::io::Read;
     use std::os::unix::fs::MetadataExt;
-    if installed.is_empty() { return (dir_size_no_symlinks(common), None); }
+    if installed.is_empty() { return (measure_accounted_files(common, 0, ledger, |_, _| {}), None); }
     let mut folders = GameFolders::<u64>::new();
-    let (games, complete) = measure_files(common, |path, size| {
+    let games = measure_accounted_files(common, 0, ledger, |path, size| {
         if let Ok(rel) = path.strip_prefix(common)
             && let Some(folder) = rel.iter().next().filter(|_| rel.components().nth(1).is_some())
         {
@@ -189,7 +249,7 @@ fn measure_games(common: &Path, installed: &[AppId]) -> (u64, Option<u64>) {
             }
         }
     });
-    if !complete { return (games, None); }
+    if !ledger.complete || ledger.duplicate || !ledger.game_scope_complete { return (games, None); }
     let observed = (|| {
         let parent = openat2(CWD, common.parent()?, OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
             Mode::empty(), ResolveFlags::NO_SYMLINKS).ok()?;
@@ -377,7 +437,8 @@ fn read_library_snapshot<T>(library: &Path, read: impl FnOnce(&Path) -> T) -> Op
 
 /// Compute storage breakdowns for a list of Steam libraries in order.
 pub fn libraries_storage_breakdown(libraries: &[PathBuf]) -> Vec<LibraryStorageBreakdown> {
-    libraries.iter().map(|lib| library_storage_breakdown(lib)).collect()
+    let requests = libraries.iter().map(|lib| (lib.clone(), Vec::new())).collect::<Vec<_>>();
+    libraries_accounted_storage(&requests).libraries.into_iter().map(|detail| detail.breakdown).collect()
 }
 
 /// Real per-game auxiliary storage footprint inside a Steam library
@@ -428,16 +489,15 @@ pub fn library_detailed_storage(
     library: &Path,
     installed_app_ids: &[AppId],
 ) -> LibraryDetailedStorage {
-    read_library_snapshot(library, |apps| detailed_at(library, apps, installed_app_ids))
-        .unwrap_or_else(|| LibraryDetailedStorage {
-            breakdown: LibraryStorageBreakdown { library: library.to_owned(), ..Default::default() },
-            ..Default::default()
-        })
+    libraries_accounted_storage(&[(library.to_owned(), installed_app_ids.to_vec())])
+        .libraries.pop().unwrap_or_default()
 }
 
-fn detailed_at(library: &Path, steamapps: &Path, installed_app_ids: &[AppId]) -> LibraryDetailedStorage {
+fn detailed_at(library: &Path, steamapps: &Path, installed_app_ids: &[AppId],
+    ledger: &mut AccountingLedger, capacity: Option<VolumeCapacity>) -> LibraryDetailedStorage {
     let mut app_dirs = AuxiliaryAppDirectories::default();
-    let breakdown = measured_breakdown(library, steamapps, installed_app_ids, Some(&mut app_dirs));
+    let breakdown = measured_breakdown(library, steamapps, installed_app_ids,
+        Some(&mut app_dirs), ledger, capacity);
     let mut per_game: std::collections::BTreeMap<AppId, PerGameStorageBreakdown> =
         std::collections::BTreeMap::new();
     let mut orphaned = OrphanedStorageSummary::default();
@@ -486,6 +546,320 @@ fn detailed_at(library: &Path, steamapps: &Path, installed_app_ids: &[AppId]) ->
         per_game,
         orphaned,
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct AccountFileId(u64, [u8; 16]);
+
+#[cfg(unix)]
+fn account_identity(_: &Path, meta: &fs::Metadata) -> Option<AccountFileId> {
+    use std::os::unix::fs::MetadataExt;
+    let mut id = [0; 16];
+    id[..8].copy_from_slice(&meta.ino().to_le_bytes());
+    (meta.ino() != 0).then_some(AccountFileId(meta.dev(), id))
+}
+
+#[cfg(windows)]
+fn account_identity(path: &Path, expected: &fs::Metadata) -> Option<AccountFileId> {
+    use std::{ffi::c_void, os::windows::{fs::OpenOptionsExt, io::AsRawHandle}};
+    #[repr(C)]
+    struct FileIdInfo { volume: u64, file: [u8; 16] }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileInformationByHandleEx(file: *mut c_void, class: i32,
+            info: *mut c_void, size: u32) -> i32;
+    }
+    // Read attributes only, no final reparse traversal, same object handle
+    // supplies metadata and its stable filesystem identifier.
+    let handle = fs::OpenOptions::new().access_mode(0x80).share_mode(0x7)
+        .custom_flags(0x0220_0000).open(path).ok()?;
+    let meta = handle.metadata().ok()?;
+    if crate::is_symlink_or_reparse(&meta) || meta.is_file() != expected.is_file()
+        || meta.is_dir() != expected.is_dir() || meta.len() != expected.len() {
+        return None;
+    }
+    let mut info = FileIdInfo { volume: 0, file: [0; 16] };
+    // SAFETY: valid metadata-only handle and writable ABI FILE_ID_INFO buffer.
+    let ok = unsafe { GetFileInformationByHandleEx(handle.as_raw_handle(), 18,
+        std::ptr::from_mut(&mut info).cast(), std::mem::size_of::<FileIdInfo>() as u32) };
+    (ok != 0 && info.file != [0; 16]).then_some(AccountFileId(info.volume, info.file))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn account_identity(_: &Path, _: &fs::Metadata) -> Option<AccountFileId> { None }
+
+#[derive(Debug)]
+struct AccountingLedger {
+    device: u64,
+    files: std::collections::HashMap<AccountFileId, (usize, u64)>,
+    totals: [u64; 5],
+    complete: bool,
+    duplicate: bool,
+    // Retain the stricter pre-existing DLC evidence boundary even when
+    // excluded links/staging are intentionally omitted from category counts.
+    game_scope_complete: bool,
+}
+
+impl AccountingLedger {
+    fn new(device: u64) -> Self {
+        Self { device, files: Default::default(), totals: [0; 5], complete: true,
+            duplicate: false, game_scope_complete: true }
+    }
+
+    // Returns true only for the first accounted occurrence. A changed object
+    // size or a shared cross-category object makes its category attribution
+    // ambiguous instead of charging the same file twice.
+    fn add(&mut self, id: AccountFileId, category: usize, bytes: u64) -> bool {
+        if let Some(&prior) = self.files.get(&id) {
+            self.duplicate = true;
+            if prior != (category, bytes) { self.complete = false; }
+            return false;
+        }
+        let Some(sum) = self.totals[category].checked_add(bytes) else {
+            self.complete = false;
+            return false;
+        };
+        if self.files.try_reserve(1).is_err() {
+            self.complete = false;
+            return false;
+        }
+        self.files.insert(id, (category, bytes));
+        self.totals[category] = sum;
+        true
+    }
+
+    fn merge(&mut self, other: &Self) {
+        self.complete &= other.complete;
+        self.duplicate |= other.duplicate;
+        self.game_scope_complete &= other.game_scope_complete;
+        for (&id, &(category, bytes)) in &other.files {
+            self.add(id, category, bytes);
+        }
+    }
+
+    fn categories(&self, capacity: VolumeCapacity, dlc: Option<u64>) -> Option<VolumeCategoryTotals> {
+        if !self.complete { return None; }
+        let sum = self.totals.into_iter().try_fold(0u64, u64::checked_add)?;
+        if sum > capacity.used()? { return None; }
+        let [games, music, shaders, compatdata, workshop] = self.totals;
+        Some(VolumeCategoryTotals { games, music, shaders, compatdata, workshop,
+            dlc: (!self.duplicate && self.game_scope_complete)
+                .then_some(dlc.filter(|&n| n <= games)).flatten() })
+    }
+}
+
+fn excluded_or_absent(path: &Path) -> bool {
+    if !path.parent().is_some_and(is_real_dir) { return false; }
+    match fs::symlink_metadata(path) {
+        Ok(meta) => crate::is_symlink_or_reparse(&meta),
+        Err(err) => err.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
+fn allocation_is_ambiguous(meta: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // Logical bytes on a sparse/compressed file can exceed actual storage.
+        // Retain the raw observation but do not paint it as a volume segment.
+        meta.blocks().checked_mul(512).is_none_or(|allocated| allocated < meta.len())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        meta.file_attributes() & (0x200 | 0x800) != 0 // SPARSE_FILE | COMPRESSED
+    }
+    #[cfg(not(any(unix, windows)))]
+    { true }
+}
+
+fn accounting_stage_name(name: &std::ffi::OsStr) -> bool {
+    let lower = name.to_string_lossy().to_ascii_lowercase();
+    lower.ends_with(".sirpart") || lower.starts_with(".aurora-move-")
+        || lower.starts_with(".aurora-restore-")
+}
+
+// Classification observes logical completed payload sizes. Staging and
+// excluded links remain in physical used space, not another game charge.
+// The copy-preflight walk below keeps its stricter independent contract.
+fn measure_accounted_files(root: &Path, category: usize, ledger: &mut AccountingLedger,
+    mut observe: impl FnMut(&Path, u64)) -> u64 {
+    if !is_real_dir(root) {
+        if !excluded_or_absent(root) { ledger.complete = false; }
+        if category == 0 { ledger.game_scope_complete = false; }
+        return 0;
+    }
+    let initial = ledger.totals[category];
+    let mut dirs = std::collections::HashSet::new();
+    let mut stack = vec![(root.to_owned(), 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        if !is_real_dir(&dir) { ledger.complete = false; continue; }
+        let Some(id) = fs::symlink_metadata(&dir).ok().and_then(|m| account_identity(&dir, &m)) else {
+            ledger.complete = false; continue;
+        };
+        if id.0 != ledger.device || !dirs.insert(id) {
+            ledger.complete = false; continue;
+        }
+        let Ok(entries) = fs::read_dir(&dir) else { ledger.complete = false; continue; };
+        for entry in entries {
+            let Ok(entry) = entry else { ledger.complete = false; continue; };
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else { ledger.complete = false; continue; };
+            if crate::is_symlink_or_reparse(&meta) || accounting_stage_name(&entry.file_name()) {
+                if category == 0 { ledger.game_scope_complete = false; }
+                continue;
+            }
+            if meta.is_file() {
+                let Some(id) = account_identity(&path, &meta) else { ledger.complete = false; continue; };
+                if id.0 != ledger.device { ledger.complete = false; continue; }
+                if allocation_is_ambiguous(&meta) { ledger.complete = false; }
+                if ledger.add(id, category, meta.len()) { observe(&path, meta.len()); }
+            } else if meta.is_dir() && depth < MAX_DIR_WALK_DEPTH {
+                stack.push((path, depth + 1));
+            } else {
+                ledger.complete = false;
+            }
+        }
+    }
+    ledger.totals[category] - initial
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum AccountVolume {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    Mount(String, u64, Option<u64>, PathBuf),
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    Device(u64),
+}
+
+struct AccountScan {
+    detail: LibraryDetailedStorage,
+    volume: AccountVolume,
+    capacity: Option<VolumeCapacity>,
+    ledger: AccountingLedger,
+    root_id: AccountFileId,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    prior: crate::odin_storage::LibraryId,
+}
+
+impl AccountScan {
+    fn still_current(&self) -> bool {
+        let library = &self.detail.breakdown.library;
+        let apps = library.join("steamapps");
+        if !is_real_dir(&apps) || fs::symlink_metadata(&apps).ok()
+            .and_then(|m| account_identity(&apps, &m)) != Some(self.root_id) {
+            return false;
+        }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if crate::odin_storage::LibraryId::for_launch(library).ok().as_ref() != Some(&self.prior) {
+            return false;
+        }
+        true
+    }
+}
+
+fn unavailable(library: &Path) -> LibraryDetailedStorage {
+    LibraryDetailedStorage {
+        breakdown: LibraryStorageBreakdown { library: library.to_owned(), ..Default::default() },
+        ..Default::default()
+    }
+}
+
+fn scan_account(library: &Path, installed: &[AppId]) -> Option<AccountScan> {
+    read_library_snapshot(library, |apps| {
+        let id = account_identity(apps, &fs::symlink_metadata(apps).ok()?)?;
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let prior = crate::odin_storage::LibraryId::for_launch(library).ok()?;
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let volume = {
+            let (boot, mount, unique, point) = prior.accounting_mount()?;
+            AccountVolume::Mount(boot, mount, unique, point)
+        };
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let volume = AccountVolume::Device(id.0);
+        let mut ledger = AccountingLedger::new(id.0);
+        let detail = detailed_at(library, apps, installed, &mut ledger, None);
+        let capacity = VolumeCapacity::probe(apps);
+        if !is_real_dir(apps)
+            || account_identity(apps, &fs::symlink_metadata(apps).ok()?)? != id {
+            return None;
+        }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if crate::odin_storage::LibraryId::for_launch(library).ok().as_ref() != Some(&prior) {
+            return None;
+        }
+        Some(AccountScan { detail, volume, capacity, ledger, root_id: id,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            prior })
+    }).flatten()
+}
+
+fn fold_volume<'a>(observations: impl IntoIterator<Item = (Option<VolumeCapacity>, &'a AccountingLedger, Option<u64>)>)
+    -> (VolumeStorageUsage, bool)
+{
+    let mut merged = AccountingLedger::new(0);
+    let mut capacity: Option<VolumeCapacity> = None;
+    let mut capacity_valid = true;
+    let mut dlc = Some(0u64);
+    for (observed, ledger, observed_dlc) in observations {
+        merged.merge(ledger);
+        match (capacity, observed) {
+            (_, None) => capacity_valid = false,
+            (Some(old), Some(new)) if old.total != new.total => capacity_valid = false,
+            (_, Some(new)) => capacity = VolumeCapacity::measured(new.total, new.available),
+        }
+        if observed.is_some() && capacity.is_none() { capacity_valid = false; }
+        dlc = dlc.and_then(|n| n.checked_add(observed_dlc?));
+    }
+    let capacity = capacity.filter(|_| capacity_valid);
+    let categories = capacity.and_then(|cap| merged.categories(cap, dlc));
+    (VolumeStorageUsage { capacity, categories }, categories.is_some() && !merged.duplicate)
+}
+
+/// Scan roots together so a mount's capacity is not added for each library,
+/// and hard-linked files in several roots are counted once in volume usage.
+/// Per-root app metadata remains scoped to its original library.
+pub fn libraries_accounted_storage(requests: &[(PathBuf, Vec<AppId>)]) -> StorageAccountingSnapshot {
+    let mut scans = requests.iter().map(|(lib, apps)| scan_account(lib, apps)).collect::<Vec<_>>();
+    let mut stale = std::collections::HashSet::new();
+    for scan in &mut scans {
+        if scan.as_ref().is_some_and(|s| !s.still_current()) {
+            stale.insert(scan.as_ref().unwrap().volume.clone());
+            *scan = None;
+        }
+    }
+    let mut groups = std::collections::HashMap::<AccountVolume, Vec<usize>>::new();
+    for (i, scan) in scans.iter().enumerate() {
+        if let Some(scan) = scan { groups.entry(scan.volume.clone()).or_default().push(i); }
+    }
+    let mut groups = groups.into_values().collect::<Vec<_>>();
+    groups.sort_unstable_by_key(|members| members[0]);
+    let mut volumes = Vec::new();
+    for members in groups {
+        let observations = members.iter().map(|&i| {
+            let scan = scans[i].as_ref().unwrap();
+            (scan.capacity, &scan.ledger, scan.detail.breakdown.dlc_bytes)
+        });
+        let (mut usage, mut app_usage_complete) = fold_volume(observations);
+        if stale.contains(&scans[members[0]].as_ref().unwrap().volume) {
+            usage.categories = None;
+            app_usage_complete = false;
+        }
+        let roots = members.iter().map(|&i| requests[i].0.clone()).collect();
+        // Legacy consumers use Some(free) as the gate for ALL classifications
+        // and cannot express a partial result. Fail closed rather than claim
+        // completeness. Only one root gets the capacity sentinel; the actual
+        // independent capacity is preserved in the volume receipt above.
+        for (position, &i) in members.iter().enumerate() {
+            let scan = scans[i].as_mut().unwrap();
+            scan.detail.breakdown.free_space_bytes =
+                if position == 0 && app_usage_complete { usage.capacity.map(|c| c.available) } else { None };
+        }
+        volumes.push(VolumeAccountSnapshot { roots, usage, app_usage_complete });
+    }
+    let libraries = scans.into_iter().zip(requests).map(|(scan, (lib, _))|
+        scan.map(|s| s.detail).unwrap_or_else(|| unavailable(lib))).collect();
+    StorageAccountingSnapshot { libraries, volumes }
 }
 
 /// Recursively sum regular file sizes under `root` without following symlinks
@@ -1168,6 +1542,70 @@ mod tests {
         let b = library_detailed_storage(&second, &[2]).breakdown;
         assert_eq!((a.games_bytes, a.dlc_bytes, a.used_bytes()), (100, Some(28), 100));
         assert_eq!((b.games_bytes, b.dlc_bytes, b.used_bytes()), (100, None, 100));
+    }
+
+    fn synthetic_id(device: u64, file: u8) -> AccountFileId {
+        AccountFileId(device, [file; 16])
+    }
+
+    #[test]
+    fn w52_same_volume_counts_shared_payload_once_and_capacity_once() {
+        let mut one = AccountingLedger::new(7);
+        let mut two = AccountingLedger::new(8); // same proven mount, another subvolume
+        assert!(one.add(synthetic_id(7, 1), 0, 40));
+        assert!(!one.add(synthetic_id(7, 1), 0, 40)); // another hard link
+        assert!(one.add(synthetic_id(7, 2), 2, 10));
+        assert!(two.add(synthetic_id(7, 1), 0, 40)); // another library alias
+        assert!(two.add(synthetic_id(8, 1), 4, 15)); // equal inode on other dev is not same object
+        let a = VolumeCapacity::measured(200, 100);
+        let b = VolumeCapacity::measured(200, 90);
+        let (usage, apps_known) = fold_volume([(a, &one, Some(5)), (b, &two, Some(2))]);
+        assert_eq!(usage.capacity, b); // latest same-mount observation, never 400/190
+        let categories = usage.categories.unwrap();
+        assert_eq!((categories.games, categories.shaders, categories.workshop), (40, 10, 15));
+        assert_eq!(categories.dlc, None); // shared object cannot attest separate ownership
+        assert!(!apps_known);
+        assert_eq!(usage.category_fraction(40), Some(0.2));
+    }
+
+    #[test]
+    fn w52_accounting_unknown_is_not_zero_or_saturated() {
+        let good = VolumeCapacity::measured(100, 20);
+        let mut incomplete = AccountingLedger::new(1);
+        assert!(incomplete.add(synthetic_id(1, 1), 0, 20));
+        incomplete.complete = false; // partial read
+        let (usage, known) = fold_volume([(good, &incomplete, Some(0))]);
+        assert_eq!(usage.capacity, good); // independent known capacity
+        assert_eq!(usage.categories, None);
+        assert!(!known);
+        assert_eq!(usage.category_fraction(20), None);
+        let mut cross = AccountingLedger::new(1);
+        assert!(cross.add(synthetic_id(1, 1), 0, 20));
+        assert!(!cross.add(synthetic_id(1, 1), 3, 20)); // category ownership ambiguous
+        assert!(fold_volume([(good, &cross, None)]).0.categories.is_none());
+        let mut huge = AccountingLedger::new(1);
+        assert!(huge.add(synthetic_id(1, 2), 0, u64::MAX));
+        assert!(!huge.add(synthetic_id(1, 3), 0, 1)); // overflow, not MAX usage
+        assert!(fold_volume([(good, &huge, None)]).0.categories.is_none());
+        let mut over = AccountingLedger::new(1);
+        assert!(over.add(synthetic_id(1, 4), 0, 81)); // cannot fit observed occupied bytes
+        assert!(fold_volume([(good, &over, None)]).0.categories.is_none());
+        assert!(fold_volume([(good, &over, None), (VolumeCapacity::measured(101, 20), &over, None)]).0.capacity.is_none());
+        assert!(fold_volume([(None, &over, None)]).0.capacity.is_none());
+        assert!(VolumeCapacity::measured(0, 0).is_none());
+        let legacy = LibraryStorageBreakdown { games_bytes: u64::MAX, workshop_bytes: 1, free_space_bytes: Some(1), ..Default::default() };
+        assert_eq!(legacy.checked_used_bytes(), None);
+        assert_eq!(legacy.checked_accounted_fraction(1), None);
+    }
+
+    #[test]
+    fn w52_staging_names_are_not_installed_categories() {
+        for name in ["payload.sirpart", "payload.SIRPART", ".aurora-move-620-123", ".aurora-restore-620-123"] {
+            assert!(accounting_stage_name(std::ffi::OsStr::new(name)));
+        }
+        for name in ["payload", ".hidden", "sirpart.readme", "save.aurora-move-620"] {
+            assert!(!accounting_stage_name(std::ffi::OsStr::new(name)));
+        }
     }
 
     #[test]
