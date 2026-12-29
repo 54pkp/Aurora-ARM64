@@ -134,16 +134,23 @@ pub enum OskInputLanguage {
     ZhCnPinyin,
     EnUsQwerty,
     RuRu,
+    DeDeQwertz,
+    FrFrAzerty,
+    EsEsQwerty,
 }
 
 impl OskInputLanguage {
-    pub const ALL: [Self; 3] = [Self::ZhCnPinyin, Self::EnUsQwerty, Self::RuRu];
+    pub const ALL: [Self; 6] = [Self::ZhCnPinyin, Self::EnUsQwerty, Self::RuRu,
+        Self::DeDeQwertz, Self::FrFrAzerty, Self::EsEsQwerty];
 
     pub const fn bcp47(self) -> &'static str {
         match self {
             Self::ZhCnPinyin => "zh-CN",
             Self::EnUsQwerty => "en-US",
             Self::RuRu => "ru-RU",
+            Self::DeDeQwertz => "de-DE",
+            Self::FrFrAzerty => "fr-FR",
+            Self::EsEsQwerty => "es-ES",
         }
     }
 
@@ -152,14 +159,67 @@ impl OskInputLanguage {
             Self::ZhCnPinyin => "中",
             Self::EnUsQwerty => "EN",
             Self::RuRu => "RU",
+            Self::DeDeQwertz => "DE",
+            Self::FrFrAzerty => "FR",
+            Self::EsEsQwerty => "ES",
         }
     }
 
-    osk_display_names! {
-        ZhCnPinyin => t!("Chinese (Pinyin)"),
-        EnUsQwerty => t!("English (US QWERTY)"),
-        RuRu => t!("Russian (ЙЦУКЕН)"),
+    /// These three new direct layouts use their native self-names in every
+    /// UI locale. Existing translated layout names retain their exact keys.
+    pub const fn native_name(self) -> Option<&'static str> {
+        match self {
+            Self::DeDeQwertz => Some("Deutsch (QWERTZ)"),
+            Self::FrFrAzerty => Some("Français (AZERTY)"),
+            Self::EsEsQwerty => Some("Español (QWERTY)"),
+            _ => None,
+        }
     }
+
+    pub const fn display_name_en(self) -> &'static str {
+        match self {
+            Self::ZhCnPinyin => "Chinese (Pinyin)",
+            Self::EnUsQwerty => "English (US QWERTY)",
+            Self::RuRu => "Russian (ЙЦУКЕН)",
+            Self::DeDeQwertz => "Deutsch (QWERTZ)",
+            Self::FrFrAzerty => "Français (AZERTY)",
+            Self::EsEsQwerty => "Español (QWERTY)",
+        }
+    }
+
+    pub const fn display_name_zh_cn(self) -> &'static str {
+        match self.native_name() {
+            Some(name) => name,
+            None => crate::bigpicture::system::accessibility::fixed_label(
+                i18n::Lang::SimplifiedChinese, self.display_name_en()),
+        }
+    }
+
+    pub fn display_name(self, lang: i18n::Lang) -> &'static str {
+        if let Some(name) = self.native_name() {
+            return name;
+        }
+        if lang == i18n::language() {
+            match self {
+                Self::ZhCnPinyin => i18n::t!("Chinese (Pinyin)"),
+                Self::EnUsQwerty => i18n::t!("English (US QWERTY)"),
+                Self::RuRu => i18n::t!("Russian (ЙЦУКЕН)"),
+                _ => self.display_name_en(),
+            }
+        } else if lang == i18n::Lang::SimplifiedChinese {
+            self.display_name_zh_cn()
+        } else {
+            crate::bigpicture::system::accessibility::fixed_label(lang, self.display_name_en())
+        }
+    }
+}
+
+/// Unknown future catalog entries cannot erase known layouts or unrelated
+/// settings. The usual sanitize path still enforces a non-empty known list.
+fn supported_languages<'de, D>(deserializer: D) -> Result<Vec<OskInputLanguage>, D::Error>
+where D: serde::Deserializer<'de> {
+    let values = Vec::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(values.into_iter().filter_map(|value| serde_json::from_value(value).ok()).collect())
 }
 
 /// User-configurable on-screen keyboard preferences for Steam Game Mode.
@@ -181,6 +241,7 @@ pub struct OskPreferences {
     /// LT/RT click the active left/right trackpad key only when enabled.
     /// Older preferences omit this field and retain the prior enabled behavior.
     pub trigger_clicks: bool,
+    #[serde(deserialize_with = "supported_languages")]
     pub enabled_languages: Vec<OskInputLanguage>,
 }
 
@@ -224,7 +285,7 @@ impl OskPreferences {
     }
 
     fn ensure_valid_languages(&mut self) {
-        let mut deduped = Vec::with_capacity(3);
+        let mut deduped = Vec::with_capacity(OskInputLanguage::ALL.len());
         for lang in self.enabled_languages.drain(..) {
             if !deduped.contains(&lang) {
                 deduped.push(lang);
@@ -290,7 +351,7 @@ impl OskPreferences {
     /// Resolve saved preferences without ever offering composition in a
     /// sensitive field. Filtering does not rewrite the persisted language list.
     pub(super) fn languages_for_field(&self, allow_pinyin: bool) -> Vec<OskInputLanguage> {
-        let mut out = Vec::with_capacity(3);
+        let mut out = Vec::with_capacity(OskInputLanguage::ALL.len());
         for &lang in &self.enabled_languages {
             if (allow_pinyin || lang != OskInputLanguage::ZhCnPinyin) && !out.contains(&lang) {
                 out.push(lang);
@@ -589,6 +650,37 @@ mod tests {
         assert!(prefs.disable_language(Ru));
         assert!(!prefs.disable_language(En));
         assert_eq!(prefs.enabled_languages, [En]);
+    }
+
+    #[test]
+    fn w52_native_catalog_order_and_exact_readback_preserve_known_legacy_values() {
+        use OskInputLanguage::*;
+        let mut prefs = OskPreferences::from_json(
+            r#"{"position":"DockTop","enabled_languages":["FrFrAzerty","UnknownFuture","RuRu","EsEsQwerty","DeDeQwertz","FrFrAzerty"],"current_layout":"EsEsQwerty"}"#);
+        assert_eq!(prefs.position, OskPositionMode::DockTop);
+        assert_eq!(prefs.enabled_languages, [FrFrAzerty, RuRu, EsEsQwerty, DeDeQwertz]);
+        assert_eq!(prefs.current_layout, Some(EsEsQwerty));
+        assert_eq!(prefs.selected_layout_for_field(false), Some(EsEsQwerty));
+        assert!(prefs.move_layout_earlier(DeDeQwertz));
+        assert!(prefs.select_layout(FrFrAzerty));
+        let raw = prefs.to_json().unwrap();
+        assert!(prefs.confirms_exact_readback(&raw));
+        assert_eq!(OskPreferences::try_from_json(&raw).unwrap(), prefs);
+        assert_eq!(prefs.enabled_languages, [FrFrAzerty, RuRu, DeDeQwertz, EsEsQwerty]);
+        assert!(!prefs.confirms_exact_readback(&raw.replace("FrFrAzerty", "UnknownFuture")));
+        let unknown = OskPreferences::from_json(
+            r#"{"position":"DockTop","enabled_languages":["Future"],"current_layout":"Future"}"#);
+        assert_eq!(unknown.position, OskPositionMode::DockTop);
+        assert_eq!(unknown.enabled_languages, OskPreferences::default_enabled_languages());
+        assert_eq!(unknown.current_layout, None);
+        assert_eq!(OskPreferences::from_json(r#"{"position":"DockTop"}"#).enabled_languages,
+                   OskPreferences::default_enabled_languages());
+        for layout in [DeDeQwertz, FrFrAzerty, EsEsQwerty] {
+            for lang in i18n::Lang::ALL {
+                assert_eq!(layout.display_name(lang), layout.native_name().unwrap());
+                assert!(!layout.bcp47().is_empty() && !layout.short_label().is_empty());
+            }
+        }
     }
 
     #[test]
