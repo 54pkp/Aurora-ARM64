@@ -210,11 +210,184 @@ fn observe_lifecycle(
     })
 }
 
+// One display watermark per proven job and destination, never per AppId alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MeterAxis {
+    Payload,
+    Disk,
+}
+
+type BytePair = (u64, u64);
+
+#[derive(Clone, Copy)]
+struct ReceiptSample {
+    stage: u8,
+    label: &'static str,
+    meter: Option<(MeterAxis, BytePair)>,
+}
+
+#[derive(Clone, Copy)]
+struct ReceiptReadout {
+    label: &'static str,
+    bytes: Option<BytePair>,
+    stale_stage: bool,
+}
+
+#[derive(Clone, Default)]
+struct ReceiptWatermark {
+    job: u64,
+    target: Option<std::path::PathBuf>,
+    stage: u8,
+    label: &'static str,
+    last: [Option<BytePair>; 2],
+}
+
+impl ReceiptWatermark {
+    fn observe(
+        &mut self,
+        job: u64,
+        target: Option<&std::path::Path>,
+        sample: ReceiptSample,
+    ) -> ReceiptReadout {
+        if self.job != job || self.target.as_deref() != target {
+            *self = Self {
+                job,
+                target: target.map(std::path::Path::to_path_buf),
+                ..Self::default()
+            };
+        } else if sample.stage < self.stage {
+            return ReceiptReadout { label: self.label, bytes: None, stale_stage: true };
+        }
+        if sample.stage != self.stage {
+            self.last = [None; 2];
+        }
+        self.stage = sample.stage;
+        self.label = sample.label;
+        let bytes = sample.meter.and_then(|(axis, (done, total))| {
+            // Zero is unknown. Once payload is measured in this phase, a
+            // missing payload observation cannot select the unrelated disk meter.
+            if total == 0 || (axis == MeterAxis::Disk && self.last[MeterAxis::Payload as usize].is_some()) {
+                return None;
+            }
+            let done = done.min(total);
+            let last = &mut self.last[axis as usize];
+            if last.is_some_and(|(old_done, old_total)|
+                done < old_done || u128::from(done) * u128::from(old_total)
+                    < u128::from(old_done) * u128::from(total))
+            {
+                // Don't substitute the older byte pair for a current receipt.
+                return None;
+            }
+            *last = Some((done, total));
+            Some((done, total))
+        });
+        ReceiptReadout { label: sample.label, bytes, stale_stage: false }
+    }
+}
+
+fn observe_job_receipt(
+    ctx: &egui::Context,
+    key: egui::Id,
+    job: u64,
+    target: Option<&std::path::Path>,
+    sample: ReceiptSample,
+) -> ReceiptReadout {
+    ctx.data_mut(|data| {
+        let mut watermark = data.get_temp::<ReceiptWatermark>(key).unwrap_or_default();
+        let readout = watermark.observe(job, target, sample);
+        data.insert_temp(key, watermark);
+        readout
+    })
+}
+
+fn managed_download_sample(status: &DownloadStatus) -> Option<ReceiptSample> {
+    use DownloadPhase::*;
+    let disk = Some((MeterAxis::Disk, (status.disk_done, status.disk_total)));
+    let (stage, meter) = match status.phase {
+        Preparing => (1, None),
+        Checking => (2, disk),
+        Downloading if status.download_total != 0 => {
+            (3, Some((MeterAxis::Payload, (status.downloaded, status.download_total))))
+        }
+        Downloading if status.downloaded == 0 && status.reused > 0 => (3, disk),
+        Downloading => (3, None),
+        Finishing => (4, None),
+        // Verification is an independent operation and cannot advance or inherit
+        // this download's watermark. Terminal results come from the actor.
+        Verifying | Done | Failed | Queued => return None,
+    };
+    Some(ReceiptSample { stage, label: transfer_activity(status), meter })
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MoveReceiptStage {
+    Active,
+    AwaitingTerminal,
+    Terminal,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn move_receipt_stage(phase: local::manage::MovePhase, in_flight: bool) -> MoveReceiptStage {
+    // A periodic tick can sample terminal phase before MoveTerminal. Only
+    // applying that terminal receipt retires the matching in-flight entry.
+    match (phase.is_terminal(), in_flight) {
+        (false, true) => MoveReceiptStage::Active,
+        (true, false) => MoveReceiptStage::Terminal,
+        _ => MoveReceiptStage::AwaitingTerminal,
+    }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn move_sample(
+    phase: local::manage::MovePhase,
+    state: MoveReceiptStage,
+    bytes: BytePair,
+) -> Option<ReceiptSample> {
+    use local::manage::MovePhase::*;
+    let (stage, label, meter) = match state {
+        MoveReceiptStage::Terminal => return None,
+        MoveReceiptStage::AwaitingTerminal => {
+            let pending = if matches!(phase, Cancelled | CancelledSourceRetained) {
+                StopRequested
+            } else {
+                Committing
+            };
+            (6, move_phase_label(pending), None)
+        }
+        MoveReceiptStage::Active => {
+            let (stage, meter) = match phase {
+                Preparing => (0, None),
+                Copying => (1, Some((MeterAxis::Disk, bytes))),
+                Publishing => (2, None),
+                CopiedSourceRetained => (3, None),
+                Committing => (4, None),
+                StopRequested => (5, None),
+                _ => return None,
+            };
+            (stage, move_phase_label(phase), meter)
+        }
+    };
+    Some(ReceiptSample { stage, label, meter })
+}
+
+fn readout_fraction((done, total): BytePair) -> f32 {
+    // A nearly full u64 pair can round to 1.0 when cast. Keep a full bar
+    // reserved for exactly equal byte counts; it still isn't a terminal receipt.
+    if done == total {
+        1.0
+    } else {
+        ((done as f64 / total as f64) as f32).min(f32::from_bits(1.0f32.to_bits() - 1))
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Summary {
     Moving((u64, u64)),
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     MoveAwaitingStorage,
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    MoveAwaitingReceipt,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     MoveTerminal(local::manage::MovePhase, Option<local::odin_storage::StorageError>),
     BackingUp((u64, u64)),
@@ -234,8 +407,12 @@ impl Summary {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let scoped = accepted_move(state, id);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        if let Some(p) = scoped.filter(|p| !p.phase.is_terminal()) {
-            return Some(Self::Moving((p.done_bytes, p.total_bytes)));
+        if let Some(p) = scoped {
+            match move_receipt_stage(p.phase, state.moving.contains_key(&id)) {
+                MoveReceiptStage::Active => return Some(Self::Moving((p.done_bytes, p.total_bytes))),
+                MoveReceiptStage::AwaitingTerminal => return Some(Self::MoveAwaitingReceipt),
+                MoveReceiptStage::Terminal => {}
+            }
         }
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let use_legacy = true;
@@ -293,9 +470,7 @@ impl Summary {
     }
 
     fn progress_fraction(self) -> Option<f32> {
-        let (done, total) = self.bytes()?;
-        let frac = (done as f64 / total as f64) as f32;
-        Some(if frac.is_finite() { frac.clamp(0.0, 1.0) } else { 0.0 })
+        self.bytes().map(readout_fraction)
     }
 
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -305,7 +480,7 @@ impl Summary {
 
     fn opens_downloads(self) -> bool {
         #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-        if matches!(self, Self::MoveAwaitingStorage) { return false; }
+        if matches!(self, Self::MoveAwaitingStorage | Self::MoveAwaitingReceipt) { return false; }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if matches!(self, Self::MoveTerminal(..)) { return false; }
         !matches!(self, Self::Moving(_) | Self::BackingUp(_) | Self::Restoring(_))
@@ -619,7 +794,8 @@ pub(super) fn show(
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let summary = summary.or_else(|| {
         let snapshot = scoped_move?;
-        snapshot.phase.is_terminal().then(|| Summary::MoveTerminal(snapshot.phase, snapshot.storage_failure()))
+        (move_receipt_stage(snapshot.phase, state.moving.contains_key(&id)) == MoveReceiptStage::Terminal)
+            .then(|| Summary::MoveTerminal(snapshot.phase, snapshot.storage_failure()))
     });
     let Some(summary) = summary else {
         return false;
@@ -652,22 +828,50 @@ pub(super) fn show(
         _ => ReceiptLocation::CurrentOrAppWide,
     };
     let same_copy = location == ReceiptLocation::CurrentOrAppWide;
+    let receipt = if matches!(summary, Summary::Transfer(..)) {
+        state.held.worker().filter(|&(app, job)| app == id && job != 0).and_then(|(_, job)| {
+            let status = download?;
+            let destination = status.install_dir.as_deref()?;
+            let sample = managed_download_sample(status)?;
+            let key = egui::Id::unique(("bp-manage-download-receipt", state.steam_id, state.launch_epoch, id));
+            Some(observe_job_receipt(ui.ctx(), key, job, Some(destination), sample))
+        })
+    } else {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            scoped_move.filter(|_| matches!(summary, Summary::Moving(_) | Summary::MoveAwaitingReceipt))
+                .and_then(|snapshot| {
+                    let stage = move_receipt_stage(snapshot.phase, state.moving.contains_key(&id));
+                    let sample = move_sample(snapshot.phase, stage, (snapshot.done_bytes, snapshot.total_bytes))?;
+                    let key = egui::Id::unique(("bp-manage-move-receipt", state.steam_id, state.launch_epoch, id));
+                    Some(observe_job_receipt(ui.ctx(), key, snapshot.ticket.job(), None, sample))
+                })
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        { None }
+    };
     let mut text = match summary {
         Summary::BackingUp(_) => t!("Backing up game files…").to_owned(),
         Summary::Restoring(_) => t!("Restoring game files…").to_owned(),
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        Summary::Moving(_) => scoped_move.map(|snapshot| move_phase_label(snapshot.phase))
-            .unwrap_or_else(|| t!("Moving game…")).to_owned(),
+        Summary::Moving(_) => receipt.map_or_else(|| t!("Moving game…"), |r| r.label).to_owned(),
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         Summary::Moving(_) => t!("Moving game…").to_owned(),
         #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
         Summary::MoveAwaitingStorage => t!("Move status pending. Check both libraries.").to_owned(),
+        #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+        Summary::MoveAwaitingReceipt => receipt.map_or_else(|| t!("Finishing move…"), |r| r.label).to_owned(),
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         Summary::MoveTerminal(phase, failure) => move_terminal_label(phase, failure),
-        Summary::Transfer(key, _) => download
-            .filter(|d| is_paused_download(d))
-            .and_then(|_| crate::builtin::downloads::held_ui::pause_error(&state.held, id))
-            .unwrap_or_else(|| i18n::tr(key).to_owned()),
+        Summary::Transfer(key, _) => {
+            if let Some(readout) = receipt.filter(|r| r.stale_stage) {
+                i18n::tr(readout.label).to_owned()
+            } else {
+                download.filter(|d| is_paused_download(d))
+                    .and_then(|_| crate::builtin::downloads::held_ui::pause_error(&state.held, id))
+                    .unwrap_or_else(|| i18n::tr(key).to_owned())
+            }
+        }
         Summary::Queued(n) => t!("Queued · position {n}", n = n),
         Summary::Paused => t!("Paused").to_owned(),
         Summary::PausedFailure => {
@@ -698,9 +902,9 @@ pub(super) fn show(
     if let Some(snapshot) = scoped_move {
         let ticket = &snapshot.ticket;
         let destination = ticket.selection().destination_requested();
-        if matches!(summary, Summary::Moving(_) | Summary::MoveAwaitingStorage) {
+        if matches!(summary, Summary::Moving(_) | Summary::MoveAwaitingStorage | Summary::MoveAwaitingReceipt) {
             text = move_status_for_copy(text, ticket.source_path(), destination);
-        } else if snapshot.phase.is_terminal() {
+        } else if move_receipt_stage(snapshot.phase, state.moving.contains_key(&id)) == MoveReceiptStage::Terminal {
             let phase = move_phase_label(snapshot.phase);
             let detail = move_terminal_label(snapshot.phase, snapshot.storage_failure());
             let label = if detail == phase { detail } else { format!("{phase}\n{detail}") };
@@ -717,8 +921,13 @@ pub(super) fn show(
     let s = f.s;
     let left = f.view.left() + f.pad;
     let show_bar = same_copy && (storage.is_some() || lifecycle.shows_progress_bar());
-    let bytes = show_bar.then(|| summary.bytes()).flatten();
-    let fraction = show_bar.then(|| summary.progress_fraction()).flatten();
+    let (bytes, fraction) = if !show_bar {
+        (None, None)
+    } else if let Some(readout) = receipt {
+        (readout.bytes, readout.bytes.map(readout_fraction))
+    } else {
+        (summary.bytes(), summary.progress_fraction())
+    };
     if let Some((done, total)) = bytes {
         text.push_str(&format!("  ·  {} / {}", ui::bytes(done), ui::bytes(total)));
     }
@@ -747,6 +956,7 @@ pub(super) fn show(
     }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     if matches!(summary, Summary::Moving(_))
+        && receipt.is_some_and(|r| !r.stale_stage)
         && let Some(snapshot) = super::move_ui::stoppable_move(bp, ui, f, id)
     {
         let row = Rect::from_min_size(pos2(left, *y), vec2(width, (58.0 * s).max(44.0)));
@@ -1289,4 +1499,96 @@ fn w52_move_transfer_actions_wait_for_a_full_row_after_long_text() {
         }
     });
     frame.textures_delta.clear();
+}
+
+#[cfg(test)]
+mod w52_receipt_tests {
+    use super::*;
+
+    #[test]
+    fn periodic_move_terminal_phases_wait_for_the_actor_receipt() {
+        use local::manage::MovePhase::*;
+        for phase in [Completed, Cancelled, CancelledSourceRetained, Failed] {
+            let pending = move_receipt_stage(phase, true);
+            assert_eq!(pending, MoveReceiptStage::AwaitingTerminal);
+            let sample = move_sample(phase, pending, (100, 100)).unwrap();
+            let label = if matches!(phase, Cancelled | CancelledSourceRetained) {
+                move_phase_label(StopRequested)
+            } else {
+                move_phase_label(Committing)
+            };
+            assert_eq!(sample.label, label);
+            assert_eq!(sample.meter, None);
+            assert_eq!(move_receipt_stage(phase, false), MoveReceiptStage::Terminal);
+            assert!(move_sample(phase, MoveReceiptStage::Terminal, (100, 100)).is_none());
+        }
+        let active = DownloadStatus { phase: DownloadPhase::Downloading, ..Default::default() };
+        let pending = Summary::read(Some(Summary::MoveAwaitingReceipt), Some(&active), None, Some(1)).unwrap();
+        assert_eq!(pending, Summary::MoveAwaitingReceipt);
+        assert_eq!(pending.bytes(), None);
+        assert!(!pending.opens_downloads());
+    }
+
+    #[test]
+    fn late_move_keeps_stage_and_does_not_reopen_stop_or_reuse_old_job_bytes() {
+        use local::manage::MovePhase::*;
+        let mut floor = ReceiptWatermark::default();
+        let tick = |phase, bytes| move_sample(phase, MoveReceiptStage::Active, bytes).unwrap();
+        assert_eq!(floor.observe(3, None, tick(Copying, (8, 10))).bytes, Some((8, 10)));
+        assert_eq!(floor.observe(3, None, tick(Copying, (7, 10))).bytes, None);
+        assert_eq!(floor.observe(3, None, tick(Copying, (9, 20))).bytes, None);
+        assert_eq!(floor.observe(3, None, tick(Copying, (9, 10))).bytes, Some((9, 10)));
+        assert_eq!(floor.observe(3, None, tick(StopRequested, (9, 10))).bytes, None);
+        let stale = floor.observe(3, None, tick(CopiedSourceRetained, (10, 10)));
+        assert!(stale.stale_stage);
+        assert_eq!(stale.label, move_phase_label(StopRequested));
+        assert_eq!(stale.bytes, None);
+        let pending = move_sample(Cancelled, MoveReceiptStage::AwaitingTerminal, (9, 10)).unwrap();
+        assert!(!floor.observe(3, None, pending).stale_stage);
+        assert!(floor.observe(3, None, tick(Copying, (9, 10))).stale_stage);
+        let next = floor.observe(4, None, tick(Copying, (1, 100)));
+        assert!(!next.stale_stage);
+        assert_eq!(next.bytes, Some((1, 100)));
+    }
+
+    #[test]
+    fn matched_download_progress_does_not_borrow_the_verify_or_disk_meter() {
+        use DownloadPhase::*;
+        use std::path::Path;
+        let mut floor = ReceiptWatermark::default();
+        let target = Some(Path::new("/fixture/a"));
+        let mut d = DownloadStatus {
+            phase: Checking, downloaded: 8, download_total: 10, disk_done: 1, disk_total: 99,
+            ..Default::default()
+        };
+        assert_eq!(floor.observe(5, target, managed_download_sample(&d).unwrap()).bytes, Some((1, 99)));
+        d.phase = Downloading;
+        d.downloaded = u64::MAX - 1;
+        d.download_total = u64::MAX;
+        assert_eq!(floor.observe(5, target, managed_download_sample(&d).unwrap()).bytes, Some((u64::MAX - 1, u64::MAX)));
+        assert!(readout_fraction((u64::MAX - 1, u64::MAX)) < 1.0);
+        assert_eq!(readout_fraction((u64::MAX, u64::MAX)), 1.0);
+        d.downloaded = u64::MAX - 2;
+        assert_eq!(floor.observe(5, target, managed_download_sample(&d).unwrap()).bytes, None);
+        d.downloaded = 0;
+        d.download_total = 0;
+        d.reused = 6;
+        assert_eq!(floor.observe(5, target, managed_download_sample(&d).unwrap()).bytes, None);
+        d.phase = Verifying;
+        assert!(managed_download_sample(&d).is_none());
+        assert_eq!(Summary::read(None, Some(&d), None, None).unwrap().bytes(), Some((1, 99)));
+        d.phase = Finishing;
+        assert_eq!(floor.observe(5, target, managed_download_sample(&d).unwrap()).bytes, None);
+        d.phase = Downloading;
+        assert!(floor.observe(5, target, managed_download_sample(&d).unwrap()).stale_stage);
+        assert_eq!(floor.observe(6, target, managed_download_sample(&d).unwrap()).bytes, Some((1, 99)));
+        d.disk_total = 0;
+        assert_eq!(floor.observe(6, target, managed_download_sample(&d).unwrap()).bytes, None);
+        d.disk_done = 0;
+        d.disk_total = 100;
+        let other = Some(Path::new("/fixture/b"));
+        assert_eq!(floor.observe(7, other, managed_download_sample(&d).unwrap()).bytes, Some((0, 100)));
+        d.phase = Done;
+        assert!(managed_download_sample(&d).is_none());
+    }
 }
