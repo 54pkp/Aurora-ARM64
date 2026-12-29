@@ -234,6 +234,7 @@ enum Msg {
     EngineEvent(VoiceCallScope, u64, voice::EngineEvent),
     // A wake, not a historical endpoint or a Settings acknowledgement.
     OutputRouteChanged(VoiceCallScope, u64),
+    ProcessingReadback(ProcessingStamp, Option<voice::engine::InputProcessingReadback>),
     // Room RPCs outlive the local call; only their originating scope may
     // settle the room fence, never the currently displayed call.
     FriendOpened(VoiceCallScope, FriendOpen, FriendResult),
@@ -985,8 +986,36 @@ impl RoomVisits {
     fn take_move(&mut self) -> bool { std::mem::take(&mut self.move_allowed) }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ProcessingStamp { call: VoiceCallScope, setup: u64, capture: u64, serial: u64 }
+
+struct ProcessingRequest {
+    stamp: ProcessingStamp,
+    expected: voice::InputProcessingConfig,
+    edit: Option<(VoiceSettingsTicket, VoiceSettingsChange)>,
+}
+
+fn processing_config(gate: model::voice::VoiceGateLevel, agc: bool) -> voice::InputProcessingConfig {
+    use model::voice::VoiceGateLevel as M;
+    use voice::NoiseGateLevel as V;
+    voice::InputProcessingConfig { noise_gate: match gate {
+        M::Off => V::Off, M::Low => V::Low, M::Medium => V::Medium, M::High => V::High,
+    }, auto_gain_control: agc }
+}
+
+fn processing_edit(settings: &VoiceSettings, change: &VoiceSettingsChange)
+    -> Option<(model::voice::VoiceGateLevel, bool, Option<u64>)> {
+    match change {
+        VoiceSettingsChange::NoiseGate { level, capture } if *level != settings.noise_gate =>
+            Some((*level, settings.auto_gain_control, *capture)),
+        VoiceSettingsChange::AutoGain { enabled, capture } if *enabled != settings.auto_gain_control =>
+            Some((settings.noise_gate, *enabled, *capture)),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum SettingsField { Input, Output, InputGain, OutputGain, Ptt, PttKey, PersonGain(SteamId), PersonMute(SteamId) }
+enum SettingsField { Input, Output, InputGain, OutputGain, Processing, Ptt, PttKey, PersonGain(SteamId), PersonMute(SteamId) }
 
 impl SettingsField {
     fn of(change: &VoiceSettingsChange) -> Self {
@@ -996,6 +1025,7 @@ impl SettingsField {
             Output(_) => Self::Output,
             InputGain(_) => Self::InputGain,
             OutputGain(_) => Self::OutputGain,
+            NoiseGate { .. } | AutoGain { .. } => Self::Processing,
             PushToTalk(_) => Self::Ptt,
             PushToTalkKey(_) => Self::PttKey,
             PersonGain { who, .. } => Self::PersonGain(*who),
@@ -1454,6 +1484,9 @@ struct Runner {
     capture_ticket: Option<(VoiceCallScope, u64)>,
     capture_proof: Option<InputCaptureProof>,
     engine_setup: u64,
+    processing_seq: u64,
+    processing_request: Option<ProcessingRequest>,
+    processing_proof: Option<(ProcessingStamp, voice::engine::InputProcessingReadback)>,
     tx: mpsc::UnboundedSender<Msg>,
     sink: Sink,
     groups: Option<ActiveGroups>,
@@ -1491,6 +1524,7 @@ impl Runner {
             capture_ticket: None,
             capture_proof: None,
             engine_setup: 0,
+            processing_seq: 0, processing_request: None, processing_proof: None,
             groups: None,
             room_lease: None,
             room_wire: RoomWire::default(),
@@ -1933,6 +1967,14 @@ impl Runner {
             }),
             Box::new(move || { let _ = route_wake.send(Msg::OutputRouteChanged(call, setup)); }),
         ));
+        // Install account preferences before exposing the receiver for grants.
+        // The asynchronous proof still has to match this exact setup.
+        self.processing_seq = self.processing_seq.checked_add(1).ok_or("Voice processing identity exhausted")?;
+        let stamp = ProcessingStamp { call, setup, capture: self.capture.ticket(), serial: self.processing_seq };
+        let cfg = processing_config(machine.settings.noise_gate, machine.settings.auto_gain_control);
+        let sent = Self::queue_processing(&tx, &engine, stamp, cfg);
+        self.processing_request = sent.then_some(ProcessingRequest { stamp, expected: cfg, edit: None });
+        self.processing_proof = None;
         *self.capture.current.lock().unwrap() = Some((call, Arc::downgrade(&engine)));
         self.engine = Some((call, engine));
         if let CallTarget::Room { group, room } = call.target {
@@ -1955,6 +1997,114 @@ impl Runner {
             ));
         }
         Ok(())
+    }
+
+    fn queue_processing(tx: &mpsc::UnboundedSender<Msg>, engine: &Engine, stamp: ProcessingStamp,
+        cfg: voice::InputProcessingConfig) -> bool {
+        let wake = tx.clone();
+        if !engine.set_input_processing_tracked(cfg, move |proof| {
+            let _ = wake.send(Msg::ProcessingReadback(stamp, Some(proof)));
+        }) { return false; }
+        // A terminated/stalled worker must never strand a request or claim success.
+        let timer = tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let _ = timer.send(Msg::ProcessingReadback(stamp, None));
+        });
+        true
+    }
+
+    fn processing_origin(&self, machine: &Machine, stamp: ProcessingStamp) -> bool {
+        self.owns_engine_event(machine, stamp.call, stamp.setup) && self.capture.ticket() == stamp.capture
+            && match stamp.call.target {
+                CallTarget::Room { group, room } => self.allows_room(group, room),
+                CallTarget::Friend(_) => true,
+            }
+            && machine.settings.readback.session == Some(stamp.call.session)
+            && self.conn.as_ref().is_some_and(|conn| voice_transport_live(conn, stamp.call.session))
+    }
+
+    fn processing_observed(&self, machine: &Machine)
+        -> Option<(VoiceCallScope, u64, model::voice::VoiceGateLevel, bool)> {
+        let (stamp, proof) = self.processing_proof.as_ref()?;
+        let (_, engine) = self.engine.as_ref()?;
+        let s = &machine.settings;
+        (self.processing_origin(machine, *stamp)
+            && proof.current_for(engine) == Some(processing_config(s.noise_gate, s.auto_gain_control)))
+            .then_some((stamp.call, stamp.capture, s.noise_gate, s.auto_gain_control))
+    }
+
+    // The voice actor (not the UI or PCM thread) owns private preference
+    // writes. Do not turn a deferred write, disk failure or retired epoch's
+    // silent skip into a persisted-selection receipt.
+    fn save_processing(&mut self, machine: &mut Machine, ticket: VoiceSettingsTicket, change: VoiceSettingsChange,
+        requested_outcome: VoiceSettingsOutcome) -> bool {
+        let Some((gate, agc, _)) = processing_edit(&machine.settings, &change) else { return false; };
+        let Some(revision) = self.settings_saves.revision.checked_add(1) else { return false; };
+        let Some(ui_revision) = machine.settings.readback.revision.checked_add(1) else { return false; };
+        let scope = ticket.session;
+        let mut candidate = machine.settings.clone();
+        candidate.noise_gate = gate;
+        candidate.auto_gain_control = agc;
+        let saved = {
+            let mut writes = SETTINGS_WRITES.lock().unwrap();
+            self.is_current(machine, scope) && machine.call_scope() == ticket.call
+                && self.conn.as_ref().is_some_and(|conn| voice_transport_live(conn, scope))
+                && writes.0.get(&scope.account).is_some_and(|(epoch, rev)| *epoch == scope.epoch && *rev < revision)
+                && writes.replace(SettingsSave { session: scope, revision }, &candidate,
+                    crate::store::config_dir_for_read, crate::store::write_private).is_ok()
+                && writes.0.get(&scope.account) == Some(&(scope.epoch, revision))
+        };
+        if !saved {
+            self.settings_receipt(machine, ticket, change, VoiceSettingsOutcome::Unavailable);
+            return false;
+        }
+        self.settings_saves.revision = revision;
+        self.settings_saves.take_dirty(scope); // candidate included all earlier accepted fields.
+        machine.settings.noise_gate = gate;
+        machine.settings.auto_gain_control = agc;
+        machine.settings.readback.revision = ui_revision;
+        let applied = self.processing_observed(machine);
+        machine.settings.readback.processing_applied = applied;
+        self.edits.fields.insert(SettingsField::Processing, ui_revision);
+        let outcome = if requested_outcome == VoiceSettingsOutcome::Applied && applied.is_none() {
+            VoiceSettingsOutcome::Stale
+        } else { requested_outcome };
+        self.settings_receipt(machine, ticket, change, outcome);
+        true
+    }
+
+    fn settle_processing(&mut self, machine: &mut Machine, stamp: ProcessingStamp,
+        proof: Option<voice::engine::InputProcessingReadback>) {
+        if !self.processing_request.as_ref().is_some_and(|req| req.stamp == stamp) { return; }
+        let req = self.processing_request.take().unwrap();
+        machine.settings.readback.processing_pending = None;
+        let actual = self.engine.as_ref().and_then(|(_, e)| proof.as_ref()?.current_for(e));
+        let live = self.processing_origin(machine, stamp);
+        let valid = live && actual == Some(req.expected);
+        self.processing_proof = None;
+        if !valid {
+            // A late success, disconnected worker, or revoked input is not an edit.
+            // Roll back only on the original still-installed worker; never touch a replacement.
+            if self.owns_engine_event(machine, stamp.call, stamp.setup) && req.edit.is_some()
+                && let Some((_, e)) = &self.engine {
+                e.set_input_processing(processing_config(machine.settings.noise_gate, machine.settings.auto_gain_control));
+            }
+            if let Some((ticket, change)) = req.edit {
+                self.settings_receipt(machine, ticket, change, if live { VoiceSettingsOutcome::Unavailable }
+                    else { VoiceSettingsOutcome::Stale });
+            }
+            return;
+        }
+        self.processing_proof = proof.map(|p| (stamp, p));
+        if let Some((ticket, change)) = req.edit {
+            if !self.save_processing(machine, ticket, change, VoiceSettingsOutcome::Applied) {
+                self.processing_proof = None;
+                if self.owns_engine_event(machine, stamp.call, stamp.setup) && let Some((_, engine)) = &self.engine {
+                    engine.set_input_processing(processing_config(machine.settings.noise_gate, machine.settings.auto_gain_control));
+                }
+            }
+        }
     }
 
     fn remember_retired(&mut self, voice_chat: u64) {
@@ -2378,6 +2528,19 @@ impl Runner {
         // Activation may precede Joined/Reported. Recheck on that transition,
         // on MediaBack and on route wakes using only live in-memory ownership.
         let output_changed = self.refresh_output_route(machine);
+        if let Some(stamp) = self.processing_request.as_ref().map(|req| req.stamp)
+            && !self.processing_origin(machine, stamp) {
+            self.settle_processing(machine, stamp, None);
+        }
+        let processing = self.processing_observed(machine);
+        let processing_changed = machine.settings.readback.processing_applied != processing;
+        machine.settings.readback.processing_applied = processing;
+        if processing_changed && processing.is_none()
+            && let Some(receipt) = machine.settings.readback.receipt.as_mut()
+            && matches!(receipt.change, VoiceSettingsChange::NoiseGate { .. } | VoiceSettingsChange::AutoGain { .. })
+            && receipt.outcome == VoiceSettingsOutcome::Applied {
+            receipt.outcome = VoiceSettingsOutcome::Stale;
+        }
         let state = machine.state();
         let scope_changed = scope != self.shown_scope;
         // A same-room rejoin can change generation without changing target.
@@ -2415,7 +2578,7 @@ impl Runner {
                 route_changed = true;
             }
         }
-        if machine.settings.readback.capture != capture || route_changed || output_changed {
+        if machine.settings.readback.capture != capture || route_changed || output_changed || processing_changed {
             machine.settings.readback.capture = capture;
             if machine.settings.readback.session.is_some() {
                 voice_event(&self.sink, VoiceEvent::Settings(machine.settings.clone()));
@@ -2594,6 +2757,43 @@ impl Runner {
                         let _ = tx.send(Msg::OfflineDeviceChecked(session, ticket.request, is_input, selected, available));
                     });
                 }
+                return;
+            }
+            NoiseGate { .. } | AutoGain { .. } => {
+                let Some((gate, agc, capture)) = processing_edit(&machine.settings, &change) else {
+                    self.settings_receipt(machine, ticket, change, Stale); return;
+                };
+                if !self.conn.as_ref().is_some_and(|conn| voice_transport_live(conn, session)) {
+                    self.settings_receipt(machine, ticket, change, Unavailable); return;
+                }
+                if let Some(call) = ticket.call {
+                    let seq = self.processing_seq.checked_add(1);
+                    if self.processing_request.is_some() || seq.is_none()
+                        || capture != Some(self.capture.ticket())
+                        || machine.settings.readback.capture != capture.map(|rev| (call, rev))
+                        || machine.state().call.is_none_or(|c| c.phase != CallPhase::InCall)
+                        || !self.owns_engine_event(machine, call, self.engine_setup) {
+                        self.settings_receipt(machine, ticket, change, Stale); return;
+                    }
+                    let stamp = ProcessingStamp { call, setup: self.engine_setup, capture: capture.unwrap(), serial: seq.unwrap() };
+                    self.processing_seq = stamp.serial;
+                    let expected = processing_config(gate, agc);
+                    let sent = self.engine.as_ref().is_some_and(|(_, engine)|
+                        Self::queue_processing(&self.tx, engine, stamp, expected));
+                    if !sent { self.settings_receipt(machine, ticket, change, Unavailable); return; }
+                    self.processing_proof = None;
+                    machine.settings.readback.processing_applied = None;
+                    if machine.settings.readback.receipt.as_ref().is_some_and(|r|
+                        matches!(r.change, NoiseGate { .. } | AutoGain { .. })) {
+                        machine.settings.readback.receipt = None;
+                    }
+                    machine.settings.readback.processing_pending = Some(ticket);
+                    self.processing_request = Some(ProcessingRequest { stamp, expected, edit: Some((ticket, change)) });
+                    voice_event(&self.sink, VoiceEvent::Settings(machine.settings.clone()));
+                    return;
+                }
+                if capture.is_some() { self.settings_receipt(machine, ticket, change, Stale); return; }
+                self.save_processing(machine, ticket, change, Preference);
                 return;
             }
             InputGain(gain) | OutputGain(gain) => {
@@ -3273,6 +3473,10 @@ async fn run(
             Msg::Notice(scope, notice) if runner.is_current(&machine, scope) => {
                 runner.end_unauthorized_room(&mut machine);
                 runner.notice(&mut machine, scope, notice);
+            }
+            Msg::ProcessingReadback(stamp, proof) => {
+                runner.end_unauthorized_room(&mut machine);
+                runner.settle_processing(&mut machine, stamp, proof);
             }
             Msg::OutputRouteChanged(call, setup) if runner.owns_engine_event(&machine, call, setup) => {
                 // No request/revision or endpoint is accepted from the wake:
@@ -4540,6 +4744,43 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn w52_processing_prefs_legacy_roundtrip_epoch_and_write_failure() {
+        use model::voice::VoiceGateLevel::*;
+        let old: VoiceSettings = serde_json::from_slice(br#"{"input_volume":0.25,"push_to_talk":true}"#).unwrap();
+        assert_eq!(processing_config(old.noise_gate, old.auto_gain_control), Default::default());
+        let a = VoiceSessionScope { account: 7, epoch: 11 };
+        let b = VoiceSessionScope { account: 7, epoch: 12 };
+        let mut writes = SettingsWrites::default();
+        writes.opened(a);
+        let mut settings = old.clone();
+        settings.readback.session = Some(a);
+        let mut bytes = vec![];
+        for (index, level) in [Off, Low, Medium, High].into_iter().enumerate() {
+            let agc = index % 2 == 1;
+            settings.noise_gate = level;
+            settings.auto_gain_control = agc;
+            let save = SettingsSave { session: a, revision: index as u64 + 1 };
+            let dir = || std::path::PathBuf::from("fixture-only");
+            writes.replace(save, &settings, dir, |path, raw| {
+                assert_eq!(path, settings_path(dir(), a.account)); bytes = raw.to_vec(); Ok(())
+            }).unwrap();
+            let reopened: VoiceSettings = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!((reopened.noise_gate, reopened.auto_gain_control), (level, agc));
+            assert_eq!(reopened.input_volume, 0.25);
+            assert!(reopened.push_to_talk);
+            assert_eq!(reopened.readback, Default::default());
+        }
+        let last = bytes.clone();
+        writes.opened(b);
+        writes.replace(SettingsSave { session: a, revision: 15 }, &settings,
+            || "fixture-only".into(), |_, _| panic!("retired session must not write")).unwrap();
+        settings.readback.session = Some(b);
+        assert!(writes.replace(SettingsSave { session: b, revision: 1 }, &settings,
+            || "fixture-only".into(), |_, _| Err(std::io::ErrorKind::StorageFull.into())).is_err());
+        assert_eq!(bytes, last);
+    }
 
     #[test]
     fn w34_voice_prefs_write_failure_keeps_previous_complete_settings() {

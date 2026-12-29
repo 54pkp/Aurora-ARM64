@@ -525,6 +525,10 @@ impl Machine {
                 // Legacy compatibility cannot replace the actor clock or mute.
                 new.readback = self.settings.readback.clone();
                 new.people_muted = self.settings.people_muted.clone();
+                // Only a scoped, single-field edit can change processing. A legacy
+                // bulk snapshot must not reset it, even across a concurrent edit.
+                new.noise_gate = self.settings.noise_gate;
+                new.auto_gain_control = self.settings.auto_gain_control;
                 let old = std::mem::replace(&mut self.settings, new);
                 if self.active.is_some() {
                     let s = &self.settings;
@@ -1867,6 +1871,19 @@ mod tests {
         let a = reply(&mut m, Reply::Reported(Ok(())));
         assert!(a.contains(&Action::SendStatus { voice_chat: 77, muted: true, deaf: false, no_mic: true }));
         assert_eq!(m.state().call.unwrap().mic_problem.as_deref(), Some("none"));
+    }
+
+    #[test]
+    fn w52_processing_legacy_bulk_cannot_reset_gate_or_grant_capture() {
+        let mut m = machine();
+        m.settings.noise_gate = model::voice::VoiceGateLevel::High;
+        m.settings.auto_gain_control = true;
+        let old = VoiceSettings { input_volume: 0.25, ..VoiceSettings::default() };
+        let out = op(&mut m, VoiceOp::SetSettings(old));
+        assert_eq!(out, [Action::SaveSettings]);
+        assert_eq!((m.settings.noise_gate, m.settings.auto_gain_control),
+            (model::voice::VoiceGateLevel::High, true));
+        assert_eq!(m.settings.input_volume, 0.25);
     }
 
     #[test]

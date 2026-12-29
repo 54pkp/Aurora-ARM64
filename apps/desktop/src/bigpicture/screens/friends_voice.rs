@@ -7,7 +7,8 @@
 //! Native, scrollable friend voice controls, also shared by group voice.
 //! No request, device enumeration, or microphone authorization on page entry.
 use super::{BigPicture, Frame, Id, Rect, Ui, pos2, vec2, steam_views_scale};
-use crate::bigpicture::steam_ui::primitives::sp_row_action;
+use crate::bigpicture::steam_ui::primitives::{sp_row_action, sp_row_toggle, sp_dropdown_overlay_owned, SpDropdownOutcome};
+use model::voice::VoiceGateLevel;
 use crate::bigpicture::steam_skin::SpPalette;
 use crate::bigpicture::focus::{Focus, Place};
 use crate::bigpicture::{Page, steam_ui::VoiceRoute};
@@ -837,6 +838,8 @@ impl GainTarget {
 enum SettingsEdit {
     // Bits preserve exact readback, even if painted values round to the same percentage.
     Gain { target: GainTarget, original: u32, desired: Option<u32> },
+    NoiseGate { original: VoiceGateLevel, desired: VoiceGateLevel, capture: Option<u64> },
+    AutoGain { original: bool, capture: Option<u64> },
     PushToTalk { original: bool, key: String, desired: bool },
     PushToTalkKey { original: String, ptt: bool, desired: String },
     PersonMute { who: SteamId, stream_revision: u64, original: bool, desired: bool },
@@ -875,6 +878,12 @@ impl SettingsPress {
                 if target.original(state).to_bits() == original
                     && f32::from_bits(desired) != sane_volume(f32::from_bits(original)) =>
                 Some(target.change(f32::from_bits(desired))),
+            SettingsEdit::NoiseGate { original, desired, capture }
+                if old.noise_gate == original && processing_capture(state) == Some(capture) =>
+                Some(VoiceSettingsChange::NoiseGate { level: desired, capture }),
+            SettingsEdit::AutoGain { original, capture }
+                if old.auto_gain_control == original && processing_capture(state) == Some(capture) =>
+                Some(VoiceSettingsChange::AutoGain { enabled: !original, capture }),
             SettingsEdit::PushToTalk { original, key, desired }
                 if old.push_to_talk == original && old.push_to_talk_key == key =>
                 Some(VoiceSettingsChange::PushToTalk(desired)),
@@ -976,6 +985,20 @@ fn route_visible(state: &State, view: View, expected: VoiceSessionScope, intent:
     route(state, expected, intent, live_room)
 }
 
+// None = no usable setting owner. Some(None) = a preference for a later call.
+fn processing_capture(state: &State) -> Option<Option<u64>> {
+    let base = SettingsBaseline::observed(state)?;
+    let rb = &state.voice_settings.readback;
+    if rb.processing_pending.is_some() { return None; }
+    match base.call {
+        None => Some(None),
+        Some(call) if state.voice.call.as_ref()?.phase == CallPhase::InCall &&
+            !call_device_change_pending(state, call, true) =>
+            rb.capture.filter(|(owner, _)| *owner == call).map(|(_, revision)| Some(revision)),
+        _ => None,
+    }
+}
+
 fn settings_allowed(state: &State, change: &VoiceSettingsChange) -> bool {
     use VoiceSettingsChange::*;
     let Some(session) = session_scope(state) else { return false; };
@@ -1007,6 +1030,8 @@ fn settings_allowed(state: &State, change: &VoiceSettingsChange) -> bool {
                         list.iter().filter(|device| &device.id == id).count() == 1)
                 })
         }
+        NoiseGate { level, capture } => *level != old.noise_gate && processing_capture(state) == Some(*capture),
+        AutoGain { enabled, capture } => *enabled != old.auto_gain_control && processing_capture(state) == Some(*capture),
         InputGain(gain) => gain_valid(*gain) && old.input_volume != *gain,
         OutputGain(gain) => gain_valid(*gain) && old.output_volume != *gain,
         PushToTalk(on) => *on != old.push_to_talk && client::voice::ptt_edit_valid(old, change),
@@ -2089,6 +2114,7 @@ struct DevicePicker {
     input: bool,
     inventory: u64,
     origin: Id,
+    gate: Option<(SettingsBaseline, VoiceGateLevel, Option<u64>)>,
     opened: u64,
     armed: u64,
     seen: u64,
@@ -2102,6 +2128,10 @@ impl DevicePicker {
     }
 
     fn current(self, state: &State) -> bool {
+        if let Some((base, original, capture)) = self.gate {
+            return SettingsBaseline::observed(state) == Some(base) && state.voice_settings.noise_gate == original
+                && processing_capture(state) == Some(capture) && call_settings_in_view(state, self.view);
+        }
         session_scope(state) == Some(self.session)
             && state.voice_settings.readback.session == Some(self.session)
             && state.voice_settings.readback.inventory_revision == Some(self.inventory)
@@ -2372,13 +2402,23 @@ impl Controls {
         }
     }
 
+    fn open_gate(&mut self, ui: &Ui, origin: Id, base: SettingsBaseline, original: VoiceGateLevel, capture: Option<u64>) {
+        if self.session != Some(base.session) || self.pending.is_some() || self.intent.is_some()
+            || self.device_picker.is_some() || self.block_panel || !self.requests.device_ready(true) { return; }
+        self.device_picker = Some(DevicePicker { view: self.view, visit: self.visit, session: base.session,
+            call: base.call, input: true, inventory: 0, origin, gate: Some((base, original, capture)),
+            opened: self.frame, armed: self.frame, seen: self.frame, page: None });
+        self.block_panel = true;
+        ui.ctx().request_repaint();
+    }
+
     fn open_devices(&mut self, ui: &Ui, state: &State, input: bool, origin: Id) {
         let (Some(session), Some(inventory)) = (self.session, state.voice_settings.readback.inventory_revision)
             else { return };
         if self.pending.is_some() || self.intent.is_some() || self.device_picker.is_some() || self.block_panel
             || !self.requests.device_ready(input) { return; }
         let picker = DevicePicker { view: self.view, visit: self.visit, session,
-            call: call_scope(state), input, inventory, origin, opened: self.frame, armed: self.frame,
+            call: call_scope(state), input, inventory, origin, gate: None, opened: self.frame, armed: self.frame,
             seen: self.frame, page: None };
         if !picker.current(state) { return; }
         self.device_picker = Some(picker);
@@ -3132,6 +3172,24 @@ fn draw_device_picker(bp: &mut BigPicture, ui: &Ui, frame: &Frame, controls: &mu
     let scale = panel.scale;
     let Some(mut picker) = controls.device_picker else { return };
     let state = &frame.app.state;
+    if let Some((base, original, capture)) = picker.gate {
+        if !picker.can_apply(controls.frame, state) { return; }
+        let levels = [VoiceGateLevel::Off, VoiceGateLevel::Low, VoiceGateLevel::Medium, VoiceGateLevel::High];
+        let labels = levels.map(gate_label);
+        let selected = levels.iter().position(|level| *level == original).unwrap_or(0);
+        let outcome = sp_dropdown_overlay_owned(ui, &mut bp.focus, frame.view.intersect(ui.clip_rect()),
+            processing_label(false), &labels, selected, scale, picker.id("gate-popup"), picker.origin, false);
+        if matches!(outcome, SpDropdownOutcome::Open) { return; }
+        controls.device_picker = None;
+        ui.ctx().data_mut(|d| d.insert_temp(voice_id("device-picker-dismissed"), controls.frame));
+        if let SpDropdownOutcome::Selected(index) = outcome
+            && let Some(&desired) = levels.get(index).filter(|&&v| v != original) {
+            controls.intent = Some(Intent::Settings(base.press(SettingsEdit::NoiseGate { original, desired, capture })));
+        }
+        return_to_row(bp, picker.origin);
+        ui.ctx().request_repaint();
+        return;
+    }
     let Some((inputs, outputs)) = state.voice_devices.as_ref() else { return };
     let options = devices(if picker.input { inputs } else { outputs });
     let current = if picker.input { &state.voice_settings.input } else { &state.voice_settings.output };
@@ -3229,6 +3287,78 @@ fn draw_device_picker(bp: &mut BigPicture, ui: &Ui, frame: &Frame, controls: &mu
     }
 }
 
+fn gate_label(level: VoiceGateLevel) -> &'static str {
+    match (i18n::language(), level) {
+        (_, VoiceGateLevel::Off) => t!("Off"),
+        (i18n::Lang::SimplifiedChinese, VoiceGateLevel::Low) => "低",
+        (i18n::Lang::SimplifiedChinese, VoiceGateLevel::Medium) => "中",
+        (i18n::Lang::SimplifiedChinese, VoiceGateLevel::High) => "高",
+        (_, VoiceGateLevel::Low) => t!("Low"), (_, VoiceGateLevel::Medium) => t!("Medium"),
+        (_, VoiceGateLevel::High) => t!("High"),
+    }
+}
+
+fn processing_label(agc: bool) -> &'static str {
+    match (i18n::language(), agc) {
+        (i18n::Lang::SimplifiedChinese, false) => "语音传输门限",
+        (i18n::Lang::SimplifiedChinese, true) => "自动增益控制",
+        (i18n::Lang::French, false) => "Seuil de transmission vocale",
+        (i18n::Lang::French, true) => "Contrôle automatique du gain",
+        (i18n::Lang::Spanish, false) => "Umbral de transmisión de voz",
+        (i18n::Lang::Spanish, true) => "Control automático de ganancia",
+        (i18n::Lang::Russian, false) => "Порог передачи голоса",
+        (i18n::Lang::Russian, true) => "Автоматическая регулировка усиления",
+        (_, false) => "Voice transmission threshold", (_, true) => "Automatic gain control",
+    }
+}
+
+fn processing_rows(bp: &mut BigPicture, ui: &mut Ui, panel: &mut Panel, controls: &mut Controls,
+    state: &State, base: Option<SettingsBaseline>, enabled: bool) {
+    let s = &state.voice_settings;
+    let capture = processing_capture(state);
+    let ready = enabled && capture.is_some() && !controls.ptt_transition && controls.requests.device_ready(true);
+    // Account settings are the displayed selection, not a microphone or a live
+    // DSP claim. A waiting worker never previews the requested value.
+    let gate = voice_id((controls.session, "noise-gate", base.map(|b| (b.call, b.revision)), capture, s.noise_gate));
+    if panel.row(bp, ui, gate, processing_label(false), None, Some(&format!("{}  ▾", gate_label(s.noise_gate))),
+        false, ready) && let (Some(base), Some(capture)) = (base, capture) {
+        controls.open_gate(ui, gate, base, s.noise_gate, capture);
+    }
+    let id = voice_id((controls.session, "auto-gain"));
+    let rect = Rect::from_min_size(pos2(panel.left, panel.y), vec2(panel.width, (56.0 * panel.scale).max(paint::MIN_HIT_TARGET_PX)));
+    panel.y += rect.height() + 5.0 * panel.scale;
+    let usable = ready && !controls.block_panel && !panel.input_blocked && ui.is_enabled();
+    if usable {
+        let hit = sp_row_toggle(ui, &mut bp.focus, id, rect, panel.clip, processing_label(true), None,
+            s.auto_gain_control, panel.scale);
+        let press = base.zip(capture).map(|(b, capture)| b.press(SettingsEdit::AutoGain { original: s.auto_gain_control, capture }));
+        if let Some(press) = panel.guard_hit(bp, ui, id, VoicePaint { rect: action_hit_rect(rect),
+            clip: panel.clip, review: None }, hit, press.as_ref()).and_then(VoiceActivation::settings) {
+            controls.choose(Intent::Settings(press));
+        }
+    } else {
+        // Do not register a covered row as a selectable control in the picker.
+        let mut disabled = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+        disabled.disable();
+        let mut inert = Focus::default();
+        let _ = sp_row_toggle(&disabled, &mut inert, id, rect, panel.clip, processing_label(true), None,
+            s.auto_gain_control, panel.scale);
+    }
+    if s.readback.processing_pending.is_some() { panel.text(ui, t!("Pending"), false); }
+    else if let Some((call, rev, gate, agc)) = s.readback.processing_applied
+        && Some(call) == call_scope(state) && s.readback.capture == Some((call, rev))
+        && (gate, agc) == (s.noise_gate, s.auto_gain_control) {
+        panel.text(ui, match i18n::language() {
+            i18n::Lang::SimplifiedChinese => "本次通话已采用这些设置。麦克风权限未改变。",
+            i18n::Lang::French => "Réglages appliqués à cet appel. Autorisation du micro inchangée.",
+            i18n::Lang::Spanish => "Ajustes aplicados a esta llamada. El permiso del micrófono no ha cambiado.",
+            i18n::Lang::Russian => "Настройки применены к этому звонку. Разрешение микрофона не изменилось.",
+            i18n::Lang::English => "Configured for this call. Microphone permission is unchanged.",
+        }, false);
+    }
+    else if !ready && !controls.block_panel { panel.text(ui, t!("This voice setting is unavailable."), false); }
+}
+
 fn settings(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, panel: &mut Panel, controls: &mut Controls) {
     let Some(session) = controls.session else { return };
     let state = &f.app.state;
@@ -3294,6 +3424,7 @@ fn settings(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, panel: &mut Panel, cont
             }
         }
     }
+    processing_rows(bp, ui, panel, controls, state, baseline, enabled && scope_ready);
     let key_ok = client::voice::native_ptt_key_assignable(&s.push_to_talk_key);
     let ptt_enabled = enabled && scope_ready;
     let ptt_awaiting = controls.requests.ptt.is_some() || controls.ptt_transition;
@@ -5346,6 +5477,74 @@ mod tests {
         }
     }
     #[test]
+    fn w52_processing_friend_and_room_edit_dies_on_revoke_exit_cancel_or_relogin() {
+        for target in [CallTarget::Friend(9), w36_room()] {
+            let (mut state, session, call, view) = w40_mic_state(target);
+            state.voice_settings.readback.capture = Some((call, 3));
+            let base = SettingsBaseline::observed(&state).unwrap();
+            let current = state.voice_settings.noise_gate;
+            let pick = base.press(SettingsEdit::NoiseGate { original: current,
+                desired: VoiceGateLevel::Low, capture: Some(3) });
+            assert!(matches!(route_visible(&state, view, session, Intent::Settings(pick.clone()), |_| false),
+                Some(Command::VoiceSessionScoped(s, VoiceOp::ChangeSettings { ticket, change:
+                    VoiceSettingsChange::NoiseGate { level: VoiceGateLevel::Low, capture: Some(3) } }))
+                if s == session && ticket.call == Some(call)));
+            let id = voice_id("gate-fixture");
+            let popup = DevicePicker { view, visit: 1, session, call: Some(call), input: true, inventory: 0,
+                origin: id, gate: Some((base, current, Some(3))), opened: 9, armed: 9, seen: 10, page: None };
+            assert!(!popup.can_apply(9, &state));
+            assert!(popup.can_apply(10, &state));
+            assert!(!popup.same_visit(view, Some(session), 2, 10)); // cancelled visit cannot resume
+            state.voice_settings.readback.capture = Some((call, 4));
+            assert!(!popup.can_apply(10, &state));
+            assert!(route_visible(&state, view, session, Intent::Settings(pick.clone()), |_| false).is_none());
+            state.voice.call = None; state.voice_call_scope = None;
+            assert!(route_visible(&state, view, session, Intent::Settings(pick.clone()), |_| false).is_none());
+            let relog = VoiceSessionScope { epoch: session.epoch + 1, ..session };
+            state.voice_session_scope = Some(relog);
+            state.voice_settings.readback.session = Some(relog);
+            assert!(route_visible(&state, view, relog, Intent::Settings(pick), |_| false).is_none());
+            assert_eq!(state.voice_settings.noise_gate, current);
+            assert!(!state.voice_settings.auto_gain_control);
+            state.link = client::Link::Offline;
+            assert!(processing_capture(&state).is_none());
+        }
+    }
+
+    #[test]
+    fn w52_processing_toggle_150_percent_preserves_original_touch_and_pad_witness() {
+        let s = 1.5;
+        let (mut state, _session, call, _) = w40_mic_state(CallTarget::Friend(9));
+        state.voice_settings.readback.capture = Some((call, 7));
+        let press = SettingsBaseline::observed(&state).unwrap().press(SettingsEdit::AutoGain {
+            original: false, capture: Some(7) });
+        let row = voice_id("agc-toggle-150");
+        let rect = Rect::from_min_size(pos2(0., 0.), vec2(480. * s, 56. * s));
+        let paint = VoicePaint { rect, clip: rect.expand(4.0), review: None };
+        let surface = w26_surface();
+        let mut old = VoiceGate::new(None, surface, 10, true, false);
+        old.observe_operation(row, paint, &[], false, Some(&press));
+        let mut pad = VoiceGate::new(Some(old.next.clone()), surface, 11, true, false);
+        let edge = pad.observe_operation(row, paint, &[], false, Some(&press));
+        assert!(pad.permit(&edge, false, false));
+        assert!(!pad.permit(&edge, false, false)); // repeat pass cannot toggle twice
+        let mut touch = VoiceGate::new(Some(old.next), surface, 11, true, false);
+        touch.observe_operation(row, paint, &[w26_touch(1, egui::TouchPhase::Start, rect.center())], false, Some(&press));
+        let mut finish = VoiceGate::new(Some(touch.next.clone()), surface, 12, true, false);
+        let up = [w26_touch(1, egui::TouchPhase::End, rect.center())];
+        let ok = finish.observe_operation(row, paint, &up, false, Some(&press));
+        assert!(finish.permit(&ok, true, false));
+        assert!(matches!(ok.released_settings.unwrap().change(&state),
+            Some(VoiceSettingsChange::AutoGain { enabled: true, capture: Some(7) })));
+        state.voice_settings.readback.capture = Some((call, 8));
+        let changed = SettingsBaseline::observed(&state).unwrap().press(SettingsEdit::AutoGain {
+            original: false, capture: Some(8) });
+        let mut revoked = VoiceGate::new(Some(touch.next), surface, 12, true, false);
+        let stale = revoked.observe_operation(row, paint, &up, false, Some(&changed));
+        assert!(!revoked.permit(&stale, true, false));
+    }
+
+    #[test]
     fn ui_w15_voice_settings_refuse_unbound_member_devices_and_nan() {
         let session = scope(7, 3, 1).session;
         let mut state = State::default();
@@ -5595,7 +5794,7 @@ mod tests {
         let (mut state, session, call) = w17_state(CallTarget::Friend(9));
         let view = View::Friend(Some(9));
         let picker = DevicePicker { view, visit: 2, session, call: Some(call), input: false, inventory: 5,
-            origin: voice_id("test-origin"), opened: 4, armed: 4, seen: 5, page: Some(0) };
+            origin: voice_id("test-origin"), gate: None, opened: 4, armed: 4, seen: 5, page: Some(0) };
         let options = devices(&state.voice_devices.as_ref().unwrap().1);
         assert_ne!(options[1].1, options[2].1);
         assert!(!picker.can_apply(4, &state));
