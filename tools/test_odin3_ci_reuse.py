@@ -175,6 +175,107 @@ class LocalGitHub(ci.GitHub):
         return ci.lookup(self, self.c, self.now, self.workflow, 222)
 
 
+class ArmRegressionPreview(unittest.TestCase):
+    PREFILTER = "github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/qa/aurora-arm-tests-')"
+    PREVIEW_GATE = "steps.arm_regression_preview.outputs.enabled != 'true'"
+
+    @staticmethod
+    def bash():
+        git = shutil.which("git")
+        return (Path(git).resolve().parents[1] / "bin/bash.exe") if git and os.name == "nt" else shutil.which("bash")
+
+    def test_exact_dispatch_ref_classifiers(self):
+        workflow = WORKFLOW.read_text("utf-8")
+        bash = self.bash()
+        self.assertTrue(bash and Path(bash).is_file(), "Bash is required for the offline test")
+        scripts = []
+        for role in ("steamclient-guest-cache", "linux-arm64-tests"):
+            body = ci.section(workflow, role)
+            match = re.search(
+                r"(?m)^      - id: arm_regression_preview\n"
+                r"        if: (.*)\n        shell: bash\n        run: \|\n((?:          .*\n)+)", body
+            )
+            self.assertIsNotNone(match, role)
+            self.assertEqual(match[1], self.PREFILTER, role)
+            scripts.append(textwrap.dedent(match[2]))
+        self.assertEqual(scripts[0], scripts[1])
+        # On Windows Git Bash there is no /dev/stdout file. Only redirect the
+        # real GITHUB_OUTPUT append to inherited stdout to avoid scratch files.
+        redirect = '>> "$GITHUB_OUTPUT"'
+        self.assertEqual(scripts[0].count(redirect), 1)
+        script = scripts[0].replace(redirect, '>&1')
+
+        for event, ref, expected in (
+            ("workflow_dispatch", "refs/heads/qa/aurora-arm-tests-w52-1", True),
+            ("workflow_dispatch", "refs/heads/qa/aurora-arm-tests-X-1", True),
+            ("workflow_dispatch", "refs/heads/qa/aurora-arm-tests-", True),
+            ("workflow_dispatch", "refs/heads/main", False),
+            ("workflow_dispatch", "refs/heads/codex/linux-arm64", False),
+            ("workflow_dispatch", "refs/heads/int/aurora-ui-w52-candidate", False),
+            ("workflow_dispatch", "refs/heads/qa/aurora-arm-tests", False),
+            ("workflow_dispatch", "refs/heads/qa/aurora-arm-tests2-w52", False),
+            ("workflow_dispatch", "refs/heads/qa/aurora-arm-test-w52", False),
+            ("workflow_dispatch", "refs/heads/QA/aurora-arm-tests-w52", False),
+            ("workflow_dispatch", "refs/heads/qa/aurora-ARM-tests-w52", False),
+            ("workflow_dispatch", "refs/heads/other/qa/aurora-arm-tests-w52", False),
+            ("workflow_dispatch", "refs/tags/qa/aurora-arm-tests-w52", False),
+            ("workflow_dispatch", "refs/pull/52/merge", False),
+            ("push", "refs/heads/qa/aurora-arm-tests-w52", False),
+            ("pull_request", "refs/heads/qa/aurora-arm-tests-w52", False),
+        ):
+            with self.subTest(event=event, ref=ref):
+                env = dict(os.environ, GITHUB_EVENT_NAME=event, GITHUB_REF=ref)
+                result = subprocess.run([str(bash), "-s"], input=script, env=env, capture_output=True,
+                                        text=True, timeout=10)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.splitlines(), ["enabled=true"] if expected else [])
+
+    def test_preview_guards_only_cache_packaging_and_nonformal_path(self):
+        workflow = WORKFLOW.read_text("utf-8")
+        lookup = ci.section(workflow, "steamclient-guest-cache")
+        self.assertIn("arm_regression_preview: ${{ steps.arm_regression_preview.outputs.enabled }}", lookup)
+        self.assertEqual(lookup.count(self.PREVIEW_GATE), 5)
+        self.assertIn(f"      - if: {self.PREVIEW_GATE}\n        uses: actions/checkout@v7", lookup)
+        self.assertIn(f"        if: {self.PREVIEW_GATE} && github.event_name == 'workflow_dispatch'", lookup)
+        for step in ("key", "lookup", "lookup_linux_x64"):
+            self.assertIn(f"      - id: {step}\n        if: {self.PREVIEW_GATE}\n", lookup)
+        for role in ("steamclient-guest", "steamclient-linux-x64", "linux-arm64"):
+            self.assertRegex(ci.section(workflow, role), (
+                r"(?m)^    if: .*needs\.steamclient-guest-cache\.result == 'success'"
+                r" && needs\.steamclient-guest-cache\.outputs\.arm_regression_preview != 'true'"
+            ))
+        arm_tests = ci.section(workflow, "linux-arm64-tests")
+        self.assertEqual(arm_tests.count(self.PREVIEW_GATE), 1)
+        self.assertIn(f"      - if: {self.PREVIEW_GATE}\n        uses: Swatinem/rust-cache@v2", arm_tests)
+        self.assertIn("if: always() && !cancelled() && needs.promotion-decision.outputs.reuse != 'true'", arm_tests)
+        self.assertNotIn("actions/cache/save@", arm_tests)
+        self.assertNotIn("actions/upload-artifact@", arm_tests)
+        self.assertIn("needs.steamclient-guest-cache.outputs.candidate == 'true'", ci.section(workflow, "promotion-record"))
+        self.assertIn("github.event_name == 'push' && github.ref == 'refs/heads/codex/linux-arm64'",
+                      ci.section(workflow, "promotion-source"))
+
+    def test_same_sha_preview_cannot_supply_or_displace_formal_evidence(self):
+        source = LocalGitHub()
+        preview = dict(source.r, id=119, head_branch="qa/aurora-arm-tests-w52-1")
+        self.assertEqual(preview["head_sha"], source.r["head_sha"])
+        self.assertFalse(ci.candidate(preview["head_branch"]))
+        env = dict(source.e, GITHUB_REF_NAME=preview["head_branch"], GITHUB_REF="refs/heads/" + preview["head_branch"],
+                   GITHUB_RUN_ID=str(preview["id"]), GITHUB_RUN_ATTEMPT="1")
+        with self.assertRaisesRegex(ci.Ineligible, "not a candidate"):
+            ci.pack(source.c, env)
+        with patch.dict(os.environ, env), patch.object(ci, "output") as output:
+            ci.main(["eligible"])
+            output.assert_not_called()
+        source.runs = [preview]
+        with self.assertRaisesRegex(ci.Ineligible, "missing, repeated or ambiguous candidate"):
+            source.lookup()
+        source.runs = [preview, source.r]
+        self.assertEqual(source.lookup()["run_id"], source.r["id"])
+        with patch.dict(source.r, conclusion="failure"):
+            with self.assertRaisesRegex(ci.Ineligible, "candidate did not pass"):
+                source.lookup()
+
+
 class Promotion(unittest.TestCase):
     def setUp(self):
         self.source = LocalGitHub()
