@@ -1200,7 +1200,8 @@ where
         outbound
             .render_generation
             .store(generation, std::sync::atomic::Ordering::Release);
-        if !outbound.push_reliable(ToGame::RenderWelcome(generation).encode(), false) {
+        if !outbound.push_reliable(ToGame::RenderWelcome(generation).encode(), false)
+            || !outbound.push_reliable(wire::half_rate_observer_config(generation), false) {
             return;
         }
         generation
@@ -1257,7 +1258,7 @@ where
         match FromGame::decode(&body) {
             // The handshake belongs to this connection only.
             Ok(FromGame::Hello { .. } | FromGame::LayerHello { .. }) => break,
-            Ok(FromGame::RenderOffer { connection, .. })
+            Ok(FromGame::RenderOffer { connection, .. } | FromGame::HalfRateReadback { connection, .. })
                 if generation == 0 || connection != generation =>
             {
                 continue;
@@ -1267,7 +1268,7 @@ where
             {
                 continue;
             }
-            Ok(m @ (FromGame::RenderOffer { .. } | FromGame::RenderReply(..))) => {
+            Ok(m @ (FromGame::RenderOffer { .. } | FromGame::RenderReply(..) | FromGame::HalfRateReadback { .. })) => {
                 if let FromGame::RenderOffer { connection, chain, half_rate, pacing, tearing } = &m {
                     outbound.public_offer(parent_screenshot_allowed()&&app_id!=0&&generation!=0&&lifetime.has_changed().is_ok(),
                         *connection,*chain,*half_rate||*pacing||*tearing,std::time::Instant::now());

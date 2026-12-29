@@ -853,6 +853,79 @@ fn saver_worker(shared: Arc<(Mutex<SaverState>, Condvar)>) {
     }
 }
 
+// A TEAR1 Off edit is authorized once at the actual toggle, but cannot
+// withdraw anything until the exact existing profile write is read back.
+// This is a read-only subscriber: no disk writes, worker changes or retry.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+struct TearingOffReadback {
+    app: AppId,
+    scope: ProfileScope,
+    write_revision: u64,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl TearingOffReadback {
+    fn observed(&self, state: &SaverState) -> Option<bool> {
+        let seq = self.write_revision;
+        if seq == 0 || state.last_error.is_some_and(|(failed, _)| failed >= seq) {
+            return Some(false);
+        }
+        if let Some((saved, store)) = &state.last_verified && *saved >= seq {
+            // Never substitute a later coincident Off (including a reset or
+            // another profile), or an earlier write that happens to match.
+            let active = Some(self.app);
+            return Some(*saved == seq && self.app != 0
+                && store.scope_applies_live(self.scope, active)
+                && store.active_scope(active) == self.scope
+                && !store.active_profile(active).allow_tearing);
+        }
+        if state.flushed_gen >= seq { return Some(false); } // Retired or coalesced without a receipt.
+        None
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn wait(&self, saver: &(Mutex<SaverState>, Condvar)) -> bool {
+        // Keep the observer bounded if a writer stalls. No proof by the
+        // deadline stays unknown; normal persistence keeps its own lifetime.
+        let deadline = Instant::now() + FLUSH_TIMEOUT * 3;
+        let (lock, wake) = saver;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(verified) = self.observed(&state) { return verified; }
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else { return false; };
+            let (current, result) = wake.wait_timeout(state, remaining).unwrap_or_else(|e| e.into_inner());
+            state = current;
+            if result.timed_out() { return self.observed(&state) == Some(true); }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w52_tearing_off_requires_the_exact_verified_write_and_scope() {
+    use std::io::ErrorKind;
+    let proof = TearingOffReadback { app: 42, scope: ProfileScope::Global, write_revision: 9 };
+    let mut store = ProfileStore::default();
+    store.global.allow_tearing = false;
+    let mut state = SaverState::default();
+    assert_eq!(proof.observed(&state), None);
+    state.last_verified = Some((8, store.clone()));
+    assert_eq!(proof.observed(&state), None);
+    state.flushed_gen = 9;
+    assert_eq!(proof.observed(&state), Some(false)); // Dropped debounce/retired save.
+    state.last_verified = Some((10, store.clone()));
+    assert_eq!(proof.observed(&state), Some(false)); // Off seen in another write.
+    state.last_verified = Some((9, store.clone()));
+    state.last_error = Some((9, ErrorKind::Other));
+    assert_eq!(proof.observed(&state), Some(false));
+    state.last_error = Some((8, ErrorKind::Other));
+    assert_eq!(proof.observed(&state), Some(true));
+    assert_eq!(TearingOffReadback { scope: ProfileScope::PerGame(42), ..proof }.observed(&state), Some(false));
+    store.global.allow_tearing = true;
+    state.last_verified = Some((9, store));
+    assert_eq!(proof.observed(&state), Some(false));
+}
+
 // A HUD selection is an accepted preference, not a hardware/present receipt.
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1744,6 +1817,7 @@ struct NativePerfUi {
     selected: Option<PerformanceProfile>,
     half_rate: NativePerfLane<bool>,
     half_rate_readback: Option<HalfRateReadback>,
+    half_rate_reason: Option<(NativePerfFeedback<bool>, client::ingame::wire::HalfRateReason, Instant)>,
     half_rate_epoch: u64,
     half_rate_wake_epoch: Option<u64>,
     half_rate_wake_floor: Option<Instant>,
@@ -1768,6 +1842,7 @@ impl NativePerfUi {
         } else if let (Some(old), Some(new)) = (self.selected, selected) {
             if old.half_rate_shading != new.half_rate_shading {
                 self.half_rate.retire(true);
+                self.half_rate_reason = None;
                 // Preserve the original observation only for the pending
                 // Selection caption, never as a new edit ticket.
                 self.half_rate_epoch = self.half_rate_epoch.wrapping_add(1);
@@ -1802,6 +1877,7 @@ impl NativePerfUi {
         self.half_rate_wake_floor = Some(now);
         self.half_rate_epoch = self.half_rate_epoch.wrapping_add(1);
         self.half_rate_readback = None;
+        self.half_rate_reason = None;
         if let Some(feedback) = self.half_rate.feedback {
             self.half_rate_wake_ticket_floor = Some(feedback.ticket);
         }
@@ -1855,6 +1931,18 @@ impl NativePerfUi {
     /// Separate a valid current preference edit from the observed effect.
     /// A retired receipt can explain a just-selected value but cannot arm
     /// another gesture before the actual producer admits the new choice.
+    fn half_rate_reason_at(self, desired: bool, now: Instant) -> Option<client::ingame::wire::HalfRateReason> {
+        let (feedback, reason, at) = self.half_rate_reason?;
+        let readback = self.half_rate_readback?;
+        (self.selected.is_some_and(|p| p.half_rate_shading == desired)
+            && feedback.desired == desired && readback.feedback == feedback
+            && self.half_rate.feedback == Some(feedback)
+            && half_rate_readback_fresh(readback.at, now) && half_rate_readback_fresh(at, now)
+            && self.half_rate_wake_floor.is_none_or(|floor| at >= floor)
+            && !matches!(feedback.phase, NativePerfPhase::Applied { .. } | NativePerfPhase::Partial { .. }
+                | NativePerfPhase::Restored | NativePerfPhase::NextLaunch)).then_some(reason)
+    }
+
     fn half_rate_view_at(self, desired: bool, now: Instant) -> (Option<egui::Id>, NativePerfPhase) {
         let Some(readback) = self.half_rate_readback.filter(|r| half_rate_readback_fresh(r.at, now)) else {
             return (None, NativePerfPhase::Unavailable);
@@ -1996,24 +2084,48 @@ pub(crate) fn publish_native_half_rate_at(
     context: NativePerfContext,
     incoming: Option<(NativePerfFeedback<bool>, Instant)>,
 ) -> bool {
+    publish_native_half_rate_observation_at(ctx, context, incoming, None)
+}
+
+pub(crate) fn publish_native_half_rate_observation_at(
+    ctx: &egui::Context,
+    context: NativePerfContext,
+    incoming: Option<(NativePerfFeedback<bool>, Instant)>,
+    reason: Option<(client::ingame::wire::HalfRateReason, Instant)>,
+) -> bool {
     let now = Instant::now();
     let wake = super::current_wake_epoch();
-    let Some((accepted, changed, readback)) = ctx.data_mut(|d| {
+    let Some((accepted, changed, readback, reason)) = ctx.data_mut(|d| {
         let id = egui::Id::unique(NATIVE_PERF_UI_KEY);
         let mut state = d.get_temp::<NativePerfUi>(id)?;
         let woke = state.observe_half_rate_wake(wake, now);
         let accepted = if state.context == Some(context) {
             state.selected.and_then(|p| state.publish_half_rate(context, p.half_rate_shading, incoming, now))
         } else { None };
-        let changed = woke || accepted == Some(true);
+        let mut changed = woke || accepted == Some(true);
+        if accepted.is_some() {
+            let next = incoming.zip(reason).and_then(|((feedback, _), (why, at))|
+                (state.half_rate.feedback == Some(feedback) && half_rate_readback_fresh(at, now)
+                    && state.half_rate_wake_floor.is_none_or(|floor| at >= floor)
+                    && !matches!(feedback.phase, NativePerfPhase::Partial { .. } | NativePerfPhase::Applied { .. }
+                        | NativePerfPhase::Restored | NativePerfPhase::NextLaunch))
+                    .then_some((feedback, why, at)));
+            if state.half_rate_reason != next {
+                changed = true;
+                state.half_rate_reason = next;
+            }
+        }
         let readback = state.half_rate_readback;
         if changed { d.insert_temp(id, state); }
-        Some((accepted.is_some(), changed, readback))
+        Some((accepted.is_some(), changed, readback, state.half_rate_reason))
     }) else { return false };
     if changed {
         ctx.request_repaint();
         if let Some(readback) = readback {
             ctx.request_repaint_after(NATIVE_RENDER_FRESH.saturating_sub(now.saturating_duration_since(readback.at)));
+        }
+        if let Some((_, _, at)) = reason {
+            ctx.request_repaint_after(NATIVE_RENDER_FRESH.saturating_sub(now.saturating_duration_since(at)));
         }
     }
     accepted
@@ -2383,11 +2495,33 @@ fn tearing_control_caption(
     }
 }
 
+fn half_rate_observation_caption(reason: client::ingame::wire::HalfRateReason, phase: NativePerfPhase) -> &'static str {
+    use client::ingame::wire::HalfRateReason::*;
+    match reason {
+        Unknown => t!("Shading opportunity not confirmed"),
+        FeatureNotEnabled => t!("Fragment shading feature not verified as enabled"),
+        RateUnavailable => t!("Required shading rate is unavailable"),
+        TargetUnknown => t!("No verified rendering target"),
+        ApplicationOwned => t!("Game controls its own shading rate"),
+        NoObservedOpportunity => t!("No compatible pipeline creation observed"),
+        PrebuiltWithoutGrant => t!("Compatible pipelines lack a current authorized variant"),
+        VariantFailed => t!("Private pipeline creation failed"),
+        WaitingForDraw if phase == NativePerfPhase::TimedOut => t!("No matching draw observed before the deadline"),
+        WaitingForDraw => t!("Waiting for a matching draw"),
+        WaitingForSubmit if phase == NativePerfPhase::TimedOut => t!("No verified shaded submission before the deadline"),
+        WaitingForSubmit => t!("Waiting for verified shaded submission"),
+    }
+}
+
 fn half_rate_control_caption(phase: NativePerfPhase) -> &'static str {
     if phase == NativePerfPhase::NextLaunch {
         // This is a renderer admission receipt for this exact choice, not an
         // inference from the environment or advertised Vulkan capabilities.
         t!("Restart the game to apply launch preferences.")
+    } else if phase == NativePerfPhase::TimedOut {
+        // No proof before the deadline is not a driver rejection. Older peers
+        // report no diagnostic; preserve that uncertainty instead of guessing.
+        t!("Shading effect not confirmed")
     } else {
         native_phase_caption(phase)
     }
@@ -4778,6 +4912,8 @@ impl Panel {
         }
         #[cfg(target_os = "linux")]
         let mut memory_only_reset = false;
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let mut tearing_off = None;
         if show_advanced {
             let scope = self.store.active_scope(active_app);
             let mut fps_receipt = None;
@@ -4860,8 +4996,21 @@ impl Panel {
             // bypass current-runtime admission (including another game's
             // running profile which inherits this same default).
             let prepare_rate = can_prepare_rate_preferences(native_system_power, authenticated, live_scope);
-            let tearing_edited = tearing_with_help(rows, step, profile.allow_tearing)
+            let next_tearing = tearing_with_help(rows, step, profile.allow_tearing);
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if steam_skin && native_system_power && next_tearing == Some(false)
+                && self.store.active_profile(active_app).allow_tearing
+                && let Some(context) = rate_context
+                && let Some(original) = context.capture_managed_tearing_off(login)
+            {
+                // Capture before the edit and before async save: the
+                // verified write must not acquire whatever ticket is current later.
+                tearing_off = Some((context, login, scope, original));
+            }
+            let tearing_edited = next_tearing
                 .is_some_and(|next| self.store.update_active(active_app, |p| p.allow_tearing = next));
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if !tearing_edited { tearing_off = None; }
             changed |= tearing_edited;
             let tearing_receipt = if steam_skin && native_system_power && authenticated {
                 let selected = self.store.active_profile(active_app).allow_tearing;
@@ -4880,6 +5029,8 @@ impl Panel {
             let (half_live_proof, half_phase) = if rate_context.is_some() && native.half_rate_wake_epoch == Some(half_wake) {
                 native.half_rate_view_at(extra.half_rate_shading, Instant::now())
             } else { (None, NativePerfPhase::Unavailable) };
+            let half_reason = rate_context.filter(|_| native.half_rate_wake_epoch == Some(half_wake))
+                .and_then(|_| native.half_rate_reason_at(extra.half_rate_shading, Instant::now()));
             // Future-only profile preparation is not a renderer receipt.
             // Bind it separately, including the selected game even if its
             // profile is Global, and keep the original permission predicate.
@@ -4908,7 +5059,9 @@ impl Panel {
                     half_rate_receipt = Some(if prepare_rate {
                         native_phase_caption(NativePerfPhase::NextLaunch)
                     } else {
-                        half_rate_control_caption(if edited { NativePerfPhase::Selected } else { half_phase })
+                        if edited { half_rate_control_caption(NativePerfPhase::Selected) }
+                        else { half_reason.map_or_else(|| half_rate_control_caption(half_phase),
+                            |why| half_rate_observation_caption(why, half_phase)) }
                     });
                 }
             } else if steam_skin {
@@ -4916,6 +5069,7 @@ impl Panel {
                     cfg!(target_os = "linux"), f.app.state.playing.filter(|&app| app != 0),
                     active_app, half_phase,
                 );
+                let reason = half_reason.map_or(reason, |why| half_rate_observation_caption(why, half_phase));
                 // This is the saved choice, not a claim of active shading.
                 disabled_native_toggle(rows, HALF_RATE_ICON, t!("Half-rate shading"),
                     Some(extra.half_rate_shading), reason);
@@ -5560,6 +5714,20 @@ impl Panel {
                 scope_changed || pending_refresh_sync.is_some() || self.store.is_per_game_enabled(active_app),
                 false,
             );
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if let Some((context, login, scope, original)) = tearing_off
+                && previous_save.checked_add(1) == Some(self.saver.next_gen)
+                && self.store.active_scope(Some(context.app)) == scope
+                && !self.store.active_profile(Some(context.app)).allow_tearing
+            {
+                let proof = TearingOffReadback { app: context.app, scope, write_revision: self.saver.next_gen };
+                let saver = Arc::clone(&self.saver.shared);
+                let _ = f.app._rt.spawn_blocking(move || {
+                    if proof.wait(&saver) && original(context, login) {
+                        tracing::debug!("requested withdrawal of the original TEAR1 after verified Off");
+                    }
+                });
+            }
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             if let Some((before, app)) = hud_before.zip(hud_app) {
                 let selected = HudProfileValue::for_app(&self.store, app);
@@ -7575,6 +7743,26 @@ mod uiw07_native_performance_tests {
         ticket.ticket.output_generation += 1;
         ticket.phase = Applied { sequence: 3 };
         assert!(!lane.publish(scope, ScalingMode::Fit, Some(ticket)));
+    }
+
+    #[test]
+    fn w52_half_rate_reason_is_advisory_and_retires_with_view_or_ticket() {
+        use client::ingame::wire::HalfRateReason::*;
+        let ctx = egui::Context::default();
+        let scope = NativePerfContext { owner: 51, app: 71, playing_revision: 6 };
+        let profile = PerformanceProfile { half_rate_shading: true, ..Default::default() };
+        let at = Instant::now();
+        select_native_perf_scoped(&ctx, Some(scope), Some(8), Some(profile));
+        let feedback = NativePerfFeedback { ticket: w18_ticket(scope, 2, 9),
+            desired: true, phase: NativePerfPhase::Pending };
+        assert!(publish_native_half_rate_observation_at(&ctx, scope, Some((feedback, at)),
+            Some((WaitingForDraw, at))));
+        assert_eq!(native_perf_state(&ctx).half_rate_reason_at(true, at + NATIVE_RENDER_FRESH/2), Some(WaitingForDraw));
+        assert_eq!(native_perf_state(&ctx).half_rate_view_at(true, at + NATIVE_RENDER_FRESH/2).0, None);
+        assert_eq!(native_perf_state(&ctx).half_rate_reason_at(true, at + NATIVE_RENDER_FRESH), None);
+        assert_eq!(native_perf_state(&ctx).half_rate_reason_at(false, at + NATIVE_RENDER_FRESH/2), None);
+        select_native_perf_scoped(&ctx, Some(scope), Some(9), Some(profile));
+        assert_eq!(native_perf_state(&ctx).half_rate_reason_at(true, at + NATIVE_RENDER_FRESH/2), None);
     }
 
     #[test]

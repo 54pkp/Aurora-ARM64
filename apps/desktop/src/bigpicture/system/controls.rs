@@ -575,6 +575,8 @@ pub struct Controls {
     pub(in crate::bigpicture) mic_endpoint: Option<Target>,
     pub mic_volume_pct: Option<u8>,
     pub mic_muted: Option<bool>,
+    qam_mic_read_pending: bool,
+    qam_mic_absent: bool,
     pub pending_mixer: bool,
     qam_mixer_receipt: Option<QamMixerReceipt>,
     qam_output_receipt: Option<QamOutputReceipt>,
@@ -723,6 +725,18 @@ impl Controls {
         let endpoint = self.mic_endpoint.as_ref()?;
         if !mic_wire_source_matches(endpoint, self.mic_source_id.as_deref()?) { return None; }
         self.mic_volume_pct.map(|gain| gain.min(100))
+    }
+
+    /// The existing worker, not a missing gain, owns the transient read state.
+    pub(in crate::bigpicture) fn qam_microphone_read_pending(&self) -> bool {
+        self.qam_mic_read_pending
+    }
+
+    /// Only fresh complete source-inventory evidence may collapse the mic row.
+    pub(in crate::bigpicture) fn qam_microphone_confirmed_absent(&self) -> bool {
+        self.qam_mic_absent && !self.unavailable && !self.loading && !self.switching
+            && !self.pending_mixer && self.mic_source_id.is_none() && self.mic_endpoint.is_none()
+            && self.mic_volume_pct.is_none() && self.mic_muted.is_none()
     }
 
     /// Gain/mute gestures cannot adopt a default alias or stale source label.
@@ -964,6 +978,8 @@ pub(super) struct MixerSnapshot {
     pub mic_volume_pct: Option<u8>,
     pub mic_muted: Option<bool>,
     pub mic_target: Option<Target>,
+    /// Complete successful raw source inventory plus no independent positive source evidence.
+    pub observed_no_mic_source: bool,
     pub bt_audio_cards: Vec<BluetoothAudioCardInfo>,
 }
 
@@ -2473,6 +2489,9 @@ struct State {
     network_recheck_at: Option<Instant>,
     mixer_at: Option<Instant>,
     mixer_publish_floor: Option<Instant>,
+    // A changed output/card graph may also add or remove a microphone.
+    // Negative microphone evidence must not outlive that observation.
+    qam_mic_absence_floor: Option<Instant>,
     qam_invocation_generation: u64,
     qam_next_request: u64,
     qam_mixer_receipt: Option<QamMixerReceipt>,
@@ -3317,6 +3336,7 @@ impl State {
             // Pulse target happens to reuse an index.
             if !same_route || changed_settings_identity {
                 self.settings_output_generation=self.settings_output_generation.wrapping_add(1);
+                self.qam_mic_absence_floor = Some(now);
             }
             if !same_route {
                 self.qam_route_generation = self.qam_route_generation.wrapping_add(1);
@@ -3941,6 +3961,16 @@ impl State {
         state.wifi_receipt_epoch = self.wifi_receipt_epoch;
         state.wifi_disconnect_ticket = self.current_wifi_disconnect(now).map(|lease| lease.id);
         state.pending_mixer = self.mixer_busy();
+        state.qam_mic_read_pending = !state.unavailable
+            && (self.queued.read_mixer || self.active.read_mixer || self.active_fast.read_mixer);
+        state.qam_mic_absent = !state.loading && !state.pending_mixer
+            && self.fresh_mixer_sample(now).is_some_and(|(m, at)| {
+                now.checked_duration_since(at).is_some_and(|age| age < MIXER_SAMPLE_VALID)
+                    && self.mixer_publish_floor.is_none_or(|floor| at >= floor)
+                    && self.qam_mic_absence_floor.is_none_or(|floor| at >= floor)
+                    && m.observed_no_mic_source && m.mic_source_id.is_none()
+                    && m.mic_target.is_none() && m.mic_volume_pct.is_none() && m.mic_muted.is_none()
+            });
         if state.pending_mixer {
             status.can_set_mic = false;
         }

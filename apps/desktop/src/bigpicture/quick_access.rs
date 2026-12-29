@@ -3,7 +3,7 @@
 use super::focus::{Dir, Focus, Hit, Place, Scroller};
 use super::input::{self, Press, QamFpsPadHold, QamFpsPadTick};
 use super::menu::{
-    DrawerOpen, DrawerRows, active_downloads, avatar, clipped_child, drawer_panel, friend_is_online, friend_unread,
+    DrawerOpen, DrawerRows, active_downloads, avatar, clipped_child, drawer_panel, friend_unread,
     game_name, paint_vertical_scroll_fades, running_game, scroll_body, scroll_body_with_follow,
 };
 use super::nav_sound::{self, Cue};
@@ -1689,15 +1689,29 @@ fn finish_qam_popup_change(ctx: &egui::Context, bp: &BigPicture, f: &mut Frame<'
     ctx.request_repaint();
 }
 
-// Keep the same eligibility at cache rebuild, projection and dispatch.
-fn qam_friend_persona(state: &client::State, id: SteamId) -> Option<&model::Persona> {
-    if id == 0 || state.friends.get(&id) != Some(&model::Relationship::Friend) { return None; }
-    state.personas.get(&id).filter(|p| friend_is_online(p) || friend_unread(state, id) > 0)
+// Keep the same exact identity, unread and visible presence at cache rebuild,
+// projection and dispatch. Hidden game-only deltas cannot promote a row.
+struct QamFriendRow<'a> {
+    persona: &'a model::Persona,
+    presence: crate::shell::RemoteFriendPresence,
+    unread: usize,
+}
+
+fn qam_friend_row(state: &client::State, id: SteamId) -> Option<QamFriendRow<'_>> {
+    if state.steam_id == 0 || state.phase != client::state::Phase::LoggedIn
+        || id == 0 || id == state.steam_id
+        || state.friends.get(&id) != Some(&model::Relationship::Friend)
+    { return None; }
+    let persona = state.personas.get(&id).filter(|p| p.steam_id == id)?;
+    let presence = crate::shell::remote_friend_presence(state, persona);
+    let unread = friend_unread(state, id);
+    (presence.online() || unread > 0).then_some(QamFriendRow { persona, presence, unread })
 }
 
 #[derive(Default)]
 struct FriendRowsCache {
     legacy_owner_epoch: Option<(SteamId, u64)>,
+    owner_epoch: Option<(SteamId, u64)>,
     fingerprint: u64,
     initialized: bool,
     ids: Vec<SteamId>,
@@ -1705,25 +1719,27 @@ struct FriendRowsCache {
 
 impl FriendRowsCache {
     fn sync(&mut self, state: &client::State) -> &[SteamId] {
+        let owner_epoch = (state.steam_id, state.launch_epoch);
         let mut hasher = DefaultHasher::new();
         let mut count = 0usize;
         for &id in state.friends.keys() {
-            let Some(persona) = qam_friend_persona(state, id) else { continue };
+            let Some(row) = qam_friend_row(state, id) else { continue };
             count += 1;
             id.hash(&mut hasher);
-            persona.in_game().hash(&mut hasher);
-            friend_unread(state, id).hash(&mut hasher);
+            row.presence.fingerprint().hash(&mut hasher);
+            row.unread.hash(&mut hasher);
         }
         count.hash(&mut hasher);
         let fp = hasher.finish();
-        if !self.initialized || self.fingerprint != fp {
+        if !self.initialized || self.owner_epoch != Some(owner_epoch) || self.fingerprint != fp {
+            self.owner_epoch = Some(owner_epoch);
             self.fingerprint = fp;
             self.initialized = true;
             self.ids.clear();
-            self.ids.extend(state.friends.keys().copied().filter(|&id| qam_friend_persona(state, id).is_some()));
+            self.ids.extend(state.friends.keys().copied().filter(|&id| qam_friend_row(state, id).is_some()));
             self.ids.sort_by_key(|&id| {
-                let in_game = state.personas.get(&id).is_some_and(|p| p.in_game());
-                (Reverse(in_game), Reverse(friend_unread(state, id)), id)
+                let row = qam_friend_row(state, id).expect("same immutable eligible snapshot");
+                (Reverse(row.presence.playing()), Reverse(row.unread), id)
             });
             self.ids.truncate(20);
         }
@@ -5014,14 +5030,24 @@ fn paint_steam_qam_outer_backdrop(
     if is_ingame {
         return;
     }
+    let glass = (!acc_high_contrast).then(|| super::menu::root_glass_sample(
+        painter.ctx(), super::menu::DrawerEdge::Right, extent)).flatten();
+    let glass_extent = glass.map_or(extent, |glass| glass.extent);
     super::steam_ui::modal_backdrop_gl::paint_launcher_qam_backdrop(
         painter,
         bounds,
         panel_left,
         scale,
-        extent,
+        glass_extent,
         !acc_high_contrast,
     );
+    let exposed = Rect::from_min_max(bounds.min, pos2(panel_left.min(bounds.right()), bounds.bottom()));
+    if let Some(glass) = glass
+        && bounds.is_finite() && panel_left.is_finite() && exposed.intersect(painter.clip_rect()).is_positive()
+        && painter.opacity() >= 0.999
+        && (255.0 * super::steam_ui::modal_backdrop_paint::BACKGROUND_GLASS_DIM * glass.extent).round() > 0.0 {
+        super::menu::record_root_glass(painter.ctx(), glass);
+    }
 }
 
 /// Paint only the visible drawer, and use its same moving edge for pointer
@@ -6209,6 +6235,8 @@ fn show_with_geometry(
     let mut battery_open = None;
     let (panel, outside, content_pane) = if let Some(layout) = steam_layout {
         let is_ingame = bp.in_game() || drawer_surface;
+        super::menu::root_glass_motion(ui.ctx(), super::menu::DrawerEdge::Right, drawer.opened, now, drawer.closing,
+            OPEN_SECS, qam_instant_motion(f.app.prefs.bigpicture_instant_menus, qam_reduced_motion));
         paint_steam_qam_outer_backdrop(
             ui.painter(),
             layout.bounds,
@@ -12016,8 +12044,17 @@ fn steam_quick_settings_rows(
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let microphone_pct = resolve_microphone_pct(mic_level_pct, mic_live_pct, can_set_mic);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let microphone_placeholder = !f.app.demo && microphone_pct.is_none()
+        && !sys.controls.qam_microphone_confirmed_absent();
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let microphone_placeholder = false;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let microphone_disabled = if sys.controls.pending_mixer || sys.controls.switching { Some(t!("Busy")) }
-        else if !can_set_mic { Some(t!("Read-only")) } else { None };
+        else if microphone_placeholder {
+            if sys.controls.unavailable || f.app.exiting { Some(t!("Unavailable")) }
+            else if sys.controls.qam_microphone_read_pending() { Some(t!("Loading…")) }
+            else { Some(t!("Unknown")) }
+        } else if !can_set_mic { Some(t!("Read-only")) } else { None };
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let microphone_disabled = (!can_set_mic).then(|| t!("Read-only"));
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -12095,7 +12132,7 @@ fn steam_quick_settings_rows(
         && native_qam_uncovered(bp, &ctx);
     let availability = QuickSettingsAvailability {
         airplane_disabled, wifi_disabled, bluetooth_disabled, bluetooth_navigation_available,
-        brightness_disabled, microphone_disabled,
+        brightness_disabled, microphone_disabled, microphone_placeholder,
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         microphone_muted: mic_readback.and_then(|(_, _, gain, muted)| {
             let observed = gain?.min(100);
@@ -15650,7 +15687,7 @@ fn qam_friend_destination(
     }
     match intent {
         ActivityAction::OpenFriendsPage => Some(QamFriendDestination::FriendsPage),
-        ActivityAction::OpenChat(id) if qam_friend_persona(state, id).is_some() => {
+        ActivityAction::OpenChat(id) if qam_friend_row(state, id).is_some() => {
             Some(QamFriendDestination::FriendChat(id))
         }
         _ => None,
@@ -15671,15 +15708,15 @@ fn steam_friend_rows(
         owner_epoch: (state.steam_id, state.launch_epoch),
         compact: prefs.qam_friends_compact,
         friends: cache.sync(state).iter().filter_map(|&steam_id| {
-            let persona = qam_friend_persona(state, steam_id)?;
+            let row = qam_friend_row(state, steam_id)?;
             Some(FriendRowItem {
                 steam_id,
                 display_name: super::steam_skin_views::friend_display_name(
-                    persona, true, prefs.friends_nickname_parens,
+                    row.persona, true, prefs.friends_nickname_parens,
                 ),
-                status_text: crate::shell::status_text(state, persona),
-                status_color: crate::shell::status_color(rows.theme, persona),
-                unread: friend_unread(state, steam_id),
+                status_text: row.presence.text(state, row.persona),
+                status_color: row.presence.color(rows.theme),
+                unread: row.unread,
             })
         }).collect(),
     };
@@ -15688,9 +15725,9 @@ fn steam_friend_rows(
         rows.ui, rows.focus, rows.clip, rows.span, rows.y, rows.s, rows.active, rows.place,
         &model, gap12,
         |ui, id, rect| {
-            if let Some(persona) = state.personas.get(&id) {
+            if let Some(row) = qam_friend_row(state, id) {
                 let radius = egui::CornerRadius::same(1);
-                let uri = model::art::avatar(persona.avatar_hash.as_deref());
+                let uri = model::art::avatar(row.persona.avatar_hash.as_deref());
                 if !w::paint_cover(ui, rect, &uri, radius) {
                     w::skeleton(ui, theme, rect, radius);
                 }
@@ -15722,6 +15759,7 @@ fn m4_friends_host_routes_current_fixture_and_rejects_stale_friend_or_account() 
     let friend_id = 76561197965000020;
     let removed_id = 76561197965000030;
     state.steam_id = account;
+    state.phase = client::state::Phase::LoggedIn;
     state.launch_epoch = 9;
     let owner_epoch = (account, state.launch_epoch);
     state.friends.insert(friend_id, model::Relationship::Friend);
@@ -15772,20 +15810,25 @@ fn friend_rows(
     let state = &f.app.state;
     let ids = cache.sync(state);
     if ids.is_empty() {
-        rows.note(t!("No friends online"));
+        rows.note(if state.online() && state.phase == client::state::Phase::LoggedIn {
+            t!("No friends online")
+        } else {
+            t!("Unavailable")
+        });
     }
     let mut selected = None;
     let s = rows.s;
     let palette = SteamSkinPalette::steam_deck_dark();
     for &id in ids {
-        let Some(friend) = state.personas.get(&id) else { continue };
+        let Some(row) = qam_friend_row(state, id) else { continue };
+        let friend = row.persona;
         let rect = rows.next_rect(74.0);
         let (hit, steam_skin) = qa_tile(rows, Id::unique(("bp-qa-friend", id)), rect);
-        let color = crate::shell::status_color(rows.theme, friend);
+        let color = row.presence.color(rows.theme);
         if rect.intersects(rows.clip) {
             let av = Rect::from_center_size(rect.left_center() + vec2(38.0 * s, 0.0), vec2(46.0 * s, 46.0 * s));
             avatar(rows.ui, rows.theme, av, friend.avatar_hash.as_deref(), color, s);
-            let unread = friend_unread(state, id);
+            let unread = row.unread;
             let p = rows.ui.painter();
             let right = rect.right() - 16.0 * s;
             let right = if unread > 0 {
@@ -15809,7 +15852,7 @@ fn friend_rows(
                 p,
                 pos2(x, rect.bottom() - 12.0 * s),
                 Align2::LEFT_BOTTOM,
-                &crate::shell::status_text(state, friend),
+                &row.presence.text(state, friend),
                 w::font_medium(16.5 * s),
                 status_fg,
                 right - x,
@@ -15819,7 +15862,7 @@ fn friend_rows(
             selected = Some(id);
         }
     }
-    if let Some(id) = selected {
+    if let Some(id) = selected.filter(|&id| qam_friend_row(state, id).is_some()) {
         play_sound(rows.ui.ctx(), bp, f, Cue::Confirm);
         bp.open(Page::Chat(ChatTarget::Friend(id)), f.now);
         return true;
@@ -17216,6 +17259,8 @@ fn initial_focus_candidates_prioritize_running_game_and_cover_all_sections() {
 #[test]
 fn friend_rows_cache_sorts_in_game_and_unread_without_rebuilding_on_unchanged_state() {
     let mut state = client::State::default();
+    state.steam_id = 76561197960265730;
+    state.phase = client::state::Phase::LoggedIn;
     let online_id = 76561197960265731u64;
     let ingame_id = 76561197960265732u64;
     let offline_id = 76561197960265733u64;
@@ -17255,6 +17300,7 @@ fn w52_qam_offline_unread_uses_real_personas_and_preserves_rail_overflow() {
     let mut state = client::State::default();
     let mut cache = FriendRowsCache::default();
     state.steam_id = 100;
+    state.phase = client::state::Phase::LoggedIn;
     state.launch_epoch = 5;
     for id in 1..=23 {
         state.friends.insert(id, model::Relationship::Friend);
@@ -17283,6 +17329,72 @@ fn w52_qam_offline_unread_uses_real_personas_and_preserves_rail_overflow() {
     assert_eq!(cache.sync(&state), &(1..=20).collect::<Vec<SteamId>>());
     assert_eq!(qam_friend_destination((100,5), &state, ActivityAction::OpenChat(21)), None);
     assert_eq!(steam_rail_badges(&state).1, 7);
+}
+
+#[cfg(test)]
+#[test]
+fn w52_qam_hidden_game_delta_cannot_promote_sorted_or_displayed_friend() {
+    use super::steam_ui::qam::activity::ActivityAction;
+    let mut state = client::State::default();
+    state.steam_id = 100;
+    state.phase = client::state::Phase::LoggedIn;
+    state.launch_epoch = 9;
+    let hidden = 21;
+    let playing = 22;
+    let online = 23;
+    for id in [hidden, playing, online] {
+        state.friends.insert(id, model::Relationship::Friend);
+        state.personas.insert(id, model::Persona { steam_id: id, name: "fixture-same-name".into(),
+            state: PersonaState::Online, ..Default::default() });
+    }
+    state.personas.get_mut(&playing).unwrap().game_app_id = Some(570);
+    let p = state.personas.get_mut(&hidden).unwrap();
+    p.state = PersonaState::Invisible;
+    p.game_app_id = Some(730);
+    p.game_name = Some("hidden-game".into());
+    p.rich_status = Some("hidden-rich".into());
+
+    let mut cache = FriendRowsCache::default();
+    assert_eq!(cache.sync(&state), &[playing, online]);
+    assert_eq!(qam_friend_destination((100, 9), &state, ActivityAction::OpenChat(hidden)), None);
+    state.unread.insert(hidden, 8);
+    state.unread.insert(online, 9);
+    assert_eq!(cache.sync(&state), &[playing, online, hidden]);
+    let row = qam_friend_row(&state, hidden).unwrap();
+    assert!(!row.presence.online() && !row.presence.playing());
+    assert_eq!(row.presence.text(&state, row.persona), t!("Offline"));
+    assert_eq!(row.unread, 8);
+    assert!(!super::menu::friend_is_online(&state, row.persona));
+    assert_eq!(qam_friend_destination((100, 9), &state, ActivityAction::OpenChat(hidden)),
+        Some(QamFriendDestination::FriendChat(hidden)));
+    let fp = cache.fingerprint;
+    state.personas.get_mut(&hidden).unwrap().game_app_id = Some(440);
+    state.personas.get_mut(&hidden).unwrap().rich_status = Some("another-hidden-rich".into());
+    assert_eq!(cache.sync(&state), &[playing, online, hidden]);
+    assert_eq!(cache.fingerprint, fp, "unobservable game delta must not affect order");
+
+    state.personas.get_mut(&hidden).unwrap().state = PersonaState::Online;
+    assert_eq!(cache.sync(&state), &[hidden, playing, online]);
+    assert_ne!(cache.fingerprint, fp);
+    assert!(super::menu::friend_is_online(&state, qam_friend_row(&state, hidden).unwrap().persona));
+    state.link = client::Link::Offline;
+    assert_eq!(cache.sync(&state), &[online, hidden]);
+    assert_eq!(qam_friend_row(&state, hidden).unwrap().presence, crate::shell::RemoteFriendPresence::Unknown);
+    assert_eq!(qam_friend_destination((100, 9), &state, ActivityAction::OpenChat(hidden)),
+        Some(QamFriendDestination::FriendChat(hidden)));
+
+    state.personas.get_mut(&hidden).unwrap().steam_id = online;
+    assert_eq!(cache.sync(&state), &[online]);
+    assert_eq!(qam_friend_destination((100, 9), &state, ActivityAction::OpenChat(hidden)), None);
+    state.friends.insert(online, model::Relationship::Blocked);
+    assert!(cache.sync(&state).is_empty());
+    state.steam_id = 101;
+    state.launch_epoch += 1;
+    assert!(cache.sync(&state).is_empty());
+    assert_eq!(cache.owner_epoch, Some((101, 10)));
+    assert_eq!(qam_friend_destination((100, 9), &state, ActivityAction::OpenChat(online)), None);
+    assert_eq!(state.unread.get(&hidden), Some(&8));
+    assert_eq!(state.unread.get(&online), Some(&9));
 }
 
 #[cfg(test)]
@@ -18929,6 +19041,107 @@ fn w92_steam_decky_tab_hides_duplicate_outer_header_and_reclaims_top_space() {
         );
     }
     let _ = cal_s;
+}
+
+#[cfg(test)]
+#[test]
+fn w52_root_drawer_glass_direct_swap_keeps_real_paint_without_moving_panel_or_reusing_stale_scope() {
+    use super::menu::{self, DrawerEdge::{Left, Right}, RootGlassScope};
+    use super::steam_ui::main_menu::{self, MainMenuModel, MainMenuRoute, MainMenuScope};
+    let full = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
+    for s in [1.0_f32, 1.5] {
+        let ctx = egui::Context::default();
+        let _gl = super::steam_ui::modal_backdrop_gl::PowerBackdrop::new(&ctx, true);
+        let body = Rect::from_min_max(pos2(0.0, 40.0*s), pos2(1920.0, 1080.0-40.0*s));
+        let scope = RootGlassScope { owner: 17, login: 2, page: 3, playing: None, playing_revision: 5,
+            screen: full, body, picture_scale: s, ppp: 1.0, text_scale: 100, high_contrast: false };
+        let model = MainMenuModel { active_route: MainMenuRoute::Home, running_game: None, settings_update_pending: false };
+        let mut focus = Focus::default();
+        let mut scroll = Scroller::default();
+        let mut selection = main_menu::MainMenuSelection::default();
+        let palette = SteamSkinPalette::steam_deck_dark();
+        let mut draw = |side: menu::DrawerEdge, switch: Option<(menu::DrawerEdge, menu::DrawerEdge)>,
+                        scope: RootGlassScope, panel: f32, now: f64, closing: Option<f64>, instant: bool, visible: bool| {
+            let mut sigmas = Vec::new();
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(full), focused: true, ..Default::default() }, |ui| {
+                menu::begin_root_glass(ui.ctx(), Some((scope, side)), switch);
+                menu::root_glass_motion(ui.ctx(), side, 1.0, now, closing, 0.30, instant);
+                if !visible { return; }
+                if side == Left {
+                    focus.begin_drawer(ui, None, false, |_| false, true);
+                    let _ = main_menu::draw_with_shortcut(&mut focus, &mut scroll, &mut selection,
+                        MainMenuScope::default(), ui, full, s, panel, 0.0, false, false, false, false,
+                        &model, None, None, Some(body), scope.high_contrast);
+                } else {
+                    let (layout, scale) = LauncherQamFrame { full, body, picture_scale: s, auto_view: false }
+                        .layout(1.0, 100, scope.high_contrast, panel);
+                    assert_eq!(scale, s);
+                    // The production QAM uses the actual moving panel edge; a
+                    // zero extent must expose the whole body, not a wider pane.
+                    let p = ui.painter().with_clip_rect(full);
+                    paint_steam_qam_outer_backdrop(&p, layout.bounds, layout.panel_rect.left(), s, panel, false, scope.high_contrast);
+                    let _ = draw_steam_qam_panel(ui, layout, &palette, s, panel, false);
+                }
+                sigmas = super::steam_ui::modal_backdrop_gl::take_test_glass_sigmas(ui.ctx());
+                assert!(super::steam_ui::modal_backdrop_gl::take_test_glass_sigmas(ui.ctx()).is_empty());
+            });
+            out.textures_delta.clear();
+            let callbacks: Vec<Rect> = out.shapes.iter().filter_map(|sh| match &sh.shape {
+                egui::Shape::Callback(cb) => Some(cb.rect), _ => None,
+            }).collect();
+            let body_mask = out.shapes.iter().filter_map(|sh| match &sh.shape {
+                egui::Shape::Rect(r) if r.rect.top() == body.top() && r.rect.bottom() == body.bottom()
+                    && r.fill.r() == 0 && r.fill.g() == 0 && r.fill.b() == 0 && r.fill.a() > 0 => Some(r.fill.a()),
+                _ => None,
+            }).collect::<Vec<_>>();
+            assert_eq!(callbacks.len(), sigmas.len(), "actual admitted callbacks must match the painted output");
+            (callbacks, body_mask, sigmas)
+        };
+        let (left, mask, sigmas) = draw(Left, None, scope, 0.4, 1.0, None, false, true);
+        assert!(!sigmas.is_empty() && sigmas.iter().all(|x| (*x - 8.0*s*0.4).abs() < 0.001));
+        let alpha = (255.0 * 0.70 * 0.4_f32).round() as u8;
+        assert_eq!(mask, vec![alpha]);
+        assert!(left[0].left() > body.left());
+        let (right, mask, sigmas) = draw(Right, Some((Left, Right)), scope, 0.0, 1.1, None, false, true);
+        // Preserve the independently calibrated right 6 CSS point token.
+        // P2 sigma unification is separate; the normalized prior strength is continuous.
+        assert!(!sigmas.is_empty() && sigmas.iter().all(|x| (*x - 6.0*s*0.4).abs() < 0.001));
+        assert_eq!(mask, vec![alpha], "first right frame must match the actual prior paint");
+        assert_eq!(right[0], body, "new panel still starts fully retracted");
+        assert!(right.iter().skip(1).all(|r| !r.intersect(body).is_positive()));
+        let (_, mask, sigmas) = draw(Right, None, scope, 1.0, 1.5, None, false, true);
+        assert_eq!(mask, vec![179]);
+        assert!(!sigmas.is_empty() && sigmas.iter().all(|x| (*x - 6.0*s).abs() < 0.001));
+        let (left, mask, sigmas) = draw(Left, Some((Right, Left)), scope, 0.0, 1.6, None, false, true);
+        assert!(!sigmas.is_empty() && sigmas.iter().all(|x| (*x - 8.0*s).abs() < 0.001));
+        assert_eq!(mask, vec![179], "steady right-to-left must not flash clear");
+        assert_eq!(left[0], body);
+        let (_, closing, _) = draw(Left, None, scope, 0.35, 1.8, Some(1.7), false, true);
+        assert_eq!(closing.len(), 1);
+        assert!(closing[0] > 0 && closing[0] < 179);
+        let (_, reopened, _) = draw(Left, None, scope, 0.35, 1.9, None, false, true);
+        assert_eq!(reopened, closing, "same-side reversal starts at actual previous glass");
+        // A changed login, skipped actual paint, or no explicit swap cannot
+        // transfer that old amount to a new zero-edge drawer.
+        let changed = RootGlassScope { login: 9, ..scope };
+        let (callbacks, mask, _) = draw(Right, Some((Left, Right)), changed, 0.0, 2.0, None, false, true);
+        assert!(callbacks.is_empty() && mask.is_empty());
+        let (_, mask, _) = draw(Right, None, changed, 1.0, 2.1, None, false, true);
+        assert_eq!(mask, vec![179]);
+        let _ = draw(Right, None, changed, 1.0, 2.2, None, false, false);
+        let (callbacks, mask, _) = draw(Left, Some((Right, Left)), changed, 0.0, 2.3, None, false, true);
+        assert!(callbacks.is_empty() && mask.is_empty());
+        let _ = draw(Left, None, changed, 1.0, 2.4, None, false, true);
+        let (callbacks, mask, _) = draw(Right, None, changed, 0.0, 2.5, None, false, true);
+        assert!(callbacks.is_empty() && mask.is_empty());
+        let (_, mask, _) = draw(Right, None, changed, 1.0, 2.6, None, true, true);
+        assert_eq!(mask, vec![179], "reduced motion stays instant");
+        let (_, mask, _) = draw(Left, Some((Right, Left)), changed, 1.0, 2.7, None, true, true);
+        assert_eq!(mask, vec![179]);
+        let contrast = RootGlassScope { high_contrast: true, ..changed };
+        let (callbacks, mask, _) = draw(Right, Some((Left, Right)), contrast, 0.0, 2.8, None, false, true);
+        assert!(callbacks.is_empty() && mask.is_empty(), "contrast/geometry state may not inherit");
+    }
 }
 
 #[cfg(test)]

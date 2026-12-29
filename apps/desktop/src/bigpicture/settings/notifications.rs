@@ -1,6 +1,7 @@
 //! Notification, overlay, appearance, compatibility and keyboard settings.
 
 use super::*;
+use osk_prefs::OskPositionSurface;
 
 #[path = "notification_provider.rs"]
 pub(super) mod notification_provider;
@@ -279,18 +280,39 @@ pub(super) fn set_osk_position(
     settings: &mut SettingsState, ctx: &egui::Context, target: OskPositionMode,
     save: impl FnOnce(&OskPreferences),
 ) {
-    // Exactly the existing choice transaction. The offscreen fixture
-    // substitutes an in-memory callback for its real persistence only.
-    settings.osk_prefs.position = target;
-    settings.osk_prefs.sanitize();
-    save(&settings.osk_prefs);
-    publish_osk_prefs(ctx, &settings.osk_prefs);
+    let mut next = settings.osk_prefs.clone();
+    if !next.set_position_for(OskPositionSurface::Desktop, target) {
+        publish_osk_prefs(ctx, &settings.osk_prefs);
+        return;
+    }
+    next.sanitize();
+    let restore = DesktopPrefSave(DESKTOP_PREF_SAVE.replace(DesktopSaveState::Pending));
+    save(&next);
+    let receipt = DESKTOP_PREF_SAVE.get();
+    drop(restore);
+    // The signed host has a unit-returning writer. Its production write
+    // must report readback; existing isolated test hosts supply a fake sink.
+    if receipt == DesktopSaveState::Confirmed
+        || cfg!(test) && receipt == DesktopSaveState::Pending
+    {
+        settings.osk_prefs = next;
+        publish_osk_prefs(ctx, &settings.osk_prefs);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DesktopSaveState { Inactive, Pending, Confirmed, Failed }
+
+struct DesktopPrefSave(DesktopSaveState);
+impl Drop for DesktopPrefSave {
+    fn drop(&mut self) { DESKTOP_PREF_SAVE.set(self.0); }
 }
 
 // draw_settings_dropdown_host takes a synchronous FnOnce(&OskPreferences)
 // without a Frame. Transfer that one save's receipt into its owning egui
 // context in publish_osk_prefs; never keep warnings shared across UI frames.
 thread_local! {
+    static DESKTOP_PREF_SAVE: std::cell::Cell<DesktopSaveState> = const { std::cell::Cell::new(DesktopSaveState::Inactive) };
     static OSK_DROPDOWN_FEEDBACK: std::cell::Cell<Option<String>> = const { std::cell::Cell::new(None) };
 }
 const OSK_WARNING_KEY: &str = "aurora_osk_save_warning";
@@ -303,7 +325,18 @@ fn report_osk_save(result: std::io::Result<()>, emit: impl FnOnce(Action)) {
 }
 
 pub(super) fn persist_osk_prefs_or_toast(prefs: &OskPreferences, emit: impl FnOnce(Action)) {
-    report_osk_save(prefs.save_to_disk(), emit);
+    if DESKTOP_PREF_SAVE.get() == DesktopSaveState::Pending {
+        match prefs.save_confirmed() {
+            Ok(()) => DESKTOP_PREF_SAVE.set(DesktopSaveState::Confirmed),
+            Err(error) => {
+                DESKTOP_PREF_SAVE.set(DesktopSaveState::Failed);
+                tracing::warn!(kind = ?error.kind(), "could not confirm desktop keyboard position save");
+                emit(Action::Toast(t!("Keyboard setting save could not be confirmed.").into()));
+            }
+        }
+    } else {
+        report_osk_save(prefs.save_to_disk(), emit);
+    }
 }
 
 // Keep the legacy one-argument saver available to offline test hosts.
@@ -365,7 +398,7 @@ pub(super) fn osk_position_row(prefs: &OskPreferences, lang: i18n::Lang) -> Row 
     let pos_idx = OskPositionMode::ALL.iter().position(|&mode| mode == prefs.position).unwrap_or(0);
     choice(
         osk_position_dropdown::ROW_KEY,
-        t!("Keyboard position"),
+        &i18n::steam_loc_or("#Settings_Keyboard_Location_Desktop", t!("Initial Location (Desktop)")),
         t!("Dock at bottom, top, or automatically avoid the active text field."),
         prefs.position.display_name(lang).to_string(),
         pos_idx == 0,
@@ -2064,6 +2097,128 @@ fn save_trigger_clicks_confirmed(next: &OskPreferences) -> std::io::Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NativeKeyboardChoice {
+    OverlayPosition(OskPositionMode),
+    Current(OskInputLanguage),
+    Toggle(OskInputLanguage),
+    MoveEarlier(OskInputLanguage),
+}
+
+impl NativeKeyboardChoice {
+    fn apply(self, prefs: &mut OskPreferences) -> bool {
+        match self {
+            Self::OverlayPosition(mode) => prefs.set_position_for(OskPositionSurface::GameOverlay, mode),
+            Self::Current(lang) => prefs.select_layout(lang),
+            Self::Toggle(lang) => prefs.toggle_language(lang),
+            Self::MoveEarlier(lang) => prefs.move_layout_earlier(lang),
+        }
+    }
+}
+
+fn commit_native_keyboard_choice(
+    prefs: &mut OskPreferences, before: &OskPreferences, choice: NativeKeyboardChoice,
+    save: impl FnOnce(&OskPreferences) -> std::io::Result<()>,
+) -> std::io::Result<bool> {
+    if prefs != before { return Ok(false); }
+    let mut next = before.clone();
+    if !choice.apply(&mut next) { return Ok(false); }
+    next.sanitize();
+    save(&next)?;
+    *prefs = next;
+    Ok(true)
+}
+
+fn apply_native_keyboard_choice(
+    bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context,
+    visit: osk_position_dropdown::KeyboardPrefsVisit, before: &OskPreferences,
+    choice: NativeKeyboardChoice,
+) {
+    if !quick_chat::surface_live(bp, ctx) || ctx.will_discard()
+        || ctx.current_pass_index() != 0 || f.app.demo || f.app.exiting
+        || osk_position_dropdown::KeyboardPrefsVisit::for_root(bp, ctx) != visit
+    { return; }
+    match commit_native_keyboard_choice(&mut bp.settings.osk_prefs, before, choice, OskPreferences::save_confirmed) {
+        Ok(true) => publish_osk_prefs(ctx, &bp.settings.osk_prefs),
+        Ok(false) => {}
+        Err(_) => f.actions.push(Action::Toast(t!("Keyboard setting save could not be confirmed.").into())),
+    }
+}
+
+fn osk_overlay_location_row(
+    prefs: &OskPreferences, lang: i18n::Lang, visit: osk_position_dropdown::KeyboardPrefsVisit,
+) -> Row {
+    let position = prefs.position_for(OskPositionSurface::GameOverlay);
+    let modes = OskPositionMode::ALL;
+    let selected = modes.iter().position(|mode| *mode == position);
+    let keys = modes.into_iter().map(|mode| (visit.option_key(mode.display_name_en()), mode.display_name(lang).to_owned()));
+    let before = prefs.clone();
+    choice("osk-position-overlay",
+        &i18n::steam_loc_or("#Settings_Keyboard_Location_Overlay", t!("Initial Location (Overlay)")),
+        t!("Dock at bottom, top, or automatically avoid the active text field."),
+        position.display_name(lang).into(), false, false,
+        keyed_menu_step(keys, selected, move |bp, f, ctx, change| {
+            let ChoiceChange::Pick(index) = change else { return; };
+            if let Some(&mode) = modes.get(index) {
+                apply_native_keyboard_choice(bp, f, ctx, visit, &before, NativeKeyboardChoice::OverlayPosition(mode));
+            }
+        }))
+}
+
+fn osk_layout_rows(
+    prefs: &OskPreferences, lang: i18n::Lang, visit: osk_position_dropdown::KeyboardPrefsVisit,
+) -> Vec<Row> {
+    let mut actions = Vec::new();
+    let mut entries = Vec::new();
+    for input in OskInputLanguage::ALL {
+        let enabled = prefs.enabled_languages.contains(&input);
+        if enabled && prefs.enabled_languages.len() == 1 { continue; }
+        let name = input.display_name(lang);
+        let label = if enabled { t!("Disable {layout}", layout=name) } else { t!("Enable {layout}", layout=name) };
+        entries.push((visit.option_key(&format!("toggle:{}", input.bcp47())), label.to_owned()));
+        actions.push(NativeKeyboardChoice::Toggle(input));
+    }
+    for &input in prefs.enabled_languages.iter().skip(1) {
+        let name = input.display_name(lang);
+        entries.push((visit.option_key(&format!("earlier:{}", input.bcp47())),
+            t!("Move {layout} earlier", layout=name).to_owned()));
+        actions.push(NativeKeyboardChoice::MoveEarlier(input));
+    }
+    let before = prefs.clone();
+    let mut rows = vec![
+        Row::Info {
+            label: i18n::steam_loc_or("#Settings_Keyboard_ActiveKeyboards", t!("Active Keyboards")).into(),
+            value: String::new(),
+        },
+        choice("osk-edit-layouts",
+            &i18n::steam_loc_or("#Settings_Keyboard_SelectKeyboards", t!("Select Available Keyboards")),
+            t!("Use the Globe key to switch among active keyboards."),
+            i18n::steam_loc_or("#Settings_Keyboard_ActiveKeyboards_Edit", t!("Edit")).into(), false, false,
+            keyed_menu_step(entries, None, move |bp, f, ctx, change| {
+                let ChoiceChange::Pick(index) = change else { return; };
+                if let Some(&action) = actions.get(index) {
+                    apply_native_keyboard_choice(bp, f, ctx, visit, &before, action);
+                }
+            })),
+    ];
+    for &input in &prefs.enabled_languages {
+        let selected = prefs.current_layout == Some(input);
+        let name = input.display_name(lang);
+        let label = if selected {
+            let current = i18n::steam_loc_or("#Settings_Keyboard_CurrentLayout", t!("Current Layout"));
+            format!("{name} · {current}")
+        } else { name.to_owned() };
+        let before = prefs.clone();
+        rows.push(Row::Button {
+            key: visit.option_key(&format!("osk-current:{}", input.bcp47())),
+            icon: icons::KEYBOARD, label, danger: false, checked: selected,
+            act: act(move |bp, f, ctx| apply_native_keyboard_choice(
+                bp, f, ctx, visit, &before, NativeKeyboardChoice::Current(input))),
+        });
+    }
+    rows
+}
+
 pub(super) fn keyboard_rows(bp: &mut BigPicture, ctx: &egui::Context) -> Vec<Row> {
     if !bp.settings.osk_prefs_loaded {
         bp.settings.osk_prefs_loaded = true;
@@ -2084,16 +2239,13 @@ pub(super) fn keyboard_rows(bp: &mut BigPicture, ctx: &egui::Context) -> Vec<Row
     ) / f32::from(
         osk_prefs::TRACKPAD_SENSITIVITY_MAX - osk_prefs::TRACKPAD_SENSITIVITY_MIN,
     );
-    let active_langs_summary: String = prefs
-        .enabled_languages
-        .iter()
-        .map(|l| l.short_label())
-        .collect::<Vec<_>>()
-        .join(" · ");
+    let visit = osk_position_dropdown::KeyboardPrefsVisit::for_root(bp, ctx);
+    visit.publish(ctx);
 
     let mut out = vec![
         osk_theme_row(&prefs, lang),
         osk_position_row(&prefs, lang),
+        osk_overlay_location_row(&prefs, lang, visit),
         slider_choice(
             "osk-scale",
             t!("Keyboard scale"),
@@ -2136,40 +2288,8 @@ pub(super) fn keyboard_rows(bp: &mut BigPicture, ctx: &egui::Context) -> Vec<Row
                 publish_osk_prefs(ctx, &bp.settings.osk_prefs);
             }),
         ),
-        Row::Info {
-            label: t!("Active input languages").into(),
-            value: active_langs_summary,
-        },
     ];
-
-    for input_lang in [
-        OskInputLanguage::EnUsQwerty,
-        OskInputLanguage::RuRu,
-        OskInputLanguage::ZhCnPinyin,
-    ] {
-        let enabled_now = prefs.enabled_languages.contains(&input_lang);
-        let is_last_enabled = enabled_now && prefs.enabled_languages.len() <= 1;
-        let note = if is_last_enabled {
-            t!("At least one input language must remain active.")
-        } else if input_lang == OskInputLanguage::ZhCnPinyin {
-            t!("Local-only Chinese Pinyin IME (zero cloud keystroke telemetry).")
-        } else {
-            ""
-        };
-        out.push(toggle_enabled(
-            format!("osk-lang-{}", input_lang.bcp47()),
-            input_lang.display_name(lang),
-            note,
-            enabled_now,
-            !is_last_enabled,
-            act(move |bp, f, ctx| {
-                if bp.settings.osk_prefs.toggle_language(input_lang) {
-                    persist_osk_prefs_or_toast(&bp.settings.osk_prefs, |a| f.actions.push(a));
-                    publish_osk_prefs(ctx, &bp.settings.osk_prefs);
-                }
-            }),
-        ));
-    }
+    out.extend(osk_layout_rows(&prefs, lang, visit));
     // Native order: active keyboards, then trackpad input, then quick chat.
     out.push(Row::Info { label: t!("Trackpad Input").into(), value: String::new() });
     let expected = prefs.trigger_clicks;
@@ -3218,5 +3338,60 @@ mod notif_persist_tests {
         assert_eq!(policy.corner, notif_rules::ToastCorner::TopRight);
         assert_eq!(NOTIF_FILE_STATE.get(), (NotifRead::Saved, None));
         assert_eq!(load_notif_policy_from_path(&good).unwrap(), policy);
+    }
+}
+
+
+#[cfg(test)]
+mod w52_osk_position_settings_tests {
+    use super::*;
+
+    #[test]
+    fn w52_osk_choice_requires_current_before_image_and_verified_write() {
+        let mut prefs = OskPreferences::default();
+        let before = prefs.clone();
+        let rejected = commit_native_keyboard_choice(
+            &mut prefs, &before, NativeKeyboardChoice::Current(OskInputLanguage::RuRu),
+            |_| panic!("unsupported layout must not write"),
+        );
+        assert_eq!(rejected.unwrap(), false);
+        let failure = commit_native_keyboard_choice(
+            &mut prefs, &before, NativeKeyboardChoice::OverlayPosition(OskPositionMode::DockTop),
+            |_| Err(std::io::ErrorKind::InvalidData.into()),
+        );
+        assert!(failure.is_err());
+        assert_eq!(prefs, before);
+        assert!(commit_native_keyboard_choice(
+            &mut prefs, &before, NativeKeyboardChoice::OverlayPosition(OskPositionMode::DockTop),
+            |saved| {
+                assert_eq!(saved.position_for(OskPositionSurface::Desktop), before.position);
+                assert_eq!(saved.position_for(OskPositionSurface::GameOverlay), OskPositionMode::DockTop);
+                Ok(())
+            },
+        ).unwrap());
+        assert!(!commit_native_keyboard_choice(
+            &mut prefs, &before, NativeKeyboardChoice::Current(OskInputLanguage::EnUsQwerty),
+            |_| panic!("stale picker cannot write"),
+        ).unwrap());
+    }
+
+    #[test]
+    fn w52_osk_desktop_readback_rejection_keeps_current_context_and_overlay() {
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+        let before = bp.settings.osk_prefs.clone();
+        publish_osk_prefs(&ctx, &before);
+        set_osk_position(&mut bp.settings, &ctx, OskPositionMode::DockTop, |requested| {
+            assert_eq!(requested.position, OskPositionMode::DockTop);
+            assert_eq!(requested.position_for(OskPositionSurface::GameOverlay), before.position);
+            DESKTOP_PREF_SAVE.set(DesktopSaveState::Failed);
+        });
+        assert_eq!(bp.settings.osk_prefs, before);
+        assert_eq!(ctx.data(|d| d.get_temp::<OskPreferences>(Id::unique(OSK_PREFS_CTX_KEY))), Some(before.clone()));
+        set_osk_position(&mut bp.settings, &ctx, OskPositionMode::DockTop, |_| {
+            DESKTOP_PREF_SAVE.set(DesktopSaveState::Confirmed);
+        });
+        assert_eq!(bp.settings.osk_prefs.position, OskPositionMode::DockTop);
+        assert_eq!(bp.settings.osk_prefs.position_for(OskPositionSurface::GameOverlay), before.position);
     }
 }

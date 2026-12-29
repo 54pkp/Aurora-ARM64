@@ -296,6 +296,9 @@ pub(crate) struct QuickSettingsAvailability {
     pub bluetooth_navigation_available: bool,
     pub brightness_disabled: Option<&'static str>,
     pub microphone_disabled: Option<&'static str>,
+    /// Reserve the original rail while the provider cannot yet attest gain
+    /// or definite absence. This never supplies a value or input capability.
+    pub microphone_placeholder: bool,
     /// Readback from the same physical source as the displayed gain; not a write credential.
     pub microphone_muted: Option<bool>,
     pub night_mode_disabled: Option<&'static str>,
@@ -810,7 +813,9 @@ fn quick_level_reasons(
         }),
         if model.volume_pct.is_none() { Some(t!("Unknown")) }
         else if !model.can_set_volume { Some(t!("Read-only")) } else { None },
-        model.microphone_pct.and(availability.microphone_disabled),
+        if model.microphone_pct.is_some() || availability.microphone_placeholder {
+            availability.microphone_disabled.or_else(|| model.microphone_pct.is_none().then(|| t!("Unknown")))
+        } else { None },
     ]
 }
 
@@ -890,7 +895,7 @@ impl QuickRowsLayout {
             headers[section] = header;
             y = header.bottom() + panel_paint::SECTION_HEADER_GAP_CSS * s;
             for &index in range {
-                if index == 2 && model.microphone_pct.is_none() { continue; }
+                if index == 2 && model.microphone_pct.is_none() && !availability.microphone_placeholder { continue; }
                 if index >= 8 && !enabled[index] { continue; }
                 let height = if index < 3 { panel_paint::SLIDER_ROW_HEIGHT_CSS }
                     else { panel_paint::TOGGLE_ROW_HEIGHT_CSS };
@@ -1674,12 +1679,11 @@ pub(crate) fn draw_scoped_quick_settings_sections(
     {
         intent = Some(Intent::SetVolume(next));
     }
-    if let Some(mic_pct) = model.microphone_pct
-        && let Some(next) = draw_slider(
+    if let Some(next) = draw_slider(
             2,
             focus,
-            microphone_icon(availability.microphone_muted),
-            Some(mic_pct),
+            microphone_icon(model.microphone_pct.and(availability.microphone_muted)),
+            model.microphone_pct,
             0,
             availability.microphone_disabled.is_none(),
             drag.microphone,
@@ -2814,6 +2818,93 @@ mod tests {
             out.textures_delta.clear();
             assert!(out.shapes.iter().any(|shape| matches!(&shape.shape,
                 egui::Shape::Text(t) if t.galley.text() == brightness[0])));
+        }
+    }
+
+    #[test]
+    fn w52_qam_mic_pending_keeps_stock_rail_without_focus_and_retires_old_contact() {
+        use egui::{Event, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
+        for s in [1.0, 1.25, 1.5] {
+            let ctx = egui::Context::default();
+            ctx.options_mut(|opts| opts.max_passes = 1.try_into().unwrap());
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 800.0));
+            let pane = Rect::from_min_size(egui::pos2(420.0, 20.0), vec2(440.0, 760.0));
+            let model = QuickSettingsSectionsModel {
+                brightness_pct: Some(40), can_set_brightness: true, volume_pct: Some(50),
+                volume_muted: false, can_set_volume: true, microphone_pct: Some(41),
+                airplane_mode: Some(false), wifi_enabled: Some(false), bluetooth_enabled: Some(false),
+                night_mode: Some(false), auto_scale_ui: Some(false),
+            };
+            let pending = QuickSettingsSectionsModel { microphone_pct: None, ..model };
+            let ready = QuickSettingsAvailability::default();
+            let waiting = QuickSettingsAvailability { microphone_placeholder: true,
+                microphone_disabled: Some(t!("Loading…")), ..ready };
+            let span = panel_paint::qam_content_span(pane, s);
+            let live_layout = QuickRowsLayout::new(pane, span, pane.top(), s, &model, ready);
+            let waiting_layout = QuickRowsLayout::new(pane, span, pane.top(), s, &pending, waiting);
+            let absent_layout = QuickRowsLayout::new(pane, span, pane.top(), s, &pending, ready);
+            assert_eq!(live_layout.rows[2].unwrap().rect, waiting_layout.rows[2].unwrap().rect);
+            assert_eq!(live_layout.headers[2], waiting_layout.headers[2]);
+            assert!(!waiting_layout.rows[2].unwrap().enabled);
+            assert!(absent_layout.rows[2].is_none());
+            assert!(absent_layout.headers[2].top() < waiting_layout.headers[2].top());
+            let geometry = panel_paint::qam_slider_geometry(live_layout.rows[2].unwrap().rect,
+                span, QamRowIcon::Microphone, s);
+            let point = geometry.thumb_center(0.8);
+            let touch = |phase, pos| Event::Touch { device_id: TouchDeviceId(1), id: TouchId(1),
+                phase, pos, force: None };
+            let primary = |pressed, pos| Event::PointerButton {
+                pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+            };
+            let id = row_id("microphone");
+            let mut focus = Focus::default();
+            let mut time = 0.0;
+            let mut frame = |m: &QuickSettingsSectionsModel, avail: QuickSettingsAvailability,
+                endpoint: Option<u64>, events: Vec<Event>, step: i32| {
+                time += 0.025;
+                let mut result = (None, false, false);
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen),
+                    time: Some(time), focused: true, events, ..Default::default() }, |ui| {
+                    // Deliberately challenge the old logical focus even when unreadable.
+                    focus.current = Some(id);
+                    focus.begin(ui, None, false);
+                    let scope = QuickSettingsDragScope {
+                        account: 1, login: 1, launch_epoch: 1, game: None,
+                        launch_revision: 0, drawer: 1, visit: 1, page_visit: 1,
+                        configure: Some(1), viewport: ui.ctx().viewport_id(),
+                        pixels_per_point: ui.ctx().pixels_per_point().to_bits(), bounds: pane,
+                    };
+                    let (_, action) = draw_scoped_quick_settings_sections(ui, &mut focus,
+                        Some(id), step, pane, pane, pane.top(), s, true, false, Place::Page,
+                        m, avail, QuickSettingsDragTargets { scope: Some(scope), microphone: endpoint,
+                            ..Default::default() });
+                    result = (action, focus.exists(id), focus.was_steppable(id));
+                });
+                let reason = out.shapes.iter().any(|shape| matches!(&shape.shape,
+                    egui::Shape::Text(text) if text.galley.text().contains(t!("Microphone"))
+                        && text.galley.text().contains(t!("Loading…"))));
+                out.textures_delta.clear();
+                (result, reason)
+            };
+            assert_eq!(frame(&model, ready, Some(1), vec![], 0).0, (None, true, true));
+            assert!(matches!(frame(&model, ready, Some(1), vec![
+                touch(TouchPhase::Start, point), Event::PointerMoved(point), primary(true, point),
+            ], 0).0.0, Some(QuickSettingsSectionIntent::SetMicrophone(_))));
+            assert_eq!(frame(&pending, waiting, None, vec![
+                touch(TouchPhase::Move, point), Event::PointerMoved(point),
+            ], 1), ((None, false, false), true));
+            // Returning at the same geometry with a new endpoint cannot borrow
+            // the old touch release or old rail-step witness.
+            assert_eq!(frame(&model, ready, Some(2), vec![
+                touch(TouchPhase::End, point), primary(false, point), Event::PointerGone,
+            ], 1).0, (None, true, true));
+            assert_eq!(frame(&model, ready, Some(2), vec![], 0).0, (None, true, true));
+            assert_eq!(frame(&model, ready, Some(2), vec![], 1).0,
+                (Some(QuickSettingsSectionIntent::SetMicrophone(46)), true, true));
+            assert_eq!(frame(&model, QuickSettingsAvailability {
+                microphone_disabled: Some(t!("Read-only")), ..ready }, None, vec![], 1).0,
+                (None, true, false));
+            assert_eq!(frame(&pending, ready, None, vec![], 1).0, (None, false, false));
         }
     }
 

@@ -449,6 +449,34 @@ fn deck_filter_options(selected: DeckFilter) -> [Choice; 2] {
     })
 }
 
+fn player_filter_labels(lang: i18n::Lang) -> [&'static str; 2] {
+    const SINGLE: &str = "Single-player games";
+    const SHARED_SCREEN: &str = "Local multiplayer (shared or split screen)";
+    let [single, local] = match lang {
+        i18n::Lang::English => [SINGLE, SHARED_SCREEN],
+        i18n::Lang::SimplifiedChinese => ["单人游戏", "本地多人（同屏或分屏）"],
+        i18n::Lang::French => ["Jeux en solo", "Multijoueur local (écran commun ou scindé)"],
+        i18n::Lang::Spanish => ["Juegos para un jugador", "Multijugador local (pantalla compartida o dividida)"],
+        i18n::Lang::Russian => ["Одиночные игры", "Локальная игра (общий или разделённый экран)"],
+    };
+    [
+        library_filter_catalog_or(t!("Single-player games|library-filter", @lang lang), SINGLE, single),
+        library_filter_catalog_or(t!("Local multiplayer (shared or split screen)|library-filter", @lang lang), SHARED_SCREEN, local),
+    ]
+}
+
+fn ready_filter_label(lang: i18n::Lang) -> &'static str {
+    const EN: &str = "Ready to launch";
+    let fallback = match lang {
+        i18n::Lang::English => EN,
+        i18n::Lang::SimplifiedChinese => "准备就绪",
+        i18n::Lang::French => "Prêts à démarrer",
+        i18n::Lang::Spanish => "Listos para iniciar",
+        i18n::Lang::Russian => "Готовые к запуску",
+    };
+    library_filter_catalog_or(t!("Ready to launch|library-filter", @lang lang), EN, fallback)
+}
+
 fn choices(group: Group, m: &LibraryModel, selection: &FilterValues) -> Vec<Choice> {
     let mut rows = Vec::new();
     let mut add = |id: Id, label: &str, checked: bool, action| {
@@ -462,21 +490,28 @@ fn choices(group: Group, m: &LibraryModel, selection: &FilterValues) -> Vec<Choi
     let cat = |n: u32| Id::unique(("gap16-category", n));
     match group {
         Group::Mode | Group::Features => {
+            let modes;
+            let features;
             let items: &[(u32, &str)] = if group == Group::Mode {
-                &[
-                    (2, t!("Single-player")),
+                let [single, local_shared_screen] = player_filter_labels(i18n::language());
+                modes = [
+                    (2, single),
                     (1, t!("Multi-player")),
                     (9, t!("Co-op")),
-                    (24, t!("Shared/split screen")),
-                ]
+                    // Category 24 means shared/split screen, not the
+                    // broader local co-op / local multiplayer union.
+                    (24, local_shared_screen),
+                ];
+                &modes
             } else {
-                &[
+                features = [
                     (29, t!("Steam Trading Cards")),
                     (30, t!("Workshop")),
                     (22, t!("Achievements")),
                     (44, t!("Remote Play Together")),
                     (23, t!("Steam Cloud")),
-                ]
+                ];
+                &features
             };
             for &(n, label) in items {
                 add(
@@ -489,7 +524,7 @@ fn choices(group: Group, m: &LibraryModel, selection: &FilterValues) -> Vec<Choi
         }
         Group::Status => {
             if let Some(ready) = selection.ready {
-                add(Id::unique("gap16-ready-to-play"), t!("Ready to Play"), ready, LibraryAction::ToggleReady);
+                add(Id::unique("gap16-ready-to-play"), ready_filter_label(i18n::language()), ready, LibraryAction::ToggleReady);
             }
             for scope in [
                 InstallScope::All,
@@ -669,7 +704,7 @@ pub(super) fn ready_choice(
 }
 
 fn paint_ready_choice(ui: &Ui, focus: &mut Focus, rect: Rect, clip: Rect, checked: bool, scale: f32) -> Hit {
-    let label = t!("Ready to play");
+    let label = ready_filter_label(i18n::language());
     let hit = button(ui, focus, ready_id(), rect, clip, label);
     let p = ui.painter().with_clip_rect(rect.intersect(clip).intersect(ui.clip_rect()));
     let box_size = (19.0 * scale).min(rect.height() * 0.66).min(rect.width() * 0.24);
@@ -905,7 +940,7 @@ pub(super) fn draw(
                 stage_ready = Some(!checked);
             } else if editing.is_some() {
                 line(&p, ready.left_center() + vec2(20. * u, 0.), ready.width() - 40. * u,
-                    t!("Ready to play"), 28. * u, MUTED, false);
+                    ready_filter_label(i18n::language()), 28. * u, MUTED, false);
             }
             detail_y += 83.;
         }
@@ -1477,9 +1512,6 @@ fn centered_groups(m: &LibraryModel, selection: &FilterValues) -> Vec<(Group, Ve
         if group == Group::Status {
             // The top tick is a read-only summary. The actual installed facet
             // lives here, immediately after the one and only Ready checkbox.
-            if let Some(ready) = rows.iter_mut().find(|row| row.id == Id::unique("gap16-ready-to-play")) {
-                ready.label = t!("Ready to play|library-filter").into();
-            }
             let index = usize::from(selection.ready.is_some());
             if let Some(old) = rows.iter().position(|row| row.id == drawer_scope_id(InstallScope::InstalledLocal)) {
                 let mut row = rows.remove(old);
@@ -1895,7 +1927,7 @@ pub(super) fn draw_centered_live(state:&mut LibraryFilterDrawerState,ui:&mut Ui,
         let chosen=selection.steamos==mode;
         let desc=match mode{
             SteamOsFilter::Compatible=>t!("Show only games compatible with SteamOS."),
-            SteamOsFilter::CompatibleOrUntested=>t!("Show compatible and untested games."),
+            SteamOsFilter::CompatibleOrUntested=>steamos_compatible_or_untested_filter_description(lang),
             SteamOsFilter::All=>t!("Show all games, including those that may not run well on SteamOS."),
         };
         let (r, activated) = draw_steamos_filter_row(&body, &paintp, &mut state.focus,
@@ -2170,6 +2202,93 @@ mod w40_library_filter_tests {
             games: Vec::new(), collections: Vec::new(), shortcuts: Vec::new(),
             can_manage_local_collections: false, remote_play_notice: None,
             loading_library: false, offline_library_empty: false,
+        }
+    }
+
+    #[test]
+    fn w52_context_copy_keeps_category_keys_and_ready_action() {
+        let m = model(LibraryTab::AllGames, "");
+        let mut selected = FilterValues::from_model(&m, None);
+        selected.categories.insert(24);
+        selected.ready = Some(false);
+        let groups = centered_groups(&m, &selected);
+        let modes = &groups[0].1;
+        let [single, local] = player_filter_labels(i18n::language());
+        assert_eq!(modes.len(), 4);
+        for (row, category) in modes.iter().zip([2_u32, 1, 9, 24]) {
+            assert_eq!(row.id, Id::unique(("gap16-category", category)));
+            assert_eq!(row.action, Some(LibraryAction::ToggleCategory(category)));
+            assert_eq!(row.checked, category == 24);
+        }
+        assert_eq!(modes[0].label, single);
+        assert_eq!(modes[3].label, local);
+        let ready = &groups[1].1[0];
+        assert_eq!(ready.action, Some(LibraryAction::ToggleReady));
+        assert_eq!(ready.label, ready_filter_label(i18n::language()));
+        assert!(!ready.checked);
+        assert_eq!(player_filter_labels(i18n::Lang::English),
+            ["Single-player games", "Local multiplayer (shared or split screen)"]);
+        assert_eq!(player_filter_labels(i18n::Lang::SimplifiedChinese),
+            ["单人游戏", "本地多人（同屏或分屏）"]);
+        assert_eq!(ready_filter_label(i18n::Lang::SimplifiedChinese), "准备就绪");
+        assert_eq!(library_filter_catalog_or("catalog", "English", "fallback"), "catalog");
+        assert_eq!(library_filter_catalog_or("English", "English", "fallback"), "fallback");
+        assert!(SteamOsFilter::CompatibleOrUntested.includes(Some(0)));
+        assert!(SteamOsFilter::CompatibleOrUntested.includes(Some(2)));
+        assert!(!SteamOsFilter::CompatibleOrUntested.includes(Some(1)));
+        assert!(!SteamOsFilter::Compatible.includes(Some(0)));
+    }
+
+    #[test]
+    fn w52_context_copy_keeps_labels_in_wrapped_filter_rows() {
+        let ctx = egui::Context::default();
+        let mut observations = Vec::new();
+        let mut wrapped = false;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let p = ui.painter();
+            for lang in i18n::Lang::ALL {
+                let [single, local] = player_filter_labels(lang);
+                let [_, only, mixed, _] = steamos_filter_labels(lang);
+                for scale in [1.0_f32, 1.25, 1.42, 1.5] {
+                    for width in [188.0_f32, 300.0, 581.5] {
+                        let view = Rect::from_min_size(Pos2::ZERO, vec2(width, 800.0));
+                        let minimum = (29.0 * scale).max(paint::MIN_HIT_TARGET_PX);
+                        for label in [single, local, ready_filter_label(lang)] {
+                            let choice = Choice { id: Id::NULL, label: label.into(), checked: false, action: None };
+                            let h = checkbox_height(p, view, minimum, scale, &choice);
+                            let layout = FacetCheckboxLayout::new(view, 0.0, h, scale);
+                            let text_h = row_text_height(p, layout.label.width(), label, 14.0 * scale, 0.0);
+                            observations.push((lang, scale, width, label,
+                                h >= minimum && text_h > 0.0 && text_h <= layout.label.height() + 0.1
+                                    && layout.label.left() > layout.row.left() + 28.0 * layout.unit
+                                    && layout.row.contains_rect(layout.label)));
+                        }
+                        let columns = SteamosRowColumns::new(width, scale);
+                        let icons = columns.icons(view, view);
+                        for (label, size, line_height) in [
+                            (only, 16.0, 24.0),
+                            (mixed, 16.0, 24.0),
+                            (steamos_compatible_or_untested_filter_description(lang), 14.0, 21.0),
+                        ] {
+                            let galley = filter_text_block(p, label, w::font(size * scale),
+                                line_height * scale, columns.text_width(), Color32::WHITE);
+                            wrapped |= galley.size().y > line_height * scale;
+                            observations.push((lang, scale, width, label,
+                                galley.size().is_finite() && galley.size().y > 0.0
+                                    && columns.text_right < icons[0].left()
+                                    && icons.iter().all(|rect| view.contains_rect(*rect))));
+                        }
+                    }
+                }
+            }
+        });
+        // The offline harness has no renderer consuming the generated font atlas.
+        out.textures_delta.clear();
+        assert_eq!(observations.len(), i18n::Lang::ALL.len() * 4 * 3 * 6);
+        assert!(wrapped, "at least one narrow localized row should wrap");
+        for (lang, scale, width, label, fits) in observations {
+            assert!(fits && !label.contains('|') && !label.is_empty(),
+                "{lang:?}, scale {scale}, width {width}, label {label:?}");
         }
     }
 

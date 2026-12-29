@@ -332,6 +332,8 @@ struct Request {
 #[derive(Default)]
 struct RenderHost {
     offer: Option<Offer>,
+    half_observation: Option<(u64, u64, wire::HalfRateReason, Instant)>,
+    half_grant_observation: Option<(Ticket, wire::HalfRateReason, Instant)>,
     scope: Option<Scope>,
     foreground_lease: Option<(u64, u32)>,
     requests: [Option<Request>; 2],
@@ -357,6 +359,11 @@ impl RenderHost {
                 {
                     return;
                 }
+                if self.offer.is_none_or(|old| (old.connection, old.chain) != (c, chain))
+                    || !(half_rate || pacing || tearing) {
+                    self.half_observation = None;
+                    self.half_grant_observation = None;
+                }
                 self.offer = Some(Offer {
                     connection: c,
                     chain,
@@ -364,6 +371,22 @@ impl RenderHost {
                     tearing,
                     at: now,
                 });
+            }
+            FromGame::HalfRateReadback { connection: c, chain, ticket, reason }
+                if Some(c) == connection && self.offer.is_some_and(|o|
+                    o.connection == c && o.chain == chain && now.checked_duration_since(o.at)
+                        .is_some_and(|age| age < PROBE_TTL)) =>
+            {
+                if let Some(t) = ticket {
+                    if self.requests[0].is_some_and(|r| r.t == t && r.target == 1
+                        && matches!(r.phase, Phase::Armed | Phase::Observed) && now >= r.at)
+                        && self.half_grant_observation.is_none_or(|(_, _, at)| now >= at) {
+                        self.half_grant_observation = Some((t, reason, now));
+                    }
+                } else if !reason.requires_ticket() && self.half_observation.is_none_or(|(_,_,_,at)| now >= at) {
+                    self.half_observation = Some((c, chain, reason, now));
+                }
+                // No observation advances r.at, proof/sequence, or a lease.
             }
             FromGame::RenderReply(t, reply) if Some(t.connection_generation) == connection => {
                 let (lane, sequence) = match reply {
@@ -427,6 +450,7 @@ impl RenderHost {
                             Admission::Released if r.target == 0 => Phase::Released,
                             _ => return,
                         };
+                        if lane == Lane::HalfRate && next != Phase::Armed { self.half_grant_observation = None; }
                         r.phase = next;
                         r.proof = None;
                         r.sequence = 0;
@@ -526,7 +550,7 @@ impl RenderHost {
         if let Some(r)=self.tearing{
             return Some(LaneStatus{connection_generation:o.connection,resource_generation:o.chain,
                 request_id:r.t.request_id,target:r.target,phase:r.phase,sequence:r.sequence,evidence:r.proof,
-                received_at: None});
+                received_at: None, half_rate_reason: None});
         }
         if self.tear_ready.is_none_or(|(c,k,_)|(c,k)!=(o.connection,o.chain)){
             let id=self.next_request()?;self.tear_ready=Some((o.connection,o.chain,id));
@@ -556,6 +580,8 @@ impl RenderHost {
             }
         }
         self.scope = None;
+        self.half_observation = None;
+        self.half_grant_observation = None;
         self.foreground_lease = None;
         self.ready = [None; 2];
     }
@@ -606,6 +632,7 @@ impl RenderHost {
             }
             let current = self.requests[i];
             if current.is_some_and(|r| r.target != target) || (current.is_none() && target != 0) {
+                if i == 0 { self.half_grant_observation = None; }
                 let id = self.next_request()?;
                 let t = Ticket {
                     connection_generation: o.connection,
@@ -647,7 +674,13 @@ impl RenderHost {
                                 target: 0,
                             });
                         }
-                        r.phase = Phase::TimedOut;
+                        // A known driver rejection is different from mere absence of
+                        // a draw/submit opportunity. Neither is application proof.
+                        r.phase = if i == 0 && self.half_grant_observation.is_some_and(|(t, why, at)|
+                            t == r.t && why == wire::HalfRateReason::VariantFailed
+                                && now.checked_duration_since(at).is_some_and(|age| age < PROBE_TTL)) {
+                            Phase::Rejected
+                        } else { Phase::TimedOut };
                         r.proof = None;
                         r.sequence = 0;
                     } else if r.target != 0
@@ -681,6 +714,7 @@ impl RenderHost {
                     sequence: r.sequence,
                     evidence: r.proof,
                     received_at: matches!(r.phase, Phase::Observed | Phase::Released).then_some(r.at),
+                    half_rate_reason: None,
                 }
             } else {
                 LaneStatus {
@@ -696,6 +730,21 @@ impl RenderHost {
                     ..Default::default()
                 }
             };
+            if i == 0 && policy && !matches!(status[i].phase, Phase::Observed | Phase::Released | Phase::NextLaunchRequired) {
+                let grant = self.half_grant_observation.filter(|(t, _, at)|
+                    self.requests[0].is_some_and(|r| r.t == *t && r.target == 1)
+                        && now.checked_duration_since(*at).is_some_and(|age| age < PROBE_TTL))
+                    .map(|(_, why, at)| (why, at));
+                let snapshot = self.half_observation.filter(|(c,k,_,at)| (*c,*k)==(o.connection,o.chain)
+                    && now.checked_duration_since(*at).is_some_and(|age| age < PROBE_TTL))
+                    .map(|(_,_,why,at)| (why,at));
+                // A pre-grant snapshot must not stand in for a currently
+                // authorized draw opportunity or a real submission receipt.
+                status[i].half_rate_reason = grant.or_else(|| {
+                    (matches!(status[i].phase, Phase::Ready | Phase::Unavailable | Phase::TimedOut)
+                        || status[i].target == 0).then_some(snapshot).flatten()
+                });
+            }
         }
         Some((
             intent.scope,
@@ -1099,7 +1148,7 @@ impl Session {
                         None => {}
                     }
                 }
-                Ok(FromGame::RenderOffer { .. } | FromGame::RenderReply(..)) => {} // accepted only from timed, bound inbox
+                Ok(FromGame::RenderOffer { .. } | FromGame::RenderReply(..) | FromGame::HalfRateReadback { .. }) => {} // accepted only from timed, bound inbox
                 // A public receipt on the ordinary queue is not authority.
                 Ok(FromGame::PublicShotReady { .. } | FromGame::PublicShotStart { .. }
                     | FromGame::PublicShotChunk { .. } | FromGame::PublicShotEnd { .. }) => {}
@@ -2110,6 +2159,35 @@ mod managed_wire_tests {
         assert_eq!(status.frame_pacing.phase, Phase::Requested);
         assert_ne!(ts[0].request_id, ts[1].request_id);
         (h, i, ts[0], ts[1])
+    }
+    #[test]
+    fn w52_vrs_observation_does_not_renew_or_prove_a_grant() {
+        use wire::HalfRateReason::*;
+        let start = Instant::now();
+        let (mut h, i, t, _) = setup(start);
+        let observation = |ticket, reason| FromGame::HalfRateReadback {
+            connection: 7, chain: 8, ticket: Some(ticket), reason };
+        let at = start + Duration::from_millis(10);
+        h.receive(observation(t, WaitingForDraw), Some(7), at);
+        assert!(h.half_grant_observation.is_none()); // no Armed yet
+        h.receive(FromGame::RenderReply(t, Reply::Admission(Lane::HalfRate, Admission::Armed)), Some(7), at);
+        h.receive(observation(Ticket { request_id: t.request_id + 1, ..t }, VariantFailed), Some(7), at);
+        assert!(h.half_grant_observation.is_none());
+        h.receive(observation(t, WaitingForDraw), Some(7), at);
+        let (_, s) = h.sync(Some(i), Some(7), at, |_|true).unwrap();
+        assert_eq!(s.half_rate.phase, Phase::Armed);
+        assert_eq!(s.half_rate.half_rate_reason, Some((WaitingForDraw, at)));
+        assert_eq!(s.half_rate.sequence, 0);
+        assert_eq!(s.half_rate.evidence, None);
+        assert_eq!(h.requests[0].unwrap().at, at);
+        h.receive(proof(t, 8), Some(7), at + Duration::from_millis(1));
+        let (_, s) = h.sync(Some(i), Some(7), at + Duration::from_millis(1), |_|true).unwrap();
+        assert_eq!(s.half_rate.phase, Phase::Observed);
+        assert!(s.half_rate.half_rate_reason.is_none());
+        h.sync(None, Some(7), at, |_|true);
+        assert!(h.half_grant_observation.is_none());
+        h.receive(observation(t, VariantFailed), Some(7), at);
+        assert!(h.half_grant_observation.is_none());
     }
     fn proof(t: Ticket, n: u64) -> FromGame {
         FromGame::RenderReply(

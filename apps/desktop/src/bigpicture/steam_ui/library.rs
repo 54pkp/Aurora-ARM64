@@ -74,14 +74,42 @@ pub(crate) enum DeckFilter {
     PlayableOrVerified,
 }
 
+// Scoped catalog entries take priority. Until the locale batch adds them, keep
+// the filter's local copy rather than dropping existing locales back to English.
+fn library_filter_catalog_or(text: &'static str, english: &'static str, fallback: &'static str) -> &'static str {
+    if text == english { fallback } else { text }
+}
+
 fn steamos_filter_labels(lang: i18n::Lang) -> [&'static str; 4] {
-    match lang {
-        i18n::Lang::English => ["SteamOS compatibility:", "Compatible games only", "Compatible or untested", "All games"],
-        i18n::Lang::SimplifiedChinese => ["SteamOS 兼容性：", "只显示兼容游戏", "兼容或未经测试", "所有游戏"],
+    let [heading, only, mixed, all] = match lang {
+        i18n::Lang::English => ["SteamOS compatibility:", "Compatible only", "Compatible or untested", "All games"],
+        i18n::Lang::SimplifiedChinese => ["SteamOS 兼容性：", "仅限兼容游戏", "兼容或未经测试", "所有游戏"],
         i18n::Lang::French => ["Compatibilité SteamOS\u{a0}:", "Jeux compatibles uniquement", "Compatibles ou non testés", "Tous les jeux"],
         i18n::Lang::Spanish => ["Compatibilidad con SteamOS:", "Solo juegos compatibles", "Compatibles o no probados", "Todos los juegos"],
-        i18n::Lang::Russian => ["Совместимость со SteamOS:", "Только совместимые игры", "Совместимые и непроверенные", "Все игры"],
-    }
+        i18n::Lang::Russian => ["Совместимость со SteamOS:", "Только совместимые игры", "Совместимые или непроверенные", "Все игры"],
+    };
+    [
+        heading,
+        library_filter_catalog_or(t!("Compatible only|library-filter", @lang lang), "Compatible only", only),
+        library_filter_catalog_or(t!("Compatible or untested|library-filter", @lang lang), "Compatible or untested", mixed),
+        all,
+    ]
+}
+
+fn steamos_compatible_or_untested_filter_description(lang: i18n::Lang) -> &'static str {
+    const EN: &str = "Show games that are compatible or have not been tested.";
+    let fallback = match lang {
+        i18n::Lang::English => EN,
+        i18n::Lang::SimplifiedChinese => "显示与 SteamOS 兼容或尚未测试的游戏。",
+        i18n::Lang::French => "Afficher les jeux compatibles avec SteamOS ou non testés.",
+        i18n::Lang::Spanish => "Mostrar juegos compatibles con SteamOS o aún sin probar.",
+        i18n::Lang::Russian => "Показывать игры, совместимые со SteamOS или ещё не проверенные.",
+    };
+    library_filter_catalog_or(
+        t!("Show games that are compatible or have not been tested.|library-filter", @lang lang),
+        EN,
+        fallback,
+    )
 }
 
 fn steamos_filter_id(mode: SteamOsFilter) -> Id {

@@ -15,6 +15,8 @@ use std::sync::{LazyLock, Mutex, MutexGuard};
 
 const SAMPLE_1: u32 = 1;
 const MAX_QUERY_COUNT: u32 = 256;
+const MAX_PIPELINE_OBSERVATIONS: usize = 2048;
+use crate::wire::HalfRateReason as Reason;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct HalfRatePermit {
@@ -159,6 +161,11 @@ struct State {
     views: HashMap<(usize, VkImageView), Target>,
     shaders: HashSet<(usize, VkShaderModule)>,
     variants: HashMap<(usize, VkPipeline), Variant>,
+    // Bounded value-only lifecycle observations. No borrowed create info,
+    // shader pointers, labels or replayable pipeline recipes.
+    observed: HashMap<(usize, VkPipeline), (i32, Option<HalfRatePermit>)>,
+    observation_overflow: HashSet<usize>,
+    feature_disabled: HashSet<usize>,
     application_vrs: HashSet<usize>,
     commands: HashMap<(usize, usize), Command>,
     binaries: HashSet<(usize, VkSemaphore)>,
@@ -174,11 +181,46 @@ struct State {
 }
 
 impl State {
+    fn observe_pipeline(&mut self, dev: usize, original: VkPipeline, format: i32) {
+        if self.observed.contains_key(&(dev, original)) || self.observed.len() < MAX_PIPELINE_OBSERVATIONS {
+            self.observed.insert((dev, original), (format, None));
+        } else {
+            self.observation_overflow.insert(dev);
+        }
+    }
+
+    fn readback(&self, chain: u64, permit: Option<HalfRatePermit>) -> Reason {
+        let Some((&(dev, _), c)) = self.chains.iter().find(|(_, c)| c.generation == chain)
+            else { return Reason::TargetUnknown; };
+        if self.feature_disabled.contains(&dev) { return Reason::FeatureNotEnabled; }
+        if self.application_vrs.contains(&dev) { return Reason::ApplicationOwned; }
+        let Some(rates) = self.rates.get(&dev) else { return Reason::Unknown; };
+        if rates.choose(SAMPLE_1).is_none() { return Reason::RateUnavailable; }
+        if !c.targets_known { return Reason::TargetUnknown; }
+        if let Some(p) = permit.filter(|p| p.chain_generation == chain && self.live(*p)) {
+            if self.started_recording.contains(&chain) { return Reason::WaitingForSubmit; }
+            if self.variants.iter().any(|(&(d, _), v)| d == dev && v.format == c.format && v.permit == p) {
+                return Reason::WaitingForDraw;
+            }
+            if self.observed.iter().any(|(&(d, _), (format, failed))|
+                d == dev && *format == c.format && *failed == Some(p)) {
+                return Reason::VariantFailed;
+            }
+        } else if permit.is_some() { return Reason::Unknown; }
+        if self.observed.iter().any(|(&(d, _), (format, _))| d == dev && *format == c.format) {
+            return Reason::PrebuiltWithoutGrant;
+        }
+        if self.observation_overflow.contains(&dev) { Reason::Unknown } else { Reason::NoObservedOpportunity }
+    }
+
     fn live(&self, permit: HalfRatePermit) -> bool {
         self.permits.get(&permit.chain_generation) == Some(&permit)
     }
 
     fn withdraw(&mut self, chain: u64) {
+        for (_, failed) in self.observed.values_mut() {
+            if failed.is_some_and(|p| p.chain_generation == chain) { *failed = None; }
+        }
         if let Some(permit) = self.permits.remove(&chain)
             && self.started_recording.remove(&chain)
         {
@@ -211,6 +253,9 @@ impl State {
 
     fn disable_device(&mut self, dev: usize) {
         self.rates.remove(&dev);
+        self.feature_disabled.remove(&dev);
+        self.observation_overflow.remove(&dev);
+        self.observed.retain(|&(d, _), _| d != dev);
         self.application_vrs.remove(&dev);
         let sw: Vec<_> = self
             .chains
@@ -454,6 +499,10 @@ pub(crate) fn capabilities() -> Vec<HalfRateCapability> {
         .collect()
 }
 
+pub(crate) fn readback(chain: u64, permit: Option<HalfRatePermit>) -> Reason {
+    state().readback(chain, permit)
+}
+
 pub(crate) fn drain_evidence(connection_generation: u64) -> Vec<HalfRateEvidence> {
     if connection_generation == 0
         || connection_generation != crate::net::shared().connection_generation()
@@ -589,7 +638,9 @@ pub(super) unsafe fn device_created(
     info: *const VkDeviceCreateInfo,
     gipa: PFN_vkGetInstanceProcAddr,
 ) {
-    if !crate::net::is_enabled() || !unsafe { pipeline_rate_enabled(info) } {
+    if !crate::net::is_enabled() { return; }
+    if !unsafe { pipeline_rate_enabled(info) } {
+        state().feature_disabled.insert(dev);
         return;
     }
     let instance = state().instances.get(&inst).copied();
@@ -835,11 +886,11 @@ unsafe fn pipeline_owns_rate(ci: &VkGraphicsPipelineCreateInfo) -> bool {
     false
 }
 
-unsafe fn variant_format(
+unsafe fn compatible_format(
     s: &State,
     dev: usize,
     ci: &VkGraphicsPipelineCreateInfo,
-) -> Option<(i32, HalfRatePermit)> {
+) -> Option<i32> {
     if s.application_vrs.contains(&dev) || ci.flags != 0 || ci.renderPass != 0 || ci.subpass != 0 {
         return None;
     }
@@ -860,17 +911,6 @@ unsafe fn variant_format(
     }
     let format = unsafe { *rendering.pColorAttachmentFormats };
     if format == 0 {
-        return None;
-    }
-    let mut matches = s.chains.iter().filter_map(|(&(d, _), c)| {
-        (d == dev && c.format == format)
-            .then(|| s.permits.get(&c.generation).copied())
-            .flatten()
-    });
-    let permit = matches.next()?;
-    if matches.next().is_some()
-        || permit.connection_generation != crate::net::shared().connection_generation()
-    {
         return None;
     }
     let samples = unsafe { ci.pMultisampleState.as_ref() }?;
@@ -917,7 +957,16 @@ unsafe fn variant_format(
     {
         return None;
     }
-    Some((format, permit))
+    Some(format)
+}
+
+fn creation_permit(s: &State, dev: usize, format: i32) -> Option<HalfRatePermit> {
+    let mut matches = s.chains.iter().filter_map(|(&(d, _), c)| {
+        (d == dev && c.format == format).then(|| s.permits.get(&c.generation).copied()).flatten()
+    });
+    let permit = matches.next()?;
+    (matches.next().is_none() && permit.connection_generation == crate::net::shared().connection_generation())
+        .then_some(permit)
 }
 
 unsafe extern "C" fn create_graphics(
@@ -951,19 +1000,22 @@ unsafe extern "C" fn create_graphics(
     if !alloc.is_null() {
         return result;
     }
-    let Some((_, destroy)) =
-        (unsafe { next::<PFN_vkDestroyPipeline>(device, c"vkDestroyPipeline") })
-    else {
-        return result;
-    };
+    let destroy = unsafe { next::<PFN_vkDestroyPipeline>(device, c"vkDestroyPipeline") }.map(|(_, f)| f);
     for (i, ci) in infos.iter().enumerate() {
         let original = unsafe { *out.add(i) };
         if original == 0 {
             continue;
         }
-        let Some((format, permit)) = (unsafe { variant_format(&state(), dev, ci) }) else {
-            continue;
+        let (format, permit) = {
+            let mut s = state();
+            let Some(format) = (unsafe { compatible_format(&s, dev, ci) }) else { continue; };
+            s.observe_pipeline(dev, original, format);
+            (format, creation_permit(&s, dev, format))
         };
+        let (Some(permit), Some(destroy)) = (permit, destroy) else { continue; };
+        // Observation alone never calls the driver. Re-check the existing
+        // scoped grant without holding a registry lock across Vulkan calls.
+        if !crate::net::shared().current_half_recording(permit) || !state().live(permit) { continue; }
         let fragment = VkPipelineFragmentShadingRateStateCreateInfoKHR {
             sType: VK_STRUCTURE_TYPE_PIPELINE_FRAGMENT_SHADING_RATE_STATE_CREATE_INFO_KHR,
             pNext: ci.pNext,
@@ -978,8 +1030,10 @@ unsafe extern "C" fn create_graphics(
         local.pNext = (&fragment as *const VkPipelineFragmentShadingRateStateCreateInfoKHR).cast();
         let mut private = 0;
         let r = unsafe { create(device, 0, 1, &local, ptr::null(), &mut private) };
-        if r == VK_SUCCESS && private != 0 {
-            state().variants.insert(
+        if r == VK_SUCCESS && private != 0 && crate::net::shared().current_half_recording(permit) {
+            let mut s = state();
+            if !s.live(permit) { drop(s); unsafe { destroy(device, private, ptr::null()) }; continue; }
+            s.variants.insert(
                 (dev, original),
                 Variant {
                     pipeline: private,
@@ -989,6 +1043,12 @@ unsafe extern "C" fn create_graphics(
                 },
             );
         } else {
+            if r != VK_SUCCESS || private == 0 {
+                let mut s = state();
+                if s.live(permit) && let Some(observation) = s.observed.get_mut(&(dev, original)) {
+                    observation.1 = Some(permit);
+                }
+            }
             if private != 0 {
                 unsafe { destroy(device, private, ptr::null()) };
             }
@@ -1007,7 +1067,11 @@ unsafe extern "C" fn destroy_graphics(
     alloc: *const c_void,
 ) {
     if let Some((dev, f)) = unsafe { next::<PFN_vkDestroyPipeline>(device, c"vkDestroyPipeline") } {
-        let private = state().variants.remove(&(dev, pipeline));
+        let private = {
+            let mut s = state();
+            s.observed.remove(&(dev, pipeline));
+            s.variants.remove(&(dev, pipeline))
+        };
         if let Some(v) = private {
             unsafe { f(device, v.pipeline, ptr::null()) };
         }
@@ -1784,6 +1848,41 @@ mod tests {
         );
         assert_eq!(s.admit(permit), HalfRateAdmission::Armed);
         (s, permit, proof)
+    }
+
+    #[test]
+    fn w52_observation_never_authorizes_or_proves_a_draw() {
+        let (mut s, permit, _) = fixture();
+        s.withdraw(permit.chain_generation);
+        assert_eq!(s.readback(6, None), Reason::NoObservedOpportunity);
+        s.observe_pipeline(1, 88, 44);
+        s.observe_pipeline(2, 89, 44);
+        assert_eq!(s.readback(6, None), Reason::PrebuiltWithoutGrant);
+        assert!(s.variants.is_empty() && s.permits.is_empty());
+        assert_eq!(s.admit(permit), HalfRateAdmission::Armed);
+        assert_eq!(s.readback(6, Some(permit)), Reason::PrebuiltWithoutGrant);
+        s.observed.get_mut(&(1, 88)).unwrap().1 = Some(permit);
+        assert_eq!(s.readback(6, Some(permit)), Reason::VariantFailed);
+        let other = HalfRatePermit { request_id: 9, ..permit };
+        assert_eq!(s.readback(6, Some(other)), Reason::Unknown);
+        s.variants.insert((1, 88), Variant { pipeline: 999, format: 44,
+            rate: Rate(2,1), permit });
+        assert_eq!(s.readback(6, Some(permit)), Reason::WaitingForDraw);
+        assert!(s.reserve_recording(permit, permit.connection_generation));
+        assert_eq!(s.readback(6, Some(permit)), Reason::WaitingForSubmit);
+        assert!(s.evidence.is_empty()); // no submit/present was observed
+        s.withdraw(6);
+        assert_eq!(s.readback(6, Some(permit)), Reason::Unknown);
+        assert_eq!(s.observed.get(&(1,88)).unwrap().1, None);
+        s.observed.remove(&(1,88));
+        assert_eq!(s.readback(6, None), Reason::NoObservedOpportunity);
+        s.observation_overflow.insert(1);
+        assert_eq!(s.readback(6, None), Reason::Unknown);
+        s.feature_disabled.insert(1);
+        assert_eq!(s.readback(6, None), Reason::FeatureNotEnabled);
+        s.disable_device(1);
+        assert_eq!(s.readback(6, None), Reason::TargetUnknown);
+        assert!(!s.observation_overflow.contains(&1));
     }
 
     #[test]

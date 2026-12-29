@@ -1573,6 +1573,32 @@ mod managed_render_launch {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(crate) struct TearingLaunch(Ticket);
 
+    // Only the observer of the original authenticated TEAR1 attempt gets a
+    // signal. The book and the edit handle hold weak references: neither can
+    // prolong, recreate, or take ownership of the socket.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct TearingDestination {
+        peer: (u32, u64),
+        compositor: (i32, u32),
+        scope: (u64, u64),
+        view: u64,
+        output: u64,
+    }
+
+    #[derive(Clone)]
+    struct OriginalTearing {
+        launch: TearingLaunch,
+        destination: TearingDestination,
+        signal: std::sync::Weak<tokio::sync::watch::Sender<bool>>,
+    }
+
+    impl OriginalTearing {
+        fn matches(&self, other: &Self) -> bool {
+            self.launch == other.launch && self.destination == other.destination
+                && self.signal.ptr_eq(&other.signal)
+        }
+    }
+
     impl TearingLaunch {
         fn capture(b: &Book, owner: u64, login: u64, app: AppId, child: Process) -> Option<Self> {
             if owner == 0 || login == 0 || app == 0 { return None; }
@@ -1602,6 +1628,41 @@ mod managed_render_launch {
             let v = self.0.expected;
             v.playing.and_then(|app| verified_ticket(v.owner, v.login, app, v.revision, pid, birth)) == Some(self.0)
         }
+
+        // Only the existing observer can register: it has independently
+        // authenticated Sway and the exact unique native view and output.
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        pub(crate) fn bind_withdrawal(
+            self, peer: (u32, u64), compositor: (i32, u32), scope: (u64, u64), view: u64,
+            output: u64, signal: &std::sync::Arc<tokio::sync::watch::Sender<bool>>,
+        ) -> bool {
+            self.owns(peer.0, peer.1) && book().bind_tearing(self,
+                TearingDestination { peer, compositor, scope, view, output }, signal)
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    impl crate::perf_profile::NativePerfContext {
+        /// Capture only at the authorized explicit current-game On -> Off
+        /// edit, before its write. Call the returned operation only after
+        /// the exact save is verified, with the current UI scope. It may
+        /// request withdrawal of the captured socket, not assert a KMS flip.
+        /// Never capture again when the save completes or after an Off -> On.
+        pub fn capture_managed_tearing_off(
+            self, login: u64,
+        ) -> Option<impl FnOnce(Self, u64) -> bool + Send + 'static> {
+            let scope = View { owner: self.owner, login, playing: Some(self.app), revision: self.playing_revision };
+            let original = book().capture_tearing_off(scope)?;
+            Some(move |current, login| {
+                let current = View { owner: current.owner, login, playing: Some(current.app),
+                    revision: current.playing_revision };
+                if current != scope { return false; }
+                let (pid, birth) = original.destination.peer;
+                // Re-check the live process before the book atomically
+                // checks the same ticket and signals only its original observer.
+                original.launch.owns(pid, birth) && book().withdraw_tearing(&original)
+            })
+        }
     }
 
     const RESOLUTION_TTL: Duration = Duration::from_millis(250);
@@ -1621,6 +1682,7 @@ mod managed_render_launch {
         active_process_confirmed: bool,
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         observed_peers: Vec<PinnedLineage>,
+        original_tearing: Option<OriginalTearing>,
         resolution_serial: u64,
         resolution_watch: Option<ResolutionWatch>,
     }
@@ -1631,7 +1693,7 @@ mod managed_render_launch {
                 active_process_confirmed: false,
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 observed_peers: Vec::new(),
-                resolution_serial: 0, resolution_watch: None }
+                original_tearing: None, resolution_serial: 0, resolution_watch: None }
         }
         fn forget_grant(&mut self) {
             if let Some(grant) = self.issued.take() {
@@ -1722,6 +1784,7 @@ mod managed_render_launch {
             }
             self.active = self.active.filter(|ticket| after == Some(ticket.expected));
             self.active_process_confirmed &= self.active.is_some();
+            self.clear_stale_tearing();
             self.clear_stale_resolution();
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             self.clear_stale_peers();
@@ -1740,6 +1803,50 @@ mod managed_render_launch {
             ticket.policy.map(|_| ticket.allow_tearing)
         }
 
+        fn bind_tearing(
+            &mut self, launch: TearingLaunch, destination: TearingDestination,
+            signal: &std::sync::Arc<tokio::sync::watch::Sender<bool>>,
+        ) -> bool {
+            if self.process_ticket(launch.0.expected) != Some(launch.0) || !launch.0.allow_tearing
+                || destination.peer.0 <= 1 || destination.peer.1 == 0 || destination.compositor.0 <= 1
+                || destination.scope.1 == 0 || destination.view == 0 || destination.output == 0
+                || *signal.borrow() || self.original_tearing.is_some()
+            {
+                return false;
+            }
+            self.original_tearing = Some(OriginalTearing { launch, destination, signal: std::sync::Arc::downgrade(signal) });
+            true
+        }
+
+        fn capture_tearing_off(&self, scope: View) -> Option<OriginalTearing> {
+            let original = self.original_tearing.as_ref()?;
+            if self.process_ticket(scope) != Some(original.launch.0) || *original.signal.upgrade()?.borrow() {
+                return None;
+            }
+            Some(original.clone())
+        }
+
+        fn withdraw_tearing(&mut self, original: &OriginalTearing) -> bool {
+            if self.process_ticket(original.launch.0.expected) != Some(original.launch.0)
+                || !self.original_tearing.as_ref().is_some_and(|active| active.matches(original))
+            {
+                return false;
+            }
+            original.signal.upgrade().is_some_and(|signal| signal.send_if_modified(|withdrawn| {
+                if *withdrawn { return false; }
+                *withdrawn = true;
+                true
+            }))
+        }
+
+        fn clear_stale_tearing(&mut self) {
+            if self.original_tearing.as_ref().is_some_and(|original| Some(original.launch.0) != self.active
+                || !self.active_process_confirmed)
+            {
+                self.original_tearing = None;
+            }
+        }
+
         fn retire(&mut self, root: Process) {
             let not_same = |t: &Ticket| (t.root.pid, t.root.birth) != (root.pid, root.birth);
             if self.pending.is_some_and(|t| !not_same(&t)) {
@@ -1748,6 +1855,7 @@ mod managed_render_launch {
             }
             self.active = self.active.filter(not_same);
             self.active_process_confirmed &= self.active.is_some();
+            self.clear_stale_tearing();
             self.clear_stale_resolution();
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             self.clear_stale_peers();
@@ -2087,6 +2195,83 @@ mod managed_render_launch {
             assert!(lease.active_in(&b));
             b.advance(active, Some(view(17,31,Some(7),11)), None, None, true);
             assert!(!lease.active_in(&b));
+        }
+
+        #[test]
+        fn w52_tearing_off_withdraws_only_the_original_observer_without_rearming() {
+            let before = view(17, 30, None, 10);
+            let current = view(17, 30, Some(7), 11);
+            let child = identity(10, 2, 90, 12);
+            let mut b = Book::new();
+            b.advance(before, Some(before), None, None, false);
+            let issued = grant(before, 7);
+            b.issue(&issued);
+            b.register_with_resolution(&issued, child, (true, true), None, None, true);
+            let lease = TearingLaunch::capture(&b, 17, 30, 7, child).unwrap();
+            let destination = TearingDestination {
+                peer: (12, 120), compositor: (2, 12), scope: (1, 2), view: 3, output: 4,
+            };
+            let signal = std::sync::Arc::new(tokio::sync::watch::channel(false).0);
+            let other = std::sync::Arc::new(tokio::sync::watch::channel(false).0);
+            assert!(!b.bind_tearing(lease, destination, &signal)); // Before proven start.
+            b.advance(before, Some(current), Some(7), None, false);
+            assert!(b.capture_tearing_off(current).is_none()); // Preference alone.
+            assert!(b.bind_tearing(lease, destination, &signal));
+            for scope in [view(18,30,Some(7),11), view(17,31,Some(7),11), view(17,30,Some(8),11),
+                          view(17,30,Some(7),12)] {
+                assert!(b.capture_tearing_off(scope).is_none());
+            }
+            let original = b.capture_tearing_off(current).unwrap();
+            for destination in [TearingDestination { peer: (12, 121), ..destination },
+                                TearingDestination { output: 9, ..destination },
+                                TearingDestination { view: 4, ..destination },
+                                TearingDestination { scope: (1, 9), ..destination },
+                                TearingDestination { compositor: (3, 12), ..destination }] {
+                assert!(!b.withdraw_tearing(&OriginalTearing { destination, ..original.clone() }));
+            }
+            assert!(!b.withdraw_tearing(&OriginalTearing {
+                signal: std::sync::Arc::downgrade(&other), ..original.clone()
+            }));
+            assert!(!*signal.borrow() && !*other.borrow()); // Capture/stale edit has not saved Off.
+            assert!(b.withdraw_tearing(&original));
+            assert!(*signal.borrow() && !*other.borrow());
+            assert!(!b.withdraw_tearing(&original));
+            assert!(b.capture_tearing_off(current).is_none());
+            assert!(!b.bind_tearing(lease, destination, &other)); // Off -> On is not a new ticket.
+            assert!(lease.active_in(&b)); // No mutation to the general launch or its options.
+            assert_eq!(b.tearing_preference(current), Some(true)); // Original launch setting, not live status.
+        }
+
+        #[test]
+        fn w52_tearing_off_cannot_adopt_a_later_launch_or_an_expired_observer() {
+            let before = view(17, 30, None, 10);
+            let current = view(17, 30, Some(7), 11);
+            let child = identity(10, 2, 90, 12);
+            let mut b = Book::new();
+            b.advance(before, Some(before), None, None, false);
+            let issued = grant(before, 7);
+            b.issue(&issued);
+            b.register_with_resolution(&issued, child, (true, true), None, None, true);
+            let first = TearingLaunch::capture(&b, 17, 30, 7, child).unwrap();
+            b.advance(before, Some(current), Some(7), None, false);
+            let destination = TearingDestination {
+                peer: (12, 120), compositor: (2, 12), scope: (1, 2), view: 3, output: 4,
+            };
+            let signal = std::sync::Arc::new(tokio::sync::watch::channel(false).0);
+            assert!(b.bind_tearing(first, destination, &signal));
+            let stale = b.capture_tearing_off(current).unwrap();
+            drop(signal);
+            assert!(b.capture_tearing_off(current).is_none());
+            assert!(!b.withdraw_tearing(&stale)); // Expiry does not restore authorization.
+            let next = grant(current, 7);
+            let next_view = view(17, 30, Some(7), 12);
+            b.issue(&next);
+            b.register_with_resolution(&next, child, (true, true), None, None, true);
+            let second = TearingLaunch::capture(&b, 17, 30, 7, child).unwrap();
+            b.advance(current, Some(next_view), Some(7), None, false);
+            let replacement = std::sync::Arc::new(tokio::sync::watch::channel(false).0);
+            assert!(b.bind_tearing(second, destination, &replacement));
+            assert!(!b.withdraw_tearing(&stale) && !*replacement.borrow());
         }
 
         #[test]
