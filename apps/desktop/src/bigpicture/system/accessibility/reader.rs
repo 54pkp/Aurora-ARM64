@@ -14,6 +14,14 @@ const MAX_LABEL_BYTES: usize = 512;
 // Coalesce when replacing pending/active speech; an idle first focus
 // is still ready immediately. Active speech is revoked at once.
 const FOCUS_SETTLE: Duration = Duration::from_millis(75);
+const MISSING_BACKEND_REPROBE: Duration = Duration::from_secs(1);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SpeechAdmission {
+    Unchanged,
+    WakeOnly,
+    Claimed,
+}
 
 enum Work {
     Probe(u64),
@@ -39,6 +47,7 @@ struct Mailbox {
     failed: bool,
     settings_revision: u64,
     probe_pending: bool,
+    unavailable_until: Option<Instant>,
     worker_started: bool,
     start_attempted: bool,
 }
@@ -54,6 +63,7 @@ impl Default for Mailbox {
             failed: false,
             settings_revision: 0,
             probe_pending: false,
+            unavailable_until: None,
             worker_started: false,
             start_attempted: false,
         }
@@ -88,6 +98,7 @@ impl Mailbox {
         self.language = language;
         self.settings_revision = self.settings_revision.wrapping_add(1);
         self.probe_pending = settings.enabled;
+        self.unavailable_until = None;
         // An explicitly changed voice/setting is a fresh attempt. Do not
         // let an old voice's failure suppress the new one indefinitely.
         // Identical frame publication still preserves the failure receipt.
@@ -103,10 +114,17 @@ impl Mailbox {
     }
 
     fn finish_probe(&mut self, revision: u64, available: bool) {
+        self.finish_probe_at(revision, available, Instant::now());
+    }
+
+    fn finish_probe_at(&mut self, revision: u64, available: bool, now: Instant) {
         // Focus offers and covers retire speech, not backend availability.
         // Only reconfiguration may make this receipt stale.
-        if !available && self.settings.enabled && self.settings_revision == revision {
-            self.failed = true;
+        if self.settings.enabled && self.settings_revision == revision {
+            self.unavailable_until = (!available).then_some(now + MISSING_BACKEND_REPROBE);
+            if !available {
+                self.failed = true;
+            }
         }
     }
 
@@ -125,22 +143,39 @@ impl Mailbox {
         self.pending = None;
     }
 
-    fn offer(&mut self, text: &str) -> bool {
-        self.offer_at(text, Instant::now())
+    fn wake_on_revoke(&mut self) -> SpeechAdmission {
+        if self.revoke_if_live() {
+            SpeechAdmission::WakeOnly
+        } else {
+            SpeechAdmission::Unchanged
+        }
     }
 
-    fn offer_at(&mut self, text: &str, now: Instant) -> bool {
-        if !self.settings.enabled || self.settings.volume == 0 {
-            return false;
+    fn admit(&mut self, text: &str, now: Instant, live: i18n::Lang) -> SpeechAdmission {
+        if self.language != live {
+            return self.wake_on_revoke();
         }
-        // Bound work before trimming; malformed text revokes any previous
-        // focus but does not wake an otherwise idle worker.
+        if !self.settings.enabled || self.settings.volume == 0 {
+            return SpeechAdmission::Unchanged;
+        }
+        // Bound work before trimming. Revocation alone is never a speech claim.
         if text.len() > MAX_LABEL_BYTES || text.chars().any(char::is_control) {
-            return self.revoke_if_live();
+            return self.wake_on_revoke();
         }
         let text = text.trim();
         if text.is_empty() {
-            return self.revoke_if_live();
+            return self.wake_on_revoke();
+        }
+        if let Some(retry) = self.unavailable_until {
+            // A proven missing backend must not consume navigation feedback.
+            // A new real public focus can request a bounded reprobe, never
+            // retain its label for playback after the focus has gone.
+            if now >= retry && !self.probe_pending {
+                self.unavailable_until = Some(now + MISSING_BACKEND_REPROBE);
+                self.probe_pending = true;
+                return SpeechAdmission::WakeOnly;
+            }
+            return SpeechAdmission::Unchanged;
         }
         let replacing = self.pending.is_some() || self.active.is_some();
         self.retire();
@@ -151,7 +186,17 @@ impl Mailbox {
             settings: self.settings,
             language: self.settings.language.resolve(self.language),
         });
-        true
+        SpeechAdmission::Claimed
+    }
+
+    #[cfg(test)]
+    fn offer(&mut self, text: &str) -> bool {
+        self.offer_at(text, Instant::now())
+    }
+
+    #[cfg(test)]
+    fn offer_at(&mut self, text: &str, now: Instant) -> bool {
+        self.admit(text, now, self.language) != SpeechAdmission::Unchanged
     }
 
     fn current(&self, generation: u64) -> bool {
@@ -273,29 +318,36 @@ pub(crate) fn set_current(settings: ReaderSettings) {
 /// Caller must admit a visible public static label (possibly a public
 /// on/off or numeric value). Never pass arbitrary runtime widget strings.
 pub(crate) fn speak(text: &str) {
+    let _ = speak_for_feedback(text);
+}
+
+/// True only when this public label actually entered the live reader mailbox,
+/// not on a revocation, a reprobe, or an unsupported platform. It is not a
+/// receipt that the speakers played it; newer focus can still supersede it.
+pub(crate) fn speak_for_feedback(text: &str) -> bool {
     #[cfg(all(target_os = "linux", not(test)))]
     {
         let engine = engine();
-        let changed = {
+        let result = {
             let mut state = engine.lock();
-            if state.language != i18n::language() {
-                // Even for a manual voice, a UI-language switch not yet
-                // published cannot submit text from the old interface.
-                state.revoke_if_live()
-            } else if state.worker_started {
-                state.offer(text)
+            if state.worker_started {
+                state.admit(text, Instant::now(), i18n::language())
             } else {
-                false
+                SpeechAdmission::Unchanged
             }
         };
-        if changed {
+        if result != SpeechAdmission::Unchanged {
             engine.changed.notify_one();
         }
+        result == SpeechAdmission::Claimed
     }
     // Unsupported platforms and test binaries must not launch a program or
     // retain speech text even if a preference is enabled.
     #[cfg(not(all(target_os = "linux", not(test))))]
-    let _ = text;
+    {
+        let _ = text;
+        false
+    }
 }
 
 /// Revoke the active ticket and the single pending utterance. This does not
@@ -817,6 +869,118 @@ mod tests {
         state.finish_output(disabled.generation, fr, Some(true));
         assert!(matches!(state.next_work(start + FOCUS_SETTLE, fr), Work::Idle));
         assert_eq!(output.0, [("Contrat public".to_owned(), es)]);
+    }
+
+    #[test]
+    fn w52_voice_feedback_admission_rejects_stale_revoke_muted_and_missing_backend() {
+        use SpeechAdmission::{Claimed, Unchanged, WakeOnly};
+        let en = i18n::Lang::English;
+        let fr = i18n::Lang::French;
+        let start = Instant::now();
+        let mut state = Mailbox::default();
+        state.configure(on(), en);
+        accept_probe(&mut state, start, en);
+        assert_eq!(state.admit("Public voice detail", start, en), Claimed);
+        let old = ready(&mut state, start, en);
+        assert_eq!(state.admit("Old language", start, fr), WakeOnly);
+        assert!(!state.can_output(old.generation, fr));
+        state.finish_output(old.generation, fr, Some(false));
+        assert!(state.pending.is_none());
+
+        state.configure(on(), fr);
+        let probe = state.take_probe().unwrap();
+        state.finish_probe_at(probe, false, start);
+        assert_eq!(state.admit("Commande publique", start, fr), Unchanged);
+        let retry = start + MISSING_BACKEND_REPROBE;
+        assert_eq!(state.admit("Commande publique", retry, fr), WakeOnly);
+        assert_eq!(state.admit("Commande publique", retry, fr), Unchanged);
+        assert!(state.pending.is_none()); // no delayed speech when a backend appears
+        let reprobe = state.take_probe().unwrap();
+        state.finish_probe_at(reprobe, true, retry);
+        assert_eq!(state.admit("Commande publique", retry, fr), Claimed);
+        assert_eq!(state.admit("  ", retry, fr), WakeOnly);
+        assert!(state.pending.is_none());
+        state.configure(ReaderSettings { volume: 0, ..on() }, fr);
+        assert_eq!(state.admit("Commande publique", retry, fr), Unchanged);
+        state.configure(ReaderSettings::default(), fr);
+        assert_eq!(state.admit("Commande publique", retry, fr), Unchanged);
+    }
+
+    #[test]
+    fn w52_voice_feedback_retained_public_focus_wins_and_cover_falls_back_once() {
+        use crate::bigpicture::nav_sound::{self, Cue, PlaybackPolicy};
+        let ctx = egui::Context::default();
+        let mut state = Mailbox::default();
+        let mut output = FakeOutput::default();
+        let en = i18n::Lang::English;
+        let fr = i18n::Lang::French;
+        let start = Instant::now();
+        let page = focus::Scope { owner: 1, login: 2, visit: 3, layer: focus::Layer::Page };
+        let menu = focus::Scope { layer: focus::Layer::Menu, ..page };
+        let qam = focus::Scope { layer: focus::Layer::Qam, ..page };
+        let policy = PlaybackPolicy { ui_nav_sounds: true, do_not_disturb: false,
+            system_muted: false, volume_percent: Some(60) };
+        let draw = |state: &mut Mailbox, at, lang, enabled, scope, id: &'static str, label: &'static str, cue| {
+            let mut admission = (false, true);
+            ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
+                let ctx = ui.ctx();
+                nav_sound::begin_reader_feedback(ctx);
+                focus::begin(ctx, enabled);
+                focus::begin_layer(ctx, scope);
+                {
+                    let _nav = nav_sound::input_frame(ctx);
+                    nav_sound::set_input_policy(ctx, policy);
+                    admission = (nav_sound::play_input_cue(ctx, cue, true),
+                        nav_sound::play_input_cue(ctx, cue, true));
+                }
+                let id = egui::Id::new(id);
+                focus::offer_reader_label(ctx, id, true, label);
+                focus::select_with_scope(ctx, scope, Some(id));
+                let speech = match focus::end(ctx, true) {
+                    focus::Effect::Speak(label) => state.admit(&label, at, lang) == SpeechAdmission::Claimed,
+                    focus::Effect::Cancel => { state.revoke_if_live(); false }
+                    focus::Effect::None => false,
+                };
+                nav_sound::finish_reader_feedback(ctx, true, speech);
+                nav_sound::finish_reader_feedback(ctx, true, speech);
+            }).textures_delta.clear();
+            assert_eq!(admission, (true, false));
+        };
+
+        state.configure(on(), en);
+        accept_probe(&mut state, start, en);
+        let (_, cues) = nav_sound::record_test_cues(|| {
+            draw(&mut state, start, en, true, Some(page), "voice", "Public microphone", Cue::Confirm);
+            let first = ready(&mut state, start, en);
+            assert!(output.handoff(&state, &first, en));
+            draw(&mut state, start + Duration::from_millis(2), en, true,
+                Some(page), "voice", "Public microphone muted", Cue::Confirm);
+            assert!(!state.can_output(first.generation, en));
+            for (ms, scope) in [(5, menu), (10, qam)] {
+                draw(&mut state, start + Duration::from_millis(ms), en, true,
+                    Some(scope), "other", "Public output", Cue::FocusMove);
+            }
+            assert!(!state.can_output(first.generation, en));
+            // A modal/PIN/private-notice fixture offers no admitted public row.
+            // It must not speak, leak previous pending text, or duplicate Back.
+            draw(&mut state, start + Duration::from_millis(15), en, true,
+                None, "covered", "Synthetic inadmissible fixture", Cue::Back);
+            state.finish_output(first.generation, en, Some(false));
+            assert!(matches!(state.next_work(start + FOCUS_SETTLE, en), Work::Idle));
+            state.configure(on(), fr);
+            accept_probe(&mut state, start + FOCUS_SETTLE, fr);
+            draw(&mut state, start + FOCUS_SETTLE, fr, true,
+                Some(page), "voice", "Microphone muet", Cue::Confirm);
+            let fresh = ready(&mut state, start + FOCUS_SETTLE, fr);
+            assert!(output.handoff(&state, &fresh, fr));
+            state.finish_output(fresh.generation, fr, Some(true));
+            state.configure(ReaderSettings::default(), fr);
+            draw(&mut state, start + FOCUS_SETTLE, fr, false,
+                Some(page), "voice", "Microphone muet", Cue::Confirm);
+            assert!(state.pending.is_none());
+        });
+        assert_eq!(cues, [Cue::Back, Cue::Confirm]);
+        assert_eq!(output.0, [("Public microphone".to_owned(), en), ("Microphone muet".to_owned(), fr)]);
     }
 
     #[test]
