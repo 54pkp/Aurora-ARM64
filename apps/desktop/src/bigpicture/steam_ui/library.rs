@@ -3857,13 +3857,19 @@ fn draw_capsule_grid(
             && super::gap5_picker::unit(bp,ui,ui.ctx().content_rect(),s).is_some()));
     // Draw the focused portrait's material behind all cards. At most one
     // private cache job is outstanding; missing/unsafe assets keep old paint.
+    let mut focused_portrait = None;
     let material = measured.zip(focused).and_then(|(unit, (_, index))| {
         let entry = visible_cells.iter().find(|(i, _, hit)| *i == index && hit.focused)?;
         let resting = entry.1;
         if !resting.intersects(clip) { return None; }
         let game = &model.games[index];
         let art = input.game_art?;
-        let (capsule, glow) = recent_focus_textures(ui, art, game.app_id, resting)?;
+        // The focused fallback and its material use the same frame-local
+        // resolver result, including Loading/Failed and the exact base size.
+        let lookup = gap15::portrait_art(ui, Some(art), game.app_id, resting);
+        let textures = recent_focus_textures(ui, art, game.app_id, resting, &lookup);
+        focused_portrait = Some((index, lookup));
+        let (capsule, glow) = textures?;
         let owner = Id::unique((art.2, bp.page_since.to_bits(), model.active_tab, game.app_id, glow.id()));
         Some((index, unit, capsule, owner, glow, resting))
     });
@@ -3890,7 +3896,7 @@ fn draw_capsule_grid(
                 sheen_e: 0.0,
                 ring_sample: None,
             },
-            s, gap5_idle,
+            s, gap5_idle, None,
         );
         // Tiny status marks shouldn't punch sharp holes through the soft art
         // underneath the chooser. Restore them in the next ordinary frame.
@@ -3949,6 +3955,8 @@ fn draw_capsule_grid(
                     ring_sample: None,
                 },
                 s, false,
+                focused_portrait.as_ref().filter(|(index, _)| *index == item_idx)
+                    .map(|(_, lookup)| lookup),
             )
         };
         if spread == 0.0 {
@@ -4244,12 +4252,12 @@ fn recent_focus_textures(
     art: gap15::PortraitArt<'_>,
     app: AppId,
     rect: Rect,
+    lookup: &gap15::CardArtLookup,
 ) -> Option<(egui::TextureHandle, egui::TextureHandle)> {
     use std::sync::Arc;
     let (root, runtime, owner) = art;
     if owner == 0 || app == 0 || !root.is_absolute() { return None; }
-    let urls = gap15::portrait_urls(ui, Some(art), app, rect);
-    let uri = urls.first()?.as_str();
+    let uri = lookup.urls.first()?.as_str();
     // Only the earlier account-scoped resolver's validated file may supply
     // the material. The ordinary CDN fallback retains its existing path.
     if !uri.starts_with("file://") { return None; }
@@ -4266,12 +4274,17 @@ fn recent_focus_textures(
     // Stable resting physical size; movement/focus zoom does not mint keys.
     let px = [dim.x.round() as u32, dim.y.round() as u32];
     let key = Id::new((owner_key, app, uri, px));
+    // The generated surfaces are source-resolution filters, not a resize to
+    // the destination rect. Reuse only the identical decoded Arc and URI
+    // within the same owner/app; its pending job keeps its original size key.
+    let source_key = Id::new((owner_key, app, uri));
     let slot = Id::new("steam-library-recent-focus-portraits");
     let source = Arc::downgrade(&image);
     let cached = ctx.data_mut(|d| {
         let cache = d.get_temp_mut_or_insert_with(slot, FocusArtCache::default);
         cache.bind(owner_key);
-        cache.take_matching(key, &source).map(|entry| {
+        cache.take_matching(key, &source)
+            .or_else(|| cache.take_reusable_source(source_key, &source)).map(|entry| {
             let result = entry.handles.clone();
             cache.entries.push_back(entry);
             result
@@ -4290,16 +4303,22 @@ fn recent_focus_textures(
         cache.bind(owner_key);
         cache.entries.retain(|entry| entry.key != key);
         if cache.entries.len() == 3 { cache.entries.pop_front(); }
-        cache.entries.push_back(FocusArtEntry { key, source: source.clone(), handles: None });
+        cache.entries.push_back(FocusArtEntry { key, source_key, source: source.clone(), handles: None });
     });
     let ctx = ctx.clone();
     runtime.spawn_blocking(move || {
+        let current = || ctx.data(|d| {
+            d.get_temp::<FocusArtCache>(slot).is_some_and(|cache|
+                cache.accepts(owner_key, key, &source))
+        });
+        // A retired owner/source entry must not keep warming the obsolete
+        // image. Recheck after rasterization as well, before texture upload.
+        let surfaces = current().then(|| gallery_paint::focus_surfaces(image.size, &image.pixels)).flatten();
         // Texture upload takes the context lock itself; never call it inside data_mut.
-        let painted = gallery_paint::focus_surfaces(image.size, &image.pixels)
-            .map(|(capsule, glow)| (
-                ctx.load_texture("library-focus-capsule", capsule, egui::TextureOptions::LINEAR),
-                ctx.load_texture("library-focus-glow", glow, egui::TextureOptions::LINEAR),
-            ));
+        let painted = surfaces.filter(|_| current()).map(|(capsule, glow)| (
+            ctx.load_texture("library-focus-capsule", capsule, egui::TextureOptions::LINEAR),
+            ctx.load_texture("library-focus-glow", glow, egui::TextureOptions::LINEAR),
+        ));
         ctx.data_mut(|d| {
             let cache = d.get_temp_mut_or_insert_with(slot, FocusArtCache::default);
             if cache.owner == Some(owner_key)
@@ -4317,6 +4336,7 @@ fn recent_focus_textures(
 #[derive(Clone)]
 struct FocusArtEntry {
     key: Id,
+    source_key: Id,
     source: std::sync::Weak<egui::ColorImage>,
     handles: Option<(egui::TextureHandle, egui::TextureHandle)>,
 }
@@ -4340,6 +4360,15 @@ impl FocusArtCache {
         let index = self.entries.iter().position(|entry| entry.key == key && entry.source.ptr_eq(source))?;
         self.entries.remove(index)
     }
+
+    fn take_reusable_source(&mut self, source_key: Id, source: &std::sync::Weak<egui::ColorImage>) -> Option<FocusArtEntry> {
+        let index = self.entries.iter().position(|entry| entry.source_key == source_key && entry.source.ptr_eq(source))?;
+        self.entries.remove(index)
+    }
+
+    fn accepts(&self, owner: Id, key: Id, source: &std::sync::Weak<egui::ColorImage>) -> bool {
+        self.owner == Some(owner) && self.entries.iter().any(|entry| entry.key == key && entry.source.ptr_eq(source))
+    }
 }
 
 struct LibraryPosterPaint {
@@ -4352,6 +4381,7 @@ fn paint_shelf_or_capsule(
     scene: Option<gap15::Reference<'_>>, game_art: Option<gap15::PortraitArt<'_>>, ui: &Ui,
     base_rect: Rect, paint_rect: Rect, item: &LibraryCapsuleItem, hit: &Hit,
     poster: LibraryPosterPaint, style: SpCapsuleStyle, s: f32, idle: bool,
+    portrait_lookup: Option<&gap15::CardArtLookup>,
 ) -> Rect {
     if let Some(scene) = scene.filter(|r| r.grid.album && item.soundtrack) {
         let lookup = gap15::album_cover_lookup(ui, scene, item.app_id, base_rect);
@@ -4395,7 +4425,11 @@ fn paint_shelf_or_capsule(
             ui, paint_rect, &urls, meta, hit, style, s, 0.0, treatment, placeholder,
         );
     }
-    paint_game_capsule_with_base(ui, base_rect, paint_rect, item, hit, poster, style, s, idle, game_art)
+    if let Some(lookup) = portrait_lookup {
+        paint_game_capsule_with_lookup(ui, base_rect, paint_rect, item, hit, poster, style, s, idle, game_art, lookup)
+    } else {
+        paint_game_capsule_with_base(ui, base_rect, paint_rect, item, hit, poster, style, s, idle, game_art)
+    }
 }
 
 #[cfg(test)]
@@ -4430,6 +4464,15 @@ fn paint_game_capsule_with_base(
     // Always key density (`prefer_2x`) and `#sir-fit=` sizing off the invariant
     // unzoomed base card rect so focus zoom / pixel-alignment never mints a new cache key.
     let lookup = gap15::portrait_art(ui, game_art, item.app_id, base_rect);
+    paint_game_capsule_with_lookup(ui, base_rect, paint_rect, item, hit, poster, style, s, gap5_idle, game_art, &lookup)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_game_capsule_with_lookup(
+    ui: &Ui, base_rect: Rect, paint_rect: Rect, item: &LibraryCapsuleItem, hit: &Hit,
+    poster: LibraryPosterPaint, style: SpCapsuleStyle, s: f32, gap5_idle: bool,
+    game_art: Option<gap15::PortraitArt<'_>>, lookup: &gap15::CardArtLookup,
+) -> Rect {
     let chain: Vec<_> = lookup.urls.iter().map(String::as_str).collect();
     let account = game_art.map_or(0, |(_, _, acc)| acc);
     let meta = primitives::CapsuleCoverMeta {
@@ -13654,11 +13697,42 @@ fn ui_w15_focus_art_reuses_an_in_scope_source_and_retires_identity_and_size() {
     let b = std::sync::Arc::new(egui::ColorImage::filled([2, 3], Color32::BLACK));
     let source = std::sync::Arc::downgrade(&a);
     c.bind(Id::new(1));
-    c.entries.push_back(FocusArtEntry { key: Id::new((3, 25)), source: source.clone(), handles: None });
-    c.entries.push_back(FocusArtEntry { key: Id::new((4, 25)), source: std::sync::Arc::downgrade(&b), handles: None });
+    c.entries.push_back(FocusArtEntry { key: Id::new((3, 25)), source_key: Id::new(3), source: source.clone(), handles: None });
+    c.entries.push_back(FocusArtEntry { key: Id::new((4, 25)), source_key: Id::new(4), source: std::sync::Arc::downgrade(&b), handles: None });
     assert!(c.take_matching(Id::new((3, 26)), &source).is_none());
     assert!(c.take_matching(Id::new((3, 25)), &std::sync::Arc::downgrade(&b)).is_none());
     assert!(c.take_matching(Id::new((3, 25)), &source).is_some());
     c.bind(Id::new(2));
     assert!(c.entries.is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn w50_focus_raster_reuses_exact_source_across_scale_without_readmitting_stale_job() {
+    use std::sync::Arc;
+    let mut cache = FocusArtCache::default();
+    let owner = Id::new(1);
+    let other_owner = Id::new(2);
+    let key = Id::new((3, 100));
+    let scaled = Id::new((3, 150));
+    let source_key = Id::new((owner, 3, "file://synthetic-cover.png"));
+    let same_pixels_other_allocation = Arc::new(egui::ColorImage::filled([2, 3], Color32::WHITE));
+    let image = Arc::new(egui::ColorImage::filled([2, 3], Color32::WHITE));
+    let source = Arc::downgrade(&image);
+    cache.bind(owner);
+    cache.entries.push_back(FocusArtEntry { key, source_key, source: source.clone(), handles: None });
+
+    assert!(cache.take_matching(scaled, &source).is_none());
+    assert!(cache.take_reusable_source(Id::new((owner, 4, "file://synthetic-cover.png")), &source).is_none());
+    assert!(cache.take_reusable_source(source_key, &Arc::downgrade(&same_pixels_other_allocation)).is_none());
+    let pending = cache.take_reusable_source(source_key, &source).expect("same decoded image may reuse a pending job at 150%");
+    assert!(pending.handles.is_none(), "reuse must not fabricate readiness");
+    assert_eq!(pending.key, key, "retain original worker publication identity");
+    cache.entries.push_back(pending);
+    assert!(cache.accepts(owner, key, &source));
+    assert!(!cache.accepts(owner, scaled, &source));
+    assert!(!cache.accepts(other_owner, key, &source));
+    cache.bind(other_owner);
+    assert!(!cache.accepts(owner, key, &source));
+    assert!(cache.take_reusable_source(source_key, &source).is_none());
 }
