@@ -1573,13 +1573,13 @@ fn paint_complete_header_text(
     mut font: FontId,
     ink: Color32,
     leading: bool,
-) {
-    let Some(cell) = header_clipped_cell(cell, p.clip_rect()) else { return; };
-    if text.is_empty() { return; }
+) -> bool {
+    let Some(cell) = header_clipped_cell(cell, p.clip_rect()) else { return false; };
+    if text.is_empty() { return false; }
     // Fit into the visible ownership, not an unclipped slot whose crop could
     // turn a true reading such as 100% into a different apparent value.
     for _ in 0..4 {
-        if font.size < 1.0 || !font.size.is_finite() { return; }
+        if font.size < 1.0 || !font.size.is_finite() { return false; }
         let galley = p.layout_no_wrap(text.to_owned(), font.clone(), ink);
         let logical = Rect::from_min_size(Pos2::ZERO, galley.size());
         let bounds = if galley.mesh_bounds.is_positive() { logical.union(galley.mesh_bounds) } else { logical };
@@ -1590,13 +1590,14 @@ fn paint_complete_header_text(
                 cell.center() - bounds.center().to_vec2()
             };
             p.with_clip_rect(cell).galley(origin, galley, ink);
-            return;
+            return true;
         }
         let fit = (cell.width() / bounds.width().max(1.0))
             .min(cell.height() / bounds.height().max(1.0));
         font.size *= fit * 0.97;
     }
     // An unfit numeric run is not a partial or ellipsized reading.
+    false
 }
 
 fn paint_cloud_warning(p:&Painter, rect:Rect, s:f32, cloud:HeaderCloud, high_contrast:bool) {
@@ -1646,8 +1647,9 @@ fn paint_header_activity_badges(p: &Painter, layout: &TopBarLayout, cloud:Header
     if let Some(rect)=cell(cells.cloud_sync) {
         match cloud {
             HeaderCloud::Syncing => {
-                paint_complete_header_text(p,rect,icons::REFRESH,w::font(16.0*layout.status_unit),ink,false);
-                pending_visible=true;
+                pending_visible = paint_complete_header_text(
+                    p, rect, icons::REFRESH, w::font(16.0 * layout.status_unit), ink, false,
+                );
             }
             HeaderCloud::Conflict | HeaderCloud::Failed =>
                 paint_cloud_warning(p,rect,layout.status_unit,cloud,high_contrast),
@@ -1655,8 +1657,11 @@ fn paint_header_activity_badges(p: &Painter, layout: &TopBarLayout, cloud:Header
         }
     }
     if recording_save && let Some(rect)=cell(cells.recording_save) {
-        paint_complete_header_text(p,rect,icons::CLOCK,w::font(16.0*layout.status_unit),ink,false);
-        pending_visible=true;
+        // A sliver of a cell may be visible without enough room for ink.
+        // Still draw the second badge when the first one already fits.
+        pending_visible |= paint_complete_header_text(
+            p, rect, icons::CLOCK, w::font(16.0 * layout.status_unit), ink, false,
+        );
     }
     pending_visible
 }
@@ -2407,11 +2412,14 @@ fn paint_footer_chrome_with_text(
     let ordered: Vec<_> = prompts.iter().filter(|i| i.align_left)
         .chain(prompts.iter().filter(|i| !i.align_left)).collect();
     let left_count = ordered.iter().filter(|i| i.align_left).count();
-    // Paint the exact galley used for the scaled width and height. At 100%
-    // the native measured stock painter and its physical coordinates remain.
+    // The stock painter returns the glyph plus 5 CSS px of padding above
+    // and below. A height-capped footer can fit the whole glyph and caption
+    // but not those margins. Measure the actual ink in that case as well.
+    let half_item = (SpMetrics::FOOTER_GLYPH_HEIGHT * 0.5 + 5.0) * s;
+    let fits_height = cy - half_item >= inner.top() && cy + half_item <= inner.bottom();
     let scaled_label = |label: &str| {
-        (text_factor > 1.0 && !label.is_empty())
-            .then(|| p.layout_job(footer_label_job(label, s, text_factor)))
+        ((text_factor > 1.0 || !fits_height) && !label.is_empty())
+            .then(|| p.layout_job(footer_label_job(label, s, text_factor.max(1.0))))
     };
     let label_galleys: Vec<_> = ordered.iter().map(|i| scaled_label(i.label)).collect();
     let measures: Vec<_> = ordered.iter().zip(&label_galleys).map(|(i, galley)| {
@@ -2431,7 +2439,7 @@ fn paint_footer_chrome_with_text(
         let cell = clipped.with_clip_rect(clipped.clip_rect().intersect(slot));
         let style = style_for(item);
         let glyph = glyph_for(item);
-        let (visual, legible) = if galley.is_none() && natural <= slot.width()+0.01 {
+        let (visual, legible) = if fits_height && galley.is_none() && natural <= slot.width()+0.01 {
             (glyphs::paint_prompt_item_inset(&cell,pos2(slot.left(),cy),glyph,item.label,family,style,s,item_inset), true)
         } else {
             let glyph_height = (SpMetrics::FOOTER_GLYPH_HEIGHT * s).min(slot.height());
@@ -2464,7 +2472,8 @@ fn paint_footer_chrome_with_text(
             // Deliberate ellipsis with a real visible prefix is a complete
             // compact legend. Glyph-only due to pressure or an actual clip
             // is not a touch affordance. The gamepad and owner stay unchanged.
-            let legible = fit >= 0.99 && clip.contains_rect(gr)
+            let legible = fit >= 0.99 && glyph_height >= SpMetrics::FOOTER_GLYPH_HEIGHT * s
+                && clip.contains_rect(gr)
                 && (item.label.is_empty() || (readable_prefix
                     && label_rect.is_some_and(|r| r.is_positive() && clip.contains_rect(r))));
             if item.flashed { cell.rect_filled(visual, flash_radius, SpPalette::SURFACE_TRANSLUCENT_15); }
@@ -2809,6 +2818,77 @@ mod chrome_footer_material_tests {
                         if c.fill==SpPalette::DESTRUCTIVE_RED)));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn w51_pending_header_badges_only_wake_for_drawn_ink() {
+        let ctx = egui::Context::default();
+        super::install_chrome_footer_test_fonts(&ctx);
+        let screen = Rect::from_min_size(pos2(12.375, 5.125), vec2(720.5, 360.0));
+        let layout = re5_header_layout_with_activity(screen, 1.42, Re5Left::Icon,
+            Re5Indicators { download: true, recording: true, battery: true,
+                bluetooth: true, bell: true, ..Default::default() }, true, None,
+            Re5Activity { cloud_sync: true, recording_save: true, ..Default::default() });
+        let live = layout.live.unwrap();
+        let cloud = live.cloud_sync.unwrap();
+        let save = live.recording_save.unwrap();
+        for (clip, count) in [(cloud.union(save), 2), (save, 1), (cloud, 1),
+            (Rect::from_center_size(cloud.center(), vec2(0.01, 0.01)), 0),
+            (Rect::from_center_size(save.center(), vec2(0.01, 0.01)), 0)]
+        {
+            let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let wake = paint_header_activity_badges(&ui.painter().with_clip_rect(clip),
+                    &layout, HeaderCloud::Syncing, true, 1.0, true, false);
+                assert_eq!(wake, count != 0);
+            });
+            let drawn = out.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Text(t)
+                if t.galley.job.text == icons::REFRESH || t.galley.job.text == icons::CLOCK)).count();
+            assert_eq!(drawn, count);
+        }
+    }
+
+    #[test]
+    fn w51_height_capped_footer_keeps_complete_keys_but_rejects_real_clips() {
+        let ctx = egui::Context::default();
+        super::install_chrome_footer_test_fonts(&ctx);
+        let prompts = [
+            FooterPrompt { glyph: SteamGlyph::KeyCap("Shift + Tab"), label: "Systemeinstellungen",
+                align_left: true, flashed: false, hint_index: 12 },
+            FooterPrompt { glyph: SteamGlyph::KeyCap("Enter"), label: "Auswahl bestätigen",
+                align_left: false, flashed: true, hint_index: 7 },
+        ];
+        for scale in [1.0, 1.25, 1.42, 1.5] {
+            let view = Rect::from_min_size(pos2(8.375, 7.625), vec2(1152.0, 128.0) * scale);
+            let h = standard_launcher_footer_height(view, scale);
+            let bar = Rect::from_min_max(pos2(view.left(), view.bottom() - h), view.max);
+            let draw = |clip: Rect| {
+                let mut hits = Vec::new();
+                let out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
+                    hits = paint_footer_chrome_with_text(&ui.painter().with_clip_rect(clip), bar,
+                        &prompts, GlyphFamily::Keyboard, scale, false, false, Some(PageChrome::Settings),
+                        None, 1.0);
+                });
+                (hits, out.shapes)
+            };
+            let (hits, shapes) = draw(view);
+            assert_eq!(hits.iter().map(|h| h.0).collect::<Vec<_>>(), [12, 7]);
+            assert!(hits[0].1.right() < hits[1].1.left());
+            for ((_, target), prompt) in hits.iter().zip(&prompts) {
+                assert!(bar.contains_rect(*target));
+                let caption = prompt.label.to_uppercase();
+                let SteamGlyph::KeyCap(cap) = prompt.glyph else { unreachable!() };
+                for expected in [cap, caption.as_str()] {
+                    assert!(shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(t)
+                        if t.galley.job.text == expected && !t.galley.elided
+                        && target.contains(t.visual_bounding_rect().center())
+                        && shape.clip_rect.expand(0.51).contains_rect(t.visual_bounding_rect()))),
+                        "{expected} at {scale}");
+                }
+            }
+            let (partial, _) = draw(view.with_max_x(hits[1].1.center().x));
+            assert_eq!(partial.iter().map(|h| h.0).collect::<Vec<_>>(), [12]);
+            assert!(draw(view.with_max_y(bar.center().y)).0.is_empty());
         }
     }
 
