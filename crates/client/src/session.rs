@@ -2623,7 +2623,7 @@ mod j1_voice_routing_tests {
         let client = crate::Client {
             tx: crate::ClientTx::Engine(tx, CloudInbox::default()),
             transfer_origin: Default::default(), legacy_link_origin: Default::default(),
-            generations: Default::default(), voice_rooms: Default::default(),
+            generations: Default::default(), voice_rooms: Default::default(), current_controller: Default::default(),
         };
         let session = VoiceSessionScope { account: 7, epoch: 2 };
         let groups = crate::chat_groups::ActiveGroups::default();
@@ -2661,7 +2661,7 @@ mod j1_voice_routing_tests {
         let client = crate::Client {
             tx: crate::ClientTx::Engine(tx, CloudInbox::default()),
             transfer_origin: Default::default(), legacy_link_origin: Default::default(),
-            generations: Default::default(), voice_rooms: Default::default(),
+            generations: Default::default(), voice_rooms: Default::default(), current_controller: Default::default(),
         };
         let session = VoiceSessionScope { account: 7, epoch: 2 };
         let call = VoiceCallScope { session, generation: 3, target: CallTarget::Room { group: 4, room: 5 } };
