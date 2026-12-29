@@ -7052,3 +7052,15 @@
 "Pop-ups for this game" = "Avisos emergentes de este juego"
 "Sounds for this game" = "Sonidos de aviso de este juego"
 "Allow while playing" = "Permitir mientras juegas"
+
+# M13A: gyro calibration, controller activation, download input, profile session
+"Applied to the foreground game" = "Aplicado al juego en primer plano"
+"Cancel calibration" = "Cancelar calibración"
+"Clear game gyro calibration" = "Borrar la calibración del giroscopio de este juego"
+"Controller moved. Keep it still to continue." = "El mando se ha movido. Mantenlo inmóvil para continuar."
+"Double press" = "Doble pulsación"
+"Enable Odin gyro as mouse for this game first." = "Activa primero el giroscopio de Odin como ratón para este juego."
+"Invalid value" = "Valor no válido"
+"No gyro bias is applied to this game." = "No se aplica ninguna compensación del sesgo del giroscopio a este juego."
+"Return to the game and keep the controller still. Calibration has 15 seconds from Start." = "Vuelve al juego y mantén el mando inmóvil. Tienes 15 segundos desde que inicias la calibración."
+"The active account changed. Open this profile again." = "Ha cambiado la cuenta activa. Vuelve a abrir este perfil."
