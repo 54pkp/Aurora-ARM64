@@ -54,6 +54,102 @@ pub enum WorkshopItemFailure {
 
 pub const WORKSHOP_ITEM_READ_TIMEOUT: Duration = Duration::from_secs(12);
 
+/// A selected native tab, not permission to ask for anyone's achievements.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GlobalAchievementsScope {
+    pub owner: SteamId,
+    pub epoch: u64,
+    pub login: u64,
+    pub app: AppId,
+    pub language: String,
+    pub visit: u64,
+}
+
+/// No personal or friend identity, lock state, time, or hidden metadata.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GlobalAchievement {
+    pub name: String,
+    pub description: String,
+    pub icon: Option<String>,
+    pub percent: Option<f32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GlobalAchievementsFailure {
+    Unavailable,
+    TimedOut,
+}
+
+pub type GlobalAchievementsResult = Result<Arc<[GlobalAchievement]>, GlobalAchievementsFailure>;
+const GLOBAL_ACHIEVEMENTS_TIMEOUT: Duration = Duration::from_secs(12);
+
+#[derive(Debug)]
+struct GlobalAchievementsAttempt {
+    scope: GlobalAchievementsScope,
+    issued: Instant,
+    // The same per-login/launch-epoch lifetime already published by State.
+    // Never shares Home's feed request, result, cache or permissions.
+    session: Arc<AtomicBool>,
+    live: AtomicBool,
+    claimed: AtomicBool,
+    answer: std::sync::Mutex<Option<GlobalAchievementsResult>>,
+}
+
+/// An opaque per-attempt receipt. Only the active page holds the reading
+/// end; returning to the same app or retrying cannot adopt a previous reply.
+#[derive(Debug, Clone)]
+pub struct GlobalAchievementsTicket(Arc<GlobalAchievementsAttempt>);
+
+impl GlobalAchievementsTicket {
+    fn live(&self) -> bool {
+        self.0.live.load(Ordering::Acquire) && self.0.session.load(Ordering::Acquire)
+    }
+
+    pub fn current(&self, scope: &GlobalAchievementsScope) -> bool {
+        self.live() && self.0.scope == *scope
+    }
+
+    fn remaining_at(&self, at: Instant) -> Option<Duration> {
+        self.live().then(|| GLOBAL_ACHIEVEMENTS_TIMEOUT
+            .checked_sub(at.saturating_duration_since(self.0.issued)))
+            .flatten().filter(|time| !time.is_zero())
+    }
+
+    pub fn remaining(&self) -> Option<Duration> {
+        self.remaining_at(Instant::now())
+    }
+
+    pub fn retire(&self) {
+        self.0.live.store(false, Ordering::Release);
+    }
+
+    pub fn read(&self, scope: &GlobalAchievementsScope) -> Option<GlobalAchievementsResult> {
+        if !self.current(scope) {
+            return None;
+        }
+        let answer = self.0.answer.lock().unwrap_or_else(|p| p.into_inner());
+        self.current(scope).then(|| answer.clone()).flatten()
+    }
+
+    fn claim(&self, me: SteamId, at: Instant) -> Option<Duration> {
+        if me == 0 || me != self.0.scope.owner {
+            return None;
+        }
+        self.remaining_at(at)?;
+        self.0.claimed.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).ok()?;
+        self.remaining_at(at)
+    }
+
+    fn publish(&self, result: GlobalAchievementsResult, at: Instant) -> bool {
+        let mut answer = self.0.answer.lock().unwrap_or_else(|p| p.into_inner());
+        if answer.is_some() || !self.0.claimed.load(Ordering::Acquire) || self.remaining_at(at).is_none() {
+            return false;
+        }
+        *answer = Some(result);
+        true
+    }
+}
+
 /// What to ask Steam for. Send it as [`crate::Command::Hub`]; the answer
 /// comes back as [`crate::Event::Hub`] and lands in [`Cache`].
 #[derive(Debug, Clone)]
@@ -88,6 +184,8 @@ pub enum Request {
     News { app_id: AppId, count: u32 },
     /// Live production read. Legacy News is retained for old demo constructors.
     ScopedNews(NewsTicket),
+    /// Authenticated read of a game's public achievement schema.
+    GlobalAchievements(GlobalAchievementsTicket),
     /// Someone's achievements in a game (to compare with yours).
     Achievements { steam_id: SteamId, app_id: AppId, language: String },
     /// Rate an item or guide up or down.
@@ -126,6 +224,8 @@ pub enum Response {
     News { app_id: AppId, result: Result<Vec<News>, String> },
     ScopedNews { ticket: NewsTicket, result: Result<Vec<News>, NewsFailure> },
     Achievements { steam_id: SteamId, app_id: AppId, language: String, result: Result<Vec<model::Achievement>, String> },
+    /// Repaint wake; the result is only readable from the original receipt.
+    GlobalAchievementsRead,
     Voted { file_id: u64, up: bool, result: Result<(), String> },
     Favorited { file_id: u64, add: bool, result: Result<(), String> },
     FileMembership { ticket: MembershipTicket, result: Result<bool, String> },
@@ -991,6 +1091,24 @@ impl Cache {
                 && slot.answer.as_ref().is_some_and(|a| a.ticket.count >= count && a.result.is_ok()))
     }
 
+    /// Independent public schema request, admitted under the existing live
+    /// auth/launch epoch. The caller still owns the exact tab visit.
+    pub fn begin_global_achievements(&self, scope: GlobalAchievementsScope) -> Option<GlobalAchievementsTicket> {
+        if scope.app == 0 || scope.login == 0 || scope.visit == 0
+            || scope.language.is_empty() || scope.language.len() > 48
+            || !scope.language.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            || !self.home_activity.matches(scope.owner, scope.epoch)
+        {
+            return None;
+        }
+        let session = self.home_activity.authority.as_ref()?.live.clone();
+        Some(GlobalAchievementsTicket(Arc::new(GlobalAchievementsAttempt {
+            scope, issued: Instant::now(), session,
+            live: AtomicBool::new(true), claimed: AtomicBool::new(false),
+            answer: std::sync::Mutex::new(None),
+        })))
+    }
+
     pub fn reader(&self, ticket: &ReaderTicket) -> Option<&Result<ReaderPage, String>> {
         self.reader.get(ticket)
     }
@@ -1034,6 +1152,7 @@ impl Cache {
                 self.scoped_news.lock().unwrap_or_else(|p| p.into_inner())
                     .complete(ticket, result, std::time::Instant::now());
             }
+            Response::GlobalAchievementsRead => {}
             Response::Achievements { steam_id, app_id, result, .. } => {
                 self.achievements.insert((*steam_id, *app_id), result.clone());
             }
@@ -1277,6 +1396,33 @@ pub(crate) async fn handle(conn: Connection, me: SteamId, web: Result<Arc<Web>, 
                 if alive() { result } else { Err(NewsFailure::ordinary("The community news session changed.")) }
             };
             out(Response::ScopedNews { ticket, result });
+        }
+        Request::GlobalAchievements(ticket) => {
+            if conn.is_closed() || conn.steam_id() != me {
+                return;
+            }
+            let Some(remaining) = ticket.claim(me, Instant::now()) else { return; };
+            let scope = &ticket.0.scope;
+            if !ticket.live() || conn.is_closed() || conn.steam_id() != me {
+                return;
+            }
+            let response: Result<Result<CPlayerGetGameAchievementsResponse, _>, _> =
+                tokio::time::timeout(remaining, conn.call("Player.GetGameAchievements#1",
+                    &CPlayerGetGameAchievementsRequest {
+                        appid: Some(scope.app), language: Some(scope.language.clone()), hash_only: Some(false),
+                    })).await;
+            // Only this exact RPC and original authenticated connection can
+            // complete the read. No private query and no web fallback.
+            if !conn.is_closed() && conn.steam_id() == me && ticket.live() {
+                let result = match response {
+                    Ok(Ok(schema)) => public_global_achievements(scope.app, schema),
+                    Ok(Err(_)) => Err(GlobalAchievementsFailure::Unavailable),
+                    Err(_) => Err(GlobalAchievementsFailure::TimedOut),
+                };
+                if ticket.publish(result, Instant::now()) {
+                    out(Response::GlobalAchievementsRead);
+                }
+            }
         }
         Request::Achievements { steam_id, app_id, language } => {
             let result = achievements(&conn, steam_id, app_id, &language).await;
@@ -1744,6 +1890,50 @@ async fn item_with_scope(
         }
     }
     Ok(it)
+}
+
+fn public_global_achievements(app: AppId, schema: CPlayerGetGameAchievementsResponse) -> GlobalAchievementsResult {
+    // The repeated field has no presence bit. An otherwise blank envelope
+    // cannot prove there were zero achievements.
+    if app == 0 || schema.achievements.len() > 16_384 || schema.groups.len() > 4_096
+        || (schema.achievements.is_empty() && schema.schema_version.is_none() && schema.schema_hash.is_none())
+    {
+        return Err(GlobalAchievementsFailure::Unavailable);
+    }
+    let mut groups = HashMap::new();
+    for group in &schema.groups {
+        if let Some(id) = group.groupid.filter(|id| *id != 0) {
+            let public = group.ispublic == Some(true) && !group.archived() && !group.developeronly();
+            // Repeated group identities have ambiguous visibility.
+            groups.entry(id).and_modify(|value| *value = false).or_insert(public);
+        }
+    }
+
+    let mut rows = Vec::new();
+    for a in schema.achievements {
+        if a.hidden() || a.archived()
+            || a.groupid.is_some_and(|id| id != 0 && groups.get(&id) != Some(&true))
+        {
+            continue;
+        }
+        let name = a.localized_name().trim();
+        if name.is_empty() || name.len() > 4_096 || a.localized_desc().len() > 16_384 {
+            return Err(GlobalAchievementsFailure::Unavailable);
+        }
+        let icon = a.icon();
+        let icon = (!icon.is_empty() && icon.len() <= 128 && !icon.contains("..")
+            && icon.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')))
+            .then(|| format!("https://cdn.akamai.steamstatic.com/steamcommunity/public/images/apps/{app}/{icon}"));
+        let percent = a.player_percent_unlocked().trim().parse::<f32>().ok()
+            .filter(|n| n.is_finite() && (0.0..=100.0).contains(n));
+        rows.push(GlobalAchievement {
+            name: name.to_owned(),
+            description: a.localized_desc().to_owned(),
+            icon,
+            percent,
+        });
+    }
+    Ok(Arc::from(rows))
 }
 
 async fn achievements(conn: &Connection, steam_id: SteamId, app_id: AppId, language: &str) -> Result<Vec<model::Achievement>, String> {
@@ -2944,6 +3134,113 @@ fn home_activity_isolated_by_owner_and_language_and_cleared_after_post() {
 #[cfg(test)]
 mod w14_reader_tests {
     use super::*;
+
+    #[test]
+    fn w52_global_schema_drops_restricted_rows_before_public_projection() {
+        let mut schema = CPlayerGetGameAchievementsResponse { schema_version: Some(9), ..Default::default() };
+        schema.groups.push(Default::default());
+        schema.groups[0].groupid = Some(7);
+        schema.groups[0].developeronly = Some(true);
+        schema.groups[0].ispublic = Some(true);
+        schema.groups.push(Default::default());
+        schema.groups[1].groupid = Some(8);
+        schema.groups[1].ispublic = Some(true);
+        for i in 0..7 {
+            schema.achievements.push(Default::default());
+            let row = schema.achievements.last_mut().unwrap();
+            row.localized_name = Some(format!("fixture-{i}"));
+            row.localized_desc = Some(format!("fixture-description-{i}"));
+            row.icon = Some("abc123.jpg".into());
+            row.player_percent_unlocked = Some("0".into());
+            match i {
+                1 => row.hidden = Some(true),
+                2 => row.archived = Some(true),
+                3 => row.groupid = Some(7),
+                4 => row.groupid = Some(99),
+                5 => {
+                    row.groupid = Some(8);
+                    row.player_percent_unlocked = Some("NaN".into());
+                    row.icon = Some("../wrong.jpg".into());
+                }
+                6 => row.player_percent_unlocked = Some("101".into()),
+                _ => {}
+            }
+        }
+        let rows = public_global_achievements(17, schema).unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].name, "fixture-0");
+        assert_eq!(rows[0].percent, Some(0.0));
+        assert!(rows[0].icon.as_deref().unwrap().ends_with("/17/abc123.jpg"));
+        assert_eq!(rows[1].name, "fixture-5");
+        assert_eq!(rows[1].percent, None);
+        assert_eq!(rows[1].icon, None);
+        assert_eq!(rows[2].percent, None);
+    }
+
+    #[test]
+    fn w52_global_schema_proven_empty_is_not_blank_or_invalid_reply() {
+        let confirmed = CPlayerGetGameAchievementsResponse { schema_hash: Some(1), ..Default::default() };
+        assert!(public_global_achievements(17, confirmed).unwrap().is_empty());
+        assert_eq!(public_global_achievements(17, Default::default()), Err(GlobalAchievementsFailure::Unavailable));
+        let mut protected = CPlayerGetGameAchievementsResponse::default();
+        protected.achievements.push(Default::default());
+        protected.achievements[0].hidden = Some(true);
+        assert!(public_global_achievements(17, protected).unwrap().is_empty());
+        let mut malformed = CPlayerGetGameAchievementsResponse::default();
+        malformed.achievements.push(Default::default());
+        assert_eq!(public_global_achievements(17, malformed), Err(GlobalAchievementsFailure::Unavailable));
+    }
+
+    #[test]
+    fn w52_global_receipt_matches_owner_epoch_login_app_language_visit_and_attempt() {
+        let mut cache = Cache::default();
+        let scope = GlobalAchievementsScope { owner: 9, epoch: 11, login: 13,
+            app: 17, language: "english".into(), visit: 19 };
+        assert!(cache.begin_global_achievements(scope.clone()).is_none());
+        cache.activate_home_activity(9, 11, false);
+        assert!(cache.begin_global_achievements(scope.clone()).is_none());
+        cache.home_activity_online(9, 11);
+        let original = cache.begin_global_achievements(scope.clone()).unwrap();
+        let at = Instant::now();
+        assert!(!original.publish(Ok(Arc::from(Vec::<GlobalAchievement>::new())), at));
+        assert!(original.claim(10, at).is_none());
+        assert!(original.claim(9, at).is_some());
+        assert!(original.claim(9, at).is_none());
+        assert!(original.publish(Ok(Arc::from(Vec::<GlobalAchievement>::new())), at));
+        assert!(!original.publish(Err(GlobalAchievementsFailure::Unavailable), at));
+        for wrong in [
+            GlobalAchievementsScope { owner: 4, ..scope.clone() },
+            GlobalAchievementsScope { epoch: 4, ..scope.clone() },
+            GlobalAchievementsScope { login: 4, ..scope.clone() },
+            GlobalAchievementsScope { app: 4, ..scope.clone() },
+            GlobalAchievementsScope { language: "german".into(), ..scope.clone() },
+            GlobalAchievementsScope { visit: 4, ..scope.clone() },
+        ] {
+            assert!(original.read(&wrong).is_none());
+        }
+        assert!(original.read(&scope).unwrap().unwrap().is_empty());
+        let retry = cache.begin_global_achievements(scope.clone()).unwrap();
+        assert!(retry.read(&scope).is_none());
+        original.retire();
+        assert!(original.read(&scope).is_none());
+        assert!(retry.claim(9, Instant::now()).is_some());
+        cache.retire_home_activity();
+        assert!(!retry.publish(Err(GlobalAchievementsFailure::Unavailable), Instant::now()));
+        assert!(retry.read(&scope).is_none());
+    }
+
+    #[test]
+    fn w52_global_late_reply_cannot_turn_timeout_into_empty() {
+        let mut cache = Cache::default();
+        cache.activate_home_activity(5, 13, true);
+        let scope = GlobalAchievementsScope { owner: 5, epoch: 13, login: 21,
+            app: 23, language: "schinese".into(), visit: 18 };
+        let ticket = cache.begin_global_achievements(scope.clone()).unwrap();
+        let now = Instant::now();
+        assert!(ticket.claim(5, now).is_some());
+        assert!(!ticket.publish(Ok(Arc::from(Vec::<GlobalAchievement>::new())), now + GLOBAL_ACHIEVEMENTS_TIMEOUT));
+        assert!(ticket.read(&scope).is_none());
+    }
 
     #[test]
     fn w29_public_media_receipt_rejects_wrong_scope_type_sensitivity_and_unsafe_image() {
