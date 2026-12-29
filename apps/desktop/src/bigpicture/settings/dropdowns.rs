@@ -1051,7 +1051,17 @@ pub(super) struct SettingsPickerGeometry {
 }
 
 impl SettingsPickerGeometry {
-    pub(super) fn observe(
+    // A display handoff can preserve the logical bounds while changing the
+    // physical touch map. Use the same fence for listed and Keyboard sheets.
+    pub(super) fn observe_surface(
+        &mut self, ctx: &egui::Context, viewport: Rect, scale: f32, unit: Option<f32>, pointer: bool,
+    ) -> (bool, bool) {
+        self.observe_layout(ctx.cumulative_frame_nr(), viewport, scale, unit,
+            Some(ListedPickerAppearance::current(ctx)), pointer)
+    }
+
+    #[cfg(test)]
+    fn observe(
         &mut self, frame: u64, viewport: Rect, scale: f32, unit: Option<f32>, pointer: bool,
     ) -> (bool, bool) {
         self.observe_layout(frame, viewport, scale, unit, None, pointer)
@@ -1194,10 +1204,7 @@ impl ListedDropdown {
         let unit = menu.map(|_| gap4_unit.unwrap_or_else(||
             crate::bigpicture::steam_ui::gap5_picker::adaptive_unit(screen, s)));
         let pointer = picker_pointer_active(ui);
-        let appearance = ListedPickerAppearance::current(ctx);
-        let (reflow, retired_pointer) = self.geometry.observe_layout(
-            frame, screen, s, unit, Some(appearance), pointer,
-        );
+        let (reflow, retired_pointer) = self.geometry.observe_surface(ctx, screen, s, unit, pointer);
         let moved_in_batch = input.raw_move || input.dir.is_some();
         let dir = input.dir.filter(|dir| !pointer && !reflow && matches!(dir, Dir::Up | Dir::Down));
         self.focus.begin_drawer(ui, dir, input.confirm && !pointer && !moved_in_batch
