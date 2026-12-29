@@ -393,6 +393,82 @@ class LifecycleAndByteBackupTests(unittest.TestCase):
                 self.assertEqual(q.main(args), expected_rc)
             self.assertLessEqual(len(out.getvalue().splitlines()), 15)
 
+    def test_w52_portable_stamp_keeps_exact_path_descriptor_and_time_witnesses(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            path = root / "fixture.bin"
+            path.write_bytes(b"original")
+            # Force different write time without relying on a sleep or a
+            # filesystem-clock granularity. Path and fd still refer to one object.
+            original = path.lstat()
+            os.utime(path, ns=(original.st_atime_ns, original.st_mtime_ns - 2_000_000_000))
+            before = path.lstat()
+            with path.open("rb") as f:
+                opened = os.fstat(f.fileno())
+                pin = q.file_stamp(before, path=path)
+                self.assertEqual(pin, q.file_stamp(opened))
+                self.assertEqual(f.read(), b"original")
+                self.assertEqual(pin, q.file_stamp(os.fstat(f.fileno())))
+            self.assertEqual(pin, q.file_stamp(path.lstat(), path=path))
+            self.assertEqual(q.measure_file_pin(path)["sha256"], hashlib.sha256(b"original").hexdigest())
+            root_pin = q.file_stamp(root.lstat(), path=root)
+            self.assertEqual(root_pin, q.file_stamp(root.lstat(), path=root))
+            # Another object with same bytes, length, and write time must
+            # never be accepted as the first object's canonical path stamp.
+            other = root / "different.bin"
+            other.write_bytes(b"original")
+            os.utime(other, ns=(before.st_atime_ns, before.st_mtime_ns))
+            self.assertNotEqual(pin, q.file_stamp(other.lstat(), path=other))
+            if os.name == "nt":
+                with self.assertRaisesRegex(q.Blocked, "^artifact.stamp_identity_changed$"):
+                    q.file_stamp(before, path=other)
+            else:
+                self.assertEqual(pin, (opened.st_dev, opened.st_ino, opened.st_mode,
+                    opened.st_nlink, opened.st_size, opened.st_mtime_ns, opened.st_ctime_ns))
+            changed = path.lstat()
+            os.utime(path, ns=(changed.st_atime_ns, changed.st_mtime_ns - 2_000_000_000))
+            self.assertNotEqual(pin, q.file_stamp(path.lstat(), path=path))
+
+    def test_w52_windows_stamp_keeps_birth_and_true_change_without_tolerance(self):
+        # Exercise the exact Windows compatibility helper with synthetic
+        # independent clocks, no global platform monkeypatch and no OS I/O.
+        attrs = dict(st_dev=1, st_ino=2, st_mode=0o100600, st_nlink=1,
+                     st_size=32, st_mtime_ns=1000, st_birthtime_ns=500,
+                     st_file_attributes=32, st_reparse_tag=0)
+        creation_alias = types.SimpleNamespace(**attrs, st_ctime_ns=500)
+        changed = types.SimpleNamespace(**attrs, st_ctime_ns=1200)
+        # On Linux the seven existing stamp fields must retain ctime
+        # exactly; the Windows identity helper can still be tested.
+        self.assertEqual(q._windows_stat_identity(creation_alias), q._windows_stat_identity(changed))
+        for field, value in (("st_ino", 3), ("st_nlink", 2), ("st_size", 33),
+                             ("st_mode", 0o100444), ("st_mtime_ns", 1001),
+                             ("st_birthtime_ns", 501)):
+            altered = types.SimpleNamespace(**{**attrs, field: value}, st_ctime_ns=1200)
+            self.assertNotEqual(q._windows_stat_identity(creation_alias), q._windows_stat_identity(altered))
+        reparse = types.SimpleNamespace(**{**attrs, "st_file_attributes": 0x420,
+                                          "st_reparse_tag": 0xA000000C}, st_ctime_ns=1200)
+        with self.assertRaisesRegex(q.Blocked, "^artifact.stamp_identity_unavailable$"):
+            q._windows_stat_identity(reparse)
+        if os.name == "nt":
+            with mock.patch.object(q, "_windows_path_fstat", return_value=changed):
+                pin = q.file_stamp(creation_alias, path=Path("synthetic"))
+                self.assertEqual(pin, q.file_stamp(changed))
+                self.assertIn(500, pin)
+                self.assertEqual(pin[-1], 1200)
+                # ChangeTime is not discarded or rounded when both values
+                # are already descriptor-format observations.
+                later = types.SimpleNamespace(**attrs, st_ctime_ns=1201)
+                self.assertNotEqual(pin, q.file_stamp(later))
+                prior_change = types.SimpleNamespace(**attrs, st_ctime_ns=1199)
+                with self.assertRaisesRegex(q.Blocked, "^artifact.stamp_time_changed$"):
+                    q.file_stamp(prior_change, path=Path("synthetic"))
+            other = types.SimpleNamespace(**{**attrs, "st_ino": 3}, st_ctime_ns=1200)
+            with mock.patch.object(q, "_windows_path_fstat", return_value=other):
+                with self.assertRaisesRegex(q.Blocked, "^artifact.stamp_identity_changed$"):
+                    q.file_stamp(creation_alias, path=Path("synthetic"))
+        else:
+            self.assertNotEqual(q.file_stamp(creation_alias), q.file_stamp(changed))
+
     def test_byte_backup_rejects_volatile_root_and_verifies_roundtrip(self):
         with tempfile.TemporaryDirectory() as td:
             base = Path(td).resolve()
