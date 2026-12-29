@@ -522,5 +522,80 @@ class Promotion(unittest.TestCase):
             self.assertIn("/actions/runs/120/artifacts/%d" % a["id"],summary)
             self.assertIn(a["sha256"],summary)
 
+class Arm64QaIsolation(unittest.TestCase):
+    package = "Verify native binaries and package"
+    demo = "Verify the demo window without a Steam account"
+    wayland = "Verify native Wayland using a private headless compositor"
+    color = "Verify offline Odin color tables without DRM or a session"
+    aurora = "Upload original Aurora-Linux-aarch64"
+    play = "Build the standalone Odin Play scope probe without running it"
+    play_upload = "Upload the standalone Odin Play scope probe for QA"
+    decky = "Check the Decky bridge against an in-memory Loader and build the ARM64 test"
+    decky_upload = "Upload the independent Decky test for handheld validation"
+
+    def test_original_qa_receipts_at_each_failure_boundary(self):
+        workflow = WORKFLOW.read_text("utf-8")
+        job = ci.section(workflow, "linux-arm64")
+        self.assertNotIn("continue-on-error:", job)
+        self.assertLess(job.index("name: Build the isolated Decky host"), job.index("name: " + self.package))
+        tail = job[job.index("      - name: " + self.package + "\n"):]
+        steps = []
+        for block in re.split(r"(?m)^      - ", tail)[1:]:
+            self.assertTrue(block.startswith("name: "), block.splitlines()[0])
+            name = block.splitlines()[0][len("name: "):]
+            optional = name in (self.demo, self.wayland)
+            # A new always()/failure()/continue-on-error bypass must fail the test,
+            # not silently acquire implicit-success semantics in this simulation.
+            self.assertEqual(re.findall(r"(?m)^        if:(.*)$", block),
+                             [" github.event_name == 'workflow_dispatch' && inputs.virtual_displays"] if optional else [])
+            upload = re.findall(r"(?m)^        id: (qa[234])$", block)
+            if upload:
+                self.assertIn("        uses: actions/upload-artifact@v7\n", block)
+                self.assertIn("          if-no-files-found: error", block)
+            steps.append((name, optional, upload))
+        self.assertEqual([s[0] for s in steps], [self.package, self.demo, self.wayland, self.color, self.aurora,
+                                                 self.play, self.play_upload, self.decky, self.decky_upload])
+        for gate in ('ldd "$file"', 'sha256sum -c guest-pair.sha256', 'sha256sum -c steamclient-x64.sha256',
+                     'stage-host "dist/$name/libexec/decky"', '--check-aurora "$name.tar.gz"',
+                     '--sandbox "$box" --allow-ci-guests'):
+            self.assertIn(gate, tail.split("      - name: ", 2)[1])
+        # Walk the actual ordered workflow. With no status override, a failed or
+        # cancelled step cannot complete an upload, and later steps never run.
+        for virtual in (False, True):
+            for stop, receipts in ((None, ["qa2", "qa4", "qa3"]), (self.package, []),
+                                   (self.demo, []), (self.wayland, []), (self.color, []), (self.aurora, []),
+                                   (self.play, ["qa2"]), (self.play_upload, ["qa2"]),
+                                   (self.decky, ["qa2", "qa4"]), (self.decky_upload, ["qa2", "qa4"])):
+                if not virtual and stop in (self.demo, self.wayland):
+                    continue
+                with self.subTest(virtual=virtual, stop=stop):
+                    seen = []
+                    for name, optional, upload in steps:
+                        if optional and not virtual:
+                            continue
+                        if name == stop:
+                            break
+                        seen.extend(upload)
+                    self.assertEqual(seen, receipts)
+
+    def test_qa_receipts_never_promote_an_incomplete_decky_check(self):
+        source = LocalGitHub()
+        job = next(j for j in source.jobs if j["name"] == "linux-arm64")
+        rows = {r["name"]: r for r in job["steps"]}
+        record = ci.section(source.workflow, "promotion-record")
+        self.assertIn("always() && !cancelled()", record)
+        self.assertIn("needs.linux-arm64.result == 'success'", record)
+        for outcome in ("failure", "cancelled", "skipped"):
+            with self.subTest(outcome=outcome), patch.dict(rows[self.decky], conclusion=outcome), \
+                    patch.dict(rows[self.decky_upload], conclusion="skipped"), self.assertRaises(ci.Ineligible):
+                ci.verify_jobs(source.jobs, source.r, source.workflow)
+        for terminal in ("failure", "cancelled"):
+            with self.subTest(terminal=terminal), patch.dict(job, conclusion=terminal), self.assertRaises(ci.Ineligible):
+                source.lookup()
+        source.archives = [a for a in source.archives if a["name"] != "Odin3-Decky-Host-Check"]
+        with self.assertRaises(ci.Ineligible):
+            source.lookup()
+
+
 if __name__ == "__main__":
     unittest.main()
