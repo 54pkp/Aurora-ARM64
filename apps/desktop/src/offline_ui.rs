@@ -659,6 +659,7 @@ fn offline_preference_for_event(state: &client::State, login: &LoginForm, e: &Ev
 enum LinkFeedback {
     Lost,
     Restored,
+    OfflineObserved,
 }
 
 impl LinkFeedback {
@@ -666,6 +667,9 @@ impl LinkFeedback {
         let (title, body) = match self {
             Self::Lost => ("Connection to Steam lost", "Reconnecting… Your games keep running."),
             Self::Restored => ("Back online", "Connected to Steam again."),
+            // GoOffline has no per-operation actor receipt. Describe the
+            // actual Steam state, not who switched it or Wi-Fi connectivity.
+            Self::OfflineObserved => ("Offline mode", "Steam is offline"),
         };
         (i18n::tr_for_language(lang, title), i18n::tr_for_language(lang, body))
     }
@@ -687,25 +691,28 @@ fn link_feedback(before: Link, next: Link, authenticated: bool) -> Option<LinkFe
 }
 
 fn retire_link_feedback(toasts: &mut Vec<crate::app::Toast>) {
-    // Only these two feedback messages are produced by the link observer.
+    retire_link_feedback_for(toasts, &[LinkFeedback::Lost, LinkFeedback::Restored, LinkFeedback::OfflineObserved]);
+}
+
+fn retire_link_feedback_for(toasts: &mut Vec<crate::app::Toast>, notices: &[LinkFeedback]) {
+    // Only these exact feedback messages are produced by the link observer.
     // Match their full translated pairs, including a language changed while a toast
     // is still visible. Leave other feedback and Steam/chat previews alone.
     let current = i18n::language();
     toasts.retain(|toast| {
-        !toast.is_feedback() || ![LinkFeedback::Lost, LinkFeedback::Restored]
-            .into_iter()
-            .any(|notice| {
-                let matches = |lang| {
-                    let (title, body) = notice.labels(lang);
-                    toast.title == title && toast.body == body
-                };
-                matches(current) || i18n::Lang::ALL.into_iter().any(matches)
-            })
+        !toast.is_feedback() || !notices.iter().any(|notice| {
+            let matches = |lang| {
+                let (title, body) = notice.labels(lang);
+                toast.title == title && toast.body == body
+            };
+            matches(current) || i18n::Lang::ALL.into_iter().any(matches)
+        })
     });
 }
 
 /// Called for every engine event, before the state snapshot changes.
 pub fn on_event(app: &mut SteamApp, e: &Event, now: f64) {
+    use crate::bigpicture::quick_access::{observe_offline_choice, retire_offline_choice};
     if !app.demo && let Some(offline) = offline_preference_for_event(&app.state, &app.login, e) {
         app.prefs.wants_offline = offline;
     }
@@ -715,7 +722,16 @@ pub fn on_event(app: &mut SteamApp, e: &Event, now: f64) {
         | Event::LoginCancelled | Event::LoginFailed(_) | Event::ConnectionError { .. })
     {
         crate::bigpicture::pin_modal::retire_session(&mut app.bigpicture);
+        retire_offline_choice();
         retire_link_feedback(&mut app.toasts);
+    }
+    if matches!(e, Event::LaunchEpoch { owner, epoch }
+        if session_owner(&app.state) == Some(*owner) && *epoch > app.state.launch_epoch)
+    {
+        retire_offline_choice();
+        // An accepted transport change invalidates this local observation,
+        // without changing the established Lost/Restored retirement policy.
+        retire_link_feedback_for(&mut app.toasts, &[LinkFeedback::OfflineObserved]);
     }
     bind_cloud_event(app, e);
     match e {
@@ -777,7 +793,14 @@ pub fn on_event(app: &mut SteamApp, e: &Event, now: f64) {
             if link_kind_changed(before, *link) {
                 retire_link_feedback(&mut app.toasts);
             }
-            let feedback = link_feedback(before, *link, authenticated);
+            let offline_observed = observe_offline_choice(
+                &app.state, app.qam_identity_epochs().0, *link, authenticated && !app.exiting,
+            );
+            let feedback = if offline_observed {
+                Some(LinkFeedback::OfflineObserved)
+            } else {
+                link_feedback(before, *link, authenticated)
+            };
             let quiet = match link {
                 Link::Online => {
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1830,12 +1853,16 @@ mod offline_hygiene_tests {
         // Check exact pairs independently of the language when the newest event is handled.
         let (lost_title, lost_body) = LinkFeedback::Lost.labels(i18n::Lang::Russian);
         let (restored_title, restored_body) = LinkFeedback::Restored.labels(i18n::Lang::Spanish);
+        let (offline_title, offline_body) = LinkFeedback::OfflineObserved.labels(i18n::Lang::Spanish);
         let mut toasts = vec![
             crate::app::Toast::feedback_for_test(lost_title, lost_body, 5.0),
             crate::app::Toast::feedback_for_test(restored_title, restored_body, 6.0),
+            crate::app::Toast::feedback_for_test(offline_title, offline_body, 6.0),
             crate::app::Toast::feedback_for_test(lost_title, "local receipt", 6.0),
             crate::app::Toast::chat_for_test(lost_title, lost_body, 6.0),
         ];
+        retire_link_feedback_for(&mut toasts, &[LinkFeedback::OfflineObserved]);
+        assert_eq!(toasts.len(), 4, "a transport-only change does not retire Lost/Restored");
         retire_link_feedback(&mut toasts);
         assert_eq!(toasts.len(), 2);
         assert_eq!(toasts[0].body, "local receipt");

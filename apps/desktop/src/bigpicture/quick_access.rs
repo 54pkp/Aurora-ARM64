@@ -76,6 +76,7 @@ mod help_report;
 const OPEN_SECS: f32 = 0.24;
 const STOP_CONFIRM_SECS: f64 = 4.0;
 
+pub(crate) use steam_offline_switch::{observe_offline_choice, retire_offline_choice};
 
 // The three surfaces share the draft and exact GoOnline actor receipt.
 // Link remains the actual displayed state, not proof of a particular attempt.
@@ -189,6 +190,9 @@ pub(super) mod steam_offline_switch {
         pending: Option<Pending>,
         unconfirmed: Option<Request>,
         online_failure: Option<(Request, GoOnlineResult)>,
+        // After an admitted operation loses its observation window, an
+        // unkeyed Link from this same source could still belong to it.
+        offline_uncertain: Option<Login>,
         last_request: u64,
     }
 
@@ -284,8 +288,68 @@ pub(super) mod steam_offline_switch {
             }
         }
 
-        // actual comes only from client::Link. Review clocks are viewport-local;
-        // an in-flight request instead has a process-monotonic deadline.
+        fn retire_offline(&mut self) {
+            if self.review.as_ref().is_some_and(|r| r.offline) {
+                self.review = None;
+            }
+            if self.pending.as_ref().is_some_and(|p| p.request.offline) {
+                self.pending = None;
+            }
+            if self.unconfirmed.as_ref().is_some_and(|r| r.offline) {
+                self.unconfirmed = None;
+            }
+            self.offline_uncertain = None;
+        }
+
+        fn reject_offline_enqueue(&mut self, ticket: GoOnlineTicket) {
+            if self.pending.as_ref().is_some_and(|p| {
+                p.request.offline && p.request.online_ticket() == ticket
+            }) {
+                // A closed queue did not send anything, so it adds no ambiguity.
+                self.unconfirmed = self.pending.take().map(|p| p.request);
+            }
+        }
+
+        fn miss_offline_observation(&mut self) {
+            if let Some(p) = self.pending.take() {
+                self.offline_uncertain = Some(p.request.login.clone());
+                self.unconfirmed = Some(p.request);
+            }
+        }
+
+        // Called only on admitted engine events, before State applies the Link.
+        // A paint-time snapshot or a command admission is not this observation.
+        fn offline_link(
+            &mut self,
+            live: Option<&Login>,
+            before: client::Link,
+            next: client::Link,
+            now: Instant,
+        ) -> Option<u64> {
+            use client::Link;
+            let pending = self.pending.as_ref().filter(|p| p.request.offline)?;
+            if !live.is_some_and(|l| pending.request.login.current_for(l)) {
+                self.retire_offline();
+                return None;
+            }
+            if now >= pending.deadline || before != Link::Online
+                || matches!(next, Link::Reconnecting { .. })
+            {
+                self.miss_offline_observation();
+                return None;
+            }
+            if next != Link::Offline {
+                return None;
+            }
+            let pending = self.pending.take()?;
+            // Legacy GoOffline has no actor operation receipt. A same-source
+            // retry after timeout cannot tell its update from the earlier one.
+            (!self.offline_uncertain.as_ref().is_some_and(|l| l.current_for(&pending.request.login)))
+                .then_some(pending.request.id)
+        }
+
+        // actual is the paint snapshot used by the existing GoOnline receipt.
+        // Review clocks are viewport-local; the wait bound is process-monotonic.
         fn observe(&mut self, live: Option<&Login>, actual: Option<bool>, now: Instant) -> Option<u64> {
             if self.review.as_ref().is_some_and(|r| !live.is_some_and(|l| r.scope.login.current_for(l))) {
                 self.review = None;
@@ -302,13 +366,9 @@ pub(super) mod steam_offline_switch {
                 return None;
             };
             if p.request.offline {
-                // The legacy GoOffline path still uses observed Link.
-                if !p.request.login.current_for(live) {
-                    self.pending = None;
-                } else if now >= p.deadline {
-                    self.unconfirmed = self.pending.take().map(|p| p.request);
-                } else if actual == Some(true) {
-                    return self.pending.take().map(|p| p.request.id);
+                // Only the admitted event path can consume an offline choice.
+                if now >= p.deadline {
+                    self.miss_offline_observation();
                 }
                 return None;
             }
@@ -385,8 +445,23 @@ pub(super) mod steam_offline_switch {
         }
     }
 
-    /// Let the existing UI reducer settle its reply even when only the root
-    /// header is visible. This consumes an already-issued reply, never a command.
+    /// Readback for a confirmed offline choice. This is a Link observation,
+    /// not an acknowledgement of the operation's cause or actor.
+    pub(crate) fn observe_offline_choice(
+        state: &client::State, generation: u64, next: client::Link, eligible: bool,
+    ) -> bool {
+        let live = eligible.then(|| Login::from_state(state, generation)).flatten();
+        SWITCH.with(|slot| {
+            slot.borrow_mut().offline_link(live.as_ref(), state.link, next, Instant::now()).is_some()
+        })
+    }
+
+    pub(crate) fn retire_offline_choice() {
+        SWITCH.with(|slot| slot.borrow_mut().retire_offline());
+    }
+
+    /// Settle an already-issued GoOnline reply even when only the root header
+    /// is visible. Never use a paint to settle Offline or send a command.
     pub(crate) fn observe_connection_receipt(f: &Frame<'_>) {
         if f.app.demo || f.app.exiting { return; }
         let login = live_login(f);
@@ -493,7 +568,11 @@ pub(super) mod steam_offline_switch {
         ctx.request_repaint();
         if let Some((offline, ticket)) = decision {
             if offline {
-                f.app.client.send(Command::GoOffline);
+                // This existing engine-only API admits legacy GoOffline with
+                // the same source stamp. A false return did not issue a command.
+                if !f.app.client.try_login_recovery(Command::GoOffline) {
+                    SWITCH.with(|slot| slot.borrow_mut().reject_offline_enqueue(ticket));
+                }
             } else {
                 let wake = ctx.clone();
                 let reply = f.app.client.try_go_online(ticket, move || wake.request_repaint());
@@ -628,8 +707,9 @@ pub(super) mod steam_offline_switch {
             assert!(!tx.arm(s.clone(), Some(false), 13.3));
             assert_eq!(tx.observe(Some(&s.login), Some(false), now), None);
             assert_eq!(tx.observe(Some(&s.login), known(Link::Reconnecting { attempt: 1, retry_in: 3 }), now), None);
-            assert_eq!(tx.observe(Some(&s.login), Some(true), now), Some(id));
-            assert_eq!(tx.observe(Some(&s.login), Some(true), now), None);
+            assert_eq!(tx.observe(Some(&s.login), Some(true), now), None, "a snapshot alone cannot confirm");
+            assert_eq!(tx.offline_link(Some(&s.login), Link::Online, Link::Offline, now), Some(id));
+            assert_eq!(tx.offline_link(Some(&s.login), Link::Offline, Link::Offline, now), None);
         }
 
         #[test]
@@ -643,10 +723,12 @@ pub(super) mod steam_offline_switch {
             // page/visit values (and may have reset their Local frame clocks).
             let internet = scope(&state, Surface::Internet, 2, 20);
             assert_eq!(tx.observe(Some(&internet.login), known(state.link), start + Duration::from_secs(5)), None);
-            assert!(!tx.arm(internet, Some(false), 0.1));
+            assert!(!tx.arm(internet.clone(), Some(false), 0.1));
+            assert_eq!(tx.offline_link(Some(&internet.login), state.link, Link::Offline,
+                start + Duration::from_secs(9)), Some(offline));
             state.apply(&Event::Link(Link::Offline));
             let qam = scope(&state, Surface::QuickAccess, 3, 30);
-            assert_eq!(tx.observe(Some(&qam.login), known(state.link), start + Duration::from_secs(9)), Some(offline));
+            assert_eq!(tx.observe(Some(&qam.login), known(state.link), start + Duration::from_secs(9)), None);
             let online_at = start + Duration::from_secs(10);
             let online = issue(&mut tx, &qam, Link::Offline, online_at);
             assert_ne!(offline, online);
@@ -663,6 +745,83 @@ pub(super) mod steam_offline_switch {
             reply.send(GoOnlineReceipt { ticket, result: GoOnlineResult::Authenticated { transport: 11 } }).unwrap();
             assert_eq!(tx.observe(Some(&reopened.login), known(state.link), online_at + Duration::from_secs(19)), Some(online));
             assert_eq!(tx.observe(Some(&reopened.login), known(state.link), online_at + Duration::from_secs(19)), None);
+        }
+
+        #[test]
+        fn w52_confirmed_offline_readback_does_not_require_the_source_surface() {
+            let owner = state(7, Link::Online, 31);
+            let now = Instant::now();
+            for surface in [Surface::Account, Surface::Internet, Surface::QuickAccess] {
+                let s = scope_at_generation(&owner, surface, 2, 3, 4);
+                let mut tx = Transition::default();
+                let id = issue(&mut tx, &s, Link::Online, now);
+                assert_eq!(tx.offline_link(Some(&s.login), Link::Online, Link::Online, now), None);
+                assert_eq!(tx.observe(Some(&s.login), Some(true), now), None);
+                assert_eq!(tx.offline_link(Some(&s.login), Link::Online, Link::Offline, now), Some(id));
+                assert_eq!(tx.offline_link(Some(&s.login), Link::Offline, Link::Offline, now), None);
+                assert!(tx.pending.is_none());
+            }
+        }
+
+        #[test]
+        fn w52_offline_choice_rejects_unconfirmed_wrong_scope_and_passive_loss() {
+            let owner = state(7, Link::Online, 31);
+            let s = scope_at_generation(&owner, Surface::QuickAccess, 2, 3, 4);
+            let other = state(8, Link::Online, 31);
+            let other_owner = scope_at_generation(&other, Surface::Internet, 2, 3, 4);
+            let relogin = scope_at_generation(&owner, Surface::Internet, 2, 3, 5);
+            let mut new_transport = s.login.clone();
+            new_transport.transport += 1;
+            let anonymous = Login::from_state(&client::State::default(), 4);
+            assert!(anonymous.is_none());
+            let now = Instant::now();
+            let mut tx = Transition::default();
+            assert!(tx.arm(s.clone(), Some(false), 1.0));
+            assert_eq!(tx.take(&s, Some(false), 1.1, now, false), None);
+            assert_eq!(tx.offline_link(Some(&s.login), Link::Online, Link::Offline, now), None);
+
+            for wrong in [anonymous.as_ref(), Some(&other_owner.login),
+                Some(&relogin.login), Some(&new_transport)] {
+                issue(&mut tx, &s, Link::Online, now);
+                assert_eq!(tx.offline_link(wrong, Link::Online, Link::Offline, now), None);
+                assert!(tx.pending.is_none());
+            }
+            issue(&mut tx, &s, Link::Online, now);
+            let ticket = tx.pending.as_ref().unwrap().request.online_ticket();
+            tx.reject_offline_enqueue(ticket);
+            assert_eq!(tx.offline_link(Some(&s.login), Link::Online, Link::Offline, now), None);
+            assert!(tx.offline_uncertain.is_none());
+
+            issue(&mut tx, &s, Link::Online, now);
+            tx.retire_offline(); // admitted logout/cancel or old transport retired
+            assert_eq!(tx.offline_link(Some(&s.login), Link::Online, Link::Offline, now), None);
+
+            issue(&mut tx, &s, Link::Online, now);
+            let retry = Link::Reconnecting { attempt: 1, retry_in: 1 };
+            assert_eq!(tx.offline_link(Some(&s.login), Link::Online, retry, now), None);
+            assert_eq!(tx.offline_link(Some(&s.login), retry, Link::Offline, now), None);
+            assert!(tx.pending.is_none());
+        }
+
+        #[test]
+        fn w52_offline_choice_late_unkeyed_link_cannot_confirm_a_retry() {
+            let original = state(7, Link::Online, 31);
+            let s = scope_at_generation(&original, Surface::Internet, 2, 3, 4);
+            let now = Instant::now();
+            let deadline = now + REQUEST_TIMEOUT;
+            let mut tx = Transition::default();
+            let old = issue(&mut tx, &s, Link::Online, now);
+            assert_eq!(tx.offline_link(Some(&s.login), Link::Online, Link::Offline, deadline), None);
+            let new = issue(&mut tx, &s, Link::Online, deadline);
+            assert_ne!(old, new);
+            assert_eq!(tx.offline_link(Some(&s.login), Link::Online, Link::Offline, deadline), None);
+            assert!(tx.pending.is_none());
+
+            let mut requested = s.clone();
+            requested.login.transport += 1;
+            tx.retire_offline(); // actual newer LaunchEpoch
+            let fresh = issue(&mut tx, &requested, Link::Online, deadline);
+            assert_eq!(tx.offline_link(Some(&requested.login), Link::Online, Link::Offline, deadline), Some(fresh));
         }
 
         #[test]
