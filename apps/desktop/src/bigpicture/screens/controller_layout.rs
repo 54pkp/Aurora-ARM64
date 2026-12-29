@@ -644,10 +644,14 @@ impl ActionSetContext {
         Some(Self { document, digest, device, endpoint, sets, choice: saved.clone(), revision, scope: binding_scope, install, root,
              preferences, actor_login, ui_login })
     }
+    // A verified document can describe a base set even if no current native
+    // editing endpoint can be qualified. Presentation never confers selection.
+    fn presentable(&self, index: usize) -> bool {
+        self.sets.get(index).is_some_and(|set| !set.is_layer && !set.name.is_empty()
+            && self.sets.iter().filter(|s| s.name == set.name).count() == 1)
+    }
     fn selectable(&self, index: usize) -> bool {
-        self.scope.get("device").is_some()
-            && self.sets.get(index).is_some_and(|set| !set.is_layer && !set.name.is_empty()
-                && self.sets.iter().filter(|s| s.name == set.name).count() == 1)
+        self.scope.get("device").is_some() && self.presentable(index)
     }
     fn has_selectable(&self) -> bool {
         (0..self.sets.len()).any(|i| self.selectable(i))
@@ -687,7 +691,7 @@ impl ActionSetContext {
             name
         } else if title != name && !name.is_empty() &&
             self.sets.iter().enumerate().any(|(i, other)|
-                i != index && self.selectable(i) && summary_caption(&other.title) == title) {
+                i != index && self.presentable(i) && summary_caption(&other.title) == title) {
             format!("{title} · {name}")
         } else {
             title
@@ -874,6 +878,12 @@ enum DisplayState { Checking, Missing, Failed, Ready(std::sync::Arc<DisplaySnaps
 impl DisplayState {
     fn ready(&self)->Option<&DisplaySnapshot>{match self{Self::Ready(v)=>Some(v),_=>None}}
     fn caption(&self)->&'static str{match self{Self::Checking=>t!("Checking layout"),Self::Missing=>t!("No source layout"),Self::Failed=>t!("Source layout unavailable"),Self::Ready(_)=>t!("Saved")}}
+    // Auto's real source can arrive later (e.g. installed mapping or actor
+    // publication), even with an unchanged selection/visit. Recheck negative
+    // observations at the existing bounded cadence, never hammer each paint.
+    fn retry_after(&self)->Option<std::time::Duration>{
+        matches!(self,Self::Missing|Self::Failed).then(||std::time::Duration::from_secs(10))
+    }
     fn action_set_reason(&self, cfg:&GameControllerConfig)->Option<&'static str>{
         match self.ready() {
             Some(ctx) if ctx.has_selectable() => None,
@@ -922,7 +932,7 @@ fn display_context(bp:&BigPicture,ui:&Ui,f:&Frame,scope:Visit,saved:&BindingChoi
         lane.cached=None; ui.ctx().data_mut(|d|d.insert_temp(id,lane));return DisplayState::Failed;
     };
     lane.cached=lane.cached.take().filter(|c|c.key==key);
-    let retry=lane.cached.as_ref().is_none_or(|c|matches!(c.state,DisplayState::Failed)&&c.at.elapsed()>=std::time::Duration::from_secs(10));
+    let retry=lane.cached.as_ref().is_none_or(|c|c.state.retry_after().is_some_and(|age|c.at.elapsed()>=age));
     if retry && lane.running.is_none(){
         let task=key.clone();let result:DisplayResult=Default::default();let output=result.clone();let wake=ui.ctx().clone();
         if std::thread::Builder::new().name("controller-display".into()).spawn(move||{
@@ -938,7 +948,10 @@ fn display_context(bp:&BigPicture,ui:&Ui,f:&Frame,scope:Visit,saved:&BindingChoi
         }else{lane.cached=Some(DisplayEntry{key:key.clone(),state:DisplayState::Failed,at:std::time::Instant::now()});}
     }
     let state=lane.cached.as_ref().map(|c|c.state.clone()).unwrap_or(DisplayState::Checking);
-    if matches!(state,DisplayState::Failed){ui.ctx().request_repaint_after(std::time::Duration::from_secs(10));}
+    if lane.running.is_none() && let Some(delay)=lane.cached.as_ref()
+        .and_then(|c|c.state.retry_after().map(|age|age.saturating_sub(c.at.elapsed()))) {
+        ui.ctx().request_repaint_after(delay);
+    }
     ui.ctx().data_mut(|d|d.insert_temp(id,lane));
     state
 }
@@ -1071,6 +1084,9 @@ fn w33_display_scope_changes_never_share_warm_result(){
         DisplayKey{root:PathBuf::from("synthetic-other"),..key.clone()},
     ]{assert!(Some(entry.clone()).filter(|e|e.key==changed).is_none());}
     assert!(DisplayState::Checking.ready().is_none());assert!(DisplayState::Failed.ready().is_none());
+    assert_eq!(DisplayState::Missing.retry_after(),Some(std::time::Duration::from_secs(10)));
+    assert_eq!(DisplayState::Failed.retry_after(),DisplayState::Missing.retry_after());
+    assert!(DisplayState::Checking.retry_after().is_none());
 }
 
 fn action_index_for_overview(ctx: &ActionSetContext, visit: Visit, proof: Id) -> Option<usize> {
@@ -6795,14 +6811,21 @@ pub(super) fn overview_summary_scoped(
                 }
             }
             for i in 0..ctx.sets.len() {
-                if let (Some(proof), Some(label)) = (ctx.overview_set_proof(scope, i), ctx.overview_set_label(i)) {
-                    if selected == Some(i) {
+                if !ctx.presentable(i) { continue; }
+                if let Some(label) = ctx.overview_set_label(i) {
+                    let proof = ctx.overview_set_proof(scope, i);
+                    if proof.is_some() && selected == Some(i) {
                         out.active_action_set = Some(out.action_sets.len());
                     }
                     out.action_sets.push(crate::bigpicture::steam_ui::controller::ActionSetPill { proof, label });
                 }
             }
-            if out.action_sets.is_empty() && out.action_set_reason.is_none() {
+            if !ctx.has_selectable() && !out.action_sets.is_empty()
+                && observed.is_some_and(|snapshot|!snapshot.controllers.is_empty()) {
+                // Detected hardware and an actual layout are not the same
+                // thing as a current scoped endpoint for selecting a set.
+                out.action_set_reason=Some(t!("Read only"));
+            } else if out.action_sets.is_empty() && out.action_set_reason.is_none() {
                 out.action_set_reason = Some(t!("Unavailable"));
             }
             out.saved_layout = saved_layout_readback(bp, ui, f, scope, &ctx);
@@ -6827,6 +6850,14 @@ fn gyro_overview_state_label(status:&client::pads::GyroOverview,empty:bool)->&'s
         G::Stale=>t!("Controller selection expired"),
         G::Ready(_)=>t!("Source layout unavailable"),
     }
+}
+
+// This is solely an explicit chooser-navigation identity, not an edit proof.
+fn gyro_chooser_identity(status:&client::pads::GyroOverview,mut candidates:Vec<String>)->Option<String>{
+    use client::pads::GyroOverview as G;
+    if !matches!(status,G::SelectDevice|G::Stale)||candidates.is_empty(){return None;}
+    candidates.sort_unstable();
+    Some(format!("explicit-select:{candidates:?}"))
 }
 
 // The state and its qualification are produced together. A Ready endpoint
@@ -6860,7 +6891,13 @@ fn gyro_overview_presentation(bp:&BigPicture,ui:&Ui,f:&Frame,id:AppId,
             let Some(mode)=scoped_gyro_saved(&controller_config(id),id,Some(&identity))else{return (label,None);};
             (mode.label(),serde_json::to_string(&identity).ok())
         }
-        G::SelectDevice=>(label,Some("explicit-select".to_owned())),
+        G::SelectDevice | G::Stale=>{
+            // Qualify only navigation to the real chooser. A stale selection
+            // remains stale until a new explicit choice; no write or fallback.
+            let candidates=selectable_gyro_endpoints(snapshot).into_iter()
+                .map(|(endpoint,_)|format!("{endpoint:?}")).collect::<Vec<_>>();
+            (label,gyro_chooser_identity(&status,candidates))
+        },
         _=>return (label,None),
     };
     let Some(identity)=identity else{return (label,None);};
@@ -7196,6 +7233,9 @@ pub(super) fn overview_control(
         if gyro_overview_presentation(bp,ui,f,id,Some(&fresh)).1!=Some(proof){
             f.actions.push(extensions::Action::Toast(t!("Input unavailable").into()));return;
         }
+        // The existing picker preserves same-scope explicit selections and
+        // asks for a new choice when stale. Its root/wake reset must still
+        // retire the entire previous picker rather than restore an old ticket.
         open_from_overview(bp,ui,f,id,opener,Some(ControllerBindingSection::Gyro),false);
         return;
     }
@@ -10184,6 +10224,14 @@ mod tests {
         no_device.scope.as_object_mut().unwrap().remove("device");
         assert!(!no_device.has_selectable());
         assert_eq!(no_device.unavailable_reason(&GameControllerConfig::default()),t!("Controller unavailable"));
+        // Real source names remain displayable without granting selection or
+        // inferring a physical controller or an active set.
+        assert!(no_device.presentable(0));
+        assert!(no_device.overview_set_label(0).is_some());
+        assert!(no_device.overview_set_proof(Visit{owner:1,game:2,opened:3},0).is_none());
+        assert!(no_device.selected(&GameControllerConfig::default()).is_none());
+        assert!(!no_device.presentable(2));
+        assert!(!empty.presentable(0));
 
         let visit = Visit { owner: 1, game: 2, opened: 3 };
         let mut menu = ctx.clone();
@@ -12060,6 +12108,16 @@ mod w25_native_card_tests {
         assert_eq!(gyro_overview_state_label(&G::SensorOnly,false),t!("Gyroscope inspection only"));
         assert_eq!(gyro_overview_state_label(&G::SelectDevice,false),t!("Select controller"));
         assert_eq!(gyro_overview_state_label(&G::Stale,false),t!("Controller selection expired"));
+        let candidates=vec!["fixture-a/gen7".to_owned(),"fixture-b/gen9".to_owned()];
+        let old=gyro_chooser_identity(&G::Stale,candidates.clone());
+        assert!(old.is_some());
+        assert_eq!(old,gyro_chooser_identity(&G::Stale,candidates.iter().rev().cloned().collect()));
+        assert_ne!(old,gyro_chooser_identity(&G::Stale,vec!["fixture-a/gen8".into(),"fixture-b/gen9".into()]));
+        assert!(gyro_chooser_identity(&G::Stale,vec![]).is_none());
+        assert!(gyro_chooser_identity(&G::SelectDevice,candidates.clone()).is_some());
+        for status in [G::Missing,G::NoSensor,G::SensorOnly] {
+            assert!(gyro_chooser_identity(&status,candidates.clone()).is_none());
+        }
         // Native provider owns Ready endpoint construction, duplicate/source
         // and hotplug fixtures; renderer accepts only its scoped proof.
         let mut store=GameControllerConfigStore::default();

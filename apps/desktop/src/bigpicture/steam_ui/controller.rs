@@ -334,7 +334,8 @@ impl ControllerQuickAxes {
 }
 
 pub(crate) struct ActionSetPill {
-    pub proof: Id,
+    /// None is a real source label without a qualified selection route.
+    pub proof: Option<Id>,
     pub label: String,
 }
 
@@ -949,9 +950,16 @@ fn r5_sub_label(quick:&ControllerQuickSummary)->&str {
     quick.r5_subcommand.as_deref().filter(|_|quick.r5_sub_proof.is_some()).unwrap_or(t!("Unavailable"))
 }
 
+fn action_set_browse_needed(quick:&ControllerQuickSummary)->bool{
+    !quick.action_sets.iter().any(|pill|pill.proof.is_some())
+}
+fn action_set_labels(quick:&ControllerQuickSummary)->Vec<&str>{
+    let mut labels=quick.action_sets.iter().map(|pill|pill.label.as_str()).collect::<Vec<_>>();
+    if action_set_browse_needed(quick){labels.push(t!("Browse Action Sets"));}
+    labels
+}
 fn action_set_reason_galley(p:&egui::Painter,quick:&ControllerQuickSummary,width:f32,s:f32)
     ->Option<std::sync::Arc<egui::Galley>> {
-    if !quick.action_sets.is_empty() { return None; }
     quick.action_set_reason.map(|reason| overview_paint::controller_label_galley(p,reason,w::font(14.0*s),
         SpPalette::GREYNEUTRAL_11,width.max(1.0),Align2::LEFT_TOP))
 }
@@ -1399,26 +1407,23 @@ fn draw_overview_quick(
     let bg = overview_paint::QUICK_CARD_SURFACE;
     let field = egui::Color32::from_rgb(66, 69, 76);
     let right = left + width;
-    if quick.action_sets.is_empty() {
-        if let Some(cell) = sets.cells.first() {
-            let r = cell.translate(vec2(0.0, y));
-            if quick_control(ui, focus, clip, overview_action_set_id(model.app_id, None), r,
-                t!("Browse Action Sets"), None, egui::Color32::from_rgb(50,55,61), true,
-                model.can_edit && r.width() >= paint::MIN_HIT_TARGET_PX, s) {
-                intent.get_or_insert(Action::SelectActionSet(None));
-            }
+    for (index, (pill, cell)) in quick.action_sets.iter().zip(&sets.cells).enumerate() {
+        let r = cell.translate(vec2(0.0, y));
+        let selected = pill.proof.is_some() && quick.active_action_set == Some(index);
+        let fill = if selected { egui::Color32::from_rgb(50,55,61) } else { egui::Color32::TRANSPARENT };
+        let id = pill.proof.map(|proof|overview_action_set_id(model.app_id,Some(proof)))
+            .unwrap_or_else(||Id::new(("bp-read-only-action-set",model.app_id,index)));
+        if quick_control(ui, focus, clip, id, r, &pill.label, Some(&pill.label), fill, true,
+            pill.proof.is_some() && model.can_edit && r.width() >= paint::MIN_HIT_TARGET_PX, s) {
+            if let Some(proof)=pill.proof {intent.get_or_insert(Action::SelectActionSet(Some(proof)));}
         }
-    } else {
-        for (index, (pill, cell)) in quick.action_sets.iter().zip(&sets.cells).enumerate() {
-            let r = cell.translate(vec2(0.0, y));
-            let selected = quick.active_action_set == Some(index);
-            let fill = if selected { egui::Color32::from_rgb(50,55,61) } else { egui::Color32::TRANSPARENT };
-            let proof = Some(pill.proof);
-            if quick_control(ui, focus, clip, overview_action_set_id(model.app_id, proof), r,
-                &pill.label, Some(&pill.label), fill, true,
-                model.can_edit && r.width() >= paint::MIN_HIT_TARGET_PX, s) {
-                intent.get_or_insert(Action::SelectActionSet(proof));
-            }
+    }
+    if action_set_browse_needed(quick) && let Some(cell)=sets.cells.get(quick.action_sets.len()) {
+        let r=cell.translate(vec2(0.0,y));
+        if quick_control(ui,focus,clip,overview_action_set_id(model.app_id,None),r,
+            t!("Browse Action Sets"),None,egui::Color32::from_rgb(50,55,61),true,
+            model.can_edit && r.width()>=paint::MIN_HIT_TARGET_PX,s) {
+            intent.get_or_insert(Action::SelectActionSet(None));
         }
     }
     y += sets.height;
@@ -1657,11 +1662,7 @@ pub(in crate::bigpicture) fn draw_controller_overview_mode(
     let quick_left = left + quick_inset;
     let quick_width = section_w - 2.0 * quick_inset;
     let sets = model.quick.as_ref().map(|quick| {
-        let labels: Vec<_> = if quick.action_sets.is_empty() {
-            vec![t!("Browse Action Sets")]
-        } else {
-            quick.action_sets.iter().map(|pill| pill.label.as_str()).collect()
-        };
+        let labels = action_set_labels(quick);
         overview_paint::action_set_layout(&p, &labels, quick_left, quick_width, s, quick_geometry(quick_width, s).2)
     });
     let actual_quick_h = if let Some((quick, sets)) = model.quick.as_ref().zip(sets.as_ref()) {
@@ -2046,7 +2047,53 @@ mod tests {
 
     fn test_action_sets() -> Vec<ActionSetPill> {
         ["Combat", "Menu"].into_iter()
-            .map(|label| ActionSetPill { proof: Id::new(label), label: label.to_owned() }).collect()
+            .map(|label| ActionSetPill { proof: Some(Id::new(label)), label: label.to_owned() }).collect()
+    }
+
+    #[test]
+    fn w50_read_only_real_sets_keep_labels_and_browse_without_edit_targets() {
+        let view=Rect::from_min_size(pos2(0.0,0.0),vec2(1280.0,1080.0));
+        let model=ControllerOverviewModel{
+            app_id:42,game_title:"Synthetic game",steam_input_preference:ControllerInputPreference::Enabled,
+            virtual_target_label:None,virtual_face_label:None,virtual_target_hint:None,device_preset_label:None,
+            observed:None,layout_name:"Read-only fixture",can_edit:true,can_view:true,can_open_input:false,
+            can_open_calibration:false,rumble_enabled:false,
+            quick:Some(ControllerQuickSummary{extended_buttons_enabled:false,
+                rear_bindings:["A","B","X","Y"].map(str::to_owned),r5_subcommand:None,r5_sub_proof:None,
+                action_set_reason:Some(t!("Read only")),gyro_mode:t!("Input unavailable"),gyro_proof:None,
+                action_sets:vec![ActionSetPill{proof:None,label:"Verified source set".into()}],
+                active_action_set:None,saved_layout:None,axes:None}),
+        };
+        let quick=model.quick.as_ref().unwrap();
+        assert_eq!(action_set_labels(quick),vec!["Verified source set",t!("Browse Action Sets")]);
+        assert!(action_set_browse_needed(quick));
+        let ctx=egui::Context::default();
+        let mut focus=Focus::default();
+        let mut target=None;
+        let mut intent=None;
+        for (time,edge) in [(1.0,None),(1.1,Some(true)),(1.2,Some(false))]{
+            let events=if let Some(pressed)=edge{
+                let pos=target.unwrap();
+                vec![egui::Event::PointerMoved(pos),egui::Event::PointerButton{
+                    pos,button:egui::PointerButton::Primary,pressed,modifiers:egui::Modifiers::NONE}]
+            }else{vec![]};
+            let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(view),time:Some(time),events,..Default::default()},|ui|{
+                focus.begin(ui,None,false);
+                intent=draw_controller_overview(ui,&mut focus,view,0.0,1.0,&model).1;
+            });
+            out.textures_delta.clear();
+            let labels:Vec<_>=out.shapes.iter().filter_map(|shape|match &shape.shape{
+                egui::Shape::Text(text)=>Some(text.galley.text()), _=>None
+            }).collect();
+            assert!(labels.contains(&"Verified source set"));
+            assert!(labels.contains(&t!("Read only")));
+            assert!(ctx.read_response(Id::new(("bp-read-only-action-set",42u32,0usize))).is_none());
+            let browse=ctx.read_response(overview_action_set_id(42,None)).expect("real browse navigation");
+            assert!(view.contains_rect(browse.interact_rect));
+            if edge.is_none(){target=Some(browse.interact_rect.center());}
+            if edge!=Some(false){assert_eq!(intent,None);}
+        }
+        assert_eq!(intent,Some(ControllerOverviewAction::SelectActionSet(None)));
     }
 
     #[test]
@@ -2250,7 +2297,7 @@ mod tests {
             layout_name:&long,can_edit:true,can_view:true,can_open_input:false,can_open_calibration:false,rumble_enabled:false,
             quick:Some(ControllerQuickSummary{extended_buttons_enabled:true,rear_bindings:chords.clone(),gyro_mode:"Off",gyro_proof:None,
                  r5_subcommand:Some(chords[3].clone()),r5_sub_proof:Some(Id::new("long-sub-proof")),action_set_reason:None,
-                 action_sets:names.iter().zip(proofs).map(|(label,proof)|ActionSetPill{proof,label:label.clone()}).collect(),
+                 action_sets:names.iter().zip(proofs).map(|(label,proof)|ActionSetPill{proof:Some(proof),label:label.clone()}).collect(),
                 active_action_set:Some(1),saved_layout:None,axes:None}),
         };
         for (id,want) in [
