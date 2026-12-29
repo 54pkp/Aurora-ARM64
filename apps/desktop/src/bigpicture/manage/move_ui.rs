@@ -4557,3 +4557,64 @@ fn properties_move_cannot_adopt_a_same_named_or_stale_copy() {
     assert!(!stamp.still_current(&model::InstalledGame { last_updated: Some(4), ..game.clone() }));
     assert!(!stamp.still_current(&model::InstalledGame { state: model::InstallState::Downloading, ..game }));
 }
+
+
+// The signed paint geometry already covers ordinal elision. Here a compact
+// row can be completely visible while its source still lacks scan evidence.
+#[cfg(test)]
+#[test]
+fn w52_m16l_compacted_or_cropped_unverified_source_cannot_open_review() {
+    let source = Path::new("fixture/original");
+    let destination = Path::new("fixture/other");
+    let state = |incomplete: &[PathBuf], capture| {
+        evaluate_move_target(
+            false,
+            false,
+            complete_pair(incomplete, source, destination),
+            false,
+            false,
+            capture,
+        )
+    };
+    let verified = state(&[], Ok(()));
+    let incomplete = state(&[source.to_owned()], Ok(()));
+    let missing = state(&[], Err(StorageError::Unavailable));
+    assert_eq!(verified, MoveTargetState::Ready);
+    assert_eq!(incomplete, MoveTargetState::ScanIncomplete);
+    assert_eq!(missing, MoveTargetState::Storage(StorageError::Unavailable));
+
+    let ctx = egui::Context::default();
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let scale = 1.5;
+        let clip = Rect::from_min_size(pos2(15.0, 30.0), vec2(180.0, 128.0));
+        let min_h = move_row_metrics(true, scale).0;
+        let limit = move_target_height_limit(clip, min_h, scale);
+        assert!(limit > 0.0 && limit >= min_h);
+        let label = "Repeated synthetic destination ".repeat(32);
+        let font = egui::FontId::proportional(16.0 * scale);
+        let two_line_width = 115.0;
+        let natural = move_row_galley(ui.painter(), &label, font.clone(), two_line_width);
+        assert!(natural.size().y > limit);
+        let compact = compact_move_target_caption(2, &label);
+        let compact = compact_move_target_galley(ui.painter(), &compact, font, two_line_width);
+        assert_eq!(compact.rows.len(), 1);
+        assert!(compact.elided);
+
+        let row = Rect::from_min_size(clip.min, vec2(clip.width(), min_h));
+        let cropped = row.translate(vec2(0.0, clip.height() - row.height() * 0.5));
+        assert!(clip.intersect(cropped).is_positive());
+        for (rect, expected_visible) in [(row, true), (cropped, false)] {
+            let visible = move_footer_target_visible(rect, clip);
+            assert_eq!(visible, expected_visible);
+            // The normal picker needs both the row activation and a Ready
+            // selection; the missing-source path never enters that picker.
+            let activated = target_interaction(true, visible, false, 0, true);
+            assert_eq!(activated, expected_visible);
+            assert_eq!(verified == MoveTargetState::Ready && activated, expected_visible);
+            for unverified in [incomplete, missing] {
+                assert!(!(unverified == MoveTargetState::Ready && activated));
+            }
+        }
+    });
+    out.textures_delta.clear();
+}
