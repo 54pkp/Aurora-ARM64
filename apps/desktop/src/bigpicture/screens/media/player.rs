@@ -447,7 +447,7 @@ struct ButtonView {
 #[derive(Default)]
 struct ButtonGesture {
     shown: Option<(u64, ButtonView)>,
-    held: Option<(ButtonView, Option<Id>)>,
+    held: Option<(ButtonView, Option<Id>, Option<TimelineTouch>)>,
 }
 
 impl ButtonGesture {
@@ -460,14 +460,14 @@ impl ButtonGesture {
         &mut self,
         frame: u64,
         view: Option<ButtonView>,
-        pressed: bool,
+        sample: TimelinePointerSample,
         pointer: (bool, bool),
         focus_before: Option<Id>,
         focus_after: Option<Id>,
     ) -> Option<ButtonIntent> {
         let previous = self.shown.take();
         let held = self.held.take();
-        let view = view?;
+        let view = view.filter(|_| sample.live)?;
         self.shown = Some((frame, view));
         let (clicked, down_on) = pointer;
         // Egui targets the last registered widget. The new poll may already
@@ -475,14 +475,34 @@ impl ButtonGesture {
         let continuous = previous.is_some_and(|(old_frame, old)| {
             old_frame.checked_add(1) == Some(frame) && old == view
         });
-        if !continuous || (!pressed && held != Some((view, focus_before))) {
-            return None;
-        }
+        if !continuous { return None; }
+        // Egui's emulated primary pointer does not identify the physical
+        // contact. Keep the visible hit witness and bind it to raw touch,
+        // as the rails and Back do.
+        let contact = if sample.pressed {
+            if held.is_some() || (sample.touch.is_some() && !sample.touch_start) {
+                return None;
+            }
+            sample.touch
+        } else {
+            let (_, _, contact) = held.filter(|(old, focus, _)| *old == view && *focus == focus_before)?;
+            let same = match contact {
+                Some(expected) => !sample.touch_start
+                    && (sample.touch == Some(expected) || sample.down && sample.touch.is_none()),
+                None => sample.touch.is_none(),
+            };
+            if !same { return None; }
+            contact
+        };
         if clicked {
-            Some(view.intent)
+            let released = match contact {
+                Some(expected) => sample.touch == Some(expected) && sample.touch_end,
+                None => sample.touch.is_none(),
+            };
+            released.then_some(view.intent)
         } else {
             if down_on {
-                self.held = Some((view, focus_after));
+                self.held = Some((view, focus_after, contact));
             }
             None
         }
@@ -1010,6 +1030,22 @@ fn rail_art(rail: Rect) -> Rect {
     Rect::from_min_max(pos2(rail.left(), rail.top() + rail.height() * 0.44), rail.max)
 }
 
+fn rail_label_rect(rail: Rect) -> Rect {
+    Rect::from_min_max(rail.min, pos2(rail.right(), rail.top() + rail.height() * 0.44))
+}
+
+fn rail_draft_label(shown: &str, target: String, input: RailInput, fits: impl Fn(&str) -> bool) -> String {
+    let keys = if input == RailInput::Keys { "  ← → · A" } else { "" };
+    let full = format!("{shown}  →  {target}{keys}");
+    if fits(&full) { return full; }
+    // The pending value, not the earlier readback, must survive the narrow
+    // rail's one-row ellipsis. Keep the keyboard hint when it still fits.
+    let compact = format!("→ {target}{keys}");
+    if fits(&compact) { return compact; }
+    let value = format!("→ {target}");
+    if fits(&value) { value } else { target }
+}
+
 fn draw_rail(
     p: &egui::Painter,
     rail: Rect,
@@ -1021,7 +1057,7 @@ fn draw_rail(
     color: Color32,
 ) {
     if !rail.is_positive() { return; }
-    let label_rect=Rect::from_min_max(rail.min,pos2(rail.right(),rail.top()+rail.height()*0.44));
+    let label_rect = rail_label_rect(rail);
     let label_p=p.with_clip_rect(label_rect.intersect(p.clip_rect()));
     paint::line(&label_p,pos2(rail.left(),label_rect.center().y),Align2::LEFT_CENTER,label,
         w::font((14.0*scale).min(label_rect.height())),color,label_rect.width());
@@ -1266,11 +1302,11 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
         let count = controls.len();
         let mut chosen = None;
         let frame_nr = ui.ctx().cumulative_frame_nr();
-        let (pressed, pointer_busy, pointer_context_live) = ui.input(|input| {
+        let (pointer_busy, pointer_context_live) = ui.input(|input| {
             let pressed = input.pointer.primary_pressed();
             let cancelled = input.raw.events.iter().any(|event| matches!(event,
                 egui::Event::WindowFocused(false) | egui::Event::Touch { phase: egui::TouchPhase::Cancel, .. }));
-            (pressed, pressed || input.pointer.primary_down() || input.pointer.primary_released(),
+            (pressed || input.pointer.primary_down() || input.pointer.primary_released(),
                 input.raw.focused && !cancelled)
         });
         for (i,(slot,label,enabled,intent)) in controls.into_iter().enumerate() {
@@ -1281,14 +1317,15 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
             let focused_press = bp.focus.controller_press_on(id);
             let hit=shelf_hit(active,||bp.focus.item(ui,id,rect,clip,Place::Page));
             if let Some(intent) = intent {
-                let eligible = active && !bp.focus.moved && pointer_context_live && !ui.ctx().will_discard();
+                let sample = TimelinePointerSample::read(ui, rect, clip, hit.response.as_ref());
+                let eligible = active && !bp.focus.moved && pointer_context_live && sample.live && !ui.ctx().will_discard();
                 let view = proof.filter(|_| eligible && hit.response.is_some())
                     .map(|proof| ButtonView { proof, intent, rect });
                 let continuous = s.button_gestures[i].continues(frame_nr, view);
                 let clicked = hit.response.as_ref().is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
                 let down = hit.response.as_ref().is_some_and(|r| r.is_pointer_button_down_on());
                 let observed = visible_selection_pointer(ui, id, rect, clip, view.is_some(), clicked, down);
-                let pointer_action = s.button_gestures[i].observe(frame_nr, view, pressed, observed, focus_before, bp.focus.current);
+                let pointer_action = s.button_gestures[i].observe(frame_nr, view, sample, observed, focus_before, bp.focus.current);
                 let atomic_confirm = continuous && eligible && focused_press && hit.activated && !pointer_busy
                     && !hit.response.as_ref().is_some_and(|r| r.clicked());
                 if chosen.is_none() && (pointer_action == Some(intent) || atomic_confirm) { chosen=Some(slot); }
@@ -1370,12 +1407,16 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
         &mut s.volume_draft, &mut s.volume_pointer, &mut bp.focus, ui, volume_id, volume_rail, axis(volume_rail), clip, scale, proof, volume,
     );
     if volume_pointer { s.seek_draft = None; }
+    let label_fits = |rail, text: &str| {
+        let rect = rail_label_rect(rail);
+        paint::text_width(&painter, text, w::font((14.0 * scale).min(rect.height()))) <= rect.width()
+    };
     let clock = playback_readback_ms;
     let timestamp = if let Some(timeline) = timeline {
         let shown = format!("{} / {}", clock(timeline.position,timeline.duration), clock(timeline.duration,timeline.duration));
         if let Some(draft) = s.seek_draft {
-            let keys = if draft.input == RailInput::Keys { "  ← → · A" } else { "" };
-            format!("{shown}  →  {}{keys}", playback_readback_ms(draft.target,timeline.duration))
+            rail_draft_label(&shown, clock(draft.target, timeline.duration), draft.input,
+                |text| label_fits(seek_rail, text))
         } else {
             shown
         }
@@ -1385,8 +1426,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
     let audio_text = if let Some(volume) = volume {
         let shown = format!("{} {}%", t!("Volume"), (volume.position * 100.0).round() as u32);
         if let Some(draft) = s.volume_draft {
-            let keys = if draft.input == RailInput::Keys { "  ← → · A" } else { "" };
-            format!("{shown}  →  {}%{keys}", (draft.target * 100.0).round() as u32)
+            rail_draft_label(&shown, format!("{}%", (draft.target * 100.0).round() as u32), draft.input,
+                |text| label_fits(volume_rail, text))
         } else {
             shown
         }
@@ -1421,12 +1462,12 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
     };
     let count = controls.len();
     let frame_nr = ui.ctx().cumulative_frame_nr();
-    let (pressed, pointer_busy, pointer_context_live) = ui.input(|input| {
+    let (pointer_busy, pointer_context_live) = ui.input(|input| {
         let pressed = input.pointer.primary_pressed();
         let cancelled = input.raw.events.iter().any(|event| matches!(event,
             egui::Event::WindowFocused(false)
                 | egui::Event::Touch { phase: egui::TouchPhase::Cancel, .. }));
-        (pressed, pressed || input.pointer.primary_down() || input.pointer.primary_released(),
+        (pressed || input.pointer.primary_down() || input.pointer.primary_released(),
             input.raw.focused && !cancelled)
     });
     for (i, (slot, label, enabled, intent)) in controls.into_iter().enumerate() {
@@ -1440,7 +1481,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
         let focused_press = bp.focus.controller_press_on(id);
         let hit = shelf_hit(active, || bp.focus.item(ui, id, rect, clip, Place::Page));
         if let Some(intent) = intent {
-            let eligible = active && !bp.focus.moved && pointer_context_live && !ui.ctx().will_discard();
+            let sample = TimelinePointerSample::read(ui, rect, clip, hit.response.as_ref());
+            let eligible = active && !bp.focus.moved && pointer_context_live && sample.live && !ui.ctx().will_discard();
             let view = proof.filter(|_| eligible && hit.response.is_some())
                 .map(|proof| ButtonView { proof, intent, rect });
             let primary_click = hit.response.as_ref().is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
@@ -1448,7 +1490,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
             let observed = visible_selection_pointer(ui, id, rect, clip, view.is_some(), primary_click, down_on);
             let continuous = s.button_gestures[i].continues(frame_nr, view);
             let pointer_action = s.button_gestures[i].observe(
-                frame_nr, view, pressed, observed, focus_before, bp.focus.current,
+                frame_nr, view, sample, observed, focus_before, bp.focus.current,
             );
             let atomic_confirm = continuous && eligible && focused_press && hit.activated && !pointer_busy
                 && !hit.response.as_ref().is_some_and(|r| r.clicked());
@@ -1570,6 +1612,45 @@ mod tests{
         }
     }
 
+    fn mouse_button(pressed: bool, down: bool) -> TimelinePointerSample {
+        TimelinePointerSample { live: true, pressed, down, ..Default::default() }
+    }
+
+    #[test]
+    fn w52_player_transport_touch_release_keeps_original_contact() {
+        let a = (egui::TouchDeviceId(1), egui::TouchId(4));
+        let b = (egui::TouchDeviceId(1), egui::TouchId(5));
+        let other_device = (egui::TouchDeviceId(2), egui::TouchId(4));
+        let idle = mouse_button(false, false);
+        let press = TimelinePointerSample {
+            pressed: true, down: true, touch: Some(a), touch_start: true, ..idle
+        };
+        let end = TimelinePointerSample { touch: Some(a), touch_end: true, ..idle };
+        let focus = Some(Id::new("transport-own-contact"));
+        for intent in [ButtonIntent::Pause, ButtonIntent::SkipForward, ButtonIntent::SelectionSound] {
+            let view = Some(button_view(7, 2, 1.0, 1, intent));
+            for (release, expected) in [
+                (end, Some(intent)),
+                (TimelinePointerSample { touch: Some(b), ..end }, None),
+                (TimelinePointerSample { touch: Some(other_device), ..end }, None),
+                (TimelinePointerSample { touch_end: false, ..end }, None),
+                (TimelinePointerSample { live: false, ..end }, None),
+                (idle, None),
+            ] {
+                let mut gesture = ButtonGesture::default();
+                assert_eq!(gesture.observe(1, view, idle, (false, false), focus, focus), None);
+                assert_eq!(gesture.observe(2, view, press, (false, true), focus, focus), None);
+                assert_eq!(gesture.observe(3, view, mouse_button(false, true), (false, true), focus, focus), None);
+                assert_eq!(gesture.observe(4, view, release, (true, false), focus, focus), expected);
+                assert_eq!(gesture.observe(5, view, end, (true, false), focus, focus), None);
+            }
+            let mut gesture = ButtonGesture::default();
+            gesture.observe(1, view, idle, (false, false), focus, focus);
+            let tap = TimelinePointerSample { pressed: true, touch_start: true, ..end };
+            assert_eq!(gesture.observe(2, view, tap, (true, false), focus, focus), Some(intent));
+        }
+    }
+
     #[test]
     fn w34_clip_buttons_keep_the_original_obligation_across_pts_and_natural_end() {
         let pause = ButtonIntent::transport(false, false);
@@ -1584,8 +1665,8 @@ mod tests{
         let later = button_view(7, 3, 6.9, 9, pause);
         let ended = button_view(7, 3, 7.0, 10, replay);
         assert_eq!(start, later, "normal PTS/sequence advance must not revoke the witness");
-        let mut step = |nr, view, pressed, pointer| {
-            gesture.observe(nr, Some(view), pressed, pointer, focus, focus)
+        let mut step = |nr, view, pressed, pointer: (bool, bool)| {
+            gesture.observe(nr, Some(view), mouse_button(pressed, pointer.1), pointer, focus, focus)
         };
         assert_eq!(step(1, start, false, (false, false)), None);
         assert_eq!(step(2, start, true, (false, true)), None);
@@ -1619,19 +1700,19 @@ mod tests{
             (Some(button_view(7, 3, 1.0, 1, ButtonIntent::Mute { was_muted: true })), focus),
         ] {
             let mut gesture = ButtonGesture::default();
-            assert_eq!(gesture.observe(1, Some(current), false, (false, false), focus, focus), None);
-            assert_eq!(gesture.observe(2, Some(current), true, (false, true), focus, focus), None);
-            assert_eq!(gesture.observe(3, replacement, false, (false, true), new_focus, new_focus), None);
-            assert_eq!(gesture.observe(4, Some(current), false, (true, false), focus, focus), None,
+            assert_eq!(gesture.observe(1, Some(current), mouse_button(false, false), (false, false), focus, focus), None);
+            assert_eq!(gesture.observe(2, Some(current), mouse_button(true, true), (false, true), focus, focus), None);
+            assert_eq!(gesture.observe(3, replacement, mouse_button(false, true), (false, true), new_focus, new_focus), None);
+            assert_eq!(gesture.observe(4, Some(current), mouse_button(false, false), (true, false), focus, focus), None,
                 "restoring the old state must not revive its held receipt");
         }
         let mut gesture = ButtonGesture::default();
-        assert_eq!(gesture.observe(1, Some(current), false, (false, false), away, away), None);
-        assert_eq!(gesture.observe(2, Some(current), true, (false, true), away, focus), None);
-        assert_eq!(gesture.observe(3, Some(current), false, (true, false), focus, focus), Some(source));
-        assert_eq!(gesture.observe(3, Some(current), false, (true, false), focus, focus), None);
-        assert_eq!(gesture.observe(4, Some(current), true, (false, true), focus, focus), None);
-        assert_eq!(gesture.observe(6, Some(current), false, (true, false), focus, focus), None,
+        assert_eq!(gesture.observe(1, Some(current), mouse_button(false, false), (false, false), away, away), None);
+        assert_eq!(gesture.observe(2, Some(current), mouse_button(true, true), (false, true), away, focus), None);
+        assert_eq!(gesture.observe(3, Some(current), mouse_button(false, false), (true, false), focus, focus), Some(source));
+        assert_eq!(gesture.observe(3, Some(current), mouse_button(false, false), (true, false), focus, focus), None);
+        assert_eq!(gesture.observe(4, Some(current), mouse_button(true, true), (false, true), focus, focus), None);
+        assert_eq!(gesture.observe(6, Some(current), mouse_button(false, false), (true, false), focus, focus), None,
             "a hidden or unpainted frame breaks the held receipt");
     }
 
@@ -1644,6 +1725,21 @@ mod tests{
         assert!(!playback_focus_live(true, None, None, true));
         assert!(!playback_focus_live(true, Some(false), Some(false), false));
         assert!(!playback_focus_live(true, Some(true), Some(true), false));
+    }
+
+    #[test]
+    fn w52_narrow_rail_keeps_long_seek_target_before_hint_or_readback() {
+        let shown = "01:15:59.900 / 02:59:59.999";
+        let target = playback_readback_ms(7_201.125, 10_799.999);
+        assert_eq!(target, "02:00:01.125");
+        let label = |width, input| rail_draft_label(shown, target.clone(), input,
+            |text| text.chars().count() <= width);
+        assert!(label(80, RailInput::Keys).starts_with(shown));
+        assert_eq!(label(28, RailInput::Keys), "→ 02:00:01.125  ← → · A");
+        assert_eq!(label(15, RailInput::Keys), "→ 02:00:01.125");
+        assert_eq!(label(12, RailInput::Pointer), target);
+        assert_eq!(rail_draft_label("Volume 80%", "15%".into(), RailInput::Pointer,
+            |s| s.chars().count() <= 5), "→ 15%");
     }
 
     #[test]
@@ -1845,13 +1941,13 @@ mod tests{
         let focus=Some(Id::new("selection-choice"));
         let muted=button_view(11,3,1.0,1,ButtonIntent::SelectionMuted);
         let sound=button_view(11,3,1.0,2,ButtonIntent::SelectionSound);
-        assert_eq!(gesture.observe(1,None,false,(false,false),focus,focus),None);
-        assert_eq!(gesture.observe(2,Some(muted),true,(false,true),focus,focus),None);
-        assert_eq!(gesture.observe(3,Some(muted),false,(true,false),focus,focus),None);
-        assert_eq!(gesture.observe(4,Some(muted),true,(false,true),focus,focus),None);
-        assert_eq!(gesture.observe(5,Some(sound),false,(true,false),focus,focus),None);
-        assert_eq!(gesture.observe(6,Some(sound),true,(false,true),focus,focus),None);
-        assert_eq!(gesture.observe(7,Some(sound),false,(true,false),focus,focus),Some(ButtonIntent::SelectionSound));
+        assert_eq!(gesture.observe(1,None,mouse_button(false, false), (false,false),focus,focus),None);
+        assert_eq!(gesture.observe(2,Some(muted),mouse_button(true, true), (false,true),focus,focus),None);
+        assert_eq!(gesture.observe(3,Some(muted),mouse_button(false, false), (true,false),focus,focus),None);
+        assert_eq!(gesture.observe(4,Some(muted),mouse_button(true, true), (false,true),focus,focus),None);
+        assert_eq!(gesture.observe(5,Some(sound),mouse_button(false, false), (true,false),focus,focus),None);
+        assert_eq!(gesture.observe(6,Some(sound),mouse_button(true, true), (false,true),focus,focus),None);
+        assert_eq!(gesture.observe(7,Some(sound),mouse_button(false, false), (true,false),focus,focus),Some(ButtonIntent::SelectionSound));
     }
 
     #[test]

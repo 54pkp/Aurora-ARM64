@@ -46,6 +46,9 @@ impl Pane {
     fn queue(self) -> Option<u8> {
         match self {Self::Discovery=>Some(0),Self::NewOnSteam=>Some(3),_=>None}
     }
+    fn account_readback(self) -> bool {
+        matches!(self, Self::Platform | Self::Exclusions | Self::Broadcasts)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -94,10 +97,25 @@ struct Pending {
     _lease: Arc<()>, reply: oneshot::Receiver<Result<Values,String>>,
     change: Option<(u8,bool)>, deadline: Instant,
 }
+struct AccountPending {
+    _lease: Arc<()>,
+    reply: oneshot::Receiver<Result<client::StoreAccountPreferences,String>>,
+    deadline: Instant,
+}
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum AccountEditor {
+    #[default]
+    Idle,
+    AwaitBlur,
+    AwaitReturn,
+}
 struct Active {
     scope: Scope, pane: Pane, serial: u64, revision: u64, rendered_revision: u64,
     viewport: egui::ViewportId, ctx: egui::Context, frame: u64, pass: u64,
     opener: Id, old_scroll: (f32,f32), values: Option<Values>, pending: Option<Pending>, notice: Notice,
+    account_values: Option<client::StoreAccountPreferences>,
+    account_pending: Option<AccountPending>,
+    account_editor: AccountEditor,
 }
 struct BackFence {
     scope: Scope, ctx: egui::Context, viewport: egui::ViewportId,
@@ -173,6 +191,52 @@ fn request(view:&mut Active,client:&client::Client,change:Option<(u8,bool)>)->bo
     view.ctx.request_repaint();
     true
 }
+// Only an owning panel may request read-only global preferences, distinct
+// from a Discovery/New queue. No account write path exists here.
+fn request_account(view: &mut Active, client: &client::Client) -> bool {
+    let Some(owner) = view.scope.remote() else { return false; };
+    if !view.pane.account_readback() || view.account_pending.is_some() { return false; }
+    let lease = Arc::new(());
+    let (tx, reply) = oneshot::channel();
+    client.send(client::Command::StoreAccountPreferences {
+        owner, launch_epoch: view.scope.epoch, request: Arc::downgrade(&lease),
+        reply: client::StoreAccountPreferencesReply::new(tx),
+    });
+    view.account_values = None; // a refresh never certifies the previous observation
+    view.account_pending = Some(AccountPending { _lease: lease, reply, deadline: Instant::now() + MAX_REQUEST });
+    view.notice = Notice::Checking;
+    view.revision = view.revision.saturating_add(1);
+    view.ctx.request_repaint();
+    true
+}
+
+fn poll_account(view: &mut Active, mut clock: impl FnMut() -> Instant) {
+    let Some(pending) = view.account_pending.as_mut() else { return; };
+    let now = clock();
+    let result = if now >= pending.deadline {
+        Some(Err(String::new()))
+    } else {
+        let reply = pending.reply.try_recv();
+        if clock() >= pending.deadline { Some(Err(String::new())) }
+        else { match reply {
+            Ok(result) => Some(result),
+            Err(oneshot::error::TryRecvError::Empty) => None,
+            Err(_) => Some(Err(String::new())),
+        }}
+    };
+    let Some(result) = result else {
+        view.ctx.request_repaint_after(Duration::from_millis(120).min(pending.deadline.saturating_duration_since(now)));
+        return;
+    };
+    view.account_pending = None;
+    view.revision = view.revision.saturating_add(1);
+    match result {
+        Ok(value) => { view.account_values = Some(value); view.notice = Notice::Idle; }
+        Err(_) => { view.account_values = None; view.notice = Notice::Failed; }
+    }
+    view.ctx.request_repaint();
+}
+
 fn poll(view:&mut Active){ poll_with_clock(view,Instant::now); }
 
 #[cfg(test)]
@@ -257,9 +321,12 @@ fn open(pane:Pane,scope:Scope,bp:&mut BigPicture,f:&mut Frame,ctx:&egui::Context
     scroll.pos=0.0;scroll.target=0.0;
     let mut view=Active{scope,pane,serial,revision:0,rendered_revision:0,viewport:ctx.viewport_id(),ctx:ctx.clone(),
         frame:ctx.cumulative_frame_nr(),pass:ctx.cumulative_pass_nr(),opener,old_scroll,
-        values:None,pending:None,notice:Notice::Idle};
-    // This is the only automatic read: the explicit Manage action opens its exact kind.
+        values:None,pending:None,notice:Notice::Idle,
+        account_values:None,account_pending:None,account_editor:AccountEditor::Idle};
+    // Explicit Manage opens its exact kind. The two sources do not proxy
+    // for each other (global account vs. per-queue).
     if pane.queue().is_some(){request(&mut view,&f.app.client,None);}
+    else if pane.account_readback(){request_account(&mut view,&f.app.client);}
     let back=row_id(&child_key(serial,0,"back"));
     NAV.with(|slot|*slot.borrow_mut()=Some(view));
     register_retirement(ctx);
@@ -368,6 +435,128 @@ fn queue_rows(view:&Active)->Vec<Row>{
     rows
 }
 
+const STORE_EDITOR: &str = "https://store.steampowered.com/account/preferences/";
+
+fn account_editor_supported() -> bool {
+    // The existing desktop OpenUrl route is safe; do not claim an external
+    // browser handoff on the standalone handheld without a verified host.
+    !client::STANDALONE_ARM
+}
+
+fn account_editor_clicked(view: &mut Active) {
+    // Opening a browser cannot be a Steam write acknowledgement, nor certify
+    // the old snapshot. No credentials, implicit redirect or account payload.
+    view.account_pending = None;
+    view.account_values = None;
+    view.notice = Notice::Idle;
+    view.account_editor = AccountEditor::AwaitBlur;
+    view.revision = view.revision.saturating_add(1);
+    view.ctx.request_repaint();
+}
+
+// A browser return prompts an independent read once. A host that never
+// observes blur still has the explicit Refresh action; no invented receipt.
+fn account_editor_foreground(state: &mut AccountEditor, focused: bool) -> bool {
+    match (*state, focused) {
+        (AccountEditor::AwaitBlur, false) => { *state = AccountEditor::AwaitReturn; false }
+        (AccountEditor::AwaitReturn, true) => { *state = AccountEditor::Idle; true }
+        _ => false,
+    }
+}
+
+fn account_known(pane: Pane, values: Option<client::StoreAccountPreferences>) -> bool {
+    values.is_some_and(|v| match pane {
+        Pane::Platform => v.platform_windows.is_some() || v.platform_mac.is_some() || v.platform_linux.is_some(),
+        Pane::Broadcasts => v.hide_store_broadcast.is_some() || v.disable_microtrailers.is_some(),
+        Pane::Exclusions => v.excluded_tag_count.is_some(),
+        _ => false,
+    })
+}
+
+fn account_flag(value: Option<bool>) -> &'static str {
+    match value {
+        Some(true) => t!("Enabled"),
+        Some(false) => t!("Disabled"),
+        None => t!("Unknown"),
+    }
+}
+
+fn account_rows(view: &Active) -> Vec<Row> {
+    let serial = view.serial;
+    let revision = view.revision;
+    let status = if view.scope.remote().is_none() { t!("This page needs a connection to Steam.") }
+        else if view.account_pending.is_some() { t!("Checking") }
+        else if view.notice == Notice::Failed { t!("Unavailable") }
+        else if account_known(view.pane, view.account_values) { t!("Ready") }
+        else { t!("Unknown") };
+    let mut rows = vec![info(t!("Steam account"),status)];
+    let value = view.account_values.unwrap_or_default();
+    match view.pane {
+        Pane::Platform => {
+            rows.push(info("Windows",account_flag(value.platform_windows)));
+            rows.push(info("macOS",account_flag(value.platform_mac)));
+            rows.push(info("Linux",account_flag(value.platform_linux)));
+        }
+        Pane::Broadcasts => {
+            rows.push(info(t!("Broadcasts"),account_flag(value.hide_store_broadcast.map(|hide| !hide))));
+            rows.push(info(t!("Microtrailers"),account_flag(value.disable_microtrailers.map(|disabled| !disabled))));
+        }
+        Pane::Exclusions => {
+            // Confirmed count of the actual excluded tags, not a discovery
+            // queue list or an install-local filter. No private tag names in UI
+            // test/capture/readback state; the official editor owns changes.
+            rows.push(info(t!("Tags"),value.excluded_tag_count.map(|n| n.to_string())
+                .unwrap_or_else(|| t!("Unknown").to_string())));
+        }
+        _=>(),
+    }
+    if view.account_pending.is_none() && view.scope.remote().is_some() {
+        let label = if view.notice == Notice::Failed { t!("Retry") } else { t!("Refresh") };
+        rows.push(action_row(&child_key(serial,revision,"account-refresh"),icons::REFRESH,label,
+            act(move|bp,f,ctx| {
+                if !panel_current(serial,bp,f,ctx) { return; }
+                NAV.with(|slot| {
+                    if let Some(active) = slot.borrow_mut().as_mut().filter(|v|v.serial==serial && v.revision==revision) {
+                        active.account_editor = AccountEditor::Idle;
+                        request_account(active,&f.app.client);
+                    }
+                });
+            })));
+    }
+    if account_editor_supported() && view.scope.remote().is_some() && view.account_pending.is_none() {
+        rows.push(info(t!("Steam account"),t!("Check which Steam account is signed in in your browser.")));
+        rows.push(action_row(&child_key(serial,revision,"account-editor"),icons::CARET_RIGHT,t!("Open in browser"),
+            act(move|bp,f,ctx| {
+                if !panel_current(serial,bp,f,ctx) || !account_editor_supported() { return; }
+                NAV.with(|slot| {
+                    if let Some(active) = slot.borrow_mut().as_mut().filter(|v|v.serial==serial && v.revision==revision
+                        && v.scope.remote().is_some() && v.account_pending.is_none()) {
+                        // Confirmed, fixed public Steam editor. No session
+                        // tokens or private account IDs passed to the browser.
+                        account_editor_clicked(active);
+                        ctx.open_url(egui::OpenUrl::new_tab(STORE_EDITOR));
+                    }
+                });
+            })));
+    } else if !account_editor_supported() {
+        rows.push(info(t!("Open in browser"),t!("Browser availability not verified")));
+    }
+    rows
+}
+
+fn account_revision_focus(
+    serial:u64,from:u64,to:u64,current:Option<Id>,refresh:bool,editor:bool,
+) -> Option<Id> {
+    if from == to { return None; }
+    for (control,enabled) in [("account-refresh",refresh),("account-editor",editor)] {
+        if current == Some(row_id(&child_key(serial,from,control))) {
+            return Some(if enabled { row_id(&child_key(serial,to,control)) }
+                else { row_id(&child_key(serial,0,"back")) });
+        }
+    }
+    None
+}
+
 // Keep the revision-scoped action IDs (stale presses must not activate refreshed
 // values), but rebind only the exact currently focused control to its successor.
 // An unknown field or a temporarily removed refresh button returns to Back.
@@ -413,6 +602,12 @@ pub(super) fn panel_rows(bp:&mut BigPicture,f:&Frame<'_>)->Option<PanelRows>{
         let active=state.as_mut()?;
         active.frame=active.ctx.cumulative_frame_nr();active.pass=active.ctx.cumulative_pass_nr();
         poll(active);
+        if active.pane.account_readback() {
+            poll_account(active,Instant::now);
+            if account_editor_foreground(&mut active.account_editor,crate::bigpicture::handoff::focused(&active.ctx)) {
+                request_account(active,&f.app.client);
+            }
+        }
         let serial=active.serial;
         // Stable Back ID survives all async replies; control rows don't.
         let mut rows=vec![action_row(&child_key(serial,0,"back"),icons::CARET_LEFT,t!("Back"),
@@ -431,7 +626,21 @@ pub(super) fn panel_rows(bp:&mut BigPicture,f:&Frame<'_>)->Option<PanelRows>{
             active.rendered_revision=active.revision;
             rows.extend(queue_rows(active));
         }
-        else if !matches!(active.pane, Pane::Mature|Pane::Platform) {
+        else if active.pane.account_readback() {
+            let refresh_available = active.account_pending.is_none() && active.scope.remote().is_some();
+            if let Some(target) = account_revision_focus(
+                serial,active.rendered_revision,active.revision,bp.focus.current,
+                refresh_available,refresh_available && account_editor_supported(),
+            ) {
+                bp.focus.take_press();
+                bp.focus.redirect_direction(target);
+                bp.settings.last_focus=Some(target);
+                bp.settings.last_row_index=None;
+                bp.settings.pending_step=None;
+            }
+            active.rendered_revision=active.revision;
+            rows.extend(account_rows(active));
+        } else if active.pane != Pane::Mature {
             rows.push(info(active.pane.title(),t!("This preference is unavailable.")));
         }
         Some(PanelRows{pane:active.pane,serial,rows})
@@ -441,6 +650,72 @@ pub(super) fn panel_rows(bp:&mut BigPicture,f:&Frame<'_>)->Option<PanelRows>{
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn w52_account_scope_readback_is_not_queue_or_browser_success() {
+        assert!(Pane::Platform.account_readback() && Pane::Broadcasts.account_readback() && Pane::Exclusions.account_readback());
+        assert!(!Pane::Discovery.account_readback() && !Pane::NewOnSteam.account_readback() && !Pane::Mature.account_readback());
+        assert_eq!(Pane::Platform.queue(),None);
+        let old=Scope{owner:Some(7),epoch:1,connection:Some(2),generation:3,visit:4,since:0,online:true,demo:false};
+        assert_eq!(old.remote(),Some(7));
+        assert_eq!(Scope{online:false,..old}.remote(),None);
+        assert_eq!(Scope{connection:None,..old}.remote(),None);
+        assert_ne!(old.root_key(Pane::Platform),Scope{owner:Some(8),..old}.root_key(Pane::Platform));
+        assert_ne!(old.root_key(Pane::Platform),Scope{connection:Some(3),..old}.root_key(Pane::Platform));
+        let values=client::StoreAccountPreferences{platform_linux:Some(false),excluded_tag_count:Some(0),..Default::default()};
+        assert!(account_known(Pane::Platform,Some(values)));
+        assert!(account_known(Pane::Exclusions,Some(values)));
+        assert!(!account_known(Pane::Broadcasts,Some(values)));
+        assert_eq!(account_flag(None),t!("Unknown"));
+        assert_eq!(account_flag(Some(false)),t!("Disabled"));
+        let mut state=AccountEditor::AwaitBlur;
+        assert!(!account_editor_foreground(&mut state,true));
+        assert!(!account_editor_foreground(&mut state,false));
+        assert!(account_editor_foreground(&mut state,true));
+        assert!(!account_editor_foreground(&mut state,true));
+        let id=|rev,key|row_id(&child_key(7,rev,key));
+        assert_eq!(account_revision_focus(7,4,5,Some(id(4,"account-editor")),false,false),Some(id(0,"back")));
+        assert_ne!(id(4,"account-editor"),id(5,"account-editor"));
+    }
+
+    #[test]
+    fn w52_account_late_reply_and_browser_launch_do_not_confirm() {
+        let now=Instant::now();
+        let ctx=egui::Context::default();
+        let scope=Scope{owner:Some(7),epoch:1,connection:Some(2),generation:3,visit:4,since:0,online:true,demo:false};
+        for (late,cross_deadline,blur) in [(false,false,false),(true,false,false),(false,true,false),(false,false,true)] {
+            let (tx,rx)=oneshot::channel();
+            let lease=Arc::new(());
+            let weak=Arc::downgrade(&lease);
+            let value=client::StoreAccountPreferences{platform_linux:Some(true),..Default::default()};
+            let mut v=Active{scope,pane:Pane::Platform,serial:7,revision:4,rendered_revision:4,viewport:ctx.viewport_id(),ctx:ctx.clone(),
+                frame:0,pass:0,opener:row_id(&scope.root_key(Pane::Platform)),old_scroll:(0.0,0.0),
+                values:None,pending:None,notice:Notice::Checking,account_values:None,
+                account_pending:Some(AccountPending{_lease:lease,reply:rx,deadline:now+MAX_REQUEST}),
+                account_editor:AccountEditor::Idle};
+            assert!(tx.send(Ok(value)).is_ok());
+            if cross_deadline {
+                let mut times=[now,now+MAX_REQUEST].into_iter();
+                poll_account(&mut v,||times.next().unwrap());
+            } else {
+                poll_account(&mut v,|| if late {now+MAX_REQUEST}else{now});
+            }
+            assert!(v.account_pending.is_none() && weak.upgrade().is_none());
+            assert_eq!(v.account_values.map(|r|r.platform_linux),(!late && !cross_deadline).then_some(Some(true)));
+            assert_eq!(v.revision,5);
+            if blur {
+                account_editor_clicked(&mut v);
+                assert!(v.account_values.is_none());
+                assert_eq!(v.notice,Notice::Idle);
+                assert!(v.account_editor==AccountEditor::AwaitBlur);
+                assert_eq!(v.revision,6);
+            }
+        }
+        let mut state=AccountEditor::AwaitBlur;
+        assert!(!account_editor_foreground(&mut state,false));
+        assert!(account_editor_foreground(&mut state,true));
+        assert!(!account_editor_foreground(&mut state,true));
+    }
+
     #[test]
     fn w50_store_physical_back_restores_once_and_retires_request() {
         retire();
@@ -467,6 +742,7 @@ mod tests {
                 scope:owner,pane:Pane::Discovery,serial:7,revision:0,rendered_revision:0,viewport:c.viewport_id(),ctx:c.clone(),
                 frame:c.cumulative_frame_nr(),pass:c.cumulative_pass_nr(),opener,
                 old_scroll:(32.0,49.0),values:None,pending:pending.take(),notice:Notice::Checking,
+                account_values:None,account_pending:None,account_editor:AccountEditor::Idle,
             }));
             let scroll=bp.scroller("rows");scroll.pos=0.0;scroll.target=0.0;
             bp.focus.current=Some(child);
@@ -508,7 +784,8 @@ mod tests {
                 viewport:ctx.viewport_id(),ctx:ctx.clone(),frame:0,pass:0,
                 opener:row_id(&scope.root_key(Pane::Discovery)),old_scroll:(0.0,0.0),
                 values:Some([Some(false);6]),notice:Notice::Checking,
-                pending:Some(Pending{_lease:lease,reply:receiver,change:Some((4,true)),deadline:now+MAX_REQUEST})};
+                pending:Some(Pending{_lease:lease,reply:receiver,change:Some((4,true)),deadline:now+MAX_REQUEST}),
+                account_values:None,account_pending:None,account_editor:AccountEditor::Idle};
             if send_reply { assert!(reply.send(Ok(values)).is_ok()); }
             else {
                 // The receiver and weak lease stay alive while still in time.

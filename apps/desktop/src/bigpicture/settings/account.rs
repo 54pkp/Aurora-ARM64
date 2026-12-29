@@ -719,10 +719,13 @@ pub(super) fn store_rows(bp: &mut BigPicture, f: &mut Frame, steam_launcher: boo
                     // The Store extension exposes only this installation's
                     // own Aurora Store filters; never present those as a
                     // server preference or claim they cover Community.
-                    let official_source=if panel.pane==Pane::Mature{
-                        format!("{} / {}",t!("Steam account"),t!("Community"))
-                    }else{t!("Steam account").into()};
-                    panel.rows.push(Row::Info{label:official_source,value:t!("Unavailable").into()});
+                    // Platform already carries the independent account
+                    // readback above; Aurora's local rows below remain local.
+                    // Mature/Community are not part of the verified read.
+                    if panel.pane==Pane::Mature {
+                        panel.rows.push(Row::Info{label:format!("{} / {}",t!("Steam account"),t!("Community")),
+                            value:t!("Unavailable").into()});
+                    }
                     let entries=crate::bigpicture::screens::with_store(f.app,f.actions,|store,_|
                         (store.bp_descriptor_rows(),store.bp_platform_rows(),store.bp_platform_revision()));
                     if let Some((descriptors,platforms,revision))=entries {

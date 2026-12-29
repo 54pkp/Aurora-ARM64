@@ -2122,6 +2122,24 @@ impl ReplayFeedbackKey {
     pub(crate) fn new(account: u64, app_id: u32, session: u64, launch_epoch: u64, job_id: u64) -> Self {
         Self { account, app_id, session, launch_epoch, job_id }
     }
+
+    // A terminal toast already proved before exit can finish its original
+    // lifetime in the launcher. It must not migrate to a different launch,
+    // including a restart of the same AppID, or survive a login boundary.
+    fn still_visible(self, state: &client::State, covered: bool) -> bool {
+        !covered
+            && self.launch_epoch != 0
+            && self.app_id != 0
+            && self.session != 0
+            && self.job_id != 0
+            && notification_owner(state) == Some(self.account)
+            && state.launch_epoch == self.launch_epoch
+            && state.launching.is_none()
+            && match state.playing {
+                Some(app_id) => app_id == self.app_id && state.playing_revision == self.session,
+                None => state.playing_revision == self.session.wrapping_add(1),
+            }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -3062,6 +3080,48 @@ mod popup_policy_tests {
         assert_eq!(cards[0].until, 6.0);
         retire_login_notices(&mut cards, &mut Vec::new(), &Event::LoginCancelled);
         assert!(cards.is_empty());
+    }
+
+    #[test]
+    fn w52_replay_feedback_only_follows_its_game_through_one_same_login_exit() {
+        use client::state::Phase;
+
+        let mut state = client::State::default();
+        state.phase = Phase::LoggedIn;
+        state.steam_id = 11;
+        state.launch_epoch = 44;
+        state.playing = Some(22);
+        state.playing_revision = 33;
+        let key = ReplayFeedbackKey::new(11, 22, 33, 44, 55);
+        let card = Toast::replay_feedback_for_test(key, "Local clip saved", "", 6.0);
+        let visible = |state: &client::State, covered| {
+            card.replay_feedback_key().is_some_and(|key| key.still_visible(state, covered))
+        };
+        assert!(visible(&state, false));
+        assert!(!visible(&state, true));
+
+        state.apply(&Event::GameStopped { app_id: 22 });
+        assert!(visible(&state, false));
+        assert_eq!(card.until, 6.0);
+        state.launching = Some(22);
+        assert!(!visible(&state, false));
+        state.apply(&Event::GameStarted { app_id: 22 });
+        assert!(!visible(&state, false));
+        state.apply(&Event::GameStopped { app_id: 22 });
+        assert!(!visible(&state, false));
+
+        state.playing = Some(23);
+        state.playing_revision = 33;
+        assert!(!visible(&state, false));
+        state.playing = Some(22);
+        state.launch_epoch = 45; // same numeric account, new login
+        assert!(!visible(&state, false));
+        state.launch_epoch = 44;
+        state.steam_id = 12;
+        assert!(!visible(&state, false));
+        state.steam_id = 11;
+        state.phase = Phase::LoggedOut;
+        assert!(!visible(&state, false));
     }
 
     #[test]
@@ -5176,9 +5236,22 @@ impl SteamApp {
         }
     }
 
+    fn retire_replay_feedback(&mut self) {
+        let covered = self.demo || self.exiting || self.login.cancelling
+            || self.login.signing_in.is_some() || self.recording_private_surface()
+            || self.bigpicture.is_lock_screen_active() || self.bigpicture.pin_modal_open()
+            || self.bigpicture.osk_open() || self.bigpicture.cloud_conflict.is_open()
+            || self.bigpicture.launch_dialog || self.bigpicture.activate_product.is_open();
+        let state = &self.state;
+        self.toasts.retain(|toast| {
+            toast.replay_feedback_key().is_none_or(|key| key.still_visible(state, covered))
+        });
+    }
+
     // A controller may change the shared flags while the launcher is hidden.
     // Apply the same snapshot before previews, drawing and persistence.
     pub(crate) fn refresh_popups(&mut self) -> PopupPolicy {
+        self.retire_replay_feedback();
         let flags = *self.flags.lock().unwrap();
         let rules = crate::bigpicture::system::notif_rules::live_policy();
         self.prefs.do_not_disturb = flags.do_not_disturb;
@@ -9122,6 +9195,9 @@ impl eframe::App for SteamApp {
             if crate::bigpicture::poll_recording_receipts(self, ctx.input(|i| i.time)) {
                 ctx.request_repaint_after_for(std::time::Duration::from_millis(200), egui::ViewportId::ROOT);
             }
+            // The independent native toast host reads the queue before the
+            // launcher paints; retire cards after this pass's actions too.
+            self.retire_replay_feedback();
         }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
