@@ -556,14 +556,45 @@ fn transfer_metrics(status: &DownloadStatus, online: bool, state: QueueVisualSta
 pub(crate) fn qualify_transfer_rates(
     mut sample: TransferReadback, fresh_rates: Option<(u64, u64)>,
 ) -> TransferReadback {
-    if matches!(sample.phase, TransferActivity::Paused(_))
-        || fresh_rates != Some((sample.network_bps, sample.disk_bps))
-    {
+    if fresh_rates != Some((sample.network_bps, sample.disk_bps)) {
         sample.network_bps = 0;
         sample.disk_bps = 0;
         sample.eta_seconds = None;
+        return sample;
     }
+    // A matching rate tuple is not authority to revive a wire window in
+    // Paused/Offline or any local-only phase. Keep the worker's actual
+    // activity and independent counters; qualify instantaneous rates only.
+    use TransferActivity::*;
+    if sample.phase != Downloading || sample.network.remaining() == Some(0) {
+        sample.network_bps = 0;
+    }
+    if !matches!(sample.phase, Checking | Downloading | DiskWrite | DiskReuse | Offline | Finishing | LocalVerify)
+        || sample.disk.remaining() == Some(0)
+    {
+        sample.disk_bps = 0;
+    }
+    // Use only the provider's own consistent ETA. A missing ETA stays
+    // missing; neither a completed wire nor a resumed cached rate creates one.
+    let consistent_eta = if sample.network_bps > 0 {
+        sample.network.remaining().filter(|&n| n > 0)
+            .map(|n| n.div_ceil(sample.network_bps))
+    } else { None };
+    sample.eta_seconds = sample.eta_seconds.filter(|eta| Some(*eta) == consistent_eta);
     sample
+}
+
+/// The hero can retain the provider's counters/phase while its instantaneous
+/// window is unknown. Only an actual matching qualified rate pair may feed
+/// the rate labels, ETA or QA's drawn-rate receipt; missing is not zero.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(super) fn qualify_top_rates(
+    sample: TransferReadback, fresh_rates: Option<(u64, u64)>,
+) -> (TransferReadback, Option<(u64, u64)>) {
+    let qualified = qualify_transfer_rates(sample, fresh_rates);
+    let drawn = fresh_rates.filter(|&rates| rates == (sample.network_bps, sample.disk_bps)
+        && rates == (qualified.network_bps, qualified.disk_bps));
+    (qualified, drawn)
 }
 
 fn reviewed_transfer_metrics(
@@ -582,7 +613,15 @@ fn reviewed_transfer_metrics(
             | TransferActivity::DiskReuse | TransferActivity::Finishing
     );
     let has_wire = sample.network.total.is_some() || sample.network.done > 0;
-    let wire_axis = !local_phase && (has_wire || sample.phase == TransferActivity::Downloading);
+    // Pause/connection loss may arrive during a real disk phase. A completed
+    // wire axis is history in that case; retain the same worker's unfinished
+    // measured disk progress instead of jumping back to 100% network.
+    let held_local = matches!(sample.phase, TransferActivity::Paused(_) | TransferActivity::Offline)
+        && sample.network.remaining() == Some(0)
+        && (sample.disk.done > 0 || sample.disk.total.is_some())
+        && sample.disk.remaining() != Some(0);
+    let wire_axis = !local_phase && !held_local
+        && (has_wire || sample.phase == TransferActivity::Downloading);
     let (axis, amount) = if wire_axis {
         (t!("Network"), sample.network)
     } else {
@@ -1815,6 +1854,56 @@ mod tests {
         let paused = client::download::transfer_readback(&raw, true, Some(TransferPause::Storage));
         let paused = qualify_transfer_rates(paused, Some((12, 5)));
         assert_eq!((paused.network_bps, paused.disk_bps, paused.eta_seconds), (0, 0, None));
+    }
+
+    #[test]
+    fn w52_resume_review_retains_disk_progress_without_old_network_rate_or_eta() {
+        let raw = DownloadStatus { app_id: 42, phase: Phase::Downloading,
+            downloaded: 100, download_total: 100, disk_done: 25, disk_total: 200,
+            speed: 12, disk_speed: 5, ..Default::default() };
+        let read = client::download::transfer_readback;
+        let writing = read(&raw, true, None);
+        let live = qualify_transfer_rates(writing, Some((0, 5)));
+        let before = reviewed_transfer_metrics(live, QueueVisualState::Active, None);
+        assert!(before.bytes_line.starts_with(t!("Disk")));
+        assert_eq!(before.fraction, 0.125);
+        let paused = read(&raw, true, Some(TransferPause::Storage));
+        let paused = qualify_transfer_rates(paused, Some((0, 0)));
+        let held = reviewed_transfer_metrics(paused, QueueVisualState::Paused, Some("old"));
+        assert_eq!(held.bytes_line, before.bytes_line);
+        assert_eq!(held.fraction, before.fraction);
+        assert!(held.rate_eta_line.is_empty());
+        assert!(!review_progress_animates(QueueVisualState::Active, Some(paused)));
+        let offline = read(&raw, false, None);
+        let without_sample = qualify_transfer_rates(offline, None);
+        let retry = reviewed_transfer_metrics(without_sample, QueueVisualState::OfflineRetry, Some("old"));
+        assert_eq!(retry.bytes_line, before.bytes_line);
+        assert!(retry.rate_eta_line.is_empty());
+        let fresh_local = qualify_transfer_rates(offline, Some((0, 5)));
+        let retry = reviewed_transfer_metrics(fresh_local, QueueVisualState::OfflineRetry, None);
+        assert_eq!(retry.rate_eta_line, transfer_rate_eta_line(0, 5, None, None));
+
+        let resumed = read(&raw, true, None);
+        let (old_rate, old_drawn) = qualify_top_rates(resumed, None);
+        assert_eq!(old_drawn, None);
+        assert_eq!(old_rate.disk.done, 25);
+        assert_eq!((old_rate.network_bps, old_rate.disk_bps, old_rate.eta_seconds), (0, 0, None));
+        assert!(!review_progress_animates(QueueVisualState::Active, Some(old_rate)));
+        let (fresh, fresh_drawn) = qualify_top_rates(resumed, Some((0, 5)));
+        assert_eq!(fresh_drawn, Some((0, 5)));
+        assert!(review_progress_animates(QueueVisualState::Active, Some(fresh)));
+        assert_eq!(qualify_top_rates(paused, Some((0, 0))).1, Some((0, 0)));
+        assert_eq!(qualify_top_rates(resumed, Some((0, 0))).1, None);
+
+        // Even an inconsistent matched input tuple cannot authorize wire I/O
+        // after a confirmed hold or disconnected transition.
+        let stale_offline = TransferReadback { network_bps: 12, eta_seconds: Some(9), ..offline };
+        let guarded = qualify_transfer_rates(stale_offline, Some((12, 5)));
+        assert_eq!((guarded.network_bps, guarded.disk_bps, guarded.eta_seconds), (0, 5, None));
+        let stale_pause = TransferReadback { network_bps: 12, disk_bps: 5, eta_seconds: Some(9), ..paused };
+        let guarded = qualify_transfer_rates(stale_pause, Some((12, 5)));
+        assert_eq!((guarded.network_bps, guarded.disk_bps, guarded.eta_seconds), (0, 0, None));
+        assert_eq!(guarded.disk.done, 25);
     }
 
     #[test]
