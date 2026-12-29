@@ -6524,6 +6524,50 @@ fn pair_choice(fresh: bool, cancel: bool, pair: bool, can_confirm: bool) -> Opti
     else if can_confirm && pair { Some(bluez_manager::BtPairDecision::Confirm) } else { None }
 }
 
+fn restore_closed_bt_pair(
+    bp: &mut BigPicture,
+    ctx: &egui::Context,
+    session: &std::sync::Arc<bluez_manager::BtPairSession>,
+    scope: RadioSettingsVisit,
+    shown: bool,
+    now: Instant,
+) -> bool {
+    let Some(bound) = bp.settings.bt_pair_origin.as_ref().filter(|bound|
+        bound.owns_session(session) && bound.current_parent(bp) && bound.scope == scope)
+    else { return false; };
+    let refresh = bt_forget_refresh_origin();
+    let known = bound.return_id(bp.settings.bt_cache.as_ref(), now);
+    if !shown && (bp.focus.last_dir.is_some()
+        || !bp.focus.current.is_some_and(|id| id == bound.ticket.id() || (known != refresh && id == known)))
+    {
+        // The waiting stage need not cover the page with a prompt. If the
+        // user has resumed navigating the list, a terminal result must not
+        // steal control back to the pairing origin.
+        return false;
+    }
+
+    // BT_RECEIPTS retires the pre-action cache. Hand the already admitted
+    // origin to the existing focus-only parking path before that happens.
+    // Only a previously presented current row is eligible for immediate
+    // focus; a fresh publication can independently restore the same object.
+    let key = Id::unique(("bp-bt-presented-root", ctx.viewport_id()));
+    let mut rows = ctx.data(|d| d.get_temp::<BtPublication>(key))
+        .filter(|publication| publication.visit.scope == scope)
+        .map(|publication| publication.visit.rows).unwrap_or_default();
+    rows.retain(|row| matches!(row, BtPresentedRow::Device(ticket)
+        if known != refresh && row.id() == known && bound.same_object(ticket)));
+    let origin = if rows.len() == 1 { known } else { rows.clear(); refresh };
+    let parked = Some(BtPresentedRow::Device(bound.ticket.clone()));
+    ctx.data_mut(|d| d.insert_temp(key, BtPublication {
+        visit: BtPresentedVisit { scope, rows },
+        frame: ctx.cumulative_frame_nr(),
+        parked,
+    }));
+    bp.osk.reset_focus();
+    restore_bt_pair_origin(bp, origin);
+    true
+}
+
 pub(super) fn show_bt_pair_modal(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> bool {
     if show_bt_forget_modal(bp, ui, f) { return true; }
     let Some(session) = bp.settings.bt_pair_session.clone() else { return false };
@@ -6545,20 +6589,15 @@ pub(super) fn show_bt_pair_modal(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame
         return true;
     }
     if !session.active() {
-        let shown = bp.settings.bt_pair_modal.take();
+        let shown = bp.settings.bt_pair_modal.is_some();
+        let restored = restore_closed_bt_pair(bp, ui.ctx(), &session, current_scope, shown, Instant::now());
         bp.settings.cancel_bt_pair();
-        if shown.is_some() {
-            bp.osk.reset_focus();
-            restore_bt_pair_origin(bp, origin);
-            return true;
-        }
-        return false;
+        return restored;
     }
     ui.ctx().request_repaint_after(Duration::from_millis(150));
     let Some(prompt) = prompt else {
         if bp.settings.bt_pair_modal.take().is_some() {
-            bp.osk.reset_focus();
-            restore_bt_pair_origin(bp, origin);
+            restore_closed_bt_pair(bp, ui.ctx(), &session, current_scope, true, Instant::now());
             return true; // Do not let the closing prompt activate the device row below.
         }
         return false; // No current Agent1 prompt for this session.
@@ -6627,7 +6666,7 @@ pub(super) fn show_bt_pair_modal(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame
     if let Some(choice) = if esc { Some(bluez_manager::BtPairDecision::Reject) }
         else { pair_choice(modal.fresh, choices[0], choices[1], can_confirm) } {
         session.answer(modal.prompt.id, choice);
-        restore_bt_pair_origin(bp, origin);
+        restore_closed_bt_pair(bp, ui.ctx(), &session, current_scope, true, Instant::now());
     } else {
         if modal.fresh { bp.focus.current = Some(cancel); }
         if !ui.input(|i| i.pointer.any_down()) { modal.pointer_armed = true; }
@@ -8429,6 +8468,89 @@ mod wave8_settings_tests {
         assert!(bp.settings.bt_pair_origin.is_none());
         assert_eq!(bp.focus.current, Some(origin));
         assert_eq!(bp.settings.rows_paused, Some(origin));
+    }
+
+    #[test]
+    fn w52_pair_close_waits_for_same_device_after_the_receipt_retires_the_list() {
+        use bluez_manager::{BtDeviceWitness, BtPairSession};
+        let at = Instant::now();
+        let old = BtRowTicket {
+            observed_at: at,
+            target: BtDeviceWitness {
+                owner: ":1.42".into(),
+                adapter: "hci0".into(),
+                adapter_address: "02:00:00:00:00:01".into(),
+                path: "/org/bluez/hci0/dev_02_00_00_00_00_02".into(),
+                mac: "02:00:00:00:00:02".into(),
+                address_type: "public".into(),
+                paired: false,
+                connected: false,
+            },
+            controller: None,
+            mode: BtRowAction::PairAndConnect,
+        };
+        let mut next = old.clone();
+        next.observed_at += Duration::from_millis(1);
+        next.target.paired = true;
+        next.mode = BtRowAction::for_device(true, false);
+        assert_ne!(old.id(), next.id());
+
+        for case in ["same", "gone", "duplicate", "replaced", "controller", "stale", "other_scope", "moved"] {
+            let ctx = egui::Context::default();
+            let mut bp = BigPicture::default();
+            bp.open_settings_at(BLUETOOTH, 0.0);
+            let scope = RadioSettingsVisit { page_epoch: bp.page_focus_epoch, viewport: egui::ViewportId::ROOT,
+                owner: Some(7), login_epoch: 2, online: true };
+            let session = BtPairSession::new(old.target.mac.clone(), "fixture".into());
+            bp.settings.bt_pair_origin = Some(BtPairOrigin::new(old.clone(), scope, &session));
+            session.cancel(); // Worker failure before a prompt was ever drawn.
+            let return_from = if case == "moved" { Id::unique("another-bluetooth-row") } else { old.id() };
+            restore_modal_origin(&mut bp, return_from);
+
+            let mut output = ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
+                bp.focus.begin(ui, None, false);
+                assert_eq!(restore_closed_bt_pair(&mut bp, &ctx, &session, scope, false, at),
+                    case != "moved");
+            });
+            output.textures_delta.clear();
+            if case == "moved" {
+                assert_eq!(bp.focus.current, Some(return_from));
+                continue;
+            }
+            assert_eq!(bp.focus.current, Some(bt_forget_refresh_origin()));
+            let mut waiting = ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
+                bp.focus.begin(ui, None, false);
+                publish_bluetooth_rows(&mut bp, &ctx, BtPresentedVisit { scope, rows: vec![] }, true);
+            });
+            waiting.textures_delta.clear();
+
+            let mut other = next.clone();
+            other.target.mac = "02:00:00:00:00:03".into();
+            other.target.path = "/org/bluez/hci0/dev_02_00_00_00_00_03".into();
+            let mut visit = BtPresentedVisit { scope, rows: vec![BtPresentedRow::Device(other)] };
+            let mut candidate = next.clone();
+            match case {
+                "replaced" => candidate.target.owner = ":1.43".into(),
+                "controller" => candidate.controller = Some((9, "hci0".into())),
+                "stale" => candidate.observed_at = at,
+                "other_scope" => visit.scope.login_epoch += 1,
+                _ => {}
+            }
+            if case != "gone" {
+                visit.rows.push(BtPresentedRow::Device(candidate));
+            }
+            if case == "duplicate" {
+                visit.rows.push(BtPresentedRow::Device(next.clone()));
+            }
+            let mut output = ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
+                bp.focus.begin(ui, None, false);
+                publish_bluetooth_rows(&mut bp, &ctx, visit.clone(), false);
+            });
+            output.textures_delta.clear();
+            let expected = if case == "same" { next.id() } else { bt_forget_refresh_origin() };
+            assert_eq!(bp.focus.current, Some(expected), "{case}");
+            assert!(!bp.focus.controller_press_on(next.id()), "{case}");
+        }
     }
 
     #[test]
