@@ -210,6 +210,8 @@ struct Inspection {
 struct Source {
     verified: Option<Verified>,
     installed_os: Option<Observation<InstalledOs>>,
+    installed_generation: u64,
+    installed_scan: Option<u64>,
     steam: SteamReadback,
     steam_scan: Option<u64>,
     absent: Option<Lookup>,
@@ -261,10 +263,19 @@ impl Source {
         }
     }
 
-    fn retire(&mut self) {
-        self.verified = None;
+    fn retire_installed(&mut self) {
+        self.installed_generation = self.installed_generation.saturating_add(1);
         self.installed_os = None;
+    }
+
+    fn retire(&mut self) {
+        self.retire_signed();
+        self.retire_installed();
         self.steam.retire();
+    }
+
+    fn retire_signed(&mut self) {
+        self.verified = None;
         self.request = None;
         self.reply = None;
         self.due = None;
@@ -287,7 +298,8 @@ impl Source {
                 Ok(result) => {
                     let predated = self.request.as_ref().is_some_and(|ticket| *start < ticket.issued);
                     let started = *start;
-                    let expired = now.saturating_duration_since(started) >= TIMEOUT;
+                    let expired = !super::fresh(now, started, TIMEOUT);
+                    let installed_generation = self.installed_scan.take();
                     let steam_generation = self.steam_scan.take();
                     self.scan = None;
                     if std::mem::take(&mut self.retired_scan) {
@@ -295,14 +307,28 @@ impl Source {
                     } else {
                         // Discovery that predates issuance cannot answer a new ticket.
                         let delayed = if predated { self.request.take() } else { None };
-                        self.installed_os = if !expired && target == Target::Os {
-                            result.installed_os.map(|value| Observation { seen: now, value })
-                        } else { None };
+                        let installed_current = target == Target::Os
+                            && installed_generation == Some(self.installed_generation)
+                            && self.installed_generation != u64::MAX;
+                        if !expired && installed_current {
+                            // Age the passive observation from issue, not from
+                            // the later signed-reader response. A real local
+                            // read failure clears it even if the signed feed works.
+                            self.installed_os = result.installed_os.map(|value| Observation { seen: started, value });
+                        }
+                        // A timed out/discarded worker is not a new local
+                        // observation. Keep only the previous independent TTL.
                         if target == Target::Client {
                             self.steam.finish(steam_generation, started, now,
                                 if expired { None } else { result.steam_channel });
                         }
                         self.finish_scan(if expired { Err(Lookup::TimedOut) } else { result.signed }, now);
+                        if target == Target::Os && !installed_current && self.installed_generation != u64::MAX {
+                            // A wake retired the local observation while a
+                            // signed read was in flight; owe a new local read,
+                            // but never start a second concurrent worker.
+                            self.due = Some(now);
+                        }
                         if let Some(ticket) = delayed
                             && self.verified.as_ref().is_some_and(|v| v.peer == ticket.peer)
                         {
@@ -313,14 +339,18 @@ impl Source {
                 }
                 Err(TryRecvError::Disconnected) => {
                     let started = *start;
+                    let installed_generation = self.installed_scan.take();
                     let steam_generation = self.steam_scan.take();
                     self.scan = None;
                     if std::mem::take(&mut self.retired_scan) {
                         self.due = Some(now);
                     } else {
-                        self.installed_os = None;
                         self.steam.finish(steam_generation, started, now, None);
                         self.finish_scan(Err(Lookup::Refused), now);
+                        if target == Target::Os && installed_generation != Some(self.installed_generation)
+                            && self.installed_generation != u64::MAX {
+                            self.due = Some(now);
+                        }
                     }
                 }
                 Err(TryRecvError::Empty) => {
@@ -329,7 +359,8 @@ impl Source {
                     {
                         // Leave the receiver attached until the one worker exits;
                         // repeated retries cannot fan out blocked workers.
-                        self.installed_os = None;
+                        // No current local read returned. The last actual
+                        // local observation remains independent and ages out.
                         let started = *start;
                         self.steam.finish(self.steam_scan.take(), started, now, None);
                         self.finish_scan(Err(Lookup::TimedOut), now);
@@ -350,10 +381,12 @@ impl Source {
     #[cfg(all(target_os = "linux", target_arch = "aarch64", not(test)))]
     fn start_scan(&mut self, target: Target, now: Instant) {
         let (tx, rx) = std::sync::mpsc::channel();
+        let installed_generation = (target == Target::Os && self.installed_generation != u64::MAX)
+            .then_some(self.installed_generation);
         let steam_generation = (target == Target::Client).then(|| self.steam.begin(now)).flatten();
         if std::thread::Builder::new().name(format!("aurora-read-provider-{}", target.index()))
             .spawn(move || {
-                let installed_os = (target == Target::Os).then(linux::inspect_installed).flatten();
+                let installed_os = installed_generation.is_some().then(linux::inspect_installed).flatten();
                 let signed = linux::inspect(target);
                 let steam_channel = steam_generation.is_some()
                     .then(steam_package::inspect).flatten();
@@ -361,10 +394,10 @@ impl Source {
             }).is_ok()
         {
             self.scan = Some((now, rx));
+            self.installed_scan = installed_generation;
             self.steam_scan = steam_generation;
             if self.verified.is_none() { self.absent = Some(Lookup::Checking); }
         } else {
-            self.installed_os = None;
             self.steam.finish(steam_generation, now, now, None);
             self.finish_scan(Err(Lookup::Refused), now);
         }
@@ -407,6 +440,14 @@ impl NativePort {
         super::fresh(now, observed.seen, INSTALLED_OS_MAX_AGE).then_some(&observed.value)
     }
 
+    pub(super) fn retire_installed_os(&mut self, now: Instant) {
+        let source = &mut self.sources[Target::Os.index()];
+        // Only the passive local version/image read is invalidated on wake.
+        // The signed lane retains its separate verification/watermark rules.
+        source.retire_installed();
+        if source.scan.is_none() { source.due = Some(now); }
+    }
+
     pub(super) fn steam_client_channel(&self, now: Instant) -> Option<SteamClientChannel> {
         self.sources[Target::Client.index()].steam.chosen(now)
     }
@@ -442,13 +483,21 @@ impl NativePort {
         let source = &mut self.sources[target.index()];
         // A manually requested recheck must obtain a later observation, not
         // publish the result or failure of the previous in-flight scan.
-        source.retire();
+        // Manual refresh retires only the signed target's probe and response.
+        // The installed OS and selected Steam track have independent clocks;
+        // neither a signed check nor its failure can grant or erase those facts.
+        source.retire_signed();
         source.due = Some(now);
         source.refresh(target, now);
     }
 
     pub(super) fn next_wake(&self, now: Instant) -> Option<Duration> {
+        let local_expiry = self.sources[Target::Os.index()].installed_os.as_ref()
+            .and_then(|entry| entry.seen.checked_add(INSTALLED_OS_MAX_AGE))
+            .and_then(|expiry| expiry.checked_duration_since(now))
+            .filter(|left| !left.is_zero());
         self.sources.iter().filter_map(|source| source.next_wake(now))
+            .chain(local_expiry)
             .chain(self.sources[Target::Client.index()].steam.next_expiry(now)).min()
     }
 }
@@ -642,6 +691,93 @@ mod lifecycle_tests {
         assert!(port.steam_client_channel(after + Duration::from_millis(2)).is_none());
     }
 
+    fn os_fixture(version: &str) -> InstalledOs {
+        InstalledOs { version:version.into(), image:None }
+    }
+
+    fn begin_local_fixture(port:&mut NativePort, now:Instant) -> std::sync::mpsc::Sender<Inspection> {
+        let source=&mut port.sources[Target::Os.index()];
+        assert!(source.scan.is_none());
+        let (tx,rx)=std::sync::mpsc::channel();
+        source.scan=Some((now,rx));
+        source.installed_scan=Some(source.installed_generation);
+        tx
+    }
+
+    #[test]
+    fn w52_installed_version_ttl_is_issue_time_and_signed_failure_does_not_erase_it() {
+        let now=Instant::now();
+        let mut port=NativePort::default();
+        let tx=begin_local_fixture(&mut port,now);
+        tx.send(Inspection { signed:Err(Lookup::NoOsAdapter),
+            installed_os:Some(os_fixture("44.fixture")), steam_channel:None }).ok().unwrap();
+        let read_at=now+Duration::from_secs(4);
+        port.refresh(read_at);
+        assert_eq!(port.installed_os(read_at).unwrap().version,"44.fixture");
+        assert_eq!(port.sources[Target::Os.index()].installed_os.as_ref().unwrap().seen,now);
+        assert_eq!(port.sources[Target::Os.index()].absent,Some(Lookup::NoOsAdapter));
+        assert!(port.take_readback(Target::Os).is_none());
+        let started=read_at+Duration::from_millis(1);
+        let tx=begin_local_fixture(&mut port,started);
+        // A blocked reader neither refreshes nor destroys the local fact.
+        port.refresh(started+TIMEOUT);
+        assert_eq!(port.installed_os(started+TIMEOUT).unwrap().version,"44.fixture");
+        tx.send(Inspection { signed:Err(Lookup::Invalid),
+            installed_os:Some(os_fixture("stale-late")), steam_channel:None }).ok().unwrap();
+        port.refresh(started+TIMEOUT+Duration::from_millis(1));
+        assert_eq!(port.installed_os(now+INSTALLED_OS_MAX_AGE-Duration::from_millis(1)).unwrap().version,"44.fixture");
+        assert!(port.installed_os(now+INSTALLED_OS_MAX_AGE).is_none());
+        assert!(port.installed_os(now-Duration::from_millis(1)).is_none());
+        // A successful actual new local read is independent of signed error.
+        let new=now+INSTALLED_OS_MAX_AGE;
+        let tx=begin_local_fixture(&mut port,new);
+        tx.send(Inspection { signed:Err(Lookup::ProviderGone),
+            installed_os:Some(os_fixture("45.fixture")), steam_channel:None }).ok().unwrap();
+        port.refresh(new+Duration::from_millis(1));
+        assert_eq!(port.installed_os(new+Duration::from_millis(1)).unwrap().version,"45.fixture");
+        let newer=new+Duration::from_secs(1);
+        let tx=begin_local_fixture(&mut port,newer);
+        tx.send(Inspection { signed:Err(Lookup::NoOsAdapter), installed_os:None,
+            steam_channel:None }).ok().unwrap();
+        port.refresh(newer+Duration::from_millis(1));
+        assert!(port.installed_os(newer+Duration::from_millis(1)).is_none());
+    }
+
+    #[test]
+    fn w52_installed_and_steam_passive_facts_survive_targeted_signed_rechecks_but_not_wake() {
+        let now=Instant::now();
+        let mut port=NativePort::default();
+        let os=Target::Os.index();
+        let client=Target::Client.index();
+        port.sources[os].installed_os=Some(Observation{seen:now,value:os_fixture("44.fixture")});
+        let steam_generation=port.sources[client].steam.begin(now);
+        port.sources[client].steam.finish(steam_generation,now,now,Some(SteamClientChannel::Stable));
+        let later=now+Duration::from_millis(50);
+        port.reprobe(Target::Os,later);
+        assert_eq!(port.installed_os(later).unwrap().version,"44.fixture");
+        assert_eq!(port.steam_client_channel(later),Some(SteamClientChannel::Stable));
+        port.reprobe(Target::Client,later);
+        assert_eq!(port.installed_os(later).unwrap().version,"44.fixture");
+        assert_eq!(port.steam_client_channel(later),Some(SteamClientChannel::Stable));
+        let tx=begin_local_fixture(&mut port,later);
+        let wake=later+Duration::from_millis(1);
+        port.retire_installed_os(wake);
+        assert!(port.installed_os(wake).is_none());
+        assert_eq!(port.steam_client_channel(wake),Some(SteamClientChannel::Stable));
+        tx.send(Inspection { signed:Err(Lookup::NoOsAdapter),
+            installed_os:Some(os_fixture("pre-wake")), steam_channel:None }).ok().unwrap();
+        port.refresh(wake+Duration::from_millis(1));
+        assert!(port.installed_os(wake+Duration::from_millis(1)).is_none());
+        let tx=begin_local_fixture(&mut port,wake+Duration::from_millis(2));
+        tx.send(Inspection { signed:Err(Lookup::NoOsAdapter),
+            installed_os:Some(os_fixture("post-wake")), steam_channel:None }).ok().unwrap();
+        port.refresh(wake+Duration::from_millis(3));
+        assert_eq!(port.installed_os(wake+Duration::from_millis(3)).unwrap().version,"post-wake");
+        port.suspend();
+        assert!(port.installed_os(wake+Duration::from_millis(4)).is_none());
+        assert!(port.steam_client_channel(wake+Duration::from_millis(4)).is_none());
+    }
+
     #[test]
     fn installed_only_scan_never_binds_a_verified_contact() {
         let now = Instant::now();
@@ -649,6 +785,8 @@ mod lifecycle_tests {
         let mut port = NativePort::default();
         let target = Target::Os;
         port.sources[target.index()].scan = Some((now, rx));
+        let installed_generation = port.sources[target.index()].installed_generation;
+        port.sources[target.index()].installed_scan = Some(installed_generation);
         tx.send(Inspection {
             signed: Err(Lookup::NoOsAdapter),
             installed_os: Some(InstalledOs { version: "44".into(), image: None }),
