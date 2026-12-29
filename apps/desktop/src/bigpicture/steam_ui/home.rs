@@ -724,6 +724,68 @@ fn home_open_state_id(ui: &Ui) -> Id {
     Id::unique(("steam-home-open-state", ui.ctx().viewport_id()))
 }
 
+// Home uses launch epoch; the reader also requires the App event login
+// generation. Store only opaque identities and geometry, never feed data.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FriendReaderSession {
+    owner:SteamId, launch:u64, login:u64, language:&'static str,
+}
+
+#[derive(Clone, Copy)]
+struct FriendReaderOrigin {
+    session:FriendReaderSession, event:Id, object:Id,
+    visit:u64, frame:u64, gap:f32, child_seen:bool, arrived:bool,
+}
+
+fn friend_reader_session_key(ctx:&egui::Context)->Id {
+    Id::unique(("steam-home-friend-reader-session",ctx.viewport_id()))
+}
+fn friend_reader_origin_key(ctx:&egui::Context)->Id {
+    Id::unique(("steam-home-friend-reader-origin",ctx.viewport_id()))
+}
+
+impl FriendReaderOrigin {
+    fn child_matches(&self,owner:SteamId,launch:u64,login:u64,language:&str,event:Id,object:Id,visit:u64)->bool {
+        self.session.owner==owner && self.session.launch==launch && self.session.login==login
+            && self.session.language==language && self.event==event && self.object==object
+            && self.visit.wrapping_add(1)==visit
+    }
+    fn returning(&self,session:Option<FriendReaderSession>,scope:HomeOpenScope)->bool {
+        self.child_seen && session==Some(self.session) && scope.tab==HomeTab::Friends
+            && scope.account==Some((self.session.owner,self.session.launch))
+            && self.visit.wrapping_add(2)==scope.visit
+    }
+    fn unique_object(&self,rows:&[HomeFriendActivityRow])->bool {
+        let mut rows=rows.iter().filter(|row|row.focus_id==self.event);
+        let Some(row)=rows.next() else{return false};
+        if rows.next().is_some(){return false;}
+        let mut objects=row.objects.iter().filter(|object|object.focus_id==self.object);
+        objects.next().is_some_and(|object|object.target==HomeActivityTarget::Post) && objects.next().is_none()
+    }
+    fn offset(&self,rect:Rect,clip:Rect,old:f32)->Option<f32> {
+        if !self.gap.is_finite() || !old.is_finite() || !rect.is_finite() || !rect.is_positive()
+            || !clip.is_finite() || !clip.is_positive() {return None;}
+        let gap=self.gap.clamp(0.0,(clip.height()-rect.height()).max(0.0));
+        let target=old+rect.top()-clip.top()-gap;
+        target.is_finite().then_some(target.max(0.0))
+    }
+}
+
+// Only the actual scoped friend reader may seal or revoke its exact
+// return witness. A Home intent that failed to open cannot do so.
+pub(in crate::bigpicture) fn observe_friend_reader(
+    ctx:&egui::Context,owner:SteamId,launch:u64,login:u64,language:&str,
+    event:Id,object:Id,visit:u64,valid:bool,
+) {
+    let id=friend_reader_origin_key(ctx);
+    ctx.data_mut(|d| {
+        let Some(mut origin)=d.get_temp::<FriendReaderOrigin>(id) else{return;};
+        if !origin.child_matches(owner,launch,login,language,event,object,visit){return;}
+        if valid {origin.child_seen=true;d.insert_temp(id,origin);}
+        else {d.remove::<FriendReaderOrigin>(id);}
+    });
+}
+
 #[allow(clippy::too_many_arguments)]
 fn begin_home_open_frame(
     bp: &BigPicture, ui: &Ui, view: Rect, tab: HomeTab, account: Option<(SteamId, u64)>,
@@ -737,9 +799,23 @@ fn begin_home_open_frame(
         && primitives::rect_is_finite(view) && view.is_positive();
     let manual = alternate_input || ui.input(|i| i.smooth_scroll_delta != egui::Vec2::ZERO);
     let state_id = home_open_state_id(ui);
+    let session_id=friend_reader_session_key(ui.ctx());
+    let origin_id=friend_reader_origin_key(ui.ctx());
+    let real_pass=ui.ctx().current_pass_index()==0&&!ui.ctx().will_discard();
     ui.ctx().data_mut(|data| {
         data.get_temp_mut_or_default::<HomeOpenState>(state_id)
             .begin(scope, frame, active, manual, fresh_confirm);
+        if real_pass && let Some(mut origin)=data.get_temp::<FriendReaderOrigin>(origin_id) {
+            let current=data.get_temp::<FriendReaderSession>(session_id);
+            let opening=origin.frame==frame && origin.visit==scope.visit
+                && current==Some(origin.session) && scope.tab==HomeTab::Friends;
+            if origin.returning(current,scope) && (origin.arrived || bp.focus.current==Some(origin.object)) {
+                origin.arrived=true;
+                data.insert_temp(origin_id,origin);
+            } else if !opening {
+                data.remove::<FriendReaderOrigin>(origin_id);
+            }
+        }
     });
 }
 
@@ -1563,6 +1639,19 @@ pub(crate) fn draw(
     // The host already separates a fresh physical A/keyboard edge from
     // synthesized footer clicks, held Enter, and combined navigation input.
     let fresh_confirm = bp.recording_fresh_a;
+    // The real authenticated draw supplies both generations, independently
+    // of the feed model or any remembered row.
+    let friend_session_id=friend_reader_session_key(ui.ctx());
+    let friend_session=(!f.app.demo && !f.app.exiting && f.app.state.online()
+        && model.active_tab==HomeTab::Friends
+        && model.friend_owner==Some(f.app.state.steam_id)
+        && f.app.state.steam_id!=0 && f.app.state.launch_epoch!=0 && f.app.qam_identity_epochs().0!=0)
+        .then(||FriendReaderSession {owner:f.app.state.steam_id,launch:f.app.state.launch_epoch,
+            login:f.app.qam_identity_epochs().0,language:i18n::language().steam_name()});
+    ui.ctx().data_mut(|d| {
+        if let Some(session)=friend_session {d.insert_temp(friend_session_id,session);}
+        else {d.remove::<FriendReaderSession>(friend_session_id);}
+    });
     let result = draw_inner_with_open_scope(
         bp,
         ui,
@@ -4729,6 +4818,53 @@ fn draw_home_friend_activity(
     bp: &mut BigPicture, ui: &Ui, left: f32, top: f32, width: f32, clip: Rect,
     activity: &HomeFriendActivity, owner: Option<SteamId>, s: f32, hit_clip: Rect,
 ) -> (f32, Option<HomeAction>) {
+    // Preserve the exact reader origin while a live feed briefly loads.
+    // Retire on manual navigation, revoked scope or a missing/ambiguous row.
+    let session_id=friend_reader_session_key(ui.ctx());
+    let origin_id=friend_reader_origin_key(ui.ctx());
+    let home_id=home_open_state_id(ui);
+    let (session,scope,active,manual,fresh,origin)=ui.ctx().data(|d| {
+        let state=d.get_temp::<HomeOpenState>(home_id);
+        (d.get_temp::<FriendReaderSession>(session_id),state.as_ref().and_then(|s|s.scope),
+            state.as_ref().is_some_and(|s|s.active),state.as_ref().is_some_and(|s|s.manual),
+            state.as_ref().is_some_and(|s|s.fresh_confirm),d.get_temp::<FriendReaderOrigin>(origin_id))
+    });
+    let pass=ui.ctx().current_pass_index()==0&&!ui.ctx().will_discard();
+    let mut restore=None;
+    if pass && active && let Some(origin)=origin
+        && origin.arrived && scope.is_some_and(|scope|origin.returning(session,scope))
+    {
+        let (pressed,held_or_release)=ui.input(|i|(i.pointer.primary_pressed(),
+            i.pointer.primary_down()||i.pointer.primary_released()));
+        let abandon=manual||bp.focus.last_dir.is_some()||pressed
+            ||(fresh&&bp.focus.current!=Some(origin.object));
+        if abandon || owner!=Some(origin.session.owner) {
+            ui.ctx().data_mut(|d|d.remove::<FriendReaderOrigin>(origin_id));
+        } else if !held_or_release {
+            match activity {
+                HomeFriendActivity::Ready(rows)=>{
+                    ui.ctx().data_mut(|d|d.remove::<FriendReaderOrigin>(origin_id));
+                    if origin.unique_object(rows) && HomeActivityTarget::Post.openable() {
+                        restore=Some(origin);
+                        bp.focus.take_press();
+                        bp.focus.current=Some(origin.object);
+                        bp.focus.by_pointer=false;
+                        bp.focus.moved=false;
+                        bp.preferred=Some(origin.object);
+                        // The following same-pass reposition cannot accept
+                        // a stale release/A; require the next settled paint.
+                        ui.ctx().data_mut(|d|{
+                            let state=d.get_temp_mut_or_default::<HomeOpenState>(home_id);
+                            state.manual=true;
+                            state.pointer=None;
+                        });
+                    }
+                }
+                HomeFriendActivity::Loading=>{}
+                _=>{ui.ctx().data_mut(|d|d.remove::<FriendReaderOrigin>(origin_id));}
+            }
+        }
+    }
     if matches!(activity, HomeFriendActivity::Inactive) {
         return (0.0, None);
     }
@@ -4826,8 +4962,32 @@ fn draw_home_friend_activity(
                     HomeOpenTarget::ActivityObject(owner, row.focus_id, object.focus_id),
                     rect, hit_clip, false, false, false, false);
                 focused = checked.hit.focused;
+                if let Some(origin)=restore.filter(|origin|origin.event==row.focus_id&&origin.object==object.focus_id) {
+                    let viewport=hit_clip.intersect(ui.clip_rect());
+                    let old=bp.scroller("page").pos;
+                    if let Some(target)=origin.offset(rect,viewport,old) {
+                        let scroll=bp.scroller("page");
+                        scroll.pos=target;
+                        scroll.target=target;
+                        bp.focus.moved=false;
+                        ui.ctx().request_repaint();
+                    }
+                }
                 if checked.open && action.is_none() {
                     bp.focus.current = Some(object.focus_id);
+                    if object.target==HomeActivityTarget::Post && pass
+                        && let (Some(session),Some(scope))=(session,scope)
+                        && owner==Some(session.owner) && scope.account==Some((session.owner,session.launch))
+                        && scope.tab==HomeTab::Friends && scope.visit==bp.page_focus_epoch
+                    {
+                        let viewport=hit_clip.intersect(ui.clip_rect());
+                        let gap=rect.top()-viewport.top();
+                        if rect.is_finite()&&rect.is_positive()&&viewport.is_finite()&&viewport.is_positive()&&gap.is_finite() {
+                            let origin=FriendReaderOrigin {session,event:row.focus_id,object:object.focus_id,
+                                visit:scope.visit,frame:ui.ctx().cumulative_frame_nr(),gap,child_seen:false,arrived:false};
+                            ui.ctx().data_mut(|d|d.insert_temp(origin_id,origin));
+                        }
+                    }
                     action = Some(HomeAction::OpenActivityObject(owner, row.focus_id, object.focus_id));
                 }
                 if let Some(response) = checked.hit.response {
@@ -5743,6 +5903,46 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn w52_friend_reader_back_reuses_only_the_verified_origin_after_reorder() {
+        let session=FriendReaderSession {owner:7,launch:3,login:4,language:"english"};
+        let event=Id::new("friend-event");
+        let object=event.with("selected-post");
+        let viewport=Rect::from_min_size(pos2(0.0,100.0),vec2(640.0,360.0));
+        let mut origin=FriendReaderOrigin {session,event,object,visit:20,frame:8,gap:82.0,child_seen:false,arrived:false};
+        let scope=HomeOpenScope {visit:22,account:Some((7,3)),tab:HomeTab::Friends,
+            view:viewport,scale:1.5,dpr:1.0};
+        assert!(!origin.returning(Some(session),scope));
+        assert!(origin.child_matches(7,3,4,"english",event,object,21));
+        assert!(!origin.child_matches(7,3,4,"english",event,object.with("else"),21));
+        assert!(!origin.child_matches(7,3,4,"english",event,object,22));
+        let ctx=egui::Context::default();
+        let id=friend_reader_origin_key(&ctx);
+        ctx.data_mut(|d|d.insert_temp(id,origin));
+        observe_friend_reader(&ctx,7,3,4,"english",event,object.with("else"),21,true);
+        assert!(!ctx.data(|d|d.get_temp::<FriendReaderOrigin>(id)).unwrap().child_seen);
+        observe_friend_reader(&ctx,7,3,4,"english",event,object,21,true);
+        origin=ctx.data(|d|d.get_temp::<FriendReaderOrigin>(id)).unwrap();
+        assert!(origin.returning(Some(session),scope));
+        let row=|event,object,target|HomeFriendActivityRow {focus_id:event,author:19,
+            date:String::new(),name:String::new(),title:String::new(),body:String::new(),action:String::new(),
+            comments:None,likes:None,objects:vec![HomeActivityObject{focus_id:object,label:String::new(),target}]};
+        let selected=row(event,object,HomeActivityTarget::Post);
+        let other=row(event.with("other"),object.with("other"),HomeActivityTarget::Post);
+        assert!(origin.unique_object(&[other.clone(),selected.clone()]));
+        assert!(origin.unique_object(&[selected.clone(),other.clone()]));
+        assert!(!origin.unique_object(&[other]));
+        assert!(!origin.unique_object(&[selected.clone(),selected]));
+        assert!(!origin.unique_object(&[row(event,object,HomeActivityTarget::Game(42))]));
+        let rect=Rect::from_min_size(pos2(18.0,332.0),vec2(620.0,38.0));
+        assert_eq!(origin.offset(rect,viewport,200.0),Some(350.0));
+        assert!(!origin.returning(Some(FriendReaderSession{login:5,..session}),scope));
+        assert!(!origin.returning(Some(session),HomeOpenScope{visit:23,..scope}));
+        assert!(!origin.returning(Some(session),HomeOpenScope{tab:HomeTab::WhatsNew,..scope}));
+        observe_friend_reader(&ctx,7,3,4,"english",event,object,21,false);
+        assert!(ctx.data(|d|d.get_temp::<FriendReaderOrigin>(id)).is_none());
     }
 
     #[test]

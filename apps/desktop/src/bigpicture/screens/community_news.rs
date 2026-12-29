@@ -101,6 +101,10 @@ struct NewsSession {
     post_anchor: Option<(SteamId, AppId, u64, Option<u64>)>,
     pending_return_focus: Option<(SteamId, u64, Id)>,
     post_return: Option<(SteamId, AppId, u64, u64, Option<u64>)>,
+    // Last explicitly opened headline, measured in the real viewport.
+    // Keep no article text or ordinal; the surrounding session binds login,
+    // book generation and language. Store float bits for exact Eq semantics.
+    post_position: Option<(SteamId, AppId, u64, u32)>,
     list_visit: Option<(SteamId,AppId,u64)>,
     auto_started: Option<(SteamId, AppId, u64)>,
 }
@@ -147,6 +151,7 @@ impl NewsSession {
         self.list_visit=key;
         if abandon || self.post_return.is_some_and(|(o,a,v,..)| (o,a,v)!=(owner,app,visit)) {
             self.post_return=None;
+            self.post_position=None;
         }
         if entered && !abandon && self.post_return.is_none()
             && let Some((o,a,gid,neighbor))=self.post_anchor
@@ -154,11 +159,27 @@ impl NewsSession {
         {
             self.post_return=Some((owner,app,visit,gid,neighbor));
         }
+        if entered && self.post_return.is_none() {
+            self.post_position=None;
+        }
+    }
+
+    fn remember_post_position(&mut self, owner:SteamId, app:AppId, gid:u64, gap:f32) {
+        self.post_position = gap.is_finite().then_some((owner,app,gid,gap.to_bits()));
+    }
+
+    fn take_return_position(&mut self, owner:SteamId, app:AppId, target:Id) -> Option<f32> {
+        let (o,a,gid,gap)=self.post_position.take()?;
+        ((o,a)==(owner,app) && target==post_row_id(owner,app,gid)).then(||f32::from_bits(gap))
     }
 
     fn resolve_return(&mut self, owner: SteamId, app: AppId, visit:u64, gids:&[u64]) -> Option<Id> {
         let (o,a,v,gid,neighbor)=self.post_return?;
-        if (o,a,v)!=(owner,app,visit) {self.post_return=None;return None;}
+        if (o,a,v)!=(owner,app,visit) {
+            self.post_return=None;
+            self.post_position=None;
+            return None;
+        }
         let target=resolve_post_focus(owner, app, gids, Some((o,a,gid,neighbor)))?;
         self.post_return=None;
         Some(target)
@@ -309,6 +330,20 @@ fn news_row_fully_visible(row: Rect, clip: Rect) -> bool {
     row.is_finite() && row.is_positive() && clip.is_finite() && clip.contains_rect(row)
 }
 
+// Keep the same live card at its old position inside the viewport, even
+// when refreshed row heights/order moved its content coordinate. Clamp the
+// visible gap for a changed viewport/row height; ordinary page bounds still
+// clamp the returned scroll after the real content height is known.
+fn return_scroll(gap:f32, row:Rect, view:Rect, old_scroll:f32)->Option<f32> {
+    if !gap.is_finite() || !row.is_finite() || !row.is_positive()
+        || !view.is_finite() || !view.is_positive() || !old_scroll.is_finite() {
+        return None;
+    }
+    let relative=gap.clamp(0.0,(view.height()-row.height()).max(0.0));
+    let target=old_scroll+row.top()-view.top()-relative;
+    target.is_finite().then_some(target.max(0.0))
+}
+
 fn request(f: &mut Frame, owner: SteamId, app: AppId, retry: bool) -> bool {
     match super::broadcasts::with_home(f, |home, ctx| home.pad_news(ctx, owner, app, retry)) {
         Some(accepted) => accepted,
@@ -407,6 +442,16 @@ fn body(blocks: &[Block], links: &[String], reveal: bool) -> (String, bool) {
 }
 
 fn items(list: &[News]) -> impl Iterator<Item = (u64, &News)> {
+    items_preferring(list,None)
+}
+
+fn items_preferring(list:&[News],preferred:Option<u64>)->impl Iterator<Item=(u64,&News)> {
+    // Reposts sharing title/time already collapse into one row. While the
+    // exact selected GID still exists, retain that representative rather
+    // than letting an earlier alias steal the return after feed reordering.
+    let preferred=preferred.and_then(|gid|list.iter().find(|post|gid!=0&&post.id.parse::<u64>().ok()==Some(gid))
+        .map(|post|(gid,post.title.trim(),post.time)))
+        .filter(|(_,title,time)|!title.is_empty()&&*time!=0);
     let mut seen = std::collections::HashSet::new();
     // Steam republishes one announcement under several feeds with distinct
     // gids; show it once when title and timestamp both match.
@@ -417,6 +462,9 @@ fn items(list: &[News]) -> impl Iterator<Item = (u64, &News)> {
             return None;
         }
         let title = news.title.trim();
+        if preferred.is_some_and(|(selected,key,time)|gid!=selected&&title==key&&news.time==time) {
+            return None;
+        }
         if !title.is_empty() && news.time != 0 && !same.insert((title.to_owned(), news.time)) {
             return None;
         }
@@ -425,10 +473,13 @@ fn items(list: &[News]) -> impl Iterator<Item = (u64, &News)> {
 }
 
 fn headline_rows(read: &client::hub::NewsRead) -> Vec<(u64, &News)> {
+    headline_rows_preferring(read,None)
+}
+fn headline_rows_preferring(read:&client::hub::NewsRead,preferred:Option<u64>)->Vec<(u64,&News)> {
     // A scoped refresh leaves its preceding answer in the same read book.
     // Keep real rows (and their focus/scroll range) until the book replaces them.
     match read.result.as_deref() {
-        Some(Ok(rows)) if !read.region => items(rows).collect(),
+        Some(Ok(rows)) if !read.region => items_preferring(rows,preferred).collect(),
         _ => Vec::new(),
     }
 }
@@ -501,11 +552,12 @@ pub(super) fn reader_pointer_edges(ctx:&egui::Context)->(Option<Pos2>,bool,bool)
 #[derive(Clone)]
 struct FlowBlock {
     id:Id,start:f32,end:f32,galley:Option<Arc<egui::Galley>>,
+    image:bool,
 }
 
 impl FlowBlock {
     fn same_reading_anchor(&self, other: &Self) -> bool {
-        self.id == other.id
+        self.id == other.id && self.image == other.image
             && match (&self.galley, &other.galley) {
                 (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a.job.text == b.job.text,
                 (None, None) => true,
@@ -523,12 +575,18 @@ impl ArticleFlow {
     pub(super) fn text(&mut self,id:Id,start:f32,galley:Arc<egui::Galley>){
         let end=start+galley.size().y;
         if start.is_finite() && end>start && self.blocks.len()<1024 {
-            self.blocks.push(FlowBlock{id,start,end,galley:Some(galley)});
+            self.blocks.push(FlowBlock{id,start,end,galley:Some(galley),image:false});
         }
     }
     pub(super) fn extent(&mut self,id:Id,start:f32,end:f32){
+        self.extent_kind(id,start,end,false);
+    }
+    pub(super) fn image_extent(&mut self,id:Id,start:f32,end:f32){
+        self.extent_kind(id,start,end,true);
+    }
+    fn extent_kind(&mut self,id:Id,start:f32,end:f32,image:bool){
         if start.is_finite() && end.is_finite() && end>start && self.blocks.len()<1024 {
-            self.blocks.push(FlowBlock{id,start,end,galley:None});
+            self.blocks.push(FlowBlock{id,start,end,galley:None,image});
         }
     }
     pub(super) fn delta(&self,old:&Self,scroll:f32)->Option<f32> {
@@ -554,7 +612,7 @@ impl ArticleFlow {
             let target = new_pair[0].end + fraction * gap;
             return target.is_finite().then_some(target - scroll);
         };
-        let to=self.blocks.iter().find(|b|b.id==from.id)?;
+        let to=self.blocks.iter().find(|b|b.id==from.id && b.image==from.image)?;
         let offset=scroll-from.start;
         let target=match (&from.galley,&to.galley) {
             (Some(a),Some(b)) if Arc::ptr_eq(a, b) => to.start + offset,
@@ -576,6 +634,18 @@ impl ArticleFlow {
                     at=end;contains
                 }).or_else(||b.rows.last())?;
                 to.start+row.min_y()+ratio*row.rect().height()
+            }
+            // Image content is resized within its own exact identity. Keep
+            // the fraction of the visible image, not old pixels which may
+            // clamp to the exclusive end and adopt the next block on repaint.
+            (None,None) if from.image=>{
+                let ratio=(offset/(from.end-from.start)).clamp(0.0,1.0);
+                // MSRV 1.85: the predecessor of a finite end keeps this
+                // anchor inside the half-open range even after float rounding.
+                let last=if to.end>0.0 {f32::from_bits(to.end.to_bits()-1)}
+                    else if to.end==0.0 {-f32::from_bits(1)}
+                    else {f32::from_bits(to.end.to_bits()+1)};
+                (to.start+ratio*(to.end-to.start)).min(last).max(to.start)
             }
             (None,None)=>to.start+offset.clamp(0.0,to.end-to.start),
             _=>return None,
@@ -859,7 +929,7 @@ fn feed_gallery(
         ui.ctx().request_repaint();
     }
     flow.extent(scope.with("gallery-controls"), y - top, next_y - top);
-    flow.extent(photo, next_y - top, rect.bottom() - top);
+    flow.image_extent(photo, next_y - top, rect.bottom() - top);
     feed_read_stop(bp, ui, photo, rect);
     (photo, rect.bottom() + 16.0 * s)
 }
@@ -882,6 +952,7 @@ fn feed_page(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,top:f32,owner:SteamId,ev
         // A deleted row may not be replaced by a neighboring ordinal.
         bp.focus.take_press();
         if active {
+            super::super::steam_ui::home::observe_friend_reader(ui.ctx(),owner,launch,login,language,event,origin,bp.page_focus_epoch,false);
             bp.back(f.now);
             bp.focus.current=None;
             bp.preferred=None;
@@ -910,12 +981,16 @@ fn feed_page(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,top:f32,owner:SteamId,ev
         // later repaint. Return only to the currently verified original card.
         bp.focus.take_press();
         if active {
+            super::super::steam_ui::home::observe_friend_reader(ui.ctx(),owner,launch,login,language,event,origin,bp.page_focus_epoch,false);
             bp.back(f.now);
             bp.focus.pause_frame();
             ui.ctx().request_repaint();
         }
         return paint::wrapped(&painter, pos2(left, y), t!("Image unavailable"),
             w::font(22.0 * s), f.t.text_dim, width, usize::MAX).bottom() - top;
+    }
+    if active {
+        super::super::steam_ui::home::observe_friend_reader(ui.ctx(),owner,launch,login,language,event,origin,bp.page_focus_epoch,true);
     }
     let attachment_first = images.iter().any(|image| image.0 == origin);
     if attachment_first && let Some(state) = gallery.as_mut() {
@@ -1293,18 +1368,20 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
     let prior=ui.ctx().data(|d|d.get_temp::<ReaderRowsPaint>(rows_key));
     let mut painted=ReaderRowsPaint::new(row_scope,ui.ctx().cumulative_frame_nr());
     let (pointer_down,held,release)=reader_pointer_edges(ui.ctx());
-    let abandon=active && (bp.focus.last_dir.is_some() || pointer_down.is_some());
+    let abandon=active && (bp.focus.last_dir.is_some() || pointer_down.is_some()
+        || f.stick_scroll != 0.0 || ui.input(|i| i.smooth_scroll_delta != egui::Vec2::ZERO));
     if let View::Headlines(app)=&view {
         session.retain_post_return(owner,*app,visit,bp.focus.current,abandon);
     } else {
         session.post_return=None;
+        session.post_position=None;
         session.list_visit=None;
     }
     let mut next: Option<(View, Option<AppId>, Option<u64>)> = None;
     let mut fetch = None;
     let mut go_back_for: Option<AppId> = None;
     let mut focused_post: Option<(AppId, u64, Option<u64>)> = None;
-    let mut row = |bp: &mut BigPicture, id, title: &str, value: &str, reveal_now: bool| {
+    let mut row = |bp: &mut BigPicture, id, title: &str, value: &str, reveal_now: bool, return_gap:Option<f32>| {
         if y == first && bp.preferred.is_none() {
             bp.preferred = Some(id);
         }
@@ -1359,8 +1436,25 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
         };
         // Back normally restores the exact scroll offset. If a feed refresh
         // moved this item outside the viewport, reveal it once on return.
-        let visible = news_row_fully_visible(rect, f.view.intersect(ui.clip_rect()));
-        if hit.focused && (reveal_now || (active && hit.activated)) && !visible {
+        let view=f.view.intersect(ui.clip_rect());
+        let visible = news_row_fully_visible(rect, view);
+        let restored=active && hit.focused && return_gap.is_some_and(|gap| {
+            let old_scroll=bp.scroller("page").pos;
+            let Some(target)=return_scroll(gap,rect,view,old_scroll) else {return false};
+            // This pass's rect was computed with the old position. Quarantine
+            // its activation and generic focus reveal; the next real layout
+            // uses our corrected position, not a guessed neighboring card.
+            bp.focus.take_press();
+            bp.focus.moved=false;
+            let scroll=bp.scroller("page");
+            if scroll.pos != target || scroll.target != target {
+                scroll.pos=target;
+                scroll.target=target;
+                ui.ctx().request_repaint();
+            }
+            true
+        });
+        if !restored && hit.focused && (reveal_now || (active && hit.activated)) && !visible {
             bp.scroller("page").reveal(y - top, y - top + rect.height(), height, 12.0 * s);
             ui.ctx().request_repaint();
         }
@@ -1370,14 +1464,14 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
             painted.record(prior.as_ref(),id,rect,pointer_down,held,release)
         } else {(false,false)};
         let pointer_hit=hit.response.as_ref().is_some_and(|r|r.clicked());
-        let accepted=hit.activated && stable && !bp.focus.moved && bp.focus.last_dir.is_none()
+        let accepted=!restored && hit.activated && stable && !bp.focus.moved && bp.focus.last_dir.is_none()
             && (!pointer_hit || pointer);
-        if active && hit.activated && !shown {
+        if !restored && active && hit.activated && !shown {
             bp.scroller("page").reveal(y-top,y-top+rect.height(),height,12.0*s);
             ui.ctx().request_repaint();
         }
         y += row_h + (10.0 * s).max(6.0);
-        (hit.focused, accepted && active && visible)
+        (hit.focused, accepted && active && visible, rect.top()-view.top())
     };
     match (view, headline_read) {
         (View::Games(games), _) => {
@@ -1401,7 +1495,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
                 }
             }
             for (app, game) in games.iter() {
-                let (_, activated) = row(bp, game_row_id(owner, *app), game, &format!("#{app}"), reveal_return);
+                let (_, activated, _) = row(bp, game_row_id(owner, *app), game, &format!("#{app}"), reveal_return,None);
                 if activated {
                     next = Some((View::Headlines(*app), Some(*app), None));
                     break;
@@ -1421,12 +1515,16 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
                 ui.ctx().request_repaint_after(delay.min(std::time::Duration::from_secs(60)));
             }
             let cached = read.result.as_deref();
-            let posts = headline_rows(&read);
+            let preferred=session.post_return.filter(|(o,a,v,..)|(*o,*a,*v)==(owner,app,visit))
+                .map(|(_,_,_,gid,_)|gid).or_else(||session.post_anchor
+                    .filter(|(o,a,gid,_)|(*o,*a)==(owner,app)&&bp.focus.current==Some(post_row_id(owner,app,*gid)))
+                    .map(|(_,_,gid,_)|gid));
+            let posts = headline_rows_preferring(&read,preferred);
             let has_valid = !posts.is_empty();
             if !has_valid && wait.is_some() {
                 let loading_id = Id::unique(("pending-news", owner, app));
                 bp.preferred = Some(loading_id);
-                row(bp, loading_id, t!("Loading…"), "", false);
+                row(bp, loading_id, t!("Loading…"), "", false,None);
             } else {
                 if has_valid {
                     let gids: Vec<u64> = posts.iter().map(|&(gid, _)| gid).collect();
@@ -1435,7 +1533,10 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
                             && bp.focus.current == Some(post_row_id(owner, app, gid))
                             && !gids.contains(&gid)
                     });
-                    let returning=session.resolve_return(owner,app,visit,&gids);
+                    // A covered/sizing pass cannot consume the remembered
+                    // return before the exact row is actually registered.
+                    let returning=active.then(||session.resolve_return(owner,app,visit,&gids)).flatten();
+                    let return_gap=returning.and_then(|target|session.take_return_position(owner,app,target));
                     if let Some(target)=returning.or_else(||{
                         (reveal_return || focused_vanished)
                             .then(||resolve_post_focus(owner,app,&gids,session.post_anchor)).flatten()
@@ -1447,13 +1548,16 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
                         let title_preview = sanitize_title(&article_title(&post.title));
                         let title = if title_preview.is_empty() { t!("News") } else { &title_preview };
                         let date = if post.time == 0 { String::new() } else { ui::date(post.time) };
-                        let (focused, activated) =
-                            row(bp, post_row_id(owner, app, gid), title, &date, reveal_return);
+                        let row_id=post_row_id(owner,app,gid);
+                        let gap=if returning==Some(row_id){return_gap}else{None};
+                        let (focused, activated, viewport_gap) =
+                            row(bp, row_id, title, &date, reveal_return,gap);
                         if focused {
                             focused_post = Some((app, gid, adjacent_gid(&gids, gid)));
                         }
                         if activated && !(online && f.y) {
                             focused_post = Some((app, gid, adjacent_gid(&gids, gid)));
+                            session.remember_post_position(owner,app,gid,viewport_gap);
                             next = Some((View::article(app, gid, post, login, news_scope, language), Some(app), Some(gid)));
                             break;
                         }
@@ -1565,6 +1669,17 @@ mod tests {
         assert_eq!(items(&list).map(|(id, _)| id).collect::<Vec<_>>(), [7, 8]);
         list.swap(0, 2);
         assert_eq!(items(&list).map(|(id, _)| id).collect::<Vec<_>>(), [8, 7]);
+    }
+
+    #[test]
+    fn w52_news_repost_alias_cannot_replace_the_actual_return_gid() {
+        let post=|gid:u64|News{id:gid.to_string(),title:"Synthetic repost".into(),time:12,..Default::default()};
+        let list=[post(32),post(31),News{id:"34".into(),..Default::default()}];
+        assert_eq!(items(&list).map(|(gid,_)|gid).collect::<Vec<_>>(),[32,34]);
+        assert_eq!(items_preferring(&list,Some(31)).map(|(gid,_)|gid).collect::<Vec<_>>(),[31,34]);
+        let changed=[post(31),post(32),News{id:"34".into(),..Default::default()}];
+        assert_eq!(items_preferring(&changed,Some(31)).map(|(gid,_)|gid).collect::<Vec<_>>(),[31,34]);
+        assert_eq!(items_preferring(&list[..1],Some(31)).map(|(gid,_)|gid).collect::<Vec<_>>(),[32]);
     }
 
     #[test]
@@ -1683,6 +1798,39 @@ mod tests {
     }
 
     #[test]
+    fn w52_news_return_keeps_exact_opened_card_viewport_offset_after_reorder() {
+        let (owner,app,gid)=(7,570,31);
+        let anchor=post_row_id(owner,app,gid);
+        let mut session=NewsSession::default();
+        session.post_anchor=Some((owner,app,gid,Some(32)));
+        session.remember_post_position(owner,app,gid,82.0);
+        session.retain_post_return(owner,app,11,Some(anchor),false);
+        assert_eq!(session.resolve_return(owner,app,11,&[]),None);
+        let target=session.resolve_return(owner,app,11,&[32,34,31]).unwrap();
+        assert_eq!(target,anchor);
+        let gap=session.take_return_position(owner,app,target).unwrap();
+        let view=Rect::from_min_size(pos2(0.0,100.0),vec2(600.0,360.0));
+        // Old scroll pos=200. The same card has moved 150px down and
+        // remains partly visible. Preserve its exact original 82px gap.
+        let row=Rect::from_min_size(pos2(10.0,332.0),vec2(580.0,62.0));
+        assert_eq!(return_scroll(gap,row,view,200.0),Some(350.0));
+        assert_eq!(session.take_return_position(owner,app,target),None);
+        // A bigger text size leaves less available room; clamp the gap.
+        let large=Rect::from_min_size(row.min,vec2(580.0,320.0));
+        assert_eq!(return_scroll(gap,large,view,200.0),Some(392.0));
+        assert_eq!(return_scroll(f32::NAN,row,view,200.0),None);
+        session.remember_post_position(owner,app,gid,82.0);
+        session.retain_post_return(owner,app,12,Some(anchor),false);
+        let replacement=session.resolve_return(owner,app,12,&[32,34]).unwrap();
+        assert_ne!(replacement,anchor);
+        assert_eq!(session.take_return_position(owner,app,replacement),None);
+        session.remember_post_position(owner,app,gid,82.0);
+        session.retain_post_return(owner,app,13,Some(anchor),false);
+        session.retain_post_return(owner,app,13,Some(anchor),true);
+        assert!(session.post_position.is_none());
+    }
+
+    #[test]
     fn w47_reader_rows_require_consecutive_same_visit_full_shape_and_contact() {
         let scope = Id::new("news");
         let id = Id::new("row");
@@ -1771,6 +1919,31 @@ mod tests {
         let mut other_visit = resized.clone();
         other_visit.scope = scope.with("another-visit");
         assert_eq!(other_visit.delta(&old, 120.0), None);
+    }
+
+    #[test]
+    fn w52_news_reflow_keeps_the_same_fraction_inside_a_resized_image() {
+        let scope=Id::new("reader-image");
+        let image=scope.with("same-image");
+        let paragraph=scope.with("paragraph");
+        let mut old=ArticleFlow::new(scope,1);
+        old.image_extent(image,100.0,500.0);
+        old.extent(paragraph,520.0,700.0);
+        let mut shrunk=ArticleFlow::new(scope,2);
+        shrunk.image_extent(image,150.0,250.0);
+        shrunk.extent(paragraph,270.0,450.0);
+        assert_eq!(shrunk.delta(&old,400.0),Some(-175.0)); // 75% to 75%
+        assert_eq!(shrunk.reflow_scroll(&old,400.0,560.0),Some((225.0,310.0)));
+        assert!(400.0+shrunk.delta(&old,400.0).unwrap()<250.0);
+        let mut replaced=ArticleFlow::new(scope,2);
+        replaced.image_extent(scope.with("other-image"),150.0,250.0);
+        assert_eq!(replaced.delta(&old,400.0),None);
+        let mut wrong_kind=ArticleFlow::new(scope,2);
+        wrong_kind.extent(image,150.0,250.0);
+        assert_eq!(wrong_kind.delta(&old,400.0),None);
+        let mut decoded=old.clone();
+        decoded.frame=2;
+        assert_eq!(decoded.reflow_scroll(&old,400.0,560.0),None);
     }
 
     #[test]
