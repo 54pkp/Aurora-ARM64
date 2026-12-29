@@ -4616,48 +4616,105 @@ mod w195_gap4_settings {
 
     #[test]
     fn w40_game_cap_more_is_navigation_only_and_cancel_keeps_original_index() {
-        use crate::app::{DisplayResolutionPrefs,ResolutionPreset};
+        use crate::app::{DisplayResolutionPrefs, ResolutionPreset};
         use ResolutionPreset::*;
-        let ctx=egui::Context::default();
-        let screen=Rect::from_min_size(egui::Pos2::ZERO,vec2(1920.0,1080.0));
-        let row=Id::unique(("bp-set-row",DISPLAY,"disp-max-game-resolution"));
-        let mut sheet=ListedDropdown::default();
-        let drive=|sheet:&mut ListedDropdown,open,dir,confirm,current| {
-            let mut result=None;
-            let mut output=ctx.run_ui(egui::RawInput{focused:true,screen_rect:Some(screen),..std::default::Default::default()},|ui|{
-                let prefs=DisplayResolutionPrefs{game_max:current,..std::default::Default::default()};
-                let Row::Choice{label:title,value,step,..}=display::resolution_choice(prefs,true) else{panic!("real cap choice")};
-                let origin=ListedChoiceOrigin {section:DISPLAY,row,title,value,options:step.menu.clone().unwrap()};
-                sheet.route_row(&ctx,origin,step,open);
-                let input=SettingsDropdownFrame {dir,confirm,..std::default::Default::default()};
-                result=sheet.draw(ui,screen,1.8,&input,Some(1.0)).map(|(_,id,pick)|{
-                    assert_eq!(id,row);
-                    pick.map(|(_,index)|index) // never invoke production write in this fixture
-                });
+        let ctx = egui::Context::default();
+        // Every admitted edge follows a real presented frame; never spend it
+        // in a discarded egui layout pass.
+        ctx.options_mut(|opts| opts.max_passes = 1.try_into().unwrap());
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1920.0, 1080.0));
+        let row = Id::unique(("bp-set-row", DISPLAY, "disp-max-game-resolution"));
+        let mut bp = BigPicture::default();
+        bp.stack.push(Page::Settings);
+        bp.settings.section = DISPLAY;
+        let drive = |bp: &mut BigPicture, open, dir: Option<Dir>, confirm, current, back| {
+            let mut result = None;
+            let mut output = ctx.run_ui(egui::RawInput {
+                focused: true, screen_rect: Some(screen), ..std::default::Default::default()
+            }, |ui| {
+                let prefs = DisplayResolutionPrefs {
+                    game_max: current, ..std::default::Default::default()
+                };
+                let Row::Choice { label: title, value, step, .. } =
+                    display::resolution_choice(prefs, true) else { panic!("real cap choice") };
+                let origin = ListedChoiceOrigin {
+                    section: DISPLAY, row, title, value, options: step.menu.clone().unwrap()
+                };
+                bp.settings.listed_dropdown.route_row(&ctx, origin, step, open);
+                if back {
+                    // Use the same B owner as ROOT. A retained child A must
+                    // not apply a cap or reopen More in the replacement frame.
+                    assert!(dropdowns::consume_listed_back(bp));
+                }
+                let input = SettingsDropdownFrame {
+                    dir, confirm, raw_move: dir.is_some(), ..std::default::Default::default()
+                };
+                result = bp.settings.listed_dropdown.draw(ui, screen, 1.8, &input, Some(1.0))
+                    .map(|(section, id, pick)| {
+                        assert_eq!((section, id), (DISPLAY, row));
+                        pick.map(|(_, index)| index) // never invoke production write in this fixture
+                    });
             });
             output.textures_delta.clear();
             result
         };
-        assert_eq!(drive(&mut sheet,true,None,true,Default),None);
-        assert_eq!(drive(&mut sheet,false,None,false,Default),None);
-        // Primary seven rows, then More. This uses the actual sheet navigation.
-        for _ in 0..7 {assert_eq!(drive(&mut sheet,false,Some(Dir::Down),false,Default),None);}
-        assert_eq!(drive(&mut sheet,false,None,true,Default),None);
-        assert!(sheet.resolution_more && sheet.is_open());
-        assert_eq!(sheet.opened.as_ref().unwrap().0.options.entries.len(),10);
-        assert_eq!(sheet.opened.as_ref().unwrap().0.options.selected,Some(0));
-        assert_eq!(drive(&mut sheet,false,None,false,Default),None);
-        for _ in 0..7 {assert_eq!(drive(&mut sheet,false,Some(Dir::Down),false,Default),None);}
-        assert_eq!(drive(&mut sheet,false,None,true,Default),Some(Some(7))); // exact 1280x800 backing index
-        assert!(!sheet.is_open());
-        // An extra currently selected is immediately visible, not remapped to
-        // a primary row. Cancel in the expanded list must never return a StepAct.
-        assert_eq!(drive(&mut sheet,true,None,true,Wxga),None);
-        assert!(sheet.resolution_more);
-        assert_eq!(drive(&mut sheet,false,None,false,Wxga),None);
-        for _ in 0..3 {assert_eq!(drive(&mut sheet,false,Some(Dir::Down),false,Wxga),None);}
-        assert_eq!(drive(&mut sheet,false,None,true,Wxga),Some(None));
-        assert!(!sheet.is_open());
+        let presented = |sheet: &ListedDropdown, source_index: usize, visible_index: usize| {
+            let (origin, opened) = sheet.opened.as_ref().expect("live authoritative sheet");
+            assert_eq!(origin.options.entries.len(), 10);
+            assert_eq!(origin.options.selected, Some(source_index));
+            assert_eq!(origin.options.entries[7].0,
+                format!("game-cap:extra:{}", Wxga.wire().unwrap()));
+            let id = row.with(("listed-options", DISPLAY, *opened)).with(visible_index);
+            assert_eq!(sheet.focus.current, Some(id));
+            let hit = ctx.read_response(id).expect("actual presented option").interact_rect;
+            assert!(hit.is_positive() && screen.contains_rect(hit));
+        };
+
+        assert_eq!(drive(&mut bp, true, None, true, Default, false), None);
+        assert_eq!(drive(&mut bp, false, None, false, Default, false), None);
+        presented(&bp.settings.listed_dropdown, 0, 0);
+        // Primary seven rows, then More; navigation uses the real sheet.
+        for index in 1..=7 {
+            assert_eq!(drive(&mut bp, false, Some(Dir::Down), false, Default, false), None);
+            presented(&bp.settings.listed_dropdown, 0, index);
+        }
+        assert_eq!(drive(&mut bp, false, None, true, Default, false), None);
+        assert!(bp.settings.listed_dropdown.resolution_more && bp.settings.listed_dropdown.is_open());
+        assert_eq!(bp.settings.listed_dropdown.opened.as_ref().unwrap().0.options.entries.len(), 10);
+        assert_eq!(bp.settings.listed_dropdown.opened.as_ref().unwrap().0.options.selected, Some(0));
+        assert_eq!(drive(&mut bp, false, None, false, Default, false), None);
+        presented(&bp.settings.listed_dropdown, 0, 0);
+        // The child contains UHD, QHD, Wxga only, in the actual projection.
+        // Assert real navigation instead of overshooting seven phantom rows.
+        for index in 1..=2 {
+            assert_eq!(drive(&mut bp, false, Some(Dir::Down), false, Default, false), None);
+            presented(&bp.settings.listed_dropdown, 0, index);
+        }
+        assert_eq!(drive(&mut bp, false, None, true, Default, false), Some(Some(7))); // exact 1280x800 backing index
+        assert!(!bp.settings.listed_dropdown.is_open());
+
+        // A saved extra now projects onto its real parent More row. It is
+        // neither duplicated into the compact list nor automatically entered.
+        assert_eq!(drive(&mut bp, true, None, true, Wxga, false), None);
+        assert!(bp.settings.listed_dropdown.is_open() && !bp.settings.listed_dropdown.resolution_more);
+        assert_eq!(drive(&mut bp, false, None, false, Wxga, false), None);
+        presented(&bp.settings.listed_dropdown, 7, 7);
+        assert_eq!(drive(&mut bp, false, None, true, Wxga, false), None);
+        assert!(bp.settings.listed_dropdown.resolution_more);
+        assert_eq!(drive(&mut bp, false, None, false, Wxga, false), None);
+        presented(&bp.settings.listed_dropdown, 7, 2);
+        // The expanded child has no fake Cancel row. B returns exactly one
+        // layer to the original More option, and cannot return a StepAct.
+        assert_eq!(drive(&mut bp, false, None, true, Wxga, true), None);
+        assert!(bp.settings.listed_dropdown.is_open() && !bp.settings.listed_dropdown.resolution_more);
+        assert_eq!(drive(&mut bp, false, None, false, Wxga, false), None);
+        presented(&bp.settings.listed_dropdown, 7, 7);
+        // Explicit Cancel lives in the compact parent, after More.
+        assert_eq!(drive(&mut bp, false, Some(Dir::Down), false, Wxga, false), None);
+        presented(&bp.settings.listed_dropdown, 7, 8);
+        assert_eq!(drive(&mut bp, false, None, true, Wxga, false), Some(None));
+        assert!(!bp.settings.listed_dropdown.is_open());
     }
 
     #[test]
