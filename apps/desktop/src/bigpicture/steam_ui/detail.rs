@@ -2115,12 +2115,16 @@ fn detail_secondary_hit_clip(ui: &Ui, rect: Rect, clip: Rect) -> Rect {
 // touch target on an exceptionally small viewport. Do not let the focus
 // system expand those slots into a neighboring action's hit region.
 fn detail_action_slot_clip(ui: &Ui, rect: Rect, clip: Rect) -> Rect {
-    let hit = detail_secondary_hit_rect(rect);
-    if rect.expand(0.01).contains_rect(hit) {
+    if detail_action_slot_can_host_hit(rect) {
         detail_secondary_hit_clip(ui, rect, clip)
     } else {
         Rect::NOTHING
     }
+}
+
+fn detail_action_slot_can_host_hit(rect: Rect) -> bool {
+    primitives::rect_is_finite(rect) && rect.is_positive()
+        && rect.expand(0.01).contains_rect(detail_secondary_hit_rect(rect))
 }
 
 fn detail_secondary_scope_key(primary: Id, bp: &BigPicture, f: &Frame<'_>, model: &GameDetailModel) -> Id {
@@ -2133,6 +2137,24 @@ fn detail_secondary_controller(bp: &BigPicture, id: Id) -> bool {
     // synthetic footer confirmation, and never a moved/revealing focus.
     bp.recording_fresh_a && bp.focus.controller_press_on(id)
         && bp.focus.last_dir.is_none() && !bp.focus.moved
+}
+
+/// This applies only to the canonical action row. Its Select prompt may
+/// describe the real hardware edge, not synthesize a future unbound press.
+pub(super) fn action_row_footer_select(bp: &BigPicture, ctx: &egui::Context, app: AppId) -> Option<bool> {
+    let Some(id) = bp.focus.current else { return Some(false); };
+    if ![detail_play_id(app), detail_stop_id(app), detail_controller_id(app),
+        detail_gear_id(app), detail_favorite_id(app)].contains(&id)
+    {
+        // A body or tab target retains its own bindings. An absent old
+        // target, including another app's row, cannot advertise Select.
+        return (!bp.focus.exists(id)).then_some(false);
+    }
+    let key = private_ui_id(("detail-secondary-gesture", id, ctx.viewport_id()));
+    Some(ctx.current_pass_index() == 0 && !ctx.will_discard()
+        && bp.focus.reader_visible_focus(ctx) == Some(id)
+        && ctx.data(|d| d.get_temp::<DetailPrimaryGesture>(key).is_some_and(|receipt|
+            receipt.frame == ctx.cumulative_frame_nr() && receipt.visible.is_some())))
 }
 
 // Like the primary CTA, an intent needs a live visible witness. A secondary
@@ -2172,6 +2194,48 @@ fn observe_detail_secondary(ui: &Ui, id: Id, scope: Option<Id>, action: DetailSe
         d.insert_temp(key, gesture);
         accepted
     })
+}
+
+#[test]
+fn w52_detail_footer_select_uses_only_current_focus_and_painted_action() {
+    use super::super::focus::Place;
+    let ctx = egui::Context::default();
+    ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+    let mut bp = BigPicture::default();
+    let app = 12;
+    let id = detail_stop_id(app);
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(400.0, 240.0));
+    let face = Rect::from_min_size(pos2(26.0, 30.0), vec2(60.0, 60.0));
+    bp.focus.current = Some(id);
+    // Force a nonzero real pass before inspecting a default gesture slot.
+    let mut initial = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |_| {});
+    initial.textures_delta.clear();
+    let frame = |bp: &mut BigPicture, bind: bool, draw: bool| {
+        let mut out = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(screen), focused: true, ..Default::default()
+        }, |ui| {
+            bp.focus.begin(ui, None, false);
+            // No promise from the previous frame, even with the same ID.
+            assert_eq!(action_row_footer_select(bp, ui.ctx(), app), Some(false));
+            if draw {
+                let hit = bp.focus.item(ui, id, face, screen, Place::Page);
+                let scope = bind.then(|| Id::new(("w52-detail-footer", app)));
+                assert!(!observe_detail_secondary(ui, id, scope, DetailSecondaryAction::Stop,
+                    face, screen, &hit, true, false, false));
+            }
+            assert_eq!(action_row_footer_select(bp, ui.ctx(), app), Some(bind && draw));
+            if draw {
+                // Switch to a different canonical row and lose this one.
+                bp.focus.current = Some(detail_play_id(app + 1));
+                assert_eq!(action_row_footer_select(bp, ui.ctx(), app + 1), Some(false));
+                bp.focus.current = Some(id);
+            }
+        });
+        out.textures_delta.clear();
+    };
+    frame(&mut bp, true, true);
+    frame(&mut bp, false, true);
+    frame(&mut bp, false, false);
 }
 
 #[test]
@@ -2650,7 +2714,21 @@ fn draw_inner_observed(
 
     // 3. One action row: primary CTA, optional Stop, metadata and two icon squares.
     let play_id = detail_play_id(model.app_id);
-    let enabled = family_available && match remedy {
+    let gear_id = detail_gear_id(model.app_id);
+    let stop_id = detail_stop_id(model.app_id);
+    let secondary_id = if model.is_soundtrack {
+        detail_favorite_id(model.app_id)
+    } else {
+        detail_controller_id(model.app_id)
+    };
+    let slots = [
+        (play_id, Some(layout.play_btn_rect)),
+        (stop_id, layout.stop_btn_rect),
+        (secondary_id, layout.icon_btn_rects[0]),
+        (gear_id, layout.icon_btn_rects[1]),
+    ];
+    let usable = |slot: Option<Rect>| slot.is_some_and(detail_action_slot_can_host_hit);
+    let enabled = usable(slots[0].1) && family_available && match remedy {
         Some(_) => scope.is_some() || fixture,
         // A current running AppID can outlive its local copy. The library
         // fallback may then admit Downloads or Store, but this particular
@@ -2671,11 +2749,15 @@ fn draw_inner_observed(
         || bp.focus.last_dir.is_some() || bp.focus.moved;
     let primary_clip = clip.intersect(view);
     let primary_hit_clip = detail_action_slot_clip(ui, layout.play_btn_rect, primary_clip);
-    // A visually disabled CTA is not a focus candidate. Recover to Manage,
-    // but consume A belonging to the retired Play target before changing
-    // focus; otherwise the same edge becomes an unintended Gear invocation.
-    bp.preferred = Some(if enabled { play_id } else { detail_gear_id(model.app_id) });
-    if !enabled && bp.focus.current == Some(play_id) {
+    // An offscreen but adequately sized control may still be revealed.
+    // A retired operation (including Stop after exit) or physically
+    // undersized slot cannot own A, even as the preferred logical focus.
+    bp.preferred = Some(if enabled { play_id }
+        else if usable(slots[3].1) { gear_id }
+        else { model.active_tab.id() });
+    if !gear_owns_input && bp.focus.current.is_some_and(|focus|
+        slots.iter().any(|&(id, rect)| focus == id && (!usable(rect) || (id == play_id && !enabled))))
+    {
         bp.focus.take_press();
         bp.focus.current = bp.preferred;
     }
@@ -2728,9 +2810,12 @@ fn draw_inner_observed(
     if let Some(stop_rect) = layout.stop_btn_rect {
         let id = detail_stop_id(model.app_id);
         let controller = detail_secondary_controller(bp, id);
-        let stop_hit = primitives::sp_button(
+        let usable = detail_action_slot_can_host_hit(stop_rect);
+        let mut inert_stop_focus = super::super::focus::Focus::default();
+        let stop_focus = if usable { &mut bp.focus } else { &mut inert_stop_focus };
+        let stop_hit = ui.add_enabled_ui(usable, |ui| primitives::sp_button(
             ui,
-            &mut bp.focus,
+            stop_focus,
             id,
             stop_rect,
             detail_action_slot_clip(ui, stop_rect, secondary_clip),
@@ -2739,7 +2824,7 @@ fn draw_inner_observed(
             SpButtonKind::Danger,
             None,
             s,
-        );
+        )).inner;
         if observe_detail_secondary(ui, id, input.secondary_scope, DetailSecondaryAction::Stop,
             stop_rect, secondary_clip, &stop_hit, secondary_eligible, controller, secondary_navigation)
             && action.is_none() {
@@ -3555,7 +3640,11 @@ fn detail_icon_button(
         rect.width().max(paint::MIN_HIT_TARGET_PX),
         rect.height().max(paint::MIN_HIT_TARGET_PX),
     ));
-    let mut hit = focus.item(ui, id, hit_rect, detail_action_slot_clip(ui, rect, clip), Place::Page);
+    let mut hit = if detail_action_slot_can_host_hit(rect) {
+        focus.item(ui, id, hit_rect, detail_action_slot_clip(ui, rect, clip), Place::Page)
+    } else {
+        Hit { focused: false, activated: false, glow: 0.0, response: None }
+    };
     if hit.focused {
         focus.hide_ring();
     }
@@ -8588,6 +8677,83 @@ mod tests {
         assert!(running.stats_rect.right() < running.icon_btn_rects[0].unwrap().left());
         let scrolled = detail_hero_layout(screen, 32.0, 72.0, false, false, 1.8, true);
         assert_eq!(scrolled.play_btn_rect, layout.play_btn_rect.translate(vec2(0.0, -40.0)));
+    }
+
+    #[test]
+    fn w52_detail_narrow_action_row_keeps_each_canonical_target_reachable() {
+        let min = paint::MIN_HIT_TARGET_PX;
+        for scale in [1.0, 1.15, 1.25, 1.42, 1.5] {
+            for width in [104.0, 136.0, 172.0, 192.0, 1280.0] {
+                for running in [false, true] {
+                    let view = Rect::from_min_size(pos2(0.0, 40.0), vec2(width, 680.0));
+                    let scoped = detail_hero_layout_scoped(view, view.top(), 40.0, false, running, scale, true, false);
+                    let golden = detail_hero_layout_golden(view, view.top(), 40.0, false, running, scale);
+                    for layout in [scoped, golden] {
+                        let targets = [Some(layout.play_btn_rect), layout.stop_btn_rect,
+                            layout.icon_btn_rects[0], layout.icon_btn_rects[1]];
+                        assert_eq!(targets.iter().flatten().count(), if running { 4 } else { 3 });
+                        for (i, face) in targets.iter().flatten().enumerate() {
+                            assert!(detail_action_slot_can_host_hit(*face), "{face:?} at {width}/{scale}");
+                            assert!(layout.action_row_rect.expand(0.01).contains_rect(*face));
+                            assert!(!face.intersect(layout.stats_rect).is_positive());
+                            assert!(targets.iter().flatten().skip(i + 1)
+                                .all(|other| !face.intersect(*other).is_positive()));
+                        }
+                        if width < min * 3.0 {
+                            assert!(layout.icon_btn_rects[0].unwrap().top() >= layout.play_btn_rect.bottom());
+                            assert!(layout.icon_btn_rects[1].unwrap().top() >= layout.icon_btn_rects[0].unwrap().bottom());
+                        }
+                        if width == 1280.0 {
+                            assert!((layout.icon_btn_rects[0].unwrap().center().y - layout.play_btn_rect.center().y).abs() < 0.01);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w52_detail_retired_stop_consumes_old_a_before_ready_primary() {
+        let ctx = egui::Context::default();
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        ui::install_fonts(&ctx);
+        paint::set_reduced_motion_ctx(&ctx, true);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let view = Rect::from_min_max(pos2(0.0, 40.0), pos2(1280.0, 680.0));
+        let mut bp = BigPicture::default();
+        let mut model = sample_game_model(DetailTab::Activity);
+        let play = detail_play_id(model.app_id);
+        let stop = detail_stop_id(model.app_id);
+        bp.focus.current = Some(stop);
+        let frame = |bp: &mut BigPicture, model: &GameDetailModel, press| {
+            let mut intent = None;
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), focused: true, ..Default::default()
+            }, |ui| {
+                ui.set_clip_rect(view);
+                bp.recording_fresh_a = press;
+                bp.focus.begin(ui, None, press);
+                intent = draw_inner(bp, ui, DetailDrawInput {
+                    view, top: view.top(), scale: 1.0, lb: false, rb: false, start: false,
+                    glyph_family: GlyphFamily::SteamDeck, logo_anchor: None,
+                    interface_high_contrast: Some(false), steam_launcher: true, standard_text_scale: false,
+                    steam_art: None, store_shots: Vec::new(), social: None, share: None, family: None,
+                    primary_scope: None, secondary_scope: Some(Id::new(("stop-fixture", model.app_id))),
+                }, model).1;
+            });
+            out.textures_delta.clear();
+            intent
+        };
+        model.primary_cta = PrimaryCtaKind::Running { can_resume: false };
+        assert_eq!(frame(&mut bp, &model, false), None);
+        assert!(bp.focus.exists(stop));
+        model.primary_cta = PrimaryCtaKind::Play;
+        assert_eq!(frame(&mut bp, &model, true), None, "retired Stop A must not launch the ready app");
+        assert!(!bp.focus.exists(stop));
+        assert!(bp.focus.exists(play));
+        assert_eq!(bp.focus.current, Some(play));
+        assert!(!bp.focus.take_press());
+        assert_eq!(frame(&mut bp, &model, true), Some(GameDetailAction::PrimaryCta));
     }
 
     #[test]

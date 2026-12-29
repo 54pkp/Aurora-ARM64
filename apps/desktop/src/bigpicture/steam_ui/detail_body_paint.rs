@@ -140,6 +140,49 @@ fn detail_action_lane_widths(
     (play.max(min), icon, gap)
 }
 
+// Preserve the reference row whenever all targets fit. With less than
+// one minimum target per action, stack instead of squeezing real controls
+// below the dimensions the input presenter accepts. Vertical scrolling can
+// then reveal the same canonical action IDs without an overlapping hit area.
+fn detail_stack_narrow_actions(
+    mut layout: GameDetailHeroLayout, left: f32, right: f32, scale: f32,
+) -> GameDetailHeroLayout {
+    let min = paint::MIN_HIT_TARGET_PX;
+    let controls = 2 + usize::from(layout.stop_btn_rect.is_some());
+    let width = right - left;
+    if width < min || width >= (controls + 1) as f32 * min {
+        return layout;
+    }
+    let columns = ((width / min).floor() as usize).min(controls);
+    let gap = if columns > 1 {
+        (4.0 * scale).min((width - columns as f32 * min) / (columns - 1) as f32)
+    } else { 0.0 };
+    let row_gap = 6.0 * scale;
+    let button_top = layout.play_btn_rect.top();
+    let height = layout.play_btn_rect.height();
+    let tail = (layout.action_row_rect.bottom() - layout.play_btn_rect.bottom()).max(0.0);
+    layout.play_btn_rect = Rect::from_min_size(pos2(left, button_top), vec2(width, height));
+    let mut index = 0;
+    let mut place = || {
+        let first = (index / columns) * columns;
+        let count = (controls - first).min(columns);
+        let row_w = count as f32 * min + (count - 1) as f32 * gap;
+        let x = (right - row_w).max(left) + (index - first) as f32 * (min + gap);
+        let y = button_top + height + row_gap + (index / columns) as f32 * (min + row_gap);
+        index += 1;
+        Rect::from_min_size(pos2(x, y), vec2(min, min))
+    };
+    layout.stop_btn_rect = layout.stop_btn_rect.map(|_| place());
+    for rect in &mut layout.icon_btn_rects {
+        *rect = rect.map(|_| place());
+    }
+    let rows = controls.div_ceil(columns);
+    let stats_top = button_top + height + rows as f32 * (min + row_gap) + row_gap;
+    layout.stats_rect = Rect::from_min_size(pos2(left, stats_top), vec2(width, height));
+    layout.action_row_rect.max.y = layout.stats_rect.bottom() + tail;
+    layout
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn detail_hero_layout_scoped(
     viewport: Rect,
@@ -293,7 +336,7 @@ pub(super) fn detail_hero_layout_scoped(
         pos2(stats_right, row_cy + play_h * 0.5),
     );
 
-    GameDetailHeroLayout {
+    detail_stack_narrow_actions(GameDetailHeroLayout {
         hero_rect,
         top_gradient_rect,
         logo_rect,
@@ -303,7 +346,7 @@ pub(super) fn detail_hero_layout_scoped(
         stop_btn_rect,
         stats_rect,
         icon_btn_rects,
-    }
+    }, inner_left, inner_right, s)
 }
 
 /// 1:1 SteamOS 1080p (`1353.5×761.5 @ DPR 1.42`) Hero + Action Row geometry
@@ -411,7 +454,7 @@ pub(super) fn detail_hero_layout_golden(
         pos2(stats_right, row_cy + play_h * 0.5),
     );
 
-    GameDetailHeroLayout {
+    detail_stack_narrow_actions(GameDetailHeroLayout {
         hero_rect,
         top_gradient_rect,
         logo_rect,
@@ -421,7 +464,7 @@ pub(super) fn detail_hero_layout_golden(
         stop_btn_rect,
         stats_rect,
         icon_btn_rects,
-    }
+    }, inner_left, inner_right, s)
 }
 
 /// The BasicUI Detail glass belongs to the stationary viewport, not the
