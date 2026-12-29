@@ -3036,7 +3036,7 @@ fn resolve_primary_cta(model: &GameDetailModel) -> (Option<&'static str>, String
         ),
         PrimaryCtaKind::Queued => (
             Some(icons::CLOCK),
-            i18n::steam_loc_or("#Downloads_State_Queued", t!("Queued")).to_uppercase(),
+            format!("{} · {}", t!("View Downloads"), t!("Queued")).to_uppercase(),
             SpButtonKind::Neutral,
             None,
         ),
@@ -3076,7 +3076,13 @@ fn resolve_primary_cta(model: &GameDetailModel) -> (Option<&'static str>, String
             } else {
                 t!("Playing now").to_uppercase()
             };
-            (Some(icons::PLAY), text, SpButtonKind::PlayGreen, None)
+            // A process that is already playing without a resumable surface
+            // is status, not a second Play action.
+            if *can_resume {
+                (Some(icons::PLAY), text, SpButtonKind::PlayGreen, None)
+            } else {
+                (Some(icons::INFO), text, SpButtonKind::Neutral, None)
+            }
         }
         PrimaryCtaKind::SoundtrackBrowse { downloaded } => {
             if *downloaded {
@@ -3118,7 +3124,7 @@ fn paint_model_cta(
     {
         detail_native_install_button(ui, focus, id, rect, hit_clip, clip, label, style.scale)
     } else if let Some((command, phase)) = detail_transfer_copy(model) {
-        paint_detail_transfer_cta(ui, focus, id, rect, hit_clip, command, phase, label, *progress, style)
+        paint_detail_transfer_cta(ui, focus, id, rect, hit_clip, command, phase, label, *icon, *progress, style)
     } else {
         primitives::sp_button(ui, focus, id, rect, hit_clip, *icon, label, *kind, *progress, style.scale)
     }
@@ -3134,6 +3140,8 @@ fn detail_transfer_copy(model: &GameDetailModel) -> Option<(&str, &str)> {
     let command = t!("View Downloads");
     let tail = |label: &str| label.starts_with(command) && label[command.len()..].starts_with(" · ");
     let phase = match &model.primary_cta {
+        // Queued opens the same Downloads destination, without a gauge.
+        PrimaryCtaKind::Queued => t!("Queued"),
         // Busy uses the formatted action/phase pair. Moving and backup
         // also use Downloading for the determinate face, but never this copy.
         PrimaryCtaKind::Downloading { label, .. } if tail(label) => &label[command.len() + " · ".len()..],
@@ -3150,7 +3158,8 @@ fn detail_transfer_copy(model: &GameDetailModel) -> Option<(&str, &str)> {
 #[allow(clippy::too_many_arguments)]
 fn paint_detail_transfer_cta(
     ui: &Ui, focus: &mut super::super::focus::Focus, id: Id, rect: Rect, clip: Rect,
-    command: &str, phase: &str, qa_label: &str, progress: Option<f32>, style: DetailPaintStyle,
+    command: &str, phase: &str, qa_label: &str, icon: Option<&'static str>,
+    progress: Option<f32>, style: DetailPaintStyle,
 ) -> super::super::focus::Hit {
     use super::super::focus::{Hit, Place};
     if !primitives::rect_is_finite(rect) || !rect.is_positive() {
@@ -3200,12 +3209,12 @@ fn paint_detail_transfer_cta(
     let command_font = w::font_bold(16.0 * text_scale);
     let phase_font = w::font_medium(14.0 * text_scale);
     let glyph_width = 26.0 * text_scale;
-    let fits_glyph = width - glyph_width >= paint::text_width(&p, command, command_font.clone())
+    let fits_glyph = icon.is_some() && width - glyph_width >= paint::text_width(&p, command, command_font.clone())
         .max(paint::text_width(&p, phase, phase_font.clone()));
     let used_glyph = if fits_glyph { glyph_width } else { 0.0 };
-    if fits_glyph {
+    if let Some(glyph) = icon.filter(|_| fits_glyph) {
         paint::line(&p, pos2(rect.left() + inset + 0.38 * glyph_width, rect.center().y),
-            Align2::CENTER_CENTER, icons::DOWNLOAD, w::font(18.0 * text_scale), ink, glyph_width);
+            Align2::CENTER_CENTER, glyph, w::font(18.0 * text_scale), ink, glyph_width);
     }
     let x = rect.center().x + used_glyph * 0.5;
     paint::line(&p, pos2(x, rect.top() + rect.height() * 0.29),
@@ -3223,9 +3232,15 @@ fn paint_detail_transfer_cta(
     if let Some((phase, number)) = split {
         let number_w = paint::text_width(&p, number, phase_font.clone()) + 2.0 * text_scale;
         let gap = 6.0 * text_scale;
-        if lower_width >= number_w + gap + 18.0 * text_scale {
-            paint::line(&p, pos2(x - lower_width * 0.5, lower), Align2::LEFT_CENTER,
-                phase, phase_font.clone(), ink, lower_width - number_w - gap);
+        if lower_width >= number_w {
+            // The measured suffix is independently legible even if the
+            // phase cannot fit a full ellipsis at the smallest viewport.
+            // Full command and phase remain in the existing hover readout.
+            let phase_width = (lower_width - number_w - gap).max(0.0);
+            if phase_width > 0.0 {
+                paint::line(&p, pos2(x - lower_width * 0.5, lower), Align2::LEFT_CENTER,
+                    phase, phase_font.clone(), ink, phase_width);
+            }
             paint::line(&p, pos2(x + lower_width * 0.5, lower), Align2::RIGHT_CENTER,
                 number, phase_font, ink, number_w);
             return hit;
@@ -8613,12 +8628,57 @@ mod tests {
     }
 
     #[test]
+    fn w51_detail_transfer_narrow_measured_suffix_is_not_ellipsized() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(400.0, 240.0));
+        let mut model = sample_game_model(DetailTab::Activity);
+        let label = format!("{} · Verifying a long localized phase 63%", t!("View Downloads"));
+        model.primary_cta = PrimaryCtaKind::Downloading { progress: 0.63, label };
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
+            let mut focus = super::super::super::focus::Focus::default();
+            let style = DetailPaintStyle::for_frame(ui, 1.5, None);
+            let scale = primitives::sanitize_scale(style.scale);
+            let height = 72.0;
+            let text_scale = scale.min(height / 42.0);
+            let number_w = paint::text_width(ui.painter(), "63%",
+                w::font_medium(14.0 * text_scale)) + 2.0 * text_scale;
+            // Choose from real font metrics: the number fits but not the old
+            // minimum phase width. This does not depend on a particular font.
+            let target_width = ((number_w + 8.0 * text_scale) / 0.76)
+                .min(number_w + 8.0 * text_scale + 24.0 * scale);
+            let actual_width = target_width - 2.0 * (12.0 * scale).min(target_width * 0.12);
+            assert!(actual_width >= number_w && actual_width < number_w + 24.0 * text_scale);
+            let rect = Rect::from_min_size(pos2(20.0, 90.0), vec2(target_width, height));
+            assert!(!detail_primary_cta_button(ui, &mut focus, detail_play_id(model.app_id),
+                rect, view, &model, style).activated);
+        });
+        let measured = out.shapes.iter().filter_map(|p| match &p.shape {
+            egui::Shape::Text(text) if text.galley.job.text == "63%" => Some(text),
+            _ => None,
+        }).count();
+        assert_eq!(measured, 1, "the actual measured suffix must remain legible");
+        out.textures_delta.clear();
+    }
+
+    #[test]
     fn re9_detail_queued_and_launching_have_no_fake_progress() {
         let mut model = sample_game_model(DetailTab::Activity);
         model.primary_cta = PrimaryCtaKind::Queued;
         let queued = resolve_primary_cta(&model);
         assert_eq!(queued.0, Some(icons::CLOCK));
+        assert_eq!(queued.1, format!("{} · {}", t!("View Downloads"), t!("Queued")).to_uppercase());
+        assert_eq!(detail_transfer_copy(&model), Some((t!("View Downloads"), t!("Queued"))));
         assert!(matches!(queued.2, SpButtonKind::Neutral) && queued.3.is_none());
+        model.primary_cta = PrimaryCtaKind::Running { can_resume: false };
+        let playing = resolve_primary_cta(&model);
+        assert_eq!(playing.0, Some(icons::INFO));
+        assert_eq!(playing.1, t!("Playing now").to_uppercase());
+        assert!(matches!(playing.2, SpButtonKind::Neutral) && playing.3.is_none());
+        model.primary_cta = PrimaryCtaKind::Running { can_resume: true };
+        let resume = resolve_primary_cta(&model);
+        assert_eq!(resume.0, Some(icons::PLAY));
+        assert!(matches!(resume.2, SpButtonKind::PlayGreen) && resume.3.is_none());
         for cancelable in [false,true] {
             model.primary_cta = PrimaryCtaKind::Launching { label: "Fixture".into(), cancelable };
             let cta = resolve_primary_cta(&model);
