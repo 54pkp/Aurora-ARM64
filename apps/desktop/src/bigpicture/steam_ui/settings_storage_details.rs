@@ -1058,7 +1058,13 @@ fn append_observed_rows_phase(
     let key = sort_id(path).with(("root-order", selected.volume().map(|k| &k.mount)));
     let order = ctx.data(|d| d.get_temp::<RootOrder>(key)).unwrap_or_default();
     let count = view.games.len();
-    let title = format!("{} {count}", t!("Items"));
+    let title = if retained {
+        // The old cards are still useful to browse, but their per-copy
+        // actions remain unavailable until a fresh authoritative scan.
+        format!("{} {count} · {}", t!("Items"), t!("Scanning…"))
+    } else {
+        format!("{} {count}", t!("Items"))
+    };
     if count > 1 {
         // Focus survives a fresh scan of the same physical mount. The menu
         // receipt does not survive it (nor a same-path replacement).
@@ -2564,6 +2570,12 @@ mod tests {
             assert!(!rows.iter().any(|row| matches!(row, super::super::Row::Button {
                 act: super::super::Act::InspectStorageCopy(copy), ..
             } if copy.app_id == 17)));
+
+            rows.clear();
+            assert!(append_retained_rows(&mut rows, ctx, &selected_b, ready(), copy_act));
+            assert!(rows.iter().any(|row| matches!(row, super::super::Row::Info { label, .. }
+                if label.contains(t!("Scanning…")))), "refresh status near item count, not below a long list");
+            assert_eq!(root_capacity(ctx, &key_b).unwrap().values[5], Some(20));
 
             rows.clear();
             assert!(!append_observed_rows(&mut rows, ctx, &selected_b, VolumeSnapshot::Scanning, copy_act));
