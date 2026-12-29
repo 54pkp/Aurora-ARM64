@@ -29,11 +29,126 @@ enum FamilyConfirm {
     DeleteFamily { family_id: u64, family_name: String },
 }
 
+/// Scope only the real native family-library search, never a rename/invite
+/// editor. Keep no query/preedit text in the ownership marker.
+#[derive(Clone)]
+struct FamilyLibrarySearchFocus {
+    ctx: egui::Context,
+    id: egui::Id,
+    composing: bool,
+}
+
+fn family_search_focus_key() -> egui::Id { egui::Id::unique("bp_family_library_search_focus") }
+
+fn family_text_editing_key() -> egui::Id { egui::Id::unique("bp_family_text_editing") }
+
+fn family_search_escape_hold_key() -> egui::Id { egui::Id::unique("bp_family_search_escape_hold") }
+
+fn family_search_ime(ui: &Ui, previous: bool) -> (bool, bool) {
+    // Retain the boolean composition boundary across frames without storing
+    // preedit text. A commit/cancel frame still belongs to native IME.
+    ui.input(|i| {
+        let mut composing = previous;
+        let mut edge = false;
+        for ev in &i.raw.events {
+            match ev {
+                egui::Event::Ime(ime) => {
+                    edge = true;
+                    match ime {
+                        egui::ImeEvent::Preedit { text, .. } => composing = !text.is_empty(),
+                        egui::ImeEvent::DeleteSurrounding { .. } => {}
+                        _ => composing = false,
+                    }
+                }
+                egui::Event::WindowFocused(false) => composing = false,
+                _ => {}
+            }
+        }
+        (composing, previous || edge)
+    })
+}
+
+/// Compare the cached display catalogue to the actual current verified
+/// family. The existing provider separately checks exact connection,
+/// AppID and running report age. Never infer utilization from a persona.
+struct FamilyCopyCatalog<'a> {
+    members: std::collections::BTreeSet<SteamId>,
+    live_apps: std::collections::BTreeMap<model::AppId, Option<&'a model::SharedApp>>,
+    displayed_apps: std::collections::BTreeMap<model::AppId, usize>,
+}
+
+impl<'a> FamilyCopyCatalog<'a> {
+    fn current(state: &'a client::State, me: SteamId, displayed: &model::FamilyStatus) -> Option<Self> {
+        use std::collections::{BTreeMap, BTreeSet};
+        let (viewer, live) = client::family::verified_family(state)?;
+        let group = displayed.family.as_ref()?;
+        if viewer != me || !family_matches(me, displayed) || group.id != live.id || !group.shared_available
+            || !client::family::family_guard_scope(state).is_some_and(|s| s.has_connection_identity())
+        {
+            return None;
+        }
+        let roster = |family: &model::Family| family.members.iter()
+            .map(|m| (m.steam_id, (m.role, m.joined))).collect::<BTreeMap<_, _>>();
+        if roster(group) != roster(live) { return None; }
+        let members = group.members.iter().map(|m| m.steam_id).collect::<BTreeSet<_>>();
+        let mut live_apps = BTreeMap::new();
+        for app in &live.shared {
+            live_apps.entry(app.app_id).and_modify(|r| *r = None).or_insert(Some(app));
+        }
+        let mut displayed_apps = BTreeMap::new();
+        for app in &group.shared {
+            *displayed_apps.entry(app.app_id).or_default() += 1;
+        }
+        Some(Self { members, live_apps, displayed_apps })
+    }
+
+    fn owners(&self, app: &model::SharedApp) -> Option<Vec<SteamId>> {
+        if app.app_id == 0 || app.excluded || app.name.trim().is_empty() || app.owners.is_empty() {
+            return None;
+        }
+        let mut owners = app.owners.clone();
+        owners.sort_unstable();
+        if owners.iter().any(|id| *id == 0 || !self.members.contains(id))
+            || owners.windows(2).any(|pair| pair[0] == pair[1])
+        {
+            return None;
+        }
+        Some(owners)
+    }
+
+    fn row(&self, state: &client::State, app: &model::SharedApp) -> Option<(String, std::time::Duration)> {
+        if self.displayed_apps.get(&app.app_id) != Some(&1) { return None; }
+        let owners = self.owners(app)?;
+        let actual = self.live_apps.get(&app.app_id)?.as_ref()?;
+        if self.owners(actual)? != owners { return None; }
+        let (pool, remaining) = client::family::copy_occupancy_with_lifetime(state, app.app_id)?;
+        let summary = copy_occupancy_summary(&pool, &owners, remaining)?;
+        Some((summary, remaining))
+    }
+}
+
+fn copy_occupancy_summary(pool: &client::family::CopyOccupancy, owners: &[SteamId],
+    remaining: std::time::Duration) -> Option<String>
+{
+    if remaining.is_zero() || !pool.matches_owners(owners) { return None; }
+    let mut line = t!("{used} in use by other family members", used = pool.in_use_by_others());
+    let unknown = owners.iter()
+        .filter(|&&owner| pool.copy_use(owner) == client::family::CopyUse::Unknown).count();
+    if unknown != 0 {
+        line.push_str(&format!("\n{}: {unknown}", t!("Copy use not verified")));
+    }
+    // This is an observed pool count, never a launch/borrow permission and
+    // never a guessed attribution to a member or a copy.
+    Some(line)
+}
+
 pub struct AccountPages {
     pub view: AccountView,
     pub(super) web: Handoff,
     license_filter: String,
     shared_filter: String,
+    family_search_focus: Option<FamilyLibrarySearchFocus>,
+    family_search_paint: Option<FamilyLibrarySearchFocus>,
     /// Loads already asked for this visit: security, purchases, licenses, family.
     asked: [bool; 4],
     loading_more: bool,
@@ -64,6 +179,8 @@ impl Default for AccountPages {
             web: Handoff::default(),
             license_filter: String::new(),
             shared_filter: String::new(),
+            family_search_focus: None,
+            family_search_paint: None,
             asked: [false; 4],
             loading_more: false,
             family_create_name: String::new(),
@@ -501,7 +618,89 @@ impl AccountPages {
         }
     }
 
+    fn retire_family_library_search(&mut self) {
+        self.family_search_paint = None;
+        if let Some(prior) = self.family_search_focus.take() {
+            prior.ctx.memory_mut(|m| m.surrender_focus(prior.id));
+            // Don't retire a different invite/rename editor's marker.
+            prior.ctx.data_mut(|d| {
+                if d.get_temp::<(egui::Id, u64, bool)>(family_search_focus_key())
+                    .is_some_and(|(id, _, _)| id == prior.id)
+                {
+                    d.remove::<(egui::Id, u64, bool)>(family_search_focus_key());
+                    d.remove::<bool>(family_text_editing_key());
+                }
+            });
+        }
+    }
+
+    fn family_library_search(&mut self, ui: &mut Ui, t: &Theme, embedded: bool, eligible: bool) -> egui::Response {
+        let before = ui.memory(|m| m.focused());
+        let previous = self.family_search_focus.as_ref()
+            .filter(|p| before == Some(p.id)).is_some_and(|p| p.composing);
+        let (composing, ime_fenced) = family_search_ime(ui, previous);
+        let escape = ui.input(|i| i.raw.events.iter().any(|e| matches!(e,
+            egui::Event::Key { key: egui::Key::Escape, pressed: true, modifiers, .. }
+                if !modifiers.any())));
+        let field = if embedded {
+            ui.add_enabled_ui(eligible, |ui|
+                w::search(ui, t, &mut self.shared_filter, t!("Search the family library"), 320.0)).inner
+        } else {
+            w::search(ui, t, &mut self.shared_filter, t!("Search the family library"), 320.0)
+        };
+        if embedded && eligible && ui.is_enabled() && ui.is_visible()
+            && field.rect.intersects(ui.clip_rect())
+            && ui.input(|i| i.viewport().focused.unwrap_or(i.raw.focused)
+                && i.viewport().minimized != Some(true))
+        {
+            if escape && !ime_fenced && (field.has_focus() || before == Some(field.id)) {
+                // Physical Escape belongs to this field first, not the page.
+                let _ = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+                field.surrender_focus();
+                ui.ctx().data_mut(|d| d.insert_temp(family_search_escape_hold_key(), true));
+            } else if field.has_focus() {
+                // TextEdit normally releases focus on Escape before the host
+                // gets a chance to classify it. Keep its existing arrow/tab
+                // behavior while we own Escape (native composition first).
+                ui.memory_mut(|m| m.set_focus_lock_filter(field.id, egui::EventFilter {
+                    horizontal_arrows: true, vertical_arrows: true, escape: true, ..Default::default()
+                }));
+                self.family_search_paint = Some(FamilyLibrarySearchFocus {
+                    ctx: ui.ctx().clone(), id: field.id, composing,
+                });
+            }
+        }
+        field
+    }
+
+    fn finish_family_library_search(&mut self, ui: &Ui, embedded: bool) {
+        let painted = self.family_search_paint.take();
+        let eligible = painted.as_ref().is_some_and(|p| embedded && !self.family_owns_dialog()
+            && ui.is_enabled() && ui.is_visible() && ui.memory(|m| m.has_focus(p.id))
+            && ui.input(|i| i.viewport().focused.unwrap_or(i.raw.focused)
+                && i.viewport().minimized != Some(true)));
+        if eligible {
+            let next = painted.expect("verified current search paint");
+            let id = next.id;
+            let composing = next.composing;
+            self.family_search_focus = Some(next);
+            let frame = ui.ctx().cumulative_frame_nr();
+            ui.ctx().data_mut(|d| {
+                d.insert_temp(family_text_editing_key(), true);
+                d.insert_temp(family_search_focus_key(), (id, frame, composing));
+            });
+        } else {
+            // The base field may have acquired focus in the same pass that
+            // opens a modal, even without a previous search lease.
+            if let Some(painted) = painted {
+                painted.ctx.memory_mut(|m| m.surrender_focus(painted.id));
+            }
+            self.retire_family_library_search();
+        }
+    }
+
     fn discard_family_edits(&mut self) {
+        self.retire_family_library_search();
         self.family_confirm = None;
         self.family_confirm_fresh = false;
         self.family_invite_open = false;
@@ -1000,10 +1199,15 @@ impl AccountPages {
     }
 
     pub(super) fn family_page(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, embedded: bool, has_header: bool) {
+        self.family_search_paint = None;
         if embedded {
-            ui.ctx().data_mut(|d| d.remove::<bool>(egui::Id::unique("bp_family_text_editing")));
+            ui.ctx().data_mut(|d| {
+                d.remove::<bool>(family_text_editing_key());
+                d.remove::<(egui::Id, u64, bool)>(family_search_focus_key());
+            });
         }
         self.draw_family_page(ui, t, ctx, embedded, has_header);
+        self.finish_family_library_search(ui, embedded);
         if embedded {
             let open = self.family_owns_dialog();
             ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("bp_family_submodal_open"), open));
@@ -1325,8 +1529,9 @@ impl AccountPages {
             }
         }
         let shareable = family.shared.iter().filter(|a| !a.excluded).count();
+        let search_eligible = editable && !self.family_busy && family.shared_available && !self.family_owns_dialog();
         ui.horizontal(|ui| {
-            w::search(ui, t, &mut self.shared_filter, t!("Search the family library"), 320.0);
+            self.family_library_search(ui, t, embedded, search_eligible);
             ui.add_space(12.0);
             if family.shared_available {
                 ui.label(w::text(t!("{n} games can be shared", n = shareable), 13.0, t.text_dim));
@@ -1334,7 +1539,10 @@ impl AccountPages {
         });
         ui.add_space(8.0);
         let needle = self.shared_filter.to_lowercase();
+        let copies = (embedded && editable && !self.family_busy)
+            .then(|| FamilyCopyCatalog::current(ctx.state, me, status)).flatten();
         for a in family.shared.iter().filter(|a| needle.is_empty() || a.name.to_lowercase().contains(&needle)) {
+            let occupancy = copies.as_ref().and_then(|catalog| catalog.row(ctx.state, a));
             let resp = egui::Frame::new().inner_margin(Margin::symmetric(6, 4)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
@@ -1345,9 +1553,19 @@ impl AccountPages {
                         ui.label(w::text_medium(&a.name, 13.5, if a.excluded { t.text_faint } else { t.text }));
                         let line = shared_game_ownership_label(&a.owners, me, a.excluded, |o| ctx.state.persona(o).display_name());
                         ui.label(w::text(line, 12.0, t.text_dim));
+                        if embedded {
+                            let use_line = occupancy.as_ref().map(|(line, _)| line.as_str())
+                                .unwrap_or_else(|| t!("Copy use not verified"));
+                            wrapped(ui, w::text(use_line, 12.0, t.text_dim));
+                        }
                     });
                 });
             });
+            if let Some((_, until_stale)) = occupancy
+                && ui.is_rect_visible(resp.response.rect)
+            {
+                ui.ctx().request_repaint_after(until_stale);
+            }
             if resp.response.interact(Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                 ctx.navigate("store", Some(a.app_id.to_string()));
             }
@@ -1383,6 +1601,136 @@ mod family_access_tests {
             }),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn w52_family_library_search_real_text_focus_esc_modal_and_reentry() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let theme = Theme::default();
+        let mut page = AccountPages::default();
+        let mut field_id = None;
+        // First paint obtains the genuine TextEdit response ID; next actual
+        // pass owns focus. No synthetic boolean alone may publish editing.
+        let out = ctx.run_ui(Default::default(), |ui| {
+            let field = page.family_library_search(ui, &theme, true, true);
+            field_id = Some(field.id);
+            field.request_focus();
+            page.finish_family_library_search(ui, true);
+        });
+        out.drop_without_applying_deltas();
+        let id = field_id.unwrap();
+        let out = ctx.run_ui(Default::default(), |ui| {
+            let field = page.family_library_search(ui, &theme, true, true);
+            assert_eq!(field.id, id);
+            assert!(field.has_focus());
+            page.finish_family_library_search(ui, true);
+            assert_eq!(ctx.data(|d| d.get_temp::<bool>(family_text_editing_key())), Some(true));
+            assert_eq!(ctx.data(|d| d.get_temp::<(egui::Id, u64, bool)>(family_search_focus_key()))
+                .map(|(id, _, _)| id), Some(id));
+        });
+        out.drop_without_applying_deltas();
+        let escape = egui::Event::Key { key: egui::Key::Escape, physical_key: None,
+            pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+        let out = ctx.run_ui(egui::RawInput { events: vec![escape], ..Default::default() }, |ui| {
+            page.family_library_search(ui, &theme, true, true);
+            page.finish_family_library_search(ui, true);
+            assert!(!ui.memory(|m| m.has_focus(id)));
+            assert!(ctx.data(|d| d.get_temp::<(egui::Id,u64,bool)>(family_search_focus_key())).is_none());
+        });
+        out.drop_without_applying_deltas();
+        // A modal/disabled view cannot publish stale focus; reopening only
+        // clears the editor lease, not the existing same-family filter.
+        ctx.memory_mut(|m| m.request_focus(id));
+        page.shared_filter = "fixture query".into();
+        page.family_invite_open = true;
+        let out = ctx.run_ui(Default::default(), |ui| {
+            page.family_library_search(ui, &theme, true, true);
+            page.finish_family_library_search(ui, true);
+            assert!(ctx.data(|d| d.get_temp::<(egui::Id,u64,bool)>(family_search_focus_key())).is_none());
+            assert!(!ui.memory(|m| m.has_focus(id)));
+        });
+        out.drop_without_applying_deltas();
+        page.enter_family_management();
+        assert!(page.family_search_focus.is_none() && page.family_search_paint.is_none());
+        assert_eq!(page.shared_filter, "fixture query");
+    }
+
+    fn occupancy_fixture() -> (State, model::FamilyStatus) {
+        let mut state = live();
+        state.apply(&Event::Link(Link::Online));
+        let mut status = group(FamilyRole::Adult);
+        let family = status.family.as_mut().unwrap();
+        family.shared_available = true;
+        for steam_id in [8, 9, 10] {
+            family.members.push(model::FamilyMember { steam_id, role: FamilyRole::Adult, ..Default::default() });
+        }
+        family.shared = (1..=20).map(|app_id| model::SharedApp {
+            app_id, name: "Same title".into(), owners: vec![7, 8, 9], ..Default::default()
+        }).collect();
+        state.apply(&Event::Family { steam_id: 7, result: Ok(status.clone()) });
+        state.apply(&Event::InventoryAccess { owner: 7, key: std::sync::Arc::new(()) });
+        (state, status)
+    }
+
+    fn occupancy_report(state: &mut State, app_id: model::AppId, rows: &[(SteamId, SteamId)]) {
+        state.apply(&Event::FamilyRunningApps { steam_id: 7, family_id: 11, apps: vec![
+            model::FamilyRunningApp { app_id, playing_members: rows.iter()
+                .map(|&(member, owner)| model::FamilyPlayingMember { member, owner }).collect() }
+        ] });
+    }
+
+    #[test]
+    fn w52_family_complete_catalogue_actual_pool_count_anonymous_and_expiry() {
+        let (mut state, status) = occupancy_fixture();
+        let group = status.family.as_ref().unwrap();
+        // This target lies beyond the first-layer 16-game summary.
+        let target = &group.shared[19];
+        occupancy_report(&mut state, target.app_id, &[(8, 8), (10, 0)]);
+        let catalog = FamilyCopyCatalog::current(&state, 7, &status).unwrap();
+        let (line, remaining) = catalog.row(&state, target).unwrap();
+        assert_eq!(line, format!("{}\n{}: 2", t!("{used} in use by other family members", used = 2), t!("Copy use not verified")));
+        assert!(!remaining.is_zero());
+        assert!(catalog.row(&state, &group.shared[18]).is_none()); // same title, other AppID
+        let (pool, _) = client::family::copy_occupancy_with_lifetime(&state, target.app_id).unwrap();
+        assert!(copy_occupancy_summary(&pool, &[7,8,9], std::time::Duration::ZERO).is_none());
+        assert!(copy_occupancy_summary(&pool, &[7,8,10], remaining).is_none());
+        occupancy_report(&mut state, target.app_id, &[]);
+        let catalog = FamilyCopyCatalog::current(&state, 7, &status).unwrap();
+        assert_eq!(catalog.row(&state, target).unwrap().0, t!("{used} in use by other family members", used = 0));
+        state.apply(&Event::Link(Link::Offline));
+        assert!(FamilyCopyCatalog::current(&state, 7, &status).is_none());
+    }
+
+    #[test]
+    fn w52_family_complete_catalogue_rejects_stale_group_roster_or_owner_rows() {
+        let (mut state, status) = occupancy_fixture();
+        occupancy_report(&mut state, 20, &[(8, 8)]);
+        for mutate in [
+            0, 1, 2, 3, 4, 5, 6,
+        ] {
+            let mut stale = status.clone();
+            let group = stale.family.as_mut().unwrap();
+            match mutate {
+                0 => group.id += 1,
+                1 => group.members[1].joined += 1,
+                2 => group.shared[19].owners = vec![7,8,10],
+                3 => group.shared[19].owners = vec![7,8,8],
+                4 => group.shared[19].excluded = true,
+                5 => group.shared.push(group.shared[19].clone()),
+                _ => group.shared_available = false,
+            }
+            let app = &group.shared[19];
+            assert!(FamilyCopyCatalog::current(&state, 7, &stale)
+                .and_then(|catalog| catalog.row(&state, app)).is_none());
+        }
+        assert!(FamilyCopyCatalog::current(&state, 8, &status).is_none());
+        let mut reversed = status.clone();
+        reversed.family.as_mut().unwrap().shared[19].owners.reverse();
+        let catalog = FamilyCopyCatalog::current(&state, 7, &reversed).unwrap();
+        assert!(catalog.row(&state, &reversed.family.as_ref().unwrap().shared[19]).is_some());
+        state.apply(&Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+        assert!(FamilyCopyCatalog::current(&state, 7, &status).is_none());
     }
 
     #[test]

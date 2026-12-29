@@ -9070,6 +9070,55 @@ impl BigPicture {
         use egui::{Key, Modifiers};
         let submodal = ctx.data(|d| d.get_temp::<bool>(Id::unique("bp_family_submodal_open"))).unwrap_or(false);
         let back = presses.iter().any(|&(p, keyboard)| !keyboard && p == Press::B);
+        // A native library search is the only family editor that acquires
+        // this exact response ID. Other editors keep their prior behavior.
+        let frame = ctx.cumulative_frame_nr();
+        let marker_key = Id::unique("bp_family_library_search_focus");
+        let hold_key = Id::unique("bp_family_search_escape_hold");
+        let consumed_key = Id::unique("bp_family_search_cancel_frame");
+        let (raw_escape, escape_down, ime_edge) = ctx.input(|i| (
+            i.raw.events.iter().any(|e| matches!(e,
+                egui::Event::Key { key: Key::Escape, pressed: true, modifiers, .. } if !modifiers.any())),
+            i.key_down(Key::Escape),
+            i.raw.events.iter().any(|e| matches!(e, egui::Event::Ime(_))),
+        ));
+        let held_escape = ctx.data(|d| d.get_temp::<bool>(hold_key)).unwrap_or(false);
+        if !escape_down && !raw_escape {
+            ctx.data_mut(|d| d.remove::<bool>(hold_key));
+        }
+        let family_page = matches!(self.page(), Page::Embedded(name, _) if name == "bp-family-management");
+        let search = ctx.data(|d| d.get_temp::<(Id, u64, bool)>(marker_key))
+            .filter(|(id, painted, _)| family_page && *painted <= frame && frame - *painted <= 1
+                && (editing && ctx.memory(|m| m.has_focus(*id))
+                    // egui may surrender native focus on raw Escape before
+                    // the bridge sees the converted B. The just-painted
+                    // exact owner proves that Escape, not a later pad B.
+                    || raw_escape && ctx.memory(|m| m.focused().is_none())));
+        let already_consumed = ctx.data(|d| d.get_temp::<u64>(consumed_key)) == Some(frame);
+        if back && !submodal && family_page
+            && (search.is_some() || held_escape && raw_escape || already_consumed)
+        {
+            self.modal_keys.clear();
+            presses.retain(|(p, _)| !matches!(p, Press::A | Press::B | Press::Move(_)));
+            if let Some((field, _, composing)) = search {
+                // The compositor owns an active preedit and its commit/cancel
+                // frame. Consume the launcher edge, never discard composition
+                // or queue an Escape that could target another field later.
+                if !composing && !ime_edge && !self.osk.composing() {
+                    ctx.memory_mut(|m| m.surrender_focus(field));
+                    ctx.data_mut(|d| {
+                        d.remove::<(Id, u64, bool)>(marker_key);
+                        d.remove::<bool>(Id::unique("bp_family_text_editing"));
+                    });
+                }
+            }
+            ctx.data_mut(|d| {
+                d.insert_temp(consumed_key, frame);
+                if raw_escape { d.insert_temp(hold_key, true); }
+            });
+            ctx.request_repaint();
+            return;
+        }
         // Cancel wins a simultaneous Enter+B, and never leaves a delayed activation behind.
         if back && (!editing || submodal) {
             self.modal_keys.clear();
@@ -15900,6 +15949,83 @@ mod layout_tests {
         bp.bridge_family_controls(&ctx, &mut vec![(Press::B, false)], 1.3, false);
         assert_eq!(bp.page(), Page::Settings);
         assert_eq!(bp.focus.current, Some(row));
+    }
+
+    #[test]
+    fn w52_family_library_search_b_leaves_only_exact_editor_and_respects_ime() {
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+        bp.open(Page::Settings, 1.0);
+        let family = Page::Embedded("bp-family-management".into(), None);
+        bp.open(family.clone(), 1.1);
+        let id = Id::unique("family-library-search-fixture");
+        for composing in [true, false] {
+            let out = ctx.run_ui(Default::default(), |ui| {
+                ctx.memory_mut(|m| m.request_focus(id));
+                let frame = ctx.cumulative_frame_nr();
+                ctx.data_mut(|d| {
+                    d.insert_temp(Id::unique("bp_family_library_search_focus"), (id, frame, composing));
+                    d.insert_temp(Id::unique("bp_family_text_editing"), true);
+                });
+                let mut presses = vec![(Press::A, false), (Press::B, false), (Press::Move(Dir::Down), false)];
+                bp.bridge_family_controls(ui.ctx(), &mut presses, 1.2, true);
+                assert!(presses.is_empty() && bp.modal_keys.is_empty());
+                assert_eq!(bp.page(), family);
+                assert_eq!(ctx.memory(|m| m.has_focus(id)), composing);
+                if !composing {
+                    assert!(ctx.data(|d| d.get_temp::<(Id,u64,bool)>(Id::unique("bp_family_library_search_focus"))).is_none());
+                    // Same-frame duplicate cannot pop the embedded page.
+                    let mut repeated = vec![(Press::B, false)];
+                    bp.bridge_family_controls(ui.ctx(), &mut repeated, 1.3, false);
+                    assert!(repeated.is_empty());
+                    assert_eq!(bp.page(), family);
+                }
+            });
+            out.drop_without_applying_deltas();
+        }
+        let out = ctx.run_ui(Default::default(), |ui| {
+            // Another editor (rename/invite) never uses the search marker.
+            let other = Id::unique("other-family-field");
+            ctx.memory_mut(|m| m.request_focus(other));
+            bp.bridge_family_controls(ui.ctx(), &mut vec![(Press::B, false)], 1.4, true);
+            assert!(ctx.memory(|m| m.has_focus(other)));
+            assert_eq!(bp.page(), family);
+            ctx.memory_mut(|m| m.surrender_focus(other));
+            bp.bridge_family_controls(ui.ctx(), &mut vec![(Press::B, false)], 1.5, false);
+            assert_eq!(bp.page(), Page::Settings);
+        });
+        out.drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn w52_family_library_search_raw_escape_after_native_focus_loss_is_not_page_back() {
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+        bp.open(Page::Settings, 1.0);
+        let family = Page::Embedded("bp-family-management".into(), None);
+        bp.open(family.clone(), 1.1);
+        let id = Id::unique("family-library-escape-fixture");
+        let frame = ctx.cumulative_frame_nr();
+        ctx.data_mut(|d| d.insert_temp(Id::unique("bp_family_library_search_focus"), (id, frame, false)));
+        for repeat in [false, true] {
+            let escape = egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true,
+                repeat, modifiers: egui::Modifiers::NONE };
+            let out = ctx.run_ui(egui::RawInput { events: vec![escape], ..Default::default() }, |ui| {
+                // Host may have already converted raw Esc to B after egui
+                // removed focus. The actual prior editor still owns it.
+                bp.bridge_family_controls(ui.ctx(), &mut vec![(Press::B, false)], 1.2, false);
+                assert_eq!(bp.page(), family);
+                assert!(bp.modal_keys.is_empty());
+            });
+            out.drop_without_applying_deltas();
+        }
+        let release = egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: false,
+            repeat: false, modifiers: egui::Modifiers::NONE };
+        let out = ctx.run_ui(egui::RawInput { events: vec![release], ..Default::default() }, |ui| {
+            bp.bridge_family_controls(ui.ctx(), &mut vec![(Press::B, false)], 1.4, false);
+            assert_eq!(bp.page(), Page::Settings);
+        });
+        out.drop_without_applying_deltas();
     }
 
     #[test]
