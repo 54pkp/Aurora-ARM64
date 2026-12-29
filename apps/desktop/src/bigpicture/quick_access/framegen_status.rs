@@ -374,11 +374,11 @@ impl FrameGenSnapshot {
     }
 }
 
-/// Observation of the producer counter within one live QAM visit, not a
-/// configuration toggle and not proof of a particular frame-gen pipeline.
+/// Observation of distinct producer counter receipts within one live HUD/QAM
+/// scope, not a configuration toggle or a measured multiplier.
 #[derive(Clone, Copy, Default)]
 pub(super) struct QamCounterWindow {
-    last: Option<(std::time::SystemTime, u64)>,
+    last: Option<(Launch, std::time::SystemTime, u64)>,
     advancing: bool,
 }
 
@@ -386,11 +386,22 @@ impl QamCounterWindow {
     pub(super) fn observe(
         &mut self, sample: Option<(std::time::SystemTime, LayerReport)>,
     ) -> bool {
-        let Some((stamp, count)) = sample.and_then(|(t, r)| r.generated_count.map(|n| (t, n))) else {
+        let Some((launch, stamp, count)) = sample.and_then(|(t, r)| {
+            // A paused source/output is not active generation, even if the
+            // producer still has a cumulative positive count. Missing rates
+            // remain missing; they are never a guessed multiple.
+            if r.native_mfps == Some(0) || r.output_mfps == Some(0) {
+                return None;
+            }
+            r.generated_count.map(|n| (r.launch, t, n))
+        }) else {
             *self = Self::default();
             return false;
         };
-        if let Some((previous, total)) = self.last {
+        if self.last.is_some_and(|(owner, _, _)| owner != launch) {
+            *self = Self::default();
+        }
+        if let Some((_, previous, total)) = self.last {
             if stamp < previous || (stamp == previous && count != total) {
                 self.advancing = false;
                 return false;
@@ -401,7 +412,7 @@ impl QamCounterWindow {
             self.advancing = count > total
                 && stamp.duration_since(previous).is_ok_and(|gap| gap <= HUD_MAX_AGE);
         }
-        self.last = Some((stamp, count));
+        self.last = Some((launch, stamp, count));
         self.advancing
     }
 }
@@ -860,6 +871,7 @@ pub(crate) struct StandaloneHudSampler {
     last_poll: Option<std::time::Instant>,
     observed: Option<Observed>,
     report_lifetime: ReportLifetime,
+    counter: QamCounterWindow,
     pending: Option<(tokio::sync::oneshot::Receiver<Observed>, tokio::task::JoinHandle<()>)>,
 }
 
@@ -870,6 +882,7 @@ impl StandaloneHudSampler {
         self.scope_started = None;
         self.observed = None;
         self.report_lifetime.retire();
+        self.counter = QamCounterWindow::default();
         if let Some((_, task)) = self.pending.take() { task.abort(); }
     }
 
@@ -909,12 +922,21 @@ impl StandaloneHudSampler {
         -> (StandaloneMetrics, Option<LayerReport>, Option<std::time::Instant>)
     {
         let observed_until = self.observed.and_then(|value| value.expires(launch, now));
-        let layer = self.report_lifetime.read(self.observed.and_then(|value| value.layer),
-            launch, now, wall, observed_until);
+        let sample = self.observed.and_then(|value| value.layer);
+        let layer = self.report_lifetime.read(sample, launch, now, wall, observed_until);
+        let advancing = self.counter.observe(layer.and_then(|(report, _)|
+            sample.map(|(stamp, _)| (stamp, report))));
         let direct = observed_until.and(self.observed.and_then(|value| value.direct));
         let expires = layer.map(|(_, until)| until).into_iter()
             .chain(observed_until.filter(|_| direct.is_some())).min();
-        let report = layer.map(|(report, _)| report);
+        // Like QAM, only distinct, advancing counter receipts may label
+        // current FG output. Keep independently measured rates and real zero.
+        let report = layer.map(|(mut report, _)| {
+            if !advancing && report.generated_count != Some(0) {
+                report.generated_count = None;
+            }
+            report
+        });
         if observed_until.is_none() { self.observed = None; }
         (StandaloneMetrics {
             output_fps: report.and_then(|r| r.output_mfps).map(|n| n as f32 / 1000.0),
@@ -1088,12 +1110,99 @@ mod standalone_tests {
             sampler.readout_at(launch, now, wall).0
         };
         assert_eq!(read((7,2),now,wall), StandaloneMetrics {
-            output_fps: Some(82.5), generated: Some(9), direct: Some(false) });
+            output_fps: Some(82.5), generated: None, direct: Some(false) });
         for next in [(7, 3), (8, 2)] { assert_eq!(read(next, now, wall), StandaloneMetrics::default()); }
         assert_eq!(read((7,2),now + Duration::from_secs(6),wall), StandaloneMetrics::default());
         let stale = read((7,2),now,wall + Duration::from_secs(6));
         assert_eq!((stale.output_fps, stale.generated, stale.direct), (None,None,Some(false)));
     }
+    #[test]
+    fn w52_standalone_framegen_advances_only_on_fresh_same_launch_receipts() {
+        use std::time::{Duration, Instant, SystemTime};
+        let now = Instant::now();
+        let wall = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+        let launch = (7, 2);
+        let mut hud = StandaloneHudSampler::default();
+        hud.select_scope(Some(launch), Some(4), StandaloneRead::ReportOnly, wall);
+        let base = LayerReport { launch, native_mfps: Some(41300),
+            output_mfps: Some(81700), generated_count: Some(900), ..Default::default() };
+        let read = |hud: &mut StandaloneHudSampler, tick, stamp, report: LayerReport| {
+            let at = now + Duration::from_secs(tick);
+            hud.observed = Some(Observed { launch: report.launch, at,
+                layer: Some((wall + Duration::from_secs(stamp), report)), direct: Some(false) });
+            let (metrics, staged, _) = hud.readout_at(report.launch, at, wall + Duration::from_secs(tick));
+            let staged = staged.unwrap();
+            assert_eq!(staged.native_mfps, report.native_mfps);
+            assert_eq!(staged.output_mfps, report.output_mfps);
+            assert_eq!(staged.generated_count, metrics.generated);
+            assert_eq!(metrics.output_fps, report.output_mfps.map(|n| n as f32 / 1000.0));
+            assert_eq!(metrics.direct, Some(false));
+            metrics.generated
+        };
+        let next = LayerReport { generated_count: Some(901), ..base };
+        assert_eq!(read(&mut hud, 1, 1, base), None); // first cumulative baseline
+        assert_eq!(read(&mut hud, 2, 2, next), Some(901));
+        assert_eq!(read(&mut hud, 3, 2, next), Some(901)); // same receipt, still fresh
+        assert_eq!(read(&mut hud, 3, 2, LayerReport { generated_count: Some(902), ..next }), None);
+        assert_eq!(read(&mut hud, 3, 2, next), None); // contradictory receipt stays retired
+        assert_eq!(read(&mut hud, 4, 4, next), None); // new stamp, unchanged total
+        let advanced = LayerReport { generated_count: Some(902), ..next };
+        assert_eq!(read(&mut hud, 5, 5, advanced), Some(902));
+        let paused = LayerReport { output_mfps: Some(0), generated_count: Some(903), ..next };
+        assert_eq!(read(&mut hud, 6, 6, paused), None);
+        let resumed = LayerReport { generated_count: Some(904), ..base };
+        assert_eq!(read(&mut hud, 7, 7, resumed), None);
+        assert_eq!(read(&mut hud, 8, 8, LayerReport { generated_count: Some(905), ..resumed }), Some(905));
+        let bypass = LayerReport { generated_count: None, ..base };
+        assert_eq!(read(&mut hud, 9, 9, bypass), None);
+        assert_eq!(read(&mut hud, 10, 10, resumed), None);
+        assert_eq!(read(&mut hud, 11, 11, LayerReport { generated_count: Some(905), ..resumed }), Some(905));
+        // Expiration clears both the rates and the advancing state. A new
+        // receipt must prove advancement again and preserve a genuine zero.
+        assert_eq!(hud.readout_at(launch, now + Duration::from_secs(17),
+            wall + Duration::from_secs(17)).0, StandaloneMetrics::default());
+        assert_eq!(read(&mut hud, 18, 18, resumed), None);
+        assert_eq!(read(&mut hud, 19, 19, LayerReport { generated_count: Some(0), ..base }), Some(0));
+        // Switching output generation or launch cannot inherit the old counter.
+        hud.select_scope(Some(launch), Some(5), StandaloneRead::ReportOnly,
+            wall + Duration::from_secs(20));
+        assert_eq!(read(&mut hud, 21, 21, resumed), None);
+        let other = LayerReport { launch: (7, 3), generated_count: Some(1000), ..base };
+        hud.select_scope(Some(other.launch), Some(5), StandaloneRead::ReportOnly,
+            wall + Duration::from_secs(22));
+        assert_eq!(read(&mut hud, 23, 23, other), None);
+        assert_eq!(read(&mut hud, 24, 24, LayerReport { generated_count: Some(1001), ..other }), Some(1001));
+    }
+
+    #[test]
+    fn w52_counter_window_rejects_explicit_pause_and_cross_launch_totals() {
+        use std::time::{Duration, SystemTime};
+        let stamp = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+        let mut window = QamCounterWindow::default();
+        let base = LayerReport { launch: (7, 3), native_mfps: Some(41300),
+            output_mfps: Some(81700), generated_count: Some(4), ..Default::default() };
+        let mut observe = |tick, report| window.observe(Some((stamp + Duration::from_secs(tick), report)));
+        assert!(!observe(0, base));
+        assert!(observe(1, LayerReport { generated_count: Some(5), ..base }));
+        assert!(!observe(2, LayerReport { native_mfps: Some(0), generated_count: Some(6), ..base }));
+        assert!(!observe(3, LayerReport { generated_count: Some(7), ..base }));
+        assert!(observe(4, LayerReport { generated_count: Some(8), ..base }));
+        assert!(!observe(5, LayerReport { output_mfps: Some(0), generated_count: Some(9), ..base }));
+        let unknown = LayerReport { native_mfps: None, output_mfps: None,
+            generated_count: Some(10), ..base };
+        assert!(!observe(6, unknown));
+        assert!(observe(7, LayerReport { generated_count: Some(11), ..unknown }));
+        // A real increment may still be reported with unknown rates; the
+        // independent source/output rates are not invented by that evidence.
+        let [native, output, count] = layer_readouts(Some(unknown));
+        assert_eq!(native, t!("Not measured"));
+        assert_eq!(output, t!("Not measured"));
+        assert_eq!(count, "10");
+        let changed = LayerReport { launch: (7, 4), generated_count: Some(100), ..base };
+        assert!(!observe(8, changed));
+        assert!(observe(9, LayerReport { generated_count: Some(101), ..changed }));
+    }
+
     #[test]
     fn repeated_file_cannot_extend_expiry_through_wall_clock_correction() {
         use std::time::{Duration, Instant, SystemTime};
