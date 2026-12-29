@@ -1391,6 +1391,19 @@ impl LibraryFilterDrawerState {
             }
     }
 
+    pub(crate) fn handle_press_with_feedback(
+        &mut self, press: Press, now: f64, policy: crate::bigpicture::nav_sound::PlaybackPolicy,
+    ) -> bool {
+        use crate::bigpicture::nav_sound::{Cue, play_with_policy};
+        // Movement is resolved during layout, after the list filters directions.
+        if press == Press::A {
+            play_with_policy(Cue::Confirm, policy);
+        } else if self.cancels(press) {
+            play_with_policy(Cue::Back, policy);
+        }
+        self.handle_press(press, now)
+    }
+
     /// Handle overlay-exclusive controller/keyboard presses and report cancellation.
     pub(crate) fn handle_press(&mut self, press: Press, now: f64) -> bool {
         let _ = now;
@@ -7215,7 +7228,19 @@ pub(crate) fn draw_library_overlay_with_filter_batch(
     state:&mut LibraryFilterDrawerState,ui:&mut Ui,screen:Rect,scale:f32,now:f64,
     model:&LibraryModel,allow_gap16:bool,
 )->(Option<LibraryAction>,bool,Vec<LibraryAction>){
+    use crate::bigpicture::nav_sound;
+    let requested = state.dir;
+    let before = state.focus.current;
     let (action,close)=draw_library_overlay(state,ui,screen,scale,now,model,allow_gap16);
+    // Lists reject horizontal edges, while the filter footer redirects them
+    // even when Apply is disabled. Only the final controller destination counts.
+    if !close && requested.is_some() && state.focus.last_dir == requested
+        && state.focus.moved && !state.focus.by_pointer
+        && before.is_some() && state.focus.current.is_some() && before != state.focus.current
+        && !ui.ctx().will_discard()
+    {
+        nav_sound::play_input_cue(ui.ctx(), nav_sound::Cue::FocusMove, true);
+    }
     (action,close,Vec::new())
 }
 
@@ -12920,6 +12945,70 @@ mod tests {
         let (action, close, _) = w07_sort_frame(&ctx, &mut state, screen, 1.0, &model, vec![btn(scrim, false)]);
         assert_eq!((action, close), (None, true));
         assert_eq!(model.sort_mode, LibrarySortMode::Title);
+    }
+
+    #[test]
+    fn w52_library_overlay_cues_follow_painted_focus_instead_of_raw_edges() {
+        use crate::bigpicture::nav_sound::{self, Cue, PlaybackPolicy};
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
+        let model = sample_model(LibraryTab::AllGames);
+        let policy = PlaybackPolicy { ui_nav_sounds: true, do_not_disturb: false,
+            system_muted: false, volume_percent: Some(60) };
+        let frame = |drawer: &mut LibraryFilterDrawerState, key: Option<Press>| {
+            let mut edge = key;
+            let (_, cues) = nav_sound::record_test_cues(|| {
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), ..Default::default()
+                }, |ui| {
+                    let _owner = nav_sound::input_frame(ui.ctx());
+                    let policy = nav_sound::set_input_policy(ui.ctx(), policy);
+                    if edge == Some(Press::Move(Dir::Up)) {
+                        ui.ctx().request_discard("provisional library movement");
+                        assert!(ui.ctx().will_discard());
+                    }
+                    if let Some(press) = edge.take()
+                        && drawer.handle_press_with_feedback(press, 1.0, policy)
+                    {
+                        assert_eq!(press, Press::B);
+                        return;
+                    }
+                    assert_eq!(draw_library_overlay_with_filter_batch(
+                        drawer, ui, screen, 1.0, 1.0, &model, true,
+                    ), (None, false, vec![]));
+                });
+                out.textures_delta.clear();
+            });
+            cues
+        };
+        for mut drawer in [LibraryFilterDrawerState::sort_menu(0.0), LibraryFilterDrawerState::options_menu(0.0)] {
+            assert!(frame(&mut drawer, None).is_empty());
+            let initial = drawer.focus.current.unwrap();
+            for dir in [Dir::Left, Dir::Right] {
+                assert!(frame(&mut drawer, Some(Press::Move(dir))).is_empty());
+                assert_eq!(drawer.focus.current, Some(initial));
+            }
+            assert_eq!(frame(&mut drawer, Some(Press::Move(Dir::Down))), [Cue::FocusMove]);
+            assert_ne!(drawer.focus.current, Some(initial));
+            assert!(frame(&mut drawer, Some(Press::Move(Dir::Up))).is_empty());
+            assert_eq!(drawer.focus.current, Some(initial));
+            assert!(frame(&mut drawer, Some(Press::Scroll(1))).is_empty());
+            assert_eq!(frame(&mut drawer, Some(Press::B)), [Cue::Back]);
+        }
+        let mut drawer = LibraryFilterDrawerState::new(0.0);
+        assert!(frame(&mut drawer, None).is_empty());
+        assert!(frame(&mut drawer, None).is_empty());
+        let cancel = Id::unique("bp-filter-cancel");
+        drawer.focus.current = Some(cancel);
+        assert!(frame(&mut drawer, Some(Press::Move(Dir::Right))).is_empty());
+        assert_eq!(drawer.focus.current, Some(cancel));
+        drawer.stage_filter(LibraryAction::ToggleCategory(2));
+        assert!(frame(&mut drawer, None).is_empty());
+        assert_eq!(frame(&mut drawer, Some(Press::Move(Dir::Right))), [Cue::FocusMove]);
+        assert_eq!(drawer.focus.current, Some(Id::unique("bp-filter-apply")));
+        assert!(frame(&mut drawer, Some(Press::Move(Dir::Right))).is_empty());
+        assert_eq!(frame(&mut drawer, Some(Press::Move(Dir::Left))), [Cue::FocusMove]);
+        assert_eq!(drawer.focus.current, Some(cancel));
     }
 
     #[test]
