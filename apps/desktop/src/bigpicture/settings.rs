@@ -83,10 +83,36 @@ mod dropdowns;
 #[cfg(test)]
 pub(crate) use dropdowns::apply_live_skin_with_path;
 use dropdowns::*;
-pub(super) use dropdowns::{
-    settings_dropdown_visible,
-    SettingsDropdownFrame, capture_settings_dropdown, draw_settings_dropdown, consume_themes_back,
-};
+pub(super) use dropdowns::consume_themes_back;
+
+pub(super) fn settings_dropdown_visible(bp: &BigPicture) -> bool {
+    downloads::cap_editor_visible(bp) || dropdowns::settings_dropdown_visible(bp)
+}
+
+pub(super) fn capture_settings_dropdown(
+    bp: &mut BigPicture,
+    ctx: &egui::Context,
+    presses: &mut Vec<(super::Press, bool)>,
+    foreground: bool,
+    focused: bool,
+) -> SettingsDropdownFrame {
+    let mut input = dropdowns::capture_settings_dropdown(bp, ctx, presses, foreground, focused);
+    let cap_foreground = foreground && !input.blocks_background;
+    input.blocks_background |= downloads::capture_cap_editor(bp, ctx, presses, cap_foreground, focused);
+    input
+}
+
+pub(super) fn draw_settings_dropdown(
+    bp: &mut BigPicture, ui: &Ui, f: &mut Frame, screen: Rect, input: &SettingsDropdownFrame,
+    draw_cancel_footer: impl FnOnce(&mut BigPicture),
+) -> bool {
+    if downloads::cap_editor_visible(bp) {
+        draw_cancel_footer(bp);
+        downloads::draw_cap_editor(bp, ui, f, screen);
+        return true;
+    }
+    dropdowns::draw_settings_dropdown(bp, ui, f, screen, input, draw_cancel_footer)
+}
 pub(crate) use dropdowns::{
     CHOICE_ARROW_HIT_WIDTH, current_active_skin,
     choice_arrow_geometry, step_index, choice_value_max_width,
@@ -368,6 +394,9 @@ pub struct SettingsState {
     section_initialized: bool,
     quick_chat_owned: bool,
     quick_chat_back_pending: bool,
+    download_cap_editor: Option<downloads::DownloadCapEditor>,
+    download_cap_back_pending: bool,
+    download_cap_fenced_on: Option<(egui::ViewportId, u64)>,
     /// Local to this launcher session; no OS clock, timezone or RTC writes.
     gap2_clock_zone: usize,
     steam_theme_nav: steam_theme_nav::Navigation,
@@ -603,6 +632,7 @@ pub(crate) fn disabled_toggle_toast(note: &str) -> String {
 type SettingsEffect = Box<dyn FnOnce(&mut BigPicture, &mut Frame, &egui::Context)>;
 enum Act {
     Effect(SettingsEffect),
+    OpenDownloadCap(downloads::DownloadCapOffer),
     Themes(steam_theme_nav::ThemeIntent),
     EnterNetworkDetails,
     EnterBluetoothOverview,
@@ -796,6 +826,7 @@ pub(super) fn consume_active_settings_back(bp: &mut BigPicture) -> bool {
         bp.settings.quick_chat_back_pending = true;
         return true;
     }
+    if downloads::reserve_cap_back(bp) { return true; }
     if matches!(bp.page(), Page::Settings) {
         if system::cancel_pair_back(bp) { return true; }
         #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
