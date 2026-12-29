@@ -152,7 +152,8 @@ impl Slideshow {
         if !rect.is_positive() || !rect.is_finite() { return false; }
         let Some(current) = self.current.as_ref().filter(|a| a.retained(ui.ctx())) else { return false; };
         let Some(uv) = cover_uv(rect.size(), current.texture.size) else { return false; };
-        let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+        let Some(visible) = paint_clip(rect, ui.clip_rect()) else { return false; };
+        let painter = ui.painter().with_clip_rect(visible);
         if let Some(old) = self.outgoing.as_ref().filter(|a| !reduced && a.retained(ui.ctx())) {
             if let Some(previous_uv) = cover_uv(rect.size(), old.texture.size) {
                 painter.image(old.texture.id, rect, previous_uv, Color32::WHITE);
@@ -164,6 +165,21 @@ impl Slideshow {
         painter.image(current.texture.id, rect, uv, Color32::WHITE);
         true
     }
+}
+
+pub(super) fn paint_clip(rect: Rect, clip: Rect) -> Option<Rect> {
+    let visible = rect.intersect(clip);
+    (visible.is_positive() && visible.is_finite()).then_some(visible)
+}
+
+#[test]
+fn w52_saver_preview_requires_visible_paint_clip() {
+    let rect = Rect::from_min_size(pos2(0.0, 0.0), Vec2::splat(100.0));
+    let outside = Rect::from_min_size(pos2(100.0, 0.0), Vec2::splat(40.0));
+    assert!(paint_clip(rect, outside).is_none());
+    let inside = Rect::from_min_size(pos2(20.0, 30.0), Vec2::splat(40.0));
+    assert_eq!(paint_clip(rect, inside), Some(inside));
+    assert!(paint_clip(rect, Rect::from_min_size(pos2(0.0, 0.0), Vec2::ZERO)).is_none());
 }
 
 fn cover_uv(view: Vec2, source: Vec2) -> Option<Rect> {

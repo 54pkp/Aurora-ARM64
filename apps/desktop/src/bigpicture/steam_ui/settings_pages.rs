@@ -7215,6 +7215,7 @@ mod columns {
             quick_chat::prepare(bp,f,ctx);
             // Read section *after* processing the rail hit, so drawing and input agree on the same frame.
             if bp.settings.section != section {
+                retire_saver_power_on_section_change(bp);
                 let ctx = ui.ctx();
                 mixed_section = true;
                 display::refresh_scale_preview(ctx, bp.settings.section, bp.page_focus_epoch, false);
@@ -8132,6 +8133,7 @@ mod page_session {
                     scroll.target = 0.0;
                 }
             }
+            observe_saver_power_return(bp, f, ui.ctx());
             if steam_skin {
                 downloads::restore_storage_media_visit(bp, f, ui.ctx());
             }

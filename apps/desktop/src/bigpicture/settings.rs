@@ -832,6 +832,158 @@ fn focus_current_section_rail(bp: &mut BigPicture) { SettingsPageLayout::focus_c
 fn back_from_root_body(bp: &mut BigPicture) -> bool { SettingsPageLayout::back_from_root_body(bp) }
 
 /// One active Settings layer handles Back, before the launcher pops the page.
+/// The real Customization root, shared by the preview owner and the opener.
+pub(super) fn saver_customization_root(bp: &BigPicture) -> bool {
+    listed_dropdown_root(bp) && bp.settings.section == APPEARANCE
+        && !bp.settings.steam_theme_nav.is_open() && !settings_dropdown_open(bp)
+        && !bp.in_game()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SaverPowerVisit {
+    owner: model::SteamId,
+    login: u64,
+    visit: u64,
+    since: u64,
+    wake: u64,
+}
+
+impl SaverPowerVisit {
+    fn live(bp: &BigPicture, f: &Frame<'_>) -> Option<Self> {
+        let owner = crate::offline_ui::session_owner(&f.app.state)?;
+        (bp.active && bp.is_steam_skin() && bp.page() == Page::Settings && !bp.in_game()
+            && !f.app.demo && !f.app.exiting && f.app.state.online()
+            && f.app.state.launch_epoch != 0
+            && !bp.is_surface_pin_restricted(super::system::family_pin::RestrictedSurface::Settings))
+            .then_some(Self { owner, login: f.app.state.launch_epoch, visit: bp.page_focus_epoch,
+                since: bp.page_since.to_bits(), wake: super::screen_saver::saver_wake_epoch() })
+    }
+    fn same_page(self, bp: &BigPicture) -> bool {
+        bp.page() == Page::Settings && bp.settings.section == POWER && bp.is_steam_skin()
+            && !bp.in_game() && self.visit == bp.page_focus_epoch && self.since == bp.page_since.to_bits()
+            && self.wake == super::screen_saver::saver_wake_epoch()
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SaverPowerOrigin {
+    scope: SaverPowerVisit,
+    opener: Id,
+    scroll: (f32, f32),
+    painted_frame: u64,
+    back_pending: Option<u64>,
+}
+impl SaverPowerOrigin {
+    fn can_restore(self, current: Option<SaverPowerVisit>, power: bool, root: bool, frame: u64) -> bool {
+        power && root && current == Some(self.scope)
+            && self.back_pending.is_some_and(|at| frame.checked_sub(at).is_some_and(|age| age <= 2))
+    }
+}
+thread_local! {
+    static SAVER_POWER_ORIGIN: std::cell::Cell<Option<SaverPowerOrigin>> = const { std::cell::Cell::new(None) };
+}
+
+/// Navigate within the actual Settings visit. open_settings_at would push a
+/// second Page::Settings, but SettingsState.section is a singleton, not stack
+/// state. Preserve the exact opener and the parent's existing rows scroll.
+fn open_saver_power(bp: &mut BigPicture, f: &Frame<'_>, ctx: &egui::Context, opener: Id) {
+    if ctx.viewport_id() != egui::ViewportId::ROOT || ctx.will_discard()
+        || !saver_customization_root(bp) || !super::handoff::focused(ctx) { return; }
+    let Some(scope) = SaverPowerVisit::live(bp, f) else { return; };
+    let scroll = bp.scroller("rows");
+    let origin = SaverPowerOrigin { scope, opener, scroll: (scroll.pos, scroll.target), painted_frame: ctx.cumulative_frame_nr(), back_pending: None };
+    SAVER_POWER_ORIGIN.with(|slot| slot.set(Some(origin)));
+    bp.settings.open_at(POWER);
+    let scroll = bp.scroller("rows");
+    scroll.pos = 0.0; scroll.target = 0.0;
+    bp.focus.take_press();
+    bp.focus.retire_drawer_pointer_for_repaint();
+    SettingsPageLayout::focus_current_section_rail(bp);
+    bp.preferred = Some(nav_id(POWER));
+    ctx.request_repaint();
+}
+
+/// Do not keep the origin while independently navigating the rail.
+fn retire_saver_power_on_section_change(bp: &BigPicture) {
+    if bp.settings.section != POWER {
+        SAVER_POWER_ORIGIN.with(|slot| slot.set(None));
+    }
+}
+
+/// Back is context-free at this point. Reserve just this edge after all
+/// modal and body-to-rail owners; verify the real current login on paint.
+fn consume_saver_power_back(bp: &mut BigPicture) -> bool {
+    SAVER_POWER_ORIGIN.with(|slot| {
+        let Some(mut origin) = slot.get() else { return false; };
+        if !origin.scope.same_page(bp) { slot.set(None); return false; }
+        origin.back_pending = Some(origin.painted_frame);
+        slot.set(Some(origin));
+        bp.focus.take_press();
+        bp.focus.retire_drawer_pointer_for_repaint();
+        true
+    })
+}
+
+fn observe_saver_power_return(bp: &mut BigPicture, f: &Frame<'_>, ctx: &egui::Context) {
+    let Some(origin) = SAVER_POWER_ORIGIN.with(|slot| slot.get()) else { return; };
+    let live = SaverPowerVisit::live(bp, f);
+    if !origin.scope.same_page(bp) || live != Some(origin.scope)
+        || ctx.viewport_id() != egui::ViewportId::ROOT {
+        SAVER_POWER_ORIGIN.with(|slot| slot.set(None));
+        return;
+    }
+    // A modal or foreground loss cannot turn a remembered Back into a new
+    // navigation after the modal closes. Drop the pending edge, keep only
+    // the original route if a fresh explicit Back is later valid.
+    let root = listed_dropdown_root(bp) && !settings_dropdown_open(bp)
+        && !ctx.will_discard() && super::handoff::focused(ctx);
+    let frame = ctx.cumulative_frame_nr();
+    if origin.back_pending.is_none() {
+        if root { SAVER_POWER_ORIGIN.with(|slot| slot.set(Some(SaverPowerOrigin { painted_frame: frame, ..origin }))); }
+        return;
+    }
+    if ctx.will_discard() { return; }
+    if !origin.can_restore(live, true, root, frame) {
+        SAVER_POWER_ORIGIN.with(|slot| slot.set(Some(SaverPowerOrigin { back_pending: None, ..origin })));
+        return;
+    }
+    SAVER_POWER_ORIGIN.with(|slot| slot.set(None));
+    bp.settings.open_at(APPEARANCE);
+    let scroll = bp.scroller("rows");
+    scroll.pos = origin.scroll.0; scroll.target = origin.scroll.1;
+    bp.focus.take_press();
+    bp.focus.retire_drawer_pointer_for_repaint();
+    bp.focus.redirect_direction(origin.opener);
+    bp.preferred = Some(origin.opener);
+    bp.settings.last_focus = Some(origin.opener);
+    bp.settings.last_row_index = None;
+    bp.settings.nav_paused = None;
+    bp.settings.rows_paused = None;
+    bp.settings.pending_step = None;
+    ctx.request_repaint();
+}
+
+#[test]
+fn w52_saver_power_return_requires_exact_live_origin_and_fresh_back() {
+    let scope = SaverPowerVisit { owner: 42, login: 1, visit: 2, since: 3, wake: 4 };
+    let origin = SaverPowerOrigin { scope, opener: Id::new("fixture"), scroll: (40.0, 50.0), painted_frame: 20, back_pending: None };
+    assert!(!origin.can_restore(Some(scope), true, true, 21));
+    let armed = SaverPowerOrigin { back_pending: Some(20), ..origin };
+    assert!(armed.can_restore(Some(scope), true, true, 21));
+    assert!(!armed.can_restore(Some(scope), true, true, 23));
+    assert!(!armed.can_restore(Some(scope), true, true, 19));
+    assert!(!armed.can_restore(None, true, true, 21));
+    assert!(!armed.can_restore(Some(scope), true, false, 21));
+    assert!(!armed.can_restore(Some(scope), false, true, 21));
+    for other in [SaverPowerVisit { owner: 43, ..scope }, SaverPowerVisit { login: 2, ..scope },
+        SaverPowerVisit { visit: 3, ..scope }, SaverPowerVisit { since: 4, ..scope },
+        SaverPowerVisit { wake: 5, ..scope }] {
+        assert!(!armed.can_restore(Some(other), true, true, 21));
+    }
+    assert_eq!(armed.opener, origin.opener);
+    assert_eq!(armed.scroll, (40.0, 50.0));
+}
+
 pub(super) fn consume_active_settings_back(bp: &mut BigPicture) -> bool {
     // Context-free callers cannot act on the private draft. Defer only the
     // already-owned Back to its next real root pass, never pop the parent.
@@ -864,6 +1016,7 @@ pub(super) fn consume_active_settings_back(bp: &mut BigPicture) -> bool {
         || (matches!(bp.page(), Page::Settings) && bp.settings.section == STORE_SETTINGS
             && account::consume_store_preferences_back(bp))
         || back_from_root_body(bp)
+        || consume_saver_power_back(bp)
 }
 
 #[derive(Clone, Copy)]
