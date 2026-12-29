@@ -847,6 +847,7 @@ pub struct OskState {
     last_hovered_key: [Option<Id>; 2],
     pad_holds: [Option<HoldState>; 2],
     pointer_hold: Option<HoldState>,
+    native_candidate_press: Option<NativeCandidatePress>,
     emoji_pointer_nav: Option<(Id, Rect)>,
     // A valid game Cancel capture remains exclusive through its release
     // frame, even if the finger drifts away from the cap without clicking.
@@ -948,6 +949,7 @@ impl Default for OskState {
             last_hovered_key: [None; 2],
             pad_holds: [None; 2],
             pointer_hold: None,
+            native_candidate_press: None,
             emoji_pointer_nav: None,
             game_cancel_pointer_pending: false,
             ignore_pointer_release: false,
@@ -1019,6 +1021,7 @@ impl OskState {
         self.last_hovered_key = [None; 2];
         self.pad_holds = [None; 2];
         self.pointer_hold = None;
+        self.native_candidate_press = None;
         self.emoji_pointer_nav = None;
         self.owned_asset_drag = None;
         self.game_cancel_pointer_pending = false;
@@ -5360,6 +5363,35 @@ fn draw_panel(
             }
         }
     }
+    // The candidate rail's generic pointer witness validates projected
+    // geometry, not the native contact that produced it. Native touches
+    // must also keep the same finger, page/owner and visible cap.
+    let native_candidate_down = pointer_down_cap.filter(|&id| candidate_rail_id(id));
+    let native_candidate_click = op_triggered.and_then(|(id, _)| {
+        (candidate_rail_id(id) && ui.ctx().read_response(id).is_some_and(|r| r.clicked()))
+            .then_some(id)
+    });
+    let candidate_view = Id::new((state.active_target, state.pinyin.preedit(),
+        state.pinyin.page(), state.pinyin.candidates()));
+    let candidate_frame = panel_ui.ctx().cumulative_frame_nr();
+    let retired_candidate_touch = if steam_skin {
+        panel_ui.input(|i| guard_native_candidate_touch(
+            &mut state.native_candidate_press, candidate_frame,
+            candidate_view, caps, cap_scope,
+            !stale_pointer && !popup_at_start && !modifier_transition && !pointer_scrolled
+                && !input.confirm && input.dir.is_none(),
+            &i.raw.events, pressed, down, released, native_candidate_down, native_candidate_click,
+        ))
+    } else {
+        state.native_candidate_press = None;
+        false
+    };
+    if retired_candidate_touch {
+        state.discard_presses();
+        state.cancel_confirm();
+        pointer_down_cap = None;
+        op_triggered = None;
+    }
     // Emoji navigation tabs and page arrows have a semantic, visible
     // press/release owner. A retained egui response can lag the new page
     // (or its first layout pass); require press and release on the same
@@ -6037,7 +6069,7 @@ fn draw_panel(
     // A valid Cancel capture (including a drag-off release), or a retired
     // touch after reactivation, cannot share its frame with Done/edit/RT.
     // A real Cancel operation above already won; a fresh later RT is allowed.
-    if game_cancel_gesture || retired_game_touch || retired_extra_touch {
+    if game_cancel_gesture || retired_game_touch || retired_extra_touch || retired_candidate_touch {
         return actions;
     }
     // A panel or language change invalidates the old caps/IME mode. Never
@@ -6377,6 +6409,98 @@ impl CapScope {
         super::steam_ui::primitives::visible_selection_pointer(
             ui, ui.id().with(id), rect, self.clip, active, primary, down_on)
     }
+}
+
+fn candidate_rail_id(id: Id) -> bool {
+    (1usize..=7).any(|slot| id == Id::unique(("bp-osk-pinyin", slot)))
+}
+
+#[derive(Clone, Copy)]
+struct NativeCandidatePress {
+    device: egui::TouchDeviceId,
+    finger: egui::TouchId,
+    cap: Id,
+    rect: Rect,
+    clip: Rect,
+    view: Id,
+    frame: u64,
+}
+
+/// Native contact identity is a second, negative gate on the projected
+/// primary click. It never manufactures an activation; ordinary mouse
+/// input still uses the existing fully-visible pointer witness.
+#[allow(clippy::too_many_arguments)]
+fn guard_native_candidate_touch(
+    capture: &mut Option<NativeCandidatePress>,
+    frame: u64,
+    view: Id,
+    caps: &[RenderedCap],
+    scope: CapScope,
+    armed: bool,
+    events: &[egui::Event],
+    pressed: bool,
+    down: bool,
+    released: bool,
+    projected_down: Option<Id>,
+    projected_click: Option<Id>,
+) -> bool {
+    use egui::{Event, TouchPhase};
+    let prior = capture.take();
+    if prior.is_none() && !events.iter().any(|e| matches!(e, Event::Touch { .. })) {
+        return false;
+    }
+    let hit_at = |pos: Pos2| {
+        let mut hits = caps.iter().filter(|cap| candidate_rail_id(cap.id)
+            && scope.live(cap.rect) && cap.rect.contains(pos) && scope.clip.contains(pos));
+        let cap = hits.next()?;
+        hits.next().is_none().then_some((cap.id, cap.rect))
+    };
+    let involved = prior.is_some() || projected_down.is_some() || projected_click.is_some()
+        || events.iter().any(|e| matches!(e, Event::Touch { phase: TouchPhase::Start, pos, .. }
+            if hit_at(*pos).is_some()));
+    if !involved {
+        return false;
+    }
+    if !armed || prior.is_some_and(|old| old.view != view || old.clip != scope.clip
+        || (old.frame != frame && old.frame.checked_add(1) != Some(frame))
+        || !caps.iter().any(|cap| cap.id == old.cap && cap.rect == old.rect && scope.live(cap.rect)))
+    {
+        return true;
+    }
+    let mut current = prior;
+    let mut ended = None;
+    let mut saw_touch = false;
+    for event in events {
+        let Event::Touch { device_id, id, phase, pos, .. } = *event else { continue };
+        let same = current.is_some_and(|old| old.device == device_id && old.finger == id
+            && old.rect.contains(pos) && scope.clip.contains(pos));
+        match phase {
+            TouchPhase::Start if !saw_touch && current.is_none() && ended.is_none() && pressed => {
+                let Some((cap, rect)) = hit_at(pos) else { return true };
+                if projected_down.or(projected_click) != Some(cap) {
+                    return true;
+                }
+                current = Some(NativeCandidatePress { device: device_id, finger: id, cap,
+                    rect, clip: scope.clip, view, frame });
+            }
+            TouchPhase::Move if same => {}
+            TouchPhase::End if same && ended.is_none() => {
+                ended = current.take().map(|old| old.cap);
+            }
+            // A second contact, cancellation, or movement beyond its cap
+            // revokes this native gesture, even if its projected click
+            // later lands inside the original rectangle.
+            _ => return true,
+        }
+        saw_touch = true;
+    }
+    if ended != projected_click || (released && ended.is_none())
+        || current.is_some_and(|old| !down || projected_down != Some(old.cap))
+    {
+        return true;
+    }
+    *capture = current.map(|old| NativeCandidatePress { frame, ..old });
+    false
 }
 
 // Raw contact can leave and re-enter the same rectangle within one frame;
@@ -12751,6 +12875,75 @@ mod tests {
         let word: Vec<_> = state.pinyin.candidates()[0].chars().map(OverlayAction::Char).collect();
         assert!(frame(&mut state, 1.26, 1.6, edge(current.center(), true)).is_empty());
         assert_eq!(frame(&mut state, 1.26, 1.7, edge(current.center(), false)), word);
+    }
+
+    #[test]
+    fn w52_candidate_native_touch_requires_original_finger_and_fresh_pick() {
+        use egui::{Event, TouchPhase};
+        let ctx = m5_steam_context();
+        let mut state = w41_steam_fixture();
+        let cap = Id::unique(("bp-osk-pinyin", 2usize));
+        let frame = |state: &mut OskState, at, events, input| {
+            w41_steam_synthetic_frame(&ctx, state, 1.25, at, events, input).0
+        };
+        let touch = |finger, phase, pos| Event::Touch {
+            device_id: egui::TouchDeviceId(1), id: egui::TouchId(finger),
+            phase, pos, force: None,
+        };
+        let edge = |pos, pressed| Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        };
+        frame(&mut state, 1.0, vec![], OskInput::default());
+        frame(&mut state, 1.1, vec![], OskInput::default());
+        preedit(&mut state, "nihao");
+        frame(&mut state, 1.2, vec![], OskInput::default());
+        let point = w41_cap_rect(&state, cap).center();
+        let begin = |id| vec![touch(id, TouchPhase::Start, point), Event::PointerMoved(point), edge(point, true)];
+        let end = |id| vec![touch(id, TouchPhase::End, point), edge(point, false)];
+        assert!(frame(&mut state, 1.3, begin(7), OskInput::default()).is_empty());
+        assert!(state.native_candidate_press.is_some(), "native candidate is captured");
+        assert!(frame(&mut state, 1.4, end(8), OskInput { rt: true, ..Default::default() }).is_empty());
+        assert_eq!(state.pinyin.preedit(), "nihao");
+        assert!(state.native_candidate_press.is_none());
+
+        assert!(frame(&mut state, 1.5, vec![touch(7, TouchPhase::End, point)], OskInput::default()).is_empty());
+        assert!(frame(&mut state, 1.6, begin(9), OskInput::default()).is_empty());
+        let outside = w41_cap_rect(&state, cap).right_bottom() + vec2(4.0, 4.0);
+        assert!(frame(&mut state, 1.7, vec![
+            touch(9, TouchPhase::Move, outside), touch(9, TouchPhase::Move, point),
+        ], OskInput::default()).is_empty());
+        assert!(frame(&mut state, 1.8, end(9), OskInput::default()).is_empty());
+        assert_eq!(state.pinyin.preedit(), "nihao");
+
+        let expected: Vec<_> = state.pinyin.candidates()[0].chars().map(OverlayAction::Char).collect();
+        frame(&mut state, 1.9, vec![], OskInput::default());
+        assert!(frame(&mut state, 2.0, begin(10), OskInput::default()).is_empty());
+        assert_eq!(frame(&mut state, 2.1, end(10), OskInput::default()), expected);
+    }
+
+    #[test]
+    fn w52_candidate_native_gate_rejects_changed_scope_without_projecting_a_word() {
+        let view = Id::new(("synthetic-field", "ni", 1usize));
+        let cap_id = Id::unique(("bp-osk-pinyin", 2usize));
+        let rect = Rect::from_min_size(pos2(20.0, 30.0), vec2(100.0, 44.0));
+        let clip = rect.expand(10.0);
+        let scope = CapScope { eligible: true, clip, surface_clip: clip, passive_offset: None };
+        let caps = [RenderedCap { id: cap_id, rect, op: KeyOp::Candidate(0),
+            secondary_op: None, secondary_label: None, extended_base: None }];
+        let at = rect.center();
+        let event = |phase| egui::Event::Touch { device_id: egui::TouchDeviceId(3),
+            id: egui::TouchId(4), phase, pos: at, force: None };
+        let mut held = None;
+        assert!(!guard_native_candidate_touch(&mut held, 1, view, &caps, scope, true,
+            &[event(egui::TouchPhase::Start)], true, true, false, Some(cap_id), None));
+        assert!(held.is_some());
+        assert!(guard_native_candidate_touch(&mut held, 2, view.with("page changed"), &caps, scope, true,
+            &[event(egui::TouchPhase::End)], false, false, true, None, Some(cap_id)));
+        assert!(held.is_none());
+        // No native touch is not an extra requirement on an ordinary mouse
+        // click; the original projected geometry gate still decides it.
+        assert!(!guard_native_candidate_touch(&mut held, 3, view, &caps, scope, true,
+            &[], false, false, true, None, Some(cap_id)));
     }
 
     #[test]
