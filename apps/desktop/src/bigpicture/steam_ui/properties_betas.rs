@@ -346,12 +346,37 @@
         });
     }
 
-    fn private_beta_result_return(was_pending: Option<Scope>, visit: Option<&Visit>,
-        current: Option<Id>, check: Id, field: Id) -> Option<Id> {
-        // Never retarget a new login/visit or steal an independent navigation
-        // from the user while the check was in flight.
-        visit.filter(|v| was_pending == Some(v.scope) && v.pending.is_none())
-            .filter(|_| current == Some(check)).map(|_|field)
+    #[derive(Clone, Copy)]
+    enum CheckFocusBefore {
+        Pending(Scope),
+        Draft(Scope),
+    }
+
+    impl CheckFocusBefore {
+        fn capture(visit: &Visit) -> Option<Self> {
+            if visit.pending.is_some() {
+                Some(Self::Pending(visit.scope))
+            } else if visit.keyboard.is_none() && visit.draft.used != 0 {
+                Some(Self::Draft(visit.scope))
+            } else {
+                None
+            }
+        }
+    }
+
+    fn private_beta_check_return(before: Option<CheckFocusBefore>, visit: Option<&Visit>,
+        frame: u64, current: Option<Id>, check: Id, field: Id) -> Option<Id> {
+        // Without an explicit return, an expired draft drops Check from the
+        // focus graph and geometric fallback may jump into the public table.
+        // Only retire a focused Check in the visit that actually changed.
+        let visit = visit.filter(|v| v.pending.is_none() && v.keyboard.is_none()
+            && v.changed_frame == frame && v.note.is_some())?;
+        let changed = match before? {
+            CheckFocusBefore::Pending(scope) => scope == visit.scope,
+            CheckFocusBefore::Draft(scope) => scope == visit.scope
+                && visit.draft.used == 0 && visit.note == Some(Note::Expired),
+        };
+        (changed && current == Some(check)).then_some(field)
     }
 
     fn beta_review_vertical_target(direction: Option<Dir>, cancel: Id, confirm: Id) -> Option<Id> {
@@ -910,16 +935,18 @@
                 owner: scope.0, epoch, app_id: scope.2,
                 request_id: visit.pending.as_ref().unwrap().request, result,
             };
+            let before_receipt = CheckFocusBefore::capture(&v);
             tx.send(receipt(&v, scope.1, R::Rejected)).unwrap();
             v.observe(now, 2);
             assert_eq!(v.note, Some(Note::Rejected));
             let field=Id::new("w44-synthetic-field");
             let check=Id::new("w44-synthetic-check");
-            assert_eq!(private_beta_result_return(Some(scope),Some(&v),Some(check),check,field),Some(field));
-            assert_eq!(private_beta_result_return(Some(scope),Some(&v),Some(field),check,field),None);
-            assert_eq!(private_beta_result_return(Some((scope.0,scope.1+1,scope.2,scope.3,scope.4)),
-                Some(&v),Some(check),check,field),None);
-            assert_eq!(private_beta_result_return(Some(scope),None,Some(check),check,field),None);
+            assert_eq!(private_beta_check_return(before_receipt,Some(&v),2,Some(check),check,field),Some(field));
+            assert_eq!(private_beta_check_return(before_receipt,Some(&v),2,Some(field),check,field),None);
+            assert_eq!(private_beta_check_return(before_receipt,Some(&v),3,Some(check),check,field),None);
+            assert_eq!(private_beta_check_return(Some(CheckFocusBefore::Pending(
+                (scope.0,scope.1+1,scope.2,scope.3,scope.4))),Some(&v),2,Some(check),check,field),None);
+            assert_eq!(private_beta_check_return(before_receipt,None,2,Some(check),check,field),None);
             assert!(!v.can_send(2)); // status receipt is not a new Check edge
             v.send_check(3, now, |_, _, _| panic!("retry without fresh draft"));
             for (frame, bad, expected) in [(4, true, Note::Invalid), (6, false, Note::Granted)] {
@@ -968,9 +995,16 @@
             let v = slot.as_mut().unwrap();
             v.draft.push('x');
             v.draft_until = Some(now);
+            let before_expiry = CheckFocusBefore::capture(v);
+            assert_eq!(private_beta_check_return(before_expiry,Some(v),13,Some(check),check,field),None);
             v.observe(now, 14);
             assert_eq!(v.note, Some(Note::Expired));
             assert!(v.draft.bytes.iter().all(|byte| *byte == 0));
+            assert_eq!(private_beta_check_return(before_expiry,Some(v),14,Some(check),check,field),Some(field));
+            assert_eq!(private_beta_check_return(before_expiry,Some(v),14,Some(tab),check,field),None);
+            let mut next_app = Visit::new((scope.0,scope.1,scope.2+1,scope.3,scope.4), 2, 14);
+            next_app.note = Some(Note::Expired);
+            assert_eq!(private_beta_check_return(before_expiry,Some(&next_app),14,Some(check),check,field),None);
             v.draft.push('x');
             let other = (scope.0, scope.1 + 1, scope.2, scope.3, scope.4);
             track_visit(&mut slot, Some(other), 3, 14, now);
@@ -1075,7 +1109,7 @@
         }));
     }
     let mut private = volatile.lock().unwrap_or_else(|e| e.into_inner());
-    let was_pending = private.as_ref().filter(|visit| visit.pending.is_some()).map(|visit|visit.scope);
+    let check_before = private.as_ref().and_then(CheckFocusBefore::capture);
     let prior_editor = private.as_ref().filter(|visit| visit.keyboard.is_some())
         .map(|visit| visit.scope);
     track_visit(&mut private, private_scope, pass, frame, now);
@@ -1626,18 +1660,20 @@
             && !ui.ctx().will_discard() && !(f.lb || f.rb || f.lt || f.rt);
         let overlay_bounds = WideBody::beta_overlay_bounds(screen,ui.ctx().content_rect(),
             clip.intersect(ui.clip_rect()),field);
-        let settled = private.as_ref().is_some_and(|v|v.changed_frame!=frame);
-        let private_input = scope_focus.filter(|_| inputs_allowed && !picked && !no_reuse && settled)
-            .map(|scope| scope.with(beta_presentation));
-        let mut return_from_check = private_beta_result_return(was_pending,private.as_ref(),
-            bp.focus.current,check_id,field_id).is_some();
-        if return_from_check {
-            bp.focus.take_press();
-            bp.focus.redirect_direction(field_id);
-            bp.preferred = Some(field_id);
-        }
         let field_enabled = !editor_open && !blocked_by_game
             && private.as_ref().is_some_and(|v| v.pending.is_none());
+        let returned_field = field_enabled.then(|| private_beta_check_return(
+            check_before, private.as_ref(), frame, bp.focus.current, check_id, field_id,
+        )).flatten();
+        let mut return_from_check = returned_field.is_some();
+        if let Some(target) = returned_field {
+            bp.focus.take_press();
+            bp.focus.redirect_direction(target);
+            bp.preferred = Some(target);
+        }
+        let settled = private.as_ref().is_some_and(|v| v.changed_frame != frame);
+        let private_input = scope_focus.filter(|_| inputs_allowed && !picked && !no_reuse
+            && settled && !return_from_check).map(|scope| scope.with(beta_presentation));
         // A fenced Back or settled response still paints/registers the exact
         // opener this frame. No activation is admitted until a fresh gesture.
         beta_reveal_clipped_press(ui,&mut bp.focus,field_id,field,clip,field_enabled&&private_input.is_some());
