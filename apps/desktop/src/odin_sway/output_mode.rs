@@ -28,6 +28,8 @@ const FD_ENV: &str = "AURORA_OUTPUT_MODE_GUARD_FD";
 const WINDOW: Duration = Duration::from_secs(15);
 const IO_WAIT: Duration = Duration::from_millis(180);
 const WIRE_WAIT: Duration = Duration::from_millis(800);
+const GUARD_CHECK_INTERVAL: Duration = Duration::from_millis(250);
+const GUARD_TRIAL_WAIT: Duration = Duration::from_millis(15);
 const MAX_PACKET: usize = 16384;
 const MAX_HEADS: usize = 16;
 const MAX_MODES: usize = 256;
@@ -621,6 +623,62 @@ impl OwnedApply {
             order.is_some_and(|order|order.exact(serial))
     }
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct GuardWake {
+    wayland: bool,
+    request: bool,
+    request_closed: bool,
+}
+
+// Keep the actual poll set and its interpretation in one place. A closed
+// request channel never authorizes a final queued action, even if POLLIN
+// arrives together with HUP. A negative Wayland fd is ignored by poll when
+// prepare_read reports already-buffered events.
+fn poll_ready_with(
+    wayland_fd: RawFd,
+    request_fd: Option<RawFd>,
+    timeout_ms: i32,
+    poller: impl FnOnce(&mut [libc::pollfd], i32) -> io::Result<libc::c_int>,
+) -> io::Result<GuardWake> {
+    let mut fds = [
+        libc::pollfd { fd: wayland_fd, events: libc::POLLIN, revents: 0 },
+        libc::pollfd { fd: request_fd.unwrap_or(-1), events: libc::POLLIN, revents: 0 },
+    ];
+    let count = if request_fd.is_some() { 2 } else { 1 };
+    match poller(&mut fds[..count], timeout_ms) {
+        Ok(0) => return Ok(GuardWake::default()),
+        Ok(_) => (),
+        Err(e) if e.kind() == io::ErrorKind::Interrupted => return Ok(GuardWake::default()),
+        Err(e) => return Err(e),
+    }
+    let disconnected = libc::POLLERR | libc::POLLHUP | libc::POLLNVAL;
+    if fds[0].revents & disconnected != 0 {
+        return Err(err("Wayland disconnected"));
+    }
+    let request_closed = request_fd.is_some() && fds[1].revents & disconnected != 0;
+    Ok(GuardWake {
+        wayland: fds[0].revents & libc::POLLIN != 0,
+        request: request_fd.is_some() && !request_closed && fds[1].revents & libc::POLLIN != 0,
+        request_closed,
+    })
+}
+
+fn poll_ready(wayland_fd: RawFd, request_fd: Option<RawFd>, timeout_ms: i32) -> io::Result<GuardWake> {
+    poll_ready_with(wayland_fd, request_fd, timeout_ms, |fds, timeout| {
+        let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
+        if n < 0 { Err(io::Error::last_os_error()) } else { Ok(n) }
+    })
+}
+
+// Idle checks and the stop flag have at most the original 250 ms observation
+// interval. Armed trials keep their existing short cadence, additionally
+// clipping the wait to the actual deadline (including the sub-ms boundary).
+fn guard_wait_ms(now: Instant, next_check: Instant, trial_deadline: Option<Instant>) -> i32 {
+    let end = trial_deadline.map_or(next_check, |deadline| next_check.min(deadline));
+    let cap = if trial_deadline.is_some() { GUARD_TRIAL_WAIT } else { GUARD_CHECK_INTERVAL };
+    end.saturating_duration_since(now).min(cap).as_millis() as i32
+}
+
 struct Native { conn: Connection, queue: EventQueue<Wire>, wire: Wire,
     runtime: tokio::runtime::Runtime, sway: Stamp, supervisor: Stamp, ipc: String,
     applied_witness:Option<OwnedApply> }
@@ -640,20 +698,38 @@ impl Native {
         Ok(Self { conn,queue,wire:Wire::default(),runtime,sway,supervisor,ipc,applied_witness:None })
     }
     fn pump(&mut self,ms:i32)->io::Result<()> {
+        // Transactions and ordering barriers still wait only on the original
+        // Wayland connection; never dispatch another launcher request there.
+        self.pump_wait(ms, None).map(|_| ())
+    }
+    fn pump_wait(&mut self, ms: i32, request_fd: Option<RawFd>) -> io::Result<GuardWake> {
         if stamp(self.sway.pid)!=Some(self.sway) || self.wire.invalid { return Err(err("Output manager identity lost")); }
         self.queue.dispatch_pending(&mut self.wire).map_err(|_|err("Wayland events failed"))?;
+        if self.wire.invalid { return Err(err("Output manager state invalid")); }
         self.queue.flush().map_err(|_|err("Wayland flush failed"))?;
-        if let Some(g)=self.queue.prepare_read() {
-            let mut fd=libc::pollfd{fd:self.conn.as_fd().as_raw_fd(),events:libc::POLLIN,revents:0};
-            let n=unsafe{libc::poll(&mut fd,1,ms)};
-            if n<0 && io::Error::last_os_error().kind()!=io::ErrorKind::Interrupted {return Err(io::Error::last_os_error());}
-            if fd.revents&(libc::POLLERR|libc::POLLHUP|libc::POLLNVAL)!=0 {return Err(err("Wayland disconnected"));}
-            if n>0 && fd.revents&libc::POLLIN!=0 {
+        let wake = if let Some(g)=self.queue.prepare_read() {
+            let wake = poll_ready(self.conn.as_fd().as_raw_fd(), request_fd, ms)?;
+            // Recheck after the longer guardian wait, before consuming native
+            // events or handing an authenticated launch request to the guard.
+            if request_fd.is_some() && (wake.wayland || wake.request)
+                && stamp(self.sway.pid) != Some(self.sway) {
+                return Err(err("Output manager identity lost"));
+            }
+            if wake.wayland {
                 g.read().map_err(|_|err("Wayland read failed"))?;
                 self.queue.dispatch_pending(&mut self.wire).map_err(|_|err("Wayland events failed"))?;
+            } else {
+                drop(g);
             }
-        }
-        if self.wire.invalid {Err(err("Output manager state invalid"))} else {Ok(())}
+            wake
+        } else if request_fd.is_some() {
+            // Wayland has internally queued work. Do not sleep on it or skip
+            // an already-ready launcher request while that work is drained.
+            poll_ready(-1, request_fd, 0)?
+        } else {
+            GuardWake::default()
+        };
+        if self.wire.invalid {Err(err("Output manager state invalid"))} else {Ok(wake)}
     }
     fn barrier(&mut self)->io::Result<()> {
         self.wire.barrier_done=false;
@@ -1088,12 +1164,27 @@ impl Guard {
                 self.rollback("Client disconnected");break;
             }
             if self.trial.as_ref().is_some_and(|t|t.expired(Instant::now())) {self.rollback("Preview timed out");}
-            if self.native.pump(15).is_err() {
-                self.rollback("Output manager disconnected");break;
+            let wait = guard_wait_ms(Instant::now(), self.next_check,
+                self.trial.as_ref().map(|t| t.deadline));
+            let wake = match self.native.pump_wait(wait, Some(self.fd.as_raw_fd())) {
+                Ok(wake) => wake,
+                Err(_) => { self.rollback("Output manager disconnected"); break; },
+            };
+            // The idle wait may span the full observation interval. A peer
+            // or supervisor stop that occurred while asleep cannot authorize
+            // an action after waking, including a final queued confirmation.
+            if self.stop.load(Ordering::Acquire) || stamp(self.launcher.pid)!=Some(self.launcher) {
+                self.rollback("Client disconnected");break;
             }
-            match receive::<Request>(self.fd.as_raw_fd(),self.launcher.pid) {
-                Ok(Some(req))=>self.handle(req),Ok(None)=>{},
-                Err(_)=>{self.rollback("Client channel disconnected");break;},
+            if self.trial.as_ref().is_some_and(|t|t.expired(Instant::now())) {self.rollback("Preview timed out");}
+            if wake.request_closed {
+                self.rollback("Client channel disconnected");break;
+            }
+            if wake.request {
+                match receive::<Request>(self.fd.as_raw_fd(),self.launcher.pid) {
+                    Ok(Some(req))=>self.handle(req),Ok(None)=>{},
+                    Err(_)=>{self.rollback("Client channel disconnected");break;},
+                }
             }
             let now=Instant::now();
             if self.trial.as_ref().is_some_and(|t|t.expired(now)) {self.rollback("Preview timed out");}
@@ -1101,7 +1192,7 @@ impl Guard {
                 self.state.remaining_ms=t.remaining(now);
                 if now>=self.next_check && !self.current_trial() {self.rollback("Output scope changed");}
             } else if now>=self.next_check {self.refresh();}
-            if now>=self.next_check {self.next_check=now+Duration::from_millis(250);}
+            if now>=self.next_check {self.next_check=now+GUARD_CHECK_INTERVAL;}
         }
     }
 }
@@ -1311,6 +1402,109 @@ mod tests {
         assert!(!w.permits_restore(epoch,Some(w),Some(&done),RequestScope{ticket:6,..scope},7,11,14));
         done.done(15); // even a second change back to the same numeric value
         assert!(!w.permits_restore(epoch,Some(w),Some(&done),scope,7,11,14));
+    }
+
+    #[test]
+    fn w52_output_guard_idle_poll_waits_on_both_fds_only_four_times_per_second() {
+        let start = Instant::now();
+        let mut now = start;
+        let mut calls = 0;
+        // Pure synthetic fd numbers and a synthetic clock: no actual socket,
+        // compositor, procfs, output transaction, or device is exercised.
+        for _ in 0..4 {
+            let next = now + GUARD_CHECK_INTERVAL;
+            let ms = guard_wait_ms(now, next, None);
+            let wake = poll_ready_with(41, Some(42), ms, |fds, timeout| {
+                calls += 1;
+                assert_eq!(timeout, 250);
+                assert_eq!(fds.len(), 2);
+                assert_eq!((fds[0].fd, fds[1].fd), (41, 42));
+                assert!(fds.iter().all(|fd| fd.events == libc::POLLIN && fd.revents == 0));
+                Ok(0)
+            }).unwrap();
+            assert_eq!(wake, GuardWake::default());
+            now += Duration::from_millis(ms as u64);
+            assert_eq!(now, next);
+        }
+        assert_eq!(calls, 4);
+        assert_eq!(now.duration_since(start), Duration::from_secs(1));
+        // A due check (including initial observation) never sleeps; a
+        // future check cannot defer the stop-flag observation past 250 ms.
+        assert_eq!(guard_wait_ms(now, now, None), 0);
+        assert_eq!(guard_wait_ms(now, now + Duration::from_secs(2), None), 250);
+    }
+
+    #[test]
+    fn w52_output_guard_request_wakes_before_idle_timeout_without_wayland_event() {
+        let now = Instant::now();
+        let next = now + GUARD_CHECK_INTERVAL;
+        let wake = poll_ready_with(41, Some(42), guard_wait_ms(now, next, None), |fds, timeout| {
+            assert_eq!(timeout, 250);
+            fds[1].revents = libc::POLLIN;
+            Ok(1)
+        }).unwrap();
+        assert_eq!(wake, GuardWake { request: true, ..Default::default() });
+        // The read guard must be dropped without a Wayland read on a
+        // request-only wake; a simultaneous native event is not discarded.
+        let both = poll_ready_with(41, Some(42), 250, |fds, _| {
+            fds[0].revents = libc::POLLIN;
+            fds[1].revents = libc::POLLIN;
+            Ok(2)
+        }).unwrap();
+        assert_eq!(both, GuardWake { wayland: true, request: true, request_closed: false });
+        // prepare_read(None) must still check the request fd without sleeping.
+        let buffered = poll_ready_with(-1, Some(42), 0, |fds, timeout| {
+            assert_eq!((fds[0].fd, timeout), (-1, 0));
+            fds[1].revents = libc::POLLIN;
+            Ok(1)
+        }).unwrap();
+        assert_eq!(buffered, wake);
+        // The transaction pump keeps the original one-fd wait.
+        assert_eq!(poll_ready_with(41, None, 10, |fds, timeout| {
+            assert_eq!((fds.len(), timeout), (1, 10));
+            Ok(0)
+        }).unwrap(), GuardWake::default());
+    }
+
+    #[test]
+    fn w52_output_guard_poll_disconnect_wins_over_readable_and_interrupt_reschedules() {
+        for mask in [libc::POLLERR, libc::POLLHUP, libc::POLLNVAL] {
+            let closed = poll_ready_with(41, Some(42), 250, |fds, _| {
+                fds[1].revents = mask | libc::POLLIN;
+                Ok(1)
+            }).unwrap();
+            assert_eq!(closed, GuardWake { request_closed: true, ..Default::default() });
+            assert!(poll_ready_with(41, Some(42), 250, |fds, _| {
+                fds[0].revents = mask | libc::POLLIN;
+                fds[1].revents = libc::POLLIN;
+                Ok(2)
+            }).is_err());
+        }
+        let interrupted = poll_ready_with(41, Some(42), 250, |_, _| {
+            Err(io::Error::from(io::ErrorKind::Interrupted))
+        }).unwrap();
+        assert_eq!(interrupted, GuardWake::default());
+    }
+
+    #[test]
+    fn w52_output_guard_armed_wait_is_bounded_by_check_and_exact_expiry() {
+        let now = Instant::now();
+        let next = now + GUARD_CHECK_INTERVAL;
+        assert_eq!(guard_wait_ms(now, next, Some(now + WINDOW)), 15);
+        assert_eq!(guard_wait_ms(now, now + Duration::from_millis(3), Some(now + WINDOW)), 3);
+        let deadline = now + Duration::from_millis(7);
+        assert_eq!(guard_wait_ms(now, next, Some(deadline)), 7);
+        assert_eq!(guard_wait_ms(deadline - Duration::from_nanos(1), next, Some(deadline)), 0);
+        assert_eq!(guard_wait_ms(deadline, next, Some(deadline)), 0);
+        let readable = poll_ready_with(41, Some(42), 0, |fds, timeout| {
+            assert_eq!(timeout, 0);
+            fds[1].revents = libc::POLLIN;
+            Ok(1)
+        }).unwrap();
+        assert!(readable.request);
+        // An immediate readable Confirm/Finalize is never a deadline extension.
+        assert!(!finalizable(7, 7, true, deadline, deadline));
+        assert_eq!(remaining_ms(deadline, deadline), 0);
     }
 
     #[test]
