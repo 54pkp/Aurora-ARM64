@@ -5731,8 +5731,7 @@ mod columns {
             let scale_section = matches!(section, DISPLAY | ACCESSIBILITY | INTERFACE);
             // The existing Back action gives focus to the rail. That retires a
             // preview as does leaving Settings, changing section or losing focus.
-            let in_body = bp.focus.current.or(bp.settings.last_focus)
-                .is_some_and(|id| !crate::bigpicture::is_bar_id(id) && !(0..=VOICE_READOUT).any(|i| id == nav_id(i)));
+            let in_body = display::scale_preview_in_body(bp);
             let legacy = f.app.prefs.bigpicture_scale;
             let saved_view = bp.settings.loaded_view_scale_multiplier(legacy);
             let saved_preference = bp.settings.cached_view_scale_preference(legacy);

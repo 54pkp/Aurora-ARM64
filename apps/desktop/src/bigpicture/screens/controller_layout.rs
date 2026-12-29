@@ -1029,6 +1029,80 @@ impl DisplayState {
 struct DisplayEntry{key:DisplayKey,state:DisplayState,at:std::time::Instant}
 #[derive(Clone,Default)]
 struct DisplayLane { running:Option<(DisplayKey,DisplayResult)>, cached:Option<DisplayEntry> }
+
+// Rechecking an empty disk result, repainting, editing a preference, or
+// returning to the first pad after a device change must not poll the actor.
+#[derive(Clone, Default)]
+struct AutoInspections(Vec<DisplayKey>);
+impl AutoInspections {
+    fn claim(&mut self, key: &DisplayKey) -> bool {
+        if key.choice != BindingChoice::Auto || key.auto_source.is_some()
+            || key.actor_login == 0 || key.ui_login == 0 { return false; }
+        self.0.retain(|old| old.visit == key.visit && old.actor_login == key.actor_login
+            && old.ui_login == key.ui_login);
+        if self.0.len() >= 16 || self.0.iter().any(|old| old.root == key.root && old.copy == key.copy
+            && old.selected == key.selected && old.endpoint == key.endpoint && old.roster == key.roster)
+        { return false; }
+        self.0.push(key.clone());
+        true
+    }
+}
+
+fn inspect_missing_auto(bp: &BigPicture, ui: &Ui, f: &Frame, scope: Visit,
+    saved: &BindingChoice, snapshot: &client::DetectionSnapshot) {
+    if *saved != BindingChoice::Auto || snapshot.controllers.is_empty()
+        || ui.ctx().current_pass_index() != 0 || ui.ctx().will_discard()
+        || !overview_interactive(bp, ui, f, scope.game) || overview_busy(f, scope.game)
+    { return; }
+    let Some(key) = display_key(bp, f, scope, saved, bp.settings.layout.native_endpoint.as_ref())
+        else { return; };
+    let Some(copy) = &key.copy else { return; };
+    if key.root.as_os_str().is_empty() || (key.selected.is_some() && key.selected != key.endpoint)
+        || !bp.installation(f.app, scope.game).is_some_and(|g|
+            g.state == model::InstallState::Installed && g.install_dir == copy.path)
+        || snapshot.controllers.iter().map(CalDevice::from_pad).collect::<Option<Vec<_>>>().as_ref()
+            != Some(&key.roster)
+    { return; }
+    let claimed = ui.ctx().data_mut(|d| {
+        d.get_temp::<DisplayLane>(Id::unique("w33-controller-display-lane"))
+            .and_then(|lane| lane.cached)
+            .is_some_and(|entry| entry.key == key && matches!(entry.state, DisplayState::Missing))
+            && d.get_temp_mut_or_default::<AutoInspections>(Id::unique("native-auto-inspections")).claim(&key)
+    });
+    if claimed && let Some(request) = crate::builtin::settings_controller::next_inspection_request(
+        model::account_id(scope.owner), scope.game)
+    {
+        // Only the actor's scoped publication can warm the normal display read.
+        f.app.client.send(client::Command::InspectInputConfig { key: request, install_dir: copy.path.clone() });
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(300));
+    }
+}
+
+#[test]
+fn w52_missing_auto_inspection_is_once_per_visit_login_and_installation_domain() {
+    let mut seen = AutoInspections::default();
+    let mut key = DisplayKey { visit: Visit { owner: 1, game: 2, opened: 3 }, actor_login: 4,
+        ui_login: 5, preferences: 6, revision: 7, root: PathBuf::from("root-a"), copy: None,
+        choice: BindingChoice::Auto, selected: None, endpoint: None, roster: vec![], auto_source: None };
+    assert!(seen.claim(&key));
+    key.preferences += 1;
+    assert!(!seen.claim(&key));
+    let pad = CalDevice { id: "fixture-pad".into(), name: "Fixture".into(), backend: "SDL3",
+        vendor: 1, product: 2, slot: Some(0), transport: client::ConnectionKind::Unknown, key: "fixture".into() };
+    assert!(seen.claim(&DisplayKey { roster: vec![pad], ..key.clone() }));
+    assert!(!seen.claim(&DisplayKey { choice: BindingChoice::Workshop(7), ..key.clone() }));
+    assert!(seen.claim(&DisplayKey { root: PathBuf::from("root-b"), ..key.clone() }));
+    assert!(!seen.claim(&key));
+    key.visit.opened += 1;
+    assert!(seen.claim(&key));
+    key.actor_login += 1;
+    assert!(seen.claim(&key));
+    key.ui_login += 1;
+    assert!(seen.claim(&key));
+    key.visit.opened += 1;
+    key.auto_source = Some((2, 1, 4, "verified".into()));
+    assert!(!seen.claim(&key));
+}
 fn displayed_rear_identity(
     bp: &BigPicture, ui: &Ui, f: &Frame, scope: Visit, saved: &BindingChoice,
     selected: Option<&NativeEndpoint>, cfg: &GameControllerConfig,
@@ -7089,6 +7163,37 @@ pub(super) fn overview_summary(id: AppId) -> super::super::steam_ui::controller:
     }
 }
 
+// The per-game R5 timeline predates scoped action sets. Its editor does
+// not need a document, but a missing scoped bank must never fall through.
+fn local_r5_source(display: &DisplayState, saved: &BindingChoice, cfg: &GameControllerConfig) -> bool {
+    *saved == BindingChoice::Auto && (matches!(display, DisplayState::Missing)
+        || display.ready().is_some_and(|ctx| ctx.browse_default))
+        && cfg.extended_buttons_enabled && cfg.rear_program_groups.is_empty()
+        && cfg.rear_programs.r5.is_none() && cfg.action_set_scope.is_none()
+        && cfg.active_action_set == 0 && cfg.action_set_history.is_empty() && !cfg.action_set_only
+        && RearKey::R5.program_supported(cfg)
+}
+
+#[test]
+fn w52_local_r5_requires_unscoped_auto_without_failed_or_pending_source() {
+    let mut cfg = GameControllerConfig::default();
+    let allowed = |cfg: &GameControllerConfig| local_r5_source(&DisplayState::Missing, &BindingChoice::Auto, cfg);
+    assert!(allowed(&cfg));
+    assert!(!local_r5_source(&DisplayState::Checking, &BindingChoice::Auto, &cfg));
+    assert!(!local_r5_source(&DisplayState::Failed, &BindingChoice::Auto, &cfg));
+    assert!(!local_r5_source(&DisplayState::Missing, &BindingChoice::Workshop(1), &cfg));
+    cfg.r5_program = Some(R5Program { main: R5Button::Y, sub: R5Button::A, ..Default::default() });
+    assert!(allowed(&cfg));
+    assert_eq!(RearKey::R5.effective(&cfg.rear_display(42, None)).sub, R5Button::A);
+    cfg.action_set_scope = Some(serde_json::json!({"index":0}));
+    assert!(!allowed(&cfg));
+    cfg.action_set_history.push(cfg.action_set_scope.take().unwrap());
+    assert!(!allowed(&cfg));
+    cfg.action_set_history.clear();
+    cfg.extended_buttons_enabled = false;
+    assert!(!allowed(&cfg));
+}
+
 /// Explicit owner/document/device-bound overview. The old unscoped caller
 /// truthfully renders Browse Action Sets without fabricated names. The page
 /// owner should call this overload where its authenticated Frame is available.
@@ -7109,6 +7214,9 @@ pub(super) fn overview_summary_scoped(
         let saved = client::app_binding(id);
         let cfg = controller_config(id);
         let display=display_context(bp,ui,f,scope,&saved,bp.settings.layout.native_endpoint.as_ref());
+        if matches!(&display, DisplayState::Missing) && let Some(snapshot) = observed {
+            inspect_missing_auto(bp, ui, f, scope, &saved, snapshot);
+        }
         out.action_set_reason = display.action_set_reason(&cfg);
         if client::STANDALONE_ARM{
             let endpoint=selected_endpoint(&client::poll_controllers(),bp.settings.layout.native_endpoint.as_ref());
@@ -7116,22 +7224,18 @@ pub(super) fn overview_summary_scoped(
                 axis_quick_presentation(&display,scope,&saved,&controller_config(id),endpoint.as_ref(),overview_busy(f,id))
             }else{ControllerQuickAxes::blocked(t!("Read only"))});
         }
-        if let Some(ctx) = display.ready() {
-            if let Some((true,Some(anchor)))=returning {
-                if let Some(proof)=ctx.action_set_focus_proof(scope,anchor) {
-                    restore_template_focus(bp,
-                        super::super::steam_ui::controller::overview_action_set_id(id,Some(proof)));
-                }
-            }
-            let selected = ctx.selected(&cfg);
-            let rear_identity = ctx.rear_identity(id, &cfg);
+        let local_r5 = local_r5_source(&display, &saved, &cfg);
+        if local_r5 || display.ready().is_some() {
+            let rear_identity = display.ready().and_then(|ctx| ctx.rear_identity(id, &cfg));
             let rear_cfg = cfg.rear_display(id, rear_identity.as_ref());
             out.rear_bindings = RearKey::UI.map(|key| preset_action_label(key.mapping(&rear_cfg)).to_owned());
-            if !ctx.browse_default && overview_interactive(bp,ui,f,id) && (rear_identity.is_some() || cfg.rear_program_groups.is_empty())
+            if (local_r5 || display.ready().is_some_and(|ctx| !ctx.browse_default))
+                && overview_interactive(bp,ui,f,id) && (rear_identity.is_some() || cfg.rear_program_groups.is_empty())
                 && RearKey::R5.program_supported(&rear_cfg) {
                 let wake = ui.ctx().data(|d| d.get_temp::<Input>(Id::NULL)).as_ref().map(Input::stamp);
                 if let Some(editor) = R5EditorScope::capture(scope, catalog_login(f), wake,
                     &client::poll_controllers(), bp.settings.layout.native_endpoint.as_ref())
+                    .filter(|editor| !local_r5 || (!editor.devices.is_empty() && !overview_busy(f, id)))
                     .filter(|editor| editor.choice == saved && editor.action == (cfg.active_action_set, cfg.action_set_scope.clone())) {
                     let program = RearKey::R5.effective(&rear_cfg);
                     out.r5_sub_proof = overview_rear_proof(&editor, program);
@@ -7141,9 +7245,21 @@ pub(super) fn overview_summary_scoped(
                     }
                 }
             }
+        }
+        if let Some(ctx) = display.ready() {
+            if let Some((true,Some(anchor)))=returning {
+                if let Some(proof)=ctx.action_set_focus_proof(scope,anchor) {
+                    restore_template_focus(bp,
+                        super::super::steam_ui::controller::overview_action_set_id(id,Some(proof)));
+                }
+            }
+            let selected = ctx.selected(&cfg);
             for i in 0..ctx.sets.len() {
                 if !ctx.presentable(i) { continue; }
                 if let Some(label) = ctx.overview_set_label(i) {
+                    let label = if ctx.browse_default {
+                        format!("{} · {label}", t!("Official Game Default"))
+                    } else { label };
                     let proof = ctx.overview_set_proof(scope, i);
                     if proof.is_some() && selected == Some(i) {
                         out.active_action_set = Some(out.action_sets.len());
@@ -7183,6 +7299,21 @@ fn gyro_overview_state_label(status:&client::pads::GyroOverview,empty:bool)->&'s
     }
 }
 
+// The managed target can report changing axes without a sensor timestamp.
+// It is independent of the connected pad list and never supplies an editor ID.
+fn managed_gyro_hint(status: &client::pads::GyroOverview,
+    read: impl FnOnce() -> Option<client::pads::OdinGyroStatus>) -> Option<&'static str> {
+    use client::pads::{GyroOverview as G, OdinGyroStatus as O};
+    match status {
+        G::Ready(_) | G::SelectDevice | G::Stale => None,
+        G::Missing | G::NoSensor | G::SensorOnly => match read()? {
+            O::Waiting => Some(t!("Odin · Waiting for motion")),
+            O::Reporting => Some(t!("Odin motion · No sample clock")),
+            O::Unavailable => Some(t!("Odin · Read unavailable")),
+        },
+    }
+}
+
 // This is solely an explicit chooser-navigation identity, not an edit proof.
 fn gyro_chooser_identity(status:&client::pads::GyroOverview,mut candidates:Vec<String>)->Option<String>{
     use client::pads::GyroOverview as G;
@@ -7204,6 +7335,19 @@ fn gyro_overview_presentation(bp:&BigPicture,ui:&Ui,f:&Frame,id:AppId,
     let label=gyro_overview_state_label(&status,snapshot.controllers.is_empty());
     let Some(scope)=visit(bp,f,id)else{return (label,None);};
     if !overview_interactive(bp,ui,f,id)||overview_busy(f,id){return (t!("Read only"),None);}
+    if ui.is_visible() && ui.opacity() > 0.0 && !bp.pin_modal_open() && !bp.osk_open()
+        && !bp.cloud_conflict.is_open() && !bp.activate_product.is_open()
+        && let Some(hint) = managed_gyro_hint(&status, || {
+            // The inventory cache can sleep for 3 s. Renew the 500 ms demand
+            // while awaiting discovery, and re-read short-lived motion evidence.
+            let state = client::pads::odin_gyro_status();
+            let ms = if state.is_some() { 100 } else { 300 };
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(ms));
+            state
+        })
+    {
+        return (hint, None);
+    }
     let login=catalog_login(f);
     let wake=ui.ctx().data(|d|d.get_temp::<Input>(Id::NULL)).as_ref().map(Input::stamp);
     let saved=client::app_binding(id);
@@ -12759,6 +12903,63 @@ mod w25_native_card_tests {
         }),..Default::default()};
         assert!(picker.back());
         assert_eq!(picker.config_return.unwrap().id(visit,10),origin.id(visit,10));
+    }
+
+    #[test]
+    fn w52_managed_gyro_status_never_replaces_chooser_or_creates_edit_identity() {
+        use client::pads::{GyroOverview as G, OdinGyroStatus as O};
+        for status in [G::SelectDevice, G::Stale] {
+            assert_eq!(managed_gyro_hint(&status, || panic!("chooser owns this row")), None);
+        }
+        for status in [G::Missing, G::NoSensor, G::SensorOnly] {
+            assert_eq!(managed_gyro_hint(&status, || None), None);
+            for (state, text) in [
+                (O::Waiting, t!("Odin · Waiting for motion")),
+                (O::Reporting, t!("Odin motion · No sample clock")),
+                (O::Unavailable, t!("Odin · Read unavailable")),
+            ] {
+                assert_eq!(managed_gyro_hint(&status, || Some(state)), Some(text));
+                assert_eq!(gyro_chooser_identity(&status, vec!["fixture".into()]), None);
+            }
+        }
+    }
+
+    #[test]
+    fn w52_managed_gyro_dropdown_is_readable_and_inert_at_four_scales() {
+        use crate::bigpicture::{focus::Focus, steam_ui::controller as c};
+        use client::pads::{GyroOverview as G, OdinGyroStatus as O};
+        let ctx = egui::Context::default();
+        let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1800.0));
+        let opener = c::overview_gyro_id(42);
+        for state in [O::Waiting, O::Reporting, O::Unavailable] {
+            let label = managed_gyro_hint(&G::NoSensor, || Some(state)).unwrap();
+            let model = c::ControllerOverviewModel {
+                app_id: 42, game_title: "Fixture", steam_input_preference: c::ControllerInputPreference::Enabled,
+                virtual_target_label: None, virtual_face_label: None, virtual_target_hint: None,
+                device_preset_label: None, observed: None, layout_name: "Auto", can_edit: true,
+                can_view: true, can_open_input: false, can_open_calibration: false, rumble_enabled: false,
+                quick: Some(c::ControllerQuickSummary {
+                    extended_buttons_enabled: false, rear_bindings: ["A","B","X","Y"].map(str::to_owned),
+                    r5_subcommand: None, r5_sub_proof: None, action_set_reason: None,
+                    gyro_mode: label, gyro_proof: None, action_sets: vec![], active_action_set: None,
+                    saved_layout: None, axes: None,
+                }),
+            };
+            for scale in [1.0, 1.25, 1.42, 1.5] {
+                let mut focus = Focus::default();
+                let mut action = None;
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), focused: true,
+                    ..Default::default() }, |ui| {
+                    focus.current = Some(opener);
+                    focus.begin(ui, None, true);
+                    action = c::draw_controller_overview_mode(ui, &mut focus, view, 0.0, scale, &model, None).1;
+                });
+                out.textures_delta.clear();
+                assert!(action.is_none() && ctx.read_response(opener).is_none());
+                assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+                    if t.galley.text() == label && !t.galley.elided)), "{label} at {scale}");
+            }
+        }
     }
 
     #[test]

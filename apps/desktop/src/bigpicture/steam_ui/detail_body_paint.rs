@@ -723,6 +723,93 @@ pub(super) fn paint_detail_activity_event_surface(
     }
 }
 
+/// One measured headline and its genuine Open/Latest News action. The
+/// ordinary short row retains its full card hit. A wrapped title gets an
+/// independent, visible action below a passive reading body, so a very tall
+/// headline never becomes an impossible viewport-sized button.
+pub(super) struct DetailNewsLabelLayout {
+    pub(super) card: Rect,
+    pub(super) action: Rect,
+    pub(super) reading: Option<Rect>,
+    title: std::sync::Arc<egui::Galley>,
+    hint: std::sync::Arc<egui::Galley>,
+    title_at: Pos2,
+    hint_at: Pos2,
+}
+
+pub(super) fn detail_news_wrapped_galley(
+    p: &Painter, text: &str, font: egui::FontId, width: f32,
+) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple(text.to_owned(), font, Color32::PLACEHOLDER, width.floor().max(1.0));
+    job.round_output_to_gui = false;
+    job.wrap.break_anywhere = true;
+    job.wrap.max_rows = usize::MAX;
+    job.wrap.overflow_character = None;
+    p.layout_job(job)
+}
+
+pub(super) fn detail_news_label_layout(p: &Painter, base: Rect, title: &str, hint: &str, s: f32)
+    -> DetailNewsLabelLayout {
+    let s = primitives::sanitize_scale(s);
+    let pad = (12.0 * s).min(base.width().max(0.0) * 0.15);
+    let inner = (base.width() - 2.0 * pad).max(1.0);
+    let title_font = w::font(15.0 * s);
+    let hint_font = w::font(SpTypography::ACTIVITY_META * s);
+    let a = p.layout_no_wrap(title.to_owned(), title_font.clone(), Color32::PLACEHOLDER);
+    let b = p.layout_no_wrap(hint.to_owned(), hint_font.clone(), Color32::PLACEHOLDER);
+    let height = base.height().max(paint::MIN_HIT_TARGET_PX);
+    let inline = a.rows.len() <= 1 && b.rows.len() <= 1
+        && a.size().x + b.size().x + 16.0 * s <= inner
+        && a.size().y.max(b.size().y) <= height;
+    if inline {
+        let card = Rect::from_min_size(base.min, vec2(base.width(), height));
+        return DetailNewsLabelLayout {
+            card, action: card, reading: None,
+            title_at: pos2(card.left() + pad, card.center().y - a.size().y * 0.5),
+            hint_at: pos2(card.right() - pad - b.size().x, card.center().y - b.size().y * 0.5),
+            title: a, hint: b,
+        };
+    }
+    let a = detail_news_wrapped_galley(p, title, title_font, inner);
+    let b = detail_news_wrapped_galley(p, hint, hint_font, inner);
+    let reading_h = a.size().y + 16.0 * s;
+    let reading = Rect::from_min_size(base.min, vec2(base.width(), reading_h));
+    let action = Rect::from_min_size(reading.left_bottom(),
+        vec2(base.width(), height.max(b.size().y + 16.0 * s)));
+    let card = Rect::from_min_max(base.min, action.max);
+    DetailNewsLabelLayout {
+        card, action, reading: Some(reading),
+        title_at: pos2(reading.left() + pad, reading.top() + 8.0 * s),
+        hint_at: pos2(action.right() - pad - b.size().x, action.center().y - b.size().y * 0.5),
+        title: a, hint: b,
+    }
+}
+
+pub(super) fn paint_detail_news_label_row(p: &Painter, row: &DetailNewsLabelLayout, clip: Rect,
+    focused: bool, glow: f32) {
+    let clip = clip.intersect(p.clip_rect()).intersect(row.card);
+    if !clip.is_positive() { return; }
+    let p = p.with_clip_rect(clip);
+    if let Some(reading) = row.reading {
+        let ink = paint_detail_activity_event_surface(&p, reading, false, 0.0);
+        p.with_clip_rect(clip.intersect(reading)).galley(row.title_at, row.title.clone(), ink);
+        let ink = paint_detail_activity_event_surface(&p, row.action, focused, glow);
+        p.with_clip_rect(clip.intersect(row.action)).galley(row.hint_at, row.hint.clone(), ink);
+    } else {
+        let ink = paint_detail_activity_event_surface(&p, row.card, focused, glow);
+        p.galley(row.title_at, row.title.clone(), ink);
+        p.galley(row.hint_at, row.hint.clone(), if focused { SpPalette::FOCUS_INK } else { SpPalette::GREYNEUTRAL_11 });
+    }
+}
+
+pub(super) fn detail_news_visible_hit(rect: Rect, clip: Rect) -> bool {
+    if !primitives::rect_is_finite(rect) || !rect.is_positive()
+        || !primitives::rect_is_finite(clip) || !clip.is_positive() { return false; }
+    let hit = Rect::from_center_size(rect.center(), vec2(
+        rect.width().max(paint::MIN_HIT_TARGET_PX), rect.height().max(paint::MIN_HIT_TARGET_PX)));
+    clip.contains_rect(hit)
+}
+
 fn paint_detail_playing_heading(p: &Painter, rect: Rect, label: &str, scale: f32) {
     if label.is_empty() { return; }
     let s = primitives::sanitize_scale(scale);
@@ -1751,6 +1838,37 @@ mod detail_material_tests {
         assert_eq!(detail_playbar_inks(1.0, solid).0.a(), 245);
         assert_eq!(detail_playbar_inks(1.0, solid).1[2].a(), 209);
         assert_eq!(detail_playbar_inks(1.0, high_contrast), (Color32::BLACK, [Color32::TRANSPARENT; 4]));
+    }
+
+    #[test]
+    fn w52_news_wrapped_label_keeps_reading_and_action_disjoint_at_all_scales() {
+        let ctx=friends_test_context();
+        let view=Rect::from_min_size(Pos2::ZERO,vec2(960.0,740.0));
+        let title="LongUnbrokenMultilingualHeadline Español Русский 中文 ".repeat(12);
+        let hint="Open";
+        for s in [1.0,1.25,1.42,1.5] {
+            let mut frame=ctx.run_ui(egui::RawInput{screen_rect:Some(view),..Default::default()},|ui| {
+                let base=Rect::from_min_size(pos2(40.0,60.0),vec2(240.0,44.0*s));
+                let short=detail_news_label_layout(ui.painter(),base,"News",hint,s);
+                assert_eq!(short.card,short.action);
+                assert!(short.reading.is_none());
+                let row=detail_news_label_layout(ui.painter(),base,&title,hint,s);
+                let reading=row.reading.expect("long title has a passive reading area");
+                assert!(row.title.rows.len()>1 && !row.title.elided && !row.hint.elided);
+                assert_eq!(row.title.text(),title.as_str());
+                assert_eq!(row.hint.text(),hint);
+                assert_eq!(reading.bottom(),row.action.top());
+                assert!(row.card.contains_rect(reading) && row.card.contains_rect(row.action));
+                assert!(reading.expand(0.5).contains_rect(row.title.rect.translate(row.title_at.to_vec2())));
+                assert!(row.action.expand(0.5).contains_rect(row.hint.rect.translate(row.hint_at.to_vec2())));
+                assert!(detail_news_visible_hit(row.action,row.action));
+                let cropped=Rect::from_min_max(row.action.min+vec2(0.0,1.0),row.action.max);
+                assert!(!detail_news_visible_hit(row.action,cropped));
+                assert!(!detail_news_visible_hit(row.action,Rect::NOTHING));
+                paint_detail_news_label_row(ui.painter(),&row,view,true,1.0);
+            });
+            frame.textures_delta.clear();
+        }
     }
 
     #[test]
