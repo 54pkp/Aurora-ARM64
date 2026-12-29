@@ -1501,8 +1501,43 @@ mod tests {
             "linux"
         );
         assert_eq!(req.language, "schinese");
-        assert_eq!(Update::plan(&app, &game, "SCHINESE", &state, test_scope(11)).as_ref(), Some(&plan));
-        assert_eq!(Update::plan(&app, &game, "zh-CN", &state, test_scope(11)).as_ref(), Some(&plan));
+        // The download target is canonical, but the exact private preference
+        // is part of the review/CAS witness. Legacy aliases may target exactly
+        // the same depots without authorizing a review made for another value.
+        let variants = ["schinese", "SCHINESE", "zh-CN"].map(|raw| {
+            let alias = Update::plan(&app, &game, raw, &state, test_scope(11))
+                .expect("supported alias must produce a plan");
+            // Keep the original whole-structure comparison: only the raw
+            // preference may differ, including on ARM where target is present.
+            assert_eq!(alias, Update { preference: raw.to_owned(), ..plan.clone() });
+            assert!(alias.matches_installation(&game));
+            assert!(alias.matches_catalog(&app));
+            let alias_req = alias.request(&root);
+            assert_eq!(alias_req.app_id, req.app_id);
+            assert_eq!(alias_req.library, req.library);
+            assert_eq!(alias_req.steam_root, req.steam_root);
+            assert_eq!(alias_req.branch, req.branch);
+            assert_eq!(alias_req.language, req.language);
+            assert_eq!(alias_req.platform, req.platform);
+            assert_eq!(alias_req.add_dlc, req.add_dlc);
+            assert_eq!(alias_req.skip_dlc, req.skip_dlc);
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            assert_eq!(alias_req.target, req.target);
+            (raw, alias)
+        });
+        // Same depot target is not the same displayed private preference:
+        // a held confirmation/old receipt cannot carry across either alias.
+        let visit = Id::unique("game-language-raw-preference-alias");
+        for (presented, reviewed) in &variants {
+            for (saved, current) in &variants {
+                let same = presented == saved;
+                assert_eq!(reviewed.matches_preference(test_scope(11), saved), same);
+                assert_eq!(reviewed.can_download(true, Some(test_scope(11)), Some(current)), same);
+                assert_eq!(reviewed.presentation_id(visit) == current.presentation_id(visit), same);
+            }
+            assert!(!reviewed.matches_preference(test_scope(12), presented));
+            assert!(!reviewed.can_download(false, Some(test_scope(11)), Some(reviewed)));
+        }
         for unsupported in ["", "bad,value", "welsh", "english"] {
             assert!(Update::plan(&app, &game, unsupported, &state, test_scope(11)).is_none());
         }
