@@ -7103,3 +7103,8 @@
 "Exit request was refused. Exit from inside the game." = "Запрос на выход отклонён. Выйдите из самой игры."
 "Could not close the game. Exit from inside the game." = "Не удалось закрыть игру. Выйдите из самой игры."
 "Exit from inside the game." = "Выйдите из самой игры."
+"Apply configured charge limit" = "Применить заданный лимит заряда"
+"Configured charge limit differs from the hardware reading" = "Заданный лимит заряда не совпадает с показаниями устройства"
+"Checking local installation…" = "Проверка локальной установки…"
+"Another installation has a task in Downloads: {path}" = "В разделе «Загрузки» есть задача для другой установки: {path}"
+"Open Downloads to check which installation this task belongs to." = "Откройте «Загрузки», чтобы узнать, к какой установке относится задача."

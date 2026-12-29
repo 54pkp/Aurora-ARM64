@@ -6986,3 +6986,8 @@
 "Exit request was refused. Exit from inside the game." = "Se ha rechazado la solicitud de salida. Sal desde el propio juego."
 "Could not close the game. Exit from inside the game." = "No se ha podido cerrar el juego. Sal desde el propio juego."
 "Exit from inside the game." = "Sal desde el propio juego."
+"Apply configured charge limit" = "Aplicar el límite de carga configurado"
+"Configured charge limit differs from the hardware reading" = "El límite de carga configurado no coincide con el que indica el dispositivo"
+"Checking local installation…" = "Comprobando la instalación local…"
+"Another installation has a task in Downloads: {path}" = "Hay una tarea de otra instalación en Descargas: {path}"
+"Open Downloads to check which installation this task belongs to." = "Abre Descargas para ver a qué instalación corresponde esta tarea."
