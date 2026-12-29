@@ -2,7 +2,7 @@
 //! Browse, Subscribed, and Session History tabs, OSK search, item detail
 //! preview with required dependencies, and Subscribe / Unsubscribe / Sync actions.
 use super::super::{osk, steam_skin::SpPalette};
-use super::{BigPicture, Frame, Page, Place, button, compact_row, heading, paint};
+use super::{BigPicture, Frame, Page, Place, compact_row, heading, paint};
 use crate::app::native_workshop_catalog::{CatalogReceipt, QueryKey};
 use client::{
     Command, Event, WorkshopMutationTicket,
@@ -402,6 +402,8 @@ pub(crate) struct History {
     search_text: String,
     submitted_search: String,
     search_osk_open: bool,
+    search_osk_visit: Option<(SteamId, AppId, u64)>,
+    search_back_frame: Option<u64>,
     next_req: u64,
     browse_page: u32,
     browse_total: u64,
@@ -922,7 +924,7 @@ impl History {
         self.local_page = 1;
         self.search_text.clear();
         self.submitted_search.clear();
-        self.search_osk_open = false;
+        self.hide_search_osk();
         self.clear_catalog_pages();
         self.detail_read = None;
         self.confirm_unsubscribe = None;
@@ -963,6 +965,40 @@ impl History {
         self.pager_activation = ListActivation::default();
     }
 
+    fn hide_search_osk(&mut self) {
+        self.search_osk_open = false;
+        self.search_osk_visit = None;
+    }
+
+    fn discard_search_osk(&mut self) {
+        self.hide_search_osk();
+        self.search_text.clone_from(&self.submitted_search);
+    }
+
+    fn search_osk_field(&self, page: &Page, visit: u64) -> Option<Id> {
+        let Page::Workshop(owner, app, None) = *page else { return None; };
+        (self.search_osk_open && self.search_osk_visit == Some((owner, app, visit))
+            && owner == self.owner && app == self.catalog_app && self.active_tab != WorkshopTab::History)
+            .then(|| workshop_search_id(owner, app))
+    }
+
+    fn retire_stale_search_osk(&mut self, page: &Page, visit: u64) {
+        if self.search_osk_open && self.search_osk_field(page, visit).is_none() {
+            self.discard_search_osk();
+        }
+    }
+
+    pub(in crate::bigpicture) fn close_search_osk_for(&mut self, page: &Page, visit: u64, frame: Option<u64>) -> Option<Id> {
+        let field = self.search_osk_field(page, visit)?;
+        self.discard_search_osk();
+        self.search_back_frame = frame;
+        Some(field)
+    }
+
+    pub(in crate::bigpicture) fn search_back_fenced(&self, frame: u64) -> bool {
+        self.search_back_frame == Some(frame)
+    }
+
     /// List UI is labeled only by the term used by its scoped receipt. A
     /// retained draft is visible in the editor, not in the closed list field.
     fn displayed_search(&self) -> &str {
@@ -973,7 +1009,7 @@ impl History {
     // Commit before dispatch (including while offline) so no old response can
     // repopulate either tab. A same-term submit remains a page-local refresh.
     fn apply_catalog_search(&mut self, action: CatalogSearchAction) {
-        self.search_osk_open = false;
+        self.hide_search_osk();
         if matches!(action, CatalogSearchAction::Clear) {
             self.search_text.clear();
         }
@@ -2323,6 +2359,36 @@ fn draw_pill_row_inner(
     activated
 }
 
+fn workshop_search_id(owner: SteamId, app: AppId) -> Id {
+    Id::unique(("ws-search", owner, app))
+}
+
+struct WorkshopSearchLayout {
+    field: Rect,
+    clear: Option<Rect>,
+    bottom: f32,
+}
+
+fn workshop_search_layout(at: egui::Pos2, width: f32, scale: f32, clear_width: Option<f32>) -> WorkshopSearchLayout {
+    let field_height = (60.0 * scale).max(44.0);
+    let width = width.max(0.0);
+    let gap = 12.0 * scale;
+    let pill_height = 72.0 * scale;
+    if let Some(clear_width) = clear_width {
+        let clear_width = clear_width.min(width);
+        let inline = width >= 160.0 * scale + gap + clear_width;
+        let field_width = if inline { width - gap - clear_width } else { width };
+        let field_top = if inline { at.y + (pill_height - field_height).max(0.0) * 0.5 } else { at.y };
+        let field = Rect::from_min_size(pos2(at.x, field_top), vec2(field_width, field_height));
+        let clear_at = if inline { pos2(field.right() + gap, at.y) } else { pos2(at.x, field.bottom() + gap) };
+        let clear = Rect::from_min_size(clear_at, vec2(clear_width, pill_height));
+        WorkshopSearchLayout { field, clear: Some(clear), bottom: field.bottom().max(clear.bottom()) }
+    } else {
+        let field = Rect::from_min_size(at, vec2(width, field_height));
+        WorkshopSearchLayout { field, clear: None, bottom: field.bottom() }
+    }
+}
+
 fn draw_search_bar(
     bp: &mut BigPicture,
     ui: &mut Ui,
@@ -2335,18 +2401,21 @@ fn draw_search_bar(
     active: bool,
 ) -> Option<CatalogSearchAction> {
     let s = f.s;
-    let row_h = (60.0 * s).max(44.0);
     let can_clear = !bp.workshop.displayed_search().is_empty() || !bp.workshop.submitted_search.is_empty();
-    let clear_w = if can_clear {
-        paint::pill_width(ui, true, t!("Clear"), s) + 12.0 * s
+    let clear_width = can_clear.then(|| paint::pill_width(ui, true, t!("Clear"), s));
+    let layout = workshop_search_layout(pos2(x, *y), rw, s, clear_width);
+    let field = layout.field;
+    let clip = f.view.intersect(ui.clip_rect()).intersect(ui.ctx().content_rect());
+    let search_id = workshop_search_id(owner, app);
+    let hit = if field.width() >= paint::MIN_HIT_TARGET_PX {
+        bp.focus.item(ui, search_id, field, clip, Place::Page)
     } else {
-        0.0
+        inert_workshop_hit()
     };
-    let field_w = (rw - clear_w).max(160.0 * s);
-    let field = Rect::from_min_size(pos2(x, *y), vec2(field_w, row_h));
-    let search_id = Id::unique(("ws-search", owner, app));
-    let hit = bp.focus.item(ui, search_id, field, ui.clip_rect(), Place::Page);
-    qa_record(bp.workshop.qa_frame.as_mut(), ui, search_id, QaAction::Search, &hit);
+    let field_visible = full_workshop_pill(clip, &hit);
+    if field_visible {
+        qa_record(bp.workshop.qa_frame.as_mut(), ui, search_id, QaAction::Search, &hit);
+    }
 
     let editing = bp.workshop.search_osk_open;
     let p = ui.painter();
@@ -2373,16 +2442,20 @@ fn draw_search_bar(
     if !active_steam {
         p.rect_stroke(field, r, Stroke::new(if hit.focused || editing { 2.0 } else { 1.0 }, border), StrokeKind::Inside);
     }
-    p.text(
-        pos2(field.left() + 18.0 * s, field.center().y),
-        Align2::LEFT_CENTER,
-        icons::SEARCH,
-        w::font(19.0 * s),
-        icon_col,
-    );
+    let show_icon = field.width() >= 100.0 * s;
+    if show_icon {
+        p.text(
+            pos2(field.left() + 18.0 * s, field.center().y),
+            Align2::LEFT_CENTER,
+            icons::SEARCH,
+            w::font(19.0 * s),
+            icon_col,
+        );
+    }
+    let horizontal_pad = (16.0 * s).min(field.width() * 0.25);
     let inner = Rect::from_min_max(
-        pos2(field.left() + 48.0 * s, field.top() + 8.0 * s),
-        pos2(field.right() - 16.0 * s, field.bottom() - 8.0 * s),
+        pos2(field.left() + if show_icon { 48.0 * s } else { horizontal_pad }, field.top() + 8.0 * s),
+        pos2(field.right() - horizontal_pad, field.bottom() - 8.0 * s),
     );
     let caret = if editing {
         bp.osk.caret
@@ -2418,9 +2491,13 @@ fn draw_search_bar(
     );
 
     let mut action = None;
-    if active && (hit.activated || (f.x && !editing)) {
-        bp.workshop.search_osk_open = !bp.workshop.search_osk_open;
-        if bp.workshop.search_osk_open {
+    let action_active = active && !ui.ctx().will_discard() && bp.page() == Page::Workshop(owner, app, None);
+    if action_active && ((field_visible && hit.activated) || (f.x && !editing && hit.response.is_some())) {
+        if editing {
+            bp.workshop.hide_search_osk();
+        } else {
+            bp.workshop.search_osk_open = true;
+            bp.workshop.search_osk_visit = Some((owner, app, bp.page_focus_epoch));
             bp.osk.field_rect = Some(field);
             bp.osk.sync_target(search_id, &bp.workshop.search_text);
             bp.osk.reset_focus();
@@ -2428,28 +2505,19 @@ fn draw_search_bar(
         ui.ctx().request_repaint();
     }
 
-    if can_clear {
+    if let Some(clear) = layout.clear {
         let clear_id = Id::unique(("ws-search-clear", owner, app));
-        let clear_at = pos2(field.right() + 12.0 * s, *y + (row_h - 72.0 * s) * 0.5);
-        let (_, clear_hit) = button(
-            bp,
-            ui,
-            f,
-            clear_id,
-            clear_at,
-            0.0,
-            Some(icons::TRASH),
-            t!("Clear"),
-            paint::Kind::Secondary,
-            None,
+        let (_, clear_hit) = workshop_pill(
+            bp, ui, &f.t, s, clear_id, clear.min, clear.width(), Some(icons::TRASH), t!("Clear"),
+            paint::Kind::Secondary, QaAction::ClearSearch,
         );
-        qa_record(bp.workshop.qa_frame.as_mut(), ui, clear_id, QaAction::ClearSearch, &clear_hit);
-        if clear_hit.activated && active {
+        if action_active && clear_hit.activated && full_workshop_pill(clip, &clear_hit) {
             // The Clear control may disappear next frame. Return focus to the
             // stable field, but do not retire the term until the list commits.
             bp.focus.current = Some(search_id);
             bp.focus.by_pointer = false;
             bp.preferred = Some(search_id);
+            bp.focus.moved = true;
             action = Some(CatalogSearchAction::Clear);
             ui.ctx().request_repaint();
         }
@@ -2505,13 +2573,13 @@ fn draw_search_bar(
                 action = Some(CatalogSearchAction::Submit);
                 break;
             } else if out.hide {
-                bp.workshop.search_osk_open = false;
+                bp.workshop.discard_search_osk();
                 break;
             }
         }
     }
 
-    *y += row_h + (14.0 * s).max(8.0);
+    *y = layout.bottom + (14.0 * s).max(8.0);
     action
 }
 
@@ -2539,11 +2607,16 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
         bp.workshop.observe_detail_epoch(owner, f.app.state.launch_epoch);
     }
     bp.workshop.reset_catalog_for_app(app);
+    let workshop_page = Page::Workshop(owner, app, selected);
+    if bp.page() == workshop_page {
+        bp.workshop.retire_stale_search_osk(&workshop_page, bp.page_focus_epoch);
+    }
     bp.workshop.qa_page(owner, app, selected, access == AccessState::Ready);
     // B/Esc already popped the isolated review in the shared navigation router.
     // Discard its activation for this frame instead of replaying it on the detail.
     let review_closed = selected != Some(UNSUBSCRIBE_REVIEW) && bp.workshop.confirm_unsubscribe.take().is_some();
     let active = bp.active && !review_closed
+        && !bp.workshop.search_back_fenced(ui.ctx().cumulative_frame_nr())
         && ui.ctx().current_pass_index() == 0
         && ui.is_enabled()
         && !bp.launch_dialog
@@ -3401,6 +3474,97 @@ mod tests {
     use super::*;
     use client::hub::{FileEntry, Item};
 
+
+    #[test]
+    fn w52_workshop_search_back_dismisses_only_the_current_editor_and_fences_old_input() {
+        let page = Page::Workshop(41, 11, None);
+        let mut bp = BigPicture::default();
+        bp.workshop.bind(41);
+        bp.workshop.reset_catalog_for_app(11);
+        bp.open(page.clone(), 1.0);
+        let visit = bp.page_focus_epoch;
+        let field = workshop_search_id(41, 11);
+        bp.workshop.submitted_search = "already submitted".into();
+        bp.workshop.search_text = "not applied".into();
+        bp.workshop.search_osk_open = true;
+        bp.workshop.search_osk_visit = Some((41, 11, visit));
+        assert_eq!(bp.workshop.search_osk_field(&page, visit), Some(field));
+        assert!(bp.workshop.search_osk_field(&Page::Workshop(41, 12, None), visit).is_none());
+        assert!(bp.workshop.search_osk_field(&page, visit.wrapping_add(1)).is_none());
+
+        bp.launch_dialog = true;
+        assert!(!bp.close_workshop_search_osk(Some(31)), "higher modal keeps Back");
+        assert!(bp.workshop.search_osk_open);
+        bp.launch_dialog = false;
+        assert!(bp.close_workshop_search_osk(Some(32)));
+        assert_eq!(bp.page(), page);
+        assert_eq!(bp.focus.current, Some(field));
+        assert!(!bp.focus.by_pointer);
+        assert_eq!(bp.workshop.search_text, "already submitted");
+        assert_eq!(bp.workshop.submitted_search, "already submitted");
+        assert!(bp.workshop.search_back_fenced(32));
+        assert!(!bp.workshop.search_back_fenced(33));
+        assert!(!bp.close_workshop_search_osk(Some(33)), "a later Back follows normal navigation");
+
+        // Unlike global launcher OSKs, Workshop paints its own keyboard; a
+        // non-Back navigation must not revive that draft on the next visit.
+        bp.workshop.search_text = "old visit draft".into();
+        bp.workshop.search_osk_open = true;
+        bp.workshop.search_osk_visit = Some((41, 11, visit));
+        bp.back(2.0);
+        bp.open(page.clone(), 3.0);
+        assert_ne!(bp.page_focus_epoch, visit);
+        bp.workshop.retire_stale_search_osk(&page, bp.page_focus_epoch);
+        assert!(!bp.workshop.search_osk_open);
+        assert_eq!(bp.workshop.search_text, "already submitted");
+    }
+
+    #[test]
+    fn w52_workshop_search_clear_reflows_inside_content_and_has_a_real_focus_target() {
+        use crate::bigpicture::steam_skin_switch::ActiveSkin;
+        let theme = ui::Theme::default();
+        for scale in [0.85, 1.0, 1.15, 1.25, 1.5] {
+            let ctx = egui::Context::default();
+            ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
+            let mut bp = BigPicture::default();
+            let page = Page::Workshop(77, 42, None);
+            bp.workshop.qa_frame(true);
+            bp.workshop.qa_page(77, 42, None, true);
+            let mut output = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(960.0, 640.0))),
+                ..Default::default()
+            }, |ui| {
+                bp.focus.begin(ui, None, false);
+                let at = pos2(30.0, 30.0);
+                let label = "Suchfilter zurücksetzen";
+                let requested = paint::pill_width(ui, true, label, scale);
+                let no_term = workshop_search_layout(at, 210.0, scale, None);
+                assert_eq!(no_term.field.width(), 210.0);
+                assert!(no_term.clear.is_none());
+                for (width, stacked) in [(190.0, true), (720.0, false)] {
+                    let layout = workshop_search_layout(at, width, scale, Some(requested));
+                    let clear = layout.clear.expect("query has a clear action");
+                    assert!((clear.top() >= layout.field.bottom()) == stacked);
+                    assert!(layout.field.right() <= at.x + width + 0.01);
+                    assert!(clear.right() <= at.x + width + 0.01);
+                    assert!(clear.width() >= paint::MIN_HIT_TARGET_PX);
+                    assert!(layout.bottom >= clear.bottom() && layout.bottom >= layout.field.bottom());
+                    let id = Id::new(("workshop-clear-test", stacked));
+                    let (_, hit) = workshop_pill(
+                        &mut bp, ui, &theme, scale, id, clear.min, clear.width(), Some(icons::TRASH),
+                        label, paint::Kind::Secondary, QaAction::ClearSearch,
+                    );
+                    let clip = Rect::from_min_max(at, pos2(at.x + width + 0.02, layout.bottom + 1.0));
+                    assert!(full_workshop_pill(clip, &hit));
+                    assert!(bp.focus.exists(id));
+                    assert_eq!(bp.workshop.qa_focus_codes(&page, id), Some(QaAction::ClearSearch.codes()));
+                    let clipped = Rect::from_min_max(clip.min, pos2(clip.right(), clear.center().y));
+                    assert!(!full_workshop_pill(clipped, &hit), "cropped Clear must not run");
+                }
+            });
+            output.textures_delta.clear();
+        }
+    }
 
     #[test]
     fn w105_workshop_real_pills_skip_muted_and_publish_static_actions() {
