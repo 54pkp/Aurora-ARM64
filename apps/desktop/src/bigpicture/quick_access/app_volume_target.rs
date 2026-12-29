@@ -136,6 +136,7 @@ struct Binding {
     app_id: Option<AppId>,
     app_name: String,
     binary_name: String,
+    launch_observation: Option<LaunchObservation>,
 }
 
 impl PartialEq for Binding {
@@ -267,6 +268,12 @@ impl Binding {
         self.kind.steam_game().is_none()
             || (cfg!(test) && self.owner.is_none())
             || self.steam_launch().is_some_and(SteamLaunch::verified)
+    }
+
+    fn cached_launch_verified(&self, now: Instant) -> bool {
+        self.kind.steam_game().is_none()
+            || self.steam_launch().zip(self.launch_observation)
+                .is_some_and(|(launch, observation)| observation.permits(launch, now))
     }
 
     fn row_key(&self) -> String {
@@ -408,6 +415,7 @@ fn select_bound(
         app_id: stream.app_id,
         app_name: stream.app_name.clone(),
         binary_name: stream.binary_name.clone(),
+        launch_observation: None,
     };
     // The receipt identifies a track, but does not certify either editable
     // value. The game shortcut is gain-only; the full mixer can also admit
@@ -473,13 +481,27 @@ impl Intent {
         &self,
         latest: Publication<'a>,
     ) -> Option<(&'a str, TrackChange)> {
-        if !self.active() {
+        // Admission runs on the UI thread under the controls shared lock.
+        // It may consume a recent exact witness, but never walk /proc.
+        #[cfg(not(test))]
+        { self.authorize_cached_at(latest, Instant::now()) }
+        #[cfg(test)]
+        { self.authorize_with(latest, self.binding.current_launch_verified()) }
+    }
+
+    fn authorize_cached_at<'a>(
+        &self, latest: Publication<'a>, now: Instant,
+    ) -> Option<(&'a str, TrackChange)> {
+        self.authorize_with(latest, self.binding.cached_launch_verified(now))
+    }
+
+    fn authorize_with<'a>(
+        &self, latest: Publication<'a>, launch_ok: bool,
+    ) -> Option<(&'a str, TrackChange)> {
+        if !self.active() || !launch_ok {
             return None;
         }
         let stream = self.binding.verified_stream(latest)?;
-        if !self.binding.current_launch_verified() {
-            return None;
-        }
         match self.change {
             TrackChange::Volume(_) if stream.observed_pulse_volume().is_none() => None,
             TrackChange::Mute { was, .. }
@@ -487,6 +509,12 @@ impl Intent {
                     || stream.observed_pulse_mute() != Some(was) => None,
             _ => Some((stream.stream_id.as_str(), self.change)),
         }
+    }
+
+    // Receipt observation only; this cannot grant admission or a write.
+    // The gate's current row lease is checked by the caller separately.
+    pub(super) fn matches_current_track(&self, latest: Publication<'_>) -> bool {
+        self.active() && self.binding.verified_stream(latest).is_some()
     }
 
     pub(in crate::bigpicture) fn owner(&self) -> Option<AudioScope> {
@@ -694,7 +722,11 @@ pub(in crate::bigpicture) fn execute_pulse(
     }
     let Some(snapshot) = sample(intent, &mut command) else { return false };
     let latest = publication(intent.owner(), &snapshot.streams);
-    let Some((id, change)) = intent.authorize(latest) else { return false };
+    // Do not reuse the paint-time witness on the worker. Revalidate the
+    // active native launch independently, including before the actual write.
+    let Some((id, change)) = intent.authorize_with(
+        latest, intent.binding.current_launch_verified(),
+    ) else { return false };
     let Some(before) = intent.binding.verified_stream(latest) else { return false };
     let prior_gains = snapshot.gains.get(id);
     let prior_mute = before.observed_pulse_mute();
@@ -758,14 +790,14 @@ impl SteamLaunch {
         }
         #[cfg(not(test))]
         {
-            // Consume only presence: the existing API authenticates the
-            // launcher's active ticket and walks the actual process lineage
-            // with kernel birth checks. Graphics policy values are irrelevant.
+            // Process identity is independent of graphics policy availability.
+            // The existing verifier checks the same stable active launch ticket
+            // and kernel-attested process birth/lineage.
             let (pid, birth) = self.process;
-            client::managed_render_policy(
+            client::verify_managed_launch_process(
                 self.scope.account, self.scope.login, self.app, self.scope.playing_revision,
                 pid, birth,
-            ).is_some()
+            )
         }
     }
 }
@@ -777,27 +809,173 @@ std::thread_local! {
 
 const STEAM_LAUNCH_DISPLAY_FRESH: Duration = Duration::from_millis(200);
 
-/// Bounded paint-only cache. Intent admission and the worker always verify
-/// live, independently of this snapshot and its last visible row.
+/// A readback is evidence for one scope and process incarnation only.
+#[derive(Clone, Copy, Debug)]
+struct LaunchObservation {
+    launch: SteamLaunch,
+    sampled_at: Instant,
+    verified: bool,
+}
+
+impl LaunchObservation {
+    fn fresh(self, launch: SteamLaunch, now: Instant) -> bool {
+        self.launch == launch && now.checked_duration_since(self.sampled_at)
+            .is_some_and(|age| age < STEAM_LAUNCH_DISPLAY_FRESH)
+    }
+
+    fn permits(self, launch: SteamLaunch, now: Instant) -> bool {
+        self.verified && self.fresh(launch, now)
+    }
+}
+
+/// One bounded read-only process verifier per visible dedicated gate.
+/// The frontend never waits; the worker exits when the gate is dropped.
+#[cfg(all(not(test), target_os = "linux", target_arch = "aarch64"))]
+struct LaunchProbeWorker {
+    requests: std::sync::mpsc::SyncSender<(u64, SteamLaunch, egui::Context)>,
+    results: std::sync::mpsc::Receiver<(u64, LaunchObservation)>,
+    pending: bool,
+}
+
+#[cfg(all(not(test), target_os = "linux", target_arch = "aarch64"))]
+impl LaunchProbeWorker {
+    fn spawn() -> Option<Self> {
+        let (requests, inbox) = std::sync::mpsc::sync_channel::<(u64, SteamLaunch, egui::Context)>(1);
+        let (outbox, results) = std::sync::mpsc::sync_channel(1);
+        std::thread::Builder::new().name("qam-launch-readback".into()).spawn(move || {
+            while let Ok((generation, launch, ctx)) = inbox.recv() {
+                // The age includes the verification itself: a stalled probe
+                // must not be accepted merely because it has just returned.
+                let sampled_at = Instant::now();
+                let verified = launch.verified();
+                if outbox.send((generation, LaunchObservation { launch, sampled_at, verified })).is_err() {
+                    break;
+                }
+                ctx.request_repaint();
+            }
+        }).ok()?;
+        Some(Self { requests, results, pending: false })
+    }
+}
+
 #[derive(Default)]
-struct SteamLaunchReadback(Option<(SteamLaunch, Instant, bool)>);
+struct SteamLaunchReadback {
+    current: Option<SteamLaunch>,
+    generation: u64,
+    observed: Option<LaunchObservation>,
+    #[cfg(all(not(test), target_os = "linux", target_arch = "aarch64"))]
+    worker: Option<LaunchProbeWorker>,
+    #[cfg(all(not(test), target_os = "linux", target_arch = "aarch64"))]
+    worker_failed: bool,
+}
 
 impl SteamLaunchReadback {
-    fn permits(&mut self, binding: &Binding, now: Instant) -> bool {
+    fn select(&mut self, launch: Option<SteamLaunch>) {
+        if self.current != launch {
+            self.generation = self.generation.saturating_add(1);
+            self.current = launch;
+            self.observed = None;
+            // A disconnected or unavailable verifier is not a permanent
+            // product disable. An explicit new scope can start a fresh
+            // worker, but a failed worker is never respawned every paint.
+            #[cfg(all(not(test), target_os = "linux", target_arch = "aarch64"))]
+            { self.worker_failed = false; }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.select(None);
+    }
+
+    fn accept(&mut self, generation: u64, observation: LaunchObservation, now: Instant) {
+        if self.generation != u64::MAX && generation == self.generation
+            && self.current.is_some_and(|launch| observation.fresh(launch, now))
+        {
+            self.observed = Some(observation);
+        }
+    }
+
+    fn read(&self, launch: SteamLaunch, now: Instant) -> Option<LaunchObservation> {
+        (self.generation != u64::MAX && self.current == Some(launch))
+            .then_some(self.observed).flatten().filter(|proof| proof.permits(launch, now))
+    }
+
+    fn observe(&mut self, launch: SteamLaunch, now: Instant, ctx: &egui::Context) {
+        self.select(Some(launch));
+        if self.generation == u64::MAX {
+            return;
+        }
+        #[cfg(test)]
+        {
+            // No proc access in unit tests: the existing thread-local witness
+            // produces the same observation synchronously and deterministically.
+            let _ = ctx;
+            if !self.observed.is_some_and(|proof| proof.fresh(launch, now)) {
+                self.accept(self.generation, LaunchObservation {
+                    launch, sampled_at: now, verified: launch.verified(),
+                }, now);
+            }
+        }
+        #[cfg(all(not(test), target_os = "linux", target_arch = "aarch64"))]
+        {
+            if self.worker.is_none() && !self.worker_failed {
+                self.worker = LaunchProbeWorker::spawn();
+                self.worker_failed = self.worker.is_none();
+            }
+            let mut result = None;
+            if let Some(worker) = self.worker.as_mut() {
+                match worker.results.try_recv() {
+                    Ok(received) => {
+                        worker.pending = false;
+                        result = Some(received);
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        self.worker_failed = true;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                }
+            }
+            if self.worker_failed { self.worker = None; }
+            if let Some((generation, observation)) = result {
+                self.accept(generation, observation, now);
+            }
+            // Refresh shortly before the TTL rather than blocking painting or
+            // dropping focus every time the regular proof expires.
+            const REFRESH: Duration = Duration::from_millis(150);
+            let refresh_due = !self.observed.is_some_and(|proof| proof.launch == launch
+                && now.checked_duration_since(proof.sampled_at).is_some_and(|age| age < REFRESH));
+            if let Some(worker) = self.worker.as_mut() {
+                if refresh_due && !worker.pending {
+                    match worker.requests.try_send((self.generation, launch, ctx.clone())) {
+                        Ok(()) => worker.pending = true,
+                        Err(std::sync::mpsc::TrySendError::Disconnected(_)) => self.worker_failed = true,
+                        Err(std::sync::mpsc::TrySendError::Full(_)) => {}
+                    }
+                }
+            }
+            if self.worker_failed { self.worker = None; }
+            if let Some(proof) = self.observed.filter(|proof| proof.fresh(launch, now)) {
+                let wake = if refresh_due { STEAM_LAUNCH_DISPLAY_FRESH } else { REFRESH };
+                ctx.request_repaint_after((proof.sampled_at + wake).saturating_duration_since(now));
+            }
+        }
+        #[cfg(not(any(test, all(target_os = "linux", target_arch = "aarch64"))))]
+        let _ = (now, ctx);
+    }
+
+    fn bind(&mut self, binding: &mut Binding, now: Instant, ctx: &egui::Context) -> bool {
         let Some(launch) = binding.steam_launch() else {
-            self.0 = None;
+            self.clear();
             return cfg!(test) && binding.owner.is_none();
         };
-        if let Some((shown, sampled_at, verified)) = self.0
-            && shown == launch
-            && now.checked_duration_since(sampled_at)
-                .is_some_and(|age| age < STEAM_LAUNCH_DISPLAY_FRESH)
-        {
-            return verified;
-        }
-        let verified = launch.verified();
-        self.0 = Some((launch, now, verified));
-        verified
+        self.observe(launch, now, ctx);
+        binding.launch_observation = self.read(launch, now);
+        binding.launch_observation.is_some()
+    }
+
+    #[cfg(test)]
+    fn permits(&mut self, binding: &Binding, now: Instant) -> bool {
+        self.bind(&mut binding.clone(), now, &egui::Context::default())
     }
 }
 
@@ -919,6 +1097,11 @@ impl Gate {
         self.clear_group();
     }
 
+    pub(super) fn retire_steam_launch(&mut self) {
+        self.steam_launch_readback.clear();
+        self.reset();
+    }
+
     fn clear_group(&mut self) {
         self.group_rows.clear();
         self.group_current = None;
@@ -998,12 +1181,21 @@ impl Gate {
         let bindings: Option<Vec<_>> = tracks.iter().map(|stream|
             select_bound(kind.clone(), latest, stream)).collect();
         let now = Instant::now();
-        let Some(bindings) = bindings.filter(|bindings| bindings.iter().all(|binding|
-            self.track_births.permits(binding)
-                && (!matches!(&kind, BindingKind::Steam(_))
-                    || (self.steam_launch_readback.permits(binding, now)
-                        && self.game_processes.permits(binding, latest)))))
-        else {
+        let ctx = rows.ui.ctx().clone();
+        let Some(mut bindings) = bindings else {
+            self.steam_launch_readback.clear();
+            self.clear_group();
+            level(rows, step, "app-volume-unknown", super::icons::SPEAKER_HIGH,
+                super::t!("Per-app volume"), None, 0, false);
+            rows.note(super::t!("Unavailable"));
+            return None;
+        };
+        let tracks_proven = bindings.iter().all(|binding| self.track_births.permits(binding));
+        if !tracks_proven { self.steam_launch_readback.clear(); }
+        if !tracks_proven || !bindings.iter_mut().all(|binding|
+            !matches!(&kind, BindingKind::Steam(_))
+                || (self.steam_launch_readback.bind(binding, now, &ctx)
+                    && self.game_processes.permits(binding, latest))) {
             self.clear_group();
             level(rows, step, "app-volume-unknown", super::icons::SPEAKER_HIGH,
                 super::t!("Per-app volume"), None, 0, false);
@@ -1098,7 +1290,7 @@ impl Gate {
     /// A joined playback with competing or inconsistent games never has a
     /// dedicated target. Preserve the native slider geometry without a value.
     pub(super) fn draw_ambiguous_game(&mut self, rows: &mut DrawerRows<'_>, step: Step) {
-        self.reset();
+        self.retire_steam_launch();
         level(rows, step, "app-volume-ambiguous", super::icons::SPEAKER_HIGH,
             super::t!("Per-app volume"), None, 0, false);
         rows.note(super::t!("No single running game is confirmed. Use the mixer."));
@@ -1120,7 +1312,7 @@ impl Gate {
         let latest = latest.filter(|p| p.backend.is_pulse());
         let grouped = latest.and_then(|p| steam_cohort(game, p)).is_some();
         if !grouped && latest.and_then(|p| display(scope, p)).is_none() {
-            self.steam_launch_readback.0 = None;
+            self.steam_launch_readback.clear();
             if let Some(latest) = latest {
                 self.track_births.observe(latest);
             }
@@ -1144,6 +1336,7 @@ impl Gate {
         usable: bool,
         pending: bool,
     ) -> Option<Intent> {
+        self.steam_launch_readback.clear();
         if let Some(latest) = latest {
             self.game_processes.observe(latest);
             self.track_births.observe(latest);
@@ -1196,7 +1389,7 @@ impl Gate {
         pending: bool,
     ) -> Option<Intent> {
         let Some(latest) = latest else {
-            self.steam_launch_readback.0 = None;
+            self.steam_launch_readback.clear();
             self.reset();
             return None;
         };
@@ -1210,13 +1403,16 @@ impl Gate {
         }
         self.clear_group();
         let Some(stream) = display(playing, latest) else {
-            self.steam_launch_readback.0 = None;
+            self.steam_launch_readback.clear();
             self.reset();
             return None;
         };
-        let presentation = select(playing, latest)
-            .filter(|binding| self.track_births.permits(binding))
-            .filter(|binding| self.steam_launch_readback.permits(binding, Instant::now()))
+        let ctx = rows.ui.ctx().clone();
+        let candidate = select(playing, latest).filter(|binding| self.track_births.permits(binding));
+        if candidate.is_none() { self.steam_launch_readback.clear(); }
+        let presentation = candidate
+            .and_then(|mut binding| self.steam_launch_readback.bind(&mut binding, Instant::now(), &ctx)
+                .then_some(binding))
             .filter(|binding| self.game_processes.permits(binding, latest));
         // A retired or unverified dedicated process must not retain even a
         // read-only percentage or stale name. General mixer rows remain
@@ -3076,6 +3272,73 @@ mod tests {
         assert!(witness.is_none());
         assert!(intent.authorize(latest).is_none());
         assert!(!readback.permits(&binding, fresh_at + STEAM_LAUNCH_DISPLAY_FRESH));
+    }
+
+    #[test]
+    fn w52_volume_ticket_ui_cache_exact_scope_birth_and_timeout() {
+        let raw = w37_secure_game_track(41, 74, 19, 38);
+        let streams = w33_observed(&raw);
+        let latest = w37_live_game(&streams);
+        let mut binding = select(Some(42), latest).unwrap();
+        let now = Instant::now();
+        let launch = binding.steam_launch().unwrap();
+        let observation = LaunchObservation { launch, sampled_at: now, verified: true };
+        let intent = |binding: Binding| Intent {
+            binding, visit: Arc::new(AtomicBool::new(true)), owner_lease: None,
+            visible_lease: None, change: TrackChange::Volume(45),
+        };
+        assert!(intent(binding.clone()).authorize_cached_at(latest, now).is_none());
+        binding.launch_observation = Some(observation);
+        let accepted = intent(binding.clone());
+        // This is the real production admission path, not the synchronous
+        // synthetic live verifier used by older worker tests.
+        assert_eq!(accepted.authorize_cached_at(latest, now), Some(("41", TrackChange::Volume(45))));
+        assert!(accepted.authorize_cached_at(latest, now + STEAM_LAUNCH_DISPLAY_FRESH).is_none());
+        assert!(accepted.authorize_cached_at(latest, now - Duration::from_millis(1)).is_none());
+        for other in [
+            SteamLaunch { process: (19, 731), ..launch },
+            SteamLaunch { process: (20, 732), ..launch },
+            SteamLaunch { scope: AudioScope { playing_revision: 9, ..launch.scope }, ..launch },
+            SteamLaunch { scope: AudioScope { login: 6, ..launch.scope }, ..launch },
+            SteamLaunch { scope: AudioScope { account: 88, ..launch.scope }, ..launch },
+        ] {
+            binding.launch_observation = Some(LaunchObservation { launch: other, ..observation });
+            assert!(intent(binding.clone()).authorize_cached_at(latest, now).is_none());
+        }
+        binding.launch_observation = Some(LaunchObservation { verified: false, ..observation });
+        assert!(intent(binding).authorize_cached_at(latest, now).is_none());
+        accepted.visit.store(false, Ordering::Release);
+        assert!(accepted.authorize_cached_at(latest, now).is_none());
+    }
+
+    #[test]
+    fn w52_volume_ticket_delayed_probe_cannot_revive_a_retired_visit() {
+        let launch = w52_observed_launch();
+        let now = Instant::now();
+        let verified = LaunchObservation { launch, sampled_at: now, verified: true };
+        let mut cache = SteamLaunchReadback::default();
+        cache.select(Some(launch));
+        let first = cache.generation;
+        cache.accept(first, verified, now);
+        assert!(cache.read(launch, now).is_some());
+        let other = SteamLaunch { scope: AudioScope { playing_revision: 23, ..launch.scope }, ..launch };
+        cache.select(Some(other));
+        cache.accept(first, verified, now);
+        assert!(cache.read(other, now).is_none() && cache.read(launch, now).is_none());
+        // Even a later return to byte-identical scope cannot consume the
+        // result of an earlier retired request.
+        cache.clear();
+        cache.select(Some(launch));
+        cache.accept(first, verified, now);
+        assert!(cache.read(launch, now).is_none());
+        let current = cache.generation;
+        cache.accept(current, verified, now + STEAM_LAUNCH_DISPLAY_FRESH);
+        assert!(cache.read(launch, now + STEAM_LAUNCH_DISPLAY_FRESH).is_none());
+        let refreshed = LaunchObservation { sampled_at: now + STEAM_LAUNCH_DISPLAY_FRESH, ..verified };
+        cache.accept(current, refreshed, refreshed.sampled_at);
+        assert!(cache.read(launch, refreshed.sampled_at).is_some());
+        cache.accept(current, LaunchObservation { verified: false, ..refreshed }, refreshed.sampled_at);
+        assert!(cache.read(launch, refreshed.sampled_at).is_none());
     }
 
     #[test]
