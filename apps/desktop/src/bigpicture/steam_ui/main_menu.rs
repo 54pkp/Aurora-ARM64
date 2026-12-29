@@ -51,7 +51,7 @@ pub(crate) enum MainMenuTarget {
     OpenRunningShortcut(ShortcutRunningIdentity),
     ResumeShortcut(ShortcutRunningIdentity),
     ShortcutDetails(ShortcutRunningIdentity),
-    ResumeGame,
+    ResumeGame(AppId),
     ControllerSettings(AppId),
     Achievements(AppId),
     Guides(AppId),
@@ -87,6 +87,8 @@ pub(crate) struct MainMenuRunningGame {
     pub name: String,
     pub icon_uri: Option<String>,
     pub in_game: bool,
+    /// True only when closing this overlay returns to this Steam app.
+    pub can_resume: bool,
     pub notes_available: bool,
     pub recording_available: bool,
     pub recording: Option<RunningRecording>,
@@ -379,9 +381,8 @@ pub(crate) fn build_running_game_rows(running: &MainMenuRunningGame) -> Vec<Main
             id, icon, label: label.to_owned(), end_mark: "", active_route: false, danger, target,
         });
     };
-    // Outside the in-game surface, Leave would exit Big Picture, not resume.
-    if running.in_game {
-        add("resume-game", icons::PLAY, t!("Resume game"), Target::ResumeGame, false);
+    if running.in_game && running.can_resume {
+        add("resume-game", icons::PLAY, t!("Resume game"), Target::ResumeGame(id), false);
     }
     add("controller", icons::CONTROLLER, t!("Controller settings"), Target::ControllerSettings(id), false);
     add("game", icons::INFO, t!("View game details"), Target::GameDetails(id), false);
@@ -491,6 +492,8 @@ struct RunningRootOwner {
 /// Local to one opened Menu, never shared with the power/quit confirmation path.
 #[derive(Default)]
 pub(crate) struct MainMenuSelection {
+    // Unlike row receipts, the opener's logical owner survives B/Left and
+    // the host's per-view reset within this same Menu instance.
     running_root_owner: Option<RunningRootOwner>,
     stamp: Option<MenuPresentation>,
     // A logical focus witness is not an activation receipt. It survives an
@@ -502,7 +505,9 @@ pub(crate) struct MainMenuSelection {
 
 impl MainMenuSelection {
     pub(crate) fn clear(&mut self) {
-        self.running_root_owner = None;
+        // Menu::set_view clears on either side of a pane change. A restored
+        // fixed opener ID still needs to be checked against its old launch.
+        // This logical identity is never a selection or pointer receipt.
         self.recording_focus = None;
         self.clear_presentation();
     }
@@ -596,7 +601,7 @@ fn reader_main_menu_label(target: MainMenuTarget) -> Option<&'static str> {
         T::Settings => t!("Settings"),
         T::Media => t!("Media"),
         T::Power => t!("Power"),
-        T::ResumeGame | T::ResumeShortcut(_) => t!("Resume game"),
+        T::ResumeGame(_) | T::ResumeShortcut(_) => t!("Resume game"),
         T::GameDetails(_) | T::ShortcutDetails(_) => t!("View game details"),
         T::ControllerSettings(_) => t!("Controller settings"),
         T::Achievements(_) => t!("Achievements"),
@@ -615,7 +620,7 @@ fn reader_main_menu_label(target: MainMenuTarget) -> Option<&'static str> {
 fn w50_reader_menu_targets_are_public_commands_only() {
     assert_eq!(reader_main_menu_label(MainMenuTarget::Tab(Tab::Home)), Some(t!("Home")));
     assert_eq!(reader_main_menu_label(MainMenuTarget::GameRecording(42)), Some(t!("Game Recording")));
-    assert_eq!(reader_main_menu_label(MainMenuTarget::ResumeGame), Some(t!("Resume game")));
+    assert_eq!(reader_main_menu_label(MainMenuTarget::ResumeGame(42)), Some(t!("Resume game")));
     assert_eq!(reader_main_menu_label(MainMenuTarget::OpenRunningGame(42)), None);
     assert_eq!(reader_main_menu_label(MainMenuTarget::OpenRunningGame(99)), None);
     assert_eq!(reader_main_menu_label(MainMenuTarget::GameDetails(42)), reader_main_menu_label(MainMenuTarget::GameDetails(99)));
@@ -842,16 +847,20 @@ pub(crate) fn draw_with_shortcut(
     }
 
     let running_panel = running_panel && (model.running_game.is_some() || !local_rows.is_empty());
-    if active && !running_panel {
-        selection.observe_running_root(
-            model.running_game.as_ref().map(|game| RunningRootOwner {
-                owner: scope.owner,
-                login: scope.login,
-                playing_revision: scope.playing_revision,
-                app: game.app_id,
-            }),
-            focus,
-        );
+    if active && ui.is_enabled() && ui.is_visible() && !ui.ctx().will_discard() {
+        let owner = model.running_game.as_ref().map(|game| RunningRootOwner {
+            owner: scope.owner,
+            login: scope.login,
+            playing_revision: scope.playing_revision,
+            app: game.app_id,
+        });
+        if !running_panel {
+            selection.observe_running_root(owner, focus);
+        } else if selection.running_root_owner.is_none() {
+            // Returning from a directly restored RunningGame pane should
+            // inherit its first live owner, not whichever game is next.
+            selection.running_root_owner = owner;
+        }
     }
     let right_width = if running_panel {
         running_controls_width(layout.bounds, s)
@@ -1251,7 +1260,7 @@ mod tests {
             let ticket = Instant::now();
             let replacement = ticket + Duration::from_millis(1);
             model.running_game = Some(MainMenuRunningGame {
-                app_id: 42, name: "Synthetic".into(), icon_uri: None, in_game: true,
+                app_id: 42, name: "Synthetic".into(), icon_uri: None, in_game: true, can_resume: true,
                 notes_available: false, recording_available: true, can_switch_windows: false,
                 recording: Some(RunningRecording { launch, sealed_ticket: Some(ticket),
                     savable_ms: Some(3000), recent: None }),
@@ -1310,7 +1319,7 @@ mod tests {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 900.0));
         let model = MainMenuModel {
             running_game: Some(MainMenuRunningGame {
-                app_id: 42, name: "Synthetic".into(), icon_uri: None, in_game: true,
+                app_id: 42, name: "Synthetic".into(), icon_uri: None, in_game: true, can_resume: true,
                 notes_available: false, recording_available: false, recording: None, can_switch_windows: false,
             }), ..sample_idle_model(MainMenuRoute::Home)
         };
@@ -1357,7 +1366,7 @@ mod tests {
             app_id,
             name: "Synthetic".into(),
             icon_uri: None,
-            in_game: true,
+            in_game: true, can_resume: true,
             notes_available: false,
             recording_available: false,
             recording: None,
@@ -1423,6 +1432,67 @@ mod tests {
     }
 
     #[test]
+    fn w52_running_back_only_restores_the_opener_for_the_same_launch() {
+        let root = running_game_item_id();
+        let home = main_menu_item_id("home");
+        let scope = MainMenuScope { owner: 1, login: 2, playing_revision: 3, page: 4 };
+        for (direct, next_app, next_scope) in [
+            (false, Some(42), scope),
+            (false, Some(42), MainMenuScope { playing_revision: 5, ..scope }),
+            (true, Some(43), MainMenuScope { playing_revision: 5, ..scope }),
+            (true, Some(42), MainMenuScope { owner: 5, login: 6, ..scope }),
+            (false, None, MainMenuScope { playing_revision: 5, ..scope }),
+        ] {
+            let ctx = egui::Context::default();
+            let screen = Rect::from_min_size(pos2(19.0, 13.0), vec2(1024.0, 640.0));
+            let model = |app: Option<AppId>| MainMenuModel {
+                running_game: app.map(|app_id| MainMenuRunningGame {
+                    app_id, name: "Same synthetic title".into(), icon_uri: None, in_game: true, can_resume: true,
+                    notes_available: false, recording_available: false,
+                    recording: None, can_switch_windows: false,
+                }),
+                ..sample_idle_model(MainMenuRoute::Home)
+            };
+            let mut selection = MainMenuSelection::default();
+            let mut focus = Focus::default();
+            let mut scroll = Scroller::default();
+            let frame = |selection: &mut MainMenuSelection, focus: &mut Focus,
+                         scroll: &mut Scroller, model: &MainMenuModel, scope, right, press| {
+                let mut result = None;
+                ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    focus.begin_drawer(ui, None, press, |_| false, true);
+                    result = draw(focus, scroll, selection, scope, ui, screen, 1.5, 1.0,
+                        0.0, false, true, true, right, model, None).0;
+                }).textures_delta.clear();
+                result
+            };
+            if !direct {
+                focus.current = Some(root);
+                assert_eq!(frame(&mut selection, &mut focus, &mut scroll,
+                    &model(Some(42)), scope, false, false), None);
+                selection.clear();
+            }
+            focus = Focus::default();
+            focus.current = Some(main_menu_item_id("resume-game"));
+            assert_eq!(frame(&mut selection, &mut focus, &mut scroll,
+                &model(Some(42)), scope, true, false), None);
+            // The actual B handler changes views before the next draw and
+            // restores the fixed opener ID. It must not transfer its owner.
+            selection.clear();
+            focus = Focus::default();
+            focus.current = Some(root);
+            scroll = Scroller::default();
+            let same = next_app == Some(42) && next_scope == scope;
+            assert_eq!(frame(&mut selection, &mut focus, &mut scroll,
+                &model(next_app), next_scope, false, true), None);
+            assert_eq!(focus.current, Some(if same { root } else { home }));
+            assert_eq!(frame(&mut selection, &mut focus, &mut scroll,
+                &model(next_app), next_scope, false, false), None);
+            assert_eq!(focus.current, Some(if same { root } else { home }));
+        }
+    }
+
+    #[test]
     fn w50_running_exit_reveals_and_activates_above_the_footer_at_100_to_150_percent() {
         use crate::bigpicture::focus::Dir;
 
@@ -1431,7 +1501,7 @@ mod tests {
             app_id: 42,
             name: "Synthetic".into(),
             icon_uri: None,
-            in_game: true,
+            in_game: true, can_resume: true,
             notes_available: true,
             recording_available: true,
             recording: None,
@@ -1494,7 +1564,7 @@ mod tests {
         let host = Rect::from_min_max(screen.min + vec2(12.0, 9.0), screen.max - vec2(27.0, 52.0));
         let game = MainMenuRunningGame {
             app_id: 42, name: "Synthetic long game title for clipped viewport".repeat(3),
-            icon_uri: None, in_game: true, notes_available: true,
+            icon_uri: None, in_game: true, can_resume: true, notes_available: true,
             recording_available: true, recording: None, can_switch_windows: false,
         };
         let rows = build_running_game_rows(&game);
@@ -1722,7 +1792,7 @@ mod tests {
                 app_id: 440,
                 name: "Running game".to_owned(),
                 icon_uri: None,
-                in_game: true,
+                in_game: true, can_resume: true,
                 notes_available: false,
                 recording_available: false,
                 recording: None,
@@ -1919,7 +1989,7 @@ mod tests {
     fn w29_long_running_title_stays_on_one_line_before_the_caret() {
         let running = MainMenuRunningGame {
             app_id: 440, name: "正在运行的超长游戏名称".repeat(32), icon_uri: None,
-            in_game: true, notes_available: false, recording_available: false, recording: None, can_switch_windows: false,
+            in_game: true, can_resume: true, notes_available: false, recording_available: false, recording: None, can_switch_windows: false,
         };
         let entry = running_game_entry(&running, false);
         let ctx = egui::Context::default();
@@ -1950,7 +2020,7 @@ mod tests {
     fn w42_running_menu_receipt_shows_safe_failure_and_new_saving_without_media_success() {
         use crate::app::client_lifecycle::{RecentRecordingState as Recent, RecordingSaveFailure as Failure};
         let mut running = MainMenuRunningGame {
-            app_id: 42, name: "Synthetic".into(), icon_uri: None, in_game: true,
+            app_id: 42, name: "Synthetic".into(), icon_uri: None, in_game: true, can_resume: true,
             notes_available: false, recording_available: true, can_switch_windows: false,
             recording: Some(RunningRecording { launch: (7, 42, 3), sealed_ticket: None, savable_ms: None,
                 recent: Some(Recent::Failed { reason: Failure::Writeback }) }),
@@ -1974,10 +2044,10 @@ mod tests {
         let app = 440;
         let mut running = MainMenuRunningGame {
             app_id: app, name: "Team Fortress 2".to_owned(), icon_uri: None,
-            in_game: true, notes_available: true, recording_available: true, recording: None, can_switch_windows: false,
+            in_game: true, can_resume: true, notes_available: true, recording_available: true, recording: None, can_switch_windows: false,
         };
         let normal = [
-            Target::ResumeGame, Target::ControllerSettings(app), Target::GameDetails(app),
+            Target::ResumeGame(app), Target::ControllerSettings(app), Target::GameDetails(app),
             Target::Achievements(app), Target::Guides(app), Target::Notes(app),
             Target::GameRecording(app), Target::ExitGame(app),
         ];
@@ -1989,7 +2059,7 @@ mod tests {
         assert!(!targets(&running).contains(&Target::Notes(app)));
         running.recording_available = false;
         assert_eq!(targets(&running).as_slice(), &[
-            Target::ResumeGame, Target::ControllerSettings(app), Target::GameDetails(app),
+            Target::ResumeGame(app), Target::ControllerSettings(app), Target::GameDetails(app),
             Target::Achievements(app), Target::Guides(app), Target::ExitGame(app),
         ]);
         running.notes_available = true;
@@ -2059,7 +2129,7 @@ mod tests {
             assert!(pos.x >= 240.0 && pos.y > previous_y, "wrong pane/order for {:?}", row.target);
             previous_y = pos.y;
         }
-        assert_eq!(frame(&mut focus, true, true).0, Some(Target::ResumeGame));
+        assert_eq!(frame(&mut focus, true, true).0, Some(Target::ResumeGame(app)));
         focus.current = rows.last().map(|row| row.id);
         let _ = frame(&mut focus, false, false);
         assert_eq!(focus.current, Some(running_game_item_id()));

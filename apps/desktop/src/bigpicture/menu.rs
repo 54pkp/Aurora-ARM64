@@ -996,6 +996,24 @@ impl RunningCardScope {
     }
 }
 
+/// Hiding the overlay is a targeted resume only when playback belongs to this
+/// exact launch and there is no competing game, shortcut, or pending launch.
+fn running_resume_scope(
+    state: &client::State,
+    playback: super::Playback,
+    in_game: bool,
+    app: AppId,
+) -> Option<RunningCardScope> {
+    if !in_game || playback != super::Playback::Steam(app)
+        || state.phase != client::state::Phase::LoggedIn || state.launching.is_some()
+        || state.game_exit_status(app) == client::GameExitStatus::Closing
+    {
+        return None;
+    }
+    RunningCardScope::current(state, app)
+        .filter(|scope| scope.owner != 0 && scope.login != 0 && scope.revision != 0)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct RunningPaneScroll {
     scope:RunningCardScope,
@@ -1267,6 +1285,17 @@ impl Menu {
 
     fn running_card_current(&self, state: &client::State, app: AppId) -> bool {
         self.running_origin.is_some_and(|scope| RunningCardScope::current(state, app) == Some(scope))
+    }
+
+    fn admits_running_resume(
+        &self,
+        state: &client::State,
+        playback: super::Playback,
+        in_game: bool,
+        app: AppId,
+    ) -> bool {
+        self.view == View::RunningGame(app) && running_resume_scope(state, playback, in_game, app)
+            .is_some_and(|current| self.running_origin == Some(current))
     }
 
     fn retire_stale_running_card(&mut self, state: &client::State, steam_skin: bool) -> bool {
@@ -3134,6 +3163,8 @@ pub(super) fn show_with_picture_scale(
         // Reobserve the producer after painting; a row held from a prior
         // shortcut/account/surface cannot follow a replacement, even if named alike.
         match action {
+            MenuAction::ResumeRunningGame(id) =>
+                return steam_skin && menu.admits_running_resume(&f.app.state, bp.playback, bp.in_game(), *id),
             MenuAction::View(View::RunningShortcut(identity)) =>
                 return steam_skin && menu.view == View::Main
                     && super::shortcuts::running_menu_shortcut(bp, f).is_some_and(|r| r.identity == *identity),
@@ -3453,6 +3484,13 @@ pub(super) fn show_with_picture_scale(
             return;
         }
         Some(MenuAction::Fullscreen) => bp.toggle_fullscreen(ui.ctx()),
+        Some(MenuAction::ResumeRunningGame(_)) => {
+            // Admission above guarantees the overlay already belongs to the
+            // displayed launch. Do not route the row through global Leave.
+            bp.leave(ui.ctx());
+            ui.ctx().request_repaint();
+            return;
+        }
         Some(MenuAction::ResumeShortcut(identity)) => {
             // The existing native shortcut resume closes the overlay only;
             // this path must never turn into a launcher exit or new launch.
@@ -3600,6 +3638,7 @@ enum MenuAction {
     #[cfg(target_os = "linux")]
     OpenRunningRecordingMedia(crate::app::client_lifecycle::RecordingIdentity),
     SwitchRunningWindow(AppId),
+    ResumeRunningGame(AppId),
     ResumeShortcut(steam_ui::main_menu::ShortcutRunningIdentity),
     ShortcutDetails(steam_ui::main_menu::ShortcutRunningIdentity),
     QuickAccess,
@@ -4379,6 +4418,7 @@ fn build_main_menu_model(
             .filter(|hash| hash.len() == 40 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
             .map(|hash| model::art::icon(app_id, hash)),
         in_game: bp.in_game(),
+        can_resume: running_resume_scope(state, bp.playback, bp.in_game(), app_id).is_some(),
         notes_available: !app.demo && state.steam_id != 0 && app_id != 0,
         // The overlay, the root Settings consent page and the native drawer
         // all navigate without granting capture. A managed native game need
@@ -4459,7 +4499,7 @@ fn map_main_menu_target(
         MainMenuTarget::OpenRunningShortcut(id) => MenuAction::View(View::RunningShortcut(id)),
         MainMenuTarget::ResumeShortcut(id) => MenuAction::ResumeShortcut(id),
         MainMenuTarget::ShortcutDetails(id) => MenuAction::ShortcutDetails(id),
-        MainMenuTarget::ResumeGame => MenuAction::Leave,
+        MainMenuTarget::ResumeGame(id) => MenuAction::ResumeRunningGame(id),
         MainMenuTarget::ControllerSettings(id) => MenuAction::RunningController(id),
         MainMenuTarget::Achievements(id) => MenuAction::RunningAchievements(id),
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -6867,11 +6907,70 @@ mod power_tests {
             active_route: MainMenuRoute::Home,
             running_game: running.map(|app_id| MainMenuRunningGame {
                 app_id, name: "Game".into(), icon_uri: None,
-                in_game: true, notes_available: false, recording_available: false, recording: None,
+                in_game: true, can_resume: true, notes_available: false, recording_available: false, recording: None,
                 can_switch_windows: false,
             }),
             settings_update_pending: false,
         }
+    }
+
+    #[test]
+    fn w52_running_resume_requires_single_playback_and_the_opened_launch() {
+        use crate::bigpicture::Playback;
+        use steam_ui::main_menu::{MainMenuTarget, build_running_game_rows};
+
+        let app = 42;
+        let mut state = client::State::default();
+        state.phase = client::state::Phase::LoggedIn;
+        state.steam_id = 1;
+        state.launch_epoch = 2;
+        state.playing = Some(app);
+        state.playing_revision = 3;
+        let mut menu = Menu::new(0.0);
+        menu.set_view(View::RunningGame(app));
+        menu.running_origin = RunningCardScope::current(&state, app);
+        let mut model = w26_menu_model(Some(app));
+        let game = model.running_game.as_mut().unwrap();
+        let shortcut = crate::builtin::library::RunningShortcut {
+            launch_id: 8, pid: 9000, app_id: Some(app),
+        };
+        let single = Playback::resolve(Some(app), &[]);
+        let multiple = Playback::resolve(Some(app), &[shortcut]);
+        assert_eq!(single, Playback::Steam(app));
+        assert_eq!(multiple, Playback::Multiple);
+        for (playback, in_game, resumable) in [
+            (single, true, true),
+            (multiple, true, false),
+            (Playback::Steam(app + 1), true, false),
+            (Playback::Idle, true, false),
+            (Playback::Steam(app), false, false),
+        ] {
+            game.in_game = in_game;
+            game.can_resume = running_resume_scope(&state, playback, in_game, app).is_some();
+            let rows = build_running_game_rows(game);
+            let resume = rows.iter().find(|row| matches!(row.target, MainMenuTarget::ResumeGame(_)));
+            assert_eq!(resume.is_some(), resumable, "{playback:?}, in_game={in_game}");
+            if let Some(row) = resume {
+                assert!(matches!(map_main_menu_target(row.target, &state),
+                    MenuAction::ResumeRunningGame(id) if id == app));
+            }
+            assert!(rows.iter().any(|row| row.target == MainMenuTarget::ExitGame(app)));
+            assert!(rows.iter().any(|row| row.target == MainMenuTarget::ControllerSettings(app)));
+            assert_eq!(menu.admits_running_resume(&state, playback, in_game, app), resumable);
+        }
+
+        state.launching = Some(app + 1);
+        assert!(!menu.admits_running_resume(&state, single, true, app));
+        state.launching = None;
+        state.playing_revision += 1;
+        assert!(running_resume_scope(&state, single, true, app).is_some());
+        assert!(!menu.admits_running_resume(&state, Playback::Steam(app), true, app));
+        menu.running_origin = RunningCardScope::current(&state, app);
+        assert!(menu.admits_running_resume(&state, Playback::Steam(app), true, app));
+        state.launch_epoch += 1;
+        assert!(!menu.admits_running_resume(&state, Playback::Steam(app), true, app));
+        state.playing = Some(app + 1);
+        assert!(!menu.admits_running_resume(&state, Playback::Steam(app + 1), true, app));
     }
 
     #[test]
@@ -6908,7 +7007,7 @@ mod power_tests {
             w26_menu_frame(&ctx, menu, &model, scope, screen, 1.5, 1.0, presses, vec![])
         };
         assert_eq!(frame(&mut menu, scope, &[]), None);
-        assert_eq!(frame(&mut menu, scope, a), Some(MainMenuTarget::ResumeGame));
+        assert_eq!(frame(&mut menu, scope, a), Some(MainMenuTarget::ResumeGame(440)));
         menu.scroll.target = 45.0;
         assert_eq!(frame(&mut menu, scope, a), None, "smooth scrolling must block a still-visible row");
         let next_scope = MainMenuScope { playing_revision: 41, ..scope };
@@ -6916,7 +7015,7 @@ mod power_tests {
         menu.scroll.target = 0.0;
         assert_eq!(frame(&mut menu, scope, &[]), None);
         assert_eq!(frame(&mut menu, next_scope, a), None, "same AppID, replacement game launch");
-        assert_eq!(frame(&mut menu, next_scope, a), Some(MainMenuTarget::ResumeGame));
+        assert_eq!(frame(&mut menu, next_scope, a), Some(MainMenuTarget::ResumeGame(440)));
         assert_eq!(frame(&mut menu, next_scope, &[(Press::B, false)]), None);
         assert_eq!(menu.view, View::Main);
         assert_eq!(menu.focus.current, Some(steam_ui::main_menu::running_game_item_id()));
@@ -6981,7 +7080,7 @@ mod power_tests {
             active_route: MainMenuRoute::Home,
             running_game: Some(MainMenuRunningGame {
                 app_id, name: "Anonymous game".into(), icon_uri: None,
-                in_game: true, notes_available: false, recording_available: false, recording: None, can_switch_windows: false,
+                in_game: true, can_resume: true, notes_available: false, recording_available: false, recording: None, can_switch_windows: false,
             }),
             settings_update_pending: false,
         };
