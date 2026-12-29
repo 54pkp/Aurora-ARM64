@@ -7169,3 +7169,15 @@
 "Pop-ups for this game" = "Всплывающие уведомления этой игры"
 "Sounds for this game" = "Звуки уведомлений этой игры"
 "Allow while playing" = "Разрешить во время игры"
+
+# M13A: gyro calibration, controller activation, download input, profile session
+"Applied to the foreground game" = "Применено к игре на переднем плане"
+"Cancel calibration" = "Отменить калибровку"
+"Clear game gyro calibration" = "Сбросить калибровку гироскопа для этой игры"
+"Controller moved. Keep it still to continue." = "Контроллер сдвинулся. Держите его неподвижно, чтобы продолжить."
+"Double press" = "Двойное нажатие"
+"Enable Odin gyro as mouse for this game first." = "Сначала включите для этой игры режим мыши через гироскоп Odin."
+"Invalid value" = "Недопустимое значение"
+"No gyro bias is applied to this game." = "Для этой игры не применяется компенсация смещения гироскопа."
+"Return to the game and keep the controller still. Calibration has 15 seconds from Start." = "Вернитесь в игру и держите контроллер неподвижно. На калибровку даётся 15 секунд с момента запуска."
+"The active account changed. Open this profile again." = "Активный аккаунт изменился. Откройте этот профиль заново."

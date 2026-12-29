@@ -7046,3 +7046,15 @@
 "Pop-ups for this game" = "此游戏的弹窗"
 "Sounds for this game" = "此游戏的提示音"
 "Allow while playing" = "游戏期间允许"
+
+# M13A: gyro calibration, controller activation, download input, profile session
+"Applied to the foreground game" = "已应用于前台游戏"
+"Cancel calibration" = "取消校准"
+"Clear game gyro calibration" = "清除此游戏的陀螺仪校准"
+"Controller moved. Keep it still to continue." = "检测到控制器移动。请保持静止以继续。"
+"Double press" = "双击"
+"Enable Odin gyro as mouse for this game first." = "请先为此游戏启用 Odin 陀螺仪鼠标模式。"
+"Invalid value" = "无效值"
+"No gyro bias is applied to this game." = "此游戏未应用陀螺仪零偏补偿。"
+"Return to the game and keep the controller still. Calibration has 15 seconds from Start." = "请返回游戏并保持控制器静止。校准从启动起有 15 秒。"
+"The active account changed. Open this profile again." = "当前账户已切换。请重新打开此个人资料。"
