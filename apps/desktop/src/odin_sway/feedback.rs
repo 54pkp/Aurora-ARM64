@@ -387,11 +387,39 @@ struct ScopedDisplayReceipt {
 
 /// A subscription ACK from the same verified process and socket inode as the
 /// query. The time floor retires observations from before an OUTPUT event.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct DisplayWatch {
-    peer: super::recording_scope::ManagedPeer,
+#[derive(Clone, Debug)]
+struct DisplayWatch<P = super::recording_scope::ManagedPeer> {
+    peer: P,
     connection: SocketInstance,
     floor_ns: u64,
+    // This latch belongs to exactly one successful subscription ACK. It never
+    // resets; even an identical endpoint on a later connection has a new latch.
+    retired: tokio::sync::watch::Sender<bool>,
+}
+
+impl<P: PartialEq> PartialEq for DisplayWatch<P> {
+    fn eq(&self, other: &Self) -> bool {
+        self.retired.same_channel(&other.retired) && self.peer == other.peer
+            && self.connection == other.connection && self.floor_ns == other.floor_ns
+    }
+}
+impl<P: Eq> Eq for DisplayWatch<P> {}
+
+impl<P: PartialEq> DisplayWatch<P> {
+    fn acknowledged(peer: P, connection: SocketInstance, floor_ns: u64)
+        -> (Self, tokio::sync::watch::Receiver<bool>) {
+        let (retired, signal) = tokio::sync::watch::channel(false);
+        (Self { peer, connection, floor_ns, retired }, signal)
+    }
+
+    // Called only with a fresh credential-checked query connection and stable
+    // peer/inode witnesses. Missing evidence alone must not evict an idle watch.
+    fn confirm_query_endpoint(&self, peer: &P, connection: &SocketInstance) -> bool {
+        if &self.peer != peer || &self.connection != connection {
+            self.retired.send_replace(true);
+        }
+        !*self.retired.borrow()
+    }
 }
 
 /// Existing managed external-mode protocol's real generation, only when
@@ -561,7 +589,8 @@ impl FeedbackCache {
             return;
         }
         let Some(receipt) = receipt else { self.failed(now); return; };
-        if ticket.mode_hint.as_ref().is_some_and(|hint| !hint.agrees(&receipt.observation)) {
+        if ticket.watch.as_ref().is_some_and(|w| *w.retired.borrow() || w.connection != receipt.connection)
+            || ticket.mode_hint.as_ref().is_some_and(|hint| !hint.agrees(&receipt.observation)) {
             self.failed(now); return;
         }
         let target = (ticket.scope.clone(), receipt.connection.clone(), receipt.observation.target.clone());
@@ -596,6 +625,7 @@ impl FeedbackCache {
         let Some(accepted) = &self.accepted else { return unknown; };
         if self.scope.as_ref() != Some(scope) || &accepted.scope != scope
             || accepted.request != self.seq || accepted.observed_generation != self.observed_generation
+            || self.watch.as_ref().is_some_and(|w| *w.retired.borrow())
             || self.pending.is_some() || now.saturating_duration_since(accepted.received) >= DISPLAY_TTL
             || self.mode_hint_at.is_some_and(|at| now.saturating_duration_since(at) >= DISPLAY_TTL)
         { return unknown; }
@@ -648,6 +678,26 @@ fn update_display_watch(watch: Option<DisplayWatch>, repaint: &egui::Context) {
     repaint.request_repaint();
 }
 
+// Normal queries neither notify nor recreate the IPC decoder. A positive
+// retirement may interrupt even a partial frame, but only to discard its entire
+// socket; a later subscription always starts with a new authenticated stream.
+async fn next_watched_output<S: tokio::io::AsyncRead + Unpin>(
+    socket: &mut S, retired: &mut tokio::sync::watch::Receiver<bool>,
+) -> bool {
+    tokio::select! {
+        biased;
+        _ = retired.wait_for(|retired| *retired) => false,
+        event = ipc::next_display_output(socket) => event.is_ok(),
+    }
+}
+
+// Acknowledged but short-lived replacements share the failed-connect budget.
+fn reconnect_delay(retry: &mut Duration, lifetime: Option<Duration>) -> Duration {
+    let delay = if lifetime.is_some_and(|elapsed| elapsed >= DISPLAY_TTL) { DISPLAY_RETRY_MIN } else { *retry };
+    *retry = (delay * 2).min(DISPLAY_RETRY_MAX);
+    delay
+}
+
 async fn watch_display_events(repaint: egui::Context) {
     let mut retry = DISPLAY_RETRY_MIN;
     loop {
@@ -656,7 +706,7 @@ async fn watch_display_events(repaint: egui::Context) {
             if request.demo { return None; }
             let peer = super::recording_scope::ManagedPeer::current()?;
             let connection = socket_instance(&request.socket)?;
-            let mut socket = timeout(Duration::from_millis(400), async {
+            let socket = timeout(Duration::from_millis(400), async {
                 let mut socket = UnixStream::connect(&request.socket).await.ok()?;
                 let credential = socket.peer_cred().ok()?;
                 if credential.pid() != Some(request.pid) || credential.uid() != unsafe { libc::geteuid() } {
@@ -667,28 +717,23 @@ async fn watch_display_events(repaint: egui::Context) {
             }).await.ok().flatten()?;
             if super::recording_scope::ManagedPeer::current().as_ref() != Some(&peer)
                 || socket_instance(&request.socket).as_ref() != Some(&connection) { return None; }
-            let watch = DisplayWatch { peer, connection, floor_ns: monotonic_ns()? };
-            Some((request, socket, watch))
+            let (watch, retired) = DisplayWatch::acknowledged(peer, connection, monotonic_ns()?);
+            Some((request, socket, watch, retired))
         }.await;
-        if let Some((request, mut socket, mut watch)) = established {
+        let lifetime = if let Some((request, mut socket, mut watch, mut retired)) = established {
             let connected_at = std::time::Instant::now();
             update_display_watch(Some(watch.clone()), &repaint);
-            // A persistent, separately authenticated socket. Never cancel a
-            // partially-read event when a receipt request arrives.
-            while ipc::next_display_output(&mut socket).await.is_ok() {
+            while next_watched_output(&mut socket, &mut retired).await {
                 if super::recording_scope::ManagedPeer::current().as_ref() != Some(&watch.peer)
                     || socket_instance(&request.socket).as_ref() != Some(&watch.connection) { break; }
                 let Some(floor_ns) = monotonic_ns() else { break; };
                 watch.floor_ns = floor_ns.max(watch.floor_ns);
                 update_display_watch(Some(watch.clone()), &repaint);
             }
-            // A rapidly closing subscription must back off even if each
-            // handshake was acknowledged; a stable stream resets the budget.
-            if connected_at.elapsed() >= DISPLAY_TTL { retry = DISPLAY_RETRY_MIN; }
-        }
+            Some(connected_at.elapsed())
+        } else { None };
         update_display_watch(None, &repaint);
-        tokio::time::sleep(retry).await;
-        retry = (retry * 2).min(DISPLAY_RETRY_MAX);
+        tokio::time::sleep(reconnect_delay(&mut retry, lifetime)).await;
     }
 }
 
@@ -963,13 +1008,19 @@ impl Request {
         let watch = ticket.watch.as_ref()?;
         let peer = super::recording_scope::ManagedPeer::current()?;
         let instance = socket_instance(&self.socket)?;
-        if watch.peer != peer || watch.connection != instance { return None; }
+        if *watch.retired.borrow() { return None; }
         let (mut observation, direct_expires) = timeout(Duration::from_millis(400), async {
             let mut socket = UnixStream::connect(&self.socket).await.ok()?;
             let credential = socket.peer_cred().ok()?;
             if credential.pid() != Some(self.pid) || credential.uid() != unsafe { libc::geteuid() } {
                 return None;
             }
+            // Failed detection/connect/credentials, or a path changing during
+            // connect, is not a verified replacement. Never cut a healthy
+            // subscription for any of those transient query failures.
+            if super::recording_scope::ManagedPeer::current().as_ref() != Some(&peer)
+                || socket_instance(&self.socket).as_ref() != Some(&instance)
+                || !watch.confirm_query_endpoint(&peer, &instance) { return None; }
             let before = ipc::outputs(&mut socket).await.ok()?;
             let before_ns = monotonic_ns()?;
             let after = ipc::outputs(&mut socket).await.ok()?;
@@ -1142,6 +1193,102 @@ mod tests {
         let old = fixture_output("DSI-1", Some(false), 1920, 60000);
         assert_eq!(observed(&old, &old, 0).unwrap().0.direct_scanout, None);
         assert!(observed(&old, &next, 0).is_none());
+    }
+
+    #[tokio::test]
+    async fn w52_silent_watch_retires_on_verified_replacement_and_rejects_late_receipts() {
+        // Pure memory: no compositor, procfs, pathname or OS socket.
+        let now = std::time::Instant::now();
+        let scope = fixture_scope(7, 41);
+        let mut cache = FeedbackCache::default();
+        let old_ticket = cache.begin(&scope, now).unwrap();
+        let old = fixture_receipt(&fixture_output("DSI-1", Some(false), 1920, 60000), 10);
+        let new = fixture_receipt(&fixture_output("DSI-1", Some(true), 1920, 60000), 20);
+        let (a, mut a_rx) = DisplayWatch::acknowledged(41u32, old.connection.clone(), 100);
+        let (mut stream, _silent_writer) = tokio::io::duplex(64);
+        let mut idle = std::pin::pin!(next_watched_output(&mut stream, &mut a_rx));
+        assert!(a.confirm_query_endpoint(&41, &old.connection));
+        tokio::select! {
+            biased;
+            _ = &mut idle => panic!("ordinary reads must leave an idle watch asleep"),
+            _ = std::future::ready(()) => {},
+        }
+        assert!(!a.confirm_query_endpoint(&41, &new.connection), "same PID, replaced inode");
+        tokio::select! {
+            biased;
+            frame = &mut idle => assert!(!frame),
+            _ = std::future::ready(()) => panic!("replacement must wake without a first byte"),
+        }
+        cache.retire_output(None, now);
+        assert!(cache.begin(&scope, now).is_none());
+        let due = now + DISPLAY_RETRY_MIN;
+        let current_ticket = cache.begin(&scope, due).unwrap();
+        cache.finish(&old_ticket, due, Some(old.clone()));
+        assert_eq!(cache.pending.as_ref(), Some(&current_ticket));
+        assert_eq!(cache.snapshot(&scope, due).hdr, None);
+        cache.finish(&current_ticket, due, Some(new));
+        cache.finish(&old_ticket, due, Some(old));
+        assert_eq!(cache.snapshot(&scope, due).hdr, Some(true));
+    }
+
+    #[tokio::test]
+    async fn w52_partial_event_survives_matching_query_but_never_crosses_subscriptions() {
+        use tokio::io::AsyncWriteExt;
+        let inode = SocketInstance { dev: 1, inode: 8, ctime: 2, ctime_ns: 3 };
+        let (old, mut signal) = DisplayWatch::acknowledged(1u32, inode.clone(), 9);
+        let (mut client, mut writer) = tokio::io::duplex(64);
+        let mut frame = b"i3-ipc".to_vec();
+        frame.extend_from_slice(&2u32.to_ne_bytes());
+        frame.extend_from_slice(&0x8000_0001u32.to_ne_bytes()); // OUTPUT
+        frame.extend_from_slice(b"{}");
+        writer.write_all(&frame[..8]).await.unwrap();
+        {
+            let mut partial = std::pin::pin!(next_watched_output(&mut client, &mut signal));
+            tokio::select! {
+                biased;
+                _ = &mut partial => panic!("partial header must wait for its own suffix"),
+                _ = std::future::ready(()) => {},
+            }
+            assert!(old.confirm_query_endpoint(&1, &inode));
+            writer.write_all(&frame[8..]).await.unwrap();
+            assert!(partial.await, "a healthy read must not restart the decoder mid-frame");
+        }
+        writer.write_all(&frame[..15]).await.unwrap();
+        {
+            let mut partial = std::pin::pin!(next_watched_output(&mut client, &mut signal));
+            tokio::select! {
+                biased;
+                _ = &mut partial => panic!("partial body still belongs to old stream"),
+                _ = std::future::ready(()) => {},
+            }
+            assert!(!old.confirm_query_endpoint(&2, &inode), "new peer, same inode");
+            tokio::select! {
+                biased;
+                frame = &mut partial => assert!(!frame),
+                _ = std::future::ready(()) => panic!("retirement must not wait for the partial body timeout"),
+            }
+        }
+        drop(client);
+        assert!(writer.write_all(&frame[15..]).await.is_err(), "old suffix has no reader");
+        let (fresh, mut signal) = DisplayWatch::acknowledged(1u32, inode.clone(), 9);
+        assert_ne!(old, fresh, "even identical peers, inodes and floors do not reuse an ACK");
+        assert!(!old.confirm_query_endpoint(&1, &inode), "retirement is permanent");
+        assert!(!old.confirm_query_endpoint(&2, &inode), "late notice stays on retired stream");
+        assert!(fresh.confirm_query_endpoint(&1, &inode));
+        let (mut client, mut writer) = tokio::io::duplex(64);
+        writer.write_all(&frame).await.unwrap();
+        assert!(next_watched_output(&mut client, &mut signal).await);
+    }
+
+    #[test]
+    fn w52_repeated_endpoint_replacements_share_capped_subscription_backoff() {
+        let mut retry = DISPLAY_RETRY_MIN;
+        for ms in [250, 500, 1000, 2000, 4000, 4000] {
+            assert_eq!(reconnect_delay(&mut retry, Some(Duration::ZERO)), Duration::from_millis(ms));
+        }
+        assert_eq!(reconnect_delay(&mut retry, None), DISPLAY_RETRY_MAX);
+        assert_eq!(reconnect_delay(&mut retry, Some(DISPLAY_TTL)), DISPLAY_RETRY_MIN);
+        assert_eq!(reconnect_delay(&mut retry, None), DISPLAY_RETRY_MIN * 2);
     }
 
     #[test]
