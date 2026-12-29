@@ -170,6 +170,26 @@ fn level_rect_scaled(screen: Rect, toast_anchor: Align2, text_factor: f32) -> Op
     Some(Rect::from_min_size(pos2(x, y), vec2(width, height)))
 }
 
+// Only real current chrome occupies this screen. Both the exclusion and
+// paint direction must agree on the same bounds in this pass.
+fn level_chrome_safe_rect(mut screen: Rect, header: Option<Rect>, footer: Option<Rect>) -> Rect {
+    if let Some(header) = header.filter(|r| r.is_finite() && r.is_positive()) {
+        screen.min.y = screen.top().max(header.bottom());
+    }
+    if let Some(footer) = footer.filter(|r| r.is_finite() && r.is_positive()) {
+        screen.max.y = screen.bottom().min(footer.top());
+    }
+    screen
+}
+
+fn level_safe_screen(ctx: &Context, steam: bool) -> Rect {
+    let screen = ctx.content_rect();
+    if !steam { return screen; }
+    level_chrome_safe_rect(screen,
+        super::steam_ui::chrome::launcher_toast_header(ctx),
+        crate::shell::steam_footer_safe_rect(ctx))
+}
+
 // Value clipping at the right edge can turn 100% into a false 00% on a
 // narrow toast-adjacent card. Keep the measured numeric value intact; fit
 // the value independently and elide the label/reason only if necessary.
@@ -477,11 +497,8 @@ impl LevelHud {
         let bounds = self.entry.filter(|_| !suppressed && self.alive(now)).and_then(|_| {
             let corner = super::system::notif_rules::live_policy().corner;
             let anchor = super::steam_skin_overlay::policy_toast_anchor(corner);
-            let mut screen = ctx.content_rect();
+            let screen = level_safe_screen(ctx, steam);
             let text_factor = bounded_text_factor(if steam { crate::shell::steam_notice_text_factor(ctx) } else { 1.0 });
-            if steam && let Some(footer) = crate::shell::steam_footer_safe_rect(ctx) {
-                screen.max.y = screen.bottom().min(footer.top());
-            }
             level_rect_scaled(screen, anchor, text_factor)
         });
         crate::shell::set_level_hud_exclusion(ctx, bounds);
@@ -495,11 +512,8 @@ impl LevelHud {
         let slide = e.slides(steam);
         let alpha = if slide { 1.0 } else { self.alpha(now, reduced, qam).unwrap() };
         let (label, value, percent) = e.kind.display();
-        let mut screen = ctx.content_rect();
+        let screen = level_safe_screen(ctx, steam);
         let text_factor = bounded_text_factor(if steam { crate::shell::steam_notice_text_factor(ctx) } else { 1.0 });
-        if steam && let Some(footer) = crate::shell::steam_footer_safe_rect(ctx) {
-            screen.max.y = screen.bottom().min(footer.top());
-        }
 
         // The portrait fallback parks at the opposite edge of a top toast stack.
         let toward_edge = if bounds.center().y <= screen.center().y { -1.0 } else { 1.0 };
@@ -910,6 +924,30 @@ mod tests {
                 if t.galley.text()=="100%" && !t.galley.elided
                 && slot.expand(0.5).contains_rect(t.visual_bounding_rect()))));
             out.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn w52_level_hud_current_header_and_footer_resize_without_stale_slot() {
+        for corner in [Align2::LEFT_TOP,Align2::RIGHT_TOP,Align2::LEFT_BOTTOM,Align2::RIGHT_BOTTOM] {
+            for scale in [1.0,1.25,1.5] {
+                let screen=Rect::from_min_size(pos2(17.0,23.0),vec2(540.0/scale,580.0/scale));
+                let header=Rect::from_min_max(screen.min,pos2(screen.right(),screen.top()+74.0));
+                let footer=Rect::from_min_max(pos2(screen.left(),screen.bottom()-60.0),screen.max);
+                let safe=level_chrome_safe_rect(screen,Some(header),Some(footer));
+                let hud=level_rect_scaled(safe,corner,scale).unwrap();
+                assert!(safe.contains_rect(hud) && !hud.intersects(header) && !hud.intersects(footer));
+                let larger_header=Rect::from_min_max(header.min,pos2(header.right(),header.bottom()+38.0));
+                let changed=level_chrome_safe_rect(screen,Some(larger_header),Some(footer));
+                let new=level_rect_scaled(changed,corner,scale).unwrap();
+                assert!(changed.contains_rect(new));
+                assert!(!new.intersects(larger_header) && !new.intersects(footer));
+                // On departure the region is not retained; no synthetic
+                // header is reserved by the pure calculation.
+                assert_eq!(level_chrome_safe_rect(screen,None,None),screen);
+                assert_eq!(level_rect_scaled(level_chrome_safe_rect(screen,None,None),corner,scale),
+                    level_rect_scaled(screen,corner,scale));
+            }
         }
     }
 

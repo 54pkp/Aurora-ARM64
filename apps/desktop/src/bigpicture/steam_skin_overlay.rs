@@ -863,26 +863,45 @@ impl LauncherToastStack {
         Rect::from_min_size(pos2(self.x(), y), vec2(self.width, height))
     }
 
-    fn band(&self, header: Rect, footer: Rect, bottom_inset: f32, focus: Option<Rect>) -> Rect {
+    fn band(&self, header: Rect, footer: Rect, bottom_inset: f32,
+        focus: Option<Rect>, hud: Option<Rect>) -> Rect
+    {
         let preferred = self.legacy_rect(0.0, bottom_inset);
         let top = (self.viewport.top() + 48.0 * self.scale).max(header.bottom() + 6.0 * self.scale);
         let bottom = (self.viewport.bottom() - (48.0 * self.scale).max(bottom_inset))
-            .min(footer.top() - 8.0);
-        let mut band = Rect::from_min_max(pos2(preferred.left(), top), pos2(preferred.right(), bottom));
-        // The entry sweeps toward this column from the edge; do not paint
-        // through a live focused target on the way in, either.
+            .min(footer.top() - 8.0).max(top);
+        let band = Rect::from_min_max(pos2(preferred.left(), top), pos2(preferred.right(), bottom));
+        // Reserve the entry sweep as well as the final column. Subtract the
+        // real same-pass hardware HUD and the focused target together; choosing
+        // a clear band for one in isolation can still obscure the other.
         let mut sweep = band;
         if self.corner.x() == egui::Align::Min { sweep.min.x = self.viewport.left(); }
         else { sweep.max.x = self.viewport.right(); }
-        if let Some(focus) = focus.filter(|r| r.is_finite() && r.is_positive())
+        let mut bands = vec![(top, bottom)];
+        for region in [focus, hud].into_iter().flatten()
+            .filter(|r| r.is_finite() && r.is_positive())
             .map(|r| r.expand(8.0 * self.scale)).filter(|r| r.intersects(sweep))
         {
-            let above = (focus.top() - top).max(0.0);
-            let below = (bottom - focus.bottom()).max(0.0);
-            if above >= below { band.max.y = focus.top().min(bottom); }
-            else { band.min.y = focus.bottom().max(top); }
+            let mut clear = Vec::with_capacity(bands.len() + 1);
+            for (lo, hi) in bands {
+                if region.bottom() <= lo || region.top() >= hi {
+                    clear.push((lo, hi));
+                } else {
+                    if lo < region.top() { clear.push((lo, region.top().min(hi))); }
+                    if region.bottom() < hi { clear.push((region.bottom().max(lo), hi)); }
+                }
+            }
+            bands = clear;
         }
-        band
+        // A temporary displacement never changes the saved corner. Prefer
+        // the most room for a newest-first burst; ties stay near that edge.
+        let (lo, hi) = bands.into_iter().max_by(|a,b| {
+            (a.1-a.0).total_cmp(&(b.1-b.0)).then_with(|| {
+                if self.corner.y() == egui::Align::Min { b.0.total_cmp(&a.0) }
+                else { a.1.total_cmp(&b.1) }
+            })
+        }).unwrap_or((top, top));
+        Rect::from_min_max(pos2(band.left(), lo), pos2(band.right(), hi))
     }
 
     fn card(&self, ctx: &egui::Context, notice: &LauncherToastCopy, title_rows: usize, body_rows: usize) -> LauncherToastCard {
@@ -891,7 +910,15 @@ impl LauncherToastStack {
             let mut job = egui::text::LayoutJob::simple(copy.to_owned(), font, Color32::PLACEHOLDER, width);
             job.wrap.max_rows = rows;
             job.wrap.break_anywhere = rows == 1;
-            ctx.fonts_mut(|fonts| fonts.layout_job(job))
+            ctx.fonts_mut(|fonts| {
+                let galley = fonts.layout_job(job.clone());
+                if !job.wrap.break_anywhere && galley.rect.union(galley.mesh_bounds).width() > width {
+                    // Long unbroken titles may require character wrapping
+                    // even when ordinary words fit the two-line budget.
+                    job.wrap.break_anywhere = true;
+                    fonts.layout_job(job)
+                } else { galley }
+            })
         };
         let title = measure(&notice.title, w::font_semibold(15.5 * self.scale * self.text), title_rows);
         let body = (body_rows != 0 && !notice.body.is_empty())
@@ -915,6 +942,17 @@ impl LauncherToastStack {
             selected.push(card);
         }
         selected
+    }
+
+    fn complete_or_bounded(&self, ctx: &egui::Context, notices: &[LauncherToastCopy],
+        originals: Vec<LauncherToastCard>, band: Rect) -> Vec<LauncherToastCard>
+    {
+        let complete = originals.iter().all(|card| !card.title.elided
+            && card.body.as_ref().is_none_or(|body| !body.elided));
+        let used = originals.iter().map(|card| card.height).sum::<f32>()
+            + 8.0 * self.scale * originals.len().saturating_sub(1) as f32;
+        if complete && used <= band.height() { originals }
+        else { self.bounded(ctx, notices, band) }
     }
 
     fn paint(&self, ctx: &egui::Context, cards: Vec<LauncherToastCard>, band: Rect, reduced: bool) {
@@ -979,7 +1017,6 @@ pub(crate) fn handle_launcher_toast_overflow(
         return true;
     }
     if layer != ForegroundLayer::LauncherBase || bp.in_game() || bp.osk_open()
-        || bp.level_hud.alive(bp.level_hud.presentation_time(now))
         || crate::shell::toast_top_inset(ctx).is_some() || crate::shell::painted_keyboard_rect(ctx).is_some()
         // A B-close can restore the launcher focus layer before the drawer's
         // final visible animation strip is gone. Let shell own that exact slot.
@@ -1002,6 +1039,9 @@ pub(crate) fn handle_launcher_toast_overflow(
         corner: policy_toast_anchor(super::system::notif_rules::live_policy().corner),
     };
     let focus = bp.focus.focused().map(|(rect, _)| rect);
+    // The HUD has already painted in this ROOT pass. A stale timer or merely
+    // requested hardware level is not an exclusion, only the actual slot.
+    let hud = crate::shell::level_hud_exclusion(ctx);
     crate::shell::coalesce_feedback(&mut app.toasts, now);
     let notices: Vec<_> = app.toasts.iter().rev().filter_map(|toast| {
         let elapsed = crate::shell::steam_notice_elapsed_ms(toast, now)?;
@@ -1009,18 +1049,21 @@ pub(crate) fn handle_launcher_toast_overflow(
         Some(LauncherToastCopy { title, body, elapsed })
     }).take(4).collect();
     if notices.is_empty() { return false; }
-    let band = stack.band(header, footer, bottom_inset, focus);
+    let band = stack.band(header, footer, bottom_inset, focus, hud);
     let originals: Vec<_> = notices.iter().map(|notice| stack.card(ctx, notice, 8, 8)).collect();
+    let complete = originals.iter().all(|card| !card.title.elided
+        && card.body.as_ref().is_none_or(|body| !body.elided));
     let legacy_height = originals.iter().map(|card| card.height + 8.0 * scale + 4.0).sum();
-    if band.contains_rect(stack.legacy_rect(legacy_height, bottom_inset))
-        && originals.iter().all(|card| !card.title.elided && card.body.as_ref().is_none_or(|body| !body.elided))
-    {
+    // Keep ordinary fitting shell rendering. With a live HUD use the actual
+    // measured band this frame, not a cached Area size or shortened clip.
+    if hud.is_none() && complete && band.contains_rect(stack.legacy_rect(legacy_height, bottom_inset)) {
         return false;
     }
     request_launcher_toast_expiry(ctx, &app.toasts, now);
     if band.is_positive() && width >= 80.0 * scale {
         let reduced = toast_reduced_motion(&mut app.bigpicture, &app.prefs);
-        stack.paint(ctx, stack.bounded(ctx, &notices, band), band, reduced);
+        let cards = stack.complete_or_bounded(ctx, &notices, originals, band);
+        stack.paint(ctx, cards, band, reduced);
     }
     true
 }
@@ -1913,7 +1956,7 @@ mod tests {
                         body: "Synthetic detail that wraps repeatedly. ".repeat(48),
                         elapsed: 500 + i as u32 * 100,
                     }).collect::<Vec<_>>();
-                let band = stack.band(header, footer, 72.0, Some(focus));
+                let band = stack.band(header, footer, 72.0, Some(focus), None);
                 assert!(band.is_positive() && viewport.contains_rect(band));
                 assert!(band.top() > header.bottom() && band.bottom() < footer.top());
                 assert!(!band.intersects(focus));
@@ -1939,6 +1982,76 @@ mod tests {
                     matches!(shape.shape, egui::Shape::Text(_)) && shape.clip_rect.is_positive()).collect();
                 assert!(!painted.is_empty());
                 assert!(painted.iter().all(|shape| band.expand(0.01).contains_rect(shape.clip_rect)));
+                output.textures_delta.clear();
+            }
+        }
+    }
+
+    #[test]
+    fn w52_launcher_burst_respects_current_hud_focus_and_both_chrome_edges() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let notices = [
+            LauncherToastCopy { title: "Controller connected".into(), body: "Synthetic input".into(), elapsed: 500 },
+            LauncherToastCopy { title: "Recording saved".into(), body: "Synthetic clip".into(), elapsed: 600 },
+            LauncherToastCopy { title: "Download complete".into(), body: "Synthetic transfer".into(), elapsed: 700 },
+            LauncherToastCopy { title: "Long".repeat(100), body: "Synthetic long detail ".repeat(40), elapsed: 800 },
+        ];
+        for corner in [Align2::LEFT_TOP, Align2::RIGHT_TOP, Align2::LEFT_BOTTOM, Align2::RIGHT_BOTTOM] {
+            for (scale, size, hud_active) in [
+                (1.0, vec2(900.0, 620.0), true),
+                (1.25, vec2(760.0, 600.0), true),
+                (1.5, vec2(590.0, 630.0), true),
+                (1.5, vec2(590.0, 630.0), false),
+                (1.0, vec2(900.0, 620.0), false),
+            ] {
+                let viewport = Rect::from_min_size(pos2(17.0, 23.0), size);
+                let header = Rect::from_min_max(viewport.min, pos2(viewport.right(), viewport.top()+55.0*scale));
+                let footer = Rect::from_min_max(pos2(viewport.left(), viewport.bottom()-48.0*scale), viewport.max);
+                let stack = LauncherToastStack { viewport,
+                    width: (358.0 * scale + 4.0).min(size.x-40.0*scale), scale, text: scale, corner };
+                let hud = hud_active.then(|| Rect::from_min_size(
+                    pos2(viewport.center().x-110.0, header.bottom()+14.0), vec2(220.0,48.0)));
+                let focus = Rect::from_min_size(pos2(stack.x()+15.0,footer.top()-50.0),vec2(42.0,30.0));
+                let mut witness = None;
+                let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport),
+                    time: Some(1.0), ..Default::default() }, |ui| {
+                    // Current receipt only; the next pass does not retain an old HUD.
+                    assert!(crate::shell::level_hud_exclusion(ui.ctx()).is_none());
+                    if let Some(hud) = hud { crate::shell::set_level_hud_exclusion(ui.ctx(), Some(hud)); }
+                    let actual = crate::shell::level_hud_exclusion(ui.ctx());
+                    assert_eq!(actual,hud);
+                    let band = stack.band(header,footer,48.0*scale,Some(focus),actual);
+                    assert!(band.is_positive() && viewport.contains_rect(band));
+                    assert!(band.top()>header.bottom() && band.bottom()<footer.top());
+                    assert!(!band.intersects(focus) && hud.is_none_or(|h| !band.intersects(h)));
+                    if corner.x()==egui::Align::Min { assert_eq!(band.left(),viewport.left()+20.0*scale); }
+                    else { assert!((band.right()-(viewport.right()-20.0*scale)).abs()<0.01); }
+                    let original = notices.iter().map(|n| stack.card(ui.ctx(),n,8,8)).collect();
+                    let cards = stack.complete_or_bounded(ui.ctx(),&notices,original,band);
+                    assert!(!cards.is_empty());
+                    assert!(cards.iter().enumerate().all(|(i,card)| card.elapsed==notices[i].elapsed));
+                    let used=cards.iter().map(|c| c.height).sum::<f32>()
+                        +8.0*scale*cards.len().saturating_sub(1) as f32;
+                    assert!(used<=band.height()+0.01);
+                    let opener=ui.interact(focus,egui::Id::unique("w52-burst-focus"),egui::Sense::click());
+                    opener.request_focus();
+                    let before=ui.ctx().memory(|m|m.focused());
+                    witness=Some((band,cards.len()));
+                    stack.paint(ui.ctx(),cards,band,true);
+                    assert_eq!(ui.ctx().memory(|m|m.focused()),before);
+                });
+                let (band,n)=witness.unwrap();
+                let titles=["Controller connected","Recording saved","Download complete"];
+                for title in titles.iter().take(n.min(3)) {
+                    assert!(output.shapes.iter().any(|s| matches!(&s.shape,egui::Shape::Text(t)
+                        if t.galley.text()==*title && !t.galley.elided
+                        && band.expand(0.5).contains_rect(t.visual_bounding_rect()))));
+                }
+                for shape in output.shapes.iter().filter(|s| matches!(&s.shape,egui::Shape::Text(_))) {
+                    assert!(band.expand(0.5).contains_rect(shape.clip_rect));
+                    assert!(hud.is_none_or(|h| !shape.clip_rect.shrink(0.01).intersects(h)));
+                }
                 output.textures_delta.clear();
             }
         }
