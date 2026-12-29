@@ -706,6 +706,7 @@ fn client_wake_tier(e: &Event, passive_root: bool) -> ClientWakeTier {
         | Event::AntiCheatWarning { .. } | Event::SteamHandoffRequested { .. } | Event::RelaunchForSteamDrm { .. }
         | Event::ShaderCompile { .. } | Event::ShaderCompileDone { .. } | Event::InstallScript { .. }
         | Event::CloudReport { .. } | Event::CloudSyncing { .. } | Event::CloudSkipped { .. }
+        | Event::CloudInitialConflictCheck { .. }
         | Event::CloudPending(_) | Event::CloudPendingOwned { .. } | Event::GameLobby { .. }
         | Event::GameConnect { .. } => C::Game,
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -5716,6 +5717,26 @@ impl SteamApp {
         self.client_wakes.passive_root.store(self.bigpicture.passive_client_route(), Release);
     }
 
+    fn publish_initial_cloud_conflicts(
+        &mut self, ctx: &egui::Context, actions: &mut Vec<Action>, foreground_native: bool,
+    ) {
+        if ctx.will_discard() { return; }
+        // The native modal has now consumed its current frame's actual
+        // receipt. Hidden/covered roots cannot suppress a background notice.
+        let covered = (foreground_native && !self.overlay.is_visible()
+            && !self.confirm_exit && !self.bigpicture.is_lock_screen_active())
+            .then(|| self.bigpicture.cloud_conflict.painted_initial_conflict(ctx).cloned())
+            .flatten();
+        let allowed = !self.demo && !self.exiting && !self.login.cancelling
+            && self.login.signing_in.is_none();
+        let env = Env {
+            state: &self.state, local: &self.local, theme: &self.prefs.theme,
+            zoom: self.prefs.zoom, client: &self.client, actions,
+        };
+        self.registry.with_ext::<crate::builtin::library::Library, _>("library", env, |lib, cx|
+            lib.publish_initial_cloud_conflicts(cx, covered.as_ref(), allowed));
+    }
+
     pub fn toast(&mut self, now: f64, title: impl Into<String>, body: impl Into<String>) {
         self.push_toast(ToastKind::Feedback, now, title, body);
     }
@@ -10210,6 +10231,7 @@ impl eframe::App for SteamApp {
                 actions: &mut actions,
             };
             self.registry.tick(env);
+            self.publish_initial_cloud_conflicts(&ctx, &mut actions, false);
             self.apply_actions(&ctx, actions);
             return;
         }
@@ -10553,6 +10575,7 @@ impl eframe::App for SteamApp {
             zoom: self.prefs.zoom, client: &self.client, actions: &mut actions,
         };
         self.registry.tick(env);
+        self.publish_initial_cloud_conflicts(&ctx, &mut actions, big_picture && signed_in);
         self.apply_actions(&ctx, actions);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         crate::builtin::downloads::held_ui::finish(&ctx, &self.state);

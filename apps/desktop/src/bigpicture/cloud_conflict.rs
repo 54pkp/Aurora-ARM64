@@ -1356,6 +1356,9 @@ impl ReviewSession {
 #[derive(Default)]
 pub(crate) struct ReviewModal {
     session: Option<ReviewSession>,
+    // Mark the exact conflict actually painted on the current foreground
+    // pass, not a merely open modal or a previous AppID.
+    initial_conflict_paint: Option<(u64, u64, crate::builtin::library::InitialCloudConflictKey)>,
     unavailable_hold: Option<client::LaunchScope>,
     // One input pass with no rendered card: drain the old owner's queued
     // input instead of delivering it to the page or a replacement modal.
@@ -1365,6 +1368,14 @@ pub(crate) struct ReviewModal {
 impl ReviewModal {
     pub(crate) fn is_open(&self) -> bool {
         self.session.is_some() || self.retiring_frame.is_some()
+    }
+
+    pub(crate) fn painted_initial_conflict(&self, ctx: &egui::Context)
+        -> Option<&crate::builtin::library::InitialCloudConflictKey>
+    {
+        let (frame, pass, key) = self.initial_conflict_paint.as_ref()?;
+        (*frame == ctx.cumulative_frame_nr() && *pass == ctx.current_pass_index() as u64
+            && !ctx.will_discard()).then_some(key)
     }
 
     fn begin_sync(&mut self, frame: u64) -> bool {
@@ -2165,6 +2176,7 @@ pub(crate) fn show(
     screen: Rect,
     presses: &[(Press, bool)],
 ) {
+    bp.cloud_conflict.initial_conflict_paint = None;
     if bp.cloud_conflict.session.is_none() {
         if bp.cloud_conflict.is_open() { ui.ctx().request_repaint(); }
         return;
@@ -2647,6 +2659,19 @@ pub(crate) fn show(
     // credit it; no affirmative input is deferred or retried after discard.
     drop(entrance);
     let discarded = ui.ctx().will_discard();
+    // Record only a current, foreground, actually painted manual comparison.
+    // A Back on this pass may retire the session, but must not cause a
+    // duplicate toast for the comparison it just acknowledged.
+    if !discarded && active && review_fully_visible(card, screen.intersect(ui.clip_rect()))
+        && session.origin.is_none() && session.login_epoch == f.app.state.launch_epoch
+        && verified_origin(&f.app.state, &session.report) == Some(None)
+        && let Some(review) = session.report.review.as_ref()
+        && let Some(stamp) = f.app.state.cloud_readout_stamp(session.app_id)
+        && let Some(key) = crate::builtin::library::InitialCloudConflictKey::current(
+            &f.app.state, session.owner, session.login_epoch, session.app_id, stamp.quota_read, review)
+    {
+        bp.cloud_conflict.initial_conflict_paint = Some((frame, ui.ctx().current_pass_index() as u64, key));
+    }
     if discarded { session.reset_controls(frame); }
     let ready = ready && !discarded;
     let hardware = if input_visible && input_pass && !discarded {

@@ -2140,7 +2140,7 @@ impl State {
             }
             // The terminal marker carries evidence only. The immediately
             // following ordinary stop still owns all lifecycle/Cloud cleanup.
-            Event::NativeLauncherExit { .. } => {}
+            Event::NativeLauncherExit { .. } | Event::CloudInitialConflictCheck { .. } => {}
             Event::GameStopped { app_id } => {
                 if self.stop_review_outcome.is_some_and(|(ticket, _, _)| ticket.app_id == *app_id) {
                     self.stop_review_outcome = None;
