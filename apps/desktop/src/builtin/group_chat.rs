@@ -214,6 +214,7 @@ impl GroupAttachments {
 
 pub struct GroupUiState {
     pub chat_id: Option<ChatRoomId>,
+    notice_receipt: Option<crate::app::VisibleChatReceipt>,
     // Last actual painted visit, independent of the history fetch cache.
     history_visit: Option<(Option<(GroupChatId, ChatRoomId)>, u64)>,
     view_owner: Option<SteamId>,
@@ -234,6 +235,7 @@ impl Default for GroupUiState {
     fn default() -> Self {
         Self {
             chat_id: None,
+            notice_receipt: None,
             history_visit: None,
             view_owner: None,
             view_login: None,
@@ -252,6 +254,26 @@ impl Default for GroupUiState {
 }
 
 impl GroupUiState {
+    pub(crate) fn retire_notice(&mut self) { self.notice_receipt = None; }
+
+    pub(crate) fn finish_notice_paint(&mut self, ctx: &egui::Context) {
+        if self.modal.is_some() || self.attachments.opened()
+            || self.notice_receipt.is_some_and(|r| !r.uncovered(ctx)) {
+            self.retire_notice();
+        }
+    }
+
+    pub(crate) fn notice_visible(&mut self, state: &State, ctx: &egui::Context,
+        group: GroupChatId, requested: crate::app::VisibleChatTarget,
+        viewport: egui::ViewportId, visit: u64, clear: bool) -> bool {
+        let actual = self.chat_id.map(|room| crate::app::VisibleChatTarget::Group(group, room));
+        let valid = clear && self.modal.is_none() && !self.attachments.opened()
+            && actual.is_some_and(|actual| self.notice_receipt.is_some_and(|r|
+                r.current(state, actual, ctx, viewport, visit)));
+        if !valid { self.retire_notice(); }
+        valid && actual == Some(requested)
+    }
+
     fn bind_view_owner(&mut self, owner: SteamId) {
         if self.view_owner.is_some_and(|old| old != owner) {
             // A pending invite or draft must not survive logout/account replacement.
@@ -346,6 +368,13 @@ fn group_permissions(state: &State, group: &ChatGroup) -> model::ChatRoleActions
         return model::ChatRoleActions::default();
     }
     group.effective_permissions(steam_id_to_account(state.steam_id))
+}
+
+// Revalidate the exact live text-room membership and history permission at
+// notification consumption, without changing any existing permission/read gate.
+pub(crate) fn visible_text_history(state: &State, group: GroupChatId, room: ChatRoomId) -> bool {
+    group_online(state) && current_group(state, group).is_some_and(|g|
+        unique_room(g, room).is_some_and(|r| !r.voice_allowed) && group_permissions(state, g).can_view_history)
 }
 
 fn widget_scope(ui: &Ui, state: &State, group: GroupChatId, room: ChatRoomId) -> super::chat_render::GroupPreviewScope {
@@ -586,6 +615,7 @@ pub fn group_view(
     height: f32,
 ) {
     ui_state.bind_view(state);
+    ui_state.retire_notice();
     let frame = ui.ctx().cumulative_frame_nr();
     let Some(g) = current_group(state, group_id).cloned() else {
         ui_state.observe_history_view(state, None, frame);
@@ -680,6 +710,7 @@ pub fn group_view(
             });
         }
     });
+    ui_state.finish_notice_paint(ui.ctx());
 }
 
 fn channel_bar(
@@ -862,6 +893,11 @@ fn message_feed(
             });
         // mark_group_read acknowledges the channel summary as well as the local tail.
         let visible = feed.inner_rect.intersect(ui.clip_rect());
+        if !in_overlay && history.is_some() && perms.can_view_history
+            && ui_state.chat_id == Some(chat_id) && visible_text_history(state, g.id, chat_id) {
+            ui_state.notice_receipt = crate::app::VisibleChatReceipt::painted(state,
+                crate::app::VisibleChatTarget::Group(g.id, chat_id), ui, visible, ui.ctx().cumulative_frame_nr());
+        }
         if group_online(state) && perms.can_view_history && ui_state.chat_id == Some(chat_id)
             && ui.is_rect_visible(visible)
             && ui.input(|i| i.viewport().focused.unwrap_or(i.raw.focused) && i.viewport().minimized != Some(true))
@@ -2012,6 +2048,45 @@ mod tests {
             ..Default::default()
         });
         state
+    }
+
+    #[test]
+    fn w52_notice_receipt_requires_actual_group_feed_and_retires_on_selection() {
+        use crate::app::VisibleChatTarget as Target;
+        let mut state = access_state(true, true);
+        state.connection_attempt_floor = 1;
+        state.group_text_roster.entry(42).or_default().insert(2);
+        state.group_messages.insert((42, 2), Vec::new());
+        let ctx = egui::Context::default();
+        let t = Theme::default();
+        let client = BanRecorder::default();
+        let mut view = GroupUiState { show_members: false, ..Default::default() };
+        let mut actions = Vec::new();
+        let viewport = egui::ViewportId::ROOT;
+        let mut raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(840.0, 600.0))),
+            focused: true, ..Default::default()
+        };
+        raw.viewports.insert(viewport, egui::ViewportInfo { focused: Some(true), minimized: Some(false), ..Default::default() });
+        let mut visit = 0;
+        ctx.run_ui(raw.clone(), |ui| {
+            visit = ui.ctx().cumulative_frame_nr();
+            group_view(ui, &t, &state, &client, 42, &mut view, &mut actions, false, 400.0);
+        }).textures_delta.clear();
+        assert!(view.notice_visible(&state, &ctx, 42, Target::Group(42, 2), viewport, visit, true));
+        assert!(!view.notice_visible(&state, &ctx, 42, Target::Group(42, 3), viewport, visit, true));
+        assert!(view.notice_visible(&state, &ctx, 42, Target::Group(42, 2), viewport, visit, true));
+        view.chat_id = Some(3); // changed before its own feed is ever painted
+        assert!(!view.notice_visible(&state, &ctx, 42, Target::Group(42, 3), viewport, visit, true));
+        view.chat_id = Some(2);
+        assert!(!view.notice_visible(&state, &ctx, 42, Target::Group(42, 2), viewport, visit, true));
+        state.chat_groups.get_mut(&42).unwrap().role_actions[0].can_view_history = false;
+        ctx.run_ui(raw, |ui| {
+            visit = ui.ctx().cumulative_frame_nr();
+            group_view(ui, &t, &state, &client, 42, &mut view, &mut actions, false, 400.0);
+        }).textures_delta.clear();
+        assert!(!view.notice_visible(&state, &ctx, 42, Target::Group(42, 2), viewport, visit, true));
+        assert!(!actions.iter().any(|a| matches!(a, Action::MarkGroupRead { .. })));
     }
 
     #[test]

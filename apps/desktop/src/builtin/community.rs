@@ -74,6 +74,8 @@ mod chat_input_tests {
 pub struct Community {
     account: Option<SteamId>,
     selected: Option<ChatTarget>,
+    notice_direct: Option<crate::app::VisibleChatReceipt>,
+    notice_visit: u64,
     filter: String,
     input: ChatInputs<SteamId>,
     history: Option<(SteamId, std::time::Instant)>,
@@ -148,6 +150,7 @@ impl Extension for Community {
     }
 
     fn on_navigate(&mut self, _page: &str, arg: Option<&str>) {
+        self.retire_notice();
         if let Some(arg) = arg {
             if arg == "invites" {
                 self.selected = None;
@@ -175,6 +178,11 @@ impl Extension for Community {
     }
 
     fn on_event(&mut self, event: &Event, _ctx: &mut Ctx) {
+        if matches!(event, Event::Connecting | Event::LoggedIn { .. } | Event::LoggedOut { .. }
+            | Event::LoginCancelled | Event::LoginFailed(_) | Event::ConnectionError { .. }
+            | Event::LaunchEpoch { .. } | Event::Link(_) | Event::GroupJoined(_) | Event::ChatGroupRemoved(_)) {
+            self.retire_notice();
+        }
         // Retire only these request receipts, including while another tab is open.
         if matches!(event, Event::Connecting | Event::LoggedIn { .. } | Event::LoggedOut { .. }
             | Event::LoginCancelled | Event::LoginFailed(_) | Event::ConnectionError { .. })
@@ -206,6 +214,9 @@ impl Extension for Community {
     }
 
     fn page(&mut self, _page: &str, ui: &mut Ui, ctx: &mut Ctx) {
+        self.retire_notice();
+        self.notice_visit = ui.ctx().cumulative_frame_nr();
+        let notice_modal_was_open = self.group_ui.modal.is_some();
         let t = ctx.theme.clone();
         if !matches!(self.selected, Some(ChatTarget::Friend(_))) {
             self.history = None;
@@ -255,10 +266,37 @@ impl Extension for Community {
             ctx.act(a);
         }
         group_chat::modals(ui.ctx(), &t, ctx.state, &client_of(ctx), &mut self.group_ui);
+        self.group_ui.finish_notice_paint(ui.ctx());
+        if notice_modal_was_open || self.group_ui.modal.is_some()
+            || self.notice_direct.is_some_and(|r| !r.uncovered(ui.ctx())) {
+            self.retire_notice();
+        }
     }
 }
 
 impl Community {
+    pub(crate) fn retire_notice(&mut self) {
+        self.notice_direct = None;
+        self.group_ui.retire_notice();
+    }
+
+    pub(crate) fn notice_visible(&mut self, state: &State, ctx: &egui::Context,
+        requested: crate::app::VisibleChatTarget, clear: bool) -> bool {
+        let viewport = egui::ViewportId::ROOT;
+        match self.selected {
+            Some(ChatTarget::Group(group)) => self.group_ui.notice_visible(state, ctx, group,
+                requested, viewport, self.notice_visit, clear),
+            Some(ChatTarget::Friend(peer)) => {
+                let actual = crate::app::VisibleChatTarget::Friend(peer);
+                let valid = clear && self.group_ui.modal.is_none() && self.notice_direct.is_some_and(|r|
+                    r.current(state, actual, ctx, viewport, self.notice_visit));
+                if !valid { self.retire_notice(); }
+                valid && actual == requested
+            }
+            None => { self.retire_notice(); false }
+        }
+    }
+
     fn group_conversation(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, group_id: GroupChatId, actions: &mut Vec<Action>) {
         let Some(g) = ctx.state.chat_groups.get(&group_id).cloned() else {
             self.selected = None;
@@ -296,6 +334,9 @@ impl Community {
             let h = ui.available_height();
             group_chat::group_view(ui, t, ctx.state, &sender, group_id, &mut self.group_ui, actions, false, h);
         });
+        if self.selected != Some(ChatTarget::Group(group_id)) {
+            self.group_ui.retire_notice();
+        }
     }
 
     fn conversation(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: SteamId) {
@@ -351,9 +392,10 @@ impl Community {
         ui.painter().hline(rect.x_range(), ui.cursor().top(), Stroke::new(1.0, t.border));
         egui::Frame::new().inner_margin(Margin::symmetric(24, 12)).show(ui, |ui| {
             let h = ui.available_height();
-            if let Some(a) = chat_body(ui, t, ctx.state, &client_of(ctx), id, self.input.select(ctx.state.steam_id, id), h, false) {
-                ctx.act(a);
-            }
+            let (action, proof) = chat_body_visible(ui, t, ctx.state, &client_of(ctx), id,
+                self.input.select(ctx.state.steam_id, id), h, false);
+            if self.selected == Some(ChatTarget::Friend(id)) { self.notice_direct = proof; }
+            if let Some(a) = action { ctx.act(a); }
         });
     }
 }
@@ -561,6 +603,13 @@ mod attachment_review_tests {
 /// Message list plus composer. Used by Community, the Friends window and
 /// the overlay. Returns a game invite the user chose to join.
 pub fn chat_body(ui: &mut Ui, t: &Theme, state: &State, client: &impl Sender, friend: SteamId, input: &mut String, height: f32, in_overlay: bool) -> Option<Action> {
+    chat_body_visible(ui, t, state, client, friend, input, height, in_overlay).0
+}
+
+pub(crate) fn chat_body_visible(ui: &mut Ui, t: &Theme, state: &State, client: &impl Sender,
+    friend: SteamId, input: &mut String, height: f32, in_overlay: bool)
+    -> (Option<Action>, Option<crate::app::VisibleChatReceipt>) {
+    let notice_attachment_was_open = direct_attachment_open(ui, state, ChatRecipient::Friend(friend));
     let empty = Vec::new();
     let msgs = state.chats.get(&friend).unwrap_or(&empty);
     let mut join = None;
@@ -572,7 +621,7 @@ pub fn chat_body(ui: &mut Ui, t: &Theme, state: &State, client: &impl Sender, fr
     let gap = 8.0;
     let spacing = ui.spacing().item_spacing.y;
     let list = (height - composer - gap - spacing).floor().max(40.0);
-    egui::ScrollArea::vertical()
+    let feed = egui::ScrollArea::vertical()
         .id_salt(("chat", friend))
         .max_height(list)
         .min_scrolled_height(list)
@@ -649,7 +698,12 @@ pub fn chat_body(ui: &mut Ui, t: &Theme, state: &State, client: &impl Sender, fr
         ui.data_mut(|d| d.insert_temp(composer_id, measured));
         ui.ctx().request_repaint();
     }
-    join
+    let proof = if !in_overlay && state.chats.contains_key(&friend) && !notice_attachment_was_open
+        && !direct_attachment_open(ui, state, ChatRecipient::Friend(friend)) {
+        crate::app::VisibleChatReceipt::painted(state, crate::app::VisibleChatTarget::Friend(friend),
+            ui, feed.inner_rect, ui.ctx().cumulative_frame_nr())
+    } else { None };
+    (join, proof)
 }
 
 const CHAT_AVATAR_SIZE: i8 = 34;

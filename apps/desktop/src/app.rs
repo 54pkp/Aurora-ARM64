@@ -2645,6 +2645,112 @@ fn group_room_receipt(
     }, current, channel))
 }
 
+// Ephemeral UI receipt only. Neither a route seed nor a selected list item
+// proves a transcript was painted. Keep message delivery and read marks separate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VisibleChatTarget {
+    Friend(model::SteamId),
+    Group(model::GroupChatId, model::ChatRoomId),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct VisibleChatScope {
+    owner: model::SteamId,
+    login: u64,
+    connection: Option<u64>,
+    connection_floor: u64,
+    joined: Option<u32>,
+    target: VisibleChatTarget,
+}
+
+impl VisibleChatScope {
+    fn current(state: &client::State, target: VisibleChatTarget) -> Option<Self> {
+        let owner = notification_owner(state)?;
+        // Login completion intentionally clears connection_attempt; the
+        // monotonic attempt floor and authenticated transport epoch survive.
+        // Match both actual fields, and retire on explicit link transitions.
+        if state.connection_attempt == Some(0) { return None; }
+        if !state.online() || state.launch_epoch == 0
+            || crate::offline_ui::session_owner(state) != Some(owner) { return None; }
+        let joined = match target {
+            VisibleChatTarget::Friend(peer) => {
+                if peer == 0 || peer == owner || state.friends.get(&peer) != Some(&model::Relationship::Friend) {
+                    return None;
+                }
+                None
+            }
+            VisibleChatTarget::Group(group, room) => {
+                let (scope, _, _) = group_room_receipt(state, group, room)?;
+                if !crate::builtin::group_chat::visible_text_history(state, group, room) { return None; }
+                Some(scope.joined)
+            }
+        };
+        Some(Self { owner, login: state.launch_epoch, connection: state.connection_attempt,
+            connection_floor: state.connection_attempt_floor, joined, target })
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct VisibleChatReceipt {
+    scope: VisibleChatScope,
+    viewport: egui::ViewportId,
+    visit: u64,
+    frame: u64,
+    layer: egui::LayerId,
+    point: egui::Pos2,
+}
+
+impl VisibleChatReceipt {
+    pub(crate) fn painted(state: &client::State, target: VisibleChatTarget,
+        ui: &egui::Ui, body: egui::Rect, visit: u64) -> Option<Self> {
+        // A loading/unknown feed is not a confirmed empty transcript.
+        let history_present = match target {
+            VisibleChatTarget::Friend(peer) => state.chats.contains_key(&peer),
+            VisibleChatTarget::Group(group, room) => state.group_messages.contains_key(&(group, room)),
+        };
+        if !history_present { return None; }
+        let ctx = ui.ctx();
+        let visible = body.intersect(ui.clip_rect()).intersect(ctx.content_rect());
+        let viewport = ctx.viewport_id();
+        if !visible.is_finite() || !visible.is_positive() || !ui.is_rect_visible(visible)
+            || !ui.is_visible() || !ui.is_enabled() || ui.opacity() < 0.99
+            || ctx.will_discard() || !Self::viewport_readable(ctx, viewport, None) {
+            return None;
+        }
+        Some(Self { scope: VisibleChatScope::current(state, target)?, viewport, visit,
+            frame: ctx.cumulative_frame_nr(), layer: ui.layer_id(), point: visible.center() })
+    }
+
+    // The current root input carries viewport info for secondary windows as
+    // well. Only use raw.focused as a fallback for the *current* viewport.
+    fn viewport_readable(ctx: &egui::Context, viewport: egui::ViewportId, painted_frame: Option<u64>) -> bool {
+        let here = ctx.viewport_id() == viewport;
+        let frame = ctx.cumulative_frame_nr();
+        ctx.input(|i| {
+            let Some(info) = i.raw.viewports.get(&viewport) else { return false; };
+            let focused = if here { info.focused.unwrap_or(i.raw.focused) } else { info.focused == Some(true) };
+            focused && info.minimized != Some(true) && !info.close_requested()
+                && (!here || !i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false))))
+                && (!here || painted_frame.is_none_or(|f| f == frame)
+                    || !i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(true))))
+        })
+    }
+
+    pub(crate) fn current(self, state: &client::State, target: VisibleChatTarget,
+        ctx: &egui::Context, viewport: egui::ViewportId, visit: u64) -> bool {
+        self.viewport == viewport && self.visit == visit && self.scope.target == target
+            && VisibleChatScope::current(state, target) == Some(self.scope)
+            && Self::viewport_readable(ctx, viewport, Some(self.frame))
+            && self.uncovered(ctx)
+    }
+
+    pub(crate) fn uncovered(self, ctx: &egui::Context) -> bool {
+        // For a secondary viewport, the final paint owner checks the layer
+        // in that viewport. Never borrow the root's coordinates or focus.
+        ctx.viewport_id() != self.viewport || ctx.layer_id_at(self.point).is_none_or(|layer| layer == self.layer)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct GroupMessageCount {
     scope: GroupRoomScope,
@@ -3203,6 +3309,78 @@ mod popup_policy_tests {
             .is_some_and(|notice| policy.allows(ToastKind::GroupChat(notice)))
     }
 
+
+    #[test]
+    fn w52_chat_notice_receipt_exact_room_and_accepted_post_state() {
+        use super::{VisibleChatReceipt, VisibleChatTarget as Target};
+        let owner = 76561197960265729;
+        let peer = owner + 1;
+        let mut state = w32_group_fixture(owner);
+        state.connection_attempt = None; // normal authenticated reducer state
+        state.connection_attempt_floor = 1;
+        {
+            let g = state.chat_groups.get_mut(&100).unwrap();
+            g.my_rank = 20;
+            g.my_role_ids = vec![1];
+            g.role_actions = vec![model::ChatRoleActions {
+                role_id: 1, can_chat: true, can_view_history: true, ..Default::default()
+            }];
+            g.time_joined = 7;
+        }
+        let a = Target::Group(100, 10);
+        let b = Target::Group(100, 11);
+        state.group_messages.insert((100, 10), Vec::new());
+        let ctx = egui::Context::default();
+        let viewport = egui::ViewportId::ROOT;
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 480.0));
+        let mut raw = egui::RawInput { screen_rect: Some(screen), focused: true, ..Default::default() };
+        raw.viewports.insert(viewport, egui::ViewportInfo { focused: Some(true), minimized: Some(false), ..Default::default() });
+        let mut proof = None;
+        ctx.run_ui(raw.clone(), |ui| {
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(300.0, 160.0), egui::Sense::hover());
+            ui.painter().rect_filled(rect, 0.0, egui::Color32::DARK_GRAY);
+            proof = VisibleChatReceipt::painted(&state, a, ui, rect, 5);
+            assert!(VisibleChatReceipt::painted(&state, a, ui, rect.translate(egui::vec2(9000.0, 0.0)), 5).is_none());
+            // Room B's catalogue selection is not a painted, loaded feed.
+            assert!(VisibleChatReceipt::painted(&state, b, ui, rect, 5).is_none());
+        }).textures_delta.clear();
+        let proof = proof.expect("actual synthetic visible feed");
+        assert!(proof.current(&state, a, &ctx, viewport, 5));
+        assert!(!proof.current(&state, b, &ctx, viewport, 5));
+        assert!(!proof.current(&state, a, &ctx, viewport, 6));
+        let room_b = w32_group_message(peer, 11, 31, 1);
+        let before = super::group_message_count(&state, &room_b);
+        state.apply(&room_b);
+        assert!(super::new_group_message(&state, &room_b, before,
+            proof.current(&state, b, &ctx, viewport, 5), false, false).is_some());
+        let room_a = w32_group_message(peer, 10, 32, 1);
+        let before = super::group_message_count(&state, &room_a);
+        state.apply(&room_a);
+        assert!(super::new_group_message(&state, &room_a, before,
+            proof.current(&state, a, &ctx, viewport, 5), false, false).is_none());
+        // Exact role, join generation and connection are rechecked even
+        // before the next draw; no stale notification suppression.
+        state.chat_groups.get_mut(&100).unwrap().role_actions[0].can_view_history = false;
+        assert!(!proof.current(&state, a, &ctx, viewport, 5));
+        state.chat_groups.get_mut(&100).unwrap().role_actions[0].can_view_history = true;
+        state.chat_groups.get_mut(&100).unwrap().time_joined = 8;
+        assert!(!proof.current(&state, a, &ctx, viewport, 5));
+        state.chat_groups.get_mut(&100).unwrap().time_joined = 7;
+        state.connection_attempt = Some(2);
+        assert!(!proof.current(&state, a, &ctx, viewport, 5));
+        state.connection_attempt = None;
+        state.connection_attempt_floor = 2;
+        assert!(!proof.current(&state, a, &ctx, viewport, 5));
+        state.connection_attempt_floor = 1;
+        state.launch_epoch += 1;
+        assert!(!proof.current(&state, a, &ctx, viewport, 5));
+        state.launch_epoch -= 1;
+        raw.viewports.insert(viewport, egui::ViewportInfo { focused: Some(true), minimized: Some(true), ..Default::default() });
+        ctx.run_ui(raw, |ui| {
+            assert!(!proof.current(&state, a, ui.ctx(), viewport, 5));
+            assert!(VisibleChatReceipt::painted(&state, a, ui, screen, 5).is_none());
+        }).textures_delta.clear();
+    }
 
     #[test]
     fn w52_room_and_direct_channels_dispatch_independently() {
@@ -6436,6 +6614,57 @@ impl SteamApp {
         self.toasts.push(Toast { kind, title: title.into(), body: body.into(), until: Toast::deadline(now) });
     }
 
+    fn chat_notice_common_clear(&self) -> bool {
+        !self.group_notification_covered()
+    }
+
+    fn root_chat_notice_clear(&self) -> bool {
+        self.chat_notice_common_clear() && !self.hidden && !self.confirm_exit
+            && !self.overlay.is_visible() && !self.bigpicture.launch_dialog
+            && self.activate.is_none() && self.anti_cheat_notices.is_empty()
+            && self.steam_handoffs.is_empty()
+            && !self.friend_dialog.as_ref().is_some_and(|(vp, _)| *vp == egui::ViewportId::ROOT)
+    }
+
+    fn retire_root_chat_notice(&mut self) {
+        self.bigpicture.retire_chat_notice();
+        let mut ignored = Vec::new();
+        let env = Env {
+            state: &self.state, local: &self.local, theme: &self.prefs.theme,
+            zoom: self.prefs.zoom, client: &self.client, actions: &mut ignored,
+        };
+        self.registry.with_ext::<crate::builtin::community::Community, _>(
+            "community", env, |community, _| community.retire_notice());
+    }
+
+    fn visible_chat_for_notice(&mut self, ctx: &egui::Context, target: VisibleChatTarget) -> (bool, bool) {
+        let common = self.chat_notice_common_clear();
+        let friends = egui::ViewportId::from_hash_of("friends-window");
+        let root_clear = self.root_chat_notice_clear();
+        let desktop_clear = root_clear && !self.bigpicture.active
+            && !self.prefs.small_mode && self.prefs.page == "community";
+        let native = self.bigpicture.chat_notice_visible(&self.state, ctx, target, root_clear);
+        // This extension query is read-only apart from retiring an obsolete
+        // receipt; no Action, state acknowledgement or message is produced.
+        let mut ignored = Vec::new();
+        let env = Env {
+            state: &self.state, local: &self.local, theme: &self.prefs.theme,
+            zoom: self.prefs.zoom, client: &self.client, actions: &mut ignored,
+        };
+        let desktop = self.registry.with_ext::<crate::builtin::community::Community, _>(
+            "community", env, |community, cx|
+                community.notice_visible(cx.state, ctx, target, desktop_clear))
+            .unwrap_or(false);
+        let embedded = ctx.embed_viewports();
+        // Root-only covers do not hide a genuinely focused standalone
+        // Friends viewport; the embedded fallback shares the root cover.
+        let fw_clear = common && (!embedded || root_clear)
+            && !self.friend_dialog.as_ref().is_some_and(|(vp, _)| *vp == friends
+                || (embedded && *vp == egui::ViewportId::ROOT));
+        let fw = self.friends_window.notice_visible(&self.state, ctx, target, fw_clear);
+        (native || desktop, fw)
+    }
+
     fn group_notification_covered(&self) -> bool {
         self.demo || self.exiting || self.login.cancelling || self.login.signing_in.is_some()
             || self.bigpicture.is_lock_screen_active() || self.bigpicture.pin_modal_open()
@@ -6985,6 +7214,10 @@ impl SteamApp {
                 // Legacy mode commands keep their UI-observed identity, not
                 // whatever newer owner or connection the actor has started.
                 self.client.observe_recovery_state(&self.state);
+                // Even a same-account/same-epoch reconnect in one event drain
+                // cannot resurrect a paint from the previous connection.
+                self.friends_window.retire_notice();
+                self.bigpicture.retire_chat_notice();
             }
             let friend_notices = self.friend_presence.observe(
                 &self.state, &e, !self.demo && !self.exiting && !cancelling && self.login.signing_in.is_none(),
@@ -7010,11 +7243,8 @@ impl SteamApp {
                 }
             }
             if let Event::GroupMessage(m) = &e {
-                let open_main = self.prefs.page == "community"
-                    && self.current_arg.as_deref().and_then(|s| s.strip_prefix("group:"))
-                        .is_some_and(|rest| rest.split(':').next().and_then(|g| g.parse::<u64>().ok()) == Some(m.group_id));
-                let open_fw = self.friends_window.open
-                    && self.friends_window.chat == Some(crate::builtin::group_chat::ChatTarget::Group(m.group_id));
+                let (open_main, open_fw) = self.visible_chat_for_notice(
+                    ctx, VisibleChatTarget::Group(m.group_id, m.chat_id));
                 if let Some(notice) = new_group_message(
                     &self.state, &e, group_before, open_main, open_fw, self.group_notification_covered(),
                 ) && let Some(g) = self.state.chat_groups.get(&m.group_id)
@@ -7039,10 +7269,8 @@ impl SteamApp {
                 }
             }
             if let Event::Message(m) = &e {
-                let open = (!self.bigpicture.active && self.prefs.page == "community"
-                    && self.current_arg.as_deref() == Some(&m.friend.to_string()))
-                    || (self.friends_window.open && self.friends_window.chat == Some(crate::builtin::group_chat::ChatTarget::Friend(m.friend)))
-                    || self.bigpicture.direct_chat_open(m.friend);
+                let (open_main, open_fw) = self.visible_chat_for_notice(ctx, VisibleChatTarget::Friend(m.friend));
+                let open = open_main || open_fw;
                 if new_direct_message(&self.state, &e, direct_before, open) {
                     // One current snapshot for both decisions, including game
                     // transitions already applied in this event drain.
@@ -7224,12 +7452,14 @@ impl SteamApp {
                 Event::AccountInfo { .. } => self.reload_saved_async(ctx),
                 Event::GroupJoined(gid) => {
                     if self.friends_window.open {
+                        self.friends_window.retire_notice();
                         self.friends_window.chat = Some(crate::builtin::group_chat::ChatTarget::Group(*gid));
                         self.friends_window.group_ui.chat_id = None;
                     }
                 }
                 Event::ChatGroupRemoved(gid) => {
                     if self.friends_window.chat == Some(crate::builtin::group_chat::ChatTarget::Group(*gid)) {
+                        self.friends_window.retire_notice();
                         self.friends_window.chat = None;
                         self.friends_window.group_ui.chat_id = None;
                     }
@@ -8235,6 +8465,7 @@ impl SteamApp {
                         None => format!("group:{group_id}"),
                     };
                     if self.friends_window.open {
+                        self.friends_window.retire_notice();
                         self.friends_window.chat = Some(crate::builtin::group_chat::ChatTarget::Group(group_id));
                         self.friends_window.group_ui.chat_id = chat_id;
                     }
@@ -10859,6 +11090,7 @@ impl eframe::App for SteamApp {
         self.exit_dialog(&ctx);
         let visible = !self.hidden && frame.is_window_attached();
         if !visible {
+            self.retire_root_chat_notice();
             // Keep the friends window, overlay and notifications alive while hidden.
             if !self.tray.wayland() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
@@ -11119,6 +11351,7 @@ impl eframe::App for SteamApp {
                 }
             });
         }
+        let root_chat_was_covered = !self.root_chat_notice_clear();
         if big_picture && signed_in {
             crate::bigpicture::show(self, ui, &mut actions);
             crate::friends_window::show(self, &ctx, &mut actions);
@@ -11198,6 +11431,12 @@ impl eframe::App for SteamApp {
         } else {
             crate::login::show(self, ui);
             crate::tray::show(self, &ctx);
+        }
+
+        // A cover dismissed during this pass still covered that paint.
+        // Only the following unobstructed actual transcript can re-admit it.
+        if root_chat_was_covered || !self.root_chat_notice_clear() {
+            self.retire_root_chat_notice();
         }
 
         // Settings/QAM run during the draw above; background launch reviews
