@@ -16593,6 +16593,39 @@ struct Re5DownloadMenu {
     last_seen: u64,
 }
 
+// An ordinary lower-row menu must retain exactly the identity and commands
+// which were offered on its opening frame, not an index into a new queue.
+#[derive(Clone, PartialEq)]
+struct Re5LowerMenuLease {
+    identity: Id,
+    scope: Id,
+    target: Id,
+    app: Option<AppId>,
+    opened: u64,
+    options: Vec<(Re5DownloadAction, String)>,
+}
+
+impl Re5LowerMenuLease {
+    fn capture(identity: Id, scope: Id, menu: Re5DownloadMenu, row: &Re5DownloadRow) -> Self {
+        Self { identity, scope, target: row.key, app: row.app, opened: menu.opened,
+            options: row.options.clone() }
+    }
+
+    fn permits(&self, current: &Self) -> bool {
+        self == current
+    }
+}
+
+fn re5_lower_menu_return(
+    lease: &Re5LowerMenuLease, identity: Id, rows: impl IntoIterator<Item = (Option<AppId>, Id)>,
+) -> Option<Id> {
+    if lease.identity != identity { return None; }
+    let app = lease.app?;
+    let mut matches = rows.into_iter().filter_map(|(id, key)| (id == Some(app)).then_some(key));
+    let first = matches.next()?;
+    matches.next().is_none().then_some(first)
+}
+
 /// The renderer publishes only this frame's real row/control, scoped to its owner.
 #[derive(Clone, Default)]
 pub(super) struct DownloadFooter {
@@ -16615,6 +16648,14 @@ pub(super) fn close_download_options_on_back(bp: &mut BigPicture, ctx: &egui::Co
     let frame = ctx.cumulative_frame_nr();
     let Some(menu) = ctx.data_mut(|d| {
         let open = d.get_temp::<Re5DownloadMenu>(key);
+        let lease_key = key.with("lower-row-lease");
+        let lease = d.get_temp::<Re5LowerMenuLease>(lease_key);
+        d.remove::<Re5LowerMenuLease>(lease_key);
+        if let Some(lease) = lease.filter(|old| open.is_some_and(|m|
+            old.target == m.target && old.opened == m.opened))
+        {
+            d.insert_temp(key.with("lower-row-return"), (frame, lease));
+        }
         d.remove::<Re5DownloadMenu>(key);
         d.remove::<Re5DownloadReview>(re5_download_review_key(false));
         open
@@ -17163,8 +17204,18 @@ fn re5_download_row(
     let right_clicked = hit.as_ref().and_then(|h| h.response.as_ref()).is_some_and(egui::Response::secondary_clicked);
     let opts_pressed = browse && request_options;
     if let Some(response) = hit.and_then(|h| h.response).filter(|r| r.hovered()) {
-        let tooltip = row.primary.as_ref().map_or_else(|| row.title.clone(),
-            |(_, label)| format!("{}\n{}", row.title, label));
+        // The narrow columns can elide translated metadata and failure
+        // reasons; the same painted row retains its complete readback.
+        let mut tooltip = row.title.clone();
+        if !row.meta.is_empty() { tooltip.push_str(&format!("\n{}", row.meta)); }
+        match &row.right_status {
+            Re5DownloadRightStatus::Text { text, .. } if !text.is_empty() =>
+                tooltip.push_str(&format!("\n{text}")),
+            Re5DownloadRightStatus::PausedBar { label, percent } =>
+                tooltip.push_str(&format!("\n{label} · {percent}%")),
+            _ => {}
+        }
+        if let Some((_, label)) = &row.primary { tooltip.push_str(&format!("\n{label}")); }
         response.on_hover_text(tooltip);
     }
     let p = ui.painter();
@@ -17190,25 +17241,56 @@ fn re5_download_row(
         let title = re5_download_title_galley(ui, &row.title, text.width(), s);
         let wrapped = title.rows.len() > 1;
         let mut meta_y = layout.row.top() + 52.0 * s;
+        let title_bottom;
         if wrapped {
             let pos = pos2(text.left(), layout.row.top() + 8.0 * s);
-            meta_y = meta_y.max(pos.y + title.size().y + 9.0 * s)
+            title_bottom = pos.y + title.size().y;
+            meta_y = meta_y.max(title_bottom + 9.0 * s)
                 .min(layout.row.bottom() - 9.0 * s);
             text_p.galley(pos, title, Color32::WHITE);
         } else {
             let y = layout.row.top() + 30.0 * s - title.size().y * 0.5;
+            title_bottom = y + title.size().y;
             text_p.galley(pos2(text.left(), y), title, Color32::WHITE);
         }
         if !row.meta.is_empty() {
-            paint::line(&text_p, pos2(text.left(), meta_y), Align2::LEFT_CENTER,
-                &row.meta, w::font_bold(11.0 * s), muted, text.width());
+            let font = w::font_bold(11.0 * s);
+            if text.width() > 0.0 && paint::text_width(&text_p, &row.meta, font.clone()) > text.width() {
+                let mut job = egui::text::LayoutJob::simple(row.meta.clone(), font.clone(), muted, text.width());
+                job.wrap.max_rows = 2;
+                job.wrap.break_anywhere = true;
+                job.wrap.overflow_character = Some('…');
+                let galley = text_p.layout_job(job);
+                let y = (meta_y - 6.0 * s).max(title_bottom + 2.0 * s);
+                if y + galley.size().y <= layout.row.bottom() - 2.0 * s {
+                    text_p.galley(pos2(text.left(), y), galley, muted);
+                } else {
+                    paint::line(&text_p, pos2(text.left(), meta_y), Align2::LEFT_CENTER,
+                        &row.meta, font, muted, text.width());
+                }
+            } else {
+                paint::line(&text_p, pos2(text.left(), meta_y), Align2::LEFT_CENTER,
+                    &row.meta, font, muted, text.width());
+            }
         }
         match &row.right_status {
             Re5DownloadRightStatus::None => {}
             Re5DownloadRightStatus::Text { text, error } if !text.is_empty() => {
                 let ink = if *error { Color32::from_rgb(0xe9, 0x6b, 0x6b) } else { muted };
-                paint::line(p, pos2(layout.date.right(), layout.date.center().y), Align2::RIGHT_CENTER,
-                    text, w::font_bold(12.0 * s), ink, layout.date.width());
+                let font = w::font_bold(12.0 * s);
+                if layout.date.width() > 0.0 && paint::text_width(p, text, font.clone()) > layout.date.width() {
+                    let mut job = egui::text::LayoutJob::simple(text.clone(), font, ink, layout.date.width());
+                    job.wrap.max_rows = 2;
+                    job.wrap.break_anywhere = true;
+                    job.wrap.overflow_character = Some('…');
+                    let galley = p.layout_job(job);
+                    p.with_clip_rect(layout.date.intersect(ui.clip_rect())).galley(
+                        pos2(layout.date.right() - galley.size().x, layout.date.center().y - galley.size().y * 0.5),
+                        galley, ink);
+                } else {
+                    paint::line(p, pos2(layout.date.right(), layout.date.center().y), Align2::RIGHT_CENTER,
+                        text, font, ink, layout.date.width());
+                }
             }
             Re5DownloadRightStatus::Text { .. } => {}
             Re5DownloadRightStatus::PausedBar { label, percent } => {
@@ -17423,6 +17505,27 @@ fn take_re5_download_review_wheel_y(input: &mut egui::InputState, options: egui:
     if total.is_finite() { total } else { 0.0 }
 }
 
+// Preserve the normal 46 CSS row. Compact only when necessary and never
+// trade a huge menu for a permanently unreachable bottom command.
+fn re5_ordinary_menu_geometry(height: f32, scale: f32, count: usize) -> (f32, f32, usize) {
+    let header = (40.0 * scale).min((height - paint::MIN_HIT_TARGET_PX).max(0.0));
+    let available = (height - header - (20.0 * scale).min((height - header - paint::MIN_HIT_TARGET_PX).max(0.0))).max(0.0);
+    let normal = (46.0 * scale).max(paint::MIN_HIT_TARGET_PX);
+    let row = normal.min((available / count.max(1) as f32).max(paint::MIN_HIT_TARGET_PX));
+    let shown = ((available + 0.001) / row).floor() as usize;
+    (header, row, shown.min(count))
+}
+
+fn re5_ordinary_menu_first(first: usize, focus: Option<usize>, shown: usize, count: usize) -> usize {
+    if shown == 0 { return 0; }
+    let mut first = first.min(count.saturating_sub(shown));
+    if let Some(index) = focus.filter(|&i| i < count) {
+        if index < first { first = index; }
+        if index >= first + shown { first = index + 1 - shown; }
+    }
+    first
+}
+
 #[allow(clippy::too_many_arguments)]
 fn re5_download_menu_ui(
     bp: &mut BigPicture,
@@ -17438,9 +17541,13 @@ fn re5_download_menu_ui(
     use super::steam_ui::modals::zoo;
     let items = re5_download_menu_entries(row, has_explicit_back);
     let screen = ui.max_rect().intersect(ui.clip_rect());
-    let header_h = 40.0 * s;
-    let h = (46.0 * s).max(paint::MIN_HIT_TARGET_PX);
-    let room = (screen.height() - 20.0 * s - header_h - h * items.len() as f32).max(0.0);
+    let ordinary = row.detail.is_none();
+    let (header_h, h, shown) = if ordinary {
+        re5_ordinary_menu_geometry(screen.height(), s, items.len())
+    } else {
+        (40.0 * s, (46.0 * s).max(paint::MIN_HIT_TARGET_PX), items.len())
+    };
+    let room = (screen.height() - 20.0 * s - header_h - h * shown as f32).max(0.0);
     let width = (660.0 * s).min(screen.width() * 0.90);
     let detail_ink = Color32::from_rgb(220, 222, 223);
     let detail = row.detail.as_ref().map(|text| ui.painter().layout(
@@ -17464,7 +17571,7 @@ fn re5_download_menu_ui(
         hash.finish()
     });
     let card = Rect::from_center_size(screen.center(),
-        vec2(width, header_h + detail_h + nav_h + h * items.len() as f32));
+        vec2(width, header_h + detail_h + nav_h + h * shown as f32));
     let shell = zoo::paint_d01_modal_shell(ui, screen, card, 1.0, s, ui.is_enabled());
     let clip = card.intersect(screen);
     let p = ui.painter().with_clip_rect(clip);
@@ -17551,17 +17658,57 @@ fn re5_download_menu_ui(
         }
     }
 
+    let options_top = controls_y + nav_h;
+    let options_clip = if ordinary {
+        Rect::from_min_size(pos2(card.left(), options_top), vec2(card.width(), h * shown as f32)).intersect(clip)
+    } else { clip };
+    let options_p = p.with_clip_rect(options_clip);
+    let scroll_key = row.key.with(("options-window", menu.opened));
+    let focused_index = items.iter().enumerate().find_map(|(i, _)|
+        (bp.focus.current == Some(row.key.with(("options", i, menu.opened)))).then_some(i));
+    let old_first = ui.data(|d| d.get_temp::<usize>(scroll_key)).unwrap_or(0);
+    let mut first = if ordinary { re5_ordinary_menu_first(old_first, focused_index, shown, items.len()) } else { 0 };
+    let mut window_moved = first != old_first;
+    if ordinary && shown > 0 && shown < items.len() {
+        let wheel = if input_pass && ui.rect_contains_pointer(options_clip) {
+            let opts = ui.ctx().options(|o| o.input_options);
+            ui.input_mut(|i| take_re5_download_review_wheel_y(i, opts))
+        } else { 0.0 };
+        if wheel != 0.0 {
+            let next = first.saturating_add_signed(if wheel < 0.0 { 1 } else { -1 }).min(items.len() - shown);
+            if next != first {
+                first = next;
+                window_moved = true;
+                let focus = focused_index.unwrap_or(first).clamp(first, first + shown - 1);
+                bp.focus.redirect_direction(row.key.with(("options", focus, menu.opened)));
+                ui.ctx().request_repaint();
+            }
+        }
+    }
+    if ordinary && input_pass { ui.data_mut(|d| d.insert_temp(scroll_key, first)); }
+    let geometry_key = scroll_key.with("visible-geometry");
+    let geometry = (frame, options_clip, first, h, shown);
+    let settled_window = !ordinary || ui.data(|d| d.get_temp::<(u64, Rect, usize, f32, usize)>(geometry_key))
+        .is_some_and(|(last, clip, start, height, visible)| last.checked_add(1) == Some(frame)
+            && (clip, start, height, visible) == (options_clip, first, h, shown));
+    if ordinary && input_pass { ui.data_mut(|d| d.insert_temp(geometry_key, geometry)); }
     let mut choice = None;
     for (i, (action, label)) in items.iter().copied().enumerate() {
         let id = row.key.with(("options", i, menu.opened));
-        let r = Rect::from_min_size(pos2(card.left(), controls_y + nav_h + i as f32 * h), vec2(card.width(), h));
-        let hit = downloads_focus_item(&mut bp.focus, ui, id, r, clip, label);
+        // Keep logical neighbours registered for D-pad navigation. Only the
+        // fully visible window owns pointer input, painting or activation.
+        let index = i as f32 - first as f32;
+        let r = Rect::from_min_max(pos2(card.left(), options_top + index * h),
+            pos2(card.right(), options_top + (index + 1.0) * h));
+        let hit = downloads_focus_item(&mut bp.focus, ui, id, r, options_clip, label);
         if i == 0 { bp.preferred = Some(id); }
         if hit.focused { bp.focus.hide_ring(); }
         let back = action.is_none() || is_back_action(action);
-        let enabled = back || (ready && clip.contains_rect(r));
-        zoo::paint_context_menu_row(&p, r, label, hit.focused, enabled, high_contrast, s);
-        if enabled && !fresh && outcome == Re5DownloadMenuOutcome::Open && hit.activated && !bp.focus.moved
+        let enabled = (back || ready) && options_clip.contains_rect(r);
+        if r.intersects(options_clip) {
+            zoo::paint_context_menu_row(&options_p, r, label, hit.focused, enabled, high_contrast, s);
+        }
+        if enabled && settled_window && !window_moved && !fresh && outcome == Re5DownloadMenuOutcome::Open && hit.activated && !bp.focus.moved
             && (back || review.is_none() || (input_pass && !review_gesture && page_step == 0))
         {
             choice = action;
@@ -18051,6 +18198,9 @@ fn steam_downloads(
         &d.install_dir, d.error.is_some())).collect();
     let finished_keys: Vec<_> = completed.iter().map(|d| (d.app_id, std::mem::discriminant(&d.phase),
         &d.install_dir, d.error.is_some())).collect();
+    let lower_menu_identity = Id::new((owner, f.app.qam_identity_epochs().0, f.app.state.launch_epoch,
+        &f.app.state.account, bp.page_focus_epoch, bp.in_game()));
+    let lower_menu_key = menu_key.with("lower-row-lease");
     let action_scope = Id::new(((owner, f.app.qam_identity_epochs().0, f.app.state.launch_epoch,
         &f.app.state.account, bp.page_focus_epoch, bp.in_game(), f.app.local_rev, f.app.apps_rev),
         (queue, worker_scope, active_keys, finished_keys)));
@@ -18541,6 +18691,25 @@ fn steam_downloads(
             .is_some_and(|app| app.steamos_compat == 2);
     }
     let has_remove_all = !groups[3].is_empty();
+    if browse && menu.is_none() && ui.ctx().current_pass_index() == 0 {
+        let return_key = menu_key.with("lower-row-return");
+        let pending = ui.data_mut(|d| {
+            let pending = d.get_temp::<(u64, Re5LowerMenuLease)>(return_key);
+            d.remove::<(u64, Re5LowerMenuLease)>(return_key);
+            pending
+        });
+        if let Some((_, old)) = pending.filter(|(at, old)| frame.saturating_sub(*at) <= 1
+            && bp.focus.current == Some(old.target))
+        {
+            let rows = || hero_row.iter().chain(groups.iter().flatten()).map(|r| (r.app, r.key));
+            if old.identity != lower_menu_identity || !rows().any(|(_, key)| key == old.target) {
+                bp.focus.current = re5_lower_menu_return(&old, lower_menu_identity, rows());
+                bp.focus.by_pointer = false;
+                bp.focus.moved = true;
+                ui.ctx().request_repaint();
+            }
+        }
+    }
     if browse && menu.is_none() {
         let mut order: Vec<Id> = Vec::new();
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -18665,12 +18834,35 @@ fn steam_downloads(
         native_reorder::submit(ui,f,reorder_slot,reorder_owner,native_witness.clone(),result.ok(),reorder_busy);
     }
     if let (Some(row), Some(open)) = (menu_row, menu) {
-        let (outcome, action) = re5_download_menu(bp, ui, f, s, row, open);
+        // Detail/held review has its own ticket + page checks and deliberate
+        // multi-step transitions. Ordinary lower rows instead freeze the
+        // whole offered action set and queue identity from their opening.
+        let former = ui.data(|d| d.get_temp::<Re5LowerMenuLease>(lower_menu_key))
+            .filter(|old| old.target == open.target && old.opened == open.opened);
+        // A pending row can move to the hero with the SAME row key. The
+        // opening lower-row lease still owns that menu until it closes.
+        let ordinary_lower = former.is_some() || (hero_key_opt != Some(row.key) && row.detail.is_none());
+        let current = Re5LowerMenuLease::capture(lower_menu_identity, action_scope, open, row);
+        let permitted = !ordinary_lower || open.opened == frame
+            || former.as_ref().is_some_and(|old| old.permits(&current));
+        if ordinary_lower && permitted && open.opened == frame && ui.ctx().current_pass_index() == 0 {
+            ui.data_mut(|d| d.insert_temp(lower_menu_key, current));
+        }
+        let (outcome, action) = if permitted {
+            re5_download_menu(bp, ui, f, s, row, open)
+        } else {
+            // Return to the same row rather than accepting a stale menu
+            // index as a new transfer command.
+            (Re5DownloadMenuOutcome::Close, None)
+        };
         let (next_menu, next_focus, next_action) =
             re5_download_menu_transition(row.key, open, frame, outcome, action);
         if let Some(focus_id) = next_focus {
-            bp.focus.current = Some(focus_id);
+            bp.focus.current = if !permitted && former.as_ref().is_some_and(|old| old.identity != lower_menu_identity) {
+                None
+            } else { Some(focus_id) };
             bp.focus.by_pointer = false;
+            if !permitted { bp.focus.moved = true; }
             ui.ctx().request_repaint();
         }
         menu = next_menu;
@@ -18681,12 +18873,19 @@ fn steam_downloads(
         if menu.is_some() {
             // The queue/worker identity can vanish on reconnect or promotion.
             // Recover on the next frame instead of retaining an orphaned option.
-            bp.focus.current = None;
+            let lease = ui.data(|d| d.get_temp::<Re5LowerMenuLease>(lower_menu_key));
+            bp.focus.current = lease.as_ref().filter(|old| menu.is_some_and(|m|
+                old.target == m.target && old.opened == m.opened)).and_then(|old| {
+                re5_lower_menu_return(old, lower_menu_identity, hero_row.iter().chain(groups.iter().flatten())
+                    .map(|row| (row.app, row.key)))
+            });
             bp.focus.by_pointer = false;
+            bp.focus.moved = true;
             ui.ctx().request_repaint();
         }
         menu = None;
     }
+    if menu.is_none() { ui.data_mut(|d| d.remove::<Re5LowerMenuLease>(lower_menu_key)); }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     if let Some(preferred) = detail_entry_default {
         bp.preferred = Some(preferred);
@@ -19193,6 +19392,51 @@ mod re5_download_tests {
             let (_, real_prepare, _) = re5_download_observed_bars(&d, Some(TransferActivity::Preparing));
             assert!(real_prepare.unwrap().indeterminate);
         }
+    }
+
+    #[test]
+    fn w51_lower_menu_lease_cannot_rebind_after_reorder_completion_or_login() {
+        let row_key = Id::new("queue app");
+        let identity = Id::new("login visit");
+        let scope = Id::new("queue rev 4");
+        let menu = Re5DownloadMenu { target: row_key, opened: 11, last_seen: 11 };
+        let mut row = Re5DownloadRow::new(row_key, Some(42), "A".into(), "8 MB".into());
+        row.option(Re5DownloadAction::Move(1, 0), "Download now");
+        row.option(Re5DownloadAction::Stop(42, true, false), "Remove");
+        let opened = Re5LowerMenuLease::capture(identity, scope, menu, &row);
+        assert!(opened.permits(&Re5LowerMenuLease::capture(identity, scope, menu, &row)));
+        row.meta = "12 MB".into(); // progress alone isn't a new command.
+        assert!(opened.permits(&Re5LowerMenuLease::capture(identity, scope, menu, &row)));
+        assert!(!opened.permits(&Re5LowerMenuLease::capture(identity, Id::new("queue rev 5"), menu, &row)));
+        row.options.remove(0); // the same index would now select another command.
+        assert!(!opened.permits(&Re5LowerMenuLease::capture(identity, scope, menu, &row)));
+        let result = Id::new("completed app");
+        assert_eq!(re5_lower_menu_return(&opened, identity, [(Some(7), Id::new("other")), (Some(42), result)]), Some(result));
+        assert_eq!(re5_lower_menu_return(&opened, Id::new("new login"), [(Some(42), result)]), None);
+        assert_eq!(re5_lower_menu_return(&opened, identity, [(Some(42), result), (Some(42), row_key)]), None);
+    }
+
+    #[test]
+    fn w51_ordinary_download_options_keep_every_action_reachable_at_zoom() {
+        for scale in [1.0, 1.25, 1.42, 1.5] {
+            for height in [240.0, 300.0, 360.0, 480.0, 720.0] {
+                for count in 1..=7 {
+                    let (header, h, shown) = re5_ordinary_menu_geometry(height, scale, count);
+                    assert!(h >= paint::MIN_HIT_TARGET_PX && shown > 0);
+                    assert!(header + h * shown as f32 <= height + 0.01);
+                    let mut first = 0;
+                    for index in 0..count {
+                        first = re5_ordinary_menu_first(first, Some(index), shown, count);
+                        assert!(first <= index && index < first + shown);
+                    }
+                    for index in (0..count).rev() {
+                        first = re5_ordinary_menu_first(first, Some(index), shown, count);
+                        assert!(first <= index && index < first + shown);
+                    }
+                }
+            }
+        }
+        assert_eq!(re5_ordinary_menu_geometry(720.0, 1.5, 5), (60.0, 69.0, 5));
     }
 
     #[test]
