@@ -289,6 +289,12 @@ fn picker_input_ready(pass: usize, first_frame: u64, frame: u64, returning: bool
     pass == 0 && frame > first_frame && !returning
 }
 
+fn review_body_scroll(offset: f32, content_height: f32, body_height: f32, delta: f32) -> f32 {
+    let extent = (content_height - body_height).max(0.0);
+    let delta = if delta.is_finite() { delta } else { 0.0 };
+    (offset + delta).clamp(0.0, extent)
+}
+
 fn review_return_row(opener: Id, refresh: Id, registered: impl Fn(Id) -> bool) -> Option<Id> {
     if registered(opener) {
         Some(opener)
@@ -627,8 +633,12 @@ struct Source {
 }
 
 fn pending_operation(state: &client::State, id: AppId) -> bool {
-    state.moving.contains_key(&id)
-        || state.restoring.as_ref().is_some_and(|r| r.app_id == id)
+    // A queued/held request or a dequeued worker can own the app before a
+    // progress snapshot exists (or while the previous result is still shown).
+    super::super::manage::local_storage_worker_active(state, id)
+        || state.download_queue.contains(&id)
+        || state.download_held(id)
+        || crate::builtin::downloads::held_ui::worker_active(state, id)
         || state
             .downloads
             .get(&id)
@@ -802,15 +812,25 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId, dir: &Pat
                 && bp.menu.is_none() && bp.quick_access.is_none() && bp.game_gear_menu.is_none()
                 && !bp.osk_open() && super::super::handoff::focused(ui.ctx());
             let chrome = zoo::paint_d01_modal_shell(ui, view, layout.card, 1.0, s, can_interact);
-            if can_interact {
+            let scroll_delta = if can_interact && layout.body.is_positive() && text_h > layout.body.height() {
                 let wheel = if ui.rect_contains_pointer(layout.body) {
                     ui.ctx().input_mut(|i| std::mem::take(&mut i.smooth_scroll_delta.y))
                 } else {
                     0.0
                 };
-                picker.review_scroll += f.stick_scroll - wheel;
-            }
-            picker.review_scroll = picker.review_scroll.clamp(0.0, (text_h - layout.body.height()).max(0.0));
+                // Touch/mouse dragging belongs only to this review's body.
+                // The separate footer retains its Cancel/Apply hit targets.
+                let drag = ui.interact(
+                    layout.body,
+                    visit.with(("review-body-scroll", picker.review_opened)),
+                    egui::Sense::drag(),
+                );
+                f.stick_scroll - wheel - drag.drag_delta().y
+            } else {
+                0.0
+            };
+            picker.review_scroll =
+                review_body_scroll(picker.review_scroll, text_h, layout.body.height(), scroll_delta);
             let painter = ui.painter().with_clip_rect(layout.body);
             let mut cy = layout.body.top() - picker.review_scroll;
             for (galley, ink) in rows {
@@ -880,8 +900,12 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId, dir: &Pat
         } else if secondary_activated {
             let fresh = Check::read(id, source(bp, f, id, dir), draft.choice.clone());
             match review_secondary(draft, &fresh, &picker.saved.choice, &client::app_proton(id), || {
-                client::runtime_config::set_compat_tool(id, draft.choice.clone())
-                    .is_ok_and(|applied| applied.compat_tool == draft.choice)
+                client::runtime_config::set_compat_tool_if_current(
+                    id,
+                    picker.saved.choice.as_deref(),
+                    draft.choice.as_deref(),
+                )
+                .is_ok_and(|applied| applied.compat_tool == draft.choice)
             }) {
                 ApplyReview::Saved => refresh = true,
                 ApplyReview::Failed => {
@@ -917,7 +941,7 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId, dir: &Pat
                 if !picker.saved.reset_still_current(&fresh, &current) {
                     refresh = true;
                 } else if reset_to_automatic_with(&mut picker.saved, || {
-                    client::runtime_config::set_compat_tool(id, None)
+                    client::runtime_config::set_compat_tool_if_current(id, current.as_deref(), None)
                         .is_ok_and(|applied| applied.compat_tool.is_none())
                 }) {
                     refresh = true;
@@ -1110,6 +1134,25 @@ mod tests {
     }
 
     #[test]
+    fn w52_runtime_review_body_scroll_clamps_at_both_ends_without_hiding_footer() {
+        let view = Rect::from_min_size(pos2(18.0, 36.0), vec2(644.0, 264.0));
+        for s in [1.0, 1.25, 1.42, 1.5] {
+            let content = 900.0 * s;
+            let layout = review_layout(view, s, [100.0 * s; 2], content, true);
+            let body_h = layout.body.height();
+            assert!(0.0 < body_h && body_h < content);
+            assert_eq!(review_body_scroll(0.0, content, body_h, 50.0), 50.0);
+            assert_eq!(review_body_scroll(50.0, content, body_h, -80.0), 0.0);
+            let bottom = review_body_scroll(50.0, content, body_h, content);
+            assert_eq!(bottom, content - body_h);
+            assert_eq!(review_body_scroll(bottom, content, body_h, f32::NAN), bottom);
+            assert_eq!(review_body_scroll(bottom, body_h, body_h, 0.0), 0.0);
+            assert!(layout.cancel.top() >= layout.body.bottom());
+            assert!(layout.secondary.unwrap().top() >= layout.body.bottom());
+        }
+    }
+
+    #[test]
     fn w37_runtime_review_returns_only_to_registered_row_after_scope_check() {
         let a = Id::unique(("picker", 17, 42, 4));
         let relogin = Id::unique(("picker", 17, 42, 5));
@@ -1247,6 +1290,26 @@ mod tests {
             state.downloads.get_mut(&42).unwrap().phase = phase;
             assert!(!pending_operation(&state, 42));
         }
+    }
+
+    #[test]
+    fn w52_runtime_picker_retires_review_on_same_app_queue_before_first_status() {
+        let mut state = client::State::default();
+        state.download_queue.push(42);
+        assert!(pending_operation(&state, 42));
+        assert!(!pending_operation(&state, 43));
+
+        state.downloads.insert(42, model::DownloadStatus {
+            app_id: 42, phase: model::DownloadPhase::Failed, ..Default::default()
+        });
+        assert!(pending_operation(&state, 42)); // old result cannot clear the new queue
+        state.download_queue.remove(0);
+        state.download_queue.push(43);
+        assert!(!pending_operation(&state, 42));
+        assert!(pending_operation(&state, 43));
+
+        state.downloads.get_mut(&42).unwrap().phase = model::DownloadPhase::Finishing;
+        assert!(pending_operation(&state, 42));
     }
 
     #[test]
