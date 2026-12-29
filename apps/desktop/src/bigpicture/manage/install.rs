@@ -472,6 +472,16 @@ fn confirmation(selected: Option<Id>, ready: bool, shortcut: bool, platform: &st
     }
 }
 
+// Recheck and the Install footer can be visible at different offsets of the
+// same compact scroll area. Recheck is not the destination review or the
+// affirmative control. Only carry the exact already presented selection;
+// the host still gates the actual Install hit and current storage readout.
+fn reviewed_footer_target(
+    selected: Option<Id>, presented: Option<Id>, outer_scroll: bool, recheck_visible: bool,
+) -> Option<Id> {
+    selected.filter(|&key| presented == Some(key) && (outer_scroll || recheck_visible))
+}
+
 type InstallVisit = (model::SteamId, u64, u64, AppId);
 
 #[derive(Clone, Copy)]
@@ -1181,9 +1191,9 @@ pub(crate) fn locations(
         }
     }
     let Some((app, path, shortcut, platform)) = &bp.install else { return Location::Review };
-    confirmation(targets.selected, input_active && shown && recheck.1 && !changed
-        && selected_readout.ready && targets.selected.is_some()
-        && targets.selected == previously_presented && *app == id && path == chosen, *shortcut, platform)
+    let reviewed = reviewed_footer_target(targets.selected, previously_presented, outer_scroll, recheck.1);
+    confirmation(reviewed, input_active && shown && !changed
+        && selected_readout.ready && *app == id && path == chosen, *shortcut, platform)
 }
 
 type CopyRows = Vec<(PathBuf,PathBuf)>;
@@ -2017,6 +2027,36 @@ mod tests {
         assert_ne!(ready, confirmation(Some(replacement), true, false, "linux"));
         assert_ne!(ready, confirmation(Some(card), true, true, "linux"));
         assert_ne!(ready, confirmation(Some(card), true, false, "windows"));
+    }
+
+    #[test]
+    fn w52_compact_install_footer_keeps_only_the_presented_exact_destination() {
+        let viewport = Rect::from_min_size(pos2(0.0, 0.0), vec2(520.0, 160.0));
+        let recheck = Rect::from_min_size(pos2(320.0, -62.0), vec2(150.0, 44.0));
+        let install = Rect::from_min_size(pos2(16.0, 91.0), vec2(220.0, 69.0));
+        assert!(install_row_fully_visible(install, viewport));
+        let recheck_visible = install_row_fully_visible(recheck, viewport);
+        assert!(!recheck_visible);
+        let card = Id::new(("fixture-library", 9));
+        let replaced = Id::new(("fixture-library", 10));
+        let batch = Arc::new(Results::new());
+        let old = Seen {
+            owner: 7, app: 42, review: (1, 4, "linux", 128 << 20),
+            frame: 11, first: 9, batch: Arc::downgrade(&batch), presented: Some(card),
+        };
+        let mut now = Seen { frame: 12, first: 12, presented: None, ..old.clone() };
+        now.follow(&old);
+        let reviewed = reviewed_footer_target(Some(card), now.presented, true, recheck_visible);
+        assert!(matches!(confirmation(reviewed, true, false, "linux"), Location::Stable(_)));
+        assert_eq!(confirmation(reviewed, false, false, "linux"), Location::Review);
+        assert_eq!(reviewed_footer_target(Some(card), now.presented, false, recheck_visible), None);
+        assert_eq!(reviewed_footer_target(Some(replaced), now.presented, true, recheck_visible), None);
+        assert_eq!(reviewed_footer_target(None, now.presented, true, recheck_visible), None);
+        let new_batch = Arc::new(Results::new());
+        let mut fresh = Seen { frame: 12, first: 12, batch: Arc::downgrade(&new_batch),
+            presented: None, ..old.clone() };
+        fresh.follow(&old);
+        assert_eq!(reviewed_footer_target(Some(card), fresh.presented, true, recheck_visible), None);
     }
 
     #[test]
