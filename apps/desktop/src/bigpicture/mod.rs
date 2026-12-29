@@ -7891,6 +7891,84 @@ fn dispatch_accessibility_reader(effect: focus::reader::Effect) {
     let _ = effect;
 }
 
+// The host, not a settings preference or a painted row, owns sleep admission.
+// Keep ROOT's arbiter aligned even if the health/transition poll runs without
+// a window or from the early raw input hook for a secondary viewport.
+#[derive(Clone, Copy, Default)]
+struct ReaderHostLifecycle {
+    paused: bool,
+    pending_root: bool,
+    root_frame: Option<u64>,
+}
+
+fn reader_host_lifecycle_key() -> Id {
+    Id::new("w52-reader-native-host-lifecycle")
+}
+
+fn observe_reader_host_boundary(
+    ctx: &egui::Context,
+    boundary: system::accessibility::reader::ResumeBoundary,
+    notify_worker: impl FnOnce(system::accessibility::reader::ResumeBoundary),
+) {
+    use system::accessibility::reader::ResumeBoundary;
+    // Even a hidden/unpainted launcher has an active/pending worker ticket.
+    // This is the existing bounded mailbox operation, independent of paint.
+    notify_worker(boundary);
+    let root = ctx.viewport_id() == egui::ViewportId::ROOT;
+    let root_frame = root.then(|| ctx.cumulative_frame_nr());
+    ctx.data_mut(|d| {
+        let state = d.get_temp_mut_or_default::<ReaderHostLifecycle>(reader_host_lifecycle_key());
+        state.paused = match boundary {
+            ResumeBoundary::Suspend => true,
+            ResumeBoundary::Resume => false,
+            ResumeBoundary::Retire => state.paused,
+        };
+        state.pending_root = !root;
+        state.root_frame = root_frame;
+    });
+    if root {
+        // Never re-admit an already queued label in another pass of this
+        // frame. Also retire same-focus dedupe and clipped-layout pickup.
+        let _ = focus::reader::revoke_frame(ctx);
+    }
+}
+
+pub(crate) fn reader_resume_boundary(
+    ctx: &egui::Context,
+    boundary: system::accessibility::reader::ResumeBoundary,
+) {
+    observe_reader_host_boundary(ctx, boundary, |boundary| {
+        #[cfg(not(test))]
+        system::accessibility::reader::resume_boundary(boundary);
+        #[cfg(test)]
+        let _ = boundary;
+    });
+}
+
+fn reader_host_blocks_root(ctx: &egui::Context) -> bool {
+    if ctx.viewport_id() != egui::ViewportId::ROOT { return true; }
+    let frame = ctx.cumulative_frame_nr();
+    let (blocked, paused) = ctx.data_mut(|d| {
+        let state = d.get_temp_mut_or_default::<ReaderHostLifecycle>(reader_host_lifecycle_key());
+        if std::mem::take(&mut state.pending_root) {
+            state.root_frame = Some(frame);
+        }
+        (state.paused || state.root_frame == Some(frame), state.paused)
+    });
+    if blocked {
+        let _ = focus::reader::revoke_frame(ctx);
+        // A visible boundary frame needs one fresh paint after suppression.
+        // Never request this from a dormant host or keep repainting asleep.
+        if !paused { ctx.request_repaint(); }
+    }
+    blocked
+}
+
+fn begin_accessibility_reader_pass(ctx: &egui::Context, enabled: bool) {
+    let blocked = reader_host_blocks_root(ctx);
+    focus::reader::begin(ctx, enabled && !blocked);
+}
+
 fn observe_accessibility_reader_privacy(ctx: &egui::Context, covered: bool) -> focus::reader::Effect {
     if covered || !handoff::focused(ctx) {
         focus::reader::revoke_frame(ctx)
@@ -7981,7 +8059,7 @@ fn end_accessibility_reader_pass(
     ctx: &egui::Context,
     live_language: i18n::Lang,
 ) -> focus::reader::Effect {
-    if ctx.viewport_id() != egui::ViewportId::ROOT {
+    if ctx.viewport_id() != egui::ViewportId::ROOT || reader_host_blocks_root(ctx) {
         return focus::reader::Effect::None;
     }
     // App actions can change i18n after BigPicture has returned, but before
@@ -8051,6 +8129,130 @@ mod reader_boundary_tests {
             effects.2 = end_accessibility_reader_pass(ctx, locale_at_end);
         }).textures_delta.clear();
         effects
+    }
+
+    use system::accessibility::{ReaderSettings, reader::ResumeBoundary};
+
+    fn host_public_frame(
+        ctx: &egui::Context,
+        events: &mut Vec<ResumeBoundary>,
+        before: Option<ResumeBoundary>,
+        after: Option<ResumeBoundary>,
+        volume: u8,
+        covered: bool,
+        discard: bool,
+    ) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        ctx.options_mut(|o| o.max_passes = std::num::NonZeroUsize::new(2).unwrap());
+        ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
+            let ctx = ui.ctx();
+            let first = ctx.current_pass_index() == 0;
+            let mut boundary = |event| observe_reader_host_boundary(ctx, event, |event| events.push(event));
+            if first {
+                if let Some(event) = before { boundary(event); }
+            }
+            let settings = ReaderSettings { enabled: true, volume, ..Default::default() };
+            // An enabled configuration publication (including a changed
+            // value) is not a native wake receipt. Never touch real storage.
+            set_accessibility_reader(ctx, settings);
+            begin_accessibility_reader_pass(ctx, settings.enabled);
+            let scope = Scope { owner: 1, login: 2, visit: 3, layer: Layer::Page };
+            let row = Id::new("w52-reader-host-public-row");
+            reader::begin_layer(ctx, Some(scope));
+            reader::offer_reader_label(ctx, row, true, "Public focus");
+            reader::select_with_scope(ctx, Some(scope), Some(row));
+            if first {
+                if let Some(event) = after { boundary(event); }
+            }
+            if covered {
+                // A sensitive owner only revokes public offers, never
+                // contributes its own text even if the wake was genuine.
+                let _ = observe_accessibility_reader_privacy(ctx, true);
+            }
+            if discard && first { ctx.request_discard("synthetic native reader boundary"); }
+            effects.push(end_accessibility_reader_pass(ctx, i18n::Lang::English));
+        }).textures_delta.clear();
+        effects
+    }
+
+    #[test]
+    fn w52_reader_native_suspend_retires_pending_and_configuration_never_resumes() {
+        use ResumeBoundary::*;
+        let ctx = egui::Context::default();
+        let mut events = Vec::new();
+        let fresh = || vec![Effect::Speak("Public focus".into())];
+        let quiet = || vec![Effect::None];
+        assert_eq!(host_public_frame(&ctx, &mut events, None, None, 75, false, false), fresh());
+        assert_eq!(host_public_frame(&ctx, &mut events, None, None, 75, false, false), quiet());
+        // Sleep arrives after an offer, before the retained pass. A second
+        // layout pass must not replay the previous focus or offered text.
+        assert_eq!(host_public_frame(&ctx, &mut events, None, Some(Suspend), 75, false, true),
+            [Effect::None, Effect::None]);
+        assert_eq!(host_public_frame(&ctx, &mut events, None, None, 45, false, false), quiet());
+        // Monitor disconnect/reconnect is not proof of a wake.
+        assert_eq!(host_public_frame(&ctx, &mut events, Some(Retire), None, 45, false, false), quiet());
+        assert_eq!(host_public_frame(&ctx, &mut events, Some(Retire), None, 45, false, false), quiet());
+        assert_eq!(host_public_frame(&ctx, &mut events, None, None, 60, false, false), quiet());
+        assert_eq!(host_public_frame(&ctx, &mut events, Some(Resume), None, 60, false, true),
+            [Effect::None, Effect::None]);
+        assert_eq!(host_public_frame(&ctx, &mut events, None, None, 60, false, false), fresh());
+        assert_eq!(host_public_frame(&ctx, &mut events, None, None, 60, false, false), quiet());
+        assert_eq!(events, [Suspend, Retire, Retire, Resume]);
+    }
+
+    #[test]
+    fn w52_reader_native_early_resume_without_prepare_retires_dedupe_and_private_cover() {
+        use ResumeBoundary::*;
+        let ctx = egui::Context::default();
+        let mut events = Vec::new();
+        let fresh = || vec![Effect::Speak("Public focus".into())];
+        let quiet = || vec![Effect::None];
+        assert_eq!(host_public_frame(&ctx, &mut events, None, None, 80, false, false), fresh());
+        // A completed wake can overtake the Prepare edge. Already-queued
+        // public focus and any same-frame redraw must be retired regardless.
+        assert_eq!(host_public_frame(&ctx, &mut events, Some(Resume), None, 80, true, true),
+            [Effect::None, Effect::None]);
+        assert_eq!(host_public_frame(&ctx, &mut events, None, None, 80, true, false), quiet());
+        assert_eq!(host_public_frame(&ctx, &mut events, None, None, 80, false, false), fresh());
+        // Retire while awake revokes the old frame, but must not invent a sleep.
+        assert_eq!(host_public_frame(&ctx, &mut events, None, Some(Retire), 80, false, false), quiet());
+        assert_eq!(host_public_frame(&ctx, &mut events, None, None, 80, false, false), fresh());
+        assert_eq!(events, [Resume, Retire]);
+    }
+
+    #[test]
+    fn w52_reader_native_hidden_host_and_secondary_input_both_revoke_without_root_paint() {
+        use ResumeBoundary::*;
+        let ctx = egui::Context::default();
+        let mut events = Vec::new();
+        let fresh = || vec![Effect::Speak("Public focus".into())];
+        let quiet = || vec![Effect::None];
+        // No UI has been rendered or installed. The host still notifies its
+        // worker immediately and keeps the pause for subsequent paint.
+        observe_reader_host_boundary(&ctx, Suspend, |event| events.push(event));
+        observe_reader_host_boundary(&ctx, Retire, |event| events.push(event));
+        assert_eq!(events, [Suspend, Retire]);
+        assert_eq!(host_public_frame(&ctx, &mut events, None, None, 90, false, false), quiet());
+
+        // A raw-input transition on an auxiliary viewport may precede ROOT.
+        // Use actual egui viewport state, not a fake ROOT focus.
+        let secondary = egui::ViewportId::from_hash_of("w52-reader-host-early-secondary");
+        let mut raw = egui::RawInput { viewport_id: secondary, focused: true, ..Default::default() };
+        raw.viewports.insert(secondary, egui::ViewportInfo {
+            parent: Some(egui::ViewportId::ROOT), ..Default::default()
+        });
+        let mut observed_viewport = None;
+        ctx.run_ui(raw, |ui| {
+            if observed_viewport.is_none() {
+                observed_viewport = Some(ui.ctx().viewport_id());
+                observe_reader_host_boundary(ui.ctx(), Resume, |event| events.push(event));
+            }
+        }).textures_delta.clear();
+        assert_eq!(observed_viewport, Some(secondary));
+        assert_eq!(events, [Suspend, Retire, Resume]);
+        assert_eq!(host_public_frame(&ctx, &mut events, None, None, 90, false, false), quiet());
+        assert_eq!(host_public_frame(&ctx, &mut events, None, None, 90, false, false), fresh());
+        assert_eq!(host_public_frame(&ctx, &mut events, None, None, 90, false, false), quiet());
     }
 
     #[test]
@@ -8374,7 +8576,7 @@ pub fn show(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
     speech_settings.enabled &= bp.active && bp.is_steam_skin() && !app.demo && !app.exiting
         && focus::reader::preference_read_known(ui.ctx());
     set_accessibility_reader(ui.ctx(), speech_settings);
-    focus::reader::begin(ui.ctx(), speech_settings.enabled && !app.demo && !app.exiting);
+    begin_accessibility_reader_pass(ui.ctx(), speech_settings.enabled && !app.demo && !app.exiting);
     // The ROOT viewport can also host in-game Pages. Retire the prior
     // launcher's receipt before settings can consume it on a different host.
     let launcher_night = |bp: &BigPicture, app: &SteamApp| {

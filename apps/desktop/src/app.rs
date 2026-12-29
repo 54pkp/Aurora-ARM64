@@ -9385,6 +9385,12 @@ impl SteamApp {
         let action = transition.action;
         retire_old_wake_targets(&mut self.pending_wake_focus_restore, &mut self.wake_display_rx);
         self.bigpicture.invalidate_input(ctx, action.preparing());
+        use crate::bigpicture::system::accessibility::reader::ResumeBoundary;
+        crate::bigpicture::reader_resume_boundary(ctx, match action {
+            crate::odin_resume::Action::PrepareForSleep => ResumeBoundary::Suspend,
+            crate::odin_resume::Action::Resume => ResumeBoundary::Resume,
+            crate::odin_resume::Action::MonitorLost | crate::odin_resume::Action::Reconnected => ResumeBoundary::Retire,
+        });
         if matches!(action, crate::odin_resume::Action::PrepareForSleep | crate::odin_resume::Action::Resume) {
             self.close_community_broadcast();
             if !self.demo { crate::bigpicture::revoke_recording_ui(self); }
@@ -9515,6 +9521,9 @@ impl SteamApp {
                         "Odin post-wake InputPlumber health check degraded; triggering non-destructive resync"
                     );
                     self.bigpicture.invalidate_input(ctx, false);
+                    crate::bigpicture::reader_resume_boundary(
+                        ctx, crate::bigpicture::system::accessibility::reader::ResumeBoundary::Retire,
+                    );
                     if !self.demo {
                         client::pads::soft_reprobe_controllers();
                     }
