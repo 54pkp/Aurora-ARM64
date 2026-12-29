@@ -1337,6 +1337,19 @@ impl LauncherDisplayGroup {
 fn launcher_display_group(row: &Row, scope: host::display::LauncherOutputScope) -> Option<LauncherDisplayGroup> {
     use LauncherDisplayGroup::*;
     use host::display::LauncherOutputScope as Scope;
+    // The native internal-mode provider emits these actual row types in
+    // idle, read-only and preview states. They share the built-in group;
+    // classification never changes the original controls or action closures.
+    if scope == Scope::InternalOnly && match row {
+        Row::Toggle { key, .. } => key == "disp-internal-auto-resolution",
+        Row::Choice { key, .. } => matches!(key.as_str(),
+            "disp-internal-auto-resolution" | "disp-internal-resolution"),
+        Row::Button { key, .. } => matches!(key.as_str(),
+            "disp-internal-resolution-cancel" | "disp-internal-resolution-confirm"),
+        _ => false,
+    } {
+        return Some(BuiltInScaling);
+    }
     match row_key(row)? {
         "disp-auto-resolution" | "disp-resolution" | "disp-auto-image-scale" if scope == Scope::External => Some(External),
         // The real game cap and launcher-wide view/text settings form the
@@ -1349,6 +1362,45 @@ fn launcher_display_group(row: &Row, scope: host::display::LauncherOutputScope) 
         "disp-night-use-schedule" | "disp-night-mode" => Some(Night),
         _ => None,
     }
+}
+
+// The dormant internal provider emits a keyless Info, optionally followed
+// by its locked MODE choice. The launcher projection puts precisely that
+// resolution block between the actual color entry and the game cap. Inline
+// colors have already been removed by settings_rows_for_skin. Use those
+// typed neighboring controls, not localized Info label/value equality.
+fn launcher_display_dormant_info(rows: &[Row], scope: host::display::LauncherOutputScope) -> Option<usize> {
+    if scope != host::display::LauncherOutputScope::InternalOnly { return None; }
+    let mut entries = rows.iter().enumerate().filter_map(|(index, row)| {
+        matches!(row, Row::Button { key, .. } if key == host::display::DISPLAY_COLOR_DISCLOSURE)
+            .then_some(index)
+    });
+    let color = entries.next()?;
+    if entries.next().is_some() { return None; }
+    let info = color + 1;
+    if !matches!(rows.get(info), Some(Row::Info { .. })) { return None; }
+    let cap = info + 1 + usize::from(matches!(rows.get(info + 1),
+        Some(Row::Choice { key, at_start: true, at_end: true, .. }) if key == "disp-internal-resolution"));
+    let mut caps = rows.iter().enumerate().filter_map(|(index, row)| {
+        matches!(row, Row::Choice { key, .. } if key == "disp-max-game-resolution").then_some(index)
+    });
+    (caps.next() == Some(cap) && caps.next().is_none()).then_some(info)
+}
+
+fn launcher_display_heading(
+    row: &Row, scope: host::display::LauncherOutputScope,
+    dormant_info: bool, last: &mut Option<LauncherDisplayGroup>,
+) -> Option<LauncherDisplayGroup> {
+    let group = if scope == host::display::LauncherOutputScope::InternalOnly
+        && dormant_info && matches!(row, Row::Info { .. })
+    {
+        LauncherDisplayGroup::BuiltInScaling
+    } else {
+        launcher_display_group(row, scope)?
+    };
+    if *last == Some(group) { return None; }
+    *last = Some(group);
+    Some(group)
 }
 
 // Display owns the Auto switch. An Auto draft or restored Auto preference
@@ -1491,6 +1543,60 @@ mod tests {
             assert!(matches!(&rows[2], Row::Choice { at_start, at_end, .. }
                 if *at_start == !editable && *at_end == !editable));
         }
+    }
+
+    #[test]
+    fn w52_builtin_display_heading_starts_at_the_real_internal_mode_for_every_state() {
+        use host::display::LauncherOutputScope as Scope;
+        use LauncherDisplayGroup::*;
+        let choice = |key: &str, locked: bool| host::choice(key, "opaque", "", String::new(),
+            locked, locked, host::step_act(|_, _, _, _| {}));
+        let toggle = |key: &str, on| host::toggle_enabled(key, "opaque", "", on, true,
+            host::act(|_, _, _| {}));
+        let info = || Row::Info { label: "arbitrary locale".into(), value: "opaque".into() };
+        // Match internal_mode's actual dormant, partially observed, unset,
+        // confirmed on/off and preview inventories. The labels are irrelevant.
+        for (state, inner) in [
+            (0, vec![info()]),
+            (1, vec![info(), choice("disp-internal-resolution", true)]),
+            (2, vec![choice("disp-internal-auto-resolution", false), choice("disp-internal-resolution", false)]),
+            (3, vec![toggle("disp-internal-auto-resolution", true), choice("disp-internal-resolution", false)]),
+            (4, vec![toggle("disp-internal-auto-resolution", false), choice("disp-internal-resolution", false)]),
+            (5, vec![choice("disp-internal-resolution", true),
+                button("disp-internal-resolution-cancel"), button("disp-internal-resolution-confirm")]),
+        ] {
+            let cap = inner.len() + 3;
+            let mut rows = vec![info(), choice("disp-brightness", false),
+                button(host::display::DISPLAY_COLOR_DISCLOSURE)];
+            rows.extend(inner);
+            rows.extend([choice("disp-max-game-resolution", false), toggle("disp-auto-ui-scale", true),
+                choice("gen-scale", false), toggle("disp-night-use-schedule", false), info()]);
+            let ids = keys(&rows);
+            for scope in [Scope::InternalOnly, Scope::Unknown, Scope::External] {
+                let dormant = launcher_display_dormant_info(&rows, scope);
+                let mut last = None;
+                let headings: Vec<_> = rows.iter().enumerate().filter_map(|(i, row)|
+                    launcher_display_heading(row, scope, dormant == Some(i), &mut last)
+                        .map(|group| (i, group))).collect();
+                if scope == Scope::InternalOnly {
+                    assert_eq!(dormant, (state <= 1).then_some(3));
+                    assert_eq!(headings, [(3, BuiltInScaling), (cap + 3, Night)]);
+                } else {
+                    assert_eq!(dormant, None);
+                    assert_eq!(headings, [(cap, GameLimit), (cap + 1, Interface), (cap + 3, Night)]);
+                }
+            }
+            assert_eq!(keys(&rows), ids);
+        }
+        // A keyless readout elsewhere, duplicate/ambiguous anchors or an
+        // unrelated row in the block are not evidence of the dormant provider.
+        let mut rows = vec![button(host::display::DISPLAY_COLOR_DISCLOSURE),
+            info(), button("unrelated"), choice("disp-max-game-resolution", false), info()];
+        assert_eq!(launcher_display_dormant_info(&rows, Scope::InternalOnly), None);
+        rows.remove(2);
+        assert_eq!(launcher_display_dormant_info(&rows, Scope::InternalOnly), Some(1));
+        rows.push(choice("disp-max-game-resolution", false));
+        assert_eq!(launcher_display_dormant_info(&rows, Scope::InternalOnly), None);
     }
 
     #[test]
@@ -4466,6 +4572,7 @@ mod row_renderer {
             } else {
                 display::LauncherOutputScope::Unknown
             };
+            let display_dormant_info = super::launcher_display_dormant_info(&list_rows, display_output_scope);
             let mut audio_body_group = None;
             let paint_calibrated_subheader = |y: &mut f32, title: &str, first: bool| {
                 let r = settings_paint::section_subheader_rect(pos2(x, *y), width, control_scale, first);
@@ -4822,10 +4929,9 @@ mod row_renderer {
                 // Scope headings are paint-only. Within the launcher Display list the
                 // existing row clip and scroll extent also contain their full height.
                 if steam_skin && steam_launcher && section == DISPLAY
-                    && let Some(group) = super::launcher_display_group(&row, display_output_scope)
-                    && display_subheader != Some(group)
+                    && let Some(group) = super::launcher_display_heading(&row, display_output_scope,
+                        display_dormant_info == Some(index), &mut display_subheader)
                 {
-                    display_subheader = Some(group);
                     let r = settings_paint::section_subheader_rect(pos2(x, y), width, row_scale, index == 0);
                     settings_paint::paint_section_subheader(
                         &q, r, group.title(),
