@@ -3951,13 +3951,24 @@ pub(crate) mod zoo {
 
     impl EntranceVisit {
         fn elapsed(self) -> f64 { self.sampled_through - self.open_since }
+
+        fn continues(self, identity: Id, frame: u64) -> bool {
+            self.identity == identity && frame >= self.frame && frame <= self.frame.saturating_add(1)
+        }
+
+        fn opacity(self) -> f32 {
+            if self.settled {
+                1.0
+            } else {
+                css_motion_progress((self.elapsed() / D01_ENTRANCE_SECS) as f32, 0.16, 0.86, 0.43, 0.99)
+            }
+        }
     }
 
     fn entrance_visit(previous: Option<EntranceVisit>, identity: Id, frame: u64, now: f64, enabled: bool)
         -> (EntranceVisit, f32)
     {
-        let mut visit = previous.filter(|v| v.identity == identity && frame >= v.frame
-            && frame <= v.frame.saturating_add(1))
+        let mut visit = previous.filter(|v| v.continues(identity, frame))
             .unwrap_or(EntranceVisit { identity, frame, open_since: now, sampled_through: now, settled: false });
         visit.frame = frame;
         // A regressed clock cannot rewind or extend the same entrance window.
@@ -3966,10 +3977,7 @@ pub(crate) mod zoo {
         visit.sampled_through = visit.sampled_through.max(now);
         visit.settled |= !enabled || !now.is_finite() || regressed
             || visit.elapsed() >= D01_ENTRANCE_SECS;
-        let p = if visit.settled { 1.0 } else {
-            css_motion_progress((visit.elapsed()/D01_ENTRANCE_SECS) as f32,0.16,0.86,0.43,0.99)
-        };
-        (visit,p)
+        (visit, visit.opacity())
     }
 
     #[test]
@@ -4099,6 +4107,75 @@ pub(crate) mod zoo {
     }
 
     #[test]
+    fn w52_scale_exit_d01_fades_outgoing_card_without_fading_next_layer() {
+        for scale in [1.0, 1.15, 1.25, 1.42, 1.5] {
+            let ctx = egui::Context::default();
+            let animated = !motion_low_power();
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(620.0, 390.0));
+            let card = Rect::from_center_size(screen.center(), vec2(310.0, 144.0));
+            let next_screen = screen.shrink(8.0);
+            let next_card = Rect::from_center_size(next_screen.center(), vec2(220.0, 110.0));
+            let next_mark = Rect::from_min_size(next_card.min + vec2(20.0, 27.0), vec2(15.0, 15.0));
+            let ink = Color32::from_rgb(90, 160, 220);
+            let next_ink = Color32::from_rgb(215, 160, 40);
+            let sample = |time, extent: f32, cover: bool| {
+                let mut foreground = Rect::NOTHING;
+                let mut marker = Rect::NOTHING;
+                let mut output = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), time: Some(time), focused: true,
+                    ..Default::default()
+                }, |ui| {
+                    let (shown, chrome, guard) = paint_d01_entrance_gated(
+                        ui, screen, card, scale, true, Id::new("synthetic outgoing"), true, extent,
+                    );
+                    foreground = shown;
+                    marker = Rect::from_min_size(shown.min + vec2(4.0, 6.0), vec2(12.0, 12.0));
+                    ui.painter().rect_filled(marker, CornerRadius::ZERO, ink);
+                    if extent <= 0.4 {
+                        assert!(!guard.accepts_input() && !guard.confirmation_allowed());
+                        assert!(!chrome.dismissed_outside);
+                    }
+                    if cover {
+                        let (_, _, next) = paint_d01_entrance_gated(
+                            ui, next_screen, next_card, scale, true, Id::new("synthetic next"), false, 1.0,
+                        );
+                        ui.painter().rect_filled(next_mark, CornerRadius::ZERO, next_ink);
+                        assert!(!next.confirmation_allowed());
+                        drop(next);
+                    }
+                    drop(guard);
+                });
+                output.textures_delta.clear();
+                let fills = |rect| output.shapes.iter().filter_map(|entry| match &entry.shape {
+                    Shape::Rect(shape) if shape.rect == rect && shape.stroke.width == 0.0 => Some(shape.fill),
+                    _ => None,
+                }).collect::<Vec<_>>();
+                let expected_dim = (255.0 * super::super::modal_backdrop_paint::D01_DIM * extent).round() as u8;
+                if extent > 0.0 {
+                    assert_eq!(fills(screen), vec![Color32::from_black_alpha(expected_dim)]);
+                } else {
+                    assert!(fills(screen).is_empty(), "zero extent leaves no veil");
+                }
+                if cover {
+                    assert_eq!(fills(next_mark), vec![next_ink]);
+                    assert_eq!(fills(next_screen), vec![Color32::from_black_alpha(217)]);
+                }
+                (foreground, fills(marker))
+            };
+            let _ = sample(2.0, 0.6, false);
+            let entered = sample(2.125, 0.8, false);
+            let alpha = if animated { css_motion_progress(0.25, 0.16, 0.86, 0.43, 0.99) } else { 1.0 };
+            assert_eq!(entered.1, vec![ink.gamma_multiply(alpha)]);
+            let half = sample(2.15, 0.4, true);
+            assert_eq!(half.0, entered.0, "an early exit keeps the last entry pose");
+            assert_eq!(half.1, vec![ink.gamma_multiply(alpha * 0.5)]);
+            let quarter = sample(2.17, 0.2, false);
+            assert_eq!(quarter.1, vec![ink.gamma_multiply(alpha * 0.25)]);
+            assert!(sample(2.19, 0.0, false).1.is_empty(), "zero extent leaves no outgoing card");
+        }
+    }
+
+    #[test]
     fn w42_d01_only_last_active_modal_receives_completed_review() {
         let ctx=egui::Context::default();
         crate::bigpicture::paint::set_reduced_motion_ctx(&ctx,true);
@@ -4211,6 +4288,17 @@ pub(crate) mod zoo {
         frame: u64,
         extent: f32,
         closing: bool,
+        exit_origin: f32,
+    }
+
+    impl D01Extent {
+        fn exit_weight(self) -> f32 {
+            if self.exit_origin > 0.0 {
+                (self.extent / self.exit_origin).clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        }
     }
 
     // A partial opening may accept Cancel. A partial *exit* is visual-only,
@@ -4225,7 +4313,12 @@ pub(crate) mod zoo {
         let extent=if valid { extent.clamp(0.0,1.0) } else { 0.0 };
         let reopened=valid && previous.is_some_and(|p| p.closing && extent>p.extent);
         let closing=!valid || previous.is_some_and(|p| !reopened && (p.closing || extent<p.extent));
-        (D01Extent{identity,frame,extent,closing},reopened)
+        let exit_origin = if closing {
+            previous.map_or(0.0, |p| if p.closing { p.exit_origin } else { p.extent })
+        } else {
+            0.0
+        };
+        (D01Extent { identity, frame, extent, closing, exit_origin }, reopened)
     }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -4409,7 +4502,7 @@ pub(crate) mod zoo {
         install_presentation_observer(ctx);
         let review_key=clock.with("confirmed-presentation");
         let stamp=D01Presentation{review_key,identity,viewport,frame,pass};
-        let (visit,alpha,confirm_ready,presented)=ctx.data_mut(|d| {
+        let (visit, entry_alpha, confirm_ready, presented) = ctx.data_mut(|d| {
             // Never credit a covered old callsite merely because its guard
             // survived to end-pass. A true foreground replacement gets a fresh
             // local clock and review, even when its callsite painted last frame.
@@ -4418,25 +4511,51 @@ pub(crate) mod zoo {
                 old.review_key!=review_key || old.identity!=identity);
             if presentable { d.insert_temp(foreground_key(viewport),stamp); }
             let reset=reopened || replaced;
-            let next=entrance_visit(if reset { None } else { d.get_temp(clock) },identity,frame,now,enabled);
-            d.insert_temp(clock,next.0);
-            let presented=presentable && next.0.settled && backdrop_extent.is_finite()
+            let previous = if reset { None } else { d.get_temp::<EntranceVisit>(clock) };
+            let (visit, entry_alpha) = if extent.closing {
+                // Keep the last pose for this exact presentation. The exit
+                // cannot make a partly entered card jump to full opacity, or
+                // show stale content from a different target/clip.
+                let held = previous.filter(|v| v.continues(identity, frame)).map(|mut v| {
+                    v.frame = frame;
+                    v
+                });
+                (held, held.map_or(0.0, EntranceVisit::opacity))
+            } else {
+                let (visit, opacity) = entrance_visit(previous, identity, frame, now, enabled);
+                (Some(visit), opacity)
+            };
+            if let Some(visit) = visit {
+                d.insert_temp(clock, visit);
+            } else {
+                d.remove_temp::<EntranceVisit>(clock);
+            }
+            let presented=presentable && visit.is_some_and(|v| v.settled) && backdrop_extent.is_finite()
                 && backdrop_extent>=1.0 && now.is_finite();
             let (review,ready)=entrance_review(if reset { None } else { d.get_temp(review_key) },
                 identity,frame,presented,pointer_down,pointer_released);
             d.insert_temp(review_key,review);
-            (next.0,next.1,ready,presented)
+            (visit, entry_alpha, ready, presented)
         });
         // Translate the actual card so controls, pointer hit testing and focus
         // registration follow its visual position; do not re-run the modal.
-        let dy=(50.0*primitives::sanitize_scale(scale)*(1.0-alpha)).min((aperture.bottom()-card.bottom()).max(0.0));
+        let dy=(50.0*primitives::sanitize_scale(scale)*(1.0-entry_alpha)).min((aperture.bottom()-card.bottom()).max(0.0));
         let card=card.translate(vec2(0.0,dy));
         let (chrome,card_start)=paint_d01_shell_inner(ui,screen,aperture,card,backdrop_extent,scale,input_owned,Some(identity));
         let has_card=card_start.is_some();
-        let fade=if !visit.settled {
-            ctx.request_repaint_after(std::time::Duration::from_secs_f64(
-                (D01_ENTRANCE_SECS - visit.elapsed()).clamp(0.0, 1.0 / 60.0),
-            ));
+        // The host already drives the backdrop and schedules exit frames. Fade
+        // only this frame's card range, never the veil, new layer or hit state.
+        let alpha = if extent.closing {
+            entry_alpha * extent.exit_weight()
+        } else {
+            if let Some(visit) = visit.filter(|v| !v.settled) {
+                ctx.request_repaint_after(std::time::Duration::from_secs_f64(
+                    (D01_ENTRANCE_SECS - visit.elapsed()).clamp(0.0, 1.0 / 60.0),
+                ));
+            }
+            entry_alpha
+        };
+        let fade = if alpha < 1.0 {
             card_start.map(|(start,end)|(ctx.clone(),ui.layer_id(),start,end,alpha,viewport,frame,pass))
         } else { None };
         // The first completely presented frame must be followed by a frame
@@ -5928,6 +6047,63 @@ mod tests {
     }
 
     #[test]
+    fn w52_scale_exit_long_title_scroll_keeps_complete_actions_and_blocks_old_press() {
+        for scale in [1.0, 1.15, 1.25, 1.42, 1.5] {
+            let ctx = egui::Context::default();
+            crate::bigpicture::paint::set_reduced_motion_ctx(&ctx, true);
+            let screen = Rect::from_min_size(pos2(10.0, 12.0), vec2(380.0, 144.0 * scale));
+            let mut spec = restart_confirm_spec();
+            spec.title = "Synthetic long game title ".repeat(18);
+            let heading = spec.title.to_uppercase();
+            let tail = "Last line of synthetic disclosure".to_owned();
+            spec.body_lines = vec![tail.clone()];
+            spec.warning_callout = None;
+            let mut focus = Focus::default();
+            let mut scroll = Scroller::default();
+            let mut footer = None;
+            for (frame, delta) in [0.0, 20_000.0, 0.0].into_iter().enumerate() {
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), focused: true, ..Default::default()
+                }, |ui| {
+                    if frame == 1 { focus.current = Some(spec.confirm_id); }
+                    if frame == 2 { focus.current = Some(spec.cancel_id); }
+                    focus.begin(ui, None, frame != 0);
+                    let outcome = draw_confirm_modal(
+                        ui, &mut focus, &mut scroll, screen, scale, 1.0, delta, true, &spec,
+                    );
+                    assert!(!outcome.confirm_activated, "a reading press is not approval");
+                    assert_eq!(outcome.cancel_activated, frame == 2);
+                    if frame == 0 { assert_eq!(focus.current, Some(spec.cancel_id)); }
+                    let cancel = ui.ctx().read_response(spec.cancel_id).expect("complete Cancel");
+                    let confirm = ui.ctx().read_response(spec.confirm_id).expect("complete affirmative button");
+                    assert!(screen.contains_rect(cancel.rect) && screen.contains_rect(confirm.rect));
+                    assert!(cancel.rect.right() < confirm.rect.left());
+                    assert_eq!(cancel.interact_rect, cancel.rect);
+                    assert_eq!(confirm.interact_rect, confirm.rect);
+                    let pair = (cancel.rect, confirm.rect);
+                    assert_eq!(*footer.get_or_insert(pair), pair);
+                });
+                out.textures_delta.clear();
+                let sought = if frame == 0 { &heading } else { &tail };
+                let (shape, clip) = out.shapes.iter().find_map(|entry| match &entry.shape {
+                    egui::Shape::Text(text) if text.galley.job.text.as_str() == sought.as_str() => {
+                        Some((text, entry.clip_rect))
+                    }
+                    _ => None,
+                }).expect("actual disclosure paint");
+                assert!(!shape.galley.elided);
+                assert!(clip.bottom() < footer.unwrap().0.top());
+                if frame == 0 {
+                    assert!(shape.galley.rows.len() > 3, "the heading must actually wrap");
+                } else {
+                    assert!(shape.pos.y >= clip.top() && shape.pos.y + shape.galley.size().y <= clip.bottom() + 1.0);
+                    assert!(scroll.pos > 0.0 && scroll.target == scroll.pos);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn w52_stop_review_requires_current_complete_copy_and_fixed_actions() {
         for s in [1.0, 1.42, 1.5] {
             let ctx = egui::Context::default();
@@ -5978,7 +6154,7 @@ mod tests {
 
     #[test]
     fn w52_compact_confirm_uses_live_clip_and_keyboard_without_cropping_actions() {
-        for scale in [0.85, 1.0, 1.15, 1.25, 1.5] {
+        for scale in [0.85, 1.0, 1.15, 1.25, 1.42, 1.5] {
             for presentation in [ConfirmPresentation::Standard, ConfirmPresentation::Uninstall] {
                 for keyboard_at_top in [None, Some(false), Some(true)] {
                     let ctx = egui::Context::default();
