@@ -1,5 +1,6 @@
 //! Controller settings and calibration actions.
 use super::*;
+use egui::Context;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 use crate::bigpicture::Playback;
 
@@ -61,6 +62,48 @@ fn reorder_unavailable() -> Row {
         label: t!("Reorder controllers").into(),
         value: t!("Connect two or more controllers to reorder player slots.").into(),
     }
+}
+
+fn order_scope_for_owner(bp: &BigPicture, ctx: &Context, owner: Option<pad_details::DevicePreferenceScope>)
+    -> Option<pad_details::OrderScope>
+{
+    if !bp.active || bp.page() != Page::Settings || bp.settings.section != CONTROLLER
+        || bp.in_game() || bp.playback != crate::bigpicture::Playback::Idle
+        || bp.menu.is_some() || bp.quick_access.is_some() || bp.osk_open() || bp.launch_dialog
+        || bp.pin_modal_open() || bp.cloud_conflict.is_open() || bp.activate_product.is_open()
+        || bp.settings.eject_confirm.is_some() || bp.settings.signout_guard.is_some()
+        || bp.settings.controller_hub.is_some() || bp.settings.controller_calibration_parent.is_some()
+        || bp.settings.input_test.is_some() || bp.is_lock_screen_active()
+        || bp.is_surface_pin_restricted(crate::bigpicture::system::family_pin::RestrictedSurface::Settings)
+        || !crate::bigpicture::handoff::focused(ctx) {
+        return None;
+    }
+    if settings_dropdown_open(bp) && !bp.settings.listed_dropdown.opened.as_ref().is_some_and(|(origin, _)| {
+        origin.section == CONTROLLER && pad_details::current_order_view().is_some_and(|v| v.owns_focus(origin.row))
+    }) {
+        return None;
+    }
+    Some(pad_details::OrderScope { owner: owner?, page: bp.page_focus_epoch,
+        since: bp.page_since.to_bits(), advanced: bp.settings.gap18_advanced_parent.is_some(),
+        steam: bp.is_steam_skin(), wake: current_wake_epoch(), viewport: ctx.viewport_id(),
+        context: pad_details::order_context(ctx)? })
+}
+
+pub(super) fn reorder_scope(bp: &BigPicture, f: &Frame, ctx: &Context) -> Option<pad_details::OrderScope> {
+    (!f.app.exiting).then(|| order_scope_for_owner(bp, ctx, preference_scope(f))).flatten()
+}
+
+fn order_neutral(bp: &BigPicture, ctx: &Context, pads: &[client::DetectedController]) -> bool {
+    bp.focus.last_dir.is_none() && bp.settings.pending_step.is_none()
+        && !bp.focus.current.is_some_and(|id| bp.focus.controller_press_on(id))
+        && ctx.input(|i| i.keys_down.is_empty() && !i.pointer.any_down()
+            && !i.pointer.any_released())
+        && pads.iter().filter(|p| pad_details::addressable(pads, p)).all(|pad| {
+            let l = &pad.live;
+            l.raw_buttons == 0 && l.buttons == 0
+                && [l.lx, l.ly, l.rx, l.ry].into_iter().all(|x| x.is_finite() && x.abs() < 0.45)
+                && [l.lt, l.rt].into_iter().all(|x| x.is_finite() && x < 0.45)
+        })
 }
 
 /// Keep physical source observations separate from a virtual target's HID contract.
@@ -454,6 +497,7 @@ fn retain_selected_detail_visit(bp: &mut BigPicture, ctx: &egui::Context,
 
 pub(super) fn controller_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, steam_skin: bool) -> Vec<Row> {
     if steam_skin && let Some(hub) = &bp.settings.controller_hub {
+        pad_details::retire_order_view();
         if hub.pane == HubPane::Details {
             return device_detail_rows(bp, f, ctx);
         }
@@ -485,11 +529,13 @@ pub(super) fn controller_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Co
         retain_selected_detail_visit(bp, ctx, panel, preference_scope(f));
     }
     if let Some(panel) = panel {
+        pad_details::retire_order_view();
         return controller_panel_rows(bp, ctx, panel);
     }
     let devices = return_snapshot.unwrap_or_else(|| bp.settings.observe_controllers(bp.pads, ctx).0.clone());
     pad_details::reconcile_device_preferences(ctx, preference_scope(f), &devices.controllers);
-    let rows = controller_root_rows(bp, ctx, steam_skin, &f.app.prefs, &client::controller_settings(), &devices);
+    let owner = (!f.app.exiting).then(|| preference_scope(f)).flatten();
+    let rows = controller_root_rows(bp, ctx, steam_skin, &f.app.prefs, &client::controller_settings(), &devices, owner);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let rows = {
         let mut rows = rows;
@@ -503,6 +549,7 @@ pub(super) fn controller_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Co
 // same actionable rows from one observed snapshot, including when no pad is attached.
 fn controller_root_rows(bp: &mut BigPicture, ctx: &egui::Context, steam_skin: bool,
     p: &crate::app::Prefs, cfg: &client::ControllerSettings, devices: &client::DetectionSnapshot,
+    owner: Option<pad_details::DevicePreferenceScope>,
 ) -> Vec<Row> {
     let (swap, repeat, stick) = (p.bigpicture_swap_ab, p.bigpicture_repeat.min(2), p.bigpicture_stick.min(2));
     let hints = p.bigpicture_hints;
@@ -668,26 +715,66 @@ fn controller_root_rows(bp: &mut BigPicture, ctx: &egui::Context, steam_skin: bo
             }),
         ));
     }
-    let slots = pad_details::reconcile_controller_slots(&devices.controllers);
-    if take_qam_reorder_focus(ctx) {
+    let qam_return = take_qam_reorder_focus(ctx);
+    let previous = pad_details::current_order_view();
+    if qam_return {
+        pad_details::retire_order_view();
         if steam_skin {
-            // QAM targets the retained reorder control, now in the native
-            // Advanced page rather than turning it into an inventory device.
+            // QAM targets this actual Advanced visit; never reopen an old ticket.
             gap18_inventory::enter(bp);
         }
-        let key = pad_details::first_reorder_row_key(&devices.controllers);
-        // A read-only explanation is not a selectable control. Keep the real
-        // refresh control reachable beside it when there is nothing to reorder.
+    }
+    let scope = order_scope_for_owner(bp, ctx, owner);
+    // Existing passive UI-reader snapshot clone, not the potentially
+    // three-second cached labels or an additional hardware scan. Use this
+    // same observation for following device cards rather than reconciling an
+    // old cache over the just-presented order.
+    let latest = (scope.is_some() && devices.controllers.iter()
+        .filter(|pad| pad_details::addressable(&devices.controllers, pad)).count() >= 2)
+        .then(client::poll_controllers);
+    let devices = latest.as_ref().unwrap_or(devices);
+    let slots = pad_details::reconcile_controller_slots(&devices.controllers);
+    let order_view = if let Some(scope) = scope.filter(|_| latest.is_some() && slots.len() >= 2) {
+        let neutral = order_neutral(bp, ctx, &devices.controllers);
+        pad_details::present_order_view(scope, &devices.controllers, ctx.cumulative_frame_nr(), neutral)
+    } else {
+        pad_details::retire_order_view();
+        None
+    };
+    if let Some(old) = previous.as_ref().filter(|old| order_view.as_ref().is_none_or(|next| !next.same_presentation(old))) {
+        let picker = bp.settings.listed_dropdown.opened.as_ref()
+            .filter(|(origin, _)| origin.section == CONTROLLER && old.owns_focus(origin.row)).map(|(origin, _)| origin.row);
+        if picker.is_some() { let _ = bp.settings.listed_dropdown.close(ctx); }
+        let focused = picker.or(bp.focus.current.filter(|id| old.owns_focus(*id)));
+        if let Some(id) = focused {
+            let key = order_view.as_ref().and_then(|new| new.focus_remap(old, id));
+            let target = controller_calibration_row_id(key.as_deref().unwrap_or("ctrl-refresh"));
+            bp.focus.take_press();
+            bp.settings.pending_step = None;
+            bp.focus.redirect_direction(target);
+            bp.settings.last_focus = Some(target);
+        }
+    }
+    if qam_return {
+        let key = order_view.as_ref().and_then(pad_details::OrderView::first_key);
         let id = controller_calibration_row_id(key.as_deref().unwrap_or("ctrl-refresh"));
+        bp.focus.take_press();
+        bp.settings.pending_step = None;
         bp.focus.current = Some(id);
         bp.focus.by_pointer = false;
         bp.settings.last_focus = Some(id);
         bp.settings.rows_paused = None;
     }
-    let mut order_rows = (0..slots.len())
-        .filter_map(|index| pad_details::controller_order_row(&slots, index))
-        .collect::<Vec<_>>();
-    if order_rows.is_empty() { order_rows.push(reorder_unavailable()); }
+    if order_view.as_ref().is_some_and(|view| !view.ready()) {
+        ctx.request_repaint_after(std::time::Duration::from_millis(50));
+    }
+    let mut order_rows = order_view.as_ref().map_or_else(Vec::new, |view|
+        (0..view.slot_count()).filter_map(|index| pad_details::controller_order_row(view, index)).collect());
+    if order_rows.is_empty() {
+        order_rows.push(if slots.len() < 2 { reorder_unavailable() } else { Row::Info {
+            label: t!("Reorder controllers").into(), value: t!("Not verified").into(),
+        }});
+    }
     if !steam_skin && slots.len() < 2 {
         out.splice(2..2, order_rows);
     } else {
@@ -2566,7 +2653,7 @@ mod qam_reorder_tests {
             bp.skin.set_skin(skin);
             bp.sync_skin_with_ctx(&ctx);
             let rows = controller_root_rows(&mut bp, &ctx, steam, &Default::default(),
-                &Default::default(), &Default::default());
+                &Default::default(), &Default::default(), None);
             let pos = |needle: &str| rows.iter().position(|r| matches!(r,
                 Row::Choice { key, .. } | Row::Button { key, .. } if key == needle)).unwrap();
             let (curve, trigger, first, last, reset) = (pos("ctrl-curve-left"), pos("ctrl-trig-soft"),

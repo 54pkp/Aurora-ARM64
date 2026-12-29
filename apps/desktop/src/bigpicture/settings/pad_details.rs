@@ -6,7 +6,7 @@ use client::pads::haptics::{
     ControllerErgonomicsProfile, HapticUiStrength, StickResponseCurve, TriggerResponseMode,
 };
 use client::pads::reorder::{
-    ControllerSlotManager, DiscoveredDevice, InputSourceKind, PhysicalDeviceKey, SlotAssignment,
+    ControllerSlotManager, DiscoveredDevice, InputSourceKind, PhysicalDeviceKey, ReorderTicket, SlotAssignment,
     Paddle, PaddleAction, PaddleConfig, PaddleMapping, TransportKind,
 };
 use client::pads::{active_game_app_id, cached_paddle_pair, paddle_binding_readback, paddle_config};
@@ -120,6 +120,7 @@ fn persist_ergonomics_change(
 struct SlotState {
     mgr: ControllerSlotManager,
     seeded: bool,
+    order_view: Option<OrderView>,
 }
 
 fn slot_manager() -> &'static Mutex<SlotState> {
@@ -128,6 +129,7 @@ fn slot_manager() -> &'static Mutex<SlotState> {
         Mutex::new(SlotState {
             mgr: ControllerSlotManager::default(),
             seeded: false,
+            order_view: None,
         })
     })
 }
@@ -166,7 +168,11 @@ fn detected_to_discovered(pads: &[DetectedController]) -> Vec<DiscoveredDevice> 
 pub(super) fn reconcile_controller_slots(pads: &[DetectedController]) -> Vec<SlotAssignment> {
     let discovered = detected_to_discovered(pads);
     let mut st = slot_manager().lock().unwrap_or_else(|e| e.into_inner());
+    let prior = st.mgr.slots().to_vec();
     let mut slots = st.mgr.reconcile(&discovered).slots;
+    if prior != slots {
+        if let Some(view) = st.order_view.as_mut() { view.retired = true; }
+    }
     if !st.seeded && !slots.is_empty() {
         let persisted = client::pads::slot_order();
         if !persisted.is_empty() {
@@ -183,39 +189,192 @@ pub(super) fn reconcile_controller_slots(pads: &[DetectedController]) -> Vec<Slo
     slots
 }
 
-/// Reorder the live slots only. The settings row persists this change and reports
-/// its receipt separately, so a failed write cannot undo the session order.
-pub(super) fn reorder_controller_slot(from_slot: usize, to_slot: usize) -> bool {
-    reorder_controller_slot_checked(from_slot, to_slot, None)
+/// Only a current Settings view can own a distributed reorder presentation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct OrderScope {
+    pub owner: DevicePreferenceScope,
+    pub page: u64,
+    pub since: u64,
+    pub advanced: bool,
+    pub steam: bool,
+    pub wake: u64,
+    pub viewport: egui::ViewportId,
+    pub context: u64,
 }
 
-fn slot_order_matches(slots: &[SlotAssignment], expected: &[PhysicalDeviceKey]) -> bool {
-    slots.iter().map(|slot| &slot.physical_key).eq(expected.iter())
+fn order_nonce() -> Option<u64> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_update(std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed,
+        |n| n.checked_add(1)).ok().filter(|n| *n != 0)
 }
 
-fn reorder_controller_slot_checked(from_slot: usize, to_slot: usize, expected: Option<&[PhysicalDeviceKey]>) -> bool {
-    let (moved, order) = {
-        let mut st = slot_manager().lock().unwrap_or_else(|e| e.into_inner());
-        if expected.is_some_and(|expected| !slot_order_matches(st.mgr.slots(), expected)) {
-            return false;
+pub(super) fn order_context(ctx: &Context) -> Option<u64> {
+    let key = Id::unique("controller-order-context");
+    ctx.data_mut(|d| {
+        if let Some(id) = d.get_temp::<u64>(key) { return Some(id); }
+        let id = order_nonce()?;
+        d.insert_temp(key, id);
+        Some(id)
+    })
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct OrderConnection {
+    // The backend manager's stream index is derived from the current roster,
+    // not a durable physical identity. Retain the actual endpoint generation.
+    id: String,
+    backend: &'static str,
+    vendor: u16,
+    product: u16,
+    connection: ConnectionKind,
+    generation: Option<u32>,
+    native: Option<client::pads::NativeEndpoint>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct OrderRoster {
+    slots: Vec<SlotAssignment>,
+    sources: Vec<OrderConnection>,
+}
+
+impl OrderRoster {
+    fn capture_with(pads: &[DetectedController], slots: &[SlotAssignment],
+        mut generation: impl FnMut(&str) -> Option<u32>,
+        mut native: impl FnMut(&DetectedController) -> Option<client::pads::NativeEndpoint>,
+    ) -> Option<Self> {
+        if slots.len() < 2 { return None; }
+        let mut sources = Vec::with_capacity(slots.len());
+        for (index, slot) in slots.iter().enumerate() {
+            let pad = pads.get(usize::try_from(slot.stream_id.checked_sub(1)?).ok()?)?;
+            if slot.slot != index || !addressable(pads, pad) || indexed_detail_backend(pad)
+                || PhysicalDeviceKey::from_hardware(pad.vendor_id, pad.product_id, Some(&pad.id), &pad.name)
+                    != slot.physical_key {
+                return None;
+            }
+            let g = generation(&pad.id).filter(|g| *g != 0);
+            let src = native(pad);
+            if g.is_none() && src.is_none()
+                || src.as_ref().is_some_and(|ep| ep.generation() == 0
+                    || g.is_some_and(|n| n != ep.generation())) {
+                return None;
+            }
+            sources.push(OrderConnection {
+                id: pad.id.clone(), backend: pad.backend, vendor: pad.vendor_id,
+                product: pad.product_id, connection: pad.connection,
+                generation: g, native: src,
+            });
         }
-        let moved = st.mgr.reorder(from_slot, to_slot);
-        let order = moved.then(|| st.mgr.preferred_order().to_vec());
-        (moved, order)
-    };
-    if let Some(order) = order {
-        // A failed write must not leave the controller runtime using the old order.
-        client::pads::reload_slot_order(order);
+        Some(Self { slots: slots.to_vec(), sources })
     }
-    moved
+
+    fn capture(pads: &[DetectedController], slots: &[SlotAssignment]) -> Option<Self> {
+        Self::capture_with(pads, slots, controller_reader_generation, client::pads::native_edit_endpoint)
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct OrderView {
+    scope: OrderScope,
+    roster: OrderRoster,
+    nonce: u64,
+    frame: u64,
+    neutral_frame: Option<u64>,
+    retired: bool,
+}
+impl OrderView {
+    pub(super) fn ready(&self) -> bool {
+        !self.retired && self.neutral_frame.is_some_and(|f| f < self.frame)
+    }
+    pub(super) fn same_presentation(&self, other: &Self) -> bool { self.nonce == other.nonce }
+    pub(super) fn slot_count(&self) -> usize { self.roster.slots.len() }
+    fn row_key(&self, index: usize) -> String { format!("ctrl-order-{}-{index}", self.nonce) }
+    pub(super) fn first_key(&self) -> Option<String> {
+        (!self.roster.slots.is_empty()).then(|| self.row_key(0))
+    }
+    pub(super) fn focus_remap(&self, previous: &Self, key: Id) -> Option<String> {
+        if previous.scope != self.scope { return None; }
+        let index = (0..previous.roster.slots.len()).find(|i|
+            Id::unique(("bp-set-row", super::CONTROLLER, previous.row_key(*i))) == key)?;
+        let same = self.roster.sources.iter().position(|source| *source == previous.roster.sources[index])?;
+        Some(self.row_key(same))
+    }
+    pub(super) fn owns_focus(&self, id: Id) -> bool {
+        (0..self.roster.slots.len()).any(|i|
+            Id::unique(("bp-set-row", super::CONTROLLER, self.row_key(i))) == id)
+    }
+}
+
+fn observe_order_view(st: &mut SlotState, scope: OrderScope, roster: OrderRoster, frame: u64,
+    neutral: bool, next_nonce: impl FnOnce() -> Option<u64>) -> Option<OrderView> {
+    let continuous = st.order_view.as_ref().is_some_and(|old|
+        !old.retired && old.scope == scope && old.roster == roster
+        && frame >= old.frame && frame <= old.frame.saturating_add(1));
+    if !continuous {
+        st.mgr.invalidate_reorder_confirmations();
+        st.order_view = None;
+        st.order_view = Some(OrderView { scope, roster, nonce: next_nonce()?, frame,
+            neutral_frame: None, retired: false });
+    }
+    let view = st.order_view.as_mut()?;
+    view.frame = frame;
+    if neutral && view.neutral_frame.is_none() { view.neutral_frame = Some(frame); }
+    Some(view.clone())
+}
+
+pub(super) fn retire_order_view() {
+    let mut st = slot_manager().lock().unwrap_or_else(|e| e.into_inner());
+    if st.order_view.take().is_some() { st.mgr.invalidate_reorder_confirmations(); }
+}
+
+pub(super) fn current_order_view() -> Option<OrderView> {
+    slot_manager().lock().unwrap_or_else(|e| e.into_inner()).order_view.clone()
+}
+
+fn revoke_matching_order_view(st: &mut SlotState, nonce: u64) {
+    if let Some(view) = st.order_view.as_mut().filter(|view| view.nonce == nonce) {
+        view.retired = true;
+        st.mgr.invalidate_reorder_confirmations();
+    }
+}
+
+pub(super) fn present_order_view(scope: OrderScope, pads: &[DetectedController], frame: u64,
+    neutral: bool) -> Option<OrderView> {
+    let slots = reconcile_controller_slots(pads);
+    let Some(roster) = OrderRoster::capture(pads, &slots) else {
+        retire_order_view();
+        return None;
+    };
+    let mut st = slot_manager().lock().unwrap_or_else(|e| e.into_inner());
+    if st.mgr.slots() != roster.slots { return None; }
+    observe_order_view(&mut st, scope, roster, frame, neutral, order_nonce)
+}
+
+fn capture_order_options(st: &SlotState, view: &OrderView, source: usize) -> Vec<Option<ReorderTicket>> {
+    let current = st.order_view.as_ref().is_some_and(|current|
+        current.nonce == view.nonce && current.scope == view.scope && current.roster == view.roster
+        && current.frame == view.frame && !current.retired);
+    (0..view.roster.slots.len()).map(|to|
+        current.then(|| st.mgr.capture_reorder(source, to)).flatten()).collect()
+}
+
+fn confirm_presented_order(st: &mut SlotState, shown: &OrderView, scope: Option<OrderScope>,
+    frame: u64, roster: Option<&OrderRoster>, ticket: ReorderTicket) -> Option<Vec<PhysicalDeviceKey>> {
+    let valid = scope == Some(shown.scope) && frame == shown.frame && shown.ready()
+        && roster == Some(&shown.roster) && st.mgr.slots() == shown.roster.slots
+        && st.order_view.as_ref().is_some_and(|current| current.nonce == shown.nonce
+            && current.scope == shown.scope && current.frame == frame && current.ready());
+    if !valid { return None; }
+    if !st.mgr.confirm_reorder(ticket) { return None; }
+    if let Some(current) = st.order_view.as_mut() { current.retired = true; }
+    Some(st.mgr.preferred_order().to_vec())
 }
 
 fn persist_controller_order_after_move(
-    moved: bool, save: impl FnOnce(&[PhysicalDeviceKey]) -> std::io::Result<()>,
+    order: Option<Vec<PhysicalDeviceKey>>, save: impl FnOnce(&[PhysicalDeviceKey]) -> std::io::Result<()>,
     emit: impl FnOnce(Action),
 ) {
-    if moved {
-        report_settings_save("controller order", save(&client::pads::slot_order()), emit);
+    if let Some(order) = order {
+        report_settings_save("controller order", save(&order), emit);
     }
 }
 
@@ -375,52 +534,74 @@ fn slot_position(index: usize, total: usize) -> String {
     t!("P{slot} / {total}", slot = index + 1, total = total)
 }
 
-fn reorder_row_key(slot: &SlotAssignment) -> String {
-    format!("ctrl-order-{}", slot.physical_key.as_str())
+/// Every target ticket is captured from the presented exact source and
+/// destination before the deferred StepAct is handed to the settings picker.
+pub(super) fn controller_order_row(view: &OrderView, slot_index: usize) -> Option<Row> {
+    let slot = view.roster.slots.get(slot_index)?;
+    let total = view.roster.slots.len();
+    if total < 2 { return None; }
+    let tickets = {
+        let st = slot_manager().lock().unwrap_or_else(|e| e.into_inner());
+        capture_order_options(&st, view, slot_index)
+    };
+    Some(controller_order_row_with(view, slot_index, tickets, slot))
 }
 
-/// Focus only a real P1 row from the same reconciliation that backs Left/Right.
-pub(super) fn first_reorder_row_key(pads: &[DetectedController]) -> Option<String> {
-    let slots = reconcile_controller_slots(pads);
-    (slots.len() >= 2).then(|| reorder_row_key(&slots[0]))
-}
-
-/// Interactive multi-pad P1–P4 reorder row for one slot in [`ControllerSlotManager`].
-pub(super) fn controller_order_row(slots: &[SlotAssignment], slot_index: usize) -> Option<Row> {
-    if slots.len() < 2 { return None; }
-    let slot = slots.get(slot_index)?;
-    let total = slots.len();
+fn controller_order_row_with(view: &OrderView, slot_index: usize, mut tickets: Vec<Option<ReorderTicket>>,
+    slot: &SlotAssignment) -> Row {
+    let total = view.roster.slots.len();
     let label = slot_name(slot.slot, &slot.name);
     let note = t!("Left/Right reorders controller slot (P1–P4).");
-    let expected: Vec<_> = slots.iter().map(|entry| entry.physical_key.clone()).collect();
-    Some(choice(
-        reorder_row_key(slot),
-        &label,
-        note,
-        slot_position(slot.slot, total),
-        slot.slot == 0,
-        slot.slot + 1 >= total,
-        keyed_menu_step(slots.iter().map(|entry| (
-            entry.physical_key.as_str().to_owned(), slot_name(entry.slot, &entry.name)
+    let shown = view.clone();
+    choice(
+        view.row_key(slot_index), &label, note, slot_position(slot.slot, total),
+        slot.slot == 0, slot.slot + 1 >= total,
+        keyed_menu_step(view.roster.slots.iter().enumerate().map(|(index, entry)| (
+            format!("{}:{index}", view.nonce), slot_name(entry.slot, &entry.name)
         )), Some(slot_index), move |bp, f, ctx, change| {
             let target = match change {
                 ChoiceChange::Step(delta) => step_index(total, slot_index, delta, false),
                 ChoiceChange::Pick(i) => i,
             };
-            // Cached menu indices are not identities. Refresh the observation
-            // and reject a stale menu instead of moving a different same-name pad.
-            let snapshot = client::poll_controllers();
-            let live = reconcile_controller_slots(&snapshot.controllers);
-            if !slot_order_matches(&live, &expected) {
-                bp.settings.controller_cache = None;
+            let Some(ticket) = tickets.get_mut(target).and_then(Option::take) else { return; };
+            // Never capture a replacement ticket at confirmation. Verify the
+            // original page/owner and re-read the current published roster.
+            let scope = super::controller::reorder_scope(bp, f, ctx);
+            if scope != Some(shown.scope) || !shown.ready() || shown.frame != ctx.cumulative_frame_nr()
+                || ctx.will_discard() {
+                if scope != Some(shown.scope) {
+                    let mut st = slot_manager().lock().unwrap_or_else(|e| e.into_inner());
+                    revoke_matching_order_view(&mut st, shown.nonce);
+                }
+                bp.settings.pending_step = None;
                 ctx.request_repaint();
                 return;
             }
-            let moved = reorder_controller_slot_checked(slot_index, target, Some(&expected));
-            persist_controller_order_after_move(moved, client::pads::save_slot_order,
+            let snapshot = client::poll_controllers();
+            let live = reconcile_controller_slots(&snapshot.controllers);
+            let roster = OrderRoster::capture(&snapshot.controllers, &live);
+            let scope = super::controller::reorder_scope(bp, f, ctx);
+            let order = {
+                let mut st = slot_manager().lock().unwrap_or_else(|e| e.into_inner());
+                if scope != Some(shown.scope) || roster.as_ref() != Some(&shown.roster) {
+                    revoke_matching_order_view(&mut st, shown.nonce);
+                    None
+                } else {
+                    confirm_presented_order(&mut st, &shown, scope, ctx.cumulative_frame_nr(), roster.as_ref(), ticket)
+                }
+            };
+            if let Some(order) = order.as_ref() {
+                // Session order stays live even if the existing save fails.
+                client::pads::reload_slot_order(order.clone());
+            } else {
+                bp.settings.controller_cache = None;
+            }
+            persist_controller_order_after_move(order, client::pads::save_slot_order,
                 |action| f.actions.push(action));
+            bp.settings.pending_step = None;
+            ctx.request_repaint();
         }),
-    ))
+    )
 }
 
 pub(super) fn is_sysfs(backend: &str) -> bool {
@@ -1417,16 +1598,145 @@ mod tests {
         assert!(inventory_devices(&[]).next().is_none());
     }
 
+    fn order_fixture_scope() -> OrderScope {
+        OrderScope { owner: DevicePreferenceScope { owner: 17, epoch: 2 },
+            page: 5, since: 0, advanced: true, steam: true, wake: 1,
+            viewport: egui::ViewportId::ROOT, context: 22 }
+    }
+    fn order_fixture_state() -> SlotState {
+        SlotState { mgr: ControllerSlotManager::default(), seeded: true, order_view: None }
+    }
+    fn order_fixture_roster(st: &mut SlotState, pads: &[DetectedController], generation: u32) -> Option<OrderRoster> {
+        let slots = st.mgr.reconcile(&detected_to_discovered(pads)).slots;
+        OrderRoster::capture_with(pads, &slots, |id| Some(if id == "pad-a" { generation } else { 9 }), |_| None)
+    }
+    fn order_fixture_ticket(st: &SlotState, view: &OrderView) -> ReorderTicket {
+        let mut tickets = capture_order_options(st, view, 0);
+        tickets[1].take().unwrap()
+    }
+
     #[test]
     fn ui_w13_stale_reorder_menu_never_moves_the_other_identically_named_pad() {
         let pads = [pad("pad-a"), pad("pad-b")];
-        let mut manager = ControllerSlotManager::default();
-        let slots = manager.reconcile(&detected_to_discovered(&pads)).slots;
-        assert_eq!(slots.len(), 2);
-        let expected: Vec<_> = slots.iter().map(|s| s.physical_key.clone()).collect();
-        assert!(slot_order_matches(&slots, &expected));
-        let remaining = manager.reconcile(&detected_to_discovered(&pads[..1])).slots;
-        assert!(!slot_order_matches(&remaining, &expected));
+        let mut st = order_fixture_state();
+        let roster = order_fixture_roster(&mut st, &pads, 7).unwrap();
+        assert_eq!(roster.slots.len(), 2);
+        let scope = order_fixture_scope();
+        let first = observe_order_view(&mut st, scope, roster.clone(), 1, true, || Some(11)).unwrap();
+        assert!(!first.ready());
+        let shown = observe_order_view(&mut st, scope, roster.clone(), 2, false, || Some(12)).unwrap();
+        let ticket = order_fixture_ticket(&st, &shown);
+        assert!(order_fixture_roster(&mut st, &pads[..1], 7).is_none());
+        let remaining = st.mgr.slots().to_vec();
+        assert!(confirm_presented_order(&mut st, &shown, Some(scope), 2, None, ticket).is_none());
+        assert_eq!(st.mgr.slots(), remaining);
+    }
+
+    #[test]
+    fn w52_order_presented_ticket_rejects_aba_reconnect_scope_and_old_pointer() {
+        let pads = [pad("pad-a"), pad("pad-b")];
+        let mut st = order_fixture_state();
+        let scope = order_fixture_scope();
+        let roster = order_fixture_roster(&mut st, &pads, 7).unwrap();
+        let first = observe_order_view(&mut st, scope, roster.clone(), 10, false, || Some(20)).unwrap();
+        let early = order_fixture_ticket(&st, &first);
+        assert!(confirm_presented_order(&mut st, &first, Some(scope), 10, Some(&roster), early).is_none());
+        let quiet = observe_order_view(&mut st, scope, roster.clone(), 11, true, || Some(21)).unwrap();
+        assert!(!quiet.ready());
+        let old = observe_order_view(&mut st, scope, roster.clone(), 12, false, || Some(22)).unwrap();
+        assert!(old.ready());
+        let stale = order_fixture_ticket(&st, &old);
+        let stale_owner = order_fixture_ticket(&st, &old);
+        let mut other = scope; other.owner.epoch += 1;
+        assert!(confirm_presented_order(&mut st, &old, Some(other), 12, Some(&roster), stale_owner).is_none());
+        let late = order_fixture_ticket(&st, &old);
+        assert!(confirm_presented_order(&mut st, &old, Some(scope), 13, Some(&roster), late).is_none());
+        let swapped = [pads[1].clone(), pads[0].clone()];
+        let _ = order_fixture_roster(&mut st, &swapped, 7).unwrap();
+        let again = order_fixture_roster(&mut st, &pads, 7).unwrap();
+        assert_eq!(again.slots, roster.slots);
+        assert!(confirm_presented_order(&mut st, &old, Some(scope), 12, Some(&again), stale).is_none());
+        // Even if source and persistent order look identical, a new reader generation invalidates the UI.
+        let reconnect = order_fixture_roster(&mut st, &pads, 8).unwrap();
+        assert_eq!(reconnect.slots, roster.slots);
+        assert!(reconnect.sources != roster.sources);
+        let late = order_fixture_ticket(&st, &old);
+        assert!(confirm_presented_order(&mut st, &old, Some(scope), 12, Some(&reconnect), late).is_none());
+        let remount = observe_order_view(&mut st, scope, reconnect.clone(), 13, true, || Some(23)).unwrap();
+        assert_ne!(old.row_key(0), remount.row_key(0));
+        let old_options = controller_order_row_with(&old, 0, vec![], &old.roster.slots[0]);
+        let new_options = controller_order_row_with(&remount, 0, vec![], &remount.roster.slots[0]);
+        let Row::Choice { step: old_menu, .. } = old_options else { panic!("old row") };
+        let Row::Choice { step: new_menu, .. } = new_options else { panic!("new row") };
+        assert_ne!(old_menu.menu, new_menu.menu); // actual ListedChoiceOrigin options comparator
+        assert!(!remount.ready());
+        let fresh = observe_order_view(&mut st, scope, reconnect.clone(), 14, false, || Some(24)).unwrap();
+        let ticket = order_fixture_ticket(&st, &fresh);
+        let replay = order_fixture_ticket(&st, &fresh);
+        let order = confirm_presented_order(&mut st, &fresh, Some(scope), 14, Some(&reconnect), ticket).unwrap();
+        assert_eq!(order[0], reconnect.slots[1].physical_key);
+        assert!(confirm_presented_order(&mut st, &fresh, Some(scope), 14, Some(&reconnect), replay).is_none());
+        let moved = order_fixture_roster(&mut st, &pads, 8).unwrap();
+        let restored = observe_order_view(&mut st, scope, moved, 15, true, || Some(25)).unwrap();
+        let old_id = Id::unique(("bp-set-row", super::super::CONTROLLER, fresh.row_key(0)));
+        assert_eq!(restored.focus_remap(&fresh, old_id), Some(restored.row_key(1)));
+        assert!(!restored.ready());
+        // Explicit layer retirement (same owner and exact roster) must still reject.
+        let entered = observe_order_view(&mut st, scope, restored.roster.clone(), 16, false, || Some(26)).unwrap();
+        let exit_ticket = order_fixture_ticket(&st, &entered);
+        st.mgr.invalidate_reorder_confirmations(); st.order_view = None;
+        assert!(confirm_presented_order(&mut st, &entered, Some(scope), 16, Some(&entered.roster), exit_ticket).is_none());
+        assert_eq!(st.mgr.preferred_order(), order);
+        assert!(OrderRoster::capture_with(&pads, st.mgr.slots(), |_| None, |_| None).is_none());
+    }
+
+    #[test]
+    fn w52_order_replaced_listed_menu_cannot_refresh_old_option_callback() {
+        use super::super::dropdowns::{ListedChoiceOrigin, ListedDropdown};
+        let pads = [pad("pad-a"), pad("pad-b")];
+        let mut st = order_fixture_state();
+        let roster = order_fixture_roster(&mut st, &pads, 7).unwrap();
+        let scope = order_fixture_scope();
+        let old = observe_order_view(&mut st, scope, roster, 1, true, || Some(31)).unwrap();
+        let old_row = controller_order_row_with(&old, 0, capture_order_options(&st, &old, 0), &old.roster.slots[0]);
+        let Row::Choice { key, label, value, step, .. } = old_row else { panic!("actual order row"); };
+        let origin = ListedChoiceOrigin { section: super::super::CONTROLLER,
+            row: Id::unique(("bp-set-row", super::super::CONTROLLER, key)), title: label,
+            value, options: step.menu.clone().unwrap() };
+        let ctx = Context::default();
+        let mut dropdown = ListedDropdown::default();
+        let mut opening = Some((origin.clone(), step));
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            if let Some((origin, step)) = opening.take() {
+                dropdown.route_row(ui.ctx(), origin, step, true);
+            }
+            assert!(dropdown.is_open());
+        });
+        out.textures_delta.clear();
+        let fresh_roster = order_fixture_roster(&mut st, &pads, 8).unwrap();
+        let new = observe_order_view(&mut st, scope, fresh_roster, 2, true, || Some(32)).unwrap();
+        let Row::Choice { key, label, value, step, .. } = controller_order_row_with(
+            &new, 0, capture_order_options(&st, &new, 0), &new.roster.slots[0]) else { panic!("new row"); };
+        let replacement = ListedChoiceOrigin { section: super::super::CONTROLLER,
+            row: Id::unique(("bp-set-row", super::super::CONTROLLER, key)), title: label,
+            value, options: step.menu.clone().unwrap() };
+        assert_ne!(replacement, origin);
+        let origin_id = origin.row;
+        let mut opening = Some((replacement, step));
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            if let Some((origin, step)) = opening.take() {
+                dropdown.route_row(ui.ctx(), origin, step, false);
+                assert!(dropdown.fresh.as_ref().is_none_or(|(frame, _)| *frame != ui.ctx().cumulative_frame_nr()));
+                // The old menu's actual same-frame callback cannot be refreshed by
+                // the replacement connection. Close using its original opener.
+                assert_eq!(dropdown.close(ui.ctx()), Some((super::super::CONTROLLER, origin_id)));
+            } else {
+                assert!(dropdown.fresh.is_none());
+            }
+        });
+        out.textures_delta.clear();
+        assert!(dropdown.fresh.is_none());
+        assert_eq!(st.mgr.slots(), new.roster.slots);
     }
 
     #[test]
@@ -1923,40 +2233,46 @@ mod tests {
         bt.product_id = 0x0ce6;
         let mut shadow = pad("bt-ds5");
         shadow.backend = "sysfs";
-        assert_eq!(first_reorder_row_key(&[]), None);
-        assert_eq!(first_reorder_row_key(std::slice::from_ref(&bt)), None);
+        let mut st = order_fixture_state();
+        assert!(order_fixture_roster(&mut st, &[], 7).is_none());
+        assert!(order_fixture_roster(&mut st, std::slice::from_ref(&bt), 7).is_none());
         let one_with_shadow = [bt.clone(), shadow.clone()];
-        assert_eq!(first_reorder_row_key(&one_with_shadow), None);
-        assert!(controller_order_row(&reconcile_controller_slots(&one_with_shadow), 0).is_none());
+        assert!(order_fixture_roster(&mut st, &one_with_shadow, 7).is_none());
         let pads = [bt, builtin, shadow];
 
-        let slots = reconcile_controller_slots(&pads);
-        assert_eq!(slots.len(), 2);
-        let first_key = slots[0].physical_key.clone();
-        let second_key = slots[1].physical_key.clone();
-        assert!(reorder_controller_slot(0, 1));
-        let reordered = reconcile_controller_slots(&pads);
-        assert_eq!(reordered[0].physical_key, second_key);
-        assert_eq!(reordered[1].physical_key, first_key);
-        assert_eq!(client::pads::slot_order().first(), Some(&second_key));
+        let roster = order_fixture_roster(&mut st, &pads, 7).unwrap();
+        assert_eq!(roster.slots.len(), 2);
+        let first_key = roster.slots[0].physical_key.clone();
+        let second_key = roster.slots[1].physical_key.clone();
+        let scope = order_fixture_scope();
+        let _ = observe_order_view(&mut st, scope, roster.clone(), 1, true, || Some(11)).unwrap();
+        let view = observe_order_view(&mut st, scope, roster.clone(), 2, false, || Some(12)).unwrap();
+        let ticket = order_fixture_ticket(&st, &view);
+        let order = confirm_presented_order(&mut st, &view, Some(scope), 2, Some(&roster), ticket).unwrap();
+        let reordered = order_fixture_roster(&mut st, &pads, 7).unwrap();
+        assert_eq!(reordered.slots[0].physical_key, second_key);
+        assert_eq!(reordered.slots[1].physical_key, first_key);
+        assert_eq!(order.first(), Some(&second_key));
 
-        // Exercise the live reorder receipt using a real, isolated write error.
+        // Exercise the exact live-order receipt using a real, isolated write error.
         let dir = tempfile::tempdir().unwrap();
         let blocker = dir.path().join("not-a-directory");
         std::fs::write(&blocker, b"unchanged").unwrap();
         let mut actions = Vec::new();
-        persist_controller_order_after_move(true, |order| {
+        persist_controller_order_after_move(Some(order), |order| {
             assert_eq!(order.first(), Some(&second_key));
             std::fs::write(blocker.join("slots.json"), b"fixture")
         }, |a| actions.push(a));
         assert!(matches!(actions.as_slice(), [Action::Toast(message)]
             if message == t!("Settings applied for this session, but failed to save to disk.")));
-        assert_eq!(client::pads::slot_order().first(), Some(&second_key));
+        assert_eq!(st.mgr.preferred_order().first(), Some(&second_key));
         assert_eq!(std::fs::read(blocker).unwrap(), b"unchanged");
-        persist_controller_order_after_move(false, |_| panic!("no move must not write"), |_| panic!("no move must be quiet"));
-        let Row::Choice { key, .. } = controller_order_row(&reordered, 0).expect("two physical pads") else {
+        persist_controller_order_after_move(None, |_| panic!("no move must not write"), |_| panic!("no move must be quiet"));
+        let next = observe_order_view(&mut st, scope, reordered, 3, true, || Some(13)).unwrap();
+        let Row::Choice { key, .. } = controller_order_row_with(&next, 0,
+            capture_order_options(&st, &next, 0), &next.roster.slots[0]) else {
             panic!("reorder uses the live Choice row");
         };
-        assert_eq!(first_reorder_row_key(&pads), Some(key));
+        assert_eq!(next.first_key(), Some(key));
     }
 }

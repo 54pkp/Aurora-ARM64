@@ -836,6 +836,7 @@ pub(super) mod inventory {
 
     pub(in crate::bigpicture::settings) fn enter(bp: &mut BigPicture) {
         if !inventory_root(bp) || bp.settings.gap18_advanced_parent.is_some() { return; }
+        super::super::pad_details::retire_order_view();
         let parent = hub_bookmark(bp);
         bp.settings.gap18_advanced_parent = Some(parent);
         hub_focus(bp, BACK, None);
@@ -844,6 +845,7 @@ pub(super) mod inventory {
     pub(in crate::bigpicture::settings) fn back(bp: &mut BigPicture) -> bool {
         if !inventory_root(bp) { return false; }
         let Some(parent) = bp.settings.gap18_advanced_parent.take() else { return false };
+        super::super::pad_details::retire_order_view();
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         crate::bigpicture::odin::controller_target::diagnostics::finish(bp);
         hub_focus(bp, ADVANCED, Some(parent));
@@ -853,6 +855,7 @@ pub(super) mod inventory {
     // A density/accessibility change must not strand focus on a reference-only ID.
     pub(in crate::bigpicture::settings) fn restore_flat(bp: &mut BigPicture) {
         if inventory_root(bp) && let Some(parent) = bp.settings.gap18_advanced_parent.take() {
+            super::super::pad_details::retire_order_view();
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             crate::bigpicture::odin::controller_target::diagnostics::finish(bp);
             hub_focus(bp, "ctrl-refresh", Some(parent));
