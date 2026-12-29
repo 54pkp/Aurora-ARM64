@@ -225,7 +225,7 @@ impl CapsuleTransfer {
     /// non-active statuses may be painted, but must never register a click.
     pub(crate) fn focus_target(self) -> Option<CapsuleWorker> {
         match self.phase {
-            CapsulePhase::Paused | CapsulePhase::Failed | CapsulePhase::Offline => None,
+            CapsulePhase::Paused | CapsulePhase::Failed | CapsulePhase::Offline | CapsulePhase::Finishing => None,
             _ => Some(self.worker),
         }
     }
@@ -265,6 +265,20 @@ pub(crate) struct NativeTransferResult {
     pub app: model::AppId,
     pub job: u64,
     pub outcome: NativeTransferOutcome,
+}
+
+impl NativeTransferResult {
+    /// A terminal receipt is not itself a retained terminal row. Require
+    /// the current record to agree with the typed actor outcome.
+    pub(crate) fn matches_terminal(self, d: &model::DownloadStatus) -> bool {
+        use model::DownloadPhase as Phase;
+        self.app != 0 && self.job != 0 && d.app_id == self.app && match self.outcome {
+            NativeTransferOutcome::Completed => d.phase == Phase::Done && d.error.is_none(),
+            NativeTransferOutcome::Failed => d.phase == Phase::Failed && d.error.is_some(),
+            NativeTransferOutcome::Cancelled => d.phase == Phase::Failed
+                && d.error.as_deref().is_some_and(cancelled_result),
+        }
+    }
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -446,7 +460,10 @@ impl NativeThroughputHistory {
 struct CapsuleEvidence {
     scope: Option<(model::SteamId, u64)>,
     queue_scope: Option<(model::SteamId, u64)>,
+    // The latest worker receipt fences trailing ticks. Other apps' retained
+    // terminal rows have independent current-session receipts.
     result: Option<NativeTransferResult>,
+    retained_results: std::collections::BTreeMap<model::AppId, NativeTransferResult>,
     announced: Option<CapsuleWorker>,
     sampled: Option<CapsuleWorker>,
     graph: NativeThroughputHistory,
@@ -475,7 +492,10 @@ impl CapsuleEvidence {
     ) {
         let Some((owner, login_epoch)) = self.scope.filter(|(owner, _)| *owner == worker.owner) else { return };
         if !self.ready(worker) { return; }
-        self.result = Some(NativeTransferResult { owner, login_epoch, app: worker.app, job: worker.job, outcome });
+        if owner == 0 || login_epoch == 0 || worker.app == 0 || worker.job == 0 { return; }
+        let result = NativeTransferResult { owner, login_epoch, app: worker.app, job: worker.job, outcome };
+        self.result = Some(result);
+        self.retained_results.insert(worker.app, result);
     }
 
     fn announce(&mut self, worker: Option<CapsuleWorker>) {
@@ -486,10 +506,39 @@ impl CapsuleEvidence {
         self.sampled = None;
         self.graph = NativeThroughputHistory::default();
         // A new worker supersedes the short error indication of a retired one.
-        if worker.is_some() {
+        if let Some(worker) = worker {
             self.failure = None;
             self.result = None;
+            // A newly announced worker supersedes only its own app's result.
+            self.retained_results.remove(&worker.app);
         }
+    }
+
+    fn terminal_still_owned(
+        scope: (model::SteamId, u64), state: &client::State,
+        worker: Option<CapsuleWorker>, result: NativeTransferResult,
+    ) -> bool {
+        (result.owner, result.login_epoch) == scope
+            && scope.0 != 0 && scope.1 != 0
+            && !state.download_queue.contains(&result.app)
+            && !state.download_held(result.app)
+            && !worker.is_some_and(|w| w.app == result.app
+                && (w.owner, w.job) != (result.owner, result.job))
+            && state.downloads.get(&result.app).is_some_and(|d| result.matches_terminal(d))
+    }
+
+    fn prune_results(&mut self, scope: (model::SteamId, u64), state: &client::State, worker: Option<CapsuleWorker>) {
+        if self.scope != Some(scope) { return; }
+        // Permanently revoke, rather than just filtering a frame: a later
+        // Done-looking cache cannot resurrect an invalidated receipt.
+        self.retained_results.retain(|_, result| Self::terminal_still_owned(scope, state, worker, *result));
+    }
+
+    fn retained_result(&self, scope: (model::SteamId, u64), state: &client::State,
+        worker: Option<CapsuleWorker>, app: model::AppId) -> Option<NativeTransferResult> {
+        if self.scope != Some(scope) { return None; }
+        self.retained_results.get(&app).copied()
+            .filter(|r| Self::terminal_still_owned(scope, state, worker, *r))
     }
 
     fn sample(&mut self, d: &model::DownloadStatus) {
@@ -568,6 +617,10 @@ fn capsule_sample(
         (CapsulePhase::Failed, None)
     } else if d.error.is_some() {
         return None;
+    } else if d.phase == Phase::Finishing {
+        // Shared readback gives publication precedence over residual pause
+        // bits and link loss. No rate, amount or action.
+        (CapsulePhase::Finishing, None)
     } else if paused || d.paused {
         (CapsulePhase::Paused, None)
     } else if !online {
@@ -577,7 +630,7 @@ fn capsule_sample(
             Phase::Preparing => (CapsulePhase::Preparing, None),
             // While checking, the planner has not finalized either total.
             Phase::Checking => (CapsulePhase::Checking, None),
-            Phase::Finishing => (CapsulePhase::Finishing, None),
+            Phase::Finishing => unreachable!("finishing handled above"),
             Phase::Downloading => {
                 let net = remaining(d.downloaded, d.download_total);
                 let disk = remaining(d.disk_done, d.disk_total);
@@ -888,6 +941,82 @@ mod capsule_tests {
         cv.set_scope((8, 5));
         assert!(cv.announced.is_none());
     }
+    #[test]
+    fn w52_retained_terminal_receipts_survive_other_app_and_revoke_per_app() {
+        let scope = (7, 3);
+        let mut state = client::State::default();
+        state.phase = client::state::Phase::LoggedIn;
+        state.steam_id = scope.0;
+        state.launch_epoch = scope.1;
+        let mut cv = CapsuleEvidence::default();
+        cv.set_scope(scope);
+        cv.announce(Some(WORKER));
+        cv.sample(&live(WORKER.app, Phase::Finishing));
+        state.downloads.insert(WORKER.app, live(WORKER.app, Phase::Done));
+        cv.observe_result(WORKER, NativeTransferOutcome::Completed);
+        cv.terminal(WORKER.app, false, std::time::Instant::now());
+        cv.prune_results(scope, &state, Some(WORKER));
+        let first = cv.retained_result(scope, &state, None, WORKER.app).unwrap();
+        assert_eq!((first.job, first.outcome), (WORKER.job, NativeTransferOutcome::Completed));
+
+        let b = CapsuleWorker { app: 92, job: 6, ..WORKER };
+        cv.announce(Some(b));
+        cv.sample(&live(b.app, Phase::Downloading));
+        assert_eq!(cv.retained_result(scope, &state, Some(b), WORKER.app), Some(first));
+        state.downloads.insert(b.app, live(b.app, Phase::Done));
+        cv.observe_result(b, NativeTransferOutcome::Completed);
+        cv.terminal(b.app, false, std::time::Instant::now());
+        cv.announce(None);
+        cv.prune_results(scope, &state, None);
+        assert_eq!(cv.retained_result(scope, &state, None, WORKER.app), Some(first));
+        let second = cv.retained_result(scope, &state, None, b.app).unwrap();
+        assert_eq!(second.job, b.job);
+
+        // Even if a stale Done cache survives the requeue, it is revoked.
+        state.download_queue.push(WORKER.app);
+        assert!(cv.retained_result(scope, &state, None, WORKER.app).is_none());
+        cv.prune_results(scope, &state, None);
+        state.download_queue.clear();
+        assert!(cv.retained_result(scope, &state, None, WORKER.app).is_none());
+        assert_eq!(cv.retained_result(scope, &state, None, b.app), Some(second));
+        let next = CapsuleWorker { job: 7, ..b };
+        assert!(cv.retained_result(scope, &state, Some(next), b.app).is_none());
+        cv.announce(Some(next));
+        cv.announce(None);
+        assert!(cv.retained_result(scope, &state, None, b.app).is_none());
+    }
+
+    #[test]
+    fn w52_terminal_proof_retires_on_row_loss_verify_type_and_login() {
+        let scope = (7, 3);
+        let mut state = client::State::default();
+        state.steam_id = scope.0;
+        state.launch_epoch = scope.1;
+        let make = || {
+            let mut cv = CapsuleEvidence::default();
+            cv.set_scope(scope);
+            cv.announce(Some(WORKER));
+            cv.sample(&live(WORKER.app, Phase::Downloading));
+            cv.observe_result(WORKER, NativeTransferOutcome::Completed);
+            cv.terminal(WORKER.app, false, std::time::Instant::now());
+            cv.announce(None);
+            cv
+        };
+        for invalid in [None, Some(Phase::Verifying), Some(Phase::Failed), Some(Phase::Downloading)] {
+            let mut cv = make();
+            state.downloads.clear();
+            if let Some(phase) = invalid { state.downloads.insert(WORKER.app, live(WORKER.app, phase)); }
+            cv.prune_results(scope, &state, None);
+            state.downloads.insert(WORKER.app, live(WORKER.app, Phase::Done));
+            assert!(cv.retained_result(scope, &state, None, WORKER.app).is_none());
+        }
+        let mut cv = make();
+        assert!(cv.retained_result((7, 4), &state, None, WORKER.app).is_none());
+        cv.set_scope((7, 4));
+        assert!(cv.retained_results.is_empty());
+        assert!(cv.retained_result((7, 4), &state, None, WORKER.app).is_none());
+    }
+
     fn live(app: model::AppId, phase: Phase) -> DownloadStatus {
         DownloadStatus { app_id: app, phase, downloaded: 33, download_total: 80, ..Default::default() }
     }
@@ -939,8 +1068,23 @@ mod capsule_tests {
         let check = summary(&d, true, false);
         assert_eq!((check.phase, check.amount), (CapsulePhase::Checking, None));
         d.phase = Phase::Finishing;
-        let finish = summary(&d, true, false);
-        assert_eq!((finish.phase, finish.amount), (CapsulePhase::Finishing, None));
+        for (online, paused, tick_paused) in [(true, false, false), (false, false, false),
+            (true, true, true), (false, true, true), (false, false, true)] {
+            d.paused = tick_paused;
+            d.speed = 900;
+            let finish = summary(&d, online, paused);
+            assert_eq!((finish.phase, finish.amount, finish.focus_target()),
+                (CapsulePhase::Finishing, None, None));
+            assert!(finish.current_network_rate(WORKER.owner, 3, std::time::Instant::now()).is_none());
+            let native_pause = paused.then_some(client::download::TransferPause::Gameplay);
+            let metrics = client::download::transfer_readback(&d, online, native_pause);
+            assert_eq!(metrics.phase, client::download::TransferActivity::Finishing);
+            assert_eq!(metrics.network_bps, 0);
+            let controls = transfer_controls(&d, Some((WORKER.app, WORKER.job)), true);
+            assert!(!controls.can_pause && !controls.can_cancel && !controls.can_resume);
+        }
+        d.paused = false;
+        d.speed = 0;
         d.phase = Phase::Downloading;
         d.download_total = 0;
         d.disk_total = 0;
@@ -1918,6 +2062,7 @@ impl Downloads {
             if *owner == scope.0 {
                 self.capsule.set_scope(scope);
                 self.capsule.announce(worker);
+                self.capsule.prune_results(scope, state, worker);
                 if scope.1 != 0
                     && let Some(w) = worker.filter(|w| self.capsule.ready(*w))
                     && let Some(d) = state.downloads.get(&w.app)
@@ -1930,6 +2075,7 @@ impl Downloads {
             return;
         }
         if matches!(event, Event::DownloadQueue(_)) { self.capsule.queue_scope = Some(scope); }
+        self.capsule.prune_results(scope, state, worker);
         if self.capsule.scope != Some(scope) || self.capsule.announced != worker { return; }
         match event {
             // A connection transition cannot reuse a pre-transition speed or
@@ -1965,6 +2111,9 @@ impl Downloads {
                     };
                     self.capsule.observe_result(w, outcome);
                     self.capsule.terminal(*app_id, outcome == NativeTransferOutcome::Failed, std::time::Instant::now());
+                    // Cancellation can remove the row immediately. Never
+                    // expose a receipt without a retained terminal record.
+                    self.capsule.prune_results(scope, state, worker);
                 }
             }
             _ => {}
@@ -2119,8 +2268,10 @@ impl Downloads {
             let upcoming = if queue_published {
                 native_upcoming(&state.download_queue, native.map(|w| w.app), |id| state.download_held(id))
             } else { Vec::new() };
-            let last_result = self.capsule.result
-                .filter(|r| (r.owner, r.login_epoch) == scope && !upcoming.contains(&r.app));
+            // Keep the frame ABI for native consumers; Settings queries the
+            // per-app projection instead of this one latest receipt.
+            let last_result = self.capsule.result.and_then(|r|
+                self.capsule.retained_result(scope, state, native, r.app));
             Some(NativeQueueFrame { worker, current, upcoming, queue_published,
                 catalog_ready: state.held.catalog_ready, last_result })
         }
@@ -2129,6 +2280,13 @@ impl Downloads {
             let _ = state;
             None
         }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(crate) fn native_queue_terminal_result(&self, state: &client::State, app: model::AppId)
+        -> Option<NativeTransferResult> {
+        let scope = native_queue_scope(state)?;
+        self.capsule.retained_result(scope, state, capsule_worker(state), app)
     }
 
     /// Read-only snapshot for the exact native hero. Rendering cannot add a

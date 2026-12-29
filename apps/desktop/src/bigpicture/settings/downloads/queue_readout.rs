@@ -39,7 +39,7 @@ pub(super) fn read(downloads: &Downloads, state: &client::State, demo: bool) -> 
         let frame = downloads.native_queue_frame(state);
         let held = &state.held;
         let show_bits = downloads.tv_settings().show_bits;
-        read_snapshot(
+        read_snapshot_with_results(
             state,
             super::super::security::personal_scope(state).is_some(),
             frame.as_ref(),
@@ -49,6 +49,7 @@ pub(super) fn read(downloads: &Downloads, state: &client::State, demo: bool) -> 
                 held.paused.as_ref().is_some_and(|(app, _)| *app == id)),
             |bytes| observed_wire_rate(bytes, show_bits, |n| downloads.tv_rate(n)),
             |job| downloads.native_throughput(state, job).and_then(|view| view.rates),
+            |app| downloads.native_queue_terminal_result(state, app),
         )
     }
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
@@ -60,7 +61,7 @@ pub(super) fn read(downloads: &Downloads, state: &client::State, demo: bool) -> 
 
 // Also used by synthetic tests: without the current owner/epoch publication
 // a raw State cache must not reveal held warnings, app rows, or completion.
-#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[cfg(test)]
 fn read_snapshot(
     state: &client::State,
     account_confirmed: bool,
@@ -70,6 +71,22 @@ fn read_snapshot(
     pause: impl FnOnce(AppId) -> PauseHint,
     rate: impl Fn(u64) -> String,
     fresh_rates: impl FnOnce(&crate::builtin::downloads::NativeTransfer) -> Option<(u64, u64)>,
+) -> Vec<Row> {
+    read_snapshot_with_results(state, account_confirmed, frame, warning, held_rows, pause, rate, fresh_rates,
+        |app| frame.and_then(|f| f.last_result).filter(|r| r.app == app))
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn read_snapshot_with_results(
+    state: &client::State,
+    account_confirmed: bool,
+    frame: Option<&crate::builtin::downloads::NativeQueueFrame>,
+    warning: Option<&str>,
+    held_rows: impl FnOnce() -> BTreeMap<AppId, HoldTag>,
+    pause: impl FnOnce(AppId) -> PauseHint,
+    rate: impl Fn(u64) -> String,
+    fresh_rates: impl FnOnce(&crate::builtin::downloads::NativeTransfer) -> Option<(u64, u64)>,
+    receipt: impl Fn(AppId) -> Option<crate::builtin::downloads::NativeTransferResult>,
 ) -> Vec<Row> {
     // A Held event carries an owner, not an authentication generation. Before
     // the new account receipt, it could be mistaken for the old same-owner
@@ -96,9 +113,23 @@ fn read_snapshot(
         sampled_this_job: sampled.is_some(),
         pause: pause(id),
     });
-    let rows = project_with_receipt(state, &held_rows(), worker, mode, &frame.upcoming, |id| {
-        frame.last_result.is_some_and(|r| r.job != 0
-            && (r.owner, r.login_epoch, r.app) == (state.steam_id, state.launch_epoch, id))
+    let held = held_rows();
+    let rows = project_with_terminal(state, &held, worker, mode, &frame.upcoming, |d| {
+        let r = receipt(d.app_id)?;
+        if r.job == 0 || state.steam_id == 0 || state.launch_epoch == 0
+            || (r.owner, r.login_epoch, r.app) != (state.steam_id, state.launch_epoch, d.app_id)
+            || state.download_queue.contains(&r.app) || held.contains_key(&r.app)
+            || frame.worker.is_some_and(|(app, job)| app == r.app && job != r.job)
+            || !r.matches_terminal(d) {
+            return None;
+        }
+        // Render from the admitted typed outcome, not ambiguous raw text.
+        use crate::builtin::downloads::NativeTransferOutcome as Outcome;
+        Some(match r.outcome {
+            Outcome::Completed => t!("Completed"),
+            Outcome::Failed => t!("The last download did not finish."),
+            Outcome::Cancelled => t!("Download canceled."),
+        })
     }, rate, sampled);
     disclose_warning(rows, warning, mode == SnapshotMode::Ready, state.online())
 }
@@ -414,7 +445,7 @@ impl ObservedAmount {
     }
 }
 
-#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[cfg(test)]
 fn terminal_label(d: &DownloadStatus) -> &'static str {
     match (d.phase, d.error.as_deref()) {
         (Phase::Done, None) => t!("Completed"),
@@ -564,10 +595,20 @@ fn project_with_queue(
     project_with_receipt(state, held, worker, mode, queue_order, trusts_terminal, rate, None)
 }
 
-#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[cfg(test)]
 fn project_with_receipt(
     state: &client::State, held: &BTreeMap<AppId, HoldTag>, worker: Option<WorkerView>,
     mode: SnapshotMode, queue_order: &[AppId], trusts_terminal: impl Fn(AppId) -> bool,
+    rate: impl Fn(u64) -> String, sampled: Option<TransferReadback>,
+) -> Vec<Row> {
+    project_with_terminal(state, held, worker, mode, queue_order,
+        |d| trusts_terminal(d.app_id).then(|| terminal_label(d)), rate, sampled)
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn project_with_terminal(
+    state: &client::State, held: &BTreeMap<AppId, HoldTag>, worker: Option<WorkerView>,
+    mode: SnapshotMode, queue_order: &[AppId], terminal: impl Fn(&DownloadStatus) -> Option<&'static str>,
     rate: impl Fn(u64) -> String, sampled: Option<TransferReadback>,
 ) -> Vec<Row> {
     // Held wins the ordinary row's display precedence, not the authority to
@@ -644,17 +685,20 @@ fn project_with_receipt(
         out.push(app_readout(state, id, tag.label()));
     }
     let mut results: Vec<_> = state.downloads.iter()
-        .filter_map(|(&id, d)| (id != 0 && id == d.app_id
-            && matches!(d.phase, Phase::Done | Phase::Failed) && trusts_terminal(id)
-            && visible.insert(id)).then_some(d))
-        .collect();
-    results.sort_unstable_by_key(|d| d.app_id);
+        .filter_map(|(&id, d)| {
+            if id == 0 || id != d.app_id || !matches!(d.phase, Phase::Done | Phase::Failed) {
+                return None;
+            }
+            let label = terminal(d)?;
+            visible.insert(id).then_some((d, label))
+        }).collect();
+    results.sort_unstable_by_key(|(d, _)| d.app_id);
     // A history result is not needed to describe a pending catalog and
     // could look like a new success before current-session readiness.
     if mode == SnapshotMode::Ready {
-        for d in results.into_iter().take(LIMIT) {
+        for (d, label) in results.into_iter().take(LIMIT) {
             // Never echo a provider's raw error, URL, install path, or notes.
-            out.push(app_readout(state, d.app_id, terminal_label(d)));
+            out.push(app_readout(state, d.app_id, label));
         }
     }
     let unresolved = snapshot_conflict || state.downloads.iter().any(|(&id, d)| {
@@ -1505,6 +1549,60 @@ mod tests {
         assert_eq!(rows[0], (t!("Downloads"), t!("Loading…")));
         assert_eq!(rows[1], (t!("Status"), "fixture warning"));
         assert!(rows[2].1.contains("50%") && rows[2].1.contains(t!("Downloads paused while you play")));
+    }
+
+    #[test]
+    fn w52_queue_readout_uses_each_typed_current_owner_terminal_receipt() {
+        use crate::builtin::downloads::{NativeQueueFrame, NativeTransferOutcome as Outcome, NativeTransferResult};
+        let mut state = session();
+        state.launch_epoch = 7;
+        state.link = client::Link::Online;
+        state.downloads.insert(71, DownloadStatus { app_id: 71, phase: Phase::Done, ..Default::default() });
+        state.downloads.insert(72, DownloadStatus { app_id: 72, phase: Phase::Done, ..Default::default() });
+        let receipt = |app, job| NativeTransferResult { owner: 5, login_epoch: 7, app, job, outcome: Outcome::Completed };
+        let mut proofs = BTreeMap::from([(71, receipt(71, 8)), (72, receipt(72, 9))]);
+        let mut frame = NativeQueueFrame { worker: None, current: None, upcoming: vec![],
+            queue_published: true, catalog_ready: true, last_result: Some(proofs[&72]) };
+        let render = |state: &client::State, frame: &NativeQueueFrame, proofs: &BTreeMap<AppId, NativeTransferResult>, held| {
+            read_snapshot_with_results(state, true, Some(frame), None, || held,
+                |_| PauseHint::None, |_| panic!("terminal rate"), |_| panic!("terminal worker"),
+                |id| proofs.get(&id).copied())
+        };
+        let rows = render(&state, &frame, &proofs, BTreeMap::new());
+        assert_eq!(read(&rows), vec![(t!("Downloads"), t!("Read-only")), ("#71", t!("Completed")), ("#72", t!("Completed"))]);
+        let rows = render(&state, &frame, &proofs, BTreeMap::from([(71, HoldTag::Generic)]));
+        assert!(read(&rows).contains(&("#71", t!("On hold"))));
+        assert!(!read(&rows).contains(&("#71", t!("Completed"))));
+        frame.worker = Some((72, 10));
+        let rows = render(&state, &frame, &proofs, BTreeMap::new());
+        assert!(read(&rows).contains(&("#71", t!("Completed"))));
+        assert!(!read(&rows).contains(&("#72", t!("Completed"))));
+        frame.worker = None;
+
+        // A typed failure is not a cancellation merely because its provider
+        // string resembles one; a mismatched Done/Failed proof is unknown.
+        state.downloads.get_mut(&72).unwrap().phase = Phase::Failed;
+        state.downloads.get_mut(&72).unwrap().error = Some("cancelled".into());
+        let rows = render(&state, &frame, &proofs, BTreeMap::new());
+        assert_eq!(read(&rows), vec![(t!("Downloads"), t!("Unknown")), ("#71", t!("Completed"))]);
+        proofs.get_mut(&72).unwrap().outcome = Outcome::Failed;
+        let rows = render(&state, &frame, &proofs, BTreeMap::new());
+        assert!(read(&rows).contains(&("#72", t!("The last download did not finish."))));
+
+        frame.upcoming = vec![71];
+        state.download_queue.push(71);
+        let rows = render(&state, &frame, &proofs, BTreeMap::new());
+        assert!(read(&rows).contains(&("#71", t!("Queued"))));
+        assert!(!read(&rows).contains(&("#71", t!("Completed"))));
+        state.download_queue.clear();
+        frame.upcoming.clear();
+        proofs.remove(&71); // actual owner memory retired on requeue
+        let rows = render(&state, &frame, &proofs, BTreeMap::new());
+        assert!(!read(&rows).iter().any(|(app, _)| *app == "#71"));
+
+        state.launch_epoch = 8;
+        let rows = render(&state, &frame, &proofs, BTreeMap::new());
+        assert_eq!(read(&rows), vec![(t!("Downloads"), t!("Unknown"))]);
     }
 
     #[test]
