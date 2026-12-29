@@ -235,17 +235,26 @@ struct MembershipHit {
     primary_click: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum GroupReturn {
     Group(u64),
+    Around(u64, Vec<u64>),
     Create,
 }
 
 impl GroupReturn {
+    fn from_observed_shelf(key: u64, shelf: Option<&Shelf>) -> Self {
+        let order: Vec<_> = shelf.map(|s|
+            (0..s.groups().len()).map(|i| s.id(i)).collect()).unwrap_or_default();
+        if order.len() > 1 && order.contains(&key) { Self::Around(key, order) }
+        else { Self::Group(key) }
+    }
+
     fn resolve(self, keys: impl IntoIterator<Item = u64>) -> Option<u64> {
         match self {
-            Self::Group(key) if keys.into_iter().any(|id| id == key) => Some(key),
-            _ => None,
+            Self::Group(key) => keys.into_iter().any(|id| id == key).then_some(key),
+            Self::Around(key, prior) => crate::bigpicture::screens::library_search::Gap16Facets::retained_neighbor(&prior, key, keys),
+            Self::Create => None,
         }
     }
 }
@@ -303,7 +312,7 @@ impl Local {
     }
 
     // Outer Some means the return was consumed. Inner None falls back to
-    // the create tile if the exact group disappeared (never by list index).
+    // the create tile if no observed prior identity survives (never by index).
     fn take_group_return(
         &mut self,
         ready: bool,
@@ -324,10 +333,16 @@ impl Local {
     pub(super) fn cancel(&mut self) -> bool {
         if !self.editing() { return false; }
         let mode = self.mode;
+        // The editor freezes its shelf while open. Capture the actual old
+        // order before discard triggers a fresh read; never infer from a new
+        // slot or create a positive action while restoring focus.
+        let target = match mode {
+            Mode::Options(id) | Mode::Rename(id) | Mode::Rules(id) | Mode::Delete(id) =>
+                Some(GroupReturn::from_observed_shelf(id, self.shelf.as_ref())),
+            _ => None,
+        };
         self.discard_editor();
-        if let Mode::Options(id) | Mode::Rename(id) | Mode::Rules(id) | Mode::Delete(id) = mode {
-            self.reveal_group = Some(GroupReturn::Group(id));
-        }
+        self.reveal_group = target;
         true
     }
 
@@ -4154,6 +4169,30 @@ mod tests {
         assert!(local.bind_edit_visit(MembershipVisit { login: 4, ..visit }));
         assert_eq!(local.mode, Mode::Browse);
         assert!(local.draft.is_empty() && local.reveal_group.is_none());
+    }
+
+    #[test]
+    fn w52_collection_cancel_restores_only_observed_neighbor_after_removed_group() {
+        let shelf: Shelf = serde_json::from_str(
+            r#"{"owner":41,"ids":[11,73,14,82],"groups":[{"name":"Ａ冒険","games":[]},{"name":"消失组","games":[]},{"name":"周末收藏","games":[]},{"name":"Long title","games":[]}]}"#,
+        ).unwrap();
+        let visit = MembershipVisit { owner: 41, login: 2, app: 7, visit: 3 };
+        for mode in [Mode::Rules(73), Mode::Options(73), Mode::Rename(73), Mode::Delete(73)] {
+            let mut local = Local { owner: 41, mode, shelf: Some(shelf.clone()), ..Default::default() };
+            assert!(!local.bind_edit_visit(visit));
+            assert!(local.cancel());
+            assert_eq!(local.take_group_return(false, [82, 14, 91, 11]), None);
+            assert_eq!(local.take_group_return(true, [82, 14, 91, 11]), Some(Some(14)));
+            assert_eq!(local.take_group_return(true, [14, 11]), None);
+        }
+        let mut local = Local { owner: 41, mode: Mode::Rules(73), shelf: Some(shelf), ..Default::default() };
+        assert!(local.cancel());
+        assert_eq!(local.take_group_return(true, [92, 93]), Some(None)); // all new keys
+        let old: Vec<_> = (1..=1000).collect();
+        assert_eq!(crate::bigpicture::screens::library_search::Gap16Facets::retained_neighbor(&old, 500, [1001, 503, 499]), Some(499));
+        assert_eq!(crate::bigpicture::screens::library_search::Gap16Facets::retained_neighbor(&old, 500, [499, 501, 1001]), Some(501));
+        assert_eq!(crate::bigpicture::screens::library_search::Gap16Facets::retained_neighbor(&old, 500, [501, 500]), Some(500));
+        assert_eq!(crate::bigpicture::screens::library_search::Gap16Facets::retained_neighbor(&old, 500, []), None);
     }
 
     #[test]
