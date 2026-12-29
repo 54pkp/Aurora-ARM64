@@ -1,7 +1,7 @@
 //! Setting choices, sliders and picker focus, painting and input.
 
 use super::*;
-use crate::bigpicture::steam_skin::SpPalette;
+use crate::bigpicture::steam_skin::{SpPalette, SpTypography};
 
 #[cfg(test)]
 pub(super) use crate::bigpicture::steam_skin_switch::ACTIVE_SKIN_CTX_KEY;
@@ -1418,6 +1418,43 @@ fn w50_system_language_picker_reveals_the_checked_long_name_and_back_keeps_the_r
 }
 
 #[test]
+fn w51_audio_route_selector_uses_real_width_with_separate_caret_and_focus_readout() {
+    let ctx=egui::Context::default();
+    ui::install_fonts(&ctx);
+    let screen=Rect::from_min_size(Pos2::ZERO,vec2(960.0,540.0));
+    for s in [1.0,1.25,1.5] {
+        let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+            assert!(audio_route_selector_key(AUDIO,"audio-output-device"));
+            assert!(audio_route_selector_key(AUDIO,"audio-input-source"));
+            assert!(!audio_route_selector_key(DISPLAY,"audio-output-device"));
+            let font=w::font(16.0*s);
+            let full="Default (Built-in Audio Speaker playback)";
+            let compact="Default (Speaker playback)";
+            let measure=paint::text_width(ui.painter(),compact,font.clone());
+            let bounds=Rect::from_min_size(pos2(20.0,20.0),vec2(measure+2.0*s,40.0*s));
+            let g=audio_route_face_galley(ui.painter(),bounds,compact,None,font.clone(),Color32::WHITE);
+            assert!(!g.elided && g.job.text==compact && g.size().x<=bounds.width()+0.01);
+            let wide=Rect::from_min_size(bounds.min,vec2(
+                paint::text_width(ui.painter(),full,font.clone())+2.0*s,40.0*s));
+            let focused=audio_route_face_galley(ui.painter(),wide,compact,Some(full),font.clone(),Color32::WHITE);
+            assert!(!focused.elided && focused.job.text==full);
+            let two_line="Front speakers";
+            let needed=["Front","speakers"].iter().map(|part|
+                paint::text_width(ui.painter(),part,font.clone())).fold(0.0f32,f32::max);
+            let wrapped=Rect::from_min_size(bounds.min,vec2(needed+2.0*s,40.0*s));
+            let two=audio_route_face_galley(ui.painter(),wrapped,two_line,None,font.clone(),Color32::WHITE);
+            assert!(!two.elided && two.rows.len()==2 && two.size().y<=wrapped.height()+0.01);
+            let narrow=Rect::from_min_size(bounds.min,vec2(88.0*s,40.0*s));
+            let limited=audio_route_face_galley(ui.painter(),narrow,compact,Some(full),font,Color32::WHITE);
+            assert!(limited.size().y<=narrow.height()+0.01 && limited.rows.len()<=2);
+            let cols=settings_dropdown_columns(540.0,s,250.0);
+            assert!(cols.label_right<cols.selector_left && cols.selector_right<=540.0);
+        });
+        out.textures_delta.clear();
+    }
+}
+
+#[test]
 fn w29_storage_and_bandwidth_selectors_reserve_text_and_caret_at_compact_widths() {
     for (width, scale) in [(720.0, 1.0), (1080.0, 1.5)] {
         for key in ["storage-default-drive", "dl-speed", "dl-region"] {
@@ -1565,7 +1602,40 @@ pub(super) fn paint_settings_keyboard_theme_swatch(
     key(0.765, 0.67, 0.895, 0.85, colors.key_accent);
 }
 
+fn audio_route_selector_key(section: usize, key: &str) -> bool {
+    section == AUDIO && matches!(key, "audio-output-device" | "audio-input-source")
+}
+
+/// The actual selector's ink bounds already reserve a separate caret. An
+/// audio description may use a measured second line when needed; prefer the
+/// full reviewed option on focus only if it fits the actual face. Otherwise
+/// retain the producer's compact distinct label and the expanded menu.
+fn audio_route_face_galley(p: &Painter, bounds: Rect, value: &str, full: Option<&str>,
+    font: egui::FontId, ink: Color32) -> std::sync::Arc<egui::Galley>
+{
+    let measure = |text: &str, rows| layout_wrapped(p,text,font.clone(),ink,bounds.width(),rows);
+    let fits = |g: &egui::Galley| !g.elided && g.size().x <= bounds.width()+0.01
+        && g.size().y <= bounds.height()+0.01;
+    if let Some(full) = full {
+        for rows in [1,2] {
+            let candidate=measure(full,rows);
+            if fits(&candidate) { return candidate; }
+        }
+    }
+    for rows in [1,2] {
+        let candidate=measure(value,rows);
+        if fits(&candidate) { return candidate; }
+    }
+    measure(value,1)
+}
+
 pub(super) fn paint_settings_dropdown_box(p: &egui::Painter, rect: Rect, value: &str, focused: bool, s: f32) {
+    paint_settings_dropdown_box_impl(p,rect,value,focused,s,false,None);
+}
+
+fn paint_settings_dropdown_box_impl(p: &egui::Painter, rect: Rect, value: &str,
+    focused: bool, s: f32, audio_route: bool, full: Option<&str>)
+{
     if !rect.is_positive() {
         return;
     }
@@ -1588,10 +1658,14 @@ pub(super) fn paint_settings_dropdown_box(p: &egui::Painter, rect: Rect, value: 
     let left = rect.left() + inset;
     if right > left {
         let bounds = Rect::from_min_max(pos2(left, rect.top()), pos2(right, rect.bottom()));
-        paint::line(
-            &p.with_clip_rect(bounds), pos2(left, rect.center().y), Align2::LEFT_CENTER,
-            value, w::font(16.0 * s), ink, bounds.width(),
-        );
+        let text_p = p.with_clip_rect(bounds);
+        if audio_route {
+            let galley = audio_route_face_galley(&text_p,bounds,value,full,w::font(16.0*s),ink);
+            text_p.galley(pos2(left,rect.center().y-galley.size().y*0.5),galley,ink);
+        } else {
+            paint::line(&text_p, pos2(left, rect.center().y), Align2::LEFT_CENTER,
+                value, w::font(16.0 * s), ink, bounds.width());
+        }
     }
     if half > 0.0 {
         p.add(egui::Shape::convex_polygon(glyph.to_vec(), ink, egui::Stroke::NONE));
@@ -2576,7 +2650,12 @@ pub(super) fn draw_choice(
         && matches!(key.as_str(), "disp-night-from" | "disp-night-to");
     let unavailable_mode = section==DISPLAY && (matches!(key.as_str(),"disp-resolution" | "disp-dock-mode" | "disp-refresh-rate")
         || key.starts_with("disp-rotation-")) && at_start && at_end && step.menu.is_none();
-    let note = note;
+    let audio_route = steam_launcher && listed_row && audio_route_selector_key(section,&key);
+    // Only an exact current option supplies a full name. This is paint
+    // presentation; the origin/key/options passed to dispatch stay unchanged.
+    let audio_full = (audio_route && note.is_empty()).then(||
+        step.menu.as_ref().and_then(|menu| menu.selected
+            .and_then(|index|menu.entries.get(index))).map(|(_,label)|label.clone())).flatten();
     let dropdown = position_row || theme_row || listed_row || unavailable_mode;
     let launcher_theme_row = theme_row && steam_launcher;
     let compact_refresh = settings_compact_display_refresh(
@@ -2622,8 +2701,18 @@ pub(super) fn draw_choice(
         let controls_w = 10.0 * s + 18.0 * s + val_w + 18.0 * s + 18.0 * s + slider_reserve;
         (width - 48.0 * s - controls_w).max(100.0 * s)
     };
+    // The ordinary healthy row has no duplicate subtitle. Very long names
+    // beyond the existing expanded popup's measured ink capacity get a
+    // controller-focus-only full readout in the separate left text column.
+    let audio_focus_full = predicted_focus && audio_full.as_ref().is_some_and(|full| {
+        let screen=child.ctx().content_rect();
+        let popup_width=(420.0*s).min(screen.width()*0.90)-72.0*s;
+        paint::text_width(q,full,w::font_medium(SpTypography::FIELD_LABEL*s)) > popup_width.max(1.0)
+    });
+    let note = if audio_focus_full {audio_full.as_deref().unwrap_or(&note).to_owned()} else {note};
+    let note_rows = if audio_focus_full {usize::MAX} else {3};
     let mut label_g = layout_wrapped(q, &label, field_label_font.clone(), label_col, room, 2);
-    let mut note_g = (!note.is_empty()).then(|| layout_wrapped(q, &note, field_note_font.clone(), note_col, room, 3));
+    let mut note_g = (!note.is_empty()).then(|| layout_wrapped(q, &note, field_note_font.clone(), note_col, room, note_rows));
     let note_height = note_g.as_ref().map(|g| g.size().y);
     let mut h = field_height(label_g.size().y, note_height.unwrap_or(0.0), note_height.is_some());
     if gap2_system && key == "sys-launcher-clock-zone" {
@@ -2648,7 +2737,7 @@ pub(super) fn draw_choice(
         faint_col = fc;
         val_g = layout_wrapped(q, &value, val_font, value_ink(val_col), val_max, 1);
         label_g = layout_wrapped(q, &label, field_label_font.clone(), label_col, room, 2);
-        note_g = (!note.is_empty()).then(|| layout_wrapped(q, &note, field_note_font.clone(), note_col, room, 3));
+        note_g = (!note.is_empty()).then(|| layout_wrapped(q, &note, field_note_font.clone(), note_col, room, note_rows));
     }
     let pad = if steam_skin {
         steam_skin_settings::settings_field_inset(shown.width(), s)
@@ -2669,6 +2758,9 @@ pub(super) fn draw_choice(
             let mut faded = q.clone();
             faded.multiply_opacity(0.45);
             paint_settings_dropdown_box(&faded, selector, &value, false, layout.paint_scale);
+        } else if audio_route {
+            paint_settings_dropdown_box_impl(q,selector,&value,hit.focused,layout.paint_scale,true,
+                hit.focused.then_some(audio_full.as_deref()).flatten());
         } else {
             paint_settings_dropdown_box(q, selector, &value, hit.focused, layout.paint_scale);
         }
