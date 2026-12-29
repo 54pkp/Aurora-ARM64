@@ -62,6 +62,8 @@ struct Confirmation {
     desired: u8,
     opened: u64,
     last: u64,
+    // The first later neutral presentation is not itself a confirmation.
+    neutral_frame: Option<u64>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -92,7 +94,12 @@ impl Gate {
         self.confirmation = self.confirmation.filter(|c| body && !escape
             && c.visit == visit && c.before == view
             && frame >= c.last && frame <= c.last.saturating_add(1));
-        if let Some(c) = self.confirmation.as_mut() { c.last = frame; }
+        if let Some(c) = self.confirmation.as_mut() {
+            c.last = frame;
+            if frame > c.opened && !down && !edge && c.neutral_frame.is_none() {
+                c.neutral_frame = Some(frame);
+            }
+        }
         Some(shown)
     }
 
@@ -109,7 +116,7 @@ impl Gate {
             || shown.view.pending.is_some()
         { return false; }
         self.confirmation = Some(Confirmation { visit: shown.visit, before: shown.view, desired,
-            opened: shown.frame, last: shown.frame });
+            opened: shown.frame, last: shown.frame, neutral_frame: None });
         true
     }
 
@@ -117,6 +124,7 @@ impl Gate {
         if self.confirmation != Some(expected) || expected.visit != shown.visit
             || expected.before != shown.view || shown.frame <= expected.opened
             || expected.last != shown.frame
+            || !expected.neutral_frame.is_some_and(|neutral| shown.frame > neutral)
         { return None; }
         self.confirmation = None;
         Some(expected.desired)
@@ -134,6 +142,8 @@ fn row_id(key: &str) -> Id {
 fn admitted(bp: &BigPicture, f: &Frame, ctx: &egui::Context, shown: Shown, key: &str) -> bool {
     Visit::capture(bp, f, ctx) == Some(shown.visit) && ctx.cumulative_frame_nr() == shown.frame
         && !settings_dropdown_open(bp) && !ctx.will_discard() && ctx.current_pass_index() == 0
+        && (key == KEY || !settings_dropdown_closed_this_frame(bp, ctx))
+        && !crate::bigpicture::input::menu_chords::modal_fenced(ctx)
         && bp.w21_settings_body_confirm_scope() && bp.focus.current == Some(row_id(key))
 }
 
@@ -175,7 +185,9 @@ pub(super) fn append_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Contex
     let view = f.app.network_privacy_view();
     let frame = ctx.cumulative_frame_nr();
     let id = gate_key(ctx);
-    let body = bp.w21_settings_body_confirm_scope() && !settings_dropdown_open(bp);
+    let body = bp.w21_settings_body_confirm_scope() && !settings_dropdown_open(bp)
+        && !settings_dropdown_closed_this_frame(bp, ctx)
+        && !crate::bigpicture::input::menu_chords::modal_fenced(ctx);
     let (down, edge, escape) = ctx.input(|i| (i.pointer.primary_down(),
         i.pointer.primary_pressed() || i.pointer.primary_released(), i.key_pressed(egui::Key::Escape)));
     let mut gate = ctx.data(|d| d.get_temp::<Gate>(id)).unwrap_or_default();
@@ -201,6 +213,9 @@ pub(super) fn append_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Contex
     if view.pending.is_some() { ctx.request_repaint_after(std::time::Duration::from_millis(250)); }
 
     if let Some(expected) = confirmation {
+        if !expected.neutral_frame.is_some_and(|neutral| frame > neutral) && !down {
+            ctx.request_repaint();
+        }
         // Distinct retained frame and a second visible explicit action. The
         // first dropdown selection cannot publish a broader policy.
         rows.push(Row::Info {
@@ -283,17 +298,33 @@ mod tests {
         assert!(gate.stage(shown, 3));
         let expected = gate.confirmation.unwrap();
         assert_eq!(gate.take_confirmed(shown, expected), None);
-        let next = gate.present(Some(v), 3, view, false, false, true, false).unwrap();
+        // The privacy choice may have been made by touch; its held/release
+        // gesture must not become a click on the just-inserted Confirm row.
+        let held = gate.present(Some(v), 3, view, true, false, true, false).unwrap();
+        let expected = gate.confirmation.unwrap();
+        assert_eq!(gate.take_confirmed(held, expected), None);
+        let released = gate.present(Some(v), 4, view, false, true, true, false).unwrap();
+        assert_eq!(gate.take_confirmed(released, gate.confirmation.unwrap()), None);
+        let neutral = gate.present(Some(v), 5, view, false, false, true, false).unwrap();
+        assert_eq!(gate.take_confirmed(neutral, gate.confirmation.unwrap()), None);
+        let next = gate.present(Some(v), 6, view, false, false, true, false).unwrap();
         let expected = gate.confirmation.unwrap();
         assert!(gate.accept(next, view, true));
         assert_eq!(gate.take_confirmed(next, expected), Some(3));
 
-        let shown = gate.present(Some(v), 4, view, false, false, true, false).unwrap();
+        let shown = gate.present(Some(v), 7, view, false, false, true, false).unwrap();
         assert!(gate.stage(shown, 2));
-        gate.present(Some(visit(7,9)), 5, view, false, false, true, false);
+        gate.present(Some(visit(7,9)), 8, view, false, false, true, false);
         assert!(gate.confirmation.is_none());
-        gate.present(None, 6, view, true, true, false, false);
-        let blocked = gate.present(Some(v), 7, view, false, true, true, false).unwrap();
+        let returned = gate.present(Some(v), 9, view, false, false, true, false).unwrap();
+        assert!(!gate.accept(returned, view, true));
+        let shown = gate.present(Some(v), 10, view, false, false, true, false).unwrap();
+        assert!(gate.accept(shown, view, true));
+        assert!(gate.stage(shown, 2));
+        gate.present(Some(v), 11, view, false, false, false, false); // covered/closed editor
+        assert!(gate.confirmation.is_none());
+        gate.present(None, 12, view, true, true, false, false);
+        let blocked = gate.present(Some(v), 13, view, false, true, true, false).unwrap();
         assert!(!gate.accept(blocked, view, true));
     }
 }
