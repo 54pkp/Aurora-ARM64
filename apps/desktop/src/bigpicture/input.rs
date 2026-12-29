@@ -566,25 +566,43 @@ pub(super) fn primary_projection(events: &[egui::Event], held_before: bool) -> P
     let mut bad = false;
     let mut lost = false;
     let mut native_end = false;
+    let mut gone_awaiting_up = false;
+    let mut native_contact = None;
+    let mut native_start = false;
     let mut cancelled_touch = false;
     for event in events {
         match *event {
             Event::PointerButton { button: PointerButton::Primary, pressed, .. } => {
+                // A single down/up is one tap; a second down, another up,
+                // or old up followed by new down is ambiguous within one
+                // owner/frame. Never let the last edge retarget that batch.
+                bad |= if pressed { out.down_edge || out.up_edge || gone_awaiting_up }
+                    else { out.up_edge };
                 out.last = Some(pressed);
                 out.down_edge |= pressed;
                 out.up_edge |= !pressed;
                 out.held_after = pressed;
                 if pressed { native_end = false; }
+                else { gone_awaiting_up = false; }
             }
-            Event::Touch { phase: TouchPhase::Cancel, .. } => {
-                cancelled_touch = true;
-                bad = true;
+            Event::Touch { device_id, id, phase, .. } => {
+                let contact = (device_id, id);
+                // Native multi-touch has no unambiguous one-pointer owner.
+                bad |= native_contact.is_some_and(|old| old != contact);
+                native_contact = Some(contact);
+                match phase {
+                    TouchPhase::Cancel => { cancelled_touch = true; bad = true; }
+                    TouchPhase::Start => { native_start = true; native_end = false; }
+                    TouchPhase::End => native_end = true,
+                    TouchPhase::Move => {}
+                }
             }
-            Event::Touch { phase: TouchPhase::Start, .. } => native_end = false,
-            Event::Touch { phase: TouchPhase::End, .. } => native_end = true,
-            // A normal projected release followed by PointerGone is not a
-            // cancellation. Neither is hover departure without a contact.
-            Event::PointerGone if out.held_after && !native_end => bad = true,
+            // A known native End can precede Gone and its projected up, but
+            // only that terminal up in the same batch proves a normal drain.
+            Event::PointerGone if out.held_after => {
+                if native_end { gone_awaiting_up = true; }
+                else { bad = true; }
+            }
             Event::WindowFocused(false) => lost = true,
             // Old compositor momentum before a new down is not that tap.
             // Momentum during an already held projection retires the contact.
@@ -594,6 +612,9 @@ pub(super) fn primary_projection(events: &[egui::Event], held_before: bool) -> P
             _ => {}
         }
     }
+    // A new native finger while the old projection is held, without a
+    // corresponding fresh primary down, is not the old contact's start.
+    bad |= gone_awaiting_up || (native_start && held_before && !out.down_edge);
     if bad || (lost && (held_before || out.down_edge || out.up_edge)) {
         out.retired = Some(out.last.unwrap_or(held_before || cancelled_touch));
     }
@@ -1334,6 +1355,10 @@ struct HeldDirections {
     // guide_chorded distinction: a pending hold has not fired an action.
     guide_b_touched: bool,
     guide_ls_dir: i8,
+    // The current Guide hold may claim brightness across stick neutral.
+    // Its release retires only the displaced analog stick until true neutral.
+    guide_ls_owned: bool,
+    guide_ls_release_fence: bool,
     next_guide_ls: Option<Instant>,
 }
 
@@ -1688,7 +1713,20 @@ impl HeldDirections {
             sample.lx > if self.stick[3] || self.suppressed_dirs[3] { off } else { on },
         ];
         // Guide + Left Stick vertical adjusts brightness without moving UI focus.
-        if self.guide_down {
+        // A held analog tail after Guide lifts is still the old brightness
+        // gesture, not a new navigation edge. D-pad remains independent.
+        let stick_neutral = sample.lx.abs() <= off && sample.ly.abs() <= off;
+        if !self.guide_down && self.guide_ls_owned {
+            self.guide_ls_owned = false;
+            self.guide_ls_release_fence = true;
+        }
+        if self.guide_ls_release_fence && stick_neutral {
+            self.guide_ls_release_fence = false;
+        }
+        if self.guide_ls_release_fence {
+            raw_stick = [false; 4];
+        }
+        if self.guide_down && !self.guide_ls_release_fence {
             let ls_dir = if sample.ly > if self.guide_ls_dir == 1 { off } else { on } {
                 1
             } else if -sample.ly > if self.guide_ls_dir == -1 { off } else { on } {
@@ -1696,36 +1734,29 @@ impl HeldDirections {
             } else {
                 0
             };
-            if ls_dir != 0 {
+            if ls_dir != 0 || self.guide_ls_owned {
                 raw_stick = [false; 4];
             }
-            if ls_dir != 0 && (!self.guide_chorded || self.guide_ls_dir != 0) {
+            if ls_dir != 0 && (!self.guide_chorded || self.guide_ls_owned) {
                 self.guide_chorded = true;
+                self.guide_ls_owned = true;
                 self.guide_sheet_deadline = None;
                 self.guide_sheet_shown = false;
                 if self.guide_ls_dir != ls_dir {
-                    self.guide_ls_dir = ls_dir;
-                    self.next_guide_ls = None;
                     let now_ms = self.chord_now_ms(Instant::now());
+                    self.release_guide_ls(now_ms);
+                    self.guide_ls_dir = ls_dir;
                     let btn = if ls_dir > 0 { GamepadButton::DpadUp } else { GamepadButton::DpadDown };
                     let _ = self.chords.on_button(btn, true, now_ms);
                     out.push(Press::BrightnessStep(ls_dir));
                 }
             } else if self.guide_ls_dir != 0 {
-                let prev = self.guide_ls_dir;
-                self.guide_ls_dir = 0;
-                self.next_guide_ls = None;
                 let now_ms = self.chord_now_ms(Instant::now());
-                let btn = if prev > 0 { GamepadButton::DpadUp } else { GamepadButton::DpadDown };
-                let _ = self.chords.on_button(btn, false, now_ms);
+                self.release_guide_ls(now_ms);
             }
         } else if self.guide_ls_dir != 0 {
-            let prev = self.guide_ls_dir;
-            self.guide_ls_dir = 0;
-            self.next_guide_ls = None;
             let now_ms = self.chord_now_ms(Instant::now());
-            let btn = if prev > 0 { GamepadButton::DpadUp } else { GamepadButton::DpadDown };
-            let _ = self.chords.on_button(btn, false, now_ms);
+            self.release_guide_ls(now_ms);
         }
 
         if self.guide_chorded {
@@ -1799,6 +1830,15 @@ impl HeldDirections {
         u64::try_from(now.saturating_duration_since(origin).as_millis()).unwrap_or(u64::MAX)
     }
 
+    fn release_guide_ls(&mut self, now_ms: u64) {
+        let prev = std::mem::take(&mut self.guide_ls_dir);
+        self.next_guide_ls = None;
+        if prev != 0 {
+            let btn = if prev > 0 { GamepadButton::DpadUp } else { GamepadButton::DpadDown };
+            let _ = self.chords.on_button(btn, false, now_ms);
+        }
+    }
+
     fn update_button(&mut self, bit: u16, buttons: u16, misc: bool, swap: bool) -> Option<Press> {
         let pressed = buttons & bit != 0;
         let now = Instant::now();
@@ -1827,8 +1867,8 @@ impl HeldDirections {
             self.guide_b_deadline = None;
             self.guide_b_bit = None;
             self.guide_b_touched = false;
-            self.guide_ls_dir = 0;
-            self.next_guide_ls = None;
+            self.guide_ls_release_fence |= std::mem::take(&mut self.guide_ls_owned);
+            self.release_guide_ls(now_ms);
             return emit_guide.then_some(Press::Guide);
         }
         if !self.guide_down && (self.quick_latched || misc) && bit & quick_partner_mask(swap) != 0 {
@@ -2498,8 +2538,9 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
                             state.next_scroll = None;
                             state.guide_b_deadline = None;
                             state.guide_b_bit = None;
-                            state.guide_ls_dir = 0;
-                            state.next_guide_ls = None;
+                            state.guide_ls_release_fence |= std::mem::take(&mut state.guide_ls_owned);
+                            let now_ms = state.chord_now_ms(Instant::now());
+                            state.release_guide_ls(now_ms);
                             state.guide_sheet_deadline = None;
                             state.guide_sheet_shown = false;
                         }
@@ -2980,6 +3021,38 @@ mod tests {
         let end = Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(2),
             phase: TouchPhase::End, pos: pos2(40.0, 40.0), force: None };
         assert_eq!(primary_projection(&[end, Event::PointerGone, edge(false)], true).retired, None);
+    }
+
+    #[test]
+    fn w52_primary_projection_retires_multifinger_replacement_and_unpaired_gone() {
+        use egui::{Event, Modifiers, PointerButton, TouchPhase, pos2};
+        let p = pos2(40.0, 40.0);
+        let edge = |pressed| Event::PointerButton {
+            pos: p, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+        };
+        let touch = |device, id, phase| Event::Touch {
+            device_id: egui::TouchDeviceId(device), id: egui::TouchId(id),
+            phase, pos: p, force: None,
+        };
+        // A secondary native Start has not acquired a projected primary down.
+        assert_eq!(primary_projection(&[touch(1, 2, TouchPhase::Start)], true).retired, Some(true));
+        // A native End is not terminal proof if Gone arrives without its up.
+        assert_eq!(primary_projection(&[touch(1, 1, TouchPhase::End), Event::PointerGone], true).retired, Some(true));
+        // Even if one finger ends normally, another finger/device sharing the
+        // batch cannot donate or replace the old focus owner's release.
+        for events in [
+            vec![touch(1, 1, TouchPhase::End), touch(1, 2, TouchPhase::Start), edge(false)],
+            vec![edge(false), touch(1, 2, TouchPhase::Cancel), touch(1, 1, TouchPhase::End)],
+            vec![touch(1, 1, TouchPhase::End), touch(2, 1, TouchPhase::End), edge(false)],
+        ] {
+            assert_eq!(primary_projection(&events, true).retired, Some(false));
+        }
+        assert_eq!(primary_projection(&[edge(false), edge(true)], true).retired, Some(true));
+        assert_eq!(primary_projection(&[edge(true), edge(true), edge(false)], false).retired, Some(false));
+        assert_eq!(primary_projection(&[
+            edge(true), touch(1, 1, TouchPhase::Start), touch(1, 1, TouchPhase::End),
+            Event::PointerGone, edge(false),
+        ], false).retired, None);
     }
 
     #[test]
@@ -4388,6 +4461,35 @@ mod tests {
         assert_eq!(out, [Press::BrightnessStep(1)]);
         assert!(!held.stick.contains(&true));
 
+        // Same Guide hold, neutral then another push, reversal without neutral,
+        // and Guide released before the stick. The old stick is not navigation,
+        // but an independent D-pad edge is still usable in that very sample.
+        out.clear();
+        let now = Instant::now();
+        let first = Duration::from_millis(380);
+        let repeat = Duration::from_millis(90);
+        let sample = |buttons, lx, ly| client::LauncherPadSample { id: 1, buttons, lx, ly, ..Default::default() };
+        for (buttons, lx, ly) in [(BTN_GUIDE, 0.0, 0.9), (BTN_GUIDE, 0.0, 0.0),
+            (BTN_GUIDE, 0.0, 0.9), (BTN_GUIDE, 0.0, -0.9)]
+        {
+            held.update_sample_with_swap(&sample(buttons, lx, ly), &mut out, false);
+            assert!(held.due(now, first, repeat).next().is_none());
+        }
+        assert_eq!(out, [Press::BrightnessStep(1), Press::BrightnessStep(1), Press::BrightnessStep(-1)]);
+        held.update_sample_with_swap(&sample(BTN_DPAD_RIGHT, 0.0, -0.9), &mut out, false);
+        assert!(held.guide_ls_release_fence);
+        assert_eq!(held.due(now, first, repeat).collect::<Vec<_>>(), [Dir::Right]);
+        assert!(held.due_chords(now + first).is_empty());
+        // Rotate the same analog stick without a neutral sample.
+        held.update_sample_with_swap(&sample(0, 0.9, 0.0), &mut out, false);
+        assert!(held.due(now + first, first, repeat).next().is_none());
+        held.update_sample_with_swap(&sample(0, 0.0, 0.0), &mut out, false);
+        assert!(!held.guide_ls_release_fence);
+        held.update_sample_with_swap(&sample(0, 0.0, 0.9), &mut out, false);
+        assert_eq!(held.due(now + first, first, repeat).collect::<Vec<_>>(), [Dir::Up]);
+        held.update_sample_with_swap(&sample(0, 0.0, 0.0), &mut out, false);
+        assert_eq!(out, [Press::BrightnessStep(1), Press::BrightnessStep(1), Press::BrightnessStep(-1)]);
+
         // 3. Guide + B held >= 1500ms emits ForceQuitPrompt via GuideChordRecognizer.
         out.clear();
         held.update_sample_with_swap(&client::LauncherPadSample { id: 1, buttons: BTN_GUIDE, ..Default::default() }, &mut out, false);
@@ -4505,6 +4607,44 @@ mod tests {
             &mut out,
             false,
         );
+        // Simultaneous Guide and stick release needs no extra neutral frame.
+        assert!(!held.guide_ls_release_fence);
+        assert!(!held.guide_ls_owned);
+        let now = Instant::now();
+        let first = Duration::from_millis(380);
+        let repeat = Duration::from_millis(90);
+        held.update_sample_with_swap(
+            &client::LauncherPadSample { id: 1, ly: -0.9, ..Default::default() },
+            &mut out, false,
+        );
+        assert_eq!(held.due(now, first, repeat).collect::<Vec<_>>(), [Dir::Down]);
+        // Turn the still-displaced stick into a new authorized Guide chord.
+        held.update_sample_with_swap(
+            &client::LauncherPadSample { id: 1, buttons: BTN_GUIDE, ly: -0.9, ..Default::default() },
+            &mut out, false,
+        );
+        assert_eq!(out, [Press::BrightnessStep(1), Press::BrightnessStep(-1)]);
+        held.update_sample_with_swap(
+            &client::LauncherPadSample { id: 1, ly: -0.9, ..Default::default() },
+            &mut out, false,
+        );
+        // Re-press Guide before stick neutral: no old-tail brightness.
+        held.update_sample_with_swap(
+            &client::LauncherPadSample { id: 1, buttons: BTN_GUIDE, ly: -0.9, ..Default::default() },
+            &mut out, false,
+        );
+        assert!(held.due(now, first, repeat).next().is_none());
+        assert_eq!(out, [Press::BrightnessStep(1), Press::BrightnessStep(-1)]);
+        held.update_sample_with_swap(
+            &client::LauncherPadSample { id: 1, buttons: BTN_GUIDE, ..Default::default() },
+            &mut out, false,
+        );
+        held.update_sample_with_swap(
+            &client::LauncherPadSample { id: 1, buttons: BTN_GUIDE, ly: 0.9, ..Default::default() },
+            &mut out, false,
+        );
+        assert_eq!(out, [Press::BrightnessStep(1), Press::BrightnessStep(-1), Press::BrightnessStep(1)]);
+        assert!(!held.guide_sheet_shown && held.guide_sheet_deadline.is_none());
     }
 
     #[test]
