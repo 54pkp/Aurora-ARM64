@@ -41,10 +41,136 @@ pub(crate) struct AdmissionScope {
     pub generation: u64,
 }
 
+// Only the Library owns this publisher. The actor receives one revocable
+// offer, not the authority to manufacture or renew a preference grant.
+// Nothing in this ledger is persisted, and no admitted worker is reachable.
+#[derive(Default)]
+pub struct AutomaticUpdateBook(std::sync::Arc<std::sync::Mutex<OfferRows>>);
+
+#[derive(Default)]
+struct OfferRows {
+    pending: std::collections::BTreeMap<model::AppId, PublishedOffer>,
+    // Preserve the existing producer's same-release duplicate suppression.
+    admitted: std::collections::BTreeMap<model::AppId, Option<Release>>,
+}
+
+struct PublishedOffer {
+    owner: SteamId,
+    epoch: u64,
+    release: Option<Release>,
+    publication: std::sync::Arc<()>,
+}
+
+struct OfferHandle {
+    rows: std::sync::Weak<std::sync::Mutex<OfferRows>>,
+    app: model::AppId,
+    publication: std::sync::Arc<()>,
+}
+
+impl OfferHandle {
+    fn matches(&self, rows: &OfferRows) -> bool {
+        rows.pending.get(&self.app).is_some_and(|r|
+            std::sync::Arc::ptr_eq(&r.publication, &self.publication))
+    }
+}
+
+impl Drop for OfferHandle {
+    fn drop(&mut self) {
+        // Dispatch rejected, actor retired, or an uncommitted selection lost.
+        // A delayed destructor must never erase a replacement's publication.
+        if let Some(rows) = self.rows.upgrade()
+            && let Ok(mut rows) = rows.lock()
+            && self.matches(&rows)
+        {
+            rows.pending.remove(&self.app);
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct AutomaticUpdateIntent(std::sync::Arc<OfferHandle>);
+
+impl AutomaticUpdateBook {
+    pub fn seen(&self, app: model::AppId, release: &Option<Release>) -> bool {
+        self.0.lock().ok().is_some_and(|rows|
+            rows.pending.get(&app).is_some_and(|r| &r.release == release)
+                || rows.admitted.get(&app) == Some(release))
+    }
+
+    /// Called before dispatch, after reading the effective rule at the real
+    /// UI owner. Same release/ticket keeps the original installation selection.
+    pub fn publish(&mut self, owner: SteamId, epoch: u64, app: model::AppId,
+        release: Option<Release>) -> Option<AutomaticUpdateIntent> {
+        if owner == 0 || epoch == 0 || app == 0 { return None; }
+        let mut rows = self.0.lock().ok()?;
+        if rows.admitted.get(&app) == Some(&release) || rows.pending.get(&app)
+            .is_some_and(|r| r.owner == owner && r.epoch == epoch && r.release == release) { return None; }
+        let publication = std::sync::Arc::new(());
+        rows.admitted.remove(&app);
+        rows.pending.insert(app, PublishedOffer { owner, epoch, release, publication: publication.clone() });
+        Some(AutomaticUpdateIntent(std::sync::Arc::new(OfferHandle {
+            rows: std::sync::Arc::downgrade(&self.0), app, publication,
+        })))
+    }
+
+    pub fn revoke(&mut self, app: model::AppId) {
+        if let Ok(mut rows) = self.0.lock() { rows.pending.remove(&app); }
+    }
+
+    /// A default/settings edit visits only outstanding, uncommitted offers,
+    /// never the library, catalog, active jobs, or previously admitted marks.
+    pub fn retain_pending(&mut self, mut eligible: impl FnMut(SteamId, u64, model::AppId) -> bool) {
+        if let Ok(mut rows) = self.0.lock() {
+            rows.pending.retain(|id, row| eligible(row.owner, row.epoch, *id));
+        }
+    }
+
+    pub fn clear(&mut self) {
+        // Serialize retirement with an actor that already upgraded its handle.
+        if let Ok(mut rows) = self.0.lock() { *rows = OfferRows::default(); }
+    }
+
+    pub fn forget_blocked(&mut self, app: model::AppId, blocked: impl Fn(Option<&Release>) -> bool) {
+        if let Ok(mut rows) = self.0.lock() {
+            if rows.pending.get(&app).is_some_and(|r| blocked(r.release.as_ref())) { rows.pending.remove(&app); }
+            if rows.admitted.get(&app).is_some_and(|r| blocked(r.as_ref())) { rows.admitted.remove(&app); }
+        }
+    }
+}
+
+impl Drop for AutomaticUpdateBook {
+    fn drop(&mut self) { self.clear(); }
+}
+
+impl AutomaticUpdateIntent {
+    fn valid(&self, rows: &OfferRows, scope: AdmissionScope, app: model::AppId, release: Option<&Release>) -> bool {
+        self.0.app == app && self.0.matches(rows) && rows.pending.get(&app).is_some_and(|row|
+            row.owner == scope.owner && row.epoch == scope.login_epoch && row.release.as_ref() == release)
+    }
+
+    pub(crate) fn current(&self, scope: AdmissionScope, app: model::AppId, release: Option<&Release>) -> bool {
+        self.0.rows.upgrade().and_then(|rows| rows.lock().ok().map(|r| self.valid(&r, scope, app, release))).unwrap_or(false)
+    }
+
+    pub(crate) fn same(&self, other: &Self) -> bool { std::sync::Arc::ptr_eq(&self.0, &other.0) }
+
+    /// A confirmed UI edit and the actor's last pin/queue write have one order.
+    /// If a schedule/QA/storage gate fails, the *same* offer remains pending.
+    pub(crate) fn admit(&self, scope: AdmissionScope, app: model::AppId, release: Option<&Release>,
+        write: impl FnOnce() -> bool) -> bool {
+        let Some(rows) = self.0.rows.upgrade() else { return false; };
+        let Ok(mut rows) = rows.lock() else { return false; };
+        if !self.valid(&rows, scope, app, release) || !write() { return false; }
+        if let Some(row) = rows.pending.remove(&app) { rows.admitted.insert(app, row.release); }
+        true
+    }
+}
+
 /// Memory-only uncommitted candidate. Do not pin, publish, encode as a
 /// queue row, or promote to a different release while waiting for a window.
 pub(crate) struct DeferredAutomatic {
     pub scope: AdmissionScope,
+    pub intent: AutomaticUpdateIntent,
     pub request: InstallRequest,
     pub release: Release,
 }
@@ -103,11 +229,73 @@ mod tests {
         }
     }
 
+    fn sample_scope() -> AdmissionScope { AdmissionScope { owner: 12, login_epoch: 4, generation: 9 } }
+    fn release(build_id: u64) -> Release { Release { branch: "public".into(), build_id } }
+
+    #[test]
+    fn w52_window_wait_revocation_precedes_the_first_pin_and_a_fresh_offer_is_required() {
+        let scope = sample_scope();
+        let next = release(77);
+        let window = ThrottlePolicy { allowed_window: Some(ScheduleWindow::from_hours(22, 6)), ..Default::default() };
+        let mut book = AutomaticUpdateBook::default();
+        let old = book.publish(scope.owner, scope.login_epoch, 42, Some(next.clone())).unwrap();
+        assert!(allows(&window, || clock(5, 59))); // discovery; no commit
+        let writes = Cell::new(0);
+        let commit = |ticket: &AutomaticUpdateIntent, hour| ticket.admit(scope, 42, Some(&next), ||
+            admit(&window, || clock(hour, 0), || writes.set(writes.get() + 1)).is_some());
+        assert!(!commit(&old, 6));
+        assert!(old.current(scope, 42, Some(&next)));
+        book.revoke(42);
+        assert!(!commit(&old, 22));
+        let fresh = book.publish(scope.owner, scope.login_epoch, 42, Some(next.clone())).unwrap();
+        assert!(!commit(&old, 22)); // same release after allow -> deny -> allow
+        drop(old); // cannot erase the newer selection
+        assert!(commit(&fresh, 22));
+        assert_eq!(writes.get(), 1);
+        book.revoke(42);
+        book.retain_pending(|_, _, _| false);
+        assert!(book.seen(42, &Some(next.clone()))); // commit before edit: no cancellation
+        assert!(!commit(&fresh, 22)); // one first pin only
+    }
+
+    #[test]
+    fn w52_window_offer_binds_publisher_app_login_and_release_and_delayed_replacements() {
+        let mut book = AutomaticUpdateBook::default();
+        let s = sample_scope();
+        let r = release(21);
+        let replacement = release(22);
+        let a = book.publish(s.owner, s.login_epoch, 42, Some(r.clone())).unwrap();
+        assert!(book.publish(s.owner, s.login_epoch, 42, Some(r.clone())).is_none());
+        let another = book.publish(s.owner, s.login_epoch, 43, Some(r.clone())).unwrap();
+        let b = book.publish(s.owner, s.login_epoch, 42, Some(replacement.clone())).unwrap();
+        assert!(!a.current(s, 42, Some(&r)));
+        assert!(!b.current(s, 43, Some(&replacement)));
+        assert!(!b.current(s, 42, Some(&r)));
+        assert!(!b.current(s, 42, None));
+        assert!(!b.current(AdmissionScope { owner: 13, ..s }, 42, Some(&replacement)));
+        assert!(!b.current(AdmissionScope { login_epoch: 5, ..s }, 42, Some(&replacement)));
+        drop(a);
+        assert!(another.current(s, 43, Some(&r)));
+        let waiting = DeferredAutomatic { scope: s, intent: b.clone(), request: native_request(), release: replacement.clone() };
+        assert!(!waiting.release_current(AdmissionScope { generation: 10, ..s }, Some(&replacement)));
+        assert!(b.current(s, 42, Some(&replacement)));
+        book.clear(); // logout, then switch back to the same numeric owner
+        let back = book.publish(s.owner, 6, 42, Some(replacement.clone())).unwrap();
+        assert!(!b.current(s, 42, Some(&replacement)));
+        drop(waiting);
+        drop(b);
+        assert!(back.current(AdmissionScope { login_epoch: 6, ..s }, 42, Some(&replacement)));
+        drop(book); // a dropped publisher may not leave an independent live grant
+        assert!(!back.current(AdmissionScope { login_epoch: 6, ..s }, 42, Some(&replacement)));
+    }
+
     #[test]
     fn w52_deferred_automatic_candidate_same_owner_epoch_generation_release_only() {
         let scope = AdmissionScope { owner: 12, login_epoch: 4, generation: 9 };
         let release = Release { branch: "public".into(), build_id: 77 };
-        let candidate = DeferredAutomatic { scope, request: native_request(), release: release.clone() };
+        let mut book = AutomaticUpdateBook::default();
+        let intent = book.publish(scope.owner, scope.login_epoch, 42, Some(release.clone())).unwrap();
+        let candidate = DeferredAutomatic { scope, intent, request: native_request(), release: release.clone() };
         assert!(candidate.release_current(scope, Some(&release)));
         assert!(!candidate.release_current(AdmissionScope { owner: 13, ..scope }, Some(&release)));
         assert!(!candidate.release_current(AdmissionScope { login_epoch: 5, ..scope }, Some(&release)));
