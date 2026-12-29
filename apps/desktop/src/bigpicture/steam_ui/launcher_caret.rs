@@ -12,6 +12,8 @@ pub(crate) fn osk_cluster_spans(text: &str) -> Vec<(usize, usize)> {
             0x064b..=0x065f | 0x0670 | 0x06d6..=0x06ed |
             0x08ca..=0x08e1 | 0x08e3..=0x08ff |
             0x1ab0..=0x1aff | 0x1dc0..=0x1dff | 0x20d0..=0x20ff |
+            // East Asian tone marks and combining kana voicing, including halfwidth.
+            0x302a..=0x302f | 0x3099..=0x309a | 0xff9e..=0xff9f |
             0xfe00..=0xfe0f | 0xfe20..=0xfe2f | 0x1f3fb..=0x1f3ff |
             0xe0020..=0xe007f | 0xe0100..=0xe01ef)
     }
@@ -200,5 +202,74 @@ mod tests {
             }
         });
         output.textures_delta.clear();
+    }
+
+    #[test]
+    fn w52_launcher_caret_uses_one_stop_for_east_asian_tone_and_voice_marks() {
+        for (base, mark) in [
+            ('\u{5c71}', '\u{302a}'),
+            ('\u{5c71}', '\u{302b}'),
+            ('\u{5c71}', '\u{302c}'),
+            ('\u{5c71}', '\u{302d}'),
+            ('\u{d55c}', '\u{302e}'),
+            ('\u{d55c}', '\u{302f}'),
+            ('\u{304b}', '\u{3099}'),
+            ('\u{306f}', '\u{309a}'),
+            ('\u{ff76}', '\u{ff9e}'),
+            ('\u{ff8a}', '\u{ff9f}'),
+        ] {
+            let text = format!("X{base}{mark}Y");
+            assert_eq!(text.chars().count(), 4);
+            assert_eq!(osk_cluster_spans(&text), [(0, 1), (1, 3), (3, 4)]);
+            // Forward and backward editing share these exact scalar boundaries.
+            let (left, right) = osk_cluster(&text, 1, false).unwrap();
+            assert_eq!((left, right), (1, 3));
+            assert_eq!(osk_cluster(&text, 3, true), Some((left, right)));
+            assert_eq!(osk_snap_caret(&text, 2), right);
+            let byte = |i| text.char_indices().nth(i).unwrap().0;
+            assert_eq!(&text[byte(left)..byte(right)], format!("{base}{mark}"));
+        }
+    }
+
+    #[test]
+    fn w52_scrolled_launcher_caret_never_enters_a_cjk_cluster_across_scales() {
+        let prefix = "Long launcher search draft repeated for horizontal scrolling ";
+        let start = prefix.chars().count();
+        let end = start + 2;
+        let text = format!("{prefix}\u{5c71}\u{302b}XYZ");
+        let terminal = text.chars().count();
+        for (scale, dpr) in [(0.85, 1.0), (1.0, 1.0), (1.25, 1.25), (1.42, 1.42), (1.5, 1.5)] {
+            let ctx = egui::Context::default();
+            ctx.set_pixels_per_point(dpr);
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let galley = ui.painter().layout_no_wrap(
+                    text.clone(), egui::FontId::proportional(18.0 * scale), egui::Color32::WHITE,
+                );
+                assert_eq!(galley.rows.len(), 1);
+                let local_x = |i| galley.pos_from_cursor(egui::text::CCursor::new(i)).min.x;
+                let field = egui::Rect::from_min_size(
+                    egui::pos2(93.0, 41.0), egui::vec2(140.0, 44.0) * scale,
+                );
+                let origin = egui::pos2(
+                    field.right() - 8.0 * scale - local_x(terminal),
+                    field.center().y - galley.size().y * 0.5,
+                );
+                assert!(origin.x < field.left(), "the fixture must scroll the draft");
+                // Sweep the visible span, including the old internal stop.
+                for step in 0..=16 {
+                    let t = step as f32 / 16.0;
+                    let x = origin.x + local_x(start) + (local_x(end) - local_x(start)) * t;
+                    for y in [field.top() + 0.25, field.center().y, field.bottom() - 0.25] {
+                        let at = egui::pos2(x, y);
+                        assert!(field.contains(at));
+                        assert!([start, end].contains(&launcher_caret_from_paint(&text, &galley, origin, at)));
+                    }
+                }
+                // The terminal edge and the surrounding ordinary glyphs stay scalar-based.
+                let after = egui::pos2(origin.x + local_x(terminal), field.center().y);
+                assert_eq!(launcher_caret_from_paint(&text, &galley, origin, after), terminal);
+            });
+            output.textures_delta.clear();
+        }
     }
 }
