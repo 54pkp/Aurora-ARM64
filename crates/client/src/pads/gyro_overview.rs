@@ -138,7 +138,7 @@ fn overview(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pads::{ConnectionKind, ControllerFamily, GyroActivationCapabilities, LiveInput};
+    use crate::pads::{ConnectionKind, ControllerFamily, GyroActivationCapabilities, GyroOutputCapability, LiveInput};
 
     fn pad(id: &str, backend: &'static str, sensor: bool) -> DetectedController {
         DetectedController {
@@ -155,9 +155,18 @@ mod tests {
     fn detection(pads: Vec<DetectedController>) -> DetectionSnapshot {
         DetectionSnapshot { controllers: pads, ..Default::default() }
     }
-    fn roster(at: ActionDeviceInstant, endpoints: Vec<NativeEndpoint>) -> NativeGyroSnapshot {
+    fn roster_with_outputs(
+        at: ActionDeviceInstant, rows: Vec<(NativeEndpoint, GyroOutputCapability)>,
+    ) -> NativeGyroSnapshot {
+        // Like the native producer, preserve each endpoint's separate output
+        // fact in the same order; a sensor source alone proves no output route.
+        let (endpoints, outputs): (Vec<_>, Vec<_>) = rows.into_iter().unzip();
         let caps = vec![GyroActivationCapabilities::default(); endpoints.len()];
-        (at, endpoints, caps)
+        (at, endpoints, caps, outputs)
+    }
+    fn roster(at: ActionDeviceInstant, endpoints: Vec<NativeEndpoint>) -> NativeGyroSnapshot {
+        roster_with_outputs(at, endpoints.into_iter()
+            .map(|endpoint| (endpoint, GyroOutputCapability::Unavailable)).collect())
     }
     fn stamp(source: GyroReportSource, generation: u64, at: ActionDeviceInstant) -> GyroReportStamp {
         GyroReportStamp { source, generation, timestamp_ns: 1, received_at: at }
@@ -186,6 +195,7 @@ mod tests {
         let now = ActionDeviceInstant::now();
         let a = endpoint("one", 1, "sdl3:9");
         let r = roster(now, vec![a.clone()]);
+        assert_eq!(r.3, vec![GyroOutputCapability::Unavailable]);
         let mut s = detection(vec![pad("one", "SDL3", true)]);
         assert!(s.controllers[0].live.raw_gyro_report.is_none());
         assert_eq!(overview(&s, None, Some(&r), now), GyroOverview::Ready(a.clone()));
@@ -213,7 +223,12 @@ mod tests {
         let one = pad("one", "SDL3", true);
         let two = pad("two", "SDL3", true);
         let s = detection(vec![one.clone(), two.clone()]);
-        let r = roster(now, vec![b.clone(), a.clone()]);
+        let r = roster_with_outputs(now, vec![
+            (b.clone(), GyroOutputCapability::NativePad),
+            (a.clone(), GyroOutputCapability::RelativeOnly),
+        ]);
+        assert_eq!(r.1, vec![b.clone(), a.clone()]);
+        assert_eq!(r.3, vec![GyroOutputCapability::NativePad, GyroOutputCapability::RelativeOnly]);
         assert_eq!(overview(&s, None, Some(&r), now), GyroOverview::SelectDevice);
         assert_eq!(overview(&s, Some(&a), Some(&r), now), GyroOverview::Ready(a.clone()));
         let reordered = detection(vec![two.clone(), one.clone()]);
@@ -250,7 +265,10 @@ mod tests {
         assert_eq!(overview(&detection(vec![changed]), Some(&a), Some(&r), now), GyroOverview::Stale);
         let stale = roster(now - ActionDeviceDuration::from_millis(251), vec![a.clone()]);
         let future = roster(now + ActionDeviceDuration::from_millis(1), vec![a.clone()]);
-        let invalid = (now, vec![a.clone()], vec![]);
+        // Preserve the old malformed activation roster independently of
+        // the newly required, correctly paired output vector.
+        let invalid: NativeGyroSnapshot =
+            (now, vec![a.clone()], vec![], vec![GyroOutputCapability::Unavailable]);
         for bad in [&stale, &future, &invalid] {
             assert_eq!(overview(&s, None, Some(bad), now), GyroOverview::Missing);
             assert_eq!(overview(&s, Some(&a), Some(bad), now), GyroOverview::Stale);
