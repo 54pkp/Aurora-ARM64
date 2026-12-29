@@ -528,6 +528,7 @@ pub struct SettingsState {
     storage_prefs: StorageUiPrefs,
     storage_prefs_loaded: bool,
     eject_confirm: Option<EjectConfirmState>,
+    eject_back_pending: bool,
     /// Wave 26 (`A4`): Native Big Picture Wi-Fi password / hidden-SSID / forget modal state.
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     wifi_modal: Option<WifiModalState>,
@@ -824,6 +825,12 @@ pub(super) fn consume_active_settings_back(bp: &mut BigPicture) -> bool {
     // already-owned Back to its next real root pass, never pop the parent.
     if bp.settings.quick_chat_owned {
         bp.settings.quick_chat_back_pending = true;
+        return true;
+    }
+    if matches!(bp.page(), Page::Settings) && bp.settings.eject_confirm.is_some() {
+        // B and the globally bridged Escape belong to the existing sheet.
+        // Consume the entire edge here; its next paint has the Context to clear the exact ticket.
+        bp.settings.eject_back_pending = true;
         return true;
     }
     if downloads::reserve_cap_back(bp) { return true; }
