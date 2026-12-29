@@ -232,7 +232,7 @@ mod tests {
                 events: vec![egui::Event::PointerMoved(pointer)],
                 ..Default::default()
             };
-            let out = ctx.run_ui(raw, |ui| {
+            let mut out = ctx.run_ui(raw, |ui| {
                 focus.begin(ui, None, false);
                 focus.current = Some(id);
                 focus.by_pointer = use_pointer;
@@ -241,6 +241,8 @@ mod tests {
                 ui.painter().rect_filled(screen, 0.0, Color32::BLACK);
                 present(&ctx, screen, &focus, 1.5);
             });
+            // The headless fixture checks shapes without a texture backend.
+            out.textures_delta.clear();
             let wanted = if use_pointer { pointer } else { row.center() };
             let lens = Lens::new(screen, wanted, 1.5).unwrap();
             assert!(out.shapes.iter().any(|s| s.transform_after_tessellation == lens.transform));
@@ -257,7 +259,7 @@ mod tests {
         let row = Rect::from_center_size(screen.center(), vec2(80.0, 20.0));
         let mut focus = Focus::default();
         let run = |focus: &mut Focus, enabled: bool| {
-            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 focus.begin(ui, None, false);
                 focus.current = Some(id);
                 let hit = focus.item(ui, id, row, screen, Place::Page);
@@ -265,7 +267,10 @@ mod tests {
                 ui.painter().rect_filled(row, 0.0, Color32::RED);
                 if enabled { present(&ctx, screen, focus, 2.0); }
                 ui.painter().rect_filled(row, 0.0, Color32::BLUE);
-            })
+            });
+            // Discard texture updates, but keep the final shapes for tessellation.
+            output.textures_delta.clear();
+            output
         };
         let zoom = ctx.zoom_factor();
         let output = run(&mut focus, true);
