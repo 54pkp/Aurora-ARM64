@@ -2764,11 +2764,12 @@ mod tests {
             let screen = Rect::from_min_max(pos2(0.0, 0.0), view.max + vec2(10.0, 10.0));
             let layout = EditorShellLayout::compute(view, s);
             let width = layout.help_btn_rect.left() - 12.0 * s - layout.title_rect.left();
-            let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 assert!(paint::layout_line(ui.painter(), title, w::font_bold(22.0*s),
                     SpPalette::HIGH_EMPHASIS, width).elided);
                 paint_editor_page_title(ui.painter(), &layout, title, true, true);
             });
+            out.textures_delta.clear();
             let (text, clip) = out.shapes.iter().find_map(|s| match &s.shape {
                 Shape::Text(t) if t.galley.text() == title => Some((t, s.clip_rect)),
                 _ => None,

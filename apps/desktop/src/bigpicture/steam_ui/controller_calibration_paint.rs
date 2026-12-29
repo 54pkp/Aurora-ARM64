@@ -1222,10 +1222,11 @@ mod tests {
         for scale in [0.85, 1.0, 1.5] {
             let view = Rect::from_min_size(pos2(17.0, 11.0), vec2(480.0, 960.0));
             let card = CalibrationPageLayout::compute(view, scale).slider_card;
-            let out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
                 paint_calibration_slider_card(ui.painter(), card, scale, "Left Joystick Deadzone",
                     &instruction, 16384, 4915, CALIBRATION_SLIDER_MAX_RAW, true);
             });
+            out.textures_delta.clear();
             let (text, clip) = out.shapes.iter().find_map(|s| match &s.shape {
                 Shape::Text(t) if t.galley.text() == instruction.as_str() => Some((t, s.clip_rect)),
                 _ => None,
