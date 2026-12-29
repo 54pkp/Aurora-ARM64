@@ -5374,6 +5374,37 @@ fn paint_locked_property_button(
     }
 }
 
+// Compare only the actual presentation and review inputs. In particular,
+// last_frame changes on every paint and must never invalidate a stable press.
+fn dlc_content_identity(
+    state: &manage::ManageState, rows: &[(AppId, String)], app: Option<&model::OwnedApp>,
+) -> Id {
+    let draft = state.dlc_draft.as_ref().map(|d| (
+        d.scope.owner, d.scope.epoch, d.scope.app, d.scope.visit, &d.scope.source,
+        &d.branch, &d.language, &d.baseline_enabled, &d.baseline_disabled, &d.enabled, &d.disabled,
+    ));
+    let mut key = Id::new(("properties-dlc", draft, rows, &state.installed_build, app.map(|a| a.app_id)));
+    for depot in &state.installed_depots {
+        key = key.with((depot.depot, depot.manifest, depot.size, depot.dlc_app));
+    }
+    if let Some(app) = app {
+        for depot in &app.depots {
+            key = key.with((depot.id, depot.dlc_app, &depot.os, &depot.arch, &depot.language,
+                &depot.realm, depot.low_violence, depot.shared_install, &depot.manifests));
+        }
+    }
+    key
+}
+
+fn dlc_review_text(p: &egui::Painter, detail: &str, width: f32, s: f32) -> (f32, std::sync::Arc<egui::Galley>) {
+    let offset = 24.0 * s + paint::text_width(p, icons::WARNING, w::font(16.0 * s));
+    let mut job = egui::text::LayoutJob::simple(detail.to_owned(),
+        w::font(SpTypography::ACTIVITY_META * s), SpPalette::HIGH_EMPHASIS,
+        (width - offset - 12.0 * s).max(1.0));
+    job.wrap.break_anywhere = true;
+    (offset, p.layout_job(job))
+}
+
 fn paint_locked_dlc_action(
     ui: &Ui, focus: &mut Focus, id: Id, rect: Rect, clip: Rect, state: &str, s: f32,
 ) {
@@ -8977,6 +9008,7 @@ fn draw_properties_inner(
         GamePropertiesTab::Betas => include!("properties_betas.rs"),
         GamePropertiesTab::Controller => include!("properties_controller.rs"),
         GamePropertiesTab::Dlc => {
+            let was_reviewing = bp.manage.dlc_plan.is_some();
             manage::sync_dlc_draft(bp,f,id,installed.as_ref(),&snap,true,frame);
             let dlcs = f
                 .app
@@ -8985,6 +9017,32 @@ fn draw_properties_inner(
                 .as_ref()
                 .map(|apps| manage::dlc_rows(apps.values(), id))
                 .unwrap_or_default();
+            // The visible rows can survive a draft reset, media change or a
+            // refreshed catalog. Do not transfer an old press to the new copy.
+            let content = dlc_content_identity(&bp.manage, &dlcs, owned.as_ref());
+            let review_key = Id::new(("properties-dlc-reviewed", ui.ctx().viewport_id(), id));
+            if was_reviewing && (bp.manage.dlc_plan.is_none() || dlcs.is_empty()) {
+                // A copy reset drops the review, and an empty catalog leaves
+                // no Cancel button. Neither may transfer A to a new row.
+                if dlcs.is_empty() { bp.manage.clear_dlc_draft(); }
+                bp.focus.take_press();
+                bp.focus.current = Some(GamePropertiesTab::Dlc.id());
+                bp.focus.moved = true;
+                bp.focus.by_pointer = false;
+                pending_focus = None;
+                ui.ctx().request_repaint();
+            } else if bp.manage.dlc_plan.is_some() && !snap.dlc_pending && bp.manage.frozen_dlc.is_some()
+                && ui.ctx().data(|d| d.get_temp::<Id>(review_key)) != Some(content)
+            {
+                // Keep the draft available for a new review, with no
+                // stale counts or confirmation after a manifest refresh.
+                bp.manage.frozen_dlc = None;
+                bp.focus.take_press();
+                pending_focus = Some(Id::unique(("bp-manage-dlc-cancel", id)));
+                ui.ctx().request_repaint();
+            }
+            let presentation = content.with((bp.page_focus_epoch, ui.ctx().viewport_id(),
+                i18n::language().code(), f.app.state.online(), defer_copy, offline_apply));
             if odin_body {
                 y = paint_properties_subheading(ui, clip, left, y, width, &t!("DLC ({n})", n = dlcs.len()), card_sub_h, s);
             } else {
@@ -9063,12 +9121,12 @@ fn draw_properties_inner(
                                     .filter(|m| m.0 != 0)
                                     .map(|m| m.1)
                                 })
-                                .sum()
+                                .fold(0u64, u64::saturating_add)
                         })
                         .unwrap_or(0);
                     let sub = (size > 0).then(|| ui::bytes(size));
                     let row_scope=identity::viewer(&f.app.state).filter(|_|!f.app.demo&&!snap.dlc_pending&&property_view_clear(bp,ui,id,false))
-                        .map(|owner|Id::new((owner,f.app.state.launch_epoch,id,bp.page_since.to_bits(),dlc_id,on)));
+                        .map(|owner|presentation.with((owner,f.app.state.launch_epoch,id,bp.page_since.to_bits(),dlc_id,on)));
                     let toggled = guarded_complete_property_row(ui,&mut bp.focus,target,rect,clip,row_scope,|ui,focus| if odin_body {
                         paint_properties_card_toggle(
                             ui, focus, target, rect, clip,
@@ -9130,8 +9188,14 @@ fn draw_properties_inner(
                             detail.push_str(&format!(" · {}",t!("Cancel touches zero files. Only selected DLC changes; saves, shared runtimes, and other games are untouched.")));
                             detail
                         };
-                        let callout = Rect::from_min_size(pos2(left, y), vec2(width, 76.0 * s));
-                        primitives::sp_warning_callout(ui.painter(), callout, &detail, false, s);
+                        let p = ui.painter().with_clip_rect(clip);
+                        let (offset, text) = dlc_review_text(&p, &detail, width, s);
+                        let callout = Rect::from_min_size(pos2(left, y),
+                            vec2(width, (76.0 * s).max(text.size().y + 20.0 * s)));
+                        primitives::sp_warning_callout(&p, callout, "", false, s);
+                        paint::line_galley(&p.with_clip_rect(callout.intersect(clip)),
+                            pos2(left + offset, callout.center().y), Align2::LEFT_CENTER,
+                            &detail, text, SpPalette::HIGH_EMPHASIS);
                         y = callout.bottom() + 10.0 * s;
 
                         let cancel_id = Id::unique(("bp-manage-dlc-cancel", id));
@@ -9163,7 +9227,7 @@ fn draw_properties_inner(
                         );
                         let confirm_id=Id::unique(("bp-manage-dlc-confirm",id));
                         let review_scope=bp.manage.frozen_dlc.as_ref().filter(|_|!snap.dlc_pending&&!defer_copy&&!offline_apply
-                            &&property_view_clear(bp,ui,id,false)).map(|frozen|Id::new((frozen.draft.scope.owner,frozen.draft.scope.epoch,
+                            &&property_view_clear(bp,ui,id,false)).map(|frozen|presentation.with((frozen.draft.scope.owner,frozen.draft.scope.epoch,
                             frozen.draft.scope.visit,id,&frozen.target_depots,&frozen.installed_depots,&frozen.choices,
                             &frozen.request.branch,&frozen.request.language,&frozen.request.platform,frozen.release)));
                         let confirm_active = if review_scope.is_some() && can_confirm {
@@ -9207,7 +9271,7 @@ fn draw_properties_inner(
                             vec2(width.min(280.0 * s), paint::row_height(48.0, s)),
                         );
                         let apply_scope=identity::viewer(&f.app.state).filter(|_|!snap.dlc_pending&&!f.app.demo
-                            &&property_view_clear(bp,ui,id,false)).map(|owner|Id::new((owner,id,bp.page_since.to_bits(),f.app.state.launch_epoch)));
+                            &&property_view_clear(bp,ui,id,false)).map(|owner|presentation.with((owner,id,bp.page_since.to_bits(),f.app.state.launch_epoch)));
                         if snap.dlc_pending {
                             paint_locked_dlc_action(ui, &mut bp.focus, dlc_apply_id, btn_rect, clip, dlc_label, s);
                         } else if guarded_complete_property_row(ui,&mut bp.focus,dlc_apply_id,btn_rect,clip,apply_scope,|ui,focus|primitives::sp_button(
@@ -9220,6 +9284,7 @@ fn draw_properties_inner(
                                 manage::notify_locked(bp, f, t!("Go online to apply changes"));
                             } else {
                                 let plan=manage::review_dlc(bp,f,id,g,owned.as_ref(),&dlcs,&snap);
+                                ui.ctx().data_mut(|d| d.insert_temp(review_key, content));
                                 manage::remember_review_row(bp, f.app.state.steam_id, id, dlc_apply_id);
                                 bp.manage.dlc_plan = Some(plan);
                                 pending_focus = Some(Id::unique(("bp-manage-dlc-cancel", id)));
@@ -9571,6 +9636,55 @@ fn draw_properties_inner(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn w52_dlc_revealed_input_requires_same_copy_choices_and_catalog() {
+        use crate::builtin::library::{DlcDraft, DlcDraftScope};
+        let mut state = manage::ManageState::default();
+        state.dlc_draft = Some(DlcDraft {
+            scope: DlcDraftScope { owner: 8, epoch: 3, app: 7, visit: 9, native: true,
+                source: Some(("A".into(), "A/Game".into(), 10, Some(12))) },
+            last_frame: 1, baseline_enabled: Default::default(), baseline_disabled: Default::default(),
+            enabled: Default::default(), disabled: Default::default(),
+            branch: "public".into(), language: "english".into(),
+        });
+        let mut app = model::OwnedApp { app_id: 7, depots: vec![model::DepotInfo {
+            id: 12, dlc_app: Some(42), manifests: vec![("public".into(), 11, 80)], ..Default::default()
+        }], ..Default::default() };
+        let rows = [(42, "Fixture".to_owned())];
+        let key = |state: &manage::ManageState, app: &model::OwnedApp| dlc_content_identity(state, &rows, Some(app));
+        let first = key(&state, &app);
+        state.dlc_draft.as_mut().unwrap().last_frame += 1;
+        assert_eq!(first, key(&state, &app));
+        assert_ne!(first, dlc_content_identity(&state, &[], Some(&app)));
+        let mut gate = CompleteRowInput::default();
+        assert!(!gate.observe(Some(first), 1, false, false, false, false));
+        assert!(gate.observe(Some(first), 2, true, true, false, false));
+        state.dlc_draft.as_mut().unwrap().scope.source.as_mut().unwrap().0 = "B".into();
+        let moved = key(&state, &app);
+        assert_ne!(first, moved);
+        assert!(!gate.observe(Some(moved), 3, false, false, true, false));
+        assert!(!gate.pointer_press);
+        state.dlc_draft.as_mut().unwrap().set(42, true);
+        let selected = key(&state, &app);
+        assert_ne!(moved, selected);
+        app.depots[0].manifests[0].1 += 1;
+        assert_ne!(selected, key(&state, &app));
+    }
+
+    #[test]
+    fn w52_dlc_review_keeps_the_full_warning_before_the_buttons() {
+        let ctx = egui::Context::default();
+        let detail = "A long review with installation and removal details. ".repeat(7);
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            for s in [1.0, 1.25, 1.5] {
+                let (offset, text) = dlc_review_text(ui.painter(), &detail, 340.0, s);
+                assert_eq!(text.job.text, detail);
+                assert!(!text.elided && text.size().y > 76.0 * s);
+                assert!(text.size().x + offset <= 340.0);
+            }
+        }).textures_delta.clear();
+    }
+
     #[test]
     fn w33_unknown_internal_display_keeps_neutral_inside_outline() {
         let ctx = egui::Context::default();
