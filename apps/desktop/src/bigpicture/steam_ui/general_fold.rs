@@ -65,6 +65,17 @@ impl Fold {
         let (y, h) = Band::Launch.units();
         (y + h + 19.0) * self.s
     }
+
+    /// The title has already been painted. Shift the controls together only
+    /// when an actual readout consumes the space above their first row.
+    pub(super) fn after_transfer_readout(self, start: f32, end: f32) -> Self {
+        let overlay_top = self.rect(Band::Overlay).top();
+        if start.is_finite() && end.is_finite() && end > start && end > overlay_top {
+            Self { top: self.top + (end - overlay_top), ..self }
+        } else {
+            self
+        }
+    }
     pub(super) fn text(
         self,
         ui: &Ui,
