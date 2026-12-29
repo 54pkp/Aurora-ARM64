@@ -3310,11 +3310,11 @@ pub(crate) fn probe_system_charge_limit() -> ChargeLimitSupport {
     }
 }
 
-/// Charge readback identity is the battery and threshold inode plus the
-/// unique native provider on the actual system bus, never a display name.
+/// Charge readback identity is the battery/threshold and available presence
+/// inodes plus the unique provider on the actual system bus, not a display name.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ChargeGeneration {
-    supply:(u64,u64), attribute:(u64,u64), bus:String, owner:String,
+    supply:(u64,u64), attribute:(u64,u64), present_attribute:Option<(u64,u64)>, bus:String, owner:String,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ChargeCapability {
@@ -3324,6 +3324,20 @@ pub(crate) struct ChargeCapability {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ChargeProbe {
     Unknown, Unsupported, ReadOnly(u8), Writable(ChargeCapability),
+}
+
+/// Settings-only status. It is not a reason for stopping or proof of a
+/// threshold being applied, and never participates in the write decision.
+#[derive(Clone)]
+pub(crate) struct ChargeSettingsProbe {
+    pub(crate) capability: ChargeProbe,
+    pub(crate) status: super::hardware_info::BatteryStatus,
+}
+
+impl ChargeSettingsProbe {
+    pub(crate) fn without_status(capability: ChargeProbe) -> Self {
+        Self { capability, status: super::hardware_info::BatteryStatus::Unknown }
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ChargeCommandGuard { generation:ChargeGeneration, level:Option<i32> }
@@ -3360,7 +3374,9 @@ fn advertises_charge_method(text:&str)->bool {
 
 #[cfg(any(test, target_os = "linux"))]
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct ChargeKernelSample { supply:(u64,u64), attribute:(u64,u64), pct:u8 }
+struct ChargeKernelSample {
+    supply:(u64,u64), attribute:(u64,u64), present_attribute:Option<(u64,u64)>, pct:u8,
+}
 #[cfg(any(test, target_os = "linux"))]
 enum ChargeKernelProbe { Unknown, Unsupported, Measured(ChargeKernelSample) }
 
@@ -3404,6 +3420,9 @@ fn confirmed_charge_kernel_candidate(
     Some(ChargeKernelCandidate::Present(Some(ChargeKernelSample {
         supply: last.supply,
         attribute: *attribute,
+        // An unchanged threshold inode and value do not identify a pack
+        // across replacement of the separately observed presence attribute.
+        present_attribute: last.present.as_ref().map(|(_, inode)| *inode),
         pct,
     })))
 }
@@ -3417,8 +3436,19 @@ fn read_only_charge_if_still_observed(before: &ChargeKernelSample, now: ChargeKe
         _ => ChargeProbe::Unknown,
     }
 }
+#[cfg(any(test, target_os = "linux"))]
+fn stable_charge_status(first: Option<&(String, (u64, u64))>,
+    last: Option<&(String, (u64, u64))>) -> super::hardware_info::BatteryStatus {
+    use super::hardware_info::BatteryStatus;
+    match (first, last) {
+        (Some(before), Some(after)) if before == after => BatteryStatus::parse(&after.0),
+        _ => BatteryStatus::Unknown,
+    }
+}
+
 #[cfg(target_os="linux")]
-fn read_charge_kernel()->ChargeKernelProbe {
+fn read_charge_kernel(with_status: bool) -> (ChargeKernelProbe, super::hardware_info::BatteryStatus) {
+    use super::hardware_info::BatteryStatus;
     use std::{fs,io::{Read,ErrorKind},os::unix::{fs::MetadataExt,io::{AsRawFd,FromRawFd}}};
     fn read_at(dir:&fs::File,name:&std::ffi::CStr)->std::io::Result<(String,(u64,u64))>{
         let fd=unsafe{libc::openat(dir.as_raw_fd(),name.as_ptr(),libc::O_RDONLY|libc::O_NOFOLLOW|libc::O_CLOEXEC|libc::O_NONBLOCK)};
@@ -3429,8 +3459,9 @@ fn read_charge_kernel()->ChargeKernelProbe {
         if data.len()>MAX_SYSFS_FILE_BYTES{return Err(std::io::Error::new(ErrorKind::InvalidData,"attribute too long"));}
         Ok((String::from_utf8(data).map_err(|_|std::io::Error::new(ErrorKind::InvalidData,"invalid attribute"))?,(meta.dev(),meta.ino())))
     }
-    let scan=||->Option<Option<ChargeKernelSample>>{
+    let scan=||->Option<(Option<ChargeKernelSample>,BatteryStatus)>{
         let mut found=None;let mut primary=0usize;
+        let mut status = BatteryStatus::Unknown;
         for (i,entry) in fs::read_dir(SYSFS_POWER_SUPPLY_DIR).ok()?.take(129).enumerate(){
             if i>=128{return None;}
             let entry=entry.ok()?;let path=entry.path().canonicalize().ok()?;
@@ -3463,11 +3494,17 @@ fn read_charge_kernel()->ChargeKernelProbe {
                 if absent { Some(None) } else { read_optional(c"charge_control_end_threshold") }
             };
             let first = ChargeKernelObservation { supply: key, present, threshold: threshold()? };
-            // Bracket both threshold reads with presence observations, so a
-            // removal during the second threshold read cannot certify it.
+            // Bracket the paired status/threshold reads with pinned presence.
+            // Status is optional and cannot grant or veto the write capability.
+            let read_status = || {
+                if with_status && !absent { read_at(&dir,c"status").ok() } else { None }
+            };
+            let first_status = read_status();
+            let last_threshold = threshold()?;
+            let last_status = read_status();
             let mut last = ChargeKernelObservation {
                 supply: key,
-                threshold: threshold()?,
+                threshold: last_threshold,
                 present: read_optional(c"present")?,
             };
             // Recheck the named supply after the repeated pinned read, even
@@ -3481,13 +3518,18 @@ fn read_charge_kernel()->ChargeKernelProbe {
                     primary += 1;
                     if primary != 1 { return None; } // native call has no per-device selector.
                     found = sample;
+                    status = stable_charge_status(first_status.as_ref(), last_status.as_ref());
                 }
             }
         }
         if primary==0{return None;} // absent battery is not evidence of kernel support.
-        Some(found)
+        Some((found,status))
     };
-    match scan(){None=>ChargeKernelProbe::Unknown,Some(None)=>ChargeKernelProbe::Unsupported,Some(Some(s))=>ChargeKernelProbe::Measured(s)}
+    match scan() {
+        None => (ChargeKernelProbe::Unknown, BatteryStatus::Unknown),
+        Some((None, status)) => (ChargeKernelProbe::Unsupported, status),
+        Some((Some(sample), status)) => (ChargeKernelProbe::Measured(sample), status),
+    }
 }
 #[cfg(target_os="linux")]
 fn charge_bus_generation()->Option<(String,String)> {
@@ -3498,22 +3540,61 @@ fn charge_bus_generation()->Option<(String,String)> {
     if !valid_unique_owner(&service)||bus.len()!=32||!bus.bytes().all(|v|v.is_ascii_hexdigit())||id()?!=bus||owner()?!=service{return None;}
     Some((bus,service))
 }
-pub(crate) fn probe_charge_capability()->ChargeProbe {
+pub(crate) fn probe_charge_capability() -> ChargeProbe {
+    probe_charge_snapshot(false).capability
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn probe_charge_settings() -> ChargeSettingsProbe {
+    probe_charge_snapshot(true)
+}
+
+fn probe_charge_snapshot(with_status: bool) -> ChargeSettingsProbe {
     #[cfg(target_os="linux")]
     {
-        let sample=match read_charge_kernel(){ChargeKernelProbe::Unknown=>return ChargeProbe::Unknown,ChargeKernelProbe::Unsupported=>return ChargeProbe::Unsupported,ChargeKernelProbe::Measured(s)=>s};
-        let Some((bus, owner)) = charge_bus_generation() else {
-            return read_only_charge_if_still_observed(&sample, read_charge_kernel());
+        use super::hardware_info::BatteryStatus;
+        let unknown = || ChargeSettingsProbe::without_status(ChargeProbe::Unknown);
+        let (first, first_status) = read_charge_kernel(with_status);
+        let sample = match first {
+            ChargeKernelProbe::Unknown => return unknown(),
+            ChargeKernelProbe::Unsupported => return ChargeSettingsProbe {
+                capability: ChargeProbe::Unsupported, status: first_status,
+            },
+            ChargeKernelProbe::Measured(s) => s,
         };
-        let generation=ChargeGeneration{supply:sample.supply,attribute:sample.attribute,bus,owner};
+        // Only publish status when it agrees on both sides of capability
+        // discovery on the same pinned battery. A phase change is not a
+        // failed threshold read and does not make the preference writable.
+        let stable_status = |last| if last == first_status { last } else { BatteryStatus::Unknown };
+        let readonly = || {
+            let (last, status) = read_charge_kernel(with_status);
+            match read_only_charge_if_still_observed(&sample, last) {
+                capability @ ChargeProbe::ReadOnly(_) =>
+                    ChargeSettingsProbe { capability, status: stable_status(status) },
+                _ => unknown(),
+            }
+        };
+        let Some((bus, owner)) = charge_bus_generation() else { return readonly(); };
+        let generation = ChargeGeneration {
+            supply: sample.supply, attribute: sample.attribute,
+            present_attribute: sample.present_attribute, bus, owner,
+        };
         if !output(Ok(charge_guarded_command(&generation, None))).is_some_and(|s| advertises_charge_method(&s)) {
-            return read_only_charge_if_still_observed(&sample, read_charge_kernel());
+            return readonly();
         }
-        if charge_bus_generation()!=Some((generation.bus.clone(),generation.owner.clone()))||!matches!(read_charge_kernel(),ChargeKernelProbe::Measured(s)if s==sample){return ChargeProbe::Unknown;}
-        ChargeProbe::Writable(ChargeCapability{generation,threshold_pct:sample.pct})
+        if charge_bus_generation()!=Some((generation.bus.clone(),generation.owner.clone())) { return unknown(); }
+        let (last, status) = read_charge_kernel(with_status);
+        if !matches!(last,ChargeKernelProbe::Measured(s)if s==sample) { return unknown(); }
+        ChargeSettingsProbe {
+            capability: ChargeProbe::Writable(ChargeCapability { generation, threshold_pct: sample.pct }),
+            status: stable_status(status),
+        }
     }
     #[cfg(not(target_os="linux"))]
-    {ChargeProbe::Unsupported}
+    {
+        let _ = with_status;
+        ChargeSettingsProbe::without_status(ChargeProbe::Unsupported)
+    }
 }
 
 /// Request must match current hardware before dispatch. Method return alone is
@@ -4774,7 +4855,7 @@ mod tests {
 mod w16_charge_transaction_tests{
     use super::*;
     use std::cell::Cell;
-    fn cap(g:u64,pct:u8)->ChargeCapability{ChargeCapability{generation:ChargeGeneration{supply:(1,g),attribute:(2,g),bus:"0123456789abcdef0123456789abcdef".into(),owner:":1.7".into()},threshold_pct:pct}}
+    fn cap(g:u64,pct:u8)->ChargeCapability{ChargeCapability{generation:ChargeGeneration{supply:(1,g),attribute:(2,g),present_attribute:Some((3,g)),bus:"0123456789abcdef0123456789abcdef".into(),owner:":1.7".into()},threshold_pct:pct}}
     fn request()->ChargeRequest{ChargeRequest{ticket:9,before:cap(1,70),policy:ChargeLimitPolicy{enabled:true,threshold_pct:80}}}
     #[test]
     fn w52_charge_kernel_requires_stable_present_and_threshold_even_when_missing() {
@@ -4785,7 +4866,7 @@ mod w16_charge_transaction_tests{
             threshold: Some(("80\n".into(), (1, 4))),
         };
         assert_eq!(confirmed_charge_kernel_candidate(&observed, &observed),
-            Some(Present(Some(ChargeKernelSample { supply: (1, 2), attribute: (1, 4), pct: 80 }))));
+            Some(Present(Some(ChargeKernelSample { supply: (1, 2), attribute: (1, 4), present_attribute: Some((1, 3)), pct: 80 }))));
 
         let missing = ChargeKernelObservation { threshold: None, ..observed.clone() };
         assert_eq!(confirmed_charge_kernel_candidate(&missing, &missing), Some(Present(None)));
@@ -4820,22 +4901,56 @@ mod w16_charge_transaction_tests{
         // by the same stable, uniquely selected threshold readback.
         let legacy = ChargeKernelObservation { present: None, ..observed.clone() };
         assert_eq!(confirmed_charge_kernel_candidate(&legacy, &legacy),
-            confirmed_charge_kernel_candidate(&observed, &observed));
+            Some(Present(Some(ChargeKernelSample {
+                supply: (1, 2), attribute: (1, 4), present_attribute: None, pct: 80,
+            }))));
     }
 
     #[test]
     fn w45_charge_provider_failure_does_not_certify_removed_or_changed_battery() {
-        let old = ChargeKernelSample { supply: (1, 2), attribute: (1, 3), pct: 80 };
+        let old = ChargeKernelSample { supply: (1, 2), attribute: (1, 3), present_attribute: Some((1, 7)), pct: 80 };
         assert_eq!(read_only_charge_if_still_observed(&old, ChargeKernelProbe::Measured(old.clone())), ChargeProbe::ReadOnly(80));
         for now in [
             ChargeKernelProbe::Unknown,
             ChargeKernelProbe::Unsupported,
             ChargeKernelProbe::Measured(ChargeKernelSample { supply: (1, 4), ..old.clone() }),
             ChargeKernelProbe::Measured(ChargeKernelSample { attribute: (1, 4), ..old.clone() }),
+            ChargeKernelProbe::Measured(ChargeKernelSample { present_attribute: Some((1, 8)), ..old.clone() }),
             ChargeKernelProbe::Measured(ChargeKernelSample { pct: 85, ..old.clone() }),
         ] {
             assert_eq!(read_only_charge_if_still_observed(&old, now), ChargeProbe::Unknown);
         }
+    }
+
+    #[test]
+    fn w52_guide_battery_status_requires_two_matching_pinned_reads() {
+        use super::super::hardware_info::BatteryStatus::*;
+        let status = |raw: &str, inode| (raw.to_owned(), (1, inode));
+        for (raw, result) in [
+            ("Charging", Charging), ("Full", Full), ("Not charging", NotCharging),
+            ("Discharging", Discharging), ("thermal", Unknown),
+        ] {
+            let a = status(raw, 4);
+            assert_eq!(stable_charge_status(Some(&a), Some(&a)), result);
+            assert_eq!(stable_charge_status(Some(&a), Some(&status(raw, 5))), Unknown);
+            assert_eq!(stable_charge_status(Some(&a), None), Unknown);
+        }
+        assert_eq!(stable_charge_status(Some(&status("Charging", 4)),
+            Some(&status("Not charging", 4))), Unknown);
+    }
+
+    #[test]
+    fn w52_guide_equal_limit_on_replaced_presence_holder_is_not_a_receipt() {
+        let old = request();
+        let mut replacement_before = cap(1, 70);
+        replacement_before.generation.present_attribute = Some((3, 2));
+        assert_eq!(run_charge_transaction(&old, || ChargeProbe::Writable(replacement_before.clone()),
+            || true, |_, _| panic!("replacement is not the reviewed battery")), ChargeResult::Stale);
+        let replacement_after = ChargeCapability { threshold_pct: 80, ..replacement_before };
+        let mut observations = [ChargeProbe::Writable(old.before.clone()),
+            ChargeProbe::Writable(replacement_after)].into_iter();
+        assert_eq!(run_charge_transaction(&old, || observations.next().unwrap(),
+            || true, |_, _| true), ChargeResult::Unconfirmed(None));
     }
 
     #[test]
