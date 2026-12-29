@@ -118,6 +118,16 @@ pub use pads::{
 pub use launch::{LaunchArgs, LaunchMode, STEAM_DRM, HandoffFailureKind, HANDOFF_IMMEDIATE_CRASH_SECS, classify_handoff_failure, handoff_failure_notice, handoff_failure_notice_zh, diagnose_ordinary_launch_error, offline_launch_prompt, localized_launch_guidance_zh, stale_compat_preference_prompt, reset_compat_preference, acknowledge_anti_cheat, app_overlay_enabled, mode as launch_mode, mode_cached as launch_mode_cached, mode_peek as launch_mode_peek, overlay_enabled, proton_builds, proton_override, app_proton, app_protons, default_proton, native_build, NATIVE, DEFAULT_PROTON, non_steam_compat_data, runtime_config, safe_connect_args, set_app_overlay, set_app_proton, try_set_app_proton, set_app_protons, set_anti_cheat_acknowledged, set_overlay_disabled_apps, set_overlay_enabled, set_overlay_hotkeys, set_prefer_official as launch_through_steam, set_proton_override, set_steam_setting, steam_setting, steam_settings_locked, steamclient_dll_for_app, SteamSetting, apply_steam_prefs, gameplay_downloads, set_gameplay_downloads, spawn_non_steam, format_missing_compat_tool, missing_compat_tool_name};
 pub use launch::runtime_config::OrdinaryLaunchFault;
 pub use state::State;
+pub use session::compatibility_feedback;
+
+impl State {
+    /// Both game Properties and Detail use an ephemeral, per-presentation inbox.
+    /// Keep the View only while this exact page is open. Dispatch the returned
+    /// read once; poll its private typed events with the current State and app.
+    pub fn open_compatibility_feedback(&self, app: AppId) -> Option<(compatibility_feedback::View, Command)> {
+        compatibility_feedback::View::open(self, app)
+    }
+}
 pub use session::beta_access::{AppBetaReceipt, AppBetaRequest, AppBetaResult};
 #[doc(hidden)]
 pub use session::notifications::NotificationPreferencesRequest;
@@ -1398,6 +1408,8 @@ pub enum Command {
     /// holds the sole strong request token for the owning presentation.
     DiscoveryPreferences { owner: SteamId, launch_epoch: u64, kind: u8,
         change: Option<(u8, bool)>, request: std::sync::Weak<()>, reply: DiscoveryPreferencesReply },
+    /// Scoped open or a user-confirmed, single-consumption feedback action.
+    CompatibilityFeedback(compatibility_feedback::Dispatch),
     /// Read-only global Store account preferences through the current authenticated CM.
     StoreAccountPreferences { owner: SteamId, launch_epoch: u64,
         request: std::sync::Weak<()>, reply: StoreAccountPreferencesReply },
@@ -1886,6 +1898,7 @@ impl std::fmt::Debug for Command {
             Command::LoadDiscoveryQueue { country, rebuild } => f.debug_struct("LoadDiscoveryQueue").field("country", country).field("rebuild", rebuild).finish(),
             Command::LoadDiscoveryQueueScoped { country, rebuild, .. } => f.debug_struct("LoadDiscoveryQueueScoped").field("country", country).field("rebuild", rebuild).finish(),
             Command::DiscoveryPreferences { kind, change, .. } => f.debug_struct("DiscoveryPreferences").field("kind", kind).field("write", &change.is_some()).finish_non_exhaustive(),
+            Command::CompatibilityFeedback(_) => f.write_str("CompatibilityFeedback"),
             Command::StoreAccountPreferences { .. } => f.debug_struct("StoreAccountPreferences").finish_non_exhaustive(),
             Command::LoadPointsBalance => write!(f, "LoadPointsBalance"),
             Command::SkipDiscoveryQueueItem { app_id, .. } => f.debug_struct("SkipDiscoveryQueueItem").field("app_id", app_id).finish(),
