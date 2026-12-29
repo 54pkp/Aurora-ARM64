@@ -6571,7 +6571,7 @@ struct Online {
     family_launch: crate::family::FamilyLaunchSnapshot,
     store_recs_attempt: u64,
     family_gate: std::sync::Arc<tokio::sync::Mutex<()>>,
-    rich_presence: std::sync::Arc<tokio::sync::Mutex<crate::rich_presence::RichPresenceCache>>,
+    rich_presence: std::sync::Arc<crate::rich_presence::RichPresenceCache>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     family_since: u64,
     inbox: Inbox,
@@ -9108,7 +9108,7 @@ async fn online(
         family_launch: Default::default(),
         store_recs_attempt: 0,
         family_gate: family_gate.clone(),
-        rich_presence: std::sync::Arc::new(tokio::sync::Mutex::new(Default::default())),
+        rich_presence: Default::default(),
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         family_since: download_login,
         inbox: Inbox::default(),
@@ -13578,10 +13578,7 @@ impl Online {
                                 let (conn, cache, sink_rp) = (self.conn.clone(), self.rich_presence.clone(), sink.clone());
                                 let language = crate::ipc::preferred_steam_ui_language().unwrap_or("english").to_owned();
                                 tokio::spawn(async move {
-                                    let tokens = {
-                                        let mut guard = cache.lock().await;
-                                        guard.fetch(&conn, app_id, &language).await
-                                    };
+                                    let tokens = cache.fetch(&conn, app_id, &language).await;
                                     if let Some(tokens) = tokens
                                         && let Some(resolved) = crate::rich_presence::resolve_rich_presence(&raw, &params, &tokens)
                                     {
