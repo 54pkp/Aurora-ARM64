@@ -1090,6 +1090,16 @@ impl Stream for Running {
         }
     }
 
+    fn local_input_retirement(&self) -> Option<OutputRetirement> {
+        if self.chosen.direction != Direction::Input { return None; }
+        let signal = self.signal.clone();
+        let supervisor = self.supervisor.as_ref().map(|t| t.thread().clone());
+        Some(OutputRetirement::new(move || {
+            signal.retire();
+            if let Some(thread) = &supervisor { thread.unpark(); }
+        }))
+    }
+
     fn output_retirement(&self)->Option<OutputRetirement>{
         if self.chosen.direction!=Direction::Output{return None;}
         // This closure owns precisely the current pipe's irreversible Signal,
@@ -1346,6 +1356,17 @@ pub fn open_input_pinned(device: Option<&str>, pin: Option<&DeviceRoute>, on_fra
 pub fn open_input_candidate(device: Option<&str>, pin: Option<&DeviceRoute>, on_frame: OnFrame,
     cancelled: &AtomicBool) -> Result<Box<dyn Stream>, String> {
     open(Direction::Input, device, pin, Pump::Capture(on_frame), Some(cancelled))
+}
+
+pub fn resolve_local_output(device: &str, cancelled: &AtomicBool) -> Result<DeviceRoute, String> {
+    let graph = snapshot(cancelled)?;
+    output_cancelled(cancelled)?;
+    graph.route(graph.pick(Direction::Output, Some(device))?)
+}
+
+pub fn open_local_output(device: &str, expected: &DeviceRoute, pull: Pull,
+    cancelled: &AtomicBool) -> Result<Box<dyn Stream>, String> {
+    open(Direction::Output, Some(device), Some(expected), Pump::Playback(pull), Some(cancelled))
 }
 
 pub fn open_output(device: Option<&str>, pull: Pull) -> Result<Box<dyn Stream>, String> {
@@ -1718,6 +1739,27 @@ mod tests {
         assert!(signal.verify());
         Running { route, chosen, follows_default: selected.is_none(), link: Some(ActiveLink { pid: 9001, stream }),
             signal, supervisor: None }
+    }
+
+    #[test]
+    fn w52_local_input_junction_retirement_seals_only_exact_capture_stream() {
+        let graph = rebind_graph(&rebind_fixture(Direction::Input, 12, "mic.usb"));
+        let old = rebind_pipe(&graph, Direction::Input, Some("mic.usb"));
+        let fresh = rebind_pipe(&graph, Direction::Input, Some("mic.usb"));
+        let handle = old.local_input_retirement().unwrap();
+        assert!(old.output_retirement().is_none());
+        let admitted = old.signal.admit_callback().unwrap();
+        handle.retire();
+        assert!(old.signal.admit_callback().is_none());
+        assert!(!old.signal.verify());
+        assert!(fresh.signal.live());
+        drop(admitted);
+        handle.retire();
+        assert!(old.signal.admit_callback().is_none());
+        assert!(fresh.signal.admit_callback().is_some());
+        let output_graph = rebind_graph(&rebind_fixture(Direction::Output, 13, "sink.usb"));
+        let output = rebind_pipe(&output_graph, Direction::Output, Some("sink.usb"));
+        assert!(output.local_input_retirement().is_none());
     }
 
     #[test]

@@ -41,6 +41,7 @@
 //! - [`engine`]: runs all of it during a call.
 
 pub mod audio;
+pub mod local_monitor;
 pub mod codec;
 pub mod engine;
 mod input_processing;

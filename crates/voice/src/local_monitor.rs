@@ -1,0 +1,516 @@
+//! Bounded, explicitly authorized local microphone check. No codec, network,
+//! recording, call engine or persistent samples. The backend opens only the
+//! exact live routes selected for this attempt; no default or auto-reopen.
+
+use crate::audio::{Backend, DeviceRoute, OutputRetirement, PcmTime, Stream, System};
+use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
+use std::time::Duration;
+
+const SAMPLES: usize = 960;
+const MAX_TEST: Duration = Duration::from_secs(12);
+const VIEW_LEASE: Duration = Duration::from_millis(300);
+const SAMPLE_AGE: Duration = Duration::from_millis(80);
+const TICK: Duration = Duration::from_millis(20);
+const MONITOR_GAIN: f32 = 0.08;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase { Starting, Running, Stopped, Unavailable }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Readback {
+    pub phase: Phase,
+    pub level: Option<u8>,
+    pub monitoring: bool,
+    pub released: bool,
+}
+
+struct Pcm {
+    stamp: PcmTime,
+    samples: [f32; SAMPLES],
+}
+
+struct Data {
+    began: PcmTime,
+    heartbeat: PcmTime,
+    phase: Phase,
+    level: Option<(PcmTime, u8)>,
+    frame: Option<Pcm>,
+    input: Option<OutputRetirement>,
+    output: Option<OutputRetirement>,
+}
+
+impl Data {
+    fn current(&self, now: PcmTime) -> bool {
+        !now.exceeds(self.began, MAX_TEST) && !now.exceeds(self.heartbeat, VIEW_LEASE)
+    }
+}
+
+struct Gate {
+    cancelled: AtomicBool,
+    done: AtomicBool,
+    monitoring: bool,
+    data: Mutex<Data>,
+    #[cfg(test)]
+    clock_fixture: Option<PcmTime>,
+}
+
+impl Gate {
+    fn new(monitoring: bool, now: PcmTime) -> Self {
+        Self {
+            cancelled: AtomicBool::new(false), done: AtomicBool::new(false), monitoring,
+            #[cfg(test)]
+            clock_fixture: None,
+            data: Mutex::new(Data {
+                began: now, heartbeat: now, phase: Phase::Starting, level: None, frame: None,
+                input: None, output: None,
+            }),
+        }
+    }
+
+    fn now(&self) -> PcmTime {
+        #[cfg(test)]
+        if let Some(now) = self.clock_fixture { return now; }
+        PcmTime::now()
+    }
+
+    #[cfg(test)]
+    fn fixture(monitoring: bool, now: PcmTime) -> Self {
+        Self { clock_fixture: Some(now), ..Self::new(monitoring, now) }
+    }
+
+    fn stop(&self, phase: Phase) {
+        // First seal future callbacks/open admission. The short memory lock
+        // contains no device work; exact-stream handles retire outside it.
+        if self.cancelled.swap(true, Ordering::AcqRel) { return; }
+        let (input, output) = {
+            let mut data = self.data.lock().unwrap_or_else(|p| p.into_inner());
+            data.phase = phase;
+            data.frame = None;
+            data.level = None;
+            (data.input.take(), data.output.take())
+        };
+        if let Some(input) = input { input.retire(); }
+        if let Some(output) = output { output.retire(); }
+    }
+
+    fn current_at(&self, now: PcmTime) -> bool {
+        !self.cancelled.load(Ordering::Acquire)
+            && self.data.lock().is_ok_and(|d| d.current(now))
+            && !self.cancelled.load(Ordering::Acquire)
+    }
+
+    fn check_at(&self, now: PcmTime) -> bool {
+        let current = self.current_at(now);
+        if !current { self.stop(Phase::Stopped); }
+        current
+    }
+
+    fn keep_at(&self, now: PcmTime) -> bool {
+        if self.cancelled.load(Ordering::Acquire) { return false; }
+        let current = self.data.lock().is_ok_and(|mut d| {
+            if !d.current(now) || now.monotonic < d.heartbeat.monotonic { return false; }
+            d.heartbeat = now;
+            true
+        });
+        if !current { self.stop(Phase::Stopped); }
+        current && !self.cancelled.load(Ordering::Acquire)
+    }
+
+    fn attach(&self, handle: OutputRetirement, input: bool) -> bool {
+        let Ok(mut data) = self.data.lock() else { handle.retire(); return false; };
+        if self.cancelled.load(Ordering::Acquire) {
+            drop(data);
+            handle.retire();
+            return false;
+        }
+        let slot = if input { &mut data.input } else { &mut data.output };
+        if slot.is_some() {
+            drop(data);
+            handle.retire();
+            return false;
+        }
+        *slot = Some(handle);
+        true
+    }
+
+    fn ready(&self) -> bool {
+        if !self.check_at(self.now()) { return false; }
+        self.data.lock().is_ok_and(|mut data| {
+            if self.cancelled.load(Ordering::Acquire) || data.input.is_none()
+                || (self.monitoring && data.output.is_none()) {
+                return false;
+            }
+            data.phase = Phase::Running;
+            true
+        })
+    }
+
+    fn capture_at(&self, samples: &[f32], now: PcmTime) {
+        if self.cancelled.load(Ordering::Acquire) { return; }
+        let Ok(mut data) = self.data.try_lock() else { return; };
+        if data.phase != Phase::Running || !data.current(now)
+            || self.cancelled.load(Ordering::Acquire) {
+            return;
+        }
+        if samples.len() != SAMPLES || samples.iter().any(|v| !v.is_finite()) {
+            data.frame = None;
+            data.level = None;
+            return;
+        }
+        let peak = samples.iter().fold(0.0f32, |peak, &v| peak.max(v.abs().min(1.0)));
+        data.level = Some((now, (peak * 100.0).round() as u8));
+        if self.monitoring {
+            let mut local = [0.0; SAMPLES];
+            for (out, &value) in local.iter_mut().zip(samples) {
+                *out = value.clamp(-1.0, 1.0) * MONITOR_GAIN;
+            }
+            // One transient frame at most, consumed once; no recording queue.
+            data.frame = Some(Pcm { stamp: now, samples: local });
+        }
+    }
+
+    fn pull_at(&self, output: &mut [f32], now: PcmTime) {
+        output.fill(0.0);
+        if self.cancelled.load(Ordering::Acquire) { return; }
+        let Ok(mut data) = self.data.try_lock() else { return; };
+        // Never replay a previously consumed or aged frame, including after a
+        // clock discontinuity. Startup and retirement always stay silent.
+        let frame = data.frame.take();
+        if data.phase != Phase::Running || !data.current(now)
+            || self.cancelled.load(Ordering::Acquire) || output.len() != SAMPLES {
+            return;
+        }
+        if let Some(frame) = frame.filter(|p| now.monotonic >= p.stamp.monotonic
+            && !now.exceeds(p.stamp, SAMPLE_AGE)) {
+            output.copy_from_slice(&frame.samples);
+        }
+        if self.cancelled.load(Ordering::Acquire) { output.fill(0.0); }
+    }
+
+    fn readback(&self, now: PcmTime) -> Readback {
+        self.check_at(now);
+        self.data.lock().map_or(Readback {
+            phase: Phase::Unavailable, level: None, monitoring: self.monitoring,
+            released: self.done.load(Ordering::Acquire),
+        }, |data| {
+            let cancelled = self.cancelled.load(Ordering::Acquire);
+            Readback {
+                phase: if cancelled && matches!(data.phase, Phase::Starting | Phase::Running) {
+                    Phase::Stopped
+                } else { data.phase },
+                level: if cancelled || data.phase != Phase::Running { None } else {
+                    data.level.filter(|(at, _)| now.monotonic >= at.monotonic
+                        && !now.exceeds(*at, SAMPLE_AGE)).map(|(_, value)| value)
+                },
+                monitoring: self.monitoring, released: self.done.load(Ordering::Acquire),
+            }
+        })
+    }
+}
+
+fn exact(route: &DeviceRoute, device: &str) -> bool {
+    !device.is_empty() && device.len() <= 1024 && route.id == device
+        && route.serial != 0 && route.instance != 0
+}
+
+struct Pair {
+    gate: Arc<Gate>,
+    input: Option<(Box<dyn Stream>, DeviceRoute)>,
+    output: Option<(Box<dyn Stream>, DeviceRoute)>,
+}
+
+impl Pair {
+    fn live(&self) -> bool {
+        self.input.as_ref().is_some_and(|(stream, route)| stream.failure().is_none()
+            && stream.route().as_ref() == Some(route))
+            && (!self.gate.monitoring || self.output.as_ref().is_some_and(|(stream, route)|
+                stream.failure().is_none() && stream.route().as_ref() == Some(route)))
+    }
+}
+
+impl Drop for Pair {
+    fn drop(&mut self) {
+        // Retire the pair before either potentially blocking stream Drop.
+        self.gate.stop(Phase::Unavailable);
+    }
+}
+
+fn open_pair(backend: &dyn Backend, gate: Arc<Gate>, input: &str, output: Option<&str>) -> Result<Pair, ()> {
+    let mut pair = Pair { gate: gate.clone(), input: None, output: None };
+    if !gate.check_at(gate.now()) { return Err(()); }
+    let input_route = backend.resolve_input_candidate(Some(input), &gate.cancelled)
+        .map_err(|_| ())?.filter(|r| exact(r, input)).ok_or(())?;
+    let output_route = if let Some(output) = output {
+        let route = backend.resolve_local_output(output, &gate.cancelled).map_err(|_| ())?;
+        if !exact(&route, output) || route.instance != input_route.instance { return Err(()); }
+        Some(route)
+    } else { None };
+    if !gate.check_at(gate.now()) { return Err(()); }
+    let source = gate.clone();
+    let stream = backend.open_input_candidate(Some(input), Some(&input_route),
+        Box::new(move |pcm| source.capture_at(pcm, source.now())), &gate.cancelled).map_err(|_| ())?;
+    pair.input = Some((stream, input_route));
+    let (stream, route) = pair.input.as_ref().ok_or(())?;
+    if stream.route().as_ref() != Some(route) || stream.failure().is_some()
+        || !gate.attach(stream.local_input_retirement().ok_or(())?, true) {
+        return Err(());
+    }
+    if let (Some(output), Some(route)) = (output, output_route) {
+        if !gate.check_at(gate.now()) { return Err(()); }
+        let sink = gate.clone();
+        let stream = backend.open_local_output(output, &route,
+            Box::new(move |pcm| sink.pull_at(pcm, sink.now())), &gate.cancelled).map_err(|_| ())?;
+        pair.output = Some((stream, route));
+        let (stream, route) = pair.output.as_ref().ok_or(())?;
+        if !gate.attach(stream.output_retirement().ok_or(())?, false)
+            || stream.confirm_output_route(&gate.cancelled).ok().as_ref() != Some(route) {
+            return Err(());
+        }
+    }
+    if !gate.ready() { return Err(()); }
+    Ok(pair)
+}
+
+// Publish worker release even if a backend unexpectedly unwinds. Pair's
+// drop retires streams before this guard, so no successor overlaps teardown.
+struct WorkerDone(Arc<Gate>);
+impl Drop for WorkerDone {
+    fn drop(&mut self) {
+        self.0.stop(Phase::Unavailable);
+        self.0.done.store(true, Ordering::Release);
+    }
+}
+
+/// Sole client-owned handle. Dropping/revoking synchronously seals both PCM
+/// admissions, then the bounded worker releases/reaps the actual streams.
+pub struct Monitor {
+    gate: Arc<Gate>,
+}
+
+impl Monitor {
+    pub fn supported() -> bool { cfg!(target_os = "linux") }
+
+    /// The client must provide current explicit per-visit consent and a
+    /// concrete already-selected endpoint. This never grants call capture.
+    pub fn start(input: String, output: Option<String>) -> Result<Self, ()> {
+        if !Self::supported() || input.is_empty() || input.len() > 1024
+            || output.as_ref().is_some_and(|id| id.is_empty() || id.len() > 1024) {
+            return Err(());
+        }
+        let gate = Arc::new(Gate::new(output.is_some(), PcmTime::now()));
+        // Watch independently of a stalled route/open operation; never
+        // rearm after elapsed view, absolute deadline or suspend.
+        let watch = gate.clone();
+        std::thread::Builder::new().name("local-mic-test-watch".into()).spawn(move || {
+            while watch.check_at(PcmTime::now()) {
+                std::thread::sleep(TICK);
+            }
+        }).map_err(|_| ())?;
+        let worker = gate.clone();
+        if std::thread::Builder::new().name("local-mic-test".into()).spawn(move || {
+            let _done = WorkerDone(worker.clone());
+            if let Ok(pair) = open_pair(&System, worker.clone(), &input, output.as_deref()) {
+                while worker.check_at(PcmTime::now()) {
+                    if !pair.live() {
+                        worker.stop(Phase::Unavailable);
+                        break;
+                    }
+                    std::thread::sleep(TICK);
+                }
+                worker.stop(Phase::Stopped);
+                drop(pair);
+            } else {
+                worker.stop(Phase::Unavailable);
+            }
+        }).is_err() {
+            gate.stop(Phase::Unavailable);
+            gate.done.store(true, Ordering::Release);
+            return Err(());
+        }
+        Ok(Self { gate })
+    }
+
+    pub fn keep_visible(&self) -> bool { self.gate.keep_at(PcmTime::now()) }
+    pub fn readback(&self) -> Readback { self.gate.readback(PcmTime::now()) }
+    pub fn stop(&self) { self.gate.stop(Phase::Stopped); }
+}
+impl Drop for Monitor {
+    fn drop(&mut self) { self.stop(); }
+}
+
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audio::{OnFrame, Pull};
+    use std::sync::atomic::AtomicUsize;
+
+    fn route(id: &str) -> DeviceRoute {
+        DeviceRoute { id: id.to_owned(), serial: if id == "fixture-mic" { 1 } else { 2 }, instance: 3 }
+    }
+
+    struct FakeStream {
+        route: DeviceRoute,
+        input: bool,
+        retired: Arc<AtomicBool>,
+    }
+    impl FakeStream {
+        fn retirement(&self) -> OutputRetirement {
+            let retired = self.retired.clone();
+            OutputRetirement::new(move || { retired.store(true, Ordering::Release); })
+        }
+    }
+    impl Stream for FakeStream {
+        fn route(&self) -> Option<DeviceRoute> {
+            (!self.retired.load(Ordering::Acquire)).then(|| self.route.clone())
+        }
+        fn failure(&self) -> Option<String> {
+            self.retired.load(Ordering::Acquire).then(|| "fixture retired".into())
+        }
+        fn local_input_retirement(&self) -> Option<OutputRetirement> {
+            self.input.then(|| self.retirement())
+        }
+        fn output_retirement(&self) -> Option<OutputRetirement> {
+            (!self.input).then(|| self.retirement())
+        }
+    }
+    impl Drop for FakeStream {
+        fn drop(&mut self) { self.retired.store(true, Ordering::Release); }
+    }
+
+    #[derive(Default)]
+    struct Fake {
+        capture: Mutex<Option<OnFrame>>,
+        pull: Mutex<Option<Pull>>,
+        input_retired: Arc<AtomicBool>,
+        output_retired: Arc<AtomicBool>,
+        output_opens: AtomicUsize,
+        wrong_output_route: bool,
+    }
+    impl Fake {
+        fn emit(&self, data: &[f32]) { (self.capture.lock().unwrap().as_mut().unwrap())(data); }
+        fn play(&self) -> [f32; SAMPLES] {
+            let mut out = [0.9; SAMPLES];
+            (self.pull.lock().unwrap().as_mut().unwrap())(&mut out);
+            out
+        }
+    }
+    impl Backend for Fake {
+        fn resolve_input(&self, device: Option<&str>) -> Result<Option<DeviceRoute>, String> {
+            assert_eq!(device, Some("fixture-mic"));
+            Ok(Some(route("fixture-mic")))
+        }
+        fn open_input_pinned(&self, device: Option<&str>, expected: Option<&DeviceRoute>, mut on: OnFrame)
+            -> Result<Box<dyn Stream>, String> {
+            assert_eq!(device, Some("fixture-mic"));
+            assert_eq!(expected, Some(&route("fixture-mic")));
+            on(&[0.9; SAMPLES]); // pre-ready PCM must never be metered or queued
+            *self.capture.lock().unwrap() = Some(on);
+            Ok(Box::new(FakeStream { route: route("fixture-mic"), input: true, retired: self.input_retired.clone() }))
+        }
+        fn open_input(&self, _: Option<&str>, _: OnFrame) -> Result<Box<dyn Stream>, String> {
+            panic!("no unpinned input fallback")
+        }
+        fn open_output(&self, _: Option<&str>, _: Pull) -> Result<Box<dyn Stream>, String> {
+            panic!("no unpinned output fallback")
+        }
+        fn resolve_local_output(&self, device: &str, cancelled: &AtomicBool) -> Result<DeviceRoute, String> {
+            assert!(!cancelled.load(Ordering::Acquire));
+            assert_eq!(device, "fixture-out");
+            Ok(route(device))
+        }
+        fn open_local_output(&self, device: &str, expected: &DeviceRoute, mut pull: Pull,
+            cancelled: &AtomicBool) -> Result<Box<dyn Stream>, String> {
+            assert!(!cancelled.load(Ordering::Acquire));
+            assert_eq!(expected, &route(device));
+            let mut startup = [0.9; SAMPLES];
+            pull(&mut startup);
+            assert!(startup.iter().all(|&sample| sample == 0.0));
+            self.output_opens.fetch_add(1, Ordering::Relaxed);
+            *self.pull.lock().unwrap() = Some(pull);
+            let mut observed = route(device);
+            if self.wrong_output_route { observed.serial += 1; }
+            Ok(Box::new(FakeStream { route: observed, input: false, retired: self.output_retired.clone() }))
+        }
+    }
+
+    #[test]
+    fn w52_local_mic_fake_pair_seals_startup_caps_single_frame_and_retires_both() {
+        let fake = Fake::default();
+        let gate = Arc::new(Gate::fixture(true, PcmTime::now()));
+        let pair = open_pair(&fake, gate.clone(), "fixture-mic", Some("fixture-out")).unwrap();
+        assert_eq!(gate.readback(gate.now()).level, None);
+        fake.emit(&[0.5; SAMPLES]);
+        assert_eq!(gate.readback(gate.now()).level, Some(50));
+        assert!(fake.play().iter().all(|&v| (v - MONITOR_GAIN * 0.5).abs() < 0.0001));
+        assert!(fake.play().iter().all(|&v| v == 0.0)); // consume once
+        fake.emit(&[20.0; SAMPLES]);
+        assert!(fake.play().iter().all(|&v| v <= MONITOR_GAIN));
+        fake.emit(&[f32::NAN; SAMPLES]);
+        assert_eq!(gate.readback(gate.now()).level, None);
+        fake.emit(&[0.9; SAMPLES]);
+        gate.stop(Phase::Stopped);
+        assert!(fake.input_retired.load(Ordering::Acquire));
+        assert!(fake.output_retired.load(Ordering::Acquire));
+        // Even a backend-delayed callback from the exact old stream cannot
+        // revive level or fill another output frame after the edge.
+        fake.emit(&[1.0; SAMPLES]);
+        assert!(fake.play().iter().all(|&v| v == 0.0));
+        assert_eq!(gate.readback(gate.now()).level, None);
+        assert!(!gate.keep_at(gate.now()));
+        drop(pair);
+    }
+
+    #[test]
+    fn w52_local_mic_level_only_never_opens_output_and_route_mismatch_retires_pair() {
+        let fake = Fake::default();
+        let gate = Arc::new(Gate::fixture(false, PcmTime::now()));
+        let pair = open_pair(&fake, gate.clone(), "fixture-mic", None).unwrap();
+        fake.emit(&[0.25; SAMPLES]);
+        assert_eq!(gate.readback(gate.now()).level, Some(25));
+        assert_eq!(fake.output_opens.load(Ordering::Relaxed), 0);
+        assert!(gate.data.lock().unwrap().frame.is_none());
+        gate.stop(Phase::Stopped);
+        drop(pair);
+
+        let replaced = Fake { wrong_output_route: true, ..Fake::default() };
+        let gate = Arc::new(Gate::fixture(true, PcmTime::now()));
+        assert!(open_pair(&replaced, gate.clone(), "fixture-mic", Some("fixture-out")).is_err());
+        assert_eq!(gate.readback(gate.now()).phase, Phase::Unavailable);
+        assert!(replaced.input_retired.load(Ordering::Acquire));
+        assert!(replaced.output_retired.load(Ordering::Acquire));
+        replaced.emit(&[1.0; SAMPLES]);
+        assert!(replaced.play().iter().all(|&v| v == 0.0));
+    }
+
+    fn after(at: PcmTime, delta: Duration) -> PcmTime {
+        PcmTime { monotonic: at.monotonic + delta, wall: at.wall + delta }
+    }
+    #[test]
+    fn w52_local_mic_expiry_suspend_and_stale_frame_are_fail_closed() {
+        let fake = Fake::default();
+        let born = PcmTime::now();
+        let gate = Arc::new(Gate::fixture(true, born));
+        let pair = open_pair(&fake, gate.clone(), "fixture-mic", Some("fixture-out")).unwrap();
+        gate.capture_at(&[0.5; SAMPLES], born);
+        let mut out = [1.0; SAMPLES];
+        gate.pull_at(&mut out, after(born, SAMPLE_AGE));
+        assert!(out.iter().all(|&v| v == 0.0));
+        assert!(gate.keep_at(after(born, Duration::from_millis(200))));
+        let wake = PcmTime { monotonic: after(born, Duration::from_millis(201)).monotonic,
+            wall: born.wall + Duration::from_secs(60) };
+        assert!(!gate.check_at(wake)); // suspend even if monotonic paused
+        assert!(fake.input_retired.load(Ordering::Acquire));
+        assert!(fake.output_retired.load(Ordering::Acquire));
+        assert!(!gate.keep_at(after(born, Duration::from_millis(202))));
+        drop(pair);
+
+        let gate = Gate::new(false, born);
+        for i in 1..60 {
+            assert!(gate.keep_at(after(born, Duration::from_millis(i * 200))));
+        }
+        assert!(!gate.keep_at(after(born, MAX_TEST))); // non-sliding hard limit
+        assert!(!gate.keep_at(after(born, MAX_TEST + TICK)));
+    }
+}
