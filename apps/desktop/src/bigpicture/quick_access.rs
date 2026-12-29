@@ -10194,6 +10194,13 @@ fn steam_quick_settings_rows(
         (Some(t!("Unavailable")), Some(t!("Unavailable")), Some(t!("Unavailable")));
     let availability = QuickSettingsAvailability {
         airplane_disabled, wifi_disabled, bluetooth_disabled, brightness_disabled, microphone_disabled,
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        microphone_muted: mic_readback.and_then(|(_, _, gain, muted)| {
+            let observed = gain?.min(100);
+            (microphone_pct == Some(observed)).then_some(muted).flatten()
+        }),
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        microphone_muted: None,
         night_mode_disabled, auto_scale_disabled,
     };
     let model = QuickSettingsSectionsModel {
