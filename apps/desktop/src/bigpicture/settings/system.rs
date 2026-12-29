@@ -491,6 +491,9 @@ pub(super) struct BluetoothProbeSnapshot {
     // Timestamp from the worker before sampling, never the UI receipt time.
     pub(super) sampled_at: Option<Instant>,
     pub(super) witnesses: Vec<bluez_manager::BtDeviceWitness>,
+    // Local presentation only, never evidence from BlueZ and never used by
+    // the writer or a device ticket. Rebuilt from the current ROOT visit.
+    pub(super) device_readout: Option<BtDeviceReadout>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -3549,6 +3552,177 @@ mod w34_bt_row_ticket_tests {
     }
 
     #[test]
+    fn w52_bt_attempt_only_reports_matching_operation_and_fresh_object() {
+        let now = Instant::now();
+        let scope = RadioSettingsVisit { page_epoch: 7, viewport: egui::ViewportId::ROOT,
+            owner: Some(8), login_epoch: 2, online: true };
+        let snap = sample(now);
+        let mac = snap.devices[0].mac.clone();
+        let ticket = BtRowTicket::capture(&snap, &mac, now).unwrap();
+        let attempt = BtDeviceAttempt::new(scope, 9, ticket.clone()).unwrap();
+        let op = attempt.operation;
+        assert_eq!(attempt.phase(), BtDevicePhase::Requested);
+        assert_eq!(attempt.matching_display(scope, 9, now, BT_FORGET_TTL, &ticket),
+            Some(BtDeviceDisplay::Requested));
+        assert!(!attempt.allows_new_request(&ticket));
+        attempt.accepted(op + 1, BtRowAction::Disconnect);
+        attempt.finish(op + 1, now, BtDeviceOutcome::Succeeded);
+        assert_eq!(attempt.phase(), BtDevicePhase::Requested);
+        attempt.accepted(op, BtRowAction::Connect);
+        assert_eq!(attempt.matching_display(scope, 9, now, BT_FORGET_TTL, &ticket),
+            Some(BtDeviceDisplay::Accepted(BtRowAction::Connect)));
+        assert!(attempt.matching_display(scope, 10, now, BT_FORGET_TTL, &ticket).is_none());
+        assert!(attempt.matching_display(RadioSettingsVisit { page_epoch: 8, ..scope },
+            9, now, BT_FORGET_TTL, &ticket).is_none());
+        assert!(attempt.matching_display(RadioSettingsVisit { login_epoch: 3, ..scope },
+            9, now, BT_FORGET_TTL, &ticket).is_none());
+        assert!(attempt.matching_display(scope, 9, now + Duration::from_secs(7), BT_FORGET_TTL, &ticket).is_none());
+
+        let completed = now + Duration::from_millis(10);
+        attempt.finish(op, completed, BtDeviceOutcome::Failed);
+        attempt.accepted(op, BtRowAction::Disconnect); // Old progress cannot reopen terminal.
+        attempt.finish(op, completed, BtDeviceOutcome::Succeeded); // Or replace its outcome.
+        assert_eq!(attempt.phase(), BtDevicePhase::Terminal { at: completed, outcome: BtDeviceOutcome::Failed });
+        assert_eq!(attempt.matching_display(scope, 9, completed, BT_FORGET_TTL, &ticket),
+            Some(BtDeviceDisplay::AwaitingReadback));
+        assert!(attempt.terminal_notice(scope, 9, completed, BT_FORGET_TTL, &ticket).is_none());
+        assert!(!attempt.allows_new_request(&ticket));
+
+        let later = completed + Duration::from_millis(1);
+        let newer = sample(later);
+        let fresh = BtRowTicket::capture(&newer, &mac, later).unwrap();
+        assert_eq!(attempt.matching_display(scope, 9, later, BT_FORGET_TTL, &fresh),
+            Some(BtDeviceDisplay::Failed));
+        assert_eq!(attempt.terminal_notice(scope, 9, later, BT_FORGET_TTL, &fresh), Some(t!("Action failed")));
+        assert!(attempt.terminal_notice(scope, 9, later, BT_FORGET_TTL, &fresh).is_none());
+        assert!(attempt.allows_new_request(&fresh));
+
+        // Same visible name and same address are insufficient for any prior
+        // operation status, and a different object never receives its result.
+        let mut replacement = newer.clone();
+        replacement.witnesses[0].owner = ":1.42".into();
+        let replaced = BtRowTicket::capture(&replacement, &mac, later).unwrap();
+        assert!(attempt.matching_display(scope, 9, later, BT_FORGET_TTL, &replaced).is_none());
+        let mut other = w52_focus_snapshot(later, true, false);
+        other.devices[0].name = other.devices[1].name.clone();
+        let sibling = BtRowTicket::capture(&other, &other.devices[1].mac, later).unwrap();
+        assert!(attempt.matching_display(scope, 9, later, BT_FORGET_TTL, &sibling).is_none());
+        for (outcome, display) in [
+            (BtDeviceOutcome::TimedOut, BtDeviceDisplay::TimedOut),
+            (BtDeviceOutcome::Cancelled, BtDeviceDisplay::Cancelled),
+        ] {
+            let settled = BtDeviceAttempt::new(scope, 9, ticket.clone()).unwrap();
+            settled.finish(settled.operation, completed, outcome);
+            assert_eq!(settled.matching_display(scope, 9, later, BT_FORGET_TTL, &fresh), Some(display));
+            assert!(settled.terminal_notice(scope, 9, completed, BT_FORGET_TTL, &ticket).is_none());
+            assert!(settled.allows_new_request(&fresh));
+        }
+    }
+
+    #[test]
+    fn w52_bt_pair_connect_and_disconnect_terminal_need_fresh_matching_state() {
+        let base = Instant::now();
+        let scope = RadioSettingsVisit { page_epoch: 3, viewport: egui::ViewportId::ROOT,
+            owner: Some(5), login_epoch: 2, online: true };
+        for (paired, connected, mode, want_paired, want_connected) in [
+            (false, false, BtRowAction::PairAndConnect, true, true),
+            (true, false, BtRowAction::Connect, true, true),
+            (true, true, BtRowAction::Disconnect, true, false),
+        ] {
+            let initial = w52_focus_snapshot(base, paired, connected);
+            let mac = &initial.devices[0].mac;
+            let ticket = BtRowTicket::capture(&initial, mac, base).unwrap();
+            let attempt = BtDeviceAttempt::new(scope, 1, ticket.clone()).unwrap();
+            let op = attempt.operation;
+            attempt.accepted(op, mode);
+            let mid = base + Duration::from_millis(1);
+            if mode == BtRowAction::PairAndConnect {
+                attempt.accepted(op, BtRowAction::Connect);
+                let pairing = w52_focus_snapshot(mid, true, false);
+                let current = BtRowTicket::capture(&pairing, mac, mid).unwrap();
+                assert_eq!(attempt.matching_display(scope, 1, mid, BT_FORGET_TTL, &current),
+                    Some(BtDeviceDisplay::Accepted(BtRowAction::Connect)));
+            }
+            let done = base + Duration::from_millis(2);
+            attempt.finish(op, done, BtDeviceOutcome::Succeeded);
+            let before = w52_focus_snapshot(mid, want_paired, want_connected);
+            let outdated = BtRowTicket::capture(&before, mac, mid).unwrap();
+            assert_eq!(attempt.matching_display(scope, 1, done, BT_FORGET_TTL, &outdated),
+                Some(BtDeviceDisplay::AwaitingReadback));
+            assert!(!attempt.allows_new_request(&outdated));
+            let after = done + Duration::from_millis(1);
+            let opposite = w52_focus_snapshot(after, true, !want_connected);
+            let opposite_ticket = BtRowTicket::capture(&opposite, mac, after).unwrap();
+            assert_eq!(attempt.matching_display(scope, 1, after, BT_FORGET_TTL, &opposite_ticket),
+                Some(BtDeviceDisplay::Unconfirmed));
+            let confirmed = w52_focus_snapshot(after, want_paired, want_connected);
+            let current = BtRowTicket::capture(&confirmed, mac, after).unwrap();
+            assert!(attempt.matching_display(scope, 1, after, BT_FORGET_TTL, &current).is_none());
+            assert_eq!(attempt.terminal_notice(scope, 1, after, BT_FORGET_TTL, &current),
+                Some(t!("Bluetooth device state updated")));
+            assert!(attempt.allows_new_request(&current));
+        }
+    }
+
+    #[test]
+    fn w52_bt_visit_back_or_replacement_retires_presentation_and_reservation_retries_only_fresh() {
+        let ctx = egui::Context::default();
+        let at = Instant::now();
+        let scope = RadioSettingsVisit { page_epoch: 4, viewport: egui::ViewportId::ROOT,
+            owner: Some(7), login_epoch: 2, online: true };
+        let original = sample(at);
+        let mac = &original.devices[0].mac;
+        let original_ticket = BtRowTicket::capture(&original, mac, at).unwrap();
+        let mut lease = 0;
+        let mut attempt = None;
+        ctx.run_ui(egui::RawInput::default(), |_| {
+            lease = observe_bt_device_visit_scope(&ctx, scope, true).unwrap();
+            attempt = reserve_bt_device_attempt(&ctx, scope, lease, &original_ticket);
+            assert!(attempt.is_some());
+            assert!(reserve_bt_device_attempt(&ctx, scope, lease, &original_ticket).is_none());
+            assert!(observe_bt_device_visit_scope(&ctx, scope, false).is_none());
+        }).textures_delta.clear();
+        let attempt = attempt.unwrap();
+        attempt.accepted(attempt.operation, BtRowAction::Connect);
+        let mut returned = 0;
+        ctx.run_ui(egui::RawInput::default(), |_| {
+            returned = observe_bt_device_visit_scope(&ctx, scope, true).unwrap();
+            assert_ne!(returned, lease);
+            assert!(attempt.matching_display(scope, returned, at, BT_FORGET_TTL, &original_ticket).is_none());
+            assert!(reserve_bt_device_attempt(&ctx, scope, lease, &original_ticket).is_none());
+            assert!(reserve_bt_device_attempt(&ctx, scope, returned, &original_ticket).is_none());
+        }).textures_delta.clear();
+        let finished = at + Duration::from_millis(1);
+        attempt.finish(attempt.operation, finished, BtDeviceOutcome::TimedOut);
+        let later = finished + Duration::from_millis(1);
+        let synthetic = sample(later);
+        let fresh = BtRowTicket::capture(&synthetic, mac, later).unwrap();
+        ctx.run_ui(egui::RawInput::default(), |_| {
+            assert_eq!(observe_bt_device_visit_scope(&ctx, scope, true), Some(returned));
+            assert!(attempt.terminal_notice(scope, returned, later, BT_FORGET_TTL, &fresh).is_none());
+            assert!(reserve_bt_device_attempt(&ctx, scope, returned, &original_ticket).is_none());
+            let retry = reserve_bt_device_attempt(&ctx, scope, returned, &fresh).unwrap();
+            assert_ne!(retry.operation, attempt.operation);
+            assert!(reserve_bt_device_attempt(&ctx, scope, returned, &fresh).is_none());
+        }).textures_delta.clear();
+
+        let mut bp = BigPicture::default();
+        bp.open_settings_at(BLUETOOTH, 0.0);
+        let live_scope = RadioSettingsVisit { page_epoch: bp.page_focus_epoch, ..scope };
+        let ui_attempt = BtDeviceAttempt::new(live_scope, 21, original_ticket.clone()).unwrap();
+        ui_attempt.accepted(ui_attempt.operation, BtRowAction::Connect);
+        let mut snap = original;
+        snap.device_readout = ui_attempt.readout(live_scope, 21, at, BT_FORGET_TTL, &original_ticket);
+        let row_key = original_ticket.key();
+        bp.settings.bt_cache = Some((at, snap));
+        let presented = bluetooth_button_presentation(&bp, &row_key, at).unwrap();
+        assert_eq!(presented.action, bt_typed_status(t!("Connecting…").into(), bluez_manager::BluetoothDeviceKind::Generic));
+        bp.back(1.0);
+        assert!(bluetooth_button_presentation(&bp, &row_key, at).is_none_or(|after_back|
+            after_back.action != presented.action));
+    }
+
+    #[test]
     fn w48_button_text_is_current_ticket_data_not_a_name_parsed_as_status() {
         let at = Instant::now();
         let mut snap = sample(at);
@@ -3941,6 +4115,260 @@ impl RadioSettingsVisit {
     }
 }
 
+// A local request is only reserved until the real scoped worker accepts
+// the writer and validates its original command. Even worker success is
+// not a new UI link state; that comes only from a fresh observed device.
+static BT_DEVICE_OPERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BtDeviceOutcome { Succeeded, Failed, TimedOut, Cancelled }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BtDevicePhase {
+    Requested,
+    Accepted(BtRowAction),
+    Terminal { at: Instant, outcome: BtDeviceOutcome },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BtDeviceDisplay {
+    Requested,
+    Accepted(BtRowAction),
+    AwaitingReadback,
+    Failed,
+    TimedOut,
+    Cancelled,
+    Unconfirmed,
+}
+
+impl BtDeviceDisplay {
+    fn pending(self) -> bool {
+        matches!(self, Self::Requested | Self::Accepted(_) | Self::AwaitingReadback)
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Requested | Self::AwaitingReadback => t!("Waiting for confirmation"),
+            Self::Accepted(BtRowAction::Connect) => t!("Connecting…"),
+            Self::Accepted(BtRowAction::PairAndConnect) => steam_system_text(
+                "Pairing…", "Appairage…", "Emparejando…", "Сопряжение…", "正在配对…"),
+            Self::Accepted(BtRowAction::Disconnect) => steam_system_text(
+                "Disconnecting…", "Déconnexion…", "Desconectando…", "Отключение…", "正在断开…"),
+            Self::Failed => t!("Action failed"),
+            Self::TimedOut => t!("Bluetooth operation timed out"),
+            Self::Cancelled => t!("Cancelled"),
+            Self::Unconfirmed => steam_system_text(
+                "Could not confirm device state", "État de l’appareil non confirmé",
+                "No se pudo confirmar el estado del dispositivo",
+                "Не удалось подтвердить состояние устройства", "未能确认设备状态"),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct BtDeviceReadout {
+    operation: u64,
+    scope: RadioSettingsVisit,
+    visit: u64,
+    ticket: BtRowTicket,
+    display: BtDeviceDisplay,
+}
+
+struct BtDeviceAttempt {
+    operation: u64,
+    scope: RadioSettingsVisit,
+    visit: u64,
+    ticket: BtRowTicket,
+    phase: std::sync::Mutex<BtDevicePhase>,
+    refresh_requested: std::sync::atomic::AtomicBool,
+    terminal_reported: std::sync::atomic::AtomicBool,
+}
+
+impl BtDeviceAttempt {
+    fn new(scope: RadioSettingsVisit, visit: u64, ticket: BtRowTicket) -> Option<std::sync::Arc<Self>> {
+        let operation = BT_DEVICE_OPERATION.fetch_update(
+            std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed,
+            |id| id.checked_add(1),
+        ).ok()?;
+        Some(std::sync::Arc::new(Self {
+            operation, scope, visit, ticket, phase: std::sync::Mutex::new(BtDevicePhase::Requested),
+            refresh_requested: std::sync::atomic::AtomicBool::new(false),
+            terminal_reported: std::sync::atomic::AtomicBool::new(false),
+        }))
+    }
+
+    fn phase(&self) -> BtDevicePhase {
+        *self.phase.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn accepted(&self, operation: u64, action: BtRowAction) {
+        let mut phase = self.phase.lock().unwrap_or_else(|e| e.into_inner());
+        if self.operation == operation && !matches!(*phase, BtDevicePhase::Terminal { .. }) {
+            *phase = BtDevicePhase::Accepted(action);
+        }
+    }
+
+    fn finish(&self, operation: u64, at: Instant, outcome: BtDeviceOutcome) {
+        let mut phase = self.phase.lock().unwrap_or_else(|e| e.into_inner());
+        if self.operation == operation && !matches!(*phase, BtDevicePhase::Terminal { .. }) {
+            *phase = BtDevicePhase::Terminal { at, outcome };
+        }
+    }
+
+    fn allows_new_request(&self, fresh: &BtRowTicket) -> bool {
+        // Applies even after Back/new visit: a single reserved writer must
+        // settle, and no pre-terminal observation can authorize a retry.
+        matches!(self.phase(), BtDevicePhase::Terminal { at, .. } if fresh.observed_at > at)
+    }
+
+    fn matches_observation(&self, scope: RadioSettingsVisit, visit: u64, now: Instant,
+        ttl: Duration, observed: &BtRowTicket) -> bool
+    {
+        self.scope == scope && self.visit == visit && observed.observed_at >= self.ticket.observed_at
+            && observed.fresh(now, ttl) && observed.controller == self.ticket.controller
+            && self.ticket.target.same_object(&observed.target)
+    }
+
+    fn expected_state(&self, observed: &BtRowTicket) -> bool {
+        match self.ticket.mode {
+            BtRowAction::Disconnect => !observed.target.connected,
+            BtRowAction::Connect | BtRowAction::PairAndConnect => observed.target.paired && observed.target.connected,
+        }
+    }
+
+    fn matching_display(&self, scope: RadioSettingsVisit, visit: u64, now: Instant, ttl: Duration,
+        observed: &BtRowTicket) -> Option<BtDeviceDisplay>
+    {
+        if !self.matches_observation(scope, visit, now, ttl, observed) { return None; }
+        Some(match self.phase() {
+            BtDevicePhase::Requested => BtDeviceDisplay::Requested,
+            BtDevicePhase::Accepted(action) => BtDeviceDisplay::Accepted(action),
+            BtDevicePhase::Terminal { at, .. } if observed.observed_at <= at => BtDeviceDisplay::AwaitingReadback,
+            BtDevicePhase::Terminal { outcome: BtDeviceOutcome::Failed, .. } => BtDeviceDisplay::Failed,
+            BtDevicePhase::Terminal { outcome: BtDeviceOutcome::TimedOut, .. } => BtDeviceDisplay::TimedOut,
+            BtDevicePhase::Terminal { outcome: BtDeviceOutcome::Cancelled, .. } => BtDeviceDisplay::Cancelled,
+            BtDevicePhase::Terminal { outcome: BtDeviceOutcome::Succeeded, .. } => {
+                if self.expected_state(observed) { return None; } // Actual readback owns label.
+                BtDeviceDisplay::Unconfirmed
+            }
+        })
+    }
+
+    fn readout(&self, scope: RadioSettingsVisit, visit: u64, now: Instant, ttl: Duration,
+        observed: &BtRowTicket) -> Option<BtDeviceReadout>
+    {
+        self.matching_display(scope, visit, now, ttl, observed).map(|display| BtDeviceReadout {
+            operation: self.operation, scope, visit, ticket: observed.clone(), display,
+        })
+    }
+
+    fn terminal_notice(&self, scope: RadioSettingsVisit, visit: u64, now: Instant,
+        ttl: Duration, observed: &BtRowTicket) -> Option<&'static str>
+    {
+        if !self.matches_observation(scope, visit, now, ttl, observed) { return None; }
+        let BtDevicePhase::Terminal { at, outcome } = self.phase() else { return None; };
+        if observed.observed_at <= at
+            || self.terminal_reported.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
+        Some(match outcome {
+            BtDeviceOutcome::Succeeded if self.expected_state(observed) => t!("Bluetooth device state updated"),
+            BtDeviceOutcome::Succeeded => BtDeviceDisplay::Unconfirmed.label(),
+            BtDeviceOutcome::Failed => BtDeviceDisplay::Failed.label(),
+            BtDeviceOutcome::TimedOut => BtDeviceDisplay::TimedOut.label(),
+            BtDeviceOutcome::Cancelled => BtDeviceDisplay::Cancelled.label(),
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct BtDeviceVisit {
+    scope: RadioSettingsVisit,
+    generation: u64,
+    frame: u64,
+}
+
+// Settings may switch its category without replacing the entire Page. A gap
+// or actual leave of the ROOT Bluetooth surface is a new presentation visit,
+// even when account, App UI epoch and device address are otherwise the same.
+fn bt_device_visit_key(ctx: &egui::Context) -> Id {
+    Id::unique(("bp-bt-device-visit", ctx.viewport_id()))
+}
+
+fn observe_bt_device_visit(bp: &BigPicture, f: &Frame, ctx: &egui::Context,
+    scope: RadioSettingsVisit) -> Option<u64>
+{
+    observe_bt_device_visit_scope(ctx, scope, radio_settings_visit_live(bp, f, ctx, BLUETOOTH, scope))
+}
+
+fn observe_bt_device_visit_scope(ctx: &egui::Context, scope: RadioSettingsVisit, current: bool) -> Option<u64> {
+    let key = bt_device_visit_key(ctx);
+    let frame = ctx.cumulative_frame_nr();
+    ctx.data_mut(|d| {
+        if !current {
+            d.remove::<BtDeviceVisit>(key);
+            return None;
+        }
+        let old = d.get_temp::<BtDeviceVisit>(key);
+        let generation = if let Some(old) = old.filter(|old| old.scope == scope
+            && frame.checked_sub(old.frame).is_some_and(|gap| gap <= 1)) {
+            old.generation
+        } else {
+            BT_DEVICE_OPERATION.fetch_update(std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed, |id| id.checked_add(1)).ok()?
+        };
+        d.insert_temp(key, BtDeviceVisit { scope, generation, frame });
+        Some(generation)
+    })
+}
+
+fn bt_device_attempt_key(ctx: &egui::Context) -> Id {
+    Id::unique(("bp-bt-device-attempt", ctx.viewport_id()))
+}
+
+fn current_bt_device_attempt(ctx: &egui::Context) -> Option<std::sync::Arc<BtDeviceAttempt>> {
+    let key = bt_device_attempt_key(ctx);
+    ctx.data(|d| d.get_temp(key))
+}
+
+// Only this exact current candidate may create a worker. No automatic retry.
+fn reserve_bt_device_attempt(ctx: &egui::Context, scope: RadioSettingsVisit, visit: u64,
+    ticket: &BtRowTicket) -> Option<std::sync::Arc<BtDeviceAttempt>>
+{
+    let key = bt_device_attempt_key(ctx);
+    let visit_key = bt_device_visit_key(ctx);
+    let frame = ctx.cumulative_frame_nr();
+    ctx.data_mut(|d| {
+        if !d.get_temp::<BtDeviceVisit>(visit_key).is_some_and(|live|
+            live.scope == scope && live.generation == visit && live.frame == frame) {
+            return None;
+        }
+        if d.get_temp::<std::sync::Arc<BtDeviceAttempt>>(key)
+            .is_some_and(|attempt| !attempt.allows_new_request(ticket)) {
+            return None;
+        }
+        let attempt = BtDeviceAttempt::new(scope, visit, ticket.clone())?;
+        d.insert_temp(key, attempt.clone());
+        Some(attempt)
+    })
+}
+
+fn refresh_after_bt_device_terminal(bp: &mut BigPicture, ctx: &egui::Context,
+    scope: RadioSettingsVisit, visit: Option<u64>) {
+    let Some(attempt) = current_bt_device_attempt(ctx) else { return; };
+    let BtDevicePhase::Terminal { at, .. } = attempt.phase() else { return; };
+    // An old visit's result never resets, renames, or reports a new visit.
+    // The next real inventory publication still needs to postdate the write.
+    if attempt.scope != scope || Some(attempt.visit) != visit
+        || attempt.refresh_requested.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    if bp.settings.bt_cache.as_ref().is_none_or(|(sample, _)| *sample <= at) {
+        bp.settings.bt_cache = None;
+        bp.settings.bt_rx = None; // Existing ordinary readback path; not discovery.
+    }
+}
+
 // Return focus to an actual current row for the originally admitted object,
 // never resolve a delayed pairing prompt by address/name alone.
 pub(super) struct BtPairOrigin {
@@ -4266,6 +4694,7 @@ mod w25_bt_forget_tests {
                 path: "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF".into(), mac: "AA:BB:CC:DD:EE:FF".into(),
                 address_type: "public".into(), paired: true, connected: true,
             }],
+            device_readout: None,
         }
     }
     #[test]
@@ -4760,6 +5189,12 @@ fn bluetooth_refresh_row() -> Row {
 }
 
 pub(super) fn bluetooth_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
+    let scope = RadioSettingsVisit::current(bp, f, ctx);
+    let body_visit = observe_bt_device_visit(bp, f, ctx, scope);
+    refresh_after_bt_device_terminal(bp, ctx, scope, body_visit);
+    if let Some((_, snap)) = bp.settings.bt_cache.as_mut() {
+        snap.device_readout = None; // Raw inventory remains unchanged.
+    }
     if drain_receipts(f, &BT_RECEIPTS) {
         bp.settings.bt_forget_confirm = None;
         bp.settings.bt_cache = None;
@@ -4796,8 +5231,15 @@ pub(super) fn bluetooth_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Con
     } else {
         Duration::from_secs(6)
     };
+    // A returned/new visit cannot inherit the old transaction's display or
+    // result. Its first independent ordinary inventory read may nevertheless
+    // need to postdate that shared worker, before it may send a fresh request.
+    let post_terminal_probe = current_bt_device_attempt(ctx).is_some_and(|attempt| {
+        matches!(attempt.phase(), BtDevicePhase::Terminal { at, .. }
+            if bp.settings.bt_cache.as_ref().is_none_or(|(sample, _)| *sample <= at))
+    });
     if bp.settings.bt_rx.is_none()
-        && bp.settings.bt_cache.as_ref().is_none_or(|(at, _)| at.elapsed() > poll_ttl)
+        && (post_terminal_probe || bp.settings.bt_cache.as_ref().is_none_or(|(at, _)| at.elapsed() > poll_ttl))
     {
         bp.settings.bt_rx = Some(start_bluetooth_probe(f, ctx.clone()));
     }
@@ -4828,7 +5270,7 @@ pub(super) fn bluetooth_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Con
     let observed_radio = bluez_manager::find_bluetooth_rfkill(&snap.rfkill);
     let can_power = observed_radio.is_some_and(|r| !r.hard_blocked)
         && (snap.available || observed_radio.is_some_and(|r| r.soft_blocked));
-    let scope = RadioSettingsVisit::current(bp, f, ctx);
+    let attempt = current_bt_device_attempt(ctx);
     let scan_handle = bp.settings.bt_scan.as_ref().map(|session| session.worker());
     let scan_key = if scan_handle.is_some() { BT_SCAN_STOP_KEY } else { BT_SCAN_KEY };
     let quiet_off = steam_launcher && bluetooth_quiet_off(known_snapshot.then_some(&snap),
@@ -4946,14 +5388,40 @@ pub(super) fn bluetooth_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Con
             };
             let key = ticket.key();
             visit.rows.push(BtPresentedRow::Device(ticket.clone()));
-            let status_suffix = bt_typed_status(mode.label(dev.battery_pct), dev.kind);
+            let observed_now = Instant::now();
+            let own_readout = attempt.as_ref().and_then(|attempt| {
+                let body_visit = body_visit?;
+                if let Some(notice) = attempt.terminal_notice(scope, body_visit, observed_now, poll_ttl, &ticket) {
+                    f.actions.push(Action::Toast(notice.into()));
+                }
+                attempt.readout(scope, body_visit, observed_now, poll_ttl, &ticket)
+            });
+            let pending = own_readout.as_ref().is_some_and(|readout| readout.display.pending());
+            let status = own_readout.as_ref().map_or_else(|| mode.label(dev.battery_pct), |readout| {
+                if readout.display.pending() { readout.display.label().into() }
+                else { format!("{} · {}", readout.display.label(), mode.label(dev.battery_pct)) }
+            });
+            if let Some(readout) = own_readout {
+                if let Some((_, cache)) = bp.settings.bt_cache.as_mut() {
+                    cache.device_readout = Some(readout);
+                }
+            }
+            let status_suffix = bt_typed_status(status, dev.kind);
             out.push(Row::Button {
                 key,
-                icon: bt_device_icon(dev.kind),
+                icon: if pending { icons::CLOCK } else { bt_device_icon(dev.kind) },
                 label: format!("{} ({status_suffix})", dev.name),
                 danger: false,
                 checked: connected,
                 act: act(move |bp, f, ctx| {
+                    // A busy row remains a real focus target, but its old
+                    // confirm/pointer edge cannot queue another worker.
+                    if pending { return; }
+                    if current_bt_device_attempt(ctx).as_ref()
+                        .is_some_and(|attempt| !attempt.allows_new_request(&ticket)) {
+                        f.actions.push(Action::Toast(t!("Another Bluetooth change is pending").into()));
+                        return;
+                    }
                     bp.settings.bt_forget_confirm = None;
                     if !ticket.matches(bp.settings.bt_cache.as_ref(), Instant::now(), poll_ttl)
                         || !radio_settings_action(bp, f, ctx, BLUETOOTH, scope) || bp.osk_open()
@@ -4963,18 +5431,21 @@ pub(super) fn bluetooth_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Con
                     }
                     match mode.commands(&mac) {
                         Ok(list) => {
+                            if mode.needs_pair_session() && bp.settings.bt_pair_session.as_ref().is_some_and(|s| s.active()) {
+                                f.actions.push(Action::Toast(t!("Another Bluetooth change is pending").into()));
+                                return;
+                            }
+                            let Some(body_visit) = body_visit else { return; };
+                            let Some(attempt) = reserve_bt_device_attempt(ctx, scope, body_visit, &ticket) else { return; };
+                            ctx.request_repaint();
                             if mode.needs_pair_session() {
-                                if bp.settings.bt_pair_session.as_ref().is_some_and(|s| s.active()) {
-                                    f.actions.push(Action::Toast(t!("Another Bluetooth change is pending").into()));
-                                    return;
-                                }
                                 let session = bluez_manager::BtPairSession::new(mac.clone(), pair_name);
                                 bp.settings.bt_pair_origin = Some(BtPairOrigin::new(ticket.clone(), scope, &session));
                                 bp.settings.bt_pair_session = Some(session.clone());
                                 ctx.request_repaint();
-                                spawn_bt_job(f, ctx.clone(), list, rfkill_copy, Some(session), None, Some((ticket, poll_ttl)));
+                                spawn_bt_job(f, ctx.clone(), list, rfkill_copy, Some(session), None, Some((ticket, poll_ttl, attempt)));
                             } else {
-                                spawn_bt_job(f, ctx.clone(), list, rfkill_copy, None, None, Some((ticket, poll_ttl)));
+                                spawn_bt_job(f, ctx.clone(), list, rfkill_copy, None, None, Some((ticket, poll_ttl, attempt)));
                             }
                         }
                         Err(err) => f.actions.push(Action::Toast(err.to_string())),
@@ -5028,7 +5499,19 @@ pub(super) fn bluetooth_button_presentation(bp: &BigPicture, key: &str, now: Ins
         } else if dev.paired {
             format!("{} · {}", t!("Paired"), ticket.mode.label(None))
         } else { ticket.mode.label(None) };
-        let action = if forget { action } else { bt_typed_status(action, dev.kind) };
+        let action = if forget { action } else {
+            let action = snap.device_readout.as_ref().filter(|readout| {
+                readout.operation != 0 && readout.visit != 0 && readout.ticket == ticket
+                    && readout.scope.page_epoch == bp.page_focus_epoch
+                    && readout.scope.viewport == egui::ViewportId::ROOT
+                    && matches!(bp.page(), Page::Settings) && bp.settings.section == BLUETOOTH
+                    && bp.settings.bluetooth_overview_parent.is_none()
+            }).map_or(action.clone(), |readout| {
+                if readout.display.pending() { readout.display.label().into() }
+                else { format!("{} · {action}", readout.display.label()) }
+            });
+            bt_typed_status(action, dev.kind)
+        };
         let battery = dev.battery_pct.filter(|pct|
             !forget && !ticket.mode.needs_pair_session() && *pct <= 100);
         Some(BtButtonPresentation { name, action, battery })
@@ -7284,7 +7767,7 @@ pub(super) fn start_bluetooth_probe(
             _ => (Default::default(), vec![], vec![], false),
         };
         bluez_manager::apply_bluetooth_rfkill(&mut adapter, &rfkill);
-        let _ = tx.send(BluetoothProbeSnapshot { adapter, devices, rfkill, available, sampled_at, witnesses });
+        let _ = tx.send(BluetoothProbeSnapshot { adapter, devices, rfkill, available, sampled_at, witnesses, device_readout: None });
         ctx.request_repaint_of(egui::ViewportId::ROOT);
     });
     #[cfg(not(target_os = "linux"))]
@@ -7355,7 +7838,7 @@ fn spawn_bt_job(
     rfkill_entries: Vec<bluez_manager::RfkillEntry>,
     pair: Option<std::sync::Arc<bluez_manager::BtPairSession>>,
     forget: Option<BtForgetDevice>,
-    device: Option<(BtRowTicket, Duration)>,
+    device: Option<(BtRowTicket, Duration, std::sync::Arc<BtDeviceAttempt>)>,
 ) {
     #[cfg(target_os = "linux")]
     f.app._rt.spawn(async move {
@@ -7381,13 +7864,18 @@ fn spawn_bt_job(
             if cmds.iter().any(|cmd| cmd.args.first().is_some_and(|v| v == "remove")) {
                 return Err("Bluetooth forget requires confirmation".into());
             }
-            let mut target = if let Some((ticket, max_age)) = device.as_ref() {
-                if pair.is_some() != ticket.mode.needs_pair_session()
+            let mut target = if let Some((ticket, max_age, attempt)) = device.as_ref() {
+                if attempt.ticket != *ticket || pair.is_some() != ticket.mode.needs_pair_session()
                     || ticket.target.adapter != name || !ticket.fresh(Instant::now(), *max_age)
                     || ticket.mode.commands(&ticket.target.mac).map_err(|e| e.to_string())? != cmds
                     || bt_controller(&read_rfkill().await) != Some(ticket.controller.clone()) {
                     return Err("Bluetooth device action target changed".into());
                 }
+                // The true writer lock, original scoped ticket and exact
+                // validated arguments now belong to this operation number.
+                // Native bound methods still verify the actual daemon object.
+                attempt.accepted(attempt.operation, ticket.mode);
+                ctx.request_repaint_of(egui::ViewportId::ROOT);
                 Some(ticket.target.clone())
             } else { None };
             if target.is_none() && cmds.iter().any(|cmd| cmd.args.first().is_some_and(|verb|
@@ -7404,7 +7892,7 @@ fn spawn_bt_job(
                     host_output("rfkill", &cmd.args).await?;
                 } else {
                     if let Some(expected) = target.as_ref() {
-                        let (ticket, _) = device.as_ref().ok_or("Bluetooth device observation missing")?;
+                        let (ticket, _, attempt) = device.as_ref().ok_or("Bluetooth device observation missing")?;
                         if bt_controller(&read_rfkill().await) != Some(ticket.controller.clone()) {
                             return Err("Bluetooth controller changed or is blocked".into());
                         }
@@ -7414,6 +7902,10 @@ fn spawn_bt_job(
                             target = Some(bluez_manager::native::pair_device_with_agent(name, session.clone(), ctx.clone(), expected).await?);
                         } else {
                             if pair.as_ref().is_some_and(|s| !s.active()) { return Err("Pairing canceled".into()); }
+                            if pair.is_some() {
+                                attempt.accepted(attempt.operation, BtRowAction::Connect);
+                                ctx.request_repaint_of(egui::ViewportId::ROOT);
+                            }
                             bluez_manager::native::bound_device_action(&bus, name, &cmd, expected, pair.as_deref()).await?;
                         }
                     } else {
@@ -7422,13 +7914,35 @@ fn spawn_bt_job(
                 }
             }
             Ok::<(),String>(())
-        }).await.map_err(|_| t!("Bluetooth operation timed out").to_string()).and_then(|x| x);
-        if let Some(session) = pair { session.cancel(); }
-        receipt(&BT_RECEIPTS, result.map(|_| t!("Bluetooth device state updated").to_string()));
+        }).await;
+        // Preserve the original pair teardown-before-receipt ordering so the
+        // existing prompt return can park its exact source before refresh.
+        if let Some(session) = pair.as_ref() { session.cancel(); }
+        if let Some((_, _, attempt)) = device.as_ref() {
+            let outcome = match &result {
+                Ok(Ok(())) => BtDeviceOutcome::Succeeded,
+                Ok(Err(reason)) if pair.is_some() && reason == "Pairing canceled" => BtDeviceOutcome::Cancelled,
+                Ok(Err(_)) => BtDeviceOutcome::Failed,
+                Err(_) => BtDeviceOutcome::TimedOut,
+            };
+            attempt.finish(attempt.operation, Instant::now(), outcome);
+        } else {
+            let result = result.map_err(|_| t!("Bluetooth operation timed out").to_string()).and_then(|x| x);
+            receipt(&BT_RECEIPTS, result.map(|_| t!("Bluetooth device state updated").to_string()));
+        }
         ctx.request_repaint_of(egui::ViewportId::ROOT);
     });
     #[cfg(not(target_os = "linux"))]
-    { if let Some(session) = pair { session.cancel(); } let _ = (f, cmds, rfkill_entries, forget, device); receipt(&BT_RECEIPTS, Err(t!("Bluetooth unavailable").into())); ctx.request_repaint(); }
+    {
+        if let Some(session) = pair { session.cancel(); }
+        let _ = (f, cmds, rfkill_entries, forget);
+        if let Some((_, _, attempt)) = device {
+            attempt.finish(attempt.operation, Instant::now(), BtDeviceOutcome::Failed);
+        } else {
+            receipt(&BT_RECEIPTS, Err(t!("Bluetooth unavailable").into()));
+        }
+        ctx.request_repaint();
+    }
 }
 
 fn restore_modal_origin(bp: &mut BigPicture, origin: Id) {
@@ -7569,8 +8083,8 @@ fn restore_closed_bt_pair(
         return false;
     }
 
-    // BT_RECEIPTS retires the pre-action cache. Hand the already admitted
-    // origin to the existing focus-only parking path before that happens.
+    // The scoped device terminal retires the pre-action cache. Hand the
+    // already admitted origin to the existing focus-only parking path first.
     // Only a previously presented current row is eligible for immediate
     // focus; a fresh publication can independently restore the same object.
     let key = Id::unique(("bp-bt-presented-root", ctx.viewport_id()));
@@ -7815,12 +8329,19 @@ fn bt_pair_escape(ui: &Ui) -> bool {
 }
 
 pub(super) fn show_bt_pair_modal(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> bool {
+    // Keep a completed ordinary connection's pre-action sample retired even
+    // while another modal is painted. A Pair origin first restores its
+    // existing session-scoped focus, then the ordinary rows refresh.
+    let current_scope = RadioSettingsVisit::current(bp, f, ui.ctx());
+    let body_visit = observe_bt_device_visit(bp, f, ui.ctx(), current_scope);
+    if bp.settings.bt_pair_session.is_none() {
+        refresh_after_bt_device_terminal(bp, ui.ctx(), current_scope, body_visit);
+    }
     if show_bt_forget_modal(bp, ui, f) { return true; }
     let Some(session) = bp.settings.bt_pair_session.clone() else { return false };
     if bp.settings.section != BLUETOOTH || bp.settings.bluetooth_overview_parent.is_some() {
         bp.settings.cancel_bt_pair(); return false;
     }
-    let current_scope = RadioSettingsVisit::current(bp, f, ui.ctx());
     let prompt = session.visible_prompt();
     let lease = bp.settings.bt_pair_origin.as_ref().is_some_and(|bound|
         bound.owns_session(&session) && bound.current_parent(bp) && bound.scope == current_scope
