@@ -4170,7 +4170,7 @@ mod tests {
         assert!(pending_drawn && !denied_drawn && !empty_drawn, "empty/denied group draws no heading");
         assert!(pending > denied + 50.0, "pending is only the original skeleton");
         assert!((denied - empty).abs() < 1.0, "late denial draws no card or skeleton");
-        assert_eq!(store.view, View::Home);
+        assert!(store.view == View::Home, "late rating denial must preserve the Store home view");
     }
 
     #[test]
