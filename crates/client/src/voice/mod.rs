@@ -30,6 +30,7 @@
 //! Every asynchronous result belongs to its originating session and call.
 
 mod machine;
+mod duplex;
 pub mod local_monitor;
 
 pub use ::voice::ptt;
@@ -1140,7 +1141,7 @@ fn processing_edit(settings: &VoiceSettings, change: &VoiceSettingsChange)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum SettingsField { Input, Output, InputGain, OutputGain, Processing, Ptt, PttKey, PersonGain(SteamId), PersonMute(SteamId) }
+enum SettingsField { Input, Output, InputGain, OutputGain, Processing, Duplex, Ptt, PttKey, PersonGain(SteamId), PersonMute(SteamId) }
 
 impl SettingsField {
     fn of(change: &VoiceSettingsChange) -> Self {
@@ -1151,6 +1152,7 @@ impl SettingsField {
             InputGain(_) => Self::InputGain,
             OutputGain(_) => Self::OutputGain,
             NoiseGate { .. } | AutoGain { .. } => Self::Processing,
+            NoiseSuppression { .. } | EchoCancellation { .. } => Self::Duplex,
             PushToTalk(_) => Self::Ptt,
             PushToTalkKey(_) => Self::PttKey,
             PersonGain { who, .. } => Self::PersonGain(*who),
@@ -1710,6 +1712,7 @@ struct Runner {
     capture: Arc<CaptureControl>,
     capture_ticket: Option<(VoiceCallScope, u64)>,
     capture_proof: Option<InputCaptureProof>,
+    duplex: duplex::Tracker,
     engine_setup: u64,
     processing_seq: u64,
     processing_request: Option<ProcessingRequest>,
@@ -1753,6 +1756,7 @@ impl Runner {
             capture,
             capture_ticket: None,
             capture_proof: None,
+            duplex: Default::default(),
             engine_setup: 0,
             processing_seq: 0, processing_request: None, processing_proof: None,
             member_request: None, member_proof: None,
@@ -2585,6 +2589,7 @@ impl Runner {
         }
         self.capture_ticket = None;
         self.capture_proof = None;
+        self.duplex.retire();
         if let Some((scope, engine)) = self.engine.take() {
             let mut slot = self.capture.current.lock().unwrap();
             if slot
@@ -2878,7 +2883,8 @@ impl Runner {
 
     fn clear_input_capture(&mut self, machine: &mut Machine) -> bool {
         self.capture_proof = None;
-        machine.settings.readback.input_device.verified_route.take().is_some()
+        let duplex_changed = self.retire_duplex(machine);
+        machine.settings.readback.input_device.verified_route.take().is_some() || duplex_changed
     }
 
     fn engine_origin_matches(current_call: Option<VoiceCallScope>, current_engine: Option<(VoiceCallScope, u64)>,
@@ -3013,7 +3019,8 @@ impl Runner {
                 route_changed = true;
             }
         }
-        if machine.settings.readback.capture != capture || route_changed || output_changed || processing_changed || member_changed {
+        let duplex_changed = self.refresh_duplex(machine, false);
+        if machine.settings.readback.capture != capture || route_changed || output_changed || processing_changed || member_changed || duplex_changed {
             machine.settings.readback.capture = capture;
             if machine.settings.readback.session.is_some() {
                 voice_event(&self.sink, VoiceEvent::Settings(machine.settings.clone()));
@@ -3218,6 +3225,10 @@ impl Runner {
                 }
                 return;
             }
+            NoiseSuppression { .. } | EchoCancellation { .. } => {
+                self.edit_duplex(machine, ticket, change);
+                return;
+            }
             NoiseGate { .. } | AutoGain { .. } => {
                 let Some((gate, agc, capture)) = processing_edit(&machine.settings, &change) else {
                     self.settings_receipt(machine, ticket, change, Stale); return;
@@ -3327,6 +3338,7 @@ impl Runner {
         // capture proof can clear no_mic or set verified_route.
         if input {
             self.capture_proof = None;
+            self.retire_duplex(machine);
             let outcome = Self::apply_input_preference(machine, call, selection, available, live_route.map(|route| route.id.as_str()));
             if outcome == VoiceSettingsOutcome::Unavailable {
                 self.settings_receipt(machine, ticket, change, outcome);
@@ -3851,7 +3863,7 @@ async fn run(
     let mut machine = Machine::new(0, VoiceSettings::default());
     let mut runner = Runner::new(tx, sink, epoch, capture);
     loop {
-        let due = runner.status.due();
+        let due = runner.status.due().into_iter().chain(runner.duplex.due()).min();
         // One actor-owned deadline, not one spawned timer per status
         // toggle. Give already queued state/revocation messages priority.
         let msg = tokio::select! {
@@ -4249,6 +4261,40 @@ mod tests {
         let runner = Runner::new(tx, sink, Arc::new(AtomicU64::new(epoch)),
             Arc::new(CaptureControl::default()));
         (runner, rx, seen)
+    }
+
+    #[test]
+    fn w52_duplex_edit_requires_live_capture_and_never_grants_or_saves_from_a_stale_ticket() {
+        use model::voice::{VoiceDuplexReadback, VoiceDuplexScope};
+        let session = VoiceSessionScope { account: 1, epoch: 2 };
+        let (mut runner, mut rx, _seen) = offline_friend_runner(session.epoch);
+        let (mut machine, call) = w52_synthetic_voice_room(session);
+        machine.settings.readback.session = Some(session);
+        let scope = VoiceDuplexScope { call, capture: runner.capture.ticket(), stream: 1 };
+        let fake = VoiceDuplexReadback {
+            scope, noise_selected: false, echo_selected: false,
+            noise_applied: false, echo_applied: false,
+            sampled_at: std::time::Instant::now(), sampled_wall: std::time::SystemTime::now(),
+        };
+        let ticket = VoiceSettingsTicket { session, call: Some(call), revision: machine.settings.readback.revision, request: 1 };
+        machine.settings.readback.capture = Some((call, scope.capture));
+        machine.settings.readback.duplex_stream = scope.stream;
+        machine.settings.readback.duplex = Some(fake);
+        let config_before = (machine.settings.noise_gate, machine.settings.auto_gain_control, machine.settings.push_to_talk);
+        // Merely having a painted/stale readback cannot admit an Engine call.
+        // This runner has neither a live CM transport nor any Engine/capture.
+        runner.edit_settings(&mut machine, session, ticket, VoiceSettingsChange::NoiseSuppression { enabled: true, scope });
+        assert_eq!(machine.settings.readback.receipt.as_ref().unwrap().outcome, VoiceSettingsOutcome::Stale);
+        assert!(machine.settings.readback.duplex.is_none());
+        assert!(!machine.microphone_authorized() && machine.muted());
+        assert_eq!((machine.settings.noise_gate, machine.settings.auto_gain_control, machine.settings.push_to_talk), config_before);
+        assert_eq!(machine.settings.readback.revision, ticket.revision);
+        assert!(rx.try_recv().is_err()); // never queued a worker or save
+        let foreign = VoiceSettingsTicket { session: VoiceSessionScope { epoch: 3, ..session }, request: 2, ..ticket };
+        runner.edit_settings(&mut machine, foreign.session, foreign,
+            VoiceSettingsChange::EchoCancellation { enabled: true, scope });
+        assert_eq!(machine.settings.readback.receipt.as_ref().unwrap().ticket, ticket);
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

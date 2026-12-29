@@ -169,6 +169,9 @@ pub enum VoiceSettingsChange {
     /// The capture revision is a stale-intent fence, never permission to record.
     NoiseGate { level: VoiceGateLevel, capture: Option<u64> },
     AutoGain { enabled: bool, capture: Option<u64> },
+    /// Ephemeral processing selection, not microphone permission or a saved preference.
+    NoiseSuppression { enabled: bool, scope: VoiceDuplexScope },
+    EchoCancellation { enabled: bool, scope: VoiceDuplexScope },
     OutputGain(f32),
     PushToTalk(bool),
     PushToTalkKey(String),
@@ -181,6 +184,8 @@ pub enum VoiceSettingsOutcome {
     Applied,
     /// Preference only, not proof that a device stream is open.
     Preference,
+    /// Current capture configuration confirmed, not proof of processed PCM.
+    SelectedForCapture,
     Stale,
     Unavailable,
     Invalid,
@@ -203,6 +208,37 @@ pub struct VoiceDeviceReadback {
     pub verified_route: Option<(VoiceCallScope, String)>,
 }
 
+/// An exact actor-observed stream/route identity. Capture revision alone
+/// does not distinguish a new physical PTT press or a replaced endpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct VoiceDuplexScope {
+    pub call: VoiceCallScope,
+    pub capture: u64,
+    pub stream: u64,
+}
+
+/// Volatile settings projection of the real engine readback. The selected
+/// flags are not evidence of effects; the applied flags require actual frames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VoiceDuplexReadback {
+    pub scope: VoiceDuplexScope,
+    pub noise_selected: bool,
+    pub echo_selected: bool,
+    pub noise_applied: bool,
+    pub echo_applied: bool,
+    pub sampled_at: std::time::Instant,
+    pub sampled_wall: std::time::SystemTime,
+}
+
+impl VoiceDuplexReadback {
+    pub fn fresh_at(self, now: std::time::Instant, wall: std::time::SystemTime) -> bool {
+        let limit = std::time::Duration::from_millis(120);
+        let Some(age) = now.checked_duration_since(self.sampled_at) else { return false; };
+        let Ok(wall_age) = wall.duration_since(self.sampled_wall) else { return false; };
+        age < limit && wall_age < limit && age.abs_diff(wall_age) < std::time::Duration::from_millis(10)
+    }
+}
+
 /// Actor readback travels with the existing Settings event, never on disk.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct VoiceSettingsReadback {
@@ -213,6 +249,11 @@ pub struct VoiceSettingsReadback {
     /// as configured in a particular engine. This does not certify capture.
     pub processing_applied: Option<(VoiceCallScope, u64, VoiceGateLevel, bool)>,
     pub processing_pending: Option<VoiceSettingsTicket>,
+    /// Only the exact currently authorized, physically opened capture.
+    /// Retain the stream counter even after retirement so a delayed old
+    /// settings event cannot resurrect the selection.
+    pub duplex_stream: u64,
+    pub duplex: Option<VoiceDuplexReadback>,
     /// Missing while a fresh enumeration is still in flight or unavailable.
     pub inventory_revision: Option<u64>,
     pub input_device: VoiceDeviceReadback,
