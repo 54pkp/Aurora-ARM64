@@ -2228,9 +2228,11 @@ mod w40_library_filter_tests {
         assert!(!ready.checked);
         assert_eq!(player_filter_labels(i18n::Lang::English),
             ["Single-player games", "Local multiplayer (shared or split screen)"]);
+        // These are actual signed catalog entries, not the older
+        // fallback text used only when a translation is absent.
         assert_eq!(player_filter_labels(i18n::Lang::SimplifiedChinese),
-            ["单人游戏", "本地多人（同屏或分屏）"]);
-        assert_eq!(ready_filter_label(i18n::Lang::SimplifiedChinese), "准备就绪");
+            ["单人游戏", "本地多人游戏（共享屏幕或分屏）"]);
+        assert_eq!(ready_filter_label(i18n::Lang::SimplifiedChinese), "可启动");
         assert_eq!(library_filter_catalog_or("catalog", "English", "fallback"), "catalog");
         assert_eq!(library_filter_catalog_or("English", "English", "fallback"), "fallback");
         assert!(SteamOsFilter::CompatibleOrUntested.includes(Some(0)));
