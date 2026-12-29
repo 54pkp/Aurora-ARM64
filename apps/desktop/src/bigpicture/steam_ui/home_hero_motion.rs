@@ -881,7 +881,9 @@ pub(super) fn paint(
     // last selected app is still pending behind a resident Hero.
     let selected_resident = scene.active.as_ref().is_some_and(|a| a.app == app);
     let deferred = moving && scene.defers_retarget(now);
-    let picked = if boundary_blocked {
+    let picked = if boundary_blocked || !foreground {
+        // A covered Home can initially have no active layer, or be resized
+        // behind a drawer. Neither case starts selected/held/neighbor loads.
         // Preserve the actual painted composition during prepare, even if
         // the monitor changed between raw frames. Do not start another decode,
         // held resize or speculative neighbor while this admission is blocked.
@@ -1783,6 +1785,44 @@ mod tests {
         for id in frees {
             gpu.remove(&id);
         }
+    }
+
+    #[test]
+    fn w52_hero_covered_cold_home_never_requests_art_or_held_resize() {
+        let (ctx, fixture, cards, urls, mut initial) = w28_still_fixture_with_textures();
+        let mut gpu = std::collections::HashMap::new();
+        apply_hero_texture_frame(&mut initial, &mut gpu, &[]);
+        let small = egui::vec2(640., 320.);
+        let large = egui::vec2(1280., 640.);
+        fixture.set(&home_hero_uri(&urls[0], small, ctx.pixels_per_point()), true);
+        let mut draw = |size: egui::Vec2, foreground: bool, time: f64| {
+            let rect = Rect::from_min_size(egui::Pos2::ZERO, size);
+            let mut evidence = (None, Vec::new());
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(rect), time: Some(time), ..Default::default()
+            }, |ui| {
+                ui.set_clip_rect(rect);
+                let mut shapes = Vec::new();
+                let uri = paint(ui, rect, &cards, foreground.then_some(0), None, time, 1.,
+                    true, foreground, true, 1, &mut shapes);
+                let drawn = shapes.into_iter().filter_map(|s| match s {
+                    egui::Shape::Mesh(m) => Some((m.texture_id, m.vertices.iter().map(|v| v.color.a()).max().unwrap_or(0))),
+                    _ => None,
+                }).collect();
+                evidence = (uri, drawn);
+            });
+            apply_hero_texture_frame(&mut out.textures_delta, &mut gpu, &evidence.1);
+            evidence
+        };
+        let cold = draw(small, false, 0.0);
+        assert!(cold.0.is_none() && cold.1.is_empty(), "a covered cold Home did not load its ready still");
+        let live = draw(small, true, 0.1);
+        assert!(live.0.is_some() && !live.1.is_empty());
+        let covered = draw(large, false, 12.);
+        assert_eq!(covered, live, "covered resize keeps the already painted surface");
+        let scene = ctx.data(|d| d.get_temp::<Scene>(key())).unwrap();
+        assert!(scene.held_upgrade.is_none() && scene.warm_probe.is_none());
+        assert_eq!(draw(small, true, 42.), live, "resume samples the retained pose before advancing again");
     }
 
     #[test]
