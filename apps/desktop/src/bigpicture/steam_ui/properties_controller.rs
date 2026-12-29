@@ -1,5 +1,7 @@
 {
-    use crate::bigpicture::settings::property_input::PropertyInputPolicy;
+    use crate::bigpicture::settings::property_input::{
+        PROPERTY_INPUT_STATUS_LEN, PropertyConnectionSample, PropertyInputPolicy,
+    };
     use super::controller::property_readback::{
         property_connection_status, property_family_readout_policy,
     };
@@ -7,12 +9,11 @@
 
     let policy_access = has_manage_snapshot && id != 0 && !f.app.demo
         && property_preference_epoch(properties_owner, f.app.state.steam_id, f.app.state.launch_epoch).is_some();
+    let preferences_revision = client::preferences_revision();
     let settings = policy_access.then(client::controller_settings);
-    let override_mode = settings.as_ref().and_then(|config| {
-        let mode = client::app_controller(id);
-        let configured = config.app_overrides.get(&id).copied().unwrap_or(0);
-        verified_steam_input_mode(configured, mode)
-    });
+    let input_review = settings.as_ref()
+        .and_then(|config| verified_steam_input_review(id, config, preferences_revision));
+    let override_mode = input_review.map(|review| review.mode);
     let policy = PropertyInputPolicy::from_raw(override_mode);
     let origin = Id::unique(("bp-manage-controller", id));
     let live = crate::bigpicture::controller_property_account(&f.app.state)
@@ -97,7 +98,7 @@
         && !bp.stack.is_empty() && parent_scroll.0.is_finite() && parent_scroll.1.is_finite()
         && parent_scroll.0 >= 0.0 && parent_scroll.1 >= 0.0;
     let retire_link_focus = !configurator_available && bp.focus.current == Some(origin);
-    let (connections, devices) = if policy_access {
+    let (inspection_counts, devices, settled) = if policy_access {
         let pads = bp.pads;
         let (observed, settled) = bp.settings.observe_controllers(pads, ui.ctx());
         // The ordinary sampler already schedules its reconnect burst. Once
@@ -110,11 +111,11 @@
         // a transient gesture stamp, excluding live axes and battery state.
         let devices = observed.controllers.iter().fold(Id::new((pads, settled, observed.backend)),
             |stamp, pad| stamp.with((pad.backend, &pad.id, pad.vendor_id, pad.product_id, pad.slot)));
-        (property_connection_status(Some((observed, settled))), Some(devices))
+        (property_connection_status(Some((observed, settled))), Some(devices), settled)
     } else {
-        (property_connection_status(None), None)
+        (property_connection_status(None), None, false)
     };
-    let controller_scope = preference_key.map(|key| key.with((devices, connections)));
+    let controller_scope = preference_key.map(|key| key.with((devices, inspection_counts)));
     let link_scope = controller_scope.filter(|_| configurator_available && accepts_input(ui));
     let mut restoring_outer = false;
     let mut configuration_activated = false;
@@ -321,21 +322,21 @@
     };
     let input_scope = controller_scope
         .filter(|_| reason.is_none() && accepts_input(ui) && !restoring_outer)
-        .map(|key| key.with(override_mode));
+        .map(|key| key.with(input_review));
     let (steam_input_act, bottom) = selector(ui, &mut bp.focus, steam_input_id, y, card_detail_h,
         &override_title, Some(restart), ctrl_label, reason, input_scope);
     y = bottom + if odin_body { card_gap } else { 0.0 };
-    if steam_input_act {
+    if steam_input_act && let Some(review) = input_review {
+        opening_steam_input = Some(review);
         active_dropdown = Some(PropertiesDropdownKind::SteamInput);
         ui.ctx().request_repaint();
     }
 
     let globals = settings.as_ref().map(|v| &v.families);
-    // The existing overview cache remains the source for the mapped rows.
-    // Only the new Steam row uses the passive producer witness; rereading the
-    // overview cache cannot extend the life of a physical connection report.
+    // Keep the ordinary settling/gesture logic above; the display column,
+    // including Steam, uses one fresh observation from the passive producer.
     use crate::bigpicture::steam_ui::controller::property_readback::{
-        PropertyControllerStatus, PropertySteamControllerSample, property_controller_status_rows,
+        PropertyControllerStatus, property_controller_status_rows,
     };
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
@@ -345,7 +346,7 @@
     struct SteamStatusFeed {
         visible_at: Instant,
         retired: bool,
-        sample: Option<PropertySteamControllerSample>,
+        sample: Option<PropertyConnectionSample>,
     }
     struct SteamStatusWatch {
         scope: Id,
@@ -359,8 +360,8 @@
             let stop = Arc::downgrade(&subscription);
             let sink = Arc::clone(&feed);
             let guard = client::DetectionSnapshot::observe_inputs(move |snapshot| {
-                let now = Instant::now();
                 let mut feed = sink.lock().unwrap_or_else(|e| e.into_inner());
+                let now = Instant::now();
                 if now.saturating_duration_since(feed.visible_at) >= STEAM_STATUS_LEASE {
                     feed.retired = true;
                     feed.sample = None;
@@ -370,32 +371,32 @@
                     }
                     return;
                 }
-                if feed.sample.is_none_or(|sample| sample.refresh_due(now)) {
-                    feed.sample = Some(PropertySteamControllerSample::from_producer(snapshot, now));
-                }
+                // A source/topology change takes effect on this producer frame;
+                // never wait for (or refresh age from) the overview cache.
+                feed.sample = Some(PropertyConnectionSample::from_producer(feed.sample, snapshot, now));
             });
             *subscription.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(guard));
             Self { scope, feed, _subscription: subscription }
         }
 
-        fn visible_count(&self, now: Instant) -> Option<Option<usize>> {
+        fn visible_counts(&self, now: Instant) -> Option<Option<[Option<usize>; PROPERTY_INPUT_STATUS_LEN]>> {
             let mut feed = self.feed.lock().unwrap_or_else(|e| e.into_inner());
             if feed.retired || now.saturating_duration_since(feed.visible_at) >= STEAM_STATUS_LEASE {
                 return None;
             }
             feed.visible_at = now;
-            Some(feed.sample.and_then(|sample| sample.count_at(now)))
+            Some(feed.sample.and_then(|sample| sample.counts_at(now)))
         }
     }
 
     let steam_status_key = Id::unique(("properties-steam-controller-status", ui.ctx().viewport_id()));
-    let steam_connection = if policy_access {
+    let connection_counts = if policy_access {
         let scope = steam_status_key.with((properties_owner, f.app.state.launch_epoch, id,
-            bp.page_focus_epoch, bp.page_since.to_bits(), devices));
+            bp.page_focus_epoch, bp.page_since.to_bits(), bp.pads));
         let now = Instant::now();
         let current = ui.ctx().data(|d| d.get_temp::<Arc<SteamStatusWatch>>(steam_status_key));
         let result = current.as_ref().filter(|watch| watch.scope == scope)
-            .and_then(|watch| watch.visible_count(now));
+            .and_then(|watch| watch.visible_counts(now));
         let count = if let Some(count) = result {
             count
         } else {
@@ -404,11 +405,11 @@
             None
         };
         ui.ctx().request_repaint_after(Duration::from_millis(250));
-        count
+        if settled { count } else { None }
     } else {
         ui.ctx().data_mut(|d| d.remove::<Arc<SteamStatusWatch>>(steam_status_key));
         None
-    };
+    }.unwrap_or([None; PROPERTY_INPUT_STATUS_LEN]);
 
     // One status panel, separate configured policy and observed connection.
     // Scanned device names, paths and IDs are deliberately not UI data.
@@ -439,8 +440,7 @@
     ];
     // All three real status columns wrap independently. Reserve the maximum
     // measured line height per row before painting or positioning later fields.
-    let counts = connections.into_iter().chain([steam_connection]);
-    let measured: Vec<_> = rows.into_iter().zip(counts)
+    let measured: Vec<_> = rows.into_iter().zip(connection_counts)
         .map(|(row, count)| {
             use client::ControllerFamily::*;
             use PropertyControllerStatus::*;

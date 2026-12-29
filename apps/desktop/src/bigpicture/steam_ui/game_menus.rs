@@ -3246,6 +3246,7 @@ struct PropertiesDropdownSession {
     input: PropertiesDropdownInput,
     preference_key: Option<Id>,
     back: Option<PropertiesPickerReturn>,
+    steam_input_review: Option<SteamInputReview>,
     // Resolution's real extra supported modes share the same owner/visit
     // ticket. Entering/leaving the sub-list never performs a save.
     resolution_more: bool,
@@ -3266,7 +3267,7 @@ impl PropertiesDropdownSession {
             .then_some(Self {
                 scope, kind, last_frame: frame, opened_frame: frame,
                 input: PropertiesDropdownInput::default(), preference_key: None, back: None,
-                resolution_more: false,
+                steam_input_review: None, resolution_more: false,
             })
     }
 
@@ -4572,6 +4573,44 @@ fn property_preference_key(
 
 fn verified_steam_input_mode(configured: u8, observed: u8) -> Option<u8> {
     (configured == observed && steam_input_choice_index(observed).is_some()).then_some(observed)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct SteamInputReview {
+    mode: u8,
+    family_mask: u32,
+    revision: u64,
+}
+
+impl SteamInputReview {
+    fn current(self, observed: Option<Self>) -> bool {
+        observed == Some(self)
+    }
+}
+
+fn verified_steam_input_review(
+    id: AppId, config: &client::ControllerSettings, revision: u64,
+) -> Option<SteamInputReview> {
+    let configured = config.app_overrides.get(&id).copied().unwrap_or(0);
+    let mode = verified_steam_input_mode(configured, client::app_controller(id))?;
+    (revision == client::preferences_revision()).then_some(SteamInputReview {
+        mode, family_mask: config.families.bitmask(), revision,
+    })
+}
+
+fn current_steam_input_review(id: AppId) -> Option<SteamInputReview> {
+    let revision = client::preferences_revision();
+    verified_steam_input_review(id, &client::controller_settings(), revision)
+}
+
+fn commit_steam_input_review(
+    opening: Option<SteamInputReview>, current: Option<SteamInputReview>, choice: u8,
+    apply: impl FnMut(u8) -> Option<(u8, u8)>,
+) -> bool {
+    opening.is_some_and(|review| review.current(current)
+        && super::super::settings::property_input::commit_property_steam_input(
+            review.mode, review.mode, choice, apply,
+        ))
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -7460,6 +7499,7 @@ fn draw_properties_inner(
     let dropdown_key = properties_dropdown_key();
     let mut dropdown_session = ui.ctx().data(|d| d.get_temp::<PropertiesDropdownSession>(dropdown_key));
     let mut active_dropdown: Option<PropertiesDropdownKind> = None;
+    let mut opening_steam_input = None;
     // No disconnected/default provider or a demo may authorize a native
     // preference write. This narrows the old app-only modal cache.
     let dropdown_owner = identity::viewer(&f.app.state).filter(|_| {
@@ -7829,6 +7869,22 @@ fn draw_properties_inner(
         }
     }
 
+    // Do not replay stale family status or let a held edge select from it.
+    // The same eligible parent can restore its real selector on this paint.
+    if let Some(sheet) = dropdown_session.filter(|sheet| sheet.kind == PropertiesDropdownKind::SteamInput) {
+        let live = current_steam_input_review(id);
+        if !sheet.steam_input_review.is_some_and(|review| review.current(live)) {
+            reflow_opener = live.is_some().then_some(sheet.kind.origin(id));
+            retire_properties_dropdown(ui.ctx());
+            dropdown_session = None;
+            retired_dropdown = true;
+            bp.focus.take_press();
+            bp.focus.set_first_page_entry(false);
+            bp.focus.current = Some(bp.manage.property_tab.id());
+            ui.ctx().request_repaint();
+        }
+    }
+
     // If a verified dropdown is open, paint passive background chrome and
     // route exclusive gamepad focus into the existing shared overlay renderer.
     if let Some(sheet) = dropdown_session && !replay_parent_ink(ui, live_scope, orig_view, orig_s) {
@@ -7922,10 +7978,8 @@ fn draw_properties_inner(
                 usize::from(normalize_update_policy(snap.background)),
             ),
             PropertiesDropdownKind::SteamInput => {
-                let config = client::controller_settings();
-                let configured = config.app_overrides.get(&id).copied().unwrap_or(0);
-                let selected = verified_steam_input_mode(configured, client::app_controller(id))
-                    .and_then(steam_input_choice_index).unwrap_or(usize::MAX);
+                let selected = sheet.steam_input_review
+                    .and_then(|review| steam_input_choice_index(review.mode)).unwrap_or(usize::MAX);
                 (t!("Steam Input"), vec![
                     t!("Disable Steam Input"),
                     t!("Use the default settings"),
@@ -7938,7 +7992,7 @@ fn draw_properties_inner(
         let signature = Id::new(("properties-dropdown-options", sheet.scope, dd_kind,
             dd_title, &options, selected, &choices, &language_codes,
             resolution_cfg.as_ref().map(display_preference_value),
-            (sheet.resolution_more, resolution_more_item),
+            (sheet.resolution_more, resolution_more_item), sheet.steam_input_review,
             (dd_kind == PropertiesDropdownKind::Language).then(|| (
                 snap.language.as_str(), installed_language.as_deref(),
                 snap.branch.as_str(), &bp.manage.installed_build,
@@ -8062,13 +8116,9 @@ fn draw_properties_inner(
                         }
                     }
                     PropertiesDropdownKind::SteamInput => {
-                        let config = client::controller_settings();
-                        let live = verified_steam_input_mode(config.app_overrides.get(&id).copied().unwrap_or(0),
-                            client::app_controller(id));
-                        if let (Some(expected), Some(choice), Some(live)) =
-                            (steam_input_choice_value(selected), steam_input_choice_value(idx), live)
-                            && !super::super::settings::property_input::commit_property_steam_input(
-                                expected, live, choice, |value| {
+                        if let Some(choice) = steam_input_choice_value(idx)
+                            && !commit_steam_input_review(
+                                sheet.steam_input_review, current_steam_input_review(id), choice, |value| {
                                     with_library(f.app, f.actions, |lib, _| {
                                         lib.set_game_controller(id, value);
                                         (client::app_controller(id),
@@ -10237,6 +10287,14 @@ fn draw_properties_inner(
         }
         let scope = live_scope?;
         let mut sheet = PropertiesDropdownSession::new(scope, kind, frame)?;
+        if kind == PropertiesDropdownKind::SteamInput {
+            let review = opening_steam_input?;
+            if !review.current(current_steam_input_review(id)) {
+                ui.ctx().request_repaint();
+                return None;
+            }
+            sheet.steam_input_review = Some(review);
+        }
         sheet.back = Some(PropertiesPickerReturn::capture(
             bp, ui.ctx(), scope, f.app.state.launch_epoch, kind.origin(id),
         ));
@@ -14036,6 +14094,7 @@ mod tests {
             let sheet = PropertiesDropdownSession {
                 scope, kind, last_frame: frame, opened_frame: frame,
                 input: PropertiesDropdownInput::default(), preference_key, resolution_more: false,
+                steam_input_review: None,
                 back: Some(PropertiesPickerReturn::capture(&bp, &ctx, scope, 1, kind.origin(42))),
             };
             assert!(sheet.preference_current(preference_key));
@@ -15632,6 +15691,77 @@ mod tests {
                 assert_eq!(cfg.resolution_override, resolution);
             }
         }
+    }
+
+    #[test]
+    fn w52_steam_input_review_rejects_new_defaults_modes_and_generation() {
+        let review = SteamInputReview { mode: 0, family_mask: 0b1111, revision: 7 };
+        assert_eq!(steam_input_choice_index(review.mode), Some(1));
+        assert_eq!(steam_input_choice_value(0), Some(2));
+        assert_eq!(steam_input_choice_value(1), Some(0));
+        assert_eq!(steam_input_choice_value(2), Some(1));
+        for changed in [
+            None,
+            Some(SteamInputReview { family_mask: 0b0111, ..review }),
+            Some(SteamInputReview { mode: 2, ..review }),
+            Some(SteamInputReview { revision: 8, ..review }),
+        ] {
+            assert!(!commit_steam_input_review(Some(review), changed, 1, |_| panic!("stale review wrote")));
+        }
+        assert!(commit_steam_input_review(Some(review), Some(review), 0, |_| panic!("unchanged review wrote")));
+        let mut wrote = None;
+        assert!(commit_steam_input_review(Some(review), Some(review), 1, |choice| {
+            wrote = Some(choice);
+            Some((choice, choice))
+        }));
+        assert_eq!(wrote, Some(1));
+    }
+
+    #[test]
+    fn w52_steam_input_dropdown_150_bottom_cancel_and_back_restore_own_selector() {
+        let ctx = w09_h6_picker_context();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 450.0));
+        // Force the real D01 painter to scroll down to its trailing Cancel row.
+        let bounds = Rect::from_min_max(pos2(0.0, 88.0), pos2(800.0, 323.0));
+        let title = "Steam input fixture";
+        let labels = ["Disable Steam Input", "Use default settings", "Enable Steam Input"];
+        let mut focus = Focus::default();
+        let cancel = properties_dropdown_cancel_id(title);
+        for confirm in [false, true] {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                focus.current = Some(cancel);
+                focus.begin(ui, None, confirm);
+                let outcome = paint_properties_d01_dropdown(
+                    ui, &mut focus, screen, bounds, title, &labels, 1, true, false, 1.5,
+                );
+                assert_eq!(outcome, if confirm { SpDropdownOutcome::Cancelled } else { SpDropdownOutcome::Open });
+                let (rect, _) = focus.focused().expect("the trailing Cancel is in the visible focus geometry");
+                assert!(bounds.contains_rect(rect) && rect.height() >= 48.0 * 1.5 - 0.1);
+            });
+            out.textures_delta.clear();
+        }
+
+        let mut bp = BigPicture::default();
+        bp.open(Page::GameManage(42), 1.0);
+        bp.manage.property_tab = GamePropertiesTab::Controller;
+        let kind = PropertiesDropdownKind::SteamInput;
+        let scope = PropertiesDropdownScope { owner: 7, app: 42, visit: bp.page_since.to_bits(), tab: kind.tab() };
+        let frame = ctx.cumulative_frame_nr();
+        let mut sheet = PropertiesDropdownSession::new(scope, kind, frame).unwrap();
+        sheet.back = Some(PropertiesPickerReturn::capture(&bp, &ctx, scope, 1, kind.origin(42)));
+        sheet.preference_key = Some(Id::new(scope));
+        sheet.steam_input_review = Some(SteamInputReview { mode: 0, family_mask: 15, revision: 7 });
+        ctx.data_mut(|d| d.insert_temp(properties_dropdown_key(), sheet));
+        assert!(!dismiss_ordinary_properties_dropdown_on_back(&mut bp, &ctx, Some(8)));
+        assert!(dismiss_ordinary_properties_dropdown_on_back(&mut bp, &ctx, Some(7)));
+        assert!(matches!(bp.page(), Page::GameManage(42)));
+        assert_eq!(bp.focus.current, Some(GamePropertiesTab::Controller.id()));
+        let opener = properties_picker_return_opener(&bp, &ctx, Some(scope), 1).expect("same parent ticket");
+        restore_properties_picker_opener(&mut bp.focus, opener);
+        assert_eq!(bp.focus.current, Some(kind.origin(42)));
+        assert!(!bp.focus.take_press());
+        assert_eq!(properties_picker_return_opener(&bp, &ctx, Some(scope), 2), None);
+        assert!(!dismiss_ordinary_properties_dropdown_on_back(&mut bp, &ctx, Some(7)));
     }
 
     #[test]
