@@ -839,6 +839,7 @@ pub(super) fn consume_active_settings_back(bp: &mut BigPicture) -> bool {
         bp.settings.eject_back_pending = true;
         return true;
     }
+    if account::consume_signout_review_back(bp) { return true; }
     if downloads::reserve_cap_back(bp) { return true; }
     if matches!(bp.page(), Page::Settings) {
         if system::cancel_pair_back(bp) { return true; }
