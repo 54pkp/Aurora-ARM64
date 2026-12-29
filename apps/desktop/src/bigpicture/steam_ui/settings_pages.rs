@@ -2179,6 +2179,62 @@ mod row_renderer {
         )
     }
 
+    // SYSTEM primary OS update face, not a new action or provider.
+    struct OsUpdateFace {
+        left: std::sync::Arc<egui::Galley>, right: std::sync::Arc<egui::Galley>,
+        pad: f32, gap: f32, bw: f32, bh: f32, height: f32, stacked: bool,
+    }
+    impl OsUpdateFace {
+        fn measure(q: &Painter, caption: &str, width: f32, s: f32, font: egui::FontId) -> Self {
+            let s=primitives::sanitize_scale(s);
+            let pad=steam_skin_settings::settings_field_inset(width,s);
+            let inner=(width-2.0*pad).max(1.0);
+            let gap=12.0*s;
+            let bw=(250.0*s).min(inner);
+            let stacked=inner<390.0*s;
+            let left=layout_wrapped(q,t!("Software Updates"),font.clone(),steam_skin_settings::COLOR_SETTING_LABEL,
+                if stacked { inner } else { (inner-bw-gap).max(1.0) },usize::MAX);
+            let right=layout_wrapped(q,caption,font,Color32::PLACEHOLDER,(bw-16.0*s).max(1.0),usize::MAX);
+            let bh=(right.size().y+12.0*s).max(40.0*s);
+            let body=if stacked { left.size().y+gap+bh } else { left.size().y.max(bh) };
+            Self {left,right,pad,gap,bw,bh,height:(body+20.0*s).max(64.0*s).max(paint::MIN_HIT_TARGET_PX),stacked}
+        }
+        fn regions(&self,row:Rect)->(Rect,Rect) {
+            let body=if self.stacked {self.left.size().y+self.gap+self.bh}else{self.left.size().y.max(self.bh)};
+            let top=row.center().y-body*0.5;
+            let right=row.right()-self.pad;
+            let btn=Rect::from_min_size(pos2(right-self.bw,if self.stacked {top+self.left.size().y+self.gap}else{row.center().y-self.bh*0.5}),vec2(self.bw,self.bh));
+            let y=if self.stacked {top}else{row.center().y-self.left.size().y*0.5};
+            let label=Rect::from_min_max(pos2(row.left()+self.pad,y),pos2(if self.stacked {right}else{btn.left()-self.gap},y+self.left.size().y));
+            (label,btn)
+        }
+        fn paint(&self,q:&Painter,row:Rect,focus:bool,enabled:bool,s:f32)->Rect {
+            let (label,btn)=self.regions(row);
+            let p=q.with_clip_rect(row.intersect(q.clip_rect()));
+            p.with_clip_rect(label.intersect(p.clip_rect())).galley(label.min,self.left.clone(),steam_skin_settings::COLOR_SETTING_LABEL);
+            let ink=if enabled {settings_paint::paint_action_button_face(&p,btn,focus,s)}else{
+                p.rect_filled(btn,paint::radius(2.0*s),Color32::from_rgb(30,33,38)); SpPalette::GREYNEUTRAL_11
+            };
+            p.with_clip_rect(btn.intersect(p.clip_rect())).galley(btn.center()-self.right.size()*0.5,self.right.clone(),ink);
+            btn
+        }
+    }
+    #[test]
+    fn w50_os_update_primary_face_keeps_actual_full_right_face() {
+        let ctx=egui::Context::default(); ui::install_fonts(&ctx);
+        let mut out=ctx.run_ui(egui::RawInput::default(),|ui|{
+            for s in [1.0,1.25,1.5] { for width in [320.0,1000.0] {
+                let face=OsUpdateFace::measure(ui.painter(),"Check for updates",width,s,egui::FontId::proportional(16.0*s));
+                let row=Rect::from_min_size(pos2(0.0,0.0),vec2(width,face.height));
+                let (a,b)=face.regions(row);
+                assert!(row.contains_rect(a)&&row.contains_rect(b)&&!a.intersects(b));
+                assert!(!face.left.elided&&!face.right.elided);
+                if width==1000.0 { assert!((b.width()-250.0*s).abs()<0.01); }
+            }}
+        });
+        out.textures_delta.clear();
+    }
+
     // The page renderer lives under bigpicture::settings, not steam_ui.
     // Exercise its exact shared helper interface without exposing it outside
     // BigPicture or replacing the controlled paint-pass readback.
@@ -2984,6 +3040,19 @@ mod row_renderer {
                         y = r.bottom();
                     }
                     Row::Info { label, value } => {
+                        if steam_skin && steam_launcher && section==SYSTEM && label==t!("Software Updates")
+                            && (value==t!("Checking")||value==t!("Check for updates"))
+                        {
+                            let face=OsUpdateFace::measure(&q,&value,width,control_scale,field_label_font.clone());
+                            let r=column.next(&mut y,face.height,row_gap);
+                            let id=Id::unique(("bp-status",section,label.as_str()));
+                            let bounds=(id,r.top()-row_top,r.bottom()-row_top);
+                            let index=rendered_rows.len(); rendered_rows.push(bounds); first_row.get_or_insert(bounds);
+                            let hit=steam_settings_row_item(&mut bp.focus,&child,&q,id,r,row_clip,row_scale,calibrated||gap2);
+                            if hit.focused {bp.settings.last_row_index=Some(index);reveal=Some(bounds);}
+                            face.paint(&q,r,false,false,control_scale);
+                            continue;
+                        }
                         if section == OVERLAY && steam_launcher && super::in_game::screenshot_heading(&label, &value) {
                             let heading = settings_paint::section_subheader_rect(pos2(x, y), width, control_scale, false);
                             settings_paint::paint_section_subheader(&q, heading, &label,
@@ -3750,6 +3819,23 @@ mod row_renderer {
                         if next_step.is_some() { picked_step = next_step; }
                     }
                     Row::Button { key, icon, label, danger, checked, act } => {
+                        if steam_skin && steam_launcher && section==SYSTEM
+                            && matches!(key.as_str(),"sys-os-update-read-retry"|"sys-os-review-release")
+                        {
+                            let face=OsUpdateFace::measure(&q,&label,width,control_scale,field_label_font.clone());
+                            let r=column.next(&mut y,face.height,row_gap);
+                            let title=t!("Software Updates");
+                            let (id,hit,shown)=register_row(bp,&child,&mut rendered_rows,&mut first_row,&mut reveal,&key,r,title);
+                            if let Some(response)=&hit.response {
+                                let accessible=format!("{title} · {label}");
+                                response.widget_info(||egui::WidgetInfo::labeled(egui::Role::Button,!skin_overlay&&child.is_enabled(),&accessible));
+                            }
+                            steam_skin_settings::paint_settings_field_card(&q,shown,hit.focused,row_scale);
+                            let button=face.paint(&q,shown,hit.focused&&!skin_overlay,true,control_scale);
+                            dispatch_body(&child,&mut picked,f.actions,id,&hit,shown,Some(button),
+                                !skin_overlay&&child.is_enabled()&&!child.ctx().will_discard()&&row_clip.contains_rect(button),None,act);
+                            continue;
+                        }
                         if steam_skin && steam_launcher && section == OVERLAY
                             && let Some((caption,available))=super::in_game::hotkey_card_value(f.app,&key)
                         {
