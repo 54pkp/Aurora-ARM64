@@ -16,8 +16,14 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-const MAX_BYTES: u64 = 16 * 1024 * 1024;
+pub(crate) const MAX_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_PIXELS: u64 = 32 * 1024 * 1024;
+pub(crate) const MAX_SIDE: u32 = 8192;
+
+pub(crate) fn bounded_dimensions(width: u32, height: u32) -> bool {
+    width != 0 && height != 0 && width <= MAX_SIDE && height <= MAX_SIDE
+        && u64::from(width) * u64::from(height) <= MAX_PIXELS
+}
 const MAX_ENTRIES: usize = 512;
 const MAX_CACHED_BYTES: usize = 32 * 1024 * 1024;
 const REVALIDATE: Duration = Duration::from_secs(5);
@@ -80,6 +86,7 @@ struct Slot {
     revision: u64,
     request: Option<u64>,
     mutation: Option<u64>,
+    mutation_dirty: bool,
     next_probe: Instant,
     touched: Instant,
     painted: Option<Instant>,
@@ -91,7 +98,7 @@ struct Slot {
 impl Slot {
     fn new(now: Instant) -> Self {
         Self {
-            revision: ticket(), request: None, mutation: None,
+            revision: ticket(), request: None, mutation: None, mutation_dirty: false,
             next_probe: now, touched: now, painted: None, capacity_hint: None,
             prefer_mutation: false, ready: None, waiters: Vec::new(),
         }
@@ -273,7 +280,8 @@ impl Registry {
     }
 
     fn apply_mutation(&mut self, key: ArtKey, id: u64) {
-        let _ = self.pull_source(key);
+        // An accepted selection is not a successful write. Keep the previous
+        // immutable source usable while the worker validates this operation.
         if let Some(slot) = self.slots.get_mut(&key) {
             slot.revision = id;
             slot.request = None;
@@ -289,11 +297,32 @@ impl Registry {
             return None;
         }
         slot.mutation = None;
-        // An explicit change/reset retires the old URI immediately and does
-        // not wait for the passive capacity cooldown.
+        slot.mutation_dirty = false;
+        // Permit immediate worker readback or a fresh asynchronous probe.
         slot.prefer_mutation = true;
         slot.next_probe = now;
         Some(std::mem::take(&mut slot.waiters))
+    }
+
+    fn settle_mutation(
+        &mut self, key: ArtKey, id: u64, root: &Path, readback: MutationReadback, now: Instant,
+    ) -> Option<(ChangeStatus, Vec<Wake>, Option<String>)> {
+        let mut wakes = self.finish_mutation(key, id, now)?;
+        let old = self.slots[&key].ready.as_ref().map(|s| s.uri.clone());
+        let mut status = readback.status;
+        if let Some(found) = readback.publication {
+            let desired = found.as_ref().map(|s| s.uri.clone());
+            // Same revision/key checks and byte-capacity accounting as a probe.
+            self.slots.get_mut(&key)?.request = Some(id);
+            wakes.extend(self.publish(&Probe { key, revision: id, id }, root, found, now));
+            if status == ChangeStatus::Applied
+                && self.slots[&key].ready.as_ref().map(|s| &s.uri) != desired.as_ref()
+            {
+                status = ChangeStatus::Failed(ChangeError::Readback);
+            }
+        }
+        let retired = old.filter(|uri| self.source_for(uri).is_none());
+        Some((status, wakes, retired))
     }
 }
 
@@ -515,9 +544,7 @@ fn read_source(root: &Path, app: model::AppId, kind: &str, ext: &str, revision: 
     }
     let dims = image::ImageReader::new(std::io::Cursor::new(&bytes))
         .with_guessed_format().ok()?.into_dimensions().ok()?;
-    if dims.0 == 0 || dims.1 == 0 || dims.0 > 8192 || dims.1 > 8192
-        || u64::from(dims.0) * u64::from(dims.1) > MAX_PIXELS
-    {
+    if !bounded_dimensions(dims.0, dims.1) {
         return None;
     }
     let identity = Registered { path, app, kind, ext, stamp: before };
@@ -528,7 +555,209 @@ fn read_source(root: &Path, app: model::AppId, kind: &str, ext: &str, revision: 
 }
 
 struct Probe { key: ArtKey, revision: u64, id: u64 }
-struct Mutation { key: ArtKey, id: u64, wake: Wake, apply: Box<dyn FnOnce() + Send> }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ChangeError {
+    InvalidImage,
+    Source,
+    Storage,
+    Incomplete,
+    Readback,
+    Busy,
+    Unavailable,
+    Superseded,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ChangeStatus {
+    Pending,
+    Applied,
+    Failed(ChangeError),
+}
+
+#[derive(Clone)]
+pub(crate) struct ChangeReceipt {
+    key: ArtKey,
+    state: Arc<Mutex<ChangeStatus>>,
+}
+
+impl ChangeReceipt {
+    fn pending(key: ArtKey) -> Self {
+        Self { key, state: Arc::new(Mutex::new(ChangeStatus::Pending)) }
+    }
+
+    pub(crate) fn status(&self) -> ChangeStatus {
+        *self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn finish(&self, status: ChangeStatus) {
+        *self.state.lock().unwrap_or_else(|e| e.into_inner()) = status;
+    }
+}
+
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ChangeOperation {
+    Import,
+    Reset,
+}
+
+// Keyed by current owner/login + app + the Properties arrival/visit and kept
+// in one viewport only. A gap in the art tab's live frames retires old receipts.
+type ChangeBinding = (model::SteamId, u64, model::AppId, u64, u64);
+
+#[derive(Clone)]
+struct ChangeRow {
+    operation: ChangeOperation,
+    receipt: Result<ChangeReceipt, ChangeError>,
+    reset_focus_consumed: bool,
+}
+
+impl ChangeRow {
+    fn status(&self) -> ChangeStatus {
+        self.receipt.as_ref().map_or_else(|error| ChangeStatus::Failed(*error), ChangeReceipt::status)
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct ChangeFeedback {
+    scope: ChangeBinding,
+    seen_frame: u64,
+    rows: [Option<ChangeRow>; 3],
+}
+
+impl ChangeFeedback {
+    fn key(ctx: &egui::Context) -> egui::Id {
+        egui::Id::new(("w52-steam-custom-art-receipts", ctx.viewport_id()))
+    }
+
+    fn observe(previous: Option<Self>, scope: ChangeBinding, frame: u64) -> Self {
+        if let Some(mut previous) = previous.filter(|p| {
+            p.scope == scope && (p.seen_frame == frame || p.seen_frame.checked_add(1) == Some(frame))
+        }) {
+            previous.seen_frame = frame;
+            return previous;
+        }
+        Self { scope, seen_frame: frame, rows: [None, None, None] }
+    }
+
+    pub(crate) fn begin(ctx: &egui::Context, scope: Option<ChangeBinding>) -> Option<Self> {
+        let key = Self::key(ctx);
+        let frame = ctx.cumulative_frame_nr();
+        ctx.data_mut(|d| {
+            if let Some(scope) = scope {
+                Some(Self::observe(d.get_temp::<Self>(key), scope, frame))
+            } else {
+                d.remove::<Self>(key);
+                None
+            }
+        })
+    }
+
+    pub(crate) fn save(self, ctx: &egui::Context) {
+        let key = Self::key(ctx);
+        ctx.data_mut(|d| d.insert_temp(key, self));
+    }
+
+    fn index(kind: &str) -> Option<usize> {
+        match kind {
+            "capsule" => Some(0),
+            "hero" => Some(1),
+            "logo" => Some(2),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn record(
+        &mut self, kind: &str, operation: ChangeOperation, receipt: Result<ChangeReceipt, ChangeError>,
+    ) {
+        let (Some(kind), Some(index)) = (approved_kind(kind), Self::index(kind)) else { return };
+        if receipt.as_ref().is_ok_and(|r| r.key != (self.scope.2, kind)) {
+            return;
+        }
+        self.rows[index] = Some(ChangeRow { operation, receipt, reset_focus_consumed: false });
+    }
+
+    pub(crate) fn status(&self, kind: &str) -> Option<(ChangeOperation, ChangeStatus)> {
+        let row = self.rows[Self::index(kind)?].as_ref()?;
+        Some((row.operation, row.status()))
+    }
+
+    pub(crate) fn take_applied_reset(&mut self, kind: &str) -> bool {
+        let Some(row) = Self::index(kind).and_then(|index| self.rows[index].as_mut()) else { return false };
+        if row.operation != ChangeOperation::Reset || row.reset_focus_consumed
+            || row.status() != ChangeStatus::Applied
+        {
+            return false;
+        }
+        row.reset_focus_consumed = true;
+        true
+    }
+}
+
+// Only the persistence worker sees the selected bytes. The viewport gets a
+// typed outcome, never a file name, URI, raw I/O error, or account data.
+pub(crate) enum ChangeWrite {
+    Imported { ext: &'static str, bytes: Vec<u8>, alternates_removed: bool },
+    Reset,
+    Partial,
+}
+
+struct MutationReadback {
+    status: ChangeStatus,
+    // None keeps the previous valid source. Some(None) proves reset/absence.
+    publication: Option<Option<Source>>,
+}
+
+fn mutation_readback(
+    write: Result<ChangeWrite, ChangeError>, reconcile: bool, read: impl FnOnce() -> Option<Source>,
+) -> MutationReadback {
+    match write {
+        Err(error) => MutationReadback {
+            status: ChangeStatus::Failed(error),
+            publication: if reconcile { read().map(Some) } else { None },
+        },
+        Ok(ChangeWrite::Partial) => MutationReadback {
+            status: ChangeStatus::Failed(ChangeError::Incomplete),
+            publication: read().map(Some),
+        },
+        Ok(ChangeWrite::Reset) => {
+            let found = read();
+            let status = if found.is_none() {
+                ChangeStatus::Applied
+            } else {
+                ChangeStatus::Failed(ChangeError::Readback)
+            };
+            MutationReadback { status, publication: Some(found) }
+        }
+        Ok(ChangeWrite::Imported { ext, bytes, alternates_removed }) => {
+            let found = read();
+            let verified = found.as_ref().is_some_and(|source|
+                source.identity.ext == ext && source.body.as_ref() == bytes.as_slice());
+            let status = if !alternates_removed {
+                ChangeStatus::Failed(ChangeError::Incomplete)
+            } else if verified {
+                ChangeStatus::Applied
+            } else {
+                ChangeStatus::Failed(ChangeError::Readback)
+            };
+            MutationReadback { status, publication: found.map(Some) }
+        }
+    }
+}
+
+struct Mutation {
+    key: ArtKey,
+    id: u64,
+    wake: Wake,
+    receipt: ChangeReceipt,
+    apply: Box<dyn FnOnce() -> Result<ChangeWrite, ChangeError> + Send>,
+}
+
+fn read_current_source(root: &Path, app: model::AppId, kind: &str, revision: u64) -> Option<Source> {
+    ["png", "jpg", "jpeg", "webp"].iter()
+        .find_map(|ext| read_source(root, app, kind, ext, revision))
+}
 
 static PROBES: LazyLock<SyncSender<Probe>> = LazyLock::new(|| {
     let (send, recv) = std::sync::mpsc::sync_channel::<Probe>(32);
@@ -543,8 +772,7 @@ static PROBES: LazyLock<SyncSender<Probe>> = LazyLock::new(|| {
                 }
                 let root = client::store::config_dir().join("custom-art");
                 let (app, kind) = job.key;
-                let found = ["png", "jpg", "jpeg", "webp"].iter()
-                    .find_map(|ext| read_source(&root, app, kind, ext, job.revision));
+                let found = read_current_source(&root, app, kind, job.revision);
                 let wakes = KNOWN.lock().unwrap().publish(&job, &root, found, Instant::now());
                 for wake in wakes {
                     wake.repaint();
@@ -565,8 +793,9 @@ struct MutationQueue {
 impl MutationQueue {
     fn push_latest(&mut self, work: Mutation) -> bool {
         let key = work.key;
-        if self.by_key.contains_key(&key) {
-            self.by_key.insert(key, work);
+        if let Some(previous) = self.by_key.get_mut(&key) {
+            let replaced = std::mem::replace(previous, work);
+            replaced.receipt.finish(ChangeStatus::Failed(ChangeError::Superseded));
             return true;
         }
         if self.order.len() >= MAX_MUTATION_KEYS {
@@ -606,48 +835,83 @@ static MUTATIONS: LazyLock<Mutator> = LazyLock::new(|| {
             let current = KNOWN.lock().unwrap().slots.get(&work.key)
                 .is_some_and(|s| s.mutation == Some(work.id));
             if !current {
+                work.receipt.finish(ChangeStatus::Failed(ChangeError::Superseded));
+                work.wake.repaint();
                 continue;
             }
-            // Preserve the existing guarded persistence helpers. Serial writes
-            // plus latest-per-slot queueing keep a late selection from replacing a reset.
-            (work.apply)();
-            let wakes = KNOWN.lock().unwrap().finish_mutation(work.key, work.id, Instant::now());
-            if let Some(mut wakes) = wakes {
-                work.wake.ctx.forget_all_images();
+            // The one mutation worker owns validation, write, and readback
+            // in order. An in-flight write cannot finish after a later reset.
+            let result = (work.apply)();
+            let reconcile = {
+                let mut known = KNOWN.lock().unwrap();
+                known.slots.get_mut(&work.key).is_some_and(|slot| {
+                    let earlier_changed_store = slot.mutation_dirty;
+                    slot.mutation_dirty |= result.is_ok();
+                    earlier_changed_store
+                })
+            };
+            let root = client::store::config_dir().join("custom-art");
+            let (app, kind) = work.key;
+            let readback = mutation_readback(result, reconcile, ||
+                read_current_source(&root, app, kind, work.id));
+            let finished = KNOWN.lock().unwrap().settle_mutation(
+                work.key, work.id, &root, readback, Instant::now(),
+            );
+            if let Some((status, mut wakes, retired)) = finished {
+                work.receipt.finish(status);
                 wakes.retain(|w| w.ctx != work.wake.ctx || w.view != work.wake.view);
-                work.wake.repaint();
-                for wake in wakes {
+                for wake in std::iter::once(work.wake).chain(wakes) {
+                    if let Some(uri) = &retired {
+                        wake.ctx.forget_image(uri);
+                    }
                     wake.repaint();
                 }
+            } else {
+                work.receipt.finish(ChangeStatus::Failed(ChangeError::Superseded));
+                work.wake.repaint();
             }
         }
     });
     Mutator { queue, available: worker.is_ok() }
 });
 
-pub(crate) fn change(ctx: &egui::Context, app: model::AppId, kind: &str, apply: impl FnOnce() + Send + 'static) {
-    let (Some(kind), true) = (approved_kind(kind), app != 0) else { return };
+pub(crate) fn change(
+    ctx: &egui::Context,
+    app: model::AppId,
+    kind: &str,
+    apply: impl FnOnce() -> Result<ChangeWrite, ChangeError> + Send + 'static,
+) -> Result<ChangeReceipt, ChangeError> {
+    let (Some(kind), true) = (approved_kind(kind), app != 0) else { return Err(ChangeError::Unavailable) };
     if !MUTATIONS.available {
-        return;
+        return Err(ChangeError::Unavailable);
     }
     let key = (app, kind);
     let wake = Wake::from_context(ctx);
     let view = wake.view;
-    let mut known = KNOWN.lock().unwrap();
-    if known.slot(key, Instant::now()).is_none() {
-        return;
+    let receipt = ChangeReceipt::pending(key);
+    let mut known = KNOWN.lock().map_err(|_| ChangeError::Unavailable)?;
+    let (lock, signal) = &*MUTATIONS.queue;
+    let mut queue = lock.lock().map_err(|_| ChangeError::Unavailable)?;
+    if queue.order.len() >= MAX_MUTATION_KEYS && !queue.by_key.contains_key(&key) {
+        return Err(ChangeError::Busy);
     }
     let id = ticket();
-    let (lock, signal) = &*MUTATIONS.queue;
-    let mut queue = lock.lock().unwrap();
-    if queue.push_latest(Mutation { key, id, wake, apply: Box::new(apply) }) {
-        // Commit acceptance while holding both locks, before the worker can take it.
-        known.apply_mutation(key, id);
-        drop(known);
-        drop(queue);
-        signal.notify_one();
-        ctx.request_repaint_of(view);
+    let superseded_wake = queue.by_key.get(&key).map(|job| job.wake.clone());
+    if known.slot(key, Instant::now()).is_none()
+        || !queue.push_latest(Mutation { key, id, wake, receipt: receipt.clone(), apply: Box::new(apply) })
+    {
+        return Err(ChangeError::Busy);
     }
+    // Publish admission before the worker can take this exact operation.
+    known.apply_mutation(key, id);
+    drop(known);
+    drop(queue);
+    signal.notify_one();
+    if let Some(wake) = superseded_wake {
+        wake.repaint();
+    }
+    ctx.request_repaint_of(view);
+    Ok(receipt)
 }
 
 pub(crate) fn lookup(app: model::AppId, kind: &str) -> Option<String> {
@@ -796,6 +1060,117 @@ mod tests {
         let source = synthetic(root, &job, len);
         let uri = source.uri.clone();
         (uri, reg.publish(&job, root, Some(source), now).len())
+    }
+
+    #[test]
+    fn w52_custom_art_failed_worker_keeps_prior_preview_and_foreign_art_untouched() {
+        let root = Path::new("custom-art");
+        let key = (91, "capsule");
+        let other = (91, "hero");
+        let now = Instant::now();
+        let wake = Wake::from_context(&egui::Context::default());
+        let mut reg = Registry::default();
+        let (old, _) = publish_synthetic(&mut reg, root, key, 12, now, &wake);
+        let (foreign, _) = publish_synthetic(&mut reg, root, other, 13, now, &wake);
+        let id = ticket();
+        reg.apply_mutation(key, id);
+        assert!(reg.source_for(&old).is_some());
+        let readback = mutation_readback(Err(ChangeError::InvalidImage), false, || {
+            panic!("validation failure must not read storage for a new source")
+        });
+        let (receipt, _, retired) = reg.settle_mutation(key, id, root, readback, now).unwrap();
+        assert_eq!(receipt, ChangeStatus::Failed(ChangeError::InvalidImage));
+        assert!(retired.is_none());
+        assert!(reg.source_for(&old).is_some() && reg.source_for(&foreign).is_some());
+    }
+
+    #[test]
+    fn w52_custom_art_import_then_reset_requires_exact_worker_readback() {
+        let root = Path::new("custom-art");
+        let key = (94, "capsule");
+        let now = Instant::now();
+        let wake = Wake::from_context(&egui::Context::default());
+        let mut reg = Registry::default();
+        let (old, _) = publish_synthetic(&mut reg, root, key, 12, now, &wake);
+        let id = ticket();
+        let probe = Probe { key, id, revision: id };
+        reg.apply_mutation(key, id);
+        let found = synthetic(root, &probe, 24);
+        let new = found.uri.clone();
+        let bytes = found.body.as_ref().to_vec();
+        let exact = mutation_readback(
+            Ok(ChangeWrite::Imported { ext: "png", bytes, alternates_removed: true }),
+            false, || Some(found),
+        );
+        let (status, _, retired) = reg.settle_mutation(key, id, root, exact, now).unwrap();
+        assert_eq!((status, retired), (ChangeStatus::Applied, Some(old)));
+        assert!(reg.source_for(&new).is_some());
+        let bad = mutation_readback(
+            Ok(ChangeWrite::Imported { ext: "png", bytes: vec![9; 24], alternates_removed: true }),
+            false, || Some(synthetic(root, &probe, 24)),
+        );
+        assert_eq!(bad.status, ChangeStatus::Failed(ChangeError::Readback));
+        let occupied = mutation_readback(Ok(ChangeWrite::Reset), false, || Some(synthetic(root, &probe, 24)));
+        assert_eq!(occupied.status, ChangeStatus::Failed(ChangeError::Readback));
+        let clear = ticket();
+        reg.apply_mutation(key, clear);
+        let obsolete = mutation_readback(Ok(ChangeWrite::Reset), false, || None);
+        assert!(reg.settle_mutation(key, id, root, obsolete, now).is_none());
+        assert!(reg.source_for(&new).is_some());
+        let observed_absent = mutation_readback(Ok(ChangeWrite::Reset), false, || None);
+        let (status, _, retired) = reg.settle_mutation(key, clear, root, observed_absent, now).unwrap();
+        assert_eq!((status, retired), (ChangeStatus::Applied, Some(new.clone())));
+        assert!(reg.source_for(&new).is_none());
+    }
+
+    #[test]
+    fn w52_custom_art_queue_coalescing_reports_supersession_and_full_is_not_applied() {
+        let ctx = egui::Context::default();
+        let mut queue = MutationQueue::default();
+        let work = |app, id, receipt| Mutation {
+            key: (app, "capsule"), id, wake: Wake::from_context(&ctx), receipt,
+            apply: Box::new(|| Ok(ChangeWrite::Reset)),
+        };
+        let original = ChangeReceipt::pending((1, "capsule"));
+        assert!(queue.push_latest(work(1, 40, original.clone())));
+        for app in 2..=MAX_MUTATION_KEYS as model::AppId {
+            assert!(queue.push_latest(work(app, u64::from(app), ChangeReceipt::pending((app, "capsule")))));
+        }
+        assert!(!queue.push_latest(work(99, 41, ChangeReceipt::pending((99, "capsule")))));
+        let latest = ChangeReceipt::pending((1, "capsule"));
+        assert!(queue.push_latest(work(1, 42, latest.clone())));
+        assert_eq!(original.status(), ChangeStatus::Failed(ChangeError::Superseded));
+        assert_eq!(latest.status(), ChangeStatus::Pending);
+        assert_eq!(queue.take().unwrap().id, 42);
+        assert_eq!(queue.take().unwrap().key, (2, "capsule"));
+    }
+
+    #[test]
+    fn w52_custom_art_receipt_never_crosses_account_app_kind_or_visit_and_focus_is_one_shot() {
+        let scope = (17, 20, 94, 5, 11);
+        let pending = ChangeReceipt::pending((94, "capsule"));
+        let mut view = ChangeFeedback::observe(None, scope, 7);
+        view.record("logo", ChangeOperation::Import, Ok(pending.clone()));
+        view.record("capsule", ChangeOperation::Reset, Ok(ChangeReceipt::pending((95, "capsule"))));
+        assert_eq!(view.status("capsule"), None);
+        view.record("capsule", ChangeOperation::Reset, Ok(pending.clone()));
+        view.record("hero", ChangeOperation::Import, Err(ChangeError::Busy));
+        assert!(!view.take_applied_reset("capsule"));
+        assert_eq!(view.status("logo"), None);
+        assert_eq!(view.status("hero"), Some((ChangeOperation::Import, ChangeStatus::Failed(ChangeError::Busy))));
+        pending.finish(ChangeStatus::Applied);
+        for foreign in [(18, 20, 94, 5, 11), (17, 21, 94, 5, 11), (17, 20, 95, 5, 11),
+            (17, 20, 94, 6, 11), (17, 20, 94, 5, 12)] {
+            let mut other = ChangeFeedback::observe(Some(view.clone()), foreign, 8);
+            assert_eq!(other.status("capsule"), None);
+            assert!(!other.take_applied_reset("capsule"));
+        }
+        let interrupted = ChangeFeedback::observe(Some(view.clone()), scope, 9);
+        assert_eq!(interrupted.status("capsule"), None);
+        let mut current = ChangeFeedback::observe(Some(view), scope, 8);
+        assert!(current.take_applied_reset("capsule"));
+        assert!(!current.take_applied_reset("capsule"));
+        assert!(!current.take_applied_reset("hero"));
     }
 
     #[test]
@@ -981,7 +1356,8 @@ mod tests {
         let ctx = egui::Context::default();
         let mut queue = MutationQueue::default();
         let request = |app, id| Mutation {
-            key: (app, "capsule"), id, wake: Wake::from_context(&ctx), apply: Box::new(|| {}),
+            key: (app, "capsule"), id, wake: Wake::from_context(&ctx),
+            receipt: ChangeReceipt::pending((app, "capsule")), apply: Box::new(|| Ok(ChangeWrite::Reset)),
         };
         for app in 1..=MAX_MUTATION_KEYS as model::AppId {
             assert!(queue.push_latest(request(app, u64::from(app))));
