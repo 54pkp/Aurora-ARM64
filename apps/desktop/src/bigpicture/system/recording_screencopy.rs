@@ -68,9 +68,13 @@ fn finish_child(child: &mut Child, wait: Duration) -> bool {
 }
 
 
+fn join_capture_frames(worker: JoinHandle<Result<u64>>) -> Option<u64> {
+    worker.join().ok()?.ok().filter(|&frames| frames > 0)
+}
+
 pub(super) struct Capture {
-    stop:Arc<AtomicBool>,ready:Arc<AtomicBool>,worker:Option<JoinHandle<Result<()>>>,
-    finalized:Option<bool>,expects_audio:bool,wake:WakeFence,
+    stop:Arc<AtomicBool>,ready:Arc<AtomicBool>,worker:Option<JoinHandle<Result<u64>>>,
+    finalized_frames:Option<u64>,expects_audio:bool,wake:WakeFence,
 }
 impl Capture {
     pub(super) fn start_pending(path:&Path, _encoder:VideoEncoder,quality:RecordingQuality,target:Target,grant:CaptureGrant)->Result<Self>{
@@ -85,7 +89,7 @@ impl Capture {
         let expects_audio=grant.audio.is_some()||grant.audio_intent.is_some();
         let worker=thread::Builder::new().name("aurora-rec-game".into())
             .spawn(move||record(flag,&bin,quality,target,&ack,&grant,wake))?;
-        Ok(Self{stop,ready,worker:Some(worker),finalized:None,expects_audio,wake})
+        Ok(Self{stop,ready,worker:Some(worker),finalized_frames:None,expects_audio,wake})
     }
     pub(super) fn start(path:&Path,encoder:VideoEncoder,quality:RecordingQuality,target:Target,grant:CaptureGrant)->Result<Self>{
         let mut worker=Self::start_pending(path,encoder,quality,target,grant)?;
@@ -105,7 +109,14 @@ impl Capture {
     }
     pub(super) fn finish(&mut self)->bool{
         self.stop.store(true,Ordering::Release);
-        *self.finalized.get_or_insert_with(||self.worker.take().is_some_and(|h|h.join().is_ok_and(|s|s.is_ok())))
+        // Keep the capture count across the join. A clean process exit
+        // cannot establish that the muxer retained every submitted picture.
+        *self.finalized_frames.get_or_insert_with(|| {
+            self.worker.take().and_then(join_capture_frames).unwrap_or(0)
+        }) > 0
+    }
+    pub(super) fn finalized_frames(&self) -> Option<u64> {
+        self.finalized_frames.filter(|&count| count > 0)
     }
 }
 impl Drop for Capture {fn drop(&mut self){self.finish();}}
@@ -1311,7 +1322,7 @@ fn latch_capture_fault(ledger: Option<&ReplayLedger>, ready: &AtomicBool, fault:
 }
 
 fn record(stop:Arc<AtomicBool>,path:&Path,quality:RecordingQuality,target:Target,
-    ready:&AtomicBool,grant:&CaptureGrant,wake:WakeFence)->Result<()>{
+    ready:&AtomicBool,grant:&CaptureGrant,wake:WakeFence)->Result<u64>{
     if !grant.valid(){return Err(cancelled());}
     wake.ensure_current()?;
     let game=GameStream(Arc::new(Mutex::new(open_game_frames(&grant.scope)?)));
@@ -1466,6 +1477,10 @@ fn record(stop:Arc<AtomicBool>,path:&Path,quality:RecordingQuality,target:Target
             // suspend, including an already-admitted ordinary cover packet.
             wake.ensure_current()?;
             partial=false;
+            // Count the complete pipe write before a racing ordinary stop
+            // interrupts the post-write lease check. No count escapes on a
+            // failed wake, partial write, audio fault or unsuccessful flush.
+            frames=frames.checked_add(1).ok_or_else(||io::Error::other("recording frame count overflow"))?;
             // An explicitly fenced manual stop/ordinary cover may drain
             // this already admitted private packet, including its final
             // complete PTS. Do not query/acquire another source frame, or
@@ -1477,7 +1492,7 @@ fn record(stop:Arc<AtomicBool>,path:&Path,quality:RecordingQuality,target:Target
             clock.complete(frame.pts_ns);
             prior_ms=Some(ms);
             drop(frame);
-            frames=frames.saturating_add(1);last_frame=Instant::now();
+            last_frame=Instant::now();
             if manual_tail {break;}
             let admitted=encoder.as_mut().ok_or_else(||io::Error::other("missing video encoder"))?
                 .live_ready()?;
@@ -1530,7 +1545,7 @@ fn record(stop:Arc<AtomicBool>,path:&Path,quality:RecordingQuality,target:Target
         tracing::debug!(codec=codec.encode.name(),hardware_decode=codec.hardware_decode,frames,finalized=flushed,
             "approved game recording ended; synthetic target roundtrip path");
     }
-    end
+    end.map(|()| frames)
 }
 fn capture_end(result:Result<()>,expected_stop:bool,first_frame:bool,flushed:bool)->Result<()>{
     if !(expected_stop&&result.as_ref().is_err_and(|e|e.kind()==io::ErrorKind::Interrupted)){result?;}
@@ -1542,6 +1557,19 @@ fn capture_end(result:Result<()>,expected_stop:bool,first_frame:bool,flushed:boo
 mod tests{
     use super::*;
     fn spec(format:u32)->Spec{Spec{format,width:640,height:480,stride:640*4+8}}
+    #[test]
+    fn w52_manual_close_transfers_only_the_complete_worker_count() {
+        let worker = |flushed, frames| thread::spawn(move || {
+            capture_end(Err(cancelled()), true, true, flushed).map(|()| frames)
+        });
+        assert_eq!(join_capture_frames(worker(true, 31)), Some(31));
+        assert_eq!(join_capture_frames(worker(true, 0)), None);
+        assert_eq!(join_capture_frames(worker(false, 31)), None);
+        assert_eq!(join_capture_frames(thread::spawn(|| {
+            capture_end(Err(io::ErrorKind::UnexpectedEof.into()), true, true, true).map(|()| 31)
+        })), None);
+    }
+
     #[test]
     fn ui_w12_recording_privacy_format_and_explicit_audio_pipe(){
         let ring=Target::Ring("ring_%06d.ts".into(),Arc::new(ReplayLedger::new(PathBuf::new(),"ring_1_".into())));

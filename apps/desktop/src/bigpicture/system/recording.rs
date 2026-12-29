@@ -845,6 +845,27 @@ enum Capture {
     Native(screencopy::Capture),
 }
 
+// Move the count and the audio expectation together through direct Stop
+// and the delayed, one-shot cover save. Only legacy/fixture captures lack
+// the native pipe's frame count.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Copy)]
+struct ManualCaptureReceipt {
+    audio: bool,
+    frames: Option<u64>,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl ManualCaptureReceipt {
+    fn accepts_decode(self, decoded: u64) -> bool {
+        decoded > 0 && self.frames.is_none_or(|count| count == decoded)
+    }
+
+    fn accepts_remux(self, (raw_ms, raw_count): (u64, u64), (ms, count): (u64, u64)) -> bool {
+        self.accepts_decode(raw_count) && count == raw_count && tail_output_duration_ok(ms, raw_ms)
+    }
+}
+
 #[cfg(target_os = "linux")]
 impl Capture {
     fn running(&mut self) -> bool {
@@ -872,6 +893,19 @@ impl Capture {
             #[cfg(test)]
             Self::FrozenFixture => false,
         }
+    }
+    fn close_manual(&mut self) -> Result<ManualCaptureReceipt, &'static str> {
+        let audio = self.audio_expected();
+        if !self.finish() { return Err("Recording encoder could not finalize the stream"); }
+        let frames = match self {
+            #[cfg(target_arch = "aarch64")]
+            Self::Native(worker) => Some(worker.finalized_frames()
+                .ok_or("Recording source frame count unavailable")?),
+            Self::External(_) => None,
+            #[cfg(test)]
+            Self::FrozenFixture => None,
+        };
+        Ok(ManualCaptureReceipt { audio, frames })
     }
     fn finish(&mut self) -> bool {
         match self {
@@ -1401,10 +1435,10 @@ impl ReplayReadLease {
 struct SealedManual {
     scope:RecordingScope, ticket:u64, expires:Instant,
     directory:Arc<tempfile::TempDir>, staging:PathBuf, output:PathBuf,
-    expected_audio:bool, max_bytes:u64, remaining:u64,
+    max_bytes:u64, remaining:u64,
     // The only writer is synchronously fenced before this handle exists.
     // This worker only closes the encoder. It never exports or publishes.
-    closed:std::thread::JoinHandle<Result<TrimSourceStamp,&'static str>>,
+    closed:std::thread::JoinHandle<Result<(TrimSourceStamp, ManualCaptureReceipt), &'static str>>,
 }
 // Identity comes from the actual last closed fragment returned by the read,
 // not a guessed segment length or a timestamp at the button press. Workers
@@ -4159,22 +4193,21 @@ impl RecordingManager {
             self.state=RecordingState::Idle;
             let mut child=self.child.lock().unwrap_or_else(|e|e.into_inner()).take()
                 .ok_or("No active recording source")?;
-            let expected_audio=child.audio_expected();
             let directory=self.capture_dir.take().ok_or("Recording source unavailable")?;
             let staging=self.active_staging.take().ok_or("Recording source unavailable")?;
             let output=self.active_output.take().ok_or("Recording output unavailable")?;
             let guard=directory.clone();let part=staging.clone();
             let closed=std::thread::Builder::new().name("aurora-rec-cover-close".into()).spawn(move||{
                 let _guard=guard;
-                if !child.finish(){return Err("Recording could not close cleanly");}
+                let receipt=child.close_manual()?;
                 let stamp=TrimSourceStamp::read(&part)?;
                 if stamp.len==0 || stamp.len>remaining{return Err("No recording within the current quota");}
-                Ok(stamp)
+                Ok((stamp,receipt))
             }).map_err(|_|"Could not close the recording")?;
             let ticket=next_recording_save_job();let expires=Instant::now()+Duration::from_secs(20);
             self.covered=Some(CoveredRecordingScope { scope:scope.clone(), expires, background_replay:false });
             self.sealed_manual=Some(SealedManual{scope:scope.clone(),ticket,expires,directory,
-                staging,output,expected_audio,max_bytes:storage_ceiling,remaining,closed});
+                staging,output,max_bytes:storage_ceiling,remaining,closed});
             Ok(ticket)
         }
     }
@@ -4215,11 +4248,11 @@ impl RecordingManager {
             let spawned=std::thread::Builder::new().name("aurora-rec-cover-save".into()).spawn(move||{
                 let source_lease=frozen.directory;
                 let result=(||{
-                    let stamp=frozen.closed.join().map_err(|_|"Recording close worker failed")??;
+                    let (stamp,receipt)=frozen.closed.join().map_err(|_|"Recording close worker failed")??;
                     if stamp!=TrimSourceStamp::read(&frozen.staging)?||stamp.len>frozen.remaining{
                         return Err("Sealed recording source changed");
                     }
-                    publish_closed_manual(Some(frozen.expected_audio),Some(frozen.staging),Some(frozen.output),
+                    publish_closed_manual(receipt,Some(frozen.staging),Some(frozen.output),
                         Some(root),ffmpeg,&permit,Some(&save_scope),ticket,Some(stamp),Some(quota))
                 })();
                 let (path,ms,recovery)=match result {
@@ -4999,7 +5032,7 @@ fn verified_video(ffmpeg:&Path,probe:&Path,path:&Path)->Option<u64>{
     verify_video_decode(ffmpeg,probe,path,&||true,false).map(|(ms,_)|ms)
 }
 #[cfg(target_os="linux")]
-fn verify_video_decode(ffmpeg:&Path,probe:&Path,path:&Path,current:&impl Fn()->bool,replay_exact:bool)
+fn verify_video_decode(ffmpeg:&Path,probe:&Path,path:&Path,current:&impl Fn()->bool,exact_frames:bool)
     ->Option<(u64,u64)>
 {
     if !current()||!is_valid_non_empty_file(path){return None;}
@@ -5008,14 +5041,15 @@ fn verify_video_decode(ffmpeg:&Path,probe:&Path,path:&Path,current:&impl Fn()->b
     let timeout=Duration::from_secs((ms/1000).saturating_mul(2).clamp(30,240));
     let mut cmd=media_command(ffmpeg);
     cmd.args(["-nostdin","-v","error","-xerror","-protocol_whitelist","file","-format_whitelist",TRIM_FORMATS]);
-    if replay_exact { cmd.args(["-err_detect","explode"]); }
+    if exact_frames { cmd.args(["-err_detect","explode"]); }
     cmd.arg("-i").arg(path).args(["-map","0:v:0","-map","0:a:0?","-abort_on","empty_output+empty_output_stream"]);
     // The null verification output must not duplicate/drop frames to reach a
-    // nominal cadence. The replay gate compares its count to actual MP4 samples.
-    if replay_exact { cmd.args(["-fps_mode","passthrough"]); }
+    // nominal cadence. Compare the terminal count against replay MP4 samples
+    // or complete native writes and their manual remux.
+    if exact_frames { cmd.args(["-fps_mode","passthrough"]); }
     cmd.args(["-progress","pipe:1","-f","null","-"]);
     let text=bounded_media_output_while(&mut cmd,timeout,current)?;
-    let frames=if replay_exact {
+    let frames=if exact_frames {
         replay_terminal_decoded_frames(&text)?
     } else {
         text.lines().filter_map(|s|s.strip_prefix("frame=")?.trim().parse::<u64>().ok()).max()?
@@ -5598,7 +5632,10 @@ fn replay_aac_coverage(text:&str,video:ReplayVideoCoverage)->Option<()> {
     let vf=i128::from(video.first_us).checked_mul(RATE)?;
     let vl=i128::from(video.last_pts_us).checked_mul(RATE)?;
     let ve=i128::from(video.end_us).checked_mul(RATE)?;
-    (end>first && first>=vf-EDGE_US*RATE && first<=vf+EDGE_US*RATE
+    // At startup the entire clip can be shorter than the boundary
+    // allowance. Require actual intersection after priming and padding:
+    // touching half-open edges or a wholly displaced track are not sound.
+    (end.min(ve)>first.max(vf) && first>=vf-EDGE_US*RATE && first<=vf+EDGE_US*RATE
         && end>=vl-EDGE_US*RATE && end<=ve+AAC_EDGE_US*RATE
         && end-first>=(vl-vf-EDGE_US*RATE).max(0)).then_some(())
 }
@@ -5884,12 +5921,11 @@ fn finalize_manual_recording_with_permit(
     recordings_dir:Option<PathBuf>,ffmpeg:Option<PathBuf>,
     permit:&PublicationPermit,scope:Option<&RecordingScope>,job_id:u64,quota:Option<PublicationQuota>,
 )->Result<PublishedClip,&'static str>{
-    let expected_audio=child.as_ref().map(Capture::audio_expected);
-    if let Some(proc)=child.as_mut() && !proc.finish(){return Err("Recording encoder could not finalize the stream");}
-    publish_closed_manual(expected_audio,staging,output,recordings_dir,ffmpeg,permit,scope,job_id,None,quota)
+    let receipt=child.as_mut().ok_or("Recording produced no video data")?.close_manual()?;
+    publish_closed_manual(receipt,staging,output,recordings_dir,ffmpeg,permit,scope,job_id,None,quota)
 }
 #[cfg(target_os="linux")]
-fn publish_closed_manual(expected_audio:Option<bool>,staging:Option<PathBuf>,output:Option<PathBuf>,
+fn publish_closed_manual(receipt:ManualCaptureReceipt,staging:Option<PathBuf>,output:Option<PathBuf>,
     recordings_dir:Option<PathBuf>,ffmpeg:Option<PathBuf>,permit:&PublicationPermit,
     scope:Option<&RecordingScope>,job_id:u64,frozen_stamp:Option<TrimSourceStamp>,quota:Option<PublicationQuota>,
 )->Result<PublishedClip,&'static str>{
@@ -5909,17 +5945,24 @@ fn publish_closed_manual(expected_audio:Option<bool>,staging:Option<PathBuf>,out
             || !scope.valid() || job_id==0 {return Err("Recording publication authorization or source changed");}
         Ok(())
     };
-    let raw_ms=verified_video(&ffmpeg,&probe,&part).ok_or("Recording source could not be decoded")?;
+    // Both the direct stop and the sealed cover worker carry the same
+    // completed native write count. A partial decode cannot be a fallback.
+    let current=||permit.valid();
+    let (raw_ms,raw_frames)=verify_video_decode(&ffmpeg,&probe,&part,&current,true)
+        .filter(|&(_,frames)| receipt.accepts_decode(frames))
+        .ok_or("Recording source could not be decoded completely")?;
     let source_audio=encoded_game_audio(&probe,&part).ok_or("Recording audio layout could not be verified")?;
-    if expected_audio.is_some_and(|wanted|wanted!=source_audio){return Err("Recording did not contain the approved audio layout");}
+    if receipt.audio!=source_audio{return Err("Recording did not contain the approved audio layout");}
     let work=tempfile::tempdir_in(&root).map_err(|_|"Cannot create a private export directory")?;
     let tmp=work.path().join("remux.mp4");
-    let remux=bounded_media_output(media_command(&ffmpeg)
+    let remux=bounded_media_output_while(media_command(&ffmpeg)
         .args(["-nostdin","-n","-v","error","-protocol_whitelist","file","-f","matroska","-i"]).arg(&part)
-        .args(["-map","0:v:0","-map","0:a:0?","-c","copy","-movflags","+faststart"]).arg(&tmp),Duration::from_secs((raw_ms/1000+15).clamp(30,240))).is_some();
+        .args(["-map","0:v:0","-map","0:a:0?","-c","copy","-movflags","+faststart"]).arg(&tmp),Duration::from_secs((raw_ms/1000+15).clamp(30,240)),&current).is_some();
     if TrimSourceStamp::read(&part)?!=stamp{return Err("Recording source changed during export");}
+    if !current(){return Err("Recording publication authorization revoked");}
     if remux && encoded_game_audio(&probe,&tmp)==Some(source_audio)
-        && let Some(ms)=verified_video(&ffmpeg,&probe,&tmp).filter(|d|tail_output_duration_ok(*d,raw_ms))
+        && let Some((ms,frames))=verify_video_decode(&ffmpeg,&probe,&tmp,&current,true)
+        && receipt.accepts_remux((raw_ms,raw_frames),(ms,frames))
         && fs::File::open(&tmp).and_then(|f|f.sync_all()).is_ok(){
         let candidate=TrimSourceStamp::read(&tmp)?;
         return quota.publish(&root,&tmp,candidate,&out,permit,source_current,
@@ -7561,6 +7604,29 @@ mod ui_w09_k3_scope_tests{
         assert_eq!(replay_output_video_duration_ms(&format!("{short}{last}"),110),None);
     }
     #[test]
+    fn w52_manual_terminal_count_must_survive_capture_and_stream_copy() {
+        let receipt = ManualCaptureReceipt { audio: true, frames: Some(31) };
+        let count = |report| replay_terminal_decoded_frames(report)
+            .filter(|&frames| receipt.accepts_decode(frames));
+        assert!(receipt.audio);
+        assert_eq!(count("frame=31\nprogress=continue\n"), None);
+        assert_eq!(count("frame=30\nprogress=end\n"), None);
+        assert_eq!(count("frame=32\nprogress=end\n"), None);
+        assert_eq!(count("frame=17\nprogress=continue\nframe=31\nprogress=end\n"), Some(31));
+        // Losing one picture can leave both durations identical when the
+        // audio stream is the longest. A complete MKV remains recoverable.
+        assert!(receipt.accepts_remux((1033,31), (1032,31)));
+        assert!(!receipt.accepts_remux((1033,31), (1033,30)));
+        assert!(!receipt.accepts_remux((1033,31), (1033,32)));
+        assert!(!receipt.accepts_remux((1033,30), (1033,30)));
+        assert!(!receipt.accepts_remux((1033,31), (782,31)));
+        let legacy = ManualCaptureReceipt { audio: false, frames: None };
+        assert!(!legacy.accepts_decode(0));
+        assert!(legacy.accepts_remux((33,1), (33,1)));
+        assert!(!legacy.accepts_remux((66,2), (66,1)));
+    }
+
+    #[test]
     fn w44_replay_decode_requires_terminal_count_for_all_vfr_samples(){
         let mut pts=0;
         let mut report=String::new();
@@ -7599,6 +7665,32 @@ mod ui_w09_k3_scope_tests{
             packet|pts_time=0.000000|duration_time=0.037000|flags=___\n\
             packet|pts_time=0.112000|duration_time=0.038000|flags=___\n{origin}");
         assert!(replay_output_video_coverage(&leading,150,3).is_none());
+    }
+
+    #[test]
+    fn w52_short_replay_needs_visible_aac_inside_the_video_interval() {
+        use serde_json::json;
+        let video = replay_output_video_coverage(
+            "packet|pts_time=1.000000|duration_time=0.010000|flags=K__\nformat|start_time=1.000000\n",
+            10, 1).unwrap();
+        let covered = |pts: i64, skip: u64, discard: u64| {
+            let report = json!({
+                "streams":[{"index":1,"codec_name":"aac","sample_rate":"48000",
+                            "channels":2,"time_base":"1/48000"}],
+                "packets":[{"stream_index":1,"pts":pts,"duration":480,"flags":"K__",
+                    "side_data_list":[{"side_data_type":"Skip Samples","skip_samples":skip,
+                                       "discard_padding":discard}]}]
+            });
+            replay_aac_coverage(&report.to_string(),video).is_some()
+        };
+        // The first key spans [48000,48480) in the audio sample clock.
+        assert!(covered(48_000,0,0));
+        assert!(covered(47_760,240,0));
+        assert!(!covered(47_520,0,0));
+        assert!(!covered(48_480,0,0));
+        assert!(!covered(47_760,0,240));
+        assert!(!covered(48_240,240,0));
+        assert!(!covered(i64::MAX,0,0));
     }
 
     #[test]
