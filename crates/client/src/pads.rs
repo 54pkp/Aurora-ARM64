@@ -41,7 +41,8 @@ static NATIVE_GYRO_ENDPOINTS:OnceLock<Mutex<NativeGyroSnapshot>>=OnceLock::new()
 
 mod gyro_overview;
 mod odin_gyro;
-pub use odin_gyro::{OdinGyroSample, OdinGyroStatus, odin_gyro_end_test, odin_gyro_generation,
+pub use odin_gyro::{OdinGyroCalibration, OdinGyroCalibrationAction, odin_gyro_calibration,
+    OdinGyroSample, OdinGyroStatus, odin_gyro_end_test, odin_gyro_generation,
     odin_gyro_sample, odin_gyro_status};
 pub use gyro_overview::{gyro_overview, GyroOverview};
 
