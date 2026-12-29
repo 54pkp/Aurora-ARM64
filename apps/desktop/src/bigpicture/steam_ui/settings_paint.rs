@@ -1075,15 +1075,14 @@ pub(crate) struct Caption {
 }
 
 impl Caption {
-    pub(crate) fn paint(
+    fn layout(
         self,
         p: &Painter,
-        anchor: Pos2,
-        align: Align2,
         label: &str,
         mut font: FontId,
         ink: Color32,
-    ) {
+        max_width: Option<f32>,
+    ) -> std::sync::Arc<egui::Galley> {
         font.size = self.font_size;
         let mut job = LayoutJob::default();
         job.append(
@@ -1097,7 +1096,24 @@ impl Caption {
             },
         );
         job.wrap.max_rows = 1;
-        let galley = p.layout_job(job);
+        if let Some(width) = max_width {
+            job.wrap.max_width = width;
+            job.wrap.break_anywhere = true;
+            job.wrap.overflow_character = Some('…');
+        }
+        p.layout_job(job)
+    }
+
+    pub(crate) fn paint(
+        self,
+        p: &Painter,
+        anchor: Pos2,
+        align: Align2,
+        label: &str,
+        font: FontId,
+        ink: Color32,
+    ) {
+        let galley = self.layout(p, label, font, ink, None);
         if let Some(line) = galley.rows.first()
             && let Some(glyph) = line.row.glyphs.first()
         {
@@ -1156,23 +1172,71 @@ pub(crate) fn paint_secondary_button(
     baseline: f32,
     scale: f32,
 ) {
-    let ink = paint_action_button_face(p, button, focused, scale);
-    let p = p.with_clip_rect(button.intersect(p.clip_rect()));
-    let inset = vec2(24.0, 10.0) * scale;
-    let content = Rect::from_min_max(button.min + inset, button.max - inset);
-    Caption {
-        font_size: 16.0 * scale,
-        line_height: 20.0 * scale,
-        baseline: content.top() + baseline,
+    if !button.is_finite() || !button.is_positive() || !button.intersects(p.clip_rect()) {
+        return;
     }
-    .paint(
-        &p,
-        content.center(),
-        Align2::CENTER_CENTER,
-        label,
-        font,
-        ink,
-    );
+    let s = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    let ink = paint_action_button_face(p, button, focused, s);
+    let text = text_scale_factor(settings_text_scale_pct(p.ctx()));
+    let bounds = button.shrink2(vec2((8.0 * s).min(button.width() * 0.125), 0.0));
+    let p = p.with_clip_rect(bounds.intersect(p.clip_rect()));
+    let caption = Caption {
+        font_size: 16.0 * s * text,
+        line_height: 20.0 * s * text,
+        baseline: button.top() + 10.0 * s + baseline,
+    };
+    let galley = caption.layout(&p, label, font, ink, Some(bounds.width()));
+    let x = bounds.center().x - galley.size().x * 0.5;
+    let Some(line) = galley.rows.first() else { return; };
+    let Some(glyph) = line.row.glyphs.first() else { return; };
+    // Keep the measured default baseline. Enlarged ink uses the entire existing
+    // face height, not the 20 CSS px reference caption band or the hit rectangle.
+    let y = if text == 1.0 {
+        caption.baseline - (line.pos.y + glyph.pos.y)
+    } else {
+        bounds.center().y - galley.size().y * 0.5
+    };
+    p.galley(pos2(x, y), galley, ink);
+}
+
+#[test]
+fn w52_secondary_caption_scales_and_stays_in_its_existing_face() {
+    for scale in [1.0, 1.5] {
+        for pct in [100, 150] {
+            let ctx = egui::Context::default();
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(640.0, 240.0));
+            let wide = Rect::from_min_size(pos2(10.0, 10.0), vec2(160.0, 40.0) * scale);
+            let narrow = Rect::from_min_size(pos2(10.0, 85.0), vec2(100.0, 40.0) * scale);
+            let output = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            }, |ui| {
+                publish_native_text_scale(ui.ctx(), 100);
+                publish_settings_text_preview(ui.ctx(), Some(pct));
+                paint_secondary_button(ui.painter(), wide, "Colors", FontId::proportional(16.0 * scale),
+                    false, SECONDARY_BASELINE * scale, scale);
+                paint_secondary_button(ui.painter(), narrow, "Adjust external display colors",
+                    FontId::proportional(16.0 * scale), true, SECONDARY_BASELINE * scale, scale);
+            });
+            let labels: Vec<_> = output.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(label) => Some((shape.clip_rect, label)),
+                _ => None,
+            }).collect();
+            assert_eq!(labels.len(), 2);
+            for (((clip, label), button), elided) in labels.into_iter()
+                .zip([wide, narrow]).zip([false, true])
+            {
+                let size = 16.0 * scale * f32::from(pct) / 100.0;
+                assert!((label.galley.job.sections[0].format.font_id.size - size).abs() < 0.001);
+                assert_eq!(label.galley.elided, elided);
+                assert_eq!(label.galley.rows.len(), 1);
+                assert!(button.contains_rect(clip));
+                assert!(clip.contains_rect(Rect::from_min_size(label.pos, label.galley.size())));
+            }
+            assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
+                egui::Shape::Rect(rect) if rect.rect == narrow && rect.fill == SpPalette::FOCUS_BG)));
+        }
+    }
 }
 
 pub(crate) fn paint_internet_category(p: &Painter, rect: Rect, ink: Color32) {
