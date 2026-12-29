@@ -54,12 +54,20 @@ pub(super) fn has_unique_room(state: &State, group: u64, room: u64) -> bool {
     current_room(state, group, room).is_some()
 }
 
+// The list and its confirmation must render the same usable title. A
+// blank/control-only server name previously produced an invisible target;
+// the fallback is presentation only, never a lease or selection key.
+pub(super) fn room_display_name(room: &model::ChatRoomChannel) -> String {
+    let name = super::chat_history::sanitize_display_text(&room.name);
+    if name.trim().is_empty() { i18n::t!("Voice channel").to_string() } else { name }
+}
+
 fn visible_rooms(group: &model::ChatGroup) -> Vec<Room> {
     let mut seen = std::collections::HashSet::new();
     let mut ambiguous = std::collections::HashSet::new();
     for ch in &group.rooms { if !seen.insert(ch.id) { ambiguous.insert(ch.id); } }
     group.voice_channels().filter(|r| r.id != 0 && !ambiguous.contains(&r.id)).map(|room| Room {
-        id: room.id, name: if room.name.is_empty() { i18n::t!("Voice channel").to_string() } else { room.name.clone() },
+        id: room.id, name: room_display_name(room),
         members: member_count(&room.members_in_voice),
     }).collect()
 }
@@ -136,6 +144,30 @@ mod tests {
         assert!(super::has_unique_room(&state, 12, 8));
         state.voice_session_scope = Some(VoiceSessionScope { account: 8, epoch: 6 });
         assert!(super::current_room(&state, 12, 8).is_none());
+    }
+
+    #[test]
+    fn w51_room_titles_preserve_exact_ids_and_server_order_even_when_names_match() {
+        use model::{ChatGroup, ChatRoomChannel};
+        let row = |id, sort_order, name: &str| ChatRoomChannel {
+            id, sort_order, name: name.into(), voice_allowed: true, ..Default::default()
+        };
+        let mut group = ChatGroup { id: 22, rooms: vec![
+            row(12, 4, "Same name"), row(8, 2, " \u{0001} \r\n"), row(9, 4, "Same name"),
+            row(7, 1, "ambiguous"), row(7, 9, "replacement"),
+        ], ..Default::default() };
+        group.sort_rooms(); // The real client applies this ordering on room refresh.
+        let visible = super::visible_rooms(&group);
+        assert_eq!(visible.iter().map(|room| room.id).collect::<Vec<_>>(), vec![8, 9, 12]);
+        assert_eq!(visible[0].name, i18n::t!("Voice channel"));
+        assert_eq!(visible[1].name, visible[2].name);
+        assert_eq!(super::unique_channel(&group, 9).unwrap().id, 9);
+        assert_eq!(super::unique_channel(&group, 12).unwrap().id, 12);
+        assert!(super::unique_channel(&group, 7).is_none());
+        group.rooms.iter_mut().find(|room| room.id == 12).unwrap().sort_order = 0;
+        group.sort_rooms();
+        assert_eq!(super::visible_rooms(&group).iter().map(|room| room.id).collect::<Vec<_>>(),
+            vec![12, 8, 9]);
     }
 
     #[test]
