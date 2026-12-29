@@ -113,6 +113,7 @@ impl SupportTopic {
 #[derive(Clone, Copy)]
 struct SupportReview {
     scope: (SteamId, Option<AppId>),
+    login_epoch: u64,
     visit: u64,
     armed: u64,
     topic: SupportTopic,
@@ -184,10 +185,15 @@ fn restore_focus_after_consent(bp: &mut BigPicture, scope: (SteamId, Option<AppI
     bp.focus.redirect_direction(support_key(scope, topic.row()));
 }
 
+fn support_review_login_current(review: SupportReview, login_epoch: u64) -> bool {
+    login_epoch != 0 && review.login_epoch == login_epoch
+}
+
 fn restore_unlatched_review(
     bp: &mut BigPicture,
     review: SupportReview,
     scope: (SteamId, Option<AppId>),
+    login_epoch: u64,
     frame: u64,
     page_active: bool,
     opener_present: bool,
@@ -201,12 +207,12 @@ fn restore_unlatched_review(
     let owns_focus = ["cancel", "open"].into_iter().any(|row| bp.focus.current == Some(support_key(scope, row)))
         || (review.topic == SupportTopic::General && bp.focus.current == Some(support_key(scope, "copy")));
     if owns_focus {
-        if opener_present {
+        if opener_present && support_review_login_current(review, login_epoch) {
             restore_focus_after_consent(bp, scope, review.topic);
         } else {
-            // Going offline or entering a game can remove the browser row
-            // and revoke its consent in the same draw. Reveal the safe Back
-            // row instead; the closing input cannot act on it.
+            // Offline, entering a game or a replaced login revokes the old
+            // consent. Even the same account/app cannot restore its former
+            // opener or scroll receipt. Reveal safe Back, consuming its input.
             bp.focus.take_press();
             bp.focus.redirect_direction(support_key(scope, "back"));
         }
@@ -458,6 +464,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, owner:
     }
     super::paint_steam_viewport_bg(ui, f, top);
     let online = state.online();
+    let login_epoch = state.launch_epoch;
     let page_active = !f.app.exiting
         && bp.active
         && ui.is_enabled()
@@ -465,7 +472,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, owner:
         && bp.menu.is_none()
         && bp.quick_access.is_none()
         && super::super::handoff::focused(ui.ctx());
-    let opener_present = online && !bp.in_game();
+    let opener_present = online && login_epoch != 0 && !bp.in_game();
     let allow = opener_present && page_active;
     let scope = (owner, app);
     let frame = ui.ctx().cumulative_frame_nr();
@@ -492,15 +499,18 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, owner:
     // record once to restore the real opener and let the host reveal that row.
     // This record alone cannot authorize Open or Copy.
     let review = ui.data(|d| d.get_temp::<SupportReview>(review_id));
+    if review.is_some_and(|r| !support_review_login_current(r, login_epoch)) {
+        bp.support_pending = None;
+    }
     let mut returning = None;
     if bp.support_pending.is_none() && let Some(closed) = review {
         ui.data_mut(|d| d.remove::<SupportReview>(review_id));
-        if restore_unlatched_review(bp, closed, scope, frame, page_active, opener_present) {
+        if restore_unlatched_review(bp, closed, scope, login_epoch, frame, page_active, opener_present) {
             if f.is_steam_skin() {
                 // A release or hover from review must not replace the source
                 // while the underlying page is being painted again.
                 bp.focus.suppress_drawer_pointer();
-                if opener_present {
+                if opener_present && support_review_login_current(closed, login_epoch) {
                     returning = closed.opener_fraction.map(|fraction| (closed.topic, fraction));
                 }
             }
@@ -508,7 +518,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, owner:
         }
     }
     if let Some((_, first)) = bp.support_pending {
-        let Some(mut review) = review.filter(|r| r.scope == scope && r.armed == first && r.visit == bp.page_focus_epoch) else {
+        let Some(mut review) = review.filter(|r| r.scope == scope && r.armed == first
+            && r.visit == bp.page_focus_epoch && support_review_login_current(*r, login_epoch)) else {
             bp.support_pending = None;
             ui.data_mut(|d| d.remove::<SupportReview>(review_id));
             ui.ctx().request_repaint();
@@ -686,13 +697,14 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, owner:
     }
     if online && bp.in_game() {
         line(&mut y, &format!("{} · {}", t!("Steam Support"), t!("Available in the launcher")));
-    } else if online {
+    } else if opener_present {
         for kind in [SupportTopic::General, SupportTopic::Refund] {
             let request = support_row(bp, ui, f, key(kind.row()), &mut y,
                 EntryKind::ExternalWeb.icon(icons::INFO), kind.title(), EntryKind::ExternalWeb.badge(""));
             if request.activated && allow && can_act {
                 let review = SupportReview {
                     scope,
+                    login_epoch,
                     visit: bp.page_focus_epoch,
                     armed: frame,
                     topic: kind,
@@ -714,6 +726,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, owner:
                 break;
             }
         }
+    } else if online {
+        line(&mut y, &format!("{} · {}", t!("Steam Support"), t!("Unavailable")));
     }
     if let Some((kind, fraction)) = returning
         && restore_opener_placement(bp, scope, kind, ui.clip_rect(), f.view.top() - top, fraction)
@@ -925,7 +939,7 @@ mod tests {
                 let shown = ui.ctx().cumulative_frame_nr();
                 assert!(shown > armed);
                 review = Some(SupportReview {
-                    scope, visit: bp.page_focus_epoch, armed, topic, opener_fraction: None,
+                    scope, login_epoch: 9, visit: bp.page_focus_epoch, armed, topic, opener_fraction: None,
                     shown: Some(shown), last_seen: shown,
                 });
                 bp.focus.current = Some(consent);
@@ -952,11 +966,11 @@ mod tests {
                 bp.back(3.0);
                 assert_eq!(bp.page(), Page::Support(scope.0, scope.1));
                 assert!(bp.support_pending.is_none());
-                assert!(restore_unlatched_review(&mut bp, review, scope, frame, true, true));
+                assert!(restore_unlatched_review(&mut bp, review, scope, 9, frame, true, true));
                 assert_eq!(bp.focus.current, Some(opener));
                 assert!(bp.focus.moved);
                 assert!(!bp.focus.controller_press_on(opener));
-                assert!(!restore_unlatched_review(&mut bp, review, scope, frame, true, true));
+                assert!(!restore_unlatched_review(&mut bp, review, scope, 9, frame, true, true));
                 let clip = screen.intersect(ui.clip_rect());
                 let from_review = 200.0;
                 bp.scroller("page").pos = from_review;
@@ -992,20 +1006,61 @@ mod tests {
         let mut bp = BigPicture::default();
         bp.open(Page::Support(scope.0, scope.1), 1.0);
         let review = SupportReview {
-            scope, visit: bp.page_focus_epoch, armed: 10, topic: SupportTopic::General,
+            scope, login_epoch: 9, visit: bp.page_focus_epoch, armed: 10, topic: SupportTopic::General,
             opener_fraction: None, shown: Some(11), last_seen: 12,
         };
         let cancel = Some(support_key(scope, "cancel"));
         bp.focus.current = cancel;
-        assert!(!restore_unlatched_review(&mut bp, review, scope, 13, false, true));
-        assert!(!restore_unlatched_review(&mut bp, review, scope, 14, true, true));
-        assert!(!restore_unlatched_review(&mut bp, review, (8, None), 13, true, true));
+        assert!(!restore_unlatched_review(&mut bp, review, scope, 9, 13, false, true));
+        assert!(!restore_unlatched_review(&mut bp, review, scope, 9, 14, true, true));
+        assert!(!restore_unlatched_review(&mut bp, review, (8, None), 9, 13, true, true));
         assert_eq!(bp.focus.current, cancel);
         bp.back(2.0);
         bp.open(Page::Support(scope.0, scope.1), 3.0);
         bp.focus.current = cancel;
-        assert!(!restore_unlatched_review(&mut bp, review, scope, 13, true, true));
+        assert!(!restore_unlatched_review(&mut bp, review, scope, 9, 13, true, true));
         assert_eq!(bp.focus.current, cancel);
+    }
+
+    #[test]
+    fn w52_support_same_owner_new_login_invalidates_review_and_old_scroll_focus() {
+        let scope = (7, Some(42));
+        let mut bp = BigPicture::default();
+        bp.open(Page::Support(scope.0, scope.1), 1.0);
+        let review = SupportReview {
+            scope, login_epoch: 9, visit: bp.page_focus_epoch, armed: 10,
+            topic: SupportTopic::General, opener_fraction: Some(0.75),
+            shown: Some(11), last_seen: 12,
+        };
+        assert!(support_review_login_current(review, 9));
+        assert!(!support_review_login_current(review, 0));
+        assert!(!support_review_login_current(review, 10));
+        let stale = support_key(scope, "open");
+        let back = support_key(scope, "back");
+        bp.focus.current = Some(stale);
+        bp.scroller("page").target = 55.0;
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(750.0, 560.0));
+        let bounds = Rect::from_min_size(pos2(40.0, 180.0), vec2(500.0, 62.0));
+        let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+        let mut initial = ctx.run_ui(input.clone(), |ui| {
+            bp.focus.begin(ui, None, false);
+            assert!(!bp.focus.item(ui, stale, bounds, ui.clip_rect(), Place::Page).activated);
+        });
+        initial.textures_delta.clear();
+        let mut next = ctx.run_ui(input, |ui| {
+            // Same app/page/owner and contiguous capture, but fresh epoch.
+            bp.focus.begin(ui, None, true);
+            assert!(bp.focus.controller_press_on(stale));
+            assert!(restore_unlatched_review(&mut bp, review, scope, 10, 13, true, true));
+            assert_eq!(bp.focus.current, Some(back));
+            assert!(bp.focus.moved);
+            assert!(!bp.focus.controller_press_on(back));
+            assert_eq!(bp.scroller("page").target, 55.0); // old fractional placement not applied
+            assert!(!bp.focus.item(ui, back, bounds, ui.clip_rect(), Place::Page).activated);
+            assert!(!restore_unlatched_review(&mut bp, review, scope, 10, 13, true, true));
+        });
+        next.textures_delta.clear();
     }
 
     #[test]
@@ -1014,13 +1069,13 @@ mod tests {
         let mut bp = BigPicture::default();
         bp.open(Page::Support(scope.0, scope.1), 1.0);
         let review = SupportReview {
-            scope, visit: bp.page_focus_epoch, armed: 10, topic: SupportTopic::Refund,
+            scope, login_epoch: 9, visit: bp.page_focus_epoch, armed: 10, topic: SupportTopic::Refund,
             opener_fraction: None, shown: Some(11), last_seen: 12,
         };
         let review_row = support_key(scope, "open");
         let back = support_key(scope, "back");
         bp.focus.current = Some(review_row);
-        assert!(!restore_unlatched_review(&mut bp, review, scope, 13, false, false));
+        assert!(!restore_unlatched_review(&mut bp, review, scope, 9, 13, false, false));
         assert_eq!(bp.focus.current, Some(review_row)); // Covered: never steal focus.
 
         let ctx = egui::Context::default();
@@ -1043,11 +1098,11 @@ mod tests {
             assert!(press);
             bp.focus.begin(ui, None, press);
             assert!(bp.focus.controller_press_on(review_row));
-            assert!(restore_unlatched_review(&mut bp, review, scope, 13, true, false));
+            assert!(restore_unlatched_review(&mut bp, review, scope, 9, 13, true, false));
             assert_eq!(bp.focus.current, Some(back));
             assert!(bp.focus.moved);
             assert!(!bp.focus.controller_press_on(back));
-            assert!(!restore_unlatched_review(&mut bp, review, scope, 13, true, false));
+            assert!(!restore_unlatched_review(&mut bp, review, scope, 9, 13, true, false));
             assert!(!bp.focus.item(ui, back, bounds, ui.clip_rect(), Place::Page).activated);
         });
         out.textures_delta.clear();
