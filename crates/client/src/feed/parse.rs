@@ -179,11 +179,11 @@ fn blotter_block(block: &str, when: &str) -> Option<Post> {
             p.url = links(item).into_iter().find(|l| l.contains("filedetails")).unwrap_or_default();
         }
     }
-    if let Some(v) = between(block, "class=\"blotter_voters_names\"", "</span>") {
-        let v = text(v.split_once('>').map(|x| x.1).unwrap_or_default());
-        if v.contains("rated this up") {
-            p.votes_up = first_number(&v).max(1);
-        }
+    // The review's helpful count is a different control from the activity
+    // post's own social reactions. Never replace a reported review zero with
+    // a later voters label, nor invent one vote from a name-only label.
+    if p.kind != PostKind::Review {
+        p.set_like_count(blotter_like_count(block));
     }
     p.set_comment_count(blotter_comment_count(block));
     (!p.action.is_empty() || !p.title.is_empty() || !p.text.is_empty() || !p.images.is_empty()).then_some(p)
@@ -216,14 +216,26 @@ fn review_fields(p: &mut Post, c: &str) {
     if let Some(h) = div_inner(c, "found_helpful") {
         // "579 people found this review helpful<br>6 people found this review funny"
         let h = h.split("<div").next().unwrap_or_default().replace("<br/>", "<br>").replace("<br />", "<br>");
+        let mut helpful = None;
+        let mut helpful_conflict = false;
         for line in h.split("<br>") {
             let line = text(line);
             if line.contains("funny") {
                 p.funny = first_number(&line);
-            } else if line.contains("helpful") {
-                p.votes_up = first_number(&line);
+            } else if line.ends_with("found this review helpful") {
+                let reported = leading_labeled_count(&line, &[
+                    " people found this review helpful",
+                    " person found this review helpful",
+                ]);
+                // A duplicated or malformed count is not a coherent receipt.
+                if reported.is_none() || helpful.is_some_and(|old| Some(old) != reported) {
+                    helpful_conflict = true;
+                } else {
+                    helpful = reported;
+                }
             }
         }
+        p.set_like_count(if helpful_conflict { None } else { helpful });
     }
     if p.url.is_empty() {
         p.url = links(c).into_iter().find(|l| l.contains("/recommended/")).unwrap_or_default();
@@ -362,11 +374,18 @@ fn explore_card(card: &str) -> Option<Post> {
         _ => p.title = div_inner(card, "apphub_CardContentTitle").map(text).unwrap_or_default(),
     }
     if p.kind != PostKind::Review {
-        if let Some(r) = div_inner(card, "apphub_CardRating").map(text) {
-            if !r.contains("rating") {
-                p.votes_up = first_number(&r);
-            }
-        }
+        // Only the actual rate-up control reports positive votes. A
+        // starRating count (including localized wording) counts ratings,
+        // not likes; a zero in either source must never be guessed.
+        let rating_classes = classes_of(card, "apphub_CardRating");
+        let count = if rating_classes.iter().any(|c| c == "rateUp")
+            && !rating_classes.iter().any(|c| c == "starRating")
+        {
+            div_inner(card, "apphub_CardRating").and_then(|r| exact_comment_number(&text(r)))
+        } else {
+            None
+        };
+        p.set_like_count(count);
     }
     p.set_comment_count(div_inner(card, "apphub_CardCommentCount").and_then(|c| exact_comment_number(&text(c))));
     // Never a card with nothing in it.
@@ -527,6 +546,20 @@ fn miniprofile(html: &str) -> SteamId {
 /// The SteamID of the first `/profiles/<id>` link.
 fn profile_id(html: &str) -> SteamId {
     links(html).iter().find_map(|l| l.split("/profiles/").nth(1)?.split(['/', '?']).next()?.parse().ok()).unwrap_or(0)
+}
+
+/// Activity voter summaries may list names instead of a full count. Accept
+/// only a dedicated count label with an exact integer; a person's name can
+/// contain digits and never proves the aggregate count.
+fn blotter_like_count(block: &str) -> Option<u32> {
+    let control = div_inner(block, "blotter_control_container")?;
+    let labels = div_inner(control, "blotter_voters_names")?;
+    leading_labeled_count(&text(labels), &[" people rated this up", " person rated this up"])
+}
+
+fn leading_labeled_count(label: &str, suffixes: &[&str]) -> Option<u32> {
+    let number = suffixes.iter().find_map(|suffix| label.strip_suffix(*suffix))?;
+    exact_comment_number(number.trim())
 }
 
 // Use only the dedicated source control, never the body's text or a partial
