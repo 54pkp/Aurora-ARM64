@@ -1549,7 +1549,7 @@ mod tests {
         let b = fixture_tool("fixture-tool-b", true);
         let x86 = fixture_tool(&a.name, false);
         let fixture = |saved: Option<&str>, global: Option<&str>, tools: Vec<DiscoveredTool>,
-                       native, windows, forced| {
+                       native: bool, windows: bool, forced: bool| {
             let config = config_with_tool(saved);
             let binary = if windows && (!native || forced) {
                 BinaryKind::WindowsX64ViaProtonFex
