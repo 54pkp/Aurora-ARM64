@@ -1341,7 +1341,7 @@ fn exact_active_sway_output<'a>(
     Some(output)
 }
 
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 fn observed_legacy_mode(mode: OutputMode) -> Option<DisplayMode> {
     let legacy = DisplayMode::new(mode.width, mode.height, mode.mhz.checked_add(500)? / 1000);
     legacy.is_valid().then_some(legacy)
@@ -1396,14 +1396,47 @@ fn restore_managed_scale(previous: &ActiveOutputPlan, attempted: &ActiveOutputPl
 /// unverified or recovery path, project only live modes without updating
 /// saved profiles from the transient plan (including on detach).
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-fn show_observed_dock_plan(dock: &mut DockStateMachine, probes: &[ExternalDisplayProbe]) {
+fn show_observed_dock_plan(
+    dock: &mut DockStateMachine,
+    probes: &[ExternalDisplayProbe],
+    outputs: Option<&serde_json::Value>,
+) {
     let mut observed = dock.clone();
-    let current = probes.iter().find(|p| p.connected && is_external_connector_name(&p.connector_id)
-        && p.mode.is_some_and(DisplayMode::is_valid));
-    observed.reconcile_hotplug(current.map(std::slice::from_ref).unwrap_or_default());
+    let current = probes.iter().find_map(|probe| {
+        if !probe.connected || !is_external_connector_name(&probe.connector_id) {
+            return None;
+        }
+        let output = super::panel_refresh::unique_active_sway_output(
+            outputs?.as_array()?,
+            &probe.connector_id,
+        )?;
+        let mode = exact_sway_mode(&output["current_mode"])?;
+        // Do not resurrect a stale rounded timing after the managed receipt
+        // was rejected. Evidence is from this powered connector's own roster.
+        if !output["modes"]
+            .as_array()?
+            .iter()
+            .any(|row| exact_sway_mode(row) == Some(mode))
+        {
+            return None;
+        }
+        Some((probe, observed_legacy_mode(mode)?))
+    });
+    observed.reconcile_hotplug(
+        current
+            .map(|(probe, _)| std::slice::from_ref(probe))
+            .unwrap_or_default(),
+    );
     dock.active_plan = observed.active_plan;
-    if let Some(mode) = current.and_then(|p| p.mode) {
+    if let Some((_, mode)) = current {
         dock.active_plan.display_mode = mode;
+    } else if dock.active_plan.connector_id == HANDHELD_CONNECTOR
+        && matches!(dock.active_plan.mode_state, DockMode::Handheld)
+        && let Some(mhz) = outputs.and_then(super::panel_refresh::observed_native_panel_mhz)
+    {
+        // Keep the persisted preference and default unchanged. The summary
+        // should describe the DSI observation, not its saved 120 Hz baseline.
+        dock.active_plan.display_mode.refresh_hz = mhz.saturating_add(500) / 1000;
     }
 }
 
@@ -1425,7 +1458,7 @@ pub(crate) fn refresh_dock_linux() -> (DockStateMachine, Vec<ExternalDisplayProb
             let _ = state.take_scale_edit(&snap);
             *RECEIPT.lock().unwrap_or_else(|e| e.into_inner()) = Some(receipt);
             let mut dock = DockStateMachine::load_from_disk();
-            show_observed_dock_plan(&mut dock, &probes);
+            show_observed_dock_plan(&mut dock, &probes, before.as_ref().ok());
             return (dock, probes); }
     };
     let disk_before = dock.clone();
@@ -1506,7 +1539,7 @@ pub(crate) fn refresh_dock_linux() -> (DockStateMachine, Vec<ExternalDisplayProb
     } else {
         // Read-only hotplug presentation while a safe protocol/identity or
         // precise current mode is not established. No internal fallback write.
-        show_observed_dock_plan(&mut dock, &probes);
+        show_observed_dock_plan(&mut dock, &probes, before.as_ref().ok());
         receipt.detail = format!("Managed external output not confirmed: {}", snap.detail);
     }
     *RECEIPT.lock().unwrap_or_else(|e| e.into_inner()) = Some(receipt);
@@ -1683,25 +1716,74 @@ mod tests {
         dock.set_active_scaling(ScalingMode::Fit);
         let saved = dock.saved_profiles.clone();
         let stale = serde_json::json!({"name":"DP-1","active":false,"hdr":true,
-            "current_mode":{"width":1920,"height":1080,"refresh":60000}});
+            "current_mode":{"width":1920,"height":1080,"refresh":60000},
+            "modes":[{"width":1920,"height":1080,"refresh":60000}]});
         for outputs in [
             serde_json::json!([dp, stale]), serde_json::json!([stale, dp]),
             serde_json::json!([stale]), serde_json::json!([]),
         ] {
             let probes = parse(outputs);
             assert!(probes.is_empty());
-            show_observed_dock_plan(&mut dock, &probes);
+            show_observed_dock_plan(&mut dock, &probes, Some(&outputs));
             assert_eq!(dock.active_plan, handheld);
             assert_eq!(dock.saved_profiles, saved);
         }
         let mut reconnected = stale;
         reconnected["active"] = true.into();
-        show_observed_dock_plan(&mut dock, &parse(serde_json::json!([reconnected])));
+        let outputs = serde_json::json!([reconnected]);
+        show_observed_dock_plan(&mut dock, &parse(outputs.clone()), Some(&outputs));
         assert_eq!(dock.active_plan.scaling, ScalingMode::Fit);
         assert_eq!(dock.active_plan.display_mode, DisplayMode::new(1920, 1080, 60));
         assert_eq!(dock.saved_profiles, saved);
         reconnected["power"] = false.into();
-        show_observed_dock_plan(&mut dock, &parse(serde_json::json!([reconnected])));
+        let outputs = serde_json::json!([reconnected]);
+        show_observed_dock_plan(&mut dock, &parse(outputs.clone()), Some(&outputs));
+        assert_eq!(dock.active_plan, handheld);
+        assert_eq!(dock.saved_profiles, saved);
+    }
+
+    #[test]
+    fn w52_observed_dock_return_prefers_verified_dsi_to_old_external_or_saved_rate() {
+        use serde_json::json;
+        let mut dock = DockStateMachine::with_defaults();
+        let tv = json!({"name":"DP-1","active":true,"power":true,"model":"Same Name",
+            "current_mode":{"width":3840,"height":2160,"refresh":59940},
+            "modes":[{"width":3840,"height":2160,"refresh":59940}]});
+        let panel = json!({"name":"DSI-1","active":true,"power":true,"model":"Same Name",
+            "current_mode":{"width":1080,"height":1920,"refresh":59940},
+            "modes":[{"width":1080,"height":1920,"refresh":59940}]});
+        let probes = |outputs: &serde_json::Value| parse_sway_get_outputs_external(&outputs.to_string());
+        let both = json!([tv, panel]);
+        let old_probes = probes(&both);
+        dock.reconcile_hotplug(&old_probes);
+        dock.set_active_scaling(ScalingMode::Fit);
+        let saved = dock.saved_profiles.clone();
+        let handheld = dock.handheld_plan.clone();
+        show_observed_dock_plan(&mut dock, &old_probes, Some(&both));
+        assert_eq!(dock.active_plan.connector_id, "DP-1");
+        assert_eq!(dock.active_plan.display_mode, DisplayMode::new(3840, 2160, 60));
+
+        // The old 59.940 timing no longer exists in the TV roster. Nominal
+        // 60 Hz is not an exact substitute even though both labels round to 60.
+        let mut changed = tv.clone();
+        changed["modes"][0]["refresh"] = 60000.into();
+        let mut disconnected = old_probes.clone();
+        disconnected[0].connected = false;
+        for (outputs, evidence) in [
+            (json!([panel]), &old_probes),
+            (json!([changed, panel]), &old_probes),
+            (json!([tv, {"name":"DP-1","active":false}, panel]), &old_probes),
+            (both, &disconnected),
+        ] {
+            show_observed_dock_plan(&mut dock, evidence, Some(&outputs));
+            assert_eq!(dock.active_plan.mode_state, DockMode::Handheld);
+            assert_eq!(dock.active_plan.connector_id, HANDHELD_CONNECTOR);
+            assert_eq!(dock.active_plan.display_mode.refresh_hz, 60);
+            assert_eq!(dock.handheld_plan, handheld);
+            assert_eq!(dock.saved_profiles, saved);
+        }
+        // Never retain the runtime external mode from an earlier poll.
+        show_observed_dock_plan(&mut dock, &old_probes, None);
         assert_eq!(dock.active_plan, handheld);
         assert_eq!(dock.saved_profiles, saved);
     }
