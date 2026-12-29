@@ -6,6 +6,7 @@ use egui::{Id, ViewportId};
 pub(super) struct TriggerClick {
     seen: [Option<(ViewportId, u64)>; 2],
     retired: [bool; 2],
+    retired_lift: [bool; 2],
     accepted: [bool; 2],
     cancelled_batch: bool,
 }
@@ -22,8 +23,15 @@ impl TriggerClick {
         // That zeroed snapshot is not an ordinary, accepted lift.
         self.cancelled_batch |= !accept && pads.iter().all(|finger| !finger.down && !finger.click);
         for (idx, finger) in pads.into_iter().enumerate() {
-            if !finger.down && !finger.click { self.retired[idx] = false; }
-            else if !accept { self.retired[idx] = true; }
+            if !finger.down && !finger.click {
+                // The poller queues unlabelled trigger edges before this
+                // touch sample. A lift clears the hold, not the ownership
+                // of any same-side trigger already queued for this frame.
+                self.retired_lift[idx] |= self.retired[idx];
+                self.retired[idx] = false;
+            } else if !accept {
+                self.retired[idx] = true;
+            }
             self.accepted[idx] = accept;
         }
     }
@@ -46,12 +54,13 @@ impl TriggerClick {
         // Drain the cancellation even on an idle frame. It does not
         // disable a genuinely new standalone trigger on the next frame.
         let cancelled = std::mem::take(&mut self.cancelled_batch);
+        let retired_lift = std::mem::take(&mut self.retired_lift);
         for idx in 0..2 {
             if !edges[idx] { continue; }
             let first = first_pass && self.seen[idx] != Some(frame);
             self.seen[idx] = Some(frame);
             let claimed = pads[idx].down || pads[idx].click;
-            if !first || cancelled {
+            if !first || cancelled || retired_lift[idx] {
                 consume[idx] = true;
             } else if claimed {
                 // A malformed or retired placement is not a cap or a
@@ -94,9 +103,11 @@ mod tests {
         gate.observe(contacts,true);
         assert_eq!(gate.plan(frame(2),true,[true;2],contacts), ([false;2],[true;2]));
         gate.observe(Default::default(),true);
-        assert_eq!(gate.plan(frame(3),true,[true;2],Default::default()), ([false;2],[false;2]));
+        // The neutral frame itself can carry the retired hold's trigger.
+        assert_eq!(gate.plan(frame(3),true,[true;2],Default::default()), ([false;2],[true;2]));
+        assert_eq!(gate.plan(frame(4),true,[true;2],Default::default()), ([false;2],[false;2]));
         gate.observe(contacts,true);
-        assert_eq!(gate.plan(frame(4),true,[true,false],contacts), ([true,false],[true,false]));
+        assert_eq!(gate.plan(frame(5),true,[true,false],contacts), ([true,false],[true,false]));
         let invalid = client::TouchpadFinger { x:f32::NAN,..contact };
         assert!(!valid_contact(invalid));
     }
@@ -126,6 +137,33 @@ mod tests {
         gate.observe(neutral, false);
         let _ = gate.plan(frame(5), true, [false; 2], neutral);
         assert_eq!(gate.plan(frame(6), true, [false, true], neutral), ([false; 2], [false; 2]));
+    }
+
+    #[test]
+    fn w52_retired_trigger_lift_does_not_borrow_the_new_cap_or_block_the_other_side() {
+        let frame = |n| (ViewportId::ROOT, n);
+        let valid = client::TouchpadFinger { down: true, x: 0.5, y: 0.5, click: false };
+        let neutral = client::TouchpadFinger::default();
+        let mut gate = TriggerClick::default();
+        gate.observe([valid, neutral], true);
+        gate.retire([valid, neutral]);
+        gate.observe([neutral, valid], true);
+        // The old trigger can be queued even if this frame already has a
+        // fresh sample on its side. Only the unrelated right cap can act.
+        gate.observe([valid, valid], true);
+        assert_eq!(gate.plan(frame(1), true, [true; 2], [valid; 2]),
+            ([false, true], [true; 2]));
+        assert_eq!(gate.plan(frame(1), false, [true; 2], [valid; 2]),
+            ([false; 2], [true; 2]));
+        assert_eq!(gate.plan(frame(2), true, [true, false], [valid; 2]),
+            ([true, false], [true, false]));
+        gate.retire([valid; 2]);
+        gate.observe([neutral; 2], true);
+        let _ = gate.plan(frame(3), true, [false; 2], [neutral; 2]);
+        // A retirement that arrived with no trigger does not poison a
+        // later genuine standalone RT, whose fallback is still allowed.
+        assert_eq!(gate.plan(frame(4), true, [false, true], [neutral; 2]),
+            ([false; 2], [false; 2]));
     }
 
     #[test]

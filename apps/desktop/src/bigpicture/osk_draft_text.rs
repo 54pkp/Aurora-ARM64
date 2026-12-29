@@ -93,7 +93,15 @@ impl DraftTextInput {
                         self.inhibits_confirmation = true;
                         return false;
                     }
-                    Event::Ime(_) => return false,
+                    Event::Ime(ImeEvent::DeleteSurrounding { .. }) => {
+                        // This draft does not expose surrounding text to
+                        // the platform IME. Discard its deletion request,
+                        // but do not let Enter/RT or Backspace reinterpret
+                        // the same native edit batch on our private draft.
+                        self.inhibits_confirmation = true;
+                        self.ime_owns_backspace = true;
+                        return false;
+                    }
                     // A held physical confirmation can outlast an IME
                     // commit or language/page change. The OSK treats it as
                     // one-shot; consume repeat tails at the text boundary too.
@@ -242,6 +250,24 @@ mod tests {
         assert_eq!(run(&mut next, &ctx, vec![repeat], true).2, vec![]);
         let _ = run(&mut next, &ctx, vec![up], true);
         assert_eq!(run(&mut next, &ctx, vec![down.clone()], true).2, vec![down]);
+    }
+
+    #[test]
+    fn w52_native_ime_delete_cannot_become_draft_confirm_or_backspace() {
+        let ctx = Context::default();
+        let mut state = DraftTextInput::default();
+        // No preedit and no Commit: this standalone IME edit must still
+        // reserve this frame (the caller uses blocked to fence RT too).
+        let deletion = Event::Ime(ImeEvent::DeleteSurrounding { before_chars: 1, after_chars: 0 });
+        let bs = backspace(true, false);
+        let bs_up = backspace(false, false);
+        assert_eq!(run(&mut state, &ctx,
+            vec![enter(), bs.clone(), deletion.clone(), enter_up(), bs_up.clone()], true),
+            (String::new(), true, Vec::new()));
+        assert_eq!(run(&mut state, &ctx, vec![deletion, enter(), enter_up()], false),
+            (String::new(), true, Vec::new()));
+        let fresh = vec![enter(), enter_up(), bs, bs_up];
+        assert_eq!(run(&mut state, &ctx, fresh.clone(), true), (String::new(), false, fresh));
     }
 
     #[test]
