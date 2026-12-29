@@ -193,6 +193,38 @@ impl Input {
             .map(|b|u32::from_ne_bytes([b[0],b[1],b[2],b[3]])).collect();
     }
 
+    fn keyboard_edge(&mut self, code: u32, down: bool) -> Option<Event> {
+        if self.keyboard_focus != Some(true) {
+            return None;
+        }
+        if let Some(i) = self.blocked_keys.iter().position(|&key| key == code) {
+            if !down {
+                self.blocked_keys.swap_remove(i);
+            }
+            return None;
+        }
+        if !Self::new_edge(&mut self.held_keys, code, down) {
+            return None;
+        }
+        let key = nav(code)?;
+        // Another admitted physical source keeps the logical key held.
+        // Retired sources are blocked above and do not count as owners.
+        if self
+            .held_keys
+            .iter()
+            .any(|&held| held != code && nav(held) == Some(key))
+        {
+            return None;
+        }
+        Some(Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: down,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        })
+    }
+
     fn new_edge<T: PartialEq>(held: &mut Vec<T>, code: T, down: bool) -> bool {
         if down {
             if held.contains(&code) {return false;}
@@ -401,22 +433,11 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
             state: WEnum::Value(status),
             ..
         } = event
-            && s.seat.keyboard_focus==Some(true)
+            && let Some(event) = s
+                .seat
+                .keyboard_edge(key, status == wl_keyboard::KeyState::Pressed)
         {
-            let down=status==wl_keyboard::KeyState::Pressed;
-            if let Some(i)=s.seat.blocked_keys.iter().position(|k|*k==key) {
-                if !down {s.seat.blocked_keys.swap_remove(i);}
-                return;
-            }
-            if !Input::new_edge(&mut s.seat.held_keys,key,down) {return;}
-            let Some(key)=nav(key) else {return;};
-            s.input(Event::Key {
-                key,
-                physical_key: Some(key),
-                pressed: status == wl_keyboard::KeyState::Pressed,
-                repeat: false,
-                modifiers: Modifiers::NONE,
-            });
+            s.input(event);
         }
     }
 }
@@ -677,6 +698,87 @@ mod tests {
         assert_eq!(nav(96), Some(Key::Enter));
         assert_eq!(nav(30), None);
         assert_eq!(nav(116), None);
+    }
+
+    fn assert_keyboard_edge(event: Option<Event>, logical: Key, down: bool) {
+        assert!(matches!(
+            event,
+            Some(Event::Key {
+                key, physical_key: Some(physical), pressed, repeat: false, modifiers,
+            }) if key == logical && physical == logical && pressed == down
+                && modifiers == Modifiers::NONE
+        ), "expected {logical:?} pressed={down}");
+    }
+
+    #[test]
+    fn w52_dual_enter_first_press_and_last_release_in_either_order() {
+        for (first, second) in [(28, 96), (96, 28)] {
+            for (release, last) in [(first, second), (second, first)] {
+                let mut input = Input { keyboard_focus: Some(true), ..Input::default() };
+                assert_keyboard_edge(input.keyboard_edge(first, true), Key::Enter, true);
+                assert!(input.keyboard_edge(second, true).is_none());
+                assert!(input.keyboard_edge(release, false).is_none());
+                assert!(input.keyboard_edge(last, true).is_none()); // still held
+                assert_keyboard_edge(input.keyboard_edge(last, false), Key::Enter, false);
+                assert!(input.held_keys.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn w52_dual_enter_configure_retires_both_old_sources() {
+        let mut input = Input { keyboard_focus: Some(true), ..Input::default() };
+        assert_keyboard_edge(input.keyboard_edge(28, true), Key::Enter, true);
+        assert!(input.keyboard_edge(96, true).is_none());
+        assert!(input.retire_configure().is_empty());
+        assert!(input.held_keys.is_empty());
+        assert_eq!(input.blocked_keys, [28, 96]);
+        assert!(input.keyboard_edge(28, true).is_none());
+        assert!(input.keyboard_edge(96, true).is_none());
+        assert!(input.keyboard_edge(96, false).is_none());
+        assert_keyboard_edge(input.keyboard_edge(96, true), Key::Enter, true);
+        assert!(input.keyboard_edge(28, false).is_none()); // old Up, not the fresh 96 owner's Up
+        assert!(input.keyboard_edge(28, true).is_none()); // joins the fresh visit
+        assert!(input.keyboard_edge(96, false).is_none());
+        assert_keyboard_edge(input.keyboard_edge(28, false), Key::Enter, false);
+        assert!(input.blocked_keys.is_empty() && input.held_keys.is_empty());
+    }
+
+    #[test]
+    fn w52_dual_enter_refocus_blocks_snapshot_without_stealing_new_edge() {
+        for (stale, fresh) in [(28_u32, 96), (96_u32, 28)] {
+            let mut input = Input { keyboard_focus: Some(true), ..Input::default() };
+            assert_keyboard_edge(input.keyboard_edge(stale, true), Key::Enter, true);
+            assert!(input.keyboard_edge(fresh, true).is_none());
+            assert!(input.retire_visit().is_empty());
+            input.keyboard_focus = Some(false);
+            assert!(input.keyboard_edge(fresh, false).is_none());
+            assert!(input.keyboard_edge(fresh, true).is_none());
+            input.keyboard_enter(&stale.to_ne_bytes());
+            input.keyboard_focus = Some(true);
+            assert!(input.held_keys.is_empty());
+            assert_eq!(input.blocked_keys, [stale]);
+            assert!(input.keyboard_edge(stale, true).is_none());
+            assert_keyboard_edge(input.keyboard_edge(fresh, true), Key::Enter, true);
+            assert!(input.keyboard_edge(stale, false).is_none());
+            assert_keyboard_edge(input.keyboard_edge(fresh, false), Key::Enter, false);
+            assert!(input.blocked_keys.is_empty());
+        }
+    }
+
+    #[test]
+    fn w52_dual_enter_duplicate_edges_and_other_navigation_are_unchanged() {
+        let mut input = Input { keyboard_focus: Some(true), ..Input::default() };
+        for code in [28, 96] {
+            assert!(input.keyboard_edge(code, false).is_none());
+            assert_keyboard_edge(input.keyboard_edge(code, true), Key::Enter, true);
+            assert!(input.keyboard_edge(code, true).is_none());
+            assert_keyboard_edge(input.keyboard_edge(57, true), Key::Space, true);
+            assert_keyboard_edge(input.keyboard_edge(57, false), Key::Space, false);
+            assert!(input.keyboard_edge(30, true).is_none()); // ordinary text is not menu navigation
+            assert!(input.keyboard_edge(30, false).is_none());
+            assert_keyboard_edge(input.keyboard_edge(code, false), Key::Enter, false);
+        }
     }
 
     #[test]
