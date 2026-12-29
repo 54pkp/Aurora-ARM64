@@ -542,7 +542,9 @@ pub enum QamRowIcon {
     None,
     BrightnessSun,
     VolumeSpeaker,
+    VolumeZero,
     VolumeMuted,
+    VolumeUnavailable,
     Microphone,
     MicrophoneMuted,
     Airplane,
@@ -710,7 +712,8 @@ pub fn paint_row_icon(p: &Painter, center: Pos2, size: f32, icon: QamRowIcon, in
                 p.line_segment([c + d * 6.3, c + d * 8.7], ray);
             }
         }
-        QamRowIcon::VolumeSpeaker | QamRowIcon::VolumeMuted => {
+        QamRowIcon::VolumeSpeaker | QamRowIcon::VolumeZero | QamRowIcon::VolumeMuted
+        | QamRowIcon::VolumeUnavailable => {
             // Larger speaker cone positioned flush-left in 20x20 box (1519..1545 x 352..370).
             p.rect_filled(Rect::from_min_max(at(-9.2, -3.1), at(-4.8, 3.1)), corner_radius(0.6 * u), ink);
             poly(p, vec![at(-5.2, -3.1), at(0.2, -7.2), at(0.2, 7.2), at(-5.2, 3.1)], ink);
@@ -718,7 +721,16 @@ pub fn paint_row_icon(p: &Painter, center: Pos2, size: f32, icon: QamRowIcon, in
                 let s = Stroke::new(1.6 * u, ink);
                 p.line_segment([at(2.8, -2.8), at(7.8, 2.8)], s);
                 p.line_segment([at(7.8, -2.8), at(2.8, 2.8)], s);
-            } else {
+            } else if icon == QamRowIcon::VolumeUnavailable {
+                // Unknown readback is neither a muted X nor a measured zero.
+                let mark = Stroke::new(1.45 * u, ink);
+                p.line(
+                    vec![at(2.8, -2.8), at(4.2, -4.0), at(6.3, -4.0),
+                         at(7.5, -2.8), at(7.5, -1.2), at(5.2, 0.6), at(5.2, 1.5)],
+                    mark,
+                );
+                p.circle_filled(at(5.2, 3.8), 0.85 * u, ink);
+            } else if icon == QamRowIcon::VolumeSpeaker {
                 let outer_ink = Color32::from_rgba_unmultiplied(
                     ink.r(),
                     ink.g(),
@@ -799,19 +811,30 @@ pub fn paint_row_icon(p: &Painter, center: Pos2, size: f32, icon: QamRowIcon, in
             );
         }
         QamRowIcon::NightMode => {
-            // Hollow-left / solid-right contrast sun ring + 8 crisp radial dots (1519..1544 x 728..753).
-            let c = at(-0.8, -0.7);
-            p.circle_stroke(c, 4.2 * u, Stroke::new(1.5 * u, ink));
-            p.with_clip_rect(
-                Rect::from_min_max(c + vec2(-0.2, -5.5) * u, c + vec2(5.5, 5.5) * u)
-                    .intersect(p.clip_rect()),
-            )
-            .circle_filled(c, 4.4 * u, ink);
-            let ray = Stroke::new(1.7 * u, ink);
+            // A thin orbit, an independently drawn crescent and detached rays.
+            // No background-colored cutout: the opening keeps the real surface.
+            let c = at(-0.4, -0.35);
+            p.circle_stroke(c, 4.4 * u, Stroke::new(0.75 * u, ink));
+            let mut crescent = egui::Mesh::default();
+            const STRIPS: u32 = 12;
+            for i in 0..=STRIPS {
+                let t = 2.0 * i as f32 / STRIPS as f32 - 1.0;
+                let curve = (1.0 - t * t).sqrt();
+                let y = 3.65 * t;
+                crescent.colored_vertex(c + vec2(0.4 - 1.35 * curve, y) * u, ink);
+                crescent.colored_vertex(c + vec2(0.4 + 3.45 * curve, y) * u, ink);
+                if i > 0 {
+                    let prev = 2 * (i - 1);
+                    crescent.add_triangle(prev, prev + 1, prev + 2);
+                    crescent.add_triangle(prev + 1, prev + 3, prev + 2);
+                }
+            }
+            p.add(crescent);
+            let ray = Stroke::new(1.8 * u, ink);
             for i in 0..8 {
                 let (sin, cos) = (i as f32 * std::f32::consts::FRAC_PI_4).sin_cos();
                 let d = vec2(cos, sin) * u;
-                p.line_segment([c + d * 6.9, c + d * 8.7], ray);
+                p.line_segment([c + d * 7.0, c + d * 8.8], ray);
             }
         }
         QamRowIcon::DisableFrameLimit => {
@@ -968,8 +991,41 @@ fn rail_unread_badge(slot: Rect, visible: Rect, count: usize, scale: f32) -> Opt
     (badge.is_positive() && visible.contains_rect(badge)).then_some((badge, s, text))
 }
 
-/// Live focus progress changes only the centered icon geometry. The rail
-/// underlay, hit band, and unread marker stay at the calibrated positions.
+fn rail_update_dot(slot: Rect, scale: f32) -> (Pos2, f32) {
+    let fitted = scale.min(slot.width() / 48.0).min(slot.height() / 28.0);
+    (pos2(slot.right() - 12.2 * fitted, slot.top() + 13.0 * fitted), 5.0 * fitted)
+}
+
+fn rail_dot_rect(center: Pos2, radius: f32) -> Rect {
+    Rect::from_center_size(center, vec2(radius * 2.0, radius * 2.0))
+}
+
+fn rail_icon_layout(
+    slot: Rect, scale: f32, icon_scale: f32, markers: [Option<Rect>; 2],
+) -> (Pos2, f32) {
+    // Conservative ink envelope for the 24-unit glyphs, including plug stem.
+    const INK_HALF: f32 = 0.56;
+    let fit = |size: f32| size.min(slot.width() * 0.78).min(slot.height() * 0.78);
+    let size = fit(24.0 * scale * icon_scale);
+    let spread = fit(26.5 * scale).max(size);
+    let mut center = slot.center();
+    let gap = scale.min(0.04 * slot.height());
+    let half = INK_HALF * spread;
+    let Some(marker_bottom) = markers.into_iter().flatten()
+        .filter(|marker| marker.left() < center.x + half + gap
+            && marker.right() > center.x - half - gap)
+        .map(|marker| marker.bottom()).reduce(f32::max)
+    else {
+        return (center, size);
+    };
+    let lane_top = marker_bottom + gap;
+    let fitted = spread.min(((slot.bottom() - lane_top) / (2.0 * INK_HALF)).max(0.0));
+    center.y = center.y.max(lane_top + fitted * INK_HALF);
+    (center, size.min(fitted))
+}
+
+/// Live focus progress enlarges the icon in its ink lane. The slot/hit band
+/// is unchanged, and partial drawer exposure cannot move either marker.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn paint_qam_rail_tab_scaled(
     p: &Painter,
@@ -1003,17 +1059,20 @@ pub(crate) fn paint_qam_rail_tab_scaled(
         (true, false) => QamPalette::RAIL_TAB_UNFOCUSED_BG,
         (false, _) => QamPalette::RAIL_BG,
     };
-    let icon_size = (24.0 * s * icon_scale)
-        .min(slot.width() * 0.78)
-        .min(slot.height() * 0.78);
-    paint_rail_icon(&sp, slot.center(), icon_size, icon, ink, cut);
+    let unread = rail_unread_badge(slot, slot, unread_count, s);
+    let dot = orange_dot.then(|| rail_update_dot(slot, s));
+    let dot_rect = dot.map(|(center, radius)| rail_dot_rect(center, radius));
+    let (icon_center, icon_size) = rail_icon_layout(
+        slot, s, icon_scale, [unread.as_ref().map(|badge| badge.0), dot_rect],
+    );
+    paint_rail_icon(&sp, icon_center, icon_size, icon, ink, cut);
 
-    if orange_dot {
-        let dot_r = 5.0 * s;
-        let dot_c = pos2(slot.left() + 35.8 * s, slot.top() + 13.0 * s);
-        sp.circle_filled(dot_c, dot_r, QamPalette::PLUGIN_DOT_ORANGE);
+    if let Some((center, radius)) = dot
+        && dot_rect.is_some_and(|rect| visible.contains_rect(rect))
+    {
+        sp.circle_filled(center, radius, QamPalette::PLUGIN_DOT_ORANGE);
     }
-    if let Some((badge, badge_scale, text)) = rail_unread_badge(slot, visible, unread_count, s) {
+    if let Some((badge, badge_scale, text)) = unread.filter(|badge| visible.contains_rect(badge.0)) {
         sp.rect_filled(badge, corner_radius(3.0 * badge_scale), QamPalette::ACCENT_BLUE);
         sp.with_clip_rect(badge).text(
             badge.center(),
@@ -1227,6 +1286,17 @@ pub(super) fn qam_slider_geometry(
     QuickSliderGeometry::new(track, thumb, ink_bounds)
 }
 
+// Keep the readback and the painted glyph independent of adjustment geometry.
+fn quick_slider_icon(icon: QamRowIcon, fraction: f32) -> QamRowIcon {
+    match icon {
+        QamRowIcon::VolumeSpeaker | QamRowIcon::VolumeMuted if !fraction.is_finite() => {
+            QamRowIcon::VolumeUnavailable
+        }
+        QamRowIcon::VolumeSpeaker if fraction <= 0.0 => QamRowIcon::VolumeZero,
+        _ => icon,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn paint_qam_slider_row_at_scale(
     p: &Painter,
@@ -1253,13 +1323,20 @@ pub(super) fn paint_qam_slider_row_at_scale(
     }
     let cy = row_rect.center().y;
     let icon_color = if focused { QamPalette::WHITE } else { QamPalette::SLIDER_ICON_INK };
-    let icon_bg = if focused { Color32::from_rgb(50, 55, 61) } else { QamPalette::PANEL_BG };
+    let icon_bg = if focused { QamPalette::FOCUS_ROW_BG } else { QamPalette::PANEL_BG };
     let track = geometry.track;
     if icon != QamRowIcon::None {
         let start = content_span_x.min.max(row_rect.left());
-        let size = (20.0 * s).min((track.left() - start) * (2.0 / 3.0));
-        if size > 0.0 {
-            paint_row_icon(&row_paint, pos2(start + size * 0.5, cy), size, icon, icon_color, icon_bg);
+        let size = (geometry.ink_bounds.left() - start).min(row_rect.height());
+        if size > 0.5 {
+            let icon_rect = Rect::from_min_size(pos2(start, cy - size * 0.5), vec2(size, size));
+            let icon_clip = clip.intersect(icon_rect);
+            if icon_clip.is_positive() {
+                paint_row_icon(
+                    &row_paint.with_clip_rect(icon_clip),
+                    icon_rect.center(), size, quick_slider_icon(icon, fraction), icon_color, icon_bg,
+                );
+            }
         }
     }
     let rail_paint = row_paint.with_clip_rect(clip.intersect(geometry.ink_bounds));
@@ -1530,8 +1607,11 @@ fn paint_qam_toggle_row_with_icon_slot(
     let copy = sp.with_clip_rect(copy_clip);
     // Surrender the optional icon before it crowds the actual caption or switch.
     if icon != QamRowIcon::None && copy_end - text_x >= (text_offset_css + 12.0) * s {
-        let icon_cx = text_x + (icon_slot_w_css * 0.5) * s;
-        paint_row_icon(&copy, pos2(icon_cx, cy), 20.0 * s, icon, ink, icon_bg);
+        let center = pos2(text_x + (icon_slot_w_css * 0.5) * s, cy);
+        let icon_clip = copy_clip.intersect(Rect::from_center_size(center, vec2(20.0 * s, 20.0 * s)));
+        if icon_clip.is_positive() {
+            paint_row_icon(&copy.with_clip_rect(icon_clip), center, 20.0 * s, icon, ink, icon_bg);
+        }
         text_x += text_offset_css * s;
     }
     // DOM JSON (`qam.performance.scrolled-bottom.layout.json` node 75): label column max width is
@@ -3764,6 +3844,168 @@ mod tests {
                     assert!(rail_unread_badge(slot, sliced, unread, scale).is_none());
                     let revealed = Rect::from_min_max(slot.min, pos2(badge.right(), slot.bottom()));
                     assert_eq!(rail_unread_badge(slot, revealed, unread, scale).unwrap().0, badge);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w52_qam_audio_ink_distinguishes_volume_from_mute_and_missing_readback() {
+        use QamRowIcon::*;
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
+        let cases = [
+            (VolumeSpeaker, 0.35, VolumeSpeaker, 2, 0, 0),
+            (VolumeSpeaker, 0.0, VolumeZero, 0, 0, 0),
+            (VolumeMuted, 0.0, VolumeMuted, 0, 2, 0),
+            (VolumeMuted, 0.35, VolumeMuted, 0, 2, 0),
+            (VolumeSpeaker, f32::NAN, VolumeUnavailable, 1, 0, 1),
+            (VolumeMuted, f32::NAN, VolumeUnavailable, 1, 0, 1),
+        ];
+        for s in [1.0_f32, 1.25, 1.42, 1.5] {
+            for width in [68.0, 300.0] {
+                let row = Rect::from_min_size(pos2(20.0, 20.0), vec2(width, 44.0) * s);
+                let span = qam_content_span(row, s);
+                for (icon, fraction, expect, waves_or_mark, cross, dot) in cases {
+                    assert_eq!(quick_slider_icon(icon, fraction), expect);
+                    let g = qam_slider_geometry(row, span, icon, s);
+                    assert_eq!(g, qam_slider_geometry(row, span, expect, s));
+                    let icon_x = span.min.max(row.left());
+                    let size = (g.ink_bounds.left() - icon_x).min(row.height());
+                    let icon_rect = Rect::from_min_size(
+                        pos2(icon_x, row.center().y - size * 0.5), vec2(size, size),
+                    );
+                    assert!(icon_rect.is_positive() && icon_rect.right() <= g.ink_bounds.left() + 0.001);
+                    assert!(!g.contains(icon_rect.center(), fraction, 1.4));
+                    for focused in [false, true] {
+                        let mut output = ctx.run_ui(
+                            egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                            |ui| assert_eq!(
+                                paint_qam_slider_row_at_scale(
+                                    ui.painter(), row, span, icon, fraction, focused, false, s, 1.4,
+                                ),
+                                g,
+                            ),
+                        );
+                        output.textures_delta.clear();
+                        let shapes = output.shapes.iter()
+                            .filter(|painted| painted.clip_rect == icon_rect);
+                        let mut paths = 0;
+                        let mut segments = 0;
+                        let mut circles = 0;
+                        for shape in shapes {
+                            match &shape.shape {
+                                Shape::Rect(r) => assert_eq!(r.fill, if focused {
+                                    QamPalette::WHITE
+                                } else {
+                                    QamPalette::SLIDER_ICON_INK
+                                }),
+                                Shape::Path(_) => paths += 1,
+                                Shape::LineSegment { .. } => segments += 1,
+                                Shape::Circle(_) => circles += 1,
+                                _ => {}
+                            }
+                        }
+                        // One filled path for the cone, plus waves or an unavailable mark.
+                        assert_eq!((paths, segments, circles), (1 + waves_or_mark, cross, dot));
+                        assert_eq!(g.pointer_bounds(fraction, 1.4).is_positive(), fraction.is_finite());
+                        assert_eq!(output.shapes.iter().any(|painted| {
+                            painted.clip_rect == g.ink_bounds
+                                && matches!(&painted.shape, Shape::Circle(c) if c.fill == QamPalette::WHITE)
+                        }), fraction.is_finite(), "only a measured level paints a knob");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w52_qam_night_keeps_a_real_open_crescent_and_stays_left_of_the_switch() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
+        for s in [1.0_f32, 1.25, 1.42, 1.5] {
+            // Narrower than the stock 300 CSS row, with the icon column still present.
+            let row = Rect::from_min_size(pos2(30.0, 40.0), vec2(145.0, 44.0) * s);
+            let span = qam_content_span(row, s);
+            let face = qam_toggle_pill(row, span, s);
+            for (on, focused) in [(Some(false), false), (Some(true), true), (None, false)] {
+                let mut output = ctx.run_ui(
+                    egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                    |ui| {
+                        if let Some(on) = on {
+                            paint_qam_toggle_row(
+                                ui.painter(), row, span, QamRowIcon::NightMode, "Night mode",
+                                on, focused, false, s,
+                            );
+                        } else {
+                            paint_qam_toggle_row_unavailable(
+                                ui.painter(), row, span, QamRowIcon::NightMode, "Night mode", false, s,
+                            );
+                        }
+                    },
+                );
+                output.textures_delta.clear();
+                let painted = output.shapes.iter().find(|painted| matches!(&painted.shape, Shape::Mesh(_)))
+                    .expect("crescent mesh");
+                let Shape::Mesh(mesh) = &painted.shape else { unreachable!() };
+                let ink = if focused { QamPalette::WHITE } else { QamPalette::FIELD_LABEL_INK };
+                let left_middle = span.min.max(row.left()) + 7.0 * s;
+                assert!(mesh.vertices.iter().all(|v| v.color == ink && v.pos.x > left_middle));
+                assert!(row.contains_rect(painted.clip_rect) && painted.clip_rect.right() < face.left());
+                let icon_shapes = || output.shapes.iter()
+                    .filter(|shape| shape.clip_rect == painted.clip_rect);
+                assert_eq!(icon_shapes().filter(|shape| matches!(&shape.shape, Shape::LineSegment { .. })).count(), 8);
+                assert!(icon_shapes().any(|shape| matches!(&shape.shape, Shape::Circle(c)
+                    if c.fill == Color32::TRANSPARENT && c.stroke.color == ink)));
+                assert!(!icon_shapes().any(|shape| matches!(&shape.shape, Shape::Circle(c)
+                    if c.fill != Color32::TRANSPARENT)));
+            }
+        }
+    }
+
+    #[test]
+    fn w52_qam_rail_badges_never_share_ink_with_the_focus_pop_or_another_slot() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
+        for (w, h) in [(29.0, 24.0), (68.0, 90.0)] {
+            let slot = Rect::from_min_size(pos2(18.0, 21.0), vec2(w, h));
+            let next = slot.translate(vec2(0.0, h));
+            for s in [1.0, 1.42, 1.50, 2.13] {
+                for (icon, dot, count) in [
+                    (QamTabIcon::Notifications, false, 1),
+                    (QamTabIcon::Friends, false, 150),
+                    (QamTabIcon::Plugins, true, 0),
+                ] {
+                    let marker = if dot {
+                        let (center, radius) = rail_update_dot(slot, s);
+                        rail_dot_rect(center, radius)
+                    } else {
+                        rail_unread_badge(slot, slot, count, s).unwrap().0
+                    };
+                    let (idle, _) = rail_icon_layout(slot, s, 1.0, [Some(marker), None]);
+                    let pop = 26.5 / 24.0;
+                    let (center, size) = rail_icon_layout(slot, s, pop, [Some(marker), None]);
+                    assert!((center - idle).length_sq() < 0.001 && size > 0.5);
+                    let ink = Rect::from_center_size(center, vec2(1.12, 1.12) * size);
+                    assert!(slot.expand(0.001).contains_rect(ink) && !marker.intersects(ink));
+                    assert!(slot.contains_rect(marker) && marker.bottom() < next.top());
+                    let partial = Rect::from_min_max(slot.min, pos2(marker.center().x, slot.bottom()));
+                    for draw_clip in [slot, partial] {
+                        let mut output = ctx.run_ui(
+                            egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                            |ui| paint_qam_rail_tab_scaled(
+                                &ui.painter().with_clip_rect(draw_clip),
+                                slot, icon, true, true, dot, count, s, pop,
+                            ),
+                        );
+                        output.textures_delta.clear();
+                        let has_marker = output.shapes.iter().any(|painted| match &painted.shape {
+                            Shape::Circle(c) => dot && c.fill == QamPalette::PLUGIN_DOT_ORANGE,
+                            Shape::Rect(r) => !dot && r.rect == marker && r.fill == QamPalette::ACCENT_BLUE,
+                            _ => false,
+                        });
+                        assert_eq!(has_marker, draw_clip == slot, "never show a sliced marker");
+                    }
                 }
             }
         }
