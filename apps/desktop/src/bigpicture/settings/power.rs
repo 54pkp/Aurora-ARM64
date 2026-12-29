@@ -866,6 +866,17 @@ fn restore_charge_focus(focus: &mut Focus, settings: &mut SettingsState, rows: &
     }
 }
 
+/// Only the real first control in each block owns a heading. Neither an
+/// optional charge threshold nor a later battery readout starts a section.
+pub(super) fn power_group_heading(row: &Row) -> Option<&'static str> {
+    match row {
+        Row::Toggle { key, .. } if key == "power-show-battery-percentage" => Some(t!("Battery")),
+        Row::Choice { key, .. } if key == "power-battery-dim" => Some(t!("When on battery and idle")),
+        Row::Choice { key, .. } if key == "power-ac-dim" => Some(t!("When plugged in and idle")),
+        _ => None,
+    }
+}
+
 fn power_primary_order(key: &str) -> usize {
     match key {
         "power-show-battery-percentage" => 0,
@@ -1637,6 +1648,37 @@ mod w16_charge_pref_tests{
         let memo = ChargeProbeMemo { scope, request: at, running: false, observed: Some((late, ReadOnly(80))) };
         assert!(matches!(memo.view_for(scope, late), ChargeView::Stale));
         assert!(!charge_probe_fresh(at, at, at - Duration::from_millis(1)));
+    }
+
+    #[test]
+    fn w52_power_headers_follow_real_controls_without_extra_focus_rows() {
+        let field = |key: &str| choice(key, "fixture", "", String::new(), true, true,
+            step_act(|_, _, _, _| panic!("heading must not change a timer")));
+        let switch = |key: &str| toggle(key, "fixture", "", false,
+            act(|_, _, _| panic!("heading must not change a switch")));
+        for threshold in [false, true] {
+            let mut rows = vec![
+                Row::Info { label: t!("Battery").into(), value: String::new() },
+                field("power-ac-sleep"), field("power-battery-saver"),
+                switch("power-charge-limit-enable"), field("power-ac-dim"),
+                field("power-battery-sleep"), switch("power-show-battery-percentage"),
+                field("power-ac-saver"), field("power-battery-dim"),
+            ];
+            if threshold {
+                rows.push(field("power-charge-limit-pct"));
+            }
+            order_power_rows(&mut rows);
+            let headers: Vec<_> = rows.iter().enumerate().filter_map(|(index, row)| {
+                power_group_heading(row).map(|title| (index, title))
+            }).collect();
+            let extra = usize::from(threshold);
+            assert_eq!(headers, [
+                (0, t!("Battery")),
+                (2 + extra, t!("When on battery and idle")),
+                (5 + extra, t!("When plugged in and idle")),
+            ]);
+            assert_eq!(rows.len(), 9 + extra);
+        }
     }
 
     #[test]
