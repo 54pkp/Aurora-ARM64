@@ -281,6 +281,57 @@ impl Editor {
         }
     }
 
+    fn apply_physical_segment(&mut self, ctx: &Context, events: &mut Vec<Event>) -> (bool, bool) {
+        if events.is_empty() {
+            return (false, false);
+        }
+        ctx.input_mut(|i| i.events = std::mem::take(events));
+        let (changed, _) = osk::edit_physical_segment(
+            &mut self.keyboard, &mut self.text, ctx, false, false, true, false,
+        );
+        (changed, ctx.input(|i| i.events.iter().any(fresh_report_enter)))
+    }
+
+    fn edit_captured(&mut self, ctx: &Context, events: Vec<Event>) -> bool {
+        let outside = ctx.input_mut(|i| std::mem::take(&mut i.events));
+        let before = self.text.clone();
+        let caret = self.keyboard.caret;
+        let selected = self.keyboard.selected_all;
+        let mut ordinary = Vec::new();
+        let mut changed = false;
+        let mut multiline_paste = false;
+        for event in events {
+            match event {
+                Event::Paste(text) if text.contains(['\r', '\n']) => {
+                    // Apply preceding caret/selection edits first. Report
+                    // repro steps are multiline; shared OSK paste is not.
+                    multiline_paste = true;
+                    changed |= self.apply_physical_segment(ctx, &mut ordinary).0;
+                    if self.keyboard.accepts_input(ctx) {
+                        self.keyboard.retire_for_physical_text();
+                        let text = text.replace("\r\n", "\n").replace('\r', "\n");
+                        changed |= osk::insert_text_at_caret_with_linebreaks(
+                            &mut self.keyboard, &mut self.text, &text, None, false, true,
+                        );
+                    }
+                }
+                event => ordinary.push(event),
+            }
+        }
+        let (changed_tail, enter) = self.apply_physical_segment(ctx, &mut ordinary);
+        ctx.input_mut(|i| i.events = outside);
+        if !Flow::valid_text(&self.text) {
+            self.text = before;
+            self.keyboard.caret = caret;
+            self.keyboard.selected_all = selected;
+        } else if changed || changed_tail {
+            ctx.request_repaint();
+        }
+        // Match shared physical edits: no Enter from a paste frame may
+        // advance even the local Done action. Unowned events stay unmodified.
+        !multiline_paste && enter
+    }
+
     fn frame(&mut self, ui: &Ui, screen: Rect, s: f32, theme: &ui::Theme, now: f64) -> Option<bool> {
         if self.cancel { return Some(false); }
         let frame = ui.ctx().cumulative_frame_nr();
@@ -289,21 +340,7 @@ impl Editor {
         if !self.accepts_edit(frame) { input = Default::default(); }
         let events = self.take_events(frame);
         if !events.is_empty() {
-            let outside = ui.ctx().input_mut(|i| std::mem::replace(&mut i.events, events));
-            let before = self.text.clone();
-            let caret = self.keyboard.caret;
-            let selected = self.keyboard.selected_all;
-            let (changed, _) = osk::edit_physical_segment(&mut self.keyboard, &mut self.text, ui.ctx(), false, false, true, false);
-            // Only forward the current Enter edge if the existing edit path
-            // did not claim it for composition/another text edit this pass.
-            input.rt |= ui.ctx().input_mut(|i| {
-                let enter = i.events.iter().any(fresh_report_enter);
-                i.events = outside;
-                enter
-            });
-            if !Flow::valid_text(&self.text) {
-                self.text = before; self.keyboard.caret = caret; self.keyboard.selected_all = selected;
-            } else if changed { ui.ctx().request_repaint(); }
+            input.rt |= self.edit_captured(ui.ctx(), events);
         }
         let allow_actions = self.accepts_edit(frame);
         let actions = osk::draw_overlay(&mut self.keyboard, ui, theme, s, screen, now, i18n::t!("Done"), input);
@@ -380,6 +417,71 @@ mod tests {
         editor.capture(15, vec![key(Key::Escape, false), key(Key::Enter, false)]);
         assert!(editor.cancel);
         assert!(editor.take_events(15).is_empty(), "Back wins over a same-frame confirmation");
+    }
+
+    #[test]
+    fn w50_report_editor_preserves_multiline_repro_paste_without_advancing() {
+        let ctx = Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 630.0));
+        let theme = ui::Theme::daylight();
+        let mut flow = Flow::default();
+        flow.observe(Some(scope()), true);
+        assert!(flow.open());
+        flow.restore_draft("replace this draft".into());
+
+        let frame = |flow: &mut Flow, events: Vec<Event>, open: bool| {
+            let mut out = ctx.run_ui(egui::RawInput {
+                focused: true,
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            }, |ui| {
+                if open {
+                    flow.edit(ui.ctx().cumulative_frame_nr());
+                }
+                flow.capture_text(ui.ctx(), true);
+                flow.draw_editor(ui, screen, 1.0, &theme, 0.0, true);
+            });
+            out.textures_delta.clear();
+        };
+        frame(&mut flow, vec![], true);
+        frame(&mut flow, vec![], false); // first real OSK paint cannot edit
+        let select_all = Event::Key {
+            key: Key::A,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers { ctrl: true, command: true, ..Default::default() },
+        };
+        let expected = "Step 1\n\u{6b65}\u{9aa4} 2\nStep 3\nStep 4 (end)";
+        frame(&mut flow, vec![
+            select_all,
+            Event::Paste("Step 1\r\n\u{6b65}\u{9aa4} 2\rStep 3\nStep 4\u{0007}".into()),
+            Event::Text(" (end)".into()),
+            key(Key::Enter, false),
+        ], false);
+        assert_eq!(flow.editor.as_ref().unwrap().text, expected);
+        assert_eq!(flow.draft(), "replace this draft", "paste is not Done");
+
+        let too_long = format!("\n{}", "x".repeat(LIMIT));
+        let enter_up = Event::Key {
+            key: Key::Enter,
+            physical_key: None,
+            pressed: false,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(&mut flow, vec![enter_up, Event::Paste(too_long)], false);
+        assert_eq!(flow.editor.as_ref().unwrap().text, expected, "no partial paste");
+
+        frame(&mut flow, vec![key(Key::Enter, false)], false);
+        assert!(!flow.editor_open());
+        assert_eq!(flow.draft(), expected);
+        assert_eq!(flow.stage, Stage::Editing);
+        assert!(flow.review());
+        assert_eq!(flow.stage, Stage::Review);
+        assert!(flow.receipt().is_none());
     }
 
     #[test]
