@@ -607,7 +607,7 @@ impl ActionSetSummary {
         if !saved_identity_well_formed(app,identity,index) { return Unavailable; }
         let Some(cache) = GAME_CONTROLLER_CONFIG_CACHE.get().and_then(|c| c.try_lock().ok())
             else { return Unavailable };
-        if !cache.scoped_games.contains(&app) || !cache.store.games.contains_key(&app)
+        if !cache.verified_current() || !cache.scoped_games.contains(&app) || !cache.store.games.contains_key(&app)
             || !cache.identities.get(&app).is_some_and(|ids| ids.contains(identity)) {
             return Unavailable;
         }
@@ -825,15 +825,12 @@ impl ActionSetSummary {
             || identity.get("device").is_none() || identity.get("index").and_then(serde_json::Value::as_u64) != Some(index as u64) {
             return false;
         }
-        let Ok(raw) = storage::read_file(path) else { return false; };
-        let Ok(document) = serde_json::from_str::<serde_json::Value>(&raw) else { return false; };
+        let Ok(raw) = read_runtime_config_bytes(path) else { return false; };
+        let Some((document, store)) = parse_runtime_config(&raw) else { return false; };
         let key = app_id.to_string();
         let Some(entry) = document.get("games").and_then(|games| games.get(key.as_str())) else { return false; };
-        if entry.get("action_set_scope") != Some(identity) { return false; }
-        serde_json::from_str::<GameControllerRuntimeStore>(&raw).ok()
-            .filter(|store| store.schema_version == GAME_CONTROLLER_CONFIG_SCHEMA_VERSION)
-            .and_then(|store| store.games.get(&app_id).cloned())
-            .is_some_and(|config| config.active_action_set == index)
+        entry.get("action_set_scope") == Some(identity)
+            && store.games.get(&app_id).is_some_and(|config| config.active_action_set == index)
     }
 
     pub fn runtime_selection_confirmed(app_id: AppId, identity: &serde_json::Value, index: usize) -> bool {
@@ -2666,47 +2663,87 @@ impl Default for GameControllerRuntimeStore {
 }
 
 fn game_controller_config_path() -> PathBuf {
-    let dir = crate::store::config_dir();
+    game_controller_config_path_in(&crate::store::config_dir_for_read())
+}
+
+fn game_controller_config_path_in(dir: &Path) -> PathBuf {
     let primary = dir.join(GAME_CONTROLLER_CONFIG_FILENAME);
-    if std::fs::symlink_metadata(&primary).is_ok() {
+    // A present, unreadable or unsafe primary is not proof of absence.
+    // Legacy fallback is only for a genuinely missing primary.
+    if !matches!(std::fs::symlink_metadata(&primary),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+    {
+        return primary;
+    }
+    let legacy = dir.join(GAME_CONTROLLER_CONFIGS_LEGACY_FILENAME);
+    if matches!(std::fs::symlink_metadata(&legacy),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+    {
         primary
     } else {
-        let legacy = dir.join(GAME_CONTROLLER_CONFIGS_LEGACY_FILENAME);
-        if std::fs::symlink_metadata(&legacy).is_ok() {
-            legacy
-        } else {
-            primary
-        }
+        legacy
     }
 }
 
-/// Read-only, symlink-safe loader for `game_controller_config.json`.
-pub fn load_game_controller_configs_from_path(path: &Path) -> GameControllerRuntimeStore {
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
-        return GameControllerRuntimeStore::default();
-    };
-    if !meta.file_type().is_file()
-        || storage::is_link(&meta)
-        || meta.len() as usize > MAX_GAME_CONTROLLER_CONFIG_BYTES
-    {
-        return GameControllerRuntimeStore::default();
+fn read_runtime_config_bytes(path: &Path) -> std::io::Result<String> {
+    // The storage module reads a bounded stable descriptor (including
+    // NOFOLLOW/reparse rejection), not a metadata-checked path reopened later.
+    let raw = storage::read_file(path)?;
+    if raw.len() > MAX_GAME_CONTROLLER_CONFIG_BYTES {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData,
+            "controller runtime config exceeds the supported size"));
     }
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<GameControllerRuntimeStore>(&raw).ok())
-        .filter(|s| s.schema_version == GAME_CONTROLLER_CONFIG_SCHEMA_VERSION)
-        .map(|mut s| {
-            s.games.remove(&0);
-            s
-        })
+    Ok(raw)
+}
+
+fn parse_runtime_config(raw: &str) -> Option<(serde_json::Value, GameControllerRuntimeStore)> {
+    if raw.len() > MAX_GAME_CONTROLLER_CONFIG_BYTES { return None; }
+    let document: serde_json::Value = serde_json::from_str(raw).ok()?;
+    if document.get("schema_version").and_then(serde_json::Value::as_u64)
+        != Some(u64::from(GAME_CONTROLLER_CONFIG_SCHEMA_VERSION))
+    { return None; }
+    let games = document.get("games")?.as_object()?;
+    // Typed and raw lookup use the same canonical AppID key; aliases cannot
+    // collapse distinct raw entries into one typed record.
+    if games.keys().any(|key| !key.parse::<AppId>()
+        .is_ok_and(|app| app.to_string() == key.as_str()))
+    { return None; }
+    let mut store: GameControllerRuntimeStore = serde_json::from_str(raw).ok()?;
+    if store.schema_version != GAME_CONTROLLER_CONFIG_SCHEMA_VERSION { return None; }
+    store.games.remove(&0);
+    Some((document, store))
+}
+
+/// Read-only, bounded and descriptor-checked loader for the runtime config.
+pub fn load_game_controller_configs_from_path(path: &Path) -> GameControllerRuntimeStore {
+    read_runtime_config_bytes(path).ok()
+        .and_then(|raw| parse_runtime_config(&raw).map(|(_, store)| store))
         .unwrap_or_default()
+}
+
+#[derive(PartialEq, Eq)]
+enum RuntimeConfigRead {
+    Missing,
+    Unavailable,
+    Bytes(String),
+}
+
+impl RuntimeConfigRead {
+    fn read(path: &Path) -> Self {
+        match read_runtime_config_bytes(path) {
+            Ok(raw) => Self::Bytes(raw),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Self::Missing,
+            Err(_) => Self::Unavailable,
+        }
+    }
 }
 
 #[derive(Default)]
 struct CachedGameControllerConfigs {
     path: Option<PathBuf>,
-    mtime: Option<std::time::SystemTime>,
-    len: u64,
+    preference_revision: Option<u64>,
+    observed: Option<RuntimeConfigRead>,
+    verified: bool,
     last_checked: Option<std::time::Instant>,
     store: GameControllerRuntimeStore,
     scoped_games: std::collections::BTreeSet<AppId>,
@@ -2719,63 +2756,106 @@ struct CachedGameControllerConfigs {
 }
 
 impl CachedGameControllerConfigs {
+    fn scope_current(&self, preference_revision: u64) -> bool {
+        self.path.is_some() && self.last_checked.is_some()
+            && self.preference_revision == Some(preference_revision)
+    }
+
+    fn verified_current(&self) -> bool {
+        self.verified && self.scope_current(crate::preferences_revision())
+    }
+
+    fn missing_current(&self) -> bool {
+        self.scope_current(crate::preferences_revision())
+            && matches!(self.observed.as_ref(), Some(RuntimeConfigRead::Missing))
+    }
+
+    fn retire_projection(&mut self) {
+        self.verified = false;
+        self.readback_generation = self.readback_generation.wrapping_add(1);
+        self.paddle_poll = None;
+        self.store = GameControllerRuntimeStore::default();
+        self.scoped_games.clear();
+        self.action_only_games.clear();
+        self.identities.clear();
+        self.native_groups.clear();
+        self.native_axes.clear();
+    }
+
     fn refresh_if_stale(&mut self, path: &Path, force: bool) {
-        let now = std::time::Instant::now();
-        if !force
-            && self.path.as_deref() == Some(path)
-            && self
-                .last_checked
-                .is_some_and(|t| now.duration_since(t) < std::time::Duration::from_millis(GAME_CONFIG_RELOAD_POLL_MS))
+        let revision = crate::preferences_revision();
+        self.refresh_at(path, force, revision, Instant::now());
+        // Do not publish a read spanning a preference/account reload.
+        if crate::preferences_revision() != revision {
+            self.retire_projection();
+            self.path = None;
+            self.preference_revision = None;
+            self.last_checked = None;
+            self.observed = None;
+        }
+    }
+
+    fn refresh_at(&mut self, path: &Path, force: bool, revision: u64, now: Instant) {
+        let same_scope = self.path.as_deref() == Some(path)
+            && self.preference_revision == Some(revision);
+        if !force && same_scope && self.last_checked.is_some_and(|at|
+            now.saturating_duration_since(at) < Duration::from_millis(GAME_CONFIG_RELOAD_POLL_MS))
         {
             return;
         }
         self.last_checked = Some(now);
-        let meta = std::fs::symlink_metadata(path).ok();
-        let next_mtime = meta.as_ref().and_then(|m| m.modified().ok());
-        let next_len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
-        if !force && self.path.as_deref() == Some(path) && self.mtime == next_mtime && self.len == next_len {
+        // Metadata equality is not content identity. At most once per poll
+        // interval, read the bounded bytes and compare exactly, even if a
+        // replacement preserved both length and modification time.
+        let observed = RuntimeConfigRead::read(path);
+        if !force && same_scope && self.observed.as_ref() == Some(&observed) {
             return;
         }
-        self.readback_generation = self.readback_generation.wrapping_add(1);
-        self.paddle_poll = None;
-        // Parse runtime records and scoped markers from the same bounded
-        // read; a failed second read cannot accidentally un-gate a selection.
-        let raw = storage::read_file(path).ok();
-        let parsed = raw.as_ref().and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok());
-        self.scoped_games = parsed.as_ref()
-            .and_then(|json| json.get("games").and_then(|value| value.as_object()))
-            .map(|games| games.iter().filter_map(|(app, value)| {
-                value.get("action_set_scope").filter(|scope| !scope.is_null())
-                    .and_then(|_| app.parse::<AppId>().ok())
-            }).collect()).unwrap_or_default();
-        self.action_only_games = parsed.as_ref()
-            .and_then(|json| json.get("games")?.as_object())
-            .map(|games| games.iter().filter_map(|(app, entry)| {
-                (entry.get("action_set_only").and_then(serde_json::Value::as_bool)==Some(true))
-                    .then(|| app.parse::<AppId>().ok()).flatten()
-            }).collect()).unwrap_or_default();
-        self.identities = parsed.as_ref().and_then(|json|json.get("games")?.as_object())
-            .map(|games| games.iter().filter_map(|(app, entry)| {
-                let app = app.parse::<AppId>().ok()?;
-                let mut identities = entry.get("action_set_history").and_then(serde_json::Value::as_array)
-                    .cloned().unwrap_or_default();
-                if let Some(scope) = entry.get("action_set_scope").filter(|s|!s.is_null()) {
-                    if !identities.contains(scope) { identities.push(scope.clone()); }
-                }
-                Some((app, identities))
-            }).collect()).unwrap_or_default();
-        self.native_groups=parsed.as_ref().filter(|doc|doc.get("schema_version").and_then(|v|v.as_u64())==Some(u64::from(GAME_CONTROLLER_CONFIG_SCHEMA_VERSION))).and_then(|doc|doc.get("games")?.as_object())
-            .map(|games|games.iter().filter_map(|(key,v)|{let app=key.parse().ok()?;
-                let groups=NativeBindingGroup::from_entry(app,v)?;(!groups.is_empty()).then_some((app,groups))}).collect()).unwrap_or_default();
-        self.native_axes=parsed.as_ref().filter(|doc|doc.get("schema_version").and_then(|v|v.as_u64())==Some(u64::from(GAME_CONTROLLER_CONFIG_SCHEMA_VERSION))).and_then(|doc|doc.get("games")?.as_object())
-            .map(|games|games.iter().filter_map(|(key,v)|{let app=key.parse().ok()?;
-                let groups=NativeAxisGroup::from_entry(app,v)?;(!groups.is_empty()).then_some((app,groups))}).collect()).unwrap_or_default();
-        self.store = parsed.and_then(|doc| serde_json::from_value::<GameControllerRuntimeStore>(doc).ok())
-            .filter(|s| s.schema_version == GAME_CONTROLLER_CONFIG_SCHEMA_VERSION)
-            .map(|mut s| { s.games.remove(&0); s }).unwrap_or_default();
+        self.retire_projection();
         self.path = Some(path.to_path_buf());
-        self.mtime = next_mtime;
-        self.len = next_len;
+        self.preference_revision = Some(revision);
+
+        if let RuntimeConfigRead::Bytes(raw) = &observed
+            && let Some((document, store)) = parse_runtime_config(raw)
+        {
+            // Every derived index is populated only after the same complete
+            // typed document and explicit schema were accepted. No partially
+            // parsed Value from a rejected version may authorize a route.
+            if let Some(games) = document.get("games").and_then(|g| g.as_object()) {
+                for &app in store.games.keys() {
+                    let Some(entry) = games.get(&app.to_string()) else { continue; };
+                    if entry.get("action_set_scope").is_some_and(|scope| !scope.is_null()) {
+                        self.scoped_games.insert(app);
+                    }
+                    if entry.get("action_set_only").and_then(serde_json::Value::as_bool) == Some(true) {
+                        self.action_only_games.insert(app);
+                    }
+                    let mut identities = entry.get("action_set_history")
+                        .and_then(serde_json::Value::as_array).cloned().unwrap_or_default();
+                    if let Some(scope) = entry.get("action_set_scope").filter(|scope| !scope.is_null())
+                        && !identities.contains(scope)
+                    {
+                        identities.push(scope.clone());
+                    }
+                    self.identities.insert(app, identities);
+                    // Malformed optional native banks stay absent, while
+                    // unrelated valid manual/legacy preferences are retained.
+                    if let Some(groups) = NativeBindingGroup::from_entry(app,entry)
+                        && !groups.is_empty()
+                    {
+                        self.native_groups.insert(app,groups);
+                    }
+                    if let Some(groups) = NativeAxisGroup::from_entry(app,entry)
+                        && !groups.is_empty()
+                    {
+                        self.native_axes.insert(app,groups);
+                    }
+                }
+            }
+            self.store = store;
+            self.verified = true;
+        }
+        self.observed = Some(observed);
     }
 }
 
@@ -2787,7 +2867,7 @@ fn game_config_cache() -> &'static Mutex<CachedGameControllerConfigs> {
 }
 
 /// Set the currently active game `AppId` (or `0` when no game is running) for
-/// live per-game controller config lookup, forcing an mtime check on next read.
+/// live per-game controller config lookup, forcing a guarded read on next poll.
 pub fn set_active_game_app_id(app_id: AppId) {
     let prev = ACTIVE_GAME_APP_ID.swap(app_id, std::sync::atomic::Ordering::AcqRel);
     if prev != app_id {
@@ -2803,7 +2883,7 @@ pub fn active_game_app_id() -> AppId {
     ACTIVE_GAME_APP_ID.load(std::sync::atomic::Ordering::Acquire)
 }
 
-/// Look up per-game controller runtime overrides for `app_id` with mtime-checked reload.
+/// Look up per-game controller runtime overrides with bounded content-checked reload.
 pub fn game_controller_config(app_id: AppId) -> Option<GameControllerRuntimeConfig> {
     if app_id == 0 {
         return None;
@@ -2812,7 +2892,7 @@ pub fn game_controller_config(app_id: AppId) -> Option<GameControllerRuntimeConf
     let path = game_controller_config_path();
     let mut guard = game_config_cache().lock().unwrap_or_else(|e| e.into_inner());
     guard.refresh_if_stale(&path, false);
-    if guard.action_only_games.contains(&app_id) { return None; }
+    if !guard.verified_current() || guard.action_only_games.contains(&app_id) { return None; }
     let mut config = guard.store.games.get(&app_id)?.with_rear_scope(app_id, None);
     // Legacy callers do not carry current account/device/document proof. Keep
     // their unrelated settings but do not consume the scoped action-set index.
@@ -2884,6 +2964,7 @@ pub fn paddle_binding_readback(app: u32, slot: usize) -> Option<(u16, u16, bool,
     let cache = GAME_CONTROLLER_CONFIG_CACHE.get()?;
     let snapshot = {
         let guard = cache.try_lock().ok()?;
+        if !guard.verified_current() { return None; }
         paddle_config_snapshot(&guard, app, epoch, Instant::now(), scope.as_ref().map(|s| &s.1))?
     };
     // The reorder getter owns its own nonblocking lock. No other lock may
@@ -2896,6 +2977,7 @@ pub fn paddle_binding_readback(app: u32, slot: usize) -> Option<(u16, u16, bool,
     } else { None };
     let verified = {
         let guard = cache.try_lock().ok()?;
+        if !guard.verified_current() { return None; }
         paddle_config_snapshot(&guard, app, epoch, Instant::now(), next_scope.as_ref().map(|s| &s.1))?
     };
     if snapshot != verified || active_game_app_id() != app || ACTIVE_ACTIVATION.load(Acquire) != epoch {
@@ -2917,7 +2999,7 @@ fn active_game_controller_config_scoped(current:&CurrentAction,identity: &serde_
     let path = game_controller_config_path();
     let mut guard = game_config_cache().lock().unwrap_or_else(|e|e.into_inner());
     guard.refresh_if_stale(&path, false);
-    if !guard.identities.get(&app_id)?.contains(identity) || active_game_app_id() != app_id { return None; }
+    if !guard.verified_current() || !guard.identities.get(&app_id)?.contains(identity) || active_game_app_id() != app_id { return None; }
     let mut config = guard.store.games.get(&app_id)?.with_rear_scope(app_id, Some(identity));
     config.active_action_set = index;
     Some((config,guard.readback_generation))
@@ -2978,7 +3060,8 @@ impl NativeRoute {
         }
     }
     pub(crate) fn still_current(&self)->bool {
-        if !self.device_current() || game_config_cache().lock().map_or(true,|g|g.readback_generation!=self.generation.3){return false;}
+        if !self.device_current() || game_config_cache().lock().map_or(true,|g|
+            !g.verified_current() || g.readback_generation!=self.generation.3){return false;}
         action_runtime().lock().is_ok_and(|runtime|self.same_foreground(&runtime))
     }
     fn retain_receipts(&self,runtime:&mut ActionRuntime,now:Instant){
@@ -2996,7 +3079,7 @@ impl NativeRoute {
         let Ok(mut runtime)=action_runtime().try_lock() else{return;};
         if !self.same_foreground(&runtime) || !self.device_current(){return;}
         let Ok(guard)=game_config_cache().try_lock() else{return;};
-        if guard.readback_generation!=self.generation.3{return;}
+        if !guard.verified_current() || guard.readback_generation!=self.generation.3{return;}
         let Some(id)=self.device_id() else{return;};
         let Some(device_generation)=self.device_generation else{return;};
         let now=Instant::now();
@@ -3104,7 +3187,7 @@ pub fn native_binding_written(app:AppId,scope:&serde_json::Value,source:NativeSo
     let Some(current)=foreground_current(&runtime,app,now) else{return false;};
     let Some(cache)=GAME_CONTROLLER_CONFIG_CACHE.get().and_then(|m|m.try_lock().ok()) else{return false;};
     if crate::pads::action_input_device_generation(id)!=Some(device_generation){return false;}
-    w.matches(&current,scope,cache.readback_generation,device_generation,now)
+    cache.verified_current() && w.matches(&current,scope,cache.readback_generation,device_generation,now)
 }
 pub(crate) fn native_route(app:AppId,device:Option<&serde_json::Value>,selection:&ScopedActionSet)->Option<NativeRoute>{
     let device=device.filter(|d|valid_sdl_device(d))?;
@@ -3129,6 +3212,7 @@ pub(crate) fn native_route(app:AppId,device:Option<&serde_json::Value>,selection
         _=>return None,
     };
     let guard=game_config_cache().lock().ok()?;
+    if !guard.verified_current(){return None;}
     let group=guard.native_groups.get(&app)?.iter().find(|g|g.scope==scope)?;
     Some(NativeRoute::new(current,scope,guard.readback_generation,group.entries.clone(),None,Some(device_generation)))
 }
@@ -3141,6 +3225,7 @@ pub(crate) fn scoped_native_route(app:AppId,device:&serde_json::Value)->Option<N
     let mut scope=scoped_native_base(current.launch.key.owner,current.launch.key.login_epoch,app,
         &current.proof.choice,&current.proof.digest,&current.proof.install_dir,device)?;
     let guard=game_config_cache().lock().ok()?;
+    if !guard.verified_current(){return None;}
     let selected={
         let mut candidates=current.proof.sets.iter().enumerate().filter_map(|(index,_)|{
             let legacy=independently_scoped_identity(&current.proof,device,index)?;
@@ -3171,6 +3256,7 @@ pub(crate) fn scoped_gyro_route(app:AppId,device:&serde_json::Value)->Option<Nat
     let scope=scoped_native_base(current.launch.key.owner,current.launch.key.login_epoch,app,
         &current.proof.choice,&current.proof.digest,&current.proof.install_dir,device)?;
     let guard=game_config_cache().lock().ok()?;
+    if !guard.verified_current(){return None;}
     // Reload already validated all native_axes entries; avoid revalidating the
     // catalog and deserializing every scope at input poll frequency.
     let tuning=guard.native_axes.get(&app)?.iter().find(|g|g.scope==scope)?.tuning;
@@ -3327,7 +3413,7 @@ impl VirtualActionStamp {
         if generation==0 || generation!=self.generation || self.scope.identity.get("device")
             .and_then(|d|d.get("id")).and_then(|v|v.as_str())!=Some(connection){return false;}
         let guard=game_config_cache().lock().unwrap_or_else(|e|e.into_inner());
-        guard.readback_generation==self.scope.config_generation
+        guard.verified_current() && guard.readback_generation==self.scope.config_generation
             && guard.identities.get(&self.current.proof.app).is_some_and(|ids|ids.contains(&self.scope.identity))
     }
 
@@ -3394,8 +3480,13 @@ pub(crate) fn runtime_action_set_for_device(app:AppId,generation:u32,sole_device
         let path=game_controller_config_path();
         let mut guard=game_config_cache().lock().unwrap_or_else(|e|e.into_inner());
         guard.refresh_if_stale(&path,false);
-        guard.scoped_games.contains(&app).then(||guard.identities.get(&app).cloned().unwrap_or_default())
+        if guard.verified_current() || guard.missing_current() {
+            Ok(guard.scoped_games.contains(&app).then(||guard.identities.get(&app).cloned().unwrap_or_default()))
+        } else {
+            Err(())
+        }
     };
+    let Ok(identities)=identities else{retire_scoped_r5_device(generation);return ScopedActionSet::Unavailable;};
     let Some(identities)=identities else{retire_scoped_r5_device(generation);return ScopedActionSet::Legacy;};
     let result=(||{
         let current=current_action_publication(app)?;
@@ -4475,6 +4566,176 @@ mod tests {
     }
 
     #[test]
+    fn w52_runtime_config_equal_mtime_bytes_replace_and_scope_force_retire() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join(GAME_CONTROLLER_CONFIG_FILENAME);
+        let replacement = root.path().join("fixture-replacement.json");
+        let a = r#"{"schema_version":1,"games":{"42":{"stick_deadzone_pct":20,"back_paddles":{"l4":"A"}}}}"#;
+        let b = r#"{"schema_version":1,"games":{"42":{"stick_deadzone_pct":21,"back_paddles":{"l4":"B"}}}}"#;
+        assert_eq!(a.len(),b.len());
+        let stamp: SystemTime = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let write = |p: &Path, text: &str| {
+            std::fs::write(p,text).unwrap();
+            std::fs::OpenOptions::new().write(true).open(p).unwrap().set_modified(stamp).unwrap();
+        };
+        write(&path,a);
+        let before = std::fs::metadata(&path).unwrap();
+        let mut cache = CachedGameControllerConfigs::default();
+        let now = Instant::now();
+        let poll = Duration::from_millis(GAME_CONFIG_RELOAD_POLL_MS);
+        cache.refresh_at(&path,false,1,now);
+        let first = cache.readback_generation;
+        assert!(cache.verified && cache.scope_current(1));
+        assert_eq!(cache.store.games[&42].stick_deadzone_pct,20);
+        cache.paddle_poll=Some((42,7,now));
+
+        write(&replacement,b);
+        std::fs::rename(&replacement,&path).unwrap();
+        let after = std::fs::metadata(&path).unwrap();
+        assert_eq!(before.len(),after.len());
+        assert_eq!(before.modified().unwrap(),after.modified().unwrap());
+        cache.refresh_at(&path,false,1,now + poll/2);
+        assert_eq!(cache.readback_generation,first,"poll throttle remains bounded");
+        cache.refresh_at(&path,false,1,now + poll);
+        assert_ne!(cache.readback_generation,first);
+        assert_eq!(cache.store.games[&42].stick_deadzone_pct,21);
+        assert_eq!(cache.store.games[&42].back_paddles.l4,"B");
+        assert!(cache.paddle_poll.is_none());
+        let second=cache.readback_generation;
+        cache.refresh_at(&path,false,1,now+poll*2);
+        assert_eq!(cache.readback_generation,second,"identical bytes retain the current generation");
+        cache.paddle_poll=Some((42,7,now+poll*2));
+
+        // The same config pathname and bytes may be seen under a new
+        // preference/account generation. Revalidate without using the old poll.
+        cache.refresh_at(&path,false,2,now+poll*2);
+        assert!(cache.scope_current(2) && !cache.scope_current(1));
+        assert_ne!(cache.readback_generation,second);
+        assert!(cache.paddle_poll.is_none());
+        let third=cache.readback_generation;
+        cache.refresh_at(&path,true,2,now+poll*2);
+        assert_ne!(cache.readback_generation,third,"explicit force always refreshes");
+        let forced=cache.readback_generation;
+        // The existing checked-write readback invalidates path/last_checked.
+        // A nonblocking consumer may not claim the previous projection.
+        cache.path=None;
+        cache.last_checked=None;
+        assert!(!cache.scope_current(2));
+        cache.refresh_at(&path,false,2,now+poll*2);
+        assert_ne!(cache.readback_generation,forced);
+        let second_account=root.path().join("another-account.json");
+        write(&second_account,r#"{"schema_version":1,"games":{"43":{"stick_deadzone_pct":29}}}"#);
+        cache.refresh_at(&second_account,false,3,now+poll*2);
+        assert!(cache.scope_current(3) && !cache.scope_current(2));
+        assert!(!cache.store.games.contains_key(&42));
+        assert_eq!(cache.store.games[&43].stick_deadzone_pct,29);
+    }
+
+    #[test]
+    fn w52_runtime_config_invalid_document_retires_every_index_and_recovers() {
+        let root=tempfile::tempdir().unwrap();
+        let path=root.path().join(GAME_CONTROLLER_CONFIG_FILENAME);
+        let scope=scoped_native_base(76561197960265729,1,42,&BindingChoice::Auto,&"a".repeat(64),
+            Path::new("fixture-copy"), &serde_json::json!({"id":"fixture-A","backend":"SDL3",
+                "vendor":1,"product":2,"generation":7,"epoch":"fixture"})).unwrap();
+        let identity=w52_r5_scope(1);
+        let mut bindings=vec![];
+        assert!(NativeBindingGroup::set(42,&mut bindings,&scope,NativeSource::RightPadUp,Some(NativeTarget::A)));
+        let mut axes=vec![];
+        let base=ScopedAxisTuning::default();
+        let tuned=ScopedAxisTuning{right_stick_gain_pct:175,right_pad_invert_y:true,..base};
+        assert!(NativeAxisGroup::set(42,&mut axes,&scope,base,tuned));
+        let valid=serde_json::json!({"schema_version":1,"games":{"42":{
+            "stick_deadzone_pct":20,"active_action_set":1,"action_set_only":true,
+            "action_set_scope":identity,"native_bindings":bindings,"native_axes":axes},
+            "0":{"stick_deadzone_pct":22}}});
+        let mut unknown=valid.clone();
+        unknown["schema_version"]=2.into();
+        let mut bad_typed=valid.clone();
+        bad_typed["games"]["42"]["stick_deadzone_pct"]="broken".into();
+        let mut bad_schema=valid.clone();
+        bad_schema.as_object_mut().unwrap().remove("schema_version");
+        let mut alias=valid.clone();
+        alias["games"]["042"]=alias["games"]["42"].clone();
+        let bad_docs=[b"{".to_vec(),unknown.to_string().into_bytes(),
+            bad_typed.to_string().into_bytes(),bad_schema.to_string().into_bytes(),
+            alias.to_string().into_bytes(),vec![0xff],vec![b' ';MAX_GAME_CONTROLLER_CONFIG_BYTES+1]];
+        let mut cache=CachedGameControllerConfigs::default();
+        let mut now=Instant::now();
+        let poll=Duration::from_millis(GAME_CONFIG_RELOAD_POLL_MS);
+        for bad in bad_docs {
+            std::fs::write(&path,valid.to_string()).unwrap();
+            cache.refresh_at(&path,false,1,now);
+            assert!(cache.verified);
+            assert_eq!(cache.store.games[&42].stick_deadzone_pct,20);
+            assert!(!cache.store.games.contains_key(&0) && !cache.identities.contains_key(&0));
+            assert!(cache.scoped_games.contains(&42) && cache.action_only_games.contains(&42));
+            assert_eq!(cache.identities[&42],vec![valid["games"]["42"]["action_set_scope"].clone()]);
+            assert_eq!(cache.native_groups[&42].len(),1);
+            assert_eq!(cache.native_axes[&42].len(),1);
+            assert!(ActionSetSummary::runtime_selection_readback(&path,42,&valid["games"]["42"]["action_set_scope"],1));
+            cache.paddle_poll=Some((42,7,now));
+            let generation=cache.readback_generation;
+
+            now+=poll;
+            std::fs::write(&path,bad).unwrap();
+            cache.refresh_at(&path,false,1,now);
+            assert!(!cache.verified && !matches!(cache.observed.as_ref(),Some(RuntimeConfigRead::Missing)));
+            assert_ne!(cache.readback_generation,generation);
+            assert!(cache.store.games.is_empty() && cache.scoped_games.is_empty()
+                && cache.action_only_games.is_empty() && cache.identities.is_empty()
+                && cache.native_groups.is_empty() && cache.native_axes.is_empty()
+                && cache.paddle_poll.is_none());
+            assert!(load_game_controller_configs_from_path(&path).games.is_empty());
+            assert!(!ActionSetSummary::runtime_selection_readback(&path,42,&valid["games"]["42"]["action_set_scope"],1));
+            now+=poll;
+        }
+        // A failure and later identical healthy content are distinct readback
+        // generations. Recovery must not restore the prior runtime poll.
+        std::fs::write(&path,valid.to_string()).unwrap();
+        cache.refresh_at(&path,false,1,now);
+        assert!(cache.verified && cache.native_groups.contains_key(&42) && cache.paddle_poll.is_none());
+
+        // The existing optional-bank contract keeps unrelated valid manual
+        // preferences but never resurrects the old invalidated native groups.
+        let mut bad_optional=valid.clone();
+        bad_optional["games"]["42"]["native_bindings"]=serde_json::json!({"not":"a bank"});
+        bad_optional["games"]["42"]["native_axes"]=serde_json::json!({"not":"a bank"});
+        std::fs::write(&path,bad_optional.to_string()).unwrap();
+        cache.refresh_at(&path,false,1,now+poll);
+        assert!(cache.verified && cache.store.games[&42].stick_deadzone_pct==20);
+        assert!(cache.scoped_games.contains(&42) && cache.action_only_games.contains(&42));
+        assert!(cache.native_groups.is_empty() && cache.native_axes.is_empty()
+            && cache.paddle_poll.is_none());
+    }
+
+    #[test]
+    fn w52_runtime_config_primary_failure_does_not_borrow_legacy() {
+        let root=tempfile::tempdir().unwrap();
+        let primary=root.path().join(GAME_CONTROLLER_CONFIG_FILENAME);
+        let legacy=root.path().join(GAME_CONTROLLER_CONFIGS_LEGACY_FILENAME);
+        std::fs::write(&legacy,r#"{"schema_version":1,"games":{"42":{"stick_deadzone_pct":20}}}"#).unwrap();
+        assert_eq!(game_controller_config_path_in(root.path()),legacy);
+        let now=Instant::now();
+        let mut cache=CachedGameControllerConfigs::default();
+        cache.refresh_at(&legacy,false,3,now);
+        assert!(cache.verified && cache.store.games.contains_key(&42));
+        // Existing primary is not a readable regular file. Even though the
+        // legacy document is fine, the explicitly preferred input is unknown.
+        std::fs::create_dir(&primary).unwrap();
+        assert_eq!(game_controller_config_path_in(root.path()),primary);
+        cache.refresh_at(&primary,false,3,now);
+        assert!(!cache.verified && cache.store.games.is_empty());
+        assert!(matches!(cache.observed.as_ref(),Some(RuntimeConfigRead::Unavailable)));
+        let absent=root.path().join("isolated-absent-fixture.json");
+        cache.refresh_at(&absent,false,3,now);
+        assert!(matches!(cache.observed.as_ref(),Some(RuntimeConfigRead::Missing)));
+        assert!(cache.store.games.is_empty());
+        assert_eq!(load_game_controller_configs_from_path(&legacy).games[&42].stick_deadzone_pct,20);
+    }
+
+    #[test]
     fn game_controller_config_loader_parses_schema_remaps_paddles_and_reloads_on_change() {
         let unique = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -4523,7 +4784,7 @@ mod tests {
             0x2000 | 0x1000 | 0x0040
         );
 
-        // Modify file with different length/content -> mtime/len cache reloads cleanly.
+        // Modify file with different length/content -> guarded content cache reloads cleanly.
         let json_v2 = r#"{
             "schema_version": 1,
             "games": {
