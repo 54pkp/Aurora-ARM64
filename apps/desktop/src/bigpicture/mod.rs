@@ -1414,7 +1414,7 @@ fn w52_native_group_notice_requires_current_transcript_not_navigation_seed() {
     state.group_messages.insert((42, 2), Vec::new());
 
     let ctx = egui::Context::default();
-    let mut raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))),
+    let mut raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0))),
         focused: true, ..Default::default() };
     raw.viewports.insert(egui::ViewportId::ROOT, egui::ViewportInfo {
         focused: Some(true), minimized: Some(false), ..Default::default()

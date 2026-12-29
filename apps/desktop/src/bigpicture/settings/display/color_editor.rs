@@ -476,7 +476,8 @@ mod tests {
 
     fn sample_witness() -> Witness {
         Witness { prefs: SettingsState::default().color_edit_witness(),
-            feedback: RuntimeOutputFeedback { managed: true, hdr: Some(false), direct_scanout: Some(false) },
+            feedback: RuntimeOutputFeedback { managed: true, hdr: Some(false), direct_scanout: Some(false),
+                mapping: color_pass::OutputColorMapping::Legacy },
             wake: 7, editable: true }
     }
     fn screen_targets() -> [Rect; 5] {
@@ -496,12 +497,19 @@ mod tests {
         let press = PointerInput { down: true, pressed: true, released: false, position: Some(target) };
         let hold = PointerInput { pressed: false, ..press };
         let release = PointerInput { down: false, pressed: false, released: true, ..press };
+        assert!(!editable.feedback.hdr_protected(false, false));
         for changed in [
             Witness { feedback: RuntimeOutputFeedback { hdr: Some(true), ..editable.feedback }, editable: false, ..editable },
+            // SDR signaling alone must not authorize edits during an applied HDR or unconfirmed mapping.
+            Witness { feedback: RuntimeOutputFeedback { mapping: color_pass::OutputColorMapping::Auto, ..editable.feedback }, editable: false, ..editable },
+            Witness { feedback: RuntimeOutputFeedback { mapping: color_pass::OutputColorMapping::Unconfirmed, ..editable.feedback }, editable: false, ..editable },
             Witness { feedback: RuntimeOutputFeedback { hdr: None, ..editable.feedback }, editable: false, ..editable },
             Witness { editable: false, ..editable }, // independent Auto-HDR/guard
             Witness { wake: 8, ..editable },
         ] {
+            if changed.feedback != editable.feedback {
+                assert!(changed.feedback.hdr_protected(false, false));
+            }
             let mut gate = InputGate::default();
             assert!(!gate.begin(shot(1, editable), idle()));
             gate.finish(shot(1, editable));

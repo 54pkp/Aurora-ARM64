@@ -1604,7 +1604,7 @@ mod extension_availability_tests {
         }
         let unavailable = update_policy_row(None, true, scope);
         assert!(matches!(unavailable, Row::Choice { value, step, .. } if value == t!("Unavailable")
-            && step.menu.is_some_and(|m| m.entries.is_empty() && m.selected.is_none())));
+            && step.menu.as_ref().is_some_and(|m| m.entries.is_empty() && m.selected.is_none())));
     }
 
     #[test]
