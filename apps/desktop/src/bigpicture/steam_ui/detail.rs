@@ -9535,36 +9535,50 @@ mod tests {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(400.0, 240.0));
         let rect = Rect::from_min_size(pos2(20.0, 90.0), vec2(142.0, 72.0));
         let command = t!("View Downloads");
-        let paused_phase = "已暂停游戏更新";
-        let verify_phase = "正在校验游戏安装文件完整性并检查暂存内容";
-        let failed = "无法同步云存档";
-        for tab in DetailTab::ALL {
+        // Exercise long CJK, Cyrillic and accented Latin copy without changing
+        // the process-global locale. The command still uses the live catalog.
+        let localized = [
+            ("已暂停游戏更新", "正在校验游戏安装文件完整性并检查暂存内容",
+                "无法同步云存档", "已同步", 0.63, 0.27),
+            ("Обновление игры приостановлено", "Проверка целостности файлов игры и временных данных",
+                "Не удалось синхронизировать сохранения", "Синхронизировано", 0.625, 0.274),
+            ("Mise à jour du jeu suspendue", "Vérification de l’intégrité des fichiers et du contenu temporaire",
+                "Échec de synchronisation des sauvegardes", "Synchronisé", 0.625, 0.274),
+        ];
+        for (tab, (paused_phase, verify_phase, failed, synced, paused_progress, verify_progress)) in
+            DetailTab::ALL.into_iter().flat_map(|tab| localized.into_iter().map(move |copy| (tab, copy)))
+        {
             let mut model = sample_game_model(tab);
             model.app_id = 41;
             model.cloud_status = failed.into();
             model.cloud_requires_attention = true;
             model.primary_cta = PrimaryCtaKind::Downloading {
-                progress: 0.63, label: format!("{command} · {paused_phase} 63%"),
+                progress: paused_progress, label: format!("{command} · {paused_phase} 63%"),
             };
             let mut verifying = model.clone();
             verifying.app_id = 42;
             verifying.cloud_status.clear();
             verifying.cloud_syncing = true;
             verifying.primary_cta = PrimaryCtaKind::Downloading {
-                progress: 0.27, label: format!("{command} · {verify_phase} 27%"),
+                progress: verify_progress, label: format!("{command} · {verify_phase} 27%"),
             };
             let mut recovered = verifying.clone();
             recovered.primary_cta = PrimaryCtaKind::Play;
             recovered.cloud_syncing = false;
             recovered.cloud_requires_attention = false;
-            recovered.cloud_status = "已同步".into();
+            recovered.cloud_status = synced.into();
             let old_id = detail_play_id(model.app_id);
             let syncing = i18n::steam_loc_or("#LaunchApp_Action_SynchronizingCloud", t!("Syncing…"));
             for (model, transfer, expected_fact) in [
-                (&model, Some((paused_phase, "63%", 0.63)), Some(failed)),
-                (&verifying, Some((verify_phase, "27%", 0.27)), Some(syncing.as_str())),
+                // Keep fixed expected numbers independent of the renderer:
+                // exact 62.5% rounds up to 63%, and 27.4% rounds down to 27%.
+                (&model, Some((paused_phase, "63%", paused_progress)), Some(failed)),
+                (&verifying, Some((verify_phase, "27%", verify_progress)), Some(syncing.as_str())),
                 (&recovered, None, None),
             ] {
+                // The copy helper keeps the measured suffix; paint checks
+                // the phase and number as separate clipped shapes below.
+                let transfer_tail = transfer.map(|(phase, number, _)| format!("{phase} {number}"));
                 let mut out = ctx.run_ui(
                     egui::RawInput { screen_rect: Some(screen), focused: true, ..Default::default() },
                     |ui| {
@@ -9578,7 +9592,7 @@ mod tests {
                             focus.current, false, None);
                         assert_eq!(prepared.cta.3, transfer.map(|(_, _, fraction)| fraction));
                         assert_eq!(detail_transfer_copy(model),
-                            transfer.map(|(phase, _, _)| (command, phase)));
+                            transfer_tail.as_deref().map(|tail| (command, tail)));
                         let cloud = prepared.facts.iter().find(|fact| fact.cloud);
                         assert_eq!(cloud.map(|fact| fact.value.as_str()), expected_fact);
                         assert!(cloud.is_none_or(|fact| fact.progress.is_none()));
@@ -9590,11 +9604,19 @@ mod tests {
                     },
                 );
                 out.textures_delta.clear();
+                let mut commands = 0;
                 let mut numbers = Vec::new();
                 let mut phases = Vec::new();
                 for shape in &out.shapes {
                     if let Shape::Text(text) = &shape.shape {
                         let label = text.galley.job.text.as_str();
+                        if label == command {
+                            assert!(rect.contains_rect(shape.clip_rect));
+                            commands += 1;
+                        }
+                        if let Some(tail) = transfer_tail.as_deref() {
+                            assert_ne!(label, tail, "the painted phase must not duplicate the number");
+                        }
                         if matches!(label, "63%" | "27%") {
                             assert!(rect.contains_rect(shape.clip_rect));
                             assert!(!text.galley.elided, "the measured suffix must remain readable");
@@ -9606,6 +9628,7 @@ mod tests {
                         }
                     }
                 }
+                assert_eq!(commands, if transfer.is_some() { 1 } else { 0 });
                 assert_eq!(phases, transfer.map(|(phase, _, _)| phase).into_iter().collect::<Vec<_>>());
                 assert_eq!(numbers, transfer.map(|(_, number, _)| number).into_iter().collect::<Vec<_>>());
             }
