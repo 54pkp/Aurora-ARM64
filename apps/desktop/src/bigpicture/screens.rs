@@ -7173,11 +7173,17 @@ fn project_collection_cards(
     cards:&mut Vec<super::steam_ui::library::LibraryCollectionCard>,
     memberships:&std::collections::HashMap<super::steam_ui::library::CollectionKey,std::collections::BTreeSet<AppId>>,
     eligible:&std::collections::BTreeSet<AppId>,
+    population:Option<(model::SteamId,&std::collections::BTreeSet<AppId>)>,
 ) {
     cards.retain_mut(|card| {
         let Some(members)=memberships.get(&card.key) else { return false; };
         let matching:Vec<_>=members.intersection(eligible).copied().collect();
         card.count=matching.len();
+        // Preserve the actual grid matches. If a match is outside the
+        // authenticated known population, no meaningful ratio can be shown.
+        card.eligible_total=population.filter(|(owner,known)| *owner==card.key.owner()
+            && matching.iter().all(|id|known.contains(id)))
+            .map(|(_,known)|members.intersection(known).count());
         card.collage_apps=matching.into_iter().take(4).collect();
         card.count>0
     });
@@ -7192,11 +7198,38 @@ fn w12_collection_root_filters_count_collage_and_membership() {
     let b=CollectionKey::LocalGroup{owner:41,id:2};
     idx.insert(a.clone(),"A".into(),[1,2,3,4,5].into_iter().collect(),true);
     idx.insert(b,"B".into(),[100].into_iter().collect(),true);
-    project_collection_cards(&mut idx.cards,&idx.members,&[2,3,5,999].into_iter().collect());
+    project_collection_cards(&mut idx.cards,&idx.members,&[2,3,5,999].into_iter().collect(),None);
     assert_eq!(idx.cards.len(),1);
     assert_eq!(idx.cards[0].count,3);
     assert_eq!(idx.cards[0].collage_apps,vec![2,3,5]);
     assert_eq!(idx.members[&a].len(),5);
+}
+
+#[cfg(test)]
+#[test]
+fn w52_collection_root_denominator_requires_known_same_owner_population() {
+    use super::steam_ui::library::{CollectionIndex,CollectionKey};
+    let known=[1,2,3].into_iter().collect();
+    let make=|| {
+        let mut idx=CollectionIndex::default();
+        idx.insert(CollectionKey::AccountDynamic{owner:41,id:"same".into()},"A".into(),
+            [1,2,3,999].into_iter().collect(),false);
+        idx.insert(CollectionKey::DeviceDynamic{owner:42,id:"same".into()},"A".into(),
+            [1,2,3,999].into_iter().collect(),false);
+        idx
+    };
+    let mut idx=make();
+    project_collection_cards(&mut idx.cards,&idx.members,&[2].into_iter().collect(),Some((41,&known)));
+    assert_eq!(idx.cards[0].count,1);
+    assert_eq!(idx.cards[0].eligible_total,Some(3));
+    assert_eq!(idx.cards[1].eligible_total,None);
+    let mut idx=make();
+    project_collection_cards(&mut idx.cards,&idx.members,&[2,999].into_iter().collect(),Some((41,&known)));
+    assert_eq!(idx.cards[0].count,2,"preserve actual matches even if a denominator is unproved");
+    assert_eq!(idx.cards[0].eligible_total,None);
+    let mut idx=make();
+    project_collection_cards(&mut idx.cards,&idx.members,&[2].into_iter().collect(),None);
+    assert!(idx.cards.iter().all(|card|card.eligible_total.is_none()));
 }
 
 fn library_filter_scope(bp:&BigPicture,f:&Frame)->Option<super::steam_ui::library::FilterScope> {
@@ -7272,7 +7305,7 @@ fn authorized_static_empty_cards_keep_exact_source_and_obey_filter() {
     assert!(current.members[&local].is_empty());
     assert_eq!(current.resolve(selected.as_ref(), 41), Some((key, "Same name".into())));
     assert!(current.resolve(selected.as_ref(), 42).is_none());
-    project_collection_cards(&mut current.cards, &current.members, &[42].into_iter().collect());
+    project_collection_cards(&mut current.cards, &current.members, &[42].into_iter().collect(),None);
     assert!(current.cards.is_empty());
     let removed = CollectionIndex::default();
     assert!(removed.resolve(selected.as_ref(), 41).is_none());
@@ -7650,6 +7683,24 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let mut typed_members = HashMap::new();
+    // This catalogue was captured from the current owner/login and verified
+    // hidden visibility in steam_library_inputs, not from raw archived IDs.
+    // Unknown game kinds/local-only rows are not proof of a denominator.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let known_eligible: Option<BTreeSet<AppId>> = if collection_root && !f.app.demo
+        && owner != 0 && super::identity::viewer(&f.app.state) == Some(owner)
+    {
+        collection_catalog.as_ref().zip(f.app.state.apps.as_ref()).map(|(catalog,apps)| {
+            catalog.iter().filter_map(|row| {
+                let super::collections::CollectionMemberRoute::Steam(id) = row.route else { return None; };
+                let app = apps.get(&id)?;
+                (row.owner==owner && id!=0 && app.app_id==id && !hidden.contains(&id)
+                    && matches!(app.kind.as_str(),"game"|"demo")).then_some(id)
+            }).collect()
+        })
+    } else { None };
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let known_eligible: Option<BTreeSet<AppId>> = None;
     if filtered_collection_root {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let mut local_cards = Vec::new();
@@ -7657,7 +7708,8 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
         collections.retain(|card| {
             if typed_groups.contains_key(&card.key) { local_cards.push(card.clone()); false } else { true }
         });
-        project_collection_cards(&mut collections,&collection_members,&eligible_collection_members);
+        project_collection_cards(&mut collections,&collection_members,&eligible_collection_members,
+            known_eligible.as_ref().map(|known|(owner,known)));
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         collections.extend(local_cards);
         counts.collections=collections.len();
@@ -7677,6 +7729,21 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
                 CollectionMemberRoute::Shortcut(_) => !filtered_collection_root || shortcut_allowed(row),
             }).collect();
             card.count = matching.len();
+            // These typed rows are the uniquely resolved same-owner
+            // catalogue rows. The missing counter is never added to the total.
+            // Preserve visible matches rather than changing manual/shortcut
+            // membership if any row's eligibility is unknown.
+            card.eligible_total = known_eligible.as_ref()
+                .filter(|_| card.key.owner()==owner)
+                .and_then(|known| {
+                    let eligible_row=|row:&super::collections::CollectionCatalogRow|
+                        row.owner==owner && match row.route {
+                            CollectionMemberRoute::Steam(id) => known.contains(&id),
+                            CollectionMemberRoute::Shortcut(_) => true,
+                        };
+                    matching.iter().all(|row|eligible_row(row))
+                        .then(||rows.iter().filter(|row|eligible_row(row)).count())
+                });
             card.typed_collage = matching.iter().take(4).map(|row| match row.route {
                 CollectionMemberRoute::Steam(id) => CollectionCollageTile::Steam(id),
                 CollectionMemberRoute::Shortcut(id) => CollectionCollageTile::Shortcut {
@@ -7852,7 +7919,7 @@ fn collection_return_restores_exact_card_and_scroll_once() {
     let mut bp = BigPicture::default();
     let key = |owner, id: &str| CollectionKey::AccountStatic { owner, id: id.into() };
     let card = |key| LibraryCollectionCard { key, name: "renamed".into(), count: 0,
-        read_only_steam: true, collage_apps: vec![], typed_collage: vec![], typed_missing:0 };
+        eligible_total: None, read_only_steam: true, collage_apps: vec![], typed_collage: vec![], typed_missing:0 };
     let first = key(7, "first");
     let source = key(7, "second");
     let other = key(8, "second");
@@ -26967,7 +27034,7 @@ mod steam_skin_screens_tests {
             let mut groups = CollectionIndex::default();
             let key = CollectionKey::LocalGroup { owner: state.steam_id, id: 1 };
             groups.insert(key, "Synthetic set".into(), (*favorites).clone(), true);
-            project_collection_cards(&mut groups.cards, &groups.members, &grid);
+            project_collection_cards(&mut groups.cards, &groups.members, &grid,None);
             let group = groups.cards.first().map(|card| (card.count, card.collage_apps.clone()));
             (grid.into_iter().collect::<Vec<_>>(), favorite_cards, steam_os_count, group)
         };
