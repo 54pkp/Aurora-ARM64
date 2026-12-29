@@ -6105,14 +6105,86 @@ impl ReplayExitNotice {
             state, self.scope.account, self.epoch, self.scope.session)
     }
 
-    // Even a malformed or failed terminal for this job spends the handoff.
-    fn consume(slot: &mut Option<Self>, receipt: &system::recording::RecordingSaveReceipt) -> Option<u64> {
+    // Match original identity separately from the eventual terminal outcome.
+    // Even a malformed or unreportable terminal for this job spends the
+    // handoff. This is presentation eligibility, never proof of publication.
+    fn consume_identity(slot: &mut Option<Self>, receipt: &system::recording::RecordingSaveReceipt) -> Option<u64> {
         if slot.as_ref()?.job != receipt.job_id { return None; }
         let notice = slot.take()?;
         (receipt.scope.as_ref() == Some(&notice.scope)
-            && receipt.requested_app_id == Some(notice.scope.app_id)
-            && receipt.result.is_ok() && receipt.duration_ms.is_some_and(|ms| ms > 0))
+            && receipt.requested_app_id == Some(notice.scope.app_id))
             .then_some(notice.epoch)
+    }
+}
+
+// The terminal UI projection is intentionally distinct from the worker and
+// verified asset index. Only Saved carries a publication/navigation witness.
+enum RecordingTerminalNotice<Asset> {
+    Saved { epoch: u64, duration_ms: u64, asset: Asset },
+    Failed(crate::app::client_lifecycle::RecordingSaveFailure),
+}
+
+fn exit_failure_displayable(
+    receipt: &system::recording::RecordingSaveReceipt,
+    reason: crate::app::client_lifecycle::RecordingSaveFailure,
+) -> bool {
+    use crate::app::client_lifecycle::RecordingSaveFailure as Failure;
+    // Only a real, already-terminal failure with the worker's failure shape
+    // may finish its original presentation after an exact GameStopped.
+    // Do not treat a failed verification of apparent success, cancellation,
+    // expired authority, or an opaque/ambiguous publication as that proof.
+    receipt.result.is_err() && receipt.duration_ms.is_none()
+        && matches!(reason, Failure::StorageLimit | Failure::Writeback
+            | Failure::UnverifiedOutput | Failure::EncoderUnavailable | Failure::Export)
+}
+
+/// Consume the admission and project at most one terminal notification.
+/// The verifier is called only after the original scope/owner/one-time gate,
+/// and must return a verified actual publication, not an expected pathname.
+fn reduce_recording_terminal<Asset>(
+    ui: &mut crate::app::client_lifecycle::RecordingUiLifecycle,
+    exit_slot: &mut Option<ReplayExitNotice>,
+    current_owner: Option<u64>,
+    launch: Option<RecordingIdentity>,
+    launch_epoch: u64,
+    private: bool,
+    receipt: &system::recording::RecordingSaveReceipt,
+    now: Instant,
+    verify: impl FnOnce(&RecordingScope) -> Option<(u64, Asset)>,
+) -> Option<RecordingTerminalNotice<Asset>> {
+    let exit_epoch = ReplayExitNotice::consume_identity(exit_slot, receipt)
+        .filter(|epoch| !private && launch.is_none() && *epoch != 0 && *epoch == launch_epoch);
+    let scope = receipt.scope.as_ref()?;
+    if Some(scope.account) != current_owner || scope.app_id == 0 || scope.session == 0
+        || scope.output.is_empty() || receipt.requested_app_id != Some(scope.app_id)
+        || !ui.terminal_once(scope.account, receipt.job_id)
+    {
+        return None;
+    }
+
+    let verified = if receipt.result.is_ok() {
+        verify(scope).filter(|(ms, _)| *ms != 0 && receipt.duration_ms == Some(*ms))
+    } else {
+        None // a failed terminal never needs an asset or navigation lookup
+    };
+    let result = recording_terminal_outcome(&receipt.result, verified.as_ref().map(|(ms, _)| *ms));
+    // Retire the admitted worker fence even for an old launch. The library
+    // revision is independent of presentation eligibility.
+    let admitted = ui.record_recent_terminal(scope, receipt.job_id, result, now);
+    if verified.is_some() {
+        ui.mark_published(scope.account, scope.app_id);
+    }
+    let current = recording_notice_current(launch, recording_scope_identity(scope), private, admitted);
+    match (result, verified) {
+        (Ok(duration_ms), Some((_, asset))) if receipt.result.is_ok()
+            && receipt.duration_ms == Some(duration_ms) && duration_ms != 0 =>
+        {
+            let epoch = current.then_some(launch_epoch).or(exit_epoch)?;
+            Some(RecordingTerminalNotice::Saved { epoch, duration_ms, asset })
+        }
+        (Err(reason), _) if current || (exit_epoch.is_some() && exit_failure_displayable(receipt, reason)) =>
+            Some(RecordingTerminalNotice::Failed(reason)),
+        _ => None,
     }
 }
 
@@ -6257,44 +6329,34 @@ pub(crate) fn poll_recording_receipts(app: &mut SteamApp, now: f64) -> bool {
             RecordingManager::is_saving,
             RecordingManager::take_completed_save_receipt,
             |manager, receipt| {
-                let exit_epoch = ReplayExitNotice::consume(&mut app.replay_exit_notice, &receipt);
-                let Some(scope) = receipt.scope.as_ref() else { return };
-                if Some(scope.account) != current_owner || scope.app_id == 0 || scope.session == 0
-                    || scope.output.is_empty() || receipt.requested_app_id != Some(scope.app_id)
-                    || !app.recording_ui.terminal_once(scope.account, receipt.job_id)
-                {
-                    return;
-                }
-                // Match against the indexed, verified *actual* publication, not
-                // the provisional MP4 admission. MKV is a valid real success.
-                let published = manager.published_asset(scope.account, receipt.job_id);
-                let verified = published.as_ref().filter(|asset| {
-                    &asset.scope == scope
-                        && asset.job_id == receipt.job_id
-                        && publication_matches(&receipt.result, receipt.duration_ms, &asset.path,
-                            asset.duration_ms, asset.container, &asset.sha256)
-                });
-                let result = recording_terminal_outcome(&receipt.result, verified.map(|asset| asset.duration_ms));
-                // Retire the admitted worker fence even for its old launch; a
-                // library revision and a transient notice are separate effects.
-                let admitted = app.recording_ui.record_recent_terminal(scope, receipt.job_id, result, instant);
-                if verified.is_some() {
-                    app.recording_ui.mark_published(scope.account, scope.app_id);
-                }
-                let current = recording_notice_current(launch, recording_scope_identity(scope), private, admitted);
-                match (result, verified) {
-                    (Ok(duration_ms), Some(asset)) => {
-                        // Mint the success key only after the indexed file, hash,
-                        // duration, output and exact admission all matched.
-                        if let Some(epoch) = current.then_some(app.state.launch_epoch).or(exit_epoch) {
-                            let key = crate::app::ReplayFeedbackKey::new(scope.account, scope.app_id,
-                                scope.session, epoch, receipt.job_id);
-                            notices.push((t!("Clip saved locally"), format!("{duration_ms} ms"),
-                                Some((key, asset.clone()))));
-                        }
+                let notice = reduce_recording_terminal(
+                    &mut app.recording_ui, &mut app.replay_exit_notice,
+                    current_owner, launch, app.state.launch_epoch, private, &receipt, instant,
+                    |scope| {
+                        // Match against the indexed, verified *actual*
+                        // publication, not the provisional MP4 admission.
+                        manager.published_asset(scope.account, receipt.job_id).filter(|asset| {
+                            &asset.scope == scope && asset.job_id == receipt.job_id
+                                && publication_matches(&receipt.result, receipt.duration_ms, &asset.path,
+                                    asset.duration_ms, asset.container, &asset.sha256)
+                        }).map(|asset| (asset.duration_ms, asset))
+                    },
+                );
+                match notice {
+                    Some(RecordingTerminalNotice::Saved { epoch, duration_ms, asset }) => {
+                        // Only a verified publication can mint the success key.
+                        let Some(scope) = receipt.scope.as_ref() else { return };
+                        let key = crate::app::ReplayFeedbackKey::new(scope.account, scope.app_id,
+                            scope.session, epoch, receipt.job_id);
+                        notices.push((t!("Clip saved locally"), format!("{duration_ms} ms"),
+                            Some((key, asset))));
                     }
-                    (Err(reason), _) if current => notices.push((t!("Recording"), reason.message().to_owned(), None)),
-                    _ => {}
+                    Some(RecordingTerminalNotice::Failed(reason)) => {
+                        // A privacy-safe category only: no path, success key,
+                        // Media navigation, or new save/retry authority.
+                        notices.push((t!("Recording"), reason.message().to_owned(), None));
+                    }
+                    None => {}
                 }
             },
         );
@@ -6391,11 +6453,11 @@ fn w52_late_replay_handoff_spends_only_the_admitted_exit_job() {
         expected_path: None, result: Ok("fixture.mkv".into()), duration_ms: Some(5300), recovery_path: None,
     };
     let other = RecordingSaveReceipt { job_id: 54, ..receipt.clone() };
-    assert_eq!(ReplayExitNotice::consume(&mut slot, &other), None);
-    assert_eq!(ReplayExitNotice::consume(&mut slot, &receipt), Some(44));
+    assert_eq!(ReplayExitNotice::consume_identity(&mut slot, &other), None);
+    assert_eq!(ReplayExitNotice::consume_identity(&mut slot, &receipt), Some(44));
     assert!(ui.terminal_once(11, 55));
     assert!(!ui.terminal_once(11, 55));
-    assert_eq!(ReplayExitNotice::consume(&mut slot, &receipt), None);
+    assert_eq!(ReplayExitNotice::consume_identity(&mut slot, &receipt), None);
     assert!(recording_terminal_outcome(&receipt.result, None).is_err());
     assert_eq!(recording_terminal_outcome(&receipt.result, Some(5300)), Ok(5300));
 
@@ -6404,12 +6466,20 @@ fn w52_late_replay_handoff_spends_only_the_admitted_exit_job() {
         RecordingSaveReceipt { scope: None, ..receipt.clone() },
         RecordingSaveReceipt { scope: Some(RecordingScope { output: "other".into(), ..scope.clone() }), ..receipt.clone() },
         RecordingSaveReceipt { requested_app_id: None, ..receipt.clone() },
-        RecordingSaveReceipt { result: Err("unpublished"), ..receipt.clone() },
+    ] {
+        let mut slot = fresh();
+        assert_eq!(ReplayExitNotice::consume_identity(&mut slot, &bad), None);
+        assert_eq!(ReplayExitNotice::consume_identity(&mut slot, &receipt), None);
+    }
+    // Same identity can be consumed even for a failed/invalid terminal, but
+    // that never constitutes verified save or automatic late failure display.
+    for malformed in [
+        RecordingSaveReceipt { result: Err("unpublished"), duration_ms: None, ..receipt.clone() },
         RecordingSaveReceipt { duration_ms: Some(0), ..receipt.clone() },
     ] {
         let mut slot = fresh();
-        assert_eq!(ReplayExitNotice::consume(&mut slot, &bad), None);
-        assert_eq!(ReplayExitNotice::consume(&mut slot, &receipt), None);
+        assert_eq!(ReplayExitNotice::consume_identity(&mut slot, &malformed), Some(44));
+        assert_eq!(ReplayExitNotice::consume_identity(&mut slot, &receipt), None);
     }
     for boundary in 0..7 {
         let mut state = stopped();
@@ -6428,7 +6498,7 @@ fn w52_late_replay_handoff_spends_only_the_admitted_exit_job() {
         }
         ReplayExitNotice::retire_if_blocked(&mut slot, &state, boundary == 6);
         ReplayExitNotice::retire_if_blocked(&mut slot, &stopped(), false);
-        assert_eq!(ReplayExitNotice::consume(&mut slot, &receipt), None);
+        assert_eq!(ReplayExitNotice::consume_identity(&mut slot, &receipt), None);
     }
     let mut revoked = pending();
     revoked.revoke();
@@ -6437,6 +6507,226 @@ fn w52_late_replay_handoff_spends_only_the_admitted_exit_job() {
     let mut retired = pending();
     retired.retire_pending_notice();
     assert!(ReplayExitNotice::take(&mut retired, launch, 44).is_none());
+}
+
+#[cfg(test)]
+fn exit_terminal_fixture() -> (
+    crate::app::client_lifecycle::RecordingUiLifecycle, client::State,
+    RecordingScope, system::recording::RecordingSaveReceipt,
+) {
+    let scope = RecordingScope { account: 11, app_id: 7, session: 13, output: "fixture-output".into() };
+    let launch = recording_scope_identity(&scope);
+    let mut ui = crate::app::client_lifecycle::RecordingUiLifecycle::default();
+    ui.bind_session(Some(11), 44, Some(launch));
+    ui.observe(&scope);
+    ui.record_recent_admission(scope.clone(), 55, false);
+    let mut state = client::State::default();
+    state.phase = client::state::Phase::LoggedIn;
+    state.link = client::Link::Online;
+    state.steam_id = 11;
+    state.launch_epoch = 44;
+    state.playing = Some(7);
+    state.playing_revision = 13;
+    let receipt = system::recording::RecordingSaveReceipt {
+        job_id: 55, scope: Some(scope.clone()), requested_app_id: Some(7),
+        expected_path: Some("fixture-private/expected.mkv".into()),
+        result: Err("Replay writeback failed"), duration_ms: None,
+        recovery_path: Some("fixture-private/recovery.mkv".into()),
+    };
+    (ui, state, scope, receipt)
+}
+
+#[cfg(test)]
+fn exit_terminal_stop(
+    ui: &mut crate::app::client_lifecycle::RecordingUiLifecycle,
+    state: &mut client::State, scope: &RecordingScope,
+) -> Option<ReplayExitNotice> {
+    // Same sequence as App root: take before the exact GameStopped, revoke
+    // live presentation/capture, and retain only the same immediate exit.
+    assert_eq!(state.playing, Some(scope.app_id));
+    let mut slot = ReplayExitNotice::take(ui, recording_scope_identity(scope), state.launch_epoch);
+    state.apply(&client::Event::GameStopped { app_id: scope.app_id });
+    ui.revoke();
+    ui.bind_session(Some(scope.account), state.launch_epoch, None);
+    ReplayExitNotice::retire_if_blocked(&mut slot, state, false);
+    slot
+}
+
+#[cfg(test)]
+#[test]
+fn w52_replay_exit_failure_fifo_before_and_after_stop_is_one_generic_notice() {
+    use crate::app::client_lifecycle::RecordingSaveFailure as Failure;
+    use std::collections::VecDeque;
+    let now = Instant::now();
+    for exit_first in [false, true] {
+        let (mut ui, mut state, scope, receipt) = exit_terminal_fixture();
+        let original = recording_scope_identity(&scope);
+        assert!(ui.recent_busy(Some(original)));
+        // Worker produced exactly its original failure before ROOT drains.
+        let mut fifo = VecDeque::from([receipt.clone()]);
+        let mut slot = if exit_first {
+            exit_terminal_stop(&mut ui, &mut state, &scope)
+        } else { None };
+        if exit_first { assert!(slot.is_some()); }
+        let mut display = Vec::new();
+        {
+            let launch = if exit_first { None } else { Some(original) };
+            let saving_before = drain_recording_save_receipts(
+                &mut fifo, |_| false, VecDeque::pop_front,
+                |_, terminal| {
+                    if let Some(notice) = reduce_recording_terminal(
+                        &mut ui, &mut slot, Some(11), launch, 44, false, &terminal, now,
+                        |_| -> Option<(u64, ())> { panic!("a failed terminal cannot query a success asset") },
+                    ) { display.push(notice); }
+                });
+            assert!(!saving_before && fifo.is_empty());
+        }
+        assert_eq!(display.len(), 1);
+        assert!(matches!(&display[0], RecordingTerminalNotice::Failed(Failure::Writeback)));
+        assert_eq!(Failure::Writeback.message(), t!("Recording writeback failed"));
+        assert!(!Failure::Writeback.message().contains("fixture-private"));
+        assert!(!ui.recent_busy(Some(original)));
+        assert_eq!(ui.media_revision(11, 7), 0); // no publication/key/navigation
+        if !exit_first {
+            // A terminal shown in-game cannot obtain a second exit handoff.
+            slot = exit_terminal_stop(&mut ui, &mut state, &scope);
+        }
+        assert!(slot.is_none());
+        fifo.push_back(receipt.clone()); // adversarial duplicate drain
+        drain_recording_save_receipts(&mut fifo, |_| false, VecDeque::pop_front,
+            |_, terminal| {
+                if let Some(notice) = reduce_recording_terminal(
+                    &mut ui, &mut slot, Some(11), None, 44, false, &terminal, now,
+                    |_| None::<(u64, ())>,
+                ) { display.push(notice); }
+            });
+        assert_eq!(display.len(), 1);
+        assert!(fifo.is_empty());
+        assert!(!ui.recent_busy(Some(original)));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w52_replay_exit_failure_requires_identity_and_immediate_real_stop() {
+    use crate::app::client_lifecycle::RecordingSaveFailure as Failure;
+    let now = Instant::now();
+    // Wrong job may not spend the one-use handoff; the actual job still
+    // arrives exactly once even if an unrelated FIFO terminal preceded it.
+    let (mut ui, mut state, scope, receipt) = exit_terminal_fixture();
+    let mut slot = exit_terminal_stop(&mut ui, &mut state, &scope);
+    let other = system::recording::RecordingSaveReceipt { job_id: 54, ..receipt.clone() };
+    assert!(reduce_recording_terminal(&mut ui, &mut slot, Some(11), None, 44, false,
+        &other, now, |_| None::<(u64, ())>).is_none());
+    assert!(slot.is_some());
+    assert!(matches!(reduce_recording_terminal(&mut ui, &mut slot, Some(11), None, 44, false,
+        &receipt, now, |_| None::<(u64, ())>),
+        Some(RecordingTerminalNotice::Failed(Failure::Writeback))));
+    assert!(slot.is_none());
+
+    for boundary in 0..13 {
+        let (mut ui, mut state, scope, mut receipt) = exit_terminal_fixture();
+        let mut slot = if boundary == 0 {
+            // A missing live launch is not an actual GameStopped handoff.
+            ui.bind_session(Some(11), 44, None);
+            None
+        } else { exit_terminal_stop(&mut ui, &mut state, &scope) };
+        let mut private = false;
+        let mut owner = Some(11);
+        let mut launch = None;
+        let mut epoch = 44;
+        match boundary {
+            0 => (),
+            1 => { state.steam_id = 12; owner = Some(12); ui.bind_session(owner, 44, None); },
+            2 => { state.launch_epoch = 45; epoch = 45; ui.bind_session(owner, epoch, None); },
+            3 => state.link = client::Link::Offline,
+            4 => state.launching = Some(8),
+            5 => { state.apply(&client::Event::GameStarted { app_id: 7 });
+                launch = Some((11, 7, state.playing_revision)); },
+            6 => { state.apply(&client::Event::GameStarted { app_id: 7 });
+                state.apply(&client::Event::GameStopped { app_id: 7 }); },
+            7 => private = true,
+            8 => receipt.scope = None,
+            9 => receipt.scope = Some(RecordingScope { output: "other-output".into(), ..scope.clone() }),
+            10 => receipt.scope = Some(RecordingScope { session: 14, ..scope.clone() }),
+            11 => receipt.requested_app_id = Some(8),
+            12 => receipt.scope = Some(RecordingScope { account: 12, ..scope.clone() }),
+            _ => unreachable!(),
+        }
+        ReplayExitNotice::retire_if_blocked(&mut slot, &state, private || launch.is_some());
+        let display = reduce_recording_terminal(&mut ui, &mut slot, owner, launch, epoch, private,
+            &receipt, now, |_| None::<(u64, ())>);
+        assert!(display.is_none(), "boundary {boundary}");
+        assert_eq!(ui.media_revision(11, 7), 0, "boundary {boundary}");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w52_replay_exit_failure_allowlist_and_success_proof_remain_disjoint() {
+    use crate::app::client_lifecycle::RecordingSaveFailure as Failure;
+    let now = Instant::now();
+    for (error, expected) in [
+        ("Recording storage limit reached", Some(Failure::StorageLimit)),
+        ("Replay writeback failed", Some(Failure::Writeback)),
+        ("Replay output could not be decoded", Some(Failure::UnverifiedOutput)),
+        ("Recording encoder unavailable on this device", Some(Failure::EncoderUnavailable)),
+        ("Failed to export actual replay interval", Some(Failure::Export)),
+        ("Recording publication authorization revoked", None),
+        ("Manual recording authorization expired", None),
+        ("Recording scope changed or expired", None),
+        ("Recording asset index could not be committed; decoded file retained", None),
+        ("Recording publication authorization or staged file changed", None),
+        ("private fixture path and unclassified error", None),
+    ] {
+        let (mut ui, mut state, scope, mut receipt) = exit_terminal_fixture();
+        receipt.result = Err(error);
+        let mut slot = exit_terminal_stop(&mut ui, &mut state, &scope);
+        let notice = reduce_recording_terminal(&mut ui, &mut slot, Some(11), None, 44, false,
+            &receipt, now, |_| None::<(u64, ())>);
+        match (notice, expected) {
+            (Some(RecordingTerminalNotice::Failed(reason)), Some(expected)) => assert_eq!(reason, expected),
+            (None, None) => (),
+            _ => panic!("wrong late outcome for {error}"),
+        }
+        assert!(slot.is_none());
+        assert_eq!(ui.media_revision(11, 7), 0);
+    }
+    // Malformed failure whose duration contradicts the real worker Err shape.
+    let (mut ui, mut state, scope, mut receipt) = exit_terminal_fixture();
+    let mut slot = exit_terminal_stop(&mut ui, &mut state, &scope);
+    receipt.duration_ms = Some(30_000);
+    assert!(reduce_recording_terminal(&mut ui, &mut slot, Some(11), None, 44, false,
+        &receipt, now, |_| None::<(u64, ())>).is_none());
+
+    // The old positive route still needs the exact asset-index proof,
+    // container, full hash and positive measured duration. No fixture path
+    // is opened or played; publication_matches is the real pure predicate.
+    for fault in 0..5 {
+        let (mut ui, mut state, scope, mut receipt) = exit_terminal_fixture();
+        let mut slot = exit_terminal_stop(&mut ui, &mut state, &scope);
+        receipt.result = Ok("verified.mkv".into());
+        receipt.duration_ms = Some(5300);
+        if fault == 1 { receipt.duration_ms = Some(0); }
+        if fault == 2 { receipt.duration_ms = None; }
+        let sha = if fault == 3 { "short".to_owned() } else { "a".repeat(64) };
+        let actual = if fault == 4 { "different.mkv" } else { "verified.mkv" };
+        let notice = reduce_recording_terminal(&mut ui, &mut slot, Some(11), None, 44, false,
+            &receipt, now, |_| {
+                publication_matches(&receipt.result, receipt.duration_ms, std::path::Path::new(actual),
+                    5300, RecordingAssetContainer::Matroska, &sha).then_some((5300, "asset-proof"))
+            });
+        if fault == 0 {
+            assert!(matches!(notice, Some(RecordingTerminalNotice::Saved {
+                epoch: 44, duration_ms: 5300, asset: "asset-proof"
+            })));
+            assert_ne!(ui.media_revision(11, 7), 0);
+        } else {
+            assert!(notice.is_none(), "unverified success must not turn into a late failure: {fault}");
+            assert_eq!(ui.media_revision(11, 7), 0);
+        }
+        assert!(slot.is_none());
+    }
 }
 
 fn recording_terminal_outcome(
