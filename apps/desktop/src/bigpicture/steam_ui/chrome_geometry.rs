@@ -23,6 +23,28 @@ pub(crate) fn rect_is_finite(rect: Rect) -> bool {
         && rect.height() > 0.0
 }
 
+/// Status art has a local ownership cell. Keep its original nominal scale
+/// when it fits, otherwise shrink the whole vector (not just its clipping
+/// rectangle). Unlike ordinary UI scale sanitization, never round a
+/// compressed unit back UP to an unrelated minimum.
+#[inline]
+pub(crate) fn fit_chrome_unit(cell: Rect, nominal: f32, design: egui::Vec2) -> Option<f32> {
+    if !rect_is_finite(cell) || !nominal.is_finite() || nominal <= 0.0
+        || !design.x.is_finite() || !design.y.is_finite() || design.x <= 0.0 || design.y <= 0.0 {
+        return None;
+    }
+    let unit = nominal.min(cell.width()/design.x).min(cell.height()/design.y);
+    (unit.is_finite() && unit > 0.0).then_some(unit)
+}
+
+/// Galley advance alone can exclude real negative bearings or ink overhang.
+/// Use this same extent for reserving the slot, positioning the actual
+/// label and deciding whether a complete visible affordance exists.
+pub(crate) fn chrome_galley_bounds(galley: &egui::Galley) -> Rect {
+    let logical = Rect::from_min_size(egui::Pos2::ZERO,galley.size());
+    if rect_is_finite(galley.mesh_bounds) { logical.union(galley.mesh_bounds) } else { logical }
+}
+
 /// Convert a logical radius `r` to a clamped `CornerRadius::same(u8)`.
 #[inline]
 pub(crate) fn corner_radius(r: f32) -> CornerRadius {

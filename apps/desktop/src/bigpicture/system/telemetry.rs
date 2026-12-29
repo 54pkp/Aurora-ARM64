@@ -334,6 +334,13 @@ impl SystemStatus {
         (powered,powered && self.health.bluetooth.connected_count()!=0)
     }
 
+    /// Distinguish an observed, plugged-in Full state from Charging without
+    /// starting another read or deriving charge state from the percentage.
+    pub(crate) fn header_battery_full(&self) -> bool {
+        matches!(self.health.battery, Battery::Present { charge: Charge::Full, .. })
+            && self.health.battery.is_plugged_charging()
+    }
+
     /// Short, non-identifying radio status for native chrome. Passive discovery
     /// and ordinary reads never imply a pending user operation; unknown query
     /// results are not proof of disconnected/disabled hardware.
@@ -1982,6 +1989,22 @@ mod charging_eta_tests {
     }
 
     use super::*;
+
+    #[test]
+    fn w52_cached_full_is_not_inferred_from_percent_or_unplugged_state() {
+        let mut state=SystemStatus::default();
+        assert!(!state.header_battery_full());
+        for (charge,pct,ac,expected) in [
+            (Charge::Full,80,Some(true),true), (Charge::Full,100,None,true),
+            (Charge::Full,100,Some(false),false), (Charge::Charging,100,Some(true),false),
+            (Charge::Discharging,100,Some(false),false), (Charge::Unknown,100,None,false),
+        ] {
+            state.health.battery=Battery::Present {
+                charge,percent:Some(pct),details:Details{vpower_ac:ac,..Default::default()},
+            };
+            assert_eq!(state.header_battery_full(),expected);
+        }
+    }
 
     #[test]
     fn eta_probe_uses_idle_and_negative_cache_without_delaying_active_refresh() {
