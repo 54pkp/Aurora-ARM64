@@ -150,19 +150,11 @@ fn context_status_note(
     font: FontId,
     color: Color32,
     max_width: f32,
-    system_review: bool,
 ) -> Option<std::sync::Arc<egui::Galley>> {
-    if text.is_empty() {
-        return None;
-    }
-    if system_review {
-        // Do not truncate recovery instructions in the system review.
-        return Some(review_copy(p, max_width, text, font, color));
-    }
-    let mut job = LayoutJob::simple(text.to_owned(), font, color, max_width.max(1.0));
-    job.wrap.max_rows = 4;
-    job.wrap.overflow_character = Some('…');
-    Some(p.layout_job(job))
+    // Both Power and SystemPower can disclose why an action is blocked or
+    // why a request must not be repeated. The final recovery line is part
+    // of that disclosure, not optional decoration.
+    (!text.is_empty()).then(|| review_copy(p, max_width, text, font, color))
 }
 
 /// Single-line text vertically centered at `cy`, left-aligned at `x`.
@@ -458,7 +450,16 @@ fn draw_context_menu_modal(
         disabled.disable();
         &mut disabled
     } else { ui };
-    let external_title = launcher_scale.is_some() && screen.height() >= 152.0 * page_scale;
+    let layout_bounds = screen.intersect(ui.clip_rect());
+    if !layout_bounds.is_positive() {
+        focus.take_press();
+        return (None, false);
+    }
+    let flat_bounds = Rect::from_min_max(
+        pos2(screen.left(), screen.top() + super::chrome::header_height(screen, page_scale)), screen.max,
+    ).intersect(layout_bounds);
+    let external_title = launcher_scale.is_some() && layout_bounds.height() >= 152.0 * page_scale
+        && flat_bounds.is_positive();
     // The launcher Power card uses the normal picture scale and stays below
     // Home's chrome. QA44 D01 measures the scrim and card viewport separately.
     let s = if external_title {
@@ -466,25 +467,17 @@ fn draw_context_menu_modal(
     } else {
         page_scale
     };
-    let flat_bounds = Rect::from_min_max(
-        pos2(screen.left(), screen.top() + super::chrome::header_height(screen, page_scale)), screen.max,
-    );
     // QA44 D01 uses the shared 280px launcher list, not the review card width.
     let flat = external_title.then(|| FlatContextList::new(flat_bounds, s));
     let row_h = flat.map_or_else(|| modal_button_height(s), |list| list.row_h);
     let header_h = if external_title { 0.0 } else { 52.0 * s };
     let pad_y = if external_title { 0.0 } else { 8.0 * s };
-    let layout_bounds = if system_review { screen.intersect(ui.clip_rect()) } else { screen };
-    if system_review && !layout_bounds.is_positive() {
-        focus.take_press();
-        return (None, false);
-    }
     let note_font = w::font(SpTypography::ACTIVITY_META * s);
     let card_w = flat.map_or_else(|| confirm_card_width(layout_bounds, s), |list| list.width);
     let note_w = (card_w - 32.0 * s).max(1.0);
     let note_color = SpPalette::GREYNEUTRAL_12;
     let note_layouts: Vec<_> = notes.iter().map(|note| {
-        context_status_note(ui.painter(), note, note_font.clone(), note_color, note_w, system_review)
+        context_status_note(ui.painter(), note, note_font.clone(), note_color, note_w)
     }).collect();
     let note_gap = 8.0 * s;
     let notes_h: f32 = note_layouts.iter()
@@ -544,7 +537,9 @@ fn draw_context_menu_modal(
     scroll.clamp(content_h, viewport.height());
     let drag_blocked = scroll.drawer_gesture(ui, focus, clip, active);
     let stick_scrolling = stick_delta.is_finite() && stick_delta != 0.0;
-    let reading = system_review && (drag_blocked || (content_h > viewport.height() && stick_scrolling));
+    // The flat launcher has the same logical off-clip D-pad rows as the
+    // SystemPower page. Manual reading is not an activation gesture.
+    let reading = drag_blocked || (content_h > viewport.height() && stick_scrolling);
     if reading {
         focus.take_press();
     }
@@ -570,7 +565,7 @@ fn draw_context_menu_modal(
     }
     for (i, row) in rows.iter().enumerate().skip(usize::from(pin_back)) {
         let rect = Rect::from_min_max(pos2(card.left(), y), pos2(card.right(), y + row_h));
-        if paint_power_row(ui, focus, clip, rect, row, active, s, external_title, system_review) {
+        if paint_power_row(ui, focus, clip, rect, row, active, s, external_title, true) {
             action = Some(row.action);
         }
         y += row_h;
@@ -6984,6 +6979,69 @@ mod tests {
             confirm_icon: None,
             confirm_label: "Restart".into(),
             destructive: true,
+        }
+    }
+
+    #[test]
+    fn w52_flat_power_reads_full_recovery_and_requires_fresh_visible_activation() {
+        let note = format!(
+            "Sleep was refused.\n{}\nDo not repeat Sleep.",
+            "Read the public recovery detail first. ".repeat(30),
+        );
+        let restart = power_row_id(PowerAction::Restart);
+        let cancel = menu_id("power-cancel");
+        let model = PowerModalModel {
+            in_game: false, power_supported: true, sleep_available: false,
+            shutdown_available: false, restart_available: true,
+            show_exit_big_picture: false, show_unavailable_client_lifecycle: false,
+            desktop_switch_available: true, status_notes: vec![note.clone()],
+        };
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(660.0, 480.0));
+        let clip = Rect::from_min_max(pos2(20.0, 15.0), pos2(640.0, 450.0));
+        for scale in [0.85, 1.0, 1.42, 1.5] {
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            let mut focus = Focus::default();
+            let mut scroll = Scroller::default();
+            for (frame, (target, press, delta, expected)) in [
+                (restart, true, 0.0, (None, false)), // off-clip A merely reveals
+                (restart, false, 0.0, (None, false)),
+                (restart, true, 0.0, (Some(PowerModalItemAction::ConfirmSystem(PowerAction::Restart)), false)),
+                (cancel, true, 20_000.0, (None, false)), // A while manually reading
+                (cancel, false, 0.0, (None, false)),
+                (cancel, true, 0.0, (None, true)),
+            ].into_iter().enumerate() {
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), focused: true, ..Default::default()
+                }, |ui| {
+                    ui.set_clip_rect(clip);
+                    focus.current = Some(target);
+                    focus.begin_drawer(ui, None, press, |_| false, false);
+                    assert_eq!(draw_power_modal(ui, &mut focus, &mut scroll, screen,
+                        scale, scale, 1.0, delta, true, &model), expected,
+                        "frame {frame} at {scale}");
+                    assert_eq!(focus.current, Some(target));
+                    assert!(!focus.take_press());
+                    if matches!(frame, 1 | 2 | 4 | 5) {
+                        let hit = ui.ctx().read_response(target).expect("fully revealed row");
+                        assert!(clip.contains_rect(hit.rect));
+                        assert!(hit.interact_rect.contains_rect(hit.rect));
+                    }
+                });
+                out.textures_delta.clear();
+                if frame == 0 {
+                    let (text, body) = out.shapes.iter().find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(t) if t.galley.job.text.as_str() == note.as_str() =>
+                            Some((t, shape.clip_rect)),
+                        _ => None,
+                    }).expect("fully laid out recovery reason");
+                    assert!(!text.galley.elided && text.galley.rows.len() > 4);
+                    assert!(clip.contains_rect(body));
+                    let ink = text.galley.rect.translate(text.pos.to_vec2());
+                    assert!(ink.bottom() > body.bottom());
+                    assert!(ink.left() >= body.left() && ink.right() <= body.right() + 1.0);
+                }
+            }
         }
     }
 

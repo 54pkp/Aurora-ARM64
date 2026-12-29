@@ -4603,6 +4603,28 @@ fn steam_power_model(
     } else if power.supported && (power.loading || power.capabilities.is_none()) {
         notes.push(t!("Checking what system power actions are available…").to_owned());
     }
+    // The flat launcher view is the direct host-power entry. Report the
+    // same current public causes as SystemPower; never reuse a stale/busy
+    // capability or turn a refused action into a selectable row.
+    if !in_game {
+        let actions = [PowerAction::Sleep, PowerAction::ShutDown, PowerAction::Restart];
+        let values = actions.map(|action| power.confirm_availability(action));
+        if let Some(Some(Availability::Blocked(blocked))) = values.first().copied()
+            && values.iter().all(|value| *value == Some(Availability::Blocked(blocked)))
+        {
+            notes.push(blocked_reason(blocked).to_owned());
+        } else {
+            for (action, value) in actions.into_iter().zip(values) {
+                if let Some(Availability::Blocked(blocked)) = value {
+                    notes.push(t!(
+                        "{action} isn't available: {reason}",
+                        action = power_action_label(action),
+                        reason = blocked_reason(blocked)
+                    ));
+                }
+            }
+        }
+    }
     if !in_game && !desktop_switch_available {
         notes.push(t!("No trusted desktop handoff is available.").to_owned());
     }
@@ -6282,6 +6304,48 @@ mod power_tests {
             (PowerStatus::default(), false, false),
             (ready, true, false),
         ]
+    }
+
+    #[test]
+    fn w52_flat_power_discloses_only_current_blocked_causes() {
+        use super::super::system::power::Capabilities;
+        let mut ready = PowerStatus {
+            supported: true,
+            capabilities: Some(Capabilities {
+                actions: [Availability::Ready; POWER_ACTIONS.len()],
+            }),
+            ..Default::default()
+        };
+        let original = steam_power_model(false, &ready, false, true);
+        assert!(original.status_notes.is_empty());
+        assert!(original.sleep_available && original.restart_available && original.shutdown_available);
+
+        // Only Sleep is inhibited. Other host commands keep their real eligibility.
+        ready.capabilities.as_mut().unwrap().actions[PowerAction::Sleep.index()] =
+            Availability::Blocked(Blocked::Inhibited);
+        let blocked = steam_power_model(false, &ready, false, true);
+        assert!(!blocked.sleep_available && blocked.restart_available && blocked.shutdown_available);
+        assert!(blocked.status_notes.iter().any(|note| note.contains(blocked_reason(Blocked::Inhibited))));
+        assert!(!steam_ui::modals::build_power_modal_rows(&blocked).iter()
+            .any(|row| row.id == power_row_id(PowerAction::Sleep) && row.enabled));
+
+        // Missing login session is one shared public reason, not three stale rows.
+        ready.capabilities.as_mut().unwrap().actions =
+            [Availability::Blocked(Blocked::NoSession); POWER_ACTIONS.len()];
+        let missing = steam_power_model(false, &ready, false, true);
+        assert!(!missing.sleep_available && !missing.restart_available && !missing.shutdown_available);
+        assert_eq!(missing.status_notes, [blocked_reason(Blocked::NoSession).to_owned()]);
+        let loading = steam_power_model(false, &PowerStatus { loading: true, ..ready.clone() }, false, true);
+        assert!(!loading.sleep_available && !loading.restart_available && !loading.shutdown_available);
+        assert!(!loading.status_notes.iter().any(|note| note.contains(blocked_reason(Blocked::NoSession))));
+        let pending = steam_power_model(false, &PowerStatus {
+            in_flight: Some(PowerAction::Sleep), ..ready.clone()
+        }, false, true);
+        assert!(!pending.sleep_available && !pending.status_notes.iter()
+            .any(|note| note.contains(blocked_reason(Blocked::NoSession))));
+        let game = steam_power_model(true, &ready, false, true);
+        assert!(!game.status_notes.iter().any(|note| note.contains(blocked_reason(Blocked::NoSession))));
+        assert_eq!(steam_ui::modals::build_power_modal_rows(&game).len(), 1);
     }
 
     #[test]
