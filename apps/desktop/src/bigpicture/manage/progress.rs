@@ -1869,3 +1869,52 @@ mod w52_receipt_tests {
         assert!(stale.stale_stage && stale.received.is_none());
     }
 }
+
+
+#[cfg(test)]
+#[test]
+fn w52_m16l_retired_transfer_readout_does_not_follow_another_copy() {
+    use std::path::Path;
+
+    let original = Path::new("/fixture/internal/steamapps/common/SameTitle");
+    let replacement = Path::new("/fixture/sd/steamapps/common/SameTitle");
+    let ctx = egui::Context::default();
+    let key = egui::Id::unique(("bp-manage-download-receipt", 17u64, 4u64, 91u32));
+    // Intentionally reuse the app, job and context key. Only the exact copy
+    // differs. No native queue, service or on-disk library is required.
+    let observe = |target: &Path, phase, downloaded, download_total| {
+        let status = DownloadStatus {
+            app_id: 91,
+            install_dir: Some(target.to_owned()),
+            phase,
+            downloaded,
+            download_total,
+            ..Default::default()
+        };
+        let readback = client::download::transfer_readback(&status, true, None);
+        managed_download_sample(&status, readback).map(|sample| {
+            observe_job_receipt(&ctx, key, 9, status.install_dir.as_deref(), sample)
+        })
+    };
+    assert_eq!(
+        observe(original, DownloadPhase::Downloading, 80, 100).unwrap().bytes,
+        Some((80, 100)),
+    );
+    let finishing = observe(original, DownloadPhase::Finishing, 100, 100).unwrap();
+    assert_eq!((finishing.bytes, finishing.received, finishing.stale_stage), (None, None, false));
+    let late = observe(original, DownloadPhase::Downloading, 90, 100).unwrap();
+    assert_eq!((late.bytes, late.received, late.stale_stage), (None, None, true));
+    assert_eq!(late.label, finishing.label);
+    assert!(observe(original, DownloadPhase::Done, 100, 100).is_none());
+
+    assert_eq!(receipt_location(Some(replacement), false, Some(original)), ReceiptLocation::Other(original));
+    assert_eq!(receipt_location(Some(replacement), false, None), ReceiptLocation::Unknown);
+    let first_new = observe(replacement, DownloadPhase::Downloading, 2, 0).unwrap();
+    assert_eq!((first_new.bytes, first_new.received, first_new.stale_stage), (None, Some(2), false));
+    assert_ne!(first_new.label, finishing.label);
+    assert_eq!(
+        observe(replacement, DownloadPhase::Downloading, 3, 60).unwrap().bytes,
+        Some((3, 60)),
+    );
+    assert_eq!(receipt_location(Some(original), false, Some(replacement)), ReceiptLocation::Other(replacement));
+}
