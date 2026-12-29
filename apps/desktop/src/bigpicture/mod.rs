@@ -8347,7 +8347,8 @@ impl BigPicture {
         let allowed = match layer {
             Layer::Page => self.focus_arbitrator.active_layer() == ForegroundLayer::LauncherBase
                 && !self.in_game() && self.menu.is_none() && self.quick_access.is_none()
-                && self.page() == Page::Settings && self.settings.is_section(settings::ACCESSIBILITY),
+                && self.page() == Page::Settings && (self.settings.is_section(settings::ACCESSIBILITY)
+                    || self.settings.is_section(settings::DISPLAY)),
             Layer::Menu => self.focus_arbitrator.active_layer() == ForegroundLayer::LeftSteamMenu
                 && self.menu.is_some() && self.quick_access.is_none(),
             Layer::Qam => self.focus_arbitrator.active_layer() == ForegroundLayer::RightQam

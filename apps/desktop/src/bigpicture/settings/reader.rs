@@ -290,6 +290,72 @@ pub(super) fn publish_public_labels(bp:&BigPicture,ctx:&egui::Context,rows:&[Row
     }else{Vec::new()};
     publish_label_map(ctx,labels);
 }
+// Display uses the same retained-pass focus witness as Accessibility, but
+// only these five public controls may contribute. Reconstruct numbers from
+// the typed draft and match the painted percentage; never speak a Row string.
+fn display_scale_label(
+    row: &Row, shown_view: Option<ViewScalePreference>, text: u8, effective: Option<f32>,
+    preview: Option<SettingsScalePreview>,
+) -> Option<(Id, String)> {
+    let (key, mut label, edited) = match row {
+        Row::Toggle { key, on, enabled: true, .. } if key == "disp-auto-ui-scale" => {
+            let view = shown_view?;
+            if *on != view.is_auto() { return None; }
+            let name = t!("Automatically Scale User Interface");
+            let status = if *on { auto_view_scale_status(effective, view.manual_restore_value()) }
+                else { on_off(false).to_owned() };
+            (key, format!("{name} {status}"), preview.and_then(|p| p.view()).is_some())
+        }
+        Row::Choice { key, value, wide_slider: Some(slider), .. } if slider.enabled => {
+            let (name, pct, edited) = match (key.as_str(), slider.kind) {
+                ("disp-acc-text-scale", WideSliderKind::TextScale) if (100..=150).contains(&text) =>
+                    (t!("UI Text Scale"), text, preview.and_then(|p| p.text()).is_some()),
+                ("gen-scale", WideSliderKind::ViewScale) => {
+                    let ViewScalePreference::Manual(size) = shown_view? else { return None; };
+                    if !(0.85..=1.5).contains(&size) { return None; }
+                    (t!("Interface size"), (size * 100.0).round() as u8, preview.and_then(|p| p.view()).is_some())
+                }
+                _ => return None,
+            };
+            if *value != format!("{pct}%") { return None; }
+            (key, format!("{name} {pct}%"), edited)
+        }
+        Row::Button { key, .. } if preview.is_some() => {
+            let name = match key.as_str() {
+                "disp-scale-save" => t!("Save scale"),
+                "disp-scale-cancel" => t!("Cancel preview"),
+                _ => return None,
+            };
+            (key, name.to_owned(), false)
+        }
+        _ => return None,
+    };
+    if edited { label.push_str(&format!(" · {}", t!("Not saved"))); }
+    Some((Id::unique(("bp-set-row", DISPLAY, key.as_str())), label))
+}
+
+pub(super) fn publish_display_scale_labels(bp: &BigPicture, ctx: &egui::Context, rows: &[Row], legacy: f32) {
+    let cfg = &bp.settings.accessibility_cfg;
+    if bp.settings.section != DISPLAY || !bp.active || bp.in_game() || !listed_dropdown_root(bp)
+        || settings_dropdown_open(bp) || settings_dropdown_closed_this_frame(bp, ctx)
+        || bp.is_surface_pin_restricted(family_pin::RestrictedSurface::Settings)
+        || recorded_settings_page_scale(ctx).is_none()
+        || !crate::bigpicture::focus::reader::preference_read_known(ctx)
+        || !cfg.reader_settings().enabled || reader::failed()
+    {
+        publish_label_map(ctx, Vec::new());
+        return;
+    }
+    let saved = bp.settings.cached_view_scale_preference(legacy);
+    let preview = scale_preview(ctx, DISPLAY)
+        .filter(|p| p.visit == bp.page_focus_epoch && p.matches_saved(cfg.ui_text_scale_pct, saved));
+    let shown = preview.and_then(|p| p.view()).map(|(_, next)| next).or(saved);
+    let text = preview.and_then(|p| p.text()).map_or(cfg.ui_text_scale_pct, |(_, next)| next);
+    let effective = rendered_settings_scale(ctx);
+    publish_label_map(ctx, rows.iter().filter_map(|row|
+        display_scale_label(row, shown, text, effective, preview)).collect());
+}
+
 fn publish_label_map(ctx:&egui::Context,labels:Vec<(Id,String)>){
     let key=Id::new(("w50-reader-accessibility-labels",ctx.viewport_id()));
     let frame=ctx.cumulative_frame_nr();
@@ -399,6 +465,60 @@ mod tests{
         set_status(&ctx,scope,true);
         assert!(preference_read_known(&ctx));
     }
+    #[test]
+    fn w52_display_scale_reader_only_offers_the_visible_typed_control_and_current_value() {
+        use crate::bigpicture::focus::reader as arb;
+        let ctx = egui::Context::default();
+        let scope = arb::Scope { owner: 1, login: 2, visit: 3, layer: arb::Layer::Page };
+        let auto = ViewScalePreference::Auto { restore: 1.0 };
+        let slider = |key: &str, kind, value: &str| use_wide_slider(
+            choice(key, "private title", "private note", value.into(), false, false,
+                step_act(|_,_,_,_| panic!("reader cannot change a preference"))),
+            WideSlider { kind, steps: 6, enabled: true }, 0.0);
+        for pct in [85_u8, 100, 115, 125, 130, 150] {
+            let manual = ViewScalePreference::Manual(f32::from(pct) / 100.0);
+            let draft = SettingsScalePreview { section:DISPLAY, frame:ctx.cumulative_frame_nr(), visit:3,
+                owner:ScaleFocusOwner::ManualView, edit:ScaleEdit::View { expected:auto, next:manual }, deadline:None };
+            let row = slider("gen-scale", WideSliderKind::ViewScale, &format!("{pct}%"));
+            let (id, label) = display_scale_label(&row, Some(manual), 100, None, Some(draft)).unwrap();
+            assert_eq!(id, ScaleFocusOwner::ManualView.row(DISPLAY));
+            assert_eq!(label, format!("{} {pct}% · {}", t!("Interface size"), t!("Not saved")));
+            assert!(display_scale_label(&row, Some(auto), 100, None, None).is_none());
+            let save = action_row("disp-scale-save", icons::CHECK, "private", act(|_,_,_|{}));
+            assert!(display_scale_label(&save, Some(manual), 100, None, Some(draft)).is_some());
+            assert!(display_scale_label(&save, Some(manual), 100, None, None).is_none());
+        }
+        let auto_row = toggle("disp-auto-ui-scale", "private", "private", true, act(|_,_,_|{}));
+        let (_, label) = display_scale_label(&auto_row, Some(auto), 100, Some(1.42), None).unwrap();
+        assert!(label.contains("1.42") && label.contains("100%") && !label.contains("private"));
+        let text = slider("disp-acc-text-scale", WideSliderKind::TextScale, "125%");
+        let preview = SettingsScalePreview { section:DISPLAY, frame:ctx.cumulative_frame_nr(), visit:3,
+            owner:ScaleFocusOwner::Text, edit:ScaleEdit::Text { expected:100, next:125 }, deadline:None };
+        let (_, pending) = display_scale_label(&text, Some(auto), 125, None, Some(preview)).unwrap();
+        assert_eq!(pending, format!("{} 125% · {}", t!("UI Text Scale"), t!("Not saved")));
+        let cancel = action_row("disp-scale-cancel", icons::CHECK, "private", act(|_,_,_|{}));
+        assert_eq!(display_scale_label(&cancel, Some(auto), 125, None, Some(preview)).unwrap().1, t!("Cancel preview"));
+        assert!(display_scale_label(&cancel, Some(auto), 100, None, None).is_none());
+        let (id,label) = display_scale_label(&text, Some(auto), 125, None, None).unwrap();
+        assert_eq!(label, format!("{} 125%", t!("UI Text Scale")));
+        assert!(display_scale_label(&text, Some(auto), 100, None, None).is_none());
+        for row in [slider("disp-brightness", WideSliderKind::Brightness, "125%"),
+            slider("gen-scale", WideSliderKind::ViewScale, "private"),
+            slider("gen-scale", WideSliderKind::TextScale, "125%")]
+        {
+            assert!(display_scale_label(&row, Some(ViewScalePreference::Manual(1.25)), 125, None, None).is_none());
+        }
+        for visible in [false, true] {
+            let pass = egui::Context::default();
+            arb::begin(&pass, true);
+            arb::begin_layer(&pass, Some(scope));
+            publish_label_map(&pass, vec![(id, label.clone())]);
+            arb::offer_accessibility(&pass, id, visible);
+            arb::select(&pass, Some((scope, id)));
+            assert_eq!(arb::end(&pass, true), if visible { arb::Effect::Speak(label.clone()) } else { arb::Effect::None });
+        }
+    }
+
     #[test]
     fn w52_reader_mono_uses_only_visible_toggle_readback_and_public_name() {
         use crate::bigpicture::focus::reader as focus_reader;

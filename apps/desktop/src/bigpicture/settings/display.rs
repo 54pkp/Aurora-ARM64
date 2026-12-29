@@ -373,6 +373,16 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
     bp.settings.panel_refresh_rate = saved_rate;
     let selected_rate = saved_rate.map(|rate| if rate == panel_refresh::OdinRefreshRate::Hz120 { 1 } else { 0 });
     let (request, readback_after) = panel_change_snapshot();
+    // Mark a due read pending before building Current, not later in the same
+    // frame after Current has already consumed the previous observation.
+    #[cfg(target_os = "linux")]
+    if !f.app.demo && !bp.in_game() && dock_profile::live_dock_session() {
+        if let Some(mode) = current_mode.as_ref() {
+            let key = Id::unique("display-live-output-snapshot");
+            ctx.data_mut(|d| d.get_temp_mut_or_default::<OutputCache>(key).observe_route(mode, Instant::now()));
+        }
+        sample_outputs(f,ctx,None);
+    }
     let live_mode = panel_mode_readback(ctx, request.is_none(), readback_after);
     let cal_status_text = refresh_calibration_subtitle(
         bp.settings.panel_cal_cache.as_ref().and_then(|(_, status)| status.as_ref()),
@@ -693,6 +703,7 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
                 rows.insert(index + 1, super::account::view_scale_row(bp, f, Some(ctx)));
                 rows.splice(index + 2..index + 2, scale_preview_actions(bp, ctx));
             }
+            reader_panel::publish_display_scale_labels(bp, ctx, &rows, f.app.prefs.bigpicture_scale);
             rows
         }
     } else {
@@ -2832,18 +2843,12 @@ fn panel_mode_readback(ctx: &egui::Context, no_request: bool, readback_after: Op
     #[cfg(target_os = "linux")]
     if no_request && dock_profile::live_dock_session() {
         let key = Id::unique("display-live-output-snapshot");
+        let now = Instant::now();
+        let wake = current_wake_epoch();
         return ctx.data(|d| {
+            if d.get_temp::<bool>(Id::unique(IMAGE_POLICY_BUSY)) == Some(true) { return None; }
             let cache = d.get_temp::<OutputCache>(key)?;
-            if cache.pending || cache.wake_epoch != current_wake_epoch()
-                || cache.at.is_none_or(|at| at.elapsed() > Duration::from_secs(6))
-                || readback_after.is_some_and(|after| cache.began.is_none_or(|began| began < after))
-            {
-                return None;
-            }
-            let mut panels = cache.outputs.iter().filter(|output| output.id.0 == "DSI-1");
-            let (_, _, mhz) = panels.next()?.mode?;
-            if mhz == 0 || panels.next().is_some() { return None; }
-            Some(format!("{:.3} Hz", f64::from(mhz) / 1000.0))
+            cache.panel_label(now, wake, readback_after)
         });
     }
     let _ = (ctx, no_request, readback_after);
@@ -2886,11 +2891,13 @@ pub(super) fn spawn_panel_refresh(f: &Frame, rate: panel_refresh::OdinRefreshRat
 #[cfg(any(test, target_os = "linux"))]
 #[derive(Clone, Default)]
 struct OutputCache {
+    route: Option<(Id, Instant)>,
     pending: bool,
     at: Option<Instant>,
     began: Option<Instant>,
     wake_epoch: u64,
     outputs: Vec<display_ergonomics::live_output::Output>,
+    confirmed_modes: Vec<display_ergonomics::live_output::Identity>,
     notice: Option<String>,
 }
 
@@ -2904,6 +2911,25 @@ struct OutputObservation {
 
 #[cfg(any(test, target_os = "linux"))]
 impl OutputCache {
+    fn observe_route(&mut self, mode: &dock_profile::ModeSnapshot, now: Instant) {
+        // Ignore countdown and detail text. A replacement can have exactly
+        // the same connector and timing, but belongs to another generation.
+        let route = Id::new((mode.generation, &mode.connector, mode.phase == dock_profile::ModePhase::Unavailable,
+            mode.current.map(|m| (m.width, m.height, m.mhz))));
+        if self.route.is_some_and(|(prior, _)| prior == route) { return; }
+        self.route = Some((route, now));
+        self.at = None;
+        self.outputs.clear();
+        self.confirmed_modes.clear();
+    }
+
+    fn panel_label(&self, now: Instant, wake: u64, after: Option<Instant>) -> Option<String> {
+        self.observation(now, wake, after)?;
+        let panel = self.confirmed_modes.iter().find(|id| id.0 == "DSI-1")?;
+        let (_, _, mhz) = self.matching_output(panel)?.mode?;
+        Some(format!("{:.3} Hz", f64::from(mhz) / 1000.0))
+    }
+
     fn observation(&self, now: Instant, wake_epoch: u64, readback_after: Option<Instant>) -> Option<OutputObservation> {
         if self.pending { return None; }
         self.last_completed_observation(now, wake_epoch, readback_after)
@@ -2992,10 +3018,19 @@ fn sample_outputs(f: &Frame, ctx: &egui::Context, change: Option<OutputPropertyE
             }
             live_output::apply(&edit.id,edit.old,edit.new).err().map(str::to_owned)
         });
-        let outputs = live_output::snapshot();
-        ctx.data_mut(|d| d.insert_temp(key, OutputCache {
-            pending:false, at:Some(Instant::now()), began:Some(began), wake_epoch, outputs, notice,
-        }));
+        let (outputs, confirmed_modes) = live_output::settings_snapshot();
+        ctx.data_mut(|d| {
+            let cache = d.get_temp_mut_or_default::<OutputCache>(key);
+            cache.pending = false;
+            cache.notice = notice;
+            // Never publish an in-flight sample across a route change.
+            if cache.route.is_some_and(|(_, changed)| began < changed) { return; }
+            cache.at = Some(Instant::now());
+            cache.began = Some(began);
+            cache.wake_epoch = wake_epoch;
+            cache.outputs = outputs;
+            cache.confirmed_modes = confirmed_modes;
+        });
         ctx.request_repaint();
     });
 }
@@ -3009,7 +3044,6 @@ fn f_busy_notice(ctx: &egui::Context) {
 #[cfg(target_os = "linux")]
 fn live_output_rows(rows: &mut Vec<Row>, f: &mut Frame, ctx: &egui::Context) {
     use display_ergonomics::live_output::{Property,ROTATIONS};
-    sample_outputs(f,ctx,None);
     if ctx.data_mut(|d| d.remove_temp::<bool>(Id::unique("display-live-busy-notice"))).unwrap_or(false) {
         f.actions.push(Action::Toast(t!("Display update in progress; try again.").into()));
     }
@@ -3036,7 +3070,11 @@ fn live_output_rows(rows: &mut Vec<Row>, f: &mut Frame, ctx: &egui::Context) {
         let note=if verified { "" } else if cache.pending || policy_busy || panel_request.is_some() {
             t!("Display update in progress; try again.")
         } else { t!("Not verified") };
-        let info=if verified {format!("{mode} · {scale}")} else {format!("{mode} · {scale} ({})",t!("Not verified"))};
+        let info=if verified && cache.confirmed_modes.contains(&id) {
+            format!("{mode} · {scale}")
+        } else {
+            format!("{} ({})", t!("Unknown"), t!("Not verified"))
+        };
         rows.push(Row::Info{label:format!("{name} · {}",t!("Display")),value:info});
         if let Some(old)=output.rotation {
             let at=ROTATIONS.iter().position(|v|*v==old).unwrap_or(0);
@@ -4395,6 +4433,51 @@ mod refresh_subtitle_tests {
     }
 
     #[test]
+    fn w52_current_panel_needs_unique_powered_fresh_same_reply_timing() {
+        use display_ergonomics::live_output::settings_outputs;
+        let now = Instant::now();
+        let panel = serde_json::json!({"name":"DSI-1","active":true,"power":true,
+            "current_mode":{"width":1080,"height":1920,"refresh":60090},
+            "modes":[{"width":1080,"height":1920,"refresh":60090}]});
+        let cache = |raw| {
+            let (outputs, confirmed_modes) = settings_outputs(&raw);
+            OutputCache { outputs, confirmed_modes, at:Some(now), began:Some(now), wake_epoch:3, ..Default::default() }
+        };
+        let mut good = cache(serde_json::json!([panel]));
+        assert_eq!(good.panel_label(now,3,None).as_deref(),Some("60.090 Hz"));
+        assert!(good.panel_label(now,4,None).is_none());
+        assert!(good.panel_label(now,3,Some(now + Duration::from_millis(1))).is_none());
+        assert!(good.panel_label(now + Duration::from_secs(7),3,None).is_none());
+        let mut route = unavailable_display_modes();
+        let mut moving = OutputCache::default();
+        moving.observe_route(&route, now);
+        moving = OutputCache { route: moving.route, ..good.clone() };
+        moving.observe_route(&route, now + Duration::from_millis(1));
+        assert!(moving.panel_label(now,3,None).is_some());
+        route.generation += 1;
+        moving.observe_route(&route, now + Duration::from_millis(2));
+        assert!(moving.panel_label(now,3,None).is_none());
+        assert!(moving.outputs.is_empty());
+        good.pending = true;
+        assert!(good.panel_label(now,3,None).is_none());
+        let twin = serde_json::json!({"name":"DSI-1","active":false});
+        let mut off = panel.clone(); off["power"] = false.into();
+        let mut unknown = panel.clone(); unknown.as_object_mut().unwrap().remove("power");
+        let mut stale = panel.clone(); stale["modes"][0]["refresh"] = 60000.into();
+        let mut wrong = panel.clone(); wrong["current_mode"]["width"] = 720.into();
+        let mut missing = panel.clone(); missing.as_object_mut().unwrap().remove("current_mode");
+        let mut unsupported = panel.clone();
+        unsupported["current_mode"]["refresh"] = 90000.into();
+        unsupported.as_object_mut().unwrap().remove("modes");
+        for raw in [serde_json::json!([]),serde_json::json!([panel,twin]),serde_json::json!([off]),
+            serde_json::json!([unknown]),serde_json::json!([stale]),serde_json::json!([wrong]),
+            serde_json::json!([missing]),serde_json::json!([unsupported])]
+        {
+            assert!(cache(raw).panel_label(now,3,None).is_none());
+        }
+    }
+
+    #[test]
     fn w40_wake_output_edit_requires_exact_fresh_identity_observation_and_property() {
         use display_ergonomics::live_output::{Identity,Output,Property};
         let start=Instant::now();
@@ -4402,8 +4485,8 @@ mod refresh_subtitle_tests {
         let output=|serial:&str,mode| Output{id:id(serial),mode:Some(mode),power:Some(true),scale:Some(1.0),scale_filter:None,
             rotation:Some("normal"),vrr:Some(false),vrr_capable:true};
         let mode=(1920,1080,60000);
-        let mut cache=OutputCache{pending:false,at:Some(start),began:Some(start),wake_epoch:1,
-            outputs:vec![output("A123",mode)],notice:None};
+        let mut cache=OutputCache{route:None,pending:false,at:Some(start),began:Some(start),wake_epoch:1,
+            outputs:vec![output("A123",mode)],confirmed_modes:vec![],notice:None};
         let first=cache.observation(start,1,None).unwrap();
         let old=OutputPropertyEdit{observation:first,id:id("A123"),mode,old:Property::Vrr(false),new:Property::Vrr(true)};
         assert!(cache.accepts(&old,start,1,None));

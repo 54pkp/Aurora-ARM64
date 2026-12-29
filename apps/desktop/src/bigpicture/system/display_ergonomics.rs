@@ -2790,6 +2790,39 @@ pub(crate) mod live_output {
         serde_json::from_slice(&reply.stdout).ok()
     }
 
+    // Read-only Settings evidence. Keep the raw reply until duplicate
+    // connectors (including inactive twins) and advertised timings have
+    // been checked. The property transaction parser remains independent.
+    pub(crate) fn settings_outputs(raw: &serde_json::Value) -> (Vec<Output>, Vec<Identity>) {
+        use super::super::panel_refresh;
+        let outputs = parse(raw);
+        let confirmed = outputs.iter().filter_map(|out| {
+            let panel = panel_refresh::unique_active_sway_output(raw.as_array()?, &out.id.0)?;
+            if out.power != Some(true) { return None; }
+            let (w,h,mhz) = out.mode?;
+            if w > 32768 || h > 32768 || mhz > 1_000_000 { return None; }
+            if out.id.0 == "DSI-1" && ((w,h) != (panel_refresh::ODIN3_NATIVE_WIDTH, panel_refresh::ODIN3_NATIVE_HEIGHT)
+                || panel_refresh::OdinRefreshRate::from_mhz(mhz).is_none()) {
+                return None;
+            }
+            if let Some(modes) = panel.get("modes")
+                && !modes.as_array()?.iter().any(|mode|
+                    mode["width"].as_u64() == Some(u64::from(w))
+                    && mode["height"].as_u64() == Some(u64::from(h))
+                    && mode["refresh"].as_u64() == Some(u64::from(mhz)))
+            {
+                return None;
+            }
+            Some(out.id.clone())
+        }).collect();
+        (outputs, confirmed)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn settings_snapshot() -> (Vec<Output>, Vec<Identity>) {
+        dock_profile::sway_outputs().ok().as_ref().map(settings_outputs).unwrap_or_default()
+    }
+
     #[cfg(target_os = "linux")]
     pub(crate) fn snapshot() -> Vec<Output> {
         dock_profile::sway_outputs().ok().as_ref().map(parse).unwrap_or_default()
