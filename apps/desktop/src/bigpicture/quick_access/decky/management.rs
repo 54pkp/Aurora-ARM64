@@ -1238,6 +1238,8 @@ pub(super) struct Management {
     review: Option<Review>,
     review_parent: Option<ReviewParent>,
     stage_review: Option<StageReview>,
+    uninstall_return_pending: bool,
+    uninstall_origin: Option<ReviewParent>,
     zip_picker: Option<ZipPicker>,
     store: StoreBrowser,
     store_direct_entry: bool,
@@ -2431,7 +2433,14 @@ impl Management {
 
     // Called by Panel::navigate before it resets the drawer for a detail.
     pub(super) fn remember_list(&mut self, section: &mut SectionState) {
-        if self.review.is_some() && self.review_parent.is_none() {
+        if self.uninstall_return_pending && self.uninstall_origin.is_none() {
+            self.uninstall_return_pending = false;
+            let identity = self.selected.and_then(|selected| self.catalog.as_ref()
+                .and_then(|c| controls::RefreshPlugin::capture(c.entries(), &c.local, selected)));
+            self.uninstall_origin = Some(ReviewParent {
+                section: std::mem::take(section), identity, had_plugin: self.selected.is_some(),
+            });
+        } else if self.review.is_some() && self.review_parent.is_none() {
             let identity = self.selected.and_then(|selected| self.catalog.as_ref()
                 .and_then(|c| controls::RefreshPlugin::capture(c.entries(), &c.local, selected)));
             self.review_parent = Some(ReviewParent {
@@ -2483,6 +2492,30 @@ impl Management {
         // focus rectangles, an old press, or pointer/scroll motion.
         section.focus = Default::default();
         section.focus.current = Some(origin);
+        section.steam_manual_row = None;
+        section.scroll.target = section.scroll.pos;
+        let _ = section.scroll.cancel_drawer_gesture();
+    }
+
+    fn uninstall_origin_current(&self) -> bool {
+        self.uninstall_origin.as_ref().is_none_or(|origin| origin.had_plugin &&
+            self.catalog.as_ref().zip(origin.identity.as_ref()).is_some_and(|(catalog, identity)|
+                identity.resolve(catalog.entries(), &catalog.local).is_some_and(|current| Some(current) == self.selected)))
+    }
+
+    fn restore_uninstall_origin(&mut self, section: &mut SectionState) {
+        let current = self.uninstall_origin_current();
+        let Some(origin) = self.uninstall_origin.take() else { return };
+        if !current {
+            let target = self.moved_catalog_target(origin.identity.as_ref());
+            self.selected = None;
+            self.restore_catalog_list(section, target);
+            return;
+        }
+        *section = origin.section;
+        let target = section.focus.current.unwrap_or_else(|| qa_id(BACK));
+        section.focus = Default::default();
+        section.focus.current = Some(target);
         section.steam_manual_row = None;
         section.scroll.target = section.scroll.pos;
         let _ = section.scroll.cancel_drawer_gesture();
@@ -2544,8 +2577,13 @@ impl Management {
             // spawn_blocking has finished and queued a StagedPlan; its Drop
             // owns temporary staging cleanup. Never abandon a confirmed write.
             pending.task.abort();
+            self.uninstall_return_pending = false;
         }
-        if self.review.take().is_some() {
+        if self.uninstall_origin.is_some() {
+            self.stage_review = None;
+            self.uninstall_return_pending = false;
+            self.restore_uninstall_origin(section);
+        } else if self.review.take().is_some() {
             self.restore_review_parent(section);
         } else if self.stage_review.take().is_some() {
             *section = SectionState::default();
@@ -2673,6 +2711,8 @@ impl Management {
     fn abort(&mut self) {
         self.detail_refresh = None;
         self.refresh_catalog_return = None;
+        self.uninstall_return_pending = false;
+        self.uninstall_origin = None;
         self.main_blocked_frame = None;
         self.review_parent = None;
         self.moved_row = None;
@@ -3112,6 +3152,9 @@ impl Management {
             writing: false,
             downloading: false,
         });
+        // Panel::navigate takes the just-painted detail section before resetting
+        // to the verification screen. Its later review must not replace this origin.
+        self.uninstall_return_pending = true;
     }
 
     fn launch_stage_uninstall(&mut self, f: &Frame<'_>, ctx: egui::Context, plugin_name: String) {
@@ -3144,6 +3187,8 @@ impl Management {
         }
         self.review = None;
         self.stage_review = None;
+        self.uninstall_return_pending = false;
+        self.uninstall_origin = None;
         self.selected = None;
         self.refresh_error = None;
         self.readback_mismatch = None;
@@ -3688,6 +3733,11 @@ impl Management {
             // review (or failure notice) paints immediately instead of stalling
             // on the verification screen until the next user input event.
             ctx.request_repaint();
+            if self.uninstall_origin.is_some() && self.stage_review.is_none() {
+                // Preparation failed or was rejected: return to the witnessed
+                // origin, not a reset detail frame or the next plugin.
+                return Some(Navigation::Back);
+            }
             return Some(Navigation::Focus(target));
         }
         None
@@ -3704,6 +3754,10 @@ impl Management {
         backend: StageBackend,
         inputs: impl FnOnce(&egui::Context) -> (tokio::runtime::Handle, Option<model::AppId>, Vec<String>),
     ) -> Option<Navigation> {
+        if !self.uninstall_origin_current() {
+            // Do not repaint the old destructive confirmation as a new row.
+            return (!protected).then_some(Navigation::Back);
+        }
         let outcome = self.stage_review.as_mut()?.show(rows);
         if protected {
             return None;
@@ -3711,9 +3765,15 @@ impl Management {
         match outcome {
             controls::Decision::Wait => None,
             controls::Decision::Cancel => {
-                self.stage_review = None;
                 self.suppress = true;
-                Some(Navigation::Focus(BACK))
+                if self.uninstall_origin.is_some() {
+                    // Visible Cancel and B share the same one-shot origin.
+                    Some(Navigation::Back)
+                } else {
+                    self.stage_review = None;
+                    self.uninstall_return_pending = false;
+                    Some(Navigation::Focus(BACK))
+                }
             }
             controls::Decision::Confirm => {
                 let review = self.stage_review.take()?;
@@ -3890,6 +3950,14 @@ impl Management {
                 return None;
             }
             FrameAction::Unavailable => {
+                let active = rows.active;
+                // blur retired selected/review/catalog. A previous row's
+                // controller focus does not belong to this replacement page.
+                if rows.focus.current != Some(qa_id(BACK)) {
+                    rows.focus.current = Some(qa_id(BACK));
+                    rows.focus.by_pointer = false;
+                    rows.active = false;
+                }
                 let back = with_mgmt_header(
                     rows,
                     "decky-mgmt-unavail",
@@ -3908,6 +3976,7 @@ impl Management {
                         false
                     },
                 );
+                rows.active = active;
                 return back.then_some(Navigation::Back);
             }
             FrameAction::Protected | FrameAction::Proceed => {}
@@ -3951,7 +4020,11 @@ impl Management {
                             focus = Some(controls::detail_refresh_id());
                         }
                         DetailRefreshLanding::Catalog(row) => {
-                            self.refresh_catalog_return = Some(row);
+                            let target = self.catalog.as_ref().and_then(|catalog| {
+                                let filter = self.catalog_search.filter();
+                                catalog.visible_row_id(row, &filter)
+                            }).unwrap_or_else(controls::list_refresh_id);
+                            self.refresh_catalog_return = Some(target);
                             // The owner of SectionState restores the saved list
                             // on this transition, with no newly activated row.
                             return Some(Navigation::Back);
