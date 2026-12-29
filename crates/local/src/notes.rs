@@ -9,7 +9,10 @@ use std::fs::{self, File, OpenOptions};
 use std::hash::{BuildHasher, Hasher};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+use sha2::{Digest, Sha256};
 
 /// Current on-disk JSON schema version.
 pub const NOTES_SCHEMA_VERSION: u32 = 1;
@@ -30,6 +33,8 @@ pub enum NotesError {
     InvalidKey { steam_id: u64, app_id: u32 },
     #[error("unsupported notes schema version {0}")]
     UnsupportedVersion(u32),
+    #[error("local notes changed since this draft was read")]
+    StaleDraft,
     #[error("invalid or duplicate note identity {0}")]
     InvalidNoteId(u64),
     #[error("note id range exhausted")]
@@ -90,8 +95,73 @@ pub struct NoteEntry {
     pub updated_at: u64,
 }
 
+type FileRevision = [u8; 32];
+
+fn file_revision(bytes: &[u8]) -> FileRevision {
+    Sha256::digest(bytes).into()
+}
+
+#[derive(Clone, Default)]
+enum DraftBase {
+    #[default]
+    Untracked,
+    New {
+        steam_id: u64,
+        app_id: u32,
+    },
+    Observed {
+        path: PathBuf,
+        revision: Option<FileRevision>,
+    },
+}
+
+impl DraftBase {
+    fn matches_target(&self, path: &Path, steam_id: u64, app_id: u32) -> bool {
+        match self {
+            Self::Untracked => false,
+            Self::New { steam_id: owner, app_id: game } => (*owner, *game) == (steam_id, app_id),
+            Self::Observed { path: observed, .. } => observed.as_path() == path,
+        }
+    }
+
+    fn matches_revision(&self, current: Option<FileRevision>) -> bool {
+        match self {
+            Self::Untracked => false,
+            Self::New { .. } => current.is_none(),
+            Self::Observed { revision, .. } => *revision == current,
+        }
+    }
+}
+
+// A clone is a separate editor: one draft's save must not rebase its siblings.
+// This witness is never serialized and must not affect content comparisons.
+#[derive(Default)]
+struct DraftOrigin(Mutex<DraftBase>);
+
+impl DraftOrigin {
+    fn new(base: DraftBase) -> Self {
+        Self(Mutex::new(base))
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, DraftBase> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+impl Clone for DraftOrigin {
+    fn clone(&self) -> Self {
+        Self::new(self.lock().clone())
+    }
+}
+
+impl std::fmt::Debug for DraftOrigin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DraftOrigin(..)")
+    }
+}
+
 /// All notes persisted for one `(steam_id, app_id)`.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct GameNotes {
     #[serde(default = "default_version")]
     pub version: u32,
@@ -101,7 +171,21 @@ pub struct GameNotes {
     pub next_id: u64,
     #[serde(default)]
     pub notes: Vec<NoteEntry>,
+    #[serde(skip)]
+    origin: DraftOrigin,
 }
+
+impl PartialEq for GameNotes {
+    fn eq(&self, other: &Self) -> bool {
+        self.version == other.version
+            && self.steam_id == other.steam_id
+            && self.app_id == other.app_id
+            && self.next_id == other.next_id
+            && self.notes == other.notes
+    }
+}
+
+impl Eq for GameNotes {}
 
 impl GameNotes {
     /// Construct an empty notes collection for `(steam_id, app_id)`.
@@ -112,7 +196,13 @@ impl GameNotes {
             app_id,
             next_id: 1,
             notes: Vec::new(),
+            origin: DraftOrigin::new(DraftBase::New { steam_id, app_id }),
         }
+    }
+
+    fn observed(mut self, path: PathBuf, revision: Option<FileRevision>) -> Self {
+        self.origin = DraftOrigin::new(DraftBase::Observed { path, revision });
+        self
     }
 
     pub fn is_empty(&self) -> bool {
@@ -209,42 +299,9 @@ impl NotesStore {
         let path = self.game_path(steam_id, app_id);
         self.check_existing_ancestors(steam_id)?;
 
-        let meta = match fs::symlink_metadata(&path) {
-            Ok(m) => m,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(GameNotes::empty(steam_id, app_id));
-            }
-            Err(source) => return Err(NotesError::Io { path, source }),
+        let Some(bytes) = read_notes_bytes(&path)? else {
+            return Ok(GameNotes::empty(steam_id, app_id).observed(path, None));
         };
-        if crate::is_symlink_or_reparse(&meta) || !meta.is_file() {
-            return Err(NotesError::UnsafePath(path));
-        }
-        if meta.len() > MAX_FILE_BYTES {
-            return Err(NotesError::FileTooLarge {
-                path,
-                size: meta.len(),
-                max: MAX_FILE_BYTES,
-            });
-        }
-
-        let file = File::open(&path).map_err(|source| NotesError::Io {
-            path: path.clone(),
-            source,
-        })?;
-        let mut bytes = Vec::new();
-        file.take(MAX_FILE_BYTES.saturating_add(1))
-            .read_to_end(&mut bytes)
-            .map_err(|source| NotesError::Io {
-                path: path.clone(),
-                source,
-            })?;
-        if (bytes.len() as u64) > MAX_FILE_BYTES {
-            return Err(NotesError::FileTooLarge {
-                path,
-                size: bytes.len() as u64,
-                max: MAX_FILE_BYTES,
-            });
-        }
         let mut loaded: GameNotes =
             serde_json::from_slice(&bytes).map_err(|source| NotesError::Corrupt {
                 path: path.clone(),
@@ -264,7 +321,7 @@ impl NotesStore {
         validate_game_notes(&loaded)?;
         loaded.normalize_next_id();
         loaded.normalize_order();
-        Ok(loaded)
+        Ok(loaded.observed(path, Some(file_revision(&bytes))))
     }
 
     /// Load notes for `(steam_id, app_id)`, quarantining a corrupt JSON file to
@@ -273,15 +330,28 @@ impl NotesStore {
     pub fn load_or_recover(&self, steam_id: u64, app_id: u32) -> Result<(GameNotes, Option<PathBuf>)> {
         match self.load(steam_id, app_id) {
             Ok(notes) => Ok((notes, None)),
-            Err(NotesError::Corrupt { path, .. }) => {
-                let backup = quarantine_corrupt_file(&path)?;
-                Ok((GameNotes::empty(steam_id, app_id), Some(backup)))
+            Err(NotesError::Corrupt { .. }) => {
+                // A newer valid save may have replaced the corrupt bytes between
+                // our read and acquiring the writer lock. Re-read before moving.
+                let _writer = self.try_writer(steam_id, app_id)?;
+                match self.load(steam_id, app_id) {
+                    Ok(notes) => Ok((notes, None)),
+                    Err(NotesError::Corrupt { path, .. }) => {
+                        let backup = quarantine_corrupt_file(&path)?;
+                        Ok((GameNotes::empty(steam_id, app_id).observed(path, None), Some(backup)))
+                    }
+                    Err(err) => Err(err),
+                }
             }
             Err(err) => Err(err),
         }
     }
 
-    /// Atomically persist `game_notes` to `<root>/notes/<steam_id>/<app_id>.json`.
+    /// Persist this document only if its original read still matches the file.
+    ///
+    /// Holds the same writer lock as other NotesStore mutations through the
+    /// compare and atomic replace. Stale, detached or mis-scoped drafts fail
+    /// without replacing anything; successful writes rebase only this draft.
     pub fn save(&self, game_notes: &GameNotes) -> Result<()> {
         validate_key(game_notes.steam_id, game_notes.app_id)?;
         validate_game_notes(game_notes)?;
@@ -289,6 +359,12 @@ impl NotesStore {
         let notes_dir = self.notes_dir();
         let account_dir = self.account_dir(game_notes.steam_id);
         let path = self.game_path(game_notes.steam_id, game_notes.app_id);
+        let mut origin = game_notes.origin.lock();
+        if !origin.matches_target(&path, game_notes.steam_id, game_notes.app_id) {
+            return Err(NotesError::StaleDraft);
+        }
+        let bytes = encode_notes(game_notes, &path)?;
+        let revision = file_revision(&bytes);
 
         self.check_existing_ancestors(game_notes.steam_id)?;
         fs::create_dir_all(&account_dir).map_err(|source| NotesError::Io {
@@ -298,25 +374,21 @@ impl NotesStore {
         ensure_safe_dir(&notes_dir)?;
         ensure_safe_dir(&account_dir)?;
 
-        if let Ok(meta) = fs::symlink_metadata(&path) {
-            if crate::is_symlink_or_reparse(&meta) || !meta.is_file() {
-                return Err(NotesError::UnsafePath(path));
-            }
+        let _writer = self.try_writer(game_notes.steam_id, game_notes.app_id)?;
+        self.check_existing_ancestors(game_notes.steam_id)?;
+        let current = read_notes_bytes(&path)?.as_deref().map(file_revision);
+        if !origin.matches_revision(current) {
+            return Err(NotesError::StaleDraft);
         }
 
-        let bytes = serde_json::to_vec_pretty(game_notes).map_err(|source| NotesError::Corrupt {
-            path: path.clone(),
-            source,
-        })?;
-        if (bytes.len() as u64) > MAX_FILE_BYTES {
-            return Err(NotesError::FileTooLarge {
-                path,
-                size: bytes.len() as u64,
-                max: MAX_FILE_BYTES,
-            });
+        if current != Some(revision) {
+            write_json_atomic(&path, &bytes)?;
         }
-
-        write_json_atomic(&path, &bytes)
+        *origin = DraftBase::Observed {
+            path,
+            revision: Some(revision),
+        };
+        Ok(())
     }
 
     /// List all `app_id`s that have a saved notes file for `steam_id`.
@@ -341,23 +413,19 @@ impl NotesStore {
                 path: dir.clone(),
                 source,
             })?;
-            let path = entry.path();
-            let Ok(meta) = fs::symlink_metadata(&path) else {
+            let name = entry.file_name();
+            let Some(stem) = name.to_str().and_then(|name| name.strip_suffix(".json")) else {
                 continue;
             };
-            if crate::is_symlink_or_reparse(&meta) || !meta.is_file() {
+            let Ok(app_id) = stem.parse::<u32>() else { continue };
+            if app_id == 0 || app_id.to_string() != stem {
                 continue;
             }
-            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-                continue;
-            };
-            let Some(stem) = name.strip_suffix(".json") else {
-                continue;
-            };
-            if let Ok(app_id) = stem.parse::<u32>() {
-                if app_id != 0 && app_id.to_string() == stem {
-                    app_ids.push(app_id);
-                }
+            // Filter unrelated entries (including quarantine backups) before
+            // incurring a metadata lookup, without weakening path checks.
+            let Ok(meta) = fs::symlink_metadata(entry.path()) else { continue };
+            if !crate::is_symlink_or_reparse(&meta) && meta.is_file() {
+                app_ids.push(app_id);
             }
         }
         app_ids.sort_unstable();
@@ -549,6 +617,13 @@ impl NotesStore {
         validate_key(steam_id, app_id)?;
         self.check_existing_ancestors(steam_id)?;
         let path = self.game_path(steam_id, app_id);
+        match fs::symlink_metadata(&path) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(source) => return Err(NotesError::Io { path, source }),
+        }
+        let _writer = self.try_writer(steam_id, app_id)?;
+        self.check_existing_ancestors(steam_id)?;
         let meta = match fs::symlink_metadata(&path) {
             Ok(m) => m,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
@@ -559,6 +634,33 @@ impl NotesStore {
         }
         fs::remove_file(&path).map_err(|source| NotesError::Io { path, source })?;
         Ok(true)
+    }
+
+    fn try_writer(&self, steam_id: u64, app_id: u32) -> Result<File> {
+        let dir = self.notes_dir();
+        ensure_safe_dir(&dir)?;
+        // Stable separate inode: the JSON itself is replaced on each write.
+        // Never remove the lock file or wait on the UI thread for its holder.
+        let path = dir.join(format!(".{steam_id}-{app_id}.write-lock"));
+        let io = |source| NotesError::Io { path: path.clone(), source };
+        if let Some(meta) = notes_metadata(&path)? {
+            if crate::is_symlink_or_reparse(&meta) || !meta.is_file() {
+                return Err(NotesError::UnsafePath(path));
+            }
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(io)?;
+        let info = fs::symlink_metadata(&path).map_err(io)?;
+        if crate::is_symlink_or_reparse(&info) || !info.is_file() || !file.metadata().map_err(io)?.is_file() {
+            return Err(NotesError::UnsafePath(path));
+        }
+        file.try_lock().map_err(|err| io(err.into()))?;
+        Ok(file)
     }
 
     fn check_existing_ancestors(&self, steam_id: u64) -> Result<()> {
@@ -575,6 +677,75 @@ impl NotesStore {
         }
         Ok(())
     }
+}
+
+fn notes_metadata(path: &Path) -> Result<Option<fs::Metadata>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => Ok(Some(meta)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(source) => Err(NotesError::Io { path: path.to_path_buf(), source }),
+    }
+}
+
+fn read_notes_bytes(path: &Path) -> Result<Option<Vec<u8>>> {
+    let Some(meta) = notes_metadata(path)? else { return Ok(None) };
+    if crate::is_symlink_or_reparse(&meta) || !meta.is_file() {
+        return Err(NotesError::UnsafePath(path.to_path_buf()));
+    }
+    let too_large = |size| NotesError::FileTooLarge {
+        path: path.to_path_buf(),
+        size,
+        max: MAX_FILE_BYTES,
+    };
+    if meta.len() > MAX_FILE_BYTES {
+        return Err(too_large(meta.len()));
+    }
+
+    let io = |source| NotesError::Io { path: path.to_path_buf(), source };
+    let file = File::open(path).map_err(io)?;
+    let mut bytes = Vec::new();
+    file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes).map_err(io)?;
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        return Err(too_large(bytes.len() as u64));
+    }
+    Ok(Some(bytes))
+}
+
+fn encode_notes(notes: &GameNotes, path: &Path) -> Result<Vec<u8>> {
+    #[derive(Default)]
+    struct BudgetedJson {
+        bytes: Vec<u8>,
+        size: u64,
+    }
+    impl Write for BudgetedJson {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.size += bytes.len() as u64;
+            if self.size <= MAX_FILE_BYTES {
+                self.bytes.extend_from_slice(bytes);
+            }
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    // UTF-8 field limits alone do not bound JSON escaping; never allocate the
+    // expanded over-budget document merely to reject it.
+    let mut json = BudgetedJson::default();
+    serde_json::to_writer_pretty(&mut json, notes).map_err(|source| NotesError::Corrupt {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if json.size > MAX_FILE_BYTES {
+        return Err(NotesError::FileTooLarge {
+            path: path.to_path_buf(),
+            size: json.size,
+            max: MAX_FILE_BYTES,
+        });
+    }
+    Ok(json.bytes)
 }
 
 fn validate_key(steam_id: u64, app_id: u32) -> Result<()> {
@@ -806,6 +977,143 @@ mod tests {
     const STEAM_B: u64 = 76561198000000002;
     const APP_CS2: u32 = 730;
     const APP_DOTA: u32 = 570;
+
+    #[test]
+    fn stale_whole_document_cannot_replace_newer_notes_or_share_a_rebase() {
+        let dir = TestDir::new("stale-document");
+        let store = NotesStore::new(dir.path());
+        let n = store.create_note(STEAM_A, APP_CS2, "同名 🧩", "original").unwrap();
+        let mut current = store.load(STEAM_A, APP_CS2).unwrap();
+        let mut stale = current.clone();
+        assert_eq!(current, stale);
+
+        // Edit only the body, with the same saved timestamp and note identity.
+        current.notes[0].body = "newer".into();
+        store.save(&current).unwrap();
+        stale.notes[0].body = "old edit".into();
+        assert!(matches!(store.save(&stale), Err(NotesError::StaleDraft)));
+        assert_eq!(store.load(STEAM_A, APP_CS2).unwrap().get(n.id).unwrap().body, "newer");
+
+        // The current editor can save repeatedly; a different writer's new
+        // same-title note must not be lost to a full-document stale write.
+        current.notes[0].body = "second from current editor".into();
+        store.save(&current).unwrap();
+        let duplicate_title = store.create_note(STEAM_A, APP_CS2, "同名 🧩", "second note").unwrap();
+        assert_ne!(n.id, duplicate_title.id);
+        current.notes[0].body = "stale again".into();
+        assert!(matches!(store.save(&current), Err(NotesError::StaleDraft)));
+        let saved = store.load(STEAM_A, APP_CS2).unwrap();
+        assert_eq!(saved.get(n.id).unwrap().body, "second from current editor");
+        assert_eq!(saved.get(duplicate_title.id).unwrap(), &duplicate_title);
+    }
+
+    #[test]
+    fn drafts_are_bound_to_exact_account_game_and_store() {
+        let dir = TestDir::new("draft-scope");
+        let other = TestDir::new("draft-other-root");
+        let store = NotesStore::new(dir.path());
+        let other_store = NotesStore::new(other.path());
+        let vacant = store.load(STEAM_A, APP_CS2).unwrap();
+        let a = store.create_note(STEAM_A, APP_CS2, "same", "A").unwrap();
+        let b = store.create_note(STEAM_B, APP_CS2, "same", "B").unwrap();
+        let c = store.create_note(STEAM_A, APP_DOTA, "same", "C").unwrap();
+        assert_eq!((a.id, b.id, c.id), (1, 1, 1));
+        assert!(matches!(store.save(&vacant), Err(NotesError::StaleDraft)));
+
+        let clean = store.load(STEAM_A, APP_CS2).unwrap();
+        let mut retargeted = clean.clone();
+        retargeted.steam_id = STEAM_B;
+        assert!(matches!(store.save(&retargeted), Err(NotesError::StaleDraft)));
+        retargeted.steam_id = STEAM_A;
+        retargeted.app_id = APP_DOTA;
+        assert!(matches!(store.save(&retargeted), Err(NotesError::StaleDraft)));
+        assert!(matches!(other_store.save(&clean), Err(NotesError::StaleDraft)));
+        assert!(!other_store.game_path(STEAM_A, APP_CS2).exists());
+
+        // A disk-compatible serialized record is not itself a recent read
+        // receipt. Cancelling an in-memory draft never mutates stored notes.
+        let serialized = serde_json::to_vec(&clean).unwrap();
+        let detached: GameNotes = serde_json::from_slice(&serialized).unwrap();
+        assert_eq!(detached, clean);
+        assert!(matches!(store.save(&detached), Err(NotesError::StaleDraft)));
+        let mut cancelled = clean.clone();
+        cancelled.notes[0].body = "never confirmed".into();
+        drop(cancelled);
+        assert_eq!(store.load(STEAM_A, APP_CS2).unwrap().get(a.id), Some(&a));
+        assert_eq!(store.load(STEAM_B, APP_CS2).unwrap().get(b.id), Some(&b));
+        assert_eq!(store.load(STEAM_A, APP_DOTA).unwrap().get(c.id), Some(&c));
+    }
+
+    #[test]
+    fn busy_and_invalid_writes_leave_the_same_draft_retryable() {
+        let dir = TestDir::new("retry-write");
+        let store = NotesStore::new(dir.path());
+        let n = store.create_note(STEAM_A, APP_CS2, "valid", "before").unwrap();
+        let mut draft = store.load(STEAM_A, APP_CS2).unwrap();
+        let before = fs::read(store.game_path(STEAM_A, APP_CS2)).unwrap();
+
+        draft.notes[0].title = "🧩".repeat(MAX_TITLE_BYTES / 4) + "é";
+        assert!(matches!(store.save(&draft), Err(NotesError::TitleTooLong { .. })));
+        draft.notes[0].title = "🧩".repeat(MAX_TITLE_BYTES / 4);
+        draft.notes[0].body = "界".repeat(MAX_BODY_BYTES / 3) + "é";
+        assert!(matches!(store.save(&draft), Err(NotesError::BodyTooLong { .. })));
+        draft.notes[0].body = "界".repeat(MAX_BODY_BYTES / 3) + "x";
+        assert_eq!(draft.notes[0].body.len(), MAX_BODY_BYTES);
+        let writer = store.try_writer(STEAM_A, APP_CS2).unwrap();
+        assert!(matches!(
+            store.save(&draft),
+            Err(NotesError::Io { source, .. }) if source.kind() == std::io::ErrorKind::WouldBlock
+        ));
+        assert_eq!(fs::read(store.game_path(STEAM_A, APP_CS2)).unwrap(), before);
+        drop(writer);
+        store.save(&draft).unwrap();
+        assert_eq!(store.load(STEAM_A, APP_CS2).unwrap().get(n.id), draft.get(n.id));
+    }
+
+    #[test]
+    fn encoded_limit_includes_escaping_and_large_list_keeps_canonical_ids() {
+        let dir = TestDir::new("encoding-and-list");
+        let store = NotesStore::new(dir.path());
+        let path = store.game_path(STEAM_A, APP_CS2);
+        let mut notes = GameNotes::empty(STEAM_A, APP_CS2);
+        for id in 1..=MAX_NOTES_PER_GAME as u64 {
+            notes.notes.push(NoteEntry {
+                id,
+                title: "sample".into(),
+                body: "\0".repeat(MAX_BODY_BYTES),
+                pinned: false,
+                created_at: 1,
+                updated_at: 1,
+            });
+        }
+        notes.next_id = MAX_NOTES_PER_GAME as u64 + 1;
+        assert!(matches!(
+            store.save(&notes),
+            Err(NotesError::FileTooLarge { max: MAX_FILE_BYTES, size, .. }) if size > MAX_FILE_BYTES
+        ));
+        assert!(!path.exists());
+
+        for note in &mut notes.notes {
+            note.body = "界".repeat(MAX_BODY_BYTES / 3) + "x";
+        }
+        let encoded = encode_notes(&notes, &path).unwrap();
+        assert_eq!(encoded, serde_json::to_vec_pretty(&notes).unwrap());
+        store.save(&notes).unwrap();
+        assert_eq!(store.load(STEAM_A, APP_CS2).unwrap(), notes);
+
+        let account = store.account_dir(STEAM_A);
+        for id in (1..=512u32).rev() {
+            fs::write(account.join(format!("{id}.json")), b"{}").unwrap();
+            fs::write(account.join(format!("{id}.json.corrupt.1")), b"ignored").unwrap();
+        }
+        fs::write(account.join("000513.json"), b"alias").unwrap();
+        fs::write(account.join("0.json"), b"invalid").unwrap();
+        fs::create_dir(account.join("514.json")).unwrap();
+        let mut expected = (1..=512).collect::<Vec<u32>>();
+        expected.push(APP_CS2);
+        assert_eq!(store.list_games(STEAM_A).unwrap(), expected);
+        assert!(store.list_games(STEAM_B).unwrap().is_empty());
+    }
 
     #[test]
     fn future_schema_is_not_recovered_or_overwritten_and_alias_filenames_are_ignored() {
