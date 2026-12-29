@@ -18,7 +18,8 @@ use super::super::perf_hud_layout::{HudLocale, PackReadout, PerfOverlayLevel};
 use super::super::Playback;
 use super::super::steam_skin_panels::SteamSkinPalette;
 use super::framegen_status::{
-    FrameGenSnapshot, detect_framegen_live, format_framegen_summary, game_pipeline_intent, layer_readouts, observed_framegen,
+    FrameGenSnapshot, detect_framegen_live, format_framegen_summary, layer_readouts, observed_framegen,
+    PipelinePreferenceScope, current_pipeline_preference, TimingSample,
     format_inventory, format_scanout_hint, framegen_request_row_label, framegen_row_label,
 };
 use super::{BigPicture, DrawerRows, Frame, paint, qa_button, qa_caption, qa_id, qa_tile};
@@ -29,6 +30,7 @@ use tokio::{sync::oneshot, task::JoinHandle};
 use ui::{icons, widgets as w};
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(3);
+const STATUS_MAX_AGE: Duration = Duration::from_secs(5);
 const MIN_REPAINT_DELAY: Duration = Duration::from_millis(100);
 #[cfg(target_os = "linux")]
 const MAX_SYSFS_BYTES: usize = 8 * 1024;
@@ -1517,8 +1519,7 @@ fn session_framegen_readout(
     let Some(snapshot) = snapshot else {
         return t!("Frame generation status unavailable").to_owned();
     };
-    format!(
-        "{} · {}",
+    format!("{}\n{}",
         format_framegen_summary(snapshot),
         format_scanout_hint(snapshot, scanout.is_hardware_direct(), scanout.is_virtual()),
     )
@@ -2068,6 +2069,8 @@ pub(super) struct Panel {
     lifecycle: Lifecycle,
     profile_history: ProfileReadback,
     profile_readout: Option<(ProfileSource, ReadbackTier)>,
+    readback_owner: Option<(u64,u64)>,
+    timing_published: Option<(egui::Context, TimingSample)>,
     playing_scope: Option<(Option<model::AppId>, u64)>,
     scope_started: Option<std::time::SystemTime>,
     framegen_visit: Option<QamFrameGenVisit>,
@@ -2102,6 +2105,34 @@ impl Panel {
         }
     }
 
+    fn revoke_timing_publication(&mut self) {
+        let Some((ctx, previous)) = self.timing_published.take() else { return; };
+        let key = egui::Id::unique(super::framegen_status::TIMING_SAMPLE_KEY);
+        ctx.data_mut(|d| {
+            if d.get_temp::<TimingSample>(key) == Some(previous) { d.remove::<TimingSample>(key); }
+        });
+    }
+
+    fn publish_timing(&mut self, ctx: &egui::Context, sample: Option<TimingSample>) {
+        self.revoke_timing_publication();
+        if let Some(sample) = sample {
+            ctx.data_mut(|d| d.insert_temp(egui::Id::unique(super::framegen_status::TIMING_SAMPLE_KEY),sample));
+            self.timing_published = Some((ctx.clone(),sample));
+        }
+    }
+
+    fn observe_readback_owner(&mut self, owner: Option<(u64,u64)>) {
+        if self.readback_owner != owner {
+            self.invalidate();
+            self.readback_owner = owner;
+        }
+    }
+
+    fn snapshot_is_current(&self, now: Instant) -> bool {
+        self.snapshot.is_some() && self.last_updated.and_then(|at|now.checked_duration_since(at))
+            .is_some_and(|age|age < STATUS_MAX_AGE)
+    }
+
     /// Called when leaving the Performance tab, closing QAM, or losing focus.
     /// Drop the receiver and revoke the readout before any later paint.
     pub(super) fn leave(&mut self) {
@@ -2111,6 +2142,7 @@ impl Panel {
         self.last_updated = None;
         self.framegen_visit = None;
         self.revoke_framegen_publication();
+        self.revoke_timing_publication();
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
             self.last_planes_topology = None;
@@ -2199,8 +2231,12 @@ impl Panel {
         });
         // An in-flight worker wakes on completion, not at the old report's
         // expiry. Repaint once to retire that evidence even if the read stalls.
+        let status_expiry = self.snapshot.as_ref().and(self.last_updated)
+            .and_then(|at|at.checked_add(STATUS_MAX_AGE))
+            .filter(|&deadline| deadline > now);
         refresh.into_iter()
             .chain(framegen_expires.map(|deadline| deadline.saturating_duration_since(now)))
+            .chain(status_expiry.map(|deadline| deadline.saturating_duration_since(now)))
             .min()
     }
 
@@ -2255,9 +2291,21 @@ impl Panel {
             }
             Err(oneshot::error::TryRecvError::Empty) => {}
             Err(oneshot::error::TryRecvError::Closed) => {
-                if let Some(snap) = &mut self.snapshot { snap.framegen.report = None; }
-                if let Some(visit) = &mut self.framegen_visit { visit.counter.observe(None); }
-                self.last_updated = Some(now);
+                // Retry throttling is not evidence: neither a profile nor the
+                // previous worker's snapshot becomes fresh after failure.
+                self.snapshot = None;
+                self.profile_readout = None;
+                self.profile_history = ProfileReadback::default();
+                if let Some(visit) = &mut self.framegen_visit {
+                    visit.counter.observe(None);
+                    let _ = visit.report_lifetime.read_qam(None,visit.key.launch,now,std::time::SystemTime::now());
+                }
+                self.revoke_framegen_publication();
+                self.revoke_timing_publication();
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                { self.last_planes_topology = None; }
+                self.last_updated = Some(now); // only bound the next retry
+
                 self.pending = None;
                 self.lifecycle = Lifecycle::Ready;
             }
@@ -2279,9 +2327,14 @@ impl Panel {
         let mut evidence = self.framegen_visit.as_ref().map(|visit| visit.counter).unwrap_or_default();
         let task = frame.app._rt.spawn(async move {
             #[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(unused_mut))]
-            let mut snap = tokio::task::spawn_blocking(move || collect_snapshot_blocking(isolated, playing, scope))
-                .await
-                .unwrap_or_default();
+            let Ok(mut snap) = tokio::task::spawn_blocking(move || collect_snapshot_blocking(isolated, playing, scope))
+                .await else {
+                    // Dropping the sender selects the explicit failure path.
+                    // A fabricated default would claim there was no request.
+                    drop(tx);
+                    ctx.request_repaint();
+                    return;
+                };
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             if !isolated {
                 // A new live FG sample can coincide with a presentation-path
@@ -2328,6 +2381,10 @@ impl Panel {
             self.wake_epoch = wake;
         }
         let state = &f.app.state;
+        let owner = (state.phase == client::state::Phase::LoggedIn && state.steam_id != 0
+            && state.launch_epoch != 0 && !demo && !isolated)
+            .then_some((state.steam_id,state.launch_epoch));
+        self.observe_readback_owner(owner);
         self.observe_playing(state.playing, state.playing_revision);
         let ctx = rows.ui.ctx().clone();
         let active = rows.active && rows.ui.is_visible() && rows.clip.intersect(rows.ui.clip_rect()).is_positive()
@@ -2368,6 +2425,7 @@ impl Panel {
             self.start_refresh(f, ctx.clone(), isolated, false);
         }
 
+        let snapshot_current = self.snapshot_is_current(now);
         let sampled = self.qam_framegen_report_at(std::time::SystemTime::now(), Instant::now());
         let report = sampled.map(|(report, _)| report);
         let framegen_expires = sampled.map(|(_, expires)| expires);
@@ -2437,14 +2495,14 @@ impl Panel {
                 | DisplayTopology::Dual { refresh_mhz } => *refresh_mhz,
             _ => None,
         };
-        rows.ui.ctx().data_mut(|d| d.insert_temp(
-            egui::Id::unique(super::framegen_status::TIMING_SAMPLE_KEY),
-            super::framegen_status::TimingSample {
-                app: f.app.state.playing, revision: f.app.state.playing_revision,
+        let timing = self.framegen_visit.as_ref()
+            .filter(|_| snapshot_current && active && diagnostic_allowed)
+            .map(|visit| TimingSample {
+                app: Some(visit.key.launch.0), revision: visit.key.launch.1,
                 direct: view.scanout.is_hardware_direct(), refresh_mhz: measured_mhz,
                 sampled_at: self.last_updated,
-            },
-        ));
+            });
+        self.publish_timing(&ctx,timing);
         {
             use super::super::perf_hud_layout::{publish_hud_observation, HudObservation};
             let direct = view.scanout.observed_panel_direct();
@@ -2505,8 +2563,8 @@ impl Panel {
         }
         let pacing_text = format_frame_pacing_summary(hud_selection, &view);
 
-        let projected = self.profile_readout.filter(|_| !demo && !isolated && self.last_updated
-            .is_some_and(|at| now.saturating_duration_since(at) <= REFRESH_INTERVAL + Duration::from_secs(2)));
+        let projected = self.profile_readout.filter(|_| diagnostic_allowed
+            && self.readback_owner.is_some() && snapshot_current);
         let source = projected.map(|(source, tier)| {
             let source = match source { ProfileSource::Global => t!("Global default"),
                 ProfileSource::Override => t!("Per-game override"), ProfileSource::Restored => t!("Baseline restored") };
@@ -2525,7 +2583,7 @@ impl Panel {
         status_row(rows, "perf-scanout", icons::EYE, t!("Direct scanout"), &scanout_text, false);
         status_row(rows, "perf-pacing", icons::CHART_BAR, t!("Frame pacing & telemetry"), &pacing_text, false);
         let session_status = session_framegen_readout(
-            self.snapshot.as_ref().filter(|_| diagnostic_allowed).map(|snap| &snap.framegen),
+            self.snapshot.as_ref().filter(|_| diagnostic_allowed && snapshot_current).map(|snap| &snap.framegen),
             view.scanout,
         );
         status_row(rows, "perf-framegen", icons::SPARKLE, framegen_request_row_label(), &session_status, false);
@@ -2533,21 +2591,20 @@ impl Panel {
         let measured = playback_framegen_readout(
             playback, diagnostic_allowed, report, view.scanout, super::is_steam_skin(rows.ui.ctx()),
         );
-        if let Some((app, _)) = live_launch.filter(|_| self.snapshot.is_some()) {
-            #[cfg(target_os = "linux")]
-            let saved = rows.ui.ctx().data(|d| d.get_temp::<(Option<model::AppId>, Option<String>)>(
-                egui::Id::unique(super::perf_profile::ACTIVE_LAUNCH_OPTIONS_CTX_KEY))
-                .and_then(|(id, raw)| (id == Some(app)).then_some(raw).flatten()));
-            #[cfg(not(target_os = "linux"))]
-            let saved: Option<String> = None;
-            let raw = saved.as_deref().or_else(|| f.app.local.steam_launch_options.get(&app).map(String::as_str));
-            let intent = game_pipeline_intent(raw.unwrap_or(""));
-            let request = if raw.is_some() { intent.label() } else { t!("Not confirmed").to_owned() };
+        if live_launch.is_some() {
+            let preference = self.framegen_visit.as_ref().and_then(|visit|
+                PipelinePreferenceScope::new(visit.key.owner,visit.key.login_epoch,visit.key.launch.0,
+                    visit.key.launch.1,visit.key.viewport,visit.key.configure))
+                .and_then(|scope|current_pipeline_preference(&ctx,scope,now))
+                .and_then(|r|r.intent);
+            let request = preference.map(|intent|intent.saved_label())
+                .unwrap_or_else(||t!("Not confirmed").to_owned());
             status_row(rows, "perf-game-pipeline", icons::SLIDERS, t!("Per-game pipeline request"), &request, false);
             status_row(rows, "perf-fg-effective", icons::SPARKLE, framegen_row_label(), measured.as_ref(), false);
-            if intent.rejected_conflict {
-                rows.note(t!("The launcher rejected conflicting frame-generation or upscaling requests. Check the per-game launch options."));
-            } else if intent.overlap() {
+            // Validation of a saved option is not a receipt of launch failure.
+            if preference.is_some_and(|intent|intent.rejected_conflict) {
+                rows.note(t!("Conflicting flags"));
+            } else if preference.is_some_and(|intent|intent.overlap()) {
                 rows.note(t!("LSFG-VK and Vela are both requested. The live counters do not identify which pipeline produced a frame."));
             }
             // Output FPS is the layer's report, not a multiplier, native FPS,
@@ -2561,7 +2618,9 @@ impl Panel {
             #[cfg(target_os = "linux")]
             {
                 use client::odin_turnip::Mode;
-                let (configured, warning) = view.turnip_config.unwrap_or((None, false));
+                let (configured, warning) = if snapshot_current {
+                    view.turnip_config.unwrap_or((None, false))
+                } else { (None,false) };
                 let label = match configured {
                     Some(Mode::Auto) => t!("Auto"), Some(Mode::Sysmem) => "sysmem",
                     Some(Mode::Gmem) => "gmem", None => t!("Not confirmed"),
@@ -2573,10 +2632,10 @@ impl Panel {
                 let value = if warning { format!("{label} · TU_DEBUG (−noubwc)") } else { label.to_owned() };
                 status_row(rows, "perf-turnip-config", icons::SLIDERS, &title, &value, warning);
             }
-            if let Some(inventory) = format_inventory(&view.framegen) {
+            if snapshot_current && let Some(inventory) = format_inventory(&view.framegen) {
                 rows.note(&inventory);
             }
-            if matches!(view.framegen.state, super::framegen_status::FrameGenState::Unavailable) {
+            if snapshot_current && matches!(view.framegen.state, super::framegen_status::FrameGenState::Unavailable) {
                 rows.note(t!("LSFG layer unavailable. Auto-HDR settings have not been changed."));
             }
         } else {
@@ -2912,6 +2971,45 @@ fn m4_safe_console_status_host_keeps_read_only_focus_and_exact_values() {
 }
 
 #[test]
+fn w52_pipeline_saved_and_failure_status_rows_keep_full_text_at_scale() {
+    use crate::bigpicture::{focus::{Focus,Place},steam_skin_switch::ActiveSkin};
+    use egui::{Id,Rangef,Rect,Shape};
+    fn complete(shape: &Shape, rect: Rect, text: &str) -> bool {
+        match shape {
+            Shape::Text(s) => s.galley.job.text == text && !s.galley.elided
+                && rect.expand(0.1).contains_rect(s.galley.rect.translate(s.pos.to_vec2())),
+            Shape::Vec(shapes) => shapes.iter().any(|s|complete(s,rect,text)),
+            _ => false,
+        }
+    }
+    let screen=Rect::from_min_size(egui::Pos2::ZERO,vec2(900.0,940.0));
+    let title="Per-game pipeline request with current application scope";
+    let value="LSFG-VK (LSFG 3x)\nSaved for the next launch\nThe pending runtime response has not been confirmed.";
+    for scale in [1.0,1.25,1.42,1.5] {
+        let ctx=egui::Context::default();
+        ui::install_fonts(&ctx);
+        ctx.data_mut(|d|d.insert_temp(Id::unique("aurora_active_skin"),ActiveSkin::SteamGameMode));
+        let theme=ui::Theme::daylight();
+        let mut focus=Focus::default();
+        let mut rect=Rect::NOTHING;
+        let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+            let id=qa_id("perf-game-pipeline");
+            focus.current=Some(id);
+            focus.begin(ui,None,true);
+            let mut rows=DrawerRows{ui,theme:&theme,focus:&mut focus,clip:screen,
+                span:Rangef::new(390.0,642.0),y:90.0,s:scale,active:true,place:Place::Page,open_style:true};
+            status_row(&mut rows,"perf-game-pipeline",icons::SLIDERS,title,value,false);
+            rect=Rect::from_min_max(pos2(390.0,90.0),pos2(642.0,rows.y-10.0*scale));
+            assert!(rect.height()>66.0*scale);
+        });
+        out.textures_delta.clear();
+        assert!(focus.exists(qa_id("perf-game-pipeline")));
+        assert!(out.shapes.iter().any(|shape|complete(&shape.shape,rect,title)));
+        assert!(out.shapes.iter().any(|shape|complete(&shape.shape,rect,value)));
+    }
+}
+
+#[test]
 fn w32_framegen_readout_never_aliases_output_in_a_short_steam_drawer() {
     use crate::bigpicture::focus::{Dir, Place};
     use crate::bigpicture::steam_skin_switch::ActiveSkin;
@@ -3160,7 +3258,19 @@ fn status_row(rows: &mut DrawerRows<'_>, key: &str, icon: &str, label: &str, val
         super::draw_steam_performance_readout(rows, key, height, kind, value, alert);
         return;
     }
-    let rect = rows.next_rect(66.0);
+    let s = rows.s;
+    let lane = (rows.span.span()-70.0*s).max(1.0);
+    let layout = |text: &str, size: f32| {
+        let mut job = egui::text::LayoutJob::simple(text.to_owned(),w::font_semibold(size*s),
+            egui::Color32::PLACEHOLDER,lane);
+        job.wrap.break_anywhere = true;
+        rows.ui.painter().layout_job(job)
+    };
+    let label_g = layout(label,15.5);
+    let value_g = layout(value,18.5);
+    let height = if label_g.rows.len() <= 1 && value_g.rows.len() <= 1 { 66.0 }
+        else { (label_g.size().y + value_g.size().y + 26.0*s).max(66.0*s)/s };
+    let rect = rows.next_rect(height);
     let (hit, steam_skin) = qa_tile(rows, qa_id(key), rect);
     if !rect.intersects(rows.clip) {
         return;
@@ -3168,8 +3278,7 @@ fn status_row(rows: &mut DrawerRows<'_>, key: &str, icon: &str, label: &str, val
     if key == "perf-framegen" && let Some(response) = hit.response.clone() {
         let _ = response.on_hover_text(value);
     }
-    let s = rows.s;
-    let p = rows.ui.painter();
+    let p = &rows.ui.painter().with_clip_rect(rect.intersect(rows.clip));
     let palette = SteamSkinPalette::steam_deck_dark();
     let icon_color = if steam_skin && hit.focused {
         palette.focus_text
@@ -3197,26 +3306,11 @@ fn status_row(rows: &mut DrawerRows<'_>, key: &str, icon: &str, label: &str, val
         w::font(22.0 * s),
         icon_color,
     );
-    let x = rect.left() + 54.0 * s;
-    let max_w = (rect.right() - x - 16.0 * s).max(40.0);
-    paint::line(
-        p,
-        pos2(x, rect.top() + 11.0 * s),
-        Align2::LEFT_TOP,
-        label,
-        w::font_semibold(15.5 * s),
-        label_color,
-        max_w,
-    );
-    paint::line(
-        p,
-        pos2(x, rect.bottom() - 11.0 * s),
-        Align2::LEFT_BOTTOM,
-        value,
-        w::font_semibold(18.5 * s),
-        value_color,
-        max_w,
-    );
+    let x = rect.left() + 54.0*s;
+    let label_at = pos2(x,rect.top()+11.0*s);
+    let value_at = pos2(x,rect.bottom()-11.0*s-value_g.size().y);
+    p.galley(label_at,label_g,label_color);
+    p.galley(value_at,value_g,value_color);
 }
 
 #[cfg(test)]
@@ -4582,6 +4676,38 @@ POWER_SUPPLY_POWER_NOW=72433729";
         panel.snapshot = Some(w38_fg_sample(key, later, 909, false, false));
         let (increment, _) = panel.qam_framegen_report_at(later, mono + 2 * sec).unwrap();
         assert_eq!(increment.generated_count, Some(909));
+    }
+
+    #[test]
+    fn w52_closed_telemetry_and_owner_change_revoke_old_readback_not_refresh_it() {
+        let ctx=egui::Context::default();
+        let rt=tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let now=Instant::now();
+        let mut panel=Panel::default();
+        panel.observe_readback_owner(Some((7,8)));
+        panel.snapshot=Some(TelemetrySnapshot::default());
+        panel.profile_readout=Some((ProfileSource::Override,ReadbackTier::Performance));
+        panel.last_updated=Some(now);
+        let sample=TimingSample{app:Some(42),revision:5,direct:true,refresh_mhz:Some(120000),sampled_at:Some(now)};
+        panel.publish_timing(&ctx,Some(sample));
+        panel.lifecycle=Lifecycle::Refreshing;
+        assert!(panel.snapshot_is_current(now));
+        assert_eq!(panel.next_repaint_delay(now,false,false,true,None),Some(STATUS_MAX_AGE));
+        assert!(!panel.snapshot_is_current(now+STATUS_MAX_AGE));
+        let (tx,rx)=oneshot::channel();
+        drop(tx);
+        panel.pending=Some((rx,rt.spawn(std::future::pending::<()>())));
+        panel.poll_pending(now+STATUS_MAX_AGE);
+        assert!(panel.snapshot.is_none() && panel.profile_readout.is_none());
+        assert!(!panel.snapshot_is_current(now+STATUS_MAX_AGE));
+        assert!(ctx.data(|d|d.get_temp::<TimingSample>(
+            egui::Id::unique(super::super::framegen_status::TIMING_SAMPLE_KEY))).is_none());
+        panel.snapshot=Some(TelemetrySnapshot::default());
+        panel.profile_readout=Some((ProfileSource::Override,ReadbackTier::Performance));
+        panel.publish_timing(&ctx,Some(sample));
+        panel.observe_readback_owner(Some((7,9)));
+        assert!(panel.snapshot.is_none() && panel.profile_readout.is_none());
+        assert!(panel.timing_published.is_none());
     }
 
     #[test]

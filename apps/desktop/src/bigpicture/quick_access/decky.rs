@@ -954,8 +954,31 @@ impl Panel {
         )).unwrap_or_else(|| self.aux.perf_store.active_profile(active_app));
         // Profile equality is its content revision: unrelated repaint ticks are not.
         let key = (active_app, self.snapshot_rev, active_profile, current.2, current.3);
-        if self.overlap_key != Some(key) {
+        use super::framegen_status::{PipelinePreferenceScope, current_pipeline_preference,
+            game_pipeline_intent, publish_pipeline_preference};
+        let preference_now = Instant::now();
+        let preference_scope = if rows.active && context_ready && !self.fixture && !f.app.demo
+            && !f.app.exiting && !isolated_probe() && current.3 && !rows.ui.ctx().will_discard() {
+            match target {
+                crate::bigpicture::Playback::Steam(app) if f.app.state.playing == Some(app)
+                    && f.app.state.launching.is_none() =>
+                    super::super::qam_visible_configure_generation(rows.ui.ctx(), true).and_then(|configure|
+                        PipelinePreferenceScope::new(f.app.state.steam_id,f.app.state.launch_epoch,
+                            app,f.app.state.playing_revision,rows.ui.ctx().viewport_id(),configure)),
+                _ => None,
+            }
+        } else { None };
+        let preference_refresh = preference_scope.is_some_and(|scope|
+            current_pipeline_preference(rows.ui.ctx(),scope,preference_now).is_none());
+        if preference_scope.is_none() {
+            publish_pipeline_preference(rows.ui.ctx(),None,None,preference_now);
+        }
+        if self.overlap_key != Some(key) || preference_refresh {
             let options = context::read_launch_options(f, active_app);
+            // Keep the legacy consumer's existing ABI unchanged until its owner
+            // migrates. The new scoped publication stores no command text.
+            publish_pipeline_preference(rows.ui.ctx(),preference_scope,
+                options.as_deref().map(game_pipeline_intent),preference_now);
             let snap = self.snapshot.as_ref()?;
             self.overlap_notices = if !snap.local.unavailable && !self.fixture {
                 let plugins = collect_active_plugin_names(&snap.local, snap.runtime.is_ok());
