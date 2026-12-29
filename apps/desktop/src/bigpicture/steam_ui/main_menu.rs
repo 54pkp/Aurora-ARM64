@@ -687,11 +687,6 @@ fn paint_menu_row(
             && hit_clip.contains_rect(rect);
         let (presented, prior_geometry) = admission.as_mut()
             .map_or((false, false), |lane| lane.presented(row, rect, fully_visible));
-        if fully_visible && hit.focused && ui.is_enabled() && ui.is_visible() && !ui.ctx().will_discard()
-            && let Some(label) = reader_main_menu_label(row.target)
-        {
-            crate::bigpicture::focus::offer_reader_label(ui.ctx(), row.id, true, label);
-        }
         let frame=ui.ctx().cumulative_frame_nr();
         let switch_row=matches!(row.target,MainMenuTarget::SwitchWindows(_));
         let plan=if switch_row{
@@ -725,20 +720,23 @@ fn paint_menu_row(
         // The generic focus still registers invisible rows for D-pad navigation.
         // A rejected press is consumed here; it cannot replay once the row lands.
         let picked = hit.activated && selectable && (!clicked || pointer_ok) && switch_ready;
-        // egui's click can move logical focus before the owner-scoped press
-        // ticket is checked. A stale release cannot refocus the replacement.
-        let rejected_running_click = clicked && (!pointer_ok || !switch_ready)
-            && (matches!(pane, MenuPane::RunningControls)
-                || matches!(row.target, MainMenuTarget::OpenRunningGame(_) | MainMenuTarget::OpenRunningShortcut(_)))
-            && previous_focus.0 != Some(row.id);
-        if rejected_running_click {
+        // Egui moves focus before the owner/geometry ticket is checked. The
+        // same rejection applies to a persistent root row after its drawer
+        // context changes, not just to commands in the running pane.
+        let rejected_focus = clicked && !picked && previous_focus.0 != Some(row.id);
+        if rejected_focus {
             focus.current = previous_focus.0;
             focus.by_pointer = previous_focus.1;
             ui.ctx().request_repaint();
         }
-        let focused = active && hit.focused && !rejected_running_click;
+        let focused = active && hit.focused && !rejected_focus;
         if focused {
             focus.hide_ring();
+            if fully_visible && ui.is_enabled() && ui.is_visible() && !ui.ctx().will_discard()
+                && let Some(label) = reader_main_menu_label(row.target)
+            {
+                crate::bigpicture::focus::offer_reader_label(ui.ctx(), row.id, true, label);
+            }
         }
         if let Some(stamp)=plan.filter(|_|fully_visible&&!ui.ctx().will_discard()){
             ui.ctx().data_mut(|d|{
@@ -756,7 +754,7 @@ fn paint_menu_row(
             ui.ctx().request_repaint();
         }
         if let Some(response) = hit.response { response.on_hover_cursor(egui::CursorIcon::PointingHand); }
-        (focused, if active && !rejected_running_click { hit.glow } else { 0.0 }, picked)
+        (focused, if active && !rejected_focus { hit.glow } else { 0.0 }, picked)
     } else {
         (false, 0.0, false)
     };
@@ -878,14 +876,10 @@ pub(crate) fn draw_with_shortcut(
     } else if let Some(grid) = idle_grid {
         layout.bounds = grid.bounds;
     }
-    // The child painter/Focus share an explicitly set clip. During an
-    // AppRunning transition or a clipped host viewport, never replace that
-    // parent aperture with a wider drawer rect: the final Exit row would look
-    // reachable in the child even where the host cannot present it. Compute
-    // the actual body and scroll range inside the same aperture instead.
-    if has_running {
-        layout.bounds = layout.bounds.intersect(ui.clip_rect());
-    }
+    // The child sets its own clip. Use the ancestor aperture for paint,
+    // admission and the scroll range on both sides of a game exit: the
+    // permanent root rows must not acquire a larger viewport than Exit had.
+    layout.bounds = layout.bounds.intersect(ui.clip_rect());
     if !primitives::rect_is_finite(layout.bounds) || !layout.bounds.is_positive() {
         selection.clear_presentation();
         selection.recording_focus = None;
@@ -1749,6 +1743,148 @@ mod tests {
             assert_eq!(frame(None, false, vec![click(pos, false)], changed, 1.0).0,
                 Some(MainMenuTarget::ExitGame(42)), "fresh touch opens the review, not a command");
         }
+    }
+
+    #[test]
+    fn w52_game_exit_keeps_the_clipped_aperture_and_requires_new_bottom_input() {
+        use egui::{Event, Modifiers, PointerButton};
+
+        let screen = Rect::from_min_size(pos2(37.0, 23.0), vec2(640.0, 480.0));
+        let host = Rect::from_min_max(screen.min + vec2(12.0, 30.0), screen.max - vec2(30.0, 192.0));
+        let idle = sample_idle_model(MainMenuRoute::Home);
+        let title = "Synthetic long game title ".repeat(24);
+        let running = MainMenuRunningGame {
+            app_id: 42, name: title.clone(), icon_uri: None,
+            in_game: true, can_resume: true, notes_available: true,
+            recording_available: true, recording: None, can_switch_windows: false,
+        };
+        let game_rows = build_running_game_rows(&running);
+        let game = MainMenuModel { running_game: Some(running), ..sample_idle_model(MainMenuRoute::Home) };
+        let before = MainMenuScope { owner: 1, login: 2, playing_revision: 3, page: 4 };
+        let after = MainMenuScope { playing_revision: 4, ..before };
+        let home = main_menu_item_id("home");
+        let power = main_menu_item_id("power");
+        let stop = main_menu_item_id("stop");
+        let click = |pos, pressed| Event::PointerButton {
+            pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+        };
+
+        for s in [1.0, 1.25, 1.5] {
+            let ctx = egui::Context::default();
+            let chrome = screen.shrink2(vec2(0.0, 40.0 * s));
+            let idle_grid = IdleLauncherGrid::from_chrome_body(chrome, s);
+            let mut focus = Focus::default();
+            let mut scroll = Scroller::default();
+            let mut selection = MainMenuSelection::default();
+            let mut time = 0.0;
+            let mut frame = |playing, dir, press, events| {
+                time += 1.0 / 30.0;
+                let mut result = (None, false);
+                let mut output = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), time: Some(time), events, ..Default::default()
+                }, |ui| {
+                    ui.set_clip_rect(host);
+                    focus.begin_drawer(ui, dir, press, |_| false, true);
+                    result = draw_with_shortcut(
+                        &mut focus, &mut scroll, &mut selection, if playing { before } else { after },
+                        ui, screen, s, 1.0, 0.0, false, true, playing, true,
+                        if playing { &game } else { &idle }, None,
+                        if playing { None } else { idle_grid }, Some(chrome), false,
+                    );
+                });
+                output.textures_delta.clear();
+                let title_paint = output.shapes.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.job.text == title => {
+                        Some((text.galley.elided, text.galley.rows.len(), shape.clip_rect))
+                    }
+                    _ => None,
+                });
+                (result, focus.current, focus.focused().map(|(r, _)| r), scroll.pos, title_paint)
+            };
+
+            let first = frame(true, None, false, vec![]);
+            assert_eq!(first.1, Some(game_rows[0].id));
+            let (elided, lines, title_clip) = first.4.expect("running title painted by the real drawer");
+            assert!(elided && lines == 1, "running title must stay one line at {s}");
+            assert!(host.contains_rect(title_clip), "title paint escaped its host aperture at {s}");
+            for row in &game_rows[1..] {
+                let (target, current, _, _, _) = frame(true, Some(Dir::Down), false, vec![]);
+                assert_eq!(target, (None, false));
+                assert_eq!(current, Some(row.id));
+            }
+            for _ in 0..90 { frame(true, None, false, vec![]); }
+            let (_, current, rect, _, _) = frame(true, None, false, vec![]);
+            assert_eq!(current, Some(stop));
+            let exit_rect = rect.expect("running Exit must have real focus geometry");
+            assert!(host.contains_rect(exit_rect), "Exit must be inside the host at {s}");
+            let pos = exit_rect.center();
+            assert_eq!(frame(true, None, false, vec![Event::PointerMoved(pos), click(pos, true)]).0,
+                (None, false));
+            let (result, current, _, _, title_paint) = frame(false, None, true, vec![click(pos, false)]);
+            assert_eq!(result, (None, false), "old Exit input cannot choose or dismiss idle at {s}");
+            assert!(title_paint.is_none(), "idle may not retain the vanished running title");
+            assert_eq!(current, Some(home), "the vanished Exit does not transfer its row index");
+
+            for row in build_idle_menu_rows(&idle).iter().skip(1) {
+                let (result, current, _, _, _) = frame(false, Some(Dir::Down), false, vec![]);
+                assert_eq!(result, (None, false));
+                assert_eq!(current, Some(row.id));
+            }
+            for _ in 0..90 { frame(false, None, false, vec![]); }
+            let (result, current, rect, scroll_pos, _) = frame(false, None, true, vec![]);
+            assert_eq!(current, Some(power));
+            assert!(scroll_pos > 0.0, "the idle case must exercise scrolling at {s}");
+            assert!(chrome.intersect(host).contains_rect(rect.expect("idle Power")),
+                "Power may only activate wholly inside the clipped idle aperture at {s}");
+            assert_eq!(result, (Some(MainMenuTarget::Power), false), "a new A on Power still works");
+        }
+    }
+
+    #[test]
+    fn w52_stale_root_click_in_a_new_menu_scope_cannot_refocus_settings() {
+        use egui::{Event, Modifiers, PointerButton};
+
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 900.0));
+        let model = sample_idle_model(MainMenuRoute::Home);
+        let scope = MainMenuScope { owner: 1, login: 2, playing_revision: 3, page: 4 };
+        let next = MainMenuScope { page: 5, ..scope };
+        let home = main_menu_item_id("home");
+        let settings = main_menu_item_id("settings");
+        let mut focus = Focus::default();
+        let mut selection = MainMenuSelection::default();
+        let mut scroll = Scroller::default();
+        let mut time = 0.0;
+        let mut frame = |focus: &mut Focus, selection: &mut MainMenuSelection, scope, events| {
+            time += 1.0 / 30.0;
+            let mut result = (None, false);
+            ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), time: Some(time), events, ..Default::default()
+            }, |ui| {
+                focus.begin_drawer(ui, None, false, |_| false, true);
+                result = draw(focus, &mut scroll, selection, scope, ui, screen, 1.0, 1.0,
+                    0.0, false, true, false, false, &model, None);
+            }).textures_delta.clear();
+            result
+        };
+
+        assert_eq!(frame(&mut focus, &mut selection, scope, vec![]), (None, false));
+        assert_eq!(frame(&mut focus, &mut selection, scope, vec![]), (None, false));
+        let pos = selection.previous.iter().find(|r| r.id == settings).expect("drawn Settings").rect.center();
+        let click = |pressed| Event::PointerButton {
+            pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+        };
+        assert_eq!(frame(&mut focus, &mut selection, scope, vec![Event::PointerMoved(pos), click(true)]),
+            (None, false));
+        // The independent restore chooses Home while the old contact remains down.
+        focus.current = Some(home);
+        focus.by_pointer = false;
+        assert_eq!(frame(&mut focus, &mut selection, next, vec![click(false)]), (None, false));
+        assert_eq!(focus.current, Some(home), "rejected release may not leave focus on Settings");
+        assert_eq!(frame(&mut focus, &mut selection, next, vec![click(true)]), (None, false));
+        assert_eq!(frame(&mut focus, &mut selection, next, vec![click(false)]),
+            (Some(MainMenuTarget::Settings), false), "an independent down/up may choose Settings");
+        assert_eq!(focus.current, Some(settings));
     }
 
     #[test]
