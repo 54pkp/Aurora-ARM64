@@ -1018,7 +1018,7 @@ impl VolumeUsage {
     }
 
     fn from_accounting(usage: VolumeStorageUsage, omitted_copies: usize) -> Self {
-        let capacity = usage.capacity.and_then(|c| local::odin_storage::VolumeCapacity::measured(c.total, c.available));
+        let capacity = usage.capacity.and_then(|c| local::storage_breakdown::VolumeCapacity::measured(c.total, c.available));
         let free = capacity.map(|c| c.available);
         let Some(c) = usage.categories else {
             return Self { observed: [None, None, None, None, None, free], volume_sample: true,
@@ -1074,7 +1074,7 @@ impl VolumeUsage {
 #[cfg(test)]
 #[test]
 fn w52_valid_capacity_with_unknown_categories_is_not_offline_or_zero_filled() {
-    let sample = VolumeStorageUsage { capacity: local::odin_storage::VolumeCapacity::measured(100, 30), categories: None };
+    let sample = VolumeStorageUsage { capacity: local::storage_breakdown::VolumeCapacity::measured(100, 30), categories: None };
     assert!(accounted_capacity_caption(sample).is_some());
     assert_eq!(VolumeUsage::from_accounting(sample, 0).categories(&[], true),
         [None, None, None, None, None, Some(30)]);
@@ -1085,9 +1085,27 @@ fn w52_valid_capacity_with_unknown_categories_is_not_offline_or_zero_filled() {
 
 #[cfg(test)]
 #[test]
+fn w52_portable_capacity_rejects_invalid_observations_without_fabricating_totals() {
+    use local::storage_breakdown::VolumeCapacity;
+    for (total, available) in [(0, 0), (100, 101)] {
+        assert!(VolumeCapacity::measured(total, available).is_none());
+        // Even a malformed already-carried receipt must be revalidated by
+        // both the capacity caption and the category readout.
+        let sample = VolumeStorageUsage { capacity: Some(VolumeCapacity { total, available }), categories: None };
+        assert!(accounted_capacity_caption(sample).is_none());
+        assert_eq!(VolumeUsage::from_accounting(sample, 0).categories(&[], true), [None; 6]);
+    }
+    let sample = VolumeStorageUsage { capacity: VolumeCapacity::measured(100, 0), categories: None };
+    assert!(accounted_capacity_caption(sample).is_some());
+    assert_eq!(VolumeUsage::from_accounting(sample, 0).categories(&[], true),
+        [None, None, None, None, None, Some(0)]);
+}
+
+#[cfg(test)]
+#[test]
 fn w52_full_volume_and_measured_zero_other_remain_known() {
     let sample = VolumeStorageUsage {
-        capacity: local::odin_storage::VolumeCapacity::measured(100, 0),
+        capacity: local::storage_breakdown::VolumeCapacity::measured(100, 0),
         categories: Some(local::storage_breakdown::VolumeCategoryTotals {
             games: 70, dlc: Some(10), music: 10, shaders: 5, compatdata: 8, workshop: 7,
         }),
@@ -1108,7 +1126,7 @@ fn w52_full_volume_and_measured_zero_other_remain_known() {
 #[test]
 fn w52_details_do_not_double_count_dlc_or_independent_media_rows() {
     let sample = VolumeStorageUsage {
-        capacity: local::odin_storage::VolumeCapacity::measured(130, 20),
+        capacity: local::storage_breakdown::VolumeCapacity::measured(130, 20),
         categories: Some(local::storage_breakdown::VolumeCategoryTotals {
             games: 70, dlc: Some(10), music: 10, shaders: 5, compatdata: 8, workshop: 7,
         }),
@@ -1219,7 +1237,7 @@ pub(super) fn volume_capacity_caption(entry: &StorageEntry) -> Option<String> {
 
 pub(super) fn accounted_capacity_caption(usage: VolumeStorageUsage) -> Option<String> {
     let sample = usage.capacity?;
-    let sample = local::odin_storage::VolumeCapacity::measured(sample.total, sample.available)?;
+    let sample = local::storage_breakdown::VolumeCapacity::measured(sample.total, sample.available)?;
     Some(capacity_caption(sample.available, Some(sample.total)))
 }
 
@@ -1896,7 +1914,7 @@ fn append_observed_rows_phase(
     let (view, usage) = volume_detail(entry, account, |_| String::new());
     let values = usage.categories(media, true);
     let total = match account {
-        Some(volume) => volume.capacity.and_then(|c| local::odin_storage::VolumeCapacity::measured(c.total, c.available))
+        Some(volume) => volume.capacity.and_then(|c| local::storage_breakdown::VolumeCapacity::measured(c.total, c.available))
             .map(|c| c.total),
         None => observed_capacity(entry).and_then(|(_, total)| total),
     };
