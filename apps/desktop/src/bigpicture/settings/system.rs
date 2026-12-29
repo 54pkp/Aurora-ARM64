@@ -3448,14 +3448,15 @@ fn observe_bt_identities(ctx: &egui::Context, scope: RadioSettingsVisit, visit: 
     let key = Id::unique(("bp-bt-identity-roster", ctx.viewport_id()));
     ctx.data_mut(|data| {
         let Some(visit) = visit else { data.remove::<BtIdentityRoster>(key); return Vec::new(); };
-        let mut roster = data.remove_temp::<BtIdentityRoster>(key)
-            .filter(|old| old.scope == scope && old.visit == visit)
-            .unwrap_or_else(|| BtIdentityRoster::new(scope, visit));
+        // Edit the exact temporary roster in this one data lock. A Default
+        // placeholder would have no proven scope or visit.
+        let roster = data.get_temp_mut_or_insert_with(key, || BtIdentityRoster::new(scope, visit));
+        if roster.scope != scope || roster.visit != visit {
+            *roster = BtIdentityRoster::new(scope, visit);
+        }
         // A refresh in flight cannot display or authorize a prior sample.
         // Keep numbering until a real new sample reports which objects survived.
-        let identities = at.map_or_else(Vec::new, |sample| roster.reconcile(snap, sample));
-        data.insert_temp(key, roster);
-        identities
+        at.map_or_else(Vec::new, |sample| roster.reconcile(snap, sample))
     })
 }
 
@@ -3577,6 +3578,62 @@ mod w34_bt_row_ticket_tests {
         assert_eq!(observe_bt_identities(&ctx, scope, Some(9), &fresh, Some(at)).len(), 2);
         assert!(observe_bt_identities(&ctx, scope, None, &fresh, Some(at)).is_empty());
         assert_eq!(observe_bt_identities(&ctx, scope, Some(10), &fresh, Some(at)).len(), 2);
+    }
+
+    #[test]
+    fn w52_bt_identity_context_keeps_same_visit_and_retires_in_place() {
+        let ctx = egui::Context::default();
+        let key = Id::unique(("bp-bt-identity-roster", ctx.viewport_id()));
+        let at = Instant::now();
+        let scope = RadioSettingsVisit { page_epoch: 3, viewport: egui::ViewportId::ROOT,
+            owner: Some(5), login_epoch: 2, online: true };
+        let fresh = w52_focus_snapshot(at, false, false);
+        let mac = &fresh.devices[0].mac;
+        let sibling = &fresh.devices[1].mac;
+        let ordinal = |rows: &[BtIdentityPresentation], mac: &str| {
+            rows.iter().find(|row| row.ticket.target.mac == mac).unwrap().ordinal
+        };
+        let initial = observe_bt_identities(&ctx, scope, Some(9), &fresh, Some(at));
+        let first = ordinal(&initial, mac);
+        let second = ordinal(&initial, sibling);
+        assert_ne!(first, second);
+        assert!(observe_bt_identities(&ctx, scope, Some(9), &fresh, None).is_empty());
+        let before = ctx.data(|data| data.get_temp::<BtIdentityRoster>(key)).unwrap();
+        assert_eq!(ordinal(&before.visible, mac), first);
+
+        let later = at + Duration::from_millis(1);
+        let mut remaining = w52_focus_snapshot(later, false, false);
+        remaining.devices.retain(|d| d.mac == *sibling);
+        remaining.witnesses.retain(|w| w.mac == *sibling);
+        let rows = observe_bt_identities(&ctx, scope, Some(9), &remaining, Some(later));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(ordinal(&rows, sibling), second);
+        let returned_at = later + Duration::from_millis(1);
+        let returned = w52_focus_snapshot(returned_at, false, false);
+        let rows = observe_bt_identities(&ctx, scope, Some(9), &returned, Some(returned_at));
+        assert!(ordinal(&rows, mac) > first.max(second));
+        assert_eq!(ordinal(&rows, sibling), second);
+
+        // Same visible names and visit number are not scope authority.
+        let other = RadioSettingsVisit { owner: Some(6), ..scope };
+        assert!(observe_bt_identities(&ctx, other, Some(9), &returned, None).is_empty());
+        let reset = ctx.data(|data| data.get_temp::<BtIdentityRoster>(key)).unwrap();
+        assert_eq!(reset.scope, other);
+        assert!(reset.visible.is_empty());
+        assert_eq!(reset.next, 1);
+
+        assert!(observe_bt_identities(&ctx, other, None, &returned, Some(returned_at)).is_empty());
+        assert!(ctx.data(|data| data.get_temp::<BtIdentityRoster>(key)).is_none());
+        let rows = observe_bt_identities(&ctx, other, Some(10), &returned, Some(returned_at));
+        assert_eq!(ordinal(&rows, mac), first);
+        assert_eq!(ordinal(&rows, sibling), second);
+        let next_visit = ctx.data(|data| data.get_temp::<BtIdentityRoster>(key)).unwrap();
+        assert_eq!(next_visit.visit, 10);
+        assert!(observe_bt_identities(&ctx, other, Some(11), &returned, None).is_empty());
+        let next_visit = ctx.data(|data| data.get_temp::<BtIdentityRoster>(key)).unwrap();
+        assert_eq!(next_visit.visit, 11);
+        assert_eq!(next_visit.next, 1);
+        assert!(next_visit.visible.is_empty());
     }
 
     #[test]
