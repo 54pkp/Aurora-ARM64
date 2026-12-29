@@ -4839,10 +4839,16 @@ use crate::app::SteamApp;
 
 #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
 fn draw(ctx: &egui::Context, app: &mut SteamApp, bp: &mut BigPicture, dir: Option<Dir>, now: &mut f64) {
+    let _ = draw_visible_focus(ctx, app, bp, dir, now);
+}
+
+#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+fn draw_visible_focus(ctx: &egui::Context, app: &mut SteamApp, bp: &mut BigPicture, dir: Option<Dir>, now: &mut f64) -> Option<Id> {
     *now += 1.0 / 60.0;
     let view = Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 720.0));
     let mut actions = Vec::new();
     let mut dir = dir; // egui may request a second layout pass for the same input
+    let mut visible_focus = None;
     // Feed a fresh fixed snapshot each frame: rendering must not spawn hardware probes.
     bp.settings.hw_probe = Some((Instant::now(), HardwareProbeSnapshot::default()));
     let raw = egui::RawInput { screen_rect: Some(view), time: Some(*now), focused: true, ..Default::default() };
@@ -4855,9 +4861,11 @@ fn draw(ctx: &egui::Context, app: &mut SteamApp, bp: &mut BigPicture, dir: Optio
         page(bp, ui, &mut frame);
         let preferred = bp.preferred.expect("the real Settings rail supplies its selection");
         bp.focus.end(&[preferred], super::super::top_search_id());
+        visible_focus = bp.focus.reader_visible_focus(ctx);
     });
     frame_output.textures_delta.clear();
     assert!(actions.is_empty(), "controller navigation may not activate a System action");
+    visible_focus
 }
 
 #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
@@ -4918,10 +4926,30 @@ fn reach_steam_system_version(ctx: &egui::Context, app: &mut SteamApp, bp: &mut 
     let count = ids.len();
     let mut down = 0;
     while down < count && bp.focus.current != Some(version) {
+        let source = bp.focus.current.expect("a registered System row");
+        let old_index = bp.settings.root_row_ids.iter().position(|&id| id == source)
+            .expect("the current row must belong to the System column");
         draw(ctx, app, bp, Some(Dir::Down), now);
         down += 1;
+        let ids = &bp.settings.root_row_ids;
+        let expected_index = ids.iter().position(|&id| id == source)
+            .map(|index| (index + 1).min(ids.len() - 1))
+            .unwrap_or_else(|| old_index.min(ids.len().checked_sub(1).expect("real System rows")));
+        let expected = ids[expected_index];
+        assert_eq!(bp.focus.current, Some(expected), "Down {down} must traverse the actual System column from {source:?}");
+        assert!(bp.focus.exists(expected), "the next row must register even when initially offscreen");
     }
     assert!(down > 0 && bp.focus.current == Some(version), "D-pad must reach the rendered build row");
+    // Let the actual scroller paint its newly revealed row. No direct focus or
+    // scroll assignment: the registered clipped hit must now be fully visible.
+    assert_eq!(draw_visible_focus(ctx, app, bp, None, now), Some(version), "the reached build row must be visible");
+    let version_index = bp.settings.root_row_ids.iter().position(|&id| id == version).unwrap();
+    let previous = bp.settings.root_row_ids[version_index.checked_sub(1).unwrap()];
+    draw(ctx, app, bp, Some(Dir::Up), now);
+    assert_eq!(bp.focus.current, Some(previous), "Up must cross the same actual group boundary");
+    draw(ctx, app, bp, Some(Dir::Down), now);
+    assert_eq!(bp.focus.current, Some(version), "return Down must reach the same build row");
+    assert_eq!(draw_visible_focus(ctx, app, bp, None, now), Some(version));
     assert_system_readouts(ctx, app, bp, *now);
     version
 }

@@ -1292,6 +1292,47 @@ fn steam_persisted_timezone_row(pref: SteamClockPreference, available: bool) -> 
             }))
 }
 
+// System's actual registered rows are one semantic vertical column. Group
+// headings are visual only; their larger gaps must not send Down/Up to the rail.
+pub(super) fn system_vertical_row(
+    rows: &[Id], source: Id, dir: Dir, retired_index: Option<usize>,
+) -> Option<Id> {
+    if !matches!(dir, Dir::Up | Dir::Down) { return None; }
+    let unique = |id: Id| rows.iter().filter(|&&row| row == id).count() == 1;
+    let index = if let Some(index) = rows.iter().position(|&row| row == source) {
+        if !unique(source) { return None; }
+        match dir {
+            Dir::Up => index.saturating_sub(1),
+            Dir::Down => (index + 1).min(rows.len() - 1),
+            _ => unreachable!(),
+        }
+    } else {
+        // The old row vanished between passes. Restore its ordered position,
+        // not a second directional step or a nonexistent action target.
+        retired_index?.min(rows.len().checked_sub(1)?)
+    };
+    rows.get(index).copied().filter(|&id| unique(id))
+}
+
+#[test]
+fn w50_system_vertical_rows_follow_current_registered_order() {
+    let [a, b, c, d] = ["a", "b", "c", "d"].map(Id::new);
+    assert_eq!(system_vertical_row(&[a,b,c,d], a, Dir::Down, None), Some(b));
+    assert_eq!(system_vertical_row(&[a,b,c,d], b, Dir::Down, None), Some(c));
+    assert_eq!(system_vertical_row(&[a,b,c,d], c, Dir::Up, None), Some(b));
+    assert_eq!(system_vertical_row(&[a,b,c,d], a, Dir::Up, None), Some(a));
+    assert_eq!(system_vertical_row(&[a,b,c,d], d, Dir::Down, None), Some(d));
+    assert_eq!(system_vertical_row(&[a,b,c,d], c, Dir::Left, None), None);
+    assert_eq!(system_vertical_row(&[a,b,c,d], c, Dir::Right, None), None);
+    assert_eq!(system_vertical_row(&[a,c,b,d], a, Dir::Down, Some(0)), Some(c));
+    assert_eq!(system_vertical_row(&[a,c,d], b, Dir::Down, Some(1)), Some(c));
+    assert_eq!(system_vertical_row(&[a,c], d, Dir::Down, Some(3)), Some(c));
+    assert_eq!(system_vertical_row(&[a,c], b, Dir::Down, None), None);
+    assert_eq!(system_vertical_row(&[], b, Dir::Down, Some(1)), None);
+    assert_eq!(system_vertical_row(&[a,b,b,c], a, Dir::Down, None), None);
+    assert_eq!(system_vertical_row(&[a,b,b,c], b, Dir::Down, Some(1)), None);
+}
+
 // and observed device facts. Package/build diagnostics remain available in the other skin.
 fn steam_system_controls(
     pref: SteamClockPreference, clock_available: bool, hw: Option<&HardwareProbeSnapshot>, updates: update_channels::UpdateRows,

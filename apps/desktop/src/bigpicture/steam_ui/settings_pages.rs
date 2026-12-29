@@ -5419,6 +5419,18 @@ mod columns {
             let column_move = SettingsPageLayout::settings_column_move(dir, was, is_nav(was), &bp.settings.root_row_ids,
                 storage_tab_has_left || was.is_some_and(|id| bp.settings.choice_can_step_left.contains(&id)), root_owns_input);
 
+            // Only the active System launcher root owns a single ordered
+            // column across its visual headings. Start with the last actual
+            // rendered list; recheck against this pass below before reveal.
+            let system_vertical = if root_owns_input && steam_launcher && section == SYSTEM
+                && bp.settings.root_rendered {
+                source.zip(dir).and_then(|(id, direction)| {
+                    let index = bp.settings.root_row_ids.iter().position(|row| *row == id)?;
+                    let target = system::system_vertical_row(&bp.settings.root_row_ids, id, direction, None)?;
+                    Some((id, direction, index, target))
+                })
+            } else { None };
+
             // Intercept Left/Right on Choice rows so D-pad adjusts values directly instead of leaving rows.
             bp.settings.pending_step = None;
             let mut handled_choice_dir = false;
@@ -5437,7 +5449,12 @@ mod columns {
                 }
             }
 
-            if column_move == SettingsColumnMove::ReturnToRail {
+            if let Some((_, _, _, target)) = system_vertical {
+                // Direction wins over a mixed stale confirmation. A heading
+                // cannot acquire focus or dispatch an update action.
+                bp.focus.take_press();
+                if bp.focus.current != Some(target) { bp.focus.redirect_direction(target); }
+            } else if column_move == SettingsColumnMove::ReturnToRail {
                 focus_current_section_rail(bp);
             } else if column_move == SettingsColumnMove::EnterRows {
                 // Keep the actual source category selected until the current body has
@@ -5817,6 +5834,30 @@ mod columns {
                 bp.settings.root_rendered = true;
                 bp.settings.root_row_ids.extend(rendered_rows.iter().map(|(id, _, _)| *id));
             }
+            if let Some((source, direction, index, _)) = system_vertical {
+                let target = system::system_vertical_row(
+                    &bp.settings.root_row_ids, source, direction, Some(index),
+                );
+                if let Some((idx, bounds)) = target.and_then(|target| rendered_rows.iter()
+                    .copied().enumerate().find(|(_, (id, _, _))| *id == target && bp.focus.exists(target)))
+                {
+                    if bp.focus.current != Some(bounds.0) {
+                        bp.focus.redirect_direction(bounds.0);
+                        ctx.request_repaint();
+                    }
+                    bp.settings.last_focus = Some(bounds.0);
+                    bp.settings.last_row_index = Some(idx);
+                    bp.settings.rows_paused = None;
+                    reveal = Some(bounds);
+                } else {
+                    // Empty/ambiguous current projection: the real rail is
+                    // safer than a stale/unknown row from the preceding pass.
+                    focus_current_section_rail(bp);
+                    bp.settings.last_focus = bp.focus.current;
+                    bp.settings.last_row_index = None;
+                    reveal = None;
+                }
+            }
             let view = if display_pane { area.height() } else { area.height() - 8.0 * s };
             // Keep gamepad focus inside the right pane if a conditional or theme-option row vanished.
             if column_move == SettingsColumnMove::Stay && from_row
@@ -5937,7 +5978,8 @@ mod columns {
                 sc.pos = sc.target;
             }
             let animating = sc.step(ui);
-            if display_pane && Self::display_needs_final_scroll_paint(painted_scroll_pos, sc.pos, animating) {
+            if (display_pane || (root_owns_input && steam_launcher && section == SYSTEM))
+                && Self::display_needs_final_scroll_paint(painted_scroll_pos, sc.pos, animating) {
                 ui.ctx().request_repaint();
             }
             let ctx = ui.ctx().clone();
