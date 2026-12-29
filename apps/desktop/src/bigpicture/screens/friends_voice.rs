@@ -5027,7 +5027,7 @@ mod tests {
         let requests = VoiceRequests::default();
         assert_eq!(dismissed.origin(), origin);
         assert!(dismissed.current(view, Some(session), 5, 12, &state, &requests, |_| false));
-        let receiving = dismissed.dismissed_at(12);
+        let receiving = dismissed.clone().dismissed_at(12);
         assert!(DismissedReview::retained(12, 12) && DismissedReview::retained(12, 13));
         assert!(!DismissedReview::retained(12, 14));
         assert!(receiving.current(view, Some(session), 5, 13, &state, &requests, |_| false));
@@ -6343,7 +6343,7 @@ mod tests {
             origin: room_row_id(Some(session), 22, 8, Some(ticket)), armed_frame: place.frame - 1,
             seen_frame: place.frame, room_members: RoomMembership::read(&state, ticket) };
         let intent = || pending.accept(place.frame).unwrap();
-        let submit = |state, intent| route_visible(state, place.view, session, intent, |t| t == ticket);
+        let submit = |state: &State, intent: Intent| route_visible(state, place.view, session, intent, |t| t == ticket);
         roster(&mut state, vec![44, 55]);
         assert!(pending.members_current(&state));
         assert!(matches!(submit(&state, intent()), Some(Command::VoiceRoomJoinScoped(t)) if t == ticket));
