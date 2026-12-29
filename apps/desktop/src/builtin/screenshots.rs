@@ -15,6 +15,10 @@ use std::path::{Path, PathBuf};
 use tokio::sync::mpsc;
 use ui::{icons, widgets as w};
 
+// Backend only: the viewer has not yet exposed a Crop action. The service
+// binds to the exact successfully decoded viewer lease, not a bare path.
+pub(crate) mod crop;
+
 const MAX_SHOT_DIM: u32 = 8192;
 const MAX_SHOT_ALLOC: u64 = 64 << 20;
 
@@ -227,6 +231,8 @@ pub struct Screenshots {
     in_flight: HashMap<PathBuf, ShotDecodeLease>,
     viewer: Option<PathBuf>,
     viewer_pending: Option<ShotDecodeLease>,
+    viewer_decoded: Option<ShotDecodeLease>,
+    crop_ticket: u64,
     viewer_tex: Option<(PathBuf, TextureHandle)>,
     viewer_err: Option<String>,
     confirm_delete: Option<ShotDeleteReview>,
@@ -255,6 +261,8 @@ impl Screenshots {
             in_flight: HashMap::new(),
             viewer: None,
             viewer_pending: None,
+            viewer_decoded: None,
+            crop_ticket: 0,
             viewer_tex: None,
             viewer_err: None,
             confirm_delete: None,
@@ -398,6 +406,8 @@ impl Screenshots {
     }
 
     fn close_viewer(&mut self) {
+        self.viewer_decoded = None;
+        self.cancel_crop_copy();
         self.viewer = None;
         self.viewer_tex = None;
         self.viewer_err = None;
@@ -588,7 +598,8 @@ impl Screenshots {
                     match image {
                         Ok(im) => {
                             let h = ctx.load_texture("shot-full", im, TextureOptions::LINEAR);
-                            self.viewer_tex = Some((lease.source.path, h));
+                            self.viewer_tex = Some((lease.source.path.clone(), h));
+                            self.viewer_decoded = Some(lease);
                             self.viewer_err = None;
                         }
                         Err(_) => self.viewer_err = Some(t!("Preview unavailable").to_owned()),
