@@ -4358,6 +4358,77 @@ fn w50_public_shot_requires_same_current_offer_lease_and_actual_hud() {
     assert!(!public_shot_rgb_valid(u32::MAX,u32::MAX,&[]));
 }
 
+// Revocation is immediate on either path. As with route expiry, a native
+// save already has a scoped worker whose terminal result may still be a
+// success. A public save loses its receipt with the proof, even mid-write.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn root_reports_shot_scope_loss(path: shot_route::ActivePath) -> bool {
+    match path {
+        shot_route::ActivePath::Native => false,
+        shot_route::ActivePath::Public { .. } => true,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w52_native_scene_loss_leaves_one_scoped_worker_result() {
+    use screenshot_receipts::{CaptureKey, CaptureWorker};
+    let now = Instant::now();
+    let game = Some((9, now));
+    let key = CaptureKey::for_game(9, 8, game).unwrap();
+    assert!(!root_reports_shot_scope_loss(shot_route::ActivePath::Native));
+
+    // The scene can disappear before a failed save, after a successful
+    // write, or while the worker is still outstanding at its deadline.
+    let allowed = client::ingame::parent_screenshot_allowed();
+    for result in [
+        Some(Err("late failure".to_owned())),
+        Some(Ok(std::path::PathBuf::from("synthetic"))),
+        None,
+    ] {
+        let (mut job, tx) = CaptureWorker::new(key, now);
+        let deadline = job.deadline;
+        let outcome = if let Some(value) = result.as_ref() {
+            tx.send(value.clone()).unwrap();
+            job.poll(now)
+        } else {
+            let expired = job.poll(deadline);
+            assert!(tx.is_closed());
+            expired
+        };
+        assert!(job.poll(deadline).is_none());
+        if !allowed {
+            assert!(outcome.is_none());
+            continue;
+        }
+        if result.is_some() {
+            assert_eq!(outcome, result);
+        } else {
+            assert!(matches!(outcome, Some(Err(_))));
+        }
+    }
+    let relaunched = Some((9, now + Duration::from_secs(1)));
+    for (owner, active, notify) in [(8, game, true), (7, game, false), (8, relaunched, false)] {
+        let current = key.is_current(owner, active);
+        assert_eq!(failed_shot_disposition(current, false, false).1, notify);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w52_public_scene_loss_needs_root_notice_even_during_save() {
+    let proof = shot_route::PublicProof {
+        scope: ManagedRenderScope { owner: 8, app_id: 9, playing_revision: 11,
+            output_generation: 12, peer_pid: 14, peer_start_ticks: 15 },
+        foreground_lease: (16, 17), connection: 18, chain: 19, level: PerfOverlayLevel::FpsOnly,
+    };
+    for saving in [false, true] {
+        assert!(root_reports_shot_scope_loss(shot_route::ActivePath::Public {
+            proof, saving, synced_at: Instant::now(),
+        }));
+    }
+}
+
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn cancel_public_shot(app:&mut SteamApp) {
     if let Some(s)=app.overlay.ingame.as_mut() { s.cancel_public_shot(); }
@@ -4402,7 +4473,7 @@ fn process_screenshot_request(app: &mut SteamApp, ctx: &egui::Context, active_ga
         if ticket.identity != identity || scope.as_ref() != Some(&original) {
             shot_route::finish(ticket);
             cancel_public_shot(app);
-            shot_unavailable(app, ctx);
+            if root_reports_shot_scope_loss(path) { shot_unavailable(app, ctx); }
             return;
         }
         if let shot_route::ActivePath::Public {proof,saving,..}=path {
