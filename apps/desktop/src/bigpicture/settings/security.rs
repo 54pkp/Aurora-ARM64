@@ -21,25 +21,37 @@ struct SettingsOrigin {
     section: usize,
     visit: u64,
     in_game: bool,
+    generation: u64,
 }
 
 impl SettingsOrigin {
     fn capture(bp: &BigPicture) -> Self {
         Self { scope: bp.pin_session_scope, section: bp.settings.section,
-            visit: bp.page_focus_epoch, in_game: bp.in_game() }
+            visit: bp.page_focus_epoch, in_game: bp.in_game(),
+            generation: personal_action_generation() }
     }
 
     fn same_visit(self, bp: &BigPicture, state: &client::State, demo: bool) -> bool {
         let actual = family_pin::PinSessionScope::new(crate::offline_ui::session_owner(state), state.launch_epoch);
-        !demo && self.scope.is_some() && actual == self.scope && self == Self::capture(bp)
+        !demo && self.generation != u64::MAX && self.scope.is_some()
+            && actual == self.scope && self == Self::capture(bp)
     }
 
     fn current(self, bp: &BigPicture, f: &Frame, ctx: &egui::Context) -> bool {
-        bp.active && bp.page() == Page::Settings && !bp.pin_modal_open()
-            && ctx.current_pass_index() == 0 && !ctx.will_discard()
-            && crate::bigpicture::handoff::focused(ctx)
+        personal_settings_front(bp, f, ctx, self.section)
             && self.same_visit(bp, &f.app.state, f.app.demo)
+            && personal_scope(&f.app.state) == self.scope
     }
+}
+
+pub(super) fn personal_settings_front(bp: &BigPicture, f: &Frame, ctx: &egui::Context, section: usize) -> bool {
+    bp.active && bp.page() == Page::Settings && bp.settings.section == section && !f.app.exiting
+        && !f.app.login.cancelling && f.app.login.signing_in.is_none()
+        && bp.menu.is_none() && bp.quick_access.is_none() && !bp.pin_modal_open() && !bp.osk_open()
+        && !bp.cloud_conflict.is_open() && !bp.activate_product.is_open() && !bp.launch_dialog
+        && !bp.guide_chord_sheet && ctx.current_pass_index() == 0 && !ctx.will_discard()
+        && !ctx.input(|input| input.key_pressed(egui::Key::Escape))
+        && crate::bigpicture::handoff::focused(ctx)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -96,7 +108,8 @@ pub(super) fn family_readout_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui
     }
     let origin = SettingsOrigin::capture(bp);
     let account = family_action_session(&f.app.state)
-        .filter(|_| origin.same_visit(bp, &f.app.state, f.app.demo));
+        .filter(|_| origin.same_visit(bp, &f.app.state, f.app.demo)
+            && personal_scope(&f.app.state) == origin.scope);
     if account.is_none() {
         bp.settings.family_readout.revoke();
     }
@@ -142,6 +155,108 @@ pub(super) fn family_readout_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui
             })));
     }
     rows
+}
+
+/// A local presentation receipt, not an authentication or PIN grant.
+/// State intentionally leaves a same-account persona/epoch in memory during
+/// LoggedIn -> LaunchEpoch. Hide those fields until the admitted new scope,
+/// and require a new owner-specific persona / wallet event for its values.
+#[derive(Default)]
+struct PersonalPresentation {
+    floor: u64,
+    scope: Option<family_pin::PinSessionScope>,
+    persona: bool,
+    wallet: bool,
+    link: Option<client::Link>,
+}
+
+impl PersonalPresentation {
+    fn raw_scope(state: &client::State) -> Option<family_pin::PinSessionScope> {
+        family_pin::PinSessionScope::new(crate::offline_ui::session_owner(state), state.launch_epoch)
+    }
+
+    fn scope_for(&self, state: &client::State) -> Option<family_pin::PinSessionScope> {
+        let scope = Self::raw_scope(state)?;
+        (self.scope == Some(scope)).then_some(scope)
+    }
+
+    fn observe(&mut self, state: &client::State, event: &client::Event) -> bool {
+        use client::Event;
+        if matches!(event, Event::Connecting | Event::LoggedIn { .. } | Event::LoggedOut { .. }
+            | Event::ConnectionError { .. } | Event::LoginFailed(_) | Event::LoginCancelled) {
+            self.floor = self.floor.max(state.launch_epoch);
+            self.scope = None;
+            self.persona = false;
+            self.wallet = false;
+            self.link = Some(state.link);
+            return true;
+        }
+        match event {
+            Event::LaunchEpoch { owner, epoch } => {
+                let expected = family_pin::PinSessionScope::new(Some(*owner), *epoch);
+                if *epoch > self.floor && expected.is_some() && Self::raw_scope(state) == expected {
+                    self.floor = *epoch;
+                    self.scope = expected;
+                    self.persona = false;
+                    self.wallet = false;
+                    self.link = Some(state.link);
+                    return true;
+                }
+            }
+            Event::Link(link) => {
+                if self.link != Some(*link) {
+                    self.wallet = false;
+                    // A confirmed offline owner may keep its current profile
+                    // name, but reconnecting or a fresh online link cannot
+                    // reuse prior presence/readback.
+                    if *link != client::Link::Offline { self.persona = false; }
+                }
+                self.link = Some(*link);
+            }
+            Event::Personas(list) => {
+                if let Some(scope) = self.scope_for(state)
+                    && list.iter().any(|persona| persona.steam_id == scope.owner)
+                {
+                    self.persona = state.me().is_some_and(|persona| persona.steam_id == scope.owner);
+                }
+            }
+            Event::Wallet { balance, currency, .. } => {
+                if self.scope_for(state).is_some() {
+                    self.wallet = state.online() && state.market_currency() == Some(*currency)
+                        && state.wallet == Some((*balance, *currency));
+                }
+            }
+            _ => {}
+        }
+        false
+    }
+}
+
+thread_local! {
+    static PERSONAL_PRESENTATION: std::cell::RefCell<PersonalPresentation> =
+        std::cell::RefCell::new(PersonalPresentation::default());
+}
+
+pub(super) fn personal_scope(state: &client::State) -> Option<family_pin::PinSessionScope> {
+    PERSONAL_PRESENTATION.with(|slot| slot.borrow().scope_for(state))
+}
+
+fn personal_pin_scope_current(scope: Option<family_pin::PinSessionScope>) -> bool {
+    scope.is_some() && PERSONAL_PRESENTATION.with(|slot| slot.borrow().scope == scope)
+}
+
+pub(super) fn personal_persona_current(state: &client::State) -> bool {
+    PERSONAL_PRESENTATION.with(|slot| {
+        let live = slot.borrow();
+        live.scope_for(state).is_some() && live.persona
+    })
+}
+
+pub(super) fn personal_wallet_current(state: &client::State) -> bool {
+    PERSONAL_PRESENTATION.with(|slot| {
+        let live = slot.borrow();
+        live.scope_for(state).is_some() && live.wallet
+    })
 }
 
 thread_local! {
@@ -315,6 +430,16 @@ pub(super) fn family_pin_rows(bp: &mut BigPicture, key_prefix: &str) -> Vec<Row>
         || bp.is_surface_pin_restricted(family_pin::RestrictedSurface::Store);
     let origin = SettingsOrigin::capture(bp);
     let live = bp.active;
+    if live && !personal_pin_scope_current(origin.scope) {
+        // Do not bind a retained owner or expose an old owner cooldown while
+        // the new authenticated session is still loading. The root PIN
+        // controller continues enforcing device and mandatory protection.
+        return vec![
+            Row::Info { label: t!("Family View PIN").into(), value: t!("Unavailable").into() },
+            Row::Info { label: t!("Local PIN settings").into(), value:
+                if restricted { t!("Restricted by Family View PIN") } else { t!("Unavailable") }.into() },
+        ];
+    }
     let pin_ctrl = bp.pin_controller_mut();
     if live { pin_ctrl.bind_session_owner(origin.scope.map(|scope| scope.owner)); }
     pin_ctrl.tick(now_secs);
@@ -527,7 +652,7 @@ mod persistence_tests {
             assert!(policy_toggle_enabled(false, PinLockState::Unlocked, defaults, change));
             let row = policy_row("sec-pin", "fixture", "fixture", "fixture",
                 false, PinLockState::Unlocked, defaults, change,
-                SettingsOrigin { scope: None, section: 0, visit: 0, in_game: false },
+                SettingsOrigin { scope: None, section: 0, visit: 0, in_game: false, generation: 1 },
                 PinWitness { configured: false, state: PinLockState::Unlocked, policy: defaults, mandatory: false });
             assert!(matches!(row, Row::Toggle { on: false, enabled: true, .. }));
         }
@@ -586,6 +711,67 @@ mod persistence_tests {
         assert!(apply_family_change(&mut owner, FamilyChange::Wake, |_| Ok(())).is_none());
     }
     #[test]
+    fn w52_personal_presentation_requires_new_epoch_and_owner_readbacks() {
+        use client::{Event, Link};
+        let mut projection = PersonalPresentation::default();
+        let mut state = client::State::default();
+        let login = |owner| Event::LoggedIn { steam_id: owner, account: "fixture".into() };
+        let persona = |owner, name: &str| Event::Personas(vec![model::Persona {
+            steam_id: owner, name: name.to_owned(), ..Default::default()
+        }]);
+        let send = |state: &mut client::State, projection: &mut PersonalPresentation, event: Event| {
+            state.apply(&event);
+            projection.observe(state, &event)
+        };
+        assert!(send(&mut state, &mut projection, login(7)));
+        assert!(projection.scope_for(&state).is_none());
+        assert!(send(&mut state, &mut projection, Event::LaunchEpoch { owner: 7, epoch: 4 }));
+        assert_eq!(projection.scope_for(&state).unwrap().owner, 7);
+        assert!(!projection.persona && !projection.wallet);
+        send(&mut state, &mut projection, Event::Link(Link::Online));
+        send(&mut state, &mut projection, persona(7, "caller fixture"));
+        send(&mut state, &mut projection, Event::Wallet { balance: 12, currency: 23, pending: 0 });
+        assert!(projection.persona && projection.wallet);
+        // State's same-owner relogin deliberately retains the old epoch and
+        // persona allocation; a new presentation must not borrow either.
+        assert!(send(&mut state, &mut projection, login(7)));
+        assert_eq!(state.launch_epoch, 4);
+        assert!(state.me().is_some());
+        assert!(projection.scope_for(&state).is_none());
+        assert!(!projection.persona && !projection.wallet);
+        send(&mut state, &mut projection, persona(7, "uncorrelated old fixture"));
+        assert!(!projection.persona);
+        assert!(!send(&mut state, &mut projection, Event::LaunchEpoch { owner: 7, epoch: 4 }));
+        assert!(projection.scope_for(&state).is_none());
+        assert!(send(&mut state, &mut projection, Event::LaunchEpoch { owner: 7, epoch: 5 }));
+        assert!(!projection.persona && !projection.wallet);
+        send(&mut state, &mut projection, persona(8, "another fixture"));
+        assert!(!projection.persona);
+        send(&mut state, &mut projection, persona(7, "fresh fixture"));
+        assert!(projection.persona);
+        send(&mut state, &mut projection, Event::Link(Link::Reconnecting { attempt: 1, retry_in: 1 }));
+        assert!(!projection.persona && !projection.wallet);
+        assert!(projection.scope_for(&state).is_some(), "known same owner connection status remains");
+        send(&mut state, &mut projection, Event::Link(Link::Online));
+        assert!(!projection.persona && !projection.wallet);
+        send(&mut state, &mut projection, persona(7, "current offline fixture"));
+        send(&mut state, &mut projection, Event::Link(Link::Offline));
+        assert!(projection.persona && !projection.wallet, "confirmed same owner profile remains offline");
+        send(&mut state, &mut projection, login(8));
+        assert!(projection.scope_for(&state).is_none());
+        send(&mut state, &mut projection, Event::LaunchEpoch { owner: 8, epoch: 6 });
+        assert_eq!(projection.scope_for(&state).unwrap().owner, 8);
+        send(&mut state, &mut projection, persona(7, "retired fixture"));
+        assert!(!projection.persona);
+        send(&mut state, &mut projection, persona(8, "current fixture"));
+        assert!(projection.persona);
+        assert!(!send(&mut state, &mut projection, Event::LaunchEpoch { owner: 8, epoch: 6 }));
+        assert!(projection.persona, "duplicate epoch is not a new presentation");
+        send(&mut state, &mut projection, Event::LoggedOut { reason: String::new() });
+        assert!(projection.scope_for(&state).is_none() && !projection.persona && !projection.wallet);
+    }
+
+    #[test]
     fn w39_security_origin_rejects_same_account_relogin_other_owner_and_new_visit() {
         let mut bp = BigPicture::default();
         let mut state = client::State::default();
@@ -599,6 +785,10 @@ mod persistence_tests {
         let origin = SettingsOrigin::capture(&bp);
         assert!(origin.same_visit(&bp, &state, false));
         assert!(!origin.same_visit(&bp, &state, true));
+        retire_family_actions(&client::Event::Link(client::Link::Reconnecting { attempt: 1, retry_in: 1 }));
+        assert!(!origin.same_visit(&bp, &state, false), "same owner and visit cannot revive an old link action");
+        let origin = SettingsOrigin::capture(&bp);
+        assert!(origin.same_visit(&bp, &state, false));
         state.launch_epoch = 5;
         assert!(!origin.same_visit(&bp, &state, false));
         bp.pin_session_scope = family_pin::PinSessionScope::new(Some(7), 5);
@@ -672,10 +862,32 @@ mod persistence_tests {
         let rows = family_pin_rows(&mut bp, "sec-pin");
         assert!(rows.iter().all(|r| matches!(r, Row::Info { .. })));
         assert!(rows.iter().any(|r| matches!(r, Row::Info { value, .. } if value == t!("Unavailable"))));
+        let mut state = client::State::default();
+        let login = client::Event::LoggedIn { steam_id: 7, account: "fixture".into() };
+        let epoch = client::Event::LaunchEpoch { owner: 7, epoch: 2 };
+        PERSONAL_PRESENTATION.with(|slot| {
+            let mut projection = slot.borrow_mut();
+            *projection = PersonalPresentation::default();
+            state.apply(&login);
+            projection.observe(&state, &login);
+            state.apply(&epoch);
+            projection.observe(&state, &epoch);
+        });
         bp.pin_session_scope = family_pin::PinSessionScope::new(Some(7), 2);
         let rows = family_pin_rows(&mut bp, "sec-pin");
         assert!(rows.iter().any(|r| matches!(r, Row::Button { key, .. } if key == "sec-pin-unlock")));
         assert!(!rows.iter().any(|r| matches!(r, Row::Button { key, .. } if key == "sec-pin-remove")));
+        // Same-account relogin can leave bp.pin_session_scope unchanged
+        // until the new epoch; the old local status/actions must disappear.
+        PERSONAL_PRESENTATION.with(|slot| {
+            state.apply(&login);
+            slot.borrow_mut().observe(&state, &login);
+        });
+        let rows = family_pin_rows(&mut bp, "sec-pin");
+        assert!(rows.iter().all(|r| matches!(r, Row::Info { .. })));
+        assert!(rows.iter().any(|r| matches!(r, Row::Info { label, value }
+            if label == t!("Family View PIN") && value == t!("Unavailable"))));
+        PERSONAL_PRESENTATION.with(|slot| *slot.borrow_mut() = PersonalPresentation::default());
     }
 
 }
@@ -802,13 +1014,14 @@ pub(super) fn retire_personal_focus_on_render(bp: &mut BigPicture) {
 
 fn retire_personal_review(state: &mut SettingsState, live: &client::State, event: &client::Event) {
     use client::Event;
-    let identity_transition=matches!(event, Event::Connecting | Event::LoggedIn { .. }
-        | Event::LoggedOut { .. } | Event::ConnectionError { .. }
-        | Event::LoginFailed(_) | Event::LoginCancelled)
-        || matches!(event,Event::LaunchEpoch{owner,epoch} if live.steam_id==*owner && live.launch_epoch==*epoch);
+    let identity_transition = PERSONAL_PRESENTATION.with(|slot| slot.borrow_mut().observe(live, event));
     if identity_transition || matches!(event,Event::Link(_)) {
         state.confirm_until=0.0;
         state.signout_guard=None;
+        if matches!(state.section, ACCOUNT) {
+            crate::bigpicture::quick_access::steam_offline_switch::cancel_surface(
+                crate::bigpicture::quick_access::steam_offline_switch::Surface::Account);
+        }
     }
     if identity_transition && matches!(state.section,ACCOUNT|SECURITY|FAMILY_READOUT) {
         state.last_focus=None;
