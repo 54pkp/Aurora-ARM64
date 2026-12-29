@@ -4870,11 +4870,11 @@ mod tests {
         );
         assert_eq!(hints.iter().map(|(press, _)| *press).collect::<Vec<_>>(),
             [Press::Guide, Press::Start, Press::A, Press::B]);
-        for (family, odin, home, expected_arrow) in [
-            (GlyphFamily::Xbox, Some(PageChrome::Home), true, true),
-            (GlyphFamily::Xbox, None, true, false),
-            (GlyphFamily::Keyboard, Some(PageChrome::Home), true, false),
-            (GlyphFamily::Nintendo, Some(PageChrome::Home), true, false),
+        for (family, odin, home, expected_glyph) in [
+            (GlyphFamily::Xbox, Some(PageChrome::Home), true, SteamGlyph::XboxStart),
+            (GlyphFamily::Xbox, None, true, SteamGlyph::Menu),
+            (GlyphFamily::Keyboard, Some(PageChrome::Home), true, SteamGlyph::KeyCap("M")),
+            (GlyphFamily::Nintendo, Some(PageChrome::Home), true, SteamGlyph::Menu),
         ] {
             let prompts = hints.iter().enumerate().map(|(i, (press, label))| FooterPrompt {
                 glyph: SteamGlyph::from_press(*press, family), label, align_left: *press == Press::Guide,
@@ -4890,12 +4890,60 @@ mod tests {
             out.textures_delta.clear();
             assert_eq!(hit_rects.iter().map(|(i, _)| *i).collect::<Vec<_>>(), [0, 1, 2, 3]);
             assert!(hit_rects.iter().all(|(_, r)| r.is_positive() && bar.contains_rect(*r)));
+            assert!(hit_rects.windows(2).all(|pair| pair[0].1.right() < pair[1].1.left()),
+                "Guide, Options, Select and Back have distinct ordered hit targets");
             let options = hit_rects[1].1;
             let shapes = collect_shapes(&out.shapes);
-            assert_eq!(shapes.iter().any(|s| matches!(s, egui::Shape::Path(path)
+            assert_eq!(footer_glyph(prompts[1].glyph, family, odin, home), expected_glyph);
+            // A filled Play triangle inside the Options target is wrong on
+            // every route, especially the compact Xbox Home Menu badge.
+            assert!(!shapes.iter().any(|s| matches!(s, egui::Shape::Path(path)
                 if path.closed && path.points.len() == 3
-                    && path.fill == SpPalette::FOCUS_INK
-                    && path.points.iter().all(|pt| options.contains(*pt)))), expected_arrow);
+                    && path.fill != Color32::TRANSPARENT
+                    && path.points.iter().all(|pt| options.contains(*pt)))),
+                "{family:?} {odin:?}: Options must never paint Play");
+
+            let bars: Vec<_> = shapes.iter().filter_map(|shape| match shape {
+                egui::Shape::Rect(r) if r.fill == SpPalette::FOCUS_INK
+                    && r.rect.is_positive() && options.contains_rect(r.rect) => Some(r.rect),
+                _ => None,
+            }).collect();
+            if family == GlyphFamily::Keyboard {
+                assert!(bars.is_empty(), "keyboard Options stays a keycap");
+                assert!(shapes.iter().any(|shape| matches!(shape, egui::Shape::Text(t)
+                    if t.galley.job.text == "M" && options.contains_rect(shape.visual_bounding_rect()))));
+                continue;
+            }
+
+            // Real painted Menu art: one white plate and exactly three dark,
+            // horizontal, separated bars wholly within both the plate and
+            // the Options hit. The compact Xbox Home plate is distinct from
+            // the normal-height Menu on ordinary Xbox/Nintendo routes.
+            let plates: Vec<_> = shapes.iter().filter_map(|shape| match shape {
+                egui::Shape::Rect(r) if r.fill == SpPalette::HIGH_EMPHASIS
+                    && r.rect.is_positive() && options.contains_rect(r.rect) => Some(r.rect),
+                _ => None,
+            }).collect();
+            assert_eq!(plates.len(), 1, "{family:?} {odin:?}: one Options plate");
+            let plate = plates[0];
+            let compact = expected_glyph == SteamGlyph::XboxStart;
+            let glyph_height = plate.width() / if compact { 1.15 } else { 1.35 };
+            let expected_height = if compact { glyph_height * 0.52 } else { glyph_height };
+            assert!((plate.height() - expected_height).abs() < 0.05,
+                "{family:?} {odin:?}: expected compact={compact}, plate={plate:?}");
+            assert_eq!(bars.len(), 3, "{family:?} {odin:?}: three Menu bars");
+            let w = (plate.width() * 0.52).min(plate.height() * 0.75);
+            let h = plate.height() * 0.095;
+            let spacing = plate.height() * 0.21;
+            assert!(bars.windows(2).all(|pair| pair[0].bottom() < pair[1].top()),
+                "Menu strokes must be separate, not a filled block");
+            for (i, rect) in bars.iter().enumerate() {
+                let cy = plate.center().y + (i as f32 - 1.0) * spacing;
+                assert!(plate.contains_rect(*rect) && rect.width() > rect.height());
+                assert!((rect.width() - w).abs() < 0.05 && (rect.height() - h).abs() < 0.05);
+                assert!((rect.center().x - plate.center().x).abs() < 0.05
+                    && (rect.center().y - cy).abs() < 0.05);
+            }
         }
     }
 
