@@ -467,6 +467,73 @@ fn install_title_for_width(
     best
 }
 
+// Steam's action row reserves at most 42% for the single-line status.
+/// Preserve the original compact shape when that fits; otherwise give the
+/// actual status its own measured lines in the same (single) selectable row.
+fn install_status_stack(p: &egui::Painter, width: f32, s: f32, status: &str)
+    -> Option<std::sync::Arc<egui::Galley>> {
+    use super::super::steam_ui::modals::zoo;
+    let padding = 2.0 * zoo::CONTEXT_MENU_PAD_CSS * s;
+    let font = w::font(15.0 * s);
+    if paint::text_width(p, status, font.clone()) <= ((width - padding) * 0.42).max(1.0) {
+        return None;
+    }
+    let body = (width - padding - 28.0 * s).max(1.0);
+    let mut job = egui::text::LayoutJob::simple(status.to_owned(), font,
+        egui::Color32::PLACEHOLDER, body);
+    job.wrap.break_anywhere = true;
+    Some(p.layout_job(job))
+}
+
+fn install_status_row_height(minimum: f32, s: f32, stack: Option<&egui::Galley>) -> f32 {
+    stack.map_or(minimum, |status| minimum.max(36.0 * s + status.size().y))
+}
+
+// With a very short internal list viewport an oversized visual row can
+// never become fully visible, so its real A/press gate could never open.
+// Keep the compact hit target and its full reason as a noninteractive
+// scrollable continuation. The fixed action footer still owns its own area.
+fn install_stack_in_row(height: f32, budget: f32, outer_scroll: bool) -> bool {
+    outer_scroll || height <= budget
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_install_stack(ui: &Ui, bp: &mut BigPicture, key: Id, row: Rect, clip: Rect,
+    icon: &str, title: &str, status: &str, selected: bool, s: f32,
+    galley: std::sync::Arc<egui::Galley>) -> super::super::focus::Hit {
+    use super::super::steam_skin::SpPalette;
+    use super::super::steam_ui::modals::zoo;
+    let hit = zoo::zoo_action_row(ui, &mut bp.focus, key, row, clip, Some(icon),
+        "", "", selected, false, s);
+    let p = ui.painter().with_clip_rect(clip.intersect(row));
+    let x = row.left() + (zoo::CONTEXT_MENU_PAD_CSS + 28.0) * s;
+    let width = (row.right() - x - zoo::CONTEXT_MENU_PAD_CSS * s).max(1.0);
+    let title_font = w::font_medium(16.0 * s);
+    let title = install_title_for_width(&p, title, title_font.clone(), width);
+    let ink = if hit.focused { SpPalette::FOCUS_INK } else { SpPalette::FIELD_LABEL };
+    let sub = if hit.focused { SpPalette::FOCUS_INK }
+        else if selected { SpPalette::BLUE_8 } else { zoo::CONTEXT_MENU_IDLE_INK };
+    let top = row.center().y - (24.0 * s + galley.size().y) * 0.5;
+    paint::line(&p, pos2(x, top + 10.0 * s), Align2::LEFT_CENTER,
+        &title, title_font, ink, width);
+    paint::line_galley(&p, pos2(x, top + 24.0 * s), Align2::LEFT_TOP,
+        status, galley, sub);
+    hit
+}
+
+fn install_display_status(incomplete: bool, probe: &Probe, estimated: u64,
+    chosen: bool, approved: bool) -> (bool, String, bool) {
+    let (usable, status) = preflight_target_status(incomplete, probe, estimated);
+    let status = if chosen && matches!(probe, Err(StorageError::Unavailable)) {
+        t!("Read only: the selected drive is missing. Reinsert or remount it, then recheck storage.").to_string()
+    } else { status };
+    let awaiting_reselect = chosen && usable && !approved;
+    let status = if awaiting_reselect {
+        format!("{} · {status}", install_storage::message(StorageError::ConfirmationRequired))
+    } else { status };
+    (usable, status, awaiting_reselect)
+}
+
 fn storage_media_has_scan_identity(
     incomplete: bool,
     probe: &Probe,
@@ -626,7 +693,19 @@ pub(crate) fn locations(
         let list_height = if steam_skin {
             let rows = entries.len().max(1) + (had_choice && listed.is_none()) as usize;
             let recover_h = if recovery_needed { (58.0 * s).max(44.0) + 14.0 * s } else { 0.0 };
-            (rows as f32 * (steam_row_h + steam_row_gap) + recover_h).min(list_budget)
+            let extra: f32 = entries.iter().map(|(path, probe)| {
+                let (_, status, _) = install_display_status(
+                    f.app.local.incomplete_scans.contains(path), probe, estimated_bytes,
+                    path == chosen, picker.marks_selected(chosen, path, probe));
+                let stack = install_status_stack(ui.painter(), width, ms, &status);
+                install_status_row_height(steam_row_h, ms, stack.as_deref()) - steam_row_h
+            }).sum();
+            let missing_extra = if had_choice && listed.is_none() {
+                let stack = install_status_stack(ui.painter(), width, ms,
+                    t!("Read only: the selected drive is missing. Reinsert or remount it, then recheck storage."));
+                install_status_row_height(steam_row_h, ms, stack.as_deref()) - steam_row_h
+            } else { 0.0 };
+            (rows as f32 * (steam_row_h + steam_row_gap) + recover_h + extra + missing_extra).min(list_budget)
         } else {
             0.0
         };
@@ -637,17 +716,9 @@ pub(crate) fn locations(
                 // A release can arrive several frames after a card swap.
                 let key = Id::unique(("bp-install-lib", owner, id, first, path));
                 let incomplete = f.app.local.incomplete_scans.contains(path);
-                let (usable, status) = preflight_target_status(incomplete, probe, estimated_bytes);
-                let status = if path == chosen && matches!(probe, Err(StorageError::Unavailable)) {
-                    t!("Read only: the selected drive is missing. Reinsert or remount it, then recheck storage.").to_string()
-                } else { status };
                 let matches = picker.marks_selected(chosen, path, probe);
-                let awaiting_reselect = path == chosen && usable && !matches;
-                let status = if awaiting_reselect {
-                    format!("{} · {status}", install_storage::message(StorageError::ConfirmationRequired))
-                } else {
-                    status
-                };
+                let (usable, status, awaiting_reselect) = install_display_status(
+                    incomplete, probe, estimated_bytes, path == chosen, matches);
                 let is_chosen = matches || (path == chosen && !usable);
                 // A replacement at the same path must not inherit preferred focus.
                 targets.add(key, usable, is_chosen);
@@ -667,7 +738,12 @@ pub(crate) fn locations(
                 } else {
                     None
                 };
-                let row_h = if steam_skin { steam_row_h } else { (62.0 * s).max(44.0) };
+                let mut stack = if steam_skin { install_status_stack(ui.painter(), row_width, ms, &status) } else { None };
+                let spill = if steam_skin && !install_stack_in_row(
+                    install_status_row_height(steam_row_h, ms, stack.as_deref()), list_budget, outer_scroll) {
+                    stack.take()
+                } else { None };
+                let row_h = if steam_skin { install_status_row_height(steam_row_h, ms, stack.as_deref()) } else { (62.0 * s).max(44.0) };
                 let row_gap = if steam_skin { steam_row_gap } else { (14.0 * s).max(8.0) };
                 let row_rect = Rect::from_min_size(pos2(left, *y), vec2(row_width, row_h));
                 let visible = !steam_skin || install_row_fully_visible(row_rect, clip);
@@ -675,6 +751,10 @@ pub(crate) fn locations(
                     // Keep controller navigation through offscreen rows without
                     // shaping long labels until those rows actually scroll in.
                     bp.focus.item(ui, key, row_rect, clip, Place::Page)
+                } else if let Some(galley) = stack {
+                    paint_install_stack(ui, bp, key, row_rect, clip,
+                        if selected { icons::CHECK } else { icons::DRIVES }, &title, &status,
+                        selected, ms, galley)
                 } else if steam_skin {
                     use super::super::steam_ui::modals::zoo;
                     let padding = 2.0 * zoo::CONTEXT_MENU_PAD_CSS * ms;
@@ -727,6 +807,15 @@ pub(crate) fn locations(
                     changed = true;
                 }
                 *y += row_h + row_gap;
+                if let Some(galley) = spill {
+                    use super::super::steam_skin::SpPalette;
+                    use super::super::steam_ui::modals::zoo;
+                    let x = left + (zoo::CONTEXT_MENU_PAD_CSS + 28.0) * ms;
+                    let p = ui.painter().with_clip_rect(clip);
+                    let ink = if usable { SpPalette::GREYNEUTRAL_12 } else { SpPalette::AMBER };
+                    *y = paint::line_galley(&p, pos2(x, *y), Align2::LEFT_TOP,
+                        &status, galley, ink).bottom() + row_gap;
+                }
             }
             if entries.is_empty() {
                 if steam_skin {
@@ -740,13 +829,20 @@ pub(crate) fn locations(
             if had_choice && listed.is_none() {
                 // Keep an identifiable, non-dispatching row even when discovery
                 // no longer returns this mount. Recheck stays the focus fallback.
-                let height = if steam_skin { steam_row_h } else { (62.0 * s).max(44.0) };
-                let row_gap = if steam_skin { steam_row_gap } else { (14.0 * s).max(8.0) };
                 let title = chosen.display().to_string();
                 let status = t!("Read only: the selected drive is missing. Reinsert or remount it, then recheck storage.");
-                let hit = super::steam_or_aurora_row(bp, ui, f, refresh.with(("missing", chosen)),
-                    Rect::from_min_size(pos2(left, *y), vec2(row_width, height)), icons::DRIVES,
-                    &title, status, false, false);
+                let stack = if steam_skin { install_status_stack(ui.painter(), row_width, ms, status) } else { None };
+                let height = if steam_skin { install_status_row_height(steam_row_h, ms, stack.as_deref()) } else { (62.0 * s).max(44.0) };
+                let row_gap = if steam_skin { steam_row_gap } else { (14.0 * s).max(8.0) };
+                let rect = Rect::from_min_size(pos2(left, *y), vec2(row_width, height));
+                let key = refresh.with(("missing", chosen));
+                let hit = if let Some(galley) = stack {
+                    paint_install_stack(ui, bp, key, rect, clip, icons::DRIVES,
+                        &title, status, false, ms, galley)
+                } else {
+                    super::steam_or_aurora_row(bp, ui, f, key, rect, icons::DRIVES,
+                        &title, status, false, false)
+                };
                 // A settled missing result is not "Checking storage..." and
                 // cannot substitute the first attached drive's details.
                 details.observe(&title, status, None, false, true, hit.focused);
@@ -2048,4 +2144,31 @@ mod tests {
             assert!(used <= card_h * 0.42 + 4.0 * ms, "locations section {used} too tall for D01 card {card_h}");
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn w50_install_long_status_owns_its_row_without_covering_following_actions() {
+    let ctx = egui::Context::default();
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        for s in [1.0_f32, 1.42, 1.5] {
+            let width = 320.0;
+            let minimum = (46.0 * s).max(paint::MIN_HIT_TARGET_PX);
+            assert!(install_status_stack(ui.painter(), width, s, "").is_none());
+            let status = "Not enough space: need 123.4 GB, 12.3 GB free. Review the exact replacement mount.";
+            let galley = install_status_stack(ui.painter(), width, s, status).expect("long status");
+            assert!(!galley.elided && galley.rows.len() >= 2);
+            let height = install_status_row_height(minimum, s, Some(&galley));
+            assert!(height >= galley.size().y + 36.0*s);
+            assert!(install_stack_in_row(height, height, false));
+            assert!(!install_stack_in_row(height, minimum, false));
+            assert!(install_stack_in_row(height, minimum, true));
+            let row = Rect::from_min_size(pos2(4.0, 20.0), vec2(width, height));
+            let next = Rect::from_min_size(pos2(4.0, row.bottom()+6.0*s), vec2(width, minimum));
+            assert!(!row.intersects(next));
+            assert!(!install_row_fully_visible(row, row.shrink(1.0)));
+            assert!(install_row_fully_visible(row, row));
+        }
+    });
+    out.textures_delta.clear();
 }

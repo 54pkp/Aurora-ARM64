@@ -737,8 +737,19 @@ fn stop_review_button(ticket: &MoveTicket, visit: Visit, opened_frame: u64, acti
     stop_row_id(ticket).with((visit.page.to_bits(), visit.epoch, opened_frame, action))
 }
 
-fn close_stop_review(bp: &mut BigPicture, ticket: &MoveTicket) {
-    bp.focus.current = Some(stop_row_id(ticket));
+fn stop_return_focus(ticket: &MoveTicket, still_visible: bool) -> Option<Id> {
+    still_visible.then(|| stop_row_id(ticket))
+}
+
+fn close_stop_review(bp: &mut BigPicture, ticket: &MoveTicket, still_visible: bool) {
+    // A withdrawn/replaced or already-stopping ticket has no action row to
+    // restore. Let the current page choose a fresh anchor instead of the
+    // hidden modal/old job consuming the next press.
+    let focus = stop_return_focus(ticket, still_visible);
+    bp.focus.current = focus;
+    bp.preferred = focus;
+    bp.focus.by_pointer = false;
+    bp.focus.take_press();
     bp.focus.pause_frame();
 }
 
@@ -758,7 +769,7 @@ fn show_stop_modal(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, m
         .map(|snapshot| snapshot.phase);
     let viewport = f.view.intersect(ui.clip_rect());
     if !visit.follows(review.visit) || observed != Some(review.phase) || !viewport.is_positive() {
-        close_stop_review(bp, &review.ticket);
+        close_stop_review(bp, &review.ticket, false);
         ctx.request_repaint();
         // Do not replay this frame's A/tap on an action behind the closed review.
         return f.view.height();
@@ -825,7 +836,7 @@ fn show_stop_modal(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, m
     }
     if !fresh && !scrolling
         && (chrome.dismissed_outside || back.is_some_and(|hit| hit.activated)) {
-        close_stop_review(bp, &review.ticket);
+        close_stop_review(bp, &review.ticket, true);
         ctx.request_repaint();
     } else if !scrolling && confirm.is_some_and(|hit| hit.response.is_some()
         && observed.is_some_and(|phase| stop_confirmed(hit.activated, bp.focus.moved, visit.frame, review.opened_frame, review.phase, phase)))
@@ -838,7 +849,8 @@ fn show_stop_modal(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, m
                 _ => false,
             }
         });
-        close_stop_review(bp, &review.ticket);
+        close_stop_review(bp, &review.ticket,
+            !stop_already_sent(&ctx, &review.ticket, review.phase));
         ctx.request_repaint();
     } else {
         review.visit = visit;
@@ -884,6 +896,10 @@ fn stop_receipt_does_not_reenter_context_and_is_scoped_to_viewport_ticket_and_ph
     let ticket = MoveTicket::new(10, 3, 42, 9, selection.clone(), &source);
     let replacement = MoveTicket::new(10, 3, 42, 10, selection.clone(), &source);
     let relogin = MoveTicket::new(10, 4, 42, 9, selection, &source);
+    assert_eq!(stop_return_focus(&ticket, true), Some(stop_row_id(&ticket)));
+    assert_eq!(stop_return_focus(&ticket, false), None);
+    assert_ne!(stop_return_focus(&ticket, true), stop_return_focus(&replacement, true));
+    assert_ne!(stop_return_focus(&ticket, true), stop_return_focus(&relogin, true));
 
     fn frame(ctx: &egui::Context, viewport: egui::ViewportId, draw: impl FnOnce(&egui::Context)) {
         let mut raw = egui::RawInput { viewport_id: viewport, ..Default::default() };
@@ -1096,7 +1112,7 @@ impl BigPicture {
                 if review.ticket.app() != id || self.page_since != review.visit.page || self.page_focus_epoch != review.visit.epoch {
                     return false;
                 }
-                close_stop_review(self, &review.ticket);
+                close_stop_review(self, &review.ticket, true);
                 true
             }
         }
@@ -2400,8 +2416,12 @@ pub(super) fn show(
             let color = if f.is_steam_skin() {
                 crate::bigpicture::steam_skin::SpPalette::AMBER
             } else { f.t.away };
-            *y = paint::wrapped(ui.painter(), pos2(left, *y), reason,
-                w::font(17.0 * s), color, width, 3).bottom() + 8.0 * s;
+            // The parent manages the actual vertical scroll. A fixed 3-line
+            // ellipsis used to hide the decisive final part of a long error
+            // (and sometimes even the free-space amount) from pad users.
+            let galley = move_row_galley(ui.painter(), reason, w::font(17.0 * s), width);
+            *y = paint::line_galley(ui.painter(), pos2(left, *y), Align2::LEFT_TOP,
+                reason, galley, color).bottom() + 8.0 * s;
             if hit.focused {
                 super::record_action_margin(ui.ctx(), id, *y - row_rect.bottom());
             }
