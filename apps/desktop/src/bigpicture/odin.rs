@@ -5246,7 +5246,13 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
             let native_visible = odin_session && recording_visible && !opening && layer.drawer.is_none()
                 && layer.toast_layer.is_none() && !layer.paused;
             if let Some(queued) = replay {
-                super::trigger_scoped_replay(app, main_now, native_visible, queued);
+                // Manual only: an actual live authenticated guard capture and
+                // no cover/Back/force-quit anywhere in this batch. Background
+                // retains its prior native/unbridged behavior.
+                let exact_manual=!queued.is_manual() || (from_bridge && !probe && !shot_cover_edge
+                    && capture.as_ref().is_some_and(|epoch|
+                        layer.controller.as_ref().is_some_and(|bridge|bridge.accepts_capture(epoch))));
+                super::trigger_scoped_replay(app, main_now, native_visible&&exact_manual, queued);
             }
             if from_bridge {
                 bridge_instant_action = true;

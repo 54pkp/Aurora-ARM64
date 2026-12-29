@@ -53,6 +53,7 @@ pub(crate) mod pin_modal;
 mod pinyin;
 mod profile;
 pub(crate) mod quick_access;
+pub(crate) mod manual_clip_key;
 mod screens;
 pub(crate) use screens::library_search::Query as LibraryQuery;
 pub(crate) mod search_rank;
@@ -6135,6 +6136,19 @@ pub(crate) struct ReplayQueueStamp {
     target: ReplayQueueTarget,
     generation: u64,
     queued_at: Instant,
+    sequence:u64,
+    intent:ReplayQueueIntent,
+}
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+enum ReplayQueueIntent {
+    #[default]
+    Background,
+    Manual(manual_clip_key::Phase),
+}
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl ReplayQueueStamp {
+    pub(super) fn is_manual(&self)->bool{matches!(self.intent,ReplayQueueIntent::Manual(_))}
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -6142,31 +6156,54 @@ pub(crate) struct ReplayQueueStamp {
 struct ReplayQueueOwner {
     target: Option<ReplayQueueTarget>,
     generation: u64,
+    sequence:u64,
+    consumed:u64,
+    intent:ReplayQueueIntent,
     debounce: quick_access::chord_bridge::ChordDebouncer,
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 impl ReplayQueueOwner {
-    fn publish(&mut self, target: Option<ReplayQueueTarget>) {
-        if self.target != target {
-            self.generation = self.generation.saturating_add(1);
-            self.target = if self.generation != u64::MAX { target } else { None };
-            self.debounce = Default::default();
+    fn publish(&mut self,target:Option<ReplayQueueTarget>){
+        self.publish_intent(target,ReplayQueueIntent::Background);
+    }
+
+    fn publish_intent(&mut self,target:Option<ReplayQueueTarget>,intent:ReplayQueueIntent) {
+        if self.target!=target || self.intent!=intent {
+            self.generation=self.generation.saturating_add(1);
+            self.target=if self.generation!=u64::MAX{target}else{None};
+            self.intent=intent;
+            self.debounce=Default::default();
         }
     }
 
-    fn stamp(&self, queued_at: Instant) -> Option<ReplayQueueStamp> {
-        let target = self.target.clone()?;
-        (self.generation != 0).then_some(ReplayQueueStamp { target, generation: self.generation, queued_at })
+    // The old unbridged PadEvent producer is Background-only. Only the original
+    // guard socket capture can stamp the explicitly armed Manual operation.
+    fn stamp(&mut self,queued_at:Instant)->Option<ReplayQueueStamp>{
+        self.stamp_guard(queued_at,false)
     }
 
-    fn admit(&mut self, queued: &ReplayQueueStamp, live: Option<&ReplayQueueTarget>, now: Instant) -> bool {
-        use quick_access::chord_bridge::{CAPTURE_ACK_LIMIT, ChordTrigger};
-        self.generation != 0 && queued.generation == self.generation
-            && self.target.as_ref() == Some(&queued.target) && live == Some(&queued.target)
-            && now.checked_duration_since(queued.queued_at).is_some_and(|age| age <= CAPTURE_ACK_LIMIT)
-            && self.debounce.try_accept(ChordTrigger::SaveClip, queued.queued_at)
+    fn stamp_guard(&mut self,queued_at:Instant,manual_capture:bool)->Option<ReplayQueueStamp>{
+        let target=self.target.clone()?;
+        if self.generation==0 || (matches!(self.intent,ReplayQueueIntent::Manual(_))&&!manual_capture){return None;}
+        self.sequence=self.sequence.checked_add(1)?;
+        Some(ReplayQueueStamp{target,generation:self.generation,queued_at,sequence:self.sequence,intent:self.intent})
     }
+
+    fn admit(&mut self,queued:&ReplayQueueStamp,live:Option<&ReplayQueueTarget>,now:Instant)->bool{
+        use quick_access::chord_bridge::{CAPTURE_ACK_LIMIT,ChordTrigger};
+        if !(self.generation!=0 && queued.generation==self.generation && queued.intent==self.intent
+            && queued.sequence>self.consumed && queued.sequence<=self.sequence
+            && self.target.as_ref()==Some(&queued.target) && live==Some(&queued.target)
+            && now.checked_duration_since(queued.queued_at).is_some_and(|age|age<=CAPTURE_ACK_LIMIT)
+            && self.debounce.try_accept(ChordTrigger::SaveClip,queued.queued_at)){return false;}
+        self.consumed=queued.sequence;
+        // A Manual phase is a capability to attempt exactly one action. Never
+        // publish it again from this queue while the handler is dispatching.
+        if queued.is_manual(){self.publish(None);}
+        true
+    }
+
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -6199,6 +6236,85 @@ pub(super) fn capture_replay_queue_stamp() -> Option<ReplayQueueStamp> {
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(super) fn capture_guard_replay_queue_stamp(manual_capture:bool)->Option<ReplayQueueStamp>{
+    replay_queue_owner().lock().unwrap_or_else(|e|e.into_inner()).stamp_guard(Instant::now(),manual_capture)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn publish_manual_or_background_key(app:&SteamApp,manager:&RecordingManager,mode:RecordingMode,
+    uncovered:bool,now:Instant){
+    let Some(target)=uncovered.then(||replay_queue_target(app)).flatten() else{
+        publish_replay_queue_target(None);return;
+    };
+    if mode==RecordingMode::Background{
+        publish_replay_queue_target(Some(target));return;
+    }
+    if mode==RecordingMode::Manual {
+        let (start_ready,ready_attempt)=manual_key_readback(app,manager,&target.scope,now);
+        if let Some(phase)=app.recording_ui.manual_key.phase(&target.scope,now,start_ready,ready_attempt){
+            replay_queue_owner().lock().unwrap_or_else(|e|e.into_inner())
+                .publish_intent(Some(target),ReplayQueueIntent::Manual(phase));
+            return;
+        }
+    }
+    publish_replay_queue_target(None);
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn manual_key_readback(app:&SteamApp,manager:&RecordingManager,scope:&RecordingScope,now:Instant)->(bool,Option<u64>){
+    let launch=Some(recording_scope_identity(scope));
+    if app.recording_ui.target(launch)!=Some(scope) || app.recording_ui.sealed(launch,now).is_some()
+        || app.recording_ui.recent_busy(launch) || property_recording_review().try_lock().map_or(true,|p|p.is_some())
+        || effective_recording_mode(launch,manager.config().mode)!=RecordingMode::Manual{
+        return (false,None);
+    }
+    let start_ready=app.recording_ui.manual_key.waiting() && manager.manual_key_start_ready(scope);
+    let ready_attempt=app.recording_ui.manual_key.attempt(scope)
+        .filter(|&attempt| !app.recording_ui.has_review()&&manager.manual_key_first_frame(scope,attempt));
+    (start_ready,ready_attempt)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn trigger_manual_key(app:&mut SteamApp,queued:&ReplayQueueStamp,phase:manual_clip_key::Phase)->Result<(),&'static str>{
+    let scope=&queued.target.scope;
+    let now=Instant::now();
+    let result=(||{
+        // Nonblocking manager admission for this precise producer edge.
+        let mut manager=RecordingManager::try_global().and_then(|m|m.try_lock().ok())
+            .ok_or("Recording state changed")?;
+        let (start_ready,ready_attempt)=manual_key_readback(app,&manager,scope,now);
+        let commit_now=Instant::now();
+        if replay_queue_target(app).as_ref()!=Some(&queued.target)
+            || commit_now.checked_duration_since(queued.queued_at).is_none_or(|age|age>quick_access::chord_bridge::CAPTURE_ACK_LIMIT)
+            || !app.recording_ui.manual_key.spend(scope,phase,queued.queued_at,commit_now,start_ready,ready_attempt){
+            return Err("Recording scope changed or expired");
+        }
+        match phase{
+            manual_clip_key::Phase::Start{segment}=>{
+                let started_unix_secs=system::recording::now_unix_secs();
+                let started=manager.start_manual_key(scope,started_unix_secs);
+                app.recording_ui.manual_key.start_result(scope,segment,started.as_ref().ok().copied());
+                let _attempt=started?;
+                manager.watch_manual_start(scope.clone(),app.state.launch_epoch,started_unix_secs);
+                Ok(())
+            }
+            manual_clip_key::Phase::Stop{attempt,..}=>{
+                let admission=manager.stop_manual_key(scope,attempt,app.state.launch_epoch)?
+                    .ok_or("No recording was admitted for saving")?;
+                app.recording_ui.record_recent_admission(admission.scope,admission.job_id,false);
+                Ok(())
+            }
+        }
+    })();
+    if result.is_err(){
+        // No generic Revoke, seal clearing or fallback start. Retire only
+        // this still-current phase; a different save/segment is untouched.
+        app.recording_ui.manual_key.retire_phase(scope,phase);
+    }
+    result
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn trigger_scoped_replay(app: &mut SteamApp, now: f64, uncovered: bool, queued: ReplayQueueStamp) {
     if !uncovered { return; }
     let live = replay_queue_target(app);
@@ -6207,11 +6323,46 @@ fn trigger_scoped_replay(app: &mut SteamApp, now: f64, uncovered: bool, queued: 
     if admitted {
         // Existing real authorization, active manager scope and 30s save
         // admission are still the sole authority. A stamp is not a grant.
-        if let Err(reason) = request_recording_control_inner(app, RecordingSurface::Hotkey,
-            RecordingUiAction::SaveRecent, Some((&queued.target.scope, queued.queued_at)), false) {
-            app.toast(now, t!("Recording"), i18n::tr(reason));
-        }
+        let result=match queued.intent{
+            ReplayQueueIntent::Background=>request_recording_control_inner(app, RecordingSurface::Hotkey,
+                RecordingUiAction::SaveRecent, Some((&queued.target.scope, queued.queued_at)), false),
+            ReplayQueueIntent::Manual(phase)=>trigger_manual_key(app,&queued,phase),
+        };
+        if let Err(reason)=result{app.toast(now,t!("Recording"),i18n::tr(reason));}
     }
+}
+
+#[test]
+fn w52_manual_clip_key_guard_source_stage_sequence_and_same_batch_cover(){
+    use std::time::Duration;
+    let now=Instant::now();
+    let t=ReplayQueueTarget{scope:RecordingScope{account:1,app_id:2,session:3,output:"synthetic".into()},
+        launch_epoch:4,login_generation:5,game_instance:6};
+    let mut q=ReplayQueueOwner::default();
+    let start=ReplayQueueIntent::Manual(manual_clip_key::Phase::Start{segment:7});
+    let stop=ReplayQueueIntent::Manual(manual_clip_key::Phase::Stop{segment:7,attempt:9});
+    q.publish_intent(Some(t.clone()),start);
+    assert!(q.stamp(now).is_none()); // generic input producer cannot arm manual
+    assert!(q.stamp_guard(now,false).is_none()); // no authenticated capture
+    let first=q.stamp_guard(now,true).unwrap();
+    let duplicate=q.stamp_guard(now,true).unwrap();
+    assert_eq!(first.intent,start);
+    assert!(q.admit(&first,Some(&t),now));
+    assert!(!q.admit(&duplicate,Some(&t),now));
+    q.publish_intent(Some(t.clone()),stop);
+    assert!(!q.admit(&first,Some(&t),now+Duration::from_millis(200)));
+    assert!(!q.admit(&duplicate,Some(&t),now+Duration::from_millis(200)));
+    let after=q.stamp_guard(now+Duration::from_millis(200),true).unwrap();
+    assert_eq!(after.intent,stop);
+    assert_ne!(after.sequence,first.sequence);
+    q.publish(None); // cover/Back/other game wins; old queued stop cannot run
+    assert!(!q.admit(&after,None,now+Duration::from_millis(201)));
+    q.publish_intent(Some(t.clone()),stop);
+    assert!(!q.admit(&after,Some(&t),now+Duration::from_millis(201)));
+    let stale=q.stamp_guard(now,true).unwrap();
+    assert!(!q.admit(&stale,Some(&t),now+Duration::from_millis(1001)));
+    q.publish(Some(t.clone()));
+    assert_eq!(q.stamp(now).unwrap().intent,ReplayQueueIntent::Background);
 }
 
 #[test]
@@ -6452,6 +6603,8 @@ pub(crate) fn fence_recording_inactive(app: &mut SteamApp) {
 /// Process boundary: immediately revoke grants, not just presentation state.
 /// Called for suspend, logout/game changes and exit, including no-draw paths.
 pub(crate) fn revoke_recording_ui(app: &mut SteamApp) {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    publish_replay_queue_target(None);
     client::voice::local_monitor::revoke_all();
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     retire_manual_transition_toast(app);
@@ -6468,7 +6621,7 @@ pub(crate) fn revoke_recording_ui(app: &mut SteamApp) {
 
 pub(crate) fn revoke_capture_for_mode_change(app: &mut SteamApp) {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    retire_manual_transition_toast(app);
+    {retire_manual_transition_toast(app);publish_replay_queue_target(None);}
     app.replay_exit_notice = None;
     clear_property_recording_review();
     app.recording_ui.retire_pending_notice();
@@ -6487,6 +6640,7 @@ pub(crate) fn fence_recording_cover(app: &mut SteamApp, ordinary_menu: bool) {
     retire_manual_transition_toast(app);
     crate::overlay::revoke_pending_screenshot();
     publish_replay_queue_target(None);
+    app.recording_ui.retire_manual_key_cover();
     if app.demo || client::store::qa_transfers_active() { return; }
     let launch = recording_identity(app);
     let mut manager = RecordingManager::global().lock().unwrap_or_else(|e| e.into_inner());
@@ -6803,7 +6957,8 @@ pub(crate) fn poll_recording_receipts(app: &mut SteamApp, now: f64) -> bool {
     { app.bigpicture.save30_witness = None; }
     if app.demo {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        retire_capture_failure_toast(app);
+        {retire_capture_failure_toast(app);publish_replay_queue_target(None);}
+        app.recording_ui.retire_manual_key_cover();
         return false;
     }
     let current_owner = signed_recording_owner(app);
@@ -6819,7 +6974,7 @@ pub(crate) fn poll_recording_receipts(app: &mut SteamApp, now: f64) -> bool {
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let (covered, private, uncovered, ordinary_menu) = (false, false, false, false);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    publish_replay_queue_target(uncovered.then(|| replay_queue_target(app)).flatten());
+    if !uncovered {publish_replay_queue_target(None);}
 
     let exit_blocked = private || current_owner.is_none() || launch.is_some();
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -6833,6 +6988,7 @@ pub(crate) fn poll_recording_receipts(app: &mut SteamApp, now: f64) -> bool {
         // Leaving the ordinary menu, expiry or a mode change burns only an
         // unspent offer. Previously admitted workers keep the old drain rules.
         let hard = boundary || private || launch.is_none() || mode == RecordingMode::Off || (!uncovered && !covered);
+        if hard || covered || mode!=RecordingMode::Manual {app.recording_ui.manual_key.retire();}
         if !hard && (mode != RecordingMode::Background || !covered || !ordinary_menu
             || app.recording_ui.sealed(launch, instant).is_none())
             && app.recording_ui.retire_replay_offer()
@@ -6891,7 +7047,15 @@ pub(crate) fn poll_recording_receipts(app: &mut SteamApp, now: f64) -> bool {
             notices.push((t!("Recording"), t!("Recording authorization cancelled or expired").to_owned(), None));
         }
         let awaiting_return = app.recording_ui.awaiting_return();
-        if !covered && !private && let Some((scope, mode)) = app.recording_ui.consume_return(observed.as_ref(), instant) {
+        let manual_key_return=if !hard && !covered && !private && mode==RecordingMode::Manual{
+            app.recording_ui.consume_manual_key_return(observed.as_ref(),instant)
+        }else{None};
+        if let Some(armed)=manual_key_return{
+            // The user's alternate review is video-only and does not start
+            // on returning. Preserve the original absolute return deadline.
+            clear_property_recording_review();
+            if !armed{notices.push((t!("Recording"),t!("Recording scope changed or expired").to_owned(),None));}
+        }else if !covered && !private && let Some((scope, mode)) = app.recording_ui.consume_return(observed.as_ref(), instant) {
             // This is a one-shot, not a desired-state toggle. A failed grant or
             // early exit never resumes or retries capture without another review.
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -6970,6 +7134,12 @@ pub(crate) fn poll_recording_receipts(app: &mut SteamApp, now: f64) -> bool {
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let _ = failure;
         let active_scope = manager.active_scope().filter(|s| Some(recording_scope_identity(s)) == launch);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if let Some(scope)=app.recording_ui.target(launch).cloned()
+            && let Some(attempt)=app.recording_ui.manual_key.attempt(&scope)
+            && !manager.manual_key_attempt_current(&scope,attempt){
+            app.recording_ui.manual_key.retire();
+        }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
             let epoch = app.state.launch_epoch;
@@ -7056,7 +7226,10 @@ pub(crate) fn poll_recording_receipts(app: &mut SteamApp, now: f64) -> bool {
             });
         }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        if let Some(notice) = capture_failure_notice { notices.push(notice); }
+        {
+            publish_manual_or_background_key(app,&manager,mode,uncovered&&!hard,instant);
+            if let Some(notice)=capture_failure_notice{notices.push(notice);}
+        }
         (notices, mode, saving_before_drain)
     };
     for (title, body, replay_key) in notices {
@@ -7510,7 +7683,7 @@ fn publication_matches(
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum RecordingUiAction {
-    Review, Confirm, Cancel, Revoke, SaveRecent, SaveCoveredReplay(Instant),
+    Review, Confirm, ConfirmManualKey, Cancel, Revoke, SaveRecent, SaveCoveredReplay(Instant),
     SaveManual(u64), DiscardManual(u64),
 }
 
@@ -7731,6 +7904,25 @@ pub(super) fn request_qam_covered_replay(app: &mut SteamApp, bp: &BigPicture,
     { let _ = (app, bp, ctx, ticket); Err("No authorized saved replay is available") }
 }
 
+/// Only the current settled native QAM receipt may select the alternate
+/// video-only confirmation. Ordinary Settings/Properties/Hotkey cannot.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(super) fn request_qam_manual_key(app:&mut SteamApp,bp:&BigPicture,ctx:&egui::Context)->Result<(),&'static str>{
+    let (_,app_id,_)=recording_identity(app).ok_or("Recording scope changed or expired")?;
+    if !bp.active || !bp.in_game_normal_play() || bp.playback!=Playback::Steam(app_id)
+        || !bp.is_steam_skin() || bp.menu.is_some() || bp.chat_input_blocked
+        || bp.focus_arbitrator.active_layer()!=focus_arbitrator::ForegroundLayer::RightQam
+        || bp.recording_drawer_blocked() || recording_private_cover(app,bp)
+        || app.overlay.recording_covers_game() || app.demo || app.exiting
+        || !crate::odin_session::is_drm_session()
+        || qam_visible_configure_generation(ctx,true).is_none_or(|g|g==0)
+        || !handoff::focused(ctx) || ctx.will_discard() || ctx.current_pass_index()!=0
+        || settings::quick_chat_host::private_surface(bp,ctx){
+        return Err("Recording scope changed or expired");
+    }
+    request_recording_control_inner(app,RecordingSurface::QuickAccess,RecordingUiAction::ConfirmManualKey,None,true)
+}
+
 fn request_recording_control_inner(app: &mut SteamApp, surface: RecordingSurface,
     action: RecordingUiAction, replay: Option<(&RecordingScope, Instant)>,
     admitted_qam_scene: bool) -> Result<(), &'static str>
@@ -7775,7 +7967,7 @@ fn request_recording_control_observed(app: &mut SteamApp, surface: RecordingSurf
     }
     let property_pending = property_recording_review().lock().unwrap_or_else(|e| e.into_inner()).is_some();
     if property_pending {
-        if action == RecordingUiAction::Confirm {
+        if matches!(action,RecordingUiAction::Confirm|RecordingUiAction::ConfirmManualKey) {
             // Settings/QAM cannot approve the Properties consent or its audio.
             return Err("Recording state changed");
         }
@@ -7798,6 +7990,13 @@ fn request_recording_control_observed(app: &mut SteamApp, surface: RecordingSurf
             && !app.recording_ui.recent_busy(launch)
             && app.recording_ui.review(launch, mode, surface, instant) => Ok(()),
         RecordingUiAction::Confirm if app.recording_ui.confirm(launch, mode, surface, instant) => Ok(()),
+        RecordingUiAction::ConfirmManualKey if cfg!(all(target_os="linux",target_arch="aarch64"))
+            && surface==RecordingSurface::QuickAccess && admitted_qam_scene && mode==RecordingMode::Manual
+            && !property_pending && app.recording_ui.sealed(launch,instant).is_none()
+            && !app.recording_ui.recent_busy(launch) && manager.recording_review_ready()
+            && app.recording_ui.target(launch).is_some_and(|scope|
+                manager.try_qam_readback(scope).is_some_and(|(state,ready)|matches!(state,RecordingState::Idle)&&ready.is_ok()))
+            && app.recording_ui.confirm_manual_key(launch,instant)=>Ok(()),
         RecordingUiAction::SaveManual(ticket) | RecordingUiAction::DiscardManual(ticket)
             if mode == RecordingMode::Manual && matches!(surface, RecordingSurface::Media
                 | RecordingSurface::QuickAccess | RecordingSurface::Settings) =>
