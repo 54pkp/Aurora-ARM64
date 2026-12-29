@@ -16,6 +16,7 @@ pub use vdf::controller::{Control, LayoutDocument, Output, key_name as controlle
 use vdf::controller::MAX_BYTES;
 
 mod storage;
+mod cursor_sets;
 pub(crate) mod community;
 pub(crate) mod current;
 pub use community::{CommunityCursor, CommunityDownload, CommunityLayout, CommunityPage, LayoutRequest};
@@ -4585,17 +4586,26 @@ impl ActionSetSummary {
     fn edit_custom_set_in(root: &Path, selections: &Mutex<Selections>, account: u32, app_id: AppId, expected_revision: u64,
         choice: &BindingChoice, expected_digest: &str,
         edit: impl FnOnce(&mut LayoutDocument) -> Result<String,&'static str>) -> Result<(u64,String,String),String> {
-        let BindingChoice::Custom(id) = choice else { return Err("only an existing private custom layout is writable".into()); };
+        let (dir, name) = cursor_sets::custom_file(root, account, app_id, choice)?;
+        Self::edit_custom_set_cas(selections, account, app_id, expected_revision, choice, expected_digest,
+            || true, || dir.read(&name).map_err(|e| e.to_string()),
+            |before, after| dir.replace_checked(&name, before, after).map_err(|e| e.to_string()), edit)
+    }
+
+    // Shared raw-byte CAS for private Custom edits. Additional editor guards
+    // must not reacquire the selection lock: they run again at publication.
+    fn edit_custom_set_cas<T>(selections: &Mutex<Selections>, account: u32, app_id: AppId,
+        expected_revision: u64, choice: &BindingChoice, expected_digest: &str,
+        scope_current: impl Fn() -> bool, read: impl Fn() -> Result<String,String>,
+        replace: impl FnOnce(&str,&[u8]) -> Result<(),String>,
+        edit: impl FnOnce(&mut LayoutDocument) -> Result<T,&'static str>) -> Result<(u64,String,T),String> {
         let current = |s: &Selections| s.revisions.get(&app_id).copied().unwrap_or(0)==expected_revision
             && s.choices.get(&app_id)==Some(choice);
-        if account == 0 || app_id == 0 || expected_digest.len() != 64
-            || !current(&selections.lock().unwrap_or_else(|e|e.into_inner())) {
-            return Err("action-set editor selection changed".into());
+        if !matches!(choice, BindingChoice::Custom(_)) || account == 0 || app_id == 0 || expected_digest.len() != 64
+            || !scope_current() || !current(&selections.lock().unwrap_or_else(|e|e.into_inner())) {
+            return Err("action-set editor selection or scope changed".into());
         }
-        let dir = storage::Directory::open(root,&["controller-bindings",&account.to_string(),&app_id.to_string(),"custom"],false)
-            .map_err(|e|e.to_string())?;
-        let name = format!("{}.vdf",id.0);
-        let original = dir.read(&name).map_err(|e|e.to_string())?;
+        let original = read()?;
         let old = LayoutDocument::parse(&original).map_err(|e|e.to_string())?;
         if layout_sha256(&old) != expected_digest { return Err("action-set layout changed; reopen the editor".into()); }
         let mut draft = old.clone();
@@ -4607,15 +4617,15 @@ impl ActionSetSummary {
         // Serialize the final comparison, atomic publish and revision update
         // against other saves and selection changes. Never reselect a stale copy.
         let mut guard = selections.lock().unwrap_or_else(|e|e.into_inner());
-        if !current(&guard) {
-            return Err("action-set editor selection changed".into());
+        if !current(&guard) || !scope_current() {
+            return Err("action-set editor selection or scope changed".into());
         }
         if old == checked {
-            if dir.read(&name).map_err(|e|e.to_string())? != original { return Err("action-set layout changed".into()); }
+            if read()? != original { return Err("action-set layout changed".into()); }
             return Ok((expected_revision,digest,key));
         }
         let next = expected_revision.checked_add(1).ok_or("layout revision exhausted")?;
-        dir.replace_checked(&name,&original,bytes.as_bytes()).map_err(|e|e.to_string())?;
+        replace(&original,bytes.as_bytes())?;
         guard.revisions.insert(app_id,next);
         Ok((next,digest,key))
     }
