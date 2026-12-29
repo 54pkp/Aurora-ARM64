@@ -647,6 +647,8 @@ pub(super) fn friends_preference_rows(prefs: &crate::app::Prefs) -> Vec<Row> {
             prefs.friends_group_by_game, |p| &mut p.friends_group_by_game),
         friends_pref_toggle("friends-sort-status", t!("Sort friends by online status"), "",
             prefs.friends_sort_status, |p| &mut p.friends_sort_status),
+        friends_pref_toggle("friends-ignore-away-sort", t!("Ignore away status when sorting friends"), "",
+            prefs.friends_ignore_away_sort, |p| &mut p.friends_ignore_away_sort),
         friends_pref_toggle("friends-compact", t!("Compact friends list"), "",
             prefs.friends_compact, |p| &mut p.friends_compact),
         friends_pref_toggle("friends-qam-compact", t!("Compact friends in Quick Access"), "",
@@ -656,10 +658,16 @@ pub(super) fn friends_preference_rows(prefs: &crate::app::Prefs) -> Vec<Row> {
 
 pub(super) fn friends_chat_rows(prefs: &crate::app::Prefs, flags: AppFlags) -> Vec<Row> {
     let mut rows = friends_preference_rows(prefs);
-    rows.extend(local_chat_notification_rows(
+    let [mut master, preview] = local_chat_notification_rows(
         flags.toast_messages, flags.hide_chat_previews,
         flag(|x| &mut x.toast_messages), flag(|x| &mut x.hide_chat_previews),
-    ));
+    );
+    // The same local flag gates both direct and room notifications, not
+    // only the visual cue. Do not infer any category, mute or privacy value.
+    if let Row::Toggle { note, .. } = &mut master {
+        *note = t!("Allow friend and group chat pop-ups and sounds. Category and mute settings still apply; preview privacy is separate.").into();
+    }
+    rows.extend([master, preview]);
     rows
 }
 
