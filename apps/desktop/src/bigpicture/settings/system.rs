@@ -1691,6 +1691,25 @@ fn w40_one_endpoint_default_pin_and_unknown_have_distinct_selection() {
     assert_eq!(policy_option(None, names()), None);
 }
 
+// A short default-card caption is only a presentation of the observed label.
+// If more than one candidate in this direction shares it, retain the full
+// description. The menu and its route witnesses always keep the original
+// labels and opaque target keys; no device type or capability is inferred.
+fn default_audio_card_label<'a>(
+    physical: &'a str, snapshot: Option<&SettingsAudioSnapshot>, kind: SettingsAudioKind,
+) -> &'a str {
+    const BUILT_IN: &str = "Built-in Audio";
+    let same_caption = |label: &str| label == BUILT_IN || label.starts_with("Built-in Audio ");
+    if same_caption(physical) && snapshot.is_some_and(|snap| {
+        snap.nodes.iter().filter(|node| node.target.kind == kind && same_caption(&node.label))
+            .count() == 1
+    }) {
+        BUILT_IN
+    } else {
+        physical
+    }
+}
+
 fn audio_device_row(
     key: &'static str, label: &str, kind: SettingsAudioKind,
     snapshot: Option<&SettingsAudioSnapshot>, ready: bool, why: &str, mixer_reason: &str,
@@ -1711,7 +1730,7 @@ fn audio_device_row(
     let automatic = format!("{} ({physical})", t!("Default"));
     let reset_unavailable = steam_system_text("Reset to Default is unavailable.", "Le retour au périphérique par défaut est indisponible.",
         "No se puede restablecer el dispositivo predeterminado.", "Сброс на устройство по умолчанию недоступен.", "无法恢复跟随默认设备。");
-    let value = match configured {
+    let full_value = match configured {
         Some(None) => automatic.clone(),
         Some(Some(name)) => {
             let pin = choices.iter().find(|(t,_,_)| t.name == name)
@@ -1722,6 +1741,21 @@ fn audio_device_row(
             }
         }
         _ => physical.to_owned(),
+    };
+    let value = if matches!(configured, Some(None)) {
+        let caption = default_audio_card_label(physical, snapshot, kind);
+        format!("{} ({caption})", t!("Default"))
+    } else {
+        full_value.clone()
+    };
+    // The selector face has one line. Keep the original description readable
+    // in the adjacent note even when the face elides it or the menu is disabled.
+    let detail = if value != full_value || physical.chars().count() > 20
+        || matches!(configured, Some(Some(_))) && full_value.chars().count() > 30
+    {
+        Some(if matches!(configured, Some(Some(_))) { full_value.as_str() } else { physical })
+    } else {
+        None
     };
     let can_route = ready && current_target.as_ref().is_some_and(|target|
         policy.as_ref().is_some_and(|p| p.includes(target))) && !choices.is_empty()
@@ -1756,7 +1790,12 @@ fn audio_device_row(
                     "无法核实当前设备的路由。")
             } else if !mixer_reason.is_empty() { mixer_reason } else { settings_audio_controls_unavailable() }
         } else if matches!(configured, Some(Some(_))) && !can_follow { reset_unavailable } else { "" };
-    choice(key, label, note, value, true, true,
+    let note = match detail {
+        Some(full) if !note.is_empty() => format!("{note}\n{full}"),
+        Some(full) => full.to_owned(),
+        None => note.to_owned(),
+    };
+    choice(key, label, &note, value, true, true,
         keyed_menu_step(menu, selected, move |bp, f, ctx, change| {
             // Left/right only navigates the dropdown. No direct device changes.
             let ChoiceChange::Pick(index) = change else { return; };
@@ -1846,6 +1885,65 @@ mod w50_audio_node_and_mixer_readback {
         assert!(full.managed_ready());
         let (note, selected, menu) = selector(&snap, SettingsAudioKind::Input, full.managed_ready(), "", full);
         assert!(note.is_empty() && selected.contains("Fixture input") && menu);
+    }
+
+    #[test]
+    fn w50_default_audio_caption_keeps_full_labels_and_opaque_menu_values() {
+        let mut snap = graph();
+        snap.nodes[0].label = "Built-in Audio Speakers".into();
+        snap.nodes[1].label = "Built-in Audio Internal Microphone".into();
+        for kind in [SettingsAudioKind::Output, SettingsAudioKind::Input] {
+            let target = snap.current(kind).unwrap();
+            let row = audio_device_row("fixture-audio-device", "Fixture", kind, Some(&snap),
+                true, "", "", None, 100);
+            let Row::Choice { value, note, step, .. } = row else { panic!("expected selector") };
+            assert_eq!(value, format!("{} (Built-in Audio)", t!("Default")));
+            assert_eq!(note, target.label);
+            let menu = step.menu.unwrap();
+            assert_eq!(menu.selected, Some(0));
+            assert_eq!(menu.entries[0], ("route:default".to_owned(),
+                format!("{} ({})", t!("Default"), target.label)));
+            assert!(menu.entries.iter().any(|(key, label)|
+                key == &target.target.menu_key() && label == &target.label));
+        }
+        // A pinned default device keeps its concrete description instead
+        // of masquerading as the policy's automatic option.
+        let input_index = SettingsRoutePolicy::index(SettingsAudioKind::Input).unwrap();
+        snap.policy.as_mut().unwrap().configured[input_index] = Some("fixture-in".into());
+        let (_, pinned, _) = selector(&snap, SettingsAudioKind::Input, true, "", SettingsMixerReadback::GRAPH_ONLY);
+        assert_eq!(pinned, snap.nodes[1].label);
+        snap.policy.as_mut().unwrap().configured[input_index] = None;
+
+        // A second observed source with the same short family name must not
+        // make the selected device's label ambiguous or alter the route key.
+        let mut second = snap.nodes[1].clone();
+        second.target.serial += 1;
+        second.target.name = "different-source".into();
+        second.label = "Built-in Audio Rear Microphone".into();
+        second.is_default = false;
+        snap.nodes.push(second);
+        let target = snap.current(SettingsAudioKind::Input).unwrap();
+        assert_eq!(default_audio_card_label(&target.label, Some(&snap), SettingsAudioKind::Input),
+            target.label.as_str());
+        let (note, value, _) = selector(&snap, SettingsAudioKind::Input, true, "", SettingsMixerReadback::GRAPH_ONLY);
+        assert!(value.contains(target.label.as_str()) && note.contains(target.label.as_str()));
+    }
+
+    #[test]
+    fn w50_long_disabled_device_keeps_identity_reason_and_full_description() {
+        let mut snap = graph();
+        snap.nodes[1].label = "An external USB microphone with a distinct long native name".into();
+        let unavailable = SettingsMixerReadback { target_known: false, ..SettingsMixerReadback::GRAPH_ONLY };
+        let (note, value, menu) = selector(&snap, SettingsAudioKind::Input, false, "", unavailable);
+        assert!(!menu);
+        assert!(value.contains(snap.nodes[1].label.as_str()));
+        assert_eq!(note, format!("{}\n{}", unavailable.unavailable_reason(snap.current(SettingsAudioKind::Input)),
+            snap.nodes[1].label));
+        snap.nodes[1].label = "Built-in Audio Internal Microphone".into();
+        let (note, value, menu) = selector(&snap, SettingsAudioKind::Input, false, "", unavailable);
+        assert_eq!(value, format!("{} (Built-in Audio)", t!("Default")));
+        assert!(note.starts_with(unavailable.unavailable_reason(snap.current(SettingsAudioKind::Input))));
+        assert!(note.ends_with(snap.nodes[1].label.as_str()) && !menu);
     }
 
     #[test]
