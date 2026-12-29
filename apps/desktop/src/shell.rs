@@ -583,7 +583,9 @@ pub fn notification_text(state: &client::State, n: &model::Notification) -> (&'s
         4 if n.app_id == Some(753) && n.source_app.is_some_and(|a| a != 0) => (icons::BACKPACK, t!("New item from {game}", game = game(n.source_app))),
         4 if n.app_id == Some(753) => (icons::BACKPACK, s(t!("New item in your Steam inventory"))),
         4 => (icons::BACKPACK, t!("New item in your {game} inventory", game = game(n.app_id))),
-        5 => (icons::USER_PLUS, friend_request_notice(state, n).text(state)),
+        // Friend request translations begin with the verified public name.
+        // Do not apply the generic sentence-capitalization fallback to it.
+        5 => return (icons::USER_PLUS, friend_request_notice(state, n).text(state)),
         6 => (icons::TAG, s(t!("A big Steam sale has started"))),
         7 => (icons::DOWNLOAD, t!("{game} is ready to preload", game = game(n.app_id))),
         8 => (icons::HEART, t!("{game} from your wishlist is on sale", game = game(n.app_id))),
@@ -3408,6 +3410,89 @@ mod tests {
         state.friends.insert(friend, Relationship::Friend);
         assert_eq!(friend_request_notice(&state, &notice), Unresolved);
         assert_nav(active_notification_target(&state, &notice), "community", Some("invites"));
+    }
+
+    #[test]
+    fn w52_friend_request_notice_preserves_public_name_case_in_all_languages() {
+        use FriendRequestNotice::*;
+        use model::Relationship;
+        let mut state = client::State::default();
+        let owner = 7;
+        let friend = 75;
+        let epoch = 12;
+        let alias = "private-fixture-alias";
+        let notice = model::Notification { id: 11, kind: 5, from: Some(friend), time: 10, ..Default::default() };
+        let live = std::sync::Arc::new(());
+        state.apply(&client::Event::Link(client::Link::Online));
+        state.apply(&client::Event::LoggedIn { steam_id: owner, account: "fixture".into() });
+        state.apply(&client::Event::LaunchEpoch { owner, epoch });
+        state.apply(&client::Event::NotificationSnapshot {
+            owner, login_epoch: epoch, refresh: 1, ticket: std::sync::Arc::downgrade(&live),
+            data: model::Notifications { items: vec![notice.clone()], ..Default::default() },
+        });
+        assert!(state.notification_live());
+        for lang in i18n::Lang::ALL {
+            crate::builtin::with_language(lang, || {
+                for name in ["fixture-requester", "éclair", "ßeta", "玩家"] {
+                    state.apply(&client::Event::Personas(vec![Persona {
+                        steam_id: friend, name: name.into(), nickname: Some(alias.into()), ..Default::default()
+                    }]));
+                    for (relationship, projection, suffix) in [
+                        (Relationship::RequestRecipient, Pending(friend), t!("Pending")),
+                        (Relationship::Friend, Accepted(friend), t!("Friends")),
+                    ] {
+                        state.apply(&client::Event::Friends(vec![(friend, relationship)]));
+                        assert_eq!(friend_request_notice(&state, &notice), projection);
+                        let (icon, text) = notification_text(&state, &notice);
+                        let event = t!("{name} sent you a friend request", name = name);
+                        assert_eq!(icon, icons::USER_PLUS);
+                        assert_eq!(text, format!("{event} · {suffix}"));
+                        assert!(text.contains(name));
+                        assert!(!text.contains(alias));
+                    }
+                    let stale = model::Notification { time: 9, ..notice.clone() };
+                    assert_eq!(friend_request_notice(&state, &stale), Unresolved);
+                    let text = notification_text(&state, &stale).1;
+                    assert!(!text.contains(name) && !text.contains(alias));
+                    assert!(text.ends_with(t!("Unknown")));
+                }
+            });
+        }
+
+        // A retired live ticket cannot expose even the current cached public
+        // name. Foreign owner/epoch and unauthenticated guests stay redacted.
+        let name = "fixture-lower";
+        let person = Persona { steam_id: friend, name: name.into(), nickname: Some(alias.into()), ..Default::default() };
+        state.apply(&client::Event::Personas(vec![person.clone()]));
+        drop(live);
+        assert_eq!(friend_request_notice(&state, &notice), Unresolved);
+        assert!(!notification_text(&state, &notice).1.contains(name));
+        assert!(matches!(active_notification_target(&state, &notice), NotificationTarget::None));
+
+        state.apply(&client::Event::LoggedIn { steam_id: 8, account: "other-fixture".into() });
+        state.apply(&client::Event::LaunchEpoch { owner: 8, epoch: 13 });
+        let foreign = std::sync::Arc::new(());
+        state.apply(&client::Event::NotificationSnapshot {
+            owner, login_epoch: epoch, refresh: 2, ticket: std::sync::Arc::downgrade(&foreign),
+            data: model::Notifications { items: vec![notice.clone()], ..Default::default() },
+        });
+        state.apply(&client::Event::Personas(vec![person.clone()]));
+        state.apply(&client::Event::Friends(vec![(friend, Relationship::Friend)]));
+        assert!(!state.notification_live());
+        assert_eq!(friend_request_notice(&state, &notice), Unresolved);
+        let text = notification_text(&state, &notice).1;
+        assert!(!text.contains(name) && !text.contains(alias));
+
+        let mut guest = client::State::default();
+        guest.apply(&client::Event::Personas(vec![person]));
+        guest.apply(&client::Event::Friends(vec![(friend, Relationship::Friend)]));
+        guest.apply(&client::Event::Notifications(model::Notifications {
+            items: vec![notice.clone()], ..Default::default()
+        }));
+        assert_eq!(friend_request_notice(&guest, &notice), Unresolved);
+        let text = notification_text(&guest, &notice).1;
+        assert!(!text.contains(name) && !text.contains(alias));
+        assert!(matches!(active_notification_target(&guest, &notice), NotificationTarget::None));
     }
 
     #[test]
