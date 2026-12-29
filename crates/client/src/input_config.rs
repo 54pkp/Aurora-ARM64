@@ -369,6 +369,11 @@ pub fn inspection_is_current(ticket: &InspectionTicket) -> bool {
 }
 pub fn retire_inspections(owner: u64, login: u64) {
     inspection_book().lock().unwrap_or_else(|e| e.into_inner()).retire(owner,login);
+    // The actor's existing connection retirement also retires downloads
+    // already in flight for that account; it never grants a new request.
+    if owner != 0 && login != 0 {
+        community::retire_downloads(model::account_id(owner));
+    }
 }
 // Resolution is only a candidate. A real, current launch must bind it and
 // a independently observed compositor foreground must explicitly publish it.
@@ -1091,7 +1096,93 @@ fn store_layout(account: u32, app_id: AppId, kind: &str, file: &str, doc: &Layou
     let text = doc.write();
     let checked = LayoutDocument::parse(&text).map_err(|err| err.to_string())?;
     let _compiled = checked.legacy_map();
-    managed(account, app_id, kind, true).and_then(|dir| dir.commit(file, text.as_bytes())).map_err(|err| err.to_string())
+    managed(account, app_id, kind, true).and_then(|dir| dir.commit_new(file, text.as_bytes())).map_err(|err| err.to_string())
+}
+
+// Same selected game and immutable cache version captured before the network
+// wait. This is a local publication guard, not permission to apply a device.
+struct CommunityCacheVersion {
+    root: PathBuf,
+    account: u32,
+    app: AppId,
+    id: u64,
+    selected: (u64, BindingChoice),
+    preferences: u64,
+    previous: Option<String>,
+}
+
+impl CommunityCacheVersion {
+    fn capture(key: LayoutRequest, id: u64) -> Result<Self, String> {
+        Self::capture_in(&crate::store::config_dir_for_read(), bindings_lock(), key, id,
+            crate::preferences_revision())
+    }
+
+    fn capture_in(root: &Path, selections: &Mutex<Selections>, key: LayoutRequest, id: u64,
+        preferences: u64) -> Result<Self, String> {
+        if key.account == 0 || key.app_id == 0 || key.request_id == 0 || id == 0 {
+            return Err("invalid community layout target".into());
+        }
+        let selected = {
+            let state = selections.lock().unwrap_or_else(|e| e.into_inner());
+            (state.revisions.get(&key.app_id).copied().unwrap_or(0),
+                state.choices.get(&key.app_id).cloned().unwrap_or_default())
+        };
+        let account = key.account.to_string();
+        let app = key.app_id.to_string();
+        let file = format!("{id}.vdf");
+        let read = storage::Directory::open(root, &["controller-bindings", &account, &app, "community"], false)
+            .and_then(|dir| dir.read(&file));
+        let previous = match read {
+            Ok(text) => Some(text),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => return Err(err.to_string()),
+        };
+        Ok(Self { root: root.to_owned(), account: key.account, app: key.app_id,
+            id, selected, preferences, previous })
+    }
+
+    fn publish(self, doc: &LayoutDocument) -> Result<BindingChoice, String> {
+        if self.root != crate::store::config_dir_for_read() {
+            return Err("community layout storage scope changed".into());
+        }
+        self.publish_in(bindings_lock(), crate::preferences_revision, doc)
+    }
+
+    fn publish_in(self, selections: &Mutex<Selections>, preferences: impl FnOnce()->u64,
+        doc: &LayoutDocument) -> Result<BindingChoice, String> {
+        let text = doc.write();
+        let checked = LayoutDocument::parse(&text).map_err(|err| err.to_string())?;
+        if &checked != doc { return Err("community layout readback differs".into()); }
+        let _compiled = checked.legacy_map();
+        let guard = selections.lock().unwrap_or_else(|e| e.into_inner());
+        let current = (guard.revisions.get(&self.app).copied().unwrap_or(0),
+            guard.choices.get(&self.app).cloned().unwrap_or_default());
+        if current != self.selected || preferences() != self.preferences {
+            return Err("community layout selection changed; reopen and retry".into());
+        }
+        let choice = BindingChoice::Community(self.id);
+        if current.1 == choice && self.previous.as_ref().is_some_and(|old| old != &text) {
+            // Never silently replace the source of the already-selected
+            // layout. Switching away and explicitly downloading is supported.
+            return Err("selected community layout changed; select another layout before downloading this version".into());
+        }
+        let dir = storage::Directory::open(&self.root,
+            &["controller-bindings", &self.account.to_string(), &self.app.to_string(), "community"], true)
+            .map_err(|err| err.to_string())?;
+        let name = format!("{}.vdf", self.id);
+        match &self.previous {
+            Some(original) if original == &text => {
+                if dir.read(&name).map_err(|err| err.to_string())? != *original {
+                    return Err("community layout changed during download".into());
+                }
+            }
+            Some(original) => dir.replace_checked(&name, original, text.as_bytes())
+                .map_err(|err| err.to_string())?,
+            None => dir.commit_new(&name, text.as_bytes()).map_err(|err| err.to_string())?,
+        }
+        drop(guard);
+        Ok(choice)
+    }
 }
 
 fn templates(root: &Path) -> std::io::Result<storage::Directory> {
@@ -4211,6 +4302,53 @@ impl ActionSetSummary {
 #[cfg(test)]
 mod w42_private_action_set_tests {
     use super::*;
+
+    #[test]
+    fn w52_private_community_version_cas_keeps_newer_bytes_and_selection_isolated() {
+        let root = tempfile::tempdir().unwrap();
+        let selections = Mutex::new(Selections::default());
+        let key = LayoutRequest { account: 654, app_id: 321, request_id: 1 };
+        let id = 9;
+        let mut a = LayoutDocument::parse(BuiltInTemplate::Gamepad.text()).unwrap();
+        a.set_title("Fixture A");
+        let mut b = a.clone();
+        b.set_title("Fixture B");
+        let mut c = b.clone();
+        c.set_title("Fixture C");
+        let capture = |key| CommunityCacheVersion::capture_in(root.path(), &selections, key, id, 100).unwrap();
+        let first = capture(key);
+        let late_create = capture(LayoutRequest { request_id: 2, ..key });
+        let choice = first.publish_in(&selections, ||100, &a).unwrap();
+        assert_eq!(choice, BindingChoice::Community(id));
+        assert!(late_create.publish_in(&selections, ||100, &c).is_err());
+        let dir = storage::Directory::open(root.path(), &["controller-bindings","654","321","community"], false).unwrap();
+        assert_eq!(LayoutDocument::parse(&dir.read("9.vdf").unwrap()).unwrap(), a);
+
+        let old = capture(LayoutRequest { request_id: 3, ..key });
+        let newer = capture(LayoutRequest { request_id: 4, ..key });
+        newer.publish_in(&selections, ||100, &b).unwrap();
+        assert!(old.publish_in(&selections, ||100, &c).is_err());
+        assert_eq!(LayoutDocument::parse(&dir.read("9.vdf").unwrap()).unwrap(), b);
+        let stale = capture(LayoutRequest { request_id: 5, ..key });
+        {
+            let mut state = selections.lock().unwrap();
+            state.revisions.insert(key.app_id, 2); // selection ABA, same displayed choice
+        }
+        assert!(stale.publish_in(&selections, ||100, &c).is_err());
+        assert!(capture(LayoutRequest {request_id:6,..key}).publish_in(&selections, ||101, &c).is_err());
+        {
+            let mut state = selections.lock().unwrap();
+            state.choices.insert(key.app_id, choice.clone());
+            state.revisions.insert(key.app_id, 3);
+        }
+        assert!(capture(LayoutRequest {request_id:7,..key}).publish_in(&selections, ||100, &c).is_err(),
+            "an old request cannot silently replace an already selected version");
+        assert_eq!(capture(LayoutRequest {request_id:8,..key}).publish_in(&selections, ||100, &b).unwrap(), choice);
+        assert_eq!(LayoutDocument::parse(&dir.read("9.vdf").unwrap()).unwrap(), b);
+        assert!(!root.path().join("controller-bindings/655/321/community/9.vdf").exists());
+        assert!(!root.path().join("controller-bindings/654/322/community/9.vdf").exists());
+        assert_eq!(selections.lock().unwrap().revisions.get(&key.app_id), Some(&3));
+    }
 
     #[test]
     fn w42_private_custom_add_rename_reload_conflict_and_no_side_effects() {

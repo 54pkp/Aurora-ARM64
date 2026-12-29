@@ -1,8 +1,9 @@
-use super::{BindingChoice, LayoutDocument, MAX_BYTES, store_layout};
+use super::{BindingChoice, CommunityCacheVersion, LayoutDocument, MAX_BYTES};
 use model::AppId;
 use net::Connection;
 use proto::*;
-use std::sync::OnceLock;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 const CONTROLLER_CONFIGS_APP: u32 = 241100;
@@ -87,28 +88,38 @@ pub struct CommunityPage {
     pub next: Option<CommunityCursor>,
 }
 
-fn explicit_app_tag(detail: &PublishedFileDetails) -> Option<AppId> {
-    detail.kvtags.iter().find_map(|tag| {
-        matches!(
-            tag.key().to_ascii_lowercase().as_str(),
-            "app" | "appid" | "app_id" | "gameid" | "game_id"
-        )
-        .then(|| tag.value().parse::<u32>().ok())
-        .flatten()
-    })
+fn explicit_app_tag(detail: &PublishedFileDetails) -> Result<Option<AppId>, ()> {
+    let mut app = None;
+    for tag in &detail.kvtags {
+        if !matches!(tag.key().to_ascii_lowercase().as_str(),
+            "app" | "appid" | "app_id" | "gameid" | "game_id") {
+            continue;
+        }
+        let id = tag.value().parse::<u32>().ok().filter(|id| *id != 0).ok_or(())?;
+        if app.is_some_and(|prior| prior != id) { return Err(()); }
+        app = Some(id);
+    }
+    Ok(app)
 }
 
 fn belongs_to(detail: &PublishedFileDetails, app_id: AppId, query_scoped_to_app: bool) -> bool {
-    if detail.consumer_appid() == app_id {
-        return true;
+    if app_id == 0 { return false; }
+    let consumer = detail.consumer_appid();
+    if consumer != 0 && consumer != CONTROLLER_CONFIGS_APP && consumer != app_id {
+        return false;
     }
-    if let Some(tagged) = explicit_app_tag(detail) {
-        return tagged == app_id;
+    match explicit_app_tag(detail) {
+        Err(()) => return false,
+        Ok(Some(tagged)) => return tagged == app_id,
+        Ok(None) => {}
     }
-    if detail.tags.iter().any(|tag| tag.tag().parse::<u32>().ok() == Some(app_id)) {
-        return true;
-    }
-    query_scoped_to_app && detail.consumer_appid() == CONTROLLER_CONFIGS_APP
+    if consumer == app_id && consumer != CONTROLLER_CONFIGS_APP { return true; }
+    let numbers: std::collections::BTreeSet<_> = detail.tags.iter()
+        .filter_map(|tag| tag.tag().parse::<u32>().ok().filter(|id| *id != 0)).collect();
+    if numbers.len() == 1 && numbers.contains(&app_id) { return true; }
+    // Only a genuine app-filtered QueryFiles response has this provenance.
+    // A bare GetDetails(id) cannot use the controller bucket as app proof.
+    query_scoped_to_app && consumer == CONTROLLER_CONFIGS_APP
 }
 
 fn controller_file(detail: &PublishedFileDetails) -> bool {
@@ -284,7 +295,20 @@ fn http() -> Result<&'static reqwest::Client, String> {
         })).build()).as_ref().map_err(ToString::to_string)
 }
 
+fn download_detail(details: &[PublishedFileDetails], id: u64, app_id: Option<AppId>) -> Option<&PublishedFileDetails> {
+    if id == 0 || app_id == Some(0) { return None; }
+    let mut exact = details.iter().filter(|d| d.publishedfileid() == id);
+    let detail = exact.next()?;
+    if exact.next().is_some() || detail.result() != 1 || detail.banned()
+        || !app_id.is_none_or(|app| controller_file(detail) && belongs_to(detail, app, false))
+    {
+        return None;
+    }
+    Some(detail)
+}
+
 pub(super) async fn download_text(conn: &Connection, id: u64, app_id: Option<AppId>) -> Result<String, String> {
+    if id == 0 || app_id == Some(0) { return Err("invalid controller layout target".into()); }
     let req = CPublishedFileGetDetailsRequest {
         publishedfileids: vec![id],
         includetags: Some(true),
@@ -293,10 +317,7 @@ pub(super) async fn download_text(conn: &Connection, id: u64, app_id: Option<App
     };
     let details = conn.call::<_, CPublishedFileGetDetailsResponse>("PublishedFile.GetDetails#1", &req)
         .await.map_err(|err| err.to_string())?;
-    let detail = details.publishedfiledetails.iter().find(|d| {
-        d.publishedfileid() == id && d.result() == 1 && !d.banned()
-            && app_id.is_none_or(|app| controller_file(d) && belongs_to(d, app, true))
-    }).ok_or_else(|| {
+    let detail = download_detail(&details.publishedfiledetails, id, app_id).ok_or_else(|| {
         let sample = details.publishedfiledetails.first().map(|d| {
             (d.publishedfileid(), d.result(), d.file_type(), d.creator_appid(), d.consumer_appid(), d.banned())
         });
@@ -325,11 +346,85 @@ pub(super) async fn download_text(conn: &Connection, id: u64, app_id: Option<App
     Ok(text)
 }
 
+// One admitted in-flight cache write per real account/game. A replacement
+// invalidates the older worker even when the on-disk bytes happen to be equal.
+#[derive(Default)]
+struct DownloadBook {
+    latest: BTreeMap<(u32, AppId), (u64, Arc<()>)>,
+}
+
+impl DownloadBook {
+    fn begin(&mut self, key: LayoutRequest, id: u64) -> Result<Arc<()>, String> {
+        let target = (key.account, key.app_id);
+        if key.account == 0 || key.app_id == 0 || key.request_id == 0 || id == 0
+            || self.latest.get(&target).is_some_and(|(old, _)| *old >= key.request_id)
+            || (!self.latest.contains_key(&target) && self.latest.len() >= 128)
+        {
+            return Err("community layout request is stale or unavailable".into());
+        }
+        let lease = Arc::new(());
+        self.latest.insert(target, (key.request_id, lease.clone()));
+        Ok(lease)
+    }
+
+    fn current(&self, key: LayoutRequest, lease: &Arc<()>) -> bool {
+        self.latest.get(&(key.account, key.app_id))
+            .is_some_and(|(id, live)| *id == key.request_id && Arc::ptr_eq(live, lease))
+    }
+
+    fn end(&mut self, key: LayoutRequest, lease: &Arc<()>) {
+        if self.current(key, lease) { self.latest.remove(&(key.account, key.app_id)); }
+    }
+
+    fn retire(&mut self, account: u32) {
+        if account != 0 { self.latest.retain(|(who, _), _| *who != account); }
+    }
+}
+
+static DOWNLOADS: OnceLock<Mutex<DownloadBook>> = OnceLock::new();
+
+fn downloads() -> &'static Mutex<DownloadBook> {
+    DOWNLOADS.get_or_init(|| Mutex::new(DownloadBook::default()))
+}
+
+pub(super) fn retire_downloads(account: u32) {
+    downloads().lock().unwrap_or_else(|e| e.into_inner()).retire(account);
+}
+
+struct DownloadLease {
+    key: LayoutRequest,
+    stamp: Arc<()>,
+}
+
+impl DownloadLease {
+    fn begin(key: LayoutRequest, id: u64) -> Result<Self, String> {
+        let stamp = downloads().lock().unwrap_or_else(|e| e.into_inner()).begin(key, id)?;
+        Ok(Self {key, stamp})
+    }
+
+    // No lock across a network await. The final local compare-and-publish is
+    // serialized with replacement and retirement of this exact reservation.
+    fn publish(&self, version: CommunityCacheVersion, doc: &LayoutDocument) -> Result<BindingChoice, String> {
+        let book = downloads().lock().unwrap_or_else(|e| e.into_inner());
+        if !book.current(self.key, &self.stamp) {
+            return Err("community layout request changed; reopen and retry".into());
+        }
+        version.publish(doc)
+    }
+}
+
+impl Drop for DownloadLease {
+    fn drop(&mut self) {
+        downloads().lock().unwrap_or_else(|e| e.into_inner()).end(self.key, &self.stamp);
+    }
+}
+
 pub(crate) async fn download(conn: &Connection, key: LayoutRequest, id: u64) -> Result<BindingChoice, String> {
+    let lease = DownloadLease::begin(key, id)?;
+    let version = CommunityCacheVersion::capture(key, id)?;
     let text = download_text(conn, id, Some(key.app_id)).await?;
     let doc = LayoutDocument::parse(&text).map_err(|err| err.to_string())?;
-    store_layout(key.account, key.app_id, "community", &format!("{id}.vdf"), &doc)?;
-    Ok(BindingChoice::Community(id))
+    lease.publish(version, &doc)
 }
 
 #[cfg(test)]
@@ -443,6 +538,60 @@ mod tests {
             ..Default::default()
         });
         assert!(belongs_to(&detail, 553850, false));
+    }
+
+    #[test]
+    fn w52_unscoped_getdetails_requires_unambiguous_game_evidence_and_unique_id() {
+        let mut detail = PublishedFileDetails {
+            publishedfileid: Some(9), result: Some(1),
+            creator_appid: Some(CONTROLLER_CONFIGS_APP),
+            consumer_appid: Some(CONTROLLER_CONFIGS_APP),
+            file_type: Some(DETAIL_CONTROLLER_BINDING),
+            ..Default::default()
+        };
+        let tag = |key: &str, value: &str| published_file_details::KvTag {
+            key: Some(key.into()), value: Some(value.into()),
+        };
+        assert!(belongs_to(&detail, 41, true), "scoped catalogue may show an untagged row");
+        assert!(download_detail(std::slice::from_ref(&detail), 9, Some(41)).is_none(),
+            "bare ID details are not an app-scoped query");
+        detail.kvtags.push(tag("app", "41"));
+        assert!(download_detail(std::slice::from_ref(&detail), 9, Some(41)).is_some());
+        assert!(download_detail(std::slice::from_ref(&detail), 9, Some(73)).is_none());
+        assert!(download_detail(&[detail.clone(), detail.clone()], 9, Some(41)).is_none());
+        detail.kvtags.push(tag("appid", "73"));
+        assert!(!belongs_to(&detail, 41, true));
+        assert!(download_detail(std::slice::from_ref(&detail), 9, Some(41)).is_none());
+        detail.kvtags.pop();
+        detail.kvtags.push(tag("APP_ID", "invalid"));
+        assert!(download_detail(std::slice::from_ref(&detail), 9, Some(41)).is_none());
+        detail.kvtags = vec![tag("app", "41")];
+        detail.consumer_appid = Some(73);
+        assert!(!belongs_to(&detail, 41, true), "contradictory consumer target is not proof");
+    }
+
+    #[test]
+    fn w52_download_reservation_rejects_older_duplicate_and_retires_only_its_scope() {
+        let mut book = DownloadBook::default();
+        let a = LayoutRequest { account: 7, app_id: 41, request_id: 10 };
+        let b = LayoutRequest { request_id: 11, ..a };
+        let other = LayoutRequest { account: 8, ..a };
+        let other_game = LayoutRequest { app_id: 73, ..a };
+        let old = book.begin(a, 9).unwrap();
+        assert!(book.begin(a, 10).is_err(), "same request cannot be rebound to another id");
+        let latest = book.begin(b, 9).unwrap();
+        assert!(!book.current(a, &old));
+        assert!(book.begin(a, 9).is_err());
+        book.end(a, &old);
+        assert!(book.current(b, &latest), "old worker drop cannot retire replacement");
+        let other_stamp = book.begin(other, 9).unwrap();
+        let game_stamp = book.begin(other_game, 9).unwrap();
+        book.retire(a.account);
+        assert!(!book.current(b, &latest) && !book.current(other_game, &game_stamp));
+        assert!(book.current(other, &other_stamp));
+        let fresh = book.begin(a, 9).unwrap();
+        assert!(!book.current(a, &old) && book.current(a, &fresh));
+        assert!(book.begin(LayoutRequest { request_id: 0, ..a }, 9).is_err());
     }
 
     #[test]
