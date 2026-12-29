@@ -468,14 +468,12 @@ impl HdrColorGuard {
     };
 
     /// Guard state when native HDR output is active.
-    #[cfg(test)]
     pub(crate) const HDR_ACTIVE: Self = Self {
         hdr_active: true,
         auto_hdr_active: false,
     };
 
     /// Guard state when Auto-HDR is active.
-    #[cfg(test)]
     pub(crate) const AUTO_HDR_ACTIVE: Self = Self {
         hdr_active: false,
         auto_hdr_active: true,
@@ -2357,6 +2355,11 @@ mod tests {
 
         assert!(!HdrColorGuard::SDR.is_hdr_protected());
         assert!(HdrColorGuard::SDR.localized_notice().is_none());
+        // Production's confirmed mapping notice selects these distinct guards.
+        assert!(HdrColorGuard::HDR_ACTIVE.hdr_active);
+        assert!(!HdrColorGuard::HDR_ACTIVE.auto_hdr_active);
+        assert!(!HdrColorGuard::AUTO_HDR_ACTIVE.hdr_active);
+        assert!(HdrColorGuard::AUTO_HDR_ACTIVE.auto_hdr_active);
         assert!(HdrColorGuard::HDR_ACTIVE.is_hdr_protected());
         assert!(HdrColorGuard::HDR_ACTIVE.localized_notice().is_some());
         assert!(HdrColorGuard::AUTO_HDR_ACTIVE.is_hdr_protected());
