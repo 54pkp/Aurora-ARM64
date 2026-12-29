@@ -437,6 +437,8 @@ pub(crate) struct ScopedWifiReadback {
     pub(crate) network: WifiNetworkDetails,
     pub(crate) ap: Option<WifiBroadcast>,
     pub(crate) ipv6: WifiIpv6Readback,
+    /// Negotiated device bitrate from the same witnessed association, in decimal kbit/s.
+    pub(crate) link_rate_kbps: Option<u64>,
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -497,6 +499,7 @@ impl WifiRouteWitness {
             network: WifiNetworkDetails { detail, proxy },
             ap: self.ap.as_ref().and(ap),
             ipv6,
+            link_rate_kbps: None,
         }
     }
 }
@@ -556,6 +559,24 @@ pub(super) fn decode_nm_object<'a>(raw: &'a str, prefix: &str) -> Option<Option<
     } else {
         nm_object_path(path, prefix).then_some(Some(path))
     }
+}
+
+/// NetworkManager exposes Device.Wireless.Bitrate (kbit/s) and
+/// Device.Wired.Speed (Mbit/s) as D-Bus uint32. Do not infer a rate from
+/// signal strength, AP capabilities, bytes transferred or a value of zero.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(super) fn decode_nm_link_rate(raw: &str, wired: bool) -> Option<u64> {
+    let mut parts = raw.split_ascii_whitespace();
+    if parts.next()? != "u" { return None; }
+    let digits = parts.next()?;
+    if !digits.bytes().all(|b| b.is_ascii_digit()) || parts.next().is_some() {
+        return None;
+    }
+    let value = digits.parse::<u32>().ok()?;
+    // NetworkManager uses zero for unknown. Also reject the unsigned
+    // all-ones sentinel, never presenting a nonsensical claimed speed.
+    if value == 0 || value == u32::MAX { return None; }
+    Some(u64::from(value) * if wired { 1_000 } else { 1 })
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -816,6 +837,8 @@ pub(crate) struct EthernetRoutes {
     pub(crate) ipv6: Option<(std::net::Ipv6Addr, u8)>,
     pub(crate) gateway6: Option<std::net::Ipv6Addr>,
     pub(crate) dns: Vec<String>,
+    /// Negotiated wired speed in decimal kbit/s; travels with this port's routes.
+    pub(crate) link_rate_kbps: Option<u64>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -875,6 +898,7 @@ pub(super) fn ethernet_samples(raw: &str) -> Option<Vec<EthernetSample>> {
                 ipv6: sample.ipv6.address,
                 gateway6: sample.ipv6.gateway,
                 dns: sample.detail.dns,
+                link_rate_kbps: None,
             },
         });
     }
@@ -1031,6 +1055,40 @@ mod w49_ethernet_projection_tests {
             .replace("2001:db8::", "2001:db8:1::")
             .replace("fe80::1", "fe80::2");
         ethernet_samples(&format!("{WIFI}{WIRED}{usb}")).unwrap()
+    }
+
+    #[test]
+    fn w52_nm_rate_units_and_unknown_are_not_signal_or_throughput() {
+        assert_eq!(decode_nm_link_rate("u 866700\n", false), Some(866_700));
+        assert_eq!(decode_nm_link_rate("u 1000", true), Some(1_000_000));
+        for malformed in ["", "u 0", "u 4294967295", "u 4294967296", "u -1",
+                          "u +12", "y 75", "s 1000", "u 1000 u 100", "u 1.5"] {
+            assert_eq!(decode_nm_link_rate(malformed, false), None, "{malformed}");
+            assert_eq!(decode_nm_link_rate(malformed, true), None, "{malformed}");
+        }
+    }
+
+    #[test]
+    fn w52_ethernet_rate_follows_only_the_selected_port_and_never_the_other_link() {
+        let mut samples = multihomed_samples();
+        samples[0].routes.link_rate_kbps = Some(1_000_000);
+        samples[1].routes.link_rate_kbps = Some(2_500_000);
+        let mut eth = witness(true, [4, 4]);
+        let mut usb = witness(true, [4, 4]);
+        usb.default4 = false;
+        let chosen = |ports: Vec<EthernetSample>, eth, usb| {
+            project_ethernet(ports, vec![eth, usb]).unwrap().routes
+                .and_then(|route| route.link_rate_kbps)
+        };
+        assert_eq!(chosen(samples.clone(), eth.clone(), usb.clone()), Some(1_000_000));
+        usb.default6 = true;
+        assert_eq!(chosen(samples.clone(), eth.clone(), usb.clone()), None);
+        eth.default4 = false;
+        assert_eq!(chosen(samples.clone(), eth.clone(), usb.clone()), Some(2_500_000));
+        usb.carrier = false;
+        assert_eq!(chosen(samples.clone(), eth.clone(), usb.clone()), Some(1_000_000));
+        eth.carrier = false;
+        assert_eq!(chosen(samples, eth, usb), None);
     }
 
     #[test]

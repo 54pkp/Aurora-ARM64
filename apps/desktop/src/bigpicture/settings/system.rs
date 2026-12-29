@@ -7282,13 +7282,14 @@ pub(super) fn draw_cached_network_details(
     bp: &mut BigPicture, ui: &Ui, view: Rect, pad: f32, scale: f32,
     snapshot: &network_details::CachedNetwork<'_>,
 ) {
-    draw_cached_network_details_with_ipv6(bp, ui, view, pad, scale, snapshot, None, None);
+    draw_cached_network_details_with_ipv6(bp, ui, view, pad, scale, snapshot, None, None, None);
 }
 
 fn draw_cached_network_details_with_ipv6(
     bp: &mut BigPicture, ui: &Ui, view: Rect, pad: f32, scale: f32,
     snapshot: &network_details::CachedNetwork<'_>, ipv6: Option<network_details::CachedIpv6>,
     ethernet: Option<&crate::bigpicture::system::net_diag::EthernetReadback>,
+    wifi_rate_kbps: Option<u64>,
 ) {
     let s = primitives::sanitize_scale(scale);
     let clip = view.intersect(ui.clip_rect());
@@ -7311,7 +7312,7 @@ fn draw_cached_network_details_with_ipv6(
     let pos = bp.scroller("network-details").pos;
     let origin = body.top() - pos;
     let body_result = network_details::draw_with_ipv6(ui, &mut bp.focus, body,
-        egui::Rangef::new(body.left(), body.right()), origin, s, ui.is_enabled(), Place::Page, snapshot, ipv6, ethernet);
+        egui::Rangef::new(body.left(), body.right()), origin, s, ui.is_enabled(), Place::Page, snapshot, ipv6, ethernet, wifi_rate_kbps);
     if body_result.action == Some(network_details::DetailsAction::Back) {
         if close_network_details(bp) {
             ui.ctx().request_repaint();
@@ -7396,7 +7397,9 @@ pub(super) fn draw_network_details_page(bp: &mut BigPicture, ui: &Ui, f: &Frame)
         } else {
             None
         };
-        draw_cached_network_details_with_ipv6(bp, ui, f.view, f.pad, f.s, &snapshot, Some(ipv6), ethernet.as_ref());
+        let wifi_rate_kbps = readback.and_then(|group| group.link_rate_kbps);
+        draw_cached_network_details_with_ipv6(bp, ui, f.view, f.pad, f.s, &snapshot,
+            Some(ipv6), ethernet.as_ref(), wifi_rate_kbps);
     }
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     draw_cached_network_details(bp, ui, f.view, f.pad, f.s, &network_details::CachedNetwork {
@@ -7430,9 +7433,11 @@ mod w41_network_settings_tests {
             },
             ap: Some(net_diag::WifiBroadcast { ssid: "Fixture Broadcast".into(), signal: Some(23) }),
             ipv6: net_diag::WifiIpv6Readback::default(),
+            link_rate_kbps: Some(866_700),
         };
         let (ready, group) = scoped_default_network(Wifi::Connected, false, Some(&sample));
         let signal = group.unwrap().ap.as_ref().unwrap().signal;
+        assert_eq!(group.unwrap().link_rate_kbps, Some(866_700));
         assert_eq!(ready.ssid, Some("Fixture Broadcast"));
         assert_eq!(ready.ipv4, Some("192.0.2.34/24"));
         assert!(scoped_wifi_status(ready.link, ready.ssid, signal).contains("Fixture Broadcast (23%)"));

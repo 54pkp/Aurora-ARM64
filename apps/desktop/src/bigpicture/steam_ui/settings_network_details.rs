@@ -309,6 +309,26 @@ fn ethernet_has_link(status:EthernetStatus)->bool{
     matches!(status,EthernetStatus::Connected|EthernetStatus::NoInternet)
 }
 
+// Preserve exact decimal units (not Mi units or download bytes per second).
+fn link_rate_text(kbps: Option<u64>) -> Option<String> {
+    let kbps = kbps.filter(|rate| *rate > 0)?;
+    let whole = kbps / 1_000;
+    let remainder = kbps % 1_000;
+    if remainder == 0 {
+        Some(format!("{whole} Mbit/s"))
+    } else {
+        let fraction = format!("{remainder:03}");
+        Some(format!("{whole}.{} Mbit/s", fraction.trim_end_matches('0')))
+    }
+}
+
+fn wifi_rate_readout(input: &CachedNetwork<'_>, kbps: Option<u64>) -> Readout {
+    // The presentation never resurrects a cached rate on disconnect, an
+    // operation in flight, a mismatched association or an expired receipt.
+    let rate = current_routes(input).and(kbps);
+    route_readout(t!("Wi-Fi"), "wifi-rate", t!("Link speed"), link_rate_text(rate).as_deref())
+}
+
 fn ethernet_readouts(sample: &EthernetReadback) -> Vec<Readout> {
     let mut rows = vec![readout("wired-status", t!("Ethernet"), Some(ethernet_status(sample.status)))];
     if ethernet_has_link(sample.status) {
@@ -327,6 +347,8 @@ fn ethernet_readouts(sample: &EthernetReadback) -> Vec<Readout> {
             route_readout(interface, "wired-ipv6", "IPv6", v6.as_deref()),
             route_readout(interface, "wired-gw6", "IPv6 GW", gateway6.as_deref()),
             route_readout(interface, "wired-dns", "DNS", dns.as_deref()),
+            route_readout(interface, "wired-rate", t!("Link speed"),
+                link_rate_text(routes.and_then(|r| r.link_rate_kbps)).as_deref()),
         ]);
     }
     rows
@@ -574,7 +596,7 @@ fn info_id(key: &'static str) -> Id {
 
 fn retired_route_focus(current:Option<Id>,ipv6_present:bool,ethernet:Option<&EthernetReadback>)->Option<Id>{
     let current=current?;
-    let is_wired_route=["wired-ipv4","wired-gw4","wired-ipv6","wired-gw6","wired-dns"]
+    let is_wired_route=["wired-ipv4","wired-gw4","wired-ipv6","wired-gw6","wired-dns","wired-rate"]
         .into_iter().any(|key|current==info_id(key));
     if ethernet.is_none()&&(is_wired_route||current==info_id("wired-status")){
         return Some(back_id());
@@ -612,7 +634,7 @@ pub(super) fn draw(
     place: Place,
     snapshot: &CachedNetwork<'_>,
 ) -> BodyResult {
-    draw_with_ipv6(ui, focus, clip, span, start_y, scale, active, place, snapshot, None, None)
+    draw_with_ipv6(ui, focus, clip, span, start_y, scale, active, place, snapshot, None, None, None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -628,6 +650,7 @@ pub(super) fn draw_with_ipv6(
     snapshot: &CachedNetwork<'_>,
     ipv6: Option<CachedIpv6>,
     ethernet: Option<&EthernetReadback>,
+    wifi_rate_kbps: Option<u64>,
 ) -> BodyResult {
     let s = primitives::sanitize_scale(scale);
     let clip = clip.intersect(ui.clip_rect());
@@ -656,7 +679,7 @@ pub(super) fn draw_with_ipv6(
     let [status, ssid, ipv4, gateway, dns, clock] = project(snapshot);
     let extended = ipv6.map(|sample| project_ipv6(snapshot, sample));
     for readout in [status, ssid, ipv4, gateway].into_iter()
-        .chain(extended.into_iter().flatten()).chain([dns])
+        .chain(extended.into_iter().flatten()).chain([dns, wifi_rate_readout(snapshot, wifi_rate_kbps)])
         .chain(ethernet.into_iter().flat_map(ethernet_readouts)).chain([clock])
     {
         let layout = ReadoutLayout::new(&p, span, s, readout.label.as_ref(), &readout.value);
@@ -963,6 +986,36 @@ mod tests {
     }
 
     #[test]
+    fn w52_link_rates_are_scoped_read_only_and_retire_without_stale_values() {
+        use crate::bigpicture::system::net_diag::EthernetRoutes;
+        let dns = Vec::new();
+        let mut cached = fixture(&dns);
+        assert_eq!(wifi_rate_readout(&cached, Some(866_700)).value, "866.7 Mbit/s");
+        assert_eq!(wifi_rate_readout(&cached, Some(1)).value, "0.001 Mbit/s");
+        assert_eq!(wifi_rate_readout(&cached, None).value, t!("Unknown"));
+        cached.cache_active_ssid = Some("Other AP");
+        assert_eq!(wifi_rate_readout(&cached, Some(866_700)).value, t!("Unknown"));
+        cached.cache_active_ssid = cached.observed_ssid;
+        cached.address_receipt_current = false;
+        assert_eq!(wifi_rate_readout(&cached, Some(866_700)).value, t!("Unknown"));
+        cached.address_receipt_current = true;
+        cached.link = Link::Disconnected;
+        assert_eq!(wifi_rate_readout(&cached, Some(866_700)).value, t!("Unknown"));
+        let wired = EthernetReadback {
+            status: EthernetStatus::Connected,
+            routes: Some(EthernetRoutes { link_rate_kbps: Some(2_500_000), ..Default::default() }),
+        };
+        assert_eq!(ethernet_readouts(&wired).last().unwrap().value, "2500 Mbit/s");
+        let lost = EthernetReadback { status: EthernetStatus::Disconnected, ..wired.clone() };
+        assert_eq!(ethernet_readouts(&lost).len(), 1);
+        assert_eq!(retired_route_focus(Some(info_id("wired-rate")), true, Some(&lost)),
+            Some(info_id("wired-status")));
+        assert_eq!(retired_route_focus(Some(info_id("wired-rate")), true, None), Some(back_id()));
+        let ambiguous = EthernetReadback { routes: None, ..wired };
+        assert_eq!(ethernet_readouts(&ambiguous).last().unwrap().value, t!("Unknown"));
+    }
+
+    #[test]
     fn w51_wired_routes_validate_both_families_and_rebind_only_retired_focus(){
         use crate::bigpicture::system::net_diag::EthernetRoutes;
         let invalid=EthernetReadback{status:EthernetStatus::Connected,routes:Some(EthernetRoutes{
@@ -970,13 +1023,14 @@ mod tests {
             ipv6:Some(("2001:db8::1".parse().unwrap(),129)),
             gateway6:Some("::".parse().unwrap()),
             dns:vec!["bad".into(),"::".into(),"2001:db8::53".into(),"192.0.2.53".into()],
+            link_rate_kbps: None,
         })};
         let fields=ethernet_readouts(&invalid);
         assert!(fields[1..5].iter().all(|field|field.value==t!("Unknown")));
         assert_eq!(fields[5].value,"2001:db8::53, 192.0.2.53");
         let ambiguous=EthernetReadback{status:EthernetStatus::NoInternet,routes:None};
         let fields=ethernet_readouts(&ambiguous);
-        assert_eq!(fields.len(),6);
+        assert_eq!(fields.len(),7);
         assert_eq!(fields[0].value,t!("Connected without Internet"));
         assert!(fields[1..].iter().all(|field|field.value==t!("Unknown")));
         let stale=EthernetReadback{status:EthernetStatus::Disconnected,..invalid};
@@ -1019,7 +1073,7 @@ mod tests {
         let wifi_dns=Vec::new();
         let cached=fixture(&wifi_dns);
         check_long_cached_readout(info_id("wired-dns"), &route_label(t!("Ethernet"), "DNS"), &value, 3, |ui,focus,pane,span,origin,s|{
-            let body=draw_with_ipv6(ui,focus,pane,span,origin,s,true,Place::Page,&cached,None,Some(&wired));
+            let body=draw_with_ipv6(ui,focus,pane,span,origin,s,true,Place::Page,&cached,None,Some(&wired),None);
             assert_eq!(body.action,None);
             body.next_y
         });
@@ -1416,7 +1470,7 @@ mod tests {
             gateway: None,
         };
         check_long_cached_readout(info_id("ipv6"), &route_label(t!("Wi-Fi"), "IPv6"), value, 2, |ui, focus, pane, span, origin, s| {
-            let body = draw_with_ipv6(ui, focus, pane, span, origin, s, true, Place::Page, &input, Some(ip), None);
+            let body = draw_with_ipv6(ui, focus, pane, span, origin, s, true, Place::Page, &input, Some(ip), None, None);
             assert_eq!(body.action, None);
             body.next_y
         });
