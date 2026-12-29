@@ -778,6 +778,12 @@ pub(crate) use const_label;
     saver_dst = system_dst / "display_ergonomics"
     saver_dst.mkdir()
     shutil.copyfile(system_src / "display_ergonomics" / "saver.rs", saver_dst / "saver.rs")
+    # display_ergonomics declares the real ambient policy with
+    # #[path = "controls/ambient_light.rs"], including in cfg(test).
+    # Keep its actual sibling path and all synthetic IIO/cache tests intact.
+    controls_dst = system_dst / "controls"
+    controls_dst.mkdir()
+    shutil.copyfile(system_src / "controls" / "ambient_light.rs", controls_dst / "ambient_light.rs")
 
 
 def _write_resume_project(project: Path) -> None:
