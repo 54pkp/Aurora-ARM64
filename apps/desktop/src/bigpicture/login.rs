@@ -288,7 +288,7 @@ fn read_recovery_paint(ctx: &egui::Context) -> Option<RecoveryPaint> {
     ctx.data(|d| d.get_temp(marker))
 }
 fn preferred_recovery_id(scope:RecoveryScope)->Id {
-    (if scope.2 {err_offline_id()}else{err_retry_id()}).with(scope)
+    (if scope.1.is_none() {err_cancel_id()} else if scope.2 {err_offline_id()}else{err_retry_id()}).with(scope)
 }
 fn err_auto_id() -> Id {
     Id::unique("bp-login-err-auto")
@@ -938,7 +938,7 @@ fn show_inner(bp: &mut BigPicture, app: &mut SteamApp, ui: &mut Ui) {
         if screen_kind == LoginScreen::ConnectionError {
             let marker=recovery_paint_key(&ctx);
             let scope=app.login.connection_visit().zip(app.login.connection_error.as_ref())
-                .map(|(visit,err)|(visit,app.login.saved_focus,err.offline_ready));
+                .map(|(visit,err)|(visit,crate::offline_ui::recovery_account(app,&err.account).map(|a|a.steam_id),err.offline_ready));
             if let Some(scope)=scope.filter(|_|super::handoff::focused(&ctx)) {
                 let frame=ctx.cumulative_frame_nr();
                 let witness=ctx.data_mut(|d|{
@@ -1876,7 +1876,9 @@ fn draw_connection_error(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> Opt
     use crate::offline_ui::ConnectionChoice as Choice;
     let err = f.app.login.connection_error.clone()?;
     let visit = f.app.login.connection_visit()?;
-    let scope = (visit, f.app.login.saved_focus, err.offline_ready);
+    let who = crate::offline_ui::recovery_account(f.app, &err.account);
+    let scope = (visit, who.map(|account| account.steam_id), err.offline_ready);
+    let can_retry = who.is_some();
     let retry = if err.offline_ready { Kind::Secondary } else { Kind::Primary };
     let mut buttons = vec![
         (err_retry_id(), Some(icons::REFRESH), t!("Retry connection"), retry, Choice::Retry),
@@ -1893,15 +1895,13 @@ fn draw_connection_error(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> Opt
     let p = ui.painter().clone();
     let steam_skin = bp.is_steam_skin();
     let ink = LoginInk::new(steam_skin, &f.t);
-    let subtitle = f.app.login.recovery_notice.map_or_else(
-        || t!("Aurora can't reach the Steam servers right now."), crate::login::RecoveryNotice::label);
+    let subtitle = if !can_retry { crate::login::RecoveryNotice::AccountChanged.label() }
+        else { f.app.login.recovery_notice.map_or_else(
+            || t!("Aurora can't reach the Steam servers right now."), crate::login::RecoveryNotice::label) };
     let error=recovery_reason(&crate::login::login_error_text(&err.message));
     // An ambiguous or changed saved account cannot lend another account's
     // display name to this card.
-    let mut who=f.app.saved.iter().filter(|a|a.account_name.eq_ignore_ascii_case(&err.account)
-        && f.app.login.saved_focus.is_none_or(|owner|owner==a.steam_id));
-    let first=who.next();
-    let name=first.filter(|_|who.next().is_none()).map(|a|a.persona_name.as_str())
+    let name=who.map(|a|a.persona_name.as_str())
         .filter(|name|!name.is_empty()).unwrap_or(&err.account);
     let labels=[t!("Connection error"),subtitle,error.as_str(),name];
     let notice_label=if err.offline_ready {
@@ -1926,22 +1926,23 @@ fn draw_connection_error(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> Opt
     let mut actions = crate::offline_ui::ConnectionActions::default();
     let clip = ui.clip_rect().intersect(f.view);
     for ((id, icon, label, kind, action), rect) in buttons.into_iter().zip(layout.buttons) {
+        let enabled = can_retry || action == Choice::Back;
         let activated = if steam_skin {
             let idle = if matches!(kind, Kind::Primary) {
                 zoo::ZooButtonState::PrimaryBlue
             } else {
                 zoo::ZooButtonState::Idle
             };
-            zoo::zoo_focus_button(ui, &mut bp.focus, id.with(scope), rect, f.view, icon, label, idle, false, true, s).activated
+            zoo::zoo_focus_button(ui, &mut bp.focus, id.with(scope), rect, f.view, icon, label, idle, false, enabled, s).activated
         } else {
             let hit = bp.focus.item(ui, id.with(scope), rect, f.view, Place::Page);
-            let shown = paint::pill(ui, &f.t, rect, icon, label, kind, &hit, s, None);
+            let shown = paint::pill(ui, &f.t, rect, icon, label, if enabled { kind } else { Kind::Muted }, &hit, s, None);
             if hit.focused {
                 bp.focus.ring_around(shown, shown.height() * 0.5);
             }
             hit.activated
         };
-        if activated && armed && ui.is_enabled() && ui.is_visible() && rect.is_positive() && clip.contains_rect(rect) {
+        if enabled && activated && armed && ui.is_enabled() && ui.is_visible() && rect.is_positive() && clip.contains_rect(rect) {
             actions.record(action);
         }
     }
@@ -1968,7 +1969,7 @@ fn draw_connection_error(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> Opt
                 zoo::ZooToggleState {
                     on: f.app.prefs.auto_offline,
                     focused: hit.focused,
-                    disabled: false,
+                    disabled: !can_retry,
                 },
                 if f.app.prefs.auto_offline { 1.0 } else { 0.0 },
                 s,
@@ -1983,8 +1984,9 @@ fn draw_connection_error(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> Opt
         } else {
             p.rect_filled(row_r, paint::radius(12.0 * s), w::mix(f.t.surface, f.t.raised, 0.4 + 0.5 * hit.glow));
             let check_r = Rect::from_center_size(pos2(row_r.left() + 26.0 * s, row_r.center().y), vec2(26.0 * s, 26.0 * s));
-            p.rect_filled(check_r, paint::radius(7.0 * s), if f.app.prefs.auto_offline { f.t.accent } else { f.t.surface });
-            p.rect_stroke(check_r, paint::radius(7.0 * s), Stroke::new(1.5 * s, f.t.accent), StrokeKind::Inside);
+            let accent = if can_retry { f.t.accent } else { f.t.text_faint };
+            p.rect_filled(check_r, paint::radius(7.0 * s), if f.app.prefs.auto_offline { accent } else { f.t.surface });
+            p.rect_stroke(check_r, paint::radius(7.0 * s), Stroke::new(1.5 * s, accent), StrokeKind::Inside);
             if f.app.prefs.auto_offline {
                 p.text(check_r.center(), Align2::CENTER_CENTER, icons::CHECK, w::font(20.0 * s), f.t.on_accent);
             }
@@ -1998,7 +2000,7 @@ fn draw_connection_error(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> Opt
                 bp.focus.ring_around(row_r, 12.0 * s);
             }
         }
-        toggle_auto = hit.activated && armed && ui.is_enabled() && ui.is_visible()
+        toggle_auto = can_retry && hit.activated && armed && ui.is_enabled() && ui.is_visible()
             && row_r.is_positive() && clip.contains_rect(row_r);
     } else {
         let font=w::font(17.0*s);
@@ -2021,6 +2023,23 @@ fn draw_connection_error(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> Opt
         ui.ctx().request_repaint();
     }
     Some(preferred_recovery_id(scope))
+}
+
+#[cfg(test)]
+#[test]
+fn w51_recovery_account_loss_prefers_cancel_and_replacement_requires_new_paint() {
+    let initial = (12, Some(7), true);
+    let missing = (12, None, true);
+    let replaced = (12, Some(8), true);
+    let previous = RecoveryPaint::observe(None, initial, 10);
+    assert_eq!(preferred_recovery_id(missing), err_cancel_id().with(missing));
+    let stale = RecoveryPaint::observe(Some(previous), missing, 12);
+    assert!(!stale.armed(missing, 12));
+    assert!(!stale.armed(initial, 13));
+    let refreshed = RecoveryPaint::observe(Some(stale), replaced, 14);
+    assert!(!refreshed.armed(replaced, 14));
+    assert!(refreshed.armed(replaced, 15));
+    assert_ne!(preferred_recovery_id(initial), preferred_recovery_id(replaced));
 }
 
 #[cfg(test)]
@@ -2167,7 +2186,9 @@ fn splash_action_layout(
 }
 
 fn draw_splash(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> Option<Id> {
-    let can_offline = f.app.login.can_start_offline_now();
+    let who = f.app.login.signing_in.as_deref()
+        .and_then(|account| crate::offline_ui::recovery_account(f.app, account));
+    let can_offline = who.is_some() && f.app.login.can_start_offline_now();
     // Avatar, label, progress bar and action row occupy at most 258 points (322 if stacked).
     let raw_s = f.s.min(f.view.height().max(1.0) / 282.0);
     let offline_nat = can_offline.then(|| paint::pill_width(ui, true, t!("Start in offline mode"), raw_s).max(220.0 * raw_s));
@@ -2178,12 +2199,6 @@ fn draw_splash(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> Option<Id> {
     f.s = f.s.min(f.view.height().max(1.0) / needed_h);
     let s = f.s;
     let p = ui.painter().clone();
-    let who = f
-        .app
-        .login
-        .signing_in
-        .clone()
-        .and_then(|a| f.app.saved.iter().find(|acc| acc.account_name == a).cloned());
     let cy = f.view.center().y;
     let mut y = cy - (if stacked { 161.0 } else { 129.0 }) * s;
 
@@ -2249,7 +2264,8 @@ fn draw_splash(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> Option<Id> {
     let offline_w = can_offline.then(|| paint::pill_width(ui, true, t!("Start in offline mode"), s).max(220.0 * s));
     let cancel_w = paint::pill_width(ui, false, t!("Cancel"), s).max(180.0 * s);
     let (offline_r, cancel_r) = splash_action_layout(f.view, f.pad, s, y, offline_w, cancel_w);
-    let visit = f.app.login.splash_recovery_visit();
+    let owner = who.map(|account| account.steam_id);
+    let visit = (f.app.login.splash_recovery_visit(), owner, can_offline);
     let scoped_offline = splash_offline_id().with(visit);
     let scoped_cancel = splash_cancel_id().with(visit);
     let offline_clicked = offline_r.is_some_and(|r| {
