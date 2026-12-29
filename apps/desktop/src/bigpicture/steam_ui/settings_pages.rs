@@ -3193,7 +3193,7 @@ mod row_renderer {
                                 &card.title, &card.details, &card.total, field_label_font.clone(), field_note_font.clone());
                             let r = column.next(&mut y, layout.height, row_gap);
                             let (id, hit, shown) = register_row(bp, &child, &mut rendered_rows,
-                                &mut first_row, &mut reveal, &value, &label);
+                                &mut first_row, &mut reveal, &value, r, &label);
                             if id == card.row_id() && shown.intersect(row_clip).is_positive() {
                                 let p = q.with_clip_rect(shown.intersect(row_clip));
                                 let art = layout.art_rect(shown);
