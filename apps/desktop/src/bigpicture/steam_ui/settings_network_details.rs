@@ -395,24 +395,48 @@ pub(super) fn draw_cached_back(
     let width = (span.max - span.min).max(0.0);
     let pad = (14.0 * s).min(width * 0.16);
     let t_scale = settings_paint::text_scale_factor(settings_paint::settings_text_scale_pct(p.ctx()));
-    let caret = p.layout_no_wrap(
+    let back_icon = p.layout_no_wrap(
         icons::CARET_LEFT.to_owned(),
         w::font(SpTypography::ACTIVITY_META * s),
         egui::Color32::PLACEHOLDER,
     );
     let inner = (width - 2.0 * pad).max(1.0);
-    let caret = (inner >= caret.size().x + 44.0 * s).then_some(caret);
+    let caret = (inner >= back_icon.size().x + 44.0 * s).then(|| Arc::clone(&back_icon));
+    let text_font = settings_paint::with_text_scale(w::font(SpTypography::FIELD_LABEL * s), t_scale);
+    let layout = |text: &str, available: f32| {
+        let mut job = LayoutJob::simple(
+            text.to_owned(), text_font.clone(), egui::Color32::PLACEHOLDER, available.max(1.0),
+        );
+        job.wrap.break_anywhere = true;
+        p.layout_job(job)
+    };
     let available = inner - caret.as_ref().map_or(0.0, |g| g.size().x + 8.0 * s);
-    let mut title_job = LayoutJob::simple(
-        title.to_owned(),
-        settings_paint::with_text_scale(w::font(SpTypography::FIELD_LABEL * s), t_scale),
-        egui::Color32::PLACEHOLDER,
-        available.max(1.0),
-    );
-    title_job.wrap.break_anywhere = true;
-    let title = p.layout_job(title_job);
-    let text_h = caret.as_ref().map_or(title.size().y, |g| title.size().y.max(g.size().y));
-    let rect = super::settings_detail_row(span, top, 48.0_f32.max(text_h.ceil() / s + 14.0), s);
+    let expanded = layout(title, available);
+    let text_h = caret.as_ref().map_or(expanded.size().y, |g| expanded.size().y.max(g.size().y));
+    let nominal = paint::row_height(48.0_f32.max(text_h.ceil() / s + 14.0), s);
+    let view_h = clip.height();
+    let (label, caret, height) = if nominal > view_h
+        && view_h >= paint::MIN_HIT_TARGET_PX && width >= paint::MIN_HIT_TARGET_PX
+    {
+        // Derive compactness from the entire body, not the current scroll
+        // slice. A descriptive caption taller than the body could never
+        // pass the fully-revealed Back gate. The page header names the leaf;
+        // keep the full caption when it fits, otherwise label the action.
+        let unsqueezed = layout(title, inner);
+        let fits = |g: &Galley| g.size().x <= inner && g.size().y.ceil() <= view_h;
+        let (label, caret) = if fits(&unsqueezed) {
+            (Some(unsqueezed), None)
+        } else {
+            let short = layout(t!("Back"), inner);
+            if fits(&short) { (Some(short), None) } else { (None, Some(back_icon)) }
+        };
+        let shown_h = label.as_ref().or(caret.as_ref()).map_or(0.0, |g| g.size().y);
+        let height = (shown_h.ceil() + 4.0 * s).clamp(paint::MIN_HIT_TARGET_PX, view_h);
+        (label, caret, height)
+    } else {
+        (Some(expanded), caret, nominal)
+    };
+    let rect = Rect::from_min_max(pos2(span.min, top), pos2(span.max.max(span.min), top + height));
     let shown = rect.is_positive() && clip.contains_rect(rect);
     let hit = focus.item(ui, id, rect, if active && shown { clip } else { Rect::NOTHING }, place);
     if let Some(response) = hit.response {
@@ -450,7 +474,9 @@ pub(super) fn draw_cached_back(
             let point = pos2(x, rect.center().y);
             p.galley(align.anchor_size(point, g.size()).min, g, color);
         };
-        draw(title, rect.left() + pad, Align2::LEFT_CENTER);
+        if let Some(g) = label {
+            draw(g, rect.left() + pad, Align2::LEFT_CENTER);
+        }
         if let Some(g) = caret {
             draw(g, rect.right() - pad, Align2::RIGHT_CENTER);
         }
@@ -683,6 +709,97 @@ pub(super) fn check_cached_back_reveal(
             }
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn w52_cached_back_reveals_and_activates_in_short_scaled_body() {
+    let screen = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(480.0, 360.0));
+    let pane = Rect::from_min_size(pos2(250.0, 170.0), egui::vec2(132.0, 54.0));
+    let caption = "Details of the most recent locally cached status publication".repeat(3);
+    let id = back_id();
+    for scale in [1.0_f32, 1.25, 1.42, 1.5] {
+        for pct in [100_u8, 125, 150] {
+            let ctx = egui::Context::default();
+            settings_paint::publish_native_text_scale(&ctx, pct);
+            let mut focus = Focus::default();
+            focus.current = Some(id);
+            // A partly shown row reveals; a passive copy and a body
+            // below the physical touch floor cannot activate the row.
+            for (clip, origin, active, press, expected) in [
+                (pane, pane.top() - 8.0, true, true, false),
+                (pane, pane.top(), false, true, false),
+                (pane, pane.top(), true, false, false),
+                (pane, pane.top(), true, true, true),
+                (pane.with_max_y(pane.top() + 43.0), pane.top(), true, true, false),
+            ] {
+                let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    focus.begin(ui, None, press);
+                    let (rect, action) = draw_cached_back(
+                        ui, &mut focus, id, clip, pane.x_range(), origin, scale, active, Place::Page, &caption,
+                    );
+                    assert!(rect.height() >= paint::MIN_HIT_TARGET_PX);
+                    assert_eq!(action, expected);
+                    assert_eq!(focus.current, Some(id));
+                    if expected {
+                        assert!(clip.contains_rect(rect), "a full row fits once revealed");
+                        assert!(!focus.moved);
+                    }
+                    if origin < clip.top() {
+                        assert!(focus.moved, "the first A must reveal, not go Back");
+                    }
+                });
+                if expected {
+                    assert!(out.shapes.iter().any(|shape| match &shape.shape {
+                        egui::Shape::Text(text) => !text.galley.elided
+                            && (text.galley.job.text == t!("Back")
+                                || text.galley.job.text == icons::CARET_LEFT),
+                        _ => false,
+                    }), "short viewport needs a legible Back affordance");
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w52_cached_back_short_body_keeps_a_real_pointer_target() {
+    use egui::{Event, Modifiers, PointerButton};
+    let screen = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(480.0, 360.0));
+    let pane = Rect::from_min_size(pos2(250.0, 170.0), egui::vec2(132.0, 54.0));
+    let tiny = pane.with_max_y(pane.top() + 43.0);
+    let caption = "Long descriptive cached Bluetooth overview caption".repeat(4);
+    let ctx = egui::Context::default();
+    settings_paint::publish_native_text_scale(&ctx, 150);
+    let id = super::bluetooth_overview::back_id();
+    let mut focus = Focus::default();
+    let mut frame = |clip: Rect, events: Vec<Event>| {
+        let mut action = false;
+        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+            focus.begin(ui, None, false);
+            action = draw_cached_back(
+                ui, &mut focus, id, clip, pane.x_range(), pane.top(), 1.5, true, Place::Page, &caption,
+            ).1;
+        }).textures_delta.clear();
+        action
+    };
+    assert!(!frame(pane, vec![]));
+    let rect = ctx.read_response(id).expect("fully visible compact target").interact_rect;
+    assert!(pane.contains_rect(rect));
+    assert!(rect.height() >= paint::MIN_HIT_TARGET_PX);
+    let point = rect.center();
+    let click = |pressed| Event::PointerButton {
+        pos: point,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    assert!(!frame(pane, vec![Event::PointerMoved(point), click(true)]));
+    assert!(frame(pane, vec![click(false)]));
+    assert!(!frame(tiny, vec![]));
+    assert!(!frame(tiny, vec![click(true)]));
+    assert!(!frame(tiny, vec![click(false)]));
 }
 
 #[cfg(test)]
