@@ -334,6 +334,24 @@ impl ChargeView {
         }
     }
 }
+impl ChargeJournal {
+    fn probe_readback(&self, cap: Option<&armada_power::ChargeCapability>) -> Option<(bool, u8)> {
+        cap.map(|c| (c.generation == self.request.before.generation, c.threshold_pct))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn observe_completed_probe(&mut self, probe: &armada_power::ChargeProbe, started: Instant,
+        sampled: Instant) {
+        let Some(result) = self.result else { return; };
+        let cap = match probe {
+            armada_power::ChargeProbe::Writable(cap) => Some(cap),
+            _ => None,
+        };
+        let readback = self.probe_readback(cap);
+        self.evidence.observe_completed_probe(result, readback, started, sampled);
+    }
+}
+
 impl ChargeProbeMemo {
     #[cfg(any(test, target_os = "linux"))]
     fn due(&self, now: Instant) -> bool {
@@ -415,8 +433,21 @@ fn refresh_charge_probe(f: &Frame, ctx: &egui::Context, gate: &ChargeGate) -> Ch
                         && d.get_temp::<ChargeProbeMemo>(cap_key())
                             .is_some_and(|m| m.scope == scope && m.request == now && m.running)
                     {
+                        let sampled = Instant::now();
+                        let ticket = CHARGE_REQUEST.load(std::sync::atomic::Ordering::Acquire);
+                        // A completed negative read must retire the receipt even if the
+                        // foreground skips this frame and re-probes before drawing it.
+                        if let Some(mut journal) = d.get_temp::<ChargeJournal>(journal_key())
+                            .filter(|j| j.scope == scope && j.request.ticket == ticket)
+                        {
+                            let old_evidence = journal.evidence;
+                            journal.observe_completed_probe(&value, now, sampled);
+                            if journal.evidence != old_evidence {
+                                d.insert_temp(journal_key(), journal);
+                            }
+                        }
                         d.insert_temp(cap_key(), ChargeProbeMemo {
-                            scope, request: now, running: false, observed: Some((Instant::now(), value)),
+                            scope, request: now, running: false, observed: Some((sampled, value)),
                         });
                     }
                 });
@@ -466,6 +497,14 @@ struct ChargeReceiptEvidence {
 }
 
 impl ChargeReceiptEvidence {
+    #[cfg(any(test, target_os = "linux"))]
+    fn observe_completed_probe(&mut self, result: armada_power::ChargeResult,
+        readback: Option<(bool, u8)>, started: Instant, sampled: Instant) {
+        let current = readback.filter(|_| charge_probe_fresh(started, sampled, sampled));
+        // This is a completed observation, not a scheduled or running probe.
+        self.project(Some(result), true, current, false);
+    }
+
     fn project(&mut self, result: Option<armada_power::ChargeResult>, same_policy: bool,
         current: Option<(bool, u8)>, fresh_probe_pending: bool) -> ChargeReceiptView {
         use armada_power::ChargeResult::Unconfirmed;
@@ -801,7 +840,7 @@ pub(super) fn power_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
     if let Some(mut j) = journal {
         use armada_power::ChargeResult::*;
         use ChargeReceiptView::*;
-        let current = cap.as_ref().zip(actual).map(|(c, pct)| (c.generation == j.request.before.generation, pct));
+        let current = j.probe_readback(cap.as_ref().filter(|_| actual.is_some()));
         let fresh_probe_pending = matches!(&charge, ChargeView::Waiting | ChargeView::Stale);
         let old_evidence = j.evidence;
         let same_policy = prefs.same_charge(j.saved) && saved == Some(j.request.policy);
@@ -1882,6 +1921,50 @@ mod w16_charge_pref_tests{
         assert!(!failure.lost_failure_value);
         assert_eq!(failure.project(Some(Unconfirmed(Some(70))), true, None, false), Outcome(Unconfirmed(None)));
         assert_eq!(failure.project(Some(Unconfirmed(Some(70))), true, Some((true, 70)), false), Outcome(Unconfirmed(None)));
+    }
+
+    #[test]
+    fn w52_charge_refresh_retires_unpainted_bad_readback_without_resurrecting() {
+        use armada_power::ChargeResult::{AlreadyObserved, Applied};
+        use ChargeReceiptView::{Expired, Outcome, Verifying};
+
+        let start = Instant::now();
+        let sampled = start + Duration::from_secs(1);
+        let readback = Some((true, 80));
+        for result in [Applied(80), AlreadyObserved(80)] {
+            for (completed, at) in [
+                (None, sampled),              // provider/battery read unavailable
+                (Some((false, 80)), sampled), // restarted daemon or replacement target
+                (Some((true, 75)), sampled),  // changed hardware threshold
+                (readback, start + CHARGE_CAP_TTL), // completed too late to trust
+            ] {
+                let mut evidence = ChargeReceiptEvidence::default();
+                assert_eq!(evidence.project(Some(result), true, readback, false), Outcome(result));
+                // The bad result is published in the background; no row paints it.
+                evidence.observe_completed_probe(result, completed, start, at);
+                assert_eq!(evidence.project(Some(result), true, None, true), Expired);
+                assert_eq!(evidence.project(Some(result), true, readback, false), Expired);
+            }
+
+            let mut healthy = ChargeReceiptEvidence::default();
+            assert_eq!(healthy.project(Some(result), true, None, true), Verifying);
+            healthy.observe_completed_probe(result, readback, start, sampled);
+            assert_eq!(healthy.project(Some(result), true, readback, false), Outcome(result));
+        }
+    }
+
+    #[test]
+    fn w52_charge_refresh_drops_unpainted_failure_value_without_losing_failure() {
+        use armada_power::ChargeResult::Unconfirmed;
+        use ChargeReceiptView::Outcome;
+
+        let start = Instant::now();
+        let result = Unconfirmed(Some(70));
+        let mut evidence = ChargeReceiptEvidence::default();
+        assert_eq!(evidence.project(Some(result), true, Some((true, 70)), false), Outcome(result));
+        evidence.observe_completed_probe(result, None, start, start + Duration::from_secs(1));
+        assert_eq!(evidence.project(Some(result), true, None, true), Outcome(Unconfirmed(None)));
+        assert_eq!(evidence.project(Some(result), true, Some((true, 70)), false), Outcome(Unconfirmed(None)));
     }
 
     #[test]
