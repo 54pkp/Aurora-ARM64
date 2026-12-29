@@ -24,6 +24,8 @@ pub mod held;
 
 mod failure;
 pub(crate) use failure::Failure;
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(crate) mod schedule;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct InstallRequest {
@@ -653,6 +655,68 @@ pub fn per_game_gameplay_throttle(id: AppId) -> GameplayThrottleOverride {
         .get(&id).copied().unwrap_or_default()
 }
 
+// Read the actual running-game rules from one library snapshot. The download
+// target AppId is intentionally not an input to this selection.
+pub(crate) fn playing_gameplay_throttle(
+    foreground: Option<AppId>, others: &HashSet<AppId>,
+) -> (bool, GameplayThrottleOverride) {
+    let rules = PER_GAME_GAMEPLAY_THROTTLE.read().unwrap_or_else(|e| e.into_inner());
+    resolve_playing_gameplay_throttle(foreground, others, |id| {
+        rules.get(&id).copied().unwrap_or_default()
+    })
+}
+
+fn resolve_playing_gameplay_throttle(
+    foreground: Option<AppId>, others: &HashSet<AppId>,
+    rule: impl Fn(AppId) -> GameplayThrottleOverride,
+) -> (bool, GameplayThrottleOverride) {
+    use GameplayThrottleOverride::{AlwaysAllow, NeverAllow, UseGlobal};
+    let mut unique = foreground.into_iter().chain(others.iter().copied().filter(|id| Some(*id) != foreground));
+    let Some(first) = unique.next() else { return (false, UseGlobal); };
+    let first_rule = if first == 0 { UseGlobal } else { rule(first) };
+    let mut many = false;
+    let mut denied = first_rule == NeverAllow;
+    for id in unique {
+        many = true;
+        denied |= id != 0 && rule(id) == NeverAllow;
+    }
+    let selected = if denied { NeverAllow }
+        else if many { UseGlobal } // Never infer a multi-game AlwaysAllow override.
+        else if first_rule == AlwaysAllow { AlwaysAllow }
+        else { UseGlobal };
+    (true, selected)
+}
+
+#[cfg(test)]
+#[test]
+fn w52_gameplay_throttle_selects_running_game_not_download_target() {
+    use GameplayThrottleOverride::*;
+    let rule = |id| match id { 10 => AlwaysAllow, 20 => NeverAllow, 30 => AlwaysAllow, _ => UseGlobal };
+    let set = |ids: &[AppId]| ids.iter().copied().collect::<HashSet<_>>();
+    assert_eq!(resolve_playing_gameplay_throttle(Some(10), &set(&[10]), rule), (true, AlwaysAllow));
+    assert_eq!(resolve_playing_gameplay_throttle(Some(20), &set(&[20]), rule), (true, NeverAllow));
+    assert_eq!(resolve_playing_gameplay_throttle(None, &set(&[10]), rule), (true, AlwaysAllow));
+    assert_eq!(resolve_playing_gameplay_throttle(Some(10), &set(&[20]), rule), (true, NeverAllow));
+    assert_eq!(resolve_playing_gameplay_throttle(Some(10), &set(&[30]), rule), (true, UseGlobal));
+    assert_eq!(resolve_playing_gameplay_throttle(None, &set(&[0, 10]), rule), (true, UseGlobal));
+    assert_eq!(resolve_playing_gameplay_throttle(Some(40), &set(&[]), rule), (true, UseGlobal));
+    assert_eq!(resolve_playing_gameplay_throttle(None, &set(&[]), rule), (false, UseGlobal));
+    // B's rule does not govern an A-present worker; it is not in the input.
+    let mut policy = ThrottlePolicy { allow_while_playing: false, ..Default::default() };
+    let (is_playing, per_game_override) = resolve_playing_gameplay_throttle(Some(10), &set(&[]), rule);
+    let mut ctx = ThrottleContext { is_playing, per_game_override,
+        trigger: DownloadTriggerKind::AdmittedBackground, ..Default::default() };
+    assert!(evaluate_throttle(&policy, &ctx).is_allowed());
+    policy.allow_while_playing = true;
+    ctx.per_game_override = resolve_playing_gameplay_throttle(Some(20), &set(&[]), rule).1;
+    assert!(!evaluate_throttle(&policy, &ctx).is_allowed());
+    ctx.trigger = DownloadTriggerKind::Manual;
+    assert!(evaluate_throttle(&policy, &ctx).is_allowed());
+    ctx.trigger = DownloadTriggerKind::AdmittedBackground;
+    ctx.is_playing = false;
+    assert!(evaluate_throttle(&policy, &ctx).is_allowed());
+}
+
 /// Store the active bandwidth/schedule throttle policy used by new downloads.
 pub fn set_active_throttle_policy(policy: ThrottlePolicy) {
     ACTIVE_THROTTLE_POLICY.write().unwrap_or_else(|e| e.into_inner()).publish(policy);
@@ -869,6 +933,21 @@ pub fn speed_limit_kbps() -> u64 {
 /// Read the currently configured bandwidth/schedule throttle policy.
 pub fn active_throttle_policy() -> ThrottlePolicy {
     ACTIVE_THROTTLE_POLICY.read().unwrap_or_else(|e| e.into_inner()).policy
+}
+
+// Only new native automatic queue writes spend this gate. The committed
+// transfer path and explicit human commands retain their own authority.
+// A settings change cannot interleave between the policy read and the
+// commit point supplied by the actor.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(crate) fn with_automatic_admission<T>(write: impl FnOnce() -> T) -> Option<T> {
+    let live = ACTIVE_THROTTLE_POLICY.read().unwrap_or_else(|e| e.into_inner());
+    schedule::admit(&live.policy, schedule::local_now, write)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(crate) fn automatic_admission_now() -> bool {
+    with_automatic_admission(|| ()).is_some()
 }
 
 /// Evaluate the globally configured [`ThrottlePolicy`] against `ctx`.
