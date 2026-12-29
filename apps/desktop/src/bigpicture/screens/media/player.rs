@@ -380,16 +380,22 @@ fn playback_readback_ms(seconds: f64, duration: f64) -> String {
     // actual microsecond boundaries.
     let ms=((seconds.min(duration)*1_000_000.0).round() as u64)/1000;
     if duration<1.0 || ms%1000!=0 { format_trim_ms(ms) }
-    else { playback_time(seconds.min(duration)) }
+    else { playback_whole_seconds(ms / 1000) }
 }
 
-fn playback_time(seconds: f64) -> String {
-    let seconds = seconds.floor() as u64;
+// Use the very same corrected millisecond readback for the whole-second
+// branch. Flooring the pre-roundoff f64 could display one second earlier.
+fn playback_whole_seconds(seconds: u64) -> String {
     if seconds >= 3600 {
         format!("{:02}:{:02}:{:02}", seconds / 3600, seconds / 60 % 60, seconds % 60)
     } else {
         format!("{:02}:{:02}", seconds / 60, seconds % 60)
     }
+}
+
+#[cfg(test)]
+fn playback_time(seconds: f64) -> String {
+    playback_whole_seconds(seconds.floor() as u64)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1010,12 +1016,49 @@ fn playback_focus_live(raw_focused: bool, viewport_focused: Option<bool>,
     raw_focused && viewport_focused != Some(false) && minimized != Some(true) && !focus_lost_event
 }
 
+#[derive(Clone, Copy)]
+struct PlayerLayout {
+    area: Rect,
+    stage: Rect,
+    scale: f32,
+    bar: f32,
+    header: f32,
+}
+
+impl PlayerLayout {
+    fn new(area: Rect, clip: Rect, scale: f32, selection: bool) -> Option<Self> {
+        let area = visible_gallery_area(area, clip)?;
+        if !scale.is_finite() || scale <= 0.0 { return None; }
+        let scale = scale.max(0.1);
+        let bar = (if selection { (64.0 * scale).max(52.0) }
+            else { (108.0 * scale).max(88.0) }).min(area.height() * 0.42);
+        let header = if selection { (40.0 * scale).min(area.height() * 0.15) } else { 0.0 };
+        let stage = Rect::from_min_max(pos2(area.left(), area.top() + header), pos2(area.right(), area.bottom() - bar));
+        stage.is_positive().then_some(Self { area, stage, scale, bar, header })
+    }
+
+    fn ordinary_buttons_top(self) -> f32 { self.stage.bottom() + self.bar * 0.55 }
+
+    fn button_rect(self, top: f32, count: usize, index: usize, inset: f32) -> Rect {
+        if count == 0 || index >= count { return Rect::NOTHING; }
+        let width = self.area.width() / count as f32;
+        let left = self.area.left() + index as f32 * width;
+        // End the final control at the exact visible edge rather than a
+        // multiply/round that can push a focused Back one ulp out of clip.
+        let right = if index + 1 == count { self.area.right() } else { left + width };
+        Rect::from_min_max(pos2(left, top), pos2(right, self.area.bottom())).shrink(inset)
+    }
+}
+
 pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) -> bool {
     let Some(mut s) = bp.media.local_player.take() else { return false; };
+    let visible_area = visible_gallery_area(area, ui.clip_rect());
+    let layout = PlayerLayout::new(area, ui.clip_rect(), f.s, s.selection.is_some());
+    let area = visible_area.unwrap_or(area);
     // Paintability is independent of authority: if a visible UI is disabled
     // or loses window focus we must still replace the previous image with black.
-    let paintable = ui.is_visible() && area.intersect(ui.clip_rect()).is_positive();
-    let visible = ui.is_enabled() && paintable && ui.ctx().input(|i| playback_focus_live(
+    let paintable = ui.is_visible() && visible_area.is_some();
+    let visible = ui.is_enabled() && paintable && layout.is_some() && ui.ctx().input(|i| playback_focus_live(
         i.raw.focused, i.viewport().focused, i.viewport().minimized,
         i.raw.events.iter().any(|event| matches!(event, egui::Event::WindowFocused(false))),
     ));
@@ -1111,12 +1154,18 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
         return true;
     }
 
-    let scale = f.s.max(0.1);
+    // A valid session can reach here only with a positive visible layout.
+    // Keep the same clip authority for both image and action rectangles.
+    let Some(layout) = layout else {
+        s.close();
+        bp.media.local_player = Some(s);
+        ui.ctx().request_repaint_after(SETTLE);
+        return true;
+    };
+    let scale = layout.scale;
     let preview = s.selection.as_ref();
-    let bar = (if preview.is_some() { (64.0 * scale).max(52.0) }
-        else { (108.0 * scale).max(88.0) }).min(area.height() * 0.42);
-    let header = if preview.is_some() { (40.0 * scale).min(area.height() * 0.15) } else { 0.0 };
-    let stage = Rect::from_min_max(pos2(area.left(), area.top() + header), pos2(area.right(), area.bottom() - bar));
+    let header = layout.header;
+    let stage = layout.stage;
     let clip = ui.clip_rect().intersect(area);
     let painter = ui.painter().with_clip_rect(clip);
     painter.rect_filled(area, 0.0, Color32::BLACK);
@@ -1183,7 +1232,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
             (10, sound_label, current_picture && sound_available && !sound, Some(ButtonIntent::SelectionSound)),
             (3, t!("Back to trim"), true, None),
         ];
-        let width = area.width()/controls.len() as f32;
+        let count = controls.len();
         let mut chosen = None;
         let frame_nr = ui.ctx().cumulative_frame_nr();
         let (pressed, pointer_busy, pointer_context_live) = ui.input(|input| {
@@ -1194,8 +1243,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
                 input.raw.focused && !cancelled)
         });
         for (i,(slot,label,enabled,intent)) in controls.into_iter().enumerate() {
-            let left=area.left()+i as f32*width;
-            let rect=Rect::from_min_max(pos2(left,stage.bottom()),pos2(left+width,area.bottom())).shrink(4.0*scale);
+            let rect = layout.button_rect(stage.bottom(), count, i, 4.0 * scale);
             let active=enabled && media_d01_visible(ui,rect,clip);
             let id = s.control(slot);
             let focus_before = bp.focus.current;
@@ -1269,7 +1317,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
         pts, s.player.duration(), s.player.status() == video::Status::Ended,
     ));
     let audio = proof.is_some() && s.player.has_audio();
-    let center_y = stage.bottom() + bar * 0.55;
+    let center_y = layout.ordinary_buttons_top();
     let rails = Rect::from_min_max(pos2(area.left(), stage.bottom()), pos2(area.right(), center_y))
         .shrink2(vec2(10.0 * scale, 2.0 * scale));
     let split = rails.left() + rails.width() * 0.72;
@@ -1336,7 +1384,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
     } else {
         seek.map(PlaybackAction::Seek).or_else(|| changed_volume.map(|v| PlaybackAction::Volume(v as f32)))
     };
-    let width = area.width() / controls.len() as f32;
+    let count = controls.len();
     let frame_nr = ui.ctx().cumulative_frame_nr();
     let (pressed, pointer_busy, pointer_context_live) = ui.input(|input| {
         let pressed = input.pointer.primary_pressed();
@@ -1347,8 +1395,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
             input.raw.focused && !cancelled)
     });
     for (i, (slot, label, enabled, intent)) in controls.into_iter().enumerate() {
-        let left = area.left() + i as f32 * width;
-        let rect = Rect::from_min_max(pos2(left, center_y), pos2(left + width, area.bottom())).shrink(2.0 * scale);
+        let rect = layout.button_rect(center_y, count, i, 2.0 * scale);
         let active = enabled && media_d01_visible(ui, rect, clip)
             && (!seek_pointer && !volume_pointer && s.seek_draft.is_none() && s.volume_draft.is_none() || slot == 3);
         let id = s.control(slot);
@@ -1531,6 +1578,58 @@ mod tests{
         assert!(!playback_focus_live(true, None, None, true));
         assert!(!playback_focus_live(true, Some(false), Some(false), false));
         assert!(!playback_focus_live(true, Some(true), Some(true), false));
+    }
+
+    #[test]
+    fn w50_player_footer_and_timeline_use_actual_clipped_view_at_scaled_dpr() {
+        for scale in [1.42_f32, 1.50] {
+            let area = Rect::from_min_max(pos2(12.0,55.0),
+                pos2(1920.0/scale-12.0,1080.0/scale-20.0));
+            let clip = Rect::from_min_max(area.min, pos2(area.right(), area.bottom()-60.0));
+            for selection in [false,true] {
+                let layout = PlayerLayout::new(area,clip,scale,selection).unwrap();
+                assert_eq!(layout.area, clip);
+                assert!(clip.contains_rect(layout.stage));
+                let (top,count,inset) = if selection { (layout.stage.bottom(),3,4.0*scale) }
+                    else { (layout.ordinary_buttons_top(),5,2.0*scale) };
+                let mut previous = None;
+                for i in 0..count {
+                    let button = layout.button_rect(top,count,i,inset);
+                    assert!(button.is_positive() && clip.contains_rect(button));
+                    assert!(button.height() >= 44.0);
+                    assert!(button.top() >= layout.stage.bottom());
+                    if let Some(prev) = previous { assert!(button.left() > prev); }
+                    previous = Some(button.right());
+                }
+                if !selection {
+                    let rails = Rect::from_min_max(pos2(layout.area.left(),layout.stage.bottom()),
+                        pos2(layout.area.right(),top)).shrink2(vec2(10.0*scale,2.0*scale));
+                    let split=rails.left()+rails.width()*0.72;
+                    let gap=(12.0*scale).min(rails.width()*0.05);
+                    for rail in [Rect::from_min_max(rails.min,pos2(split-gap,rails.bottom())),
+                        Rect::from_min_max(pos2(split+gap,rails.top()),rails.max)] {
+                        assert!(clip.contains_rect(rail) && rail.is_positive());
+                        let axis=compute_sp_slider_geometry(rail_art(rail),0.0,scale).track;
+                        assert!(rail.contains_rect(axis) && axis.is_positive());
+                        assert_eq!(timeline_fraction(axis,axis.left()),Some(0.0));
+                        assert_eq!(timeline_fraction(axis,axis.right()),Some(1.0));
+                    }
+                }
+            }
+            assert!(PlayerLayout::new(area,Rect::NOTHING,scale,true).is_none());
+        }
+    }
+
+    #[test]
+    fn w50_player_readback_uses_one_corrected_time_without_changing_half_open_pts() {
+        assert_eq!(playback_readback_ms(1.9999999999999,10.0),"00:02");
+        assert_eq!(playback_readback_ms(3599.999999999999,4000.0),"01:00:00");
+        assert_eq!(playback_readback_ms(1.9994,10.0),"00:01.999");
+        assert_eq!(playback_readback_ms(0.125,0.5),"00:00.125");
+        let range = ClipTrimRangeMs { start_ms: 1000, end_ms: 2000 };
+        assert!(selection_frame_allowed(range,9,9,true,1.9999999999999));
+        assert!(!selection_frame_allowed(range,9,9,true,2.0));
+        assert!(selection_must_stop(range,9,2.0,false,Some((9,1.9999999999999)),true));
     }
 
     #[test]

@@ -4171,6 +4171,56 @@ impl MediaAssetReturn {
     }
 }
 
+// Use the area that is actually visible, not a root view which may extend
+// below a scaled/clipped content pane. Registration still requires each
+// entire control to be visible in this area.
+fn visible_gallery_area(area: Rect, clip: Rect) -> Option<Rect> {
+    if !area.is_finite() || !clip.is_finite() { return None; }
+    let visible = area.intersect(clip);
+    visible.is_positive().then_some(visible)
+}
+
+#[derive(Clone, Copy)]
+struct TrimCardLayout {
+    area: Rect,
+    card: Rect,
+    inner: Rect,
+    scale: f32,
+    gap: f32,
+    tile_width: f32,
+    tile_height: f32,
+    button_height: f32,
+    stride: f32,
+    footer_y: f32,
+    job_label_height: f32,
+}
+
+impl TrimCardLayout {
+    fn new(area: Rect, clip: Rect, scale: f32, has_jobs: bool, retry: bool) -> Option<Self> {
+        let area = visible_gallery_area(area, clip)?;
+        if !scale.is_finite() || scale <= 0.0 { return None; }
+        let nominal_h = (if has_jobs { 830.0 } else { 756.0 }) + if retry { 54.0 } else { 0.0 };
+        let scale = scale.min(area.height() / nominal_h).min(area.width() / 700.0).max(0.1);
+        let card_w = area.width().min(700.0 * scale);
+        let card_h = area.height().min(nominal_h * scale + (44.0 - 48.0 * scale).max(0.0) * 8.0);
+        let card = Rect::from_center_size(area.center(), vec2(card_w, card_h)).intersect(area);
+        let inner = card.shrink2(vec2(24.0 * scale, 20.0 * scale));
+        if !inner.is_positive() { return None; }
+        let gap = (8.0 * scale).min(inner.width() * 0.05);
+        let tile_width = (inner.width() - gap).max(0.0) * 0.5;
+        let button_height = (48.0 * scale).max(MIN_MEDIA_ACTION_PILL_HEIGHT);
+        let stride = button_height + 6.0 * scale;
+        let footer_y = inner.bottom() - button_height;
+        let rows = 5 + usize::from(has_jobs) + usize::from(retry);
+        let job_label_height = if has_jobs { 18.0 * scale } else { 0.0 };
+        let preview_y = inner.top() + (32.0 + 22.0 + 27.0) * scale;
+        let tile_height = (tile_width * 9.0 / 16.0).min(150.0 * scale)
+            .min((footer_y - preview_y - 28.0 * scale - job_label_height - rows as f32 * stride).max(0.0));
+        Some(Self { area, card, inner, scale, gap, tile_width, tile_height,
+            button_height, stride, footer_y, job_label_height })
+    }
+}
+
 fn trim_step_widths(width:f32,gap:f32)->(f32,f32,f32,f32){
     let width=width.max(0.0);
     let gap=gap.max(0.0).min(width/6.0);
@@ -5525,6 +5575,14 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
         if !same {
             bp.media.cancel_trim(&mut bp.focus);ui.ctx().request_repaint();
         } else {
+            // A fully hidden/discarded content pane cannot grant endpoint
+            // review or keep an old gesture alive. Leave the owner-bound
+            // draft untouched, including its exact cursor and range.
+            let Some(area) = visible_gallery_area(area, ui.clip_rect()).filter(|_| ui.is_visible()) else {
+                if let Some(trim) = bp.media.trim.as_mut() { trim.prepare_motion_preview(); }
+                bp.media.trim_review = None;
+                return f.view.height();
+            };
             let page = bp.page();
             let visible_source = bp.media.album.as_ref().and_then(|album| album.entry_path(album.at));
             let visit = (!bp.media.shared).then(|| trim_visit(f.app, id, bp.page_focus_epoch)).flatten();
@@ -5566,11 +5624,13 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
                 exact_review_ready(bp.media.trim_review.as_ref(), k));
             let retry = source_current && matches!(bp.media.trim_review.as_ref(), Some(TrimReview::Failed { .. }));
             let has_jobs = !jobs.is_empty();
-            let nominal_h = (if has_jobs { 830.0 } else { 756.0 }) + if retry { 54.0 } else { 0.0 };
-            let s = f.s.min(area.height() / nominal_h).min(area.width() / 700.0).max(0.1);
-            let card_w = area.width().min(700.0 * s);
-            let card_h = area.height().min(nominal_h * s + (44.0 - 48.0 * s).max(0.0) * 8.0);
-            let card = Rect::from_center_size(area.center(), vec2(card_w, card_h));
+            let Some(layout) = TrimCardLayout::new(area, ui.clip_rect(), f.s, has_jobs, retry) else {
+                if let Some(trim) = bp.media.trim.as_mut() { trim.prepare_motion_preview(); }
+                return f.view.height();
+            };
+            let area = layout.area;
+            let card = layout.card;
+            let s = layout.scale;
             let mut dismissed = false;
             if steam_skin {
                 ui.painter().rect_filled(area, egui::CornerRadius::ZERO, Color32::from_rgba_unmultiplied(0, 0, 0, 115));
@@ -5583,7 +5643,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
                 p.rect_filled(card, paint::radius(16.0 * s), f.t.surface);
                 p.rect_stroke(card, paint::radius(16.0 * s), egui::Stroke::new(1.5 * s, f.t.border), egui::StrokeKind::Inside);
             }
-            let inner = card.shrink2(vec2(24.0 * s, 20.0 * s));
+            let inner = layout.inner;
             let title_col = if steam_skin { super::super::steam_skin::SpPalette::HIGH_EMPHASIS } else { f.t.text };
             let dim_col = if steam_skin { super::super::steam_skin::SpPalette::GREYNEUTRAL_11 } else { f.t.text_dim };
             let accent = if steam_skin { super::super::steam_skin::SpPalette::BLUE_8 } else { f.t.accent };
@@ -5599,18 +5659,15 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
                 format_trim_ms(total), recording::format_size_bytes(size));
             paint::line(&p, pos2(inner.left(), y), Align2::LEFT_TOP, &caption, w::font(16.0 * s), dim_col, inner.width());
             y += 27.0 * s;
-            let gap = (8.0*s).min(inner.width().max(0.0)*0.05);
-            let tile_w = (inner.width() - gap).max(0.0) * 0.5;
-            let btn_h = (48.0 * s).max(MIN_MEDIA_ACTION_PILL_HEIGHT);
-            let row_gap = 6.0 * s;
-            let stride = btn_h + row_gap;
-            // Reserve the rail, both endpoint controls, both existing step rows,
-            // optional original-job/retry rows, and a stable footer before sizing frames.
-            let foot_y = inner.bottom() - btn_h;
-            let rows = 5 + usize::from(has_jobs) + usize::from(retry);
-            let job_label_h = if has_jobs { 18.0 * s } else { 0.0 };
-            let tile_h = (tile_w * 9.0 / 16.0).min(150.0 * s)
-                .min((foot_y - y - 28.0 * s - job_label_h - rows as f32 * stride).max(0.0));
+            let gap = layout.gap;
+            let tile_w = layout.tile_width;
+            let btn_h = layout.button_height;
+            let stride = layout.stride;
+            // Reserved against the *visible* clipped pane, including both
+            // optional recovery rows and an independently visible footer.
+            let foot_y = layout.footer_y;
+            let job_label_h = layout.job_label_height;
+            let tile_h = layout.tile_height;
             let first = Rect::from_min_size(pos2(inner.left(), y), vec2(tile_w, tile_h));
             let last = Rect::from_min_size(pos2(first.right() + gap, y), vec2(tile_w, tile_h));
             let previews_visible = tile_h >= 20.0 && media_d01_visible(ui, first, clip) && media_d01_visible(ui, last, clip);
@@ -8035,6 +8092,53 @@ mod tests {
             (5,old.clone(),other),(4,neighbour.clone(),other),(8,PathBuf::from("/synthetic/far.mp4"),other)]),Some(4));
         assert_eq!(media_asset_return_index(&old,stamp,5,[(5,old.clone(),other)]),None);
         assert_eq!(media_asset_return_index(&old,stamp,5,[(1,old.clone(),stamp),(2,old.clone(),stamp),(4,neighbour,other)]),Some(4));
+    }
+
+    #[test]
+    fn w50_trim_layout_reserves_fully_visible_footer_and_range_rows_at_scaled_clip() {
+        use super::*;
+        for scale in [1.42_f32, 1.50] {
+            let area = Rect::from_min_max(pos2(12.0, 55.0),
+                pos2(1920.0 / scale - 12.0, 1080.0 / scale - 20.0));
+            let clip = Rect::from_min_max(area.min, pos2(area.right(), area.bottom() - 60.0));
+            for (jobs, retry) in [(false, false), (false, true), (true, false), (true, true)] {
+                let layout = TrimCardLayout::new(area, clip, scale, jobs, retry).unwrap();
+                assert_eq!(layout.area, clip);
+                assert!(clip.contains_rect(layout.card));
+                assert!(layout.tile_height >= 20.0);
+                assert!(layout.button_height >= MIN_MEDIA_ACTION_PILL_HEIGHT);
+                let y = layout.inner.top() + 81.0 * layout.scale;
+                let first = Rect::from_min_size(pos2(layout.inner.left(), y),
+                    vec2(layout.tile_width, layout.tile_height));
+                let last = first.translate(vec2(layout.tile_width + layout.gap, 0.0));
+                assert!(clip.contains_rect(first) && clip.contains_rect(last));
+                let rows = 5 + usize::from(jobs) + usize::from(retry);
+                let control_top = y + layout.tile_height + 28.0 * layout.scale;
+                let controls_bottom = control_top + rows as f32 * layout.stride + layout.job_label_height;
+                // Rounding of CSS point sums is immaterial; all actual
+                // control rectangles end a row gap before the footer.
+                assert!(controls_bottom <= layout.footer_y + 0.001);
+                let cancel = Rect::from_min_size(pos2(layout.inner.left(), layout.footer_y),
+                    vec2(layout.tile_width, layout.button_height));
+                let export = cancel.translate(vec2(layout.tile_width + layout.gap, 0.0));
+                assert!(clip.contains_rect(cancel) && clip.contains_rect(export));
+                assert!(layout.card.contains_rect(cancel) && layout.card.contains_rect(export));
+                assert!(controls_bottom - 6.0 * layout.scale <= cancel.top());
+                // A real reflow changes the input witness, not the saved
+                // cursor/range. An old held pointer cannot be committed there.
+                let next = TrimCardLayout::new(area, clip.shrink(5.0), scale, jobs, retry).unwrap();
+                let key = TimelineGeometry::new(cancel, cancel, scale, layout.scale).unwrap();
+                let next_cancel = Rect::from_min_size(pos2(next.inner.left(), next.footer_y),
+                    vec2(next.tile_width, next.button_height));
+                let next_key = TimelineGeometry::new(next_cancel,next_cancel,scale,next.scale).unwrap();
+                assert_ne!(key, next_key);
+                let mut pointer = TimelinePointer::default();
+                pointer.observe(1, Some(key), TimelinePointerSample { live: true, ..Default::default() });
+                assert!(pointer.observe(2, Some(key), w40_c51_press(cancel.center().x)).started);
+                assert_eq!(pointer.observe(3, Some(next_key), w40_c51_release(next_cancel.center().x)).committed_x, None);
+            }
+            assert!(TrimCardLayout::new(area, Rect::NOTHING, scale, false, false).is_none());
+        }
     }
 
     #[test]
