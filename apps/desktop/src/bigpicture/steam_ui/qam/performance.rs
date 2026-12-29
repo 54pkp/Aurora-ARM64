@@ -287,6 +287,15 @@ pub(crate) fn draw_view_mode_button(
     }
     let visible = face.intersect(ancestor);
     if !visible.is_positive() { return; }
+    if focused {
+        // The drawer child owns the full pane, including the asymmetric
+        // content gutters. Only paint spans those gutters, never input.
+        let pane = ui.max_rect();
+        let outer = Rect::from_min_max(pos2(pane.left(), row.top()), pos2(pane.right(), row.bottom()));
+        if primitives::rect_is_finite(outer) && outer.is_positive() {
+            border.rect_filled(outer, paint::radius(2.0 * s), QamPalette::SURFACE_15);
+        }
+    }
     let p = ui.painter().with_clip_rect(visible);
     let palette = SteamSkinPalette::steam_deck_dark();
     p.rect_filled(face, paint::radius(2.0 * s), if focused { palette.focus_fill } else { palette.value_pill_bg });
@@ -1595,6 +1604,39 @@ mod tests {
             assert!(!visible.contains(pos2(face.center().x, face.bottom() - s)));
         }
         assert!(view_mode_button_face(Rect::NOTHING, 1.0).is_none());
+    }
+
+    #[test]
+    fn w52_focused_mode_uses_clipped_full_pane_while_face_stays_inset() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 540.0));
+        for s in [1.0_f32, 1.25, 1.42, 1.5] {
+            let outer = Rect::from_min_size(pos2(80.25, 60.5), vec2(300.0*s, 60.0*s));
+            let span = super::super::panel_paint::qam_content_span(outer, s);
+            let row = Rect::from_min_max(pos2(span.min, outer.top()), pos2(span.max, outer.bottom()));
+            let face = view_mode_button_face(row, s).unwrap();
+            let clip = Rect::from_min_max(pos2(outer.left() + 5.0*s, 0.0), screen.max);
+            for focused in [true, false] {
+                let mut expected = outer;
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(outer));
+                    child.set_clip_rect(clip);
+                    expected.min.x = child.max_rect().left();
+                    expected.max.x = child.max_rect().right();
+                    draw_view_mode_button(&child, row, face, clip, s, focused, t!("Advanced View"), false);
+                });
+                out.textures_delta.clear();
+                let wrapper = out.shapes.iter().find(|shape| matches!(&shape.shape,
+                    Shape::Rect(r) if r.rect == expected && r.fill == QamPalette::SURFACE_15));
+                assert_eq!(wrapper.is_some(), focused);
+                if let Some(shape) = wrapper { assert_eq!(shape.clip_rect, clip); }
+                assert!(out.shapes.iter().any(|shape| matches!(&shape.shape,
+                    Shape::Rect(r) if r.rect == face && shape.clip_rect == face)));
+                assert!(!face.contains(pos2(row.left() - s, row.center().y)));
+                assert!((expected.width() - 300.0*s).abs() <= 1.0);
+            }
+        }
     }
 
     #[test]

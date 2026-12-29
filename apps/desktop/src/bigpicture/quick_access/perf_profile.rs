@@ -324,6 +324,32 @@ fn layout_conflict_banner(
     best
 }
 
+/// The performance pane has a compact mode. Keep the original list intact
+/// for Decky and its management page, which have no advanced view.
+#[cfg(any(test, target_os = "linux"))]
+fn performance_notices(mut notices: Vec<PluginConflictNotice>, advanced: bool,
+    app: Option<AppId>) -> Vec<PluginConflictNotice> {
+    use client::perf_profile::PluginConflictSeverity::{Info, Warning};
+    use PluginConflictKind::*;
+    // The same two inventory names can generate both an unconfirmed pair
+    // and a more specific profile overlap. Never collapse an explicit warning.
+    if let Some(pair) = notices.iter().position(|n| n.kind == DualFrameGen && n.severity == Info)
+        && notices.iter().any(|n| n.kind == FrameGenVsAuroraPerf && n.plugins == notices[pair].plugins)
+    {
+        notices.remove(pair);
+    }
+    if !advanced {
+        notices.retain(|notice| match notice.kind {
+            MangoHudContradiction => true,
+            DualFrameGen | FrameGenVsAuroraPerf | NpuReadOnlyInvariant => notice.severity == Warning,
+            // The no-app probe includes tweaks for unrelated games. A plugin
+            // name alone also gets Warning even without an effective override.
+            PowerProfileOverlap => app.is_some_and(|id| id != 0) && notice.armada_tweaks_active,
+        });
+    }
+    notices
+}
+
 /// Render compact, non-focusable (D-pad safe) read-only conflict & coexistence
 /// callout cards in QAM (`QAM -> Performance`, `QAM -> Decky`, `Manage plugins`).
 #[cfg(target_os = "linux")]
@@ -4434,7 +4460,9 @@ impl Panel {
             }));
             let options = saved.as_deref().or_else(|| active_app
                 .and_then(|app| f.app.local.steam_launch_options.get(&app).map(String::as_str)));
-            let notices = self.conflict_notices(final_profile, options, &decky_names);
+            let notices = performance_notices(
+                self.conflict_notices(final_profile, options, &decky_names), show_advanced, active_app,
+            );
             render_conflict_banners(rows, &notices);
         }
         if !isolated && let Some(app) = f.app.state.playing.filter(|id| Some(*id) == active_app) {
@@ -4522,8 +4550,8 @@ impl Panel {
                 ));
             }
         }
-        rows.separator();
         if show_advanced {
+            rows.separator();
             mark_steam_advanced_tail(rows);
         }
     }
@@ -9609,6 +9637,51 @@ mod tests {
         assert_eq!(notices.len(), 1);
         assert_eq!((notices[0].kind, notices[0].severity), (PluginConflictKind::FrameGenVsAuroraPerf, Info));
         assert!(panel.conflict_notices(profile, None, &["Other plugin".to_owned()]).is_empty());
+    }
+
+    #[test]
+    fn w52_performance_basic_hides_inventory_and_keeps_current_conflicts() {
+        use client::perf_profile::{evaluate_plugin_overlaps, PluginOverlapInput, PluginConflictSeverity::Warning};
+        use PluginConflictKind::*;
+        let plugins = ["LSFG-VK + SGSR".into(), "Vela".into(), "Armada Control".into(), "Odin3 NPU Power".into()];
+        let profile = PerformanceProfile { fps_limit: FpsLimit::Fps60, ..Default::default() };
+        let overlaps = |options: Option<&str>, tweaks| evaluate_plugin_overlaps(&PluginOverlapInput {
+            active_plugins: &plugins, launch_options: options, env: None, profile, armada_tweaks_active: tweaks,
+        });
+        let kinds = |notices: &[PluginConflictNotice]| notices.iter().map(|n| n.kind).collect::<Vec<_>>();
+        let inventory = overlaps(None, false);
+        assert_eq!(kinds(&inventory), [DualFrameGen, FrameGenVsAuroraPerf, PowerProfileOverlap, NpuReadOnlyInvariant]);
+        assert!(performance_notices(inventory.clone(), false, None).is_empty());
+        assert!(performance_notices(inventory.clone(), false, Some(42)).is_empty());
+        let advanced = performance_notices(inventory.clone(), true, None);
+        assert_eq!(kinds(&advanced), [FrameGenVsAuroraPerf, PowerProfileOverlap, NpuReadOnlyInvariant]);
+        assert_eq!(advanced[0].plugins, inventory[0].plugins);
+        assert!(format_conflict_notice(&advanced[2]).contains("/run/vela-npu/power/"));
+        // A global probe may reflect a different title. Keep a real scoped
+        // override visible and clear it when the current evidence disappears.
+        assert!(performance_notices(overlaps(None, true), false, None).is_empty());
+        let current = performance_notices(overlaps(Some("MANGOHUD=0 vela-launch %command%"), true), false, Some(42));
+        assert_eq!(kinds(&current), [FrameGenVsAuroraPerf, PowerProfileOverlap, MangoHudContradiction]);
+        assert!(current.iter().all(|n| n.severity == Warning));
+        let both = performance_notices(overlaps(Some("ENABLE_LSFG_VK=1 vela-launch %command%"), false), false, Some(42));
+        assert_eq!(kinds(&both), [DualFrameGen, FrameGenVsAuroraPerf]);
+        assert!(both.iter().all(|n| n.severity == Warning));
+        assert!(performance_notices(inventory, false, Some(42)).is_empty());
+    }
+
+    #[test]
+    fn w52_basic_and_advanced_keep_current_refresh_fault_until_scope_changes() {
+        let mut panel = Panel::default();
+        let view = RefreshEditView { app: Some(42), scope: ProfileScope::Global, visit: Some(2) };
+        panel.observe_refresh_edit_view(view);
+        panel.refresh_reply_view = Some(view);
+        panel.accept_refresh_reply(Err(PanelRefreshError::ApplyFailed("fixture")));
+        for basic in [true, false, true] {
+            panel.steam_basic_view = basic;
+            assert!(matches!(panel.visible_refresh_error(), Some(PanelRefreshError::ApplyFailed("fixture"))));
+        }
+        panel.observe_refresh_edit_view(RefreshEditView { visit: Some(3), ..view });
+        assert!(panel.visible_refresh_error().is_none());
     }
 
     #[test]
