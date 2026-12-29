@@ -4,16 +4,24 @@ use super::{Message, State};
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, Vec2};
 use wayland_client::{
     Connection, Dispatch, QueueHandle, WEnum,
-    globals::GlobalList,
+    globals::{Global, GlobalList},
     protocol::{wl_keyboard, wl_pointer, wl_seat, wl_touch},
 };
 
-pub(super) fn bind(globals: &GlobalList, q: &QueueHandle<State>) -> Option<wl_seat::WlSeat> {
-    globals.bind(q, 5..=8, ()).ok()
+struct Binding {
+    global: u32,
+    object: wl_seat::WlSeat,
+}
+
+fn seat_global(globals: &[Global]) -> Option<(u32, u32)> {
+    // Same first-global choice and version bounds as GlobalList::bind.
+    let seat = globals.iter().find(|g| g.interface == "wl_seat")?;
+    (seat.version >= 5).then_some((seat.name, seat.version.min(8)))
 }
 
 #[derive(Default)]
 pub(super) struct Input {
+    binding: Option<Binding>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
     keyboard_focus: Option<bool>,
     pointer: Option<wl_pointer::WlPointer>,
@@ -23,16 +31,35 @@ pub(super) struct Input {
     finger: Option<(i32, Pos2)>,
     held_keys: Vec<u32>,
     blocked_keys: Vec<u32>,
-    held_buttons: Vec<u32>,
-
+    // The compositor gives separate pointer and touch streams on this seat.
+    // A suppressed physical edge must still drain on its own stream, but
+    // only the source that actually projected a Down can project its Up.
+    pointer_down: Vec<PointerButton>,
+    pointer_owners: Vec<PointerButton>,
+    touch_ids: Vec<i32>,
 }
 
 impl Input {
-    // A touch owns the UI pointer, but wl_pointer still reports its own
-    // surface-local position. Keep it current for the next mouse click.
+    pub(super) fn bind(&mut self, globals: &GlobalList, q: &QueueHandle<State>) {
+        self.binding = globals.contents().with_list(|list| {
+            let (global, version) = seat_global(list)?;
+            Some(Binding { global, object: globals.registry().bind(global, version, q, ()) })
+        });
+    }
+
+    pub(super) fn proxy(&self) -> Option<&wl_seat::WlSeat> {
+        self.binding.as_ref().map(|binding| &binding.object)
+    }
+
+    fn owns_global(&self, global: u32) -> bool {
+        self.binding.as_ref().is_some_and(|binding| binding.global == global)
+    }
+
+    // While a touch owns the projection, retain only the live native
+    // mouse position so the next independent mouse press is still correct.
     fn pointer_position(&mut self, next: Option<Pos2>) -> Option<Event> {
         self.position = next;
-        if self.finger.is_some() {
+        if self.finger.is_some() || self.keyboard_focus == Some(false) {
             return None;
         }
         Some(next.map_or(Event::PointerGone, Event::PointerMoved))
@@ -42,20 +69,116 @@ impl Input {
         self.pointer_enter_serial = Some(serial);
     }
 
-    fn on_pointer_leave(&mut self) {
-        self.pointer_enter_serial = None;
-        self.held_buttons.clear();
+    fn pointer_button(&mut self, code: u32, down: bool) -> Option<Event> {
+        let button = match code {
+            0x110 => PointerButton::Primary,
+            0x111 => PointerButton::Secondary,
+            0x112 => PointerButton::Middle,
+            _ => return None,
+        };
+        // Observe even hidden edges from the current wl_pointer. In
+        // particular, a release during touch must not get "stuck".
+        if !Self::new_edge(&mut self.pointer_down, button, down) {
+            return None;
+        }
+        if down {
+            if !self.pointer_live() {
+                return None;
+            }
+            let at = self.position?;
+            self.pointer_owners.push(button);
+            Some(click(at, button, true))
+        } else {
+            let i = self.pointer_owners.iter().position(|b| *b == button)?;
+            self.pointer_owners.remove(i);
+            self.position.map(|at| click(at, button, false))
+        }
     }
 
-    // A held contact belongs to the old geometry. Its release may retire
-    // physical state, but cannot activate a newly configured row.
-    pub(super) fn retire_configure(&mut self) {
-        self.finger=None;
-        self.position=None;
-        for key in self.held_keys.drain(..) {
-            if !self.blocked_keys.contains(&key) {self.blocked_keys.push(key);}
+    fn pointer_live(&self) -> bool {
+        self.finger.is_none() && self.pointer_enter_serial.is_some()
+            && self.keyboard_focus != Some(false)
+    }
+
+    fn on_pointer_leave(&mut self) -> Vec<Event> {
+        self.pointer_enter_serial = None;
+        self.position = None;
+        let owners = std::mem::take(&mut self.pointer_owners);
+        // Removing the mouse cannot cancel or move an independent finger.
+        if self.finger.is_some() {
+            debug_assert!(owners.is_empty());
+            Vec::new()
+        } else {
+            neutral_release(&owners)
         }
-        self.held_buttons.clear();
+    }
+
+    fn pointer_removed(&mut self) -> Vec<Event> {
+        self.pointer_down.clear();
+        self.on_pointer_leave()
+    }
+
+    fn touch_down(&mut self, id: i32, at: Pos2) -> bool {
+        let first = self.touch_ids.is_empty();
+        if !Self::new_edge(&mut self.touch_ids, id, true)
+            || !first || !self.pointer_owners.is_empty() || self.keyboard_focus == Some(false)
+        {
+            return false;
+        }
+        self.finger = Some((id, at));
+        true
+    }
+
+    fn touch_motion(&mut self, id: i32, at: Pos2) -> Option<Event> {
+        let (owner, old) = self.finger.as_mut()?;
+        if *owner != id {
+            return None;
+        }
+        *old = at;
+        Some(Event::PointerMoved(at))
+    }
+
+    fn touch_up(&mut self, id: i32) -> Option<Event> {
+        if !Self::new_edge(&mut self.touch_ids, id, false)
+            || !self.finger.is_some_and(|(owner, _)| owner == id)
+        {
+            return None;
+        }
+        self.finger.take().map(|(_, at)| click(at, PointerButton::Primary, false))
+    }
+
+    fn touch_cancel(&mut self) -> Vec<Event> {
+        self.touch_ids.clear(); // Cancel ends all contacts on this wl_touch.
+        if self.finger.take().is_some() {
+            neutral_release(&[PointerButton::Primary])
+        } else {
+            Vec::new()
+        }
+    }
+
+    // A new geometry or a real focus loss revokes presentation ownership,
+    // not the physical contacts. Their eventual release only drains state.
+    fn retire_visit(&mut self) -> Vec<PointerButton> {
+        let mut owners = std::mem::take(&mut self.pointer_owners);
+        if self.finger.take().is_some() {
+            debug_assert!(owners.is_empty());
+            owners.push(PointerButton::Primary);
+        }
+        self.position = None;
+        for key in self.held_keys.drain(..) {
+            if !self.blocked_keys.contains(&key) {
+                self.blocked_keys.push(key);
+            }
+        }
+        owners
+    }
+
+    pub(super) fn retire_configure(&mut self) -> Vec<Event> {
+        // Configure already resets the consumer's primary pointer before
+        // processing the new epoch. Retire only its other forwarded buttons.
+        let mut owners = self.retire_visit();
+        owners.retain(|button| *button != PointerButton::Primary);
+        if owners.is_empty() { Vec::new() } else { neutral_release(&owners) }
     }
 
     fn keyboard_enter(&mut self, bytes:&[u8]) {
@@ -64,11 +187,11 @@ impl Input {
             .map(|b|u32::from_ne_bytes([b[0],b[1],b[2],b[3]])).collect();
     }
 
-    fn new_edge(held:&mut Vec<u32>,code:u32,down:bool)->bool {
+    fn new_edge<T: PartialEq>(held: &mut Vec<T>, code: T, down: bool) -> bool {
         if down {
             if held.contains(&code) {return false;}
             held.push(code); true
-        } else if let Some(i)=held.iter().position(|k|*k==code) {
+        } else if let Some(i)=held.iter().position(|k| k == &code) {
             held.swap_remove(i); true
         } else {false}
     }
@@ -87,6 +210,12 @@ impl Input {
         self.pointer_enter_serial = None;
         self.position = None;
         self.finger = None;
+        self.touch_ids.clear();
+        self.pointer_down.clear();
+        self.pointer_owners.clear();
+        self.keyboard_focus = None;
+        self.held_keys.clear();
+        self.blocked_keys.clear();
         if let Some(obj) = self.pointer.take() {
             obj.release();
         }
@@ -95,6 +224,9 @@ impl Input {
         }
         if let Some(obj) = self.touch.take() {
             obj.release();
+        }
+        if let Some(binding) = self.binding.take() {
+            binding.object.release();
         }
     }
 }
@@ -110,6 +242,23 @@ fn click(pos: Pos2, button: PointerButton, pressed: bool) -> Event {
         modifiers: Modifiers::NONE,
     }
 }
+// Gone alone deliberately leaves egui's drag/button down. Mark the press
+// as having moved out of the surface before its non-clicking release.
+// Deliver Gone first so raw consumers (including Decky) cancel capture
+// before seeing the out-of-bounds movement or the balancing release.
+fn neutral_release(buttons: &[PointerButton]) -> Vec<Event> {
+    let mut events = vec![Event::PointerGone];
+    if !buttons.is_empty() {
+        // wl_fixed surface positions are signed 24.8; even an implicit
+        // grab outside the layer cannot start at this finite sentinel.
+        let outside = Pos2::new(-16_777_216.0, -16_777_216.0);
+        events.push(Event::PointerMoved(outside));
+        events.extend(buttons.iter().map(|button| click(outside, *button, false)));
+        events.push(Event::PointerGone);
+    }
+    events
+}
+
 fn nav(code: u32) -> Option<Key> {
     Some(match code {
         1 => Key::Escape,
@@ -132,6 +281,12 @@ impl State {
     fn input(&self, event: Event) {
         self.send(Message::Input(event))
     }
+    pub(super) fn native_inputs(&self, events: Vec<Event>) {
+        for event in events {
+            self.input(event);
+        }
+    }
+
     fn keyboard_focus(&mut self, next: Option<bool>) {
         if self.seat.keyboard_focus == next || (next == Some(false) && self.seat.keyboard_focus != Some(true)) {
             return;
@@ -139,25 +294,39 @@ impl State {
         // A real loss of our seat revokes the in-flight contact. An
         // intentional no-focus lease never pretends to own keyboard focus.
         if self.seat.keyboard_focus == Some(true) && next != Some(true) {
-            self.cancel_touch();
-            self.seat.retire_configure();
+            self.retire_native_visit();
         }
         self.seat.keyboard_focus = next;
         self.send(Message::KeyboardFocus(next));
     }
-    fn cancel_touch(&mut self) {
-        if self.seat.finger.take().is_some() {
-            self.input(Event::PointerGone);
-            self.input(click(Pos2::new(-100.0, -100.0), PointerButton::Primary, false));
-            self.input(Event::PointerGone);
+    fn retire_native_visit(&mut self) {
+        let hovered = self.seat.position.is_some();
+        let owners = self.seat.retire_visit();
+        if hovered || !owners.is_empty() {
+            self.native_inputs(neutral_release(&owners));
         }
+    }
+
+    pub(super) fn seat_global_removed(&mut self, name: u32, conn: &Connection) {
+        if self.phase != super::WorkerPhase::Active || !self.seat.owns_global(name) {
+            return;
+        }
+        self.seat.clear_cursor();
+        let _ = conn.flush();
+        self.retire_native_visit();
+        self.keyboard_focus(None);
+        // The text session was created from this exact seat, if present.
+        // Do not leave a queued method event targeting a retired seat.
+        self.text = None;
+        self.seat.release_on_close();
+        self.closed = true;
     }
 }
 
 impl Dispatch<wl_seat::WlSeat, ()> for State {
     fn event(s: &mut Self, seat: &wl_seat::WlSeat, event: wl_seat::Event, _: &(), conn: &Connection, q: &QueueHandle<Self>) {
         use wl_seat::Capability as Caps;
-        if s.phase != super::WorkerPhase::Active {
+        if s.phase != super::WorkerPhase::Active || s.closed || s.seat.proxy() != Some(seat) {
             return;
         }
         let wl_seat::Event::Capabilities {
@@ -180,14 +349,15 @@ impl Dispatch<wl_seat::WlSeat, ()> for State {
                 let _ = conn.flush();
             }
             obj.release();
-            s.seat.position = None;
-            s.input(Event::PointerGone);
+            let events = s.seat.pointer_removed();
+            s.native_inputs(events);
         }
         if caps.contains(Caps::Touch) {
             s.seat.touch.get_or_insert_with(|| seat.get_touch(q, ()));
         } else if let Some(obj) = s.seat.touch.take() {
             obj.release();
-            s.cancel_touch();
+            let events = s.seat.touch_cancel();
+            s.native_inputs(events);
         }
     }
 }
@@ -203,7 +373,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
     ) {
         // One surface per connection. Pointer Leave, touch Up and output
         // migration are not keyboard focus changes. Ignore a retired seat.
-        if s.phase != super::WorkerPhase::Active || s.seat.keyboard.as_ref() != Some(keyboard) {
+        if s.phase != super::WorkerPhase::Active || s.closed || s.seat.keyboard.as_ref() != Some(keyboard) {
             return;
         }
         if s.navigation.active() {
@@ -248,28 +418,33 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
 impl Dispatch<wl_touch::WlTouch, ()> for State {
     fn event(s: &mut Self, touch: &wl_touch::WlTouch, event: wl_touch::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
         use wl_touch::Event::*;
-        if s.phase != super::WorkerPhase::Active || s.seat.touch.as_ref() != Some(touch) {
+        if s.phase != super::WorkerPhase::Active || s.closed || s.seat.touch.as_ref() != Some(touch) {
             return;
         }
         match event {
-            Down { id, x, y, .. } if s.seat.finger.is_none() => {
-                let p = pos(x, y);
-                s.seat.finger = Some((id, p));
-                s.seat.clear_cursor();
-                s.input(Event::PointerMoved(p));
-                s.input(click(p, PointerButton::Primary, true));
+            Down { id, x, y, .. } => {
+                let at = pos(x, y);
+                if s.seat.touch_down(id, at) {
+                    s.seat.clear_cursor();
+                    s.input(Event::PointerMoved(at));
+                    s.input(click(at, PointerButton::Primary, true));
+                }
             }
-            Motion { id, x, y, .. } if s.seat.finger.is_some_and(|(i, _)| i == id) => {
-                let p = pos(x, y);
-                s.seat.finger = Some((id, p));
-                s.input(Event::PointerMoved(p));
+            Motion { id, x, y, .. } => {
+                if let Some(event) = s.seat.touch_motion(id, pos(x, y)) {
+                    s.input(event);
+                }
             }
-            Up { id, .. } if s.seat.finger.is_some_and(|(i, _)| i == id) => {
-                let (_, p) = s.seat.finger.take().unwrap();
-                s.input(click(p, PointerButton::Primary, false));
-                s.input(Event::PointerGone);
+            Up { id, .. } => {
+                if let Some(event) = s.seat.touch_up(id) {
+                    s.input(event);
+                    s.input(Event::PointerGone);
+                }
             }
-            Cancel => s.cancel_touch(),
+            Cancel => {
+                let events = s.seat.touch_cancel();
+                s.native_inputs(events);
+            }
             _ => {}
         }
     }
@@ -278,7 +453,7 @@ impl Dispatch<wl_touch::WlTouch, ()> for State {
 impl Dispatch<wl_pointer::WlPointer, ()> for State {
     fn event(s: &mut Self, pointer: &wl_pointer::WlPointer, event: wl_pointer::Event, _: &(), conn: &Connection, _: &QueueHandle<Self>) {
         use wl_pointer::Event::*;
-        if s.phase != super::WorkerPhase::Active || s.seat.pointer.as_ref() != Some(pointer) {
+        if s.phase != super::WorkerPhase::Active || s.closed || s.seat.pointer.as_ref() != Some(pointer) {
             return;
         }
         match event {
@@ -302,38 +477,30 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
                 surface_y: y,
                 ..
             } => {
-                if let Some(event) = s.seat.pointer_position(Some(pos(x, y))) {
+                if s.seat.pointer_enter_serial.is_some()
+                    && let Some(event) = s.seat.pointer_position(Some(pos(x, y)))
+                {
                     s.input(event);
                 }
             }
             Leave { .. } => {
-                s.seat.on_pointer_leave();
-                if let Some(event) = s.seat.pointer_position(None) {
-                    s.input(event);
-                }
+                let events = s.seat.on_pointer_leave();
+                s.native_inputs(events);
             }
-            _ if s.seat.finger.is_some() => {}
             Button {
                 button,
                 state: WEnum::Value(status),
                 ..
             } => {
-                let Some(p) = s.seat.position else { return };
-                if s.seat.pointer_enter_serial.is_none()
-                    || !Input::new_edge(&mut s.seat.held_buttons,button,status==wl_pointer::ButtonState::Pressed) {return;}
-                let b = match button {
-                    0x110 => PointerButton::Primary,
-                    0x111 => PointerButton::Secondary,
-                    0x112 => PointerButton::Middle,
-                    _ => return,
-                };
-                s.input(click(p, b, status == wl_pointer::ButtonState::Pressed));
+                if let Some(event) = s.seat.pointer_button(button, status == wl_pointer::ButtonState::Pressed) {
+                    s.input(event);
+                }
             }
             Axis {
                 axis: WEnum::Value(axis),
                 value,
                 ..
-            } => {
+            } if s.seat.pointer_live() => {
                 let v = -(value as f32);
                 let delta = if axis == wl_pointer::Axis::VerticalScroll {
                     Vec2::new(0.0, v)
@@ -373,6 +540,121 @@ mod tests {
     }
 
     #[test]
+    fn w52_seat_touch_owner_mouse_first_drains_other_contacts() {
+        let mut input = Input::default();
+        let mouse = pos(40.0, 60.0);
+        let finger = pos(300.0, 250.0);
+        input.on_pointer_enter(1);
+        assert!(input.pointer_position(Some(mouse)).is_some());
+        assert!(matches!(input.pointer_button(0x110, true), Some(Event::PointerButton {pos, pressed: true, ..}) if pos == mouse));
+        assert!(!input.touch_down(9, finger));
+        assert!(input.touch_motion(9, finger).is_none());
+        assert!(matches!(input.pointer_button(0x110, false), Some(Event::PointerButton {pos, pressed: false, ..}) if pos == mouse));
+        assert!(!input.touch_down(10, finger)); // not a fresh touch sequence
+        assert!(input.touch_up(9).is_none());
+        assert!(input.touch_up(10).is_none());
+        assert!(input.touch_down(9, finger)); // reused only after its genuine Up
+        assert!(matches!(input.touch_up(9), Some(Event::PointerButton {pos, pressed: false, ..}) if pos == finger));
+    }
+
+    #[test]
+    fn w52_seat_touch_owner_touch_first_no_mouse_replay_or_wrong_up() {
+        let mut input = Input::default();
+        let mouse = pos(30.0, 30.0);
+        let finger = pos(200.0, 250.0);
+        input.on_pointer_enter(4);
+        assert!(input.pointer_position(Some(mouse)).is_some());
+        assert!(input.touch_down(1, finger));
+        assert!(!input.touch_down(2, mouse));
+        assert!(input.touch_motion(2, mouse).is_none());
+        assert!(!input.pointer_live());
+        assert!(input.pointer_button(0x110, true).is_none());
+        assert!(input.pointer_button(0x110, false).is_none());
+        assert!(input.pointer_button(0x110, true).is_none());
+        assert!(input.on_pointer_leave().is_empty());
+        input.on_pointer_enter(5);
+        assert!(input.pointer_position(Some(mouse)).is_none());
+        assert!(input.touch_up(2).is_none());
+        assert!(matches!(input.touch_motion(1, finger), Some(Event::PointerMoved(p)) if p == finger));
+        assert!(input.touch_up(1).is_some());
+        assert!(input.pointer_button(0x110, true).is_none()); // held across touch
+        assert!(input.pointer_button(0x110, false).is_none());
+        assert!(matches!(input.pointer_button(0x110, true), Some(Event::PointerButton {pos, pressed: true, ..}) if pos == mouse));
+    }
+
+    #[test]
+    fn w52_seat_touch_owner_loss_retires_one_source_and_old_edges() {
+        let mut input = Input::default();
+        let at = pos(20.0, 20.0);
+        input.on_pointer_enter(1);
+        assert!(input.pointer_position(Some(at)).is_some());
+        assert!(input.pointer_button(0x111, true).is_some());
+        let events = input.pointer_removed();
+        assert!(matches!(events.as_slice(), [Event::PointerGone, Event::PointerMoved(_),
+            Event::PointerButton { button: PointerButton::Secondary, pressed: false, .. }, Event::PointerGone]));
+        assert!(input.pointer_button(0x111, false).is_none());
+
+        assert!(input.touch_down(1, at));
+        assert!(input.pointer_removed().is_empty()); // not a touch cancel
+        assert!(!input.touch_down(2, at));
+        assert_eq!(input.retire_visit(), [PointerButton::Primary]);
+        input.keyboard_focus = Some(false);
+        assert!(!input.touch_down(3, at)); // did not regain the visit
+        input.keyboard_focus = Some(true);
+        assert!(input.touch_up(1).is_none());
+        assert!(input.touch_up(2).is_none());
+        assert!(input.touch_up(3).is_none());
+        assert!(input.touch_down(1, at));
+        assert_eq!(input.touch_cancel().len(), 4);
+        assert!(input.touch_cancel().is_empty());
+        assert!(input.touch_up(1).is_none());
+
+        input.release_on_close();
+        assert!(input.proxy().is_none() && !input.owns_global(1));
+        assert!(input.pointer_down.is_empty() && input.touch_ids.is_empty());
+    }
+
+    #[test]
+    fn w52_seat_touch_owner_pointer_cancel_balances_egui_without_click() {
+        let ctx = egui::Context::default();
+        let mut input = Input::default();
+        let at = pos(60.0, 60.0);
+        input.on_pointer_enter(1);
+        let motion = input.pointer_position(Some(at)).unwrap();
+        let primary = input.pointer_button(0x110, true).unwrap();
+        let secondary = input.pointer_button(0x111, true).unwrap();
+        ctx.run_ui(egui::RawInput { events: vec![motion, primary, secondary], ..Default::default() }, |ui| {
+            ui.input(|i| assert!(i.pointer.primary_down() && i.pointer.button_down(PointerButton::Secondary)));
+        }).textures_delta.clear();
+        ctx.run_ui(egui::RawInput { events: input.on_pointer_leave(), ..Default::default() }, |ui| {
+            ui.input(|i| {
+                assert!(!i.pointer.any_click() && !i.pointer.any_down());
+                assert!(i.pointer.button_released(PointerButton::Primary));
+                assert!(i.pointer.button_released(PointerButton::Secondary));
+            });
+        }).textures_delta.clear();
+        input.on_pointer_enter(2);
+        assert!(input.pointer_position(Some(at)).is_some());
+        // A duplicate Down and both former releases cannot claim a new row.
+        assert!(input.pointer_button(0x110, true).is_none());
+        assert!(input.pointer_button(0x110, false).is_none());
+        assert!(input.pointer_button(0x111, false).is_none());
+        let down = input.pointer_button(0x110, true).unwrap();
+        let up = input.pointer_button(0x110, false).unwrap();
+        ctx.run_ui(egui::RawInput { events: vec![down, up], ..Default::default() }, |ui| {
+            ui.input(|i| assert!(i.pointer.button_clicked(PointerButton::Primary)));
+        }).textures_delta.clear();
+    }
+
+    #[test]
+    fn w52_seat_touch_owner_global_uses_exact_first_seat_name_and_version() {
+        let global = |name, interface: &str, version| Global {name, interface: interface.into(), version};
+        assert_eq!(seat_global(&[global(1, "wl_output", 8), global(2, "wl_seat", 9), global(3, "wl_seat", 5)]), Some((2, 8)));
+        assert_eq!(seat_global(&[global(2, "wl_seat", 4), global(3, "wl_seat", 8)]), None);
+        assert_eq!(seat_global(&[global(1, "wl_output", 8)]), None);
+    }
+
+    #[test]
     fn map_only_menu_navigation() {
         assert_eq!(nav(103), Some(Key::ArrowUp));
         assert_eq!(nav(96), Some(Key::Enter));
@@ -409,15 +691,21 @@ mod tests {
 #[test]
 fn w15_configure_retirement_ignores_old_contact_release_and_held_key() {
     let mut input=Input::default();
-    input.finger=Some((1,pos(10.0,10.0)));
+    let at = pos(10.0, 10.0);
+    assert!(input.touch_down(1, at));
+    input.on_pointer_enter(42);
+    assert!(input.pointer_position(Some(at)).is_none());
+    assert!(input.pointer_button(0x110, true).is_none());
     input.held_keys.push(57);
-    input.held_buttons.push(0x110);
-    input.retire_configure();
+    assert!(input.retire_configure().is_empty()); // primary already reset by Configure
     assert!(input.finger.is_none() && input.position.is_none());
     assert_eq!(input.blocked_keys,[57]);
-    assert!(!Input::new_edge(&mut input.held_buttons,0x110,false));
-    assert!(Input::new_edge(&mut input.held_buttons,0x110,true));
-    assert!(!Input::new_edge(&mut input.held_buttons,0x110,true));
+    assert!(input.touch_up(1).is_none());
+    assert!(input.pointer_position(Some(at)).is_some());
+    assert!(input.pointer_button(0x110, true).is_none());
+    assert!(input.pointer_button(0x110, false).is_none());
+    assert!(input.pointer_button(0x110, true).is_some());
+    assert!(input.pointer_button(0x110, true).is_none());
     input.keyboard_enter(&59_u32.to_ne_bytes());
     assert_eq!(input.blocked_keys,[59]);
 }
