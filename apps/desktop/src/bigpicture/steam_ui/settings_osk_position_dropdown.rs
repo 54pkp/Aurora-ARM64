@@ -438,10 +438,16 @@ pub(super) mod tests {
             capture_settings_dropdown, resolve_osk_position_dropdown, try_open_osk_position_row,
         };
         use super::super::super::Press;
-        use super::super::super::osk_prefs::OskInputLanguage;
+        use super::super::super::osk_prefs::{OskInputLanguage, OskPositionSurface};
 
         for scale in [0.85, 1.0, 1.42, 1.5] {
-            for (scrim, move_phase) in [(false, 0), (false, 1), (true, 1), (true, 2)] {
+            // Run the original mixed-contact matrix both before the legacy
+            // shared position is split, and with an independent overlay dock.
+            let separate = Some(OskPositionMode::DockBottom);
+            for (scrim, move_phase, overlay_position) in [
+                (false, 0, None), (false, 1, None), (true, 1, None), (true, 2, None),
+                (false, 0, separate), (false, 1, separate), (true, 1, separate), (true, 2, separate),
+            ] {
                 let ctx = egui::Context::default();
                 ctx.options_mut(|opts| opts.max_passes = 1.try_into().unwrap());
                 let mut bp = BigPicture::default();
@@ -451,6 +457,7 @@ pub(super) mod tests {
                 bp.settings.osk_prefs_loaded = true;
                 let original = OskPreferences {
                     theme: OskThemePreset::NightShift,
+                    overlay_position,
                     scale_pct: 115,
                     opacity_pct: 83,
                     trackpad_sensitivity_pct: 127,
@@ -463,6 +470,9 @@ pub(super) mod tests {
                     ],
                     ..Default::default()
                 };
+                assert_eq!(original.position, OskPositionMode::AutoAvoidFocus);
+                let old_overlay = overlay_position.unwrap_or(OskPositionMode::AutoAvoidFocus);
+                assert_eq!(original.position_for(OskPositionSurface::GameOverlay), old_overlay);
                 bp.settings.osk_prefs = original.clone();
                 bp.scroller("rows").pos = 27.0;
                 bp.scroller("rows").target = 53.0;
@@ -490,7 +500,9 @@ pub(super) mod tests {
                 drive(&mut bp, &mut writes, false, vec![], vec![]);
                 let target = OskPositionMode::DockTop;
                 let id = |mode| Id::unique(("sp-dropdown-opt", title(), index(mode)));
-                let target_pos = ctx.read_response(id(target)).expect("visible position row").interact_rect.center();
+                let target_rect = ctx.read_response(id(target)).expect("visible position row").interact_rect;
+                assert!(target_rect.is_positive() && screen().contains_rect(target_rect));
+                let target_pos = target_rect.center();
                 let pos = if scrim { Pos2::new(8.0, 8.0) } else { target_pos };
                 let touch = |pos, contact, pressed| vec![
                     Event::Touch {
@@ -519,9 +531,16 @@ pub(super) mod tests {
                 drive(&mut bp, &mut writes, false, touch(target_pos, 2, true), vec![]);
                 assert!(writes.is_empty(), "fresh press is not a release");
                 drive(&mut bp, &mut writes, false, touch(target_pos, 2, false), vec![]);
-                let expected = OskPreferences { position: target, ..original };
+                // A genuine desktop change must materialize the previous
+                // shared overlay position exactly once, not move it with
+                // the desktop or overwrite an already separate overlay.
+                let expected = OskPreferences {
+                    position: target, overlay_position: Some(old_overlay), ..original
+                };
                 assert_eq!(writes, [expected.clone()]);
                 assert_eq!(bp.settings.osk_prefs, expected);
+                assert_eq!(bp.settings.osk_prefs.position_for(OskPositionSurface::Desktop), target);
+                assert_eq!(bp.settings.osk_prefs.position_for(OskPositionSurface::GameOverlay), old_overlay);
                 assert_eq!(ctx.data(|d| d.get_temp::<OskPreferences>(Id::unique(OSK_PREFS_CTX_KEY))), Some(expected));
                 assert!(!bp.settings.osk_position_dropdown.is_open());
                 assert_eq!(bp.page(), Page::Settings);
