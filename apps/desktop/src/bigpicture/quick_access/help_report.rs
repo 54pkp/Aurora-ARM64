@@ -244,6 +244,9 @@ struct Editor {
     input: osk::OskInput,
     events: Vec<Event>,
     event_frame: Option<u64>,
+    // The multiline path bypasses the shared physical edit filter. Its edit
+    // authority must still exclude competing Done actions on every re-pass.
+    multiline_frame: Option<u64>,
     opened: u64,
     first_paint: Option<u64>,
     cancel: bool,
@@ -255,7 +258,7 @@ impl Editor {
         keyboard.sync_target(egui::Id::unique(("qam-report-editor", scope.account, scope.login, scope.drawer, scope.visit)), &text);
         Self {
             text, keyboard, input: Default::default(), events: Vec::new(),
-            event_frame: None, opened: frame, first_paint: None, cancel: false,
+            event_frame: None, multiline_frame: None, opened: frame, first_paint: None, cancel: false,
         }
     }
 
@@ -306,6 +309,7 @@ impl Editor {
                     // Apply preceding caret/selection edits first. Report
                     // repro steps are multiline; shared OSK paste is not.
                     multiline_paste = true;
+                    self.multiline_frame = Some(ctx.cumulative_frame_nr());
                     changed |= self.apply_physical_segment(ctx, &mut ordinary).0;
                     if self.keyboard.accepts_input(ctx) {
                         self.keyboard.retire_for_physical_text();
@@ -343,6 +347,13 @@ impl Editor {
             input.rt |= self.edit_captured(ui.ctx(), events);
         }
         let allow_actions = self.accepts_edit(frame);
+        if self.multiline_frame == Some(frame) {
+            // As for other local physical drafts, an attempted paste owns
+            // this frame even when rejected by the length limit. RT, touch
+            // or a later same-frame Enter cannot commit the edited field;
+            // the shared OSK still admits its genuine Cancel gesture.
+            self.keyboard.reserve_physical_draft_frame(ui.ctx());
+        }
         let actions = osk::draw_overlay(&mut self.keyboard, ui, theme, s, screen, now, i18n::t!("Done"), input);
         // The first draw may see an old pointer release (including on another
         // pass of the same frame). It is not authority to edit or submit.
@@ -374,6 +385,9 @@ mod tests {
     }
     fn key(key: Key, repeat: bool) -> Event {
         Event::Key { key, physical_key: None, pressed: true, repeat, modifiers: egui::Modifiers::NONE }
+    }
+    fn release(key: Key) -> Event {
+        Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers: egui::Modifiers::NONE }
     }
 
     #[test]
@@ -430,23 +444,31 @@ mod tests {
         assert!(flow.open());
         flow.restore_draft("replace this draft".into());
 
-        let frame = |flow: &mut Flow, events: Vec<Event>, open: bool| {
+        let frame = |flow: &mut Flow, now: f64, events: Vec<Event>, open: bool, presses: &[Press]| {
             let mut out = ctx.run_ui(egui::RawInput {
                 focused: true,
                 screen_rect: Some(screen),
+                time: Some(now),
                 events,
                 ..Default::default()
             }, |ui| {
                 if open {
                     flow.edit(ui.ctx().cumulative_frame_nr());
                 }
+                for &press in presses { flow.editor_press(press, false); }
                 flow.capture_text(ui.ctx(), true);
-                flow.draw_editor(ui, screen, 1.0, &theme, 0.0, true);
+                flow.draw_editor(ui, screen, 1.0, &theme, now, true);
             });
             out.textures_delta.clear();
         };
-        frame(&mut flow, vec![], true);
-        frame(&mut flow, vec![], false); // first real OSK paint cannot edit
+        // The default Steam private keyboard has a real 160 ms input
+        // arming gate. Give each simulated frame the same monotonic
+        // input/paint clock, rather than leaving the slide at now=0.
+        frame(&mut flow, 1.0, vec![], true, &[]);
+        frame(&mut flow, 1.02, vec![], false, &[]); // first real OSK paint cannot edit
+        frame(&mut flow, 1.04, vec![key(Key::Enter, false)], false, &[]);
+        assert!(flow.editor_open(), "opening slide is not Done");
+        assert_eq!(flow.draft(), "replace this draft");
         let select_all = Event::Key {
             key: Key::A,
             physical_key: None,
@@ -455,32 +477,65 @@ mod tests {
             modifiers: egui::Modifiers { ctrl: true, command: true, ..Default::default() },
         };
         let expected = "Step 1\n\u{6b65}\u{9aa4} 2\nStep 3\nStep 4 (end)";
-        frame(&mut flow, vec![
-            select_all,
+        frame(&mut flow, 1.25, vec![
+            release(Key::Enter), select_all,
             Event::Paste("Step 1\r\n\u{6b65}\u{9aa4} 2\rStep 3\nStep 4\u{0007}".into()),
             Event::Text(" (end)".into()),
             key(Key::Enter, false),
-        ], false);
+        ], false, &[]);
         assert_eq!(flow.editor.as_ref().unwrap().text, expected);
         assert_eq!(flow.draft(), "replace this draft", "paste is not Done");
 
         let too_long = format!("\n{}", "x".repeat(LIMIT));
-        let enter_up = Event::Key {
-            key: Key::Enter,
-            physical_key: None,
-            pressed: false,
-            repeat: false,
-            modifiers: egui::Modifiers::NONE,
-        };
-        frame(&mut flow, vec![enter_up, Event::Paste(too_long)], false);
+        // A competing real controller R2 must not accept even a rejected
+        // multiline-only paste (there is no ordinary Text event to claim it).
+        frame(&mut flow, 1.45, vec![release(Key::Enter), Event::Paste(too_long)], false, &[Press::Rt]);
         assert_eq!(flow.editor.as_ref().unwrap().text, expected, "no partial paste");
+        assert_eq!(flow.draft(), "replace this draft", "R2 cannot accept a paste frame");
 
-        frame(&mut flow, vec![key(Key::Enter, false)], false);
+        frame(&mut flow, 1.65, vec![key(Key::Enter, false)], false, &[]);
         assert!(!flow.editor_open());
         assert_eq!(flow.draft(), expected);
         assert_eq!(flow.stage, Stage::Editing);
         assert!(flow.review());
         assert_eq!(flow.stage, Stage::Review);
+        assert!(flow.receipt().is_none());
+    }
+
+    #[test]
+    fn w51_multiline_only_paste_owns_done_and_back_preserves_unsent_draft() {
+        let ctx = Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 630.0));
+        let theme = ui::Theme::daylight();
+        let mut flow = Flow::default();
+        flow.observe(Some(scope()), true);
+        assert!(flow.open());
+        flow.restore_draft("prior unsent".into());
+        let frame = |flow: &mut Flow, now: f64, events: Vec<Event>, open: bool, presses: &[Press]| {
+            let mut out = ctx.run_ui(egui::RawInput {
+                focused: true, screen_rect: Some(screen), time: Some(now), events,
+                ..Default::default()
+            }, |ui| {
+                if open { flow.edit(ui.ctx().cumulative_frame_nr()); }
+                for &press in presses { flow.editor_press(press, false); }
+                flow.capture_text(ui.ctx(), true);
+                flow.draw_editor(ui, screen, 1.0, &theme, now, true);
+            });
+            out.textures_delta.clear();
+        };
+        frame(&mut flow, 2.0, vec![], true, &[]);
+        frame(&mut flow, 2.02, vec![], false, &[]);
+        frame(&mut flow, 2.25, vec![Event::Paste("\nStep two".into()), key(Key::Enter, false)], false, &[Press::Rt]);
+        assert_eq!(flow.editor.as_ref().unwrap().text, "prior unsent\nStep two");
+        assert_eq!(flow.draft(), "prior unsent", "R2 is not a second authority over paste");
+        frame(&mut flow, 2.45, vec![key(Key::Enter, true)], false, &[]);
+        assert!(flow.editor_open(), "a held Enter cannot commit the draft");
+        frame(&mut flow, 2.55, vec![release(Key::Enter)], false, &[]);
+        frame(&mut flow, 2.65, vec![key(Key::Enter, false)], false, &[Press::Rt, Press::B]);
+        assert!(!flow.editor_open(), "Back wins over competing Done");
+        assert_eq!(flow.draft(), "prior unsent");
+        assert_eq!(flow.stage, Stage::Editing);
         assert!(flow.receipt().is_none());
     }
 
