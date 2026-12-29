@@ -660,7 +660,7 @@ pub(crate) fn layout_downloads_active_top_section(
         vec2(logo_w, logo_h),
     );
 
-    let graph_margin_left = (100.0 * s).min(left_rect.width());
+    let graph_margin_left = (100.0 * s).min(left_rect.width() * 0.35);
     let graph_h = left_rect.height() * 0.60;
     let graph_rect = safe_rect(
         pos2(left_rect.left() + graph_margin_left, left_rect.bottom() - graph_h),
@@ -854,7 +854,14 @@ pub(crate) fn paint_downloads_active_graph(
     let unit_x = plot.width() / (slots as f32 + 0.5);
     let unit_y = plot.height() / 120.0;
     let magnitude = |v: f32| (v * 1.10).min(1.0); // SVG's upper 20 units supply headroom.
-    let alpha_at = |x: f32| (((x - plot.left()) / s - 138.0) / 42.0).clamp(0.0, 1.0);
+    // Preserve the official CSS mask at its normal width. On a short
+    // plot these absolute stops otherwise hide *every* observed sample.
+    // Scale the mask to the wrapper only when the physical aperture requires
+    // it; keep a solid tail for the newest real network/disk samples.
+    let fade_start = (138.0 * s).min(plot.width() * 0.58);
+    let fade_end = (180.0 * s).min(plot.width() * 0.78).max(fade_start);
+    let alpha_at = |x: f32| ((x - plot.left() - fade_start)
+        / (fade_end - fade_start).max(f32::EPSILON)).clamp(0.0, 1.0);
     let p = p.with_clip_rect(plot.intersect(p.clip_rect()));
 
     let net_start_slot = slots - net_window.len();
@@ -997,28 +1004,30 @@ pub(crate) fn paint_downloads_top_progress(
         (true, &peak_label, &data.peak_rate_text),
         (false, &disk_label, &data.disk_rate_text),
     ];
-    let legend_box = 14.0 * s;
-    let legend_gap = 6.0 * s;
     let net_icon_col = Color32::from_rgba_unmultiplied(26, 159, 255, 230);
     for (cell, (is_net, label, rate)) in layout.stat_cells.iter().zip(stats.iter()) {
         if cell.width() <= 2.0 || cell.height() <= 2.0 {
             continue;
         }
+        let cell_p = p.with_clip_rect(cell.intersect(p.clip_rect()));
+        let compact = cell.width() < 80.0 * s;
+        let legend_box = (14.0 * s).min(cell.width() * 0.30).min(cell.height() * 0.45);
+        let legend_gap = (6.0 * s).min(cell.width() * 0.12);
         let icon_rect = safe_rect(cell.min, vec2(legend_box, legend_box));
         if *is_net {
-            paint_bar_graph_icon(p, icon_rect, net_icon_col);
+            paint_bar_graph_icon(&cell_p, icon_rect, net_icon_col);
         } else {
-            let line_h = (2.0 * s).max(1.5);
+            let line_h = (2.0 * s).max(1.5).min(icon_rect.height());
             let bar_r = safe_rect(
                 pos2(icon_rect.left(), icon_rect.center().y - line_h * 0.5),
                 vec2(icon_rect.width(), line_h),
             );
-            p.rect_filled(bar_r, CornerRadius::ZERO, STEAM_DOWNLOAD_DISK_GREEN);
+            cell_p.rect_filled(bar_r, CornerRadius::ZERO, STEAM_DOWNLOAD_DISK_GREEN);
         }
         let text_x = cell.left() + legend_box + legend_gap;
         let text_w = (cell.right() - text_x).max(1.0);
         paint::line(
-            p,
+            &cell_p,
             pos2(text_x, icon_rect.center().y),
             Align2::LEFT_CENTER,
             label,
@@ -1026,14 +1035,17 @@ pub(crate) fn paint_downloads_top_progress(
             STEAM_TEXT_SECONDARY,
             text_w,
         );
+        // Very small legend columns use the entire second line for the
+        // measured rate; no icon padding can push it into another series.
+        let rate_x = if compact { cell.left() } else { text_x };
         paint::line(
-            p,
-            pos2(text_x, cell.top() + legend_box + 2.0 * s),
+            &cell_p,
+            pos2(rate_x, cell.top() + (14.0 * s).min(cell.height() * 0.45) + 2.0 * s),
             Align2::LEFT_TOP,
             rate,
             w::font_bold(12.0 * s),
             STEAM_TEXT_PRIMARY,
-            text_w,
+            (cell.right() - rate_x).max(1.0),
         );
     }
 
@@ -3235,6 +3247,41 @@ mod tests {
                 assert!(!txt.contains('⬇') && !txt.contains('ⓘ') && !txt.contains('▶'));
             }
         });
+    }
+
+    #[test]
+    fn w50_download_graph_keeps_the_latest_measured_samples_at_narrow_scales() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 720.0));
+        for s in [1.0, 1.25, 1.42, 1.5] {
+            for width in [320.0, 420.0, 540.0] {
+                let top = Rect::from_min_size(pos2(13.0, 42.0), vec2(width, DOWNLOADS_BANNER_HEIGHT_CSS * s));
+                let layout = layout_downloads_active_top_section(top, true, true, false, true, s);
+                assert!(layout.graph_rect.is_positive());
+                let measured = [20.0, 4.0, f64::NAN, 10.0, 15.0];
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    paint_downloads_active_graph(ui.painter(), &layout, &measured, &measured, s);
+                });
+                out.textures_delta.clear();
+                let mut bars = 0;
+                let mut lines = 0;
+                for clipped in &out.shapes {
+                    match &clipped.shape {
+                        Shape::Rect(r) if r.fill.a() > 0 && r.fill.b() > r.fill.r() => {
+                            bars += 1;
+                            assert_contains_rect(layout.graph_rect, r.rect, "narrow network observation");
+                        }
+                        Shape::LineSegment { points, stroke } if stroke.color.g() > stroke.color.b() => {
+                            lines += 1;
+                            assert!(points.iter().all(|point| layout.graph_rect.contains(*point)));
+                        }
+                        _ => {}
+                    }
+                }
+                assert_eq!(bars, 4, "actual observations must not vanish behind the fixed CSS mask");
+                assert_eq!(lines, 2, "missing observation must not bridge the disk trace");
+            }
+        }
     }
 
     #[test]
