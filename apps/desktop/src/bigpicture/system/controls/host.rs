@@ -2489,7 +2489,111 @@ fn cached_light() -> Option<Light> {
     )
 }
 
+/// Read only the standard *processed* IIO channel, already expressed in lux
+/// per Linux Documentation/ABI/testing/sysfs-bus-iio. No units are inferred
+/// from IIO counts, a device name, or the panel's backlight.
+struct NativeIio;
+
+struct IioDevice {
+    // Pin both inodes until observe() has rechecked the live bus inventory.
+    _dir: std::fs::File,
+    input: std::fs::File,
+}
+
+impl super::ambient_light::Iio for NativeIio {
+    type OpenDevice = IioDevice;
+
+    fn candidates(
+        &mut self,
+        valid: &dyn Fn() -> bool,
+    ) -> Result<Vec<(super::ambient_light::Source, IioDevice)>, super::AmbientIssue> {
+        use super::AmbientIssue;
+        use super::ambient_light::{INPUT, Source, is_iio_device};
+        use std::fs::{self, OpenOptions};
+        use std::io::ErrorKind;
+        use std::os::{fd::AsRawFd, unix::fs::{MetadataExt, OpenOptionsExt}};
+
+        const IIO_BUS: &str = "/sys/bus/iio/devices";
+        const MAX_ENTRIES: usize = 96;
+        let entries = match fs::read_dir(IIO_BUS) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(_) => return Err(AmbientIssue::ReadFailed),
+        };
+        let mut found = Vec::new();
+        for (index, entry) in entries.enumerate() {
+            if !valid() {
+                return Err(AmbientIssue::Stale);
+            }
+            if index >= MAX_ENTRIES {
+                return Err(AmbientIssue::ReadFailed);
+            }
+            let entry = entry.map_err(|_| AmbientIssue::ReadFailed)?;
+            let name = entry.file_name();
+            if !name.to_str().is_some_and(is_iio_device) {
+                continue;
+            }
+            // Kernel bus entries are symlinks to device directories. Pin the
+            // selected directory, then access only its fixed attribute.
+            let target = entry.path().canonicalize().map_err(|_| AmbientIssue::ReadFailed)?;
+            if !target.starts_with("/sys/devices") || target.file_name() != Some(name.as_os_str()) {
+                return Err(AmbientIssue::ReadFailed);
+            }
+            let dir = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(target)
+                .map_err(|_| AmbientIssue::ReadFailed)?;
+            let dir_meta = dir.metadata().map_err(|_| AmbientIssue::ReadFailed)?;
+            let anchor = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
+            let attr = anchor.join(INPUT);
+            let attr_meta = match fs::symlink_metadata(&attr) {
+                Ok(meta) if meta.is_file() => meta,
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                _ => return Err(AmbientIssue::ReadFailed),
+            };
+            let input = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(attr)
+                .map_err(|_| AmbientIssue::ReadFailed)?;
+            let current = input.metadata().map_err(|_| AmbientIssue::ReadFailed)?;
+            let key = (attr_meta.dev(), attr_meta.ino());
+            if !current.is_file() || current.dev() != dir_meta.dev()
+                || (current.dev(), current.ino()) != key
+            {
+                return Err(AmbientIssue::ReadFailed);
+            }
+            found.push((Source {
+                directory: (dir_meta.dev(), dir_meta.ino()),
+                attribute: key,
+            }, IioDevice { _dir: dir, input }));
+            if found.len() > 1 {
+                break; // Ambiguity is definitive; do not read either value.
+            }
+        }
+        Ok(found)
+    }
+
+    fn input(&mut self, device: &mut IioDevice) -> Result<String, super::AmbientIssue> {
+        use super::AmbientIssue;
+        use super::ambient_light::INPUT_LIMIT;
+        use std::io::Read;
+        let mut bytes = Vec::with_capacity(INPUT_LIMIT + 1);
+        (&mut device.input).take((INPUT_LIMIT + 1) as u64).read_to_end(&mut bytes)
+            .map_err(|_| AmbientIssue::ReadFailed)?;
+        if bytes.len() > INPUT_LIMIT {
+            return Err(AmbientIssue::ReadFailed);
+        }
+        String::from_utf8(bytes).map_err(|_| AmbientIssue::ReadFailed)
+    }
+}
+
 impl<E: Executor> Backend for Host<E> {
+    fn ambient_lux(&mut self, valid: &dyn Fn() -> bool) -> Result<super::ambient_light::Sample, super::AmbientIssue> {
+        super::ambient_light::observe(&mut NativeIio, valid)
+    }
+
     fn begin(&mut self, deadline: std::time::Instant) {
         self.exec.begin(deadline);
     }

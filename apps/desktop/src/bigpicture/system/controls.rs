@@ -6,7 +6,7 @@ use super::audio_mixer::{
     self, AppAudioStream, AudioDeviceKind, AudioOutputDevice, AudioPrefsCache, AudioUiPrefs,
     BluetoothAudioCardInfo, HeadphoneUnplugGuard, PulseStreamReceipt,
 };
-use super::display_ergonomics::{BacklightCurve, ODIN3_MAX_BRIGHTNESS};
+use super::display_ergonomics::{AmbientIssue, AmbientLightView, BacklightCurve, ODIN3_MAX_BRIGHTNESS, ambient_light};
 use super::net_diag::{
     EthernetReadback, SavedWifiNetwork, ScopedWifiReadback, WifiConnectionDetail, WifiNetwork, WifiNetworkDetails,
     WifiSecurity, is_valid_nmcli_uuid, validate_wifi_ssid,
@@ -789,6 +789,7 @@ struct Job {
     read_wifi: bool,
     read_ethernet: bool,
     read_default_interfaces: bool,
+    read_ambient: Option<u64>,
     require_muted: bool,
     audio_queued_at: Option<Instant>,
     light_queued_at: Option<Instant>,
@@ -820,6 +821,7 @@ impl Job {
             && !self.read_wifi
             && !self.read_ethernet
             && !self.read_default_interfaces
+            && self.read_ambient.is_none()
             && self.audio.is_none()
             && self.light.is_none()
             && self.radio.is_none()
@@ -846,6 +848,9 @@ trait Backend {
     fn set_mute(&mut self, target: &Target, value: bool) -> bool;
     fn select(&mut self, target: &Target) -> bool;
     fn light(&mut self) -> Option<Light>;
+    fn ambient_lux(&mut self, _valid: &dyn Fn() -> bool) -> Result<ambient_light::Sample, AmbientIssue> {
+        Err(AmbientIssue::NoSensor)
+    }
     fn set_light(&mut self, light: &Backlight, raw: u32) -> bool;
     fn telemetry(&mut self) -> Health;
     fn radios(&mut self) -> Radios {
@@ -932,6 +937,7 @@ struct Report {
     // Capture attempt also retires stale evidence on provider failure.
     ethernet_readback: Option<(Option<EthernetReadback>, NetworkObservation)>,
     default_route_interfaces: Option<([Option<String>; 2], NetworkObservation)>,
+    ambient: Option<(u64, Instant, Result<ambient_light::Sample, AmbientIssue>)>,
     // Worker completion of an attempted Wi-Fi read; scheduling throttle,
     // never authority for the scoped detail payload's own timestamp.
     wifi_read_finished: Option<Instant>,
@@ -1955,11 +1961,20 @@ fn execute_with_audio<B: Backend>(backend: &mut B, job: &Job, running: impl Fn()
             }));
         }
     }
+    // Low priority and read-only: all existing job operations precede ALS.
+    if let Some(ticket) = job.read_ambient
+        && running()
+    {
+        let at = Instant::now();
+        let valid = || Instant::now() < at + ambient_light::PROBE_BUDGET && running();
+        report.ambient = Some((ticket, at, backend.ambient_lux(&valid)));
+    }
     report
 }
 
 #[derive(Default)]
 struct State {
+    ambient: ambient_light::Cache,
     resume: Option<(crate::odin_resume::Input, crate::odin_resume::InputStamp)>,
     queued: Job,
     active: Job,
@@ -2447,6 +2462,7 @@ impl State {
             || self.queued.read_wifi
             || self.queued.read_ethernet
             || self.queued.read_default_interfaces
+            || self.queued.read_ambient.is_some()
             || self.queued.radio.is_some()
             || self.queued.wifi.is_some()
     }
@@ -2507,6 +2523,7 @@ impl State {
             read_wifi: std::mem::take(&mut self.queued.read_wifi),
             read_ethernet: std::mem::take(&mut self.queued.read_ethernet),
             read_default_interfaces: std::mem::take(&mut self.queued.read_default_interfaces),
+            read_ambient: self.queued.read_ambient.take(),
             radio_queued_at: self.queued.radio_queued_at.take(),
             wifi_queued_at: self.queued.wifi_queued_at.take(),
             read_sysfs: std::mem::take(&mut self.queued.read_sysfs),
@@ -2604,6 +2621,13 @@ impl State {
                 .map(|(_, result)| result)
                 .unwrap_or(Err(RadioError::Unconfirmed));
             self.finish_qam_radio(id, exact, Instant::now());
+        }
+        if let Some(ticket) = job.read_ambient {
+            let now = Instant::now();
+            let (at, sample) = report.ambient.take()
+                .filter(|(owner, _, _)| *owner == ticket)
+                .map_or((now, Err(AmbientIssue::Stale)), |(_, at, sample)| (at, sample));
+            self.ambient.complete(ticket, at, now, sample);
         }
         let prior_levels = self.level_fields();
         if job.read_sysfs && job.independent_health {
@@ -3093,7 +3117,9 @@ impl State {
     /// Compare projections inside the completion lock, not the age/generation of probes.
     /// An active write always publishes so an interaction can settle immediately.
     fn before_passive(&self, job: &Job) -> Option<(SystemStatus, Option<u64>)> {
-        (job.passive_read() && !self.wake.is_empty()).then(|| {
+        // A requested ALS completion needs one repaint so its consumer can
+        // observe the result and schedule the next fresh read or backoff.
+        (job.read_ambient.is_none() && job.passive_read() && !self.wake.is_empty()).then(|| {
             let wall = minute().map(|(epoch, _)| epoch);
             (self.visible_snapshot(wall), wall)
         })
@@ -3347,6 +3373,29 @@ impl State {
     }
 }
 
+#[test]
+fn w52_ambient_job_stays_on_existing_slow_lane_and_rejects_other_ticket() {
+    let mut state = State::default();
+    let now = Instant::now();
+    assert!(!state.has_slow_work(), "no new default read");
+    let ticket = state.ambient.request(now).unwrap();
+    state.queued.read_ambient = Some(ticket);
+    assert!(state.has_slow_work());
+    assert!(state.next_fast().empty(), "ALS must never reach the interactive worker");
+    let (job, ag, lg) = state.next_slow();
+    assert_eq!(job.read_ambient, Some(ticket));
+    let sample = ambient_light::Sample {
+        source: ambient_light::Source { directory: (1, 2), attribute: (1, 3) },
+        lux: 0.0,
+    };
+    state.complete_slow(Report {
+        ambient: Some((ticket + 1, now, Ok(sample))),
+        ..Report::default()
+    }, ag, lg);
+    assert_eq!(state.ambient.view(now), AmbientLightView::Unavailable(AmbientIssue::Stale));
+    assert!(!state.has_slow_work());
+}
+
 type Shared = Arc<(Mutex<State>, Condvar)>;
 
 #[cfg(test)]
@@ -3543,6 +3592,7 @@ impl Drop for SystemMonitor {
         state.shutdown = true;
         state.queued = Job::default();
         state.active_fast = Job::default();
+        state.ambient.invalidate();
         state.wifi_live_queued = false;
         state.wifi_live_active = None;
         state.battery_live.revoke(false);
@@ -3733,6 +3783,33 @@ impl SystemMonitor {
         self.update(Some(ctx), |s| s.queued.read_levels = true);
     }
 
+    /// Display Settings may call this while its ALS row is visible. It only
+    /// submits/coalesces a read to the existing slow worker and returns a local
+    /// snapshot. Re-query rather than keeping an observation across frames.
+    /// No ALS discovery or timer is enabled for existing callers by default.
+    pub(crate) fn request_ambient_light(&mut self, ctx: &egui::Context) -> AmbientLightView {
+        self.update(Some(ctx), |s| {
+            if let Some(ticket) = s.ambient.request(Instant::now()) {
+                s.queued.read_ambient = Some(ticket);
+            }
+        });
+        let (view, retry) = {
+            let state = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+            if state.shutdown || !state.current() {
+                return AmbientLightView::Unavailable(AmbientIssue::Stale);
+            }
+            if state.unavailable {
+                return AmbientLightView::Unavailable(AmbientIssue::ReadFailed);
+            }
+            let now = Instant::now();
+            (state.ambient.view(now), state.ambient.wakeup(now))
+        };
+        if let Some(delay) = retry {
+            ctx.request_repaint_after(delay);
+        }
+        view
+    }
+
     pub fn snapshot(&mut self, want_audio: bool, ctx: Option<&egui::Context>) -> SystemStatus {
         let wall = minute();
         self.update(ctx, |s| {
@@ -3837,6 +3914,7 @@ impl SystemMonitor {
         state.light_gen = state.light_gen.wrapping_add(1);
         state.light_observation_revision = state.light_observation_revision.wrapping_add(1);
         state.light_route_revision = state.light_route_revision.wrapping_add(1);
+        state.ambient.invalidate();
         state.wifi_scan_epoch = state.wifi_scan_epoch.wrapping_add(1);
         state.audio_at = None;
         state.audio_retry = None;
