@@ -112,6 +112,15 @@ impl Catalog {
         self.occupancy.as_ref().map_or(CopyUse::Unknown, |pool| pool.copy_use(owner))
     }
 
+    fn has_personal_copy(&self) -> bool {
+        self.copies.iter().any(|copy| copy.owner == self.key.0)
+    }
+
+    fn waiting_for_exact_copy_use(&self) -> bool {
+        !self.has_personal_copy()
+            && self.copies.iter().any(|copy| self.copy_use(copy.owner) == CopyUse::Unknown)
+    }
+
     fn occupancy_remedy(&self) -> Option<OccupancyRemedy> {
         let pool = self.occupancy.as_ref()?;
         if pool.in_use_by_others() == self.copies.len() {
@@ -120,7 +129,7 @@ impl Catalog {
         // Preference is not a way around a busy personal license. Only a
         // borrower with an occupied preference and a proven unused alternative
         // gets the re-selection hint; an unassigned owner isn't such proof.
-        if self.copies.iter().any(|copy| copy.owner == self.key.0) {
+        if self.has_personal_copy() {
             return (pool.copy_use(self.key.0) == CopyUse::InUse)
                 .then_some(OccupancyRemedy::WaitForAvailability);
         }
@@ -229,22 +238,16 @@ impl Catalog {
             .then_some(Target { key: self.key, family: self.family, lender })
     }
 
-    /// A preference is not a launch grant. During a proven conflict do not
-    /// offer a busy or unidentified copy as a way out. Without such a conflict
-    /// this remains the existing settings editor for the saved preference.
+    /// Changing the copy used for borrowing requires a fresh, exact usage
+    /// report for the selected owner. Losing the report is not a release.
     fn review_target(&self, lender: SteamId) -> Option<Target> {
         let target = self.target(lender)?;
-        let Some(pool) = &self.occupancy else { return Some(target); };
-        if pool.in_use_by_others() == self.copies.len() {
-            return None;
+        if self.has_personal_copy() {
+            // This remains a metadata preference, not a substitute for the
+            // required personal copy or a way to clear its proven block.
+            return (self.copy_use(self.key.0) != CopyUse::InUse).then_some(target);
         }
-        if self.copies.iter().any(|copy| copy.owner == self.key.0) {
-            return (pool.copy_use(self.key.0) != CopyUse::InUse).then_some(target);
-        }
-        if self.preferred.is_some_and(|owner| pool.copy_use(owner) == CopyUse::InUse) {
-            return (pool.copy_use(lender) == CopyUse::NotInUseByOther).then_some(target);
-        }
-        Some(target)
+        (self.copy_use(lender) == CopyUse::NotInUseByOther).then_some(target)
     }
 }
 
@@ -980,6 +983,8 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, key: Key, y: &mu
             OccupancyRemedy::ReviewUnusedCopy => t!("Review a copy not in use by another family member."),
         };
         note(ui, f, y, left, width, hint);
+    } else if book.waiting_for_exact_copy_use() {
+        note(ui, f, y, left, width, wait_for_copy_note());
     }
     arm_display_expiry(occupancy_top, *y);
     let cancel_id = Id::unique(("family-cancel", key));
@@ -1991,6 +1996,135 @@ mod tests {
         w47_copy_running(&mut state, key.1, vec![model::FamilyPlayingMember { member: 8, owner: 9 }]);
         assert!(visible_copies(&state, key).sole.is_some_and(SoleCopyReadout::wait_for_availability));
         assert_eq!(family_launch_block(&state, key.1), Some(FamilyLaunchBlock::AllCopiesInUse));
+    }
+
+    #[test]
+    fn w52_borrowed_alternative_needs_a_current_exact_release_and_a_new_press() {
+        use crate::builtin::library::{family_launch_block, FamilyLaunchBlock};
+        let key = (7, 91);
+        let (mut state, mut group) = w47_copy_fixture(&[8, 9]);
+        for steam_id in [10, 11] {
+            group.members.push(model::FamilyMember {
+                steam_id, role: model::FamilyRole::Adult, ..Default::default()
+            });
+        }
+        group.shared.push(model::SharedApp { app_id: 92, owners: vec![9], ..Default::default() });
+        w47_copy_catalogue(&mut state, &group);
+        for steam_id in [8, 9] {
+            state.personas.insert(steam_id, model::Persona {
+                steam_id, name: "Same fixture name".into(), ..Default::default()
+            });
+        }
+        assert_ne!(identity::label(&state, 8), identity::label(&state, 9));
+
+        let a = model::FamilyPlayingMember { member: 10, owner: 8 };
+        let b = model::FamilyPlayingMember { member: 11, owner: 9 };
+        w47_copy_running(&mut state, key.1, vec![a, b]);
+        let full = Catalog::read(&state, key).unwrap();
+        assert_eq!(full.occupancy_remedy(), Some(OccupancyRemedy::WaitForAvailability));
+        assert!(full.review_target(9).is_none());
+        assert_eq!(family_launch_block(&state, key.1), Some(FamilyLaunchBlock::AllCopiesInUse));
+
+        // A different device releasing its own session, or an empty report
+        // for another app, cannot release either of these copies.
+        let epoch = state.launch_epoch;
+        for blocked in [true, false] {
+            state.apply(&Event::OtherDevicePlaying {
+                owner: key.0, epoch, blocked: Some(blocked), app_id: Some(key.1),
+            });
+        }
+        w47_copy_running(&mut state, 92, vec![]);
+        assert_eq!(family_launch_block(&state, key.1), Some(FamilyLaunchBlock::AllCopiesInUse));
+
+        // The exact release of B is actionable, but it does not switch
+        // preference or make the still-borrowed A playable.
+        w47_copy_running(&mut state, key.1, vec![a]);
+        let released = Catalog::read(&state, key).unwrap();
+        assert_eq!(released.preferred, Some(8));
+        assert_eq!(released.copy_use(8), CopyUse::InUse);
+        assert_eq!(released.copy_use(9), CopyUse::NotInUseByOther);
+        assert_eq!(released.occupancy_remedy(), Some(OccupancyRemedy::ReviewUnusedCopy));
+        assert_eq!(family_launch_block(&state, key.1), Some(FamilyLaunchBlock::PreferredLenderBusy));
+        let mut panel = Panel { fresh_for: Some(key.0), catalog: Some(released), ..Default::default() };
+        panel.select(9, 10, None);
+        assert_eq!(panel.review.as_ref().map(|review| review.lender), Some(9));
+
+        // Drive the same expiry projection passed to paint without sleeping.
+        assert!(panel.replace_occupancy(None));
+        let expired = panel.catalog.as_ref().unwrap().clone();
+        assert!(expired.waiting_for_exact_copy_use());
+        assert!(expired.review_target(9).is_none());
+        assert!(panel.return_focus.as_ref().is_some_and(|focus| focus.owner == 9 && focus.retained_by(&expired)));
+        panel.select(9, 11, None);
+        assert!(panel.confirm(Some(&expired), 12, None).is_none());
+        assert!(panel.pending.is_none());
+
+        // A member departure invalidates the entire old report even if the
+        // remaining catalogue still lists the same two owners.
+        group.members.retain(|member| member.steam_id != 11);
+        w47_copy_catalogue(&mut state, &group);
+        assert!(panel.refresh_roster(&state));
+        assert!(panel.return_focus.is_none());
+        let changed = Catalog::read(&state, key).unwrap();
+        assert!(changed.waiting_for_exact_copy_use() && changed.review_target(9).is_none());
+
+        w47_copy_running(&mut state, key.1, vec![a]);
+        let current = Catalog::read(&state, key).unwrap();
+        assert!(panel.refresh_occupancy(&state));
+        assert!(panel.confirm(Some(&current), 13, None).is_none());
+        panel.select(9, 14, None);
+        let (_, target) = panel.confirm(Some(&current), 15, None).unwrap();
+        assert_eq!((target.key, target.lender), (key, 9));
+        assert_eq!(Catalog::read(&state, key).unwrap().preferred, Some(8),
+            "review only produces an exact target; no service mutation or readback was performed");
+    }
+
+    #[test]
+    fn w52_borrowed_reconnect_cannot_inherit_confirm_or_assume_a_first_report() {
+        let key = (7, 91);
+        let (mut state, group) = w47_copy_fixture(&[8, 9]);
+        let mut manage = ManageState::default();
+        manage.family_details = Some(key);
+        let catalogue = Event::Family { steam_id: key.0, result: Ok(model::FamilyStatus {
+            family: Some(group), role: model::FamilyRole::Adult, ..Default::default()
+        }) };
+        manage.family_event(&catalogue, key.0);
+        w47_copy_running(&mut state, key.1, vec![]);
+        manage.family_copy.catalog = Catalog::read(&state, key);
+        manage.family_copy.select(9, 10, None);
+        assert!(manage.family_copy.review.is_some());
+
+        for event in [
+            Event::Link(client::Link::Offline),
+            Event::LoggedIn { steam_id: key.0, account: "fixture".into() },
+            Event::InventoryAccess { owner: key.0, key: std::sync::Arc::new(()) },
+            catalogue,
+        ] {
+            state.apply(&event);
+            manage.family_event(&event, key.0);
+        }
+        assert!(manage.family_details.is_none());
+        assert!(manage.family_copy.return_focus.is_none() && manage.family_copy.retired_input);
+        manage.family_details = Some(key);
+        let reconnected = Catalog::read(&state, key).unwrap();
+        assert_eq!(reconnected.preferred, Some(8));
+        assert_eq!(reconnected.copy_use(9), CopyUse::Unknown);
+        assert!(reconnected.waiting_for_exact_copy_use());
+        manage.family_copy.catalog = Some(reconnected.clone());
+        manage.family_copy.select(9, 11, None);
+        assert!(manage.family_copy.confirm(Some(&reconnected), 12, None).is_none());
+
+        // Even a current observation with a known busy alternative must not
+        // become selectable just because the preferred copy is free.
+        w47_copy_running(&mut state, key.1, vec![model::FamilyPlayingMember { member: 8, owner: 9 }]);
+        let busy = Catalog::read(&state, key).unwrap();
+        assert!(busy.review_target(9).is_none());
+        w47_copy_running(&mut state, key.1, vec![]);
+        let released = Catalog::read(&state, key).unwrap();
+        assert!(manage.family_copy.refresh_occupancy(&state));
+        assert!(manage.family_copy.confirm(Some(&released), 13, None).is_none());
+        manage.family_copy.select(9, 14, None);
+        assert_eq!(manage.family_copy.confirm(Some(&released), 15, None).unwrap().1.lender, 9);
     }
 
     #[test]
