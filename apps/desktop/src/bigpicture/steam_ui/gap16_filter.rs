@@ -2551,7 +2551,7 @@ mod w34_steamos_status_tests {
             assert!(FilterControlPaint::visible(row, viewport).is_some());
             assert!(!viewport.contains(row.center()));
             let radio = cols.indicator(row, viewport);
-            assert!(leading.contains_rect(Rect::from_center_size(radio, Vec2::splat(16.0 * cols.unit))));
+            assert!(leading.contains_rect(Rect::from_center_size(radio, egui::Vec2::splat(16.0 * cols.unit))));
             assert_eq!(radio.x, row.left() + 24.0 * cols.unit);
             assert_eq!(cols.text_left, 48.0 * cols.unit);
             assert!(cols.icons(row, viewport).iter().all(|r| leading.contains_rect(*r)));
