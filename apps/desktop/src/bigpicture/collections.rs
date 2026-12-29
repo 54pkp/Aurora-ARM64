@@ -1163,10 +1163,13 @@ fn membership_surface(bp: &BigPicture, ui: &Ui, f: &Frame, visit: MembershipVisi
 }
 
 fn reveal_returned_tile(scroll: &mut super::focus::Scroller, tile: Rect, clip: Rect) {
-    if tile.is_positive() && clip.is_positive()
-        && tile.height() <= clip.height()
-        && (tile.top() < clip.top() || tile.bottom() > clip.bottom())
-    {
+    if !tile.is_positive() || !clip.is_positive() {
+        return;
+    }
+    // On a short view, reveal the leading edge instead of ignoring the
+    // restored tile. Do not chase its impossible-to-fit trailing edge.
+    let leading_end = tile.top() + tile.height().min(clip.height());
+    if tile.top() < clip.top() || leading_end > clip.bottom() {
         let y = tile.top() - clip.top() + scroll.pos;
         scroll.reveal(y, y + tile.height(), clip.height(), 0.0);
     }
@@ -2140,6 +2143,34 @@ fn device_position(expected: Option<Id>, rows: impl Iterator<Item = Id>) -> Opti
     let mut matches = rows.enumerate().filter(|(_, id)| *id == expected);
     let (index, _) = matches.next()?;
     matches.next().is_none().then_some(index)
+}
+
+fn restore_device_manager_selection(
+    bp: &mut BigPicture,
+    owner: SteamId,
+    foreground: bool,
+    rows: impl IntoIterator<Item = Id>,
+) -> bool {
+    let parent = Page::DeviceCollections(owner, None);
+    if !foreground || bp.page() != parent {
+        return false;
+    }
+    let Some(remembered) = bp.memory.remove(&parent.key()) else {
+        return false;
+    };
+    if device_position(Some(remembered), rows.into_iter()).is_some() {
+        // Default manager rows must not replace the original card. Mark
+        // focus moved so the host's page scroller reveals it after reflow.
+        restore_preview_focus(bp, remembered);
+    } else {
+        // The old identity is gone or ambiguous. Let the live manager
+        // choose its default on a fresh frame, never reuse the old index.
+        bp.focus.pause_frame();
+        bp.focus.current = None;
+        bp.focus.by_pointer = false;
+        bp.preferred = None;
+    }
+    true
 }
 
 fn open_device_group(bp: &mut BigPicture, owner: SteamId, index: usize, row: Id, now: f64) {
@@ -3393,7 +3424,9 @@ pub(super) fn device_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
     let back = Id::unique(("device-back", owner, group));
     let hidden_entry = account_hidden_entry(owner);
     let create_entry = account_create_entry(owner);
+    let steam_skin = f.is_steam_skin();
     let mut recovering = false;
+    let mut restoring_manager = false;
     if let Some(index) = group {
         let Some(((groups, _), _)) = archive.as_ref() else { return 0.0 };
         let expected = bp.memory.get(&parent).copied();
@@ -3421,17 +3454,28 @@ pub(super) fn device_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
         // row (including reopening this preview) during the recovery paint.
         ui.disable();
         ui.ctx().request_repaint();
-    } else if let Some(id) = bp.memory.remove(&parent) {
-        // An ordinary archive detail still uses the existing stable row
-        // memory path. Preview returns were consumed above.
-        bp.focus.pause_frame();
-        bp.focus.current = None;
-        bp.focus.by_pointer = false;
-        bp.preferred = Some(if (id == hidden_entry && !hidden_available)
-            || (id == create_entry && !create_available) { back } else { id });
+    } else {
+        // Only real archive detail openers and current manager controls can
+        // be restored. Dynamic read-only chips never open a detail; their
+        // ambiguous index-based display IDs aren't return witnesses.
+        let live_rows = archive.iter().flat_map(|((groups, _), _)| {
+            groups.iter().map(move |row| Id::unique(("device-row", owner, row.ui_scope_id())))
+        }).chain([
+            hidden_available.then_some(hidden_entry),
+            create_available.then_some(create_entry),
+            (!steam_skin).then_some(back),
+        ].into_iter().flatten());
+        restoring_manager = restore_device_manager_selection(
+            bp,
+            owner,
+            preview_ui_active(ui) && ui.is_visible() && !ui.ctx().will_discard(),
+            live_rows,
+        );
+        if restoring_manager {
+            ui.ctx().request_repaint();
+        }
     }
     let s = f.s;
-    let steam_skin = f.is_steam_skin();
     let vs = if steam_skin {
         super::screens::steam_views_scale(bp, ui, f)
     } else {
@@ -3471,7 +3515,7 @@ pub(super) fn device_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
             ui,
             f,
             top,
-            preview_ui_active(ui),
+            preview_ui_active(ui) && !restoring_manager,
             vs,
         );
         y = tab_bottom + 24.0 * vs;
@@ -3490,7 +3534,7 @@ pub(super) fn device_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
                 return y - top + row_step;
             }
             y += row_step;
-        } else if preview_ui_active(ui) && hidden_available {
+        } else if preview_ui_active(ui) && hidden_available && !restoring_manager {
             bp.preferred = Some(hidden_entry);
         }
         if hidden_available && preview_ui_active(ui) {
@@ -3619,7 +3663,7 @@ pub(super) fn device_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
             let r_idx = i / cols;
             let tr = Rect::from_min_size(pos2(left + col as f32 * (tile_side + gap), y + r_idx as f32 * (tile_side + gap)), vec2(tile_side, tile_side));
             let id = Id::unique(("device-row", owner, row.ui_scope_id()));
-            if i == 0 && !show_hidden && preview_ui_active(ui) {
+            if i == 0 && !show_hidden && preview_ui_active(ui) && !restoring_manager {
                 bp.preferred = Some(id);
             }
             let collage: Vec<AppId> = row.games.iter().copied().take(4).collect();
@@ -3992,6 +4036,49 @@ mod tests {
     }
 
     #[test]
+    fn w52_manager_back_reveals_the_exact_reordered_card_on_its_active_frame() {
+        let mut bp = BigPicture::default();
+        let owner = 41;
+        let list = Page::DeviceCollections(owner, None);
+        let fallback = Id::unique("first");
+        let opener = Id::unique("last");
+        bp.open(list.clone(), 1.0);
+        bp.focus.current = Some(fallback);
+        open_device_group(&mut bp, owner, 8, opener, 2.0);
+        bp.back(3.0);
+        assert!(!restore_device_manager_selection(&mut bp, owner, false, [opener, fallback]));
+        assert_eq!(bp.memory.get(&list.key()), Some(&opener));
+        assert!(!restore_device_manager_selection(&mut bp, owner + 1, true, [opener, fallback]));
+
+        bp.preferred = Some(fallback);
+        assert!(restore_device_manager_selection(&mut bp, owner, true, [opener, fallback]));
+        assert_eq!(bp.focus.current, Some(opener));
+        assert_eq!(bp.preferred, Some(opener));
+        assert!(bp.focus.moved && !bp.focus.by_pointer);
+        assert!(!bp.memory.contains_key(&list.key()));
+        assert!(!restore_device_manager_selection(&mut bp, owner, true, [fallback, opener]));
+    }
+
+    #[test]
+    fn w52_manager_back_drops_missing_or_ambiguous_cards_without_an_index_fallback() {
+        let owner = 41;
+        let opener = Id::unique("removed");
+        let first = Id::unique("first");
+        for rows in [vec![], vec![first], vec![opener, first, opener]] {
+            let mut bp = BigPicture::default();
+            let list = Page::DeviceCollections(owner, None);
+            bp.open(list.clone(), 1.0);
+            open_device_group(&mut bp, owner, 0, opener, 2.0);
+            bp.back(3.0);
+            bp.preferred = Some(opener);
+            assert!(restore_device_manager_selection(&mut bp, owner, true, rows));
+            assert_eq!(bp.focus.current, None);
+            assert_eq!(bp.preferred, None);
+            assert!(!bp.memory.contains_key(&list.key()));
+        }
+    }
+
+    #[test]
     fn cancel_edit_restores_the_group_only_until_the_page_changes() {
         for mode in [Mode::Rename(73), Mode::Delete(73)] {
             let mut local = Local { owner: 41, mode, ..Default::default() };
@@ -4066,6 +4153,22 @@ mod tests {
         let partial = within.translate(vec2(0.0, 80.0));
         reveal_returned_tile(&mut scroll, partial, clip);
         assert_eq!((scroll.pos, scroll.target), (412.0, 442.0));
+    }
+
+    #[test]
+    fn w52_returned_card_reveals_its_leading_edge_in_a_short_scaled_view() {
+        let clip = Rect::from_min_max(pos2(0.0, 80.0), pos2(500.0, 200.0));
+        for scale in [1.0, 1.25, 1.42, 1.5] {
+            let tile = Rect::from_min_size(pos2(20.0, 200.0), vec2(185.0 * scale, 185.0 * scale));
+            let mut scroll = super::super::focus::Scroller::default();
+            scroll.pos = 300.0;
+            scroll.target = 300.0;
+            reveal_returned_tile(&mut scroll, tile, clip);
+            assert_eq!((scroll.pos, scroll.target), (300.0, 420.0));
+            scroll.pos = scroll.target;
+            reveal_returned_tile(&mut scroll, tile.translate(vec2(0.0, -120.0)), clip);
+            assert_eq!(scroll.target, 420.0);
+        }
     }
 
     #[test]
