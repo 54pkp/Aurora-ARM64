@@ -55,12 +55,12 @@ pub fn convert(n: &proto::webui::SteamNotificationData) -> model::Notification {
         kind: n.notification_type(),
         time: n.timestamp() as u64,
         read: n.read(),
-        app_id: find_num(&v, &["appid", "app_id"]).map(|a| a as model::AppId),
+        app_id: find_num(&v, &["appid", "app_id"]),
         from: find_num(&v, &["steamid", "steam_id", "requestor_id", "sender", "steamid_sender", "owner_steam_id", "accountid", "account_id"]).map(to_steamid),
         text: find_str(&v, &["title", "text", "item_name", "name", "game_name", "subject"]),
         context_id: find_num(&v, &["context_id", "contextid"]),
         asset_id: find_num(&v, &["asset_id", "assetid"]),
-        source_app: find_num(&v, &["source_appid"]).map(|a| a as model::AppId),
+        source_app: find_num(&v, &["source_appid"]),
         ticket: find_str(&v, &["ticket"]),
         data,
     }
@@ -71,16 +71,103 @@ fn to_steamid(id: u64) -> u64 {
     if id < (1 << 32) { id + 76561197960265728 } else { id }
 }
 
-fn find_num(v: &Value, keys: &[&str]) -> Option<u64> {
+fn find_num<T: TryFrom<u64>>(v: &Value, keys: &[&str]) -> Option<T> {
     keys.iter().find_map(|k| {
-        let x = v.get(*k)?;
-        x.as_u64().or_else(|| x.as_str()?.parse().ok())
+        let candidate = v.get(*k)?;
+        let n = candidate
+            .as_u64()
+            .or_else(|| candidate.as_str()?.parse::<u64>().ok())?;
+        if n == 0 {
+            return None;
+        }
+        // Validate the destination width before selection so an invalid alias
+        // cannot hide a later valid one. Assets still infer the full u64.
+        T::try_from(n).ok()
     })
-    .filter(|n| *n != 0)
 }
 
 fn find_str(v: &Value, keys: &[&str]) -> Option<String> {
-    keys.iter().find_map(|k| v.get(*k)?.as_str().map(|s| s.trim().to_string())).filter(|s| !s.is_empty())
+    keys.iter().find_map(|k| {
+        let s = v.get(*k)?.as_str()?.trim();
+        (!s.is_empty()).then(|| s.to_owned())
+    })
+}
+
+#[cfg(test)]
+mod parser_tests {
+    use super::convert;
+
+    fn notification(body: &str) -> model::Notification {
+        convert(&proto::webui::SteamNotificationData {
+            body_data: Some(body.to_owned()),
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn w52_notification_skips_invalid_app_id_candidates() {
+        for invalid in [
+            "0",
+            r#""0""#,
+            "4294967338",
+            r#""4294967338""#,
+            "-1",
+            "2.5",
+            "null",
+            r#""invalid""#,
+            r#""18446744073709551616""#,
+        ] {
+            let with_fallback =
+                notification(&format!(r#"{{"appid":{invalid},"app_id":"42"}}"#));
+            assert_eq!(with_fallback.app_id, Some(42), "{invalid}");
+
+            let without_fallback = notification(&format!(
+                r#"{{"appid":{invalid},"source_appid":{invalid}}}"#
+            ));
+            assert_eq!(without_fallback.app_id, None, "{invalid}");
+            assert_eq!(without_fallback.source_app, None, "{invalid}");
+        }
+        assert_eq!(
+            notification(r#"{"appid":0,"app_id":42}"#).app_id,
+            Some(42)
+        );
+    }
+
+    #[test]
+    fn w52_notification_keeps_alias_order_and_full_width_asset_ids() {
+        let body = r#"{"appid":"4294967295","app_id":42,"source_appid":17,"context_id":"0","contextid":4294967338,"asset_id":0,"assetid":"18446744073709551615","steamid":0,"account_id":"10"}"#;
+        let parsed = notification(body);
+        assert_eq!(parsed.app_id, Some(u32::MAX));
+        assert_eq!(parsed.source_app, Some(17));
+        assert_eq!(parsed.context_id, Some(4_294_967_338));
+        assert_eq!(parsed.asset_id, Some(u64::MAX));
+        assert_eq!(parsed.from, Some(76_561_197_960_265_738));
+        assert_eq!(parsed.data, body);
+        assert_eq!(
+            notification(r#"{"source_appid":"4294967295","asset_id":4294967338}"#).source_app,
+            Some(u32::MAX)
+        );
+        assert_eq!(
+            notification(r#"{"asset_id":4294967338}"#).asset_id,
+            Some(4_294_967_338)
+        );
+    }
+
+    #[test]
+    fn w52_notification_skips_blank_text_candidates() {
+        for blank in [r#""""#, r#"" \u2003\t ""#, "null", "0"] {
+            let parsed =
+                notification(&format!(r#"{{"title":{blank},"text":"  Fallback text  "}}"#));
+            assert_eq!(parsed.text.as_deref(), Some("Fallback text"), "{blank}");
+        }
+        let parsed = notification(r#"{"title":"  Original  ","text":"Other","ticket":" 123 "}"#);
+        assert_eq!(parsed.text.as_deref(), Some("Original"));
+        assert_eq!(parsed.ticket.as_deref(), Some("123"));
+        let parsed = notification(r#"{"title":" ","text":"\t","ticket":" "}"#);
+        assert_eq!(parsed.text, None);
+        assert_eq!(parsed.ticket, None);
+        assert_eq!(notification("not JSON").text, None);
+    }
 }
 
 #[cfg(test)]
