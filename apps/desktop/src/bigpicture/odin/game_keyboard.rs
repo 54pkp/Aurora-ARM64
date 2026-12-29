@@ -4279,7 +4279,7 @@ mod tests {
             current_layout: Some(OskInputLanguage::RuRu), ..Default::default()
         };
         let mut editor = Editor::for_game_layer();
-        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 800.0));
         let key = Id::unique(OSK_PREFS_CTX_KEY);
         isolated.data_mut(|data| data.insert_temp(key, prefs.clone()));
         assert!(!editor.sync_osk_preferences(&isolated));

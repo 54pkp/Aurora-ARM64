@@ -2659,7 +2659,7 @@ fn paint_media_list_identity_row(
     let metadata = p.with_clip_rect(rect.intersect(p.clip_rect()));
     let background = if selected && !focused { steam_skin_views::STEAM_SURFACE_HOVER }
         else { steam_skin_views::MEDIA_LIST_CARD_BG };
-    metadata.rect_filled(rect, CornerRadius::ZERO, background);
+    metadata.rect_filled(rect, egui::CornerRadius::ZERO, background);
     let lines = [game_name, view.timestamp.as_str(), dated];
     let count = lines.iter().filter(|line| !line.is_empty()).count().max(1);
     let h = rect.height() / count as f32;
@@ -12209,7 +12209,7 @@ mod tests {
             for scale in [1.0_f32, 1.25, 1.5] {
                 let ctx = egui::Context::default();
                 ui::install_fonts(&ctx);
-                let screen = Rect::from_min_size(Pos2::ZERO, vec2(1100.0, 600.0));
+                let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1100.0, 600.0));
                 let title = "Long synthetic recording title ".repeat(8);
                 let view = MediaItemView { title, game_name: "Wrong filter".into(),
                     timestamp: "2:59 · 42 MB".into(), local_only: true };
