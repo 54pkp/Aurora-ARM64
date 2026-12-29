@@ -83,7 +83,9 @@ impl FpsCorner {
 pub struct AppFlags {
     pub close_to_tray: bool,
     pub ask_account: bool,
-    /// Master switch: keep games updated automatically (like Steam's).
+    /// Explicit hard admission gate shared with the download actor. The
+    /// library owns a separate per-game inherited default; never infer
+    /// permission from that default or silently turn a legacy false on.
     pub auto_updates: bool,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     pub(crate) auto_window: Option<(u8, u8)>,
@@ -114,6 +116,26 @@ pub struct AppFlags {
 }
 
 pub type SharedFlags = std::sync::Arc<std::sync::Mutex<AppFlags>>;
+
+/// The first release with an independent default starts from the legacy
+/// setting. This copies only intent; it does not modify the master gate.
+pub(crate) fn inherited_update_default(legacy_gate: bool, stored: Option<bool>) -> bool {
+    stored.unwrap_or(legacy_gate)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct UpdateDefaultReview {
+    pub automatic: bool,
+    pub revision: u64,
+}
+
+pub(crate) fn automatic_gate_label() -> &'static str { t!("Allow automatic updates") }
+pub(crate) fn automatic_gate_detail() -> &'static str {
+    t!("Turn off to block all new automatic updates, including per-game exceptions. Manual updates are unchanged.")
+}
+pub(crate) fn update_default_detail() -> &'static str {
+    t!("Default timing for games using global settings. Per-game exceptions still require permission for automatic updates.")
+}
 
 enum ImageCacheReply {
     Size(u64),
@@ -672,7 +694,7 @@ fn proton_version(ui: &mut Ui, t: &Theme) {
 fn downloads(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, flags: &SharedFlags) {
     w::page_title(ui, t, t!("Downloads"), None);
     let mut f = *flags.lock().unwrap();
-    switch(ui, t, t!("Automatic updates"), t!("Keep installed games up to date. Turn off to update only when you choose (or when you launch a game)."), &mut f.auto_updates);
+    switch(ui, t, automatic_gate_label(), automatic_gate_detail(), &mut f.auto_updates);
     *flags.lock().unwrap() = f;
     // Region, bandwidth limit, schedule… (kept by the Downloads component).
     ctx.settings_for("downloads", ui);

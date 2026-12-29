@@ -4,6 +4,7 @@ use super::super::Tab;
 use super::system::save_settings_json;
 use crate::bigpicture::steam_skin::SpPalette;
 use crate::builtin::downloads::RegionProbeStatus;
+use crate::builtin::settings::{UpdateDefaultReview, automatic_gate_detail, automatic_gate_label, update_default_detail};
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 #[path = "../download_rate.rs"]
@@ -34,7 +35,8 @@ pub(super) fn downloads_rows(f: &mut Frame, flags: AppFlags, steam_launcher: boo
     let scope = steam_launcher.then_some(view);
     let extension_available = snapshot.is_some();
     let last_known = view.last_known(snapshot.as_ref().map(|s| &s.settings));
-    let mut rows = download_settings_rows(flags.auto_updates, snapshot, scope, last_known.as_ref());
+    let default = super::super::screens::with_library(f.app, f.actions, |lib, _| lib.global_update_default_review());
+    let mut rows = download_settings_rows(flags.auto_updates, default, snapshot, scope, last_known.as_ref());
     if extension_available && view.region_ready() {
         rows.push(action_row("dl-refresh-regions", icons::REFRESH, t!("Refresh download regions"),
             act(move |bp, f, ctx| {
@@ -278,54 +280,72 @@ fn new_pick(change: ChoiceChange, count: usize, selected: Option<usize>) -> Opti
     (index < count && selected != Some(index)).then_some(index)
 }
 
-fn update_policy_row(auto_updates: bool, scope: DownloadScope) -> Row {
+fn update_policy_row(review: Option<UpdateDefaultReview>, gate: bool, scope: DownloadScope) -> Row {
+    let note = if gate { update_default_detail() }
+        else { t!("Automatic updates are blocked by the permission switch. Changing the default does not enable them.") };
+    let Some(review) = review else {
+        return unavailable_download_choice("dl-auto-updates", t!("Game update timing"),
+            note, t!("Unavailable").to_string());
+    };
     let labels = [
         t!("Only update when I choose or launch a game"),
         t!("Automatic updates"),
     ];
-    let selected = usize::from(auto_updates);
+    let selected = usize::from(review.automatic);
+    let entries = [("manual", labels[0]), ("automatic", labels[1])].into_iter()
+        .map(|(id, label)| (scope.key(&format!("default:{}:{id}", review.revision)), label.to_string()));
     choice(
         "dl-auto-updates", t!("Game update timing"),
-        t!("Global automatic update gate. When enabled, each game's launch-only or priority policy applies."),
+        note,
         labels[selected].to_string(), selected == 0, selected == 1,
-        keyed_menu_step(
-            [("manual", labels[0]), ("automatic", labels[1])].map(|(id, label)| (scope.key(id), label.to_string())),
-            Some(selected),
-            move |bp, f, ctx, change| {
-                let Some(next) = new_pick(change, 2, Some(selected)) else { return };
-                if !scope.owns_row(bp, f) { return; }
-                // The app already persists this flag and forwards it to the
-                // real scheduler via Command::SetAutoDownloads.
-                let flags = f.app.shared_flags();
-                let mut flags = flags.lock().unwrap_or_else(|e| e.into_inner());
-                if flags.auto_updates == auto_updates {
-                    flags.auto_updates = next == 1;
-                    ctx.request_repaint();
-                }
-            },
-        ),
+        keyed_menu_step(entries, Some(selected), move |bp, f, ctx, change| {
+            let Some(next) = new_pick(change, 2, Some(selected)) else { return; };
+            if !scope.owns_row(bp, f) || f.app.demo || f.app.exiting
+                || ctx.current_pass_index() != 0 || ctx.will_discard() { return; }
+            // A preference is not permission. The existing AppFlags hard
+            // gate and its SetAutoDownloads consumer are entirely separate.
+            super::super::screens::with_library(f.app, f.actions, |lib, _|
+                lib.compare_global_update_default(review, next == 1));
+            ctx.request_repaint();
+        }),
     )
 }
 
+fn update_gate_row(gate: bool, scope: DownloadScope) -> Row {
+    toggle("dl-auto-gate", automatic_gate_label(), automatic_gate_detail(), gate,
+        act(move |bp, f, ctx| {
+            if !scope.owns_row(bp, f) || f.app.demo || f.app.exiting
+                || ctx.current_pass_index() != 0 || ctx.will_discard() { return; }
+            // Only this explicit gate control can change the original
+            // persisted AppFlags/actor permission; a default selection never can.
+            let flags = f.app.shared_flags();
+            let Ok(mut flags) = flags.lock() else { return; };
+            if flags.auto_updates == gate {
+                flags.auto_updates = !gate;
+                ctx.request_repaint();
+            }
+        }))
+}
+
 fn download_settings_rows(
-    auto_updates: bool, snapshot: Option<DownloadSnapshot>, scope: Option<DownloadScope>,
+    auto_updates: bool, default: Option<UpdateDefaultReview>, snapshot: Option<DownloadSnapshot>, scope: Option<DownloadScope>,
     last_known: Option<&DownloadSettings>,
 ) -> Vec<Row> {
-    assemble_download_rows(auto_updates, snapshot, scope, last_known, true, append_platform_download_rows)
+    assemble_download_rows(auto_updates, default, snapshot, scope, last_known, true, append_platform_download_rows)
 }
 
 fn assemble_download_rows(
-    auto_updates: bool, snapshot: Option<DownloadSnapshot>, scope: Option<DownloadScope>,
+    auto_updates: bool, default: Option<UpdateDefaultReview>, snapshot: Option<DownloadSnapshot>, scope: Option<DownloadScope>,
     last_known: Option<&DownloadSettings>, cap_editor: bool,
     independent: impl FnOnce(&mut Vec<Row>, bool),
 ) -> Vec<Row> {
     let mut out = vec![scope.map_or_else(|| toggle(
         "dl-auto-updates",
-        t!("Automatic updates"),
-        t!("Keep installed games up to date. Turn off to update only when you choose (or when you launch a game)."),
+        automatic_gate_label(),
+        automatic_gate_detail(),
         auto_updates,
         flag(|x| &mut x.auto_updates),
-    ), |scope| update_policy_row(auto_updates, scope))];
+    ), |scope| update_policy_row(default, auto_updates, scope))];
     if let Some(scope) = scope {
         out.push(action_row(
             "dl-update-exceptions", icons::BOOKS, t!("Set a game's update policy in Library"),
@@ -338,6 +358,7 @@ fn assemble_download_rows(
                 }
             }),
         ));
+        out.push(update_gate_row(auto_updates, scope));
     }
     if let Some(snapshot) = snapshot {
         append_extension_download_rows(&mut out, snapshot, scope, cap_editor);
@@ -1195,7 +1216,7 @@ mod extension_availability_tests {
     fn cap_offer_for(settings: &DownloadSettings) -> DownloadCapOffer {
         let view = DownloadScope::next(None, 17, true, 9)
             .with_preference_origin(Some(DownloadPreferenceOrigin::from_settings(settings)));
-        let rows = download_settings_rows(true, Some(DownloadSnapshot {
+        let rows = download_settings_rows(true, Some(UpdateDefaultReview { automatic: true, revision: 1 }), Some(DownloadSnapshot {
             settings: settings.clone(), regions: vec![], status: RegionProbeStatus::Empty, view,
         }), Some(view), None);
         rows.into_iter().find_map(|row| match row {
@@ -1381,7 +1402,7 @@ mod extension_availability_tests {
         for (key, selected) in [("dl-from", 23), ("dl-to", 6)] {
             let scope = DownloadScope::next(None, 17, true, 9)
                 .with_preference_origin(Some(DownloadPreferenceOrigin::from_settings(&settings)));
-            let rows = download_settings_rows(true, Some(DownloadSnapshot {
+            let rows = download_settings_rows(true, Some(UpdateDefaultReview { automatic: true, revision: 1 }), Some(DownloadSnapshot {
                 settings: settings.clone(), regions: vec![], status: RegionProbeStatus::Empty, view: scope,
             }), Some(scope), None);
             let mut choice = rows.into_iter().find_map(|row| match row {
@@ -1453,7 +1474,7 @@ mod extension_availability_tests {
         let original = DownloadSettings { schedule: true, schedule_from: 23, schedule_to: 7,
             limit_bandwidth: true, limit_kbps: 712, ..Default::default() };
         let rows = |settings: DownloadSettings, view: DownloadScope| {
-            assemble_download_rows(true, Some(DownloadSnapshot { settings, regions: vec![], status: RegionProbeStatus::Empty, view }),
+            assemble_download_rows(true, Some(UpdateDefaultReview { automatic: true, revision: 1 }), Some(DownloadSnapshot { settings, regions: vec![], status: RegionProbeStatus::Empty, view }),
                 Some(view), None, false, |_, _| {})
         };
         let menu = |rows: &[Row], name: &str| rows.iter().find_map(|r| match r {
@@ -1554,11 +1575,36 @@ mod extension_availability_tests {
     fn ui_w07_downloads_policy_uses_two_choices_and_keeps_exception_navigation() {
         let scope = DownloadScope::next(None, 17, true, 1);
         for auto in [false, true] {
-            let rows = assemble_download_rows(auto, None, Some(scope), None, false, |_, show_advanced| assert!(!show_advanced));
+            let rows = assemble_download_rows(auto, Some(UpdateDefaultReview { automatic: auto, revision: 1 }), None, Some(scope), None, false, |_, show_advanced| assert!(!show_advanced));
             assert!(matches!(&rows[0], Row::Choice { key, step, .. } if key == "dl-auto-updates"
                 && step.menu.as_ref().is_some_and(|menu| menu.entries.len() == 2 && menu.selected == Some(usize::from(auto)))));
             assert!(matches!(&rows[1], Row::Button { key, .. } if key == "dl-update-exceptions"));
+            assert!(matches!(&rows[2], Row::Toggle { key, on, enabled: true, .. } if key == "dl-auto-gate" && *on == auto));
         }
+    }
+
+    #[test]
+    fn w52_download_default_and_gate_are_independent_reviewed_controls() {
+        let scope = DownloadScope::next(None, 17, true, 1);
+        for gate in [false, true] {
+            for automatic in [false, true] {
+                let review = UpdateDefaultReview { automatic, revision: 12 };
+                let rows = assemble_download_rows(gate, Some(review), None, Some(scope), None, false, |_, _| {});
+                let Row::Choice { key, step, .. } = &rows[0] else { panic!("real default choice"); };
+                assert_eq!(key, "dl-auto-updates");
+                let menu = step.menu.as_ref().unwrap();
+                assert_eq!(menu.selected, Some(usize::from(automatic)));
+                assert!(matches!(&rows[2], Row::Toggle { key, on, .. } if key == "dl-auto-gate" && *on == gate));
+                assert_eq!(new_pick(ChoiceChange::Pick(usize::from(automatic)), 2, menu.selected), None);
+                assert_eq!(new_pick(ChoiceChange::Step(1), 2, menu.selected), None);
+                let replaced = update_policy_row(Some(UpdateDefaultReview { revision: 13, ..review }), gate, scope);
+                let Row::Choice { step, .. } = replaced else { panic!("real changed choice"); };
+                assert_ne!(step.menu.as_ref().unwrap().entries, menu.entries);
+            }
+        }
+        let unavailable = update_policy_row(None, true, scope);
+        assert!(matches!(unavailable, Row::Choice { value, step, .. } if value == t!("Unavailable")
+            && step.menu.is_some_and(|m| m.entries.is_empty() && m.selected.is_none())));
     }
 
     #[test]
@@ -1597,7 +1643,7 @@ mod extension_availability_tests {
     fn missing_downloads_keeps_independent_actions_and_inert_control_shapes() {
         for auto in [false, true] {
             let saved = DownloadSettings { region: "41".into(), while_playing: true, ..Default::default() };
-            let rows = assemble_download_rows(auto, None, None, Some(&saved), false, |out, _| {
+            let rows = assemble_download_rows(auto, None, None, None, Some(&saved), false, |out, _| {
                 out.push(toggle("independent-platform-pref", "fixture", "", true, act(|_, _, _| {})));
             });
             assert!(matches!(&rows[0], Row::Toggle { key, enabled: true, on, .. } if key == "dl-auto-updates" && *on == auto));
@@ -1606,7 +1652,7 @@ mod extension_availability_tests {
                 && value == "41" && step.menu.as_ref().is_some_and(|menu| menu.entries.is_empty())));
             assert!(matches!(rows.last(), Some(Row::Toggle { key, enabled: true, .. }) if key == "independent-platform-pref"));
 
-            let first = assemble_download_rows(auto, None, None, None, false, |_, _| {});
+            let first = assemble_download_rows(auto, None, None, None, None, false, |_, _| {});
             assert!(matches!(&first[2], Row::Choice { value, step, .. } if value == t!("Unavailable")
                 && step.menu.as_ref().is_some_and(|menu| menu.entries.is_empty())));
         }
@@ -1618,7 +1664,7 @@ mod extension_availability_tests {
         for saved in ["41", "host:cdn.example", "auto"] {
             let settings = DownloadSettings { region: saved.into(), ..Default::default() };
             let snapshot = DownloadSnapshot { settings, regions: vec![], status: RegionProbeStatus::Empty, view: current };
-            let rows = assemble_download_rows(true, Some(snapshot), None, None, false, |_, _| {});
+            let rows = assemble_download_rows(true, None, Some(snapshot), None, None, false, |_, _| {});
             assert!(rows.iter().any(|r| matches!(r, Row::Choice { key, value, step, .. }
                 if key == "dl-region" && step.menu.as_ref().is_some_and(|menu| {
                     if saved == "auto" {

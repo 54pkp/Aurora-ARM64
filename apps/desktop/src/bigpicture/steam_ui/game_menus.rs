@@ -5120,6 +5120,42 @@ fn property_update_policy_label(
     }
 }
 
+fn property_auto_update_label(mode: u8, inherited: Option<bool>, hard_gate: Option<bool>)
+    -> (&'static str, Option<&'static str>) {
+    let (label, source) = property_update_policy_label(
+        mode, inherited, t!("Automatic updates"), t!("Only update when I launch it"), manage::auto_update_label,
+    );
+    let intends_auto = matches!(mode, 2 | 3) || (mode == 0 && inherited == Some(true));
+    let source = if intends_auto && hard_gate == Some(false) {
+        Some(if mode == 0 { t!("From the global Downloads settings (paused)") } else { t!("Paused") })
+    } else if intends_auto && hard_gate.is_none() {
+        Some(t!("Global setting unavailable"))
+    } else {
+        source
+    };
+    (label, source)
+}
+
+#[test]
+fn w52_properties_show_independent_default_and_hard_gate() {
+    for inherited in [false, true] {
+        for gate in [false, true] {
+            let (label, source) = property_auto_update_label(0, Some(inherited), Some(gate));
+            assert_eq!(label, if inherited { t!("Automatic updates") } else { t!("Only update when I launch it") });
+            assert_eq!(source, Some(if inherited && !gate {
+                t!("From the global Downloads settings (paused)")
+            } else { t!("From the global Downloads settings") }));
+            for mode in [1, 2, 3] {
+                let (label, source) = property_auto_update_label(mode, Some(inherited), Some(gate));
+                assert_eq!(label, manage::auto_update_label(mode));
+                assert_eq!(source, (matches!(mode, 2 | 3) && !gate).then_some(t!("Paused")));
+            }
+        }
+    }
+    assert_eq!(property_auto_update_label(0, None, Some(true)).0, t!("Use the global setting"));
+    assert_eq!(property_auto_update_label(2, Some(false), None).1, Some(t!("Global setting unavailable")));
+}
+
 #[test]
 fn w13_properties_inherited_update_policy_reports_real_global_or_unknown() {
     for (global, expected) in [(Some(true), "allow"), (Some(false), "pause")] {
@@ -10286,26 +10322,24 @@ fn draw_properties_inner(
         GamePropertiesTab::Updates => {
             let auto_mode = auto_update_review.unwrap_or(u8::MAX);
             let background_mode = normalize_update_policy(snap.background);
-            let global_auto = if auto_update_review.is_some() && has_manage_snapshot {
+            let (global_auto, hard_gate) = if auto_update_review.is_some() && has_manage_snapshot {
+                let inherited = dropdown_owner.and_then(|owner| with_library(f.app, f.actions, |lib, cx|
+                    (lib.game_auto_update_review(cx.state, owner, id) == auto_update_review)
+                        .then(|| lib.global_update_default_review().automatic)).flatten());
                 let flags = f.app.shared_flags();
-                let enabled = flags.lock().unwrap_or_else(|e| e.into_inner()).auto_updates;
-                Some(enabled)
+                let gate = flags.lock().ok().map(|f| f.auto_updates);
+                (inherited, gate)
             } else {
-                None
+                (None, None)
             };
             let global_background = if background_mode == 0 && has_manage_snapshot {
                 property_global_background_downloads(f)
             } else {
                 None
             };
-            let (auto_label, auto_source) = property_update_policy_label(
-                auto_mode, global_auto, t!("Automatic updates"), t!("Only update when I launch it"), manage::auto_update_label,
-            );
-            // Keep the selected explicit policy visible. Global master
-            // admission still pauses actual automatic transfers on Odin.
-            let auto_source = if matches!(auto_mode,2|3) && global_auto==Some(false) {
-                Some(t!("Paused"))
-            } else {auto_source};
+            // Inheritance displays the actual persisted global default. Only
+            // the independent hard gate can describe an automatic policy as paused.
+            let (auto_label, auto_source) = property_auto_update_label(auto_mode, global_auto, hard_gate);
             let (background_label, background_source) = property_update_policy_label(
                 background_mode, global_background, t!("Allow downloads while playing"),
                 t!("Pause background downloads while playing"), manage::background_dl_label,

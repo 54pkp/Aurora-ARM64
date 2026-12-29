@@ -1553,6 +1553,9 @@ fn wait_for_shortcut(mut child: std::process::Child, lease: Option<ShortcutRunLe
 struct Saved {
     tile: f32,
     games: HashMap<AppId, GameSettings>,
+    // Legacy snapshots have no separate field. The gate is still persisted
+    // by the app; loading this default must never change that gate.
+    default_auto_updates: Option<bool>,
     favorites: BTreeSet<AppId>,
     hidden: BTreeSet<AppId>,
     custom: Vec<CustomGame>,
@@ -3002,6 +3005,64 @@ mod w52_initial_cloud_conflict_tests {
     }
 }
 
+// Reuse the existing extension tick, not another timer or ongoing scan.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AutoUpdateRules {
+    owner: SteamId,
+    epoch: u64,
+    gate: bool,
+    inherited: bool,
+    window: Option<(u8, u8)>,
+    per_game_revision: u64,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Default)]
+struct AutoUpdateSchedule {
+    rules: Option<AutoUpdateRules>,
+    deadline: Option<std::time::SystemTime>,
+    // Changes made by the UI occur after the app's existing SetAutoDownloads
+    // publication. Let one more existing tick pass through that publisher
+    // before scanning, instead of sending AutoInstall to a stale actor gate.
+    pending_scan: bool,
+    event_requested: bool,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl AutoUpdateSchedule {
+    fn should_scan(&mut self, rules: Option<AutoUpdateRules>, now: std::time::SystemTime, explicit_event: bool) -> bool {
+        let changed = self.rules != rules;
+        if changed {
+            self.rules = rules;
+            self.deadline = None;
+            self.pending_scan = rules.is_some_and(|r| r.gate);
+            return false;
+        }
+        if !rules.is_some_and(|r| r.gate) {
+            self.deadline = None;
+            self.pending_scan = false;
+            return false;
+        }
+        // Existing hour-boundary wake also detects a backwards wall-clock
+        // jump. Do not introduce a periodic poll when there is no deadline.
+        let expired = self.deadline.is_some_and(|at|
+            at.duration_since(now).ok().is_none_or(|wait| wait.is_zero() || wait.as_secs() > 3600));
+        if std::mem::take(&mut self.pending_scan) || explicit_event || expired {
+            self.deadline = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn wait(&self, current: Option<AutoUpdateRules>, now: std::time::SystemTime) -> Option<std::time::Duration> {
+        if self.rules != current || !current.is_some_and(|r| r.gate) { return None; }
+        let wait = self.deadline?.duration_since(now).ok()?;
+        (!wait.is_zero() && wait.as_secs() <= 3600).then_some(wait)
+    }
+}
+
 #[derive(Default)]
 pub struct Library {
     pending_dlc: BTreeMap<u64,FrozenDlcReview>,
@@ -3115,9 +3176,12 @@ pub struct Library {
     cloud_toast_turns: HashMap<AppId, (SteamId, u64, u64)>,
     initial_cloud_conflicts: InitialCloudConflictNotices,
     flags: Option<super::settings::SharedFlags>,
-    /// Present only after a scan was blocked by the local update window.
+    /// Device-wide inherited policy, separate from the actor's hard gate.
+    default_auto_updates: bool,
+    default_update_revision: u64,
+    auto_update_revision: u64,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    deferred_update: Option<(model::SteamId, std::time::SystemTime)>,
+    auto_update_schedule: AutoUpdateSchedule,
     /// Updates already queued automatically this session.
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     auto_queued: BTreeMap<AppId, Option<client::download::auto_guard::Release>>,
@@ -3443,7 +3507,7 @@ impl Extension for Library {
                 if self.account != Some(*steam_id) {
                     self.builds.clear();
                     self.auto_queued.clear();
-                    self.deferred_update = None;
+                    self.auto_update_schedule = AutoUpdateSchedule::default();
                 }
                 self.cloud_hold = None;
                 self.retire_family_requests();
@@ -3500,12 +3564,14 @@ impl Extension for Library {
                 {
                     self.builds.clear();
                     self.auto_queued.clear();
-                    self.deferred_update = None;
+                    self.auto_update_schedule = AutoUpdateSchedule::default();
                 }
                 self.retire_family_requests();
             }
             client::Event::Link(client::Link::Offline | client::Link::Reconnecting { .. })
             | client::Event::ConnectionError { .. } | client::Event::LoginFailed(_) => {
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                { self.auto_update_schedule = AutoUpdateSchedule::default(); }
                 self.retire_family_requests();
             }
             client::Event::Family { steam_id, .. } if ctx.state.steam_id == *steam_id => {
@@ -3791,6 +3857,12 @@ impl Extension for Library {
             super::settings::switch(ui, &t, t!("Show What's new"), t!("Show recent news from the games you play on the library home."), &mut f.show_whats_new);
             *flags.lock().unwrap() = f;
         }
+        let reviewed = self.global_update_default_review();
+        let mut automatic = reviewed.automatic;
+        super::settings::switch(ui, &t, t!("Default automatic updates"), super::settings::update_default_detail(), &mut automatic);
+        if automatic != reviewed.automatic {
+            self.compare_global_update_default(reviewed, automatic);
+        }
         // Non-Steam games added in the official client.
         egui::Frame::new().fill(t.surface).corner_radius(t.corner_small()).inner_margin(Margin::symmetric(14, 12)).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -3835,6 +3907,7 @@ impl Extension for Library {
         let saved = Saved {
             tile: self.tile,
             games,
+            default_auto_updates: Some(self.default_auto_updates),
             favorites: self.favorites.clone(),
             hidden: self.hidden.clone(),
             custom: self.custom.clone(),
@@ -3870,16 +3943,7 @@ impl Extension for Library {
             self.flush_news_requests(ctx.state.steam_id, &ctx.state.country);
         }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        if let Some((owner, deadline)) = self.deferred_update {
-            // Wall clock includes time spent asleep. A backward jump can
-            // invalidate the old deadline, so never wait over another hour.
-            let wait = deadline.duration_since(std::time::SystemTime::now()).ok();
-            if owner != ctx.state.steam_id || !ctx.state.online() {
-                self.deferred_update = None;
-            } else if wait.is_none_or(|d| d.is_zero() || d.as_secs() > 3600) {
-                self.auto_update(ctx);
-            }
-        }
+        self.auto_update_for_trigger(ctx, false);
     }
 
     fn as_any(&mut self) -> Option<&mut dyn std::any::Any> {
@@ -3889,6 +3953,8 @@ impl Extension for Library {
     fn load(&mut self, data: &str) {
         let saved: Saved = serde_json::from_str(data).unwrap_or_default();
         self.tile = if saved.tile > 0.0 { saved.tile } else { 160.0 };
+        let gate = self.flags.as_ref().and_then(|f| f.lock().ok().map(|f| f.auto_updates)).unwrap_or(false);
+        self.restore_update_preferences(&saved, gate);
         self.games = saved.games;
         self.language_legacy.clear();
         #[cfg(not(test))]
@@ -4784,7 +4850,50 @@ impl Library {
     }
 
     pub fn new(rt: tokio::runtime::Handle, egui: egui::Context, flags: super::settings::SharedFlags, layout: SharedLibraryLayout) -> Self {
-        Self { rt: Some(rt), egui: Some(egui), tile: 160.0, flags: Some(flags), layout: Some(layout), ..Default::default() }
+        let gate = flags.lock().ok().map(|f| f.auto_updates).unwrap_or(false);
+        Self { rt: Some(rt), egui: Some(egui), tile: 160.0, flags: Some(flags), layout: Some(layout),
+            default_auto_updates: super::settings::inherited_update_default(gate, None), ..Default::default() }
+    }
+
+    pub(crate) fn global_update_default_review(&self) -> super::settings::UpdateDefaultReview {
+        super::settings::UpdateDefaultReview { automatic: self.default_auto_updates, revision: self.default_update_revision }
+    }
+
+    pub(crate) fn compare_global_update_default(&mut self, expected: super::settings::UpdateDefaultReview, desired: bool) -> bool {
+        if self.global_update_default_review() != expected { return false; }
+        if desired != self.default_auto_updates {
+            self.default_auto_updates = desired;
+            self.default_update_revision = self.default_update_revision.wrapping_add(1);
+        }
+        self.default_auto_updates == desired
+    }
+
+    fn restore_update_preferences(&mut self, saved: &Saved, legacy_gate: bool) {
+        let desired = super::settings::inherited_update_default(legacy_gate, saved.default_auto_updates);
+        let expected = self.global_update_default_review();
+        self.compare_global_update_default(expected, desired);
+        // A settings reread retires the UI review even if the value returns
+        // unchanged; the scan rule compares value, not this review serial.
+        if self.default_update_revision == expected.revision {
+            self.default_update_revision = self.default_update_revision.wrapping_add(1);
+        }
+        if self.games.iter().any(|(id, value)| value.auto_update != saved.games.get(id).map_or(0, |s| s.auto_update))
+            || saved.games.iter().any(|(id, value)| value.auto_update != self.games.get(id).map_or(0, |s| s.auto_update))
+        {
+            self.auto_update_revision = self.auto_update_revision.wrapping_add(1);
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn auto_update_rules(&self, state: &client::State, flags: super::settings::AppFlags) -> Option<AutoUpdateRules> {
+        let owner = crate::offline_ui::session_owner(state)?;
+        if owner == 0 || self.account != Some(owner) || !state.online() || state.launch_epoch == 0
+            || state.apps.is_none() || !state.held.catalog_ready || state.held.unreadable
+        {
+            return None;
+        }
+        Some(AutoUpdateRules { owner, epoch: state.launch_epoch, gate: flags.auto_updates,
+            inherited: self.default_auto_updates, window: flags.auto_window, per_game_revision: self.auto_update_revision })
     }
 
     /// Settings > Library > "Show What's new" (on unless turned off).
@@ -4809,25 +4918,60 @@ impl Library {
         match mode { 0 => inherited, 1 => false, 2 | 3 => true, _ => false }
     }
 
+    fn automatic_update_admitted(gate: bool, mode: u8, inherited: bool) -> bool {
+        gate && Self::automatic_update_intent(mode, inherited)
+    }
+
     /// Like Steam: queue games that need an update. The global transfer gate
     /// is still required here and in the actor; an explicit setting is not a
     /// manual install or permission to bypass that gate.
     fn auto_update(&mut self, ctx: &mut Ctx) {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        { self.deferred_update = None; }
-        let Some(flags) = self.flags.as_ref().map(|f| *f.lock().unwrap()) else { return };
+        {
+            // Preserve the event trigger, but consume it in the existing
+            // end-of-frame tick after the app's gate publisher has run.
+            let _ = ctx;
+            self.auto_update_schedule.event_requested = true;
+            if let Some(egui) = &self.egui { egui.request_repaint(); }
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        self.auto_update_for_trigger(ctx, true);
+    }
+
+    fn auto_update_for_trigger(&mut self, ctx: &mut Ctx, explicit_event: bool) {
+        let flags = self.flags.as_ref().and_then(|f| f.lock().ok().map(|f| *f));
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let now = std::time::SystemTime::now();
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            let rules = flags.and_then(|flags| self.auto_update_rules(ctx.state, flags));
+            let event = std::mem::take(&mut self.auto_update_schedule.event_requested);
+            if !self.auto_update_schedule.should_scan(rules, now, explicit_event || event) {
+                if self.auto_update_schedule.pending_scan
+                    && let Some(egui) = &self.egui
+                {
+                    // One frame after a real change, never a periodic poll.
+                    egui.request_repaint();
+                }
+                return;
+            }
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        if !explicit_event { return; }
+        let Some(flags) = flags else { return };
         if !flags.auto_updates || ctx.state.apps.is_none() {
             return;
         }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
-            if !ctx.state.online() || !ctx.state.held.catalog_ready { return; }
+            // Same local-window test and existing hour-boundary wake, no
+            // additional timer, OS alarm or scan when the rules are unchanged.
             if let Some(window) = flags.auto_window {
                 let (hm, seconds) = crate::bigpicture::system::local_clock_hm();
                 if !super::downloads::admits_update(Some(window), &hm) {
                     if let Some(delay) = super::downloads::next_update_check(window, &hm, seconds) {
                         let wait = std::time::Duration::from_secs(delay);
-                        self.deferred_update = Some((ctx.state.steam_id, std::time::SystemTime::now() + wait));
+                        self.auto_update_schedule.deadline = now.checked_add(wait);
                         if let Some(egui) = &self.egui {
                             egui.request_repaint_after(wait);
                         }
@@ -4857,7 +5001,8 @@ impl Library {
                 }
                 false
             })
-            .filter(|g| Self::automatic_update_intent(self.games.get(&g.app_id).map_or(0, |s| s.auto_update), flags.auto_updates))
+            .filter(|g| Self::automatic_update_admitted(flags.auto_updates,
+                self.games.get(&g.app_id).map_or(0, |s| s.auto_update), self.default_auto_updates))
             .filter(|g| !ctx.state.download_queue.contains(&g.app_id))
             .filter(|g| {
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -13521,6 +13666,162 @@ mod themed_library_tests {
     }
 
     #[test]
+    fn w52_download_default_migration_separates_intent_from_hard_gate_and_reread() {
+        let legacy: Saved = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.default_auto_updates, None);
+        for gate in [false, true] {
+            let mut lib = Library::default();
+            lib.restore_update_preferences(&legacy, gate);
+            assert_eq!(lib.global_update_default_review().automatic, gate);
+            for inherited in [false, true] {
+                let reviewed = lib.global_update_default_review();
+                assert!(lib.compare_global_update_default(reviewed, inherited));
+                let persisted: Saved = serde_json::from_str(&serde_json::to_string(
+                    &Saved { default_auto_updates: Some(inherited), ..Default::default() }).unwrap()).unwrap();
+                let old_review = lib.global_update_default_review();
+                lib.restore_update_preferences(&persisted, gate);
+                assert_eq!(lib.global_update_default_review().automatic, inherited);
+                assert!(!lib.compare_global_update_default(old_review, !inherited));
+                for mode in [0, 1, 2, 3, 255] {
+                    let expected = gate && match mode { 0 => inherited, 2 | 3 => true, _ => false };
+                    assert_eq!(Library::automatic_update_admitted(gate, mode, inherited), expected);
+                }
+            }
+            let revision = lib.auto_update_revision;
+            lib.set_game_auto_update(42, 0);
+            assert_eq!(lib.auto_update_revision, revision);
+            lib.set_game_auto_update(42, 2);
+            assert_ne!(lib.auto_update_revision, revision);
+            let next = lib.auto_update_revision;
+            lib.set_game_auto_update(42, 2);
+            assert_eq!(lib.auto_update_revision, next);
+        }
+    }
+
+    fn fixture_update_rules() -> AutoUpdateRules {
+        AutoUpdateRules { owner: 17, epoch: 10, gate: true, inherited: true,
+            window: Some((23, 7)), per_game_revision: 0 }
+    }
+
+    #[test]
+    fn w52_download_schedule_scans_once_on_ready_window_change_deadline_or_epoch() {
+        use std::time::{Duration, SystemTime};
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(200_000);
+        let later = now + Duration::from_secs(40 * 60);
+        let mut scheduler = AutoUpdateSchedule::default();
+        let changed_then_scanned = |schedule: &mut AutoUpdateSchedule, rules, at| {
+            assert!(!schedule.should_scan(Some(rules), at, false), "do not outrun the existing gate publisher");
+            assert!(schedule.pending_scan);
+            assert!(schedule.should_scan(Some(rules), at, false));
+            assert!(!schedule.pending_scan);
+            assert!(!schedule.should_scan(Some(rules), at, false));
+        };
+        let original = fixture_update_rules();
+        assert!(!scheduler.should_scan(None, now, false));
+        changed_then_scanned(&mut scheduler, original, now);
+        scheduler.deadline = Some(later);
+        assert_eq!(scheduler.wait(Some(original), now), Some(Duration::from_secs(40 * 60)));
+        assert!(!scheduler.should_scan(Some(original), now, false));
+        let expanded = AutoUpdateRules { window: Some((21, 7)), ..original };
+        assert!(scheduler.wait(Some(expanded), now).is_none());
+        changed_then_scanned(&mut scheduler, expanded, now);
+        assert!(scheduler.deadline.is_none());
+        for _ in 0..100 {
+            assert!(!scheduler.should_scan(Some(expanded), now, false));
+        }
+        let equal = AutoUpdateRules { window: Some((23, 23)), ..expanded };
+        changed_then_scanned(&mut scheduler, equal, now);
+        assert_eq!(super::super::downloads::next_update_check((23, 23), "22:20", 60), None);
+        assert!(!scheduler.should_scan(Some(equal), later, false));
+        changed_then_scanned(&mut scheduler, expanded, later);
+        // Same configured window, old due time reached: consume once.
+        scheduler.deadline = Some(later);
+        assert!(scheduler.should_scan(Some(expanded), later, false));
+        assert!(!scheduler.should_scan(Some(expanded), later, false));
+        // A backward wall-clock jump retires the old bounded deadline.
+        scheduler.deadline = Some(later + Duration::from_secs(3600));
+        assert!(scheduler.should_scan(Some(expanded), now, false));
+        assert!(scheduler.deadline.is_none());
+        let manual_default = AutoUpdateRules { inherited: false, ..expanded };
+        changed_then_scanned(&mut scheduler, manual_default, now);
+        let changed_app = AutoUpdateRules { per_game_revision: 1, ..manual_default };
+        changed_then_scanned(&mut scheduler, changed_app, now);
+        scheduler.deadline = Some(later);
+        assert!(!scheduler.should_scan(None, now, false));
+        assert!(scheduler.wait(Some(changed_app), now).is_none());
+        let recovered = AutoUpdateRules { epoch: 11, ..changed_app };
+        changed_then_scanned(&mut scheduler, recovered, now);
+        let other = AutoUpdateRules { owner: 18, epoch: 12, ..recovered };
+        changed_then_scanned(&mut scheduler, other, now);
+        let blocked = AutoUpdateRules { gate: false, ..other };
+        assert!(!scheduler.should_scan(Some(blocked), now, true));
+        assert!(!scheduler.should_scan(Some(blocked), later, false));
+        changed_then_scanned(&mut scheduler, other, now);
+        assert!(scheduler.should_scan(Some(other), now, true), "retain existing Apps/GameStopped triggers");
+        assert!(!scheduler.should_scan(Some(other), now, false));
+        for (hm, allowed) in [("22:59", false), ("23:00", true), ("00:00", true),
+            ("06:59", true), ("07:00", false), ("--:--", false)]
+        {
+            assert_eq!(super::super::downloads::admits_update(Some((23, 7)), hm), allowed);
+        }
+    }
+
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    #[test]
+    fn w52_download_preferences_do_not_turn_a_manual_command_into_automatic() {
+        // No installed copy or Steam actor. A configured language avoids
+        // even a Steam UI language read; the sink receives only an in-memory command.
+        let mut lib = Library::default();
+        lib.flags = Some(std::sync::Arc::new(std::sync::Mutex::new(super::super::settings::AppFlags {
+            auto_updates: false, ..Default::default()
+        })));
+        assert!(lib.compare_global_update_default(lib.global_update_default_review(), true));
+        lib.games.entry(42).or_default().language = "english".into();
+        lib.set_game_auto_update(42, 2);
+        let state = client::State::default();
+        let local = local::LocalState::default();
+        let theme = Theme::default();
+        let mut registry = extensions::Registry::default();
+        let mut actions = Vec::new();
+        let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
+        let client = client::Client::from_sender(tx);
+        let mut ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+        lib.auto_update(&mut ctx);
+        assert!(commands.try_recv().is_err());
+        lib.queue_install(&mut ctx, 42, Some("synthetic-library".into()));
+        assert!(matches!(commands.try_recv(), Ok(Command::Install(request)) if request.app_id == 42));
+        assert!(commands.try_recv().is_err());
+        assert!(!lib.flags.as_ref().unwrap().lock().unwrap().auto_updates);
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn w52_download_rule_changes_do_not_clear_release_suppression_or_cancel_guard() {
+        use client::download::auto_guard::{Release, blocked};
+        use std::time::SystemTime;
+        let mut lib = Library::default();
+        let old = Release { branch: "public".into(), build_id: 41 };
+        let new = Release { branch: "public".into(), build_id: 42 };
+        lib.auto_queued.insert(17, Some(old.clone()));
+        let rule = fixture_update_rules();
+        assert!(!lib.auto_update_schedule.should_scan(Some(rule), SystemTime::UNIX_EPOCH, false));
+        assert!(lib.auto_update_schedule.should_scan(Some(rule), SystemTime::UNIX_EPOCH, false));
+        lib.set_game_auto_update(17, 2);
+        lib.compare_global_update_default(lib.global_update_default_review(), true);
+        let changed = AutoUpdateRules { inherited: false, per_game_revision: lib.auto_update_revision, ..rule };
+        assert!(!lib.auto_update_schedule.should_scan(Some(changed), SystemTime::UNIX_EPOCH, false));
+        assert!(lib.auto_update_schedule.should_scan(Some(changed), SystemTime::UNIX_EPOCH, false));
+        assert_eq!(lib.auto_queued.get(&17), Some(&Some(old.clone())));
+        assert!(blocked(Some(&old), Some(&old)));
+        assert!(blocked(Some(&old), None));
+        assert!(!blocked(Some(&old), Some(&new)));
+        let mut held = client::download::held::Queue::default();
+        held.catalog_ready = true;
+        held.unreadable = true;
+        assert!(held.skip_auto(17, Some(&new)), "preference changes never bypass the held ledger");
+    }
+
+    #[test]
     fn automatic_update_priority_keeps_libraries_and_tie_order() {
         let mut lib = Library::default();
         lib.set_game_auto_update(4, 2);
@@ -13772,11 +14073,8 @@ impl Library {
     pub(crate) fn download_scan_wait(
         &self, state: &client::State, now: std::time::SystemTime,
     ) -> Option<std::time::Duration> {
-        let (owner, at) = self.deferred_update?;
-        if owner == 0 || owner != state.steam_id || self.account != Some(owner)
-            || !state.online() || !state.held.catalog_ready { return None; }
-        let wait = at.duration_since(now).ok()?;
-        (!wait.is_zero() && wait.as_secs() <= 3600).then_some(wait)
+        let flags = self.flags.as_ref().and_then(|f| f.lock().ok().map(|f| *f))?;
+        self.auto_update_schedule.wait(self.auto_update_rules(state, flags), now)
     }
 
     /// Per-game settings & state snapshot for Big Picture's Manage page.
@@ -14163,8 +14461,9 @@ impl Library {
     }
 
     pub(crate) fn set_game_auto_update(&mut self, id: AppId, mode: u8) {
-        if id != 0 && mode <= 3 {
+        if id != 0 && mode <= 3 && self.games.get(&id).map_or(0, |s| s.auto_update) != mode {
             self.games.entry(id).or_default().auto_update = mode;
+            self.auto_update_revision = self.auto_update_revision.wrapping_add(1);
         }
     }
 
