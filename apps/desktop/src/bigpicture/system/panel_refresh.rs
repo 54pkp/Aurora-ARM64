@@ -406,9 +406,9 @@ fn resolve_swaysock_with(
 
 #[cfg(target_os = "linux")]
 fn is_live_sway_ipc_socket(path: &Path, expected_uid: u32, expected_pid: u32) -> bool {
-    use std::os::fd::AsRawFd;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
-    use std::os::unix::net::UnixStream;
 
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return false;
@@ -419,9 +419,26 @@ fn is_live_sway_ipc_socket(path: &Path, expected_uid: u32, expected_pid: u32) ->
     {
         return false;
     }
-    let Ok(stream) = UnixStream::connect(path) else {
+    // An unresponsive compositor can also fill its AF_UNIX accept queue.
+    // Verify the same peer with a nonblocking local connect; EAGAIN or any
+    // incomplete connection is unavailable, never an accepted alternate peer.
+    let bytes = path.as_os_str().as_bytes();
+    // SAFETY: sockaddr_un is an integer family and a fixed char array.
+    let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    if bytes.is_empty() || bytes.len() >= address.sun_path.len() || bytes.contains(&0) {
         return false;
-    };
+    }
+    address.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (dst, byte) in address.sun_path.iter_mut().zip(bytes.iter()) { *dst = *byte as libc::c_char; }
+    let len = (std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1) as libc::socklen_t;
+    // SAFETY: create an owned nonblocking local socket, never a global handle.
+    let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC, 0) };
+    if fd < 0 { return false; }
+    let stream = unsafe { OwnedFd::from_raw_fd(fd) };
+    // SAFETY: initialized sockaddr_un of the exact length and an owned socket.
+    if unsafe { libc::connect(stream.as_raw_fd(), (&raw const address).cast::<libc::sockaddr>(), len) } != 0 {
+        return false;
+    }
     let mut cred = libc::ucred {
         pid: 0,
         uid: u32::MAX,
@@ -507,6 +524,186 @@ fn build_sway_apply_mode_command(
     cmd
 }
 
+// One bounded command lane for readback and setters, including the existing
+// nonmanaged fallback. Do not block in Command::output/wait_with_output: a
+// hung compositor, a full output pipe or an inherited descriptor can stall
+// a refresh writer even after the direct child has exited.
+#[cfg(any(test, target_os = "linux"))]
+const REFRESH_COMMAND_TIMEOUT_ERROR: &str = "panel refresh command timed out";
+#[cfg(target_os = "linux")]
+const REFRESH_COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1500);
+#[cfg(target_os = "linux")]
+const REFRESH_POLL_STEP: std::time::Duration = std::time::Duration::from_millis(10);
+#[cfg(target_os = "linux")]
+const REFRESH_REAP_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
+#[cfg(target_os = "linux")]
+const REFRESH_STDOUT_LIMIT: usize = 1024 * 1024;
+#[cfg(target_os = "linux")]
+const REFRESH_STDERR_LIMIT: usize = 64 * 1024;
+
+// Retain the sole owned child if even termination cannot be reaped within
+// the grace period. No new child may start until its actual exit is reaped;
+// no detached waiting thread, PID guessing, shared-process kill or lock leak.
+#[cfg(target_os = "linux")]
+static REFRESH_COMMAND_SLOT: Mutex<Option<std::process::Child>> = Mutex::new(None);
+
+#[cfg(any(test, target_os = "linux"))]
+fn await_refresh_command<T>(
+    mut poll: impl FnMut() -> Result<Option<T>, &'static str>,
+    mut expired: impl FnMut() -> bool,
+    mut pause: impl FnMut(),
+) -> Result<T, &'static str> {
+    loop {
+        if expired() { return Err(REFRESH_COMMAND_TIMEOUT_ERROR); }
+        if let Some(result) = poll()? {
+            return if expired() { Err(REFRESH_COMMAND_TIMEOUT_ERROR) } else { Ok(result) };
+        }
+        pause();
+    }
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn finish_refresh_command<T>(
+    result: Result<T, &'static str>, retire_owned: impl FnOnce(),
+) -> Result<T, &'static str> {
+    if result.is_err() { retire_owned(); }
+    result
+}
+
+#[cfg(target_os = "linux")]
+fn refresh_pipe_nonblocking(fd: std::os::fd::RawFd) -> Result<(), &'static str> {
+    // SAFETY: caller owns this live output pipe; only status flags are changed.
+    let old = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if old < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, old | libc::O_NONBLOCK) } < 0 {
+        return Err("panel refresh output pipe unavailable");
+    }
+    Ok(())
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn drain_refresh_pipe(
+    pipe: &mut impl Read, bytes: &mut Vec<u8>, limit: usize,
+) -> Result<bool, &'static str> {
+    // The real pipe is nonblocking. Even an always-writable child gets a
+    // bounded burst before checking the clock/status and its other pipe.
+    let mut buf = [0u8; 8192];
+    for _ in 0..16 {
+        match pipe.read(&mut buf) {
+            Ok(0) => return Ok(true),
+            Ok(n) => {
+                if n > limit.saturating_sub(bytes.len()) {
+                    return Err("panel refresh command output exceeds limit");
+                }
+                bytes.extend_from_slice(&buf[..n]);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => return Ok(false),
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return Err("panel refresh output read failed"),
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(target_os = "linux")]
+fn retire_refresh_child(mut child: std::process::Child, retired: &mut Option<std::process::Child>) {
+    // Only this exact Child is ours. Close our pipes regardless of whether it
+    // has already exited; an inherited descriptor cannot keep this wait open.
+    drop(child.stdout.take());
+    drop(child.stderr.take());
+    if matches!(child.try_wait(), Ok(Some(_))) { return; }
+    let until = std::time::Instant::now() + REFRESH_REAP_GRACE;
+    // Child::kill only signals our un-reaped owned child, not a process group.
+    loop {
+        match child.kill() {
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted
+                && std::time::Instant::now() < until => continue,
+            _ => break,
+        }
+    }
+    while std::time::Instant::now() < until {
+        match child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) => std::thread::sleep(REFRESH_POLL_STEP),
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    *retired = Some(child);
+    tracing::warn!("panel refresh owned child termination not yet reaped; new commands blocked");
+}
+
+#[cfg(target_os = "linux")]
+fn bounded_refresh_output(cmd: &mut std::process::Command) -> Result<std::process::Output, &'static str> {
+    bounded_refresh_output_while(cmd, &|| true)
+}
+
+#[cfg(target_os = "linux")]
+fn bounded_refresh_output_while(cmd: &mut std::process::Command, current: &impl Fn() -> bool)
+    -> Result<std::process::Output, &'static str> {
+    use std::os::fd::AsRawFd;
+    use std::process::{Output, Stdio};
+    use std::sync::TryLockError;
+    use std::time::Instant;
+    // The deadline includes waiting for another refresh read, not a second
+    // independent unbounded mutex wait. No background reader threads.
+    let until = Instant::now() + REFRESH_COMMAND_TIMEOUT;
+    let mut slot = loop {
+        if !current() { return Err("refresh context superseded"); }
+        if Instant::now() >= until { return Err(REFRESH_COMMAND_TIMEOUT_ERROR); }
+        match REFRESH_COMMAND_SLOT.try_lock() {
+            Ok(guard) => break guard,
+            Err(TryLockError::WouldBlock) => std::thread::sleep(REFRESH_POLL_STEP),
+            Err(TryLockError::Poisoned(_)) => return Err("panel refresh command lane unavailable"),
+        }
+    };
+    if let Some(child) = slot.as_mut() {
+        match child.try_wait() {
+            Ok(Some(_)) => *slot = None,
+            _ => return Err("previous panel refresh child not reaped"),
+        }
+    }
+    if Instant::now() >= until { return Err(REFRESH_COMMAND_TIMEOUT_ERROR); }
+    if !current() { return Err("refresh context superseded"); }
+    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
+        .spawn().map_err(|_| "failed to spawn panel refresh command")?;
+    let prepared = child.stdout.as_ref().ok_or("panel refresh stdout unavailable")
+        .and_then(|pipe| refresh_pipe_nonblocking(pipe.as_raw_fd()))
+        .and_then(|_| child.stderr.as_ref().ok_or("panel refresh stderr unavailable"))
+        .and_then(|pipe| refresh_pipe_nonblocking(pipe.as_raw_fd()));
+    if let Err(err) = prepared {
+        retire_refresh_child(child, &mut slot);
+        return Err(err);
+    }
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let mut out_eof = false;
+    let mut err_eof = false;
+    let mut status = None;
+    let result = await_refresh_command(|| {
+        if !current() { return Err("refresh context superseded"); }
+        if !out_eof {
+            out_eof = drain_refresh_pipe(child.stdout.as_mut().ok_or("panel refresh stdout unavailable")?,
+                &mut stdout, REFRESH_STDOUT_LIMIT)?;
+        }
+        if !err_eof {
+            err_eof = drain_refresh_pipe(child.stderr.as_mut().ok_or("panel refresh stderr unavailable")?,
+                &mut stderr, REFRESH_STDERR_LIMIT)?;
+        }
+        if status.is_none() {
+            match child.try_wait() {
+                Ok(value) => status = value,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {},
+                Err(_) => return Err("panel refresh child wait failed"),
+            }
+        }
+        if out_eof && err_eof && let Some(status) = status.take() {
+            Ok(Some(Output { status, stdout: std::mem::take(&mut stdout), stderr: std::mem::take(&mut stderr) }))
+        } else { Ok(None) }
+    }, || Instant::now() >= until, || std::thread::sleep(REFRESH_POLL_STEP));
+    let result = if result.is_ok() && !current() { Err("refresh context superseded") } else { result };
+    finish_refresh_command(result, || retire_refresh_child(child, &mut slot))
+}
+
 /// Backend interface for applying a discrete [`OdinRefreshRate`].
 #[cfg(any(test, target_os = "linux"))]
 pub(crate) trait RefreshApplier {
@@ -544,18 +741,23 @@ impl SwayRefreshApplier {
         rate: OdinRefreshRate,
         swaysock: Option<&Path>,
     ) -> Result<(), &'static str> {
+        self.apply_rate_with_socket_current(rate, swaysock, &|| true)
+    }
+    #[cfg(target_os = "linux")]
+    fn apply_rate_with_socket_current(
+        &self, rate: OdinRefreshRate, swaysock: Option<&Path>, current: &impl Fn() -> bool,
+    ) -> Result<(), &'static str> {
         let cmd = self.command_for(rate)?;
         let swaymsg = resolve_swaymsg_bin();
-        let reply = build_sway_apply_mode_command(&swaymsg, swaysock, &cmd)
-            .output()
+        let reply = bounded_refresh_output_while(&mut build_sway_apply_mode_command(&swaymsg, swaysock, &cmd), current)
             .map_err(|err| {
                 tracing::warn!(
                     swaymsg = %swaymsg.display(),
                     swaysock = ?swaysock,
                     error = %err,
-                    "failed to spawn swaymsg for panel refresh switch"
+                    "bounded swaymsg panel refresh switch failed"
                 );
-                "failed to spawn swaymsg"
+                err
             })?;
         if reply.status.success() && sway_mode_accepted(&reply.stdout) {
             Ok(())
@@ -647,27 +849,26 @@ impl KScreenDoctorRefreshApplier {
     pub(crate) fn mode_arg_for(&self, rate: OdinRefreshRate) -> Result<String, &'static str> {
         build_kscreen_doctor_mode_arg(&self.output_name, self.width, self.height, rate.as_hz())
     }
+
+    #[cfg(target_os = "linux")]
+    fn apply_rate_current(&self, rate: OdinRefreshRate, current: &impl Fn() -> bool) -> Result<(), &'static str> {
+        let arg = self.mode_arg_for(rate)?;
+        let output = bounded_refresh_output_while(std::process::Command::new("kscreen-doctor").arg(&arg), current)?;
+        if output.status.success() { Ok(()) }
+        else { Err("kscreen-doctor rejected output mode command") }
+    }
 }
 
 #[cfg(any(test, target_os = "linux"))]
 impl RefreshApplier for KScreenDoctorRefreshApplier {
     fn apply_rate(&mut self, rate: OdinRefreshRate) -> Result<(), &'static str> {
-        let arg = self.mode_arg_for(rate)?;
         #[cfg(target_os = "linux")]
         {
-            let status = std::process::Command::new("kscreen-doctor")
-                .arg(&arg)
-                .status()
-                .map_err(|_| "failed to spawn kscreen-doctor")?;
-            if status.success() {
-                Ok(())
-            } else {
-                Err("kscreen-doctor rejected output mode command")
-            }
+            self.apply_rate_current(rate, &|| true)
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = arg;
+            let _ = self.mode_arg_for(rate)?;
             Err("kscreen-doctor output switching is only supported on Linux")
         }
     }
@@ -801,41 +1002,40 @@ pub(crate) fn parse_kscreen_doctor_outputs_refresh(
 /// when a Sway IPC socket is active, or `kscreen-doctor -o` under Plasma/KWin.
 pub(crate) fn probe_live_odin3_refresh_rate() -> Option<OdinRefreshRate> {
     #[cfg(target_os = "linux")]
-    {
-        if let Some(swaysock) = resolve_swaysock() {
-            let swaymsg = resolve_swaymsg_bin();
-            let output = match build_sway_get_outputs_command(&swaymsg, Some(&swaysock)).output() {
-                Ok(out) => out,
-                Err(err) => {
-                    tracing::warn!(
-                        swaymsg = %swaymsg.display(),
-                        swaysock = %swaysock.display(),
-                        error = %err,
-                        "failed to spawn swaymsg for panel refresh probe"
-                    );
-                    return None;
-                }
-            };
-            if output.status.success() {
-                let stdout = std::str::from_utf8(&output.stdout).ok()?;
-                return parse_sway_get_outputs_refresh(stdout, ODIN3_SWAY_OUTPUT);
+    { probe_live_odin3_refresh_rate_while(&|| true) }
+    #[cfg(not(target_os = "linux"))]
+    { None }
+}
+
+#[cfg(target_os = "linux")]
+fn probe_live_odin3_refresh_rate_while(current: &impl Fn() -> bool) -> Option<OdinRefreshRate> {
+    if !current() { return None; }
+    if let Some(swaysock) = resolve_swaysock() {
+        let swaymsg = resolve_swaymsg_bin();
+        let output = match bounded_refresh_output_while(&mut build_sway_get_outputs_command(&swaymsg, Some(&swaysock)), current) {
+            Ok(out) => out,
+            Err(err) => {
+                tracing::warn!(
+                    swaymsg = %swaymsg.display(),
+                    swaysock = %swaysock.display(),
+                    error = %err,
+                    "bounded swaymsg panel refresh probe failed"
+                );
+                return None;
             }
-            return None;
-        }
-        let output = std::process::Command::new("kscreen-doctor")
-            .arg("-o")
-            .output()
-            .ok()?;
+        };
         if output.status.success() {
             let stdout = std::str::from_utf8(&output.stdout).ok()?;
-            return parse_kscreen_doctor_outputs_refresh(stdout, ODIN3_SWAY_OUTPUT);
+            return parse_sway_get_outputs_refresh(stdout, ODIN3_SWAY_OUTPUT);
         }
-        None
+        return None;
     }
-    #[cfg(not(target_os = "linux"))]
-    {
-        None
+    let output = bounded_refresh_output_while(std::process::Command::new("kscreen-doctor").arg("-o"), current).ok()?;
+    if output.status.success() {
+        let stdout = std::str::from_utf8(&output.stdout).ok()?;
+        return parse_kscreen_doctor_outputs_refresh(stdout, ODIN3_SWAY_OUTPUT);
     }
+    None
 }
 
 /// Apply `rate` to Odin 3 `DSI-1` using Sway IPC when a Sway IPC socket is active, or
@@ -954,6 +1154,57 @@ static PANEL_REFRESH_STORE: OnceLock<Mutex<PanelRefreshStore>> = OnceLock::new()
 static REFRESH_APPLY_LOCK: Mutex<()> = Mutex::new(());
 #[cfg(target_os = "linux")]
 static ACTIVE_REFRESH_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(any(test, target_os = "linux"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ActiveRefreshRequest {
+    app: Option<u32>,
+    generation: u64,
+}
+
+// At most one worker (including its wait for the manual writer) and one
+// replaceable pending context. No queue of threads waiting REFRESH_APPLY_LOCK.
+#[cfg(any(test, target_os = "linux"))]
+#[derive(Default)]
+struct ActiveRefreshQueue {
+    latest: Option<ActiveRefreshRequest>,
+    running: bool,
+}
+
+#[cfg(any(test, target_os = "linux"))]
+impl ActiveRefreshQueue {
+    fn submit(&mut self, request: ActiveRefreshRequest) {
+        self.latest = Some(request);
+    }
+    fn reserve_worker(&mut self) -> bool {
+        if self.running || self.latest.is_none() { return false; }
+        self.running = true;
+        true
+    }
+    fn next(&mut self) -> Option<ActiveRefreshRequest> {
+        if let Some(request) = self.latest.take() { return Some(request); }
+        self.running = false;
+        None
+    }
+    fn spawn_failed(&mut self) { self.running = false; }
+}
+
+#[cfg(target_os = "linux")]
+static ACTIVE_REFRESH_QUEUE: Mutex<ActiveRefreshQueue> =
+    Mutex::new(ActiveRefreshQueue { latest: None, running: false });
+
+#[cfg(any(test, target_os = "linux"))]
+fn drain_active_refresh_queue(queue: &Mutex<ActiveRefreshQueue>, mut reconcile: impl FnMut(ActiveRefreshRequest)) {
+    loop {
+        // Retire the worker atomically with observing an empty queue. The
+        // submitter can then reserve a new one; no lost transition at exit.
+        let next = queue.lock().unwrap_or_else(|e| e.into_inner()).next();
+        let Some(request) = next else { return; };
+        // Never hold the queue lock during a compositor read, writer wait or
+        // store access. A new game can replace the pending context at any time.
+        reconcile(request);
+    }
+}
 
 fn open_unique_temp(dir: &Path, base_name: &str) -> std::io::Result<(std::fs::File, PathBuf)> {
     static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -1251,31 +1502,42 @@ impl BoundRefresh {
     fn probe_mhz(&self) -> Option<u32> {
         if !self.valid() { return None; }
         let path = self.path.as_ref()?;
-        let out = build_sway_get_outputs_command(&resolve_swaymsg_bin(), Some(path)).output().ok()?;
+        let out = bounded_refresh_output(&mut build_sway_get_outputs_command(&resolve_swaymsg_bin(), Some(path))).ok()?;
         if !out.status.success() { return None; }
         let outputs = serde_json::from_slice(&out.stdout).ok()?;
         let mhz = observed_native_panel_mhz(&outputs)?;
         self.valid().then_some(mhz)
     }
     fn probe(&self) -> Option<OdinRefreshRate> {
-        if !self.valid() { return None; }
+        self.probe_current(&|| true)
+    }
+    fn probe_current(&self, current: &impl Fn() -> bool) -> Option<OdinRefreshRate> {
+        if !current() || !self.valid() { return None; }
         let rate = match &self.path {
             Some(path) => {
-                let out = build_sway_get_outputs_command(&resolve_swaymsg_bin(), Some(path)).output().ok()?;
+                let out = bounded_refresh_output_while(
+                    &mut build_sway_get_outputs_command(&resolve_swaymsg_bin(), Some(path)), current).ok()?;
                 if !out.status.success() { return None; }
                 parse_sway_get_outputs_refresh(std::str::from_utf8(&out.stdout).ok()?, ODIN3_SWAY_OUTPUT)
             }
-            None => probe_live_odin3_refresh_rate(),
+            None => probe_live_odin3_refresh_rate_while(current),
         };
-        self.valid().then_some(rate).flatten()
+        (current() && self.valid()).then_some(rate).flatten()
     }
     fn apply(&self, rate: OdinRefreshRate) -> Result<(), &'static str> {
-        if !self.valid() || self.probe().is_none() {
+        self.apply_current(rate, &|| true)
+    }
+    fn apply_current(&self, rate: OdinRefreshRate, still_current: &impl Fn() -> bool) -> Result<(), &'static str> {
+        if !still_current() { return Err("refresh context superseded"); }
+        if !self.valid() || self.probe_current(still_current).is_none() {
             return Err("panel compositor/mode identity changed");
         }
+        // The pre-write query was bounded but may span a launch transition.
+        // A superseded automatic worker must not issue its setter afterward.
+        if !still_current() { return Err("refresh context superseded"); }
         match &self.path {
-            Some(path) => SwayRefreshApplier::odin3().apply_rate_with_socket(rate, Some(path)),
-            None => apply_platform_refresh_rate(rate),
+            Some(path) => SwayRefreshApplier::odin3().apply_rate_with_socket_current(rate, Some(path), still_current),
+            None => KScreenDoctorRefreshApplier::odin3().apply_rate_current(rate, still_current),
         }
     }
 }
@@ -1531,9 +1793,58 @@ fn spawn_background_refresh_probe(store: &'static Mutex<PanelRefreshStore>) {
     }
 }
 
-/// Observe active game transitions on Linux and spawn a non-blocking refresh-rate
-/// restore/apply whenever the effective target rate changes (e.g. restoring baseline
-/// `120 Hz` immediately after a `60 Hz`-overridden game exits).
+// Automatic reconciliation retains the existing switch/rollback semantics
+// while the current context remains valid. After supersession even readback
+// and rollback belong to the latest worker, not an old generation's setter.
+#[cfg(any(test, target_os = "linux"))]
+fn reconcile_refresh_target(
+    target: OdinRefreshRate,
+    mut apply: impl FnMut(OdinRefreshRate) -> Result<(), &'static str>,
+    mut probe: impl FnMut() -> Option<OdinRefreshRate>,
+    still_current: impl Fn() -> bool,
+) -> Result<OdinRefreshRate, PanelRefreshError> {
+    if !still_current() { return Err(PanelRefreshError::ApplyFailed("refresh context superseded")); }
+    let previous = probe();
+    if !still_current() { return Err(PanelRefreshError::ApplyFailed("refresh context superseded")); }
+    let previous = previous.ok_or(PanelRefreshError::ApplyFailed("current panel mode unavailable; no write"))?;
+    let result = switch_refresh(previous, target, &mut |rate| {
+        if !still_current() { return Err("refresh context superseded"); }
+        apply(rate)
+    }, &mut || if still_current() { probe() } else { None });
+    if !still_current() { return Err(PanelRefreshError::ApplyFailed("refresh context superseded")); }
+    result
+}
+
+#[cfg(target_os = "linux")]
+fn reconcile_active_refresh_request(request: ActiveRefreshRequest) {
+    // Serialize with manual QAM switches; the actual request may have been
+    // replaced while awaiting an in-flight command, so check again at entry.
+    let _writer = REFRESH_APPLY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let active_app = request.app;
+    let current = || ACTIVE_REFRESH_GENERATION.load(Ordering::Acquire) == request.generation
+        && Some(client::pads::active_game_app_id()).filter(|id| *id != 0) == active_app;
+    if !current() { return; }
+    let rate = {
+        let store = PanelRefreshStore::global().lock().unwrap_or_else(|e| e.into_inner());
+        if store.last_active_app != active_app { return; }
+        store.effective_rate(active_app)
+    };
+    let still_current = || current() && PanelRefreshStore::global().lock().is_ok_and(|store|
+        store.effective_rate(store.last_active_app) == rate && store.last_active_app == active_app);
+    if !still_current() { return; }
+    let Some(endpoint) = BoundRefresh::open() else { return; };
+    match reconcile_refresh_target(
+        rate, |next| endpoint.apply_current(next, &still_current),
+        || endpoint.probe_current(&still_current), &still_current,
+    ) {
+        Ok(_) => tracing::info!(target_hz = rate.as_hz(), "panel refresh confirmed"),
+        Err(err) => tracing::warn!(%err, "panel refresh failed"),
+    }
+}
+
+/// Observe an active game transition and coalesce it into the latest pending
+/// target, restoring the actual current baseline on exit. Only one worker
+/// waits or holds the writer lock; callers never wait for compositor work.
 #[cfg(target_os = "linux")]
 pub(crate) fn reconcile_active_game_refresh_background(active_app: Option<u32>) {
     if client::store::preview_root().is_some()
@@ -1541,56 +1852,35 @@ pub(crate) fn reconcile_active_game_refresh_background(active_app: Option<u32>) 
     {
         return;
     }
-    let transition = PanelRefreshStore::global().lock().ok().and_then(|mut store| {
-        let from = store.last_active_app;
-        store.observe_active_game(active_app).map(|rate| {
-            let generation = ACTIVE_REFRESH_GENERATION.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-            (from, rate, generation)
-        })
-    });
-    if let Some((from, expected, generation)) = transition {
-        tracing::info!(
-            from_app = ?from,
-            to_app = ?active_app,
-            target_hz = expected.as_hz(),
-            "panel refresh transition queued"
-        );
-        if let Err(err) = std::thread::Builder::new()
-            .name("aurora-panel-refresh".to_owned())
-            .spawn(move || {
-                // Serialize with manual QAM switches. Every context gets its
-                // own generation, including equal targets and no override.
-                let _writer = REFRESH_APPLY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-                let active_app = active_app.filter(|&id| id != 0);
-                let current = || ACTIVE_REFRESH_GENERATION.load(Ordering::Acquire) == generation
-                    && Some(client::pads::active_game_app_id()).filter(|id| *id != 0) == active_app;
-                if !current() { return; }
-                let rate = {
-                    let store = PanelRefreshStore::global().lock().unwrap_or_else(|e| e.into_inner());
-                    if store.last_active_app != active_app { return; }
-                    store.effective_rate(active_app)
-                };
-                let Some(endpoint) = BoundRefresh::open() else { return; };
-                let Some(previous) = endpoint.probe() else {
-                    tracing::warn!("panel refresh skipped: DSI-1 mode unavailable");
-                    return;
-                };
-                let still_current = || current() && PanelRefreshStore::global().lock().is_ok_and(|store|
-                    store.effective_rate(store.last_active_app) == rate && store.last_active_app == active_app);
-                if !still_current() { return; }
-                // Also guard a possible rollback; an old job cannot send
-                // a second setter after a newer launch context took ownership.
-                match switch_refresh(previous, rate, &mut |next| {
-                    if !still_current() { return Err("refresh context superseded"); }
-                    endpoint.apply(next)
-                }, &mut || endpoint.probe()) {
-                    Ok(_) => tracing::info!(target_hz = rate.as_hz(), "panel refresh confirmed"),
-                    Err(err) => tracing::warn!(%err, "panel refresh failed"),
-                }
-            })
-        {
-            tracing::warn!(%err, "could not start panel refresh worker");
+    let active_app = active_app.filter(|&id| id != 0);
+    let spawn = {
+        let Ok(mut store) = PanelRefreshStore::global().lock() else { return; };
+        // The producer updates the active-game mirror before calling us. A
+        // delayed Settings/QAM/recovery observation must not invalidate the
+        // actual newest pending launch/exit by replacing it with stale input.
+        if Some(client::pads::active_game_app_id()).filter(|id| *id != 0) != active_app {
+            return;
         }
+        let from = store.last_active_app;
+        let mut queue = ACTIVE_REFRESH_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(expected) = store.observe_active_game(active_app) {
+            // Store observation and pending replacement are ordered together.
+            // A second caller cannot enqueue an older context after the newest.
+            let generation = ACTIVE_REFRESH_GENERATION.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+            queue.submit(ActiveRefreshRequest { app: active_app, generation });
+            tracing::info!(from_app = ?from, to_app = ?active_app,
+                target_hz = expected.as_hz(), "panel refresh transition queued");
+        }
+        // Also recover a retained latest request after a failed thread spawn,
+        // even when this observation is the same active game.
+        queue.reserve_worker()
+    };
+    if spawn && let Err(err) = std::thread::Builder::new()
+        .name("aurora-panel-refresh".to_owned())
+        .spawn(|| drain_active_refresh_queue(&ACTIVE_REFRESH_QUEUE, reconcile_active_refresh_request))
+    {
+        ACTIVE_REFRESH_QUEUE.lock().unwrap_or_else(|e| e.into_inner()).spawn_failed();
+        tracing::warn!(%err, "could not start panel refresh worker");
     }
 }
 
@@ -1965,6 +2255,162 @@ mod w21_refresh_tests {
         assert_eq!(store.current_target_rate(), OdinRefreshRate::Hz120);
         // Do not synthesize custom modes missing from the calibrated panel contract.
         assert_eq!(OdinRefreshRate::from_hz(90), None);
+    }
+
+    #[test]
+    fn w52_panel_refresh_command_deadline_and_output_bounds_use_owned_retirement() {
+        use std::cell::Cell;
+        let ticks = Cell::new(0);
+        let polls = Cell::new(0);
+        let retired = Cell::new(0);
+        let pending = await_refresh_command::<()>(|| {
+            polls.set(polls.get() + 1);
+            Ok(None) // unanswered operation, no external command
+        }, || ticks.get() == 3, || ticks.set(ticks.get() + 1));
+        assert_eq!(finish_refresh_command(pending, || retired.set(retired.get() + 1)),
+            Err(REFRESH_COMMAND_TIMEOUT_ERROR));
+        assert_eq!(polls.get(), 3);
+        assert_eq!(retired.get(), 1);
+        // A reply becoming available on the deadline is not success either.
+        ticks.set(0);
+        let late = await_refresh_command(|| { ticks.set(3); Ok(Some("late positive")) },
+            || ticks.get() >= 3, || panic!("already returned a result"));
+        assert_eq!(finish_refresh_command(late, || retired.set(retired.get() + 1)),
+            Err(REFRESH_COMMAND_TIMEOUT_ERROR));
+        assert_eq!(retired.get(), 2);
+        ticks.set(0);
+        let ready = await_refresh_command(|| Ok(Some("actual timely receipt")),
+            || ticks.get() >= 3, || panic!("already ready"));
+        assert_eq!(finish_refresh_command(ready, || panic!("do not terminate a reaped success")),
+            Ok("actual timely receipt"));
+
+        let mut bytes = Vec::new();
+        let mut complete = std::io::Cursor::new(b"verified".as_slice());
+        assert!(drain_refresh_pipe(&mut complete, &mut bytes, 8).unwrap());
+        assert_eq!(bytes, b"verified");
+        let mut over = std::io::Cursor::new(b"x".as_slice());
+        assert_eq!(drain_refresh_pipe(&mut over, &mut bytes, 8),
+            Err("panel refresh command output exceeds limit"));
+        assert_eq!(bytes, b"verified", "do not accept a truncated positive receipt");
+        struct Unanswered { calls: usize, kind: std::io::ErrorKind }
+        impl Read for Unanswered {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                self.calls += 1;
+                Err(self.kind.into())
+            }
+        }
+        for (kind, expected_calls) in [
+            (std::io::ErrorKind::WouldBlock, 1), (std::io::ErrorKind::Interrupted, 16),
+        ] {
+            let mut pipe = Unanswered { calls: 0, kind };
+            assert!(!drain_refresh_pipe(&mut pipe, &mut bytes, 8).unwrap());
+            assert_eq!(pipe.calls, expected_calls, "bounded read burst before clock recheck");
+        }
+    }
+
+    #[test]
+    fn w52_panel_refresh_latest_context_coalesces_unanswered_a_b_exit() {
+        use std::cell::{Cell, RefCell};
+        let a = ActiveRefreshRequest { app: Some(24), generation: 1 };
+        let b = ActiveRefreshRequest { app: Some(25), generation: 2 };
+        let exit = ActiveRefreshRequest { app: None, generation: 3 };
+        let queue = Mutex::new(ActiveRefreshQueue::default());
+        let current = Cell::new(a);
+        let live = Cell::new(OdinRefreshRate::Hz60);
+        let seen = RefCell::new(Vec::new());
+        let writes = RefCell::new(Vec::new());
+        let receipts = RefCell::new(Vec::new());
+        {
+            let mut q = queue.lock().unwrap();
+            q.submit(a);
+            assert!(q.reserve_worker());
+            assert!(!q.reserve_worker(), "only one worker while waiting on writer/command");
+        }
+        // Simulate the real drain loop on a synthetic timeout clock. A's read
+        // never responds; B and then exit replace the pending target during it.
+        drain_active_refresh_queue(&queue, |request| {
+            seen.borrow_mut().push(request);
+            let target = if request.app.is_some() { OdinRefreshRate::Hz60 } else { OdinRefreshRate::Hz120 };
+            let result = reconcile_refresh_target(target, |rate| {
+                writes.borrow_mut().push((request, rate));
+                live.set(rate);
+                Ok(())
+            }, || {
+                if request == a {
+                    let ticks = Cell::new(0);
+                    let result = await_refresh_command::<OdinRefreshRate>(|| Ok(None),
+                        || ticks.get() >= 3, || {
+                            ticks.set(ticks.get() + 1);
+                            if ticks.get() <= 2 {
+                                let next = if ticks.get() == 1 { b } else { exit };
+                                current.set(next);
+                                let mut q = queue.lock().unwrap();
+                                q.submit(next);
+                                assert!(!q.reserve_worker(), "no new thread for another context");
+                            }
+                        });
+                    assert_eq!(result, Err(REFRESH_COMMAND_TIMEOUT_ERROR));
+                    result.ok()
+                } else {
+                    Some(live.get())
+                }
+            }, || current.get() == request);
+            receipts.borrow_mut().push(result);
+        });
+        assert_eq!(*seen.borrow(), [a, exit], "intermediate B never owns the writer");
+        assert_eq!(*writes.borrow(), [(exit, OdinRefreshRate::Hz120)]);
+        assert_eq!(*receipts.borrow(), [
+            Err(PanelRefreshError::ApplyFailed("refresh context superseded")), Ok(OdinRefreshRate::Hz120)
+        ]);
+        assert_eq!(live.get(), OdinRefreshRate::Hz120);
+        let mut q = queue.lock().unwrap();
+        assert!(!q.running && q.latest.is_none());
+        // Thread spawn failure keeps the newest work and releases reservation.
+        q.submit(a);
+        assert!(q.reserve_worker());
+        q.spawn_failed();
+        q.submit(exit);
+        assert!(q.reserve_worker());
+        assert_eq!(q.next(), Some(exit));
+        assert_eq!(q.next(), None);
+        assert!(!q.running);
+    }
+
+    #[test]
+    fn w52_panel_refresh_timeout_even_if_mode_changed_never_success_and_latest_restores() {
+        use std::cell::Cell;
+        let old = OdinRefreshRate::Hz120;
+        let target = OdinRefreshRate::Hz60;
+        let live = Cell::new(old);
+        let mut writes = Vec::new();
+        let result = reconcile_refresh_target(target, |rate| {
+            writes.push(rate);
+            live.set(rate);
+            if rate == target { Err(REFRESH_COMMAND_TIMEOUT_ERROR) } else { Ok(()) }
+        }, || Some(live.get()), || true);
+        assert_eq!(result, Err(PanelRefreshError::ApplyFailed(REFRESH_COMMAND_TIMEOUT_ERROR)));
+        assert_eq!(writes, [target, old], "a timely current rollback is still readback verified");
+        assert_eq!(live.get(), old);
+
+        let current = Cell::new(true);
+        writes.clear();
+        let result = reconcile_refresh_target(target, |rate| {
+            writes.push(rate);
+            live.set(rate); // possible late real change after lost acknowledgement
+            current.set(false);
+            Err("refresh context superseded")
+        }, || Some(live.get()), || current.get());
+        assert_eq!(result, Err(PanelRefreshError::ApplyFailed("refresh context superseded")));
+        assert_eq!(writes, [target], "retired worker cannot issue rollback setter");
+        assert_eq!(live.get(), target);
+        // The next context must probe the actual changed mode, not assume the
+        // old job failed harmlessly, and restore exactly its own baseline.
+        current.set(true);
+        assert_eq!(reconcile_refresh_target(old, |rate| {
+            writes.push(rate); live.set(rate); Ok(())
+        }, || Some(live.get()), || current.get()), Ok(old));
+        assert_eq!(writes, [target, old]);
+        assert_eq!(live.get(), old);
     }
 
     #[test]
