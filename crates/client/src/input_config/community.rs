@@ -516,7 +516,49 @@ fn next_cursor(app_id: AppId, page: u32, mode: QueryMode, raw_count: usize, tota
     Some(CommunityCursor { app_id, page: page.checked_add(1)?, mode })
 }
 
-pub(crate) async fn query(conn: &Connection, app_id: AppId, cursor: Option<CommunityCursor>) -> Result<CommunityPage, String> {
+fn response_page(
+    app_id: AppId,
+    page: u32,
+    mode: QueryMode,
+    response: CPublishedFileQueryFilesResponse,
+) -> CommunityPage {
+    let raw_count = response.publishedfiledetails.len();
+    let total = response.total();
+    let first_sample = response.publishedfiledetails.first().map(|d| {
+        (
+            d.publishedfileid(),
+            d.file_type(),
+            d.creator_appid(),
+            d.consumer_appid(),
+            !d.file_url().is_empty(),
+            d.banned(),
+        )
+    });
+    let items = page_items(response.publishedfiledetails, app_id);
+    let next = next_cursor(app_id, page, mode, raw_count, u64::from(total));
+    tracing::info!(
+        app_id,
+        ?mode,
+        page,
+        total,
+        raw_count,
+        kept = items.len(),
+        ?first_sample,
+        "Queried Steam community controller layouts"
+    );
+    CommunityPage { items, next }
+}
+
+const EMPTY_PAGE_LOOKAHEAD: usize = 2;
+
+async fn query_pages<F>(
+    app_id: AppId,
+    cursor: Option<CommunityCursor>,
+    mut fetch: impl FnMut(QueryMode, u32) -> F,
+) -> Result<CommunityPage, String>
+where
+    F: std::future::Future<Output = Result<CPublishedFileQueryFilesResponse, String>>,
+{
     if app_id == 0 || cursor.as_ref().is_some_and(|c| c.app_id != app_id) {
         return Err("Community layout page belongs to a different game".into());
     }
@@ -528,44 +570,41 @@ pub(crate) async fn query(conn: &Connection, app_id: AppId, cursor: Option<Commu
         Some(mode) => std::slice::from_ref(mode),
         None => &QueryMode::FIRST_PAGE_ORDER,
     };
-    let mut last_page = CommunityPage::default();
+    let mut next = None;
 
     for &mode in modes {
-        let req = mode.build_request(app_id, page);
-        let response = conn
-            .call::<_, CPublishedFileQueryFilesResponse>("PublishedFile.QueryFiles#1", &req)
-            .await
-            .map_err(|err| err.to_string())?;
-        let raw_count = response.publishedfiledetails.len();
-        let total = response.total();
-        let first_sample = response.publishedfiledetails.first().map(|d| {
-            (
-                d.publishedfileid(),
-                d.file_type(),
-                d.creator_appid(),
-                d.consumer_appid(),
-                !d.file_url().is_empty(),
-                d.banned(),
-            )
-        });
-        let items = page_items(response.publishedfiledetails, app_id);
-        let next = next_cursor(app_id, page, mode, raw_count, total as u64);
-        tracing::info!(
-            app_id,
-            ?mode,
-            page,
-            total,
-            raw_count,
-            kept = items.len(),
-            ?first_sample,
-            "Queried Steam community controller layouts"
-        );
-        if !items.is_empty() {
-            return Ok(CommunityPage { items, next });
+        let result = response_page(app_id, page, mode, fetch(mode, page).await?);
+        if !result.items.is_empty() {
+            return Ok(result);
         }
-        last_page = CommunityPage { items, next };
+        // A later empty fallback must not overwrite the first viable cursor.
+        if next.is_none() {
+            next = result.next;
+        }
     }
-    Ok(last_page)
+
+    // A raw page can contain only rejected rows. Skip a bounded gap within the
+    // chosen mode; if the budget runs out, expose the first unqueried page.
+    for _ in 0..EMPTY_PAGE_LOOKAHEAD {
+        let Some(resume) = next.take() else { break };
+        let (mode, page) = (resume.mode, resume.page);
+        let result = response_page(app_id, page, mode, fetch(mode, page).await?);
+        if !result.items.is_empty() {
+            return Ok(result);
+        }
+        next = result.next;
+    }
+
+    Ok(CommunityPage { items: Vec::new(), next })
+}
+
+pub(crate) async fn query(conn: &Connection, app_id: AppId, cursor: Option<CommunityCursor>) -> Result<CommunityPage, String> {
+    query_pages(app_id, cursor, |mode, page| async move {
+        let req = mode.build_request(app_id, page);
+        conn.call::<_, CPublishedFileQueryFilesResponse>("PublishedFile.QueryFiles#1", &req)
+            .await
+            .map_err(|err| err.to_string())
+    }).await
 }
 
 fn trusted(url: &reqwest::Url) -> bool {
@@ -1002,6 +1041,135 @@ mod tests {
         assert_eq!((next.app_id, next.page, next.mode), (42, 2, QueryMode::KvApp));
         assert!(next_cursor(42, u32::MAX, QueryMode::KvApp, 1, u64::MAX).is_none());
         assert!(next_cursor(42, 2, QueryMode::KvApp, 0, 80).is_none());
+    }
+
+    fn synthetic_layout_detail(id: u64, app_id: AppId) -> PublishedFileDetails {
+        PublishedFileDetails {
+            publishedfileid: Some(id),
+            consumer_appid: Some(CONTROLLER_CONFIGS_APP),
+            file_type: Some(DETAIL_CONTROLLER_BINDING),
+            file_url: Some("https://steamusercontent.example/synthetic".into()),
+            kvtags: vec![published_file_details::KvTag {
+                key: Some("app".into()),
+                value: Some(app_id.to_string()),
+            }],
+            ..Default::default()
+        }
+    }
+
+    fn synthetic_query_response(
+        total: u32,
+        publishedfiledetails: Vec<PublishedFileDetails>,
+    ) -> Result<CPublishedFileQueryFilesResponse, String> {
+        Ok(CPublishedFileQueryFilesResponse {
+            total: Some(total),
+            publishedfiledetails,
+            ..Default::default()
+        })
+    }
+
+    fn check_query_trace(
+        app_id: AppId,
+        cursor: Option<CommunityCursor>,
+        steps: Vec<(QueryMode, u32, Result<CPublishedFileQueryFilesResponse, String>)>,
+    ) -> Result<CommunityPage, String> {
+        use std::future::{Future, ready};
+        use std::task::{Context, Poll, Waker};
+
+        let mut steps = steps.into_iter();
+        let result = {
+            let mut query = std::pin::pin!(query_pages(app_id, cursor, |mode, page| {
+                let (expected_mode, expected_page, response) =
+                    steps.next().expect("unexpected extra request");
+                assert_eq!((mode, page), (expected_mode, expected_page));
+                ready(response)
+            }));
+            match query.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+                Poll::Ready(result) => result,
+                Poll::Pending => panic!("synthetic responses must resolve in one poll"),
+            }
+        };
+        assert!(steps.next().is_none(), "expected requests were not reached");
+        result
+    }
+
+    #[test]
+    fn community_empty_fallback_keeps_primary_mode_until_valid_items() {
+        use QueryMode::*;
+        let result = check_query_trace(41, None, vec![
+            (KvApp, 1, synthetic_query_response(95, vec![synthetic_layout_detail(1, 42)])),
+            (KvAppId, 1, synthetic_query_response(0, vec![])),
+            (KvApp, 2, synthetic_query_response(95, vec![
+                synthetic_layout_detail(2, 42),
+                synthetic_layout_detail(3, 41),
+                synthetic_layout_detail(3, 41),
+            ])),
+        ]).unwrap();
+        assert_eq!(result.items.iter().map(|item| item.id).collect::<Vec<_>>(), vec![3]);
+        let next = result.next.unwrap();
+        assert_eq!((next.app_id, next.page, next.mode), (41, 3, KvApp));
+    }
+
+    #[test]
+    fn community_visible_fallback_wins_and_owns_later_pages() {
+        use QueryMode::*;
+        let visible = check_query_trace(41, None, vec![
+            (KvApp, 1, synthetic_query_response(70, vec![synthetic_layout_detail(1, 42)])),
+            (KvAppId, 1, synthetic_query_response(70, vec![synthetic_layout_detail(2, 41)])),
+        ]).unwrap();
+        assert_eq!(visible.items[0].id, 2);
+        let next = visible.next.unwrap();
+        assert_eq!((next.app_id, next.page, next.mode), (41, 2, KvAppId));
+
+        let last = check_query_trace(41, Some(next), vec![
+            (KvAppId, 2, synthetic_query_response(70, vec![synthetic_layout_detail(3, 42)])),
+            (KvAppId, 3, synthetic_query_response(70, vec![synthetic_layout_detail(4, 41)])),
+        ]).unwrap();
+        assert_eq!(last.items[0].id, 4);
+        assert!(last.next.is_none());
+    }
+
+    #[test]
+    fn community_filtered_streak_has_fixed_budget_and_keeps_unread_cursor() {
+        use QueryMode::*;
+        let dropped = || synthetic_query_response(200, vec![synthetic_layout_detail(1, 42)]);
+        let result = check_query_trace(41, None, vec![
+            (KvApp, 1, dropped()),
+            (KvAppId, 1, dropped()),
+            (KvApp, 2, dropped()),
+            (KvApp, 3, dropped()),
+        ]).unwrap();
+        assert!(result.items.is_empty());
+        let next = result.next.unwrap();
+        assert_eq!((next.app_id, next.page, next.mode), (41, 4, KvApp));
+        assert!(check_query_trace(42, Some(next.clone()), vec![]).is_err());
+
+        let last = check_query_trace(41, Some(next), vec![
+            (KvApp, 4, synthetic_query_response(120, vec![synthetic_layout_detail(2, 42)])),
+        ]).unwrap();
+        assert!(last.items.is_empty() && last.next.is_none(), "do not resurrect an exhausted cursor");
+    }
+
+    #[test]
+    fn community_no_credible_next_or_transport_failure_does_not_forge_pages() {
+        use QueryMode::*;
+        let done = check_query_trace(41, None, vec![
+            (KvApp, 1, synthetic_query_response(20, vec![synthetic_layout_detail(1, 42)])),
+            (KvAppId, 1, synthetic_query_response(80, vec![])),
+        ]).unwrap();
+        assert!(done.items.is_empty() && done.next.is_none());
+
+        let primary = check_query_trace(41, None, vec![
+            (KvApp, 1, synthetic_query_response(80, vec![synthetic_layout_detail(2, 41)])),
+        ]).unwrap();
+        assert_eq!((primary.items[0].id, primary.next.unwrap().mode), (2, KvApp));
+
+        let failed = check_query_trace(41, None, vec![
+            (KvApp, 1, synthetic_query_response(70, vec![synthetic_layout_detail(1, 42)])),
+            (KvAppId, 1, synthetic_query_response(0, vec![])),
+            (KvApp, 2, Err("synthetic transport error".into())),
+        ]).unwrap_err();
+        assert_eq!(failed, "synthetic transport error");
     }
 
     #[test]
