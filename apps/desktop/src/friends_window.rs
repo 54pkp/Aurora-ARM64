@@ -14,8 +14,42 @@ pub struct FriendsWindow {
     pub open: bool,
     pub chat: Option<ChatTarget>,
     pub group_ui: GroupUiState,
+    notice_direct: Option<crate::app::VisibleChatReceipt>,
+    notice_viewport: Option<egui::ViewportId>,
+    notice_visit: u64,
     input: crate::builtin::community::ChatInputs<model::SteamId>,
     pending: Vec<Action>,
+}
+
+impl FriendsWindow {
+    pub(crate) fn retire_notice(&mut self) {
+        self.notice_direct = None;
+        self.notice_viewport = None;
+        self.group_ui.retire_notice();
+    }
+
+    pub(crate) fn notice_visible(&mut self, state: &client::State, ctx: &egui::Context,
+        requested: crate::app::VisibleChatTarget, clear: bool) -> bool {
+        let Some(viewport) = self.notice_viewport else { return false; };
+        // Embedded eframe fallback still needs its actual painted layer in
+        // the root viewport; a standalone proof may not cross the mode switch.
+        let expected = egui::ViewportId::from_hash_of("friends-window");
+        let same_view = viewport == expected
+            || (ctx.embed_viewports() && viewport == egui::ViewportId::ROOT);
+        let clear = clear && self.open && same_view;
+        match self.chat {
+            Some(ChatTarget::Group(group)) => self.group_ui.notice_visible(state, ctx, group,
+                requested, viewport, self.notice_visit, clear),
+            Some(ChatTarget::Friend(peer)) => {
+                let actual = crate::app::VisibleChatTarget::Friend(peer);
+                let valid = clear && self.group_ui.modal.is_none() && self.notice_direct.is_some_and(|r|
+                    r.current(state, actual, ctx, viewport, self.notice_visit));
+                if !valid { self.retire_notice(); }
+                valid && actual == requested
+            }
+            None => { self.retire_notice(); false }
+        }
+    }
 }
 
 struct AppPtr(*mut SteamApp);
@@ -67,6 +101,7 @@ pub(crate) const fn should_wake_root(
 pub fn show(app: &mut SteamApp, ctx: &egui::Context, actions: &mut Vec<Action>) {
     actions.append(&mut app.friends_window.pending);
     if !app.friends_window.open {
+        app.friends_window.retire_notice();
         return;
     }
     let width = viewport_width(app.friends_window.chat, app.friends_window.group_ui.show_members);
@@ -97,6 +132,7 @@ pub fn show(app: &mut SteamApp, ctx: &egui::Context, actions: &mut Vec<Action>) 
             // or the OS may have minimized the window.
             let logged_in = app.state.phase == client::state::Phase::LoggedIn;
             if !should_render_viewport(app.friends_window.open, logged_in, minimized) {
+                app.friends_window.retire_notice();
                 app.friends_window.pending = local_actions;
                 if should_wake_root(was_open, app.friends_window.open, !app.friends_window.pending.is_empty()) {
                     ctx.request_repaint_of(egui::ViewportId::ROOT);
@@ -148,12 +184,20 @@ pub fn show(app: &mut SteamApp, ctx: &egui::Context, actions: &mut Vec<Action>) 
                 minimized,
             ) {
                 viewport_ui(app, ui, actions);
+            } else {
+                app.friends_window.retire_notice();
             }
         });
     }
 }
 
 fn viewport_ui(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
+    app.friends_window.retire_notice();
+    app.friends_window.notice_visit = ui.ctx().cumulative_frame_nr();
+    let viewport = ui.ctx().viewport_id();
+    app.friends_window.notice_viewport = Some(viewport);
+    let notice_modal_was_open = app.friends_window.group_ui.modal.is_some()
+        || app.friend_dialog.as_ref().is_some_and(|(vp, _)| *vp == viewport);
     if ui.input(|i| i.viewport().close_requested()) {
         app.friends_window.open = false;
     }
@@ -191,6 +235,12 @@ fn viewport_ui(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
     crate::shell::friend_dialogs(app, &ctx);
     group_chat::modals(&ctx, &t, &app.state, &app.client, &mut app.friends_window.group_ui);
     crate::builtin::chat_render::show_lightbox(&ctx, &t);
+    app.friends_window.group_ui.finish_notice_paint(&ctx);
+    if !app.friends_window.open || notice_modal_was_open || app.friends_window.group_ui.modal.is_some()
+        || app.friend_dialog.as_ref().is_some_and(|(vp, _)| *vp == viewport)
+        || app.friends_window.notice_direct.is_some_and(|r| !r.uncovered(&ctx)) {
+        app.friends_window.retire_notice();
+    }
 }
 
 fn list(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
@@ -287,7 +337,10 @@ fn chat(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>, id: SteamId)
     });
     ui.separator();
     let h = clamp_finite_extent(ui.available_height(), 0.0, MAX_LAYOUT_EXTENT);
-    actions.extend(crate::builtin::community::chat_body(ui, &t, &app.state, &app.client, id, app.friends_window.input.select(app.state.steam_id, id), h, false));
+    let (action, proof) = crate::builtin::community::chat_body_visible(ui, &t, &app.state, &app.client,
+        id, app.friends_window.input.select(app.state.steam_id, id), h, false);
+    if app.friends_window.chat == Some(ChatTarget::Friend(id)) { app.friends_window.notice_direct = proof; }
+    actions.extend(action);
 }
 
 fn group_panel(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>, group_id: GroupChatId) {
@@ -319,10 +372,71 @@ fn group_panel(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>, group
     ui.separator();
     let h = clamp_finite_extent(ui.available_height(), 0.0, MAX_LAYOUT_EXTENT);
     group_chat::group_view(ui, &t, &app.state, &app.client, group_id, &mut app.friends_window.group_ui, actions, false, h);
+    if app.friends_window.chat != Some(ChatTarget::Group(group_id)) {
+        app.friends_window.group_ui.retire_notice();
+    }
 }
 
 #[cfg(test)]
 mod friends_window_hygiene_tests {
+    #[test]
+    fn w52_friends_notice_minimize_close_and_same_target_reopen_need_fresh_paint() {
+        use super::*;
+        use crate::app::VisibleChatTarget as Target;
+        struct NoSend;
+        impl crate::builtin::community::Sender for NoSend {
+            fn send(&self, _: client::Command) { panic!("unexpected command in empty synthetic transcript"); }
+        }
+        let owner = 76561197960265729;
+        let peer = owner + 1;
+        let mut state = client::State::default();
+        state.apply(&client::Event::LoggedIn { steam_id: owner, account: "synthetic".into() });
+        state.launch_epoch = 2;
+        state.connection_attempt_floor = 3;
+        state.link = client::Link::Online;
+        state.friends.insert(peer, model::Relationship::Friend);
+        state.chats.insert(peer, Vec::new());
+
+        let viewport = egui::ViewportId::from_hash_of("friends-window");
+        let ctx = egui::Context::default();
+        let mut raw = egui::RawInput { viewport_id: viewport, focused: true,
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+            ..Default::default() };
+        raw.viewports.insert(viewport, egui::ViewportInfo { focused: Some(true), minimized: Some(false), ..Default::default() });
+        let mut fw = FriendsWindow { open: true, chat: Some(ChatTarget::Friend(peer)), ..Default::default() };
+        let theme = ui::Theme::default();
+        let mut text = String::new();
+        ctx.run_ui(raw.clone(), |ui| {
+            fw.notice_visit = ui.ctx().cumulative_frame_nr();
+            fw.notice_viewport = Some(ui.ctx().viewport_id());
+            let (action, receipt) = crate::builtin::community::chat_body_visible(
+                ui, &theme, &state, &NoSend, peer, &mut text, 400.0, false);
+            assert!(action.is_none());
+            fw.notice_direct = receipt;
+            assert!(fw.notice_visible(&state, ui.ctx(), Target::Friend(peer), true));
+            assert!(!fw.notice_visible(&state, ui.ctx(), Target::Friend(peer+1), true));
+            assert!(fw.notice_visible(&state, ui.ctx(), Target::Friend(peer), true));
+        }).textures_delta.clear();
+        raw.viewports.get_mut(&viewport).unwrap().minimized = Some(true);
+        ctx.run_ui(raw.clone(), |ui| {
+            assert!(!fw.notice_visible(&state, ui.ctx(), Target::Friend(peer), true));
+        }).textures_delta.clear();
+        raw.viewports.get_mut(&viewport).unwrap().minimized = Some(false);
+        ctx.run_ui(raw.clone(), |ui| {
+            assert!(!fw.notice_visible(&state, ui.ctx(), Target::Friend(peer), true));
+            fw.notice_visit = ui.ctx().cumulative_frame_nr();
+            fw.notice_viewport = Some(ui.ctx().viewport_id());
+            let (action, receipt) = crate::builtin::community::chat_body_visible(
+                ui, &theme, &state, &NoSend, peer, &mut text, 400.0, false);
+            assert!(action.is_none());
+            fw.notice_direct = receipt;
+            assert!(fw.notice_visible(&state, ui.ctx(), Target::Friend(peer), true));
+            fw.open = false;
+            assert!(!fw.notice_visible(&state, ui.ctx(), Target::Friend(peer), true));
+            fw.open = true;
+            assert!(!fw.notice_visible(&state, ui.ctx(), Target::Friend(peer), true));
+        }).textures_delta.clear();
+    }
     use super::*;
 
     #[test]

@@ -26106,6 +26106,8 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
         ui.painter().rect_filled(vp_fill, egui::CornerRadius::ZERO, transcript_bg);
     }
     let quick_was_open = bp.drafts.quick_chat_open();
+    let notice_uncovered_at_start = !bp.chat_keys && !bp.chat_emoticon_picker
+        && !bp.osk_open() && !quick_was_open;
     // Keep a quick-chat controller gesture within its current modal owner;
     // the header and composer are registered before the tray itself.
     if quick_was_open && bp.chat_emoticon_picker && !quick_chat::owns_focus(target, bp.focus.current) {
@@ -27247,6 +27249,8 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
             ui.ctx().request_repaint();
         }
     }
+    let notice_clear = notice_uncovered_at_start && chat_interactive && connected && !f.app.demo && !f.app.exiting
+        && !url_modal_open && pending_url.is_none();
     ui.ctx().data_mut(|d| d.insert_temp(pending_url_key, pending_url));
     // Where you are in a long conversation.
     if max > 0.0 {
@@ -27254,6 +27258,11 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
         let h = (track.height() * view_h / total).max(30.0 * s);
         let y = track.top() + (track.height() - h) * (pos / max).clamp(0.0, 1.0);
         p.rect_filled(Rect::from_min_size(pos2(track.left(), y), vec2(track.width(), h)), paint::radius(3.0 * s), Color32::from_white_alpha(70));
+    }
+    // Actual native transcript completed; shortcut/invalid/too-short paths
+    // returned earlier. Never publish the selected route or header alone.
+    if notice_clear {
+        bp.record_chat_notice(&f.app.state, ui, target, area.shrink(2.0));
     }
     f.view.height()
 }

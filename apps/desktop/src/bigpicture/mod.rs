@@ -1394,6 +1394,60 @@ fn w52_store_shelf_back_keeps_exact_origin_and_child_page() {
     assert!(BigPicture::is_store_route(&shelf) && BigPicture::is_store_online_only_route(&shelf));
 }
 
+#[test]
+fn w52_native_group_notice_requires_current_transcript_not_navigation_seed() {
+    use crate::app::VisibleChatTarget as Target;
+    let owner = 76561197960265729;
+    let mut state = client::State::default();
+    state.apply(&client::Event::LoggedIn { steam_id: owner, account: "synthetic".into() });
+    state.launch_epoch = 2;
+    state.connection_attempt_floor = 3;
+    state.link = client::Link::Online;
+    state.apply(&client::Event::ChatGroups(vec![model::ChatGroup {
+        id: 42, full_loaded: true, default_chat_id: 2, my_rank: 20,
+        my_role_ids: vec![1], role_actions: vec![model::ChatRoleActions {
+            role_id: 1, can_view_history: true, ..Default::default()
+        }],
+        rooms: vec![model::ChatRoomChannel { id: 2, ..Default::default() },
+            model::ChatRoomChannel { id: 3, ..Default::default() }], ..Default::default()
+    }]));
+    state.group_messages.insert((42, 2), Vec::new());
+
+    let ctx = egui::Context::default();
+    let mut raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))),
+        focused: true, ..Default::default() };
+    raw.viewports.insert(egui::ViewportId::ROOT, egui::ViewportInfo {
+        focused: Some(true), minimized: Some(false), ..Default::default()
+    });
+    let target = ChatTarget::Group(42, 2);
+    let mut bp = BigPicture::default();
+    bp.active = true;
+    bp.open(Page::Chat(target), 1.0);
+    // Navigation and renderer target alone are not a completed transcript.
+    bp.chat_for = Some(target);
+    assert!(!bp.chat_notice_visible(&state, &ctx, Target::Group(42, 2), true));
+    ctx.run_ui(raw.clone(), |ui| {
+        let (area, _) = ui.allocate_exact_size(vec2(400.0, 240.0), egui::Sense::hover());
+        ui.painter().rect_filled(area, 0.0, egui::Color32::DARK_GRAY);
+        bp.record_chat_notice(&state, ui, target, area);
+    }).textures_delta.clear();
+    assert!(bp.chat_notice_visible(&state, &ctx, Target::Group(42, 2), true));
+    assert!(!bp.chat_notice_visible(&state, &ctx, Target::Group(42, 3), true));
+    assert!(bp.chat_notice_visible(&state, &ctx, Target::Group(42, 2), true));
+    bp.chat_emoticon_picker = true;
+    assert!(!bp.chat_notice_visible(&state, &ctx, Target::Group(42, 2), true));
+    bp.chat_emoticon_picker = false;
+    assert!(!bp.chat_notice_visible(&state, &ctx, Target::Group(42, 2), true));
+    ctx.run_ui(raw, |ui| {
+        let (area, _) = ui.allocate_exact_size(vec2(400.0, 240.0), egui::Sense::hover());
+        ui.painter().rect_filled(area, 0.0, egui::Color32::DARK_GRAY);
+        bp.record_chat_notice(&state, ui, target, area);
+    }).textures_delta.clear();
+    assert!(bp.chat_notice_visible(&state, &ctx, Target::Group(42, 2), true));
+    bp.page_focus_epoch = bp.page_focus_epoch.wrapping_add(1);
+    assert!(!bp.chat_notice_visible(&state, &ctx, Target::Group(42, 2), true));
+}
+
 #[derive(Default)]
 pub struct BigPicture {
     editor_footer_ime: EditorFooterIme,
@@ -1634,6 +1688,7 @@ pub struct BigPicture {
     /// message, a pending up/down scroll, whether the keyboard is up, and
     /// whether the history is at its (top, bottom).
     chat_for: Option<ChatTarget>,
+    chat_notice_receipt: Option<crate::app::VisibleChatReceipt>,
     chat_follow: bool,
     chat_nudge: f32,
     chat_keys: bool,
@@ -2463,6 +2518,50 @@ impl BigPicture {
     /// No stale history/composer, group identity or covered page may claim it.
     pub(crate) fn direct_chat_open(&self, friend: SteamId) -> bool {
         self.chat_page_open(ChatTarget::Friend(friend))
+    }
+
+    pub(crate) fn retire_chat_notice(&mut self) {
+        self.chat_notice_receipt = None;
+    }
+
+    fn chat_notice_target(target: ChatTarget) -> crate::app::VisibleChatTarget {
+        match target {
+            ChatTarget::Friend(peer) => crate::app::VisibleChatTarget::Friend(peer),
+            ChatTarget::Group(group, room) => crate::app::VisibleChatTarget::Group(group, room),
+        }
+    }
+
+    fn chat_notice_clear(&self, target: ChatTarget, ctx: &egui::Context) -> bool {
+        self.chat_visible(target, ctx) && !self.in_game() && self.chat_for == Some(target)
+            && !self.osk_open() && !self.is_lock_screen_active()
+            && self.game_gear_menu.is_none() && self.library_filter_drawer.is_none()
+            && !self.cloud_conflict.is_open() && !self.guide_chord_sheet
+            && self.shortcut_picker.is_none() && !self.chat_emoticon_picker
+            && !self.drafts.quick_chat_open() && !self.drafts.emoticon_search.editing
+            && ctx.data(|d| d.get_temp::<Option<String>>(Id::unique(("bp-chat-pending-url", target))))
+                .flatten().is_none()
+    }
+
+    // Called only by the completed, actual native transcript painter.
+    fn record_chat_notice(&mut self, state: &client::State, ui: &Ui, target: ChatTarget, area: Rect) {
+        self.chat_notice_receipt = if ui.ctx().viewport_id() == egui::ViewportId::ROOT
+            && self.chat_notice_clear(target, ui.ctx()) {
+            crate::app::VisibleChatReceipt::painted(state, Self::chat_notice_target(target),
+                ui, area, self.page_focus_epoch)
+        } else { None };
+    }
+
+    pub(crate) fn chat_notice_visible(&mut self, state: &client::State, ctx: &egui::Context,
+        requested: crate::app::VisibleChatTarget, clear: bool) -> bool {
+        let Some(Page::Chat(target)) = self.stack.last().cloned() else {
+            self.retire_chat_notice();
+            return false;
+        };
+        let actual = Self::chat_notice_target(target);
+        let valid = clear && self.chat_notice_clear(target, ctx) && self.chat_notice_receipt.is_some_and(|receipt|
+            receipt.current(state, actual, ctx, egui::ViewportId::ROOT, self.page_focus_epoch));
+        if !valid { self.retire_chat_notice(); }
+        valid && actual == requested
     }
 
     fn chat_back_frame(ctx: &egui::Context) -> bool {
@@ -10046,6 +10145,8 @@ impl BigPicture {
     }
 
     fn frame(&mut self, app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
+        // Early return, hidden body or a discarded pass cannot retain proof.
+        self.retire_chat_notice();
         self.recording_fresh_a = false;
         self.bind_chat_account_with_notice(app.state.steam_id, actions);
         self.sync_controller_property_returns(controller_property_account(&app.state).filter(|_| !app.demo));
