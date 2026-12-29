@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -64,6 +65,18 @@ impl PendingAchievement {
 struct ActiveAchievement {
     achievement: Achievement,
     until: Instant,
+    // The game overlay has its own paint clock. A ROOT pass with the same
+    // visible flag cannot retire an already-submitted card there by itself.
+    paint_target: RefCell<Option<(egui::Context, egui::ViewportId)>>,
+}
+
+impl ActiveAchievement {
+    fn wake_last_painter(&self) {
+        let target = self.paint_target.borrow().clone();
+        if let Some((ctx, viewport)) = target {
+            ctx.request_repaint_of(viewport);
+        }
+    }
 }
 
 fn redact_achievement(achievement: &mut Achievement) {
@@ -269,6 +282,7 @@ fn paint_expanded_steam_achievement(
 
 impl Notifications {
     pub(super) fn start(&mut self, app_id: AppId) {
+        self.retire_active();
         *self = Self { quiet: self.quiet, private: self.private, last_since: self.last_since, ..Self::default() };
         if app_id == 0 {
             return;
@@ -281,8 +295,14 @@ impl Notifications {
         self.session = Some((app_id, self.last_since));
     }
 
+    fn retire_active(&mut self) {
+        if let Some(active) = self.active.take() {
+            active.wake_last_painter();
+        }
+    }
+
     fn clear_presentation(&mut self) {
-        self.active = None;
+        self.retire_active();
         self.queue.clear();
         self.waiting.clear();
     }
@@ -307,6 +327,7 @@ impl Notifications {
     }
 
     pub(super) fn set_private(&mut self, private: bool) {
+        let revoke_preview = private && !self.private;
         // Keep delivery, but never recover a preview that was admitted or
         // displayed in private mode. Dedupe uses the original identity.
         if self.private || private {
@@ -318,6 +339,11 @@ impl Notifications {
             }
         }
         self.private = private;
+        if revoke_preview && let Some(active) = self.active.as_ref() {
+            // The card stays visible, but its already-painted text and rarity
+            // must not linger until the next animation/expiry tick.
+            active.wake_last_painter();
+        }
     }
 
     pub(super) fn poll(&mut self, client: &client::Client, ctx: &egui::Context) {
@@ -346,7 +372,7 @@ impl Notifications {
 
     fn promote_waiting(&mut self, now: Instant) {
         if self.active.as_ref().is_some_and(|toast| now >= toast.until) {
-            self.active = None;
+            self.retire_active();
         }
         self.queue.retain(|toast| toast.is_fresh_at(now));
         self.waiting.retain(|toast| toast.is_fresh_at(now));
@@ -448,13 +474,14 @@ impl Notifications {
         if !visible {
             // Finish only the card that started displaying. The next card has
             // its own admission deadline and may still be fresh on re-entry.
-            self.active = None;
+            self.retire_active();
         }
         self.promote_waiting(now);
         if visible && self.active.is_none() {
             self.active = self.queue.pop_front().map(|toast| ActiveAchievement {
                 achievement: toast.achievement,
                 until: now + TOAST_DURATION,
+                paint_target: RefCell::default(),
             });
         }
         self.active.as_ref().map(|toast| toast.until)
@@ -525,6 +552,7 @@ impl Notifications {
         if remaining.is_zero() { return None; }
         let duration_ms = TOAST_DURATION.as_millis() as u32;
         let elapsed_ms = TOAST_DURATION.saturating_sub(remaining).as_millis() as u32;
+        let _ = active.paint_target.replace(Some((ctx.clone(), ctx.viewport_id())));
         if crate::bigpicture::steam_skin_switch::is_steam_skin_ctx(ctx) {
             let spec = crate::bigpicture::steam_skin_overlay::SteamToastSpec {
                 kind: self.steam_achievement_kind(achievement),
@@ -651,6 +679,78 @@ mod tests {
                 assert_eq!(achievement.center().y < hud.center().y, corner.y() == Align::Min);
             }
         }
+    }
+
+    #[test]
+    fn w52_reduced_motion_privacy_and_card_handoff_wake_the_game_painter() {
+        use egui::{FontDefinitions, FontFamily, Shape};
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+
+        let game_ctx = egui::Context::default();
+        let mut fonts = FontDefinitions::default();
+        let fallback = fonts.families[&FontFamily::Proportional].clone();
+        for family in ["semibold", "bold"] {
+            fonts.families.insert(FontFamily::Name(family.into()), fallback.clone());
+        }
+        game_ctx.set_fonts(fonts);
+        super::super::sync_overlay_active_skin_ctx(&game_ctx, true);
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let callback_wakes = Arc::clone(&wakes);
+        game_ctx.set_request_repaint_callback(move |info| {
+            if info.viewport_id == egui::ViewportId::ROOT && info.delay.is_zero() {
+                callback_wakes.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+
+        let name = "Synthetic visible unlock";
+        let mut n = Notifications::default();
+        n.start(7);
+        n.enqueue_stored(7, &[
+            Achievement { name: name.into(), global_percent: 2.0, ..Default::default() },
+            Achievement { name: "Synthetic next unlock".into(), ..Default::default() },
+        ]);
+        let now = Instant::now();
+        assert_eq!(n.advance(now, true), Some(now + TOAST_DURATION));
+        let screen = Rect::from_min_size(egui::pos2(23.0, 31.0), vec2(500.0, 260.0));
+        let placement = ToastPlacement::new(screen, Align2::LEFT_TOP, true);
+        let theme = Theme::aurora();
+        let draws_name = |n: &Notifications| {
+            let mut out = game_ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                assert!(n.show_at(ui.ctx(), &theme, placement, true).is_some());
+            });
+            out.textures_delta.clear();
+            out.shapes.iter().any(|shape| matches!(&shape.shape,
+                Shape::Text(t) if t.galley.job.text == name))
+        };
+        // Drain the initial forced egui passes; a stable reduced-motion card
+        // schedules only its later expiry in this separate painter context.
+        for _ in 0..4 {
+            assert!(draws_name(&n));
+        }
+        wakes.store(0, Ordering::Relaxed);
+        n.set_private(true);
+        assert!(n.visible(), "redaction does not remove the generic card");
+        assert_eq!(wakes.load(Ordering::Relaxed), 1);
+        n.set_private(true);
+        assert_eq!(wakes.load(Ordering::Relaxed), 1, "no recurring wake at the same policy");
+        n.set_private(false);
+        for _ in 0..4 {
+            assert!(!draws_name(&n), "the retired preview may not return");
+        }
+
+        wakes.store(0, Ordering::Relaxed);
+        let handoff = now + TOAST_DURATION;
+        assert_eq!(n.advance(handoff, true), Some(handoff + TOAST_DURATION));
+        assert_eq!(wakes.load(Ordering::Relaxed), 1, "one card replaced another without hiding");
+        assert!(n.active.as_ref().unwrap().paint_target.borrow().is_none());
+        assert!(n.active.as_ref().unwrap().achievement.global_percent.is_nan());
+        for _ in 0..4 {
+            assert!(!draws_name(&n));
+        }
+        wakes.store(0, Ordering::Relaxed);
+        n.start(8);
+        assert!(n.active.is_none() && n.queue.is_empty() && n.waiting.is_empty());
+        assert_eq!(wakes.load(Ordering::Relaxed), 1, "retire the old game's painted card");
     }
 
     #[test]
