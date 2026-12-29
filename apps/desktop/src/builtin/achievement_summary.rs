@@ -54,15 +54,16 @@ pub(crate) struct AchievementEntry {
 impl AchievementEntry {
     /// Convert a shared `model::Achievement` into a Game Mode view-model entry.
     pub(crate) fn from_model(id: impl Into<String>, ach: &model::Achievement) -> Self {
+        let disclosed = achievement_is_disclosed(ach);
         Self {
             id: id.into(),
-            name: if ach.hidden && !ach.unlocked {
-                i18n::t!("Hidden achievement").to_owned()
-            } else {
+            name: if disclosed {
                 ach.name.trim().to_owned()
+            } else {
+                i18n::t!("Hidden achievement").to_owned()
             },
             unlocked: ach.unlocked,
-            global_percent: model_global_percent(ach.global_percent),
+            global_percent: disclosed.then(|| model_global_percent(ach.global_percent)).flatten(),
         }
     }
 
@@ -142,6 +143,45 @@ pub(crate) fn sanitize_percent(pct: f32) -> Option<f32> {
 /// Explicitly observed zeros in other typed inputs remain valid.
 pub(crate) fn model_global_percent(raw: f32) -> Option<f32> {
     sanitize_percent(raw).filter(|pct| *pct > 0.0)
+}
+
+pub(crate) fn achievement_is_disclosed(row: &model::Achievement) -> bool {
+    !row.hidden || row.unlocked
+}
+
+pub(crate) fn achievement_unlock_date(row: &model::Achievement) -> Option<u64> {
+    (row.unlocked && row.unlock_time != 0).then_some(row.unlock_time)
+}
+
+/// Personal detail order, applied only to rows the viewer can see. Unknown
+/// public percentages are stable at the end of their group, not measured zeros.
+pub(crate) fn ordered_disclosed_achievements(
+    rows: &[model::Achievement],
+) -> Vec<&model::Achievement> {
+    let mut rows: Vec<_> = rows.iter().filter(|row| achievement_is_disclosed(row)).collect();
+    rows.sort_by(|a, b| {
+        b.unlocked.cmp(&a.unlocked)
+            .then_with(|| achievement_unlock_date(b).cmp(&achievement_unlock_date(a)))
+            .then_with(|| match (model_global_percent(a.global_percent), model_global_percent(b.global_percent)) {
+                (Some(a), Some(b)) => b.total_cmp(&a),
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (None, None) => Ordering::Equal,
+            })
+    });
+    rows
+}
+
+/// A locked secret cannot displace a public row at the preview limit.
+pub(crate) fn achievement_teaser(
+    rows: &[model::Achievement],
+) -> impl Iterator<Item = &model::Achievement> {
+    ordered_disclosed_achievements(rows).into_iter().take(12)
+}
+
+/// Keep a real tiny positive percentage distinct from the model's unknown zero.
+pub(crate) fn achievement_rarity_number(percent: f32) -> String {
+    if percent > 0.0 && percent < 0.05 { "<0.1".to_owned() } else { format!("{percent:.1}") }
 }
 
 /// Clamp a count to the known total, keeping the full game denominator.
@@ -360,6 +400,92 @@ mod tests {
 
         assert_eq!(live.sync_badge_for(i18n::Lang::English), "Achievement results");
         assert_eq!(cached.sync_badge_for(i18n::Lang::English), "Previously loaded achievement results.");
+    }
+
+    fn detail_fixture(name: &str, hidden: bool, unlocked: bool, time: u64, pct: f32) -> model::Achievement {
+        model::Achievement {
+            name: name.into(),
+            hidden,
+            unlocked,
+            unlock_time: time,
+            global_percent: pct,
+            ..Default::default()
+        }
+    }
+
+    fn teaser_names(rows: &[model::Achievement]) -> Vec<&str> {
+        achievement_teaser(rows).map(|row| row.name.as_str()).collect()
+    }
+
+    #[test]
+    fn w52_detail_achievement_teaser_never_spends_public_slots_on_locked_secrets() {
+        let mut rows: Vec<_> = (1..=13)
+            .map(|i| detail_fixture(&format!("public-{i:02}"), false, false, 0, i as f32))
+            .collect();
+        rows.insert(1, detail_fixture("secret-a", true, false, 9_999, 99.0));
+        rows.insert(9, detail_fixture("secret-b", true, false, 3, 0.01));
+        let expected: Vec<_> = (2..=13).rev().map(|i| format!("public-{i:02}")).collect();
+        assert!(teaser_names(&rows).into_iter().eq(expected.iter().map(String::as_str)));
+
+        rows[1].global_percent = 0.01;
+        rows[1].unlock_time = 3;
+        rows[9].global_percent = 99.0;
+        rows[9].unlock_time = 9_999;
+        assert!(teaser_names(&rows).into_iter().eq(expected.iter().map(String::as_str)));
+
+        rows[1].unlocked = true;
+        let names = teaser_names(&rows);
+        assert_eq!(names.len(), 12);
+        assert_eq!(names[0], "secret-a");
+        assert!(names[1..].iter().copied().eq(expected[..11].iter().map(String::as_str)));
+        assert!(!names.contains(&"secret-b"));
+    }
+
+    #[test]
+    fn w52_detail_achievement_public_order_has_real_dates_and_never_ranks_unknown_zero_as_known() {
+        let rows = [
+            detail_fixture("unknown-zero", false, false, 999, 0.0),
+            detail_fixture("rare-public", false, false, 0, 0.01),
+            detail_fixture("older-unlock", false, true, 1, 100.0),
+            detail_fixture("unknown-invalid", false, false, 0, f32::NAN),
+            detail_fixture("newer-unlock", true, true, 9, 1.0),
+            detail_fixture("common-public", false, false, 0, 55.0),
+        ];
+        assert_eq!(teaser_names(&rows), [
+            "newer-unlock", "older-unlock", "common-public", "rare-public",
+            "unknown-zero", "unknown-invalid",
+        ]);
+        assert_eq!(achievement_unlock_date(&rows[0]), None);
+        assert_eq!(achievement_unlock_date(&rows[4]), Some(9));
+        assert_eq!(model_global_percent(rows[0].global_percent), None);
+        assert_eq!(achievement_rarity_number(rows[1].global_percent), "<0.1");
+        assert_eq!(achievement_rarity_number(0.0), "0.0"); // Explicit typed zero only.
+    }
+
+    #[test]
+    fn w52_detail_achievement_masked_only_cache_still_has_full_count_and_localized_read_status() {
+        let mut rows = [
+            detail_fixture("secret-a", true, false, 9_999, 63.0),
+            detail_fixture("secret-b", true, false, 3, 0.01),
+        ];
+        assert!(teaser_names(&rows).is_empty());
+        let entries = rows.iter().enumerate().map(|(i, row)| AchievementEntry::from_model(i.to_string(), row))
+            .collect::<Vec<_>>();
+        assert!(entries.iter().all(|entry| entry.name == i18n::t!("Hidden achievement") && entry.global_percent.is_none()));
+        let cached = summarize_achievements(&entries, SyncFreshness::CachedOffline);
+        assert_eq!((cached.unlocked_count, cached.total_count), (0, 2));
+        assert!(cached.rarest_unlocked.is_none());
+        assert!(!cached.is_perfect_game);
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            assert_eq!(cached.sync_badge_for(lang), i18n::tr_for_language(lang, "Previously loaded achievement results."));
+            assert_ne!(cached.sync_badge_for(lang), SyncFreshness::LiveSynced.badge_for(lang));
+        }
+
+        rows[1].unlocked = true;
+        let unlocked = AchievementEntry::from_model("b", &rows[1]);
+        let cached = summarize_achievements(&[entries[0].clone(), unlocked], SyncFreshness::CachedOffline);
+        assert_eq!((cached.unlocked_count, cached.total_count), (1, 2));
+        assert_eq!(cached.rarest_unlocked.unwrap().name, "secret-b");
     }
 
     #[test]
