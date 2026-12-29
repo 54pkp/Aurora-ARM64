@@ -7499,17 +7499,86 @@ mod columns {
         view.map_or(frame_scale, compute)
     }
 
-    // Legacy Prefs can also resolve to Manual, but that is not evidence of
-    // an explicitly committed global mode. Keep the old calibration for it.
-    fn settings_uses_view_layout(
+    // Legacy Prefs can also resolve to Manual, but that is not proof of an
+    // explicitly committed global mode. Only the ordinary local Settings
+    // pages consume a matching, currently published ROOT scale. Remote Play
+    // and non-section routes are outside this change.
+    fn settings_manual_root(
         section: usize,
         explicit_saved: Option<crate::bigpicture::system::display_ergonomics::ViewScalePreference>,
         current_root: Option<f32>,
     ) -> bool {
         use crate::bigpicture::system::display_ergonomics::ViewScalePreference::Manual;
+        section <= STORE_SETTINGS && current_root.is_some_and(|s| s.is_finite() && s > 0.0)
+            && matches!(explicit_saved, Some(Manual(value)) if (0.85..=1.5).contains(&value)
+                && (value - 1.0).abs() > f32::EPSILON)
+    }
+
+    fn settings_uses_view_layout(
+        section: usize,
+        explicit_saved: Option<crate::bigpicture::system::display_ergonomics::ViewScalePreference>,
+        current_root: Option<f32>,
+    ) -> bool {
         matches!(section, DISPLAY | ACCESSIBILITY | INTERFACE)
-            || (matches!(section, SYSTEM | NOTIFICATIONS | FRIENDS_CHAT) && current_root.is_some()
-                && matches!(explicit_saved, Some(Manual(value)) if (value - 1.0).abs() > f32::EPSILON))
+            || settings_manual_root(section, explicit_saved, current_root)
+    }
+
+    // Reference eligibility is not a scale cap: it owns real category
+    // projections (Library's switches, Security's disclosure, controller
+    // inventory and independent subpages). Keep the prior eligibility on all
+    // categories, including the previously signed manual/draft sections.
+    fn settings_reference_scale_eligible(section: usize, user_view: f32, committed_manual: bool) -> bool {
+        let prior_view_layout = matches!(section, DISPLAY | ACCESSIBILITY | INTERFACE)
+            || (committed_manual && matches!(section, SYSTEM | NOTIFICATIONS | FRIENDS_CHAT));
+        !prior_view_layout || (user_view - 1.0).abs() <= f32::EPSILON
+    }
+
+    fn settings_body_policy(
+        stock_shell: bool, manual_root: bool, reference: Option<gap1a::Reference>, body_control_scale: f32,
+    ) -> (bool, bool, Option<gap1a::Reference>) {
+        let calibrated = stock_shell || (manual_root && reference.is_some());
+        let primary_columns = stock_shell || manual_root;
+        let body_reference = reference.map(|r| if calibrated {
+            gap1a::Reference { unit: super::settings_paint::calibrated_gap_unit(body_control_scale) }
+        } else { r });
+        (calibrated, primary_columns, body_reference)
+    }
+
+    #[test]
+    fn w52_manual_root_preserves_reference_business_eligibility_and_body_ruler() {
+        use crate::bigpicture::system::display_ergonomics::ViewScalePreference as View;
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
+        let view = Rect::from_min_max(pos2(0.0, 83.0), pos2(1920.0, 994.0));
+        for user in [1.25, 1.5] {
+            let s = 1.38 * user;
+            for section in [LIBRARY, SECURITY, CONTROLLER, INTERNET, STORAGE, DOWNLOADS] {
+                let manual = settings_manual_root(section, Some(View::Manual(user)), Some(s));
+                assert!(manual && settings_reference_scale_eligible(section, user, manual));
+                let reference = gap1a::Reference::detect(screen, view, s, 1.0, true, || true);
+                assert!(reference.is_some());
+                let control = steam_settings_control_scale(s, true);
+                let (calibrated, primary, body) = settings_body_policy(false, manual, reference, control);
+                assert!(calibrated && primary);
+                assert_eq!(body.unwrap().unit, super::settings_paint::calibrated_gap_unit(control));
+            }
+            for section in [SYSTEM, NOTIFICATIONS, FRIENDS_CHAT, DISPLAY, INTERFACE, ACCESSIBILITY] {
+                assert!(!settings_reference_scale_eligible(section, user, true));
+            }
+            // Text/contrast or invalid viewport cannot manufacture a reference.
+            let (calibrated, primary, body) = settings_body_policy(false, true, None, s);
+            assert!(!calibrated && primary && body.is_none());
+        }
+        for invalid in [None, Some(0.0), Some(f32::NAN), Some(f32::INFINITY)] {
+            assert!(!settings_manual_root(LIBRARY, Some(View::Manual(1.25)), invalid));
+        }
+        for saved in [None, Some(View::Manual(1.0)), Some(View::Auto { restore: 1.5 }), Some(View::Manual(f32::NAN))] {
+            assert!(!settings_manual_root(LIBRARY, saved, Some(1.7)));
+            assert!(settings_reference_scale_eligible(LIBRARY, 1.0, false));
+        }
+        // A view draft still follows the original scale-section rule rather
+        // than inventing a new ordinary-page preview/committed cap policy.
+        assert!(settings_reference_scale_eligible(DISPLAY, 1.0, true));
+        assert!(!settings_reference_scale_eligible(DISPLAY, 1.25, false));
     }
 
     #[test]
@@ -7525,12 +7594,12 @@ mod columns {
                 settings_uses_view_layout(SYSTEM, manual, root).then_some(user), compute);
             let display = settings_layout_from_view(1.0,
                 settings_uses_view_layout(DISPLAY, manual, root).then_some(user), compute);
-            assert!(!settings_uses_view_layout(INTERNET, manual, root));
+            assert!(settings_uses_view_layout(INTERNET, manual, root));
             assert_eq!(system, display);
             let a = steam_settings_paint_layout(view, system, true, None);
             let b = steam_settings_paint_layout(view, display, true, None);
             assert_eq!(a.rail, b.rail);
-            for section in [NOTIFICATIONS,FRIENDS_CHAT] {
+            for section in 0..=STORE_SETTINGS {
                 let actual = settings_layout_from_view(1.0,
                     settings_uses_view_layout(section,manual,root).then_some(user),compute);
                 assert_eq!(actual,system);
@@ -7573,7 +7642,179 @@ mod columns {
         for section in [SYSTEM,NOTIFICATIONS,FRIENDS_CHAT] {
             assert!(!settings_uses_view_layout(section,Some(View::Manual(1.5)),None));
         }
-        assert!(!settings_uses_view_layout(LIBRARY,Some(View::Manual(1.5)),Some(2.07)));
+        assert!(settings_uses_view_layout(LIBRARY,Some(View::Manual(1.5)),Some(2.07)));
+        for section in [REMOTE_READOUT, VOICE_READOUT, usize::MAX] {
+            assert!(!settings_uses_view_layout(section, Some(View::Manual(1.5)), Some(2.07)));
+        }
+    }
+
+    #[test]
+    fn w52_manual_root_library_and_security_rows_stay_actionable() {
+        // Same isolated preview-child contract as the existing slim Settings
+        // renderer tests. Never construct a production account or PIN store.
+        const CHILD: &str = "AURORA_SETTINGS_MANUAL_ROOT_FIXTURE";
+        const DONE: &str = "manual-root-settings-fixture-finished";
+        if std::env::var_os(CHILD).is_none() {
+            let thread = std::thread::current();
+            let exact = thread.name().expect("named Rust test");
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", exact, "--nocapture", "--skip", "--demo", "--skip", "--no-local",
+                    "--skip", "--no-auto-login"])
+                .env(CHILD, "1").output().expect("launch offline Settings fixture");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && stdout.contains(DONE), "{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        let _profile = client::store::begin_demo_preview(std::env::args_os()).unwrap().expect("private preview profile");
+        store::disable_for_preview().unwrap();
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = crate::app::SteamApp::new(&cc, None);
+        assert!(app.demo);
+        app.prefs.bigpicture_instant_menus = true;
+        use crate::bigpicture::system::display_ergonomics::ViewScalePreference as View;
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
+        let view = Rect::from_min_max(pos2(0.0, 83.0), pos2(1920.0, 994.0));
+        let mut now = 1.0;
+        let disclosure = Id::unique("bp-w201-security-local-options");
+        for user in [1.25, 1.5] {
+            let s = 1.38 * user;
+            for section in [LIBRARY, SECURITY] {
+                let mut bp = BigPicture::default();
+                bp.open_settings_at(section, now);
+                apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
+                bp.sync_skin_with_ctx(&ctx);
+                ctx.data_mut(|d| d.remove::<bool>(disclosure));
+                let committed = Some(View::Manual(user));
+                let manual = settings_manual_root(section, committed, Some(s));
+                let reference = gap1a::Reference::detect(screen, view, s, 1.0,
+                    settings_reference_scale_eligible(section, user, manual), || true);
+                let (calibrated, primary, body_reference) = settings_body_policy(
+                    false, manual, reference, steam_settings_control_scale(s, true));
+                assert!(calibrated && primary && body_reference.is_some());
+                let layout = steam_settings_paint_layout(view, s, true, None);
+                let area = Rect::from_min_max(pos2(layout.content_x - 12.0*s, layout.rows_top - 8.0*s),
+                    pos2(layout.content_x + layout.content_w + 12.0*s, view.bottom()));
+                let gap7 = section == LIBRARY && reference.is_some();
+                let gap19 = section == SECURITY && reference.is_some();
+                let badge_id = Id::unique(("bp-set-row", LIBRARY, "gap7-deck-badges"));
+                let copies_id = Id::unique(("bp-set-row", LIBRARY, "gap7-family-copies"));
+                let security_id = Id::unique(("bp-gap1a-readout", SECURITY, 0usize, "PIN"));
+                let local_id = Id::unique(("bp-set-row", SECURITY, "sec-pin-login"));
+                let first = if gap7 { badge_id } else { security_id };
+                let second = if gap7 { copies_id } else { security_id };
+                let initial_badge = app.prefs.bp_library_deck_badges;
+                let initial_copies = app.prefs.bp_library_copy_counts;
+                let initial_rev = bp.library_cache_rev;
+                for (focus, confirm) in [(first,false),(first,false),(first,true),(second,false),(second,true),(second,false)] {
+                    bp.focus.current = Some(focus);
+                    now += 1.0/60.0;
+                    let mut confirm = confirm;
+                    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true,
+                        time: Some(now), ..Default::default() }, |ui| {
+                        let mut actions = Vec::new();
+                        let mut f = Frame { app: &mut app, actions: &mut actions, t: ui::Theme::default(), s,
+                            view, pad: 24.0, now, x: false, y: false, lt: false, rt: false,
+                            lb: false, rb: false, start: false, stick_scroll: 0.0 };
+                        let pressed = std::mem::take(&mut confirm);
+                        bp.focus.begin(ui, None, pressed);
+                        let security_more_open = ui.ctx().data(|d| d.get_temp::<bool>(disclosure).unwrap_or(false));
+                        let mut rows = if gap7 {
+                            vec![action_row("library-activate", "", "Product", act(|_, _, _| {}))]
+                        } else {
+                            vec![Row::Info { label: "PIN".into(), value: "fixture policy".into() },
+                                toggle("sec-pin-wake", "Wake", "note", true, act(|_,_,_| {})),
+                                toggle("sec-pin-desktop", "Desktop", "note", false, act(|_,_,_| {})),
+                                toggle("sec-pin-login", "Local", "note", true, act(|_,_,_| {}))]
+                        };
+                        let grouped = gap19 && security::project(&mut rows, security_more_open, w201_security_role);
+                        if gap19 { assert!(grouped); }
+                        let rows = SettingsPageLayout::adapt_category_rows(&mut bp, &mut f, ui, rows, gap7, false, reference);
+                        let pass = SettingsRowPass { area, rows_top: layout.rows_top, x: layout.content_x,
+                            width: layout.content_w, header_scrolls: false, reduced_motion: true,
+                            steam_skin: true, steam_launcher: true, launcher_page_scale: calibrated.then_some(s),
+                            reference: body_reference, gap_style: body_reference, gap_group: None,
+                            gap2: false, gap2_system: false, gap7_screen: gap7, gap8_downloads: false,
+                            gap1b_cards: false, gap19_security: gap19, download_unit: None,
+                            controller_inventory: false, visible_controller_cards: 0, gap18_inventory: false,
+                            gap18_advanced: false, security_grouped: grouped, security_more_open,
+                            security_more_id: disclosure, skin_overlay: false, dir: None };
+                        let body_input = dropdowns::W21BodyInput { native: true, active: ui.is_enabled()
+                            && matches!(bp.page(), Page::Settings) && crate::bigpicture::handoff::focused(ui.ctx()),
+                            scrolling: false, direction: None, clip: area.intersect(ui.clip_rect()),
+                            reveal: std::cell::Cell::new(None) };
+                        let rows = pass.render(&mut bp, ui, &mut f, rows, &body_input);
+                        let has = |id| rows.rendered_rows.iter().any(|(row, a, b)| *row == id && b > a);
+                        if gap7 { assert!(has(badge_id) && has(copies_id)); }
+                        else { assert!(has(security_id)); assert_eq!(has(local_id), security_more_open); }
+                        assert_eq!(rows.picked.is_some(), gap7 && pressed);
+                        assert!(rows.picked_step.is_none());
+                        if gap19 && pressed {
+                            assert_eq!(ui.ctx().data(|d| d.get_temp::<bool>(disclosure).unwrap_or(false)), !security_more_open);
+                        }
+                        SettingsPageLayout::dispatch_row_action(rows.picked, rows.picked_step, &mut bp, &mut f, ui.ctx().clone());
+                        assert!(actions.is_empty());
+                        bp.focus.end(&[], nav_id(section));
+                    });
+                    out.textures_delta.clear();
+                }
+                if gap7 {
+                    assert_ne!(app.prefs.bp_library_deck_badges, initial_badge);
+                    assert_ne!(app.prefs.bp_library_copy_counts, initial_copies);
+                    assert_eq!(bp.library_cache_rev, initial_rev.wrapping_add(1));
+                } else {
+                    assert!(!ctx.data(|d| d.get_temp::<bool>(disclosure).unwrap_or(false)));
+                    assert_eq!(app.prefs.bp_library_deck_badges, initial_badge);
+                    assert_eq!(app.prefs.bp_library_copy_counts, initial_copies);
+                }
+            }
+        }
+        println!("{DONE}");
+    }
+
+    #[test]
+    fn w52_manual_root_controller_advanced_and_help_keep_real_back_bookmarks() {
+        use crate::bigpicture::system::display_ergonomics::ViewScalePreference as View;
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
+        let view = Rect::from_min_max(pos2(0.0, 83.0), pos2(1920.0, 994.0));
+        for user in [1.25, 1.5] {
+            let s = 1.38 * user;
+            let manual = settings_manual_root(CONTROLLER, Some(View::Manual(user)), Some(s));
+            let reference = gap1a::Reference::detect(screen, view, s, 1.0,
+                settings_reference_scale_eligible(CONTROLLER, user, manual), || true);
+            assert!(reference.is_some());
+            let mut bp = BigPicture::default();
+            bp.open_settings_at(CONTROLLER, 0.0);
+            apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
+            bp.sync_skin_with_ctx(&ctx);
+            let inventory = || vec![Row::Info { label: "Connected".into(), value: "0".into() },
+                controller_refresh_row(), action_row(HUB_ENTRY, "", "Layout", act(|_,_,_| {})),
+                action_row(CONTROLLER_CALIBRATION_ENTRY, "", "Calibration", act(|_,_,_| {}))];
+            let root = gap18_inventory::project(inventory(), false);
+            assert!(root.iter().any(|row| matches!(row, Row::Button { key, .. } if key == gap18_inventory::ADVANCED)));
+            bp.scroller("rows").pos = 32.0;
+            bp.scroller("rows").target = 44.0;
+            gap18_inventory::enter(&mut bp);
+            apply_controller_calibration_transition(&mut bp);
+            assert!(bp.settings.gap18_advanced_parent.is_some());
+            assert!(gap18_inventory::project(inventory(), true).iter().any(|row|
+                matches!(row, Row::Button { key, .. } if key == HUB_ENTRY)));
+            assert!(consume_active_settings_back(&mut bp));
+            apply_controller_calibration_transition(&mut bp);
+            assert_eq!(bp.focus.current, Some(controller_calibration_row_id(gap18_inventory::ADVANCED)));
+            assert_eq!((bp.scroller("rows").pos,bp.scroller("rows").target),(32.0,44.0));
+            open_hub(&mut bp);
+            bp.scroller("rows").pos = 73.0;
+            bp.scroller("rows").target = 86.0;
+            assert!(matches!(gap2_hub_help_row(), Row::Button { key, .. } if key == GAP2_HUB_HELP));
+            enter_hub_pane(&mut bp, HubPane::Help);
+            assert_eq!(bp.settings.controller_hub.as_ref().unwrap().pane, HubPane::Help);
+            assert!(consume_active_settings_back(&mut bp));
+            apply_controller_calibration_transition(&mut bp);
+            assert_eq!(bp.focus.current, Some(controller_calibration_row_id(GAP2_HUB_HELP)));
+            assert_eq!((bp.scroller("rows").pos,bp.scroller("rows").target),(73.0,86.0));
+        }
     }
 
     #[test]
@@ -7614,6 +7855,7 @@ mod columns {
             let explicit_saved = saved_accessibility.ui_view_scale.and(saved_preference);
             let current_root = (steam_skin && steam_launcher).then(||
                 crate::bigpicture::steam_ui::chrome::root_launcher_geometry_scale(ctx)).flatten();
+            let committed_manual = settings_manual_root(section, explicit_saved, current_root);
             let use_view_layout = settings_uses_view_layout(section, explicit_saved, current_root);
             let draft = display::refresh_scale_preview(ctx, section, bp.page_focus_epoch,
                 steam_skin && scale_section && in_body && matches!(bp.page(), Page::Settings)
@@ -7632,14 +7874,15 @@ mod columns {
             // value is therefore never a shortcut to reusing frame geometry.
             let s = settings_layout_from_view(s, use_view_layout.then_some(user_view),
                 |view| bp.compute_scale(ctx, screen, view));
+            let manual_root = committed_manual && preview.is_none();
             let standard = steam_skin && steam_launcher && settings_reference_accessible(bp, ui)
                 && text_preview.is_none_or(|pct| pct == 100)
-                && (!use_view_layout || (user_view - 1.0).abs() <= f32::EPSILON);
+                && settings_reference_scale_eligible(section, user_view, committed_manual);
             let reference = gap1a::Reference::detect(
                 screen, f.view, s, ppp, standard && bp.is_steam_skin(), || true);
             // The native Steam launcher shell owns its scale even when an
             // optional page-body reference is not available on this frame.
-            let shell = standard.then(|| super::settings_paint::launcher_shell_metrics(
+            let shell = (standard && !manual_root).then(|| super::settings_paint::launcher_shell_metrics(
                 screen, f.view, s, ppp, user_view,
                 steam_settings_reference_scale(1.0))).flatten();
             let frame_scale = s;
@@ -7854,20 +8097,16 @@ mod columns {
                 mixed_section = true;
                 display::refresh_scale_preview(ctx, bp.settings.section, bp.page_focus_epoch, false);
                 super::settings_paint::publish_settings_text_preview(ctx, None);
-                if preview.is_some() || use_view_layout != settings_uses_view_layout(
-                    bp.settings.section, explicit_saved, current_root) { ctx.request_repaint(); }
+                // This frame's reference is still the originating section's
+                // witness; mixed-section input is fenced below. Always paint
+                // the new section in a fresh frame before accepting actions.
+                ctx.request_repaint();
             }
-            let calibrated_launcher = shell.is_some();
             let body_control_scale = steam_settings_control_scale(s, steam_skin && steam_launcher);
             let css_physical = body_control_scale * ppp;
             display::record_settings_page_scale(ctx, Some((s, (!mixed_section).then_some(css_physical))));
-            let body_reference = reference.map(|r| {
-                if calibrated_launcher {
-                    gap1a::Reference { unit: super::settings_paint::calibrated_gap_unit(body_control_scale) }
-                } else {
-                    r
-                }
-            });
+            let (calibrated_body, primary_columns, body_reference) = settings_body_policy(
+                shell.is_some(), manual_root, reference, body_control_scale);
             let color_readout = steam_skin && super::readout::display_color_open(bp);
             let gap_group = gap1a::Group::for_section(bp.settings.section).filter(|_| semantic_rows);
             let gap7_screen = reference.is_some() && bp.settings.section == LIBRARY;
@@ -7881,7 +8120,7 @@ mod columns {
             let gap_style = body_reference.filter(|_| gap_group.is_some() || gap7_screen || gap8_downloads || gap19_security || gap1b_cards);
             // Calibrated 1.42× launcher keeps all 21+ categories aligned on the single
             // 2.8vw column (`x=438..1866` @ 1080p) instead of legacy 1.90× `x=510` offsets.
-            let (x, width) = if calibrated_launcher {
+            let (x, width) = if primary_columns {
                 (x, width)
             } else {
                 gap_style.zip(steam_layout).map_or((x, width),
@@ -7923,7 +8162,7 @@ mod columns {
                     APPEARANCE => t!("Customization"),
                     i => list.get(i).map(|(_, l)| *l).unwrap_or(""),
                 };
-                if let Some(style) = gap_style.filter(|_| !calibrated_launcher) {
+                if let Some(style) = gap_style.filter(|_| !primary_columns) {
                     let pane = Rect::from_min_max(pos2(x, body_view.top()), pos2(x + width, body_view.bottom()));
                     let pos = bp.scroller("rows").pos;
                     style.heading(&p, pane, active_title, bp.settings.section, pos)
@@ -7951,7 +8190,7 @@ mod columns {
             } else {
                 Rect::from_min_max(
                     pos2(x - 12.0 * s, if header_scrolls { body_view.top() } else { rows_top - 8.0 * s }),
-                    pos2(x + width + 12.0 * s, if calibrated_launcher { body_view.bottom() } else { body_view.bottom() - 6.0 * s }),
+                    pos2(x + width + 12.0 * s, if calibrated_body { body_view.bottom() } else { body_view.bottom() - 6.0 * s }),
                 )
             };
             let gap2 = gap2_system || (steam_skin && steam_launcher && bp.settings.section == CONTROLLER
@@ -8218,7 +8457,7 @@ mod columns {
             let RenderedSettingsRows { height, first_row, mut reveal, rendered_rows, picked, picked_step } =
                 SettingsRowPass {
                     area, rows_top, x, width, header_scrolls, reduced_motion,
-                    steam_skin, steam_launcher, launcher_page_scale: shell.map(|m| m.page_scale),
+                    steam_skin, steam_launcher, launcher_page_scale: calibrated_body.then_some(s),
                     reference: body_reference, gap_style, gap_group, gap2, gap2_system, gap7_screen, gap8_downloads, gap1b_cards,
                     gap19_security, download_unit, controller_inventory, visible_controller_cards, gap18_inventory,
                     gap18_advanced, security_grouped, security_more_open, security_more_id, skin_overlay,
