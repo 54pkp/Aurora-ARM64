@@ -17,7 +17,9 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle, ThreadId};
 use std::time::{Duration, Instant};
 
-const FRAME_BYTES: usize = FRAME * 2;
+const FRAME_BYTES: usize = FRAME * size_of::<i16>(); // capture: mono
+const PLAYBACK_BYTES: usize = FRAME * 2 * size_of::<i16>(); // output: interleaved FL,FR
+static SILENT_PLAYBACK: [u8; PLAYBACK_BYTES] = [0; PLAYBACK_BYTES];
 const PERIOD: Duration = Duration::from_millis(20);
 // More than twelve normal PCM periods of discontinuity is not a short
 // read/write any more. Do not replay an incomplete old frame into a live
@@ -62,8 +64,11 @@ enum LinkState {
     Failed,
 }
 
+// Some graph versions omit serial/port metadata. Even then, the number of
+// active wires is meaningful; never infer two physical ports from stereo PCM.
+type Wire = (Option<u64>, Option<u64>, Option<u64>);
 #[derive(Debug)]
-struct GraphLink { from: u64, to: u64, state: LinkState }
+struct GraphLink { from: u64, to: u64, state: LinkState, wire: Wire }
 
 #[derive(Debug)]
 struct GraphStream { node: u64, serial: u64, client: u64, direction: Direction }
@@ -146,7 +151,9 @@ impl Graph {
                             Some("error") => LinkState::Failed,
                             _ => LinkState::Pending,
                         };
-                        graph.links.push(GraphLink { from, to, state });
+                        let wire = (number(&info["output-port-id"]), number(&info["input-port-id"]),
+                            number(&info["props"]["object.serial"]));
+                        graph.links.push(GraphLink { from, to, state, wire });
                     }
                 }
                 Some("PipeWire:Interface:Node") => {
@@ -225,6 +232,9 @@ impl Graph {
                 _ => {}
             }
         }
+        // A pw-dump is not ordered. Comparing port pairs (not just the set of
+        // source and sink IDs) catches a crossed FL/FR route on the same nodes.
+        graph.links.sort_unstable_by_key(|l| (l.from, l.to, l.wire));
         Ok(graph)
     }
 
@@ -428,8 +438,14 @@ fn client(direction: Direction, serial: u64) -> Command {
         })
         .arg(format!("--target={serial}"))
         .arg(format!("--rate={SAMPLE_RATE}"))
+        // The raw pipe has a fixed native layout; rate/channel conversion for
+        // the actual sink belongs to PipeWire, never to the Opus frame clock.
+        .args(match direction {
+            Direction::Input => ["--channels=1", "--channel-map=mono"],
+            Direction::Output => ["--channels=2", "--channel-map=FL,FR"],
+        })
         .args([
-            "--channels=1", "--channel-map=mono", "--format=s16",
+            "--format=s16",
             "--latency=20ms", "--media-role=Communication",
             "--properties={ node.dont-reconnect = true node.dont-fallback = true }",
             "--raw",
@@ -470,6 +486,9 @@ struct Signal {
     // A receive-policy cut may invalidate a frame after Pull has returned.
     // This is local per pipe; a retired handle cannot touch a replacement.
     playback_epoch: AtomicU64,
+    // Only graph probes touch this witness; no graph lock or allocation on
+    // the PCM path. A new pipe starts without its predecessor's port layout.
+    output_wiring: Mutex<Option<Vec<Wire>>>,
     // Complete pipe transfer may be startup silence or pre-proof input.
     // Only a frame started and completed after route proof qualifies ready.
     io_pulse: AtomicU64,
@@ -524,6 +543,25 @@ impl Signal {
             // Never wrap into an older permitted PCM epoch.
             self.retire();
         }
+    }
+
+    // Call only after stream_linked has proved that ALL directional links are
+    // active and belong to this live endpoint. One port disappearing or two
+    // ports swapping can otherwise leave the stream/node serials untouched.
+    fn check_output_wiring(&self, graph: &Graph, stream: u64, sink: u64) -> Result<(), String> {
+        let wires = graph.links.iter().filter(|l| l.from == stream && l.to == sink).map(|l| l.wire);
+        let mut expected = self.output_wiring.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(prior) = expected.as_ref() {
+            if !prior.iter().copied().eq(wires) {
+                drop(expected);
+                let reason = "PipeWire playback port wiring changed; reopen explicitly";
+                self.fail(reason.into());
+                return Err(reason.into());
+            }
+        } else {
+            *expected = Some(wires.collect());
+        }
+        Ok(())
     }
 
     fn arm_pcm_watch(&self, at: PcmTime) {
@@ -728,19 +766,23 @@ fn capture(mut pipe: impl Read, mut on_frame: OnFrame, signal: &Signal) -> io::R
     Ok(())
 }
 
-fn encode(samples: &[f32; FRAME], bytes: &mut [u8; FRAME_BYTES]) {
-    for (sample, pair) in samples.iter().copied().zip(bytes.chunks_exact_mut(2)) {
+// Pull is one 20 ms MONO session mix (including the generation, roster and
+// gain gates), not interleaved input. Centre it after mixing: asking for
+// twice as many samples or pulling each side separately would advance speech.
+fn encode_playback(samples: &[f32; FRAME], bytes: &mut [u8; PLAYBACK_BYTES]) {
+    for (sample, stereo) in samples.iter().copied().zip(bytes.chunks_exact_mut(4)) {
         let value = if sample.is_finite() { (sample * 32768.0).round() as i16 } else { 0 };
-        pair.copy_from_slice(&value.to_ne_bytes());
+        let sample = value.to_ne_bytes();
+        stereo[..2].copy_from_slice(&sample);
+        stereo[2..].copy_from_slice(&sample);
     }
 }
 
 // Do not use Write::write_all: its internal short-write and Interrupted loops
 // cannot see retirement or a stale PCM suffix. Every attempted syscall gets its
 // own same-stream permit, released immediately on return.
-fn write_playback_frame_epoch(pipe: &mut impl Write, bytes: &[u8; FRAME_BYTES],
+fn write_playback_frame_epoch(pipe: &mut impl Write, bytes: &[u8; PLAYBACK_BYTES],
     signal: &Signal, epoch: u64, mut expired: impl FnMut() -> bool) -> io::Result<bool> {
-    let silence = [0; FRAME_BYTES];
     let mut written = 0;
     while written < bytes.len() {
         if signal.stopping() { return Ok(false); }
@@ -752,7 +794,7 @@ fn write_playback_frame_epoch(pipe: &mut impl Write, bytes: &[u8; FRAME_BYTES],
             // with zero bytes, never send an unadmitted old-frame suffix.
             // The single syscall admitted before a concurrent cut may finish.
             let fresh = signal.playback_epoch.load(Ordering::Acquire) == epoch;
-            let data = if fresh { bytes } else { &silence };
+            let data = if fresh { bytes } else { &SILENT_PLAYBACK };
             pipe.write(&data[written..])
         };
         if signal.stopping() {
@@ -776,18 +818,18 @@ fn write_playback_frame_epoch(pipe: &mut impl Write, bytes: &[u8; FRAME_BYTES],
 }
 
 #[cfg(test)]
-fn write_playback_frame_before(pipe: &mut impl Write, bytes: &[u8; FRAME_BYTES],
+fn write_playback_frame_before(pipe: &mut impl Write, bytes: &[u8; PLAYBACK_BYTES],
     signal: &Signal, expired: impl FnMut() -> bool) -> io::Result<bool> {
     write_playback_frame_epoch(pipe, bytes, signal, signal.playback_epoch.load(Ordering::Acquire), expired)
 }
 
 #[cfg(test)]
-fn write_playback_frame(pipe: &mut impl Write, bytes: &[u8; FRAME_BYTES], signal: &Signal) -> io::Result<bool> {
+fn write_playback_frame(pipe: &mut impl Write, bytes: &[u8; PLAYBACK_BYTES], signal: &Signal) -> io::Result<bool> {
     write_playback_frame_before(pipe, bytes, signal, || false)
 }
 
 fn playback_one_frame(pipe: &mut impl Write, pull: &mut Pull, signal: &Signal,
-    bytes: &mut [u8; FRAME_BYTES], frame: &mut [f32; FRAME],
+    bytes: &mut [u8; PLAYBACK_BYTES], frame: &mut [f32; FRAME],
     mut expired: impl FnMut() -> bool) -> io::Result<bool> {
     // A partial/empty callback outputs zero, never a previous frame tail.
     // Before proof the sink must still receive silence to establish its link,
@@ -806,7 +848,7 @@ fn playback_one_frame(pipe: &mut impl Write, pull: &mut Pull, signal: &Signal,
         }
     }
     if signal.stopping() { return Ok(false); }
-    encode(frame, bytes);
+    encode_playback(frame, bytes);
     if !write_playback_frame_epoch(pipe, bytes, signal, epoch, || began_verified && expired())?
         || signal.stopping()
     {
@@ -819,13 +861,35 @@ fn playback_one_frame(pipe: &mut impl Write, pull: &mut Pull, signal: &Signal,
     Ok(true)
 }
 
+// Scheduling every period from the actual wake lets even a small recurring
+// oversleep grow the queue indefinitely. Keep an independent clock per pipe,
+// but never repay a missed period with a burst of queue-consuming pulls.
+#[derive(Default)]
+struct PlayoutClock(Option<Instant>);
+
+impl PlayoutClock {
+    fn next_tick(&mut self, started: Instant) -> Instant {
+        let due = self.0.unwrap_or(started);
+        let next = if started.saturating_duration_since(due) >= PERIOD {
+            started + PERIOD
+        } else {
+            // Correct ordinary jitter without ever scheduling an almost
+            // immediate next pull (at most 1/8 of a period of correction).
+            (due + PERIOD).max(started + (PERIOD - PERIOD / 8))
+        };
+        self.0 = Some(next);
+        next
+    }
+}
+
 fn playback(mut pipe: impl Write, mut pull: Pull, signal: &Signal) -> io::Result<()> {
-    let mut bytes = [0; FRAME_BYTES];
+    let mut bytes = [0; PLAYBACK_BYTES];
     let mut frame = [0.0; FRAME];
     let mut continuity = PcmContinuity::default();
+    let mut cadence = PlayoutClock::default();
     while !signal.stopping() {
         let started = PcmTime::now();
-        let next = started.monotonic + PERIOD;
+        let next = cadence.next_tick(started.monotonic);
         let deadline = continuity.deadline(started.monotonic);
         let mut checked_at = started;
         let mut measured = false;
@@ -917,7 +981,8 @@ impl Stream for Running {
         // The ready notification proves a previous verified graph and one
         // media frame, not that a candidate is still bound at commit time.
         let proof = snapshot(cancelled).and_then(|graph| {
-            graph.check_output_link(&self.chosen, &route, self.follows_default, link)
+            graph.check_output_link(&self.chosen, &route, self.follows_default, link)?;
+            self.signal.check_output_wiring(&graph, link.stream.0, self.chosen.node)
         });
         output_cancelled(cancelled)?;
         self.require_live_route("PipeWire output stopped during selection")?;
@@ -1046,7 +1111,11 @@ fn supervise(
             // pending, rather than waiting for a blocked pump or a graph timeout.
             let probe = snapshot_until(&media_stopped).and_then(|graph| {
                 graph.check_route(&chosen, &route, follows_default)?;
-                graph.stream_linked(&chosen, pid)
+                let observed = graph.stream_linked(&chosen, pid)?;
+                if chosen.direction == Direction::Output && let Some((stream, _)) = observed {
+                    signal.check_output_wiring(&graph, stream, chosen.node)?;
+                }
+                Ok(observed)
             });
             if media_stopped() { break signal.failure(); }
             match observe_link(chosen.direction, linked_stream, probe) {
@@ -1313,7 +1382,7 @@ mod tests {
                 let mut input=Cursor::new([0x63;FRAME_BYTES]);
                 let mut output=Vec::new();
                 assert!(!capture_one_frame(&mut input,&mut captured,&signal,&mut bytes,&mut frame,||false).unwrap());
-                assert!(!playback_one_frame(&mut output,&mut pull,&signal,&mut bytes,&mut frame,||false).unwrap());
+                assert!(!playback_one_frame(&mut output,&mut pull,&signal,&mut [0;PLAYBACK_BYTES],&mut frame,||false).unwrap());
                 assert_eq!(input.position(),0);
                 assert!(output.is_empty());
                 entries[index]["info"]["state"]=Value::from("running");
@@ -1388,15 +1457,16 @@ mod tests {
             assert!(old.verify());
             let mut output=PausedPlayback{signal:&old,prefix,old:Vec::new()};
             let mut pull:Pull=Box::new(|pcm|pcm.fill(0.75));
-            assert!(!playback_one_frame(&mut output,&mut pull,&old,&mut bytes,&mut frame,||false).unwrap());
+            let mut playback_bytes=[0;PLAYBACK_BYTES];
+            assert!(!playback_one_frame(&mut output,&mut pull,&old,&mut playback_bytes,&mut frame,||false).unwrap());
             assert_eq!(output.old.len(),prefix);
             assert!(!old.verify());
             let fresh=Signal::default();
             assert!(fresh.verify());
             let mut output=Vec::new();
             let mut fresh_pull:Pull=Box::new(|pcm|pcm.fill(0.0));
-            assert!(playback_one_frame(&mut output,&mut fresh_pull,&fresh,&mut bytes,&mut frame,||false).unwrap());
-            assert_eq!(output.len(),FRAME_BYTES);
+            assert!(playback_one_frame(&mut output,&mut fresh_pull,&fresh,&mut playback_bytes,&mut frame,||false).unwrap());
+            assert_eq!(output.len(),PLAYBACK_BYTES);
             assert!(output.iter().all(|byte|*byte==0));
         }
     }
@@ -1460,7 +1530,7 @@ mod tests {
         graph.endpoints.push(b.clone());
         graph.clients.push((31, 9001));
         graph.streams.push(GraphStream { node: 32, serial: 700, client: 31, direction: Direction::Output });
-        graph.links.push(GraphLink { from: 32, to: a.node, state: LinkState::Active });
+        graph.links.push(GraphLink { from: 32, to: a.node, state: LinkState::Active, wire: (None, None, None) });
         let link = ActiveLink { pid: 9001, stream: (32, 700) };
         assert!(graph.check_output_link(&a, &a_route, true, link).is_ok());
 
@@ -1486,14 +1556,14 @@ mod tests {
     fn audio_pipewire_mode_arguments_are_directional_and_never_use_files() {
         let mic = client(Direction::Input, 22);
         let speaker = client(Direction::Output, 23);
-        for (cmd, mode, other, target) in [
-            (mic, "--record", "--playback", "--target=22"),
-            (speaker, "--playback", "--record", "--target=23"),
+        for (cmd, mode, other, target, channels, map) in [
+            (mic, "--record", "--playback", "--target=22", "--channels=1", "--channel-map=mono"),
+            (speaker, "--playback", "--record", "--target=23", "--channels=2", "--channel-map=FL,FR"),
         ] {
             let args: Vec<_> = cmd.get_args().map(|s| s.to_str().unwrap()).collect();
             assert_eq!(cmd.get_program(), "pw-cat");
             assert!(args.contains(&mode) && !args.contains(&other));
-            for arg in [target, "--rate=48000", "--channels=1", "--format=s16", "--latency=20ms"] {
+            for arg in [target, "--rate=48000", channels, "--format=s16", "--latency=20ms"] {
                 assert!(args.contains(&arg), "{arg}");
             }
             assert_eq!(args.last(), Some(&"-"));
@@ -1503,8 +1573,128 @@ mod tests {
             // Exact shared PCM contract in both directions: no file header,
             // alternate endpoint, format change, fallback or reconnect.
             assert_eq!(args.as_slice(), &[mode, target, "--rate=48000",
-                "--channels=1", "--channel-map=mono", "--format=s16",
+                channels, map, "--format=s16",
                 "--latency=20ms", "--media-role=Communication", properties, "--raw", "-"]);
+        }
+    }
+
+    #[test]
+    fn w52_playout_stereo_small_oversleeps_do_not_accumulate_or_burst_after_a_stall() {
+        let start = Instant::now();
+        let mut clock = PlayoutClock::default();
+        let mut due = clock.next_tick(start);
+        for index in 1..100 {
+            assert_eq!(due, start + PERIOD * index);
+            due = clock.next_tick(due + Duration::from_micros(750));
+        }
+        let near_miss = due + PERIOD - Duration::from_micros(1);
+        let bounded = clock.next_tick(near_miss);
+        assert!(bounded - near_miss >= PERIOD - PERIOD / 8);
+        let stalled = bounded + PERIOD * 4;
+        assert_eq!(clock.next_tick(stalled), stalled + PERIOD);
+        let mut replacement = PlayoutClock::default();
+        assert_eq!(replacement.next_tick(start), start + PERIOD);
+    }
+
+    #[test]
+    fn w52_playout_stereo_rewire_seals_old_pipe_even_on_same_nodes() {
+        use serde_json::json;
+        let make_link = |source: u64, target: u64, serial: u64| json!({
+            "type":"PipeWire:Interface:Link","info":{
+                "state":"active","output-node-id":32,"input-node-id":13,
+                "output-port-id":source,"input-port-id":target,"props":{"object.serial":serial}
+            }
+        });
+        let graph = |entries: Vec<Value>| {
+            Graph::parse(&serde_json::to_vec(&entries).unwrap()).unwrap()
+        };
+        let left = make_link(101, 201, 900);
+        let right = make_link(102, 202, 901);
+        let initial = graph(vec![left.clone(), right.clone()]);
+        for changed in [
+            graph(vec![left.clone()]), // partial renegotiation
+            graph(vec![make_link(101, 202, 900), make_link(102, 201, 901)]), // same ports, crossed pairs
+            graph(vec![left.clone(), make_link(102, 202, 999)]), // same ports, replacement wire
+        ] {
+            let old = Signal::default();
+            old.check_output_wiring(&initial, 32, 13).unwrap();
+            assert!(old.verify());
+            old.check_output_wiring(&graph(vec![right.clone(), left.clone()]), 32, 13).unwrap();
+            assert!(old.live());
+            assert!(old.check_output_wiring(&changed, 32, 13).is_err());
+            assert!(old.stopping() && old.admit_callback().is_none());
+            let replacement = Signal::default();
+            replacement.check_output_wiring(&changed, 32, 13).unwrap();
+            assert!(replacement.verify());
+            old.discard_playback_pcm();
+            assert!(replacement.live());
+        }
+    }
+
+    // Exercise the actual output transport with distinguishable synthetic
+    // channels. An odd byte ceiling bisects both samples and channel pairs.
+    #[test]
+    fn w52_playout_stereo_odd_writes_keep_both_lanes_and_never_rewind() {
+        struct FixedSink<'a> { from: &'a [u8], to: &'a mut [u8], used: usize, limit: usize }
+        impl Write for FixedSink<'_> {
+            fn write(&mut self, src: &[u8]) -> io::Result<usize> {
+                // Every submission borrows the remaining part of the same
+                // frame; no per-chunk staging, allocation, or repeated prefix.
+                assert_eq!(src.as_ptr(), self.from[self.used..].as_ptr());
+                let n = src.len().min(self.limit);
+                self.to[self.used..self.used + n].copy_from_slice(&src[..n]);
+                self.used += n;
+                Ok(n)
+            }
+            fn flush(&mut self) -> io::Result<()> { panic!("no PCM flush") }
+        }
+        let mut raw = [0; PLAYBACK_BYTES];
+        for (index, value) in [(0, 1234i16), (3, -2345), (FRAME * 2 - 1, 8191)] {
+            raw[index * 2..index * 2 + 2].copy_from_slice(&value.to_ne_bytes());
+        }
+        let signal = Signal::default();
+        assert!(signal.verify());
+        for limit in [1, 3, 5, 17, 257] {
+            let mut received = [0xaa; PLAYBACK_BYTES];
+            let mut sink = FixedSink { from: &raw, to: &mut received, used: 0, limit };
+            assert!(write_playback_frame(&mut sink, &raw, &signal).unwrap());
+            assert_eq!(sink.used, PLAYBACK_BYTES);
+            assert_eq!(received, raw);
+        }
+    }
+
+    #[test]
+    fn w52_playout_stereo_one_mono_pull_per_period_and_silent_underrun() {
+        let signal = Signal::default();
+        assert!(signal.verify());
+        let mut calls = 0;
+        let mut pull: Pull = Box::new(move |out| {
+            calls += 1;
+            assert_eq!(out.len(), FRAME);
+            assert!(out.iter().all(|&s| s == 0.0));
+            match calls {
+                1 => { out[0] = 0.5; out[FRAME - 1] = -0.25; }
+                2 => (), // no admitted samples: never replay the previous block
+                _ => panic!("more than one pull per period"),
+            }
+        });
+        let mut scratch = [0xcc; PLAYBACK_BYTES];
+        let mut mono = [1.0; FRAME];
+        let mut received = [0xff; PLAYBACK_BYTES];
+        for block in 0..2 {
+            let mut sink = Cursor::new(&mut received[..]);
+            assert!(playback_one_frame(&mut sink, &mut pull, &signal,
+                &mut scratch, &mut mono, || false).unwrap());
+            assert_eq!(sink.position(), PLAYBACK_BYTES as u64);
+            for (i, pair) in received.chunks_exact(4).enumerate() {
+                let expected: i16 = match (block, i) {
+                    (0, 0) => 16384,
+                    (0, last) if last == FRAME - 1 => -8192,
+                    _ => 0,
+                };
+                assert_eq!(pair[..2], expected.to_ne_bytes());
+                assert_eq!(pair[2..], expected.to_ne_bytes());
+            }
         }
     }
 
@@ -1568,7 +1758,7 @@ mod tests {
         let link = ActiveLink { pid: 9001, stream: (32, 700) };
         graph.clients.push((31, 9001));
         graph.streams.push(GraphStream { node: 32, serial: 700, client: 31, direction: Direction::Input });
-        graph.links.push(GraphLink { from: mic.node, to: 32, state: LinkState::Active });
+        graph.links.push(GraphLink { from: mic.node, to: 32, state: LinkState::Active, wire: (None, None, None) });
         assert!(graph.check_input_link(&mic, &pin, true, link).is_ok());
         graph.default_input = Some("mic.builtin".into());
         assert!(graph.check_input_link(&mic, &pin, true, link).is_err());
@@ -1705,7 +1895,7 @@ mod tests {
         let signal = Arc::new(Signal::default());
         signal.verified.store(true, Ordering::Release);
         let old = synthetic_output(signal.clone(), None);
-        let bytes = [0x33; FRAME_BYTES];
+        let bytes = [0x33; PLAYBACK_BYTES];
         let mut sink = BrokenAfterPrefix { signal: &signal, bytes: 0 };
         assert!(!write_playback_frame(&mut sink, &bytes, &signal).unwrap());
         assert!(!write_playback_frame(&mut sink, &bytes, &signal).unwrap());
@@ -1719,8 +1909,8 @@ mod tests {
         drop(old);
         assert!(new.route().is_some());
         let mut next = Vec::new();
-        assert!(write_playback_frame(&mut next, &[0; FRAME_BYTES], &replacement).unwrap());
-        assert_eq!(next.as_slice(), &[0; FRAME_BYTES]);
+        assert!(write_playback_frame(&mut next, &[0; PLAYBACK_BYTES], &replacement).unwrap());
+        assert_eq!(next.as_slice(), &[0; PLAYBACK_BYTES]);
         new.retire_output();
         finish_io(&replacement, Direction::Output, Err(io::Error::from(io::ErrorKind::BrokenPipe)));
         assert!(new.route().is_none());
@@ -1737,7 +1927,7 @@ mod tests {
 
         impl Write for ProvingSink<'_> {
             fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-                assert_eq!(bytes.len(), FRAME_BYTES);
+                assert_eq!(bytes.len(), PLAYBACK_BYTES);
                 // A third write is a test failure, not an endless silence loop.
                 assert!(self.frames < 2, "retired playback must not write again");
                 assert_eq!(
@@ -1778,9 +1968,9 @@ mod tests {
         }), &signal).unwrap();
 
         assert_eq!(sink.frames, 2);
-        assert_eq!(sink.bytes.len(), FRAME_BYTES * 2);
-        assert!(sink.bytes[..FRAME_BYTES].iter().all(|b| *b == 0));
-        assert!(sink.bytes[FRAME_BYTES..].chunks_exact(2).all(|b| b == 8192_i16.to_ne_bytes()));
+        assert_eq!(sink.bytes.len(), PLAYBACK_BYTES * 2);
+        assert!(sink.bytes[..PLAYBACK_BYTES].iter().all(|b| *b == 0));
+        assert!(sink.bytes[PLAYBACK_BYTES..].chunks_exact(2).all(|b| b == 8192_i16.to_ne_bytes()));
         assert_eq!(signal.io_pulse.load(Ordering::Relaxed), 2);
         assert_eq!(signal.pulse.load(Ordering::Relaxed), 1);
         assert!(signal.stopping());
@@ -1798,11 +1988,11 @@ mod tests {
             out.fill(0.25);
             from_pull.discard_pcm(); // no backend/device operation
         });
-        let mut bytes = [0; FRAME_BYTES];
+        let mut bytes = [0; PLAYBACK_BYTES];
         let mut frame = [0.0; FRAME];
         let mut first = Vec::new();
         assert!(playback_one_frame(&mut first, &mut pull, &signal, &mut bytes, &mut frame, || false).unwrap());
-        assert_eq!(first, vec![0; FRAME_BYTES]);
+        assert_eq!(first, vec![0; PLAYBACK_BYTES]);
 
         struct CutWriter { handle: OutputRetirement, data: Vec<u8>, writes: usize }
         impl Write for CutWriter {
@@ -1817,10 +2007,10 @@ mod tests {
         }
         let mut sink = CutWriter { handle: handle.clone(), data: Vec::new(), writes: 0 };
         let epoch = signal.playback_epoch.load(Ordering::Acquire);
-        encode(&[0.25; FRAME], &mut bytes);
+        encode_playback(&[0.25; FRAME], &mut bytes);
         assert!(write_playback_frame_epoch(&mut sink, &bytes, &signal, epoch, || false).unwrap());
         assert_eq!(&sink.data[..17], &bytes[..17]); // bytes admitted before the cut
-        assert_eq!(sink.data.len(), FRAME_BYTES); // alignment is preserved
+        assert_eq!(sink.data.len(), PLAYBACK_BYTES); // alignment is preserved
         assert!(sink.data[17..].iter().all(|&byte| byte == 0));
         assert!(handle.is_live(), "a policy cut does not fake a device disconnect");
 
@@ -1847,10 +2037,10 @@ mod tests {
         let old_signal=Arc::new(Signal::default());
         let old=synthetic_output(old_signal.clone(),None);
         let old_handle=old.output_retirement().unwrap();
-        let mut bytes=[0;FRAME_BYTES];
+        let mut bytes=[0;PLAYBACK_BYTES];
         // An old frame has already left Pull and has been encoded, but it
         // has not been admitted to the pipe. No real audio device involved.
-        encode(&[0.25;FRAME],&mut bytes);
+        encode_playback(&[0.25;FRAME],&mut bytes);
         old_handle.retire();
         let mut first=Vec::new();
         assert!(!write_playback_frame(&mut first,&bytes,&old_signal).unwrap());
@@ -1885,7 +2075,7 @@ mod tests {
         assert!(!replacement_signal.stopping());
         let mut next=Vec::new();
         assert!(write_playback_frame(&mut next,&bytes,&replacement_signal).unwrap());
-        assert_eq!(next.len(),FRAME_BYTES);
+        assert_eq!(next.len(),PLAYBACK_BYTES);
         next_handle.retire();
         assert!(!write_playback_frame(&mut next,&bytes,&replacement_signal).unwrap());
     }
@@ -1914,7 +2104,7 @@ mod tests {
             }
             fn flush(&mut self) -> io::Result<()> { panic!("retirement must not flush stale PCM") }
         }
-        let bytes = [23; FRAME_BYTES];
+        let bytes = [23; PLAYBACK_BYTES];
         for interrupted in [false, true] {
             let signal = Arc::new(Signal::default());
             signal.verified.store(true, Ordering::Release);
@@ -1962,13 +2152,13 @@ mod tests {
         }
         let signal = Signal::default();
         let mut sink = RecoveringSink { interrupted: false, data: Vec::new() };
-        let bytes = [17; FRAME_BYTES];
+        let bytes = [17; PLAYBACK_BYTES];
         assert!(write_playback_frame(&mut sink, &bytes, &signal).unwrap());
         assert!(sink.interrupted);
         assert_eq!(sink.data.as_slice(), &bytes[..]);
         // A normal finished frame returns its permit for the next frame.
         assert!(write_playback_frame(&mut sink, &bytes, &signal).unwrap());
-        assert_eq!(sink.data.len(), FRAME_BYTES * 2);
+        assert_eq!(sink.data.len(), PLAYBACK_BYTES * 2);
         assert!(signal.admit_media().is_some());
     }
 
@@ -1996,14 +2186,14 @@ mod tests {
         let new = synthetic_output(new_signal.clone(), None);
         assert_eq!(old.route, new.route);
         let mut sink = Vec::new();
-        let bytes = [0; FRAME_BYTES];
+        let bytes = [0; PLAYBACK_BYTES];
         assert!(write_playback_frame(&mut sink, &bytes, &new_signal).unwrap());
         drop(old); // teardown/reap does not wait for admission release
         assert!(checked.recv_timeout(Duration::from_secs(1)).unwrap());
         drop(admitted_before_retire);
         assert!(old_signal.admit_media().is_none());
         assert!(write_playback_frame(&mut sink, &bytes, &new_signal).unwrap());
-        assert_eq!(sink.len(), FRAME_BYTES * 2);
+        assert_eq!(sink.len(), PLAYBACK_BYTES * 2);
         assert!(!new_signal.stopping());
     }
 
@@ -2041,7 +2231,7 @@ mod tests {
             fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
                 let n = bytes.len().min(71);
                 self.bytes.extend_from_slice(&bytes[..n]);
-                if self.bytes.len() == FRAME_BYTES {
+                if self.bytes.len() == PLAYBACK_BYTES {
                     self.signal.retire();
                 }
                 Ok(n)
@@ -2058,12 +2248,12 @@ mod tests {
             frame[1] = 4.0;
             frame[2] = -4.0;
         }), &signal).unwrap();
-        assert_eq!(sink.bytes.len(), FRAME_BYTES);
-        assert_eq!(sink.bytes[..2], [0, 0]);
-        assert_eq!(sink.bytes[2..4], i16::MAX.to_ne_bytes());
-        assert_eq!(sink.bytes[4..6], i16::MIN.to_ne_bytes());
+        assert_eq!(sink.bytes.len(), PLAYBACK_BYTES);
+        assert_eq!(sink.bytes[..4], [0; 4]);
+        assert!(sink.bytes[4..8].chunks_exact(2).all(|s| s == i16::MAX.to_ne_bytes()));
+        assert!(sink.bytes[8..12].chunks_exact(2).all(|s| s == i16::MIN.to_ne_bytes()));
         playback(&mut sink, Box::new(|_| panic!("playback after stop")), &signal).unwrap();
-        assert_eq!(sink.bytes.len(), FRAME_BYTES);
+        assert_eq!(sink.bytes.len(), PLAYBACK_BYTES);
     }
 
     #[test]
@@ -2083,11 +2273,12 @@ mod tests {
         let mut pending = Cursor::new([17; FRAME_BYTES]);
         let mut output: Pull = Box::new(|_| panic!("stale pipe must not consume the mixer"));
         let mut input: OnFrame = Box::new(|_| panic!("stale pipe must not deliver a callback"));
+        let mut playback_bytes = [17; PLAYBACK_BYTES];
         let mut bytes = [17; FRAME_BYTES];
         let mut frame = [0.75; FRAME];
         let expired = || late >= continuity.deadline(late);
         let output_error = playback_one_frame(
-            &mut sink, &mut output, &old_output, &mut bytes, &mut frame, expired,
+            &mut sink, &mut output, &old_output, &mut playback_bytes, &mut frame, expired,
         ).unwrap_err();
         assert_eq!(output_error.kind(), io::ErrorKind::TimedOut);
         assert!(sink.is_empty());
@@ -2108,7 +2299,7 @@ mod tests {
         assert!(old_output.admit_callback().is_none());
         assert!(old_input.admit_callback().is_none());
         assert!(!playback_one_frame(
-            &mut sink, &mut output, &old_output, &mut bytes, &mut frame, || false,
+            &mut sink, &mut output, &old_output, &mut playback_bytes, &mut frame, || false,
         ).unwrap());
         assert!(!capture_one_frame(
             &mut pending, &mut input, &old_input, &mut bytes, &mut frame, || false,
@@ -2123,12 +2314,12 @@ mod tests {
         let mut output: Pull = Box::new(|pcm| pcm[0] = 0.25);
         frame.fill(0.75);
         assert!(playback_one_frame(
-            &mut sink, &mut output, &replacement, &mut bytes, &mut frame,
+            &mut sink, &mut output, &replacement, &mut playback_bytes, &mut frame,
             || late >= fresh.deadline(late),
         ).unwrap());
-        assert_eq!(sink.len(), FRAME_BYTES);
-        assert_eq!(&sink[..2], &8192i16.to_ne_bytes());
-        assert!(sink[2..].iter().all(|&byte| byte == 0));
+        assert_eq!(sink.len(), PLAYBACK_BYTES);
+        assert!(sink[..4].chunks_exact(2).all(|s| s == 8192i16.to_ne_bytes()));
+        assert!(sink[4..].iter().all(|&byte| byte == 0));
         assert_eq!(replacement.pulse.load(Ordering::Relaxed), 1);
 
         let replacement_input = Signal::default();
@@ -2190,7 +2381,7 @@ mod tests {
         let mut clock_calls = 0;
         let mut pulled = false;
         let mut pull: Pull = Box::new(|_| panic!("unverified startup must not consume the mixer"));
-        let mut bytes = [0; FRAME_BYTES];
+        let mut bytes = [0; PLAYBACK_BYTES];
         let mut frame = [0.0; FRAME];
         let mut sink = Vec::new();
         let mut continuity = PcmContinuity::default();
@@ -2241,22 +2432,22 @@ mod tests {
             frame[1] = 0.5; // intentionally leave the rest untouched
         });
         let mut sink = VerifyWhileWriting { signal: &signal, bytes: Vec::new() };
-        let mut bytes = [123; FRAME_BYTES];
+        let mut bytes = [123; PLAYBACK_BYTES];
         let mut frame = [0.9; FRAME];
         assert!(playback_one_frame(&mut sink, &mut pull, &signal, &mut bytes, &mut frame, || false).unwrap());
         assert_eq!(pulls.load(Ordering::Relaxed), 0);
         assert_eq!(signal.io_pulse.load(Ordering::Relaxed), 1);
         assert_eq!(signal.pulse.load(Ordering::Relaxed), 0);
-        assert_eq!(sink.bytes, vec![0; FRAME_BYTES]);
+        assert_eq!(sink.bytes, vec![0; PLAYBACK_BYTES]);
 
         assert!(playback_one_frame(&mut sink, &mut pull, &signal, &mut bytes, &mut frame, || false).unwrap());
         assert_eq!(pulls.load(Ordering::Relaxed), 1);
         assert_eq!(signal.io_pulse.load(Ordering::Relaxed), 2);
         assert_eq!(signal.pulse.load(Ordering::Relaxed), 1);
-        let second = &sink.bytes[FRAME_BYTES..];
-        assert_eq!(&second[..2], &i16::MIN.to_ne_bytes());
-        assert_eq!(&second[2..4], &16384_i16.to_ne_bytes());
-        assert!(second[4..].iter().all(|b| *b == 0));
+        let second = &sink.bytes[PLAYBACK_BYTES..];
+        assert!(second[..4].chunks_exact(2).all(|s| s == i16::MIN.to_ne_bytes()));
+        assert!(second[4..8].chunks_exact(2).all(|s| s == 16384_i16.to_ne_bytes()));
+        assert!(second[8..].iter().all(|b| *b == 0));
     }
 
     #[test]
@@ -2397,7 +2588,7 @@ mod tests {
         let late = Cell::new(false);
         let mut sink = LateWrite { late: &late, bytes: Vec::new(), calls: 0 };
         let mut pull: Pull = Box::new(|frame| frame.fill(0.75));
-        let mut bytes = [0; FRAME_BYTES];
+        let mut bytes = [0; PLAYBACK_BYTES];
         let mut samples = [0.0; FRAME];
         let result = playback_one_frame(&mut sink, &mut pull, &old, &mut bytes, &mut samples, || late.get());
         assert_eq!(result.as_ref().unwrap_err().kind(), io::ErrorKind::TimedOut);
@@ -2414,9 +2605,9 @@ mod tests {
         let mut fresh = Vec::new();
         let mut fresh_pull: Pull = Box::new(|frame| frame[0] = -0.5);
         assert!(playback_one_frame(&mut fresh, &mut fresh_pull, &next, &mut bytes, &mut samples, || false).unwrap());
-        assert_eq!(fresh.len(), FRAME_BYTES);
-        assert_eq!(&fresh[..2], &(-16384_i16).to_ne_bytes());
-        assert!(fresh[2..].iter().all(|b| *b == 0));
+        assert_eq!(fresh.len(), PLAYBACK_BYTES);
+        assert!(fresh[..4].chunks_exact(2).all(|s| s == (-16384_i16).to_ne_bytes()));
+        assert!(fresh[4..].iter().all(|b| *b == 0));
         assert_eq!(next.pulse.load(Ordering::Relaxed), 1);
     }
 
@@ -2468,12 +2659,13 @@ mod tests {
             assert_eq!(input.failure().is_some(), failed);
             assert!(!input.verify());
 
+            let mut playback_bytes = [0; PLAYBACK_BYTES];
             let output = Signal::default();
             assert!(output.verify());
             let mut callback: Pull = Box::new(|_| panic!("retired playback began"));
             let mut sink = Vec::new();
             assert!(!playback_one_frame(&mut sink, &mut callback, &output,
-                &mut bytes, &mut frame, || {
+                &mut playback_bytes, &mut frame, || {
                     if failed { output.fail("fixture route lost".into()); }
                     else { output.retire(); }
                     false
@@ -2488,9 +2680,9 @@ mod tests {
             assert!(fresh.verify());
             let mut callback: Pull = Box::new(|out| out[0] = 0.25);
             assert!(playback_one_frame(&mut sink, &mut callback, &fresh,
-                &mut bytes, &mut frame, || false).unwrap());
-            assert_eq!(sink.len(), FRAME_BYTES);
-            assert_eq!(&sink[..2], &8192i16.to_ne_bytes());
+                &mut playback_bytes, &mut frame, || false).unwrap());
+            assert_eq!(sink.len(), PLAYBACK_BYTES);
+            assert!(sink[..4].chunks_exact(2).all(|s| s == 8192i16.to_ne_bytes()));
             assert_eq!(fresh.pulse.load(Ordering::Relaxed), 1);
         }
     }
@@ -2518,7 +2710,8 @@ mod tests {
         let clock = elapsed.clone();
         let mut pull: Pull = Box::new(move |out| { out.fill(0.5); clock.store(true, Ordering::Release); });
         let mut sink = Vec::new();
-        let result = playback_one_frame(&mut sink, &mut pull, &output, &mut bytes, &mut samples,
+        let mut playback_bytes = [0; PLAYBACK_BYTES];
+        let result = playback_one_frame(&mut sink, &mut pull, &output, &mut playback_bytes, &mut samples,
             || elapsed.load(Ordering::Acquire));
         assert_eq!(result.as_ref().unwrap_err().kind(), io::ErrorKind::TimedOut);
         assert!(sink.is_empty(), "late Pull may not enter the PCM pipe");
