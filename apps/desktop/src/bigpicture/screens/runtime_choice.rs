@@ -3,7 +3,8 @@
 use super::{AppId, BigPicture, Frame, Id, Rect, Ui, compact_row, compatibility_choices, heading, icons, paint, pos2, vec2, w};
 use crate::bigpicture::focus::Place;
 use crate::bigpicture::steam_skin::SpPalette;
-use client::device_emulation::{self, DeviceEmulationPreset};
+use client::device_emulation::{self, DeviceEmulationPolicy, DeviceEmulationPreset, DevicePreferenceChange};
+use client::runtime_config::{CompatToolEligibilityError, DiscoveredTool, named_compat_tool_eligibility};
 use egui::{Align2, Color32, Stroke, StrokeKind};
 use i18n::t;
 use local::compat::{self, CompatTool};
@@ -34,12 +35,13 @@ pub(super) fn device_preset_label(preset: DeviceEmulationPreset) -> &'static str
     }
 }
 
+#[cfg(test)]
 fn load_emulation_preset_at(path: &Path, id: AppId) -> DeviceEmulationPreset {
     device_emulation::persisted_policy_at(path, id).preset
 }
 
-/// Update only `preset` in Aurora's per-game `device-emulation.json` store,
-/// preserving any saved `face_layout` and `custom_env` without clobbering.
+// Path-injected fixture; production uses the checked, field-only writer.
+#[cfg(test)]
 fn save_emulation_preset_at(
     path: &Path,
     id: AppId,
@@ -57,7 +59,10 @@ fn save_emulation_preset_at(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Issue {
     Storage,
+    Busy,
     Platform,
+    Architecture,
+    AmbiguousTool,
     Library,
     Global,
     Missing,
@@ -72,6 +77,9 @@ enum Issue {
 fn issue_text(issue: Issue) -> &'static str {
     match issue {
         Issue::Storage => t!("Storage changed. Select the library again."),
+        Issue::Busy => t!("Busy"),
+        Issue::Architecture => t!("Not verified for ARM64"),
+        Issue::AmbiguousTool => t!("Ambiguous compatibility tool registration"),
         Issue::Platform => t!("The saved compatibility choice is unavailable for this installation."),
         Issue::Library => t!("Reconnect the original drive or mount the microSD card, then rescan its library in Storage before retrying."),
         Issue::Global => t!("The Proton version selected in Settings is unavailable. Check Settings or choose a version for this game."),
@@ -219,6 +227,31 @@ fn inspect_tool(root:&Path,tool:&CompatTool,missing:Issue) -> (Option<PathBuf>,T
     (runtime,witness,issue)
 }
 
+// Follow the launch resolver's architecture/alias evidence, not a name
+// substring or a Proton wrapper found on disk.
+fn registration_issue(
+    registry: &[DiscoveredTool], tool: &CompatTool, requested: &str, missing: Issue,
+) -> Option<Issue> {
+    if known_x86_proton(tool.app_id) {
+        return Some(Issue::Architecture);
+    }
+    match named_compat_tool_eligibility(registry, requested, true) {
+        Ok(proven) if proven.name.eq_ignore_ascii_case(&tool.name) => None,
+        Ok(_) | Err(CompatToolEligibilityError::Ambiguous) => Some(Issue::AmbiguousTool),
+        Err(CompatToolEligibilityError::IncompatibleArchitecture) => Some(Issue::Architecture),
+        Err(_) => Some(missing),
+    }
+}
+
+fn inspect_registration(
+    root: &Path, registry: &[DiscoveredTool], tool: &CompatTool, requested: &str, missing: Issue,
+) -> (Option<PathBuf>, ToolWitness, Option<Issue>) {
+    let admission = registration_issue(registry, tool, requested, missing);
+    let (runtime, mut witness, issue) = inspect_tool(root, tool, missing);
+    witness.arm64 = admission.is_none();
+    (runtime, witness, admission.or(issue))
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct Check {
     choice: Option<String>,
@@ -258,7 +291,10 @@ impl Check {
                     None => compat::tool_for(root, id),
                 });
                 if let (Some(tool),Some(root)) = (tool,root.as_deref()) {
-                    let (runtime,witness,issue)=inspect_tool(root,&tool,missing);
+                    let registry = client::runtime_config::discovered_tools();
+                    let requested = name.unwrap_or(&tool.name);
+                    let (runtime, witness, issue) =
+                        inspect_registration(root, &registry, &tool, requested, missing);
                     result.runtime=runtime;
                     result.witness=Some(witness);
                     result.issue=issue;
@@ -286,7 +322,7 @@ impl Check {
     fn can_reset_pin(&self) -> bool {
         // Resetting an already automatic or globally inherited selection cannot
         // restore a missing runtime, a detached library or denied access.
-        self.choice.is_some() && (self.issue == Some(Issue::Missing)
+        self.choice.is_some() && (matches!(self.issue, Some(Issue::Missing | Issue::Architecture | Issue::AmbiguousTool))
             || (self.issue == Some(Issue::Platform) && self.source.is_some()))
     }
 
@@ -351,13 +387,17 @@ fn safe_tool_label(raw:&str)->Option<String>{
     client::missing_compat_tool_name(&diagnostic).map(str::to_owned)
 }
 
+fn known_x86_proton(app: Option<AppId>) -> bool {
+    matches!(app, Some(1_493_710 | 4_628_710))
+}
+
 // Catalog keys are not labels. A known x86 registration never acquires the
 // ARM64 name of another version. Unknown architecture is not guessed.
 fn catalog_label(tool:&CompatTool,arm64:bool)->String {
     let key=safe_tool_label(&tool.name).unwrap_or_else(||t!("Unavailable").into());
     let mut label=safe_tool_label(&tool.display).unwrap_or_else(||key.clone());
     let marker=|s:&str|{let s=s.to_ascii_lowercase();s.contains("arm64")||s.contains("aarch64")};
-    if matches!(tool.app_id,Some(1_493_710|4_628_710)) {
+    if known_x86_proton(tool.app_id) {
         if marker(&label){label=key.clone();}
         label.push_str(" (x86-64)");
     } else if arm64 && !marker(&label) {
@@ -366,13 +406,16 @@ fn catalog_label(tool:&CompatTool,arm64:bool)->String {
     label
 }
 
-fn catalog_rows(root:&Path,source:&Source,tools:Vec<CompatTool>)->Vec<CatalogChoice>{
+fn catalog_rows(
+    root: &Path, source: &Source, tools: Vec<CompatTool>, registry: &[DiscoveredTool],
+) -> Vec<CatalogChoice> {
     let mut seen=std::collections::HashSet::new();
     let rows:Vec<_>=tools.into_iter().filter(|tool|
         !matches!(tool.name.as_str(),""|client::NATIVE|client::DEFAULT_PROTON)
         && safe_tool_label(&tool.name).is_some() && seen.insert(tool.name.to_ascii_lowercase()))
         .map(|tool|{
-            let (runtime,witness,issue)=inspect_tool(root,&tool,Issue::Missing);
+            let (runtime, witness, issue) =
+                inspect_registration(root, registry, &tool, &tool.name, Issue::Missing);
             let label=catalog_label(&tool,witness.arm64);
             CatalogChoice{check:Check{choice:Some(tool.name.clone()),tool:Some(tool),runtime,
                 witness:Some(witness),linux:false,issue,source:Some(source.clone())},label}
@@ -396,6 +439,12 @@ fn catalog_focus_id(visit:Id,choice:Option<&str>,witness:Option<&ToolWitness>)->
     visit.with(("choice",choice,witness))
 }
 
+#[derive(Clone, Copy)]
+enum AuxReturn {
+    Preset(DeviceEmulationPreset),
+    VirtualController,
+}
+
 #[derive(Clone)]
 struct Picker {
     visit: Id,
@@ -410,7 +459,34 @@ struct Picker {
     draft: Option<Check>,
     changed: bool,
     save_failed: bool,
-    emulation: DeviceEmulationPreset,
+    device_error: bool,
+    aux_return: Option<AuxReturn>,
+}
+
+fn source_still_current(painted: Option<&Source>, fresh: Option<&Source>) -> bool {
+    fresh.is_some() && painted == fresh
+}
+
+fn selection_still_shown(shown: Option<&Check>, fresh: &Check, same_source: bool) -> bool {
+    same_source && shown.is_none_or(|shown| shown == fresh)
+}
+
+fn device_preset_item(visit: Id, selected: DeviceEmulationPreset, option: DeviceEmulationPreset) -> Id {
+    visit.with(("device-emulation", selected, option))
+}
+
+fn save_painted_preset(
+    same_source: bool, shown: &DeviceEmulationPolicy, preset: DeviceEmulationPreset,
+    save: impl FnOnce(&DeviceEmulationPolicy, DevicePreferenceChange) -> std::io::Result<bool>,
+) -> std::io::Result<bool> {
+    use std::io::ErrorKind;
+    if !same_source {
+        return Err(ErrorKind::WouldBlock.into());
+    }
+    if shown.preset == preset {
+        return Ok(false);
+    }
+    save(shown, DevicePreferenceChange::Preset(preset))
 }
 
 fn picker_continues(previous: Id, current: Id, seen: u64, frame: u64) -> bool {
@@ -425,6 +501,13 @@ fn review_body_scroll(offset: f32, content_height: f32, body_height: f32, delta:
     let extent = (content_height - body_height).max(0.0);
     let delta = if delta.is_finite() { delta } else { 0.0 };
     (offset + delta).clamp(0.0, extent)
+}
+
+fn restore_picker_focus(bp: &mut BigPicture, ui: &Ui, row: Id) {
+    let _ = bp.focus.take_press();
+    bp.focus.redirect_direction(row);
+    bp.preferred = Some(row);
+    ui.ctx().request_repaint();
 }
 
 fn review_return_row(opener: Id, refresh: Id, registered: impl Fn(Id) -> bool) -> Option<Id> {
@@ -781,12 +864,32 @@ fn pending_operation(state: &client::State, id: AppId) -> bool {
             .is_some_and(|d| !matches!(d.phase, model::DownloadPhase::Done | model::DownloadPhase::Failed))
 }
 
+fn operation_block(state: &client::State, id: AppId) -> Option<Issue> {
+    if state.playing == Some(id) || state.launching == Some(id) {
+        Some(Issue::Busy)
+    } else if pending_operation(state, id) || state.restoring.as_ref().is_some_and(|job| job.app_id == id) {
+        Some(Issue::Storage)
+    } else {
+        None
+    }
+}
+
+// Keep the selection tied to the observed copy/build, even if an update
+// finished between paints and reused the same install directory.
+fn installation_visit(
+    visit: Id, installed: Option<&model::InstalledGame>, id: AppId, dir: &Path,
+) -> Id {
+    let copy = installed.filter(|game| game.app_id == id && game.install_dir == dir).map(|game|
+        (&game.library, game.state.label(), game.last_updated, game.last_update_bytes, game.size_on_disk));
+    visit.with(copy)
+}
+
 // Probe only when opening, refreshing or explicitly selecting/applying.
 // A missing Linux build alone cannot establish that Windows files exist.
 fn source(bp: &BigPicture, f: &Frame, id: AppId, dir: &Path) -> Result<Source, Issue> {
     let state = &f.app.state;
-    if pending_operation(state, id) {
-        return Err(Issue::Storage);
+    if let Some(issue) = operation_block(state, id) {
+        return Err(issue);
     }
     let app = state.apps.as_ref().and_then(|apps| apps.get(&id))
         .filter(|app| app.app_id == id && !app.is_dlc()).ok_or(Issue::Platform)?;
@@ -820,7 +923,7 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId, dir: &Pat
     let frame = ui.ctx().cumulative_frame_nr();
     if id == 0 || f.app.state.steam_id == 0 || f.app.state.launch_epoch == 0
         || f.app.state.phase != client::state::Phase::LoggedIn
-        || f.app.demo || f.app.exiting || f.app.state.account == "demo" || f.app.state.launching == Some(id)
+        || f.app.demo || f.app.exiting || f.app.state.account == "demo"
     {
         bp.compat_cache = None;
         bp.odin_display_cache = None;
@@ -829,20 +932,26 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId, dir: &Pat
         return false;
     }
     let has_app = f.app.state.apps.as_ref().is_some_and(|apps| apps.get(&id).is_some_and(|app| app.app_id == id && !app.is_dlc()));
-    let pending = pending_operation(&f.app.state, id);
-    let install_ready = bp.installation(f.app, id).is_some_and(|g| {
-        g.app_id == id
-            && g.install_dir == dir
-            && matches!(g.state, model::InstallState::Installed | model::InstallState::UpdateRequired)
-    });
-    let visit = key.with((
-        f.app.state.steam_id, f.app.state.launch_epoch, id, dir, bp.page_focus_epoch,
-        bp.page_since.to_bits(), has_app, pending, install_ready, client::proton_override(),
-    ));
+    if let Some(issue) = operation_block(&f.app.state, id) {
+        bp.compat_cache = None;
+        bp.odin_display_cache = None;
+        ui.ctx().data_mut(|d| d.remove::<Picker>(key));
+        bp.focus.take_press();
+        note(ui, f, y, issue_text(issue));
+        return false;
+    }
     let current = client::app_proton(id);
+    let visit = installation_visit(
+        key.with((
+            f.app.state.steam_id, f.app.state.launch_epoch, id, dir, bp.page_focus_epoch,
+            bp.page_since.to_bits(), has_app, client::proton_override(), current.as_deref(),
+        )),
+        bp.installation(f.app, id), id, dir,
+    );
     let prior = ui.ctx().data(|d| d.get_temp::<Picker>(key))
         .filter(|p| picker_continues(p.visit, visit, p.seen_frame, frame));
     let opener = prior.as_ref().and_then(|p| p.opener);
+    let changed = prior.as_ref().is_some_and(|picker| picker.changed && picker.draft.is_none());
     let mut picker = prior
         .filter(|p| p.saved.choice == current && bp.compat_cache.as_ref().is_some_and(|c| c.0 == id))
         .unwrap_or_else(|| {
@@ -857,22 +966,25 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId, dir: &Pat
                 catalog_label(tool,check.witness.as_ref().is_some_and(|w|w.arm64))));
             let catalog=if let Ok(current_source)=&checked
                 && !matches!(native,Some((_,false))) && let Some(root)=local::find_steam_root() {
-                catalog_rows(&root,current_source,compat::compat_tools(&root))
+                let registry = client::runtime_config::discovered_tools();
+                catalog_rows(&root, current_source, compat::compat_tools(&root), &registry)
             } else {Vec::new()};
             let builds=catalog.iter().filter_map(|r|r.check.choice.clone().map(|name|(name,r.label.clone()))).collect();
             bp.compat_cache=Some((id,native,default,builds));
-            let emulation = load_emulation_preset_at(&device_emulation::store_path(), id);
             Picker {
                 visit, first_frame: frame, seen_frame: frame, review_opened: frame,
-                opener, review_scroll: 0.0, saved, catalog, default_check, draft: None, changed: false,
-                save_failed: false, emulation,
+                opener, review_scroll: 0.0, saved, catalog, default_check, draft: None, changed,
+                save_failed: false, device_error: false, aux_return: None,
             }
         });
 
     let mut refresh = false;
     let editing = picker.draft.is_some();
     let return_to = if editing { None } else { picker.opener.take() };
-    let input_ready = picker_input_ready(ui.ctx().current_pass_index(), picker.first_frame, frame, return_to.is_some());
+    let aux_return = picker.aux_return.take();
+    let input_ready = !ui.ctx().will_discard() && picker_input_ready(
+        ui.ctx().current_pass_index(), picker.first_frame, frame, return_to.is_some() || aux_return.is_some(),
+    );
     if let Some(draft) = &picker.draft {
         let cancel = visit.with("cancel");
         let can_apply = draft.can_apply();
@@ -905,12 +1017,6 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId, dir: &Pat
                 t!("Review launch preference").to_owned(), w::font_bold(24.0 * s),
                 SpPalette::HIGH_EMPHASIS,
             )];
-            if picker.changed {
-                lines.push((
-                    t!("The launch options changed. Review them again before applying.").to_owned(),
-                    w::font(17.0 * s), SpPalette::AMBER,
-                ));
-            }
             if picker.save_failed {
                 lines.push((save_error.to_owned(), w::font(17.0 * s), SpPalette::AMBER));
             }
@@ -1000,9 +1106,6 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId, dir: &Pat
             *y = layout.card.bottom() + 16.0 * s;
         } else {
             heading(ui, f, y, t!("Review launch preference"));
-            if picker.changed {
-                note(ui, f, y, t!("The launch options changed. Review them again before applying."));
-            }
             if picker.save_failed {
                 note(ui, f, y, save_error);
             }
@@ -1038,12 +1141,20 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId, dir: &Pat
                     picker.review_scroll = 0.0;
                     ui.ctx().request_repaint();
                 }
-                decision @ (ApplyReview::Changed | ApplyReview::Rechecked) => {
-                    picker.changed = decision == ApplyReview::Changed || *draft != fresh;
+                // Do not rebind an open confirmation to a new registration,
+                // even when that registration has the same key and name.
+                ApplyReview::Changed => {
+                    picker.changed = true;
+                    refresh = true;
+                }
+                ApplyReview::Rechecked if *draft != fresh => {
+                    picker.changed = true;
+                    refresh = true;
+                }
+                ApplyReview::Rechecked => {
                     picker.save_failed = false;
                     picker.review_scroll = 0.0;
                     picker.review_opened = frame;
-                    picker.draft = Some(fresh);
                     bp.focus.redirect_direction(cancel);
                     ui.ctx().request_repaint();
                 }
@@ -1051,6 +1162,9 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId, dir: &Pat
         }
     } else {
         let (_, native, default, builds) = bp.compat_cache.as_ref().unwrap().clone();
+        if picker.changed {
+            note(ui, f, y, t!("The launch options changed. Review them again before applying."));
+        }
         if picker.save_failed {
             note(ui, f, y, t!("Launch options could not be saved; try again."));
         }
@@ -1119,19 +1233,28 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId, dir: &Pat
             if row(bp, ui, f, y, item, icon, &label, status, input_ready)
                 && !selected {
                 let fresh = Check::read(id, source(bp, f, id, dir), choice.map(String::from));
-                picker.changed = fresh.source != picker.saved.source || shown.is_some_and(|r|r!=&fresh);
-                picker.save_failed = false;
-                picker.review_scroll = 0.0;
-                picker.review_opened = frame;
                 picker.opener = Some(item);
-                picker.draft = Some(fresh);
+                let same_source = source_still_current(picker.saved.source.as_ref(), fresh.source.as_ref());
+                if selection_still_shown(shown, &fresh, same_source) {
+                    picker.changed = false;
+                    picker.save_failed = false;
+                    picker.review_scroll = 0.0;
+                    picker.review_opened = frame;
+                    picker.draft = Some(fresh);
+                } else {
+                    picker.changed = true;
+                    refresh = true;
+                }
                 bp.focus.current = None;
                 ui.ctx().request_repaint();
                 break;
             }
         }
         let refresh_id = visit.with("refresh");
-        if picker.draft.is_none() && row(bp, ui, f, y, refresh_id, icons::REFRESH, t!("Refresh"), "", input_ready) {
+        if picker.draft.is_none() && !refresh
+            && row(bp, ui, f, y, refresh_id, icons::REFRESH, t!("Refresh"), "", input_ready)
+        {
+            picker.changed = false;
             refresh = true;
         }
         if let Some(opener) = return_to
@@ -1139,46 +1262,65 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId, dir: &Pat
         {
             // Close on the first list paint, after the actual opener (or the
             // visible recovery action) has been registered. No stale A.
-            let _ = bp.focus.take_press();
-            bp.focus.redirect_direction(row);
-            bp.preferred = Some(row);
-            ui.ctx().request_repaint();
+            restore_picker_focus(bp, ui, row);
         }
-        if picker.draft.is_none() && !refresh && has_app && !pending && !f.app.exiting
-            && f.app.state.playing != Some(id) {
-            // Other game-scoped entry points publish to this same hydrated policy store.
-            picker.emulation = device_emulation::effective_policy(id).preset;
+        if picker.draft.is_none() && !refresh && picker.saved.source.is_some() {
+            // Both input methods arm the same row against the preset it painted.
+            let shown = device_emulation::effective_policy(id);
             *y += 12.0 * f.s;
             section_heading(ui, f, y, t!("Device emulation preset"), false);
-            for text in device_emulation_notes(picker.emulation).into_iter().flatten() {
+            if picker.device_error {
+                note(ui, f, y, t!("Could not save settings."));
+            }
+            for text in device_emulation_notes(shown.preset).into_iter().flatten() {
                 note(ui, f, y, text);
             }
+            let mut activated = false;
             for preset in SELECTABLE_DEVICE_PRESETS {
-                let selected = picker.emulation == preset;
-                let item = visit.with(("device-emulation", preset));
+                let selected = shown.preset == preset;
+                let item = device_preset_item(visit, shown.preset, preset);
                 let icon = if selected { icons::CHECK } else { icons::GEAR };
                 let status = if selected { t!("Selected") } else { "" };
-                if row(bp, ui, f, y, item, icon, device_preset_label(preset), status, input_ready) && !selected {
-                    let store_path = device_emulation::store_path();
-                    if save_emulation_preset_at(&store_path, id, preset).is_ok() {
-                        device_emulation::load(device_emulation::load_policies_from_path(&store_path));
-                        picker.emulation = preset;
-                    }
+                if row(bp, ui, f, y, item, icon, device_preset_label(preset), status, input_ready && !activated)
+                    && !selected
+                {
+                    activated = true;
+                    let live_source = source(bp, f, id, dir);
+                    let same_source = source_still_current(picker.saved.source.as_ref(), live_source.as_ref().ok());
+                    picker.device_error = save_painted_preset(same_source, &shown, preset, |expected, change|
+                        device_emulation::save_device_preference(id, expected, change)).is_err();
+                    picker.aux_return = Some(AuxReturn::Preset(preset));
                     ui.ctx().request_repaint();
+                }
+            }
+            if let Some(AuxReturn::Preset(preset)) = aux_return {
+                let target = device_preset_item(visit, shown.preset, preset);
+                if bp.focus.exists(target) {
+                    restore_picker_focus(bp, ui, target);
                 }
             }
         }
     }
-    if !editing && !refresh && has_app && !pending && !f.app.exiting
-        && f.app.state.playing != Some(id) && picker.draft.is_none() {
+    if !editing && !refresh && picker.saved.source.is_some() && picker.draft.is_none() {
         use crate::bigpicture::settings::game_input;
-        if row(bp, ui, f, y, visit.with("virtual-controller"), icons::CONTROLLER,
-            t!("Virtual controller target"), &game_input::virtual_target_row_value(id), input_ready) {
-            let before = game_input::per_game_virtual_target_override(id);
-            if game_input::cycle_virtual_target_with_global(id, 1) == before {
+        let shown = game_input::virtual_target_row_value(id);
+        let before = game_input::per_game_virtual_target_override(id);
+        let target = visit.with(("virtual-controller", before, &shown));
+        if row(bp, ui, f, y, target, icons::CONTROLLER,
+            t!("Virtual controller target"), &shown, input_ready) {
+            let live_source = source(bp, f, id, dir);
+            if !source_still_current(picker.saved.source.as_ref(), live_source.as_ref().ok())
+                || game_input::per_game_virtual_target_override(id) != before
+                || game_input::virtual_target_row_value(id) != shown
+                || game_input::cycle_virtual_target_with_global(id, 1) == before
+            {
                 note(ui, f, y, t!("Could not save controller settings."));
             }
+            picker.aux_return = Some(AuxReturn::VirtualController);
             ui.ctx().request_repaint();
+        }
+        if matches!(aux_return, Some(AuxReturn::VirtualController)) && bp.focus.exists(target) {
+            restore_picker_focus(bp, ui, target);
         }
     }
     if refresh {
@@ -1275,6 +1417,41 @@ mod tests {
             }
         });
         out.textures_delta.clear();
+    }
+
+    #[test]
+    fn w52_runtime_uses_registered_arm64_identity_not_display_name() {
+        use client::runtime_config::CompatToolOrigin::ValveProton;
+        let arm = synthetic_registration("proton_11-arm64", 4628740, true, 1, None).check.tool.unwrap();
+        let x86 = synthetic_registration("proton_11", 4628710, false, 2, None).check.tool.unwrap();
+        let admission = |tool: &CompatTool, arm64| DiscoveredTool {
+            name: tool.name.clone(), display: tool.display.clone(), origin: ValveProton, arm64,
+        };
+        let registry = [admission(&arm, true), admission(&x86, false)];
+        assert_eq!(arm.display, x86.display);
+        assert_eq!(registration_issue(&registry, &arm, &arm.name, Issue::Missing), None);
+        assert_eq!(registration_issue(&registry, &x86, &x86.name, Issue::Missing), Some(Issue::Architecture));
+        assert_eq!(registration_issue(&registry, &x86, &arm.name, Issue::Missing), Some(Issue::Architecture));
+        let ambiguous = [admission(&arm, true), admission(&arm, true)];
+        assert_eq!(registration_issue(&ambiguous, &arm, &arm.name, Issue::Missing), Some(Issue::AmbiguousTool));
+    }
+
+    #[test]
+    fn w52_runtime_stale_combo_row_cannot_open_a_replacement_review() {
+        let old = synthetic_registration("same-runtime", 4628740, true, 1, None).check;
+        let replacement = synthetic_registration("same-runtime", 42, true, 2, None).check;
+        assert_eq!(old.choice, replacement.choice);
+        assert_eq!(old.tool.as_ref().unwrap().display, replacement.tool.as_ref().unwrap().display);
+        assert!(selection_still_shown(Some(&old), &old, true));
+        assert!(!selection_still_shown(Some(&old), &replacement, true));
+        assert!(!selection_still_shown(Some(&old), &old, false));
+        let removed = Check::read(42, Err(Issue::Library), old.choice.clone());
+        assert!(!source_still_current(None, removed.source.as_ref()));
+        assert!(!selection_still_shown(Some(&old), &removed, false));
+        assert_eq!(apply_review(&old, &replacement, &None, &None, || panic!("replacement was not chosen")),
+            ApplyReview::Changed);
+        assert_eq!(apply_review(&old, &removed, &None, &None, || panic!("removed tool was not chosen")),
+            ApplyReview::Changed);
     }
 
     #[test]
@@ -1410,7 +1587,9 @@ mod tests {
 
     #[test]
     fn issue_text_covers_every_diagnostic() {
-        let issues = [Issue::Storage, Issue::Platform, Issue::Library, Issue::Global, Issue::Missing, Issue::Empty, Issue::Runtime, Issue::LauncherNotExecutable, Issue::EntryNotExecutable, Issue::Access];
+        let issues = [Issue::Storage, Issue::Busy, Issue::Platform, Issue::Architecture, Issue::AmbiguousTool,
+            Issue::Library, Issue::Global, Issue::Missing, Issue::Empty, Issue::Runtime,
+            Issue::LauncherNotExecutable, Issue::EntryNotExecutable, Issue::Access];
         let labels: std::collections::HashSet<_> = issues.into_iter().map(issue_text).collect();
         assert_eq!(labels.len(), issues.len());
         assert!(!labels.contains(""));
@@ -1526,6 +1705,69 @@ mod tests {
 
         state.downloads.get_mut(&42).unwrap().phase = model::DownloadPhase::Finishing;
         assert!(pending_operation(&state, 42));
+    }
+
+    #[test]
+    fn w52_runtime_disarms_the_old_visit_on_update_uninstall_or_back() {
+        let base = Id::new(("runtime", 42, 7_u64));
+        let dir = Path::new("/synthetic/library/game");
+        let mut game = model::InstalledGame {
+            app_id: 42, name: "Fixture".into(), install_dir: dir.into(), library: "/synthetic/library".into(),
+            size_on_disk: 4096, last_updated: Some(1), last_update_bytes: None,
+            last_played: None, playtime_minutes: None, state: model::InstallState::Installed,
+        };
+        let opened = installation_visit(base, Some(&game), 42, dir);
+        assert!(picker_continues(opened, opened, 8, 9));
+        game.last_updated = Some(2);
+        let updated = installation_visit(base, Some(&game), 42, dir);
+        assert!(!picker_continues(opened, updated, 8, 9));
+        assert!(!picker_continues(opened, installation_visit(base, None, 42, dir), 8, 9));
+        let reopened = installation_visit(Id::new(("runtime", 42, 8_u64)), Some(&game), 42, dir);
+        assert!(!picker_continues(updated, reopened, 9, 10));
+        assert!(!picker_input_ready(0, 10, 10, false));
+        assert!(!picker_input_ready(0, 10, 11, true));
+        assert!(picker_input_ready(0, 10, 11, false));
+
+        let mut state = client::State::default();
+        assert_eq!(operation_block(&state, 42), None);
+        state.playing = Some(42);
+        assert_eq!(operation_block(&state, 42), Some(Issue::Busy));
+        assert_eq!(operation_block(&state, 43), None);
+        state.playing = None;
+        state.launching = Some(42);
+        assert_eq!(operation_block(&state, 42), Some(Issue::Busy));
+        state.launching = None;
+        state.download_queue.push(42);
+        assert_eq!(operation_block(&state, 42), Some(Issue::Storage));
+        state.download_queue.clear();
+        assert_eq!(operation_block(&state, 42), None);
+    }
+
+    #[test]
+    fn w52_preset_tap_and_confirm_share_the_painted_policy_and_never_use_a_stale_copy() {
+        use DeviceEmulationPreset::*;
+        use std::io::ErrorKind;
+        let visit = Id::new("device-fixture");
+        let shown = DeviceEmulationPolicy::from_preset(SteamDeckLcd);
+        let mut updated = DeviceEmulationPolicy::from_preset(SteamDeckOled);
+        assert_ne!(device_preset_item(visit, shown.preset, NativeOdin3),
+            device_preset_item(visit, updated.preset, NativeOdin3));
+        assert_eq!(save_painted_preset(false, &shown, NativeOdin3, |_, _| panic!("wrong install"))
+            .unwrap_err().kind(), ErrorKind::WouldBlock);
+        assert_eq!(save_painted_preset(true, &shown, NativeOdin3, |expected, change| {
+            assert_eq!(change, DevicePreferenceChange::Preset(NativeOdin3));
+            assert_ne!(expected, &updated);
+            Err(ErrorKind::WouldBlock.into())
+        }).unwrap_err().kind(), ErrorKind::WouldBlock);
+        assert_eq!(updated.preset, SteamDeckOled);
+        let repaint = updated.clone();
+        assert!(save_painted_preset(true, &repaint, NativeOdin3, |expected, change| {
+            assert_eq!(expected, &updated);
+            assert_eq!(change, DevicePreferenceChange::Preset(NativeOdin3));
+            updated.preset = NativeOdin3;
+            Ok(true)
+        }).unwrap());
+        assert_eq!(updated.preset, NativeOdin3);
     }
 
     #[test]

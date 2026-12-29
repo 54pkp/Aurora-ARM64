@@ -56,6 +56,27 @@
         }
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn controller_copy_scope(parent: Id, copy: Option<&model::InstalledGame>) -> Id {
+        parent.with(("controller-install", copy.map(|g|
+            (g.app_id, &g.library, &g.install_dir, g.state.label(), g.last_updated, g.last_update_bytes))))
+    }
+
+    #[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
+    {
+        let scope = Id::new("native copy witness");
+        let mut game = model::InstalledGame {
+            app_id: 42, name: "Fixture".into(), install_dir: "/fixture/game".into(),
+            library: "/fixture".into(), size_on_disk: 4096, last_updated: Some(1),
+            last_update_bytes: None, last_played: None, playtime_minutes: None,
+            state: model::InstallState::Installed,
+        };
+        let shown = controller_copy_scope(scope, Some(&game));
+        assert_ne!(shown, controller_copy_scope(scope, None));
+        game.last_updated = Some(2);
+        assert_ne!(shown, controller_copy_scope(scope, Some(&game)));
+    }
+
     // The classic layout measures the configurator link after the selectors.
     // Fence the return before any row can consume an edge, but still record
     // the actual link geometry where it is painted.
@@ -480,14 +501,25 @@
     if !f.app.demo && id != 0 && f.app.state.steam_id != 0 && owned.as_ref().is_some_and(|a| !a.is_dlc()) {
         use crate::bigpicture::settings::game_input;
         use client::pads::emulation::FaceButtonLayout;
-        let busy = op_busy || running || launch_pending || f.app.state.launching == Some(id);
+        let busy = op_busy || running || launch_pending || f.app.state.launching == Some(id)
+            || installed.as_ref().is_some_and(|g| !matches!(
+                g.state, model::InstallState::Installed | model::InstallState::UpdateRequired));
+        let target_id = Id::unique(("properties-controller-target", id));
+        let face_id = Id::unique(("properties-controller-face", id));
+        let native_access = preference_key.is_some() && policy_access && !busy && !f.app.exiting
+            && installed.as_ref().is_none_or(|g| g.app_id == id);
+        let native_scope = controller_scope
+            .filter(|_| native_access && accepts_input(ui) && !restoring_outer)
+            .map(|key| controller_copy_scope(key, installed.as_ref()));
+        if !native_access && ui.is_enabled() && matches!(bp.focus.current, Some(key) if key == target_id || key == face_id) {
+            bp.focus.take_press();
+            bp.focus.current = Some(GamePropertiesTab::Controller.id());
+            bp.focus.by_pointer = false;
+            bp.focus.set_first_page_entry(false);
+        }
         let (target_value, target_detail) = game_input::virtual_target_property_readout(id);
         let painted_target = (target_value, target_detail.clone());
         let before_target = game_input::per_game_virtual_target_override(id);
-        let native_access = preference_key.is_some() && policy_access && !busy;
-        let native_scope = controller_scope
-            .filter(|_| native_access && accepts_input(ui) && !restoring_outer);
-        let target_id = Id::unique(("properties-controller-target", id));
         // Keep app/visit/geometry from the parent gesture, and distinguish
         // inherit from an explicit target even if their rendered labels match.
         let target_scope = native_scope.map(|key|
@@ -511,7 +543,7 @@
             ui.painter().with_clip_rect(detail_clip).galley(detail_rect.min, detail_galley, detail_ink);
         }
         y = detail_rect.bottom() + if odin_body { card_gap } else { 6.0 * s };
-        if target_act && !busy {
+        if target_act && native_scope.is_some() {
             // The user's press must still describe the currently resolved
             // target and original override, not a setting that changed in flight.
             if game_input::virtual_target_property_readout(id) != painted_target
@@ -522,19 +554,19 @@
             ui.ctx().request_repaint();
         }
         let face = game_input::virtual_face_layout(id);
-        let before_face_override = client::device_emulation::effective_policy(id).face_layout;
+        let painted_device = client::device_emulation::effective_policy(id);
+        let before_face_override = painted_device.face_layout;
         let override_face = before_face_override.is_some();
         let face_label = game_input::effective_game_face_label(id);
-        let face_id = Id::unique(("properties-controller-face", id));
         let face_scope = native_scope.map(|key|
-            key.with(("native-face", face, before_face_override, face_label)));
+            key.with(("native-face", face, painted_device.preset, before_face_override, face_label)));
         let (face_act, bottom) = selector(ui, &mut bp.focus, face_id, y, card_detail_h,
             t!("Controller button labels"), override_face.then(|| t!("Per-game override")),
             face_label, native_reason, face_scope);
         y = bottom + if odin_body { card_gap } else { 0.0 };
-        if face_act && !busy {
+        if face_act && face_scope.is_some() {
             if game_input::virtual_face_layout(id) != face
-                || client::device_emulation::effective_policy(id).face_layout != before_face_override
+                || client::device_emulation::effective_policy(id) != painted_device
                 || game_input::effective_game_face_label(id) != face_label {
                 f.actions.push(extensions::Action::Toast(t!("Could not save controller settings.").into()));
             } else if override_face {
