@@ -3180,10 +3180,12 @@ fn render_battery_hero(
 fn w52_full_battery_proof_rejects_a_and_touch_from_old_readouts() {
     let now = Instant::now();
     let first = FullBatterySource::Snapshot(now);
-    let mut panel = Panel { last_updated: Some(now), snapshot: Some(TelemetrySnapshot {
+    let mut panel = Panel::default();
+    panel.last_updated = Some(now);
+    panel.snapshot = Some(TelemetrySnapshot {
         battery: BatteryTelemetry { percent: Some(100), state: ChargeState::Full, ..Default::default() },
         ..Default::default()
-    }), ..Default::default() };
+    });
     assert!(panel.full_battery_details(first, now).unwrap().contains("100%"));
     assert!(panel.full_battery_details(first, now + STATUS_MAX_AGE).is_none());
     panel.snapshot.as_mut().unwrap().battery.state = ChargeState::Charging;
