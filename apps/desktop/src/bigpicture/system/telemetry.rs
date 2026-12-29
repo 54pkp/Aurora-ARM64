@@ -1348,6 +1348,9 @@ fn update_host_load() {
     let readout = HudSensorReadout {
         fan_rpm: single_hud_tachometer(&fan.rpms, fan.candidates, fan.complete),
         gpu_clock_hz: super::armada_power::measured_hud_gpu_clock_hz(),
+        // Independent actual CPU readings, complete online set only.
+        // Use the same original bounded worker receipt and wake lifetime.
+        cpu_clock_hz: super::hardware_info::measured_cpu_clock_hz(),
     };
     let mut cached = HOST_HUD_SENSORS.lock().unwrap_or_else(|error| error.into_inner());
     let wake_epoch = crate::odin_resume::recovery::global_wake_epoch();

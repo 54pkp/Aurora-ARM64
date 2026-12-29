@@ -461,11 +461,26 @@ impl UpscaleReadout {
     }
 }
 
-/// Independent physical tachometer and measured devfreq readings, never targets.
+/// Independent physical tachometer, measured GPU and CPU readings, never targets.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct HudSensorReadout {
     pub(crate) fan_rpm: Option<u32>,
     pub(crate) gpu_clock_hz: Option<u64>,
+    /// Minimum/maximum actual clock samples of every observed online CPU
+    /// within one hardware worker window (Hz); no offline core or policy target.
+    pub(crate) cpu_clock_hz: Option<(u64, u64)>,
+}
+
+fn measured_cpu_clock_text(range: Option<(u64, u64)>) -> Option<String> {
+    let (min, max) = range?;
+    if min < 1_000_000 || max > 10_000_000_000 || min > max
+        || min % 1_000 != 0 || max % 1_000 != 0 {
+        return None;
+    }
+    let label = super::steam_ui::qam::performance::gpu_hz_label;
+    if min == max { return Some(label(min)); }
+    let low = label(min);
+    Some(format!("{}–{}", low.strip_suffix(" MHz")?, label(max)))
 }
 
 /// Telemetry snapshot consumed by the Performance Overlay HUD.
@@ -931,6 +946,16 @@ fn layout_with_pack(
         HudRow::pair(fan, clock)
     });
 
+    let cpu_clock_row = || rates.host_sensors.map(|sensors| {
+        let value = measured_cpu_clock_text(sensors.cpu_clock_hz);
+        let tone = if value.is_some() { MetricTone::Normal } else { MetricTone::Muted };
+        HudRow::single(HudSegment::new(
+            label_for!(locale.lang(), t!("Measured CPU frequency")),
+            value.unwrap_or_else(|| MISSING_METRIC.to_owned()),
+            tone,
+        ).stable_value_width("9999.999–9999.999 MHz"))
+    });
+
     let counter = || HudSegment::new(label_for!(locale.lang(), t!("Generated frames")),
         rates.generated_frames.map_or_else(|| MISSING_METRIC.to_owned(), |v| v.to_string()),
         if rates.generated_frames.is_some() { MetricTone::Normal } else { MetricTone::Muted });
@@ -1000,6 +1025,7 @@ fn layout_with_pack(
             rows.push(HudRow::single(upscale()));
             rows.push(HudRow::single(cpu_seg()));
             rows.push(HudRow::single(gpu_seg()));
+            rows.extend(cpu_clock_row());
             rows.extend(sensor_row());
             rows.push(HudRow::single(HudSegment::new(
                 l.battery,
@@ -1039,6 +1065,7 @@ fn layout_with_pack(
             )));
             rows.push(HudRow::single(cpu_seg()));
             rows.push(HudRow::single(gpu_seg()));
+            rows.extend(cpu_clock_row());
             rows.extend(sensor_row());
             rows.push(HudRow::single(HudSegment::new(
                 l.ram,
@@ -1368,7 +1395,8 @@ fn paint_perf_hud_with_observation(
         let live = super::system::SystemStatus::cached_hud_sensors();
         if native.is_none()
             && let Some((readout, remaining)) = live
-            && (readout.fan_rpm.is_some() || readout.gpu_clock_hz.is_some())
+            && (readout.fan_rpm.is_some() || readout.gpu_clock_hz.is_some()
+                || readout.cpu_clock_hz.is_some())
         {
             // The native passive layer already samples while visible. Other
             // consumers withdraw actual values at the original ticket expiry.
@@ -2868,7 +2896,9 @@ mod tests {
                 (PerfOverlayLevel::HorizontalBar, Some(0), Some(0), None, None),
             ] {
                 let mut snap = sample_snapshot();
-                snap.host_sensors = Some(HudSensorReadout { fan_rpm: fan, gpu_clock_hz: clock });
+                snap.host_sensors = Some(HudSensorReadout {
+                    fan_rpm: fan, gpu_clock_hz: clock, cpu_clock_hz: None,
+                });
                 let mut output = ctx.run_ui(egui::RawInput {
                     screen_rect: Some(viewport), ..Default::default()
                 }, |ui| {
@@ -2892,6 +2922,60 @@ mod tests {
                 assert_eq!(readout("Measured GPU frequency"), expected_clock, "{level:?} {factor}: {texts:?}");
                 if fan != Some(100_000) || level < PerfOverlayLevel::DetailVertical {
                     assert!(!texts.contains(&"100000 RPM"), "{texts:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w52_hud_cpu_frequency_is_measured_range_only_in_detailed_levels() {
+        for bad in [None, Some((0, 1_000_000)), Some((4_000_000, 3_000_000)),
+            Some((1_000_000, 10_000_001_000)), Some((1_000_001, 3_000_000))] {
+            assert!(measured_cpu_clock_text(bad).is_none());
+        }
+        assert_eq!(measured_cpu_clock_text(Some((1_200_125_000, 1_200_125_000))).as_deref(),
+            Some("1200.125 MHz"));
+        assert_eq!(measured_cpu_clock_text(Some((300_000_000, 3_456_789_000))).as_deref(),
+            Some("300–3456.789 MHz"));
+
+        let ctx = egui::Context::default();
+        for factor in [0.85_f32, 1.0, 1.25, 1.42, 1.5] {
+            let viewport = Rect::from_min_size(pos2(9.25, 12.5), vec2(480.0, 420.0) / factor);
+            for (level, clock, expected) in [
+                (PerfOverlayLevel::DetailVertical, Some((300_000_000, 3_456_789_000)), Some("300–3456.789 MHz")),
+                (PerfOverlayLevel::Off, Some((300_000_000, 3_456_789_000)), None),
+                (PerfOverlayLevel::FullVertical, None, Some(MISSING_METRIC)),
+                (PerfOverlayLevel::DetailVertical, Some((1_200_125_000, 1_200_125_000)), Some("1200.125 MHz")),
+                (PerfOverlayLevel::HorizontalBar, Some((300_000_000, 3_456_789_000)), None),
+                (PerfOverlayLevel::FpsOnly, Some((300_000_000, 3_456_789_000)), None),
+                (PerfOverlayLevel::FullVertical, Some((300_000_000, 3_456_789_000)), Some("300–3456.789 MHz")),
+            ] {
+                let mut snapshot = sample_snapshot();
+                snapshot.host_sensors = Some(HudSensorReadout {
+                    cpu_clock_hz: clock, ..HudSensorReadout::default()
+                });
+                let mut output = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(viewport), ..Default::default()
+                }, |ui| {
+                    crate::shell::set_steam_chrome_footprint(ui.ctx(), viewport, factor, None, false);
+                    let _ = paint_perf_hud_with_observation(
+                        ui.ctx(), level, &snapshot, HudCorner::TopRight, HudLocale::En, None, true,
+                    );
+                });
+                output.textures_delta.clear();
+                let texts: Vec<_> = output.shapes.iter().filter_map(|shape| match &shape.shape {
+                    Shape::Text(text) => {
+                        let ink = text.visual_bounding_rect();
+                        assert!(shape.clip_rect.expand(1.0).contains_rect(ink), "{level:?} {ink:?}");
+                        Some(text.galley.text())
+                    }
+                    _ => None,
+                }).collect();
+                let shown = texts.iter().position(|&text| text == "Measured CPU frequency")
+                    .and_then(|index| texts.get(index + 1).copied());
+                assert_eq!(shown, expected, "{factor} {level:?}: {texts:?}");
+                if expected != Some("300–3456.789 MHz") {
+                    assert!(!texts.contains(&"300–3456.789 MHz"), "{texts:?}");
                 }
             }
         }
