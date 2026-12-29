@@ -977,16 +977,16 @@ mod tests {
         let (tx,reply)=oneshot::channel();
         let lease=Arc::new(());
         let weak=Arc::downgrade(&lease);
+        let now = Instant::now();
         let mut view=Active{scope:live,pane:Pane::Platform,serial:7,revision:4,rendered_revision:4,
             viewport:ctx.viewport_id(),ctx:ctx.clone(),frame:0,pass:0,
             opener:row_id(&live.root_key(Pane::Platform)),old_scroll:(0.0,0.0),
             values:None,pending:None,notice:Notice::Checking,
             account_values:Some(client::StoreAccountPreferences{platform_linux:Some(true),..Default::default()}),
-            account_pending:Some(AccountPending{_lease:lease,reply,deadline:Instant::now()+MAX_REQUEST}),
-            account_editor:AccountEditor::AwaitBlur,editor_lease:Arc::new(()),refresh_focus:RefreshFocus::default()};
+            account_pending:Some(AccountPending{_lease:lease,reply,deadline:now+MAX_REQUEST}),
+            account_editor:AccountEditor::AwaitBlur { deadline: now + MAX_REQUEST },editor_lease:Arc::new(()),refresh_focus:RefreshFocus::default()};
         // Model the explicit copy action only; no actual clipboard or browser.
         let previous_editor=Arc::downgrade(&view.editor_lease);
-        let now = Instant::now();
         account_editor_clicked(&mut view,false,now);
         assert!(weak.upgrade().is_none() && tx.is_closed());
         assert!(previous_editor.upgrade().is_none());
