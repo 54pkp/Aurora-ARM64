@@ -198,6 +198,24 @@ mod tests {
     }
 
     #[test]
+    fn w52_save_clip_drop_out_of_order_echo_without_retiring_new_press() {
+        let mut debounce = ChordDebouncer::new();
+        let older = Instant::now();
+        let accepted = older + Duration::from_millis(40);
+        assert!(debounce.try_accept(ChordTrigger::SaveClip, accepted));
+        // The native and SDL transports may deliver the old edge after the
+        // new edge or echo the same stamp. Neither can rewind the fence.
+        assert!(!debounce.try_accept(ChordTrigger::SaveClip, older));
+        assert!(!debounce.try_accept(ChordTrigger::SaveClip, accepted));
+        assert!(debounce.try_accept(ChordTrigger::QuickAccess, accepted));
+        assert!(!debounce.try_accept(
+            ChordTrigger::SaveClip,
+            accepted + CHORD_DEBOUNCE - Duration::from_millis(1),
+        ));
+        assert!(debounce.try_accept(ChordTrigger::SaveClip, accepted + CHORD_DEBOUNCE));
+    }
+
+    #[test]
     fn chord_debouncer_rejects_same_trigger_bounce_but_allows_cross_trigger() {
         let mut debouncer = ChordDebouncer::new();
         let t0 = Instant::now();

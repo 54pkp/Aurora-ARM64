@@ -10865,11 +10865,61 @@ fn draw_qam_replay_help(rows: &mut DrawerRows<'_>, steam_skin: bool) {
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QamRecordingToggle {
+    Start,
+    Stop,
+    StopAndSave,
+    RevokeWhileSaving,
+    RevokeWithoutReadback,
+    RevokePermission,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl QamRecordingToggle {
+    fn observed_recording(control: &super::RecordingControlSnapshot) -> bool {
+        matches!(&control.state, Some(RecordingState::Recording { app_id: Some(id), .. })
+            if Some(*id) == control.app_id)
+    }
+
+    fn from_readback(control: &super::RecordingControlSnapshot) -> Self {
+        use crate::app::client_lifecycle::RecentRecordingState;
+        if !control.can_revoke {
+            return Self::Start;
+        }
+        if Self::observed_recording(control) {
+            return if control.mode == RecordingMode::Manual { Self::StopAndSave } else { Self::Stop };
+        }
+        if control.recent == Some(RecentRecordingState::Saving)
+            || matches!(&control.state, Some(RecordingState::Saving))
+        {
+            return Self::RevokeWhileSaving;
+        }
+        if control.state.is_none() {
+            return Self::RevokeWithoutReadback;
+        }
+        Self::RevokePermission
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Start => t!("Start recording"),
+            Self::Stop => t!("Stop recording"),
+            Self::StopAndSave => t!("Stop and save recording"),
+            Self::RevokeWhileSaving | Self::RevokeWithoutReadback | Self::RevokePermission =>
+                t!("Revoke recording permission"),
+        }
+    }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct QamRecordingButtonKey {
     session: QamRecordingSession,
     target: Option<RecordingScope>,
     action: super::RecordingUiAction,
+    // The backend revoke action alone cannot distinguish these visible states.
+    toggle: Option<QamRecordingToggle>,
     replay_ms: Option<u64>,
     review_flags: (bool, bool, bool),
     drawer: u64,
@@ -10885,7 +10935,7 @@ fn w36_qam_recording_action_cannot_rebind_same_toggle_row() {
     let mut key = QamRecordingButtonKey {
         session: ((1, 2, 3), 4),
         target: Some(RecordingScope { account: 1, app_id: 2, session: 3, output: "test".into() }),
-        action: Review, replay_ms: None, review_flags: (false, false, false), drawer: 1, visit: 1,
+        action: Review, toggle: None, replay_ms: None, review_flags: (false, false, false), drawer: 1, visit: 1,
         page: 1, viewport: egui::ViewportId::ROOT, rect: [1, 2, 3, 4],
     };
     let mut gate = QamPresentedGate::default();
@@ -11227,7 +11277,7 @@ impl SteamQamRecording {
             || *login != f.app.state.launch_epoch || *prior != info.recent) {
             self.notice = None;
         }
-        let recording = matches!(&control.state, Some(RecordingState::Recording { .. }));
+        let recording = QamRecordingToggle::observed_recording(&control);
         let saving = info.recent == Some(RecentRecordingState::Saving);
         let mut unavailable = if f.app.demo || f.app.exiting {
             Some(t!("Unavailable"))
@@ -11268,7 +11318,7 @@ impl SteamQamRecording {
             target.as_ref().is_some_and(|scope| review.current(scope, page_epoch, frame, now))
         });
         let button_key = |action| session.map(|session| QamRecordingButtonKey {
-            session, target: target.clone(), action, replay_ms: None,
+            session, target: target.clone(), action, toggle: None, replay_ms: None,
             review_flags: (control.reviewing, control.awaiting_return, control.review_elsewhere),
             drawer, visit, page: page_epoch, viewport: ctx.viewport_id(), rect: [0; 4],
         });
@@ -11396,17 +11446,22 @@ impl SteamQamRecording {
                 }
             }
         } else {
-            let (icon, label) = if control.can_revoke { (icons::STOP, t!("Stop recording")) }
-                else { (icons::PLAY, t!("Start recording")) };
+            let toggle = QamRecordingToggle::from_readback(&control);
+            let icon = if control.can_revoke { icons::STOP } else { icons::PLAY };
+            let label = toggle.label();
             let badge = if recording {
                 format!("{} · {}:{:02}", t!("Recording active"), control.elapsed / 60, control.elapsed % 60)
             } else { String::new() };
             self.cancel = QamPresentedGate::default();
             self.confirm = QamPresentedGate::default();
             let action = if control.can_revoke { RecordingUiAction::Revoke } else { RecordingUiAction::Review };
+            let intent_key = button_key(action).map(|mut key| {
+                key.toggle = Some(toggle);
+                key
+            });
             let pressed = draw(rows, "recording-toggle", icon, label, &badge, eligible &&
                 (control.can_revoke || control.can_review && unavailable.is_none()),
-                &mut self.toggle, button_key(action));
+                &mut self.toggle, intent_key);
             if pressed {
                 intent = Some(action);
             }
@@ -11537,6 +11592,63 @@ fn w31_recording_control_fixture() -> super::RecordingControlSnapshot {
 }
 
 #[test]
+fn w52_qam_recording_toggle_does_not_confuse_revoke_with_observed_stop() {
+    use crate::app::client_lifecycle::{RecentRecordingState, RecordingSaveFailure};
+    use self::QamRecordingToggle as Toggle;
+
+    let mut c = w31_recording_control_fixture();
+    assert_eq!(Toggle::from_readback(&c), Toggle::Start);
+    c.can_revoke = true;
+    assert_eq!(Toggle::from_readback(&c), Toggle::RevokeWithoutReadback);
+    assert!(!Toggle::observed_recording(&c));
+    c.recent = Some(RecentRecordingState::Saving);
+    assert_eq!(Toggle::from_readback(&c), Toggle::RevokeWhileSaving);
+    c.recent = None;
+    c.state = Some(RecordingState::Saving);
+    assert_eq!(Toggle::from_readback(&c), Toggle::RevokeWhileSaving);
+    c.recent = Some(RecentRecordingState::Failed { reason: RecordingSaveFailure::Writeback });
+    c.state = Some(RecordingState::Idle);
+    assert_eq!(Toggle::from_readback(&c), Toggle::RevokePermission);
+    c.state = Some(RecordingState::Recording { started_unix_secs: 1, app_id: Some(43) });
+    assert!(!Toggle::observed_recording(&c), "other game's timer is not this row's readback");
+    c.state = Some(RecordingState::Recording { started_unix_secs: 1, app_id: Some(42) });
+    assert!(Toggle::observed_recording(&c));
+    assert_eq!(Toggle::from_readback(&c), Toggle::Stop);
+    c.mode = RecordingMode::Manual;
+    assert_eq!(Toggle::from_readback(&c), Toggle::StopAndSave);
+    crate::builtin::with_language(i18n::Lang::English, || {
+        assert_eq!(Toggle::StopAndSave.label(), "Stop and save recording");
+        assert_eq!(Toggle::RevokeWithoutReadback.label(), "Revoke recording permission");
+        assert_eq!(Toggle::RevokeWhileSaving.label(), "Revoke recording permission");
+    });
+}
+
+#[test]
+fn w52_qam_revoke_does_not_reuse_old_stop_and_save_press() {
+    use self::QamRecordingToggle as Toggle;
+    let mut key = QamRecordingButtonKey {
+        session: ((17, 42, 5), 11),
+        target: Some(RecordingScope { account: 17, app_id: 42, session: 5, output: "fixture".into() }),
+        action: super::RecordingUiAction::Revoke,
+        toggle: Some(Toggle::StopAndSave), replay_ms: None,
+        review_flags: (false, false, false), drawer: 1, visit: 1, page: 1,
+        viewport: egui::ViewportId::ROOT, rect: [1, 2, 3, 4],
+    };
+    let mut gate = QamPresentedGate::default();
+    assert!(!gate.observe(Some(key.clone()), 1));
+    assert!(gate.presented(1, true, true));
+    assert!(gate.observe(Some(key.clone()), 2));
+    key.toggle = Some(Toggle::RevokeWithoutReadback);
+    assert!(!gate.observe(Some(key.clone()), 2));
+    assert!(!gate.presented(2, true, false));
+    assert!(!gate.observe(Some(key.clone()), 3));
+    assert!(gate.presented(3, true, true));
+    assert!(gate.observe(Some(key.clone()), 4));
+    key.toggle = Some(Toggle::RevokeWhileSaving);
+    assert!(!gate.observe(Some(key), 4), "unchanged label is not unchanged readback");
+}
+
+#[test]
 fn w50_qam_covered_replay_requires_current_positive_exact_ticket_and_fresh_gesture() {
     use crate::app::client_lifecycle::RecentRecordingState;
     use super::RecordingUiAction::SaveCoveredReplay;
@@ -11573,7 +11685,7 @@ fn w50_qam_covered_replay_requires_current_positive_exact_ticket_and_fresh_gestu
     let mut key = QamRecordingButtonKey {
         session: ((17, 42, 5), 11),
         target: Some(RecordingScope { account: 17, app_id: 42, session: 5, output: "fixture".into() }),
-        action: SaveCoveredReplay(ticket), replay_ms: Some(20_000), review_flags: (false, false, false),
+        action: SaveCoveredReplay(ticket), toggle: None, replay_ms: Some(20_000), review_flags: (false, false, false),
         drawer: 2, visit: 3, page: 4, viewport: egui::ViewportId::ROOT, rect: [1, 2, 3, 4],
     };
     let mut gate = QamPresentedGate::default();
@@ -11643,6 +11755,7 @@ fn w51_qam_replay_label_and_lease_follow_actual_positive_sealed_length() {
     let mut key = QamRecordingButtonKey {
         session: ((17,42,5),11), target: None,
         action: super::RecordingUiAction::SaveCoveredReplay(ticket),
+        toggle: None,
         replay_ms: Some(20_000), review_flags: (false,false,false), drawer:1,visit:2,page:3,
         viewport: egui::ViewportId::ROOT,rect:[1,2,3,4],
     };
@@ -11685,7 +11798,7 @@ fn w50_qam_covered_replay_row_scroll_reveal_and_replaced_touch_are_not_save() {
             let key = QamRecordingButtonKey {
                 session: ((17,42,5),11),
                 target: Some(RecordingScope { account:17,app_id:42,session:5,output:"fixture".into() }),
-                action: SaveCoveredReplay(ticket), replay_ms: Some(20_000), review_flags: (false,false,false),
+                action: SaveCoveredReplay(ticket), toggle: None, replay_ms: Some(20_000), review_flags: (false,false,false),
                 drawer: 1, visit: 2, page: 3, viewport: rows.ui.ctx().viewport_id(), rect: [0;4],
             };
             result = draw_qam_covered_replay_row(&mut rows, gesture, Some(key), ticket, 20_000, true);
