@@ -1267,6 +1267,94 @@ struct ReviewParent {
     had_plugin: bool,
 }
 
+const WINE_DEFAULT_TIMEOUT: Duration = Duration::from_secs(6);
+const WINE_DEFAULT_FRESHNESS: Duration = Duration::from_secs(15);
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+const WINE_DEFAULT_MAX_LIBRARIES: usize = 64;
+static WINE_DEFAULT_WORKER: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct WineCellarDefaultScope {
+    owner: u64,
+    login: u64,
+    language: i18n::Lang,
+    library_rev: u64,
+    preferences_rev: u64,
+}
+
+impl WineCellarDefaultScope {
+    fn current(f: &Frame<'_>) -> Option<Self> {
+        Some(Self {
+            owner: owner_for(f)?,
+            login: f.app.state.launch_epoch,
+            language: i18n::language(),
+            library_rev: f.app.local_rev,
+            preferences_rev: client::preferences_revision(),
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WineCellarDefaultView<'a> {
+    Reading,
+    Unavailable,
+    Ready(&'a str),
+}
+
+enum WineCellarDefaultReply {
+    Reading {
+        until: Instant,
+        rx: Receiver<Option<String>>,
+        // Dropping the view retires even an already handed-off request.
+        _lease: Arc<()>,
+    },
+    Ready { until: Instant, label: String },
+    Unavailable,
+}
+
+impl WineCellarDefaultReply {
+    fn accepts_refresh(&self) -> bool {
+        !matches!(self, Self::Reading { .. })
+    }
+
+    fn view(&self) -> WineCellarDefaultView<'_> {
+        match self {
+            Self::Reading { .. } => WineCellarDefaultView::Reading,
+            Self::Ready { label, .. } => WineCellarDefaultView::Ready(label),
+            Self::Unavailable => WineCellarDefaultView::Unavailable,
+        }
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        match self {
+            Self::Reading { until, .. } | Self::Ready { until, .. } => Some(*until),
+            Self::Unavailable => None,
+        }
+    }
+
+    fn poll(&mut self, now: Instant) {
+        let next = match self {
+            Self::Reading { until, .. } | Self::Ready { until, .. } if now >= *until =>
+                Self::Unavailable,
+            Self::Reading { rx, .. } => match rx.try_recv() {
+                Ok(Some(label)) => Self::Ready { until: now + WINE_DEFAULT_FRESHNESS, label },
+                Ok(None) | Err(TryRecvError::Disconnected) => Self::Unavailable,
+                Err(TryRecvError::Empty) => return,
+            },
+            _ => return,
+        };
+        *self = next;
+    }
+}
+
+struct WineCellarDefaultRead {
+    scope: WineCellarDefaultScope,
+    plugin: controls::RefreshPlugin,
+    root: PathBuf,
+    libraries: Vec<PathBuf>,
+    reply: WineCellarDefaultReply,
+}
+
 #[derive(Default)]
 pub(super) struct Management {
     parent: Option<SectionState>,
@@ -1276,6 +1364,7 @@ pub(super) struct Management {
     list: Option<SectionState>,
     catalog_search: controls::PluginSearch,
     detail_refresh: Option<DetailRefresh>,
+    wine_cellar_default: Option<WineCellarDefaultRead>,
     refresh_catalog_return: Option<Id>,
     main_blocked_frame: Option<u64>,
     review: Option<Review>,
@@ -2447,6 +2536,7 @@ impl Management {
         if self.is_open() {
             return;
         }
+        self.wine_cellar_default = None;
         self.parent = Some(std::mem::take(section));
         section.focus.current = Some(qa_id(BACK));
         section.focus.by_pointer = false;
@@ -2647,6 +2737,7 @@ impl Management {
         if !self.is_open() {
             return false;
         }
+        self.wine_cellar_default = None;
         self.suppress = true;
         if let Some(target) = self.refresh_catalog_return.take() {
             self.restore_catalog_list(section, target);
@@ -2798,6 +2889,7 @@ impl Management {
     }
 
     fn abort(&mut self) {
+        self.wine_cellar_default = None;
         self.detail_refresh = None;
         self.refresh_catalog_return = None;
         self.uninstall_return_pending = false;
@@ -2887,6 +2979,95 @@ impl Management {
         CANCEL
     }
 
+    fn sync_wine_cellar_default(&mut self, f: &Frame<'_>, ctx: &egui::Context) {
+        let Some(job) = self.wine_cellar_default.as_mut() else { return };
+        // The trusted app snapshot changes with the original library scan,
+        // including same-path rescans. No disk or native resolver in paint.
+        let same_view = Some(job.scope) == WineCellarDefaultScope::current(f)
+            && job.root == f.app.local.steam_root
+            && job.libraries == f.app.local.libraries
+            && self.catalog.as_ref().zip(self.selected).is_some_and(|(catalog, selected)| {
+                catalog.wine_cellar_default_plugin(selected).is_some()
+                    && job.plugin.resolve(catalog.entries(), &catalog.local) == Some(selected)
+            });
+        if !same_view {
+            self.wine_cellar_default = None;
+            return;
+        }
+        let now = Instant::now();
+        job.reply.poll(now);
+        if let Some(deadline) = job.reply.deadline() {
+            ctx.request_repaint_after(deadline.saturating_duration_since(now));
+        }
+    }
+
+    fn launch_wine_cellar_default(&mut self, f: &Frame<'_>, ctx: &egui::Context) {
+        if ctx.current_pass_index() != 0 || ctx.will_discard()
+            || self.wine_cellar_default.as_ref().is_some_and(|job| !job.reply.accepts_refresh())
+        {
+            return;
+        }
+        let Some((catalog, selected)) = self.catalog.as_ref().zip(self.selected) else { return };
+        let Some(plugin) = catalog.wine_cellar_default_plugin(selected) else { return };
+        let Some(identity) =
+            controls::RefreshPlugin::capture(catalog.entries(), &catalog.local, selected)
+        else { return };
+        let Some(scope) = WineCellarDefaultScope::current(f) else { return };
+        let root = f.app.local.steam_root.clone();
+        let libraries = f.app.local.libraries.clone();
+
+        // Read the already-published mount identity book at admission. This
+        // is in memory only; the worker rechecks those exact identities on
+        // disk rather than discovering a substitute at the original path.
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let original_libraries = if libraries.len() <= WINE_DEFAULT_MAX_LIBRARIES {
+            libraries.iter().map(|path| local::odin_storage::scanned_library(path))
+                .collect::<Result<Vec<_>, _>>().ok()
+        } else {
+            None
+        };
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let original_libraries: Option<Vec<local::odin_storage::LibraryId>> = None;
+
+        let reply = match original_libraries.and_then(|ids| {
+            WINE_DEFAULT_WORKER.try_acquire().ok().map(|permit| (ids, permit))
+        }) {
+            Some((original_libraries, permit)) => {
+                let until = Instant::now() + WINE_DEFAULT_TIMEOUT;
+                let (tx, rx) = mpsc::sync_channel(1);
+                let lease = Arc::new(());
+                let worker_lease = Arc::downgrade(&lease);
+                let plugin = plugin.clone();
+                let worker_root = root.clone();
+                let ctx = ctx.clone();
+                let _worker = f.app._rt.spawn_blocking(move || {
+                    // The permit stays with the worker after Back, timeout or
+                    // view replacement. Never queue another scan behind it.
+                    let _permit = permit;
+                    let still_current = || {
+                        worker_lease.strong_count() > 0
+                            && Instant::now() < until
+                            && client::preferences_revision() == scope.preferences_rev
+                            && i18n::language() == scope.language
+                    };
+                    let result = plugin.wine_cellar_default_diagnostic(
+                        &worker_root, &original_libraries, still_current,
+                    );
+                    if tx.send(result).is_ok() {
+                        ctx.request_repaint();
+                    }
+                });
+                WineCellarDefaultReply::Reading { until, rx, _lease: lease }
+            }
+            None => WineCellarDefaultReply::Unavailable,
+        };
+
+        self.wine_cellar_default = Some(WineCellarDefaultRead {
+            scope, plugin: identity, root, libraries, reply,
+        });
+        ctx.request_repaint();
+    }
+
     fn launch_catalog_refresh(
         &mut self, ctx: egui::Context, backend: StageBackend,
         inputs: impl FnOnce(&egui::Context) -> (tokio::runtime::Handle, Option<model::AppId>, Vec<String>),
@@ -2896,6 +3077,7 @@ impl Management {
         }
         self.review = None;
         self.stage_review = None;
+        self.wine_cellar_default = None;
         self.detail_refresh = self.selected.take().map(|selected| DetailRefresh {
             plugin: self.catalog.as_ref().and_then(|c| {
                 controls::RefreshPlugin::capture(c.entries(), &c.local, selected)
@@ -3980,6 +4162,7 @@ impl Management {
     }
 
     fn select_management_item(&mut self, selected: Selection) -> Navigation {
+        self.wine_cellar_default = None;
         self.selected = Some(selected);
         self.suppress = true;
         Navigation::Focus(BACK)
@@ -4508,6 +4691,7 @@ impl Management {
             };
         }
         let blocked = self.main_input_blocked(protected, ctx.cumulative_frame_nr(), ctx.current_pass_index() == 0);
+        self.sync_wine_cellar_default(f, &ctx);
         let header_title = self.management_header_title();
         let aurora_back = self.management_aurora_back_label();
         enum MainOutcome {
@@ -4588,7 +4772,8 @@ impl Management {
                             );
                         }
                     }
-                    return match catalog.details(body, index) {
+                    let diagnostic = self.wine_cellar_default.as_ref().map(|job| job.reply.view());
+                    return match catalog.details(body, index, diagnostic) {
                         Some(intent) if !blocked => MainOutcome::Intent(intent),
                         _ => MainOutcome::None,
                     };
@@ -4697,6 +4882,7 @@ impl Management {
         let intent = match main_outcome {
             MainOutcome::Back => return Some(Navigation::Back),
             MainOutcome::ReviewQuarantine(name) => {
+                self.wine_cellar_default = None;
                 self.store_return = None;
                 self.store.last_checked_update = None;
                 return Some(self.review_quarantine(name, ctx.cumulative_frame_nr()));
@@ -4709,13 +4895,22 @@ impl Management {
             MainOutcome::Intent(intent) => intent,
             MainOutcome::None => return None,
         };
+        if !matches!(&intent, controls::Intent::RefreshWineCellarDefault) {
+            self.wine_cellar_default = None;
+        }
         // A deliberate different route cannot inherit an old preview origin.
-        if !matches!(&intent, controls::Intent::Refresh | controls::Intent::CheckUpdates) {
+        if !matches!(&intent, controls::Intent::Refresh | controls::Intent::CheckUpdates
+            | controls::Intent::RefreshWineCellarDefault)
+        {
             self.store_return = None;
             self.store.last_checked_update = None;
         }
         match intent {
             controls::Intent::Refresh => self.launch_refresh(f, ctx),
+            controls::Intent::RefreshWineCellarDefault => {
+                self.launch_wine_cellar_default(f, &ctx);
+                None
+            }
             controls::Intent::SearchChanged => {
                 ctx.request_repaint();
                 None
@@ -4810,6 +5005,55 @@ impl Management {
 impl Drop for Management {
     fn drop(&mut self) {
         self.abort();
+    }
+}
+
+#[cfg(test)]
+mod wine_cellar_default_tests {
+    use super::*;
+
+    fn fake_read(now: Instant) -> (WineCellarDefaultReply, mpsc::SyncSender<Option<String>>) {
+        let (tx, rx) = mpsc::sync_channel(1);
+        (WineCellarDefaultReply::Reading {
+            until: now + WINE_DEFAULT_TIMEOUT, rx, _lease: Arc::new(()),
+        }, tx)
+    }
+
+    #[test]
+    fn w52_diagnostic_coalesces_repeated_refresh_and_admits_only_timely_fake_output() {
+        let now = Instant::now();
+        let (mut read, tx) = fake_read(now);
+        read.poll(now);
+        assert_eq!(read.view(), WineCellarDefaultView::Reading);
+        assert!(!read.accepts_refresh());
+        tx.send(Some("Synthetic Runtime".to_owned())).unwrap();
+        read.poll(now + Duration::from_secs(1));
+        assert_eq!(read.view(), WineCellarDefaultView::Ready("Synthetic Runtime"));
+        assert!(read.accepts_refresh());
+        read.poll(now + Duration::from_secs(1) + WINE_DEFAULT_FRESHNESS);
+        assert_eq!(read.view(), WineCellarDefaultView::Unavailable);
+
+        let (mut late, tx) = fake_read(now);
+        tx.send(Some("Late runtime".to_owned())).unwrap();
+        late.poll(now + WINE_DEFAULT_TIMEOUT);
+        assert_eq!(late.view(), WineCellarDefaultView::Unavailable);
+    }
+
+    #[test]
+    fn w52_diagnostic_retired_and_unavailable_replies_never_become_default() {
+        let now = Instant::now();
+        let (departed, old_reply) = fake_read(now);
+        drop(departed); // Back, plugin/version change or a retired snapshot.
+        assert!(old_reply.send(Some("Previous visit".into())).is_err());
+        let (mut current, result) = fake_read(now);
+        result.send(None).unwrap();
+        current.poll(now);
+        assert_eq!(current.view(), WineCellarDefaultView::Unavailable);
+        assert!(current.accepts_refresh());
+        let (mut disconnected, tx) = fake_read(now);
+        drop(tx);
+        disconnected.poll(now);
+        assert_eq!(disconnected.view(), WineCellarDefaultView::Unavailable);
     }
 }
 
@@ -6739,7 +6983,7 @@ mod health_and_rollback_tests {
                             place: Place::Page,
                             open_style: true,
                         };
-                        let _ = catalog.details(&mut rows, Selection::Loader(armada_idx));
+                        let _ = catalog.details(&mut rows, Selection::Loader(armada_idx), None);
                         if let Some((rect, _)) = detail_section.focus.focused() {
                             reload_label = crate::bigpicture::qa_state::lookup_explicit_label(Some(reload_id), rect);
                         }
@@ -6758,7 +7002,7 @@ mod health_and_rollback_tests {
                             place: Place::Page,
                             open_style: true,
                         };
-                        let _ = catalog.details(&mut npu_rows, Selection::Loader(npu_idx));
+                        let _ = catalog.details(&mut npu_rows, Selection::Loader(npu_idx), None);
                         let npu_entry = &catalog.entries()[npu_idx];
                         for suffix in ["reload", "enable", "disable", "hide", "show", "update", "rollback", "uninstall"] {
                             if npu_focus.exists(controls::selected_id(npu_entry).with(suffix)) {

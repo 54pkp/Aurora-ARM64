@@ -41,22 +41,104 @@ pub(super) const WRITE_ENV: &str = "AURORA_DECKY_WINE_CELLAR_WRITE";
 
 /// Fixed loopback endpoint for the verified Wine Cellar FEX backend (`P05a`).
 pub(super) const BACKEND_ADDR: &str = "127.0.0.1:8887";
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn diagnostic_tool_label(raw: &str) -> Option<String> {
+    let mut visible = raw.trim().chars().filter(|c| {
+        !c.is_control() && protocol::inert_text(&c.to_string(), 1, false)
+    });
+    let mut label: String = visible.by_ref().take(protocol::MAX_DISPLAY_CHARS).collect();
+    if visible.next().is_some() {
+        label.push('…');
+    }
+    (!label.trim().is_empty()).then_some(label)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+type DefaultInputFile = (u64, u64, u64, i64, i64, i64, i64);
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[derive(PartialEq, Eq)]
+struct DefaultDiagnosticSource {
+    root: PathBuf,
+    library_ids: Vec<local::odin_storage::LibraryId>,
+    steam_inputs: [Option<DefaultInputFile>; 2],
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn default_diagnostic_source(
+    root: &Path, libraries: &[local::odin_storage::LibraryId],
+) -> Option<DefaultDiagnosticSource> {
+    use std::os::unix::fs::MetadataExt;
+
+    if !root.is_absolute() || !libraries.iter().any(|id| id.root() == root) {
+        return None;
+    }
+    let canonical_root = fs::canonicalize(root).ok()?;
+    if fs::canonicalize(local::find_steam_root()?).ok()? != canonical_root {
+        return None; // No substitution for the original native library snapshot.
+    }
+    // The shared resolver enumerates the current Steam libraries. It must not
+    // discover a new root that was not in the caller's original catalog.
+    if local::library_folders(root).ok()?.iter()
+        .any(|p| !libraries.iter().any(|id| id.root() == p.as_path()))
+    {
+        return None;
+    }
+
+    let library_ids = libraries.iter().map(|original| {
+        let path = original.root();
+        // for_launch here only compares read-only mount/directory identities.
+        // It does not start a game, grant access, or use installer probes.
+        let live = local::odin_storage::LibraryId::for_launch(path).ok()?;
+        original.check(path, &live).ok()?;
+        Some(live)
+    }).collect::<Option<Vec<_>>>()?;
+
+    let stamp = |path: PathBuf| match fs::metadata(path) {
+        Ok(m) if m.is_file() => Some(Some((
+            m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec(),
+        ))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(None),
+        _ => None,
+    };
+    let steam_inputs = [
+        stamp(canonical_root.join("steamapps/libraryfolders.vdf"))?,
+        stamp(canonical_root.join("config/config.vdf"))?,
+    ];
+    Some(DefaultDiagnosticSource { root: canonical_root, library_ids, steam_inputs })
+}
+
 impl super::super::inventory::Plugin {
-    /// Explicit native-panel inspection. No plugin receives this diagnostic and
-    /// a suggested fallback is never applied, persisted or launched.
-    pub(in super::super) fn wine_cellar_default_diagnostic(&self) -> Option<String> {
+    /// Native diagnostic worker only. Reuse the native default resolver (AppID
+    /// 0 is the global scope); the write planner's recommended fallback is not
+    /// evidence of the actual default. Never call this from a render pass.
+    pub(in super::super) fn wine_cellar_default_diagnostic(
+        &self,
+        root: &Path,
+        libraries: &[local::odin_storage::LibraryId],
+        still_current: impl Fn() -> bool,
+    ) -> Option<String> {
         declaration::candidate(self)?;
-        let Some(root) = local::find_steam_root() else {
-            return Some(t!("Reconnect the original drive or mount the microSD card, then rescan its library in Storage before retrying.").into());
-        };
-        let installed = installed_tools(None, Some(&root));
-        let detected = detect_global_default_tool(Some(&root), client::proton_override().as_deref(), &installed);
-        Some(match detected.warning {
-            Some(error) => error.actionable_warning(),
-            None => detected.display_name
-                .map(|name| format!("{}: {}", t!("Default Proton"), sanitize_tool_label(&name)))
-                .unwrap_or_else(|| t!("No compatible Proton installation was found. Check the library drive and installed tools.").into()),
-        })
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            if !still_current() || !client::odin_sway_direct_resolution() {
+                return None;
+            }
+            let source = default_diagnostic_source(root, libraries)?;
+            if !still_current() {
+                return None;
+            }
+            let tool = client::runtime_config::inspect_default_compat_tool(0)?;
+            if !still_current() || default_diagnostic_source(root, libraries)? != source {
+                return None;
+            }
+            diagnostic_tool_label(&tool.display)
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        {
+            let _ = (root, libraries, still_current);
+            None
+        }
     }
 
     /// Navigation help only; seeing this hint never proves a live connection
@@ -76,6 +158,18 @@ impl super::super::inventory::Plugin {
             None => Some(recovery),
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn w52_default_proton_diagnostic_label_is_inert_complete_and_bounded() {
+    let legal = "更长的运行时".repeat(28);
+    assert_eq!(diagnostic_tool_label(&legal).as_deref(), Some(legal.as_str()));
+    let over = "更".repeat(protocol::MAX_DISPLAY_CHARS + 25);
+    let clipped = diagnostic_tool_label(&over).unwrap();
+    assert_eq!(clipped.chars().count(), protocol::MAX_DISPLAY_CHARS + 1);
+    assert!(clipped.ends_with('…'));
+    assert_eq!(diagnostic_tool_label(" \u{202e}\u{0007} ").as_deref(), None);
 }
 
 /// A validated request is not evidence of permission, application, or persistence.

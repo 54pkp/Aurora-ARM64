@@ -5,7 +5,7 @@ use super::super::{
 };
 use super::{
     CANCEL, Catalog, DrawerRows, Failure, GRANTS_BTN, GrantItem, GrantNotice, GrantReview, Notice,
-    PendingChange, Review, StageFailure, StageReview, manage, qa_id, staging,
+    PendingChange, Review, StageFailure, StageReview, WineCellarDefaultView, manage, qa_id, staging,
 };
 use crate::bigpicture::steam_skin::SpPalette;
 use crate::bigpicture::steam_ui::modals::zoo;
@@ -27,6 +27,7 @@ pub(super) enum Intent {
     Select(Selection),
     SearchChanged,
     Refresh,
+    RefreshWineCellarDefault,
     Grants,
     InstallLocalZip,
     InstallStore,
@@ -926,6 +927,19 @@ fn summary(
     rows.active && hit.activated
 }
 
+// Use the same measured wrapping as the native Decky detail rows, including
+// long identifiers without spaces. The note does not become a second action.
+fn wine_default_note(rows: &mut DrawerRows<'_>, text: &str) {
+    let s = rows.s;
+    let painter = rows.ui.painter().with_clip_rect(rows.clip);
+    let width = rows.span.span() - 8.0 * s;
+    let galley = decky_wrap(&painter, text, w::font_medium(16.0 * s), width);
+    let pos = pos2(rows.span.min + 4.0 * s, rows.y);
+    let height = galley.size().y;
+    painter.galley(pos, galley, rows.theme.text);
+    rows.y += height + 10.0 * s;
+}
+
 // The tile may elide long strings. Preserve all bounded manifest text in details.
 fn detail_text(rows: &mut DrawerRows<'_>, text: &str) {
     let label = paint::wrapped(
@@ -1337,7 +1351,18 @@ impl Catalog {
         Ok((entry.name.clone(), version))
     }
 
-    pub(super) fn details(&self, rows: &mut DrawerRows<'_>, selected: Selection) -> Option<Intent> {
+    pub(super) fn wine_cellar_default_plugin(&self, selected: Selection) -> Option<&Plugin> {
+        if !loader_supported(&self.state) {
+            return None;
+        }
+        let (_, plugin) = self.plugin(selected.runtime()?).ok()?;
+        super::super::local_bridge::is_declared_plugin(plugin).then_some(plugin)
+    }
+
+    pub(super) fn details(
+        &self, rows: &mut DrawerRows<'_>, selected: Selection,
+        diagnostic: Option<WineCellarDefaultView<'_>>,
+    ) -> Option<Intent> {
         rows.note(t!("Details reflect the last refresh. Refresh to check for changes."));
         if action_button(
             rows,
@@ -1429,16 +1454,18 @@ impl Catalog {
         if let Some(hint) = plugin.wine_cellar_retry_hint() {
             rows.note(&hint);
             let id = selected_id(entry).with("wine-cellar-default-diagnostic");
-            // Read the host filesystem only on explicit activation, not every UI frame.
             if action_button(rows, id, icons::REFRESH, t!("Default Proton"), t!("Refresh"), false)
-                && let Some(message) = plugin.wine_cellar_default_diagnostic()
+                && diagnostic != Some(WineCellarDefaultView::Reading)
             {
-                rows.ui.ctx().data_mut(|d| d.insert_temp(id, (Instant::now(), message)));
+                // The accepted native intent owns the read; drawing or showing
+                // the existing retry hint never starts default detection.
+                return Some(Intent::RefreshWineCellarDefault);
             }
-            if let Some((at, message)) = rows.ui.ctx().data(|d| d.get_temp::<(Instant, String)>(id))
-                && at.elapsed().as_secs() < 15
-            {
-                rows.note(&message);
+            match diagnostic {
+                Some(WineCellarDefaultView::Reading) => wine_default_note(rows, t!("Loading…")),
+                Some(WineCellarDefaultView::Unavailable) => wine_default_note(rows, t!("Unavailable")),
+                Some(WineCellarDefaultView::Ready(label)) => wine_default_note(rows, label),
+                None => {}
             }
         }
         if plugin.root {
@@ -1935,6 +1962,42 @@ mod tests {
             version: Some("1.0.0".into()),
             hidden: false,
             disabled,
+        }
+    }
+
+    #[test]
+    fn w52_default_proton_receipt_keeps_long_name_within_steam_detail_at_100_to_150_percent() {
+        use crate::bigpicture::{focus::{Focus, Place}, steam_skin_switch::ActiveSkin};
+
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(1600.0, 1200.0));
+        let theme = ui::Theme::daylight();
+        let text = "ProtonExperimentalVeryLongSyntheticLabel".repeat(4);
+        for scale in [1.0_f32, 1.25, 1.42, 1.5] {
+            let span = egui::Rangef::new(80.0, 80.0 + 240.0 * scale);
+            let clip = Rect::from_min_max(pos2(span.min, 60.0), pos2(span.max, 900.0));
+            let mut focus = Focus::default();
+            let mut bottom = 0.0;
+            let mut out = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                |ui| {
+                    let mut rows = DrawerRows { ui, theme: &theme, focus: &mut focus, clip, span,
+                        y: 80.0, s: scale, active: true, place: Place::Page, open_style: true };
+                    wine_default_note(&mut rows, &text);
+                    bottom = rows.y;
+                },
+            );
+            let (shape, rendered) = out.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) if t.galley.job.text == text => Some((shape, t)),
+                _ => None,
+            }).expect("the complete native note was painted");
+            let bounds = rendered.galley.rect.translate(rendered.pos.to_vec2());
+            assert!(!rendered.galley.elided && rendered.galley.rows.len() > 1);
+            assert!(shape.clip_rect.expand(0.01).contains_rect(bounds));
+            assert!(bottom > bounds.bottom());
+            out.textures_delta.clear();
         }
     }
 
