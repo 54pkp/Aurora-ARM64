@@ -85,6 +85,21 @@ impl FlatContextList {
         self.row_h * rows as f32 + self.gap * gaps as f32
     }
 
+    // Interior edges use row/gap counts, not successive additions in screen
+    // coordinates. At the actual scroll limit the bottom edge is the viewport
+    // edge itself; this must not make a genuinely clipped row interactive.
+    fn row_edge(
+        self, first: f32, end: Option<f32>, total: (usize, usize), before: (usize, usize),
+    ) -> f32 {
+        if before == (0, 0) {
+            first
+        } else if let Some(end) = end {
+            end - self.body_height(total.0 - before.0, total.1 - before.1)
+        } else {
+            first + self.body_height(before.0, before.1)
+        }
+    }
+
     pub(super) fn centered(self, bounds: Rect, height: f32) -> Rect {
         let bottom = (bounds.bottom() - self.margin).max(bounds.top() + 1.0);
         // The external caption already reserves 42pt. Use the observed 10pt
@@ -563,18 +578,29 @@ fn draw_context_menu_modal(
         }
         y += note_gap;
     }
+    let first_row_y = viewport.top() + (notes_h - offset);
+    let end = (offset == (content_h - viewport.height()).max(0.0)).then_some(viewport.bottom());
+    let mut gaps_before = 0;
     for (i, row) in rows.iter().enumerate().skip(usize::from(pin_back)) {
-        let rect = Rect::from_min_max(pos2(card.left(), y), pos2(card.right(), y + row_h));
+        let (top, bottom) = if let Some(list) = flat {
+            let total = (rows.len(), group_gaps);
+            (list.row_edge(first_row_y, end, total, (i, gaps_before)),
+             list.row_edge(first_row_y, end, total, (i + 1, gaps_before)))
+        } else {
+            (y, y + row_h)
+        };
+        let rect = Rect::from_min_max(pos2(card.left(), top), pos2(card.right(), bottom));
         if paint_power_row(ui, focus, clip, rect, row, active, s, external_title, true) {
             action = Some(row.action);
         }
-        y += row_h;
+        y = bottom;
         if let Some(list) = flat.filter(|_| row.divider_after && i + 1 < rows.len()) {
+            gaps_before += 1;
+            let next = list.row_edge(first_row_y, end, (rows.len(), group_gaps), (i + 1, gaps_before));
             paint_flat_context_gap(
                 &p.with_clip_rect(clip),
-                Rect::from_min_size(pos2(card.left(), y), vec2(card.width(), list.gap)),
+                Rect::from_min_max(pos2(card.left(), bottom), pos2(card.right(), next)),
             );
-            y += list.gap;
         }
     }
     // Capability loss must not select a positional neighbor (e.g. Change
@@ -1062,10 +1088,7 @@ fn paint_uninstall_button(
     ui: &Ui, focus: &mut Focus, clip: Rect, rect: Rect, id: Id,
     label: &str, destructive: bool, s: f32, pointer_blocked: bool,
 ) -> Hit {
-    let min_hit = super::super::paint::MIN_HIT_TARGET_PX;
-    let hit_rect = Rect::from_center_size(
-        rect.center(), vec2(rect.width().max(min_hit), rect.height().max(min_hit)),
-    );
+    let hit_rect = confirm_touch_rect(rect);
     let interaction_clip = if pointer_blocked { Rect::NOTHING } else { clip };
     let mut hit = focus.item(ui, id, hit_rect, interaction_clip, Place::Page);
     if let Some(response) = hit.response.take() {
@@ -1134,6 +1157,25 @@ fn standard_action_scale(
     None
 }
 
+// Both painters register centered minimum-size hit targets. Use those same
+// edges to bound the disclosure, including fractional scales and compact OSKs.
+fn confirm_touch_rect(rect: Rect) -> Rect {
+    let min = super::super::paint::MIN_HIT_TARGET_PX;
+    Rect::from_center_size(rect.center(), vec2(rect.width().max(min), rect.height().max(min)))
+}
+
+fn confirm_button_rects(area: Rect, s: f32, presentation: ConfirmPresentation) -> [Rect; 2] {
+    let gap = (match presentation {
+        ConfirmPresentation::Standard => 12.0,
+        ConfirmPresentation::Uninstall => UNINSTALL_BUTTON_GAP,
+    } * s).min(area.width() * 0.25);
+    let width = ((area.width() - gap) * 0.5).max(1.0);
+    [
+        Rect::from_min_size(area.min, vec2(width, area.height())),
+        Rect::from_min_size(pos2(area.left() + width + gap, area.top()), vec2(width, area.height())),
+    ]
+}
+
 /// Bottom Cancel/Confirm button pair shared by the `mod 2053` dialogs.
 /// Cancel is registered first and guaranteed as the default focus;
 /// destructive confirms use `SpButtonKind::Danger` (`#de3618` on focus).
@@ -1155,16 +1197,7 @@ fn paint_cancel_confirm_pair(
     presentation: ConfirmPresentation,
     pointer_blocked: bool,
 ) -> (SpConfirmOutcome, bool) {
-    let gap = (match presentation {
-        ConfirmPresentation::Standard => 12.0,
-        ConfirmPresentation::Uninstall => UNINSTALL_BUTTON_GAP,
-    } * s).min(area.width() * 0.25);
-    let btn_w = ((area.width() - gap) * 0.5).max(1.0);
-    let cancel_rect = Rect::from_min_size(area.min, vec2(btn_w, area.height()));
-    let confirm_rect = Rect::from_min_size(
-        pos2(area.left() + btn_w + gap, area.top()),
-        vec2(btn_w, area.height()),
-    );
+    let [cancel_rect, confirm_rect] = confirm_button_rects(area, s, presentation);
     let live_clip = clip.intersect(ui.clip_rect());
     let fully_visible = |rect: Rect| rect.is_positive() && live_clip.contains_rect(rect);
     let interaction_clip = |rect| {
@@ -1668,10 +1701,17 @@ fn draw_confirm_modal_frame(
     let title_h = (30.0 * s).max(title.size().y);
     let body_ink = SpPalette::FIELD_LABEL;
     let body_gap = if uninstall { 4.0 } else { 6.0 } * s;
-    let body: Vec<_> = spec.body_lines.iter().map(|line| {
-        (!line.is_empty()).then(|| review_copy(p, inner_w, line, w::font(SpTypography::FIELD_LABEL * s), body_ink))
+    let mut body: Vec<_> = spec.body_lines.iter().map(|line| {
+        let galley = (!line.is_empty()).then(|| review_copy(p, inner_w, line, w::font(SpTypography::FIELD_LABEL * s), body_ink));
+        (galley, 0.0)
     }).collect();
-    let body_h: f32 = body.iter().map(|line| line.as_ref().map_or(0.0, |g| g.size().y) + body_gap).sum();
+    // Each line keeps its distance to the trailing edge, including blank
+    // lines and the final gap, rather than accumulating a long heading twice.
+    let mut body_h = 0.0;
+    for (line, below) in body.iter_mut().rev() {
+        *below = body_h + body_gap;
+        body_h = *below + line.as_ref().map_or(0.0, |g| g.size().y);
+    }
     let warning_ink = if uninstall { UNINSTALL_WARNING_INK } else { SpPalette::HIGH_EMPHASIS };
     let warning_left = if !uninstall && spec.warning_callout.is_some() {
         // Use the existing callout's icon slot and insets. Measure and draw
@@ -1717,6 +1757,24 @@ fn draw_confirm_modal_frame(
     } else {
         first_row_height
     };
+    // If a final label wraps but fits beside the fixed footer, preserve the
+    // whole label plus its real trailing space. For longer copy reserve its
+    // final measured row instead; scrolling still exposes all preceding rows.
+    let tail_height = if warning.is_none() {
+        body.iter().rev().find_map(|(g, below)| g.as_ref().map(|g| {
+            let whole = (g.size().y + below).ceil();
+            if whole <= aperture.height() - btn_h {
+                whole
+            } else {
+                g.rows.last().map_or(0.0, |row| {
+                    let ink = row.visuals.mesh_bounds.translate(row.pos.to_vec2());
+                    let top = if ink.is_positive() { row.rect().top().min(ink.top()) } else { row.rect().top() };
+                    (g.size().y - top + below).ceil()
+                })
+            }
+        })).unwrap_or(0.0)
+    } else { 0.0 };
+    let line_height = line_height.max(tail_height);
     let max_card_h = confirm_card_height_limit(aperture.height(), s, btn_h + line_height);
     let (pad_y, button_gap_y) = confirm_review_insets(max_card_h, pad_y, button_gap_y, btn_h, line_height);
     let content_h = pad_y + title_h + 12.0 * s + body_h + warning_h + button_gap_y + btn_h + pad_y;
@@ -1748,7 +1806,10 @@ fn draw_confirm_modal_frame(
     } else { ui };
     let clip = card.intersect(aperture);
     let (button_y, visible_button_h) = confirm_footer(card.top(), card.bottom(), pad_y, btn_h);
-    let body_bottom = (button_y - button_gap_y).max(clip.top());
+    let buttons = Rect::from_min_size(pos2(card.left() + pad_x, button_y), vec2(inner_w, visible_button_h));
+    let [back, accept] = confirm_button_rects(buttons, s, presentation);
+    let touch_top = confirm_touch_rect(back).top().min(confirm_touch_rect(accept).top());
+    let body_bottom = (button_y - button_gap_y).min(touch_top).max(clip.top());
     let body_clip = clip.intersect(Rect::from_min_max(clip.min, pos2(clip.right(), body_bottom)));
     // A genuinely too short surface still keeps the negative route, but
     // must not arm an affirmative action on an unreadable presentation.
@@ -1805,7 +1866,10 @@ fn draw_confirm_modal_frame(
     // only its text moves. Cancel/Confirm stay in the fixed action row.
     let offset = scroll_offset(scroll, delta, max_body_offset, 0.0);
     let p = ui.painter().with_clip_rect(body_clip);
-    let mut y = card.top() - offset + pad_y;
+    let at_end = max_body_offset > 0.0 && offset == max_body_offset;
+    let body_end = body_clip.bottom() - warning_h;
+    let mut y = if at_end { (body_end - body_h) - (title_h + 12.0 * s) }
+        else { (card.top() + pad_y) - offset };
     let left = card.left() + pad_x;
     let title_pos = pos2(left, y);
     let mut stop_disclosure_visible = stop_review && active && review_fits
@@ -1816,10 +1880,10 @@ fn draw_confirm_modal_frame(
     p.galley(title_pos, title, SpPalette::HIGH_EMPHASIS);
     y += title_h + 12.0 * s;
 
-    for line in body {
+    for (line, below) in body {
         if let Some(line) = line {
             let h = line.size().y;
-            let line_pos = pos2(left, y);
+            let line_pos = pos2(left, if at_end { (body_end - below) - h } else { y });
             stop_disclosure_visible = stop_disclosure_visible
                 && stop_copy_fully_visible(&line, line_pos, p.clip_rect());
             p.galley(line_pos, line, body_ink);
@@ -1828,6 +1892,7 @@ fn draw_confirm_modal_frame(
         y += body_gap;
     }
     if let Some(warning) = warning {
+        if at_end { y = body_end; }
         if uninstall {
             p.galley(pos2(left, y + 5.0 * s), warning, warning_ink);
         } else {
@@ -1841,7 +1906,6 @@ fn draw_confirm_modal_frame(
             warning_painter.galley(top, warning, warning_ink);
         }
     }
-    let buttons = Rect::from_min_size(pos2(card.left() + pad_x, button_y), vec2(inner_w, visible_button_h));
     // A body touch or replaced disclosure owns its outgoing pointer frame.
     // Keep drawing and registering the real controller geometry for next frame.
     let input_blocked = touch.block_activation || replaced;
@@ -5143,6 +5207,89 @@ mod tests {
             assert!(y > 500.0);
         }
         assert_eq!(confirm_footer(10.0, 38.0, 30.0, 72.0), (10.0, 28.0));
+    }
+
+    #[test]
+    fn frozen_power_rows_anchor_only_at_the_real_scroll_limit() {
+        for scale in [0.85, 1.0, 1.42, 1.5, 1.8, 1.9] {
+            let screen = Rect::from_min_size(pos2(17.0, 11.0), vec2(660.0, 480.0));
+            let list = FlatContextList::new(screen, scale);
+            let total = (6, 2);
+            let height = list.body_height(total.0, total.1);
+            let view = list.centered(screen, height);
+            let notes = 1_007.5;
+            let limit = notes + height - view.height();
+            for offset in [limit - 0.5, limit] {
+                let edge = |n| list.row_edge(view.top() + (notes - offset),
+                    (offset == limit).then_some(view.bottom()), total, (n, total.1));
+                let row = Rect::from_min_max(pos2(view.left(), edge(5)), pos2(view.right(), edge(6)));
+                assert_eq!(view.contains_rect(row), offset == limit);
+                if offset == limit {
+                    assert_eq!(row.bottom(), view.bottom());
+                    assert_eq!(row.top(), view.bottom() - list.row_h);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn frozen_confirm_scroll_end_preserves_wrapped_tail_and_touch_gap() {
+        for scale in [1.0, 1.5] {
+            for presentation in [ConfirmPresentation::Standard, ConfirmPresentation::Uninstall] {
+                for dock_top in [true, false] {
+                    let ctx = egui::Context::default();
+                    crate::bigpicture::paint::set_reduced_motion_ctx(&ctx, true);
+                    let screen = Rect::from_min_size(Pos2::ZERO, vec2(380.0, 440.0));
+                    let h = 144.0 * scale;
+                    let live = if dock_top {
+                        Rect::from_min_max(pos2(0.0, screen.bottom() - h), screen.max)
+                    } else { Rect::from_min_max(screen.min, pos2(screen.right(), h)) };
+                    let keyboard = if dock_top {
+                        Rect::from_min_max(screen.min, pos2(screen.right(), live.top()))
+                    } else { Rect::from_min_max(pos2(0.0, live.bottom()), screen.max) };
+                    let mut spec = restart_confirm_spec();
+                    spec.title = "Long synthetic disclosure ".repeat(24);
+                    let tail = "One visible line\nFinal visible line";
+                    spec.body_lines = vec![tail.into()];
+                    let mut focus = Focus::default();
+                    let mut scroll = Scroller::default();
+                    let mut footer = None;
+                    for delta in [0.0, 20_000.0] {
+                        let mut out = ctx.run_ui(egui::RawInput {
+                            screen_rect: Some(screen), focused: true, ..Default::default()
+                        }, |ui| {
+                            crate::bigpicture::osk::reserve_keyboard_rect(ui.ctx(), keyboard);
+                            // The opener belongs to the old view. Reading to the
+                            // end without a fresh A must never reactivate it.
+                            focus.begin(ui, None, delta == 0.0);
+                            let result = draw_confirm_modal_with_style(ui, &mut focus, &mut scroll,
+                                screen, scale, 1.0, delta, true, &spec, presentation,
+                                Some(Id::new("frozen-modal-bounds-tail")));
+                            assert!(!result.confirm_activated && !result.cancel_activated);
+                            assert!(!focus.take_press());
+                            let back = ui.ctx().read_response(spec.cancel_id).unwrap();
+                            let accept = ui.ctx().read_response(spec.confirm_id).unwrap();
+                            assert_eq!(back.rect, back.interact_rect);
+                            assert_eq!(accept.rect, accept.interact_rect);
+                            let pair = (back.rect, accept.rect);
+                            assert!(live.contains_rect(pair.0) && live.contains_rect(pair.1));
+                            assert_eq!(*footer.get_or_insert(pair), pair);
+                        });
+                        out.textures_delta.clear();
+                        if delta == 0.0 { continue; }
+                        let (text, clip) = out.shapes.iter().find_map(|entry| match &entry.shape {
+                            egui::Shape::Text(t) if t.galley.job.text == tail => Some((t, entry.clip_rect)),
+                            _ => None,
+                        }).expect("unabridged tail at the actual endpoint");
+                        let (back, accept) = footer.unwrap();
+                        assert!(live.contains_rect(clip) && clip.bottom() <= back.top().min(accept.top()));
+                        assert!(!text.galley.elided && text.galley.rows.len() == 2);
+                        assert!(text.pos.y >= clip.top());
+                        assert!(text.pos.y + text.galley.size().y < clip.bottom());
+                    }
+                }
+            }
+        }
     }
 
     #[test]
