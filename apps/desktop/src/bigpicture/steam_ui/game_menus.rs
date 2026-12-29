@@ -4850,6 +4850,7 @@ struct SteamCompatScope {
     visit: (u64, u64),
     // None denotes a metadata-only app, never an unverified installed copy.
     copy: Option<(std::path::PathBuf, client::CloudReportSource)>,
+    global_proton: Option<String>,
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -4857,6 +4858,8 @@ struct SteamCompatScope {
 struct SteamCompatVisit {
     scope: Option<SteamCompatScope>,
     generation: u64,
+    last_frame: Option<u64>,
+    quarantined_frame: Option<u64>,
     writable: bool,
     held_pointer: bool,
 }
@@ -4864,10 +4867,12 @@ struct SteamCompatVisit {
 #[cfg(any(target_os = "linux", test))]
 impl SteamCompatVisit {
     fn update(
-        &mut self, scope: Option<SteamCompatScope>, writable: bool,
+        &mut self, scope: Option<SteamCompatScope>, frame: u64, writable: bool,
         pointer_down: bool, pointer_released: bool,
     ) -> (bool, bool) {
-        let changed = self.scope != scope;
+        let changed = self.scope != scope || (scope.is_some()
+            && self.last_frame.is_some_and(|last| !performance_contiguous(last, frame)));
+        self.last_frame = scope.as_ref().map(|_| frame);
         if changed {
             self.scope = scope;
             self.generation = self.generation.wrapping_add(1);
@@ -4877,7 +4882,12 @@ impl SteamCompatVisit {
             self.held_pointer |= pointer_down || pointer_released;
         }
         self.writable = writable;
-        let input_ready = writable && !changed && !self.held_pointer;
+        // Egui may repaint the same frame. A second pass must not restore an
+        // old controller edge or grant a still-present release to the new row.
+        if changed || self.held_pointer {
+            self.quarantined_frame = Some(frame);
+        }
+        let input_ready = writable && self.quarantined_frame != Some(frame);
         if !pointer_down {
             self.held_pointer = false; // consume the stale release, not the next touch
         }
@@ -7278,10 +7288,11 @@ fn refresh_steam_compat_display(ui: &Ui, bp: &mut BigPicture, owner: model::Stea
 }
 
 #[cfg(target_os = "linux")]
-fn cached_steam_compat_tool_summary(
-    ui: &Ui, bp: &mut BigPicture, owner: model::SteamId, id: AppId,
+fn cached_steam_compat_selection(
+    ui: &Ui, bp: &mut BigPicture, scope: &SteamCompatScope,
     installed: Option<&model::InstalledGame>, app: &model::OwnedApp,
-) -> String {
+) -> (String, Option<&'static str>) {
+    let (owner, id) = (scope.owner, scope.app);
     // Invalidate the probe when returning to this tab, not on every frame.
     let visit = Id::unique(("sp-compat-tool-display-visit", owner, id));
     let frame = ui.ctx().cumulative_frame_nr();
@@ -7295,7 +7306,7 @@ fn cached_steam_compat_tool_summary(
     }
     if let Some(game) = installed {
         // Share the exact cached inspection and validity used by the picker.
-        return bp.manage.steam_compat_selected_summary(id, game, app);
+        return bp.manage.steam_compat_selection(id, game, app, scope.global_proton.as_deref());
     }
 
     // A metadata-only game uses the same choices as its picker, never a
@@ -7308,14 +7319,15 @@ fn cached_steam_compat_tool_summary(
         entry.probed_at.elapsed() < std::time::Duration::from_secs(10)
             && entry.saved == saved && entry.language == language
     }) {
-        return entry.summary;
+        return (entry.summary, None);
     }
     let sheet = manage::gap5_tool_choices(bp, owner, id, None, app, true);
     let summary = steam_compat_metadata_summary(sheet.current.as_deref(), &sheet.options);
     ui.ctx().data_mut(|d| d.insert_temp(key, SteamCompatDisplayCache {
         probed_at: std::time::Instant::now(), saved: sheet.current, language, summary: summary.clone(),
     }));
-    summary
+    // Metadata alone cannot confirm a blocked Proton launch for an installed copy.
+    (summary, None)
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -8282,17 +8294,20 @@ fn draw_properties_inner(
     let compat_view_clear = primitives::rect_is_finite(orig_view)
         && property_view_clear(bp, ui, id, has_inline_confirm);
     #[cfg(target_os = "linux")]
-    let compat_scope = dropdown_owner.and_then(|owner| {
-        let epoch = property_preference_epoch(Some(owner), f.app.state.steam_id, f.app.state.launch_epoch)?;
-        let copy = match installed.as_ref() {
-            Some(g) if g.app_id == id => Some((g.library.clone(),
-                client::CloudReportSource::capture(owner, epoch, id, &g.install_dir)?)),
-            Some(_) => return None,
-            None => None,
-        };
-        Some(SteamCompatScope { owner, epoch, app: id,
-            visit: (bp.page_focus_epoch, bp.page_since.to_bits()), copy })
-    });
+    let compat_scope = dropdown_owner.filter(|_| bp.manage.property_tab == GamePropertiesTab::Compatibility)
+        .and_then(|owner| {
+            let epoch = property_preference_epoch(Some(owner), f.app.state.steam_id, f.app.state.launch_epoch)?;
+            let copy = match installed.as_ref() {
+                Some(g) if g.app_id == id => Some((g.library.clone(),
+                    client::CloudReportSource::capture(owner, epoch, id, &g.install_dir)?)),
+                Some(_) => return None,
+                None => None,
+            };
+            Some(SteamCompatScope { owner, epoch, app: id,
+                visit: (bp.page_focus_epoch, bp.page_since.to_bits()), copy,
+                global_proton: client::proton_override(),
+            })
+        });
     #[cfg(target_os = "linux")]
     let compat_eligible = compat_scope.is_some();
     #[cfg(not(target_os = "linux"))]
@@ -8304,8 +8319,8 @@ fn draw_properties_inner(
     let (compat_visit, compat_scope_changed, compat_input_ready) = {
         let mut visit = ui.ctx().data(|d| d.get_temp::<SteamCompatVisit>(compat_visit_key)).unwrap_or_default();
         let (down, released) = ui.ctx().input(|input| (input.pointer.any_down(), input.pointer.any_released()));
-        let (changed, ready) = visit.update(compat_scope.clone(), compat_block.is_none(), down, released);
-        if changed {
+        let (changed, ready) = visit.update(compat_scope.clone(), frame, compat_block.is_none(), down, released);
+        if changed && bp.manage.property_tab == GamePropertiesTab::Compatibility {
             refresh_steam_compat_display(ui, bp, f.app.state.steam_id, id);
         }
         ui.ctx().data_mut(|d| d.insert_temp(compat_visit_key, visit.clone()));
@@ -8405,6 +8420,7 @@ fn draw_properties_inner(
                         let scope_is_current = || compat_scope.as_ref().is_some_and(|scope| {
                             scope.app == id && scope.owner == f.app.state.steam_id
                                 && scope.epoch == f.app.state.launch_epoch
+                                && scope.global_proton == client::proton_override()
                                 && scope.copy.as_ref().is_none_or(|(_, copy)| copy.still_current())
                         });
                         match client::runtime_config::set_compat_tool_if_current_with_registration(
@@ -10178,13 +10194,14 @@ fn draw_properties_inner(
                 #[cfg(test)]
                 let show_all = show_all.or_else(|| compat_scope.as_ref().and_then(|_|
                     f.app.properties_compatibility_fixture_show_all()));
-                let summary = owned.as_ref().zip(compat_scope.as_ref()).map(|(app, scope)| {
-                    cached_steam_compat_tool_summary(ui, bp, scope.owner, id, installed.as_ref(), app)
+                let selection = owned.as_ref().zip(compat_scope.as_ref()).map(|(app, scope)| {
+                    cached_steam_compat_selection(ui, bp, scope, installed.as_ref(), app)
                 });
-                let summary = summary.as_deref().filter(|s|
+                let summary = selection.as_ref().map(|(saved, _)| saved.as_str()).filter(|s|
                     compat_block.is_none() || *s != t!("Unavailable"));
-                let unavailable = if compat_block.is_none() && (show_all == Some(true)
-                    || summary == Some(t!("Unavailable")))
+                let inherited_note = selection.as_ref().and_then(|(_, inherited)| *inherited);
+                let unavailable = if inherited_note.is_none() && compat_block.is_none()
+                    && (show_all == Some(true) || summary == Some(t!("Unavailable")))
                 {
                     owned.as_ref().zip(compat_scope.as_ref()).and_then(|(app, scope)| {
                         // The incompatible/stale names are a reason on the
@@ -10193,6 +10210,8 @@ fn draw_properties_inner(
                             app, show_all.unwrap_or(false)).into_iter().next()
                     })
                 } else { None };
+                let blocked_note = inherited_note.zip(compat_block)
+                    .map(|(inherited, block)| format!("{inherited} · {block}"));
                 let (next_y, outcome) = paint_steam_play_compatibility_rows(
                     ui,
                     &mut bp.focus,
@@ -10203,8 +10222,8 @@ fn draw_properties_inner(
                     opener,
                     all_key,
                     summary,
-                    unavailable.as_deref(),
-                    compat_block,
+                    inherited_note.or(unavailable.as_deref()),
+                    blocked_note.as_deref().or(compat_block),
                     false,
                     show_all,
                     odin_body,
@@ -13656,20 +13675,117 @@ mod tests {
 
     #[test]
     fn w41_shared_compatibility_filter_does_not_let_a_new_visit_inherit_a_gesture() {
-        let first = SteamCompatScope { owner: 7, epoch: 3, app: 42, visit: (1, 2), copy: None };
+        let first = SteamCompatScope { owner: 7, epoch: 3, app: 42, visit: (1, 2), copy: None, global_proton: None };
         let mut view = SteamCompatVisit::default();
-        assert_eq!(view.update(Some(first.clone()), true, false, false), (true, false));
+        assert_eq!(view.update(Some(first.clone()), 1, true, false, false), (true, false));
         let original = view.generation;
-        assert_eq!(view.update(Some(first.clone()), false, true, false), (false, false));
-        assert_eq!(view.update(Some(first.clone()), true, false, true), (false, false));
-        assert_eq!(view.update(Some(first.clone()), true, false, false), (false, true));
+        assert_eq!(view.update(Some(first.clone()), 2, false, true, false), (false, false));
+        assert_eq!(view.update(Some(first.clone()), 3, true, false, true), (false, false));
+        assert_eq!(view.update(Some(first.clone()), 4, true, false, false), (false, true));
         assert_eq!(view.generation, original);
         let reload = SteamCompatScope { epoch: 4, ..first.clone() };
-        assert_eq!(view.update(Some(reload.clone()), false, false, false), (true, false));
+        assert_eq!(view.update(Some(reload.clone()), 5, false, false, false), (true, false));
         assert_ne!(view.generation, original, "a sheet from the old login is stale");
-        assert_eq!(view.update(Some(reload), true, false, false), (false, true));
-        assert_eq!(view.update(None, false, true, false), (true, false));
-        assert_eq!(view.update(Some(first), true, false, true), (true, false));
+        assert_eq!(view.update(Some(reload), 6, true, false, false), (false, true));
+        assert_eq!(view.update(None, 7, false, true, false), (true, false));
+        assert_eq!(view.update(Some(first), 8, true, false, true), (true, false));
+    }
+
+    #[test]
+    fn w52_game_compat_inherited_retires_old_scope_and_held_edges() {
+        let first = SteamCompatScope {
+            owner: 7, epoch: 3, app: 42, visit: (1, 2), copy: None,
+            global_proton: Some("fixture-tool-a".into()),
+        };
+        for updated in [
+            SteamCompatScope { owner: 9, ..first.clone() },
+            SteamCompatScope { epoch: 4, ..first.clone() },
+            SteamCompatScope { app: 43, ..first.clone() },
+            SteamCompatScope { visit: (2, 3), ..first.clone() },
+            SteamCompatScope { global_proton: Some("fixture-tool-b".into()), ..first.clone() },
+            SteamCompatScope { global_proton: None, ..first.clone() },
+        ] {
+            let mut visit = SteamCompatVisit::default();
+            assert_eq!(visit.update(Some(first.clone()), 1, true, false, false), (true, false));
+            assert_eq!(visit.update(Some(first.clone()), 2, true, true, false), (false, true));
+            let old = visit.generation;
+            assert_eq!(visit.update(Some(updated.clone()), 3, true, true, false), (true, false));
+            assert_ne!(visit.generation, old);
+            assert_eq!(visit.update(Some(updated.clone()), 4, true, false, true), (false, false));
+            assert_eq!(visit.update(Some(updated.clone()), 4, true, false, true), (false, false),
+                "a second layout pass must not unquarantine the stale release");
+            assert_eq!(visit.update(Some(updated), 5, true, false, false), (false, true));
+        }
+
+        let mut visit = SteamCompatVisit::default();
+        visit.update(Some(first.clone()), 1, true, false, false);
+        let old = visit.generation;
+        assert_eq!(visit.update(Some(first.clone()), 5, true, false, true), (true, false));
+        assert_ne!(visit.generation, old, "hidden frames end a visit even for the same AppID");
+        assert_eq!(visit.update(Some(first.clone()), 5, true, false, false), (false, false),
+            "same-frame replay must not restore a controller edge");
+        assert_eq!(visit.update(Some(first.clone()), 6, true, false, false), (false, true));
+        assert_eq!(visit.update(None, 7, false, false, false), (true, false));
+        assert_eq!(visit.update(Some(first), 8, true, false, false), (true, false));
+    }
+
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    #[test]
+    fn w52_game_compat_inherited_retires_other_copies_of_the_same_app() {
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let fixture_copy = |dir: &std::path::Path| {
+            Some((dir.to_path_buf(), client::CloudReportSource::capture(7, 3, 42, dir).unwrap()))
+        };
+        let first = SteamCompatScope {
+            owner: 7, epoch: 3, app: 42, visit: (1, 2), copy: fixture_copy(a.path()),
+            global_proton: Some("fixture-tool-a".into()),
+        };
+        let second = SteamCompatScope { copy: fixture_copy(b.path()), ..first.clone() };
+        let mut view = SteamCompatVisit::default();
+        assert_eq!(view.update(Some(first), 1, true, false, false), (true, false));
+        let old = view.generation;
+        assert_eq!(view.update(Some(second.clone()), 2, true, false, true), (true, false));
+        assert_ne!(view.generation, old);
+        assert_eq!(view.update(Some(second), 3, true, false, false), (false, true));
+    }
+
+    #[test]
+    fn w52_game_compat_inherited_note_does_not_replace_the_saved_value_or_picker() {
+        let shown = t!("Automatic");
+        let note = "Settings tool unavailable";
+        for odin in [false, true] {
+            for s in [1.0, 1.25, 1.42, 1.5] {
+                for allowed in [true, false] {
+                    let ctx = egui::Context::default();
+                    let viewport = Rect::from_min_size(Pos2::ZERO, vec2(1320.0, 720.0));
+                    let a = Id::unique("w52-inherited-selector");
+                    let b = Id::unique("w52-inherited-show-all");
+                    let unavailable = format!("{note} · {}", t!("Busy"));
+                    let blocked = (!allowed).then_some(unavailable.as_str());
+                    let mut focus = Focus::default();
+                    for press in [false, true] {
+                        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
+                            focus.current = Some(a);
+                            focus.begin(ui, None, press);
+                            let (_, action) = paint_steam_play_compatibility_rows(
+                                ui, &mut focus, viewport, 10.0, 12.0, 1250.0, a, b, Some(shown),
+                                Some(note), blocked, false, Some(false), odin,
+                                52.0 * s, (45.0 * s, 64.0 * s, 35.0 * s, 5.0 * s), s,
+                            );
+                            assert_eq!(action.open_tool_picker, allowed && press);
+                            assert!(!action.toggled_show_all);
+                            assert_eq!(focus.exists(a), allowed);
+                            assert_eq!(focus.exists(b), allowed);
+                        });
+                        out.textures_delta.clear();
+                        let labels = collect_text_strings(&out.shapes);
+                        assert!(labels.iter().any(|label| label == shown));
+                        assert!(labels.iter().any(|label| label == blocked.unwrap_or(note)));
+                    }
+                }
+            }
+        }
     }
 
     #[cfg(all(test, target_os = "linux"))]
