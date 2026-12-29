@@ -863,7 +863,16 @@ fn game_cap_choices_for_pixels(pixels: Option<(u32,u32)>) -> Vec<(crate::app::Re
         order.insert(1,p);
     }
     order.into_iter().map(|preset|{
-        let extra=matches!(preset,Wxga|Qhd|Uhd)&&Some(preset)!=recommended;
+        // Classify only the launcher-supported presets using the current,
+        // verified output pixels. A missing witness keeps the compact legacy
+        // catalogue, never inventing a recommendation or mode.
+        let extra = match (preset.dimensions(), pixels.filter(|&(w,h)| w > 0 && h > 0)) {
+            (None, _) => false,
+            (Some((w,h)), Some((nw,nh))) => !(Some(preset) == recommended
+                || (w <= nw && h <= nh
+                    && (w as f64 / h as f64 - nw as f64 / nh as f64).abs() < 0.001)),
+            (Some(_), None) => matches!(preset,Wxga|Qhd|Uhd),
+        };
         let key=format!("game-cap:{}{}",if extra{"extra:"}else{""},preset.wire().unwrap_or("default"));
         let label=match (preset,pixels) {
             // Default remains no global cap. Native describes observed pixels,
@@ -1969,6 +1978,27 @@ mod resolution_contract_tests {
         assert_eq!(choices[0].2,t!("Default"));
         assert!(!choices.iter().any(|e|e.2.contains(t!("Recommended"))));
         assert!(choices.iter().any(|e|e.0==Sd360 && e.1=="game-cap:640x360"));
+    }
+
+    #[test]
+    fn w52_game_cap_groups_only_supported_values_using_verified_output_pixels() {
+        use crate::app::ResolutionPreset::*;
+        for (pixels, primary) in [
+            (None, vec![Default,FullHd,HdPlus,Hd,Sd576,Sd450,Sd360]),
+            (Some((1920,1080)), vec![Default,FullHd,HdPlus,Hd,Sd576,Sd450,Sd360]),
+            (Some((1280,720)), vec![Default,Hd,Sd576,Sd450,Sd360]),
+            (Some((1280,800)), vec![Default,Wxga]),
+            (Some((1080,1920)), vec![Default]),
+            (Some((3840,2160)), vec![Default,Uhd,FullHd,HdPlus,Hd,Sd576,Sd450,Sd360,Qhd]),
+        ] {
+            let choices = game_cap_choices_for_pixels(pixels);
+            assert_eq!(choices.len(), RESOLUTION_PRESETS.len());
+            for preset in RESOLUTION_PRESETS {
+                assert_eq!(choices.iter().filter(|(p,_,_)| *p==preset).count(),1);
+            }
+            assert_eq!(choices.iter().filter(|(_,key,_)| !key.starts_with("game-cap:extra:"))
+                .map(|(p,_,_)| *p).collect::<Vec<_>>(), primary);
+        }
     }
 
     #[test]
