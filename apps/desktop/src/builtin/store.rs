@@ -297,6 +297,7 @@ pub struct Store {
     suggest: suggest::Suggest,
     /// Active microtrailer hovering on a store card.
     micro: micro::Micro,
+    micro_preferences: micro::Preferences,
     /// Points Shop catalog state.
     points: points::Points,
     /// Discovery Queue walkthrough state.
@@ -417,6 +418,7 @@ impl Store {
             bar_query: String::new(),
             suggest: Default::default(),
             micro: Default::default(),
+            micro_preferences: Default::default(),
             points: Default::default(),
             discovery: None,
             discovery_skip: None,
@@ -799,7 +801,8 @@ impl Store {
         self.cart_browser = None;
         self.cart_popup = None;
         self.gift = None;
-        self.micro = Default::default();
+        // Shared card previews retire in micro_end_frame, including native
+        // Store Tab draws that do not renew the desktop page lifetime.
         self.stop_trailer();
         self.discovery_skip = None;
         self.discovery_bp_pending = None;
@@ -817,6 +820,7 @@ impl Store {
         self.online = false;
         self.stop_trailer();
         self.micro = Default::default();
+        self.micro_preferences = Default::default();
         self.suggest.close(&mut self.bar_query);
         self.suggest = Default::default();
         self.discovery_skip = None;
@@ -1335,6 +1339,7 @@ impl Extension for Store {
 
     fn on_event(&mut self, event: &client::Event, ctx: &mut Ctx) {
         self.online = ctx.state.online();
+        self.sync_micro_scope(ctx.state);
         if matches!(event, client::Event::Link(link) if *link != client::Link::Online) {
             self.cancel_transient_on_offline();
         } else if matches!(event, client::Event::LaunchEpoch { .. }) {
@@ -1492,6 +1497,7 @@ impl Extension for Store {
             self.home_platforms.attach(ids, slot);
         }
         // Registry ticks follow both desktop and Big Picture rendering.
+        self.tick_micro_preferences(ctx);
         self.micro_end_frame();
         if !std::mem::take(&mut self.trailer_drawn) {
             self.stop_trailer();
@@ -1512,6 +1518,7 @@ impl Extension for Store {
     fn page(&mut self, _page: &str, ui: &mut Ui, ctx: &mut Ctx) {
         self.drawn_frame = self.frames;
         self.online = ctx.state.online();
+        self.sync_micro_scope(ctx.state);
         let language = i18n::language().steam_name();
         let scope = classic_recs_scope(ctx.state, language);
         self.reset_personal_scope(scope);
@@ -2928,7 +2935,7 @@ impl Store {
     {
         let (r, img) = card_with_price(ui, t, item, width, owned, price);
         if self.online {
-            self.micro(ui, item.app_id, img, CornerRadius { nw: t.radius, ne: t.radius, sw: 0, se: 0 }, r.hovered());
+            self.micro(ui, item.app_id, r.id, img, CornerRadius { nw: t.radius, ne: t.radius, sw: 0, se: 0 }, r.hovered());
         } else {
             self.micro = Default::default();
         }
