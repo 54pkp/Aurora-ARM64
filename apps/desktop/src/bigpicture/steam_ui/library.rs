@@ -76,11 +76,11 @@ pub(crate) enum DeckFilter {
 
 fn steamos_filter_labels(lang: i18n::Lang) -> [&'static str; 4] {
     match lang {
-        i18n::Lang::English => ["SteamOS compatibility", "Compatible", "Compatible + untested", "All games"],
-        i18n::Lang::SimplifiedChinese => ["SteamOS 兼容性", "兼容", "兼容 + 未经测试", "所有游戏"],
-        i18n::Lang::French => ["Compatibilité SteamOS", "Compatibles", "Compatibles + non testés", "Tous les jeux"],
-        i18n::Lang::Spanish => ["Compatibilidad con SteamOS", "Compatibles", "Compatibles + sin probar", "Todos los juegos"],
-        i18n::Lang::Russian => ["Совместимость со SteamOS", "Совместимые", "Совместимые и непроверенные", "Все игры"],
+        i18n::Lang::English => ["SteamOS compatibility:", "Compatible games only", "Compatible or untested", "All games"],
+        i18n::Lang::SimplifiedChinese => ["SteamOS 兼容性：", "只显示兼容游戏", "兼容或未经测试", "所有游戏"],
+        i18n::Lang::French => ["Compatibilité SteamOS\u{a0}:", "Jeux compatibles uniquement", "Compatibles ou non testés", "Tous les jeux"],
+        i18n::Lang::Spanish => ["Compatibilidad con SteamOS:", "Solo juegos compatibles", "Compatibles o no probados", "Todos los juegos"],
+        i18n::Lang::Russian => ["Совместимость со SteamOS:", "Только совместимые игры", "Совместимые и непроверенные", "Все игры"],
     }
 }
 

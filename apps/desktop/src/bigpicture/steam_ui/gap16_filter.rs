@@ -1139,6 +1139,17 @@ fn wrapped_row_text(p: &Painter, rect: Rect, label: &str, size: f32, ink: Color3
     p.galley(pos2(rect.left(), rect.center().y - galley.size().y / 2.0), galley, ink);
 }
 
+fn filter_text_block(
+    p: &Painter, text: &str, font_id: egui::FontId, line_height: f32, width: f32, color: Color32,
+) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = width.max(1.0);
+    job.append(text, 0.0, egui::TextFormat {
+        font_id, color, line_height: Some(line_height), ..Default::default()
+    });
+    p.layout_job(job)
+}
+
 /// Reserve the complete three-status column even for wrapped translations.
 /// At exceptionally narrow widths shrink the graphic unit, not the text font,
 /// so the labels still wrap in a disjoint positive column.
@@ -1305,11 +1316,19 @@ fn draw_steamos_filter_row(body: &Ui, p: &Painter, focus: &mut Focus,
     y: f32, row_h: f32, s: f32, normal: Color32, mode: SteamOsFilter, label: &str,
     desc: &str, chosen: bool, blocked: bool, live_input: Option<&mut FilterDrawerInput>) -> (Rect, bool) {
     let columns = SteamosRowColumns::new(viewport.width(), s);
-    let label_h = row_h.max(row_text_height(p, columns.text_width(), label, 17.0*s, 8.0*s));
-    let desc_h = if chosen {
-        (24.0*s).max(row_text_height(p, columns.text_width(), desc, 13.0*s, 6.0*s))
-    } else { 0.0 };
-    let r = Rect::from_min_size(pos2(viewport.left(), y), vec2(viewport.width(), label_h + desc_h));
+    let title = filter_text_block(p, label, w::font(16.0 * s), 24.0 * s,
+        columns.text_width(), Color32::PLACEHOLDER);
+    let description = (chosen && !desc.is_empty()).then(|| filter_text_block(
+        p, desc, w::font(14.0 * s), 21.0 * s, columns.text_width(), Color32::PLACEHOLDER,
+    ));
+    let block_h = title.size().y + description.as_ref().map_or(0.0, |galley| galley.size().y);
+    let height = row_h.max(block_h + 16.0 * s);
+    let r = Rect::from_min_size(pos2(viewport.left(), y), vec2(viewport.width(), height));
+    let accessible_label = if description.is_some() {
+        std::borrow::Cow::Owned(format!("{label}. {desc}"))
+    } else {
+        std::borrow::Cow::Borrowed(label)
+    };
     // Single whole-row radio and interaction. The three icon slots are paint-only.
     let id = steamos_filter_id(mode);
     let clip = viewport.intersect(body.clip_rect()).intersect(p.clip_rect());
@@ -1317,10 +1336,10 @@ fn draw_steamos_filter_row(body: &Ui, p: &Painter, focus: &mut Focus,
     let p = &clipped_painter;
     let activated = if let Some(input) = live_input {
         input.control(body, focus, id, r, clip, blocked,
-            |focus| facet_hit(body, focus, id, r, clip, label, egui::Role::RadioButton, chosen, true)).1
+            |focus| facet_hit(body, focus, id, r, clip, &accessible_label, egui::Role::RadioButton, chosen, true)).1
     } else {
         let previous_focus = (focus.current, focus.by_pointer);
-        let hit = facet_hit(body, focus, id, r, clip, label, egui::Role::RadioButton, chosen, true);
+        let hit = facet_hit(body, focus, id, r, clip, &accessible_label, egui::Role::RadioButton, chosen, true);
         let eligible = !blocked && body.is_enabled() && actionable(r, clip);
         let activated = tap.accepts(body, hit.as_ref(), eligible);
         if !activated && hit.as_ref().and_then(|hit| hit.response.as_ref())
@@ -1339,12 +1358,20 @@ fn draw_steamos_filter_row(body: &Ui, p: &Painter, focus: &mut Focus,
     let c = columns.indicator(r, clip);
     p.circle_filled(c, 8.0*columns.unit, if chosen { CHECK } else { SpPalette::GREYNEUTRAL_2 });
     if chosen { p.circle_filled(c, 4.0*columns.unit, bg); }
-    let label_rect = columns.text_rect(r, r.top(), r.top()+label_h);
-    wrapped_row_text(&p.with_clip_rect(label_rect), label_rect, label, 17.0*s, ink);
-    if chosen {
-        let desc_rect = columns.text_rect(r, r.top()+label_h, r.bottom());
-        wrapped_row_text(&p.with_clip_rect(desc_rect), desc_rect, desc, 13.0*s,
-            if focused { FOCUS } else { MUTED });
+    // The selected explanation follows the actual last title line, not
+    // the center of a separate fixed-height band. Measure and paint the
+    // same galleys inside the one actionable radio.
+    let top = r.center().y - block_h * 0.5;
+    let split = top + title.size().y;
+    let label_rect = columns.text_rect(r, top, split);
+    let title_origin = label_rect.min - title.rect.min.to_vec2();
+    p.with_clip_rect(label_rect).galley(title_origin, title, ink);
+    if let Some(description) = description {
+        let desc_ink = if normal == Color32::WHITE { ink }
+            else if focused { Color32::from_rgb(103, 112, 123) } else { MUTED };
+        let desc_rect = columns.text_rect(r, split, split + description.size().y);
+        let desc_origin = desc_rect.min - description.rect.min.to_vec2();
+        p.with_clip_rect(desc_rect).galley(desc_origin, description, desc_ink);
     }
     paint_steamos_statuses(p, columns.icons(r, clip), mode, focused, normal);
     (r, activated && !chosen)
@@ -1360,7 +1387,7 @@ fn deck_disclosure_rows(p: &Painter, viewport: Rect, y: f32, radio_h: f32, s: f3
     let width = x1 - x0;
     let title_h = (32.0 * s).max(row_text_height(p, width, title, 16.0 * s, 8.0 * s));
     let desc_h = (radio_h + 21.0 * s - title_h)
-        .max(row_text_height(p, width, description, 13.0 * s, 6.0 * s));
+        .max(row_text_height(p, width, description, 14.0 * s, 6.0 * s));
     let split = y + title_h;
     let bottom = split + desc_h;
     let row = Rect::from_min_max(pos2(viewport.left(), y), pos2(viewport.right(), bottom));
@@ -1502,6 +1529,19 @@ fn pending_facet_count(draft: &FilterDraft, sort: LibrarySortMode) -> usize {
 // as the translated sentence. It never becomes a separate right-aligned
 // footer prompt, clickable control, or fixed-width locale spacer.
 const FILTER_HINT_OBJECT: &str = "\u{fffc}";
+
+// Same supported locales as the native SteamOS radio labels. Describe this
+// sheet's actual two-way shortcut and staged Apply rather than suggesting
+// that the shortcut is the only way out, or that it commits the draft.
+fn filter_shortcut_copy(lang: i18n::Lang) -> &'static str {
+    match lang {
+        i18n::Lang::English => "Use {key} to open or close this panel. Only Apply updates library views.",
+        i18n::Lang::SimplifiedChinese => "按 {key} 打开或关闭面板。只有选择“应用”才会更新库视图。",
+        i18n::Lang::French => "Ouvrez ou fermez le panneau avec {key}. Seul « Appliquer » met à jour les vues de la bibliothèque.",
+        i18n::Lang::Spanish => "Abre o cierra el panel con {key}. Solo «Aplicar» actualiza las vistas de la biblioteca.",
+        i18n::Lang::Russian => "Нажмите {key}, чтобы открыть или закрыть панель. Виды библиотеки обновляет только «Применить».",
+    }
+}
 
 struct FilterIntro {
     text: String,
@@ -1759,22 +1799,29 @@ pub(super) fn draw_centered_live(state:&mut LibraryFilterDrawerState,ui:&mut Ui,
     let normal=if high{Color32::WHITE}else{INK};
     let mut action=None;
     let mut enter_group=None;
-    let title=w::font_bold(26.0*s);
-    paint::line(&paintp,pos2(viewport.left(),y),Align2::LEFT_TOP,t!("Library filters|library-filter"),title,Color32::WHITE,viewport.width());
-    y+=38.0*s;
+    let lang = i18n::language();
+    let text_width = filter_intro_width(viewport, s);
+    let title = t!("Library filters|library-filter");
+    let title_galley = filter_text_block(&paintp, title, w::font_bold(26.0 * s),
+        32.5 * s, text_width, Color32::WHITE);
+    let title = paint::line_galley(&paintp, pos2(viewport.left(), y), Align2::LEFT_TOP,
+        title, title_galley, Color32::WHITE);
+    y = title.bottom() + 5.0 * s;
     let info_label=format!("{} {}", t!("Choose which games to show in your library and collections."),
         t!("These filters affect all library views and collections."));
-    let hint=t!("Press {key} to close and discard unsaved changes.", key = FILTER_HINT_OBJECT);
+    let hint = filter_shortcut_copy(lang).replace("{key}", FILTER_HINT_OBJECT);
     let hint_family=live_filter_hint(ui,m);
     let intro_ink=if high { Color32::WHITE } else { Color32::from_rgb(184,188,191) };
-    let intro=layout_filter_intro(&paintp,filter_intro_width(viewport,s),s,&info_label,
+    let intro=layout_filter_intro(&paintp,text_width,s,&info_label,
         hint_family.map(|family|(family,hint.as_str())),intro_ink);
     let info=paint_filter_intro(&paintp,pos2(viewport.left(),y),intro,s,intro_ink);
     y=info.bottom()+4.0*s;
-    let [heading,compatible,untested,all]=steamos_filter_labels(i18n::language());
-    let heading_h=row_text_height(&paintp,viewport.width(),heading,17.0*s,8.0*s).max(26.0*s);
-    wrapped_row_text(&paintp,Rect::from_min_size(pos2(viewport.left(),y),vec2(viewport.width(),heading_h)),heading,17.0*s,normal);
-    y+=heading_h;
+    let [heading,compatible,untested,all]=steamos_filter_labels(lang);
+    let heading_galley = filter_text_block(&paintp, heading, w::font(16.0 * s),
+        24.0 * s, text_width, normal);
+    let heading = paint::line_galley(&paintp, pos2(viewport.left(), y), Align2::LEFT_TOP,
+        heading, heading_galley, normal);
+    y = heading.bottom() + 2.0 * s;
     for (index, (mode, label)) in SteamOsFilter::MODES.into_iter().zip([compatible,untested,all]).enumerate() {
         let chosen=selection.steamos==mode;
         let desc=match mode{
@@ -1810,8 +1857,9 @@ pub(super) fn draw_centered_live(state:&mut LibraryFilterDrawerState,ui:&mut Ui,
         if deck_focused { Color32::WHITE } else { SpPalette::GREYNEUTRAL_6 });
     wrapped_row_text(&paintp.with_clip_rect(deck_title), deck_title, deck_label, 16.0*s,
         if deck_focused { FOCUS } else { normal });
-    wrapped_row_text(&paintp.with_clip_rect(deck_details), deck_details, &deck_desc, 13.0*s,
-        if deck_focused { FOCUS } else { MUTED });
+    wrapped_row_text(&paintp.with_clip_rect(deck_details), deck_details, &deck_desc, 14.0*s,
+        if deck_focused { if high { SpPalette::FOCUS_INK } else { FOCUS } }
+        else if high { normal } else { MUTED });
     y=deck.bottom()+gap;
     if scope_hint_for(m.active_tab,selection.install)==Some(InstallScope::InstalledLocal) {
         y=inline_installed_summary(&paintp,viewport,y,s,normal)+gap;
@@ -2142,6 +2190,61 @@ mod w40_library_filter_tests {
     }
 
     #[test]
+    fn w52_filter_intro_guides_five_locales_with_real_keycaps_and_measured_title() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 900.0));
+        let mut measured = Vec::new();
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let p = ui.painter();
+            for lang in i18n::Lang::ALL {
+                let tr = |text| i18n::tr_for_language(lang, text);
+                let title = tr("Library filters|library-filter");
+                let base = format!("{} {}", tr("Choose which games to show in your library and collections."),
+                    tr("These filters affect all library views and collections."));
+                let shortcut = filter_shortcut_copy(lang).replace("{key}", FILTER_HINT_OBJECT);
+                for scale in [1.0_f32, 1.42, 1.5] {
+                    for (family, width, ink) in [
+                        (GlyphFamily::Keyboard, 582.0 * scale, INK),
+                        (GlyphFamily::SteamDeck, 188.0, Color32::WHITE),
+                        (GlyphFamily::Xbox, 188.0, INK),
+                    ] {
+                        let viewport = Rect::from_min_size(pos2(30.0, 40.0), vec2(width, 820.0));
+                        let available = filter_intro_width(viewport, scale);
+                        let title_galley = filter_text_block(p, title, w::font_bold(26.0 * scale),
+                            32.5 * scale, available, Color32::WHITE);
+                        let bold = title_galley.job.sections[0].format.font_id == w::font_bold(26.0 * scale)
+                            && !title_galley.elided;
+                        let title_rect = paint::line_galley(p, viewport.min, Align2::LEFT_TOP,
+                            title, title_galley, Color32::WHITE);
+                        let intro = layout_filter_intro(p, available, scale, &base, Some((family, &shortcut)), ink);
+                        let key = if family == GlyphFamily::Keyboard { "F3" } else { "X" };
+                        let key_matches = intro.badge.is_some_and(|(badge, glyph, actual)| {
+                            actual == family && badge.is_positive() && badge.right() <= available + 0.5
+                                && match glyph {
+                                    SteamGlyph::KeyCap("F3") => family == GlyphFamily::Keyboard,
+                                    _ => family != GlyphFamily::Keyboard,
+                                }
+                        });
+                        let guide = shortcut.contains(tr("Apply")) && intro.text == format!("{base} {}", shortcut.replace(FILTER_HINT_OBJECT, key))
+                            && !intro.galley.elided && intro.galley.job.sections[0].format.font_id == w::font(14.0 * scale)
+                            && intro.galley.job.sections[0].format.color == ink;
+                        let intro_rect = paint_filter_intro(p, pos2(viewport.left(), title_rect.bottom() + 5.0 * scale),
+                            intro, scale, ink);
+                        measured.push((bold, guide, key_matches, title_rect, intro_rect, available, viewport.left()));
+                    }
+                }
+            }
+        });
+        out.textures_delta.clear();
+        assert_eq!(measured.len(), 5 * 3 * 3);
+        for (bold, guide, key_matches, title, intro, available, left) in measured {
+            assert!(bold && guide && key_matches);
+            assert!(title.bottom() < intro.top());
+            assert!(title.right() <= left + available + 0.5 && intro.right() <= left + available + 0.5);
+        }
+    }
+
+    #[test]
     fn w50_filter_f3_current_front_edge_only_discards_without_applying() {
         use egui::{Event,Key,Modifiers};
         let ctx=egui::Context::default();
@@ -2279,6 +2382,20 @@ mod w40_library_filter_tests {
             assert_eq!(draw(&mut drawer, vec![wheel(), f3(true)]), (None, false));
             assert!(drawer.draft_dirty(), "mixed wheel/F3 must not discard pending edits");
             assert_eq!(m.steamos_filter, SteamOsFilter::All, "no action was applied");
+            assert_eq!(draw(&mut drawer, vec![f3(false)]), (None, false));
+            for _ in 0..64 {
+                assert_eq!(draw(&mut drawer, vec![]), (None, false));
+                assert!(drawer.draft_dirty(), "scroll/repaint alone must not apply or cancel");
+                if (drawer.scroll.pos - drawer.scroll.target).abs() <= 0.5
+                    && !ctx.input(library_vertical_wheel_active)
+                {
+                    break;
+                }
+            }
+            assert_eq!(draw(&mut drawer, vec![f3(true)]), (None, true),
+                "a new shortcut edge after the focused row settles is explicit Cancel");
+            assert!(!drawer.draft_dirty());
+            assert_eq!(m.steamos_filter, SteamOsFilter::All, "closing did not commit");
         }
     }
 
