@@ -3457,6 +3457,19 @@ impl Client {
         -> Option<model::voice::VoiceRoomTicket> {
         self.voice_rooms.ticket(expected, group, room)
     }
+    /// Submit this exact call generation. None means the command was not
+    /// queued. A returned receipt observes only this submission, never a
+    /// generic voice diagnostic or the outcome of a subsequent retry.
+    pub fn try_leave_voice_call(&self, call: model::voice::VoiceCallScope) -> Option<voice::LeaveReceipt> {
+        let ClientTx::Engine(tx, inbox) = &self.tx else { return None; };
+        if call.session.account == 0 || call.session.epoch == 0 || call.generation == 0 { return None; }
+        let (delivery, receipt) = voice::LeaveDelivery::new(call);
+        let mut item = session::Queued::new(Command::VoiceScoped(call, model::voice::VoiceOp::Leave), inbox);
+        item.voice_leave = Some(delivery);
+        tx.send(item).ok()?;
+        Some(receipt)
+    }
+
     pub fn try_join_voice_room(&self, ticket: model::voice::VoiceRoomTicket) -> bool {
         matches!(&self.tx, ClientTx::Engine(..)) && self.voice_rooms.matches(ticket)
             && self.send_with_review(Command::VoiceRoomJoinScoped(ticket), None)
