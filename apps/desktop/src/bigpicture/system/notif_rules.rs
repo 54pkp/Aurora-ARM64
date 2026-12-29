@@ -685,7 +685,14 @@ impl NotificationPolicy {
         {
             for channel in APP_CHANNELS {
                 if let Some(value) = overrides.get(channel) {
-                    channel.set(&mut rule, value);
+                    // A title can further restrict in-game delivery, not
+                    // lift the category's while-playing gate. Keep the stored
+                    // override so it still applies if the global gate reopens.
+                    let effective = match channel {
+                        PresentationChannel::WhilePlaying => rule.show_in_game && value,
+                        _ => value,
+                    };
+                    channel.set(&mut rule, effective);
                 }
             }
         }
@@ -1411,6 +1418,51 @@ mod tests {
         audible.do_not_disturb = true;
         assert!(!audible.allows_sound_for(AchievementUnlocked, false, Some(app)));
         assert!(!audible.allows_category_for(AchievementUnlocked, false, Some(app)));
+    }
+
+    #[test]
+    fn w52_app_notification_on_does_not_raise_the_in_game_ceiling() {
+        use NotificationCategory::{AchievementUnlocked, RecordingSaved, ScreenshotSaved};
+        use PresentationChannel::{Popup, Sound, WhilePlaying};
+
+        let app = AppNotificationKey::new(7, 12).unwrap();
+        let other_app = AppNotificationKey::new(7, 13).unwrap();
+        let other_owner = AppNotificationKey::new(8, 12).unwrap();
+        for category in [AchievementUnlocked, RecordingSaved, ScreenshotSaved] {
+            let mut raw = serde_json::json!({"future": {"untouched": true}});
+            let mut policy: NotificationPolicy = serde_json::from_value(raw.clone()).unwrap();
+            for channel in [Popup, Sound, WhilePlaying] {
+                policy = edit_latest(&mut raw, &policy, &policy,
+                    PolicyEdit::AppCell(app, category, channel, Some(true))).unwrap();
+            }
+            let written = edit_latest(&mut raw, &policy, &policy,
+                PolicyEdit::Cell(category, WhilePlaying, false)).unwrap();
+            let mut policy: NotificationPolicy = serde_json::from_value(raw.clone()).unwrap();
+            assert_eq!(policy, written);
+            assert_eq!(policy.app_cell_value(app, category, WhilePlaying), Some(true));
+            for scope in [Some(app), Some(other_app), Some(other_owner), None] {
+                assert!(!policy.allows_category_for(category, true, scope));
+                assert!(!policy.allows_sound_for(category, true, scope));
+            }
+            assert!(policy.allows_category_for(category, false, Some(app)));
+            assert!(policy.allows_sound_for(category, false, Some(app)));
+
+            policy = edit_latest(&mut raw, &policy, &policy,
+                PolicyEdit::Cell(category, WhilePlaying, true)).unwrap();
+            assert!(policy.allows_category_for(category, true, Some(app)));
+            assert!(policy.allows_sound_for(category, true, Some(app)));
+            policy = edit_latest(&mut raw, &policy, &policy,
+                PolicyEdit::AppCell(app, category, WhilePlaying, Some(false))).unwrap();
+            assert!(!policy.allows_category_for(category, true, Some(app)));
+            assert!(!policy.allows_sound_for(category, true, Some(app)));
+            assert!(policy.allows_category_for(category, true, Some(other_app)));
+            assert!(policy.allows_sound_for(category, true, Some(other_owner)));
+            policy = edit_latest(&mut raw, &policy, &policy,
+                PolicyEdit::AppCell(app, category, WhilePlaying, None)).unwrap();
+            assert!(policy.allows_category_for(category, true, Some(app)));
+            assert_eq!(policy.app_cell_value(app, category, WhilePlaying), None);
+            assert_eq!(raw["future"]["untouched"], true);
+        }
     }
 
     #[test]
