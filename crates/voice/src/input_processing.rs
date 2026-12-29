@@ -1,7 +1,39 @@
 // SPDX-License-Identifier: MIT
-//! Call-local processing of permitted 48 kHz mono input. This is a level gate
-//! and bounded automatic gain, not an echo canceller or a noise suppressor.
+//! Permitted 48 kHz mono input: legacy gate/AGC and independent duplex effects.
 use crate::codec::{FRAME, SAMPLE_RATE};
+
+mod echo;
+mod noise;
+
+const _: () = assert!(SAMPLE_RATE == 48_000 && FRAME == 960);
+pub(crate) const PLAYED_WINDOW: usize = echo::WINDOW;
+
+/// Independent opt-ins. Configured is not evidence that any PCM was processed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DuplexConfig {
+    pub echo_cancellation: bool,
+    pub noise_suppression: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct DuplexFilters {
+    echo: echo::Echo,
+    noise: noise::Noise,
+}
+impl DuplexFilters {
+    pub(crate) fn prepare() {
+        noise::Noise::prepare();
+    }
+    pub(crate) fn clear_echo(&mut self) {
+        self.echo = echo::Echo::default();
+    }
+    pub(crate) fn echo(&mut self, mic: &mut [f32; FRAME], played: &[f32; PLAYED_WINDOW]) -> bool {
+        self.echo.process(mic, played)
+    }
+    pub(crate) fn noise(&mut self, mic: &mut [f32; FRAME]) -> bool {
+        self.noise.process(mic)
+    }
+}
 
 /// Transmission threshold. Low is retained for legacy saved settings; the
 /// current UI offers Off, Medium and High. These are RMS amplitude thresholds.
@@ -156,6 +188,105 @@ impl InputProcessor {
             let auto = start + (i + 1) as f32 * delta;
             *x = (*x * gate_amp * auto * manual).clamp(-1.0, 1.0);
         }
+    }
+}
+
+#[cfg(test)]
+mod duplex_tests {
+    use super::*;
+    fn sequence<const N: usize>(seed: u32, amplitude: f32) -> [f32; N] {
+        let mut state = seed;
+        std::array::from_fn(|_| {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            ((state >> 8) as f32 / 16777216.0 * 2.0 - 1.0) * amplitude
+        })
+    }
+    fn echo_of(r: &[f32; PLAYED_WINDOW]) -> [f32; FRAME] {
+        std::array::from_fn(|i| {
+            0.55 * r[i + echo::TAPS - 1 - 11] - 0.14 * r[i + echo::TAPS - 1 - 34]
+        })
+    }
+    fn pow(s: &[f32]) -> f64 {
+        s.iter().map(|x| f64::from(*x).powi(2)).sum()
+    }
+    fn error(x: &[f32], y: &[f32]) -> f64 {
+        x.iter().zip(y).map(|(a, b)| f64::from(a - b).powi(2)).sum()
+    }
+    #[test]
+    fn w52_duplex_48k_echo_multipath_double_talk_and_near_only() {
+        let mut dsp = DuplexFilters::default();
+        for k in 0..8 {
+            let r = sequence(32147 + 71 * k, 0.27);
+            let mut m = echo_of(&r);
+            assert!(dsp.echo(&mut m, &r));
+        }
+        let r = sequence(728591, 0.27);
+        let echo = echo_of(&r);
+        let bg = sequence::<FRAME>(73412, 0.006);
+        let mut mic = std::array::from_fn(|i| echo[i] + bg[i]);
+        let before = pow(&mic);
+        assert!(dsp.echo(&mut mic, &r));
+        let erle = 10.0 * (before / pow(&mic)).log10();
+        assert!(
+            erle > 20.0 && pow(&mic) > 1e-6,
+            "echo attenuation {erle:.2} dB"
+        );
+        let near = sequence::<FRAME>(940321, 0.15);
+        let mut double = std::array::from_fn(|i| echo[i] + near[i] + bg[i]);
+        assert!(dsp.echo(&mut double, &r));
+        let near_snr = 10.0 * (pow(&near) / error(&double, &near)).log10();
+        assert!(
+            near_snr > 20.0,
+            "double-talk near-end fidelity {near_snr:.2} dB"
+        );
+        let mut near_only = near;
+        assert!(!dsp.echo(&mut near_only, &r));
+        assert_eq!(near_only, near);
+        let mut no_reference = near;
+        assert!(!dsp.echo(&mut no_reference, &[0.0; PLAYED_WINDOW]));
+        assert_eq!(no_reference, near);
+    }
+    #[test]
+    fn w52_duplex_noise_raises_snr_without_gating_or_eating_impulses() {
+        let mut dsp = DuplexFilters::default();
+        for k in 0..12 {
+            dsp.noise(&mut sequence(18201 + 57 * k, 0.025));
+        }
+        let noise = sequence::<FRAME>(341005, 0.025);
+        let mut clean = noise;
+        assert!(dsp.noise(&mut clean));
+        let attenuation = 10.0 * (pow(&noise) / pow(&clean)).log10();
+        assert!(
+            attenuation > 6.0 && pow(&clean) > 0.001,
+            "noise reduction {attenuation:.2} dB"
+        );
+        let near: [f32; FRAME] = std::array::from_fn(|i| {
+            let t = i as f32 / 48000.0;
+            0.15 * (std::f32::consts::TAU * 315.0 * t).sin()
+                + 0.08 * (std::f32::consts::TAU * 809.0 * t).sin()
+        });
+        let mut mix = std::array::from_fn(|i| near[i] + noise[i]);
+        let before = error(&mix, &near);
+        assert!(dsp.noise(&mut mix));
+        let improvement = 10.0 * (before / error(&mix, &near)).log10();
+        let projection = mix
+            .iter()
+            .zip(&near)
+            .map(|(x, y)| f64::from(x * y))
+            .sum::<f64>()
+            / pow(&near);
+        assert!(
+            improvement > 0.7 && (0.85..1.12).contains(&projection),
+            "SNR delta {improvement:.2} dB, near projection {projection:.3}"
+        );
+        let mut pulse = [0.0; FRAME];
+        pulse[447] = 0.8;
+        let exact = pulse;
+        assert!(!dsp.noise(&mut pulse));
+        assert_eq!(pulse, exact);
+        let mut silent = [0.0; FRAME];
+        assert!(!dsp.noise(&mut silent));
+        assert_eq!(silent, [0.0; FRAME]);
     }
 }
 
