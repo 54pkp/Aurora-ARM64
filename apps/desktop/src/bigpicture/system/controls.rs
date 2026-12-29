@@ -2789,16 +2789,37 @@ impl State {
         self.active.mixer.is_some() || self.active_fast.mixer.is_some() || self.queued.mixer.is_some()
     }
 
-    fn queue_settings_mixer(&mut self, now: Instant) -> Duration {
+    fn queue_settings_mixer(
+        &mut self, now: Instant, input: Option<(Instant, &audio_mixer::SettingsAudioNode)>,
+    ) -> Duration {
+        // The Settings graph and the mixer run independently. A new default
+        // can arrive just after the worker sampled the old one. Only request
+        // a read: never copy a graph target, gain or mute into the mixer.
+        let expiry = self.mixer_at.and_then(|at| (at + MIXER_SAMPLE_VALID).checked_duration_since(now))
+            .filter(|left| !left.is_zero()).unwrap_or(SETTINGS_MIXER_RECHECK);
+        let wake = SETTINGS_MIXER_RECHECK.min(expiry);
         if self.active.read_mixer || self.queued.read_mixer || self.mixer_busy() {
-            return SETTINGS_MIXER_RECHECK;
+            return wake;
         }
         let left = self.mixer_at.and_then(|at| (at + SETTINGS_MIXER_RECHECK).checked_duration_since(now));
         if let Some(left) = left.filter(|left| !left.is_zero()) {
-            return left;
+            let recheck = input.is_some_and(|(observed_at, node)| {
+                // The next worker observation (including failure) starts
+                // after this graph, so one graph cannot cause a retry loop.
+                observed_at <= now && self.mixer_at.is_some_and(|at| at < observed_at)
+                    && !self.switching() && !self.unavailable
+                    && node.is_default && node.target.kind == audio_mixer::SettingsAudioKind::Input
+                    && node.target.serial > 0 && !node.target.name.trim().is_empty()
+                    && !node.target.name.ends_with(".monitor")
+                    && match self.report.mixer.as_ref().and_then(MixerSnapshot::verified_mic_target) {
+                        Some(Target::Wire { serial, name, .. }) => !node.matches_wire_source(*serial, name),
+                        _ => true,
+                    }
+            });
+            if !recheck { return left.min(wake); }
         }
         self.queued.read_mixer = true;
-        SETTINGS_MIXER_RECHECK
+        wake
     }
 
     fn fresh_mixer_sample(&self, now: Instant) -> Option<(&MixerSnapshot, Instant)> {
@@ -3648,11 +3669,13 @@ impl SystemMonitor {
         }
     }
 
-    pub(crate) fn request_settings_mixer(&mut self, ctx: &egui::Context) {
+    pub(in crate::bigpicture) fn request_settings_mixer(
+        &mut self, ctx: &egui::Context, input: Option<(Instant, &audio_mixer::SettingsAudioNode)>,
+    ) {
         let now = Instant::now();
         let mut wake = None;
         self.update(Some(ctx), |s| {
-            wake = Some(s.queue_settings_mixer(now));
+            wake = Some(s.queue_settings_mixer(now, input));
         });
         // A failed/unchanged probe can legitimately publish no visual change.
         // While this page is visible, retain the next original two-second
