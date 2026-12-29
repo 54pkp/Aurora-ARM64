@@ -155,19 +155,60 @@ const FRIENDS_FAILED: u8 = 1 << 4;
 const TAGS_FAILED: u8 = 1 << 5;
 const SOURCE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
-async fn scoped_source<T>(
-    conn: &Connection,
-    request: impl std::future::Future<Output = net::Result<T>>,
-) -> net::Result<T> {
-    if !conn.is_logged_on() {
-        return Err(net::Error::Disconnected);
-    }
-    tokio::time::timeout(SOURCE_TIMEOUT, request)
-        .await
-        .map_err(|_| net::Error::Timeout)?
+fn recommendation_owner_current(owner: u64, current: u64, logged_on: bool) -> bool {
+    logged_on && owner != 0 && owner == current
 }
 
-async fn queue(conn: &Connection, kind: i32) -> net::Result<Vec<AppId>> {
+async fn scoped_source<T>(
+    conn: &Connection,
+    owner: u64,
+    request: impl std::future::Future<Output = net::Result<T>>,
+) -> net::Result<T> {
+    if !recommendation_owner_current(owner, conn.steam_id(), conn.is_logged_on()) {
+        return Err(net::Error::Disconnected);
+    }
+    let result = tokio::time::timeout(SOURCE_TIMEOUT, request)
+        .await
+        .map_err(|_| net::Error::Timeout)?;
+    if !recommendation_owner_current(owner, conn.steam_id(), conn.is_logged_on()) {
+        return Err(net::Error::Disconnected);
+    }
+    result
+}
+
+fn invalid_recommendation_source() -> net::Error {
+    net::Error::Io(std::io::Error::new(std::io::ErrorKind::InvalidData,
+        "recommendation source contained no valid identifiers"))
+}
+
+// Preserve genuinely successful empty sources, while an entirely invalid
+// nonempty source is unavailable rather than a trustworthy empty shelf.
+fn normalize_recommendations<T>(
+    rows: Vec<T>, mut valid_id: impl FnMut(&T) -> Option<u32>,
+) -> net::Result<Vec<T>> {
+    let had_rows = !rows.is_empty();
+    let mut seen = std::collections::HashSet::new();
+    let clean: Vec<T> = rows.into_iter()
+        .filter(|row| valid_id(row).is_some_and(|id| id != 0 && seen.insert(id)))
+        .collect();
+    if had_rows && clean.is_empty() { return Err(invalid_recommendation_source()); }
+    Ok(clean)
+}
+fn normalize_recommended_apps(ids: Vec<AppId>) -> net::Result<Vec<AppId>> {
+    let had_rows = !ids.is_empty();
+    let clean = crate::discovery::unique_app_ids(ids);
+    if had_rows && clean.is_empty() { return Err(invalid_recommendation_source()); }
+    Ok(clean)
+}
+fn normalize_recommended_friends(rows: Vec<(AppId,u32)>) -> net::Result<Vec<(AppId,u32)>> {
+    // First real server-ranked observation, never sum duplicate friend counts.
+    normalize_recommendations(rows, |(id, _)| Some(*id))
+}
+fn normalize_recommended_tags(rows: Vec<(u32,String)>) -> net::Result<Vec<(u32,String)>> {
+    normalize_recommendations(rows, |(id,name)| (!name.trim().is_empty()).then_some(*id))
+}
+
+async fn queue(conn: &Connection, owner: u64, kind: i32) -> net::Result<Vec<AppId>> {
     let req = CStoreGetDiscoveryQueueRequest {
         queue_type: Some(kind),
         rebuild_queue_if_stale: Some(true),
@@ -180,9 +221,9 @@ async fn queue(conn: &Connection, kind: i32) -> net::Result<Vec<AppId>> {
         }),
         ..Default::default()
     };
-    scoped_source(conn, conn.call::<_, CStoreGetDiscoveryQueueResponse>("Store.GetDiscoveryQueue#1", &req))
+    scoped_source(conn, owner, conn.call::<_, CStoreGetDiscoveryQueueResponse>("Store.GetDiscoveryQueue#1", &req))
         .await
-        .map(|r| r.appids)
+        .and_then(|r| normalize_recommended_apps(r.appids))
 }
 
 fn source_or_empty<T: Default>(failed: &mut u8, bit: u8, result: net::Result<T>) -> T {
@@ -198,25 +239,30 @@ fn source_or_empty<T: Default>(failed: &mut u8, bit: u8, result: net::Result<T>)
 /// Preserve the existing queue order. Each sequential source receives an
 /// independent deadline, so a stalled queue cannot discard the other sources.
 pub async fn load(conn: &Connection, language: &str) -> StoreRecsResult {
+    // Do not keep reading sequential sources under a changed connection
+    // owner. The outer exact ticket still owns same-login/attempt publication.
+    let owner = conn.steam_id();
     let mut failed = 0;
     let mut queues = Vec::with_capacity(QUEUES.len());
     for (i, (kind, id)) in QUEUES.into_iter().enumerate() {
-        queues.push((id.to_owned(), source_or_empty(&mut failed, 1 << i, queue(conn, kind).await)));
+        queues.push((id.to_owned(), source_or_empty(&mut failed, 1 << i, queue(conn, owner, kind).await)));
     }
     let friends_req = CStoreGetTrendingAppsAmongFriendsRequest {
         num_apps: Some(24), num_top_friends: Some(3),
     };
-    let friends = scoped_source(conn, conn.call::<_, CStoreGetTrendingAppsAmongFriendsResponse>(
+    let friends = scoped_source(conn, owner, conn.call::<_, CStoreGetTrendingAppsAmongFriendsResponse>(
         "Store.GetTrendingAppsAmongFriends#1", &friends_req,
-    )).await.map(|r| r.trending_apps.iter().map(|a| (a.appid(), a.total_friends())).collect());
+    )).await.and_then(|r| normalize_recommended_friends(
+        r.trending_apps.iter().map(|a| (a.appid(), a.total_friends())).collect()));
     let friends = source_or_empty(&mut failed, FRIENDS_FAILED, friends);
 
     let tags_req = CStoreGetRecommendedTagsForUserRequest {
         language: Some(language.to_owned()), country_code: None, favor_rarer_tags: Some(false),
     };
-    let tags = scoped_source(conn, conn.call::<_, CStoreGetRecommendedTagsForUserResponse>(
+    let tags = scoped_source(conn, owner, conn.call::<_, CStoreGetRecommendedTagsForUserResponse>(
         "Store.GetRecommendedTagsForUser#1", &tags_req,
-    )).await.map(|r| r.tags.iter().map(|t| (t.tagid(), t.name().to_owned())).collect());
+    )).await.and_then(|r| normalize_recommended_tags(
+        r.tags.iter().map(|t| (t.tagid(), t.name().to_owned())).collect()));
     let tags = source_or_empty(&mut failed, TAGS_FAILED, tags);
     StoreRecsResult { data: StoreRecommendations { queues, friends, tags }, failed }
 }
@@ -418,6 +464,33 @@ mod tests {
         assert_ne!(a, b);
         assert_ne!(b, c);
         assert_eq!((c.owner, c.launch_epoch, c.language.as_str()), (41, 2, "french"));
+    }
+
+    #[test]
+    fn w52_recommendation_sources_keep_first_rank_without_false_empty_or_cross_shelf_loss() {
+        assert_eq!(normalize_recommended_apps(vec![4, 0, 7, 4, 2, 7]).unwrap(), [4,7,2]);
+        let first = normalize_recommended_apps(vec![4, 8, 4]).unwrap();
+        let sale = normalize_recommended_apps(vec![8, 9, 9]).unwrap();
+        // A game may be legitimate in two distinct sources. The view with
+        // confirmed ratings and owned state dedups display later.
+        assert_eq!(first, [4,8]);
+        assert_eq!(sale, [8,9]);
+        assert_eq!(normalize_recommended_friends(vec![(4,2),(0,9),(4,8),(8,0)]).unwrap(), [(4,2),(8,0)]);
+        assert_eq!(normalize_recommended_tags(vec![
+            (19,"Action".into()), (19,"Later duplicate".into()), (0,"Invalid".into()),
+            (27,"  ".into()), (27,"Adventure".into())
+        ]).unwrap(), [(19,String::from("Action")),(27,String::from("Adventure"))]);
+        let mut failed = 0;
+        let empty = source_or_empty(&mut failed, 1, normalize_recommended_apps(vec![]));
+        let invalid = source_or_empty(&mut failed, 2, normalize_recommended_apps(vec![0,0]));
+        let invalid_tags = source_or_empty(&mut failed, TAGS_FAILED,
+            normalize_recommended_tags(vec![(19,"".into())]));
+        assert!(empty.is_empty() && invalid.is_empty() && invalid_tags.is_empty());
+        assert_eq!(failed, 2 | TAGS_FAILED);
+        assert!(recommendation_owner_current(7,7,true));
+        assert!(!recommendation_owner_current(7,8,true));
+        assert!(!recommendation_owner_current(7,7,false));
+        assert!(!recommendation_owner_current(0,0,true));
     }
 
     #[test]
