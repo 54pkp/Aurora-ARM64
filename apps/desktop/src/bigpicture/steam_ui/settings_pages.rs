@@ -2854,9 +2854,19 @@ mod row_renderer {
             let bw = (160.0 * s).min((width - 2.0 * pad).max(0.0));
             let text_pad = (8.0 * s).min(bw * 0.125);
             let font = settings_paint::with_text_scale(w::font(16.0 * s), text);
-            let job = egui::text::LayoutJob::simple(label.to_owned(), font,
-                Color32::PLACEHOLDER, (bw - 2.0 * text_pad).max(1.0));
-            let caption = p.layout_job(job);
+            let inner_width = (bw - 2.0 * text_pad).max(1.0);
+            let mut job = egui::text::LayoutJob::simple(label.to_owned(), font,
+                Color32::PLACEHOLDER, inner_width);
+            // This face has a fixed measured inner width, unlike a flexible
+            // egui label. Prefer natural line breaks, but a word-boundary
+            // break can leave an oversized remainder in the final row.
+            // Measure without the auto-layout half-point rounding tolerance.
+            job.round_output_to_gui = false;
+            let mut caption = p.layout_job(job.clone());
+            if caption.size().x > inner_width {
+                job.wrap.break_anywhere = true;
+                caption = p.layout_job(job);
+            }
             let reference_line = text == 1.0 && caption.rows.len() == 1 && !caption.elided;
             let bh = (40.0 * s).max(caption.size().y + 12.0 * s);
             let height = (bh + 24.0 * s).max(steam_skin_settings::MIN_TOUCH_TARGET_PX);
@@ -2873,17 +2883,20 @@ mod row_renderer {
             if clip.is_positive() {
                 let s = self.scale;
                 let p = p.with_clip_rect(row.intersect(p.clip_rect()));
+                let ink = settings_paint::paint_action_button_face(&p, button, focused, s);
+                let inner = button.shrink2(vec2(self.text_pad, 0.0));
+                let mut origin = inner.center() - self.caption.size() * 0.5 - self.caption.rect.min.to_vec2();
                 if self.reference_line {
-                    settings_paint::paint_secondary_button(&p, button, self.caption.text(),
-                        w::font(16.0 * s), focused, settings_paint::SECONDARY_BASELINE * s, s);
-                } else {
-                    let ink = settings_paint::paint_action_button_face(&p, button, focused, s);
-                    let inner = button.shrink2(vec2(self.text_pad, 0.0));
-                    p.with_clip_rect(inner.intersect(clip)).galley(
-                        inner.center() - self.caption.size() * 0.5 - self.caption.rect.min.to_vec2(),
-                        self.caption.clone(), ink,
-                    );
+                    // Preserve the standard secondary face's single-line
+                    // baseline without a second, potentially eliding layout.
+                    if let Some(line) = self.caption.rows.first()
+                        && let Some(glyph) = line.row.glyphs.first()
+                    {
+                        origin.y = button.top() + (10.0 + settings_paint::SECONDARY_BASELINE) * s
+                            - (line.pos.y + glyph.pos.y);
+                    }
                 }
+                p.with_clip_rect(inner.intersect(clip)).galley(origin, self.caption.clone(), ink);
             }
             button
         }
@@ -2916,6 +2929,8 @@ mod row_renderer {
                             assert_eq!(face.caption.text(), label);
                             assert!(!face.caption.elided && face.caption.size().y <= button.height());
                             assert!(face.caption.size().x <= button.width() - 2.0 * face.text_pad + 1.0);
+                            assert!(face.caption.size().x <= button.width() - 2.0 * face.text_pad + 0.01,
+                                "full measured caption must fit the painted inner width: {label:?}, view={view}, text={text}, width={width}");
                         }
                     }
                 }
@@ -2936,6 +2951,44 @@ mod row_renderer {
         }).collect();
         assert_eq!(labels, ["Ajustar los colores de la pantalla"]);
         frame.textures_delta.clear();
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn w52_display_color_caption_paints_the_measured_galley_for_both_faces() {
+        for (label, width, scale, text) in [
+            ("Adjust", 460.0, 1.0, 1.0),
+            ("Adjust Überfarbkalibrierungsanzeige", 220.0, 1.5, 1.5),
+            ("调整显示器颜色调整显示器颜色", 220.0, 1.42, 1.5),
+        ] {
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 1200.0));
+            let mut measured = None;
+            let mut frame = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let face = DisplayColorFace::measure(ui.painter(), label, width, scale, text);
+                let row = Rect::from_min_size(pos2(20.0, 40.0), vec2(width, face.height));
+                assert_eq!(face.reference_line, label == "Adjust");
+                assert_eq!(face.caption.text(), label);
+                assert!(!face.caption.elided);
+                let button = face.button(row);
+                assert!(face.caption.size().x <= button.width() - 2.0 * face.text_pad + 0.01);
+                assert!(face.caption.size().y <= button.height());
+                measured = Some(face.caption.clone());
+                face.paint(ui.painter(), row, true);
+            });
+            let expected = measured.unwrap();
+            let drawn: Vec<_> = frame.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some(&text.galley),
+                _ => None,
+            }).collect();
+            assert_eq!(drawn.len(), 1, "exactly one caption shape");
+            assert_eq!(drawn[0].text(), label);
+            assert!(!drawn[0].elided);
+            assert_eq!(drawn[0].size(), expected.size(), "paint must not re-layout the measured caption");
+            assert_eq!(drawn[0].rows.len(), expected.rows.len());
+            frame.textures_delta.clear();
+        }
     }
 
     #[cfg(test)]
