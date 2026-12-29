@@ -6648,7 +6648,7 @@ mod categories {
             visit.observe(frame, bp.page_focus_epoch, authority, on_rail);
             ctx.data_mut(|data| data.insert_temp(visit_key, visit.clone()));
             let mode = control.mode;
-            let mut rows = system::game_recording_rows();
+            let mut rows = system::game_recording_rows(bp, f, ctx);
             let (global_mode, retained_replay) = {
                 let manager = RecordingManager::global().lock().unwrap_or_else(|e| e.into_inner());
                 // The authority already binds the viewer/login and launch. The

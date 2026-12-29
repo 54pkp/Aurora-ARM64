@@ -510,6 +510,8 @@ impl TerminalCursor {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum RecordingSaveFailure {
     StorageLimit,
+    DestinationFull,
+    FilesystemQuota,
     Writeback,
     Authorization,
     UnverifiedOutput,
@@ -523,6 +525,8 @@ impl RecordingSaveFailure {
     pub(crate) fn from_receipt_error(error: &str) -> Self {
         match error {
             "Recording storage limit reached" | "No recording within the current quota" => Self::StorageLimit,
+            "Recording destination volume is full" => Self::DestinationFull,
+            "Recording destination filesystem quota exceeded" => Self::FilesystemQuota,
             "Replay writeback failed" | "Recording quota unavailable"
             | "Recording publication budget unavailable" | "Cannot create a private export directory"
             | "Failed to prepare replay" | "Could not publish clip without overwriting media" => Self::Writeback,
@@ -547,6 +551,8 @@ impl RecordingSaveFailure {
         use i18n::t;
         match self {
             Self::StorageLimit => t!("Recording storage limit reached; review saved recordings in Media."),
+            Self::DestinationFull => t!("Recording destination volume is full"),
+            Self::FilesystemQuota => t!("Recording destination filesystem quota exceeded"),
             Self::Writeback => t!("Recording writeback failed"),
             Self::Authorization => t!("Recording authorization cancelled or expired"),
             Self::UnverifiedOutput => t!("Recorded clip could not be verified"),

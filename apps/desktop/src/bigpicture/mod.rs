@@ -6470,8 +6470,8 @@ fn exit_failure_displayable(
     // Do not treat a failed verification of apparent success, cancellation,
     // expired authority, or an opaque/ambiguous publication as that proof.
     receipt.result.is_err() && receipt.duration_ms.is_none()
-        && matches!(reason, Failure::StorageLimit | Failure::Writeback
-            | Failure::UnverifiedOutput | Failure::EncoderUnavailable | Failure::Export)
+        && matches!(reason, Failure::StorageLimit | Failure::DestinationFull | Failure::FilesystemQuota
+            | Failure::Writeback | Failure::UnverifiedOutput | Failure::EncoderUnavailable | Failure::Export)
 }
 
 /// Consume the admission and project at most one terminal notification.
@@ -7130,6 +7130,8 @@ fn w52_replay_exit_failure_allowlist_and_success_proof_remain_disjoint() {
     let now = Instant::now();
     for (error, expected) in [
         ("Recording storage limit reached", Some(Failure::StorageLimit)),
+        ("Recording destination volume is full", Some(Failure::DestinationFull)),
+        ("Recording destination filesystem quota exceeded", Some(Failure::FilesystemQuota)),
         ("Replay writeback failed", Some(Failure::Writeback)),
         ("Replay output could not be decoded", Some(Failure::UnverifiedOutput)),
         ("Recording encoder unavailable on this device", Some(Failure::EncoderUnavailable)),
