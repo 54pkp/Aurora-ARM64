@@ -272,7 +272,44 @@ struct LocalInventoryCache {
     result: Option<LocalInventory>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HistoryLocalScan {
+    Unavailable,
+    Checking,
+    Retry,
+    Refresh,
+}
+
+impl HistoryLocalScan {
+    fn can_refresh(self) -> bool {
+        matches!(self, Self::Retry | Self::Refresh)
+    }
+
+    fn label(self) -> &'static str {
+        if self == Self::Retry { t!("Retry") } else { t!("Refresh") }
+    }
+}
+
 impl LocalInventoryCache {
+    fn history_scan(&self, app: AppId) -> HistoryLocalScan {
+        if !self.key.as_ref().is_some_and(|(active, _)| *active == app) {
+            return HistoryLocalScan::Unavailable;
+        }
+        // A retired worker still occupies the single read slot until it drains.
+        if !self.ready || self.waiting.is_some() {
+            return HistoryLocalScan::Checking;
+        }
+        if self.result.is_some() { HistoryLocalScan::Refresh } else { HistoryLocalScan::Retry }
+    }
+
+    fn refresh_history(&mut self, app: AppId) -> bool {
+        if !self.history_scan(app).can_refresh() {
+            return false;
+        }
+        self.invalidate(app);
+        true
+    }
+
     fn snapshot(&self, app: AppId) -> Option<&LocalInventory> {
         self.key.as_ref().filter(|(a, _)| *a == app)?;
         self.result.as_ref()
@@ -2530,6 +2567,26 @@ fn workshop_tab_id(owner: SteamId, app: AppId, tab: WorkshopTab) -> Id {
     Id::unique((prefix, owner, app))
 }
 
+fn history_refresh_id(bp: &BigPicture, owner: SteamId, app: AppId) -> Id {
+    Id::unique(("ws-history-refresh", owner, app, bp.page_focus_epoch, bp.workshop.local_inventory.epoch))
+}
+
+fn request_history_refresh(bp: &mut BigPicture, owner: SteamId, app: AppId, id: Id) -> bool {
+    if bp.workshop.owner != owner || bp.page() != Page::Workshop(owner, app, None)
+        || bp.workshop.active_tab != WorkshopTab::History
+        || id != history_refresh_id(bp, owner, app)
+        || !bp.workshop.local_inventory.refresh_history(app)
+    {
+        return false;
+    }
+    // During the single local read the Retry/Refresh pill is inert. Keep
+    // focus on the stable History tab rather than a disappearing list row.
+    if bp.focus.current == Some(id) {
+        recover_list_focus(bp, workshop_tab_id(owner, app, WorkshopTab::History));
+    }
+    true
+}
+
 fn step_workshop_tab(bp: &mut BigPicture, owner: SteamId, app: AppId, forward: bool) {
     bp.workshop.forget_list_restore();
     bp.workshop.active_tab = if forward { bp.workshop.active_tab.next() } else { bp.workshop.active_tab.prev() };
@@ -2959,6 +3016,14 @@ fn draw_personal_vote(
     read
 }
 
+fn observe_workshop_inventory(bp: &mut BigPicture, ctx: &egui::Context, f: &Frame, app: AppId) {
+    let mut copies = f.app.local.games.iter().filter(|game| game.app_id == app).map(|game| &game.library);
+    let library = copies.next().filter(|library| library.is_absolute()
+        && copies.all(|other| other == *library) && f.app.local.libraries.contains(*library)
+        && !f.app.local.incomplete_scans.contains(*library)).map(PathBuf::as_path);
+    bp.workshop.local_inventory.observe(ctx, app, library);
+}
+
 pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
                    owner: SteamId, app: AppId, selected: Option<u64>) -> f32 {
     let viewer = super::super::identity::viewer(&f.app.state);
@@ -3122,12 +3187,10 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
 
     // This local inventory is not a subscription list. Bind it to the
     // selected healthy installation, including on the History tab offline.
-    if selected.is_some() || bp.workshop.active_tab != WorkshopTab::Browse {
-        let mut copies = f.app.local.games.iter().filter(|game| game.app_id == app).map(|game| &game.library);
-        let library = copies.next().filter(|library| library.is_absolute()
-            && copies.all(|other| other == *library) && f.app.local.libraries.contains(*library)
-            && !f.app.local.incomplete_scans.contains(*library)).map(PathBuf::as_path);
-        bp.workshop.local_inventory.observe(ui.ctx(), app, library);
+    let observed_local_inventory = selected.is_some() || bp.workshop.active_tab != WorkshopTab::Browse;
+    let history_on_entry = selected.is_none() && bp.workshop.active_tab == WorkshopTab::History;
+    if observed_local_inventory {
+        observe_workshop_inventory(bp, ui.ctx(), f, app);
     }
     if let Some(id) = selected {
         bp.workshop.search_osk_open = false;
@@ -3788,6 +3851,35 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
         }
         WorkshopTab::History => {
             bp.workshop.search_osk_open = false;
+            // Browse does not poll local inventory. If this frame selected
+            // History, align the current library before exposing any receipt.
+            if !observed_local_inventory {
+                observe_workshop_inventory(bp, ui.ctx(), f, app);
+            }
+            let scan = bp.workshop.local_inventory.history_scan(app);
+            let id = history_refresh_id(bp, owner, app);
+            let refresh = [(id, Some(icons::REFRESH), scan.label(),
+                if scan.can_refresh() { paint::Kind::Secondary } else { paint::Kind::Muted }, QaAction::Refresh)];
+            let refresh_active = history_on_entry && active && !ui.ctx().will_discard()
+                && !bp.osk_open() && !bp.pin_modal_open() && bp.game_gear_menu.is_none()
+                && bp.library_filter_drawer.is_none() && !bp.cloud_conflict.is_open()
+                && !bp.activate_product.is_open() && !bp.is_lock_screen_active() && bp.manage.launch.is_none();
+            if draw_pill_row(bp, ui, f, x, rw, &mut y, &refresh).is_some()
+                && refresh_active && !bp.focus.moved && request_history_refresh(bp, owner, app, id)
+            {
+                // Nothing on this route calls the catalog or sync. The next
+                // draw starts the same read-only observe worker for this key.
+                ui.ctx().request_repaint();
+            }
+            let scan = bp.workshop.local_inventory.history_scan(app);
+            match scan {
+                HistoryLocalScan::Checking => caption(ui, f, &mut y, DetailLocalInstall::Pending.label()),
+                HistoryLocalScan::Unavailable | HistoryLocalScan::Retry =>
+                    caption(ui, f, &mut y, DetailLocalInstall::RecordsUnverified.label()),
+                HistoryLocalScan::Refresh if bp.workshop.local_inventory.snapshot(app).is_some_and(|disk| disk.incomplete) =>
+                    caption(ui, f, &mut y, DetailLocalInstall::Incomplete.label()),
+                HistoryLocalScan::Refresh => {}
+            }
             if bp.workshop.local_inventory.snapshot(app).is_none() {
                 caption(ui, f, &mut y, t!("Partial session history. Subscriptions and installed files have not been rechecked."));
             }
@@ -3807,7 +3899,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
                 let target = resolve_list_target(owner, app, &ids, bp.workshop.list_anchor, back_id);
                 recover_list_focus(bp,target);
             }
-            if ids.is_empty() {
+            if ids.is_empty() && bp.workshop.local_inventory.snapshot(app).is_some_and(|disk| !disk.incomplete) {
                 caption(ui, f, &mut y, t!("No cached Workshop records."));
             }
             // Bound UI work just like remote catalog pages. On return from a
@@ -6257,6 +6349,109 @@ mod tests {
         assert!(cache.snapshot(12).is_none());
         assert!(!cache.ready);
         assert!(cache.waiting.is_some()); // Fresh scan scheduled for B.
+    }
+
+    #[test]
+    fn w52_history_local_retry_recovers_same_library_without_catalog_or_false_empty() {
+        let mut bp = BigPicture::default();
+        let owner = 41;
+        let app = 11;
+        let library = Path::new("fixture-library");
+        let page = Page::Workshop(owner, app, None);
+        let ctx = egui::Context::default();
+        bp.workshop.bind(owner);
+        bp.workshop.reset_catalog_for_app(app);
+        bp.workshop.active_tab = WorkshopTab::History;
+        bp.open(page.clone(), 1.0);
+        let anchor = ListAnchor { owner, app, item: 89, neighbor: None };
+        bp.workshop.list_anchor = Some(anchor);
+        let cache = &mut bp.workshop.local_inventory;
+        cache.key = Some((app, library.to_owned()));
+        let (tx, rx) = mpsc::channel();
+        cache.waiting = Some((cache.epoch, rx));
+        assert_eq!(cache.history_scan(app), HistoryLocalScan::Checking);
+        assert!(!cache.refresh_history(app));
+        tx.send(None).unwrap();
+        cache.observe_with(&ctx, app, Some(library), |_, _| panic!("must not silently retry failure"));
+        assert_eq!(cache.history_scan(app), HistoryLocalScan::Retry);
+        assert_eq!(cache.history_scan(app).label(), t!("Retry"));
+        assert!(cache.snapshot(app).is_none());
+
+        let id = history_refresh_id(&bp, owner, app);
+        bp.focus.current = Some(id);
+        assert!(request_history_refresh(&mut bp, owner, app, id));
+        assert_eq!(bp.page(), page);
+        assert_eq!(bp.focus.current, Some(workshop_tab_id(owner, app, WorkshopTab::History)));
+        assert!(bp.focus.moved);
+        assert_eq!(bp.workshop.list_anchor, Some(anchor));
+        let repeat = history_refresh_id(&bp, owner, app);
+        assert_ne!(repeat, id);
+        assert!(!request_history_refresh(&mut bp, owner, app, id));
+        assert!(!request_history_refresh(&mut bp, owner, app, repeat));
+        assert!(bp.workshop.list_query_command(app, WorkshopTab::History, "english", false, true).is_none());
+        assert!(bp.workshop.list_query_command(app, WorkshopTab::History, "english", true, true).is_none());
+
+        let cache = &mut bp.workshop.local_inventory;
+        cache.observe_with(&ctx, app, Some(library), move |actual, actual_app| {
+            assert_eq!((actual, actual_app), (library, app));
+            Some(LocalInventory::default())
+        });
+        assert!(!cache.refresh_history(app), "a pending worker must not be replaced");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !cache.ready {
+            assert!(Instant::now() < deadline, "local worker did not settle");
+            cache.observe_with(&ctx, app, Some(library), |_, _| panic!("duplicate local worker"));
+            std::thread::yield_now();
+        }
+        assert_eq!(cache.history_scan(app), HistoryLocalScan::Refresh);
+        assert_eq!(cache.history_scan(app).label(), t!("Refresh"));
+        assert_eq!(cache.snapshot(app).unwrap().state(89), Some(false), "empty is a real successful receipt");
+        assert!(bp.workshop.listed_ids(app).is_empty());
+        assert_eq!(bp.focus.current, Some(workshop_tab_id(owner, app, WorkshopTab::History)));
+    }
+
+    #[test]
+    fn w52_history_refresh_keeps_exact_library_and_never_publishes_a_retired_reply() {
+        let mut cache = LocalInventoryCache::default();
+        let old = Path::new("old-fixture-library");
+        let new = Path::new("replacement-fixture-library");
+        let ctx = egui::Context::default();
+        let app = 11;
+        let (tx, rx) = mpsc::channel();
+        cache.key = Some((app, old.to_owned()));
+        cache.waiting = Some((cache.epoch, rx));
+        let old_epoch = cache.epoch;
+        assert_eq!(cache.history_scan(12), HistoryLocalScan::Unavailable);
+        cache.observe_with(&ctx, app, Some(new), |_, _| panic!("old worker still occupies the slot"));
+        assert_ne!(cache.epoch, old_epoch);
+        assert_eq!(cache.history_scan(app), HistoryLocalScan::Checking);
+        assert!(!cache.refresh_history(app));
+
+        let mut stale = LocalInventory::default();
+        stale.installed.insert(7);
+        tx.send(Some(stale)).unwrap();
+        cache.observe_with(&ctx, app, Some(new), move |actual, actual_app| {
+            assert_eq!((actual, actual_app), (new, app));
+            let mut recovered = LocalInventory::default();
+            recovered.installed.insert(8);
+            Some(recovered)
+        });
+        assert!(cache.snapshot(app).is_none(), "stale library response must not publish");
+        assert_eq!(cache.waiting.as_ref().map(|(epoch, _)| *epoch), Some(cache.epoch));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !cache.ready {
+            assert!(Instant::now() < deadline, "replacement worker did not settle");
+            cache.observe_with(&ctx, app, Some(new), |_, _| panic!("duplicate local worker"));
+            std::thread::yield_now();
+        }
+        let snapshot = cache.snapshot(app).unwrap();
+        assert_eq!(snapshot.state(7), Some(false));
+        assert_eq!(snapshot.state(8), Some(true));
+        assert_eq!(cache.history_scan(app), HistoryLocalScan::Refresh);
+        cache.observe_with(&ctx, app, None, |_, _| panic!("missing library is not a scan source"));
+        assert_eq!(cache.history_scan(app), HistoryLocalScan::Unavailable);
+        assert!(!cache.refresh_history(app));
+        assert!(cache.snapshot(app).is_none());
     }
 
     #[test]
