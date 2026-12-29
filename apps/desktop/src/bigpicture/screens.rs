@@ -48,6 +48,7 @@ pub(super) fn consume_home_thread_back(bp:&mut BigPicture, ctx:&egui::Context, a
 pub(super) mod hub_reader;
 pub(super) mod library_search;
 mod library_sort_prefs;
+mod library_ready_projection;
 mod library_search_entry;
 mod store_editions;
 mod store_shelf;
@@ -5998,6 +5999,8 @@ struct FolderCheck {
     fingerprint: u64,
     ready: std::sync::Arc<std::sync::OnceLock<InstalledRows>>,
     all_ready: std::sync::Arc<std::sync::OnceLock<std::collections::BTreeSet<usize>>>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    ready_volumes: std::sync::Arc<std::sync::OnceLock<std::collections::HashMap<usize,local::odin_storage::LibraryId>>>,
     home_builds: std::sync::Arc<std::sync::OnceLock<std::collections::BTreeMap<AppId, (u64, String)>>>,
 }
 
@@ -6085,7 +6088,10 @@ fn check_folders(ui: &Ui, app: &SteamApp) -> FolderCheck {
     {
         return check;
     }
-    let check = FolderCheck { fingerprint, ready: Default::default(), all_ready: Default::default(), home_builds: Default::default() };
+    let check = FolderCheck { fingerprint, ready: Default::default(), all_ready: Default::default(),
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        ready_volumes:Default::default(),
+        home_builds: Default::default() };
     let paths: Vec<_> = folder_rows(app)
         .iter()
         .enumerate()
@@ -6102,6 +6108,8 @@ fn check_folders(ui: &Ui, app: &SteamApp) -> FolderCheck {
     } else {
         let ready = check.ready.clone();
         let all_ready=check.all_ready.clone();
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let ready_volumes=check.ready_volumes.clone();
         let home_builds = check.home_builds.clone();
         let manifests = folder_rows(app).to_vec();
         let ctx = ui.ctx().clone();
@@ -6109,12 +6117,18 @@ fn check_folders(ui: &Ui, app: &SteamApp) -> FolderCheck {
             // One probe per exact row; retain every reachable copy for Ready
             // while preserving first-live per-AppID Installed behavior.
             let valid:Vec<_>=paths.into_iter().filter(|(_,_,path)|path.is_absolute()&&path.is_dir()).collect();
-            let _=all_ready.set(valid.iter().filter(|(_,i,_)|{
-                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                { scanned_volumes.get(i).is_some_and(|(volume,dir)|volume.check_launch(dir).is_ok()) }
-                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-                { let _=i;true }
-            }).map(|(_,i,_)|*i).collect());
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            {
+                // Ready-only exact row/volume receipt from the same original
+                // worker check. Keep Home's first-AppId projection unchanged.
+                let verified:std::collections::HashMap<_,_>=valid.iter().filter_map(|(_,i,_)|
+                    scanned_volumes.get(i).and_then(|(volume,dir)|volume.check_launch(dir).is_ok().then(||(*i,volume.clone())))).collect();
+                let indices=verified.keys().copied().collect();
+                let _=ready_volumes.set(verified);
+                let _=all_ready.set(indices);
+            }
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            let _=all_ready.set(valid.iter().map(|(_,i,_)|*i).collect());
             let rows = reachable_rows(valid, |_| true);
             // A new account or recheck uses a different cell. A late result
             // cannot overwrite it, even if the same app IDs are present.
@@ -7397,8 +7411,8 @@ fn steam_library_inputs(bp: &mut BigPicture, ui: &Ui, f: &mut Frame) -> SteamLib
     let sources=steam_library_sources(bp,ui,f);
     let shortcut_revision=shortcut_revision(f,&sources);
     let ready_apps=if steam_filter.ready_only && super::steam_ui::library::uses_steam_facets(bp.steam_library_tab) {
-        actual_ready_apps(bp,f,&folders)
-    }else{Default::default()};
+        actual_ready_apps(bp,ui,f,&folders)
+    }else{retire_library_ready_reads(f);Default::default()};
     let sort_now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs());
     SteamLibraryInputs { folders,sources,draw_deck_badges,steam_filter,explicit_search_sort,ready_apps,shortcut_view,shortcut_revision,sort_now }
 }
@@ -7413,43 +7427,101 @@ fn shortcut_revision(f:&Frame,sources:&SteamLibrarySources)->u64 {
     h.finish()
 }
 
-fn actual_ready_apps(bp:&BigPicture,f:&mut Frame,folders:&FolderCheck)->std::collections::BTreeSet<AppId>{
-    use client::family::Availability;
+fn retire_library_ready_reads(f:&mut Frame){
+    let _=with_library(f.app,f.actions,|lib,_|lib.retire_ready_build_reads());
+}
+
+fn actual_ready_apps(bp:&BigPicture,ui:&Ui,f:&mut Frame,folders:&FolderCheck)->std::collections::BTreeSet<AppId>{
+    let Some(owner)=super::identity::viewer(&f.app.state) else {
+        retire_library_ready_reads(f);return Default::default();
+    };
     if !f.app.state.online() || f.app.state.launch_epoch==0 || f.app.demo || f.app.exiting || bp.in_game()
-        || f.app.state.playing.is_some() || f.app.state.launching.is_some() {return Default::default();}
-    let Some(ready)=folders.all_ready.get() else{return Default::default();};
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    if !f.app.local.incomplete_scans.is_empty(){return Default::default();}
-    let rows=folder_rows(f.app);
-    let mut row_counts=std::collections::HashMap::new();
-    for row in rows{*row_counts.entry((row.app_id,row.library.as_path(),row.install_dir.as_path())).or_insert(0usize)+=1;}
-    let mut candidates=Vec::new();
-    let mut seen=std::collections::BTreeSet::new();
-    for (idx,row) in rows.iter().enumerate() {
-        if !ready.contains(&idx) || row.state!=model::InstallState::Installed
-            || !detail_catalog_license(&f.app.state,row.app_id)
-            || is_soundtrack_app(&f.app.state,&f.app.local,row.app_id) {continue;}
-        let Some(selected)=bp.installation(f.app,row.app_id) else{continue;};
-        // Unknown/stale selection and duplicate rows are never resolved to a
-        // different default volume. Installed remains independent of Ready.
-        if selected.library!=row.library || selected.install_dir!=row.install_dir
-            || selected.state!=model::InstallState::Installed
-            || row_counts.get(&(row.app_id,row.library.as_path(),row.install_dir.as_path()))!=Some(&1) {continue;}
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        if bp.slot.volume_for_action(f.app,row.app_id,MainAction::Play).is_err(){continue;}
-        let authority=client::family::inspect(&f.app.state,row.app_id);
-        let permitted=matches!(&authority.availability,Availability::Available{free_copies,..} if *free_copies>0)
-            || matches!(&authority.availability,Availability::NoFamily)
-            || (authority.is_owned_by_viewer()&&matches!(&authority.availability,Availability::Excluded));
-        if permitted && seen.insert(row.app_id){candidates.push(row.clone());}
+        || f.app.state.playing.is_some() || f.app.state.launching.is_some() {
+        retire_library_ready_reads(f);return Default::default();
     }
-    // Re-evaluate actual worker/license/copy readiness before Arc lookup,
-    // so changing a worker or family scope cannot reuse a stale Ready grid.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if !f.app.local.incomplete_scans.is_empty(){retire_library_ready_reads(f);return Default::default();}
+    let ready=folders.all_ready.get();
+    let local_rev=f.app.local_rev;
+    let login=f.app.state.launch_epoch;
+    let (index,candidates)={
+        let rows=folder_rows(f.app);
+        let games=&f.app.local.games;
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let all_copies=&f.app.local.installations[..];
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let all_copies:&[model::InstalledGame]=&[];
+        let stamp=library_ready_projection::Stamp {
+            frame:ui.ctx().cumulative_frame_nr(),owner,login,local_rev,apps_rev:f.app.apps_rev,
+            games:games.len(),rows:rows.len(),
+        };
+        // The context lock never covers app iteration or another context API.
+        // Only raw, order-preserving data indexes are reused within this frame.
+        let key=Id::unique(("bp-ready-raw-index",ui.ctx().viewport_id()));
+        let cached=ui.ctx().data(|d|d.get_temp::<library_ready_projection::Cached>(key));
+        let index=cached.filter(|c|c.stamp==stamp).map(|c|c.index).unwrap_or_else(||{
+            let index=std::sync::Arc::new(library_ready_projection::Index::new(games,all_copies,rows,|id|
+                f.app.state.apps.as_ref().and_then(|apps|apps.get(&id)).is_some_and(|app|local::is_music_kind(&app.kind))));
+            ui.ctx().data_mut(|d|d.insert_temp(key,library_ready_projection::Cached{stamp,index:index.clone()}));
+            index
+        });
+        let mut candidates=Vec::new();
+        let mut seen=std::collections::BTreeSet::new();
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let mut explicit=None;
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let mut explicit_launch_ok=None;
+        for (idx,row) in rows.iter().enumerate(){
+            // A pending folder probe yields no Ready verdict. Keep only still
+            // exact candidate identities for warm *build metadata* revalidation.
+            if ready.is_some_and(|set|!set.contains(&idx)) || row.state!=model::InstallState::Installed
+                || !f.app.state.apps.as_ref().is_some_and(|apps|apps.contains_key(&row.app_id))
+                || index.is_music(row.app_id) {continue;}
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let selected=if bp.slot.active(row.app_id){
+                // There is at most one explicit slot. Its original same-owner
+                // current volume gate stays live, but not once per duplicate.
+                if explicit.is_none(){
+                    explicit=Some(bp.slot.selected(f.app,row.app_id));
+                }
+                explicit.flatten()
+            }else{index.default_copy(games,row.app_id)};
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            let selected=index.default_copy(games,row.app_id);
+            if !index.matches_row(idx,row,selected){continue;}
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if ready.is_some()&&bp.slot.active(row.app_id)
+                && !*explicit_launch_ok.get_or_insert_with(||bp.slot.volume_for_action(f.app,row.app_id,MainAction::Play).is_ok()){
+                continue;
+            }
+            if crate::builtin::library::ready_family_permitted(&f.app.state,row.app_id)
+                && seen.insert(row.app_id){candidates.push(idx);}
+        }
+        (index,candidates)
+    };
+    // Borrow through the same extension frame: no cloned InstalledGame vector.
+    // Family, worker and CTA readiness are recalculated on every model lookup.
     with_library(f.app,f.actions,|lib,cx|{
-        candidates.iter().filter_map(|copy|{
-            let action=lib.action_for_copy(cx,copy.app_id,Some(copy));
-            (reconcile_detail_download_action(action,cx.state,copy.app_id,Some(copy))==MainAction::Play).then_some(copy.app_id)
-        }).collect()
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let rows=if cx.local.installations.is_empty(){&cx.local.games[..]}else{&cx.local.installations[..]};
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let rows=&cx.local.games[..];
+        let copies:Vec<_>=candidates.iter().filter_map(|idx|rows.get(*idx)).filter(|copy|!index.is_music(copy.app_id)).collect();
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let expected={
+            let mut expected=std::collections::HashMap::<&std::path::Path,Option<&local::odin_storage::LibraryId>>::new();
+            if let Some(volumes)=folders.ready_volumes.get(){
+                for idx in &candidates{
+                    if let Some(row)=rows.get(*idx){
+                        let proof=volumes.get(idx);
+                        expected.entry(row.library.as_path()).and_modify(|old|if *old!=proof{*old=None;}).or_insert(proof);
+                    }
+                }
+            }
+            expected
+        };
+        lib.ready_apps_for_copies(cx,owner,login,local_rev,&copies,ready.is_some(),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))] &expected)
     }).unwrap_or_default()
 }
 
