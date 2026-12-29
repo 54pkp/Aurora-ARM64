@@ -165,6 +165,43 @@ pub enum Request {
     Rendezvous { to: u64, data: Vec<u8> },
 }
 
+/// Private local controller mapping exchange. Never an ISteamInput activation,
+/// and never carried in InputActionObservation (including Legacy).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CursorSetExchange {
+    pub instance: u64,
+    pub revision: u64,
+    pub digest: String,
+    pub device: u32,
+    pub slot: u8,
+    pub connection: u32,
+    /// Only supplied after the shared pad actually returned a changed payload.
+    pub delivered: Option<u64>,
+}
+impl CursorSetExchange {
+    pub fn valid(&self) -> bool {
+        self.instance != 0 && self.device != 0 && self.slot < 4 && self.connection != 0
+            && self.digest.len() == 64 && self.digest.bytes().all(|x|x.is_ascii_hexdigit())
+            && self.delivered != Some(0)
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CursorSetPolicy {
+    pub serial: u64,
+    pub visible: bool,
+    pub key: String,
+    /// Rounded DOWN at issue time, charged against the guest's original query
+    /// send time, not reset to a new lifetime on receipt or delivery.
+    pub remaining_ms: u8,
+}
+impl CursorSetPolicy {
+    pub fn until(&self, sent: std::time::Instant, now: std::time::Instant) -> Option<std::time::Instant> {
+        if self.serial==0 || self.key.is_empty() || self.key.len()>128 || self.key.chars().any(char::is_control)
+            || !(1..=45).contains(&self.remaining_ms) || now<sent {return None;}
+        sent.checked_add(std::time::Duration::from_millis(u64::from(self.remaining_ms))).filter(|end| now<*end)
+    }
+}
+
 /// The source of an action observation, not a claim of physical report delivery.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InputActionApi {

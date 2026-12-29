@@ -15,13 +15,13 @@
 use crate::ifaces::{This, text};
 use crate::pads::{LegacySeat, Pad, SteamInputPad};
 use crate::pads_shm::{self, PadCalibration};
-use crate::protocol::{InputActionApi, InputActionObservation, Reply, Request};
-use vdf::controller::{Control, LayoutDocument, LegacyMap, Output};
+use crate::protocol::{CursorSetExchange, CursorSetPolicy, InputActionApi, InputActionObservation, Reply, Request};
+use vdf::controller::{Control, CursorVisibility, LayoutDocument, LegacyMap, Output};
 #[cfg(windows)]
 use crate::state::Bytes;
 use crate::state::lock;
 use crate::vt::Fp;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::c_char;
 use std::sync::{Condvar, LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -401,6 +401,8 @@ struct Input {
     // Unlike the native SDK's broadcast default, a Legacy override is
     // witnessed only on the connections present when that operation ran.
     legacy_active: BTreeMap<LegacySeat, (u64, Vec<u64>)>,
+    cursor_maps: CursorMaps,
+    cursor: CursorPoll,
 }
 
 static I: LazyLock<Mutex<Input>> = LazyLock::new(|| Mutex::new(Input::default()));
@@ -548,6 +550,98 @@ struct InputActionDocument {
     instance: u64,
     revision: u64,
     sha256: String,
+}
+
+const CURSOR_POLL_INTERVAL: Duration = Duration::from_millis(30);
+const CURSOR_EXCHANGE_TIMEOUT: Duration = Duration::from_millis(45);
+
+#[derive(Default)]
+struct CursorMaps {
+    visible: Option<(String, LegacyMap)>,
+    hidden: Option<(String, LegacyMap)>,
+}
+impl CursorMaps {
+    // Compile the two exact configured base keys from the loaded document
+    // outside the Input lock. Never borrow a title/layer/default, nor
+    // introduce keyboard/mouse output in this transient controller route.
+    fn compile(doc: Option<&LayoutDocument>) -> Self {
+        let Some(doc) = doc else { return Self::default() };
+        let Ok(options) = doc.cursor_action_sets() else { return Self::default() };
+        let compile = |side| {
+            let key = options.target(side)?;
+            let map = doc.legacy_map_for_set(Some(key), &[])?;
+            map.0.values().flatten().all(|o|
+                matches!(o, Output::Pad(_) | Output::Unassigned))
+                .then(|| (key.to_owned(), map))
+        };
+        Self { visible: compile(CursorVisibility::Visible), hidden: compile(CursorVisibility::Hidden) }
+    }
+
+    fn any(&self) -> bool { self.visible.is_some() || self.hidden.is_some() }
+
+    fn resolve(&self, policy: &CursorSetPolicy) -> Option<&LegacyMap> {
+        let (key, map) = if policy.visible { self.visible.as_ref()? } else { self.hidden.as_ref()? };
+        (key == &policy.key).then_some(map)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CursorScope {
+    instance: u64, revision: u64, digest: String, seat: LegacySeat,
+}
+impl CursorScope {
+    fn matches(&self, doc: &InputActionDocument, seat: LegacySeat) -> bool {
+        self.instance == doc.instance && self.revision == doc.revision
+            && self.digest == doc.sha256 && self.seat == seat
+    }
+
+    fn query(&self, delivered: Option<u64>) -> Option<CursorSetExchange> {
+        let LegacySeat::Shared { slot, device_id, connection } = self.seat else { return None };
+        let q = CursorSetExchange { instance:self.instance, revision:self.revision,
+            digest:self.digest.clone(), device:device_id, slot:u8::try_from(slot).ok()?,
+            connection, delivered };
+        q.valid().then_some(q)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CursorTicket {
+    scope: CursorScope, epoch: u64, sent: Instant, query: CursorSetExchange,
+}
+struct CursorInstalled {
+    serial: u64, until: Instant, visible: bool, key: String,
+}
+#[derive(Default)]
+struct CursorPoll {
+    scope: Option<CursorScope>,
+    epoch: u64,
+    pending: Option<CursorTicket>,
+    last_start: Option<Instant>,
+    installed: Option<CursorInstalled>,
+    // Same connection's deliberate game operation wins even if its set or
+    // layer change is a no-op. No inherited override on a new connection.
+    manual: BTreeSet<LegacySeat>,
+}
+impl CursorPoll {
+    fn invalidate(&mut self) -> bool {
+        let was_installed = self.installed.take().is_some();
+        if self.scope.take().is_some() || was_installed {
+            // Keep the actual in-flight slot occupied until that call returns.
+            // The generation retires the reply even if the same scope reappears.
+            self.epoch = self.epoch.saturating_add(1);
+        }
+        was_installed
+    }
+    fn remaining(&self, now: Instant) -> Duration {
+        self.last_start.map_or(Duration::ZERO, |start|
+            CURSOR_POLL_INTERVAL.saturating_sub(now.saturating_duration_since(start)))
+    }
+}
+
+enum CursorBegin {
+    Idle,
+    Wait(Duration),
+    Send(CursorTicket),
 }
 
 /// State of the supported revisioned InputLayout response path. A transport
@@ -741,8 +835,11 @@ fn active_bindings(s: &Input) -> Option<&Bindings> {
 fn replace(text: &str, source: &str) -> bool {
     let doc = LayoutDocument::parse(text).ok();
     let bindings = doc.as_ref().and_then(Bindings::compile);
+    let cursor_maps = CursorMaps::compile(doc.as_ref());
     let has = bindings.as_ref().is_some_and(|b| !b.presets.is_empty());
     let mut state = st();
+    state.cursor_revoke();
+    state.cursor_maps = cursor_maps;
     state.legacy_document = doc;
     state.polled = None;
     state.action_document = None;
@@ -775,6 +872,67 @@ fn poll(s: &mut Input) -> bool {
     }
     true
 }
+
+// Real transport remains OPEN until the authorized Request/Reply owner
+// connects it. Call this only from that bounded background transport, never
+// the SDK input hot path. It performs at most one exchange per call and no
+// thread is started here. The callback must enforce its supplied timeout
+// and pair the reply to this exact authenticated request, not a cached policy.
+struct CursorFlightGuard {
+    ticket: CursorTicket,
+    armed: bool,
+}
+impl Drop for CursorFlightGuard {
+    fn drop(&mut self) {
+        if !self.armed { return; }
+        let mut s=st();
+        if s.cursor.pending.as_ref()==Some(&self.ticket) {
+            s.cursor.pending=None;
+            s.cursor_revoke();
+        }
+    }
+}
+
+/// Background-only single-flight exchange. Return Some(delay) for the next
+/// bounded opportunity, None when there is no admitted scope or a call is
+/// already outstanding. Neither return is an action/readback receipt.
+pub(crate) fn cursor_poll_step(exchange: impl FnOnce(&CursorSetExchange,Duration)->Option<CursorSetPolicy>)
+    -> Option<Duration> {
+    let begin = {
+        let mut s=st();
+        // Obtain the current actual seat on this background step, not a
+        // sample cached by the normal game's two-millisecond polling path.
+        s.polled=None;
+        if !poll(&mut s) { return None; }
+        s.cursor_begin(Instant::now(),crate::pads::pop_cursor_delivery,&mut crate::pads::clear_cursor_route)
+    };
+    let ticket = match begin {
+        CursorBegin::Idle => return None,
+        CursorBegin::Wait(delay) => return Some(delay),
+        CursorBegin::Send(ticket) => ticket,
+    };
+    let mut flight=CursorFlightGuard {ticket,armed:true};
+    // No Input or Legacy lock held across the real authenticated exchange.
+    let reply=exchange(&flight.ticket.query,CURSOR_EXCHANGE_TIMEOUT);
+    let next = {
+        let mut s=st();
+        // Refresh genuine input state after the round trip; a disappeared
+        // or changed endpoint cannot receive a late policy.
+        s.polled=None;
+        let live=poll(&mut s);
+        let now=Instant::now();
+        s.cursor_finish(&flight.ticket,reply,now,&mut crate::pads::clear_cursor_route,
+            |seat,serial,until,map| crate::pads::set_cursor_route(seat,serial,until,||Some(map)));
+        (live && s.cursor_candidate().is_some()).then(||
+            s.cursor.remaining(now).max(Duration::from_millis(1)))
+    };
+    flight.armed=false;
+    next
+}
+
+/// The actual transport owner must revoke on disconnect/stop rather than
+/// leaving a last response live, even when no subsequent exchange is made.
+pub(crate) fn cursor_poll_stop() { st().cursor_revoke(); }
 
 // Action getters and setters can run without an intervening RunFrame.
 // Do not recreate an override for a disconnected controller.
@@ -830,9 +988,98 @@ enum ActionUpdate {
 }
 
 impl Input {
+    // Only the actual unique shared endpoint, with a scoped document and
+    // no explicit set/layer ownership on that connection, can offer a query.
+    fn cursor_candidate(&self) -> Option<(&InputActionDocument, LegacySeat)> {
+        if self.stopped || !self.cursor_maps.any() || self.cursor.epoch == u64::MAX {
+            return None;
+        }
+        let doc = self.action_document.as_ref()?;
+        let mut shared = self.pads.iter().flatten().filter_map(|pad| match pad.legacy_seat {
+            Some(seat @ LegacySeat::Shared {..}) => Some((seat,pad.device_id)),
+            _ => None,
+        });
+        let (seat, reported_device) = shared.next()?;
+        let LegacySeat::Shared { slot,device_id,connection } = seat else {return None};
+        // Count all shared candidates before testing validity. A second
+        // malformed/ambiguous seat is not permission to choose the first.
+        if shared.next().is_some() || slot>=4 || device_id==0 || connection==0 || reported_device!=device_id
+            || self.pads.iter().flatten().filter(|p| p.device_id == device_id).count() != 1
+            || self.cursor.manual.contains(&seat) || self.legacy_active.contains_key(&seat) {
+            return None;
+        }
+        Some((doc, seat))
+    }
+
+    fn cursor_revoke_with(&mut self, clear: &mut impl FnMut()) {
+        if self.cursor.invalidate() { clear(); }
+    }
+    fn cursor_revoke(&mut self) { self.cursor_revoke_with(&mut crate::pads::clear_cursor_route); }
+
+    fn cursor_refresh_with(&mut self, now: Instant, clear: &mut impl FnMut()) {
+        let changed = self.cursor.scope.as_ref().is_some_and(|old|
+            self.cursor_candidate().is_none_or(|(doc,seat)| !old.matches(doc,seat)));
+        let expired = self.cursor.installed.as_ref().is_some_and(|route| now >= route.until);
+        if changed || expired { self.cursor_revoke_with(clear); }
+    }
+
+    fn cursor_begin(&mut self, now: Instant, mut pop: impl FnMut(LegacySeat)->Option<u64>,
+        clear: &mut impl FnMut()) -> CursorBegin {
+        self.cursor_refresh_with(now,clear);
+        let Some((doc,seat)) = self.cursor_candidate() else { return CursorBegin::Idle };
+        if self.cursor.pending.is_some() { return CursorBegin::Idle; }
+        let delay = self.cursor.remaining(now);
+        if !delay.is_zero() { return CursorBegin::Wait(delay); }
+        let scope = CursorScope {instance:doc.instance,revision:doc.revision,digest:doc.sha256.clone(),seat};
+        // Acknowledgment is consumed only for an admitted query, only from
+        // the actual changed payload delivery of this installed serial.
+        let delivered = self.cursor.installed.as_ref().and_then(|active|
+            pop(seat).filter(|serial| *serial == active.serial));
+        let Some(query) = scope.query(delivered) else {
+            self.cursor_revoke_with(clear);
+            return CursorBegin::Idle;
+        };
+        self.cursor.scope = Some(scope.clone());
+        let ticket = CursorTicket {scope,epoch:self.cursor.epoch,sent:now,query};
+        self.cursor.last_start = Some(now);
+        self.cursor.pending = Some(ticket.clone());
+        CursorBegin::Send(ticket)
+    }
+
+    fn cursor_finish(&mut self, ticket: &CursorTicket, reply: Option<CursorSetPolicy>, now: Instant,
+        clear: &mut impl FnMut(), install: impl FnOnce(LegacySeat,u64,Instant,LegacyMap)->bool) {
+        if self.cursor.pending.as_ref() != Some(ticket) { return; }
+        self.cursor.pending = None;
+        self.cursor_refresh_with(now,clear);
+        let same = self.cursor.epoch == ticket.epoch && self.cursor.scope.as_ref() == Some(&ticket.scope)
+            && self.cursor_candidate().is_some_and(|(doc,seat)| ticket.scope.matches(doc,seat));
+        if !same { return; }
+        let Some(policy) = reply else { self.cursor_revoke_with(clear); return };
+        let Some(until) = policy.until(ticket.sent,now) else { self.cursor_revoke_with(clear); return };
+        // Serial reuse for a different visibility/key must not extend the
+        // old route (pads.rs may reuse an existing live serial's route).
+        if self.cursor.installed.as_ref().is_some_and(|active| policy.serial < active.serial
+            || (active.serial == policy.serial
+                && (active.visible != policy.visible || active.key != policy.key))) {
+            self.cursor_revoke_with(clear);
+            return;
+        }
+        let Some(map) = self.cursor_maps.resolve(&policy).cloned() else {
+            self.cursor_revoke_with(clear);
+            return;
+        };
+        if !install(ticket.scope.seat,policy.serial,until,map) {
+            self.cursor_revoke_with(clear);
+            return;
+        }
+        self.cursor.installed=Some(CursorInstalled {serial:policy.serial,until,visible:policy.visible,key:policy.key});
+    }
+
     // Retire only runtime state. Names, saved layouts and the game's
     // manifest must remain intact across controller changes.
     fn clear_actions(&mut self) {
+        self.cursor_revoke();
+        self.cursor.manual.clear();
         self.active.clear();
         self.action_document = None;
         self.action_outbox.clear();
@@ -858,6 +1105,10 @@ impl Input {
             }
         }
         self.pads = next;
+        self.cursor.manual.retain(|seat| next.iter().flatten().any(|pad| pad.legacy_seat == Some(*seat)));
+        if self.cursor.scope.is_some() {
+            self.cursor_refresh_with(Instant::now(),&mut crate::pads::clear_cursor_route);
+        }
         let old_count = self.legacy_active.len();
         self.legacy_active.retain(|seat, _|
             next.iter().flatten().any(|pad| pad.legacy_seat == Some(*seat)));
@@ -870,8 +1121,26 @@ impl Input {
         self.active.get(&handle).or_else(|| self.active.get(&ALL))
     }
 
+    fn cursor_manual_for(&mut self, handle:u64, clear:&mut impl FnMut()) {
+        // A game-owned action operation is authoritative even without an
+        // output-map diff. Retire the transient policy before changing the
+        // manually selected set/layers and keep that same physical seat
+        // manual until the observed connection ends.
+        let mut preempt=false;
+        for (slot,pad) in self.pads.iter().copied().enumerate() {
+            let Some(pad)=pad else {continue};
+            if handle!=ALL && pad_handle(slot,pad)!=handle {continue;}
+            if let Some(seat @ LegacySeat::Shared {..})=pad.legacy_seat {
+                self.cursor.manual.insert(seat);
+                preempt |= self.cursor.scope.as_ref().is_some_and(|scope| scope.seat==seat);
+            }
+        }
+        if preempt { self.cursor_revoke_with(clear); }
+    }
+
     fn update_actions(&mut self, handle: u64, update: ActionUpdate) {
         use ActionUpdate::*;
+        self.cursor_manual_for(handle,&mut crate::pads::clear_cursor_route);
         // https://partner.steamgames.com/doc/features/steam_controller/action_set_layers
         let apply = |(current, layers): &mut (u64, Vec<u64>)| match update {
             Set(set) if *current != set => {
@@ -947,6 +1216,9 @@ impl Input {
         if !layout_changed && self.legacy_document.is_none() && self.legacy_map_generation.is_none() {
             return;
         }
+        // Real publication itself clears pads' transient route. Retire the
+        // corresponding local serial/in-flight generation before publishing.
+        self.cursor_revoke();
         let document = self.legacy_document.as_ref().filter(|_| !self.stopped && crate::pads::steam_input_enabled());
         let default = document.map(LayoutDocument::legacy_map).unwrap_or_default();
         let maps = document.map(|doc| self.legacy_active.iter().map(|(&seat, (base, layers))|
@@ -1482,6 +1754,168 @@ extern "C" fn translate_origin(_t: This, kind: i32, o: i32) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn cursor_fixture() -> Input {
+        let mut doc=LayoutDocument::parse(r#""controller_mappings" {
+            "preset" {"id" "0" "name" "Default" "group_source_bindings" {"1" "button_diamond active"}}
+            "preset" {"id" "1" "name" "Look" "group_source_bindings" {"2" "button_diamond active"}}
+            "preset" {"id" "2" "name" "Drive" "group_source_bindings" {"3" "button_diamond active"}}
+            "group" {"id" "1" "inputs" {"button_a" {"activators" {"Full_Press" {"bindings" {"binding" "xinput_button A"}}}}}}
+            "group" {"id" "2" "inputs" {"button_a" {"activators" {"Full_Press" {"bindings" {"binding" "xinput_button B"}}}}}}
+            "group" {"id" "3" "inputs" {"button_a" {"activators" {"Full_Press" {"bindings" {"binding" "xinput_button Y"}}}}}}
+        }"#).unwrap();
+        doc.set_cursor_action_set(CursorVisibility::Visible,Some("Look")).unwrap();
+        doc.set_cursor_action_set(CursorVisibility::Hidden,Some("Drive")).unwrap();
+        let maps=CursorMaps::compile(Some(&doc));
+        assert!(maps.visible.is_some()&&maps.hidden.is_some());
+        // No publication of actual global maps or real pads in this fixture.
+        Input { bindings:Bindings::compile(&doc),
+            sets:vec!["Default".into(),"Look".into(),"Drive".into()],
+            cursor_maps:maps,
+            action_document:Some(InputActionDocument{instance:23,revision:7,sha256:"a".repeat(64)}),
+            pads:[Some(cursor_test_pad(0,42,5)),None,None,None], ..Input::default() }
+    }
+
+    fn cursor_test_pad(slot:usize,device_id:u32,connection:u32)->SteamInputPad {
+        SteamInputPad{device_id,legacy_seat:Some(LegacySeat::Shared{slot,device_id,connection}),..Default::default()}
+    }
+
+    fn cursor_test_policy(serial:u64,visible:bool,remaining_ms:u8)->CursorSetPolicy {
+        CursorSetPolicy{serial,visible,key:(if visible{"Look"}else{"Drive"}).into(),remaining_ms}
+    }
+
+    fn cursor_send(s:&mut Input,now:Instant,pop:impl FnMut(LegacySeat)->Option<u64>)->CursorTicket {
+        match s.cursor_begin(now,pop,&mut ||panic!("unexpected route retirement")) {
+            CursorBegin::Send(t)=>t,
+            _=>panic!("expected one admitted exchange"),
+        }
+    }
+
+    #[test]
+    fn w52_cursor_input_real_delivery_only_and_single_flight_bounded_scope() {
+        let mut s=cursor_fixture();
+        let t=Instant::now();
+        let seat=s.pads[0].unwrap().legacy_seat.unwrap();
+        let first=cursor_send(&mut s,t,|_|panic!("no installed map to acknowledge"));
+        assert_eq!((first.query.instance,first.query.revision,first.query.device,first.query.slot,first.query.connection),
+            (23,7,42,0,5));
+        assert_eq!(first.query.digest,"a".repeat(64));
+        assert_eq!(first.query.delivered,None);
+        assert!(matches!(s.cursor_begin(t+Duration::from_millis(2),
+            |_|panic!("inflight"),&mut ||panic!("inflight")),CursorBegin::Idle));
+        let apply=|seat_got,serial,until,map:LegacyMap|{
+            assert_eq!(seat_got,seat);
+            assert_eq!(serial,11);
+            assert_eq!(until,t+Duration::from_millis(45));
+            assert_eq!(map.0.get(&Control::A),Some(&vec![Output::Pad(B)]));
+            true
+        };
+        s.cursor_finish(&first,Some(cursor_test_policy(11,true,45)),t+Duration::from_millis(5),
+            &mut ||panic!("valid policy"),apply);
+        assert!(s.cursor.installed.is_some());
+        // A successfully armed mapping is not a delivery. Wrong serial or
+        // missing real changed-payload witness cannot mint an acknowledgment.
+        assert!(matches!(s.cursor_begin(t+Duration::from_millis(10),
+            |_|panic!("throttled"),&mut ||panic!("throttled")),CursorBegin::Wait(d) if d==Duration::from_millis(20)));
+        let second=cursor_send(&mut s,t+Duration::from_millis(30),|seen|{assert_eq!(seen,seat);Some(99)});
+        assert_eq!(second.query.delivered,None);
+        s.cursor_finish(&second,Some(cursor_test_policy(11,true,45)),t+Duration::from_millis(32),
+            &mut ||panic!("same verified policy"),|_,serial,until,_|{
+                assert_eq!(serial,11);assert_eq!(until,t+Duration::from_millis(75));true
+            });
+        let third=cursor_send(&mut s,t+Duration::from_millis(60),|seen|{assert_eq!(seen,seat);Some(11)});
+        assert_eq!(third.query.delivered,Some(11)); // input to the actual exchange only
+        let mut cleared=0;
+        s.cursor_finish(&third,Some(cursor_test_policy(11,false,45)),t+Duration::from_millis(61),
+            &mut ||cleared+=1,|_,_,_,_|panic!("same serial cannot change key/visibility"));
+        assert_eq!(cleared,1);
+        assert!(s.cursor.installed.is_none());
+    }
+
+    #[test]
+    fn w52_cursor_input_manual_operation_immediately_retires_same_connection_and_late_reply() {
+        let mut s=cursor_fixture();
+        let t=Instant::now();
+        let pad=s.pads[0].unwrap();
+        let handle=pad_handle(0,pad);
+        let seat=pad.legacy_seat.unwrap();
+        let pending=cursor_send(&mut s,t,|_|None);
+        // Real update path: no-op layer clear still belongs to this game.
+        s.update_actions(handle,ActionUpdate::ClearLayers);
+        assert!(s.cursor.manual.contains(&seat));
+        s.cursor_finish(&pending,Some(cursor_test_policy(1,true,45)),t+Duration::from_millis(3),
+            &mut ||panic!("no active route"),|_,_,_,_|panic!("manual preemption must retire reply"));
+        assert!(matches!(s.cursor_begin(t+Duration::from_millis(35),|_|None,
+            &mut ||panic!("manual idle")),CursorBegin::Idle));
+        let next=cursor_test_pad(0,42,6);
+        s.replace_pads([Some(next),None,None,None]);
+        assert!(!s.cursor.manual.contains(&seat));
+        let fresh=cursor_send(&mut s,t+Duration::from_millis(36),|_|None);
+        assert_eq!(fresh.query.connection,6);
+        let mut cleared=0;
+        s.cursor_finish(&fresh,Some(cursor_test_policy(2,false,45)),t+Duration::from_millis(40),
+            &mut ||panic!("valid"),|_,_,_,map|{assert_eq!(map.0.get(&Control::A),Some(&vec![Output::Pad(Y)]));true});
+        // The helper is the exact one invoked BEFORE update_actions writes
+        // its normal mapping, with a synthetic clear sink in this test.
+        s.cursor_manual_for(pad_handle(0,next),&mut ||cleared+=1);
+        assert_eq!(cleared,1);
+        assert!(s.cursor.installed.is_none() && s.cursor_candidate().is_none());
+    }
+
+    #[test]
+    fn w52_cursor_input_connection_timeout_document_and_no_reply_retire_without_replay() {
+        let mut s=cursor_fixture();
+        let t=Instant::now();
+        let first=cursor_send(&mut s,t,|_|None);
+        s.cursor_finish(&first,Some(cursor_test_policy(1,true,45)),t+Duration::from_millis(45),
+            &mut ||panic!("nothing installed"),|_,_,_,_|panic!("expiry inclusive"));
+        assert!(s.cursor.installed.is_none());
+        let second=cursor_send(&mut s,t+Duration::from_millis(60),|_|None);
+        // Observe a replacement connection, never inherit the old request.
+        let newer=cursor_test_pad(0,42,8);
+        s.replace_pads([Some(newer),None,None,None]);
+        assert!(matches!(s.cursor_begin(t+Duration::from_millis(100),|_|None,
+            &mut ||panic!("pending")),CursorBegin::Idle)); // still one outstanding call
+        s.cursor_finish(&second,Some(cursor_test_policy(2,true,45)),t+Duration::from_millis(101),
+            &mut ||panic!("nothing installed"),|_,_,_,_|panic!("old endpoint"));
+        let third=cursor_send(&mut s,t+Duration::from_millis(105),|_|None);
+        s.action_document.as_mut().unwrap().revision=8;
+        s.cursor_finish(&third,Some(cursor_test_policy(3,true,45)),t+Duration::from_millis(106),
+            &mut ||panic!("nothing installed"),|_,_,_,_|panic!("old document"));
+        let fresh=cursor_send(&mut s,t+Duration::from_millis(140),|_|None);
+        assert_eq!(fresh.query.revision,8);
+        s.cursor_finish(&fresh,None,t+Duration::from_millis(141),
+            &mut ||panic!("nothing installed"),|_,_,_,_|panic!("missing reply"));
+        assert!(s.cursor.installed.is_none());
+        let fourth=cursor_send(&mut s,t+Duration::from_millis(172),|_|None);
+        let mut wrong=cursor_test_policy(9,true,45);
+        wrong.key="Drive".into();
+        s.cursor_finish(&fourth,Some(wrong),t+Duration::from_millis(173),
+            &mut ||panic!("nothing installed"),|_,_,_,_|panic!("wrong configured side"));
+        assert!(s.cursor.installed.is_none());
+        // An ambiguous second shared seat cannot be ignored, even malformed.
+        s.replace_pads([Some(newer),Some(cursor_test_pad(1,0,0)),None,None]);
+        assert!(matches!(s.cursor_begin(t+Duration::from_millis(205),|_|panic!("no query"),
+            &mut ||panic!("nothing installed")),CursorBegin::Idle));
+    }
+
+    #[test]
+    fn w52_cursor_input_expiry_retires_real_route_and_never_replays_old_delivery() {
+        let mut s=cursor_fixture();
+        let t=Instant::now();
+        let first=cursor_send(&mut s,t,|_|None);
+        s.cursor_finish(&first,Some(cursor_test_policy(6,true,30)),t+Duration::from_millis(2),
+            &mut ||panic!("valid"),|_,_,_,_|true);
+        let mut clears=0;
+        s.cursor_refresh_with(t+Duration::from_millis(30),&mut ||clears+=1);
+        assert_eq!(clears,1);
+        assert!(s.cursor.installed.is_none());
+        let fresh=cursor_send(&mut s,t+Duration::from_millis(31),|_|panic!("expired delivery not acknowledged"));
+        assert_eq!(fresh.query.delivered,None);
+        s.cursor_finish(&fresh,Some(cursor_test_policy(7,true,45)),t+Duration::from_millis(32),
+            &mut ||panic!("no old route"),|_,_,_,_|false);
+        assert!(s.cursor.installed.is_none(),"refused real route is not a receipt");
+    }
 
     #[test]
     fn w52_legacy_active_layers_are_pinned_to_live_connections_and_not_resurrected() {
