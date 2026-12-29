@@ -183,6 +183,7 @@ fn help_label(p: &egui::Painter, label: &str, width: f32, scale: f32) -> std::sy
         label.to_owned(), w::font(SpTypography::FIELD_LABEL * scale),
         SpPalette::HIGH_EMPHASIS, width.max(1.0),
     );
+    job.wrap.break_anywhere = true;
     job.wrap.max_rows = usize::MAX;
     job.wrap.overflow_character = None;
     p.layout_job(job)
@@ -236,6 +237,7 @@ pub(crate) fn draw_action(
         let mut job =
             egui::text::LayoutJob::simple(title.to_owned(), font, ink, label_width);
         job.halign = egui::Align::Center;
+        job.wrap.break_anywhere = true;
         job.wrap.max_rows = usize::MAX;
         job.wrap.overflow_character = None;
         rows.ui.painter().layout_job(job)

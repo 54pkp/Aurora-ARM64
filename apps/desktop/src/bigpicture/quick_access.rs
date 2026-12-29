@@ -10819,18 +10819,7 @@ enum ManualText { Stopped, Save, Discard, Confirm, Discarded }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 fn manual_text(text: ManualText) -> &'static str {
-    // The new manual distinctions have no catalog entries in this parent.
-    // Keep the required EN/zh-CN wording in our owned UI; other languages use
-    // the existing i18n fallback, without editing the shared catalogs.
-    if i18n::language() == i18n::Lang::SimplifiedChinese {
-        return match text {
-            ManualText::Stopped => "手动录制已停止。保存或丢弃本次录制。",
-            ManualText::Save => "保存录制",
-            ManualText::Discard => "丢弃录制",
-            ManualText::Confirm => "确定丢弃本次录制吗？此操作无法撤销。",
-            ManualText::Discarded => "录制已丢弃",
-        };
-    }
+    // All five states use the current locale catalog, including Chinese.
     match text {
         ManualText::Stopped => t!("Manual recording stopped. Save or discard this recording."),
         ManualText::Save => t!("Save recording"),
@@ -10992,13 +10981,11 @@ fn qam_covered_replay_ticket(
 // DrawerRows::note caps at four rows; a genuine long refusal can otherwise
 // lose its decisive suffix above the next action.
 fn draw_qam_recording_note(rows: &mut DrawerRows<'_>, text: &str) {
-    let width = (rows.span.span()-8.0*rows.s).max(1.0);
-    let mut job = egui::text::LayoutJob::simple(text.to_owned(),w::font(17.5*rows.s),
-        egui::Color32::PLACEHOLDER,width);
-    job.wrap.break_anywhere = true;
+    let pad = (4.0*rows.s).min(rows.span.span()*0.1);
     let painter = rows.ui.painter().with_clip_rect(rows.clip.intersect(rows.ui.clip_rect()));
-    let galley = painter.layout_job(job);
-    rows.y = paint::line_galley(&painter,pos2(rows.span.min+4.0*rows.s,rows.y),
+    let galley = qam_full_text_layout(&painter, text, w::font(17.5*rows.s),
+        Color32::PLACEHOLDER, rows.span.span()-2.0*pad);
+    rows.y = paint::line_galley(&painter,pos2(rows.span.min+pad,rows.y),
         Align2::LEFT_TOP,text,galley,rows.theme.text_dim).bottom()+16.0*rows.s;
 }
 
@@ -11020,15 +11007,33 @@ fn draw_qam_recording_receipt(rows: &mut DrawerRows<'_>, info: QamRecordingInfo)
     }
 }
 
-fn qam_replay_help_text() -> (&'static str, &'static str) {
-    if i18n::language() == i18n::Lang::SimplifiedChinese {
-        ("返回游戏保存回放",
-         "后台录制已授权且游戏画面完全无遮挡时，按 Guide + Select 保存片段。")
+// Keep the shipped Chinese fallback until the newly extracted keys land;
+// once present the current locale is authoritative, in all languages.
+fn qam_help_fallback(localized: &'static str, english: &str, chinese: &'static str) -> &'static str {
+    if localized == english && i18n::language() == i18n::Lang::SimplifiedChinese {
+        chinese
     } else {
-        // Required EN/zh-CN copy belongs to this UI; no unowned locale keys.
-        ("Return to the game to save a replay",
-         "With background recording authorized and the game fully unobscured, press Guide + Select to save a clip.")
+        localized
     }
+}
+
+fn qam_replay_help_text() -> (&'static str, &'static str) {
+    (
+        qam_help_fallback(t!("Return to the game to save a replay"),
+            "Return to the game to save a replay", "返回游戏保存回放"),
+        qam_help_fallback(t!("With background recording authorized and the game fully unobscured, press Guide + Select to save a clip."),
+            "With background recording authorized and the game fully unobscured, press Guide + Select to save a clip.",
+            "后台录制已授权且游戏画面完全无遮挡时，按 Guide + Select 保存片段。"),
+    )
+}
+
+fn qam_full_text_layout(p: &egui::Painter, text: &str, font: egui::FontId,
+    color: Color32, width: f32) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple(text.to_owned(), font, color, width.max(1.0));
+    job.wrap.break_anywhere = true;
+    job.wrap.max_rows = usize::MAX;
+    job.wrap.overflow_character = None;
+    p.layout_job(job)
 }
 
 fn qam_replay_help_layout(p: &egui::Painter, width: f32, s: f32, heading: &str, detail: &str)
@@ -11036,16 +11041,16 @@ fn qam_replay_help_layout(p: &egui::Painter, width: f32, s: f32, heading: &str, 
     let palette = SteamSkinPalette::steam_deck_dark();
     let pad = (16.0*s).min(width*0.1);
     let room = (width-2.0*pad).max(1.0);
-    let title = p.layout(heading.to_owned(), w::font_medium(16.0*s), palette.text_primary, room);
-    let body = p.layout(detail.to_owned(), w::font(15.0*s), palette.text_secondary, room);
+    let title = qam_full_text_layout(p, heading, w::font_medium(16.0*s), palette.text_primary, room);
+    let body = qam_full_text_layout(p, detail, w::font(15.0*s), palette.text_secondary, room);
     (pad, title, body)
 }
 
 fn draw_qam_replay_help(rows: &mut DrawerRows<'_>, steam_skin: bool) {
     let (title, detail) = qam_replay_help_text();
     if !steam_skin {
-        rows.note(title);
-        rows.note(detail);
+        draw_qam_recording_note(rows, title);
+        draw_qam_recording_note(rows, detail);
         return;
     }
     let s = rows.s;
@@ -11064,8 +11069,8 @@ fn draw_qam_replay_help(rows: &mut DrawerRows<'_>, steam_skin: bool) {
     let top = rect.top() + 10.0*s;
     let left = rect.left() + pad;
     let detail_top = top + title.size().y + gap;
-    painter.galley(pos2(left,top), title, palette.text_primary);
-    painter.galley(pos2(left,detail_top), detail, palette.text_secondary);
+    painter.galley(pos2(left,top) - title.rect.min.to_vec2(), title, palette.text_primary);
+    painter.galley(pos2(left,detail_top) - detail.rect.min.to_vec2(), detail, palette.text_secondary);
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -12175,6 +12180,78 @@ fn w31_qam_replay_help_wraps_native_en_zh_at_all_scales_and_never_takes_focus_or
     }
 }
 
+#[test]
+fn w52_replay_help_scales_keeps_complete_localized_status_and_passive_geometry() {
+    let ctx = egui::Context::default();
+    ui::install_fonts(&ctx);
+    let theme = Theme::daylight();
+    let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 1000.0));
+    for lang in [i18n::Lang::Russian, i18n::Lang::Spanish, i18n::Lang::French] {
+        crate::builtin::with_language(lang, || {
+            let stopped = manual_text(ManualText::Stopped);
+            let warning = manual_text(ManualText::Confirm);
+            let unavailable = t!("No verified report submission service is configured. The report cannot be sent.");
+            assert_ne!(stopped, "Manual recording stopped. Save or discard this recording.");
+            assert_ne!(warning, "Discard this recording? This cannot be undone.");
+            assert_ne!(unavailable, "No verified report submission service is configured. The report cannot be sent.");
+            let mut visit = HelpVisit::Root;
+            let mut state = SectionState::default();
+            for entry in HelpEntry::ALL {
+                apply_help_nav(&mut visit, &mut state, HelpNav::Enter(entry), HelpSupport::Offline);
+                assert_eq!(visit.origin(), Some(entry));
+                apply_help_nav(&mut visit, &mut state, HelpNav::Back, HelpSupport::Offline);
+                assert!(matches!(visit, HelpVisit::Root));
+                assert_eq!(state.focus.current, Some(entry.id()));
+            }
+            for s in [1.0, 1.25, 1.42, 1.5] {
+                for width in [132.0, 260.0, 660.0] {
+                    let clip = Rect::from_min_size(pos2(80.0, 70.0), vec2(width, 600.0));
+                    let mut focus = Focus::default();
+                    let back = qa_id("w52-replay-help-back");
+                    focus.current = Some(back);
+                    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |root| {
+                        let body = clipped_child(root, clip, clip);
+                        focus.begin(&body, None, true);
+                        let mut rows = DrawerRows { ui: &body, theme: &theme, focus: &mut focus,
+                            clip, span: clip.x_range(), y: clip.top(), s, active: true,
+                            place: Place::Page, open_style: true };
+                        let (pad, title, detail) = qam_replay_help_layout(body.painter(), width, s, stopped, warning);
+                        assert_eq!(title.text(), stopped);
+                        assert_eq!(detail.text(), warning);
+                        assert!(!title.elided && !detail.elided);
+                        assert!(title.size().x <= width-2.0*pad+0.5);
+                        assert!(detail.size().x <= width-2.0*pad+0.5);
+                        let start = rows.y;
+                        let pad = (4.0*s).min(width*0.1);
+                        let note = qam_full_text_layout(body.painter(), unavailable, w::font(17.5*s),
+                            Color32::PLACEHOLDER, width-2.0*pad);
+                        assert_eq!(note.text(), unavailable);
+                        assert!(!note.elided && note.size().x <= width-2.0*pad+0.5);
+                        draw_qam_recording_note(&mut rows, unavailable);
+                        assert!((rows.y-start-note.size().y-16.0*s).abs() < 0.5);
+                        let start = rows.y;
+                        let caption = qam_full_text_layout(body.painter(), stopped, w::font_semibold(15.5*s),
+                            theme.text_faint, width-2.0*pad);
+                        help_caption(&mut rows, stopped);
+                        assert!(rows.y >= start+caption.size().y+12.0*s-0.1);
+                        // The footer is outside the clip. Passive status owns no
+                        // activation; the adjacent real Back is the sole target.
+                        let y = rows.y;
+                        let style = Gap12::for_surface(screen, clip, 1.0, s, true).unwrap();
+                        let (_, fully_visible) = help_action(&mut rows, back, t!("Back"), true, Some(style));
+                        let row = rows.focus.focused().unwrap().0;
+                        assert!(row.top() >= y-0.01);
+                        assert_eq!(fully_visible, clip.contains_rect(row));
+                        assert_eq!(rows.focus.current, Some(back));
+                        assert!(rows.y >= row.bottom());
+                    });
+                    out.textures_delta.clear();
+                }
+            }
+        });
+    }
+}
+
 #[cfg(test)]
 fn w24_manual_fixture(ticket: u64) -> QamManualKey {
     QamManualKey {
@@ -12275,8 +12352,8 @@ fn m9_qam_preset_retirement_precedes_recording_review_and_fresh_back_is_owned() 
 #[test]
 fn w24_qam_manual_row_synthetic_pad_touch_and_long_caption() {
     crate::builtin::with_language(i18n::Lang::SimplifiedChinese, || {
-        assert_eq!(manual_text(ManualText::Save), "保存录制");
-        assert_eq!(manual_text(ManualText::Discard), "丢弃录制");
+        assert_eq!(manual_text(ManualText::Save), "保存录制内容");
+        assert_eq!(manual_text(ManualText::Discard), "丢弃录制内容");
         assert!(manual_text(ManualText::Confirm).contains("无法撤销"));
     });
     crate::builtin::with_language(i18n::Lang::English, || {
@@ -13755,14 +13832,17 @@ impl HelpEntry {
     }
 
     fn label(self) -> String {
-        // Use installed Steam UI localization; the zh-CN fallback is the
-        // local qam.help.default label, even without an installed catalog.
-        let (token, english, chinese) = match self {
-            Self::Support => ("#QuickAccess_Tab_Help_HelpSite", "Visit Help Site", "访问客服站点"),
-            Self::Report => ("#QuickAccess_Tab_Help_ReportABug", "Report a Bug", "报告错误"),
-            Self::Guide => ("#QuickAccess_Tab_Help_ReplayTour", "Replay Guided Tour", "重放导览"),
+        // Installed/local Steam token first, then the application's literal
+        // locale key. Preserve the pre-catalog Chinese fallback.
+        let (token, fallback) = match self {
+            Self::Support => ("#QuickAccess_Tab_Help_HelpSite",
+                qam_help_fallback(t!("Visit Help Site"), "Visit Help Site", "访问客服站点")),
+            Self::Report => ("#QuickAccess_Tab_Help_ReportABug",
+                qam_help_fallback(t!("Report a Bug"), "Report a Bug", "报告错误")),
+            Self::Guide => ("#QuickAccess_Tab_Help_ReplayTour",
+                qam_help_fallback(t!("Replay Guided Tour"), "Replay Guided Tour", "重放导览")),
         };
-        i18n::steam_loc_or(token, if i18n::language() == i18n::Lang::SimplifiedChinese { chinese } else { english })
+        i18n::steam_loc_or(token, fallback)
     }
 }
 
@@ -13903,13 +13983,13 @@ fn help_draft_field(rows: &mut DrawerRows<'_>, draft: &mut String, preview: bool
         let p = rows.ui.painter().clone();
         let pad = 10.0 * rows.s;
         let text = if draft.trim().is_empty() { t!("Description") } else { draft.as_str() };
-        let galley = p.layout(text.to_owned(), w::font(18.0 * rows.s), rows.theme.text,
-            (rows.span.span() - 2.0 * pad).max(1.0));
+        let galley = qam_full_text_layout(&p, text, w::font(18.0 * rows.s), rows.theme.text,
+            rows.span.span() - 2.0 * pad);
         let height = (galley.size().y + 2.0 * pad).max(52.0 * rows.s) / rows.s;
         let rect = rows.next_rect(height);
         let p = p.with_clip_rect(rows.clip.intersect(rect));
         p.rect_filled(rect, paint::radius(4.0 * rows.s), rows.theme.surface);
-        p.galley(rect.min + vec2(pad, pad), galley, rows.theme.text);
+        p.galley(rect.min + vec2(pad, pad) - galley.rect.min.to_vec2(), galley, rows.theme.text);
         rows.ui.ctx().memory_mut(|m| m.surrender_focus(text_id));
         return;
     }
@@ -13955,14 +14035,31 @@ fn help_guide_intro(rows: &mut DrawerRows<'_>) {
     help_paragraph(rows, caption);
 }
 
+fn help_caption(rows: &mut DrawerRows<'_>, caption: &str) {
+    let s = rows.s;
+    let pad = (4.0*s).min(rows.span.span()*0.1);
+    let galley = qam_full_text_layout(rows.ui.painter(), caption, w::font_semibold(15.5*s),
+        rows.theme.text_faint, rows.span.span()-2.0*pad);
+    // Preserve ordinary one-line spacing; let a long locale label obtain its
+    // actual height rather than DrawerRows' single-line ellipsis.
+    let h = (26.0*s).max(galley.size().y);
+    rows.y += 6.0*s;
+    let rect = Rect::from_min_size(pos2(rows.span.min+pad, rows.y),
+        vec2(rows.span.span()-2.0*pad, h));
+    let painter = rows.ui.painter().with_clip_rect(rows.clip.intersect(rows.ui.clip_rect()).intersect(rect));
+    paint::line_galley(&painter, rect.left_center(), Align2::LEFT_CENTER,
+        caption, galley, rows.theme.text_faint);
+    rows.y = rect.bottom()+6.0*s;
+}
+
 fn help_paragraph(rows: &mut DrawerRows<'_>, caption: &str) {
     let p = rows.ui.painter().clone();
-    let pad = 4.0 * rows.s;
-    let galley = p.layout(caption.to_owned(), w::font(18.0 * rows.s), rows.theme.text,
-        (rows.span.span() - 2.0 * pad).max(1.0));
+    let pad = (4.0*rows.s).min(rows.span.span()*0.1);
+    let galley = qam_full_text_layout(&p, caption, w::font(18.0*rows.s), rows.theme.text,
+        rows.span.span()-2.0*pad);
     let rect = rows.next_rect(galley.size().y / rows.s);
-    p.with_clip_rect(rows.clip.intersect(rect))
-        .galley(rect.min + vec2(pad, 0.0), galley, rows.theme.text);
+    p.with_clip_rect(rows.clip.intersect(rows.ui.clip_rect()).intersect(rect))
+        .galley(rect.min + vec2(pad, 0.0) - galley.rect.min.to_vec2(), galley, rows.theme.text);
 }
 
 fn draw_help_visit(
@@ -13970,15 +14067,15 @@ fn draw_help_visit(
     bp: &BigPicture, f: &Frame<'_>, pad_mode: bool,
 ) -> Option<HelpNav> {
     let Some(origin) = visit.origin() else { return help_root_rows(rows, style); };
-    rows.caption(&origin.label());
+    help_caption(rows, &origin.label());
     let mut next = None;
     match visit {
         HelpVisit::Root => unreachable!(),
         HelpVisit::Support { needs_sign_in } => {
-            rows.caption(if *needs_sign_in { t!("Sign in") } else { t!("You're offline") });
+            help_caption(rows, if *needs_sign_in { t!("Sign in") } else { t!("You're offline") });
         }
         HelpVisit::Report { draft, preview } => {
-            rows.caption(&format!("{} · {}", t!("Draft"), t!("Not sent")));
+            help_caption(rows, &format!("{} · {}", t!("Draft"), t!("Not sent")));
             help_paragraph(rows, match i18n::language() {
                 i18n::Lang::SimplifiedChinese => "仅在此窗口保留，离开时丢弃，不会发送。",
                 i18n::Lang::French => "Ce brouillon ne sera pas envoyé et disparaîtra en quittant cet écran.",
@@ -13993,7 +14090,7 @@ fn draw_help_visit(
             }
         }
         HelpVisit::Guide { shortcuts: false } => {
-            rows.caption(&format!("1. {}", t!("Quick Access")));
+            help_caption(rows, &format!("1. {}", t!("Quick Access")));
             help_guide_intro(rows);
             if help_button(rows, style, qa_id("help-guide-next"), t!("STEAM Shortcuts")) {
                 next = Some(HelpNav::ShowShortcuts);
@@ -14206,9 +14303,11 @@ fn help_action(rows: &mut DrawerRows<'_>, id: Id, label: &str, enabled: bool, ga
 fn report_text(rows: &mut DrawerRows<'_>, text: &str) {
     let text = if text.is_empty() { t!("No report text yet") } else { text };
     // The review contains the entire bounded draft, not an ellipsized preview.
-    let r = paint::wrapped(rows.ui.painter(), pos2(rows.span.min, rows.y), text,
-        w::font(17.5 * rows.s), rows.theme.text, rows.span.span().max(1.0), 1024);
-    rows.y = r.bottom() + 20.0 * rows.s;
+    let painter = rows.ui.painter().with_clip_rect(rows.clip.intersect(rows.ui.clip_rect()));
+    let galley = qam_full_text_layout(&painter, text, w::font(17.5*rows.s), rows.theme.text, rows.span.span());
+    let rect = paint::line_galley(&painter, pos2(rows.span.min, rows.y), Align2::LEFT_TOP,
+        text, galley, rows.theme.text);
+    rows.y = rect.bottom() + 20.0*rows.s;
 }
 
 fn scoped_help_report_focus(report: &help_report::Flow) -> Id {
@@ -14248,13 +14347,13 @@ fn draw_scoped_help_report(
         let (activated, full) = help_action(rows, qa_id(key), label, enabled, style);
         (rows.active && enabled && activated, full)
     };
-    rows.caption(&HelpEntry::Report.label());
+    help_caption(rows, &HelpEntry::Report.label());
     let stage = report.stage;
     if report.scope().is_none() {
         if logged_in {
-            rows.note(t!("Report unavailable"));
+            draw_qam_recording_note(rows, t!("Report unavailable"));
         } else {
-            rows.note(t!("Sign in"));
+            draw_qam_recording_note(rows, t!("Sign in"));
         }
     } else {
         match stage {
@@ -14264,7 +14363,7 @@ fn draw_scoped_help_report(
                 }
             }
             Stage::Editing => {
-                rows.note(t!("Describe the issue. Do not include passwords or personal information."));
+                draw_qam_recording_note(rows, t!("Describe the issue. Do not include passwords or personal information."));
                 report_text(rows, report.draft());
                 if action(rows, "help-report-edit", t!("Edit report"), true).0 {
                     report.edit(frame);
@@ -14275,7 +14374,7 @@ fn draw_scoped_help_report(
                 }
             }
             Stage::Review => {
-                rows.note(t!("Review the report before submitting."));
+                draw_qam_recording_note(rows, t!("Review the report before submitting."));
                 report_text(rows, report.draft());
                 let (activated, full) = action(rows, "help-report-confirm", t!("Confirm report"), true);
                 let active = rows.active;
@@ -14288,7 +14387,7 @@ fn draw_scoped_help_report(
                 }
             }
             Stage::Confirm => {
-                rows.note(t!("No verified report submission service is configured. The report cannot be sent."));
+                draw_qam_recording_note(rows, t!("No verified report submission service is configured. The report cannot be sent."));
                 report_text(rows, report.draft());
                 let (activated, full) = action(rows, "help-report-send", t!("Check submission availability"), true);
                 let active = rows.active;
@@ -14301,11 +14400,11 @@ fn draw_scoped_help_report(
                 }
             }
             Stage::Sending => {
-                rows.note(t!("Sending report…"));
+                draw_qam_recording_note(rows, t!("Sending report…"));
             }
             Stage::Failed => {
-                rows.note(t!("Report not sent. Your draft is retained."));
-                rows.note(t!("Submission is unavailable until a verified service is configured."));
+                draw_qam_recording_note(rows, t!("Report not sent. Your draft is retained."));
+                draw_qam_recording_note(rows, t!("Submission is unavailable until a verified service is configured."));
                 if action(rows, "help-report-retry", t!("Try again"), true).0 {
                     report.retry();
                 }
@@ -14315,7 +14414,7 @@ fn draw_scoped_help_report(
             }
             Stage::Accepted => {
                 if let Some(id) = report.receipt() {
-                    rows.note(&format!("{}: {}", t!("Report accepted"), id));
+                    draw_qam_recording_note(rows, &format!("{}: {}", t!("Report accepted"), id));
                 }
             }
         }
