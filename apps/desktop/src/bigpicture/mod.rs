@@ -8261,7 +8261,7 @@ impl BigPicture {
                 self.queued.clear();self.pointer_hint=None;
                 self.focus.pause_frame();
             }
-            let result=self.startup_movie.frame(app,ui,screen,cancel,self.sys_status.volume_muted);
+            let result=self.startup_movie.frame(app,ui,screen,cancel,self.sys_status.volume_muted,s);
             match result {
                 startup_movie::FrameResult::Covered=>return,
                 startup_movie::FrameResult::RestartIntro|startup_movie::FrameResult::Completed

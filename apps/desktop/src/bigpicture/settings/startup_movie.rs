@@ -260,6 +260,11 @@ impl Selection {
         if next.id == 0 && !next.shuffle {
             next.resume = false;
         }
+        // A temporary inventory gap invalidates playback, not the owner's
+        // stored choice. Only an explicit card selection may replace it.
+        if self.owner == owner && !matches!(intent, Change::Choose(_)) {
+            next.id = self.id;
+        }
         Some(next)
     }
 
@@ -386,6 +391,69 @@ fn shop_act(scope: Scope) -> Act {
     })
 }
 
+fn append_movie_cards(
+    out: &mut Vec<Row>, scope: Scope, stamp: Id, observed: Selection, current: Selection,
+    catalog: &Catalog,
+) {
+    for row in &catalog.rows {
+        if let Some(item) = &row.playable {
+            out.push(row_button(
+                scope.key(stamp, &format!("select-{}", row.id)),
+                icons::PLAY,
+                row.name.clone(),
+                current.id == row.id,
+                change_act(scope, stamp, observed, Change::Choose(Some(item.clone()))),
+            ));
+            // Keep the explicit preview one navigation step from its card,
+            // even with a large inventory or a larger text scale.
+            if current.id == row.id {
+                let item = item.clone();
+                out.push(row_button(
+                    scope.key(stamp, &format!("preview-{}", item.id)),
+                    icons::EYE,
+                    t!("Preview startup movie").into(),
+                    false,
+                    act(move |bp, f, ctx| {
+                        let Some(catalog) = still_current(scope, stamp, bp, f, ctx) else {
+                            changed_notice(f);
+                            return;
+                        };
+                        let current = Selection::read(f).effective(scope.owner, &catalog);
+                        if current.id != item.id || !catalog.admits(&item) {
+                            changed_notice(f);
+                            return;
+                        }
+                        // These states prohibit playback at the root. Give feedback
+                        // instead of queuing a ticket that will be silently retired.
+                        if crate::bigpicture::paint::is_reduced_motion_ctx(ctx)
+                            || f.app.state.playing.is_some() || f.app.state.launching.is_some()
+                        {
+                            f.actions.push(Action::Toast(t!("Could not play startup movie.").to_owned()));
+                            return;
+                        }
+                        // Selecting/previewing are separate. Preview does not change
+                        // preferences; the shared owner intercepts and restores focus.
+                        crate::bigpicture::startup_movie::request_preview(ctx, scope.owner, scope.epoch, scope.visit,
+                            item.id, item.app, &item.url);
+                        ctx.request_repaint();
+                    }),
+                ));
+            }
+        } else {
+            // Same semantic card identity, but no action. The production
+            // settings pass paints this as a passive, non-focusable card.
+            // It never becomes a playable choice or a download receipt.
+            out.push(row_button(
+                scope.key(stamp, &format!("unavailable-{}", row.id)),
+                icons::PLAY,
+                row.name.clone(),
+                false,
+                act(|_, _, _| {}),
+            ));
+        }
+    }
+}
+
 pub(super) fn rows(bp: &mut BigPicture, f: &mut Frame<'_>) -> Vec<Row> {
     if bp.settings.steam_theme_nav.is_open() {
         return Vec::new();
@@ -489,53 +557,7 @@ pub(super) fn rows(bp: &mut BigPicture, f: &mut Frame<'_>) -> Vec<Row> {
         ));
     }
 
-    for row in &catalog.rows {
-        if let Some(item) = &row.playable {
-            out.push(row_button(
-                scope.key(stamp, &format!("select-{}", row.id)),
-                icons::PLAY,
-                row.name.clone(),
-                current.id == row.id,
-                change_act(scope, stamp, observed, Change::Choose(Some(item.clone()))),
-            ));
-        } else {
-            // Same semantic card identity, but no action. The production
-            // settings pass paints this as a passive, non-focusable card.
-            // It never becomes a playable choice or a download receipt.
-            out.push(row_button(
-                scope.key(stamp, &format!("unavailable-{}", row.id)),
-                icons::PLAY,
-                row.name.clone(),
-                false,
-                act(|_, _, _| {}),
-            ));
-        }
-    }
-
-    if let Some(item) = catalog.identity(current.id).cloned() {
-        out.push(row_button(
-            scope.key(stamp, &format!("preview-{}", item.id)),
-            icons::EYE,
-            t!("Preview startup movie").into(),
-            false,
-            act(move |bp, f, ctx| {
-                let Some(catalog) = still_current(scope, stamp, bp, f, ctx) else {
-                    changed_notice(f);
-                    return;
-                };
-                let current = Selection::read(f).effective(scope.owner, &catalog);
-                if current.id != item.id || !catalog.admits(&item) {
-                    changed_notice(f);
-                    return;
-                }
-                // Selecting/previewing are separate. Preview does not change
-                // preferences; the shared owner intercepts and restores focus.
-                crate::bigpicture::startup_movie::request_preview(ctx, scope.owner, scope.epoch, scope.visit,
-                    item.id, item.app, &item.url);
-                ctx.request_repaint();
-            }),
-        ));
-    }
+    append_movie_cards(&mut out, scope, stamp, observed, current, &catalog);
     out.push(row_button(
         scope.key(stamp, "shop"),
         icons::STOREFRONT,
@@ -599,6 +621,55 @@ mod tests {
                 }),
             }],
         }
+    }
+
+    #[test]
+    fn w52_switches_preserve_a_missing_choice_without_authorizing_it() {
+        let mut catalog = synthetic_catalog();
+        let saved = Selection { owner: 11, id: 8, shuffle: false, resume: false };
+        let shuffled = saved.next(11, &catalog, &Change::Shuffle(true)).unwrap();
+        let resumed = shuffled.next(11, &catalog, &Change::Resume(true)).unwrap();
+        assert_eq!(resumed.id, 8);
+        assert_eq!(resumed.effective(11, &catalog).id, 0);
+        assert_eq!(resumed.next(11, &catalog, &Change::Choose(None)).unwrap().id, 0);
+        assert_eq!(resumed.next(12, &catalog, &Change::Shuffle(true)).unwrap().id, 0);
+        let mut restored = catalog.rows[0].clone();
+        restored.id = 8;
+        restored.playable.as_mut().unwrap().id = 8;
+        catalog.rows.insert(0, restored);
+        assert_eq!(resumed.effective(11, &catalog), resumed);
+    }
+
+    #[test]
+    fn w52_preview_follows_its_checked_card_and_retires_on_inventory_change() {
+        let scope = Scope { owner: 11, epoch: 1, visit: 5, since: 0 };
+        let saved = Selection { owner: 11, id: 9, shuffle: false, resume: false };
+        let mut catalog = synthetic_catalog();
+        let mut other = catalog.rows[0].clone();
+        other.id = 10;
+        other.playable.as_mut().unwrap().id = 10;
+        catalog.rows.push(other);
+        let keys = |catalog: &Catalog| {
+            let mut out = Vec::new();
+            append_movie_cards(&mut out, scope, catalog.stamp(), saved,
+                saved.effective(scope.owner, catalog), catalog);
+            out.into_iter().map(|row| match row {
+                Row::Button { key, checked, .. } => (key, checked),
+                _ => panic!("unexpected movie row"),
+            }).collect::<Vec<_>>()
+        };
+        let stamp = catalog.stamp();
+        assert_eq!(keys(&catalog), vec![
+            (scope.key(stamp, "select-9"), true),
+            (scope.key(stamp, "preview-9"), false),
+            (scope.key(stamp, "select-10"), false),
+        ]);
+        catalog.rows[0].playable = None;
+        assert_ne!(catalog.stamp(), stamp);
+        assert_eq!(keys(&catalog), vec![
+            (scope.key(catalog.stamp(), "unavailable-9"), false),
+            (scope.key(catalog.stamp(), "select-10"), false),
+        ]);
     }
 
     #[test]
