@@ -1346,7 +1346,7 @@ fn qam_night_mode_supported() -> bool {
 
 fn apply_qam_night_mode(
     rows: &DrawerRows<'_>, bp: &mut BigPicture, f: &mut Frame<'_>, current: &mut NightModeConfig,
-    supported: bool, wake: u64, control: NightControl,
+    revision: u64, supported: bool, wake: u64, control: NightControl,
 ) {
     let ctx = rows.ui.ctx();
     if !rows.active || !rows.ui.is_enabled() || f.app.demo || f.app.exiting
@@ -1354,7 +1354,7 @@ fn apply_qam_night_mode(
     {
         return;
     }
-    if bp.settings.edit_night_control(ctx, f.actions, *current, supported, wake, control) {
+    if bp.settings.edit_night_control(ctx, f.actions, *current, revision, supported, wake, control) {
         *current = bp.settings.night_mode_config();
         play_sound(ctx, bp, f, Cue::Confirm);
     }
@@ -9416,6 +9416,9 @@ fn steam_quick_settings_rows(
         None::<super::system::display_ergonomics::ViewScalePreference>, Some(t!("Unavailable")),
     );
     let night_supported = qam_night_mode_supported();
+    let night_paint = bp.settings.color_edit_witness();
+    *night_mode = night_paint.night_mode;
+    let night_revision = night_paint.revision();
     let night_wake = current_wake_epoch();
     let night_time = night_supported.then(|| bp.settings.qam_night_wall_time(&ctx, *night_mode, night_wake)).flatten();
     let night_manual = night_mode.manual_active_at(night_time);
@@ -9824,7 +9827,7 @@ fn steam_quick_settings_rows(
         }
         QuickSettingsSectionIntent::ToggleNightMode => {
             if night_mode_disabled.is_none() && let Some(shown_active) = night_manual {
-                apply_qam_night_mode(rows, bp, f, night_mode, night_supported, night_wake,
+                apply_qam_night_mode(rows, bp, f, night_mode, night_revision, night_supported, night_wake,
                     NightControl::ManualUntilMorning { shown_active });
             }
         }
@@ -11418,21 +11421,27 @@ fn system_rows(
     rows.separator();
     section_caption(rows, steam_skin, palette, t!("Display"));
     let supported = qam_night_mode_supported();
+    let night_paint = bp.settings.color_edit_witness();
+    *night_mode = night_paint.night_mode;
+    let night_revision = night_paint.revision();
     let night_wake = current_wake_epoch();
     let night_time = supported.then(|| bp.settings.qam_night_wall_time(rows.ui.ctx(), *night_mode, night_wake)).flatten();
     let manual_label = t!("Enable Night Mode Until Morning");
     if let Some(shown_active) = night_mode.manual_active_at(night_time) {
         if toggle_row(rows, steam_skin, palette, qa_id("night-mode"), icons::EYE, manual_label, shown_active) {
-            apply_qam_night_mode(rows, bp, f, night_mode, supported, night_wake,
+            apply_qam_night_mode(rows, bp, f, night_mode, night_revision, supported, night_wake,
                 NightControl::ManualUntilMorning { shown_active });
         }
     } else {
         rows.note(&format!("{manual_label} · {}", t!("Unknown")));
     }
+    let night_paint = bp.settings.color_edit_witness();
+    *night_mode = night_paint.night_mode;
+    let night_revision = night_paint.revision();
     if toggle_row(rows, steam_skin, palette, qa_id("night-mode-schedule"), icons::CLOCK, t!("Use schedule"),
         night_mode.schedule_enabled())
     {
-        apply_qam_night_mode(rows, bp, f, night_mode, supported, night_wake, NightControl::Schedule);
+        apply_qam_night_mode(rows, bp, f, night_mode, night_revision, supported, night_wake, NightControl::Schedule);
     }
     if let Some(note) = bp.settings.qam_night_mode_notice(
         *night_mode, night_time, supported, bp.surface == super::PictureSurface::Launcher,

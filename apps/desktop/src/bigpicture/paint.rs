@@ -276,7 +276,7 @@ const CONTROL: &[&str] = &[
     "Switch to fallback audio output", "Sync System Clock Now", "System",
     "System diagnostics (read-only)", "Target volume", "Test Device Inputs",
     "Test a short vibration pulse", "Test vibration", "To", "Touchscreen", "Trigger threshold",
-    "UI navigation sounds", "UI Scale", "Uninstall", "Unlock Family View", "Update", "Updates",
+    "UI navigation sounds", "UI Scale", "UI Text Scale", "Uninstall", "Unlock Family View", "Update", "Updates",
     "Use Nintendo button layout", "Use schedule", "Verify integrity of game files",
     "Vibration (global)", "Volume", "Wi-Fi", "Wi-Fi status", "Workshop", "Yes",
 ];
@@ -1463,9 +1463,14 @@ mod w28_control_tests {
                     ("Automatically Scale User Interface", "自动缩放用户界面"),
                     ("Save scale", "保存缩放设置"),
                     ("UI Scale", "UI \u{6bd4}\u{4f8b}"),
+                    ("UI Text Scale", "\u{754c}\u{9762}\u{6587}\u{5b57}\u{7f29}\u{653e}"),
                     ("Cancel preview", "\u{53d6}\u{6d88}\u{9884}\u{89c8}"),
                 ] {
                     assert_eq!(i18n::tr(key), zh);
+                    if key == "UI Text Scale" {
+                        assert_ne!(zh, key, "existing Chinese translation required");
+                        assert_ne!(zh, i18n::tr("UI Scale"), "text scale must not alias overall scale");
+                    }
                     for label in [key, zh] {
                         qa_begin_frame(true);
                         qa_record_control(ui.painter(), row, label);

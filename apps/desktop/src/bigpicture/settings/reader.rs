@@ -246,7 +246,7 @@ pub(super) fn rows(bp:&BigPicture,ctx:&egui::Context)->Vec<Row>{
 fn label_for_key(key:&str,cfg:&AccessibilityConfig,reduced_motion:bool,shown_text_pct:u8)->Option<String>{
     let prefs=cfg.reader_settings();
     Some(match key {
-        "disp-acc-text-scale"=>format!("{} {}%",t!("UI Scale"),shown_text_pct),
+        "disp-acc-text-scale"=>format!("{} {}%",t!("UI Text Scale"),shown_text_pct),
         "disp-acc-high-contrast"=>format!("{} {}",t!("High Contrast"),on_off(cfg.high_contrast)),
         "disp-acc-reduced-motion"=>format!("{} {}",t!("Reduce Motion"),on_off(reduced_motion)),
         "disp-acc-colorblind"=>format!("{} {}",t!("Colorblind Filter"),cfg.colorblind_mode.label(i18n::language())),

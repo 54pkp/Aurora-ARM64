@@ -255,7 +255,6 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
     if let Some(message)=ctx.data_mut(|d|d.remove_temp::<String>(Id::unique("display-route-notice"))) {
         f.actions.push(Action::Toast(message));
     }
-    let displayed = bp.settings.committed_display_snapshot();
     let color_paint = bp.settings.color_edit_witness();
     let color_settings = color_paint.settings;
     let sampled_hdr = display_hdr_output_sample(ctx);
@@ -276,7 +275,7 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
         .min_by_key(|&(_, &t)| t.abs_diff(temp_k))
         .map(|(i, _)| i)
         .unwrap_or(7);
-    let night_cfg = displayed.night_mode;
+    let night_cfg = color_paint.night_mode;
     let night_temp_idx = NIGHT_MODE_TEMP_STEPS_K
         .iter()
         .enumerate()
@@ -459,7 +458,7 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
                 &format!("{} ({}K)", t!("Reduce blue light with a warm tint"), night_cfg.clamped_kelvin()),
                 shown_active,
                 act(move |bp, f, ctx| {
-                    edit_night_from_settings(bp, f, ctx, displayed, night_wake,
+                    edit_night_from_settings(bp, f, ctx, color_paint, night_wake,
                         NightControl::ManualUntilMorning { shown_active });
                 }),
             ),
@@ -474,7 +473,7 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
             &format!("{}: {}", t!("Night Mode Schedule"), night_cfg.schedule.format_window()),
             schedule_enabled,
             act(move |bp, f, ctx| {
-                edit_night_from_settings(bp, f, ctx, displayed, night_wake, NightControl::Schedule);
+                edit_night_from_settings(bp, f, ctx, color_paint, night_wake, NightControl::Schedule);
             }),
         ),
     ];
@@ -490,12 +489,12 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
             !schedule_enabled || start_h == 0,
             !schedule_enabled || start_h == 23,
             menu_step((0u8..24).map(|h| night_hour_label(h, start_m)), Some(start_h as usize), move |bp, f, ctx, change| {
-                if !displayed.night_mode.schedule_enabled() || !bp.settings.night_mode_config().schedule_enabled() {
+                if !color_paint.night_mode.schedule_enabled() || !bp.settings.night_mode_config().schedule_enabled() {
                     return;
                 }
                 let next = change.index(24, usize::from(start_h)) as u8;
                 if next != start_h {
-                    edit_display_from_settings(bp, f, ctx, displayed, |_, night| {
+                    edit_display_from_settings(bp, f, ctx, color_paint, Some(night_wake), |_, night| {
                         night.schedule = night.schedule.with_start_hour(next);
                     });
                 }
@@ -509,12 +508,12 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
             !schedule_enabled || end_h == 0,
             !schedule_enabled || end_h == 23,
             menu_step((0u8..24).map(|h| night_hour_label(h, end_m)), Some(end_h as usize), move |bp, f, ctx, change| {
-                if !displayed.night_mode.schedule_enabled() || !bp.settings.night_mode_config().schedule_enabled() {
+                if !color_paint.night_mode.schedule_enabled() || !bp.settings.night_mode_config().schedule_enabled() {
                     return;
                 }
                 let next = change.index(24, usize::from(end_h)) as u8;
                 if next != end_h {
-                    edit_display_from_settings(bp, f, ctx, displayed, |_, night| {
+                    edit_display_from_settings(bp, f, ctx, color_paint, Some(night_wake), |_, night| {
                         night.schedule = night.schedule.with_end_hour(next);
                     });
                 }
@@ -532,7 +531,7 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
             step_act(move |bp, f, ctx, delta| {
                 let next = NIGHT_MODE_TEMP_STEPS_K
                     [step_index(NIGHT_MODE_TEMP_STEPS_K.len(), night_temp_idx, delta, delta > 1)];
-                edit_display_from_settings(bp, f, ctx, displayed, |_, night| {
+                edit_display_from_settings(bp, f, ctx, color_paint, Some(night_wake), |_, night| {
                     night.color_temp_kelvin = display_ergonomics::clamp_color_temp_kelvin(next);
                 });
             }),
@@ -587,7 +586,7 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
             danger: false,
             checked: false,
             act: act(move |bp, f, ctx| {
-                let saved = edit_display_from_settings(bp, f, ctx, displayed, |engine, _| engine.reset_to_default());
+                let saved = edit_display_from_settings(bp, f, ctx, color_paint, None, |engine, _| engine.reset_to_default());
                 if saved {
                     f.actions.push(Action::Toast(t!("Display colors reset to Native (6500K).").into()));
                 }
@@ -654,7 +653,7 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
             let scale = text_rows.remove(0);
             publish_launcher_output_scope(ctx, launcher_scope);
             let mut rows = steam_launcher_display_rows(overview, scale, bp.settings.display_color_expanded,
-                !bp.settings.display_hdr_protected(), displayed, vib_idx, temp_idx, night_temp_idx,
+                !bp.settings.display_hdr_protected(), color_paint, night_wake, vib_idx, temp_idx, night_temp_idx,
                 launcher_scope, dock_visible);
             if let Some(index) = rows.iter().position(|row| matches!(row, Row::Choice {key, ..} if key == "disp-acc-text-scale")) {
                 rows.insert(index + 1, super::account::view_scale_row(bp, f, Some(ctx)));
@@ -1175,7 +1174,7 @@ fn current_launcher_output_scope(ctx: &egui::Context, mode: Option<&dock_profile
 /// conditional on actual active output evidence; the common view preferences
 /// and game cap stay reachable regardless of physical mode availability.
 fn steam_launcher_display_rows(rows: Vec<Row>, scale: Row, expanded: bool, sdr_editable: bool,
-    displayed: DisplayColorPersist, vib_idx: usize, temp_idx: usize, night_temp_idx: usize,
+    painted: ColorEditWitness, night_wake: u64, vib_idx: usize, temp_idx: usize, night_temp_idx: usize,
     scope: LauncherOutputScope, dock_visible: bool) -> Vec<Row> {
     let mut brightness = Vec::new();
     let mut resolution = Vec::new();
@@ -1212,7 +1211,8 @@ fn steam_launcher_display_rows(rows: Vec<Row>, scale: Row, expanded: bool, sdr_e
                     if !sdr_editable { return; }
                     let idx = change.index(steps, index);
                     if idx == index { return; }
-                    edit_display_from_settings(bp, f, ctx, displayed, |engine, night| {
+                    edit_display_from_settings(bp, f, ctx, painted,
+                        (kind == WideSliderKind::NightWarmth).then_some(night_wake), |engine, night| {
                         match kind {
                             WideSliderKind::NightWarmth => night.color_temp_kelvin = display_ergonomics::clamp_color_temp_kelvin(NIGHT_MODE_TEMP_STEPS_K[steps - 1 - idx]),
                             WideSliderKind::ColorVibrance => engine.settings.set_vibrancy(DISPLAY_VIBRANCY_STEPS[idx]),
@@ -1373,7 +1373,7 @@ mod w06_display_controls_tests {
             fixture_choice("disp-night-temp"),
             hdr_readout(color_pass::HdrColorGuard::HDR_ACTIVE, Some(true)),
         ];
-        let rows = steam_launcher_display_rows(rows, fixture_choice("disp-acc-text-scale"), false, false, DisplayColorPersist::default(), 5, 7, 2,
+        let rows = steam_launcher_display_rows(rows, fixture_choice("disp-acc-text-scale"), false, false, SettingsState::default().color_edit_witness(), current_wake_epoch(), 5, 7, 2,
             LauncherOutputScope::External, true);
         assert!(matches!(&rows[0], Row::Choice {
             key, label, value, note, at_start: true, at_end: true, slider_fraction: None,
@@ -1412,7 +1412,7 @@ mod w06_display_controls_tests {
             ];
             let external = scope == LauncherOutputScope::External;
             let rows = steam_launcher_display_rows(rows, fixture_choice("disp-acc-text-scale"), false, true,
-                DisplayColorPersist::default(), 5, 7, 2, scope, external);
+                SettingsState::default().color_edit_witness(), current_wake_epoch(), 5, 7, 2, scope, external);
             let keys: Vec<_> = rows.iter().filter_map(|row| match row {
                 Row::Choice { key, .. } | Row::Toggle { key, .. } | Row::Button { key, .. } => Some(key.as_str()),
                 _ => None,
@@ -1430,7 +1430,7 @@ mod w06_display_controls_tests {
     #[test]
     fn w06_display_controls_color_and_temperature_are_real_ranges() {
         let rows = steam_launcher_display_rows(vec![fixture_choice("disp-vibrancy"), fixture_choice("disp-color-temp")],
-            fixture_choice("disp-acc-text-scale"), true, true, DisplayColorPersist::default(), 5, 7, 2,
+            fixture_choice("disp-acc-text-scale"), true, true, SettingsState::default().color_edit_witness(), current_wake_epoch(), 5, 7, 2,
             LauncherOutputScope::Unknown, false);
         for (key_expected, expected_steps) in [("disp-vibrancy", DISPLAY_VIBRANCY_STEPS.len()),
                 ("disp-color-temp", color_pass::DISPLAY_TEMP_STEPS_K.len())] {
@@ -1912,8 +1912,7 @@ pub(super) fn ensure_display_color_loaded(settings: &mut SettingsState, ctx: &eg
         settings.color_loaded = true;
         settings.color_engine.settings = loaded.color_settings;
         settings.night_mode = loaded.night_mode;
-        publish_color_receipt(loaded.color_settings);
-        NIGHT_PREFERENCE_RECEIPT.set(Some((client::store::preview_root(), loaded.night_mode)));
+        publish_color_receipt(loaded);
     }
     settings.night_mode = settings.night_mode_config();
     ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_night_mode_config"), settings.night_mode));
@@ -1929,24 +1928,23 @@ fn commit_sdr_edit<T>(protected: bool, mut candidate: T, edit: impl FnOnce(&mut 
     Ok(true)
 }
 
-// Native drawer and launcher have separate SettingsState/egui contexts on
-// the UI thread. Share only the last committed night preference in this
-// profile, never an arbitrary viewport temp value or a draft.
-type NightPreferenceReceipt = (Option<&'static std::path::Path>, display_ergonomics::NightModeConfig);
-thread_local! {
-    static NIGHT_PREFERENCE_RECEIPT: std::cell::Cell<Option<NightPreferenceReceipt>>
-        = const { std::cell::Cell::new(None) };
-}
-
+// Native drawer and launcher have separate SettingsState/egui contexts.
+// The entire confirmed display preference shares ONE profile and revision;
+// neither a night-only change nor a color-only change can reuse an old paint.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(in crate::bigpicture) struct ColorEditWitness {
     pub(in crate::bigpicture) settings: color_pass::DisplayColorSettings,
+    pub(in crate::bigpicture) night_mode: display_ergonomics::NightModeConfig,
     profile: Option<&'static std::path::Path>,
     revision: u64,
 }
 
 impl ColorEditWitness {
     pub(in crate::bigpicture) fn revision(self) -> u64 { self.revision }
+
+    fn matches_night(self, displayed: display_ergonomics::NightModeConfig, revision: u64) -> bool {
+        self.night_mode == displayed && self.revision == revision
+    }
 }
 
 thread_local! {
@@ -1958,12 +1956,14 @@ fn current_color_receipt() -> Option<ColorEditWitness> {
     COLOR_PREFERENCE_RECEIPT.get().filter(|p| p.profile == client::store::preview_root())
 }
 
-fn publish_color_receipt(settings: color_pass::DisplayColorSettings) {
+fn publish_color_receipt(observed: DisplayColorPersist) {
+    let settings = observed.color_settings.sanitized();
+    let night_mode = observed.night_mode;
     let profile = client::store::preview_root();
     let old = COLOR_PREFERENCE_RECEIPT.get();
-    if old.is_some_and(|p| p.profile == profile && p.settings == settings) { return; }
+    if old.is_some_and(|p| p.profile == profile && p.settings == settings && p.night_mode == night_mode) { return; }
     let revision = old.map_or(1, |p| p.revision.wrapping_add(1));
-    COLOR_PREFERENCE_RECEIPT.set(Some(ColorEditWitness { settings, profile, revision }));
+    COLOR_PREFERENCE_RECEIPT.set(Some(ColorEditWitness { settings, night_mode, profile, revision }));
 }
 
 #[cfg(test)]
@@ -2010,8 +2010,7 @@ fn commit_display_color_from_snapshot(
 fn publish_display_readback(settings: &mut SettingsState, ctx: &egui::Context, observed: DisplayColorPersist) {
     settings.color_engine.settings = observed.color_settings.sanitized();
     settings.night_mode = observed.night_mode;
-    publish_color_receipt(settings.color_engine.settings);
-    NIGHT_PREFERENCE_RECEIPT.set(Some((client::store::preview_root(), observed.night_mode)));
+    publish_color_receipt(observed);
     ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_night_mode_config"), observed.night_mode));
 }
 
@@ -2022,13 +2021,23 @@ fn commit_confirmed_color(
     edit: impl FnOnce(&mut color_pass::DisplayColorSettings),
     persist: impl FnOnce(&DisplayColorPersist, &DisplayColorPersist) -> std::io::Result<DisplayColorPersist>,
 ) -> std::io::Result<bool> {
+    commit_confirmed_display(settings, ctx, painted, |engine, _| edit(&mut engine.settings), persist)
+}
+
+fn commit_confirmed_display(
+    settings: &mut SettingsState,
+    ctx: &egui::Context,
+    painted: ColorEditWitness,
+    edit: impl FnOnce(&mut color_pass::DisplayColorEngine, &mut display_ergonomics::NightModeConfig),
+    persist: impl FnOnce(&DisplayColorPersist, &DisplayColorPersist) -> std::io::Result<DisplayColorPersist>,
+) -> std::io::Result<bool> {
     // Both surfaces can outlive the scope that painted a control. A value
     // comparison alone would admit an old operation after A → B → A.
     if settings.color_edit_witness() != painted {
         return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "display color changed since paint"));
     }
     let expected = settings.committed_display_snapshot();
-    commit_display_color_from_snapshot(settings, ctx, expected, |engine, _| edit(&mut engine.settings), persist)
+    commit_display_color_from_snapshot(settings, ctx, expected, edit, persist)
 }
 
 fn display_inputs_admitted(demo: bool, exiting: bool, discarded: bool, focused: bool) -> bool {
@@ -2036,21 +2045,21 @@ fn display_inputs_admitted(demo: bool, exiting: bool, discarded: bool, focused: 
 }
 
 fn edit_display_from_settings(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context,
-    displayed: DisplayColorPersist,
+    painted: ColorEditWitness, wake: Option<u64>,
     edit: impl FnOnce(&mut color_pass::DisplayColorEngine, &mut display_ergonomics::NightModeConfig),
 ) -> bool {
-    if !display_inputs_admitted(f.app.demo, f.app.exiting, ctx.will_discard(), crate::bigpicture::handoff::focused(ctx)) {
+    if wake.is_some_and(|wake| current_wake_epoch() != wake) || !display_inputs_admitted(f.app.demo, f.app.exiting, ctx.will_discard(), crate::bigpicture::handoff::focused(ctx)) {
         return false;
     }
-    edit_display_color(&mut bp.settings, ctx, f.actions, displayed, edit)
+    edit_display_color(&mut bp.settings, ctx, f.actions, painted, wake, edit)
 }
 
 fn edit_night_from_settings(
-    bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, displayed: DisplayColorPersist,
+    bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, painted: ColorEditWitness,
     wake: u64, control: NightControl,
 ) {
     if display_inputs_admitted(f.app.demo, f.app.exiting, ctx.will_discard(), crate::bigpicture::handoff::focused(ctx)) {
-        bp.settings.edit_night_control(ctx, f.actions, displayed.night_mode, true, wake, control);
+        bp.settings.edit_night_control(ctx, f.actions, painted.night_mode, painted.revision(), true, wake, control);
     }
 }
 
@@ -2062,11 +2071,25 @@ fn edit_color_from_settings(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
 }
 
 fn edit_display_color(settings: &mut SettingsState, ctx: &egui::Context, actions: &mut Vec<Action>,
-    displayed: DisplayColorPersist,
+    painted: ColorEditWitness, wake: Option<u64>,
     edit: impl FnOnce(&mut color_pass::DisplayColorEngine, &mut display_ergonomics::NightModeConfig)) -> bool {
-    super::report_display_color_save(
-        commit_display_color_from_snapshot(settings, ctx, displayed, edit, super::persist_display_color_parts), actions,
-    )
+    refresh_display_feedback(ctx);
+    if wake.is_some_and(|wake| current_wake_epoch() != wake) { return false; }
+    let result = commit_confirmed_display(settings, ctx, painted, edit, super::persist_display_color_parts);
+    refresh_conflicted_display_receipt(settings, ctx, painted, &result);
+    super::report_display_color_save(result, actions)
+}
+
+fn refresh_conflicted_display_receipt(settings: &mut SettingsState, ctx: &egui::Context,
+    painted: ColorEditWitness, result: &std::io::Result<bool>) {
+    if result.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::WouldBlock)
+        && settings.color_edit_witness() == painted
+        && let Ok(observed) = read_display_color_from_path(&client::store::config_dir().join(DISPLAY_COLOR_FILENAME))
+    {
+        // Refresh confirmed input for future paint, never retry the stale gesture.
+        publish_display_readback(settings, ctx, observed);
+        ctx.request_repaint();
+    }
 }
 
 // The same schedule/strength calculation feeds the launcher paint plan and
@@ -3393,7 +3416,7 @@ pub(super) fn accessibility_rows(bp: &mut BigPicture, reduced_motion: bool, stea
     let max = TEXT_SCALE_STEPS[TEXT_SCALE_STEPS.len() - 1];
     let scale_choice = choice(
         "disp-acc-text-scale",
-        if steam_ui { t!("UI Scale") } else { t!("UI Text Scale") },
+        t!("UI Text Scale"),
         if steam_ui { "" } else { t!("Accessibility") },
         format!("{txt_pct}%"),
         txt_pct <= min,
@@ -3724,7 +3747,6 @@ pub(in crate::bigpicture) fn report_display_color_save(result: std::io::Result<b
 #[test]
 fn display_color_parts_returns_io_failure_and_emits_one_toast() {
     COLOR_PREFERENCE_RECEIPT.set(None);
-    NIGHT_PREFERENCE_RECEIPT.set(None);
     let ctx = egui::Context::default();
     let mut settings = SettingsState::default();
     let mut actions = Vec::new();
@@ -3742,7 +3764,6 @@ fn display_color_parts_returns_io_failure_and_emits_one_toast() {
 fn w40_two_color_surfaces_share_confirmed_result_and_refuse_old_replays() {
     use color_pass::ColorPreset;
     COLOR_PREFERENCE_RECEIPT.set(None);
-    NIGHT_PREFERENCE_RECEIPT.set(None);
     let launcher_ctx = egui::Context::default();
     let drawer_ctx = egui::Context::default();
     let mut launcher = SettingsState::default();
@@ -3776,7 +3797,57 @@ fn w40_two_color_surfaces_share_confirmed_result_and_refuse_old_replays() {
     assert_eq!(raw["future_field"], 7);
     assert_eq!(disk.night_mode.color_temp_kelvin, 4600);
     COLOR_PREFERENCE_RECEIPT.set(None);
-    NIGHT_PREFERENCE_RECEIPT.set(None);
+}
+
+#[test]
+fn w51_night_only_aba_retires_settings_and_qam_paint_on_the_same_global_revision() {
+    COLOR_PREFERENCE_RECEIPT.set(None);
+    let launcher_ctx = egui::Context::default();
+    let drawer_ctx = egui::Context::default();
+    let mut launcher = SettingsState::default();
+    let mut drawer = SettingsState::default();
+    let a = launcher.committed_display_snapshot();
+    publish_display_readback(&mut launcher, &launcher_ctx, a);
+    let old = launcher.color_edit_witness();
+    let different_kelvin = if a.night_mode.color_temp_kelvin == 3400 { 4800 } else { 3400 };
+    assert!(commit_confirmed_display(&mut drawer, &drawer_ctx, old,
+        |_, night| night.color_temp_kelvin = different_kelvin,
+        |_, desired| Ok(*desired)).unwrap());
+    let b = launcher.color_edit_witness();
+    assert_ne!(old.revision(), b.revision());
+    assert_eq!(old.settings, b.settings);
+    assert_eq!(b.night_mode.color_temp_kelvin, different_kelvin);
+    assert!(commit_confirmed_display(&mut launcher, &launcher_ctx, b,
+        |_, night| *night = a.night_mode, |_, desired| Ok(*desired)).unwrap());
+    let fresh = drawer.color_edit_witness();
+    assert_eq!(fresh.settings, old.settings);
+    assert_eq!(fresh.night_mode, old.night_mode);
+    assert_ne!(fresh.revision(), old.revision());
+    // This is the same matching gate used before the QAM manual/schedule edit.
+    assert!(!fresh.matches_night(old.night_mode, old.revision()));
+    assert!(fresh.matches_night(fresh.night_mode, fresh.revision()));
+    // The same delayed Settings schedule/tint or color gesture may not reach disk.
+    assert_eq!(commit_confirmed_display(&mut drawer, &drawer_ctx, old,
+        |_, _| panic!("obsolete night gesture"),
+        |_, _| panic!("obsolete night persistence")).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    assert_eq!(commit_confirmed_color(&mut launcher, &launcher_ctx, old,
+        |_| panic!("obsolete color gesture"),
+        |_, _| panic!("obsolete color persistence")).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    // A no-op, failed write and unconfirmed readback must not advance the generation.
+    assert!(!commit_confirmed_display(&mut drawer, &drawer_ctx, fresh,
+        |_, _| {}, |_, _| panic!("no-op")).unwrap());
+    assert_eq!(commit_confirmed_display(&mut drawer, &drawer_ctx, fresh,
+        |_, night| night.color_temp_kelvin = different_kelvin,
+        |_, _| Err(std::io::ErrorKind::PermissionDenied.into())).unwrap_err().kind(), std::io::ErrorKind::PermissionDenied);
+    assert_eq!(commit_confirmed_display(&mut drawer, &drawer_ctx, fresh,
+        |_, night| night.color_temp_kelvin = different_kelvin,
+        |from, _| Ok(*from)).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    assert_eq!(launcher.color_edit_witness(), fresh);
+    assert!(commit_confirmed_display(&mut drawer, &drawer_ctx, fresh,
+        |_, night| night.color_temp_kelvin = different_kelvin,
+        |_, desired| Ok(*desired)).unwrap());
+    assert_ne!(launcher.color_edit_witness().revision(), fresh.revision());
+    COLOR_PREFERENCE_RECEIPT.set(None);
 }
 
 const DISPLAY_VIBRANCY_STEPS: [f32; 16] = [
@@ -3854,9 +3925,10 @@ impl SettingsState {
         current_color_receipt().map_or(self.color_engine.settings, |p| p.settings)
     }
 
-    fn color_edit_witness(&self) -> ColorEditWitness {
+    pub(in crate::bigpicture) fn color_edit_witness(&self) -> ColorEditWitness {
         current_color_receipt().unwrap_or(ColorEditWitness {
             settings: self.color_engine.settings.sanitized(),
+            night_mode: self.night_mode,
             profile: client::store::preview_root(),
             revision: 0,
         })
@@ -3880,23 +3952,12 @@ impl SettingsState {
         // Same broker/HDR guard and exact-byte field CAS used by Settings.
         refresh_display_feedback(ctx);
         let result = commit_confirmed_color(self, ctx, painted, edit, super::persist_display_color_parts);
-        if result.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::WouldBlock)
-            && self.color_edit_witness() == painted
-            && let Ok(observed) = read_display_color_from_path(&client::store::config_dir().join(DISPLAY_COLOR_FILENAME))
-        {
-            // A rejected edit is never retried or published as a draft.
-            // Refresh from the observed preference so the next fresh input
-            // can be based on what is actually stored.
-            publish_display_readback(self, ctx, observed);
-            ctx.request_repaint();
-        }
+        refresh_conflicted_display_receipt(self, ctx, painted, &result);
         super::report_display_color_save(result, actions)
     }
 
     pub(in crate::bigpicture) fn night_mode_config(&self) -> display_ergonomics::NightModeConfig {
-        NIGHT_PREFERENCE_RECEIPT.get()
-            .filter(|(profile, _)| *profile == client::store::preview_root())
-            .map_or(self.night_mode, |(_, night)| night)
+        current_color_receipt().map_or(self.night_mode, |receipt| receipt.night_mode)
     }
 
     pub(in crate::bigpicture) fn qam_night_mode_preference(&mut self, ctx: &egui::Context)
@@ -3909,7 +3970,7 @@ impl SettingsState {
 
     pub(in crate::bigpicture) fn edit_night_control(
         &mut self, ctx: &egui::Context, actions: &mut Vec<Action>,
-        displayed: display_ergonomics::NightModeConfig, supported: bool, wake: u64, control: NightControl,
+        displayed: display_ergonomics::NightModeConfig, revision: u64, supported: bool, wake: u64, control: NightControl,
     ) -> bool {
         if !supported {
             actions.push(Action::Toast(format!("{} · {}", t!("Night mode"), t!("Unavailable"))));
@@ -3922,7 +3983,8 @@ impl SettingsState {
                 else { t!("Night Mode paused while HDR is active.") }.into()));
             return false;
         }
-        if current_wake_epoch() != wake || self.night_mode_config() != displayed {
+        let painted = self.color_edit_witness();
+        if current_wake_epoch() != wake || !painted.matches_night(displayed, revision) {
             actions.push(Action::Toast(t!("Could not save display settings.").into()));
             return false;
         }
@@ -3939,16 +4001,9 @@ impl SettingsState {
         if current_wake_epoch() != wake {
             return false;
         }
-        let result = commit_display_color_from_snapshot(self, ctx, expected,
+        let result = commit_confirmed_display(self, ctx, painted,
             |_, night| *night = draft, super::persist_display_color_parts);
-        if result.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::WouldBlock)
-            && self.night_mode_config() == displayed
-            && let Ok(observed) = read_display_color_from_path(&client::store::config_dir().join(DISPLAY_COLOR_FILENAME))
-        {
-            // Refresh confirmed input after a CAS rejection; never retry the old gesture.
-            publish_display_readback(self, ctx, observed);
-            ctx.request_repaint();
-        }
+        refresh_conflicted_display_receipt(self, ctx, painted, &result);
         super::report_display_color_save(result, actions)
     }
 
@@ -4068,7 +4123,7 @@ impl SettingsState {
 
 #[cfg(test)]
 mod w36_night_clock_tests {
-    use super::{ChoiceChange, DisplayColorPersist, NIGHT_PREFERENCE_RECEIPT, QamNightRuntime,
+    use super::{ChoiceChange, DisplayColorPersist, COLOR_PREFERENCE_RECEIPT, QamNightRuntime,
         SettingsState, commit_display_color_from_snapshot, display_inputs_admitted,
         night_mode_strength_at, qam_night_runtime, settings_brightness_intent, test_night_sample};
     use crate::bigpicture::system::{display_ergonomics, parse_hm_to_minute_of_day};
@@ -4088,7 +4143,7 @@ mod w36_night_clock_tests {
     #[test]
     fn captured_settings_edit_merges_untouched_fields_and_rejects_late_readback() {
         use std::cell::Cell;
-        NIGHT_PREFERENCE_RECEIPT.set(None);
+        COLOR_PREFERENCE_RECEIPT.set(None);
         let mut settings = SettingsState::default();
         let ctx = egui::Context::default();
         let painted = settings.committed_display_snapshot();
@@ -4115,7 +4170,7 @@ mod w36_night_clock_tests {
             |_, night| night.use_schedule = false, |_, _| Ok(confirmed)).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
         assert_eq!(settings.committed_display_snapshot(), confirmed);
-        NIGHT_PREFERENCE_RECEIPT.set(None);
+        COLOR_PREFERENCE_RECEIPT.set(None);
     }
 
     #[test]
@@ -4228,11 +4283,12 @@ mod w27_night_mode_tests {
         s.color_loaded = true;
         let mut actions = Vec::new();
         let old = s.night_mode;
+        let revision = s.color_edit_witness().revision();
         let wake = current_wake_epoch();
-        assert!(!s.edit_night_control(&ctx, &mut actions, old, false, wake, NightControl::Schedule));
+        assert!(!s.edit_night_control(&ctx, &mut actions, old, revision, false, wake, NightControl::Schedule));
         assert_eq!(actions.len(), 1);
         s.color_engine.hdr_guard = color_pass::HdrColorGuard::AUTO_HDR_ACTIVE;
-        assert!(!s.edit_night_control(&ctx, &mut actions, old, true, wake, NightControl::Schedule));
+        assert!(!s.edit_night_control(&ctx, &mut actions, old, revision, true, wake, NightControl::Schedule));
         assert_eq!(actions.len(), 2);
         assert!(!commit_display_color_readback(&mut s, &ctx, |_, _| panic!("HDR edit"),
             |_, _| panic!("HDR disk mutation")).unwrap());
@@ -4241,7 +4297,7 @@ mod w27_night_mode_tests {
 
     #[test]
     fn manual_lease_does_not_render_until_a_real_write_readback_confirms_it() {
-        NIGHT_PREFERENCE_RECEIPT.set(None);
+        COLOR_PREFERENCE_RECEIPT.set(None);
         let ctx = egui::Context::default();
         let mut s = SettingsState::default();
         s.color_loaded = true;
@@ -4265,7 +4321,7 @@ mod w27_night_mode_tests {
         assert_eq!(qam_night_runtime(confirmed, Some(midnight), true, true, false, false, true), Hdr);
         assert_eq!(qam_night_runtime(confirmed, Some(midnight), true, false, false, false, true), ViewportTint);
         assert_eq!(qam_night_runtime(confirmed, Some(dawn), true, false, false, false, true), Off);
-        NIGHT_PREFERENCE_RECEIPT.set(None);
+        COLOR_PREFERENCE_RECEIPT.set(None);
     }
 
     #[test]
