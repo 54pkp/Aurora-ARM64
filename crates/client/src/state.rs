@@ -103,6 +103,11 @@ pub struct State {
     /// Confirmed on this connection. A retained balance is not a fresh quote.
     pub quote_currency: Option<i32>,
     pub profiles: crate::read_cache::ReadCache<SteamId, ProfileInfo, 64>,
+    // Profile pages keep their original cache across transport reconnects.
+    // Animation is allowed only for metadata witnessed from this transport.
+    avatar_motion_identity: Option<(SteamId, u64)>,
+    avatar_motion_epoch_floor: u64,
+    avatar_motion_profiles: crate::read_cache::ReadCache<SteamId, (Option<String>, Option<String>), 64>,
     /// Loaded inventories by (account, app, context).
     pub inventories: crate::read_cache::ReadCache<(SteamId, AppId, u64), model::Inventory, 32>,
     /// Market prices by (app, market hash name).
@@ -738,6 +743,32 @@ impl State {
         pending
     }
 
+    fn retire_avatar_motion(&mut self) {
+        self.avatar_motion_identity = None;
+        self.avatar_motion_profiles.clear();
+    }
+
+    fn avatar_motion_current(&self) -> bool {
+        self.phase == Phase::LoggedIn && self.online() && self.account != "demo"
+            && self.steam_id != 0 && self.launch_epoch != 0
+            && self.avatar_motion_identity == Some((self.steam_id, self.launch_epoch))
+    }
+
+    /// Only the existing, exact subject's animation metadata, received on
+    /// this authenticated transport. No lookup or request is initiated.
+    pub fn current_profile_avatar_motion(&self, subject: SteamId) -> Option<(Option<&str>, Option<&str>)> {
+        if subject == 0 || !self.avatar_motion_current() {
+            return None;
+        }
+        let proof = self.avatar_motion_profiles.get(&subject)?;
+        let profile = self.profiles.get(&subject)?;
+        if profile.steam_id != subject
+            || profile.animated_avatar != proof.0 || profile.avatar_frame != proof.1 {
+            return None;
+        }
+        Some((proof.0.as_deref(), proof.1.as_deref()))
+    }
+
     fn retire_startup_movies(&mut self) {
         self.startup_movies_identity = None;
         if let Some(Ok(edit)) = self.profile_edit.as_mut() {
@@ -1049,11 +1080,13 @@ impl State {
         let Some(projected) = self.project_login_event(e) else { return; };
         let floor = self.connection_attempt_floor;
         let startup_floor = self.startup_movies_epoch_floor;
+        let avatar_motion_floor = self.avatar_motion_epoch_floor;
         let friend_request_floor = self.friend_request_epoch_floor;
         let notification_floor = self.notification_read_epoch_floor;
         let prior = self.connection_attempt;
         self.apply_projected(&projected);
         self.startup_movies_epoch_floor = self.startup_movies_epoch_floor.max(startup_floor);
+        self.avatar_motion_epoch_floor = self.avatar_motion_epoch_floor.max(avatar_motion_floor);
         self.friend_request_epoch_floor = self.friend_request_epoch_floor.max(friend_request_floor);
         self.notification_read_epoch_floor = self.notification_read_epoch_floor.max(notification_floor);
         // Reducer resets use State::default(); never reset the attempt floor.
@@ -1084,6 +1117,7 @@ impl State {
             self.card_sets.clear();
             self.retire_store_recs();
             self.retire_startup_movies();
+            self.retire_avatar_motion();
             // Same-account login and loss of transport revoke the old Home
             // authority immediately. Online alone cannot rearm an old epoch.
             self.hub.retire_home_activity();
@@ -1244,6 +1278,14 @@ impl State {
                 }
             }
             Event::Profile(p) => {
+                // The sole production emitter is load_profile's captured
+                // transport LoginEvents::chat sink. Its read guard covers FIFO
+                // enqueue; replacing/dropping the transport closes that sink
+                // before the next LoggedIn/LaunchEpoch can be enqueued.
+                if self.avatar_motion_current() && p.steam_id != 0 {
+                    self.avatar_motion_profiles.insert(p.steam_id,
+                        (p.animated_avatar.clone(), p.avatar_frame.clone()));
+                }
                 self.profiles.insert(p.steam_id, p.clone());
             }
             Event::Inventory(inv) => {
@@ -2110,6 +2152,11 @@ impl State {
                     self.retire_properties_quota();
                     self.properties_quota_epoch = (*owner != 0 && self.account != "demo").then_some((*owner, *epoch));
                     self.launch_epoch = *epoch;
+                    self.retire_avatar_motion();
+                    if *owner != 0 && self.account != "demo" && *epoch > self.avatar_motion_epoch_floor {
+                        self.avatar_motion_epoch_floor = *epoch;
+                        self.avatar_motion_identity = Some((*owner, *epoch));
+                    }
                     // A new actor transport invalidates only this read cache,
                     // even if the owner and app/language are unchanged.
                     self.retire_detail_news();
@@ -6993,4 +7040,35 @@ mod w50_current_cloud_presentation_tests {
         s.apply(&Event::LoggedIn { steam_id: 7, account: "fixture".into() });
         assert_eq!(s.header_cloud_presentation(), None);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn w52_profile_avatar_motion_witness_retires_on_same_account_and_transport_loss() {
+    let mut state=State::default();
+    let profile=Event::Profile(ProfileInfo {
+        steam_id: 22, animated_avatar: Some("fixture-avatar".into()), avatar_frame: Some("fixture-frame".into()),
+        ..Default::default()
+    });
+    state.apply(&Event::LoggedIn{steam_id: 11,account:"fixture".into()});
+    state.apply(&Event::LaunchEpoch{owner:11,epoch:7});
+    state.apply(&Event::Link(crate::Link::Online));
+    state.apply(&profile);
+    assert_eq!(state.current_profile_avatar_motion(22),Some((Some("fixture-avatar"),Some("fixture-frame"))));
+    assert!(state.current_profile_avatar_motion(23).is_none());
+    state.apply(&Event::Link(crate::Link::Offline));
+    assert!(state.profiles.get(&22).is_some());
+    assert!(state.current_profile_avatar_motion(22).is_none());
+    state.apply(&profile); // a pre-boundary late delivery cannot authorize motion off-line
+    state.apply(&Event::Link(crate::Link::Online));
+    assert!(state.current_profile_avatar_motion(22).is_none());
+    state.apply(&Event::LoggedIn{steam_id:11,account:"fixture".into()});
+    state.apply(&profile); // no fresh epoch, even the same account
+    assert!(state.current_profile_avatar_motion(22).is_none());
+    state.apply(&Event::LaunchEpoch{owner:11,epoch:8});
+    assert!(state.current_profile_avatar_motion(22).is_none());
+    state.apply(&profile);
+    assert_eq!(state.current_profile_avatar_motion(22),Some((Some("fixture-avatar"),Some("fixture-frame"))));
+    state.apply(&Event::LoggedIn{steam_id:33,account:"other".into()});
+    assert!(state.current_profile_avatar_motion(22).is_none());
 }
