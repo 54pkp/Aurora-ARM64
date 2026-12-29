@@ -350,7 +350,14 @@ impl FocusRectSpring {
             .target
             .is_some_and(|prev_target| rect_approx_eq(prev_target, target, RECT_EPSILON_PX))
         {
-            if !self.animating {
+            if self.animating {
+                // The focus painter supplies the live rectangle on every
+                // pass. Do not restart a glide for subpixel movement, but
+                // keep its exact destination: the settling pass may be the
+                // last requested frame, and even a small shift can cross a
+                // physical-pixel edge at a fractional UI scale.
+                self.target = Some(target);
+            } else {
                 self.snap_to(target);
             }
             return;
@@ -431,8 +438,21 @@ const FOCUS_RING_PULSE_DELAY_SECS: f32 = 0.4;
 const FOCUS_RING_PULSE_PERIOD_SECS: f32 = 1.2;
 const FOCUS_RING_PULSE_MIN_OPACITY: f32 = 0.4;
 const FOCUS_RING_PULSE_CYCLES: u32 = 2;
-const FOCUS_RING_TOTAL_SECS: f32 =
-    FOCUS_RING_PULSE_DELAY_SECS + FOCUS_RING_PULSE_PERIOD_SECS * (FOCUS_RING_PULSE_CYCLES as f32);
+// The scheduler accumulates hundreds of fractional frame intervals. Keep
+// elapsed/terminal calculations in f64; only the visual curve is sampled
+// as f32. A sub-microsecond tolerance covers the original f32 time input
+// and Duration conversion, rather than scheduling an extra vsync to
+// consume a rounding residue at the nominal terminal frame.
+const FOCUS_RING_TOTAL_SECS: f64 =
+    FOCUS_RING_PULSE_DELAY_SECS as f64
+        + FOCUS_RING_PULSE_PERIOD_SECS as f64 * FOCUS_RING_PULSE_CYCLES as f64;
+const FOCUS_RING_TERMINAL_EPSILON_SECS: f64 =
+    f32::EPSILON as f64 * FOCUS_RING_TOTAL_SECS;
+
+#[inline]
+fn focus_ring_finished(elapsed_secs: f64) -> bool {
+    elapsed_secs >= FOCUS_RING_TOTAL_SECS - FOCUS_RING_TERMINAL_EPSILON_SECS
+}
 
 /// Instantaneous sample of the verbatim `sp.css` 4-stage `.FocusRing` animation.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -458,7 +478,7 @@ pub struct SteamFocusRingSample {
 /// with `flash_alpha == 0.0` and `animating == false` (zero wasted repaints).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SteamFocusRingAnim {
-    elapsed_secs: f32,
+    elapsed_secs: f64,
     animating: bool,
     reduced_motion: bool,
 }
@@ -511,8 +531,8 @@ impl SteamFocusRingAnim {
         }
         let dt = clamp_dt(dt_secs);
         if dt > 0.0 {
-            self.elapsed_secs += dt;
-            if self.elapsed_secs >= FOCUS_RING_TOTAL_SECS {
+            self.elapsed_secs += f64::from(dt);
+            if focus_ring_finished(self.elapsed_secs) {
                 self.elapsed_secs = FOCUS_RING_TOTAL_SECS;
                 self.animating = false;
             }
@@ -522,9 +542,10 @@ impl SteamFocusRingAnim {
 
     /// Sample the same bounded Steam ring for a painter that already owns its focus clock.
     pub(crate) fn at_elapsed(elapsed_secs: f32, reduced_motion: bool) -> SteamFocusRingSample {
+        let elapsed_secs = f64::from(elapsed_secs);
         Self {
             elapsed_secs,
-            animating: elapsed_secs.is_finite() && elapsed_secs < FOCUS_RING_TOTAL_SECS,
+            animating: elapsed_secs.is_finite() && !focus_ring_finished(elapsed_secs),
             reduced_motion,
         }.sample()
     }
@@ -541,7 +562,7 @@ impl SteamFocusRingAnim {
         }
 
         let t = if self.elapsed_secs.is_finite() && self.elapsed_secs > 0.0 {
-            self.elapsed_secs.min(FOCUS_RING_TOTAL_SECS)
+            self.elapsed_secs.min(FOCUS_RING_TOTAL_SECS) as f32
         } else {
             0.0
         };
@@ -595,7 +616,7 @@ impl SteamFocusRingAnim {
 
         if self.reduced_motion || !self.is_animating() {
             None
-        } else if self.elapsed_secs < FOCUS_RING_FLASH_SECS {
+        } else if self.elapsed_secs < f64::from(FOCUS_RING_FLASH_SECS) {
             Some(Duration::ZERO)
         } else {
             // Other panels can repaint during the pulse. Recomputing the
@@ -603,7 +624,7 @@ impl SteamFocusRingAnim {
             // deadline out by another full 33 ms.
             let remaining = FOCUS_RING_TOTAL_SECS - self.elapsed_secs;
             (remaining > 0.0)
-                .then(|| Duration::from_secs_f32(remaining).min(Duration::from_millis(33)))
+                .then(|| Duration::from_secs_f64(remaining).min(Duration::from_millis(33)))
         }
     }
 
@@ -731,6 +752,39 @@ mod tests {
         let final_rect = spring.advance(0.016, false).unwrap();
         assert_eq!(final_rect, b);
         assert!(!spring.is_animating());
+    }
+
+    #[test]
+    fn w52_focus_glide_terminal_keeps_latest_subpixel_target_at_both_cadences() {
+        // The painter retargets and advances in the same pass, then stops
+        // requesting repaints at the terminal sample. The last target moves
+        // only 0.02 physical pixels but crosses the rounded 150.5 boundary.
+        for hz in [60.0_f32, 120.0] {
+            let dt = 1.0 / hz;
+            let frames = (MotionPreset::FocusGlide.duration_secs() * hz).ceil() as usize;
+            for ppp in [1.0_f32, 1.25, 1.5] {
+                let start = Rect::from_min_size(pos2(0.0, 20.0), vec2(40.0, 20.0));
+                let previous =
+                    Rect::from_min_size(pos2(150.49 / ppp, 20.0), start.size());
+                let latest = previous.translate(vec2(0.02 / ppp, 0.0));
+                assert!(rect_approx_eq(previous, latest, RECT_EPSILON_PX));
+                assert_eq!((previous.min.x * ppp).round(), 150.0);
+                assert_eq!((latest.min.x * ppp).round(), 151.0);
+                let mut spring = FocusRectSpring::new();
+                spring.set_target(start, false);
+                spring.set_target(previous, false);
+                for _ in 0..frames - 1 {
+                    spring.set_target(previous, false);
+                    let _ = spring.advance(dt, false);
+                    assert!(spring.is_animating());
+                }
+                spring.set_target(latest, false);
+                assert_eq!(spring.target(), Some(latest));
+                assert_eq!(spring.advance(dt, false), Some(latest));
+                assert!(!spring.is_animating(), "retarget must not restart the clock");
+                assert_eq!(spring.advance(dt, false), Some(latest));
+            }
+        }
     }
 
     #[test]
@@ -951,6 +1005,47 @@ mod tests {
         assert!(delay > Duration::from_millis(8) && delay < Duration::from_millis(9));
         assert!(!ring.advance(delay.as_secs_f32(), false).animating);
         assert_eq!(ring.next_repaint_delay(), None);
+    }
+
+    #[test]
+    fn w52_steam_ring_nominal_terminal_has_no_rounding_wake_at_native_cadences() {
+        use std::time::Duration;
+        // 2.8s nominal pulse lifetime under constant cadence or a 60/120 Hz
+        // switch halfway through. At 60 Hz f32 accumulation formerly left
+        // ~2us pending after frame 168, causing another compositor wake.
+        for (first_hz, first_frames, second_hz, second_frames) in [
+            (60.0_f32, 168, 60.0, 0),
+            (120.0, 336, 120.0, 0),
+            (60.0, 84, 120.0, 168),
+            (120.0, 168, 60.0, 84),
+        ] {
+            let mut ring = SteamFocusRingAnim::new();
+            ring.trigger(false);
+            let total = first_frames + second_frames;
+            for i in 0..total {
+                let dt = if i < first_frames {
+                    1.0 / first_hz
+                } else {
+                    1.0 / second_hz
+                };
+                let before = ring.next_repaint_delay().expect("active animation");
+                if i == total - 1 {
+                    assert!(!before.is_zero());
+                    assert!((before.as_secs_f64() - f64::from(dt)).abs() < 0.000_001);
+                }
+                let sample = ring.advance(dt, false);
+                assert_eq!(sample.animating, i + 1 < total, "frame {i}");
+            }
+            assert_eq!(ring.next_repaint_delay(), None);
+            assert_eq!(ring.advance(1.0 / second_hz, false), SteamFocusRingAnim::new().sample());
+            // New focus is a real event, not an autonomous idle wake.
+            ring.trigger(false);
+            assert_eq!(ring.next_repaint_delay(), Some(Duration::ZERO));
+            ring.advance(1.0 / first_hz, true);
+            assert_eq!(ring.next_repaint_delay(), None);
+        }
+        assert!(SteamFocusRingAnim::at_elapsed(2.799_99, false).animating);
+        assert!(!SteamFocusRingAnim::at_elapsed(2.8, false).animating);
     }
 
     #[test]
