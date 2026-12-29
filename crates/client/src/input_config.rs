@@ -19,6 +19,8 @@ mod storage;
 mod cursor_sets;
 mod title_handoff;
 mod action_set_editor;
+mod axis_controls;
+pub use axis_controls::{NativeStickMode, NativeStickOptions, NativeStickSide};
 pub(crate) mod community;
 pub(crate) mod current;
 pub use community::{CommunityCursor, CommunityDownload, CommunityLayout, CommunityPage, LayoutRequest};
@@ -2412,6 +2414,14 @@ impl NativeDpadMode {
 pub struct ScopedAxisTuning{
     pub right_stick_gain_pct:u16,pub right_pad_gain_pct:u16,
     pub right_stick_invert_y:bool,pub right_pad_invert_y:bool,
+    #[serde(default,skip_serializing_if="NativeStickOptions::is_default")]
+    pub left_stick:NativeStickOptions,
+    #[serde(default,skip_serializing_if="NativeStickOptions::is_default")]
+    pub right_stick:NativeStickOptions,
+    #[serde(default="axis_controls::unity_gain",skip_serializing_if="axis_controls::is_unity_gain")]
+    pub left_stick_gain_pct:u16,
+    #[serde(default,skip_serializing_if="axis_controls::is_false")]
+    pub left_stick_invert_y:bool,
     #[serde(default,skip_serializing_if="NativeDpadMode::is_unchanged")]
     pub dpad_mode:NativeDpadMode,
     // Separate proven physical IMU route. Missing or explicit inherit retains
@@ -2476,13 +2486,13 @@ pub fn selected_gyro_scope(base:&serde_json::Value,document:&LayoutDocument,
     result["set"]=serde_json::json!(name);result["index"]=serde_json::json!(i);Some(result)
 }
 impl Default for ScopedAxisTuning{
-    fn default()->Self{Self{right_stick_gain_pct:100,right_pad_gain_pct:100,right_stick_invert_y:false,right_pad_invert_y:false,dpad_mode:NativeDpadMode::Unchanged,gyro_mode:GyroBehaviorMode::Inherit,gyro_gate:None}}
+    fn default()->Self{Self{right_stick_gain_pct:100,right_pad_gain_pct:100,right_stick_invert_y:false,right_pad_invert_y:false,left_stick:Default::default(),right_stick:Default::default(),left_stick_gain_pct:100,left_stick_invert_y:false,dpad_mode:NativeDpadMode::Unchanged,gyro_mode:GyroBehaviorMode::Inherit,gyro_gate:None}}
 }
 impl ScopedAxisTuning{
     pub fn valid(self)->bool{(25..=200).contains(&self.right_stick_gain_pct) && (25..=200).contains(&self.right_pad_gain_pct)
-        && self.gyro_gate.is_none_or(ScopedGyroGate::valid)}
+        && self.gyro_gate.is_none_or(ScopedGyroGate::valid) && self.sticks_valid()}
     pub(crate) fn axis_adjusted(self)->bool{
-        self.right_stick_gain_pct!=100 || self.right_pad_gain_pct!=100 || self.right_stick_invert_y || self.right_pad_invert_y
+        self.right_stick_gain_pct!=100 || self.right_pad_gain_pct!=100 || self.right_stick_invert_y || self.right_pad_invert_y || self.stick_adjusted()
     }
 }
 #[derive(Clone,Debug,PartialEq,Eq,serde::Serialize,serde::Deserialize)]
