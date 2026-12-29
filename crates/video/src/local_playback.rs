@@ -235,6 +235,41 @@ mod tests {
     }
 
     #[test]
+    fn w52_flush_return_and_publication_stay_bound_to_call_epoch() {
+        use std::sync::atomic::Ordering;
+        let sh = crate::Player::new_shared(&egui::Context::default(), Default::default(), None);
+        let seek = |target| {
+            let mut st = sh.lock();
+            st.duration = 8.0;
+            st.restart(target);
+            sh.epoch.store(st.epoch, Ordering::Release);
+            st.epoch
+        };
+        let first = seek(1.0);
+        let flush = super::codec_epoch_call::<()>(&sh, first, || {
+            seek(2.0);
+            Err("retired flush failure".into())
+        });
+        assert_eq!(flush, Ok(None), "flush crossing seek cannot become the successor's error");
+        let second = sh.epoch();
+        let before_publish = super::codec_epoch_call::<()>(&sh, second, ||
+            Err("flush returned before publish".into())).unwrap_err();
+        let third = seek(3.0);
+        // The same race after return, but before publication, is fenced too.
+        assert_eq!(super::decode_epoch_result::<()>(&sh, second, Err(before_publish)), Ok(None));
+        assert!(sh.lock().error.is_none() && !sh.stopped());
+        assert_eq!(super::codec_epoch_call(&sh, third, || Ok(())), Ok(Some(())));
+        assert_eq!(super::decode_epoch_result(&sh, third, Ok(())), Ok(Some(())));
+        let late = super::codec_epoch_call::<()>(&sh, third, || {
+            sh.stop.store(true, Ordering::Release);
+            Err("retired by stop".into())
+        });
+        assert_eq!(late, Ok(None));
+        assert!(sh.lock().error.is_none());
+        assert_eq!(super::decode_epoch_result::<()>(&sh, third, Err("late".into())), Ok(None));
+    }
+
+    #[test]
     fn w52_seek_frames_and_pcm_eof_are_bound_to_current_epoch_and_source() {
         use std::sync::atomic::Ordering;
         let ctx = egui::Context::default();
@@ -1410,11 +1445,42 @@ fn selection_packet_reaches_end(bounds: crate::native_file::SelectionBounds, pts
         + frames as i128 * MICROS >= 0
 }
 
+// The sink may already have been taken by ready() while cancelling a
+// selection. A later empty cleanup is not evidence that its stop/flush
+// succeeded. Keep the first failure until the outer worker retires the device
+// path; always drop the old sink before that worker can create another one.
+#[cfg(any(test, target_os="linux"))]
+#[derive(Default)]
+struct SinkRetirement {
+    failure: Option<String>,
+}
+
+#[cfg(any(test, target_os="linux"))]
+impl SinkRetirement {
+    fn clear<T>(
+        &mut self, slot: &mut Option<T>,
+        stop: impl FnOnce(&mut T) -> Result<(), String>,
+        reset: impl FnOnce(&mut T) -> Result<(), String>,
+    ) -> Result<(), String> {
+        if let Some(mut out) = slot.take() {
+            let stopped = stop(&mut out);
+            let reset = reset(&mut out); // still attempt flush when stop fails
+            if let Err(error) = stopped.and(reset) {
+                self.failure.get_or_insert(error);
+            }
+            // Do not let a failed stream survive to a successor epoch.
+            drop(out);
+        }
+        self.failure.clone().map_or(Ok(()), Err)
+    }
+}
+
 #[cfg(target_os="linux")]
 struct Pcm {
     base:i64,
     next:i64, // frame index relative to seek time, at the output sample rate
     out:Option<crate::pulse::Output>,
+    retirement: SinkRetirement,
     started:bool,
     selection:Option<crate::native_file::SelectionBounds>,
     limit:Option<i64>,
@@ -1428,7 +1494,8 @@ impl Drop for Pcm {
 #[cfg(target_os="linux")]
 impl Pcm {
     fn new(base:i64, selection:Option<crate::native_file::SelectionBounds>)->Self {
-        Self {base,next:0,out:None,started:false,selection,limit:selection.and_then(selection_sample_limit)}
+        Self {base,next:0,out:None,retirement:SinkRetirement::default(),started:false,
+            selection,limit:selection.and_then(selection_sample_limit)}
     }
 
     fn allowed(&self, sh: &Shared, epoch: u64) -> bool {
@@ -1438,12 +1505,7 @@ impl Pcm {
 
     fn clear_sink(&mut self) -> Result<(),String> {
         self.started=false;
-        if let Some(mut out)=self.out.take() {
-            let stopped=out.stop();
-            let reset=out.reset(); // attempt reset even if stop reports an error
-            stopped.and(reset)?;
-        }
-        Ok(())
+        self.retirement.clear(&mut self.out, crate::pulse::Output::stop, crate::pulse::Output::reset)
     }
 
     /// No output device is even opened before the matching video epoch is
@@ -1573,6 +1635,44 @@ impl Pcm {
 #[cfg(test)]
 mod playback_contract {
     use super::*;
+
+    #[test]
+    fn w52_pcm_retirement_failure_survives_early_clear_and_empty_outer_cleanup() {
+        use std::cell::Cell;
+        struct Fake<'a>(&'a Cell<usize>);
+        impl Drop for Fake<'_> {
+            fn drop(&mut self) { self.0.set(self.0.get() + 1); }
+        }
+        for (stop_ok, reset_ok) in [(true, true), (false, true), (true, false), (false, false)] {
+            let dropped = Cell::new(0);
+            let stopped = Cell::new(false);
+            let reset = Cell::new(false);
+            let mut slot = Some(Fake(&dropped));
+            let mut retirement = SinkRetirement::default();
+            // Model ready() clearing on a revoked selection, including a
+            // seek that happens before the outer worker receives this result.
+            let early = retirement.clear(&mut slot, |_| {
+                stopped.set(true);
+                if stop_ok { Ok(()) } else { Err("old stop failed".into()) }
+            }, |_| {
+                reset.set(true);
+                if reset_ok { Ok(()) } else { Err("old flush failed".into()) }
+            });
+            assert!(stopped.get() && reset.get());
+            assert!(slot.is_none() && dropped.get() == 1);
+            assert_eq!(early.is_ok(), stop_ok && reset_ok);
+            let outer = retirement.clear(&mut slot,
+                |_| panic!("cleared sink cannot be stopped again"),
+                |_| panic!("cleared sink cannot be reset again"));
+            assert_eq!(outer, early, "empty outer cleanup must not erase old failure");
+            assert_eq!(outer.is_ok(), stop_ok && reset_ok);
+            assert_eq!(dropped.get(), 1);
+            // This is exactly the outer worker's sticky sink_usable fence.
+            let mut sink_usable = true;
+            if outer.is_err() { sink_usable = false; }
+            assert_eq!(sink_usable, stop_ok && reset_ok);
+        }
+    }
 
     #[test]
     fn w28_pcm_selection_drops_partial_samples_and_caps_output_grid() {
