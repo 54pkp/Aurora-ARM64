@@ -691,6 +691,17 @@ fn chat_font_size_row(prefs: &crate::app::Prefs) -> Row {
 
 pub(super) fn friends_chat_rows(prefs: &crate::app::Prefs, flags: AppFlags) -> Vec<Row> {
     let mut rows = friends_preference_rows(prefs);
+    let before = prefs.chat_inline_policy();
+    rows.push(toggle("friends-chat-disable-inline",
+        t!("Don't embed images and media inline"),
+        "", !before.enabled, act(move |bp, f, ctx| {
+            if matches!(bp.page(), Page::Settings) && bp.settings.section == FRIENDS_CHAT
+                && !f.app.exiting && !ctx.will_discard()
+                && f.app.prefs.set_chat_inline_policy(before, !before.enabled) {
+                crate::builtin::chat_render::sync_inline_policy(ctx, f.app.prefs.chat_inline_policy());
+                ctx.request_repaint();
+            }
+        })));
     rows.push(chat_font_size_row(prefs));
     let [mut master, preview] = local_chat_notification_rows(
         flags.toast_messages, flags.hide_chat_previews,
