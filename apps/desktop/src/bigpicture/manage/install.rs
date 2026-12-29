@@ -352,34 +352,138 @@ impl Seen {
 // asynchronous refresh route, not a second worker or synchronous disk call.
 // A new batch/visit gets a new review; an old cell cannot renew its own age.
 const INSTALL_PROBE_INTERVAL: Duration = Duration::from_secs(8);
+const INSTALL_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+// A manual replacement can be made while its retired worker drains, but
+// another stalled replacement cannot build an unbounded chain of workers.
+const INSTALL_MAX_UNRETURNED: usize = 2;
 
 #[derive(Clone)]
 struct InstallProbeAge {
     visit: InstallVisit,
     batch: Weak<Results>,
+    pending_since: Instant,
     settled_at: Option<Instant>,
     needs_refresh: bool,
+    expired: bool,
+    abandoned: Vec<Weak<Results>>,
 }
 
 impl InstallProbeAge {
     fn observe(old: Option<Self>, visit: InstallVisit, batch: &Arc<Results>, now: Instant) -> Self {
         let witness = Arc::downgrade(batch);
         let settled = batch.get().is_some();
-        if let Some(mut old) = old.filter(|old| old.batch.ptr_eq(&witness)) {
-            old.needs_refresh |= old.visit != visit;
-            old.visit = visit;
-            if settled { old.settled_at.get_or_insert(now); }
-            return old;
+        let mut abandoned = Vec::new();
+        if let Some(mut old) = old {
+            old.abandoned.retain(|cell| cell.strong_count() != 0);
+            if old.batch.ptr_eq(&witness) {
+                old.needs_refresh |= old.visit != visit;
+                old.visit = visit;
+                if settled { old.settled_at.get_or_insert(now); }
+                return old;
+            }
+            // Carry only cell identity across batches, never a stale result
+            // or a prior owner's path. A disappeared worker releases its weak entry.
+            abandoned = old.abandoned;
+            if old.batch.upgrade().is_some_and(|cell| cell.get().is_none())
+                && !abandoned.iter().any(|cell| cell.ptr_eq(&old.batch))
+            {
+                abandoned.push(old.batch);
+            }
         }
-        Self { visit, batch: witness, settled_at: settled.then_some(now), needs_refresh: false }
+        Self { visit, batch: witness, pending_since: now, settled_at: settled.then_some(now),
+            needs_refresh: false, expired: false, abandoned }
     }
 
     fn remaining(&self, now: Instant) -> Duration {
-        if self.needs_refresh { Duration::ZERO } else {
-            self.settled_at.map_or(INSTALL_PROBE_INTERVAL, |at|
-                INSTALL_PROBE_INTERVAL.saturating_sub(now.saturating_duration_since(at)))
+        if self.expired { return Duration::ZERO; }
+        match self.settled_at {
+            None => INSTALL_PROBE_TIMEOUT.saturating_sub(now.saturating_duration_since(self.pending_since)),
+            Some(_) if self.needs_refresh => Duration::ZERO,
+            Some(at) => INSTALL_PROBE_INTERVAL.saturating_sub(now.saturating_duration_since(at)),
         }
     }
+
+    /// Atomically settle only the outstanding original cell. A genuine
+    /// arriving result wins if published first; a late worker cannot replace
+    /// the completed unavailable result or populate any newer batch.
+    fn expire(&mut self, batch: &Arc<Results>, now: Instant,
+        root: &Path, known: &[PathBuf], chosen: &Path) -> bool
+    {
+        if self.expired || self.settled_at.is_some() || !self.batch.ptr_eq(&Arc::downgrade(batch))
+            || !self.remaining(now).is_zero()
+        {
+            return false;
+        }
+        let mut paths = Vec::new();
+        for path in std::iter::once(root).chain(known.iter().map(PathBuf::as_path))
+            .chain(std::iter::once(chosen))
+        {
+            if !path.as_os_str().is_empty() && !paths.iter().any(|old: &PathBuf| old == path) {
+                // No observed mount identity/capacity: report unknown rather
+                // than zero space, a removed drive or a new approval.
+                paths.push(path.to_owned());
+            }
+        }
+        let timed_out = batch.set(paths.into_iter().map(|path| (path, Err(StorageError::SpaceUnknown))).collect()).is_ok();
+        if batch.get().is_some() {
+            self.settled_at = Some(now);
+        }
+        if timed_out {
+            self.expired = true;
+            if !self.abandoned.iter().any(|cell| cell.ptr_eq(&self.batch)) {
+                self.abandoned.push(self.batch.clone());
+            }
+        }
+        timed_out
+    }
+
+    fn can_recheck(&self, batch: &Arc<Results>) -> bool {
+        self.batch.ptr_eq(&Arc::downgrade(batch)) && batch.get().is_some()
+            && self.abandoned.iter().filter(|cell| cell.strong_count() != 0).count()
+                < INSTALL_MAX_UNRETURNED
+    }
+
+    fn can_refresh_automatically(&self, batch: &Arc<Results>) -> bool {
+        !self.expired && self.can_recheck(batch)
+    }
+
+    fn permits_prepaint_recheck(&self, visit: InstallVisit, batch: &Arc<Results>,
+        seen: Option<&Seen>, frame: u64) -> bool
+    {
+        self.visit == visit && self.can_recheck(batch)
+            && seen.is_some_and(|seen| {
+                seen.owner == visit.0 && seen.app == visit.3
+                    && seen.review.0 == visit.1 && seen.review.1 == visit.2
+                    && seen.batch.ptr_eq(&self.batch)
+                    && seen.frame.checked_add(1) == Some(frame)
+            })
+    }
+}
+
+/// Host's existing Y recheck must consult the same settled-cell/budget
+/// witness before passing force=true to Picker::refresh, not create a
+/// second unconditional refresh path. No IO or new authorization here.
+pub(crate) fn install_probe_force_allowed(bp: &BigPicture, ui: &Ui, f: &Frame,
+    id: AppId, picker: &Picker) -> bool
+{
+    let owner = f.app.state.steam_id;
+    if owner == 0 || f.app.demo || f.app.exiting || bp.page() != Page::Install(id)
+        || f.app.state.phase != client::state::Phase::LoggedIn || !accepts(bp, ui)
+        || !ui.is_visible() || ui.ctx().will_discard() || ui.ctx().current_pass_index() != 0
+    {
+        return false;
+    }
+    let ctx = ui.ctx();
+    let viewport = ctx.viewport_id();
+    let age_key = Id::unique(("bp-install-probe-age", viewport));
+    let seen_key = Id::unique(("bp-install-shown", viewport));
+    let visit = (owner, f.app.state.launch_epoch, bp.page_focus_epoch, id);
+    let frame = ctx.cumulative_frame_nr();
+    ctx.data(|data| {
+        let age = data.get_temp::<InstallProbeAge>(age_key);
+        let seen = data.get_temp::<Seen>(seen_key);
+        age.is_some_and(|age| age.permits_prepaint_recheck(visit, &picker.rows, seen.as_ref(), frame))
+    })
 }
 
 #[derive(Default)]
@@ -715,19 +819,40 @@ pub(crate) fn locations(
     let signed_in = f.app.state.phase == client::state::Phase::LoggedIn;
     let online = signed_in && f.app.state.online();
     let first_pass = ui.ctx().current_pass_index() == 0;
+    let retained_pass = first_pass && !ui.ctx().will_discard();
     let connection_key = Id::unique(("bp-install-connection", ui.ctx().viewport_id()));
     let visit = (owner, f.app.state.launch_epoch, bp.page_focus_epoch, id);
+    let probe_age_key = Id::unique(("bp-install-probe-age", ui.ctx().viewport_id()));
+    let now = Instant::now();
+    let (probe_age, expired_now) = ui.ctx().data_mut(|data| {
+        let mut age = InstallProbeAge::observe(data.get_temp(probe_age_key), visit, &picker.rows, now);
+        let expired_now = owner_view && signed_in && retained_pass && age.expire(&picker.rows, now,
+            &f.app.local.steam_root, &f.app.local.libraries, chosen);
+        if owner_view && retained_pass { data.insert_temp(probe_age_key, age.clone()); }
+        (age, expired_now)
+    });
+    if expired_now {
+        if let Some((app, path, ..)) = bp.install.as_mut()
+            && *app == id && path.as_path() == chosen
+        {
+            withdraw_unavailable_approval(picker, path, None, false);
+        }
+        ui.ctx().request_repaint();
+    }
     let (recheck, connection_pending) = ui.ctx().data_mut(|data| {
         let mut connection = data.get_temp::<InstallConnection>(connection_key)
             .filter(|connection| connection.visit == visit)
             .unwrap_or_else(|| InstallConnection::new(visit));
-        let recheck = owner_view && first_pass && connection.observe(online, picker.rows.get().is_some());
-        if owner_view && first_pass {
+        // A timeout is not the real pre-reconnect receipt. Do not silently
+        // launch another worker when the expired cell becomes settled.
+        let recheck = owner_view && retained_pass
+            && connection.observe(online, probe_age.can_refresh_automatically(&picker.rows));
+        if owner_view && retained_pass {
             data.insert_temp(connection_key, connection);
         }
         (recheck, connection.needs_readback)
     });
-    if owner_view && first_pass && (!online || recheck)
+    if owner_view && retained_pass && (!online || recheck)
         && let Some((app, path, ..)) = bp.install.as_mut()
         && *app == id && path.as_path() == chosen
     {
@@ -751,25 +876,19 @@ pub(crate) fn locations(
         .filter(|(app, ..)| *app == id)
         .map_or("windows", |(_, _, _, os)| *os);
     let app = f.app.state.apps.as_ref().and_then(|apps| apps.get(&id));
-    let probe_age_key = Id::unique(("bp-install-probe-age", ui.ctx().viewport_id()));
-    if owner_view && first_pass {
-        let now = Instant::now();
-        let age = ui.ctx().data_mut(|data| {
-            let age = InstallProbeAge::observe(data.get_temp(probe_age_key), visit, &picker.rows, now);
-            let remaining = age.remaining(now);
-            data.insert_temp(probe_age_key, age);
-            remaining
-        });
-        if active && ui.is_visible() && ui.clip_rect().intersect(f.view).is_positive()
-            && picker.rows.get().is_some()
-        {
-            if age.is_zero() {
+    if owner_view && retained_pass && ui.is_visible() && ui.clip_rect().intersect(f.view).is_positive() {
+        let remaining = probe_age.remaining(now);
+        if picker.rows.get().is_none() && probe_age.batch.ptr_eq(&Arc::downgrade(&picker.rows)) {
+            // Even a worker that never reports must wake the real UI once.
+            ui.ctx().request_repaint_after(remaining);
+        } else if active && probe_age.can_refresh_automatically(&picker.rows) {
+            if remaining.is_zero() {
                 if let Some(choice) = bp.install.as_mut().filter(|choice| choice.0 == id && choice.1.as_path() == chosen) {
                     picker.refresh(ui, owner, &f.app.local.steam_root, &f.app.local.libraries, &mut choice.1, true);
                     ui.ctx().request_repaint();
                 }
             } else {
-                ui.ctx().request_repaint_after(age);
+                ui.ctx().request_repaint_after(remaining);
             }
         }
     }
@@ -781,7 +900,7 @@ pub(crate) fn locations(
     let ready = rows.get();
     let frame = ui.ctx().cumulative_frame_nr();
     let seen_key = Id::unique(("bp-install-shown", ui.ctx().viewport_id()));
-    let retained_pass = first_pass && !ui.ctx().will_discard();
+    let recheck_allowed = probe_age.can_recheck(&rows);
     let (first, previously_presented, previously_revealed) = ui.ctx().data_mut(|data| {
         if ready.is_none() || !local_recovery {
             if retained_pass {
@@ -1129,6 +1248,9 @@ pub(crate) fn locations(
         // outer dialog footer. Keep Cancel, never approve from clipped content.
         return Location::Review;
     }
+    let recheck_label = if ready.is_some() && !recheck_allowed {
+        t!("Busy")
+    } else { t!("Recheck storage") };
     let recheck = if steam_skin {
         // Compact centered `D01` space summary bar with inline right-aligned Recheck action
         // (avoids pushing `Desktop shortcut` + `Install`/`Cancel` out of the 560 CSS px modal).
@@ -1214,7 +1336,9 @@ pub(crate) fn locations(
                 &p,
                 pos2(summary_rect.left() + pad_x, summary_rect.center().y),
                 Align2::LEFT_CENTER,
-                if ready.is_some() { t!("No library folders found") } else { t!("Checking storage…") },
+                if probe_age.expired && probe_age.batch.ptr_eq(&Arc::downgrade(&rows)) {
+                    t!("Free space is unknown")
+                } else if ready.is_some() { t!("No library folders found") } else { t!("Checking storage…") },
                 w::font(14.0 * ms),
                 SpPalette::GREYNEUTRAL_11,
                 text_w,
@@ -1222,22 +1346,28 @@ pub(crate) fn locations(
         }
         let hit = zoo::zoo_focus_button(
             ui, &mut bp.focus, refresh, btn_rect, clip,
-            Some(icons::DRIVES), t!("Recheck storage"),
-            zoo::ZooButtonState::Idle, false, local_recovery && ready.is_some(), ms,
+            Some(icons::DRIVES), recheck_label,
+            zoo::ZooButtonState::Idle, false, local_recovery && recheck_allowed, ms,
         );
         *y = summary_rect.bottom() + steam_row_gap;
         (hit, install_row_fully_visible(btn_rect, clip))
     } else {
         let hit = button(bp, ui, f, refresh, pos2(left, *y), 0.0, Some(icons::DRIVES),
-            t!("Recheck storage"), Kind::Secondary, None).1;
+            recheck_label, if local_recovery && recheck_allowed { Kind::Secondary } else { Kind::Muted }, None).1;
         *y += 84.0 * s;
         (hit, true)
     };
     if recovery_input && shown && recheck.1 && !changed && !bp.focus.moved && recheck.0.activated
+        && recheck_allowed
         && let Some(choice) = bp.install.as_mut().filter(|choice| choice.0 == id)
     {
         picker.refresh(ui, owner, &f.app.local.steam_root, &f.app.local.libraries, &mut choice.1, true);
-        changed = true;
+        changed = !Arc::ptr_eq(&rows, &picker.rows);
+        if changed && online {
+            // This explicit new cell, not the expired receipt, is the
+            // post-reconnect read. It still needs real capacity and selection.
+            ui.ctx().data_mut(|data| data.insert_temp(connection_key, InstallConnection::new(visit)));
+        }
     }
     bp.preferred = Some(targets.preferred(had_choice, refresh));
     if !steam_skin && active && !shown && !bp.focus.moved && !bp.focus.by_pointer
@@ -2539,8 +2669,11 @@ mod tests {
         let batch = Arc::new(Results::new());
         let pending = InstallProbeAge::observe(None, visit, &batch, at);
         assert!(pending.settled_at.is_none());
-        // An outstanding slow read does not cause a second request.
-        assert_eq!(pending.remaining(at + INSTALL_PROBE_INTERVAL * 2), INSTALL_PROBE_INTERVAL);
+        // An outstanding slow read has its own finite age, never a second
+        // automatic request. The real receipt can still win the one-shot cell.
+        assert_eq!(pending.remaining(at + INSTALL_PROBE_TIMEOUT - Duration::from_secs(1)), Duration::from_secs(1));
+        assert_eq!(pending.remaining(at + INSTALL_PROBE_TIMEOUT), Duration::ZERO);
+        assert!(!pending.can_refresh_automatically(&batch));
         batch.set(Vec::new()).unwrap();
         let settled_at = at + INSTALL_PROBE_INTERVAL * 2;
         let ready = InstallProbeAge::observe(Some(pending), visit, &batch, settled_at);
@@ -2553,6 +2686,98 @@ mod tests {
         let other = Arc::new(Results::new());
         let fresh = InstallProbeAge::observe(Some(revisited), (7,8,10,42), &other, settled_at);
         assert!(fresh.settled_at.is_none() && !fresh.needs_refresh);
+    }
+
+    #[test]
+    fn w52_install_pending_probe_expires_once_and_manual_replacement_is_bounded() {
+        let at = Instant::now();
+        let visit = (7, 8, 9, 42);
+        let root = Path::new("/synthetic/library");
+        let other = PathBuf::from("/synthetic/other");
+        let known = [root.to_owned(), other.clone()];
+        let initial: Probe = Ok((serde_json::from_value(serde_json::json!({
+            "root": root, "canonical": root, "boot": "fixture", "mount": 2,
+            "unique_mount": 2, "mount_point": root, "device": 1,
+            "root_inode": 2, "apps_inode": 3, "apps_device": 1
+        })).unwrap(), Space { available: 128 << 20, allocation_unit: 4096 }));
+        let mut picker = Picker::default();
+        let mut chosen = PathBuf::new();
+        picker.select(&mut chosen, root, &initial);
+        let old_worker = picker.rows.clone(); // simulated still-running worker
+        let mut age = InstallProbeAge::observe(None, visit, &picker.rows, at);
+        let early = at + INSTALL_PROBE_TIMEOUT - Duration::from_millis(1);
+        assert!(!age.expire(&picker.rows, early, root, &known, &chosen));
+        assert!(!age.can_recheck(&picker.rows));
+        assert!(picker.rows.get().is_none());
+        let expired_at = at + INSTALL_PROBE_TIMEOUT;
+        age = InstallProbeAge::observe(Some(age), (7, 8, 10, 42), &picker.rows, early);
+        assert!(age.expire(&picker.rows, expired_at, root, &known, &chosen));
+        assert!(!age.expire(&picker.rows, expired_at + Duration::from_secs(1), root, &known, &chosen));
+        let result = picker.rows.get().unwrap();
+        assert_eq!(result.len(), 2);
+        assert!(result.iter().all(|(_, probe)| matches!(probe, Err(StorageError::SpaceUnknown))));
+        assert!(picker.checked(&chosen).is_err());
+        let readout = install_location_readout(None, "windows", &picker, &chosen, false);
+        assert!(!readout.ready && readout.available_bytes.is_none());
+        withdraw_unavailable_approval(&mut picker, &mut chosen, None, false);
+        assert_eq!(chosen.as_path(), root);
+        assert!(!picker.marks_selected(&chosen, root, &initial));
+        assert!(!age.can_refresh_automatically(&picker.rows));
+        assert!(age.can_recheck(&picker.rows));
+        let seen = Seen { owner: 7, app: 42, review: (8,10,"windows",0),
+            frame: 10, first: 10, batch: Arc::downgrade(&picker.rows),
+            presented: None, target_rows: Arc::default() };
+        assert!(age.permits_prepaint_recheck((7,8,10,42), &picker.rows, Some(&seen), 11));
+        assert!(!age.permits_prepaint_recheck((7,8,10,42), &picker.rows, Some(&seen), 10));
+        assert!(!age.permits_prepaint_recheck((7,8,10,42), &picker.rows, Some(&seen), 12));
+        assert!(!age.permits_prepaint_recheck((7,9,10,42), &picker.rows, Some(&seen), 11));
+        assert!(!age.permits_prepaint_recheck((7,8,10,42), &picker.rows, None, 11));
+
+        // Recheck creates a distinct cell. A late old real result loses the
+        // atomic settlement, and cannot reauthorize the replacement.
+        picker.rows = Arc::new(Results::new());
+        let retry_at = expired_at + Duration::from_secs(1);
+        let mut retry = InstallProbeAge::observe(Some(age), visit, &picker.rows, retry_at);
+        assert!(old_worker.set(vec![(root.to_owned(), initial.clone())]).is_err());
+        assert!(picker.rows.get().is_none());
+        assert!(!retry.can_recheck(&picker.rows));
+        assert!(!retry.can_refresh_automatically(&picker.rows));
+        assert!(!retry.permits_prepaint_recheck(visit, &picker.rows, Some(&seen), 11));
+        let retry_worker = picker.rows.clone();
+        let retry_expired = retry_at + INSTALL_PROBE_TIMEOUT;
+        assert!(retry.expire(&picker.rows, retry_expired, root, &known, &chosen));
+        assert!(!retry.can_recheck(&picker.rows), "two unresolved workers stop more manual replacements");
+        assert!(!retry.can_refresh_automatically(&picker.rows));
+        let retry_seen = Seen { owner: 7, app: 42, review: (8,9,"windows",0),
+            frame: 20, first: 20, batch: Arc::downgrade(&picker.rows),
+            presented: None, target_rows: Arc::default() };
+        assert!(!retry.permits_prepaint_recheck(visit, &picker.rows, Some(&retry_seen), 21));
+        drop(old_worker);
+        retry = InstallProbeAge::observe(Some(retry), visit, &picker.rows, retry_expired);
+        assert!(retry.can_recheck(&picker.rows), "a drained old worker frees a manual slot");
+        assert!(retry.permits_prepaint_recheck(visit, &picker.rows, Some(&retry_seen), 21));
+        picker.rows = Arc::new(Results::new());
+        let final_at = retry_expired + Duration::from_secs(1);
+        let mut fresh = InstallProbeAge::observe(Some(retry), visit, &picker.rows, final_at);
+        assert!(retry_worker.set(vec![(root.to_owned(), initial.clone())]).is_err());
+        assert!(picker.rows.get().is_none());
+        picker.rows.set(vec![(root.to_owned(), initial.clone()), (other, Err(StorageError::Unavailable))]).unwrap();
+        assert!(!fresh.expire(&picker.rows, final_at + INSTALL_PROBE_TIMEOUT, root, &known, &chosen),
+            "real current receipt already won; expiry cannot replace a healthy volume");
+        fresh = InstallProbeAge::observe(Some(fresh), visit, &picker.rows, final_at + INSTALL_PROBE_TIMEOUT);
+        assert!(!fresh.expired);
+        let real = picker.rows.get().unwrap();
+        assert!(real[0].1.is_ok() && real[1].1.is_err());
+        assert!(!install_location_readout(None, "windows", &picker, &chosen, false).ready,
+            "a real remount needs explicit fresh selection");
+        let mut targets = Targets::default();
+        let bad = Id::new("synthetic bad");
+        let healthy = Id::new("synthetic healthy");
+        targets.add(bad, false, false);
+        targets.add(healthy, true, false);
+        assert_eq!(targets.preferred(false, Id::new("synthetic recheck")), healthy);
+        picker.select(&mut chosen, root, &initial);
+        assert!(install_location_readout(None, "windows", &picker, &chosen, false).ready);
     }
 
     #[test]
