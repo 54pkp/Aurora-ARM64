@@ -55,6 +55,33 @@ struct Endpoint {
     serial: u64,
     node: u64,
     direction: Direction,
+    // Optional endpoint layout as actually advertised; never infer it from
+    // the requested mono/stereo pw-cat format or the device display name.
+    layout: ChannelLayout,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ChannelLayout {
+    advertised: Option<Vec<String>>,
+    // Only the current raw Format is a negotiated map. EnumFormat is a
+    // capability list; it does not say which channels current PCM uses.
+    current: Vec<Vec<String>>,
+}
+
+impl ChannelLayout {
+    fn read(info: &Value) -> Self {
+        let advertised = endpoint_channels(&info["props"]["audio.position"]);
+        let mut current = Vec::new();
+        for format in info["params"]["Format"].as_array().into_iter().flatten() {
+            if format["mediaType"].as_str() != Some("audio") || format["mediaSubtype"].as_str() != Some("raw") { continue; }
+            if let Some(map) = endpoint_channels(&format["position"])
+                && !current.contains(&map) {
+                current.push(map);
+                if current.len() == 2 { break; } // conflicting current formats: pending, never grant
+            }
+        }
+        Self { advertised, current }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,6 +103,10 @@ struct GraphStream { node: u64, serial: u64, client: u64, direction: Direction }
 #[derive(Debug, Default)]
 struct Graph {
     endpoints: Vec<Endpoint>,
+    // A same-name node without a usable serial (or a monitor) still makes a
+    // saved node.name ambiguous; filtering it from enumeration is not proof
+    // that the remaining node is the intended one.
+    unselectable_names: Vec<(Direction, String)>,
     default_input: Option<String>,
     default_output: Option<String>,
     ambiguous_default_input: bool,
@@ -89,6 +120,10 @@ struct Graph {
     // Unknown/incomplete/idle/suspended nodes remain pending before opening;
     // after a live link they retire this pipe rather than revive old PCM.
     nonrunning_streams: Vec<u64>,
+    // Enumeration can legitimately see an idle device. A live voice route
+    // cannot: an active-looking link attached to a suspended sink/source
+    // does not prove transfer at that end.
+    nonrunning_endpoints: Vec<u64>,
 }
 
 fn number(value: &Value) -> Option<u64> {
@@ -97,6 +132,17 @@ fn number(value: &Value) -> Option<u64> {
 
 fn nonempty(value: &Value) -> Option<&str> {
     value.as_str().filter(|s| !s.trim().is_empty())
+}
+
+fn endpoint_channels(value: &Value) -> Option<Vec<String>> {
+    let channels: Vec<String> = if let Some(array) = value.as_array() {
+        array.iter().map(|v| nonempty(v).map(|s| s.trim().to_owned())).collect::<Option<_>>()?
+    } else {
+        nonempty(value)?.trim_matches(|c: char| c.is_whitespace() || c == '[' || c == ']')
+            .split(|c: char| c.is_whitespace() || c == ',').filter(|s| !s.is_empty())
+            .map(str::to_owned).collect()
+    };
+    (!channels.is_empty()).then_some(channels)
 }
 
 fn default_name(value: &Value) -> Option<String> {
@@ -186,28 +232,33 @@ impl Graph {
                         Some("Audio/Sink" | "Audio/Sink/Virtual") => Direction::Output,
                         _ => continue,
                     };
-                    let (Some(id), Some(serial)) = (
-                        nonempty(&props["node.name"]),
-                        number(&props["object.serial"]).filter(|n| *n != 0),
-                    ) else {
+                    let Some(id) = nonempty(&props["node.name"]) else { continue; };
+                    let Some(serial) = number(&props["object.serial"]).filter(|n| *n != 0) else {
+                        graph.unselectable_names.push((direction, id.to_owned()));
                         continue;
                     };
                     // A playback monitor is never a microphone fallback.
                     if direction == Direction::Input
                         && (id.ends_with(".monitor")
                             || props["device.class"].as_str() == Some("monitor")
-                            || props["stream.capture.sink"].as_bool() == Some(true))
+                            || props["stream.capture.sink"].as_bool() == Some(true)
+                            || matches!(props["stream.capture.sink"].as_str(), Some("true" | "1")))
                     {
+                        graph.unselectable_names.push((direction, id.to_owned()));
                         continue;
                     }
                     let name = nonempty(&props["node.description"])
                         .or_else(|| nonempty(&props["node.nick"]))
                         .unwrap_or(id);
+                    if entry["info"]["state"].as_str() != Some("running") {
+                        graph.nonrunning_endpoints.push(node);
+                    }
                     graph.endpoints.push(Endpoint {
                         device: Device { id: id.to_owned(), name: name.to_owned() },
                         serial,
                         node,
                         direction,
+                        layout: ChannelLayout::read(&entry["info"]),
                     });
                 }
                 Some("PipeWire:Interface:Metadata")
@@ -264,6 +315,7 @@ impl Graph {
         let mut found = self.endpoints.iter().filter(|p| p.direction == direction && p.device.id == id);
         let endpoint = found.next().ok_or_else(|| format!("PipeWire {} is unavailable", direction.label()))?;
         if found.next().is_some()
+            || self.unselectable_names.iter().any(|(dir, name)| *dir == direction && name == id)
             || self.endpoints.iter().filter(|p| p.serial == endpoint.serial || p.node == endpoint.node).count() != 1
             || self.streams.iter().any(|p| p.serial == endpoint.serial || p.node == endpoint.node)
         {
@@ -342,7 +394,8 @@ impl Graph {
             has_link = true;
             all_active &= link.state == LinkState::Active;
         }
-        Ok((has_link && all_active && !self.nonrunning_streams.contains(&stream.node))
+        Ok((has_link && all_active && !self.nonrunning_streams.contains(&stream.node)
+            && !self.nonrunning_endpoints.contains(&chosen.node))
             .then_some((stream.node, stream.serial)))
     }
 
@@ -479,6 +532,12 @@ impl Drop for MediaAdmission<'_> {
     }
 }
 
+#[derive(Debug)]
+struct RouteWiring {
+    wires: Vec<Wire>,
+    layout: Option<ChannelLayout>,
+}
+
 #[derive(Default)]
 struct Signal {
     stop: AtomicBool,
@@ -488,7 +547,7 @@ struct Signal {
     playback_epoch: AtomicU64,
     // Only graph probes touch this witness; no graph lock or allocation on
     // the PCM path. A new pipe starts without its predecessor's port layout.
-    output_wiring: Mutex<Option<Vec<Wire>>>,
+    route_wiring: Mutex<Option<RouteWiring>>,
     // Complete pipe transfer may be startup silence or pre-proof input.
     // Only a frame started and completed after route proof qualifies ready.
     io_pulse: AtomicU64,
@@ -545,23 +604,40 @@ impl Signal {
         }
     }
 
-    // Call only after stream_linked has proved that ALL directional links are
-    // active and belong to this live endpoint. One port disappearing or two
-    // ports swapping can otherwise leave the stream/node serials untouched.
-    fn check_output_wiring(&self, graph: &Graph, stream: u64, sink: u64) -> Result<(), String> {
-        let wires = graph.links.iter().filter(|l| l.from == stream && l.to == sink).map(|l| l.wire);
-        let mut expected = self.output_wiring.lock().unwrap_or_else(|e| e.into_inner());
+    // Called only after every directional link is active and points to the
+    // authenticated endpoint. A port/profile rewire need not replace either
+    // node. Both capture and playback must retire their local PCM on a change.
+    fn check_wiring(&self, graph: &Graph, direction: Direction, stream: u64, endpoint: u64) -> Result<bool, String> {
+        let (from, to) = match direction {
+            Direction::Input => (endpoint, stream),
+            Direction::Output => (stream, endpoint),
+        };
+        let wires = graph.links.iter().filter(|l| l.from == from && l.to == to).map(|l| l.wire);
+        let layout = graph.endpoints.iter().find(|p| p.direction == direction && p.node == endpoint)
+            .map(|p| &p.layout);
+        let mut expected = self.route_wiring.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(prior) = expected.as_ref() {
-            if !prior.iter().copied().eq(wires) {
+            if layout != prior.layout.as_ref() || !prior.wires.iter().copied().eq(wires) {
                 drop(expected);
-                let reason = "PipeWire playback port wiring changed; reopen explicitly";
-                self.fail(reason.into());
-                return Err(reason.into());
+                let reason = format!("PipeWire {} port wiring or channel map changed; reopen explicitly", direction.label());
+                self.fail(reason.clone());
+                return Err(reason);
             }
         } else {
-            *expected = Some(wires.collect());
+            let wires: Vec<_> = wires.collect();
+            // An absent channel map is not a fallback or a reason to invent
+            // FL/FR. Require separately identifiable wires. During discovery
+            // incomplete data remains pending, never proof of recovery.
+            if layout.is_some_and(|l| l.current.len() > 1)
+                || wires.is_empty() || wires.windows(2).any(|w| w[0] == w[1])
+                || wires.iter().any(|&(out, input, serial)| {
+                    serial.unwrap_or(0) == 0 && (out.unwrap_or(0) == 0 || input.unwrap_or(0) == 0)
+                }) {
+                return Ok(false);
+            }
+            *expected = Some(RouteWiring { wires, layout: layout.cloned() });
         }
-        Ok(())
+        Ok(true)
     }
 
     fn arm_pcm_watch(&self, at: PcmTime) {
@@ -957,6 +1033,25 @@ struct Running {
 }
 
 impl Running {
+    fn check_live_graph(&self, graph: &Graph, link: ActiveLink) -> Result<(), String> {
+        let link_proof = match self.chosen.direction {
+            Direction::Input => graph.check_input_link(&self.chosen, &self.route, self.follows_default, link),
+            Direction::Output => graph.check_output_link(&self.chosen, &self.route, self.follows_default, link),
+        };
+        let proof = link_proof.and_then(|()| {
+            if self.signal.check_wiring(graph, self.chosen.direction, link.stream.0, self.chosen.node)? {
+                Ok(())
+            } else {
+                Err("PipeWire port wiring not yet confirmed".into())
+            }
+        });
+        // The supervisor and handoff may observe different graph snapshots.
+        // Once either rejects this pipe, an older successful snapshot must
+        // never open its PCM gate again.
+        if let Err(reason) = &proof { self.signal.fail(reason.clone()); }
+        proof
+    }
+
     fn require_live_route(&self, reason: &str) -> Result<DeviceRoute, String> {
         self.route().ok_or_else(|| self.failure().unwrap_or_else(|| reason.into()))
     }
@@ -980,10 +1075,8 @@ impl Stream for Running {
         let link = self.link.ok_or("PipeWire output has no confirmed live stream")?;
         // The ready notification proves a previous verified graph and one
         // media frame, not that a candidate is still bound at commit time.
-        let proof = snapshot(cancelled).and_then(|graph| {
-            graph.check_output_link(&self.chosen, &route, self.follows_default, link)?;
-            self.signal.check_output_wiring(&graph, link.stream.0, self.chosen.node)
-        });
+        if self.chosen.direction != Direction::Output { return Err("PipeWire stream is not playback".into()); }
+        let proof = snapshot(cancelled).and_then(|graph| self.check_live_graph(&graph, link));
         output_cancelled(cancelled)?;
         self.require_live_route("PipeWire output stopped during selection")?;
         proof?;
@@ -1112,8 +1205,9 @@ fn supervise(
             let probe = snapshot_until(&media_stopped).and_then(|graph| {
                 graph.check_route(&chosen, &route, follows_default)?;
                 let observed = graph.stream_linked(&chosen, pid)?;
-                if chosen.direction == Direction::Output && let Some((stream, _)) = observed {
-                    signal.check_output_wiring(&graph, stream, chosen.node)?;
+                if let Some((stream, _)) = observed
+                    && !signal.check_wiring(&graph, chosen.direction, stream, chosen.node)? {
+                    return Ok(None);
                 }
                 Ok(observed)
             });
@@ -1218,14 +1312,12 @@ fn open(direction: Direction, requested: Option<&str>, expected: Option<&DeviceR
         match receipt {
             Ok(Ok(link)) => {
                 stream.require_live_route("PipeWire stream lost its route during setup")?;
-                if direction == Direction::Input {
-                    // The ready message is asynchronous. Recheck the current
-                    // default, server cookie, endpoint, child and stream serial
-                    // before publishing this capture to the engine.
-                    let proof = snapshot(&signal.stop).and_then(|graph| {
-                        graph.check_input_link(&stream.chosen, &stream.route, follows_default, link)
-                    });
-                    stream.require_live_route("PipeWire capture stopped during confirmation")?;
+                if direction == Direction::Input || cancelled.is_none() {
+                    // Direct output (like capture) has no later candidate
+                    // commit hook. Recheck the complete current route before
+                    // publishing an asynchronous ready notification as live.
+                    let proof = snapshot(&signal.stop).and_then(|graph| stream.check_live_graph(&graph, link));
+                    stream.require_live_route("PipeWire stream stopped during confirmation")?;
                     proof?;
                 }
                 stream.link = Some(link);
@@ -1267,10 +1359,10 @@ mod tests {
           {"subject":0,"key":"default.audio.source","value":{"name":"mic.usb"}},
           {"subject":0,"key":"default.audio.sink","value":"{\"name\":\"sink.usb\"}"}
         ]},
-        {"id":11,"type":"PipeWire:Interface:Node","info":{"props":{"node.name":"mic.builtin","object.serial":21,"media.class":"Audio/Source"}}},
-        {"id":12,"type":"PipeWire:Interface:Node","info":{"props":{"node.name":"mic.usb","object.serial":"22","media.class":"Audio/Source","node.description":"USB microphone"}}},
-        {"id":13,"type":"PipeWire:Interface:Node","info":{"props":{"node.name":"sink.usb","object.serial":23,"media.class":"Audio/Sink"}}},
-        {"id":14,"type":"PipeWire:Interface:Node","info":{"props":{"node.name":"sink.usb.monitor","object.serial":24,"media.class":"Audio/Source"}}},
+        {"id":11,"type":"PipeWire:Interface:Node","info":{"state":"running","props":{"node.name":"mic.builtin","object.serial":21,"media.class":"Audio/Source"}}},
+        {"id":12,"type":"PipeWire:Interface:Node","info":{"state":"running","props":{"node.name":"mic.usb","object.serial":"22","media.class":"Audio/Source","node.description":"USB microphone"}}},
+        {"id":13,"type":"PipeWire:Interface:Node","info":{"state":"running","props":{"node.name":"sink.usb","object.serial":23,"media.class":"Audio/Sink"}}},
+        {"id":14,"type":"PipeWire:Interface:Node","info":{"state":"running","props":{"node.name":"sink.usb.monitor","object.serial":24,"media.class":"Audio/Source"}}},
         {"id":15,"type":"PipeWire:Interface:Node","info":{"props":{"node.name":"app.rec","object.serial":25,"media.class":"Stream/Input/Audio"}}}
     ]"#;
 
@@ -1525,7 +1617,7 @@ mod tests {
         let a_route = graph.route(&a).unwrap();
         let b = Endpoint {
             device: Device { id: "sink.other".into(), name: a.device.name.clone() },
-            serial: 29, node: 19, direction: Direction::Output,
+            serial: 29, node: 19, direction: Direction::Output, layout: ChannelLayout::default(),
         };
         graph.endpoints.push(b.clone());
         graph.clients.push((31, 9001));
@@ -1578,6 +1670,191 @@ mod tests {
         }
     }
 
+    // Only synthetic CLI-shaped JSON and in-memory byte slices are used here.
+    // No server, pw-cat, worker thread, device or microphone is opened.
+    fn rebind_fixture(direction: Direction, endpoint: u64, default: &str) -> Vec<Value> {
+        use serde_json::json;
+        let mut entries: Vec<Value> = serde_json::from_slice(GRAPH).unwrap();
+        let (key, class, from, to) = match direction {
+            Direction::Input => ("default.audio.source", "Stream/Input/Audio", endpoint, 32),
+            Direction::Output => ("default.audio.sink", "Stream/Output/Audio", 32, endpoint),
+        };
+        for item in entries[1]["metadata"].as_array_mut().unwrap() {
+            if item["key"].as_str() == Some(key) { item["value"] = json!({"name":default}); }
+        }
+        entries.extend([
+            json!({"id":19,"type":"PipeWire:Interface:Node","info":{"state":"running","props":{
+                "media.class":"Audio/Sink","node.name":"sink.bt","node.description":"Headset","object.serial":29}}}),
+            json!({"id":31,"type":"PipeWire:Interface:Client","info":{"props":{"pipewire.sec.pid":9001}}}),
+            json!({"id":32,"type":"PipeWire:Interface:Node","info":{"state":"running","props":{
+                "media.class":class,"client.id":31,"object.serial":700}}}),
+            json!({"id":33,"type":"PipeWire:Interface:Link","info":{"output-node-id":from,"input-node-id":to,
+                "state":"active","output-port-id":51,"input-port-id":52,"props":{"object.serial":900}}}),
+        ]);
+        entries.iter_mut().find(|e| number(&e["id"]) == Some(13)).unwrap()["info"]["props"]["node.description"] =
+            Value::from("Headset");
+        entries
+    }
+
+    fn rebind_graph(entries: &[Value]) -> Graph {
+        Graph::parse(&serde_json::to_vec(entries).unwrap()).unwrap()
+    }
+
+    fn rebind_pipe(graph: &Graph, direction: Direction, selected: Option<&str>) -> Running {
+        let chosen = graph.pick(direction, selected).unwrap().clone();
+        let route = graph.route(&chosen).unwrap();
+        let signal = Arc::new(Signal::default());
+        let stream = graph.stream_linked(&chosen, 9001).unwrap().unwrap();
+        assert!(signal.check_wiring(graph, direction, stream.0, chosen.node).unwrap());
+        assert!(signal.verify());
+        Running { route, chosen, follows_default: selected.is_none(), link: Some(ActiveLink { pid: 9001, stream }),
+            signal, supervisor: None }
+    }
+
+    #[test]
+    fn w52_device_rebind_default_wired_bt_return_never_replays_old_stereo_suffix() {
+        use serde_json::json;
+        struct MoveDuringWrite<'a> { old: &'a Running, changed: &'a Graph, bytes: Vec<u8> }
+        impl Write for MoveDuringWrite<'_> {
+            fn write(&mut self, pcm: &[u8]) -> io::Result<usize> {
+                assert!(self.bytes.is_empty());
+                self.bytes.push(pcm[0]);
+                assert!(self.old.check_live_graph(self.changed, self.old.link.unwrap()).is_err());
+                Ok(1) // only this already-admitted byte may have reached the old pipe
+            }
+            fn flush(&mut self) -> io::Result<()> { panic!("retired route flushed") }
+        }
+        let wired = rebind_graph(&rebind_fixture(Direction::Output, 13, "sink.usb"));
+        let bt = rebind_graph(&rebind_fixture(Direction::Output, 19, "sink.bt"));
+        assert_eq!(wired.pick(Direction::Output, Some("sink.usb")).unwrap().device.name,
+            bt.pick(Direction::Output, Some("sink.bt")).unwrap().device.name);
+        let old = rebind_pipe(&wired, Direction::Output, None);
+        let mut sink = MoveDuringWrite { old: &old, changed: &bt, bytes: vec![] };
+        let mut pull: Pull = Box::new(|pcm| pcm.fill(0.75));
+        let mut bytes = [0; PLAYBACK_BYTES]; let mut frame = [0.0; FRAME];
+        assert!(!playback_one_frame(&mut sink, &mut pull, &old.signal, &mut bytes, &mut frame, || false).unwrap());
+        assert_eq!(sink.bytes.len(), 1);
+        assert!(old.failure().is_some() && old.route().is_none() && !old.signal.verify());
+
+        // A still-explicit USB selection does not follow a metadata change if
+        // its actual client links remain on USB; it cannot follow a link to BT.
+        let pinned = rebind_pipe(&wired, Direction::Output, Some("sink.usb"));
+        let metadata_only = rebind_graph(&rebind_fixture(Direction::Output, 13, "sink.bt"));
+        pinned.check_live_graph(&metadata_only, pinned.link.unwrap()).unwrap();
+        assert!(pinned.check_live_graph(&bt, pinned.link.unwrap()).is_err());
+
+        let mut removed = rebind_fixture(Direction::Output, 19, "sink.bt");
+        removed.retain(|e| number(&e["id"]) != Some(13));
+        assert!(rebind_graph(&removed).pick(Direction::Output, Some("sink.usb")).is_err());
+        let fresh_bt = rebind_pipe(&bt, Direction::Output, Some("sink.bt"));
+        let again_wired = rebind_pipe(&wired, Direction::Output, Some("sink.usb"));
+        assert_ne!(old.route.serial, fresh_bt.route.serial);
+        let mut silent: Pull = Box::new(|_| {});
+        let mut played = Vec::new();
+        assert!(playback_one_frame(&mut played, &mut silent, &again_wired.signal, &mut bytes, &mut frame, || false).unwrap());
+        assert_eq!(played, vec![0; PLAYBACK_BYTES]);
+        assert!(!old.signal.verify());
+
+        let mut same = rebind_fixture(Direction::Output, 13, "sink.usb");
+        same.push(json!({"id":55,"type":"PipeWire:Interface:Node","info":{"props":{
+            "media.class":"Audio/Sink","node.name":"sink.usb","object.serial":0}}}));
+        let ambiguous = rebind_graph(&same);
+        assert!(ambiguous.pick(Direction::Output, None).is_err());
+        assert!(ambiguous.pick(Direction::Output, Some("sink.usb")).is_err());
+        assert!(ambiguous.pick(Direction::Output, Some("sink.bt")).is_ok());
+    }
+
+    #[test]
+    fn w52_device_rebind_capture_port_or_map_loss_cuts_odd_old_read_before_delivery() {
+        use serde_json::json;
+        struct MoveDuringRead<'a> { old: &'a Running, changed: &'a Graph, calls: usize }
+        impl Read for MoveDuringRead<'_> {
+            fn read(&mut self, pcm: &mut [u8]) -> io::Result<usize> {
+                self.calls += 1;
+                if self.calls == 1 { pcm[0] = 0x11; return Ok(1); }
+                assert_eq!(self.calls, 2);
+                assert!(self.old.check_live_graph(self.changed, self.old.link.unwrap()).is_err());
+                pcm.fill(0x22);
+                Ok(pcm.len())
+            }
+        }
+        let mut base = rebind_fixture(Direction::Input, 12, "mic.usb");
+        let mic = base.iter().position(|e| number(&e["id"]) == Some(12)).unwrap();
+        let wire = base.len() - 1;
+        base[mic]["info"]["props"]["audio.position"] = json!("[ FL, FR ]");
+        base[mic]["info"]["params"]["Format"] = json!([{"mediaType":"audio","mediaSubtype":"raw","position":["FL","FR"]}]);
+        let initial = rebind_graph(&base);
+        for scenario in 0..7 {
+            let old = rebind_pipe(&initial, Direction::Input, Some("mic.usb"));
+            let mut altered = base.clone();
+            altered[mic]["info"]["props"]["audio.position"] = json!(["FL","FR"]);
+            old.check_live_graph(&rebind_graph(&altered), old.link.unwrap()).unwrap();
+            match scenario {
+                0 => altered[wire]["info"]["input-port-id"] = json!(53),
+                1 => altered[mic]["info"]["props"]["audio.position"] = Value::Null,
+                2 => altered[mic]["info"]["props"]["audio.position"] = json!(["FR","FL"]),
+                3 => altered[mic]["info"]["props"]["object.serial"] = json!(222),
+                4 => altered[mic]["info"]["state"] = json!("suspended"),
+                5 => altered[mic]["info"]["params"]["Format"][0]["position"] = json!(["FR","FL"]),
+                _ => altered[mic]["info"]["params"]["Format"] = json!([]),
+            }
+            let changed = rebind_graph(&altered);
+            let mut reader = MoveDuringRead { old: &old, changed: &changed, calls: 0 };
+            let mut denied: OnFrame = Box::new(|_| panic!("old microphone PCM delivered"));
+            let mut bytes = [0; FRAME_BYTES]; let mut frame = [0.0; FRAME];
+            assert!(!capture_one_frame(&mut reader, &mut denied, &old.signal, &mut bytes, &mut frame, || false).unwrap());
+            assert_eq!(reader.calls, 2);
+            assert!(old.route().is_none() && !old.signal.verify());
+            if scenario == 3 {
+                // Returning node.name with a new serial is not the old pin.
+                assert_ne!(old.route, changed.route(changed.pick(Direction::Input, Some("mic.usb")).unwrap()).unwrap());
+            }
+            let fresh = rebind_pipe(&initial, Direction::Input, Some("mic.usb"));
+            let frames = Arc::new(AtomicU64::new(0)); let count = frames.clone();
+            let mut authorized: OnFrame = Box::new(move |pcm| {
+                assert!(pcm.iter().all(|v| *v == f32::from(0x4242_i16) / 32768.0));
+                count.fetch_add(1, Ordering::Relaxed);
+            });
+            assert!(capture_one_frame(&mut Cursor::new([0x42; FRAME_BYTES]), &mut authorized, &fresh.signal,
+                &mut bytes, &mut frame, || false).unwrap());
+            assert_eq!(frames.load(Ordering::Relaxed), 1);
+            assert!(!old.signal.verify());
+        }
+    }
+
+    #[test]
+    fn w52_device_rebind_mapless_route_waits_for_identifiable_active_wiring() {
+        use serde_json::json;
+        for (direction, node, id) in [(Direction::Input,12,"mic.usb"),(Direction::Output,13,"sink.usb")] {
+            let mut entries = rebind_fixture(direction, node, id);
+            let wire = entries.len()-1;
+            entries[wire]["info"]["output-port-id"] = Value::Null;
+            entries[wire]["info"]["input-port-id"] = Value::Null;
+            entries[wire]["info"]["props"]["object.serial"] = Value::Null;
+            let state = Signal::default();
+            let incomplete = rebind_graph(&entries);
+            assert_eq!(incomplete.stream_linked(incomplete.pick(direction, Some(id)).unwrap(),9001).unwrap(),Some((32,700)));
+            assert!(!state.check_wiring(&incomplete,direction,32,node).unwrap());
+            assert!(!state.live());
+            entries[wire]["info"]["props"]["object.serial"] = json!(901);
+            let device = entries.iter().position(|e| number(&e["id"]) == Some(node)).unwrap();
+            let mut unproved = entries.clone();
+            unproved[device]["info"]["state"] = json!("suspended");
+            let suspended = rebind_graph(&unproved);
+            assert_eq!(suspended.stream_linked(suspended.pick(direction, Some(id)).unwrap(),9001).unwrap(),None);
+            unproved[device]["info"]["state"] = json!("running");
+            unproved[device]["info"]["params"]["Format"] = json!([
+                {"mediaType":"audio","mediaSubtype":"raw","position":["FL","FR"]},
+                {"mediaType":"audio","mediaSubtype":"raw","position":["MONO"]}]);
+            assert!(!state.check_wiring(&rebind_graph(&unproved),direction,32,node).unwrap());
+            let proved = rebind_graph(&entries);
+            assert!(state.check_wiring(&proved,direction,32,node).unwrap());
+            assert!(state.verify());
+            assert!(state.check_wiring(&incomplete,direction,32,node).is_err());
+            assert!(!state.verify());
+        }
+    }
+
     #[test]
     fn w52_playout_stereo_small_oversleeps_do_not_accumulate_or_burst_after_a_stall() {
         let start = Instant::now();
@@ -1617,14 +1894,14 @@ mod tests {
             graph(vec![left.clone(), make_link(102, 202, 999)]), // same ports, replacement wire
         ] {
             let old = Signal::default();
-            old.check_output_wiring(&initial, 32, 13).unwrap();
+            assert!(old.check_wiring(&initial, Direction::Output, 32, 13).unwrap());
             assert!(old.verify());
-            old.check_output_wiring(&graph(vec![right.clone(), left.clone()]), 32, 13).unwrap();
+            assert!(old.check_wiring(&graph(vec![right.clone(), left.clone()]), Direction::Output, 32, 13).unwrap());
             assert!(old.live());
-            assert!(old.check_output_wiring(&changed, 32, 13).is_err());
+            assert!(old.check_wiring(&changed, Direction::Output, 32, 13).is_err());
             assert!(old.stopping() && old.admit_callback().is_none());
             let replacement = Signal::default();
-            replacement.check_output_wiring(&changed, 32, 13).unwrap();
+            assert!(replacement.check_wiring(&changed, Direction::Output, 32, 13).unwrap());
             assert!(replacement.verify());
             old.discard_playback_pcm();
             assert!(replacement.live());
