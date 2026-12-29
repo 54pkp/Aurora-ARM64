@@ -121,33 +121,52 @@ pub(crate) fn gpu_notch_target(legal_mhz: &[u16], index: usize) -> Option<u16> {
     (gpu_exact_notch(legal_mhz, value) == Some(index)).then_some(value)
 }
 
+/// Reuse the installed Steam locale; clean installs without that bundle keep
+/// the existing application translation. No embedded Steam dictionary.
+pub(crate) fn battery_full_label() -> String {
+    i18n::steam_loc_or("#QuickAccess_Tab_Perf_BatteryFull", t!("Fully charged"))
+}
+
 /// Values already resolved by the host telemetry panel. No sampling here.
 pub(crate) struct BatteryHero {
     pub percent: Option<u8>,
     pub full: bool,
     pub charging: bool,
     pub fault: bool,
+    pub low: bool,
+    pub ac: Option<bool>,
 }
 
 impl BatteryHero {
+    pub(crate) fn is_low(&self) -> bool {
+        self.low || self.percent.is_some_and(|p| p <= 15)
+    }
+
+    pub(crate) fn shows_full(&self) -> bool {
+        self.full && !self.fault && !self.is_low() && self.percent.is_none_or(|p| p >= 95)
+    }
+
     fn visual(&self) -> (String, Option<f32>, Color32, bool) {
         let percent = self.percent.map(|p| p.min(100));
-        let low = percent.is_some_and(|p| p <= 15);
-        let full = self.full && !self.fault && percent.is_none_or(|p| p >= 95);
+        let low = self.is_low();
+        let full = self.shows_full();
         let primary = if self.fault {
             t!("Battery fault").to_owned()
         } else if full {
-            t!("Fully charged").to_owned()
+            battery_full_label()
         } else if let Some(p) = percent {
             format!("{p}%")
+        } else if low {
+            t!("Low battery").to_owned()
         } else if self.charging {
             t!("Charging").to_owned()
         } else {
             t!("Unavailable").to_owned()
         };
+        let powered = (full && self.ac == Some(true)) || (self.charging && self.ac != Some(false));
         let color = if self.fault || low {
             SpPalette::DESTRUCTIVE_RED
-        } else if full || self.charging {
+        } else if powered {
             QamPalette::BATTERY_GREEN
         } else {
             QamPalette::WHITE
@@ -157,7 +176,7 @@ impl BatteryHero {
         } else {
             percent.map(|p| f32::from(p) * 0.01).or(full.then_some(1.0))
         };
-        (primary, fraction, color, (full || self.charging) && !self.fault)
+        (primary, fraction, color, powered && !self.fault)
     }
 }
 
@@ -181,7 +200,7 @@ pub(crate) fn draw_battery_hero(
         paint_qam_focused_surface(&p, rect, egui::CornerRadius::ZERO, s);
     }
     let (primary, fraction, fill, charging) = model.visual();
-    let ink = if model.fault || model.percent.is_some_and(|p| p <= 15) {
+    let ink = if model.fault || model.is_low() {
         SpPalette::DESTRUCTIVE_RED
     } else {
         QamPalette::WHITE
@@ -1854,7 +1873,7 @@ mod tests {
             ctx.set_fonts(fonts);
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 draw_battery_hero(ui, rect, rect, s, focused, &BatteryHero {
-                    percent: Some(75), full: false, charging: false, fault: false,
+                    percent: Some(75), full: false, charging: false, fault: false, low: false, ac: None,
                 });
             });
             out.textures_delta.clear();
@@ -1879,20 +1898,43 @@ mod tests {
 
     #[test]
     fn w13_battery_hero_does_not_turn_unknown_or_faults_into_a_full_battery() {
-        let mut model = BatteryHero { percent: None, full: false, charging: false, fault: false };
+        let mut model = BatteryHero {
+            percent: None, full: false, charging: false, fault: false, low: false, ac: None,
+        };
         let (label, fraction, color, lightning) = model.visual();
         assert_eq!(label, t!("Unavailable"));
         assert_eq!(fraction, None);
         assert_ne!(color, SpPalette::FRIEND_IN_GAME);
         assert!(!lightning);
         model.full = true;
-        assert_eq!(model.visual().0, t!("Fully charged"));
+        assert_eq!(model.visual().0, battery_full_label());
         assert_eq!(model.visual().1, Some(1.0));
+        assert!(!model.visual().3, "full is not evidence of external power");
+        model.ac = Some(true);
+        assert!(model.visual().3);
+        model.ac = Some(false);
+        assert!(!model.visual().3, "an unplugged full pack does not show a bolt");
+        model.ac = None;
         model.percent = Some(8);
         let (label, fraction, color, _) = model.visual();
         assert_eq!(label, "8%");
         assert!((fraction.unwrap() - 0.08).abs() < 0.0001);
         assert_eq!(color, SpPalette::DESTRUCTIVE_RED);
+        model.percent = None;
+        model.low = true;
+        let (label, fraction, color, lightning) = model.visual();
+        assert_eq!(label, t!("Low battery"));
+        assert_eq!(fraction, None);
+        assert_eq!(color, SpPalette::DESTRUCTIVE_RED);
+        assert!(!lightning, "a low status cannot look full");
+        model.low = false;
+        model.full = false;
+        model.charging = true;
+        let (label, fraction, color, lightning) = model.visual();
+        assert_eq!(label, t!("Charging"));
+        assert_eq!(fraction, None, "charging status is not a percentage");
+        assert_eq!(color, QamPalette::BATTERY_GREEN);
+        assert!(lightning);
         model.fault = true;
         let (label, _, color, lightning) = model.visual();
         assert_eq!(label, t!("Battery fault"));
@@ -1909,12 +1951,12 @@ mod tests {
             let pane = Rect::from_min_size(pos2(1518.0, 141.0), vec2(width, 66.0 * scale));
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 draw_battery_hero(ui, pane, pane, scale, false, &BatteryHero {
-                    percent: Some(100), full: true, charging: false, fault: false,
+                    percent: Some(100), full: true, charging: false, fault: false, low: false, ac: Some(true),
                 });
             });
             out.textures_delta.clear();
             assert!(out.shapes.iter().any(|item| has_full_visible_text(
-                &item.shape, item.clip_rect.expand(0.01), t!("Fully charged"),
+                &item.shape, item.clip_rect.expand(0.01), &battery_full_label(),
             )));
             let shell = out.shapes.iter().find_map(|entry| match &entry.shape {
                 Shape::Rect(r) if r.stroke.color == QamPalette::WHITE => Some(r.rect),
@@ -1927,7 +1969,7 @@ mod tests {
                 if let Shape::Text(text) = &entry.shape {
                     assert!(!text.galley.text().contains("35 C"));
                     assert!(!text.galley.text().contains("4.2 W"));
-                    assert_eq!(text.galley.text(), t!("Fully charged"), "primary has no supplemental diagnostic text");
+                    assert_eq!(text.galley.text(), battery_full_label(), "primary has no supplemental diagnostic text");
                 }
             }
             assert!(out.shapes.iter().any(|entry| matches!(&entry.shape,
@@ -1959,7 +2001,7 @@ mod tests {
             let ctx = egui::Context::default();
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(pane), ..Default::default() }, |ui| {
                 draw_battery_hero(ui, pane, pane, 1.0, false, &BatteryHero {
-                    percent, full: fault, charging: false, fault,
+                    percent, full: fault, charging: false, fault, low: false, ac: None,
                 });
             });
             out.textures_delta.clear();

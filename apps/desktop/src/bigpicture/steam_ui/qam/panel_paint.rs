@@ -2095,18 +2095,52 @@ pub(crate) fn paint_battery_summary(
         }
     }
 
-    let text_x = body.right() + (6.5 * u).min(span * 0.07);
-    let width = (content_span_x.max - text_x).max(0.0);
-    if width > 0.0 {
-        let measure = sp.layout_no_wrap(state.label.to_owned(), font_regular(36.0 * u), state.ink);
-        let fit = ((width - 0.5 * u).max(0.0) / measure.size().x.max(1.0)).min(1.0);
-        let galley = if fit < 1.0 {
-            sp.layout_no_wrap(state.label.to_owned(), font_regular(36.0 * u * fit), state.ink)
-        } else {
-            measure
+    // The normal text anchor is 30 CSS from the icon origin. Keep the
+    // neighboring row, divider and hit target where the host put them.
+    let text_x = body.right() + (6.2 * u).min(span * 0.07);
+    let text_y = body.center().y + u;
+    let margin = 0.5 / sp.ctx().pixels_per_point().max(0.5);
+    let width = content_span_x.max - text_x - margin;
+    if width > 0.0 && !state.label.is_empty() {
+        let layout = |size| sp.layout_no_wrap(state.label.to_owned(), font_regular(size), state.ink);
+        let fits = |g: &egui::Galley| {
+            let y = text_y - g.size().y * 0.5;
+            let ink = g.mesh_bounds.translate(vec2(text_x, y));
+            !g.elided
+                && g.size().x <= width
+                && (!ink.is_positive()
+                    || (ink.left() >= body.right()
+                        && ink.right() <= content_span_x.max - margin
+                        && ink.top() >= row_rect.top() && ink.bottom() <= row_rect.bottom()))
         };
-        let text_y = body.center().y + u;
-        sp.galley(pos2(text_x, text_y - galley.size().y * 0.5), galley, state.ink);
+        let size = (36.0 * u).max(1.0);
+        let normal = layout(size);
+        let galley = if fits(&normal) {
+            Some(normal)
+        } else {
+            // Pixel rounding and fallback glyphs are not linear in size.
+            // Only paint a Galley measured to fit; leave the icon unchanged.
+            let smallest = layout(1.0);
+            if fits(&smallest) {
+                let (mut lo, mut hi, mut best) = (1.0, size, smallest);
+                for _ in 0..8 {
+                    let mid = (lo + hi) * 0.5;
+                    let candidate = layout(mid);
+                    if fits(&candidate) {
+                        lo = mid;
+                        best = candidate;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                Some(best)
+            } else {
+                None
+            }
+        };
+        if let Some(galley) = galley {
+            sp.galley(pos2(text_x, text_y - galley.size().y * 0.5), galley, state.ink);
+        }
     }
     paint_row_separator(p, content_span_x, row_rect.bottom(), s);
 }
@@ -3651,6 +3685,59 @@ mod tests {
                 assert_eq!(text[0].1, pos);
             }
             previous = Some(text[0].1);
+        }
+    }
+
+    #[test]
+    fn w52_battery_summary_measures_full_galleys_at_native_scale_and_narrow_width() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        for (dpr, text_pct) in [(1.0, 100), (1.25, 125), (REFERENCE_DPR, 100), (1.5, 150)] {
+            let ctx = egui::Context::default();
+            let mut input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+            input.viewports.entry(egui::ViewportId::ROOT).or_default()
+                .native_pixels_per_point = Some(dpr);
+            let s = qam_calibrated_scale(screen, dpr, dpr, text_pct, false);
+            let mut cases = Vec::new();
+            let mut out = ctx.run_ui(input, |ui| {
+                cases.clear();
+                for (i, (label, width)) in [
+                    ("Full", 430.0), ("电量充满", 430.0), ("Chargée", 205.0),
+                    ("Reste de batterie", 155.0), ("Идёт зарядка", 155.0), ("7%", 155.0),
+                ].into_iter().enumerate() {
+                    let row = Rect::from_min_size(pos2(40.0, 15.0 + i as f32 * 130.0), vec2(width, 66.0 * s));
+                    let span = Rangef::new(row.left() + 8.0, row.right() - 8.0);
+                    let content = BatterySummary {
+                        label, level: None, fill: QamPalette::WHITE,
+                        ink: QamPalette::WHITE, lightning: false,
+                    };
+                    paint_battery_summary(ui.painter(), row, span, s, &content);
+                    cases.push((label, row, span));
+                }
+            });
+            out.textures_delta.clear();
+            assert_eq!(cases.len(), 6);
+            for (index, (label, row, span)) in cases.into_iter().enumerate() {
+                let (shape, clip) = out.shapes.iter().find_map(|item| match &item.shape {
+                    Shape::Text(text) if text.galley.text() == label => Some((text, item.clip_rect)),
+                    _ => None,
+                }).expect("complete battery label");
+                let bounds = shape.galley.mesh_bounds.translate(shape.pos.to_vec2());
+                assert!(!shape.galley.elided && clip.contains_rect(bounds), "{dpr} {label}");
+                assert!(bounds.left() >= span.min && bounds.right() <= span.max, "{dpr} {label}");
+                assert!(row.contains_rect(bounds), "{dpr} {label}");
+                if index < 2 {
+                    assert!((shape.pos.x - span.min - 30.0 * s).abs() < 0.01, "{dpr} {label}");
+                } else {
+                    assert!(shape.pos.x > span.min + (23.8 * s).min(span.span() * 0.23));
+                }
+                let font = &shape.galley.job.sections[0].format.font_id;
+                assert_eq!(font.family, FontFamily::Proportional);
+                if index < 2 {
+                    assert_eq!(font.size, 36.0 * s);
+                } else {
+                    assert!(font.size <= 36.0 * s);
+                }
+            }
         }
     }
 
