@@ -336,7 +336,13 @@ mod live {
         }
 
         pub(crate) fn preparing(&self) -> bool {
-            self.pending.borrow().action.is_some_and(Action::preparing)
+            self.pending.borrow().blocks_input()
+        }
+
+        /// True only for the positively observed clock-only wait, not for
+        /// normal sleep preparation, a disconnected monitor, or settled wake.
+        pub(crate) fn clock_settling(&self) -> bool {
+            self.pending.borrow().clock_settling()
         }
 
         pub(crate) fn has_pending(&self) -> bool {
@@ -618,6 +624,13 @@ mod live {
                                 if debouncer.observe_clock_offset(
                                     &mut last_clock_offset, clock_suspend_offset_ms(), std::time::Instant::now(),
                                 ) {
+                                    // Close the input gate now, not at the later GUI
+                                    // recovery edge. A clock-only observation has no
+                                    // prepare action to retire queued A/Back/repeats.
+                                    // Existing raw input hook and pad readers use
+                                    // this same watch stamp. No fake prepare/resume,
+                                    // extra wake notification or output operation.
+                                    tx.send_if_modified(InputStamp::begin_clock_settle);
                                     // Close a missing false edge so the next true edge is not lost.
                                     let _ = state.signal(false);
                                 }
@@ -1164,6 +1177,44 @@ mod transition_tests {
         );
         // Polling again without a new edge returns None.
         assert_eq!(tracker.observe(false, stamp), None);
+    }
+
+    #[test]
+    fn w52_clock_settle_is_input_only_until_real_debounced_resume() {
+        use super::{Duration, Instant, WAKE_DEBOUNCE, WakeDebouncer};
+        let t = Instant::now();
+        let (tx, rx) = tokio::sync::watch::channel(InputStamp::default());
+        let input = super::Input(rx);
+        let mut tracker = TransitionTracker::default();
+        let mut debounce = WakeDebouncer::default();
+        let mut offset = Some(10);
+        let before = input.stamp();
+        assert!(debounce.observe_clock_offset(&mut offset, Some(2010), t));
+        assert!(tx.send_if_modified(InputStamp::begin_clock_settle));
+        let settling = input.stamp();
+        assert!(!input.accepts(before));
+        assert!(!input.accepts(settling));
+        assert_eq!(tracker.observe(true, settling), None);
+        assert_eq!(debounce.poll_settled(t + WAKE_DEBOUNCE - Duration::from_millis(1)), None);
+        let action = debounce.poll_settled(t + WAKE_DEBOUNCE).unwrap();
+        tx.send_modify(|s| s.invalidate(action));
+        let resumed = input.stamp();
+        assert!(input.accepts(resumed));
+        assert!(!input.accepts(settling));
+        assert_eq!(tracker.observe(true, resumed), Some(Transition {
+            action: Action::Resume, overtook_prepare: false,
+        }));
+        assert_eq!(debounce.poll_settled(t + WAKE_DEBOUNCE * 2), None);
+        // A second observed jump loses its timer on a genuine monitor gap;
+        // fresh local Back remains available, never the old A/Back enqueue.
+        assert!(debounce.observe_clock_offset(&mut offset, Some(4010), t + WAKE_DEBOUNCE * 2));
+        assert!(tx.send_if_modified(InputStamp::begin_clock_settle));
+        assert!(!input.accepts(resumed));
+        let lost = debounce.on_action(Action::MonitorLost, t + WAKE_DEBOUNCE * 2).unwrap();
+        tx.send_modify(|s| s.invalidate(lost));
+        assert_eq!(tracker.observe(true, input.stamp()).unwrap().action, Action::MonitorLost);
+        assert!(input.accepts(input.stamp()));
+        assert_eq!(debounce.poll_settled(t + WAKE_DEBOUNCE * 3), None);
     }
 
     #[test]

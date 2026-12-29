@@ -11,6 +11,9 @@ pub(crate) struct InputStamp {
     generation: u64,
     sleep_seq: u64,
     resume_seq: u64,
+    // A clock-only wake has been positively detected, but recovery is
+    // deliberately not emitted until the existing debounce window settles.
+    clock_settling: bool,
     pub(super) action: Option<Action>,
 }
 
@@ -20,12 +23,35 @@ impl InputStamp {
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     pub(super) fn invalidate(&mut self, action: Action) {
         self.generation = self.generation.wrapping_add(1);
+        self.clock_settling = false;
         match action {
             Action::PrepareForSleep => self.sleep_seq = self.sleep_seq.wrapping_add(1),
             Action::Resume => self.resume_seq = self.resume_seq.wrapping_add(1),
             Action::MonitorLost | Action::Reconnected => {}
         }
         self.action = Some(action);
+    }
+
+    /// Retire input immediately on the *positive* clock-only wake observation.
+    /// This is not a prepare edge or a settled resume. Preserve an already
+    /// published prepare (including one the GUI has not consumed yet).
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    pub(super) fn begin_clock_settle(&mut self) -> bool {
+        if self.blocks_input() {
+            return false;
+        }
+        self.generation = self.generation.wrapping_add(1);
+        self.clock_settling = true;
+        self.action = None;
+        true
+    }
+
+    pub(super) fn blocks_input(self) -> bool {
+        self.clock_settling() || self.action.is_some_and(Action::preparing)
+    }
+
+    pub(super) fn clock_settling(self) -> bool {
+        self.clock_settling
     }
 
     pub(super) fn sleep_seq(self) -> u64 {
@@ -64,7 +90,7 @@ impl Input {
     ) -> Option<T> {
         let current = self.0.borrow();
         if *current != stamp
-            || stamp.action.is_some_and(Action::preparing)
+            || stamp.blocks_input()
             || self.0.has_changed().is_err()
         {
             return None;
@@ -98,6 +124,42 @@ mod tests {
         tx.send_modify(|s| s.invalidate(Action::Resume));
         assert!(!ui.accepts(after));
         assert!(ui.accepts(pad.stamp()));
+    }
+
+    #[test]
+    fn w52_clock_settling_retires_enqueue_and_allows_only_fresh_settled_generation() {
+        let (tx, rx) = watch::channel(InputStamp::default());
+        let input = Input(rx);
+        let before = input.stamp();
+        assert!(input.accepts(before));
+        assert!(tx.send_if_modified(InputStamp::begin_clock_settle));
+        let settling = input.stamp();
+        assert_ne!(before, settling);
+        assert!(settling.blocks_input());
+        assert!(settling.clock_settling());
+        assert!(settling.action.is_none());
+        assert!(!input.accepts(before));
+        assert!(!input.accepts(settling));
+        assert!(!tx.send_if_modified(InputStamp::begin_clock_settle));
+        assert_eq!(input.stamp(), settling);
+        tx.send_modify(|s| s.invalidate(Action::Resume));
+        let wake = input.stamp();
+        assert!(!wake.clock_settling());
+        assert!(input.accepts(wake));
+        assert!(!input.accepts(settling));
+        assert!(!input.accepts(before));
+        // A true prepare must not be overwritten by an input-only stamp.
+        tx.send_modify(|s| s.invalidate(Action::PrepareForSleep));
+        let prepare = input.stamp();
+        assert!(!tx.send_if_modified(InputStamp::begin_clock_settle));
+        assert_eq!(prepare, input.stamp());
+        assert_eq!(prepare.action, Some(Action::PrepareForSleep));
+        assert!(!prepare.clock_settling());
+        assert!(!input.accepts(prepare));
+        tx.send_modify(|s| s.invalidate(Action::MonitorLost));
+        assert!(input.accepts(input.stamp()));
+        assert!(!input.accepts(wake));
+        assert!(!input.accepts(prepare));
     }
 
     #[test]

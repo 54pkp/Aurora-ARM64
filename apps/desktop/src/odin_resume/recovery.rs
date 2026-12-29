@@ -551,6 +551,9 @@ enum Phase {
 struct PendingReconcile {
     snapshot: PreSleepSnapshot,
     deadline: Instant,
+    // Restoration belongs to the still-current launcher mode, not merely
+    // the pre-sleep game. Once revoked a later view cannot revive it.
+    restore_bigpicture_focus: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -1500,6 +1503,11 @@ impl Recovery {
         {
             self.pending_reconcile = None;
         }
+        if let Some(pending) = self.pending_reconcile.as_mut() {
+            if !snapshot.bigpicture_active {
+                pending.restore_bigpicture_focus = false;
+            }
+        }
         if self.phase != Phase::Sleeping && self.pending_reconcile.is_none() {
             self.last_awake = Some(snapshot);
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1568,6 +1576,14 @@ impl Recovery {
 
     /// Handle `Action::Reconnected` after a `logind` observation gap.
     pub(crate) fn on_reconnected(&mut self, now: Instant, current: CurrentState) -> WakeEffects {
+        // A monitor gap is not a confirmed sleep/wake. Unless there was a
+        // genuine prepare snapshot, only the current mode may seed work;
+        // a coalesced MonitorLost/Reconnected can bypass on_monitor_lost().
+        self.pending_reconcile = None;
+        self.pad_rebind = None;
+        if self.pre_sleep.is_none() {
+            self.last_awake = Some(current.as_snapshot());
+        }
         self.finish_wake(now, current, false)
     }
 
@@ -1575,6 +1591,14 @@ impl Recovery {
     /// always clears held input latches, and never infers a wake-up or DPMS change.
     pub(crate) fn on_monitor_lost(&mut self) {
         self.controller.clear_for_sleep_entry();
+        // An observation gap retires all bounded old focus/rebind work.
+        // Preserve the real explicit prepare snapshot (if any) for a later
+        // verified current awake snapshot, but never replay a prior wake.
+        self.pending_reconcile = None;
+        self.pad_rebind = None;
+        if self.pre_sleep.is_none() {
+            self.last_awake = None;
+        }
         if self.phase == Phase::Sleeping {
             self.sleep_downloads = SleepDownloads::default();
             self.phase = Phase::Awake;
@@ -1617,6 +1641,7 @@ impl Recovery {
                     self.pending_reconcile = Some(PendingReconcile {
                         snapshot,
                         deadline: now + GAME_RECONCILE_WINDOW,
+                        restore_bigpicture_focus: snapshot.bigpicture_active && current.bigpicture_active,
                     });
                     (
                         GameReconciliation::GameSurvived { app_id },
@@ -1625,7 +1650,8 @@ impl Recovery {
                     )
                 } else {
                     self.pending_reconcile = None;
-                    let rec = if snapshot.bigpicture_active {
+                    let restore = snapshot.bigpicture_active && current.bigpicture_active;
+                    let rec = if restore {
                         GameReconciliation::GameExitedRestoreBigPicture { app_id }
                     } else {
                         GameReconciliation::GameExitedRestoreDesktop { app_id }
@@ -1637,7 +1663,7 @@ impl Recovery {
                         } else {
                             PadRefreshAction::FullRescan
                         },
-                        snapshot.bigpicture_active,
+                        restore,
                     )
                 }
             }
@@ -1653,7 +1679,7 @@ impl Recovery {
                 (
                     GameReconciliation::BigPictureActive,
                     pad_refresh,
-                    !game_running_now && snapshot.bigpicture_active && current.launcher_hidden,
+                    !game_running_now && snapshot.bigpicture_active && current.bigpicture_active && current.launcher_hidden,
                 )
             }
             PreSleepActivity::DesktopUi => {
@@ -1722,7 +1748,7 @@ impl Recovery {
             self.pending_reconcile = None;
             return Some(DelayedGameExit {
                 app_id: pending.snapshot.activity.app_id(),
-                restore_bigpicture_focus: pending.snapshot.bigpicture_active,
+                restore_bigpicture_focus: pending.restore_bigpicture_focus,
                 pad_refresh: if demo {
                     PadRefreshAction::None
                 } else {
@@ -2144,6 +2170,55 @@ mod tests {
         r.on_prepare_for_sleep(old.as_snapshot());
         r.on_wake(t, old, false);
         assert!(r.tick_game_reconciliation(t + GAME_RECONCILE_WINDOW + Duration::from_millis(1), false, false).is_none());
+    }
+
+    #[test]
+    fn w52_monitor_gap_retires_old_game_focus_and_hotplug_rebind() {
+        let t = Instant::now();
+        let game = big_picture_state(Some(620), true);
+        let desktop = CurrentState { bigpicture_active: false, launcher_hidden: false,
+            ..big_picture_state(None, true) };
+        let mut r = Recovery::default();
+        r.on_prepare_for_sleep(game.as_snapshot());
+        r.on_wake(t, game, false);
+        assert!(r.next_reconcile_wait(t).is_some());
+        r.on_monitor_lost();
+        assert!(r.next_reconcile_wait(t).is_none());
+        assert!(r.tick_game_reconciliation(t, false, false).is_none());
+        assert!(r.tick_pad_rebind(t, false, false, || panic!("old hotplug probe")).is_none());
+        let next = r.on_reconnected(t, desktop);
+        assert_eq!(next.reconciliation, GameReconciliation::DesktopActive);
+        assert!(!next.restore_bigpicture_focus);
+        assert!(r.next_reconcile_wait(t).is_none());
+        // The GUI can observe only Reconnected when the watch overtakes loss.
+        r.on_prepare_for_sleep(game.as_snapshot());
+        r.on_wake(t, game, false);
+        let next = r.on_reconnected(t, desktop);
+        assert_eq!(next.reconciliation, GameReconciliation::DesktopActive);
+        assert!(!next.restore_bigpicture_focus);
+        assert!(r.tick_game_reconciliation(t, false, false).is_none());
+    }
+
+    #[test]
+    fn w52_wake_focus_does_not_revive_after_current_launcher_mode_changes() {
+        let t = Instant::now();
+        let game = big_picture_state(Some(620), true);
+        let desktop_game = CurrentState { bigpicture_active: false, ..game };
+        let desktop = CurrentState { bigpicture_active: false, launcher_hidden: false,
+            ..big_picture_state(None, true) };
+        let mut r = Recovery::default();
+        r.on_prepare_for_sleep(game.as_snapshot());
+        let wake = r.on_wake(t, desktop, false);
+        assert_eq!(wake.reconciliation, GameReconciliation::GameExitedRestoreDesktop { app_id: Some(620) });
+        assert!(!wake.restore_bigpicture_focus);
+        r.on_prepare_for_sleep(game.as_snapshot());
+        r.on_wake(t, game, false);
+        r.observe_awake(desktop_game.as_snapshot());
+        r.observe_awake(game.as_snapshot());
+        let outcome = r.tick_game_reconciliation(t + Duration::from_millis(50), false, false).unwrap();
+        assert_eq!(outcome.app_id, Some(620));
+        assert!(!outcome.restore_bigpicture_focus);
+        assert!(!r.tick_game_reconciliation(t + Duration::from_millis(60), false, false).is_some());
     }
 
     #[test]
