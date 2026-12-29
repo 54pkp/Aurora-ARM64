@@ -2349,6 +2349,62 @@ impl FamilyLaunchBlock {
             Self::PreferredLenderBusy => format!("{} · {}", t!("Preferred copy in use"), t!("View copies")),
         }
     }
+
+    /// The final launch gate retains a negative fact even when the shorter
+    /// display lifetime expires. Attribute a copy only from fresh, verified
+    /// same-viewer occupancy; do not change the gate or cloud continuation.
+    fn final_launch_notice(self, state: &client::State, id: AppId) -> String {
+        use client::family;
+        let viewer = family::family_guard_scope(state)
+            .filter(family::FamilyGuardScope::has_connection_identity)
+            .and_then(|_| family::viewer(state));
+        let status = family::inspect(state, id);
+        let occupancy = viewer.and_then(|_| family::copy_occupancy(state,id));
+        let title = final_launch_copy_title(self, viewer, &status, occupancy.as_ref());
+        if title == t!("All family copies in use") {
+            // Keep the verified full-pool warning unchanged.
+            return title.into();
+        }
+        // A toast has no action button. Give the actual existing navigation
+        // destination as a breadcrumb, not a non-functional "View copies".
+        format!("{title} · {} → {}", t!("Library"), t!("Game details"))
+    }
+}
+
+fn final_launch_copy_title(block: FamilyLaunchBlock, viewer: Option<SteamId>,
+    status: &client::family::AppFamilyStatus, occupancy: Option<&client::family::CopyOccupancy>,
+) -> &'static str {
+    use client::family::{CopySource,LenderConflict,Ownership};
+    let unknown=t!("Copy availability unknown");
+    let (Some(me),Some(occupancy),Some(conflict)) = (
+        viewer.filter(|&id|id!=0),occupancy,status.conflict()) else {return unknown;};
+    match (block,conflict) {
+        (FamilyLaunchBlock::AllCopiesInUse,
+            LenderConflict::AllCopiesInUse{active_players,total_copies,..})
+            if *total_copies>0 && active_players.len()==*total_copies
+                && occupancy.in_use_by_others()==*total_copies => t!("All family copies in use"),
+        (FamilyLaunchBlock::PreferredLenderBusy,
+            LenderConflict::PreferredLenderBusy{lender,active_player,free_copies,total_copies})
+            if *lender!=0 && *active_player!=0 && *active_player!=me
+                && *free_copies>0 && *free_copies<*total_copies
+                && occupancy.in_use_by_others()==total_copies-free_copies
+                && occupancy.reported_holder(*lender)==Some(*active_player)
+        => match &status.ownership {
+            // A directly owned app requires the viewer's own copy even if
+            // different catalogue preferred-source metadata is present.
+            Ownership::Owned{family_copies,..}
+                if *lender==me && family_copies==total_copies => t!("Your copy is in use"),
+            // Preferred is a real explicit borrowed selection, not simply a
+            // favourite, available alternate, or sole catalogue lender.
+            Ownership::Borrowed{lender:Some(selected),owners,preferred_selected:true}
+                if *lender!=me && selected==lender && !owners.contains(&me)
+                    && owners.contains(lender) && owners.len()==*total_copies
+                    && occupancy.matches_owners(owners)
+                    && status.source==CopySource::Preferred(*lender) => t!("Preferred copy in use"),
+            _=>unknown,
+        },
+        _=>unknown,
+    }
 }
 
 pub(crate) fn setup_state(ctx: &Ctx, id: AppId, installed: bool) -> Setup {
@@ -8870,7 +8926,7 @@ impl Library {
         // after the unrelated installation/volume gates. Spare family copies
         // cannot silently replace the selected/personal copy.
         if let Some(block) = family_launch_block(ctx.state, id) {
-            ctx.toast(block.notice());
+            ctx.toast(block.final_launch_notice(ctx.state,id));
             return;
         }
         let Some(ticket) = client::LaunchCopyTicket::issue(ctx.state.steam_id, ctx.state.launch_epoch, game, volume) else {
@@ -8930,7 +8986,7 @@ impl Library {
             return;
         }
         if let Some(block) = family_launch_block(ctx.state, id) {
-            ctx.toast(block.notice());
+            ctx.toast(block.final_launch_notice(ctx.state,id));
             return;
         }
         // ARM confirms the current route in the session. A cold synchronous
@@ -9030,7 +9086,7 @@ impl Library {
             // The notice may outlive the running-copy report. Recheck here
             // without interfering with Cancel or recording a launch receipt.
             if let Some(block) = family_launch_block(ctx.state, id) {
-                ctx.toast(block.notice());
+                ctx.toast(block.final_launch_notice(ctx.state,id));
             } else {
                 if let Some(f) = &self.flags {
                     f.lock().unwrap().drm_host_ack = true;
@@ -14448,6 +14504,81 @@ fn w24_family_launch_gate_never_substitutes_busy_preferred_or_personal_copy() {
     assert_eq!(family_launch_block(&state, 202), None);
     state.apply(&client::Event::Link(client::Link::Offline));
     assert_eq!(family_launch_block(&state, 202), None);
+}
+
+#[test]
+fn w52_final_family_copy_notice_uses_actual_required_copy_and_fresh_report() {
+    use client::family::{self,CopySource,Ownership};
+    use FamilyLaunchBlock::*;
+    let mut state=w24_family_test_state();
+    w24_family_report(&mut state,202,&[(10,7)]);
+    let block=family_launch_block(&state,202).expect("the occupied personal copy blocks");
+    assert_eq!(block,PreferredLenderBusy);
+    let status=family::inspect(&state,202);
+    assert!(matches!(&status.ownership,Ownership::Owned{preferred_lender:Some(8),..}));
+    let occupancy=family::copy_occupancy(&state,202).expect("fresh test report");
+    assert_eq!(final_launch_copy_title(block,Some(7),&status,Some(&occupancy)),t!("Your copy is in use"));
+    let own=block.final_launch_notice(&state,202);
+    assert!(own.starts_with(t!("Your copy is in use")));
+    assert!(!own.contains(t!("Preferred copy in use")));
+    assert!(!own.contains(t!("View copies")));
+    assert!(own.contains(t!("Game details")));
+    // Loss of display freshness does not lift the existing negative gate.
+    assert_eq!(final_launch_copy_title(block,Some(7),&status,None),t!("Copy availability unknown"));
+    assert_eq!(family_launch_block(&state,202),Some(block));
+    assert_eq!(final_launch_copy_title(block,None,&status,Some(&occupancy)),t!("Copy availability unknown"));
+    let mut contradictory=status.clone();
+    contradictory.ownership=Ownership::Unknown;
+    assert_eq!(final_launch_copy_title(block,Some(7),&contradictory,Some(&occupancy)),t!("Copy availability unknown"));
+
+    w24_family_report(&mut state,201,&[(10,8)]);
+    let block=family_launch_block(&state,201).expect("explicit preferred occupied");
+    assert_eq!(block,PreferredLenderBusy);
+    let status=family::inspect(&state,201);
+    let occupancy=family::copy_occupancy(&state,201).expect("fresh borrowed report");
+    let borrowed=block.final_launch_notice(&state,201);
+    assert!(borrowed.starts_with(t!("Preferred copy in use")));
+    assert!(borrowed.contains(t!("Game details")));
+    assert!(!borrowed.contains(t!("View copies")));
+    let mut unconfirmed=status.clone();
+    unconfirmed.source=CopySource::Multiple;
+    assert_eq!(final_launch_copy_title(block,Some(7),&unconfirmed,Some(&occupancy)),t!("Copy availability unknown"));
+    if let Ownership::Borrowed{preferred_selected,..}=&mut unconfirmed.ownership{*preferred_selected=false;}
+    unconfirmed.source=CopySource::Preferred(8);
+    assert_eq!(final_launch_copy_title(block,Some(7),&unconfirmed,Some(&occupancy)),t!("Copy availability unknown"));
+    w24_family_report(&mut state,201,&[(10,8),(9,9)]);
+    assert_eq!(family_launch_block(&state,201),Some(AllCopiesInUse));
+    assert_eq!(AllCopiesInUse.final_launch_notice(&state,201),AllCopiesInUse.notice());
+    w24_family_report(&mut state,201,&[(9,9)]);
+    assert_eq!(family_launch_block(&state,201),None);
+}
+
+#[cfg(all(test, not(all(target_os = "linux", target_arch = "aarch64"))))]
+#[test]
+fn w52_final_family_copy_notice_actual_launch_dispatch_is_still_inert() {
+    for (id,owner,expected) in [(202,7,t!("Your copy is in use")),
+        (201,8,t!("Preferred copy in use"))] {
+        let game=InstalledGame{app_id:id,name:"Fixture".into(),
+            install_dir:"w52-family-no-game".into(),library:"w52-family-no-library".into(),
+            size_on_disk:0,last_updated:None,last_update_bytes:None,last_played:None,
+            playtime_minutes:None,state:model::InstallState::Installed};
+        let mut state=w24_family_test_state();
+        w24_family_report(&mut state,id,&[(10,owner)]);
+        let mut lib=Library::default();
+        let local=local::LocalState{games:vec![game],..Default::default()};
+        let theme=Theme::default();
+        let mut registry=extensions::Registry::default();
+        let mut actions=Vec::new();
+        let (tx,mut commands)=tokio::sync::mpsc::unbounded_channel();
+        let client=client::Client::from_sender(tx);
+        {
+            let mut ctx=Ctx::new(&state,&local,&theme,1.0,&client,&mut registry,&mut actions);
+            lib.run_main_action(&mut ctx,id);
+        }
+        assert!(commands.try_recv().is_err(),"negative gate emits neither launch nor preference write");
+        assert!(matches!(actions.as_slice(),[extensions::Action::Toast(text)]
+            if text.starts_with(expected) && text.contains(t!("Game details")) && !text.contains(t!("View copies"))));
+    }
 }
 
 #[cfg(all(test, not(all(target_os = "linux", target_arch = "aarch64"))))]
