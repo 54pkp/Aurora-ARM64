@@ -7,7 +7,7 @@
 //! enumeration opens a graph connection and playback opens a sink. PCM never
 //! leaves the process pipes or goes to disk.
 
-use super::{Device, DeviceRoute, Devices, OnFrame, OutputRetirement, Pull, Stream, output_cancelled};
+use super::{Device, DeviceRoute, Devices, OnFrame, OutputRetirement, PcmTime, Pull, Stream, output_cancelled};
 use crate::codec::{FRAME, SAMPLE_RATE};
 use serde_json::Value;
 use std::io::{self, Read, Write};
@@ -473,9 +473,9 @@ struct Signal {
     // Complete pipe transfer may be startup silence or pre-proof input.
     // Only a frame started and completed after route proof qualifies ready.
     io_pulse: AtomicU64,
-    // Playback only: the exact proof/transfer time, not the time the graph
-    // supervisor happened to notice a pulse. No callback takes this lock.
-    playback_progress: Mutex<Option<Instant>>,
+    // The exact proof/transfer time, not the time the graph supervisor
+    // notices a pulse. Both directions can block inside the OS pipe.
+    pcm_progress: Mutex<Option<PcmTime>>,
     pulse: AtomicU64,
     verified: AtomicBool,
     failure: Mutex<Option<String>>,
@@ -526,24 +526,29 @@ impl Signal {
         }
     }
 
-    fn arm_playback_watch(&self, at: Instant) {
-        *self.playback_progress.lock().unwrap_or_else(|e| e.into_inner()) = Some(at);
+    fn arm_pcm_watch(&self, at: PcmTime) {
+        *self.pcm_progress.lock().unwrap_or_else(|e| e.into_inner()) = Some(at);
     }
 
-    fn note_playback_transfer(&self, at: Instant) {
-        let mut progress = self.playback_progress.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(last) = progress.as_mut() {
-            *last = (*last).max(at);
+    fn note_pcm_transfer(&self, at: PcmTime) {
+        let mut progress = self.pcm_progress.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(last) = progress.as_mut() && at.monotonic >= last.monotonic {
+            *last = at;
         }
     }
 
-    fn fail_overdue_playback(&self, now: Instant) {
+    fn pcm_overdue(&self, now: PcmTime) -> bool {
+        self.pcm_progress.lock().unwrap_or_else(|e| e.into_inner())
+            .is_some_and(|last| now.exceeds(last, PCM_CONTINUITY_LIMIT))
+    }
+
+    fn fail_overdue_pcm(&self, direction: Direction, now: PcmTime) {
         if !self.live() { return; }
-        let progress = self.playback_progress.lock().unwrap_or_else(|e| e.into_inner());
-        if progress.is_some_and(|at| now.saturating_duration_since(at) >= PCM_CONTINUITY_LIMIT) {
-            // The pump may still be blocked inside Write or Pull. Seal this
-            // pipe before teardown; an admitted syscall is not retractable.
-            self.fail(frame_timeout("playback").to_string());
+        let progress = self.pcm_progress.lock().unwrap_or_else(|e| e.into_inner());
+        if progress.is_some_and(|last| now.exceeds(last, PCM_CONTINUITY_LIMIT)) {
+            // The pump may still be in a syscall or callback. Seal this pipe
+            // before teardown; already-admitted I/O cannot be retracted.
+            self.fail(frame_timeout(direction.label()).to_string());
         }
     }
 
@@ -611,9 +616,9 @@ impl PcmContinuity {
 
 // Retain the actual clock read at the last transfer boundary. A separate
 // clock read after the frame helper returns could hide a scheduler pause.
-fn pcm_expired(checked_at: &mut Instant, deadline: Instant) -> bool {
-    *checked_at = Instant::now();
-    *checked_at >= deadline
+fn pcm_expired(signal: &Signal, checked_at: &mut PcmTime, deadline: Instant) -> bool {
+    *checked_at = PcmTime::now();
+    checked_at.monotonic >= deadline || signal.pcm_overdue(*checked_at)
 }
 
 fn frame_timeout(direction: &str) -> io::Error {
@@ -688,8 +693,8 @@ fn capture_one_frame(pipe: &mut impl Read, on_frame: &mut OnFrame, signal: &Sign
 
 fn capture_continuous_frame(pipe: &mut impl Read, on_frame: &mut OnFrame, signal: &Signal,
     bytes: &mut [u8; FRAME_BYTES], frame: &mut [f32; FRAME],
-    continuity: &mut PcmContinuity, mut now: impl FnMut() -> Instant) -> io::Result<bool> {
-    let started = now();
+    continuity: &mut PcmContinuity, mut now: impl FnMut() -> PcmTime) -> io::Result<bool> {
+    let started = now().monotonic;
     let deadline = continuity.deadline(started);
     let mut pipe_checked_at = None;
     let keep = capture_one_frame_checked(pipe, on_frame, signal, bytes, frame, |checkpoint| {
@@ -697,12 +702,15 @@ fn capture_continuous_frame(pipe: &mut impl Read, on_frame: &mut OnFrame, signal
         if matches!(checkpoint, CaptureCheckpoint::Pipe) {
             pipe_checked_at = Some(checked_at);
         }
-        checked_at >= deadline
+        checked_at.monotonic >= deadline || signal.pcm_overdue(checked_at)
     })?;
     if keep {
         // Callback work is bounded by the same deadline, but is not a byte
         // transfer. A delayed callback must not lend the old pipe a fresh age.
-        continuity.frame_finished(pipe_checked_at.unwrap_or(started), pipe_checked_at.is_some());
+        continuity.frame_finished(pipe_checked_at.map_or(started, |at| at.monotonic), pipe_checked_at.is_some());
+        if let Some(at) = pipe_checked_at {
+            signal.note_pcm_transfer(at);
+        }
     }
     Ok(keep)
 }
@@ -713,7 +721,7 @@ fn capture(mut pipe: impl Read, mut on_frame: OnFrame, signal: &Signal) -> io::R
     let mut continuity = PcmContinuity::default();
     while !signal.stopping() {
         if !capture_continuous_frame(&mut pipe, &mut on_frame, signal,
-            &mut bytes, &mut frame, &mut continuity, Instant::now)? {
+            &mut bytes, &mut frame, &mut continuity, PcmTime::now)? {
             break;
         }
     }
@@ -816,18 +824,18 @@ fn playback(mut pipe: impl Write, mut pull: Pull, signal: &Signal) -> io::Result
     let mut frame = [0.0; FRAME];
     let mut continuity = PcmContinuity::default();
     while !signal.stopping() {
-        let started = Instant::now();
-        let next = started + PERIOD;
-        let deadline = continuity.deadline(started);
+        let started = PcmTime::now();
+        let next = started.monotonic + PERIOD;
+        let deadline = continuity.deadline(started.monotonic);
         let mut checked_at = started;
         let mut measured = false;
         if !playback_one_frame(&mut pipe, &mut pull, signal, &mut bytes, &mut frame,
-            || { measured = true; pcm_expired(&mut checked_at, deadline) })? {
+            || { measured = true; pcm_expired(signal, &mut checked_at, deadline) })? {
             break;
         }
-        continuity.frame_finished(checked_at, measured);
+        continuity.frame_finished(checked_at.monotonic, measured);
         if measured {
-            signal.note_playback_transfer(checked_at);
+            signal.note_pcm_transfer(checked_at);
         }
         // Do not use a pipe's free capacity to drain the mixer ahead of time.
         // Missed ticks are discarded rather than replayed in a burst.
@@ -896,6 +904,9 @@ impl Stream for Running {
     }
 
     fn failure(&self) -> Option<String> {
+        // The engine may wake before the supervisor. Reject locally queued
+        // capture and staged transport audio before either can be sent.
+        self.signal.fail_overdue_pcm(self.chosen.direction, PcmTime::now());
         self.signal.failure()
     }
 
@@ -1008,9 +1019,7 @@ fn supervise(
     let mut next_probe = started;
     let mut linked_stream = None;
     let media_stopped = || {
-        if chosen.direction == Direction::Output {
-            signal.fail_overdue_playback(Instant::now());
-        }
+        signal.fail_overdue_pcm(chosen.direction, PcmTime::now());
         signal.stopping()
     };
     let fault = loop {
@@ -1033,7 +1042,7 @@ fn supervise(
         // Probe immediately before granting the path and independently of
         // later PCM: a stale pw-cat pipe can remain writable without a route.
         if Instant::now() >= next_probe {
-            // Check the verified playback deadline even while pw-dump is
+            // Check both verified PCM deadlines even while pw-dump is
             // pending, rather than waiting for a blocked pump or a graph timeout.
             let probe = snapshot_until(&media_stopped).and_then(|graph| {
                 graph.check_route(&chosen, &route, follows_default)?;
@@ -1048,10 +1057,9 @@ fn supervise(
                     }
                     linked_stream = Some(identity);
                     last_pulse = signal.pulse.load(Ordering::Relaxed);
-                    last_io = Instant::now();
-                    if chosen.direction == Direction::Output {
-                        signal.arm_playback_watch(last_io);
-                    }
+                    let proof_at = PcmTime::now();
+                    last_io = proof_at.monotonic;
+                    signal.arm_pcm_watch(proof_at);
                     if !signal.verify() { break signal.failure(); }
                 }
                 Ok(None) => {}
@@ -2156,14 +2164,16 @@ mod tests {
         let mut bytes = [0; FRAME_BYTES];
         let mut frame = [0.0; FRAME];
         let mut continuity = PcmContinuity::default();
+        let wall = std::time::SystemTime::now();
+        let stamp = |monotonic: Instant| PcmTime { monotonic, wall: wall + monotonic.saturating_duration_since(start) };
         let mut clock = [start, start, read_at, read_at, callback_returned].into_iter();
         assert!(capture_continuous_frame(&mut pipe, &mut callback, &signal, &mut bytes,
-            &mut frame, &mut continuity, || clock.next().unwrap()).unwrap());
+            &mut frame, &mut continuity, || stamp(clock.next().unwrap())).unwrap());
         assert_eq!(deliveries.load(Ordering::Relaxed), 1);
         assert_eq!(continuity.deadline(next_iteration), next_iteration);
 
         let error = capture_continuous_frame(&mut pipe, &mut callback, &signal, &mut bytes,
-            &mut frame, &mut continuity, || next_iteration).unwrap_err();
+            &mut frame, &mut continuity, || stamp(next_iteration)).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         assert_eq!(pipe.position(), FRAME_BYTES as u64, "old pipe must not read a second frame");
         assert_eq!(deliveries.load(Ordering::Relaxed), 1);
@@ -2310,21 +2320,48 @@ mod tests {
     }
 
     #[test]
+    fn w52_voice_resume_suspend_seals_both_pipes_before_a_blocked_io_returns() {
+        let proof = PcmTime::now();
+        let resumed = PcmTime { monotonic: proof.monotonic + PERIOD, wall: proof.wall + STALL };
+        for direction in [Direction::Input, Direction::Output] {
+            let old = Signal::default();
+            old.arm_pcm_watch(proof);
+            assert!(old.verify());
+            let inflight = old.admit_media().unwrap();
+            // Model sleep on a platform where Instant does not advance.
+            old.fail_overdue_pcm(direction, resumed);
+            assert!(!old.live());
+            assert!(old.failure().unwrap().contains("continuity budget"));
+            drop(inflight);
+            assert!(old.admit_media().is_none());
+            assert!(old.admit_callback().is_none());
+            assert!(!old.verify());
+
+            let fresh = Signal::default();
+            fresh.arm_pcm_watch(resumed);
+            assert!(fresh.verify());
+            let next = PcmTime { monotonic: resumed.monotonic + PERIOD, wall: resumed.wall + PERIOD };
+            fresh.fail_overdue_pcm(direction, next);
+            assert!(fresh.live());
+        }
+    }
+
+    #[test]
     fn w52_playback_watchdog_seals_a_stalled_verified_pipe_before_io_returns() {
-        let proof = Instant::now();
+        let proof = PcmTime::now();
+        let stamp = |offset| PcmTime { monotonic: proof.monotonic + offset, wall: proof.wall + offset };
         let old = Signal::default();
         // A slow initial graph/quiet startup must not use the verified budget.
-        old.fail_overdue_playback(proof + STALL);
+        old.fail_overdue_pcm(Direction::Output, stamp(STALL));
         assert!(!old.stopping());
-        old.arm_playback_watch(proof);
+        old.arm_pcm_watch(proof);
         assert!(old.verify());
-        let transferred = proof + PERIOD;
-        old.note_playback_transfer(transferred);
+        old.note_pcm_transfer(stamp(PERIOD));
         let admitted = old.admit_media().unwrap(); // simulate one stuck syscall
-        let deadline = transferred + PCM_CONTINUITY_LIMIT;
-        old.fail_overdue_playback(deadline - Duration::from_millis(1));
+        let deadline = PERIOD + PCM_CONTINUITY_LIMIT;
+        old.fail_overdue_pcm(Direction::Output, stamp(deadline - Duration::from_millis(1)));
         assert!(old.live());
-        old.fail_overdue_playback(deadline);
+        old.fail_overdue_pcm(Direction::Output, stamp(deadline));
         assert!(!old.live());
         assert!(old.failure().unwrap().contains("continuity budget"));
         drop(admitted);
@@ -2332,11 +2369,11 @@ mod tests {
         assert!(old.admit_callback().is_none());
 
         let replacement = Signal::default();
-        replacement.arm_playback_watch(deadline);
+        replacement.arm_pcm_watch(stamp(deadline));
         assert!(replacement.verify());
-        old.note_playback_transfer(deadline);
+        old.note_pcm_transfer(stamp(deadline));
         old.retire();
-        replacement.fail_overdue_playback(deadline + PERIOD);
+        replacement.fail_overdue_pcm(Direction::Output, stamp(deadline + PERIOD));
         assert!(replacement.live());
         assert!(replacement.failure().is_none());
     }
