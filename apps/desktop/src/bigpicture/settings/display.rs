@@ -370,14 +370,6 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
     let plan = dock.active_plan().clone();
     #[cfg(target_os="linux")]
     let receipt = dock_profile::dock_receipt();
-    #[cfg(target_os="linux")]
-    let requested = receipt.requested.clone().unwrap_or_else(||plan.clone());
-    #[cfg(not(target_os="linux"))]
-    let requested = plan.clone();
-    let dock_scale_idx = dock_profile::ScalingMode::ALL
-        .iter()
-        .position(|m| *m == requested.scaling)
-        .unwrap_or(0);
     #[cfg(target_os = "linux")]
     panel_refresh::reconcile_active_game_refresh_background(f.app.state.playing);
     let saved_rate = panel_refresh::PanelRefreshStore::global().lock().ok().map(|s| s.baseline());
@@ -610,36 +602,7 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
             label: t!("Dock & External Display Profile").into(),
             value: dock_summary,
         },
-        choice(
-            "disp-dock-scaling",
-            t!("Display Scaling Mode"),
-            t!("Saved per display profile in dock-profiles.json (DSI-1 DPMS is never toggled)."),
-            dock_scaling_label(requested.scaling).to_string(),
-            dock_scale_idx == 0,
-            dock_scale_idx + 1 >= dock_profile::ScalingMode::ALL.len(),
-            menu_step(dock_profile::ScalingMode::ALL.iter().copied().map(dock_scaling_label), Some(dock_scale_idx), {
-                let id = requested.connector_id.clone();
-                let cur = requested.scaling;
-                move |bp, f, ctx, change| {
-                    if f.app.demo || display_mode_preview_pending(bp) { return; }
-                    let next = change.item(&dock_profile::ScalingMode::ALL,cur);
-                    #[cfg(target_os="linux")]
-                    if !f.app.demo && dock_profile::live_dock_session() {
-                        queue_external_edit(bp,f,ctx,dock_profile::DockEdit::Scale(id,next));
-                        return;
-                    }
-                    let _ = (&id,ctx);
-                    let dock=bp.settings.dock_machine.get_or_insert_with(dock_profile::DockStateMachine::load_from_disk);
-                    match saved_display::commit(dock,|candidate| {
-                        candidate.set_active_scaling(next);
-                        candidate.save_to_disk()
-                    }) {
-                        Ok(()) => bp.settings.dock_revision=bp.settings.dock_revision.wrapping_add(1),
-                        Err(error) => display_save_error(f.actions,t!("Could not save the dock display profile."),error),
-                    }
-                }
-            }),
-        ),
+        dock_scaling_row(&plan, f, ctx),
         Row::Button {
             key: "disp-color-reset".into(),
             icon: icons::RESTORE,
@@ -989,9 +952,11 @@ pub(super) fn exact_mode_choices(snap: &dock_profile::ModeSnapshot) -> Vec<Optio
 }
 
 pub(super) fn exact_mode_option_key(snap: &dock_profile::ModeSnapshot, target: Option<dock_profile::OutputMode>) -> String {
+    let turn = format!("{}:{}:{:?}:{:?}:{}:{:?}", snap.generation, snap.connector,
+        snap.current, snap.ticket, snap.automatic, snap.phase);
     match target {
-        None => format!("{}:{}:auto", snap.generation, snap.connector),
-        Some(m) => format!("{}:{}:{}:{}:{}", snap.generation, snap.connector, m.width, m.height, m.mhz),
+        None => format!("{turn}:auto"),
+        Some(m) => format!("{turn}:{}:{}:{}", m.width, m.height, m.mhz),
     }
 }
 
@@ -2970,12 +2935,18 @@ struct OutputObservation {
 }
 
 #[cfg(any(test, target_os = "linux"))]
+fn output_route_key(generation: u64, connector: &str, unavailable: bool, mode: Option<(u32, u32, u32)>) -> Id {
+    Id::new((generation, connector, unavailable, mode))
+}
+
+#[cfg(any(test, target_os = "linux"))]
 impl OutputCache {
     fn observe_route(&mut self, mode: &dock_profile::ModeSnapshot, now: Instant) {
         // Ignore countdown and detail text. A replacement can have exactly
         // the same connector and timing, but belongs to another generation.
-        let route = Id::new((mode.generation, &mode.connector, mode.phase == dock_profile::ModePhase::Unavailable,
-            mode.current.map(|m| (m.width, m.height, m.mhz))));
+        let route = output_route_key(mode.generation, &mode.connector,
+            mode.phase == dock_profile::ModePhase::Unavailable,
+            mode.current.map(|m| (m.width, m.height, m.mhz)));
         if self.route.is_some_and(|(prior, _)| prior == route) { return; }
         self.route = Some((route, now));
         self.at = None;
@@ -3176,16 +3147,20 @@ const IMAGE_POLICY_BUSY: &str = "w08-image-policy-busy";
 const IMAGE_MANUAL_BASELINES: &str = "w08-image-policy-manual-baselines";
 
 #[cfg(target_os = "linux")]
-type ImageManualBaselines = Vec<(display_ergonomics::live_output::Identity, dock_profile::ScalingMode)>;
+type ImageManualBaselines = Vec<(
+    display_ergonomics::live_output::Identity,
+    dock_profile::DockReceipt,
+    dock_profile::ScalingMode,
+)>;
 
 #[cfg(target_os = "linux")]
+#[derive(Clone)]
 struct ImageModeEdit {
     previous: dock_profile::ActiveOutputPlan,
     observed: display_ergonomics::live_output::Output,
     observation: OutputObservation,
     readback_after: Option<Instant>,
     receipt: dock_profile::DockReceipt,
-    next: dock_profile::ScalingMode,
 }
 
 fn image_scale_label() -> &'static str {
@@ -3222,6 +3197,12 @@ fn verified_image_scale<'a>(
     };
     let id = &cache.outputs.iter().find(|out| out.id.0 == connector)?.id;
     let output = cache.matching_output(id)?;
+    let generation = receipt.image_output_generation(output)?;
+    // A fresh timestamp alone cannot join the prior route's sample to a
+    // new receipt in the frame that observes a same-label reconnect.
+    if !cache.route.is_some_and(|(route, changed)| {
+        route == output_route_key(generation, connector, false, output.mode) && observation.began >= changed
+    }) { return None; }
     Some((observation, output, output.image_scale_for(plan)?))
 }
 
@@ -3244,35 +3225,106 @@ fn image_scale_unavailable_reason(
     t!("External display scale not confirmed")
 }
 
+fn dock_scaling_row(plan: &dock_profile::ActiveOutputPlan, f: &Frame, ctx: &egui::Context) -> Row {
+    use dock_profile::ScalingMode;
+    #[cfg(target_os = "linux")]
+    if !f.app.demo && dock_profile::live_dock_session() {
+        return managed_scaling_row(plan, ctx);
+    }
+    let _ = (f, ctx);
+    let current = plan.scaling;
+    let index = ScalingMode::ALL.iter().position(|&mode| mode == current).unwrap_or(0);
+    choice("disp-dock-scaling", t!("Display Scaling Mode"),
+        t!("Saved per display profile in dock-profiles.json (DSI-1 DPMS is never toggled)."),
+        dock_scaling_label(current).to_owned(), index == 0, index + 1 == ScalingMode::ALL.len(),
+        menu_step(ScalingMode::ALL.iter().copied().map(dock_scaling_label), Some(index), move |bp, f, _, change| {
+            if f.app.demo || display_mode_preview_pending(bp) { return; }
+            #[cfg(target_os = "linux")]
+            if dock_profile::live_dock_session() { return; } // no cached-profile fallback
+            let next = change.item(&ScalingMode::ALL, current);
+            if next == current { return; }
+            let dock = bp.settings.dock_machine.get_or_insert_with(dock_profile::DockStateMachine::load_from_disk);
+            match saved_display::commit(dock, |candidate| {
+                candidate.set_active_scaling(next);
+                candidate.save_to_disk()
+            }) {
+                Ok(()) => bp.settings.dock_revision = bp.settings.dock_revision.wrapping_add(1),
+                Err(error) => display_save_error(f.actions, t!("Could not save the dock display profile."), error),
+            }
+        }))
+}
+
+#[cfg(target_os = "linux")]
+struct ImageScaleRowState {
+    cache: Option<OutputCache>,
+    readback_after: Option<Instant>,
+    busy: bool,
+    paint: Option<(ImageModeEdit, f64)>,
+}
+
+#[cfg(target_os = "linux")]
+fn image_scale_row_state(plan: &dock_profile::ActiveOutputPlan, ctx: &egui::Context) -> ImageScaleRowState {
+    let cache = ctx.data(|d| d.get_temp::<OutputCache>(Id::unique("display-live-output-snapshot")));
+    let (panel_request, readback_after) = panel_change_snapshot();
+    let busy = panel_request.is_some()
+        || ctx.data(|d| d.get_temp::<bool>(Id::unique(IMAGE_POLICY_BUSY))) == Some(true)
+        || cache.as_ref().is_some_and(|cache| cache.pending);
+    let receipt = dock_profile::dock_receipt();
+    let paint = cache.as_ref().and_then(|cache| {
+        let (observation, observed, scale) =
+            verified_image_scale(plan, &receipt, cache, Instant::now(), current_wake_epoch(), readback_after, busy)?;
+        Some((ImageModeEdit { previous: plan.clone(), observed: observed.clone(),
+            observation, readback_after, receipt }, scale))
+    });
+    ImageScaleRowState { cache, readback_after, busy, paint }
+}
+
+#[cfg(target_os = "linux")]
+fn managed_scaling_row(plan: &dock_profile::ActiveOutputPlan, ctx: &egui::Context) -> Row {
+    let state = image_scale_row_state(plan, ctx);
+    let Some((image, _)) = state.paint.filter(|_| !state.busy) else {
+        return choice("disp-dock-scaling", t!("Display Scaling Mode"),
+            image_scale_unavailable_reason(plan, state.cache.as_ref(), Instant::now(),
+                current_wake_epoch(), state.readback_after, state.busy),
+            t!("Unknown").to_owned(), true, true, step_act(|_, _, _, _| {}));
+    };
+    let current = image.previous.scaling;
+    let choices = dock_profile::managed_scale_choices(&image.previous);
+    let index = choices.iter().position(|&mode| mode == current).unwrap_or(0);
+    let generation = image.receipt.image_output_generation(&image.observed);
+    // Stable labels are not stable option identities across a hot reconnect.
+    let scope = Id::new((generation, &image.observed.id.0, &image.observed.id.1, image.observed.mode,
+        image.observed.scale.map(f64::to_bits), format!("{:?}", image.observed.scale_filter), current));
+    let options: Vec<_> = choices.iter().copied().map(|mode|
+        (format!("dock-scale:{scope:?}:{mode:?}"), dock_scaling_label(mode).to_owned())).collect();
+    choice("disp-dock-scaling", t!("Display Scaling Mode"),
+        t!("Saved per external display for the current verified mode."),
+        dock_scaling_label(current).to_owned(), index == 0, index + 1 == choices.len(),
+        keyed_menu_step(options, Some(index), move |bp, f, ctx, change| {
+            queue_scoped_image_edit(bp, f, ctx, &image, change.item(&choices, current));
+        }))
+}
+
 #[cfg(target_os = "linux")]
 fn automatic_image_row(plan: &dock_profile::ActiveOutputPlan, f: &Frame, ctx: &egui::Context) -> Row {
     use dock_profile::ScalingMode;
-    let snapshot = ctx.data(|d| d.get_temp::<OutputCache>(Id::unique("display-live-output-snapshot")));
-    let (panel_request, readback_after) = panel_change_snapshot();
-    let now = Instant::now();
-    let wake = current_wake_epoch();
-    let busy = panel_request.is_some()
-        || ctx.data(|d| d.get_temp::<bool>(Id::unique(IMAGE_POLICY_BUSY))) == Some(true)
-        || snapshot.as_ref().is_some_and(|cache| cache.pending);
-    let receipt = dock_profile::dock_receipt();
-    let confirmed = snapshot.as_ref().and_then(|cache|
-        verified_image_scale(plan, &receipt, cache, now, wake, readback_after, busy));
-    let Some((observation, observed, scale)) = confirmed else {
+    let state = image_scale_row_state(plan, ctx);
+    let Some((image, scale)) = state.paint else {
         return unavailable_image_scale_row(image_scale_unavailable_reason(
-            plan, snapshot.as_ref(), now, wake, readback_after, busy));
+            plan, state.cache.as_ref(), Instant::now(), current_wake_epoch(), state.readback_after, state.busy));
     };
-    let observed = observed.clone();
+    let busy = state.busy;
     let automatic = plan.scaling == ScalingMode::Auto;
-    let previous = plan.clone();
     let saved = ctx.data(|d| d.get_temp::<ImageManualBaselines>(Id::unique(IMAGE_MANUAL_BASELINES)))
-        .and_then(|entries| entries.into_iter().find(|(id, _)| id == &observed.id))
-        .map(|(_, mode)| mode);
+        .and_then(|entries| entries.into_iter().find(|(id, scope, _)|
+            id == &image.observed.id && scope.same_image_scope(&image.receipt)))
+        .map(|(_, _, mode)| mode);
     let next = if automatic { saved.unwrap_or(ScalingMode::Native) } else { ScalingMode::Auto };
     let note = if busy {
         t!("Display update in progress; try again.").to_owned()
     } else {
         let mut note = t!("Sway scale: {scale}×.", scale = format!("{scale:.2}"));
-        if observed.scale_filter.is_none() {
+        if image.observed.scale_filter.is_none() {
             note.push(' ');
             note.push_str(t!("Filter readback unavailable."));
         }
@@ -3283,30 +3335,7 @@ fn automatic_image_row(plan: &dock_profile::ActiveOutputPlan, f: &Frame, ctx: &e
         note
     };
     toggle_enabled("disp-auto-image-scale", image_scale_label(), &note, automatic, !busy && !f.app.demo,
-        act(move |bp, f, ctx| {
-            if !display_inputs_admitted(f.app.demo, f.app.exiting, ctx.will_discard(),
-                    crate::bigpicture::handoff::focused(ctx))
-                || bp.in_game() || bp.page() != Page::Settings || bp.settings.section != DISPLAY
-                || !dock_profile::live_dock_session() || display_mode_preview_pending(bp)
-            {
-                return;
-            }
-            let current = dock_profile::dock_receipt();
-            let cache = ctx.data(|d| d.get_temp::<OutputCache>(Id::unique("display-live-output-snapshot")));
-            if panel_change_snapshot() != (None, readback_after)
-                || !receipt.same_image_scope(&current)
-                || cache.as_ref().and_then(|cache| verified_image_scale(
-                    &previous, &current, cache, Instant::now(), current_wake_epoch(), readback_after, false))
-                    .is_none_or(|(sample, output, _)| sample != observation || !output.same_image_as(&observed))
-            {
-                f_busy_notice(ctx);
-                return;
-            }
-            let edit = dock_profile::DockEdit::Scale(observed.id.0.clone(), next);
-            queue_external_edit_inner(bp, f, ctx, edit, Some(ImageModeEdit {
-                previous, observed, observation, readback_after, receipt, next,
-            }));
-        }))
+        act(move |bp, f, ctx| queue_scoped_image_edit(bp, f, ctx, &image, next)))
 }
 
 #[cfg(test)]
@@ -3328,7 +3357,8 @@ mod w43_image_scale_scope_tests {
             "current_mode": {"width":3840,"height":2160,"refresh":60000},
             "scale":2.0, "scale_filter":"nearest"
         }]));
-        OutputCache { at: Some(now), began: Some(now), wake_epoch: 12, outputs, ..Default::default() }
+        let route = Some((output_route_key(8, name, false, Some((3840, 2160, 60_000))), now));
+        OutputCache { route, at: Some(now), began: Some(now), wake_epoch: 12, outputs, ..Default::default() }
     }
 
     fn fixture_receipt(plan: &ActiveOutputPlan) -> DockReceipt {
@@ -3488,6 +3518,58 @@ mod w43_image_scale_scope_tests {
     }
 
     #[test]
+    fn w52_image_scale_requires_same_generation_exact_mode_and_scale() {
+        let plan = fixture_plan("DP-1", true);
+        let now = Instant::now();
+        let cache = fixture_cache(now, "DP-1");
+        let receipt = fixture_receipt(&plan);
+        let read = |cache: &OutputCache, receipt: &DockReceipt| {
+            verified_image_scale(&plan, receipt, cache, now, 12, None, false)
+                .map(|(_, _, scale)| scale)
+        };
+        assert_eq!(read(&cache, &receipt), Some(2.0));
+        let mode = OutputMode { width: 3840, height: 2160, mhz: 60_000 };
+        let mut replug = DockReceipt::for_source(&ModeSnapshot {
+            generation: 9, connector: "DP-1".into(), current: Some(mode), modes: vec![mode],
+            automatic: false, ticket: None, phase: ModePhase::Idle, remaining_ms: 0, detail: String::new(),
+        });
+        replug.requested = Some(plan.clone());
+        replug.detail = receipt.detail.clone();
+        assert_eq!(read(&cache, &replug), None, "same label and identical timings do not identify the generation");
+        let mut current = cache.clone();
+        current.route = Some((output_route_key(9, "DP-1", false, Some((3840, 2160, 60_000))), now));
+        assert_eq!(read(&current, &replug), Some(2.0));
+        for wrong_mode in [Some((3840, 2160, 59_940)), Some((1920, 1080, 60_000)), None] {
+            let mut stale = current.clone();
+            stale.outputs[0].mode = wrong_mode;
+            assert_eq!(read(&stale, &replug), None);
+        }
+        current.outputs[0].scale = Some(1.5);
+        assert_eq!(read(&current, &replug), None, "a third scale is not the confirmed policy");
+        current.outputs = fixture_cache(now, "DSI-1").outputs;
+        assert_eq!(read(&current, &replug), None, "internal return retires external data");
+    }
+
+    #[test]
+    fn w52_mode_selector_key_and_gate_retire_same_rate_changed_turn() {
+        let a = OutputMode { width: 1920, height: 1080, mhz: 60_000 };
+        let b = OutputMode { width: 3840, height: 2160, mhz: 60_000 };
+        let source = ModeSnapshot {
+            generation: 8, connector: "DP-1".into(), current: Some(a), modes: vec![a, b],
+            automatic: false, ticket: None, phase: ModePhase::Idle, remaining_ms: 0, detail: String::new(),
+        };
+        let changed_mode = ModeSnapshot { current: Some(b), ..source.clone() };
+        let changed_turn = ModeSnapshot { ticket: Some(4), ..source.clone() };
+        let replug = ModeSnapshot { generation: 9, ..source.clone() };
+        let no_mode = ModeSnapshot { current: None, ..source.clone() };
+        assert!(same_mode_selector_source(&source, &source));
+        for current in [changed_mode, changed_turn, replug, no_mode] {
+            assert!(!same_mode_selector_source(&source, &current));
+            assert_ne!(exact_mode_option_key(&source, Some(b)), exact_mode_option_key(&current, Some(b)));
+        }
+    }
+
+    #[test]
     fn w43_image_scale_requires_live_dock_receipt_and_fresh_same_wake_sample() {
         let now = Instant::now();
         let plan = fixture_plan("DP-1", true);
@@ -3518,59 +3600,67 @@ mod w43_image_scale_scope_tests {
 }
 
 #[cfg(target_os = "linux")]
-fn queue_external_edit(bp: &mut BigPicture, f: &Frame, ctx: &egui::Context, edit: dock_profile::DockEdit) {
-    queue_external_edit_inner(bp, f, ctx, edit, None);
-}
-
-#[cfg(target_os = "linux")]
-fn queue_external_edit_inner(
-    bp: &mut BigPicture, f: &Frame, ctx: &egui::Context, edit: dock_profile::DockEdit,
-    image: Option<ImageModeEdit>,
+fn queue_scoped_image_edit(
+    bp: &mut BigPicture, f: &Frame, ctx: &egui::Context,
+    image: &ImageModeEdit, next: dock_profile::ScalingMode,
 ) {
-    if matches!(&edit,dock_profile::DockEdit::Mode(_, _)) || display_mode_preview_pending(bp) {
-        f_busy_notice(ctx); return;
+    if next == image.previous.scaling
+        || !display_inputs_admitted(f.app.demo, f.app.exiting, ctx.will_discard(),
+            crate::bigpicture::handoff::focused(ctx))
+        || bp.page() != Page::Settings || bp.settings.section != DISPLAY
+        || !dock_profile::live_dock_session() || display_mode_preview_pending(bp)
+    {
+        return;
     }
-    // Keep one owner of apply/readback/rollback. A previous click must not
-    // restore its old settings over a newer edit for the same connector.
-    static APPLYING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    use std::sync::atomic::Ordering;
-    if APPLYING.compare_exchange(false,true,Ordering::AcqRel,Ordering::Acquire).is_err() {
+    let receipt = dock_profile::dock_receipt();
+    let cache = ctx.data(|d| d.get_temp::<OutputCache>(Id::unique("display-live-output-snapshot")));
+    if panel_change_snapshot() != (None, image.readback_after)
+        || !image.receipt.same_image_scope(&receipt)
+        || cache.as_ref().and_then(|cache| verified_image_scale(
+            &image.previous, &receipt, cache, Instant::now(), current_wake_epoch(), image.readback_after, false))
+            .is_none_or(|(sample, output, _)| sample != image.observation || !output.same_image_as(&image.observed))
+    {
         f_busy_notice(ctx);
         return;
     }
-    if image.is_some() {
-        ctx.data_mut(|d| d.insert_temp(Id::unique(IMAGE_POLICY_BUSY), true));
+    // One owner of apply/readback/rollback, for both the toggle and selector.
+    static APPLYING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    use std::sync::atomic::Ordering;
+    if APPLYING.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        f_busy_notice(ctx);
+        return;
     }
-    let (tx,rx)=std::sync::mpsc::channel();
-    bp.settings.dock_revision=bp.settings.dock_revision.wrapping_add(1);
-    let rev=bp.settings.dock_revision;
-    ctx.data_mut(|d|d.insert_temp(Id::unique("display-edit-awaiting-save"),rev));
-    bp.settings.dock_rx=Some(rx);
-    let ctx=ctx.clone();
+    ctx.data_mut(|d| d.insert_temp(Id::unique(IMAGE_POLICY_BUSY), true));
+    let (tx, rx) = std::sync::mpsc::channel();
+    bp.settings.dock_revision = bp.settings.dock_revision.wrapping_add(1);
+    let rev = bp.settings.dock_revision;
+    ctx.data_mut(|d| d.insert_temp(Id::unique("display-edit-awaiting-save"), rev));
+    bp.settings.dock_rx = Some(rx);
+    let ctx = ctx.clone();
+    let image = image.clone();
     f.app._rt.spawn_blocking(move || {
         use display_ergonomics::live_output::{snapshot, unique_image_output};
-        let id=match &edit {
-            dock_profile::DockEdit::Mode(id,_) | dock_profile::DockEdit::Scale(id,_) => id.clone()
-        };
         let persisted = dock_profile::DockStateMachine::load_from_disk();
         let previous = persisted.active_plan().clone();
         let outputs = snapshot();
-        if let Some(image) = image {
-            let mut notice = None;
-            let mut result = (persisted, Vec::new());
-            let old = unique_image_output(&outputs, &image.observed.id)
-                .filter(|out| out.same_image_as(&image.observed) && out.image_scale_for(&previous).is_some());
-            let before_receipt = dock_profile::dock_receipt();
-            if previous != image.previous || old.is_none()
-                || current_wake_epoch() != image.observation.wake_epoch
-                || panel_change_snapshot() != (None, image.readback_after)
-                || !image.receipt.same_image_scope(&before_receipt)
-                || !image_route_confirmed(&previous, &before_receipt) {
-                notice = Some(t!("External display changed; no image scaling setting was applied.").to_owned());
-            } else if let Some(old) = old {
-                let mut expected = previous.clone();
-                expected.scaling = image.next;
-                dock_profile::enqueue_dock_edit(edit);
+        let mut result = (persisted, Vec::new());
+        let old = unique_image_output(&outputs, &image.observed.id)
+            .filter(|out| out.same_image_as(&image.observed) && out.image_scale_for(&previous).is_some());
+        let before_receipt = dock_profile::dock_receipt();
+        let mut notice = None;
+        if let Some(old) = old.filter(|out| {
+            previous == image.previous
+                && current_wake_epoch() == image.observation.wake_epoch
+                && panel_change_snapshot() == (None, image.readback_after)
+                && image.receipt.same_image_scope(&before_receipt)
+                && before_receipt.image_output_generation(out).is_some()
+                && image_route_confirmed(&previous, &before_receipt)
+        }) {
+            let mut expected = previous.clone();
+            expected.scaling = next;
+            if let Err(error) = dock_profile::enqueue_image_scale(&image.receipt, old, next) {
+                notice = Some(error);
+            } else {
                 result = dock_profile::refresh_dock_linux();
                 let receipt = dock_profile::dock_receipt();
                 let after = snapshot();
@@ -3580,71 +3670,56 @@ fn queue_external_edit_inner(
                     && image.receipt.same_image_scope(&receipt);
                 if result.0.active_plan() == &expected && image_route_confirmed(&expected, &receipt)
                     && same_turn
-                    && seen.is_some_and(|out| out.mode == old.mode && out.image_scale_for(&expected).is_some())
+                    && seen.is_some_and(|out| receipt.image_output_generation(out).is_some()
+                        && out.image_scale_for(&expected).is_some())
                 {
-                    if image.next == dock_profile::ScalingMode::Auto {
+                    if next == dock_profile::ScalingMode::Auto {
                         ctx.data_mut(|d| {
                             let manual = d.get_temp_mut_or_default::<ImageManualBaselines>(Id::unique(IMAGE_MANUAL_BASELINES));
-                            manual.retain(|(id, _)| id != &old.id);
+                            manual.retain(|(id, _, _)| id != &old.id);
                             if manual.len() >= 8 { manual.remove(0); }
-                            manual.push((old.id.clone(), previous.scaling));
+                            manual.push((old.id.clone(), receipt, previous.scaling));
                         });
                     }
                 } else {
-                    // The dock worker remains the only writer. If the same
-                    // monitor is gone or its mode/scale drifted to a third
-                    // value, don't restore a stale preference onto it.
+                    // Do not restore onto a changed monitor, mode or scale.
                     let mut restored = false;
-                    if seen.is_some_and(|out| out.may_restore_image(old, &expected))
-                        && same_turn
-                        && receipt.requested.as_ref() == Some(&expected)
-                    {
-                        dock_profile::enqueue_dock_edit(dock_profile::DockEdit::Scale(id, previous.scaling));
+                    if let Some(applied) = seen.filter(|out| {
+                        same_turn && receipt.requested.as_ref() == Some(&expected)
+                            && receipt.image_output_generation(out).is_some()
+                            && out.may_restore_image(old, &expected)
+                    }) && dock_profile::enqueue_image_scale(&image.receipt, applied, previous.scaling).is_ok() {
                         result = dock_profile::refresh_dock_linux();
                         let rollback_outputs = snapshot();
+                        let rollback_receipt = dock_profile::dock_receipt();
                         restored = result.0.active_plan() == &previous
-                            && {
-                                let rollback_receipt = dock_profile::dock_receipt();
-                                image.receipt.same_image_scope(&rollback_receipt)
-                                    && image_route_confirmed(&previous, &rollback_receipt)
-                            }
+                            && image.receipt.same_image_scope(&rollback_receipt)
+                            && image_route_confirmed(&previous, &rollback_receipt)
                             && unique_image_output(&rollback_outputs, &old.id)
-                                .is_some_and(|out| out.same_image_as(old));
+                                .is_some_and(|out| rollback_receipt.image_output_generation(out).is_some()
+                                    && out.same_image_as(old));
                     }
                     notice = Some(format!("{} ({})", if restored {
                         t!("Image scaling failed; previous setting restored.")
                     } else {
-                        t!("Image scaling failed; previous setting could not be verified.")
+                        t!("Image scale change was not confirmed. Check the current display.")
                     }, receipt.detail));
                 }
             }
-            let _ = tx.send((rev, result.0, result.1));
-            ctx.data_mut(|d| {
-                d.remove::<bool>(Id::unique(IMAGE_POLICY_BUSY));
-                // Don't show the old snapshot as applied after the worker
-                // returns. Invalidate the sample and let the normal poll
-                // acquire a new one after publishing this receipt.
-                let cache = d.get_temp_mut_or_default::<OutputCache>(Id::unique("display-live-output-snapshot"));
-                cache.at = None;
-                if let Some(notice) = notice {
-                    d.insert_temp(Id::unique("display-route-notice"), notice);
-                }
-            });
-            APPLYING.store(false, Ordering::Release);
-            ctx.request_repaint_of(egui::ViewportId::ROOT);
-            return;
+        } else {
+            notice = Some(t!("External display changed; no image scaling setting was applied.").to_owned());
         }
-        // C10 is the sole writer/rollback owner for explicit same-generation
-        // image scale. The old rounded physical-mode fallback is forbidden.
-        dock_profile::enqueue_dock_edit(edit);
-        let result=dock_profile::refresh_dock_linux();
-        let receipt=dock_profile::dock_receipt();
-        let notice = (!image_route_confirmed(result.0.active_plan(), &receipt)).then(|| receipt.detail.clone());
-        if let Some(message)=notice {
-            ctx.data_mut(|d|d.insert_temp(Id::unique("display-route-notice"),message));
-        }
-        let _=tx.send((rev,result.0,result.1));
-        APPLYING.store(false,Ordering::Release);
+        let _ = tx.send((rev, result.0, result.1));
+        ctx.data_mut(|d| {
+            d.remove::<bool>(Id::unique(IMAGE_POLICY_BUSY));
+            // Let the normal poll obtain a fresh image observation.
+            let cache = d.get_temp_mut_or_default::<OutputCache>(Id::unique("display-live-output-snapshot"));
+            cache.at = None;
+            if let Some(notice) = notice {
+                d.insert_temp(Id::unique("display-route-notice"), notice);
+            }
+        });
+        APPLYING.store(false, Ordering::Release);
         ctx.request_repaint_of(egui::ViewportId::ROOT);
     });
 }
