@@ -2175,7 +2175,8 @@ pub(super) fn audio_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let input_mixer = SettingsMixerReadback {
         can_adjust: bp.sys_status.can_set_mic,
-        target_known: bp.sys_status.controls.mic_source_id.is_some(),
+        target_known: bp.sys_status.controls.mic_source_id.is_some()
+            && input.is_some_and(|node| bp.sys_status.controls.settings_mic_source_matches(node)),
         level_known: bp.sys_status.controls.mic_volume_pct.is_some(),
         mute_known: bp.sys_status.controls.mic_muted.is_some(),
     };
