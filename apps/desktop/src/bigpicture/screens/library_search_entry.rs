@@ -536,15 +536,15 @@ enum UnifiedCard<'a> {
 }
 
 impl UnifiedCard<'_> {
-    fn retained_grid_anchor(&self, visit: &Visit) -> Option<FocusAnchor> {
+    fn retained_grid_anchor(&self, visit: &Visit, slot: usize) -> Option<FocusAnchor> {
         match *self {
             Self::Library { id, source, .. } => Some(FocusAnchor::Row(visit.key(source, id))),
             Self::Shortcut(row) => visit.shortcut_key(row.key).map(FocusAnchor::Shortcut),
             Self::Store(item) => Some(FocusAnchor::Row(visit.key(Source::Store, item.app_id))),
             Self::GoToStore(key) => Some(FocusAnchor::StoreMore(key)),
             Self::ContinueStore(key, _) => Some(FocusAnchor::StoreContinue(key)),
-            // Friends already resolve by SteamID with same-source fallback.
-            Self::Friend(_) => None,
+            Self::Friend(friend) => visit.friend_key(friend.steam_id)
+                .map(|key| FocusAnchor::Friend { key, slot }),
         }
     }
 }
@@ -579,9 +579,14 @@ fn grid_focus_change(
 ) -> GridFocusChange {
     let Some(old) = previous.filter(|old| old.tab == tab && focused == Some(focus_id(old.anchor)))
     else { return GridFocusChange::Unchanged };
-    match anchors.into_iter().find(|&(_, anchor)| anchor == old.anchor) {
+    match anchors.into_iter().find(|&(_, anchor)| match (old.anchor, anchor) {
+        (FocusAnchor::Friend { key: old_key, .. }, FocusAnchor::Friend { key, .. }) => {
+            old_key == key
+        }
+        (old, next) => old == next,
+    }) {
         Some((slot, _)) if slot == old.slot => GridFocusChange::Unchanged,
-        Some(_) => GridFocusChange::Reveal(old.anchor),
+        Some((_, anchor)) => GridFocusChange::Reveal(anchor),
         None => GridFocusChange::Retire,
     }
 }
@@ -1428,6 +1433,7 @@ struct SearchCardPaint {
     visit: u64,
     tab: SearchTab,
     clip: Rect,
+    scale: u32,
     pad_tap: Option<std::time::Instant>,
     cards: Vec<PaintedCard>,
 }
@@ -1435,7 +1441,7 @@ struct SearchCardPaint {
 impl SearchCardPaint {
     fn continuous_with(&self, next: &Self) -> bool {
         self.frame.checked_add(1) == Some(next.frame) && self.visit == next.visit
-            && self.tab == next.tab && self.clip == next.clip
+            && self.tab == next.tab && self.clip == next.clip && self.scale == next.scale
     }
 
     fn shown(&self, anchor: impl Into<SearchActionAnchor>, rect: Rect) -> Option<PaintedCard> {
@@ -1469,6 +1475,8 @@ impl SearchCardActivation {
             // The content painter can extend under stationary chrome; the
             // actual page viewport excludes the reserved header and footer.
             clip: f.view.intersect(ui.clip_rect()).intersect(ctx.content_rect()),
+            // Equal egui points can cover different physical pixels after a scale change.
+            scale: ctx.pixels_per_point().to_bits(),
             pad_tap: bp.handoff_tap,
             cards: Vec::new(),
         };
@@ -1532,12 +1540,13 @@ impl SearchCardActivation {
         if !controller || ambiguous_click || self.repeated_confirm {
             return false;
         }
-        // The ordinary native A is a one-shot. Where the host also reports a
-        // timed hardware tap, its release cannot authorize a gesture started
-        // before this exact row was stably visible and focused.
-        let fresh = self.pad_release.is_none_or(|start|
-            prior.and_then(|p| p.focused_since).is_some_and(|visible| start >= visible));
-        if prior.is_some() && fresh {
+        // An ordinary A/Enter also belongs to the previous focused paint.
+        // A direction and confirm can arrive together; a merely visible
+        // neighbour must not inherit that press. A timed tap additionally
+        // has to have started after this focus and geometry were established.
+        if prior.and_then(|p| p.focused_since)
+            .is_some_and(|visible| self.pad_release.is_none_or(|start| start >= visible))
+        {
             return true;
         }
         self.reveal(bp, ui, rect);
@@ -1744,7 +1753,7 @@ mod card_activation_tests {
                 let hit = bp.focus.item(ui, id, rect, clip, Place::Page);
                 let current = SearchCardPaint {
                     frame: tick as u64, visit: 1, tab: SearchTab::All,
-                    clip, pad_tap: release, cards: Vec::new(),
+                    clip, scale: 1.0f32.to_bits(), pad_tap: release, cards: Vec::new(),
                 };
                 let mut gate = SearchCardActivation {
                     previous: previous.take().filter(|p| p.continuous_with(&current)),
@@ -1786,7 +1795,7 @@ mod card_activation_tests {
                 bp.focus.begin(ui,None,press);
                 let hit=bp.focus.item(ui,id,rect,clip,Place::Page);
                 let current=SearchCardPaint {frame:tick as u64,visit:1,tab:SearchTab::Friends,clip,
-                    pad_tap:None,cards:Vec::new()};
+                    scale:1.0f32.to_bits(),pad_tap:None,cards:Vec::new()};
                 let mut gate=SearchCardActivation {previous:previous.take().filter(|p|p.continuous_with(&current)),
                     current,active:true,settled:true,controller_owner:Some(id),repeated_confirm:false,
                     pad_release:None,sampled_at:now+std::time::Duration::from_millis(tick as u64)};
@@ -1819,7 +1828,7 @@ mod card_activation_tests {
                 let hit=bp.focus.item(ui,id,rect,clip,Place::Page);
                 assert_eq!(search_has_foreground(ui), foreground);
                 let current=SearchCardPaint {frame:tick as u64,visit:1,tab:SearchTab::All,clip,
-                    pad_tap:None,cards:Vec::new()};
+                    scale:1.0f32.to_bits(),pad_tap:None,cards:Vec::new()};
                 // The real pass samples foreground before registering
                 // card input; no old admitted paint survives focus loss.
                 let mut gate=SearchCardActivation {
@@ -1841,7 +1850,7 @@ mod card_activation_tests {
         let clip = Rect::from_min_max(pos2(0.0, 0.0), pos2(300.0, 200.0));
         let rect = Rect::from_min_size(pos2(40.0, 40.0), vec2(40.0, 30.0));
         let previous = SearchCardPaint {
-            frame: 10, visit: 4, tab: SearchTab::All, clip, pad_tap: None,
+            frame: 10, visit: 4, tab: SearchTab::All, clip, scale: 1.0f32.to_bits(), pad_tap: None,
             cards: vec![PaintedCard { anchor: anchor(&visit).into(), rect, focused_since: None, contact: None }],
         };
         assert!(previous.shown(anchor(&visit), rect).is_some());
@@ -1884,7 +1893,8 @@ mod card_activation_tests {
                 bp.focus.begin(ui, None, confirm);
                 let hit = bp.focus.item(ui, id, rect, clip, Place::Page);
                 let current = SearchCardPaint {
-                    frame: frame as u64, visit: 1, tab: SearchTab::All, clip, pad_tap: None, cards: Vec::new(),
+                    frame: frame as u64, visit: 1, tab: SearchTab::All, clip,
+                    scale: 1.0f32.to_bits(), pad_tap: None, cards: Vec::new(),
                 };
                 let mut gate = SearchCardActivation {
                     previous: previous.take().filter(|old| old.continuous_with(&current)),
@@ -1917,12 +1927,18 @@ mod card_activation_tests {
         // A result keeps its identity, but its rectangle moves between down
         // and release. The pointer is within both rectangles, so egui still
         // delivers a click to this ID. A new, stable click should work.
-        for (tick, (current_rect, events, clicks, opens)) in [
-            (rect, vec![Event::PointerMoved(ptr)], false, false),
-            (rect, vec![button(true)], false, false),
-            (shifted, vec![button(false)], true, false),
-            (shifted, vec![button(true)], false, false),
-            (shifted, vec![button(false)], true, true),
+        // Then hold across 100% -> 150% with the same logical rectangle:
+        // even its otherwise identical contact/rect is a retired gesture.
+        for (tick, (current_rect, scale, events, clicks, opens)) in [
+            (rect, 1.0f32, vec![Event::PointerMoved(ptr)], false, false),
+            (rect, 1.0, vec![button(true)], false, false),
+            (shifted, 1.0, vec![button(false)], true, false),
+            (shifted, 1.0, vec![button(true)], false, false),
+            (shifted, 1.0, vec![button(false)], true, true),
+            (shifted, 1.0, vec![button(true)], false, false),
+            (shifted, 1.5, vec![button(false)], true, false),
+            (shifted, 1.5, vec![button(true)], false, false),
+            (shifted, 1.5, vec![button(false)], true, true),
         ].into_iter().enumerate() {
             ctx.run_ui(egui::RawInput { screen_rect: Some(clip), events, ..Default::default() }, |ui| {
                 bp.focus.begin(ui, None, false);
@@ -1930,7 +1946,7 @@ mod card_activation_tests {
                 bp.focus.by_pointer = false;
                 let current = SearchCardPaint {
                     frame: tick as u64, visit: 1, tab: SearchTab::All,
-                    clip, pad_tap: None, cards: Vec::new(),
+                    clip, scale: scale.to_bits(), pad_tap: None, cards: Vec::new(),
                 };
                 let mut gate = SearchCardActivation {
                     previous: previous.take().filter(|old| old.continuous_with(&current)),
@@ -1950,6 +1966,78 @@ mod card_activation_tests {
                 previous = Some(gate.current);
             }).textures_delta.clear();
         }
+    }
+
+    #[test]
+    fn w52_old_confirm_does_not_follow_tentative_focus_to_visible_neighbour() {
+        let visit = visit();
+        let previous_row = FocusAnchor::Row(visit.key(Source::Store, 41));
+        let current_row = FocusAnchor::Row(visit.key(Source::Library, 42));
+        let id = focus_id(current_row);
+        let mut bp = BigPicture::default();
+        let ctx = egui::Context::default();
+        let clip = Rect::from_min_size(pos2(0.0, 0.0), vec2(300.0, 200.0));
+        let rect = Rect::from_min_size(pos2(140.0, 40.0), vec2(100.0, 60.0));
+        let old_rect = rect.translate(vec2(-110.0, 0.0));
+        let now = std::time::Instant::now();
+        let mut previous: Option<SearchCardPaint> = None;
+
+        for (frame, (selected, confirm, accepts)) in [
+            (focus_id(previous_row), false, false),
+            // Focus has moved, but the exact unchanged neighbour was only visible
+            // on the last paint. The one-shot A must not open it yet.
+            (id, true, false),
+            (id, false, false),
+            (id, true, true),
+        ].into_iter().enumerate() {
+            let mut output = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(clip), ..Default::default()
+            }, |ui| {
+                bp.focus.current = Some(selected);
+                bp.focus.begin(ui, None, confirm);
+                let current = SearchCardPaint {
+                    frame: frame as u64, visit: 1, tab: SearchTab::All, clip,
+                    scale: 1.0f32.to_bits(), pad_tap: None, cards: Vec::new(),
+                };
+                let mut gate = SearchCardActivation {
+                    previous: previous.take().filter(|p| p.continuous_with(&current)),
+                    current, active: true, settled: true, controller_owner: Some(selected),
+                    repeated_confirm: false, pad_release: None,
+                    sampled_at: now + std::time::Duration::from_millis(frame as u64),
+                };
+                if frame == 0 {
+                    let hit = bp.focus.item(ui, focus_id(previous_row), old_rect, clip, Place::Page);
+                    assert!(!gate.accept(&mut bp, ui, previous_row, old_rect, &hit));
+                }
+                let hit = bp.focus.item(ui, id, rect, clip, Place::Page);
+                assert_eq!(gate.accept(&mut bp, ui, current_row, rect, &hit), accepts, "frame {frame}");
+                assert_eq!(bp.focus.current, Some(selected));
+                assert!(!bp.focus.take_press());
+                previous = Some(gate.current);
+            });
+            output.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn w52_rekeyed_friend_follows_exact_steam_id_or_retires_to_tab() {
+        let visit = visit();
+        let key = visit.friend_key(0x1_0000_0042).unwrap();
+        let neighbour = visit.friend_key(0x2_0000_0042).unwrap();
+        let old = FocusAnchor::Friend { key, slot: 4 };
+        let moved = FocusAnchor::Friend { key, slot: 9 };
+        let occupying_old_slot = FocusAnchor::Friend { key: neighbour, slot: 4 };
+        let stamp = Some(GridFocusStamp { tab: SearchTab::Friends, anchor: old, slot: 4 });
+        let focused = Some(focus_id(old));
+
+        assert_eq!(grid_focus_change(stamp, SearchTab::Friends, focused,
+            [(4, occupying_old_slot), (9, moved)]), GridFocusChange::Reveal(moved));
+        assert_eq!(grid_focus_change(stamp, SearchTab::Friends, focused,
+            [(4, occupying_old_slot)]), GridFocusChange::Retire);
+        assert_eq!(grid_focus_change(stamp, SearchTab::Friends,
+            Some(tab_focus_id(SearchTab::Friends)), [(9, moved)]), GridFocusChange::Unchanged);
+        assert_eq!(grid_focus_change(stamp, SearchTab::All, focused,
+            [(9, moved)]), GridFocusChange::Unchanged);
     }
 
     #[test]
@@ -1986,7 +2074,8 @@ mod card_activation_tests {
                 bp.focus.begin(ui,None,false);
                 bp.focus.current=Some(prior);
                 bp.focus.by_pointer=false;
-                let current=SearchCardPaint{frame:tick as u64,visit:1,tab:SearchTab::All,clip,pad_tap:None,cards:Vec::new()};
+                let current=SearchCardPaint{frame:tick as u64,visit:1,tab:SearchTab::All,
+                    clip,scale:1.0f32.to_bits(),pad_tap:None,cards:Vec::new()};
                 let mut gate=SearchCardActivation{previous:previous.take().filter(|old|old.continuous_with(&current)),
                     current,active:true,settled:true,controller_owner:Some(prior),repeated_confirm:false,pad_release:None,sampled_at:now};
                 let (hit,accepted)=gate.focus_hit(&mut bp,ui,SearchActionAnchor::StoreContinue(key,ticket),rect,|bp|
@@ -2192,13 +2281,24 @@ impl Entry {
             &mut ext.submitted_scope, SearchImeScope { edit_epoch: prepared_edit_epoch, ..ime_scope },
             editor_fenced, bp.query.trim(), &mut bp.submitted,
         );
-        let focused_grid = ext.grid_focus.filter(|stamp| {
-            ui.is_enabled()
-                && !bp.search_osk_open
-                && !editor_fenced
-                && stamp.tab == ext.tab
-                && bp.focus.current == Some(focus_id(stamp.anchor))
-        });
+        let focused_grid = ext.grid_focus
+            .filter(|stamp| bp.focus.current == Some(focus_id(stamp.anchor)))
+            .or_else(|| {
+                // Ordinary Friend reorder uses Visit's same-source resolver,
+                // not the app grid stamp. A Store-only authority change
+                // still needs its exact selected SteamID as a reveal hint.
+                let anchor @ FocusAnchor::Friend { slot, .. } = visit.focus_anchor()? else {
+                    return None;
+                };
+                Some(GridFocusStamp { tab: ext.tab, anchor, slot })
+            })
+            .filter(|stamp| {
+                ui.is_enabled()
+                    && !bp.search_osk_open
+                    && !editor_fenced
+                    && stamp.tab == ext.tab
+                    && bp.focus.current == Some(focus_id(stamp.anchor))
+            });
         // An independently selected header belongs to the unchanged Search
         // visit, not to the Store response whose authority just changed.
         let retain_header = owns_editor && !editor_fenced && bp.focus.current == Some(top_search_id())
@@ -2221,8 +2321,8 @@ impl Entry {
             ext.clear_counts();
             *bp.scroller("global-library-hits") = Default::default();
             *bp.scroller("global-store-hits") = Default::default();
-            // Preserve the scroller only for a still-selected local result.
-            // The current grid resolves its new key before registering input;
+            // Preserve the scroller only for a still-selected non-Store
+            // result. The current grid resolves its new key before input;
             // a disappeared row retires to the selected pill, never its slot.
             ext.grid_focus = focused_grid.zip(retained_local).map(|(prior, anchor)| {
                 GridFocusStamp { anchor, ..prior }
@@ -2717,10 +2817,10 @@ impl Entry {
             }
 
             let unchanged_slot = self.ext.grid_focus.is_some_and(|old|
-                cards.get(old.slot).and_then(|card| card.retained_grid_anchor(&self.visit)) == Some(old.anchor));
+                cards.get(old.slot).and_then(|card| card.retained_grid_anchor(&self.visit, old.slot)) == Some(old.anchor));
             if browse && !unchanged_slot {
                 let anchors = cards.iter().enumerate()
-                    .filter_map(|(slot, card)| card.retained_grid_anchor(&self.visit).map(|anchor| (slot, anchor)));
+                    .filter_map(|(slot, card)| card.retained_grid_anchor(&self.visit, slot).map(|anchor| (slot, anchor)));
                 let preferred = match grid_focus_change(self.ext.grid_focus, self.ext.tab, bp.focus.current, anchors) {
                     GridFocusChange::Unchanged => None,
                     GridFocusChange::Reveal(anchor) => Some(focus_id(anchor)),
