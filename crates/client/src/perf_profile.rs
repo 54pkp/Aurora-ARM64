@@ -252,6 +252,15 @@ pub enum ScalingFilter {
 impl ScalingFilter {
     pub const ALL: [Self; 4] = [Self::Linear, Self::Nearest, Self::Integer, Self::Fsr];
 
+    /// Values of the optional native scene sampler, never a launch receipt.
+    /// Integer is a geometry/Wine extension. FSR needs a real shader pass.
+    pub const fn native_scene_sampler(self) -> Option<u32> {
+        match self {
+            Self::Linear => Some(1), Self::Nearest => Some(2),
+            Self::Integer | Self::Fsr => None,
+        }
+    }
+
     /// Main filter choices have distinct launch contracts. Integer scaling is
     /// retained as an explicit extension rather than renamed "sharpen".
     /// FSR is not evidence of a native Sway sharpening pass.
