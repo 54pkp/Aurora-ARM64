@@ -2523,15 +2523,22 @@ impl Store {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
             for item in items.iter().copied().skip(page * per).take(per) {
-                if self.safe(item.app_id).is_none() {
-                    let h = actual_w * 215.0 / 460.0 + 64.0;
-                    let (r, _) = ui.allocate_exact_size(vec2(actual_w, h), Sense::hover());
-                    w::skeleton(ui, t, r, t.corner());
-                    continue;
-                }
-                let owned = self.owned.contains(&item.app_id);
-                if self.store_card(ui, t, item, actual_w, owned).clicked() {
-                    self.open(View::App(item.app_id));
+                match self.safe(item.app_id) {
+                    None => {
+                        let h = actual_w * 215.0 / 460.0 + 64.0;
+                        let (r, _) = ui.allocate_exact_size(vec2(actual_w, h), Sense::hover());
+                        w::skeleton(ui, t, r, t.corner());
+                    }
+                    // A classification can finish after the projected shelf
+                    // admitted an unknown skeleton. An explicit denial must
+                    // never reach the artwork or interaction path.
+                    Some(false) => {}
+                    Some(true) => {
+                        let owned = self.owned.contains(&item.app_id);
+                        if self.store_card(ui, t, item, actual_w, owned).clicked() {
+                            self.open(View::App(item.app_id));
+                        }
+                    }
                 }
             }
         });
@@ -3896,6 +3903,36 @@ mod tests {
         assert!(poll_synthetic_search(&mut store, "same", vec![4]).is_none());
         let back = &store.native_search.as_ref().unwrap().slot;
         assert!(!std::sync::Arc::ptr_eq(back, &prior) && !std::sync::Arc::ptr_eq(back, &filtered));
+    }
+
+    #[test]
+    fn w52_shelf_late_denied_rating_retains_no_card_or_skeleton() {
+        let (_rt, mut store) = offline_store();
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        store.hidden.insert(3);
+        let item = super::Item { app_id: 42, name: "synthetic-private-rating".into(),
+            price: Default::default(), header: String::new(), large: None, windows: false };
+        let section = super::Section { id: "fixture".into(), title: "Fixture".into(), items: vec![item] };
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 600.0));
+        let frame = |store: &mut super::Store, items: &[&super::Item]| {
+            let mut height = 0.0;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                height = ui.scope(|ui| store.shelf(ui, &ui::Theme::default(), &section, items)).response.rect.height();
+            });
+            out.textures_delta.clear();
+            height
+        };
+        let earlier_projection = [&section.items[0]];
+        assert_eq!(store.safe(42), None);
+        let pending = frame(&mut store, &earlier_projection);
+        store.ratings.lock().unwrap().insert(42, vec![3]);
+        assert_eq!(store.safe(42), Some(false));
+        let denied = frame(&mut store, &earlier_projection);
+        let empty = frame(&mut store, &[]);
+        assert!(pending > denied + 50.0, "pending is only the original skeleton");
+        assert!((denied - empty).abs() < 1.0, "late denial draws no card or skeleton");
+        assert_eq!(store.view, View::Home);
     }
 
     #[test]
