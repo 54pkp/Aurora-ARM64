@@ -38,10 +38,19 @@ fn attach(mut plan: ColorPassPlan, tint: NightTint, strength: f32, params: &Disp
 pub(crate) fn with_advanced_night(
     ctx: &Context, plan: ColorPassPlan, tint: Option<NightTint>, strength: Option<f32>, params: &DisplayColorParams,
 ) -> ColorPassPlan {
-    if cfg!(all(target_os = "linux", target_arch = "aarch64")) && ctx.viewport_id() == ViewportId::ROOT
-        && let (Some(tint), Some(strength)) = (tint, strength)
-    {
-        return attach(plan, tint, strength, params);
+    if cfg!(all(target_os = "linux", target_arch = "aarch64")) && ctx.viewport_id() == ViewportId::ROOT {
+        ctx.data_mut(|d| d.remove::<PreparedNight>(prepared_key()));
+        if let (Some(tint), Some(strength)) = (tint, strength)
+            && let Some(scope) = Scope::current(ctx)
+        {
+            let plan = attach(plan, tint, strength, params);
+            if matches!(plan, ColorPassPlan::Tier2ViewportOverlay { night: Some(_), .. }) {
+                // Read-only plan callers do not queue a draw. The final root
+                // paint may consume this exact plan only on the same scope.
+                scope.prepare(ctx, plan);
+            }
+            return plan;
+        }
     }
     plan
 }
@@ -84,10 +93,14 @@ fn safe_output() -> Option<ObservedOutput> {
     {
         let wake = crate::odin_resume::recovery::global_wake_epoch();
         let output = super::scoped_color_feedback_for_wake(wake)?;
+        // A confirmed SDR/non-direct mode is not an output identity. The
+        // advanced path uses the exact managed node/activation witness; if
+        // it is absent, the ordinary separately gated tint stays available.
+        let identity = super::color_output_identity(&output)?;
         return (output.managed && output.hdr == Some(false) && output.direct_scanout == Some(false)
             && !super::live_output_hdr_active() && !super::live_direct_scanout_active()
             && !super::live_compositor_supports_ctm())
-            .then(|| (wake, super::color_output_identity(&output)));
+            .then_some((wake, Some(identity)));
     }
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     None
@@ -115,7 +128,13 @@ impl Scope {
             .then_some(Self { frame: ctx.cumulative_frame_nr(), screen, ppp, output })
     }
     fn follows(self, previous: Self) -> bool {
-        previous.frame.checked_add(1) == Some(self.frame) && Self { frame: self.frame, ..previous } == self
+        self.output.1.is_some()
+            && previous.frame.checked_add(1) == Some(self.frame)
+            && Self { frame: self.frame, ..previous } == self
+    }
+
+    fn prepare(self, ctx: &Context, plan: ColorPassPlan) {
+        ctx.data_mut(|d| d.insert_temp(prepared_key(), PreparedNight { scope: self, plan }));
     }
 
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -130,13 +149,33 @@ impl Scope {
 
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     fn admits_output(self, ctx: &Context, current: Option<Self>, ppp: f32) -> bool {
-        self.is_offered(ctx) && current == Some(self) && self.ppp == ppp
+        self.output.1.is_some() && self.is_offered(ctx) && current == Some(self) && self.ppp == ppp
     }
 
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     fn admits_draw(self, ctx: &Context, current: Option<Self>) -> bool {
         self.is_offered(ctx) && current.is_some_and(|now| now.follows(self))
     }
+}
+
+#[derive(Clone, Copy)]
+struct PreparedNight {
+    scope: Scope,
+    plan: ColorPassPlan,
+}
+
+fn prepared_key() -> Id { Id::unique("night-sdr-prepared-plan") }
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn admits_prepared_night(ctx: &Context, current: Option<Scope>, plan: &ColorPassPlan) -> bool {
+    let prepared = ctx.data_mut(|d| {
+        let prepared = d.get_temp::<PreparedNight>(prepared_key());
+        d.remove::<PreparedNight>(prepared_key());
+        prepared
+    });
+    prepared.is_some_and(|p| {
+        p.scope.output.1.is_some() && current == Some(p.scope) && *plan == p.plan
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -167,6 +206,7 @@ pub(crate) fn advanced_night_applied(ctx: &Context, tint: NightTint, strength: f
 pub(crate) fn retire_root_night(ctx: &Context) {
     if ctx.viewport_id() == ViewportId::ROOT {
         ctx.data_mut(|d| {
+            d.remove::<PreparedNight>(prepared_key());
             d.remove::<Receipt>(receipt_key());
             d.remove::<Scope>(request_key());
             d.remove::<Scope>(offer_key());
@@ -180,7 +220,19 @@ pub(crate) fn paint_root_color_pass(ctx: &Context, plan: &ColorPassPlan, eligibl
         return super::paint_tier2_color_pass(ctx, plan);
     }
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-    if let Some(scope) = Scope::current(ctx) {
+    let current = Scope::current(ctx);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if matches!(plan, ColorPassPlan::Tier2ViewportOverlay { night: Some(_), .. })
+        && !admits_prepared_night(ctx, current, plan)
+    {
+        // A switch during plan handoff retires both the GPU replacement
+        // and its old tint for this frame. The next pass selects a fresh route.
+        retire_root_night(ctx);
+        ctx.request_repaint();
+        return;
+    }
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    if let Some(scope) = current {
         let request = match *plan {
             ColorPassPlan::Tier2ViewportOverlay { night, tint_rgba, .. } => Some((night, tint_rgba)),
             ColorPassPlan::Identity => Some((None, [0; 4])),
@@ -265,6 +317,8 @@ mod tests {
         let scope = Scope { frame: 1, screen: Rect::ZERO, ppp: 1.0, output: (3, Some(first_output)) };
         let next = Scope { frame: 2, ..scope };
         assert!(next.follows(scope));
+        let unidentified = Scope { output: (3, None), ..scope };
+        assert!(!Scope { frame: 2, ..unidentified }.follows(unidentified));
         for stale in [scope, Scope { frame: 3, ..next }, Scope { output: (4, Some(first_output)), ..next },
             Scope { output: (3, Some(ColorOutputIdentity { node: 6, activation: 40 })), ..next },
             Scope { output: (3, Some(ColorOutputIdentity { activation: 40, ..first_output })), ..next },
@@ -282,6 +336,59 @@ mod tests {
         paint_root_color_pass(&ctx, &ColorPassPlan::Identity, false);
         assert!(receipt(&ctx, next).is_none());
         assert!(ctx.data(|d| d.get_temp::<Scope>(request_key())).is_none());
+    }
+
+    #[test]
+    fn w52_night_prepared_plan_cannot_rebind_to_a_new_output_or_grade() {
+        let ctx = Context::default();
+        let output = ColorOutputIdentity { node: 7, activation: 9 };
+        let scope = Scope {
+            frame: 10,
+            screen: Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(80.0, 60.0)),
+            ppp: 1.0,
+            output: (2, Some(output)),
+        };
+        let warm = DisplayColorParams {
+            temperature_k: 2700,
+            night_mode_enabled: true,
+            night_mode_strength: 0.8,
+            ..Default::default()
+        };
+        let cold = DisplayColorParams { temperature_k: 9300, ..warm };
+        let grade = |params: &DisplayColorParams| {
+            attach(evaluate(params, false, false, false), NightTint::default(), 0.8, params)
+        };
+        let warm = grade(&warm);
+        let cold = grade(&cold);
+        assert!(matches!(warm, ColorPassPlan::Tier2ViewportOverlay { night: Some(_), .. }));
+        assert!(matches!(cold, ColorPassPlan::Tier2ViewportOverlay { night: Some(_), .. }));
+        assert_ne!(warm, cold, "same Night Tint and strength do not identify the whole color plan");
+        for current in [
+            None,
+            Some(Scope { frame: 11, ..scope }),
+            Some(Scope { output: (3, Some(output)), ..scope }),
+            Some(Scope { output: (2, None), ..scope }),
+            Some(Scope { output: (2, Some(ColorOutputIdentity { activation: 10, ..output })), ..scope }),
+            Some(Scope { output: (2, Some(ColorOutputIdentity { node: 8, ..output })), ..scope }),
+        ] {
+            scope.prepare(&ctx, warm);
+            assert!(!admits_prepared_night(&ctx, current, &warm));
+        }
+        for ppp in [1.25, 1.42, 1.5] {
+            scope.prepare(&ctx, warm);
+            assert!(!admits_prepared_night(&ctx, Some(Scope { ppp, ..scope }), &warm));
+        }
+
+        scope.prepare(&ctx, warm);
+        scope.prepare(&ctx, cold);
+        assert!(!admits_prepared_night(&ctx, Some(scope), &warm));
+        scope.prepare(&ctx, cold);
+        assert!(admits_prepared_night(&ctx, Some(scope), &cold));
+        assert!(!admits_prepared_night(&ctx, Some(scope), &cold));
+
+        scope.prepare(&ctx, cold);
+        retire_root_night(&ctx);
+        assert!(!admits_prepared_night(&ctx, Some(scope), &cold));
     }
 
     #[test]
@@ -304,6 +411,11 @@ mod tests {
         assert!(!queued.admits_draw(&ctx, Some(Scope { frame: next.frame, ..switched })));
         assert!(!queued.admits_output(&ctx, None, 1.0));
         assert!(!queued.admits_draw(&ctx, None));
+        let unidentified = Scope { output: (2, None), ..queued };
+        unidentified.offer(&ctx);
+        assert!(!unidentified.admits_output(&ctx, Some(unidentified), 1.0));
+        assert!(!unidentified.admits_draw(&ctx, Some(Scope { frame: next.frame, ..unidentified })));
+        queued.offer(&ctx);
 
         // A game host takeover in the same UI pass must not leave an old
         // CPU fallback or GPU replacement to race the current legacy route.
