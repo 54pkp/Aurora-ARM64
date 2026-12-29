@@ -23,15 +23,19 @@ impl Profile {
     /// The name chevron's popup: "This user has also played as", and on your
     /// own profile "Clear Previous Aliases".
     pub(super) fn aliases_menu(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: SteamId, mine: bool) {
-        if !ctx.state.aliases.contains_key(&id) && self.aliases_requested.insert(id) {
+        let live = super::profile_session_live(ctx.state);
+        if live && !ctx.state.aliases.contains_key(&id) && self.aliases_requested.insert(id) {
             ctx.send(Command::LoadAliases { steam_id: id });
         }
         ui.set_min_width(260.0);
         ui.label(w::text(t!("This user has also played as:"), 12.5, t.text_dim));
         ui.add_space(4.0);
         match ctx.state.aliases.get(&id) {
-            None => {
+            None if live => {
                 ui.add(egui::Spinner::new().size(14.0).color(t.accent));
+            }
+            None => {
+                ui.label(w::text(t!("This page needs a connection to Steam."), 12.5, t.text_faint));
             }
             Some(Err(e)) => {
                 ui.label(w::text(i18n::tr_dyn(e), 12.5, t.text_faint));
@@ -52,7 +56,7 @@ impl Profile {
                 });
             }
         }
-        if mine {
+        if mine && can_clear_profile_aliases(ctx.state, id) {
             ui.separator();
             if w::button(ui, t, Some(icons::TRASH), t!("Clear Previous Aliases"), w::Kind::Ghost, w::Size::Sm).clicked() {
                 self.confirm_clear_aliases = true;
@@ -66,11 +70,16 @@ impl Profile {
         if !self.confirm_clear_aliases {
             return;
         }
+        let id = self.viewing.unwrap_or(ctx.state.steam_id);
+        if self.vanity.is_some() || !can_clear_profile_aliases(ctx.state, id) {
+            self.retire_alias_menu();
+            return;
+        }
         let mut done = None;
         if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             done = Some(false);
         }
-        w::modal(ui.ctx(), egui::Id::unique("clear-aliases")).show(ui.ctx(), |ui| {
+        w::modal(ui.ctx(), egui::Id::new(("clear-aliases", id, self.alias_menu_epoch))).show(ui.ctx(), |ui| {
             ui.set_width(420.0);
             ui.label(w::text_bold(t!("Clear Previous Aliases?"), 18.0, t.text));
             ui.add_space(6.0);
@@ -156,7 +165,9 @@ impl Profile {
                     ctx.navigate("profile", Some("edit".into()));
                 }
             } else {
-                if w::button(ui, t, Some(icons::CHAT), t!("Send a message"), w::Kind::Primary, w::Size::Sm).clicked() {
+                if super::profile_can_open_chat(ctx.state, id)
+                    && w::button(ui, t, Some(icons::CHAT), t!("Send a message"), w::Kind::Primary, w::Size::Sm).clicked()
+                {
                     ctx.act(extensions::Action::OpenChat(id));
                 }
                 if w::button(ui, t, Some(icons::EXTERNAL), t!("View on Steam"), w::Kind::Secondary, w::Size::Sm).clicked() {
@@ -381,19 +392,54 @@ impl Profile {
 }
 
 /// "Currently Online" / "Currently In-Game" + game / "Currently Offline" +
-/// last online, like Steam. Live status for people we see, else the page's.
+/// last online, like Steam. Current persona presence outranks scraped page
+/// status, including an explicit offline state without a last-logoff value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProfileStatusSource {
+    Disconnected,
+    InGame,
+    Online,
+    Offline,
+    Invisible,
+    WebPage,
+}
+
+fn profile_status_source(state: &client::State, persona: &Persona) -> ProfileStatusSource {
+    use ProfileStatusSource::*;
+    if !super::profile_session_live(state) {
+        return Disconnected;
+    }
+    if !state.personas.get(&persona.steam_id).is_some_and(|current| current.steam_id == persona.steam_id) {
+        return WebPage;
+    }
+    match persona.state {
+        PersonaState::Invisible => Invisible,
+        PersonaState::Offline => Offline,
+        _ if persona.in_game() => InGame,
+        _ => Online,
+    }
+}
+
+fn can_clear_profile_aliases(state: &client::State, id: SteamId) -> bool {
+    id != 0 && id == state.steam_id && super::profile_session_live(state)
+}
+
 fn status_block(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, page: &ProfilePage, persona: &Persona) {
-    let live = persona.state != PersonaState::Offline || persona.last_logoff.is_some_and(|l| l > 0);
-    let (class, header, detail) = if live && persona.in_game() {
-        let game = persona.game_name.clone().or_else(|| persona.game_app_id.and_then(|g| ctx.state.app_name(g).map(String::from))).unwrap_or_default();
-        ("in-game", t!("Currently In-Game").to_string(), game)
-    } else if live && persona.state != PersonaState::Offline {
-        ("online", t!("Currently Online").to_string(), String::new())
-    } else if live {
-        let when = persona.last_logoff.filter(|l| *l > 0).map(|l| t!("Last Online {when}", when = ui::ago(l))).unwrap_or_default();
-        ("offline", t!("Currently Offline").to_string(), when)
-    } else {
-        (page.status.as_str(), page.status_header.clone(), page.status_detail.clone())
+    use ProfileStatusSource::*;
+    let source = profile_status_source(ctx.state, persona);
+    let (class, header, detail) = match source {
+        Disconnected => ("offline", t!("This page needs a connection to Steam.").to_string(), String::new()),
+        InGame => {
+            let game = persona.game_name.clone().or_else(|| persona.game_app_id.and_then(|g| ctx.state.app_name(g).map(String::from))).unwrap_or_default();
+            ("in-game", t!("Currently In-Game").to_string(), game)
+        }
+        Online => ("online", t!("Currently Online").to_string(), String::new()),
+        Offline => {
+            let when = persona.last_logoff.filter(|l| *l > 0).map(|l| t!("Last Online {when}", when = ui::ago(l))).unwrap_or_default();
+            ("offline", t!("Currently Offline").to_string(), when)
+        }
+        Invisible => ("offline", i18n::tr_dyn(PersonaState::Invisible.label()).to_string(), String::new()),
+        WebPage => (page.status.as_str(), page.status_header.clone(), page.status_detail.clone()),
     };
     if header.is_empty() {
         return;
@@ -402,14 +448,14 @@ fn status_block(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, page: &ProfilePage, perso
     ui.label(w::text(header, 20.0, color));
     if !detail.is_empty() {
         let r = ui.add(egui::Label::new(w::text(&detail, 15.0, color)).sense(Sense::click()));
-        if let Some(game) = persona.game_app_id.filter(|_| class == "in-game") {
+        if let Some(game) = persona.game_app_id.filter(|&game| game != 0 && source == InGame) {
             if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                 ctx.act(crate::shell::game_page(ctx.state, game));
             }
         }
     }
     // Steam's green "Join Game", when the game can be joined.
-    if class == "in-game" {
+    if source == InGame {
         let join = join_from_link(&page.join_link, persona.game_app_id).or_else(|| Some((persona.game_app_id?, persona.join_args()?)));
         if let Some((app_id, connect)) = join
             && can_join_profile_game(ctx.state, persona, app_id, &connect)
@@ -796,6 +842,29 @@ mod tests {
             assert_eq!(join_from_link(&format!("steam://connect/{server}"), Some(440)), Some((440, format!("+connect {server}"))));
         }
         assert_eq!(join_from_link("steam://joinlobby/440/1234/5678", None), Some((440, "+connect_lobby 1234".into())));
+    }
+
+    #[test]
+    fn w52_profile_sidebar_prefers_live_hidden_state_and_never_arms_an_offline_clear() {
+        use super::{ProfileStatusSource as Source, can_clear_profile_aliases, profile_status_source};
+        use model::{Persona, PersonaState};
+        let mut state = client::State::default();
+        state.apply(&client::Event::LoggedIn { steam_id: 11, account: "fixture".into() });
+        state.link = client::Link::Online;
+        assert_eq!(profile_status_source(&state, &super::super::profile_persona(&state, 22)), Source::WebPage);
+        state.personas.insert(22, Persona {
+            steam_id: 22, state: PersonaState::Offline, game_app_id: Some(42), ..Default::default()
+        });
+        assert_eq!(profile_status_source(&state, &super::super::profile_persona(&state, 22)), Source::Offline);
+        state.personas.insert(11, Persona {
+            steam_id: 11, state: PersonaState::Invisible, game_app_id: Some(43), ..Default::default()
+        });
+        assert_eq!(profile_status_source(&state, &super::super::profile_persona(&state, 11)), Source::Invisible);
+        assert!(can_clear_profile_aliases(&state, 11));
+        assert!(!can_clear_profile_aliases(&state, 22));
+        state.link = client::Link::Offline;
+        assert_eq!(profile_status_source(&state, &super::super::profile_persona(&state, 11)), Source::Disconnected);
+        assert!(!can_clear_profile_aliases(&state, 11));
     }
 
     #[test]

@@ -99,6 +99,7 @@ pub struct Profile {
     aliases_requested: HashSet<SteamId>,
     /// "Clear Previous Aliases" waiting for confirmation.
     confirm_clear_aliases: bool,
+    alias_menu_epoch: u64,
     social_requested: HashSet<SteamId>,
     comment_draft: String,
     /// Which page of comments shows (first comment's index), per profile.
@@ -110,6 +111,13 @@ pub struct Profile {
 impl Profile {
     pub fn new(flags: super::settings::SharedFlags) -> Self {
         Self { flags, ..Self::default() }
+    }
+
+    fn retire_alias_menu(&mut self) {
+        self.confirm_clear_aliases = false;
+        self.alias_menu_epoch = self.alias_menu_epoch.wrapping_add(1);
+        // An interrupted read must not suppress a fresh request after reconnect.
+        self.aliases_requested.clear();
     }
 }
 
@@ -127,6 +135,7 @@ impl Extension for Profile {
             *self = Self {
                 owner: self.owner,
                 edit_epoch: self.edit_epoch.wrapping_add(1),
+                alias_menu_epoch: self.alias_menu_epoch.wrapping_add(1),
                 flags: self.flags.clone(),
                 ..Default::default()
             };
@@ -135,6 +144,8 @@ impl Extension for Profile {
             client::Event::Profile(p) => { self.requested.remove(&p.steam_id); }
             client::Event::PlayerGames { steam_id, .. } => { self.games_requested.remove(steam_id); }
             client::Event::Reviews { steam_id, page, .. } => { self.lists_requested.remove(&(*steam_id, Section::Reviews, *page)); }
+            client::Event::Connecting | client::Event::LoginCancelled
+            | client::Event::Link(client::Link::Offline | client::Link::Reconnecting { .. }) => self.retire_alias_menu(),
             _ => {}
         }
         self.edit_event(event, ctx);
@@ -156,6 +167,8 @@ impl Extension for Profile {
     }
 
     fn on_navigate(&mut self, _page: &str, arg: Option<&str>) {
+        // Modal consent belongs to the profile route that opened it.
+        self.retire_alias_menu();
         // "edit" or "edit/<section>": your profile's settings.
         if let Some(rest) = arg.and_then(|a| a.strip_prefix("edit")) {
             if rest.is_empty() || rest.starts_with('/') {
@@ -206,7 +219,7 @@ impl Extension for Profile {
                     return;
                 }
                 None => {
-                    if !ctx.state.online() {
+                    if !profile_session_live(ctx.state) {
                         ui.label(w::text(t!("This page needs a connection to Steam."), 13.5, t.text_dim));
                         return;
                     }
@@ -220,8 +233,15 @@ impl Extension for Profile {
             }
         }
         let id = self.viewing.filter(|id| *id != ctx.state.steam_id).unwrap_or(ctx.state.steam_id);
-        let mine = id == ctx.state.steam_id;
-        let online = ctx.state.online();
+        let mine = id != 0 && id == ctx.state.steam_id;
+        let online = profile_session_live(ctx.state);
+        if !mine || !online {
+            self.confirm_clear_aliases = false;
+        }
+        if id == 0 {
+            ui.label(w::text(t!("This page needs a connection to Steam."), 13.5, t.text_dim));
+            return;
+        }
         if online && id != 0 && !ctx.state.profiles.contains_key(&id) && self.requested.insert(id) {
             ctx.send(Command::LoadProfile { steam_id: id });
         }
@@ -254,7 +274,7 @@ impl Extension for Profile {
             self.classic_page(ui, &t, ctx, id, open);
             return;
         }
-        let persona = ctx.state.persona(id);
+        let persona = profile_persona(ctx.state, id);
         let info = ctx.state.profiles.get(&id).cloned();
         let display_name = if mine && !ctx.state.persona_name.is_empty() { ctx.state.persona_name.clone() } else { persona.name.clone() };
 
@@ -356,18 +376,47 @@ impl Extension for Profile {
                     // summary rows and push the summary down.
                     ui.spacing_mut().interact_size.y = 0.0;
                     {
-                                let name = if mine && !ctx.state.persona_name.is_empty() { ctx.state.persona_name.clone() } else { persona.name.clone() };
+                                let name = if mine || persona.nickname.is_none() {
+                                    display_name.clone()
+                                } else {
+                                    persona.display_name()
+                                };
                                 // Steam's `profile_header_centered_persona`: the
                                 // name and the real name / location line, with
                                 // 18 px under it before the summary (the same
                                 // when there's no location line).
                                 let persona_block = ui.vertical(|ui| {
                                 ui.horizontal(|ui| {
-                                    ui.label(w::text(name, 30.0, Color32::WHITE));
-                                    // Steam's chevron: the names this profile used before.
-                                    let chevron = ui.add(egui::Label::new(w::text(icons::CARET_DOWN, 16.0, t.text_dim)).sense(Sense::click()));
-                                    let chevron = chevron.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(t!("Previous names"));
-                                    egui::Popup::menu(&chevron).width(280.0).show(|ui| self.aliases_menu(ui, &t, ctx, id, mine));
+                                    // A long name must not push the aliases control out of the heading.
+                                    // Keep a separate scroll position per subject and viewer generation.
+                                    let caret_width = ui.available_width().clamp(0.0, 26.0);
+                                    let name_width = (ui.available_width() - caret_width - ui.spacing().item_spacing.x).max(0.0);
+                                    if name_width > 0.0 {
+                                        egui::ScrollArea::horizontal()
+                                            .id_salt(("profile-name", id, self.edit_epoch, &name))
+                                            .max_width(name_width)
+                                            .auto_shrink([true, true])
+                                            .show(ui, |ui| {
+                                                ui.add(egui::Label::new(w::text(&name, 30.0, Color32::WHITE))
+                                                    .wrap_mode(egui::TextWrapMode::Extend)
+                                                    .selectable(false)).on_hover_text(&name);
+                                            });
+                                    }
+                                    // Cached aliases are readable offline; an uncached read needs a live session.
+                                    let menu_available = online || ctx.state.aliases.contains_key(&id);
+                                    ui.push_id(("profile-aliases", id, self.alias_menu_epoch), |ui| {
+                                        ui.add_enabled_ui(menu_available, |ui| {
+                                            let chevron = ui.add_sized(vec2(caret_width, 22.0), egui::Label::new(
+                                                w::text(icons::CARET_DOWN, 16.0, t.text_dim)).sense(Sense::click()))
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                .on_hover_text(t!("Previous names"))
+                                                .on_disabled_hover_text(t!("This page needs a connection to Steam."));
+                                            if menu_available {
+                                                egui::Popup::menu(&chevron).width(280.0)
+                                                    .show(|ui| self.aliases_menu(ui, &t, ctx, id, mine && online));
+                                            }
+                                        });
+                                    });
                                 });
                                 if let Some(i) = &info {
                                     // Real name, then the country flag and location, like Steam.
@@ -493,7 +542,7 @@ impl Extension for Profile {
             });
             ui.add_space(40.0);
         });
-        if mine {
+        if mine && online {
             self.clear_aliases_dialog(ui, &t, ctx);
         }
     }
@@ -576,7 +625,8 @@ impl Profile {
             }
         });
         if mine {
-            let friends = ctx.state.friend_list();
+            let friends: Vec<_> = ctx.state.friend_list().into_iter()
+                .map(|p| project_profile_presence(ctx.state, p)).collect();
             if !friends.is_empty() {
                 ui.add_space(12.0);
                 panel(ui, t, |ui| {
@@ -943,6 +993,53 @@ fn avatar_border(t: &Theme, p: &model::Persona) -> Color32 {
 /// Frame-rate cap for animated avatars and avatar frames.
 const AVATAR_FPS: f32 = 24.0;
 
+pub(crate) fn profile_session_live(state: &client::State) -> bool {
+    state.online() && crate::offline_ui::session_owner(state).is_some()
+}
+
+/// Adapt an existing persona for profile presentation, never call the presence
+/// API or turn cached rich presence into an active game after disconnect.
+pub(crate) fn project_profile_presence(state: &client::State, mut persona: model::Persona) -> model::Persona {
+    use model::PersonaState::{Invisible, Offline};
+    let owner = crate::offline_ui::session_owner(state);
+    let live = profile_session_live(state);
+    if owner.is_none() {
+        // A nickname is the viewer's choice, unlike the public Steam name.
+        persona.nickname = None;
+    }
+    if !live || (persona.state == Invisible && owner != Some(persona.steam_id)) {
+        persona.state = Offline;
+    }
+    if matches!(persona.state, Offline | Invisible) {
+        persona.game_app_id = None;
+        persona.game_name = None;
+        persona.rich_status = None;
+        persona.lobby = None;
+        persona.server = None;
+        persona.connect = None;
+        persona.broadcasting = false;
+    }
+    persona
+}
+
+pub(crate) fn profile_persona(state: &client::State, id: SteamId) -> model::Persona {
+    let persona = state.persona(id);
+    if id == 0 || persona.steam_id != id {
+        return model::Persona { steam_id: id, ..Default::default() };
+    }
+    project_profile_presence(state, persona)
+}
+
+/// Cached transcripts and drafts remain reachable offline. Mirror the direct
+/// recipient restrictions in client/session.rs without adding a friendship
+/// requirement or changing the separate authenticated send check.
+pub(crate) fn profile_can_open_chat(state: &client::State, id: SteamId) -> bool {
+    crate::offline_ui::session_owner(state).is_some_and(|owner| {
+        id != 0 && id != owner
+            && !matches!(state.friends.get(&id), Some(Relationship::Blocked | Relationship::Ignored))
+    })
+}
+
 /// Steam's summary (profilev2.css + InitProfileSummary): 13 px text on
 /// 18 px lines; shown whole when it's at most 76 px tall, otherwise cut to
 /// 57 px with "View more info".
@@ -1130,7 +1227,83 @@ fn badge_icon(ui: &mut Ui, t: &Theme, badge: &model::Badge, size: f32) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::{Profile, profile_can_open_chat, profile_persona, project_profile_presence};
     use extensions::Extension;
+    use model::Relationship;
+
+    #[test]
+    fn w52_profile_presence_retires_cached_game_without_losing_current_avatar() {
+        use model::PersonaState::{Invisible, Offline, Online};
+        let mut state = client::State::default();
+        state.apply(&client::Event::LoggedIn { steam_id: 11, account: "fixture".into() });
+        state.link = client::Link::Online;
+        let fixture = model::Persona {
+            steam_id: 22, state: Online, avatar_hash: Some("fixture-avatar".into()),
+            nickname: Some("fixture nickname".into()), game_app_id: Some(42),
+            game_name: Some("fixture game".into()), connect: Some("fixture stale link".into()),
+            rich_status: Some("fixture stale detail".into()), ..Default::default()
+        };
+        state.personas.insert(22, fixture.clone());
+        assert!(profile_persona(&state, 22).in_game());
+        for presence in [Offline, Invisible] {
+            state.personas.get_mut(&22).unwrap().state = presence;
+            let hidden = profile_persona(&state, 22);
+            assert_eq!(hidden.state, Offline);
+            assert_eq!(hidden.avatar_hash, fixture.avatar_hash);
+            assert!(!hidden.in_game() && hidden.rich_status.is_none() && hidden.connect.is_none());
+        }
+        let mine = project_profile_presence(&state, model::Persona { steam_id: 11, state: Invisible, ..fixture.clone() });
+        assert_eq!(mine.state, Invisible);
+        assert!(!mine.in_game());
+        state.personas.insert(22, fixture);
+        state.link = client::Link::Offline;
+        let offline = profile_persona(&state, 22);
+        assert_eq!(offline.state, Offline);
+        assert!(!offline.in_game());
+        assert!(offline.avatar_hash.is_some());
+        state.apply(&client::Event::LoggedOut { reason: "fixture".into() });
+        assert!(profile_persona(&state, 22).avatar_hash.is_none());
+        state.apply(&client::Event::LoggedIn { steam_id: 33, account: "other fixture".into() });
+        assert!(profile_persona(&state, 22).nickname.is_none());
+    }
+
+    #[test]
+    fn w52_profile_alias_confirmation_does_not_cross_routes_or_reconnect() {
+        let mut profile = Profile::default();
+        profile.confirm_clear_aliases = true;
+        profile.aliases_requested.insert(22);
+        let first = profile.alias_menu_epoch;
+        profile.on_navigate("profile", Some("22"));
+        assert!(!profile.confirm_clear_aliases);
+        assert!(profile.aliases_requested.is_empty());
+        assert_ne!(first, profile.alias_menu_epoch);
+        profile.confirm_clear_aliases = true;
+        let second = profile.alias_menu_epoch;
+        profile.retire_alias_menu();
+        assert!(!profile.confirm_clear_aliases);
+        assert_ne!(second, profile.alias_menu_epoch);
+    }
+
+    #[test]
+    fn w52_profile_message_route_requires_current_viewer_and_admitted_recipient() {
+        let mut state = client::State::default();
+        state.friends.insert(22, Relationship::Friend);
+        assert!(!profile_can_open_chat(&state, 22));
+        state.apply(&client::Event::LoggedIn { steam_id: 11, account: "fixture".into() });
+        state.friends.insert(22, Relationship::Friend);
+        state.link = client::Link::Offline;
+        assert!(profile_can_open_chat(&state, 22), "cached friend transcript remains reachable");
+        assert!(!profile_can_open_chat(&state, 0));
+        assert!(!profile_can_open_chat(&state, 11));
+        state.friends.remove(&22);
+        assert!(profile_can_open_chat(&state, 22), "no added friendship requirement");
+        for restricted in [Relationship::Blocked, Relationship::Ignored] {
+            state.friends.insert(22, restricted);
+            assert!(!profile_can_open_chat(&state, 22));
+        }
+        state.apply(&client::Event::LoggedOut { reason: "fixture".into() });
+        assert!(!profile_can_open_chat(&state, 22));
+    }
 
     #[test]
     fn only_steam_layout_requests_steam_profile_page_and_showcases() {
